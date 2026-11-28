@@ -363,15 +363,25 @@ export function findToolResultByThreadAndCallId(
 export function findBackgroundAuxSeed(
 	db: Database,
 	threadId: string,
-): { parentThreadId: string; parentCallId: string; instructions: string } | null {
+): {
+	seedMessageId: string;
+	parentThreadId: string;
+	parentCallId: string;
+	instructions: string;
+	timeoutAttempts: number;
+} | null {
 	const row = getOne(
 		db,
 		queryBuilder
 			.selectFrom("messages")
 			.select([
+				"id",
 				"content",
 				sql<string>`json_extract(metadata, '$.background_parent.thread_id')`.as("parent_thread_id"),
 				sql<string>`json_extract(metadata, '$.background_parent.call_id')`.as("parent_call_id"),
+				sql<unknown>`json_extract(metadata, '$.background_timeout_attempts')`.as(
+					"timeout_attempts",
+				),
 			])
 			.where("thread_id", "=", threadId)
 			.where("role", "=", "user")
@@ -381,10 +391,18 @@ export function findBackgroundAuxSeed(
 			.limit(1),
 	);
 	if (!row) return null;
+	const timeoutAttempts = row.timeout_attempts;
 	return {
+		seedMessageId: row.id,
 		parentThreadId: row.parent_thread_id,
 		parentCallId: row.parent_call_id,
 		instructions: row.content,
+		timeoutAttempts:
+			typeof timeoutAttempts === "number" &&
+			Number.isSafeInteger(timeoutAttempts) &&
+			timeoutAttempts > 0
+				? timeoutAttempts
+				: 0,
 	};
 }
 
