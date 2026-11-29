@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { TurnProvenanceInfo } from "@bound/client";
+	import { resolveAssistantLabel } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { onMount, tick } from "svelte";
 	import {
@@ -62,6 +63,10 @@
 		threadColor?: number;
 		/** The thread owner's display name — labels user rows stamped before `user_name` (#258). */
 		userDisplayName?: string | null;
+		/** The main agent's configured name (#339) — labels main-agent rows and main-thread assistant turns. */
+		agentName?: string | null;
+		/** In an aux thread, the aux identity's name — labels that thread's assistant turns. */
+		auxAgentName?: string | null;
 		lineColor?: string;
 		isAgentActive?: boolean;
 		appInstances?: McpAppInstance[];
@@ -103,6 +108,8 @@
 		scrollRequest = null,
 		threadColor = 0,
 		userDisplayName = null,
+		agentName = null,
+		auxAgentName = null,
 		lineColor = "#999",
 		isAgentActive = false,
 		appInstances = [],
@@ -115,6 +122,10 @@
 		modelSubstitution = null,
 		onRetrySubstitution = undefined,
 	}: Props = $props();
+
+	// Header for the in-progress agent turn: the aux identity in an aux thread,
+	// else the main agent's configured name (#339).
+	const assistantLabel = $derived(resolveAssistantLabel({ auxAgentName, agentName }) ?? "Agent");
 
 	// --- Auto-scroll logic ---
 	let scrollContainer = $state<HTMLDivElement | null>(null);
@@ -563,6 +574,8 @@
 								{resultsByToolUseId}
 								{lineColor}
 								{modelDisplay}
+								{agentName}
+								{auxAgentName}
 							/>
 						{:else}
 							{@const note = noteForItem(item)}
@@ -583,6 +596,8 @@
 								exitCode={item.msg.exit_code}
 								metadata={item.msg.metadata ?? null}
 								{userDisplayName}
+								{agentName}
+								{auxAgentName}
 								{threadColor}
 							/>
 						{/if}
@@ -616,9 +631,15 @@
 						<ReasoningBlock text={streamingReasoning} {lineColor} />
 					{/if}
 					{#if streamingText}
-						<MessageBubble role="assistant" content={streamingText} {threadColor} />
+						<MessageBubble
+							role="assistant"
+							content={streamingText}
+							{agentName}
+							{auxAgentName}
+							{threadColor}
+						/>
 					{:else if !streamingReasoning}
-						<div class="role-label">Agent</div>
+						<div class="role-label">{assistantLabel}</div>
 						<div class="thinking-caption">
 							<span>Thinking</span>
 							<span class="dots">

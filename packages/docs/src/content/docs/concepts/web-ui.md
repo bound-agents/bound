@@ -21,8 +21,13 @@ it, Escape cancels, and a blank or unchanged title leaves the thread as it was.
 
 Each user-role message is labelled with its sender: the display name stamped when the message
 was sent, else the thread owner's display name from the allowlist, else **You**. In an
-auxiliary child thread, instructions dispatched by the main agent are labelled **agent**
-instead of the operator's name.
+auxiliary child thread, instructions dispatched by the main agent carry the main agent's name
+instead of the operator's: the name recorded when the errand was sent, else the main agent's
+current name, else **agent**.
+
+Agent turns, tool-call groups, and the in-progress thinking row use the same identity. In an
+auxiliary child thread they show the auxiliary agent's name; in any other thread they show the
+main agent's name from the **Persona** page, or **Agent** when no name is set.
 
 Notifications injected into the thread, such as task completions, new advisories, background
 task summaries, and introspect requests from other threads, render as cards with an ochre left
@@ -216,8 +221,14 @@ operation](/bound/concepts/sync/) explains relay roles.
 
 **Purpose:** Inspect and edit the agent's shared persona.
 
-**Contains:** A Markdown editor for the cluster-wide persona, capped at 64 KB. Changes are
-used by later turns and synchronize to other hosts according to the cluster state model.
+**Contains:** A **Main-agent name** field above a Markdown editor for the cluster-wide persona.
+The name labels the main agent's turns and its errands in auxiliary threads. **Save name** stores
+the trimmed value, and **Clear**, or saving an empty field, returns to the default label. The field
+accepts up to 64 characters; a name the server rejects, such as one containing control
+characters, shows its error under the field and leaves the stored name unchanged.
+
+The persona editor is capped at 64 KB. Both values are used by later turns and synchronize to
+other hosts according to the cluster state model.
 
 **Related documentation:** [Configuration reference](/bound/reference/configuration/) covers
 configuration lookup, and [State, consistency, and multi-host

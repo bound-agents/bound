@@ -217,6 +217,10 @@ export interface ChatViewProps {
 	threadId: string;
 	/** The thread owner's `users.display_name` — labels user rows lacking a stamped `user_name` (#258). */
 	userDisplayName?: string | null;
+	/** The main agent's configured name (#339) — labels main-agent rows and main-thread assistant headers. */
+	agentName?: string | null;
+	/** In an aux thread, the aux identity's name — labels that thread's assistant headers. */
+	auxAgentName?: string | null;
 	model: string | null;
 	connectionState: ConnectionState;
 	cwd: string;
@@ -293,6 +297,8 @@ export function ChatView({
 	client,
 	threadId,
 	userDisplayName,
+	agentName,
+	auxAgentName,
 	model,
 	connectionState,
 	cwd,
@@ -767,6 +773,8 @@ export function ChatView({
 									terminalColumns={termColumns}
 									cwd={cwd}
 									userDisplayName={userDisplayName}
+									agentName={agentName}
+									auxAgentName={auxAgentName}
 								/>
 							</Box>
 						);
@@ -863,6 +871,8 @@ export function ChatView({
 								terminalColumns={termColumns}
 								cwd={cwd}
 								userDisplayName={userDisplayName}
+								agentName={agentName}
+								auxAgentName={auxAgentName}
 							/>
 						</Box>
 					)}

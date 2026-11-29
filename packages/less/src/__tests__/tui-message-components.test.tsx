@@ -521,3 +521,65 @@ describe("MessageBlock user sender identity (#258)", () => {
 		expect(h).not.toContain("Kara");
 	});
 });
+
+describe("MessageBlock agent names (#339)", () => {
+	const firstLine = (frame: string | undefined) => (frame ?? "").split("\n")[0] ?? "";
+	const userHeader = (metadata: string | null, props: Record<string, string | null> = {}) =>
+		firstLine(
+			renderMessageBlock(messageFixture({ id: "u1", role: "user", content: "errand", metadata }), {
+				terminalColumns: 80,
+				...props,
+			}).lastFrame(),
+		);
+	const assistantHeader = (props: Record<string, string | null> = {}) =>
+		firstLine(
+			renderMessageBlock(messageFixture({ id: "a1", role: "assistant", content: "reply" }), {
+				terminalColumns: 80,
+				...props,
+			}).lastFrame(),
+		);
+
+	it("shows the stamped main-agent name on a main-agent row over the live name", () => {
+		const h = userHeader(JSON.stringify({ sender_role: "main", user_name: "Polaris" }), {
+			agentName: "Vega",
+			userDisplayName: "Kara",
+		});
+		expect(h).toContain("Polaris");
+		expect(h).not.toContain("Vega");
+		expect(h).not.toContain("Kara");
+	});
+
+	it("falls back to the live main-agent name for an unstamped main-agent row", () => {
+		expect(userHeader(JSON.stringify({ sender_role: "main" }), { agentName: "Vega" })).toContain(
+			"Vega",
+		);
+	});
+
+	it("labels assistant headers with the main-agent name in a main thread", () => {
+		expect(assistantHeader({ agentName: "Polaris" })).toContain("Polaris");
+	});
+
+	it("labels assistant headers with the aux identity in an aux thread", () => {
+		const h = assistantHeader({ agentName: "Polaris", auxAgentName: "reviewer" });
+		expect(h).toContain("reviewer");
+		expect(h).not.toContain("Polaris");
+	});
+
+	it("labels the inline-text header of a tool_call row with the resolved name", () => {
+		const content = JSON.stringify([
+			{ type: "text", text: "checking" },
+			{ type: "tool_use", id: "t1", name: "bash", input: { command: "ls" } },
+		]);
+		const frame =
+			renderMessageBlock(messageFixture({ id: "tc", role: "tool_call", content }), {
+				terminalColumns: 80,
+				auxAgentName: "scout",
+			}).lastFrame() ?? "";
+		expect(frame).toContain("scout");
+	});
+
+	it("keeps the 'agent' default when no name is configured", () => {
+		expect(assistantHeader()).toContain("agent");
+		expect(assistantHeader({ agentName: "  ", auxAgentName: null })).toContain("agent");
+	});
+});

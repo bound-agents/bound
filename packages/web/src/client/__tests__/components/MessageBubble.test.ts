@@ -199,6 +199,59 @@ describe("MessageBubble sender identity (#258)", () => {
 	});
 });
 
+describe("MessageBubble agent names (#339)", () => {
+	const label = async (props: Record<string, unknown>) => {
+		const { target } = await mountBubble({ content: "hi", ...props });
+		return target.querySelector(".role")?.textContent?.trim();
+	};
+
+	it("shows the main-agent name stamped on a main-agent row", async () => {
+		expect(
+			await label({
+				role: "user",
+				metadata: JSON.stringify({ sender_role: "main", user_name: "Polaris" }),
+				agentName: "Vega",
+			}),
+		).toBe("Polaris");
+	});
+
+	it("falls back to the live main-agent name for an unstamped main-agent row", async () => {
+		expect(
+			await label({
+				role: "user",
+				metadata: JSON.stringify({ sender_role: "main" }),
+				agentName: "Vega",
+				userDisplayName: "Kara",
+			}),
+		).toBe("Vega");
+	});
+
+	it("labels an assistant row with the main-agent name in a main thread", async () => {
+		expect(await label({ role: "assistant", agentName: "Polaris" })).toBe("Polaris");
+	});
+
+	it("labels an assistant row with the aux identity in an aux thread", async () => {
+		expect(await label({ role: "assistant", agentName: "Polaris", auxAgentName: "reviewer" })).toBe(
+			"reviewer",
+		);
+	});
+
+	it("keeps the 'Agent' default when no name is configured", async () => {
+		expect(await label({ role: "assistant", agentName: null, auxAgentName: null })).toBe("Agent");
+		expect(await label({ role: "assistant", agentName: "   " })).toBe("Agent");
+	});
+
+	it("does not relabel operator rows with the agent name", async () => {
+		expect(
+			await label({
+				role: "user",
+				metadata: JSON.stringify({ user_name: "Kara" }),
+				agentName: "Polaris",
+			}),
+		).toBe("Kara");
+	});
+});
+
 describe("MessageBubble notifications (#323)", () => {
 	const PROACTIVE =
 		"[notification from background task — agent-authored summary, unverified; verify against source thread before relying]";

@@ -318,6 +318,10 @@ export function App({
 	// The thread owner's display name labels user rows stamped before `user_name`
 	// (#258). Read on the same poll as the terminal title.
 	const [userDisplayName, setUserDisplayName] = useState<string | null>(null);
+	// The main agent's configured name and, in an aux thread, the aux identity's
+	// name (#339) — label main-agent rows and assistant headers. Same poll.
+	const [agentName, setAgentName] = useState<string | null>(null);
+	const [auxAgentName, setAuxAgentName] = useState<string | null>(null);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -333,6 +337,8 @@ export function App({
 				const thread = await client.getThread(state.threadId);
 				if (cancelled) return;
 				setUserDisplayName(thread.userDisplayName ?? null);
+				setAgentName(thread.agentName ?? null);
+				setAuxAgentName(thread.auxAgentName ?? null);
 				if (thread.title === lastTitle) return;
 				lastTitle = thread.title;
 				terminalTitle.set(formatThreadTitleForTerminal(thread.title));
@@ -569,6 +575,8 @@ export function App({
 				client={client}
 				threadId={state.threadId}
 				userDisplayName={userDisplayName}
+				agentName={agentName}
+				auxAgentName={auxAgentName}
 				model={modelDisplay}
 				connectionState={connectionState}
 				cwd={cwd}

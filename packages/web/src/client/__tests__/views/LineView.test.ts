@@ -9,6 +9,7 @@ type Msg = {
 	tool_name?: string | null;
 	model_id?: string | null;
 	created_at?: string;
+	metadata?: string | null;
 };
 
 const thread = (over: Record<string, unknown> = {}) => ({
@@ -452,6 +453,44 @@ describe("LineView", () => {
 		const preview = target.querySelector(".turn-preview")?.textContent ?? "";
 		expect(preview.endsWith("…")).toBe(true);
 		expect(preview.length).toBeLessThan(long.length);
+	});
+});
+
+describe("LineView — agent names (#339)", () => {
+	const auxMessages: Msg[] = [
+		{
+			id: "u1",
+			role: "user",
+			content: "review this",
+			created_at: "2026-11-19T01:00:00.000Z",
+			metadata: JSON.stringify({ sender_role: "main" }),
+		},
+		{ id: "a1", role: "assistant", content: "looks fine", created_at: "2026-11-19T01:00:05.000Z" },
+	];
+	const roleOf = (target: HTMLElement, id: string) =>
+		target.querySelector(`[data-message-id="${id}"] .role`)?.textContent?.trim();
+
+	it("labels main-agent rows and aux assistant rows from the thread detail", async () => {
+		const { target } = await mountView({
+			thread: thread({ agentName: "Polaris", auxAgentName: "reviewer", userDisplayName: "Kara" }),
+			messages: auxMessages,
+		});
+		expect(roleOf(target, "u1")).toBe("Polaris");
+		expect(roleOf(target, "a1")).toBe("reviewer");
+	});
+
+	it("labels assistant rows with the main-agent name in a main thread", async () => {
+		const { target } = await mountView({
+			thread: thread({ agentName: "Polaris", auxAgentName: null }),
+			messages: auxMessages.slice(1),
+		});
+		expect(roleOf(target, "a1")).toBe("Polaris");
+	});
+
+	it("falls back to the default labels when no names are set", async () => {
+		const { target } = await mountView({ thread: thread(), messages: auxMessages });
+		expect(roleOf(target, "u1")).toBe("agent");
+		expect(roleOf(target, "a1")).toBe("Agent");
 	});
 });
 

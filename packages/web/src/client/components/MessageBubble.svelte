@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { resolveUserMessageSender } from "@bound/shared/message-sender";
+	import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
@@ -21,8 +21,10 @@
 		metadata?: string | Record<string, unknown> | null;
 		/** The thread owner's `users.display_name`, for user rows stamped before `user_name`. */
 		userDisplayName?: string | null;
-		/** The main agent's name for main→aux messages; defaults to "agent". */
+		/** The main agent's configured name (#339): labels main-agent rows and main-thread assistant rows. */
 		agentName?: string | null;
+		/** In an aux thread, the aux identity's name — labels that thread's assistant rows. */
+		auxAgentName?: string | null;
 	}
 
 	const {
@@ -37,6 +39,7 @@
 		metadata = null,
 		userDisplayName = null,
 		agentName = null,
+		auxAgentName = null,
 	}: Props = $props();
 
 	const isError = $derived(role === "tool_result" && exitCode !== null && exitCode !== 0);
@@ -68,7 +71,7 @@
 			case "user":
 				return resolveUserMessageSender({ metadata, userDisplayName, agentName }).name ?? "You";
 			case "assistant":
-				return "Agent";
+				return resolveAssistantLabel({ auxAgentName, agentName }) ?? "Agent";
 			case "alert":
 				return "System";
 			case "system":
