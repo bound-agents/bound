@@ -953,6 +953,8 @@ The scheduler adjusts its effective poll interval based on user inactivity using
 
 ### Event-Driven Tasks
 
+A scheduler-run loop emits `status:forward` with `status: "thinking"` before `agentLoop.run()` and `status: "idle"` in its `finally` block. Besides the web UI indicator, `PlatformMcpRegistry` maps these to `notifications/bound/activity` for connectors bound to the thread, which is how Discord shows typing while an event task works (see `docs/design/web-and-discord.md`).
+
 `onEvent(eventType, payload)` is the entry point for reactive tasks. It queries for `pending` tasks of `type = 'event'` whose `trigger_spec` matches the event name, then claims them for this host (subject to the same `canRunHere` checks).
 
 A re-entrancy guard (`eventDepth`) prevents cascading event chains from growing deeper than 5 levels:

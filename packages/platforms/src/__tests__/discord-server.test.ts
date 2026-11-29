@@ -642,21 +642,161 @@ describe("Discord MCP Server", () => {
 		expect(lastSendCall.channelId).toBe("ch-1");
 		expect(lastSendCall.content).toBe("Hello from agent");
 
-		// AC2.3: Verify sendTyping was called
-		const typingCalls = mockDiscordClient._getSendTypingCalls();
-		expect(typingCalls.length).toBeGreaterThan(0);
-		expect(typingCalls).toContain("ch-1");
+		// AC2.3: no typing lease is active, so the send does not pulse typing
+		// (a pre-send pulse is cleared by the send itself and never seen).
+		expect(mockDiscordClient._getSendTypingCalls()).toEqual([]);
 	});
 
-	it("AC2.3: Typing indicator is available in mock", async () => {
-		const config: PlatformConnectorConfig = { allowed_users: [] };
-		const { server: discordServer, client: mcpClient } = await setupMCPConnection(config);
-		server = discordServer;
-		client = mcpClient;
+	describe("AC2.3: typing indicator lifecycle", () => {
+		function dm(id: string, channelId = "ch-1", authorId = "user-1"): MockDiscordMessage {
+			return {
+				id,
+				author: { id: authorId, username: "user", displayName: null, bot: false },
+				content: "hi",
+				channelId,
+				channel: {
+					type: ChannelType.DM,
+					isDMBased: () => true,
+					sendTyping: async () => {},
+					send: async () => ({}),
+				},
+				attachments: new Map(),
+			};
+		}
 
-		// Verify the mock client has sendTyping support
-		expect(mockDiscordClient._getSendTypingCalls).toBeDefined();
-		expect(typeof mockDiscordClient._getSendTypingCalls).toBe("function");
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+		async function activity(mcpClient: Client, channelId: string, state: "working" | "idle") {
+			await mcpClient.notification({
+				method: "notifications/bound/activity",
+				params: { params: { channel_id: channelId }, state },
+			});
+			await settle();
+		}
+
+		async function send(mcpClient: Client, channelId: string) {
+			const result = await mcpClient.request({
+				method: "tools/call",
+				params: {
+					name: "discord_send_message",
+					arguments: { channel_id: channelId, content: "x" },
+				},
+			});
+			await settle();
+			return result;
+		}
+
+		it("a subscribed message starts typing in its channel", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: [] });
+			server = s;
+			client = c;
+			await openStream(c, { name: "message.received", arguments: { channel_id: "ch-1" } });
+
+			await mockDiscordClient._triggerMessageCreate(dm("100"));
+			await settle();
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual(["ch-1"]);
+		});
+
+		it("unsubscribed, bot, non-allowlisted, and duplicate messages never type", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: ["user-1"] });
+			server = s;
+			client = c;
+			await openStream(c, { name: "message.received", arguments: { channel_id: "ch-1" } });
+
+			// No stream on ch-other.
+			await mockDiscordClient._triggerMessageCreate(dm("200", "ch-other"));
+			// Not on the DM allowlist.
+			await mockDiscordClient._triggerMessageCreate(dm("201", "ch-1", "stranger"));
+			// Bot author.
+			const bot = dm("202");
+			bot.author.bot = true;
+			await mockDiscordClient._triggerMessageCreate(bot);
+			await settle();
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual([]);
+
+			// Allowed + subscribed types once; a redelivered duplicate does not re-pulse.
+			await mockDiscordClient._triggerMessageCreate(dm("203"));
+			await mockDiscordClient._triggerMessageCreate(dm("203"));
+			await settle();
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual(["ch-1"]);
+		});
+
+		it("interactions never start typing", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: [] });
+			server = s;
+			client = c;
+			await openStream(c, { name: "interaction.received", arguments: { channel_id: "ch-1" } });
+			await mockDiscordClient._triggerInteractionCreate({
+				id: "300",
+				user: { id: "user-1", username: "user", displayName: null },
+				channelId: "ch-1",
+				isChatInputCommand: () => true,
+				isContextMenuCommand: () => false,
+				deferReply: async () => {},
+				editReply: async () => ({}),
+				commandName: "ask",
+				options: { data: [] },
+			});
+			await settle();
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual([]);
+		});
+
+		it("activity working/idle start and stop the lease; send re-pulses only while active", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: [] });
+			server = s;
+			client = c;
+
+			await activity(c, "ch-1", "working");
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual(["ch-1"]);
+
+			// Active lease: the send clears the indicator, so it is re-pulsed.
+			await send(c, "ch-1");
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual(["ch-1", "ch-1"]);
+
+			await activity(c, "ch-1", "idle");
+			await send(c, "ch-1");
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual(["ch-1", "ch-1"]);
+		});
+
+		it("activity without a string channel_id is ignored", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: [] });
+			server = s;
+			client = c;
+			await c.notification({
+				method: "notifications/bound/activity",
+				params: { params: { user_id: "u" }, state: "working" },
+			});
+			await settle();
+			expect(mockDiscordClient._getSendTypingCalls()).toEqual([]);
+		});
+
+		it("a failed post-send pulse still reports the send as sent", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: [] });
+			server = s;
+			client = c;
+			await activity(c, "ch-1", "working");
+
+			const realFetch = mockDiscordClient.channels.fetch;
+			mockDiscordClient.channels.fetch = async (channelId: string) => ({
+				...(await realFetch(channelId)),
+				sendTyping: async () => {
+					throw new Error("Missing Permissions");
+				},
+			});
+			const result = await send(c, "ch-1");
+			const block = result.content[0] as Record<string, unknown>;
+			expect(block.text).toBe("sent");
+		});
+
+		it("close() ends every lease", async () => {
+			const { server: s, client: c } = await setupMCPConnection({ allowed_users: [] });
+			await activity(c, "ch-1", "working");
+			await c.close();
+			await s.close();
+			const count = mockDiscordClient._getSendTypingCalls().length;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(mockDiscordClient._getSendTypingCalls().length).toBe(count);
+		});
 	});
 
 	it("AC2.4: discord_respond_interaction tool is listed and can respond to valid interaction", async () => {

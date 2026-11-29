@@ -6,6 +6,7 @@ import { ChannelType, PermissionFlagsBits } from "discord.js";
 import { z } from "zod";
 import { compareCursors } from "../cursor-order.js";
 import {
+	ACTIVITY_NOTIFICATION,
 	DEFAULT_POLL_MAX_EVENTS,
 	EVENTS_EXTENSION_ID,
 	type EventDescriptor,
@@ -13,6 +14,7 @@ import {
 	EventsErrorCode,
 	SERVER_NEXT_POLL_MS,
 	SUBSCRIPTION_ID_META,
+	activityNotificationParamsSchema,
 	assertDeliveryOffered,
 	eventsError,
 	eventsListParamsSchema,
@@ -22,6 +24,7 @@ import {
 	normalizeCursor,
 } from "../events-protocol.js";
 import type { PlatformCommandSpec } from "../platform-commands.js";
+import { type TypingTracker, createTypingTracker } from "./discord-typing.js";
 
 // Discord.js types imported dynamically to avoid hard dep at module load
 type DiscordClient = import("discord.js").Client;
@@ -252,6 +255,7 @@ export function createDiscordServer(
 		},
 	);
 	const server = mcpServer.server;
+	const typing = createTypingTracker(client, logger);
 
 	// Internal state. NOTE: no in-process cursor counter — we use the
 	// Discord-issued snowflake (msg.id / interaction.id) directly as cursor.
@@ -374,8 +378,13 @@ export function createDiscordServer(
 		armHeartbeat(sub);
 	}
 
-	// Helper to add event to buffer and emit to subscriptions
-	function emitEvent(eventId: string, eventName: string, eventData: Record<string, unknown>): void {
+	// Helper to add event to buffer and emit to subscriptions. Returns the
+	// number of live streams the event was delivered to.
+	function emitEvent(
+		eventId: string,
+		eventName: string,
+		eventData: Record<string, unknown>,
+	): number {
 		const bufferedEvent: BufferedEvent = {
 			eventId,
 			name: eventName,
@@ -393,14 +402,30 @@ export function createDiscordServer(
 			if (evicted) evictedThrough = evicted.cursor;
 		}
 
+		let delivered = 0;
 		for (const sub of subscriptions) {
 			// Every stream has now checked up to this event, matched or not.
 			sub.position = maxCursor(sub.position, bufferedEvent.cursor);
 			if (sub.eventName === eventName && matchesParams(sub.params, eventData)) {
 				sendOnStream(sub, "notifications/events/event", { ...toOccurrence(bufferedEvent, true) });
+				delivered++;
 			}
 		}
+		return delivered;
 	}
+
+	// Loop-activity signal from the registry: a thread bound to one of this
+	// server's subscriptions started ("working") or finished ("idle") a loop.
+	server.setNotificationHandler(
+		ACTIVITY_NOTIFICATION,
+		{ params: activityNotificationParamsSchema },
+		(params) => {
+			const channelId = params.params.channel_id;
+			if (typeof channelId !== "string" || channelId.length === 0) return;
+			if (params.state === "working") typing.start(channelId);
+			else typing.stop(channelId);
+		},
+	);
 
 	// events/list: a single page; `cursor` is accepted and no `nextCursor` is returned.
 	server.setRequestHandler("events/list", { params: eventsListParamsSchema }, async () => {
@@ -546,8 +571,18 @@ export function createDiscordServer(
 					sendTyping(): Promise<void>;
 					send(content: string): Promise<unknown>;
 				};
-				await sendableChannel.sendTyping();
 				await sendableChannel.send(content);
+				// The send clears Discord's typing indicator. While the loop is
+				// still working (an active lease), show it again so multi-step
+				// turns keep typing until the loop's idle signal arrives.
+				if (typing.isActive(channel_id)) {
+					sendableChannel.sendTyping().catch((err: unknown) => {
+						logger.debug("[discord-server] post-send typing pulse failed", {
+							channelId: channel_id,
+							error: String(err),
+						});
+					});
+				}
 
 				return {
 					content: [{ type: "text", text: "sent" }],
@@ -772,6 +807,7 @@ export function createDiscordServer(
 		config,
 		logger,
 		emitEvent,
+		typing,
 		interactionStore,
 		recentMessageIds,
 		commands,
@@ -781,6 +817,7 @@ export function createDiscordServer(
 	const originalClose = mcpServer.close.bind(mcpServer);
 	mcpServer.close = async (...args) => {
 		clearInterval(interactionCleanupInterval);
+		typing.stopAll();
 		for (const sub of Array.from(subscriptions)) sub.release();
 		return originalClose(...args);
 	};
@@ -795,7 +832,8 @@ function setupDiscordListeners(
 	client: DiscordClient,
 	config: PlatformConnectorConfig,
 	logger: Logger,
-	emitEvent: (eventId: string, eventName: string, data: Record<string, unknown>) => void,
+	emitEvent: (eventId: string, eventName: string, data: Record<string, unknown>) => number,
+	typing: TypingTracker,
 	interactionStore: Map<string, StoredInteraction>,
 	recentMessageIds: Set<string>,
 	commandSpecs?: PlatformCommandSpec[],
@@ -889,7 +927,7 @@ function setupDiscordListeners(
 			// shape lacks `name`.
 			const channelName = (msg.channel as { name?: string | null }).name ?? undefined;
 
-			emitEvent(msg.id, "message.received", {
+			const delivered = emitEvent(msg.id, "message.received", {
 				author: {
 					id: msg.author.id,
 					username: msg.author.username,
@@ -905,6 +943,10 @@ function setupDiscordListeners(
 				attachments,
 				message_id: msg.id,
 			});
+			// Typing only for channels a live stream actually hears; the agent
+			// is about to work on this message. Interactions never get typing:
+			// deferReply already shows "thinking".
+			if (delivered > 0) typing.start(msg.channelId);
 		} catch (err) {
 			logger.error("[discord-server] messageCreate handler error", {
 				error: String(err),
