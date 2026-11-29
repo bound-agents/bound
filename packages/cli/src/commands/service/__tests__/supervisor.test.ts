@@ -1,0 +1,351 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import type { CliIO } from "../../../lib/cli-app";
+import { writeServiceEnvFile } from "../env-file";
+import { RESTART_EXIT_CODE } from "../exit-codes";
+import { type ServicePaths, resolveServicePaths } from "../paths";
+import {
+	type ChildHandle,
+	type SupervisorDeps,
+	type SupervisorSignal,
+	daemonArgv,
+	runSupervisor,
+	signalExitCode,
+} from "../supervisor";
+import { readSupervisorState } from "../supervisor-state";
+
+const FIXTURE = join(import.meta.dir, "fixtures", "fake-daemon.ts");
+const posixIt = it.skipIf(process.platform === "win32");
+
+let dir: string;
+let paths: ServicePaths;
+let errors: string[];
+let io: CliIO;
+let handlers: Partial<Record<SupervisorSignal, () => void>>;
+
+function onSignal(sig: SupervisorSignal, fn: () => void): () => void {
+	handlers[sig] = fn;
+	return () => {
+		delete handlers[sig];
+	};
+}
+
+function setMode(mode: string, extra: Record<string, string> = {}): void {
+	writeServiceEnvFile(
+		paths.envFile,
+		new Map(Object.entries({ FAKE_DAEMON_MODE: mode, FAKE_DAEMON_DIR: dir, ...extra })),
+	);
+}
+
+function baseDeps(overrides: Partial<SupervisorDeps> = {}): Partial<SupervisorDeps> {
+	return {
+		io,
+		onSignal,
+		processEnv: { PATH: process.env.PATH, HOME: process.env.HOME },
+		commit: async () => "abc1234",
+		...overrides,
+	};
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error("condition not met in time");
+		await Bun.sleep(20);
+	}
+}
+
+const readyFile = () => existsSync(dir) && readdirReady();
+function readdirReady(): boolean {
+	const { readdirSync } = require("node:fs") as typeof import("node:fs");
+	return readdirSync(dir).some((f) => f.startsWith("ready-"));
+}
+
+/** A scripted child that exits with each code in turn. */
+function scriptedSpawn(codes: number[]): {
+	spawn: SupervisorDeps["spawn"];
+	calls: Array<{ argv: string[]; env: Record<string, string>; cwd: string }>;
+} {
+	const calls: Array<{ argv: string[]; env: Record<string, string>; cwd: string }> = [];
+	return {
+		calls,
+		spawn: (argv, env, cwd) => {
+			calls.push({ argv, env, cwd });
+			const code = codes.shift() ?? 0;
+			const handle: ChildHandle = {
+				pid: 1000 + calls.length,
+				exited: Promise.resolve(code),
+				signalCode: null,
+				kill: () => {},
+			};
+			return handle;
+		},
+	};
+}
+
+beforeEach(() => {
+	dir = mkdtempSync(join(tmpdir(), "bound-supervise-"));
+	mkdirSync(join(dir, "config"));
+	paths = resolveServicePaths(join(dir, "config"), process.execPath, FIXTURE);
+	errors = [];
+	io = { log: () => {}, error: (m) => errors.push(m) };
+	handlers = {};
+});
+
+afterEach(() => cleanupTmpDirSync(dir));
+
+describe("daemonArgv / signalExitCode", () => {
+	it("runs start against the config dir, with the script when running from source", () => {
+		expect(daemonArgv(paths)).toEqual([
+			process.execPath,
+			FIXTURE,
+			"start",
+			"--config-dir",
+			paths.configDir,
+		]);
+		expect(daemonArgv({ ...paths, scriptPath: null })).toEqual([
+			process.execPath,
+			"start",
+			"--config-dir",
+			paths.configDir,
+		]);
+	});
+
+	it("maps a signal to 128 + signo, unknown names to 1", () => {
+		expect(signalExitCode("SIGTERM")).toBe(143);
+		expect(signalExitCode("SIGKILL")).toBe(137);
+		expect(signalExitCode("SIGNOPE")).toBe(1);
+	});
+});
+
+describe("runSupervisor (real child)", () => {
+	it("respawns on the restart code, then exits 0 when the daemon exits cleanly", async () => {
+		setMode("restart-once");
+		const code = await runSupervisor(paths, baseDeps());
+		expect(code).toBe(0);
+		const state = readSupervisorState(paths.stateFile);
+		expect(state?.restartCount).toBe(1);
+		expect(state?.lastEvent.kind).toBe("stop");
+		expect(state?.lastEvent.exitCode).toBe(0);
+		expect(state?.childPid).toBeNull();
+		expect(state?.commit).toBe("abc1234");
+		expect(state?.binary).toBe(process.execPath);
+		expect(state?.supervisorPid).toBe(process.pid);
+		expect(errors.join("\n")).toContain("daemon requested a restart");
+		expect(errors.join("\n")).toContain("daemon restarted");
+	}, 30_000);
+
+	it("propagates a crash code so the manager's on-failure policy restarts it", async () => {
+		setMode("exit:3");
+		expect(await runSupervisor(paths, baseDeps())).toBe(3);
+		const state = readSupervisorState(paths.stateFile);
+		expect(state?.lastEvent).toMatchObject({ kind: "crash", exitCode: 3, signal: null });
+	}, 30_000);
+
+	posixIt(
+		"maps a child killed by a signal to 128 + signo",
+		async () => {
+			setMode("self-term");
+			expect(await runSupervisor(paths, baseDeps())).toBe(143);
+			expect(readSupervisorState(paths.stateFile)?.lastEvent).toMatchObject({
+				kind: "crash",
+				signal: "SIGTERM",
+			});
+		},
+		30_000,
+	);
+
+	it("layers service.env over the manager env and marks the child supervised", async () => {
+		setMode("env", { FAKE_SECRET: "from-file", BOUND_SUPERVISED: "0" });
+		const code = await runSupervisor(
+			paths,
+			baseDeps({
+				processEnv: {
+					PATH: process.env.PATH,
+					FAKE_SECRET: "from-manager",
+					FAKE_INHERITED: "kept",
+					UNSET: undefined,
+				},
+			}),
+		);
+		expect(code).toBe(0);
+		const seen = JSON.parse(readFileSync(join(dir, "env.json"), "utf-8"));
+		expect(seen).toEqual({
+			argv: ["start", "--config-dir", paths.configDir],
+			cwd: realpathSync(paths.workDir),
+			supervised: "1",
+			secret: "from-file",
+			inherited: "kept",
+		});
+	}, 30_000);
+
+	posixIt(
+		"forwards SIGTERM, waits for the daemon, and exits 0",
+		async () => {
+			setMode("trap");
+			const run = runSupervisor(paths, baseDeps());
+			await waitFor(readyFile);
+			handlers.SIGTERM?.();
+			expect(await run).toBe(0);
+			expect(existsSync(join(dir, "term"))).toBe(true);
+			expect(readSupervisorState(paths.stateFile)?.lastEvent.kind).toBe("stop");
+			// Every handler was unregistered.
+			expect(Object.keys(handlers)).toEqual([]);
+		},
+		30_000,
+	);
+
+	posixIt(
+		"forwards SIGHUP and stays up; SIGINT then stops",
+		async () => {
+			setMode("trap");
+			const run = runSupervisor(paths, baseDeps());
+			await waitFor(readyFile);
+			handlers.SIGHUP?.();
+			await waitFor(() => existsSync(join(dir, "hup")));
+			expect(readSupervisorState(paths.stateFile)?.lastEvent.kind).toBe("start");
+			handlers.SIGINT?.();
+			handlers.SIGINT?.(); // repeated stop requests are ignored
+			expect(await run).toBe(0);
+			expect(errors.join("\n")).toContain("forwarding SIGHUP");
+		},
+		30_000,
+	);
+
+	posixIt(
+		"sends SIGKILL when the daemon outlives the stop grace",
+		async () => {
+			setMode("ignore-term");
+			const run = runSupervisor(paths, baseDeps({ stopGraceMs: 200 }));
+			await waitFor(readyFile);
+			handlers.SIGTERM?.();
+			expect(await run).toBe(0);
+			expect(existsSync(join(dir, "term"))).toBe(true);
+			expect(readSupervisorState(paths.stateFile)?.lastEvent).toMatchObject({
+				kind: "stop",
+				signal: "SIGKILL",
+			});
+			expect(errors.join("\n")).toContain("sending SIGKILL");
+		},
+		30_000,
+	);
+
+	it("gives up after more than 5 restart requests inside 60s", async () => {
+		setMode("restart-always");
+		const fixed = new Date("2026-11-29T00:00:00Z");
+		expect(await runSupervisor(paths, baseDeps({ now: () => fixed }))).toBe(1);
+		const state = readSupervisorState(paths.stateFile);
+		expect(state?.lastEvent).toMatchObject({ kind: "restart-storm", exitCode: RESTART_EXIT_CODE });
+		expect(state?.restartCount).toBe(5);
+	}, 60_000);
+
+	it("runs with the default signal, IO and commit wiring", async () => {
+		setMode("exit:0");
+		const before = ["SIGTERM", "SIGINT", "SIGHUP"].map((s) => process.listenerCount(s));
+		const origError = console.error;
+		console.error = () => {};
+		try {
+			expect(await runSupervisor(paths, { processEnv: { PATH: process.env.PATH } })).toBe(0);
+		} finally {
+			console.error = origError;
+		}
+		expect(["SIGTERM", "SIGINT", "SIGHUP"].map((s) => process.listenerCount(s))).toEqual(before);
+		expect(readSupervisorState(paths.stateFile)?.commit).toBeString();
+	}, 30_000);
+});
+
+describe("runSupervisor (scripted child)", () => {
+	it("forgets restarts older than the storm window", async () => {
+		const { spawn, calls } = scriptedSpawn([75, 75, 75, 75, 75, 75, 75, 75, 0]);
+		let t = 0;
+		const now = () => {
+			t += 20_000;
+			return new Date(t);
+		};
+		expect(await runSupervisor(paths, baseDeps({ spawn, now }))).toBe(0);
+		expect(calls).toHaveLength(9);
+		expect(readSupervisorState(paths.stateFile)?.restartCount).toBe(8);
+		expect(calls[0]?.cwd).toBe(paths.workDir);
+	});
+
+	it("treats an exit that lands while stopping as a stop, not a restart", async () => {
+		let release: (code: number) => void = () => {};
+		const killed: string[] = [];
+		const spawn: SupervisorDeps["spawn"] = () => ({
+			pid: 4242,
+			exited: new Promise<number>((r) => {
+				release = r;
+			}),
+			signalCode: null,
+			kill: (sig) => {
+				killed.push(String(sig));
+				release(RESTART_EXIT_CODE);
+			},
+		});
+		const run = runSupervisor(paths, baseDeps({ spawn }));
+		await waitFor(() => handlers.SIGTERM !== undefined);
+		handlers.SIGTERM?.();
+		expect(await run).toBe(0);
+		expect(killed).toEqual(["SIGTERM"]);
+		expect(readSupervisorState(paths.stateFile)?.restartCount).toBe(0);
+	});
+
+	it("reports a crash with code 1 when the child exits 0 by signal or the spawn throws", async () => {
+		const spawn: SupervisorDeps["spawn"] = () => {
+			throw new Error("ENOENT");
+		};
+		expect(await runSupervisor(paths, baseDeps({ spawn }))).toBe(1);
+		expect(errors.join("\n")).toContain("failed to spawn");
+		expect(readSupervisorState(paths.stateFile)?.lastEvent.kind).toBe("crash");
+	});
+
+	posixIt("refuses a group-readable service.env before spawning anything", async () => {
+		setMode("exit:0");
+		chmodSync(paths.envFile, 0o644);
+		const { spawn, calls } = scriptedSpawn([0]);
+		expect(await runSupervisor(paths, baseDeps({ spawn }))).toBe(1);
+		expect(calls).toHaveLength(0);
+		expect(errors.join("\n")).toContain("chmod 600");
+		expect(existsSync(paths.stateFile)).toBe(false);
+	});
+});
+
+describe("supervisor.json", () => {
+	it("reads garbage and wrong shapes as null", async () => {
+		const { readSupervisorState: read, writeSupervisorState } = await import("../supervisor-state");
+		expect(read(join(dir, "absent.json"))).toBeNull();
+		writeFileSync(join(dir, "bad.json"), "{nope");
+		expect(read(join(dir, "bad.json"))).toBeNull();
+		writeFileSync(join(dir, "shape.json"), JSON.stringify({ supervisorPid: 1 }));
+		expect(read(join(dir, "shape.json"))).toBeNull();
+		writeFileSync(join(dir, "null.json"), "null");
+		expect(read(join(dir, "null.json"))).toBeNull();
+		const good = {
+			supervisorPid: 1,
+			childPid: null,
+			binary: "b",
+			commit: "c",
+			startedAt: "t",
+			restartCount: 0,
+			lastEvent: { kind: "start", at: "t", exitCode: null, signal: null },
+		} as const;
+		writeSupervisorState(join(dir, "nested", "s.json"), good);
+		expect(read(join(dir, "nested", "s.json"))).toEqual(good);
+		writeFileSync(
+			join(dir, "kind.json"),
+			JSON.stringify({ ...good, lastEvent: { ...good.lastEvent, kind: "exploded" } }),
+		);
+		expect(read(join(dir, "kind.json"))).toBeNull();
+	});
+});

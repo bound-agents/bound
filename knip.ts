@@ -27,6 +27,8 @@ const config: KnipConfig = {
 			ignoreUnresolved: ["scripts/build-sandbox-runtime.ts"],
 		},
 		"packages/cli": {
+			// Spawned by path from the supervisor tests, not imported.
+			entry: ["src/**/__tests__/fixtures/*.ts"],
 			project: ["src/**/*.ts"],
 		},
 		"packages/less": {
