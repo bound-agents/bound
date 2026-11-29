@@ -7,15 +7,16 @@ import type {
 	BackendCapabilities,
 	BackendConfig,
 	CapabilityRequirements,
+	ChatParams,
 	LLMBackend,
 	ModelBackendsConfig,
 } from "./types";
-import type { ChatParams } from "./types";
 import { LLMError } from "./types";
 export interface BackendInfo {
 	id: string;
 	capabilities: BackendCapabilities;
 }
+
 import type { FieldSource, ResolvedPricing, ResolvedReasoning } from "./catalog/resolve-metadata";
 /**
  * Narrow structural view of a resolved catalog entry for `applyResolvedCatalog`

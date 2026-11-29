@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Semaphore, UmansDriver, createUmansAccount } from "../drivers/umans";
+import { createUmansAccount, Semaphore, UmansDriver } from "../drivers/umans";
 import type { BackendReadiness, ChatParams, StreamChunk } from "../types";
 import { LLMError } from "../types";
 import type { UmansModelMeta, UmansUsage } from "../umans-metadata";

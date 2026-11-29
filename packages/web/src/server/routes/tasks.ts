@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import {
 	findActiveTaskById,
 	findMaxTurnCreatedAtByThreadAndTask,
@@ -5,10 +6,8 @@ import {
 	getSiteId,
 	listActiveTasks,
 	listHostSiteIdAndName,
+	updateRow,
 } from "@bound/core";
-
-import type { Database } from "bun:sqlite";
-import { updateRow } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { Hono } from "hono";
 import { extractDisplayName, extractSchedule } from "../lib/task-display";

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
 	type Baseline,
-	type ReadCounts,
 	countInlineReads,
 	diffAgainstBaseline,
+	type ReadCounts,
 	shouldExclude,
 } from "../validate-read-centralization";
 

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { ContentBlock } from "@bound/llm";
-import { type Message, applyHashlineEdits } from "@bound/shared";
+import { applyHashlineEdits, type Message } from "@bound/shared";
 import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 import { parseNotificationMessage } from "@bound/shared/notification-format";
 import { Box, Text } from "ink";
@@ -21,12 +21,12 @@ import {
 	toolTargetPath,
 } from "../util/tool-names";
 import {
-	SLOW_TOOL_MS,
 	analyzeToolCallContent,
 	exitCodeHint,
 	formatDuration,
 	parseQuerySummary,
 	parseSearchSummary,
+	SLOW_TOOL_MS,
 	summarizeToolArgs,
 	textContentLines,
 	withoutBoundlessProvenance,
@@ -688,6 +688,7 @@ export function MessageBlock({
 			// Nothing to commit: all-compact or parallel with no inline text. The
 			// dynamic in-flight card covers the running state; the result rows
 			// carry the invocations.
+			// biome-ignore lint/complexity/noUselessFragments: an empty element keeps the committed-block return type uniform
 			return <></>;
 		}
 		const toolUseBlocks =
@@ -1107,13 +1108,7 @@ export function MessageBlock({
 						<Text color={indicatorColor} bold>
 							{indicator}
 						</Text>
-						{toolName ? (
-							<>
-								<Text dimColor> {toolName} · </Text>
-							</>
-						) : (
-							<Text> </Text>
-						)}
+						{toolName ? <Text dimColor> {toolName} · </Text> : <Text> </Text>}
 						<Text>{headerLabel}</Text>
 						{showExit && message.exit_code != null ? (
 							<Text color={tokens.failureIndicator}>

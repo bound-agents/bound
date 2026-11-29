@@ -14,14 +14,14 @@ import type {
 } from "../../types";
 import { LLMError } from "../../types";
 import {
+	lineupFromDiscovered,
 	NamespaceLineupReadiness,
 	type NamespaceModelOverride,
-	lineupFromDiscovered,
 } from "../namespace-readiness";
 import {
-	EMPTY_COMPLETION_MAX_RETRIES,
 	bindAsyncIterable,
 	buildReasoningOrigin,
+	EMPTY_COMPLETION_MAX_RETRIES,
 	mapProviderStream,
 	resolveProviderFetch,
 	withEmptyRetry,
@@ -30,6 +30,7 @@ import {
 import { CHATGPT_BACKEND_BASE_URL } from "./auth-core";
 import { CODEX_MODELS_CLIENT_VERSION, parseCodexModels } from "./catalog";
 import type { TokenManager } from "./token-store";
+
 const PROVIDER_NAME = "chatgpt-oauth";
 
 export interface ChatGptOAuthDriverConfig {

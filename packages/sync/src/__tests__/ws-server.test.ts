@@ -3,7 +3,7 @@ import type { KeyringConfig } from "@bound/shared";
 import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { signRequest } from "../signing.js";
-import { WsMessageType, encodeFrame } from "../ws-frames.js";
+import { encodeFrame, WsMessageType } from "../ws-frames.js";
 import { authenticateWsUpgrade } from "../ws-server.js";
 
 describe("authenticateWsUpgrade", () => {

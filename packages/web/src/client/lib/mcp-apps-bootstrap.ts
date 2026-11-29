@@ -13,7 +13,7 @@ import { isToolVisibilityAppOnly } from "@modelcontextprotocol/ext-apps/app-brid
 // watches the conversation message stream for results on tools the capability
 // inventory flags as UI-bearing (see mcp-app-store / McpAppPanel).
 import { createApi } from "./api";
-import { McpAppHost, connectToMcpServer } from "./mcp-app-host";
+import { connectToMcpServer, McpAppHost } from "./mcp-app-host";
 import { mcpAppHost } from "./mcp-app-store";
 
 /**

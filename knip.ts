@@ -41,6 +41,11 @@ const config: KnipConfig = {
 		},
 		"packages/docs": {
 			entry: ["scripts/*.ts", "src/sidebar.ts"],
+			ignoreDependencies: [
+				// Direct dep so Vite externalizes it: Starlight imports satteri, and the bundled
+				// copy cannot resolve its native @bruits/satteri-* binding from dist/.prerender.
+				"satteri",
+			],
 		},
 		"packages/agent": {
 			entry: ["scripts/**/*.ts"],

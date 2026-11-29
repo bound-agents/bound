@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { resetMissingGrantsWarningForTest, warnMissingGrantsOnce } from "../tools/lowbox-runtime";
 import {
-	LOWBOX_SETUP_TASK_NAME,
 	installedHelperPath,
+	LOWBOX_SETUP_TASK_NAME,
 	setupSandbox,
 	uninstallSandboxSetup,
 } from "../tools/lowbox-setup";

@@ -6,8 +6,7 @@
 // docs/design/specs/2026-08-31-durable-work-consolidation.md (R-DW10, R-DW13).
 import type { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { insertDurableWork } from "../durable-work";
-import { LOCAL_WORK_TARGET } from "../durable-work";
+import { insertDurableWork, LOCAL_WORK_TARGET } from "../durable-work";
 import {
 	readDurablePartsByStreamId,
 	readDurableResponseByRefId,

@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
-	type SandboxOverride,
-	SandboxOverrideStore,
 	applySandboxOverride,
 	describeSandboxOverride,
+	type SandboxOverride,
+	SandboxOverrideStore,
 } from "../tools/sandbox-override";
 import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "../tools/sandbox-policy";
 

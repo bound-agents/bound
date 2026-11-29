@@ -22,15 +22,15 @@ import type {
 import { LLMError } from "../types";
 import { NamespaceLineupReadiness, type NamespaceModelOverride } from "./namespace-readiness";
 import {
+	fallbackOpenCodeGoProtocol,
 	type OpenCodeGoCatalogEntry,
 	type OpenCodeGoProtocol,
-	fallbackOpenCodeGoProtocol,
 	parseOpenCodeGoModels,
 	stripOpenCodeGoModelPrefix,
 } from "./opencode-go-catalog";
 import {
-	EMPTY_COMPLETION_MAX_RETRIES,
 	buildReasoningOrigin,
+	EMPTY_COMPLETION_MAX_RETRIES,
 	mapProviderStream,
 	resolveProviderFetch,
 	withEmptyRetry,
@@ -38,6 +38,7 @@ import {
 } from "./shared";
 
 export type { OpenCodeGoCatalogEntry, OpenCodeGoProtocol } from "./opencode-go-catalog";
+
 const DEFAULT_OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
 const PROVIDER_NAME = "opencode-go";
 const BOUND_USER_AGENT = "bound";

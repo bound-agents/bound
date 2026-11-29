@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { applySchema, type insertDurableWork, insertRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
-import { RssPoller, fetchValidatedUrl, parseFeed } from "../rss-poller.js";
+import { fetchValidatedUrl, parseFeed, RssPoller } from "../rss-poller.js";
 
 const RSS_DOC = `<?xml version="1.0"?>
 <rss version="2.0">

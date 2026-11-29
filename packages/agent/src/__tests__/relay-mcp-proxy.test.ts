@@ -13,15 +13,15 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
-import { createDefineCommands, loopContextStorage } from "@bound/sandbox";
 import type { CommandContext } from "@bound/sandbox";
-import { TypedEventEmitter } from "@bound/shared";
+import { createDefineCommands, loopContextStorage, SANDBOX_DEFENSE_IN_DEPTH } from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
+import { TypedEventEmitter } from "@bound/shared";
 import { Bash, InMemoryFs } from "just-bash";
 import {
-	type RelayToolCallRequest,
 	generateRemoteMCPProxyCommands,
 	isRelayRequest,
+	type RelayToolCallRequest,
 } from "../mcp-bridge";
 
 let db: Database;
@@ -167,7 +167,7 @@ describe("Remote MCP proxy commands via relay", () => {
 		const customCommands = createDefineCommands(commands, ctx);
 
 		const fs = new InMemoryFs();
-		const bash = new Bash({ fs, customCommands });
+		const bash = new Bash({ fs, customCommands, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
 
 		// Replicate the production exec wrapper from agent-factory.ts
 		const execWithRelay = async (cmd: string) => {

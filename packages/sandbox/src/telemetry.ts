@@ -1,4 +1,4 @@
-import { SpanStatusCode, metrics, trace } from "@opentelemetry/api";
+import { metrics, SpanStatusCode, trace } from "@opentelemetry/api";
 
 const tracer = trace.getTracer("bound.sandbox");
 const meter = metrics.getMeter("bound.sandbox");

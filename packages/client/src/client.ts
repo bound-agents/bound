@@ -11,7 +11,7 @@ import type {
 } from "@bound/shared";
 import { counter, histogram } from "@bound/shared/telemetry-api";
 import { injectTraceContext } from "@bound/shared/trace-collector";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { z } from "zod";
 import { type ClientTracingSession, createClientTracingSession } from "./tracing.js";
 import type {
@@ -173,21 +173,12 @@ export class BoundClient {
 	private wsOpenedAt: number | null = null;
 	private wsAttemptHadError = false;
 	private wsAttemptFinished = false;
-	/**
-	 * Application-level heartbeat. Rides the same JS timer path the client uses
-	 * for everything else, so it stops the instant the event loop wedges — the
-	 * signal the server's liveness sweep keys on to reap a wedged editor's
-	 * in-flight tool call (server would otherwise wait on a socket that Bun may
-	 * keep alive with below-JS protocol pongs). 15s = one third of the server's
-	 * 45s staleness window, so a healthy client always lands ≥1 beat inside it.
-	 */
-	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private configureOptions?: { systemPromptAddition?: string };
 	private _connectionState: ConnectionState = "disconnected";
 	/**
 	 * Long-lived tracing session for the current WS connection. Lazy-initialized
 	 * on the first `tool:call` that carries a trace_context, ended on disconnect /
-	 * ws.onclose. Holds one `BasicTracerProvider` for the connection's lifetime
+	 * ws.onclose. Holds one `TracerProvider` for the connection's lifetime
 	 * so parallel client tool calls under one agent turn share a `boundless.session`
 	 * parent (and don't dangle under `web.handle-message` on the server trace).
 	 */
@@ -523,26 +514,6 @@ export class BoundClient {
 	private sendWsMessage(msg: Record<string, unknown>): void {
 		if (this.ws && this.ws.readyState === WebSocket.OPEN) {
 			this.ws.send(JSON.stringify(msg));
-		}
-	}
-
-	/**
-	 * Begin (or restart) the application-level heartbeat. Sends { type: "ping" }
-	 * every 15s while the socket is open; the server treats prolonged silence
-	 * from a heartbeating connection as a wedged/dead client (see BoundClient's
-	 * heartbeatTimer field). Idempotent — clears any prior timer first.
-	 */
-	private startHeartbeat(): void {
-		this.stopHeartbeat();
-		this.heartbeatTimer = setInterval(() => {
-			this.sendWsMessage({ type: "ping" });
-		}, 15_000);
-	}
-
-	private stopHeartbeat(): void {
-		if (this.heartbeatTimer) {
-			clearInterval(this.heartbeatTimer);
-			this.heartbeatTimer = null;
 		}
 	}
 

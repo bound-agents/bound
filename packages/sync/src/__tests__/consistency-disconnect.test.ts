@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 import { createSyncTestSchema } from "./test-harness.js";
 

@@ -1,6 +1,6 @@
 import type { SpanContext, SpanKind, SpanStatusCode } from "@opentelemetry/api";
-import { Resource } from "@opentelemetry/resources";
-import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
+import { resourceFromAttributes } from "@opentelemetry/resources";
+import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import type { Logger } from "./logger.js";
 import type { SerializedSpan } from "./trace-collector.js";
@@ -83,7 +83,9 @@ export function reExportSpans(
 			traceFlags: 1, // sampled
 			traceState: undefined,
 		}),
-		parentSpanId: s.parentSpanId,
+		parentSpanContext: s.parentSpanId
+			? { traceId: s.traceId, spanId: s.parentSpanId, traceFlags: 1, isRemote: true }
+			: undefined,
 		startTime: nanoToHrTime(s.startTimeUnixNano),
 		endTime: nanoToHrTime(s.endTimeUnixNano),
 		status: { code: s.status.code as SpanStatusCode, message: s.status.message },
@@ -105,8 +107,8 @@ export function reExportSpans(
 		})),
 		duration: nanoToHrTime(String(BigInt(s.endTimeUnixNano) - BigInt(s.startTimeUnixNano))),
 		ended: true,
-		resource: new Resource({ [ATTR_SERVICE_NAME]: "bound-client" }),
-		instrumentationLibrary: { name: "bound.remote-reexport" },
+		resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: "bound-client" }),
+		instrumentationScope: { name: "bound.remote-reexport" },
 		droppedAttributesCount: 0,
 		droppedEventsCount: 0,
 		droppedLinksCount: 0,

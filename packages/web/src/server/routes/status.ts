@@ -1,3 +1,5 @@
+import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import {
 	cancelClientToolCalls,
 	compareAllTables,
@@ -17,17 +19,14 @@ import {
 	listRemoteHostModelLiveness,
 	listSyncState,
 } from "@bound/core";
-import type { EmitToolCancel, RequestConsistency } from "../lib/handler-types";
-
-import type { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
 import {
-	type TypedEventEmitter,
 	createLogger,
 	hostModelsSchema,
 	parseJsonSafe,
+	type TypedEventEmitter,
 } from "@bound/shared";
 import { Hono } from "hono";
+import type { EmitToolCancel, RequestConsistency } from "../lib/handler-types";
 import {
 	collectSupply,
 	disambiguateDisplayNames,

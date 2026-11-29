@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { contextFileStaleNote, isContextFile } from "./context-files";
 import { checkDbWrite } from "./db-guard";
 import { formatProvenance } from "./provenance";
-import { DISABLED_SANDBOX, type ResolvedSandboxConfig, guardWriteTarget } from "./sandbox-policy";
+import { DISABLED_SANDBOX, guardWriteTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
 export function createWriteTool(

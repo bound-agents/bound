@@ -37,22 +37,11 @@ declare module "../_runtime/worker-python.js" {
 	export default path;
 }
 
-declare module "../_runtime/worker-js-exec.js" {
-	/** Path into Bun's virtual embedded filesystem. */
-	const path: string;
-	export default path;
-}
-
 // Also match when the compiler resolves the ambient module through the
 // on-disk staged file (it prefers the real file over a path-literal
 // ambient declaration when the file exists). A wildcard pattern with
 // `.js` extension covers both worker files.
 declare module "*/_runtime/worker-python.js" {
-	const path: string;
-	export default path;
-}
-
-declare module "*/_runtime/worker-js-exec.js" {
 	const path: string;
 	export default path;
 }

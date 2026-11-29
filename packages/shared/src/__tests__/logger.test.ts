@@ -71,7 +71,6 @@ describe("createLogger", () => {
 		// stringifies all values), which then bypasses `process.env.LOG_LEVEL || "info"` in
 		// logger.ts. `delete` is the only correct way to make the env var actually absent;
 		// biome's auto-fix for noDelete would silently reintroduce the bug.
-		// biome-ignore lint/performance/noDelete: see note above
 		delete process.env.LOG_LEVEL;
 		const logger = createLogger("@bound/test", "TestComponent");
 

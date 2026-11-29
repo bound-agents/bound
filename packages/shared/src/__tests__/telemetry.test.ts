@@ -5,7 +5,7 @@ import {
 	MeterProvider,
 	PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
-import { BasicTracerProvider, InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter, TracerProvider } from "@opentelemetry/sdk-trace";
 import { counter, histogram, initTelemetry, shutdownTelemetry } from "../telemetry.js";
 
 const ENV_KEYS = [
@@ -196,7 +196,7 @@ describe("shared telemetry bootstrap", () => {
 	});
 
 	it("does not disable preexisting foreign providers", async () => {
-		const foreignTrace = new BasicTracerProvider();
+		const foreignTrace = new TracerProvider();
 		const foreignMetrics = new MeterProvider();
 		trace.setGlobalTracerProvider(foreignTrace);
 		metrics.setGlobalMeterProvider(foreignMetrics);

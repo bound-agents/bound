@@ -7,6 +7,7 @@ import { applySchema, claimLocalDurableWork, getDurableWork, insertDurableWork }
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { Logger } from "@bound/shared";
+
 type DurableRow = {
 	id: string;
 	kind: string;
@@ -15,9 +16,11 @@ type DurableRow = {
 	stream_id: string | null;
 	claim_state: string;
 };
+
 import { splitInferenceRequest } from "../inference-request-parts";
 import { RelayProcessor } from "../relay-processor";
 import { waitFor } from "./helpers";
+
 class MockBackend implements LLMBackend {
 	private responses: Array<() => AsyncGenerator<StreamChunk>> = [];
 	private callCount = 0;

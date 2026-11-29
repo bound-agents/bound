@@ -7,10 +7,10 @@
 import { describe, expect, it } from "bun:test";
 import type { LLMMessage } from "@bound/llm";
 import {
-	type FoldedLine,
-	MAX_FOLDED_LINE_CHARS,
 	dedupeFoldedLines,
+	type FoldedLine,
 	foldMessages,
+	MAX_FOLDED_LINE_CHARS,
 } from "../tool-cycle-fold.ts";
 
 // ---------------------------------------------------------------------------

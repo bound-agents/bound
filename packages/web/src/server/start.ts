@@ -1,15 +1,15 @@
 import type { Database } from "bun:sqlite";
 import type { TypedEventEmitter } from "@bound/shared";
 import { createLogger } from "@bound/shared";
-import { WsConnectionManager, createWsHandlers } from "@bound/sync";
+import { createWsHandlers, WsConnectionManager } from "@bound/sync";
 import type { SyncAppConfig, WebAppConfig } from "./index";
 import { createWebApp } from "./index";
 import type { EmitToolCancel, HandleMessageTracker } from "./lib/handler-types";
 import { hasLoopbackHostHeader, isLoopbackHost } from "./lib/loopback";
 import { instrumentSyncWebSocketHandlers } from "./sync-websocket-lifecycle.js";
-import { MAX_WEBHOOK_BODY_BYTES, handleWebhookRequest } from "./webhook-handler.js";
-import { createWebSocketHandler } from "./websocket";
+import { handleWebhookRequest, MAX_WEBHOOK_BODY_BYTES } from "./webhook-handler.js";
 import type { ConnectionRegistry } from "./websocket";
+import { createWebSocketHandler } from "./websocket";
 
 const logger = createLogger("@bound/web", "server-start");
 const UNSAFE_WEB_BIND_OVERRIDE = "BOUND_ALLOW_UNSAFE_WEB_BIND";

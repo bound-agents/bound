@@ -12,16 +12,16 @@ import { createConnectorHandle } from "../connector-handle.js";
 import { createConnectorTool } from "../connector-tool.js";
 import { createDiscordServer } from "../connectors/discord-server.js";
 import {
+	assertDeliveryOffered,
 	DEFAULT_HEARTBEAT_MS,
 	EVENTS_EXTENSION_ID,
 	EventsErrorCode,
+	grantHeartbeatMs,
 	MAX_HEARTBEAT_MS,
 	MIN_HEARTBEAT_MS,
-	SUBSCRIPTION_ID_META,
-	assertDeliveryOffered,
-	grantHeartbeatMs,
 	normalizeCursor,
 	readSubscriptionId,
+	SUBSCRIPTION_ID_META,
 } from "../events-protocol.js";
 import { PlatformMcpRegistry } from "../mcp-registry.js";
 import { isSubscriptionRejected } from "../subscription-errors.js";
@@ -158,9 +158,6 @@ async function connectDiscord(config: PlatformConnectorConfig = { allowed_users:
 		},
 	);
 	await client.connect(clientTransport);
-	// Spend request id 0: the SDK's server-side cancel handler ignores a
-	// falsy requestId, so a stream opened as id 0 could never be cancelled.
-	await client.discover();
 	return { server, client, discord, handle };
 }
 

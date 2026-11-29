@@ -21,6 +21,7 @@ import { upsertWaiter } from "./mcp-auth/waiters";
 import type { MCPClient } from "./mcp-client";
 import { type EligibleHost, findEligibleHosts, routeRelayRequest } from "./relay-router";
 import { persistBinaryResource } from "./tool-result-images";
+
 /**
  * Cap a description string to maxLen characters, truncating with "…" if needed.
  */
@@ -429,7 +430,7 @@ export async function generateMCPCommands(
 				// Dynamic client lookup: resolve client from the shared map at dispatch
 				// time so that hot-reloaded clients are used without re-registering commands.
 				const currentClient = clients.get(serverName);
-				if (!currentClient || !currentClient.isConnected()) {
+				if (!currentClient?.isConnected()) {
 					return {
 						stdout: "",
 						stderr: `Server "${serverName}" is not connected. It may have been removed or failed to reconnect.\n`,

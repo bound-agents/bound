@@ -1,4 +1,4 @@
-import { type Page, expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { json } from "./helpers/mocks";
 
 // The thread header's status chip, "Thinking…" label, and Cancel button are

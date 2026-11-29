@@ -19,8 +19,8 @@ import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
 import { ensureKeypair } from "../crypto.js";
 import { clearColumnCache } from "../reducers.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
 import type { ConsistencyEntry } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 import { createSyncTestSchema } from "./test-harness.js";
 

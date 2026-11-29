@@ -51,7 +51,7 @@ function insertMessage(
 	},
 ) {
 	const id = opts?.id ?? randomUUID();
-	const ts = opts?.timestamp ?? new Date(new Date().getTime() + (opts?.offset ?? 0)).toISOString();
+	const ts = opts?.timestamp ?? new Date(Date.now() + (opts?.offset ?? 0)).toISOString();
 	db.run(
 		"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		[id, threadId, role, content, opts?.model_id ?? null, opts?.tool_name ?? null, ts, ts, "local"],

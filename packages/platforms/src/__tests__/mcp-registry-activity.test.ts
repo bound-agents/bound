@@ -8,8 +8,8 @@ import { z } from "zod";
 import { type ConnectorHandleRecord, createConnectorHandle } from "../connector-handle.js";
 import {
 	ACTIVITY_NOTIFICATION,
-	EVENTS_EXTENSION_ID,
 	activityNotificationParamsSchema,
+	EVENTS_EXTENSION_ID,
 } from "../events-protocol.js";
 import { PlatformMcpRegistry } from "../mcp-registry.js";
 

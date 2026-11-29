@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applySchema, createDatabase, insertRow, updateRowIf } from "@bound/core";
 import type { AppContext } from "@bound/core";
+import { applySchema, createDatabase, insertRow, updateRowIf } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 
 describe("Lease CAS guards (AC3.3)", () => {

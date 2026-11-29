@@ -2,13 +2,13 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import {
+	allowlistSchema,
 	type CommandRegistryEntry,
+	createLogger,
 	type Logger,
 	type ModelBackendsConfig,
-	TypedEventEmitter,
-	allowlistSchema,
-	createLogger,
 	modelBackendsSchema,
+	TypedEventEmitter,
 } from "@bound/shared";
 import type { OptionalConfigs, RequiredConfig } from "./config-loader";
 import { loadOptionalConfigs, loadRequiredConfigs } from "./config-loader";

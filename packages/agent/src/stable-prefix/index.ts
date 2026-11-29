@@ -5,12 +5,12 @@
  * influence the byte output.
  */
 
+export { StableSubsectionCache, sharedStableSubsectionCache } from "./cache";
 export { loadClusterModels, projectStableVolatileInputs } from "./collect";
 export { composeStableVolatileSubsection } from "./compose";
 export {
-	STABLE_PREFIX_DRIFT_VERSION,
 	hashStableVolatileInputs,
 	hashSystemPromptString,
+	STABLE_PREFIX_DRIFT_VERSION,
 } from "./hash";
-export { StableSubsectionCache, sharedStableSubsectionCache } from "./cache";
 export type { ClusterModelView } from "./types";

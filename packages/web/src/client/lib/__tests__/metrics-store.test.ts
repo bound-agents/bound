@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import type { MetricsResponse } from "../../../server/routes/metrics";
-import { MetricsStore, providerRows } from "../metrics-store";
 import type { FetchFn } from "../metrics-store";
+import { MetricsStore, providerRows } from "../metrics-store";
 
 function makeMetricsResponse(overrides?: Partial<MetricsResponse>): MetricsResponse {
 	return {

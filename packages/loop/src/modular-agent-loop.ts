@@ -1,6 +1,6 @@
 import type { ContentBlock, LLMMessage, StreamChunk, ToolDefinition } from "@bound/llm";
 import { counter, histogram, upDownCounter } from "@bound/shared";
-import { type Span, SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
 	getLlmStatusCode,
 	isConnectionLevelError,
@@ -23,9 +23,9 @@ import {
 } from "./loop-guards";
 import { withSilenceTimeout } from "./silence-timeout";
 import {
+	hasUnparseableArgs,
 	type ParsedResponse,
 	type ParsedToolCall,
-	hasUnparseableArgs,
 	parseResponseChunks,
 } from "./stream-parser";
 import {

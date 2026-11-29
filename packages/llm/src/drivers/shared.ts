@@ -1,5 +1,5 @@
-import { type Logger, counter, histogram, parseDurationMs } from "@bound/shared";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { counter, histogram, type Logger, parseDurationMs } from "@bound/shared";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { type MapChunksOptions, mapChunks, mapError } from "../bridge";
 import { isEncryptedReasoningRejection } from "../bridge/request-diagnostics";
 import { createLoggingFetch } from "../fetch-logger";

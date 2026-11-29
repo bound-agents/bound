@@ -41,12 +41,17 @@ import type {
 } from "../types";
 import { LLMError } from "../types";
 import {
+	fetchUmansModelMetadata,
+	fetchUmansUsage,
 	UMANS_ANTHROPIC_BASE,
 	type UmansModelMeta,
 	type UmansUsage,
-	fetchUmansModelMetadata,
-	fetchUmansUsage,
 } from "../umans-metadata";
+import {
+	type CacheFieldDecision,
+	CacheFieldRecoveryState,
+	withCacheFieldRecovery,
+} from "./cache-field-recovery";
 import {
 	EMPTY_COMPLETION_MAX_RETRIES,
 	mapProviderStream,
@@ -55,11 +60,6 @@ import {
 	withEmptyRetry,
 } from "./shared";
 
-import {
-	type CacheFieldDecision,
-	CacheFieldRecoveryState,
-	withCacheFieldRecovery,
-} from "./cache-field-recovery";
 const PROVIDER_NAME = "umans";
 /** Pro-safe default until the lineup fetch sets the real account limit. */
 const DEFAULT_CONCURRENCY = 3;

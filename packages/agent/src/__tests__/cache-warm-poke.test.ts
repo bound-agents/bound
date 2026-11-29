@@ -4,9 +4,9 @@ import { applyMetricsSchema, applySchema, insertRow, recordTurn } from "@bound/c
 import fc from "fast-check";
 import { CACHE_TTL_MS } from "../cache-prediction";
 import {
-	WARM_POKE_MARKER,
 	isWarmPokeNotificationPayload,
 	selectWarmPokeTargets,
+	WARM_POKE_MARKER,
 } from "../cache-warm-poke";
 
 const TTL = CACHE_TTL_MS["1h"];

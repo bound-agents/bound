@@ -4,18 +4,18 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
 import type { AppContext, EventBusImpl } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { MainAgentLoop } from "../agent-loop";
 
 // Mock LLM Backend that returns configurable responses
@@ -118,7 +118,7 @@ describe("LLM Driver Spans (OTEL)", () => {
 	let threadId: string;
 	let userId: string;
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeAll(async () => {
 		tmpDir = mkdtempSync(join(tmpdir(), "llm-driver-spans-test-"));
@@ -148,8 +148,9 @@ describe("LLM Driver Spans (OTEL)", () => {
 		// (telemetry.ts) — the llm-driver.chat span relies on the ambient
 		// loop.turn span as its parent.
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		trace.setGlobalTracerProvider(provider);
 		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 	});
@@ -269,7 +270,7 @@ describe("LLM Driver Spans (OTEL)", () => {
 		// The discrete agent-loop.llm-call phase span was removed when the loop
 		// core moved to @bound/loop; the driver span now nests directly under the
 		// turn span (loop.turn) via the ambient turn context.
-		expect(driverSpan?.parentSpanId).toBe(turnSpan?.spanContext().spanId);
+		expect(driverSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
 	});
 
 	it("should record llm-driver.chat attributes (model, provider)", async () => {

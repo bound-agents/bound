@@ -3,11 +3,11 @@ import { encryptBody } from "../encryption.js";
 import {
 	type ChangelogAckPayload,
 	type ChangelogPushPayload,
+	decodeFrame,
 	type ErrorPayload,
+	encodeFrame,
 	type RelayAckPayload,
 	WsMessageType,
-	decodeFrame,
-	encodeFrame,
 } from "../ws-frames.js";
 
 describe("ws-frames module", () => {

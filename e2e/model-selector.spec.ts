@@ -1,10 +1,10 @@
-import { type Page, expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { assertInViewport, assertNoLayoutShift, assertNotClipped } from "./helpers/geometry";
 import {
-	type RoutingFixture,
 	clusterDefaults,
 	json,
 	mockAmbient,
+	type RoutingFixture,
 	routingFixture,
 	statusModels,
 } from "./helpers/mocks";

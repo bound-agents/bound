@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
 import type { AppContext } from "@bound/core";
+import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
 import type { BackendConfig, LLMBackend, ModelDeclinedOutcome, StreamChunk } from "@bound/llm";
 import { LLMError, LLMRefusalError, ModelRouter, makeRouteId } from "@bound/llm";
 import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY } from "@bound/shared";

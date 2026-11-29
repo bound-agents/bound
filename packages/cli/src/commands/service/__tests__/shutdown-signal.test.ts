@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { RESTART_EXIT_CODE } from "../exit-codes";
-import { type ShutdownSignalDeps, installShutdownSignals } from "../shutdown-signal";
+import { installShutdownSignals, type ShutdownSignalDeps } from "../shutdown-signal";
 
 function fakeDeps(overrides: Partial<ShutdownSignalDeps> = {}) {
 	const listeners = new Map<string, Set<() => void>>();

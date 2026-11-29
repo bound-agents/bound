@@ -19,7 +19,7 @@
  * `timeout`.
  */
 import { spawnSync } from "node:child_process";
-import { constants, accessSync, statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, sep } from "node:path";
 
 /** The SDK's `BwrapVersionResult` shape (`_mapBwrapHelperResult` output). */

@@ -7,16 +7,16 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { InvalidPromptError, generateText } from "ai";
+import { generateText, modelMessageSchema } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import {
 	ANTHROPIC_ENVELOPE,
 	BEDROCK_PERMISSIVE_ENVELOPE,
 	MAX_TOOL_USE_ID_LENGTH,
-	OPENAI_RESPONSES_ENVELOPE,
-	PERMISSIVE_ENVELOPE,
 	mapChunks,
 	mapError,
+	OPENAI_RESPONSES_ENVELOPE,
+	PERMISSIVE_ENVELOPE,
 	sanitizeToolNameForEnvelope,
 	sanitizeToolUseId,
 	toModelMessages,
@@ -2750,11 +2750,10 @@ describe("toModelMessages — tool_result with non-text content", () => {
 describe("toModelMessages — ai@7 prompt-schema compatibility", () => {
 	// Regression (thread 10e34ac9, 2026-10-10): tool_result image/document
 	// blocks were emitted as ai@6-era {type:"media"} items, which ai@7's
-	// ModelMessage[] prompt schema rejects. Validation fails inside
-	// generateText BEFORE any provider call, and because the block lives in
-	// persisted history, every subsequent assembly re-failed — the thread
-	// wedged permanently across model switches. These tests drive the real
-	// prompt validator (generateText + a mock model), not shape-pinning.
+	// ModelMessage[] schema rejects. Older ai@7 releases enforced that schema
+	// inside generateText; 7.0.184 passes tool-result content through
+	// unvalidated, so these tests check the SDK's exported modelMessageSchema
+	// directly and drive generateText for the end-to-end path.
 	it("tool_result file items pass the SDK's real prompt validation (generateText)", async () => {
 		const data = Buffer.from("png-bytes").toString("base64");
 		const messages = toModelMessages([
@@ -2786,15 +2785,16 @@ describe("toModelMessages — ai@7 prompt-schema compatibility", () => {
 
 		const result = await generateText({ model, messages });
 		expect(result.text).toBe("ok");
-		// The prompt reached doGenerate — i.e. it passed validatePrompt's
-		// ModelMessage[] schema gate inside generateText.
 		expect(model.doGenerateCalls).toHaveLength(1);
+		for (const message of messages) {
+			expect(modelMessageSchema.safeParse(message).success).toBe(true);
+		}
 	});
 
 	// Control: the exact ai@6 shape this regression replaced must keep
 	// failing the schema, so the test above stays a real guard rather than
 	// a tautology if the bridge ever regresses back to {type:"media"}.
-	it("control: a {type:'media'} tool-result item fails the SDK's prompt validation", async () => {
+	it("control: a {type:'media'} tool-result item fails the SDK's ModelMessage schema", () => {
 		const messages = toModelMessages([
 			{ role: "user", content: "go" },
 			{
@@ -2812,18 +2812,7 @@ describe("toModelMessages — ai@7 prompt-schema compatibility", () => {
 			value: [{ type: "media", data: "aGk=", mediaType: "image/png" }],
 		};
 
-		const model = new MockLanguageModelV4({
-			doGenerate: async () => ({
-				content: [{ type: "text", text: "ok" }],
-				finishReason: { unified: "stop", raw: "stop" },
-				usage: {
-					inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
-					outputTokens: { total: 1, text: 1, reasoning: 0 },
-				},
-			}),
-		});
-
-		expect(generateText({ model, messages })).rejects.toThrow(InvalidPromptError);
+		expect(modelMessageSchema.safeParse(tool).success).toBe(false);
 	});
 });
 describe("toModelMessages — cache marker", () => {

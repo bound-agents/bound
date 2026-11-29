@@ -12,9 +12,9 @@
 
 import { describe, expect, it } from "bun:test";
 import {
-	THINK_TOOL_FORCE_AFTER,
 	countToolCallsSinceThink,
 	resolveThinkToolChoice,
+	THINK_TOOL_FORCE_AFTER,
 } from "../think-tool-force";
 
 /** A `tool_call`-role message's persisted content: ContentBlock[] JSON. */

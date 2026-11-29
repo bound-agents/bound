@@ -22,8 +22,8 @@
  */
 
 export {
-	tieredHistoryTruncation,
-	RECENT_RATIO,
-	MIDDLE_RATIO,
 	ANCIENT_RATIO,
+	MIDDLE_RATIO,
+	RECENT_RATIO,
+	tieredHistoryTruncation,
 } from "./tier-allocation";

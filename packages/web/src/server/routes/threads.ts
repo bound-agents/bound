@@ -1,3 +1,6 @@
+import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { loadAgentName } from "@bound/agent";
 import {
 	countThreadsDirectory,
 	findAgentById,
@@ -15,12 +18,8 @@ import {
 	sumTurnCostByThreadAndDirectChildren,
 	updateRow,
 } from "@bound/core";
-
-import type { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
-import { loadAgentName } from "@bound/agent";
 import type { StatusForwardPayload, Thread } from "@bound/shared";
-import { NON_USER_FACING_INTERFACES, createLogger } from "@bound/shared";
+import { createLogger, NON_USER_FACING_INTERFACES } from "@bound/shared";
 import { Hono } from "hono";
 
 const logger = createLogger("@bound/web", "threads-routes");

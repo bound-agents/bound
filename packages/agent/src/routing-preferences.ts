@@ -73,7 +73,7 @@ export function resolveStickyRoute(input: {
 	nowMs: number;
 }): StickyDecision {
 	const { priorTurn, requestedModel, eligibleRouteIds, cacheWindowMsByRoute, nowMs } = input;
-	if (!priorTurn || !priorTurn.routeId) {
+	if (!priorTurn?.routeId) {
 		return { kind: "ranked", reason: "no-prior-turn" };
 	}
 

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY, ROUTING_MODEL_ROLES_KEY } from "@bound/shared";
 import type { NormalizeKeyFn } from "@bound/shared";
+import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY, ROUTING_MODEL_ROLES_KEY } from "@bound/shared";
 import { insertRow, softDelete } from "../../../change-log";
 import { applyMetricsSchema } from "../../../metrics-schema";
 import { applySchema } from "../../../schema";

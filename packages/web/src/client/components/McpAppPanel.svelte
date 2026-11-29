@@ -10,9 +10,9 @@
 	import { client } from "../lib/bound";
 	import {
 		type AppBridgeCallbacks,
-		type ContainerState,
-		appSupportsFullscreen,
 		applyViewportBudget,
+		appSupportsFullscreen,
+		type ContainerState,
 		formatAppContentToMessage,
 		getUiResource,
 		mountApp,

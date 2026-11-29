@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import type { BoundClient } from "@bound/client";
 import type { WsStreamChunk } from "@bound/shared";
 import { AcpSession, type AcpSessionDeps } from "../acp/session";
@@ -23,7 +22,7 @@ function makeConn() {
 			permissionRequests.push(params);
 			return permissionOutcome;
 		},
-	} as unknown as Pick<AgentSideConnection, "sessionUpdate" | "requestPermission">;
+	} as unknown as AcpSessionDeps["conn"];
 	return {
 		conn,
 		updates,

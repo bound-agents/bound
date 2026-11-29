@@ -1,14 +1,14 @@
 import {
-	type SerializedSpan,
 	extractTraceContext,
+	type SerializedSpan,
 	serializeReadableSpan,
 } from "@bound/shared/trace-collector";
-import { SpanKind, SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 
 export interface ClientToolTracingResult<T> {
 	result: T;
@@ -24,7 +24,7 @@ export interface WrapToolCallOptions {
 /**
  * A long-lived client-side tracing session, scoped to one WebSocket connection.
  *
- * The session owns a single `BasicTracerProvider` for the connection's lifetime
+ * The session owns a single `TracerProvider` for the connection's lifetime
  * — providers are expensive to construct, so we don't recreate one per call —
  * but emits no spans of its own. Each `wrapToolCall` extracts the server's
  * SpanContext from the carrier and parents `client-tool.execute` directly under
@@ -53,8 +53,9 @@ export interface ClientTracingSession {
 
 export function createClientTracingSession(): ClientTracingSession {
 	const exporter = new InMemorySpanExporter();
-	const provider = new BasicTracerProvider();
-	provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+	const provider = new TracerProvider({
+		spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+	});
 	const tracer = provider.getTracer("bound.client-tool");
 
 	let sessionEnded = false;

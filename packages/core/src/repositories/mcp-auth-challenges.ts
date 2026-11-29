@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { BOUND_NAMESPACE, type Result, deterministicUUID, err, ok } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, err, ok, type Result } from "@bound/shared";
 import { insertRow, updateRow } from "../change-log";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 

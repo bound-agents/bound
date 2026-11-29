@@ -27,15 +27,6 @@ import {
 	updateRow,
 	withTx,
 } from "@bound/core";
-import type { YardExecutionEvent } from "@bound/shared";
-import {
-	appendToolDuration,
-	capToolResultContent,
-	extractTraceContext,
-	formatFileAttachment,
-	getTraceExporter,
-	reExportSpans,
-} from "@bound/shared";
 import type {
 	Logger,
 	Message,
@@ -43,6 +34,15 @@ import type {
 	StatusForwardPayload,
 	TypedEventEmitter,
 	WsStreamChunk,
+	YardExecutionEvent,
+} from "@bound/shared";
+import {
+	appendToolDuration,
+	capToolResultContent,
+	extractTraceContext,
+	formatFileAttachment,
+	getTraceExporter,
+	reExportSpans,
 } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import type { ServerWebSocket } from "bun";

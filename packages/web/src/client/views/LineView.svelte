@@ -16,15 +16,15 @@
 	import { fmtHhmm, formatRelativeTime } from "../lib/format-time";
 	import type { McpAppHost } from "../lib/mcp-app-host";
 	import {
-		type McpAppInstanceMap,
 		instancesForThread,
+		type McpAppInstanceMap,
 		mcpAppHost,
 		mcpAppInstances,
 		reconstructInstancesFromMessages,
 	} from "../lib/mcp-app-store";
 	import { contentPreviewText } from "../lib/message-grouping";
 	import { getLineColor, getLineName } from "../lib/metro-lines";
-	import { type ModelLabels, buildModelLabels, parseRouteId } from "../lib/model-labels";
+	import { buildModelLabels, type ModelLabels, parseRouteId } from "../lib/model-labels";
 	import { modelStore } from "../lib/modelStore";
 	import { navigateTo } from "../lib/router";
 	import {
@@ -35,9 +35,9 @@
 	import { MAX_THREAD_TITLE_LENGTH, resolveTitleEdit } from "../lib/thread-title";
 	import {
 		EMPTY_YARD_STATE,
-		type YardExecutionState,
 		reconcileYardExecutions,
 		reduceYardExecution,
+		type YardExecutionState,
 	} from "../lib/yard-execution";
 	import { shouldClearWaiting } from "../utils/waiting";
 
@@ -638,7 +638,7 @@
 			explanation: string | null;
 		} | null => {
 			const t = latestTurn;
-			if (!t || !t.substituted_from) return null;
+			if (!t?.substituted_from) return null;
 			const refusal = t.attempts?.find((a) => a.outcome === "refusal");
 			return {
 				original: t.substituted_from,

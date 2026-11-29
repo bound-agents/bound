@@ -66,14 +66,14 @@ export function createModelCommandSpec(deps: PlatformCommandHandlerDeps): Platfo
 					return false;
 				}
 			});
-			if (!handle || !handle.task_id) {
+			if (!handle?.task_id) {
 				throw new Error(
 					`No event subscription is bound to this channel (${invocation.channel_id}). Attach one first, then /model applies to its thread.`,
 				);
 			}
 
 			const task = findTaskById(db, handle.task_id);
-			if (!task || !task.thread_id) {
+			if (!task?.thread_id) {
 				throw new Error(`No task/thread found for subscription ${handle.id}`);
 			}
 			const threadId = task.thread_id;

@@ -1,36 +1,34 @@
 import type { Database, Statement } from "bun:sqlite";
 import {
-	DURABLE_WORK_MAX_ATTEMPTS,
-	type DurableWorkRow,
-	InvalidDurableWorkRowError,
-	LOCAL_WORK_TARGET,
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
+	CONSISTENCY_TABLES,
+	type ConsistencyEntry,
+	computeTableStateDigest,
+	createChangeLogEntry,
+	DURABLE_WORK_MAX_ATTEMPTS,
+	type DurableWorkRow,
 	deadLetterExpiredDurableWork,
 	findAdvisoryById,
 	findChangeLogEntryByHlc,
 	findConnectorHandleForSyncNotification,
 	findHostWorkSpoolCapabilityById,
 	findMessageForSyncBroadcast,
+	getBackfillableEntriesSorted,
+	getBackfillablePksSorted,
+	getCachedRowStateHashes,
+	getPkColumn as getPkColumnTyped,
+	InvalidDurableWorkRowError,
 	insertDurableWork,
+	isTableStateDigest,
+	LOCAL_WORK_TARGET,
+	mergeDiffEntries,
+	mergeDiffPks,
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
 	reclassifyTransferExhaustedDeadLetters,
 	rollbackUnsentDurableWorkTransfer,
 	sweepStaleTransferringDurableWork,
-} from "@bound/core";
-import {
-	CONSISTENCY_TABLES,
-	type ConsistencyEntry,
-	computeTableStateDigest,
-	createChangeLogEntry,
-	getBackfillableEntriesSorted,
-	getBackfillablePksSorted,
-	getCachedRowStateHashes,
-	getPkColumn as getPkColumnTyped,
-	isTableStateDigest,
-	mergeDiffEntries,
-	mergeDiffPks,
 	syncableWhereClause,
 	validateColumnName,
 } from "@bound/core";
@@ -43,12 +41,12 @@ import type {
 	TypedEventEmitter,
 } from "@bound/shared";
 import {
-	HLC_ZERO,
 	buildAdvisoryChangedEvent,
 	classifyAppliedAdvisory,
 	createScopedTraceCollector,
 	generateHlc,
 	getTraceExporter,
+	HLC_ZERO,
 	reExportSpans,
 } from "@bound/shared";
 import { getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
@@ -86,7 +84,7 @@ import type {
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
 } from "./ws-frames.js";
-import { WsMessageType, encodeFrame } from "./ws-frames.js";
+import { encodeFrame, WsMessageType } from "./ws-frames.js";
 
 const MAX_FORWARDED_TRACE_DATA_BYTES = 64 * 1024;
 const MAX_FORWARDED_TRACE_SPANS = 4;
@@ -328,8 +326,6 @@ export class WsTransport {
 	private peerConnections: Map<string, PeerConnection> = new Map();
 	private changelogWrittenListener:
 		((event: { hlc: string; tableName: string; siteId: string }) => void) | null = null;
-	private relayOutboxWrittenListener:
-		((event: { id: string; target_site_id: string }) => void) | null = null;
 	private durableWorkWrittenListener:
 		((event: { id: string; target_site_id: string }) => void) | null = null;
 	/** Periodic stale durable-work recovery sweep (R-DW10/R-DW11 running-process leg). */

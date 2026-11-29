@@ -48,7 +48,7 @@ export function readDurableResponseEntry(
 	const row = claimed[0];
 	// Lost the claim race (another reader took it) — treat as not-yet-available;
 	// the winning reader delivers it.
-	if (!row || !row.claim_token) return null;
+	if (!row?.claim_token) return null;
 	const token = row.claim_token;
 	return {
 		id: row.id,

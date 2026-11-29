@@ -50,8 +50,8 @@ import { context } from "@opentelemetry/api";
 import { streamText } from "ai";
 import {
 	ANTHROPIC_ENVELOPE,
-	OPENAI_RESPONSES_ENVELOPE,
 	isResponsesInputRejection,
+	OPENAI_RESPONSES_ENVELOPE,
 	summarizeRequestShape,
 	toModelMessages,
 	toToolSet,
@@ -75,16 +75,16 @@ import {
 	serverToolsRanInChunks,
 } from "./credit-redemption-config";
 import {
-	EMPTY_COMPLETION_MAX_RETRIES,
 	bindAsyncIterable,
 	buildReasoningOrigin,
+	EMPTY_COMPLETION_MAX_RETRIES,
 	mapProviderStream,
 	quantizeCacheTtl,
 	resolveProviderFetch,
 	withEmptyRetry,
 	withEncryptedReasoningRetry,
 } from "./shared";
-import { type SigV4Credentials, createSigV4Fetch } from "./sigv4-fetch";
+import { createSigV4Fetch, type SigV4Credentials } from "./sigv4-fetch";
 
 /** SigV4 service name for the Bedrock mantle endpoint. */
 const MANTLE_SIGV4_SERVICE = "bedrock";

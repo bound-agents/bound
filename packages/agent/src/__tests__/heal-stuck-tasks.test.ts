@@ -11,8 +11,8 @@ import { cleanupTmpDir } from "@bound/shared/test-utils";
 import {
 	DEFERRED_MAX_RETRIES,
 	DEFERRED_RETRY_BACKOFF_MS_DEFAULT,
-	STUCK_THRESHOLD,
 	healStuckTasks,
+	STUCK_THRESHOLD,
 } from "../scheduler";
 
 describe("healStuckTasks", () => {

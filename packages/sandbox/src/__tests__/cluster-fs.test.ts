@@ -511,6 +511,15 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		const readOnly = [
 			"ensureParentDirs", // private helper, only reached through wrapped mutators
 			"materializeLazy", // caches bytes a lazy entry already denotes
+			"setEntry", // private helper, only reached through wrapped mutators
+			"deleteEntry", // private helper, only reached through wrapped mutators
+			"assertCanAllocate", // private storage-quota check
+			"contentByteLength", // private storage accounting
+			"storedByteLength", // private storage accounting
+			"wouldReleaseBytes", // private storage accounting
+			"materializedContent", // private read of an entry's bytes
+			"identityFor", // private hard-link identity lookup
+			"readFileBytes",
 			"readFile",
 			"readFileBuffer",
 			"exists",
@@ -530,6 +539,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			"writeFileSync",
 			"writeFileLazy",
 			"appendFile",
+			"createExclusive",
 			"mkdir",
 			"mkdirSync",
 			"rm",

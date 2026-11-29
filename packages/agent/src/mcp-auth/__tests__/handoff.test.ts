@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { LOCAL_WORK_TARGET, applySchema } from "@bound/core";
+import { applySchema, LOCAL_WORK_TARGET } from "@bound/core";
 import { handoffIdempotencyKey, writeHandoff } from "../handoff";
 import type { ResolverAttempt } from "../resolver";
 

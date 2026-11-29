@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BunPlugin } from "bun";
 
 type SvelteCompiler = typeof import("svelte/compiler");
@@ -48,7 +48,23 @@ export function compileSvelteRunesModule(
 	const result = compileModule(js, { filename: path, generate: "client" });
 	return result.js.code;
 }
+function resolveXyflowSvelteEntry(root: string): string {
+	const pkgJson = Bun.resolveSync("@xyflow/svelte/package.json", join(root, "packages/web"));
+	return join(dirname(pkgJson), "dist/index.js");
+}
 
+/**
+ * Rewrite imports that Vite handles via custom export conditions (`"svelte"`)
+ * or asset loaders (`.css`), which Bun's default module resolver does not match.
+ */
+function rewriteTestOnlySvelteImports(code: string, root: string): string {
+	let next = code.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "");
+	if (next.includes("@xyflow/svelte")) {
+		const entry = JSON.stringify(resolveXyflowSvelteEntry(root));
+		next = next.replace(/from\s+["']@xyflow\/svelte["']/g, `from ${entry}`);
+	}
+	return next;
+}
 /**
  * svelte's server entry points (the package exports' `default` condition).
  * Bun's test runner resolves these where the Vite build resolves the
@@ -59,6 +75,7 @@ export function compileSvelteRunesModule(
  */
 export const SVELTE_SERVER_ENTRY =
 	/[\\/]svelte[\\/]src[\\/](store[\\/]|reactivity[\\/])?index-server\.js$/;
+const SVELTE_INIT_OPERATIONS = /[\\/]svelte[\\/]src[\\/]internal[\\/]init-operations\.js$/;
 
 /**
  * Compiles `.svelte` imports under `bun test`. Without it Bun's default file
@@ -73,8 +90,28 @@ export function svelteTestPlugin(root: string): BunPlugin {
 	return {
 		name: "bound-svelte-test",
 		setup(build) {
-			build.onLoad({ filter: SVELTE_SERVER_ENTRY }, () => ({
-				contents: 'export * from "./index-client.js";',
+			build.onLoad({ filter: SVELTE_INIT_OPERATIONS }, () => ({
+				// Svelte 5.59+ imports `svelte/internal/init-operations` at module load in
+				// every compiled component, reading `window` eagerly. Tests that import a
+				// component before `installDom()` (or without a DOM, e.g. plugin smoke tests)
+				// have no `window` yet; defer until `window` exists or `mount()` runs.
+				contents:
+					'import { init_operations } from "./client/dom/operations.js";\n' +
+					'if (typeof window !== "undefined") init_operations();\n',
+				loader: "js",
+			}));
+			build.onLoad({ filter: SVELTE_SERVER_ENTRY }, (args) => ({
+				contents:
+					args.path.includes("/store/") ||
+					args.path.includes("\\store\\") ||
+					args.path.includes("/reactivity/") ||
+					args.path.includes("\\reactivity\\")
+						? 'export * from "./index-client.js";'
+						: 'import { init_operations } from "./internal/client/dom/operations.js";\n' +
+							'import { hydrate as _hydrate, mount as _mount } from "./index-client.js";\n' +
+							'export * from "./index-client.js";\n' +
+							"export const mount = (...a) => { init_operations(); return _mount(...a); };\n" +
+							"export const hydrate = (...a) => { init_operations(); return _hydrate(...a); };\n",
 				loader: "js",
 			}));
 			build.onLoad({ filter: /\.svelte\.(js|ts)$/ }, async (args) => {
@@ -90,8 +127,9 @@ export function svelteTestPlugin(root: string): BunPlugin {
 			});
 			build.onLoad({ filter: /\.svelte$/ }, async (args) => {
 				const compile = await loadSvelteCompiler(root);
+				const compiled = compileSvelteModule(compile, args.path, readFileSync(args.path, "utf8"));
 				return {
-					contents: compileSvelteModule(compile, args.path, readFileSync(args.path, "utf8")),
+					contents: rewriteTestOnlySvelteImports(compiled, root),
 					loader: "js",
 				};
 			});

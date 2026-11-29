@@ -1,12 +1,12 @@
 export { assertSnapshot } from "../../test-helpers/snapshot";
 export {
-	makePinned,
-	makeSummary,
-	makeDetail,
-	makeStaleChild,
-	makeSiblingThread,
-	makeAppliedAdvisory,
-	makeFileMod,
-	makeTask,
 	type BuilderContext,
+	makeAppliedAdvisory,
+	makeDetail,
+	makeFileMod,
+	makePinned,
+	makeSiblingThread,
+	makeStaleChild,
+	makeSummary,
+	makeTask,
 } from "./builders";

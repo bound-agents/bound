@@ -13,8 +13,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { findModelRoutingRule } from "@bound/core";
-import { findClusterConfigValueByKey } from "@bound/core";
+import { findClusterConfigValueByKey, findModelRoutingRule } from "@bound/core";
 import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY } from "@bound/shared";
 
 /** The two request fields carrying the resolved fallback chain (R-RT18). */

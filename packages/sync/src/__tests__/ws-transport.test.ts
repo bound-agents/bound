@@ -11,7 +11,7 @@ import type {
 	RelayDeliverPayload,
 	RelaySendPayload,
 } from "../ws-frames.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 describe("MicrotaskCoalescer", () => {

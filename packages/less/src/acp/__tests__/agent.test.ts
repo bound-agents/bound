@@ -18,6 +18,21 @@ function flush(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 5));
 }
 
+/**
+ * Awaits a promise expected to reject and returns the rejection. Bun 1.4.5's
+ * `await expect(p).rejects.toThrow()` can pin the event loop when `p` settles
+ * from a MessageChannel task (the ACP SDK's `Connection.receive()`), so tests
+ * catch the rejection explicitly. See docs/gotchas.md.
+ */
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (err) {
+		return err;
+	}
+	throw new Error("expected promise to reject");
+}
+
 const PROTOCOL_VERSION = 1;
 
 async function newSession(mock: MockBoundClient) {
@@ -173,7 +188,7 @@ describe("BoundAcpAgent.prompt", () => {
 		mock.emitThreadStatus(sessionId, false);
 
 		// The failed turn surfaces as a JSON-RPC error, not a silent end_turn.
-		await expect(promptP).rejects.toThrow(/inference timed out/);
+		expect(String(await rejectionOf(promptP))).toMatch(/inference timed out/);
 
 		// And the alert text reached the editor as assistant content.
 		const texts = recording.notifications
@@ -216,6 +231,8 @@ describe("BoundAcpAgent.cancel", () => {
 		mock.emitThreadStatus(sessionId, true);
 
 		await agentProxy.cancel({ sessionId });
+		// session/cancel is a notification: it resolves once written, not handled.
+		await flush();
 		expect(mock.calls.cancelThread).toContain(sessionId);
 
 		mock.emitThreadStatus(sessionId, false);
@@ -283,13 +300,14 @@ describe("BoundAcpAgent.setSessionConfigOption", () => {
 			throw new Error("setSessionConfigOption not implemented");
 		}
 
-		await expect(
+		const err = await rejectionOf(
 			agentProxy.setSessionConfigOption({
 				sessionId,
 				configId: "mode",
 				value: "nonsense-mode",
 			}),
-		).rejects.toThrow();
+		);
+		expect(err).toBeDefined();
 	});
 });
 
@@ -307,9 +325,10 @@ describe("BoundAcpAgent.closeSession", () => {
 
 		expect(mock.calls.cancelThread).toContain(sessionId);
 		expect(mock.calls.unsubscribe).toContain(sessionId);
-		await expect(
+		const err = await rejectionOf(
 			agentProxy.prompt({ sessionId, prompt: [{ type: "text", text: "after close" }] }),
-		).rejects.toThrow("Unknown session");
+		);
+		expect(String(err)).toContain("Unknown session");
 
 		mock.emitThreadStatus(sessionId, false);
 		expect((await promptP).stopReason).toBe("cancelled");

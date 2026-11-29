@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createChangeLogEntry } from "@bound/core";
-import { counter, histogram } from "@bound/shared";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
+import { counter, histogram } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 
 const leadershipTransitions = counter("bound.platform.leadership.transitions", {

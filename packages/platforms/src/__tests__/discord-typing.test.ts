@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { Logger } from "@bound/shared";
-import { type TypingTracker, createTypingTracker } from "../connectors/discord-typing";
+import { createTypingTracker, type TypingTracker } from "../connectors/discord-typing";
 
 const debugLines: Array<{ msg: string; ctx: unknown }> = [];
 const logger: Logger = {

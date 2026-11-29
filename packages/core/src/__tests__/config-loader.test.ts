@@ -74,14 +74,12 @@ describe("Config Loader", async () => {
 			// expandEnvVars and skips the default branch. `delete` is the only correct way to
 			// make the env var actually absent; biome's auto-fix for noDelete would silently
 			// reintroduce the bug.
-			// biome-ignore lint/performance/noDelete: see note above
 			delete process.env.MISSING_VAR;
 			const result = expandEnvVars("prefix-${MISSING_VAR:-default}-suffix");
 			expect(result).toBe("prefix-default-suffix");
 		});
 
 		it("throws when env var missing and no default", async () => {
-			// biome-ignore lint/performance/noDelete: clearing process.env requires delete; see previous test
 			delete process.env.MISSING_VAR;
 			expect(() => expandEnvVars("${MISSING_VAR}")).toThrow();
 		});
@@ -407,7 +405,6 @@ export default { hub };`,
 		});
 
 		it("evaluates template literals in JavaScript source instead of treating them as env refs (#280)", async () => {
-			// biome-ignore lint/performance/noDelete: `process.env.X = undefined` stores the string "undefined"; only delete makes the var absent
 			delete process.env.id;
 			process.env.BOUND_JS_DISPLAY = "From Env";
 			writeFileSync(
@@ -426,7 +423,6 @@ export default {
 				expect(result.value.users.alice?.display_name).toBe("user-alice");
 				expect(result.value.users.bob?.display_name).toBe("prefix-From Env");
 			}
-			// biome-ignore lint/performance/noDelete: `process.env.X = undefined` stores the string "undefined"; only delete makes the var absent
 			delete process.env.BOUND_JS_DISPLAY;
 		});
 
@@ -446,7 +442,6 @@ export default {
 				expect(result.value.default_web_user).toBe("carol");
 				expect(result.value.users.carol?.display_name).toBe("Carol");
 			}
-			// biome-ignore lint/performance/noDelete: `process.env.X = undefined` stores the string "undefined"; only delete makes the var absent
 			delete process.env.BOUND_JSON_USER;
 		});
 

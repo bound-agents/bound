@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { claimDurableWorkByIds, listPendingIntakeDurableWorkForRef } from "@bound/core";
-import { escapeXmlAttr } from "@bound/shared";
 import type { Task } from "@bound/shared";
+import { escapeXmlAttr } from "@bound/shared";
 
 interface DurableWakeupClaim {
 	/** The durable_work row id that was claimed for this wakeup. */

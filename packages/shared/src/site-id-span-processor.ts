@@ -1,5 +1,5 @@
 import type { Context } from "@opentelemetry/api";
-import type { Span, SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import type { Span, SpanProcessor } from "@opentelemetry/sdk-trace";
 
 /**
  * Span attribute carrying the site ID of the host that executed the span (issue #152).

@@ -9,10 +9,10 @@ import { createRelayBackend } from "../relay-backend";
 import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types";
 import {
 	type JsonValue,
+	runYardProgram,
 	YardFatalDispatchError,
 	type YardHost,
 	type YardInferenceRequest,
-	runYardProgram,
 } from "../yard/driver";
 import { AUX_DISPATCH_REASON_KEY, AUX_DISPATCH_REJECTED_KEY } from "./aux-dispatch-rejection";
 import { defineToolSchema } from "./tool-schema";

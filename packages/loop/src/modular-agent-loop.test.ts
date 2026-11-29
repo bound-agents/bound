@@ -9,10 +9,10 @@ import {
 import type { ContextDebugInfo } from "@bound/shared";
 import { trace } from "@opentelemetry/api";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import type { LoopContextAssemblyResult, LoopModelResolution, LoopTurnMetrics } from "./extensions";
 import {
 	type LoopToolExecutionBatch,
@@ -251,13 +251,14 @@ function makeHarness(
 
 describe("ModularAgentLoop provider attempts", () => {
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeEach(() => {
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register();
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		trace.setGlobalTracerProvider(provider);
 	});
 
 	afterEach(async () => {

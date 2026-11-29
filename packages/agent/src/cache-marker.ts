@@ -640,7 +640,7 @@ export function stripCacheMarkersIfUnsupported(
 	messages: LLMMessage[],
 	caps: CacheMarkerCaps | undefined,
 ): LLMMessage[] {
-	if (!caps || caps.prompt_caching !== false) return messages;
+	if (caps?.prompt_caching !== false) return messages;
 	if (!messages.some((m) => m.role === "cache")) return messages;
 	return messages.filter((m) => m.role !== "cache");
 }

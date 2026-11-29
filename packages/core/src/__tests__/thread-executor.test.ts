@@ -7,8 +7,8 @@ import type { Logger } from "@bound/shared";
 import { createDatabase } from "../database";
 import { acknowledgeBatch, claimPending, enqueueMessage } from "../dispatch";
 import { applySchema } from "../schema";
-import { ThreadExecutor } from "../thread-executor";
 import type { ExecutorRunResult } from "../thread-executor";
+import { ThreadExecutor } from "../thread-executor";
 
 let db: ReturnType<typeof createDatabase>;
 let dbPath: string;

@@ -15,13 +15,13 @@ import { ensureKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
 import { WsSyncClient } from "../ws-client.js";
-import { WsMessageType, decodeFrame, encodeFrame } from "../ws-frames.js";
 import type {
 	SnapshotBeginPayload,
 	SnapshotChunkPayload,
 	SnapshotEndPayload,
 } from "../ws-frames.js";
-import { type WsTestCluster, createWsTestCluster } from "./test-harness.js";
+import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
+import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
 	return randomBytes(6).toString("hex");

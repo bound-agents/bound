@@ -1,5 +1,5 @@
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
-import { type QuickJSHandle, newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
+import { newQuickJSWASMModuleFromVariant, type QuickJSHandle } from "quickjs-emscripten-core";
 
 // One singleton module per daemon process, matching getQuickJS()'s old
 // behavior while using a bundle-safe variant. Individual Yard invocations

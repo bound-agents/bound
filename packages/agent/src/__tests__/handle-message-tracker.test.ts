@@ -2,21 +2,22 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test"
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	type ReadableSpan,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
-import { HandleMessageTracker, extractInboundTurnContext } from "../handle-message-tracker";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
+import { extractInboundTurnContext, HandleMessageTracker } from "../handle-message-tracker";
 
 describe("HandleMessageTracker", () => {
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeAll(() => {
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		trace.setGlobalTracerProvider(provider);
 	});
 
@@ -88,7 +89,7 @@ describe("HandleMessageTracker", () => {
 		expect(turn).toBeDefined();
 		expect(dispatch).toBeDefined();
 		expect(dispatch?.spanContext().traceId).toBe(turn?.spanContext().traceId);
-		expect(dispatch?.parentSpanId).toBe(turn?.spanContext().spanId);
+		expect(dispatch?.parentSpanContext?.spanId).toBe(turn?.spanContext().spanId);
 	});
 
 	it("parallel dispatches share the same parent turn span", () => {
@@ -102,7 +103,7 @@ describe("HandleMessageTracker", () => {
 
 		const dispatches = findSpans("tool.dispatch");
 		expect(dispatches.length).toBe(2);
-		const parentIds = new Set(dispatches.map((s) => s.parentSpanId));
+		const parentIds = new Set(dispatches.map((s) => s.parentSpanContext?.spanId));
 		expect(parentIds.size).toBe(1);
 	});
 
@@ -231,7 +232,7 @@ describe("HandleMessageTracker", () => {
 			tracker.closeTurn("thread-1");
 			const turn = findSpans("agent.handle-message")[0];
 			expect(turn).toBeDefined();
-			expect(turn?.parentSpanId).toBeUndefined();
+			expect(turn?.parentSpanContext?.spanId).toBeUndefined();
 			expect(turn?.spanContext().traceId).not.toBe(ambient.spanContext().traceId);
 		} finally {
 			context.disable();
@@ -246,7 +247,7 @@ describe("HandleMessageTracker", () => {
 		tracker.closeTurn("thread-1");
 		const turn = findSpan("agent.handle-message");
 		expect(turn?.spanContext().traceId).toBe(inbound.spanContext().traceId);
-		expect(turn?.parentSpanId).toBe(inbound.spanContext().spanId);
+		expect(turn?.parentSpanContext?.spanId).toBe(inbound.spanContext().spanId);
 	});
 
 	for (const [label, carrier] of [
@@ -271,7 +272,7 @@ describe("HandleMessageTracker", () => {
 				tracker.closeTurn("thread-1");
 				const turn = findSpans("agent.handle-message")[0];
 				expect(turn).toBeDefined();
-				expect(turn?.parentSpanId).toBeUndefined();
+				expect(turn?.parentSpanContext?.spanId).toBeUndefined();
 				expect(turn?.spanContext().traceId).not.toBe(ambient.spanContext().traceId);
 			} finally {
 				context.disable();

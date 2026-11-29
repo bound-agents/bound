@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import {
+	buildIntrospectNotificationPrefix,
 	NOTIFICATION_TAG_PREFIX,
 	PROACTIVE_NOTIFICATION_PREFIX,
-	buildIntrospectNotificationPrefix,
 	parseNotificationMessage,
 } from "../notification-format";
 

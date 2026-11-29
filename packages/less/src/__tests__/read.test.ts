@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { MAX_SOURCE_STRUCTURE_INPUT_BYTES, computeLineHash } from "@bound/shared";
+import { computeLineHash, MAX_SOURCE_STRUCTURE_INPUT_BYTES } from "@bound/shared";
 import { readTool } from "../tools/read";
 
 /** Expected hashline read rendering for a given line. */

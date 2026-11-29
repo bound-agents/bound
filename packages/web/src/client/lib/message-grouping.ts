@@ -61,7 +61,7 @@ export function parseContentBlocks(content: string | unknown[]): Array<Record<st
  * tool-only turn; malformed JSON is treated as "no user-facing text".
  */
 export function messageHasUserFacingText(content: string | null | undefined): boolean {
-	if (!content || !content.includes('"text"')) return false;
+	if (!content?.includes('"text"')) return false;
 	for (const block of parseContentBlocks(content) as MaybeTextBlock[]) {
 		if (block && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
 			return true;
@@ -132,7 +132,7 @@ export function contentPreviewText(content: string | null | undefined): string {
  * tool-result / plain-message rows; malformed JSON yields no ids.
  */
 export function toolUseIdsInContent(content: string | null | undefined): string[] {
-	if (!content || !content.includes('"tool_use"')) return [];
+	if (!content?.includes('"tool_use"')) return [];
 	const ids: string[] = [];
 	for (const block of parseContentBlocks(content)) {
 		if (block && block.type === "tool_use" && typeof block.id === "string") {

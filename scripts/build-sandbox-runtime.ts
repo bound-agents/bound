@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 /**
- * Embeds just-bash Worker assets that `bun build --compile` misses inside node_modules. Copy Python unchanged;
- * bundle js-exec to replace Bun-unsupported `node:module` stripping with `Bun.Transpiler` fallback.
+ * Stages the just-bash Worker assets that `bun build --compile` misses inside node_modules: the CPython worker
+ * and its vendor files (copied unchanged), and the sqlite3 worker (bundled with sql.js inlined). js-exec needs no
+ * staged asset: just-bash 3.x runs it on the `run` package, whose QuickJS worker is spawned from inline source.
  */
 
 import { createHash } from "node:crypto";
@@ -9,18 +10,13 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdirSync,
-	readFileSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-	injectJsExecWorkerStdin,
-	injectJsExecWorkerStdout,
-	injectPythonWorkerStdin,
-} from "./sandbox-runtime-transforms";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, "..");
@@ -71,89 +67,9 @@ function findChunk(justBashDir: string, prefix: string): string {
 }
 
 /**
- * Bundle the js-exec worker and patch the `stripTypeScriptTypes` import.
- *
- * Bun 1.3.x does not export `stripTypeScriptTypes` from `node:module`, so a
- * static ESM import of it throws "Export named 'stripTypeScriptTypes' not
- * found in module 'node:module'" at worker-load time. We replace the import
- * with a dynamic resolver that tries node:module first (future-proof for
- * when Bun implements it), falls back to Bun.Transpiler, and finally to a
- * no-op if neither is available.
- */
-async function bundleJsExecWorker(sourcePath: string, outPath: string): Promise<void> {
-	const result = await Bun.build({
-		entrypoints: [sourcePath],
-		target: "node",
-		format: "esm",
-		external: ["node:*"],
-		plugins: [
-			{
-				name: "strip-ts-shim",
-				setup(build) {
-					build.onLoad({ filter: /js-exec-worker\.js$/ }, (args) => {
-						const src = readFileSync(args.path, "utf8");
-						const needle = `import { stripTypeScriptTypes } from "node:module";`;
-						if (!src.includes(needle)) {
-							throw new Error(
-								`js-exec-worker.js no longer contains expected stripTypeScriptTypes import; upstream layout changed at ${args.path}`,
-							);
-						}
-						// Replace with a dynamic resolver. Top-level await is fine inside an
-						// ESM worker; the two use sites (TS source loading and `stripTypes`
-						// input option) are both reached from async code paths that run
-						// after module evaluation completes.
-						const shim = [
-							"// Bun compat: stripTypeScriptTypes is not yet available from node:module in Bun 1.3.x.",
-							"// Fall back to Bun.Transpiler (which handles TypeScript natively), then to a no-op.",
-							"const stripTypeScriptTypes = await (async () => {",
-							"  try {",
-							`    const m = await import("node:module");`,
-							`    if (typeof m.stripTypeScriptTypes === "function") return m.stripTypeScriptTypes;`,
-							"  } catch {}",
-							"  try {",
-							"    const B = globalThis.Bun;",
-							`    if (B && typeof B.Transpiler === "function") {`,
-							`      const t = new B.Transpiler({ loader: "ts" });`,
-							"      return (src) => t.transformSync(src);",
-							"    }",
-							"  } catch {}",
-							"  return (src) => src;",
-							"})();",
-						].join("\n");
-						// Cooperating edits on the materialized worker: the
-						// stripTS shim (above), the stdin graft, and the
-						// stdout/stderr graft. just-bash never wires fd 0 /
-						// process.stdin into the QuickJS guest, nor process.stdout
-						// / process.stderr, so any stdin read fails loud and any
-						// process.stdout.write throws (bound#157). injectJsExec-
-						// WorkerStdin marshals input.stdin in and serves it from
-						// fs.readFileSync(0) / /dev/stdin and process.stdin;
-						// injectJsExecWorkerStdout exposes raw host writers and
-						// defines process.stdout / process.stderr over them.
-						const withShim = src.replace(needle, shim);
-						const withStdin = injectJsExecWorkerStdin(withShim);
-						return { contents: injectJsExecWorkerStdout(withStdin), loader: "js" };
-					});
-				},
-			},
-		],
-	});
-	if (!result.success) {
-		const msg = result.logs.map((l) => String(l)).join("\n");
-		throw new Error(`Failed to bundle js-exec-worker: ${msg}`);
-	}
-	if (result.outputs.length !== 1) {
-		throw new Error(`Expected exactly 1 bundler output, got ${result.outputs.length}`);
-	}
-	const bundled = await result.outputs[0].text();
-	mkdirSync(dirname(outPath), { recursive: true });
-	writeFileSync(outPath, bundled);
-}
-
-/**
  * Bundle the sqlite3 worker with sql.js inlined.
  *
- * Like the js-exec worker, the sqlite3 worker imports an external package
+ * The sqlite3 worker imports an external package
  * (sql.js) that won't be resolvable at runtime when the worker is materialized
  * to ~/.bound/sandbox-runtime/. We bundle it so sql.js (minus its WASM binary)
  * is fully self-contained. The WASM binary (`sql-wasm.wasm`) is materialized
@@ -209,13 +125,11 @@ async function main() {
 	mkdirSync(OUT_DIR, { recursive: true });
 
 	// ── Python worker (uses only Bun-compatible node:* APIs) ──
-	// Patched on copy to wire a Module.stdin byte-reader onto fd 0 — just-bash
-	// never installs one, so any sys.stdin / fd-0 read blocks on emscripten's
-	// empty default TTY until the worker deadman timer kills it (bound#157).
+	// Copied unchanged: just-bash 3.x forwards piped stdin to CPython itself.
 	const pyWorkerSrc = join(justBashDir, "dist/bundle/chunks/worker.js");
 	const pyWorkerDst = join(OUT_DIR, "worker-python.js");
-	writeFileSync(pyWorkerDst, injectPythonWorkerStdin(readFileSync(pyWorkerSrc, "utf8")));
-	console.log(`  python worker: ${pyWorkerDst} (stdin device patched)`);
+	copyFileSync(pyWorkerSrc, pyWorkerDst);
+	console.log(`  python worker: ${pyWorkerDst}`);
 
 	// ── CPython vendor assets (python.cjs, python.wasm, python313.zip) ──
 	const vendorSrc = join(justBashDir, "vendor/cpython-emscripten");
@@ -223,12 +137,6 @@ async function main() {
 		copyFileSync(join(vendorSrc, name), join(OUT_DIR, name));
 	}
 	console.log("  cpython vendor: python.cjs + python.wasm + python313.zip");
-
-	// ── js-exec worker (bundle + patch) ──
-	const jsExecWorkerSrc = join(justBashDir, "dist/bundle/chunks/js-exec-worker.js");
-	const jsExecWorkerDst = join(OUT_DIR, "worker-js-exec.js");
-	await bundleJsExecWorker(jsExecWorkerSrc, jsExecWorkerDst);
-	console.log(`  js-exec worker: ${jsExecWorkerDst} (bundled + stripTS shim)`);
 
 	// ── sqlite3 worker (bundle + inline sql.js) ──
 	const sqlite3WorkerSrc = join(justBashDir, "dist/bundle/chunks/sqlite3-worker.js");
@@ -243,19 +151,6 @@ async function main() {
 	const sqlWasmSrc = join(bunCache, sqlJsPkg, "node_modules/sql.js/dist/sql-wasm.wasm");
 	copyFileSync(sqlWasmSrc, join(OUT_DIR, "sql-wasm.wasm"));
 	console.log("  sql-wasm.wasm: sql-wasm.wasm");
-
-	// ── quickjs wasm (sibling of the bundled js-exec worker) ──
-	const qjsPkg = readdirSync(bunCache).find((n) =>
-		n.startsWith("@jitl+quickjs-wasmfile-release-sync@"),
-	);
-	if (!qjsPkg) throw new Error("Could not locate @jitl/quickjs-wasmfile-release-sync");
-	const qjsWasmSrc = join(
-		bunCache,
-		qjsPkg,
-		"node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm",
-	);
-	copyFileSync(qjsWasmSrc, join(OUT_DIR, "emscripten-module.wasm"));
-	console.log("  quickjs wasm: emscripten-module.wasm");
 
 	// ── Locate the outer command chunks so the build.ts plugin can target ──
 	// them precisely. Hashes change across upstream versions so we write
@@ -273,8 +168,6 @@ async function main() {
 		"python.cjs",
 		"python.wasm",
 		"python313.zip",
-		"worker-js-exec.js",
-		"emscripten-module.wasm",
 		"worker-sqlite3.js",
 		"sql-wasm.wasm",
 	];

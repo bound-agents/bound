@@ -12,9 +12,9 @@ import {
 	resetProcessingDurableWork,
 } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
-import { Subject, firstValueFrom } from "rxjs";
+import { firstValueFrom, Subject } from "rxjs";
 import type { EligibleHost } from "../relay-router";
-import { type RelayWaitParams, createRelayWait$ } from "../relay-wait$";
+import { createRelayWait$, type RelayWaitParams } from "../relay-wait$";
 
 describe("createRelayWait$", () => {
 	let db: Database;

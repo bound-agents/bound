@@ -14,7 +14,7 @@
 	import { client } from "../lib/bound";
 	import { formatRelativeTime } from "../lib/format-time";
 	import { MetricsStore, providerRows } from "../lib/metrics-store";
-	import { type ModelLabels, buildModelLabels } from "../lib/model-labels";
+	import { buildModelLabels, type ModelLabels } from "../lib/model-labels";
 
 	const store = new MetricsStore();
 

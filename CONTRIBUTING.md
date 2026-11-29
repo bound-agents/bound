@@ -167,6 +167,7 @@ Accumulated the hard way — check here before writing a bug report. The list be
 - [`.svelte` imports under `bun test` need the preloaded svelte plugin](docs/gotchas.md#svelte-imports-under-bun-test-need-the-preloaded-svelte-plugin)
 - [Never construct a just-bash `Bash` outside `createSandbox`](docs/gotchas.md#never-construct-a-just-bash-bash-outside-createsandbox)
 - [`.rejects.toThrow` on a timer-settled promise can pin `bun test` on Windows](docs/gotchas.md#rejectstothrow-on-a-timer-settled-promise-can-pin-bun-test-on-windows)
+- [pino 10.4 crashes after any just-bash `exec()` under Bun](docs/gotchas.md#pino-104-crashes-after-any-just-bash-exec-under-bun)
 
 ## Recurring Checklists
 

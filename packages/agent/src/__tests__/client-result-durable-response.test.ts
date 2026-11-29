@@ -1,12 +1,12 @@
 import Database from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { applySchema, insertDurableWork, readDurableResponseByRefId } from "@bound/core";
 import type { AppContext } from "@bound/core";
-import { ModelRouter } from "@bound/llm";
+import { applySchema, insertDurableWork, readDurableResponseByRefId } from "@bound/core";
 import type { LLMBackend } from "@bound/llm";
+import { ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
 import type { Observable } from "rxjs";
-import { Subject, firstValueFrom } from "rxjs";
+import { firstValueFrom, Subject } from "rxjs";
 import { MainAgentLoop } from "../agent-loop";
 import { dispatchAwaitableClientTool } from "../client-tool-dispatch";
 

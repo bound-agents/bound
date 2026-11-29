@@ -2,20 +2,20 @@
  * MCP subsystem: client connections, command generation, and tool definitions.
  */
 
+import type { MCPServerConfig, Tool } from "@bound/agent";
 import {
 	AuthChallengeRaisedError,
-	MCPClient,
-	McpOAuthProvider,
 	generateMCPCommands,
 	generateRemoteMCPProxyCommands,
+	MCPClient,
+	McpOAuthProvider,
 	oauthLogFields,
 	updateHostMCPInfo,
 } from "@bound/agent";
-import type { MCPServerConfig, Tool } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import { type CommandContext, type CommandDefinition, createDefineCommands } from "@bound/sandbox";
-import { type Logger, type McpConfig, formatError } from "@bound/shared";
+import { formatError, type Logger, type McpConfig } from "@bound/shared";
 
 export interface McpResult {
 	mcpClientsMap: Map<string, MCPClient>;

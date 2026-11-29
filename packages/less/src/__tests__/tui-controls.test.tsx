@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { render } from "ink-testing-library";
 import { Confirm } from "../tui/components/Confirm.js";
 import { SelectList } from "../tui/components/SelectList.js";
-import { TextInput, breakLines } from "../tui/components/TextInput.js";
+import { breakLines, TextInput } from "../tui/components/TextInput.js";
 
 // Note: ink-testing-library's lastFrame() strips ANSI escapes. The cursor
 // is drawn via inverse-video (SGR 7) *on top of* the character at `pos`,

@@ -259,9 +259,7 @@ describe("ChatView resize and yard static-item rendering", () => {
 			React.createElement(
 				ChatView,
 				makeProps({
-					// biome-ignore lint/suspicious/noExplicitAny: minimal yard-event client stub
 					client: client as any,
-					// biome-ignore lint/suspicious/noExplicitAny: Message fixtures mirror the DB shape
 					messages: messages as any,
 				}),
 			),
@@ -311,7 +309,6 @@ describe("ChatView resize and yard static-item rendering", () => {
 				React.createElement(
 					ChatView,
 					makeProps({
-						// biome-ignore lint/suspicious/noExplicitAny: minimal yard-event client stub
 						client: client as any,
 						isProcessing: true,
 					}),

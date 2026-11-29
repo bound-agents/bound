@@ -5,7 +5,7 @@
  * can include them in the single binary.
  */
 
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeAssetContent } from "../packages/web/src/server/embedded-assets-codec";

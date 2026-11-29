@@ -4,17 +4,17 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
 import type { AppContext, EventBusImpl } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { trace } from "@opentelemetry/api";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { MainAgentLoop } from "../agent-loop";
 
 // Mock LLM Backend that returns configurable responses
@@ -98,7 +98,7 @@ describe("Agent Loop OTEL Spans", () => {
 	let threadId: string;
 	let userId: string;
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeAll(async () => {
 		tmpDir = mkdtempSync(join(tmpdir(), "agent-spans-test-"));
@@ -125,8 +125,9 @@ describe("Agent Loop OTEL Spans", () => {
 
 		// Set up OTEL tracing
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		trace.setGlobalTracerProvider(provider);
 	});
 

@@ -7,6 +7,7 @@ import { applyMetricsSchema, applySchema } from "@bound/core";
 import { ModelRouter } from "@bound/llm";
 import { type ModelResolution, resolveModel, resolveTargetCapabilities } from "../model-resolution";
 import { findAnyRemoteModel } from "../relay-router";
+
 // Test database setup
 let db: Database;
 let testDbPath: string;

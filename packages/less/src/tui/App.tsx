@@ -20,12 +20,13 @@ import { useMessages } from "./hooks/useMessages";
 import { useToolCalls } from "./hooks/useToolCalls";
 import { CLEAR_TERMINAL } from "./util/resizeRedraw";
 import { type ModelCandidate, resolveModelName } from "./util/resolve-model";
-import { TerminalTitleController, formatThreadTitleForTerminal } from "./util/terminal-title";
+import { formatThreadTitleForTerminal, TerminalTitleController } from "./util/terminal-title";
 import { ChatView } from "./views/ChatView";
 import { InspectorView } from "./views/InspectorView";
 import { McpView } from "./views/McpView";
 import { type PickerMode, PickerView } from "./views/PickerView";
 import { truncateLabel } from "./views/picker-label";
+
 const NULL_TERMINAL_TITLE = new TerminalTitleController(
 	{ isTTY: false, write: () => undefined },
 	{ TERM: "dumb" },

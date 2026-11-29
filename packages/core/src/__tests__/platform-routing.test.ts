@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDatabase } from "../database";
 import {
-	PLATFORM_HOST_STALE_THRESHOLD_MS,
 	findFreshPlatformHost,
 	isHostFresh,
 	listFreshRemotePlatforms,
+	PLATFORM_HOST_STALE_THRESHOLD_MS,
 } from "../platform-routing";
 import { applySchema } from "../schema";
 

@@ -20,6 +20,10 @@ class FakeStdout extends EventEmitter {
 		super();
 	}
 	write = (data: string) => {
+		// Ink 8 wraps interactive TTY renders in standalone DEC 2026 synchronized-output
+		// markers (BSU/ESU); skip bare sync markers so `writes` and `lastFrame()` reflect
+		// rendered frame payloads.
+		if (data === "\u001B[?2026h" || data === "\u001B[?2026l") return true;
 		this.writes.push(data);
 		return true;
 	};

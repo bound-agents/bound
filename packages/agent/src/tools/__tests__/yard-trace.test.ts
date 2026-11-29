@@ -6,10 +6,10 @@ import { ModelRouter } from "@bound/llm";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import type { RegisteredTool, ToolContext } from "../../types.js";
 import { createYardTool } from "../yard.js";
 
@@ -23,12 +23,13 @@ import { createYardTool } from "../yard.js";
  */
 
 let exporter: InMemorySpanExporter;
-let provider: BasicTracerProvider;
+let provider: TracerProvider;
 
 beforeAll(() => {
 	exporter = new InMemorySpanExporter();
-	provider = new BasicTracerProvider();
-	provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+	provider = new TracerProvider({
+		spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+	});
 	trace.setGlobalTracerProvider(provider);
 	context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 });
@@ -116,7 +117,7 @@ describe("yard execution-tree trace", () => {
 		const effect = effects[0];
 		if (!effect || !run) throw new Error("missing spans");
 		// Effect is a child of the run span — the tree structure IS the trace.
-		expect(effect.parentSpanId).toBe(run.spanContext().spanId);
+		expect(effect.parentSpanContext?.spanId).toBe(run.spanContext().spanId);
 		expect(effect.attributes["yard.effect.kind"]).toBe("tool");
 		expect(effect.attributes["yard.effect.tool"]).toBe("fake_tool");
 		expect(effect.attributes["yard.effect.status"]).toBe("ok");

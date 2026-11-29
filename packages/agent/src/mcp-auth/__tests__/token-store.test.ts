@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { err, ok } from "@bound/shared";
 import {
+	classifyTokenEndpointError,
 	type McpTokenBundle,
 	McpTokenStore,
 	type RefreshFn,
-	classifyTokenEndpointError,
 } from "../token-store";
 
 let dir: string;

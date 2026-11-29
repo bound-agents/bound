@@ -29,9 +29,13 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { type CommandContext, createDefineCommands } from "@bound/sandbox";
-import { TypedEventEmitter } from "@bound/shared";
+import {
+	type CommandContext,
+	createDefineCommands,
+	SANDBOX_DEFENSE_IN_DEPTH,
+} from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
+import { TypedEventEmitter } from "@bound/shared";
 import { Bash } from "just-bash";
 import { generateMCPCommands } from "../mcp-bridge";
 import { MCPClient } from "../mcp-client";
@@ -86,7 +90,7 @@ describe("MCP write-path byte fidelity (issue #33)", () => {
 			logger: silentLogger,
 		};
 		const registered = createDefineCommands(commands, ctx);
-		bash = new Bash({ customCommands: registered });
+		bash = new Bash({ customCommands: registered, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
 	});
 
 	afterAll(async () => {

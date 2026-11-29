@@ -3,29 +3,29 @@
  * isolated snapshot state and full sandbox/tool wiring.
  */
 
+import type { AgentLoopConfig, BuiltInTool, RegisteredTool, ToolContext } from "@bound/agent";
 import {
 	AuxAgentLoop,
 	ConcurrentCap,
-	MainAgentLoop,
 	createAgentTools,
 	createBuiltInTools,
 	dispatchAwaitableClientTool,
 	extractAssistantText,
+	isRelayRequest,
+	MainAgentLoop,
 	resolveClientSessionHost,
+	resolveTopologyRole,
 } from "@bound/agent";
-import type { AgentLoopConfig, RegisteredTool, ToolContext } from "@bound/agent";
-import { isRelayRequest, resolveTopologyRole } from "@bound/agent";
-import type { BuiltInTool } from "@bound/agent";
-import { listClientSessionSiteIdsByThreadId } from "@bound/core";
 import type { AppContext } from "@bound/core";
+import { listClientSessionSiteIdsByThreadId } from "@bound/core";
 import type { ModelRouter, ToolDefinition } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
 	type ClusterFsResult,
-	type McpAppBinding,
 	createVfsRehydrator,
 	diffWorkspace,
 	loopContextStorage,
+	type McpAppBinding,
 	persistWorkspaceChanges,
 } from "@bound/sandbox";
 import type { SandboxResult } from "./sandbox.js";
@@ -310,7 +310,6 @@ export function createAgentLoopFactory(
 			// boundary (EXCLUDED_TOOLS + allowlist), so a yard run inside an aux
 			// sees exactly the aux's effective toolset — nested calls cannot
 			// escalate back to the main agent's tools.
-			// biome-ignore lint/style/useConst: assigned below, after the accessor closure that captures it is constructed
 			let auxToolRegistry: Map<string, RegisteredTool> | undefined;
 			const auxToolCtx: ToolContext = {
 				db: appContext.db,
@@ -510,7 +509,6 @@ export function createAgentLoopFactory(
 		// Yard dispatches yielded tool effects through the same unified registry
 		// the loop uses, but the registry is built FROM the agent tools — so the
 		// yard factory receives a lazy accessor over a let-binding assigned below.
-		// biome-ignore lint/style/useConst: assigned below, after the accessor closure that captures it is constructed
 		let toolRegistry: Map<string, RegisteredTool> | undefined;
 		const toolCtx: ToolContext = {
 			db: appContext.db,

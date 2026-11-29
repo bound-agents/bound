@@ -33,8 +33,6 @@ import { embeddedAssets } from "./assets";
 interface MaterializedPaths {
 	/** Absolute path to the python worker entry (pass to `new Worker(...)`). */
 	readonly pythonWorker: string;
-	/** Absolute path to the js-exec worker entry (pass to `new Worker(...)`). */
-	readonly jsExecWorker: string;
 	/** Absolute path to the sqlite3 worker entry (pass to `new Worker(...)`). */
 	readonly sqliteWorker: string;
 	/** Root directory containing the materialized layout (for debugging). */
@@ -86,8 +84,8 @@ function ensureFile(src: string, dst: string): void {
  * worker's own location. Specifically:
  *
  *   <root>/dist/bundle/chunks/worker.js            (python worker)
- *   <root>/dist/bundle/chunks/js-exec-worker.js    (js worker)
- *   <root>/dist/bundle/chunks/emscripten-module.wasm (sibling of js worker)
+ *   <root>/dist/bundle/chunks/sqlite3-worker.js    (sqlite3 worker)
+ *   <root>/dist/bundle/chunks/sql-wasm.wasm        (sibling of sqlite3 worker)
  *   <root>/vendor/cpython-emscripten/python.cjs
  *   <root>/vendor/cpython-emscripten/python.wasm
  *   <root>/vendor/cpython-emscripten/python313.zip
@@ -100,8 +98,6 @@ export function materializeSandboxRuntime(): MaterializedPaths {
 
 	const paths = {
 		pythonWorker: join(root, "dist/bundle/chunks/worker.js"),
-		jsExecWorker: join(root, "dist/bundle/chunks/js-exec-worker.js"),
-		qjsWasm: join(root, "dist/bundle/chunks/emscripten-module.wasm"),
 		sqliteWorker: join(root, "dist/bundle/chunks/sqlite3-worker.js"),
 		sqlWasm: join(root, "dist/bundle/chunks/sql-wasm.wasm"),
 		pythonCjs: join(root, "vendor/cpython-emscripten/python.cjs"),
@@ -115,8 +111,6 @@ export function materializeSandboxRuntime(): MaterializedPaths {
 	if (!existsSync(readyMarker)) {
 		// Copy each embedded asset to its expected on-disk location.
 		ensureFile(embeddedAssets.paths.pythonWorker, paths.pythonWorker);
-		ensureFile(embeddedAssets.paths.jsExecWorker, paths.jsExecWorker);
-		ensureFile(embeddedAssets.paths.qjsWasm, paths.qjsWasm);
 		ensureFile(embeddedAssets.paths.sqliteWorker, paths.sqliteWorker);
 		ensureFile(embeddedAssets.paths.sqlWasm, paths.sqlWasm);
 		ensureFile(embeddedAssets.paths.pythonCjs, paths.pythonCjs);
@@ -130,7 +124,6 @@ export function materializeSandboxRuntime(): MaterializedPaths {
 
 	cached = {
 		pythonWorker: paths.pythonWorker,
-		jsExecWorker: paths.jsExecWorker,
 		sqliteWorker: paths.sqliteWorker,
 		root,
 	};
@@ -145,14 +138,12 @@ export function materializeSandboxRuntime(): MaterializedPaths {
 	// rewriter when we add more worker-based commands in future.
 	(
 		globalThis as unknown as {
-			__boundSandboxWorkerPath__?: (kind: "python" | "jsExec" | "sqlite3") => string;
+			__boundSandboxWorkerPath__?: (kind: "python" | "sqlite3") => string;
 		}
 	).__boundSandboxWorkerPath__ = (kind) => {
 		switch (kind) {
 			case "python":
 				return paths.pythonWorker;
-			case "jsExec":
-				return paths.jsExecWorker;
 			case "sqlite3":
 				return paths.sqliteWorker;
 		}

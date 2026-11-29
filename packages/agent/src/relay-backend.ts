@@ -9,7 +9,7 @@ import {
 } from "@bound/llm";
 import { NEVER, Observable } from "rxjs";
 import type { EligibleHost } from "./relay-router";
-import { type RelayStreamDeps, createRelayStream$ } from "./relay-stream$";
+import { createRelayStream$, type RelayStreamDeps } from "./relay-stream$";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 
 export type RelayBackendDeps = RelayStreamDeps;

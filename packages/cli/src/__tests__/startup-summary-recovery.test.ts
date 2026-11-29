@@ -1,28 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { trace } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { withEmptyRetry } from "../../../llm/src/drivers/shared";
 import { runStartupSummaryRecovery } from "../commands/start/inference";
 
 describe("startup summary recovery tracing", () => {
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeEach(() => {
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 	});
 
 	afterEach(async () => {
 		await provider.shutdown();
 		trace.disable();
+		context.disable();
 	});
 
 	it("nests provider requests under bounded startup recovery extraction spans", async () => {
@@ -56,13 +59,17 @@ describe("startup summary recovery tracing", () => {
 		expect(recovery?.attributes["startup.summary_recovery.queue_count"]).toBe(2);
 		expect(recovery?.attributes.outcome).toBe("success");
 		expect(extractions).toHaveLength(2);
-		expect(extractions.every((span) => span.parentSpanId === recovery?.spanContext().spanId)).toBe(
-			true,
-		);
+		expect(
+			extractions.every(
+				(span) => span.parentSpanContext?.spanId === recovery?.spanContext().spanId,
+			),
+		).toBe(true);
 		expect(requests).toHaveLength(2);
 		expect(
 			requests.every((request) =>
-				extractions.some((extraction) => request.parentSpanId === extraction.spanContext().spanId),
+				extractions.some(
+					(extraction) => request.parentSpanContext?.spanId === extraction.spanContext().spanId,
+				),
 			),
 		).toBe(true);
 	});

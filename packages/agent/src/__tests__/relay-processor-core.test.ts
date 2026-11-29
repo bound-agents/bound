@@ -4,13 +4,13 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	applyMetricsSchema,
 	applySchema,
 	getDurableWork,
 	listDeadLetterDurableWork,
 	readDurableResponseByRefId,
 	resetProcessingDurableWork,
 } from "@bound/core";
-import { applyMetricsSchema } from "@bound/core";
 import type { ChatParams, LLMBackend } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type {

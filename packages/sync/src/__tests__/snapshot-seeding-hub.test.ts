@@ -11,8 +11,8 @@ import { CONSISTENCY_TABLES } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 
 import { clearColumnCache } from "../reducers.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
 import type { SnapshotAckPayload, SnapshotChunkPayload } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 // Minimal schema with the first few SNAPSHOT_TABLE_ORDER tables plus the

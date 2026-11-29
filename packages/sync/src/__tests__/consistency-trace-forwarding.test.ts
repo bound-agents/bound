@@ -1,14 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { TypedEventEmitter, setTraceExporter } from "@bound/shared";
+import { setTraceExporter, TypedEventEmitter } from "@bound/shared";
 import { context, propagation, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 const key = new Uint8Array(32).fill(7);
@@ -25,9 +25,11 @@ function createDb(): Database {
 
 function configureSpokeTracing() {
 	const exporter = new InMemorySpanExporter();
-	const provider = new BasicTracerProvider();
-	provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-	provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+	const provider = new TracerProvider({
+		spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+	});
+	context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+	trace.setGlobalTracerProvider(provider);
 	setTraceExporter(exporter);
 	return { exporter, provider };
 }
@@ -35,6 +37,7 @@ function configureSpokeTracing() {
 afterEach(() => {
 	setTraceExporter(null);
 	trace.disable();
+	context.disable();
 });
 
 describe("consistency serve trace forwarding", () => {
@@ -96,7 +99,7 @@ describe("consistency serve trace forwarding", () => {
 				.filter((span) => span.name === "sync.consistency.serve");
 			expect(serving).toHaveLength(1);
 			expect(serving[0]?.spanContext().traceId).toBe(parent.spanContext().traceId);
-			expect(serving[0]?.parentSpanId).toBe(parent.spanContext().spanId);
+			expect(serving[0]?.parentSpanContext?.spanId).toBe(parent.spanContext().spanId);
 			expect(serving[0]?.attributes["bound.site_id"]).toBe("hub");
 		} finally {
 			spoke.stop();

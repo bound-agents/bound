@@ -6,9 +6,9 @@
  * the destination path differs: here it is a VFS path the sandbox writes to.
  */
 
-import { TOOL_RESULT_OFFLOAD_THRESHOLD, buildOffloadMessage } from "@bound/shared";
+import { buildOffloadMessage, TOOL_RESULT_OFFLOAD_THRESHOLD } from "@bound/shared";
 
-export { TOOL_RESULT_OFFLOAD_THRESHOLD, buildOffloadMessage };
+export { buildOffloadMessage, TOOL_RESULT_OFFLOAD_THRESHOLD };
 
 /** Generate the VFS path for an offloaded tool result. */
 export function offloadToolResultPath(toolCallId: string): string {

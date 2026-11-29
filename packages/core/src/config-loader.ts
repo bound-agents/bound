@@ -2,9 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AllowlistConfig, ModelBackendsConfig } from "@bound/shared";
 import {
-	type RelayConfig,
-	type Result,
-	type SyncConfig,
 	err,
 	keyringSchema,
 	mcpSchema,
@@ -12,7 +9,10 @@ import {
 	networkSchema,
 	ok,
 	platformsSchema,
+	type RelayConfig,
+	type Result,
 	relaySchema,
+	type SyncConfig,
 	syncSchema,
 } from "@bound/shared";
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";

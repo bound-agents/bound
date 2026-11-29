@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-	MAX_TOOL_RESULT_BYTES,
 	appendToolDuration,
 	capToolResultContent,
 	formatFileAttachment,
+	MAX_TOOL_RESULT_BYTES,
 	safeSlice,
 	stripToolDuration,
 } from "../strings";

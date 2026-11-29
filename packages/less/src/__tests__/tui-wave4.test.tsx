@@ -6,7 +6,7 @@ import { render } from "ink-testing-library";
 import React from "react";
 import { SelectList } from "../tui/components/SelectList";
 import { useMessages } from "../tui/hooks/useMessages";
-import { type InFlightTool, dropAuxEntries } from "../tui/hooks/useToolCalls";
+import { dropAuxEntries, type InFlightTool } from "../tui/hooks/useToolCalls";
 import { resolveModelName } from "../tui/util/resolve-model";
 import {
 	CHAT_HELP_COLUMN_WIDTH,

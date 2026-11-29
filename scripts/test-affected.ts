@@ -227,6 +227,28 @@ function stagedFiles(root: string): string[] {
 		.filter((l) => l.length > 0);
 }
 
+const GIT_HOOK_ENV_VARS = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_NAMESPACE",
+	"GIT_PREFIX",
+] as const;
+
+/**
+ * Strip repository-selecting variables (`GIT_DIR`, `GIT_INDEX_FILE`, …) that
+ * `git commit` exports into `.githooks/pre-commit`. Left in place, they force
+ * any `git init` / `git add` inside a temp-dir test (e.g. `install-git-hooks`,
+ * `validate-coverage`) to target the parent worktree instead of its temp repo.
+ */
+export function sanitizedTestEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const env = { ...baseEnv };
+	for (const key of GIT_HOOK_ENV_VARS) delete env[key];
+	return env;
+}
+
 export function run(): void {
 	const root = resolve(import.meta.dir, "..");
 	const dryRun = process.argv.includes("--dry-run");
@@ -239,9 +261,6 @@ export function run(): void {
 	if (shouldRunScriptsTests(changed)) dirs.push("scripts");
 
 	const testableDirs = dirs.filter((d) => hasTestFiles(d, root));
-	const scriptsHaveTests = shouldRunScriptsTests(changed) && hasTestFiles("scripts", root);
-	if (scriptsHaveTests) testableDirs.push("scripts");
-
 	if (testableDirs.length === 0) {
 		console.log("test-affected: no testable sources staged — skipping tests.");
 		process.exit(0);
@@ -273,12 +292,14 @@ export function run(): void {
 		// dir: each `bun test <dir>` walks into `src/__tests__/` and runs
 		// matches. Per-dir exit code is preserved; the partial case (3
 		// packages) is unaffected — it never trips the global-file branch.
+		const env = sanitizedTestEnv();
 		let lastExit = 0;
 		for (const dir of testableDirs) {
 			const proc = Bun.spawnSync(
 				["bun", "--no-orphans", "test", toTestPathArg(dir), ...gateIgnoreArgs()],
 				{
 					cwd: root,
+					env,
 					stdout: "inherit",
 					stderr: "inherit",
 				},
@@ -318,6 +339,7 @@ export function run(): void {
 		],
 		{
 			cwd: root,
+			env: sanitizedTestEnv(),
 			stdout: "inherit",
 			stderr: "inherit",
 		},

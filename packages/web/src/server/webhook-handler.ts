@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { findClusterConfigValueByKey, findWebhookByName, insertDurableWork } from "@bound/core";
-import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY, counter, histogram } from "@bound/shared";
 import type { TypedEventEmitter, Webhook } from "@bound/shared";
+import { counter, histogram, WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { validateWebhookSignature } from "./webhook-hmac.js";
 

@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { SITE_ID_ATTR } from "@bound/shared";
-import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
+import { initTelemetry, SITE_ID_ATTR, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
 import { trace } from "@opentelemetry/api";
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 
 describe("telemetry", () => {
 	beforeEach(() => {
@@ -11,18 +10,14 @@ describe("telemetry", () => {
 		// "undefined", which is truthy — so `if (!process.env.OTEL_ENABLED)` in
 		// initTelemetry would NOT short-circuit, building a real OTLPTraceExporter
 		// with url "undefined/v1/traces" and throwing in validateUserProvidedUrl.
-		// biome-ignore lint/performance/noDelete: clearing process.env requires delete; see note above
 		delete process.env.OTEL_ENABLED;
-		// biome-ignore lint/performance/noDelete: clearing process.env requires delete; see note above
 		delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 	});
 
 	afterEach(async () => {
 		// Ensure telemetry is shut down after each test
 		await shutdownTelemetry();
-		// biome-ignore lint/performance/noDelete: clearing process.env requires delete; see note above
 		delete process.env.OTEL_ENABLED;
-		// biome-ignore lint/performance/noDelete: clearing process.env requires delete; see note above
 		delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 	});
 

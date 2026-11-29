@@ -16,6 +16,7 @@ import {
 import type {
 	ChatParams,
 	ContentBlock,
+	InferenceRequestPayload,
 	LLMBackend,
 	ModelDeclinedOutcome,
 	ModelRouter,
@@ -23,9 +24,12 @@ import type {
 	ToolDefinition,
 } from "@bound/llm";
 import { LLMRefusalError } from "@bound/llm";
-import type { InferenceRequestPayload } from "@bound/llm";
 import {
+	classifyRouteError,
 	DEFAULT_SILENCE_TIMEOUT_MS,
+	getLlmRetryAfterMs,
+	getLlmStatusCode,
+	hasUnparseableArgs,
 	type LoopGuardReason,
 	type LoopModelResolution,
 	type LoopModelStream,
@@ -36,14 +40,10 @@ import {
 	type ParsedToolCall,
 	type PreparedLoopFrame,
 	SILENCE_HEARTBEAT_INTERVAL_MS,
-	type ToolExecutionResult,
-	type ToolResultErrorKind,
-	classifyRouteError,
-	getLlmRetryAfterMs,
-	getLlmStatusCode,
-	hasUnparseableArgs,
 	scaledSilenceTimeout,
 	shouldRetryRelayCall,
+	type ToolExecutionResult,
+	type ToolResultErrorKind,
 } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
 import type {
@@ -54,25 +54,20 @@ import type {
 	SyncConfig,
 } from "@bound/shared";
 import {
-	HLC_ZERO,
 	appendToolDuration,
 	capToolResultContent,
 	clientResultPayloadSchema,
 	countTokens,
 	errorPayloadSchema,
 	formatError,
+	HLC_ZERO,
 	injectTraceContext,
 	parseJsonSafe,
 } from "@bound/shared";
 import { getConfirmedSyncWatermark } from "@bound/sync";
 import type { Context, Span } from "@opentelemetry/api";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
-import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
-
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
-	Observable,
-	Subject,
-	TimeoutError,
 	catchError,
 	defer,
 	filter,
@@ -80,13 +75,15 @@ import {
 	map,
 	merge,
 	mergeMap,
+	Observable,
 	of,
 	race,
+	Subject,
+	TimeoutError,
 	take,
 	throwError,
 	timeout,
 } from "rxjs";
-
 import { createAdvisory } from "./advisories";
 import {
 	buildCommandOutput,
@@ -104,7 +101,7 @@ import { resolveClientSessionHost } from "./delegation";
 import { segmentAssembledMessages } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
-import { type RelayToolCallRequest, isRelayRequest } from "./mcp-bridge";
+import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import {
 	MAX_MODEL_RECONNECT_WAIT_MS,
 	type ModelResolution,
@@ -112,6 +109,7 @@ import {
 	resolveTargetCapabilities,
 	waitForModelResolution,
 } from "./model-resolution";
+import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
 import {
 	type AttemptRecord,
 	buildTurnCostBreakdownWithAttempts,
@@ -120,22 +118,22 @@ import { readDurableResponseEntry } from "./relay-await-helpers";
 import { createRelayBackend } from "./relay-backend";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
 import { createRelayStream$ } from "./relay-stream$";
-import { type RelayWaitResult, createRelayWait$ } from "./relay-wait$";
+import { createRelayWait$, type RelayWaitResult } from "./relay-wait$";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 import { fromEventBus } from "./rx-utils";
 import {
+	resolveThinkToolChoice,
 	THINK_FORCE_SCAN_LIMIT,
 	THINK_TOOL_DEFINITION,
 	THINK_TOOL_FORCE_AFTER,
-	resolveThinkToolChoice,
 } from "./think-tool-force";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import {
-	TOOL_RESULT_OFFLOAD_THRESHOLD,
 	buildOffloadMessage,
 	offloadToolResultPath,
+	TOOL_RESULT_OFFLOAD_THRESHOLD,
 } from "./tool-result-offload";
 import { suggestCorrectTool } from "./tools/tool-suggestion";
 import { attachPricingSource, resolveTurnCost } from "./turn-pricing";
@@ -782,7 +780,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			);
 			const minConfirmedWatermark =
 				candidateWatermarks.length > 0
-					? candidateWatermarks.reduce((min, w) => (w < min ? w : min))
+					? // biome-ignore lint/complexity/useMathMinMax: HLC watermarks are strings
+						candidateWatermarks.reduce((min, w) => (w < min ? w : min))
 					: HLC_ZERO;
 			const rowIds = listLiveMessageProjectionByThreadNewestFirst(
 				this.ctx.db,

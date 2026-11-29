@@ -9,6 +9,7 @@
  * wrapped-error shapes.
  */
 import { isResponsesInputRejection, summarizeRequestShape } from "../bridge/request-diagnostics";
+
 const PNG = Buffer.from("png-bytes").toString("base64");
 const SECRET_TEXT = "SENSITIVE prompt text that must never appear in diagnostics";
 const SECRET_ARG = "s3cr3t-argument-value";

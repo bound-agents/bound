@@ -3,11 +3,9 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, createDatabase } from "@bound/core";
-import { insertRow, softDelete } from "@bound/core";
+import { applySchema, createDatabase, insertRow, softDelete } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
-import { getNeighbors, graphSeededRetrieval, traverseGraph } from "../graph-queries";
-import { upsertEdge } from "../graph-queries";
+import { getNeighbors, graphSeededRetrieval, traverseGraph, upsertEdge } from "../graph-queries";
 
 let db: Database;
 let dbPath: string;

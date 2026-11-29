@@ -3,11 +3,11 @@ import type { CallToolResult } from "@modelcontextprotocol/server";
 import { get } from "svelte/store";
 import { McpAppHost } from "../mcp-app-host";
 import {
+	instancesForThread,
 	type McpAppInstance,
 	type McpAppInstanceMap,
-	type PersistedToolMessage,
-	instancesForThread,
 	mcpAppInstances,
+	type PersistedToolMessage,
 	reconstructInstancesFromMessages,
 	upsertInstance,
 } from "../mcp-app-store";

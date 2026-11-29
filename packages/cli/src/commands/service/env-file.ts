@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import { type Result, err, ok } from "@bound/shared";
+import { err, ok, type Result } from "@bound/shared";
 
 export type ServiceEnv = ReadonlyMap<string, string>;
 

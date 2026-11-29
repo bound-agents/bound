@@ -149,7 +149,7 @@ describe("Message rendering components", () => {
 			);
 			const frame = lastFrame() ?? "";
 			// Strip SGR escapes and measure each visible row.
-			const sgr = new RegExp(`${String.fromCharCode(27)}\[[0-9;]*m`, "g");
+			const sgr = new RegExp(`${String.fromCharCode(27)}[[0-9;]*m`, "g");
 			const rows = frame.split("\n").map((l) => l.replace(sgr, ""));
 			for (const row of rows) {
 				expect(row.length).toBeLessThanOrEqual(cols);

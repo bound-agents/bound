@@ -457,7 +457,7 @@ function responsesSse(): Response {
 	const events = [
 		`event: response.created\ndata: ${JSON.stringify({
 			type: "response.created",
-			response: { id: "resp_1", model: "openai.gpt-5.6-sol" },
+			response: { id: "resp_1", created_at: 0, model: "openai.gpt-5.6-sol" },
 		})}`,
 		`event: response.output_item.added\ndata: ${JSON.stringify({
 			type: "response.output_item.added",

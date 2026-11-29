@@ -4,14 +4,14 @@ import { clearTelemetryInstrumentCaches } from "@bound/shared/telemetry-api";
 import { metrics, trace } from "@opentelemetry/api";
 import { InMemoryMetricExporter, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 
 let metricExporter: InMemoryMetricExporter;
 let spanExporter: InMemorySpanExporter;
-let spanProvider: BasicTracerProvider;
+let spanProvider: TracerProvider;
 let reader: PeriodicExportingMetricReader;
 let telemetry: typeof import("../sync-websocket-telemetry.ts");
 
@@ -22,8 +22,9 @@ beforeAll(async () => {
 	clearTelemetryInstrumentCaches();
 	metricExporter = new InMemoryMetricExporter();
 	spanExporter = new InMemorySpanExporter();
-	spanProvider = new BasicTracerProvider();
-	spanProvider.addSpanProcessor(new SimpleSpanProcessor(spanExporter));
+	spanProvider = new TracerProvider({
+		spanProcessors: [new SimpleSpanProcessor({ exporter: spanExporter })],
+	});
 	expect(trace.setGlobalTracerProvider(spanProvider)).toBeTrue();
 	reader = new PeriodicExportingMetricReader({
 		exporter: metricExporter,

@@ -18,17 +18,17 @@
 		"postinstall": "bun run scripts/build-sandbox-runtime.ts && bun run scripts/build-mxc-runtime.ts && bun run scripts/build-lowbox-helper.ts --optional && bun run scripts/build-tree-sitter-kotlin.ts"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^1.9.0",
-		"@playwright/test": "^1.58.2",
+		"@biomejs/biome": "^2.6.9",
+		"@playwright/test": "^1.65.1",
 		"@types/bun": "latest",
-		"abbrev": "3.0.1",
-		"knip": "^6.48.0",
-		"node-gyp": "11.4.0",
-		"nopt": "8.1.0",
-		"typescript": "6.0.2"
+		"abbrev": "5.0.0",
+		"knip": "^6.49.0",
+		"node-gyp": "13.1.0",
+		"nopt": "10.0.1",
+		"typescript": "6.0.3"
 	},
 	"dependencies": {
-		"just-bash": "^2.14.4"
+		"just-bash": "^3.6.1"
 	},
 	"trustedDependencies": [
 		"esbuild",
@@ -39,7 +39,6 @@
 	],
 	"patchedDependencies": {
 		"@microsoft/mxc-sdk@1.1.0": "patches/@microsoft%2Fmxc-sdk@1.1.0.patch",
-		"just-bash@2.14.4": "patches/just-bash@2.14.4.patch",
 		"tree-sitter-kotlin@0.3.8": "patches/tree-sitter-kotlin@0.3.8.patch",
 		"tree-sitter-swift@0.7.1": "patches/tree-sitter-swift@0.7.1.patch"
 	}

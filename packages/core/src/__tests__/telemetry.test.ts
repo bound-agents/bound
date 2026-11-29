@@ -2,9 +2,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import {
 	type Context,
 	type ContextManager,
+	context,
 	ROOT_CONTEXT,
 	type Tracer,
-	context,
 	trace,
 } from "@opentelemetry/api";
 import {

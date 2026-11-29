@@ -68,7 +68,7 @@ async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[
 
 function lastDone(chunks: StreamChunk[]): Extract<StreamChunk, { type: "done" }> {
 	const done = [...chunks].reverse().find((c) => c.type === "done");
-	if (!done || done.type !== "done") throw new Error("no done chunk");
+	if (done?.type !== "done") throw new Error("no done chunk");
 	return done;
 }
 

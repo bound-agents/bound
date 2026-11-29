@@ -6,9 +6,9 @@ import { tokens } from "../tui/theme";
 import { extractFullText } from "../tui/util/message-text";
 import { buildToolResultMetaMap } from "../tui/util/transcript";
 import {
-	InspectorView,
 	buildInspectorDetail,
 	buildInspectorItems,
+	InspectorView,
 	resolveOffload,
 } from "../tui/views/InspectorView";
 

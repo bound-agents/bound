@@ -1,7 +1,7 @@
 /** Relay subsystem: relay processor, KeyManager, and hub site ID resolution. */
 
-import { RelayProcessor, reconcileWaitersOnBoot } from "@bound/agent";
 import type { MCPClient } from "@bound/agent";
+import { RelayProcessor, reconcileWaitersOnBoot } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { resolveRelayConfig } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";

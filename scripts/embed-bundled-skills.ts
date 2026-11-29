@@ -12,7 +12,7 @@
  *   bun run scripts/embed-bundled-skills.ts --check   # exit 1 if stale
  */
 
-import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 

@@ -1,9 +1,8 @@
+import type { InferenceRequestPayload, StreamChunk } from "@bound/llm";
 import { Subject } from "rxjs";
 
-import type { InferenceRequestPayload, StreamChunk } from "@bound/llm";
-
 import type { EligibleHost } from "./relay-router";
-import { type RelayStreamDeps, createRelayStream$ } from "./relay-stream$";
+import { createRelayStream$, type RelayStreamDeps } from "./relay-stream$";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 
 /**

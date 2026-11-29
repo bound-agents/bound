@@ -1,11 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+	buildAuthorizeUrl,
 	CHATGPT_OAUTH_CLIENT_ID,
 	CHATGPT_OAUTH_REDIRECT_URI,
 	type ChatGptTokens,
-	TOKEN_REFRESH_SKEW_MS,
-	buildAuthorizeUrl,
 	decodeJwtPayload,
 	exchangeCodeForTokens,
 	extractIdClaims,
@@ -13,6 +12,7 @@ import {
 	generateState,
 	isExpired,
 	refreshTokens,
+	TOKEN_REFRESH_SKEW_MS,
 } from "./auth-core";
 
 /** base64url without padding — mirror the module's encoding for test fixtures. */

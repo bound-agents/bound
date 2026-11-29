@@ -3,9 +3,9 @@ import { render } from "ink-testing-library";
 import React from "react";
 import type { YardTreeSnapshot } from "../../hooks/useYardExecutions";
 import {
-	YardExecutionCard,
 	computeYardRegionBudget,
 	partitionLiveYards,
+	YardExecutionCard,
 } from "../YardExecutionCard";
 
 type YardNode = YardTreeSnapshot["nodes"][number];

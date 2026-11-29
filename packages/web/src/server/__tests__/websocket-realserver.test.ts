@@ -11,7 +11,7 @@ import {
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { MAX_TOOL_RESULT_BYTES } from "@bound/shared/strings";
-import { type WebSocketConfig, createWebSocketHandler } from "../websocket";
+import { createWebSocketHandler, type WebSocketConfig } from "../websocket";
 
 // Drives the real WS protocol handler through Bun.serve on an OS-assigned port
 // with a real WebSocket client. This exercises the wire path the mock-ws unit

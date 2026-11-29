@@ -22,8 +22,8 @@ import {
 	type McpUiHostStyles,
 	type McpUiResourceCsp,
 	type McpUiResourcePermissions,
-	type McpUiStyleVariableKey,
 	type McpUiStyles,
+	type McpUiStyleVariableKey,
 	PostMessageTransport,
 	RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/app-bridge";

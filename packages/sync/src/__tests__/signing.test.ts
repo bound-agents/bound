@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import type { KeyringConfig } from "@bound/shared";
 import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto";
-import { type SignatureError, detectClockSkew, signRequest, verifyRequest } from "../signing";
+import { detectClockSkew, type SignatureError, signRequest, verifyRequest } from "../signing";
 
 describe("signing module", () => {
 	let siteId: string;
@@ -139,7 +139,7 @@ describe("signing module", () => {
 			expect(skew).toBeNull();
 		});
 		it("returns skew value for timestamps 45 seconds apart", () => {
-			const now = new Date().getTime();
+			const now = Date.now();
 			const local = new Date(now).toISOString();
 			const remote = new Date(now + 45000).toISOString();
 			const skew = detectClockSkew(local, remote);
@@ -148,7 +148,7 @@ describe("signing module", () => {
 		});
 
 		it("returns positive skew regardless of direction", () => {
-			const now = new Date().getTime();
+			const now = Date.now();
 			const local = new Date(now).toISOString();
 			const remote = new Date(now - 45000).toISOString();
 			const skew = detectClockSkew(local, remote);

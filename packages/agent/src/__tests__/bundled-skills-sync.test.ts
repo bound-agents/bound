@@ -7,10 +7,10 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
-	OUTPUT,
-	SOURCE_DIR,
 	loadBundledSkillsFromDir,
+	OUTPUT,
 	renderGeneratedModule,
+	SOURCE_DIR,
 } from "../../../../scripts/embed-bundled-skills";
 import { BUNDLED_SKILLS } from "../bundled-skills";
 

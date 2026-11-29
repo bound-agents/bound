@@ -1,40 +1,38 @@
-import { randomUUID } from "node:crypto";
-
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import {
 	acknowledgeDurableWork,
 	claimDurableWorkByIds,
 	readDurableResponsesByStreamId,
 } from "@bound/core";
 import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@bound/llm";
-import type { TypedEventEmitter } from "@bound/shared";
+import type { Logger, TypedEventEmitter } from "@bound/shared";
 import {
-	type SerializedSpan,
 	errorPayloadSchema,
 	getTraceExporter,
 	injectTraceContext,
 	parseJsonSafe,
 	parseJsonUntyped,
 	reExportSpans,
+	type SerializedSpan,
 } from "@bound/shared";
-import type { Logger } from "@bound/shared";
 import {
-	EMPTY,
-	Observable,
-	type SchedulerLike,
-	TimeoutError,
 	catchError,
 	concat,
 	concatMap,
 	defer,
+	EMPTY,
 	filter,
 	finalize,
 	from,
 	interval,
 	merge,
 	mergeMap,
+	Observable,
+	type SchedulerLike,
 	scan,
 	startWith,
+	TimeoutError,
 	takeUntil,
 	takeWhile,
 	tap,
@@ -218,7 +216,7 @@ function createStreamReducer(
 		for (const durable of readDurableResponsesByStreamId(deps.db, streamId, deps.siteId)) {
 			// Claim under a fresh token now so settle() acks exactly this generation.
 			const claimed = claimDurableWorkByIds(deps.db, [durable.id], deps.siteId)[0];
-			if (!claimed || !claimed.claim_token) continue; // lost the race; a later tick re-reads
+			if (!claimed?.claim_token) continue; // lost the race; a later tick re-reads
 			const token = claimed.claim_token;
 			unionEntries.push({
 				id: claimed.id,

@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
 import fc from "fast-check";
 import {
-	type StageEntry,
 	buildParentSummaryMap,
 	buildStaleChildrenMap,
+	type StageEntry,
 } from "../summary-extraction";
 
 const TEST_SITE_ID = "test-site-00000000-0000-0000-0000-000000000000";

@@ -1,20 +1,21 @@
 {
-	"$schema": "https://biomejs.dev/schemas/1.9.3/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
 	"vcs": {
 		"enabled": true,
 		"clientKind": "git",
 		"useIgnoreFile": true
 	},
 	"files": {
-		"ignore": [
-			"node_modules",
-			"dist",
-			"**/.astro",
-			"*.db",
-			"*.db-wal",
-			"*.db-shm",
-			".claude",
-			"*.generated.ts"
+		"includes": [
+			"**",
+			"!**/node_modules",
+			"!**/dist",
+			"!**/.astro",
+			"!**/*.db",
+			"!**/*.db-wal",
+			"!**/*.db-shm",
+			"!**/.claude",
+			"!**/*.generated.ts"
 		]
 	},
 	"formatter": {
@@ -23,7 +24,7 @@
 	"linter": {
 		"enabled": true,
 		"rules": {
-			"recommended": true,
+			"preset": "recommended",
 			"correctness": {
 				"noUnusedVariables": "error",
 				"noUnusedImports": "error"
@@ -35,7 +36,7 @@
 	},
 	"overrides": [
 		{
-			"include": ["*.svelte"],
+			"includes": ["**/*.svelte"],
 			"linter": {
 				"rules": {
 					"correctness": {
@@ -50,11 +51,45 @@
 			}
 		},
 		{
-			"include": ["**/__tests__/**/*.ts"],
+			"includes": [
+				"**/__tests__/**/*.ts",
+				"**/__tests__/**/*.tsx",
+				"**/*.test.ts",
+				"**/*.test.tsx"
+			],
 			"linter": {
 				"rules": {
 					"suspicious": {
-						"noExplicitAny": "off"
+						"noExplicitAny": "off",
+						"noTemplateCurlyInString": "off",
+						"noNonNullAssertedOptionalChain": "off"
+					},
+					"correctness": {
+						"noComponentHookFactories": "off",
+						"noUnsafeOptionalChaining": "off"
+					}
+				}
+			}
+		},
+		{
+			"includes": ["scripts/**/*.ts"],
+			"linter": {
+				"rules": {
+					"suspicious": {
+						"noTemplateCurlyInString": "off"
+					}
+				}
+			}
+		},
+		{
+			"includes": ["packages/docs/src/styles/**/*.css"],
+			"linter": {
+				"rules": {
+					"complexity": {
+						"noImportantStyles": "off"
+					},
+					"style": {
+						"noDescendingSpecificity": "off"
 					}
 				}
 			}

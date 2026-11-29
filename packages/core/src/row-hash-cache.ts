@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { type SyncedTableName, createLogger } from "@bound/shared";
+import { createLogger, type SyncedTableName } from "@bound/shared";
 import { CryptoHasher } from "bun";
 import { getPkColumn, validateColumnName } from "./change-log.js";
 

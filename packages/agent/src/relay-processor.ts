@@ -1,22 +1,22 @@
 import type { Database } from "bun:sqlite";
 import {
 	type AppContext,
-	DURABLE_WORK_MAX_ATTEMPTS,
-	LOCAL_WORK_TARGET,
-	type ThreadExecutor,
 	acknowledgeBatch,
 	acknowledgeDurableWork,
 	acknowledgeToolResultForCall,
 	claimAndConsumeDurableWorkByIds,
 	claimLocalDurableWork,
 	claimPending,
+	DURABLE_WORK_MAX_ATTEMPTS,
 	deadLetterClaimedDurableWork,
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
+	LOCAL_WORK_TARGET,
 	readDurablePartsByStreamId,
 	recordRelayCycle,
 	releaseDurableWorkClaim,
+	type ThreadExecutor,
 } from "@bound/core";
 import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@bound/llm";
 import { LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
@@ -39,10 +39,6 @@ import type {
 	TypedEventEmitter,
 } from "@bound/shared";
 import {
-	PASSIVE_INTAKE_KINDS,
-	RELAY_KIND_REGISTRY,
-	RELAY_RESPONSE_KINDS,
-	type RelayRequestKind,
 	clientToolPayloadSchema,
 	createScopedTraceCollector,
 	extractTraceContext,
@@ -55,25 +51,28 @@ import {
 	mcpAppProxyPayloadSchema,
 	mcpAuthHandoffPayloadSchema,
 	notifyWakeupPayloadSchema,
+	type PASSIVE_INTAKE_KINDS,
 	parseJsonSafe,
 	parseJsonUntyped,
+	RELAY_KIND_REGISTRY,
+	type RelayRequestKind,
 	routeHealthRequestPayloadSchema,
 } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
-	EMPTY,
-	type SchedulerLike,
-	Subscription,
 	catchError,
+	EMPTY,
 	exhaustMap,
 	from,
 	interval,
 	merge,
+	type SchedulerLike,
+	Subscription,
 	tap,
 } from "rxjs";
-import { clampMaxOutputTokens, createFileRefResolver } from "./agent-loop-utils.js";
 import { MainAgentLoop } from "./agent-loop.js";
+import { clampMaxOutputTokens, createFileRefResolver } from "./agent-loop-utils.js";
 import { stripCacheMarkersIfUnsupported } from "./cache-marker.js";
 import { reconcileDarkConnectorHandles } from "./connector-handle-reconciler.js";
 import { resolveSegments } from "./delegation-segments.js";
@@ -109,6 +108,7 @@ function parseTraceCarrier(raw: string | null | undefined): Record<string, strin
 	}
 	return null;
 }
+
 import { buildMCPDispatchRegistry, formatMcpHelp, formatToolParamHint } from "./mcp-bridge.js";
 import type { MCPClient } from "./mcp-client.js";
 import { reconcileModelReferenceAdvisories } from "./model-reference-reconciler.js";
@@ -116,9 +116,11 @@ import { fromEventBus } from "./rx-utils.js";
 import type { AgentLoopConfig } from "./types.js";
 import { deliverNotificationWakeup } from "./wakeup-routing.js";
 import { reconcileStaleWebhookIntake } from "./webhook-intake-reconciler.js";
+
 const DEFAULT_POLL_INTERVAL_MS = 500;
 const IDEMPOTENCY_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DURABLE_RELAY_MAX_ATTEMPTS = DURABLE_WORK_MAX_ATTEMPTS;
+
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider.js";
 /** Allow event handlers to claim pre-existing durable intake after daemon startup. */
 export const INTAKE_RECONCILIATION_STARTUP_GRACE_MS = 20 * 60 * 1000;
@@ -218,7 +220,6 @@ export class RelayProcessor {
 	private readonly threadAffinityMap: Map<string, string>;
 	private platformMcpRegistry: PlatformMcpRegistry | null = null;
 	private wsRegistry: ClientToolResolver | null = null;
-	private fileReader?: (path: string) => Promise<Uint8Array>;
 	private threadExecutor: ThreadExecutor | null = null;
 	private readonly intakeReconciliationNotBeforeMs: number;
 	private readonly now: () => number;
@@ -287,7 +288,7 @@ export class RelayProcessor {
 		private logger: Logger,
 		private eventBus: TypedEventEmitter,
 		private appCtx: AppContext | null = null,
-		private relayConfig?: RelayConfig,
+		_relayConfig?: RelayConfig,
 		threadAffinityMap: Map<string, string> = new Map(),
 		private agentLoopFactory?: (config: AgentLoopConfig) => MainAgentLoop,
 		now: () => number = Date.now,
@@ -323,6 +324,9 @@ export class RelayProcessor {
 	setThreadExecutor(executor: ThreadExecutor): void {
 		this.threadExecutor = executor;
 	}
+
+	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: wired by setFileReader; no reader consumes it yet
+	private fileReader?: (path: string) => Promise<Uint8Array>;
 
 	/** Inject the file reader (e.g. ClusterFs.readFileBuffer) for virtual FS support in platform tools. */
 	setFileReader(fn: (path: string) => Promise<Uint8Array>): void {
@@ -663,9 +667,6 @@ export class RelayProcessor {
 			span.end();
 		}
 	}
-
-	private static readonly RESPONSE_KIND_SET = new Set<string>(RELAY_RESPONSE_KINDS);
-	private static readonly PASSIVE_KIND_SET = new Set<string>(PASSIVE_INTAKE_KINDS);
 
 	/**
 	 * Dispatch core shared by the legacy and durable lanes. Handler-produced

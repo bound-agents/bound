@@ -19,11 +19,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
-import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import type { AppContext } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { Scheduler, computeQuiescenceMultiplier, formatIdleDuration } from "../scheduler";
+import { computeQuiescenceMultiplier, formatIdleDuration, Scheduler } from "../scheduler";
 
 describe("computeQuiescenceMultiplier", () => {
 	it("returns 1x for active user (0ms idle)", () => {

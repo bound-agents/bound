@@ -9,9 +9,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { clearColumnCache } from "../reducers.js";
-import { WsMessageType, encodeFrame } from "../ws-frames.js";
-import { WsConnectionManager, createWsHandlers } from "../ws-server.js";
-import { type WsTestCluster, createWsTestCluster } from "./test-harness.js";
+import { encodeFrame, WsMessageType } from "../ws-frames.js";
+import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
+import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
 	return randomBytes(6).toString("hex");

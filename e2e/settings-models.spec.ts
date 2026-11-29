@@ -1,4 +1,4 @@
-import { type Page, expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { assertNoHorizontalOverflow } from "./helpers/geometry";
 import { clusterDefaults, json, mockAmbient, routingFixture } from "./helpers/mocks";
 

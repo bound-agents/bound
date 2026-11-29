@@ -22,7 +22,7 @@ import { materializeSandboxRuntime, resetMaterializationCache } from "../runtime
 
 const WORKER_BRIDGE_KEY = "__boundSandboxWorkerPath__";
 
-type WorkerBridge = (kind: "python" | "jsExec" | "sqlite3") => string;
+type WorkerBridge = (kind: "python" | "sqlite3") => string;
 
 function getBridge(): WorkerBridge | undefined {
 	return (globalThis as unknown as Record<string, WorkerBridge | undefined>)[WORKER_BRIDGE_KEY];
@@ -59,15 +59,12 @@ describe("materializeSandboxRuntime", () => {
 
 		// Worker entries land at the just-bash-compatible chunk layout.
 		expect(paths.pythonWorker).toBe(join(hashRoot, "dist/bundle/chunks/worker.js"));
-		expect(paths.jsExecWorker).toBe(join(hashRoot, "dist/bundle/chunks/js-exec-worker.js"));
 		expect(paths.sqliteWorker).toBe(join(hashRoot, "dist/bundle/chunks/sqlite3-worker.js"));
 
-		// All eight copied assets exist on disk with non-zero content.
+		// All six copied assets exist on disk with non-zero content.
 		for (const p of [
 			paths.pythonWorker,
-			paths.jsExecWorker,
 			paths.sqliteWorker,
-			join(hashRoot, "dist/bundle/chunks/emscripten-module.wasm"),
 			join(hashRoot, "dist/bundle/chunks/sql-wasm.wasm"),
 			join(hashRoot, "vendor/cpython-emscripten/python.cjs"),
 			join(hashRoot, "vendor/cpython-emscripten/python.wasm"),
@@ -89,7 +86,6 @@ describe("materializeSandboxRuntime", () => {
 		expect(typeof bridge).toBe("function");
 
 		expect(bridge?.("python")).toBe(paths.pythonWorker);
-		expect(bridge?.("jsExec")).toBe(paths.jsExecWorker);
 		expect(bridge?.("sqlite3")).toBe(paths.sqliteWorker);
 	});
 

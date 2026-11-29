@@ -1,29 +1,18 @@
 #!/usr/bin/env bun
 /**
- * Validates that the `just-bash` UTF-8 command-substitution patch is applied.
+ * Validates that just-bash preserves UTF-8 through `cat` command substitution.
  *
- * Context (bound-agents/bound#33, #178): just-bash's `cat` builtin reads files
- * as a latin1 "binary string" and tags its result `stdoutEncoding: "binary"`
- * so byte-faithful redirects (`cat img > copy`) work. Command substitution and
- * script-output aggregation drop that tag, so `--body "$(cat file.md)"` fed the
- * raw UTF-8 octets onward as a plain string, which were then re-encoded as
- * UTF-8 — turning an em dash (U+2014, `E2 80 94`) into `c3 a2 c2 80 c2 94`
- * (rendered as `â`). `patches/just-bash@2.14.4.patch` makes `cat` decode its
- * output to a real UTF-8 string when the bytes are valid UTF-8, and keep the
- * binary string + tag only for genuinely-binary content.
+ * Context (bound-agents/bound#33, #178): just-bash 2.x's `cat` builtin tagged
+ * its output `stdoutEncoding: "binary"`, and command substitution dropped the
+ * tag, so `--body "$(cat file.md)"` re-encoded raw UTF-8 octets — an em dash
+ * (U+2014, `E2 80 94`) became `c3 a2 c2 80 c2 94` (rendered as `â`). bound
+ * carried a `patchedDependencies` patch for it through 2.14.4. just-bash 3.0.2
+ * fixed the output-boundary decoder upstream, so the patch is gone, but a
+ * regression would silently corrupt every non-ASCII issue/PR body again.
  *
- * The patch is wired through `patchedDependencies` in package.json, keyed to a
- * specific just-bash version. Two things can silently un-apply it:
- *   1. A just-bash version bump: the `just-bash@2.14.4` key no longer matches
- *      the resolved version, so the patch is skipped without a hard error.
- *   2. A broken/partial install where the patched bytes never landed.
- *
- * This script catches both, statically (no agent loop, no sandbox runtime):
- *   - Behavioral assertion: run `$(cat FILE)` with non-ASCII content through a
- *     bare just-bash and confirm the bytes round-trip. This tests the actual
- *     behavior, so it survives chunk-filename changes and internal refactors.
- *   - Version guard: confirm the resolved just-bash version matches the version
- *     the patch was cut against, so a bump fails loudly with a clear message.
+ * This script runs `$(cat FILE)` with non-ASCII content through a bare
+ * just-bash and confirms the bytes round-trip — a behavioral check that
+ * survives chunk-filename changes and internal refactors.
  *
  * Run: bun run scripts/validate-just-bash-patch.ts
  * Wired into: bun check (pre-commit / CI gate)
@@ -31,10 +20,7 @@
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Bash, InMemoryFs, defineCommand } from "just-bash";
-
-/** The just-bash version the patch in patches/ was generated against. */
-const PATCHED_VERSION = "2.14.4";
+import { Bash, defineCommand, InMemoryFs } from "just-bash";
 
 /**
  * A sample containing characters whose UTF-8 encodings begin with bytes that a
@@ -82,38 +68,23 @@ function hex(s: string): string {
 
 async function main(): Promise<void> {
 	const resolvedVersion = resolveJustBashVersion();
-
 	const { ok, captured } = await commandSubstitutionPreservesUtf8();
 
 	if (ok) {
-		console.log(
-			`just-bash UTF-8 substitution patch: applied (just-bash@${resolvedVersion ?? "?"})`,
-		);
+		console.log(`just-bash UTF-8 command substitution: ok (just-bash@${resolvedVersion ?? "?"})`);
 		process.exit(0);
 	}
 
-	console.error("just-bash UTF-8 substitution patch: NOT applied\n");
+	console.error("just-bash UTF-8 command substitution: BROKEN\n");
 	console.error("  `$(cat FILE)` corrupted non-ASCII bytes (bound-agents/bound#33, #178):");
 	console.error(`    expected: ${JSON.stringify(SAMPLE)}  hex=${hex(SAMPLE)}`);
 	console.error(`    actual:   ${JSON.stringify(captured)}  hex=${hex(captured)}`);
-	console.error("");
-
-	if (resolvedVersion && resolvedVersion !== PATCHED_VERSION) {
-		console.error(
-			`  Cause: just-bash resolved to ${resolvedVersion}, but the patch was cut against ${PATCHED_VERSION}.
-  A version bump silently skips a patchedDependencies entry.
-  Fix: re-cut the patch for ${resolvedVersion}:
-    bun patch just-bash
-    # re-apply the cat UTF-8 fix in dist/bundle/chunks/<cat-chunk>.js
-    bun patch --commit node_modules/just-bash
-    # then update PATCHED_VERSION in this script.`,
-		);
-	} else {
-		console.error(
-			`  Cause: the patch did not land (broken/partial install).
-  Fix: re-run \`bun install\` so patchedDependencies re-applies patches/just-bash@${PATCHED_VERSION}.patch.`,
-		);
-	}
+	console.error(
+		`\n  just-bash@${resolvedVersion ?? "?"} regressed the output-boundary UTF-8 decoding fixed in 3.0.2.
+  Fix: pin a just-bash release without the regression, or cut a patch with
+    bun patch just-bash   # repair the cat / substitution decoding
+    bun patch --commit node_modules/just-bash`,
+	);
 	process.exit(1);
 }
 

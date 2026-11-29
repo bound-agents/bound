@@ -3,10 +3,10 @@ import { Text } from "ink";
 import { render } from "ink-testing-library";
 import React, { useState } from "react";
 import {
-	TextInput,
-	type TextInputProps,
 	breakLines,
 	findCursorInLines,
+	TextInput,
+	type TextInputProps,
 } from "../tui/components/TextInput";
 
 /** Let React effects flush */

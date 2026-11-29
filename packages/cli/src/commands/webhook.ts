@@ -10,8 +10,8 @@ import {
 	softDelete,
 	updateRow,
 } from "@bound/core";
-import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
 import type { SignatureFormat } from "@bound/shared";
+import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
 import { upsertClusterConfig } from "../lib/db";
 
 const SIGNATURE_FORMATS = new Set<SignatureFormat>(["github", "stripe", "slack", "raw", "none"]);

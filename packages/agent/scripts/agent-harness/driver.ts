@@ -65,14 +65,14 @@
 
 import type { Database } from "bun:sqlite";
 import { insertRow, loadConfigWithPrecedence, setChangelogEventBus } from "@bound/core";
-import { createModelRouter } from "@bound/llm";
 import type { ToolDefinition } from "@bound/llm";
+import { createModelRouter } from "@bound/llm";
 import {
+	keyringSchema,
 	type Logger,
 	type ModelBackendsConfig as RawBackendsConfig,
-	TypedEventEmitter,
-	keyringSchema,
 	syncSchema,
+	TypedEventEmitter,
 } from "@bound/shared";
 // `toRouterConfig` lives in the cli package; this is a known minor coupling
 // (the harness needs the same SharedModelBackendsConfig → ModelBackendsConfig

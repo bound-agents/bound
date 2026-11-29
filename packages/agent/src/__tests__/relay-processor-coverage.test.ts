@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { ThreadExecutor, applySchema, hasPending, insertRow } from "@bound/core";
+import { applySchema, hasPending, insertRow, ThreadExecutor } from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { Logger, TypedEventEmitter } from "@bound/shared";

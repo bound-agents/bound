@@ -3,16 +3,16 @@ import { findChallengeById, markFailed, markResolved } from "@bound/core";
 import type { mcpAuthHandoffPayloadSchema } from "@bound/shared";
 import {
 	type AuthorizationServerMetadata,
-	OAuthClientFlowError,
-	type OAuthClientInformationMixed,
 	assertSecureTokenEndpoint,
 	discoverAuthorizationServerMetadata,
 	discoverOAuthProtectedResourceMetadata,
 	exchangeAuthorization,
+	OAuthClientFlowError,
+	type OAuthClientInformationMixed,
 } from "@modelcontextprotocol/client";
 import type { z } from "zod";
 import { canonicalResource } from "./resolver";
-import { type McpTokenBundle, type McpTokenStore, classifyTokenEndpointError } from "./token-store";
+import { classifyTokenEndpointError, type McpTokenBundle, type McpTokenStore } from "./token-store";
 
 /**
  * Owner-side consumption of a resolver → owner handoff (§8, R-MO20/R-MO21).

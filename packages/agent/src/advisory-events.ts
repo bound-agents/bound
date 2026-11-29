@@ -10,13 +10,13 @@ import {
 import {
 	type AdvisoryChangedEvent,
 	type AdvisoryTransition,
+	buildAdvisoryChangedEvent,
+	deriveAdvisoryEventKeys,
+	formatError,
 	type Logger,
 	PASSIVE_INTAKE_TTL_MS,
 	type Task,
 	type TypedEventEmitter,
-	buildAdvisoryChangedEvent,
-	deriveAdvisoryEventKeys,
-	formatError,
 } from "@bound/shared";
 
 /**

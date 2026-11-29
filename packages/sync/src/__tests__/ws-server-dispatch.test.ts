@@ -15,9 +15,9 @@ import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
 import { signRequest } from "../signing.js";
-import { WsMessageType, encodeFrame } from "../ws-frames.js";
-import { WsConnectionManager, authenticateWsUpgrade, createWsHandlers } from "../ws-server.js";
-import { type WsTestCluster, createWsTestCluster } from "./test-harness.js";
+import { encodeFrame, WsMessageType } from "../ws-frames.js";
+import { authenticateWsUpgrade, createWsHandlers, WsConnectionManager } from "../ws-server.js";
+import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
 	return randomBytes(6).toString("hex");

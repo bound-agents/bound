@@ -24,7 +24,7 @@
 import type { LLMMessage } from "@bound/llm";
 import { countContentTokens } from "@bound/shared";
 import { findHistoryBoundary, isWireLegalHistoryOpener } from "../history-boundary";
-import { type FoldedLine, dedupeFoldedLines, foldMessages } from "./tool-cycle-fold";
+import { dedupeFoldedLines, type FoldedLine, foldMessages } from "./tool-cycle-fold";
 
 // Budget allocation ratios.
 export const RECENT_RATIO = 0.65;

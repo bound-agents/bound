@@ -6,7 +6,7 @@
 import type { Database } from "bun:sqlite";
 import { getSyncedTableSchemas } from "@bound/core";
 import type { CommandRegistryEntry } from "@bound/shared";
-import { SANDBOX_BASH_TOOL_NAME, compareBytewise } from "@bound/shared";
+import { compareBytewise, SANDBOX_BASH_TOOL_NAME } from "@bound/shared";
 import { resolveHubSiteId } from "../topology.js";
 
 export const ENVIRONMENT_PARAGRAPH =

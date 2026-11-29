@@ -4,12 +4,12 @@ import { insertRow, softDelete } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import type { Logger } from "@bound/shared";
 import { z } from "zod";
-import { connectorHandleId } from "./connector-handle-id.js";
 import {
 	createConnectorHandle,
 	getConnectorHandle,
 	getConnectorHandlesByServer,
 } from "./connector-handle.js";
+import { connectorHandleId } from "./connector-handle-id.js";
 import {
 	type DeliveryMode,
 	EVENTS_EXTENSION_ID,

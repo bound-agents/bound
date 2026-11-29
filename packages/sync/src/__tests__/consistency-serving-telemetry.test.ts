@@ -5,12 +5,12 @@ import { TypedEventEmitter } from "@bound/shared";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { setSyncTelemetry, startConsistencyServing } from "../telemetry.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 const key = new Uint8Array(32).fill(9);
@@ -27,11 +27,13 @@ function createDb(withSchema = false): Database {
 	return db;
 }
 
-function configureExporter(): { exporter: InMemorySpanExporter; provider: BasicTracerProvider } {
+function configureExporter(): { exporter: InMemorySpanExporter; provider: TracerProvider } {
 	const exporter = new InMemorySpanExporter();
-	const provider = new BasicTracerProvider();
-	provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-	provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+	const provider = new TracerProvider({
+		spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+	});
+	context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+	trace.setGlobalTracerProvider(provider);
 	setSyncTelemetry({
 		handshakes: { add() {} },
 		drains: { add() {} },
@@ -47,6 +49,7 @@ function configureExporter(): { exporter: InMemorySpanExporter; provider: BasicT
 afterEach(() => {
 	setSyncTelemetry();
 	trace.disable();
+	context.disable();
 });
 
 describe("consistency serving telemetry", () => {

@@ -25,12 +25,12 @@ import type {
 	RelevantMemoryDebugEntry,
 } from "@bound/shared";
 import {
-	PERSONA_CLUSTER_CONFIG_KEY,
 	countContentTokens,
 	countTokens,
 	createLogger,
+	PERSONA_CLUSTER_CONFIG_KEY,
 } from "@bound/shared";
-import { type Span, SpanStatusCode, context, createContextKey, trace } from "@opentelemetry/api";
+import { context, createContextKey, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
 import { annotateMessagesWithTokens } from "./annotation";
 import { substituteUnsupportedBlocks } from "./content-substitution";
@@ -44,20 +44,15 @@ import {
 import { substitutePurgedMessages } from "./purge-substitution";
 import {
 	type ClusterModelView,
-	STABLE_PREFIX_DRIFT_VERSION,
-	type StableSubsectionCache,
 	composeStableVolatileSubsection,
 	hashStableVolatileInputs,
 	hashSystemPromptString,
 	loadClusterModels,
 	projectStableVolatileInputs,
+	STABLE_PREFIX_DRIFT_VERSION,
+	type StableSubsectionCache,
 } from "./stable-prefix";
 import {
-	type LiveStateTaskEntry,
-	RELEVANT_MEMORY_FOOTER,
-	RELEVANT_MEMORY_HEADER,
-	type StageEntry,
-	type TieredEnrichment,
 	buildCrossThreadDigest,
 	buildParentSummaryMap,
 	buildStaleChildrenMap,
@@ -68,19 +63,24 @@ import {
 	extractAssistantSeedText,
 	flattenRecencyEntries,
 	formatRelevantMemoryTitleLine,
+	type LiveStateTaskEntry,
 	loadAppliedAdvisoriesForLiveState,
 	loadDetailEntries,
 	loadFileModificationsForLiveState,
 	loadFrictionForLiveState,
 	loadPinnedEntries,
 	loadSummaryEntries,
+	RELEVANT_MEMORY_FOOTER,
+	RELEVANT_MEMORY_HEADER,
 	renderCrossThreadSummaries,
 	renderLiveState,
 	renderWorkingKnowledgeUpdates,
 	resolveVc15Tunables,
 	resolveVc27Cap,
+	type StageEntry,
 	selectRelevantMemory,
 	shouldInjectCrossThreadSummaries,
+	type TieredEnrichment,
 	toRelevantMemoryDebug,
 	wrapVolatileContext,
 } from "./summary-extraction.js";

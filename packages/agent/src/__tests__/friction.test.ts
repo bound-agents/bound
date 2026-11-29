@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { applySchema, findAdvisoryById, insertRow, listAdvisoriesByType } from "@bound/core";
-import { type EventMap, type Task, TypedEventEmitter, getBuildInfo } from "@bound/shared";
+import { type EventMap, getBuildInfo, type Task, TypedEventEmitter } from "@bound/shared";
 import { applyAdvisory, approveAdvisory, deferAdvisory, dismissAdvisory } from "../advisories";
 import { registerAdvisoryEventDelivery } from "../advisory-events";
 import { frictionTitle, normalizeFrictionSignature, reportFriction } from "../friction";

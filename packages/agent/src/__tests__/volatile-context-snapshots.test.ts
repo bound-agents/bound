@@ -9,8 +9,8 @@ import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { assembleContext, buildVolatileContext } from "../context-assembly";
 import {
-	type BuilderContext,
 	assertSnapshot,
+	type BuilderContext,
 	makeAppliedAdvisory,
 	makeDetail,
 	makeFileMod,

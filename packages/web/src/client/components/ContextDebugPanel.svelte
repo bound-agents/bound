@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { ContextDebugTurn, CrossThreadSource } from "@bound/client";
 	import { onDestroy } from "svelte";
-	import { type WebSocketMessage, client, wsEvents } from "../lib/bound";
+	import { client, type WebSocketMessage, wsEvents } from "../lib/bound";
 	import { fmtHhmm } from "../lib/format-time";
 	import { getLineColor, getLineName } from "../lib/metro-lines";
 	import { navigateTo } from "../lib/router";

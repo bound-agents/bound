@@ -5,8 +5,8 @@
 	import { onMount, tick } from "svelte";
 	import {
 		type AuxInvokeRef,
-		type PendingAuxInvoke,
 		extractAuxInvokeRefs,
+		type PendingAuxInvoke,
 		prunePersistedAuxInvokes,
 	} from "../lib/aux-invoke-cards";
 	import { fmtHhmm } from "../lib/format-time";

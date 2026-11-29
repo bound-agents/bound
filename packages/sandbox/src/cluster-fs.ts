@@ -55,7 +55,7 @@ interface WorkspaceSnapshot {
 }
 
 /**
- * Every InMemoryFs method that can change stored entries (just-bash 2.14.x).
+ * Every InMemoryFs method that can change stored entries (just-bash 3.6.x).
  * `materializeLazy` also writes the backing map, but only to cache bytes a
  * lazy entry already denotes, so it is not a content mutation. The
  * cluster-fs test pins this list against InMemoryFs.prototype so a just-bash
@@ -66,6 +66,7 @@ const IN_MEMORY_FS_MUTATORS = [
 	"writeFileSync",
 	"writeFileLazy",
 	"appendFile",
+	"createExclusive",
 	"mkdir",
 	"mkdirSync",
 	"rm",

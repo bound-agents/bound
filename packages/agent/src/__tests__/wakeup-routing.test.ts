@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { deliverNotificationWakeup, routeNotificationWakeup } from "../wakeup-routing";
 import type { NotifyWakeupPayload } from "../wakeup-routing";
+import { deliverNotificationWakeup, routeNotificationWakeup } from "../wakeup-routing";
 
 /**
  * Wakeup routing (#91 regression under unified delegation): dispatch_queue is

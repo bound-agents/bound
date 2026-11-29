@@ -37,11 +37,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentLoopConfig, MainAgentLoop } from "@bound/agent";
-import { Scheduler, resolveModel } from "@bound/agent";
+import { resolveModel, Scheduler } from "@bound/agent";
 import {
 	type AppContext,
-	DEFAULT_MODEL_HINT,
 	createAppContext,
+	DEFAULT_MODEL_HINT,
 	insertRow,
 	resolveEffectiveModelHint,
 } from "@bound/core";

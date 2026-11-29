@@ -17,7 +17,7 @@ import { describe, expect, it } from "bun:test";
 import type { Message } from "@bound/shared";
 import { countContentTokens } from "@bound/shared";
 import fc from "fast-check";
-import { MODEL_SWITCH_CAP, annotateMessages, annotateMessagesWithTokens } from "../annotate";
+import { annotateMessages, annotateMessagesWithTokens, MODEL_SWITCH_CAP } from "../annotate";
 
 const NOW_ISO = "2026-05-25T12:00:00.000Z";
 const NOW_MS = new Date(NOW_ISO).getTime();

@@ -50,7 +50,6 @@ describe("App Component", () => {
 				hostname: "localhost",
 				mcpManager: mockMcpManager,
 				mcpConfigs: [],
-				// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				logger: mockLogger as any,
 				initialMessages: [],
 				model: "gpt-4",
@@ -72,7 +71,6 @@ describe("App Component", () => {
 				hostname: "localhost",
 				mcpManager: mockMcpManager,
 				mcpConfigs: [],
-				// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				logger: mockLogger as any,
 				initialMessages: [],
 				model: "gpt-4",
@@ -99,7 +97,6 @@ describe("App Component", () => {
 					{ name: "github", transport: "stdio", command: "python", args: [] },
 					{ name: "slack", transport: "stdio", command: "node", args: [] },
 				],
-				// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				logger: mockLogger as any,
 				initialMessages: [],
 				model: "claude-opus",
@@ -121,7 +118,6 @@ describe("App Component", () => {
 				hostname: "localhost",
 				mcpManager: mockMcpManager,
 				mcpConfigs: [],
-				// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				logger: mockLogger as any,
 				initialMessages: [
 					{
@@ -161,7 +157,6 @@ describe("App Component", () => {
 				hostname: "localhost",
 				mcpManager: mockMcpManager,
 				mcpConfigs: [],
-				// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				logger: mockLogger as any,
 				initialMessages: [],
 				model: null,
@@ -188,7 +183,6 @@ describe("App Component", () => {
 					hostname: "localhost",
 					mcpManager: mockMcpManager,
 					mcpConfigs: [],
-					// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 					logger: mockLogger as any,
 					initialMessages: [],
 					model: "gpt-4",
@@ -309,7 +303,6 @@ describe("App Component", () => {
 				hostname: "localhost",
 				mcpManager: mockMcpManager,
 				mcpConfigs: [],
-				// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				logger: mockLogger as any,
 				initialMessages: [],
 				model: "claude-opus-v1",
@@ -374,12 +367,10 @@ describe("App Component", () => {
 					hostname: "localhost",
 					mcpManager: mockMcpManager,
 					mcpConfigs: [],
-					// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 					logger: mockLogger as any,
 					initialMessages: [],
 					model,
 					toolHandlers: new Map(),
-					// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 				} as any),
 			);
 
@@ -410,7 +401,6 @@ describe("App Component", () => {
 					hostname: "localhost",
 					mcpManager: mockMcpManager,
 					mcpConfigs: [],
-					// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 					logger: mockLogger as any,
 					initialMessages: [],
 					model: "gpt-4",
@@ -481,7 +471,6 @@ describe("App Component", () => {
 						hostname: "localhost",
 						mcpManager: mockMcpManager,
 						mcpConfigs: [],
-						// biome-ignore lint/suspicious/noExplicitAny: test setup pattern
 						logger: mockLogger as any,
 						initialMessages: [],
 						model: "gpt-4",

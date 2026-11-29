@@ -19,8 +19,7 @@
 // affinity is an optimization. Tokens never move (R-MO24); only the request body
 // and an allow-listed header subset cross the relay, never a browser credential.
 import type { Database } from "bun:sqlite";
-import { listHostMcpInfo } from "@bound/core";
-import { findChallengeByServer } from "@bound/core";
+import { findChallengeByServer, listHostMcpInfo } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
 import { Hono } from "hono";
 

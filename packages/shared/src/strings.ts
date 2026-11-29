@@ -170,7 +170,7 @@ export function stripToolDuration(content: string): string {
  */
 export function safeSlice(str: string, start: number, end: number): string {
 	// Clamp end to string length
-	let clampedEnd = end > str.length ? str.length : end;
+	let clampedEnd = Math.min(end, str.length);
 
 	// If the character just before `clampedEnd` is a high surrogate (U+D800–U+DBFF),
 	// the character at `clampedEnd` would be its low surrogate — step back to keep

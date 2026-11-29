@@ -10,9 +10,9 @@ import { readServiceEnvFile } from "./env-file.js";
 import { RESTART_EXIT_CODE, SUPERVISED_ENV } from "./exit-codes.js";
 import type { ServicePaths } from "./paths.js";
 import {
+	resolveCommitHash,
 	type SupervisorEventKind,
 	type SupervisorState,
-	resolveCommitHash,
 	writeSupervisorState,
 } from "./supervisor-state.js";
 
@@ -46,13 +46,20 @@ const STORM_LIMIT = 5;
 const STORM_WINDOW_MS = 60_000;
 const STOP_GRACE_MS = 30_000;
 
+/** Bun reports a killing signal as a name or, on some platforms, its number. */
+function signalName(signal: string | number | null): string | null {
+	if (typeof signal !== "number") return signal;
+	const entry = Object.entries(constants.signals).find(([, signo]) => signo === signal);
+	return entry ? entry[0] : String(signal);
+}
+
 function spawnWithBun(argv: string[], env: Record<string, string>, cwd: string): ChildHandle {
 	const proc = Bun.spawn({ cmd: argv, env, cwd, stdio: ["inherit", "inherit", "inherit"] });
 	return {
 		pid: proc.pid,
 		exited: proc.exited,
 		get signalCode() {
-			return proc.signalCode;
+			return signalName(proc.signalCode);
 		},
 		kill: (signal) => proc.kill(signal),
 	};

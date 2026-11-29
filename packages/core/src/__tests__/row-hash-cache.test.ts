@@ -2,15 +2,14 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { TABLE_REDUCER_MAP } from "@bound/shared";
 import {
-	SYNCED_TABLE_NAMES,
 	dangerouslyExecuteRawWrite,
 	insertRow,
+	SYNCED_TABLE_NAMES,
 	softDelete,
 	updateRow,
 } from "../change-log.js";
 import { applyMetricsSchema } from "../metrics-schema.js";
-import { computeRowStateHash } from "../row-hash-cache.js";
-import { getCachedRowStateHashes } from "../row-hash-cache.js";
+import { computeRowStateHash, getCachedRowStateHashes } from "../row-hash-cache.js";
 import { applySchema, installRowHashInvalidationTriggers } from "../schema.js";
 import { createCoreTestDb } from "./test-database.js";
 

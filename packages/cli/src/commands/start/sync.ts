@@ -7,8 +7,7 @@ import type { AppContext } from "@bound/core";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import type { KeyringConfig, SyncConfig } from "@bound/shared";
 import { formatError, wsSchema } from "@bound/shared";
-import type { KeyManager } from "@bound/sync";
-import type { WsTransport as WsTransportType } from "@bound/sync";
+import type { KeyManager, WsTransport as WsTransportType } from "@bound/sync";
 import { findKeyringHubSiteId } from "./relay.js";
 
 export interface SyncResult {

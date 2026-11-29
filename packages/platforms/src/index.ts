@@ -1,32 +1,32 @@
 // MCP-based platform connector exports
-export { PlatformMcpRegistry } from "./mcp-registry.js";
-export type {
-	PlatformServerEntry,
-	PlatformMcpRegistryDeps,
-	PlatformRegisteredTool,
-	RemotePlatformRequest,
-} from "./mcp-registry.js";
-export { createDiscordServer } from "./connectors/discord-server.js";
-export { connectorHandleId } from "./connector-handle-id.js";
+
+export type { ConnectorHandleCreateParams, ConnectorHandleRecord } from "./connector-handle.js";
 export {
 	createConnectorHandle,
+	getAllActiveConnectorHandles,
 	getConnectorHandle,
 	getConnectorHandlesByServer,
-	getAllActiveConnectorHandles,
 	updateConnectorHandleCursor,
 } from "./connector-handle.js";
-export type { ConnectorHandleCreateParams, ConnectorHandleRecord } from "./connector-handle.js";
-export { createConnectorTool } from "./connector-tool.js";
+export { connectorHandleId } from "./connector-handle-id.js";
 export type { ConnectorToolContext, ConnectorToolDef } from "./connector-tool.js";
-export { registerConnectorEventDelivery } from "./mcp-registry.js";
+export { createConnectorTool } from "./connector-tool.js";
+export { createDiscordServer } from "./connectors/discord-server.js";
 export { PlatformLeaderElection } from "./leader-election.js";
-export { setupDiscordServers } from "./setup-platform-servers.js";
 export type {
-	PlatformCommandSpec,
-	PlatformCommandOption,
-	PlatformCommandInvocation,
+	PlatformMcpRegistryDeps,
+	PlatformRegisteredTool,
+	PlatformServerEntry,
+	RemotePlatformRequest,
+} from "./mcp-registry.js";
+export { PlatformMcpRegistry, registerConnectorEventDelivery } from "./mcp-registry.js";
+export type {
 	PlatformCommandHandler,
+	PlatformCommandInvocation,
+	PlatformCommandOption,
+	PlatformCommandSpec,
 } from "./platform-commands.js";
-export { isSubscriptionRejected } from "./subscription-errors.js";
-export { RssPoller, MIN_POLL_INTERVAL_SECONDS } from "./rss-poller.js";
 export type { RssItem, RssPollerDeps } from "./rss-poller.js";
+export { MIN_POLL_INTERVAL_SECONDS, RssPoller } from "./rss-poller.js";
+export { setupDiscordServers } from "./setup-platform-servers.js";
+export { isSubscriptionRejected } from "./subscription-errors.js";

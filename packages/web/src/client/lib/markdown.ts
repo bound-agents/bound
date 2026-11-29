@@ -1,7 +1,7 @@
 import DOMPurify from "dompurify";
 import { Marked, type Tokens } from "marked";
 import { markedHighlight } from "marked-highlight";
-import { SYNTAX_THEME, getHighlighter, normalizeLang } from "./syntax-highlighter";
+import { getHighlighter, normalizeLang, SYNTAX_THEME } from "./syntax-highlighter";
 
 type Sanitizer = (html: string) => string;
 

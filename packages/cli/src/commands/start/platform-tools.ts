@@ -1,8 +1,8 @@
 import {
 	type ConnectorToolContext,
+	createConnectorTool,
 	type PlatformMcpRegistry,
 	type PlatformRegisteredTool,
-	createConnectorTool,
 } from "@bound/platforms";
 
 /** Build the unified connector tool as a `kind: "platform"` registry entry. */

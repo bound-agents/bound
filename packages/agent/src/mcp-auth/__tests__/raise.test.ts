@@ -1,16 +1,16 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import {
-	type ChallengeDemand,
 	applySchema,
+	type ChallengeDemand,
 	challengeId,
 	findChallengeById,
 	markFailed,
 } from "@bound/core";
 import {
-	RaiseDebouncer,
 	formatAuthChallengeRaised,
 	parseWwwAuthenticate,
+	RaiseDebouncer,
 	raiseAuthChallenge,
 } from "../raise";
 

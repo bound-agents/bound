@@ -41,8 +41,8 @@ import fc from "fast-check";
 import type { StageEntry, Vc15Tunables } from "../../summary-extraction";
 import { StableSubsectionCache } from "../cache";
 import {
-	type LoadedStableInputs,
 	collectStableVolatileInputs,
+	type LoadedStableInputs,
 	loadClusterModels,
 	projectStableVolatileInputs,
 } from "../collect";

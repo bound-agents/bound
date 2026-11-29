@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ContentBlock, StreamChunk } from "@bound/llm";
-import { SseEmitter, assembleOutput, buildOutputItems, inputToMessages } from "../routes/responses";
+import { assembleOutput, buildOutputItems, inputToMessages, SseEmitter } from "../routes/responses";
 
 // Input side: reasoning items → thinking ContentBlocks
 

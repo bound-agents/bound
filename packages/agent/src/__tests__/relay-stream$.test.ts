@@ -3,13 +3,12 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Subject, lastValueFrom } from "rxjs";
-import { tap } from "rxjs/operators";
-
 import { applySchema, insertDurableWork } from "@bound/core";
 import type { StreamChunk } from "@bound/llm";
-import { TypedEventEmitter, setTraceExporter } from "@bound/shared";
+import { setTraceExporter, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { lastValueFrom, Subject } from "rxjs";
+import { tap } from "rxjs/operators";
 import { createRelayStream$ } from "../relay-stream$";
 
 const mockLogger = {

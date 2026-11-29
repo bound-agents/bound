@@ -1,14 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-
-import { type WsTestCluster, createWsTestCluster } from "../../../sync/src/__tests__/test-harness";
+import type { AppContext } from "@bound/core";
 
 import { applyMetricsSchema, insertDurableWork } from "@bound/core";
-import type { AppContext } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
+import { createWsTestCluster, type WsTestCluster } from "../../../sync/src/__tests__/test-harness";
 import { MainAgentLoop } from "../agent-loop";
 import { RelayProcessor } from "../relay-processor";
 import type { AgentLoopConfig } from "../types";

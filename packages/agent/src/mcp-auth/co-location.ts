@@ -1,21 +1,21 @@
-import { type Result, err, ok } from "@bound/shared";
+import { err, ok, type Result } from "@bound/shared";
 import {
 	type AuthorizationServerMetadata,
-	type OAuthClientInformationMixed,
 	assertSecureTokenEndpoint,
 	discoverAuthorizationServerMetadata,
 	discoverOAuthProtectedResourceMetadata,
+	type OAuthClientInformationMixed,
 	refreshAuthorization,
 } from "@modelcontextprotocol/client";
 import { extractOAuthErrorCode } from "./owner-exchange";
 import { canonicalResource } from "./resolver";
 import {
+	bundleFromStoredTokens,
+	classifyTokenEndpointError,
 	type McpTokenBundle,
 	type McpTokenStore,
 	type RefreshError,
 	type RefreshFn,
-	bundleFromStoredTokens,
-	classifyTokenEndpointError,
 } from "./token-store";
 
 /**

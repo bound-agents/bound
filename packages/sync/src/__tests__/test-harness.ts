@@ -9,7 +9,7 @@ import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { ensureKeypair, exportPublicKey } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
-import { WsConnectionManager, createWsHandlers } from "../ws-server.js";
+import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport } from "../ws-transport.js";
 
 interface TestInstance {

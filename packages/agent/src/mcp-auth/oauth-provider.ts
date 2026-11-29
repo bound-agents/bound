@@ -9,9 +9,9 @@ import {
 	type StoredOAuthTokens,
 } from "@modelcontextprotocol/client";
 import {
+	parseWwwAuthenticate,
 	type RaiseDebouncer,
 	type RaiseOutcome,
-	parseWwwAuthenticate,
 	raiseAuthChallenge,
 } from "./raise";
 import type { McpTokenBundle, McpTokenStore } from "./token-store";

@@ -11,8 +11,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { clearColumnCache } from "../reducers.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
 import type { SnapshotChunkPayload } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 // The snapshot chunk state machine has no public entrypoint now that connect is

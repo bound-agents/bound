@@ -21,11 +21,11 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, createDatabase, readMessageMetadata } from "@bound/core";
 import type { AppContext } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase, readMessageMetadata } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import { createDefineCommands, loopContextStorage } from "@bound/sandbox";
+import { createDefineCommands, loopContextStorage, SANDBOX_DEFENSE_IN_DEPTH } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Bash, InMemoryFs } from "just-bash";
@@ -213,7 +213,7 @@ describe("MCP App binding persisted to tool_result metadata", () => {
 		};
 		const customCommands = createDefineCommands(commands, ctx as never);
 		const fs = new InMemoryFs();
-		const bash = new Bash({ fs, customCommands });
+		const bash = new Bash({ fs, customCommands, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
 
 		// Replicate the production agent-factory exec wrapper: run inside a
 		// loopContextStorage scope so command handlers can stash the binding,

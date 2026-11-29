@@ -1,21 +1,20 @@
+export type { McpAppBinding } from "@bound/shared";
 export {
+	type ClusterFsResult,
 	createClusterFs,
 	createVfsRehydrator,
-	snapshotWorkspace,
 	diffWorkspace,
 	hydrateWorkspace,
-	type ClusterFsResult,
+	snapshotWorkspace,
 } from "./cluster-fs";
 
-export { persistWorkspaceChanges } from "./fs-persist";
-
 export {
-	createDefineCommands,
-	loopContextStorage,
+	type CommandContext,
 	type CommandDefinition,
 	type CommandResult,
-	type CommandContext,
+	createDefineCommands,
+	loopContextStorage,
 } from "./commands";
-export type { McpAppBinding } from "@bound/shared";
+export { persistWorkspaceChanges } from "./fs-persist";
 
-export { createSandbox, type Sandbox } from "./sandbox-factory";
+export { createSandbox, SANDBOX_DEFENSE_IN_DEPTH, type Sandbox } from "./sandbox-factory";

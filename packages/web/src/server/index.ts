@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import type { KeyringConfig, Logger, TypedEventEmitter } from "@bound/shared";
-import type { KeyManager } from "@bound/sync";
 import type {
 	ChangelogAckPayload,
 	ChangelogPushPayload,
+	KeyManager,
 	RelayAckPayload,
 	RelaySendPayload,
 } from "@bound/sync";
@@ -11,7 +11,7 @@ import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
 import { decodeAssetContent } from "./embedded-assets-codec";
 import { hasLoopbackHostHeader } from "./lib/loopback";
-import { type ModelsConfig, type RoutesConfig, mountRoutes, registerRoutes } from "./routes/index";
+import { type ModelsConfig, mountRoutes, type RoutesConfig, registerRoutes } from "./routes/index";
 
 type AssetMap = Map<string, { content: string; contentType: string }>;
 

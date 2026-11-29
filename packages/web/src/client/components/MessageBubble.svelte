@@ -3,7 +3,7 @@
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
-	import { UNREADABLE_CONTENT_PLACEHOLDER, isUnreadableBlockArray } from "../lib/message-grouping";
+	import { isUnreadableBlockArray, UNREADABLE_CONTENT_PLACEHOLDER } from "../lib/message-grouping";
 	import { getLineColor } from "../lib/metro-lines";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 

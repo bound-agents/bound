@@ -6,17 +6,17 @@
 export type { StartArgs } from "./bootstrap.js";
 export { buildMcpToolDefinitions } from "./mcp.js";
 
-import { HandleMessageTracker } from "@bound/agent";
 import type { MCPServerConfig } from "@bound/agent";
-import { ThreadExecutor, listModelAliases, startHostHeartbeat } from "@bound/core";
+import { HandleMessageTracker } from "@bound/agent";
 import type { AppContext } from "@bound/core";
+import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
 import { registerSighupHandler } from "../../sighup.js";
-import { type ShutdownSignals, installShutdownSignals } from "../service/shutdown-signal.js";
+import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
-import { initBootstrap } from "./bootstrap.js";
 import type { StartArgs } from "./bootstrap.js";
+import { initBootstrap } from "./bootstrap.js";
 import {
 	initInference,
 	resolveGateApplyAdvertise,
@@ -24,8 +24,8 @@ import {
 	toRouterConfig,
 	wireBackendReadiness,
 } from "./inference.js";
-import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js";
+import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { initRelay } from "./relay.js";
 import { initSandbox } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";

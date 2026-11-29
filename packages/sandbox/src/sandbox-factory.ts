@@ -1,5 +1,5 @@
-import { Bash, type CustomCommand, type ExecOptions } from "just-bash";
 import type { MountableFs } from "just-bash";
+import { Bash, type CustomCommand, type ExecOptions } from "just-bash";
 import {
 	type MemoryThresholdResult,
 	MemoryTracker,
@@ -17,6 +17,19 @@ import { UrlFilter } from "./url-filter";
  * `bash -c` and `source` inherit the flag. Never construct a just-bash `Bash`
  * anywhere else — `scripts/validate-sandbox-exec-seam.ts` enforces it.
  */
+/**
+ * Defense-in-depth options shared by every Bash in a process (just-bash keeps
+ * one box per process and rejects instances whose options differ).
+ * `performance_timing` is excluded because the box wraps `globalThis.performance`
+ * in a proxy whose getters lose their receiver, and OTel 3 reads
+ * `performance.timeOrigin` on every span start: any trusted command handler that
+ * traces (MCP bridge commands, sandbox command telemetry) would throw
+ * "The Performance.timeOrigin getter can only be used on instances of Performance".
+ */
+export const SANDBOX_DEFENSE_IN_DEPTH = {
+	excludeViolationTypes: ["performance_timing"],
+} satisfies NonNullable<ConstructorParameters<typeof Bash>[0]>["defenseInDepth"];
+
 class RawScriptBash extends Bash {
 	override exec(commandLine: string, options?: ExecOptions) {
 		return super.exec(commandLine, { ...options, rawScript: true });
@@ -57,6 +70,7 @@ export async function createSandbox(config: SandboxConfig): Promise<Sandbox> {
 		python: true,
 		javascript: true,
 		executionLimits: { maxCallDepth: 50, maxCommandCount: 10000, maxLoopIterations: 10000 },
+		defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH,
 	};
 
 	const bash = new RawScriptBash(bashOptions);

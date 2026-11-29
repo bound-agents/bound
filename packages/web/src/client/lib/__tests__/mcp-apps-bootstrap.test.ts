@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { Client, Tool } from "@modelcontextprotocol/client";
-import { type McpAppServer, connectMcpServers, initMcpApps } from "../mcp-apps-bootstrap";
+import { connectMcpServers, initMcpApps, type McpAppServer } from "../mcp-apps-bootstrap";
 
 function fakeClient(tools: Tool[]): Client {
 	return {

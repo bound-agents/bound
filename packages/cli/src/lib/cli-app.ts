@@ -11,8 +11,8 @@ import {
 	type CommandContext,
 	type PartialApplicationConfiguration,
 	type RouteMap,
-	type StricliProcess,
 	run,
+	type StricliProcess,
 	text_en,
 } from "@stricli/core";
 

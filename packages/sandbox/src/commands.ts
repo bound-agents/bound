@@ -1,8 +1,7 @@
 import type Database from "bun:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
-
-import { formatError } from "@bound/shared";
 import type { Logger, McpAppBinding, TypedEventEmitter } from "@bound/shared";
+import { formatError } from "@bound/shared";
 import type { CustomCommand, IFileSystem } from "just-bash";
 import { defineCommand } from "just-bash";
 import { withCommandTelemetry } from "./telemetry";

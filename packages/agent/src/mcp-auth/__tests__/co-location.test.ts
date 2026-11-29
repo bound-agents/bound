@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-	type CoLocationServerConfig,
 	buildOwnerRefreshFn,
+	type CoLocationServerConfig,
 	getCoLocationAccessToken,
 	handleOwnerMcpAppProxy,
 } from "../co-location";

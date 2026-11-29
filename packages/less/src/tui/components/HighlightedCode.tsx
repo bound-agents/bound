@@ -1,4 +1,4 @@
-import { type ThemedToken, highlightToTokens, normalizeLang } from "@bound/shared";
+import { highlightToTokens, normalizeLang, type ThemedToken } from "@bound/shared";
 import { Box, Text } from "ink";
 import type React from "react";
 import { stripTerminalControlSequences } from "../util/terminal-control";

@@ -9,9 +9,9 @@
 	import TreeNode from "../components/TreeNode.svelte";
 	import { client, wsEvents } from "../lib/bound";
 	import {
+		buildFileTree,
 		type FileMetadata,
 		type FileTreeNode,
-		buildFileTree,
 		findNodeByPath,
 	} from "../lib/file-tree";
 

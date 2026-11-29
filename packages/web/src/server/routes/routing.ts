@@ -43,17 +43,17 @@ import {
 } from "@bound/core";
 import { type ModelRouter, normalizeModelKey } from "@bound/llm";
 import {
+	isValidModelRoleName,
 	type ModelFallbackPolicy,
 	ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
 	ROUTING_MODEL_ROLES_KEY,
 	type RouteHealthSnapshot,
-	isValidModelRoleName,
 } from "@bound/shared";
 import { Hono } from "hono";
 import {
-	type RouteSupply,
 	collectSupply,
 	disambiguateDisplayNames,
+	type RouteSupply,
 	resolveModelDisplayName,
 } from "../lib/model-supply";
 

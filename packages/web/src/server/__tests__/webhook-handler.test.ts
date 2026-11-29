@@ -1,10 +1,9 @@
 import Database from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { applySchema, insertRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { MAX_WEBHOOK_BODY_BYTES, handleWebhookRequest } from "../webhook-handler.js";
+import { handleWebhookRequest, MAX_WEBHOOK_BODY_BYTES } from "../webhook-handler.js";
 
 describe("handleWebhookRequest", () => {
 	let db: Database;

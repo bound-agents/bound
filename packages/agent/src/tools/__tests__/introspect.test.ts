@@ -1,12 +1,12 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	applyMetricsSchema,
 	applySchema,
 	insertRow,
 	setDurableDispatchEnqueueEnabledForTesting,
 	softDelete,
 } from "@bound/core";
-import { applyMetricsSchema } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
 import { createIntrospectTool, runIntrospectResponseStamp } from "../introspect";

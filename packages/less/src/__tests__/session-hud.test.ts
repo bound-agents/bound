@@ -3,8 +3,7 @@ import type { BoundClient } from "@bound/client";
 import { Text } from "ink";
 import { render } from "ink-testing-library";
 import React from "react";
-import { contextGaugeColor } from "../tui/components/StatusBar";
-import { formatTokens, formatUsd } from "../tui/components/StatusBar";
+import { contextGaugeColor, formatTokens, formatUsd } from "../tui/components/StatusBar";
 import { useSessionHud } from "../tui/hooks/useSessionHud";
 
 describe("session HUD formatters", () => {

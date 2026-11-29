@@ -26,6 +26,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
+import type { AppContext } from "@bound/core";
 import {
 	applyMetricsSchema,
 	applySchema,
@@ -36,7 +37,6 @@ import {
 	redriveDeadLetterDurableWork,
 	resetProcessingDurableWork,
 } from "@bound/core";
-import type { AppContext } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler, type TaskFirePayload, taskFireIdempotencyKey } from "../scheduler";

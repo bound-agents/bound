@@ -20,9 +20,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import type { AgentLoopResult } from "@bound/agent";
-import type { AgentLoopConfig } from "@bound/agent";
-import type { MainAgentLoop } from "@bound/agent";
+import type { AgentLoopConfig, AgentLoopResult, MainAgentLoop } from "@bound/agent";
 import type { WsStreamChunk } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import fc from "fast-check";

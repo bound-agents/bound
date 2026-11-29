@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
-	MAX_SOURCE_STRUCTURE_INPUT_BYTES,
 	computeLineHash,
 	extractSourceStructure,
 	formatSourceStructure,
+	MAX_SOURCE_STRUCTURE_INPUT_BYTES,
 } from "../index";
 
 describe("extractSourceStructure", () => {

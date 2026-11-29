@@ -4,18 +4,18 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
 import type { AppContext, EventBusImpl } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
 import type { LLMBackend, RegisteredTool, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { MainAgentLoop } from "../agent-loop";
 
 // Mock LLM Backend that returns tool calls
@@ -128,7 +128,7 @@ describe("Tool Dispatch Spans (OTEL)", () => {
 	let threadId: string;
 	let userId: string;
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeAll(async () => {
 		tmpDir = mkdtempSync(join(tmpdir(), "tool-dispatch-spans-test-"));
@@ -158,8 +158,9 @@ describe("Tool Dispatch Spans (OTEL)", () => {
 		// (telemetry.ts). Without it the loop.turn span isn't visible as the
 		// ambient parent when tool spans are created.
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		trace.setGlobalTracerProvider(provider);
 		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 	});
@@ -700,7 +701,7 @@ describe("Tool Dispatch Spans (OTEL)", () => {
 		// tool.execute should nest under the turn span (loop.turn). The discrete
 		// agent-loop.tool-execute phase span was removed when the loop core moved
 		// to @bound/loop; the turn span is now the dispatch parent.
-		expect(toolSpan?.parentSpanId).toBe(turnSpan?.spanContext().spanId);
+		expect(toolSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
 	});
 
 	it("should record tool.input_size and tool.output_size attributes", async () => {

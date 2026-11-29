@@ -3,7 +3,7 @@ import type { ToolDefinition } from "@bound/client";
 import type { Tool } from "@modelcontextprotocol/server";
 import { DEFAULT_BOUND_URL, type McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
-import { type ToolNameMapping, proxyToolCall } from "../mcp/proxy";
+import { proxyToolCall, type ToolNameMapping } from "../mcp/proxy";
 import { type BashEventLogger, createBashTool } from "./bash";
 import { CONTEXT_FILE_CANDIDATES, collectContextFiles } from "./context-files";
 import { createCopyTool } from "./copy";
@@ -244,6 +244,7 @@ export function buildToolSet({
 			function: {
 				name: TOOL_NAMES.search,
 				description:
+					// biome-ignore lint/suspicious/noTemplateCurlyInString: literal `${line}:${hash}` placeholder text in a tool description
 					"Search file contents under the working directory for a regex pattern. Returns grep-style path:line:hash:preview matches (the hash is the line's hashline anchor from boundless_read/boundless_edit, so a hit can feed boundless_edit directly as `${line}:${hash}` with no extra read) with a result cap and bounded previews (long lines are windowed around the match), so it stays safe on large or minified files. Skips vendor/vcs dirs (node_modules, .git, dist, …) and binary files. Prefer this over piping grep through the shell — it returns identical results on host and sandbox.",
 				parameters: {
 					type: "object",

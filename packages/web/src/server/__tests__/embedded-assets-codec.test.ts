@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
-	EMBEDDED_ASSETS_ENCODING,
 	decodeAssetContent,
+	EMBEDDED_ASSETS_ENCODING,
 	encodeAssetContent,
 } from "../embedded-assets-codec";
 

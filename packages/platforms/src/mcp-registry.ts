@@ -3,16 +3,16 @@ import { randomUUID } from "node:crypto";
 import { insertDurableWork, insertRow, listFreshRemotePlatforms } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import {
-	type Logger,
-	type StatusForwardPayload,
-	type TypedEventEmitter,
 	counter,
 	histogram,
 	injectTraceContext,
+	type Logger,
+	type StatusForwardPayload,
+	type TypedEventEmitter,
 } from "@bound/shared";
 import { Client, type McpSubscription } from "@modelcontextprotocol/client";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
 import type { McpServer, Server } from "@modelcontextprotocol/server";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { type StdioServerHandle, serveStdio } from "@modelcontextprotocol/server/stdio";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { z } from "zod";
@@ -25,22 +25,22 @@ import {
 import { compareCursors } from "./cursor-order.js";
 import {
 	ACTIVITY_NOTIFICATION,
+	activeNotificationParamsSchema,
 	CLIENT_POLL_FLOOR_MS,
 	type DeliveryMode,
 	EVENTS_EXTENSION_ID,
 	EventsErrorCode,
-	PLATFORM_MCP_PROTOCOL_VERSION,
-	POLL_BACKOFF_CAP_MS,
-	SERVER_NEXT_POLL_MS,
-	STREAM_REQUEST_TIMEOUT_MS,
-	activeNotificationParamsSchema,
 	errorNotificationParamsSchema,
 	eventNotificationParamsSchema,
 	eventsListResultSchema,
 	eventsPollResultSchema,
 	heartbeatNotificationParamsSchema,
 	normalizeCursor,
+	PLATFORM_MCP_PROTOCOL_VERSION,
+	POLL_BACKOFF_CAP_MS,
 	readSubscriptionId,
+	SERVER_NEXT_POLL_MS,
+	STREAM_REQUEST_TIMEOUT_MS,
 	serverAdvertisesEvents,
 } from "./events-protocol.js";
 import { isSubscriptionRejected } from "./subscription-errors.js";
@@ -415,12 +415,6 @@ export class PlatformMcpRegistry {
 				},
 			});
 			await client.connect(clientTransport);
-			// The SDK's server-side cancel handler ignores a falsy `requestId`, so
-			// the connection's first numeric request id (0) can never be
-			// cancelled. The connect-time probe uses a string id; spending id 0 on
-			// a second `server/discover` keeps every later `events/stream`
-			// request cancellable.
-			await client.discover();
 			mcpLifecycle.add(1, {
 				platform: platformMetricName(name),
 				operation: "connect",

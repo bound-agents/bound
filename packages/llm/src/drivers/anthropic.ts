@@ -28,8 +28,8 @@
  *   - Extended-thinking / effort config construction from ChatParams
  */
 
-import { createAnthropic } from "@ai-sdk/anthropic";
 import type { AnthropicProvider } from "@ai-sdk/anthropic";
+import { createAnthropic } from "@ai-sdk/anthropic";
 import type { Logger } from "@bound/shared";
 import { streamText } from "ai";
 import { ANTHROPIC_ENVELOPE, mapChunks, mapError, toModelMessages, toToolSet } from "../bridge";
@@ -57,9 +57,9 @@ import {
 	serverToolsRanInChunks,
 } from "./credit-redemption-config";
 import {
+	lineupFromDiscovered,
 	NamespaceLineupReadiness,
 	type NamespaceModelOverride,
-	lineupFromDiscovered,
 } from "./namespace-readiness";
 import { quantizeCacheTtl } from "./shared";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "./system-cache";

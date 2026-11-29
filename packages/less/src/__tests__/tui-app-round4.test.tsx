@@ -54,14 +54,11 @@ describe("App round4 uncovered branches", () => {
 				hostname: "localhost",
 				mcpManager: mockMcpManager,
 				mcpConfigs: [],
-				// biome-ignore lint/suspicious/noExplicitAny: test logger stub
 				logger: mockLogger as any,
 				initialMessages: [],
 				model: "gpt-4",
 				toolHandlers: new Map(),
-				// biome-ignore lint/suspicious/noExplicitAny: test-only shell/sandbox stubs
 				shell: { kind: "bash", command: "/bin/bash" } as any,
-				// biome-ignore lint/suspicious/noExplicitAny: test-only shell/sandbox stubs
 				sandbox: { enabled: false, writablePaths: [], network: "open" } as any,
 				...overrides,
 			}),

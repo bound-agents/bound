@@ -47,7 +47,7 @@ export function deriveCacheMarkerStates(
 	// turn somehow carries no system breakpoint); the rest read "write".
 	if (read > 0 && write > 0) {
 		const systemIdx = markers.findIndex((m) => m.kind === "system");
-		const hitIdx = systemIdx >= 0 ? systemIdx : 0;
+		const hitIdx = Math.max(systemIdx, 0);
 		return markers.map((_, i) => (i === hitIdx ? "hit" : "write"));
 	}
 

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
-import { type ServiceCommandDeps, runServiceInstall, runServiceStop } from "../commands";
+import { runServiceInstall, runServiceStop, type ServiceCommandDeps } from "../commands";
 import { writeServiceEnvFile } from "../env-file";
 import { parseLaunchdPlist, renderLaunchdPlist } from "../launchd";
 import { resolveServicePaths } from "../paths";

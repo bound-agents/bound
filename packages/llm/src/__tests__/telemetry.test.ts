@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import {
 	bindAsyncIterable,
 	setLlmDriverMetricRecorderForTest,
@@ -32,19 +32,22 @@ function textChunk(text: string): StreamChunk {
 
 describe("LLM driver metrics", () => {
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 
 	beforeEach(() => {
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 	});
 
 	afterEach(async () => {
 		setLlmDriverMetricRecorderForTest();
 		await provider.shutdown();
 		trace.disable();
+		context.disable();
 	});
 
 	it("records attempts, retries, and the final empty outcome", async () => {
@@ -181,7 +184,7 @@ describe("LLM driver metrics", () => {
 		const request = exporter
 			.getFinishedSpans()
 			.find((span) => span.name === "llm.provider.request");
-		expect(request?.parentSpanId).toBe(parent.spanContext().spanId);
+		expect(request?.parentSpanContext?.spanId).toBe(parent.spanContext().spanId);
 	});
 
 	it("keeps a provider request under the context that creates a deferred driver stream", async () => {
@@ -215,7 +218,7 @@ describe("LLM driver metrics", () => {
 		const request = exporter
 			.getFinishedSpans()
 			.find((span) => span.name === "llm.provider.request");
-		expect(request?.parentSpanId).toBe(parent.spanContext().spanId);
+		expect(request?.parentSpanContext?.spanId).toBe(parent.spanContext().spanId);
 	});
 
 	it("records the same aborted outcome on the request span and metric", async () => {

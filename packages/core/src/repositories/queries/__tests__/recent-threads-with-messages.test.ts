@@ -4,8 +4,8 @@ import type { Message, Thread } from "@bound/shared";
 import { createCoreTestDb } from "../../../__tests__/test-database";
 import { insertRow, softDelete } from "../../../index";
 import {
-	type RecentThreadWithMessagesRow,
 	listRecentThreadsWithMessages,
+	type RecentThreadWithMessagesRow,
 } from "../recent-threads-with-messages";
 
 const SITE_ID = "site-test";

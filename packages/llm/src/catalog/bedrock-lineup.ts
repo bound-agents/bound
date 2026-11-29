@@ -94,7 +94,7 @@ export function selectBedrockLineup(
 	const profilesByArn = new Map<string, DiscoveredModel[]>();
 	for (const row of discovery) {
 		const b = row.bedrock;
-		if (!b || b.profileType !== "SYSTEM_DEFINED" || b.profileStatus !== "ACTIVE") continue;
+		if (b?.profileType !== "SYSTEM_DEFINED" || b.profileStatus !== "ACTIVE") continue;
 		for (const arn of b.profileModelArns ?? []) {
 			const key = normalizeArn(arn);
 			const list = profilesByArn.get(key) ?? [];

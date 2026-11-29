@@ -4,14 +4,14 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { type Result, err, ok } from "@bound/shared";
+import { err, ok, type Result } from "@bound/shared";
 import {
+	commandFailure,
 	type InstalledUnit,
 	type ManagerContext,
 	type ServiceManager,
 	type ServiceStatus,
 	type UnitEnv,
-	commandFailure,
 	writeUnitFile,
 } from "./manager.js";
 import type { ServicePaths } from "./paths.js";
@@ -117,7 +117,7 @@ export function parseSystemdUnit(text: string): InstalledUnit | null {
 	const line = /^ExecStart=(.*)$/m.exec(text)?.[1];
 	if (line === undefined) return null;
 	const words = splitSystemdWords(line);
-	if (!words || words.length !== 4) return null;
+	if (words?.length !== 4) return null;
 	const [execPath, command, flag, configDir] = words;
 	if (command !== "supervise" || flag !== "--config-dir") return null;
 	if (execPath === undefined || configDir === undefined) return null;

@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import {
-	InvalidRelationError,
 	findActiveEdgeIdById,
 	findEdgeDeletedStateById,
+	InvalidRelationError,
 	insertRow,
 	isCanonicalRelation,
 	listActiveEdgeIdsBySourceAndTarget,

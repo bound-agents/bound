@@ -5,9 +5,10 @@
 // back to its connected client. The iframe/AppBridge glue lives in
 // mcp-app-bridge.ts.
 import type { ToolDefinition } from "@bound/client";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CallToolResult, ClientCapabilities, Tool } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { getToolUiResourceUri } from "@modelcontextprotocol/ext-apps/app-bridge";
+
 /** Bedrock caps tool names at 64 chars; keep generated names within that. */
 const TOOL_NAME_MAX = 64;
 const TOOL_NAME_PREFIX = "mcp";

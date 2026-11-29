@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
-import { type GetAccessTokenForServer, createMcpAppsRoutes } from "../mcp-apps";
+import { createMcpAppsRoutes, type GetAccessTokenForServer } from "../mcp-apps";
 
 const LOCAL_SITE = "site-local";
 

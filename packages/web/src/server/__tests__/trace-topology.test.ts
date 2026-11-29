@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { extractTraceContext } from "@bound/shared";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import {
 	recordClientToolResultReceive,
 	startClientToolResultReceive,
@@ -18,8 +18,9 @@ const carrier = {
 describe("web trace topology", () => {
 	it("links async client-tool result receipt to dispatch context without parenting it", () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		const span = startClientToolResultReceive(
 			provider.getTracer("test"),
 			extractTraceContext(carrier),
@@ -29,7 +30,7 @@ describe("web trace topology", () => {
 
 		const received = exporter.getFinishedSpans()[0];
 		expect(received?.name).toBe("client-tool.result.receive");
-		expect(received?.parentSpanId).toBeUndefined();
+		expect(received?.parentSpanContext?.spanId).toBeUndefined();
 		expect(received?.links[0]?.context.spanId).toBe("b7ad6b7169203331");
 		expect(received?.attributes).toEqual({
 			"bound.client_tool.result.error": false,
@@ -39,20 +40,22 @@ describe("web trace topology", () => {
 
 	it("parents the synchronous session-host handoff to the extracted carrier", () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		const span = startSessionHostHandoff(provider.getTracer("test"), extractTraceContext(carrier));
 		span.end();
 
 		const handoff = exporter.getFinishedSpans()[0];
 		expect(handoff?.name).toBe("client-tool.session-host.handoff");
-		expect(handoff?.parentSpanId).toBe("b7ad6b7169203331");
+		expect(handoff?.parentSpanContext?.spanId).toBe("b7ad6b7169203331");
 	});
 
 	it("does not create a result-receive span for an ordinary carrierless success", () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		const span = startClientToolResultReceive(provider.getTracer("test"), undefined, {
 			isError: false,
 			hasTraceData: false,
@@ -64,8 +67,9 @@ describe("web trace topology", () => {
 
 	it("marks a valid-carrier result-receive span slow after processing crosses 100ms", () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		const span = startClientToolResultReceive(
 			provider.getTracer("test"),
 			extractTraceContext(carrier),

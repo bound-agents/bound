@@ -9,9 +9,9 @@ import {
 } from "@bound/core";
 import {
 	type Advisory,
+	advisoryDeleteEmits,
 	type Result,
 	type TypedEventEmitter,
-	advisoryDeleteEmits,
 } from "@bound/shared";
 import { emitAdvisoryChanged } from "./advisory-events";
 

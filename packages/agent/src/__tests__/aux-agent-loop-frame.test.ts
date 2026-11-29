@@ -1,9 +1,9 @@
 import Database from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { applySchema, enqueueClientToolCall, findToolResultByThreadAndCallId } from "@bound/core";
 import type { AppContext } from "@bound/core";
-import { ModelRouter } from "@bound/llm";
+import { applySchema, enqueueClientToolCall, findToolResultByThreadAndCallId } from "@bound/core";
 import type { LLMBackend } from "@bound/llm";
+import { ModelRouter } from "@bound/llm";
 import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
 import { TypedEventEmitter } from "@bound/shared";
 import { AuxAgentLoop } from "../aux-agent-loop";

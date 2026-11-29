@@ -25,8 +25,8 @@ import { describe, expect, it } from "bun:test";
 import type { StreamChunk } from "@bound/llm";
 import fc from "fast-check";
 import {
-	type ParsedToolCall,
 	dropSupersededToolCallDrafts,
+	type ParsedToolCall,
 	parseResponseChunks,
 } from "./stream-parser";
 
