@@ -27,12 +27,7 @@ import type { ContainerRequest, MxcProcess } from "@microsoft/mxc-sdk/v1";
 import { installBwrapVersionRunner } from "./bwrap-version";
 import { ensureMxcRuntime } from "./mxc-runtime";
 import { createTreeKiller } from "./process-tree";
-import {
-	DNS_MACH_LOOKUPS,
-	IDENTITY_MACH_LOOKUPS,
-	buildPolicy,
-	nonInteractiveEnv,
-} from "./sandbox-policy";
+import { buildPolicy, nonInteractiveEnv, seatbeltMachLookups } from "./sandbox-policy";
 import type { ResolvedSandboxConfig, SandboxSpawnResult } from "./sandbox-policy";
 
 /** Lazily-loaded `@microsoft/mxc-sdk/v1`, memoized after the first import. */
@@ -202,14 +197,15 @@ export async function spawnSandboxed(
 ): Promise<SandboxSpawnResult> {
 	const { spawn } = await loadMxcSdk();
 	const policy = buildPolicy(policyCwd, cfg);
-	// Restore user/group identity resolution under seatbelt. mxc's baseline
-	// profile blocks the opendirectoryd Mach lookups that back getpwuid(3), so
-	// `whoami` reports a bare uid and `ssh` (hence `git push`) fails to resolve
-	// the user. These are read-only identity lookups — consistent with
-	// deny-writes-only — re-allowed via the SDK's `extraMachLookups` escape
-	// hatch, which lives only on SeatbeltConfig. On Linux we omit `containment`
-	// so the abstract default resolves to bubblewrap (bubblewrap resolves
-	// identity via NSS, so no Mach-lookup escape hatch is needed or available);
+	// Restore the Mach services mxc's baseline seatbelt profile blocks:
+	// opendirectoryd identity lookups that back getpwuid(3) (`whoami`, `ssh`,
+	// hence `git push`) always, and with the network open the resolver services
+	// behind getaddrinfo(3) plus the trustd services Security.framework TLS
+	// verification calls (Go's `crypto/x509`, hence `gh`/`kubectl`). All are
+	// lookups with no write capability — consistent with deny-writes-only — and
+	// travel through the SDK's `extraMachLookups` escape hatch, which lives only
+	// on SeatbeltConfig. On Linux we omit `containment` so the abstract default
+	// resolves to bubblewrap (identity via NSS, TLS trust via `/etc/ssl` files);
 	// Windows never reaches this path (it dispatches to the lowbox in bash.ts).
 	const request: ContainerRequest = {
 		command,
@@ -224,7 +220,7 @@ export async function spawnSandboxed(
 		// confinement; both default to home-directory caches outside the writable
 		// roots. See `nonInteractiveEnv` for the full rationale.
 		environment: nonInteractiveEnv({ confineInstallCaches: true }),
-		// Seatbelt gets the identity Mach-lookup escape hatch; elsewhere the
+		// Seatbelt gets the Mach-lookup escape hatch; elsewhere the
 		// abstract "process" intent resolves to the host's native backend
 		// (bubblewrap on Linux).
 		containment:
@@ -232,10 +228,7 @@ export async function spawnSandboxed(
 				? {
 						type: "seatbelt",
 						config: {
-							extraMachLookups: [
-								...IDENTITY_MACH_LOOKUPS,
-								...(cfg.network === "open" ? DNS_MACH_LOOKUPS : []),
-							],
+							extraMachLookups: seatbeltMachLookups(cfg.network),
 						},
 					}
 				: { type: "process" },

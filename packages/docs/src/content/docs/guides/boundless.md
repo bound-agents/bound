@@ -55,6 +55,10 @@ and `.git/hooks` stay read-only, and direct writes to Bound's system database ar
 `boundless` in a directory whose contents are appropriate for the thread to access.
 :::
 
+With the network open, sandboxed commands can resolve hostnames and verify TLS certificates
+against the system trust store, so Go-based CLIs such as `gh` and `kubectl` work on macOS as
+well as tools like `curl` that read a CA bundle file.
+
 For details about host-tool trust boundaries and shell write confinement, read
 [Security boundaries](/bound/concepts/security-boundaries/) and
 [Sandbox and filesystems](/bound/concepts/sandbox/).

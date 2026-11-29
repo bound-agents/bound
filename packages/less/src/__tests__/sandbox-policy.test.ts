@@ -13,7 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	DNS_MACH_LOOKUPS,
+	IDENTITY_MACH_LOOKUPS,
 	type ResolvedSandboxConfig,
+	TLS_TRUST_MACH_LOOKUPS,
 	buildPolicy,
 	checkWritePath,
 	computeGitProtectedPaths,
@@ -24,6 +27,7 @@ import {
 	nonInteractiveEnv,
 	readableRoots,
 	resolveSandboxConfig,
+	seatbeltMachLookups,
 } from "../tools/sandbox-policy";
 /**
  * Cross-platform coverage for the mxc filesystem-sandbox PURE logic. Everything
@@ -744,5 +748,62 @@ describe("nonInteractiveEnv (install cache confinement)", () => {
 		const env = nonInteractiveEnv({ confineInstallCaches: true });
 		expect(env.NPM_CONFIG_DEVDIR).toBe("/opt/gyp-upper");
 		expect(env.npm_config_devdir).toBeUndefined();
+	});
+});
+
+describe("seatbeltMachLookups (Mach-lookup escape hatch)", () => {
+	const open: ResolvedSandboxConfig = {
+		enabled: true,
+		writablePaths: [],
+		network: "open",
+		onUnavailable: "passthrough",
+	};
+
+	it("pins the trustd services Security.framework trust evaluation calls", () => {
+		expect([...TLS_TRUST_MACH_LOOKUPS]).toEqual(["com.apple.trustd.agent", "com.apple.trustd"]);
+	});
+
+	it("grants identity, DNS and TLS trust lookups when the network is open", () => {
+		expect(seatbeltMachLookups("open")).toEqual([
+			...IDENTITY_MACH_LOOKUPS,
+			...DNS_MACH_LOOKUPS,
+			...TLS_TRUST_MACH_LOOKUPS,
+		]);
+		for (const name of TLS_TRUST_MACH_LOOKUPS) {
+			expect(seatbeltMachLookups("open")).toContain(name);
+		}
+	});
+
+	it("grants identity lookups only when the network is blocked", () => {
+		expect(seatbeltMachLookups("blocked")).toEqual([...IDENTITY_MACH_LOOKUPS]);
+		for (const name of [...DNS_MACH_LOOKUPS, ...TLS_TRUST_MACH_LOOKUPS]) {
+			expect(seatbeltMachLookups("blocked")).not.toContain(name);
+		}
+	});
+
+	it("emits plain Apple service names with no duplicates or reserved markers", () => {
+		for (const network of ["open", "blocked"] as const) {
+			const names = seatbeltMachLookups(network);
+			expect(new Set(names).size).toBe(names.length);
+			// mxc rejects names carrying its reserved run-marker prefix; every entry
+			// must be a bare reverse-DNS Apple service name.
+			for (const name of names) expect(name).toMatch(/^com\.apple\.[A-Za-z0-9.]+$/);
+		}
+	});
+
+	it("returns a fresh array so callers cannot mutate the shared constants", () => {
+		const first = seatbeltMachLookups("open");
+		first.push("com.apple.mutated");
+		expect(seatbeltMachLookups("open")).not.toContain("com.apple.mutated");
+	});
+
+	it("does not change the filesystem write grant", () => {
+		// TLS trust is a Mach lookup only: the writable set for an open network is
+		// the blocked-network set plus the mDNSResponder socket, nothing else.
+		const openRw = buildPolicy(process.cwd(), open, "darwin").filesystem.readwritePaths;
+		const blockedRw = buildPolicy(process.cwd(), { ...open, network: "blocked" }, "darwin")
+			.filesystem.readwritePaths;
+		expect(openRw.filter((p) => !blockedRw.includes(p))).toEqual(dnsSocketPaths("darwin", "open"));
+		for (const p of openRw) expect(p).not.toMatch(/trustd|Keychains|\/var\/db\/mds/);
 	});
 });
