@@ -10,6 +10,7 @@ import {
 	getConnectorHandle,
 	getConnectorHandlesByServer,
 } from "./connector-handle.js";
+import { type DeliveryMode, EVENTS_EXTENSION_ID } from "./events-protocol.js";
 import type { PlatformMcpRegistry, RemotePlatformRequest } from "./mcp-registry.js";
 
 /**
@@ -61,6 +62,12 @@ const connectorSchema = z.object({
 		.record(z.string(), z.unknown())
 		.optional()
 		.describe("Subscription filter parameters (required for attach, e.g. { channel_id: '123' })"),
+	delivery_mode: z
+		.enum(["push", "poll"])
+		.optional()
+		.describe(
+			"Delivery mode for attach; must be one the event lists in `delivery` (default: push when offered)",
+		),
 	handle_id: z.string().optional().describe("Connector handle ID to detach (required for detach)"),
 });
 
@@ -85,6 +92,61 @@ async function handleList(ctx: ConnectorToolContext): Promise<string> {
 		: "No platform servers connected.";
 }
 
+type EventListEntry = {
+	name: string;
+	description?: string;
+	delivery?: string[];
+	inputSchema?: Record<string, unknown>;
+	payloadSchema?: Record<string, unknown>;
+};
+
+/** Upper bound on `events/list` pages followed, guarding against a cursor loop. */
+const MAX_EVENT_LIST_PAGES = 50;
+
+/**
+ * Fetches every page of a server's `events/list`, from the local registry
+ * when this host runs the connector, else through the relay. Returns an error
+ * string when the server is unreachable or does not advertise the Events
+ * extension.
+ */
+async function listEvents(
+	ctx: ConnectorToolContext,
+	serverName: string,
+): Promise<{ events: EventListEntry[] } | string> {
+	const client = ctx.registry.getClient(serverName);
+	let request: (params: Record<string, unknown>) => Promise<unknown>;
+	if (client) {
+		if (client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION_ID] === undefined) {
+			return `Error: server '${serverName}' does not advertise the ${EVENTS_EXTENSION_ID} extension`;
+		}
+		// MCP SDK client.request() requires a real Zod v4 schema (with `_zod`)
+		// as the second arg; the SDK's safeParse falls back to v3 when `_zod`
+		// is missing and crashes if the value isn't a Zod schema at all.
+		// Use a permissive passthrough schema to accept any response shape.
+		// See e028985 for the relay-processor sibling fix.
+		request = (params) =>
+			client.request({ method: "events/list", params }, z.object({}).passthrough());
+	} else if (ctx.remotePlatformRequest) {
+		const remote = ctx.remotePlatformRequest;
+		request = (params) => remote(serverName, "events/list", params);
+	} else {
+		return `Error: server '${serverName}' not found locally and no remote relay configured`;
+	}
+
+	const events: EventListEntry[] = [];
+	let cursor: string | undefined;
+	for (let page = 0; page < MAX_EVENT_LIST_PAGES; page++) {
+		const result = (await request(cursor === undefined ? {} : { cursor })) as {
+			events?: EventListEntry[];
+			nextCursor?: string;
+		};
+		events.push(...(result.events ?? []));
+		if (!result.nextCursor) break;
+		cursor = result.nextCursor;
+	}
+	return { events };
+}
+
 async function handleChannels(
 	ctx: ConnectorToolContext,
 	input: z.infer<typeof connectorSchema>,
@@ -95,35 +157,9 @@ async function handleChannels(
 
 	const serverName = input.server_name;
 
-	// Try local registry first, then relay to remote platform host
-	let eventsResult: {
-		events: Array<{
-			name: string;
-			description?: string;
-			inputSchema?: Record<string, unknown>;
-		}>;
-	};
-
-	const client = ctx.registry.getClient(serverName);
-	if (client) {
-		// MCP SDK client.request() requires a real Zod v4 schema (with `_zod`)
-		// as the second arg; the SDK's safeParse falls back to v3 when `_zod`
-		// is missing and crashes if the value isn't a Zod schema at all.
-		// Use a permissive passthrough schema to accept any response shape.
-		// See e028985 for the relay-processor sibling fix.
-		eventsResult = (await client.request(
-			{ method: "events/list", params: {} },
-			z.object({}).passthrough(),
-		)) as typeof eventsResult;
-	} else if (ctx.remotePlatformRequest) {
-		eventsResult = (await ctx.remotePlatformRequest(
-			serverName,
-			"events/list",
-			{},
-		)) as typeof eventsResult;
-	} else {
-		return `Error: server '${serverName}' not found locally and no remote relay configured`;
-	}
+	const listed = await listEvents(ctx, serverName);
+	if (typeof listed === "string") return listed;
+	const eventsResult = listed;
 
 	// Annotate with existing bindings, grouped by event_name. Each event
 	// gets the full list of bound handles (id + event_args + delivery_mode
@@ -196,6 +232,22 @@ async function handleAttach(
 	const existing = getConnectorHandle(ctx.db, handleId);
 	if (existing) {
 		return `Error: subscription already exists for (${serverName}, ${eventName}, ${JSON.stringify(eventArgs)}). Handle ID: ${handleId}`;
+	}
+
+	// Pick the delivery mode from the event type's advertised `delivery` list.
+	const listed = await listEvents(ctx, serverName);
+	if (typeof listed === "string") return listed;
+	const descriptor = listed.events.find((e) => e.name === eventName);
+	if (!descriptor) {
+		return `Error: server '${serverName}' offers no event named '${eventName}'`;
+	}
+	const offered = (descriptor.delivery ?? []).filter(
+		(m): m is DeliveryMode => m === "push" || m === "poll",
+	);
+	const deliveryMode: DeliveryMode | undefined =
+		input.delivery_mode ?? (offered.includes("push") ? "push" : offered[0]);
+	if (!deliveryMode || !offered.includes(deliveryMode)) {
+		return `Error: ${serverName}:${eventName} does not offer ${input.delivery_mode ?? "push or poll"} delivery; allowed modes: ${offered.length > 0 ? offered.join(", ") : "none"}`;
 	}
 
 	// 1. Create thread for the event task (history retention enabled)
@@ -272,7 +324,7 @@ async function handleAttach(
 		serverName,
 		eventName,
 		eventArgs,
-		deliveryMode: "push", // default to push mode
+		deliveryMode,
 		taskId,
 	});
 
@@ -291,7 +343,8 @@ async function handleAttach(
 				// and handle we just created so nothing looks bound when it will
 				// never deliver, and report the reason instead of a false success.
 				// Transient stream failures never reach here — the registry only
-				// rethrows subscription-rejected errors.
+				// rethrows subscription-rejected errors (InvalidParams, NotFound,
+				// Forbidden, Unsupported).
 				softDelete(ctx.db, "connector_handles", handleId, ctx.siteId);
 				softDelete(ctx.db, "tasks", taskId, ctx.siteId);
 				softDelete(ctx.db, "threads", threadId, ctx.siteId);

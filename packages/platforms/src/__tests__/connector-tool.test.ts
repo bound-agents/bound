@@ -1,15 +1,15 @@
 import Database from "bun:sqlite";
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { applySchema, insertRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
-import { Server } from "@modelcontextprotocol/server";
+import { ProtocolError, Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { connectorHandleId } from "../connector-handle-id.js";
 import { createConnectorHandle } from "../connector-handle.js";
 import { createConnectorTool } from "../connector-tool.js";
+import { EVENTS_EXTENSION_ID, EventsErrorCode, SUBSCRIPTION_ID_META } from "../events-protocol.js";
 import { PlatformMcpRegistry } from "../mcp-registry.js";
-import { SUBSCRIPTION_REJECTED_CODE } from "../subscription-errors.js";
 
 // Simple mock logger
 const mockLogger = {
@@ -73,52 +73,81 @@ describe("Connector Tool", () => {
 		});
 
 		// Create minimal MCP server that can emit events
-		server = new Server({
-			name: "test-platform",
-			version: "1.0.0",
-		});
+		server = new Server(
+			{
+				name: "test-platform",
+				version: "1.0.0",
+			},
+			{ capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } } },
+		);
 
 		// Register events/* handlers directly with method-string custom form.
 		// Add request handlers
-		await server.setRequestHandler("events/list", { params: z.object({}) }, async () => ({
-			events: [
-				{
-					name: "message.received",
-					description: "Message received in channel",
-					inputSchema: {
-						type: "object",
-						properties: {
-							channel_id: { type: "string", description: "Channel ID" },
+		await server.setRequestHandler(
+			"events/list",
+			{ params: z.object({}).passthrough() },
+			async () => ({
+				resultType: "complete",
+				events: [
+					{
+						name: "message.received",
+						description: "Message received in channel",
+						delivery: ["push", "poll"],
+						inputSchema: {
+							type: "object",
+							properties: {
+								channel_id: { type: "string", description: "Channel ID" },
+							},
 						},
 					},
-				},
-				{
-					name: "user.joined",
-					description: "User joined server",
-					inputSchema: {
-						type: "object",
-						properties: {
-							server_id: { type: "string", description: "Server ID" },
+					{
+						name: "user.joined",
+						description: "User joined server",
+						delivery: ["poll"],
+						inputSchema: {
+							type: "object",
+							properties: {
+								server_id: { type: "string", description: "Server ID" },
+							},
 						},
 					},
-				},
-			],
-		}));
+				],
+			}),
+		);
 
 		await server.setRequestHandler(
 			"events/stream",
 			{ params: z.object({}).passthrough() },
-			async () => ({}),
+			async (_params, ctx) => {
+				const meta = { [SUBSCRIPTION_ID_META]: ctx.mcpReq.id };
+				await ctx.mcpReq.notify({
+					method: "notifications/events/active",
+					params: { cursor: "0", truncated: false, heartbeatMs: 30_000, _meta: meta },
+				});
+				await new Promise<void>((resolve) => {
+					if (ctx.mcpReq.signal.aborted) resolve();
+					else ctx.mcpReq.signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return { resultType: "complete", _meta: meta };
+			},
 		);
 
 		await server.setRequestHandler(
 			"events/poll",
 			{ params: z.object({}).passthrough() },
 			async () => ({
+				resultType: "complete",
 				events: [],
-				nextPollSeconds: 2,
+				cursor: "0",
+				truncated: false,
+				hasMore: false,
+				nextPollMs: 2000,
 			}),
 		);
+	});
+
+	afterEach(async () => {
+		await registry.shutdown();
 	});
 
 	describe("AC2.1: list action returns all connected servers", () => {
@@ -495,20 +524,24 @@ describe("Connector Tool", () => {
 	});
 
 	describe("attach rolls back when the connector rejects the subscription", () => {
-		it("soft-deletes the handle, task, and thread and returns an error when events/stream rejects with the subscription-rejected code", async () => {
+		it("soft-deletes the handle, task, and thread and returns an error when events/stream rejects with Forbidden", async () => {
 			// A connector whose events/stream permanently rejects — e.g. Discord
 			// refusing a channel the bot can't view. The rejection rides the
 			// subscription-rejected code so the tool can tell it from a transient
 			// stream failure and roll the just-created rows back.
-			const rejectingServer = new Server({ name: "rejector", version: "1.0.0" });
+			const rejectingServer = new Server(
+				{ name: "rejector", version: "1.0.0" },
+				{ capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } } },
+			);
 			await rejectingServer.setRequestHandler(
 				"events/list",
-				{ params: z.object({}) },
+				{ params: z.object({}).passthrough() },
 				async () => ({
 					events: [
 						{
 							name: "message.received",
 							description: "msg",
+							delivery: ["push"],
 							inputSchema: { type: "object", properties: {} },
 						},
 					],
@@ -518,11 +551,10 @@ describe("Connector Tool", () => {
 				"events/stream",
 				{ params: z.object({}).passthrough() },
 				async () => {
-					const err = new Error(
+					throw new ProtocolError(
+						EventsErrorCode.Forbidden,
 						"Cannot subscribe to channel hidden: bot lacks View Channel permission",
-					) as Error & { code?: number };
-					err.code = SUBSCRIPTION_REJECTED_CODE;
-					throw err;
+					);
 				},
 			);
 			await registry.registerServer("rejector", rejectingServer);

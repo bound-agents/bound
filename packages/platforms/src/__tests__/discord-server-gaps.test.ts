@@ -4,6 +4,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { ChannelType } from "discord.js";
 import { z } from "zod";
 import { createDiscordServer } from "../connectors/discord-server";
+import { openStream } from "./events-test-helpers";
 
 // Exercises discord-server paths the main suite leaves cold: interaction.received
 // emission (slash options + context-menu target message with attachments), the
@@ -73,7 +74,7 @@ async function connect(config: PlatformConnectorConfig) {
 const pollSchema = z.object({
 	events: z.array(z.unknown()),
 	cursor: z.string(),
-	nextPollSeconds: z.number(),
+	nextPollMs: z.number(),
 });
 
 describe("discord-server interaction.received emission", () => {
@@ -92,10 +93,7 @@ describe("discord-server interaction.received emission", () => {
 		server = conn.server;
 		mcpClient = conn.mcpClient;
 
-		await mcpClient.request(
-			{ method: "events/stream", params: { event: "interaction.received", params: {} } },
-			z.object({ subscriptionId: z.string() }),
-		);
+		await openStream(mcpClient, { name: "interaction.received", arguments: {} });
 
 		await conn.mockClient._triggerInteractionCreate({
 			id: "int-1",
@@ -111,7 +109,10 @@ describe("discord-server interaction.received emission", () => {
 		await new Promise((r) => setTimeout(r, 30));
 
 		const poll = await mcpClient.request(
-			{ method: "events/poll", params: { event: "interaction.received", params: {} } },
+			{
+				method: "events/poll",
+				params: { cursor: "0", name: "interaction.received", arguments: {} },
+			},
 			pollSchema,
 		);
 		expect(poll.events.length).toBe(1);
@@ -128,10 +129,7 @@ describe("discord-server interaction.received emission", () => {
 		server = conn.server;
 		mcpClient = conn.mcpClient;
 
-		await mcpClient.request(
-			{ method: "events/stream", params: { event: "interaction.received", params: {} } },
-			z.object({ subscriptionId: z.string() }),
-		);
+		await openStream(mcpClient, { name: "interaction.received", arguments: {} });
 
 		const originalFetch = global.fetch;
 		try {
@@ -172,7 +170,10 @@ describe("discord-server interaction.received emission", () => {
 			await new Promise((r) => setTimeout(r, 40));
 
 			const poll = await mcpClient.request(
-				{ method: "events/poll", params: { event: "interaction.received", params: {} } },
+				{
+					method: "events/poll",
+					params: { cursor: "0", name: "interaction.received", arguments: {} },
+				},
 				pollSchema,
 			);
 			expect(poll.events.length).toBe(1);
@@ -216,13 +217,7 @@ describe("message attachment download failures", () => {
 		server = srv;
 		mcpClient = c;
 
-		await c.request(
-			{
-				method: "events/stream",
-				params: { event: "message.received", params: { channel_id: "ch-1" } },
-			},
-			z.object({ subscriptionId: z.string() }),
-		);
+		await openStream(c, { name: "message.received", arguments: { channel_id: "ch-1" } });
 
 		const originalFetch = global.fetch;
 		try {
@@ -248,7 +243,7 @@ describe("message attachment download failures", () => {
 			const poll = await c.request(
 				{
 					method: "events/poll",
-					params: { event: "message.received", params: { channel_id: "ch-1" } },
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 				},
 				pollSchema,
 			);
@@ -279,13 +274,7 @@ describe("message attachment download failures", () => {
 		server = srv;
 		mcpClient = c;
 
-		await c.request(
-			{
-				method: "events/stream",
-				params: { event: "message.received", params: { channel_id: "ch-2" } },
-			},
-			z.object({ subscriptionId: z.string() }),
-		);
+		await openStream(c, { name: "message.received", arguments: { channel_id: "ch-2" } });
 
 		const originalFetch = global.fetch;
 		try {
@@ -313,7 +302,7 @@ describe("message attachment download failures", () => {
 			const poll = await c.request(
 				{
 					method: "events/poll",
-					params: { event: "message.received", params: { channel_id: "ch-2" } },
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-2" } },
 				},
 				pollSchema,
 			);

@@ -23,6 +23,7 @@ import { applySchema, insertRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { z } from "zod";
 import { createConnectorHandle } from "../connector-handle.js";
+import { EVENTS_EXTENSION_ID, SUBSCRIPTION_ID_META } from "../events-protocol.js";
 import { PlatformMcpRegistry } from "../mcp-registry.js";
 
 async function waitFor(condition: () => boolean, timeoutMs = 1_000): Promise<void> {
@@ -104,37 +105,37 @@ describe("PlatformMcpRegistry — client.request() schema arg validity", () => {
 			pollIntervalSeconds: 0.001,
 		});
 
-		server = new Server({ name: "test-server", version: "1.0.0" });
-
-		const streamSchema = z.object({
-			method: z.literal("events/stream"),
-			params: z.object({
-				event: z.string(),
-				params: z.record(z.unknown()).optional(),
-				cursor: z.string().optional(),
-			}),
-		});
-
-		const pollSchema = z.object({
-			method: z.literal("events/poll"),
-			params: z.object({
-				event: z.string(),
-				params: z.record(z.unknown()).optional(),
-				cursor: z.string().optional(),
-			}),
-		});
+		server = new Server(
+			{ name: "test-server", version: "1.0.0" },
+			{ capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } } },
+		);
 
 		await server.setRequestHandler(
 			"events/stream",
-			{ params: streamSchema.shape.params },
-			async () => ({}),
+			{ params: z.object({}).passthrough() },
+			async (_params, ctx) => {
+				const meta = { [SUBSCRIPTION_ID_META]: ctx.mcpReq.id };
+				await ctx.mcpReq.notify({
+					method: "notifications/events/active",
+					params: { cursor: "0", truncated: false, heartbeatMs: 30_000, _meta: meta },
+				});
+				await new Promise<void>((resolve) => {
+					if (ctx.mcpReq.signal.aborted) resolve();
+					else ctx.mcpReq.signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return { resultType: "complete", _meta: meta };
+			},
 		);
 		await server.setRequestHandler(
 			"events/poll",
-			{ params: pollSchema.shape.params },
+			{ params: z.object({}).passthrough() },
 			async () => ({
+				resultType: "complete",
 				events: [],
-				nextPollSeconds: 99999, // long enough that we don't reschedule mid-test
+				cursor: "0",
+				truncated: false,
+				hasMore: false,
+				nextPollMs: 99_999_000, // long enough that we don't reschedule mid-test
 			}),
 		);
 	});

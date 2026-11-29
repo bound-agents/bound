@@ -1,0 +1,218 @@
+/**
+ * Wire vocabulary of the MCP Events extension (SEP-3415), shared by the
+ * in-process connector servers (`connectors/discord-server.ts`) and the
+ * consuming `PlatformMcpRegistry`.
+ *
+ * Both ends speak over an in-process `InMemoryTransport`, so the capability
+ * rides the `initialize` handshake under `capabilities.extensions`, and the
+ * webhook delivery mode (`events/subscribe` / `events/unsubscribe`) is not
+ * offered: a connector in the same process has no callback URL to POST to.
+ */
+import { ProtocolError } from "@modelcontextprotocol/server";
+import { z } from "zod";
+
+/** Extension identifier advertised under `capabilities.extensions`. */
+export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
+
+/** `_meta` key carrying the `events/stream` request id on every stream message. */
+export const SUBSCRIPTION_ID_META = "io.modelcontextprotocol/subscriptionId";
+
+/** Error codes the extension defines (alongside the base JSON-RPC `InvalidParams`). */
+export const EventsErrorCode = {
+	InvalidParams: -32602,
+	NotFound: -32023,
+	Forbidden: -32024,
+	ResourceExhausted: -32025,
+	Unsupported: -32026,
+	CallbackEndpointError: -32027,
+} as const;
+
+/** Delivery modes the in-process connectors offer. */
+export type DeliveryMode = "poll" | "push";
+
+/** One event occurrence as carried by a poll result or a push notification. */
+export interface EventOccurrence {
+	eventId: string;
+	name: string;
+	timestamp: string;
+	data: Record<string, unknown>;
+	/** Push only; poll carries the cursor at the response level. `null`/absent = no replay. */
+	cursor?: string | null;
+	_meta?: Record<string, unknown>;
+}
+
+/** Descriptor of one event type in an `events/list` result. */
+export interface EventDescriptor {
+	name: string;
+	description?: string;
+	delivery: DeliveryMode[];
+	inputSchema: Record<string, unknown>;
+	payloadSchema?: Record<string, unknown>;
+}
+
+/** Default heartbeat interval granted when the client suggests none. */
+export const DEFAULT_HEARTBEAT_MS = 30_000;
+/** Lower clamp on a suggested heartbeat interval (bounds idle-stream CPU). */
+export const MIN_HEARTBEAT_MS = 1_000;
+/** Upper clamp, kept below the 60–100 s idle timeouts common to intermediaries. */
+export const MAX_HEARTBEAT_MS = 55_000;
+
+/** Server default for `maxEvents` on `events/poll`. */
+export const DEFAULT_POLL_MAX_EVENTS = 100;
+/** Poll interval the connectors recommend via `nextPollMs`. */
+export const SERVER_NEXT_POLL_MS = 2_000;
+/** Client floor on the delay between polls, whatever `nextPollMs` says. */
+export const CLIENT_POLL_FLOOR_MS = 1_000;
+/** Ceiling on the client's poll-failure backoff. */
+export const POLL_BACKOFF_CAP_MS = 60_000;
+
+/**
+ * Request timeout for the long-lived `events/stream` request. The heartbeat
+ * watchdog is the liveness signal, so the SDK's 60 s default must not apply;
+ * this is the largest delay `setTimeout` accepts without overflowing to 1 ms.
+ */
+export const STREAM_REQUEST_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Grants a heartbeat interval for a stream. An absent suggestion receives the
+ * default; a suggestion is honored within `[MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS]`
+ * and clamped otherwise. The grant is authoritative.
+ */
+export function grantHeartbeatMs(suggested: number | undefined): number {
+	if (suggested === undefined) return DEFAULT_HEARTBEAT_MS;
+	return Math.min(MAX_HEARTBEAT_MS, Math.max(MIN_HEARTBEAT_MS, Math.trunc(suggested)));
+}
+
+/** An absent cursor is identical to an explicit `null` ("start from now"). */
+export function normalizeCursor(cursor: string | null | undefined): string | null {
+	return cursor === undefined ? null : cursor;
+}
+
+/** Builds an extension error the SDK serializes as JSON-RPC `{code, message, data}`. */
+export function eventsError(
+	code: (typeof EventsErrorCode)[keyof typeof EventsErrorCode],
+	message: string,
+	data?: Record<string, unknown>,
+): ProtocolError {
+	return new ProtocolError(code, message, data);
+}
+
+/** Throws `Unsupported` when `mode` is not in the event type's `delivery` list. */
+export function assertDeliveryOffered(descriptor: EventDescriptor, mode: DeliveryMode): void {
+	if (!descriptor.delivery.includes(mode)) {
+		throw eventsError(
+			EventsErrorCode.Unsupported,
+			`Event type ${descriptor.name} does not offer ${mode} delivery`,
+			{ feature: "deliveryMode", value: mode },
+		);
+	}
+}
+
+/** Reads the stream id from a notification's `_meta`, or `undefined` when absent. */
+export function readSubscriptionId(
+	params: { _meta?: Record<string, unknown> } | undefined,
+): string | number | undefined {
+	const id = params?._meta?.[SUBSCRIPTION_ID_META];
+	return typeof id === "string" || typeof id === "number" ? id : undefined;
+}
+
+const cursorField = z.string().nullable().optional();
+const argumentsField = z.record(z.string(), z.unknown()).optional();
+const metaField = z.record(z.string(), z.unknown()).optional();
+
+export const eventsListParamsSchema = z
+	.object({ cursor: z.string().optional(), _meta: metaField })
+	.passthrough();
+
+export const eventsPollParamsSchema = z
+	.object({
+		name: z.string(),
+		arguments: argumentsField,
+		cursor: cursorField,
+		maxAgeMs: z.number().int().min(0).optional(),
+		maxEvents: z.number().int().min(1).optional(),
+		_meta: metaField,
+	})
+	.passthrough();
+
+export const eventsStreamParamsSchema = z
+	.object({
+		name: z.string(),
+		arguments: argumentsField,
+		cursor: cursorField,
+		maxAgeMs: z.number().int().min(0).optional(),
+		heartbeatMs: z.number().int().positive().optional(),
+		_meta: metaField,
+	})
+	.passthrough();
+
+const streamMeta = z.object({ _meta: z.record(z.string(), z.unknown()).optional() });
+
+const errorObject = z.object({
+	code: z.number().int(),
+	message: z.string(),
+	data: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const activeNotificationParamsSchema = streamMeta
+	.extend({
+		cursor: cursorField,
+		truncated: z.boolean().optional(),
+		heartbeatMs: z.number().int().positive(),
+	})
+	.passthrough();
+
+export const eventNotificationParamsSchema = streamMeta
+	.extend({
+		eventId: z.string(),
+		name: z.string(),
+		timestamp: z.string(),
+		data: z.record(z.string(), z.unknown()),
+		cursor: cursorField,
+	})
+	.passthrough();
+
+export const heartbeatNotificationParamsSchema = streamMeta
+	.extend({ cursor: cursorField })
+	.passthrough();
+
+/** Params of `notifications/events/error` and `notifications/events/terminated` (same shape). */
+export const errorNotificationParamsSchema = streamMeta
+	.extend({ error: errorObject })
+	.passthrough();
+
+export const eventsListResultSchema = z
+	.object({
+		events: z.array(
+			z
+				.object({
+					name: z.string(),
+					description: z.string().optional(),
+					delivery: z.array(z.string()).optional(),
+					inputSchema: z.record(z.string(), z.unknown()).optional(),
+					payloadSchema: z.record(z.string(), z.unknown()).optional(),
+				})
+				.passthrough(),
+		),
+		nextCursor: z.string().optional(),
+	})
+	.passthrough();
+
+export const eventsPollResultSchema = z
+	.object({
+		events: z.array(
+			z
+				.object({
+					eventId: z.string(),
+					name: z.string(),
+					timestamp: z.string(),
+					data: z.record(z.string(), z.unknown()),
+				})
+				.passthrough(),
+		),
+		cursor: cursorField,
+		truncated: z.boolean().optional(),
+		hasMore: z.boolean().optional(),
+		nextPollMs: z.number().optional(),
+	})
+	.passthrough();
