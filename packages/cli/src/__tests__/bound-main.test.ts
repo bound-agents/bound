@@ -176,6 +176,18 @@ describe("parseLoginArgs", () => {
 		expect(parsed.mcp).toBe("-srv");
 	});
 
+	it("maps --token-store-path onto LoginArgs.tokenStorePath", async () => {
+		const parsed = await parseLoginArgs([
+			"login",
+			"--copilot",
+			"--token-store-path",
+			"copilot-work.json",
+		]);
+		expect(parsed.copilot).toBe(true);
+		expect(parsed.tokenStorePath).toBe("copilot-work.json");
+		expect((await parseLoginArgs(["login", "--copilot"])).tokenStorePath).toBeUndefined();
+	});
+
 	it("rejects an unregistered login flag with Stricli's diagnostic", async () => {
 		await expect(parseLoginArgs(["login", "--bogus"])).rejects.toThrow("--bogus");
 	});

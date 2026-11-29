@@ -449,7 +449,8 @@ export class GitHubCopilotDriver implements LLMBackend {
 	private readonly resolveAccount: () => Promise<CopilotAccountInfo>;
 	private readonly now?: () => number;
 	/**
-	 * Identity of THIS Copilot deployment, `${siteId}:${PROVIDER_NAME}`, or
+	 * Identity of THIS Copilot deployment, `${siteId}:${PROVIDER_NAME}` plus
+	 * `:${originDetail}` when the factory supplied the backend id, or
 	 * undefined when no siteId was supplied (tests). Used only on the Responses
 	 * route (the only Copilot route that mints OpenAI encrypted reasoning, via
 	 * `include: ["reasoning.encrypted_content"]`): stamped onto minted encrypted
@@ -517,6 +518,13 @@ export class GitHubCopilotDriver implements LLMBackend {
 		 */
 		siteId?: string;
 		/**
+		 * Account disambiguator appended to the reasoning origin
+		 * (`${siteId}:github-copilot:${originDetail}`). The factory passes the
+		 * backend config id, so two accounts on one host mint distinct origins while
+		 * a namespace's expanded per-model backends inherit the namespace id.
+		 */
+		originDetail?: string;
+		/**
 		 * The namespace entry's config `id` (e.g. `copilot`). Present ONLY on a
 		 * namespace instance; expanded per-model backend ids are derived as
 		 * `${namespaceId}-${providerModelId}`. Omitted on a
@@ -538,6 +546,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 		this.reasoningOrigin = buildReasoningOrigin({
 			siteId: config.siteId,
 			provider: PROVIDER_NAME,
+			...(config.originDetail && { detail: config.originDetail }),
 		});
 		const eager = config.account;
 		this.resolveAccount =
@@ -571,6 +580,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 						}),
 						...(config.now && { now: config.now }),
 						...(config.siteId && { siteId: config.siteId }),
+						...(config.originDetail && { originDetail: config.originDetail }),
 					}),
 				namespaceId,
 				loadLineup: async () => copilotLineupEntries(await (await this.endpoint()).catalog.load()),

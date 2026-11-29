@@ -526,7 +526,11 @@ export interface BackendConfig {
 	crossRegion?: string;
 	model?: string;
 	baseUrl?: string;
-	/** Absolute path to the ChatGPT OAuth token bundle, when configured. */
+	/**
+	 * OAuth token store file for `chatgpt-oauth` / `github-copilot`. The CLI
+	 * resolves it against configDir via `resolveTokenStorePath` before it reaches
+	 * the router; backends sharing one path share one token manager.
+	 */
 	tokenStorePath?: string;
 	contextWindow?: number;
 	/**

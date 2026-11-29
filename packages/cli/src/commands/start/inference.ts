@@ -12,6 +12,7 @@ import {
 	createModelRouter,
 	makeRouteId,
 	resolveCatalog,
+	resolveTokenStorePath,
 	supportsModelDiscovery,
 } from "@bound/llm";
 import type { RefreshStatus } from "@bound/llm";
@@ -83,6 +84,11 @@ export interface InitInferenceOptions {
 	 * refresh resolves deterministically without touching the live registry.
 	 */
 	modelsDevFetch?: typeof globalThis.fetch;
+	/**
+	 * The `--config-dir` the daemon loaded config from. OAuth token store paths
+	 * resolve against it (default `"config"`, matching `bound login`).
+	 */
+	configDir?: string;
 }
 
 /** Run the bounded, post-restart summary backlog under one startup lifecycle. */
@@ -146,7 +152,10 @@ export async function runStartupSummaryRecovery(
  * packages/cli/src/__tests__/inference-config.test.ts asserting the field
  * is observable on the resulting router.
  */
-export function toRouterConfig(rawBackends: SharedModelBackendsConfig): ModelBackendsConfig {
+export function toRouterConfig(
+	rawBackends: SharedModelBackendsConfig,
+	configDir = "config",
+): ModelBackendsConfig {
 	const defaults = rawBackends.defaults;
 	return {
 		backends: rawBackends.backends.map((b): BackendConfig => ({
@@ -161,7 +170,13 @@ export function toRouterConfig(rawBackends: SharedModelBackendsConfig): ModelBac
 			baseUrl: b.base_url,
 			contextWindow: b.context_window,
 			apiKey: b.api_key,
-			tokenStorePath: b.token_store_path,
+			// OAuth token stores resolve against configDir exactly as `bound login`
+			// writes them (relative paths too), so a non-default `--config-dir`
+			// reads the file login wrote rather than a cwd-relative default.
+			tokenStorePath:
+				b.provider === "chatgpt-oauth" || b.provider === "github-copilot"
+					? resolveTokenStorePath(configDir, b.provider, b.token_store_path)
+					: b.token_store_path,
 			region: b.region,
 			profile: b.profile,
 			crossRegion: b.cross_region,
@@ -796,7 +811,7 @@ export async function initInference(
 	// the JavaScript pricing callbacks. The schema-validated rows here no longer
 	// contain those functions, so compiling them again would replace the live
 	// registry with an empty one.
-	const routerConfig = toRouterConfig(rawBackends);
+	const routerConfig = toRouterConfig(rawBackends, options?.configDir);
 
 	// Map backend IDs to their provider-specific model names for chat() calls
 	const backendModelMap = new Map<string, string>();

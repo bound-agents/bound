@@ -47,6 +47,8 @@ export {
 
 export { GitHubCopilotDriver } from "./drivers/github-copilot/driver";
 
+export { type OAuthTokenStoreProvider, resolveTokenStorePath } from "./token-store-path";
+
 export { CopilotTokenManager, FileCopilotTokenStore } from "./drivers/github-copilot/token-store";
 
 export {

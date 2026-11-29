@@ -290,9 +290,12 @@ Provider-specific extra fields:
 | `cerebras` | `apiKey` | `baseUrl` (default `https://api.cerebras.ai/v1`), `contextWindow` (default 128 000) |
 | `zai` | `apiKey` | `baseUrl` (default `https://api.z.ai/api/coding/paas/v4`), `contextWindow` (default 128 000) |
 | `umans` | `apiKey` | `baseUrl` (default `https://api.code.umans.ai`) — **no** `model`/`contextWindow`/pricing (self-configuring) |
-| `github-copilot` | — (device-flow token store) | `tokenStorePath` (default `config/copilot-auth.json`), `contextWindow` (default 128 000). No `apiKey`; the plan-specific API endpoint is discovered and host-validated from the account lookup. Each model is routed to Anthropic Messages, OpenAI Responses, or chat completions by its catalog `supported_endpoints` (name heuristic on catalog miss); `model: "auto"` resolves a per-request session. |
+| `chatgpt-oauth` | — (browser-flow token store) | `tokenStorePath` (default `<configDir>/chatgpt-auth.json`). No `apiKey`; no `model` means a self-configuring namespace over the Codex `/models` inventory. |
+| `github-copilot` | — (device-flow token store) | `tokenStorePath` (default `<configDir>/copilot-auth.json`), `contextWindow` (default 128 000). No `apiKey`; the plan-specific API endpoint is discovered and host-validated from the account lookup. Each model is routed to Anthropic Messages, OpenAI Responses, or chat completions by its catalog `supported_endpoints` (name heuristic on catalog miss); `model: "auto"` resolves a per-request session. |
 
 `cerebras` and `zai` are thin wrappers that delegate to `OpenAICompatibleDriver` with provider-specific defaults.
+
+OAuth token stores: `resolveTokenStorePath(configDir, provider, explicit?)` (`packages/llm/src/token-store-path.ts`) is the one resolver for `chatgpt-oauth` / `github-copilot` store files. `bound login --token-store-path` (writer) and `toRouterConfig(raw, configDir)` (reader) both call it, so an absolute path is used as-is, a relative path resolves against `configDir`, and an omitted one becomes `<configDir>/chatgpt-auth.json` or `<configDir>/copilot-auth.json`. The factory keys one token manager per resolved path, so backends sharing a file share one refresh-token lineage, and backends on different files are independent accounts. The factory passes `originDetail: config.id` to both drivers, giving `reasoning_origin` the form `${siteId}:${provider}:${backendId}`; two accounts on one host mint distinct origins, while a namespace's expanded per-model backends inherit the namespace id and share one.
 
 #### umans — self-configuring backend (`readiness` seam)
 

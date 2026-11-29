@@ -6,14 +6,13 @@
 // pure crypto/HTTP; this command owns the impure edges — binding the local
 // callback server, opening the browser, and file placement.
 //
-// The store is bound-owned (config/chatgpt-auth.json). It is deliberately NOT
+// The store is bound-owned (config/chatgpt-auth.json, or `--token-store-path`). It is deliberately NOT
 // seeded from ~/.codex/auth.json: OpenAI rotates the refresh token on each
 // refresh and invalidates the prior one, so two tools sharing a single refresh
 // lineage would take turns logging each other out. bound gets its own lineage
 // via the browser flow.
 
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
 import {
 	type AuthCoreDeps,
 	CHATGPT_OAUTH_REDIRECT_URI,
@@ -26,7 +25,12 @@ import {
 	pollDeviceToken,
 	startDeviceFlow,
 } from "@bound/llm";
-import { FileCopilotTokenStore, FileTokenStore, fetchAccountInfo } from "@bound/llm";
+import {
+	FileCopilotTokenStore,
+	FileTokenStore,
+	fetchAccountInfo,
+	resolveTokenStorePath,
+} from "@bound/llm";
 
 export interface LoginArgs {
 	chatgpt?: boolean;
@@ -36,6 +40,13 @@ export interface LoginArgs {
 	/** `bound login --mcp <server>`: raise-and-resolve an MCP server's challenge for warm-up (R-MO27e). */
 	mcp?: string;
 	configDir?: string;
+	/**
+	 * `bound login --token-store-path <path>`: write the tokens to this file
+	 * instead of the provider default, so a second account can live beside the
+	 * first. Relative paths resolve against `configDir`, the same way the
+	 * backend's `token_store_path` does at `bound start`.
+	 */
+	tokenStorePath?: string;
 	/** Injectable for tests — defaults to opening the OS browser. */
 	openBrowser?: (url: string) => void;
 	/** Injectable for tests — the daemon base URL (defaults to the local web router). */
@@ -62,12 +73,22 @@ const CALLBACK_PATH = "/auth/callback";
 
 /** Default bound-owned ChatGPT token store location, a sibling of the other config files. */
 export function defaultTokenStorePath(configDir: string): string {
-	return resolve(configDir, "chatgpt-auth.json");
+	return resolveTokenStorePath(configDir, "chatgpt-oauth");
 }
 
-/** Default bound-owned Copilot token store location. */
-function defaultCopilotTokenStorePath(configDir: string): string {
-	return resolve(configDir, "copilot-auth.json");
+/**
+ * Closing hint after a successful login. A custom store path has to be named on
+ * the backend, or `bound start` reads the provider default instead.
+ */
+function backendHint(
+	provider: "chatgpt-oauth" | "github-copilot",
+	args: LoginArgs,
+	storePath: string,
+): string {
+	if (args.tokenStorePath) {
+		return `Add \`token_store_path: "${storePath}"\` to the backend with \`provider: "${provider}"\` in config/model_backends.js.`;
+	}
+	return `Add a backend with \`provider: "${provider}"\` to config/model_backends.js to use it.`;
 }
 
 /**
@@ -175,15 +196,15 @@ export async function runLogin(args: LoginArgs): Promise<void> {
 	if (!args.chatgpt) {
 		console.error(
 			"Usage:\n" +
-				"  bound login --chatgpt [--config-dir <dir>]\n" +
-				"  bound login --copilot [--config-dir <dir>]\n" +
+				"  bound login --chatgpt [--token-store-path <path>] [--config-dir <dir>]\n" +
+				"  bound login --copilot [--token-store-path <path>] [--config-dir <dir>]\n" +
 				"  bound login --challenge <id> [--url <daemon>]\n" +
 				"  bound login --mcp <server> [--url <daemon>]",
 		);
 		process.exit(1);
 	}
 	const configDir = args.configDir || "config";
-	const storePath = defaultTokenStorePath(configDir);
+	const storePath = resolveTokenStorePath(configDir, "chatgpt-oauth", args.tokenStorePath);
 	const store = new FileTokenStore(storePath);
 
 	// Full browser flow.
@@ -213,9 +234,7 @@ export async function runLogin(args: LoginArgs): Promise<void> {
 	await store.save(tokens);
 	console.log(`\nSigned in. Tokens saved to ${storePath}`);
 	console.log(`Account: ${extractIdClaims(tokens.idToken).email ?? tokens.accountId}`);
-	console.log(
-		'Add a backend with `provider: "chatgpt-oauth"` to config/model_backends.js to use it.',
-	);
+	console.log(backendHint("chatgpt-oauth", args, storePath));
 }
 
 /**
@@ -320,7 +339,7 @@ export async function runMcpLogin(args: LoginArgs): Promise<void> {
  * GitHub App client id, prints the verification URL + user code, polls for
  * authorization (honoring authorization_pending / slow_down), looks up the
  * account/plan to validate the Copilot API endpoint, and persists a bound-owned
- * token store at <configDir>/copilot-auth.json.
+ * token store at <configDir>/copilot-auth.json (or `--token-store-path`).
  *
  * The store is bound-owned and NOT shared with any other tool: GitHub rotates
  * the refresh token on each refresh and invalidates the prior one, so two tools
@@ -328,7 +347,7 @@ export async function runMcpLogin(args: LoginArgs): Promise<void> {
  */
 async function runCopilotLogin(args: LoginArgs): Promise<void> {
 	const configDir = args.configDir || "config";
-	const storePath = defaultCopilotTokenStorePath(configDir);
+	const storePath = resolveTokenStorePath(configDir, "github-copilot", args.tokenStorePath);
 	const store = new FileCopilotTokenStore(storePath);
 	const deps: AuthCoreDeps = { fetch: args.fetchImpl ?? globalThis.fetch };
 
@@ -370,7 +389,5 @@ async function runCopilotLogin(args: LoginArgs): Promise<void> {
 	const account = await fetchAccountInfo(deps, tokens.accessToken);
 	console.log(`\nSigned in. Tokens saved to ${storePath}`);
 	console.log(`Plan: ${account.copilotPlan ?? "unknown"} — API endpoint ${account.apiEndpoint}`);
-	console.log(
-		'Add a backend with `provider: "github-copilot"` to config/model_backends.js to use it.',
-	);
+	console.log(backendHint("github-copilot", args, storePath));
 }

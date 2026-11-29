@@ -99,6 +99,56 @@ describe("runLogin — chatgpt browser flow", () => {
 		expect(existsSync(join(configDir, "chatgpt-auth.json"))).toBe(true);
 	});
 
+	it("writes to --token-store-path (relative to configDir) and prints the backend hint", async () => {
+		const browser = recordingBrowser();
+		const payload = Buffer.from(
+			JSON.stringify({ email: "work@example.com", auth: { chatgpt_account_id: "acct-work" } }),
+		).toString("base64url");
+		const fetchImpl = (async () =>
+			new Response(
+				JSON.stringify({
+					access_token: "acc",
+					refresh_token: "ref",
+					id_token: `eyJhbGciOiJub25lIn0.${payload}.`,
+					expires_in: 3600,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			)) as unknown as typeof fetch;
+		const logs: string[] = [];
+		const origLog = console.log;
+		console.log = (...a: unknown[]) => {
+			logs.push(a.join(" "));
+		};
+		try {
+			await runLogin({
+				chatgpt: true,
+				configDir,
+				tokenStorePath: "chatgpt-work.json",
+				callbackPort: 0,
+				openBrowser: browser.open,
+				fetchImpl,
+				onCallbackListening: (port) => {
+					setTimeout(() => {
+						const state = new URL(browser.urls[0]).searchParams.get("state");
+						void fetch(`http://localhost:${port}/auth/callback?code=c&state=${state}`).catch(
+							() => {},
+						);
+					}, 0);
+				},
+			});
+		} finally {
+			console.log = origLog;
+		}
+		const { existsSync, realpathSync } = await import("node:fs");
+		const expected = join(configDir, "chatgpt-work.json");
+		expect(existsSync(expected)).toBe(true);
+		// The provider default is untouched, so the first account's store survives.
+		expect(existsSync(join(configDir, "chatgpt-auth.json"))).toBe(false);
+		const out = logs.join("\n");
+		expect(out).toContain(`Add \`token_store_path: "${expected}"\` to the backend`);
+		expect(realpathSync(expected)).toBe(realpathSync(join(configDir, "chatgpt-work.json")));
+	});
+
 	it("rejects a callback whose state does not match (CSRF guard)", async () => {
 		const browser = recordingBrowser();
 

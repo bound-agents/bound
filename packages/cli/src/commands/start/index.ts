@@ -243,6 +243,7 @@ async function bootNode(
 	const { modelRouter, modelsDevRefresh, modelsDevCache } = await initInference(
 		appContext,
 		commandContext,
+		{ configDir },
 	);
 	// Await the detached models.dev background refresh (R-MC6) and any expanded-
 	// backend catalog pass before closing the DB they re-advertise off of. Neither
@@ -385,7 +386,7 @@ async function bootNode(
 			// sample-validated, and atomically published the candidate pricing
 			// callbacks. Schema rows no longer contain those functions, so compiling
 			// oldConfig here would clear the live registry rather than restore it.
-			modelRouter.reload(toRouterConfig(newConfig));
+			modelRouter.reload(toRouterConfig(newConfig, configDir));
 			appContext.config.modelBackends = newConfig;
 			// Re-resolve the catalog and re-apply resolved metadata to the local
 			// routing path: `reload()` rebuilt the router from static config, dropping

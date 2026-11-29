@@ -11,6 +11,7 @@ import { CopilotTokenManager, FileCopilotTokenStore } from "./drivers/github-cop
 import { OpenAICompatibleDriver } from "./drivers/openai-compatible";
 import { OpenCodeGoDriver } from "./drivers/opencode-go";
 import { UmansDriver, createUmansAccount } from "./drivers/umans";
+import { resolveTokenStorePath } from "./token-store-path";
 import type { BackendConfig, LLMBackend } from "./types";
 
 /**
@@ -154,7 +155,9 @@ export function createBackendFromConfig(
 		}
 
 		case "chatgpt-oauth": {
-			const storePath = config.tokenStorePath ?? "config/chatgpt-auth.json";
+			// `toRouterConfig` resolves the path against configDir; the "config"
+			// fallback only serves direct construction (tests, harness scripts).
+			const storePath = resolveTokenStorePath("config", "chatgpt-oauth", config.tokenStorePath);
 			// One token manager per store file: refresh rotates the refresh token, so
 			// N backends holding N managers over one file would race the same token.
 			let tokenManager = chatgptTokenManagers.get(storePath);
@@ -162,7 +165,9 @@ export function createBackendFromConfig(
 				const store = new FileTokenStore(storePath);
 				const tokens = store.load();
 				if (!tokens) {
-					throw new Error("ChatGPT OAuth is not logged in — run `bound login --chatgpt`");
+					throw new Error(
+						`ChatGPT OAuth backend "${config.id}" is not logged in: no tokens at ${storePath} — run \`bound login --chatgpt --token-store-path ${storePath}\``,
+					);
 				}
 				tokenManager = new TokenManager(tokens, { fetch: fetch ?? globalThis.fetch }, store);
 				chatgptTokenManagers.set(storePath, tokenManager);
@@ -186,12 +191,15 @@ export function createBackendFromConfig(
 				fetch,
 				connectTimeoutMs: config.connectTimeoutMs,
 				siteId,
+				// Backend id disambiguates two accounts on one host; expanded siblings
+				// inherit the namespace id, so one account's models share an origin.
+				originDetail: config.id,
 			});
 		}
 
 		case "github-copilot": {
 			const contextWindow = config.contextWindow ?? UNRESOLVED_CONTEXT_WINDOW;
-			const storePath = config.tokenStorePath ?? "config/copilot-auth.json";
+			const storePath = resolveTokenStorePath("config", "github-copilot", config.tokenStorePath);
 			const deps = { fetch: fetch ?? globalThis.fetch };
 			// One token manager per store file. Refresh rotates the ghr_ token (the
 			// old one dies), so N backends holding N managers over one file would
@@ -201,7 +209,9 @@ export function createBackendFromConfig(
 				const store = new FileCopilotTokenStore(storePath);
 				const tokens = store.load();
 				if (!tokens) {
-					throw new Error("GitHub Copilot is not logged in — run `bound login --copilot`");
+					throw new Error(
+						`GitHub Copilot backend "${config.id}" is not logged in: no tokens at ${storePath} — run \`bound login --copilot --token-store-path ${storePath}\``,
+					);
 				}
 				tokenManager = new CopilotTokenManager(tokens, deps, store);
 				copilotTokenManagers.set(storePath, tokenManager);
@@ -235,6 +245,7 @@ export function createBackendFromConfig(
 				fetch,
 				connectTimeoutMs: config.connectTimeoutMs,
 				siteId,
+				originDetail: config.id,
 			});
 		}
 

@@ -56,6 +56,8 @@ OPTIONS:
 
   bound login --chatgpt            Sign in with ChatGPT (OAuth) for the chatgpt-oauth provider
   bound login --copilot            Sign in with GitHub (device flow) for the github-copilot provider
+  bound login --copilot --token-store-path copilot-work.json
+                                   Sign in a second account into its own token store
   bound login --challenge <id>     Resolve a raised MCP OAuth challenge (needs a running local daemon)
   bound login --mcp <server>       Warm up an MCP server: raise-and-resolve its OAuth challenge now
 
@@ -112,6 +114,7 @@ interface LoginFlags {
 	readonly challenge?: string;
 	readonly mcp?: string;
 	readonly configDir: string;
+	readonly tokenStorePath?: string;
 	readonly url?: string;
 }
 
@@ -123,6 +126,7 @@ function toLoginArgs(flags: LoginFlags): LoginArgs {
 		challenge: flags.challenge,
 		mcp: flags.mcp,
 		configDir: flags.configDir,
+		tokenStorePath: flags.tokenStorePath,
 		daemonUrl: flags.url,
 	};
 }
@@ -144,6 +148,10 @@ function buildLoginCommand(action: (ctx: CliContext, args: LoginArgs) => Promise
 					"server",
 				),
 				configDir: configDirFlag,
+				tokenStorePath: stringFlag(
+					"OAuth token store file for --chatgpt/--copilot (relative paths resolve against --config-dir)",
+					"path",
+				),
 				url: stringFlag("Local daemon URL", "url"),
 			},
 		},
