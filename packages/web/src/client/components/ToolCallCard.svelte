@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolveAssistantLabel } from "@bound/shared/message-sender";
 	import { Check, ChevronDown, ChevronUp, Cog, Wrench } from "lucide-svelte";
 	import { untrack } from "svelte";
 	import { renderMarkdown } from "../lib/markdown";
@@ -44,6 +45,10 @@
 		lineColor?: string;
 		/** Model id → user-facing display name (spec §2.1); the header shows this, never the raw id. */
 		modelDisplay?: (modelId: string | null) => string;
+		/** The main agent's configured name (#339); labels the turn header in a main thread. */
+		agentName?: string | null;
+		/** In an aux thread, the aux identity's name; takes precedence over `agentName`. */
+		auxAgentName?: string | null;
 	}
 
 	const {
@@ -51,7 +56,11 @@
 		resultsByToolUseId = {},
 		lineColor = "var(--rule-soft)",
 		modelDisplay = (modelId: string | null) => modelId ?? "",
+		agentName = null,
+		auxAgentName = null,
 	}: Props = $props();
+
+	const roleLabel = $derived(resolveAssistantLabel({ auxAgentName, agentName }) ?? "Agent");
 
 	const parsedMessages = $derived(messages.map((m) => parseToolCallContent(m.content)));
 	const firstParsed = $derived(parsedMessages[0]);
@@ -155,7 +164,7 @@
 
 <div class="tool-call-card" style="--line-color: {lineColor}">
 	<div class="role-row">
-		<span class="role">Agent</span>
+		<span class="role">{roleLabel}</span>
 		{#if headModelId}
 			<span class="model mono">{headModelId}</span>
 		{/if}

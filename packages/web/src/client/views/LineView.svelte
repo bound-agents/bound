@@ -796,6 +796,8 @@
 				scrollRequest={panelMode === "context" ? scrollRequest : null}
 				threadColor={thread?.color ?? 0}
 				userDisplayName={thread?.userDisplayName ?? null}
+				agentName={thread?.agentName ?? null}
+				auxAgentName={thread?.auxAgentName ?? null}
 				{lineColor}
 				isAgentActive={agentActive}
 				appInstances={threadAppInstances}

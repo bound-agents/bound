@@ -92,8 +92,14 @@ it lands.
 
 User-role messages carry their sender in the header: the display name stamped when the message
 was sent, else the thread owner's display name, else `you`. When you attach to an auxiliary
-child thread, the main agent's dispatched instructions read `agent` rather than an operator
-name.
+child thread, the main agent's dispatched instructions carry the main agent's name rather than an
+operator name: the name recorded when the errand was sent, else the main agent's current name,
+else `agent`.
+
+Agent headers follow the thread. In an auxiliary child thread they show the auxiliary agent's
+name; in any other thread they show the main agent's name set with
+[`boundctl set-agent-name`](/bound/guides/cli-operations/#boundctl-set-agent-name), or `agent`
+when no name is set. The names refresh on the same 15-second poll as the terminal title.
 
 ## Connect to another server
 

@@ -779,3 +779,87 @@ describe("MessageList developer rows (#323)", () => {
 		unmount();
 	});
 });
+
+describe("MessageList agent names (#339)", () => {
+	it("labels a main-agent user row and assistant rows with the main-agent name", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "u",
+					role: "user",
+					content: "errand",
+					metadata: JSON.stringify({ sender_role: "main", user_name: "Polaris" }),
+				}),
+				msg({
+					id: "a",
+					role: "assistant",
+					content: "done",
+					created_at: "2026-01-01T09:31:00.000Z",
+				}),
+			],
+			agentName: "Vega",
+			userDisplayName: "Kara",
+		});
+		await dom.settle();
+		const roleOf = (id: string) =>
+			target.querySelector(`[data-message-id="${id}"] .role`)?.textContent?.trim();
+		expect(roleOf("u")).toBe("Polaris");
+		expect(roleOf("a")).toBe("Vega");
+		unmount();
+	});
+
+	it("labels tool groups, the thinking row, and streaming text with the aux identity", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "tc",
+					role: "tool_call",
+					tool_name: "bash",
+					content: toolCallContent("bash", "call-1"),
+				}),
+			],
+			agentName: "Polaris",
+			auxAgentName: "reviewer",
+			waiting: true,
+		});
+		await dom.settle();
+		expect(target.querySelector(".tool-call-card .role")?.textContent?.trim()).toBe("reviewer");
+		expect(target.querySelector(".thinking-row .role-label")?.textContent?.trim()).toBe("reviewer");
+		unmount();
+
+		const streaming = await dom.mount(Comp, {
+			messages: [msg({ id: "u", role: "user", content: "ping" })],
+			auxAgentName: "reviewer",
+			isAgentActive: true,
+			streamingText: "partial",
+		});
+		await dom.settle();
+		expect(streaming.target.querySelector(".thinking-row .role")?.textContent?.trim()).toBe(
+			"reviewer",
+		);
+		streaming.unmount();
+	});
+
+	it("keeps the 'Agent' default headers when no name is configured", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "tc",
+					role: "tool_call",
+					tool_name: "bash",
+					content: toolCallContent("bash", "call-1"),
+				}),
+				msg({ id: "a", role: "assistant", content: "x", created_at: "2026-01-01T09:31:00.000Z" }),
+			],
+			waiting: true,
+		});
+		await dom.settle();
+		expect(target.querySelector(".tool-call-card .role")?.textContent?.trim()).toBe("Agent");
+		expect(target.querySelector('[data-message-id="a"] .role')?.textContent?.trim()).toBe("Agent");
+		expect(target.querySelector(".thinking-row .role-label")?.textContent?.trim()).toBe("Agent");
+		unmount();
+	});
+});

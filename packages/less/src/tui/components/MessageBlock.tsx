@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { ContentBlock } from "@bound/llm";
 import { type Message, applyHashlineEdits } from "@bound/shared";
-import { resolveUserMessageSender } from "@bound/shared/message-sender";
+import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 import { parseNotificationMessage } from "@bound/shared/notification-format";
 import { Box, Text } from "ink";
 import type React from "react";
@@ -519,13 +519,22 @@ export interface MessageBlockProps {
 	 * stamped `user_name` (#258). Without it such rows keep the `you` header.
 	 */
 	userDisplayName?: string | null;
+	/**
+	 * The main agent's configured name (#339): labels main-agent user rows that
+	 * carry no stamped name, and assistant headers in a main thread.
+	 */
+	agentName?: string | null;
+	/** In an aux thread, the aux identity's name; labels that thread's assistant headers. */
+	auxAgentName?: string | null;
 }
 
 /**
  * Renders a message based on its role and content.
  * - `"user"`: green left-stripe, sender header (stamped `user_name`, the thread
- *   owner's display name, `agent` for a main→aux message, else "you"), content
- * - `"assistant"`: cyan left-stripe, "agent" header, content (string or ContentBlock[])
+ *   owner's display name; for a main→aux message the stamped or configured
+ *   main-agent name, else `agent`; otherwise "you"), content
+ * - `"assistant"`: cyan left-stripe, agent header (aux identity in an aux thread,
+ *   else the main-agent name, else "agent"), content (string or ContentBlock[])
  * - `"tool_call"`: cyan stripe (continues assistant turn), `⏵ name args` rows
  * - `"tool_result"`: cyan stripe, `✓/✗ name · summary` with truncated body
  * - Pending placeholder: dimmed "Waiting for tool result..." text
@@ -541,7 +550,10 @@ export function MessageBlock({
 	terminalColumns,
 	cwd,
 	userDisplayName,
+	agentName,
+	auxAgentName,
 }: MessageBlockProps): React.ReactElement {
+	const assistantLabel = resolveAssistantLabel({ auxAgentName, agentName }) ?? "agent";
 	// Stripe width budget: leave 1 col of right-side gutter for terminals
 	// that reserve a column for cursor/scrollbar artifacts, and floor at
 	// 20 cols so absurdly-narrow terminals don't collapse the box.
@@ -615,7 +627,8 @@ export function MessageBlock({
 		// "sending…" cue so it reads as in-flight, not yet committed.
 		const isPending = message.id === PENDING_USER_MESSAGE_ID;
 		const senderLabel =
-			resolveUserMessageSender({ metadata: message.metadata, userDisplayName }).name ?? "you";
+			resolveUserMessageSender({ metadata: message.metadata, userDisplayName, agentName }).name ??
+			"you";
 		return (
 			<StripeBox color={isPending ? tokens.pendingStripe : tokens.userStripe} width={stripeWidth}>
 				<Text bold color={isPending ? tokens.pendingStripe : tokens.userStripe}>
@@ -654,7 +667,7 @@ export function MessageBlock({
 			<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 				<Text>
 					<Text bold color={tokens.agentStripe}>
-						agent
+						{assistantLabel}
 					</Text>
 					{activitySummary ? <Text dimColor> · {activitySummary}</Text> : null}
 					{cacheFragment ? <Text dimColor> · {cacheFragment}</Text> : null}
@@ -688,7 +701,7 @@ export function MessageBlock({
 					{inlineText && (
 						<Box flexDirection="column" marginBottom={toolUseBlocks.length > 0 ? 1 : 0}>
 							<Text bold color={tokens.agentStripe}>
-								agent
+								{assistantLabel}
 							</Text>
 							<Markdown text={inlineText} width={contentWidth} />
 						</Box>

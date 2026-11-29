@@ -317,6 +317,26 @@ cat persona.md | boundctl set-persona
 
 The persona is cluster-wide, applies on the next agent turn, and is capped at 64 KB.
 
+### `boundctl set-agent-name`
+
+Name the main agent:
+
+```bash
+boundctl set-agent-name Polaris
+```
+
+Remove the name and return to the default `agent` label:
+
+```bash
+boundctl set-agent-name --clear
+```
+
+The name is cluster-wide and reaches other hosts on the next sync. It is trimmed, must be 1 to
+64 characters, and must not contain newlines or other control characters; an invalid name exits
+with an error and changes nothing. Each errand the main agent sends to an auxiliary agent records
+the name current at send time, so a rename leaves earlier errands labelled with the old name.
+[`agent_name`](/bound/reference/configuration/#agent_name) describes the stored value.
+
 ### `boundctl stop` and `boundctl resume`
 
 ```bash

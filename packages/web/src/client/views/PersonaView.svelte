@@ -20,12 +20,25 @@
 	let saved = $state(false);
 	let conflict = $state(false);
 
+	// The main agent's name (#339) is its own synced cluster_config row. Saving an
+	// empty value clears it back to the surface default ("agent" / "Agent").
+	let agentName = $state("");
+	let agentNameOriginal = $state("");
+	let agentNameMax = $state(64);
+	let agentNameSaving = $state(false);
+	let agentNameError = $state<string | null>(null);
+	let agentNameSaved = $state(false);
+
+	const agentNameDirty = $derived(agentName.trim() !== agentNameOriginal);
+	const agentNameTooLong = $derived(agentName.trim().length > agentNameMax);
+
 	const byteLength = $derived(new TextEncoder().encode(persona).length);
 	const overCap = $derived(byteLength > maxBytes);
 	const dirty = $derived(persona !== original);
 
 	onMount(() => {
 		load();
+		loadAgentName();
 		const onBeforeUnload = (e: BeforeUnloadEvent) => {
 			if (persona !== original) {
 				e.preventDefault();
@@ -50,6 +63,43 @@
 			error = err instanceof Error ? err.message : "Failed to load persona.";
 		} finally {
 			loading = false;
+		}
+	}
+
+	async function loadAgentName(): Promise<void> {
+		try {
+			agentNameError = null;
+			const data = await client.getAgentName();
+			agentName = data.agent_name ?? "";
+			agentNameOriginal = data.agent_name ?? "";
+			agentNameMax = data.max_length;
+		} catch (err: unknown) {
+			agentNameError = err instanceof Error ? err.message : "Failed to load agent name.";
+		}
+	}
+
+	async function saveAgentName(value: string): Promise<void> {
+		const trimmed = value.trim();
+		if (agentNameSaving || trimmed.length > agentNameMax) return;
+		try {
+			agentNameSaving = true;
+			agentNameError = null;
+			agentNameSaved = false;
+			const result = await client.setAgentName(trimmed.length > 0 ? trimmed : null);
+			agentName = result.agent_name ?? "";
+			agentNameOriginal = result.agent_name ?? "";
+			agentNameSaved = true;
+		} catch (err: unknown) {
+			agentNameError = err instanceof Error ? err.message : "Failed to save agent name.";
+		} finally {
+			agentNameSaving = false;
+		}
+	}
+
+	function onAgentNameKeydown(e: KeyboardEvent): void {
+		if (e.key === "Enter") {
+			e.preventDefault();
+			if (agentNameDirty && !agentNameTooLong) saveAgentName(agentName);
 		}
 	}
 
@@ -97,6 +147,49 @@
 
 	<p class="blurb">Synced across all hosts. Changes take effect on the next turn.</p>
 
+	<div class="agent-name">
+		<label class="name-label" for="agent-name-input">Main-agent name</label>
+		<div class="name-row">
+			<input
+				id="agent-name-input"
+				class="name-input mono"
+				type="text"
+				bind:value={agentName}
+				maxlength={agentNameMax}
+				placeholder="agent"
+				spellcheck="false"
+				autocomplete="off"
+				onkeydown={onAgentNameKeydown}
+			/>
+			<Btn
+				variant="primary"
+				size="sm"
+				disabled={!agentNameDirty || agentNameTooLong || agentNameSaving}
+				onclick={() => saveAgentName(agentName)}
+			>
+				{agentNameSaving ? "Saving…" : "Save name"}
+			</Btn>
+			<Btn
+				variant="ghost"
+				size="sm"
+				disabled={agentNameOriginal.length === 0 || agentNameSaving}
+				onclick={() => saveAgentName("")}
+			>
+				Clear
+			</Btn>
+		</div>
+		<p class="name-hint">
+			Labels the main agent's messages in aux threads and its turns in the UI. Leave empty for the
+			default. Up to {agentNameMax} characters.
+		</p>
+		{#if agentNameSaved && !agentNameDirty}
+			<span class="ok name-ok">Name saved. Syncing to cluster.</span>
+		{/if}
+		{#if agentNameError}
+			<div class="err name-err" role="alert">{agentNameError}</div>
+		{/if}
+	</div>
+
 	{#if loading}
 		<div class="state">Loading…</div>
 	{:else}
@@ -140,6 +233,46 @@
 		font-size: 13px;
 		line-height: 1.5;
 		margin: 0 0 20px;
+	}
+	.agent-name {
+		margin: 0 0 24px;
+		max-width: 70ch;
+	}
+	.name-label {
+		display: block;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--ink-2);
+		margin-bottom: 6px;
+	}
+	.name-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.name-input {
+		flex: 1;
+		min-width: 0;
+		padding: 6px 10px;
+		background: var(--paper);
+		color: var(--ink);
+		border: 1px solid var(--ink);
+		border-radius: 0;
+		font-size: 13px;
+		outline: none;
+	}
+	.name-input:focus-visible {
+		border-color: var(--accent);
+	}
+	.name-hint {
+		margin: 6px 0 0;
+		font-size: 12px;
+		color: var(--ink-3);
+	}
+	.name-ok {
+		display: inline-block;
+		margin-top: 6px;
+		font-size: 12px;
 	}
 	.editor {
 		width: 100%;
