@@ -343,6 +343,12 @@ export function applySchema(db: Database): void {
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_key
 		ON semantic_memory(agent_id, key) WHERE deleted = 0
 	`);
+	// idx_memory_key leads on agent_id, so a bare `key` lookup (edge-target
+	// joins, `key IN (...)` batches) cannot use it. This index serves those.
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_memory_live_key
+		ON semantic_memory(key) WHERE deleted = 0
+	`);
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS tasks (
@@ -1390,6 +1396,9 @@ export function applySchema(db: Database): void {
 	// table — triggers fire automatically, including on sync replay.
 	// #201: DROP+CREATE (not IF NOT EXISTS) so trigger definitions pick up
 	// the agent_id scoping on existing installations.
+	// memory_fts_update fires only on the columns FTS indexes (plus `deleted`,
+	// which gates membership): a `last_accessed_at` bump must not delete and
+	// re-insert the FTS row, or rendering N detail titles costs N FTS rewrites.
 	db.run("DROP TRIGGER IF EXISTS memory_fts_insert");
 	db.run("DROP TRIGGER IF EXISTS memory_fts_update");
 	db.run("DROP TRIGGER IF EXISTS memory_fts_delete");
@@ -1405,7 +1414,7 @@ export function applySchema(db: Database): void {
 
 	db.run(`
 		CREATE TRIGGER memory_fts_update
-		AFTER UPDATE ON semantic_memory
+		AFTER UPDATE OF key, value, deleted, agent_id ON semantic_memory
 		BEGIN
 			DELETE FROM semantic_memory_fts WHERE key = OLD.key AND agent_id IS OLD.agent_id;
 			INSERT INTO semantic_memory_fts(key, value, agent_id)

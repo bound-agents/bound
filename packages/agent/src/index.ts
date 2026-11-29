@@ -21,7 +21,7 @@ export { ConcurrentCap } from "./concurrent-cap";
 export { persistImageBlocksAsFileRefs } from "./tool-result-images";
 export { createFileRefResolver, extractAssistantText } from "./agent-loop-utils";
 export { calculateTurnCost } from "./turn-pricing";
-export { HandleMessageTracker } from "./handle-message-tracker";
+export { HandleMessageTracker, extractInboundTurnContext } from "./handle-message-tracker";
 export { assembleContext } from "./context-assembly";
 export { predictCacheState } from "./cache-prediction";
 export {

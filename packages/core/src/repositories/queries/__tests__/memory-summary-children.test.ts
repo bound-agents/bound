@@ -255,3 +255,44 @@ describe("listSummarizesChildrenKeyValue", () => {
 		]);
 	});
 });
+
+describe("summarizes joins are namespace-scoped and chunked", () => {
+	it("joins an edge only to the child in its own agent_id namespace", () => {
+		seedMemory({ id: "c-main", key: "child", value: "main" });
+		insertRow(
+			db,
+			"semantic_memory",
+			{
+				id: "c-aux",
+				key: "child",
+				value: "aux",
+				source: null,
+				created_at: TS,
+				modified_at: TS,
+				last_accessed_at: null,
+				tier: "detail",
+				deleted: 0,
+				agent_id: "aux-1",
+			} satisfies SemanticMemory,
+			SITE_ID,
+		);
+		seedEdge({ id: "e-main", source_key: "sum", target_key: "child" });
+
+		expect(listSummaryChildrenForStaleness(db, ["sum"]).map((r) => r.child_value)).toEqual([
+			"main",
+		]);
+		expect(listSummarizesChildrenKeyValue(db, "sum")).toEqual([{ key: "child", value: "main" }]);
+	});
+
+	it("listSummaryChildrenForStaleness handles more summary keys than one IN list holds", () => {
+		const keys: string[] = [];
+		for (let i = 0; i < 1100; i++) {
+			keys.push(`sum-${i}`);
+			seedMemory({ id: `c${i}`, key: `child-${i}` });
+			seedEdge({ id: `e${i}`, source_key: `sum-${i}`, target_key: `child-${i}` });
+		}
+		const rows = listSummaryChildrenForStaleness(db, keys);
+		expect(rows).toHaveLength(1100);
+		expect(new Set(rows.map((r) => r.parent))).toEqual(new Set(keys));
+	});
+});

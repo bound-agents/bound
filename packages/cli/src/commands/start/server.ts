@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import {
 	HandleMessageTracker,
 	WARM_POKE_MAX_OUTPUT_TOKENS,
+	extractInboundTurnContext,
 	generateThreadTitle,
 	getClientSessions,
 	injectNotificationMessage,
@@ -73,7 +74,6 @@ import {
 	DEFAULT_WARM_POKE_ACTIVE_WINDOW_MS,
 	WARM_POKE_SCAN_INTERVAL_MS,
 	deterministicUUID,
-	extractTraceContext,
 	formatError,
 	injectTraceContext,
 	isUserFacingInterface,
@@ -931,17 +931,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 						// `agent.handle-message` and `web.handle-message` keep the whole
 						// logical cycle on one trace regardless of where inference runs.
-						const inboundCtx = traceContext
-							? extractTraceContext(
-									(() => {
-										try {
-											return JSON.parse(traceContext) as Record<string, string>;
-										} catch {
-											return {};
-										}
-									})(),
-								)
-							: undefined;
+						// Extracted onto ROOT_CONTEXT so an empty or malformed carrier never
+						// adopts the ambient span (which can belong to another thread).
+						const inboundCtx = extractInboundTurnContext(traceContext);
 
 						const triggerEventTypes = new Set(claimed.map((c) => c.event_type));
 						const isToolResultResume =

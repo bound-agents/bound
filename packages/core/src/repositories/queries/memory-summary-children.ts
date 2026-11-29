@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getAll, getAllUncached, queryBuilder } from "../../query-builder";
+import { chunkKeys, getAll, getAllUncached, queryBuilder } from "../../query-builder";
 
 /**
  * Cross-table reads over `memory_edges` JOIN `semantic_memory` that compute the
@@ -15,7 +15,12 @@ function summarizesChildren() {
 	return queryBuilder
 		.selectFrom("memory_edges as e")
 		.innerJoin("semantic_memory as m", (join) =>
-			join.onRef("m.key", "=", "e.target_key").on("m.deleted", "=", 0),
+			join
+				.onRef("m.key", "=", "e.target_key")
+				.on("m.deleted", "=", 0)
+				// Same namespace only: a key reused under another agent_id is a
+				// different entry. Also lets idx_memory_key (agent_id, key) serve the join.
+				.onRef("m.agent_id", "is", "e.agent_id"),
 		)
 		.where("e.relation", "=", "summarizes")
 		.where("e.deleted", "=", 0);
@@ -48,19 +53,27 @@ export function listSummaryChildrenForStaleness(
 	summaryKeys: string[],
 ): SummaryChildRow[] {
 	if (summaryKeys.length === 0) return [];
-	return getAllUncached(
-		db,
-		summarizesChildren()
-			.select([
-				"e.source_key as parent",
-				"e.target_key as child_key",
-				"m.value as child_value",
-				"m.modified_at as child_modified_at",
-				"m.tier as tier",
-			])
-			.where("e.source_key", "in", summaryKeys)
-			.$narrowType<{ tier: string }>(),
-	);
+	const rows: SummaryChildRow[] = [];
+	for (const chunk of chunkKeys(summaryKeys)) {
+		rows.push(
+			...getAllUncached(
+				db,
+				summarizesChildren()
+					.select([
+						"e.source_key as parent",
+						"e.target_key as child_key",
+						"m.value as child_value",
+						"m.modified_at as child_modified_at",
+						"m.tier as tier",
+					])
+					.where("e.source_key", "in", chunk)
+					.orderBy("e.source_key", "asc")
+					.orderBy("e.target_key", "asc")
+					.$narrowType<{ tier: string }>(),
+			),
+		);
+	}
+	return rows;
 }
 
 /**

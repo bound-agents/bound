@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	type SummaryChildRow,
 	countLiveAssistantMessagesByThread,
 	countLiveMessagesByThread,
 	countMemoryByKeyPrefix,
@@ -23,8 +24,8 @@ import {
 	listRecentTaskRunsWithHost,
 	listRecentThreadsWithMessages,
 	listSummarizesParentsByChildKeys,
+	listSummaryChildrenByParentsWithSource,
 	listSummaryChildrenForStaleness,
-	listSummaryChildrenWithSource,
 	listSummaryMemoryWithSource,
 	updateRow,
 } from "@bound/core";
@@ -681,6 +682,37 @@ export interface StageEntry {
 export interface StageResult {
 	entries: StageEntry[];
 	exclusionSet: Set<string>;
+	/**
+	 * L1 only: the `buildStaleChildrenMap(db, entries)` result, computed from the
+	 * same batched children read `loadSummaryEntries` already performs, so callers
+	 * can skip a redundant `summarizes` round-trip. Absent on other stages.
+	 */
+	staleChildrenBySummary?: Map<string, StageEntry[]>;
+}
+
+/** R-HM7 stale-children bucketing shared by `buildStaleChildrenMap` and L1. */
+function staleChildrenMapFromRows(
+	summaries: StageEntry[],
+	rows: SummaryChildRow[],
+): Map<string, StageEntry[]> {
+	const result = new Map<string, StageEntry[]>();
+	const summaryKeyToModifiedAt = new Map(summaries.map((s) => [s.key, s.modifiedAt ?? ""]));
+	for (const r of rows) {
+		const parentModifiedAt = summaryKeyToModifiedAt.get(r.parent) ?? "";
+		// R-HM7 staleness: child.modified_at > summary.modified_at.
+		if (r.child_modified_at <= parentModifiedAt) continue;
+		const bucket = result.get(r.parent) ?? [];
+		bucket.push({
+			key: r.child_key,
+			value: r.child_value,
+			source: null,
+			modifiedAt: r.child_modified_at,
+			tier: r.tier as MemoryTier,
+			tag: "[stale-detail]",
+		});
+		result.set(r.parent, bucket);
+	}
+	return result;
 }
 
 export interface DetailEntry {
@@ -808,29 +840,11 @@ export function buildStaleChildrenMap(
 	db: Database,
 	summaries: StageEntry[],
 ): Map<string, StageEntry[]> {
-	const result = new Map<string, StageEntry[]>();
-	if (summaries.length === 0) return result;
-	const summaryKeyToModifiedAt = new Map(summaries.map((s) => [s.key, s.modifiedAt ?? ""]));
-	const rows = listSummaryChildrenForStaleness(
-		db,
-		summaries.map((s) => s.key),
+	if (summaries.length === 0) return new Map();
+	return staleChildrenMapFromRows(
+		summaries,
+		listSummaryChildrenForStaleness(db, [...new Set(summaries.map((s) => s.key))]),
 	);
-	for (const r of rows) {
-		const parentModifiedAt = summaryKeyToModifiedAt.get(r.parent) ?? "";
-		// R-HM7 staleness: child.modified_at > summary.modified_at.
-		if (r.child_modified_at <= parentModifiedAt) continue;
-		const bucket = result.get(r.parent) ?? [];
-		bucket.push({
-			key: r.child_key,
-			value: r.child_value,
-			source: null,
-			modifiedAt: r.child_modified_at,
-			tier: r.tier as MemoryTier,
-			tag: "[stale-detail]",
-		});
-		result.set(r.parent, bucket);
-	}
-	return result;
 }
 
 export const DISCOVERABLE_HEADER =
@@ -1068,6 +1082,12 @@ export function buildVolatileEnrichment(
 	threadSummary?: string,
 	assistantMessage?: string,
 	maxPinned?: number,
+	/**
+	 * L0/L1 results the caller already loaded for the same DB snapshot. When
+	 * present they are reused instead of re-querying `loadPinnedEntries` /
+	 * `loadSummaryEntries`; `maxPinned` still applies to `preloaded.pinned`.
+	 */
+	preloaded?: { pinned: StageResult; summaries: StageResult },
 ): VolatileEnrichment {
 	// Extract meaningful tokens from text for FTS5 seed matching.
 	// We still filter high-frequency English function words to prevent noisy OR
@@ -1103,14 +1123,16 @@ export function buildVolatileEnrichment(
 	);
 
 	// Run the L0→L1→L2→L3 pipeline
-	const l0Raw = loadPinnedEntries(db);
+	const l0Raw = preloaded?.pinned ?? loadPinnedEntries(db);
 	// Cap pinned entries when maxPinned is specified (e.g., noHistory tasks where
 	// 172 pinned entries would overwhelm a 3-message context)
 	const l0 =
 		maxPinned !== undefined && l0Raw.entries.length > maxPinned
 			? { entries: l0Raw.entries.slice(0, maxPinned), exclusionSet: l0Raw.exclusionSet }
 			: l0Raw;
-	const l1 = loadSummaryEntries(db, l0.exclusionSet);
+	// The slice above keeps the full exclusion set, so L1 depends only on
+	// `l0Raw.exclusionSet` and a preloaded L1 is equivalent to a fresh one.
+	const l1 = preloaded?.summaries ?? loadSummaryEntries(db, l0.exclusionSet);
 	const l2 = loadGraphEntries(db, l1.exclusionSet, mergedKeywords, maxMemory);
 	const remainingSlots = Math.max(0, maxMemory - l2.entries.length);
 	const l3 = loadRecencyEntries(db, l2.exclusionSet, baseline, remainingSlots);
@@ -1192,14 +1214,27 @@ export function loadPinnedEntries(db: Database): StageResult {
  */
 export function loadSummaryEntries(db: Database, excludeKeys: Set<string>): StageResult {
 	// Load all summary entries not already in exclusion set
-	const summaries = listSummaryMemoryWithSource(db);
+	const summaries = listSummaryMemoryWithSource(db).filter((s) => !excludeKeys.has(s.key));
+
+	// One batched read (chunked inside @bound/core) returns every kept summary's
+	// children with source labels, plus one nested level (children of those
+	// children), so neither stale-detail promotion nor staleness keyed on a
+	// promoted child needs a follow-up query. Rows arrive `parent_key ASC, key
+	// ASC` per chunk; a nested parent that is also a summary can repeat across
+	// chunks, so rows are deduped on `(parent_key, key)`.
+	const childRows = dedupeChildRows(
+		listSummaryChildrenByParentsWithSource(
+			db,
+			summaries.map((s) => s.key),
+			{ includeNestedEdges: true },
+		),
+	);
+	const childrenByParent = groupChildrenByParent(childRows);
 
 	const entries: StageEntry[] = [];
 	const newExclusion = new Set(excludeKeys);
 
 	for (const summary of summaries) {
-		if (excludeKeys.has(summary.key)) continue;
-
 		entries.push({
 			key: summary.key,
 			value: summary.value,
@@ -1213,14 +1248,9 @@ export function loadSummaryEntries(db: Database, excludeKeys: Set<string>): Stag
 		});
 		newExclusion.add(summary.key);
 
-		// Find all children via outgoing summarizes edges
-		const children = listSummaryChildrenWithSource(db, summary.key);
-
-		for (const child of children) {
+		for (const child of childrenByParent.get(summary.key) ?? []) {
 			// ALL children go into exclusion set — stale or not
 			newExclusion.add(child.key);
-
-			// Stale children: modified after the summary
 			if (child.modified_at > summary.modified_at) {
 				entries.push({
 					key: child.key,
@@ -1237,7 +1267,51 @@ export function loadSummaryEntries(db: Database, excludeKeys: Set<string>): Stag
 		}
 	}
 
-	return { entries, exclusionSet: newExclusion };
+	// `buildStaleChildrenMap(db, entries)` keys on every entry: the summaries
+	// plus each promoted stale child, whose own children are the nested rows
+	// already read above. Rows for parents outside `entries` are dropped.
+	const entryKeys = new Set(entries.map((e) => e.key));
+	const staleRows = toStalenessRows(childRows.filter((r) => entryKeys.has(r.parent_key)));
+
+	return {
+		entries,
+		exclusionSet: newExclusion,
+		staleChildrenBySummary: staleChildrenMapFromRows(entries, staleRows),
+	};
+}
+
+type SummaryChildWithSourceRow = ReturnType<typeof listSummaryChildrenByParentsWithSource>[number];
+
+function dedupeChildRows(rows: SummaryChildWithSourceRow[]): SummaryChildWithSourceRow[] {
+	const seen = new Set<string>();
+	return rows.filter((r) => {
+		const id = `${r.parent_key}\u0000${r.key}`;
+		if (seen.has(id)) return false;
+		seen.add(id);
+		return true;
+	});
+}
+
+function groupChildrenByParent(
+	rows: SummaryChildWithSourceRow[],
+): Map<string, SummaryChildWithSourceRow[]> {
+	const byParent = new Map<string, SummaryChildWithSourceRow[]>();
+	for (const row of rows) {
+		const bucket = byParent.get(row.parent_key);
+		if (bucket) bucket.push(row);
+		else byParent.set(row.parent_key, [row]);
+	}
+	return byParent;
+}
+
+function toStalenessRows(rows: SummaryChildWithSourceRow[]): SummaryChildRow[] {
+	return rows.map((r) => ({
+		parent: r.parent_key,
+		child_key: r.key,
+		child_value: r.value,
+		child_modified_at: r.modified_at,
+		tier: r.tier,
+	}));
 }
 
 /**
@@ -1452,20 +1526,31 @@ export function bumpRenderedDetailEntries(
 	// re-compile per iteration — the prepare-once perf intent is preserved while
 	// keeping every outbox bypass funneled through the single sanctioned seam.
 	const sql = `UPDATE semantic_memory SET last_accessed_at = ? WHERE ${pk} = ? AND deleted = 0`;
-	for (const entry of entries) {
-		if (entry.last_accessed_at !== null && entry.last_accessed_at >= cutoff) {
-			continue;
-		}
-		try {
-			dangerouslyExecuteRawWrite(db, {
-				sql,
-				params: [nowIso, entry.id],
-				reason:
-					"per-host relevance hint (semantic_memory.last_accessed_at); routing through the outbox would advance modified_at and cascade into stale-child detection — see JSDoc on bumpRenderedDetailEntries",
-			});
-		} catch {
-			// Non-fatal — bumping is a relevance hint, not a correctness gate.
-		}
+	const due = entries.filter(
+		(entry) => entry.last_accessed_at === null || entry.last_accessed_at < cutoff,
+	);
+	if (due.length === 0) return;
+	// One transaction (a savepoint when the caller already holds one) instead of
+	// an autocommit per row: a first render can bump thousands of titles.
+	// The outer try covers BEGIN / COMMIT / SAVEPOINT failures too, so a busy or
+	// read-only DB can never abort context assembly over a relevance hint.
+	try {
+		db.transaction(() => {
+			for (const entry of due) {
+				try {
+					dangerouslyExecuteRawWrite(db, {
+						sql,
+						params: [nowIso, entry.id],
+						reason:
+							"per-host relevance hint (semantic_memory.last_accessed_at); routing through the outbox would advance modified_at and cascade into stale-child detection — see JSDoc on bumpRenderedDetailEntries",
+					});
+				} catch {
+					// Non-fatal — bumping is a relevance hint, not a correctness gate.
+				}
+			}
+		})();
+	} catch {
+		// Non-fatal — a failed transaction boundary drops this render's bumps only.
 	}
 }
 

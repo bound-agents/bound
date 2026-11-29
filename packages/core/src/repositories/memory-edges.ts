@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getAll, getAllUncached, getOne, queryBuilder } from "../query-builder";
+import { chunkKeys, getAll, getAllUncached, getOne, queryBuilder } from "../query-builder";
 
 /** Includes soft-deleted tombstones. */
 export function findEdgeDeletedStateById(
@@ -67,13 +67,19 @@ export function listSummarizesParentsByChildKeys(
 	db: Database,
 	targetKeys: readonly string[],
 ): Array<{ child: string; parent: string }> {
-	return getAllUncached(
-		db,
-		queryBuilder
-			.selectFrom("memory_edges as e")
-			.select(["e.target_key as child", "e.source_key as parent"])
-			.where("e.relation", "=", "summarizes")
-			.where("e.deleted", "=", 0)
-			.where("e.target_key", "in", targetKeys),
-	);
+	const rows: Array<{ child: string; parent: string }> = [];
+	for (const chunk of chunkKeys(targetKeys)) {
+		rows.push(
+			...getAllUncached(
+				db,
+				queryBuilder
+					.selectFrom("memory_edges as e")
+					.select(["e.target_key as child", "e.source_key as parent"])
+					.where("e.relation", "=", "summarizes")
+					.where("e.deleted", "=", 0)
+					.where("e.target_key", "in", chunk),
+			),
+		);
+	}
+	return rows;
 }

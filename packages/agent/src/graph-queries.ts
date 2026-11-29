@@ -344,7 +344,7 @@ export function graphSeededRetrieval(
 			.prepare(
 				`SELECT m.key, m.value, m.source, m.modified_at, m.tier
 				 FROM semantic_memory_fts fts
-				 JOIN semantic_memory m ON m.key = fts.key
+				 JOIN semantic_memory m ON m.key = fts.key AND m.agent_id IS fts.agent_id
 				 WHERE m.deleted = 0
 				   AND m.key NOT LIKE '_internal.%'
 				   AND m.agent_id ${agentId === null ? "IS NULL" : "= ?"}

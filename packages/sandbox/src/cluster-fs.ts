@@ -30,6 +30,85 @@ export interface ClusterFsResult {
 	 * agent-written paths.
 	 */
 	getInMemoryPaths: () => string[];
+	/**
+	 * Monotonic mutation generation of the in-memory filesystem. Every call to a
+	 * mutating method on baseFs / homeUserFs (and every mount/unmount on the
+	 * MountableFs) advances it, both when the call starts and when it settles.
+	 * Equal versions mean no mutation started or finished in between.
+	 */
+	getMutationVersion: () => number;
+	/**
+	 * Content-hash snapshot of every in-memory path, memoized per mutation
+	 * version: while the version holds still, repeat calls skip the read +
+	 * SHA-256 pass and return a fresh copy of the cached map. `version` is the
+	 * generation the snapshot was started at; a snapshot that raced a mutation
+	 * is returned but never cached, and its version no longer matches
+	 * {@link getMutationVersion}, so callers comparing versions fall back to a
+	 * full recompute.
+	 */
+	snapshot: () => Promise<WorkspaceSnapshot>;
+}
+
+interface WorkspaceSnapshot {
+	version: number;
+	hashes: Map<string, string>;
+}
+
+/**
+ * Every InMemoryFs method that can change stored entries (just-bash 2.14.x).
+ * `materializeLazy` also writes the backing map, but only to cache bytes a
+ * lazy entry already denotes, so it is not a content mutation. The
+ * cluster-fs test pins this list against InMemoryFs.prototype so a just-bash
+ * upgrade that adds a method fails loudly instead of slipping past the cache.
+ */
+const IN_MEMORY_FS_MUTATORS = [
+	"writeFile",
+	"writeFileSync",
+	"writeFileLazy",
+	"appendFile",
+	"mkdir",
+	"mkdirSync",
+	"rm",
+	"cp",
+	"mv",
+	"chmod",
+	"symlink",
+	"link",
+	"utimes",
+] as const;
+
+/** MountableFs methods that change which filesystem serves a path. */
+const MOUNTABLE_FS_MUTATORS = ["mount", "unmount"] as const;
+
+/**
+ * Shadow each named method with an own-property wrapper that calls `bump`
+ * before the call and again once it settles (returns, throws, resolves, or
+ * rejects). Bumping on both edges means a snapshot that starts or finishes
+ * while a mutation is in flight sees the version move. Internal
+ * `this.method()` calls inside just-bash hit the wrapper too, so they bump
+ * more than once; the counter only has to be monotonic.
+ */
+function instrumentMutators(target: object, names: readonly string[], bump: () => void): void {
+	const record = target as Record<string, unknown>;
+	for (const name of names) {
+		const original = record[name];
+		if (typeof original !== "function") continue;
+		record[name] = function (this: unknown, ...args: unknown[]): unknown {
+			bump();
+			let result: unknown;
+			try {
+				result = (original as (...a: unknown[]) => unknown).apply(this, args);
+			} catch (err) {
+				bump();
+				throw err;
+			}
+			if (result instanceof Promise) {
+				return result.finally(bump);
+			}
+			bump();
+			return result;
+		};
+	}
 }
 
 export interface FileChange {
@@ -51,6 +130,14 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 	fs.mount("/home/user", homeUserFs);
 
 	if (config.db && config.siteId) {
+		let mutationVersion = 0;
+		const bump = (): void => {
+			mutationVersion++;
+		};
+		instrumentMutators(baseFs, IN_MEMORY_FS_MUTATORS, bump);
+		instrumentMutators(homeUserFs, IN_MEMORY_FS_MUTATORS, bump);
+		instrumentMutators(fs, MOUNTABLE_FS_MUTATORS, bump);
+
 		const getInMemoryPaths = (): string[] => {
 			const paths: string[] = [];
 			for (const p of baseFs.getAllPaths()) {
@@ -64,7 +151,25 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 			return paths;
 		};
 
-		return { fs, getInMemoryPaths };
+		let cached: WorkspaceSnapshot | null = null;
+		const snapshot = async (): Promise<WorkspaceSnapshot> => {
+			const version = mutationVersion;
+			if (cached && cached.version === version) {
+				return { version, hashes: new Map(cached.hashes) };
+			}
+			const hashes = await snapshotWorkspace(fs, { paths: getInMemoryPaths() });
+			if (mutationVersion === version) {
+				cached = { version, hashes: new Map(hashes) };
+			}
+			return { version, hashes };
+		};
+
+		return {
+			fs,
+			getInMemoryPaths,
+			getMutationVersion: () => mutationVersion,
+			snapshot,
+		};
 	}
 
 	return fs;

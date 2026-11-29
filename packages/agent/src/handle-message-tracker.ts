@@ -23,8 +23,32 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { extractTraceContext } from "@bound/shared";
 import type { Context, Span } from "@opentelemetry/api";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { ROOT_CONTEXT, SpanStatusCode, context, trace } from "@opentelemetry/api";
+
+/**
+ * Parse an inbound `traceContext` JSON carrier into a parent context for
+ * {@link HandleMessageTracker.openTurn}. Extraction runs on `ROOT_CONTEXT`:
+ * `extractTraceContext` falls back to `context.active()` for an empty or
+ * malformed carrier, and the ambient context at the call site can belong to
+ * another thread's span. An unusable carrier therefore yields a context with
+ * no span, so the turn starts its own trace. Returns `undefined` when no
+ * carrier was sent.
+ */
+export function extractInboundTurnContext(traceContext: string | undefined): Context | undefined {
+	if (!traceContext) return undefined;
+	let carrier: Record<string, string> = {};
+	try {
+		const parsed: unknown = JSON.parse(traceContext);
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			carrier = parsed as Record<string, string>;
+		}
+	} catch {
+		// Malformed carrier: fall through with an empty one.
+	}
+	return context.with(ROOT_CONTEXT, () => extractTraceContext(carrier));
+}
 
 /** Default watchdog timeout: spans inactive longer than this are closed with ERROR. */
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 15 * 60 * 1000;
@@ -118,7 +142,12 @@ export class HandleMessageTracker {
 			this.turns.delete(threadId);
 		}
 		const tracer = trace.getTracer(this.tracerName);
-		const baseCtx = parentContext ?? context.active();
+		// Without an explicit inbound carrier the turn is a new logical cycle and
+		// starts its own trace. Falling back to `context.active()` would adopt
+		// whatever span happens to be ambient on the call stack — event-bus
+		// listeners and async callbacks can inherit another thread's span — and
+		// fuse unrelated threads into one trace.
+		const baseCtx = parentContext ?? ROOT_CONTEXT;
 		const span = tracer.startSpan(
 			"agent.handle-message",
 			{ attributes: { "thread.id": threadId } },
@@ -189,6 +218,8 @@ export class HandleMessageTracker {
 		}
 		const tracer = trace.getTracer(this.tracerName);
 		const turn = this.turns.get(threadId);
+		// No open turn: parent under the caller's own context (the agent loop's
+		// tool-execute span for this thread), which is never another thread's turn.
 		const parentCtx = turn?.context ?? context.active();
 		const span = tracer.startSpan(
 			"tool.dispatch",

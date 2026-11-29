@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { trace } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
 	BasicTracerProvider,
 	InMemorySpanExporter,
 	type ReadableSpan,
 	SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { HandleMessageTracker } from "../handle-message-tracker";
+import { HandleMessageTracker, extractInboundTurnContext } from "../handle-message-tracker";
 
 describe("HandleMessageTracker", () => {
 	let exporter: InMemorySpanExporter;
@@ -217,6 +218,85 @@ describe("HandleMessageTracker", () => {
 		tracker.stopWatchdog();
 		tracker.stopWatchdog();
 		// No assertions — just verifying no throw and clean teardown.
+	});
+
+	it("opens a fresh root trace instead of adopting an ambient span from another thread", () => {
+		const manager = new AsyncLocalStorageContextManager().enable();
+		context.setGlobalContextManager(manager);
+		try {
+			const tracker = new HandleMessageTracker({ watchdogIntervalMs: 0 });
+			const ambient = trace.getTracer("test").startSpan("agent.handle-message.other-thread");
+			context.with(trace.setSpan(context.active(), ambient), () => tracker.openTurn("thread-1"));
+			ambient.end();
+			tracker.closeTurn("thread-1");
+			const turn = findSpans("agent.handle-message")[0];
+			expect(turn).toBeDefined();
+			expect(turn?.parentSpanId).toBeUndefined();
+			expect(turn?.spanContext().traceId).not.toBe(ambient.spanContext().traceId);
+		} finally {
+			context.disable();
+		}
+	});
+
+	it("parents under an explicit inbound context when one is supplied", () => {
+		const tracker = new HandleMessageTracker({ watchdogIntervalMs: 0 });
+		const inbound = trace.getTracer("test").startSpan("client.send-message");
+		tracker.openTurn("thread-1", trace.setSpan(context.active(), inbound));
+		inbound.end();
+		tracker.closeTurn("thread-1");
+		const turn = findSpan("agent.handle-message");
+		expect(turn?.spanContext().traceId).toBe(inbound.spanContext().traceId);
+		expect(turn?.parentSpanId).toBe(inbound.spanContext().spanId);
+	});
+
+	for (const [label, carrier] of [
+		["an empty carrier", "{}"],
+		["malformed JSON", "{not json"],
+		["a non-object carrier", "[1,2]"],
+		["a malformed traceparent", JSON.stringify({ traceparent: "00-bad-ids-01" })],
+	] as const) {
+		it(`starts a fresh trace under an ambient span when the inbound carrier is ${label}`, () => {
+			const manager = new AsyncLocalStorageContextManager().enable();
+			context.setGlobalContextManager(manager);
+			try {
+				const tracker = new HandleMessageTracker({ watchdogIntervalMs: 0 });
+				const ambient = trace.getTracer("test").startSpan("agent.handle-message.other-thread");
+				context.with(trace.setSpan(context.active(), ambient), () => {
+					const inbound = extractInboundTurnContext(carrier);
+					expect(inbound).toBeDefined();
+					expect(trace.getSpan(inbound as NonNullable<typeof inbound>)).toBeUndefined();
+					tracker.openTurn("thread-1", inbound);
+				});
+				ambient.end();
+				tracker.closeTurn("thread-1");
+				const turn = findSpans("agent.handle-message")[0];
+				expect(turn).toBeDefined();
+				expect(turn?.parentSpanId).toBeUndefined();
+				expect(turn?.spanContext().traceId).not.toBe(ambient.spanContext().traceId);
+			} finally {
+				context.disable();
+			}
+		});
+	}
+
+	it("extractInboundTurnContext adopts a valid inbound traceparent and ignores the ambient span", () => {
+		const manager = new AsyncLocalStorageContextManager().enable();
+		context.setGlobalContextManager(manager);
+		try {
+			const traceId = "0af7651916cd43dd8448eb211c80319c";
+			const spanId = "b7ad6b7169203331";
+			const ambient = trace.getTracer("test").startSpan("ambient");
+			const inbound = context.with(trace.setSpan(context.active(), ambient), () =>
+				extractInboundTurnContext(JSON.stringify({ traceparent: `00-${traceId}-${spanId}-01` })),
+			);
+			ambient.end();
+			const parent = trace.getSpan(inbound as NonNullable<typeof inbound>)?.spanContext();
+			expect(parent?.traceId).toBe(traceId);
+			expect(parent?.spanId).toBe(spanId);
+			expect(extractInboundTurnContext(undefined)).toBeUndefined();
+		} finally {
+			context.disable();
+		}
 	});
 
 	it("getTurnContext returns null when no turn is open", () => {

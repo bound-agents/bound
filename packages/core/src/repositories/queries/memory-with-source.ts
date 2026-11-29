@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getAll, getAllUncached, queryBuilder } from "../../query-builder";
+import { chunkKeys, getAll, getAllUncached, queryBuilder } from "../../query-builder";
 
 /**
  * Cross-table reads that resolve a `semantic_memory` entry's source pointer
@@ -100,7 +100,10 @@ export function listSummaryChildrenWithSource(
 		queryBuilder
 			.selectFrom("memory_edges as e")
 			.innerJoin("semantic_memory as m", (join) =>
-				join.onRef("m.key", "=", "e.target_key").on("m.deleted", "=", 0),
+				join
+					.onRef("m.key", "=", "e.target_key")
+					.on("m.deleted", "=", 0)
+					.onRef("m.agent_id", "is", "e.agent_id"),
 			)
 			.leftJoin("tasks as t_src", (join) =>
 				join.onRef("m.source", "=", "t_src.id").on("t_src.deleted", "=", 0),
@@ -115,6 +118,85 @@ export function listSummaryChildrenWithSource(
 			.orderBy("m.key", "asc")
 			.$narrowType<{ tier: string }>(),
 	);
+}
+
+/**
+ * L1 children for many summaries at once — the batched form of
+ * {@link listSummaryChildrenWithSource}. Each row carries `parent_key` (the
+ * edge's `source_key`) so the caller can group. The child must live in the
+ * edge's own `agent_id` namespace. Keys are bound in chunks of at most
+ * {@link MAX_IN_LIST_KEYS}, so thousands of summaries never exceed SQLite's
+ * bind-parameter limit. Ordered `parent_key ASC, key ASC` within each chunk;
+ * chunks preserve the input order of `summaryKeys`. Returns `[]` for an empty
+ * `summaryKeys` array without touching the DB.
+ *
+ * With `includeNestedEdges`, each chunk's statement also returns the
+ * `summarizes` children of every live child it found (one level down, same
+ * namespace), so a caller that promotes children can key staleness on them
+ * without a follow-up read. A nested row whose parent is also in `summaryKeys`
+ * can repeat across chunks; callers dedupe on `(parent_key, key)`.
+ */
+export function listSummaryChildrenByParentsWithSource(
+	db: Database,
+	summaryKeys: string[],
+	options: { includeNestedEdges?: boolean } = {},
+): Array<MemoryWithSourceRow & { parent_key: string }> {
+	if (summaryKeys.length === 0) return [];
+	const rows: Array<MemoryWithSourceRow & { parent_key: string }> = [];
+	for (const chunk of chunkKeys(summaryKeys)) {
+		const edges = queryBuilder
+			.with("direct", (qb) =>
+				qb
+					.selectFrom("memory_edges as e")
+					.select(["e.source_key as parent_key", "e.target_key as child_key", "e.agent_id"])
+					.where("e.source_key", "in", chunk)
+					.where("e.relation", "=", "summarizes")
+					.where("e.deleted", "=", 0),
+			)
+			.with("edges", (qb) => {
+				const direct = qb.selectFrom("direct").select(["parent_key", "child_key", "agent_id"]);
+				if (!options.includeNestedEdges) return direct;
+				return direct.union(
+					qb
+						.selectFrom("memory_edges as n")
+						.innerJoin("direct as d", (join) =>
+							join
+								.onRef("n.source_key", "=", "d.child_key")
+								.onRef("n.agent_id", "is", "d.agent_id"),
+						)
+						.select(["n.source_key as parent_key", "n.target_key as child_key", "n.agent_id"])
+						.where("n.relation", "=", "summarizes")
+						.where("n.deleted", "=", 0),
+				);
+			})
+			.selectFrom("edges")
+			.innerJoin("semantic_memory as m", (join) =>
+				join
+					.onRef("m.key", "=", "edges.child_key")
+					.on("m.deleted", "=", 0)
+					.onRef("m.agent_id", "is", "edges.agent_id"),
+			)
+			.leftJoin("tasks as t_src", (join) =>
+				join.onRef("m.source", "=", "t_src.id").on("t_src.deleted", "=", 0),
+			)
+			.leftJoin("threads as th_src", (join) =>
+				join.onRef("m.source", "=", "th_src.id").on("th_src.deleted", "=", 0),
+			)
+			.select([
+				"edges.parent_key",
+				"m.key",
+				"m.value",
+				"m.source",
+				"m.modified_at",
+				"m.tier",
+				...MEMORY_SOURCE_COLUMNS,
+			])
+			.orderBy("edges.parent_key", "asc")
+			.orderBy("m.key", "asc")
+			.$narrowType<{ tier: string }>();
+		rows.push(...getAllUncached(db, edges));
+	}
+	return rows;
 }
 
 /**
