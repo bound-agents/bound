@@ -11,7 +11,8 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { createModelRouter } from "@bound/llm";
+import { resolve } from "node:path";
+import { createModelRouter, resolveTokenStorePath } from "@bound/llm";
 import type { ModelBackendsConfig as SharedModelBackendsConfig } from "@bound/shared";
 import { toRouterConfig } from "../commands/start/inference";
 
@@ -169,6 +170,42 @@ describe("toRouterConfig", () => {
 		};
 		expect(toRouterConfig(cfg).backends[0].tokenStorePath).toBe(
 			"/Users/test/.config/bound/chatgpt-auth.json",
+		);
+	});
+
+	it("resolves OAuth token store paths against configDir exactly as `bound login` writes them", () => {
+		const cfg: SharedModelBackendsConfig = {
+			backends: [
+				{ id: "codex", provider: "chatgpt-oauth", price_per_m_input: 0, price_per_m_output: 0 },
+				{ id: "copilot", provider: "github-copilot", price_per_m_input: 0, price_per_m_output: 0 },
+				{
+					id: "copilot-work",
+					provider: "github-copilot",
+					token_store_path: "copilot-work.json",
+					price_per_m_input: 0,
+					price_per_m_output: 0,
+				},
+				{
+					id: "ollama",
+					provider: "ollama",
+					model: "llama3",
+					context_window: 8192,
+					token_store_path: "ignored.json",
+				},
+			],
+			default: "codex",
+		};
+		const [codex, copilot, work, ollama] = toRouterConfig(cfg, "/srv/bound/cfg").backends;
+		expect(codex.tokenStorePath).toBe(resolveTokenStorePath("/srv/bound/cfg", "chatgpt-oauth"));
+		expect(codex.tokenStorePath).toBe(resolve("/srv/bound/cfg", "chatgpt-auth.json"));
+		expect(copilot.tokenStorePath).toBe(resolve("/srv/bound/cfg", "copilot-auth.json"));
+		// Relative paths resolve against configDir, not the process cwd.
+		expect(work.tokenStorePath).toBe(resolve("/srv/bound/cfg", "copilot-work.json"));
+		// Non-OAuth providers pass the raw value through untouched.
+		expect(ollama.tokenStorePath).toBe("ignored.json");
+		// Omitting configDir keeps the `bound login` default of "config".
+		expect(toRouterConfig(cfg).backends[0].tokenStorePath).toBe(
+			resolve("config", "chatgpt-auth.json"),
 		);
 	});
 

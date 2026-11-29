@@ -341,6 +341,157 @@ describe("createBackendFromConfig — chatgpt-oauth token sharing and namespace 
 				],
 				default: "codex",
 			}),
-		).toThrow("ChatGPT OAuth is not logged in");
+		).toThrow(
+			/ChatGPT OAuth backend "codex" is not logged in: no tokens at .*chatgpt-auth-missing\.json — run `bound login --chatgpt --token-store-path /,
+		);
+	});
+
+	it("stamps the backend id into the reasoning origin so two accounts on one host differ", async () => {
+		const { mkdtempSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { cleanupTmpDirSync } = await import("@bound/shared/test-utils");
+		const dir = mkdtempSync(join(tmpdir(), "chatgpt-two-"));
+		try {
+			const tokens = {
+				accessToken: "a",
+				refreshToken: "r",
+				idToken: "i",
+				accountId: "acct",
+				accessTokenExpiresAt: Date.now() + 3_600_000,
+			};
+			const personal = join(dir, "chatgpt-personal.json");
+			const work = join(dir, "chatgpt-work.json");
+			writeFileSync(personal, JSON.stringify(tokens));
+			writeFileSync(work, JSON.stringify({ ...tokens, accountId: "acct-work" }));
+			const router = createModelRouter(
+				{
+					backends: [
+						{
+							id: "codex-personal",
+							provider: "chatgpt-oauth",
+							model: "gpt-6-astra",
+							tokenStorePath: personal,
+						},
+						{
+							id: "codex-work",
+							provider: "chatgpt-oauth",
+							model: "gpt-6-astra",
+							tokenStorePath: work,
+						},
+					],
+					default: "codex-personal",
+				},
+				{ siteId: "site-a" },
+			);
+			const field = (id: string, name: string) =>
+				(router.getBackend(id) as unknown as Record<string, unknown>)[name];
+			expect(field("codex-personal", "tokenManager")).not.toBe(field("codex-work", "tokenManager"));
+			expect(field("codex-personal", "reasoningOrigin")).toBe(
+				"site-a:chatgpt-oauth:codex-personal",
+			);
+			expect(field("codex-work", "reasoningOrigin")).toBe("site-a:chatgpt-oauth:codex-work");
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+	});
+});
+
+describe("createBackendFromConfig — two github-copilot accounts on one host (#330)", () => {
+	const copilotTokens = (tag: string) =>
+		JSON.stringify({
+			accessToken: `ghu_${tag}`,
+			refreshToken: `ghr_${tag}`,
+			accessTokenExpiresAt: Date.now() + 3_600_000,
+		});
+
+	it("keeps separate token managers, distinct origins, and pools one logical model", async () => {
+		const { mkdtempSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { cleanupTmpDirSync } = await import("@bound/shared/test-utils");
+		const dir = mkdtempSync(join(tmpdir(), "copilot-two-"));
+		try {
+			const personal = join(dir, "copilot-auth.json");
+			const work = join(dir, "copilot-work.json");
+			writeFileSync(personal, copilotTokens("personal"));
+			writeFileSync(work, copilotTokens("work"));
+			const router = createModelRouter(
+				{
+					backends: [
+						// Expanded namespace ids are `${namespaceId}-${providerModelId}`;
+						// the model field carries the raw provider id.
+						{
+							id: "copilot-claude-opus-5.5",
+							provider: "github-copilot",
+							model: "claude-opus-5.5",
+							tokenStorePath: personal,
+						},
+						{
+							id: "copilot-work-claude-opus-5.5",
+							provider: "github-copilot",
+							model: "claude-opus-5.5",
+							tokenStorePath: work,
+						},
+					],
+					default: "copilot-claude-opus-5.5",
+				},
+				{ siteId: "site-a" },
+			);
+			const field = (id: string, name: string) =>
+				(router.getBackend(id) as unknown as Record<string, unknown>)[name];
+			expect(field("copilot-claude-opus-5.5", "tokenManager")).toBeDefined();
+			expect(field("copilot-claude-opus-5.5", "tokenManager")).not.toBe(
+				field("copilot-work-claude-opus-5.5", "tokenManager"),
+			);
+			expect(field("copilot-claude-opus-5.5", "reasoningOrigin")).toBe(
+				"site-a:github-copilot:copilot-claude-opus-5.5",
+			);
+			expect(field("copilot-work-claude-opus-5.5", "reasoningOrigin")).toBe(
+				"site-a:github-copilot:copilot-work-claude-opus-5.5",
+			);
+			// Both accounts' expansions group under one logical model, so the
+			// router pools them as two routes for the same model.
+			expect(router.getLogicalModel("copilot-claude-opus-5.5")).toBe("claude-opus-5-5");
+			expect(router.getLogicalModel("copilot-work-claude-opus-5.5")).toBe("claude-opus-5-5");
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+	});
+
+	it("names the missing account's store path and the --token-store-path hint", async () => {
+		const { mkdtempSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { cleanupTmpDirSync } = await import("@bound/shared/test-utils");
+		const dir = mkdtempSync(join(tmpdir(), "copilot-missing-"));
+		try {
+			const personal = join(dir, "copilot-auth.json");
+			const work = join(dir, "copilot-work.json");
+			writeFileSync(personal, copilotTokens("personal"));
+			expect(() =>
+				createModelRouter({
+					backends: [
+						{
+							id: "copilot",
+							provider: "github-copilot",
+							model: "gpt-6.2-sol",
+							tokenStorePath: personal,
+						},
+						{
+							id: "copilot-work",
+							provider: "github-copilot",
+							model: "gpt-6.2-sol",
+							tokenStorePath: work,
+						},
+					],
+					default: "copilot",
+				}),
+			).toThrow(
+				`GitHub Copilot backend "copilot-work" is not logged in: no tokens at ${work} — run \`bound login --copilot --token-store-path ${work}\``,
+			);
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
 	});
 });

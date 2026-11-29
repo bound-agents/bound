@@ -108,7 +108,7 @@ An empty `backends` array is valid for a hub-only node that relays all inference
 | `provider_mode` | enum `anthropic`\|`openai_responses` | — | Required for `bedrock-mantle`. Selects the Mantle protocol surface: Anthropic Messages (`/anthropic/v1/messages`) or OpenAI Responses (`/openai/v1/responses`). |
 | `base_url` | url | absent | Required for `ollama` and `openai-compatible`. Optional override for `bedrock-mantle` (default is derived from `region` and `provider_mode`) and `umans` (default `https://api.code.umans.ai`). |
 | `api_key` | string | absent | Required for `cerebras`, `anthropic`, `zai`, `opencode-go`, `umans`. Unused by `bedrock-mantle` (auth is AWS SigV4), `chatgpt-oauth`, and `github-copilot` (subscription OAuth tokens are used instead). |
-| `token_store_path` | string | `config/chatgpt-auth.json` (`chatgpt-oauth`), `config/copilot-auth.json` (`github-copilot`) | Absolute path to the persisted OAuth token bundle. For `chatgpt-oauth`, create it with `bound login --chatgpt`; for `github-copilot`, with `bound login --copilot`. Both still require `model` and `context_window`. |
+| `token_store_path` | string | `<config-dir>/chatgpt-auth.json` (`chatgpt-oauth`), `<config-dir>/copilot-auth.json` (`github-copilot`) | Path to the persisted OAuth token bundle. An absolute path is used as-is; a relative path resolves against the config directory, not the working directory. Create it with `bound login --chatgpt` or `bound login --copilot`, passing `--token-store-path` with the same value for any non-default file. Backends that share a path share one account; give each account its own path to run several on one host. |
 | `region` | string | absent | AWS region (Bedrock, and required for `bedrock-mantle` — the Mantle endpoint host is region-scoped). |
 | `profile` | string | absent | AWS profile name (Bedrock and `bedrock-mantle`; falls back to the ambient credential chain when absent). |
 | `context_window` | int > 0 | — | Optional override of the model's context-window budget. Resolved automatically from the provider's discovery API, then `models.dev`. Set it to cap the window below what those sources report, or for a model neither source knows. Omitted for `umans` (fetched per-model). A backend whose window resolves from no source stays unready (see below). |
@@ -254,7 +254,7 @@ accepted by the schema. Set up with `bound init --umans` (reads `UMANS_API_KEY`)
 ### GitHub Copilot
 
 A `github-copilot` backend drives Copilot models through Bound's own GitHub App, authenticated
-by the device-flow token `bound login --copilot` writes to `config/copilot-auth.json` (no
+by the device-flow token `bound login --copilot` writes to `<config-dir>/copilot-auth.json` (no
 `api_key`). The Copilot API fronts several model families; Bound reads each model's capabilities
 from the live catalog and routes it to the matching wire surface automatically.
 
@@ -307,6 +307,35 @@ cache-write price bills the 1h subset of cache writes separately when the catalo
 The Auto pool's discount applies only to `model: "auto"` turns, and a time-boxed promo discount
 applies only before its end date. Setting any `price_per_m_*` field or a `price(turn)` callback on
 the backend overrides the catalog entirely; absent both, a turn with no catalog pricing records `0`.
+
+#### Multiple accounts on one host
+
+Each `chatgpt-oauth` or `github-copilot` entry reads the account in its `token_store_path`. To run
+two accounts of the same provider on one host, sign each in to its own file and point one entry at
+each:
+
+```text
+bound login --copilot
+bound login --copilot --token-store-path copilot-work.json
+```
+
+```js
+export default {
+  backends: [
+    { id: "copilot", provider: "github-copilot" },
+    { id: "copilot-work", provider: "github-copilot", token_store_path: "copilot-work.json" },
+  ],
+  default: "copilot",
+};
+```
+
+The first entry uses the default `<config-dir>/copilot-auth.json`; the second resolves
+`copilot-work.json` against the config directory. Each store gets its own token manager, so a
+refresh-token rotation on one account never touches the other. Expanded models keep the namespace
+id as a prefix (`copilot-claude-opus-5.5`, `copilot-work-claude-opus-5.5`) and pool under one
+logical model (`claude-opus-5-5`), so the router treats the two accounts as two routes for the same
+model. Encrypted reasoning minted by one account is never replayed into the other: each entry stamps
+its backend id into the reasoning origin.
 
 #### Self-configuring form (one entry, whole lineup)
 

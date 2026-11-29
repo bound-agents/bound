@@ -1352,6 +1352,71 @@ describe("GitHubCopilotDriver encrypted-reasoning provenance (cross-provider, re
 		expect(thinking?.reasoning_origin).toBe(mintedOrigin);
 	});
 
+	it("appends originDetail so a second account on this host mints a distinct origin", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "gpt-5.6",
+			contextWindow: 700_000,
+			account,
+			siteId,
+			originDetail: "copilot-work",
+			fetch: makeResponsesFetch({
+				requests,
+				inference: () => responsesSseWithEncryptedReasoning("gpt-5.6"),
+			}),
+		});
+		const chunks = await collectChunks(
+			driver.chat({ messages: [{ role: "user", content: "hi" }] }),
+		);
+		const thinking = (chunks as Array<Record<string, unknown>>).find(
+			(c) => c.type === "thinking" && c.reasoning_encrypted_content,
+		);
+		expect(thinking?.reasoning_origin).toBe(`${mintedOrigin}:copilot-work`);
+	});
+
+	it("drops a replayed block minted by ANOTHER Copilot account on this host", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "gpt-5.6",
+			contextWindow: 700_000,
+			account,
+			siteId,
+			originDetail: "copilot-work",
+			fetch: makeResponsesFetch({ requests, inference: () => responsesSse("gpt-5.6") }),
+		});
+		await drain(
+			driver.chat({
+				messages: [
+					{ role: "user", content: "ask" },
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "thinking",
+								thinking: "",
+								reasoning_encrypted_content: "ENC-personal",
+								reasoning_origin: `${mintedOrigin}:copilot`,
+							},
+							{
+								type: "thinking",
+								thinking: "",
+								reasoning_encrypted_content: "ENC-work",
+								reasoning_origin: `${mintedOrigin}:copilot-work`,
+							},
+							{ type: "text", text: "prior" },
+						],
+					},
+					{ role: "user", content: "next" },
+				],
+			}),
+		);
+		const body = await inferenceRequest(requests).clone().text();
+		expect(body).not.toContain("ENC-personal");
+		expect(body).toContain("ENC-work");
+	});
+
 	it("drops a replayed block whose origin was minted on a DIFFERENT provider", async () => {
 		const requests: Request[] = [];
 		const driver = new GitHubCopilotDriver({

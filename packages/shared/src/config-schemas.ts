@@ -253,7 +253,8 @@ const modelBackendSchema = z
 		provider_mode: z.enum(["anthropic", "openai_responses"]).optional(),
 		base_url: z.string().url().optional(),
 		api_key: z.string().optional(),
-		// Absolute path to the OAuth token JSON; defaults to <configDir>/chatgpt-auth.json when absent.
+		// OAuth token JSON (chatgpt-oauth / github-copilot). Relative paths resolve against configDir;
+		// absent => <configDir>/chatgpt-auth.json or <configDir>/copilot-auth.json.
 		token_store_path: z.string().optional(),
 		region: z.string().optional(),
 		profile: z.string().optional(),

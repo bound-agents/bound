@@ -50,6 +50,13 @@ export interface ChatGptOAuthDriverConfig {
 	 * tests that don't exercise the cross-provider path.
 	 */
 	siteId?: string;
+	/**
+	 * Account disambiguator appended to the reasoning origin
+	 * (`${siteId}:chatgpt-oauth:${originDetail}`). The factory passes the backend
+	 * config id, so two accounts on one host mint distinct origins while a
+	 * namespace's expanded per-model backends inherit the namespace id.
+	 */
+	originDetail?: string;
 	/** Namespace config id; expanded ids are `${namespaceId}-${providerModelId}`. */
 	namespaceId?: string;
 	/** Per-model overrides keyed by provider model id (namespace only). */
@@ -91,7 +98,8 @@ export class ChatGptOAuthDriver implements LLMBackend, SupportsModelDiscovery {
 	private readonly contextWindow: number;
 	private readonly logger?: Logger;
 	/**
-	 * Identity of THIS ChatGPT/Codex deployment, `${siteId}:${PROVIDER_NAME}`, or
+	 * Identity of THIS ChatGPT/Codex deployment, `${siteId}:${PROVIDER_NAME}` plus
+	 * `:${originDetail}` (the backend id, so two accounts on one host differ), or
 	 * undefined when no siteId was supplied (tests). Stamped onto minted OpenAI
 	 * encrypted reasoning and compared against each replayed block's
 	 * `reasoning_origin` so a blob minted by a DIFFERENT provider/host (e.g. the
@@ -109,6 +117,7 @@ export class ChatGptOAuthDriver implements LLMBackend, SupportsModelDiscovery {
 		this.reasoningOrigin = buildReasoningOrigin({
 			siteId: config.siteId,
 			provider: PROVIDER_NAME,
+			...(config.originDetail && { detail: config.originDetail }),
 		});
 		this.authFetch = createChatGptOAuthFetch({
 			tokenManager: config.tokenManager,
@@ -142,6 +151,7 @@ export class ChatGptOAuthDriver implements LLMBackend, SupportsModelDiscovery {
 							connectTimeoutMs: config.connectTimeoutMs,
 						}),
 						...(config.siteId !== undefined && { siteId: config.siteId }),
+						...(config.originDetail !== undefined && { originDetail: config.originDetail }),
 					}),
 				// The Codex endpoint serves an automatic prefix cache keyed by
 				// prompt_cache_key, same as a concrete chatgpt-oauth backend.

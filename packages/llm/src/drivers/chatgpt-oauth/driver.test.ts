@@ -249,6 +249,70 @@ describe("ChatGptOAuthDriver encrypted-reasoning provenance (cross-provider)", (
 		expect(thinking?.reasoning_origin).toBe(mintedOrigin);
 	});
 
+	it("appends originDetail so a second account on this host mints a distinct origin", async () => {
+		const driver = new ChatGptOAuthDriver({
+			tokenManager,
+			model: "gpt-6-astra",
+			contextWindow: 700_000,
+			siteId,
+			originDetail: "codex-work",
+			fetch: async () => responsesSseWithEncryptedReasoning(),
+		});
+		const out = await collect(
+			driver.chat({ messages: [{ role: "user", content: "hello" }] }) as AsyncIterable<{
+				type: string;
+				content?: string;
+			}>,
+		);
+		const thinking = (out as Array<Record<string, unknown>>).find(
+			(c) => c.type === "thinking" && c.reasoning_encrypted_content,
+		);
+		expect(thinking?.reasoning_origin).toBe(`${mintedOrigin}:codex-work`);
+	});
+
+	it("drops a replayed block minted by ANOTHER account of the same provider on this host", async () => {
+		let body = "";
+		const driver = new ChatGptOAuthDriver({
+			tokenManager,
+			model: "gpt-6-astra",
+			contextWindow: 700_000,
+			siteId,
+			originDetail: "codex-work",
+			fetch: async (input, init) => {
+				body = await new Request(input as RequestInfo, init).clone().text();
+				return responsesSse();
+			},
+		});
+		await collect(
+			driver.chat({
+				messages: [
+					{ role: "user", content: "ask" },
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "thinking",
+								thinking: "",
+								reasoning_encrypted_content: "ENC-personal",
+								reasoning_origin: `${mintedOrigin}:codex-personal`,
+							},
+							{
+								type: "thinking",
+								thinking: "",
+								reasoning_encrypted_content: "ENC-work",
+								reasoning_origin: `${mintedOrigin}:codex-work`,
+							},
+							{ type: "text", text: "prior" },
+						],
+					},
+					{ role: "user", content: "next" },
+				],
+			}) as AsyncIterable<{ type: string; content?: string }>,
+		);
+		expect(body).not.toContain("ENC-personal");
+		expect(body).toContain("ENC-work");
+	});
+
 	it("drops a replayed block whose origin was minted on a DIFFERENT provider", async () => {
 		let body = "";
 		const driver = new ChatGptOAuthDriver({

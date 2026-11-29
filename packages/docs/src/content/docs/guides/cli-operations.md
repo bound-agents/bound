@@ -132,7 +132,7 @@ Sign in with a ChatGPT subscription so a `chatgpt-oauth` backend can drive OpenA
 without an API key:
 
 ```text
-bound login --chatgpt [--config-dir DIR]
+bound login --chatgpt [--token-store-path PATH] [--config-dir DIR]
 ```
 
 `--chatgpt` runs the OAuth 2.0 Authorization Code + PKCE flow against `auth.openai.com` using a
@@ -147,7 +147,7 @@ Sign in with a GitHub Copilot subscription so a `github-copilot` backend can dri
 Gemini, Grok, and the `auto` selector without an API key:
 
 ```text
-bound login --copilot [--config-dir DIR]
+bound login --copilot [--token-store-path PATH] [--config-dir DIR]
 ```
 
 `--copilot` runs the OAuth 2.0 Device Authorization flow against `github.com` using Bound's
@@ -163,6 +163,15 @@ Responses, and the rest over chat completions. On a Free plan only zero-priced m
 `gpt-4.1`, `gpt-4o`, and `gpt-5.4-nano`) and the `auto` selector are callable; a paid plan
 unlocks the rest. After signing in, add a backend with `provider: "github-copilot"` to
 `model_backends`.
+
+`--token-store-path PATH` writes the token bundle to `PATH` instead of the provider default, so a
+second account of the same provider can sign in without overwriting the first. An absolute path is
+used as-is; a relative path resolves against `--config-dir`, the same rule `bound start` applies to
+the backend's `token_store_path`. When the flag is set, the command prints the
+`token_store_path: "<path>"` line to add to that backend. A backend whose store file holds no tokens
+fails at startup with an error naming the file and the matching `bound login ... --token-store-path`
+command. See
+[multiple accounts on one host](/bound/reference/configuration/#multiple-accounts-on-one-host).
 
 Authorize an OAuth-protected MCP server through a running local daemon:
 
