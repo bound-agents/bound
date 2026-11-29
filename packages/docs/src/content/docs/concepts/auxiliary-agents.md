@@ -87,7 +87,10 @@ still connected, a dropped client session, or an aborted invocation.
 
 Each invocation creates a child thread associated with the parent and the auxiliary
 identity. Its instructions are marked as work dispatched by the main agent rather than as a
-human message, and the web UI and boundless label them **agent** in the child transcript. Auxiliary child threads stay out of the web UI thread directory because they
+human message: the auxiliary agent receives them as `<user-message role="main" ...>`. When the
+main agent has a configured [`agent_name`](/bound/reference/configuration/#agent_name), the
+instructions also carry `from="<name>"`, recorded when the errand is sent. The web UI and
+boundless label them **agent** in the child transcript. Auxiliary child threads stay out of the web UI thread directory because they
 are internal errands rather than operator conversations; the invoking chat turn carries the
 result and the navigable link into the child transcript.
 

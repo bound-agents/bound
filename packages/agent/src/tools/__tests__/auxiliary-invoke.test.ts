@@ -248,6 +248,44 @@ describe("Native Aux Tool (invoke slice)", () => {
 			expect(msg?.metadata).toContain('"sender_role":"main"');
 		});
 
+		it("stamps the configured main-agent name as user_name on the seed (#339)", async () => {
+			db.run(
+				"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('agent_name', '  Polaris ', '2026-01-01T00:00:00Z', 0)",
+			);
+			const exec = getExecute(createAuxTool(ctx));
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await exec({ action: "invoke", name: "tama", instructions: "go" });
+
+			const seed = db
+				.query(
+					"SELECT m.metadata FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.parent_thread_id = 'parent-thread' AND m.role = 'user'",
+				)
+				.get() as { metadata: string };
+			const metadata = JSON.parse(seed.metadata);
+			expect(metadata.sender_role).toBe("main");
+			expect(metadata.user_name).toBe("Polaris");
+		});
+
+		it("keeps the name frozen on older seeds after a rename, and omits it when unset (#339)", async () => {
+			const exec = getExecute(createAuxTool(ctx));
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await exec({ action: "invoke", name: "tama", instructions: "first" });
+			db.run(
+				"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('agent_name', 'Polaris', '2026-01-01T00:00:00Z', 0)",
+			);
+			await exec({ action: "invoke", name: "tama", instructions: "second" });
+			db.run("UPDATE cluster_config SET value = 'Vega' WHERE key = 'agent_name'");
+
+			const rows = db
+				.query(
+					"SELECT m.content, m.metadata FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.parent_thread_id = 'parent-thread' AND m.role = 'user'",
+				)
+				.all() as Array<{ content: string; metadata: string }>;
+			const byContent = new Map(rows.map((r) => [r.content, JSON.parse(r.metadata)]));
+			expect(byContent.get("first")).toEqual({ sender_role: "main" });
+			expect(byContent.get("second")?.user_name).toBe("Polaris");
+		});
+
 		it("uses model override when provided", async () => {
 			const exec = getExecute(createAuxTool(ctx));
 			await exec({ action: "define", name: "tama", persona: "test", model_hint: "haiku" });

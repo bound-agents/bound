@@ -27,6 +27,10 @@ export interface ThreadDetail extends Thread {
 	attachedSessionHosts: string[];
 	/** The thread owner's `users.display_name`; null when the user row is missing. */
 	userDisplayName: string | null;
+	/** The main agent's configured name (#339); null when unset. */
+	agentName: string | null;
+	/** In an aux thread, the aux identity's name; null otherwise. */
+	auxAgentName: string | null;
 }
 
 /** GET /api/threads/:id/status */

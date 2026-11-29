@@ -132,6 +132,8 @@ Skill authoring limits:
 | `GET /api/files/download` | Download a virtual file |
 | `POST /api/files/upload` | Upload a virtual file |
 | `GET /api/memory/graph` | Read the memory knowledge graph |
+| `GET /api/agent-name` | Read the main agent's name as `{ agent_name, modified_at, max_length }`; `agent_name` is `null` when unset |
+| `POST /api/agent-name` | Set the main agent's name with `{ agent_name }`. The name is trimmed and capped at 64 characters without control characters; an invalid name returns `400`. `null` or an empty string clears it |
 | `GET /api/persona` | Read the cluster-wide persona |
 | `POST /api/persona` | Update the cluster-wide persona (up to 64 KB). Optional `expected_modified_at` enables optimistic concurrency: if it does not match the stored `modified_at`, the write is rejected with `409 Conflict` |
 | `GET /api/status` | Read host status |

@@ -354,6 +354,23 @@ describe("annotateMessages — property tests", () => {
 		}
 	});
 
+	it("N11d: a main-agent name with XML-special characters is escaped beside role=main (#339)", () => {
+		const out = annotateMessages({
+			messages: [
+				msg("user", "u1", "errand", {
+					created_at: "2026-05-25T11:00:00.000Z",
+					metadata: JSON.stringify({ user_name: 'Po"la<r>is & co', sender_role: "main" }),
+				}),
+			],
+			nowMs: NOW_MS,
+		});
+		const content = out[0].content;
+		if (typeof content !== "string") throw new Error("expected string content");
+		expect(content).toMatch(
+			/^<user-message from="Po&quot;la&lt;r&gt;is &amp; co" role="main" sent="[^"]+">\n/,
+		);
+	});
+
 	it("N11b: role attribute appears with sent even when no from is stamped", () => {
 		const created = "2026-05-25T11:00:00.000Z";
 		const out = annotateMessages({

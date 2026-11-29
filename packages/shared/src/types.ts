@@ -585,6 +585,18 @@ export const PERSONA_CLUSTER_CONFIG_KEY = "persona";
 export const MAX_PERSONA_BYTES = 64 * 1024; // 64 KB
 
 /**
+ * `cluster_config` key under which the synced main-agent name lives (#339).
+ * Operators and aux identities have names; this gives the main agent one.
+ * Set via `boundctl set-agent-name` or `POST /api/agent-name`, read live (no
+ * cache) wherever it is shown or stamped, and frozen onto each main→aux seed
+ * message as `user_name` at insert time.
+ */
+export const AGENT_NAME_CLUSTER_CONFIG_KEY = "agent_name";
+
+/** Maximum main-agent name length (in characters) accepted by the write surfaces. */
+export const MAX_AGENT_NAME_LENGTH = 64;
+
+/**
  * `cluster_config` key gating unauthenticated webhook creation and delivery
  * (#195). Webhooks may be created with `signature_format: "none"`, which
  * skips HMAC validation entirely — anyone who can reach the sync server's
