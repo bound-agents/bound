@@ -10,9 +10,10 @@ import {
 	histogram,
 	injectTraceContext,
 } from "@bound/shared";
-import { Client } from "@modelcontextprotocol/client";
+import { Client, type McpSubscription } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import type { McpServer, Server } from "@modelcontextprotocol/server";
+import { type StdioServerHandle, serveStdio } from "@modelcontextprotocol/server/stdio";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { z } from "zod";
 import {
@@ -28,6 +29,7 @@ import {
 	type DeliveryMode,
 	EVENTS_EXTENSION_ID,
 	EventsErrorCode,
+	PLATFORM_MCP_PROTOCOL_VERSION,
 	POLL_BACKOFF_CAP_MS,
 	SERVER_NEXT_POLL_MS,
 	STREAM_REQUEST_TIMEOUT_MS,
@@ -39,6 +41,7 @@ import {
 	heartbeatNotificationParamsSchema,
 	normalizeCursor,
 	readSubscriptionId,
+	serverAdvertisesEvents,
 } from "./events-protocol.js";
 import { isSubscriptionRejected } from "./subscription-errors.js";
 
@@ -103,11 +106,16 @@ export interface PlatformServerEntry {
 	clientTransport: InMemoryTransport;
 	serverTransport: InMemoryTransport;
 	/**
-	 * Server-level instructions from the connector's InitializeResult, captured
-	 * at registration. Surfaced to threads bound to this connector via
-	 * getInstructionsForThread(). Undefined when the connector declares none.
+	 * Server-level instructions from the connector's `server/discover`
+	 * result, captured at registration. Surfaced to threads bound to this
+	 * connector via getInstructionsForThread(). Undefined when the connector
+	 * declares none.
 	 */
 	instructions?: string;
+	/** `serveStdio` connection that pins `server` for this connection's lifetime. */
+	stdioHandle?: StdioServerHandle;
+	/** `subscriptions/listen` stream carrying `notifications/tools/list_changed`. */
+	toolsListSubscription?: McpSubscription;
 }
 
 export interface PlatformMcpRegistryDeps {
@@ -369,9 +377,14 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Registers a platform MCP server and establishes an in-process connection.
-	 * Creates an InMemoryTransport pair, connects client and server.
-	 * Also discovers available tools from the server.
+	 * Registers a platform MCP server and establishes an in-process connection
+	 * on protocol revision 2026-07-28. `serveStdio` owns the server side of an
+	 * InMemoryTransport pair (rejecting 2025-era openings), and the client is
+	 * pinned to the same revision so the connect-time `server/discover` and the
+	 * per-request `_meta` envelope (carrying the Events extension under
+	 * `clientCapabilities.extensions`) are always in play. Also discovers the
+	 * server's tools and, when it advertises `tools.listChanged`, opens a
+	 * `subscriptions/listen` stream so list changes trigger re-discovery.
 	 */
 	async registerServer(name: string, server: Server | McpServer): Promise<PlatformServerEntry> {
 		if (this.servers.has(name)) {
@@ -382,17 +395,32 @@ export class PlatformMcpRegistry {
 
 		const client = new Client(
 			{ name: `bound-platform-${name}`, version: "1.0.0" },
-			{ capabilities: {} },
+			{
+				capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } },
+				versionNegotiation: { mode: { pin: PLATFORM_MCP_PROTOCOL_VERSION } },
+			},
 		);
 
+		let stdioHandle: StdioServerHandle | undefined;
 		const startedAt = performance.now();
 		const span = platformTracer.startSpan("platform.mcp.connect", {
 			attributes: { "platform.name": platformMetricName(name) },
 		});
 		try {
-			// Connect both sides — server connects to its transport, client connects to its transport
-			await server.connect(serverTransport);
+			stdioHandle = serveStdio(() => server, {
+				transport: serverTransport,
+				legacy: "reject",
+				onerror: (err) => {
+					this.deps.logger.warn(`Platform MCP server '${name}' transport error: ${err.message}`);
+				},
+			});
 			await client.connect(clientTransport);
+			// The SDK's server-side cancel handler ignores a falsy `requestId`, so
+			// the connection's first numeric request id (0) can never be
+			// cancelled. The connect-time probe uses a string id; spending id 0 on
+			// a second `server/discover` keeps every later `events/stream`
+			// request cancellable.
+			await client.discover();
 			mcpLifecycle.add(1, {
 				platform: platformMetricName(name),
 				operation: "connect",
@@ -407,6 +435,8 @@ export class PlatformMcpRegistry {
 			});
 			span.recordException(error instanceof Error ? error : new Error(String(error)));
 			span.setStatus({ code: SpanStatusCode.ERROR });
+			await client.close().catch(() => {});
+			await stdioHandle?.close().catch(() => {});
 			throw error;
 		} finally {
 			mcpConnectDuration.record(performance.now() - startedAt, {
@@ -421,8 +451,9 @@ export class PlatformMcpRegistry {
 			client,
 			clientTransport,
 			serverTransport,
-			// Available post-connect from the server's InitializeResult.
+			// Available post-connect from the server's `server/discover` result.
 			instructions: client.getInstructions(),
+			stdioHandle,
 		};
 
 		// Install notification handlers via the SDK's public API
@@ -469,6 +500,18 @@ export class PlatformMcpRegistry {
 			await this.discoverTools(entry);
 		});
 
+		// Under 2026-07-28 change notifications flow only on an open
+		// `subscriptions/listen` stream; the handler above receives them.
+		if (client.getServerCapabilities()?.tools?.listChanged) {
+			try {
+				entry.toolsListSubscription = await client.listen({ toolsListChanged: true });
+			} catch (err) {
+				this.deps.logger.warn(
+					`Platform MCP server '${name}' rejected subscriptions/listen for tool list changes: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+
 		this.servers.set(name, entry);
 		this.deps.logger.info(`Platform MCP server '${name}' registered and connected`);
 		this.listenForLoopActivity();
@@ -480,17 +523,34 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Unregisters a platform MCP server and tears down its transport.
+	 * Unregisters a platform MCP server and tears down its connection: the
+	 * tool-list `subscriptions/listen` stream, the client, the `serveStdio`
+	 * handle, and the server instance.
 	 */
 	async unregisterServer(name: string): Promise<void> {
 		const entry = this.servers.get(name);
 		if (!entry) {
 			return;
 		}
-
-		await entry.client.close();
-		await entry.server.close();
 		this.servers.delete(name);
+
+		const { toolsListSubscription, stdioHandle } = entry;
+		const teardown: Array<[string, (() => Promise<void>) | undefined]> = [
+			["tool-list subscription", toolsListSubscription && (() => toolsListSubscription.close())],
+			["client", () => entry.client.close()],
+			["stdio handle", stdioHandle && (() => stdioHandle.close())],
+			["server", () => entry.server.close()],
+		];
+		for (const [label, close] of teardown) {
+			if (!close) continue;
+			try {
+				await close();
+			} catch (err) {
+				this.deps.logger.warn(
+					`Platform MCP server '${name}': closing ${label} failed: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
 		this.deps.logger.info(`Platform MCP server '${name}' unregistered`);
 	}
 
@@ -1253,9 +1313,9 @@ export class PlatformMcpRegistry {
 		this.closeStream(subscription);
 	}
 
-	/** True when the server advertised the Events extension at initialize. */
+	/** True when the server advertised the Events extension in its `server/discover` result. */
 	private supportsEvents(client: Client): boolean {
-		return client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION_ID] !== undefined;
+		return serverAdvertisesEvents(client);
 	}
 
 	/**
@@ -1529,7 +1589,7 @@ export class PlatformMcpRegistry {
 	 * Resolves the server-level instructions for a thread bound to a connector.
 	 * Mirrors getToolsForThread's scoping: only event-task-bound threads receive
 	 * their connector's instructions; all other threads receive undefined. The
-	 * connector authors this prose itself (via its InitializeResult), so bound
+	 * connector authors this prose itself (via its `server/discover` result), so bound
 	 * core surfaces it without interpreting it.
 	 */
 	getInstructionsForThread(threadId: string): string | undefined {

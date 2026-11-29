@@ -18,7 +18,7 @@ Historical implementations used bespoke connector interfaces with automatic repl
 
 ### 2.1 Architecture Overview
 
-Platform connectors are standard MCP servers implementing the MCP Events extension (SEP-3415, `io.modelcontextprotocol/events`), advertised under `capabilities.extensions`. Each platform (Discord, future connectors) is wrapped as an MCP `Server` instance providing:
+Platform connectors are standard MCP servers implementing the MCP Events extension (SEP-3415, `io.modelcontextprotocol/events`), advertised under `capabilities.extensions` in the `server/discover` result of protocol revision `2026-07-28`. Each platform (Discord, future connectors) is wrapped as an MCP `Server` instance providing:
 
 1. **Event streams** via `events/list`, `events/stream` (push), and `events/poll` (poll) for inbound platform events (message received, interaction received).
 2. **Action tools** via `tools/list` and `tools/call` for outbound platform actions (send message, respond to interaction).
@@ -116,9 +116,9 @@ Requirements use the prefix `R-MPC` (MCP Platform Connectors).
 
 ### 3.1 Ubiquitous
 
-**R-MPC1.** The system shall implement each platform connector as a standard MCP `Server` instance exposing `events/list`, `events/stream`, `events/poll`, `tools/list`, and `tools/call` endpoints per the MCP Events extension (SEP-3415). Each server shall advertise `io.modelcontextprotocol/events` under `capabilities.extensions`, and the registry shall not send `events/*` requests to a server that does not. Every result shall carry `resultType: "complete"`. Each `events/list` entry shall declare `delivery` (a non-empty subset of `push` and `poll`), `inputSchema`, and `payloadSchema`.
+**R-MPC1.** The system shall implement each platform connector as a standard MCP `Server` instance exposing `events/list`, `events/stream`, `events/poll`, `tools/list`, and `tools/call` endpoints per the MCP Events extension (SEP-3415). Each server shall advertise `io.modelcontextprotocol/events` under `capabilities.extensions` in its `server/discover` result, and the registry shall not send `events/*` requests to a server that does not. The registry's client shall declare the extension under `clientCapabilities.extensions` in the per-request `_meta` envelope carried by every request and notification. Every result shall carry `resultType: "complete"`. Each `events/list` entry shall declare `delivery` (a non-empty subset of `push` and `poll`), `inputSchema`, and `payloadSchema`.
 
-**R-MPC2.** The system shall connect MCP servers in-process using `InMemoryTransport`, with zero IPC overhead. Each platform's MCP server shall be instantiated by a factory function accepting a `PlatformConnectorConfig` and returning a configured `Server` instance.
+**R-MPC2.** The system shall connect MCP servers in-process using `InMemoryTransport`, with zero IPC overhead, on protocol revision `2026-07-28`: the server side shall be served through `serveStdio` with 2025-era openings rejected, and the client shall be pinned to `2026-07-28` so capabilities are negotiated via `server/discover`. When a server advertises `tools.listChanged`, the registry shall open a `subscriptions/listen` stream for tool-list changes and re-discover tools on each `notifications/tools/list_changed`. Each platform's MCP server shall be instantiated by a factory function accepting a `PlatformConnectorConfig` and returning a configured `Server` instance.
 
 **R-MPC3.** The system shall persist active event subscriptions in a synced `connector_handles` table with LWW reducer, keyed by deterministic UUID derived from `(server_name, event_name, event_args)` using stable JSON serialization. Each handle shall link to exactly one event task via `task_id`.
 

@@ -4,7 +4,8 @@ import { randomBytes } from "node:crypto";
 import { applySchema, insertRow } from "@bound/core";
 import type { Logger, PlatformConnectorConfig, TypedEventEmitter } from "@bound/shared";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { ProtocolError, Server } from "@modelcontextprotocol/server";
+import { McpServer, ProtocolError, Server } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { ChannelType } from "discord.js";
 import { z } from "zod";
 import { createConnectorHandle } from "../connector-handle.js";
@@ -144,10 +145,23 @@ async function connectDiscord(config: PlatformConnectorConfig = { allowed_users:
 	const discord = makeDiscordMock();
 	const server = createDiscordServer(config, discord as unknown as never, silentLogger);
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-	await server.connect(serverTransport);
-	const client = new Client({ name: "t", version: "1" }, { capabilities: {} });
+	const handle = serveStdio(() => server, {
+		transport: serverTransport,
+		legacy: "reject",
+		onerror: () => {},
+	});
+	const client = new Client(
+		{ name: "t", version: "1" },
+		{
+			capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } },
+			versionNegotiation: { mode: { pin: "2026-07-28" } },
+		},
+	);
 	await client.connect(clientTransport);
-	return { server, client, discord };
+	// Spend request id 0: the SDK's server-side cancel handler ignores a
+	// falsy requestId, so a stream opened as id 0 could never be cancelled.
+	await client.discover();
+	return { server, client, discord, handle };
 }
 
 const pollResult = z
@@ -169,6 +183,7 @@ describe("Discord connector speaks SEP-3415", () => {
 
 	afterEach(async () => {
 		await conn.client.close();
+		await conn.handle.close();
 		await conn.server.close();
 	});
 
@@ -182,8 +197,15 @@ describe("Discord connector speaks SEP-3415", () => {
 		);
 	}
 
-	it("advertises the extension and lists delivery modes and payload schemas", async () => {
-		expect(conn.client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION_ID]).toEqual({});
+	it("negotiates 2026-07-28 and advertises the extension in server/discover", () => {
+		expect(conn.client.getProtocolEra()).toBe("modern");
+		expect(conn.client.getNegotiatedProtocolVersion()).toBe("2026-07-28");
+		expect(conn.client.getDiscoverResult()?.capabilities.extensions?.[EVENTS_EXTENSION_ID]).toEqual(
+			{},
+		);
+	});
+
+	it("lists delivery modes and payload schemas", async () => {
 		const list = await conn.client.request(
 			{ method: "events/list", params: {} },
 			z.object({}).passthrough(),
@@ -383,6 +405,7 @@ describe("PlatformMcpRegistry stream lifecycle", () => {
 	let streams: ScriptedStream[];
 	let streamBehaviour: "confirm" | "reject-transient" | "silent";
 	let listEvents: Array<Record<string, unknown>>;
+	let envelopes: Array<Record<string, unknown> | undefined>;
 	let log: ReturnType<typeof recordingLogger>;
 
 	beforeEach(async () => {
@@ -397,6 +420,7 @@ describe("PlatformMcpRegistry stream lifecycle", () => {
 			logger: log.logger,
 		});
 		streams = [];
+		envelopes = [];
 		streamBehaviour = "confirm";
 		listEvents = [{ name: "test.event", delivery: ["push", "poll"] }];
 		server = new Server(
@@ -411,6 +435,7 @@ describe("PlatformMcpRegistry stream lifecycle", () => {
 			"events/stream",
 			{ params: z.object({}).passthrough() },
 			async (params, ctx) => {
+				envelopes.push(ctx.mcpReq.envelope as Record<string, unknown> | undefined);
 				if (streamBehaviour === "reject-transient") {
 					throw new ProtocolError(-32603, "upstream down");
 				}
@@ -526,6 +551,20 @@ describe("PlatformMcpRegistry stream lifecycle", () => {
 		const handle = makeHandle("push", "77");
 		await registry.activateSubscription(handle as never);
 		expect(streams[0]?.params).toMatchObject({ name: "test.event", arguments: {}, cursor: "77" });
+	});
+
+	it("negotiates 2026-07-28 and sends the Events client capability on every events/* request", async () => {
+		const client = registry.getClient("scripted");
+		expect(client?.getNegotiatedProtocolVersion()).toBe("2026-07-28");
+		await registry.activateSubscription(makeHandle() as never);
+		expect(envelopes).toHaveLength(1);
+		expect(envelopes[0]).toMatchObject({
+			"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+			"io.modelcontextprotocol/clientInfo": { name: "bound-platform-scripted" },
+			"io.modelcontextprotocol/clientCapabilities": {
+				extensions: { [EVENTS_EXTENSION_ID]: {} },
+			},
+		});
 	});
 
 	it("persists heartbeat cursors only when they change, and never past unflushed events", async () => {
@@ -694,6 +733,42 @@ describe("PlatformMcpRegistry stream lifecycle", () => {
 		await waitUntil(() => polls.length >= 3, 3000);
 		await waitUntil(() => log.errors.some((e) => e.includes("Poll failed")));
 		expect(registry.hasPollTimer(handle.id)).toBe(true);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Registry: tool re-discovery over subscriptions/listen
+// ---------------------------------------------------------------------------
+
+describe("PlatformMcpRegistry tool list changes", () => {
+	it("re-discovers tools when notifications/tools/list_changed arrives on subscriptions/listen", async () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		const registry = new PlatformMcpRegistry({
+			db,
+			siteId: "site-tools",
+			eventBus: { on: () => {}, emit: () => {}, off: () => {} } as unknown as TypedEventEmitter,
+			logger: silentLogger,
+		});
+		const server = new McpServer({ name: "dynamic", version: "1" });
+		server.registerTool("first", { description: "first tool" }, async () => ({
+			content: [{ type: "text", text: "one" }],
+		}));
+		try {
+			const entry = await registry.registerServer("dynamic", server);
+			expect(entry.client.getServerCapabilities()?.tools?.listChanged).toBe(true);
+			expect(entry.toolsListSubscription?.honoredFilter).toMatchObject({ toolsListChanged: true });
+			expect([...registry.getToolsForServer("dynamic").keys()]).toEqual(["first"]);
+
+			server.registerTool("second", { description: "second tool" }, async () => ({
+				content: [{ type: "text", text: "two" }],
+			}));
+			await waitUntil(() => registry.getToolsForServer("dynamic").has("second"));
+			expect([...registry.getToolsForServer("dynamic").keys()].sort()).toEqual(["first", "second"]);
+		} finally {
+			await registry.shutdown();
+		}
+		expect(registry.getServerEntry("dynamic")).toBeUndefined();
 	});
 });
 

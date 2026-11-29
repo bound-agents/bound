@@ -3,13 +3,19 @@
  * in-process connector servers (`connectors/discord-server.ts`) and the
  * consuming `PlatformMcpRegistry`.
  *
- * Both ends speak over an in-process `InMemoryTransport`, so the capability
- * rides the `initialize` handshake under `capabilities.extensions`, and the
- * webhook delivery mode (`events/subscribe` / `events/unsubscribe`) is not
- * offered: a connector in the same process has no callback URL to POST to.
+ * Both ends speak protocol revision 2026-07-28 over an in-process
+ * `InMemoryTransport`. The server advertises the extension under
+ * `capabilities.extensions` in its `server/discover` result; the client
+ * declares it under `clientCapabilities.extensions` in the per-request
+ * `_meta` envelope that rides every request and notification. The webhook
+ * delivery mode (`events/subscribe` / `events/unsubscribe`) is not offered:
+ * a connector in the same process has no callback URL to POST to.
  */
 import { ProtocolError } from "@modelcontextprotocol/server";
 import { z } from "zod";
+
+/** Protocol revision the in-process connector connections are pinned to. */
+export const PLATFORM_MCP_PROTOCOL_VERSION = "2026-07-28";
 
 /** Extension identifier advertised under `capabilities.extensions`. */
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
@@ -229,3 +235,20 @@ export const activityNotificationParamsSchema = z.object({
 	params: z.record(z.string(), z.unknown()),
 	state: z.enum(["working", "idle"]),
 });
+
+/**
+ * True when the connected server advertises the Events extension. A
+ * 2026-07-28 connection reads it from the `server/discover` result; a client
+ * connected through the 2025 `initialize` handshake has no discover result,
+ * so its InitializeResult capabilities are consulted instead.
+ */
+export function serverAdvertisesEvents(client: {
+	getDiscoverResult(): { capabilities: { extensions?: Record<string, unknown> } } | undefined;
+	getServerCapabilities(): { extensions?: Record<string, unknown> } | undefined;
+}): boolean {
+	const discover = client.getDiscoverResult();
+	const extensions = discover
+		? discover.capabilities.extensions
+		: client.getServerCapabilities()?.extensions;
+	return extensions?.[EVENTS_EXTENSION_ID] !== undefined;
+}
