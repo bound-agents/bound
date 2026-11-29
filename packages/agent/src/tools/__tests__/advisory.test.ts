@@ -473,3 +473,103 @@ describe("advisory tool", () => {
 		});
 	});
 });
+
+describe("advisory tool friction create (#343)", () => {
+	let db: Database.Database;
+	let bus: TypedEventEmitter;
+	let ctx: ToolContext;
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		bus = new TypedEventEmitter();
+		ctx = {
+			db,
+			siteId: "test-site",
+			eventBus: bus,
+			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+		} as ToolContext;
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	it("requires detail, recommended_action, and impact for type=friction", async () => {
+		const tool = createAdvisoryTool(ctx);
+		const result = await tool.execute({
+			action: "create",
+			type: "friction",
+			title: "friction: slow rebuild",
+			detail: "rebuild took 4 minutes",
+		});
+		expect(result).toContain("`recommended_action`, and `impact` are required");
+		expect(db.prepare("SELECT COUNT(*) AS n FROM advisories").get()).toEqual({ n: 0 });
+	});
+
+	it("stores an agent-authored friction entry with evidence and emits one created event", async () => {
+		const events: EventMap["advisory:changed"][] = [];
+		bus.on("advisory:changed", (e) => events.push(e));
+		const tool = createAdvisoryTool(ctx);
+		const result = await tool.execute({
+			action: "create",
+			type: "friction",
+			title: "friction: slow rebuild",
+			detail: "rebuild took 4 minutes",
+			recommended_action: "cache the svelte build",
+			impact: "only slows the loop",
+			evidence: "turn 12, 240s",
+		});
+		expect(result).toContain("Advisory created:");
+		const row = db.prepare("SELECT type, action, impact, evidence FROM advisories").get();
+		expect(row).toEqual({
+			type: "friction",
+			action: "cache the svelte build",
+			impact: "only slows the loop",
+			evidence: "turn 12, 240s",
+		});
+		expect(events.map((e) => [e.transition, e.type])).toEqual([["created", "friction"]]);
+	});
+
+	it("does not wake an advisory:created:friction triager for an agent-authored entry", async () => {
+		const { registerAdvisoryEventDelivery } = await import("../../advisory-events");
+		const { insertRow } = await import("@bound/core");
+		registerAdvisoryEventDelivery(bus, db, "test-site");
+		const wakeups: EventMap["connector:event"][] = [];
+		bus.on("connector:event", (e) => wakeups.push(e));
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"tasks",
+			{
+				id: "triager",
+				type: "event",
+				status: "pending",
+				trigger_spec: "advisory:created:friction",
+				payload: "triage",
+				created_at: now,
+				created_by: "test-site",
+				thread_id: "triage-thread",
+				run_count: 0,
+				no_history: 0,
+				require_success: 0,
+				consecutive_failures: 0,
+				event_depth: 0,
+				no_quiescence: 0,
+				modified_at: now,
+				deleted: 0,
+			},
+			"test-site",
+		);
+		const tool = createAdvisoryTool(ctx);
+		await tool.execute({
+			action: "create",
+			type: "friction",
+			title: "friction: authored",
+			detail: "d",
+			recommended_action: "a",
+			impact: "i",
+		});
+		expect(wakeups).toEqual([]);
+	});
+});

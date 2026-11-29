@@ -5,15 +5,18 @@ import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
 	countProposedAdvisories,
+	countProposedAdvisoriesByType,
 	findActiveAdvisoryById,
 	findAdvisoryById,
 	findAdvisoryIdsByPrefix,
+	findLiveAdvisoryByTitle,
 	listActiveAdvisories,
 	listActiveAdvisorySummaries,
 	listAdvisoriesByStatus,
 	listAdvisoriesByType,
 	listAdvisorySummariesByStatus,
 	listAppliedAdvisoriesResolvedSince,
+	listProposedFrictionSignatures,
 } from "../advisories";
 
 const SITE = "site-test";
@@ -305,6 +308,85 @@ describe("advisories repository finders", () => {
 		it("returns [] for a type with no rows", () => {
 			seed(db, { id: "g1", type: "general", status: "proposed" });
 			expect(listAdvisoriesByType(db, "model_reference_dangling")).toEqual([]);
+		});
+	});
+});
+
+describe("advisories friction readers (#343)", () => {
+	let db: Database;
+
+	beforeEach(() => {
+		db = createCoreTestDb({ metrics: true });
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	describe("findLiveAdvisoryByTitle", () => {
+		it("returns the live row with the title in any status", () => {
+			seed(db, { id: "t1", title: "same", status: "dismissed" });
+			expect(findLiveAdvisoryByTitle(db, "same")?.id).toBe("t1");
+		});
+
+		it("ignores soft-deleted rows and other titles", () => {
+			seed(db, { id: "t1", title: "same" });
+			softDelete(db, "advisories", "t1", SITE);
+			seed(db, { id: "t2", title: "other" });
+			expect(findLiveAdvisoryByTitle(db, "same")).toBeNull();
+		});
+	});
+
+	describe("countProposedAdvisoriesByType", () => {
+		it("groups live proposed rows by type", () => {
+			seed(db, { id: "g1", type: "general" });
+			seed(db, { id: "g2", type: "general" });
+			seed(db, { id: "f1", type: "friction" });
+			seed(db, { id: "f2", type: "friction", status: "applied" });
+			seed(db, { id: "f3", type: "friction" });
+			softDelete(db, "advisories", "f3", SITE);
+			expect(countProposedAdvisoriesByType(db)).toEqual([
+				{ type: "friction", count: 1 },
+				{ type: "general", count: 2 },
+			]);
+		});
+
+		it("returns no rows over an empty table", () => {
+			expect(countProposedAdvisoriesByType(db)).toEqual([]);
+		});
+	});
+
+	describe("listProposedFrictionSignatures", () => {
+		it("counts proposed friction and returns the newest titles up to the limit", () => {
+			seed(db, {
+				id: "f1",
+				type: "friction",
+				title: "friction: a",
+				proposed_at: "2026-01-01T00:00:00Z",
+			});
+			seed(db, {
+				id: "f2",
+				type: "friction",
+				title: "friction: b",
+				proposed_at: "2026-01-03T00:00:00Z",
+			});
+			seed(db, {
+				id: "f3",
+				type: "friction",
+				title: "friction: c",
+				proposed_at: "2026-01-02T00:00:00Z",
+			});
+			seed(db, { id: "f4", type: "friction", title: "friction: d", status: "approved" });
+			seed(db, { id: "g1", type: "general", title: "general" });
+			expect(listProposedFrictionSignatures(db, 2)).toEqual({
+				count: 3,
+				top: ["friction: b", "friction: c"],
+			});
+		});
+
+		it("returns zero and no titles when nothing is untriaged", () => {
+			seed(db, { id: "f1", type: "friction", status: "applied" });
+			expect(listProposedFrictionSignatures(db, 3)).toEqual({ count: 0, top: [] });
 		});
 	});
 });

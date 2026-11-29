@@ -71,6 +71,7 @@ import {
 	loadAppliedAdvisoriesForLiveState,
 	loadDetailEntries,
 	loadFileModificationsForLiveState,
+	loadFrictionForLiveState,
 	loadPinnedEntries,
 	loadSummaryEntries,
 	renderCrossThreadSummaries,
@@ -489,6 +490,7 @@ interface VolatileSectionInputs {
 	varyingCrossThreadSummaries: CrossThreadSummaryRow[];
 	digest: ReturnType<typeof buildCrossThreadDigest>;
 	advisories: ReturnType<typeof loadAppliedAdvisoriesForLiveState>;
+	friction: ReturnType<typeof loadFrictionForLiveState>;
 	taskDigestEntries: LiveStateTaskEntry[];
 	taskDigestLines: string[];
 	tiers: TieredEnrichment;
@@ -590,6 +592,7 @@ function loadVolatileSectionInputs(args: {
 	const { stableCrossThreadSummaries, varyingCrossThreadSummaries } =
 		splitCrossThreadSummaryPlacement(threadState, nowMs, allSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(db, nowMs);
+	const friction = loadFrictionForLiveState(db);
 	const fileEntries = loadFileModificationsForLiveState(db, threadId, siteId, hostName);
 
 	const { taskDigestEntries, taskDigestLines, tiers } = withChildSpan(
@@ -622,6 +625,7 @@ function loadVolatileSectionInputs(args: {
 		varyingCrossThreadSummaries,
 		digest,
 		advisories,
+		friction,
 		taskDigestEntries,
 		taskDigestLines,
 		tiers,
@@ -727,6 +731,7 @@ interface ComposeVolatileSectionsParams {
 	taskDigestEntries: LiveStateTaskEntry[];
 	fileEntries: ReturnType<typeof loadFileModificationsForLiveState>;
 	advisories: ReturnType<typeof loadAppliedAdvisoriesForLiveState>;
+	friction: ReturnType<typeof loadFrictionForLiveState>;
 	/**
 	 * L2 (graph-seeded) + L3 (recency) entries. Filter to `tier='default'`
 	 * before rendering to avoid double-rendering entries already handled by
@@ -854,6 +859,7 @@ function composeVolatileSections(params: ComposeVolatileSectionsParams): {
 		taskEntries: params.taskDigestEntries,
 		fileEntries: params.fileEntries,
 		advisories: params.advisories,
+		friction: params.friction,
 		synthesisBacklogCount,
 		budgetPressure: params.budgetPressure,
 		nowMs: params.nowMs,
@@ -1065,6 +1071,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	const { stableCrossThreadSummaries, varyingCrossThreadSummaries } =
 		splitCrossThreadSummaryPlacement(coldThreadState, nowMs, coldAllSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(params.db, nowMs);
+	const friction = loadFrictionForLiveState(params.db);
 
 	// Compute task and file entries
 	const {
@@ -1134,6 +1141,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 			taskDigestEntries,
 			fileEntries,
 			advisories,
+			friction,
 			recencyEntries: relevantMemorySelection,
 			budgetPressure: false,
 			activeSkills,
@@ -2025,6 +2033,7 @@ Original output was too large for the context window. If you need the full conte
 			taskDigestEntries: inputs.taskDigestEntries,
 			fileEntries: inputs.fileEntries,
 			advisories: inputs.advisories,
+			friction: inputs.friction,
 			recencyEntries: nhRelevantMemory,
 			budgetPressure: false,
 			activeSkills: [],
@@ -2222,6 +2231,7 @@ Original output was too large for the context window. If you need the full conte
 			taskDigestEntries: inputs.taskDigestEntries,
 			fileEntries: inputs.fileEntries,
 			advisories: inputs.advisories,
+			friction: inputs.friction,
 			recencyEntries: recencyBP,
 			budgetPressure: true,
 			activeSkills: [],

@@ -260,6 +260,12 @@ export interface ResolveModelPrefs {
 	pin?: { routeId: string } | null;
 	/** `now` in ms for the sticky cache-window test; defaults to `Date.now()`. */
 	nowMs?: number;
+	/**
+	 * Called when the thread's sticky route was eligible but could not be turned
+	 * into a resolution, so ranked resolution runs instead (#343 friction
+	 * opt-in). Resolution itself stays side-effect free.
+	 */
+	onStickyUnresolvable?: (info: { routeId: string; modelId: string }) => void;
 }
 
 export function resolveModel(
@@ -334,6 +340,7 @@ export function resolveModel(
 			prefs.nowMs ?? Date.now(),
 			routeOrder,
 			drainedRouteIds,
+			prefs.onStickyUnresolvable,
 		);
 		if (sticky) return sticky;
 	}
@@ -893,6 +900,7 @@ function resolveStickyForThread(
 	nowMs: number,
 	routeOrder: string[] | null,
 	drained: ReadonlySet<string>,
+	onStickyUnresolvable?: ResolveModelPrefs["onStickyUnresolvable"],
 ): ModelResolution | null {
 	const prior = findLatestOkTurnRouteByThread(db, threadId);
 	if (!prior || !prior.route_id) return null;
@@ -1004,7 +1012,10 @@ function resolveStickyForThread(
 		localStickyRouteId,
 		remoteHostByRoute,
 	);
-	if (!resolved) return null;
+	if (!resolved) {
+		onStickyUnresolvable?.({ routeId: decision.routeId, modelId: poolModelId });
+		return null;
+	}
 	if (!inheritsSubstitution) return resolved;
 	return { ...resolved, substitutedFrom: stickyRequestedModel };
 }

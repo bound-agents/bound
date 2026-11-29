@@ -20,7 +20,10 @@ export type AdvisoryType =
 	// Route/model removal lifecycle (#288, R-MC13): a cluster role or aux-agent
 	// model_hint points at a logical model advertised by no non-deleted host
 	// (decommissioned). Auto-resolves when the model is re-advertised.
-	| "model_reference_dangling";
+	| "model_reference_dangling"
+	// Friction entries (#343): a non-blocking error or warning signature, deduped
+	// by its normalized title. `action` empty = untriaged.
+	| "friction";
 
 export type AdvisoryStatus = "proposed" | "approved" | "dismissed" | "deferred" | "applied";
 

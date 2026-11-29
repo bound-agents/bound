@@ -387,8 +387,8 @@ describe("BoundClient HTTP — advisories", () => {
 	});
 
 	it("countAdvisories GETs the count route", async () => {
-		fake.route("GET /api/advisories/count", () => json({ proposed: 2 }));
-		expect(await client.countAdvisories()).toEqual({ proposed: 2 } as never);
+		fake.route("GET /api/advisories/count", () => json({ red: 2, yellow: 1 }));
+		expect(await client.countAdvisories()).toEqual({ red: 2, yellow: 1 });
 	});
 
 	it("approve/dismiss/defer/apply each POST the note to the matching route", async () => {

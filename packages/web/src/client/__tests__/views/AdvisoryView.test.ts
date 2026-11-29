@@ -219,6 +219,32 @@ describe("AdvisoryView", () => {
 		expect(postsAfter).toBe(postsBefore);
 	});
 
+	it("maps a friction advisory to the yellow Friction label", async () => {
+		routeNetwork();
+		dom.route("GET", "/api/advisories", () => [
+			adv({ id: "adv-fr", type: "friction", title: "friction: x", status: "proposed" }),
+		]);
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {});
+		await dom.settle();
+		const kicker = target.querySelector(".adv-card .kicker") as HTMLElement | null;
+		expect(kicker?.textContent).toContain("Friction");
+		expect(kicker?.getAttribute("style")).toContain("var(--warn)");
+	});
+
+	it("maps an operator-facing advisory to the red Service Advisory accent", async () => {
+		routeNetwork();
+		dom.route("GET", "/api/advisories", () => [
+			adv({ id: "adv-auth", type: "route_auth_expired", title: "relogin", status: "proposed" }),
+		]);
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {});
+		await dom.settle();
+		const kicker = target.querySelector(".adv-card .kicker") as HTMLElement | null;
+		expect(kicker?.textContent).toContain("Service Advisory");
+		expect(kicker?.getAttribute("style")).toContain("var(--err)");
+	});
+
 	it("maps a warn-type advisory to the Service Advisory label", async () => {
 		routeNetwork();
 		dom.route("GET", "/api/advisories", () => [

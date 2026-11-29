@@ -85,8 +85,12 @@ export interface TaskListEntry extends Task {
 	lastDurationMs: number | null;
 }
 
+/** Proposed advisories split by severity (`advisorySeverity` from `@bound/shared`). */
 export interface AdvisoryCount {
-	count: number;
+	/** Advisories that need the operator. */
+	red: number;
+	/** Untriaged friction entries. */
+	yellow: number;
 }
 
 export interface HostStatus {

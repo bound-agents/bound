@@ -115,6 +115,38 @@ on another host. A task scheduled after the change does not wake for it. Removin
 `applied` or `dismissed` advisory, such as the automatic cleanup of resolved entries, wakes
 nothing.
 
+### Friction entries
+
+A friction entry records something that went wrong without blocking the work: what happened,
+why it was not a blocker, and what would remove it. Bound files one automatically for each
+new signature of a thread alert, a task failure, a refused model that was substituted, a sticky
+route that could not be resolved, and a turn that stayed empty after its retries. The agent can
+also file one with the `advisory` tool.
+
+The title is the signature: the message with ids, numbers, and quoted names stripped, prefixed
+with `friction:`. Every occurrence of one defect lands on the same entry, whichever thread or
+task produced it. Bound stores no occurrence count or last-seen time; the occurrences stay in
+the thread messages, turns, and logs.
+
+| Status | Meaning |
+| --- | --- |
+| `proposed` | Untriaged. An entry Bound filed has an empty action. |
+| `approved` | Triaged: the fix is agreed but not done. |
+| `applied` | The friction is removed. A later occurrence reopens the entry to `proposed`, with a note naming the build that saw it. |
+| `dismissed` | Expected, or won't fix. Later occurrences leave it dismissed. |
+| `deferred` | Transient; checked again at the defer date. |
+
+A task scheduled with `on_event: advisory:created:friction` triages new entries. It wakes for
+each entry Bound files and for each reopened one. Entries the agent files with an action already
+written skip triage. While any friction entry is `proposed`, the agent's per-turn context carries
+one line with the count and the newest signatures.
+
+### Counters
+
+The Advisories tab shows two badges, each hidden at zero. The red badge counts `proposed`
+advisories that need the operator; the yellow badge counts untriaged friction entries. Cards use
+the same colours: a red Service Advisory accent, or a yellow Friction accent.
+
 **Related documentation:** [Work lifecycle](/bound/concepts/work-lifecycle/) explains how
 operational state relates to ongoing work. [Agent tools](/bound/reference/agent-tools/)
 documents advisory actions available to the agent.

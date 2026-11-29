@@ -113,7 +113,7 @@ Skill authoring limits:
 | `PATCH /api/tasks/:id` | Update task model hint, history mode, or alert threshold |
 | `POST /api/tasks/:id/cancel` | Cancel a task |
 | `GET /api/advisories` | List advisories |
-| `GET /api/advisories/count` | Count open advisories |
+| `GET /api/advisories/count` | Count `proposed` advisories by severity as `{ red, yellow }`: `yellow` counts friction entries, `red` everything else |
 | `POST /api/advisories/:id/{approve,dismiss,defer,apply}` | Transition an advisory state (requires a note) |
 | `GET /api/connectors/bindings` | List platform connector bindings |
 | `PATCH /api/connectors/bindings/:id` | Update a connector binding |

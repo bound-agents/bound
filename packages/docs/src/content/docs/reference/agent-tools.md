@@ -25,7 +25,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `notify` | Sends a user-facing notification through an available interface. |
 | `archive` | Archives a thread to long-term storage. |
 | `hostinfo` | Displays registered-host and capability information. |
-| `connector` | Manages connector access when platform connectors make it available. |
+| `connector` | Manages connector access when platform connectors make it available. `channels` returns each event's `delivery` and `payloadSchema`; `attach` accepts an optional `delivery_mode`. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
 | `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Work orchestration with Yards](/bound/guides/orchestrate-with-yard/). |
 
@@ -89,6 +89,12 @@ input. See [Agent system](/bound/concepts/agent-system/) for scheduler behavior.
 `advisory` state changes follow the same rules as the web UI: `approve` and `dismiss` accept a
 `proposed` or `deferred` advisory, `defer` accepts a `proposed` one, and `apply` accepts an
 `approved` one. Each change requires a note and wakes tasks waiting on that advisory.
+
+`advisory` `create` takes an optional `type`: `general` (the default) or `friction`. A
+friction entry records something that happened without blocking the work and requires `detail`
+(what happened), `recommended_action` (what removes it), and `impact` (why it was not a
+blocker); `evidence` is optional. Because the action is already written, the entry skips the
+`advisory:created:friction` triage wakeup. See [Friction entries](/bound/concepts/web-ui/#friction-entries).
 
 ## Cross-thread delivery
 

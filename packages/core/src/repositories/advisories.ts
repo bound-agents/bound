@@ -137,3 +137,53 @@ export function listActiveAdvisorySummaries(db: Database): AdvisoryListItem[] {
 			.limit(20),
 	);
 }
+
+/**
+ * The newest live (`deleted = 0`) advisory with this exact title, in any
+ * status, or null. Title-keyed dedup for the webhook dead-letter sweep and
+ * friction signatures (#343).
+ */
+export function findLiveAdvisoryByTitle(db: Database, title: string): Advisory | null {
+	return getOne(
+		db,
+		liveAdvisoryRows().where("title", "=", title).orderBy("proposed_at", "desc").limit(1),
+	);
+}
+
+/** Count of live `proposed` advisories grouped by `type`. Types with no rows are absent. */
+export function countProposedAdvisoriesByType(
+	db: Database,
+): Array<{ type: string; count: number }> {
+	return getAll(
+		db,
+		liveAdvisories()
+			.select(["type", (eb) => eb.fn.countAll<number>().as("count")])
+			.where("status", "=", "proposed")
+			.groupBy("type")
+			.orderBy("type"),
+	);
+}
+
+/**
+ * Untriaged friction (#343): the number of live `proposed` friction advisories
+ * and the titles of the newest `limit` of them. DB-only, so context assembly
+ * stays pure over (DB, clock).
+ */
+export function listProposedFrictionSignatures(
+	db: Database,
+	limit: number,
+): { count: number; top: string[] } {
+	const proposed = () =>
+		liveAdvisories().where("type", "=", "friction").where("status", "=", "proposed");
+	const row = getOne(
+		db,
+		proposed().select((eb) => eb.fn.countAll<number>().as("count")),
+	);
+	const count = row?.count ?? 0;
+	if (count === 0) return { count: 0, top: [] };
+	const top = getAll(
+		db,
+		proposed().select("title").orderBy("proposed_at", "desc").orderBy("id").limit(limit),
+	).map((r) => r.title);
+	return { count, top };
+}

@@ -482,3 +482,33 @@ describe("renderLiveState", () => {
 		expect(advisoryLine).not.toEqual(backlogLine);
 	});
 });
+
+describe("renderLiveState friction line (#343)", () => {
+	const base: LiveStateInput = {
+		crossThreadEntries: [],
+		taskEntries: [],
+		fileEntries: [],
+		advisories: [],
+		synthesisBacklogCount: 7,
+		budgetPressure: false,
+		nowMs: 1000000,
+	};
+
+	it("renders one line with the untriaged count and the top signatures, before the backlog line", () => {
+		const result = renderLiveState({
+			...base,
+			friction: { count: 5, top: ['friction: Model "…" is gone', "friction: <n> retries"] },
+		});
+		expect(result.lines.slice(1, 3)).toEqual([
+			'<friction untriaged="5" top="Model &quot;…&quot; is gone | &lt;n&gt; retries"/>',
+			'<synthesis-backlog count="7"/>',
+		]);
+	});
+
+	it("omits the line when no friction is untriaged", () => {
+		for (const friction of [undefined, null, { count: 0, top: [] }]) {
+			const result = renderLiveState({ ...base, friction });
+			expect(result.lines.some((l) => l.startsWith("<friction"))).toBe(false);
+		}
+	});
+});

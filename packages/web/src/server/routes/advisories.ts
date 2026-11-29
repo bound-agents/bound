@@ -1,14 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { applyAdvisory, approveAdvisory, deferAdvisory, dismissAdvisory } from "@bound/agent";
 import {
-	countProposedAdvisories,
+	countProposedAdvisoriesByType,
 	findActiveAdvisoryById,
 	findAdvisoryById,
 	getHostMetaSiteId,
 	listActiveAdvisories,
 	listAdvisoriesByStatus,
 } from "@bound/core";
-import type { TypedEventEmitter } from "@bound/shared";
+import { type TypedEventEmitter, advisorySeverity } from "@bound/shared";
 import { Hono } from "hono";
 
 export function createAdvisoriesRoutes(
@@ -53,8 +53,13 @@ export function createAdvisoriesRoutes(
 
 		.get("/count", (c) => {
 			try {
-				const count = countProposedAdvisories(db);
-				return c.json({ count });
+				// Proposed advisories split by the shared type -> severity mapping
+				// (#343): red needs the operator, yellow is untriaged friction.
+				const counts = { red: 0, yellow: 0 };
+				for (const row of countProposedAdvisoriesByType(db)) {
+					counts[advisorySeverity(row.type)] += row.count;
+				}
+				return c.json(counts);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json(
