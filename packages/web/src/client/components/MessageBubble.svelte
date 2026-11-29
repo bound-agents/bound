@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolveUserMessageSender } from "@bound/shared/message-sender";
+	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
 	import { UNREADABLE_CONTENT_PLACEHOLDER, isUnreadableBlockArray } from "../lib/message-grouping";
@@ -7,7 +8,7 @@
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 
 	interface Props {
-		role: "user" | "assistant" | "tool_call" | "tool_result" | "alert" | "system";
+		role: "user" | "assistant" | "tool_call" | "tool_result" | "alert" | "system" | "developer";
 		content: string;
 		toolName?: string | null;
 		modelId?: string | null;
@@ -39,6 +40,26 @@
 	}: Props = $props();
 
 	const isError = $derived(role === "tool_result" && exitCode !== null && exitCode !== 0);
+
+	// Developer rows carry injected context (#323). Notification rows parse into a
+	// labelled card with the provenance tag stripped; the agent still reads the
+	// full text, so the disclaimer stays in the stored content.
+	const notification = $derived(role === "developer" ? parseNotificationMessage(content) : null);
+
+	let notificationHtml = $state("");
+
+	$effect(() => {
+		const body = notification?.body ?? "";
+		if (!body) {
+			notificationHtml = "";
+			return;
+		}
+		renderMarkdown(body)
+			.catch(() => "")
+			.then((html) => {
+				notificationHtml = html;
+			});
+	});
 
 	const lineColor = $derived(getLineColor(threadColor));
 
@@ -166,7 +187,23 @@
 		</div>
 		<div class="alert-body">{content}</div>
 	</div>
-{:else if role === "system"}
+{:else if notification}
+	<div class="message notification" data-notification-variant={notification.variant}>
+		<div class="role-row">
+			<span class="role role-notification">{notification.title}</span>
+			{#if notification.subtitle}
+				<span class="notification-subtitle mono">{notification.subtitle}</span>
+			{/if}
+		</div>
+		{#if notification.body}
+			{#if notificationHtml}
+				<div class="content notification-body md-content">{@html notificationHtml}</div>
+			{:else}
+				<div class="content notification-body">{notification.body}</div>
+			{/if}
+		{/if}
+	</div>
+{:else if role === "system" || role === "developer"}
 	<div class="message system">
 		<div class="system-text">{content}</div>
 	</div>
@@ -291,6 +328,33 @@
 		background: var(--accent-wash);
 		border: 1px solid var(--accent);
 		border-left: 3px solid var(--accent);
+	}
+
+	.notification {
+		padding: 10px 14px 12px;
+		background: var(--notify-wash);
+		border: 1px solid var(--rule-faint);
+		border-left: 3px solid var(--notify);
+	}
+
+	.role-notification {
+		color: var(--notify);
+		font-weight: 700;
+	}
+
+	.notification-subtitle {
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+		color: var(--ink-3);
+		letter-spacing: 0.04em;
+		padding: 1px 6px;
+		border: 1px solid var(--rule-soft);
+		border-radius: 3px;
+	}
+
+	.notification-body {
+		font-size: 13.5px;
+		line-height: 1.55;
 	}
 
 	.alert-body {

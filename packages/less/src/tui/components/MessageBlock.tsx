@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ContentBlock } from "@bound/llm";
 import { type Message, applyHashlineEdits } from "@bound/shared";
 import { resolveUserMessageSender } from "@bound/shared/message-sender";
+import { parseNotificationMessage } from "@bound/shared/notification-format";
 import { Box, Text } from "ink";
 import type React from "react";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
@@ -1142,9 +1143,35 @@ export function MessageBlock({
 
 	// System notifications. Per invariant #19, `role: "system"` is forbidden in
 	// the messages table — injected system context (notify/introspect wakeups,
-	// interruption notices) lands as `role: "developer"`. Both render with a
-	// yellow stripe + "system" header so notifications read as transcript turns
-	// rather than raw dimmed text (#139).
+	// interruption notices) lands as `role: "developer"`. Recognized notification
+	// rows (#323) get their own stripe, a glyph header, and a body with the
+	// provenance tag stripped (the agent still reads the full text). Everything
+	// else renders with a yellow stripe + "system" header so it reads as a
+	// transcript turn rather than raw dimmed text (#139).
+	if (message.role === "developer") {
+		const rawText =
+			typeof parsedContent === "string"
+				? parsedContent
+				: parsedContent
+						.flatMap((b) => (b.type === "text" ? [(b as { text: string }).text] : []))
+						.join("\n\n");
+		const notification = parseNotificationMessage(rawText);
+		if (notification) {
+			return (
+				<StripeBox color={tokens.notificationStripe} width={stripeWidth}>
+					<Text>
+						<Text bold color={tokens.notificationStripe}>
+							◆ {notification.title.toLowerCase()}
+						</Text>
+						{notification.subtitle ? (
+							<Text dimColor> · {stripTerminalControlSequences(notification.subtitle)}</Text>
+						) : null}
+					</Text>
+					{notification.body ? renderContent(notification.body) : null}
+				</StripeBox>
+			);
+		}
+	}
 	if (message.role === "system" || message.role === "developer") {
 		return (
 			<StripeBox color={tokens.systemStripe} width={stripeWidth}>

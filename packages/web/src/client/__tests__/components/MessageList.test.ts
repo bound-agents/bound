@@ -629,3 +629,28 @@ describe("MessageList", () => {
 		PANEL_TIMEOUT,
 	);
 });
+
+describe("MessageList developer rows (#323)", () => {
+	it("gives notification rows a notification dot and other developer rows the system dot", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "n",
+					role: "developer",
+					content: '[notification] Task "nightly" completed. Result: ok',
+				}),
+				msg({ id: "d", role: "developer", content: "New PR opened: #140" }),
+			],
+		});
+		await dom.settle();
+		const notifyRow = target.querySelector('[data-message-id="n"]');
+		expect(notifyRow?.querySelector(".rail-dot-notification")).not.toBeNull();
+		expect(notifyRow?.querySelector(".notification")).not.toBeNull();
+		const devRow = target.querySelector('[data-message-id="d"]');
+		expect(devRow?.querySelector(".rail-dot-system")).not.toBeNull();
+		expect(devRow?.querySelector(".rail-dot-assistant")).toBeNull();
+		expect(target.textContent).not.toContain("[notification]");
+		unmount();
+	});
+});

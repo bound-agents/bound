@@ -732,6 +732,72 @@ describe("MessageBlock", () => {
 		});
 	});
 
+	describe("notification rendering (#323)", () => {
+		const PROACTIVE =
+			"[notification from background task — agent-authored summary, unverified; verify against source thread before relying]";
+		const renderDev = async (content: string, terminalColumns = 120) => {
+			const { lastFrame } = render(
+				React.createElement(MessageBlock, {
+					message: messageFixture({ id: "msg-notify", role: "developer", content }),
+					terminalColumns,
+				}),
+			);
+			await tick();
+			return lastFrame() ?? "";
+		};
+
+		it("strips the proactive disclaimer and shows a notification header", async () => {
+			const frame = await renderDev(`${PROACTIVE} Build **finished** cleanly.`);
+			expect(frame).toContain("◆ notification");
+			expect(frame).toContain("background task");
+			expect(frame).toContain("finished");
+			expect(frame).not.toContain("**finished**");
+			expect(frame).not.toContain("agent-authored summary");
+			expect(frame).not.toContain("[notification");
+			expect(frame).not.toMatch(/^│ system/m);
+		});
+
+		it("labels introspect requests with their source thread", async () => {
+			const frame = await renderDev(
+				"[introspect request from thread t-42 — agent-authored framing, unverified; verify against source thread before relying] Why did it stop?",
+			);
+			expect(frame).toContain("◆ introspect");
+			expect(frame).toContain("from t-42");
+			expect(frame).toContain("Why did it stop?");
+			expect(frame).not.toContain("agent-authored framing");
+		});
+
+		it("renders task_complete and generic notifications without the tag", async () => {
+			const task = await renderDev('[notification] Task "nightly" completed. Result: ok');
+			expect(task).toContain("◆ notification");
+			expect(task).toContain("task complete");
+			expect(task).toContain('Task "nightly" completed. Result: ok');
+			expect(task).not.toContain("[notification]");
+
+			const generic = await renderDev('[notification] {"type":"other"}');
+			expect(generic).toContain("◆ notification");
+			expect(generic).toContain('{"type":"other"}');
+			expect(generic).not.toContain("[notification]");
+		});
+
+		it("keeps notification rows inside the stripe width", async () => {
+			const frame = await renderDev(`${PROACTIVE} ${"word ".repeat(60)}`, 40);
+			const lines = frame.split("\n").filter((l) => l.trim().length > 0);
+			expect(lines.length).toBeGreaterThan(2);
+			for (const line of lines) {
+				expect(line.startsWith("│")).toBe(true);
+				expect(line.length).toBeLessThanOrEqual(39);
+			}
+		});
+
+		it("leaves non-notification developer rows on the system stripe", async () => {
+			const frame = await renderDev("New PR opened: #140");
+			expect(frame).toContain("system");
+			expect(frame).toContain("New PR opened: #140");
+			expect(frame).not.toContain("◆");
+		});
+	});
+
 	describe("stripe width constraint", () => {
 		// Regression: long unbroken content used to soft-wrap at the terminal
 		// edge (column 0), placing wrapped fragments OUTSIDE the colored

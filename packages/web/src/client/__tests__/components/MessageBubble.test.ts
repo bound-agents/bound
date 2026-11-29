@@ -198,3 +198,67 @@ describe("MessageBubble sender identity (#258)", () => {
 		expect(target.textContent).not.toContain("reasoning_encrypted_content");
 	});
 });
+
+describe("MessageBubble notifications (#323)", () => {
+	const PROACTIVE =
+		"[notification from background task — agent-authored summary, unverified; verify against source thread before relying]";
+
+	it("renders a proactive notification as a card without the disclaimer", async () => {
+		const { target } = await mountBubble({
+			role: "developer",
+			content: `${PROACTIVE} Build **finished** cleanly.`,
+		});
+		const card = target.querySelector(".notification");
+		expect(card).not.toBeNull();
+		expect(card?.getAttribute("data-notification-variant")).toBe("proactive");
+		expect(target.querySelector(".role-notification")?.textContent?.trim()).toBe("Notification");
+		expect(target.querySelector(".notification-subtitle")?.textContent).toContain(
+			"background task",
+		);
+		expect(target.querySelector(".notification-body")?.textContent).toContain("finished");
+		expect(target.textContent).not.toContain("agent-authored summary");
+		expect(target.textContent).not.toContain("[notification");
+	});
+
+	it("labels an introspect request with its source thread", async () => {
+		const { target } = await mountBubble({
+			role: "developer",
+			content:
+				"[introspect request from thread t-42 — agent-authored framing, unverified; verify against source thread before relying] Why did it stop?",
+		});
+		expect(target.querySelector(".role-notification")?.textContent?.trim()).toBe("Introspect");
+		expect(target.querySelector(".notification-subtitle")?.textContent).toContain("from t-42");
+		expect(target.textContent).toContain("Why did it stop?");
+		expect(target.textContent).not.toContain("agent-authored framing");
+	});
+
+	it("strips the tag from task_complete, advisory, and generic notifications", async () => {
+		for (const [content, subtitle, body] of [
+			['[notification] Task "nightly" completed. Result: ok', "task complete", 'Task "nightly"'],
+			["[notification] New advisory: Disk. Low space", "advisory", "New advisory: Disk"],
+			['[notification] {"type":"other"}', null, '{"type":"other"}'],
+		] as const) {
+			const { target } = await mountBubble({ role: "developer", content });
+			expect(target.querySelector(".notification")).not.toBeNull();
+			const sub = target.querySelector(".notification-subtitle");
+			if (subtitle) expect(sub?.textContent).toContain(subtitle);
+			else expect(sub).toBeNull();
+			expect(target.textContent).toContain(body);
+			expect(target.textContent).not.toContain("[notification]");
+		}
+	});
+
+	it("omits the body for an empty notification", async () => {
+		const { target } = await mountBubble({ role: "developer", content: PROACTIVE });
+		expect(target.querySelector(".notification")).not.toBeNull();
+		expect(target.querySelector(".notification-body")).toBeNull();
+	});
+
+	it("renders a non-notification developer row as a muted context note", async () => {
+		const { target } = await mountBubble({ role: "developer", content: "New PR opened: #140" });
+		expect(target.querySelector(".notification")).toBeNull();
+		expect(target.querySelector(".system-text")?.textContent).toContain("New PR opened: #140");
+		expect(target.textContent).not.toContain("DEVELOPER");
+		expect(target.textContent).not.toContain("developer");
+	});
+});

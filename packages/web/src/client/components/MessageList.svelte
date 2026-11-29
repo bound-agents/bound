@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { TurnProvenanceInfo } from "@bound/client";
+	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { onMount, tick } from "svelte";
 	import { fmtHhmm } from "../lib/format-time";
 	import type { McpAppInstance } from "../lib/mcp-app-store";
@@ -384,12 +385,17 @@
 
 	// Render time as HH:MM in the local timezone — matches the reference
 	// signage aesthetic (tabular-numeric mono, 24-hour).
-	function dotKind(item: DisplayItem): "user" | "assistant" | "alert" | "system" {
+	function dotKind(item: DisplayItem): "user" | "assistant" | "alert" | "system" | "notification" {
 		if (item.kind === "toolGroup") return "assistant";
 		const role = item.msg.role;
 		if (role === "user") return "user";
 		if (role === "alert") return "alert";
 		if (role === "system") return "system";
+		// Developer rows are injected context (#323): notifications get their own
+		// dot; any other context note takes the muted system dot.
+		if (role === "developer") {
+			return parseNotificationMessage(item.msg.content) ? "notification" : "system";
+		}
 		return "assistant";
 	}
 </script>
@@ -466,7 +472,13 @@
 							{@const note = noteForItem(item)}
 							<MessageBubble
 								role={item.msg.role as
-									"user" | "assistant" | "system" | "alert" | "tool_call" | "tool_result"}
+									| "user"
+									| "assistant"
+									| "system"
+									| "developer"
+									| "alert"
+									| "tool_call"
+									| "tool_result"}
 								content={item.msg.content}
 								toolName={item.msg.tool_name}
 								modelId={item.msg.model_id ? modelDisplay(item.msg.model_id) : null}
@@ -672,6 +684,11 @@
 	.rail-dot-system {
 		background: var(--ink-3);
 		border-color: var(--ink-3);
+	}
+
+	.rail-dot-notification {
+		background: var(--notify);
+		border-color: var(--notify);
 	}
 
 	.rail-dot-pulsing {
