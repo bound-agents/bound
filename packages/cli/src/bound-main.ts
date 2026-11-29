@@ -8,6 +8,7 @@
 // stream has not yet been "ready" and pino throws "sonic boom is not ready
 // yet" on shutdown. Dynamic import keeps init entirely logger-free.
 
+import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
 import { type InitArgs, runInit } from "./commands/init.js";
 import type { LoginArgs } from "./commands/login.js";
@@ -38,6 +39,7 @@ COMMANDS:
   login       Sign in to a provider or resolve an MCP OAuth challenge
   start       Start the Bound orchestrator
   --help      Show this help message
+  --version   Print the release version, commit, and build time (-V)
 
 OPTIONS:
   bound init --ollama              Initialize with Ollama preset
@@ -243,6 +245,11 @@ export async function parseLoginArgs(args: string[]): Promise<LoginArgs> {
  */
 export async function main(args: string[], io: CliIO = defaultCliIO()): Promise<number> {
 	const command = args[0];
+	if (command === "--version" || command === "-V") {
+		await loadBuildInfo();
+		io.log(formatVersionLine("bound"));
+		return 0;
+	}
 	if (!command || command === "--help" || command === "-h") {
 		io.log(ROOT_HELP);
 		return 0;

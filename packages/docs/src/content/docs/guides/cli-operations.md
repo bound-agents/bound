@@ -21,6 +21,19 @@ lists its subcommands. Flags may appear before or after positional arguments. An
 unregistered flag, or a value flag such as `--model` given without a value, fails with exit
 code 1 instead of being ignored.
 
+Run any binary with `--version` (or `-V`) to print one line naming the binary, its release
+version, commit, and build time, then exit 0:
+
+```text
+$ bound --version
+bound 0.0.274 (fabbff8e, built 2026-11-29T06:00:00.000Z)
+```
+
+Release builds stamp the version from the `BOUND_RELEASE_VERSION` build variable; a binary
+built from a checkout without it, or run from source, reports `dev`. `boundless --version`
+prints the version and exits even when combined with `--acp`, so it never starts the ACP
+server.
+
 For where these processes and their state run, see
 [System model](/bound/concepts/system-model/). For task and agent-turn semantics, see
 [Work lifecycle](/bound/concepts/work-lifecycle/).

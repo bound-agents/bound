@@ -19,13 +19,15 @@
  */
 
 export interface BuildInfo {
+	/** Release version (e.g. "0.0.274") stamped by a release build, or "dev" from source. */
+	version: string;
 	/** Short git SHA at build time, or "dev" when running from source. */
 	commitHash: string;
 	/** ISO 8601 build timestamp, or "unknown" when running from source. */
 	buildTime: string;
 }
 
-let cached: BuildInfo = { commitHash: "dev", buildTime: "unknown" };
+let cached: BuildInfo = { version: "dev", commitHash: "dev", buildTime: "unknown" };
 let loaded = false;
 let loadPromise: Promise<void> | null = null;
 
@@ -42,8 +44,11 @@ export async function loadBuildInfo(): Promise<void> {
 	loadPromise = (async () => {
 		try {
 			// @ts-ignore — generated at build time, gitignored, may not exist
-			const generated = await import("./build-info-generated.js");
+			// Typed loosely: a stale generated file from an older build may predate
+			// a field (e.g. VERSION), so every read is guarded by `typeof` below.
+			const generated: Record<string, unknown> = await import("./build-info-generated.js");
 			cached = {
+				version: typeof generated.VERSION === "string" ? generated.VERSION : "dev",
 				commitHash: typeof generated.COMMIT_HASH === "string" ? generated.COMMIT_HASH : "dev",
 				buildTime: typeof generated.BUILD_TIME === "string" ? generated.BUILD_TIME : "unknown",
 			};
@@ -61,4 +66,13 @@ export async function loadBuildInfo(): Promise<void> {
  */
 export function getBuildInfo(): BuildInfo {
 	return cached;
+}
+
+/**
+ * The single-line `--version` output shared by `bound`, `boundctl` and
+ * `boundless`: `<binary> <version> (<commit>, built <time>)`. Release smoke
+ * checks match the `<binary> <version> ` prefix, so keep the shape stable.
+ */
+export function formatVersionLine(binary: string, info: BuildInfo = getBuildInfo()): string {
+	return `${binary} ${info.version} (${info.commitHash}, built ${info.buildTime})`;
 }

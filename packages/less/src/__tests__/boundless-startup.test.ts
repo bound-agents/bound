@@ -98,6 +98,26 @@ describe("boundless startup", () => {
 			expect(result).toBeNull();
 			expect(out).toContain("boundless [--attach thread-id] [--url url] [--acp]");
 		});
+
+		it("should print the version line and resolve to null for --version and -V", async () => {
+			for (const flag of ["--version", "-V"]) {
+				let out = "";
+				const result = await parseArgs([flag], (text) => {
+					out += text;
+				});
+				expect(result).toBeNull();
+				expect(out).toMatch(/^boundless \S+ \(\S+, built \S+\)\n$/);
+			}
+		});
+
+		it("should print the version instead of entering ACP mode for --acp --version", async () => {
+			let out = "";
+			const result = await parseArgs(["--acp", "--version"], (text) => {
+				out += text;
+			});
+			expect(result).toBeNull();
+			expect(out.startsWith("boundless ")).toBe(true);
+		});
 	});
 
 	describe("thread resolution", () => {
