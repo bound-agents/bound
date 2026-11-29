@@ -44,6 +44,12 @@ The Stricli migration (`2cbf3082`) does not cover this parser. It replaced argv 
 
 The bound CLI config dir defaults to `./config` (relative to cwd) and data to `./data`. Use `--config-dir` / `--data-dir` to override, or run from the directory where your config lives.
 
+### Service daemons don't see your shell environment
+
+A daemon started by `bound service install` (launchd or `systemd --user`) never runs your shell's startup files: no `.zshrc`, `.bashrc`, or `.profile`. The unit sets only `HOME`, plus the `PATH` captured at install time. A provider that works under `bound start` in a terminal but fails under the service with a missing-credentials error is reading a variable the service never received. Put it in `<data_dir>/service.env` (`bound service install --env NAME` copies it from your current shell) rather than in the unit file, which is world-readable.
+
+The working directory matters too. The logger writes `logs/bound.log` relative to the process cwd (see "Importing a package can create logs/bound.log in cwd"), and launchd otherwise starts agents in `/`. The unit sets `WorkingDirectory` to the directory above `--config-dir`, so the daemon log lands at `<init root>/logs/bound.log`, the same place `bound start` writes when run from the init root. Supervisor and service-manager output goes to a second file, `<data_dir>/service.log`. Check both when a service misbehaves.
+
 ### Stale binaries
 
 `just install` (build + atomic swap into `~/.local/bin/`) is the install step — see the `install` recipe in the repo's `justfile` for why it's not a plain `cp dist/bound* ~/.local/bin/` (macOS 26+ AMFI SIGKILL race on stale cached pages at the same inode). Running a stale compiled binary in one shell while iterating on source in another has burned us repeatedly. Check `bound --version` (also `boundctl --version` and `boundless --version`) if behavior doesn't match source: it prints the version, commit hash, and build time. Release binaries carry the release version, stamped from `BOUND_RELEASE_VERSION` by `.github/workflows/release.yml`; a local `bun run build` without that variable reports `dev`, so compare the commit hash instead.

@@ -8,6 +8,7 @@ import {
 	defaultCliIO,
 	main,
 	parseLoginArgs,
+	parseServiceArgs,
 	parseServiceRestartArgs,
 	parseSuperviseArgs,
 } from "../bound-main";
@@ -263,4 +264,78 @@ describe("supervise / service routing", () => {
 			expect(errors.join("\n")).toContain("chmod 600");
 		},
 	);
+});
+
+describe("service install / uninstall / status / stop routing", () => {
+	it("lists every service command in the root help", async () => {
+		const { io, logs } = captureIO();
+		await main(["--help"], io);
+		const help = logs.join("\n");
+		for (const cmd of ["install", "uninstall", "status", "stop", "restart"]) {
+			expect(help).toContain(`bound service ${cmd}`);
+		}
+	});
+
+	it("parses install with defaults: linger on, no env, no force", async () => {
+		expect(await parseServiceArgs(["service", "install"])).toEqual({
+			command: "install",
+			args: {
+				configDir: resolve("config"),
+				env: [],
+				envFile: undefined,
+				linger: true,
+				force: false,
+			},
+		});
+	});
+
+	it("parses repeated --env, --env-file, --no-linger, and --force", async () => {
+		const parsed = await parseServiceArgs([
+			"service",
+			"install",
+			"--env",
+			"A=1",
+			"--env",
+			"SECRET",
+			"--env-file",
+			"rel/extra.env",
+			"--no-linger",
+			"--force",
+			"--config-dir",
+			"/x/config",
+		]);
+		expect(parsed).toEqual({
+			command: "install",
+			args: {
+				configDir: resolve("/x/config"),
+				env: ["A=1", "SECRET"],
+				envFile: resolve("rel/extra.env"),
+				linger: false,
+				force: true,
+			},
+		});
+	});
+
+	it("parses uninstall, status, and stop", async () => {
+		expect(await parseServiceArgs(["service", "uninstall", "--purge-env"])).toEqual({
+			command: "uninstall",
+			args: { configDir: resolve("config"), purgeEnv: true },
+		});
+		expect(await parseServiceArgs(["service", "status", "--config-dir", "c"])).toEqual({
+			command: "status",
+			args: { configDir: resolve("c") },
+		});
+		expect(await parseServiceArgs(["service", "stop"])).toEqual({ command: "stop", args: {} });
+		await expect(parseServiceArgs(["service", "stop", "--bogus"])).rejects.toThrow("--bogus");
+		await expect(parseServiceArgs(["service", "install", "--bogus"])).rejects.toThrow("--bogus");
+	});
+
+	it("routes service install and refuses to install from a source checkout", async () => {
+		// Running under `bun test` is never a compiled binary, so this stops
+		// before any service manager command could run.
+		const { io, errors } = captureIO();
+		const code = await main(["service", "install", "--config-dir", "/nonexistent/config"], io);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toMatch(/compiled `bound` binary|#27 slice D|not supported on/);
+	});
 });

@@ -20,6 +20,7 @@ export const sidebar: SidebarGroup[] = [
 		items: [
 			{ label: "Use the boundless client", slug: "guides/boundless" },
 			{ label: "Connect an ACP editor", slug: "guides/acp-editor" },
+			{ label: "Run Bound as a service", slug: "guides/run-as-service" },
 			{ label: "Configure a multi-host cluster", slug: "guides/multi-host" },
 			{ label: "Connect MCP servers", slug: "guides/mcp-servers" },
 			{ label: "Create a webhook", slug: "guides/webhooks" },
