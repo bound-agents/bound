@@ -33,12 +33,16 @@ const readSchema = z.object({
 		.number()
 		.int()
 		.optional()
-		.describe("1-based line number to start reading from. Defaults to 1."),
+		.describe(
+			"1-based line number to start reading from (defaults to 1; omit unless paging a truncated file).",
+		),
 	limit: z
 		.number()
 		.int()
 		.optional()
-		.describe("Maximum number of lines to return. Defaults to 2000."),
+		.describe(
+			"Maximum number of lines to return (defaults to 2000; omit to read the whole file up to the cap).",
+		),
 });
 
 const readStructureSchema = z.object({
@@ -70,7 +74,9 @@ const editSchema = z.object({
 					.describe("Replacement text for the range; multi-line via \\n, empty string deletes."),
 			}),
 		)
-		.describe("Edits to apply atomically. Line ranges must not overlap."),
+		.describe(
+			"Edits to apply atomically. Line ranges must not overlap; batch every planned change to this file into a single edits array.",
+		),
 });
 
 const searchSchema = z.object({
@@ -320,8 +326,9 @@ function createReadTool(fs: IFileSystem): BuiltInTool {
 				"Read a file from the in-memory sandbox VFS (not the host filesystem). Returns the file's " +
 				"text content in hashline format: each line renders as LINE:HASH|content, where the 4-char " +
 				"hash is a stable anchor accepted by bms_edit. " +
-				"Output is head-truncated to 2000 lines or 50,000 bytes (whichever is smaller); " +
-				"use offset and limit to page through larger files.",
+				"Omit offset and limit to read the whole file (up to 2000 lines or 50,000 bytes, whichever is smaller); " +
+				"use offset and limit only to page through larger files. " +
+				"When you need several files, call bms_read for all of them in parallel in one turn.",
 			parameters: jsonSchema,
 		},
 	};
@@ -496,7 +503,7 @@ function createEditTool(fs: IFileSystem): BuiltInTool {
 			name: "bms_edit",
 			description:
 				"Edit an existing file in the in-memory sandbox VFS (not the host filesystem) using " +
-				"hashline anchors from a prior bms_read. Each edit replaces the inclusive line range " +
+				"hashline anchors from a prior bms_read or bms_search. Each edit replaces the inclusive line range " +
 				'[start..end] with new content; anchors are "LINE:HASH" tags as shown by bms_read. ' +
 				"Anchors survive line drift: if the file changed since the read, the hash is matched " +
 				"by proximity to the line hint. A unique hash resolves regardless of the line " +
@@ -504,6 +511,8 @@ function createEditTool(fs: IFileSystem): BuiltInTool {
 				"both halves from the same read. " +
 				"All edits are validated against the pre-edit content " +
 				"and applied atomically; if any anchor fails to resolve, no changes are written. " +
+				"Prefer reading the full file once and passing all planned changes to that file in a single edits array, " +
+				"and call bms_edit across independent files in parallel in one turn. " +
 				"Returns a unified diff on success.",
 			parameters: jsonSchema,
 		},

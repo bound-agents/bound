@@ -156,11 +156,13 @@ unchanged.
 
 ## Built-in file and sandbox tools
 
-- **`bms_read`** — read a file from the virtual filesystem (head-truncated; use
-  `offset` / `limit` to page).
+- **`bms_read`** — read a file from the virtual filesystem in `LINE:HASH|content`
+  format (reads up to 2000 lines / 50,000 bytes by default; omit `offset` and `limit`
+  unless paging a larger file, and read multiple known files in parallel).
 - **`bms_write`** — write or overwrite a file (creates parent directories).
-- **`bms_edit`** — apply one or more exact search-and-replace edits to a file; all
-  edits are validated before any are written.
+- **`bms_edit`** — apply an array of `LINE:HASH`-anchored edits to a file atomically;
+  batch all planned changes to a file into one `edits` array, and edit independent
+  files in parallel.
 - **`bms_bash`** — run a command in the sandbox. MCP tools are also reachable as
   commands here.
 

@@ -59,7 +59,10 @@ export function buildToolSet({
 				description:
 					"Read file contents in hashline format: each line renders as LINE:HASH|content. " +
 					"The 4-char hash is a stable anchor — pass it to boundless_edit to address lines " +
-					"without reproducing their text. Empty or whitespace-only lines use the visible hash 0000.",
+					"without reproducing their text. Empty or whitespace-only lines use the visible hash 0000. " +
+					"Omit offset and limit to read the entire file at once so all of its anchors are in context; " +
+					"use offset and limit only when paging through very large files. " +
+					"When you need several files, call boundless_read for all of them in parallel in one turn.",
 				parameters: {
 					type: "object",
 					required: ["file_path"],
@@ -71,11 +74,11 @@ export function buildToolSet({
 						},
 						offset: {
 							type: "number",
-							description: "Starting line number (1-indexed, optional)",
+							description: "Starting line number (1-indexed, optional; omit to read from line 1)",
 						},
 						limit: {
 							type: "number",
-							description: "Number of lines to read (optional)",
+							description: "Maximum number of lines to read (optional; omit to read the full file)",
 						},
 					},
 				},
@@ -126,14 +129,16 @@ export function buildToolSet({
 			function: {
 				name: TOOL_NAMES.edit,
 				description:
-					"Edit a file using hashline anchors copied verbatim from a prior read of the same file. " +
+					"Edit a file using hashline anchors copied verbatim from a prior read or search of the same file. " +
 					"Each edit replaces the inclusive line range [start..end] with new content; anchors are " +
 					'LINE:HASH tags (e.g. "12:a3f1") as shown by boundless_read. Empty or whitespace-only ' +
 					"lines use hash 0000; it is valid only when it was emitted by a read for that line, never as " +
 					"a positional placeholder. Anchors survive line drift: if the file shifted since the read, the " +
 					"hash is matched by proximity to the line hint. A unique hash resolves regardless of the line " +
 					"number; the number only breaks ties between lines with identical content. Take both halves from " +
-					"the same read. All edits in one call are validated together and applied atomically.",
+					"the same read. All edits in one call are validated together and applied atomically. " +
+					"Prefer reading the full file once and passing all planned changes to that file in a single edits array, " +
+					"and call boundless_edit across independent files in parallel in one turn.",
 				parameters: {
 					type: "object",
 					required: ["file_path", "edits"],
@@ -146,7 +151,7 @@ export function buildToolSet({
 						edits: {
 							type: "array",
 							description:
-								"Edits to apply atomically. Ranges must not overlap. Results report fresh anchors for the replaced regions.",
+								"Edits to apply atomically. Ranges must not overlap; batch every planned change to this file into a single edits array. Results report fresh anchors for the replaced regions.",
 							items: {
 								type: "object",
 								required: ["start", "end", "content"],

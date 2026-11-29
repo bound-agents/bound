@@ -95,12 +95,13 @@ describe("Context Assembly Pipeline", () => {
 			expect(result.systemPrompt).toContain("boundless");
 		});
 
-		it("systemPrompt describes the concurrency model", () => {
+		it("systemPrompt describes the concurrency model, including parallel tool calls", () => {
 			const result = assembleContext({ db, threadId, userId });
 
 			expect(result.systemPrompt).toContain("Concurrency model");
 			expect(result.systemPrompt).toContain("sibling threads");
 			expect(result.systemPrompt).toContain("await");
+			expect(result.systemPrompt).toContain("multiple tools in a single response");
 		});
 
 		it("systemPrompt includes a Database Schema block with synced tables", () => {
