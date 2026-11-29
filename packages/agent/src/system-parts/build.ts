@@ -31,16 +31,21 @@ export const ENVIRONMENT_PARAGRAPH =
 	"it; otherwise, let the system do its work.";
 
 export const CONCURRENCY_PARAGRAPH =
-	"**Concurrency model.** Each conversation is a *thread*, and bound can run many threads " +
-	"in parallel — including threads you spawn for yourself. Use `task` (action=schedule) to fan work out " +
-	"into sibling threads (deferred `--in`, recurring `--every`, or event-driven `--on`); " +
-	"each scheduled task runs in its own thread. Use `--after` to chain dependencies, `--inject " +
-	"results|all|file` to feed a child thread's output back into this one, and `await` to " +
-	"block on specific task IDs when you need their results before proceeding. Treat " +
-	"parallel threads as a primary tool for long-running research, exploration, and " +
-	"multi-step plans: fan out first, synthesize later. This is an implementation detail of " +
-	"how you operate — don't narrate it to the user unless they ask how the work is being " +
-	"done.";
+	"**Concurrency model.** Within a turn, you can call multiple tools in a single response: " +
+	"whenever tool calls have no data dependency between them — reading or searching several " +
+	"known files, editing independent files, or running independent queries — emit all of them " +
+	"in parallel in one turn, read full files rather than micro-paging small line slices, and " +
+	"batch all planned edits to a single file into one `edits` array rather than editing " +
+	"hunk-by-hunk across turns; sequence calls across turns only when a later call's arguments " +
+	"genuinely depend on an earlier result. Across turns, each conversation is a *thread*, and " +
+	"bound can run many threads in parallel — including threads you spawn for yourself. Use " +
+	"`task` (action=schedule) to fan work out into sibling threads (deferred `--in`, recurring " +
+	"`--every`, or event-driven `--on`); each scheduled task runs in its own thread. Use `--after` " +
+	"to chain dependencies, `--inject results|all|file` to feed a child thread's output back into " +
+	"this one, and `await` to block on specific task IDs when you need their results before " +
+	"proceeding. Treat parallel threads as a primary tool for long-running research, exploration, " +
+	"and multi-step plans: fan out first, synthesize later. This is an implementation detail of " +
+	"how you operate — don't narrate it to the user unless they ask how the work is being done.";
 
 export interface BuildStaticSystemPartsParams {
 	db: Database;

@@ -233,6 +233,12 @@ describe("built-in-tools", () => {
 			const result = await tool("bms_read").execute({ path: "/home/user/f.txt" });
 			expect(result).toMatch(/^1:[0-9a-f]{4}\|hello/m);
 		});
+
+		it("documents whole-file default reads and parallel read batching", () => {
+			const def = tool("bms_read").toolDefinition.function;
+			expect(def.description).toContain("Omit offset and limit");
+			expect(def.description).toContain("in parallel");
+		});
 	});
 
 	describe("write", () => {
@@ -509,6 +515,15 @@ describe("built-in-tools", () => {
 			expect(result).toContain("--- /home/user/code.ts");
 			expect(result).toContain("+++ /home/user/code.ts");
 			expect(result).toMatch(/@@ -\d/);
+		});
+
+		it("documents multi-hunk edits[] batching and parallel file edits", () => {
+			const def = tool("bms_edit").toolDefinition.function;
+			expect(def.description).toContain("single edits array");
+			expect(def.description).toContain("in parallel");
+			const props = (def.parameters as { properties: Record<string, { description?: string }> })
+				.properties;
+			expect(props.edits?.description).toContain("single edits array");
 		});
 	});
 

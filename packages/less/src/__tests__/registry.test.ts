@@ -65,10 +65,14 @@ describe("buildToolSet", () => {
 		expect(params.required).toContain("file_path");
 		expect(params.properties).toBeDefined();
 
-		const properties = params.properties as Record<string, unknown>;
+		const properties = params.properties as Record<string, { description?: string }>;
 		expect(properties.file_path).toBeDefined();
 		expect(properties.offset).toBeDefined();
 		expect(properties.limit).toBeDefined();
+		expect(readTool.function.description).toContain("Omit offset and limit");
+		expect(readTool.function.description).toContain("in parallel");
+		expect(properties.offset?.description).toContain("omit");
+		expect(properties.limit?.description).toContain("omit");
 	});
 
 	it("exposes only path for boundless_read_structure", () => {
@@ -139,9 +143,15 @@ describe("buildToolSet", () => {
 
 		if (!editTool) return;
 
-		const params = editTool.function.parameters as Record<string, unknown>;
+		const params = editTool.function.parameters as {
+			required: string[];
+			properties: Record<string, { description?: string }>;
+		};
 		expect(params.required).toContain("file_path");
 		expect(params.required).toContain("edits");
+		expect(editTool.function.description).toContain("single edits array");
+		expect(editTool.function.description).toContain("in parallel");
+		expect(params.properties.edits?.description).toContain("single edits array");
 	});
 
 	it("has correct shell-tool parameters", () => {
