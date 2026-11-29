@@ -2314,7 +2314,7 @@ describe("mapChunks — tool_use streaming-boundary semantics", () => {
 		// the Copilot classifier on that collapsed signal so the done chunk carries
 		// a structured ModelDeclinedOutcome (category null, substitutable) rather
 		// than only the bare finish_reason. The agent loop still drops the refused
-		// text; a 200-shaped finish never trips PooledBackend backoff, so the route
+		// text; a 200-shaped finish never trips route-failure backoff, so the route
 		// stays healthy.
 		const stream = events(
 			{ type: "text-delta", id: "t0", text: "I can't help with that." },

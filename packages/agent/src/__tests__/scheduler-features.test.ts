@@ -1640,6 +1640,81 @@ describe("Scheduler features", () => {
 			db.run("DELETE FROM tasks WHERE id = ?", [taskId]);
 		});
 
+		it("never parks a cron task whose model_hint names a cluster role, even on permanent failure", async () => {
+			const taskId = randomUUID();
+			const now = new Date().toISOString();
+			const pastTime = new Date(Date.now() - 60_000).toISOString();
+			const triggerSpec = JSON.stringify({ type: "cron", expression: "0 * * * *" });
+
+			db.run(
+				`INSERT INTO tasks (
+					id, type, status, trigger_spec, payload, thread_id,
+					claimed_by, claimed_at, lease_id, next_run_at, last_run_at,
+					run_count, max_runs, requires, model_hint, no_history,
+					inject_mode, depends_on, require_success, alert_threshold,
+					consecutive_failures, event_depth, no_quiescence,
+					heartbeat_at, result, error, created_at, created_by, modified_at, deleted
+				) VALUES (
+					?, 'cron', 'pending', ?, NULL, NULL,
+					NULL, NULL, NULL, ?, NULL,
+					0, NULL, NULL, 'fast', 0,
+					'status', NULL, 0, 5,
+					0, 0, 0,
+					NULL, NULL, NULL, ?, 'system', ?, 0
+				)`,
+				[taskId, triggerSpec, pastTime, now, now],
+			);
+
+			const factory = () => ({
+				run: async (): Promise<AgentLoopResult> => ({
+					messagesCreated: 0,
+					toolCallsMade: 0,
+					filesChanged: 0,
+				}),
+			});
+
+			const ctx = makeCtx();
+			const scheduler = new Scheduler(ctx as any, factory as any, {
+				// The `fast` role's target is gone cluster-wide; §6.3 says role-targeted
+				// tasks follow the mapping and must not poison-pill park.
+				modelValidator: () => ({
+					ok: false,
+					error: 'Unknown model "dead-model"',
+					permanent: true,
+				}),
+			});
+			const { stop } = scheduler.start(10);
+
+			await waitFor(
+				() => {
+					const task = db
+						.query("SELECT status, next_run_at, error FROM tasks WHERE id = ?")
+						.get(taskId) as {
+						status: string;
+						next_run_at: string | null;
+						error: string | null;
+					} | null;
+					return (
+						task?.status === "pending" &&
+						task?.error !== null &&
+						task?.next_run_at !== null &&
+						new Date(task.next_run_at).getTime() > Date.now()
+					);
+				},
+				{ message: "role-targeted cron task was not rescheduled", timeoutMs: 5000 },
+			);
+			stop();
+
+			const task = db.query("SELECT status, error FROM tasks WHERE id = ?").get(taskId) as {
+				status: string;
+				error: string | null;
+			} | null;
+			expect(task?.status).toBe("pending");
+			expect(task?.error ?? "").not.toContain("parked (");
+
+			db.run("DELETE FROM tasks WHERE id = ?", [taskId]);
+		});
+
 		it("never parks a heartbeat task even on permanent failure (heartbeat is uncancellable)", async () => {
 			const taskId = randomUUID();
 			const now = new Date().toISOString();

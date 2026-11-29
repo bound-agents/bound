@@ -206,7 +206,10 @@ export interface ModelReferenceReportInfo {
 	staleFallbackModels: string[];
 	danglingRoles: Array<{ role: string; logicalModel: string }>;
 	danglingAgents: Array<{ agentName: string; logicalModel: string }>;
-	danglingTasks: Array<{ taskId: string; logicalModel: string }>;
+	/** `parked` is true when the scheduler poison-pill parked the task on its dead model. */
+	danglingTasks: Array<{ taskId: string; logicalModel: string; parked: boolean }>;
+	/** Parked tasks whose model is advertised again; they stay parked until resumed. */
+	resumableParkedTasks: Array<{ taskId: string; logicalModel: string }>;
 }
 
 /** One recorded inference attempt within a turn (per-turn provenance footer). */

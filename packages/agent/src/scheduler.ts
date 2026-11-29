@@ -8,6 +8,7 @@ import {
 	countPendingIntakeDurableWork,
 	createChangeLogEntry,
 	deadLetterClaimedDurableWork,
+	findClusterConfigValueByKey,
 	findThreadById,
 	findThreadIdById,
 	insertDurableWork,
@@ -22,6 +23,9 @@ import {
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
 	BOUND_NAMESPACE,
+	MODEL_UNRESOLVABLE_PARK_REASON,
+	RESERVED_MODEL_ROLES,
+	ROUTING_MODEL_ROLES_KEY,
 	RPC_REQUEST_TTL_MS,
 	deterministicUUID,
 	formatError,
@@ -313,6 +317,25 @@ export function rescheduleCronTask(
  * soft-delete tombstones to take LWW precedence over a plain field update,
  * which is separate, not-yet-done work.
  */
+/**
+ * Whether a task `model_hint` targets a cluster role or alias rather than a
+ * literal model ID (2026-11-21-model-routing.md §6.3). An empty hint, a reserved
+ * role (`default` / `heavy` / `fast`), or an operator-named alias in
+ * `routing.model_roles` follows the mapping's current assignment, so a missing
+ * role target is an operator fix to the mapping and the task must keep re-arming
+ * instead of being poison-pill parked.
+ */
+function isRoleTargetedHint(db: AppContext["db"], hint: string | null): boolean {
+	const name = hint?.trim() ?? "";
+	if (name.length === 0) return true;
+	if ((RESERVED_MODEL_ROLES as readonly string[]).includes(name)) return true;
+	const row = findClusterConfigValueByKey(db, ROUTING_MODEL_ROLES_KEY);
+	if (!row) return false;
+	const parsed = parseJsonUntyped(row.value, "routing.model_roles");
+	if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") return false;
+	return Object.hasOwn(parsed.value, name);
+}
+
 function parkTask(
 	db: AppContext["db"],
 	task: Task,
@@ -320,7 +343,7 @@ function parkTask(
 	errorMsg: string,
 	siteId: string,
 	expectedLease: string | null,
-	reason = "model unresolvable cluster-wide",
+	reason = MODEL_UNRESOLVABLE_PARK_REASON,
 ): void {
 	if (expectedLease === null) {
 		// No lease to guard against; refuse to park rather than risk clobbering an
@@ -2047,11 +2070,15 @@ export class Scheduler {
 							// Park it instead (terminal `failed`, next_run_at + claim cleared) so
 							// neither the pending sweep nor healStuckTasks revives it. Heartbeats
 							// are NEVER parked (they must always re-arm), so the type guard routes
-							// them to rescheduleHeartbeat below regardless of permanence.
+							// them to rescheduleHeartbeat below regardless of permanence. A hint
+							// naming a cluster role or alias is never parked either (§6.3): a
+							// missing role target is fixed by reassigning the role, and the
+							// task must resume on its own once the mapping is repaired.
 							if (
 								validation.permanent &&
 								task.type !== "heartbeat" &&
-								task.type !== "consolidation"
+								task.type !== "consolidation" &&
+								!isRoleTargetedHint(this.ctx.db, task.model_hint)
 							) {
 								parkTask(this.ctx.db, task, this.ctx.logger, errorMsg, this.ctx.siteId, leaseId);
 							} else {

@@ -354,17 +354,20 @@ prompt the operator to choose another model on the next turn. Live scheduled tas
 the model directly park with an advisory, while tasks and auxiliary agents targeting a
 cluster role or alias follow the mapping. Heartbeat and consolidation tasks stay active
 and surface an advisory when their `model_hint` becomes dead. Any cluster role, alias,
-auxiliary agent, or live scheduled task pointing to a decommissioned model raises an
-advisory. Historical turn records keep the model and route that originally served each
+auxiliary agent, or scheduled task (live or parked) pointing to a decommissioned model
+raises an advisory. When a live task parks, its advisory stays open and its detail changes
+to say the task is parked. Historical turn records keep the model and route that originally served each
 turn.
 
 **When the model comes back.** Once any host advertises a ready route for the model again,
 it reappears in the picker and existing threads resume on their next turn. Dormant
 preferences that were never pruned take effect again, and the dangling-reference advisories
 resolve on their own. A hard pin resumes only if the exact same route identity returns.
-Scheduled tasks that parked while the model was gone stay parked; their advisory notes
-the model's return so the operator can resume them deliberately and avoid a burst of
-catch-up runs.
+Scheduled tasks that parked while the model was gone stay parked, so the operator resumes
+them deliberately and avoids a burst of catch-up runs. Each parked task's dangling
+advisory resolves and is replaced by a `Parked task "<id>" can resume` advisory, and the
+**Models** view lists the task under **Needs attention**. That advisory resolves once the
+task is resumed, cancelled, or deleted, or when the model disappears again.
 
 See the [configuration reference](/bound/reference/configuration/#replicated-control-state)
 for the cluster-wide default-model role and fallback-list keys.

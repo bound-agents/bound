@@ -92,7 +92,7 @@ describe("mapError — Gemini Interactions API safety blocks (R-RT15)", () => {
 	// refusal, this arrives on the AI SDK error path, so mapError is the only
 	// place the raw 400 body is still visible before router error handling runs.
 	// A safety-coded 400 must become an LLMRefusalError (a refusal, not a route
-	// failure); any other 400 stays a plain LLMError that PooledBackend backs off.
+	// failure); any other 400 stays a plain LLMError that the route-failure path backs off.
 
 	it("classifies a safety-coded 400 as an LLMRefusalError, not a route failure", () => {
 		const err = apiCallError({
@@ -137,8 +137,8 @@ describe("mapError — Gemini Interactions API safety blocks (R-RT15)", () => {
 
 	it("leaves a 400 WITHOUT a safety code as a plain LLMError route failure", () => {
 		// R-RT15: a malformed-request 400 (e.g. invalid argument) is a genuine
-		// route failure. It must NOT become an LLMRefusalError, so PooledBackend
-		// still backs off the entry and the normal 400 path applies.
+		// route failure. It must NOT become an LLMRefusalError, so the route-failure
+		// path still backs off the route and the normal 400 path applies.
 		const err = apiCallError({
 			message: "Bad Request",
 			statusCode: 400,

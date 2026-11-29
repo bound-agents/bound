@@ -612,6 +612,15 @@ export const WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY = "webhooks_allow_unauthenticate
 export const ROUTING_DEFAULT_FALLBACK_MODELS_KEY = "routing.default_fallback_models";
 
 /**
+ * Reason recorded when the scheduler poison-pill parks a task whose literal
+ * `model_hint` is unresolvable cluster-wide (2026-11-21-model-routing.md §6.3).
+ * The parked row's `error` reads `parked (<reason>): <detail>`; the dangling-
+ * reference analyzer matches that prefix to keep surfacing the task and to
+ * report when its model is advertised again.
+ */
+export const MODEL_UNRESOLVABLE_PARK_REASON = "model unresolvable cluster-wide";
+
+/**
  * `cluster_config` key holding the cluster model-role map (JSON `ClusterModelRoles`).
  * The three reserved roles (`default`, `heavy`, `fast`) keep their documented
  * semantics — an omitted/"default" model resolves to `routing.model_roles.default`
