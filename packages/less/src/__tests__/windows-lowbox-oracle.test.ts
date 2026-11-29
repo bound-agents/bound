@@ -1036,14 +1036,16 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				cwd,
 			);
 			const nulType = `Add-Type -Namespace Win32 -Name LowboxNul -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);'`;
-			const open = (id: string, maskHex: string) =>
-				`$h = [Win32.LowboxNul]::CreateFileW('\\\\.\\NUL', [uint32]${maskHex}L, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero); if ($h -ne [IntPtr](-1)) { [void][Win32.LowboxNul]::CloseHandle($h); '${id}=OK' } else { '${id}=DENIED' }`;
+			// Decimal access masks: Windows PowerShell 5.1 parses 0x80000000 as a negative Int32,
+			// which [uint32] rejects. Decimal literals are unambiguous on 5.1 and 7.
+			const open = (id: string, mask: number) =>
+				`$h = [Win32.LowboxNul]::CreateFileW('\\\\.\\NUL', [uint32]${mask}, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero); if ($h -ne [IntPtr](-1)) { [void][Win32.LowboxNul]::CloseHandle($h); '${id}=OK' } else { '${id}=DENIED' }`;
 			const command = [
 				"$env:GIT_CONFIG_GLOBAL = 'NUL'",
 				nulType,
-				open("NUL-READ", "0x80000000"),
-				open("NUL-WRITE", "0x40000000"),
-				open("NUL-READWRITE", "0xC0000000"),
+				open("NUL-READ", 0x80000000),
+				open("NUL-WRITE", 0x40000000),
+				open("NUL-READWRITE", 0xc0000000),
 				"git --version",
 				'"GIT_VERSION_EXIT=$LASTEXITCODE"',
 			].join("; ");
@@ -1079,6 +1081,73 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			const after = nullDeviceDacl();
 			expect(after).toMatch(/\(A;;[^;]*;;;AC\)/);
 			expect(nonPackageAces(after)).toEqual(nonPackageAces(before));
+		} finally {
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it("runs commands longer than the watcher handshake timeout without premature exit", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
+
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-long-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		try {
+			const sandbox = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				cwd,
+			);
+			const events: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+			const logger = {
+				info: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+				warn: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+			};
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				sandbox,
+				logger,
+				runId,
+			);
+			const result = await tool(
+				{ command: "Start-Sleep -Milliseconds 6000; 'LONG_RUN=OK'", timeout: 60_000 },
+				new AbortController().signal,
+				cwd,
+			);
+			const resultText = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+			const diagnose = () =>
+				`${resultText}\n${events.map((entry) => `${entry.event}: ${JSON.stringify(entry.fields)}`).join("\n")}`;
+			expect(
+				events.findLast((entry) => entry.event === "sandbox_spawn")?.fields?.backend,
+				diagnose(),
+			).toBe("appcontainer_lowbox");
+			expect(result.isError, diagnose()).toBeUndefined();
+			expect(resultText, diagnose()).not.toMatch(/exit code:?\s*126/i);
+			expect(resultText.split(/\r?\n/).map((line) => line.trim())).toContain("LONG_RUN=OK");
+
+			expect(ancestorLowboxAces(cwd), "long run leaked ancestor lowbox ACEs").toEqual([]);
+			const countJournals = () => {
+				const probe = spawnSync(
+					"powershell.exe",
+					[
+						"-NoProfile",
+						"-Command",
+						`@(Get-ChildItem -Path $env:TEMP -Filter 'bound-lowbox-${runId}-Bound.Lowbox.*.authority').Count`,
+					],
+					{ encoding: "utf8", windowsHide: true },
+				);
+				return { count: Number(`${probe.stdout ?? ""}`.trim()), status: probe.status };
+			};
+			let journals = countJournals();
+			const deadline = Date.now() + 15_000;
+			while (journals.status === 0 && journals.count !== 0 && Date.now() < deadline) {
+				await Bun.sleep(250);
+				journals = countJournals();
+			}
+			expect(journals.status).toBe(0);
+			expect(journals.count, "long run left an authority journal").toBe(0);
 		} finally {
 			await removeFixtureAfterHandlesClose(cwd);
 		}
