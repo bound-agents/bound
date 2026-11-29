@@ -27,6 +27,25 @@ export function findClusterConfigValueByKey(db: Database, key: string): { value:
 }
 
 /**
+ * Resolve a single LIVE cluster_config row's `value` and `modified_at` by key,
+ * or null if absent/tombstoned. (agent-name route: the value plus its LWW stamp)
+ */
+export function findClusterConfigEntryByKey(
+	db: Database,
+	key: string,
+): { value: string; modified_at: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("cluster_config")
+			.select(["value", "modified_at"])
+			.where("key", "=", key)
+			.where("deleted", "=", 0)
+			.limit(1),
+	);
+}
+
+/**
  * Existence check for a LIVE cluster_config row, returning its `key` or null.
  */
 export function findClusterConfigKeyByKey(db: Database, key: string): { key: string } | null {

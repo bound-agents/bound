@@ -974,6 +974,18 @@ describe("BoundClient HTTP — model routing & provenance", () => {
 		expect(fake.requests.at(-1)?.body).toEqual({ persona: "hi" });
 	});
 
+	it("getAgentName GETs and setAgentName POSTs the agent-name route", async () => {
+		fake.route("GET /api/agent-name", () =>
+			json({ agent_name: "Polaris", modified_at: "2026-01-01T00:00:00Z", max_length: 64 }),
+		);
+		fake.route("POST /api/agent-name", () => json({ ok: true, agent_name: "Vega" }));
+		expect((await client.getAgentName()).agent_name).toBe("Polaris");
+		expect((await client.setAgentName("Vega")).agent_name).toBe("Vega");
+		expect(fake.requests.at(-1)?.body).toEqual({ agent_name: "Vega" });
+		await client.setAgentName(null);
+		expect(fake.requests.at(-1)?.body).toEqual({ agent_name: null });
+	});
+
 	it("setPersona surfaces a 409 conflict as a BoundApiError", async () => {
 		fake.route("POST /api/persona", () => json({ error: "stale" }, { status: 409 }));
 		await expect(client.setPersona("hi", "old")).rejects.toMatchObject({ status: 409 });

@@ -4,6 +4,7 @@ import type { ClusterConfigEntry } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete, updateRow } from "../../index";
 import {
+	findClusterConfigEntryByKey,
 	findClusterConfigKeyByKey,
 	findClusterConfigKeyByKeyIncludingDeleted,
 	findClusterConfigValueByKey,
@@ -119,5 +120,21 @@ describe("soft-delete semantics", () => {
 		}).not.toThrow();
 
 		expect(findClusterConfigValueByKey(db, "emergency_stop")).toEqual({ value: "second" });
+	});
+});
+
+describe("findClusterConfigEntryByKey", () => {
+	it("returns value and modified_at for a live row", () => {
+		seedConfig({ key: "agent_name", value: "Polaris", modified_at: "2026-01-01T00:00:00.000Z" });
+		const row = findClusterConfigEntryByKey(db, "agent_name");
+		expect(row?.value).toBe("Polaris");
+		expect(typeof row?.modified_at).toBe("string");
+	});
+
+	it("returns null for an absent or tombstoned row", () => {
+		expect(findClusterConfigEntryByKey(db, "agent_name")).toBeNull();
+		seedConfig({ key: "agent_name", value: "Polaris", modified_at: "2026-01-01T00:00:00.000Z" });
+		softDelete(db, "cluster_config", "agent_name", SITE_ID);
+		expect(findClusterConfigEntryByKey(db, "agent_name")).toBeNull();
 	});
 });

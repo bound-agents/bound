@@ -11,6 +11,7 @@ import {
 import type { Agent } from "@bound/shared";
 import { z } from "zod";
 import { extractAssistantText } from "../agent-loop-utils";
+import { loadAgentName } from "../agent-name";
 import type {
 	DeferredToolResult,
 	RegisteredTool,
@@ -69,7 +70,7 @@ const auxSchema = z.object({
 		.string()
 		.optional()
 		.describe(
-			"The errand to run — what the aux should do this invocation. Arrives as a user-role message with sender_role='main' in the aux thread. (for invoke)",
+			"The errand to run — what the aux should do this invocation. Arrives as a user-role message with sender_role='main' (and the main agent's configured name, when set, as the sender) in the aux thread. (for invoke)",
 		),
 	model: z
 		.string()
@@ -288,7 +289,8 @@ function handleList(ctx: ToolContext): string {
  *
  * The thread carries agent_id (the aux identity) and parent_thread_id (the
  * dispatching thread). The instructions arrive as a user-role message with
- * sender_role='main' in metadata — the envelope role axis from step zero.
+ * sender_role='main' in metadata — the envelope role axis from step zero —
+ * plus the main agent's configured name (#339) as `user_name`, when set.
  *
  * interface='aux' is descriptive only: it must NOT join CLIENT_TOOL_INTERFACES
  * (which gate boundless client-tool relays). Behavioral code identifies aux
@@ -361,12 +363,21 @@ async function handleInvoke(
 	// The #201 sender-envelope role axis stamps this as a main→aux dispatch,
 	// distinguishable from user→aux messages (which carry sender_role='user').
 	//
+	// #339: the main agent's configured name rides as `user_name`, the field the
+	// annotator renders as `from="..."` and the #258 resolver reads. It is
+	// stamped once at insert and never rewritten, so a later rename leaves older
+	// envelopes byte-stable (and an unset name renders exactly as before).
+	//
 	// #76: a background invocation additionally stamps the parent correlation
 	// (parent thread + placeholder call_id) on the seed. The correlation lives on
 	// durable state — never in this process's memory — so whichever process
 	// finishes the run (this one, or the next daemon after a restart) knows
 	// exactly which placeholder to resolve.
-	const seedMetadata: Record<string, unknown> = { sender_role: "main" };
+	const agentName = loadAgentName(ctx.db);
+	const seedMetadata: Record<string, unknown> = {
+		sender_role: "main",
+		...(agentName ? { user_name: agentName } : {}),
+	};
 	if (input.background && callId) {
 		seedMetadata.background_parent = {
 			thread_id: parentThreadId,

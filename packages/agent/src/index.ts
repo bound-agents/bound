@@ -23,6 +23,7 @@ export { createFileRefResolver, extractAssistantText } from "./agent-loop-utils"
 export { calculateTurnCost } from "./turn-pricing";
 export { HandleMessageTracker, extractInboundTurnContext } from "./handle-message-tracker";
 export { assembleContext } from "./context-assembly";
+export { loadAgentName } from "./agent-name";
 export { predictCacheState } from "./cache-prediction";
 export {
 	selectWarmPokeTargets,

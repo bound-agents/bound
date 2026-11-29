@@ -146,6 +146,17 @@ export interface PersonaSaveResult {
 	modified_at: string | null;
 }
 
+export interface AgentNameResponse {
+	agent_name: string | null;
+	modified_at: string | null;
+	max_length: number;
+}
+
+export interface AgentNameSaveResult {
+	ok: true;
+	agent_name: string | null;
+}
+
 export class BoundClient {
 	private readonly baseUrl: string;
 	private ws: WebSocket | null = null;
@@ -1050,6 +1061,15 @@ export class BoundClient {
 			persona,
 			...(expectedModifiedAt ? { expected_modified_at: expectedModifiedAt } : {}),
 		});
+	}
+
+	async getAgentName(): Promise<AgentNameResponse> {
+		return this.fetchJson("/api/agent-name");
+	}
+
+	/** Set the main agent's name; null or "" clears it. An invalid name rejects with a 400 {@link BoundApiError}. */
+	async setAgentName(name: string | null): Promise<AgentNameSaveResult> {
+		return this.json("/api/agent-name", "POST", { agent_name: name });
 	}
 
 	async listMcpServers<TServer = unknown>(): Promise<{ servers: TServer[] }> {

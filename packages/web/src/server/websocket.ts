@@ -777,6 +777,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			//   - user_id / user_name: the sending user's identity, so the
 			//     <user-message> envelope can attribute the message (useful in
 			//     multi-user threads). The display name is frozen at send time.
+			//     The main→aux seed reuses this field for the main agent's
+			//     configured name (#339), frozen the same way.
 			//   - sender_role: the #201 sender-envelope role axis. A web-UI message
 			//     is always an operator message, so it stamps role="user" — the
 			//     explicit form of the envelope's implicit default. Main→aux and

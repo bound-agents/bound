@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { runDrain } from "../commands/drain.js";
+import { runSetAgentName } from "../commands/set-agent-name.js";
 import { runSetHub } from "../commands/set-hub.js";
 import { runSetPersona } from "../commands/set-persona.js";
 
@@ -38,6 +39,61 @@ describe("boundctl commands", () => {
 
 	afterEach(async () => {
 		await cleanupTmpDir(tempDir);
+	});
+
+	describe("set-agent-name", () => {
+		const readRow = () => {
+			const db = new Database(dbPath);
+			try {
+				return db
+					.query("SELECT value, deleted FROM cluster_config WHERE key = 'agent_name'")
+					.get() as { value: string; deleted: number } | null;
+			} finally {
+				db.close();
+			}
+		};
+
+		it("stores the trimmed name with a change_log entry", async () => {
+			const configDir = join(tempDir, "config");
+			mkdirSync(configDir, { recursive: true });
+			await runSetAgentName({ name: "  Polaris ", configDir });
+			expect(readRow()).toEqual({ value: "Polaris", deleted: 0 });
+			const db = new Database(dbPath);
+			const log = db
+				.query(
+					"SELECT COUNT(*) as count FROM change_log WHERE table_name = 'cluster_config' AND row_id = 'agent_name'",
+				)
+				.get() as { count: number };
+			db.close();
+			expect(log.count).toBe(1);
+		});
+
+		it("clears via soft delete and un-tombstones on re-set", async () => {
+			const configDir = join(tempDir, "config");
+			mkdirSync(configDir, { recursive: true });
+			await runSetAgentName({ name: "Polaris", configDir });
+			await runSetAgentName({ clear: true, configDir });
+			expect(readRow()).toEqual({ value: "Polaris", deleted: 1 });
+			await runSetAgentName({ name: "Vega", configDir });
+			expect(readRow()).toEqual({ value: "Vega", deleted: 0 });
+		});
+
+		it("clearing an unset name is a no-op", async () => {
+			const configDir = join(tempDir, "config");
+			mkdirSync(configDir, { recursive: true });
+			await runSetAgentName({ clear: true, configDir });
+			expect(readRow()).toBeNull();
+		});
+
+		it("rejects over-long, multi-line, missing, and blank names and writes nothing", async () => {
+			const configDir = join(tempDir, "config");
+			mkdirSync(configDir, { recursive: true });
+			await expect(runSetAgentName({ name: "x".repeat(65), configDir })).rejects.toThrow(/cap/);
+			await expect(runSetAgentName({ name: "a\nb", configDir })).rejects.toThrow(/control/);
+			await expect(runSetAgentName({ name: "   ", configDir })).rejects.toThrow(/empty/);
+			await expect(runSetAgentName({ configDir })).rejects.toThrow(/required/);
+			expect(readRow()).toBeNull();
+		});
 	});
 
 	describe("set-persona", () => {

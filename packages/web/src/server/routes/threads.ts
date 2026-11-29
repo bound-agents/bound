@@ -1,5 +1,6 @@
 import {
 	countThreadsDirectory,
+	findAgentById,
 	findLatestThreadColorExcludingInterfaces,
 	findLiveThreadById,
 	findRunningTaskIdForThread,
@@ -17,6 +18,7 @@ import {
 
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { loadAgentName } from "@bound/agent";
 import type { StatusForwardPayload, Thread } from "@bound/shared";
 import { NON_USER_FACING_INTERFACES, createLogger } from "@bound/shared";
 import { Hono } from "hono";
@@ -273,6 +275,10 @@ export function createThreadsRoutes(
 					...thread,
 					attachedSessionHosts: getAttachedSessionHostLabels(db, id),
 					userDisplayName: findUserDisplayNameById(db, thread.user_id)?.display_name ?? null,
+					// #339: the main agent's configured name (null when unset), and, in an
+					// aux thread, the aux identity's name (retired identities still resolve).
+					agentName: loadAgentName(db),
+					auxAgentName: thread.agent_id ? (findAgentById(db, thread.agent_id)?.name ?? null) : null,
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";

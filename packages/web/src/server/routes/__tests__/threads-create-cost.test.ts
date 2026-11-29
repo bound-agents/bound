@@ -210,6 +210,52 @@ describe("threads routes — create + cost", () => {
 			expect(body.userDisplayName).toBe("Kara");
 		});
 
+		it("returns null agentName/auxAgentName when unset and not an aux thread (#339)", async () => {
+			seedThread(db, "t1");
+			const body = (await (await app.request("/t1")).json()) as {
+				agentName: string | null;
+				auxAgentName: string | null;
+			};
+			expect(body.agentName).toBeNull();
+			expect(body.auxAgentName).toBeNull();
+		});
+
+		it("returns the main-agent name and the aux identity's name (#339)", async () => {
+			seedThread(db, "t1", 0, "aux");
+			const now = "2026-07-04T00:00:00.000Z";
+			insertRow(
+				db,
+				"cluster_config",
+				{ key: "agent_name", value: "Polaris", modified_at: now, deleted: 0 },
+				SITE,
+			);
+			insertRow(
+				db,
+				"agents",
+				{
+					id: "agent-1",
+					name: "tama",
+					persona: "p",
+					tools: null,
+					model_hint: null,
+					retired_at: now,
+					created_by_thread: null,
+					created_at: now,
+					modified_at: now,
+					deleted: 0,
+				},
+				SITE,
+			);
+			db.run("UPDATE threads SET agent_id = 'agent-1' WHERE id = 't1'");
+			const body = (await (await app.request("/t1")).json()) as {
+				agentName: string | null;
+				auxAgentName: string | null;
+			};
+			expect(body.agentName).toBe("Polaris");
+			// A retired identity still resolves its name.
+			expect(body.auxAgentName).toBe("tama");
+		});
+
 		it("returns a null display name when the owner has no users row", async () => {
 			seedThread(db, "t1");
 			const body = (await (await app.request("/t1")).json()) as { userDisplayName: string | null };

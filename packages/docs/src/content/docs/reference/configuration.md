@@ -17,7 +17,7 @@ replicates or belongs to a single request or thread.
 | Scope | Meaning | Entries on this page |
 | --- | --- | --- |
 | **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json` |
-| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona) |
+| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name) |
 | **Per-thread or client-local concept** | Selected or derived for a single thread, turn, or client. | Per-thread backend cache windows and per-call model effort |
 
 Unless a field description explicitly says otherwise, a file entry configures the host that
@@ -726,6 +726,18 @@ Pinned-memory caps — a context-management control. Absent means the defaults b
 `persona` is a single replicated, cluster-wide Markdown value included in the system prompt
 and capped at 64 KB. A fresh install has no persona. Manage it with `boundctl set-persona`,
 the web UI's **Persona** view, or the corresponding API.
+
+### `agent_name`
+
+`agent_name` is a single replicated, cluster-wide name for the main agent. A fresh install has
+no name. When it is set, each errand the main agent sends to an auxiliary agent carries the
+name as its sender, so the auxiliary agent sees `<user-message from="<name>" role="main" ...>`.
+The name is recorded on each errand when it is sent: renaming the agent leaves earlier errands
+unchanged.
+
+The name is trimmed, must be 1 to 64 characters, and must not contain newlines or other control
+characters. Set it with `boundctl set-agent-name <name>` or `POST /api/agent-name`; clear it with
+`boundctl set-agent-name --clear` or by posting `null` or an empty string.
 
 ### `routing.model_roles`
 

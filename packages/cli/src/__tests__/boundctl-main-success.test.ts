@@ -145,6 +145,27 @@ describe("boundctl main() — success bodies against real DBs", () => {
 		}
 	});
 
+	it("set-agent-name <name> writes the agent_name row and --clear removes it", async () => {
+		const { io } = captureIO();
+		expect(await main(["set-agent-name", "Polaris", "--config-dir", h.configDir], io)).toBe(0);
+		expect(readClusterConfig(h.dbPath, "agent_name")).toBe("Polaris");
+		expect(await main(["set-agent-name", "--clear", "--config-dir", h.configDir], io)).toBe(0);
+		expect(readClusterConfig(h.dbPath, "agent_name")).toBeNull();
+	});
+
+	it("set-agent-name rejects a missing name, a name with --clear, and an invalid name", async () => {
+		const { io, errors } = captureIO();
+		expect(await main(["set-agent-name", "--config-dir", h.configDir], io)).toBe(1);
+		expect(errors.join("\n")).toContain("name is required");
+		expect(
+			await main(["set-agent-name", "Polaris", "--clear", "--config-dir", h.configDir], io),
+		).toBe(1);
+		expect(errors.join("\n")).toContain("not both");
+		expect(await main(["set-agent-name", "x".repeat(65), "--config-dir", h.configDir], io)).toBe(1);
+		expect(errors.join("\n")).toContain("set-agent-name failed");
+		expect(readClusterConfig(h.dbPath, "agent_name")).toBeNull();
+	});
+
 	it("set-persona with a missing --file surfaces the read error (exit 1)", async () => {
 		const { io, errors } = captureIO();
 		const code = await main(

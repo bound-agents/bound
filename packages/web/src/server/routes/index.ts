@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import type { MountableFs } from "just-bash";
 import type { EmitToolCancel, RequestConsistency } from "../lib/handler-types";
 import { createAdvisoriesRoutes } from "./advisories";
+import { createAgentNameRoutes } from "./agent-name";
 import { createConnectorsRoutes } from "./connectors";
 import { createFilesRoutes } from "./files";
 import { createMcpRoutes } from "./mcp";
@@ -187,6 +188,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		metrics: createMetricsRoutes(db, backendPricing),
 		sandbox: createSandboxRoutes(clusterFs ?? null),
 		persona: createPersonaRoutes(db),
+		agentName: createAgentNameRoutes(db),
 		responses: createResponsesRoutes(
 			db,
 			modelRouter ?? null,
@@ -227,6 +229,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/metrics", routes.metrics)
 		.route("/api/sandbox", routes.sandbox)
 		.route("/api/persona", routes.persona)
+		.route("/api/agent-name", routes.agentName)
 		.route("/api/routing", routes.routing)
 		.route("/v1/responses", routes.responses)
 		.route("/oauth/mcp", routes.oauthMcp)

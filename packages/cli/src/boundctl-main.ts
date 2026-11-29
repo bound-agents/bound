@@ -11,6 +11,7 @@ import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
 import { runDrain } from "./commands/drain.js";
 import { runRestore } from "./commands/restore.js";
+import { runSetAgentName } from "./commands/set-agent-name.js";
 import { runSetHub } from "./commands/set-hub.js";
 import { runSetPersona } from "./commands/set-persona.js";
 import { skillDelete, skillImport, skillList, skillView } from "./commands/skill.js";
@@ -56,6 +57,7 @@ USAGE:
 COMMANDS:
   set-hub <host-name>       Set the cluster hub host
   set-persona [--file <path>]  Set the cluster-wide operator persona (stdin if no --file)
+  set-agent-name <name>      Set the main agent's name (--clear to remove it)
   stop                       Emergency stop all hosts
   resume                     Resume operations after emergency stop
   restore                    Point-in-time recovery
@@ -87,6 +89,11 @@ OPTIONS:
     live at assembly time, so it propagates to every host and takes effect on
     the next turn. Capped at 64 KB.
 
+  boundctl set-agent-name <name> | --clear
+    Set the cluster-wide main-agent name, shown as the sender on errands the
+    main agent sends to aux agents. Trimmed; at most 64 characters, no control
+    characters. --clear removes it. Propagates to every host on the next sync.
+
   boundctl stop
     Set emergency stop flag. All hosts halt autonomous operations on next sync.
 
@@ -116,6 +123,7 @@ EXAMPLES:
   boundctl set-hub primary-host --wait
   boundctl set-persona --file my-persona.md
   cat my-persona.md | boundctl set-persona
+  boundctl set-agent-name Polaris
   boundctl stop
   boundctl resume
   boundctl restore --before "2024-01-01T12:00:00Z" --preview
@@ -276,6 +284,29 @@ const setPersonaCommand = buildCommand({
 	},
 	async func(this: CliContext, flags: { file?: string; configDir: string }) {
 		exitWith(this, await guarded(this.io, "set-persona", () => runSetPersona(flags)));
+	},
+});
+
+const setAgentNameCommand = buildCommand({
+	docs: { brief: "Set the main agent's name (--clear to remove it)" },
+	parameters: {
+		flags: {
+			clear: booleanFlag("Clear the configured name"),
+			configDir: configDirFlag,
+		},
+		positional: optionalPositional("name", "The main agent's name"),
+	},
+	async func(this: CliContext, flags: { clear: boolean; configDir: string }, name?: string) {
+		if (flags.clear && name !== undefined) {
+			this.io.error("Error: pass either <name> or --clear, not both");
+			return exitWith(this, 1);
+		}
+		if (!flags.clear && name === undefined) {
+			this.io.error("Error: name is required (or pass --clear)");
+			return exitWith(this, 1);
+		}
+		const args = { name, clear: flags.clear, configDir: flags.configDir };
+		exitWith(this, await guarded(this.io, "set-agent-name", () => runSetAgentName(args)));
 	},
 });
 
@@ -706,6 +737,7 @@ const app = buildApplication<CliContext>(
 		routes: {
 			"set-hub": setHubCommand,
 			"set-persona": setPersonaCommand,
+			"set-agent-name": setAgentNameCommand,
 			stop: stopCommand,
 			resume: resumeCommand,
 			restore: restoreCommand,
