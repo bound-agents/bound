@@ -219,6 +219,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
+      # sandbox-go-tls.test.ts builds a Go TLS client and runs it inside the
+      # sandbox (#345); it throws under CI when Go is missing instead of skipping.
+      - name: Set up Go for the sandbox TLS test
+        if: ${{ runner.os != 'Windows' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: false
+
       - name: Build Windows AppContainer lowbox helper
         if: ${{ runner.os == 'Windows' }}
         shell: bash

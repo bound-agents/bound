@@ -69,6 +69,37 @@ export const DNS_MACH_LOOKUPS: readonly string[] = [
 ];
 
 /**
+ * Mach services Security.framework certificate-trust evaluation reaches.
+ * `SecTrustEvaluateWithError` makes an XPC call to trustd: `com.apple.trustd.agent`
+ * is the per-user evaluator (user trust settings), `com.apple.trustd` the system
+ * anchor/revocation daemon. Apple's own `system.sb` and `XPCTimeStampingService.sb`
+ * profiles grant exactly these two for certificate validation. mxc 1.1.0's
+ * seatbelt profile allows neither, so Go binaries (`gh`, `kubectl`, `terraform`),
+ * whose darwin `crypto/x509` verifies chains through Security.framework, failed
+ * every TLS handshake with `x509: OSStatus -26276` while `curl`, which checks a
+ * CA bundle file, succeeded. Both are lookups only and grant no filesystem
+ * access. mxc's `keychainAccess` switch would also allow them, but it grants
+ * read+write on the user keychain, so it stays off. Granted only when the
+ * network is open, since verifying a peer certificate is part of reaching it.
+ */
+export const TLS_TRUST_MACH_LOOKUPS: readonly string[] = [
+	"com.apple.trustd.agent",
+	"com.apple.trustd",
+];
+
+/**
+ * The `SeatbeltConfig.extraMachLookups` list for a sandboxed spawn: identity
+ * lookups always, plus name resolution and TLS trust evaluation when the
+ * network is open.
+ */
+export function seatbeltMachLookups(network: SandboxNetwork): string[] {
+	return [
+		...IDENTITY_MACH_LOOKUPS,
+		...(network === "open" ? [...DNS_MACH_LOOKUPS, ...TLS_TRUST_MACH_LOOKUPS] : []),
+	];
+}
+
+/**
  * Unix sockets macOS name resolution connects to. libinfo's `getaddrinfo(3)`
  * talks to mDNSResponder over this socket; mxc's seatbelt profile grants
  * `network-outbound` to a path only through `readwritePaths`, so the socket is
