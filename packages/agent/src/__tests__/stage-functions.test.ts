@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { Database as BunDatabase } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { applySchema } from "@bound/core";
+import { graphSeededRetrieval } from "../graph-queries";
 import {
+	type StageEntry,
+	buildStaleChildrenMap,
 	loadGraphEntries,
 	loadPinnedEntries,
 	loadRecencyEntries,
@@ -55,21 +59,21 @@ describe("Stage Functions - L0 Pinned Entries", () => {
 			);
 
 			CREATE VIRTUAL TABLE semantic_memory_fts
-			USING fts5(key, value, tokenize='porter unicode61');
+			USING fts5(key, value, agent_id UNINDEXED, tokenize='porter unicode61');
 
 			CREATE TRIGGER memory_fts_insert
 			AFTER INSERT ON semantic_memory
 			WHEN NEW.deleted = 0 AND NEW.key NOT LIKE '_internal.%'
 			BEGIN
-				INSERT INTO semantic_memory_fts(key, value) VALUES (NEW.key, NEW.value);
+				INSERT INTO semantic_memory_fts(key, value, agent_id) VALUES (NEW.key, NEW.value, NEW.agent_id);
 			END;
 
 			CREATE TRIGGER memory_fts_update
 			AFTER UPDATE ON semantic_memory
 			BEGIN
-				DELETE FROM semantic_memory_fts WHERE key = OLD.key;
-				INSERT INTO semantic_memory_fts(key, value)
-					SELECT NEW.key, NEW.value
+				DELETE FROM semantic_memory_fts WHERE key = OLD.key AND agent_id IS OLD.agent_id;
+				INSERT INTO semantic_memory_fts(key, value, agent_id)
+					SELECT NEW.key, NEW.value, NEW.agent_id
 					WHERE NEW.deleted = 0 AND NEW.key NOT LIKE '_internal.%';
 			END;
 		`);
@@ -771,21 +775,21 @@ describe("Stage Functions - L2 Graph Entries", () => {
 			);
 
 			CREATE VIRTUAL TABLE semantic_memory_fts
-			USING fts5(key, value, tokenize='porter unicode61');
+			USING fts5(key, value, agent_id UNINDEXED, tokenize='porter unicode61');
 
 			CREATE TRIGGER memory_fts_insert
 			AFTER INSERT ON semantic_memory
 			WHEN NEW.deleted = 0 AND NEW.key NOT LIKE '_internal.%'
 			BEGIN
-				INSERT INTO semantic_memory_fts(key, value) VALUES (NEW.key, NEW.value);
+				INSERT INTO semantic_memory_fts(key, value, agent_id) VALUES (NEW.key, NEW.value, NEW.agent_id);
 			END;
 
 			CREATE TRIGGER memory_fts_update
 			AFTER UPDATE ON semantic_memory
 			BEGIN
-				DELETE FROM semantic_memory_fts WHERE key = OLD.key;
-				INSERT INTO semantic_memory_fts(key, value)
-					SELECT NEW.key, NEW.value
+				DELETE FROM semantic_memory_fts WHERE key = OLD.key AND agent_id IS OLD.agent_id;
+				INSERT INTO semantic_memory_fts(key, value, agent_id)
+					SELECT NEW.key, NEW.value, NEW.agent_id
 					WHERE NEW.deleted = 0 AND NEW.key NOT LIKE '_internal.%';
 			END;
 		`);
@@ -1311,5 +1315,210 @@ describe("Deterministic ordering for cross-thread cache reuse", () => {
 		expect(keys1).toEqual(keys2);
 		// Verify actually sorted
 		expect(keys1).toEqual([...keys1].sort());
+	});
+});
+
+describe("loadSummaryEntries — batched children over the real schema", () => {
+	let db: Database;
+
+	function mem(
+		key: string,
+		modifiedAt: string,
+		opts: { tier?: string; source?: string | null; agentId?: string | null; value?: string } = {},
+	): void {
+		db.prepare(
+			`INSERT INTO semantic_memory (id, key, value, source, created_at, modified_at, last_accessed_at, deleted, tier, agent_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		).run(
+			`${opts.agentId ?? "main"}:${key}`,
+			key,
+			opts.value ?? `value of ${key}`,
+			opts.source ?? null,
+			modifiedAt,
+			modifiedAt,
+			modifiedAt,
+			opts.tier ?? "default",
+			opts.agentId ?? null,
+		);
+	}
+
+	function edge(source: string, target: string, agentId: string | null = null): void {
+		db.prepare(
+			`INSERT INTO memory_edges (id, source_key, target_key, relation, weight, created_at, modified_at, deleted, agent_id)
+			 VALUES (?, ?, ?, 'summarizes', 1.0, ?, ?, 0, ?)`,
+		).run(
+			`${agentId ?? "main"}:${source}->${target}`,
+			source,
+			target,
+			"2026-01-01T00:00:00.000Z",
+			"2026-01-01T00:00:00.000Z",
+			agentId,
+		);
+	}
+
+	/** Map → sorted plain object so comparisons ignore Map insertion order. */
+	function normalize(map: Map<string, StageEntry[]>): Record<string, StageEntry[]> {
+		return Object.fromEntries([...map.entries()].sort(([a], [b]) => a.localeCompare(b)));
+	}
+
+	/** Count prepared statements that read `memory_edges`. */
+	function countEdgeReads(fn: () => void): number {
+		let count = 0;
+		const origPrepare = db.prepare.bind(db);
+		const origQuery = db.query.bind(db);
+		const wrap =
+			<F extends (sql: string) => unknown>(orig: F) =>
+			(sql: string) => {
+				if (sql.includes("memory_edges")) count++;
+				return orig(sql);
+			};
+		(db as unknown as { prepare: unknown }).prepare = wrap(origPrepare);
+		(db as unknown as { query: unknown }).query = wrap(origQuery);
+		try {
+			fn();
+		} finally {
+			(db as unknown as { prepare: unknown }).prepare = origPrepare;
+			(db as unknown as { query: unknown }).query = origQuery;
+		}
+		return count;
+	}
+
+	beforeEach(() => {
+		db = new BunDatabase(":memory:");
+		applySchema(db);
+		db.prepare(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, title, created_at, last_message_at, modified_at, deleted) VALUES ('th-1', 'u', 'web', 'local', 0, 'Source Thread', ?, ?, ?, 0)",
+		).run("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	it("matches buildStaleChildrenMap and carries source labels for nested summary-under-summary", () => {
+		const t0 = "2026-01-01T00:00:00.000Z";
+		const t1 = "2026-02-01T00:00:00.000Z";
+		const t2 = "2026-03-01T00:00:00.000Z";
+		// outer (t0) summarizes inner (t1, itself a summary) and a fresh detail; inner
+		// summarizes a stale detail (t2) sourced from a thread.
+		mem("_summary:outer", t0, { tier: "summary" });
+		mem("_summary:inner", t1, { tier: "summary", source: "th-1" });
+		mem("detail:fresh", "2025-12-01T00:00:00.000Z", { tier: "detail" });
+		mem("detail:stale", t2, { tier: "detail", source: "th-1" });
+		edge("_summary:outer", "_summary:inner");
+		edge("_summary:outer", "detail:fresh");
+		edge("_summary:inner", "detail:stale");
+
+		const result = loadSummaryEntries(db, new Set());
+
+		const nested = result.entries.find(
+			(e) => e.key === "_summary:inner" && e.tag === "[stale-detail]",
+		);
+		expect(nested).toMatchObject({
+			source: "th-1",
+			threadId: "th-1",
+			threadTitle: "Source Thread",
+			taskName: null,
+		});
+		const stale = result.entries.find((e) => e.key === "detail:stale");
+		expect(stale).toMatchObject({ source: "th-1", threadId: "th-1", threadTitle: "Source Thread" });
+
+		expect(result.staleChildrenBySummary).toBeDefined();
+		const fromMap = normalize(result.staleChildrenBySummary as Map<string, StageEntry[]>);
+		expect(fromMap).toEqual(normalize(buildStaleChildrenMap(db, result.entries)));
+		// staleChildrenBySummary keeps source: null, matching buildStaleChildrenMap.
+		for (const bucket of Object.values(fromMap)) {
+			for (const child of bucket) expect(child.source).toBeNull();
+		}
+		expect(Object.keys(fromMap).sort()).toEqual(["_summary:inner", "_summary:outer"]);
+		expect(result.exclusionSet.has("detail:fresh")).toBe(true);
+	});
+
+	it("reads children in one batched pass with >500 summaries, all with stale children", () => {
+		const t0 = "2026-01-01T00:00:00.000Z";
+		const t1 = "2026-02-01T00:00:00.000Z";
+		for (let i = 0; i < 1100; i++) {
+			const key = `_summary:s${String(i).padStart(4, "0")}`;
+			mem(key, t0, { tier: "summary" });
+			mem(`detail:d${i}`, t1, { tier: "detail", source: "th-1" });
+			edge(key, `detail:d${i}`);
+		}
+
+		let result: ReturnType<typeof loadSummaryEntries> | undefined;
+		const edgeReads = countEdgeReads(() => {
+			result = loadSummaryEntries(db, new Set());
+		});
+		// 1100 keys → 3 chunks of ≤500 inside @bound/core; no per-summary follow-ups.
+		expect(edgeReads).toBe(3);
+		const loaded = result as ReturnType<typeof loadSummaryEntries>;
+		expect(loaded.entries.filter((e) => e.tag === "[stale-detail]")).toHaveLength(1100);
+		expect(
+			loaded.entries
+				.filter((e) => e.tag === "[stale-detail]")
+				.every((e) => e.threadTitle === "Source Thread"),
+		).toBe(true);
+		expect(normalize(loaded.staleChildrenBySummary as Map<string, StageEntry[]>)).toEqual(
+			normalize(buildStaleChildrenMap(db, loaded.entries)),
+		);
+	});
+
+	it("keeps a reused key in another namespace out of the summary's children", () => {
+		const t0 = "2026-01-01T00:00:00.000Z";
+		const t1 = "2026-02-01T00:00:00.000Z";
+		mem("_summary:topic", t0, { tier: "summary" });
+		mem("detail:shared", "2025-12-01T00:00:00.000Z", { tier: "detail" });
+		// Same key under aux-1 is newer, but the main edge must not resolve to it.
+		mem("detail:shared", t1, { tier: "detail", agentId: "aux-1", value: "aux copy" });
+		edge("_summary:topic", "detail:shared");
+
+		const result = loadSummaryEntries(db, new Set());
+		expect(result.entries.map((e) => e.key)).toEqual(["_summary:topic"]);
+		expect(result.staleChildrenBySummary?.size).toBe(0);
+	});
+});
+
+describe("graphSeededRetrieval — FTS5 namespace join", () => {
+	let db: Database;
+
+	function mem(key: string, value: string, agentId: string | null): void {
+		const now = "2026-01-01T00:00:00.000Z";
+		db.prepare(
+			`INSERT INTO semantic_memory (id, key, value, source, created_at, modified_at, last_accessed_at, deleted, tier, agent_id)
+			 VALUES (?, ?, ?, NULL, ?, ?, ?, 0, 'default', ?)`,
+		).run(`${agentId ?? "main"}:${key}`, key, value, now, now, now, agentId);
+	}
+
+	beforeEach(() => {
+		db = new BunDatabase(":memory:");
+		applySchema(db);
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	it("an aux entry sharing a main key causes neither duplicate rows nor a false seed", () => {
+		mem("shared-key", "zebra migration notes", null);
+		mem("shared-key", "zebra migration notes from aux", "aux-1");
+		mem("aux-only-match", "quokka habitat", "aux-1");
+		mem("main-unrelated", "unrelated main content", null);
+		// Main value does not mention quokka; the aux copy under the same key does.
+		mem("dual", "plain main text", null);
+		mem("dual", "quokka sightings", "aux-1");
+
+		const mainZebra = graphSeededRetrieval(db, ["zebra"], 10, 2, undefined, null);
+		expect(mainZebra.map((r) => r.key)).toEqual(["shared-key"]);
+		expect(mainZebra[0]?.value).toBe("zebra migration notes");
+
+		const auxZebra = graphSeededRetrieval(db, ["zebra"], 10, 2, undefined, "aux-1");
+		expect(auxZebra.map((r) => r.key)).toEqual(["shared-key"]);
+		expect(auxZebra[0]?.value).toBe("zebra migration notes from aux");
+
+		// The aux FTS row for `dual` must not seed the main-namespace `dual` row.
+		const mainQuokka = graphSeededRetrieval(db, ["quokka"], 10, 2, undefined, null);
+		expect(mainQuokka.map((r) => r.key)).toEqual([]);
+
+		const auxQuokka = graphSeededRetrieval(db, ["quokka"], 10, 2, undefined, "aux-1");
+		expect(auxQuokka.map((r) => r.key).sort()).toEqual(["aux-only-match", "dual"]);
 	});
 });

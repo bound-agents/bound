@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -121,6 +122,7 @@ describe("Database Schema", () => {
 		);
 
 		expect(indexNames).toContain("idx_memory_key");
+		expect(indexNames).toContain("idx_memory_live_key");
 		expect(indexNames).toContain("idx_files_path");
 		expect(indexNames).toContain("idx_skills_name");
 		expect(indexNames).toContain("idx_edges_triple");
@@ -1448,6 +1450,42 @@ describe("platform-connectors Phase 1 migrations", () => {
 
 		expect(columnNames).toContain("system_prompt_addition");
 
+		db.close();
+	});
+});
+
+describe("memory_fts_update trigger scope", () => {
+	it("leaves the FTS row alone on a last_accessed_at bump and rewrites it on a value change", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		const now = "2026-01-01T00:00:00.000Z";
+		db.prepare(
+			"INSERT INTO semantic_memory (id, key, value, source, created_at, modified_at, last_accessed_at, deleted, tier) VALUES ('m1', 'k1', 'alpha', NULL, ?, ?, ?, 0, 'detail')",
+		).run(now, now, now);
+		// A second row makes any delete+reinsert of k1 land on a new rowid.
+		db.prepare(
+			"INSERT INTO semantic_memory (id, key, value, source, created_at, modified_at, last_accessed_at, deleted, tier) VALUES ('m2', 'k2', 'gamma', NULL, ?, ?, ?, 0, 'detail')",
+		).run(now, now, now);
+		const ftsRowid = () =>
+			(
+				db.query("SELECT rowid FROM semantic_memory_fts WHERE key = 'k1'").get() as {
+					rowid: number;
+				}
+			).rowid;
+		const before = ftsRowid();
+		db.prepare("UPDATE semantic_memory SET last_accessed_at = ? WHERE id = 'm1'").run(
+			"2026-02-01T00:00:00.000Z",
+		);
+		expect(ftsRowid()).toBe(before);
+		db.prepare("UPDATE semantic_memory SET value = 'beta' WHERE id = 'm1'").run();
+		expect(ftsRowid()).not.toBe(before);
+		expect(
+			db.query("SELECT key FROM semantic_memory_fts WHERE semantic_memory_fts MATCH 'beta'").all(),
+		).toEqual([{ key: "k1" }]);
+		db.prepare("UPDATE semantic_memory SET deleted = 1 WHERE id = 'm1'").run();
+		expect(db.query("SELECT count(*) AS n FROM semantic_memory_fts").get()).toEqual({ n: 1 });
+		db.prepare("UPDATE semantic_memory SET deleted = 0 WHERE id = 'm1'").run();
+		expect(db.query("SELECT count(*) AS n FROM semantic_memory_fts").get()).toEqual({ n: 2 });
 		db.close();
 	});
 });

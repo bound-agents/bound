@@ -1,6 +1,15 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import {
+	type Context,
+	type ContextManager,
+	ROOT_CONTEXT,
+	type Tracer,
+	context,
+	trace,
+} from "@opentelemetry/api";
 import {
 	type CoreTelemetry,
+	createOtelCoreTelemetry,
 	recordChangeLogPostcommitEvent,
 	recordChangeLogTransaction,
 	setCoreTelemetry,
@@ -175,5 +184,106 @@ describe("core telemetry", () => {
 			// withCoreSpan still returns the callback value via the noop span
 			expect(withCoreSpan("changelog.transaction", () => "ok")).toBe("ok");
 		});
+	});
+});
+
+describe("default OTel telemetry — durable_work.operation root suppression", () => {
+	interface StartedSpan {
+		name: string;
+		parentSpanId: string | undefined;
+		ended: boolean;
+	}
+	let started: StartedSpan[];
+
+	// A synchronous stack context manager: enough for context.with() to make a
+	// parent span active, without pulling an OTel SDK into @bound/core.
+	function stackContextManager(): ContextManager {
+		const stack: Context[] = [ROOT_CONTEXT];
+		return {
+			active: () => stack[stack.length - 1],
+			with(ctx, fn, thisArg, ...args) {
+				stack.push(ctx);
+				try {
+					return fn.call(thisArg, ...args);
+				} finally {
+					stack.pop();
+				}
+			},
+			bind: (_ctx, target) => target,
+			enable() {
+				return this;
+			},
+			disable() {
+				return this;
+			},
+		};
+	}
+
+	const recordingTracer: Pick<Tracer, "startSpan"> = {
+		startSpan(name, _options, ctx = context.active()) {
+			const record: StartedSpan = {
+				name,
+				parentSpanId: trace.getSpan(ctx)?.spanContext().spanId,
+				ended: false,
+			};
+			started.push(record);
+			const span = trace.wrapSpanContext({
+				traceId: "0af7651916cd43dd8448eb211c80319c",
+				spanId: `${started.length}`.padStart(16, "0"),
+				traceFlags: 1,
+			});
+			span.end = () => {
+				record.ended = true;
+			};
+			return span;
+		},
+	};
+
+	const parent = trace.wrapSpanContext({
+		traceId: "4bf92f3577b34da6a3ce929d0e0e4736",
+		spanId: "00f067aa0ba902b7",
+		traceFlags: 1,
+	});
+
+	// Another suite in the same process may already own the global context
+	// manager (e.g. an AsyncLocalStorage one); any working manager will do.
+	let ownsContextManager = false;
+	beforeAll(() => {
+		ownsContextManager = context.setGlobalContextManager(stackContextManager());
+	});
+	afterAll(() => {
+		if (ownsContextManager) context.disable();
+	});
+
+	beforeEach(() => {
+		started = [];
+		setCoreTelemetry(createOtelCoreTelemetry(recordingTracer));
+	});
+
+	afterEach(() => {
+		setCoreTelemetry();
+	});
+
+	it("emits no span for durable_work.operation when no parent span is active", () => {
+		const result = withCoreSpan("durable_work.operation", { operation: "claim" }, () => "polled");
+		expect(result).toBe("polled");
+		expect(started).toEqual([]);
+	});
+
+	it("emits a child span for durable_work.operation under an active parent span", () => {
+		const result = context.with(trace.setSpan(context.active(), parent), () =>
+			withCoreSpan("durable_work.operation", { operation: "claim" }, () => "claimed"),
+		);
+		expect(result).toBe("claimed");
+		expect(started).toEqual([
+			{ name: "durable_work.operation", parentSpanId: "00f067aa0ba902b7", ended: true },
+		]);
+	});
+
+	it("still emits changelog.transaction as a root span with no active parent", () => {
+		withCoreSpan("changelog.transaction", () => undefined);
+		expect(started).toEqual([
+			{ name: "changelog.transaction", parentSpanId: undefined, ended: true },
+		]);
 	});
 });

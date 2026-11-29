@@ -91,6 +91,12 @@ All layers use `@opentelemetry/api` directly; no auto-instrumentation.
 | `bound.relay` | `relay.execute-process` root span for delegated inference on hub |
 | `bound.yard` | `yard.run` per Yard execution (root + nested, linked by `yard.trace_id`), `yard.effect` per dispatched tool/inference effect |
 
+`bound.core` emits `durable_work.operation` spans only when an active parent span exists, so idle background spool polls never flood trace stores with standalone single-span root traces.
+
+### Context assembly phase spans
+
+`assembleContext` emits three sequential direct children of `agent-loop.assemble-context`, each bracketing only its own stages: `context.history.prepare` (Stages 1–5b), `context.contextualize` (Stage 6, Stage 5.5, system-prompt join), and `context.budget` (Stages 7–8). Each phase span starts when the previous one ends, so the three never overlap, and a failure in an early phase leaves the later phase spans unstarted. Individual stages and helpers are timed events on the owning phase span (`context.elapsed_ms`, `context.outcome`). The warm path runs `buildVolatileContext` inside the warm `agent-loop.assemble-context` span's context, so its `context.helper.*` work parents there.
+
 ## Cross-handler-invocation spans
 
 The unit "one user message → final assistant response, including all tool round-trips" can span multiple `web.handle-message` invocations whenever a tool needs out-of-process resolution (today: WS-delivered client tools; tomorrow: web-UI client tools, MCP-bridged tools that block). To make this unit visible as one Jaeger trace, an in-memory `HandleMessageTracker` (`packages/agent/src/handle-message-tracker.ts`) owns two long-lived span families that survive across handler boundaries.
@@ -108,6 +114,10 @@ One per pending out-of-process tool call, keyed by `(call_id)`. Opened by the ag
 ### Storage and lifecycle
 
 `Map<thread_id, OpenTurnState>` and `Map<call_id, OpenDispatchState>`, in-memory only. Process restart wipes them; orphaned `web.handle-message` spans without a parent are survivable in Jaeger and signal the restart visually. Watchdog: 60s sweep interval, 15-min idle timeout — stuck spans close with `status = ERROR(watchdog_timeout)`. On graceful shutdown, `setupGracefulShutdown` calls `endAllOpenSpans("shutdown")` before `shutdownTelemetry()` so BatchSpanProcessor exports them on final flush.
+
+`openTurn` parents the new span under its `parentContext` argument when one is supplied, and under `ROOT_CONTEXT` otherwise. It never falls back to `context.active()`: `handleThread` runs from event-bus listeners and async callbacks that can inherit another thread's ambient span, and adopting that span would fuse unrelated threads into one trace. The server extracts the inbound `message:send` carrier onto `ROOT_CONTEXT` for the same reason, so an empty or malformed carrier yields a fresh root rather than the ambient context. `openDispatch` without an open turn parents under the caller's active context, which is the same thread's `agent-loop.tool-execute`.
+
+The root of a boundless-originated trace is `client.send-message`, emitted by the boundless process itself. It reaches the trace store only when boundless runs with `OTEL_ENABLED=1` and exports to the same OTLP endpoint as the server; otherwise the server-side spans carry a remote parent the store never receives, and the viewer reports the trace without a root span even after `agent.handle-message` ends.
 
 When `agent.handle-message` is open, `web.handle-message` is parented under it (turnCtx becomes the parent context, not the inbound `client.send-message` carrier directly — the carrier is consumed by `openTurn`'s `parentContext` arg on the FIRST handler invocation only, so `agent.handle-message` itself parents under `client.send-message` when present). Subsequent handler invocations on the resumed cycle find the existing turn context via `getTurnContext` and skip the open call.
 

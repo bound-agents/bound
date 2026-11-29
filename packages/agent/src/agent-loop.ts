@@ -7,7 +7,7 @@ import {
 import type { ContentBlock } from "@bound/llm";
 import type { ContextDebugInfo, ContextSection, SyncConfig } from "@bound/shared";
 import { countContentTokens, formatError } from "@bound/shared";
-import { context, trace } from "@opentelemetry/api";
+import { SpanStatusCode, context, trace } from "@opentelemetry/api";
 
 import {
 	acquireSummaryBackendWithFallback,
@@ -342,171 +342,195 @@ export class MainAgentLoop extends BoundAgentLoop {
 					"context.truncation_target_tokens": truncationTargetTokens,
 				},
 			});
-			const cached = cachedForWarm;
-			const deltaRows = listLiveMessageDeltaByThreadSince(
-				this.ctx.db,
-				this.config.threadId,
-				cached.lastMessageCreatedAt,
-			);
-			const deltaRequiresCold = deltaRequiresColdReassembly(deltaRows);
-			const deltaMessages = convertDeltaMessages(deltaRows);
-			const storedMessages: import("@bound/llm").LLMMessage[] = [];
-			for (let i = 0; i < cached.messages.length; i++) {
-				const message = cached.messages[i];
-				if (message.role === "cache" && i !== cached.fixedCacheIdx) continue;
-				storedMessages.push(message);
-			}
-			if (storedMessages[storedMessages.length - 1]?.role === "developer") {
-				storedMessages.pop();
-			}
-			storedMessages.push(...deltaMessages);
-
-			if (deltaRequiresCold) {
-				cachePathReason = "purge-message";
-				assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
-				this.clearCachedTurnState();
+			// Every exit from the warm block ends this span exactly once: bail-outs
+			// end it cleanly before the cold span starts; any throw records the
+			// exception, marks ERROR, and ends it before propagating.
+			let warmSpanEnded = false;
+			const endWarmSpan = () => {
+				if (warmSpanEnded) return;
+				warmSpanEnded = true;
 				assembleContextSpan.end();
-			} else if (hasOrphanedToolCall(storedMessages)) {
-				cachePathReason = "orphaned-tool-call";
-				assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
-				this.clearCachedTurnState();
-				assembleContextSpan.end();
-			} else {
-				const rollingPlacement = maybePlaceCacheMarker(
-					storedMessages,
-					"rolling",
-					cacheMarkerCaps ?? undefined,
+			};
+			try {
+				const cached = cachedForWarm;
+				const deltaRows = listLiveMessageDeltaByThreadSince(
+					this.ctx.db,
+					this.config.threadId,
+					cached.lastMessageCreatedAt,
 				);
-				const volatileContext = buildVolatileContext({
-					db: this.ctx.db,
-					threadId: this.config.threadId,
-					taskId: this.config.taskId,
-					userId: this.config.userId,
-					siteId: this.ctx.siteId,
-					hostName: this.ctx.hostName,
-					currentModel: resolvedModelForDebug,
-					relayInfo,
-					systemPromptAddition: this.config.systemPromptAddition,
-					platformInstructions: this.config.platformInstructions,
-					assistantMessageText: extractAssistantSeedText(storedMessages),
-				});
-				storedMessages.push({ role: "developer", content: volatileContext.varyingContent });
-
-				const storedTokens = storedMessages.reduce(
-					(sum, msg) => sum + countContentTokens(msg.content),
-					0,
-				);
-				const systemTokens = cached.systemPrompt ? countContentTokens(cached.systemPrompt) : 0;
-				let estimatedTotal = storedTokens + systemTokens + toolTokenEstimate;
-				const warmEffectiveBudget = truncationTargetTokens;
-				let warmCompactionTokensSaved = 0;
-				if (estimatedTotal > warmEffectiveBudget) {
-					const compactionResult = compactStoredMessagesInPlace(storedMessages, {
-						recentWindow: computeRecentWindow(contextWindow),
-						contextWindow,
-						truncationTargetTokens,
-						precomputedEstimate: storedTokens,
-					});
-					if (compactionResult.compacted) {
-						estimatedTotal -= compactionResult.tokensSaved;
-						warmCompactionTokensSaved = compactionResult.tokensSaved;
-					}
+				const deltaRequiresCold = deltaRequiresColdReassembly(deltaRows);
+				const deltaMessages = convertDeltaMessages(deltaRows);
+				const storedMessages: import("@bound/llm").LLMMessage[] = [];
+				for (let i = 0; i < cached.messages.length; i++) {
+					const message = cached.messages[i];
+					if (message.role === "cache" && i !== cached.fixedCacheIdx) continue;
+					storedMessages.push(message);
 				}
+				if (storedMessages[storedMessages.length - 1]?.role === "developer") {
+					storedMessages.pop();
+				}
+				storedMessages.push(...deltaMessages);
 
-				if (estimatedTotal <= warmEffectiveBudget) {
-					const newLastRow = findLatestLiveMessageCreatedAtByThread(
-						this.ctx.db,
-						this.config.threadId,
+				if (deltaRequiresCold) {
+					cachePathReason = "purge-message";
+					assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
+					this.clearCachedTurnState();
+					endWarmSpan();
+				} else if (hasOrphanedToolCall(storedMessages)) {
+					cachePathReason = "orphaned-tool-call";
+					assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
+					this.clearCachedTurnState();
+					endWarmSpan();
+				} else {
+					const rollingPlacement = maybePlaceCacheMarker(
+						storedMessages,
+						"rolling",
+						cacheMarkerCaps ?? undefined,
 					);
-					const fixedIdx = cached.fixedCacheIdx;
-					const rollingIdx = storedMessages.length - 2;
-					const newCachePositions: number[] = [];
-					if (fixedIdx >= 0 && fixedIdx < storedMessages.length) {
-						newCachePositions.push(fixedIdx);
-					}
-					if (rollingIdx !== fixedIdx && rollingIdx >= 0) {
-						newCachePositions.push(rollingIdx);
-					}
-					this.setCachedTurnState({
-						...cached,
-						messages: [...storedMessages],
-						cacheMessagePositions: newCachePositions,
-						lastMessageCreatedAt: newLastRow?.created_at ?? new Date().toISOString(),
-					});
-					const warmSections = cached.debugSections
-						? rebuildWarmSections({
-								cachedSections: cached.debugSections,
-								storedMessages,
-								volatileCtx: volatileContext,
-							})
-						: [];
-					const contextDebug: ContextDebugInfo = {
-						contextWindow,
-						totalEstimated: estimatedTotal,
-						model: resolvedModelForDebug ?? "unknown",
-						sections: warmSections,
-						budgetPressure: false,
-						truncated: 0,
-						cachePath: "warm",
-						cachePathReason: "warm-eligible",
-						truncationTargetTokens,
-						measuredInflation,
-						warmCompactionTokensSaved,
-						relevantMemory: volatileContext.relevantMemory,
-						cacheMarkers: buildCacheMarkers({
-							sections: warmSections,
-							messagePlacement: rollingPlacement,
-							ttl: cacheTtl,
-						}),
-					};
-					this.lastContextDebug = contextDebug;
-					this.ctx.logger.info("[agent-loop] Cache path selected", {
-						path: "warm",
-						reason: "warm-eligible",
-						storedMessageCount: cached.messages.length,
-						deltaMessageCount: deltaMessages.length,
-						cacheMessagePositions: newCachePositions,
-					});
-					this.ctx.logger.info("[agent-loop] Context assembled", {
-						messageCount: storedMessages.length,
-						contextWindow,
-						toolTokenEstimate,
-						totalEstimatedTokens: contextDebug.totalEstimated,
-						headroom: contextWindow - contextDebug.totalEstimated - toolTokenEstimate,
-						budgetPressure: contextDebug.budgetPressure ?? false,
-						truncatedMessages: contextDebug.truncated ?? 0,
-						sections: contextDebug.sections.map((s) => `${s.name}:${s.tokens}`).join(", "),
-					});
-					assembleContextSpan.end();
-					return {
-						assembled: {
-							messages: storedMessages,
-							systemPrompt: cached.systemPrompt,
-							debug: contextDebug,
-							// Reuse the cold-path assembly instant so a delegated warm turn
-							// ships the same nowMs the stored history was annotated under,
-							// keeping the consumer's range re-annotation byte-identical (R-UD4).
-							assemblyNowMs: cached.assemblyNowMs ?? Date.now(),
-						},
-						messages: storedMessages,
-						toolDefinitions: mergedTools ?? [],
-						mergedTools,
-						relayInfo,
-						resolvedModelForDebug,
-						resolvedCaps,
-						cacheMarkerCaps,
-						contextWindow,
-						toolTokenEstimate,
-						truncationTargetTokens,
-						measuredInflation,
-						cacheTtl,
-					};
-				}
+					// Parent the volatile rebuild's helper spans and core reads under the
+					// warm assemble-context span, as the cold path does for assembleContext.
+					const volatileContext = context.with(
+						trace.setSpan(context.active(), assembleContextSpan),
+						() =>
+							buildVolatileContext({
+								db: this.ctx.db,
+								threadId: this.config.threadId,
+								taskId: this.config.taskId,
+								userId: this.config.userId,
+								siteId: this.ctx.siteId,
+								hostName: this.ctx.hostName,
+								currentModel: resolvedModelForDebug,
+								relayInfo,
+								systemPromptAddition: this.config.systemPromptAddition,
+								platformInstructions: this.config.platformInstructions,
+								assistantMessageText: extractAssistantSeedText(storedMessages),
+							}),
+					);
+					storedMessages.push({ role: "developer", content: volatileContext.varyingContent });
 
-				cachePathReason = "budget-exceeded";
-				assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
-				this.clearCachedTurnState();
-				assembleContextSpan.end();
+					const storedTokens = storedMessages.reduce(
+						(sum, msg) => sum + countContentTokens(msg.content),
+						0,
+					);
+					const systemTokens = cached.systemPrompt ? countContentTokens(cached.systemPrompt) : 0;
+					let estimatedTotal = storedTokens + systemTokens + toolTokenEstimate;
+					const warmEffectiveBudget = truncationTargetTokens;
+					let warmCompactionTokensSaved = 0;
+					if (estimatedTotal > warmEffectiveBudget) {
+						const compactionResult = compactStoredMessagesInPlace(storedMessages, {
+							recentWindow: computeRecentWindow(contextWindow),
+							contextWindow,
+							truncationTargetTokens,
+							precomputedEstimate: storedTokens,
+						});
+						if (compactionResult.compacted) {
+							estimatedTotal -= compactionResult.tokensSaved;
+							warmCompactionTokensSaved = compactionResult.tokensSaved;
+						}
+					}
+
+					if (estimatedTotal <= warmEffectiveBudget) {
+						const newLastRow = findLatestLiveMessageCreatedAtByThread(
+							this.ctx.db,
+							this.config.threadId,
+						);
+						const fixedIdx = cached.fixedCacheIdx;
+						const rollingIdx = storedMessages.length - 2;
+						const newCachePositions: number[] = [];
+						if (fixedIdx >= 0 && fixedIdx < storedMessages.length) {
+							newCachePositions.push(fixedIdx);
+						}
+						if (rollingIdx !== fixedIdx && rollingIdx >= 0) {
+							newCachePositions.push(rollingIdx);
+						}
+						this.setCachedTurnState({
+							...cached,
+							messages: [...storedMessages],
+							cacheMessagePositions: newCachePositions,
+							lastMessageCreatedAt: newLastRow?.created_at ?? new Date().toISOString(),
+						});
+						const warmSections = cached.debugSections
+							? rebuildWarmSections({
+									cachedSections: cached.debugSections,
+									storedMessages,
+									volatileCtx: volatileContext,
+								})
+							: [];
+						const contextDebug: ContextDebugInfo = {
+							contextWindow,
+							totalEstimated: estimatedTotal,
+							model: resolvedModelForDebug ?? "unknown",
+							sections: warmSections,
+							budgetPressure: false,
+							truncated: 0,
+							cachePath: "warm",
+							cachePathReason: "warm-eligible",
+							truncationTargetTokens,
+							measuredInflation,
+							warmCompactionTokensSaved,
+							relevantMemory: volatileContext.relevantMemory,
+							cacheMarkers: buildCacheMarkers({
+								sections: warmSections,
+								messagePlacement: rollingPlacement,
+								ttl: cacheTtl,
+							}),
+						};
+						this.lastContextDebug = contextDebug;
+						this.ctx.logger.info("[agent-loop] Cache path selected", {
+							path: "warm",
+							reason: "warm-eligible",
+							storedMessageCount: cached.messages.length,
+							deltaMessageCount: deltaMessages.length,
+							cacheMessagePositions: newCachePositions,
+						});
+						this.ctx.logger.info("[agent-loop] Context assembled", {
+							messageCount: storedMessages.length,
+							contextWindow,
+							toolTokenEstimate,
+							totalEstimatedTokens: contextDebug.totalEstimated,
+							headroom: contextWindow - contextDebug.totalEstimated - toolTokenEstimate,
+							budgetPressure: contextDebug.budgetPressure ?? false,
+							truncatedMessages: contextDebug.truncated ?? 0,
+							sections: contextDebug.sections.map((s) => `${s.name}:${s.tokens}`).join(", "),
+						});
+						endWarmSpan();
+						return {
+							assembled: {
+								messages: storedMessages,
+								systemPrompt: cached.systemPrompt,
+								debug: contextDebug,
+								// Reuse the cold-path assembly instant so a delegated warm turn
+								// ships the same nowMs the stored history was annotated under,
+								// keeping the consumer's range re-annotation byte-identical (R-UD4).
+								assemblyNowMs: cached.assemblyNowMs ?? Date.now(),
+							},
+							messages: storedMessages,
+							toolDefinitions: mergedTools ?? [],
+							mergedTools,
+							relayInfo,
+							resolvedModelForDebug,
+							resolvedCaps,
+							cacheMarkerCaps,
+							contextWindow,
+							toolTokenEstimate,
+							truncationTargetTokens,
+							measuredInflation,
+							cacheTtl,
+						};
+					}
+
+					cachePathReason = "budget-exceeded";
+					assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
+					this.clearCachedTurnState();
+					endWarmSpan();
+				}
+			} catch (error) {
+				if (!warmSpanEnded) {
+					assembleContextSpan.recordException(error as Error);
+					assembleContextSpan.setStatus({ code: SpanStatusCode.ERROR });
+					endWarmSpan();
+				}
+				throw error;
 			}
 		} else if (this.config.noHistory) {
 			cachePathReason = "no-history";

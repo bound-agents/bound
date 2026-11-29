@@ -9,6 +9,8 @@ import {
 	buildCrossThreadDigest,
 	buildVolatileEnrichment,
 	computeBaseline,
+	loadPinnedEntries,
+	loadSummaryEntries,
 } from "../summary-extraction.js";
 import { deltaLines } from "./test-helpers/enrichment";
 
@@ -1456,4 +1458,84 @@ describe("buildCrossThreadDigest — includes thread summaries", () => {
 		expect(entries).toHaveLength(1);
 		expect(entries[0].title).toBe("Thread B");
 	});
+});
+
+describe("buildVolatileEnrichment — preloaded L0/L1", () => {
+	const siteId = randomBytes(8).toString("hex");
+
+	function store(key: string, tier: string, modifiedAt: string, value = `body of ${key}`): void {
+		insertRow(
+			db,
+			"semantic_memory",
+			{
+				id: randomBytes(8).toString("hex"),
+				key,
+				value,
+				source: null,
+				tier,
+				created_at: modifiedAt,
+				modified_at: modifiedAt,
+				deleted: 0,
+			},
+			siteId,
+		);
+	}
+
+	function seed(): void {
+		for (let i = 0; i < 5; i++) store(`pin-${i}`, "pinned", "2026-01-01T00:00:00.000Z");
+		store("_summary:topic", "summary", "2026-01-01T00:00:00.000Z");
+		store("detail:stale", "detail", "2026-03-01T00:00:00.000Z");
+		store("recent-default", "default", "2026-03-27T12:00:00.000Z", "zebra notes");
+		insertRow(
+			db,
+			"memory_edges",
+			{
+				id: randomBytes(8).toString("hex"),
+				source_key: "_summary:topic",
+				target_key: "detail:stale",
+				relation: "summarizes",
+				weight: 1,
+				created_at: "2026-01-01T00:00:00.000Z",
+				modified_at: "2026-01-01T00:00:00.000Z",
+				deleted: 0,
+			},
+			siteId,
+		);
+	}
+
+	for (const maxPinned of [undefined, 2]) {
+		it(`returns the same enrichment as a fresh load (maxPinned=${maxPinned ?? "unset"})`, () => {
+			seed();
+			const baseline = "2026-03-01T00:00:00.000Z";
+			const nowMs = Date.parse("2026-03-28T00:00:00.000Z");
+			const fresh = buildVolatileEnrichment(
+				db,
+				baseline,
+				nowMs,
+				25,
+				5,
+				"zebra",
+				undefined,
+				undefined,
+				maxPinned,
+			);
+			const pinned = loadPinnedEntries(db);
+			const summaries = loadSummaryEntries(db, pinned.exclusionSet);
+			const reused = buildVolatileEnrichment(
+				db,
+				baseline,
+				nowMs,
+				25,
+				5,
+				"zebra",
+				undefined,
+				undefined,
+				maxPinned,
+				{ pinned, summaries },
+			);
+			expect(reused).toEqual(fresh);
+			expect(reused.tiers.L0).toHaveLength(maxPinned ?? 5);
+			expect(reused.tiers.L1.map((e) => e.key)).toEqual(["_summary:topic", "detail:stale"]);
+		});
+	}
 });

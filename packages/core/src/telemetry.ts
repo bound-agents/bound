@@ -1,5 +1,5 @@
 import { counter } from "@bound/shared";
-import { SpanStatusCode, trace } from "@opentelemetry/api";
+import { SpanStatusCode, type Tracer, trace } from "@opentelemetry/api";
 
 interface CounterLike {
 	add(value: number, attributes?: Record<string, string | number>): void;
@@ -38,11 +38,29 @@ export interface CoreTelemetry {
 	startSpan(name: CoreSpanName, attributes?: Record<string, string | number | boolean>): SpanLike;
 }
 
-let telemetry: CoreTelemetry = {
-	changeLogTransactions,
-	changeLogPostcommitEvents,
-	startSpan: (name, attributes) => tracer.startSpan(name, { attributes }),
-};
+/**
+ * The default OTel-backed telemetry, over the global `bound.core` tracer unless
+ * one is supplied. Exported so tests can install it with a recording tracer.
+ */
+export function createOtelCoreTelemetry(
+	otelTracer: Pick<Tracer, "startSpan"> = tracer,
+): CoreTelemetry {
+	return {
+		changeLogTransactions,
+		changeLogPostcommitEvents,
+		startSpan: (name, attributes) => {
+			// Idle durable-work polling runs outside any request and would otherwise
+			// emit a fresh ~10µs root trace per poll. Only record it when it nests
+			// under real work (web.handle-message, scheduler.execute-task, ...).
+			if (name === "durable_work.operation" && trace.getActiveSpan() === undefined) {
+				return noopSpan;
+			}
+			return otelTracer.startSpan(name, { attributes });
+		},
+	};
+}
+
+let telemetry: CoreTelemetry = createOtelCoreTelemetry();
 
 export function setCoreTelemetry(value?: CoreTelemetry): void {
 	telemetry = value ?? {

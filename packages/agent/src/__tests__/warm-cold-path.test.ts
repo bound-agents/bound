@@ -15,6 +15,13 @@ import type { ChatParams, LLMBackend, StreamChunk, ToolDefinition } from "@bound
 import { ModelRouter } from "@bound/llm";
 import type { LLMMessage } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import {
+	BasicTracerProvider,
+	InMemorySpanExporter,
+	SimpleSpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
 import { MainAgentLoop } from "../agent-loop";
 import { computeToolFingerprint } from "../cached-turn-state";
 
@@ -1300,6 +1307,133 @@ describe("warm-cold-path", () => {
 			expect(typeof compactedToolResult?.content).toBe("string");
 			expect((compactedToolResult?.content as string).length).toBeLessThan(800_000);
 			expect(compactedToolResult?.content as string).toContain(oversizedToolUseId);
+		});
+
+		describe("warm assemble-context span", () => {
+			let exporter: InMemorySpanExporter;
+			let provider: BasicTracerProvider;
+
+			beforeAll(() => {
+				context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+				exporter = new InMemorySpanExporter();
+				provider = new BasicTracerProvider();
+				provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+				trace.setGlobalTracerProvider(provider);
+			});
+
+			afterAll(async () => {
+				await provider.shutdown();
+				trace.disable();
+				context.disable();
+			});
+
+			function seedThread(): void {
+				const now = new Date().toISOString();
+				globalDb.run(
+					"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, summary_through, summary_model_id, extracted_through, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+					[
+						globalThreadId,
+						globalUserId,
+						"web",
+						"local",
+						0,
+						"Span Thread",
+						null,
+						null,
+						null,
+						null,
+						now,
+						now,
+						now,
+						0,
+					],
+				);
+			}
+
+			function addUserMessage(content: string): void {
+				const now = new Date().toISOString();
+				globalDb.run(
+					"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+					[randomUUID(), globalThreadId, "user", content, null, null, now, now, "local", 0],
+				);
+			}
+
+			async function runColdThenWarm(warmCtx: AppContext, store: InMemoryTurnStateStore) {
+				const backend = new MockLLMBackend();
+				backend.setTextResponse("first");
+				const loopArgs = { threadId: globalThreadId, userId: globalUserId };
+				await new MainAgentLoop(
+					makeCtx(undefined, store),
+					createMockSandbox(),
+					createMockRouter(backend),
+					loopArgs,
+				).run();
+				addUserMessage("follow up");
+				backend.setTextResponse("second");
+				exporter.reset();
+				return new MainAgentLoop(warmCtx, createMockSandbox(), createMockRouter(backend), loopArgs);
+			}
+
+			const warmSpans = () =>
+				exporter
+					.getFinishedSpans()
+					.filter(
+						(s) =>
+							s.name === "agent-loop.assemble-context" &&
+							s.attributes["context.cache_path"] === "warm",
+					);
+
+			it("records the volatile rebuild's helper stages on the active warm span", async () => {
+				seedThread();
+				const store = new InMemoryTurnStateStore();
+				const pathLogs: CachePathLog[] = [];
+				const warmLoop = await runColdThenWarm(makeCtx(pathLogs, store), store);
+				await warmLoop.run();
+				expect(pathLogs[0]).toEqual({ path: "warm", reason: "warm-eligible" });
+
+				const [warm] = warmSpans();
+				expect(warm).toBeDefined();
+				// Helper stages inside buildVolatileContext record as timed events on the
+				// warm span, the same owner contract the cold path uses.
+				const eventNames = warm?.events.map((e) => e.name) ?? [];
+				expect(eventNames).toContain("context.helper.build-volatile-enrichment");
+				expect(eventNames).toContain("context.helper.select-relevant-memory");
+				// No detached context.* spans: everything rides the warm owner.
+				expect(
+					exporter.getFinishedSpans().filter((s) => s.name.startsWith("context.")),
+				).toHaveLength(0);
+				// A clean warm path never falls through to a cold assemble-context span.
+				expect(
+					exporter
+						.getFinishedSpans()
+						.filter(
+							(s) =>
+								s.name === "agent-loop.assemble-context" &&
+								s.attributes["context.cache_path"] === "cold",
+						),
+				).toHaveLength(0);
+			});
+
+			it("records the exception and ends the warm span when the warm path throws late", async () => {
+				seedThread();
+				const store = new InMemoryTurnStateStore();
+				const warmCtx = makeCtx(undefined, store);
+				const boom = new Error("warm-path failure after volatile rebuild");
+				warmCtx.logger.info = (msg: string, fields?: Record<string, unknown>) => {
+					if (msg === "[agent-loop] Cache path selected" && fields?.path === "warm") throw boom;
+				};
+				const warmLoop = await runColdThenWarm(warmCtx, store);
+				try {
+					await warmLoop.run();
+				} catch {
+					// The loop may surface or swallow the error; the span contract is what matters.
+				}
+
+				const warm = warmSpans();
+				expect(warm).toHaveLength(1);
+				expect(warm[0]?.status.code).toBe(SpanStatusCode.ERROR);
+				expect(warm[0]?.events.some((e) => e.name === "exception")).toBe(true);
+			});
 		});
 	});
 });

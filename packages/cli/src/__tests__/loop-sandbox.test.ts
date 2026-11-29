@@ -20,10 +20,11 @@ import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import {
 	type ClusterFsResult,
 	createClusterFs,
+	createSandbox,
+	createVfsRehydrator,
 	diffWorkspace,
 	hydrateWorkspace,
 	persistWorkspaceChanges,
-	snapshotWorkspace,
 } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -39,17 +40,20 @@ function makeLoopSandbox(
 	eventBus: TypedEventEmitter,
 ) {
 	let preSnapshot: Map<string, string> | null = null;
+	let preVersion = -1;
 	return {
 		capturePreSnapshot: async (): Promise<void> => {
-			preSnapshot = await snapshotWorkspace(clusterFsObj.fs, {
-				paths: clusterFsObj.getInMemoryPaths(),
-			});
+			const snap = await clusterFsObj.snapshot();
+			preSnapshot = snap.hashes;
+			preVersion = snap.version;
 		},
 		persistFs: async (): Promise<{ changes: number; changedPaths?: string[] }> => {
 			if (!preSnapshot) return { changes: 0 };
-			const postSnapshot = await snapshotWorkspace(clusterFsObj.fs, {
-				paths: clusterFsObj.getInMemoryPaths(),
-			});
+			if (preVersion === clusterFsObj.getMutationVersion()) {
+				return { changes: 0, changedPaths: [] };
+			}
+			const post = await clusterFsObj.snapshot();
+			const postSnapshot = post.hashes;
 			const changedPaths = diffWorkspace(preSnapshot, postSnapshot).map((c) => c.path);
 			const result = await persistWorkspaceChanges(
 				db,
@@ -61,10 +65,22 @@ function makeLoopSandbox(
 				clusterFsObj.fs,
 			);
 			preSnapshot = postSnapshot;
+			preVersion = post.version;
 			if (!result.ok) return { changes: 0 };
 			return { changes: result.value.changes, changedPaths };
 		},
 	};
+}
+
+/** Count readFile calls that reach the VFS (the snapshot's only content-read path). */
+function countReads(clusterFsObj: ClusterFsResult): { count: number } {
+	const counter = { count: 0 };
+	const original = clusterFsObj.fs.readFile.bind(clusterFsObj.fs);
+	clusterFsObj.fs.readFile = async (...args: Parameters<typeof original>) => {
+		counter.count++;
+		return original(...args);
+	};
+	return counter;
 }
 
 describe("LoopSandbox", () => {
@@ -405,6 +421,166 @@ describe("LoopSandbox", () => {
 			expect(result.changedPaths).toBeDefined();
 			expect(result.changedPaths).toContain("/tmp/a.txt");
 			expect(result.changedPaths).toContain("/home/user/b.txt");
+		});
+	});
+	describe("VFS snapshot memoization", () => {
+		it("repeated capture/persist cycles over an unchanged VFS never re-read files", async () => {
+			const clusterFsResult = createClusterFs({
+				hostName: "test-host",
+				syncEnabled: false,
+				db,
+				siteId,
+			});
+			const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
+			await loopSandbox.capturePreSnapshot();
+			for (let i = 0; i < 20; i++) {
+				await clusterFsResult.fs.writeFile(`/home/user/f${i}.txt`, `content ${i}`);
+			}
+			expect((await loopSandbox.persistFs()).changes).toBe(20);
+
+			const reads = countReads(clusterFsResult);
+			const changeLogBefore = (
+				db.query("SELECT COUNT(*) AS n FROM change_log").get() as { n: number }
+			).n;
+			const version = clusterFsResult.getMutationVersion();
+			// Simulates client-tool round-trips: HYDRATE_FS (nothing new), pre-snapshot,
+			// a host-side tool that never touches the VFS, FS_PERSIST.
+			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db, "2099-01-01T00:00:00.000Z");
+			for (let turn = 0; turn < 5; turn++) {
+				await rehydrate();
+				await loopSandbox.capturePreSnapshot();
+				expect(await loopSandbox.persistFs()).toEqual({ changes: 0, changedPaths: [] });
+			}
+			expect(reads.count).toBe(0);
+			expect(clusterFsResult.getMutationVersion()).toBe(version);
+			expect((db.query("SELECT COUNT(*) AS n FROM change_log").get() as { n: number }).n).toBe(
+				changeLogBefore,
+			);
+		});
+
+		it("a fresh loop sandbox reuses the cached snapshot from a previous loop", async () => {
+			const clusterFsResult = createClusterFs({
+				hostName: "test-host",
+				syncEnabled: false,
+				db,
+				siteId,
+			});
+			await clusterFsResult.fs.writeFile("/home/user/a.txt", "a");
+			await makeLoopSandbox(clusterFsResult, db, siteId, eventBus).capturePreSnapshot();
+			const reads = countReads(clusterFsResult);
+			const second = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
+			await second.capturePreSnapshot();
+			await clusterFsResult.fs.writeFile("/home/user/a.txt", "a2");
+			expect(await second.persistFs()).toEqual({
+				changes: 1,
+				changedPaths: ["/home/user/a.txt"],
+			});
+			// Only the post-write recompute and the persist content read touched files.
+			expect(reads.count).toBeGreaterThan(0);
+			const row = db
+				.query("SELECT content FROM files WHERE path = ? AND deleted = 0")
+				.get("/home/user/a.txt") as { content: string } | null;
+			expect(row?.content).toBe("a2");
+		});
+
+		it("a write after a memoized pre-snapshot invalidates the cache and persists", async () => {
+			const clusterFsResult = createClusterFs({
+				hostName: "test-host",
+				syncEnabled: false,
+				db,
+				siteId,
+			});
+			const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
+			await loopSandbox.capturePreSnapshot();
+			await loopSandbox.persistFs();
+			await loopSandbox.capturePreSnapshot(); // cache hit
+			await clusterFsResult.fs.writeFile("/home/user/late.txt", "late");
+			const result = await loopSandbox.persistFs();
+			expect(result).toEqual({ changes: 1, changedPaths: ["/home/user/late.txt"] });
+			await clusterFsResult.fs.rm("/home/user/late.txt");
+			await loopSandbox.capturePreSnapshot();
+			// rm happened before this capture, so it is the baseline, not a change.
+			expect((await loopSandbox.persistFs()).changes).toBe(0);
+		});
+
+		it("re-hydrated rows become the OCC baseline, not agent edits", async () => {
+			const clusterFsResult = createClusterFs({
+				hostName: "test-host",
+				syncEnabled: false,
+				db,
+				siteId,
+			});
+			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db, "2000-01-01T00:00:00.000Z");
+			const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
+			await rehydrate();
+			await loopSandbox.capturePreSnapshot();
+			expect((await loopSandbox.persistFs()).changes).toBe(0);
+
+			// Strictly after the rehydrator's cursor, which is wall-clock at its last scan.
+			const now = "2099-01-01T00:00:00.000Z";
+			db.run(
+				"INSERT INTO files (id, path, content, is_binary, deleted, size_bytes, created_at, modified_at) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+				["/home/user/upload.txt", "/home/user/upload.txt", "uploaded", 8, now, now],
+			);
+			const version = clusterFsResult.getMutationVersion();
+			await rehydrate();
+			expect(clusterFsResult.getMutationVersion()).toBeGreaterThan(version);
+			await loopSandbox.capturePreSnapshot();
+			expect(await loopSandbox.persistFs()).toEqual({ changes: 0, changedPaths: [] });
+			expect(await clusterFsResult.fs.readFile("/home/user/upload.txt")).toBe("uploaded");
+		});
+
+		it("sandbox bash file operations bump the version and persist to the files table", async () => {
+			const clusterFsResult = createClusterFs({
+				hostName: "test-host",
+				syncEnabled: false,
+				db,
+				siteId,
+			});
+			const sandbox = await createSandbox({ clusterFs: clusterFsResult.fs, commands: [] });
+			const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
+			const row = (path: string) =>
+				db.query("SELECT content, deleted FROM files WHERE path = ?").get(path) as {
+					content: string;
+					deleted: number;
+				} | null;
+			const turn = async (cmd: string) => {
+				await loopSandbox.capturePreSnapshot();
+				const before = clusterFsResult.getMutationVersion();
+				const out = await sandbox.bash.exec(cmd);
+				expect(out.exitCode).toBe(0);
+				expect(clusterFsResult.getMutationVersion()).toBeGreaterThan(before);
+				return loopSandbox.persistFs();
+			};
+
+			expect(await turn("echo hello > /home/user/from-bash.txt")).toEqual({
+				changes: 1,
+				changedPaths: ["/home/user/from-bash.txt"],
+			});
+			expect(row("/home/user/from-bash.txt")).toEqual({ content: "hello\n", deleted: 0 });
+
+			expect((await turn("echo again >> /home/user/from-bash.txt")).changes).toBe(1);
+			expect(row("/home/user/from-bash.txt")?.content).toBe("hello\nagain\n");
+
+			expect((await turn("cp /home/user/from-bash.txt /tmp/copy.txt")).changes).toBe(1);
+			expect(row("/tmp/copy.txt")?.content).toBe("hello\nagain\n");
+
+			expect((await turn("mv /tmp/copy.txt /home/user/moved.txt")).changes).toBe(2);
+			expect(row("/tmp/copy.txt")?.deleted).toBe(1);
+			expect(row("/home/user/moved.txt")?.content).toBe("hello\nagain\n");
+
+			expect((await turn("rm /home/user/from-bash.txt")).changes).toBe(1);
+			expect(row("/home/user/from-bash.txt")?.deleted).toBe(1);
+
+			// Read-only command: version holds, persist takes the fast path.
+			await loopSandbox.capturePreSnapshot();
+			const reads = countReads(clusterFsResult);
+			const v = clusterFsResult.getMutationVersion();
+			expect((await sandbox.bash.exec("cat /home/user/moved.txt")).stdout).toBe("hello\nagain\n");
+			expect(clusterFsResult.getMutationVersion()).toBe(v);
+			const readsBeforePersist = reads.count;
+			expect(await loopSandbox.persistFs()).toEqual({ changes: 0, changedPaths: [] });
+			expect(reads.count).toBe(readsBeforePersist);
 		});
 	});
 });

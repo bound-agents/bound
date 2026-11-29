@@ -570,7 +570,7 @@ function loadVolatileSectionInputs(args: {
 				pinned: p,
 				summaries: s,
 				detailEntries: d,
-				staleChildrenMap: buildStaleChildrenMap(db, s.entries),
+				staleChildrenMap: s.staleChildrenBySummary ?? buildStaleChildrenMap(db, s.entries),
 				parentSummaryMap: buildParentSummaryMap(
 					db,
 					d.entries.map((e) => e.key),
@@ -605,6 +605,7 @@ function loadVolatileSectionInputs(args: {
 				undefined,
 				undefined,
 				maxPinned,
+				{ pinned, summaries },
 			),
 	);
 
@@ -905,7 +906,22 @@ function envelopeVaryingTail(
 	return outLines.join("\n");
 }
 
-export function buildVolatileContext(params: {
+/**
+ * Warm-path entry: rebuild the volatile half without a full assembly. Helper
+ * stages record as events on the caller's active span (the warm
+ * `agent-loop.assemble-context` span) when no assembly already owns them, so
+ * the warm rebuild is as observable as the cold one.
+ */
+export function buildVolatileContext(params: BuildVolatileContextParams): VolatileContext {
+	const active = context.active();
+	const span = trace.getSpan(active);
+	if (!span || active.getValue(CONTEXT_EVENT_OWNER)) return buildVolatileContextInner(params);
+	return context.with(active.setValue(CONTEXT_EVENT_OWNER, { span }), () =>
+		buildVolatileContextInner(params),
+	);
+}
+
+type BuildVolatileContextParams = {
 	db: Database;
 	threadId: string;
 	taskId?: string;
@@ -943,7 +959,9 @@ export function buildVolatileContext(params: {
 	 * the snapshot was last regenerated.
 	 */
 	nowMs?: number;
-}): VolatileContext {
+};
+
+function buildVolatileContextInner(params: BuildVolatileContextParams): VolatileContext {
 	// Suffix-prefix split (RFC 2026-05-22-volatile-context):
 	//   varyingLines  — per-thread / per-turn content. Driver places these
 	//                   AFTER history; uncached. Includes the User/Thread ID
@@ -1022,7 +1040,8 @@ export function buildVolatileContext(params: {
 	const { staleChildrenMap, parentSummaryMap } = withChildSpan(
 		"context.helper.build-summary-maps",
 		() => ({
-			staleChildrenMap: buildStaleChildrenMap(params.db, summaries.entries),
+			staleChildrenMap:
+				summaries.staleChildrenBySummary ?? buildStaleChildrenMap(params.db, summaries.entries),
 			parentSummaryMap: buildParentSummaryMap(
 				params.db,
 				detailEntries.entries.map((e) => e.key),
@@ -1062,6 +1081,8 @@ export function buildVolatileContext(params: {
 			params.userMessageText,
 			params.threadSummary,
 			params.assistantMessageText,
+			undefined,
+			{ pinned, summaries },
 		),
 	);
 	const fileEntries = loadFileModificationsForLiveState(
@@ -1365,16 +1386,20 @@ export function formatInstant(
  * 8. METRIC_RECORDING - Record tokens (deferred to Phase 8)
  */
 export function assembleContext(params: ContextParams): ContextAssemblyResult {
-	const historySpan = getTracer().startSpan("context.history.prepare");
-	const contextualizeSpan = getTracer().startSpan("context.contextualize");
-	const budgetSpan = getTracer().startSpan("context.budget");
+	// Each phase span brackets only its own stages: history (1–5b), then
+	// contextualize (6 + 5.5 + system join), then budget (7–8). A later phase
+	// starts only once the previous one has ended, so an early failure never
+	// opens spans for phases that did not run.
+	const phases: ContextPhaseSpans = {
+		history: getTracer().startSpan("context.history.prepare"),
+	};
 	const eventOwner: { span: Span; stage?: ReturnType<typeof startContextStage> } = {
-		span: historySpan,
+		span: phases.history,
 	};
 	try {
 		return context.with(context.active().setValue(CONTEXT_EVENT_OWNER, eventOwner), () => {
 			try {
-				return assembleContextInner(params, historySpan, contextualizeSpan, budgetSpan, eventOwner);
+				return assembleContextInner(params, phases, eventOwner);
 			} catch (error) {
 				eventOwner.stage?.finish(error);
 				throw error;
@@ -1382,20 +1407,26 @@ export function assembleContext(params: ContextParams): ContextAssemblyResult {
 		});
 	} finally {
 		// The normal and truncation returns finalize early for exporter visibility;
-		// end is idempotent, and this also closes durable spans on thrown assembly errors.
-		historySpan.end();
-		contextualizeSpan.end();
-		budgetSpan.end();
+		// end is idempotent, and this also closes whichever phase span was open
+		// when assembly threw.
+		phases.history.end();
+		phases.contextualize?.end();
+		phases.budget?.end();
 	}
+}
+
+interface ContextPhaseSpans {
+	history: Span;
+	contextualize?: Span;
+	budget?: Span;
 }
 
 function assembleContextInner(
 	params: ContextParams,
-	historySpan: Span,
-	contextualizeSpan: Span,
-	budgetSpan: Span,
+	phases: ContextPhaseSpans,
 	eventOwner: { span: Span; stage?: ReturnType<typeof startContextStage> },
 ): ContextAssemblyResult {
+	const historySpan = phases.history;
 	const {
 		db,
 		threadId,
@@ -1633,6 +1664,9 @@ Original output was too large for the context window. If you need the full conte
 	};
 
 	// Stage 6: ASSEMBLY
+	historySpan.end();
+	const contextualizeSpan = getTracer().startSpan("context.contextualize");
+	phases.contextualize = contextualizeSpan;
 	eventOwner.span = contextualizeSpan;
 	const stage6 = startContextStage(contextualizeSpan, "context.stage-6-assembly");
 	eventOwner.stage = stage6;
@@ -2133,6 +2167,9 @@ Original output was too large for the context window. If you need the full conte
 	// is handled by truncation — budget pressure should only fire when the
 	// fixed-size context (system prompt, volatile enrichment, tools) genuinely
 	// crowds the window.
+	contextualizeSpan.end();
+	const budgetSpan = getTracer().startSpan("context.budget");
+	phases.budget = budgetSpan;
 	eventOwner.span = budgetSpan;
 	const stage7 = startContextStage(budgetSpan, "context.stage-7-budget-validation");
 	eventOwner.stage = stage7;
@@ -2549,8 +2586,6 @@ Original output was too large for the context window. If you need the full conte
 
 			// #97: tools ride in the cached prefix — render the slice after system.
 			placeToolsAfterSystem(sections);
-			historySpan.end();
-			contextualizeSpan.end();
 			budgetSpan.end();
 
 			return {
@@ -2590,8 +2625,6 @@ Original output was too large for the context window. If you need the full conte
 	stage7.finish();
 	eventOwner.stage = undefined;
 	stage8.finish();
-	historySpan.end();
-	contextualizeSpan.end();
 	budgetSpan.end();
 
 	// #97: tools ride in the cached prefix — render the slice after system.

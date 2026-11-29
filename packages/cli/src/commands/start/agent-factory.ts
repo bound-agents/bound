@@ -27,7 +27,6 @@ import {
 	diffWorkspace,
 	loopContextStorage,
 	persistWorkspaceChanges,
-	snapshotWorkspace,
 } from "@bound/sandbox";
 import type { SandboxResult } from "./sandbox.js";
 
@@ -200,7 +199,6 @@ export function createAgentLoopFactory(
 	const rehydrateFs = clusterFsObj
 		? createVfsRehydrator(clusterFsObj.fs, appContext.db)
 		: undefined;
-
 	/**
 	 * The sandbox adapter one agent loop drives. Each call owns its
 	 * pre-snapshot, so concurrent loops (and an aux nested in a main loop) never
@@ -208,6 +206,7 @@ export function createAgentLoopFactory(
 	 */
 	const createLoopSandbox = (store: { threadId: string; taskId?: string }) => {
 		let preSnapshot: Map<string, string> | null = null;
+		let preVersion = -1;
 		// Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
 		const builtInTools = clusterFsObj ? createBuiltInTools(clusterFsObj.fs) : undefined;
@@ -251,17 +250,24 @@ export function createAgentLoopFactory(
 				: undefined,
 			capturePreSnapshot: async (): Promise<void> => {
 				if (!clusterFsObj) return;
-				preSnapshot = await snapshotWorkspace(clusterFsObj.fs, {
-					paths: clusterFsObj.getInMemoryPaths(),
-				});
+				// Memoized per VFS mutation version: when nothing wrote the VFS since the
+				// last snapshot (the common client-tool round-trip), this is a map copy,
+				// not a read + SHA-256 pass over every file.
+				const snap = await clusterFsObj.snapshot();
+				preSnapshot = snap.hashes;
+				preVersion = snap.version;
 			},
 			persistFs: async (): Promise<{ changes: number; changedPaths?: string[] }> => {
 				if (!clusterFsObj || !preSnapshot) {
 					return { changes: 0 };
 				}
-				const postSnapshot = await snapshotWorkspace(clusterFsObj.fs, {
-					paths: clusterFsObj.getInMemoryPaths(),
-				});
+				// No mutation started or settled since the pre-snapshot, so the
+				// post-snapshot would equal it and the diff would be empty.
+				if (preVersion === clusterFsObj.getMutationVersion()) {
+					return { changes: 0, changedPaths: [] };
+				}
+				const post = await clusterFsObj.snapshot();
+				const postSnapshot = post.hashes;
 				const changedPaths = diffWorkspace(preSnapshot, postSnapshot).map((c) => c.path);
 				const result = await persistWorkspaceChanges(
 					appContext.db,
@@ -273,6 +279,7 @@ export function createAgentLoopFactory(
 					clusterFsObj.fs,
 				);
 				preSnapshot = postSnapshot;
+				preVersion = post.version;
 				if (!result.ok) {
 					return { changes: 0 };
 				}

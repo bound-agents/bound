@@ -53,3 +53,17 @@ export function getAllUncached<O>(db: Database, query: Compilable<O>): O[] {
 	const { sql, params } = compileForBun(query);
 	return db.prepare<O, SQLQueryBindings[]>(sql).all(...params);
 }
+
+/**
+ * Upper bound on keys bound into one `IN (...)` list. SQLite's default
+ * SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds and each query binds a few
+ * extra parameters besides the list, so 500 leaves wide headroom.
+ */
+const MAX_IN_LIST_KEYS = 500;
+
+/** Split `keys` into consecutive slices of at most {@link MAX_IN_LIST_KEYS}. */
+export function chunkKeys<T>(keys: readonly T[], size = MAX_IN_LIST_KEYS): T[][] {
+	const chunks: T[][] = [];
+	for (let i = 0; i < keys.length; i += size) chunks.push(keys.slice(i, i + size));
+	return chunks;
+}

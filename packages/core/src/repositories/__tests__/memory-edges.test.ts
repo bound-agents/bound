@@ -159,3 +159,21 @@ describe("listSummarizesParentsByChildKeys (dynamic IN)", () => {
 		]);
 	});
 });
+
+describe("listSummarizesParentsByChildKeys (chunked IN)", () => {
+	it("resolves more child keys than one IN list holds", () => {
+		const keys: string[] = [];
+		for (let i = 0; i < 1100; i++) {
+			keys.push(`child-${i}`);
+			seedEdge(db, {
+				id: `edge-${i}`,
+				source_key: `parent-${i}`,
+				target_key: `child-${i}`,
+				relation: "summarizes",
+			});
+		}
+		const rows = listSummarizesParentsByChildKeys(db, keys);
+		expect(rows).toHaveLength(1100);
+		expect(new Map(rows.map((r) => [r.child, r.parent])).get("child-1099")).toBe("parent-1099");
+	});
+});

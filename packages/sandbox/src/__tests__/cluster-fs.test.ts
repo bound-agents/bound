@@ -1,15 +1,19 @@
 import Database from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
+import { TypedEventEmitter } from "@bound/shared";
 import { InMemoryFs, MountableFs } from "just-bash";
 import {
 	createClusterFs,
 	createVfsRehydrator,
+	diffWorkspace,
 	diffWorkspaceAsync,
 	hydrateWorkspace,
 	rehydrateWorkspaceIncremental,
 	snapshotWorkspace,
 } from "../cluster-fs";
+import { persistWorkspaceChanges } from "../fs-persist";
+import { createSandbox } from "../sandbox-factory";
 
 describe("ClusterFs", () => {
 	test("allows writing and reading files from /home/user/", async () => {
@@ -470,5 +474,375 @@ describe("createVfsRehydrator", () => {
 		insertFileAt("/home/user/uploads/late.txt", "arrived later", "2099-01-01T00:00:00.000Z");
 		await rehydrate();
 		expect(await fs.readFile("/home/user/uploads/late.txt")).toBe("arrived later");
+	});
+});
+
+describe("ClusterFsResult mutation version + memoized snapshot", () => {
+	let db: Database;
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+	});
+
+	function makeResult() {
+		return createClusterFs({ hostName: "localhost", syncEnabled: false, db, siteId: "test-site" });
+	}
+
+	/** Count readFile calls that reach the MountableFs (the snapshot's only read path). */
+	function countReads(result: ReturnType<typeof makeResult>): { count: number } {
+		const counter = { count: 0 };
+		const original = result.fs.readFile.bind(result.fs);
+		result.fs.readFile = async (...args: Parameters<typeof original>) => {
+			counter.count++;
+			return original(...args);
+		};
+		return counter;
+	}
+
+	function homeUserFs(result: ReturnType<typeof makeResult>): InMemoryFs {
+		const mount = result.fs.getMounts().find((m) => m.mountPoint === "/home/user");
+		return mount?.filesystem as InMemoryFs;
+	}
+
+	test("the instrumented mutator list covers every InMemoryFs prototype method", () => {
+		// If a just-bash upgrade adds a method, classify it here AND (if it can
+		// change stored entries) add it to IN_MEMORY_FS_MUTATORS in cluster-fs.ts.
+		const readOnly = [
+			"ensureParentDirs", // private helper, only reached through wrapped mutators
+			"materializeLazy", // caches bytes a lazy entry already denotes
+			"readFile",
+			"readFileBuffer",
+			"exists",
+			"stat",
+			"lstat",
+			"resolveIntermediateSymlinks",
+			"resolvePathWithSymlinks",
+			"readdir",
+			"readdirWithFileTypes",
+			"getAllPaths",
+			"resolvePath",
+			"readlink",
+			"realpath",
+		];
+		const mutators = [
+			"writeFile",
+			"writeFileSync",
+			"writeFileLazy",
+			"appendFile",
+			"mkdir",
+			"mkdirSync",
+			"rm",
+			"cp",
+			"mv",
+			"chmod",
+			"symlink",
+			"link",
+			"utimes",
+		];
+		const methods = Object.getOwnPropertyNames(InMemoryFs.prototype).filter(
+			(n) => n !== "constructor",
+		);
+		expect([...methods].sort()).toEqual([...readOnly, ...mutators].sort());
+
+		// Every mutator is shadowed by an own-property wrapper on both instances.
+		const result = makeResult();
+		const base = (result.fs as unknown as { baseFs: InMemoryFs }).baseFs;
+		for (const fsInstance of [base, homeUserFs(result)]) {
+			for (const name of mutators) {
+				expect(Object.hasOwn(fsInstance, name)).toBe(true);
+			}
+			for (const name of readOnly) {
+				expect(Object.hasOwn(fsInstance, name)).toBe(false);
+			}
+		}
+	});
+
+	test("reads never advance the version", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/a.txt", "a");
+		const v = result.getMutationVersion();
+		await result.fs.readFile("/home/user/a.txt");
+		await result.fs.stat("/home/user/a.txt");
+		await result.fs.exists("/home/user/a.txt");
+		await result.fs.readdir("/home/user");
+		result.getInMemoryPaths();
+		await result.snapshot();
+		await result.snapshot();
+		expect(result.getMutationVersion()).toBe(v);
+	});
+
+	test("repeat snapshots at an unchanged version skip every read", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/a.txt", "a");
+		await result.fs.writeFile("/tmp/b.txt", "b");
+		const reads = countReads(result);
+
+		const first = await result.snapshot();
+		const readsAfterFirst = reads.count;
+		expect(readsAfterFirst).toBeGreaterThan(0);
+		expect(first.version).toBe(result.getMutationVersion());
+
+		for (let i = 0; i < 5; i++) {
+			const again = await result.snapshot();
+			expect(again.version).toBe(first.version);
+			expect(again.hashes).toEqual(first.hashes);
+		}
+		expect(reads.count).toBe(readsAfterFirst);
+	});
+
+	test("snapshot returns a defensive copy of the cached map", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/a.txt", "a");
+		const first = await result.snapshot();
+		const expected = new Map(first.hashes);
+		first.hashes.set("/home/user/a.txt", "tampered");
+		first.hashes.set("/home/user/ghost.txt", "ghost");
+		const second = await result.snapshot();
+		expect(second.hashes).toEqual(expected);
+		second.hashes.clear();
+		expect((await result.snapshot()).hashes).toEqual(expected);
+	});
+
+	test("cached snapshot matches a from-scratch snapshotWorkspace", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/a.txt", "a");
+		await result.fs.writeFile("/workspace/x.ts", "x");
+		await result.snapshot();
+		const cached = await result.snapshot();
+		const fresh = await snapshotWorkspace(result.fs, { paths: result.getInMemoryPaths() });
+		expect(cached.hashes).toEqual(fresh);
+	});
+
+	test("every async mutator through the MountableFs advances the version", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/seed.txt", "seed");
+		const ops: Array<[string, () => Promise<unknown>]> = [
+			["writeFile", () => result.fs.writeFile("/home/user/w.txt", "w")],
+			["appendFile", () => result.fs.appendFile("/home/user/w.txt", "+")],
+			["mkdir", () => result.fs.mkdir("/home/user/dir", { recursive: true })],
+			["cp", () => result.fs.cp("/home/user/w.txt", "/home/user/dir/c.txt")],
+			["mv", () => result.fs.mv("/home/user/dir/c.txt", "/home/user/dir/m.txt")],
+			["chmod", () => result.fs.chmod("/home/user/w.txt", 0o600)],
+			["symlink", () => result.fs.symlink("/home/user/w.txt", "/home/user/s")],
+			["link", () => result.fs.link("/home/user/w.txt", "/home/user/h.txt")],
+			["utimes", () => result.fs.utimes("/home/user/w.txt", new Date(0), new Date(0))],
+			["rm", () => result.fs.rm("/home/user/dir", { recursive: true })],
+			["base writeFile", () => result.fs.writeFile("/tmp/t.txt", "t")],
+			["base rm", () => result.fs.rm("/tmp/t.txt")],
+			["cross-mount cp", () => result.fs.cp("/home/user/seed.txt", "/tmp/seed.txt")],
+			["cross-mount mv", () => result.fs.mv("/tmp/seed.txt", "/home/user/back.txt")],
+		];
+		for (const [name, op] of ops) {
+			const before = result.getMutationVersion();
+			await op();
+			expect({ name, advanced: result.getMutationVersion() > before }).toEqual({
+				name,
+				advanced: true,
+			});
+		}
+	});
+
+	test("synchronous and lazy InMemoryFs mutators advance the version", () => {
+		const result = makeResult();
+		const home = homeUserFs(result);
+		let v = result.getMutationVersion();
+		home.writeFileSync("/sync.txt", "s");
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+		v = result.getMutationVersion();
+		home.mkdirSync("/sync-dir");
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+		v = result.getMutationVersion();
+		home.writeFileLazy("/lazy.txt", () => "lazy");
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+	});
+
+	test("a failing mutation still advances the version", async () => {
+		const result = makeResult();
+		const v = result.getMutationVersion();
+		await expect(result.fs.rm("/home/user/missing.txt")).rejects.toThrow();
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+	});
+
+	test("mount and unmount advance the version", () => {
+		const result = makeResult();
+		let v = result.getMutationVersion();
+		result.fs.mount("/mnt/extra", new InMemoryFs());
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+		v = result.getMutationVersion();
+		result.fs.unmount("/mnt/extra");
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+	});
+
+	test("a write invalidates the cache and the next snapshot carries the new hash", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/a.txt", "one");
+		const first = await result.snapshot();
+		const reads = countReads(result);
+		await result.fs.writeFile("/home/user/a.txt", "two");
+		const second = await result.snapshot();
+		expect(reads.count).toBeGreaterThan(0);
+		expect(second.version).toBeGreaterThan(first.version);
+		expect(second.hashes.get("/home/user/a.txt")).not.toBe(first.hashes.get("/home/user/a.txt"));
+		expect(diffWorkspace(first.hashes, second.hashes)).toEqual([
+			{ path: "/home/user/a.txt", operation: "modified" },
+		]);
+	});
+
+	test("a snapshot that races a mutation is never cached", async () => {
+		const result = makeResult();
+		await result.fs.writeFile("/home/user/a.txt", "a");
+		await result.fs.writeFile("/home/user/b.txt", "b");
+		const original = result.fs.readFile.bind(result.fs);
+		let injected = false;
+		result.fs.readFile = async (...args: Parameters<typeof original>) => {
+			if (!injected) {
+				injected = true;
+				await result.fs.writeFile("/home/user/b.txt", "raced");
+			}
+			return original(...args);
+		};
+		const torn = await result.snapshot();
+		expect(torn.version).toBeLessThan(result.getMutationVersion());
+
+		const reads = countReads(result);
+		const next = await result.snapshot();
+		expect(reads.count).toBeGreaterThan(0);
+		expect(next.version).toBe(result.getMutationVersion());
+		const fresh = await snapshotWorkspace(result.fs, { paths: result.getInMemoryPaths() });
+		expect(next.hashes).toEqual(fresh);
+	});
+
+	test("rehydrateWorkspaceIncremental advances the version only when rows arrive", async () => {
+		const result = makeResult();
+		await result.snapshot();
+		const v = result.getMutationVersion();
+		await rehydrateWorkspaceIncremental(result.fs, db, "2000-01-01T00:00:00.000Z");
+		expect(result.getMutationVersion()).toBe(v);
+
+		insertRow(
+			db,
+			"files",
+			{
+				id: "/home/user/upload.txt",
+				path: "/home/user/upload.txt",
+				content: "uploaded",
+				deleted: 0,
+				is_binary: 0,
+				size_bytes: 8,
+				created_at: "2001-01-01T00:00:00.000Z",
+				modified_at: "2001-01-01T00:00:00.000Z",
+			},
+			"test-site",
+		);
+		await rehydrateWorkspaceIncremental(result.fs, db, "2000-01-01T00:00:00.000Z");
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+		const snap = await result.snapshot();
+		expect(snap.hashes.has("/home/user/upload.txt")).toBe(true);
+	});
+
+	test("hydrateWorkspace advances the version", async () => {
+		const result = makeResult();
+		insertRow(
+			db,
+			"files",
+			{
+				id: "/home/user/h.txt",
+				path: "/home/user/h.txt",
+				content: "h",
+				deleted: 0,
+				is_binary: 0,
+				size_bytes: 1,
+				created_at: "2001-01-01T00:00:00.000Z",
+				modified_at: "2001-01-01T00:00:00.000Z",
+			},
+			"test-site",
+		);
+		const v = result.getMutationVersion();
+		await hydrateWorkspace(result.fs, db);
+		expect(result.getMutationVersion()).toBeGreaterThan(v);
+	});
+});
+
+describe("ClusterFsResult mutation version under sandbox bash", () => {
+	let db: Database;
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+	});
+
+	test("shell redirections and file commands advance the version and persist exactly", async () => {
+		const result = createClusterFs({
+			hostName: "localhost",
+			syncEnabled: false,
+			db,
+			siteId: "test-site",
+		});
+		const sandbox = await createSandbox({ clusterFs: result.fs, commands: [] });
+		const eventBus = new TypedEventEmitter();
+
+		let pre = await result.snapshot();
+		const step = async (cmd: string) => {
+			const before = result.getMutationVersion();
+			const out = await sandbox.bash.exec(cmd);
+			expect({ cmd, exitCode: out.exitCode, stderr: out.stderr }).toEqual({
+				cmd,
+				exitCode: 0,
+				stderr: "",
+			});
+			expect({ cmd, advanced: result.getMutationVersion() > before }).toEqual({
+				cmd,
+				advanced: true,
+			});
+			const post = await result.snapshot();
+			expect(post.hashes).toEqual(
+				await snapshotWorkspace(result.fs, { paths: result.getInMemoryPaths() }),
+			);
+			const persisted = await persistWorkspaceChanges(
+				db,
+				"test-site",
+				pre.hashes,
+				post.hashes,
+				eventBus,
+				undefined,
+				result.fs,
+			);
+			expect(persisted.ok).toBe(true);
+			pre = post;
+		};
+		const row = (path: string) =>
+			db.query("SELECT content, deleted FROM files WHERE path = ?").get(path) as {
+				content: string;
+				deleted: number;
+			} | null;
+
+		await step("echo hello > /home/user/from-bash.txt");
+		expect(row("/home/user/from-bash.txt")).toEqual({ content: "hello\n", deleted: 0 });
+
+		await step("echo more >> /home/user/from-bash.txt");
+		expect(row("/home/user/from-bash.txt")?.content).toBe("hello\nmore\n");
+
+		await step("cp /home/user/from-bash.txt /home/user/copy.txt");
+		expect(row("/home/user/copy.txt")?.content).toBe("hello\nmore\n");
+
+		await step("mv /home/user/copy.txt /home/user/moved.txt");
+		expect(row("/home/user/moved.txt")?.content).toBe("hello\nmore\n");
+		expect(row("/home/user/copy.txt")?.deleted).toBe(1);
+
+		await step("sed -i 's/hello/bye/' /home/user/moved.txt");
+		expect(row("/home/user/moved.txt")?.content).toBe("bye\nmore\n");
+
+		await step("mkdir -p /home/user/d && touch /home/user/d/t.txt");
+		expect(row("/home/user/d/t.txt")).toEqual({ content: "", deleted: 0 });
+
+		await step("rm /home/user/from-bash.txt");
+		expect(row("/home/user/from-bash.txt")?.deleted).toBe(1);
+
+		// A read-only command leaves the version (and therefore the cache) alone.
+		const v = result.getMutationVersion();
+		const cat = await sandbox.bash.exec("cat /home/user/moved.txt && ls /home/user");
+		expect(cat.exitCode).toBe(0);
+		expect(result.getMutationVersion()).toBe(v);
 	});
 });

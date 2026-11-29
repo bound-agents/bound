@@ -7,6 +7,7 @@ import {
 	listMemorySourceInfoByKeys,
 	listPinnedMemoryWithSource,
 	listRecencyMemoryWithSource,
+	listSummaryChildrenByParentsWithSource,
 	listSummaryChildrenWithSource,
 	listSummaryMemoryWithSource,
 } from "../memory-with-source";
@@ -776,5 +777,169 @@ describe("listRecencyMemoryWithSource", () => {
 
 	it("zero matching rows returns []", () => {
 		expect(listRecencyMemoryWithSource(db, BASELINE, 100)).toEqual([]);
+	});
+});
+
+// ── namespace isolation + batched L1 children ───────────────────────────────
+
+describe("L1 children namespace isolation", () => {
+	function seedNamespacedTree(): void {
+		// The same child key exists in the main namespace (agent_id NULL) and in
+		// an aux namespace; each namespace has its own summary edge.
+		insertRow(
+			db,
+			"semantic_memory",
+			makeMemory({ id: "s-main", key: "sum", tier: "summary" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"semantic_memory",
+			makeMemory({ id: "s-aux", key: "sum", tier: "summary", agent_id: "aux-1" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"semantic_memory",
+			makeMemory({ id: "c-main", key: "child", tier: "detail", value: "main-body" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"semantic_memory",
+			makeMemory({
+				id: "c-aux",
+				key: "child",
+				tier: "detail",
+				value: "aux-body",
+				agent_id: "aux-1",
+			}),
+			SITE,
+		);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e-main", source_key: "sum", target_key: "child" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e-aux", source_key: "sum", target_key: "child", agent_id: "aux-1" }),
+			SITE,
+		);
+	}
+
+	it("listSummaryChildrenWithSource joins each edge only to its own namespace's child", () => {
+		seedNamespacedTree();
+		const rows = listSummaryChildrenWithSource(db, "sum");
+		// Without the agent_id constraint each edge would match both children (4 rows).
+		expect(rows.map((r) => r.value).sort()).toEqual(["aux-body", "main-body"]);
+	});
+
+	it("listSummaryChildrenByParentsWithSource keeps namespaces isolated too", () => {
+		seedNamespacedTree();
+		const rows = listSummaryChildrenByParentsWithSource(db, ["sum"]);
+		expect(rows.map((r) => [r.parent_key, r.key, r.value]).sort()).toEqual([
+			["sum", "child", "aux-body"],
+			["sum", "child", "main-body"],
+		]);
+	});
+});
+
+describe("listSummaryChildrenByParentsWithSource", () => {
+	it("returns [] for an empty summaryKeys array", () => {
+		expect(listSummaryChildrenByParentsWithSource(db, [])).toEqual([]);
+	});
+
+	it("returns every parent's live children with parent_key and resolved source, ordered", () => {
+		insertRow(db, "tasks", makeTask({ id: "task-1" }), SITE);
+		insertRow(db, "threads", makeThread({ id: "thread-1" }), SITE);
+		insertRow(db, "semantic_memory", makeMemory({ id: "p1", key: "p-b", tier: "summary" }), SITE);
+		insertRow(db, "semantic_memory", makeMemory({ id: "p2", key: "p-a", tier: "summary" }), SITE);
+		insertRow(
+			db,
+			"semantic_memory",
+			makeMemory({ id: "c1", key: "c-z", tier: "detail", source: "task-1" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"semantic_memory",
+			makeMemory({ id: "c2", key: "c-y", tier: "detail", source: "thread-1" }),
+			SITE,
+		);
+		insertRow(db, "semantic_memory", makeMemory({ id: "c3", key: "c-x", tier: "detail" }), SITE);
+		insertRow(db, "semantic_memory", makeMemory({ id: "c4", key: "c-gone", tier: "detail" }), SITE);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e1", source_key: "p-b", target_key: "c-z" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e2", source_key: "p-b", target_key: "c-x" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e3", source_key: "p-a", target_key: "c-y" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e4", source_key: "p-a", target_key: "c-gone" }),
+			SITE,
+		);
+		insertRow(
+			db,
+			"memory_edges",
+			makeEdge({ id: "e5", source_key: "p-a", target_key: "c-x", relation: "related_to" }),
+			SITE,
+		);
+		softDelete(db, "semantic_memory", "c4", SITE);
+
+		const rows = listSummaryChildrenByParentsWithSource(db, ["p-b", "p-a", "p-missing"]);
+		expect(rows.map((r) => [r.parent_key, r.key])).toEqual([
+			["p-a", "c-y"],
+			["p-b", "c-x"],
+			["p-b", "c-z"],
+		]);
+		const byKey = new Map(rows.map((r) => [r.key, r]));
+		expect(byKey.get("c-z")?.task_name).toBe("trigger-task-1");
+		expect(byKey.get("c-y")?.thread_title).toBe("title-thread-1");
+		expect(byKey.get("c-x")?.task_name).toBeNull();
+	});
+
+	it("matches per-summary listSummaryChildrenWithSource for 1,200 summaries across chunks", () => {
+		const keys: string[] = [];
+		for (let i = 0; i < 1200; i++) {
+			const key = `sum-${String(i).padStart(4, "0")}`;
+			keys.push(key);
+			insertRow(db, "semantic_memory", makeMemory({ id: `s${i}`, key, tier: "summary" }), SITE);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: `c${i}`, key: `child-${i}`, tier: "detail" }),
+				SITE,
+			);
+			insertRow(
+				db,
+				"memory_edges",
+				makeEdge({ id: `e${i}`, source_key: key, target_key: `child-${i}` }),
+				SITE,
+			);
+		}
+
+		const batched = listSummaryChildrenByParentsWithSource(db, keys);
+		expect(batched).toHaveLength(1200);
+		const expected = keys.flatMap((key) =>
+			listSummaryChildrenWithSource(db, key).map((row) => ({ ...row, parent_key: key })),
+		);
+		expect(batched).toEqual(expected);
 	});
 });

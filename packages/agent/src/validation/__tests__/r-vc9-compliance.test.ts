@@ -64,13 +64,15 @@ describe("buildTokenFrequencyTable", () => {
 				id TEXT PRIMARY KEY,
 				key TEXT NOT NULL,
 				value TEXT NOT NULL,
-				deleted INTEGER DEFAULT 0
+				deleted INTEGER DEFAULT 0,
+				agent_id TEXT
 			);
 			CREATE TABLE memory_edges (
 				source_key TEXT NOT NULL,
 				target_key TEXT NOT NULL,
 				relation TEXT NOT NULL,
-				deleted INTEGER DEFAULT 0
+				deleted INTEGER DEFAULT 0,
+				agent_id TEXT
 			);
 		`);
 	});
@@ -81,7 +83,7 @@ describe("buildTokenFrequencyTable", () => {
 	});
 
 	it("counts tokens from a single entry", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"id1",
 			"_summary:test",
 			"hello world test",
@@ -94,13 +96,13 @@ describe("buildTokenFrequencyTable", () => {
 	});
 
 	it("counts tokens from multiple entries", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"id1",
 			"_summary:test1",
 			"hello world",
 			0,
 		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"id2",
 			"_summary:test2",
 			"hello there",
@@ -113,7 +115,7 @@ describe("buildTokenFrequencyTable", () => {
 	});
 
 	it("de-duplicates tokens within a single entry", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"id1",
 			"_summary:test",
 			"hello hello world hello",
@@ -126,13 +128,13 @@ describe("buildTokenFrequencyTable", () => {
 	});
 
 	it("ignores soft-deleted entries", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"id1",
 			"_summary:test1",
 			"hello world",
 			0,
 		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"id2",
 			"_summary:test2",
 			"hello there",
@@ -195,19 +197,21 @@ describe("checkR_VC9b", () => {
 				id TEXT PRIMARY KEY,
 				key TEXT NOT NULL,
 				value TEXT NOT NULL,
-				deleted INTEGER DEFAULT 0
+				deleted INTEGER DEFAULT 0,
+				agent_id TEXT
 			);
 			CREATE TABLE memory_edges (
 				source_key TEXT NOT NULL,
 				target_key TEXT NOT NULL,
 				relation TEXT NOT NULL,
-				deleted INTEGER DEFAULT 0
+				deleted INTEGER DEFAULT 0,
+				agent_id TEXT
 			);
 		`);
 	});
 
 	it("passes when no children exist (degenerate case)", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"parent-id",
 			"_summary:parent-topic",
 			"Parent gloss text here",
@@ -219,36 +223,30 @@ describe("checkR_VC9b", () => {
 	});
 
 	it("passes when all children's slug tokens appear in parent gloss", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"parent-id",
 			"_summary:parent-topic",
 			"Discussion of transit systems and routing details",
 			0,
 		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child1-id",
 			"_detail:transit-network",
 			"Child 1 content",
 			0,
 		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child2-id",
 			"_detail:systems-design",
 			"Child 2 content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent-topic",
-			"_detail:transit-network",
-			"summarizes",
-			0,
-		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent-topic",
-			"_detail:systems-design",
-			"summarizes",
-			0,
-		);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent-topic", "_detail:transit-network", "summarizes", 0);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent-topic", "_detail:systems-design", "summarizes", 0);
 		const result = checkR_VC9b(
 			db,
 			"_summary:parent-topic",
@@ -259,7 +257,7 @@ describe("checkR_VC9b", () => {
 	});
 
 	it("passes at exactly 80% child coverage threshold", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"parent-id",
 			"_summary:parent",
 			"transit routing systems planning",
@@ -267,32 +265,26 @@ describe("checkR_VC9b", () => {
 		);
 		// 5 children: 4 with tokens in gloss, 1 without = 80%
 		for (let i = 0; i < 4; i++) {
-			db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+			db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 				`child${i}-id`,
 				`_detail:transit-${i}`,
 				"content",
 				0,
 			);
-			db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-				"_summary:parent",
-				`_detail:transit-${i}`,
-				"summarizes",
-				0,
-			);
+			db.prepare(
+				"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+			).run("_summary:parent", `_detail:transit-${i}`, "summarizes", 0);
 		}
 		// 5th child with no matching tokens
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child4-id",
 			"_detail:unknown-topic",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"_detail:unknown-topic",
-			"summarizes",
-			0,
-		);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "_detail:unknown-topic", "summarizes", 0);
 		const result = checkR_VC9b(db, "_summary:parent", "transit routing systems planning");
 		expect(result.pass).toBe(true);
 		expect(result.childrenWithSubjectInGloss).toBe(4);
@@ -300,7 +292,7 @@ describe("checkR_VC9b", () => {
 	});
 
 	it("fails below 80% child coverage threshold", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"parent-id",
 			"_summary:parent",
 			"transit routing systems planning",
@@ -308,32 +300,26 @@ describe("checkR_VC9b", () => {
 		);
 		// 4 children: 3 with tokens in gloss, 1 without = 75%
 		for (let i = 0; i < 3; i++) {
-			db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+			db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 				`child${i}-id`,
 				`_detail:transit-${i}`,
 				"content",
 				0,
 			);
-			db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-				"_summary:parent",
-				`_detail:transit-${i}`,
-				"summarizes",
-				0,
-			);
+			db.prepare(
+				"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+			).run("_summary:parent", `_detail:transit-${i}`, "summarizes", 0);
 		}
 		// 4th child with no matching tokens
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child3-id",
 			"_detail:unknown-topic",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"_detail:unknown-topic",
-			"summarizes",
-			0,
-		);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "_detail:unknown-topic", "summarizes", 0);
 		const result = checkR_VC9b(db, "_summary:parent", "transit routing systems planning");
 		expect(result.pass).toBe(false);
 		expect(result.childrenWithSubjectInGloss).toBe(3);
@@ -341,50 +327,41 @@ describe("checkR_VC9b", () => {
 	});
 
 	it("excludes children with empty slug tokens from evaluation", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"parent-id",
 			"_summary:parent",
 			"transit systems",
 			0,
 		);
 		// 2 normal children
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child1-id",
 			"_detail:transit-info",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"_detail:transit-info",
-			"summarizes",
-			0,
-		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "_detail:transit-info", "summarizes", 0);
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child2-id",
 			"_detail:systems-doc",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"_detail:systems-doc",
-			"summarizes",
-			0,
-		);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "_detail:systems-doc", "summarizes", 0);
 		// 1 child with empty slug (no colon)
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child3-id",
 			"no-key-structure",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"no-key-structure",
-			"summarizes",
-			0,
-		);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "no-key-structure", "summarizes", 0);
 		const result = checkR_VC9b(db, "_summary:parent", "transit systems");
 		// Only 2 evaluable children, both have tokens in gloss = 100%
 		expect(result.childCount).toBe(2);
@@ -393,36 +370,30 @@ describe("checkR_VC9b", () => {
 	});
 
 	it("lists failing child keys in failingChildKeys", () => {
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"parent-id",
 			"_summary:parent",
 			"transit systems",
 			0,
 		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child1-id",
 			"_detail:transit-info",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"_detail:transit-info",
-			"summarizes",
-			0,
-		);
-		db.prepare("INSERT INTO semantic_memory VALUES (?, ?, ?, ?)").run(
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "_detail:transit-info", "summarizes", 0);
+		db.prepare("INSERT INTO semantic_memory (id, key, value, deleted) VALUES (?, ?, ?, ?)").run(
 			"child2-id",
 			"_detail:missing-topic",
 			"content",
 			0,
 		);
-		db.prepare("INSERT INTO memory_edges VALUES (?, ?, ?, ?)").run(
-			"_summary:parent",
-			"_detail:missing-topic",
-			"summarizes",
-			0,
-		);
+		db.prepare(
+			"INSERT INTO memory_edges (source_key, target_key, relation, deleted) VALUES (?, ?, ?, ?)",
+		).run("_summary:parent", "_detail:missing-topic", "summarizes", 0);
 		const result = checkR_VC9b(db, "_summary:parent", "transit systems");
 		expect(result.failingChildKeys).toContain("_detail:missing-topic");
 		expect(result.failingChildKeys).not.toContain("_detail:transit-info");

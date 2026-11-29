@@ -112,7 +112,36 @@ describe("Context Assembly OTEL Spans", () => {
 		const budget = contextSpans.find((span) => span.name === "context.budget");
 		expect(typeof budget?.attributes["context.total_tokens"]).toBe("number");
 		expect(typeof budget?.attributes["context.headroom"]).toBe("number");
+		expectSequentialPhases(contextSpans);
 	});
+
+	const hrNanos = ([seconds, nanos]: [number, number]) =>
+		BigInt(seconds) * 1_000_000_000n + BigInt(nanos);
+
+	/** Each phase span brackets only its own stages: history → contextualize → budget. */
+	function expectSequentialPhases(contextSpans: ReturnType<typeof exporter.getFinishedSpans>) {
+		const byName = (name: string) => {
+			const span = contextSpans.find((candidate) => candidate.name === name);
+			expect(span).toBeDefined(name);
+			return span as NonNullable<typeof span>;
+		};
+		const history = byName("context.history.prepare");
+		const contextualize = byName("context.contextualize");
+		const budget = byName("context.budget");
+		// The SDK anchors each span's clock to integer-ms Date.now() at creation, so
+		// timestamps on different spans can skew by up to 1ms against each other.
+		const skew = 1_000_000n;
+		expect(hrNanos(history.endTime) <= hrNanos(contextualize.startTime) + skew).toBe(true);
+		expect(hrNanos(contextualize.endTime) <= hrNanos(budget.startTime) + skew).toBe(true);
+		expect(hrNanos(history.startTime) < hrNanos(budget.startTime)).toBe(true);
+		expect(history.events.map((e) => e.name)).toContain("context.stage-1-message-retrieval");
+		expect(history.events.map((e) => e.name)).not.toContain("context.stage-6-assembly");
+		expect(contextualize.events.map((e) => e.name)).toContain("context.stage-6-assembly");
+		expect(contextualize.events.map((e) => e.name)).not.toContain(
+			"context.stage-7-budget-validation",
+		);
+		expect(budget.events.map((e) => e.name)).toContain("context.stage-7-budget-validation");
+	}
 
 	function expectContextSignals(spans: ReturnType<typeof exporter.getFinishedSpans>) {
 		const contextSpans = spans.filter((span) => span.name.startsWith("context."));
