@@ -4,6 +4,7 @@ import { insertDurableWork, insertRow, listFreshRemotePlatforms } from "@bound/c
 import type { ToolDefinition } from "@bound/llm";
 import {
 	type Logger,
+	type StatusForwardPayload,
 	type TypedEventEmitter,
 	counter,
 	histogram,
@@ -22,6 +23,7 @@ import {
 } from "./connector-handle.js";
 import { compareCursors } from "./cursor-order.js";
 import {
+	ACTIVITY_NOTIFICATION,
 	CLIENT_POLL_FLOOR_MS,
 	type DeliveryMode,
 	EVENTS_EXTENSION_ID,
@@ -310,6 +312,8 @@ export class PlatformMcpRegistry {
 	private remotePlatformRequest: RemotePlatformRequest | null = null;
 	private deps: PlatformMcpRegistryDeps;
 	private readonly pollIntervalSeconds: number;
+	/** `status:forward` listener; installed with the first server, removed on shutdown. */
+	private statusListener: ((payload: StatusForwardPayload) => void) | null = null;
 
 	constructor(deps: PlatformMcpRegistryDeps) {
 		this.deps = deps;
@@ -467,6 +471,7 @@ export class PlatformMcpRegistry {
 
 		this.servers.set(name, entry);
 		this.deps.logger.info(`Platform MCP server '${name}' registered and connected`);
+		this.listenForLoopActivity();
 
 		// Discover tools from the server
 		await this.discoverTools(entry);
@@ -1533,10 +1538,47 @@ export class PlatformMcpRegistry {
 		return this.servers.get(serverName)?.instructions;
 	}
 
+	private listenForLoopActivity(): void {
+		if (this.statusListener) return;
+		const listener = (payload: StatusForwardPayload) => this.forwardLoopActivity(payload);
+		this.statusListener = listener;
+		this.deps.eventBus.on("status:forward", listener);
+	}
+
+	/**
+	 * Tells each connector bound to the thread that its loop is working or
+	 * idle (`notifications/bound/activity`), so the connector can show a
+	 * typing indicator in the subscription's channel. Only loops on this host
+	 * emit `status:forward`; a loop running elsewhere never sends `idle`, and
+	 * the connector's own cap ends its indicator. Routing is in-memory.
+	 */
+	private forwardLoopActivity(payload: StatusForwardPayload): void {
+		const state = payload.status === "idle" ? "idle" : "working";
+		for (const sub of this.activeSubscriptions.values()) {
+			if (sub.threadId !== payload.thread_id) continue;
+			const entry = this.servers.get(sub.serverName);
+			if (!entry) continue;
+			entry.client
+				.notification({
+					method: ACTIVITY_NOTIFICATION,
+					params: { params: sub.params, state },
+				})
+				.catch((err: unknown) => {
+					this.deps.logger.debug(
+						`Activity notification to '${sub.serverName}' failed for handle ${sub.handleId}: ${String(err)}`,
+					);
+				});
+		}
+	}
+
 	/**
 	 * Tears down all registered servers. Called on shutdown or leader loss.
 	 */
 	async shutdown(): Promise<void> {
+		if (this.statusListener) {
+			this.deps.eventBus.off("status:forward", this.statusListener);
+			this.statusListener = null;
+		}
 		// Stop all subscriptions
 		for (const handleId of Array.from(this.activeSubscriptions.keys())) {
 			this.stopSubscription(handleId);

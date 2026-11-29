@@ -475,6 +475,8 @@ A connector handle binds `(server_name, event_name, event_args)` to a `delivery_
 
 Cursors are the Discord-issued snowflake, not an in-process counter, so they survive daemon restarts without collision.
 
+**Loop activity.** The registry listens to `status:forward` on the local event bus. For every active subscription whose `threadId` matches the payload's `thread_id`, it sends the connector a client notification `notifications/bound/activity {params, state}`, where `params` is the subscription's `event_args` and `state` is `"idle"` for an `idle` status and `"working"` for any other (`thinking`, tool progress). The method sits outside `notifications/events/*`, which SEP-3415 reserves. Routing is an in-memory scan of the active subscriptions; there is no DB read. The listener is installed with the first registered server and removed in `shutdown()`. Only loops on this host emit `status:forward`, so a connector on a different host from the loop never receives `idle` for it.
+
 **`registerConnectorEventDelivery(registry, scheduler, eventBus)`** wires the `connector:event` eventBus signal to the scheduler's event-task wakeup. There is no `connector:list_changed` event; tool discovery happens at server registration, not per-thread.
 
 ### PlatformLeaderElection
@@ -498,9 +500,17 @@ Only the leader activates subscriptions; on promotion the new leader calls `reco
 
 **Tools:**
 
-- `discord_send_message` — sends to any text-based channel (DM or guild), rejecting content over 2000 characters and non-text channels.
+- `discord_send_message` — sends to any text-based channel (DM or guild), rejecting content over 2000 characters and non-text channels. After a successful send it re-pulses typing once if the channel has an active typing lease, because the send clears Discord's indicator.
 - `discord_respond_interaction` — edits the ephemeral reply for a stored `callback_id`.
 - `discord_list_channels` (annotated `readOnlyHint: true`) — returns a flat array mixing DM entries (`{user_id, channel_id}` from `allowed_users`, or `{user_id, error}` on `createDM` failure) and guild entries (`{guild_id, guild_name, channel_id, channel_name}` from the visible guild text channels). Callers discriminate by `user_id` vs `guild_id`.
+
+**Typing indicator.** `createTypingTracker` (`connectors/discord-typing.ts`) holds one lease per channel. `start` sends `sendTyping()` immediately and every 8 s after (Discord clears the indicator after ~10 s) on an unref'd interval. A repeated `start` is a no-op for the lease but pushes its 120 s cap out again. The lease ends on `stop`, at the cap, or on the first rejected `sendTyping()` (for example, a missing Send Messages permission), which logs at debug. Three things drive it:
+
+- `messageCreate` starts a lease only after every gate passes (bot author, channel type, DM allowlist, dedup) and the event reaches at least one live `message.received` stream. A channel nobody subscribes to never shows typing. Interactions never start one: `deferReply` already shows "thinking", and platform commands never involve the agent.
+- `notifications/bound/activity` from the registry: `working` starts the lease for `params.channel_id`, `idle` stops it. A notification without a string `channel_id` is ignored.
+- `close()` stops every lease.
+
+When the loop runs on a different host from the Discord leader, `idle` never arrives, so typing ends at the 120 s cap; each send still re-pulses while the lease lives.
 
 ### Connector Handles and the connector Tool
 

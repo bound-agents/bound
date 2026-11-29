@@ -216,3 +216,16 @@ export const eventsPollResultSchema = z
 		nextPollMs: z.number().optional(),
 	})
 	.passthrough();
+
+/**
+ * Bound's loop-activity signal from the platform registry to a connector
+ * (not part of SEP-3415, so it stays outside the reserved
+ * `notifications/events/*` prefix). `params` echoes the subscription's
+ * arguments so the connector can locate the channel.
+ */
+export const ACTIVITY_NOTIFICATION = "notifications/bound/activity";
+
+export const activityNotificationParamsSchema = z.object({
+	params: z.record(z.string(), z.unknown()),
+	state: z.enum(["working", "idle"]),
+});
