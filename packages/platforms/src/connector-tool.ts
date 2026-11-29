@@ -10,7 +10,11 @@ import {
 	getConnectorHandle,
 	getConnectorHandlesByServer,
 } from "./connector-handle.js";
-import { type DeliveryMode, EVENTS_EXTENSION_ID } from "./events-protocol.js";
+import {
+	type DeliveryMode,
+	EVENTS_EXTENSION_ID,
+	serverAdvertisesEvents,
+} from "./events-protocol.js";
 import type { PlatformMcpRegistry, RemotePlatformRequest } from "./mcp-registry.js";
 
 /**
@@ -116,7 +120,7 @@ async function listEvents(
 	const client = ctx.registry.getClient(serverName);
 	let request: (params: Record<string, unknown>) => Promise<unknown>;
 	if (client) {
-		if (client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION_ID] === undefined) {
+		if (!serverAdvertisesEvents(client)) {
 			return `Error: server '${serverName}' does not advertise the ${EVENTS_EXTENSION_ID} extension`;
 		}
 		// MCP SDK client.request() requires a real Zod v4 schema (with `_zod`)
