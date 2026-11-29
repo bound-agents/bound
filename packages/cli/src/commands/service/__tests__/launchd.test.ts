@@ -18,7 +18,12 @@ const COMPILED = "/$bunfs/root/bound";
 const ENV = { home: "/Users/kara", path: "/usr/local/bin:/usr/bin:/bin" };
 
 describe("renderLaunchdPlist", () => {
-	const paths = resolveServicePaths("/Users/kara/bound/config", "/usr/local/bin/bound", COMPILED);
+	const paths = resolveServicePaths(
+		"/Users/kara/bound/config",
+		"/usr/local/bin/bound",
+		COMPILED,
+		"darwin",
+	);
 	const plist = renderLaunchdPlist(paths, ENV);
 
 	it("runs supervise with the absolute config dir from the init root", () => {
@@ -56,7 +61,12 @@ describe("renderLaunchdPlist", () => {
 	});
 
 	it("XML-escapes interpolated paths and round-trips them", () => {
-		const odd = resolveServicePaths("/Users/k&r <a>/b'\"/config", "/opt/b&d/bound", COMPILED);
+		const odd = resolveServicePaths(
+			"/Users/k&r <a>/b'\"/config",
+			"/opt/b&d/bound",
+			COMPILED,
+			"darwin",
+		);
 		const text = renderLaunchdPlist(odd, { home: "/Users/k&r", path: "/a<b" });
 		expect(text).toContain("/Users/k&amp;r &lt;a&gt;/b&apos;&quot;/config");
 		expect(text).toContain("<string>/a&lt;b</string>");
