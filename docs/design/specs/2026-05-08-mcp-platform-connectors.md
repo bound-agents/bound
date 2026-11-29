@@ -18,9 +18,9 @@ Historical implementations used bespoke connector interfaces with automatic repl
 
 ### 2.1 Architecture Overview
 
-Platform connectors are standard MCP servers implementing the Events extension specification. Each platform (Discord, future connectors) is wrapped as an MCP `Server` instance providing:
+Platform connectors are standard MCP servers implementing the MCP Events extension (SEP-3415, `io.modelcontextprotocol/events`), advertised under `capabilities.extensions`. Each platform (Discord, future connectors) is wrapped as an MCP `Server` instance providing:
 
-1. **Event streams** via `events/list`, `events/stream`, and `events/poll` for inbound platform events (message received, interaction received).
+1. **Event streams** via `events/list`, `events/stream` (push), and `events/poll` (poll) for inbound platform events (message received, interaction received).
 2. **Action tools** via `tools/list` and `tools/call` for outbound platform actions (send message, respond to interaction).
 3. **Discovery tools** annotated with `readOnlyHint` for safe inspection by all user-facing threads (list channels, query metadata).
 
@@ -55,11 +55,10 @@ The system decouples infrastructure concerns (subscription management, event buf
 2. Discord MCP Server: gateway event → allowlist check → emit notifications/events/event
 3. If no connector handle exists:
    - Event buffered in server's ring buffer
-   - Server emits notifications/events/list_changed
    - User may ask agent to attach via connector tool (action: channels, then action: attach)
    - Agent calls connector tool → creates handle + event task + thread
-   - Subscription activated → buffered events replayed via cursor
-4. Connector Handle (infrastructure): buffers event, flushes batch
+   - Subscription activated with a null cursor → starts from now; later restarts resume from the stored cursor
+4. Connector Handle (infrastructure): event arrives on the handle's stream (routed by _meta subscription id), buffers, flushes batch
 5. Persist as developer-role message (outbox) → fire connector:event:{handleId} trigger
 6. Event task wakes → agent loop processes with platform tools → discord_send_message
 7. Tool execute closure → mcpClient.callTool() → Discord API
@@ -90,8 +89,8 @@ Available to all user-facing threads as a `kind: "builtin"` tool. Follows the ac
 
 Connector handles support two delivery modes:
 
-- **Push (events/stream)**: Active stream reference. On `notifications/events/event`, appends to buffer. Periodic flush (or size threshold) → persist batch → fire trigger.
-- **Poll (events/poll)**: Timer fires at `nextPollSeconds` interval (from server response). Calls `events/poll` with stored cursor. Empty response = no-op, no task wake.
+- **Push (events/stream)**: One long-lived request per handle, confirmed by `notifications/events/active`. Every stream message carries the request id in `_meta["io.modelcontextprotocol/subscriptionId"]`. On `notifications/events/event`, appends to buffer. Periodic flush → persist batch → fire trigger. `notifications/events/heartbeat` advances the stored cursor during quiet periods.
+- **Poll (events/poll)**: Calls `events/poll` with the stored cursor. `hasMore: true` re-polls immediately; otherwise the timer waits `nextPollMs` (floored at 1000 ms). The response-level cursor is persisted. Empty response = no task wake.
 
 From the event task's perspective, both modes produce identical behavior: a developer-role message appears containing the event batch, and the task wakes.
 
@@ -117,7 +116,7 @@ Requirements use the prefix `R-MPC` (MCP Platform Connectors).
 
 ### 3.1 Ubiquitous
 
-**R-MPC1.** The system shall implement each platform connector as a standard MCP `Server` instance exposing `events/list`, `events/stream`, `events/poll`, `tools/list`, and `tools/call` endpoints per the MCP Events extension specification.
+**R-MPC1.** The system shall implement each platform connector as a standard MCP `Server` instance exposing `events/list`, `events/stream`, `events/poll`, `tools/list`, and `tools/call` endpoints per the MCP Events extension (SEP-3415). Each server shall advertise `io.modelcontextprotocol/events` under `capabilities.extensions`, and the registry shall not send `events/*` requests to a server that does not. Every result shall carry `resultType: "complete"`. Each `events/list` entry shall declare `delivery` (a non-empty subset of `push` and `poll`), `inputSchema`, and `payloadSchema`.
 
 **R-MPC2.** The system shall connect MCP servers in-process using `InMemoryTransport`, with zero IPC overhead. Each platform's MCP server shall be instantiated by a factory function accepting a `PlatformConnectorConfig` and returning a configured `Server` instance.
 
@@ -147,13 +146,13 @@ Requirements use the prefix `R-MPC` (MCP Platform Connectors).
 
 **R-MPC15.** The system shall gate platform connector instantiation via leader election using `PlatformLeaderElection`. Only the leader shall call `registerServer()` and create InMemoryTransport pairs. Non-leader hosts shall have no active MCP servers, no platform tools, and no subscriptions.
 
-**R-MPC16.** On leader failover, the new leader shall read all non-deleted `connector_handles` rows and reconstitute subscriptions with cursors. The `events/stream` request shall include `cursor: <stored_value>` to resume from the last persisted position.
+**R-MPC16.** On leader failover, the new leader shall read all non-deleted `connector_handles` rows and reconstitute subscriptions with cursors. The `events/stream` request shall include `cursor: <stored_value>` (or `null` when none is stored) and omit `maxAgeMs`, resuming from the last persisted position.
 
-**R-MPC17.** The system shall persist the event cursor after each successful batch delivery via `updateRow()` on the `connector_handle` row (outbox). The cursor shall advance monotonically with each batch.
+**R-MPC17.** The system shall persist the event cursor after each successful batch delivery via `updateRow()` on the `connector_handle` row (outbox): the last event's cursor for push, the response-level cursor for poll. The cursor shall advance monotonically. Cursor-only advances (stream confirmation, heartbeat, empty poll) shall be written only when the value changes and no push events are buffered unflushed. A `null` cursor shall never be persisted.
 
-**R-MPC18.** The system shall support transparent delivery modes (push and poll). Push-mode subscriptions shall buffer events from `notifications/events/event` and flush batches periodically. Poll-mode subscriptions shall call `events/poll` at `nextPollSeconds` intervals with the stored cursor. Both modes shall produce identical developer-role messages.
+**R-MPC18.** The system shall support transparent delivery modes (push and poll). Push-mode subscriptions shall buffer events from `notifications/events/event` and flush batches periodically. Push-mode `events/stream` requests shall not be awaited inline and shall not run under the SDK's default request timeout. Poll-mode subscriptions shall call `events/poll` with the stored cursor, re-polling immediately on `hasMore: true` and otherwise after `nextPollMs` (floored at 1000 ms). Both modes shall produce identical developer-role messages.
 
-**R-MPC19.** When `events/poll` returns an empty `events` array, the system shall reschedule the poll timer but shall not persist a developer-role message, fire a trigger, or wake the event task (zero inference cost).
+**R-MPC19.** When `events/poll` returns an empty `events` array, the system shall reschedule the poll timer and may persist an advanced response cursor, but shall not persist a developer-role message, fire a trigger, or wake the event task (zero inference cost).
 
 **R-MPC20.** The system shall advertise connected platform servers in `hosts.platforms` (JSON array of server names) via `updateRow()` at startup. Relay intake routing shall use this field for platform affinity: intake payloads with `platform: "discord"` shall route to the host advertising `["discord"]` in its platforms array.
 
@@ -173,7 +172,7 @@ Requirements use the prefix `R-MPC` (MCP Platform Connectors).
 
 ### 3.3 Optional
 
-**R-MPC27.** The system may emit `notifications/events/list_changed` from MCP servers when new conversations become available (e.g., new Discord DM users). This notification is informational and does not trigger automatic subscription creation.
+**R-MPC27.** A connector whose event types change at runtime may declare `listChanged: true` in its extension settings and emit `notifications/events/list_changed` on a `subscriptions/listen` stream. Discord's event types are static, so it declares an empty settings object and emits none. The notification is informational and does not trigger automatic subscription creation.
 
 **R-MPC28.** The `connector channels` action may fall back to `remotePlatformRequest` when the requested server is registered on a remote leader host. The remote request shall proxy the MCP `events/list` call via the relay mechanism and return the annotated result.
 
@@ -181,7 +180,7 @@ Requirements use the prefix `R-MPC` (MCP Platform Connectors).
 
 **AC1: Platform events arrive as MCP Events and persist correctly**
 
-- AC1.1: Discord DM received → MCP server emits `notifications/events/event` with correct eventId, name, timestamp, data, cursor
+- AC1.1: Discord DM received → MCP server emits `notifications/events/event` with correct eventId, name, timestamp, data, cursor, and `_meta` subscription id
 - AC1.2: Event persisted as `role: "developer"` message in correct event task thread via outbox
 - AC1.3: Duplicate event (same eventId) not persisted twice
 - AC1.4: Bot's own messages never emitted as events
@@ -218,8 +217,8 @@ Requirements use the prefix `R-MPC` (MCP Platform Connectors).
 
 **AC5: Delivery mode transparency**
 
-- AC5.1: Push-mode subscription delivers events via `notifications/events/event` → batch → trigger
-- AC5.2: Poll-mode timer calls `events/poll` at server-specified interval
+- AC5.1: Push-mode subscription opens `events/stream`, resolves on `notifications/events/active`, and delivers events routed by `_meta` subscription id via `notifications/events/event` → batch → trigger
+- AC5.2: Poll-mode timer calls `events/poll` at the server-specified `nextPollMs` (floored at 1000 ms), immediately on `hasMore`
 - AC5.3: Poll with no new events produces no inference cost (no task wake)
 - AC5.4: Both modes produce identical developer-role messages
 - AC5.5: Cursor persisted after each successful batch delivery
@@ -375,7 +374,7 @@ Multi-host clusters require synchronized deployment: all hosts must run the post
 ## 7. Glossary
 
 - **MCP (Model Context Protocol)** — A standardized protocol for exposing resources, prompts, and tools to LLM applications, with an Events extension for event streaming.
-- **MCP Events extension** — Extension adding `events/list`, `events/stream`, `events/poll` endpoints and `notifications/events/event`, `notifications/events/list_changed` notifications for push/poll event delivery.
+- **MCP Events extension** — SEP-3415 (`io.modelcontextprotocol/events`). Adds `events/list`, `events/stream`, `events/poll` (plus webhook `events/subscribe`/`events/unsubscribe`, not offered by in-process connectors), the `notifications/events/{active,event,heartbeat,error,terminated,list_changed}` notifications, and error codes `NotFound` (-32023), `Forbidden` (-32024), `ResourceExhausted` (-32025), `Unsupported` (-32026), and `CallbackEndpointError` (-32027) alongside `InvalidParams` (-32602).
 - **InMemoryTransport** — An MCP transport connecting client and server in the same process without IPC overhead (no stdio, HTTP, or WebSocket).
 - **Connector handle** — A persistent entity (synced table row) representing an active subscription to a platform event stream, keyed by `(server_name, event_name, event_args)`.
 - **Event task** — A task with `type: "event"` that wakes when a specific event fires; each connector handle has one event task processing batches of platform events.
@@ -386,8 +385,8 @@ Multi-host clusters require synchronized deployment: all hosts must run the post
 - **LWW (Last-Write-Wins)** — Conflict resolution strategy for synced tables where the most recent `modified_at` timestamp wins during merge.
 - **Outbox pattern** — Write pattern where mutations to synced tables MUST use `insertRow()`, `updateRow()`, or `softDelete()` helpers to generate `change_log` entries for cross-host replication.
 - **`role: "developer"`** — Message role for system-generated context injected into agent threads (events, notifications, volatile context); distinct from user/assistant/tool messages.
-- **Cursor** — An opaque string token from the MCP server representing a position in an event stream, used for replay and deduplication after reconnection or failover.
-- **Delivery mode** — Whether events arrive via `events/stream` (push) or `events/poll` (poll); connector handle infrastructure makes this transparent to event tasks.
+- **Cursor** — An opaque string token from the MCP server representing a position in an event stream, used for replay and deduplication after reconnection or failover. An absent or `null` cursor means "start from now".
+- **Delivery mode** — Whether events arrive via `events/stream` (push) or `events/poll` (poll), chosen at attach from the event type's advertised `delivery` list; connector handle infrastructure makes this transparent to event tasks.
 - **Tool scoping** — Mechanism injecting platform tools into agent loops based on thread binding: event task threads get full tools from their bound server; user-facing threads get connector tool + read-only platform tools.
 - **ContentBlock** — Union type for LLM message content: `text | tool_use | image | document`, used for inline image attachments under 1MB (base64) or 1MB or larger (file_ref).
 - **Interaction** — Discord-specific ephemeral message type (slash command, context menu) with a 15-minute callback token; handled via separate `interaction.received` event type and `discord_respond_interaction` tool.

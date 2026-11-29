@@ -5,8 +5,23 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { ChannelType, PermissionFlagsBits } from "discord.js";
 import { z } from "zod";
 import { compareCursors } from "../cursor-order.js";
+import {
+	DEFAULT_POLL_MAX_EVENTS,
+	EVENTS_EXTENSION_ID,
+	type EventDescriptor,
+	type EventOccurrence,
+	EventsErrorCode,
+	SERVER_NEXT_POLL_MS,
+	SUBSCRIPTION_ID_META,
+	assertDeliveryOffered,
+	eventsError,
+	eventsListParamsSchema,
+	eventsPollParamsSchema,
+	eventsStreamParamsSchema,
+	grantHeartbeatMs,
+	normalizeCursor,
+} from "../events-protocol.js";
 import type { PlatformCommandSpec } from "../platform-commands.js";
-import { CHANNEL_ACCESS_DENIED_CODE } from "../subscription-errors.js";
 
 // Discord.js types imported dynamically to avoid hard dep at module load
 type DiscordClient = import("discord.js").Client;
@@ -22,18 +37,18 @@ type EventAttachment =
 const ATTACHMENT_FILE_REF_THRESHOLD = 1024 * 1024;
 
 /**
- * Throws a subscription-rejection error if the bot definitively cannot view the
- * target channel of a `message.received` subscription. DMs are exempt — they
- * are gated by the `allowed_users` allowlist, not per-channel permissions, and
- * carry no `guild`/`permissionsFor`. A guild channel is rejected ONLY on a
- * definitive negative: the channel is fetched, its guild + bot member + channel
- * permissions all resolve, and `ViewChannel` is absent. Every unresolvable case
- * (fetch throws, channel missing, cold guild-member cache, no `permissionsFor`)
- * is treated as "cannot confirm" and does NOT throw — a subscription-time gate
- * must not nuke a legitimate handle just because the cache is cold during a
- * failover reconnect. `code` rides on the thrown error so the registry can tell
- * a permanent access denial (roll the handle back) from a transient stream
- * failure (leave it, retry later).
+ * Throws `Forbidden` if the bot definitively cannot view the target channel of
+ * a `message.received` subscription. DMs are exempt — they are gated by the
+ * `allowed_users` allowlist, not per-channel permissions, and carry no
+ * `guild`/`permissionsFor`. A guild channel is rejected ONLY on a definitive
+ * negative: the channel is fetched, its guild + bot member + channel
+ * permissions all resolve, and `ViewChannel` is absent. Every unresolvable
+ * case (fetch throws, channel missing, cold guild-member cache, no
+ * `permissionsFor`) is treated as "cannot confirm" and does NOT throw — a
+ * subscription-time gate must not nuke a legitimate handle just because the
+ * cache is cold during a failover reconnect. The extension error code rides
+ * on the JSON-RPC error so the registry can tell a permanent access denial
+ * (roll the handle back) from a transient stream failure (leave it, retry).
  */
 async function assertBotCanViewChannel(client: DiscordClient, channelId: string): Promise<void> {
 	let channel: unknown;
@@ -55,19 +70,121 @@ async function assertBotCanViewChannel(client: DiscordClient, channelId: string)
 	const perms = c.permissionsFor(me);
 	if (!perms) return; // unresolvable — do not block
 	if (!perms.has(PermissionFlagsBits.ViewChannel)) {
-		const err = new Error(
+		throw eventsError(
+			EventsErrorCode.Forbidden,
 			`Cannot subscribe to channel ${channelId}: bot lacks View Channel permission`,
-		) as Error & { code?: number };
-		err.code = CHANNEL_ACCESS_DENIED_CODE;
-		throw err;
+			{ reason: "missing_view_channel" },
+		);
 	}
 }
 
-/** Event subscription storage */
-interface Subscription {
-	subscriptionId: string;
+/** One live `events/stream` request (push subscription). */
+interface StreamSubscription {
+	/** JSON-RPC id of the `events/stream` request; echoed in every stream message's `_meta`. */
+	streamId: string | number;
 	eventName: string;
 	params: Record<string, unknown>;
+	/** Position the server has checked up to; carried by heartbeats. */
+	position: string;
+	heartbeatMs: number;
+	heartbeatTimer: ReturnType<typeof setTimeout> | null;
+	notify: (method: string, params: Record<string, unknown>) => void;
+	release: () => void;
+}
+
+/** Event types this connector offers. Both are emit-only with snowflake replay. */
+const EVENT_DESCRIPTORS: EventDescriptor[] = [
+	{
+		name: "message.received",
+		description: "Discord message received from a user",
+		delivery: ["push", "poll"],
+		inputSchema: {
+			type: "object",
+			properties: {
+				channel_id: {
+					type: "string",
+					description: "Discord channel ID to subscribe to",
+				},
+			},
+			required: ["channel_id"],
+		},
+		payloadSchema: {
+			type: "object",
+			properties: {
+				author: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						username: { type: "string" },
+						display_name: { type: "string" },
+					},
+				},
+				channel_id: { type: "string" },
+				guild_id: { type: ["string", "null"], description: "null for DMs" },
+				channel_name: { type: "string" },
+				content: { type: "string" },
+				attachments: {
+					type: "array",
+					description: "Images < 1 MB inline as base64; larger files as file_ref",
+					items: { type: "object" },
+				},
+				message_id: { type: "string" },
+			},
+			required: ["author", "channel_id", "guild_id", "content", "attachments", "message_id"],
+		},
+	},
+	{
+		name: "interaction.received",
+		description: "Discord interaction (slash command or context menu) received",
+		delivery: ["push", "poll"],
+		inputSchema: {
+			type: "object",
+			properties: {},
+			required: [],
+		},
+		payloadSchema: {
+			type: "object",
+			properties: {
+				callback_id: { type: "string" },
+				interaction_type: { type: "string", enum: ["slash_command", "context_menu"] },
+				user: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						username: { type: "string" },
+						display_name: { type: "string" },
+					},
+				},
+				channel_id: { type: "string" },
+				command: {
+					type: "object",
+					description: "Slash commands only",
+					properties: { name: { type: "string" }, options: { type: "object" } },
+				},
+				target_message: {
+					type: "object",
+					description: "Context-menu commands only",
+					properties: {
+						content: { type: "string" },
+						author: { type: "object" },
+						attachments: { type: "array", items: { type: "object" } },
+					},
+				},
+			},
+			required: ["callback_id", "interaction_type", "user", "channel_id"],
+		},
+	},
+];
+
+/** Ring-buffer capacity for emit-only replay. */
+const EVENT_BUFFER_CAPACITY = 1000;
+
+function maxCursor(a: string, b: string): string {
+	return compareCursors(a, b) >= 0 ? a : b;
+}
+
+function matchesParams(params: Record<string, unknown>, data: Record<string, unknown>): boolean {
+	return Object.entries(params).every(([key, value]) => data[key] === value);
 }
 interface BufferedEvent {
 	eventId: string;
@@ -98,8 +215,8 @@ interface StoredInteraction {
  * Factory function to create a Discord MCP Server.
  *
  * Returns a configured MCP Server that:
- * - Declares event types via events/list handler
- * - Streams events via events/stream with subscription support
+ * - Advertises the MCP Events extension (SEP-3415) under `capabilities.extensions`
+ * - Lists event types via `events/list`, offering push (`events/stream`) and poll (`events/poll`)
  * - Exposes discord_send_message and discord_respond_interaction tools
  * - Filters by allowlist
  * - Handles attachments inline (base64 < 1MB, file_ref >= 1MB)
@@ -116,6 +233,7 @@ export function createDiscordServer(
 			version: "1.0.0",
 		},
 		{
+			capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } },
 			// Server-level orientation prose, surfaced to threads bound to this
 			// connector via PlatformMcpRegistry.getInstructionsForThread(). This
 			// is the decoupled channel for connector-specific guidance: bound
@@ -139,24 +257,11 @@ export function createDiscordServer(
 	// Discord-issued snowflake (msg.id / interaction.id) directly as cursor.
 	// See BufferedEvent.cursor docstring for the restart-collision rationale.
 	const eventBuffer: BufferedEvent[] = [];
-	const subscriptions = new Map<string, Subscription>();
+	/** Cursor of the newest event the ring buffer has evicted; `null` until one is. */
+	let evictedThrough: string | null = null;
+	const subscriptions = new Set<StreamSubscription>();
 	const interactionStore = new Map<string, StoredInteraction>();
 	const recentMessageIds = new Set<string>();
-
-	// events/* are bound-specific; not in the MCP SDK schema set, so we declare
-	// their params schemas here and register them via the v2 custom-method form
-	// setRequestHandler(method, { params }, handler) — the handler receives the
-	// parsed params directly, not the request envelope. events/list takes none.
-	const eventsStreamParams = z.object({
-		event: z.string(),
-		params: z.record(z.string(), z.unknown()).optional(),
-		cursor: z.string().optional(),
-	});
-	const eventsPollParams = z.object({
-		event: z.string(),
-		params: z.record(z.string(), z.unknown()).optional(),
-		cursor: z.string().optional(),
-	});
 
 	// Cleanup expired interactions every 60 seconds
 	const interactionCleanupInterval = setInterval(() => {
@@ -170,22 +275,111 @@ export function createDiscordServer(
 	}, 60_000);
 	interactionCleanupInterval.unref();
 
-	// Helper to send notifications
-	function sendNotification(method: string, params: Record<string, unknown>): void {
-		server.notification({
-			method,
-			params,
-		} as Record<string, unknown> & { method: string; params: Record<string, unknown> });
+	/** Latest buffered position, or "0" when nothing has been buffered yet. */
+	function latestPosition(): string {
+		return eventBuffer[eventBuffer.length - 1]?.cursor ?? "0";
+	}
+
+	function toOccurrence(e: BufferedEvent, withCursor: boolean): EventOccurrence {
+		const occurrence: EventOccurrence = {
+			eventId: e.eventId,
+			name: e.name,
+			timestamp: e.timestamp,
+			data: e.data,
+		};
+		if (withCursor) occurrence.cursor = e.cursor;
+		return occurrence;
+	}
+
+	/**
+	 * Validates a subscription statically: known name (`NotFound`), offered
+	 * delivery mode (`Unsupported`), and well-formed arguments (`InvalidParams`).
+	 */
+	function validateSubscription(
+		name: string,
+		args: Record<string, unknown> | undefined,
+		mode: "push" | "poll",
+	): Record<string, unknown> {
+		const descriptor = EVENT_DESCRIPTORS.find((d) => d.name === name);
+		if (!descriptor) {
+			throw eventsError(EventsErrorCode.NotFound, `Unknown event type: ${name}`, {
+				kind: "event",
+			});
+		}
+		assertDeliveryOffered(descriptor, mode);
+		const eventArgs = args ?? {};
+		if (name === "message.received") {
+			if (!eventArgs.channel_id || typeof eventArgs.channel_id !== "string") {
+				throw eventsError(
+					EventsErrorCode.InvalidParams,
+					"message.received requires a string channel_id argument",
+				);
+			}
+		}
+		return eventArgs;
+	}
+
+	/**
+	 * Rejects a `message.received` subscription to a guild channel the bot
+	 * cannot view. Such a subscription would sit in the handle/task tables
+	 * forever, never delivering — Discord never sends messageCreate for a
+	 * channel the bot can't see.
+	 */
+	async function assertAccess(name: string, args: Record<string, unknown>): Promise<void> {
+		if (name === "message.received") {
+			await assertBotCanViewChannel(client, args.channel_id as string);
+		}
+	}
+
+	/**
+	 * Replays buffered events after a non-null cursor. `truncated` is set when
+	 * the ring buffer has evicted events past the cursor, or when the
+	 * `maxAgeMs` floor skipped matching events.
+	 */
+	function replayFrom(
+		name: string,
+		args: Record<string, unknown>,
+		cursor: string,
+		maxAgeMs: number | undefined,
+	): { events: BufferedEvent[]; truncated: boolean } {
+		let events = eventBuffer.filter(
+			(e) => compareCursors(e.cursor, cursor) > 0 && e.name === name && matchesParams(args, e.data),
+		);
+		let truncated = evictedThrough !== null && compareCursors(evictedThrough, cursor) > 0;
+		if (maxAgeMs !== undefined) {
+			const floor = Date.now() - maxAgeMs;
+			const kept = events.filter((e) => Date.parse(e.timestamp) >= floor);
+			if (kept.length < events.length) truncated = true;
+			events = kept;
+		}
+		return { events, truncated };
+	}
+
+	function armHeartbeat(sub: StreamSubscription): void {
+		if (sub.heartbeatTimer) clearTimeout(sub.heartbeatTimer);
+		sub.heartbeatTimer = setTimeout(() => {
+			if (!subscriptions.has(sub)) return;
+			sendOnStream(sub, "notifications/events/heartbeat", { cursor: sub.position });
+		}, sub.heartbeatMs);
+		sub.heartbeatTimer.unref?.();
+	}
+
+	/** Sends one stream message tagged with the stream id; any message resets the heartbeat. */
+	function sendOnStream(
+		sub: StreamSubscription,
+		method: string,
+		params: Record<string, unknown>,
+	): void {
+		sub.notify(method, { ...params, _meta: { [SUBSCRIPTION_ID_META]: sub.streamId } });
+		armHeartbeat(sub);
 	}
 
 	// Helper to add event to buffer and emit to subscriptions
 	function emitEvent(eventId: string, eventName: string, eventData: Record<string, unknown>): void {
-		const now = new Date().toISOString();
-
 		const bufferedEvent: BufferedEvent = {
 			eventId,
 			name: eventName,
-			timestamp: now,
+			timestamp: new Date().toISOString(),
 			data: eventData,
 			// eventId === cursor for Discord (both are the snowflake). Kept as
 			// distinct fields because the wire shape allows other connectors to
@@ -194,161 +388,120 @@ export function createDiscordServer(
 		};
 
 		eventBuffer.push(bufferedEvent);
-		if (eventBuffer.length > 1000) {
-			eventBuffer.shift();
+		if (eventBuffer.length > EVENT_BUFFER_CAPACITY) {
+			const evicted = eventBuffer.shift();
+			if (evicted) evictedThrough = evicted.cursor;
 		}
 
-		for (const subscription of subscriptions.values()) {
-			if (subscription.eventName === eventName) {
-				let matches = true;
-				for (const [key, value] of Object.entries(subscription.params)) {
-					if (eventData[key] !== value) {
-						matches = false;
-						break;
-					}
-				}
-				if (matches) {
-					sendNotification("notifications/events/event", {
-						subscriptionId: subscription.subscriptionId,
-						eventId: bufferedEvent.eventId,
-						name: bufferedEvent.name,
-						timestamp: bufferedEvent.timestamp,
-						data: bufferedEvent.data,
-						cursor: bufferedEvent.cursor,
-					});
-				}
+		for (const sub of subscriptions) {
+			// Every stream has now checked up to this event, matched or not.
+			sub.position = maxCursor(sub.position, bufferedEvent.cursor);
+			if (sub.eventName === eventName && matchesParams(sub.params, eventData)) {
+				sendOnStream(sub, "notifications/events/event", { ...toOccurrence(bufferedEvent, true) });
 			}
 		}
 	}
 
-	// Handle events/list request
-	server.setRequestHandler("events/list", { params: z.object({}) }, async () => {
-		return {
-			events: [
-				{
-					name: "message.received",
-					description: "Discord message received from a user",
-					inputSchema: {
-						type: "object",
-						properties: {
-							channel_id: {
-								type: "string",
-								description: "Discord channel ID to subscribe to",
-							},
-						},
-						required: ["channel_id"],
-					},
-				},
-				{
-					name: "interaction.received",
-					description: "Discord interaction (slash command or context menu) received",
-					inputSchema: {
-						type: "object",
-						properties: {},
-						required: [],
-					},
-				},
-			],
-		};
+	// events/list: a single page; `cursor` is accepted and no `nextCursor` is returned.
+	server.setRequestHandler("events/list", { params: eventsListParamsSchema }, async () => {
+		return { resultType: "complete", events: EVENT_DESCRIPTORS };
 	});
 
-	// Handle events/stream request
-	server.setRequestHandler("events/stream", { params: eventsStreamParams }, async (params) => {
-		const eventName = params.event;
-		const eventParams = (params.params as Record<string, unknown>) || {};
+	// events/stream: a long-lived request per push subscription. Validation
+	// failures reject immediately; otherwise `notifications/events/active`
+	// confirms the stream, events and heartbeats follow, and the request stays
+	// pending until the client cancels it (or the server closes).
+	server.setRequestHandler(
+		"events/stream",
+		{ params: eventsStreamParamsSchema },
+		async (params, ctx) => {
+			const eventArgs = validateSubscription(params.name, params.arguments, "push");
+			await assertAccess(params.name, eventArgs);
 
-		// Validate event name
-		if (eventName !== "message.received" && eventName !== "interaction.received") {
-			throw new Error(`Unknown event type: ${eventName}`);
-		}
+			const streamId = ctx.mcpReq.id;
+			const cursor = normalizeCursor(params.cursor);
+			// maxAgeMs is ignored for a null cursor: null already means "now".
+			const replay =
+				cursor === null
+					? { events: [], truncated: false }
+					: replayFrom(params.name, eventArgs, cursor, params.maxAgeMs);
 
-		// Validate required params per event type
-		if (eventName === "message.received") {
-			if (!eventParams.channel_id || typeof eventParams.channel_id !== "string") {
-				throw new Error("message.received requires channel_id in event params");
+			let resolveDone: () => void = () => {};
+			const done = new Promise<void>((resolve) => {
+				resolveDone = resolve;
+			});
+			const sub: StreamSubscription = {
+				streamId,
+				eventName: params.name,
+				params: eventArgs,
+				position: cursor === null ? latestPosition() : maxCursor(cursor, latestPosition()),
+				heartbeatMs: grantHeartbeatMs(params.heartbeatMs),
+				heartbeatTimer: null,
+				notify: (method, notificationParams) => {
+					ctx.mcpReq.notify({ method, params: notificationParams }).catch((err: unknown) => {
+						logger.debug("[discord-server] stream notification failed", {
+							method,
+							error: String(err),
+						});
+					});
+				},
+				release: () => {
+					if (!subscriptions.delete(sub)) return;
+					if (sub.heartbeatTimer) clearTimeout(sub.heartbeatTimer);
+					sub.heartbeatTimer = null;
+					resolveDone();
+				},
+			};
+			// Registration, confirmation, and replay run synchronously, so no
+			// emitEvent can interleave between the replay snapshot and going live.
+			subscriptions.add(sub);
+			sendOnStream(sub, "notifications/events/active", {
+				cursor: cursor ?? sub.position,
+				truncated: replay.truncated,
+				heartbeatMs: sub.heartbeatMs,
+			});
+			for (const e of replay.events) {
+				sendOnStream(sub, "notifications/events/event", { ...toOccurrence(e, true) });
 			}
-			// Reject subscriptions to a guild channel the bot cannot view. A
-			// dead subscription (bot lacks View Channel) would otherwise sit in
-			// the handle/task tables forever, never delivering — Discord never
-			// sends messageCreate for a channel the bot can't see. Throwing here
-			// (before subscriptions.set) refuses registration; the code on the
-			// error lets the registry roll the handle back rather than retry.
-			await assertBotCanViewChannel(client, eventParams.channel_id);
+
+			const signal = ctx.mcpReq.signal;
+			if (signal.aborted) sub.release();
+			else signal.addEventListener("abort", () => sub.release(), { once: true });
+			await done;
+			return { resultType: "complete", _meta: { [SUBSCRIPTION_ID_META]: streamId } };
+		},
+	);
+
+	// events/poll: stateless. A null (or absent) cursor starts from now and
+	// returns no events; a non-null cursor replays the buffer after it.
+	server.setRequestHandler("events/poll", { params: eventsPollParamsSchema }, async (params) => {
+		const eventArgs = validateSubscription(params.name, params.arguments, "poll");
+		await assertAccess(params.name, eventArgs);
+
+		const cursor = normalizeCursor(params.cursor);
+		if (cursor === null) {
+			return {
+				resultType: "complete",
+				events: [],
+				cursor: latestPosition(),
+				truncated: false,
+				hasMore: false,
+				nextPollMs: SERVER_NEXT_POLL_MS,
+			};
 		}
 
-		const subscriptionId = randomUUID();
-		subscriptions.set(subscriptionId, {
-			subscriptionId,
-			eventName,
-			params: eventParams,
-		});
-
-		// If cursor provided, replay buffered events. Cursors are snowflake
-		// strings — compare via BigInt to avoid Number precision loss above 2^53.
-		const cursor = params.cursor;
-		if (cursor) {
-			const matchingEvents = eventBuffer.filter(
-				(e) =>
-					compareCursors(e.cursor, cursor) > 0 &&
-					e.name === eventName &&
-					Object.entries(eventParams).every(([key, value]) => e.data[key] === value),
-			);
-
-			for (const bufferedEvent of matchingEvents) {
-				sendNotification("notifications/events/event", {
-					subscriptionId,
-					eventId: bufferedEvent.eventId,
-					name: bufferedEvent.name,
-					timestamp: bufferedEvent.timestamp,
-					data: bufferedEvent.data,
-					cursor: bufferedEvent.cursor,
-				});
-			}
-		}
-
-		return { subscriptionId };
-	});
-
-	// Handle events/poll request
-	server.setRequestHandler("events/poll", { params: eventsPollParams }, async (params) => {
-		const eventName = params.event;
-		const eventParams = (params.params as Record<string, unknown>) || {};
-		const cursorStr = params.cursor;
-
-		// Validate event name
-		if (eventName !== "message.received" && eventName !== "interaction.received") {
-			throw new Error(`Unknown event type: ${eventName}`);
-		}
-
-		// Validate required params per event type
-		if (eventName === "message.received") {
-			if (!eventParams.channel_id || typeof eventParams.channel_id !== "string") {
-				throw new Error("message.received requires channel_id in event params");
-			}
-		}
-
-		// Cursors are snowflake strings — only filter when caller supplied one;
-		// when absent we treat as "from the beginning of the buffer."
-		const matchingEvents = eventBuffer.filter(
-			(e) =>
-				(cursorStr === undefined || compareCursors(e.cursor, cursorStr) > 0) &&
-				e.name === eventName &&
-				Object.entries(eventParams).every(([key, value]) => e.data[key] === value),
-		);
-
+		const replay = replayFrom(params.name, eventArgs, cursor, params.maxAgeMs);
+		const maxEvents = params.maxEvents ?? DEFAULT_POLL_MAX_EVENTS;
+		const batch = replay.events.slice(0, maxEvents);
+		const hasMore = replay.events.length > maxEvents;
+		const lastReturned = batch[batch.length - 1];
 		return {
-			events: matchingEvents.map((e) => ({
-				eventId: e.eventId,
-				name: e.name,
-				timestamp: e.timestamp,
-				data: e.data,
-				cursor: e.cursor,
-			})),
-			cursor:
-				matchingEvents.length > 0
-					? matchingEvents[matchingEvents.length - 1].cursor
-					: cursorStr || "0",
-			nextPollSeconds: 2,
+			resultType: "complete",
+			events: batch.map((e) => toOccurrence(e, false)),
+			cursor: hasMore && lastReturned ? lastReturned.cursor : maxCursor(cursor, latestPosition()),
+			truncated: replay.truncated,
+			hasMore,
+			nextPollMs: SERVER_NEXT_POLL_MS,
 		};
 	});
 
@@ -628,6 +781,7 @@ export function createDiscordServer(
 	const originalClose = mcpServer.close.bind(mcpServer);
 	mcpServer.close = async (...args) => {
 		clearInterval(interactionCleanupInterval);
+		for (const sub of Array.from(subscriptions)) sub.release();
 		return originalClose(...args);
 	};
 

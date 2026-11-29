@@ -4,6 +4,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createDiscordServer } from "../connectors/discord-server";
 import type { PlatformCommandInvocation, PlatformCommandSpec } from "../platform-commands";
+import { openStream } from "./events-test-helpers";
 
 // Mock Logger
 const mockLogger: Logger = {
@@ -281,19 +282,7 @@ describe("Discord MCP Server", () => {
 		server = discordServer;
 		client = mcpClient;
 
-		const subscribeSchema = z.object({
-			subscriptionId: z.string(),
-		});
-		await mcpClient.request(
-			{
-				method: "events/stream",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
-			},
-			subscribeSchema,
-		);
+		await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
 
 		const botMessage: MockDiscordMessage = {
 			id: "bot-msg-1",
@@ -318,16 +307,13 @@ describe("Discord MCP Server", () => {
 		const pollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const pollResult = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 			},
 			pollSchema,
 		);
@@ -343,19 +329,7 @@ describe("Discord MCP Server", () => {
 		server = discordServer;
 		client = mcpClient;
 
-		const subscribeSchema = z.object({
-			subscriptionId: z.string(),
-		});
-		await mcpClient.request(
-			{
-				method: "events/stream",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
-			},
-			subscribeSchema,
-		);
+		await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
 
 		const disallowedMessage: MockDiscordMessage = {
 			id: "msg-disallowed",
@@ -380,16 +354,13 @@ describe("Discord MCP Server", () => {
 		const pollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const pollResult = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 			},
 			pollSchema,
 		);
@@ -404,19 +375,7 @@ describe("Discord MCP Server", () => {
 		client = mcpClient;
 
 		// First, subscribe to the event to set up the listener
-		const subscribeSchema = z.object({
-			subscriptionId: z.string(),
-		});
-		await mcpClient.request(
-			{
-				method: "events/stream",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
-			},
-			subscribeSchema,
-		);
+		await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
 
 		// Trigger a message from an allowed user
 		const allowedMessage: MockDiscordMessage = {
@@ -442,16 +401,13 @@ describe("Discord MCP Server", () => {
 		const pollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const pollResult = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 			},
 			pollSchema,
 		);
@@ -502,19 +458,7 @@ describe("Discord MCP Server", () => {
 					bytes: async () => pngBuffer,
 				}) as any;
 
-			const subscribeSchema = z.object({
-				subscriptionId: z.string(),
-			});
-			await mcpClient.request(
-				{
-					method: "events/stream",
-					params: {
-						event: "message.received",
-						params: { channel_id: "ch-1" },
-					},
-				},
-				subscribeSchema,
-			);
+			await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
 
 			// Create a message with a small attachment
 			const messageWithAttachment: MockDiscordMessage = {
@@ -550,16 +494,13 @@ describe("Discord MCP Server", () => {
 			const pollSchema = z.object({
 				events: z.array(z.unknown()),
 				cursor: z.string(),
-				nextPollSeconds: z.number(),
+				nextPollMs: z.number(),
 			});
 
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: {
-						event: "message.received",
-						params: { channel_id: "ch-1" },
-					},
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 				},
 				pollSchema,
 			);
@@ -600,19 +541,7 @@ describe("Discord MCP Server", () => {
 					bytes: async () => largeBuffer,
 				}) as any;
 
-			const subscribeSchema = z.object({
-				subscriptionId: z.string(),
-			});
-			await mcpClient.request(
-				{
-					method: "events/stream",
-					params: {
-						event: "message.received",
-						params: { channel_id: "ch-1" },
-					},
-				},
-				subscribeSchema,
-			);
+			await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
 
 			// Create a message with a large attachment (>= 1MB)
 			const messageWithAttachment: MockDiscordMessage = {
@@ -648,16 +577,13 @@ describe("Discord MCP Server", () => {
 			const pollSchema = z.object({
 				events: z.array(z.unknown()),
 				cursor: z.string(),
-				nextPollSeconds: z.number(),
+				nextPollMs: z.number(),
 			});
 
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: {
-						event: "message.received",
-						params: { channel_id: "ch-1" },
-					},
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 				},
 				pollSchema,
 			);
@@ -771,16 +697,13 @@ describe("Discord MCP Server", () => {
 		const eventsPollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const pollResult = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "interaction.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "interaction.received", arguments: { channel_id: "ch-1" } },
 			},
 			eventsPollSchema,
 		);
@@ -845,16 +768,13 @@ describe("Discord MCP Server", () => {
 		const eventsPollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const pollResult = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "interaction.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "interaction.received", arguments: { channel_id: "ch-1" } },
 			},
 			eventsPollSchema,
 		);
@@ -926,16 +846,13 @@ describe("Discord MCP Server", () => {
 		const pollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const result = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 			},
 			pollSchema,
 		);
@@ -944,8 +861,8 @@ describe("Discord MCP Server", () => {
 		expect(Array.isArray(result.events)).toBe(true);
 		expect(result.cursor).toBeDefined();
 		expect(typeof result.cursor).toBe("string");
-		expect(result.nextPollSeconds).toBeDefined();
-		expect(result.nextPollSeconds).toBeGreaterThan(0);
+		expect(result.nextPollMs).toBeDefined();
+		expect(result.nextPollMs).toBeGreaterThan(0);
 	});
 
 	// Regression: cursors must be derived from the Discord-issued snowflake
@@ -987,28 +904,25 @@ describe("Discord MCP Server", () => {
 			events: z.array(
 				z.object({
 					eventId: z.string(),
-					cursor: z.string(),
 					data: z.unknown(),
 				}),
 			),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const pollResult = await mcpClient.request(
 			{
 				method: "events/poll",
-				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
-				},
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 			},
 			pollSchema,
 		);
 
 		expect(pollResult.events.length).toBe(1);
 		expect(pollResult.events[0].eventId).toBe(snowflake);
-		expect(pollResult.events[0].cursor).toBe(snowflake);
+		// Poll carries the cursor at the response level, never per event.
+		expect("cursor" in pollResult.events[0]).toBe(false);
 		expect(pollResult.cursor).toBe(snowflake);
 	});
 
@@ -1042,15 +956,15 @@ describe("Discord MCP Server", () => {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 
 		const pollSchema = z.object({
-			events: z.array(z.object({ eventId: z.string(), cursor: z.string() })),
+			events: z.array(z.object({ eventId: z.string() })),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		const firstPoll = await first.client.request(
 			{
 				method: "events/poll",
-				params: { event: "message.received", params: { channel_id: "ch-1" } },
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
 			},
 			pollSchema,
 		);
@@ -1099,8 +1013,8 @@ describe("Discord MCP Server", () => {
 			{
 				method: "events/poll",
 				params: {
-					event: "message.received",
-					params: { channel_id: "ch-1" },
+					name: "message.received",
+					arguments: { channel_id: "ch-1" },
 					cursor: firstSnowflake,
 				},
 			},
@@ -1109,7 +1023,6 @@ describe("Discord MCP Server", () => {
 
 		expect(secondPoll.events.length).toBe(1);
 		expect(secondPoll.events[0].eventId).toBe(secondSnowflake);
-		expect(secondPoll.events[0].cursor).toBe(secondSnowflake);
 		expect(secondPoll.cursor).toBe(secondSnowflake);
 
 		// And the new cursor compares strictly greater than the first when
@@ -1128,17 +1041,14 @@ describe("Discord MCP Server", () => {
 		const pollSchema = z.object({
 			events: z.array(z.unknown()),
 			cursor: z.string(),
-			nextPollSeconds: z.number(),
+			nextPollMs: z.number(),
 		});
 
 		async function subscribe(mcpClient: Client, channelId: string): Promise<void> {
-			await mcpClient.request(
-				{
-					method: "events/stream",
-					params: { event: "message.received", params: { channel_id: channelId } },
-				},
-				z.object({ subscriptionId: z.string() }),
-			);
+			await openStream(mcpClient, {
+				name: "message.received",
+				arguments: { channel_id: channelId },
+			});
 		}
 
 		function guildMessage(overrides: Partial<MockDiscordMessage> = {}): MockDiscordMessage {
@@ -1176,7 +1086,11 @@ describe("Discord MCP Server", () => {
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: { event: "message.received", params: { channel_id: "guild-ch-1" } },
+					params: {
+						cursor: "0",
+						name: "message.received",
+						arguments: { channel_id: "guild-ch-1" },
+					},
 				},
 				pollSchema,
 			);
@@ -1220,7 +1134,7 @@ describe("Discord MCP Server", () => {
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: { event: "message.received", params: { channel_id: "dm-ch" } },
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "dm-ch" } },
 				},
 				pollSchema,
 			);
@@ -1365,7 +1279,7 @@ describe("Discord MCP Server", () => {
 				mcpClient.request(
 					{
 						method: "events/stream",
-						params: { event: "message.received", params: { channel_id: "hidden-ch" } },
+						params: { name: "message.received", arguments: { channel_id: "hidden-ch" } },
 					},
 					z.object({ subscriptionId: z.string() }),
 				),
@@ -1384,14 +1298,12 @@ describe("Discord MCP Server", () => {
 			server = discordServer;
 			client = mcpClient;
 
-			const result = await mcpClient.request(
-				{
-					method: "events/stream",
-					params: { event: "message.received", params: { channel_id: "visible-ch" } },
-				},
-				z.object({ subscriptionId: z.string() }),
-			);
-			expect(result.subscriptionId).toBeTruthy();
+			const result = await openStream(mcpClient, {
+				name: "message.received",
+				arguments: { channel_id: "visible-ch" },
+			});
+			expect(result.active.heartbeatMs).toBe(30_000);
+			result.close();
 		});
 
 		it("events/stream allows a DM subscription without a channel-permission check", async () => {
@@ -1406,14 +1318,12 @@ describe("Discord MCP Server", () => {
 			server = discordServer;
 			client = mcpClient;
 
-			const result = await mcpClient.request(
-				{
-					method: "events/stream",
-					params: { event: "message.received", params: { channel_id: "dm-ch" } },
-				},
-				z.object({ subscriptionId: z.string() }),
-			);
-			expect(result.subscriptionId).toBeTruthy();
+			const result = await openStream(mcpClient, {
+				name: "message.received",
+				arguments: { channel_id: "dm-ch" },
+			});
+			expect(result.active.heartbeatMs).toBe(30_000);
+			result.close();
 		});
 
 		it("drops a guild message from a non-text channel (receive-side gate)", async () => {
@@ -1444,7 +1354,7 @@ describe("Discord MCP Server", () => {
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: { event: "message.received", params: { channel_id: "stage-ch" } },
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "stage-ch" } },
 				},
 				pollSchema,
 			);
@@ -1480,7 +1390,7 @@ describe("Discord MCP Server", () => {
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: { event: "message.received", params: { channel_id: "dm-ch" } },
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "dm-ch" } },
 				},
 				pollSchema,
 			);
@@ -1770,12 +1680,16 @@ describe("Discord MCP Server", () => {
 			const eventsPollSchema = z.object({
 				events: z.array(z.unknown()),
 				cursor: z.string(),
-				nextPollSeconds: z.number(),
+				nextPollMs: z.number(),
 			});
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: { event: "interaction.received", params: { channel_id: "ch-cmd-1" } },
+					params: {
+						cursor: "0",
+						name: "interaction.received",
+						arguments: { channel_id: "ch-cmd-1" },
+					},
 				},
 				eventsPollSchema,
 			);
@@ -1808,12 +1722,16 @@ describe("Discord MCP Server", () => {
 			const eventsPollSchema = z.object({
 				events: z.array(z.unknown()),
 				cursor: z.string(),
-				nextPollSeconds: z.number(),
+				nextPollMs: z.number(),
 			});
 			const pollResult = await mcpClient.request(
 				{
 					method: "events/poll",
-					params: { event: "interaction.received", params: { channel_id: "ch-cmd-2" } },
+					params: {
+						cursor: "0",
+						name: "interaction.received",
+						arguments: { channel_id: "ch-cmd-2" },
+					},
 				},
 				eventsPollSchema,
 			);

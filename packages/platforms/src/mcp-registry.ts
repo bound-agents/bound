@@ -21,7 +21,32 @@ import {
 	updateConnectorHandleCursor,
 } from "./connector-handle.js";
 import { compareCursors } from "./cursor-order.js";
+import {
+	CLIENT_POLL_FLOOR_MS,
+	type DeliveryMode,
+	EVENTS_EXTENSION_ID,
+	EventsErrorCode,
+	POLL_BACKOFF_CAP_MS,
+	SERVER_NEXT_POLL_MS,
+	STREAM_REQUEST_TIMEOUT_MS,
+	activeNotificationParamsSchema,
+	errorNotificationParamsSchema,
+	eventNotificationParamsSchema,
+	eventsListResultSchema,
+	eventsPollResultSchema,
+	heartbeatNotificationParamsSchema,
+	normalizeCursor,
+	readSubscriptionId,
+} from "./events-protocol.js";
 import { isSubscriptionRejected } from "./subscription-errors.js";
+
+/** How long an opened `events/stream` may take to confirm with `notifications/events/active`. */
+const STREAM_ACTIVATION_TIMEOUT_MS = 30_000;
+/** Base and ceiling of the jittered backoff before reopening a failed stream. */
+const STREAM_RECONNECT_BASE_MS = 1_000;
+const STREAM_RECONNECT_CAP_MS = 60_000;
+/** A stream silent for this many granted heartbeat intervals is treated as dead. */
+const STREAM_WATCHDOG_HEARTBEATS = 3;
 
 const mcpLifecycle = counter("bound.platform.mcp.lifecycle", {
 	description: "Platform MCP connection and subscription lifecycle outcomes",
@@ -149,13 +174,14 @@ export interface PlatformRegisteredTool {
 	};
 }
 
-/** MCP Event as sent by server in notifications/events/event */
+/** Event occurrence as delivered by `notifications/events/event` or an `events/poll` result. */
 export interface McpEvent {
 	eventId: string;
 	name: string;
 	timestamp: string;
 	data: Record<string, unknown>;
-	cursor: string;
+	/** Push only (poll carries the cursor at the response level); `null`/absent = no replay. */
+	cursor?: string | null;
 }
 
 /**
@@ -199,31 +225,60 @@ function eventMatchesParams(
 	return true;
 }
 
-/** Active subscription state for push mode */
+/** Live `events/stream` request state for a push subscription. */
+interface StreamState {
+	controller: AbortController;
+	/** JSON-RPC id of the request, learned from `notifications/events/active`. */
+	streamId?: string | number;
+	/** Heartbeat interval the server granted. */
+	heartbeatMs?: number;
+	watchdog: ReturnType<typeof setTimeout> | null;
+}
+
+/** Active subscription state (push and poll). */
 interface ActiveSubscription {
 	handleId: string;
 	serverName: string;
 	/**
 	 * The MCP event name this subscription is bound to (e.g. "interaction.received").
-	 * Carried explicitly on the subscription so the per-server notification handler
-	 * can route events without relying on a closure over a single handle.
 	 */
 	eventName: string;
 	/**
-	 * The subscription's event filter (parsed `connector_handles.event_args`,
-	 * e.g. `{ channel_id: "..." }`). The notification handler must match these
-	 * against `event.data` — routing on (serverName, eventName) alone fans one
-	 * event out to EVERY same-named subscription: with a DM handle and a guild
-	 * handle both on message.received, one Discord message woke both event
-	 * threads and both responded. Same match semantics as the connector-side
-	 * filter in discord-server.ts emitEvent.
+	 * The subscription's arguments (parsed `connector_handles.event_args`,
+	 * e.g. `{ channel_id: "..." }`). Sent as `arguments` on `events/stream` /
+	 * `events/poll`, and re-checked against `event.data` on delivery as a
+	 * defensive filter: routing is by stream id, but an event that does not
+	 * match its subscription's arguments must never wake that subscription's
+	 * thread.
 	 */
 	params: Record<string, unknown>;
+	deliveryMode: DeliveryMode;
 	taskId: string;
 	threadId: string;
 	buffer: McpEvent[];
 	flushTimer: ReturnType<typeof setTimeout> | null;
 	deduplicationSet: Set<string>;
+	/**
+	 * Last cursor written to `connector_handles.cursor`. The table is synced
+	 * and LWW, so cursor-only advances (heartbeats, empty polls) are written
+	 * only when the value changes.
+	 */
+	persistedCursor: string | null;
+	stream: StreamState | null;
+	reconnectTimer: ReturnType<typeof setTimeout> | null;
+	reconnectAttempts: number;
+	/** Set once a `NotFound`/`Unsupported` termination has triggered rediscovery. */
+	rediscovered: boolean;
+}
+
+/** A push subscription whose `events/stream` request awaits `notifications/events/active`. */
+interface PendingActivation {
+	sub: ActiveSubscription;
+	onActive: () => void;
+}
+
+function streamRouteKey(serverName: string, streamId: string | number): string {
+	return `${serverName}\u0000${typeof streamId}:${String(streamId)}`;
 }
 
 /**
@@ -237,6 +292,15 @@ export class PlatformMcpRegistry {
 	private servers = new Map<string, PlatformServerEntry>();
 	private activeSubscriptions = new Map<string, ActiveSubscription>();
 	private pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	/** (serverName, stream id) → push subscription; the routing table for `notifications/events/*`. */
+	private streamRoutes = new Map<string, ActiveSubscription>();
+	/**
+	 * Stream activations run one at a time per server: the SDK does not expose
+	 * an outgoing request's id, so the first `notifications/events/active` with
+	 * an unknown stream id belongs to the single pending activation.
+	 */
+	private pendingActivations = new Map<string, PendingActivation>();
+	private activationQueues = new Map<string, Promise<void>>();
 	private platformTools = new Map<string, Map<string, PlatformRegisteredTool>>(); // serverName → toolName → PlatformRegisteredTool
 	// Tools advertised by remote hosts (cluster discovery via relay).
 	// Populated by discoverRemoteTools(); mirrors the platformTools shape.
@@ -357,54 +421,43 @@ export class PlatformMcpRegistry {
 			instructions: client.getInstructions(),
 		};
 
-		// Install notification handlers via the SDK's public API.
-		//
-		// Earlier code monkey-patched `protocol._onNotification` (camelCase)
-		// directly. The SDK's actual internal name is `_onnotification`
-		// (lowercase) — see the shared Protocol implementation bundled
-		// into @modelcontextprotocol/client —
-		// so the override silently created a phantom property and the
-		// real `_onnotification` continued to dispatch through
-		// `_notificationHandlers`. Without an entry there for our custom
-		// methods, every push-mode notification was dropped on the floor:
-		//   - `notifications/events/event` never reached the buffer, so
-		//     `interaction.received` (and `message.received`) never woke
-		//     their bound tasks.
-		//   - `notifications/tools/list_changed` never triggered tool
-		//     re-discovery.
-		// Using `setNotificationHandler` is the supported entry point and
-		// survives SDK internal renames.
+		// Install notification handlers via the SDK's public API
+		// (`setNotificationHandler`; the internal dispatch table is not a
+		// supported seam). Every `notifications/events/*` message carries its
+		// stream's request id in `_meta`; routing is by that id alone.
+		client.setNotificationHandler(
+			"notifications/events/active",
+			{ params: activeNotificationParamsSchema },
+			(params) => this.onStreamActive(name, params),
+		);
 		client.setNotificationHandler(
 			"notifications/events/event",
-			{ params: z.object({}).passthrough() },
+			{ params: eventNotificationParamsSchema },
+			(params) => this.onStreamEvent(name, params),
+		);
+		client.setNotificationHandler(
+			"notifications/events/heartbeat",
+			{ params: heartbeatNotificationParamsSchema },
 			(params) => {
-				const event = params as unknown as McpEvent;
-				// Route to every active subscription on this server whose
-				// event_name matches AND whose event_args filter matches the
-				// event's data. The server already filters per-subscription and
-				// tags its notification with a subscriptionId, but the registry
-				// discards that tag (startStreamSubscription ignores the
-				// events/stream response), so routing on (serverName, eventName)
-				// alone fanned one event out to EVERY same-named subscription:
-				// with a DM handle and a guild handle both on message.received,
-				// one Discord message woke both event threads and both replied.
-				// Applying the same params match here (eventMatchesParams, the
-				// connector-side semantics) keeps each event on its own line.
-				for (const sub of this.activeSubscriptions.values()) {
-					if (
-						sub.serverName === name &&
-						sub.eventName === event.name &&
-						eventMatchesParams(sub.params, event.data)
-					) {
-						sub.buffer.push(event);
-						if (!sub.flushTimer) {
-							sub.flushTimer = setTimeout(() => {
-								this.flushBuffer(sub);
-							}, 2000);
-						}
-					}
-				}
+				const sub = this.routeStreamMessage(name, params);
+				if (sub) this.persistCursorIfChanged(sub, params.cursor);
 			},
+		);
+		client.setNotificationHandler(
+			"notifications/events/error",
+			{ params: errorNotificationParamsSchema },
+			(params) => {
+				const sub = this.routeStreamMessage(name, params);
+				if (!sub) return;
+				this.deps.logger.warn(
+					`Stream error for handle ${sub.handleId} (${params.error.code} ${params.error.message}); stream stays open`,
+				);
+			},
+		);
+		client.setNotificationHandler(
+			"notifications/events/terminated",
+			{ params: errorNotificationParamsSchema },
+			(params) => this.onStreamTerminated(name, params),
 		);
 
 		client.setNotificationHandler("notifications/tools/list_changed", async () => {
@@ -640,23 +693,32 @@ export class PlatformMcpRegistry {
 	 * Implements AC1.2, AC1.3, AC5.4, AC5.5, and AC6.4 (cursor-based filtering).
 	 * @internal Used by tests; not part of public API.
 	 */
-	deliverBatch(subscription: ActiveSubscription, events: McpEvent[]): void {
+	deliverBatch(
+		subscription: ActiveSubscription,
+		events: McpEvent[],
+		batchCursor?: string | null,
+	): void {
 		const startedAt = performance.now();
 		const platform = platformMetricName(subscription.serverName);
 		// AC6.4 - replay cursor filtering
 		const handle = getConnectorHandle(this.deps.db, subscription.handleId);
 		const storedCursor = handle?.cursor;
 
-		// Filter events: only include events with cursor > stored cursor (if cursor exists)
-		// This ensures replay only sends new events after the stored position
+		// Filter events: only include events with cursor > stored cursor (if cursor exists).
+		// Poll occurrences carry no per-event cursor (the server already filtered
+		// them against the request cursor), so they pass through.
 		let filteredEvents = events;
 		if (storedCursor) {
-			filteredEvents = events.filter((e) => compareCursors(e.cursor, storedCursor) > 0);
+			filteredEvents = events.filter(
+				(e) => e.cursor == null || compareCursors(e.cursor, storedCursor) > 0,
+			);
 		}
 
 		// 1. Deduplicate: skip events whose eventId is in deduplicationSet (AC1.3)
 		const newEvents = filteredEvents.filter((e) => !subscription.deduplicationSet.has(e.eventId));
 		if (newEvents.length === 0) {
+			// A poll batch of replayed duplicates still advances the position.
+			if (batchCursor !== undefined) this.persistCursorIfChanged(subscription, batchCursor);
 			mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "deduplicated" });
 			return;
 		}
@@ -796,9 +858,21 @@ export class PlatformMcpRegistry {
 			}
 		}
 
-		// 5. Update cursor on connector handle (AC5.5)
-		const lastCursor = newEvents[newEvents.length - 1]?.cursor;
-		updateConnectorHandleCursor(this.deps.db, this.deps.siteId, subscription.handleId, lastCursor);
+		// 5. Update cursor on connector handle (AC5.5). Poll persists the
+		// response-level cursor; push persists the last event's cursor. A null
+		// cursor (no replay) is never persisted.
+		const lastCursor = normalizeCursor(
+			batchCursor !== undefined ? batchCursor : newEvents[newEvents.length - 1]?.cursor,
+		);
+		if (lastCursor !== null && lastCursor !== subscription.persistedCursor) {
+			updateConnectorHandleCursor(
+				this.deps.db,
+				this.deps.siteId,
+				subscription.handleId,
+				lastCursor,
+			);
+			subscription.persistedCursor = lastCursor;
+		}
 
 		// 6. Fire event trigger to wake the SPECIFIC task (AFTER commit per invariant #6)
 		// Use per-handle trigger key so only the target task wakes (not all event tasks)
@@ -811,7 +885,7 @@ export class PlatformMcpRegistry {
 		});
 		mcpIntake.add(newEvents.length, {
 			platform,
-			delivery_mode: subscription.flushTimer ? "push" : "poll",
+			delivery_mode: subscription.deliveryMode,
 		});
 		mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "success" });
 		mcpDeliveryDuration.record(performance.now() - startedAt, { platform, operation: "delivery" });
@@ -819,71 +893,320 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Sets up a push-mode subscription with stream listener.
-	 * Requests events/stream from the MCP server.
-	 *
-	 * The notification handler that receives `notifications/events/event`
-	 * is installed once per client in `registerServer`. This method only
-	 * tells the server to start streaming for this particular subscription;
-	 * the per-server handler dispatches incoming events to the right
-	 * subscription buffer using `sub.eventName`.
+	 * Persists a cursor-only advance (stream confirmation, heartbeat, empty
+	 * poll) when it moved forward. Skipped while push events sit unflushed in
+	 * the buffer: writing a position past them would make deliverBatch's
+	 * stored-cursor filter drop them at flush. Writes nothing on an unchanged
+	 * cursor, because `connector_handles` is synced and LWW and a write per
+	 * heartbeat would flood the change-log.
 	 */
-	private async startStreamSubscription(
-		subscription: ActiveSubscription,
-		handle: ConnectorHandleRecord,
-	): Promise<void> {
-		const client = this.getClient(subscription.serverName);
-		if (!client) {
-			this.deps.logger.warn(`Client not found for server ${subscription.serverName}`);
-			return;
-		}
+	private persistCursorIfChanged(sub: ActiveSubscription, cursor: string | null | undefined): void {
+		const next = normalizeCursor(cursor);
+		if (next === null || next === sub.persistedCursor) return;
+		if (sub.buffer.length > 0 || sub.flushTimer) return;
+		if (sub.persistedCursor !== null && compareCursors(next, sub.persistedCursor) <= 0) return;
+		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+		updateConnectorHandleCursor(this.deps.db, this.deps.siteId, sub.handleId, next);
+		sub.persistedCursor = next;
+	}
 
-		// Request stream subscription from server
-		// This tells the server to start sending notifications/events/event
-		try {
-			await client.request(
-				{
-					method: "events/stream",
-					params: {
-						event: handle.event_name,
-						params: JSON.parse(handle.event_args),
-						cursor: handle.cursor ?? undefined,
-					},
-				},
-				// MCP SDK requires a real Zod v4 schema (with `_zod`) here;
-				// `{}` lands on the v3 fallback path and crashes safeParse.
-				// See e028985 for the relay-processor sibling fix.
-				z.object({}).passthrough(),
-			);
+	/** Resolves a stream message to its subscription by `_meta` id and feeds the watchdog. */
+	private routeStreamMessage(
+		serverName: string,
+		params: { _meta?: Record<string, unknown> },
+	): ActiveSubscription | undefined {
+		const streamId = readSubscriptionId(params);
+		if (streamId === undefined) return undefined;
+		const sub = this.streamRoutes.get(streamRouteKey(serverName, streamId));
+		if (sub) this.armWatchdog(sub);
+		return sub;
+	}
+
+	private onStreamActive(
+		serverName: string,
+		params: {
+			cursor?: string | null;
+			truncated?: boolean;
+			heartbeatMs: number;
+			_meta?: Record<string, unknown>;
+		},
+	): void {
+		const streamId = readSubscriptionId(params);
+		if (streamId === undefined) return;
+		const key = streamRouteKey(serverName, streamId);
+		let sub = this.streamRoutes.get(key);
+		if (!sub) {
+			const pending = this.pendingActivations.get(serverName);
+			if (!pending?.sub.stream) return;
+			this.pendingActivations.delete(serverName);
+			sub = pending.sub;
+			if (!sub.stream) return;
+			sub.stream.streamId = streamId;
+			this.streamRoutes.set(key, sub);
+			sub.reconnectAttempts = 0;
 			mcpLifecycle.add(1, {
-				platform: platformMetricName(subscription.serverName),
+				platform: platformMetricName(serverName),
 				operation: "subscribe",
 				outcome: "success",
 			});
-		} catch (err) {
-			// A permanent subscription rejection (e.g. the connector refuses a
-			// channel the bot can't view) must propagate so the caller can roll
-			// the handle back — leaving it would recreate the very dead-handle
-			// state the rejection exists to prevent. Transient stream failures
-			// are logged and swallowed as before; they retry on the next
-			// reconnect and must not tear down a legitimate handle.
-			if (isSubscriptionRejected(err)) {
-				mcpLifecycle.add(1, {
-					platform: platformMetricName(subscription.serverName),
-					operation: "subscribe",
-					outcome: "rejected",
-				});
-				throw err;
-			}
-			mcpLifecycle.add(1, {
-				platform: platformMetricName(subscription.serverName),
-				operation: "subscribe",
-				outcome: "error",
-			});
-			this.deps.logger.error(
-				`Failed to subscribe to stream for handle ${subscription.handleId}: ${err}`,
+			pending.onActive();
+		}
+		if (sub.stream) sub.stream.heartbeatMs = params.heartbeatMs;
+		this.armWatchdog(sub);
+		if (params.truncated) {
+			this.deps.logger.warn(
+				`Stream for handle ${sub.handleId} resumed past its cursor; events may have been skipped`,
 			);
 		}
+		this.persistCursorIfChanged(sub, params.cursor);
+	}
+
+	private onStreamEvent(
+		serverName: string,
+		params: McpEvent & { _meta?: Record<string, unknown> },
+	): void {
+		const sub = this.routeStreamMessage(serverName, params);
+		if (!sub) return;
+		// Defensive: a stream only carries its own subscription's events, but an
+		// event that does not match the subscription must never wake its thread.
+		if (params.name !== sub.eventName || !eventMatchesParams(sub.params, params.data)) return;
+		sub.buffer.push({
+			eventId: params.eventId,
+			name: params.name,
+			timestamp: params.timestamp,
+			data: params.data,
+			cursor: params.cursor,
+		});
+		if (!sub.flushTimer) {
+			sub.flushTimer = setTimeout(() => {
+				this.flushBuffer(sub);
+			}, 2000);
+		}
+	}
+
+	private onStreamTerminated(
+		serverName: string,
+		params: { error: { code: number; message: string }; _meta?: Record<string, unknown> },
+	): void {
+		const sub = this.routeStreamMessage(serverName, params);
+		if (!sub) return;
+		this.closeStream(sub);
+		const { code, message } = params.error;
+		if (
+			(code === EventsErrorCode.NotFound || code === EventsErrorCode.Unsupported) &&
+			!sub.rediscovered
+		) {
+			// The event type was removed or changed in place: refresh the
+			// descriptor and resubscribe once against it.
+			sub.rediscovered = true;
+			this.deps.logger.warn(
+				`Stream for handle ${sub.handleId} terminated (${code} ${message}); rediscovering`,
+			);
+			void this.rediscoverAndReopen(sub);
+			return;
+		}
+		// Forbidden and everything else: stop delivering but keep the handle, as
+		// reconnectAll does for a rejection — access may be restored later.
+		this.deps.logger.warn(
+			`Stream for handle ${sub.handleId} terminated (${code} ${message}); subscription stopped`,
+		);
+		this.stopSubscription(sub.handleId);
+	}
+
+	private async rediscoverAndReopen(sub: ActiveSubscription): Promise<void> {
+		try {
+			const client = this.getClient(sub.serverName);
+			if (!client) throw new Error("server disconnected");
+			const list = await client.request(
+				{ method: "events/list", params: {} },
+				eventsListResultSchema,
+			);
+			const descriptor = list.events.find((e) => e.name === sub.eventName);
+			if (!descriptor || !(descriptor.delivery ?? []).includes("push")) {
+				throw new Error(`event ${sub.eventName} no longer offers push delivery`);
+			}
+			if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+			await this.openStream(sub);
+		} catch (err) {
+			this.deps.logger.warn(
+				`Could not resubscribe handle ${sub.handleId} after termination: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			this.stopSubscription(sub.handleId);
+		}
+	}
+
+	/** Treats a stream silent for three granted heartbeats as dead and reopens it. */
+	private armWatchdog(sub: ActiveSubscription): void {
+		const stream = sub.stream;
+		if (!stream?.heartbeatMs) return;
+		if (stream.watchdog) clearTimeout(stream.watchdog);
+		stream.watchdog = setTimeout(() => {
+			if (sub.stream !== stream) return;
+			this.deps.logger.warn(`Stream for handle ${sub.handleId} went silent; reconnecting`);
+			this.closeStream(sub);
+			this.scheduleReconnect(sub);
+		}, STREAM_WATCHDOG_HEARTBEATS * stream.heartbeatMs);
+		stream.watchdog.unref?.();
+	}
+
+	/** Cancels a subscription's stream request (if any) and drops its route. */
+	private closeStream(sub: ActiveSubscription): void {
+		const stream = sub.stream;
+		if (!stream) return;
+		sub.stream = null;
+		if (stream.watchdog) clearTimeout(stream.watchdog);
+		if (stream.streamId !== undefined) {
+			this.streamRoutes.delete(streamRouteKey(sub.serverName, stream.streamId));
+		}
+		stream.controller.abort();
+	}
+
+	/** Reopens a dropped stream after a jittered, doubling delay. */
+	private scheduleReconnect(sub: ActiveSubscription): void {
+		if (this.activeSubscriptions.get(sub.handleId) !== sub || sub.reconnectTimer) return;
+		const delay =
+			Math.min(STREAM_RECONNECT_BASE_MS * 2 ** sub.reconnectAttempts, STREAM_RECONNECT_CAP_MS) +
+			Math.floor(Math.random() * STREAM_RECONNECT_BASE_MS);
+		sub.reconnectAttempts++;
+		sub.reconnectTimer = setTimeout(() => {
+			sub.reconnectTimer = null;
+			if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+			this.openStream(sub).catch((err) => {
+				this.deps.logger.warn(
+					`Stream for handle ${sub.handleId} rejected on reconnect: ${err instanceof Error ? err.message : String(err)}`,
+				);
+				this.stopSubscription(sub.handleId);
+			});
+		}, delay);
+		sub.reconnectTimer.unref?.();
+	}
+
+	/** Called when a confirmed stream ends without our cancellation (server close or failure). */
+	private onStreamEnded(sub: ActiveSubscription, stream: StreamState, err?: unknown): void {
+		if (sub.stream !== stream) return;
+		this.closeStream(sub);
+		this.deps.logger.warn(
+			`Stream for handle ${sub.handleId} ended${err ? `: ${err instanceof Error ? err.message : String(err)}` : ""}; reconnecting`,
+		);
+		this.scheduleReconnect(sub);
+	}
+
+	/**
+	 * Opens a push subscription's `events/stream` request. Activations are
+	 * serialized per server (see `pendingActivations`). Resolves once the
+	 * server confirms with `notifications/events/active`; rejects only on a
+	 * permanent rejection (`isSubscriptionRejected`), so the caller can roll the
+	 * handle back. Transient failures are logged and retried with backoff.
+	 */
+	private openStream(sub: ActiveSubscription): Promise<void> {
+		const previous = this.activationQueues.get(sub.serverName) ?? Promise.resolve();
+		const run = previous.then(() => this.openStreamNow(sub));
+		this.activationQueues.set(
+			sub.serverName,
+			run.catch(() => {}),
+		);
+		return run;
+	}
+
+	private openStreamNow(sub: ActiveSubscription): Promise<void> {
+		const client = this.getClient(sub.serverName);
+		if (!client) {
+			this.deps.logger.warn(`Client not found for server ${sub.serverName}`);
+			return Promise.resolve();
+		}
+		if (this.activeSubscriptions.get(sub.handleId) !== sub) return Promise.resolve();
+		this.closeStream(sub);
+		const stream: StreamState = { controller: new AbortController(), watchdog: null };
+		sub.stream = stream;
+		const platform = platformMetricName(sub.serverName);
+
+		return new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const settle = (): boolean => {
+				if (settled) return false;
+				settled = true;
+				clearTimeout(activationTimer);
+				if (this.pendingActivations.get(sub.serverName)?.sub === sub) {
+					this.pendingActivations.delete(sub.serverName);
+				}
+				return true;
+			};
+			const activationTimer = setTimeout(() => {
+				if (!settle()) return;
+				this.deps.logger.error(
+					`Stream for handle ${sub.handleId} was not confirmed within ${STREAM_ACTIVATION_TIMEOUT_MS}ms`,
+				);
+				if (sub.stream === stream) this.closeStream(sub);
+				this.scheduleReconnect(sub);
+				resolve();
+			}, STREAM_ACTIVATION_TIMEOUT_MS);
+			activationTimer.unref?.();
+			this.pendingActivations.set(sub.serverName, {
+				sub,
+				onActive: () => {
+					if (settle()) resolve();
+				},
+			});
+
+			// Fire-and-forget: the request stays open for the subscription's
+			// lifetime, so it is never awaited inline and runs under a
+			// non-expiring timeout (the heartbeat watchdog is the liveness signal).
+			client
+				.request(
+					{
+						method: "events/stream",
+						params: {
+							name: sub.eventName,
+							arguments: sub.params,
+							cursor: sub.persistedCursor,
+						},
+					},
+					// MCP SDK requires a real Zod v4 schema (with `_zod`) here;
+					// `{}` lands on the v3 fallback path and crashes safeParse.
+					// See e028985 for the relay-processor sibling fix.
+					z.object({}).passthrough(),
+					{ signal: stream.controller.signal, timeout: STREAM_REQUEST_TIMEOUT_MS },
+				)
+				.then(
+					() => {
+						// The server closed the stream (StreamEventsResult).
+						if (settle()) {
+							if (sub.stream === stream) this.closeStream(sub);
+							this.scheduleReconnect(sub);
+							resolve();
+							return;
+						}
+						this.onStreamEnded(sub, stream);
+					},
+					(err: unknown) => {
+						if (stream.controller.signal.aborted) {
+							// Our own cancellation (stop, shutdown, watchdog, termination).
+							if (settle()) resolve();
+							return;
+						}
+						if (!settle()) {
+							this.onStreamEnded(sub, stream, err);
+							return;
+						}
+						if (sub.stream === stream) sub.stream = null;
+						// A permanent rejection (unknown event, bad arguments, access
+						// denied, mode not offered) propagates so the caller can roll
+						// the handle back. Transient failures must not tear down a
+						// legitimate handle: log and retry with backoff.
+						if (isSubscriptionRejected(err)) {
+							mcpLifecycle.add(1, { platform, operation: "subscribe", outcome: "rejected" });
+							reject(err);
+							return;
+						}
+						mcpLifecycle.add(1, { platform, operation: "subscribe", outcome: "error" });
+						this.deps.logger.error(
+							`Failed to subscribe to stream for handle ${sub.handleId}: ${err}`,
+						);
+						this.scheduleReconnect(sub);
+						resolve();
+					},
+				);
+		});
 	}
 
 	/**
@@ -908,6 +1231,10 @@ export class PlatformMcpRegistry {
 		if (subscription.flushTimer) {
 			clearTimeout(subscription.flushTimer);
 		}
+		if (subscription.reconnectTimer) {
+			clearTimeout(subscription.reconnectTimer);
+			subscription.reconnectTimer = null;
+		}
 
 		const pollTimer = this.pollTimers.get(handleId);
 		if (pollTimer) {
@@ -916,7 +1243,14 @@ export class PlatformMcpRegistry {
 		}
 
 		this.activeSubscriptions.delete(handleId);
-		// No need to clean subscriptionsByHandleId since it was removed (M1)
+		// Cancels the events/stream request (notifications/cancelled), which
+		// ends the subscription server-side.
+		this.closeStream(subscription);
+	}
+
+	/** True when the server advertised the Events extension at initialize. */
+	private supportsEvents(client: Client): boolean {
+		return client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION_ID] !== undefined;
 	}
 
 	/**
@@ -940,34 +1274,50 @@ export class PlatformMcpRegistry {
 			return;
 		}
 
+		const client = this.getClient(handle.server_name);
+		if (client && !this.supportsEvents(client)) {
+			this.deps.logger.warn(
+				`Cannot activate handle ${handle.id}: server ${handle.server_name} does not advertise ${EVENTS_EXTENSION_ID}`,
+			);
+			return;
+		}
+
+		const deliveryMode: DeliveryMode = handle.delivery_mode === "poll" ? "poll" : "push";
 		const subscription: ActiveSubscription = {
 			handleId: handle.id,
 			serverName: handle.server_name,
 			eventName: handle.event_name,
 			params: parseEventArgs(handle.event_args, this.deps.logger, handle.id),
+			deliveryMode,
 			taskId: handle.task_id,
 			threadId: task.thread_id,
 			buffer: [],
 			flushTimer: null,
 			deduplicationSet: new Set(),
+			persistedCursor: handle.cursor,
+			stream: null,
+			reconnectTimer: null,
+			reconnectAttempts: 0,
+			rediscovered: false,
 		};
 
+		this.stopSubscription(handle.id);
 		this.activeSubscriptions.set(handle.id, subscription);
 
-		if (handle.delivery_mode === "push") {
+		if (deliveryMode === "push") {
 			try {
-				await this.startStreamSubscription(subscription, handle);
+				await this.openStream(subscription);
 			} catch (err) {
 				// A permanent subscription rejection means this handle will never
 				// deliver. Undo the in-memory registration and rethrow so the
 				// caller (attach, or the handle_synced listener) can roll the
 				// persisted handle/task back. Transient failures never reach here
-				// — startStreamSubscription swallows those.
-				this.activeSubscriptions.delete(handle.id);
+				// — openStream retries those.
+				this.stopSubscription(handle.id);
 				throw err;
 			}
 		} else {
-			this.startPollTimer(subscription, this.pollIntervalSeconds);
+			this.startPollTimer(subscription, this.pollIntervalSeconds * 1000);
 		}
 	}
 
@@ -998,10 +1348,12 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Starts a poll timer for a subscription (poll mode).
-	 * Calls events/poll at the specified interval.
+	 * Schedules the next `events/poll` for a subscription (poll mode). A
+	 * `hasMore` result drains immediately; otherwise the next poll waits
+	 * `nextPollMs`, floored at `CLIENT_POLL_FLOOR_MS`. Failures back off
+	 * exponentially up to `POLL_BACKOFF_CAP_MS`.
 	 */
-	private startPollTimer(subscription: ActiveSubscription, pollSeconds: number): void {
+	private startPollTimer(subscription: ActiveSubscription, delayMs: number): void {
 		const timer = setTimeout(async () => {
 			try {
 				const handle = getConnectorHandle(this.deps.db, subscription.handleId);
@@ -1010,34 +1362,46 @@ export class PlatformMcpRegistry {
 				const client = this.getClient(subscription.serverName);
 				if (!client) return; // server disconnected
 
-				const result = (await client.request(
+				const result = await client.request(
 					{
 						method: "events/poll",
 						params: {
-							event: handle.event_name,
-							params: JSON.parse(handle.event_args),
-							cursor: handle.cursor ?? undefined,
+							name: subscription.eventName,
+							arguments: subscription.params,
+							cursor: handle.cursor ?? null,
 						},
 					},
-					// MCP SDK requires a real Zod v4 schema (with `_zod`) here;
-					// `{}` lands on the v3 fallback path and crashes safeParse.
-					// See e028985 for the relay-processor sibling fix.
-					z.object({}).passthrough(),
-				)) as { events: McpEvent[]; nextPollSeconds?: number };
+					eventsPollResultSchema,
+				);
+				if (this.activeSubscriptions.get(subscription.handleId) !== subscription) return;
 
-				if (result.events.length > 0) {
-					this.deliverBatch(subscription, result.events);
+				if (result.truncated) {
+					this.deps.logger.warn(
+						`Poll for handle ${subscription.handleId} resumed past its cursor; events may have been skipped`,
+					);
 				}
-				// AC5.3: empty response = no-op (no deliverBatch, no task wake)
+				if (result.events.length > 0) {
+					this.deliverBatch(subscription, result.events, result.cursor ?? null);
+				} else {
+					// AC5.3: empty response = no deliverBatch, no task wake; the
+					// response cursor still advances the persisted position.
+					this.persistCursorIfChanged(subscription, result.cursor);
+				}
 
-				// Reschedule with server-specified interval
-				this.startPollTimer(subscription, result.nextPollSeconds ?? pollSeconds);
+				const nextDelay = result.hasMore
+					? 0
+					: Math.max(result.nextPollMs ?? SERVER_NEXT_POLL_MS, CLIENT_POLL_FLOOR_MS);
+				this.startPollTimer(subscription, nextDelay);
 			} catch (err) {
 				this.deps.logger.error(`Poll failed for handle ${subscription.handleId}: ${err}`);
-				// Retry after double the interval (exponential backoff capped at 60s)
-				this.startPollTimer(subscription, Math.min(pollSeconds * 2, 60));
+				if (this.activeSubscriptions.get(subscription.handleId) !== subscription) return;
+				// Exponential backoff, capped.
+				this.startPollTimer(
+					subscription,
+					Math.min(Math.max(delayMs, CLIENT_POLL_FLOOR_MS) * 2, POLL_BACKOFF_CAP_MS),
+				);
 			}
-		}, pollSeconds * 1000);
+		}, delayMs);
 
 		// Store timer reference for cleanup
 		this.pollTimers.set(subscription.handleId, timer);

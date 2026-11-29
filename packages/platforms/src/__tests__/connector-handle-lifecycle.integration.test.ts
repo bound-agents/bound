@@ -7,6 +7,7 @@ import type { Client } from "@modelcontextprotocol/client";
 import { Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createConnectorHandle } from "../connector-handle.js";
+import { EVENTS_EXTENSION_ID, SUBSCRIPTION_ID_META } from "../events-protocol.js";
 import { PlatformMcpRegistry } from "../mcp-registry.js";
 
 // Simple mock logger
@@ -52,6 +53,7 @@ describe("Connector Handle Lifecycle", () => {
 	let registry: PlatformMcpRegistry;
 	let server: Server;
 	let _client: Client;
+	let openedStreams: Array<{ id: string | number; params: Record<string, unknown> }>;
 
 	beforeEach(async () => {
 		// Setup database
@@ -71,49 +73,66 @@ describe("Connector Handle Lifecycle", () => {
 			logger: mockLogger,
 		});
 
-		// Create minimal MCP server that can emit events
-		server = new Server({
-			name: "test-server",
-			version: "1.0.0",
-		});
+		// Minimal Events-extension server: advertises the capability, confirms
+		// each events/stream with notifications/events/active and holds it open
+		// until cancelled, and answers events/poll with an empty result.
+		openedStreams = [];
+		server = new Server(
+			{
+				name: "test-server",
+				version: "1.0.0",
+			},
+			{ capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } } },
+		);
 
-		// Define request schemas for events/stream and events/poll
-		const streamRequestSchema = z.object({
-			method: z.literal("events/stream"),
-			params: z.object({
-				event: z.string(),
-				params: z.record(z.unknown()).optional(),
-				cursor: z.string().optional(),
-			}),
-		});
-
-		const pollRequestSchema = z.object({
-			method: z.literal("events/poll"),
-			params: z.object({
-				event: z.string(),
-				params: z.record(z.unknown()).optional(),
-				cursor: z.string().optional(),
-			}),
-		});
-
-		// Add request handlers for events/stream and events/poll
 		await server.setRequestHandler(
 			"events/stream",
-			{ params: streamRequestSchema.shape.params },
-			async () => ({}),
+			{ params: z.object({}).passthrough() },
+			async (params, ctx) => {
+				const id = ctx.mcpReq.id;
+				openedStreams.push({ id, params: params as Record<string, unknown> });
+				await ctx.mcpReq.notify({
+					method: "notifications/events/active",
+					params: {
+						cursor: (params as { cursor?: string | null }).cursor ?? "0",
+						truncated: false,
+						heartbeatMs: 30_000,
+						_meta: { [SUBSCRIPTION_ID_META]: id },
+					},
+				});
+				await new Promise<void>((resolve) => {
+					if (ctx.mcpReq.signal.aborted) resolve();
+					else ctx.mcpReq.signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return { resultType: "complete", _meta: { [SUBSCRIPTION_ID_META]: id } };
+			},
 		);
 
 		await server.setRequestHandler(
 			"events/poll",
-			{ params: pollRequestSchema.shape.params },
+			{ params: z.object({}).passthrough() },
 			async () => ({
+				resultType: "complete",
 				events: [],
-				nextPollSeconds: 2,
+				cursor: "0",
+				truncated: false,
+				hasMore: false,
+				nextPollMs: 2000,
 			}),
 		);
 	});
 
-	afterEach(() => {});
+	/** `_meta` tagging a server notification onto the stream opened for `args`. */
+	function streamMeta(args?: Record<string, unknown>): Record<string, unknown> {
+		const match = args
+			? openedStreams.filter((s) => JSON.stringify(s.params.arguments) === JSON.stringify(args))
+			: openedStreams;
+		return { [SUBSCRIPTION_ID_META]: match[match.length - 1]?.id };
+	}
+
+	afterEach(async () => {
+		await registry.shutdown();
+	});
 	describe("AC1.2: Event persisted as developer-role message", () => {
 		it("delivers event batch as developer-role message in task thread", async () => {
 			// Setup: Create task with thread
@@ -284,6 +303,7 @@ describe("Connector Handle Lifecycle", () => {
 					timestamp: now,
 					data: { message: "delivered via notification path" },
 					cursor: "42",
+					_meta: streamMeta(),
 				},
 			});
 
@@ -479,6 +499,7 @@ describe("Connector Handle Lifecycle", () => {
 					timestamp: now,
 					data: { channel_id: "channel-guild", content: "testing receive" },
 					cursor: "100",
+					_meta: streamMeta({ channel_id: "channel-guild" }),
 				},
 			});
 			await new Promise((resolve) => setTimeout(resolve, 10));
@@ -502,11 +523,31 @@ describe("Connector Handle Lifecycle", () => {
 					timestamp: now,
 					data: { content: "channel-less event" },
 					cursor: "101",
+					_meta: streamMeta({ channel_id: "channel-guild" }),
 				},
 			});
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			expect(subA.buffer.length).toBe(0);
 			expect(subB.buffer.length).toBe(1);
+
+			// A guild event mis-tagged onto the DM stream fails the defensive
+			// argument filter, so it never wakes the DM thread.
+			await server.notification({
+				method: "notifications/events/event",
+				params: {
+					eventId: "event-mistagged",
+					name: "message.received",
+					timestamp: now,
+					data: { channel_id: "channel-guild", content: "wrong stream" },
+					cursor: "102",
+					_meta: streamMeta({ channel_id: "channel-dm" }),
+				},
+			});
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(subA.buffer.length).toBe(0);
+			expect(subB.buffer.length).toBe(1);
+			// Two handles on the same event each hold their own stream.
+			expect(new Set(openedStreams.map((o) => String(o.id))).size).toBe(2);
 		});
 	});
 
