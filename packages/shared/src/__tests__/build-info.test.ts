@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { getBuildInfo, loadBuildInfo } from "../build-info";
+import { formatVersionLine, getBuildInfo, loadBuildInfo } from "../build-info";
 
 // The generated module (build-info-generated.ts) may or may not be present
 // depending on whether a build ran in this tree. These tests pin the contract
@@ -11,8 +11,10 @@ import { getBuildInfo, loadBuildInfo } from "../build-info";
 describe("build-info", () => {
 	it("getBuildInfo returns well-formed string fields", () => {
 		const info = getBuildInfo();
+		expect(typeof info.version).toBe("string");
 		expect(typeof info.commitHash).toBe("string");
 		expect(typeof info.buildTime).toBe("string");
+		expect(info.version.length).toBeGreaterThan(0);
 		expect(info.commitHash.length).toBeGreaterThan(0);
 		expect(info.buildTime.length).toBeGreaterThan(0);
 	});
@@ -36,7 +38,37 @@ describe("build-info", () => {
 		const info = getBuildInfo();
 		// When the generated file is absent these equal the fallback; when
 		// present they equal the generated constants. Either way, non-empty.
+		expect(info.version).not.toBe("");
 		expect(info.commitHash).not.toBe("");
 		expect(info.buildTime).not.toBe("");
+	});
+
+	describe("formatVersionLine", () => {
+		it("renders `<binary> <version> (<commit>, built <time>)` from explicit info", () => {
+			expect(
+				formatVersionLine("bound", {
+					version: "0.0.274",
+					commitHash: "abc1234",
+					buildTime: "2026-11-29T06:00:00.000Z",
+				}),
+			).toBe("bound 0.0.274 (abc1234, built 2026-11-29T06:00:00.000Z)");
+		});
+
+		it("keeps the `<binary> <version> ` prefix release smoke checks match", () => {
+			const line = formatVersionLine("boundctl", {
+				version: "1.2.3-rc.1",
+				commitHash: "dev",
+				buildTime: "unknown",
+			});
+			expect(line.startsWith("boundctl 1.2.3-rc.1 ")).toBe(true);
+		});
+
+		it("defaults to the cached build info", async () => {
+			await loadBuildInfo();
+			const info = getBuildInfo();
+			expect(formatVersionLine("boundless")).toBe(
+				`boundless ${info.version} (${info.commitHash}, built ${info.buildTime})`,
+			);
+		});
 	});
 });

@@ -34,6 +34,22 @@ describe("bound main()", () => {
 		expect(b.logs.join("\n")).toContain("USAGE:");
 	});
 
+	it("prints the version line for --version and -V", async () => {
+		for (const flag of ["--version", "-V"]) {
+			const { io, logs, errors } = captureIO();
+			expect(await main([flag], io)).toBe(0);
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatch(/^bound \S+ \(\S+, built \S+\)$/);
+			expect(errors).toEqual([]);
+		}
+	});
+
+	it("lists --version in the root help", async () => {
+		const { io, logs } = captureIO();
+		await main(["--help"], io);
+		expect(logs.join("\n")).toContain("--version");
+	});
+
 	it("returns 1 and names the command for an unknown command", async () => {
 		const { io, errors } = captureIO();
 		const code = await main(["frobnicate"], io);

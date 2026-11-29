@@ -5,6 +5,7 @@
 
 import type { Database } from "bun:sqlite";
 import { getSiteId } from "@bound/core";
+import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
 import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
@@ -74,6 +75,7 @@ COMMANDS:
   task update <id>           Update a task's history, model, or alert threshold
   db vacuum                  Run VACUUM to reclaim disk space
   --help                     Show this help message
+  --version                  Print the release version, commit, and build time (-V)
 
 OPTIONS:
   boundctl set-hub <host-name> [--wait] [--timeout <seconds>]
@@ -735,6 +737,11 @@ const app = buildApplication<CliContext>(
  */
 export async function main(args: string[], io: CliIO = defaultCliIO()): Promise<number> {
 	const command = args[0];
+	if (command === "--version" || command === "-V") {
+		await loadBuildInfo();
+		io.log(formatVersionLine("boundctl"));
+		return 0;
+	}
 	if (!command || command === "--help" || command === "-h") {
 		io.log(ROOT_HELP);
 		return 0;

@@ -326,11 +326,17 @@ async function build() {
 		);
 	}
 
-	// Step 0: Generate build metadata (commit hash, timestamp)
+	// Step 0: Generate build metadata (release version, commit hash, timestamp).
+	// Non-fatal for local builds, but a release build (BOUND_RELEASE_VERSION set)
+	// must fail rather than ship binaries that report `dev` from --version.
 	console.log("0. Generating build metadata...");
 	try {
 		execSync("bun run scripts/generate-build-info.ts", { stdio: "inherit" });
 	} catch {
+		if (process.env.BOUND_RELEASE_VERSION) {
+			console.error("Failed to generate build info for release build (BOUND_RELEASE_VERSION set)");
+			process.exit(1);
+		}
 		console.warn("Warning: Failed to generate build info (non-fatal)");
 	}
 
@@ -384,6 +390,7 @@ async function build() {
 		});
 	} catch (e) {
 		console.error("bound compilation failed:", formatBuildError(e));
+		if (process.env.CI) process.exit(1);
 		console.log("Use 'bun packages/cli/src/bound.ts' to run directly");
 	}
 
@@ -413,6 +420,7 @@ async function build() {
 		await compileBinary("packages/cli/src/boundctl.ts", "dist/boundctl");
 	} catch (e) {
 		console.error("boundctl compilation failed:", formatBuildError(e));
+		if (process.env.CI) process.exit(1);
 		console.log("Use 'bun packages/cli/src/boundctl.ts' to run directly");
 	}
 
@@ -443,6 +451,7 @@ async function build() {
 		});
 	} catch (e) {
 		console.error("boundless compilation failed:", formatBuildError(e));
+		if (process.env.CI) process.exit(1);
 		console.log("Use 'bun packages/less/src/boundless.tsx' to run directly");
 	}
 

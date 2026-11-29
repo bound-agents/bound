@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { BoundClient } from "@bound/client";
 import {
 	type Thread,
+	formatVersionLine,
 	getBuildInfo,
 	initTelemetry,
 	loadBuildInfo,
@@ -121,13 +122,23 @@ const parseArgsApp = buildApplication<ParseArgsContext>(parseArgsCommand, {
 
 /**
  * Parses boundless argv with Stricli. Resolves to the parsed flags, or to
- * `null` when the input was `--help` (the help text has already been written
- * to `stdout`). Rejects with the scanner diagnostic on bad input.
+ * `null` when the input was `--help` or `--version` / `-V` (the help text or
+ * version line has already been written to `stdout`). Rejects with the scanner
+ * diagnostic on bad input.
+ *
+ * `--version` is intercepted before Stricli runs, so it wins over every other
+ * flag: `boundless --acp --version` prints the version and exits without
+ * entering ACP mode.
  */
 export async function parseArgs(
 	args: string[],
 	stdout: (text: string) => void = (text) => process.stdout.write(text),
 ): Promise<ParsedArgs | null> {
+	if (args.includes("--version") || args.includes("-V")) {
+		await loadBuildInfo();
+		stdout(`${formatVersionLine("boundless")}\n`);
+		return null;
+	}
 	const errors: string[] = [];
 	const context: ParseArgsContext = {
 		process: {
