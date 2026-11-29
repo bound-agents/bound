@@ -25,6 +25,11 @@ function nodeStubsPlugin(): Plugin {
 		"on-exit-leak-free",
 	]);
 	const pkgStubPrefix = "\0pkg-stub:";
+	// `@bound/shared/build-info.ts` dynamically imports a gitignored module that only
+	// exists after `scripts/generate-build-info.ts` runs. Resolve it to an empty module
+	// so a source-checkout build never fails on it; loadBuildInfo() then keeps its
+	// "dev"/"unknown" fallback.
+	const buildInfoStubId = "\0build-info-generated-stub";
 
 	return {
 		name: "node-stubs",
@@ -35,11 +40,17 @@ function nodeStubsPlugin(): Plugin {
 			}
 			// Stub server-only npm packages (exact match or sub-path import)
 			const pkgName = id.startsWith("@") ? id.split("/").slice(0, 2).join("/") : id.split("/")[0];
+			if (id.endsWith("/build-info-generated.js") || id.endsWith("/build-info-generated.ts")) {
+				return buildInfoStubId;
+			}
 			if (serverOnlyPackages.has(pkgName)) {
 				return pkgStubPrefix + id;
 			}
 		},
 		load(id) {
+			if (id === buildInfoStubId) {
+				return "export {};";
+			}
 			if (id.startsWith(pkgStubPrefix)) {
 				// Pino-compatible no-op logger for browser: exposes the minimal API
 				// surface that @bound/shared/logger.ts uses (child, debug, info, warn, error).

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { formatVersionLine, getBuildInfo, loadBuildInfo } from "../build-info";
 
 // The generated module (build-info-generated.ts) may or may not be present
@@ -69,6 +71,27 @@ describe("build-info", () => {
 			expect(formatVersionLine("boundless")).toBe(
 				`boundless ${info.version} (${info.commitHash}, built ${info.buildTime})`,
 			);
+		});
+	});
+
+	describe("browser bundle boundary", () => {
+		// Rollup statically follows browser.ts whenever a Svelte component imports a
+		// runtime value from @bound/shared. Re-exporting build-info.ts there drags in its
+		// dynamic import of the gitignored build-info-generated module and fails
+		// `vite build` from a source checkout.
+		it("browser.ts does not re-export build-info", () => {
+			const source = readFileSync(join(import.meta.dir, "..", "browser.ts"), "utf8");
+			const exportLines = source.split("\n").filter((line) => line.startsWith("export"));
+			expect(exportLines.length).toBeGreaterThan(0);
+			expect(exportLines.some((line) => line.includes("build-info"))).toBe(false);
+		});
+
+		it("the web vite config stubs the generated build-info module", () => {
+			const source = readFileSync(
+				join(import.meta.dir, "..", "..", "..", "web", "vite.config.ts"),
+				"utf8",
+			);
+			expect(source).toContain('id.endsWith("/build-info-generated.js")');
 		});
 	});
 });

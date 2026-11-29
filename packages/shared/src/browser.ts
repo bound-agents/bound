@@ -1,5 +1,7 @@
 // Browser-safe @bound/shared root. Node OpenTelemetry SDK/bootstrap APIs are available
-// from the default server root and explicit telemetry subpaths only.
+// from the default server root and explicit telemetry subpaths only. build-info.ts is
+// server-only too: its dynamic import of the gitignored build-info-generated module
+// breaks `vite build` from a source checkout, and no browser code reads build info.
 export * from "./types.js";
 export * from "./result.js";
 export * from "./events.js";
@@ -17,7 +19,6 @@ export * from "./offload.js";
 export * from "./hlc.js";
 export * from "./assert.js";
 export * from "./interface-tags.js";
-export * from "./build-info.js";
 export * from "./parse-json.js";
 export * from "./relay-schemas.js";
 export * from "./telemetry-api.js";
