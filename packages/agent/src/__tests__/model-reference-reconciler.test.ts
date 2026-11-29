@@ -95,6 +95,21 @@ function insertAgent(db: Database, name: string, modelHint: string): void {
 	);
 }
 
+const PARK_ERROR = 'parked (model unresolvable cluster-wide): Unknown model "sonnet-gone"';
+
+/** Simulate the scheduler's poison-pill park of a task. */
+function parkTask(db: Database, id: string): void {
+	updateRow(db, "tasks", id, { status: "failed", error: PARK_ERROR }, SITE_A);
+}
+
+function taskAdvisoryRows(db: Database): Array<{ title: string; detail: string; status: string }> {
+	return db
+		.query(
+			"SELECT title, detail, status FROM advisories WHERE type = 'model_reference_dangling' AND deleted = 0 ORDER BY title",
+		)
+		.all() as Array<{ title: string; detail: string; status: string }>;
+}
+
 function insertTask(db: Database, id: string, modelHint: string, status = "pending"): void {
 	insertRow(
 		db,
@@ -281,6 +296,90 @@ describe("reconcileModelReferenceAdvisories", () => {
 		expect(
 			listActiveAdvisories(db).filter((a) => a.type === "model_reference_dangling"),
 		).toHaveLength(0);
+	});
+
+	it("keeps one advisory when a dangling task is parked, rewriting its detail in place", () => {
+		advertiseHost(db, SITE_A, ["opus"]);
+		insertTask(db, "cron-1", "sonnet-gone");
+		expect(reconcileModelReferenceAdvisories(db, SITE_A).raised).toBe(1);
+		const [before] = taskAdvisoryRows(db);
+
+		parkTask(db, "cron-1");
+		const result = reconcileModelReferenceAdvisories(db, SITE_A);
+		expect(result).toEqual({ raised: 0, resolved: 0 });
+		const rows = taskAdvisoryRows(db);
+		expect(rows).toHaveLength(1);
+		expect(rows[0].title).toBe(before.title);
+		expect(rows[0].detail).toContain("parked");
+		expect(rows[0].detail).not.toBe(before.detail);
+	});
+
+	it("swaps a parked task's dangling advisory for a resumable one when the model returns", () => {
+		advertiseHost(db, SITE_A, ["opus"]);
+		insertTask(db, "cron-1", "sonnet-gone");
+		parkTask(db, "cron-1");
+		expect(reconcileModelReferenceAdvisories(db, SITE_A).raised).toBe(1);
+
+		advertiseHost(db, SITE_B, ["sonnet-gone"]);
+		expect(reconcileModelReferenceAdvisories(db, SITE_A)).toEqual({ raised: 1, resolved: 1 });
+		const rows = taskAdvisoryRows(db);
+		expect(rows.map((r) => r.title)).toEqual([
+			'Parked task "cron-1" can resume: model "sonnet-gone" is advertised again',
+		]);
+		// Still parked: the reconciler never unparks.
+		const task = db.query("SELECT status FROM tasks WHERE id = 'cron-1'").get() as {
+			status: string;
+		};
+		expect(task.status).toBe("failed");
+	});
+
+	it("resolves the resumable advisory once the operator resumes the task", () => {
+		advertiseHost(db, SITE_A, ["opus"]);
+		advertiseHost(db, SITE_B, ["sonnet-gone"]);
+		insertTask(db, "cron-1", "sonnet-gone");
+		parkTask(db, "cron-1");
+		expect(reconcileModelReferenceAdvisories(db, SITE_A).raised).toBe(1);
+
+		updateRow(db, "tasks", "cron-1", { status: "pending", error: null }, SITE_A);
+		expect(reconcileModelReferenceAdvisories(db, SITE_A)).toEqual({ raised: 0, resolved: 1 });
+		expect(taskAdvisoryRows(db)).toHaveLength(0);
+	});
+
+	it("resolves the resumable advisory when the task is deleted or the model dies again", () => {
+		advertiseHost(db, SITE_A, ["opus"]);
+		advertiseHost(db, SITE_B, ["sonnet-gone"]);
+		insertTask(db, "cron-1", "sonnet-gone");
+		insertTask(db, "cron-2", "sonnet-gone");
+		parkTask(db, "cron-1");
+		parkTask(db, "cron-2");
+		expect(reconcileModelReferenceAdvisories(db, SITE_A).raised).toBe(2);
+
+		softDelete(db, "tasks", "cron-1", SITE_A);
+		expect(reconcileModelReferenceAdvisories(db, SITE_A)).toEqual({ raised: 0, resolved: 1 });
+
+		// Model dies again: cron-2 falls back to the parked dangling advisory.
+		softDelete(db, "hosts", SITE_B, SITE_A);
+		expect(reconcileModelReferenceAdvisories(db, SITE_A)).toEqual({ raised: 1, resolved: 1 });
+		const rows = taskAdvisoryRows(db);
+		expect(rows).toHaveLength(1);
+		expect(rows[0].title).toContain('Scheduled task "cron-2"');
+		expect(rows[0].detail).toContain("parked");
+	});
+
+	it("does not re-raise a dismissed resumable advisory", () => {
+		advertiseHost(db, SITE_A, ["opus"]);
+		advertiseHost(db, SITE_B, ["sonnet-gone"]);
+		insertTask(db, "cron-1", "sonnet-gone");
+		parkTask(db, "cron-1");
+		expect(reconcileModelReferenceAdvisories(db, SITE_A).raised).toBe(1);
+		const row = listActiveAdvisories(db).find((a) => a.type === "model_reference_dangling");
+		if (!row) throw new Error("expected an advisory");
+		updateRow(db, "advisories", row.id, { status: "dismissed" }, SITE_A);
+
+		expect(reconcileModelReferenceAdvisories(db, SITE_A)).toEqual({ raised: 0, resolved: 0 });
+		const rows = taskAdvisoryRows(db);
+		expect(rows).toHaveLength(1);
+		expect(rows[0].status).toBe("dismissed");
 	});
 
 	// Churn defect A (req 4): an operator-acted (dismissed/applied) advisory for a

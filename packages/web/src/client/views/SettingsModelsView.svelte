@@ -46,7 +46,13 @@
 			...refs.danglingRoles.map((r) => `Role "${r.role}" points to ${r.logicalModel}`),
 			...refs.staleFallbackModels.map((m) => `Fallback list names ${m}`),
 			...refs.danglingAgents.map((a) => `Agent "${a.agentName}" uses ${a.logicalModel}`),
-			...refs.danglingTasks.map((t) => `Task ${t.taskId.slice(0, 8)} uses ${t.logicalModel}`),
+			...refs.danglingTasks.map(
+				(t) => `Task ${t.taskId.slice(0, 8)} uses ${t.logicalModel}${t.parked ? " (parked)" : ""}`,
+			),
+			...(refs.resumableParkedTasks ?? []).map(
+				(t) =>
+					`Parked task ${t.taskId.slice(0, 8)} can resume: ${t.logicalModel} is advertised again`,
+			),
 		];
 	});
 

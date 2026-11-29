@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
 	type ClusterModelRoles,
 	type HostModelEntry,
+	MODEL_UNRESOLVABLE_PARK_REASON,
 	type NormalizeKeyFn,
 	RESERVED_MODEL_ROLES,
 	ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
@@ -43,7 +44,12 @@ import { listDrainedRouteIds } from "../model-routing";
  * its output; see reconcileModelReferenceAdvisories in @bound/agent. Scheduled
  * tasks are surfaced because heartbeats are never poison-pill parked
  * (scheduler.ts): a dead heartbeat model_hint re-arms and fails silently
- * forever, so the advisory is the operator's only signal.
+ * forever, so the advisory is the operator's only signal. Tasks the scheduler
+ * DID park (terminal `failed` with a `parked (model unresolvable
+ * cluster-wide)` error) stay surfaced too: while their model is still dead they
+ * are dangling with `parked: true`, and once it is advertised again they move
+ * to `resumableParkedTasks`. Parked tasks never auto-unpark (§6.3, R-RT24), so
+ * that report is the operator's cue to resume them explicitly.
  */
 
 /** A `route_order` entry whose RouteId is advertised nowhere (dormant no-op). */
@@ -73,8 +79,22 @@ export interface DanglingAgent {
 	logicalModel: string;
 }
 
-/** A live scheduled task whose `model_hint` names a decommissioned logical model literally. */
+/**
+ * A scheduled task whose `model_hint` names a decommissioned logical model
+ * literally. `parked` is false for a live (pending/claimed/running) task and true
+ * for a task the scheduler poison-pill parked on the unresolvable model.
+ */
 export interface DanglingTask {
+	taskId: string;
+	logicalModel: string;
+	parked: boolean;
+}
+
+/**
+ * A poison-pill parked task whose model is advertised again. Parked tasks never
+ * auto-unpark (§6.3, R-RT24); the operator resumes them explicitly.
+ */
+export interface ResumableParkedTask {
 	taskId: string;
 	logicalModel: string;
 }
@@ -82,8 +102,9 @@ export interface DanglingTask {
 /**
  * The full classification of every synced routing reference against the live
  * advertised set. `stale*` entries are dormant no-ops surfaced for manual
- * cleanup; `dangling*` entries point a role or aux agent at a decommissioned
- * model and drive operator advisories.
+ * cleanup; `dangling*` entries point a role, aux agent, or scheduled task at a
+ * decommissioned model and drive operator advisories. `resumableParkedTasks`
+ * lists parked tasks whose model has returned.
  */
 export interface ModelReferenceReport {
 	staleRouteOrderEntries: StaleRouteOrderEntry[];
@@ -93,6 +114,7 @@ export interface ModelReferenceReport {
 	danglingRoles: DanglingRole[];
 	danglingAgents: DanglingAgent[];
 	danglingTasks: DanglingTask[];
+	resumableParkedTasks: ResumableParkedTask[];
 }
 
 /** Parse `hosts.models` JSON into a tolerant list of entries (bad rows skipped). */
@@ -327,7 +349,35 @@ export function analyzeModelReferences(
 		// Role/alias targets follow the mapping; never dangling on their own.
 		if (roleNames.has(logical)) continue;
 		if (!hintMatchesAnyLogicalModel(logical, liveModels, normalizeKey)) {
-			danglingTasks.push({ taskId: task.id, logicalModel: logical });
+			danglingTasks.push({ taskId: task.id, logicalModel: logical, parked: false });
+		}
+	}
+
+	// Parked scheduled tasks: a task the scheduler poison-pill parked because its
+	// literal model_hint was unresolvable cluster-wide. Matching on the recorded
+	// park reason excludes ordinary failures and parks for other reasons (e.g. a
+	// deleted thread). A still-dead model keeps the task dangling (`parked: true`);
+	// a re-advertised model makes it resumable. Parked tasks never auto-unpark.
+	const resumableParkedTasks: ResumableParkedTask[] = [];
+	const parkedRows = getAll(
+		db,
+		queryBuilder
+			.selectFrom("tasks")
+			.select(["id", "model_hint"])
+			.where("deleted", "=", 0)
+			.where("status", "=", "failed")
+			.where("model_hint", "is not", null)
+			.where("error", "like", `parked (${MODEL_UNRESOLVABLE_PARK_REASON})%`),
+	);
+	for (const task of parkedRows) {
+		if (!task.model_hint) continue;
+		const logical = hintLogicalModel(task.model_hint);
+		if (logical === null) continue;
+		if (roleNames.has(logical)) continue;
+		if (hintMatchesAnyLogicalModel(logical, liveModels, normalizeKey)) {
+			resumableParkedTasks.push({ taskId: task.id, logicalModel: logical });
+		} else {
+			danglingTasks.push({ taskId: task.id, logicalModel: logical, parked: true });
 		}
 	}
 
@@ -339,5 +389,6 @@ export function analyzeModelReferences(
 		danglingRoles,
 		danglingAgents,
 		danglingTasks,
+		resumableParkedTasks,
 	};
 }

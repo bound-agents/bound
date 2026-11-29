@@ -235,6 +235,32 @@ describe("SettingsModelsView", () => {
 		}
 	});
 
+	it("marks parked dangling tasks and lists parked tasks whose model is advertised again", async () => {
+		dom = installDom();
+		dom.route("GET", "/api/routing/models", () => MODELS);
+		dom.route("GET", "/api/routing/cluster-defaults", () => DEFAULTS);
+		dom.route("GET", "/api/routing/references", () => ({
+			staleRouteOrderEntries: [],
+			staleRouteDrains: [],
+			staleModelAliases: [],
+			staleFallbackModels: [],
+			danglingRoles: [],
+			danglingAgents: [],
+			danglingTasks: [
+				{ taskId: "live-task-0001", logicalModel: "gone-a", parked: false },
+				{ taskId: "park-task-0002", logicalModel: "gone-b", parked: true },
+			],
+			resumableParkedTasks: [{ taskId: "back-task-0003", logicalModel: "gpt-5.6-sol" }],
+		}));
+		const SettingsModelsView = (await import("../../views/SettingsModelsView.svelte")).default;
+		const { target } = await dom.mount(SettingsModelsView, {});
+		await dom.settle();
+		const items = [...target.querySelectorAll(".attention li")].map((li) => li.textContent);
+		expect(items).toContain("Task live-tas uses gone-a");
+		expect(items).toContain("Task park-tas uses gone-b (parked)");
+		expect(items).toContain("Parked task back-tas can resume: gpt-5.6-sol is advertised again");
+	});
+
 	it("shows an error message when the API fails", async () => {
 		dom = installDom();
 		dom.route("GET", "/api/routing/models", () => new Response("boom", { status: 500 }));

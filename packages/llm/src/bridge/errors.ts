@@ -58,8 +58,8 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// a recognized safety `code` is a model refusal, not a route failure (R-RT15).
 	// This is the only place the raw 400 body is still visible before router error
 	// handling runs, so classify it here and raise an LLMRefusalError so the
-	// PooledBackend propagates it immediately instead of backing off the entry and
-	// retrying the same model. Any other 400 falls through to a plain LLMError.
+	// route-failure path propagates it immediately instead of backing off the route
+	// and retrying the same model. Any other 400 falls through to a plain LLMError.
 	if (statusCode === 400) {
 		const refusal = classifyGeminiInteractionsFromBody(e?.responseBody, provider);
 		if (refusal) return refusal;

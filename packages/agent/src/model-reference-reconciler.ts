@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { analyzeModelReferences, listAdvisoriesByType } from "@bound/core";
+import { analyzeModelReferences, listAdvisoriesByType, updateRow } from "@bound/core";
 import { normalizeModelKey } from "@bound/llm";
 import type { TypedEventEmitter } from "@bound/shared";
 import { createAdvisory, softDeleteAdvisory } from "./advisories";
@@ -17,6 +17,14 @@ import { createAdvisory, softDeleteAdvisory } from "./advisories";
  * anywhere in the cluster. Scheduled tasks matter because heartbeats are never
  * poison-pill parked (scheduler.ts) — a dead heartbeat model_hint re-arms and
  * fails silently forever, so the advisory is the operator's only signal.
+ *
+ * Tasks the scheduler DID park stay parked when their model returns rather than
+ * auto-unparking (§6.3, R-RT24). A task moving from live-dangling to parked
+ * keeps its advisory (same title; the open row's detail is rewritten to say it
+ * is parked). When the parked task's model is advertised again, the dangling
+ * advisory resolves and a "can resume" advisory takes its place; that one
+ * resolves once the operator resumes, cancels, or deletes the task, or the
+ * model goes dead again.
  *
  * This reconciler is the write companion of the pure `analyzeModelReferences`
  * read. It is idempotent: a dangling reference whose advisory already exists is
@@ -46,6 +54,19 @@ function agentTitle(agentName: string, logicalModel: string): string {
 /** Deterministic advisory title for a dangling scheduled-task reference. */
 function taskTitle(taskId: string, logicalModel: string): string {
 	return `Scheduled task "${taskId}" targets decommissioned model "${logicalModel}"`;
+}
+
+/** Deterministic advisory title for a parked task whose model is advertised again. */
+function resumableTitle(taskId: string, logicalModel: string): string {
+	return `Parked task "${taskId}" can resume: model "${logicalModel}" is advertised again`;
+}
+
+/** Advisory detail for a dangling scheduled task, live or parked. */
+function taskDetail(taskId: string, logicalModel: string, parked: boolean): string {
+	if (parked) {
+		return `Scheduled task "${taskId}" names logical model "${logicalModel}" in its model_hint, which no non-deleted host in the cluster currently advertises (decommissioned). The scheduler parked it (terminal failed status, no next run); it will not run until you resume it. Bound will not silently substitute another model. If "${logicalModel}" is re-advertised, this advisory is replaced by one saying the task can resume; the task stays parked until you resume it.`;
+	}
+	return `Scheduled task "${taskId}" names logical model "${logicalModel}" in its model_hint, which no non-deleted host in the cluster currently advertises (decommissioned). Bound will not silently substitute another model; the task's runs fail validation until its model_hint is updated or the model is re-advertised. Heartbeat tasks are never poison-pill parked, so they keep re-arming and failing silently — this advisory is the only operator signal. This advisory resolves on its own if "${logicalModel}" returns.`;
 }
 
 export interface ReconcileResult {
@@ -78,6 +99,9 @@ export function reconcileModelReferenceAdvisories(
 	for (const { taskId, logicalModel } of report.danglingTasks) {
 		expectedTitles.add(taskTitle(taskId, logicalModel));
 	}
+	for (const { taskId, logicalModel } of report.resumableParkedTasks) {
+		expectedTitles.add(resumableTitle(taskId, logicalModel));
+	}
 
 	// Every non-deleted dangling advisory of this type, across all statuses
 	// (including the terminal applied/dismissed an operator set). Two indexes:
@@ -89,9 +113,17 @@ export function reconcileModelReferenceAdvisories(
 	//    replicas would otherwise ping-pong soft-delete + re-raise (defect B).
 	const knownTitles = new Set<string>();
 	const ownByTitle = new Map<string, string>(); // title -> own advisory id
+	// Own still-proposed rows, so a task's detail can follow it from live to parked
+	// without delete-and-recreate. Operator-acted rows are never rewritten.
+	const ownProposedByTitle = new Map<string, { id: string; detail: string }>();
 	for (const advisory of listAdvisoriesByType(db, DANGLING_TYPE)) {
 		knownTitles.add(advisory.title);
-		if (advisory.created_by === siteId) ownByTitle.set(advisory.title, advisory.id);
+		if (advisory.created_by === siteId) {
+			ownByTitle.set(advisory.title, advisory.id);
+			if (advisory.status === "proposed") {
+				ownProposedByTitle.set(advisory.title, { id: advisory.id, detail: advisory.detail });
+			}
+		}
 	}
 
 	let raised = 0;
@@ -152,8 +184,39 @@ export function reconcileModelReferenceAdvisories(
 		);
 		raised++;
 	}
-	for (const { taskId, logicalModel } of report.danglingTasks) {
+	for (const { taskId, logicalModel, parked } of report.danglingTasks) {
 		const title = taskTitle(taskId, logicalModel);
+		const detail = taskDetail(taskId, logicalModel, parked);
+		if (knownTitles.has(title)) {
+			// Same reference, new state (live → parked): rewrite the open row's
+			// detail in place rather than churning the advisory.
+			const own = ownProposedByTitle.get(title);
+			if (own && own.detail !== detail) {
+				updateRow(db, "advisories", own.id, { detail }, siteId);
+			}
+			continue;
+		}
+		createAdvisory(
+			db,
+			{
+				type: DANGLING_TYPE,
+				status: "proposed",
+				title,
+				detail,
+				action: null,
+				impact: parked
+					? `Scheduled task "${taskId}" is parked and will not run until you resume it.`
+					: `Runs of scheduled task "${taskId}" fail until its model_hint is updated or the model returns.`,
+				evidence: `tasks."${taskId}".model_hint -> "${logicalModel}"`,
+			},
+			siteId,
+			null,
+			eventBus,
+		);
+		raised++;
+	}
+	for (const { taskId, logicalModel } of report.resumableParkedTasks) {
+		const title = resumableTitle(taskId, logicalModel);
 		if (knownTitles.has(title)) continue;
 		createAdvisory(
 			db,
@@ -161,10 +224,10 @@ export function reconcileModelReferenceAdvisories(
 				type: DANGLING_TYPE,
 				status: "proposed",
 				title,
-				detail: `Scheduled task "${taskId}" names logical model "${logicalModel}" in its model_hint, which no non-deleted host in the cluster currently advertises (decommissioned). Bound will not silently substitute another model; the task's runs fail validation until its model_hint is updated or the model is re-advertised. Heartbeat tasks are never poison-pill parked, so they keep re-arming and failing silently — this advisory is the only operator signal. This advisory resolves on its own if "${logicalModel}" returns.`,
+				detail: `Scheduled task "${taskId}" was parked because its model_hint "${logicalModel}" was unresolvable cluster-wide. A host now advertises "${logicalModel}" again. Parked tasks do not auto-unpark, so the task stays parked until you resume it. This advisory resolves on its own once the task is resumed, cancelled, or deleted, or if "${logicalModel}" goes away again.`,
 				action: null,
-				impact: `Runs of scheduled task "${taskId}" fail until its model_hint is updated or the model returns.`,
-				evidence: `tasks."${taskId}".model_hint -> "${logicalModel}"`,
+				impact: `Scheduled task "${taskId}" stays parked until you resume it.`,
+				evidence: `tasks."${taskId}".model_hint -> "${logicalModel}" (parked; model advertised again)`,
 			},
 			siteId,
 			null,

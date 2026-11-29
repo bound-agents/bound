@@ -48,9 +48,9 @@ export type ModelDeclinedOutcome = {
 /**
  * A classified refusal raised through the error path. Drivers that discover a
  * refusal in an HTTP error (notably the Gemini Interactions API 400) throw
- * this so `PooledBackend` and the router can see a refusal is NOT a route
+ * this so the router and route-failure path can see a refusal is NOT a route
  * failure — it propagates immediately rather than backing off the route and
- * retrying the same model on another pool entry.
+ * retrying the same model on another route.
  */
 export class LLMRefusalError extends LLMError {
 	constructor(

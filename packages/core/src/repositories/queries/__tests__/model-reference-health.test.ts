@@ -286,7 +286,36 @@ describe("analyzeModelReferences", () => {
 		]);
 		for (const t of report.danglingTasks) {
 			expect(t.logicalModel).toBe("sonnet-gone");
+			expect(t.parked).toBe(false);
 		}
+	});
+
+	it("keeps a parked task dangling while its model is dead and reports it resumable once re-advertised", () => {
+		advertiseHost(db, SITE_A, [{ route_id: "site-a:bedrock:opus", logical_model: "opus" }]);
+		const parkError = 'parked (model unresolvable cluster-wide): Unknown model "sonnet-gone"';
+		insertTask(db, "task-parked", "failed", "sonnet-gone", parkError);
+		// Ignored: parked for a different reason (deleted thread).
+		insertTask(db, "task-thread-park", "failed", "sonnet-gone", "parked (thread deleted): gone");
+		// Ignored: an ordinary failure.
+		insertTask(db, "task-plain-fail", "failed", "sonnet-gone", "boom");
+		// Ignored: role-targeted parked row.
+		insertTask(db, "task-role-parked", "failed", "default", parkError);
+		// Ignored: soft-deleted parked row.
+		const deletedId = insertTask(db, "task-parked-deleted", "failed", "sonnet-gone", parkError);
+		softDelete(db, "tasks", deletedId, SITE_A);
+
+		const dead = analyzeModelReferences(db, fakeNormalize);
+		expect(dead.danglingTasks).toEqual([
+			{ taskId: "task-parked", logicalModel: "sonnet-gone", parked: true },
+		]);
+		expect(dead.resumableParkedTasks).toEqual([]);
+
+		advertiseHost(db, SITE_B, [{ route_id: "site-b:p:sonnet-gone", logical_model: "sonnet-gone" }]);
+		const back = analyzeModelReferences(db, fakeNormalize);
+		expect(back.danglingTasks).toEqual([]);
+		expect(back.resumableParkedTasks).toEqual([
+			{ taskId: "task-parked", logicalModel: "sonnet-gone" },
+		]);
 	});
 
 	it("treats a hint naming an advertised backend id as live when its logical model differs", () => {
@@ -435,7 +464,7 @@ describe("analyzeModelReferences", () => {
 			{ agentName: "dead-hint-agent", logicalModel: "gpt-9.9-nova" },
 		]);
 		expect(report.danglingTasks).toEqual([
-			{ taskId: "dead-hint-task", logicalModel: "gpt-9.9-nova" },
+			{ taskId: "dead-hint-task", logicalModel: "gpt-9.9-nova", parked: false },
 		]);
 	});
 
@@ -487,7 +516,13 @@ function insertAgent(
 }
 
 /** Insert a scheduled task with a model_hint; returns the generated id. */
-function insertTask(db: Database, id: string, status: string, modelHint: string): string {
+function insertTask(
+	db: Database,
+	id: string,
+	status: string,
+	modelHint: string,
+	error: string | null = null,
+): string {
 	insertRow(
 		db,
 		"tasks",
@@ -497,6 +532,7 @@ function insertTask(db: Database, id: string, status: string, modelHint: string)
 			status,
 			trigger_spec: "{}",
 			model_hint: modelHint,
+			error,
 			created_at: "2026-01-01T00:00:00.000Z",
 			deleted: 0,
 			modified_at: "2026-01-01T00:00:00.000Z",
