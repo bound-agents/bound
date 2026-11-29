@@ -406,6 +406,11 @@ export function applySchema(db: Database): void {
 	`);
 
 	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_files_modified ON files(modified_at, path)
+		WHERE deleted = 0
+	`);
+
+	db.run(`
 		CREATE TABLE IF NOT EXISTS hosts (
 			site_id      TEXT PRIMARY KEY,
 			host_name    TEXT NOT NULL,

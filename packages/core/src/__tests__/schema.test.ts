@@ -124,6 +124,7 @@ describe("Database Schema", () => {
 		expect(indexNames).toContain("idx_memory_key");
 		expect(indexNames).toContain("idx_memory_live_key");
 		expect(indexNames).toContain("idx_files_path");
+		expect(indexNames).toContain("idx_files_modified");
 		expect(indexNames).toContain("idx_skills_name");
 		expect(indexNames).toContain("idx_edges_triple");
 		expect(indexNames).toContain("idx_edges_source");
@@ -228,6 +229,30 @@ describe("Database Schema", () => {
 		expect(planText).toContain("idx_memory_detail_recency");
 		// Must NOT require a temporary B-tree for sorting (would indicate wrong index)
 		expect(planText).not.toContain("TEMP B-TREE");
+
+		db.close();
+	});
+
+	it("uses idx_files_modified for incremental workspace rehydration queries", () => {
+		const db = createDatabase(":memory:");
+		applySchema(db);
+
+		const now = "2026-11-29T00:00:00.000Z";
+		const insert = db.prepare(
+			"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted) VALUES (?, ?, ?, 0, 4, ?, ?, 0)",
+		);
+		for (let i = 0; i < 200; i++) {
+			insert.run(`file-${i}`, `/home/user/f-${i}.txt`, "data", now, now);
+		}
+		db.run("ANALYZE");
+
+		const plan = db
+			.prepare(
+				"EXPLAIN QUERY PLAN SELECT path, content, is_binary FROM files WHERE deleted = 0 AND path NOT LIKE '/mnt/%' AND modified_at > ?",
+			)
+			.all(now) as Array<{ detail: string }>;
+		const planText = plan.map((row) => row.detail).join(" ");
+		expect(planText).toContain("SEARCH files USING INDEX idx_files_modified");
 
 		db.close();
 	});
