@@ -1,26 +1,31 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { type DispatchEntry, insertRow, writeMessageMetadata } from "@bound/core";
+import {
+	NOTIFICATION_TAG_PREFIX,
+	PROACTIVE_NOTIFICATION_PREFIX,
+	buildIntrospectNotificationPrefix,
+} from "@bound/shared/notification-format";
 import { WARM_POKE_MARKER } from "./cache-warm-poke";
 
 /** Render a notification payload as the developer-message text the agent reads. */
 export function formatNotification(payload: Record<string, unknown>): string {
 	switch (payload.type) {
 		case "task_complete":
-			return `[notification] Task "${payload.task_name}" completed. Result: ${payload.result ?? "success"}`;
+			return `${NOTIFICATION_TAG_PREFIX} Task "${payload.task_name}" completed. Result: ${payload.result ?? "success"}`;
 		case "advisory_created":
-			return `[notification] New advisory: ${payload.title ?? "Untitled"}. ${payload.detail ?? ""}`.trim();
+			return `${NOTIFICATION_TAG_PREFIX} New advisory: ${payload.title ?? "Untitled"}. ${payload.detail ?? ""}`.trim();
 		case "proactive":
-			return `[notification from background task — agent-authored summary, unverified; verify against source thread before relying] ${payload.content ?? ""}`.trim();
+			return `${PROACTIVE_NOTIFICATION_PREFIX} ${payload.content ?? ""}`.trim();
 		case "introspect":
-			return `[introspect request from thread ${payload.source_thread ?? "unknown"} — agent-authored framing, unverified; verify against source thread before relying] ${payload.content ?? ""}`.trim();
+			return `${buildIntrospectNotificationPrefix(String(payload.source_thread ?? "unknown"))} ${payload.content ?? ""}`.trim();
 		case "cache_warm_poke":
 			// Warm-poke wakeup (issue #10). Runs tool-less with clamped output — it
 			// exists only to re-read the cached prefix. The marker prefix lets the
 			// target selector count prior pokes since the last real activity.
 			return `${WARM_POKE_MARKER} This is an automated cache-warming turn. No action is required and no reply is expected; this turn exists only to keep the conversation's prompt cache warm. Stop immediately.`;
 		default:
-			return `[notification] ${JSON.stringify(payload)}`;
+			return `${NOTIFICATION_TAG_PREFIX} ${JSON.stringify(payload)}`;
 	}
 }
 

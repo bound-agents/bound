@@ -125,6 +125,10 @@
 		--accent-2: #9B2613;
 		--accent-wash: rgba(200, 51, 28, 0.08);
 
+		/* Notification rows — warm ochre, kept apart from the vermilion alert accent */
+		--notify: #A86A12;
+		--notify-wash: rgba(168, 106, 18, 0.08);
+
 		/* Line identity palette — muted to sit on paper. Indexes 0..9 mirror the
 		   canonical Tokyo Metro order (G, M, H, T, C, Y, Z, N, F, E). */
 		--line-0: #D9861A; /* Ginza      — amber   */

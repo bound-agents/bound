@@ -76,6 +76,8 @@ export const tokens = {
 	bannerInfo: semantic.info,
 	alertStripe: semantic.err,
 	systemStripe: semantic.warn,
+	/** Parsed notification rows (task complete, advisory, background task, introspect). */
+	notificationStripe: semantic.warn,
 
 	// --- Transcript stripes (turn identity) ---
 	userStripe: semantic.ok,

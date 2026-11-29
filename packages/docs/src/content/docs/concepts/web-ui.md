@@ -24,6 +24,14 @@ was sent, else the thread owner's display name from the allowlist, else **You**.
 auxiliary child thread, instructions dispatched by the main agent are labelled **agent**
 instead of the operator's name.
 
+Notifications injected into the thread, such as task completions, new advisories, background
+task summaries, and introspect requests from other threads, render as cards with an ochre left
+rule. The card header shows **Notification** or **Introspect** beside a tag naming the source,
+and the body shows the notification text without its provenance prefix. The agent still
+receives the full text, including the unverified-summary disclaimer. Boundless shows the same
+notifications under a `◆ notification` or `◆ introspect` header. Other injected context
+notes render as muted system rows.
+
 The composer stages multiple attachments, including images pasted from the clipboard, then
 sends them together. Press Escape with an empty input to clear staged attachments. Auxiliary
 invocations show a live running card while the web UI is connected. That card is transient:
