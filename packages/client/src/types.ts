@@ -574,8 +574,13 @@ export interface BoundClientEvents {
 		thread_id: string;
 		parent_thread_id: string;
 		agent_name: string;
+		call_id?: string;
 	}) => void;
-	"aux:completed": (data: { thread_id: string; parent_thread_id: string }) => void;
+	"aux:completed": (data: {
+		thread_id: string;
+		parent_thread_id: string;
+		call_id?: string;
+	}) => void;
 	"yard:execution": (data: YardExecutionEvent) => void;
 	/**
 	 * Number of background (deferred, #76) tool calls in flight on a thread.

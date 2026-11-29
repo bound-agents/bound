@@ -141,6 +141,50 @@ describe("Native Aux Tool (invoke slice)", () => {
 		});
 	});
 
+	describe("invoke lifecycle call_id (#324)", () => {
+		it("stamps the invoking call id on aux:started and foreground aux:completed", async () => {
+			const events: Array<{ name: string; data: Record<string, unknown> }> = [];
+			const tool = createAuxTool({
+				...ctx,
+				eventBus: {
+					...ctx.eventBus,
+					emit: (name: string, data: Record<string, unknown>) => events.push({ name, data }),
+				} as any,
+				auxLoopRunner: async () => ({ summary: "done" }),
+			});
+			const exec = getExecute(tool);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await (tool.execute as any)(
+				{ action: "invoke", name: "tama", instructions: "go" },
+				"call-42",
+			);
+			const started = events.find((e) => e.name === "aux:started");
+			const completed = events.find((e) => e.name === "aux:completed");
+			expect(started?.data.call_id).toBe("call-42");
+			expect(completed?.data.call_id).toBe("call-42");
+			expect(completed?.data.thread_id).toBe(started?.data.thread_id);
+		});
+
+		it("omits call_id when the invoke carries no call id", async () => {
+			const events: Array<{ name: string; data: Record<string, unknown> }> = [];
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					eventBus: {
+						...ctx.eventBus,
+						emit: (name: string, data: Record<string, unknown>) => events.push({ name, data }),
+					} as any,
+					auxLoopRunner: async () => ({ summary: "done" }),
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await exec({ action: "invoke", name: "tama", instructions: "go" });
+			for (const e of events.filter((x) => x.name.startsWith("aux:"))) {
+				expect("call_id" in e.data).toBe(false);
+			}
+		});
+	});
+
 	describe("invoke thread creation (no loop runner)", () => {
 		it("creates a child thread with agent_id and parent_thread_id", async () => {
 			const exec = getExecute(createAuxTool(ctx));

@@ -380,6 +380,7 @@ async function handleInvoke(
 		thread_id: threadId,
 		parent_thread_id: parentThreadId,
 		agent_name: input.name,
+		...(callId ? { call_id: callId } : {}),
 	});
 
 	insertRow(
@@ -465,7 +466,11 @@ async function handleInvoke(
 			}
 			return { content: extractAssistantText(result.summary), metadata: { aux_thread: threadId } };
 		} finally {
-			ctx.eventBus.emit("aux:completed", { thread_id: threadId, parent_thread_id: parentThreadId });
+			ctx.eventBus.emit("aux:completed", {
+				thread_id: threadId,
+				parent_thread_id: parentThreadId,
+				...(callId ? { call_id: callId } : {}),
+			});
 		}
 	}
 

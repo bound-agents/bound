@@ -150,14 +150,62 @@ export function toolUseIdsInItem<M extends GroupableMessage>(item: DisplayItem<M
 	return toolUseIdsInContent(item.msg.content);
 }
 
+export interface GroupOptions {
+	/**
+	 * `tool_use` ids whose anchored panel (inline MCP App instances, keyed by
+	 * `callId`) must split the tool group after the call that spawned it.
+	 */
+	splitAfterToolUseIds?: ReadonlySet<string>;
+}
+
+/** True for a `tool_use` block that invokes an aux identity (`aux` with `action: "invoke"`). */
+export function isAuxInvokeToolUse(block: Record<string, unknown>): boolean {
+	if (block.type !== "tool_use" || block.name !== "aux") return false;
+	const input = block.input;
+	return (
+		typeof input === "object" &&
+		input !== null &&
+		(input as Record<string, unknown>).action === "invoke"
+	);
+}
+
+/**
+ * True when a `tool_call` message carries a `tool_use` that anchors a panel
+ * (aux invoke card, Yard execution graph, or a split-listed MCP App), so the
+ * group must close after it and the panel renders at the call's position.
+ * A message with parallel uses (`[bash, aux, bash]`) cannot split mid-message;
+ * the panel renders after that whole message's segment.
+ */
+function anchorsPanel(content: string, splitAfter: ReadonlySet<string> | undefined): boolean {
+	if (!content.includes('"tool_use"')) return false;
+	for (const block of parseContentBlocks(content)) {
+		if (block.type !== "tool_use") continue;
+		if (block.name === "yard" || isAuxInvokeToolUse(block)) return true;
+		if (splitAfter && typeof block.id === "string" && splitAfter.has(block.id)) return true;
+	}
+	return false;
+}
+
 /**
  * Partition a flat message list into display items, collapsing consecutive
  * tool_call/tool_result runs into toolGroups.
  *
  * tool_result messages never produce their own item — they are surfaced inline
  * beneath their originating tool_use row by ToolCallCard.
+ *
+ * A group closes after any tool_call that anchors a panel (see `anchorsPanel`),
+ * so aux cards, Yard graphs, and MCP App panels sit between tool groups at the
+ * call that spawned them instead of below the whole run. Aux and Yard are
+ * detected from content, so the split is stable from first render. Splitting
+ * only ever starts new groups AFTER the anchor, so the group holding the anchor
+ * keeps its `group[0].id` key; a late-arriving MCP App instance splits the run
+ * that follows it, which re-keys (and remounts once) only that following run.
  */
-export function groupMessages<M extends GroupableMessage>(messages: M[]): DisplayItem<M>[] {
+export function groupMessages<M extends GroupableMessage>(
+	messages: M[],
+	options: GroupOptions = {},
+): DisplayItem<M>[] {
+	const splitAfter = options.splitAfterToolUseIds;
 	const items: DisplayItem<M>[] = [];
 	let i = 0;
 	while (i < messages.length) {
@@ -168,10 +216,13 @@ export function groupMessages<M extends GroupableMessage>(messages: M[]): Displa
 		}
 		if (m.role === "tool_call") {
 			const group: M[] = [m];
+			let closed = anchorsPanel(m.content, splitAfter);
 			let j = i + 1;
 			while (j < messages.length) {
 				const next = messages[j];
 				if (next.role === "tool_call") {
+					// An anchor closed the group: `next` leads a fresh group.
+					if (closed) break;
 					// Issue #66: a 2nd-or-later tool_call carrying user-facing text
 					// must START a fresh group so ToolCallCard renders that text up
 					// front (it only renders the FIRST member's inline text outside
@@ -179,8 +230,10 @@ export function groupMessages<M extends GroupableMessage>(messages: M[]): Displa
 					// iteration, where it becomes the new group's leading member.
 					if (messageHasUserFacingText(next.content)) break;
 					group.push(next);
+					closed = anchorsPanel(next.content, splitAfter);
 					j++;
 				} else if (next.role === "tool_result") {
+					// Results of the anchor's calls are still consumed by its group.
 					j++;
 				} else {
 					break;

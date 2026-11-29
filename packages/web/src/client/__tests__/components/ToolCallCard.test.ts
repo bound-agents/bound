@@ -3,9 +3,9 @@ import { installDom } from "../harness/dom";
 
 // ToolCallCard: renders a run of consecutive tool_call messages as one Agent
 // turn — reasoning + inline text up front, a collapsible that aggregates every
-// tool_use, and inline cards for scheduled-task and aux-invoke results. These
-// tests drive the real compiled component (plus its ReasoningBlock, TaskCard,
-// and AuxInvokeCard children) under jsdom and assert what renders and how the
+// tool_use, and inline cards for scheduled-task results (aux-invoke cards are
+// anchored by MessageList, #324). These tests drive the real compiled component
+// (plus its ReasoningBlock and TaskCard children) under jsdom and assert what renders and how the
 // expand/collapse interactions behave.
 
 const dom = installDom();
@@ -200,7 +200,7 @@ describe("ToolCallCard", () => {
 		expect(taskGets.length).toBeGreaterThanOrEqual(1);
 	});
 
-	it("renders an aux-invoke card from a result carrying aux_thread metadata", async () => {
+	it("leaves aux-invoke cards to MessageList (#324): no aux card inside the group", async () => {
 		const messages = [
 			toolCallMsg([
 				{
@@ -220,8 +220,10 @@ describe("ToolCallCard", () => {
 		};
 		const { target } = await mountCard({ messages, resultsByToolUseId });
 		await dom.settle();
-		expect(target.querySelector(".aux-invokes")).not.toBeNull();
-		expect(target.textContent).toContain("aux: implementer");
+		expect(target.querySelector(".aux-invokes")).toBeNull();
+		expect(target.textContent).not.toContain("aux: implementer");
+		// The aux call still lists in the group's tool rows.
+		expect(target.textContent).toContain("1 tool call");
 	});
 
 	it("renders a raw fallback when content is not a valid block array", async () => {
