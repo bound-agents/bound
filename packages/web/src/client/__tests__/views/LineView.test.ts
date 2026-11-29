@@ -492,7 +492,37 @@ describe("LineView — live WS events and polling", () => {
 		expect(target.querySelector(".fields")?.textContent).toContain("0");
 	});
 
-	it("tracks an aux run via aux:started then clears it on aux:completed", async () => {
+	it("renders a live aux card with an open-line link on aux:started, no ribbon (#324)", async () => {
+		const { target } = await mountView({ thread: thread(), messages: [] });
+		receive(requireDom(), {
+			type: "aux:started",
+			data: {
+				thread_id: "aux-thread-1",
+				parent_thread_id: "thread-abc-1234567890",
+				agent_name: "implementer",
+				call_id: "call-aux-1",
+			},
+		});
+		await dom?.settle();
+		const card = target.querySelector('[data-aux-call-id="call-aux-1"]');
+		expect(card).not.toBeNull();
+		expect(card?.textContent).toContain("aux: implementer");
+		expect(card?.querySelector(".tl-open")).not.toBeNull();
+		expect(target.querySelector(".aux-running")).toBeNull();
+		expect(target.textContent).not.toContain("aux: implementer running");
+		receive(requireDom(), {
+			type: "aux:completed",
+			data: {
+				thread_id: "aux-thread-1",
+				parent_thread_id: "thread-abc-1234567890",
+				call_id: "call-aux-1",
+			},
+		});
+		await dom?.settle();
+		expect(target.querySelector("[data-aux-call-id]")).toBeNull();
+	});
+
+	it("renders nothing for an aux:started without call_id (older server)", async () => {
 		const { target } = await mountView({ thread: thread(), messages: [] });
 		receive(requireDom(), {
 			type: "aux:started",
@@ -503,24 +533,23 @@ describe("LineView — live WS events and polling", () => {
 			},
 		});
 		await dom?.settle();
-		expect(target.textContent).toContain("aux: implementer running");
-		expect(target.textContent).toContain("aux-thread-1");
-		receive(requireDom(), {
-			type: "aux:completed",
-			data: { thread_id: "aux-thread-1", parent_thread_id: "thread-abc-1234567890" },
-		});
-		await dom?.settle();
-		expect(target.textContent).not.toContain("aux: implementer running");
+		expect(target.querySelector("[data-aux-call-id]")).toBeNull();
+		expect(target.textContent).not.toContain("aux: implementer");
 	});
 
 	it("ignores aux events for a different parent thread", async () => {
 		const { target } = await mountView({ thread: thread(), messages: [] });
 		receive(requireDom(), {
 			type: "aux:started",
-			data: { thread_id: "aux-x", parent_thread_id: "other-parent", agent_name: "x" },
+			data: {
+				thread_id: "aux-x",
+				parent_thread_id: "other-parent",
+				agent_name: "x",
+				call_id: "call-x",
+			},
 		});
 		await dom?.settle();
-		expect(target.textContent).not.toContain("aux: x running");
+		expect(target.querySelector("[data-aux-call-id]")).toBeNull();
 	});
 
 	it("renders streaming text in the thinking row while the agent is active", async () => {

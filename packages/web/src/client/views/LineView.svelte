@@ -11,7 +11,7 @@
 	import ModelSelector from "../components/ModelSelector.svelte";
 	import StatusChip from "../components/StatusChip.svelte";
 	import ThreadModelChip from "../components/ThreadModelChip.svelte";
-	import { reduceActiveAuxRuns } from "../lib/aux-invoke-cards";
+	import { type PendingAuxInvoke, reducePendingAuxInvokes } from "../lib/aux-invoke-cards";
 	import { client, connectWebSocket, subscribeToThread, wsEvents } from "../lib/bound";
 	import { fmtHhmm, formatRelativeTime } from "../lib/format-time";
 	import type { McpAppHost } from "../lib/mcp-app-host";
@@ -61,7 +61,14 @@
 	let agentState = $state<string | null>(null);
 	let uploadStatus = $state<string | null>(null);
 	let pendingFiles = $state<File[]>([]);
-	let activeAuxRuns = $state<Array<{ threadId: string; agentName: string }>>([]);
+	// Aux invokes announced by `aux:started` but not yet persisted as a tool_call
+	// row; MessageList renders each as a live card with an open-line link.
+	let pendingAuxInvokes = $state<PendingAuxInvoke[]>([]);
+	// Pending invokes belong to one parent thread: reset on thread switch.
+	$effect(() => {
+		void threadId;
+		pendingAuxInvokes = [];
+	});
 	let thread = $state<ThreadDetail | null>(null);
 	let panelMode = $state<"context" | "debugger">("context");
 
@@ -197,28 +204,25 @@
 	const unsubscribeWs = wsEvents.subscribe((events) => {
 		if (events.length === 0) return;
 		const last = events[events.length - 1];
-		if (last?.type === "aux:started" && typeof last.data === "object" && last.data !== null) {
+		if (
+			(last?.type === "aux:started" || last?.type === "aux:completed") &&
+			typeof last.data === "object" &&
+			last.data !== null
+		) {
 			const aux = last.data as {
 				thread_id?: string;
 				parent_thread_id?: string;
 				agent_name?: string;
+				call_id?: string;
 			};
-			if (aux.parent_thread_id === threadId && aux.thread_id && aux.agent_name) {
-				activeAuxRuns = reduceActiveAuxRuns(activeAuxRuns, {
-					type: "aux:started",
+			if (aux.parent_thread_id === threadId && aux.thread_id) {
+				pendingAuxInvokes = reducePendingAuxInvokes(pendingAuxInvokes, {
+					type: last.type,
 					thread_id: aux.thread_id,
+					call_id: aux.call_id,
 					agent_name: aux.agent_name,
 				});
 			}
-			return;
-		}
-		if (last?.type === "aux:completed" && typeof last.data === "object" && last.data !== null) {
-			const aux = last.data as { thread_id?: string; parent_thread_id?: string };
-			if (aux.parent_thread_id === threadId && aux.thread_id)
-				activeAuxRuns = reduceActiveAuxRuns(activeAuxRuns, {
-					type: "aux:completed",
-					thread_id: aux.thread_id,
-				});
 			return;
 		}
 		if (
@@ -783,9 +787,6 @@
 	<!-- Body: conversation + right panel -->
 	<div class="body">
 		<div class="conversation">
-			{#each activeAuxRuns as aux (aux.threadId)}
-				<div class="aux-running mono">aux: {aux.agentName} running · thread {aux.threadId}</div>
-			{/each}
 			<MessageList
 				{messages}
 				{waiting}
@@ -799,6 +800,7 @@
 				isAgentActive={agentActive}
 				appInstances={threadAppInstances}
 				{yardTrees}
+				{pendingAuxInvokes}
 				{turnProvenance}
 				{describeRoute}
 				{modelDisplay}
@@ -1470,15 +1472,6 @@
 		.panel-body {
 			padding: 16px 14px;
 		}
-	}
-
-	.aux-running {
-		margin: 0.5rem 1rem;
-		padding: 0.55rem 0.7rem;
-		border-left: 3px solid var(--accent);
-		background: var(--paper-2);
-		color: var(--ink-2);
-		font-size: 0.78rem;
 	}
 
 	.load-error {

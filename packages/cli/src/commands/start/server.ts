@@ -650,6 +650,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					appContext.eventBus.emit("aux:completed", {
 						thread_id,
 						parent_thread_id: seed.parentThreadId,
+						call_id: seed.parentCallId,
 					});
 				} else {
 					// Already delivered — this is the spurious re-wake the guard exists

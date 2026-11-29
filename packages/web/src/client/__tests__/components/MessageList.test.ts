@@ -467,6 +467,131 @@ describe("MessageList", () => {
 		PANEL_TIMEOUT,
 	);
 
+	// --- #324: aux invoke cards anchor at the call and split tool groups ---
+	function auxCallContent(id: string, agent = "scout"): string {
+		return JSON.stringify([
+			{ type: "tool_use", id, name: "aux", input: { action: "invoke", name: agent } },
+		]);
+	}
+	const AUX_THREAD = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+
+	it("renders a pending aux invoke with its open-line link before any tool_call row", async () => {
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {
+			messages: [msg({ id: "u", role: "user", content: "go" })],
+			pendingAuxInvokes: [{ callId: "call-aux", threadId: AUX_THREAD, agentName: "scout" }],
+		});
+		await dom.settle();
+		const rows = [...target.querySelectorAll("[data-aux-call-id]")];
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.textContent).toContain("aux: scout");
+		// The open-line action is live: the child thread is known at aux:started.
+		expect(rows[0]?.querySelector(".tl-open")).not.toBeNull();
+		// It trails the stream: the last turn row.
+		expect([...target.querySelectorAll(".turn-row")].at(-1)?.hasAttribute("data-aux-call-id")).toBe(
+			true,
+		);
+		expect(target.textContent).not.toContain("running · thread");
+	});
+
+	it("moves the pending card inline once the tool_call row lands, rendering exactly one", async () => {
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "tc",
+					role: "tool_call",
+					content: auxCallContent("call-aux"),
+					created_at: "2026-01-01T10:00:00.000Z",
+				}),
+				msg({
+					id: "tr",
+					role: "tool_result",
+					tool_name: "call-aux",
+					content: "done",
+					metadata: JSON.stringify({ aux_thread: AUX_THREAD }),
+					created_at: "2026-01-01T10:00:01.000Z",
+				}),
+				msg({ id: "u2", role: "user", content: "after", created_at: "2026-01-01T10:01:00.000Z" }),
+			],
+			pendingAuxInvokes: [{ callId: "call-aux", threadId: AUX_THREAD, agentName: "scout" }],
+		});
+		await dom.settle();
+		const cards = [...target.querySelectorAll("[data-aux-call-id]")];
+		expect(cards).toHaveLength(1);
+		// Inline: the card sits before the later user row, not trailing.
+		const rows = [...target.querySelectorAll(".turn-row")];
+		const cardIdx = rows.findIndex((r) => r.hasAttribute("data-aux-call-id"));
+		const userIdx = rows.findIndex((r) => r.getAttribute("data-message-id") === "u2");
+		expect(cardIdx).toBeGreaterThan(-1);
+		expect(cardIdx).toBeLessThan(userIdx);
+	});
+
+	it("splits [bash, aux-invoke, read] into two tool groups with the aux card between", async () => {
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {
+			messages: [
+				msg({ id: "a", role: "tool_call", content: toolCallContent("bash", "c-a") }),
+				msg({ id: "b", role: "tool_call", content: auxCallContent("c-b") }),
+				msg({ id: "c", role: "tool_call", content: toolCallContent("read", "c-c") }),
+			],
+		});
+		await dom.settle();
+		const rows = [...target.querySelectorAll(".turn-row")];
+		const kinds = rows.map((r) =>
+			r.hasAttribute("data-aux-call-id")
+				? "aux"
+				: r.querySelector(".tool-call-card")
+					? "group"
+					: "?",
+		);
+		expect(kinds).toEqual(["group", "aux", "group"]);
+	});
+
+	it("keeps parallel [bash, aux, bash] in one message as one group with the card after it", async () => {
+		const Comp = await load();
+		const content = JSON.stringify([
+			{ type: "tool_use", id: "p1", name: "bash", input: {} },
+			{ type: "tool_use", id: "p2", name: "aux", input: { action: "invoke", name: "scout" } },
+			{ type: "tool_use", id: "p3", name: "bash", input: {} },
+		]);
+		const { target } = await dom.mount(Comp, {
+			messages: [msg({ id: "p", role: "tool_call", content })],
+		});
+		await dom.settle();
+		const rows = [...target.querySelectorAll(".turn-row")];
+		expect(rows).toHaveLength(2);
+		expect(rows[0]?.querySelector(".tool-call-card")).not.toBeNull();
+		expect(rows[1]?.hasAttribute("data-aux-call-id")).toBe(true);
+	});
+
+	it("splits a tool group after an MCP App call", async () => {
+		const Comp = await load();
+		const instance = {
+			callId: "call-app",
+			threadId: "t1",
+			boundName: "srv__render",
+			serverName: "srv",
+			uiResourceUri: "ui://srv/app",
+			input: {},
+			client: { readResource: async () => Promise.reject(new Error("stub")) },
+			resultPromise: Promise.resolve({ content: [] }),
+			createdAt: Date.now(),
+		};
+		const { target } = await dom.mount(Comp, {
+			messages: [
+				msg({ id: "a", role: "tool_call", content: toolCallContent("srv__render", "call-app") }),
+				msg({ id: "b", role: "tool_call", content: toolCallContent("bash", "c-b") }),
+			],
+			appInstances: [instance],
+		});
+		await dom.settle(6);
+		expect(target.querySelectorAll(".tool-call-card")).toHaveLength(2);
+		const rows = [...target.querySelectorAll(".turn-row")];
+		const appIdx = rows.findIndex((r) => r.querySelector(".mcp-app"));
+		expect(appIdx).toBe(1);
+	});
+
 	// --- Per-turn provenance footer + thread-level notices (§9.1, §9.2) ---
 	// These wire the built-but-previously-unmounted components into the live
 	// transcript: MessageProvenanceFooter under each assistant message (matched to

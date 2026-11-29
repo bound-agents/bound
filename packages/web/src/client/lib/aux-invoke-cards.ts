@@ -111,20 +111,60 @@ export function extractAuxInvokeRefs(
 	return refs;
 }
 
-export interface ActiveAuxRun {
+/**
+ * A foreground/background `aux invoke` that announced itself via `aux:started`
+ * but whose `tool_call` row has not been persisted yet. The child thread exists
+ * at `aux:started`, so the card's open-line link is live from invocation.
+ */
+export interface PendingAuxInvoke {
+	/** The invoking `aux` tool_use id — the join key to the persisted row. */
+	callId: string;
 	threadId: string;
 	agentName: string;
 }
 
-/** Applies ephemeral aux lifecycle events without requiring a prior start frame. */
-export function reduceActiveAuxRuns(
-	runs: ActiveAuxRun[],
-	event: { type: "aux:started" | "aux:completed"; thread_id: string; agent_name?: string },
-): ActiveAuxRun[] {
-	if (event.type === "aux:completed") return runs.filter((run) => run.threadId !== event.thread_id);
-	if (!event.agent_name) return runs;
+/**
+ * Applies ephemeral aux lifecycle events to the pending-invoke list.
+ *
+ * - `aux:started` without `call_id` or `agent_name` is ignored: an older server
+ *   gives nothing to anchor the card to, so nothing renders.
+ * - `aux:started` upserts by `callId` (replacing an entry with the same callId
+ *   or threadId).
+ * - `aux:completed` drops by `callId` when present, else by `threadId`; it is a
+ *   no-op when the start frame was missed.
+ */
+export function reducePendingAuxInvokes(
+	pending: PendingAuxInvoke[],
+	event: {
+		type: "aux:started" | "aux:completed";
+		thread_id: string;
+		call_id?: string;
+		agent_name?: string;
+	},
+): PendingAuxInvoke[] {
+	if (event.type === "aux:completed") {
+		const callId = event.call_id;
+		return callId
+			? pending.filter((p) => p.callId !== callId)
+			: pending.filter((p) => p.threadId !== event.thread_id);
+	}
+	if (!event.call_id || !event.agent_name) return pending;
+	const callId = event.call_id;
 	return [
-		...runs.filter((run) => run.threadId !== event.thread_id),
-		{ threadId: event.thread_id, agentName: event.agent_name },
+		...pending.filter((p) => p.callId !== callId && p.threadId !== event.thread_id),
+		{ callId, threadId: event.thread_id, agentName: event.agent_name },
 	];
+}
+
+/**
+ * Drops pending invokes whose `tool_use` has been persisted: the persisted row
+ * renders its own card, so the same call never shows twice.
+ */
+export function prunePersistedAuxInvokes(
+	pending: PendingAuxInvoke[],
+	persistedToolUseIds: ReadonlySet<string>,
+): PendingAuxInvoke[] {
+	if (pending.length === 0) return pending;
+	const kept = pending.filter((p) => !persistedToolUseIds.has(p.callId));
+	return kept.length === pending.length ? pending : kept;
 }

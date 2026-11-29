@@ -4,6 +4,7 @@ import {
 	UNREADABLE_CONTENT_PLACEHOLDER,
 	contentPreviewText,
 	groupMessages,
+	isAuxInvokeToolUse,
 	isUnreadableBlockArray,
 	messageHasUserFacingText,
 	toolUseIdsInContent,
@@ -150,6 +151,87 @@ describe("groupMessages — issue #66: break on user-facing text", () => {
 		expect(items.map((i) => i.kind)).toEqual(["toolGroup", "toolGroup", "toolGroup"]);
 		const ids = items.map((i) => (i.kind === "toolGroup" ? i.messages.map((m) => m.id) : []));
 		expect(ids).toEqual([["a"], ["b"], ["c"]]);
+	});
+});
+
+function multiCall(id: string, uses: Array<{ name: string; input?: unknown }>): GroupableMessage {
+	const blocks = uses.map((u, n) => ({
+		type: "tool_use",
+		id: `tu_${id}_${n}`,
+		name: u.name,
+		input: u.input ?? {},
+	}));
+	return { role: "tool_call", content: JSON.stringify(blocks), id, created_at: id };
+}
+
+function auxCall(id: string, action = "invoke"): GroupableMessage {
+	return multiCall(id, [{ name: "aux", input: { action, name: "scout" } }]);
+}
+
+describe("isAuxInvokeToolUse", () => {
+	it("matches only aux tool_use blocks with action=invoke", () => {
+		expect(isAuxInvokeToolUse({ type: "tool_use", name: "aux", input: { action: "invoke" } })).toBe(
+			true,
+		);
+		expect(isAuxInvokeToolUse({ type: "tool_use", name: "aux", input: { action: "list" } })).toBe(
+			false,
+		);
+		expect(
+			isAuxInvokeToolUse({ type: "tool_use", name: "bash", input: { action: "invoke" } }),
+		).toBe(false);
+		expect(isAuxInvokeToolUse({ type: "tool_use", name: "aux", input: null })).toBe(false);
+	});
+});
+
+describe("groupMessages — #324 anchor splits", () => {
+	it("splits [bash, aux-invoke, read] into two groups after the aux call", () => {
+		const items = groupMessages([
+			toolCall("a"),
+			toolResult("ar", "tu_a"),
+			auxCall("b"),
+			toolResult("br", "tu_b_0"),
+			toolCall("c", { tool: "read" }),
+		]);
+		expect(items.map((i) => i.kind)).toEqual(["toolGroup", "toolGroup"]);
+		const [first, second] = items;
+		if (first.kind !== "toolGroup" || second.kind !== "toolGroup") throw new Error("kind");
+		expect(first.messages.map((m) => m.id)).toEqual(["a", "b"]);
+		expect(first.key).toBe("a");
+		expect(second.messages.map((m) => m.id)).toEqual(["c"]);
+	});
+
+	it("does not split on non-invoke aux actions", () => {
+		const items = groupMessages([toolCall("a"), auxCall("b", "list"), toolCall("c")]);
+		expect(items).toHaveLength(1);
+	});
+
+	it("splits after a yard call", () => {
+		const items = groupMessages([toolCall("a"), toolCall("b", { tool: "yard" }), toolCall("c")]);
+		expect(items.map((i) => i.key)).toEqual(["a", "c"]);
+	});
+
+	it("splits after a tool_use id listed in splitAfterToolUseIds (MCP App callId)", () => {
+		const msgs = [toolCall("a"), toolCall("b", { tool: "srv__render" }), toolCall("c")];
+		expect(groupMessages(msgs)).toHaveLength(1);
+		const items = groupMessages(msgs, { splitAfterToolUseIds: new Set(["tu_b"]) });
+		expect(items.map((i) => i.key)).toEqual(["a", "c"]);
+	});
+
+	it("keeps parallel [bash, aux, bash] in one message as one group", () => {
+		const items = groupMessages([
+			multiCall("p", [
+				{ name: "bash" },
+				{ name: "aux", input: { action: "invoke", name: "x" } },
+				{ name: "bash" },
+			]),
+		]);
+		expect(items).toHaveLength(1);
+		expect(items[0]?.kind).toBe("toolGroup");
+	});
+
+	it("a leading anchor closes its own single-member group", () => {
+		const items = groupMessages([auxCall("a"), toolCall("b")]);
+		expect(items.map((i) => i.key)).toEqual(["a", "b"]);
 	});
 });
 

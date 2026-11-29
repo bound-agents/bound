@@ -2,15 +2,23 @@
 	import type { TurnProvenanceInfo } from "@bound/client";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { onMount, tick } from "svelte";
+	import {
+		type AuxInvokeRef,
+		type PendingAuxInvoke,
+		extractAuxInvokeRefs,
+		prunePersistedAuxInvokes,
+	} from "../lib/aux-invoke-cards";
 	import { fmtHhmm } from "../lib/format-time";
 	import type { McpAppInstance } from "../lib/mcp-app-store";
 	import {
 		type DisplayItem as GroupedDisplayItem,
 		groupMessages,
+		parseContentBlocks,
 		toolUseIdsInItem,
 	} from "../lib/message-grouping";
 	import { anchorYardTrees } from "../lib/yard-anchoring";
 	import type { YardTreeSnapshot } from "../lib/yard-execution";
+	import AuxInvokeCard from "./AuxInvokeCard.svelte";
 	import McpAppPanel from "./McpAppPanel.svelte";
 	import McpChallengeCard from "./McpChallengeCard.svelte";
 	import MessageBubble from "./MessageBubble.svelte";
@@ -58,6 +66,8 @@
 		isAgentActive?: boolean;
 		appInstances?: McpAppInstance[];
 		yardTrees?: YardTreeSnapshot[];
+		/** Aux invokes announced by `aux:started` whose tool_call row has not persisted yet. */
+		pendingAuxInvokes?: PendingAuxInvoke[];
 		/** Per-turn provenance (2026-11-21-model-routing.md §9.1), oldest-first. Each
 		 * assistant message mounts a footer for the turn that answered it. */
 		turnProvenance?: TurnProvenanceInfo[];
@@ -97,6 +107,7 @@
 		isAgentActive = false,
 		appInstances = [],
 		yardTrees = [],
+		pendingAuxInvokes = [],
 		turnProvenance = [],
 		describeRoute = (routeId: string | null) => ({ label: routeId ?? "\u2014", host: null }),
 		modelDisplay = (modelId: string | null) => modelId ?? "\u2014",
@@ -272,7 +283,13 @@
 	// ../lib/message-grouping so it can be unit-tested without mounting the view.
 	type DisplayItem = GroupedDisplayItem<Message>;
 
-	const displayItems = $derived.by((): DisplayItem[] => groupMessages(messages));
+	// Aux invokes and Yard calls split tool groups from content; live MCP App
+	// instances split by callId so each panel lands at the call that spawned it.
+	const displayItems = $derived.by((): DisplayItem[] =>
+		groupMessages(messages, {
+			splitAfterToolUseIds: new Set(appInstances.map((inst) => inst.callId)),
+		}),
+	);
 
 	// Lifecycle events can precede their persisted tool_call. Keep unmatched trees
 	// trailing until polling supplies their source row, then relocate every trace for that call.
@@ -311,6 +328,65 @@
 			const trailing = appInstances.filter((inst) => !placed.has(inst.callId));
 			return { perItem, trailing };
 		},
+	);
+
+	// Every panel anchored to one display item, in the item's tool_use order
+	// (not grouped by kind), so each renders at the call that spawned it.
+	type AnchoredPanel =
+		| { kind: "aux"; key: string; ref: AuxInvokeRef }
+		| { kind: "yard"; key: string; tree: YardTreeSnapshot }
+		| { kind: "app"; key: string; instance: McpAppInstance };
+
+	function itemToolUses(item: DisplayItem): Array<{ id: string; name: string; input: unknown }> {
+		const msgs = item.kind === "toolGroup" ? item.messages : [item.msg];
+		const out: Array<{ id: string; name: string; input: unknown }> = [];
+		for (const m of msgs) {
+			if (!m.content.includes('"tool_use"')) continue;
+			for (const block of parseContentBlocks(m.content)) {
+				if (block.type !== "tool_use" || typeof block.id !== "string") continue;
+				out.push({
+					id: block.id,
+					name: typeof block.name === "string" ? block.name : "",
+					input: block.input,
+				});
+			}
+		}
+		return out;
+	}
+
+	const anchoredPanels = $derived.by((): Map<string, AnchoredPanel[]> => {
+		const out = new Map<string, AnchoredPanel[]>();
+		for (const item of displayItems) {
+			const uses = itemToolUses(item);
+			const auxByCall = new Map(
+				extractAuxInvokeRefs(uses, resultsByToolUseId).map((r) => [r.toolUseId, r]),
+			);
+			const trees = anchoredYardTrees.perItem.get(item.key) ?? [];
+			const apps = anchoredInstances.perItem.get(item.key) ?? [];
+			const panels: AnchoredPanel[] = [];
+			for (const tu of uses) {
+				const ref = auxByCall.get(tu.id);
+				if (ref) panels.push({ kind: "aux", key: `aux:${tu.id}`, ref });
+				for (const tree of trees) {
+					if (tree.toolCallId === tu.id) {
+						panels.push({ kind: "yard", key: `yard:${tree.traceId}`, tree });
+					}
+				}
+				const app = apps.find((inst) => inst.callId === tu.id);
+				if (app) panels.push({ kind: "app", key: `app:${app.callId}`, instance: app });
+			}
+			if (panels.length) out.set(item.key, panels);
+		}
+		return out;
+	});
+
+	// A persisted tool_use wins over its live `aux:started` entry, so the same
+	// call never renders twice; unmatched pending invokes trail the stream.
+	const trailingAuxInvokes = $derived.by((): PendingAuxInvoke[] =>
+		prunePersistedAuxInvokes(
+			pendingAuxInvokes,
+			new Set(displayItems.flatMap((item) => toolUseIdsInItem(item))),
+		),
 	);
 
 	// Match each assistant message to the turn that answered it (§9.1). A turn's
@@ -403,6 +479,26 @@
 <div class="board">
 	<div class="messages" bind:this={scrollContainer} onscroll={handleScroll}>
 		<McpChallengeCard />
+		{#snippet auxRow(
+			callId: string,
+			agentName: string,
+			auxThreadId: string | null,
+			status: AuxInvokeRef["status"],
+		)}
+			<div class="turn-row" data-message-role="tool_call" data-aux-call-id={callId}>
+				<div class="time-gutter mono"></div>
+				<div class="rail">
+					<div class="rail-line" style="background: {lineColor}"></div>
+					<div
+						class="rail-dot rail-dot-assistant"
+						style="background: {lineColor}; border-color: {lineColor}"
+					></div>
+				</div>
+				<div class="row-content">
+					<AuxInvokeCard {agentName} threadId={auxThreadId} {status} {lineColor} />
+				</div>
+			</div>
+		{/snippet}
 		{#snippet yardPanelRow(tree: YardTreeSnapshot)}
 			<div class="turn-row" data-message-role="tool_call">
 				<div class="time-gutter mono"></div>
@@ -492,11 +588,19 @@
 						{/if}
 					</div>
 				</div>
-				{#each anchoredYardTrees.perItem.get(item.key) ?? [] as tree (tree.traceId)}
-					{@render yardPanelRow(tree)}
-				{/each}
-				{#each anchoredInstances.perItem.get(item.key) ?? [] as instance (instance.callId)}
-					{@render panelRow(instance)}
+				{#each anchoredPanels.get(item.key) ?? [] as panel (panel.key)}
+					{#if panel.kind === "aux"}
+						{@render auxRow(
+							panel.ref.toolUseId,
+							panel.ref.agentName,
+							panel.ref.threadId,
+							panel.ref.status,
+						)}
+					{:else if panel.kind === "yard"}
+						{@render yardPanelRow(panel.tree)}
+					{:else}
+						{@render panelRow(panel.instance)}
+					{/if}
 				{/each}
 			{/each}
 		{/if}
@@ -527,6 +631,9 @@
 				</div>
 			</div>
 		{/if}
+		{#each trailingAuxInvokes as pending (pending.callId)}
+			{@render auxRow(pending.callId, pending.agentName, pending.threadId, "running")}
+		{/each}
 		{#each anchoredYardTrees.trailing as tree (tree.traceId)}
 			{@render yardPanelRow(tree)}
 		{/each}

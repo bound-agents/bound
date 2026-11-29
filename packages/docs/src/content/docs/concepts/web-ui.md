@@ -33,13 +33,19 @@ notifications under a `◆ notification` or `◆ introspect` header. Other injec
 notes render as muted system rows.
 
 The composer stages multiple attachments, including images pasted from the clipboard, then
-sends them together. Press Escape with an empty input to clear staged attachments. Auxiliary
-invocations show a live running card while the web UI is connected. That card is transient:
-a client connecting after an invocation begins sees the completed result once it lands.
+sends them together. Press Escape with an empty input to clear staged attachments. An auxiliary
+invocation shows its card, with a working **Open line** link to the aux thread, as soon as
+the invocation starts. While the run is in flight the card sits at the end of the
+conversation; once the invoking tool call is saved, the card moves to that call's position.
+A client that connects while a foreground invocation is already running sees the card once
+the result lands.
 
 ### Yard execution graphs
 
-Yard runs render as interactive inline execution trees that can be panned and zoomed. Active
+Yard runs render as interactive inline execution trees that can be panned and zoomed. Aux
+invocation cards, Yard execution graphs, and inline MCP App panels split the tool-call group
+at the call that spawned them, so each one renders where its call happened instead of below
+the whole group. Active
 trees update live while a run is in flight; completed trees rebuild on reload, while older
 results keep a compact final card.
 

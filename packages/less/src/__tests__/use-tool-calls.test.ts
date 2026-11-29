@@ -244,6 +244,8 @@ describe("useToolCalls", () => {
 			thread_id: "aux1",
 			parent_thread_id: "parent",
 			agent_name: "implementer",
+			// #324: additive payload field; the TUI ignores it.
+			call_id: "call-1",
 		});
 		await tick();
 		const card = h.result().inFlightTools.get("aux:aux1");
@@ -251,7 +253,7 @@ describe("useToolCalls", () => {
 		expect(card?.threadId).toBe("parent");
 		expect(card?.args).toMatchObject({ action: "invoke", name: "implementer", thread_id: "aux1" });
 
-		client.emit("aux:completed", { thread_id: "aux1" });
+		client.emit("aux:completed", { thread_id: "aux1", call_id: "call-1" });
 		await tick();
 		expect(h.result().inFlightTools.get("aux:aux1")).toBeUndefined();
 	});
