@@ -229,3 +229,20 @@ Bun attributes a compiled component's coverage to its `.svelte` path without app
 just-bash 2.14.4 normalizes every script by `trimStart()`-ing each non-heredoc line, without tracking quotes, unless `ExecOptions.rawScript` is `true`. A quoted multiline argument loses its indentation: `python3 -c` bodies fail with `IndentationError`, and whitespace-sensitive literals are rewritten while the command exits 0 (#308).
 
 `createSandbox` in `packages/sandbox/src/sandbox-factory.ts` is the exec seam: it returns a `Bash` subclass that forces `rawScript: true` on every `exec`, including nested `bash -c` and `source`. Get the shell from `createSandbox`, pass options straight through, and never write `new Bash(` or `rawScript` in `packages/*/src`. `scripts/validate-sandbox-exec-seam.ts` fails `bun check` on either. Tests may build a raw `Bash` to probe just-bash itself, but a test that stands in for the production sandbox should build it with `createSandbox`.
+
+### `.rejects.toThrow` on a timer-settled promise can pin `bun test` on Windows
+
+On Windows (Bun 1.4.5, verified on MSI; also seen on 1.4.0), `await expect(p).rejects.toThrow(...)` pins `bun test` at 100% CPU when a timer or microtask yield sits between creating `p` and calling the matcher, and `p` rejects later from a timer: timers stop firing, `--timeout` never trips, and the run has to be killed (#267). This five-line test reproduces it standalone:
+
+```ts
+import { expect, it } from "bun:test";
+it("pins bun test on Windows", async () => {
+	const p = (async () => { await new Promise((r) => setTimeout(r, 200)); throw new Error("boom"); })();
+	await new Promise((r) => setTimeout(r, 20));
+	await expect(p).rejects.toThrow("boom");
+});
+```
+
+Delete the `await new Promise((r) => setTimeout(r, 20))` line and the test passes: `expect(p).rejects` then attaches its handler in the same synchronous step that created `p`, before the event loop turns once. With the yield in between, `p` sits pending with no handler while the loop runs a timer, and the matcher attaches to it afterward; on Windows that late attach is the path that wedges the loop. Tests that start a request, yield so the system under test can act (insert a row, fire an event), and then assert the rejection hit exactly this shape — `remotePlatformRequest` test (b) in `packages/cli/src/__tests__/remote-platform-durable-response.test.ts` did.
+
+Await the promise yourself and assert on the caught error: `try { await p } catch (err) { caught = err }` passes in about 0.2s on the same host.
