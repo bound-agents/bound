@@ -46,7 +46,7 @@ The bound CLI config dir defaults to `./config` (relative to cwd) and data to `.
 
 ### Stale binaries
 
-`just install` (build + atomic swap into `~/.local/bin/`) is the install step — see the `install` recipe in the repo's `justfile` for why it's not a plain `cp dist/bound* ~/.local/bin/` (macOS 26+ AMFI SIGKILL race on stale cached pages at the same inode). Running a stale compiled binary in one shell while iterating on source in another has burned us repeatedly. Check `bound --version` if behavior doesn't match source.
+`just install` (build + atomic swap into `~/.local/bin/`) is the install step — see the `install` recipe in the repo's `justfile` for why it's not a plain `cp dist/bound* ~/.local/bin/` (macOS 26+ AMFI SIGKILL race on stale cached pages at the same inode). Running a stale compiled binary in one shell while iterating on source in another has burned us repeatedly. Check `bound --version` (also `boundctl --version` and `boundless --version`) if behavior doesn't match source: it prints the version, commit hash, and build time. Release binaries carry the release version, stamped from `BOUND_RELEASE_VERSION` by `.github/workflows/release.yml`; a local `bun run build` without that variable reports `dev`, so compare the commit hash instead.
 
 ### Universal 256 KiB tool-result cap
 

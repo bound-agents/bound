@@ -47,7 +47,7 @@ describe("release Docker native ABI contract", () => {
 		expect(releaseWorkflow).toContain("- name: Smoke-test native ABI in runtime image");
 		expect(releaseWorkflow).toContain("bash scripts/docker-native-abi-smoke.sh");
 		expect(releaseWorkflow).toContain(
-			"IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}",
+			"IMAGE: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}",
 		);
 		expect(smokeScript).toContain(
 			'{"default_web_user":"smoke","users":{"smoke":{"display_name":"Smoke"}}}',

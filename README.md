@@ -17,12 +17,17 @@ Bound is a personal agent that maintains state across multiple hosts. Messages, 
 
 ## Quick start
 
-Download the latest `bound` binary from the [releases page](https://github.com/bound-agents/bound/releases) for your platform (macOS, Linux, Windows). Make it executable and put it on your `PATH`:
+Download the latest binaries from the [releases page](https://github.com/bound-agents/bound/releases). Each release carries `bound`, `boundctl` and `boundless` for four targets: `linux-amd64`, `linux-arm64`, `darwin-arm64` (Apple Silicon only) and `windows-x64` (`.exe`), named `<binary>-<target>`, for example `bound-linux-amd64` or `bound-windows-x64.exe`. Verify the downloads against the release's `SHA256SUMS`, then make the binary executable and put it on your `PATH`:
 
 ```bash
+sha256sum -c SHA256SUMS --ignore-missing      # macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
+mv bound-linux-amd64 bound
 chmod +x bound
 sudo mv bound /usr/local/bin/
+bound --version
 ```
+
+The macOS binaries are ad-hoc signed, not notarized; clear the download quarantine with `xattr -d com.apple.quarantine bound` before the first run. See [Release artifacts](https://bound-agents.github.io/bound/guides/cli-operations/#release-artifacts) for the full asset list.
 
 ```bash
 # Pick a backend

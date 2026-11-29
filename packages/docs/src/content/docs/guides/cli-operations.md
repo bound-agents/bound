@@ -38,6 +38,41 @@ For where these processes and their state run, see
 [System model](/bound/concepts/system-model/). For task and agent-turn semantics, see
 [Work lifecycle](/bound/concepts/work-lifecycle/).
 
+## Release artifacts
+
+Each [GitHub release](https://github.com/bound-agents/bound/releases) attaches 13 binaries
+and one `SHA256SUMS` file. Binaries are named `<binary>-<target>`:
+
+| Target | Runner | Files |
+| --- | --- | --- |
+| `linux-amd64` | Ubuntu 24.04 x64 | `bound-linux-amd64`, `boundctl-linux-amd64`, `boundless-linux-amd64` |
+| `linux-arm64` | Ubuntu 24.04 arm64 | `bound-linux-arm64`, `boundctl-linux-arm64`, `boundless-linux-arm64` |
+| `darwin-arm64` | macOS on Apple Silicon | `bound-darwin-arm64`, `boundctl-darwin-arm64`, `boundless-darwin-arm64` |
+| `windows-x64` | Windows Server 2022 x64 | `bound-windows-x64.exe`, `boundctl-windows-x64.exe`, `boundless-windows-x64.exe`, `bound-lowbox-windows-x64.exe` |
+
+There is no Intel macOS or Windows arm64 build. Before publishing, every target runs its
+compiled native-addon probes from an empty directory with a bare environment, and checks
+that each binary's `--version` line names the release version.
+
+Verify downloads against `SHA256SUMS` from the directory that holds them;
+`--ignore-missing` skips the assets you did not download:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing         # Linux
+shasum -a 256 -c SHA256SUMS --ignore-missing     # macOS
+```
+
+The macOS binaries are ad-hoc signed but not notarized. Remove the download quarantine
+attribute before the first run, for example `xattr -d com.apple.quarantine bound-darwin-arm64`.
+
+`boundless-windows-x64.exe` embeds the AppContainer lowbox helper, so
+`bound-lowbox-windows-x64.exe` is optional. Download it only to point `BOUND_LOWBOX_HELPER`
+at a specific helper, or to place it beside `boundless.exe` as `bound-lowbox.exe`.
+
+A maintainer cuts a release by pushing a `vX.Y.Z` tag or by running the Release workflow
+manually with a `version` input. The manual run refuses a version whose tag already exists,
+and creates the tag on the dispatched commit only after every target builds.
+
 ## `bound`
 
 ### `bound init`
