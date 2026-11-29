@@ -143,6 +143,7 @@ Accumulated the hard way — check here before writing a bug report. The list be
 - [Mixed positional + flag arg parsing in MCP bridge commands](docs/gotchas.md#mixed-positional-and-flag-arg-parsing)
 - [`loopContextStorage` (AsyncLocalStorage) scope](docs/gotchas.md#loopcontextstorage-scope-asynclocalstorage)
 - [bound CLI config and data dirs](docs/gotchas.md#bound-cli-config-and-data-dirs)
+- [Service daemons don't see your shell environment](docs/gotchas.md#service-daemons-dont-see-your-shell-environment)
 - [Stale binaries](docs/gotchas.md#stale-binaries)
 - [Universal 256 KiB tool-result cap](docs/gotchas.md#universal-256-kib-tool-result-cap)
 - [Oversized bash output offloads to a file](docs/gotchas.md#oversized-bash-output-offloads-to-a-file)

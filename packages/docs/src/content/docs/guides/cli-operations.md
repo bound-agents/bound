@@ -124,7 +124,82 @@ bound start [--config-dir DIR] [--reseed]
 `--reseed` removes the local replica, requests a full snapshot from the hub, and catches up
 through the change log. Use it to repair a spoke whose replica should be replaced.
 
-The process handles `SIGINT` and `SIGTERM` with graceful shutdown.
+The process handles `SIGINT` and `SIGTERM` with graceful shutdown. To keep it running across
+reboots, install it as a service with [`bound service install`](#bound-service).
+
+### `bound supervise`
+
+Run `bound start` as a child process and respawn it when it asks to restart:
+
+```text
+bound supervise [--config-dir DIR]
+```
+
+Service units run this command; you rarely run it by hand. The supervisor starts
+`<binary> start --config-dir DIR` with the directory above `DIR` as its working directory, and
+layers `<data_dir>/service.env` over its own environment. `<data_dir>` is the `data/` directory
+beside `DIR`.
+
+| Child exit | Supervisor action |
+| --- | --- |
+| `75` (restart requested) | Starts a new daemon. More than 5 restarts within 60 seconds exits `1`. |
+| `0` | Exits `0`. |
+| Other code, or a signal | Exits with that code (`128 + signal number` for a signal). |
+
+`SIGTERM` and `SIGINT` forward `SIGTERM` to the daemon, wait up to 30 seconds, then send
+`SIGKILL`, and exit `0`. `SIGHUP` is forwarded so the daemon reloads its configuration. The
+supervisor records its state in `<data_dir>/supervisor.json`.
+
+`service.env` holds one `KEY=VALUE` per line. Blank lines and lines starting with `#` are
+skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`, and a line with leading whitespace fails
+validation. The value is everything after the first `=`, taken literally: quotes, `$`, and an
+`export` prefix are not processed. On macOS and Linux, the supervisor refuses a `service.env`
+that any other user can read; run `chmod 600` on it.
+
+### `bound service`
+
+Manage Bound as a per-user service: a launchd LaunchAgent on macOS, a `systemd --user` unit on
+Linux. Windows is not supported yet. For the full procedure, see
+[Run Bound as a service](/bound/guides/run-as-service/).
+
+```text
+bound service install [--config-dir DIR] [--env KEY[=VALUE]]... [--env-file FILE] [--no-linger] [--force]
+bound service uninstall [--config-dir DIR] [--purge-env]
+bound service status [--config-dir DIR]
+bound service stop
+bound service restart [--config-dir DIR] [--no-wait]
+```
+
+| Command | Effect |
+| --- | --- |
+| `install` | Merges `--env-file`, then each `--env`, over the existing `service.env` and writes it at mode `0600`. Writes the unit, which runs `bound supervise` with only `HOME` and `PATH` set, and starts it. |
+| `uninstall` | Stops and removes the unit. Keeps `service.env` unless `--purge-env` is set. |
+| `status` | Prints the manager state, `supervisor.json`, and whether the PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
+| `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux). |
+| `restart` | Sends `SIGUSR2` to a supervised daemon, which stops gracefully and exits `75` for the supervisor to respawn. Waits for the respawn unless `--no-wait` is set. |
+
+Notes on `install`:
+
+- It requires the compiled `bound` binary, because the unit records the binary's path.
+- It checks that `DIR` holds `allowlist` and `model_backends` without loading them.
+- A bare `--env KEY` copies the value from the current environment.
+- Values from `service.env` never appear in the unit file.
+- It refuses to replace a unit that runs a different binary or config directory unless `--force`
+  is set.
+
+Unit locations:
+
+| Platform | Unit | Commands used |
+| --- | --- | --- |
+| macOS | `~/Library/LaunchAgents/dev.bound.agent.plist` | `launchctl bootstrap`, `bootout`, `kill`, `print` |
+| Linux | `~/.config/systemd/user/bound.service` | `systemctl --user`, `loginctl enable-linger` |
+
+On Linux, `install` runs `loginctl enable-linger` so the service runs without a login session;
+a refusal prints a warning and the install still succeeds. `--no-linger` skips it, and
+`uninstall` never disables linger.
+
+Supervisor and manager output goes to `<data_dir>/service.log`. The daemon's own log stays at
+`logs/bound.log` under the supervisor's working directory, the directory above `DIR`.
 
 ### `bound login`
 

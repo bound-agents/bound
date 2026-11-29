@@ -1,0 +1,331 @@
+// `bound service install|uninstall|status|stop`: the per-user service around
+// `bound supervise`. The unit carries only HOME and PATH; everything else the
+// daemon needs (API keys, tokens) goes to `<data_dir>/service.env` at 0600.
+
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
+import {
+	type ServiceEnv,
+	parseEnvAssignment,
+	parseServiceEnv,
+	readServiceEnvFile,
+	writeServiceEnvFile,
+} from "./env-file.js";
+import {
+	type CommandRunner,
+	type ServiceManager,
+	bunCommandRunner,
+	selectServiceManager,
+} from "./manager.js";
+import { isCompiledBinary, resolveServicePaths } from "./paths.js";
+import { readSupervisorState } from "./supervisor-state.js";
+
+/** Config files `bound start` refuses to run without. */
+const REQUIRED_CONFIGS = ["allowlist", "model_backends"] as const;
+
+const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
+
+export interface ServiceCommandDeps {
+	platform: NodeJS.Platform;
+	runner: CommandRunner;
+	uid: number;
+	/** Defaults to os.homedir() / os.userInfo() inside selectServiceManager. */
+	home: string | undefined;
+	user: string | undefined;
+	io: CliIO;
+	/** Entry module, for the compiled-binary check. */
+	main: string;
+	execPath: string;
+	processEnv: NodeJS.ProcessEnv;
+	kill: (pid: number, signal: 0) => void;
+}
+
+function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
+	return {
+		platform: process.platform,
+		runner: bunCommandRunner,
+		uid: process.getuid?.() ?? 0,
+		home: undefined,
+		user: undefined,
+		io: defaultCliIO(),
+		main: Bun.main,
+		execPath: process.execPath,
+		processEnv: process.env,
+		kill: process.kill.bind(process),
+		...overrides,
+	};
+}
+
+function manager(deps: ServiceCommandDeps): ServiceManager | null {
+	const selected = selectServiceManager(deps.platform, deps.runner, deps.uid, {
+		home: deps.home,
+		user: deps.user,
+	});
+	if (!selected.ok) {
+		deps.io.error(selected.error);
+		return null;
+	}
+	return selected.value;
+}
+
+function homeOf(deps: ServiceCommandDeps): string {
+	return deps.home ?? deps.processEnv.HOME ?? "";
+}
+
+/** Required config basenames with neither a `.js` nor a `.json` file. Never loads them. */
+function missingConfigs(configDir: string): string[] {
+	return REQUIRED_CONFIGS.filter(
+		(name) =>
+			!existsSync(join(configDir, `${name}.js`)) && !existsSync(join(configDir, `${name}.json`)),
+	);
+}
+
+export interface ServiceInstallArgs {
+	readonly configDir: string;
+	/** `KEY=VALUE`, or a bare `KEY` copied from the current environment. */
+	readonly env: readonly string[];
+	readonly envFile?: string;
+	/** systemd: run `loginctl enable-linger` (default true; `--no-linger` skips it). */
+	readonly linger: boolean;
+	/** Replace a unit that points at another binary or config dir. */
+	readonly force: boolean;
+}
+
+/** service.env after layering `--env-file`, then each `--env`, over the existing file. */
+function mergeEnv(
+	existing: ServiceEnv,
+	args: ServiceInstallArgs,
+	processEnv: NodeJS.ProcessEnv,
+): { ok: true; env: Map<string, string> } | { ok: false; error: string } {
+	const env = new Map(existing);
+	if (args.envFile !== undefined) {
+		if (!existsSync(args.envFile))
+			return { ok: false, error: `--env-file ${args.envFile} not found` };
+		const parsed = parseServiceEnv(readFileSync(args.envFile, "utf-8"));
+		if (!parsed.ok) return { ok: false, error: `--env-file ${args.envFile}: ${parsed.error}` };
+		for (const [key, value] of parsed.value) env.set(key, value);
+	}
+	for (const arg of args.env) {
+		const parsed = parseEnvAssignment(arg, processEnv);
+		if (!parsed.ok) return { ok: false, error: parsed.error };
+		env.set(parsed.value[0], parsed.value[1]);
+	}
+	return { ok: true, env };
+}
+
+export async function runServiceInstall(
+	args: ServiceInstallArgs,
+	overrides: Partial<ServiceCommandDeps> = {},
+): Promise<number> {
+	const deps = resolveDeps(overrides);
+	const mgr = manager(deps);
+	if (!mgr) return 1;
+	if (!isCompiledBinary(deps.main)) {
+		deps.io.error(
+			"bound service install needs the compiled `bound` binary (a release download or `just install`); a unit pointing at a source checkout breaks when the checkout moves",
+		);
+		return 1;
+	}
+
+	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main);
+	if (!existsSync(paths.configDir)) {
+		deps.io.error(`config directory ${paths.configDir} does not exist; run \`bound init\` first`);
+		return 1;
+	}
+	const missing = missingConfigs(paths.configDir);
+	if (missing.length > 0) {
+		deps.io.error(
+			`${paths.configDir} is missing ${missing.map((m) => `${m}.js/.json`).join(", ")}; run \`bound init\` first`,
+		);
+		return 1;
+	}
+
+	const replace = existsSync(mgr.unitPath);
+	if (replace && !args.force) {
+		const installed = mgr.parseInstalled(readFileSync(mgr.unitPath, "utf-8"));
+		if (!installed) {
+			deps.io.error(
+				`${mgr.unitPath} exists but was not written by bound; pass --force to replace it`,
+			);
+			return 1;
+		}
+		if (installed.execPath !== paths.execPath || installed.configDir !== paths.configDir) {
+			deps.io.error(
+				`${mgr.unitPath} already runs ${installed.execPath} with --config-dir ${installed.configDir}; pass --force to replace it`,
+			);
+			return 1;
+		}
+	}
+
+	const existing = readServiceEnvFile(paths.envFile, deps.platform);
+	if (!existing.ok) {
+		deps.io.error(existing.error);
+		return 1;
+	}
+	const merged = mergeEnv(existing.value, args, deps.processEnv);
+	if (!merged.ok) {
+		deps.io.error(merged.error);
+		return 1;
+	}
+	try {
+		writeServiceEnvFile(paths.envFile, merged.env);
+	} catch (error) {
+		deps.io.error(
+			`failed to write ${paths.envFile}: ${error instanceof Error ? error.message : error}`,
+		);
+		return 1;
+	}
+
+	const unit = mgr.render(paths, {
+		home: homeOf(deps),
+		path: deps.processEnv.PATH ?? DEFAULT_PATH,
+	});
+	const installed = await mgr.install(unit, { linger: args.linger, replace });
+	if (!installed.ok) {
+		deps.io.error(`${mgr.kind} install failed: ${installed.error}`);
+		return 1;
+	}
+	for (const warning of installed.value) deps.io.error(`warning: ${warning}`);
+
+	deps.io.log(`Installed ${mgr.kind} service: ${mgr.unitPath}`);
+	deps.io.log(`Environment file (0600, ${merged.env.size} variables): ${paths.envFile}`);
+	deps.io.log(`Supervisor log: ${paths.serviceLog}`);
+	deps.io.log(`Daemon log: ${join(paths.workDir, "logs", "bound.log")}`);
+	return 0;
+}
+
+export interface ServiceUninstallArgs {
+	readonly configDir: string;
+	/** Also delete `<data_dir>/service.env`. */
+	readonly purgeEnv: boolean;
+}
+
+export async function runServiceUninstall(
+	args: ServiceUninstallArgs,
+	overrides: Partial<ServiceCommandDeps> = {},
+): Promise<number> {
+	const deps = resolveDeps(overrides);
+	const mgr = manager(deps);
+	if (!mgr) return 1;
+	const envFile = resolveServicePaths(args.configDir, deps.execPath, deps.main).envFile;
+
+	if (existsSync(mgr.unitPath)) {
+		const removed = await mgr.uninstall();
+		if (!removed.ok) {
+			deps.io.error(`${mgr.kind} uninstall failed: ${removed.error}`);
+			return 1;
+		}
+		deps.io.log(`Removed ${mgr.kind} service: ${mgr.unitPath}`);
+	} else {
+		deps.io.log(`No ${mgr.kind} service installed at ${mgr.unitPath}.`);
+	}
+
+	if (args.purgeEnv && existsSync(envFile)) {
+		unlinkSync(envFile);
+		deps.io.log(`Deleted ${envFile}.`);
+	} else if (existsSync(envFile)) {
+		deps.io.log(`Kept ${envFile} (pass --purge-env to delete it).`);
+	}
+	return 0;
+}
+
+function readPid(pidFile: string): number | null {
+	if (!existsSync(pidFile)) return null;
+	const pid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+	return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/** LSB `status` exit codes: running, installed but not running, not installed. */
+export const STATUS_ACTIVE = 0;
+export const STATUS_INACTIVE = 3;
+export const STATUS_NOT_INSTALLED = 1;
+
+export async function runServiceStatus(
+	args: { readonly configDir: string },
+	overrides: Partial<ServiceCommandDeps> = {},
+): Promise<number> {
+	const deps = resolveDeps(overrides);
+	const mgr = manager(deps);
+	if (!mgr) return 1;
+	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main);
+	const status = await mgr.status();
+	const io = deps.io;
+
+	io.log(`Manager:    ${status.manager}`);
+	io.log(`Unit:       ${mgr.unitPath}${status.installed ? "" : " (not installed)"}`);
+	io.log(`State:      ${status.active ? "active" : "inactive"} — ${status.detail}`);
+	if (status.pid !== null) io.log(`Supervisor: pid ${status.pid}`);
+
+	const state = readSupervisorState(paths.stateFile);
+	if (state) {
+		const event = state.lastEvent;
+		const exit = event.signal ?? (event.exitCode === null ? "" : `exit ${event.exitCode}`);
+		io.log(`Binary:     ${state.binary} (commit ${state.commit})`);
+		io.log(`Restarts:   ${state.restartCount} since ${state.startedAt}`);
+		io.log(`Last event: ${event.kind} at ${event.at}${exit ? ` (${exit})` : ""}`);
+	} else {
+		io.log(`Supervisor state: none at ${paths.stateFile}`);
+	}
+
+	const pid = readPid(paths.pidFile);
+	if (pid === null) {
+		io.log(`Daemon:     no PID in ${paths.pidFile}`);
+	} else {
+		let alive = true;
+		try {
+			deps.kill(pid, 0);
+		} catch {
+			alive = false;
+		}
+		io.log(`Daemon:     pid ${pid} (${alive ? "alive" : "not running; stale PID file"})`);
+	}
+
+	if (!status.installed) return STATUS_NOT_INSTALLED;
+	return status.active ? STATUS_ACTIVE : STATUS_INACTIVE;
+}
+
+export async function runServiceStop(overrides: Partial<ServiceCommandDeps> = {}): Promise<number> {
+	const deps = resolveDeps(overrides);
+	const mgr = manager(deps);
+	if (!mgr) return 1;
+	if (!existsSync(mgr.unitPath)) {
+		deps.io.error(`no ${mgr.kind} service installed at ${mgr.unitPath}`);
+		return 1;
+	}
+	const stopped = await mgr.stop();
+	if (!stopped.ok) {
+		deps.io.error(`${mgr.kind} stop failed: ${stopped.error}`);
+		return 1;
+	}
+	deps.io.log(
+		mgr.kind === "launchd"
+			? "Stopped. launchd starts it again at the next login; `bound service uninstall` removes it."
+			: "Stopped. `systemctl --user start bound.service` or the next boot starts it again.",
+	);
+	return 0;
+}
+
+/** One parsed `bound service install|uninstall|status|stop` (restart has its own module). */
+export type ServiceCommandArgs =
+	| { readonly command: "install"; readonly args: ServiceInstallArgs }
+	| { readonly command: "uninstall"; readonly args: ServiceUninstallArgs }
+	| { readonly command: "status"; readonly args: { readonly configDir: string } }
+	| { readonly command: "stop"; readonly args: Record<string, never> };
+
+/** Runs one parsed service command. */
+export function runServiceCommand(
+	parsed: ServiceCommandArgs,
+	overrides: Partial<ServiceCommandDeps> = {},
+): Promise<number> {
+	switch (parsed.command) {
+		case "install":
+			return runServiceInstall(parsed.args, overrides);
+		case "uninstall":
+			return runServiceUninstall(parsed.args, overrides);
+		case "status":
+			return runServiceStatus(parsed.args, overrides);
+		case "stop":
+			return runServiceStop(overrides);
+	}
+}

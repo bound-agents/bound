@@ -1,0 +1,446 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import type { CliIO } from "../../../lib/cli-app";
+import {
+	STATUS_ACTIVE,
+	STATUS_INACTIVE,
+	STATUS_NOT_INSTALLED,
+	type ServiceCommandDeps,
+	type ServiceInstallArgs,
+	runServiceCommand,
+	runServiceInstall,
+	runServiceStatus,
+	runServiceStop,
+	runServiceUninstall,
+} from "../commands";
+import { readServiceEnvFile, writeServiceEnvFile } from "../env-file";
+import { writeSupervisorState } from "../supervisor-state";
+import { mockRunner } from "./mock-runner";
+
+const COMPILED = "/$bunfs/root/bound";
+const EXEC = "/usr/local/bin/bound";
+const POSIX = process.platform !== "win32";
+
+let root: string;
+let home: string;
+let configDir: string;
+let dataDir: string;
+let logs: string[];
+let errors: string[];
+let io: CliIO;
+
+beforeEach(() => {
+	root = mkdtempSync(join(tmpdir(), "bound-service-cmd-"));
+	home = join(root, "home");
+	configDir = join(root, "bound", "config");
+	dataDir = join(root, "bound", "data");
+	mkdirSync(home, { recursive: true });
+	mkdirSync(configDir, { recursive: true });
+	writeFileSync(join(configDir, "allowlist.json"), "{}");
+	writeFileSync(join(configDir, "model_backends.js"), "export default {}");
+	logs = [];
+	errors = [];
+	io = { log: (m) => logs.push(m), error: (m) => errors.push(m) };
+});
+afterEach(() => cleanupTmpDirSync(root));
+
+function deps(
+	platform: NodeJS.Platform,
+	runner = mockRunner(),
+	overrides: Partial<ServiceCommandDeps> = {},
+): Partial<ServiceCommandDeps> {
+	return {
+		platform,
+		runner,
+		uid: 501,
+		home,
+		user: "kara",
+		io,
+		main: COMPILED,
+		execPath: EXEC,
+		processEnv: { HOME: home, PATH: "/usr/bin:/bin", SECRET_TOKEN: "s3cr3t-from-shell" },
+		kill: () => {},
+		...overrides,
+	};
+}
+
+function installArgs(overrides: Partial<ServiceInstallArgs> = {}): ServiceInstallArgs {
+	return { configDir, env: [], linger: true, force: false, ...overrides };
+}
+
+const plistPath = () => join(home, "Library", "LaunchAgents", "dev.bound.agent.plist");
+const unitPath = () => join(home, ".config", "systemd", "user", "bound.service");
+
+describe("runServiceInstall", () => {
+	it("writes service.env at 0600, renders the plist, and bootstraps it", async () => {
+		const runner = mockRunner();
+		const code = await runServiceInstall(
+			installArgs({ env: ["API_KEY=abc", "SECRET_TOKEN"] }),
+			deps("darwin", runner),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		const envFile = join(dataDir, "service.env");
+		expect(readFileSync(envFile, "utf-8")).toBe("API_KEY=abc\nSECRET_TOKEN=s3cr3t-from-shell\n");
+		if (POSIX) expect(statSync(envFile).mode & 0o777).toBe(0o600);
+		const plist = readFileSync(plistPath(), "utf-8");
+		expect(plist).toContain(`<string>${EXEC}</string>`);
+		expect(plist).toContain(`<string>${configDir}</string>`);
+		expect(runner.calls.at(-1)).toEqual(["launchctl", "bootstrap", "gui/501", plistPath()]);
+		expect(logs.join("\n")).toContain(plistPath());
+		expect(logs.join("\n")).toContain("2 variables");
+		expect(logs.join("\n")).toContain(join(dataDir, "service.log"));
+	});
+
+	it("never leaks service.env values into the rendered unit", async () => {
+		const secrets = ["sk-live-AAAA1111", "ghp_BBBB2222", "s3cr3t-from-shell", "file-secret-CCCC"];
+		mkdirSync(dataDir, { recursive: true });
+		writeServiceEnvFile(join(dataDir, "service.env"), new Map([["OLD", secrets[0] as string]]));
+		const envFile = join(root, "extra.env");
+		writeFileSync(envFile, `FROM_FILE=${secrets[3]}\n`);
+		for (const platform of ["darwin", "linux"] as const) {
+			const code = await runServiceInstall(
+				installArgs({ env: [`GH=${secrets[1]}`, "SECRET_TOKEN"], envFile, force: true }),
+				deps(platform),
+			);
+			expect(code).toBe(0);
+			const unit = readFileSync(platform === "darwin" ? plistPath() : unitPath(), "utf-8");
+			for (const secret of secrets) expect(unit).not.toContain(secret);
+		}
+		const env = readServiceEnvFile(join(dataDir, "service.env"));
+		expect(env.ok && Object.fromEntries(env.value)).toEqual({
+			OLD: secrets[0],
+			FROM_FILE: secrets[3],
+			GH: secrets[1],
+			SECRET_TOKEN: secrets[2],
+		});
+	});
+
+	it("layers --env over --env-file over the existing service.env", async () => {
+		mkdirSync(dataDir, { recursive: true });
+		writeServiceEnvFile(
+			join(dataDir, "service.env"),
+			new Map([
+				["A", "old"],
+				["B", "old"],
+				["C", "old"],
+			]),
+		);
+		const envFile = join(root, "extra.env");
+		writeFileSync(envFile, "# comment\nB=file\nC=file\n");
+		expect(await runServiceInstall(installArgs({ env: ["C=flag"], envFile }), deps("linux"))).toBe(
+			0,
+		);
+		expect(readFileSync(join(dataDir, "service.env"), "utf-8")).toBe("A=old\nB=file\nC=flag\n");
+	});
+
+	it("installs systemd with linger by default and forwards --no-linger", async () => {
+		const runner = mockRunner();
+		expect(await runServiceInstall(installArgs(), deps("linux", runner))).toBe(0);
+		expect(runner.calls.map((c) => c.join(" "))).toEqual([
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now bound.service",
+			"loginctl enable-linger kara",
+		]);
+		const unit = readFileSync(unitPath(), "utf-8");
+		expect(unit).toContain(`Environment=HOME=${home}`);
+		expect(unit).toContain("Environment=PATH=/usr/bin:/bin");
+
+		const again = mockRunner();
+		expect(await runServiceInstall(installArgs({ linger: false }), deps("linux", again))).toBe(0);
+		expect(again.calls.map((c) => c.join(" "))).toEqual([
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now bound.service",
+			"systemctl --user restart bound.service",
+		]);
+	});
+
+	it("prints a linger failure as a warning and still succeeds", async () => {
+		const runner = mockRunner({ "loginctl enable-linger": { code: 1, stderr: "Access denied" } });
+		expect(await runServiceInstall(installArgs(), deps("linux", runner))).toBe(0);
+		expect(errors.join("\n")).toContain("warning:");
+		expect(errors.join("\n")).toContain("Access denied");
+	});
+
+	it("falls back to a default PATH when the shell has none", async () => {
+		const code = await runServiceInstall(
+			installArgs(),
+			deps("linux", mockRunner(), { processEnv: { HOME: home } }),
+		);
+		expect(code).toBe(0);
+		expect(readFileSync(unitPath(), "utf-8")).toContain(
+			"Environment=PATH=/usr/local/bin:/usr/bin:/bin",
+		);
+	});
+
+	it("refuses a source checkout", async () => {
+		const code = await runServiceInstall(
+			installArgs(),
+			deps("darwin", mockRunner(), { main: "/src/packages/cli/src/bound.ts" }),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("compiled `bound` binary");
+		expect(existsSync(plistPath())).toBe(false);
+	});
+
+	it("refuses Windows with a slice D pointer", async () => {
+		expect(await runServiceInstall(installArgs(), deps("win32"))).toBe(1);
+		expect(errors.join("\n")).toContain("#27 slice D");
+	});
+
+	it("requires the config dir and its required files, without loading them", async () => {
+		expect(
+			await runServiceInstall(installArgs({ configDir: join(root, "missing") }), deps("linux")),
+		).toBe(1);
+		expect(errors.join("\n")).toContain("does not exist");
+		errors.length = 0;
+		// A JS config that would throw if evaluated: install must only check existence.
+		writeFileSync(join(configDir, "model_backends.js"), "throw new Error('evaluated')");
+		cleanupTmpDirSync(join(configDir, "allowlist.json"));
+		expect(await runServiceInstall(installArgs(), deps("linux"))).toBe(1);
+		expect(errors.join("\n")).toContain("allowlist.js/.json");
+		expect(errors.join("\n")).not.toContain("model_backends");
+	});
+
+	it("refuses to replace a unit for another binary or config dir unless --force", async () => {
+		expect(await runServiceInstall(installArgs(), deps("darwin"))).toBe(0);
+		// Same binary + config dir: reinstall is fine.
+		expect(await runServiceInstall(installArgs(), deps("darwin"))).toBe(0);
+		const other = deps("darwin", mockRunner(), { execPath: "/opt/other/bound" });
+		expect(await runServiceInstall(installArgs(), other)).toBe(1);
+		expect(errors.join("\n")).toContain(`already runs ${EXEC}`);
+		expect(readFileSync(plistPath(), "utf-8")).toContain(`<string>${EXEC}</string>`);
+		expect(await runServiceInstall(installArgs({ force: true }), other)).toBe(0);
+		expect(readFileSync(plistPath(), "utf-8")).toContain("<string>/opt/other/bound</string>");
+	});
+
+	it("refuses to replace a unit bound did not write unless --force", async () => {
+		mkdirSync(join(home, ".config", "systemd", "user"), { recursive: true });
+		writeFileSync(unitPath(), "[Service]\nExecStart=/usr/bin/something-else\n");
+		expect(await runServiceInstall(installArgs(), deps("linux"))).toBe(1);
+		expect(errors.join("\n")).toContain("not written by bound");
+		expect(await runServiceInstall(installArgs({ force: true }), deps("linux"))).toBe(0);
+	});
+
+	it.skipIf(!POSIX)("refuses a group-readable existing service.env", async () => {
+		mkdirSync(dataDir, { recursive: true });
+		const envFile = join(dataDir, "service.env");
+		writeFileSync(envFile, "A=1\n");
+		chmodSync(envFile, 0o644);
+		expect(await runServiceInstall(installArgs(), deps("linux"))).toBe(1);
+		expect(errors.join("\n")).toContain("chmod 600");
+	});
+
+	it("reports bad --env / --env-file input before touching the manager", async () => {
+		const runner = mockRunner();
+		expect(await runServiceInstall(installArgs({ env: ["1BAD=x"] }), deps("linux", runner))).toBe(
+			1,
+		);
+		expect(
+			await runServiceInstall(installArgs({ env: ["UNSET_VAR"] }), deps("linux", runner)),
+		).toBe(1);
+		expect(
+			await runServiceInstall(
+				installArgs({ envFile: join(root, "nope.env") }),
+				deps("linux", runner),
+			),
+		).toBe(1);
+		const bad = join(root, "bad.env");
+		writeFileSync(bad, "  LEADING=space\n");
+		expect(await runServiceInstall(installArgs({ envFile: bad }), deps("linux", runner))).toBe(1);
+		expect(errors.join("\n")).toContain("invalid environment variable name");
+		expect(errors.join("\n")).toContain("UNSET_VAR is not set");
+		expect(errors.join("\n")).toContain("nope.env not found");
+		expect(errors.join("\n")).toContain(`--env-file ${bad}: line 1`);
+		expect(runner.calls).toEqual([]);
+	});
+
+	it("rejects a value with a line break", async () => {
+		const code = await runServiceInstall(
+			installArgs({ env: ["MULTI"] }),
+			deps("linux", mockRunner(), { processEnv: { MULTI: "a\nb" } }),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("line break");
+	});
+
+	it("reports a manager install failure", async () => {
+		const runner = mockRunner({ "launchctl bootstrap": { code: 5, stderr: "Bootstrap failed" } });
+		expect(await runServiceInstall(installArgs(), deps("darwin", runner))).toBe(1);
+		expect(errors.join("\n")).toContain("launchd install failed");
+	});
+});
+
+describe("runServiceUninstall", () => {
+	it("removes the unit and keeps service.env by default", async () => {
+		await runServiceInstall(installArgs({ env: ["A=1"] }), deps("linux"));
+		logs.length = 0;
+		expect(await runServiceUninstall({ configDir, purgeEnv: false }, deps("linux"))).toBe(0);
+		expect(existsSync(unitPath())).toBe(false);
+		expect(existsSync(join(dataDir, "service.env"))).toBe(true);
+		expect(logs.join("\n")).toContain("--purge-env");
+	});
+
+	it("deletes service.env with --purge-env", async () => {
+		await runServiceInstall(installArgs(), deps("darwin"));
+		expect(await runServiceUninstall({ configDir, purgeEnv: true }, deps("darwin"))).toBe(0);
+		expect(existsSync(plistPath())).toBe(false);
+		expect(existsSync(join(dataDir, "service.env"))).toBe(false);
+	});
+
+	it("is a no-op when nothing is installed", async () => {
+		const runner = mockRunner();
+		expect(await runServiceUninstall({ configDir, purgeEnv: true }, deps("linux", runner))).toBe(0);
+		expect(logs.join("\n")).toContain("No systemd service installed");
+		expect(runner.calls).toEqual([]);
+	});
+
+	it("reports a manager failure and refuses Windows", async () => {
+		await runServiceInstall(installArgs(), deps("linux"));
+		const runner = mockRunner({ "systemctl --user daemon-reload": { code: 1, stderr: "bus" } });
+		expect(await runServiceUninstall({ configDir, purgeEnv: false }, deps("linux", runner))).toBe(
+			1,
+		);
+		expect(errors.join("\n")).toContain("systemd uninstall failed");
+		expect(await runServiceUninstall({ configDir, purgeEnv: false }, deps("win32"))).toBe(1);
+	});
+});
+
+describe("runServiceStatus", () => {
+	const showActive = {
+		"systemctl --user show": {
+			stdout:
+				"LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=900\nExecMainStatus=0\n",
+		},
+	};
+
+	it("exits 0 for an active service and shows supervisor + daemon state", async () => {
+		await runServiceInstall(installArgs(), deps("linux"));
+		writeSupervisorState(join(dataDir, "supervisor.json"), {
+			supervisorPid: 900,
+			childPid: 901,
+			binary: EXEC,
+			commit: "abc1234",
+			startedAt: "2026-11-29T00:00:00.000Z",
+			restartCount: 2,
+			lastEvent: { kind: "restart", at: "2026-11-29T01:00:00.000Z", exitCode: 75, signal: null },
+		});
+		writeFileSync(join(dataDir, "bound.pid"), "901\n");
+		logs.length = 0;
+		const code = await runServiceStatus({ configDir }, deps("linux", mockRunner(showActive)));
+		expect(code).toBe(STATUS_ACTIVE);
+		const out = logs.join("\n");
+		expect(out).toContain("systemd");
+		expect(out).toContain("active — active (running)");
+		expect(out).toContain("Supervisor: pid 900");
+		expect(out).toContain(`${EXEC} (commit abc1234)`);
+		expect(out).toContain("Restarts:   2");
+		expect(out).toContain("restart at 2026-11-29T01:00:00.000Z (exit 75)");
+		expect(out).toContain("pid 901 (alive)");
+	});
+
+	it("exits 3 for an installed but inactive service and flags a stale PID", async () => {
+		await runServiceInstall(installArgs(), deps("darwin"));
+		mkdirSync(dataDir, { recursive: true });
+		writeFileSync(join(dataDir, "bound.pid"), "4242");
+		writeSupervisorState(join(dataDir, "supervisor.json"), {
+			supervisorPid: 1,
+			childPid: null,
+			binary: EXEC,
+			commit: "c",
+			startedAt: "t0",
+			restartCount: 0,
+			lastEvent: { kind: "crash", at: "t1", exitCode: null, signal: "SIGKILL" },
+		});
+		logs.length = 0;
+		const runner = mockRunner({ "launchctl print": { code: 113 } });
+		const kill = () => {
+			throw new Error("ESRCH");
+		};
+		expect(await runServiceStatus({ configDir }, deps("darwin", runner, { kill }))).toBe(
+			STATUS_INACTIVE,
+		);
+		const out = logs.join("\n");
+		expect(out).toContain("inactive — not loaded");
+		expect(out).toContain("crash at t1 (SIGKILL)");
+		expect(out).toContain("stale PID file");
+	});
+
+	it("exits 1 when not installed", async () => {
+		const runner = mockRunner({ "systemctl --user show": { stdout: "LoadState=not-found\n" } });
+		expect(await runServiceStatus({ configDir }, deps("linux", runner))).toBe(STATUS_NOT_INSTALLED);
+		const out = logs.join("\n");
+		expect(out).toContain("(not installed)");
+		expect(out).toContain("Supervisor state: none");
+		expect(out).toContain("no PID in");
+		expect(await runServiceStatus({ configDir }, deps("win32"))).toBe(1);
+	});
+
+	it("omits the exit detail for an event without one", async () => {
+		mkdirSync(dataDir, { recursive: true });
+		writeSupervisorState(join(dataDir, "supervisor.json"), {
+			supervisorPid: 1,
+			childPid: 2,
+			binary: EXEC,
+			commit: "c",
+			startedAt: "t0",
+			restartCount: 0,
+			lastEvent: { kind: "start", at: "t1", exitCode: null, signal: null },
+		});
+		await runServiceStatus({ configDir }, deps("linux", mockRunner(showActive)));
+		expect(logs.join("\n")).toContain("Last event: start at t1\n");
+	});
+});
+
+describe("runServiceStop", () => {
+	it("stops an installed launchd or systemd service", async () => {
+		await runServiceInstall(installArgs(), deps("darwin"));
+		const mac = mockRunner();
+		expect(await runServiceStop(deps("darwin", mac))).toBe(0);
+		expect(mac.calls).toEqual([["launchctl", "kill", "SIGTERM", "gui/501/dev.bound.agent"]]);
+		expect(logs.join("\n")).toContain("next login");
+
+		await runServiceInstall(installArgs(), deps("linux"));
+		const linux = mockRunner();
+		expect(await runServiceStop(deps("linux", linux))).toBe(0);
+		expect(linux.calls).toEqual([["systemctl", "--user", "stop", "bound.service"]]);
+	});
+
+	it("fails when not installed, when the manager fails, and on Windows", async () => {
+		expect(await runServiceStop(deps("linux"))).toBe(1);
+		expect(errors.join("\n")).toContain("no systemd service installed");
+		await runServiceInstall(installArgs(), deps("linux"));
+		const runner = mockRunner({ "systemctl --user stop": { code: 5, stderr: "not loaded" } });
+		expect(await runServiceStop(deps("linux", runner))).toBe(1);
+		expect(errors.join("\n")).toContain("systemd stop failed");
+		expect(await runServiceStop(deps("win32"))).toBe(1);
+	});
+});
+
+describe("runServiceCommand", () => {
+	it("dispatches each parsed command", async () => {
+		const runner = mockRunner({ "systemctl --user show": { stdout: "LoadState=not-found\n" } });
+		const d = deps("linux", runner);
+		expect(await runServiceCommand({ command: "install", args: installArgs() }, d)).toBe(0);
+		expect(await runServiceCommand({ command: "stop", args: {} }, d)).toBe(0);
+		// The unit file exists but systemctl reports it inactive.
+		expect(await runServiceCommand({ command: "status", args: { configDir } }, d)).toBe(
+			STATUS_INACTIVE,
+		);
+		expect(
+			await runServiceCommand({ command: "uninstall", args: { configDir, purgeEnv: false } }, d),
+		).toBe(0);
+		expect(existsSync(unitPath())).toBe(false);
+	});
+});

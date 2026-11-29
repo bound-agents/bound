@@ -13,6 +13,10 @@ import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
 import { type InitArgs, runInit } from "./commands/init.js";
 import type { LoginArgs } from "./commands/login.js";
+import type {
+	ServiceCommandArgs,
+	ServiceInstallArgs as ServiceInstallFlags,
+} from "./commands/service/commands.js";
 import {
 	type CliContext,
 	type CliIO,
@@ -27,6 +31,7 @@ import {
 } from "./lib/cli-app.js";
 
 export { type CliIO, defaultCliIO } from "./lib/cli-app.js";
+export type { ServiceCommandArgs } from "./commands/service/commands.js";
 
 const ROOT_HELP = `
 bound - Bound agent system CLI
@@ -40,7 +45,7 @@ COMMANDS:
   login       Sign in to a provider or resolve an MCP OAuth challenge
   start       Start the Bound orchestrator
   supervise   Run the daemon under the restart supervisor (used by service units)
-  service     Manage the per-user Bound service (service restart)
+  service     Manage the per-user Bound service (install, uninstall, status, stop, restart)
   --help      Show this help message
   --version   Print the release version, commit, and build time (-V)
 
@@ -68,6 +73,14 @@ OPTIONS:
   bound start --reseed              Wipe local DB, request full hub snapshot, then catch up via changelog
 
   bound supervise                   Run bound start as a child; respawn it when it asks to restart
+  bound service install             Install and start the per-user service (launchd / systemd --user)
+  bound service install --env KEY=VALUE --env-file FILE
+                                    Add variables to <data_dir>/service.env (bare --env KEY copies your shell's value)
+  bound service install --no-linger systemd: skip loginctl enable-linger
+  bound service install --force     Replace a unit that runs another binary or config dir
+  bound service uninstall           Stop and remove the unit (--purge-env also deletes service.env)
+  bound service status              Show manager, supervisor, and daemon state (exit 0 active, 3 inactive, 1 not installed)
+  bound service stop                Stop the service until the next login or boot
   bound service restart             Restart a supervised daemon in place (waits for the respawn)
   bound service restart --no-wait   Send the restart request and return immediately
 
@@ -271,8 +284,94 @@ const serviceRestartCommand = buildServiceRestartCommand(async (ctx, { configDir
 	return runServiceRestart({ paths: resolveServicePaths(configDir), wait }, { io: ctx.io });
 });
 
+type ServiceAction = (ctx: CliContext, parsed: ServiceCommandArgs) => Promise<number>;
+
+/** `bound service install|uninstall|status|stop`, with one injectable action so flag mapping is testable. */
+function buildServiceCommands(action: ServiceAction) {
+	const install = buildCommand({
+		docs: { brief: "Install and start the per-user service (launchd / systemd --user)" },
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				env: {
+					kind: "parsed",
+					parse: String,
+					brief: "Add KEY=VALUE to service.env (a bare KEY copies the current environment's value)",
+					variadic: true,
+					optional: true,
+					placeholder: "KEY[=VALUE]",
+				},
+				envFile: stringFlag("Merge KEY=VALUE lines from this file into service.env", "file"),
+				linger: {
+					kind: "boolean",
+					brief:
+						"systemd: enable lingering so the service outlives your login (--no-linger to skip)",
+					default: true,
+				},
+				force: booleanFlag("Replace a unit that runs another binary or config dir"),
+			},
+		},
+		async func(
+			this: CliContext,
+			flags: {
+				configDir: string;
+				env?: string[];
+				envFile?: string;
+				linger: boolean;
+				force: boolean;
+			},
+		) {
+			const args: ServiceInstallFlags = {
+				configDir: resolve(flags.configDir),
+				env: flags.env ?? [],
+				envFile: flags.envFile === undefined ? undefined : resolve(flags.envFile),
+				linger: flags.linger,
+				force: flags.force,
+			};
+			exitWith(this, await action(this, { command: "install", args }));
+		},
+	});
+	const uninstall = buildCommand({
+		docs: { brief: "Stop and remove the per-user service" },
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				purgeEnv: booleanFlag("Also delete <data_dir>/service.env"),
+			},
+		},
+		async func(this: CliContext, flags: { configDir: string; purgeEnv: boolean }) {
+			const args = { configDir: resolve(flags.configDir), purgeEnv: flags.purgeEnv };
+			exitWith(this, await action(this, { command: "uninstall", args }));
+		},
+	});
+	const status = buildCommand({
+		docs: {
+			brief:
+				"Show service, supervisor, and daemon state (exit 0 active, 3 inactive, 1 not installed)",
+		},
+		parameters: { flags: { configDir: configDirFlag } },
+		async func(this: CliContext, flags: { configDir: string }) {
+			const args = { configDir: resolve(flags.configDir) };
+			exitWith(this, await action(this, { command: "status", args }));
+		},
+	});
+	const stop = buildCommand({
+		docs: { brief: "Stop the per-user service until the next login or boot" },
+		parameters: {},
+		async func(this: CliContext) {
+			exitWith(this, await action(this, { command: "stop", args: {} }));
+		},
+	});
+	return { install, uninstall, status, stop };
+}
+
+const serviceCommands = buildServiceCommands(async (ctx, parsed) => {
+	const { runServiceCommand } = await import("./commands/service/commands.js");
+	return runServiceCommand(parsed, { io: ctx.io });
+});
+
 const serviceRoutes = buildRouteMap({
-	routes: { restart: serviceRestartCommand },
+	routes: { ...serviceCommands, restart: serviceRestartCommand },
 	docs: { brief: "Manage the per-user Bound service" },
 });
 
@@ -373,6 +472,34 @@ export async function parseServiceRestartArgs(args: string[]): Promise<ServiceRe
 	);
 	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
 	if (!parsed) throw new Error(errors.join("\n") || "service restart arguments did not parse");
+	return parsed;
+}
+
+/**
+ * Parses `bound service install|uninstall|status|stop ...` argv (command
+ * words included) with the real command definitions and returns the mapped
+ * flags without touching the service manager.
+ */
+export async function parseServiceArgs(args: string[]): Promise<ServiceCommandArgs> {
+	let parsed: ServiceCommandArgs | undefined;
+	const errors: string[] = [];
+	const probe = buildApplication<CliContext>(
+		buildRouteMap({
+			routes: {
+				service: buildRouteMap({
+					routes: buildServiceCommands(async (_ctx, serviceArgs) => {
+						parsed = serviceArgs;
+						return 0;
+					}),
+					docs: { brief: "bound service parser" },
+				}),
+			},
+			docs: { brief: "bound service command parser" },
+		}),
+		APP_CONFIG,
+	);
+	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
+	if (!parsed) throw new Error(errors.join("\n") || "service arguments did not parse");
 	return parsed;
 }
 
