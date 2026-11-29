@@ -19,7 +19,7 @@ const ENV = { home: "/home/kara", path: "/usr/local/bin:/usr/bin" };
 
 describe("renderSystemdUnit", () => {
 	const unit = renderSystemdUnit(
-		resolveServicePaths("/home/kara/bound/config", "/usr/local/bin/bound", COMPILED),
+		resolveServicePaths("/home/kara/bound/config", "/usr/local/bin/bound", COMPILED, "linux"),
 		ENV,
 	);
 
@@ -46,7 +46,12 @@ describe("renderSystemdUnit", () => {
 	});
 
 	it("double-quotes paths and env values with spaces, and round-trips ExecStart", () => {
-		const paths = resolveServicePaths("/home/k r/my bound/config", "/opt/my apps/bound", COMPILED);
+		const paths = resolveServicePaths(
+			"/home/k r/my bound/config",
+			"/opt/my apps/bound",
+			COMPILED,
+			"linux",
+		);
 		const text = renderSystemdUnit(paths, { home: "/home/k r", path: "/a b:/c" });
 		const lines = text.split("\n");
 		expect(lines).toContain(
@@ -62,7 +67,7 @@ describe("renderSystemdUnit", () => {
 	});
 
 	it("escapes specifiers, variables, quotes, and backslashes", () => {
-		const paths = resolveServicePaths('/srv/100%/$x"y\\z/config', "/b", COMPILED);
+		const paths = resolveServicePaths('/srv/100%/$x"y\\z/config', "/b", COMPILED, "linux");
 		const text = renderSystemdUnit(paths, ENV);
 		expect(text).toContain('--config-dir "/srv/100%%/$$x\\"y\\\\z/config"');
 		expect(text).toContain('WorkingDirectory=/srv/100%%/$x"y\\z');
@@ -70,7 +75,7 @@ describe("renderSystemdUnit", () => {
 	});
 
 	it("rejects a line break in any value", () => {
-		const paths = resolveServicePaths("/srv/a\nb/config", "/b", COMPILED);
+		const paths = resolveServicePaths("/srv/a\nb/config", "/b", COMPILED, "linux");
 		expect(() => renderSystemdUnit(paths, ENV)).toThrow("line break");
 	});
 });

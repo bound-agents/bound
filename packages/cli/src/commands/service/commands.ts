@@ -27,7 +27,15 @@ const REQUIRED_CONFIGS = ["allowlist", "model_backends"] as const;
 const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
 
 export interface ServiceCommandDeps {
+	/** Picks the service manager (launchd, systemd, or the Windows refusal). */
 	platform: NodeJS.Platform;
+	/**
+	 * Platform of the filesystem holding service.env, which decides whether its
+	 * POSIX permission bits are enforced. Always the host at runtime; tests that
+	 * mock `platform` leave this on the real host, where NTFS reports every file
+	 * as 0666.
+	 */
+	fsPlatform: NodeJS.Platform;
 	runner: CommandRunner;
 	uid: number;
 	/** Defaults to os.homedir() / os.userInfo() inside selectServiceManager. */
@@ -44,6 +52,7 @@ export interface ServiceCommandDeps {
 function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
 	return {
 		platform: process.platform,
+		fsPlatform: process.platform,
 		runner: bunCommandRunner,
 		uid: process.getuid?.() ?? 0,
 		home: undefined,
@@ -158,7 +167,7 @@ export async function runServiceInstall(
 		}
 	}
 
-	const existing = readServiceEnvFile(paths.envFile, deps.platform);
+	const existing = readServiceEnvFile(paths.envFile, deps.fsPlatform);
 	if (!existing.ok) {
 		deps.io.error(existing.error);
 		return 1;

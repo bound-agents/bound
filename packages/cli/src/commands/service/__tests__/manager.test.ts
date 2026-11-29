@@ -12,11 +12,14 @@ describe("selectServiceManager", () => {
 		const mac = selectServiceManager("darwin", runner, 501, { home: "/Users/a", user: "a" });
 		const linux = selectServiceManager("linux", runner, 1000, { home: "/home/a", user: "a" });
 		expect(mac.ok && mac.value.kind).toBe("launchd");
+		// The unit file lives on the host filesystem, so it joins with the host separator.
 		expect(mac.ok && mac.value.unitPath).toBe(
-			"/Users/a/Library/LaunchAgents/dev.bound.agent.plist",
+			join("/Users/a", "Library", "LaunchAgents", "dev.bound.agent.plist"),
 		);
 		expect(linux.ok && linux.value.kind).toBe("systemd");
-		expect(linux.ok && linux.value.unitPath).toBe("/home/a/.config/systemd/user/bound.service");
+		expect(linux.ok && linux.value.unitPath).toBe(
+			join("/home/a", ".config", "systemd", "user", "bound.service"),
+		);
 	});
 
 	it("defaults home and user from the OS", () => {

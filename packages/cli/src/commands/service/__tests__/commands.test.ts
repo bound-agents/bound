@@ -26,6 +26,7 @@ import {
 } from "../commands";
 import { readServiceEnvFile, writeServiceEnvFile } from "../env-file";
 import { writeSupervisorState } from "../supervisor-state";
+import { quoteSystemdWord } from "../systemd";
 import { mockRunner } from "./mock-runner";
 
 const COMPILED = "/$bunfs/root/bound";
@@ -154,7 +155,8 @@ describe("runServiceInstall", () => {
 			"loginctl enable-linger kara",
 		]);
 		const unit = readFileSync(unitPath(), "utf-8");
-		expect(unit).toContain(`Environment=HOME=${home}`);
+		// A Windows temp home has backslashes, which systemd quoting escapes.
+		expect(unit).toContain(`Environment=${quoteSystemdWord(`HOME=${home}`, { exec: false })}`);
 		expect(unit).toContain("Environment=PATH=/usr/bin:/bin");
 
 		const again = mockRunner();
