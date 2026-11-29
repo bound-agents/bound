@@ -180,13 +180,36 @@ web-server URL with `--url` or set the server URL in `~/.bound/less/config.json`
 
 Copy the full thread ID from the status area and pass that value to `--attach`.
 
-### Git fails inside the Windows sandbox with `could not open '/dev/null'`
+### Git fails inside the Windows sandbox
 
-Windows' null device refuses AppContainer processes by default, and Git opens `NUL` at startup.
-The lowbox helper adds a read/write grant for ALL APPLICATION PACKAGES to the null device, which
-needs an elevated `boundless` (the device is owned by Administrators). The grant lasts until
-reboot, so one elevated `boundless` command per boot is enough; unelevated sessions see Git exit
-128 until then.
+Git for Windows needs a few host objects that refuse AppContainer processes by default. Git opens
+`NUL` at startup (`could not open '/dev/null'`); Windows 11 26H2 client builds already grant ALL
+APPLICATION PACKAGES access to `NUL`, Windows Server 2022 does not. Git for Windows resolves its
+working directory through the mount manager (`Unable to read current working directory`), which
+needs `FX` (`FILE_GENERIC_EXECUTE`, the mask Everyone already holds) on `\\.\MountPointManager`.
+Path resolution under `C:\Users\<you>` also needs list/traverse on `<SystemDrive>:\` and
+`<SystemDrive>:\Users`, which TrustedInstaller and SYSTEM own. The mount manager and both
+directories need setup on every Windows edition, and only an elevated token can add the ACEs.
+
+Run this once from an elevated terminal:
+
+```powershell
+boundless --setup-sandbox
+```
+
+It copies the lowbox helper to `%ProgramFiles%\bound`, applies the device grants and one
+non-inheritable traverse ACE on `<SystemDrive>:\` and `<SystemDrive>:\Users`, and registers the
+`BoundLowboxHostSetup` boot task, which re-applies the device grants as SYSTEM after each reboot
+(the directory ACEs persist on disk). `boundless --uninstall-sandbox-setup` removes the task and
+the helper copy; grants already applied stay in place.
+
+The helper also grants each command's AppContainer list-only access to every ancestor directory of
+its writable roots, and removes that ACE when the command ends. An ancestor your account cannot
+change and that `setup-host` has not granted is reported as missing.
+
+When a grant is missing, `boundless` logs one warning per session naming it, for example
+`lowbox sandbox is missing host grants (device:MountPointManager)`. Run
+`bound-lowbox.exe check-host` to print the state of all four host grants without changing anything.
 
 ### Windows sandbox is unavailable
 

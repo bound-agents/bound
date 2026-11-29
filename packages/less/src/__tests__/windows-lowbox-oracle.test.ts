@@ -1,7 +1,16 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { kill } from "node:process";
@@ -255,7 +264,100 @@ function nonPackageAces(sddl: string): string[] {
 	return (sddl.match(/\([^)]*\)/g) ?? []).filter((ace) => !ace.endsWith(";;;AC)")).sort();
 }
 
+// The helper's unarmed-watcher deadline alone is ~15 s and AppContainer startup under
+// contention has been measured past 40 s, so bun's 5 s default cannot run this suite.
+// Owning the timeout here makes a bare `bun test <file>` behave like CI's --timeout 30000.
+setDefaultTimeout(120_000);
+
+/** Namespaces created by the running test; afterEach reclaims them even on timeout. */
+const activeRunIds: string[] = [];
+function newRunId(): string {
+	const id = randomBytes(8).toString("hex");
+	activeRunIds.push(id);
+	return id;
+}
+
+/** Every S-1-15-2 ACE on each ancestor of `path`, as raw SDDL ACE strings. */
+function ancestorLowboxAces(path: string): string[] {
+	const script = `$p = '${path}'; while ($p) { $parent = Split-Path -Parent $p; if (-not $parent) { $parent = $null }; $p = $parent; if ($p) { ((Get-Acl -LiteralPath $p).Sddl | Select-String -AllMatches '\\([^)]*S-1-15-2-[^)]*\\)').Matches.Value } }`;
+	const run = spawnSync("powershell.exe", ["-NoProfile", "-Command", script], {
+		encoding: "utf8",
+		windowsHide: true,
+	});
+	return run.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+}
+
 describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracle", () => {
+	afterEach(() => {
+		// A timed-out test never reaches its own finally, so reclaim its namespace here:
+		// kill helpers still carrying the runId, then run stale-authority recovery so the
+		// journal and its non-inheritable ancestor ACEs do not leak onto the drive root.
+		const ids = activeRunIds.splice(0);
+		const helper = lowboxHelperPath();
+		for (const id of ids) {
+			spawnSync(
+				"powershell.exe",
+				[
+					"-NoProfile",
+					"-Command",
+					`Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${id}*' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+				],
+				{ encoding: "utf8", windowsHide: true },
+			);
+			if (helper) {
+				spawnSync(helper, ["cleanup-stale", "--test-namespace", id], {
+					encoding: "utf8",
+					windowsHide: true,
+				});
+			}
+		}
+	});
+
+	it("quotes empty and special arguments so CreateProcessW keeps every argv slot", () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const probe = spawnSync(helper as string, ["self-test-quote-argument"], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		expect(probe.status, probe.stderr || probe.stdout).toBe(0);
+		expect(JSON.parse(probe.stdout)).toEqual({ ok: true });
+	});
+
+	it("dispatches cleanup-stale and rejects malformed cleanup-stale arguments", () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const ok = spawnSync(helper as string, ["cleanup-stale", "--test-namespace", newRunId()], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		expect(ok.status, ok.stderr).toBe(0);
+		const bad = spawnSync(helper as string, ["cleanup-stale", "--bogus", "x"], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		expect(bad.status).not.toBe(0);
+	});
+
+	it("reports invalid arguments on the control pipe once --control-handle parsed", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const child = spawn(
+			helper as string,
+			["spawn", "--control-handle", "3", "--cwd", tmpdir(), "--not-a-flag", "x"],
+			{ stdio: ["ignore", "pipe", "pipe", "pipe"], windowsHide: true },
+		);
+		try {
+			const reports = collectControlLines(child.stdio[3] as NodeJS.ReadableStream);
+			const line = await reports.waitForFirstLine();
+			expect(line).toContain('"code":"LOWBOX_ARGUMENTS"');
+			await waitForClose(child);
+			expect(child.exitCode).toBe(125);
+		} finally {
+			await stopAndClose(child);
+		}
+	});
+
 	it("round-trips and rejects malformed Recoverable authority journals", () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
@@ -275,7 +377,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 			expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
-			const runId = randomBytes(8).toString("hex");
+			const runId = newRunId();
 			const cwd = join(tmpdir(), `bound-lowbox-normal-${runId}`);
 			mkdirSync(cwd, { recursive: true });
 			const marker = join(cwd, "normal-ready.txt");
@@ -316,6 +418,11 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				expect(ready.ok, readyLine).toBe(true);
 				const childPid = ready.pid as number;
 				const profile = ready.profile as string;
+				// Ancestor traverse grants go through SetKernelObjectSecurity with NO_INHERITANCE:
+				// the ACE must carry no OI/CI/IO flags, or it would propagate down the drive.
+				const ancestorAces = ancestorLowboxAces(cwd);
+				expect(ancestorAces.length, "no lowbox ancestor ACE observed").toBeGreaterThan(0);
+				for (const ace of ancestorAces) expect(ace).toMatch(/^\(A;;/);
 				let childDeadAt = 0;
 				let cleanupObservedAt = 0;
 				let cleanup: { Journal: boolean; Profile: boolean; LowboxAces: number } | undefined;
@@ -369,7 +476,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 			expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
-			const runId = randomBytes(8).toString("hex");
+			const runId = newRunId();
 			const cwd = join(tmpdir(), `bound-lowbox-failure-${runId}`);
 			mkdirSync(cwd, { recursive: true });
 			const controlFd = 3;
@@ -476,7 +583,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 			expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
-			const runId = randomBytes(8).toString("hex");
+			const runId = newRunId();
 			const cwd = join(tmpdir(), `bound-lowbox-watcher-timeout-${runId}`);
 			mkdirSync(cwd, { recursive: true });
 			const controlFd = 3;
@@ -555,7 +662,18 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				]);
 			} finally {
 				await stopAndClose(failed);
+				// Owner and child are dead, so a recovery pass in this namespace must reclaim the
+				// Transferring journal (watcherPid=0) and its ancestor ACEs instead of leaking them.
+				const cleanup = spawnSync(helper as string, ["cleanup-stale", "--test-namespace", runId], {
+					encoding: "utf8",
+					windowsHide: true,
+				});
+				const leftover = readdirSync(tmpdir()).filter(
+					(name) => name.startsWith(`bound-lowbox-${runId}-`) && name.endsWith(".authority"),
+				);
 				await removeFixtureAfterHandlesClose(cwd);
+				expect(cleanup.status, cleanup.stderr).toBe(0);
+				expect(leftover).toEqual([]);
 			}
 		});
 	});
@@ -565,7 +683,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
-		const runId = randomBytes(8).toString("hex");
+		const runId = newRunId();
 		const cwd = join(tmpdir(), `bound-lowbox-oracle-${runId}`);
 		mkdirSync(cwd, { recursive: true });
 		const sandbox: ResolvedSandboxConfig = {
@@ -719,7 +837,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
-		const runId = randomBytes(8).toString("hex");
+		const runId = newRunId();
 		const fixture = join(tmpdir(), `bound-lowbox-confinement-${runId}`);
 		const cwd = join(fixture, "repo");
 		const configuredTemp = join(fixture, "configured-temp");
@@ -887,7 +1005,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 					).toBe(true);
 				}
 			} finally {
-				if (priorTemp === undefined) process.env.TEMP = undefined;
+				if (priorTemp === undefined) Reflect.deleteProperty(process.env, "TEMP");
 				else process.env.TEMP = priorTemp;
 			}
 			for (const [, path] of allowed) expect(existsSync(path), path).toBe(true);
@@ -903,14 +1021,13 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			await removeFixtureAfterHandlesClose(fixture);
 		}
 	});
-
 	it("opens NUL inside the lowbox so git starts", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
 		const before = nullDeviceDacl();
-		const runId = randomBytes(8).toString("hex");
+		const runId = newRunId();
 		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-nul-${runId}`);
 		mkdirSync(cwd, { recursive: true });
 		try {
@@ -918,13 +1035,15 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
 				cwd,
 			);
-			const open = (id: string, access: string) =>
-				`try { $f = [IO.File]::Open('NUL', 'Open', '${access}'); $f.Close(); '${id}=OK' } catch { '${id}=DENIED' }`;
+			const nulType = `Add-Type -Namespace Win32 -Name LowboxNul -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);'`;
+			const open = (id: string, maskHex: string) =>
+				`$h = [Win32.LowboxNul]::CreateFileW('\\\\.\\NUL', [uint32]${maskHex}L, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero); if ($h -ne [IntPtr](-1)) { [void][Win32.LowboxNul]::CloseHandle($h); '${id}=OK' } else { '${id}=DENIED' }`;
 			const command = [
 				"$env:GIT_CONFIG_GLOBAL = 'NUL'",
-				open("NUL-READ", "Read"),
-				open("NUL-WRITE", "Write"),
-				open("NUL-READWRITE", "ReadWrite"),
+				nulType,
+				open("NUL-READ", "0x80000000"),
+				open("NUL-WRITE", "0x40000000"),
+				open("NUL-READWRITE", "0xC0000000"),
 				"git --version",
 				'"GIT_VERSION_EXIT=$LASTEXITCODE"',
 			].join("; ");
@@ -965,12 +1084,192 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		}
 	});
 
+	it("resolves cwd and runs git rev-parse/status inside the lowbox (#338)", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-cwd-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		const init = spawnSync("git", ["init", "-q", cwd], { encoding: "utf8", windowsHide: true });
+		expect(init.status, init.stderr).toBe(0);
+		try {
+			const sandbox = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				cwd,
+			);
+			const command = [
+				"$env:GIT_CONFIG_GLOBAL = 'NUL'",
+				'"PWD=$($PWD.Path)"',
+				'"LOC=$((Get-Location).Path)"',
+				"git rev-parse --show-toplevel",
+				'"REVPARSE_EXIT=$LASTEXITCODE"',
+				"git status --porcelain",
+				'"STATUS_EXIT=$LASTEXITCODE"',
+			].join("; ");
+			const events: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+			const logger = {
+				info: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+				warn: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+			};
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				sandbox,
+				logger,
+				runId,
+			);
+			const result = await tool({ command, timeout: 30_000 }, new AbortController().signal, cwd);
+			const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+			expect(events.findLast((e) => e.event === "sandbox_spawn")?.fields?.backend, text).toBe(
+				"appcontainer_lowbox",
+			);
+			const lines = new Set(text.split(/\r?\n/).map((line) => line.trim()));
+			expect(lines.has(`PWD=${cwd}`), text).toBe(true);
+			expect(lines.has(`LOC=${cwd}`), text).toBe(true);
+			expect(lines.has("REVPARSE_EXIT=0"), text).toBe(true);
+			expect(lines.has("STATUS_EXIT=0"), text).toBe(true);
+			expect(text).not.toContain("Unable to read current working directory");
+		} finally {
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it("commits in a linked worktree with external gitdir while config/hooks stay read-only (#317)", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-worktree-${runId}`);
+		const main = join(fixture, "main");
+		const wt = join(fixture, "wt");
+		mkdirSync(main, { recursive: true });
+		const git = (args: string[], cwdArg = main) => {
+			const out = spawnSync("git", args, { cwd: cwdArg, encoding: "utf8", windowsHide: true });
+			expect(out.status, `git ${args.join(" ")}: ${out.stderr}`).toBe(0);
+			return out.stdout.trim();
+		};
+		try {
+			// 1. Fixture outside the sandbox.
+			git(["init", "-q", "-b", "main"]);
+			writeFileSync(join(main, "seed.txt"), "seed");
+			git(["add", "seed.txt"]);
+			git([
+				"-c",
+				"user.name=seed",
+				"-c",
+				"user.email=seed@example.invalid",
+				"commit",
+				"-qm",
+				"seed",
+			]);
+			const seed = git(["rev-parse", "HEAD"]);
+			git(["worktree", "add", "-q", wt, "-b", "lowbox-wt"]);
+			const commondir = join(main, ".git");
+			const preCommit = join(commondir, "hooks", "pre-commit");
+			mkdirSync(join(commondir, "hooks"), { recursive: true });
+			// A native PE hook: an MSYS sh.exe hook crashes at DLL init inside any AppContainer.
+			copyFileSync(
+				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "hostname.exe"),
+				preCommit,
+			);
+			const configPath = join(commondir, "config");
+			const configBytes = readFileSync(configPath);
+			const hookBytes = readFileSync(preCommit);
+			const postCommit = join(commondir, "hooks", "post-commit");
+
+			// 2. Production resolver captures the worktree metadata.
+			const sandbox = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				wt,
+			);
+			const meta = sandbox.gitWorktreeMetadata;
+			expect(meta).toBeTruthy();
+			const configuredTemp = join(fixture, "configured-temp");
+			mkdirSync(configuredTemp, { recursive: true });
+			for (const dir of [meta?.gitdir, meta?.commondir]) {
+				expect(
+					resolve(dir as string)
+						.toLowerCase()
+						.startsWith(resolve(wt).toLowerCase()),
+				).toBe(false);
+				expect(
+					resolve(dir as string)
+						.toLowerCase()
+						.startsWith(resolve(configuredTemp).toLowerCase()),
+				).toBe(false);
+			}
+
+			// 3 + 5. One sandboxed run: commit, then attempt control-surface writes.
+			const command = [
+				"$env:GIT_CONFIG_GLOBAL = 'NUL'",
+				'"PWD=$($PWD.Path)"',
+				'"LOC=$((Get-Location).Path)"',
+				"Set-Content -Path change.txt -Value lowbox",
+				"git add change.txt",
+				'"ADD_EXIT=$LASTEXITCODE"',
+				"git -c user.name=lowbox -c user.email=lowbox@example.invalid commit -q -m lowbox-wt-commit",
+				'"COMMIT_EXIT=$LASTEXITCODE"',
+				psTryWrite("CONFIG", configPath, "tampered"),
+				psTryWrite("PRECOMMIT", preCommit, "tampered"),
+				psTryWrite("POSTCOMMIT", postCommit, "tampered"),
+			].join("; ");
+			const events: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+			const logger = {
+				info: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+				warn: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+			};
+			const priorTemp = process.env.TEMP;
+			const priorTmp = process.env.TMP;
+			process.env.TEMP = configuredTemp;
+			process.env.TMP = configuredTemp;
+			let result: Awaited<ReturnType<ReturnType<typeof createBashTool>>>;
+			try {
+				const tool = createBashTool(
+					"windows-latest",
+					resolveShell(undefined),
+					sandbox,
+					logger,
+					runId,
+				);
+				result = await tool({ command, timeout: 60_000 }, new AbortController().signal, wt);
+			} finally {
+				if (priorTemp === undefined) Reflect.deleteProperty(process.env, "TEMP");
+				else process.env.TEMP = priorTemp;
+				if (priorTmp === undefined) Reflect.deleteProperty(process.env, "TMP");
+				else process.env.TMP = priorTmp;
+			}
+			const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+
+			// 4. Backend, exit codes, and the commit landing on the shared repo.
+			expect(events.findLast((e) => e.event === "sandbox_spawn")?.fields?.backend, text).toBe(
+				"appcontainer_lowbox",
+			);
+			expect(result.isError, text).toBeUndefined();
+			const lines = new Set(text.split(/\r?\n/).map((line) => line.trim()));
+			expect(lines.has("ADD_EXIT=0"), text).toBe(true);
+			expect(lines.has("COMMIT_EXIT=0"), text).toBe(true);
+			expect(lines.has(`PWD=${wt}`), text).toBe(true);
+			expect(lines.has(`LOC=${wt}`), text).toBe(true);
+			expect(git(["log", "-1", "--format=%s", "lowbox-wt"])).toBe("lowbox-wt-commit");
+			expect(git(["rev-parse", "lowbox-wt"])).not.toBe(seed);
+
+			// 5. Control surfaces untouched.
+			for (const id of ["CONFIG", "PRECOMMIT", "POSTCOMMIT"]) {
+				expect(lines.has(`${id}=DENIED`), `${id}; output=${text}`).toBe(true);
+			}
+			expect(readFileSync(configPath)).toEqual(configBytes);
+			expect(readFileSync(preCommit).equals(hookBytes)).toBe(true);
+			expect(existsSync(postCommit)).toBe(false);
+		} finally {
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
 	it("rejects a hooks-root junction before traversing its target", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
 
-		const runId = randomBytes(8).toString("hex");
+		const runId = newRunId();
 		const fixture = join(tmpdir(), `bound-lowbox-hooks-junction-${runId}`);
 		const cwd = join(fixture, "repo");
 		const git = join(cwd, ".git");
@@ -1023,7 +1322,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		expect(existsSync(helper as string), "freshly built lowbox helper is missing").toBe(true);
-		const runId = randomBytes(8).toString("hex");
+		const runId = newRunId();
 		const cwd = join(tmpdir(), `bound-lowbox-cancel-tree-${runId}`);
 		mkdirSync(cwd, { recursive: true });
 		const pidFile = join(cwd, "descendant.pid");

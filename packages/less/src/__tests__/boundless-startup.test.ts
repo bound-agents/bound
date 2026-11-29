@@ -66,6 +66,24 @@ describe("boundless startup", () => {
 			expect(result.urlArg).toBe("http://example.com");
 		});
 
+		it("should default the sandbox setup flags to false", async () => {
+			const result = await parseArgs([]);
+			expect(result?.setupSandbox).toBe(false);
+			expect(result?.uninstallSandboxSetup).toBe(false);
+		});
+
+		it("should parse --setup-sandbox", async () => {
+			const result = await parseArgs(["--setup-sandbox"]);
+			expect(result?.setupSandbox).toBe(true);
+			expect(result?.uninstallSandboxSetup).toBe(false);
+		});
+
+		it("should parse --uninstall-sandbox-setup", async () => {
+			const result = await parseArgs(["--uninstall-sandbox-setup"]);
+			expect(result?.uninstallSandboxSetup).toBe(true);
+			expect(result?.setupSandbox).toBe(false);
+		});
+
 		it("should reject unknown flags", async () => {
 			const args = ["--unknown"];
 			await expect(parseArgs(args)).rejects.toThrow("Unknown flag: --unknown");
