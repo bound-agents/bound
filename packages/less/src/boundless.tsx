@@ -35,6 +35,7 @@ import { AppLogger } from "./logging";
 import { McpServerManager } from "./mcp/manager";
 import { performAttach } from "./session/attach";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
+import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
 import { buildToolSet } from "./tools/registry";
 import { SandboxOverrideStore } from "./tools/sandbox-override";
 import { resolveSandboxConfig } from "./tools/sandbox-policy";
@@ -59,6 +60,10 @@ export interface ParsedArgs {
 	urlArg: string | null;
 	/** Run as an ACP agent server over stdio instead of rendering the TUI. */
 	acp: boolean;
+	/** Windows: one-time elevated lowbox host setup (#335). */
+	setupSandbox: boolean;
+	/** Windows: remove the boot task and helper copy installed by --setup-sandbox. */
+	uninstallSandboxSetup: boolean;
 }
 
 const parseArgsCommand = buildCommand({
@@ -85,15 +90,39 @@ const parseArgsCommand = buildCommand({
 				default: false,
 				withNegated: false,
 			},
+			setupSandbox: {
+				kind: "boolean",
+				brief: "Windows: grant lowbox host access (elevated, once) and register a boot task",
+				default: false,
+				withNegated: false,
+			},
+			uninstallSandboxSetup: {
+				kind: "boolean",
+				brief: "Windows: remove the lowbox boot task installed by --setup-sandbox",
+				default: false,
+				withNegated: false,
+			},
 		},
 		positional: { kind: "array", parameter: { brief: "Ignored", parse: String } },
 	},
 	func(
 		this: ParseArgsContext,
-		flags: { attach?: string; url?: string; acp: boolean },
+		flags: {
+			attach?: string;
+			url?: string;
+			acp: boolean;
+			setupSandbox: boolean;
+			uninstallSandboxSetup: boolean;
+		},
 		..._ignored: string[]
 	): void {
-		this.parsed = { attachArg: flags.attach ?? null, urlArg: flags.url ?? null, acp: flags.acp };
+		this.parsed = {
+			attachArg: flags.attach ?? null,
+			urlArg: flags.url ?? null,
+			acp: flags.acp,
+			setupSandbox: flags.setupSandbox,
+			uninstallSandboxSetup: flags.uninstallSandboxSetup,
+		};
 	},
 });
 
@@ -247,6 +276,11 @@ async function main(): Promise<void> {
 		}
 		if (!parsed) process.exit(0);
 		const { attachArg, urlArg, acp } = parsed;
+		if (parsed.setupSandbox || parsed.uninstallSandboxSetup) {
+			const result = parsed.setupSandbox ? setupSandbox() : uninstallSandboxSetup();
+			(result.ok ? process.stdout : process.stderr).write(`${result.message}\n`);
+			process.exit(result.ok ? 0 : 1);
+		}
 
 		// ACP mode: run as an ACP agent server over stdio. Branch BEFORE the
 		// highlighter prewarm / build-info / TUI render — none of which may run

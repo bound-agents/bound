@@ -30,6 +30,30 @@ export interface LowboxFailure {
 }
 
 let helperMaterialized = false;
+let missingGrantsWarned = false;
+
+/**
+ * Logs one warning per boundless session when the helper reports host grants
+ * it could not add (unelevated NUL / MountPointManager device DACLs, or an
+ * ancestor directory the user cannot WRITE_DAC). Git inside the lowbox fails
+ * opaquely without them, so name what is missing and how to fix it.
+ */
+export function warnMissingGrantsOnce(
+	missing: unknown,
+	warn: (line: string) => void = (line) => console.error(line),
+): boolean {
+	if (missingGrantsWarned || !Array.isArray(missing) || missing.length === 0) return false;
+	missingGrantsWarned = true;
+	warn(
+		`[boundless] lowbox sandbox is missing host grants (${missing.join(", ")}); git may fail inside the sandbox. Run \`boundless --setup-sandbox\` from an elevated terminal once.`,
+	);
+	return true;
+}
+
+/** Test seam: re-arm the once-per-session warning. */
+export function resetMissingGrantsWarningForTest(): void {
+	missingGrantsWarned = false;
+}
 
 /**
  * Write the embedded helper bytes (carried into the compiled boundless via
@@ -229,9 +253,10 @@ export async function spawnLowbox(
 				continue;
 			}
 			try {
-				const value = JSON.parse(line) as { ok?: boolean; pid?: number };
+				const value = JSON.parse(line) as { ok?: boolean; pid?: number; missingGrants?: unknown };
 				readySettled = true;
 				if (value.ok === true && typeof value.pid === "number") {
+					warnMissingGrantsOnce(value.missingGrants);
 					resolveReady({ pid: value.pid });
 				} else {
 					const failure = parseLowboxFailure(line);

@@ -77,13 +77,17 @@ struct Profile {
 	}
 };
 
+// Saved DACL authority for one path. Only the DACL is captured and restored: owner and group are
+// never changed by the helper, and writing them back needs SeRestorePrivilege or ownership.
+// removeAceOnly records an in-place grant (ancestor traverse) whose restore removes exactly the
+// profile's explicit ACE without rewriting or re-propagating the rest of the DACL.
 struct SavedSecurity {
 	std::wstring path;
 	PSECURITY_DESCRIPTOR descriptor = nullptr;
-	PSID owner = nullptr;
-	PSID group = nullptr;
 	PACL dacl = nullptr;
 	bool daclProtected = false;
+	bool removeAceOnly = false;
+	std::wstring sidString;
 	~SavedSecurity() {
 		if (descriptor) LocalFree(descriptor);
 	}
@@ -513,7 +517,8 @@ bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd
 }
 
 std::wstring quoteArgument(const std::wstring& value) {
-	if (value.find_first_of(L" \t\"") == std::wstring::npos) return value;
+	// An empty argument must still occupy an argv slot, or every later position shifts.
+	if (!value.empty() && value.find_first_of(L" \t\"") == std::wstring::npos) return value;
 	std::wstring out = L"\"";
 	size_t slashes = 0;
 	for (wchar_t ch : value) {
@@ -598,21 +603,84 @@ bool writeJournalLine(std::ofstream& journal, const std::wstring& value) {
 	return journal.good();
 }
 
+constexpr wchar_t REMOVE_ACE_PREFIX[] = L"REMOVE-ACE:";
+
+bool openForDacl(const std::wstring& path, DWORD access, Handle& out) {
+	out.reset(CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+	return out.value != INVALID_HANDLE_VALUE;
+}
+
+// Writes one object's DACL through SetKernelObjectSecurity, which does not walk descendants: the
+// cost is O(1) regardless of how large the tree under the path is. Protection and auto-inherit
+// control bits are carried over from the descriptor the DACL was read from.
+bool writeDaclInPlace(HANDLE file, PACL dacl, SECURITY_DESCRIPTOR_CONTROL control) {
+	SECURITY_DESCRIPTOR descriptor{};
+	if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+		!SetSecurityDescriptorDacl(&descriptor, TRUE, dacl, FALSE)) return false;
+	const SECURITY_DESCRIPTOR_CONTROL bits = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+	if (!SetSecurityDescriptorControl(&descriptor, bits, control & bits)) return false;
+	return SetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, &descriptor) != FALSE;
+}
+
+// Removes every explicit (non-inherited) ACCESS_ALLOWED ACE for sidString from path, leaving the
+// rest of the DACL as it is now. Concurrent helpers that add their own ACEs to the same ancestor
+// therefore never erase each other's grants, which a whole-DACL snapshot restore would.
+bool removeSidAceInPlace(const std::wstring& path, const std::wstring& sidString) {
+	PSID sid = nullptr;
+	if (!ConvertStringSidToSidW(sidString.c_str(), &sid)) return false;
+	std::unique_ptr<void, decltype(&LocalFree)> sidGuard(sid, &LocalFree);
+	Handle file;
+	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, file)) return false;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	const DWORD status = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+		nullptr, &dacl, nullptr, &descriptor);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> descriptorGuard(descriptor, &LocalFree);
+	if (!dacl) return true;
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	std::vector<unsigned char> storage(dacl->AclSize);
+	PACL next = reinterpret_cast<PACL>(storage.data());
+	if (!InitializeAcl(next, static_cast<DWORD>(storage.size()), dacl->AclRevision)) return false;
+	bool removed = false;
+	for (DWORD index = 0; index < dacl->AceCount; ++index) {
+		void* rawAce = nullptr;
+		if (!GetAce(dacl, index, &rawAce)) return false;
+		const auto* header = static_cast<ACE_HEADER*>(rawAce);
+		if (header->AceType == ACCESS_ALLOWED_ACE_TYPE && (header->AceFlags & INHERITED_ACE) == 0 &&
+			EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(rawAce)->SidStart), sid)) {
+			removed = true;
+			continue;
+		}
+		if (!AddAce(next, dacl->AclRevision, MAXDWORD, rawAce, header->AceSize)) return false;
+	}
+	return !removed || writeDaclInPlace(file, next, control);
+}
+
+bool restoreSavedDacl(const SavedSecurity& record) {
+	if (record.removeAceOnly) return removeSidAceInPlace(record.path, record.sidString);
+	const SECURITY_INFORMATION daclProtection = record.daclProtected
+		? PROTECTED_DACL_SECURITY_INFORMATION
+		: UNPROTECTED_DACL_SECURITY_INFORMATION;
+	const DWORD status = SetNamedSecurityInfoW(const_cast<LPWSTR>(record.path.c_str()),
+		SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | daclProtection, nullptr, nullptr, record.dacl,
+		nullptr);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	return true;
+}
+
 LocalAuthorityCleanupResult restoreMaterializedAuthority(Profile& profile, AclScope& aclScope) {
 	for (auto it = aclScope.saved.rbegin(); it != aclScope.saved.rend(); ++it) {
-		SavedSecurity& record = **it;
-		const SECURITY_INFORMATION daclProtection = record.daclProtected
-			? PROTECTED_DACL_SECURITY_INFORMATION
-			: UNPROTECTED_DACL_SECURITY_INFORMATION;
-		const DWORD status = SetNamedSecurityInfoW(const_cast<LPWSTR>(record.path.c_str()),
-			SE_FILE_OBJECT,
-			OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-				daclProtection,
-			record.owner, record.group, record.dacl, nullptr);
-		if (status != ERROR_SUCCESS) {
-			SetLastError(status);
-			return LocalAuthorityCleanupResult::AclRestoreFailed;
-		}
+		if (!restoreSavedDacl(**it)) return LocalAuthorityCleanupResult::AclRestoreFailed;
 	}
 	aclScope.saved.clear();
 
@@ -673,10 +741,14 @@ bool persistAuthorityJournal(const Profile& profile, const AclScope& scope,
 		writeJournalLine(journal, profile.name);
 	for (const auto& record : scope.saved) {
 		if (!complete) break;
+		if (record->removeAceOnly) {
+			complete = writeJournalLine(journal, record->path) &&
+				writeJournalLine(journal, std::wstring(REMOVE_ACE_PREFIX) + record->sidString);
+			continue;
+		}
 		LPWSTR sddl = nullptr;
 		if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(record->descriptor, SDDL_REVISION_1,
-			OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &sddl,
-			nullptr)) {
+			DACL_SECURITY_INFORMATION, &sddl, nullptr)) {
 			complete = false;
 			break;
 		}
@@ -693,20 +765,29 @@ bool persistAuthorityJournal(const Profile& profile, const AclScope& scope,
 	return false;
 }
 
+// Journal authority lines are either a DACL SDDL to write back, or REMOVE-ACE:<sid> for an in-place
+// grant. Journals written before DACL-only restore also carry O:/G: sections; those are ignored so
+// recovery never needs ownership or SeRestorePrivilege.
 bool restoreSecurityFromSddl(const std::wstring& path, const std::wstring& sddl) {
+	const size_t prefixLength = wcslen(REMOVE_ACE_PREFIX);
+	if (sddl.compare(0, prefixLength, REMOVE_ACE_PREFIX) == 0) {
+		return removeSidAceInPlace(path, sddl.substr(prefixLength));
+	}
 	PSECURITY_DESCRIPTOR descriptor = nullptr;
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
 		&descriptor, nullptr)) return false;
-	PSID owner = nullptr, group = nullptr;
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
 	PACL dacl = nullptr;
 	BOOL present = FALSE, defaulted = FALSE;
-	GetSecurityDescriptorOwner(descriptor, &owner, &defaulted);
-	GetSecurityDescriptorGroup(descriptor, &group, &defaulted);
-	GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted);
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) ||
+		!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	const SECURITY_INFORMATION protection = (control & SE_DACL_PROTECTED) != 0
+		? PROTECTED_DACL_SECURITY_INFORMATION
+		: UNPROTECTED_DACL_SECURITY_INFORMATION;
 	const DWORD status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
-		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, owner,
-		group, present ? dacl : nullptr, nullptr);
-	LocalFree(descriptor);
+		DACL_SECURITY_INFORMATION | protection, nullptr, nullptr, present ? dacl : nullptr, nullptr);
 	if (status != ERROR_SUCCESS) {
 		SetLastError(status);
 		return false;
@@ -1085,6 +1166,20 @@ bool recoverStaleAuthority(const std::wstring& namespaceValue) {
 		if (!recoveryLock) return false;
 		AuthorityJournal journal;
 		if (!readAuthorityJournal(path, journal)) return false;
+		if (journal.state == AuthorityJournalState::Transferring && journal.watcherPid == 0 &&
+			journal.watcherCreationTime == 0 &&
+			!isProcessIdentityAlive(journal.ownerPid, journal.ownerCreationTime) &&
+			journal.childPid != 0 && journal.childCreationTime != 0 &&
+			!isProcessIdentityAlive(journal.childPid, journal.childCreationTime)) {
+			// Owner died before any watcher was published, and the child is gone too: nothing can
+			// still hold the authority, so the journal is recoverable.
+			if (!rewriteAuthorityJournal(path, journal, AuthorityJournalState::Recoverable, 0, 0, 0, 0,
+				journal.childPid, journal.childCreationTime, true)) return false;
+			AuthorityJournal recoverable;
+			if (!readAuthorityJournal(path, recoverable)) return false;
+			if (!cleanupRecoverableAuthorityLocked(path, recoverable)) return false;
+			continue;
+		}
 		if (journal.state != AuthorityJournalState::Recoverable) {
 			reportStaleAuthorityDiagnostic(path, journal);
 			continue;
@@ -1109,6 +1204,13 @@ bool isReparsePoint(const std::wstring& path) {
 	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
+bool scopeHasPath(const AclScope& scope, const std::wstring& path) {
+	for (const auto& record : scope.saved) {
+		if (_wcsicmp(record->path.c_str(), path.c_str()) == 0) return true;
+	}
+	return false;
+}
+
 bool saveAndApplyAcl(const std::wstring& rawPath, PSID sid, DWORD accessMask, ACCESS_MODE mode,
 	DWORD inheritance, AclScope& scope) {
 	const std::wstring path = fullPath(rawPath);
@@ -1116,15 +1218,21 @@ bool saveAndApplyAcl(const std::wstring& rawPath, PSID sid, DWORD accessMask, AC
 		SetLastError(ERROR_ACCESS_DENIED);
 		return false;
 	}
+	// The first snapshot of a path is the pre-helper DACL; restoring it once is enough. A root that
+	// repeats (policy cwd == spawn cwd) still gets the ACE applied but no second snapshot.
+	const bool alreadySaved = scopeHasPath(scope, path);
 	auto record = std::make_unique<SavedSecurity>();
 	record->path = path;
-	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
-		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-		&record->owner, &record->group, &record->dacl, nullptr, &record->descriptor);
+	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+		nullptr, nullptr, &record->dacl, nullptr, &record->descriptor);
 	if (status != ERROR_SUCCESS) {
 		SetLastError(status);
 		return false;
 	}
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(record->descriptor, &control, &revision)) return false;
+	record->daclProtected = (control & SE_DACL_PROTECTED) != 0;
 	EXPLICIT_ACCESSW entry{};
 	entry.grfAccessPermissions = accessMask;
 	entry.grfAccessMode = mode;
@@ -1145,7 +1253,7 @@ bool saveAndApplyAcl(const std::wstring& rawPath, PSID sid, DWORD accessMask, AC
 		SetLastError(status);
 		return false;
 	}
-	scope.saved.push_back(std::move(record));
+	if (!alreadySaved) scope.saved.push_back(std::move(record));
 	return true;
 }
 
@@ -1192,9 +1300,8 @@ bool saveAndProtectGitControlSurface(const std::wstring& rawPath, PSID sid, DWOR
 	}
 	auto record = std::make_unique<SavedSecurity>();
 	record->path = path;
-	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
-		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-		&record->owner, &record->group, &record->dacl, nullptr, &record->descriptor);
+	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+		nullptr, nullptr, &record->dacl, nullptr, &record->descriptor);
 	if (status != ERROR_SUCCESS) {
 		SetLastError(status);
 		return false;
@@ -1809,6 +1916,12 @@ int selfTestAuthorityJournal() {
 		if (!roundTrips(candidate, true)) return code;
 		++code;
 	}
+	AuthorityJournal removeAce = recoverable;
+	removeAce.authorityLines = {
+		L"C:\\authority-self-test-ancestor", L"REMOVE-ACE:S-1-15-2-1",
+	};
+	if (!roundTrips(removeAce, false)) return code;
+	++code;
 
 	if (!writeLegacyJournal(active)) return code++;
 	AuthorityJournal parsedActive;
@@ -1956,16 +2069,31 @@ int inspectCleanupFatal(const wchar_t* phase, unsigned long status) {
 
 }  // namespace
 
-// The null device's DACL grants Everyone read/write but carries no ALL APPLICATION PACKAGES ACE,
-// so the AppContainer half of the lowbox access check refuses every open of NUL. Git opens
-// /dev/null (NUL) unconditionally at startup, so without this no git command runs in the lowbox.
-// Grant ALL APPLICATION PACKAGES the read/write the DACL already gives Everyone. NUL stores
-// nothing and reads as EOF, so the ACE adds no filesystem authority. It lives on the in-memory
-// device object until reboot, which makes the grant idempotent and shared by concurrent helpers;
-// a DACL that already carries it is left untouched. Changing the DACL needs WRITE_DAC, which the
-// device's BUILTIN\Administrators owner holds only in an elevated token: an unelevated helper
-// leaves the platform default in place and the child sees NUL refused as before.
+// Host grants. Two device objects refuse every AppContainer open by default:
+//  - \\.\NUL: Everyone may read/write, but no ALL APPLICATION PACKAGES ACE exists on some builds
+//    (Server 2022; Windows 11 26H2 client already carries it). Git opens /dev/null unconditionally
+//    at startup, so without the ACE no git command runs (#331).
+//  - \\.\MountPointManager: GetFinalPathNameByHandleW(VOLUME_NAME_DOS), which Git for Windows'
+//    getcwd uses, asks the mount manager for the DOS volume name. Without access the call fails
+//    with ERROR_ACCESS_DENIED and git reports "Unable to read current working directory" (#338).
+//    The grant is FILE_GENERIC_EXECUTE (FX), the mask Everyone and Restricted already hold.
+// Two directories also block path resolution for profiles rooted under C:\Users\<user>:
+// <SystemDrive>:\ and <SystemDrive>:\Users are owned by TrustedInstaller/SYSTEM, so an unelevated
+// per-spawn grantAncestorTraverse cannot add its ACE. setup-host adds one non-inheritable
+// list/traverse ACE for ALL APPLICATION PACKAGES on each, which grantAncestorTraverse then finds.
+// Device ACEs live until reboot; directory ACEs persist. Writing them needs WRITE_DAC, which
+// BUILTIN\Administrators holds only in an elevated token. An unelevated helper records missing
+// grants in readiness JSON instead of failing silently; `bound-lowbox setup-host` (run elevated,
+// or by the boot-time task `boundless --setup-sandbox` registers) adds them, and `check-host`
+// reports their state without mutating anything.
 constexpr DWORD nullDeviceAppContainerAccess = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+constexpr DWORD mountManagerAppContainerAccess = FILE_GENERIC_EXECUTE;
+// List-only rights an AppContainer needs on each ancestor of a granted root so path resolution
+// (GetLongPathNameW, getcwd) can walk it. No inheritance: children of the ancestor are untouched.
+constexpr DWORD ancestorTraverseAccess =
+	FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+std::vector<std::wstring> missingGrants;
 
 bool daclGrantsSid(PACL dacl, PSID sid, DWORD mask) {
 	if (!dacl) return true;
@@ -1981,40 +2109,207 @@ bool daclGrantsSid(PACL dacl, PSID sid, DWORD mask) {
 	return false;
 }
 
-void ensureNullDeviceAppContainerAccess() {
+enum class DeviceGrant { Present, Granted, Missing };
+
+const char* deviceGrantName(DeviceGrant grant) {
+	return grant == DeviceGrant::Present ? "present" : grant == DeviceGrant::Granted ? "granted" : "missing";
+}
+
+DeviceGrant ensureDeviceAppContainerAccess(const wchar_t* device, DWORD mask, bool mutate) {
 	std::vector<unsigned char> allApplicationPackagesStorage;
 	PSID allApplicationPackages = nullptr;
 	if (!createWellKnownSidBuffer(WinBuiltinAnyPackageSid, allApplicationPackagesStorage,
-		allApplicationPackages)) return;
+		allApplicationPackages)) return DeviceGrant::Missing;
 	const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-	Handle device;
-	device.value = CreateFileW(L"\\\\.\\NUL", READ_CONTROL | WRITE_DAC, share, nullptr, OPEN_EXISTING,
-		0, nullptr);
-	const bool canWriteDacl = device.value != INVALID_HANDLE_VALUE;
+	Handle handle;
+	bool canWriteDacl = false;
+	if (mutate) {
+		handle.value = CreateFileW(device, READ_CONTROL | WRITE_DAC, share, nullptr, OPEN_EXISTING, 0, nullptr);
+		canWriteDacl = handle.value != INVALID_HANDLE_VALUE;
+	}
 	if (!canWriteDacl) {
-		device.value = CreateFileW(L"\\\\.\\NUL", READ_CONTROL, share, nullptr, OPEN_EXISTING, 0, nullptr);
-		if (device.value == INVALID_HANDLE_VALUE) return;
+		handle.value = CreateFileW(device, READ_CONTROL, share, nullptr, OPEN_EXISTING, 0, nullptr);
+		if (handle.value == INVALID_HANDLE_VALUE) return DeviceGrant::Missing;
 	}
 	PACL dacl = nullptr;
 	PSECURITY_DESCRIPTOR descriptor = nullptr;
-	if (GetSecurityInfo(device, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
-		nullptr, &descriptor) != ERROR_SUCCESS) return;
-	if (canWriteDacl && !daclGrantsSid(dacl, allApplicationPackages, nullDeviceAppContainerAccess)) {
-		EXPLICIT_ACCESS_W access{};
-		access.grfAccessPermissions = nullDeviceAppContainerAccess;
-		access.grfAccessMode = GRANT_ACCESS;
-		access.grfInheritance = NO_INHERITANCE;
-		access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-		access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-		access.Trustee.ptstrName = static_cast<LPWSTR>(allApplicationPackages);
-		PACL next = nullptr;
-		if (SetEntriesInAclW(1, &access, dacl, &next) == ERROR_SUCCESS) {
-			SetSecurityInfo(device, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, next,
-				nullptr);
-			LocalFree(next);
+	if (GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+		nullptr, &descriptor) != ERROR_SUCCESS) return DeviceGrant::Missing;
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	if (daclGrantsSid(dacl, allApplicationPackages, mask)) return DeviceGrant::Present;
+	if (!canWriteDacl) return DeviceGrant::Missing;
+	EXPLICIT_ACCESS_W access{};
+	access.grfAccessPermissions = mask;
+	access.grfAccessMode = GRANT_ACCESS;
+	access.grfInheritance = NO_INHERITANCE;
+	access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+	access.Trustee.ptstrName = static_cast<LPWSTR>(allApplicationPackages);
+	PACL next = nullptr;
+	if (SetEntriesInAclW(1, &access, dacl, &next) != ERROR_SUCCESS) return DeviceGrant::Missing;
+	const DWORD status = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+		nullptr, next, nullptr);
+	LocalFree(next);
+	return status == ERROR_SUCCESS ? DeviceGrant::Granted : DeviceGrant::Missing;
+}
+
+DeviceGrant ensureDirectoryAppContainerTraverse(const std::wstring& path, bool mutate) {
+	std::vector<unsigned char> allApplicationPackagesStorage;
+	PSID allApplicationPackages = nullptr;
+	if (!createWellKnownSidBuffer(WinBuiltinAnyPackageSid, allApplicationPackagesStorage,
+		allApplicationPackages)) return DeviceGrant::Missing;
+	Handle handle;
+	bool canWriteDacl = mutate && openForDacl(path, READ_CONTROL | WRITE_DAC, handle);
+	if (!canWriteDacl && !openForDacl(path, READ_CONTROL, handle)) return DeviceGrant::Missing;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	if (GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+		nullptr, &descriptor) != ERROR_SUCCESS) return DeviceGrant::Missing;
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	if (daclGrantsSid(dacl, allApplicationPackages, ancestorTraverseAccess)) return DeviceGrant::Present;
+	if (!canWriteDacl) return DeviceGrant::Missing;
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return DeviceGrant::Missing;
+	EXPLICIT_ACCESS_W access{};
+	access.grfAccessPermissions = ancestorTraverseAccess;
+	access.grfAccessMode = GRANT_ACCESS;
+	access.grfInheritance = NO_INHERITANCE;
+	access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+	access.Trustee.ptstrName = static_cast<LPWSTR>(allApplicationPackages);
+	PACL next = nullptr;
+	if (SetEntriesInAclW(1, &access, dacl, &next) != ERROR_SUCCESS) return DeviceGrant::Missing;
+	const bool written = writeDaclInPlace(handle, next, control);
+	LocalFree(next);
+	return written ? DeviceGrant::Granted : DeviceGrant::Missing;
+}
+
+std::wstring systemDrive() {
+	wchar_t drive[MAX_PATH]{};
+	const DWORD length = GetEnvironmentVariableW(L"SystemDrive", drive, MAX_PATH);
+	if (!length || length >= MAX_PATH) return L"C:";
+	return std::wstring(drive, length);
+}
+
+struct HostGrants {
+	DeviceGrant nul;
+	DeviceGrant mountPointManager;
+	DeviceGrant systemDriveRoot;
+	DeviceGrant usersRoot;
+};
+
+HostGrants ensureHostDeviceGrants(bool mutate) {
+	const std::wstring drive = systemDrive();
+	const std::wstring users = drive + L"\\Users";
+	const DWORD usersAttributes = GetFileAttributesW(users.c_str());
+	const bool usersExists = usersAttributes != INVALID_FILE_ATTRIBUTES &&
+		(usersAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+	return {
+		ensureDeviceAppContainerAccess(L"\\\\.\\NUL", nullDeviceAppContainerAccess, mutate),
+		ensureDeviceAppContainerAccess(L"\\\\.\\MountPointManager", mountManagerAppContainerAccess,
+			mutate),
+		ensureDirectoryAppContainerTraverse(drive + L"\\", mutate),
+		usersExists ? ensureDirectoryAppContainerTraverse(users, mutate) : DeviceGrant::Present,
+	};
+}
+
+int reportHostGrants(const HostGrants& grants) {
+	const bool ok = grants.nul != DeviceGrant::Missing && grants.mountPointManager != DeviceGrant::Missing &&
+		grants.systemDriveRoot != DeviceGrant::Missing && grants.usersRoot != DeviceGrant::Missing;
+	std::cout << "{\"ok\":" << (ok ? "true" : "false") << ",\"nul\":\"" << deviceGrantName(grants.nul)
+		<< "\",\"mountPointManager\":\"" << deviceGrantName(grants.mountPointManager)
+		<< "\",\"systemDriveRoot\":\"" << deviceGrantName(grants.systemDriveRoot)
+		<< "\",\"usersRoot\":\"" << deviceGrantName(grants.usersRoot) << "\"}" << std::endl;
+	return ok ? 0 : 3;
+}
+
+// Grants the profile list-only access on one ancestor of a writable root, in place (O(1), no
+// descendant walk). Ancestors the caller cannot WRITE_DAC (C:\, C:\Users on a default install) are
+// recorded as missing grants rather than failing the spawn: commands that never resolve the full
+// path still work, and the operator sees which directory blocks git.
+void grantAncestorTraverse(const std::wstring& path, PSID sid, const std::wstring& sidString,
+	PSID allApplicationPackages, AclScope& scope) {
+	if (scopeHasPath(scope, path) || isReparsePoint(path)) return;
+	Handle file;
+	if (!openForDacl(path, READ_CONTROL, file)) {
+		missingGrants.push_back(L"ancestor:" + path);
+		return;
+	}
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	if (GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+		nullptr, &descriptor) != ERROR_SUCCESS) {
+		missingGrants.push_back(L"ancestor:" + path);
+		return;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	if (daclGrantsSid(dacl, allApplicationPackages, ancestorTraverseAccess)) return;
+	Handle writable;
+	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) {
+		missingGrants.push_back(L"ancestor:" + path);
+		return;
+	}
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+		missingGrants.push_back(L"ancestor:" + path);
+		return;
+	}
+	EXPLICIT_ACCESS_W access{};
+	access.grfAccessPermissions = ancestorTraverseAccess;
+	access.grfAccessMode = GRANT_ACCESS;
+	access.grfInheritance = NO_INHERITANCE;
+	access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	access.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+	access.Trustee.ptstrName = static_cast<LPWSTR>(sid);
+	PACL next = nullptr;
+	if (SetEntriesInAclW(1, &access, dacl, &next) != ERROR_SUCCESS) {
+		missingGrants.push_back(L"ancestor:" + path);
+		return;
+	}
+	const bool written = writeDaclInPlace(writable, next, control);
+	LocalFree(next);
+	if (!written) {
+		missingGrants.push_back(L"ancestor:" + path);
+		return;
+	}
+	auto record = std::make_unique<SavedSecurity>();
+	record->path = path;
+	record->removeAceOnly = true;
+	record->sidString = sidString;
+	scope.saved.push_back(std::move(record));
+}
+
+bool grantAncestorsOfRoots(const std::vector<std::wstring>& roots, PSID sid, AclScope& scope) {
+	std::vector<unsigned char> allApplicationPackagesStorage;
+	PSID allApplicationPackages = nullptr;
+	if (!createWellKnownSidBuffer(WinBuiltinAnyPackageSid, allApplicationPackagesStorage,
+		allApplicationPackages)) return false;
+	LPWSTR sidText = nullptr;
+	if (!ConvertSidToStringSidW(sid, &sidText)) return false;
+	const std::wstring sidString = sidText;
+	LocalFree(sidText);
+	for (const auto& raw : roots) {
+		std::wstring path = fullPath(raw);
+		while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+		for (size_t slash = path.find_last_of(L'\\'); slash != std::wstring::npos && slash >= 2;
+			slash = path.find_last_of(L'\\', slash - 1)) {
+			const std::wstring ancestor = path.substr(0, slash == 2 ? 3 : slash);
+			grantAncestorTraverse(ancestor, sid, sidString, allApplicationPackages, scope);
+			if (slash == 2) break;
 		}
 	}
-	LocalFree(descriptor);
+	return true;
+}
+
+std::string missingGrantsJson() {
+	std::string out = "[";
+	for (size_t i = 0; i < missingGrants.size(); ++i) {
+		if (i) out += ",";
+		out += "\"" + jsonEscape(utf8(missingGrants[i])) + "\"";
+	}
+	return out + "]";
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -2043,6 +2338,38 @@ int wmain(int argc, wchar_t** argv) {
 	}
 	if (argc == 2 && std::wstring(argv[1]) == L"self-test-authority-journal") {
 		return selfTestAuthorityJournal();
+	}
+	if (argc == 2 && std::wstring(argv[1]) == L"self-test-quote-argument") {
+		// Each case is what CreateProcessW's command-line parser must split back into the
+		// original argument; the empty string has to keep its argv slot.
+		const std::pair<std::wstring, std::wstring> cases[] = {
+			{L"", L"\"\""},
+			{L"plain", L"plain"},
+			{L"two words", L"\"two words\""},
+			{L"say \"hi\"", L"\"say \\\"hi\\\"\""},
+			{L"C:\\dir with space\\", L"\"C:\\dir with space\\\\\""},
+		};
+		for (const auto& [input, expected] : cases) {
+			if (quoteArgument(input) != expected) {
+				std::wcerr << L"quoteArgument mismatch for [" << input << L"]: " << quoteArgument(input)
+					<< std::endl;
+				std::cout << "{\"ok\":false}" << std::endl;
+				return 1;
+			}
+		}
+		std::cout << "{\"ok\":true}" << std::endl;
+		return 0;
+	}
+	if (argc == 2 && std::wstring(argv[1]) == L"setup-host") {
+		return reportHostGrants(ensureHostDeviceGrants(true));
+	}
+	if ((argc == 2 || (argc == 4 && std::wstring(argv[2]) == L"--test-namespace")) &&
+		std::wstring(argv[1]) == L"cleanup-stale") {
+		if (argc == 4) testNamespace = argv[3];
+		return recoverStaleAuthority(testNamespace) ? 0 : 125;
+	}
+	if (argc == 2 && std::wstring(argv[1]) == L"check-host") {
+		return reportHostGrants(ensureHostDeviceGrants(false));
 	}
 	if ((argc == 6 || argc == 8) && std::wstring(argv[1]) == L"inspect-cleanup" &&
 		std::wstring(argv[2]) == L"--profile" && std::wstring(argv[4]) == L"--path" &&
@@ -2135,7 +2462,10 @@ int wmain(int argc, wchar_t** argv) {
 		if (!parseInheritedHandle(argv[9], job) || !parseInheritedHandle(argv[11], child) ||
 			!parseInheritedHandle(argv[13], controlRead) || !parseInheritedHandle(argv[15], reportWrite) ||
 			!parseInheritedHandle(argv[17], ready) || !parseInheritedHandle(argv[19], authority) ||
-			!parseInheritedHandle(argv[21], authorityArmed)) return 125;
+			!parseInheritedHandle(argv[21], authorityArmed)) {
+			std::wcerr << L"bound-lowbox cleanup-watch: invalid inherited handle argument" << std::endl;
+			return 125;
+		}
 		return runCleanupWatcher(argv[3], wcstoul(argv[5], nullptr, 10),
 			_wcstoui64(argv[7], nullptr, 10), job, child, controlRead, reportWrite, ready, authority,
 			authorityArmed);
@@ -2143,15 +2473,30 @@ int wmain(int argc, wchar_t** argv) {
 
 	std::wstring cwd, shell, shellFlag, command, network;
 	std::vector<std::wstring> writable, gitProtected;
+	for (int index = 1; index + 1 < argc; ++index) {
+		if (std::wstring(argv[index]) == L"--control-handle") {
+			parseControlFd(argv[index + 1], controlHandle);
+			break;
+		}
+	}
 	if (!parseArguments(argc, argv, controlHandle, cwd, shell, shellFlag, command, network, writable,
 		gitProtected, testNamespace)) {
-		return 125;
+		// Exit 125 used to be silent here. Name the failure on stderr, and on the control pipe when
+		// --control-handle parsed, so the caller sees a protocol failure instead of a bare exit code.
+		std::wcerr << L"bound-lowbox: invalid arguments; usage: bound-lowbox spawn --control-handle <fd> "
+			L"--cwd <dir> --shell <exe> --shell-flag <flag> --command <cmd> --network open|blocked "
+			L"--writable <dir>... [--git-protected <path>...] | setup-host | check-host" << std::endl;
+		return fail("LOWBOX_ARGUMENTS", L"parseArguments", ERROR_INVALID_PARAMETER);
 	}
 	if (!recoverStaleAuthority(testNamespace)) {
 		return fail("LOWBOX_STALE_AUTHORITY", L"recoverAuthorityJournal");
 	}
 
-	ensureNullDeviceAppContainerAccess();
+	const HostGrants hostGrants = ensureHostDeviceGrants(true);
+	if (hostGrants.nul == DeviceGrant::Missing) missingGrants.push_back(L"device:NUL");
+	if (hostGrants.mountPointManager == DeviceGrant::Missing) {
+		missingGrants.push_back(L"device:MountPointManager");
+	}
 
 	Profile profile;
 	if (!createProfile(profile)) return fail("LOWBOX_PROFILE", L"CreateAppContainerProfile");
@@ -2170,6 +2515,11 @@ int wmain(int argc, wchar_t** argv) {
 			return failAfterCheckedLocalAuthorityCleanup("LOWBOX_GIT_ACL",
 				L"SetNamedSecurityInfoW(git-protected)", win32, profile, aclScope);
 		}
+	}
+	if (!grantAncestorsOfRoots(writable, profile.sid, aclScope)) {
+		const DWORD win32 = GetLastError();
+		return failAfterCheckedLocalAuthorityCleanup("LOWBOX_ANCESTOR_ACL", L"grantAncestorsOfRoots",
+			win32, profile, aclScope);
 	}
 
 	Handle stdoutRead, stdoutWrite, stderrRead, stderrWrite, stdinNull;
@@ -2386,7 +2736,8 @@ int wmain(int argc, wchar_t** argv) {
 	wchar_t failAfterWatcher[2]{};
 	if (GetEnvironmentVariableW(L"BOUND_LOWBOX_TEST_FAIL_AFTER_WATCHER", failAfterWatcher, 2) > 0) {
 		writeControl("{\"ok\":true,\"pid\":" + std::to_string(process.dwProcessId) +
-			",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\"}");
+			",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"missingGrants\":" +
+			missingGrantsJson() + "}");
 		Sleep(250);
 		requestArmedWatcherCancelAndObserve();
 	}
@@ -2428,7 +2779,8 @@ int wmain(int argc, wchar_t** argv) {
 	}
 	childThread.reset();
 	writeControl("{\"ok\":true,\"pid\":" + std::to_string(process.dwProcessId) +
-		",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\"}");
+		",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"missingGrants\":" +
+		missingGrantsJson() + "}");
 
 	WatcherTerminalReport report{};
 	const WatcherTerminalStatus watcherStatus = awaitArmedWatcherTerminalStatus(report);

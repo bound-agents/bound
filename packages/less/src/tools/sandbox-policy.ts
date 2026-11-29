@@ -526,15 +526,37 @@ export function computeGitProtectedPaths(
  * `git commit` dies at the first commit. We return BOTH the per-worktree gitdir
  * and the shared commondir.
  *
- * Resolved by reading files (the `.git` pointer and the `commondir` file) rather
- * than spawning `git rev-parse` — no subprocess, works even when git isn't on
- * PATH, and stays a pure fs read like the rest of this module. A normal checkout
- * (`.git` is a directory) and a cwd with no `.git` at all both return `[]`.
+ * Resolved by spawning `git -C <cwd> rev-parse --git-dir --git-common-dir` and
+ * canonicalizing both paths. Returns `undefined` when git fails or when cwd is
+ * not a linked worktree (a normal checkout, or no repository at all).
  */
+/**
+ * Repository-selecting variables a parent git (e.g. a hook running this process)
+ * exports. Inherited, they make `git -C <cwd>` describe the parent's repository
+ * instead of cwd's.
+ */
+const GIT_REPO_ENV = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_NAMESPACE",
+	"GIT_PREFIX",
+];
+
+function gitDiscoveryEnv(): NodeJS.ProcessEnv {
+	const env = { ...process.env };
+	for (const key of GIT_REPO_ENV) delete env[key];
+	return env;
+}
+
 function captureGitWorktreeMetadata(cwd: string): GitWorktreeMetadata | undefined {
 	try {
+		const env = gitDiscoveryEnv();
 		const discovery = spawnSync("git", ["-C", cwd, "rev-parse", "--git-dir", "--git-common-dir"], {
 			encoding: "utf8",
+			env,
 		});
 		if (discovery.status !== 0) return undefined;
 		const [rawGitdir, rawCommonDir] = discovery.stdout.trim().split(/\r?\n/);
@@ -559,6 +581,7 @@ function captureGitWorktreeMetadata(cwd: string): GitWorktreeMetadata | undefine
 		// config.worktree overrides) and normalize the path before tools run.
 		const hooksPath = spawnSync("git", ["-C", cwd, "config", "--path", "--get", "core.hooksPath"], {
 			encoding: "utf8",
+			env,
 		});
 		if (hooksPath.status === 0 && hooksPath.stdout.trim()) {
 			try {

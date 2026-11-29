@@ -363,7 +363,7 @@ This runs a full SQLite `VACUUM` against `data/` in the current directory, the d
 ## `boundless`
 
 ```text
-boundless [--attach thread-id] [--url url] [--acp]
+boundless [--attach thread-id] [--url url] [--acp] [--setup-sandbox] [--uninstall-sandbox-setup]
 ```
 
 | Option | Purpose |
@@ -371,6 +371,8 @@ boundless [--attach thread-id] [--url url] [--acp]
 | `--attach thread-id` | Attach to an existing thread |
 | `--url url` | Override the configured web API and UI server URL for this run |
 | `--acp` | Run as an ACP server over standard input and output |
+| `--setup-sandbox` | Windows, elevated: grant the lowbox `NUL` and `MountPointManager` (`FX`) device access plus non-inheritable traverse on `<SystemDrive>:\` and `<SystemDrive>:\Users`, and register the `BoundLowboxHostSetup` boot task |
+| `--uninstall-sandbox-setup` | Windows, elevated: remove the boot task and the helper copy under `%ProgramFiles%\bound` |
 
 See [Use the `boundless` terminal client](/bound/guides/boundless/) for filesystem access,
 status output, and editor configuration.
