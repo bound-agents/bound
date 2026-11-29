@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Advisory } from "@bound/shared";
+	import { type Advisory, type AdvisorySeverity, advisorySeverity } from "@bound/shared";
 	import { onDestroy, onMount, untrack } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import Page from "../components/Page.svelte";
@@ -25,19 +25,11 @@
 
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 
-	type Severity = "warn" | "info";
-
-	// Map Advisory.type → severity token. The prototype had "err" too, but the
-	// production enum is just (info, warn), matching Service Advisory / Notice.
-	function severityOf(a: Advisory): Severity {
-		const t = a.type as string;
-		if (t === "warn" || t === "warning" || t === "alert") return "warn";
-		return "info";
-	}
-
-	const SEV_LABEL: Record<Severity, { accent: string; label: string }> = {
-		warn: { accent: "var(--warn)", label: "Service Advisory" },
-		info: { accent: "var(--line-T)", label: "Notice" },
+	// Card accent from the shared type -> severity mapping (#343): red for
+	// advisories that need the operator, yellow for friction entries.
+	const SEV_LABEL: Record<AdvisorySeverity, { accent: string; label: string }> = {
+		red: { accent: "var(--err)", label: "Service Advisory" },
+		yellow: { accent: "var(--warn)", label: "Friction" },
 	};
 
 	async function loadAdvisories(): Promise<void> {
@@ -223,7 +215,7 @@
 
 			<div class="adv-list">
 				{#each unresolved as adv (adv.id)}
-					{@const sev = SEV_LABEL[severityOf(adv)]}
+					{@const sev = SEV_LABEL[advisorySeverity(adv.type)]}
 					{@const expanded = expandedId === adv.id}
 					{@const dimmed = adv.status === "dismissed" || adv.status === "applied"}
 					<div class="adv-card" class:dimmed>
@@ -397,7 +389,7 @@
 					{#if resolvedExpanded}
 						<div class="adv-list resolved-list">
 							{#each resolved as adv (adv.id)}
-								{@const sev = SEV_LABEL[severityOf(adv)]}
+								{@const sev = SEV_LABEL[advisorySeverity(adv.type)]}
 								{@const expanded = expandedId === adv.id}
 								<div class="adv-card dimmed">
 									<div class="sev-bar" style="background: {sev.accent}"></div>

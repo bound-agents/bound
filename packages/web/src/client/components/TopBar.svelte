@@ -22,13 +22,13 @@
 		{ hash: "#/settings/models", route: "09", label: "Models" },
 	];
 
-	let advisoryCount = $state(0);
+	let advisoryCount = $state({ red: 0, yellow: 0 });
 	let advisoryPollInterval: ReturnType<typeof setInterval> | null = null;
 
 	async function loadAdvisoryCount(): Promise<void> {
 		try {
 			const data = await client.countAdvisories();
-			advisoryCount = data.count;
+			advisoryCount = { red: data.red ?? 0, yellow: data.yellow ?? 0 };
 		} catch {
 			// Ignore count fetch errors
 		}
@@ -91,8 +91,17 @@
 			<a class="nav-btn" href={item.hash} class:active>
 				<span class="route">{item.route}</span>
 				<span class="label">{item.label}</span>
-				{#if item.hash === "#/advisories" && advisoryCount > 0}
-					<span class="count"><span class="count-inner">{advisoryCount}</span></span>
+				{#if item.hash === "#/advisories"}
+					{#if advisoryCount.red > 0}
+						<span class="count count-red" title="Advisories that need you"
+							><span class="count-inner">{advisoryCount.red}</span></span
+						>
+					{/if}
+					{#if advisoryCount.yellow > 0}
+						<span class="count count-yellow" title="Untriaged friction"
+							><span class="count-inner">{advisoryCount.yellow}</span></span
+						>
+					{/if}
 				{/if}
 				{#if active}
 					<span class="active-rail"></span>
@@ -215,6 +224,11 @@
 		border-radius: 999px;
 		font-variant-numeric: tabular-nums lining-nums;
 		box-sizing: border-box;
+	}
+
+	.count-yellow {
+		background: var(--warn);
+		color: var(--ink);
 	}
 
 	.count-inner {

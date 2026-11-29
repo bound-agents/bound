@@ -11,9 +11,9 @@ const dom = installDom({ url: "http://localhost/#/" });
 afterAll(() => dom.teardown());
 
 describe("TopBar", () => {
-	async function mountTopBar(hash: string, count: number) {
+	async function mountTopBar(hash: string, red: number, yellow = 0) {
 		dom.window.location.hash = hash;
-		dom.route("GET", "/api/advisories/count", () => ({ count }));
+		dom.route("GET", "/api/advisories/count", () => ({ red, yellow }));
 		const TopBar = (await import("../../components/TopBar.svelte")).default;
 		const mounted = await dom.mount(TopBar, {});
 		await dom.settle();
@@ -24,8 +24,21 @@ describe("TopBar", () => {
 		const { target } = await mountTopBar("#/", 4);
 		expect(dom.requests.some((r) => r.path === "/api/advisories/count")).toBe(true);
 		// The count badge only appears when > 0.
-		const badge = target.querySelector(".count .count-inner");
+		const badge = target.querySelector(".count-red .count-inner");
 		expect(badge?.textContent).toBe("4");
+		expect(target.querySelector(".count-yellow")).toBeNull();
+	});
+
+	it("renders red and yellow badges side by side", async () => {
+		const { target } = await mountTopBar("#/", 2, 5);
+		expect(target.querySelector(".count-red .count-inner")?.textContent).toBe("2");
+		expect(target.querySelector(".count-yellow .count-inner")?.textContent).toBe("5");
+	});
+
+	it("hides the red badge when only friction is untriaged", async () => {
+		const { target } = await mountTopBar("#/", 0, 3);
+		expect(target.querySelector(".count-red")).toBeNull();
+		expect(target.querySelector(".count-yellow .count-inner")?.textContent).toBe("3");
 	});
 
 	it("omits the advisory badge when the count is zero", async () => {

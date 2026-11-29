@@ -44,6 +44,46 @@ export function emitAdvisoryChanged(
 }
 
 /**
+ * Emit the events for a friction signature that recurred after `applied` and
+ * was reopened to `proposed` (#343): a `status` change for per-id waiters, and
+ * a `created` event so a triager subscribed to `advisory:created:friction`
+ * looks at it again. Both carry `modified_at` as the stamp. The default stamp
+ * of a reopened row (`proposed_at`, since `resolved_at` was cleared) equals
+ * the one its original creation used, so the delivery idempotency key would
+ * swallow the triage wakeup, and a second recurrence would collide with the
+ * first.
+ */
+export function emitAdvisoryReopened(
+	db: Database,
+	eventBus: TypedEventEmitter | undefined,
+	advisoryId: string,
+): void {
+	if (!eventBus) return;
+	const row = findAdvisoryById(db, advisoryId);
+	if (!row) return;
+	for (const transition of ["status", "created"] as const) {
+		eventBus.emit("advisory:changed", {
+			...buildAdvisoryChangedEvent(row, transition),
+			stamp: row.modified_at,
+		});
+	}
+}
+
+/**
+ * Agent-authored friction entries skip triage (#343): a `created` event for a
+ * friction row whose `action` is already filled in, stamped with the row's own
+ * `proposed_at` (a first creation, not a reopen), wakes no
+ * `advisory:created:friction` listener. Read from the committed row, so the
+ * rule holds on every host that receives it through sync.
+ */
+function skipsFrictionTriage(db: Database, event: AdvisoryChangedEvent): boolean {
+	if (event.transition !== "created" || event.type !== "friction") return false;
+	const row = findAdvisoryById(db, event.id);
+	if (!row) return false;
+	return (row.action ?? "").trim() !== "" && event.stamp === row.proposed_at;
+}
+
+/**
  * A task is delivered on its home host only, so every host that receives the
  * synced advisory row does not deliver the same wakeup. A task whose
  * `created_by` is not a cluster host (e.g. `system`) is delivered wherever the
@@ -68,6 +108,7 @@ export function deliverAdvisoryEvent(
 	siteId: string,
 	event: AdvisoryChangedEvent,
 ): number {
+	if (skipsFrictionTriage(db, event)) return 0;
 	let delivered = 0;
 	for (const key of deriveAdvisoryEventKeys(event)) {
 		for (const task of listEventTasksByTrigger(db, key, DELIVERABLE_TASK_STATUSES)) {

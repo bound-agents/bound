@@ -33,6 +33,7 @@ import { createAdvisory } from "./advisories";
 import type { MainAgentLoop } from "./agent-loop";
 import { buildConsolidationContext } from "./consolidation-context";
 import { buildEventWakeupContent } from "./event-payload";
+import { reportFriction } from "./friction";
 import { buildHeartbeatContext } from "./heartbeat-context";
 import {
 	recordAgentOperationalMetric,
@@ -2487,6 +2488,17 @@ export class Scheduler {
 								error: alertError instanceof Error ? alertError.message : String(alertError),
 							});
 						}
+						// #343: aggregate the alert into a friction signature so the same
+						// defect across many threads lands on one advisory.
+						reportFriction(this.ctx.db, {
+							source: "task_failure_alert",
+							message: `Task failed: ${errorMsg}`,
+							siteId: this.ctx.siteId,
+							threadId: task.thread_id,
+							eventBus: this.ctx.eventBus,
+							impact: "The task run failed; the scheduler retries or reschedules it.",
+							logger: this.ctx.logger,
+						});
 					}
 
 					// Cron tasks must reschedule even after hard errors so they keep running on schedule
@@ -2634,6 +2646,7 @@ export class Scheduler {
 				},
 				this.ctx.siteId,
 				task.thread_id ?? null,
+				this.ctx.eventBus,
 			);
 		} catch (advisoryError) {
 			this.ctx.logger.error("[scheduler] Failed to create task failure advisory", {
@@ -2641,6 +2654,17 @@ export class Scheduler {
 				taskId: task.id,
 			});
 		}
+		// #343: terminal task failure is friction too; the signature is the error
+		// text, so every task failing on one defect shares an entry.
+		reportFriction(this.ctx.db, {
+			source: "task_failure_threshold",
+			message: `Task failed repeatedly: ${error}`,
+			siteId: this.ctx.siteId,
+			threadId: task.thread_id ?? null,
+			eventBus: this.ctx.eventBus,
+			impact: "A scheduled task keeps failing; cron tasks keep retrying on schedule.",
+			logger: this.ctx.logger,
+		});
 	}
 
 	// Get current quiescence-adjusted poll interval using 4-tier graduated table

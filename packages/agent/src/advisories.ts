@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { findAdvisoryById, insertRow, softDelete, updateRow } from "@bound/core";
+import {
+	findAdvisoryById,
+	findLiveAdvisoryByTitle,
+	insertRow,
+	softDelete,
+	updateRow,
+} from "@bound/core";
 import {
 	type Advisory,
 	type Result,
@@ -276,8 +282,5 @@ export function getPendingAdvisories(db: Database): Advisory[] {
  * force a fresh signal.
  */
 export function hasAdvisoryWithTitle(db: Database, title: string): boolean {
-	const row = db
-		.prepare("SELECT 1 FROM advisories WHERE deleted = 0 AND title = ? LIMIT 1")
-		.get(title);
-	return row !== null;
+	return findLiveAdvisoryByTitle(db, title) !== null;
 }

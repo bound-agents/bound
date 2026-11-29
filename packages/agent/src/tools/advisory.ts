@@ -51,10 +51,20 @@ const advisorySchema = z.object({
 	action: z
 		.enum(["create", "list", "approve", "apply", "dismiss", "defer"])
 		.describe("Advisory operation to perform"),
+	type: z
+		.enum(["general", "friction"])
+		.optional()
+		.describe(
+			'Advisory type (for create; default "general"). "friction" records something that happened, was not a blocker, and has a known fix: it requires detail, recommended_action, and impact, and skips triage because the fix is already written.',
+		),
 	title: z.string().optional().describe("Advisory title (for create)"),
 	detail: z.string().optional().describe("Advisory detail/description (for create)"),
 	recommended_action: z.string().optional().describe("Recommended corrective action (for create)"),
 	impact: z.string().optional().describe("Impact description (for create)"),
+	evidence: z
+		.string()
+		.optional()
+		.describe("Capture source, sample, or other supporting evidence (for create)"),
 	list_status: z.string().optional().describe("Filter listed advisories by status (for list)"),
 	id: z
 		.string()
@@ -113,16 +123,26 @@ export function createAdvisoryTool(ctx: ToolContext): RegisteredTool {
 						if (!title || !detail) {
 							return "Error: `title` and `detail` are required for action=create.";
 						}
+						const type = input.type ?? "general";
+						const recommendedAction = input.recommended_action?.trim() || null;
+						const impact = input.impact?.trim() || null;
+						// Agent-authored friction carries all four parts: what happened
+						// (detail), what removes it (recommended_action), and why it was
+						// not a blocker (impact). A filled action marks it triaged, so no
+						// `advisory:created:friction` triager wakes for it (#343).
+						if (type === "friction" && (!recommendedAction || !impact)) {
+							return "Error: `detail`, `recommended_action`, and `impact` are required for a friction advisory.";
+						}
 						const id = createAdvisory(
 							ctx.db,
 							{
-								type: "general",
+								type,
 								status: "proposed",
 								title,
 								detail,
-								action: input.recommended_action?.trim() ?? null,
-								impact: input.impact?.trim() ?? null,
-								evidence: null,
+								action: recommendedAction,
+								impact,
+								evidence: input.evidence?.trim() || null,
 							},
 							ctx.siteId,
 							ctx.threadId ?? null,

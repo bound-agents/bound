@@ -103,6 +103,7 @@ import { applyActualUsageToContextDebug } from "./context-assembly";
 import { resolveClientSessionHost } from "./delegation";
 import { segmentAssembledMessages } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
+import { reportFriction } from "./friction";
 import { type RelayToolCallRequest, isRelayRequest } from "./mcp-bridge";
 import {
 	MAX_MODEL_RECONNECT_WAIT_MS,
@@ -544,6 +545,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const resolvePrefs = {
 			threadId: this.config.threadId,
 			pin,
+			onStickyUnresolvable: (info: { routeId: string; modelId: string }) => {
+				this.ctx.logger.warn("[agent-loop] Sticky route unresolvable; using ranked resolution", {
+					threadId: this.config.threadId,
+					...info,
+				});
+				this.reportFriction(
+					"sticky_route_unresolvable",
+					`Sticky route ${info.routeId} for model ${info.modelId} could not be resolved`,
+					"Ranked resolution served the requested model instead.",
+				);
+			},
 		} as const;
 		this.lastModelResolution = resolveModel(
 			hintedModel,
@@ -1266,6 +1278,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				category: declined.category,
 				policy: walk.policyMode,
 			});
+			this.reportFriction(
+				"refusal_substitution",
+				`Model ${currentLogical} refused (${declined.category}); substituted ${nextLogical}`,
+				"The turn continued on the substitute model.",
+			);
 			this.lastModelResolution = next;
 			frame.resolution = next;
 			frame.resolvedModelForDebug = getResolvedModelId(next, this.config.modelId);
@@ -1953,6 +1970,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// loop's checkDegenerateRetry, evaluated after this hook returns. It calls
 		// notifyDegenerateTurn (overridden below) to persist the notification.
 		return { action: "continue" };
+	}
+
+	protected override checkDegenerateRetry(parsed: ParsedResponse): LoopTurnDecision {
+		const decision = super.checkDegenerateRetry(parsed);
+		if (decision.action === "error") {
+			this.reportFriction(
+				"degenerate_turn_exhausted",
+				`Degenerate turn persisted after retries (finishReason=${parsed.finishReason ?? "none"})`,
+				"The turn ended with an error instead of a response.",
+			);
+		}
+		return decision;
 	}
 
 	protected override notifyDegenerateTurn(parsed: ParsedResponse): void {
@@ -2701,6 +2730,24 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.ctx.siteId,
 		);
 		this.broadcastMessage(id);
+		this.reportFriction("agent_loop_alert", content, "The turn ended with an operator alert.");
+	}
+
+	/**
+	 * Record a friction occurrence (#343) for this thread. Alerts call it on
+	 * every write; warnings call it only at the explicit opt-in sites, so other
+	 * warnings stay out of the advisories table. Never throws.
+	 */
+	private reportFriction(source: string, message: string, impact: string): void {
+		reportFriction(this.ctx.db, {
+			source,
+			message,
+			siteId: this.ctx.siteId,
+			threadId: this.config.threadId,
+			eventBus: this.ctx.eventBus,
+			impact,
+			logger: this.ctx.logger,
+		});
 	}
 
 	/**

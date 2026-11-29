@@ -20,6 +20,7 @@ import {
 	listMemorySourceInfoByKeys,
 	listMessageRoleContentByThreadSince,
 	listPinnedMemoryWithSource,
+	listProposedFrictionSignatures,
 	listRecencyMemoryWithSource,
 	listRecentTaskRunsWithHost,
 	listRecentThreadsWithMessages,
@@ -1826,6 +1827,25 @@ export interface LiveStateFileEntry {
 	isLocal: boolean;
 }
 
+/** Untriaged friction summary for the Live State `<friction>` line (#343). */
+export interface LiveStateFriction {
+	count: number;
+	top: string[];
+}
+
+/** How many friction signatures the Live State line names. */
+const FRICTION_TOP_SIGNATURES = 3;
+
+/**
+ * Loads untriaged friction for Live State rendering (#343). DB-only, with no
+ * clock, so assembly stays pure (invariant #24). Returns null when no friction
+ * advisory is `proposed`.
+ */
+export function loadFrictionForLiveState(db: Database): LiveStateFriction | null {
+	const friction = listProposedFrictionSignatures(db, FRICTION_TOP_SIGNATURES);
+	return friction.count > 0 ? friction : null;
+}
+
 /**
  * Input to renderLiveState — composed from four subsystems by Phase 5 wiring.
  * Each field is pre-loaded by the caller; the renderer is a pure function.
@@ -1839,6 +1859,12 @@ export interface LiveStateInput {
 	fileEntries: LiveStateFileEntry[];
 	/** Applied advisories from loadAppliedAdvisoriesForLiveState */
 	advisories: LiveStateAdvisory[];
+	/**
+	 * Untriaged friction (#343) from loadFrictionForLiveState: the count of
+	 * `proposed` friction advisories and the newest signatures. Omitted from the
+	 * output when absent or zero.
+	 */
+	friction?: LiveStateFriction | null;
 	/** From computeSynthesisBacklogCount. Null when Tier 3 inactive or Uncategorized ≤ 50. */
 	synthesisBacklogCount: number | null;
 	/** True when budget pressure is active (R-VC14). */
@@ -1960,6 +1986,18 @@ export function renderLiveState(input: LiveStateInput): RenderedSection {
 		lines.push(
 			`<advisory id="${escapeXmlAttr(a.advisoryId)}" title="${escapeXmlAttr(a.title)}` +
 				`" applied="${escapeXmlAttr(relativeTimeAt(a.appliedAt, input.nowMs))}"/>`,
+		);
+	}
+
+	// #343 — untriaged friction: one line with the count and the newest
+	// signatures, only while any friction advisory is `proposed`. Not
+	// budget-capped (the loader already caps the signatures).
+	if (input.friction && input.friction.count > 0) {
+		const top = input.friction.top.map((t) =>
+			t.startsWith("friction: ") ? t.slice("friction: ".length) : t,
+		);
+		lines.push(
+			`<friction untriaged="${input.friction.count}" top="${escapeXmlAttr(top.join(" | "))}"/>`,
 		);
 	}
 

@@ -89,7 +89,19 @@ describe("advisories routes", () => {
 			await post(app, `/${approvedId}/approve`, "ack");
 			const res = await app.request("/count");
 			expect(res.status).toBe(200);
-			expect(await res.json()).toEqual({ count: 1 });
+			expect(await res.json()).toEqual({ red: 1, yellow: 0 });
+		});
+
+		it("partitions proposed advisories into red and yellow by the shared severity mapping", async () => {
+			seed(db, { type: "general" });
+			seed(db, { type: "route_auth_expired", title: "relogin" });
+			seed(db, { type: "friction", title: "friction: a" });
+			seed(db, { type: "friction", title: "friction: b" });
+			seed(db, { type: "friction", title: "friction: c" });
+			const dismissed = seed(db, { type: "friction", title: "friction: d" });
+			await post(app, `/${dismissed}/dismiss`, "expected");
+			const res = await app.request("/count");
+			expect(await res.json()).toEqual({ red: 2, yellow: 3 });
 		});
 	});
 
