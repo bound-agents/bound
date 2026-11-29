@@ -1,19 +1,91 @@
 name: Release
 
+# Two entry points run the same pipeline:
+# - pushing a `vX.Y.Z` tag releases that tag;
+# - `workflow_dispatch` with a `version` input releases the dispatched commit.
+#   The tag is created only after every build succeeds, by the release job
+#   (softprops creates a missing tag at `target_commitish`). A tag created with
+#   GITHUB_TOKEN does not re-trigger `push: tags`, so a dispatch never runs twice.
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (vX.Y.Z or X.Y.Z)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
   packages: write
 
 jobs:
-  # Build native binaries and per-platform Docker image on each target architecture.
-  # No QEMU — each runner builds natively for its own platform.
+  # Resolve tag/version/sha once so every later job agrees on them. Under
+  # workflow_dispatch `github.ref_name` is the branch name, so nothing after
+  # this job may read it.
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="$REF_NAME"
+          fi
+          if ! [[ "$raw" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release version '$raw' must match vX.Y.Z"
+            exit 1
+          fi
+          VERSION="${raw#v}"
+          TAG="v${VERSION}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Never move or overwrite an existing release tag.
+            existing="$(git ls-remote --tags origin "refs/tags/$TAG")"
+            if [ -n "$existing" ]; then
+              echo "::error::tag $TAG already exists: $existing"
+              exit 1
+            fi
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "sha=$SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG ($VERSION) at $SHA"
+
+  # Build native binaries on each target. Linux targets also build and push a
+  # per-platform Docker image. No QEMU — each runner builds for its own platform.
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,9 +98,17 @@ jobs:
             runner: ubuntu-24.04-arm
             arch: arm64
             platform: linux/arm64
+          - target: darwin-arm64
+            runner: macos-latest
+          # Pinned for the same reason as ci.yml: node-gyp could not recognize
+          # the VS2026 toolchain on windows-latest.
+          - target: windows-x64
+            runner: windows-2022
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -41,6 +121,7 @@ jobs:
           restore-keys: bun-${{ runner.os }}-${{ matrix.target }}-
 
       - name: Install native addon build prerequisites
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential python3 make g++ curl ca-certificates
@@ -55,25 +136,97 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      # macOS and Windows use the prebuilds shipped with the tree-sitter
+      # packages; the staging script only runs on Linux.
       - name: Audit and stage Tree-sitter native addons
+        if: runner.os == 'Linux'
         run: bun run scripts/tree-sitter-native-staging.ts
 
+      - name: Assert Apple Silicon runner
+        if: runner.os == 'macOS'
+        run: test "$(uname -m)" = "arm64"
+
       - name: Build
+        env:
+          BOUND_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: bun run build
 
-      # The compiled sandbox must load koffi + libmxc_ffi with no node_modules.
-      # Run the probe from an empty dir with a bare environment, on the runner
-      # (a container's default seccomp profile blocks bubblewrap's namespaces).
-      - name: Smoke-test compiled mxc sandbox
+      # build.ts logs some compile failures instead of exiting, so check every
+      # expected output before anything is probed or published.
+      - name: Assert build outputs exist
+        run: |
+          set -euo pipefail
+          ext=""
+          [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          expected=(bound boundctl boundless tree-sitter-native-probe)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            expected+=(bound-lowbox)
+          else
+            expected+=(mxc-sandbox-probe)
+          fi
+          for bin in "${expected[@]}"; do
+            test -f "dist/$bin$ext" || { echo "::error::missing dist/$bin$ext"; exit 1; }
+          done
+
+      # mxc's Linux backend is bubblewrap, which the runner image lacks, and
+      # Ubuntu 24.04's AppArmor blocks the unprivileged user namespaces it needs.
+      - name: Prepare Linux bubblewrap sandbox
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # The compiled binaries must load their embedded native addons with no
+      # node_modules. Each probe runs from an empty dir with a bare environment,
+      # on the runner (a container's default seccomp profile blocks bubblewrap's
+      # namespaces). TMPDIR points at the runner temp dir, the probe's writable set.
+      - name: Smoke-test compiled mxc sandbox
+        if: runner.os != 'Windows'
+        run: |
           probe_dir="$(mktemp -d)"
           cd "$probe_dir"
-          env -i HOME="$HOME" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/mxc-sandbox-probe"
+          env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/mxc-sandbox-probe"
+
+      # Windows needs SYSTEMROOT/WINDIR for Winsock and crypto initialization,
+      # and TEMP/TMP so the binary can extract its embedded addons.
+      - name: Smoke-test compiled Tree-sitter native addons
+        run: |
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/tree-sitter-native-probe.exe"
+          else
+            env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/tree-sitter-native-probe"
+          fi
+
+      # The only gate that the shipped lowbox helper actually confines writes.
+      - name: Windows AppContainer lowbox oracle
+        if: runner.os == 'Windows'
+        env:
+          BOUND_LOWBOX_HELPER: ${{ github.workspace }}\dist\bound-lowbox.exe
+        run: bun test packages/less/src/__tests__/windows-lowbox-oracle.test.ts --timeout 30000
+
+      - name: Smoke-test --version on every binary
+        run: |
+          set -euo pipefail
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          for bin in bound boundctl boundless; do
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              out="$(env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/$bin.exe" --version)"
+            else
+              out="$(env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/$bin" --version)"
+            fi
+            echo "$out"
+            case "$out" in
+              "$bin $VERSION "*) ;;
+              *) echo "::error::$bin --version printed '$out', expected prefix '$bin $VERSION '"; exit 1 ;;
+            esac
+          done
 
       # Stage binaries for Docker context
       - name: Stage binaries for Docker
+        if: runner.os == 'Linux'
         run: |
           mkdir -p binaries/${{ matrix.arch }}
           cp dist/bound dist/boundctl binaries/${{ matrix.arch }}/
@@ -81,8 +234,10 @@ jobs:
 
       # Build and push per-platform Docker image (native, no QEMU)
       - uses: docker/setup-buildx-action@v3
+        if: runner.os == 'Linux'
 
       - name: Log in to GHCR
+        if: runner.os == 'Linux'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -90,25 +245,28 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Docker metadata
+        if: runner.os == 'Linux'
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
 
       - name: Build and push platform image
+        if: runner.os == 'Linux'
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
           push: true
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,scope=${{ matrix.target }},mode=max
 
       - name: Smoke-test native ABI in runtime image
+        if: runner.os == 'Linux'
         env:
-          IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}
+          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
         run: |
           docker pull "$IMAGE"
           bash scripts/docker-native-abi-smoke.sh
@@ -116,21 +274,27 @@ jobs:
       # Upload binaries for GitHub release
       - name: Rename binaries for release
         run: |
-          for bin in bound boundctl; do
-            cp dist/$bin dist/${bin}-${{ matrix.target }}
+          set -euo pipefail
+          ext=""
+          [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          for bin in bound boundctl boundless; do
+            cp "dist/$bin$ext" "dist/${bin}-${TARGET}$ext"
           done
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp dist/bound-lowbox.exe "dist/bound-lowbox-${TARGET}.exe"
+          fi
 
       - name: Upload release binaries
         uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.target }}
-          path: dist/*-${{ matrix.target }}
+          path: dist/*-${{ matrix.target }}*
           if-no-files-found: error
 
   # Combine per-platform images into multi-arch manifest
   docker-manifest:
     name: Docker Manifest
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     steps:
       - name: Log in to GHCR
@@ -146,8 +310,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
             type=raw,value=latest
 
       - uses: docker/setup-buildx-action@v3
@@ -155,7 +319,7 @@ jobs:
       - name: Create and push multi-arch manifests
         run: |
           REPO="ghcr.io/${{ github.repository }}"
-          VERSION="${{ github.ref_name }}"
+          VERSION="${{ needs.prepare.outputs.tag }}"
           AMD64="${REPO}:${VERSION}-amd64"
           ARM64="${REPO}:${VERSION}-arm64"
 
@@ -166,10 +330,10 @@ jobs:
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
 
-  # Create GitHub release and attach all binaries
+  # Checksum every binary, then create the release (and, on dispatch, the tag).
   release:
     name: Release
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -178,8 +342,34 @@ jobs:
           merge-multiple: true
           path: dist/
 
+      # 4 targets x (bound, boundctl, boundless) + the Windows lowbox helper.
+      # SHA256SUMS is written after the count so it never lists itself.
+      - name: Verify artifacts and write SHA256SUMS
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l
+          for target in linux-amd64 linux-arm64 darwin-arm64; do
+            for bin in bound boundctl boundless; do
+              test -f "${bin}-${target}" || { echo "::error::missing ${bin}-${target}"; exit 1; }
+            done
+          done
+          for f in bound-windows-x64.exe boundctl-windows-x64.exe boundless-windows-x64.exe bound-lowbox-windows-x64.exe; do
+            test -f "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          count="$(find . -maxdepth 1 -type f | wc -l)"
+          if [ "$count" -ne 13 ]; then
+            echo "::error::expected 13 release files, found $count"
+            exit 1
+          fi
+          sha256sum -- * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ needs.prepare.outputs.sha }}
           files: dist/*
           generate_release_notes: false

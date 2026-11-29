@@ -11,18 +11,34 @@ are available in the provider tabs.
 
 ## Prerequisites
 
-- macOS or Linux for the shell commands below
+- macOS (Apple Silicon) or Linux for the shell commands below
 - A browser on the machine running Bound for subscription sign-in
 - A ChatGPT plan with Codex access, a GitHub Copilot plan, or Ollama with enough local resources
   to run a model
 
-Windows binaries are also available from the
+Windows x64 binaries (`bound-windows-x64.exe` and its siblings) are on the same
 [GitHub releases page](https://github.com/bound-agents/bound/releases).
 
 ## 1. Install Bound
 
-Download the `bound` binary for your platform from the
-[GitHub releases page](https://github.com/bound-agents/bound/releases).
+Download the `bound` binary for your platform and the `SHA256SUMS` file from the
+[GitHub releases page](https://github.com/bound-agents/bound/releases). Binaries are named
+`bound-<target>`, where the target is `linux-amd64`, `linux-arm64`, or `darwin-arm64`.
+There is no Intel macOS build.
+
+Verify the download, then rename it to `bound`:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing   # on macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
+mv bound-linux-amd64 bound                 # use the file name you downloaded
+```
+
+The macOS binaries are ad-hoc signed but not notarized. Clear the download quarantine before
+the first run:
+
+```bash
+xattr -d com.apple.quarantine bound
+```
 
 Make the binary executable and move it to a system directory on your `PATH`:
 
@@ -45,10 +61,11 @@ Ensure that `~/.local/bin` is on the `PATH` for the non-privileged installation.
 Confirm that your shell can run the binary:
 
 ```bash
+bound --version
 bound --help
 ```
 
-The command should print the command-line help.
+The first command should print the release version, and the second the command-line help.
 
 ## 2. Connect a model provider
 
