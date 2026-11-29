@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { renderWorkingKnowledge as renderWorkingKnowledgeBodies } from "../stable-prefix/compose";
 import type { StageEntry, WorkingKnowledgeInput } from "../summary-extraction";
 import {
-	WORKING_KNOWLEDGE_SUMMARY_CAP,
 	capWorkingKnowledgeSummaries,
 	renderWorkingKnowledgeUpdates,
+	WORKING_KNOWLEDGE_SUMMARY_CAP,
 } from "../summary-extraction";
 
 function renderWorkingKnowledge(input: WorkingKnowledgeInput) {

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { resolve } from "node:path";
 import {
-	type WorkspaceGraph,
 	buildWorkspaceGraph,
 	determineAffectedPackages,
 	gateIgnoreArgs,
@@ -9,8 +8,10 @@ import {
 	isGlobalFile,
 	packageDirForFile,
 	pkgDirFromGlobMatch,
+	sanitizedTestEnv,
 	shouldRunScriptsTests,
 	toTestPathArg,
+	type WorkspaceGraph,
 } from "../test-affected";
 
 /**
@@ -226,5 +227,20 @@ describe("test-affected: gateIgnoreArgs", () => {
 		// could only ever fail the gate, never pass it. Same selection rule
 		// here keeps the local gate and CI agreeing.
 		expect(gateIgnoreArgs()).toEqual(["--path-ignore-patterns=**/windows-lowbox-oracle.test.ts"]);
+	});
+});
+
+describe("test-affected: sanitizedTestEnv", () => {
+	it("strips GIT_DIR and GIT_INDEX_FILE exported by git commit hooks while preserving PATH", () => {
+		const cleaned = sanitizedTestEnv({
+			PATH: "/usr/bin",
+			GIT_DIR: "/parent/.git/worktrees/bn-deps",
+			GIT_INDEX_FILE: "/parent/.git/worktrees/bn-deps/index.lock",
+			GIT_WORK_TREE: "/private/tmp/bn-deps",
+		});
+		expect(cleaned.PATH).toBe("/usr/bin");
+		expect(cleaned.GIT_DIR).toBeUndefined();
+		expect(cleaned.GIT_INDEX_FILE).toBeUndefined();
+		expect(cleaned.GIT_WORK_TREE).toBeUndefined();
 	});
 });

@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { getConfirmedSyncWatermark, getPeerCursor } from "../peer-cursor.js";
 import type { ChangelogPushPayload } from "../ws-frames.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
-import { WsConnectionManager, createWsHandlers } from "../ws-server.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
+import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport } from "../ws-transport.js";
 
 /**

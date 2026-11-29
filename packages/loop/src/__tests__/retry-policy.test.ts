@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { resolveToolAnnotations } from "../retry-policy";
 import type { ToolAnnotations } from "../types";
+
 type RegistryEntry = {
 	resolveAnnotations?: (args: Record<string, unknown>) => ToolAnnotations;
 } & ToolAnnotations;

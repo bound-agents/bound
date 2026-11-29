@@ -6,8 +6,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type DurableWorkRow, insertDurableWork, setDurableWorkEventBus } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
 import type { SpoolTransferAckPayload, SpoolTransferPayload } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 const KEY = new Uint8Array(32).fill(7);

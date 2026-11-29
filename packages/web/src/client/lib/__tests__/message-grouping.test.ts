@@ -1,14 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import {
-	type GroupableMessage,
-	UNREADABLE_CONTENT_PLACEHOLDER,
 	contentPreviewText,
+	type GroupableMessage,
 	groupMessages,
 	isAuxInvokeToolUse,
 	isUnreadableBlockArray,
 	messageHasUserFacingText,
 	toolUseIdsInContent,
 	toolUseIdsInItem,
+	UNREADABLE_CONTENT_PLACEHOLDER,
 } from "../message-grouping";
 
 // Helpers to build persisted-message fixtures. A tool_call message's content

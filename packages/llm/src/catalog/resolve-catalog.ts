@@ -23,8 +23,8 @@
 
 import type { DiscoveredModel } from "./discovery";
 import { lookupModelsDevScoped } from "./models-dev-cache";
-import { resolveLogicalModel } from "./resolve-grouping";
 import type { GroupingSource } from "./resolve-grouping";
+import { resolveLogicalModel } from "./resolve-grouping";
 import { type MetadataLayer, type ModelMetadata, resolveModelMetadata } from "./resolve-metadata";
 
 /** One backend's inputs to catalog resolution. */

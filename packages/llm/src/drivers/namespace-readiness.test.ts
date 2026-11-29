@@ -6,9 +6,9 @@ import { AnthropicDriver } from "./anthropic";
 import { ChatGptOAuthDriver } from "./chatgpt-oauth/driver";
 import type { TokenManager } from "./chatgpt-oauth/token-store";
 import {
-	NamespaceLineupReadiness,
 	buildNamespaceDescriptor,
 	lineupFromDiscovered,
+	NamespaceLineupReadiness,
 } from "./namespace-readiness";
 import { OpenAICompatibleDriver } from "./openai-compatible";
 

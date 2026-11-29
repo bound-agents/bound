@@ -2,10 +2,10 @@ import type { WorkClaimDiscipline, WorkRetirementRule } from "@bound/core";
 import {
 	PASSIVE_INTAKE_KINDS,
 	PASSIVE_INTAKE_TTL_MS,
-	RELAY_KINDS,
 	RELAY_KIND_REGISTRY,
-	RPC_REQUEST_TTL_MS,
+	RELAY_KINDS,
 	type RelayKind,
+	RPC_REQUEST_TTL_MS,
 	STREAM_RESPONSE_TTL_MS,
 } from "@bound/shared";
 

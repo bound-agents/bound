@@ -8,7 +8,7 @@ import { applySchema, type createAppContext, createDatabase } from "@bound/core"
 import type { Task } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { STUCK_THRESHOLD, healStuckTasks } from "../scheduler";
+import { healStuckTasks, STUCK_THRESHOLD } from "../scheduler";
 
 describe("healStuckTasks: cross-path coverage (AC4.3)", () => {
 	let tmpDir: string;

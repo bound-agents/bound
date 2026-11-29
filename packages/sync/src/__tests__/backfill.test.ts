@@ -1,15 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
-import { trace } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { setSyncTelemetry } from "../telemetry.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 import { createSyncTestSchema } from "./test-harness.js";
 
@@ -241,9 +241,11 @@ describe("WsTransport.runBackfill", () => {
 
 	it("creates bounded backfill children with real parent IDs for a successful remote pull", async () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 		setSyncTelemetry({
 			handshakes: { add() {} },
 			drains: { add() {} },
@@ -262,8 +264,8 @@ describe("WsTransport.runBackfill", () => {
 			const consistency = spans.find((span) => span.name === "sync.consistency");
 			const rowPull = spans.find((span) => span.name === "sync.row-pull");
 			expect(backfill).toBeDefined();
-			expect(consistency?.parentSpanId).toBe(backfill?.spanContext().spanId);
-			expect(rowPull?.parentSpanId).toBe(backfill?.spanContext().spanId);
+			expect(consistency?.parentSpanContext?.spanId).toBe(backfill?.spanContext().spanId);
+			expect(rowPull?.parentSpanContext?.spanId).toBe(backfill?.spanContext().spanId);
 			expect(consistency?.attributes ?? {}).toMatchObject({
 				"consistency.completion_reason": "send_failed",
 				"consistency.received_table_count": 1,
@@ -277,14 +279,17 @@ describe("WsTransport.runBackfill", () => {
 		} finally {
 			provider.shutdown();
 			trace.disable();
+			context.disable();
 		}
 	});
 
 	it("closes the consistency child with error status when it times out", async () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 		setSyncTelemetry({
 			handshakes: { add() {} },
 			drains: { add() {} },
@@ -307,14 +312,17 @@ describe("WsTransport.runBackfill", () => {
 		} finally {
 			provider.shutdown();
 			trace.disable();
+			context.disable();
 		}
 	});
 
 	it("records request, response, gap, completion, and resume diagnostics on consistency", async () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 		setSyncTelemetry({
 			handshakes: { add() {} },
 			drains: { add() {} },
@@ -367,14 +375,17 @@ describe("WsTransport.runBackfill", () => {
 		} finally {
 			provider.shutdown();
 			trace.disable();
+			context.disable();
 		}
 	});
 
 	it("records timeout diagnostics from the production timeout timer and authoritative resume cursor", async () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 		setSyncTelemetry({
 			handshakes: { add() {} },
 			drains: { add() {} },
@@ -439,14 +450,17 @@ describe("WsTransport.runBackfill", () => {
 			globalThis.setTimeout = originalSetTimeout;
 			provider.shutdown();
 			trace.disable();
+			context.disable();
 		}
 	});
 
 	it("does not create a row-pull child when consistency finds no remote-only rows", async () => {
 		const exporter = new InMemorySpanExporter();
-		const provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		const provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 		setSyncTelemetry({
 			handshakes: { add() {} },
 			drains: { add() {} },
@@ -466,6 +480,7 @@ describe("WsTransport.runBackfill", () => {
 		} finally {
 			provider.shutdown();
 			trace.disable();
+			context.disable();
 		}
 	});
 

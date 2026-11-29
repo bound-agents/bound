@@ -45,7 +45,6 @@ function renderApp(client: BoundClient | null) {
 			hostname: "localhost",
 			mcpManager,
 			mcpConfigs: [],
-			// biome-ignore lint/suspicious/noExplicitAny: test logger stub
 			logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() } as any,
 			initialMessages: [],
 			model: "gpt-4",

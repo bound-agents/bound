@@ -106,7 +106,7 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 					.query("SELECT content, is_binary FROM files WHERE id = ? AND deleted = 0")
 					.get(source.file_id) as { content: string | null; is_binary: number } | null;
 
-				if (!fileRow || !fileRow.content) {
+				if (!fileRow?.content) {
 					return {
 						type: "text" as const,
 						text: `[Image file unavailable: ${source.file_id}]`,

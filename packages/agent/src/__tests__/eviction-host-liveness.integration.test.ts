@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applySchema, createDatabase, insertRow } from "@bound/core";
-import { setChangelogEventBus } from "@bound/core";
+import { applySchema, createDatabase, insertRow, setChangelogEventBus } from "@bound/core";
 import type { ChangeLogEntry, Task } from "@bound/shared";
 import { applyLWWReducer } from "@bound/sync";
 import { EVICTION_SELECTOR_SQL, ORPHAN_HEARTBEAT_TIMEOUT } from "../scheduler";

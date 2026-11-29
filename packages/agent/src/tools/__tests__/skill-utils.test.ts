@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
-import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { SkillFileEntry } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import { importSkillFromFiles } from "../skill-utils";
 
 describe("importSkillFromFiles", () => {

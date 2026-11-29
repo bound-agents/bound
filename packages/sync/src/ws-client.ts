@@ -15,7 +15,7 @@ import type {
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
 } from "./ws-frames.js";
-import { WsMessageType, decodeFrame, encodeFrame, isSpoolFrameByte } from "./ws-frames.js";
+import { decodeFrame, encodeFrame, isSpoolFrameByte, WsMessageType } from "./ws-frames.js";
 import type { WsTransport } from "./ws-transport.js";
 
 /**
@@ -118,11 +118,6 @@ export class WsSyncClient {
 	/** Guard: only send RESEED_REQUEST once per WsSyncClient lifetime.
 	 *  Prevents duplicate snapshots on every reconnection. */
 	private reseedSent = false;
-	/** @deprecated Heartbeat timer is no longer used — the hub now sends
-	 *  WebSocket ping frames during snapshot seeding to keep the connection
-	 *  alive. Application-level frames from the spoke do not reset the
-	 *  server-side idle timer in uWebSockets/Bun. */
-	private heartbeatTimer: Timer | null = null;
 
 	/** Receive-side liveness: last wall-clock time we got a frame from the hub.
 	 *  If this goes stale, the changelog drain from hub→spoke is stuck even
@@ -550,18 +545,6 @@ export class WsSyncClient {
 		this.onConnected?.();
 	}
 
-	/**
-	 * Send a RESEED_REQUEST frame to the hub asking for a full DB snapshot.
-	 * Called after connection open when the --reseed flag is set.
-	 */
-	private sendReseedRequest(): void {
-		if (!this.symmetricKey) return;
-		const payload = { reason: "spoke requested full reseed via --reseed flag" };
-		const frame = encodeFrame(WsMessageType.RESEED_REQUEST, payload, this.symmetricKey);
-		this.send(frame);
-		this.config.logger?.info("[reseed] Sent RESEED_REQUEST to hub");
-	}
-
 	private handleMessage(event: MessageEvent): void {
 		let data: Uint8Array | null = null;
 		if (event.data instanceof ArrayBuffer) {
@@ -817,14 +800,6 @@ export class WsSyncClient {
 
 		this.snapshotHlc = null;
 		this.snapshotRowCount = 0;
-	}
-
-	/** @deprecated No longer used — hub-side pings keep the connection alive. */
-	private stopSnapshotHeartbeat(): void {
-		if (this.heartbeatTimer) {
-			clearInterval(this.heartbeatTimer);
-			this.heartbeatTimer = null;
-		}
 	}
 
 	private startBackfillTimer(): void {

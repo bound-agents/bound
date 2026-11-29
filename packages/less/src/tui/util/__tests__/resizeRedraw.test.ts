@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import {
 	CLEAR_TERMINAL,
-	RESIZE_REDRAW_DEBOUNCE_MS,
 	createResizeRedrawHandler,
+	RESIZE_REDRAW_DEBOUNCE_MS,
 } from "../resizeRedraw.js";
 
 /**

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ResolverAttempt } from "@bound/agent";
-import { type OauthMcpResolverBridge, createOauthMcpRoutes } from "../oauth-mcp";
+import { createOauthMcpRoutes, type OauthMcpResolverBridge } from "../oauth-mcp";
 
 /**
  * Callback-route tests (R-MO17.6-8/R-MO17c/R-MO31). The route is a pure

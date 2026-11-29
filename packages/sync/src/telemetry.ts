@@ -1,17 +1,18 @@
 import {
-	RELAY_KINDS,
-	type SyncedTableName,
 	counter,
 	extractTraceContext,
 	histogram,
+	injectTraceContext,
+	RELAY_KINDS,
+	type SyncedTableName,
 	upDownCounter,
 } from "@bound/shared";
 import {
 	type Context,
-	type Span,
-	SpanStatusCode,
 	context,
 	propagation,
+	type Span,
+	SpanStatusCode,
 	trace,
 } from "@opentelemetry/api";
 
@@ -382,9 +383,9 @@ export function validateConsistencyTraceCarrier(value: unknown): ConsistencyTrac
 }
 
 export function injectConsistencyTraceCarrier(): ConsistencyTraceCarrier | undefined {
-	const carrier: Record<string, string> = {};
-	propagation.inject(context.active(), carrier);
-	return validateConsistencyTraceCarrier(carrier) ?? undefined;
+	// injectTraceContext falls back to a manual traceparent when no global
+	// propagator is installed, so the hub still parents its serve span.
+	return validateConsistencyTraceCarrier(injectTraceContext()) ?? undefined;
 }
 
 const MAX_CONSISTENCY_SERVING_EVENT_OCCURRENCES = 3;

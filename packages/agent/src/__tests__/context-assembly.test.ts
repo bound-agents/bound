@@ -11,15 +11,15 @@ import { countContentTokens, countTokens } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import fc from "fast-check";
 import {
-	CONTEXT_SAFETY_MARGIN_FLOOR,
-	type VolatileContext,
 	applyActualUsageToContextDebug,
 	assembleContext,
+	CONTEXT_SAFETY_MARGIN_FLOOR,
 	computeBaseTruncationTarget,
 	computeSafetyMargin,
 	formatTimestamp,
 	frozenClock,
 	rebuildWarmSections,
+	type VolatileContext,
 } from "../context-assembly";
 import { StableSubsectionCache } from "../stable-prefix/cache";
 import { STABLE_PREFIX_DRIFT_VERSION } from "../stable-prefix/hash";

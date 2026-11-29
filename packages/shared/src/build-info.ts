@@ -43,6 +43,7 @@ export async function loadBuildInfo(): Promise<void> {
 	if (loadPromise) return loadPromise;
 	loadPromise = (async () => {
 		try {
+			// biome-ignore lint/suspicious/noTsIgnore: gitignored build artifact — @ts-expect-error fails typecheck after `bun run build` writes it
 			// @ts-ignore — generated at build time, gitignored, may not exist
 			// Typed loosely: a stale generated file from an older build may predate
 			// a field (e.g. VERSION), so every read is guarded by `typeof` below.

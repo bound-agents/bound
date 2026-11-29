@@ -3,7 +3,7 @@
  * never the barrel: the barrel pulls native tree-sitter bindings.
  */
 import { SYNTAX_LANGS, SYNTAX_THEME } from "@bound/shared/syntax";
-import { type BundledLanguage, type Highlighter, createHighlighter } from "shiki";
+import { type BundledLanguage, createHighlighter, type Highlighter } from "shiki";
 
 export { SYNTAX_THEME };
 

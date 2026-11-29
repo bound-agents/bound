@@ -8,8 +8,8 @@
 // HTTP header. This module is framework-agnostic and DOM-free so it is unit
 // tested directly; the AppBridge/iframe wiring lives in mcp-app-bridge.ts.
 import {
-	type McpUiResourceCsp,
 	buildAllowAttribute,
+	type McpUiResourceCsp,
 } from "@modelcontextprotocol/ext-apps/app-bridge";
 
 /**

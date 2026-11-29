@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { createClusterFs } from "../cluster-fs";
-import { type SandboxConfig, createSandbox } from "../sandbox-factory";
+import { createSandbox, type SandboxConfig } from "../sandbox-factory";
 
 describe("Sandbox Factory", () => {
 	test("executes simple echo command and returns output", async () => {

@@ -7,24 +7,24 @@ import { z } from "zod";
 import { compareCursors } from "../cursor-order.js";
 import {
 	ACTIVITY_NOTIFICATION,
+	activityNotificationParamsSchema,
+	assertDeliveryOffered,
 	DEFAULT_POLL_MAX_EVENTS,
 	EVENTS_EXTENSION_ID,
 	type EventDescriptor,
 	type EventOccurrence,
 	EventsErrorCode,
-	SERVER_NEXT_POLL_MS,
-	SUBSCRIPTION_ID_META,
-	activityNotificationParamsSchema,
-	assertDeliveryOffered,
 	eventsError,
 	eventsListParamsSchema,
 	eventsPollParamsSchema,
 	eventsStreamParamsSchema,
 	grantHeartbeatMs,
 	normalizeCursor,
+	SERVER_NEXT_POLL_MS,
+	SUBSCRIPTION_ID_META,
 } from "../events-protocol.js";
 import type { PlatformCommandSpec } from "../platform-commands.js";
-import { type TypingTracker, createTypingTracker } from "./discord-typing.js";
+import { createTypingTracker, type TypingTracker } from "./discord-typing.js";
 
 // Discord.js types imported dynamically to avoid hard dep at module load
 type DiscordClient = import("discord.js").Client;
@@ -560,7 +560,7 @@ export function createDiscordServer(
 				// covers DMs, guild text, threads, and announcement channels;
 				// non-text channels (category, stage, voice-without-text) lack a
 				// usable send() surface and are rejected.
-				if (!channel || channel.isTextBased?.() !== true) {
+				if (channel?.isTextBased?.() !== true) {
 					return {
 						content: [{ type: "text", text: "Error: channel not found or not a text channel" }],
 						isError: true,

@@ -16,10 +16,13 @@
 
 import { randomUUID } from "node:crypto";
 import {
-	type AgentSideConnection,
 	type PermissionOptionId,
 	type PromptResponse,
 	RequestError,
+	type RequestPermissionRequest,
+	type RequestPermissionResponse,
+	type SessionNotification,
+	type SessionUpdate,
 	type ToolCallStatus,
 } from "@agentclientprotocol/sdk";
 import type { BoundClient, ToolCallRequest, ToolCallResult } from "@bound/client";
@@ -30,11 +33,11 @@ import { parseContentBlocks } from "../session/tool-call-pairing";
 import { withLessTelemetry } from "../telemetry";
 import { BASH_OUTPUT_PATTERN } from "../tools/bash";
 import { BOUNDLESS_PROVENANCE_PREFIX } from "../tools/provenance";
-import { type ResolvedShell, isShellToolName } from "../tools/shell";
+import { isShellToolName, type ResolvedShell } from "../tools/shell";
 import type { ToolHandler } from "../tools/types";
 import {
-	PERMISSION_OPTIONS,
 	formatDaemonNotice,
+	PERMISSION_OPTIONS,
 	streamChunkToSessionUpdate,
 	toolCallContent,
 	toolCallLocations,
@@ -43,7 +46,7 @@ import {
 	toolNameToKind,
 	toolResultToAcpContent,
 } from "./mapping";
-import { DEFAULT_MODE_ID, type SessionModeId, modePermissionDecision } from "./modes";
+import { DEFAULT_MODE_ID, modePermissionDecision, type SessionModeId } from "./modes";
 
 /** Whether a remembered permission decision allows or rejects a tool. */
 type PermissionDecision = "allow" | "reject";
@@ -95,6 +98,12 @@ interface TurnState {
 	thoughtMessageId: string | null;
 }
 
+/** The client-side ACP calls a session makes: `session/update` and `session/request_permission`. */
+export interface AcpClientConn {
+	sessionUpdate(params: SessionNotification): Promise<void>;
+	requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>;
+}
+
 export interface AcpSessionDeps {
 	/** ACP sessionId, equal to the bound threadId. */
 	sessionId: string;
@@ -103,7 +112,7 @@ export interface AcpSessionDeps {
 	hostname: string;
 	shell: ResolvedShell;
 	/** Connection used to push session/update and request permissions. */
-	conn: Pick<AgentSideConnection, "sessionUpdate" | "requestPermission">;
+	conn: AcpClientConn;
 	/** Shared bound client (only the methods this session needs). */
 	client: Pick<BoundClient, "sendMessage" | "cancelThread">;
 	/** Tool handlers built for this session's cwd (from buildToolSet). */
@@ -586,7 +595,7 @@ export class AcpSession {
 		const remembered = this.permissionMemory.get(toolName);
 		if (remembered) return remembered;
 
-		let response: Awaited<ReturnType<typeof this.deps.conn.requestPermission>>;
+		let response: RequestPermissionResponse;
 		try {
 			response = await this.deps.conn.requestPermission({
 				sessionId: this.deps.sessionId,
@@ -756,9 +765,7 @@ export class AcpSession {
 	 * (the field is optional there). No-op when no turn is active (e.g. replay,
 	 * which stamps the persisted row id directly in messageToSessionUpdate).
 	 */
-	private stampMessageId(
-		update: Parameters<AgentSideConnection["sessionUpdate"]>[0]["update"],
-	): void {
+	private stampMessageId(update: SessionUpdate): void {
 		const turn = this.turn;
 		if (!turn) return;
 		switch (update.sessionUpdate) {
@@ -781,9 +788,7 @@ export class AcpSession {
 		}
 	}
 
-	private async send(
-		update: Parameters<AgentSideConnection["sessionUpdate"]>[0]["update"],
-	): Promise<void> {
+	private async send(update: SessionUpdate): Promise<void> {
 		this.stampMessageId(update);
 		try {
 			await this.deps.conn.sessionUpdate({ sessionId: this.deps.sessionId, update });

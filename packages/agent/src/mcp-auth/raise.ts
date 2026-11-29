@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import {
 	type ChallengeDemand,
-	type McpAuthChallenge,
 	challengeId,
 	findChallengeById,
+	type McpAuthChallenge,
 	raiseChallenge,
 } from "@bound/core";
 

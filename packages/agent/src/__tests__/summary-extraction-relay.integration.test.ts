@@ -1,12 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-
-import { type WsTestCluster, createWsTestCluster } from "../../../sync/src/__tests__/test-harness";
-
 import { applyMetricsSchema } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
+import { createWsTestCluster, type WsTestCluster } from "../../../sync/src/__tests__/test-harness";
 
 import { resolveModel } from "../model-resolution";
 import { createRelayBackend } from "../relay-backend";

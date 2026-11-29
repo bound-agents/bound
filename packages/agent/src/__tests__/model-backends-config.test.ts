@@ -108,9 +108,7 @@ export default { backends: [{ id: "local", provider: "openai-compatible", model:
 	});
 
 	it("loads template literals in helpers and price callbacks without env expansion (#280)", async () => {
-		// biome-ignore lint/performance/noDelete: `process.env.X = undefined` stores the string "undefined"; only delete makes the var absent
 		delete process.env.id;
-		// biome-ignore lint/performance/noDelete: `process.env.X = undefined` stores the string "undefined"; only delete makes the var absent
 		delete process.env.rate;
 		writeFileSync(
 			join(configDir, "model_backends.js"),

@@ -1,4 +1,3 @@
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type {
 	OAuthClientProvider,
 	Prompt,
@@ -6,6 +5,7 @@ import type {
 	ServerCapabilities,
 	Tool,
 } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 /**
  * MCP Client for connecting to and managing external MCP servers.
  * Implements lifecycle management per spec §7.2.
@@ -51,7 +51,7 @@ export interface MCPServerConfig {
 	fetch?: typeof fetch;
 }
 
-export type { Tool, Resource, Prompt };
+export type { Prompt, Resource, Tool };
 
 interface ToolResultImage {
 	media_type: string;

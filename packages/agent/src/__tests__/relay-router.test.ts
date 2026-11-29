@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, isHostFresh } from "@bound/core";
 import { findEligibleHosts, findEligibleHostsByModel } from "../relay-router";
+
 // Test database setup
 let db: Database;
 let testDbPath: string;

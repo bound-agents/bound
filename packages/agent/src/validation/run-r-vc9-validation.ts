@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
-	SAMPLE_SIZE,
-	SAMPLE_WINDOW_DAYS,
 	buildTokenFrequencyTable,
 	checkR_VC9,
 	checkR_VC9b,
+	SAMPLE_SIZE,
+	SAMPLE_WINDOW_DAYS,
 } from "./r-vc9-compliance";
 import { isValidationDue, recordValidationRun, writeValidationEntry } from "./validation-entries";
 

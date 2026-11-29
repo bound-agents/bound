@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { renderDiscoverableArchive as renderArchiveLines } from "../stable-prefix/compose";
 import {
+	computeSynthesisBacklogCount,
 	type DiscoverableArchiveInput,
 	UNCATEGORIZED_CLUSTER_NAME,
 	VC15_TIER1_THRESHOLD,
-	computeSynthesisBacklogCount,
 } from "../summary-extraction";
 
 function renderDiscoverableArchive(input: DiscoverableArchiveInput) {
@@ -13,6 +13,7 @@ function renderDiscoverableArchive(input: DiscoverableArchiveInput) {
 		synthesisBacklogCount: computeSynthesisBacklogCount(input),
 	};
 }
+
 import type { DetailEntry } from "../summary-extraction";
 
 function createTestEntry(

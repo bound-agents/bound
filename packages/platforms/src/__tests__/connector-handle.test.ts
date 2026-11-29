@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, softDelete } from "@bound/core";
-import { connectorHandleId } from "../connector-handle-id.js";
 import {
 	createConnectorHandle,
 	getAllActiveConnectorHandles,
@@ -9,6 +8,7 @@ import {
 	getConnectorHandlesByServer,
 	updateConnectorHandleCursor,
 } from "../connector-handle.js";
+import { connectorHandleId } from "../connector-handle-id.js";
 
 describe("connector-handle CRUD", () => {
 	let db: Database;

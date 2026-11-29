@@ -2,10 +2,10 @@ import { describe, expect, it } from "bun:test";
 import type { StreamChunk } from "../../types";
 import type { CopilotAccountInfo } from "./auth-core";
 import {
-	GitHubCopilotDriver,
-	MAX_REASONING_OPAQUE_CHARS,
 	appendReasoningOpaque,
+	GitHubCopilotDriver,
 	injectReasoningOpaque,
+	MAX_REASONING_OPAQUE_CHARS,
 	messagesHaveImages,
 	resolveReasoningEffort,
 } from "./driver";
@@ -65,7 +65,7 @@ function responsesSse(modelId: string): Response {
 	const events = [
 		`event: response.created\ndata: ${JSON.stringify({
 			type: "response.created",
-			response: { id: "resp_1", model: modelId },
+			response: { id: "resp_1", created_at: 0, model: modelId },
 		})}`,
 		`event: response.completed\ndata: ${JSON.stringify({
 			type: "response.completed",
@@ -1214,7 +1214,7 @@ function responsesSseWithEncryptedReasoning(modelId: string): Response {
 	const events = [
 		`event: response.created\ndata: ${JSON.stringify({
 			type: "response.created",
-			response: { id: "resp_1", model: modelId },
+			response: { id: "resp_1", created_at: 0, model: modelId },
 		})}`,
 		`event: response.output_item.added\ndata: ${JSON.stringify({
 			type: "response.output_item.added",

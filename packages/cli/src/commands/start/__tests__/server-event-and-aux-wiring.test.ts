@@ -35,8 +35,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerRunningAuxLoop } from "@bound/agent";
-import { formatNotification } from "@bound/agent";
+import { formatNotification, registerRunningAuxLoop } from "@bound/agent";
 import {
 	applyMetricsSchema,
 	applySchema,
@@ -50,11 +49,11 @@ import {
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { initServer } from "../server.js";
 import {
 	createMcpAppProxyRelay,
 	createRemotePlatformRequest,
 	createRouteHealthRelay,
+	initServer,
 } from "../server.js";
 
 // ---------------------------------------------------------------------------

@@ -11,8 +11,9 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
+import { justBashWorkerRewritePlugin } from "./just-bash-worker-rewrite-plugin";
 
 async function main() {
 	// Ensure the _runtime staging exists — otherwise the embedded imports
@@ -31,36 +32,9 @@ async function main() {
 			target: `bun-${process.platform}-${process.arch}` as `bun-${string}-${string}`,
 			outfile,
 		},
-		plugins: [
-			{
-				name: "rewrite-just-bash-worker-paths",
-				setup(build) {
-					// Mirror scripts/build.ts's plugin exactly. Kept inline here
-					// rather than shared so this script stays self-contained.
-					const filterFor = (prefix: string) =>
-						new RegExp(`dist/bundle/chunks/${prefix}-[A-Z0-9]+\\.js$`);
-					const rewriteChunk = (kind: "python" | "jsExec", chunkPrefix: string) => {
-						build.onLoad({ filter: filterFor(chunkPrefix) }, (args) => {
-							const src = readFileSync(args.path, "utf8");
-							const candidates = [
-								'new URL("./worker.js",import.meta.url)',
-								'new URL("./worker.js", import.meta.url)',
-							];
-							const needle = candidates.find((c) => src.includes(c));
-							if (!needle) {
-								throw new Error(
-									`just-bash ${kind} chunk at ${args.path} missing expected URL pattern`,
-								);
-							}
-							const replacement = `new URL("file://" + (globalThis.__boundSandboxWorkerPath__?.("${kind}") ?? (()=>{throw new Error("sandbox worker path not materialized; createSandbox() must run before just-bash commands")})()))`;
-							return { contents: src.replace(needle, replacement), loader: "js" };
-						});
-					};
-					rewriteChunk("python", "python3");
-					rewriteChunk("jsExec", "js-exec");
-				},
-			},
-		],
+		// The same plugin object scripts/build.ts uses for the bound binary,
+		// so this smoke run exercises exactly the shipped chunk rewrites.
+		plugins: [justBashWorkerRewritePlugin()],
 	});
 	if (!build.success) {
 		for (const l of build.logs) console.error(l);

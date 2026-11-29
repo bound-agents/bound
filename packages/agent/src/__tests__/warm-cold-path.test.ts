@@ -4,24 +4,23 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AppContext } from "@bound/core";
 import {
-	InMemoryTurnStateStore,
 	applyMetricsSchema,
 	applySchema,
 	createDatabase,
+	InMemoryTurnStateStore,
 } from "@bound/core";
-import type { AppContext } from "@bound/core";
-import type { ChatParams, LLMBackend, StreamChunk, ToolDefinition } from "@bound/llm";
+import type { ChatParams, LLMBackend, LLMMessage, StreamChunk, ToolDefinition } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import type { LLMMessage } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { MainAgentLoop } from "../agent-loop";
 import { computeToolFingerprint } from "../cached-turn-state";
 
@@ -1311,13 +1310,14 @@ describe("warm-cold-path", () => {
 
 		describe("warm assemble-context span", () => {
 			let exporter: InMemorySpanExporter;
-			let provider: BasicTracerProvider;
+			let provider: TracerProvider;
 
 			beforeAll(() => {
 				context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 				exporter = new InMemorySpanExporter();
-				provider = new BasicTracerProvider();
-				provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+				provider = new TracerProvider({
+					spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+				});
 				trace.setGlobalTracerProvider(provider);
 			});
 

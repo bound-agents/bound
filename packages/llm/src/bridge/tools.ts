@@ -3,8 +3,8 @@
  * so we don't force a zod round-trip. Schemas pass through unchanged.
  */
 
-import { tool as aiTool, jsonSchema } from "ai";
 import type { ToolSet } from "ai";
+import { tool as aiTool, jsonSchema } from "ai";
 import type { ToolDefinition } from "../types";
 
 export function toToolSet(tools?: ToolDefinition[]): ToolSet | undefined {

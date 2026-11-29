@@ -6,7 +6,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname } from "node:path";
-import { type Result, err, ok } from "@bound/shared";
+import { err, ok, type Result } from "@bound/shared";
 import { createLaunchdManager } from "./launchd.js";
 import type { ServicePaths } from "./paths.js";
 import { createSystemdManager } from "./systemd.js";

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { insertRow, updateRow } from "../change-log";
 import { createDatabase } from "../database";
 import { applySchema } from "../schema";
+
 describe("Database Schema", () => {
 	let dbPath: string;
 

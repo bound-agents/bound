@@ -9,8 +9,8 @@
 
 import { describe, expect, it } from "bun:test";
 import {
-	WORKING_KNOWLEDGE_SUMMARY_CAP,
 	capWorkingKnowledgeSummaries,
+	WORKING_KNOWLEDGE_SUMMARY_CAP,
 } from "../../summary-extraction";
 import {
 	composeStableVolatileSubsection,

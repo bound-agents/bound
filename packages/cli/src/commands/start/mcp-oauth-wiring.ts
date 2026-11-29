@@ -19,7 +19,11 @@
 import {
 	type CoLocationServerConfig,
 	type CoLocationTokenResult,
+	consumeHandoff,
+	defaultMcpAuthPath,
 	type ExchangeOutcome,
+	getCoLocationAccessToken,
+	handleOwnerMcpAppProxy,
 	type MCPServerConfig,
 	McpChallengeResolver,
 	McpOAuthProvider,
@@ -28,10 +32,6 @@ import {
 	RaiseDebouncer,
 	type ResolverAttempt,
 	type ResolverServerConfig,
-	consumeHandoff,
-	defaultMcpAuthPath,
-	getCoLocationAccessToken,
-	handleOwnerMcpAppProxy,
 	raiseAuthChallenge,
 	writeHandoff,
 } from "@bound/agent";
@@ -322,7 +322,7 @@ export function createMcpOAuthWiring(
 		const outcome = raiseAuthChallenge(db, demand, siteId, debouncer);
 		// A fresh pre-auth raise always lands pending; confirm the row before claiming.
 		const raised = findChallengeById(db, outcome.challengeId);
-		if (!raised || raised.status !== "pending") {
+		if (raised?.status !== "pending") {
 			return {
 				ok: false,
 				error: `could not raise a pending challenge for "${serverName}" (its last attempt is ${raised?.status ?? "missing"}); resolve the prior failure or retry`,

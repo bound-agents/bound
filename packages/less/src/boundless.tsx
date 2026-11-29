@@ -1,27 +1,26 @@
 #!/usr/bin/env bun
 
 import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { hostname as getHostname } from "node:os";
+import { hostname as getHostname, homedir } from "node:os";
 import { join } from "node:path";
 import { BoundClient } from "@bound/client";
 import {
-	type Thread,
 	formatVersionLine,
 	getBuildInfo,
 	initTelemetry,
 	loadBuildInfo,
 	prewarmHighlighter,
 	shutdownTelemetry,
+	type Thread,
 } from "@bound/shared";
 import {
 	ArgumentScannerError,
-	type CommandContext,
-	type StricliProcess,
 	buildApplication,
 	buildCommand,
+	type CommandContext,
 	formatMessageForArgumentScannerError,
 	run,
+	type StricliProcess,
 	text_en,
 } from "@stricli/core";
 import { render } from "ink";
@@ -41,7 +40,7 @@ import { SandboxOverrideStore } from "./tools/sandbox-override";
 import { resolveSandboxConfig } from "./tools/sandbox-policy";
 import { type ResolvedShell, resolveShell } from "./tools/shell";
 import { App } from "./tui/App";
-import { TerminalTitleController, formatThreadTitleForTerminal } from "./tui/util/terminal-title";
+import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 
 export async function shutdownBeforeFatalExit(
 	shutdown: () => Promise<void> = shutdownTelemetry,
@@ -140,9 +139,11 @@ const parseArgsApp = buildApplication<ParseArgsContext>(parseArgsCommand, {
 			exceptionWhileParsingArguments: (exc: unknown) =>
 				exc instanceof ArgumentScannerError
 					? formatMessageForArgumentScannerError(exc, {
+							// biome-ignore-start lint/correctness/noComponentHookFactories: these are stricli error-class keys, not React components
 							FlagNotFoundError: (e) => `Unknown flag: --${e.input}`,
 							AliasNotFoundError: (e) => `Unknown flag: -${e.input}`,
 							UnsatisfiedFlagError: (e) => `Flag --${e.externalFlagName} requires a value`,
+							// biome-ignore-end lint/correctness/noComponentHookFactories: stricli error-class keys
 						})
 					: String(exc),
 		}),

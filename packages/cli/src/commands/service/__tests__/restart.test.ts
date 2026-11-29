@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
-import { type ServiceRestartDeps, runServiceRestart } from "../restart";
+import { runServiceRestart, type ServiceRestartDeps } from "../restart";
 import { type SupervisorState, writeSupervisorState } from "../supervisor-state";
 
 let dir: string;

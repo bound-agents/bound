@@ -12,7 +12,9 @@ const NODE_ONLY_TELEMETRY_SIGNATURES = [
 	"@opentelemetry/exporter-metrics-otlp-http",
 	"OTLPTraceExporter",
 	"OTLPMetricExporter",
-	"AsyncLocalStorageContextManager",
+	// @opentelemetry/api 1.10 names the class in a diag warning string, so match the
+	// class declaration rather than the bare identifier.
+	"class AsyncLocalStorageContextManager",
 ];
 
 describe("browser bundle", () => {

@@ -5,7 +5,7 @@
  * serializing prompts, memory, tool payloads, or file content.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { LogLevel, Logger } from "@bound/shared";
+import type { Logger, LogLevel } from "@bound/shared";
 import { createLoggingFetch } from "../fetch-logger";
 
 interface CapturedLog {

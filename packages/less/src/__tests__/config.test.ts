@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type Config,
-	type McpConfig,
 	loadConfig,
 	loadMcpConfig,
+	type McpConfig,
 	saveConfig,
 	saveMcpConfig,
 } from "../config";

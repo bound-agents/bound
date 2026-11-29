@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import type { McpServerManager } from "../mcp/manager";
-import { type ToolNameMapping, proxyToolCall } from "../mcp/proxy";
+import { proxyToolCall, type ToolNameMapping } from "../mcp/proxy";
 
 // Mock the MCP manager
 const createMockManager = (getClientImpl: (name: string) => any = () => null): McpServerManager => {

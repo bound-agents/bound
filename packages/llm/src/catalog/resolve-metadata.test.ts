@@ -7,8 +7,8 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { resolveModelMetadata } from "./resolve-metadata";
 import type { MetadataLayer } from "./resolve-metadata";
+import { resolveModelMetadata } from "./resolve-metadata";
 
 const providerModelId = "claude-opus-4";
 

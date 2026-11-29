@@ -8,10 +8,10 @@ export type {
 	ToolResultWithMetadata,
 } from "@bound/loop";
 export {
-	VALID_TRANSITIONS,
 	isClientToolCallRequest,
 	isDeferredToolResult,
 	isToolResultWithMetadata,
+	VALID_TRANSITIONS,
 } from "@bound/loop";
 
 /**

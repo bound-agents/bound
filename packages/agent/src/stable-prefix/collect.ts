@@ -49,10 +49,11 @@ import type { Database } from "bun:sqlite";
 import { findClusterConfigValueByKey, listActiveSkillNameDescriptions } from "@bound/core";
 import {
 	type ClusterModelRoles,
-	ROUTING_MODEL_ROLES_KEY,
 	compareBytewise,
 	createLogger,
+	ROUTING_MODEL_ROLES_KEY,
 } from "@bound/shared";
+import type { StageEntry, Vc15Tunables } from "../summary-extraction";
 import {
 	buildParentSummaryMap,
 	buildStaleChildrenMap,
@@ -61,7 +62,6 @@ import {
 	loadSummaryEntries,
 	resolveVc15Tunables,
 } from "../summary-extraction";
-import type { StageEntry, Vc15Tunables } from "../summary-extraction";
 import type { ClusterModelView, StableVolatileInputs } from "./types";
 
 const logger = createLogger("@bound/agent", "stable-prefix");

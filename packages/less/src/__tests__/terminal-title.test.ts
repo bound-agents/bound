@@ -1,12 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import {
 	CLEAR_TERMINAL_TITLE,
+	formatThreadTitleForTerminal,
 	RESTORE_TERMINAL_TITLE,
 	SAVE_TERMINAL_TITLE,
-	TerminalTitleController,
-	formatThreadTitleForTerminal,
 	sanitizeTerminalTitle,
 	supportsTitleStack,
+	TerminalTitleController,
 } from "../tui/util/terminal-title";
 
 function captureStream() {

@@ -12,8 +12,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
 import type { AppContext } from "@bound/core";
+import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { ROUTING_MODEL_ROLES_KEY } from "@bound/shared";

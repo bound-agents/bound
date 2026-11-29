@@ -15,9 +15,10 @@
 
 import { Readable, Writable } from "node:stream";
 import {
-	type Agent,
-	AgentSideConnection,
+	type AgentApp,
+	type AgentContext,
 	type AuthenticateResponse,
+	agent as acpAgent,
 	type CancelNotification,
 	type CloseSessionRequest,
 	type CloseSessionResponse,
@@ -29,8 +30,10 @@ import {
 	type LoadSessionRequest,
 	type LoadSessionResponse,
 	type McpServer,
+	methods,
 	type NewSessionRequest,
 	type NewSessionResponse,
+	ndJsonStream,
 	PROTOCOL_VERSION,
 	type PromptRequest,
 	type PromptResponse,
@@ -38,7 +41,6 @@ import {
 	type SessionConfigOption,
 	type SetSessionConfigOptionRequest,
 	type SetSessionConfigOptionResponse,
-	ndJsonStream,
 } from "@agentclientprotocol/sdk";
 import { BoundClient, sortClusterModelsById } from "@bound/client";
 import { getBuildInfo } from "@bound/shared";
@@ -55,17 +57,17 @@ import { messageToSessionUpdate, promptToContent } from "./mapping";
 import { acpMcpServersToConfigs, mergeMcpConfigs } from "./mcp-config";
 import {
 	DEFAULT_MODE_ID,
-	MODE_CONFIG_ID,
-	type SessionModeId,
 	isSessionModeId,
+	MODE_CONFIG_ID,
 	modeConfigOption,
+	type SessionModeId,
 } from "./modes";
-import { AcpSession } from "./session";
+import { type AcpClientConn, AcpSession } from "./session";
 import { listRememberedLocalSessions, rememberLocalSession } from "./session-registry";
 
 export interface BoundAcpAgentOptions {
 	client: BoundClient;
-	conn: AgentSideConnection;
+	conn: AcpClientConn;
 	mcpManager: McpServerManager;
 	mcpConfigs: McpServerConfig[];
 	configDir: string;
@@ -97,11 +99,12 @@ const DEFAULT_CLIENT_INFO: Implementation = {
 };
 
 /**
- * Implements the ACP {@link Agent} interface, bridging to a bound daemon. One
- * instance owns the shared {@link BoundClient} and a map of live sessions, and
- * routes WebSocket events to the right session by thread id.
+ * Implements the ACP agent methods, bridging to a bound daemon. One instance
+ * owns the shared {@link BoundClient} and a map of live sessions, and routes
+ * WebSocket events to the right session by thread id. {@link createBoundAcpApp}
+ * registers these methods as typed handlers on an SDK agent app.
  */
-export class BoundAcpAgent implements Agent {
+export class BoundAcpAgent {
 	private readonly opts: BoundAcpAgentOptions;
 	private readonly sessions = new Map<string, SessionEntry>();
 	private readonly lockedThreads: Set<string>;
@@ -559,9 +562,45 @@ export interface RunAcpServerOptions {
 	contextFiles?: string[];
 }
 
+/** Adapts an SDK agent-side peer context to the calls an {@link AcpSession} makes. */
+function clientConnFromContext(ctx: AgentContext): AcpClientConn {
+	return {
+		sessionUpdate: (params) => ctx.notify(methods.client.session.update, params),
+		requestPermission: (params) => ctx.request(methods.client.session.requestPermission, params),
+	};
+}
+
+/**
+ * Builds the SDK agent app that serves a {@link BoundAcpAgent}. The agent is
+ * constructed per connection in `onConnect` (which runs before the first inbound
+ * message) so it holds that connection's client context.
+ */
+export function createBoundAcpApp(makeAgent: (conn: AcpClientConn) => BoundAcpAgent): AgentApp {
+	let bound: BoundAcpAgent | undefined;
+	const current = (): BoundAcpAgent => {
+		if (!bound) throw RequestError.internalError(undefined, "ACP agent is not connected");
+		return bound;
+	};
+	return acpAgent({ name: "boundless" })
+		.onConnect((connection) => {
+			bound = makeAgent(clientConnFromContext(connection.client));
+		})
+		.onRequest(methods.agent.initialize, ({ params }) => current().initialize(params))
+		.onRequest(methods.agent.authenticate, ({ params }) => current().authenticate(params))
+		.onRequest(methods.agent.session.new, ({ params }) => current().newSession(params))
+		.onRequest(methods.agent.session.load, ({ params }) => current().loadSession(params))
+		.onRequest(methods.agent.session.list, ({ params }) => current().listSessions(params))
+		.onRequest(methods.agent.session.prompt, ({ params }) => current().prompt(params))
+		.onRequest(methods.agent.session.close, ({ params }) => current().closeSession(params))
+		.onRequest(methods.agent.session.setConfigOption, ({ params }) =>
+			current().setSessionConfigOption(params),
+		)
+		.onNotification(methods.agent.session.cancel, ({ params }) => current().cancel(params));
+}
+
 /**
  * Entry point for `boundless --acp`. Connects the shared BoundClient, wires
- * stdio into an AgentSideConnection, and resolves once the connection closes.
+ * stdio into an ACP agent app, and resolves once the connection closes.
  *
  * stdout is the JSON-RPC channel: this function must run before any other code
  * writes to stdout, and the caller must not render a TUI in this mode.
@@ -579,7 +618,7 @@ export async function runAcpServer(opts: RunAcpServerOptions): Promise<void> {
 	const stream = ndJsonStream(output, input);
 
 	let agent: BoundAcpAgent | undefined;
-	const connection = new AgentSideConnection((conn): BoundAcpAgent => {
+	const app = createBoundAcpApp((conn): BoundAcpAgent => {
 		agent = new BoundAcpAgent({
 			client,
 			conn,
@@ -594,7 +633,8 @@ export async function runAcpServer(opts: RunAcpServerOptions): Promise<void> {
 			contextFiles: opts.contextFiles,
 		});
 		return agent;
-	}, stream);
+	});
+	const connection = app.connect(stream);
 
 	opts.logger.info("acp_server_started", { url: opts.url });
 	await connection.closed;

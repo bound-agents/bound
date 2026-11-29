@@ -200,7 +200,7 @@ Two schema subtleties worth keeping in hand when touching this code. First, the 
 
 Runtime guard: the last step of `toModelMessages` (`guardPromptSchema`) checks each message against ai's `modelMessageSchema`. A valid message comes back as the same object. In an invalid one, each content part or tool-result `output.value` item that fails is replaced with `[Unsupported <type> content omitted: it does not match the model prompt schema]`, keeping tool-call ids and call/result pairing, and the bridge logs one warning per replacement (message index, role, item type; never content). The placeholder depends only on the item's `type`, so the same history yields the same prompt bytes and the prompt-cache prefix holds. A drifted persisted item now costs that one item, not the thread. Don't treat the guard as license to emit new shapes: a warning from it is a bridge bug to fix.
 
-Test guards: `packages/llm/src/__tests__/ai-sdk-bridge.test.ts` drives the real validator — `generateText` + `MockLanguageModelV4` — with one test asserting bridge output passes prompt validation and a control asserting the raw legacy `media` item still fails it; `prompt-schema-guard.test.ts` pins the repair, and `packages/agent/src/__tests__/agent-loop-prompt-guard.test.ts` runs a full turn through a real driver over a thread holding a drifted tool_result.
+Test guards: `packages/llm/src/__tests__/ai-sdk-bridge.test.ts` checks bridge output against ai's exported `modelMessageSchema` and drives `generateText` + `MockLanguageModelV4` end to end, with a control asserting the raw legacy `media` item still fails the schema (ai 7.0.184 stopped validating tool-result content inside `generateText`, so the schema check is the guard); `prompt-schema-guard.test.ts` pins the repair, and `packages/agent/src/__tests__/agent-loop-prompt-guard.test.ts` runs a full turn through a real driver over a thread holding a drifted tool_result.
 
 ### Bun coverage thresholds are per-file, `--parallel` under-reports, and 1.4.0 over-reports
 
@@ -252,3 +252,17 @@ it("pins bun test on Windows", async () => {
 Delete the `await new Promise((r) => setTimeout(r, 20))` line and the test passes: `expect(p).rejects` then attaches its handler in the same synchronous step that created `p`, before the event loop turns once. With the yield in between, `p` sits pending with no handler while the loop runs a timer, and the matcher attaches to it afterward; on Windows that late attach is the path that wedges the loop. Tests that start a request, yield so the system under test can act (insert a row, fire an event), and then assert the rejection hit exactly this shape — `remotePlatformRequest` test (b) in `packages/cli/src/__tests__/remote-platform-durable-response.test.ts` did.
 
 Await the promise yourself and assert on the caught error: `try { await p } catch (err) { caught = err }` passes in about 0.2s on the same host.
+
+The same hang shows up on macOS when `p` rejects from a `MessageChannel` task instead of a timer. `@agentclientprotocol/sdk` 2.12.0 delivers JSON-RPC responses through `nextTask()` inside `Connection.receive()`, so `await expect(agentProxy.prompt(...)).rejects.toThrow(...)` in the ACP harness tests pinned the file until the run was killed. `packages/less/src/acp/__tests__/agent.test.ts` and `server-round4.test.ts` catch the rejection through a local `rejectionOf(promise)` helper instead; the ACP suite finishes in about 2s.
+
+### pino 10.4 crashes after any just-bash `exec()` under Bun
+
+`@bound/shared` pins `pino` at `10.3.1`. pino 10.4.0's `lib/caller.js` runs `util.getCallSites().slice(2).map(...)` on every `pino(...)` call. Bun 1.4.5's `getCallSites()` returns the formatted stack **string** instead of a `CallSite[]` once `Error.prepareStackTrace` has been deleted, and it keeps returning a string even after the original function is assigned back:
+
+```ts
+import { getCallSites } from "node:util";
+const p = Error.prepareStackTrace; delete (Error as { prepareStackTrace?: unknown }).prepareStackTrace; Error.prepareStackTrace = p;
+console.log(Array.isArray(getCallSites())); // false on Bun 1.4.5: a string, so .slice(2).map is undefined
+```
+
+One `bash.exec()` through just-bash 3.6.1 (with or without `defenseInDepth`, including the `createSandbox` shell) leaves the process in the same state: `Error.prepareStackTrace` still `===` the original native function, `getCallSites()` a string. The damage is process-wide, so the first `createLogger()` call after any sandbox command throws `TypeError: getCallSites().slice(2).map is not a function`. Restoring `Error.prepareStackTrace` does not repair it, so the only in-repo workaround is wrapping `node:util`'s `getCallSites`. Stay on `10.3.1`, which reads callers through `Error.prepareStackTrace` and never calls `getCallSites`, until Bun or pino fixes its side.

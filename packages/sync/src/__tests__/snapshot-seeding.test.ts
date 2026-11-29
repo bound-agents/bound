@@ -3,12 +3,10 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-
-import { HLC_ZERO } from "@bound/shared";
 import type { SyncedTableName } from "@bound/shared";
+import { HLC_ZERO } from "@bound/shared";
 
 import { applySnapshotRows, clearColumnCache } from "../reducers.js";
-import { WsMessageType, decodeFrame, encodeFrame } from "../ws-frames.js";
 import type {
 	ReseedRequestPayload,
 	SnapshotAckPayload,
@@ -16,6 +14,7 @@ import type {
 	SnapshotChunkPayload,
 	SnapshotEndPayload,
 } from "../ws-frames.js";
+import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
 
 // ── Helpers ──────────────────────────────────────────────────────────
 

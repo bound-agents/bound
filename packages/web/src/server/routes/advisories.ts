@@ -8,7 +8,7 @@ import {
 	listActiveAdvisories,
 	listAdvisoriesByStatus,
 } from "@bound/core";
-import { type TypedEventEmitter, advisorySeverity } from "@bound/shared";
+import { advisorySeverity, type TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
 
 export function createAdvisoriesRoutes(

@@ -1,7 +1,7 @@
 import type { SkillFileEntry } from "@bound/shared";
 import { z } from "zod";
 import type { RegisteredTool, ToolContext } from "../types";
-import { MAX_SKILL_NAME_LENGTH, SKILL_NAME_REGEX, importSkillFromFiles } from "./skill-utils.js";
+import { importSkillFromFiles, MAX_SKILL_NAME_LENGTH, SKILL_NAME_REGEX } from "./skill-utils.js";
 import { defineToolSchema } from "./tool-schema";
 
 const skillSchema = z.object({

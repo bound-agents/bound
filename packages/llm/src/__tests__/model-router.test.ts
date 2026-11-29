@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ModelRouter, createModelRouter } from "../model-router";
+import { createModelRouter, ModelRouter } from "../model-router";
 import type {
 	BackendCapabilities,
 	BackendReadiness,

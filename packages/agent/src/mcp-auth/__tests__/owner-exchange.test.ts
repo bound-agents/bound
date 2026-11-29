@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, findChallengeById, markResolved, raiseChallenge } from "@bound/core";
 import {
-	type McpAuthHandoffPayload,
-	type OwnerServerConfig,
 	classifyAuthorizeError,
 	consumeHandoff,
+	type McpAuthHandoffPayload,
+	type OwnerServerConfig,
 } from "../owner-exchange";
 import { McpTokenStore } from "../token-store";
 

@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { resolve } from "node:path";
 import {
 	ALLOWLIST,
-	SEAM_PATH,
 	collectViolations,
 	findViolations,
+	SEAM_PATH,
 	shouldExclude,
 } from "../validate-sandbox-exec-seam";
 

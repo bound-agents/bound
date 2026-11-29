@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { MCPClient, MCPServerConfig } from "@bound/agent";
+import type { MCPClient, MCPServerConfig, Tool } from "@bound/agent";
 import { AuthChallengeRaisedError } from "@bound/agent";
-import type { Tool } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import type { Logger, McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";

@@ -13,16 +13,16 @@ import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
 import {
-	STATUS_ACTIVE,
-	STATUS_INACTIVE,
-	STATUS_NOT_INSTALLED,
-	type ServiceCommandDeps,
-	type ServiceInstallArgs,
 	runServiceCommand,
 	runServiceInstall,
 	runServiceStatus,
 	runServiceStop,
 	runServiceUninstall,
+	type ServiceCommandDeps,
+	type ServiceInstallArgs,
+	STATUS_ACTIVE,
+	STATUS_INACTIVE,
+	STATUS_NOT_INSTALLED,
 } from "../commands";
 import { readServiceEnvFile, writeServiceEnvFile } from "../env-file";
 import { writeSupervisorState } from "../supervisor-state";

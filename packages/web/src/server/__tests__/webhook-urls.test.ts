@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { type ClusterHostRow, buildWebhookUrls, webhookUrlFromBase } from "../webhook-urls";
+import { buildWebhookUrls, type ClusterHostRow, webhookUrlFromBase } from "../webhook-urls";
 
 describe("webhookUrlFromBase", () => {
 	it("returns null for empty input", () => {

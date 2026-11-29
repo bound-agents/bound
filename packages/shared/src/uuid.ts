@@ -1,4 +1,4 @@
-import { sha1 } from "@noble/hashes/sha1";
+import { sha1 } from "@noble/hashes/legacy.js";
 
 export const BOUND_NAMESPACE = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 

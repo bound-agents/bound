@@ -29,9 +29,9 @@ import {
 	webhookUpdate,
 } from "./commands/webhook.js";
 import {
+	booleanFlag,
 	type CliContext,
 	type CliIO,
-	booleanFlag,
 	cliText,
 	defaultCliIO,
 	defaultedStringFlag,

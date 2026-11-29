@@ -1,3 +1,5 @@
+import type { Database } from "bun:sqlite";
+import { redactMessage, redactThread } from "@bound/agent";
 import {
 	findLiveMessageByIdAndThread,
 	findLiveThreadById,
@@ -6,9 +8,6 @@ import {
 	listMessagesByThread,
 	listTurnsByThread,
 } from "@bound/core";
-
-import type { Database } from "bun:sqlite";
-import { redactMessage, redactThread } from "@bound/agent";
 import type { Message } from "@bound/shared";
 import { Hono } from "hono";
 

@@ -146,7 +146,6 @@ describe("MessageBlock round4 uncovered branches", () => {
 		it("renders an unknown role as a dim bracketed line", () => {
 			const message = messageFixture({
 				id: "weird-role",
-				// biome-ignore lint/suspicious/noExplicitAny: exercising the fallback for an unmodeled role
 				role: "mystery" as any,
 				content: "unmapped payload",
 			});

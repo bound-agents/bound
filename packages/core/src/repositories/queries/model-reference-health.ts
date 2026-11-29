@@ -2,12 +2,12 @@ import type { Database } from "bun:sqlite";
 import {
 	type ClusterModelRoles,
 	type HostModelEntry,
+	hintMatchesAnyLogicalModel,
 	MODEL_UNRESOLVABLE_PARK_REASON,
 	type NormalizeKeyFn,
 	RESERVED_MODEL_ROLES,
 	ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
 	ROUTING_MODEL_ROLES_KEY,
-	hintMatchesAnyLogicalModel,
 } from "@bound/shared";
 import { getAll, queryBuilder } from "../../query-builder";
 import { findClusterConfigValueByKey } from "../cluster-config";

@@ -34,9 +34,9 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
 	type AppContext,
-	InMemoryTurnStateStore,
 	applyMetricsSchema,
 	applySchema,
+	InMemoryTurnStateStore,
 	insertRow,
 } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";

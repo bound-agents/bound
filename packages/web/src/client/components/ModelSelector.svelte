@@ -5,9 +5,9 @@
 	import { client } from "../lib/bound";
 	import { type ModelHealthState, modelHealthState, routeHealthLabel } from "../lib/model-health";
 	import {
-		type ModelOption,
 		buildModelOptions,
 		logicalModelFor,
+		type ModelOption,
 		resolveInitialModel,
 	} from "../lib/model-hint";
 	import { buildModelLabels, compareLabels } from "../lib/model-labels";

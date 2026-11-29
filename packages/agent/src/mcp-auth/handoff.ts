@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { LOCAL_WORK_TARGET, insertDurableWork } from "@bound/core";
+import { insertDurableWork, LOCAL_WORK_TARGET } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ResolverAttempt } from "./resolver";
 

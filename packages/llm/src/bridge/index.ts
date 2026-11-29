@@ -12,6 +12,7 @@
  * injected by the caller via providerOptions — see the individual drivers.
  */
 
+export { mapError } from "./errors";
 export {
 	ANTHROPIC_ENVELOPE,
 	BEDROCK_PERMISSIVE_ENVELOPE,
@@ -22,7 +23,6 @@ export {
 	sanitizeToolUseId,
 	toModelMessages,
 } from "./messages";
+export { isResponsesInputRejection, summarizeRequestShape } from "./request-diagnostics";
 export { type MapChunksOptions, mapChunks } from "./stream";
 export { toToolSet } from "./tools";
-export { mapError } from "./errors";
-export { isResponsesInputRejection, summarizeRequestShape } from "./request-diagnostics";

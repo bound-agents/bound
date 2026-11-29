@@ -1,4 +1,4 @@
-import { type Logger, createLogger } from "@bound/shared";
+import { createLogger, type Logger } from "@bound/shared";
 
 // Lazily created, not at module scope: `createLogger()` materializes the pino
 // root, which mkdirs `logs/` and opens `logs/bound.log` under process.cwd()

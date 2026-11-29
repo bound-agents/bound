@@ -2,8 +2,8 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-	ELF_MACHINE,
 	buildNativePackageManifest,
+	ELF_MACHINE,
 	hasLibnodeDependency,
 	loaderPrebuildPath,
 	nodeGypRebuildCommand,
@@ -67,7 +67,7 @@ describe("Tree-sitter native release staging", () => {
 				"utf8",
 			);
 			const bindingGyp = readFileSync(join(entry.packageRoot, "binding.gyp"), "utf8");
-			expect(bindingGyp).toContain(`\"target_name\": \"${targetName}\"`);
+			expect(bindingGyp).toContain(`"target_name": "${targetName}"`);
 			expect(entry.buildTargetName).toBe(targetName);
 			// join() yields native separators, so compare on a normalized form —
 			// a forward-slash toEndWith can never match on Windows.

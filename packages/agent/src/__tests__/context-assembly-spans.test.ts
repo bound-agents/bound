@@ -9,16 +9,16 @@ import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { assembleContext } from "../context-assembly";
 
 describe("Context Assembly OTEL Spans", () => {
 	let db: Database;
 	let tmpDir: string;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 	let exporter: InMemorySpanExporter;
 	let userId: string;
 
@@ -34,8 +34,9 @@ describe("Context Assembly OTEL Spans", () => {
 		);
 		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
 		trace.setGlobalTracerProvider(provider);
 	});
 	beforeEach(() => exporter.reset());
@@ -81,7 +82,8 @@ describe("Context Assembly OTEL Spans", () => {
 			"context.history.prepare",
 		]);
 		const parent = spans.find((span) => span.name === "agent-loop.assemble-context");
-		for (const span of contextSpans) expect(span.parentSpanId).toBe(parent?.spanContext().spanId);
+		for (const span of contextSpans)
+			expect(span.parentSpanContext?.spanId).toBe(parent?.spanContext().spanId);
 		const events = contextSpans.flatMap((span) => span.events);
 		for (const name of [
 			"context.stage-1-message-retrieval",

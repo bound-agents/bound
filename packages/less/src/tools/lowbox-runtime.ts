@@ -6,9 +6,9 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { LOWBOX_EMBEDDED_HELPER, LOWBOX_HELPER_HASH } from "../_lowbox/embedded";
 import {
+	computeGitProtectedPaths,
 	type ResolvedSandboxConfig,
 	type SandboxSpawnResult,
-	computeGitProtectedPaths,
 } from "./sandbox-policy";
 import type { ResolvedShell } from "./shell";
 

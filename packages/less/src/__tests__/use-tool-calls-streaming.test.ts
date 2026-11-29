@@ -108,8 +108,9 @@ describe("useToolCalls shell streaming branch", () => {
 			const resultPromise = client.fireToolCall({
 				call_id: "bash2",
 				tool_name: shell.toolName,
-				// Two lines so a chunk lands on the card mid-run.
-				arguments: { command: "printf 'chunk-a\\nchunk-b\\n'" },
+				// Pause briefly between lines so the first chunk lands on the card mid-run
+				// before `finally` removes the completed entry under React 19 batching.
+				arguments: { command: "printf 'chunk-a\\n'; sleep 0.12; printf 'chunk-b\\n'" },
 				thread_id: "t1",
 			} as ToolCallRequest);
 			await tick();

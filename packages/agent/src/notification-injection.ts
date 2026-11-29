@@ -2,9 +2,9 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { type DispatchEntry, insertRow, writeMessageMetadata } from "@bound/core";
 import {
+	buildIntrospectNotificationPrefix,
 	NOTIFICATION_TAG_PREFIX,
 	PROACTIVE_NOTIFICATION_PREFIX,
-	buildIntrospectNotificationPrefix,
 } from "@bound/shared/notification-format";
 import { WARM_POKE_MARKER } from "./cache-warm-poke";
 

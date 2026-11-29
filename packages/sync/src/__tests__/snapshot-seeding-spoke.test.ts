@@ -8,12 +8,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 
 import type { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
-import { WsMessageType, decodeFrame } from "../ws-frames.js";
 import type {
 	SnapshotBeginPayload,
 	SnapshotChunkPayload,
 	SnapshotEndPayload,
 } from "../ws-frames.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
 
 // Records every call the spoke handlers make across the DB-apply boundary.
 interface TransportCalls {

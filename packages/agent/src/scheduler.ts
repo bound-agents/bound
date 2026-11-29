@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
 import {
-	DEFAULT_MODEL_HINT,
-	HOST_HEARTBEAT_INTERVAL,
 	acknowledgeDurableWork,
 	claimLocalDurableWork,
 	countPendingIntakeDurableWork,
 	createChangeLogEntry,
+	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
 	findClusterConfigValueByKey,
 	findThreadById,
 	findThreadIdById,
+	HOST_HEARTBEAT_INTERVAL,
 	insertDurableWork,
 	insertRow,
 	listEventTasksByTrigger,
@@ -21,18 +21,18 @@ import {
 	withTx,
 } from "@bound/core";
 import type { PlatformRegisteredTool } from "@bound/platforms";
+import type { Task } from "@bound/shared";
 import {
 	BOUND_NAMESPACE,
+	deterministicUUID,
+	formatError,
 	MODEL_UNRESOLVABLE_PARK_REASON,
+	parseJsonUntyped,
 	RESERVED_MODEL_ROLES,
 	ROUTING_MODEL_ROLES_KEY,
 	RPC_REQUEST_TTL_MS,
-	deterministicUUID,
-	formatError,
-	parseJsonUntyped,
 } from "@bound/shared";
-import type { Task } from "@bound/shared";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { createAdvisory } from "./advisories";
 import type { MainAgentLoop } from "./agent-loop";
 import { buildConsolidationContext } from "./consolidation-context";
@@ -904,7 +904,7 @@ export class Scheduler {
 		private ctx: AppContext,
 		private agentLoopFactory: (config: AgentLoopConfig) => MainAgentLoop,
 		private config: SchedulerConfig = {},
-		private sandbox?: {
+		_sandbox?: {
 			exec?: (cmd: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 		},
 	) {

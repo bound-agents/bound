@@ -22,9 +22,9 @@ import fc from "fast-check";
 import {
 	type ParsedToolCall,
 	type ShouldRetryRelayCallInput,
-	type ToolAnnotations,
 	scaledSilenceTimeout,
 	shouldRetryRelayCall,
+	type ToolAnnotations,
 	toolCallSignature,
 	toolErrorSignature,
 	truncateForNudge,

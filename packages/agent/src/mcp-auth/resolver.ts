@@ -2,11 +2,11 @@ import type { Database } from "bun:sqlite";
 import { findChallengeById } from "@bound/core";
 import {
 	type AuthorizationServerMetadata,
+	discoverAuthorizationServerMetadata,
+	discoverOAuthProtectedResourceMetadata,
 	type OAuthClientInformationMixed,
 	type OAuthClientMetadata,
 	type OAuthProtectedResourceMetadata,
-	discoverAuthorizationServerMetadata,
-	discoverOAuthProtectedResourceMetadata,
 	registerClient,
 	startAuthorization,
 } from "@modelcontextprotocol/client";

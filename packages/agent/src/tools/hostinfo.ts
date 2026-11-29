@@ -1,4 +1,4 @@
-import { HLC_ZERO, formatError, parseHlc } from "@bound/shared";
+import { formatError, HLC_ZERO, parseHlc } from "@bound/shared";
 import { z } from "zod";
 import { getClientSessions } from "../delegation.js";
 import { resolveHubSiteId } from "../topology.js";

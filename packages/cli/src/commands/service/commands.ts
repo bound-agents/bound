@@ -6,16 +6,16 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
 import {
-	type ServiceEnv,
 	parseEnvAssignment,
 	parseServiceEnv,
 	readServiceEnvFile,
+	type ServiceEnv,
 	writeServiceEnvFile,
 } from "./env-file.js";
 import {
+	bunCommandRunner,
 	type CommandRunner,
 	type ServiceManager,
-	bunCommandRunner,
 	selectServiceManager,
 } from "./manager.js";
 import { isCompiledBinary, resolveServicePaths } from "./paths.js";

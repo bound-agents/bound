@@ -1,4 +1,4 @@
-import { TimeoutStrategy, isTaskCancelledError, timeout } from "cockatiel";
+import { isTaskCancelledError, TimeoutStrategy, timeout } from "cockatiel";
 
 export const SILENCE_HEARTBEAT_INTERVAL_MS = 30_000;
 

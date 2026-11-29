@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { render } from "ink-testing-library";
 import React from "react";
 import { Spinner } from "../tui/components/Spinner";
-import { ToolCallCard, computeStdoutRowBudget } from "../tui/components/ToolCallCard";
+import { computeStdoutRowBudget, ToolCallCard } from "../tui/components/ToolCallCard";
 
 /** Let React effects flush */
 const tick = () => new Promise((resolve) => setTimeout(resolve, 50));

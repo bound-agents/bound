@@ -2,12 +2,12 @@
  * Sandbox subsystem: ClusterFs creation, command registry, VFS hydration.
  */
 
+import type { MCPClient } from "@bound/agent";
 import {
 	createWorkspoolCommand,
 	generateRemoteMCPProxyCommands,
 	resolveTopologyRole,
 } from "@bound/agent";
-import type { MCPClient } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import type { CommandDefinition } from "@bound/sandbox";
 import {

@@ -6,11 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDatabase } from "../database";
 import {
-	CLIENT_TOOL_CALL,
-	TOOL_RESULT,
 	acknowledgeBatch,
 	acknowledgeClientToolCall,
 	acknowledgeToolResultForCall,
+	CLIENT_TOOL_CALL,
 	cancelClientToolCalls,
 	claimPending,
 	claimPendingNotifications,
@@ -28,10 +27,12 @@ import {
 	resetProcessingForThread,
 	resolveDeferredToolResult,
 	setDurableDispatchEnqueueEnabledForTesting,
+	TOOL_RESULT,
 	updateClaimedBy,
 } from "../dispatch";
 import { findBackgroundPlaceholderDeliveryState } from "../repositories/messages";
 import { applySchema } from "../schema";
+
 let db: ReturnType<typeof createDatabase>;
 let dbPath: string;
 

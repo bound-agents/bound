@@ -12,17 +12,17 @@
 
 import { compareBytewise, escapeXmlAttr } from "@bound/shared";
 import {
+	capWorkingKnowledgeSummaries,
+	clusterNameForEntry,
 	DISCOVERABLE_FOOTER,
 	DISCOVERABLE_HEADER,
 	type DiscoverableArchiveInput,
+	formatCalendarDate,
+	truncateGlossForSummary,
 	VC15_TIER1_THRESHOLD,
 	WORKING_KNOWLEDGE_DEMOTED_HEADER,
 	WORKING_KNOWLEDGE_FOOTER,
 	WORKING_KNOWLEDGE_HEADER,
-	capWorkingKnowledgeSummaries,
-	clusterNameForEntry,
-	formatCalendarDate,
-	truncateGlossForSummary,
 } from "../summary-extraction";
 import type { DetailEntryView, MemoryEntryView, StableVolatileInputs } from "./types";
 

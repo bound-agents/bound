@@ -110,7 +110,7 @@ describe("Native Task Tool", () => {
 
 			// Verify next_run_at is about 5 minutes from now
 			const nextRun = new Date(triggerSpec.at);
-			const expectedTime = new Date(new Date().getTime() + 5 * 60 * 1000);
+			const expectedTime = new Date(Date.now() + 5 * 60 * 1000);
 			const diff = Math.abs(nextRun.getTime() - expectedTime.getTime());
 			expect(diff).toBeLessThan(2000); // within 2 seconds
 		});
@@ -304,7 +304,7 @@ describe("Native Task Tool", () => {
 			expect(triggerSpec.type).toBe("deferred");
 
 			const nextRun = new Date(triggerSpec.at);
-			const expectedTime = new Date(new Date().getTime() + 5 * 1000);
+			const expectedTime = new Date(Date.now() + 5 * 1000);
 			const diff = Math.abs(nextRun.getTime() - expectedTime.getTime());
 			expect(diff).toBeLessThan(2000); // within 2 seconds
 		});

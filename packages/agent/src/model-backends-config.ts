@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfigWithPrecedence, setInterruptBudget } from "@bound/core";
-import { modelBackendsSchema } from "@bound/shared";
 import type { ModelBackendsConfig } from "@bound/shared";
+import { modelBackendsSchema } from "@bound/shared";
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
 import type { QuickJSWASMModule } from "quickjs-emscripten-core";
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";

@@ -210,6 +210,7 @@ describe("LWW reducer — property tests", () => {
 					db.close();
 					if (!row) return false;
 					const maxModifiedAt = updates.reduce(
+						// biome-ignore lint/complexity/useMathMinMax: modifiedAt is an ISO string
 						(acc, u) => (u.modifiedAt > acc ? u.modifiedAt : acc),
 						updates[0].modifiedAt,
 					);

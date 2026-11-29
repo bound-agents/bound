@@ -13,18 +13,10 @@ import { describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	type Agent,
-	AgentSideConnection,
-	type Client,
-	ClientSideConnection,
-	type RequestPermissionResponse,
-	type SessionNotification,
-	ndJsonStream,
-} from "@agentclientprotocol/sdk";
+import { client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { BoundAcpAgentOptions } from "../server";
-import { BoundAcpAgent } from "../server";
-import { mockBoundClient } from "./harness";
+import { BoundAcpAgent, createBoundAcpApp } from "../server";
+import { agentProxyFor, mockBoundClient } from "./harness";
 
 function fakeShell(): BoundAcpAgentOptions["shell"] {
 	return { toolName: "boundless_bash" } as unknown as BoundAcpAgentOptions["shell"];
@@ -63,8 +55,8 @@ describe("ACP stdout purity", () => {
 		const agentStream = ndJsonStream(tap.writable, c2a.readable);
 		const clientStream = ndJsonStream(c2a.writable, tap.readable);
 
-		new AgentSideConnection(
-			(conn): Agent =>
+		createBoundAcpApp(
+			(conn) =>
 				new BoundAcpAgent({
 					client: mock.client,
 					conn,
@@ -75,17 +67,15 @@ describe("ACP stdout purity", () => {
 					shell: fakeShell(),
 					logger: fakeLogger(),
 					modelId: null,
-				}),
-			agentStream,
-		);
+				} as BoundAcpAgentOptions),
+		).connect(agentStream);
 
-		const recordingClient: Client = {
-			async sessionUpdate(_p: SessionNotification): Promise<void> {},
-			async requestPermission(): Promise<RequestPermissionResponse> {
-				return { outcome: { outcome: "selected", optionId: "allow_once" } };
-			},
-		};
-		const proxy = new ClientSideConnection(() => recordingClient, clientStream);
+		const clientApp = acpClient()
+			.onNotification(methods.client.session.update, () => {})
+			.onRequest(methods.client.session.requestPermission, () => ({
+				outcome: { outcome: "selected", optionId: "allow_once" },
+			}));
+		const proxy = agentProxyFor(clientApp.connect(clientStream).agent);
 
 		await proxy.initialize({ protocolVersion: 1 });
 		const session = await proxy.newSession({ cwd: "/work", mcpServers: [] });

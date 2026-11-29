@@ -31,7 +31,7 @@ function responsesSse(): Response {
 	const events = [
 		`event: response.created\ndata: ${JSON.stringify({
 			type: "response.created",
-			response: { id: "resp_1", model: "gpt-6-astra" },
+			response: { id: "resp_1", created_at: 0, model: "gpt-6-astra" },
 		})}`,
 		`event: response.completed\ndata: ${JSON.stringify({
 			type: "response.completed",
@@ -116,7 +116,7 @@ function responsesSseWithEncryptedReasoning(): Response {
 	const events = [
 		`event: response.created\ndata: ${JSON.stringify({
 			type: "response.created",
-			response: { id: "resp_1", model: "gpt-6-astra" },
+			response: { id: "resp_1", created_at: 0, model: "gpt-6-astra" },
 		})}`,
 		`event: response.output_item.added\ndata: ${JSON.stringify({
 			type: "response.output_item.added",

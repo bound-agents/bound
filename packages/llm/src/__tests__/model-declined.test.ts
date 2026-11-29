@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
-	LLMRefusalError,
 	classifyAnthropicRefusal,
 	classifyCopilotFinishReason,
 	classifyGeminiInteractions400,
+	LLMRefusalError,
 } from "../model-declined";
 import { LLMError } from "../types";
 

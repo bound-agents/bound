@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
 	CLIENT_TOOL_INTERFACES,
-	NON_USER_FACING_INTERFACES,
 	isClientToolInterface,
 	isUserFacingInterface,
+	NON_USER_FACING_INTERFACES,
 } from "../interface-tags";
 
 describe("isUserFacingInterface", () => {

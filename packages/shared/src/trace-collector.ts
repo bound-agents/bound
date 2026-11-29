@@ -1,10 +1,10 @@
 import { context, propagation, trace } from "@opentelemetry/api";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	type ReadableSpan,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { SiteIdSpanProcessor } from "./site-id-span-processor.js";
 
 export interface SerializedLink {
@@ -42,7 +42,7 @@ export function serializeReadableSpan(span: ReadableSpan): SerializedSpan {
 	return {
 		traceId: ctx.traceId,
 		spanId: ctx.spanId,
-		parentSpanId: span.parentSpanId,
+		parentSpanId: span.parentSpanContext?.spanId,
 		name: span.name,
 		kind: span.kind,
 		startTimeUnixNano: hrTimeToNano(span.startTime),
@@ -77,11 +77,12 @@ export function serializeReadableSpan(span: ReadableSpan): SerializedSpan {
  */
 export function createScopedTraceCollector(siteId?: string) {
 	const exporter = new InMemorySpanExporter();
-	const provider = new BasicTracerProvider();
-	if (siteId) {
-		provider.addSpanProcessor(new SiteIdSpanProcessor(siteId));
-	}
-	provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+	const provider = new TracerProvider({
+		spanProcessors: [
+			...(siteId ? [new SiteIdSpanProcessor(siteId)] : []),
+			new SimpleSpanProcessor({ exporter: exporter }),
+		],
+	});
 
 	return {
 		provider,

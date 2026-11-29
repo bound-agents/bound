@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bashToolWithStreaming } from "../tools/bash";
 import {
-	type ProcessEntry,
 	collectTree,
 	createTreeKiller,
+	type ProcessEntry,
 	parseProcessTable,
 	readHostProcessTable,
 } from "../tools/process-tree";

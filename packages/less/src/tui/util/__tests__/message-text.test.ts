@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import type { Message } from "@bound/shared";
 import {
-	UNREADABLE_CONTENT_PLACEHOLDER,
 	extractFullText,
 	parseConversationContent,
 	parseMessageContent,
+	UNREADABLE_CONTENT_PLACEHOLDER,
 } from "../message-text";
 
 const truncated = `[{"type":"thinking","thinking":"","reasoning_encrypted_content":"${"f9/3/+f57/".repeat(200)}`;

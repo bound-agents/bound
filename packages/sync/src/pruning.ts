@@ -1,13 +1,15 @@
 import type { Database } from "bun:sqlite";
-import { countChangeLogEntries, countSyncStatePeers, getChangeLogHlcAtOffset } from "@bound/core";
 import {
+	countChangeLogEntries,
+	countSyncStatePeers,
+	getChangeLogHlcAtOffset,
 	pruneAcknowledged,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
 	pruneRelayCycles,
 } from "@bound/core";
-import { HLC_ZERO } from "@bound/shared";
 import type { Logger } from "@bound/shared";
+import { HLC_ZERO } from "@bound/shared";
 import { getMinConfirmedHlc } from "./peer-cursor.js";
 
 export function determinePruningMode(db: Database): "multi-host" | "single-host" {

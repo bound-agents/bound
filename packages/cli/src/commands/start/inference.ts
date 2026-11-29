@@ -7,15 +7,6 @@ import { dirname, join } from "node:path";
 import { extractSummaryAndMemories } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { listModelAliases, updateRow } from "@bound/core";
-import {
-	ModelsDevCache,
-	createModelRouter,
-	makeRouteId,
-	resolveCatalog,
-	resolveTokenStorePath,
-	supportsModelDiscovery,
-} from "@bound/llm";
-import type { RefreshStatus } from "@bound/llm";
 import type {
 	BackendConfig,
 	CatalogBackendInput,
@@ -24,14 +15,23 @@ import type {
 	ModelBackendsConfig,
 	ModelDescriptor,
 	ModelRegistrar,
+	RefreshStatus,
 	ResolvedBackend,
+} from "@bound/llm";
+import {
+	createModelRouter,
+	ModelsDevCache,
+	makeRouteId,
+	resolveCatalog,
+	resolveTokenStorePath,
+	supportsModelDiscovery,
 } from "@bound/llm";
 import type {
 	HostModelEntry,
 	ModelBackendsConfig as SharedModelBackendsConfig,
 } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 
 type SharedBackendRow = SharedModelBackendsConfig["backends"][number];
 

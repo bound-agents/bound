@@ -1,10 +1,10 @@
 /** Scheduler subsystem: heartbeat/consolidation seeding and scheduler start. */
 
 import {
-	Scheduler,
 	generateThreadTitle,
 	registerAdvisoryEventDelivery,
 	resolveModel,
+	Scheduler,
 	seedConsolidation,
 	seedHeartbeat,
 } from "@bound/agent";

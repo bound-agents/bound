@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { BACKOFF_BASE_MS, BACKOFF_CAP_MS, RouteHealth, computeBackoffMs } from "../route-health";
+import { BACKOFF_BASE_MS, BACKOFF_CAP_MS, computeBackoffMs, RouteHealth } from "../route-health";
 
 describe("computeBackoffMs (R-RT11)", () => {
 	it("starts at 30s for the first failure and doubles each consecutive failure", () => {

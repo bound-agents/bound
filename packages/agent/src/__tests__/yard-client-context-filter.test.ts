@@ -26,7 +26,7 @@ import {
 	applySchema,
 	listLiveMessageProjectionByThreadNewestFirst,
 } from "@bound/core";
-import { type DbMessageRow, convertDeltaMessages } from "../agent-loop-utils";
+import { convertDeltaMessages, type DbMessageRow } from "../agent-loop-utils";
 import { annotateMessages } from "../annotation/annotate";
 import { assembleContext } from "../context-assembly";
 import { resolveSegments, segmentAssembledMessages } from "../delegation-segments";

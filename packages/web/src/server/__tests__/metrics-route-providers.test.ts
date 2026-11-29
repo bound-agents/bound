@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { Database as BunDatabase } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applyMetricsSchema, applySchema } from "@bound/core";
-import { type MetricsResponse, createMetricsRoutes } from "../routes/metrics";
+import { createMetricsRoutes, type MetricsResponse } from "../routes/metrics";
 
 let db: Database;
 

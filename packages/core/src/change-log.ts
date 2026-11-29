@@ -1,12 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	generateHlc,
+	mergeHlc,
 	type SyncedTableName,
 	type SyncedTableRowMap,
 	TABLE_REDUCER_MAP,
 	type TypedEventEmitter,
-	generateHlc,
-	mergeHlc,
 } from "@bound/shared";
 import {
 	recordChangeLogPostcommitEvent,

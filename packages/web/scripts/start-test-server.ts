@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAppContext } from "@bound/core";
-import { BOUND_NAMESPACE, TypedEventEmitter, deterministicUUID } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { createWebServer } from "../src/index";
 
 // Create minimal config files in a temp directory

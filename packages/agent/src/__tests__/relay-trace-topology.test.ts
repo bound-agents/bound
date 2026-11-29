@@ -2,13 +2,13 @@ import Database from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { applyMetricsSchema, applySchema } from "@bound/core";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
-import { trace } from "@opentelemetry/api";
+import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
-	BasicTracerProvider,
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import type { MCPClient } from "../mcp-client";
 import { RelayProcessor } from "../relay-processor";
 import { waitFor } from "./helpers";
@@ -18,14 +18,16 @@ const eventBus = () => new (require("@bound/shared").TypedEventEmitter)() as Typ
 
 describe("relay trace topology", () => {
 	let exporter: InMemorySpanExporter;
-	let provider: BasicTracerProvider;
+	let provider: TracerProvider;
 	let db: Database;
 
 	beforeAll(() => {
 		exporter = new InMemorySpanExporter();
-		provider = new BasicTracerProvider();
-		provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-		provider.register({ contextManager: new AsyncLocalStorageContextManager() });
+		provider = new TracerProvider({
+			spanProcessors: [new SimpleSpanProcessor({ exporter: exporter })],
+		});
+		context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		trace.setGlobalTracerProvider(provider);
 	});
 
 	beforeEach(() => {
@@ -38,6 +40,7 @@ describe("relay trace topology", () => {
 	afterAll(async () => {
 		await provider.shutdown();
 		trace.disable();
+		context.disable();
 	});
 
 	it("parents active request handler spans under relay.request.receive", async () => {
@@ -106,7 +109,7 @@ describe("relay trace topology", () => {
 		expect(receive).toBeDefined();
 		expect(receive?.attributes["relay.kind"]).toBe("tool_call");
 		expect(receive?.attributes["relay.durable"]).toBe(true);
-		expect(child?.parentSpanId).toBe(receive?.spanContext().spanId);
+		expect(child?.parentSpanContext?.spanId).toBe(receive?.spanContext().spanId);
 	});
 
 	it("does not create receive spans for passive mailbox rows", async () => {

@@ -5,7 +5,7 @@
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
 	import { extractScheduledTaskRefs } from "../lib/scheduled-task-cards";
-	import { type ToolUseBlock, parseToolCallContent } from "../lib/tool-call-content";
+	import { parseToolCallContent, type ToolUseBlock } from "../lib/tool-call-content";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 	import TaskCard from "./TaskCard.svelte";
 

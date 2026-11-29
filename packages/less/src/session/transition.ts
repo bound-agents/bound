@@ -9,8 +9,8 @@ import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
-import { type AttachResult, performAttach as defaultPerformAttach } from "./attach";
 import type { AttachParams } from "./attach";
+import { type AttachResult, performAttach as defaultPerformAttach } from "./attach";
 
 /** Injectable dependencies for testing without module mocks. */
 export interface TransitionDeps {

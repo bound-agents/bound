@@ -5,7 +5,7 @@ import {
 	normalizeRelationValue,
 } from "@bound/core";
 import type { ChangeLogEntry, Logger, SyncedTableName, TypedEventEmitter } from "@bound/shared";
-import { TABLE_REDUCER_MAP, parseJsonUntyped } from "@bound/shared";
+import { parseJsonUntyped, TABLE_REDUCER_MAP } from "@bound/shared";
 
 type RowData = Record<string, SQLQueryBindings>;
 

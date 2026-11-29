@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { createDatabase } from "../database";
 import { applyMetricsSchema, recordTurn } from "../metrics-schema";
 import {
-	type RelayCycleEntry,
 	pruneRelayCycles,
+	type RelayCycleEntry,
 	recordRelayCycle,
 	recordTurnRelayMetrics,
 } from "../relay-metrics";

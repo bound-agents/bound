@@ -14,13 +14,13 @@ import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
 import { writeServiceEnvFile } from "../env-file";
 import { RESTART_EXIT_CODE } from "../exit-codes";
-import { type ServicePaths, resolveServicePaths } from "../paths";
+import { resolveServicePaths, type ServicePaths } from "../paths";
 import {
 	type ChildHandle,
-	type SupervisorDeps,
-	type SupervisorSignal,
 	daemonArgv,
 	runSupervisor,
+	type SupervisorDeps,
+	type SupervisorSignal,
 	signalExitCode,
 } from "../supervisor";
 import { readSupervisorState } from "../supervisor-state";

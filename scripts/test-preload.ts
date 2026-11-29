@@ -1,7 +1,31 @@
+import { afterEach } from "bun:test";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { justBashWorkerRewritePlugin } from "./just-bash-worker-rewrite-plugin";
 import { svelteTestPlugin } from "./svelte-test-plugin";
+
+declare global {
+	// Populated lazily only when a test imports ink-testing-library.
+	var __boundInkTestingCleanup__: (() => void) | undefined;
+}
+
+// Ink 8 + React 19 keeps unmounted test trees subscribed and ticking across
+// tests unless `ink-testing-library`'s `cleanup()` runs after each test. Hook
+// it lazily on load so non-TUI packages never import React or Ink.
+Bun.plugin({
+	name: "bound-ink-testing-cleanup",
+	setup(build) {
+		build.onLoad({ filter: /[\\/]ink-testing-library[\\/]build[\\/]index\.js$/ }, (args) => ({
+			contents: `${readFileSync(args.path, "utf8")}\nglobalThis.__boundInkTestingCleanup__ = cleanup;\n`,
+			loader: "js",
+		}));
+	},
+});
+
+afterEach(() => {
+	globalThis.__boundInkTestingCleanup__?.();
+});
 
 // Register the just-bash worker-path rewrite as a runtime plugin so `bun test`
 // spawns the SHIMMED materialized worker — identical to the compiled `bound`

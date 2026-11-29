@@ -4,11 +4,11 @@ import { applySchema, insertRow } from "@bound/core";
 import type { ToolContext } from "../../types";
 import { createSkillTool } from "../skill";
 import {
-	SKILL_PIN_STALENESS_NOTE,
 	collectThreadPinnedSkills,
 	importSkillFromFiles,
 	observeThreadActivatedSkills,
 	renderPinnedSkillsBlock,
+	SKILL_PIN_STALENESS_NOTE,
 } from "../skill-utils";
 
 const siteId = "test-site";

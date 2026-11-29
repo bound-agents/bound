@@ -23,12 +23,12 @@
  */
 
 import { createAnthropic } from "@ai-sdk/anthropic";
-import { createOpenAI } from "@ai-sdk/openai";
 import type { OpenAIResponsesProviderOptions } from "@ai-sdk/openai";
+import { createOpenAI } from "@ai-sdk/openai";
 import type { Logger } from "@bound/shared";
 import { context } from "@opentelemetry/api";
-import { streamText } from "ai";
 import type { ModelMessage } from "ai";
+import { streamText } from "ai";
 import {
 	ANTHROPIC_ENVELOPE,
 	OPENAI_RESPONSES_ENVELOPE,
@@ -57,9 +57,9 @@ import {
 } from "../cache-field-recovery";
 import { type NamespaceLineupEntry, NamespaceLineupReadiness } from "../namespace-readiness";
 import {
-	EMPTY_COMPLETION_MAX_RETRIES,
 	bindAsyncIterable,
 	buildReasoningOrigin,
+	EMPTY_COMPLETION_MAX_RETRIES,
 	mapProviderStream,
 	resolveProviderFetch,
 	withEmptyRetry,
@@ -84,6 +84,7 @@ import {
 	resolveInitiator,
 } from "./fetch-wrapper";
 import type { CopilotTokenManager } from "./token-store";
+
 const PROVIDER_NAME = "github-copilot";
 
 /** The literal that triggers auto-session routing. */

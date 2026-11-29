@@ -20,7 +20,7 @@ import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
 import { WsSyncClient } from "../ws-client.js";
 import { WsTransport } from "../ws-transport.js";
-import { type WsTestCluster, createSyncTestSchema, createWsTestCluster } from "./test-harness.js";
+import { createSyncTestSchema, createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
 	return randomBytes(6).toString("hex");

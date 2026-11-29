@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@bound/llm";
 import { formatMcpProvenance } from "../tools/provenance";
-import { type ToolResult, isImageMediaType } from "../tools/types";
+import { isImageMediaType, type ToolResult } from "../tools/types";
 import type { McpServerManager } from "./manager";
 
 export interface ToolNameMapping {

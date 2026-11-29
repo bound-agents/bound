@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { HLC_ZERO } from "@bound/shared";
-import { SYNCED_TABLE_NAMES, getPkColumn, validateColumnName } from "./change-log.js";
+import { getPkColumn, SYNCED_TABLE_NAMES, validateColumnName } from "./change-log.js";
 import { CANONICAL_RELATIONS } from "./memory-relations";
 
 /**

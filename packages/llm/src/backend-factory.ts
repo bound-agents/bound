@@ -10,7 +10,7 @@ import { GitHubCopilotDriver } from "./drivers/github-copilot/driver";
 import { CopilotTokenManager, FileCopilotTokenStore } from "./drivers/github-copilot/token-store";
 import { OpenAICompatibleDriver } from "./drivers/openai-compatible";
 import { OpenCodeGoDriver } from "./drivers/opencode-go";
-import { UmansDriver, createUmansAccount } from "./drivers/umans";
+import { createUmansAccount, UmansDriver } from "./drivers/umans";
 import { resolveTokenStorePath } from "./token-store-path";
 import type { BackendConfig, LLMBackend } from "./types";
 

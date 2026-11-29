@@ -7,7 +7,7 @@ import {
 import type { ContentBlock } from "@bound/llm";
 import type { ContextDebugInfo, ContextSection, SyncConfig } from "@bound/shared";
 import { countContentTokens, formatError } from "@bound/shared";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 
 import {
 	acquireSummaryBackendWithFallback,
@@ -17,6 +17,7 @@ import {
 	hasOrphanedToolCall,
 	refreshModelHintAtTurnBoundary,
 } from "./agent-loop-utils";
+import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 import {
 	buildCacheMarkers,
 	coldPathPlaceCacheMarker,
@@ -37,8 +38,6 @@ import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import { extractAssistantSeedText, extractSummaryAndMemories } from "./summary-extraction";
 import { compactStoredMessagesInPlace, computeRecentWindow } from "./warm-compaction";
-
-import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 
 const FAST_TOKEN_APPROX_THRESHOLD = 32_000;
 

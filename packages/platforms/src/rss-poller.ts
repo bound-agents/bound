@@ -9,14 +9,14 @@ import {
 	listActiveRssFeeds,
 	updateRow,
 } from "@bound/core";
+import type { RssFeed, TypedEventEmitter } from "@bound/shared";
 import {
-	RSS_SEEN_GUIDS_CAP,
 	counter,
 	histogram,
 	isBlockedAddress,
 	isIpAddress,
+	RSS_SEEN_GUIDS_CAP,
 } from "@bound/shared";
-import type { RssFeed, TypedEventEmitter } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 
 /**

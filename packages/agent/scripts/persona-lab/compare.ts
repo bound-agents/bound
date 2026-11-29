@@ -38,9 +38,9 @@ import { insertThreadMessage } from "../../src/agent-loop-utils";
 // wire diagnostics don't cover; the emitted-content helpers live alongside the
 // environment so both consumers read the DB the same way.
 import {
-	type HarnessEnvironment,
 	countAssistantMessages,
 	createHarnessEnvironment,
+	type HarnessEnvironment,
 	latestAssistantText,
 	latestTurnMetrics,
 	silentLogger,

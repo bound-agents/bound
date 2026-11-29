@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import {
-	EMPTY_LINE_HASH,
 	applyHashlineEdits,
 	computeLineHash,
+	EMPTY_LINE_HASH,
 	formatWithHashes,
 	parseAnchor,
 	resolveAnchor,

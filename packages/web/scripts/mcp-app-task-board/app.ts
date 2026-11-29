@@ -16,7 +16,7 @@
 //                          "ask assistant"). The host injects it as a thread
 //                          message and drives the next turn.
 //   - requestDisplayMode   app  -> host: inline <-> fullscreen toggle.
-import { App, PostMessageTransport, applyDocumentTheme } from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, PostMessageTransport } from "@modelcontextprotocol/ext-apps";
 
 interface Task {
 	text: string;

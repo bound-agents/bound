@@ -3,18 +3,18 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
-import { Resource } from "@opentelemetry/resources";
+import { defaultResource, resourceFromAttributes } from "@opentelemetry/resources";
 import {
 	MeterProvider,
 	type MetricReader,
 	PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
 import {
-	BasicTracerProvider,
 	BatchSpanProcessor,
 	SimpleSpanProcessor,
 	type SpanExporter,
-} from "@opentelemetry/sdk-trace-base";
+	TracerProvider,
+} from "@opentelemetry/sdk-trace";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import { SiteIdSpanProcessor } from "./site-id-span-processor";
 import { clearTelemetryInstrumentCaches } from "./telemetry-api";
@@ -22,7 +22,7 @@ import { setTraceExporter } from "./trace-exporter-context";
 
 export { counter, histogram, meter, upDownCounter } from "./telemetry-api";
 
-let provider: BasicTracerProvider | null = null;
+let provider: TracerProvider | null = null;
 let meterProvider: MeterProvider | null = null;
 let siteIdProcessor: SiteIdSpanProcessor | null = null;
 let contextManager: AsyncLocalStorageContextManager | null = null;
@@ -57,24 +57,26 @@ export function initTelemetry(serviceName: string, normalized: TelemetryOptions 
 	const enabled = normalized.enabled ?? isEnabled(process.env.OTEL_ENABLED);
 	if (!enabled) return;
 
-	const resource = Resource.default().merge(
-		new Resource({
+	const resource = defaultResource().merge(
+		resourceFromAttributes({
 			[ATTR_SERVICE_NAME]: serviceName,
 			...normalized.resourceAttributes,
 		}),
 	);
 
-	const nextProvider = new BasicTracerProvider({ resource });
 	const nextSiteIdProcessor = new SiteIdSpanProcessor();
-	nextProvider.addSpanProcessor(nextSiteIdProcessor);
 	const nextExporter =
 		normalized.traceExporter ??
 		new OTLPTraceExporter(signalEndpoint("traces") ? { url: signalEndpoint("traces") } : undefined);
-	nextProvider.addSpanProcessor(
-		normalized.traceExporter
-			? new SimpleSpanProcessor(nextExporter)
-			: new BatchSpanProcessor(nextExporter),
-	);
+	const nextProvider = new TracerProvider({
+		resource,
+		spanProcessors: [
+			nextSiteIdProcessor,
+			normalized.traceExporter
+				? new SimpleSpanProcessor({ exporter: nextExporter })
+				: new BatchSpanProcessor({ exporter: nextExporter }),
+		],
+	});
 
 	const metricsEndpoint = signalEndpoint("metrics");
 	const metricReader =

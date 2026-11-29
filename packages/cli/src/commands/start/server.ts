@@ -4,32 +4,32 @@
  */
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import type { AgentLoopConfig, ClientToolResolver } from "@bound/agent";
 import {
-	HandleMessageTracker,
-	WARM_POKE_MAX_OUTPUT_TOKENS,
+	awaitPlatformRequestResponse,
 	extractInboundTurnContext,
 	generateThreadTitle,
 	getClientSessions,
+	HandleMessageTracker,
 	injectNotificationMessage,
 	isWarmPokeNotificationPayload,
 	listRunningAuxLoopThreadIds,
+	resolveDefaultModelId,
 	resolveTopologyRole,
 	routeNotificationWakeup,
 	routeRelayRequest,
 	runIntrospectResponseStamp,
 	selectWarmPokeTargets,
 	serializeRelayTraceCarrier,
+	WARM_POKE_MAX_OUTPUT_TOKENS,
 } from "@bound/agent";
-import { awaitPlatformRequestResponse, resolveDefaultModelId } from "@bound/agent";
-import type { AgentLoopConfig, ClientToolResolver } from "@bound/agent";
-import { type AppContext, resolveRelayConfig } from "@bound/core";
 import {
-	DEFAULT_MODEL_HINT,
-	type DispatchEntry,
-	ThreadExecutor,
+	type AppContext,
 	acknowledgeBatch,
 	claimPending,
 	countBackgroundToolCallsByThread,
+	DEFAULT_MODEL_HINT,
+	type DispatchEntry,
 	enqueueMessage,
 	enqueueNotification,
 	expireClientToolCalls,
@@ -45,7 +45,9 @@ import {
 	hasPendingClientToolCalls,
 	insertRow,
 	resolveDeferredToolResult,
+	resolveRelayConfig,
 	softDelete,
+	ThreadExecutor,
 	updateRow,
 	writeMessageMetadata,
 } from "@bound/core";
@@ -53,14 +55,13 @@ import type { ModelRouter } from "@bound/llm";
 import type { PlatformMcpRegistry, PlatformRegisteredTool } from "@bound/platforms";
 import {
 	type ConnectorToolContext,
+	getConnectorHandle,
+	isSubscriptionRejected,
 	PlatformLeaderElection,
 	PlatformMcpRegistry as PlatformMcpRegistryClass,
 	RssPoller,
-	getConnectorHandle,
-	isSubscriptionRejected,
 } from "@bound/platforms";
 import type { ClusterFsResult } from "@bound/sandbox";
-import { parseDurationMs } from "@bound/shared";
 import type {
 	KeyringConfig,
 	Logger,
@@ -72,25 +73,27 @@ import type {
 import {
 	BOUND_NAMESPACE,
 	DEFAULT_WARM_POKE_ACTIVE_WINDOW_MS,
-	WARM_POKE_SCAN_INTERVAL_MS,
 	deterministicUUID,
 	formatError,
 	injectTraceContext,
 	isUserFacingInterface,
+	parseDurationMs,
 	routeHealthSnapshotSchema,
+	WARM_POKE_SCAN_INTERVAL_MS,
 	wsSchema,
 } from "@bound/shared";
 import type { KeyManager } from "@bound/sync";
-import { createSyncServer, createWebServer } from "@bound/web";
 import type { OauthMcpResolverBridge } from "@bound/web";
-import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { createSyncServer, createWebServer } from "@bound/web";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler";
 import type { AgentLoopFactory } from "./agent-factory.js";
 import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./platform-tools.js";
 import {
-	type WsTransportHolder,
 	createWsTransportHolderStubs,
+	type WsTransportHolder,
 } from "./wire-ws-transport-holder.js";
+
 const getTracer = () => trace.getTracer("bound.web");
 const MAX_BACKGROUND_AUX_TIMEOUT_ATTEMPTS = 2;
 

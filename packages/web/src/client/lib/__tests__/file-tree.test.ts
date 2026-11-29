@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { buildFileTree, findNodeByPath } from "../file-tree";
 import type { FileMetadata } from "../file-tree";
+import { buildFileTree, findNodeByPath } from "../file-tree";
 
 describe("buildFileTree", () => {
 	it("returns empty array for empty input", () => {

@@ -15,21 +15,19 @@
 import { spawn } from "node:child_process";
 import {
 	type AuthCoreDeps,
+	buildAuthorizeUrl,
 	CHATGPT_OAUTH_REDIRECT_URI,
 	type CopilotTokens,
-	buildAuthorizeUrl,
 	exchangeCodeForTokens,
 	extractIdClaims,
-	generatePkce,
-	generateState,
-	pollDeviceToken,
-	startDeviceFlow,
-} from "@bound/llm";
-import {
 	FileCopilotTokenStore,
 	FileTokenStore,
 	fetchAccountInfo,
+	generatePkce,
+	generateState,
+	pollDeviceToken,
 	resolveTokenStorePath,
+	startDeviceFlow,
 } from "@bound/llm";
 
 export interface LoginArgs {

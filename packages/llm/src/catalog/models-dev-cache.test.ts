@@ -11,10 +11,10 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	ModelsDevCache,
 	indexModelsDevSnapshot,
 	lookupModelsDev,
 	lookupModelsDevScoped,
+	ModelsDevCache,
 } from "./models-dev-cache";
 
 function tmpCachePath(): { dir: string; path: string; cleanup: () => void } {

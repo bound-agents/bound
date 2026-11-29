@@ -5,34 +5,34 @@ import { Box, Static, Text, useStdout } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-	type SandboxOverride,
-	SandboxOverrideStore,
 	applySandboxOverride,
 	describeSandboxOverride,
+	type SandboxOverride,
+	SandboxOverrideStore,
 } from "../../tools/sandbox-override";
 import {
+	computeWritableRoots,
 	DISABLED_SANDBOX,
 	type ResolvedSandboxConfig,
-	computeWritableRoots,
 } from "../../tools/sandbox-policy";
 import {
 	ActionBar,
 	Banner,
+	computeStdoutRowBudget,
+	computeYardRegionBudget,
 	MessageBlock,
+	partitionLiveYards,
 	SessionHeader,
 	Spinner,
 	StatusBar,
 	TextInput,
 	ToolCallCard,
 	YardExecutionCard,
-	computeStdoutRowBudget,
-	computeYardRegionBudget,
-	partitionLiveYards,
 } from "../components";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
 import { useTerminalSize } from "../hooks/useTerminalSize";
-import { type YardTreeSnapshot, useYardExecutions } from "../hooks/useYardExecutions";
+import { useYardExecutions, type YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { readClipboardImage } from "../util/clipboard-image";
 import { renderHalfBlocks } from "../util/half-blocks";
@@ -928,6 +928,7 @@ export function ChatView({
 					{stagedImages.length > 0 && (
 						<Box flexDirection="column" marginBottom={0}>
 							{stagedImages.map((image, imageIndex) => (
+								// biome-ignore lint/suspicious/noArrayIndexKey: staged images can share a label; the index disambiguates an append-only list
 								<Box key={`${image.label}-${imageIndex}`} flexDirection="column">
 									{image.preview.map((line, i) => (
 										// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable once staged

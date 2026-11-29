@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
+import type { SpanExporter } from "@opentelemetry/sdk-trace";
 import { getTraceExporter, setTraceExporter } from "../trace-exporter-context";
 
 // Restore the module-global holder after each test so ordering is irrelevant.

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import type { CrossThreadSummaryRow } from "@bound/core";
 import {
-	type SummaryChildRow,
 	countLiveAssistantMessagesByThread,
 	countLiveMessagesByThread,
 	countMemoryByKeyPrefix,
@@ -28,9 +28,9 @@ import {
 	listSummaryChildrenByParentsWithSource,
 	listSummaryChildrenForStaleness,
 	listSummaryMemoryWithSource,
+	type SummaryChildRow,
 	updateRow,
 } from "@bound/core";
-import type { CrossThreadSummaryRow } from "@bound/core";
 import type { ContentBlock, LLMBackend } from "@bound/llm";
 import type {
 	CrossThreadSource,
@@ -41,7 +41,7 @@ import type {
 import { escapeXmlAttr, safeSlice } from "@bound/shared";
 import { getClientSessions } from "./delegation";
 import { normalizeFilePathForKey } from "./file-thread-tracker";
-import { MAX_GRAPH_KEYWORDS, graphSeededRetrieval } from "./graph-queries";
+import { graphSeededRetrieval, MAX_GRAPH_KEYWORDS } from "./graph-queries";
 
 /**
  * High-frequency English function words filtered BEFORE passing to FTS5.
@@ -656,6 +656,7 @@ export function computeBaseline(
 	// don't surface stale entries (cap at 24h of recency) but
 	// continuously-active autonomous threads still see fresh activity.
 	const floor = new Date(nowMs - RECENCY_FLOOR_MS).toISOString();
+	// biome-ignore lint/complexity/useMathMinMax: ISO timestamps compare as strings
 	return anchor > floor ? anchor : floor;
 }
 

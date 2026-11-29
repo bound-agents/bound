@@ -25,7 +25,7 @@
 import type { Database } from "bun:sqlite";
 import { extractTraceContext } from "@bound/shared";
 import type { Context, Span } from "@opentelemetry/api";
-import { ROOT_CONTEXT, SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { context, ROOT_CONTEXT, SpanStatusCode, trace } from "@opentelemetry/api";
 
 /**
  * Parse an inbound `traceContext` JSON carrier into a parent context for

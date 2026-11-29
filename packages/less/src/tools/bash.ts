@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { TOOL_RESULT_OFFLOAD_THRESHOLD, buildOffloadMessage } from "@bound/shared";
+import { buildOffloadMessage, TOOL_RESULT_OFFLOAD_THRESHOLD } from "@bound/shared";
 import { checkDbCommand } from "./db-guard";
 import { spawnLowbox } from "./lowbox-runtime";
 import { createTreeKiller } from "./process-tree";
@@ -10,10 +10,10 @@ import { formatProvenance } from "./provenance";
 import { checkSandboxAvailable, spawnSandboxed } from "./sandbox";
 import {
 	DISABLED_SANDBOX,
-	type ResolvedSandboxConfig,
-	type SandboxSpawnResult,
 	decideSandboxSpawn,
 	nonInteractiveEnv,
+	type ResolvedSandboxConfig,
+	type SandboxSpawnResult,
 } from "./sandbox-policy";
 import { type ResolvedShell, resolveShell } from "./shell";
 import type { ToolHandler, ToolResult } from "./types";

@@ -2,7 +2,8 @@
  * Regression test for bound-agents/bound#33 / #178: UTF-8 corruption through
  * `$(cat FILE)` command substitution.
  *
- * Root cause (in the just-bash dependency, fixed via patches/just-bash@2.14.4.patch):
+ * Root cause (in just-bash 2.x; bound patched it through 2.14.4, and just-bash 3.0.2
+ * fixed the output-boundary decoder upstream):
  * the `cat` builtin reads files as a latin1 "binary string" and tags its result
  * `stdoutEncoding: "binary"` so byte-faithful redirects (`cat img > copy`) work.
  * Command substitution and script-output aggregation drop that tag, so the raw
@@ -10,9 +11,8 @@
  * — turning each multibyte character into mojibake (em dash U+2014 `E2 80 94`
  * became `c3 a2 c2 80 c2 94`, rendering as `â`).
  *
- * The patch makes `cat` decode its assembled output to a real UTF-8 string when
- * the bytes are valid UTF-8 (dropping the binary tag), and keep the binary
- * string + tag only for genuinely-binary content. This test pins both halves:
+ * The fix decodes valid UTF-8 to a real string at the output boundary and keeps
+ * genuinely-binary content byte-faithful. This test pins both halves:
  * text round-trips through `$(cat)`, and binary content stays byte-identical
  * through `cat > copy`.
  *
@@ -23,7 +23,8 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { Bash, InMemoryFs, defineCommand } from "just-bash";
+import { Bash, defineCommand, InMemoryFs } from "just-bash";
+import { SANDBOX_DEFENSE_IN_DEPTH } from "../sandbox-factory";
 
 /**
  * Build a Bash over an in-memory FS (matching the production sandbox, which
@@ -37,7 +38,11 @@ function makeBash(): { bash: Bash; lastArg: () => string } {
 		captured = argv[0] ?? "";
 		return { stdout: "", stderr: "", exitCode: 0 };
 	});
-	const bash = new Bash({ customCommands: [capture], fs: new InMemoryFs() });
+	const bash = new Bash({
+		customCommands: [capture],
+		fs: new InMemoryFs(),
+		defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH,
+	});
 	return { bash, lastArg: () => captured };
 }
 
@@ -87,7 +92,7 @@ describe("$(cat FILE) preserves UTF-8 (issue #33 / #178)", () => {
 describe("cat still preserves binary content byte-for-byte", () => {
 	it("keeps invalid-UTF-8 bytes intact through cat > copy", async () => {
 		const fs = new InMemoryFs();
-		const bash = new Bash({ fs });
+		const bash = new Bash({ fs, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
 		// Bytes that are NOT valid UTF-8 (lone 0xff, lone continuation 0x80, NUL).
 		await bash.exec(`printf '%b' '\\xff\\xfe\\x80\\x89PNG\\x00\\xc0\\xc1' > /tmp/bin1`);
 		await bash.exec("cat /tmp/bin1 > /tmp/bin2");
@@ -100,7 +105,7 @@ describe("cat still preserves binary content byte-for-byte", () => {
 
 	it("direct `cat` of a UTF-8 text file emits decoded text", async () => {
 		const fs = new InMemoryFs();
-		const bash = new Bash({ fs });
+		const bash = new Bash({ fs, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
 		const value = "line — ✓ 日本語";
 		await bash.exec(`printf '%s' ${JSON.stringify(value)} > /tmp/t.txt`);
 		const result = await bash.exec("cat /tmp/t.txt");

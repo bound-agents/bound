@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto";
 import type { TypedEventEmitter } from "@bound/shared";
 import { readMessageMetadata, updateRow } from "./change-log";
 import {
-	LOCAL_WORK_TARGET,
 	acknowledgeDurableWork,
 	consumePendingDispatchByIdempotencyKey,
 	insertDurableWork,
+	LOCAL_WORK_TARGET,
 } from "./durable-work";
 import { countBackgroundToolCallsByThread } from "./repositories/messages";
 

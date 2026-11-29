@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { YardFatalDispatchError, runYardProgram } from "../driver";
 import type { YardHost } from "../driver";
+import { runYardProgram, YardFatalDispatchError } from "../driver";
 
 /**
  * Yard driver slice 1: QuickJS runtime lifecycle, guest bootstrap, branded

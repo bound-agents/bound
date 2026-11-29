@@ -10,8 +10,8 @@ import {
 	softDelete,
 	updateRow,
 } from "@bound/core";
-import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ImportSkillOptions, ImportSkillResult, SkillFileEntry } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import { createAdvisory } from "../advisories.js";
 
 /**

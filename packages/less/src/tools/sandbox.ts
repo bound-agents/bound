@@ -27,8 +27,8 @@ import type { ContainerRequest, MxcProcess } from "@microsoft/mxc-sdk/v1";
 import { installBwrapVersionRunner } from "./bwrap-version";
 import { ensureMxcRuntime } from "./mxc-runtime";
 import { createTreeKiller } from "./process-tree";
-import { buildPolicy, nonInteractiveEnv, seatbeltMachLookups } from "./sandbox-policy";
 import type { ResolvedSandboxConfig, SandboxSpawnResult } from "./sandbox-policy";
+import { buildPolicy, nonInteractiveEnv, seatbeltMachLookups } from "./sandbox-policy";
 
 /** Lazily-loaded `@microsoft/mxc-sdk/v1`, memoized after the first import. */
 type MxcSdk = typeof import("@microsoft/mxc-sdk/v1");

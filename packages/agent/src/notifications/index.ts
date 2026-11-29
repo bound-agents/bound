@@ -14,5 +14,5 @@
  *   F7 Order preservation — input order drives output order.
  */
 
-export { renderNotifications } from "./render";
 export { loadNotificationInputs } from "./load";
+export { renderNotifications } from "./render";

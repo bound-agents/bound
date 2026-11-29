@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { MCPClient, extractMCPToolResult } from "../mcp-client";
+import { extractMCPToolResult, MCPClient } from "../mcp-client";
 
 /**
  * Build an MCPClient with its transport stubbed out so `callTool` can be

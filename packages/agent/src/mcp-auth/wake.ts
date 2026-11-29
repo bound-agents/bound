@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { type McpAuthChallenge, findChallengeById } from "@bound/core";
+import { findChallengeById, type McpAuthChallenge } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import type { TopologyRole } from "../topology";
 import { routeNotificationWakeup } from "../wakeup-routing";

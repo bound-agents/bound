@@ -4,8 +4,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ContentBlock as AcpContentBlock } from "@agentclientprotocol/sdk";
-import { computeLineHash } from "@bound/shared";
 import type { Message, WsStreamChunk } from "@bound/shared";
+import { computeLineHash } from "@bound/shared";
 import fc from "fast-check";
 import {
 	messageToSessionUpdate,

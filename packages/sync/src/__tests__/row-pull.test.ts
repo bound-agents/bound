@@ -2,12 +2,12 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
 import {
+	decodeFrame,
+	encodeFrame,
 	type RowPullAckPayload,
 	type RowPullRequestPayload,
 	type RowPullResponsePayload,
 	WsMessageType,
-	decodeFrame,
-	encodeFrame,
 } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 import { createSyncTestSchema } from "./test-harness.js";

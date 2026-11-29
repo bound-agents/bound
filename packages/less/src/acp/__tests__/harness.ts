@@ -1,7 +1,7 @@
 /**
  * In-memory ACP test harness.
  *
- * Wires a real SDK {@link ClientSideConnection} to a {@link BoundAcpAgent} over
+ * Wires a real SDK client app to a {@link BoundAcpAgent} agent app over
  * a crossed pair of byte streams (no stdio, no subprocess), so tests exercise
  * the real JSON-RPC framing and serialization rather than a stub. The bound
  * daemon is replaced by a {@link MockBoundClient} whose `emit*` helpers inject
@@ -10,9 +10,9 @@
  *
  * Topology (two byte pipes):
  *   agent → client : `a2c`   client → agent : `c2a`
- *   AgentSideConnection  reads c2a, writes a2c
- *   ClientSideConnection reads a2c, writes c2a
- * The ClientSideConnection implements the `Agent` interface, so calling
+ *   agent app  reads c2a, writes a2c
+ *   client app reads a2c, writes c2a
+ * {@link agentProxyFor} wraps the client connection's peer context, so calling
  * `initialize` / `newSession` / `prompt` on it sends those requests across the
  * wire to the BoundAcpAgent and returns its responses.
  */
@@ -21,14 +21,15 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	type Agent,
-	AgentSideConnection,
-	type Client,
-	ClientSideConnection,
-	type RequestPermissionRequest,
-	type RequestPermissionResponse,
-	type SessionNotification,
+	type AgentRequestMethod,
+	type AgentRequestParamsByMethod,
+	client as acpClient,
+	type CancelNotification,
+	type ClientContext,
+	methods,
 	ndJsonStream,
+	type RequestPermissionRequest,
+	type SessionNotification,
 } from "@agentclientprotocol/sdk";
 import type {
 	BoundClient,
@@ -38,7 +39,7 @@ import type {
 	ToolCallResult,
 } from "@bound/client";
 import type { Message, Thread, WsStreamChunk } from "@bound/shared";
-import { BoundAcpAgent, type BoundAcpAgentOptions } from "../server";
+import { BoundAcpAgent, type BoundAcpAgentOptions, createBoundAcpApp } from "../server";
 
 /** A no-op AppLogger stand-in (the real one writes to files). */
 function fakeLogger(): BoundAcpAgentOptions["logger"] {
@@ -221,15 +222,33 @@ interface RecordingClient {
 	permissionRequests: RequestPermissionRequest[];
 }
 
+/** Named-method facade over a client-side peer context, mirroring the agent's ACP methods. */
+export function agentProxyFor(ctx: ClientContext) {
+	const call =
+		<M extends AgentRequestMethod>(method: M) =>
+		(params: AgentRequestParamsByMethod[M]) =>
+			ctx.request(method, params);
+	return {
+		initialize: call(methods.agent.initialize),
+		newSession: call(methods.agent.session.new),
+		loadSession: call(methods.agent.session.load),
+		listSessions: call(methods.agent.session.list),
+		prompt: call(methods.agent.session.prompt),
+		closeSession: call(methods.agent.session.close),
+		setSessionConfigOption: call(methods.agent.session.setConfigOption),
+		cancel: (params: CancelNotification) => ctx.notify(methods.agent.session.cancel, params),
+	};
+}
+
 export interface AcpHarness {
-	/** Client-side proxy implementing Agent — call initialize/newSession/prompt here. */
-	agentProxy: Agent;
+	/** Client-side proxy — call initialize/newSession/prompt here. */
+	agentProxy: ReturnType<typeof agentProxyFor>;
 	recording: RecordingClient;
 }
 
 /**
- * Spins up the full in-memory stack: a real ClientSideConnection driving a real
- * BoundAcpAgent (over AgentSideConnection) through crossed ndJSON byte streams,
+ * Spins up the full in-memory stack: a real SDK client app driving a real
+ * BoundAcpAgent (served by its SDK agent app) through crossed ndJSON byte streams,
  * backed by the given mock BoundClient. The agent's MCP manager and shell are
  * stubbed so no network or process work happens.
  */
@@ -250,20 +269,19 @@ export function makeAcpHarness(
 		permissionRequests: [],
 	};
 
-	const recordingClient: Client = {
-		async sessionUpdate(params: SessionNotification): Promise<void> {
+	const clientApp = acpClient({ name: "acp-test-client" })
+		.onNotification(methods.client.session.update, ({ params }) => {
 			recording.notifications.push(params);
-		},
-		async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+		})
+		.onRequest(methods.client.session.requestPermission, ({ params }) => {
 			recording.permissionRequests.push(params);
 			const optionId = recording.permissionQueue.shift() ?? recording.defaultPermission;
 			return { outcome: { outcome: "selected", optionId } };
-		},
-	};
+		});
 
 	// Agent side: BoundAcpAgent under test.
-	new AgentSideConnection(
-		(conn): Agent =>
+	createBoundAcpApp(
+		(conn) =>
 			new BoundAcpAgent({
 				client: mock.client,
 				conn,
@@ -282,12 +300,11 @@ export function makeAcpHarness(
 				modelId: null,
 				...overrides,
 			}),
-		agentStream,
-	);
+	).connect(agentStream);
 
-	// Client side: a ClientSideConnection implements Agent and proxies calls
-	// across the wire to the BoundAcpAgent.
-	const agentProxy = new ClientSideConnection(() => recordingClient, clientStream);
+	// Client side: the client app's peer context proxies calls across the wire
+	// to the BoundAcpAgent.
+	const agentProxy = agentProxyFor(clientApp.connect(clientStream).agent);
 
 	return { agentProxy, recording };
 }

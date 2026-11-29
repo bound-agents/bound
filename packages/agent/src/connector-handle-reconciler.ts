@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { findDarkConnectorHandles } from "@bound/core";
 import type { DarkConnectorHandle } from "@bound/core";
+import { findDarkConnectorHandles } from "@bound/core";
 import { createAdvisory, hasAdvisoryWithTitle } from "./advisories";
 import { RECONCILE_STALE_AFTER_MS, type ReconcilerLogger } from "./stale-reconcile";
 

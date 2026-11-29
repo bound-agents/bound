@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
-	type FiringCandidateHost,
 	computeFiringKey,
 	deriveFiringArtifactId,
 	deriveFiringWakeupIds,
+	type FiringCandidateHost,
 	selectFiringHost,
 } from "../task-resolution";
 

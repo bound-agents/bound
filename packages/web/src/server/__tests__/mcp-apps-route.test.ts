@@ -1,13 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { Database as BunDatabase } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { type ChallengeDemand, applySchema, insertRow, raiseChallenge } from "@bound/core";
+import { applySchema, type ChallengeDemand, insertRow, raiseChallenge } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
 import {
+	createMcpAppsRoutes,
 	type FetchImpl,
 	type GetAccessTokenForServer,
 	type RelayMcpAppProxy,
-	createMcpAppsRoutes,
 } from "../routes/mcp-apps";
 
 const LOCAL_SITE = "site-local";

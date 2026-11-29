@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { WARM_POKE_MARKER } from "@bound/agent";
-import { formatNotification } from "@bound/agent";
+import { formatNotification, WARM_POKE_MARKER } from "@bound/agent";
 
 describe("formatNotification", () => {
 	it("formats proactive notifications from background tasks", () => {

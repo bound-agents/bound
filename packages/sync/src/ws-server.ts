@@ -14,7 +14,7 @@ import type {
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
 } from "./ws-frames.js";
-import { WsMessageType, decodeFrame, isSpoolFrameByte } from "./ws-frames.js";
+import { decodeFrame, isSpoolFrameByte, WsMessageType } from "./ws-frames.js";
 
 const AUTH_FAILURE_BODY = "Unauthorized";
 const AUTH_REPLAY_WINDOW_MS = 5 * 60 * 1000;

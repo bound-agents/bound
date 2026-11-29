@@ -6,12 +6,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
-	LOCAL_WORK_TARGET,
 	applySchema,
 	claimLocalDurableWork,
 	deadLetterExpiredDurableWork,
 	getDurableWork,
 	insertDurableWork,
+	LOCAL_WORK_TARGET,
 } from "@bound/core";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import type { MCPClient } from "../mcp-client";

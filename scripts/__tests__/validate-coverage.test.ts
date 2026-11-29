@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-	type Baseline,
 	addUnloadedSources,
+	type Baseline,
 	compareAgainstBaseline,
 	estimateUnloaded,
 	estimateUnloadedSvelte,

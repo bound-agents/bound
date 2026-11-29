@@ -1,20 +1,23 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { enqueueClientToolCall, findToolResultByThreadAndCallId } from "@bound/core";
-import { acknowledgeToolResultForCall } from "@bound/core";
+import {
+	acknowledgeToolResultForCall,
+	enqueueClientToolCall,
+	findToolResultByThreadAndCallId,
+} from "@bound/core";
 import {
 	type ClientToolPayload,
-	type TypedEventEmitter,
-	YARD_CLIENT_CALL_ID_PREFIX,
 	clientResultPayloadSchema,
 	errorPayloadSchema,
+	injectTraceContext,
 	parseJsonSafe,
+	type TypedEventEmitter,
+	YARD_CLIENT_CALL_ID_PREFIX,
 } from "@bound/shared";
-import { injectTraceContext } from "@bound/shared";
 import { context } from "@opentelemetry/api";
 import { resolveClientSessionHost } from "./delegation";
 import { readDurableResponseEntry } from "./relay-await-helpers";
-import { type TopologyRole, routeRelayRequest } from "./relay-router";
+import { routeRelayRequest, type TopologyRole } from "./relay-router";
 
 const POLL_MS = 100;
 

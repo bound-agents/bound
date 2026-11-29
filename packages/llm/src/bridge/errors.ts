@@ -3,7 +3,7 @@
  */
 
 import { formatError } from "@bound/shared";
-import { LLMRefusalError, classifyGeminiInteractions400 } from "../model-declined";
+import { classifyGeminiInteractions400, LLMRefusalError } from "../model-declined";
 import { LLMError } from "../types";
 
 /**

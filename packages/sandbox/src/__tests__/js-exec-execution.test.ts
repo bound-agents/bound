@@ -1,21 +1,17 @@
 /**
  * End-to-end js-exec execution under `bun test`.
  *
- * These tests spawn the real just-bash js-exec worker through `createSandbox`.
- * Out of the box `bun test` cannot link that worker: the just-bash command
- * chunk computes `new Worker(new URL("./js-exec-worker.js", import.meta.url))`,
- * which resolves to the raw `node_modules/just-bash/.../js-exec-worker.js` —
- * a file whose top-level `import { stripTypeScriptTypes } from "node:module"`
- * Bun cannot link, so the worker dies and the command hangs to its deadman
- * timer. The compiled `bound` binary avoids this because `scripts/build.ts`'s
- * `justBashWorkerRewritePlugin` rewrites the chunk's `new URL(...)` to consult
- * `globalThis.__boundSandboxWorkerPath__("jsExec")`, pointing at the shimmed
- * materialized worker. `scripts/test-preload.ts` registers the SAME rewrite as
- * a runtime `Bun.plugin()` so this path matches the binary — see bound#157.
+ * These tests run the real just-bash js-exec command through `createSandbox`.
+ * just-bash 3.x executes js-exec on the `run` package's QuickJS runtime, whose
+ * guest shim leaves `process.stdout` / `process.stdin` undefined and never
+ * receives piped stdin. `scripts/build.ts`'s `justBashWorkerRewritePlugin`
+ * grafts stdio into the js-exec chunk (`injectJsExecStdio`) for the `bound`
+ * binary, and `scripts/test-preload.ts` registers the SAME plugin as a runtime
+ * `Bun.plugin()` so this path matches the binary — see bound#157.
  *
- * If these tests start hanging or failing with a worker-link error, the
+ * If these tests fail with `process.stdout` undefined or empty stdin, the
  * test-preload plugin registration regressed (or just-bash's chunk layout
- * drifted and the rewrite needle no longer matches).
+ * drifted and the graft anchors no longer match).
  */
 
 import { describe, expect, test } from "bun:test";

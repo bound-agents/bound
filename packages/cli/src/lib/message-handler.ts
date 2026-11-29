@@ -5,9 +5,12 @@
  * and cleanup so the behaviour can be verified in unit tests without starting
  * the full web server.
  */
-import type { AgentLoopResult, HandleMessageTracker } from "@bound/agent";
-import type { AgentLoopConfig } from "@bound/agent";
-import type { MainAgentLoop } from "@bound/agent";
+import type {
+	AgentLoopConfig,
+	AgentLoopResult,
+	HandleMessageTracker,
+	MainAgentLoop,
+} from "@bound/agent";
 import { resolveEffectiveModelHint } from "@bound/core";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import type { TypedEventEmitter } from "@bound/shared";

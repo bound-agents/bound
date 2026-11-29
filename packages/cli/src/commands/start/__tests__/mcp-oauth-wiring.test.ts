@@ -2,9 +2,9 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	type AppContext,
-	type McpAuthChallenge,
 	applySchema,
 	findChallengeByServer,
+	type McpAuthChallenge,
 	raiseChallenge,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";

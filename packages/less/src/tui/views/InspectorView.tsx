@@ -4,13 +4,13 @@ import { Box, Text, useInput } from "ink";
 import type React from "react";
 import { useMemo, useState } from "react";
 import { SelectList } from "../components";
-import { TokenSpan, highlightLineToRows, langFromPath } from "../components/HighlightedCode";
+import { highlightLineToRows, langFromPath, TokenSpan } from "../components/HighlightedCode";
 import { useTerminalSize } from "../hooks/useTerminalSize";
 import { tokens } from "../theme";
 import { extractFullText, parseMessageContent } from "../util/message-text";
 import { tildifyPath } from "../util/path";
 import { stripTerminalControlSequences } from "../util/terminal-control";
-import { type ToolResultMeta, buildToolResultMetaMap, summarizeToolArgs } from "../util/transcript";
+import { buildToolResultMetaMap, summarizeToolArgs, type ToolResultMeta } from "../util/transcript";
 import { expandTabs } from "../util/wrap";
 
 /**
@@ -289,6 +289,7 @@ export function InspectorView({ messages, onClose }: InspectorViewProps): React.
 					{scroll > 0 && <Text color={tokens.scrollIndicator}>↑ {scroll} more</Text>}
 					<Box flexDirection="column">
 						{visible.map((rowTokens, i) => (
+							// biome-ignore lint/suspicious/noArrayIndexKey: rows are keyed by absolute scroll offset, stable for a given frame
 							<TokenSpan key={`ln-${scroll + i}`} tokens={rowTokens} />
 						))}
 					</Box>

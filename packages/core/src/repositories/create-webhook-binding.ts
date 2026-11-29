@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
-import { BOUND_NAMESPACE, type SignatureFormat, deterministicUUID } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, type SignatureFormat } from "@bound/shared";
 import { insertRow, updateRow } from "../change-log";
 import { findWebhookDeletedFlagById } from "./webhooks";
 

@@ -3,14 +3,14 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { type Result, err, ok } from "@bound/shared";
+import { err, ok, type Result } from "@bound/shared";
 import {
+	commandFailure,
 	type InstalledUnit,
 	type ManagerContext,
 	type ServiceManager,
 	type ServiceStatus,
 	type UnitEnv,
-	commandFailure,
 	writeUnitFile,
 } from "./manager.js";
 import type { ServicePaths } from "./paths.js";

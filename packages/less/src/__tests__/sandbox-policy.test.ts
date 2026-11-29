@@ -13,22 +13,23 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	DNS_MACH_LOOKUPS,
-	IDENTITY_MACH_LOOKUPS,
-	type ResolvedSandboxConfig,
-	TLS_TRUST_MACH_LOOKUPS,
 	buildPolicy,
 	checkWritePath,
 	computeGitProtectedPaths,
 	computeWritableRoots,
+	DNS_MACH_LOOKUPS,
 	decideSandboxSpawn,
 	dnsSocketPaths,
 	formatWriteDenied,
+	IDENTITY_MACH_LOOKUPS,
 	nonInteractiveEnv,
+	type ResolvedSandboxConfig,
 	readableRoots,
 	resolveSandboxConfig,
 	seatbeltMachLookups,
+	TLS_TRUST_MACH_LOOKUPS,
 } from "../tools/sandbox-policy";
+
 /**
  * Cross-platform coverage for the mxc filesystem-sandbox PURE logic. Everything
  * here imports only `../tools/sandbox-policy`, which pulls in NO `@microsoft/

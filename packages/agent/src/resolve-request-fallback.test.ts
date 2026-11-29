@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
-import { insertRow } from "@bound/core";
+import { applySchema, insertRow } from "@bound/core";
 import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY } from "@bound/shared";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 

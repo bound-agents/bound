@@ -31,7 +31,7 @@
 
 import { readFileSync } from "node:fs";
 import type { BunPlugin } from "bun";
-import { injectJsExecCommandStdin, injectPythonCommandStdin } from "./sandbox-runtime-transforms";
+import { injectJsExecStdio } from "./sandbox-runtime-transforms";
 
 export function justBashWorkerRewritePlugin(): BunPlugin {
 	return {
@@ -55,61 +55,36 @@ export function justBashWorkerRewritePlugin(): BunPlugin {
 			const filterFor = (prefix: string) =>
 				new RegExp(`dist[\\\\/]bundle[\\\\/]chunks[\\\\/]${prefix}-[A-Z0-9]+\\.js$`);
 
-			const rewriteChunk = (
-				kind: "python" | "jsExec",
-				chunkPrefix: string,
-				workerFilenames: string[],
-			) => {
-				build.onLoad({ filter: filterFor(chunkPrefix) }, (args) => {
-					const src = readFileSync(args.path, "utf8");
-					// Each chunk constructs the worker URL via
-					//   new URL("./<workerFile>", import.meta.url)
-					// (possibly wrapped in a minified fileURLToPath
-					// binding that we can't match by name). We target
-					// just the URL construction and swap it for a
-					// file:// URL pointing at our materialized worker.
-					// The downstream fileURLToPath wrapper then
-					// correctly converts it back to an OS path.
-					const candidates = workerFilenames.flatMap((f) => [
-						`new URL("./${f}",import.meta.url)`,
-						`new URL("./${f}", import.meta.url)`,
-					]);
-					const needle = candidates.find((c) => src.includes(c));
-					if (!needle) {
-						throw new Error(
-							`just-bash ${kind} chunk at ${args.path} no longer contains a recognized new URL("./...", import.meta.url) pattern; upstream layout changed. Searched for: ${workerFilenames.join(", ")}`,
-						);
-					}
-					// Build a file:// URL from the materialized path at
-					// runtime. Using pathToFileURL would be cleaner but
-					// we don't want to inject another import into the
-					// minified chunk — a simple string concat is fine
-					// since materialized paths are always absolute and
-					// have no characters requiring escape on macOS/Linux.
-					const replacement = `new URL("file://" + (globalThis.__boundSandboxWorkerPath__?.("${kind}") ?? (()=>{throw new Error("sandbox worker path not materialized; createSandbox() must run before just-bash commands")})()))`;
-					let contents = src.replace(needle, replacement);
-					// The python3 chunk also drops piped stdin on the floor:
-					// it captures e.stdin only to pick the script source and
-					// never forwards it to the worker, so sys.stdin / fd-0 reads
-					// hang on the worker's empty TTY until the deadman timer
-					// (bound#157). Thread it into the worker input object.
-					if (kind === "python") {
-						contents = injectPythonCommandStdin(contents);
-					} else if (kind === "jsExec") {
-						// Same stdin-on-the-floor bug on the js-exec face: the
-						// chunk reads e.stdin only to pick the script source and
-						// never forwards it, so the QuickJS guest's fd 0 /
-						// process.stdin are starved (bound#157). Thread it in.
-						contents = injectJsExecCommandStdin(contents);
-					}
-					return {
-						contents,
-						loader: "js",
-					};
-				});
-			};
-			rewriteChunk("python", "python3", ["worker.js"]);
-			rewriteChunk("jsExec", "js-exec", ["worker.js", "js-exec-worker.js"]);
+			// python3's command chunk spawns its CPython worker via
+			//   new URL("./worker.js", import.meta.url)
+			// (possibly wrapped in a minified fileURLToPath binding that we
+			// can't match by name). We target just the URL construction and
+			// swap it for a file:// URL pointing at our materialized worker;
+			// the downstream fileURLToPath wrapper converts it back to an OS
+			// path. Materialized paths are always absolute, so a plain string
+			// concat is enough (no pathToFileURL import into the chunk).
+			build.onLoad({ filter: filterFor("python3") }, (args) => {
+				const src = readFileSync(args.path, "utf8");
+				const needle = [
+					'new URL("./worker.js",import.meta.url)',
+					'new URL("./worker.js", import.meta.url)',
+				].find((c) => src.includes(c));
+				if (!needle) {
+					throw new Error(
+						`just-bash python chunk at ${args.path} no longer contains a recognized new URL("./worker.js", import.meta.url) pattern; upstream layout changed`,
+					);
+				}
+				const replacement = `new URL("file://" + (globalThis.__boundSandboxWorkerPath__?.("python") ?? (()=>{throw new Error("sandbox worker path not materialized; createSandbox() must run before just-bash commands")})()))`;
+				return { contents: src.replace(needle, replacement), loader: "js" };
+			});
+
+			// js-exec runs on the `run` package's QuickJS runtime, whose worker
+			// is spawned from inline source (no on-disk asset to redirect). The
+			// chunk only needs its stdio grafted into the guest (bound#157).
+			build.onLoad({ filter: filterFor("js-exec") }, (args) => ({
+				contents: injectJsExecStdio(readFileSync(args.path, "utf8")),
+				loader: "js",
+			}));
 
 			// sqlite3's impl chunk uses a different pattern: a
 			// `findWorkerPath` function that searches candidate paths

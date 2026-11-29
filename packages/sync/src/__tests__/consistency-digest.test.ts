@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { computeTableStateDigest } from "@bound/core";
 import type { ConsistencyResponsePayload } from "../ws-frames.js";
 import type { WsTransport } from "../ws-transport.js";
-import { type WsTestCluster, createWsTestCluster } from "./test-harness.js";
+import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 import { waitFor } from "./wait-helpers.js";
 
 function until(description: string, isReady: () => boolean): Promise<boolean> {

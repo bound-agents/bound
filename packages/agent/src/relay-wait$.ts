@@ -1,22 +1,21 @@
 import type { Database } from "bun:sqlite";
 import { recordTurnRelayMetrics } from "@bound/core";
-import type { TypedEventEmitter } from "@bound/shared";
+import type { Logger, TypedEventEmitter } from "@bound/shared";
 import { errorPayloadSchema, parseJsonSafe, resultPayloadSchema } from "@bound/shared";
-import type { Logger } from "@bound/shared";
 import {
-	EMPTY,
-	type Observable,
-	TimeoutError,
 	catchError,
 	concat,
 	concatMap,
 	defer,
+	EMPTY,
 	filter,
 	from,
 	map,
 	merge,
+	type Observable,
 	of,
 	race,
+	TimeoutError,
 	take,
 	tap,
 	throwError,

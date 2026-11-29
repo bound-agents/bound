@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
-	type NormalizeKeyFn,
 	hintMatchesAnyLogicalModel,
 	hintMatchesLogicalModel,
 	isValidModelRoleName,
+	type NormalizeKeyFn,
 	normalizeHintKey,
 	resolveModelRoleTarget,
 } from "../model-hint-match";

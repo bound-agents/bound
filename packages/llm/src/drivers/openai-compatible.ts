@@ -30,9 +30,9 @@ import type {
 } from "../types";
 import { LLMError } from "../types";
 import {
+	lineupFromDiscovered,
 	NamespaceLineupReadiness,
 	type NamespaceModelOverride,
-	lineupFromDiscovered,
 } from "./namespace-readiness";
 import { resolveProviderFetch, runProviderStream } from "./shared";
 

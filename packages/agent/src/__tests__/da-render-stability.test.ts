@@ -18,9 +18,9 @@
 import { describe, expect, it } from "bun:test";
 import { renderDiscoverableArchive as renderArchiveLines } from "../stable-prefix/compose";
 import {
+	computeSynthesisBacklogCount,
 	type DetailEntry,
 	type DiscoverableArchiveInput,
-	computeSynthesisBacklogCount,
 } from "../summary-extraction";
 
 function renderDiscoverableArchive(input: DiscoverableArchiveInput) {

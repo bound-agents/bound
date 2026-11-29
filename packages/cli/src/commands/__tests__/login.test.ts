@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CHATGPT_OAUTH_REDIRECT_URI } from "@bound/llm";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { type LoginArgs, defaultTokenStorePath, runLogin, runMcpLogin } from "../login";
+import { defaultTokenStorePath, type LoginArgs, runLogin, runMcpLogin } from "../login";
 
 describe("defaultTokenStorePath", () => {
 	it("places the store beside the config dir", () => {

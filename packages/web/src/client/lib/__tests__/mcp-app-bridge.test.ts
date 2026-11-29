@@ -4,15 +4,15 @@ import { FakeResizeObserver, installDom } from "../../__tests__/harness/dom";
 import {
 	type AppBridgeCallbacks,
 	type AppBridgeOptions,
-	type UiResourceClient,
-	appSupportsFullscreen,
 	applyViewportBudget,
+	appSupportsFullscreen,
 	buildDeviceContext,
 	buildHostStyles,
 	formatAppContentToMessage,
 	getUiResource,
 	mountApp,
 	newAppBridge,
+	type UiResourceClient,
 } from "../mcp-app-bridge";
 
 const MIME = "text/html;profile=mcp-app";

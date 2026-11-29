@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type Result, err, ok } from "@bound/shared";
+import { err, ok, type Result } from "@bound/shared";
 import type { StoredOAuthTokens } from "@modelcontextprotocol/client";
 
 /**

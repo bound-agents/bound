@@ -14,9 +14,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentLoopResult } from "@bound/agent";
-import type { AgentLoopConfig } from "@bound/agent";
-import type { MainAgentLoop } from "@bound/agent";
+import type { AgentLoopConfig, AgentLoopResult, MainAgentLoop } from "@bound/agent";
 import { TypedEventEmitter } from "@bound/shared";
 import { runLocalAgentLoop } from "../lib/message-handler";
 
@@ -331,8 +329,7 @@ describe("runLocalAgentLoop — agent:cancel propagation", () => {
 	});
 });
 
-import { createDatabase } from "@bound/core";
-import { applySchema, insertRow } from "@bound/core";
+import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { resolveThreadModel } from "../lib/message-handler";
 
 describe("resolveThreadModel", () => {

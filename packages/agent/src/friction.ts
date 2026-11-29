@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { findLiveAdvisoryByTitle, updateRow } from "@bound/core";
 import {
-	type Logger,
-	type TypedEventEmitter,
 	createLogger,
 	formatError,
 	getBuildInfo,
+	type Logger,
+	type TypedEventEmitter,
 } from "@bound/shared";
 import { createAdvisory } from "./advisories";
 import { emitAdvisoryReopened } from "./advisory-events";

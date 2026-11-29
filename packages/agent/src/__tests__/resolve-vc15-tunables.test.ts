@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { VC15_DEFAULT_M, VC15_DEFAULT_N, resolveVc15Tunables } from "../summary-extraction";
+import { resolveVc15Tunables, VC15_DEFAULT_M, VC15_DEFAULT_N } from "../summary-extraction";
 
 describe("resolveVc15Tunables", () => {
 	test("1: Empty env returns defaults", () => {

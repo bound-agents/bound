@@ -19,6 +19,7 @@
  */
 
 export { computeLineHash } from "./hashline.js";
+
 import { computeLineHash } from "./hashline.js";
 
 export const DEFAULT_MAX_MATCHES = 200;

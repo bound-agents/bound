@@ -18,9 +18,9 @@ import type {
 	ServiceInstallArgs as ServiceInstallFlags,
 } from "./commands/service/commands.js";
 import {
+	booleanFlag,
 	type CliContext,
 	type CliIO,
-	booleanFlag,
 	cliText,
 	defaultCliIO,
 	defaultedStringFlag,
@@ -30,8 +30,8 @@ import {
 	stringFlag,
 } from "./lib/cli-app.js";
 
-export { type CliIO, defaultCliIO } from "./lib/cli-app.js";
 export type { ServiceCommandArgs } from "./commands/service/commands.js";
+export { type CliIO, defaultCliIO } from "./lib/cli-app.js";
 
 const ROOT_HELP = `
 bound - Bound agent system CLI

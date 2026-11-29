@@ -4,9 +4,9 @@ import type { RssFeed, Task } from "@bound/shared";
 import { createCoreTestDb } from "../../../__tests__/test-database";
 import { insertRow, softDelete } from "../../../index";
 import {
-	type RssFeedWithTaskRow,
 	getRssFeedWithTaskById,
 	listRssFeedsWithTask,
+	type RssFeedWithTaskRow,
 } from "../get-rss-feed-with-task";
 
 const SITE_ID = "site-test";

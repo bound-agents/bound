@@ -100,7 +100,7 @@ export async function verifyRequest(
 			message: "X-Timestamp is not a valid date",
 		});
 	}
-	const localTime = new Date().getTime();
+	const localTime = Date.now();
 	const timeDiff = Math.abs(localTime - remoteTime);
 	if (timeDiff > TIMESTAMP_TOLERANCE_MS) {
 		return err({

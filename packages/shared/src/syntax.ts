@@ -23,9 +23,9 @@
 import {
 	type BundledLanguage,
 	type BundledTheme,
+	createHighlighter,
 	type Highlighter,
 	type ThemedToken,
-	createHighlighter,
 } from "shiki";
 
 /**

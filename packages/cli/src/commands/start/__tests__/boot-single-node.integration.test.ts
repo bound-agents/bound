@@ -17,8 +17,7 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { platform } from "node:os";
-import { tmpdir } from "node:os";
+import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoundClient } from "@bound/client";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";

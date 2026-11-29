@@ -21,7 +21,7 @@ import { describe, it } from "bun:test";
 import { applySchema } from "@bound/core";
 import type { CommandRegistryEntry } from "@bound/shared";
 import fc from "fast-check";
-import { CONCURRENCY_PARAGRAPH, ENVIRONMENT_PARAGRAPH, buildStaticSystemParts } from "../build";
+import { buildStaticSystemParts, CONCURRENCY_PARAGRAPH, ENVIRONMENT_PARAGRAPH } from "../build";
 
 function freshDb(): Database {
 	const db = new Database(":memory:");
@@ -123,7 +123,7 @@ describe("buildStaticSystemParts — property tests", () => {
 		if (out[0] !== ENVIRONMENT_PARAGRAPH) throw new Error("env not first");
 		if (out[1] !== CONCURRENCY_PARAGRAPH) throw new Error("concurrency not second");
 		// Persona MUST sit before orientation when present.
-		const personaIdx = out.findIndex((p) => p === "PERSONA_BODY");
+		const personaIdx = out.indexOf("PERSONA_BODY");
 		const orientationIdx = out.findIndex((p) => p.startsWith("## Orientation"));
 		if (personaIdx === -1) throw new Error("persona missing");
 		if (orientationIdx === -1) throw new Error("orientation missing");

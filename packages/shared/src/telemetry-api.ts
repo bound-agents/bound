@@ -3,8 +3,8 @@ import {
 	type Histogram,
 	type Meter,
 	type MetricOptions,
-	type UpDownCounter,
 	metrics,
+	type UpDownCounter,
 } from "@opentelemetry/api";
 
 const meters = new Map<string, Meter>();

@@ -15,13 +15,11 @@
 
 /// <reference path="./runtime-assets.d.ts" />
 
-import qjsWasm from "../_runtime/emscripten-module.wasm" with { type: "file" };
 import manifest from "../_runtime/manifest.json" with { type: "json" };
 import pythonCjs from "../_runtime/python.cjs" with { type: "file" };
 import pythonWasm from "../_runtime/python.wasm" with { type: "file" };
 import pythonStdlib from "../_runtime/python313.zip" with { type: "file" };
 import sqlWasm from "../_runtime/sql-wasm.wasm" with { type: "file" };
-import jsExecWorker from "../_runtime/worker-js-exec.js" with { type: "file" };
 import pythonWorker from "../_runtime/worker-python.js" with { type: "file" };
 import sqliteWorker from "../_runtime/worker-sqlite3.js" with { type: "file" };
 
@@ -32,8 +30,6 @@ export interface EmbeddedAssets {
 		readonly pythonCjs: string;
 		readonly pythonWasm: string;
 		readonly pythonStdlib: string;
-		readonly jsExecWorker: string;
-		readonly qjsWasm: string;
 		readonly sqliteWorker: string;
 		readonly sqlWasm: string;
 	};
@@ -51,8 +47,6 @@ export const embeddedAssets: EmbeddedAssets = {
 		pythonCjs,
 		pythonWasm,
 		pythonStdlib,
-		jsExecWorker,
-		qjsWasm,
 		sqliteWorker,
 		sqlWasm,
 	},

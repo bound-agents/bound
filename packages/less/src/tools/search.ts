@@ -1,9 +1,9 @@
-import { type Dirent, readFileSync, readdirSync } from "node:fs";
+import { type Dirent, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-	type SearchFileInput,
 	formatSearchResults,
 	isLikelyBinary,
+	type SearchFileInput,
 	searchFiles,
 	shouldSearchPath,
 } from "@bound/shared";

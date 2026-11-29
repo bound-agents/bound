@@ -11,11 +11,11 @@ import {
 	markResolved,
 	raiseChallenge,
 } from "@bound/core";
-import { OAuthError, OAuthErrorCode, auth } from "@modelcontextprotocol/client";
+import { auth, OAuthError, OAuthErrorCode } from "@modelcontextprotocol/client";
 import {
 	AuthChallengeRaisedError,
-	McpOAuthProvider,
 	endpointForLog,
+	McpOAuthProvider,
 	oauthLogFields,
 } from "../oauth-provider";
 import { RaiseDebouncer } from "../raise";

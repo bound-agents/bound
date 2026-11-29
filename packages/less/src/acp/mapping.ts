@@ -21,10 +21,10 @@ import type {
 } from "@agentclientprotocol/sdk";
 import type { ContentBlock as LlmContentBlock } from "@bound/llm";
 import type { Message, WsStreamChunk } from "@bound/shared";
-import { type HashlineEdit, applyHashlineEdits, parseAnchor, resolveAnchor } from "@bound/shared";
+import { applyHashlineEdits, type HashlineEdit, parseAnchor, resolveAnchor } from "@bound/shared";
 import { parseContentBlocks } from "../session/tool-call-pairing";
 import { isShellToolName } from "../tools/shell";
-import { TOOL_NAMES, isImageMediaType } from "../tools/types";
+import { isImageMediaType, TOOL_NAMES } from "../tools/types";
 
 /**
  * The four permission options offered to the client for every gated tool call.

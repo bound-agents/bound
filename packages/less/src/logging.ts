@@ -1,4 +1,4 @@
-import { constants, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { closeSync, constants, mkdirSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 export function ensureLogDirs(configDir: string): void {

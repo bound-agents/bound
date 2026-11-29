@@ -4,7 +4,7 @@ import type { KeyringConfig, Logger } from "@bound/shared";
 import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
-import { WsMessageType, encodeFrame } from "../ws-frames.js";
+import { encodeFrame, WsMessageType } from "../ws-frames.js";
 
 describe("WsSyncClient", () => {
 	let hubKeypair: { publicKey: CryptoKey; privateKey: CryptoKey };

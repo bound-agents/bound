@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { insertDurableWork, insertRow, updateRow } from "@bound/core";
 import type { EventMap } from "@bound/shared";
 import { clearColumnCache } from "../reducers.js";
-import { type WsTestCluster, createWsTestCluster } from "./test-harness.js";
+import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 import { waitFor } from "./wait-helpers.js";
 
 /**

@@ -16,11 +16,11 @@
  *   - Reasoning config construction from ChatParams.thinking + ChatParams.effort
  */
 
-import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import type { AmazonBedrockProvider } from "@ai-sdk/amazon-bedrock";
+import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import type { Logger } from "@bound/shared";
-import { streamText } from "ai";
 import type { ModelMessage } from "ai";
+import { streamText } from "ai";
 import {
 	ANTHROPIC_ENVELOPE,
 	BEDROCK_PERMISSIVE_ENVELOPE,

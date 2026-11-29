@@ -4,12 +4,12 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
 import { graphSeededRetrieval } from "../graph-queries";
 import {
-	type StageEntry,
 	buildStaleChildrenMap,
 	loadGraphEntries,
 	loadPinnedEntries,
 	loadRecencyEntries,
 	loadSummaryEntries,
+	type StageEntry,
 } from "../summary-extraction";
 
 describe("Stage Functions - L0 Pinned Entries", () => {

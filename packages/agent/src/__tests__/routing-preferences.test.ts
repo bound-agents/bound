@@ -2,12 +2,12 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applyMetricsSchema, applySchema, insertRow, softDelete } from "@bound/core";
 import {
-	STICKY_MIN_WINDOW_MS,
 	cacheTtlToMs,
 	loadDrainedRouteIds,
 	loadRouteOrder,
 	parseModelHint,
 	resolveStickyRoute,
+	STICKY_MIN_WINDOW_MS,
 	stickyUntilMs,
 } from "../routing-preferences";
 

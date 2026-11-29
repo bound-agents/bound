@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { generateKeypair } from "../crypto";
 import {
 	computeFingerprint,

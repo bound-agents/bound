@@ -115,7 +115,7 @@ ${firstAssistantMessage ? `Assistant: ${firstAssistantMessage.content}` : ""}`;
 		title = title
 			.replace(/\r?\n/g, " ") // newlines → spaces
 			.replace(/\s+/g, " ") // collapse whitespace
-			.replace(/^[#*_>\-]+\s*/, "") // strip leading markdown syntax
+			.replace(/^[#*_>-]+\s*/, "") // strip leading markdown syntax
 			.replace(/^["']+|["']+$/g, "") // strip wrapping quotes
 			.trim();
 

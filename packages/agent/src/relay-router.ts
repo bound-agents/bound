@@ -1,15 +1,15 @@
 import type { Database } from "bun:sqlite";
 import {
-	LOCAL_WORK_TARGET,
 	findHostWorkSpoolCapabilityById,
 	insertDurableWork,
 	isHostFresh,
+	LOCAL_WORK_TARGET,
 } from "@bound/core";
 import type { CapabilityRequirements } from "@bound/llm";
 import type { HostModelEntry, RelayKind } from "@bound/shared";
-import { type NormalizeKeyFn, hintMatchesLogicalModel } from "@bound/shared";
+import { hintMatchesLogicalModel, type NormalizeKeyFn } from "@bound/shared";
 import { DURABLE_WORK_REGISTRY } from "./durable-work-registry";
-import { type TopologyRole, resolveHubSiteId, resolveTopologyRole } from "./topology";
+import { resolveHubSiteId, resolveTopologyRole, type TopologyRole } from "./topology";
 
 /**
  * Registry-declared TTL floor per kind. The durable-work registry is the
@@ -39,8 +39,8 @@ function durableExpiresAt(kind: string, now: Date, timeoutMs: number): string {
 	return new Date(now.getTime() + Math.max(timeoutMs, floorMs)).toISOString();
 }
 
-export { resolveTopologyRole };
 export type { TopologyRole };
+export { resolveTopologyRole };
 
 export interface EligibleHost {
 	site_id: string;

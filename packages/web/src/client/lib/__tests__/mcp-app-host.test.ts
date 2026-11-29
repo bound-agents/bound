@@ -2,10 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/server";
 import {
+	callToolResultToContent,
 	MCP_APPS_HOST_CAPABILITIES,
 	MCP_UI_EXTENSION_ID,
 	McpAppHost,
-	callToolResultToContent,
 	mcpToolName,
 	mcpToolToDefinition,
 	sanitizeNamePart,

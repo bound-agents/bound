@@ -1,11 +1,11 @@
 import type { createWsHandlers } from "@bound/sync";
 import type { Server } from "bun";
 import {
-	type SyncWebSocketAttempt,
 	acceptSyncWebSocketAttempt,
 	closeSyncWebSocketAttempt,
 	markSyncWebSocketAttemptError,
 	rejectSyncWebSocketAttempt,
+	type SyncWebSocketAttempt,
 	startSyncWebSocketAttempt,
 } from "./sync-websocket-telemetry.js";
 

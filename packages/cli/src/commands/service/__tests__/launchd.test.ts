@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
-	LAUNCHD_LABEL,
 	createLaunchdManager,
 	escapeXml,
+	LAUNCHD_LABEL,
 	parseLaunchctlPrint,
 	parseLaunchdPlist,
 	renderLaunchdPlist,

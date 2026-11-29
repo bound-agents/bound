@@ -9,8 +9,8 @@ import {
 	getClientToolCallStatus,
 } from "@bound/core";
 import type { LoopToolExecutionBatch, LoopTurnDecision, ParsedResponse } from "@bound/loop";
-import { countTokens, injectTraceContext } from "@bound/shared";
 import type { ContextDebugInfo, SyncConfig } from "@bound/shared";
+import { countTokens, injectTraceContext } from "@bound/shared";
 import { context } from "@opentelemetry/api";
 
 import { parseContentBlocks } from "./agent-loop-utils";

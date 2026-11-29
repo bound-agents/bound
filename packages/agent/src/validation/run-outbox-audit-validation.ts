@@ -59,7 +59,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { SYNCED_TABLE_NAMES, getChangeLogHorizon, getPkColumn } from "@bound/core";
+import { getChangeLogHorizon, getPkColumn, SYNCED_TABLE_NAMES } from "@bound/core";
 import { isValidationDue, recordValidationRun, writeValidationEntry } from "./validation-entries";
 
 const VALIDATION_INTERVAL_MS = 60 * 60 * 1000;

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
-import { type WebSocketConfig, createWebSocketHandler } from "../websocket";
+import { createWebSocketHandler, type WebSocketConfig } from "../websocket";
 
 type SentMessage = Record<string, unknown>;
 

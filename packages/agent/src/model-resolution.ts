@@ -1,15 +1,5 @@
 import type { Database } from "bun:sqlite";
 import {
-	type BackendCapabilities,
-	type CapabilityRequirements,
-	type ChatParams,
-	DEFAULT_BACKEND_CAPABILITIES,
-	type LLMBackend,
-	type ModelRouter,
-	normalizeModelKey,
-} from "@bound/llm";
-
-import {
 	computeEffectiveCacheWindowMs,
 	findClusterConfigValueByKey,
 	findLatestOkTurnRouteByThread,
@@ -18,20 +8,28 @@ import {
 	listRemoteHostModelLiveness,
 } from "@bound/core";
 import {
+	type BackendCapabilities,
+	type CapabilityRequirements,
+	type ChatParams,
+	DEFAULT_BACKEND_CAPABILITIES,
+	type LLMBackend,
+	type ModelRouter,
+	normalizeModelKey,
+} from "@bound/llm";
+import {
 	type ClusterModelRoles,
 	type HostModelEntry,
-	ROUTING_MODEL_ROLES_KEY,
 	hintMatchesLogicalModel,
+	ROUTING_MODEL_ROLES_KEY,
 	resolveModelRoleTarget,
 } from "@bound/shared";
+import { type EligibleHost, findAnyRemoteModel, findEligibleHostsByModel } from "./relay-router";
 import {
 	cacheTtlToMs,
 	loadDrainedRouteIds,
 	loadRouteOrder,
 	resolveStickyRoute,
 } from "./routing-preferences";
-
-import { type EligibleHost, findAnyRemoteModel, findEligibleHostsByModel } from "./relay-router";
 
 export type ModelResolution =
 	| {
@@ -903,7 +901,7 @@ function resolveStickyForThread(
 	onStickyUnresolvable?: ResolveModelPrefs["onStickyUnresolvable"],
 ): ModelResolution | null {
 	const prior = findLatestOkTurnRouteByThread(db, threadId);
-	if (!prior || !prior.route_id) return null;
+	if (!prior?.route_id) return null;
 
 	// §7.3 step 4 / R-RT20: after a refusal substitution the prior turn's route
 	// belongs to the SUBSTITUTE (`prior.model_id`), not the requested model, so

@@ -1,10 +1,10 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { type HashlineEdit, applyHashlineEdits, formatWithHashes } from "@bound/shared";
+import { applyHashlineEdits, formatWithHashes, type HashlineEdit } from "@bound/shared";
 import { contextFileStaleNote, isContextFile } from "./context-files";
 import { checkDbWrite } from "./db-guard";
 import { formatProvenance } from "./provenance";
-import { DISABLED_SANDBOX, type ResolvedSandboxConfig, guardWriteTarget } from "./sandbox-policy";
+import { DISABLED_SANDBOX, guardWriteTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
 export function createEditTool(

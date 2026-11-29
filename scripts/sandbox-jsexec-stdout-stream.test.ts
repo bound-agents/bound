@@ -1,36 +1,26 @@
 // Behavioral test for the js-exec process.stdout/stderr guest stream.
 //
-// The createSandbox+bun-test path cannot link the js-exec worker as a Worker
-// (pre-existing "Export named 'stripTypeScriptTypes' not found" load failure,
-// orthogonal to this graft), so end-to-end js-exec execution is verified via
-// the agent's own just-bash sandbox after a rebuild — the same way the stdin
-// fix was. What we CAN pin here without the WASM stack is the guest stream's
-// behavior: __mkWritable is pure JS. We extract the REAL function source from
-// the materialized worker (not a copy) and exercise it, so this test fails if
-// the shipped stream semantics ever drift.
+// __mkWritable is pure JS that runs inside the QuickJS guest. We extract the
+// REAL function source from the shipped guest graft (not a copy) and exercise
+// it here, so this test fails if the shipped stream semantics ever drift.
+// End-to-end js-exec stdout is covered by packages/sandbox js-exec-execution.
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { JS_EXEC_GUEST_STDIO } from "./sandbox-runtime-transforms";
 
-// Anchored on this test file's own directory (scripts/), so it resolves the
-// same whether bun runs it by name or by path.
-const workerPath = join(import.meta.dir, "..", "packages/sandbox/src/_runtime/worker-js-exec.js");
-const workerSrc = readFileSync(workerPath, "utf8");
-
-// Slice the real __mkWritable declaration out of the materialized guest shim:
-// from its `function` keyword up to the first `_p.stdout =` line that uses it.
+// Slice the real __mkWritable declaration out of the guest graft: from its
+// `function` keyword up to the first `process.stdout =` line that uses it.
 function extractMkWritable(): (
 	hostWrite: (s: string) => void,
 	fd: number,
 ) => Record<string, unknown> {
-	const start = workerSrc.indexOf("function __mkWritable(");
-	const end = workerSrc.indexOf("_p.stdout = __mkWritable", start);
+	const start = JS_EXEC_GUEST_STDIO.indexOf("function __mkWritable(");
+	const end = JS_EXEC_GUEST_STDIO.indexOf("globalThis.process.stdout = __mkWritable", start);
 	if (start < 0 || end < 0) {
 		throw new Error(
-			"could not locate __mkWritable in the materialized js-exec worker — stdout graft missing or drifted",
+			"could not locate __mkWritable in the js-exec guest graft — stdout graft missing or drifted",
 		);
 	}
-	const decl = workerSrc.slice(start, end);
+	const decl = JS_EXEC_GUEST_STDIO.slice(start, end);
 	// Realize the declaration and hand the function back.
 	return new Function(`${decl}; return __mkWritable;`)() as (
 		hostWrite: (s: string) => void,

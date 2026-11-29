@@ -12,6 +12,21 @@ import { type MockBoundClient, makeAcpHarness, mockBoundClient } from "./harness
 const PROTOCOL_VERSION = 1;
 const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
 
+/**
+ * Awaits a promise expected to reject and returns the rejection. Bun 1.4.5's
+ * `await expect(p).rejects.toThrow()` can pin the event loop when `p` settles
+ * from a MessageChannel task (the ACP SDK's `Connection.receive()`), so tests
+ * catch the rejection explicitly. See docs/gotchas.md.
+ */
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (err) {
+		return err;
+	}
+	throw new Error("expected promise to reject");
+}
+
 async function newSession(mock: MockBoundClient, overrides?: Parameters<typeof makeAcpHarness>[1]) {
 	const harness = makeAcpHarness(mock, overrides);
 	await harness.agentProxy.initialize({ protocolVersion: PROTOCOL_VERSION });
@@ -24,39 +39,42 @@ describe("BoundAcpAgent.setSessionConfigOption round4 errors", () => {
 		const mock = mockBoundClient();
 		const { agentProxy } = await newSession(mock);
 		if (!agentProxy.setSessionConfigOption) throw new Error("not implemented");
-		await expect(
+		const err = await rejectionOf(
 			agentProxy.setSessionConfigOption({
 				sessionId: "no-such-session",
 				configId: "model",
 				value: "model-alt",
 			}),
-		).rejects.toThrow(/Unknown session/);
+		);
+		expect(String(err)).toMatch(/Unknown session/);
 	});
 
 	it("rejects an unknown model value", async () => {
 		const mock = mockBoundClient();
 		const { agentProxy, sessionId } = await newSession(mock);
 		if (!agentProxy.setSessionConfigOption) throw new Error("not implemented");
-		await expect(
+		const err = await rejectionOf(
 			agentProxy.setSessionConfigOption({
 				sessionId,
 				configId: "model",
 				value: "model-that-does-not-exist",
 			}),
-		).rejects.toThrow(/Unknown model/);
+		);
+		expect(String(err)).toMatch(/Unknown model/);
 	});
 
 	it("rejects an unknown config option id", async () => {
 		const mock = mockBoundClient();
 		const { agentProxy, sessionId } = await newSession(mock);
 		if (!agentProxy.setSessionConfigOption) throw new Error("not implemented");
-		await expect(
+		const err = await rejectionOf(
 			agentProxy.setSessionConfigOption({
 				sessionId,
 				configId: "not-a-real-config",
 				value: "whatever",
 			}),
-		).rejects.toThrow(/Unknown config option/);
+		);
+		expect(String(err)).toMatch(/Unknown config option/);
 	});
 });
 

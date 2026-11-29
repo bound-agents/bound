@@ -3,8 +3,8 @@ import {
 	BOUND_NAMESPACE,
 	DEFAULT_PINNED_COUNT_CAP,
 	DEFAULT_PINNED_SIZE_CAP,
-	type MemoryTier,
 	deterministicUUID,
+	type MemoryTier,
 } from "@bound/shared";
 import { z } from "zod";
 import {

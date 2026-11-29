@@ -1,4 +1,4 @@
-import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
+import type { SpanExporter } from "@opentelemetry/sdk-trace";
 
 /**
  * Module-level holder for the global trace exporter. `initTelemetry` sets it;

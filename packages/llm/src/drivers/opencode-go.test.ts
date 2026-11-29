@@ -1,7 +1,7 @@
 ﻿import { describe, expect, it } from "bun:test";
 import { DEEPSEEK_ROW, OPENCODE_GO_LISTING } from "../__tests__/opencode-go-fixtures";
 import type { LLMBackend, ModelDescriptor, StreamChunk } from "../types";
-import { OpenCodeGoDriver, deriveOpenCodeGoBaseUrl } from "./opencode-go";
+import { deriveOpenCodeGoBaseUrl, OpenCodeGoDriver } from "./opencode-go";
 import { stripOpenCodeGoModelPrefix } from "./opencode-go-catalog";
 
 /**
@@ -47,7 +47,7 @@ function responsesSse(modelId: string): Response {
 	const events = [
 		`event: response.created\ndata: ${JSON.stringify({
 			type: "response.created",
-			response: { id: "resp_1", model: modelId },
+			response: { id: "resp_1", created_at: 0, model: modelId },
 		})}`,
 		`event: response.completed\ndata: ${JSON.stringify({
 			type: "response.completed",

@@ -1,4 +1,4 @@
-import { type Locator, type Page, expect } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
 /** Pixel tolerance for subpixel rounding in every geometry check. */
 const TOL = 1;

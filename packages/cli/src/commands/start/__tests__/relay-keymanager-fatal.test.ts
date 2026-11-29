@@ -21,14 +21,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RelayProcessor, upsertWaiter } from "@bound/agent";
 import type { MCPClient } from "@bound/agent";
+import { RelayProcessor, upsertWaiter } from "@bound/agent";
 import { type AppContext, createAppContext, markResolved, raiseChallenge } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { ensureKeypair, exportPublicKey } from "@bound/sync";
 import { runInit } from "../../init.js";
-import { initRelay } from "../relay.js";
 import type { Keypair } from "../relay.js";
+import { initRelay } from "../relay.js";
 
 describe("initRelay — KeyManager fatal branch and fs/plaintext wiring", () => {
 	let tempDir: string;

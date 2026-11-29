@@ -8,7 +8,7 @@ import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import type { StreamChunk } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { Subject, lastValueFrom, tap } from "rxjs";
+import { lastValueFrom, Subject, tap } from "rxjs";
 import type { EligibleHost } from "../relay-router";
 import { createRelayStream$ } from "../relay-stream$";
 
