@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as agent from "@bound/agent";
-import { createAdvisory } from "@bound/agent";
-import { applySchema } from "@bound/core";
+import { createAdvisory, registerAdvisoryEventDelivery } from "@bound/agent";
+import { applySchema, insertRow } from "@bound/core";
+import { type EventMap, type Task, TypedEventEmitter } from "@bound/shared";
 import { createAdvisoriesRoutes } from "../advisories";
 
 // The advisories routes expose the operator approve/dismiss/defer/apply
@@ -45,7 +46,7 @@ describe("advisories routes", () => {
 		db = new Database(":memory:");
 		applySchema(db);
 		db.prepare("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", SITE);
-		app = createAdvisoriesRoutes(db, OPERATOR);
+		app = createAdvisoriesRoutes(db, new TypedEventEmitter(), OPERATOR);
 	});
 
 	afterEach(() => {
@@ -338,6 +339,77 @@ describe("advisories routes", () => {
 			} finally {
 				spy.mockRestore();
 			}
+		});
+	});
+
+	describe("transition events (#343)", () => {
+		it("approve via the route wakes an advisory:approved:<id> task exactly once with the note", async () => {
+			const bus = new TypedEventEmitter();
+			registerAdvisoryEventDelivery(bus, db, SITE);
+			const wakeups: EventMap["connector:event"][] = [];
+			bus.on("connector:event", (e) => wakeups.push(e));
+			const eventApp = createAdvisoriesRoutes(db, bus, OPERATOR);
+
+			const id = seed(db);
+			const now = new Date().toISOString();
+			const taskId = "task-gate";
+			insertRow(
+				db,
+				"tasks",
+				{
+					id: taskId,
+					type: "event",
+					status: "pending",
+					trigger_spec: `advisory:approved:${id}`,
+					payload: null,
+					thread_id: "thread-gate",
+					origin_thread_id: null,
+					claimed_by: null,
+					claimed_at: null,
+					lease_id: null,
+					next_run_at: null,
+					last_run_at: null,
+					run_count: 0,
+					max_runs: null,
+					requires: null,
+					model_hint: null,
+					no_history: 0,
+					inject_mode: "results",
+					depends_on: null,
+					require_success: 0,
+					alert_threshold: 3,
+					consecutive_failures: 0,
+					event_depth: 0,
+					no_quiescence: 0,
+					system_prompt_addition: null,
+					heartbeat_at: null,
+					result: null,
+					error: null,
+					created_at: now,
+					created_by: SITE,
+					modified_at: now,
+					deleted: 0,
+				} as Task,
+				SITE,
+			);
+
+			expect((await post(eventApp, `/${id}/approve`, "ship it")).status).toBe(200);
+			// A repeat approve is rejected by the status guard and wakes nothing.
+			expect((await post(eventApp, `/${id}/approve`, "again")).status).toBe(400);
+
+			expect(wakeups).toEqual([
+				{ trigger_key: `advisory:approved:${id}`, task_id: taskId, handle_id: "", batch_size: 1 },
+			]);
+			const rows = db
+				.query("SELECT ref_id, payload FROM durable_work WHERE kind = 'advisory_event'")
+				.all() as Array<{ ref_id: string; payload: string }>;
+			expect(rows).toHaveLength(1);
+			expect(rows[0].ref_id).toBe("thread-gate");
+			expect(JSON.parse(rows[0].payload)).toMatchObject({
+				status: "approved",
+				resolved_by: OPERATOR,
+				resolution_note: "ship it",
+			});
 		});
 	});
 });

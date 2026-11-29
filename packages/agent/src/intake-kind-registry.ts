@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
+	findActiveAdvisoryEventTaskByThreadId,
 	findActiveConnectorHandleByThreadId,
 	findActiveRssFeedByThreadId,
 	findActiveWebhookByThreadId,
@@ -58,5 +59,17 @@ export const PASSIVE_INTAKE_REGISTRY: readonly PassiveIntakeRegistration[] = [
 		findBinding: findActiveRssFeedByThreadId,
 		triggerKey: (binding) => `rss:${binding.name}`,
 		titleFor: (threadId) => `RSS intake not draining: handler thread ${threadId} is dark`,
+	},
+	{
+		kind: "advisory_event",
+		ttlMs: PASSIVE_INTAKE_TTL_MS,
+		orphanPolicy: "dead-letter",
+		noun: "advisory event",
+		// The binding is the waiting `advisory:*` event task itself; its stored
+		// trigger spec is the wakeup key.
+		findBinding: findActiveAdvisoryEventTaskByThreadId,
+		triggerKey: (binding) => binding.name,
+		titleFor: (threadId) =>
+			`Advisory event intake not draining: handler thread ${threadId} is dark`,
 	},
 ] as const;

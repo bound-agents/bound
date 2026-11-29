@@ -8,9 +8,14 @@ import {
 	listActiveAdvisories,
 	listAdvisoriesByStatus,
 } from "@bound/core";
+import type { TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
 
-export function createAdvisoriesRoutes(db: Database, operatorUserId: string) {
+export function createAdvisoriesRoutes(
+	db: Database,
+	eventBus: TypedEventEmitter,
+	operatorUserId: string,
+) {
 	function getSiteId(): string {
 		return getHostMetaSiteId(db);
 	}
@@ -85,7 +90,7 @@ export function createAdvisoriesRoutes(db: Database, operatorUserId: string) {
 					return c.json({ error: "A 'note' is required to approve an advisory" }, 400);
 				}
 
-				const result = approveAdvisory(db, id, { note, by: operatorUserId }, getSiteId());
+				const result = approveAdvisory(db, id, { note, by: operatorUserId }, getSiteId(), eventBus);
 
 				if (!result.ok) {
 					return c.json(
@@ -134,7 +139,7 @@ export function createAdvisoriesRoutes(db: Database, operatorUserId: string) {
 					return c.json({ error: "A 'note' is required to dismiss an advisory" }, 400);
 				}
 
-				const result = dismissAdvisory(db, id, { note, by: operatorUserId }, getSiteId());
+				const result = dismissAdvisory(db, id, { note, by: operatorUserId }, getSiteId(), eventBus);
 
 				if (!result.ok) {
 					return c.json(
@@ -185,7 +190,14 @@ export function createAdvisoriesRoutes(db: Database, operatorUserId: string) {
 
 				// Default defer by 24 hours
 				const deferUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-				const result = deferAdvisory(db, id, deferUntil, { note, by: operatorUserId }, getSiteId());
+				const result = deferAdvisory(
+					db,
+					id,
+					deferUntil,
+					{ note, by: operatorUserId },
+					getSiteId(),
+					eventBus,
+				);
 
 				if (!result.ok) {
 					return c.json(
@@ -234,7 +246,7 @@ export function createAdvisoriesRoutes(db: Database, operatorUserId: string) {
 					return c.json({ error: "A 'note' is required to apply an advisory" }, 400);
 				}
 
-				const result = applyAdvisory(db, id, { note, by: operatorUserId }, getSiteId());
+				const result = applyAdvisory(db, id, { note, by: operatorUserId }, getSiteId(), eventBus);
 
 				if (!result.ok) {
 					return c.json(

@@ -1,3 +1,4 @@
+import type { AdvisoryChangedEvent } from "./advisory-events.js";
 import type { WsStreamChunk } from "./relay-schemas.js";
 import type {
 	ContextDebugInfo,
@@ -102,6 +103,12 @@ export interface EventMap {
 		batch_size: number;
 	};
 	"connector:handle_synced": { handle_id: string; server_name: string };
+	/**
+	 * An advisory was created, changed status, or was soft-deleted (#343).
+	 * Emitted after commit by the local advisory helpers and by the sync
+	 * transport when it applies a synced advisory row.
+	 */
+	"advisory:changed": AdvisoryChangedEvent;
 	/**
 	 * Number of background (deferred, #76) tool calls currently in flight on a
 	 * thread. Recomputed from `messages` on every change rather than incremented,

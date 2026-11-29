@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { insertRow, softDelete, updateRow } from "@bound/core";
-import type { Advisory, Result } from "@bound/shared";
+import { findAdvisoryById, insertRow, softDelete, updateRow } from "@bound/core";
+import {
+	type Advisory,
+	type Result,
+	type TypedEventEmitter,
+	advisoryDeleteEmits,
+} from "@bound/shared";
+import { emitAdvisoryChanged } from "./advisory-events";
 
 /**
  * Provenance recorded on every advisory state transition (#192). `by` is the
@@ -32,6 +38,7 @@ export function createAdvisory(
 	>,
 	siteId: string,
 	threadId?: string | null,
+	eventBus?: TypedEventEmitter,
 ): string {
 	const id = randomUUID();
 	const now = new Date().toISOString();
@@ -61,6 +68,7 @@ export function createAdvisory(
 		siteId,
 	);
 
+	emitAdvisoryChanged(db, eventBus, id, "created");
 	return id;
 }
 
@@ -69,6 +77,7 @@ export function approveAdvisory(
 	advisoryId: string,
 	resolution: AdvisoryResolution,
 	siteId: string,
+	eventBus?: TypedEventEmitter,
 ): Result<void, Error> {
 	try {
 		const now = new Date().toISOString();
@@ -84,6 +93,7 @@ export function approveAdvisory(
 			},
 			siteId,
 		);
+		emitAdvisoryChanged(db, eventBus, advisoryId, "status");
 		return { ok: true, value: undefined };
 	} catch (error) {
 		return {
@@ -98,6 +108,7 @@ export function dismissAdvisory(
 	advisoryId: string,
 	resolution: AdvisoryResolution,
 	siteId: string,
+	eventBus?: TypedEventEmitter,
 ): Result<void, Error> {
 	try {
 		const now = new Date().toISOString();
@@ -113,6 +124,7 @@ export function dismissAdvisory(
 			},
 			siteId,
 		);
+		emitAdvisoryChanged(db, eventBus, advisoryId, "status");
 		return { ok: true, value: undefined };
 	} catch (error) {
 		return {
@@ -128,6 +140,7 @@ export function deferAdvisory(
 	deferUntil: string,
 	resolution: AdvisoryResolution,
 	siteId: string,
+	eventBus?: TypedEventEmitter,
 ): Result<void, Error> {
 	try {
 		updateRow(
@@ -142,6 +155,7 @@ export function deferAdvisory(
 			},
 			siteId,
 		);
+		emitAdvisoryChanged(db, eventBus, advisoryId, "status");
 		return { ok: true, value: undefined };
 	} catch (error) {
 		return {
@@ -156,6 +170,7 @@ export function applyAdvisory(
 	advisoryId: string,
 	resolution: AdvisoryResolution,
 	siteId: string,
+	eventBus?: TypedEventEmitter,
 ): Result<void, Error> {
 	try {
 		const now = new Date().toISOString();
@@ -171,6 +186,7 @@ export function applyAdvisory(
 			},
 			siteId,
 		);
+		emitAdvisoryChanged(db, eventBus, advisoryId, "status");
 		return { ok: true, value: undefined };
 	} catch (error) {
 		return {
@@ -180,6 +196,32 @@ export function applyAdvisory(
 	}
 }
 
+/**
+ * Soft-delete an advisory and, when it was not already terminal
+ * (`applied`/`dismissed`), emit the terminal `deleted` event so a task waiting
+ * on `advisory:resolved:<id>` wakes instead of hanging (#343). Returns false
+ * when the row does not exist or is already deleted.
+ */
+export function softDeleteAdvisory(
+	db: Database,
+	advisoryId: string,
+	siteId: string,
+	eventBus?: TypedEventEmitter,
+): boolean {
+	const prior = findAdvisoryById(db, advisoryId);
+	if (!prior || prior.deleted === 1) return false;
+	softDelete(db, "advisories", advisoryId, siteId);
+	if (advisoryDeleteEmits(prior.status)) {
+		emitAdvisoryChanged(db, eventBus, advisoryId, "deleted");
+	}
+	return true;
+}
+
+/**
+ * Soft-delete applied (7-day) and dismissed (1-day) advisories. Both statuses
+ * are terminal, so the deletes emit no `advisory:changed` event: their
+ * `resolved` waiters already woke at the transition.
+ */
 export function pruneResolvedAdvisories(db: Database, siteId: string): { pruned: number } {
 	const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
 	const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();

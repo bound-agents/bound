@@ -49,8 +49,19 @@ request, and the caller manages conversation state and retries.
 | Webhook | Yes; a valid HTTP event wakes linked work. | Selected host is the loop host. | Delivery ID headers when present. | Delivery retries depend on the sending service. See [Webhooks](/bound/guides/webhooks/). |
 | RSS feed | Yes; polling discovers an item and wakes work. | Selected host is the loop host. | Bounded recent-ID cursor (first poll seeds). | Delivery depends on polling. See [RSS feeds](/bound/guides/rss-feeds/). |
 | Connector event | Yes; an external event wakes work. | Selected host is the loop host. | Platform-dependent. | Local durable intake with 15-minute reconciliation. |
+| Advisory change | Yes; a create, status change, or removal wakes tasks waiting on `advisory:*` keys. | The waiting task's home host is the loop host. | Per task, key, transition, and status timestamp; a replayed change wakes nothing. | Local durable intake with 15-minute reconciliation. See [Advisories](/bound/concepts/web-ui/#advisories). |
 | Auxiliary invocation | Yes; the main agent starts foreground or background work. | Selected host is the loop host. | None. | Work may restart from its initial input after interruption. See [Auxiliary agents](/bound/concepts/auxiliary-agents/). |
 | Responses API | No. | Caller owns conversation state; there is no durable loop host. | Caller-managed. | Caller-managed. |
+
+### Operator gates
+
+An advisory can hold work until an operator decides. The agent stages the change, files an
+advisory describing it, and schedules a continuation with `on_event:
+advisory:approved:<id>` (or `advisory:resolved:<id>` to wake on any outcome). The thread goes
+idle. When the operator approves, dismisses, defers, or applies the advisory, the
+continuation wakes with the advisory title, new status, and resolution note. If the advisory
+is removed before it reaches `applied` or `dismissed`, `advisory:resolved:<id>` waiters wake
+with status `deleted`.
 
 ## Reliability boundaries
 

@@ -175,4 +175,19 @@ describe("Scheduler.onEvent event-task claim", () => {
 		expect(row?.status).toBe("claimed");
 		expect(row?.claimed_by).toBe("other-host");
 	});
+
+	it("claims a legacy JSON-shaped trigger spec stored by the task tool before #343", () => {
+		const key = "advisory:approved:legacy";
+		const legacy = insertPendingEventTask(JSON.stringify({ type: "event", event: key }), "");
+		const raw = insertPendingEventTask(key, "");
+
+		const scheduler = new Scheduler(makeCtx(), makeAgentLoopFactory(), {
+			modelValidator: () => ({ ok: true as const }),
+		});
+
+		scheduler.onEvent(key, null);
+
+		expect(statusOf(legacy)).toBe("claimed");
+		expect(statusOf(raw)).toBe("claimed");
+	});
 });

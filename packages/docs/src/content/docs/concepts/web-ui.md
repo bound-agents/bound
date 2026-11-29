@@ -98,6 +98,23 @@ boundaries](/bound/concepts/security-boundaries/) explains the cluster trust bou
 **Contains:** Advisories in `proposed`, `approved`, `applied`, `dismissed`, or `deferred`
 state. State changes require a note.
 
+Each state change wakes scheduled work waiting on it, so an advisory can serve as an operator
+gate. A workflow that needs sign-off files an advisory with the plan in its detail and action,
+schedules its continuation with `task` and `on_event: advisory:approved:<id>`, and goes idle.
+Approving the advisory here runs the continuation. The woken task's wakeup carries the
+advisory title, the new status, who changed it, and the note.
+
+| Event key | Fires when |
+| --- | --- |
+| `advisory:created:<type>` | An advisory of that type is created. |
+| `advisory:<status>:<id>` | The advisory moves to `approved`, `dismissed`, `deferred`, or `applied`. |
+| `advisory:resolved:<id>` | Any of those four transitions, or a soft-delete of an advisory that was not already `applied` or `dismissed` (status `deleted`). |
+
+The wakeup fires on the host where the waiting task lives, including when the change was made
+on another host. A task scheduled after the change does not wake for it. Removing an
+`applied` or `dismissed` advisory, such as the automatic cleanup of resolved entries, wakes
+nothing.
+
 **Related documentation:** [Work lifecycle](/bound/concepts/work-lifecycle/) explains how
 operational state relates to ongoing work. [Agent tools](/bound/reference/agent-tools/)
 documents advisory actions available to the agent.

@@ -165,7 +165,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			requestConsistency,
 		),
 		tasks: createTasksRoutes(db),
-		advisories: createAdvisoriesRoutes(db, operatorUserId),
+		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),
 		mcp: createMcpRoutes(db),
 		mcpApps: createMcpAppsRoutes(
 			db,

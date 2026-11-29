@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./result.js";
 export * from "./events.js";
+export * from "./advisory-events.js";
 export * from "./uuid.js";
 export * from "./event-emitter.js";
 export * from "./logger.js";

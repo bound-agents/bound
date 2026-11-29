@@ -79,8 +79,16 @@ identity, invocation, memory, and capability boundaries.
 ## Scheduled work
 
 Use `task` for one-time deferred work, recurring cron work, and work woken by connector,
-webhook, or RSS events. Tasks can depend on earlier tasks and use their results as input. See
-[Agent system](/bound/concepts/agent-system/) for scheduler behavior.
+webhook, RSS, or advisory events. Tasks can depend on earlier tasks and use their results as
+input. See [Agent system](/bound/concepts/agent-system/) for scheduler behavior.
+
+`on_event` stores the event key as given. An advisory key such as `advisory:approved:<id>` or
+`advisory:resolved:<id>` parks the task behind an operator decision; see
+[Advisories](/bound/concepts/web-ui/#advisories) for the key list.
+
+`advisory` state changes follow the same rules as the web UI: `approve` and `dismiss` accept a
+`proposed` or `deferred` advisory, `defer` accepts a `proposed` one, and `apply` accepts an
+`approved` one. Each change requires a note and wakes tasks waiting on that advisory.
 
 ## Cross-thread delivery
 

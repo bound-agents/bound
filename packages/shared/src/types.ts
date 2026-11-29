@@ -805,6 +805,13 @@ export const RELAY_KIND_REGISTRY = {
 	// both the webhook HTTP envelope and the platform-MCP `intake` schema.
 	rss_intake: { dispatch: "passive" },
 
+	// `advisory_event` carries one advisory transition (#343) delivered to a
+	// waiting `advisory:*` event task on its home host. Same passive ownership
+	// contract as the other intake kinds: the scheduler's event-task wakeup
+	// path folds + drains it. Payload is {id, type, title, status, transition,
+	// resolved_by, resolution_note, trigger_key}.
+	advisory_event: { dispatch: "passive" },
+
 	// Response kinds — stored in relay_inbox for polling loops
 	result: { dispatch: "response" },
 	error: { dispatch: "response" },
@@ -868,6 +875,7 @@ export const PASSIVE_INTAKE_KINDS = [
 	"webhook_intake",
 	"connector_intake",
 	"rss_intake",
+	"advisory_event",
 ] as const satisfies readonly RelayPassiveKind[];
 
 /** Retention assigned by every passive-intake producer. */

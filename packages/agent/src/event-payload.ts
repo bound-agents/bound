@@ -91,6 +91,35 @@ function inlineWebhookEnvelopeBody(rawPayload: string): string {
 }
 
 /**
+ * #343: render an `advisory_event` intake payload as a readable advisory node:
+ * id/type/status/transition/resolved-by as escaped attributes, the title and the
+ * operator's resolution note as body lines. A payload that is not the expected
+ * JSON object is returned verbatim.
+ */
+function renderAdvisoryEventBody(rawPayload: string): string {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawPayload);
+	} catch {
+		return rawPayload;
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return rawPayload;
+	const ev = parsed as Record<string, unknown>;
+	const str = (value: unknown): string => (typeof value === "string" ? value : "");
+	const attrs = [
+		`id="${escapeXmlAttr(str(ev.id))}"`,
+		`type="${escapeXmlAttr(str(ev.type))}"`,
+		`status="${escapeXmlAttr(str(ev.status))}"`,
+		`transition="${escapeXmlAttr(str(ev.transition))}"`,
+		`resolved-by="${escapeXmlAttr(str(ev.resolved_by))}"`,
+	].join(" ");
+	const lines = [`Title: ${str(ev.title)}`];
+	const note = str(ev.resolution_note);
+	if (note) lines.push(`Note: ${note}`);
+	return `<advisory ${attrs}>\n${lines.join("\n")}\n</advisory>`;
+}
+
+/**
  * Builds wakeup content for an event task, folding in the pending passive-intake
  * durable_work rows for the task's thread. Producers (the webhook handler and
  * the connector/RSS pollers) write intake rows keyed by `ref_id = thread_id`
@@ -101,7 +130,7 @@ function inlineWebhookEnvelopeBody(rawPayload: string): string {
  * happen to share a thread_id.
  *
  * The read is scoped to the passive intake kinds (webhook_intake,
- * connector_intake, rss_intake) owned by this consumer. Rows of other
+ * connector_intake, rss_intake, advisory_event) owned by this consumer. Rows of other
  * intake-shaped kinds sharing a `ref_id` have non-interchangeable payload
  * schemas and must not be folded in as event envelopes.
  *
@@ -187,7 +216,11 @@ export function buildEventWakeupContent(
 				`kind="${escapeXmlAttr(entry.kind)}"`,
 				`source-site="${escapeXmlAttr(entry.source_site_id)}"`,
 			].join(" ");
-			return `<event ${attrs}>\n${inlineWebhookEnvelopeBody(entry.payload)}\n</event>`;
+			const body =
+				entry.kind === "advisory_event"
+					? renderAdvisoryEventBody(entry.payload)
+					: inlineWebhookEnvelopeBody(entry.payload);
+			return `<event ${attrs}>\n${body}\n</event>`;
 		})
 		.join("\n");
 

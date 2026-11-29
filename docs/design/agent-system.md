@@ -963,6 +963,14 @@ const MAX_EVENT_DEPTH = 5;
 
 `onUserInteraction()` (wired to `message:created`) resets `eventDepth` to 0 on every user turn, ensuring the guard does not permanently block event processing after a burst.
 
+`trigger_spec` holds the raw event key. `listEventTasksByTrigger` also matches the legacy `{"type":"event","event":<key>}` shape the `task` tool stored before #343, so those rows still fire.
+
+#### Advisory transition events
+
+The advisory helpers in `packages/agent/src/advisories.ts` (`createAdvisory`, `approve/dismiss/defer/applyAdvisory`, `softDeleteAdvisory`) take an optional `eventBus`. After the write commits they re-read the row and emit `advisory:changed` (`{ id, type, title, status, transition, resolved_by, resolution_note, stamp }`). On a remote host, `WsTransport`'s `onApplied` branch for `advisories` classifies the committed row with `classifyAppliedAdvisory` and emits the same event, deduplicated by a bounded `<id>:<transition>:<status>:<stamp>` set. `stamp` is `resolved_at ?? defer_until ?? proposed_at`. A soft-delete of an `applied` or `dismissed` row emits nothing (`pruneResolvedAdvisories` included); any other soft-delete emits `transition: "deleted"`.
+
+`registerAdvisoryEventDelivery` (wired in `cli/src/commands/start/scheduler.ts`) maps each event to trigger keys with `deriveAdvisoryEventKeys`: `advisory:created:<type>`; `advisory:<status>:<id>` plus `advisory:resolved:<id>` for approved, dismissed, applied, and deferred; `advisory:resolved:<id>` for deletes. For each `pending`, `claimed`, or `running` event task on that key whose home host is this host (`created_by` equals the site id, or is not a cluster host), `deliverAdvisoryEvent` assigns a thread id when the task has none, writes a passive `advisory_event` intake row (`target_site_id` = this site, `ref_id` = thread id, idempotency key `advisory_event:<taskId>:<key>:<transition>:<status>:<stamp>`), and emits `connector:event` only when the row is new. `buildEventWakeupContent` renders the row as an `<advisory>` node with the title and note; `resetEventTask` re-arms a task whose row arrived mid-run.
+
 ### Seeding Cron Tasks
 
 `seedCronTasks(db, cronConfigs, siteId)` inserts cron task rows on startup using deterministic UUIDs (`INSERT OR IGNORE`), so repeated calls are idempotent:
