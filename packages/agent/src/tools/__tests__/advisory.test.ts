@@ -1,6 +1,7 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
+import { type EventMap, TypedEventEmitter } from "@bound/shared";
 import type { ToolContext } from "../../types";
 import { createAdvisoryTool } from "../advisory";
 
@@ -423,5 +424,52 @@ describe("advisory tool", () => {
 			thread_id: string | null;
 		};
 		expect(row.thread_id).toBeNull();
+	});
+
+	describe("transition status guards and events (#343)", () => {
+		async function create(): Promise<string> {
+			const result = await createAdvisoryTool(ctx).execute({
+				action: "create",
+				title: "gate",
+				detail: "needs sign-off",
+			});
+			return result.match(/Advisory created: ([a-f0-9-]+)/)?.[1] as string;
+		}
+
+		it("emits advisory:changed for create and each transition", async () => {
+			const bus = new TypedEventEmitter();
+			const seen: EventMap["advisory:changed"][] = [];
+			bus.on("advisory:changed", (e) => seen.push(e));
+			ctx = { ...ctx, eventBus: bus };
+			const id = await create();
+			const tool = createAdvisoryTool(ctx);
+			expect(await tool.execute({ action: "approve", id, note: "ok" })).toContain("approved");
+			expect(await tool.execute({ action: "apply", id, note: "done" })).toContain("applied");
+			expect(seen.map((e) => [e.transition, e.status])).toEqual([
+				["created", "proposed"],
+				["status", "approved"],
+				["status", "applied"],
+			]);
+			expect(seen[1]?.resolution_note).toBe("ok");
+		});
+
+		it("rejects transitions the web routes reject", async () => {
+			const id = await create();
+			const tool = createAdvisoryTool(ctx);
+			expect(await tool.execute({ action: "apply", id, note: "x" })).toContain(
+				"Cannot apply advisory in 'proposed' status",
+			);
+			await tool.execute({ action: "approve", id, note: "ok" });
+			expect(await tool.execute({ action: "approve", id, note: "again" })).toContain(
+				"Cannot approve advisory in 'approved' status",
+			);
+			expect(await tool.execute({ action: "defer", id, note: "later" })).toContain(
+				"Cannot defer advisory in 'approved' status",
+			);
+			await tool.execute({ action: "apply", id, note: "done" });
+			expect(await tool.execute({ action: "dismiss", id, note: "no" })).toContain(
+				"Cannot dismiss advisory in 'applied' status",
+			);
+		});
 	});
 });

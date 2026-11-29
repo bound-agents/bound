@@ -428,7 +428,11 @@ export class RelayProcessor {
 				// model as dangling before every host has published its `hosts.models`.
 				if (this.now() >= this.intakeReconciliationNotBeforeMs) {
 					try {
-						const { raised, resolved } = reconcileModelReferenceAdvisories(this.db, this.siteId);
+						const { raised, resolved } = reconcileModelReferenceAdvisories(
+							this.db,
+							this.siteId,
+							this.eventBus,
+						);
 						if (raised > 0 || resolved > 0) {
 							this.logger.warn("[relay] Model reference reconcile acted", {
 								raised,

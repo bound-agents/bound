@@ -143,7 +143,9 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 		nextRunAt = now;
 	} else if (input.on_event) {
 		type = "event";
-		triggerSpec = JSON.stringify({ type: "event", event: input.on_event });
+		// Store the raw key: Scheduler.onEvent and every producer match
+		// `trigger_spec` against the bare event key (#343).
+		triggerSpec = input.on_event;
 	} else {
 		return "Error: must specify one of cron, delay, or on_event";
 	}

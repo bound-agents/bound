@@ -161,3 +161,58 @@ export function listActiveTasksWithPayload(
 			.$narrowType<{ payload: NotNull }>(),
 	);
 }
+
+/** Legacy tool-scheduled event trigger shape (`{"type":"event","event":<key>}`), stored before #343. */
+function legacyEventTriggerSpec(key: string): string {
+	return JSON.stringify({ type: "event", event: key });
+}
+
+/**
+ * Live event tasks whose trigger matches `key` in either stored form: the raw
+ * key every producer writes, or the legacy JSON shape the `task` tool wrote
+ * before #343, so pre-existing rows still fire. Restricted to `statuses`.
+ */
+export function listEventTasksByTrigger(
+	db: Database,
+	key: string,
+	statuses: readonly string[],
+): Task[] {
+	if (statuses.length === 0) return [];
+	return getAll(
+		db,
+		selectTaskRows()
+			.where("type", "=", "event")
+			.where("deleted", "=", 0)
+			.where("status", "in", [...statuses])
+			.where("trigger_spec", "in", [key, legacyEventTriggerSpec(key)]),
+	);
+}
+
+/**
+ * The live `advisory:*` event task bound to `threadId`, shaped as a passive
+ * intake binding: `name` is the stored trigger spec so the stale-intake sweep
+ * can re-emit it as the wakeup key.
+ */
+export function findActiveAdvisoryEventTaskByThreadId(
+	db: Database,
+	threadId: string,
+): { id: string; name: string; task_id: string } | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("tasks")
+			.select(["id", "trigger_spec"])
+			.where("thread_id", "=", threadId)
+			.where("type", "=", "event")
+			.where("deleted", "=", 0)
+			.where("status", "!=", "cancelled")
+			.where((eb) =>
+				eb.or([
+					eb("trigger_spec", "like", "advisory:%"),
+					eb("trigger_spec", "like", '{"type":"event","event":"advisory:%'),
+				]),
+			)
+			.limit(1),
+	);
+	return row ? { id: row.id, name: row.trigger_spec, task_id: row.id } : null;
+}

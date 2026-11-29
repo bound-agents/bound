@@ -3,6 +3,7 @@
 import {
 	Scheduler,
 	generateThreadTitle,
+	registerAdvisoryEventDelivery,
 	resolveModel,
 	seedConsolidation,
 	seedHeartbeat,
@@ -147,6 +148,14 @@ export function initScheduler(
 
 		// Wire connector event listeners to scheduler for task wakeups (AC7.1)
 		registerConnectorEventDelivery(appContext.eventBus, scheduler);
+		// Advisory transitions (local or synced in) become advisory_event intake
+		// rows plus connector:event wakeups for waiting advisory:* tasks (#343).
+		registerAdvisoryEventDelivery(
+			appContext.eventBus,
+			appContext.db,
+			appContext.siteId,
+			appContext.logger,
+		);
 		appContext.logger.info("[scheduler] Connector event listeners registered");
 	} catch (error) {
 		appContext.logger.warn("[scheduler] Failed to start scheduler", {

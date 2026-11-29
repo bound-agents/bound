@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { analyzeModelReferences, listAdvisoriesByType, softDelete } from "@bound/core";
+import { analyzeModelReferences, listAdvisoriesByType } from "@bound/core";
 import { normalizeModelKey } from "@bound/llm";
-import { createAdvisory } from "./advisories";
+import type { TypedEventEmitter } from "@bound/shared";
+import { createAdvisory, softDeleteAdvisory } from "./advisories";
 
 /**
  * Advisory lifecycle for the route/model removal and re-introduction lifecycle
@@ -59,7 +60,11 @@ export interface ReconcileResult {
  * references, and auto-resolve open dangling advisories whose referenced model
  * has returned. Idempotent and safe to call repeatedly. Returns the counts.
  */
-export function reconcileModelReferenceAdvisories(db: Database, siteId: string): ReconcileResult {
+export function reconcileModelReferenceAdvisories(
+	db: Database,
+	siteId: string,
+	eventBus?: TypedEventEmitter,
+): ReconcileResult {
 	const report = analyzeModelReferences(db, normalizeModelKey);
 
 	// The exact set of dangling-reference titles we SHOULD have open right now.
@@ -100,7 +105,8 @@ export function reconcileModelReferenceAdvisories(db: Database, siteId: string):
 	// returns. Another site's rows are left untouched (defect B).
 	for (const [title, id] of ownByTitle) {
 		if (!expectedTitles.has(title)) {
-			softDelete(db, "advisories", id, siteId);
+			// A non-terminal delete emits the terminal `deleted` event (#343).
+			softDeleteAdvisory(db, id, siteId, eventBus);
 			resolved++;
 		}
 	}
@@ -121,6 +127,8 @@ export function reconcileModelReferenceAdvisories(db: Database, siteId: string):
 				evidence: `routing.model_roles.${role} = "${logicalModel}"`,
 			},
 			siteId,
+			null,
+			eventBus,
 		);
 		raised++;
 	}
@@ -139,6 +147,8 @@ export function reconcileModelReferenceAdvisories(db: Database, siteId: string):
 				evidence: `agents."${agentName}".model_hint -> "${logicalModel}"`,
 			},
 			siteId,
+			null,
+			eventBus,
 		);
 		raised++;
 	}
@@ -157,6 +167,8 @@ export function reconcileModelReferenceAdvisories(db: Database, siteId: string):
 				evidence: `tasks."${taskId}".model_hint -> "${logicalModel}"`,
 			},
 			siteId,
+			null,
+			eventBus,
 		);
 		raised++;
 	}

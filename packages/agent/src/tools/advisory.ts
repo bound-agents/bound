@@ -1,4 +1,5 @@
 import {
+	findActiveAdvisoryById,
 	findAdvisoryIdsByPrefix,
 	listActiveAdvisorySummaries,
 	listAdvisorySummariesByStatus,
@@ -34,6 +35,14 @@ function resolveAdvisoryId(
 	}
 	return { ok: true, id: rows[0].id };
 }
+
+/** Source statuses each transition accepts, matching the web advisories routes. */
+const ALLOWED_FROM: Record<"approve" | "apply" | "dismiss" | "defer", readonly string[]> = {
+	approve: ["proposed", "deferred"],
+	dismiss: ["proposed", "deferred"],
+	defer: ["proposed"],
+	apply: ["approved"],
+};
 
 // Action-enum dispatch: a call carrying create-shaped params alongside a
 // dismiss/list request must not mint an advisory, so the operation is always
@@ -117,6 +126,7 @@ export function createAdvisoryTool(ctx: ToolContext): RegisteredTool {
 							},
 							ctx.siteId,
 							ctx.threadId ?? null,
+							ctx.eventBus,
 						);
 						return `Advisory created: ${id}`;
 					}
@@ -156,23 +166,52 @@ export function createAdvisoryTool(ctx: ToolContext): RegisteredTool {
 						}
 						const resolution = { note, by: "agent" };
 
+						// Mirror the web routes' status guards so a repeat transition
+						// does not re-stamp the row and re-fire its events (#343).
+						const current = findActiveAdvisoryById(ctx.db, resolved.id);
+						if (!current) {
+							return `Error: No advisory found matching "${input.id.trim()}"`;
+						}
+						const allowed = ALLOWED_FROM[input.action];
+						if (!allowed.includes(current.status)) {
+							return `Error: Cannot ${input.action} advisory in '${current.status}' status.`;
+						}
+
 						switch (input.action) {
 							case "approve": {
-								const result = approveAdvisory(ctx.db, resolved.id, resolution, ctx.siteId);
+								const result = approveAdvisory(
+									ctx.db,
+									resolved.id,
+									resolution,
+									ctx.siteId,
+									ctx.eventBus,
+								);
 								if (!result.ok) {
 									return `Error: Failed to approve advisory: ${result.error.message}`;
 								}
 								return `Advisory ${resolved.id} approved.`;
 							}
 							case "apply": {
-								const result = applyAdvisory(ctx.db, resolved.id, resolution, ctx.siteId);
+								const result = applyAdvisory(
+									ctx.db,
+									resolved.id,
+									resolution,
+									ctx.siteId,
+									ctx.eventBus,
+								);
 								if (!result.ok) {
 									return `Error: Failed to apply advisory: ${result.error.message}`;
 								}
 								return `Advisory ${resolved.id} applied.`;
 							}
 							case "dismiss": {
-								const result = dismissAdvisory(ctx.db, resolved.id, resolution, ctx.siteId);
+								const result = dismissAdvisory(
+									ctx.db,
+									resolved.id,
+									resolution,
+									ctx.siteId,
+									ctx.eventBus,
+								);
 								if (!result.ok) {
 									return `Error: Failed to dismiss advisory: ${result.error.message}`;
 								}
@@ -187,6 +226,7 @@ export function createAdvisoryTool(ctx: ToolContext): RegisteredTool {
 									deferDate,
 									resolution,
 									ctx.siteId,
+									ctx.eventBus,
 								);
 								if (!result.ok) {
 									return `Error: Failed to defer advisory: ${result.error.message}`;

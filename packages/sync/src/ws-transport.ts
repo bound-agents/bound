@@ -7,6 +7,7 @@ import {
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
 	deadLetterExpiredDurableWork,
+	findAdvisoryById,
 	findChangeLogEntryByHlc,
 	findConnectorHandleForSyncNotification,
 	findHostWorkSpoolCapabilityById,
@@ -43,6 +44,8 @@ import type {
 } from "@bound/shared";
 import {
 	HLC_ZERO,
+	buildAdvisoryChangedEvent,
+	classifyAppliedAdvisory,
 	createScopedTraceCollector,
 	generateHlc,
 	getTraceExporter,
@@ -341,6 +344,13 @@ export class WsTransport {
 	 * the whole range in HLC order once the socket accepts writes again.
 	 */
 	private changelogResendNeeded = new Set<string>();
+	/**
+	 * Recently emitted synced advisory changes, keyed `<id>:<transition>:<status>:<stamp>`
+	 * (#343). A hub re-forward or a repeated non-status edit of the same row maps
+	 * to the same key and does not re-emit `advisory:changed`. Bounded FIFO; the
+	 * delivery path's idempotency key is the durable backstop.
+	 */
+	private emittedAdvisoryChanges = new Set<string>();
 
 	constructor(private config: WsTransportConfig) {
 		this.changelogCoalescer = new MicrotaskCoalescer((entries) => {
@@ -619,6 +629,15 @@ export class WsTransport {
 							err: err instanceof Error ? err.message : String(err),
 						});
 					}
+				} else if (info.table_name === "advisories") {
+					try {
+						this.emitSyncedAdvisoryChange(info.row_id);
+					} catch (err) {
+						this.config.logger?.warn("WsTransport onApplied advisories failed", {
+							row_id: info.row_id,
+							err: err instanceof Error ? err.message : String(err),
+						});
+					}
 				} else if (info.table_name === "connector_handles") {
 					// Notify the platform leader to activate newly synced handles
 					try {
@@ -652,6 +671,28 @@ export class WsTransport {
 
 		// Send changelog_ack back to peer
 		this.sendChangelogAck(peerSiteId, highestHlc);
+	}
+
+	/**
+	 * Emit `advisory:changed` for a synced advisory row after its replay commit
+	 * (#343), so a task waiting on this host wakes when the transition happened
+	 * on another host. Re-reads the committed row; a delete of an already
+	 * terminal row classifies to null and emits nothing.
+	 */
+	private emitSyncedAdvisoryChange(advisoryId: string): void {
+		const row = findAdvisoryById(this.config.db, advisoryId);
+		if (!row) return;
+		const transition = classifyAppliedAdvisory(row);
+		if (!transition) return;
+		const event = buildAdvisoryChangedEvent(row, transition);
+		const dedupKey = `${event.id}:${event.transition}:${event.status}:${event.stamp}`;
+		if (this.emittedAdvisoryChanges.has(dedupKey)) return;
+		this.emittedAdvisoryChanges.add(dedupKey);
+		if (this.emittedAdvisoryChanges.size > 1024) {
+			const oldest = this.emittedAdvisoryChanges.values().next().value;
+			if (oldest !== undefined) this.emittedAdvisoryChanges.delete(oldest);
+		}
+		this.config.eventBus.emit("advisory:changed", event);
 	}
 
 	/**

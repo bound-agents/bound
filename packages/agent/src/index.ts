@@ -53,7 +53,9 @@ export {
 	dismissAdvisory,
 	deferAdvisory,
 	applyAdvisory,
+	softDeleteAdvisory,
 } from "./advisories";
+export { registerAdvisoryEventDelivery } from "./advisory-events";
 export { redactMessage, redactThread } from "./redaction";
 export { generateThreadTitle } from "./title-generation";
 export { extractSummaryAndMemories } from "./summary-extraction";

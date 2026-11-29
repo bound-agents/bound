@@ -130,9 +130,8 @@ describe("Native Task Tool", () => {
 			const task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as any;
 			expect(task).not.toBeNull();
 
-			const triggerSpec = JSON.parse(task.trigger_spec);
-			expect(triggerSpec.type).toBe("event");
-			expect(triggerSpec.event).toBe("file:changed");
+			// #343: the raw key, which Scheduler.onEvent matches directly.
+			expect(task.trigger_spec).toBe("file:changed");
 		});
 
 		it("should use threadId from context when thread_id param not provided", async () => {

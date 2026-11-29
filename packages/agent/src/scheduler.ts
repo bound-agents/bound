@@ -12,6 +12,7 @@ import {
 	findThreadIdById,
 	insertDurableWork,
 	insertRow,
+	listEventTasksByTrigger,
 	releaseDurableWorkClaim,
 	resolveEffectiveModelHint,
 	updateRow,
@@ -2537,11 +2538,9 @@ export class Scheduler {
 		this.eventDepth++;
 
 		try {
-			const eventTasks = this.ctx.db
-				.query(
-					"SELECT * FROM tasks WHERE type = 'event' AND status = 'pending' AND deleted = 0 AND trigger_spec = ?",
-				)
-				.all(eventType) as Task[];
+			// Matches both the raw key and the legacy JSON trigger shape the
+			// `task` tool stored before #343, so pre-existing rows still fire.
+			const eventTasks = listEventTasksByTrigger(this.ctx.db, eventType, ["pending"]);
 
 			for (const task of eventTasks) {
 				if (!shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId)) {

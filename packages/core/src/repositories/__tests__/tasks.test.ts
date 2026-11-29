@@ -5,6 +5,7 @@ import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
 	countRunningTasks,
+	findActiveAdvisoryEventTaskByThreadId,
 	findActiveTaskById,
 	findActiveTaskPayloadById,
 	findLatestTaskSettingsForThread,
@@ -18,6 +19,7 @@ import {
 	findTaskRunTimestampsById,
 	listActiveTasks,
 	listActiveTasksWithPayload,
+	listEventTasksByTrigger,
 } from "../tasks";
 
 const SITE_ID = "site-test";
@@ -322,5 +324,71 @@ describe("repositories/tasks", () => {
 			seed(db, { id: "nopay", payload: null });
 			expect(listActiveTasksWithPayload(db)).toEqual([]);
 		});
+	});
+});
+
+describe("repositories/tasks event triggers (#343)", () => {
+	let db: Database;
+
+	beforeEach(() => {
+		db = createCoreTestDb({ metrics: true });
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	it("listEventTasksByTrigger matches the raw key and the legacy JSON shape", () => {
+		seed(db, { id: "raw", type: "event", trigger_spec: "advisory:approved:a1" });
+		seed(db, {
+			id: "legacy",
+			type: "event",
+			trigger_spec: JSON.stringify({ type: "event", event: "advisory:approved:a1" }),
+		});
+		seed(db, { id: "other", type: "event", trigger_spec: "advisory:approved:a2" });
+		seed(db, { id: "cron", type: "cron", trigger_spec: "advisory:approved:a1" });
+		seed(db, {
+			id: "running",
+			type: "event",
+			status: "running",
+			trigger_spec: "advisory:approved:a1",
+		});
+		seed(db, { id: "gone", type: "event", trigger_spec: "advisory:approved:a1" });
+		softDelete(db, "tasks", "gone", SITE_ID);
+
+		const pending = listEventTasksByTrigger(db, "advisory:approved:a1", ["pending"]);
+		expect(pending.map((t) => t.id).sort()).toEqual(["legacy", "raw"]);
+
+		const live = listEventTasksByTrigger(db, "advisory:approved:a1", ["pending", "running"]);
+		expect(live.map((t) => t.id).sort()).toEqual(["legacy", "raw", "running"]);
+
+		expect(listEventTasksByTrigger(db, "advisory:approved:a1", [])).toEqual([]);
+	});
+
+	it("findActiveAdvisoryEventTaskByThreadId binds only live advisory event tasks", () => {
+		seed(db, { id: "adv", type: "event", trigger_spec: "advisory:resolved:a1", thread_id: "th1" });
+		seed(db, { id: "hook", type: "event", trigger_spec: "webhook:gh", thread_id: "th2" });
+		seed(db, {
+			id: "legacy",
+			type: "event",
+			trigger_spec: JSON.stringify({ type: "event", event: "advisory:created:friction" }),
+			thread_id: "th3",
+		});
+		seed(db, {
+			id: "cancelled",
+			type: "event",
+			status: "cancelled",
+			trigger_spec: "advisory:resolved:a2",
+			thread_id: "th4",
+		});
+
+		expect(findActiveAdvisoryEventTaskByThreadId(db, "th1")).toEqual({
+			id: "adv",
+			name: "advisory:resolved:a1",
+			task_id: "adv",
+		});
+		expect(findActiveAdvisoryEventTaskByThreadId(db, "th2")).toBeNull();
+		expect(findActiveAdvisoryEventTaskByThreadId(db, "th3")?.id).toBe("legacy");
+		expect(findActiveAdvisoryEventTaskByThreadId(db, "th4")).toBeNull();
 	});
 });
