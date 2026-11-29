@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { type CliIO, defaultCliIO, main, parseLoginArgs } from "../bound-main";
+import {
+	type CliIO,
+	defaultCliIO,
+	main,
+	parseLoginArgs,
+	parseServiceRestartArgs,
+	parseSuperviseArgs,
+} from "../bound-main";
 
 /** Capturing IO for in-process dispatch assertions. */
 function captureIO(): { io: CliIO; logs: string[]; errors: string[] } {
@@ -191,4 +198,69 @@ describe("parseLoginArgs", () => {
 	it("rejects an unregistered login flag with Stricli's diagnostic", async () => {
 		await expect(parseLoginArgs(["login", "--bogus"])).rejects.toThrow("--bogus");
 	});
+});
+
+describe("supervise / service routing", () => {
+	let dir: string;
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "bound-main-service-"));
+	});
+	afterEach(() => cleanupTmpDirSync(dir));
+
+	it("lists supervise and service in the root help", async () => {
+		const { io, logs } = captureIO();
+		await main(["--help"], io);
+		const help = logs.join("\n");
+		expect(help).toContain("supervise");
+		expect(help).toContain("bound service restart");
+	});
+
+	it("parses supervise --config-dir into an absolute path", async () => {
+		expect(await parseSuperviseArgs(["supervise"])).toEqual({ configDir: resolve("config") });
+		expect(await parseSuperviseArgs(["supervise", "--config-dir", "rel/cfg"])).toEqual({
+			configDir: resolve("rel/cfg"),
+		});
+		await expect(parseSuperviseArgs(["supervise", "--bogus"])).rejects.toThrow("--bogus");
+	});
+
+	it("parses service restart, waiting by default", async () => {
+		expect(await parseServiceRestartArgs(["service", "restart"])).toEqual({
+			configDir: resolve("config"),
+			wait: true,
+		});
+		expect(
+			await parseServiceRestartArgs([
+				"service",
+				"restart",
+				"--no-wait",
+				"--config-dir",
+				"/x/config",
+			]),
+		).toEqual({ configDir: resolve("/x/config"), wait: false });
+		await expect(parseServiceRestartArgs(["service", "restart", "--bogus"])).rejects.toThrow(
+			"--bogus",
+		);
+	});
+
+	it("routes service restart and reports a daemon that is not running", async () => {
+		const { io, errors } = captureIO();
+		const code = await main(["service", "restart", "--config-dir", join(dir, "config")], io);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toMatch(/not running|not supported on Windows/);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"routes supervise and refuses a group-readable service.env",
+		async () => {
+			const dataDir = join(dir, "data");
+			mkdirSync(dataDir, { recursive: true });
+			const envFile = join(dataDir, "service.env");
+			writeFileSync(envFile, "A=1\n");
+			chmodSync(envFile, 0o644);
+			const { io, errors } = captureIO();
+			const code = await main(["supervise", "--config-dir", join(dir, "config")], io);
+			expect(code).toBe(1);
+			expect(errors.join("\n")).toContain("chmod 600");
+		},
+	);
 });

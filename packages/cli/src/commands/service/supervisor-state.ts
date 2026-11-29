@@ -1,0 +1,84 @@
+// `<data_dir>/supervisor.json`: what `bound supervise` is doing right now, read
+// by `bound service restart` (and `status`). A local file, never a DB row.
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type SupervisorEventKind = "start" | "restart" | "crash" | "stop" | "restart-storm";
+
+export interface SupervisorState {
+	supervisorPid: number;
+	childPid: number | null;
+	binary: string;
+	commit: string;
+	startedAt: string;
+	restartCount: number;
+	lastEvent: {
+		kind: SupervisorEventKind;
+		at: string;
+		exitCode: number | null;
+		signal: string | null;
+	};
+}
+
+const EVENT_KINDS: ReadonlySet<string> = new Set([
+	"start",
+	"restart",
+	"crash",
+	"stop",
+	"restart-storm",
+]);
+
+function isNullableNumber(v: unknown): v is number | null {
+	return v === null || typeof v === "number";
+}
+
+function isSupervisorState(v: unknown): v is SupervisorState {
+	if (typeof v !== "object" || v === null) return false;
+	const s = v as Record<string, unknown>;
+	const e = s.lastEvent as Record<string, unknown> | null | undefined;
+	return (
+		typeof s.supervisorPid === "number" &&
+		isNullableNumber(s.childPid) &&
+		typeof s.binary === "string" &&
+		typeof s.commit === "string" &&
+		typeof s.startedAt === "string" &&
+		typeof s.restartCount === "number" &&
+		typeof e === "object" &&
+		e !== null &&
+		typeof e.kind === "string" &&
+		EVENT_KINDS.has(e.kind) &&
+		typeof e.at === "string" &&
+		isNullableNumber(e.exitCode) &&
+		(e.signal === null || typeof e.signal === "string")
+	);
+}
+
+/** The recorded state, or null when the file is missing, unparseable, or the wrong shape. */
+export function readSupervisorState(path: string): SupervisorState | null {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+		return isSupervisorState(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Atomically replaces the state file (tmp + rename in the same directory). */
+export function writeSupervisorState(path: string, state: SupervisorState): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(state, null, "\t")}\n`);
+	renameSync(tmp, path);
+}
+
+/**
+ * The build's commit hash. Imported lazily, like everything in `supervise`'s
+ * path, so the supervisor never evaluates a module that materializes the pino
+ * root (and its cwd-relative `logs/bound.log`).
+ */
+export async function resolveCommitHash(): Promise<string> {
+	const { getBuildInfo, loadBuildInfo } = await import("@bound/shared");
+	await loadBuildInfo();
+	return getBuildInfo().commitHash;
+}

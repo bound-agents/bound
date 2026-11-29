@@ -20,11 +20,11 @@
  *     `disconnect()` rejects is injected into the live `mcpClientsMap`; `stop()`
  *     must swallow the throw and complete the rest of teardown.
  *
- *  4. `runStart` signal wiring (405-421): `runStart` registers real
- *     SIGINT/SIGTERM listeners and blocks until one fires. The test records the
- *     listener delta, emits SIGINT to drive the full `handle.stop()` teardown,
- *     asserts `runStart` resolves, and removes exactly the listeners it added.
- *     No real signal is sent to the test process beyond the synthetic `emit`.
+ *  4. `runStart` signal wiring: `runStart` registers real SIGINT/SIGTERM
+ *     listeners and blocks until one fires. The test waits for the node to
+ *     attach, emits SIGINT to drive the full `handle.stop()` teardown, asserts
+ *     `runStart` resolves 0 without a `process.exit`, and removes exactly the
+ *     listeners it added. No real signal is sent to the test process.
  */
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
@@ -33,6 +33,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { runInit } from "../../init.js";
+import { installShutdownSignals } from "../../service/shutdown-signal.js";
 import { type NodeHandle, runStart, startNode } from "../index.js";
 
 /**
@@ -335,10 +336,9 @@ describe("bound start — runStart signal wiring", () => {
 		const beforeSigterm = new Set(process.listeners("SIGTERM"));
 		const beforeExit = new Set(process.listeners("exit"));
 
-		// runStart boots with installSignalHandlers: true, so bootstrap ALSO adds
-		// a SIGINT handler that calls process.exit(0). Invoking it for real would
-		// end the whole test process with exit code 0 (silently truncating the
-		// suite and the coverage report), so stub exit for the duration.
+		// A signal handled before the node attaches calls process.exit, which
+		// would end the whole test process (silently truncating the suite and the
+		// coverage report). Stub exit and assert it never runs.
 		const exitCodes: unknown[] = [];
 		const exitSpy = spyOn(process, "exit").mockImplementation(((code?: unknown) => {
 			exitCodes.push(code);
@@ -349,32 +349,42 @@ describe("bound start — runStart signal wiring", () => {
 		try {
 			// runStart blocks until a shutdown signal arrives. Start it, let it
 			// register its listeners, then invoke them to drive handle.stop().
-			const runPromise = runStart({ configDir });
+			// Wrap the real controller to learn when the booted node attaches.
+			const signals = installShutdownSignals();
+			let attached = false;
+			const runPromise = runStart(
+				{ configDir },
+				{
+					...signals,
+					attach: (stop, log) => {
+						attached = true;
+						return signals.attach(stop, log);
+					},
+				},
+			);
 
-			// Poll until runStart has added its SIGINT listener (startNode must
-			// finish booting first; bootstrap's listener alone is one entry).
 			const deadline = Date.now() + 40_000;
-			while (Date.now() < deadline) {
-				addedSigint = (process.listeners("SIGINT") as ((...args: unknown[]) => void)[]).filter(
-					(l) => !beforeSigint.has(l as never),
-				);
-				if (addedSigint.length >= 2) break;
+			while (!attached && Date.now() < deadline) {
 				await new Promise((r) => setTimeout(r, 100));
 			}
+			expect(attached).toBe(true);
+			addedSigint = (process.listeners("SIGINT") as ((...args: unknown[]) => void)[]).filter(
+				(l) => !beforeSigint.has(l as never),
+			);
 			addedSigterm = (process.listeners("SIGTERM") as ((...args: unknown[]) => void)[]).filter(
 				(l) => !beforeSigterm.has(l as never),
 			);
 
-			// At least bootstrap's lockfile handler + runStart's graceful-shutdown
-			// handler (other boot subsystems may add their own).
-			expect(addedSigint.length).toBeGreaterThanOrEqual(2);
-			expect(addedSigterm.length).toBeGreaterThanOrEqual(2);
+			// runStart's graceful-shutdown handler (other boot subsystems may add
+			// their own).
+			expect(addedSigint.length).toBeGreaterThanOrEqual(1);
+			expect(addedSigterm.length).toBeGreaterThanOrEqual(1);
 
 			for (const l of addedSigint) l("SIGINT");
 
-			await expect(runPromise).resolves.toBeUndefined();
-			// bootstrap's handler asked to exit cleanly; the stub absorbed it.
-			expect(exitCodes).toContain(0);
+			await expect(runPromise).resolves.toBe(0);
+			// The teardown ran to completion; nothing exited the process early.
+			expect(exitCodes).toEqual([]);
 		} finally {
 			exitSpy.mockRestore();
 			// Remove exactly the listeners this boot added (whole-suite hygiene).

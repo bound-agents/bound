@@ -502,7 +502,7 @@ describe("initBootstrap — host-row reread guard", () => {
 });
 
 describe("initBootstrap — installSignalHandlers wiring", () => {
-	it("registers exit/SIGINT/SIGTERM handlers that remove the PID file and exit 0", async () => {
+	it("registers only the exit handler, leaving SIGINT/SIGTERM to runStart's graceful teardown", async () => {
 		const configDir = await makeConfigDir("sig-handlers");
 		const dataDir = dataDirFor(configDir);
 		const pidFile = join(dataDir, "bound.pid");
@@ -519,11 +519,8 @@ describe("initBootstrap — installSignalHandlers wiring", () => {
 				return realOn(event as string, fn);
 			},
 		);
-		// Stub exit so the SIGINT/SIGTERM closures do not kill the test process.
-		const exitCodes: Array<number | undefined> = [];
-		const exitSpy = spyOn(process, "exit").mockImplementation(((code?: number) => {
-			exitCodes.push(code);
-			return undefined as never;
+		const exitSpy = spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("bootstrap must not call process.exit");
 		}) as typeof process.exit);
 
 		let result: Awaited<ReturnType<typeof initBootstrap>> | undefined;
@@ -531,25 +528,16 @@ describe("initBootstrap — installSignalHandlers wiring", () => {
 			result = await initBootstrap({ configDir }, { installSignalHandlers: true });
 			cleanups.push(() => result?.appContext.db.close());
 
-			// All three listeners were wired.
-			expect(registered.map((r) => r.event).sort()).toEqual(["SIGINT", "SIGTERM", "exit"]);
+			// No signal listener: a bootstrap SIGINT/SIGTERM handler would run
+			// before runStart's and exit before the graceful teardown.
+			expect(registered.map((r) => r.event)).toEqual(["exit"]);
 			// The lockfile is owned by us after boot.
 			expect(readFileSync(pidFile, "utf-8").trim()).toBe(String(process.pid));
 
-			// Invoke the SIGINT closure: removes our PID file and exits 0.
-			const sigint = registered.find((r) => r.event === "SIGINT");
-			expect(sigint).toBeDefined();
-			sigint?.fn();
+			// The exit closure removes our PID file.
+			registered[0]?.fn();
 			expect(existsSync(pidFile)).toBe(false);
-			expect(exitCodes.at(-1)).toBe(0);
-
-			// Re-create the lockfile so the SIGTERM closure has one to remove.
-			writeFileSync(pidFile, String(process.pid), "utf-8");
-			const sigterm = registered.find((r) => r.event === "SIGTERM");
-			expect(sigterm).toBeDefined();
-			sigterm?.fn();
-			expect(existsSync(pidFile)).toBe(false);
-			expect(exitCodes.at(-1)).toBe(0);
+			expect(exitSpy).not.toHaveBeenCalled();
 		} finally {
 			// Remove every listener this test added before restoring the spy.
 			for (const { event, fn } of registered) {

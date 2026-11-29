@@ -1,0 +1,98 @@
+// `bound service restart`: ask a supervised daemon to restart in place. The
+// daemon handles SIGUSR2 by stopping gracefully and exiting with
+// RESTART_EXIT_CODE; the supervisor respawns it and bumps restartCount.
+
+import { existsSync, readFileSync } from "node:fs";
+import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
+import type { ServicePaths } from "./paths.js";
+import { readSupervisorState } from "./supervisor-state.js";
+
+export interface ServiceRestartArgs {
+	readonly paths: Pick<ServicePaths, "pidFile" | "stateFile">;
+	/** Wait for the supervisor to report the respawn. */
+	readonly wait: boolean;
+}
+
+export interface ServiceRestartDeps {
+	kill: (pid: number, signal: NodeJS.Signals | 0) => void;
+	platform: NodeJS.Platform;
+	sleep: (ms: number) => Promise<void>;
+	now: () => number;
+	io: CliIO;
+	pollIntervalMs: number;
+	timeoutMs: number;
+}
+
+function isAlive(kill: ServiceRestartDeps["kill"], pid: number): boolean {
+	try {
+		kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function readPid(pidFile: string): number | null {
+	if (!existsSync(pidFile)) return null;
+	const pid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+	return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+export async function runServiceRestart(
+	args: ServiceRestartArgs,
+	overrides: Partial<ServiceRestartDeps> = {},
+): Promise<number> {
+	const deps: ServiceRestartDeps = {
+		kill: process.kill.bind(process),
+		platform: process.platform,
+		sleep: Bun.sleep,
+		now: Date.now,
+		io: defaultCliIO(),
+		pollIntervalMs: 250,
+		timeoutMs: 60_000,
+		...overrides,
+	};
+	const { pidFile, stateFile } = args.paths;
+
+	if (deps.platform === "win32") {
+		deps.io.error("bound service restart is not supported on Windows yet (#27 slice D)");
+		return 1;
+	}
+	const pid = readPid(pidFile);
+	if (pid === null) {
+		deps.io.error(`bound is not running: no daemon PID in ${pidFile}`);
+		return 1;
+	}
+	if (!isAlive(deps.kill, pid)) {
+		deps.io.error(`bound is not running: PID ${pid} from ${pidFile} is not alive`);
+		return 1;
+	}
+	const before = readSupervisorState(stateFile);
+	if (!before || before.childPid !== pid || !isAlive(deps.kill, before.supervisorPid)) {
+		deps.io.error(
+			"daemon is not running under `bound supervise`; use `bound service install`, or restart `bound start` by hand",
+		);
+		return 1;
+	}
+
+	deps.kill(pid, "SIGUSR2");
+	deps.io.log(`Restart requested (daemon pid ${pid}).`);
+	if (!args.wait) return 0;
+
+	const deadline = deps.now() + deps.timeoutMs;
+	while (deps.now() < deadline) {
+		await deps.sleep(deps.pollIntervalMs);
+		const current = readSupervisorState(stateFile);
+		if (current && current.restartCount > before.restartCount && current.childPid !== null) {
+			deps.io.log(`Daemon restarted (pid ${current.childPid}).`);
+			return 0;
+		}
+		const kind = current?.lastEvent.kind;
+		if (kind === "crash" || kind === "stop" || kind === "restart-storm") {
+			deps.io.error(`supervisor reported "${kind}" instead of a restart`);
+			return 1;
+		}
+	}
+	deps.io.error(`timed out after ${deps.timeoutMs}ms waiting for the daemon to restart`);
+	return 1;
+}

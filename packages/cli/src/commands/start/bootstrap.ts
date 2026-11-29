@@ -230,21 +230,15 @@ export async function initBootstrap(
 			// Best-effort cleanup
 		}
 	};
-	// Signal + exit handlers that remove the lockfile and exit are the
-	// production `runStart` path only. Under startNode they are omitted so a
-	// test can boot and tear down repeatedly without registering process-level
-	// listeners (which would accumulate across boots) or killing its own
-	// process; NodeHandle.stop() calls removePidFile directly instead.
+	// The exit handler that removes the lockfile is the production `runStart`
+	// path only. Under startNode it is omitted so a test can boot and tear down
+	// repeatedly without accumulating process-level listeners;
+	// NodeHandle.stop() calls removePidFile directly instead. SIGINT/SIGTERM are
+	// NOT handled here: runStart owns them, runs the graceful teardown, and
+	// returns the exit code. A `process.exit` here would run first (listeners
+	// fire in registration order) and cut that teardown short.
 	if (installSignalHandlers) {
 		process.on("exit", removePidFile);
-		process.on("SIGINT", () => {
-			removePidFile();
-			process.exit(0);
-		});
-		process.on("SIGTERM", () => {
-			removePidFile();
-			process.exit(0);
-		});
 	}
 
 	const dbPath = join(dataDir, "bound.db");

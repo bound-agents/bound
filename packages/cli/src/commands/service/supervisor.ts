@@ -1,0 +1,215 @@
+// `bound supervise`: the process a service unit runs. It spawns
+// `bound start` as a child and respawns it whenever the child exits with
+// RESTART_EXIT_CODE, so the daemon can restart itself without the service
+// manager seeing a failure. Any other exit is passed up for the manager's
+// on-failure policy to act on.
+
+import { constants } from "node:os";
+import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
+import { readServiceEnvFile } from "./env-file.js";
+import { RESTART_EXIT_CODE, SUPERVISED_ENV } from "./exit-codes.js";
+import type { ServicePaths } from "./paths.js";
+import {
+	type SupervisorEventKind,
+	type SupervisorState,
+	resolveCommitHash,
+	writeSupervisorState,
+} from "./supervisor-state.js";
+
+export interface ChildHandle {
+	pid: number;
+	/** Resolves with the exit code (128 + signo when killed by a signal). */
+	exited: Promise<number>;
+	/** Name of the signal that killed the child, read after `exited` settles. */
+	readonly signalCode: string | null;
+	kill(signal?: NodeJS.Signals): void;
+}
+
+export type SupervisorSignal = "SIGTERM" | "SIGINT" | "SIGHUP";
+
+export interface SupervisorDeps {
+	spawn: (argv: string[], env: Record<string, string>, cwd: string) => ChildHandle;
+	now: () => Date;
+	/** Registers `fn` for `sig`; returns the unregister function. */
+	onSignal: (sig: SupervisorSignal, fn: () => void) => () => void;
+	io: CliIO;
+	/** Environment the service manager gave the supervisor. */
+	processEnv: NodeJS.ProcessEnv;
+	/** Commit hash recorded in supervisor.json. */
+	commit: () => Promise<string>;
+	/** Grace between forwarding SIGTERM and sending SIGKILL. */
+	stopGraceMs: number;
+}
+
+/** More than this many restart exits inside {@link STORM_WINDOW_MS} ends the run. */
+const STORM_LIMIT = 5;
+const STORM_WINDOW_MS = 60_000;
+const STOP_GRACE_MS = 30_000;
+
+function spawnWithBun(argv: string[], env: Record<string, string>, cwd: string): ChildHandle {
+	const proc = Bun.spawn({ cmd: argv, env, cwd, stdio: ["inherit", "inherit", "inherit"] });
+	return {
+		pid: proc.pid,
+		exited: proc.exited,
+		get signalCode() {
+			return proc.signalCode;
+		},
+		kill: (signal) => proc.kill(signal),
+	};
+}
+
+function onProcessSignal(sig: SupervisorSignal, fn: () => void): () => void {
+	process.on(sig, fn);
+	return () => process.off(sig, fn);
+}
+
+/** The code a supervisor reports for a child killed by `signal`. */
+export function signalExitCode(signal: string): number {
+	const signo = constants.signals[signal as keyof typeof constants.signals];
+	return typeof signo === "number" ? 128 + signo : 1;
+}
+
+/** `[execPath, (script,) "start", "--config-dir", configDir]`. */
+export function daemonArgv(paths: ServicePaths): string[] {
+	return [
+		paths.execPath,
+		...(paths.scriptPath ? [paths.scriptPath] : []),
+		"start",
+		"--config-dir",
+		paths.configDir,
+	];
+}
+
+function definedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value !== undefined) out[key] = value;
+	}
+	return out;
+}
+
+export async function runSupervisor(
+	paths: ServicePaths,
+	overrides: Partial<SupervisorDeps> = {},
+): Promise<number> {
+	const deps: SupervisorDeps = {
+		spawn: spawnWithBun,
+		now: () => new Date(),
+		onSignal: onProcessSignal,
+		io: defaultCliIO(),
+		processEnv: process.env,
+		commit: resolveCommitHash,
+		stopGraceMs: STOP_GRACE_MS,
+		...overrides,
+	};
+	const log = (message: string) => deps.io.error(`[supervise] ${message}`);
+
+	const serviceEnv = readServiceEnvFile(paths.envFile);
+	if (!serviceEnv.ok) {
+		log(serviceEnv.error);
+		return 1;
+	}
+	const env = {
+		...definedEnv(deps.processEnv),
+		...Object.fromEntries(serviceEnv.value),
+		[SUPERVISED_ENV]: "1",
+	};
+
+	const state: SupervisorState = {
+		supervisorPid: process.pid,
+		childPid: null,
+		binary: paths.execPath,
+		commit: await deps.commit(),
+		startedAt: deps.now().toISOString(),
+		restartCount: 0,
+		lastEvent: { kind: "start", at: deps.now().toISOString(), exitCode: null, signal: null },
+	};
+	const record = (kind: SupervisorEventKind, exitCode: number | null, signal: string | null) => {
+		state.lastEvent = { kind, at: deps.now().toISOString(), exitCode, signal };
+		writeSupervisorState(paths.stateFile, state);
+	};
+
+	let child: ChildHandle | null = null;
+	let stopping = false;
+	let killTimer: ReturnType<typeof setTimeout> | null = null;
+	const stop = () => {
+		if (stopping) return;
+		stopping = true;
+		log("stop requested; forwarding SIGTERM to the daemon");
+		// Signals arrive between event-loop turns, and the loop below never
+		// awaits without a live child, so `child` is set here.
+		const target = child as ChildHandle;
+		target.kill("SIGTERM");
+		killTimer = setTimeout(() => {
+			log(`daemon still running after ${deps.stopGraceMs}ms; sending SIGKILL`);
+			target.kill("SIGKILL");
+		}, deps.stopGraceMs);
+	};
+	const unregister = [
+		deps.onSignal("SIGTERM", stop),
+		deps.onSignal("SIGINT", stop),
+		deps.onSignal("SIGHUP", () => {
+			log("forwarding SIGHUP to the daemon");
+			child?.kill("SIGHUP");
+		}),
+	];
+
+	const restartTimes: number[] = [];
+	const argv = daemonArgv(paths);
+	try {
+		for (;;) {
+			try {
+				child = deps.spawn(argv, env, paths.workDir);
+			} catch (error) {
+				log(`failed to spawn ${argv.join(" ")}: ${error instanceof Error ? error.message : error}`);
+				state.childPid = null;
+				record("crash", null, null);
+				return 1;
+			}
+			state.childPid = child.pid;
+			const kind = state.restartCount === 0 ? "start" : "restart";
+			record(kind, kind === "restart" ? RESTART_EXIT_CODE : null, null);
+			log(`daemon ${kind === "start" ? "started" : "restarted"} (pid ${child.pid})`);
+
+			const code = await child.exited;
+			const signal = child.signalCode;
+			child = null;
+			state.childPid = null;
+
+			if (stopping) {
+				record("stop", code, signal);
+				log("daemon stopped");
+				return 0;
+			}
+			if (signal === null && code === RESTART_EXIT_CODE) {
+				const nowMs = deps.now().getTime();
+				restartTimes.push(nowMs);
+				while (restartTimes.length > 0 && nowMs - (restartTimes[0] ?? nowMs) > STORM_WINDOW_MS) {
+					restartTimes.shift();
+				}
+				if (restartTimes.length > STORM_LIMIT) {
+					record("restart-storm", code, null);
+					log(
+						`daemon requested more than ${STORM_LIMIT} restarts within ${STORM_WINDOW_MS / 1000}s; giving up`,
+					);
+					return 1;
+				}
+				state.restartCount += 1;
+				log("daemon requested a restart");
+				continue;
+			}
+			if (signal === null && code === 0) {
+				record("stop", 0, null);
+				log("daemon exited cleanly");
+				return 0;
+			}
+			const exitCode = signal !== null ? signalExitCode(signal) : code === 0 ? 1 : code;
+			record("crash", code, signal);
+			log(`daemon exited with ${signal ?? `code ${code}`}`);
+			return exitCode;
+		}
+	} finally {
+		if (killTimer) clearTimeout(killTimer);
+		for (const off of unregister) off();
+	}
+}

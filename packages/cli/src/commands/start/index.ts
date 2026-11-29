@@ -13,6 +13,7 @@ import type { AppContext } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
 import { registerSighupHandler } from "../../sighup.js";
+import { type ShutdownSignals, installShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
 import { initBootstrap } from "./bootstrap.js";
 import type { StartArgs } from "./bootstrap.js";
@@ -502,25 +503,23 @@ Press Ctrl+C to stop.
 
 /**
  * Production `bound start`: boot a node with full process-lifetime signal
- * wiring and block until SIGINT / SIGTERM fires, then tear it down. A thin
- * wrapper over `startNode` — all subsystem init lives there.
+ * wiring and block until a shutdown signal fires, then tear it down and return
+ * the process exit code. SIGINT/SIGTERM return 0. Under `bound supervise`
+ * (`BOUND_SUPERVISED=1`, POSIX), SIGUSR2 returns RESTART_EXIT_CODE so the
+ * supervisor respawns the daemon. A thin wrapper over `startNode`; all
+ * subsystem init lives there.
  */
-export async function runStart(args: StartArgs): Promise<void> {
-	const handle = await startNode(args, { installSignalHandlers: true });
-
-	// Keep the process alive until a shutdown signal arrives, then run the full
-	// node teardown and resolve. bootstrap.ts already registered the PID-lockfile
-	// process.on("exit"|"SIGINT"|"SIGTERM") handlers under installSignalHandlers;
-	// these listeners add the graceful subsystem teardown on top.
-	await new Promise<void>((resolve) => {
-		const shutdown = (signal: string) => async () => {
-			handle.appContext.logger.info(
-				`\n${signal === "SIGINT" ? "Shutting down gracefully" : "Terminating"}...`,
-			);
-			await handle.stop();
-			resolve();
-		};
-		process.on("SIGINT", shutdown("SIGINT"));
-		process.on("SIGTERM", shutdown("SIGTERM"));
-	});
+export async function runStart(
+	args: StartArgs,
+	signals: ShutdownSignals = installShutdownSignals(),
+): Promise<number> {
+	try {
+		const handle = await startNode(args, { installSignalHandlers: true });
+		return await signals.attach(
+			() => handle.stop(),
+			(message) => handle.appContext.logger.info(message),
+		);
+	} finally {
+		signals.dispose();
+	}
 }

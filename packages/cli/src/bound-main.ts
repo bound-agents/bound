@@ -8,6 +8,7 @@
 // stream has not yet been "ready" and pino throws "sonic boom is not ready
 // yet" on shutdown. Dynamic import keeps init entirely logger-free.
 
+import { resolve } from "node:path";
 import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
 import { type InitArgs, runInit } from "./commands/init.js";
@@ -38,6 +39,8 @@ COMMANDS:
   init        Initialize config files (bound init --ollama)
   login       Sign in to a provider or resolve an MCP OAuth challenge
   start       Start the Bound orchestrator
+  supervise   Run the daemon under the restart supervisor (used by service units)
+  service     Manage the per-user Bound service (service restart)
   --help      Show this help message
   --version   Print the release version, commit, and build time (-V)
 
@@ -63,6 +66,10 @@ OPTIONS:
 
   bound start                       Start the orchestrator
   bound start --reseed              Wipe local DB, request full hub snapshot, then catch up via changelog
+
+  bound supervise                   Run bound start as a child; respawn it when it asks to restart
+  bound service restart             Restart a supervised daemon in place (waits for the respawn)
+  bound service restart --no-wait   Send the restart request and return immediately
 
 EXAMPLES:
   bound init --ollama
@@ -189,8 +196,7 @@ const startCommand = buildCommand({
 		]);
 
 		try {
-			await runStart(flags);
-			exitWith(this, 0);
+			exitWith(this, await runStart(flags));
 		} catch (error) {
 			// createLogger is idempotent; bootstrap may or may not have already
 			// materialized the pino root, either way we reuse it here.
@@ -203,6 +209,73 @@ const startCommand = buildCommand({
 	},
 });
 
+/** Parsed `bound supervise`: the config dir, resolved to an absolute path. */
+export interface SuperviseArgs {
+	readonly configDir: string;
+}
+
+/** `bound supervise`, with the action injectable so the flag mapping is testable. */
+function buildSuperviseCommand(action: (ctx: CliContext, args: SuperviseArgs) => Promise<number>) {
+	return buildCommand({
+		docs: { brief: "Run the daemon under the restart supervisor (used by service units)" },
+		parameters: { flags: { configDir: configDirFlag } },
+		async func(this: CliContext, flags: { configDir: string }) {
+			exitWith(this, await action(this, { configDir: resolve(flags.configDir) }));
+		},
+	});
+}
+
+// Lazy imports keep `supervise` off every module that materializes the pino
+// root, so the supervisor never opens a cwd-relative logs/bound.log.
+const superviseCommand = buildSuperviseCommand(async (ctx, { configDir }) => {
+	const [{ runSupervisor }, { resolveServicePaths }] = await Promise.all([
+		import("./commands/service/supervisor.js"),
+		import("./commands/service/paths.js"),
+	]);
+	return runSupervisor(resolveServicePaths(configDir), { io: ctx.io });
+});
+
+/** Parsed `bound service restart`. */
+export interface ServiceRestartFlags {
+	readonly configDir: string;
+	readonly wait: boolean;
+}
+
+/** `bound service restart`, with the action injectable so the flag mapping is testable. */
+function buildServiceRestartCommand(
+	action: (ctx: CliContext, args: ServiceRestartFlags) => Promise<number>,
+) {
+	return buildCommand({
+		docs: { brief: "Restart a daemon running under `bound supervise`" },
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				wait: {
+					kind: "boolean",
+					brief: "Wait for the supervisor to report the respawn (--no-wait to return at once)",
+					default: true,
+				},
+			},
+		},
+		async func(this: CliContext, flags: { configDir: string; wait: boolean }) {
+			exitWith(this, await action(this, { configDir: resolve(flags.configDir), wait: flags.wait }));
+		},
+	});
+}
+
+const serviceRestartCommand = buildServiceRestartCommand(async (ctx, { configDir, wait }) => {
+	const [{ runServiceRestart }, { resolveServicePaths }] = await Promise.all([
+		import("./commands/service/restart.js"),
+		import("./commands/service/paths.js"),
+	]);
+	return runServiceRestart({ paths: resolveServicePaths(configDir), wait }, { io: ctx.io });
+});
+
+const serviceRoutes = buildRouteMap({
+	routes: { restart: serviceRestartCommand },
+	docs: { brief: "Manage the per-user Bound service" },
+});
+
 const APP_CONFIG = {
 	name: "bound",
 	scanner: { caseStyle: "allow-kebab-for-camel" },
@@ -212,7 +285,13 @@ const APP_CONFIG = {
 
 const app = buildApplication<CliContext>(
 	buildRouteMap({
-		routes: { init: initCommand, login: loginCommand, start: startCommand },
+		routes: {
+			init: initCommand,
+			login: loginCommand,
+			start: startCommand,
+			supervise: superviseCommand,
+			service: serviceRoutes,
+		},
 		docs: { brief: "Bound agent system CLI" },
 	}),
 	APP_CONFIG,
@@ -240,6 +319,60 @@ export async function parseLoginArgs(args: string[]): Promise<LoginArgs> {
 	);
 	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
 	if (!parsed) throw new Error(errors.join("\n") || "login arguments did not parse");
+	return parsed;
+}
+
+/**
+ * Parses `bound supervise ...` argv (command word included) with the real
+ * command definition and returns the mapped {@link SuperviseArgs} without
+ * running the supervisor.
+ */
+export async function parseSuperviseArgs(args: string[]): Promise<SuperviseArgs> {
+	let parsed: SuperviseArgs | undefined;
+	const errors: string[] = [];
+	const probe = buildApplication<CliContext>(
+		buildRouteMap({
+			routes: {
+				supervise: buildSuperviseCommand(async (_ctx, superviseArgs) => {
+					parsed = superviseArgs;
+					return 0;
+				}),
+			},
+			docs: { brief: "bound supervise parser" },
+		}),
+		APP_CONFIG,
+	);
+	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
+	if (!parsed) throw new Error(errors.join("\n") || "supervise arguments did not parse");
+	return parsed;
+}
+
+/**
+ * Parses `bound service restart ...` argv (command words included) with the
+ * real command definition and returns the mapped flags without restarting.
+ */
+export async function parseServiceRestartArgs(args: string[]): Promise<ServiceRestartFlags> {
+	let parsed: ServiceRestartFlags | undefined;
+	const errors: string[] = [];
+	const probe = buildApplication<CliContext>(
+		buildRouteMap({
+			routes: {
+				service: buildRouteMap({
+					routes: {
+						restart: buildServiceRestartCommand(async (_ctx, restartArgs) => {
+							parsed = restartArgs;
+							return 0;
+						}),
+					},
+					docs: { brief: "bound service parser" },
+				}),
+			},
+			docs: { brief: "bound service restart parser" },
+		}),
+		APP_CONFIG,
+	);
+	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
+	if (!parsed) throw new Error(errors.join("\n") || "service restart arguments did not parse");
 	return parsed;
 }
 
