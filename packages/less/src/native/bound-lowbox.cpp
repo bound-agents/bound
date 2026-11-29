@@ -273,11 +273,16 @@ void closeArmedWatcherObservationHandles() {
 	cleanupWatcher = INVALID_HANDLE_VALUE;
 }
 
-WatcherTerminalStatus awaitArmedWatcherTerminalStatus(WatcherTerminalReport& report) {
+// timeoutMs bounds only the post-CANCEL observation. The normal runSpawn path passes INFINITE:
+// the JS owner enforces the command timeout by killing this process, which signals the watcher's
+// owner handle so it terminates the job tree and reports.
+WatcherTerminalStatus awaitArmedWatcherTerminalStatus(WatcherTerminalReport& report, DWORD timeoutMs) {
 	if (cleanupWatcher == INVALID_HANDLE_VALUE || watcherReportRead == nullptr) {
 		closeArmedWatcherObservationHandles();
 		return WatcherTerminalStatus::WatcherAbnormalExit;
 	}
+	// Closing the control pipe lets the watcher observe ERROR_BROKEN_PIPE and park on
+	// {child, owner} with an INFINITE wait instead of polling the control pipe.
 	if (watcherControlWrite != nullptr) CloseHandle(watcherControlWrite);
 	watcherControlWrite = nullptr;
 	const ULONGLONG started = GetTickCount64();
@@ -289,9 +294,14 @@ WatcherTerminalStatus awaitArmedWatcherTerminalStatus(WatcherTerminalReport& rep
 			reportReady = true;
 			break;
 		}
-		if (WaitForSingleObject(cleanupWatcher, 0) == WAIT_OBJECT_0) break;
-		if (GetTickCount64() - started >= LOWBOX_WATCHER_TIMEOUT_MS) break;
-		Sleep(10);
+		if (WaitForSingleObject(cleanupWatcher, 10) == WAIT_OBJECT_0) {
+			// The watcher may have written its report between the peek above and its exit.
+			available = 0;
+			reportReady = PeekNamedPipe(watcherReportRead, nullptr, 0, nullptr, &available, nullptr) &&
+				available >= sizeof(report);
+			break;
+		}
+		if (timeoutMs != INFINITE && GetTickCount64() - started >= timeoutMs) break;
 	}
 	DWORD bytesRead = 0;
 	const bool reportRead = reportReady &&
@@ -359,7 +369,8 @@ int failWithoutAuthorityMutation(const char* code, const wchar_t* operation, DWO
 [[noreturn]] void requestArmedWatcherCancelAndObserve() {
 	requestArmedWatcherCancel();
 	WatcherTerminalReport report{};
-	const WatcherTerminalStatus status = awaitArmedWatcherTerminalStatus(report);
+	const WatcherTerminalStatus status =
+		awaitArmedWatcherTerminalStatus(report, LOWBOX_WATCHER_TIMEOUT_MS);
 	if (status == WatcherTerminalStatus::CleanupFailed) {
 		writeControl("{\"ok\":false,\"code\":\"LOWBOX_WATCHER_CLEANUP\",\"operation\":\"" +
 			jsonEscape(utf8(report.operation)) + "\",\"win32\":" + std::to_string(report.win32) +
@@ -2781,9 +2792,8 @@ int wmain(int argc, wchar_t** argv) {
 	writeControl("{\"ok\":true,\"pid\":" + std::to_string(process.dwProcessId) +
 		",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"missingGrants\":" +
 		missingGrantsJson() + "}");
-
 	WatcherTerminalReport report{};
-	const WatcherTerminalStatus watcherStatus = awaitArmedWatcherTerminalStatus(report);
+	const WatcherTerminalStatus watcherStatus = awaitArmedWatcherTerminalStatus(report, INFINITE);
 	if (watcherStatus == WatcherTerminalStatus::CleanupFailed) {
 		writeControl("{\"ok\":false,\"code\":\"LOWBOX_WATCHER_CLEANUP\",\"operation\":\"" +
 			jsonEscape(utf8(report.operation)) + "\",\"win32\":" + std::to_string(report.win32) +
