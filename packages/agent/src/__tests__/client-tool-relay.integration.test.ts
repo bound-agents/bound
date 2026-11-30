@@ -13,6 +13,7 @@ import {
 	type ClientResultPayload,
 	type ClientToolPayload,
 	type Logger,
+	type Message,
 	TypedEventEmitter,
 } from "@bound/shared";
 import { resolveClientSessionHost } from "../delegation";
@@ -144,35 +145,36 @@ function insertClientToolInbox(
 	return { id, source_site_id: sourceSiteId };
 }
 
-/** Simulate websocket.ts#handleToolResult: persist the tool_result + enqueue. */
+/**
+ * Simulate websocket.ts#handleToolResult: persist the tool_result + enqueue.
+ * Returns the persisted row so a caller can emit `message:created` the way
+ * the real handler does.
+ */
 function simulateClientToolResult(
 	db: Database,
 	threadId: string,
 	callId: string,
 	content: string,
 	isError: boolean,
-): void {
+): Message {
 	const now = new Date().toISOString();
-	insertRow(
-		db,
-		"messages",
-		{
-			id: crypto.randomUUID(),
-			thread_id: threadId,
-			role: "tool_result",
-			content: JSON.stringify([{ type: "text", text: content }]),
-			model_id: null,
-			tool_name: callId,
-			created_at: now,
-			modified_at: now,
-			host_origin: "session-host",
-			deleted: 0,
-			exit_code: isError ? 1 : 0,
-			metadata: null,
-		},
-		"session-host",
-	);
+	const message: Message = {
+		id: crypto.randomUUID(),
+		thread_id: threadId,
+		role: "tool_result",
+		content: JSON.stringify([{ type: "text", text: content }]),
+		model_id: null,
+		tool_name: callId,
+		created_at: now,
+		modified_at: now,
+		host_origin: "session-host",
+		deleted: 0,
+		exit_code: isError ? 1 : 0,
+		metadata: null,
+	};
+	insertRow(db, "messages", { ...message }, "session-host");
 	enqueueToolResult(db, threadId, callId);
+	return message;
 }
 
 function readClientResults(db: Database, refId: string): DurableRow[] {
@@ -390,6 +392,67 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 		const payload = JSON.parse(errors[0].payload) as { retriable: boolean };
 		expect(payload.retriable).toBe(true);
 		expect(readClientResults(db, entry.id).length).toBe(0);
+	});
+
+	it("#315: a call queued behind the session's cap does not burn its timeout until dispatched", async () => {
+		const threadId = "thread-queued";
+		const callId = "call-queued";
+		const bus = new TypedEventEmitter();
+		const processor = new RelayProcessor(
+			db,
+			"session-host",
+			new Map<string, MCPClient>(),
+			createMockModelRouter(),
+			createMockLogger(),
+			bus,
+		);
+		processor.setWsRegistry(makeWsRegistry(new Set([`${threadId}::boundless_read`])));
+		// Stand-in for websocket.ts at its cap: hold the call, announce it queued.
+		let entryId = "";
+		bus.on("client_tool_call:created", (e) => {
+			entryId = e.entryId;
+			bus.emit("client_tool_call:queued", {
+				threadId: e.threadId,
+				callId: e.callId,
+				entryId: e.entryId,
+				connectionId: "conn-1",
+			});
+		});
+		const entry = insertClientToolInbox(db, "inbox-queued", PRODUCER, {
+			thread_id: threadId,
+			call_id: callId,
+			tool_name: "boundless_read",
+			args: {},
+			timeout_ms: 150,
+		});
+
+		const handle = processor.start(10);
+		await waitFor(() => entryId !== "", { message: "client tool call not created" });
+		// Queued for well over the 150ms budget: no timeout error yet.
+		await sleep(450);
+		expect(readErrors(db, entry.id)).toHaveLength(0);
+
+		// Admitted, then answered inside the budget.
+		db.prepare("UPDATE dispatch_queue SET status = 'processing' WHERE message_id = ?").run(entryId);
+		bus.emit("client_tool_call:dispatched", {
+			threadId,
+			callId,
+			entryId,
+			connectionId: "conn-1",
+		});
+		await sleep(40);
+		const resultMessage = simulateClientToolResult(db, threadId, callId, "queued output", false);
+		// websocket.ts announces the persisted result; without this the processor
+		// only sees it on its 200ms poll, which can lose the race to the 150ms timer.
+		bus.emit("message:created", { message: resultMessage, thread_id: threadId });
+		await waitFor(() => readClientResults(db, entry.id).length > 0, {
+			message: "client_result not relayed back",
+		});
+		handle.stop();
+
+		expect(readErrors(db, entry.id)).toHaveLength(0);
+		const payload = JSON.parse(readClientResults(db, entry.id)[0].payload) as ClientResultPayload;
+		expect(payload.content).toContain("queued output");
 	});
 
 	it("AC.7c: a re-driven client_tool with an already-landed result does not double-execute", async () => {

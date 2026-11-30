@@ -12,6 +12,7 @@ import {
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
+	getClientToolCallStatus,
 	LOCAL_WORK_TARGET,
 	readDurablePartsByStreamId,
 	recordRelayCycle,
@@ -1402,18 +1403,31 @@ export class RelayProcessor {
 			return null;
 		}
 
-		this.eventBus.emit("client_tool_call:created", {
-			threadId: payload.thread_id,
-			callId: payload.call_id,
-			entryId: dispatchEntryId,
-			toolName: payload.tool_name,
-			arguments: payload.args,
-			// Forward the W3C trace carrier (a {header: value} record) the producer
-			// injected into the relay entry, so the WS `tool:call` frame stays on
-			// the same trace. Parsed defensively — a missing/garbled carrier just
-			// means no parent linkage, never a dropped tool call.
-			traceContext: parseTraceCarrier(entry.trace_context),
-		});
+		// The WS layer decides admission synchronously inside this emit (#315):
+		// a call held behind the session's in-flight cap fires
+		// `client_tool_call:queued`, and its execution timeout must not start
+		// until it is dispatched to the client.
+		let queued = false;
+		const onQueued = (event: { entryId: string }): void => {
+			if (event.entryId === dispatchEntryId) queued = true;
+		};
+		this.eventBus.on("client_tool_call:queued", onQueued);
+		try {
+			this.eventBus.emit("client_tool_call:created", {
+				threadId: payload.thread_id,
+				callId: payload.call_id,
+				entryId: dispatchEntryId,
+				toolName: payload.tool_name,
+				arguments: payload.args,
+				// Forward the W3C trace carrier (a {header: value} record) the producer
+				// injected into the relay entry, so the WS `tool:call` frame stays on
+				// the same trace. Parsed defensively — a missing/garbled carrier just
+				// means no parent linkage, never a dropped tool call.
+				traceContext: parseTraceCarrier(entry.trace_context),
+			});
+		} finally {
+			this.eventBus.off("client_tool_call:queued", onQueued);
+		}
 
 		// Step 3: await the client's tool_result (persisted by WS handleToolResult
 		// as a messages row with role='tool_result' and tool_name=call_id), then
@@ -1422,7 +1436,7 @@ export class RelayProcessor {
 		// the durable handoff to the WS layer) so a re-driven client_tool re-emits
 		// cleanly rather than wedging here.
 		const timeoutMs = payload.timeout_ms > 0 ? payload.timeout_ms : 30_000;
-		this.awaitClientResult(entry, payload, timeoutMs, dispatchEntryId).catch((err) => {
+		this.awaitClientResult(entry, payload, timeoutMs, dispatchEntryId, queued).catch((err) => {
 			this.logger.error("[relay] client_tool: awaitClientResult failed", {
 				threadId: payload.thread_id,
 				callId: payload.call_id,
@@ -1457,12 +1471,17 @@ export class RelayProcessor {
 	 * client's tool_result, then relay a `client_result` back to the producer.
 	 * On timeout — including a session dropped mid-call — relay a retriable
 	 * `error` (AC.7b) so the producer's relay-wait sees a transient failure.
+	 *
+	 * A call the WS layer queued behind the session's in-flight cap (#315) arms
+	 * its timeout only once it is dispatched to the client
+	 * (`client_tool_call:dispatched`, or the entry observed `processing`).
 	 */
 	private async awaitClientResult(
 		entry: RelayInboxEntry,
 		payload: ClientToolPayload,
 		timeoutMs: number,
 		dispatchEntryId: string,
+		queued = false,
 	): Promise<void> {
 		// Fast path: a re-driven client_tool whose result already landed (AC.7c).
 		const existing = this.readClientToolResult(payload.thread_id, payload.call_id);
@@ -1473,27 +1492,44 @@ export class RelayProcessor {
 
 		const result = await new Promise<{ content: string; isError: boolean } | null>((resolve) => {
 			let settled = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const armTimer = (): void => {
+				if (timer !== undefined || settled) return;
+				timer = setTimeout(() => finish(null), timeoutMs);
+			};
 			const finish = (value: { content: string; isError: boolean } | null): void => {
 				if (settled) return;
 				settled = true;
 				this.eventBus.off("message:created", onMessage);
+				this.eventBus.off("client_tool_call:dispatched", onDispatched);
 				clearInterval(poll);
-				clearTimeout(timer);
+				if (timer !== undefined) clearTimeout(timer);
 				resolve(value);
 			};
 			const check = (): void => {
 				const found = this.readClientToolResult(payload.thread_id, payload.call_id);
-				if (found) finish(found);
+				if (found) {
+					finish(found);
+					return;
+				}
+				if (timer !== undefined) return;
+				const status = getClientToolCallStatus(this.db, dispatchEntryId);
+				if (status === "processing") armTimer();
+				else if (status !== "pending") finish(null);
 			};
 			const onMessage = (data: { thread_id: string }): void => {
 				if (data.thread_id === payload.thread_id) check();
 			};
+			const onDispatched = (data: { entryId: string }): void => {
+				if (data.entryId === dispatchEntryId) armTimer();
+			};
 			this.eventBus.on("message:created", onMessage);
+			this.eventBus.on("client_tool_call:dispatched", onDispatched);
 			// Polling backstop: covers the case where the WS handler persists the
 			// row without an observable event reaching this listener (and any race
 			// between the on() registration and the emit).
 			const poll = setInterval(check, 200);
-			const timer = setTimeout(() => finish(null), timeoutMs);
+			if (!queued) armTimer();
 			// Immediate re-check after wiring listeners (closes the registration
 			// race above before the first poll tick).
 			check();

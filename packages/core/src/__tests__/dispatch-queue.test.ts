@@ -796,6 +796,42 @@ describe("expireClientToolCalls", () => {
 		expect(recentRow.status).toBe("pending");
 	});
 
+	it("ages a processing row from its dispatch stamp, not its enqueue time (#315)", () => {
+		const threadId = randomUUID();
+		const payload = { call_id: "call-q", tool_name: "search", arguments: {} };
+		// Enqueued two hours ago, then held in the admission queue; dispatched a
+		// moment ago, so modified_at is fresh.
+		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
+		const freshTime = new Date().toISOString();
+		const queuedThenSent = randomUUID();
+		db.run(
+			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, ?, ?, ?, ?)",
+			[
+				queuedThenSent,
+				threadId,
+				CLIENT_TOOL_CALL,
+				JSON.stringify(payload),
+				"c",
+				oldTime,
+				freshTime,
+			],
+		);
+		// A processing row whose dispatch stamp is itself stale still expires.
+		const staleSent = randomUUID();
+		db.run(
+			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, ?, ?, ?, ?)",
+			[staleSent, threadId, CLIENT_TOOL_CALL, JSON.stringify(payload), "c", oldTime, oldTime],
+		);
+
+		const expired = expireClientToolCalls(db, 3600_000);
+
+		expect(expired.map((e) => e.message_id)).toEqual([staleSent]);
+		const row = db
+			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
+			.get(queuedThenSent) as { status: string };
+		expect(row.status).toBe("processing");
+	});
+
 	it("does not expire entries for threads in the exclusion set", () => {
 		const liveThread = randomUUID();
 		const deadThread = randomUUID();

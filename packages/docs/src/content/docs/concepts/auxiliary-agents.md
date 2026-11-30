@@ -86,6 +86,19 @@ runs out or the invocation is aborted, the agent records one error result, sends
 to the client, and discards any later result for that call. The error states the cause: an exceeded timeout while the session was
 still connected, a dropped client session, or an aborted invocation.
 
+Auxiliary agents that share one parent session also share its client. The session host caps
+how many of their inherited client tool calls run on one client connection at once
+([`max_inflight_client_tools_per_session`](/bound/reference/configuration/#syncjs--syncjson), default 8).
+Calls over the cap wait in a first-in, first-out queue on the session host, and each
+completion, expiry, or cancel admits the next one. Local and relayed auxiliary calls count
+against the same cap. The parent thread's own client tool calls skip the queue, so the
+operator's loop never waits behind its errands.
+
+A queued call does not spend its wait: the clock starts when the session host sends
+`tool:call` to the client, not when the call is queued. Aborting an errand whose call is still
+queued writes one aborted result for that call and sends neither `tool:call` nor `tool:cancel`
+to the client. If the session drops, every queued call fails with one session-lost result.
+
 ## Child threads and focused results
 
 Each invocation creates a child thread associated with the parent and the auxiliary

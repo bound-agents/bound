@@ -366,17 +366,34 @@ export class AuxAgentLoop extends BoundAgentLoop {
 				{ call_id: toolCall.id, tool_name: toolCall.name, arguments: toolCall.input },
 				connectionId,
 			);
-			this.ctx.eventBus.emit("client_tool_call:created", {
-				threadId: this.config.threadId,
-				callId: toolCall.id,
-				entryId,
-				toolName: toolCall.name,
-				arguments: toolCall.input,
-				traceContext: context.with(context.active(), () => injectTraceContext()),
-			});
+			// The session host's WS layer decides admission synchronously inside the
+			// created emit (#315): a call held behind the per-session cap fires
+			// `client_tool_call:queued`, and its wait clock must not start yet.
+			let queuedInitially = false;
+			const onQueued = (event: { entryId: string }): void => {
+				if (event.entryId === entryId) queuedInitially = true;
+			};
+			this.ctx.eventBus.on("client_tool_call:queued", onQueued);
+			try {
+				this.ctx.eventBus.emit("client_tool_call:created", {
+					threadId: this.config.threadId,
+					callId: toolCall.id,
+					entryId,
+					toolName: toolCall.name,
+					arguments: toolCall.input,
+					traceContext: context.with(context.active(), () => injectTraceContext()),
+				});
+			} finally {
+				this.ctx.eventBus.off("client_tool_call:queued", onQueued);
+			}
 
-			const waitMs = clientToolWaitMs(toolCall.input);
-			const outcome = await this.awaitClientToolResultInline(toolCall.id, entryId, waitMs);
+			const waitMs = this.resolveClientToolWaitMs(toolCall.input);
+			const outcome = await this.awaitClientToolResultInline(
+				toolCall.id,
+				entryId,
+				waitMs,
+				queuedInitially,
+			);
 			let resolved: { content: string; isError: boolean } | null =
 				outcome.kind === "result" ? outcome : null;
 			let giveUpReason: string | null = null;
@@ -461,6 +478,11 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		return { action: "retry", rebuildFrame: true };
 	}
 
+	/** The inline wait budget for one client tool call; overridable in tests. */
+	protected resolveClientToolWaitMs(input: Record<string, unknown>): number {
+		return clientToolWaitMs(input);
+	}
+
 	private readClientToolResult(callId: string): { content: string; isError: boolean } | null {
 		const row = findToolResultByThreadAndCallId(this.ctx.db, this.config.threadId, callId);
 		if (!row) return null;
@@ -477,11 +499,17 @@ export class AuxAgentLoop extends BoundAgentLoop {
 	 * `RelayProcessor.awaitClientResult`: the event alone would be enough in the
 	 * happy path, but the poll covers a result that landed between the enqueue and
 	 * the subscription.
+	 *
+	 * A call the session host queued behind its per-session cap (#315) does not
+	 * burn its budget while it waits in line: the timeout arms when the call is
+	 * dispatched to the client (`client_tool_call:dispatched`, or the entry
+	 * observed `processing`). Abort and session drop still apply while queued.
 	 */
 	private async awaitClientToolResultInline(
 		callId: string,
 		entryId: string,
 		waitMs: number,
+		queuedInitially = false,
 	): Promise<ClientToolWaitOutcome> {
 		const settledOutcome = (): ClientToolWaitOutcome | null => {
 			const found = this.readClientToolResult(callId);
@@ -498,12 +526,18 @@ export class AuxAgentLoop extends BoundAgentLoop {
 
 		return new Promise((resolve) => {
 			let settled = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const armTimer = (): void => {
+				if (timer !== undefined || settled) return;
+				timer = setTimeout(() => finish({ kind: "timeout" }), waitMs);
+			};
 			const finish = (value: ClientToolWaitOutcome): void => {
 				if (settled) return;
 				settled = true;
 				this.ctx.eventBus.off("message:created", onMessage);
+				this.ctx.eventBus.off("client_tool_call:dispatched", onDispatched);
 				clearInterval(poll);
-				clearTimeout(timer);
+				if (timer !== undefined) clearTimeout(timer);
 				resolve(value);
 			};
 			const check = (): void => {
@@ -512,15 +546,25 @@ export class AuxAgentLoop extends BoundAgentLoop {
 					return;
 				}
 				const outcome = settledOutcome();
-				if (outcome) finish(outcome);
+				if (outcome) {
+					finish(outcome);
+					return;
+				}
+				if (timer === undefined && getClientToolCallStatus(this.ctx.db, entryId) === "processing") {
+					armTimer();
+				}
 			};
 			const onMessage = (event: { thread_id: string }): void => {
 				if (event.thread_id === this.config.threadId) check();
 			};
+			const onDispatched = (event: { entryId: string }): void => {
+				if (event.entryId === entryId) armTimer();
+			};
 
 			this.ctx.eventBus.on("message:created", onMessage);
+			this.ctx.eventBus.on("client_tool_call:dispatched", onDispatched);
 			const poll = setInterval(check, CLIENT_TOOL_POLL_MS);
-			const timer = setTimeout(() => finish({ kind: "timeout" }), waitMs);
+			if (!queuedInitially) armTimer();
 			check();
 		});
 	}

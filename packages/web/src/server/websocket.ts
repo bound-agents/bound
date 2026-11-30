@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { persistImageBlocksAsFileRefs } from "@bound/agent";
 import {
 	acknowledgeClientToolCall,
+	assignQueuedClientToolCallConnection,
 	countBackgroundToolCallsByThread,
+	countProcessingClientToolCallsForConnection,
 	enqueueToolResult,
 	expireClientToolCallsForConnection,
 	findClientSessionIdById,
@@ -21,6 +23,7 @@ import {
 	hasInFlightClientToolCallsForConnection,
 	insertRow,
 	listClientSessionIdsByConnectionId,
+	listQueuedClientToolCallsForConnection,
 	listRemoteClientToolsForThreads,
 	softDelete,
 	updateClaimedBy,
@@ -39,6 +42,7 @@ import type {
 import {
 	appendToolDuration,
 	capToolResultContent,
+	DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION,
 	extractTraceContext,
 	formatFileAttachment,
 	getTraceExporter,
@@ -273,6 +277,13 @@ export interface WebSocketHandlerConfig {
 	 * watchdog closes dispatch spans with `watchdog_timeout` instead.
 	 */
 	handleMessageTracker?: HandleMessageTracker;
+	/**
+	 * Per-connection cap on in-flight client tool calls from auxiliary (child)
+	 * threads (#315). Calls over the cap wait in a FIFO queue on this session
+	 * host; the parent thread's own calls bypass it. Defaults to
+	 * {@link DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION}.
+	 */
+	maxInflightClientToolsPerSession?: number;
 }
 
 export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocketConfig & {
@@ -284,8 +295,18 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 } {
 	const { eventBus, db, siteId, defaultUserId, logger, handleMessageTracker } = config;
 	const hostOrigin = config.hostOrigin ?? "localhost:3000";
+	const maxInflight =
+		config.maxInflightClientToolsPerSession ?? DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION;
 
 	const clients = new Map<ServerWebSocket<unknown>, ClientConnection>();
+	/** Entries whose `tool:call` frame this handler actually sent over WS. */
+	const dispatchedEntryIds = new Set<string>();
+	/**
+	 * Entries held in a connection's admission queue (#315), keyed to the trace
+	 * carrier captured at creation so the eventual `tool:call` stays on the
+	 * originating trace. Presence of a key means "queued, never sent".
+	 */
+	const queuedTraceCarriers = new Map<string, Record<string, string> | null | undefined>();
 
 	function broadcastToThread(threadId: string, payload: unknown): void {
 		const message = JSON.stringify(payload);
@@ -302,8 +323,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	}
 
 	/**
-	 * Helper to re-deliver pending client tool calls that match the connection's tools.
-	 * Skips entries already claimed by this connection to prevent redundant re-sends.
+	 * Re-deliver pending client tool calls that match the connection's tools.
+	 * Skips entries already claimed by this connection to prevent redundant
+	 * re-sends. Child-thread calls that were never sent respect the per-session
+	 * cap (#315): over the cap they bind to this connection and stay queued.
 	 */
 	function redeliverPendingToolCalls(conn: ClientConnection, threadId: string): void {
 		if (!db || !siteId) return;
@@ -324,23 +347,34 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				};
 
 				// Check if this tool matches one of the client's registered tools
-				if (payload.tool_name && conn.clientTools.has(payload.tool_name)) {
-					updateClaimedBy(db, entry.message_id, conn.connectionId);
-
-					conn.ws.send(
-						JSON.stringify({
-							type: "tool:call",
-							call_id: payload.call_id,
-							thread_id: threadId,
-							tool_name: payload.tool_name,
-							arguments: payload.arguments,
-						}),
-					);
+				if (payload.call_id && payload.tool_name && conn.clientTools.has(payload.tool_name)) {
+					if (
+						entry.status === "pending" &&
+						isChildThread(entry.thread_id) &&
+						countProcessingClientToolCallsForConnection(db, conn.connectionId) >= maxInflight
+					) {
+						assignQueuedClientToolCallConnection(db, entry.message_id, conn.connectionId);
+						if (!queuedTraceCarriers.has(entry.message_id)) {
+							queuedTraceCarriers.set(entry.message_id, undefined);
+						}
+						continue;
+					}
+					const traceContext = queuedTraceCarriers.get(entry.message_id);
+					queuedTraceCarriers.delete(entry.message_id);
+					dispatchCallToConnection(conn, {
+						entryId: entry.message_id,
+						threadId,
+						callId: payload.call_id,
+						toolName: payload.tool_name,
+						arguments: payload.arguments ?? {},
+						traceContext,
+					});
 				}
 			} catch {
 				// Ignore parse errors and continue
 			}
 		}
+		drainQueueForConnection(conn);
 	}
 
 	const handleMessageCreated = (data: { message: unknown; thread_id: string }): void => {
@@ -1124,6 +1158,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			});
 			if (!persisted) return;
 
+			// The call left flight: free its admission slot and admit the next
+			// queued call on the connection that ran it (#315).
+			dispatchedEntryIds.delete(entryId);
+			queuedTraceCarriers.delete(entryId);
+			const ranOn = findConnectionById(matchingEntry.claimed_by) ?? conn;
+			drainQueueForConnection(ranOn);
+
 			// Re-export client trace_data spans if present
 			if (msg.trace_data) {
 				reExportClientTraceData(msg.trace_data);
@@ -1200,6 +1241,154 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		}
 	};
 
+	/** True when `threadId` is an auxiliary (child) thread of another thread. */
+	function isChildThread(threadId: string): boolean {
+		if (!db) return false;
+		try {
+			return Boolean(findThreadParentIdById(db, threadId)?.parent_thread_id);
+		} catch {
+			return false;
+		}
+	}
+
+	function findConnectionById(
+		connectionId: string | null | undefined,
+	): ClientConnection | undefined {
+		if (!connectionId) return undefined;
+		for (const [, conn] of clients) {
+			if (conn.connectionId === connectionId) return conn;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Send one client tool call's `tool:call` frame to `conn`, mark the entry
+	 * `processing` (stamping `modified_at` at send time), and announce the
+	 * dispatch so waiters start their execution clock (#315). Returns false when
+	 * nothing was sent: the entry already left flight (expired or cancelled while
+	 * queued) or the socket is no longer open.
+	 */
+	function dispatchCallToConnection(
+		conn: ClientConnection,
+		call: {
+			entryId: string;
+			threadId: string;
+			callId: string;
+			toolName: string;
+			arguments: Record<string, unknown>;
+			traceContext?: Record<string, string> | null;
+		},
+	): boolean {
+		if (db) {
+			// A call expired or cancelled while it sat in the queue never goes out.
+			const status = getClientToolCallStatus(db, call.entryId);
+			if (status === "expired" || status === "acknowledged") return false;
+		}
+		if (conn.ws.readyState !== 1) {
+			// Bind the call to this connection so its close reaper answers it.
+			if (db) assignQueuedClientToolCallConnection(db, call.entryId, conn.connectionId);
+			return false;
+		}
+		// The carrier was captured while agent-loop.tool-execute was active. This async
+		// listener extracts it explicitly instead of inheriting an unrelated callback context.
+		const carrierContext = call.traceContext ? extractTraceContext(call.traceContext) : undefined;
+		const toolCallMessage = JSON.stringify({
+			type: "tool:call",
+			call_id: call.callId,
+			thread_id: call.threadId,
+			tool_name: call.toolName,
+			arguments: call.arguments,
+			...(call.traceContext ? { trace_context: JSON.stringify(call.traceContext) } : {}),
+		});
+		const handoffStartedAt = performance.now();
+		let handoff = startSessionHostHandoff(trace.getTracer("bound.web"), carrierContext);
+		let handoffFailed = false;
+		try {
+			conn.ws.send(toolCallMessage);
+			handoff?.setStatus({ code: SpanStatusCode.OK });
+		} catch (error) {
+			handoffFailed = true;
+			if (!handoff)
+				handoff = startSessionHostHandoff(trace.getTracer("bound.web"), undefined, {
+					isError: true,
+				});
+			handoff?.recordException(error instanceof Error ? error : new Error(String(error)));
+			handoff?.setStatus({ code: SpanStatusCode.ERROR });
+			throw error;
+		} finally {
+			const handoffDurationMs = performance.now() - handoffStartedAt;
+			if (!handoff && handoffDurationMs >= 100)
+				handoff = startSessionHostHandoff(trace.getTracer("bound.web"), undefined, {
+					durationMs: handoffDurationMs,
+				});
+			recordSessionHostHandoff(handoffDurationMs, handoffFailed ? "error" : "ok");
+			handoff?.end();
+		}
+		dispatchedEntryIds.add(call.entryId);
+		queuedTraceCarriers.delete(call.entryId);
+		if (db) {
+			try {
+				updateClaimedBy(db, call.entryId, conn.connectionId);
+			} catch {
+				// Ignore errors from updating dispatch queue
+			}
+		}
+		eventBus.emit("client_tool_call:dispatched", {
+			threadId: call.threadId,
+			callId: call.callId,
+			entryId: call.entryId,
+			connectionId: conn.connectionId,
+		});
+		return true;
+	}
+
+	/**
+	 * Admit queued calls on `conn` in FIFO order while it has free in-flight
+	 * slots (#315). Runs after every completion, expiry, cancel, and reconnect.
+	 */
+	function drainQueueForConnection(conn: ClientConnection): void {
+		if (!db || conn.ws.readyState !== 1) return;
+		while (countProcessingClientToolCallsForConnection(db, conn.connectionId) < maxInflight) {
+			let next:
+				| {
+						entryId: string;
+						threadId: string;
+						callId: string;
+						toolName: string;
+						arguments: Record<string, unknown>;
+				  }
+				| undefined;
+			for (const entry of listQueuedClientToolCallsForConnection(db, conn.connectionId)) {
+				if (!entry.event_payload) continue;
+				try {
+					const payload = JSON.parse(entry.event_payload) as {
+						call_id?: string;
+						tool_name?: string;
+						arguments?: Record<string, unknown>;
+					};
+					if (!payload.call_id || !payload.tool_name) continue;
+					if (!conn.clientTools.has(payload.tool_name)) continue;
+					if (!subscriptionCandidates(entry.thread_id).some((t) => conn.subscriptions.has(t))) {
+						continue;
+					}
+					next = {
+						entryId: entry.message_id,
+						threadId: entry.thread_id,
+						callId: payload.call_id,
+						toolName: payload.tool_name,
+						arguments: payload.arguments ?? {},
+					};
+					break;
+				} catch {
+					// Malformed payload: never admissible, skip it.
+				}
+			}
+			if (!next) break;
+			const traceContext = queuedTraceCarriers.get(next.entryId);
+			if (!dispatchCallToConnection(conn, { ...next, traceContext })) break;
+		}
+	}
+
 	const handleClientToolCallCreated = (data: {
 		threadId: string;
 		callId: string;
@@ -1208,60 +1397,36 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		arguments: Record<string, unknown>;
 		traceContext?: Record<string, string> | null;
 	}): void => {
-		// Find the first connection subscribed to this thread that has the matching tool.
-		// The carrier was captured while agent-loop.tool-execute was active. This async
-		// listener extracts it explicitly instead of inheriting an unrelated callback context.
-		const carrierContext = data.traceContext ? extractTraceContext(data.traceContext) : undefined;
+		// Deliver to the first connection subscribed to this thread (or, for an
+		// aux thread, its parent) that has the matching tool.
 		const candidates = subscriptionCandidates(data.threadId);
 		for (const [, conn] of clients) {
 			if (
-				candidates.some((t) => conn.subscriptions.has(t)) &&
-				conn.clientTools.has(data.toolName)
+				!candidates.some((t) => conn.subscriptions.has(t)) ||
+				!conn.clientTools.has(data.toolName)
 			) {
-				const toolCallMessage = JSON.stringify({
-					type: "tool:call",
-					call_id: data.callId,
-					thread_id: data.threadId,
-					tool_name: data.toolName,
-					arguments: data.arguments,
-					...(data.traceContext ? { trace_context: JSON.stringify(data.traceContext) } : {}),
-				});
-				if (conn.ws.readyState === 1) {
-					const handoffStartedAt = performance.now();
-					let handoff = startSessionHostHandoff(trace.getTracer("bound.web"), carrierContext);
-					let handoffFailed = false;
-					try {
-						conn.ws.send(toolCallMessage);
-						handoff?.setStatus({ code: SpanStatusCode.OK });
-					} catch (error) {
-						handoffFailed = true;
-						if (!handoff)
-							handoff = startSessionHostHandoff(trace.getTracer("bound.web"), undefined, {
-								isError: true,
-							});
-						handoff?.recordException(error instanceof Error ? error : new Error(String(error)));
-						handoff?.setStatus({ code: SpanStatusCode.ERROR });
-						throw error;
-					} finally {
-						const handoffDurationMs = performance.now() - handoffStartedAt;
-						if (!handoff && handoffDurationMs >= 100)
-							handoff = startSessionHostHandoff(trace.getTracer("bound.web"), undefined, {
-								durationMs: handoffDurationMs,
-							});
-						recordSessionHostHandoff(handoffDurationMs, handoffFailed ? "error" : "ok");
-						handoff?.end();
-					}
-				}
-				// Update dispatch_queue entry status to 'processing' and claimed_by to connectionId
-				if (db) {
-					try {
-						updateClaimedBy(db, data.entryId, conn.connectionId);
-					} catch {
-						// Ignore errors from updating dispatch queue
-					}
-				}
-				break; // Deliver to first matching connection
+				continue;
 			}
+			// The parent thread's own calls bypass admission (#315): the operator's
+			// loop never stalls behind its auxes' work.
+			if (!db || !isChildThread(data.threadId)) {
+				dispatchCallToConnection(conn, data);
+				break;
+			}
+			// Aux calls join this connection's FIFO queue, then the drain admits
+			// them in order while slots are free.
+			assignQueuedClientToolCallConnection(db, data.entryId, conn.connectionId);
+			queuedTraceCarriers.set(data.entryId, data.traceContext);
+			drainQueueForConnection(conn);
+			if (!dispatchedEntryIds.has(data.entryId) && queuedTraceCarriers.has(data.entryId)) {
+				eventBus.emit("client_tool_call:queued", {
+					threadId: data.threadId,
+					callId: data.callId,
+					entryId: data.entryId,
+					connectionId: conn.connectionId,
+				});
+			}
+			break;
 		}
 	};
 
@@ -1373,7 +1538,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					}
 				}
 
-				if (targetConnection && targetConnection.ws.readyState === 1) {
+				// A call still held in the admission queue (#315) never reached the
+				// client, so there is nothing for it to stop: no tool:cancel frame.
+				const neverSent =
+					!dispatchedEntryIds.has(entry.message_id) && queuedTraceCarriers.has(entry.message_id);
+				if (!neverSent && targetConnection && targetConnection.ws.readyState === 1) {
 					targetConnection.ws.send(
 						JSON.stringify({
 							type: "tool:cancel",
@@ -1383,6 +1552,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						}),
 					);
 				}
+				dispatchedEntryIds.delete(entry.message_id);
+				queuedTraceCarriers.delete(entry.message_id);
 
 				// Close the dispatch span with ERROR status. The reason is
 				// the same string we send over the wire so traces and logs
@@ -1435,6 +1606,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						message: errorMessage,
 						thread_id: threadId,
 					});
+				}
+
+				// The freed in-flight or queued slot admits the next queued call.
+				if (reason !== "session_reset" && targetConnection) {
+					drainQueueForConnection(targetConnection);
 				}
 			} catch {
 				// Ignore parse errors and continue
@@ -1691,6 +1867,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("stream:chunk", handleStreamChunk);
 			eventBus.off("yard:execution", handleYardExecution);
 			clients.clear();
+			dispatchedEntryIds.clear();
+			queuedTraceCarriers.clear();
 		},
 
 		/**

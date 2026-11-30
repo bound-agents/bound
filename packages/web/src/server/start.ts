@@ -23,6 +23,8 @@ export type WebServerConfig = Omit<WebAppConfig, "modelsConfig" | "emitToolCance
 	host?: string;
 	models?: WebAppConfig["modelsConfig"];
 	handleMessageTracker?: HandleMessageTracker;
+	/** Per-connection cap on in-flight aux client tool calls (#315). */
+	maxInflightClientToolsPerSession?: number;
 };
 
 export interface SyncServerConfig extends SyncAppConfig {
@@ -82,9 +84,17 @@ export async function createWebServer(
 		defaultUserId: config.operatorUserId,
 		logger,
 		handleMessageTracker: config.handleMessageTracker,
+		maxInflightClientToolsPerSession: config.maxInflightClientToolsPerSession,
 	});
 
-	const { port: _port, host: _host, models, handleMessageTracker: _tracker, ...shared } = config;
+	const {
+		port: _port,
+		host: _host,
+		models,
+		handleMessageTracker: _tracker,
+		maxInflightClientToolsPerSession: _maxInflight,
+		...shared
+	} = config;
 	const app = await createWebApp(db, eventBus, {
 		...shared,
 		modelsConfig: models,

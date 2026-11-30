@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
 	acknowledgeToolResultForCall,
 	enqueueClientToolCall,
+	expireClientToolCallIfInFlight,
 	findToolResultByThreadAndCallId,
 } from "@bound/core";
 import {
@@ -221,6 +222,17 @@ export async function dispatchAwaitableClientTool(
 			traceContext: null,
 		});
 		const result = await waitForLocalResult(deps, callId);
+		if (result === null && expireClientToolCallIfInFlight(deps.db, entryId)) {
+			// Abort or deadline while the call was queued or running: free its
+			// admission slot and stop the client (#315). This side won the
+			// expiry, so the WS layer discards any late result.
+			deps.eventBus.emit("client_tool_call:cancel", {
+				threadId: deps.threadId,
+				entryId,
+				callId,
+				reason: deps.signal?.aborted ? "aborted" : "timeout",
+			});
+		}
 		acknowledgeToolResultForCall(deps.db, deps.threadId, callId);
 		return result;
 	}

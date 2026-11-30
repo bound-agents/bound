@@ -1,7 +1,13 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
-import { applySchema, getClientToolCallStatus, insertRow } from "@bound/core";
+import {
+	acknowledgeClientToolCall,
+	applySchema,
+	getClientToolCallStatus,
+	insertRow,
+	updateClaimedBy,
+} from "@bound/core";
 import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
 import {
 	AuxAgentLoop,
@@ -14,8 +20,12 @@ import type { BoundPreparedFrame } from "../bound-agent-loop";
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 
 class WaitProbeLoop extends AuxAgentLoop {
+	waitBudgetMs: number | null = null;
 	abortNow(): void {
 		this.aborted = true;
+	}
+	protected override resolveClientToolWaitMs(input: Record<string, unknown>): number {
+		return this.waitBudgetMs ?? super.resolveClientToolWaitMs(input);
 	}
 	async runDeferred(call: { id: string; name: string; input: Record<string, unknown> }) {
 		const frame = { messages: [] } as unknown as BoundPreparedFrame;
@@ -152,5 +162,74 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0].content).toContain("lost its client session");
 		expect(cancels).toEqual([]);
+	});
+
+	it("does not time out a call while it waits in the session's admission queue (#315)", async () => {
+		const loop = makeLoop();
+		loop.waitBudgetMs = 100;
+		let entryId = "";
+		bus.on(
+			"client_tool_call:created",
+			(e: { entryId: string; callId: string; threadId: string }) => {
+				entryId = e.entryId;
+				// The session host is at its cap: the call is held, not sent.
+				bus.emit("client_tool_call:queued", { ...e, connectionId: "conn-1" });
+			},
+		);
+
+		const run = loop.runDeferred({ id: "call-Q", name: "boundless_bash", input: {} });
+		// Queued three times longer than the whole wait budget.
+		await new Promise((r) => setTimeout(r, 300));
+		expect(getClientToolCallStatus(db, entryId)).toBe("pending");
+		expect(results("call-Q")).toEqual([]);
+
+		// Admitted: the budget starts now, and the result lands inside it.
+		updateClaimedBy(db, entryId, "conn-1");
+		bus.emit("client_tool_call:dispatched", {
+			threadId: "aux-thread",
+			callId: "call-Q",
+			entryId,
+			connectionId: "conn-1",
+		});
+		await new Promise((r) => setTimeout(r, 40));
+		persistClientResult("call-Q", "real output");
+		acknowledgeClientToolCall(db, entryId);
+		bus.emit("message:created", { thread_id: "aux-thread" });
+		await run;
+
+		expect(results("call-Q").map((r) => r.content)).toEqual(["real output"]);
+		expect(cancels).toEqual([]);
+	});
+
+	it("starts the timeout at dispatch for a call that was queued (#315)", async () => {
+		const loop = makeLoop();
+		loop.waitBudgetMs = 100;
+		let entryId = "";
+		bus.on(
+			"client_tool_call:created",
+			(e: { entryId: string; callId: string; threadId: string }) => {
+				entryId = e.entryId;
+				bus.emit("client_tool_call:queued", { ...e, connectionId: "conn-1" });
+			},
+		);
+
+		const run = loop.runDeferred({ id: "call-T", name: "boundless_bash", input: {} });
+		await new Promise((r) => setTimeout(r, 250));
+		const dispatchedAt = Date.now();
+		updateClaimedBy(db, entryId, "conn-1");
+		bus.emit("client_tool_call:dispatched", {
+			threadId: "aux-thread",
+			callId: "call-T",
+			entryId,
+			connectionId: "conn-1",
+		});
+		await run;
+
+		expect(Date.now() - dispatchedAt).toBeGreaterThanOrEqual(90);
+		expect(getClientToolCallStatus(db, entryId)).toBe("expired");
+		const rows = results("call-T");
+		expect(rows).toHaveLength(1);
+		expect(rows[0].content).toContain("exceeded");
+		expect(cancels).toEqual([expect.objectContaining({ entryId, reason: "timeout" })]);
 	});
 });
