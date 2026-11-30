@@ -148,17 +148,34 @@ it("passes explicit readonly roots and never reads ambient PATH under a test nam
 	);
 });
 
-it("resolves PATH entries through links, skips broad profile containers, and dedupes", () => {
+it("resolves PATH entries through links, includes non-system toolchains, skips broad containers, and dedupes", () => {
 	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "lowbox-path-")));
 	try {
 		const profile = join(root, "profile");
 		const nvm = join(profile, "AppData", "Roaming", "nvm", "v22");
 		const bunBin = join(profile, ".bun", "bin");
-		const outside = join(root, "outside");
-		mkdirSync(nvm, { recursive: true });
-		mkdirSync(bunBin, { recursive: true });
+		// The fixture lives under %TEMP% (inside C:\\Users\\<me>), so a toolcache outside the
+		// profile would sit in another user's \\Users subtree and be rejected by design.
+		const toolcache = join(profile, "hostedtoolcache", "bin");
+		const sysRoot = join(root, "Windows");
+		const programFiles = join(root, "Program Files");
+		const system32 = join(sysRoot, "System32");
+		const gitCmd = join(programFiles, "Git", "cmd");
+		const localAppData = join(profile, "AppData", "Local");
+		const boundState = join(localAppData, "bound");
+		for (const dir of [nvm, bunBin, toolcache, system32, gitCmd, boundState]) {
+			mkdirSync(dir, { recursive: true });
+		}
 		mkdirSync(join(profile, "Documents"), { recursive: true });
-		mkdirSync(outside);
+		writeFileSync(join(toolcache, "bun.exe"), "");
+		let fileLinks = true;
+		try {
+			symlinkSync(join(toolcache, "bun.exe"), join(bunBin, "bun.exe"), "file");
+		} catch (error) {
+			// File symlinks need Developer Mode or SeCreateSymbolicLinkPrivilege on Windows.
+			if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+			fileLinks = false;
+		}
 		const junction = join(root, "nodejs");
 		symlinkSync(nvm, junction, "junction");
 		const pathValue = [
@@ -169,10 +186,71 @@ it("resolves PATH entries through links, skips broad profile containers, and ded
 			join(profile, "Documents"),
 			bunBin,
 			`${bunBin}\\`,
-			outside,
+			system32,
+			gitCmd,
+			boundState,
 			join(profile, "missing"),
 		].join(";");
-		expect(userPathReadonlyRoots(pathValue, profile)).toEqual([nvm, bunBin]);
+		const env = {
+			SystemRoot: sysRoot,
+			ProgramFiles: programFiles,
+			"ProgramFiles(x86)": join(root, "Program Files (x86)"),
+			LOCALAPPDATA: localAppData,
+		};
+		expect(userPathReadonlyRoots(pathValue, profile, env)).toEqual(
+			fileLinks ? [nvm, bunBin, toolcache] : [nvm, bunBin],
+		);
+		expect(userPathReadonlyRoots(`${pathValue};${toolcache}`, profile, env)).toEqual([
+			nvm,
+			bunBin,
+			toolcache,
+		]);
+		expect(
+			userPathReadonlyRoots("C:\\Windows\\System32;C:\\Program Files\\Git\\cmd;C:\\", profile),
+		).toEqual([]);
+		const redirected = join(root, "Redirected", "Roaming");
+		mkdirSync(redirected, { recursive: true });
+		expect(userPathReadonlyRoots(redirected, profile, { ...env, APPDATA: redirected })).toEqual([]);
+		// Other users' profiles, Public, and SystemDrive trees are rejected even when the
+		// profile lives on another drive or the process is 32-bit (ProgramW6432).
+		const usersRoot = join(root, "Users");
+		const userProfile = join(usersRoot, "me");
+		const publicBin = join(usersRoot, "Public", "bin");
+		const otherBin = join(usersRoot, "other", "bin");
+		const ownBin = join(userProfile, ".bun", "bin");
+		for (const dir of [publicBin, otherBin, ownBin]) mkdirSync(dir, { recursive: true });
+		const usersEnv = { ...env, SystemDrive: root };
+		expect(
+			userPathReadonlyRoots(`;${otherBin};${usersRoot};${ownBin}`, userProfile, usersEnv),
+		).toEqual([ownBin]);
+		const w6432 = join(root, "PF64");
+		mkdirSync(join(w6432, "tool"), { recursive: true });
+		expect(
+			userPathReadonlyRoots(join(w6432, "tool"), profile, { ...env, ProgramW6432: w6432 }),
+		).toEqual([]);
+		expect(
+			userPathReadonlyRoots(
+				"C:\\Windows\\System32;C:\\Program Files\\Git\\cmd;C:\\Users\\Public;C:\\ProgramData",
+				profile,
+				{ SystemDrive: "C:" },
+			),
+		).toEqual([]);
+		// A directory symlink in a small bin dir grants the directory itself, never its parent.
+		const dirTarget = join(profile, "tools", "linked-dir");
+		mkdirSync(dirTarget, { recursive: true });
+		const linkBin = join(profile, ".dirlink-bin");
+		mkdirSync(linkBin, { recursive: true });
+		let dirLinks = true;
+		try {
+			symlinkSync(dirTarget, join(linkBin, "sdk"), "junction");
+		} catch {
+			dirLinks = false;
+		}
+		if (dirLinks) {
+			const got = userPathReadonlyRoots(linkBin, profile, env);
+			expect(got).toEqual([linkBin, realpathSync.native(dirTarget)]);
+			expect(got).not.toContain(join(profile, "tools"));
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

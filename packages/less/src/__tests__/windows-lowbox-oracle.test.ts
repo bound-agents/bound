@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { kill } from "node:process";
 import { createBashTool } from "../tools/bash";
+import { userPathReadonlyRoots } from "../tools/lowbox-runtime";
 import { type ResolvedSandboxConfig, resolveSandboxConfig } from "../tools/sandbox-policy";
 import { resolveShell } from "../tools/shell";
 
@@ -287,6 +288,18 @@ function ancestorLowboxAces(path: string, kind: "2" | "3" = "2"): string[] {
 	return run.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
 }
 
+/** Capability SIDs a runId stamped, read from its `ACE\t<sid>\t<inh>\t<path>` grant ledger lines. */
+function runLedgerSids(runId: string): Set<string> {
+	const ledger = join(process.env.LOCALAPPDATA ?? "", "bound", "lowbox", `grants-${runId}.ledger`);
+	if (!existsSync(ledger)) return new Set();
+	const sids = new Set<string>();
+	for (const line of readFileSync(ledger, "utf8").split(/\r?\n/)) {
+		const [tag, sid] = line.split("\t");
+		if (tag === "ACE" && sid) sids.add(sid);
+	}
+	return sids;
+}
+
 describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracle", () => {
 	afterEach(() => {
 		// A timed-out test never reaches its own finally, so reclaim its namespace here:
@@ -422,9 +435,16 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				const profile = ready.profile as string;
 				// Ancestor grants are persistent capability (S-1-15-3) stamps written in place with
 				// NO_INHERITANCE: no OI/CI/IO flags, or they would propagate down the drive.
-				const ancestorAces = ancestorLowboxAces(cwd, "3");
-				expect(ancestorAces.length, "no capability ancestor ACE observed").toBeGreaterThan(0);
-				for (const ace of ancestorAces) expect(ace).toMatch(/^\(A;;/);
+				// %TEMP% may carry inheritable production ACEs, so inspect only this runId's SIDs.
+				const runSids = runLedgerSids(runId);
+				expect(runSids.size, "no capability SID in this run's grant ledger").toBeGreaterThan(0);
+				const runAncestorAces = ancestorLowboxAces(cwd, "3").filter((ace) =>
+					[...runSids].some((sid) => ace.includes(sid)),
+				);
+				expect(runAncestorAces.length, "no run capability ancestor ACE observed").toBeGreaterThan(
+					0,
+				);
+				for (const ace of runAncestorAces) expect(ace).toMatch(/^\(A;;/);
 				let childDeadAt = 0;
 				let cleanupObservedAt = 0;
 				let cleanup: { Journal: boolean; Profile: boolean; LowboxAces: number } | undefined;
@@ -1463,15 +1483,11 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		const runId = newRunId();
 		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-hooks-${runId}`);
-		const bunDir = dirname(process.execPath);
-		const profile = process.env.USERPROFILE ?? "";
-		const readonlyRoots =
-			profile &&
-			resolve(bunDir)
-				.toLowerCase()
-				.startsWith(`${resolve(profile).toLowerCase()}\\`)
-				? [bunDir]
-				: [];
+		// Same resolver production uses, fed the running bun's dir (and its
+		// symlink target) as a synthetic PATH.
+		const readonlyRoots = userPathReadonlyRoots(
+			[dirname(process.execPath), dirname(realpathSync.native(process.execPath))].join(";"),
+		);
 		const runCase = async (name: string, hook: string) => {
 			const repo = join(fixture, name);
 			mkdirSync(join(repo, ".githooks"), { recursive: true });
@@ -1526,7 +1542,6 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(events.findLast((e) => e.event === "sandbox_spawn")?.fields?.backend, text).toBe(
 				"appcontainer_lowbox",
 			);
-			console.error("DBGCASE", name, text);
 			const exit = /COMMIT_EXIT=(\d+)/.exec(text)?.[1];
 			return { text, exit, seed, head: git(["rev-parse", "HEAD"]) };
 		};
@@ -1693,7 +1708,9 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		const runId = newRunId();
 		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-revoke-junction-${runId}`);
 		const cwd = join(fixture, "work");
-		const outside = join(fixture, "outside");
+		// The victim sits outside every writable root: %TEMP% is itself a root whose inheritable
+		// grant would otherwise flow onto a %TEMP%-resident victim during the spawn.
+		const outside = join(process.cwd(), `.lowbox-revoke-victim-${runId}`);
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(outside, { recursive: true });
 		writeFileSync(join(outside, "secret.txt"), "secret");
@@ -1704,6 +1721,9 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				{ encoding: "utf8", windowsHide: true },
 			).stdout.trim();
 		const outsideBefore = sddlOf(join(outside, "secret.txt"));
+		// The junction targets the directory itself, so its own DACL is the first object a
+		// followed junction would modify during revoke.
+		const outsideDirBefore = sddlOf(outside);
 		try {
 			const tool = createBashTool(
 				"windows-latest",
@@ -1718,6 +1738,10 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				cwd,
 			);
 			expect(result.isError).toBeUndefined();
+			const runSids = runLedgerSids(runId);
+			expect(runSids.size, "no capability SID in this run's grant ledger").toBeGreaterThan(0);
+			expect(sddlOf(join(outside, "secret.txt"))).toBe(outsideBefore);
+			expect(sddlOf(outside)).toBe(outsideDirBefore);
 			const junction = spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", join(cwd, "j"), outside], {
 				encoding: "utf8",
 				windowsHide: true,
@@ -1730,15 +1754,24 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(revoke.status, revoke.stdout + revoke.stderr).toBe(0);
 			const outsideAfter = sddlOf(join(outside, "secret.txt"));
 			expect(outsideAfter).toBe(outsideBefore);
-			expect(outsideAfter).not.toContain("S-1-15-3-");
+			for (const sid of runSids) expect(outsideAfter).not.toContain(sid);
+			const outsideDirAfter = sddlOf(outside);
+			expect(outsideDirAfter).toBe(outsideDirBefore);
+			for (const sid of runSids) expect(outsideDirAfter).not.toContain(sid);
+			// %TEMP% may carry production capability ACEs, so compare capability SIDs to the baseline
+			// instead of requiring none: revoke must leave no capability the file did not already have.
+			const capabilitySids = (sddl: string) => new Set(sddl.match(/S-1-15-3-[\d-]+/g) ?? []);
+			expect([...capabilitySids(outsideAfter)].sort()).toEqual(
+				[...capabilitySids(outsideBefore)].sort(),
+			);
 		} finally {
 			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
 				windowsHide: true,
 			});
 			await removeFixtureAfterHandlesClose(fixture);
+			await removeFixtureAfterHandlesClose(outside);
 		}
 	});
-
 	it("first stamp does not propagate through a junction already inside the root", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
@@ -1748,6 +1781,9 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		// The victim sits outside every writable root (cwd and %TEMP% are both roots).
 		const outside = join(process.cwd(), `.lowbox-victim-${runId}`);
 		mkdirSync(cwd, { recursive: true });
+		// A real subdirectory beside the junction must still receive the propagated writable ACE.
+		const nested = join(cwd, "sub", "nested");
+		mkdirSync(nested, { recursive: true });
 		mkdirSync(outside, { recursive: true });
 		writeFileSync(join(outside, "secret.txt"), "secret");
 		const junction = spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", join(cwd, "j"), outside], {
@@ -1780,6 +1816,22 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(result.isError).toBeUndefined();
 			expect([icacls(outside), icacls(join(outside, "secret.txt"))]).toEqual(before);
 			expect(readFileSync(join(outside, "secret.txt"), "utf8")).toBe("secret");
+			const inNested = await tool(
+				{
+					command: "$PWD.Path; Set-Content -LiteralPath probe.txt ok; Get-Content probe.txt",
+					timeout: 30_000,
+				},
+				new AbortController().signal,
+				nested,
+			);
+			expect(inNested.isError).toBeUndefined();
+			const lines = inNested.content
+				.map((item) => ("text" in item ? item.text : ""))
+				.join("\n")
+				.trim()
+				.split(/\r?\n/);
+			expect(lines.map((line) => line.trim().toLowerCase())).toContain(nested.toLowerCase());
+			expect(readFileSync(join(nested, "probe.txt"), "utf8").trim()).toBe("ok");
 			const revoke = spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
 				encoding: "utf8",
 				windowsHide: true,
@@ -1794,7 +1846,6 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			await removeFixtureAfterHandlesClose(outside);
 		}
 	});
-
 	it("blocks planting .git/hooks when it is absent, and rejects a .githooks junction", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
