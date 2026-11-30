@@ -1,5 +1,6 @@
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
 import { newQuickJSWASMModuleFromVariant, type QuickJSHandle } from "quickjs-emscripten-core";
+import { AUX_DISPATCH_REJECTED_KEY, type AuxFatalKey } from "../tools/aux-dispatch-rejection";
 
 // One singleton module per daemon process, matching getQuickJS()'s old
 // behavior while using a bundle-safe variant. Individual Yard invocations
@@ -535,7 +536,11 @@ function validateEffectPayload(value: unknown, depth = 0): YardEffectPayload {
  * and `sequence()` at the first one and rejects `runYardProgram` with it.
  */
 export class YardFatalDispatchError extends Error {
-	constructor(message: string) {
+	constructor(
+		message: string,
+		/** The aux metadata marker that triggered it, re-stamped by a nested run. */
+		readonly key: AuxFatalKey = AUX_DISPATCH_REJECTED_KEY,
+	) {
 		super(message);
 		this.name = "YardFatalDispatchError";
 	}

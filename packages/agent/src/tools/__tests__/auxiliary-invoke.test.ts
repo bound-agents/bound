@@ -434,6 +434,29 @@ describe("Native Aux Tool (invoke slice)", () => {
 			expect(res.metadata.aux_thread).toMatch(/^[0-9a-f-]{36}$/);
 		});
 
+		it("marks a parent-cancel abort with typed metadata so Yard ends the run", async () => {
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					auxLoopRunner: async () => ({
+						summary: "",
+						aborted: true,
+						error: "auxiliary agent loop was aborted",
+					}),
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+
+			const out = await exec({ action: "invoke", name: "tama", instructions: "edit" });
+
+			const res = out as { content: string; metadata: Record<string, unknown> };
+			expect(res.content).toStartWith("Error: auxiliary agent 'tama' was aborted:");
+			expect(res.metadata.aux_loop_aborted).toBe(true);
+			expect(res.metadata.aux_dispatch_reason).toBe("auxiliary agent loop was aborted");
+			expect(res.metadata.aux_dispatch_rejected).toBeUndefined();
+			expect(res.metadata.aux_thread).toMatch(/^[0-9a-f-]{36}$/);
+		});
+
 		it("leaves an errand that completed with error unmarked (#316)", async () => {
 			const exec = getExecute(
 				createAuxTool({

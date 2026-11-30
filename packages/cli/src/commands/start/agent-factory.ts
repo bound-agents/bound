@@ -457,7 +457,13 @@ export function createAgentLoopFactory(
 
 			return {
 				summary: lastAssistant ? extractAssistantText(lastAssistant.content) : "(no response)",
-				error: loopResult.error,
+				error:
+					loopResult.outcome === "aborted"
+						? (loopResult.error ?? "auxiliary agent loop was aborted")
+						: loopResult.error,
+				// A parent-cancel abort is fatal to an enclosing Yard run: the typed
+				// flag lets the aux tool mark it so Yard stops dispatching waves.
+				...(loopResult.outcome === "aborted" ? { aborted: true } : {}),
 			};
 		};
 

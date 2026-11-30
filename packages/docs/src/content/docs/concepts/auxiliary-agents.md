@@ -72,8 +72,11 @@ names a tool that no server-side source provides. In a Yard program, that failur
 run: in-flight effects are cancelled, unstarted `all()` and `sequence()` children are never
 dispatched (even with `errors: "settled"`), a `try`/`catch` in the program cannot catch it, and
 the `yard` call fails with `client session unavailable for aux dispatch`. A nested Yard that hits
-it ends its parent run too. Other aux failures, such as an errand that completes with an error,
-stay visible to the program, which decides whether to retry or rework.
+it ends its parent run too. If the parent loop is aborted while an aux errand runs, for example
+because the parent turn was cancelled, the errand returns as aborted and ends the enclosing Yard
+run the same way, before the program can dispatch another wave of errands that would abort too.
+Other aux failures, such as an errand that completes with an error, stay visible to the program,
+which decides whether to retry or rework.
 
 An auxiliary agent waits on each inherited client tool for the call's own `timeout` plus 30
 seconds, and never less than 300 seconds. A relayed call gets the same wait on the session

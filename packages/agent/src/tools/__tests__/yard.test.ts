@@ -667,6 +667,113 @@ describe("createYardTool", () => {
 		});
 	});
 
+	describe("fatal aux loop abort", () => {
+		const REASON = "auxiliary agent loop was aborted";
+		let abortingCalls: number;
+
+		beforeEach(() => {
+			abortingCalls = 0;
+			registry.set("aborting", {
+				kind: "builtin",
+				toolDefinition: {
+					type: "function",
+					function: { name: "aborting", description: "x", parameters: {} },
+				},
+				execute: async () => {
+					abortingCalls++;
+					return {
+						content: "Error: auxiliary agent 'impl' was aborted",
+						metadata: { aux_thread: "t", aux_loop_aborted: true, aux_dispatch_reason: REASON },
+					};
+				},
+			});
+		});
+
+		it("fails the run, skips guest catch and settled waves, and aborts in-flight siblings", async () => {
+			let seenSignal: AbortSignal | undefined;
+			ctx.executeClientTool = async (_name, _args, _timeout, signal) => {
+				seenSignal = signal;
+				await new Promise<void>((resolve) => {
+					if (signal?.aborted) return resolve();
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return null;
+			};
+			registry.set("slow_client", {
+				kind: "client",
+				toolDefinition: {
+					type: "function",
+					function: { name: "slow_client", description: "x", parameters: {} },
+				},
+			});
+			const started = Date.now();
+			const raw = await invoke({
+				program: `function* main() {
+					const caught = [];
+					for (let round = 0; round < 3; round++) {
+						try {
+							yield all([tool("slow_client", {}), tool("aborting", {}), tool("aborting", {})], { concurrency: 2, errors: "settled" });
+						} catch (e) {
+							caught.push(e.message);
+						}
+					}
+					return caught;
+				}`,
+				budget: { timeout_seconds: 20, concurrency: 2 },
+			});
+			expect(raw).toBe(`Error: ${REASON}`);
+			expect(abortingCalls).toBe(1);
+			expect(seenSignal?.aborted).toBe(true);
+			expect((seenSignal?.reason as Error).message).toBe(REASON);
+			expect(Date.now() - started).toBeLessThan(10_000);
+		});
+
+		it("propagates out of a nested yard with the abort marker", async () => {
+			const raw = await invoke({
+				program: `function* main() {
+					const caught = [];
+					for (let round = 0; round < 3; round++) {
+						try {
+							yield tool("yard", { program: 'function* main() { try { return yield tool("aborting", {}); } catch (e) { return "inner caught"; } }' });
+						} catch (e) {
+							caught.push(e.message);
+						}
+					}
+					return caught;
+				}`,
+			});
+			expect(raw).toBe(`Error: ${REASON}`);
+			expect(abortingCalls).toBe(1);
+		});
+
+		it("stamps the abort key, not the rejection key, on a nested run's result", async () => {
+			let nestedRaw: { content: string; metadata: Record<string, unknown> } | undefined;
+			registry.set("yard_probe", {
+				kind: "builtin",
+				toolDefinition: {
+					type: "function",
+					function: { name: "yard_probe", description: "x", parameters: {} },
+				},
+				// Runs inside the outer run's async scope, so the wrapped yard call
+				// is a nested run (depth 1) and returns its typed fatal result.
+				execute: async (args) => {
+					nestedRaw = (await registry.get("yard")?.execute?.(args)) as typeof nestedRaw;
+					return nestedRaw as unknown as string;
+				},
+			});
+			const raw = await invoke({
+				program: `function* main() {
+					return yield tool("yard_probe", { program: 'function* main() { return yield tool("aborting", {}); }' });
+				}`,
+				budget: { timeout_seconds: 20, concurrency: 2 },
+			});
+			expect(raw).toBe(`Error: ${REASON}`);
+			expect(nestedRaw?.metadata.aux_loop_aborted).toBe(true);
+			expect(nestedRaw?.metadata.aux_dispatch_rejected).toBeUndefined();
+			expect(nestedRaw?.metadata.aux_dispatch_reason).toBe(REASON);
+		});
+	});
+
 	it("surfaces guest failures as an Error: result (exit-code convention)", async () => {
 		const raw = await invoke({ program: "function* main() { throw new Error('boom'); }" });
 		expect(raw).toMatch(/^Error:/);

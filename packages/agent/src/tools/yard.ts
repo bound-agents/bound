@@ -14,7 +14,12 @@ import {
 	type YardHost,
 	type YardInferenceRequest,
 } from "../yard/driver";
-import { AUX_DISPATCH_REASON_KEY, AUX_DISPATCH_REJECTED_KEY } from "./aux-dispatch-rejection";
+import {
+	AUX_DISPATCH_REASON_KEY,
+	AUX_DISPATCH_REJECTED_KEY,
+	AUX_LOOP_ABORTED_KEY,
+	type AuxFatalKey,
+} from "./aux-dispatch-rejection";
 import { defineToolSchema } from "./tool-schema";
 
 /**
@@ -349,7 +354,7 @@ The \`program\` must define \`function* main(input) { ... }\` and return a JSON-
 - \`all(effects, { concurrency?, errors? }?)\` — create a parallel compound effect. \`errors\` is "fail-fast" by default or "settled" (input-ordered \`{ status, value | reason }\` entries); results preserve input order.
 - \`sequence(effects)\` — create an ordered, fail-fast compound effect.
 
-Constructors do not execute work. \`yield\` an effect to suspend the generator; Yard dispatches it and resumes the generator with its result. A failed effect is thrown into the generator as a catchable Error. Plain effect-shaped objects are rejected — only the constructors above create dispatchable effects. All values crossing the boundary must be JSON-compatible.
+Constructors do not execute work. \`yield\` an effect to suspend the generator; Yard dispatches it and resumes the generator with its result. A failed effect is thrown into the generator as a catchable Error — except an \`aux()\` refused because the parent's client session cannot be bound, or aborted because the parent loop was cancelled: either ends the whole run at once (in-flight siblings are cancelled, later children never dispatch even under \`errors: "settled"\`, and no \`try\`/\`catch\` sees it). Plain effect-shaped objects are rejected — only the constructors above create dispatchable effects. All values crossing the boundary must be JSON-compatible.
 
 Choosing the right effect: \`infer()\` is pure text-to-text — the invoked model has NO tools, no filesystem, and sees nothing beyond your \`prompt\` and \`input\`. Asking it to "inspect the repository" or "apply edits" fails structurally; it can only answer from data you hand it. Gather data with \`tool()\` effects and pass it in. Reach for \`aux()\` when the sub-errand itself needs tools plus judgment — an aux agent runs a real tool loop and can read and edit files itself. Rule of thumb: \`aux()\` is the normal unit of substantive work; \`infer()\` structures and synthesizes between stages; \`tool()\` is glue — enumeration up front, verification at the end. If the program's core work is a chain of raw \`tool()\` calls, that work usually belongs inside an \`aux()\` errand instead.
 
@@ -537,17 +542,28 @@ function checkSchemaReply(
 	}
 	return { ok: true, value: parsed };
 }
-
-function fatalDispatchReason(raw: unknown): string | null {
+function fatalDispatchReason(raw: unknown): { reason: string; key: AuxFatalKey } | null {
 	if (raw === null || typeof raw !== "object" || !("content" in raw)) return null;
 	const metadata = (raw as { metadata?: unknown }).metadata;
 	if (metadata === null || typeof metadata !== "object") return null;
 	const record = metadata as Record<string, unknown>;
-	if (record[AUX_DISPATCH_REJECTED_KEY] !== true) return null;
+	const key: AuxFatalKey | null =
+		record[AUX_DISPATCH_REJECTED_KEY] === true
+			? AUX_DISPATCH_REJECTED_KEY
+			: record[AUX_LOOP_ABORTED_KEY] === true
+				? AUX_LOOP_ABORTED_KEY
+				: null;
+	if (key === null) return null;
 	const reason = record[AUX_DISPATCH_REASON_KEY];
-	if (typeof reason === "string" && reason.length > 0) return reason;
+	if (typeof reason === "string" && reason.length > 0) return { reason, key };
 	const content = (raw as { content: unknown }).content;
-	return typeof content === "string" ? content.replace(/^Error:\s*/, "") : "aux dispatch rejected";
+	const fromContent = typeof content === "string" ? content.replace(/^Error:\s*/, "") : "";
+	if (fromContent.length > 0) return { reason: fromContent, key };
+	return {
+		reason:
+			key === AUX_LOOP_ABORTED_KEY ? "auxiliary agent loop was aborted" : "aux dispatch rejected",
+		key,
+	};
 }
 
 /** Build the YardHost that dispatches effects through Bound's dispatch paths. */
@@ -656,12 +672,12 @@ function createYardHost(
 					if (!isNestedYard) await scope.semaphore.acquire();
 					try {
 						const raw = await raceDeadline(Promise.resolve(execute()), scope, `tool "${name}"`);
-						const fatalReason = fatalDispatchReason(raw);
-						if (fatalReason !== null) {
+						const fatalHit = fatalDispatchReason(raw);
+						if (fatalHit !== null) {
 							// No aux can run anywhere in this tree: cancel in-flight
 							// siblings through the shared scope, then end the run
 							// host-side instead of handing the guest a catchable error.
-							const fatal = new YardFatalDispatchError(fatalReason);
+							const fatal = new YardFatalDispatchError(fatalHit.reason, fatalHit.key);
 							if (!scope.abort.signal.aborted) scope.abort.abort(fatal);
 							throw fatal;
 						}
@@ -929,7 +945,7 @@ async function runYard(
 						// ends its own run instead of throwing it into its guest.
 						return {
 							content,
-							metadata: { [AUX_DISPATCH_REJECTED_KEY]: true, [AUX_DISPATCH_REASON_KEY]: message },
+							metadata: { [err.key]: true, [AUX_DISPATCH_REASON_KEY]: message },
 						};
 					}
 					return content;

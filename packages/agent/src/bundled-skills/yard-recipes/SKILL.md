@@ -36,14 +36,11 @@ The unit of substantive work is an **agent**, not a raw tool call.
 Effect results are ordinary JS values inside the program. Two rules:
 
 1. **Never interpolate an object into a string.** The guest throws at the
-   coercion site (`` `${someObject}` `` is always data loss — it would embed
-   `[object Object]`). `JSON.stringify()` the value, or extract the fields
-   you need. `String(x)` is the same trap wearing a helper's uniform —
-   aux/tool results can be structured objects, and `String(result)` /
-   `String(result).slice(0, n)` dies identically (observed live: a
-   well-shaped run built its verdicts input with
-   `String(reviews[i].value).slice(0, 6000)` inside a JSON.stringify'd
-   outer expression and lost the whole program at the synthesis step).
+   coercion site (`` `${someObject}` `` would embed `[object Object]`).
+   `JSON.stringify()` the value, or extract the fields you need. `String(x)`
+   is the same trap: aux/tool results can be structured objects, and
+   `String(result).slice(0, n)` dies identically (observed live: a run lost
+   its whole program at the synthesis step on `String(reviews[i].value)`).
    Truncate AFTER stringify: `JSON.stringify(value).slice(0, n)`.
 2. **`infer()` takes structured data via `request.input`**, not via prompt
    interpolation. The prompt says what to do; `input` carries the data.
@@ -99,7 +96,7 @@ function* main(input) {
 
   // SCATTER: a read-agent surveys each partition. No edits yet.
   const surveys = yield all(
-    input.areas.map((a) => aux("scout", `Survey ${a} for: ${input.goal}. Make NO edits; report findings or say none.`)),
+    pkgs.map((pkg) => aux("scout", `Survey ${pkg} for: ${input.goal}. Make NO edits; report findings or say none.`)),
     { concurrency: 4 },
   );
 
@@ -226,11 +223,8 @@ when the middle rounds depend on what the early rounds find.
 ```js
 function* main(input) {
   const history = [];
-  // Roster FIRST, inside the program: the planner may dispatch ONLY
-  // identities that exist. An invented name fails at dispatch, and with
-  // errors:"settled" the arm burns silently (live run: both discovery
-  // arms dispatched to a nonexistent "repo-scout"; the round returned
-  // nothing but rejections).
+  // Roster FIRST: the planner may dispatch ONLY identities that exist (an
+  // invented name burns silently as a rejection under errors:"settled").
   const roster = String(yield tool("aux", { action: "list" }));
 
   // Seed round: read-only survey of every area.
@@ -240,13 +234,9 @@ function* main(input) {
   );
 
   for (let round = 0; round < input.max_rounds; round++) {
-    // PLAN: the dispatcher decides the next round from actual results.
-    // infer() has no tools — it plans purely from the data handed to it,
-    // which is exactly the discipline a dispatcher should have. This step
-    // is also the run's single point of failure. infer()'s built-in
-    // schema_retries re-ask covers a malformed reply; this outer loop covers
-    // the effect failing outright (live run: a 250s invocation died whole on
-    // one schema violation, before the re-ask existed).
+    // PLAN: infer() has no tools, so it plans purely from the results handed
+    // to it. This step is the run's single point of failure: schema_retries
+    // covers a malformed reply; the outer loop covers the effect failing whole.
     let plan;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -312,6 +302,22 @@ Two notes that make this shape safe at migration scale:
   survive every `yield`; a run lasting days needs no checkpoint
   feature, just a budget that covers it.
 
+## Recipe: isolated write lanes in linked worktrees
+
+When parallel write lanes overlap on shared files or each run a package
+gate, give every lane its own linked worktree. Don't `git clone` into
+`/tmp` and `rm -rf` it after: a clone copies `.git` and `node_modules` and
+burns ~70s per lane. A linked worktree shares the object store:
+
+- Create it: `git worktree add --detach .worktrees/<lane> HEAD`
+  (`.worktrees/` is gitignored).
+- Pass `cwd: ".worktrees/<lane>"` straight to `boundless_read`,
+  `boundless_edit`, `boundless_write`, `boundless_search`, and
+  `boundless_bash` in the lane's errand.
+- Lanes commit locally in their worktree; ONE release errand cherry-picks or
+  applies the reviewed commits onto `main` and runs the gate there.
+- Clean up with `git worktree remove --force .worktrees/<lane>`.
+
 ## Failure modes that waste runs
 
 - **`infer()` asked to act.** It has no tools. It will explain that it
@@ -353,30 +359,22 @@ Two notes that make this shape safe at migration scale:
   reports.
 - **The program ends at the scatter.** Survey results are values in scope
   only inside the program. Returning them raw to your own loop and starting
-  a second Yard discards the pipeline: the gather stage (schema-validated
-  work orders) and the re-scatter must ride the SAME program. Observed
-  live: 13 exhaustive package surveys (~186 KB of ranked candidates with
-  exact files and symbols) returned to the orchestrator; the follow-up
-  implementer was told to "independently inspect" instead, and repo-wide
-  coverage collapsed to two fixes. The rule is about VALUES dying at the
-  program boundary. A STAGED sequence of Yards — survey/implement, then
-  review, then scoped repairs — can be legitimate because the pipeline
-  artifact is the shared worktree (an uncommitted diff survives between
-  runs; a survey report does not), but it is the FALLBACK, not the goal:
-  every return to your loop hand-carries verdicts across the boundary,
-  spends main-thread context on transfer, and offers one more chance to
-  absorb the work yourself. When the later stages depend on earlier
-  results, plan them INSIDE one program instead (see Recipe: dynamic
-  multi-round orchestration). Reserve staged Yards for a genuine operator
-  decision between stages.
+  a second Yard discards the pipeline: the gather stage and the re-scatter
+  must ride the SAME program. Observed live: 13 exhaustive package surveys
+  (~186 KB of ranked candidates) returned to the orchestrator; the
+  follow-up implementer was told to "independently inspect" instead, and
+  coverage collapsed to two fixes. A STAGED sequence of Yards can be
+  legitimate because an uncommitted diff in the worktree survives between
+  runs (a survey report does not), but it is the FALLBACK: every return to
+  your loop hand-carries verdicts across the boundary and invites absorbing
+  the work yourself. Plan dependent stages INSIDE one program (see Recipe:
+  dynamic multi-round orchestration); stage Yards only for a genuine
+  operator decision between stages.
 - **Review after release.** The review gate holds work BEFORE the release
-  errand fires; a reviewer inspecting an already-pushed commit can only fix
-  forward. Sequence: implement (no commit) → review → rework if failed →
-  one release errand ships the approved diff. The commonest cause is the
-  operator's goal ("commit/push when done") pasted verbatim into the
-  implement errand — observed recurring even with this entry in context.
-  "When done" means when the PROGRAM is done; the release instruction
-  rides only in the final errand.
+  errand fires; a reviewer inspecting a pushed commit can only fix forward.
+  Sequence: implement (no commit) → review → rework → one release errand.
+  The commonest cause is the operator's "commit/push when done" pasted into
+  the implement errand; "when done" means when the PROGRAM is done.
 - **"Fulfilled" is not "reported."** An aux errand that runs out of budget
   mid-work returns its last progress note as its result, and `all()` marks
   it fulfilled. The gather stage must treat a findings-free narration ("I'm
@@ -424,38 +422,30 @@ Two notes that make this shape safe at migration scale:
   `all()`/`sequence()` children never dispatch (even under
   `errors: "settled"`), a `try`/`catch` never sees it, and a nested Yard
   ends its parent. Don't wrap aux() in rework loops hoping to outlast it —
-  reattach the session and re-run. Every other aux failure (an errand that
-  completes with an error, a reviewer rejection, a tool error inside the
-  errand, an unknown identity) stays catchable, so retry and rework remain
-  the program's call.
+  reattach the session and re-run. An **aborted aux loop** (the parent turn
+  was cancelled mid-errand) is fatal to the whole Yard tree the same way:
+  siblings abort and no settled wave or catch dispatches the next round of
+  doomed errands. Every other aux failure (an errand that completes with an
+  error, a reviewer rejection, a tool error inside the errand, an unknown
+  identity) stays catchable, so retry and rework remain the program's call.
 - **A missing dependency misclassified.** Two opposite failures, one
-  discipline: classify from EVIDENCE, not disposition. One run, asked for
-  all major languages, shipped only the family whose parser was already
-  installed and framed the narrowing as correctness — there the missing
-  libraries were an errand (add, lock, test), not a scope limit. The same
-  run later reported installation as fundamentally impossible while
-  grammar packages had installed cleanly an hour earlier — there a real
-  environment quirk was misread as a wall. Whether a missing dependency is
-  a boundary is use-case dependent. The rule: reproduce the exact failing
-  command, attempt one alternate route, reconcile with prior evidence in
-  the same effort (earlier successful installs demand an explanation of
-  what differs — they do not by themselves disprove the blocker), and
-  report ground state either way. If the route succeeds, finish the errand:
-  commit the lockfile change and remove scratch state. Checked-in probe
-  evidence obeys the release rule too: regenerate it in the run that ships
-  it. Environments change between attempts — a binding that failed
-  yesterday may load today — and stale copied-forward evidence
-  contradicting the shipped code is a release-blocking defect (observed
-  live: an evidence file recorded a grammar as failing while the same
-  release shipped it parser-backed; the reviewer's live re-probe caught
-  the contradiction).
+  discipline: classify from EVIDENCE, not disposition. One run shipped only
+  the language family whose parser was already installed and framed the
+  narrowing as correctness — the missing libraries were an errand (add,
+  lock, test). The same run later called installation impossible while
+  grammar packages had installed cleanly an hour earlier — a real
+  environment quirk misread as a wall. The rule: reproduce the exact failing
+  command, attempt one alternate route, reconcile with prior evidence (an
+  earlier success demands an explanation of what differs), and report
+  ground state either way. If the route succeeds, finish the errand: commit
+  the lockfile change and remove scratch state. Checked-in probe evidence
+  obeys the release rule too: regenerate it in the run that ships it — stale
+  copied-forward evidence contradicting the shipped code is a
+  release-blocking defect.
 - **Retrying a blocked errand unchanged.** The same blocker returned by
   consecutive runs means the PLAN must change — smaller scope, different
-  route, or a one-command minimal reproduction run as glue to verify the
-  blocker is real — or the blocker goes to the operator. An unchanged
-  retry converts budget into identical status reports. Observed live:
-  three passes returned the same install blocker before the loop was
-  honestly stopped.
+  route, a one-command reproduction to verify the blocker — or the blocker
+  goes to the operator (observed live: three identical install-blocker passes).
 - **A red gate bypassed at release.** `git commit --no-verify` does not fix
   a failing gate; it ships the failure. Observed live: a release used
   --no-verify to get past real lint errors (unused imports and dependencies
@@ -466,19 +456,14 @@ Two notes that make this shape safe at migration scale:
   the worktree state being released, never one inferred from an earlier
   run.
 - **A status invented after a failed read.** A Yard's offloaded result
-  file IS the ground truth; a report written without reading it is
-  confabulation, however plausible it sounds. Observed live: an
-  orchestrator's completed run returned a correctly BLOCKED release in a
-  164 KB offloaded result; two attempts to read it failed (the second, a
-  broad grep, re-offloaded at 261 KB), and the turn ended with a
-  present-tense "the sweep is running through the Yard now" — false when
-  sent — leaving a blocked release and a 36-file dirty worktree
-  unreported. Read the file with NARROW extraction (parse the JSON and
-  print specific keys; tail a bounded range), and if every read fails,
-  say exactly that — "the run completed but I could not extract the
-  result; the file is at <path>" — never a guessed status. A report about
-  a completed run must be grounded in bytes actually read from its
-  result.
+  file IS the ground truth. Observed live: a completed run returned a
+  correctly BLOCKED release in a 164 KB offloaded result; two reads failed,
+  and the turn ended with a false present-tense "the sweep is running
+  through the Yard now", leaving a blocked release and a 36-file dirty
+  worktree unreported. Read the file with NARROW extraction (parse the JSON
+  and print specific keys; tail a bounded range); if every read fails, say
+  "the run completed but I could not extract the result; the file is at
+  <path>" — never a guessed status.
 - **A gate with no track past red.** A statically-shaped program whose LAST
   stage is a review/release gate has nowhere to route a failure: the gate
   correctly blocks, the generator returns, and the run ends with unshipped
