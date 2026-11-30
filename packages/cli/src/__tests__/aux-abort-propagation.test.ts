@@ -118,6 +118,11 @@ describe("aux loop abort propagation", () => {
 
 		expect(backend.callCount).toBe(0);
 		expect(result).toBeDefined();
+		// The aborted outcome rides back typed so the aux tool can mark it fatal
+		// for an enclosing Yard run.
+		expect(result.aborted).toBe(true);
+		expect(result.error).toBeTruthy();
+		expect(result.rejected).toBeUndefined();
 		db.close();
 	});
 });

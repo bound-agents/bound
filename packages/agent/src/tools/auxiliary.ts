@@ -18,7 +18,11 @@ import type {
 	ToolContext,
 	ToolResultWithMetadata,
 } from "../types";
-import { AUX_DISPATCH_REASON_KEY, AUX_DISPATCH_REJECTED_KEY } from "./aux-dispatch-rejection";
+import {
+	AUX_DISPATCH_REASON_KEY,
+	AUX_DISPATCH_REJECTED_KEY,
+	AUX_LOOP_ABORTED_KEY,
+} from "./aux-dispatch-rejection";
 import { defineToolSchema } from "./tool-schema";
 
 /**
@@ -465,6 +469,20 @@ async function handleInvoke(
 					metadata: {
 						aux_thread: threadId,
 						[AUX_DISPATCH_REJECTED_KEY]: true,
+						[AUX_DISPATCH_REASON_KEY]: reason,
+					},
+				};
+			}
+			if (result.aborted) {
+				// The parent loop was cancelled mid-errand. Every later aux in the
+				// same Yard tree would abort the same way, so the typed marker tells
+				// Yard to end the run instead of settling it as a catchable error.
+				const reason = result.error ?? "parent loop was aborted";
+				return {
+					content: `Error: auxiliary agent '${input.name}' was aborted: ${reason}`,
+					metadata: {
+						aux_thread: threadId,
+						[AUX_LOOP_ABORTED_KEY]: true,
 						[AUX_DISPATCH_REASON_KEY]: reason,
 					},
 				};

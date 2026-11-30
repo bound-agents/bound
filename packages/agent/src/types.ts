@@ -68,6 +68,8 @@ export interface ToolContext {
 		error?: string;
 		/** The runner refused to start the errand (e.g. no bindable client session, #295). */
 		rejected?: boolean;
+		/** The errand's loop ended `aborted` because the parent loop was cancelled. */
+		aborted?: boolean;
 	}>;
 	/**
 	 * Yard: lazy accessor for the unified tool registry the current loop
