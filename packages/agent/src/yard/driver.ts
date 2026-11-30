@@ -269,7 +269,12 @@ const BOOTSTRAP_SOURCE = `(() => {
 			return;
 		}
 		if (t === "object") {
-			for (const key of Object.keys(value)) assertJsonCompatible(value[key], what);
+			for (const key of Object.keys(value)) {
+				// JSON.stringify (and detach()) drop undefined-valued properties, so
+				// they are not a compatibility hazard on objects.
+				if (value[key] === undefined) continue;
+				assertJsonCompatible(value[key], what);
+			}
 			return;
 		}
 		throw new Error(what + " must be JSON-compatible (found " + t + ")");

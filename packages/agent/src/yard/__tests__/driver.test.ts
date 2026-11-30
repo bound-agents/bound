@@ -423,6 +423,66 @@ describe("runYardProgram — limits", () => {
 			}),
 		).rejects.toThrow(/JSON/i);
 	});
+
+	it("ignores undefined-valued object fields in infer() requests", async () => {
+		const reqs: unknown[] = [];
+		const out = await runYardProgram({
+			program: `function* main() {
+				return yield infer("m", { prompt: "p", input: undefined, schema: undefined, max_tokens: undefined });
+			}`,
+			host: fakeHost({
+				dispatchInference: async (_model, req) => {
+					reqs.push(req);
+					return "answer";
+				},
+			}),
+		});
+		expect(out.result).toBe("answer");
+		expect(reqs).toEqual([{ prompt: "p" }]);
+	});
+
+	it("ignores nested undefined-valued fields in tool() args", async () => {
+		const calls: unknown[] = [];
+		const out = await runYardProgram({
+			program: `function* main() {
+				return yield tool("t", { a: 1, b: undefined, nested: { c: undefined, d: [1, { e: undefined }] } });
+			}`,
+			host: fakeHost({
+				dispatchTool: async (_name, args) => {
+					calls.push(args);
+					return "ok";
+				},
+			}),
+		});
+		expect(out.result).toBe("ok");
+		expect(calls).toEqual([{ a: 1, nested: { d: [1, {}] } }]);
+	});
+
+	for (const [label, expr] of [
+		["function", "() => 1"],
+		["symbol", "Symbol('s')"],
+		["NaN", "NaN"],
+		["Infinity", "Infinity"],
+		["bigint", "1n"],
+	] as const) {
+		it(`still rejects a ${label} in an object field`, async () => {
+			await expect(
+				runYardProgram({
+					program: `function* main() { return yield tool("t", { a: ${expr} }); }`,
+					host: fakeHost({ dispatchTool: async () => "ok" }),
+				}),
+			).rejects.toThrow(/JSON/i);
+		});
+	}
+
+	it("still rejects undefined array elements", async () => {
+		await expect(
+			runYardProgram({
+				program: 'function* main() { return yield tool("t", { a: [1, undefined] }); }',
+				host: fakeHost({ dispatchTool: async () => "ok" }),
+			}),
+		).rejects.toThrow(/JSON/i);
+	});
 });
 
 describe("runYardProgram — hardened intrinsics", () => {
