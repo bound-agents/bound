@@ -9,6 +9,7 @@ import Python from "../packages/shared/node_modules/tree-sitter-python";
 import Ruby from "../packages/shared/node_modules/tree-sitter-ruby";
 import Rust from "../packages/shared/node_modules/tree-sitter-rust";
 import Swift from "../packages/shared/node_modules/tree-sitter-swift";
+import TypeScriptGrammars from "../packages/shared/node_modules/tree-sitter-typescript";
 
 const grammars = [
 	["bash", Bash, "probe() { :; }"],
@@ -21,6 +22,8 @@ const grammars = [
 	["ruby", Ruby, "class Probe; end"],
 	["rust", Rust, "struct Probe;"],
 	["swift", Swift, "struct Probe {}"],
+	["typescript", TypeScriptGrammars.typescript, "export interface Probe { id: string }"],
+	["tsx", TypeScriptGrammars.tsx, "export const view = <main>Probe</main>;"],
 ] as const;
 
 for (const [name, language, source] of grammars) {

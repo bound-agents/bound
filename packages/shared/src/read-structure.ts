@@ -9,8 +9,10 @@ import Python from "tree-sitter-python";
 import Ruby from "tree-sitter-ruby";
 import Rust from "tree-sitter-rust";
 import Swift from "tree-sitter-swift";
-import ts from "typescript";
+import TypeScriptGrammars from "tree-sitter-typescript";
 import { computeLineHash } from "./hashline";
+
+const { typescript: TypeScript, tsx: Tsx } = TypeScriptGrammars;
 
 export interface StructureSymbol {
 	name: string;
@@ -78,67 +80,150 @@ function extensionForPath(path: string): string | undefined {
 	].find((extension) => lowerPath.endsWith(extension));
 }
 
-function getDeclarationName(node: ts.Node): string | undefined {
-	if (
-		ts.isFunctionDeclaration(node) ||
-		ts.isClassDeclaration(node) ||
-		ts.isInterfaceDeclaration(node) ||
-		ts.isTypeAliasDeclaration(node) ||
-		ts.isEnumDeclaration(node) ||
-		ts.isModuleDeclaration(node)
-	) {
-		return node.name?.getText();
-	}
-	if (ts.isVariableStatement(node)) {
-		const declaration = node.declarationList.declarations[0];
-		return declaration && ts.isIdentifier(declaration.name) ? declaration.name.text : undefined;
-	}
-	return undefined;
+/** Top-level Tree-sitter TypeScript node types whose `name` field is the outline symbol. */
+const TYPESCRIPT_NAMED_DECLARATIONS = new Set([
+	"function_declaration",
+	"generator_function_declaration",
+	"function_signature",
+	"class_declaration",
+	"abstract_class_declaration",
+	"interface_declaration",
+	"type_alias_declaration",
+	"enum_declaration",
+	"internal_module",
+	"module",
+]);
+
+/**
+ * Unquote a string-literal module export name (`export { a as "b-c" }`) to its
+ * contents, matching TypeScript's `element.name.text`. Literals with escape
+ * sequences keep their source text rather than guessing at the cooked value.
+ */
+function exportSpecifierName(node: Parser.SyntaxNode): string {
+	if (node.type !== "string") return node.text;
+	const parts = node.namedChildren;
+	return parts.every((part) => part.type === "string_fragment")
+		? parts.map((part) => part.text).join("")
+		: node.text;
 }
 
-function declarationNames(node: ts.Node): string[] {
-	if (ts.isVariableStatement(node)) {
-		return node.declarationList.declarations.flatMap((declaration) =>
-			ts.isIdentifier(declaration.name) ? [declaration.name.text] : [],
-		);
+function typeScriptDeclarationNames(node: Parser.SyntaxNode): string[] {
+	if (node.type === "export_statement") {
+		// `export default <expression>` (including anonymous function/class
+		// expressions) lands in the `value` field and names nothing.
+		const declaration = node.childForFieldName("declaration");
+		if (declaration) return typeScriptDeclarationNames(declaration);
+		const clause = node.namedChildren.find((child) => child.type === "export_clause");
+		return (clause?.namedChildren ?? []).flatMap((specifier) => {
+			if (specifier.type !== "export_specifier") return [];
+			const name = specifier.childForFieldName("alias") ?? specifier.childForFieldName("name");
+			return name ? [exportSpecifierName(name)] : [];
+		});
 	}
-	if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
-		return node.exportClause.elements.map((element) => element.name.text);
+	if (node.type === "expression_statement") {
+		// The grammar treats a bare `namespace X {}` after another statement as an
+		// expression statement wrapping `internal_module`.
+		const inner = node.namedChild(0);
+		return inner && (inner.type === "internal_module" || inner.type === "module")
+			? typeScriptDeclarationNames(inner)
+			: [];
 	}
-	const name = getDeclarationName(node);
-	return name ? [name] : [];
+	if (node.type === "ambient_declaration") {
+		// `declare global { ... }` has no name node; TypeScript names it `global`.
+		if (node.children.some((child) => child.type === "global")) return ["global"];
+		const declaration = node.namedChildren.find((child) => child.type !== "comment");
+		return declaration ? typeScriptDeclarationNames(declaration) : [];
+	}
+	if (node.type === "lexical_declaration" || node.type === "variable_declaration") {
+		// Destructuring patterns are skipped; only identifier declarators name a symbol.
+		return node.namedChildren.flatMap((declarator) => {
+			if (declarator.type !== "variable_declarator") return [];
+			const name = declarator.childForFieldName("name");
+			return name?.type === "identifier" ? [name.text] : [];
+		});
+	}
+	if (!TYPESCRIPT_NAMED_DECLARATIONS.has(node.type)) return [];
+	const name = node.childForFieldName("name");
+	return name ? [name.text] : [];
 }
 
-function scriptKindForExtension(extension: string): ts.ScriptKind {
-	if (extension === ".tsx") return ts.ScriptKind.TSX;
-	if (extension === ".jsx") return ts.ScriptKind.JSX;
-	if (extension === ".js" || extension === ".mjs" || extension === ".cjs") {
-		return ts.ScriptKind.JS;
+/**
+ * TypeScript-only extensions parse with the `typescript` grammar, which rejects
+ * JSX (matching TypeScript's `.ts` semantics). Every other extension — `.tsx`
+ * and the JavaScript family `.js`/`.mjs`/`.cjs`/`.jsx` — parses with `tsx`,
+ * because JavaScript sources may contain JSX.
+ */
+const TYPESCRIPT_ONLY_EXTENSIONS: ReadonlySet<string> = new Set([
+	".d.mts",
+	".d.cts",
+	".d.ts",
+	".ts",
+]);
+
+/**
+ * `tree-sitter-typescript@0.23.2` predates TypeScript 5.0's `export type * from`
+ * and `export type * as ns from`: it parses the statement as an
+ * `export_statement` whose `type` keyword becomes an `ERROR` node wrapping the
+ * lone anonymous `type` token, with the `*` / `namespace_export` and `source`
+ * string intact. This recognizes exactly that shape so type-only barrels parse
+ * while any other error fails.
+ */
+function isExportTypeStarGrammarGap(node: Parser.SyntaxNode): boolean {
+	if (node.type !== "ERROR" || node.text !== "type") return false;
+	if (node.childCount !== 1 || node.namedChildCount !== 0 || node.child(0)?.type !== "type") {
+		return false;
 	}
-	return ts.ScriptKind.TS;
+	const statement = node.parent;
+	if (statement?.type !== "export_statement") return false;
+	const source = statement.childForFieldName("source");
+	if (source?.type !== "string" || source.hasError) return false;
+	const shape = statement.children.map((child) => child.type);
+	return (
+		(shape.length === 6 || shape.length === 5) &&
+		shape[0] === "export" &&
+		statement.children[1]?.id === node.id &&
+		(shape[2] === "*" || shape[2] === "namespace_export") &&
+		shape[3] === "from" &&
+		statement.children[4]?.id === source.id &&
+		(shape.length === 5 || shape[5] === ";")
+	);
+}
+
+/** True when every ERROR/MISSING node is the `export type *` grammar gap. */
+function hasOnlyTolerableTypeScriptErrors(root: Parser.SyntaxNode): boolean {
+	const pending = [root];
+	let sawError = false;
+	while (pending.length > 0) {
+		const node = pending.pop();
+		if (!node) break;
+		if (node.isMissing) return false;
+		if (node.type === "ERROR") {
+			if (!isExportTypeStarGrammarGap(node)) return false;
+			sawError = true;
+			continue;
+		}
+		for (const child of node.children) {
+			if (child.hasError || child.isMissing) pending.push(child);
+		}
+	}
+	return sawError;
 }
 
 /** Extract supported top-level TypeScript/JavaScript declaration names as source offsets. */
 function extractTypeScriptStructure(source: string, path: string): ExtractedSymbol[] {
 	const extension = extensionForPath(path);
 	if (!extension) return [];
-	const sourceFile = ts.createSourceFile(
-		path,
-		source,
-		ts.ScriptTarget.Latest,
-		true,
-		scriptKindForExtension(extension),
-	);
-	const parseDiagnostics = (
-		sourceFile as ts.SourceFile & { parseDiagnostics: readonly ts.Diagnostic[] }
-	).parseDiagnostics;
-	if (parseDiagnostics.length > 0) throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
-	const symbols: ExtractedSymbol[] = [];
-	for (const statement of sourceFile.statements) {
-		const offset = statement.getStart(sourceFile);
-		for (const name of declarationNames(statement)) symbols.push({ name, offset });
+	const parser = new Parser();
+	parser.setLanguage(TYPESCRIPT_ONLY_EXTENSIONS.has(extension) ? TypeScript : Tsx);
+	const tree = parser.parse(source);
+	if (tree.rootNode.hasError && !hasOnlyTolerableTypeScriptErrors(tree.rootNode)) {
+		throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
 	}
-	return symbols;
+	// Comments are sibling nodes, so a statement's startIndex already skips leading
+	// trivia; decorators are children of the statement, so they anchor it.
+	return tree.rootNode.namedChildren.flatMap((statement) =>
+		typeScriptDeclarationNames(statement).map((name) => ({ name, offset: statement.startIndex })),
+	);
 }
 
 function parserExtractor(
