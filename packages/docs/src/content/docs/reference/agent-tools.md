@@ -18,7 +18,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `task` | Creates and manages deferred, recurring, and event-driven scheduled work. |
 | `cancel` | Cancels scheduled work. |
 | `model_hint` | Changes the model selection for the current task. |
-| `query` | Runs read-only SQL against Bound's database. |
+| `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. |
 | `introspect` | Asks another thread for reflection. |
 | `purge` | Marks distracting or unnecessary messages for context substitution. |
 | `advisory` | Creates and manages operational advisories. |
