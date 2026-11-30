@@ -158,16 +158,31 @@ unchanged.
 
 - **`bms_read`** — read a file from the virtual filesystem in `LINE:HASH|content`
   format (reads up to 2000 lines / 50,000 bytes by default; omit `offset` and `limit`
-  unless paging a larger file, and read multiple known files in parallel).
-- **`bms_write`** — write or overwrite a file (creates parent directories).
+  unless paging a larger file). Pass `paths` to read several files in one call; each
+  file renders as its own `=== path ===` section with the same per-file caps, and a
+  missing file shows an inline `Error:` without failing the others.
+- **`bms_read_structure`** — list a source file's top-level declarations with
+  `LINE:HASH` anchors and no bodies.
+- **`bms_write`** — write or overwrite a file (creates parent directories). Writes are
+  confined to `/home/user`, `/tmp`, and mount points.
 - **`bms_edit`** — apply an array of `LINE:HASH`-anchored edits to a file atomically;
   batch all planned changes to a file into one `edits` array, and edit independent
   files in parallel.
+- **`bms_search`** — grep-style regex search returning `path:line:hash:preview` hits
+  that feed `bms_edit` directly. Scope it with `path` and/or `paths` (the union of the
+  prefixes is searched).
 - **`bms_bash`** — run a command in the sandbox. MCP tools are also reachable as
   commands here.
 
+Every `bms_*` file tool accepts an optional `cwd`. Relative paths resolve against it
+(default `/home/user`); absolute paths are used as given. Host-shaped paths such as
+`C:\...` are rejected. `bms_search` with only `cwd` searches under `cwd`.
+
 On a `boundless` session the same operations are exposed as `boundless_*` tools
 that act on the user's real local working directory instead of the VFS.
+`boundless_read` and `boundless_search` take `paths` for multi-file calls, and the
+`boundless_*` file tools take `cwd` for worktrees and subdirectories. Prefer them over
+`sed`, `grep`, or inline `python` in `boundless_bash` for reading and patching files.
 
 ## MCP-dispatched commands
 

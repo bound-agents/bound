@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { contextFileStaleNote, isContextFile } from "./context-files";
 import { checkDbWrite } from "./db-guard";
-import { formatProvenance } from "./provenance";
+import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import { DISABLED_SANDBOX, guardWriteTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
@@ -29,7 +29,11 @@ async function writeToolImpl(
 		content?: string;
 	};
 
-	const provenance = formatProvenance(hostname, cwd, "boundless_write");
+	// `cwd` only moves where a relative file_path resolves. Every guard below
+	// still validates the resolved target against the SESSION cwd, so the arg
+	// cannot widen write confinement or dodge the system-DB guard.
+	const effectiveCwd = resolveEffectiveCwd(cwd, args.cwd);
+	const provenance = formatProvenance(hostname, effectiveCwd, "boundless_write");
 
 	if (!file_path || typeof file_path !== "string") {
 		const result: ToolResult = {
@@ -59,12 +63,12 @@ async function writeToolImpl(
 		return result;
 	}
 
-	const resolvedPath = isAbsolute(file_path) ? file_path : resolve(cwd, file_path);
+	const resolvedPath = isAbsolute(file_path) ? file_path : resolve(effectiveCwd, file_path);
 
 	// System-DB guard (#207): direct writes to the bound database bypass the
 	// change-log outbox and soft-deletion semantics. Block regardless of the
 	// sandbox state — this is a correctness guard, not a confinement one.
-	const dbDenied = checkDbWrite("boundless_write", file_path, cwd);
+	const dbDenied = checkDbWrite("boundless_write", resolvedPath, cwd);
 	if (dbDenied) {
 		return {
 			content: [provenance, { type: "text", text: dbDenied }],
@@ -72,7 +76,7 @@ async function writeToolImpl(
 		};
 	}
 
-	const writeDenied = guardWriteTarget(TOOL_NAMES.write, file_path, cwd, sandbox);
+	const writeDenied = guardWriteTarget(TOOL_NAMES.write, resolvedPath, cwd, sandbox);
 	if (writeDenied) {
 		return { content: [provenance, { type: "text", text: writeDenied }], isError: true };
 	}
@@ -101,7 +105,7 @@ async function writeToolImpl(
 				text: `Wrote ${byteCount} bytes to ${file_path}`,
 			},
 		];
-		if (isContextFile(file_path, cwd, contextFiles)) {
+		if (isContextFile(resolvedPath, cwd, contextFiles)) {
 			blocks.push({ type: "text", text: contextFileStaleNote(file_path) });
 		}
 

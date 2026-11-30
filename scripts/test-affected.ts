@@ -128,6 +128,20 @@ export function packageDirForFile(file: string): string | null {
 }
 
 /**
+ * True for files inside a package that no package test can observe:
+ * everything under `packages/docs/**` (no unit tests, nothing depends on it)
+ * and Markdown at a package root (`packages/<X>/README.md`,
+ * `packages/<X>/CLAUDE.md`). Markdown below the root stays code-relevant:
+ * tests read package-local docs such as
+ * `src/bundled-skills/bound-reference/references/tools.md` and bundled-skill
+ * `SKILL.md` files, so those still select their package.
+ */
+export function isNonCodePackageFile(file: string): boolean {
+	if (file.startsWith("packages/docs/")) return true;
+	return /^packages\/[^/]+\/[^/]+\.md$/i.test(file);
+}
+
+/**
  * True if any changed file lives under scripts/, meaning the scripts test
  * suite (which guards this selector itself) should run. Kept separate from the
  * package graph because scripts/ is not a workspace package.
@@ -161,6 +175,105 @@ export function gateIgnoreArgs(): string[] {
 	return ["--path-ignore-patterns=**/windows-lowbox-oracle.test.ts"];
 }
 
+/** Worker count for `--parallel`; stays inside the 3-Bun-process ceiling (hook + 2 workers). */
+const GATE_PARALLEL_WORKERS = 2;
+
+export interface TestInvocation {
+	/** Dirs this invocation covers, for logging and failure attribution. */
+	dirs: string[];
+	/** Full argv, starting with "bun". */
+	args: string[];
+}
+
+export interface TestExecutionPlanOptions {
+	isFull: boolean;
+	platform?: NodeJS.Platform;
+}
+
+/**
+ * Per-test timeout mirroring CI (.github/workflows/ci.yml unit-test step):
+ * 30s on Windows, 15s elsewhere. Bun's 5s default produces false timeouts
+ * when the gate runs under commit-time load.
+ */
+export function gateTimeoutArg(platform: NodeJS.Platform): string {
+	return platform === "win32" ? "--timeout=30000" : "--timeout=15000";
+}
+
+/**
+ * Whether a dir's test files may be spread across `--parallel` workers. Same
+ * rule as CI: every Windows package and macOS packages/agent run serially,
+ * because isolated workers there crash or flake timing-sensitive tests.
+ */
+export function isParallelSafeDir(dir: string, platform: NodeJS.Platform): boolean {
+	if (platform === "win32") return false;
+	if (platform === "darwin" && dir === "packages/agent") return false;
+	return true;
+}
+
+/**
+ * Builds the sequence of `bun test` invocations for the gate. Run them in
+ * order and fail if any exits non-zero.
+ *
+ * - Narrowed path (`!isFull`): at most two invocations, both narrowed by
+ *   `--changed=HEAD` — one over the parallel-safe dirs with
+ *   `--parallel=2`, one over the serial dirs.
+ * - Full path (a global file changed): one invocation per dir, so per-dir
+ *   failures stay attributable, each with the platform timeout and
+ *   `--parallel=2` where the dir is parallel-safe.
+ */
+export function buildTestExecutionPlan(
+	testableDirs: string[],
+	options: TestExecutionPlanOptions,
+): TestInvocation[] {
+	const platform = options.platform ?? process.platform;
+	const timeout = gateTimeoutArg(platform);
+	const parallelArg = `--parallel=${GATE_PARALLEL_WORKERS}`;
+	const base = ["bun", "--no-orphans", "test"];
+
+	if (options.isFull) {
+		return testableDirs.map((dir) => ({
+			dirs: [dir],
+			args: [
+				...base,
+				toTestPathArg(dir),
+				...(isParallelSafeDir(dir, platform) ? [parallelArg] : []),
+				timeout,
+				...gateIgnoreArgs(),
+			],
+		}));
+	}
+
+	const parallelDirs = testableDirs.filter((d) => isParallelSafeDir(d, platform));
+	const serialDirs = testableDirs.filter((d) => !isParallelSafeDir(d, platform));
+	const plan: TestInvocation[] = [];
+	if (parallelDirs.length > 0) {
+		plan.push({
+			dirs: parallelDirs,
+			args: [
+				...base,
+				...parallelDirs.map(toTestPathArg),
+				parallelArg,
+				timeout,
+				...gateIgnoreArgs(),
+				"--changed=HEAD",
+			],
+		});
+	}
+	if (serialDirs.length > 0) {
+		plan.push({
+			dirs: serialDirs,
+			args: [
+				...base,
+				...serialDirs.map(toTestPathArg),
+				timeout,
+				...gateIgnoreArgs(),
+				"--changed=HEAD",
+			],
+		});
+	}
+	return plan;
+}
+
 /**
  * True if a package directory contains any test files (files with `.test`,
  * `_test_`, `.spec`, or `_spec_` in the name). Package dirs without test files
@@ -191,6 +304,7 @@ export function determineAffectedPackages(
 
 	const directlyAffected = new Set<string>();
 	for (const file of changedFiles) {
+		if (isNonCodePackageFile(file)) continue;
 		const dir = packageDirForFile(file);
 		if (dir && allDirs.has(dir)) directlyAffected.add(dir);
 	}
@@ -284,67 +398,39 @@ export function run(): void {
 		process.exit(0);
 	}
 
-	if (isFull) {
-		// Global-file change: every package's tests need to run. Bun v1.3.14's
-		// filter mode rejects a list of plain package dirs as "no test files
-		// matched" (per CONTRIBUTING's "Common Gotchas" — tests need
-		// `.test`/`_test_`/`.spec`/`_spec_` in the filename), so iterate per
-		// dir: each `bun test <dir>` walks into `src/__tests__/` and runs
-		// matches. Per-dir exit code is preserved; the partial case (3
-		// packages) is unaffected — it never trips the global-file branch.
-		const env = sanitizedTestEnv();
-		let lastExit = 0;
-		for (const dir of testableDirs) {
-			const proc = Bun.spawnSync(
-				["bun", "--no-orphans", "test", toTestPathArg(dir), ...gateIgnoreArgs()],
-				{
-					cwd: root,
-					env,
-					stdout: "inherit",
-					stderr: "inherit",
-				},
-			);
-			const exitCode = proc.exitCode ?? 1;
-			if (exitCode !== 0) {
-				console.error(`test-affected: ${dir} exited ${exitCode}`);
-				lastExit = exitCode;
-			}
-		}
-		process.exit(lastExit);
-	}
-
-	// Narrow within the selected dirs by import-graph reachability. The dirs come
-	// from the STAGED diff (authoritative for what this commit ships); `--changed`
-	// then drops test files in those dirs that the change cannot reach, which is a
-	// file-level filter the package-level graph walk above cannot express: a
-	// one-line edit in @bound/shared expands to all 12 packages by dependency, but
-	// only a couple of test files actually import the touched module.
+	// Global-file change (`isFull`): every package's tests run, one `bun test
+	// <dir>` per dir so each exit code is attributable, and without the
+	// `--changed` narrowing — when bunfig or the lockfile moves, every test is
+	// in scope regardless of what imports what.
 	//
-	// `--changed` reads the WORKING TREE, not the index, so it is a narrowing
-	// layer and never the gate itself. Partial staging (`git add -p`) leaves the
-	// working tree a superset of the index, so it errs toward running MORE tests.
-	// The global-file branch above deliberately skips it: when bunfig/lockfile
-	// moves, every test is in scope regardless of what imports what.
+	// Otherwise narrow within the selected dirs by import-graph reachability.
+	// The dirs come from the STAGED diff (authoritative for what this commit
+	// ships); `--changed` then drops test files the change cannot reach — a
+	// file-level filter the package-level graph walk cannot express: a one-line
+	// edit in @bound/shared expands to all 12 packages by dependency, but only a
+	// couple of test files import the touched module. `--changed` reads the
+	// WORKING TREE, not the index, so it is a narrowing layer and never the
+	// gate itself; partial staging errs toward running MORE tests. "No test
+	// files are affected" exits 0.
 	//
-	// "no test files are affected" exits 0, so a dir whose tests are all
-	// unreachable is not a failure.
-	const proc = Bun.spawnSync(
-		[
-			"bun",
-			"--no-orphans",
-			"test",
-			...testableDirs.map(toTestPathArg),
-			...gateIgnoreArgs(),
-			"--changed",
-		],
-		{
+	// Both paths take CI's per-test timeout and its `--parallel` rule
+	// (buildTestExecutionPlan), capped at 2 workers.
+	const env = sanitizedTestEnv();
+	let lastExit = 0;
+	for (const invocation of buildTestExecutionPlan(testableDirs, { isFull })) {
+		const proc = Bun.spawnSync(invocation.args, {
 			cwd: root,
-			env: sanitizedTestEnv(),
+			env,
 			stdout: "inherit",
 			stderr: "inherit",
-		},
-	);
-	process.exit(proc.exitCode ?? 1);
+		});
+		const exitCode = proc.exitCode ?? 1;
+		if (exitCode !== 0) {
+			console.error(`test-affected: ${invocation.dirs.join(", ")} exited ${exitCode}`);
+			lastExit = exitCode;
+		}
+	}
+	process.exit(lastExit);
 }
 
 if (import.meta.main) {

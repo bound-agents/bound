@@ -27,8 +27,29 @@ const BINARY_CHECK_BYTES = 8192;
 
 // ─── Zod schemas ────────────────────────────────────────────────────
 
+const DEFAULT_VFS_CWD = "/home/user";
+
+const cwdField = z
+	.string()
+	.optional()
+	.describe(
+		"Sandbox VFS directory that relative paths resolve against (defaults to /home/user). Pass this instead of repeating a long directory prefix.",
+	);
+
 const readSchema = z.object({
-	path: z.string().describe("Absolute sandbox VFS path to read (POSIX-style; not a host path)."),
+	path: z
+		.string()
+		.optional()
+		.describe(
+			"Sandbox VFS path to read (POSIX-style; relative paths resolve against cwd; not a host path). Required unless paths is given.",
+		),
+	paths: z
+		.array(z.string())
+		.optional()
+		.describe(
+			"Several sandbox VFS paths to read in one call; each file renders as its own `=== path ===` section with the same per-file caps.",
+		),
+	cwd: cwdField,
 	offset: z
 		.number()
 		.int()
@@ -46,20 +67,31 @@ const readSchema = z.object({
 });
 
 const readStructureSchema = z.object({
-	path: z.string().describe("Absolute sandbox VFS path to inspect (POSIX-style; not a host path)."),
+	path: z
+		.string()
+		.describe(
+			"Sandbox VFS path to inspect (POSIX-style; relative paths resolve against cwd; not a host path).",
+		),
+	cwd: cwdField,
 });
 
 const writeSchema = z.object({
 	path: z
 		.string()
 		.describe(
-			"Absolute sandbox VFS path to write (POSIX-style, e.g. /home/user/notes.md; not a host path).",
+			"Sandbox VFS path to write (POSIX-style, e.g. /home/user/notes.md; relative paths resolve against cwd; not a host path).",
 		),
+	cwd: cwdField,
 	content: z.string().describe("File content, UTF-8 text."),
 });
 
 const editSchema = z.object({
-	path: z.string().describe("Absolute sandbox VFS path to edit (POSIX-style; not a host path)."),
+	path: z
+		.string()
+		.describe(
+			"Sandbox VFS path to edit (POSIX-style; relative paths resolve against cwd; not a host path).",
+		),
+	cwd: cwdField,
 	edits: z
 		.array(
 			z.object({
@@ -88,7 +120,16 @@ const searchSchema = z.object({
 	path: z
 		.string()
 		.optional()
-		.describe("Optional VFS path prefix to scope the search to. Defaults to the whole filesystem."),
+		.describe(
+			"Optional VFS path prefix to scope the search to (relative paths resolve against cwd). Defaults to cwd when cwd is given, else the whole filesystem.",
+		),
+	paths: z
+		.array(z.string())
+		.optional()
+		.describe(
+			"Several VFS path prefixes or files to search in one call; matches the union of path and paths.",
+		),
+	cwd: cwdField,
 	case_insensitive: z.boolean().optional().describe("Match case-insensitively (default false)."),
 	fixed_strings: z
 		.boolean()
@@ -277,6 +318,27 @@ function hostShapedPathError(path: string): string | null {
 	return null;
 }
 
+type VfsPathResolution = { ok: true; path: string } | { ok: false; error: string };
+
+/**
+ * Resolve a tool-supplied VFS path. Host-shaped paths (backslashes, drive
+ * letters) are rejected before any resolution so they can never be folded
+ * into a junk VFS filename. Absolute POSIX paths pass through untouched;
+ * relative ones resolve against `cwdArg` (itself resolved against
+ * /home/user when relative), defaulting to /home/user.
+ */
+function resolveVfsPath(rawPath: string, cwdArg?: string): VfsPathResolution {
+	const shapeError = hostShapedPathError(rawPath);
+	if (shapeError) return { ok: false, error: shapeError };
+	if (cwdArg !== undefined) {
+		const cwdError = hostShapedPathError(cwdArg);
+		if (cwdError) return { ok: false, error: cwdError };
+	}
+	if (rawPath.startsWith("/")) return { ok: true, path: rawPath };
+	const base = cwdArg ? posix.resolve(DEFAULT_VFS_CWD, cwdArg) : DEFAULT_VFS_CWD;
+	return { ok: true, path: posix.resolve(base, rawPath) };
+}
+
 interface MountPointLister {
 	getMounts?: () => ReadonlyArray<{ mountPoint: string }>;
 }
@@ -315,6 +377,90 @@ function writePathError(fs: IFileSystem, path: string): string | null {
 	return null;
 }
 
+/**
+ * Read one VFS file into hashline form (or an image block pair). Every
+ * failure renders as an `Error: ...` string; the single-path bms_read
+ * returns this value verbatim.
+ */
+async function readVfsFile(
+	fs: IFileSystem,
+	path: string,
+	offset: number,
+	limit: number,
+): Promise<BuiltInToolResult> {
+	let raw: string;
+	try {
+		raw = await fs.readFile(path);
+	} catch (err) {
+		if (isExpectedFsError(err, "ENOENT")) {
+			return `Error: file not found: ${path}`;
+		}
+		if (isExpectedFsError(err, "EISDIR")) {
+			return `Error: path is a directory: ${path}`;
+		}
+		return `Error: ${(err as Error).message}`;
+	}
+
+	// Binary detection: check first 8KB for NUL byte
+	const checkSlice = raw.slice(0, BINARY_CHECK_BYTES);
+	if (checkSlice.includes("\0")) {
+		// Check if this is an image file before rejecting as binary
+		const imageType = detectImageMagicBytes(raw);
+		if (imageType) {
+			const base64Data = Buffer.from(raw, "binary").toString("base64");
+			return [
+				{ type: "text" as const, text: `Image file: ${path}` },
+				{
+					type: "image" as const,
+					source: {
+						type: "base64" as const,
+						media_type: imageType as "image/png" | "image/jpeg" | "image/gif" | "image/webp",
+						data: base64Data,
+					},
+				},
+			];
+		}
+		return "Error: binary content not supported by read tool; use bash with appropriate tooling";
+	}
+
+	// Normalize CRLF for line counting only
+	const normalized = raw.replace(/\r\n/g, "\n");
+	const allLines = normalized.split("\n");
+	// Remove trailing empty line from trailing newline
+	if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
+		allLines.pop();
+	}
+
+	// Apply offset/limit (1-based)
+	const startIdx = offset - 1;
+	const sliced = allLines.slice(startIdx, startIdx + limit);
+
+	// Format as hashline: LINE:HASH|content (hash anchors feed bms_edit)
+	const formatted = sliced.map((line, i) => {
+		const lineNum = startIdx + i + 1;
+		return `${lineNum}:${computeLineHash(line)}|${line}`;
+	});
+
+	// Byte-size trimming: trim trailing lines until <= MAX_BYTES
+	while (formatted.length > 1) {
+		const totalBytes = Buffer.byteLength(formatted.join("\n"), "utf8");
+		if (totalBytes <= MAX_BYTES) break;
+		formatted.pop();
+	}
+
+	const hasMore = startIdx + formatted.length < allLines.length;
+	if (hasMore) {
+		const nextLine = startIdx + formatted.length + 1;
+		formatted.push(`[Use offset=${nextLine} to continue]`);
+	}
+
+	return formatted.join("\n");
+}
+
+function isErrorResult(result: BuiltInToolResult): boolean {
+	return typeof result === "string" && result.startsWith("Error:");
+}
+
 function createReadTool(fs: IFileSystem): BuiltInTool {
 	const jsonSchema = zodToToolParams(readSchema);
 
@@ -328,7 +474,8 @@ function createReadTool(fs: IFileSystem): BuiltInTool {
 				"hash is a stable anchor accepted by bms_edit. " +
 				"Omit offset and limit to read the whole file (up to 2000 lines or 50,000 bytes, whichever is smaller); " +
 				"use offset and limit only to page through larger files. " +
-				"When you need several files, call bms_read for all of them in parallel in one turn.",
+				"Pass `paths` to read several files in one call (one `=== path ===` section each), and `cwd` to resolve relative paths; " +
+				"otherwise call bms_read for all of them in parallel in one turn.",
 			parameters: jsonSchema,
 		},
 	};
@@ -340,7 +487,6 @@ function createReadTool(fs: IFileSystem): BuiltInTool {
 			if (!parsed.ok) return parsed.error;
 			const input = parsed.value;
 
-			const path = input.path;
 			const offset = input.offset ?? 1;
 			const limit = input.limit ?? MAX_LINES;
 
@@ -348,76 +494,52 @@ function createReadTool(fs: IFileSystem): BuiltInTool {
 				return "Error: invalid offset/limit";
 			}
 
-			const shapeError = hostShapedPathError(path);
-			if (shapeError) return shapeError;
+			const multi = input.paths && input.paths.length > 0 ? input.paths : undefined;
 
-			let raw: string;
-			try {
-				raw = await fs.readFile(path);
-			} catch (err) {
-				if (isExpectedFsError(err, "ENOENT")) {
-					return `Error: file not found: ${path}`;
+			if (!multi) {
+				if (input.path === undefined) {
+					return "Error: bms_read requires either path or a non-empty paths array";
 				}
-				if (isExpectedFsError(err, "EISDIR")) {
-					return `Error: path is a directory: ${path}`;
+				const resolved = resolveVfsPath(input.path, input.cwd);
+				if (!resolved.ok) return resolved.error;
+				return readVfsFile(fs, resolved.path, offset, limit);
+			}
+
+			const requested = [...new Set([...(input.path !== undefined ? [input.path] : []), ...multi])];
+			const results = await Promise.all(
+				requested.map(async (raw) => {
+					const resolved = resolveVfsPath(raw, input.cwd);
+					if (!resolved.ok) return { label: raw, result: resolved.error as BuiltInToolResult };
+					return {
+						label: resolved.path,
+						result: await readVfsFile(fs, resolved.path, offset, limit),
+					};
+				}),
+			);
+
+			const sections = results.map(({ label, result }) => ({ label, result }));
+			const allFailed = sections.every((s) => isErrorResult(s.result));
+			if (allFailed) {
+				return [
+					`Error: all ${sections.length} paths failed to read`,
+					...sections.map((s) => `=== ${s.label} ===\n${s.result as string}`),
+				].join("\n\n");
+			}
+
+			const hasImage = sections.some((s) => typeof s.result !== "string");
+			if (!hasImage) {
+				return sections.map((s) => `=== ${s.label} ===\n${s.result as string}`).join("\n\n");
+			}
+
+			const blocks: ContentBlock[] = [];
+			for (const s of sections) {
+				if (typeof s.result === "string") {
+					blocks.push({ type: "text", text: `=== ${s.label} ===\n${s.result}` });
+				} else {
+					blocks.push({ type: "text", text: `=== ${s.label} ===` }, ...s.result);
 				}
-				return `Error: ${(err as Error).message}`;
 			}
-
-			// Binary detection: check first 8KB for NUL byte
-			const checkSlice = raw.slice(0, BINARY_CHECK_BYTES);
-			if (checkSlice.includes("\0")) {
-				// Check if this is an image file before rejecting as binary
-				const imageType = detectImageMagicBytes(raw);
-				if (imageType) {
-					const base64Data = Buffer.from(raw, "binary").toString("base64");
-					return [
-						{ type: "text" as const, text: `Image file: ${path}` },
-						{
-							type: "image" as const,
-							source: {
-								type: "base64" as const,
-								media_type: imageType as "image/png" | "image/jpeg" | "image/gif" | "image/webp",
-								data: base64Data,
-							},
-						},
-					];
-				}
-				return "Error: binary content not supported by read tool; use bash with appropriate tooling";
-			}
-
-			// Normalize CRLF for line counting only
-			const normalized = raw.replace(/\r\n/g, "\n");
-			const allLines = normalized.split("\n");
-			// Remove trailing empty line from trailing newline
-			if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
-				allLines.pop();
-			}
-
-			// Apply offset/limit (1-based)
-			const startIdx = offset - 1;
-			const sliced = allLines.slice(startIdx, startIdx + limit);
-
-			// Format as hashline: LINE:HASH|content (hash anchors feed bms_edit)
-			const formatted = sliced.map((line, i) => {
-				const lineNum = startIdx + i + 1;
-				return `${lineNum}:${computeLineHash(line)}|${line}`;
-			});
-
-			// Byte-size trimming: trim trailing lines until <= MAX_BYTES
-			while (formatted.length > 1) {
-				const totalBytes = Buffer.byteLength(formatted.join("\n"), "utf8");
-				if (totalBytes <= MAX_BYTES) break;
-				formatted.pop();
-			}
-
-			const hasMore = startIdx + formatted.length < allLines.length;
-			if (hasMore) {
-				const nextLine = startIdx + formatted.length + 1;
-				formatted.push(`[Use offset=${nextLine} to continue]`);
-			}
-
-			return formatted.join("\n");
+			return blocks;
 		},
 	};
 }
@@ -436,14 +558,14 @@ function createReadStructureTool(fs: IFileSystem): BuiltInTool {
 		async execute(inputRaw) {
 			const parsed = parseToolInput(readStructureSchema, inputRaw, "bms_read_structure");
 			if (!parsed.ok) return parsed.error;
-			const shapeError = hostShapedPathError(parsed.value.path);
-			if (shapeError) return shapeError;
+			const resolved = resolveVfsPath(parsed.value.path, parsed.value.cwd);
+			if (!resolved.ok) return resolved.error;
 			try {
-				const content = await fs.readFile(parsed.value.path);
+				const content = await fs.readFile(resolved.path);
 				if (isLikelyBinary(content)) {
 					return "Error: binary file is not supported by read_structure";
 				}
-				return formatSourceStructure(content, parsed.value.path);
+				return formatSourceStructure(content, resolved.path);
 			} catch (err) {
 				return `Error: ${(err as Error).message}`;
 			}
@@ -473,7 +595,9 @@ function createWriteTool(fs: IFileSystem): BuiltInTool {
 			if (!parsed.ok) return parsed.error;
 			const input = parsed.value;
 
-			const path = input.path;
+			const resolved = resolveVfsPath(input.path, input.cwd);
+			if (!resolved.ok) return resolved.error;
+			const path = resolved.path;
 			const content = input.content;
 
 			const pathError = writePathError(fs, path);
@@ -525,11 +649,10 @@ function createEditTool(fs: IFileSystem): BuiltInTool {
 			if (!parsed.ok) return parsed.error;
 			const input = parsed.value;
 
-			const path = input.path;
+			const resolved = resolveVfsPath(input.path, input.cwd);
+			if (!resolved.ok) return resolved.error;
+			const path = resolved.path;
 			const edits = input.edits;
-
-			const shapeError = hostShapedPathError(path);
-			if (shapeError) return shapeError;
 
 			// Read file
 			let raw: string;
@@ -663,7 +786,7 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
 			name: "bms_search",
 			description:
 				// biome-ignore lint/suspicious/noTemplateCurlyInString: literal `${line}:${hash}` placeholder text in a tool description
-				"Search file contents in the sandbox filesystem for a regex pattern. Returns grep-style path:line:hash:preview matches (the hash is the line's hashline anchor from bms_read/bms_edit, so a hit can feed bms_edit directly as `${line}:${hash}` with no extra read) with a result cap and bounded previews (long lines are windowed around the match), so it stays safe on large or minified files. Skips vendor/vcs dirs (node_modules, .git, dist, …) and binary files. Prefer this over piping grep through bash — it returns identical results to the host boundless_search.",
+				"Search file contents in the sandbox filesystem for a regex pattern. Returns grep-style path:line:hash:preview matches (the hash is the line's hashline anchor from bms_read/bms_edit, so a hit can feed bms_edit directly as `${line}:${hash}` with no extra read) with a result cap and bounded previews (long lines are windowed around the match), so it stays safe on large or minified files. Skips vendor/vcs dirs (node_modules, .git, dist, …) and binary files. Pass `paths` to search several prefixes in one call and `cwd` to resolve relative ones. Prefer this over piping grep through bash — it returns identical results to the host boundless_search.",
 			parameters: jsonSchema,
 		},
 	};
@@ -675,14 +798,29 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
 			if (!parsed.ok) return parsed.error;
 			const input = parsed.value;
 
-			const prefix = input.path && input.path.length > 0 ? input.path : undefined;
+			const rawScopes = [
+				...(input.path && input.path.length > 0 ? [input.path] : []),
+				...(input.paths ?? []).filter((p) => p.length > 0),
+			];
+			if (rawScopes.length === 0 && input.cwd) rawScopes.push(input.cwd);
+
+			const prefixes: string[] = [];
+			for (const raw of rawScopes) {
+				const resolved = resolveVfsPath(raw, input.cwd);
+				if (!resolved.ok) return resolved.error;
+				prefixes.push(resolved.path);
+			}
 
 			// Enumerate candidate paths (cheap), then read content for the ones that
 			// pass the path/exclude filters. The VFS is in-memory and size-bounded,
 			// so eager reads are acceptable here.
 			const candidates = fs
 				.getAllPaths()
-				.filter((p) => (prefix ? p === prefix || p.startsWith(prefix) : true))
+				.filter((p) =>
+					prefixes.length > 0
+						? prefixes.some((prefix) => p === prefix || p.startsWith(prefix))
+						: true,
+				)
 				.filter((p) => shouldSearchPath(p));
 
 			const files: SearchFileInput[] = [];

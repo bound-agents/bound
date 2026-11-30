@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { formatSourceStructure, isLikelyBinary } from "@bound/shared";
-import { formatProvenance } from "./provenance";
+import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import type { ToolHandler, ToolResult } from "./types";
 
 export function createReadStructureTool(hostname: string): ToolHandler {
@@ -14,7 +14,8 @@ async function readStructureToolImpl(
 	cwd: string,
 ): Promise<ToolResult> {
 	const path = args.path;
-	const provenance = formatProvenance(hostname, cwd, "boundless_read_structure");
+	const effectiveCwdArg = resolveEffectiveCwd(cwd, args.cwd);
+	const provenance = formatProvenance(hostname, effectiveCwdArg, "boundless_read_structure");
 	if (typeof path !== "string") {
 		return {
 			content: [provenance, { type: "text", text: "Error: path is required and must be a string" }],
@@ -22,10 +23,12 @@ async function readStructureToolImpl(
 		};
 	}
 	try {
-		const resolvedCwd = realpathSync(cwd);
-		const requestedPath = isAbsolute(path) ? path : resolve(cwd, path);
+		// Containment is checked against the effective cwd: `cwd` may point the
+		// tool at a worktree, but `..` or a symlink escaping it still fails.
+		const effectiveCwd = realpathSync(effectiveCwdArg);
+		const requestedPath = isAbsolute(path) ? path : resolve(effectiveCwd, path);
 		const resolvedPath = realpathSync(requestedPath);
-		const relativePath = relative(resolvedCwd, resolvedPath);
+		const relativePath = relative(effectiveCwd, resolvedPath);
 		if (
 			relativePath === ".." ||
 			relativePath.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||

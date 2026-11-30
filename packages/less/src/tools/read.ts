@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { formatWithHashes, isLikelyBinary } from "@bound/shared";
 import { checkDbRead } from "./db-guard";
-import { formatProvenance } from "./provenance";
+import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import { type ImageMediaType, TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
 /**
@@ -48,38 +48,23 @@ export function createReadTool(hostname: string): ToolHandler {
 	};
 }
 
-async function readToolImpl(
-	hostname: string,
-	args: Record<string, unknown>,
+/** Outcome of reading one file: content blocks (no provenance) plus an error flag. */
+interface ReadOneOutcome {
+	blocks: ToolResult["content"];
+	isError: boolean;
+}
+
+function readOne(
+	displayPath: string,
 	cwd: string,
-): Promise<ToolResult> {
-	const { file_path, offset, limit } = args as {
-		file_path?: string;
-		offset?: number;
-		limit?: number;
-	};
-
-	const provenance = formatProvenance(hostname, cwd, TOOL_NAMES.read);
-
-	if (!file_path || typeof file_path !== "string") {
-		const result: ToolResult = {
-			content: [
-				provenance,
-				{
-					type: "text",
-					text: "Error: file_path is required and must be a string",
-				},
-			],
-			isError: true,
-		};
-		return result;
-	}
-
-	const resolvedPath = isAbsolute(file_path) ? file_path : resolve(cwd, file_path);
+	offset: number | undefined,
+	limit: number | undefined,
+): ReadOneOutcome {
+	const resolvedPath = isAbsolute(displayPath) ? displayPath : resolve(cwd, displayPath);
 
 	// System-DB guard (#207): reading the raw SQLite file works but races the
 	// WAL and returns bytes, not rows — advise toward `query` without blocking.
-	const dbNote = checkDbRead(file_path, cwd);
+	const dbNote = checkDbRead(displayPath, cwd);
 
 	try {
 		const buffer = readFileSync(resolvedPath);
@@ -87,9 +72,8 @@ async function readToolImpl(
 		if (isLikelyBinary(buffer.subarray(0, 8192).toString("utf8"))) {
 			const imageType = detectImageType(buffer);
 			if (imageType) {
-				const result: ToolResult = {
-					content: [
-						provenance,
+				return {
+					blocks: [
 						{
 							type: "image",
 							source: {
@@ -99,18 +83,17 @@ async function readToolImpl(
 							},
 						},
 					],
+					isError: false,
 				};
-				return result;
 			}
 
-			const binaryBlocks: ToolResult["content"] = [provenance];
+			const binaryBlocks: ToolResult["content"] = [];
 			if (dbNote) binaryBlocks.push({ type: "text", text: dbNote });
 			binaryBlocks.push({
 				type: "text",
-				text: `Binary file: ${file_path} (${buffer.length} bytes)`,
+				text: `Binary file: ${displayPath} (${buffer.length} bytes)`,
 			});
-			const result: ToolResult = { content: binaryBlocks };
-			return result;
+			return { blocks: binaryBlocks, isError: false };
 		}
 
 		const content = buffer.toString("utf-8");
@@ -120,39 +103,105 @@ async function readToolImpl(
 		// addresses lines by these anchors instead of reproducing file text.
 		const hashedContent = formatWithHashes(content, offset ?? 1, limit);
 
-		const blocks: ToolResult["content"] = [provenance];
+		const blocks: ToolResult["content"] = [];
 		if (dbNote) blocks.push({ type: "text", text: dbNote });
 		blocks.push({ type: "text", text: hashedContent });
-
-		const result: ToolResult = { content: blocks };
-		return result;
+		return { blocks, isError: false };
 	} catch (err) {
 		const error = err as NodeJS.ErrnoException;
-		if (error?.code === "ENOENT") {
-			const result: ToolResult = {
-				content: [
-					provenance,
-					{
-						type: "text",
-						text: `Error: ENOENT: no such file or directory: ${file_path}`,
-					},
-				],
-				isError: true,
-			};
-			return result;
+		const text =
+			error?.code === "ENOENT"
+				? `Error: ENOENT: no such file or directory: ${displayPath}`
+				: `Error: ${error?.message || String(err)}`;
+		return { blocks: [{ type: "text", text }], isError: true };
+	}
+}
+
+/**
+ * Batch read: every file renders under a `=== path ===` header. Consecutive
+ * text sections coalesce into one block separated by blank lines; an image
+ * flushes the pending text, then lands as its own header + image pair. One
+ * failing path reports inline and does not fail the batch.
+ */
+function readMany(
+	paths: string[],
+	cwd: string,
+	offset: number | undefined,
+	limit: number | undefined,
+): ReadOneOutcome {
+	const blocks: ToolResult["content"] = [];
+	let pending: string[] = [];
+	const flush = () => {
+		if (pending.length > 0) {
+			blocks.push({ type: "text", text: pending.join("\n\n") });
+			pending = [];
 		}
-		const result: ToolResult = {
-			content: [
-				provenance,
-				{
-					type: "text",
-					text: `Error: ${error?.message || String(err)}`,
-				},
-			],
-			isError: true,
-		};
+	};
+	let failures = 0;
+	for (const p of paths) {
+		const outcome = readOne(p, cwd, offset, limit);
+		if (outcome.isError) failures++;
+		const header = `=== ${p} ===`;
+		const texts: string[] = [];
+		for (const block of outcome.blocks) {
+			if (block.type === "text") {
+				texts.push(block.text);
+			} else {
+				pending.push([header, ...texts].join("\n"));
+				texts.length = 0;
+				flush();
+				blocks.push(block);
+			}
+		}
+		if (texts.length > 0) pending.push([header, ...texts].join("\n"));
+	}
+	flush();
+	return { blocks, isError: failures === paths.length };
+}
+
+async function readToolImpl(
+	hostname: string,
+	args: Record<string, unknown>,
+	cwd: string,
+): Promise<ToolResult> {
+	const { file_path, paths, offset, limit } = args as {
+		file_path?: string;
+		paths?: unknown;
+		offset?: number;
+		limit?: number;
+	};
+
+	const effectiveCwd = resolveEffectiveCwd(cwd, args.cwd);
+	const provenance = formatProvenance(hostname, effectiveCwd, TOOL_NAMES.read);
+	const fail = (text: string): ToolResult => ({
+		content: [provenance, { type: "text", text }],
+		isError: true,
+	});
+
+	if (paths !== undefined) {
+		if (
+			!Array.isArray(paths) ||
+			paths.length === 0 ||
+			!paths.every((p) => typeof p === "string" && p.length > 0)
+		) {
+			return fail("Error: paths must be a non-empty array of path strings");
+		}
+		const list =
+			typeof file_path === "string" && file_path.length > 0 ? [file_path, ...paths] : paths;
+		const outcome = readMany(list as string[], effectiveCwd, offset, limit);
+		const result: ToolResult = { content: [provenance, ...outcome.blocks] };
+		if (outcome.isError) result.isError = true;
 		return result;
 	}
+
+	if (!file_path || typeof file_path !== "string") {
+		return fail("Error: file_path is required and must be a string");
+	}
+
+	const outcome = readOne(file_path, effectiveCwd, offset, limit);
+	const result: ToolResult = { content: [provenance, ...outcome.blocks] };
+	if (outcome.isError) result.isError = true;
+	return result;
 }
 
 export const readTool: ToolHandler = createReadTool("unknown");

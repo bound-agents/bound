@@ -73,3 +73,34 @@ export function checkDbCommand(command: string): string | null {
 		"(direct SQLite writes bypass soft-deletion and sync triggers). Proceeding anyway."
 	);
 }
+
+/**
+ * Shell file-substitute patterns: commands that slice or patch files through
+ * the shell when the file tools would do it without regenerating file text.
+ * Each pattern names a clear read/edit idiom; plain commands (echo, ls, git,
+ * bun test, `cat /tmp/x`, `cmd > /tmp/x.log`) never match.
+ */
+const SHELL_FILE_SUBSTITUTE_PATTERNS: readonly RegExp[] = [
+	/\bsed\s+-n\b/,
+	/\bsed\s+-i\b/,
+	/\bperl\s+(?:-[^\s]+\s+)*(?:-\w*i\b|-0777\w*\b)/,
+	/\bpython3?\s+(?:-\s*<<|-c\b)[\s\S]*(?:(?<!\bsys\.std(?:out|err))\.write\(|write_text\()/,
+	// `>>?(?!>)` keeps the redirect token atomic: a plain `>{1,2}` can give
+	// back its second `>` and slip the target past the temp-dir lookahead.
+	/(?:^|[;&|]\s*)cat\s*>>?(?!>)\s*(?!\/tmp\/|\/private\/tmp\/|\/var\/folders\/|\/dev\/|\$TMPDIR\b|\$\{TMPDIR\}|\s)[^\s;|]+/m,
+];
+
+/** Advisory prepended to shell output when {@link checkShellFileSubstitute} fires. */
+export const SHELL_FILE_SUBSTITUTE_HINT =
+	"[tool-hint] Prefer boundless_read (supports paths[] + cwd), boundless_search (supports paths[] + cwd), boundless_edit, and boundless_write over shell sed/cat/python file slicing or patching — they keep LINE:HASH anchors in context without regenerating full file text.";
+
+/**
+ * Shell file-substitute nudge: returns a one-line advisory when the command
+ * slices or patches files through sed/perl/python/cat, null otherwise.
+ * Warn-only — the command still runs.
+ */
+export function checkShellFileSubstitute(command: string): string | null {
+	return SHELL_FILE_SUBSTITUTE_PATTERNS.some((re) => re.test(command))
+		? SHELL_FILE_SUBSTITUTE_HINT
+		: null;
+}

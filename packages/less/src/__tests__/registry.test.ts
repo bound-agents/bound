@@ -62,11 +62,14 @@ describe("buildToolSet", () => {
 
 		const params = readTool.function.parameters as Record<string, unknown>;
 		expect(params.type).toBe("object");
-		expect(params.required).toContain("file_path");
+		// file_path and paths are alternatives, so neither is schema-required.
+		expect(params.required).toEqual([]);
 		expect(params.properties).toBeDefined();
 
-		const properties = params.properties as Record<string, { description?: string }>;
+		const properties = params.properties as Record<string, { description?: string; type?: string }>;
 		expect(properties.file_path).toBeDefined();
+		expect(properties.paths?.type).toBe("array");
+		expect(properties.cwd?.type).toBe("string");
 		expect(properties.offset).toBeDefined();
 		expect(properties.limit).toBeDefined();
 		expect(readTool.function.description).toContain("Omit offset and limit");
@@ -75,7 +78,7 @@ describe("buildToolSet", () => {
 		expect(properties.limit?.description).toContain("omit");
 	});
 
-	it("exposes only path for boundless_read_structure", () => {
+	it("exposes path and optional cwd for boundless_read_structure", () => {
 		const { tools } = buildToolSet({ hostname: "localhost" });
 		const structure = tools.find((t) => t.function.name === "boundless_read_structure");
 		expect(structure).toBeDefined();
@@ -84,7 +87,7 @@ describe("buildToolSet", () => {
 			properties: Record<string, unknown>;
 		};
 		expect(params.required).toEqual(["path"]);
-		expect(Object.keys(params.properties)).toEqual(["path"]);
+		expect(Object.keys(params.properties)).toEqual(["path", "cwd"]);
 	});
 
 	it("describes every registered read-structure language", () => {
