@@ -55,10 +55,14 @@ payload matches a `payload_match` substring. The heartbeat task is uncancellable
 by design.
 
 ### `query`
-Execute a **read-only** `SELECT` or an allowlisted read-only `PRAGMA` against the
-database. This is the primary way to verify claims against ground truth — prefer
-it over trusting a summary. `LIMIT 1000` is auto-appended to SELECTs. Writes,
-`ATTACH`, and the `PRAGMA x = y` assignment form are rejected.
+Execute one **read-only** statement against the database: `SELECT`,
+`WITH ... SELECT` (including `WITH RECURSIVE`), `EXPLAIN`, `VALUES`, or a
+read-only `PRAGMA`. This is the primary way to verify claims against ground
+truth — prefer it over trusting a summary. The query runs on a separate
+read-only SQLite connection and returns TSV, capped at 1,000 rows (the cap
+stops iteration, so no `LIMIT` is appended). Writes (including `RETURNING`
+and CTE-prefixed writes), DDL, `ATTACH`, multiple statements, the
+`PRAGMA x = y` assignment form, and parenthesized setter pragmas are rejected.
 
 ### `purge`
 Create a purge record targeting message IDs (or the last N messages of a thread).

@@ -1,22 +1,16 @@
-import type Database from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { ToolContext } from "../../types.js";
 import { createQueryTool } from "../query.js";
 
-let db: Database;
-let ctx: ToolContext;
-
-beforeAll(() => {
-	const dbPath = join(tmpdir(), `query-test-${randomBytes(4).toString("hex")}.db`);
-	const sqlite = require("bun:sqlite");
-	db = new sqlite.Database(dbPath);
-	applySchema(db);
-
-	ctx = {
+function makeCtx(db: Database): ToolContext {
+	return {
 		db,
 		siteId: "test-site",
 		eventBus: {
@@ -33,15 +27,42 @@ beforeAll(() => {
 		threadId: "test-thread",
 		taskId: "test-task",
 	};
+}
+
+function seedScratch(db: Database): void {
+	db.exec("CREATE TABLE scratch (a INTEGER NOT NULL)");
+	db.exec("INSERT INTO scratch (a) VALUES (1), (2), (3)");
+}
+
+function lines(result: unknown): string[] {
+	return (result as string).split("\n").filter((line) => line);
+}
+
+let tmpDir: string;
+let fileDb: Database;
+let memDb: Database;
+
+beforeAll(() => {
+	tmpDir = mkdtempSync(join(tmpdir(), `query-test-${randomBytes(4).toString("hex")}-`));
+	fileDb = new Database(join(tmpDir, "query.db"));
+	fileDb.exec("PRAGMA journal_mode = WAL");
+	applySchema(fileDb);
+	seedScratch(fileDb);
+
+	memDb = new Database(":memory:");
+	applySchema(memDb);
+	seedScratch(memDb);
 });
 
 afterAll(() => {
-	db.close();
+	fileDb.close();
+	memDb.close();
+	cleanupTmpDirSync(tmpDir);
 });
 
 describe("Query Tool", () => {
 	it("should reject missing sql parameter", async () => {
-		const tool = createQueryTool(ctx);
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({});
 
 		expect(result).toContain("Error");
@@ -49,25 +70,20 @@ describe("Query Tool", () => {
 	});
 
 	it("should handle SQL with = character (AC2.2)", async () => {
-		const tool = createQueryTool(ctx);
-		// This test verifies the main AC2.2 requirement: sql with = doesn't mispars
-		// Use a query that works on existing schema
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "SELECT type FROM sqlite_master WHERE type = 'table' LIMIT 1",
 		});
 
-		// Should return TSV output (header + rows), not an error about =
 		expect(result).not.toContain("Error");
-		// Result should be a string (TSV format)
 		expect(typeof result).toBe("string");
-		// Should have header line
-		const lines = (result as string).split("\n").filter((line) => line);
-		expect(lines.length).toBeGreaterThan(0);
-		expect(lines[0]).toBe("type");
+		const out = lines(result);
+		expect(out.length).toBeGreaterThan(0);
+		expect(out[0]).toBe("type");
 	});
 
 	it("should reject INSERT queries", async () => {
-		const tool = createQueryTool(ctx);
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "INSERT INTO hosts (id, site_id) VALUES ('x', 'y')",
 		});
@@ -76,7 +92,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should reject PRAGMA assignment form", async () => {
-		const tool = createQueryTool(ctx);
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "PRAGMA journal_mode = WAL",
 		});
@@ -86,7 +102,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should accept read-only PRAGMA", async () => {
-		const tool = createQueryTool(ctx);
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "PRAGMA table_info(hosts)",
 		});
@@ -96,55 +112,194 @@ describe("Query Tool", () => {
 	});
 
 	it("should return TSV format for SELECT results", async () => {
-		const tool = createQueryTool(ctx);
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "SELECT name FROM sqlite_master WHERE type='table' LIMIT 5",
 		});
 
 		expect(result).not.toContain("Error");
-		// TSV output should have header line
-		const lines = (result as string).split("\n").filter((line) => line);
-		expect(lines.length).toBeGreaterThan(0);
-		expect(lines[0]).toBe("name");
+		const out = lines(result);
+		expect(out.length).toBeGreaterThan(0);
+		expect(out[0]).toBe("name");
 	});
 
 	it("should reject unknown PRAGMA", async () => {
-		const tool = createQueryTool(ctx);
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "PRAGMA unknown_pragma_xyz",
 		});
 
-		expect(result).toContain("Error");
-		expect(result).toContain("allowlist");
+		expect(result).toStartWith("Error:");
 	});
 
-	it("should auto-append LIMIT 1000 to SELECT without LIMIT", async () => {
-		const tool = createQueryTool(ctx);
-		// Query without LIMIT - should auto-append
+	it("should run SELECT without LIMIT", async () => {
+		const tool = createQueryTool(makeCtx(fileDb));
 		const result = await tool.execute({
 			sql: "SELECT name FROM sqlite_master WHERE type='table'",
 		});
 
 		expect(result).not.toContain("Error");
-		// Should succeed - the LIMIT is applied internally
-		expect(typeof result).toBe("string");
+		expect(lines(result)[0]).toBe("name");
 	});
 
 	it("should handle empty query string", async () => {
-		const tool = createQueryTool(ctx);
-		const result = await tool.execute({
-			sql: "",
-		});
+		const tool = createQueryTool(makeCtx(fileDb));
+		const result = await tool.execute({ sql: "" });
 
 		expect(result).toContain("Error");
 	});
 
 	it("should handle whitespace-only query", async () => {
-		const tool = createQueryTool(ctx);
-		const result = await tool.execute({
-			sql: "   \n\t  ",
-		});
+		const tool = createQueryTool(makeCtx(fileDb));
+		const result = await tool.execute({ sql: "   \n\t  " });
 
 		expect(result).toContain("Error");
+	});
+
+	it("should reject comment-only query", async () => {
+		const tool = createQueryTool(makeCtx(fileDb));
+		const result = await tool.execute({ sql: "-- nothing\n/* here */" });
+
+		expect(result).toBe("Error: no SQL query provided");
+	});
+
+	it("should see rows committed on the writable connection after a previous call", async () => {
+		const tool = createQueryTool(makeCtx(fileDb));
+		fileDb.exec("CREATE TABLE live_view (v INTEGER)");
+		try {
+			fileDb.exec("INSERT INTO live_view (v) VALUES (7)");
+			expect(await tool.execute({ sql: "SELECT v FROM live_view" })).toBe("v\n7\n");
+			fileDb.exec("INSERT INTO live_view (v) VALUES (8)");
+			expect(await tool.execute({ sql: "SELECT v FROM live_view ORDER BY v" })).toBe("v\n7\n8\n");
+		} finally {
+			fileDb.exec("DROP TABLE live_view");
+		}
+	});
+});
+
+const variants: Array<[string, () => Database]> = [
+	["file-backed WAL database", () => fileDb],
+	["in-memory database", () => memDb],
+];
+
+describe.each(variants)("Query Tool on %s", (_label, getDb) => {
+	const run = (sql: string) => createQueryTool(makeCtx(getDb())).execute({ sql });
+
+	it("returns TSV rows for WITH ... SELECT", async () => {
+		const result = await run(
+			"WITH cte AS (SELECT a FROM scratch WHERE a > 1) SELECT a FROM cte ORDER BY a",
+		);
+		expect(result).toBe("a\n2\n3\n");
+	});
+
+	it("returns bounded WITH RECURSIVE rows", async () => {
+		const result = await run(
+			"WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT x FROM cnt",
+		);
+		expect(result).toBe("x\n1\n2\n3\n4\n5\n");
+	});
+
+	it("stops an unbounded WITH RECURSIVE generator at 1000 rows", async () => {
+		const result = await run(
+			"WITH RECURSIVE inf(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM inf) SELECT x FROM inf",
+		);
+		const out = lines(result);
+		expect(out[0]).toBe("x");
+		expect(out.length).toBe(1001);
+		expect(out[1000]).toBe("1000");
+	});
+
+	it.each([
+		"-- leading comment\nSELECT a FROM scratch ORDER BY a",
+		"/* block */ SELECT a FROM scratch ORDER BY a",
+		"SELECT a FROM scratch ORDER BY a -- trailing comment",
+		"SELECT a FROM scratch ORDER BY a;",
+		"SELECT a FROM scratch ORDER BY a; -- trailing comment",
+		"-- lead\n/* lead */ WITH c AS (SELECT a FROM scratch) SELECT a FROM c ORDER BY a;",
+		"WITH c AS (SELECT a FROM scratch) SELECT a FROM c ORDER BY a -- trailing",
+	])("accepts comments and a trailing semicolon: %s", async (sql) => {
+		expect(await run(sql)).toBe("a\n1\n2\n3\n");
+	});
+
+	it("applies the row cap independently of an inner CTE LIMIT", async () => {
+		const result = await run("WITH c AS (SELECT 1 AS one LIMIT 1) SELECT one FROM c");
+		expect(result).toBe("one\n1\n");
+	});
+
+	it("accepts VALUES", async () => {
+		expect(await run("VALUES (1), (2)")).toBe("column1\n1\n2\n");
+	});
+
+	it("accepts EXPLAIN QUERY PLAN", async () => {
+		const result = await run("EXPLAIN QUERY PLAN SELECT a FROM scratch");
+		expect(result).not.toStartWith("Error");
+		expect(lines(result)[0]).toContain("detail");
+	});
+
+	it("accepts PRAGMA journal_mode inspection", async () => {
+		const result = await run("PRAGMA journal_mode");
+		expect(result).not.toStartWith("Error");
+		expect(lines(result)[0]).toBe("journal_mode");
+	});
+
+	it("accepts PRAGMA user_version inspection", async () => {
+		expect(lines(await run("PRAGMA user_version"))[0]).toBe("user_version");
+	});
+
+	it.each([
+		"INSERT INTO scratch (a) VALUES (99)",
+		"INSERT INTO scratch (a) VALUES (99) RETURNING *",
+		"WITH c AS (SELECT 1) DELETE FROM scratch",
+		"WITH c AS (SELECT 1) DELETE FROM scratch RETURNING *",
+		"WITH c AS (SELECT 1) INSERT INTO scratch (a) SELECT 99 FROM c",
+		"WITH c AS (SELECT 1) UPDATE scratch SET a = a + 100",
+		"UPDATE scratch SET a = 0 RETURNING a",
+		"DELETE FROM scratch RETURNING *",
+		"CREATE TEMP TABLE tmp_x (a INTEGER)",
+		"CREATE TABLE created_x (a INTEGER)",
+		"DROP TABLE scratch",
+		"ATTACH DATABASE ':memory:' AS aux",
+		"BEGIN",
+		"PRAGMA user_version = 42",
+		"PRAGMA journal_mode = DELETE",
+		"PRAGMA locking_mode(EXCLUSIVE)",
+		"PRAGMA wal_autocheckpoint(10)",
+		"PRAGMA query_only(OFF)",
+		"PRAGMA wal_checkpoint",
+		"SELECT 1; DELETE FROM scratch",
+		"SELECT 1; SELECT 2",
+		"SELECT 1;;",
+	])("rejects %s and leaves the database unmutated", async (sql) => {
+		const db = getDb();
+		const before = {
+			rows: db.query("SELECT a FROM scratch ORDER BY a").all(),
+			userVersion: db.query("PRAGMA user_version").get(),
+			journalMode: db.query("PRAGMA journal_mode").get(),
+		};
+
+		const result = await run(sql);
+		expect(result).toStartWith("Error:");
+
+		expect(db.query("SELECT a FROM scratch ORDER BY a").all()).toEqual(before.rows);
+		expect(db.query("PRAGMA user_version").get()).toEqual(before.userVersion);
+		expect(db.query("PRAGMA journal_mode").get()).toEqual(before.journalMode);
+		expect(
+			db.query("SELECT name FROM sqlite_master WHERE name IN ('created_x', 'tmp_x')").all(),
+		).toEqual([]);
+
+		// The writable connection is still writable afterward.
+		db.exec("INSERT INTO scratch (a) VALUES (500)");
+		db.exec("DELETE FROM scratch WHERE a = 500");
+	});
+
+	it("reports specific rejection reasons", async () => {
+		expect(await run("SELECT 1; SELECT 2")).toBe("Error: multiple SQL statements are not allowed");
+		expect(await run("INSERT INTO scratch (a) VALUES (1)")).toBe(
+			"Error: only read-only queries and read-only PRAGMAs that return rows are allowed",
+		);
+		expect(await run("DELETE FROM scratch RETURNING *")).toBe("Error: statement is not read-only");
+		expect(await run("PRAGMA user_version = 42")).toBe(
+			"Error: PRAGMA assignment (=) is not permitted; read-only form only",
+		);
 	});
 });
