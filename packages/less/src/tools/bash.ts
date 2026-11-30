@@ -74,8 +74,8 @@ async function trySandboxedViaLowbox(
 	sandbox: ResolvedSandboxConfig,
 	logger?: BashEventLogger,
 	testNamespace?: string,
-): Promise<SandboxSpawnResult | null> {
-	if (process.platform !== "win32") return null;
+): Promise<SandboxSpawnResult | { unavailable: string }> {
+	if (process.platform !== "win32") return { unavailable: "not win32" };
 	try {
 		const proc = await spawnLowbox(command, cwd, policyCwd, shell, sandbox, testNamespace);
 		logger?.info("sandbox_spawn", {
@@ -91,7 +91,7 @@ async function trySandboxedViaLowbox(
 			cwd,
 			reason: err instanceof Error ? err.message : String(err),
 		});
-		return null;
+		return { unavailable: err instanceof Error ? err.message : String(err) };
 	}
 }
 
@@ -123,7 +123,7 @@ async function spawnForBash(
 			logger,
 			testNamespace,
 		);
-		if (lowbox) return { proc: lowbox };
+		if (!("unavailable" in lowbox)) return { proc: lowbox };
 		if (sandbox.onUnavailable === "passthrough") {
 			logger?.warn("sandbox_passthrough", {
 				cwd,
@@ -136,7 +136,7 @@ async function spawnForBash(
 			};
 		}
 		throw new Error(
-			'Filesystem sandbox unavailable (AppContainer lowbox unavailable); refusing to run the command unsandboxed. Set sandbox.onUnavailable to "passthrough" only for an explicit unsandboxed fallback.',
+			`Filesystem sandbox unavailable (AppContainer lowbox unavailable: ${lowbox.unavailable.trim()}); refusing to run the command unsandboxed. Set sandbox.onUnavailable to "passthrough" only for an explicit unsandboxed fallback.`,
 		);
 	}
 

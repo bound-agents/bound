@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "lowbox-posix-sh.hpp"
 
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -505,7 +506,8 @@ bool parseInheritedHandle(const std::wstring& value, HANDLE& handle) {
 
 bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd,
 	std::wstring& shell, std::wstring& shellFlag, std::wstring& command, std::wstring& network,
-	std::vector<std::wstring>& writable, std::vector<std::wstring>& gitProtected, std::wstring& namespaceValue) {
+	std::vector<std::wstring>& writable, std::vector<std::wstring>& gitProtected,
+	std::vector<std::wstring>& readonly, std::vector<std::wstring>& shellArgs, std::wstring& namespaceValue) {
 	if (argc < 2 || std::wstring(argv[1]) != L"spawn") return false;
 	for (int i = 2; i < argc; i += 2) {
 		if (i + 1 >= argc) return false;
@@ -520,6 +522,8 @@ bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd
 		else if (flag == L"--network") network = value;
 		else if (flag == L"--writable") writable.push_back(value);
 		else if (flag == L"--git-protected") gitProtected.push_back(value);
+		else if (flag == L"--readonly") readonly.push_back(value);
+		else if (flag == L"--shell-arg") shellArgs.push_back(value);
 		else if (flag == L"--test-namespace") namespaceValue = value;
 		else return false;
 	}
@@ -1505,6 +1509,75 @@ bool closeWatcherLowboxHandles(HANDLE& childHandle, HANDLE& jobHandle,
 	return closed;
 }
 
+// Opens one non-inheritable handle per path listed in pinsPath (one UTF-8 path per line). The
+// handles omit FILE_SHARE_DELETE, so while they are open no process can delete, rename, or
+// replace the pinned entries. A missing pins file or a vanished path pins nothing.
+bool openGitPins(const std::wstring& pinsPath, std::vector<Handle>& pins) {
+	std::ifstream input(pinsPath, std::ios::binary);
+	if (!input) return true;
+	for (std::string line; std::getline(input, line);) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty()) continue;
+		const std::wstring path = wide(line);
+		Handle pin;
+		// FILE_READ_DATA is required: an attributes-only handle is exempt from share-mode checks,
+		// so it would not block a delete or rename at all.
+		pin.value = CreateFileW(path.c_str(), FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (pin.value == INVALID_HANDLE_VALUE) {
+			pin.value = nullptr;
+			const DWORD error = GetLastError();
+			if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+			return false;
+		}
+		pins.push_back(std::move(pin));
+	}
+	return true;
+}
+// Writes the pin list for one spawn: each existing protected surface, every ancestor component of
+// it up to the volume root, and the immediate entries of protected directories (existing hooks).
+bool writeGitPins(const std::wstring& pinsPath, const std::vector<std::wstring>& gitProtected) {
+	std::ofstream output(pinsPath, std::ios::binary | std::ios::trunc);
+	if (!output) return false;
+	std::vector<std::wstring> written;
+	const auto emit = [&](const std::wstring& path) {
+		std::wstring lowered = path;
+		for (auto& ch : lowered) ch = static_cast<wchar_t>(towlower(ch));
+		for (const auto& seen : written) {
+			if (seen == lowered) return;
+		}
+		written.push_back(lowered);
+		output << utf8(path) << "\n";
+	};
+	for (const auto& raw : gitProtected) {
+		const std::wstring path = fullPath(raw);
+		const DWORD attributes = GetFileAttributesW(path.c_str());
+		if (path.empty() || attributes == INVALID_FILE_ATTRIBUTES) continue;
+		emit(path);
+		// Pin every ancestor (.git, <commondir>\worktrees, the commondir, up past the writable root):
+		// `ren .git x && mkdir .git` or `ren worktrees w2 && mkdir worktrees\<name>` would otherwise
+		// swap in an attacker-controlled config or commondir pointer beside the pinned children.
+		std::wstring parent = path;
+		while (parent.size() > 3 && parent.back() == L'\\') parent.pop_back();
+		for (size_t slash = parent.find_last_of(L'\\'); slash != std::wstring::npos && slash > 2;
+			slash = parent.find_last_of(L'\\', slash - 1)) {
+			const std::wstring container = parent.substr(0, slash);
+			if (GetFileAttributesW(container.c_str()) != INVALID_FILE_ATTRIBUTES) emit(container);
+		}
+		if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+		WIN32_FIND_DATAW entry{};
+		HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &entry);
+		if (find == INVALID_HANDLE_VALUE) continue;
+		do {
+			const std::wstring name = entry.cFileName;
+			if (name == L"." || name == L"..") continue;
+			emit(path + L"\\" + name);
+		} while (FindNextFileW(find, &entry));
+		FindClose(find);
+	}
+	return output.good();
+}
+
 int runCleanupWatcher(const std::wstring& journalPath, DWORD ownerPid,
 	ULONGLONG expectedOwnerCreationTime, HANDLE jobHandle, HANDLE childHandle, HANDLE controlRead,
 	HANDLE reportWrite, HANDLE readyEvent, HANDLE authorityEvent, HANDLE authorityArmedEvent) {
@@ -1551,6 +1624,11 @@ int runCleanupWatcher(const std::wstring& journalPath, DWORD ownerPid,
 	if (!activateAuthorityJournalWatcher(journalPath, watcherPid, watcherCreationTime)) {
 		return failWatcher(L"activateAuthorityJournalWatcher");
 	}
+	// Pin protected Git surfaces before arming: these handles omit FILE_SHARE_DELETE, so the
+	// kernel's share check rejects every delete, rename, or move-over of them (even via a
+	// parent's FILE_DELETE_CHILD) for as long as the sandboxed job lives.
+	std::vector<Handle> pins;
+	if (!openGitPins(journalPath + L".pins", pins)) return failWatcher(L"openGitPins");
 	if (!SetEvent(authorityArmedEvent)) return failWatcher(L"SetEvent(authority-armed)");
 	HANDLE lifecycleSignals[] = {childHandle, owner.value};
 	bool terminateJob = false;
@@ -1603,6 +1681,8 @@ int runCleanupWatcher(const std::wstring& journalPath, DWORD ownerPid,
 		return failWatcher(L"GetExitCodeProcess(child)");
 	}
 	if (!waitForJobTreeDeath(jobHandle, childHandle, INFINITE)) return failWatcher(L"waitForJobTreeDeath");
+	pins.clear();
+	DeleteFileW((journalPath + L".pins").c_str());
 	DWORD childPid = GetProcessId(childHandle);
 	ULONGLONG childCreationTime = 0;
 	const bool jobTreeDeathProof = childPid != 0 && processCreationTime(childHandle, childCreationTime);
@@ -1631,9 +1711,18 @@ int runCleanupWatcher(const std::wstring& journalPath, DWORD ownerPid,
 	return 0;
 }
 
+void traceStage(const wchar_t* stage) {
+	wchar_t path[MAX_PATH]{};
+	if (!GetEnvironmentVariableW(L"BOUND_LOWBOX_TRACE", path, MAX_PATH)) return;
+	std::ofstream out(path, std::ios::app | std::ios::binary);
+	out << GetTickCount64() << " " << utf8(stage) << "\n";
+}
+
 WatcherStartResult startCleanupWatcher(const std::wstring& executable, const std::wstring& journalPath,
 	const std::wstring& profileName, HANDLE jobHandle, HANDLE childProcess, HANDLE& watcherProcess) {
+	traceStage(L"sw-enter");
 	AuthorityRecoveryLock transferLock(journalPath);
+	traceStage(L"sw-locked");
 	if (!transferLock) return {WatcherStartOutcome::FailedPreTransfer, GetLastError()};
 	Handle controlRead;
 	Handle controlWrite;
@@ -1816,7 +1905,9 @@ WatcherStartResult startCleanupWatcher(const std::wstring& executable, const std
 	if (!processCreationTime(watcherProcess, watcherCreationTime)) {
 		return cancelPreTransferWatcherAndObserve(GetLastError());
 	}
+	traceStage(L"sw-spawned");
 	const DWORD readyWait = WaitForSingleObject(readyEvent.value, LOWBOX_WATCHER_TIMEOUT_MS);
+	traceStage(L"sw-ready");
 	if (readyWait != WAIT_OBJECT_0) {
 		const DWORD readyError = readyWait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
 		return cancelPreTransferWatcherAndObserve(readyError);
@@ -1833,6 +1924,7 @@ WatcherStartResult startCleanupWatcher(const std::wstring& executable, const std
 	}
 	const DWORD authorityWait =
 		WaitForSingleObject(authorityArmedEvent.value, LOWBOX_WATCHER_TIMEOUT_MS);
+	traceStage(L"sw-armed");
 	if (authorityWait != WAIT_OBJECT_0) {
 		const DWORD authorityError = authorityWait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
 		return observeFailedArmedWait(authorityError);
@@ -2101,8 +2193,9 @@ constexpr DWORD nullDeviceAppContainerAccess = FILE_GENERIC_READ | FILE_GENERIC_
 constexpr DWORD mountManagerAppContainerAccess = FILE_GENERIC_EXECUTE;
 // List-only rights an AppContainer needs on each ancestor of a granted root so path resolution
 // (GetLongPathNameW, getcwd) can walk it. No inheritance: children of the ancestor are untouched.
-constexpr DWORD ancestorTraverseAccess =
-	FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+// FILE_LIST_DIRECTORY is deliberately absent: the sandbox may resolve a path through an
+// ancestor such as %USERPROFILE% or Documents but not enumerate its siblings.
+constexpr DWORD ancestorTraverseAccess = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 std::vector<std::wstring> missingGrants;
 
@@ -2235,83 +2328,698 @@ int reportHostGrants(const HostGrants& grants) {
 	return ok ? 0 : 3;
 }
 
-// Grants the profile list-only access on one ancestor of a writable root, in place (O(1), no
-// descendant walk). Ancestors the caller cannot WRITE_DAC (C:\, C:\Users on a default install) are
-// recorded as missing grants rather than failing the spawn: commands that never resolve the full
-// path still work, and the operator sees which directory blocks git.
-void grantAncestorTraverse(const std::wstring& path, PSID sid, const std::wstring& sidString,
-	PSID allApplicationPackages, AclScope& scope) {
-	if (scopeHasPath(scope, path) || isReparsePoint(path)) return;
-	Handle file;
-	if (!openForDacl(path, READ_CONTROL, file)) {
-		missingGrants.push_back(L"ancestor:" + path);
-		return;
+// ---------------------------------------------------------------------------------------------
+// Persistent capability grants (#355, #356).
+//
+// Writable roots, read-only roots, config-file reads, ancestor traversal, and the Git control
+// surface are stamped ONCE with ACEs for stable capability SIDs derived from fixed names
+// (DeriveCapabilitySidsFromName). Every spawn's lowbox token carries the base capability plus
+// one capability per writable root it is allowed, so a warm spawn reads DACLs, finds the stamp,
+// and writes nothing: the SetNamedSecurityInfoW subtree walk happens on first use of a root
+// only. Stamps are recorded in a ledger under %LOCALAPPDATA%\bound\lowbox and removed by
+// `bound-lowbox revoke-grants`. No per-spawn ACL state exists, so a crashed helper leaves
+// nothing to recover beyond the profile itself.
+// ---------------------------------------------------------------------------------------------
+
+// FILE_DELETE_CHILD lets the sandbox unlink hardlinked files (bun's install cache) whose own
+// DACL never inherited DELETE from the workspace. Protected Git surfaces are pinned instead.
+constexpr DWORD writableRootAccess =
+	FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+constexpr DWORD readonlyRootAccess = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+// Traverse without listing: enough to open a known child by name. Used for ancestors of
+// config files so %USERPROFILE% and %USERPROFILE%\.config are not listable through them.
+constexpr DWORD traverseOnlyAccess = FILE_TRAVERSE | SYNCHRONIZE;
+constexpr DWORD inheritAll = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+unsigned aclWrites = 0;
+
+struct Capability {
+	std::wstring name;
+	std::vector<unsigned char> storage;
+	PSID sid = nullptr;
+	std::wstring sidString;
+};
+
+using DeriveCapabilitySidsFromNameFn = BOOL(WINAPI*)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
+
+bool deriveCapability(const std::wstring& name, Capability& out) {
+	static DeriveCapabilitySidsFromNameFn derive = reinterpret_cast<DeriveCapabilitySidsFromNameFn>(
+		GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "DeriveCapabilitySidsFromName"));
+	if (!derive) {
+		SetLastError(ERROR_PROC_NOT_FOUND);
+		return false;
 	}
-	PACL dacl = nullptr;
-	PSECURITY_DESCRIPTOR descriptor = nullptr;
-	if (GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
-		nullptr, &descriptor) != ERROR_SUCCESS) {
-		missingGrants.push_back(L"ancestor:" + path);
-		return;
+	PSID* groups = nullptr;
+	PSID* caps = nullptr;
+	DWORD groupCount = 0, capCount = 0;
+	if (!derive(name.c_str(), &groups, &groupCount, &caps, &capCount)) return false;
+	bool ok = capCount > 0;
+	if (ok) {
+		const DWORD length = GetLengthSid(caps[0]);
+		out.storage.resize(length);
+		ok = CopySid(length, out.storage.data(), caps[0]) != FALSE;
+		out.sid = out.storage.data();
 	}
-	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
-	if (daclGrantsSid(dacl, allApplicationPackages, ancestorTraverseAccess)) return;
-	Handle writable;
-	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) {
-		missingGrants.push_back(L"ancestor:" + path);
-		return;
-	}
-	SECURITY_DESCRIPTOR_CONTROL control{};
-	DWORD revision{};
-	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
-		missingGrants.push_back(L"ancestor:" + path);
-		return;
-	}
-	EXPLICIT_ACCESS_W access{};
-	access.grfAccessPermissions = ancestorTraverseAccess;
-	access.grfAccessMode = GRANT_ACCESS;
-	access.grfInheritance = NO_INHERITANCE;
-	access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-	access.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-	access.Trustee.ptstrName = static_cast<LPWSTR>(sid);
-	PACL next = nullptr;
-	if (SetEntriesInAclW(1, &access, dacl, &next) != ERROR_SUCCESS) {
-		missingGrants.push_back(L"ancestor:" + path);
-		return;
-	}
-	const bool written = writeDaclInPlace(writable, next, control);
-	LocalFree(next);
-	if (!written) {
-		missingGrants.push_back(L"ancestor:" + path);
-		return;
-	}
-	auto record = std::make_unique<SavedSecurity>();
-	record->path = path;
-	record->removeAceOnly = true;
-	record->sidString = sidString;
-	scope.saved.push_back(std::move(record));
+	for (DWORD i = 0; i < groupCount; ++i) LocalFree(groups[i]);
+	for (DWORD i = 0; i < capCount; ++i) LocalFree(caps[i]);
+	LocalFree(groups);
+	LocalFree(caps);
+	if (!ok) return false;
+	LPWSTR text = nullptr;
+	if (!ConvertSidToStringSidW(out.sid, &text)) return false;
+	out.sidString = text;
+	LocalFree(text);
+	out.name = name;
+	return true;
 }
 
-bool grantAncestorsOfRoots(const std::vector<std::wstring>& roots, PSID sid, AclScope& scope) {
-	std::vector<unsigned char> allApplicationPackagesStorage;
-	PSID allApplicationPackages = nullptr;
-	if (!createWellKnownSidBuffer(WinBuiltinAnyPackageSid, allApplicationPackagesStorage,
-		allApplicationPackages)) return false;
-	LPWSTR sidText = nullptr;
-	if (!ConvertSidToStringSidW(sid, &sidText)) return false;
-	const std::wstring sidString = sidText;
-	LocalFree(sidText);
-	for (const auto& raw : roots) {
-		std::wstring path = fullPath(raw);
-		while (path.size() > 3 && path.back() == L'\\') path.pop_back();
-		for (size_t slash = path.find_last_of(L'\\'); slash != std::wstring::npos && slash >= 2;
-			slash = path.find_last_of(L'\\', slash - 1)) {
-			const std::wstring ancestor = path.substr(0, slash == 2 ? 3 : slash);
-			grantAncestorTraverse(ancestor, sid, sidString, allApplicationPackages, scope);
-			if (slash == 2) break;
+std::wstring lowerPath(std::wstring path) {
+	while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+	for (auto& ch : path) ch = static_cast<wchar_t>(towlower(ch));
+	return path;
+}
+
+std::wstring rootCapabilityName(const std::wstring& canonical) {
+	unsigned long long hash = 1469598103934665603ULL;
+	for (wchar_t ch : lowerPath(canonical)) {
+		hash ^= static_cast<unsigned long long>(ch);
+		hash *= 1099511628211ULL;
+	}
+	wchar_t text[17]{};
+	swprintf_s(text, L"%016llx", hash);
+	const std::wstring prefix = testNamespace.empty() ? L"bound.lowbox." : L"bound.lowbox." + testNamespace + L".";
+	return prefix + L"root." + text;
+}
+
+std::wstring baseCapabilityName() {
+	return testNamespace.empty() ? L"bound.lowbox.base" : L"bound.lowbox." + testNamespace + L".base";
+}
+
+std::wstring envValue(const wchar_t* name) {
+	wchar_t buffer[32768]{};
+	const DWORD length = GetEnvironmentVariableW(name, buffer, 32768);
+	if (!length || length >= 32768) return {};
+	return std::wstring(buffer, length);
+}
+
+std::wstring grantsLedgerPath() {
+	std::wstring base = envValue(L"LOCALAPPDATA");
+	if (base.empty()) return {};
+	base += L"\\bound";
+	CreateDirectoryW(base.c_str(), nullptr);
+	base += L"\\lowbox";
+	CreateDirectoryW(base.c_str(), nullptr);
+	return base + (testNamespace.empty() ? L"\\grants.ledger" : L"\\grants-" + testNamespace + L".ledger");
+}
+
+bool appendLedger(const std::wstring& line) {
+	const std::wstring path = grantsLedgerPath();
+	if (path.empty()) return false;
+	std::ofstream ledger(path, std::ios::app | std::ios::binary);
+	ledger << utf8(line) << "\n";
+	return ledger.good();
+}
+
+// Expands 8.3 short components (C:\PROGRA~1, C:\Users\LUCA~1) so a short alias cannot slip a
+// broad container past the comparison below. A path that does not exist is returned unchanged.
+std::wstring longPath(const std::wstring& path) {
+	const DWORD needed = GetLongPathNameW(path.c_str(), nullptr, 0);
+	if (!needed) return path;
+	std::wstring out(needed, L'\0');
+	const DWORD written = GetLongPathNameW(path.c_str(), out.data(), needed);
+	if (!written || written >= needed) return path;
+	out.resize(written);
+	return out;
+}
+
+// Broad containers are never stamped: an inheritable grant there opens far more than a
+// workspace, and the one-time propagation would walk the whole profile or volume. A path that
+// is a listed container or any parent of one (%USERPROFILE%\AppData, C:\Users) is broad.
+// %LOCALAPPDATA%\bound and everything beneath it is denied outright: the grants ledger lives
+// there, and its PROTECT lines restore an arbitrary SDDL onto an arbitrary path at revoke time.
+bool isBroadContainer(const std::wstring& canonical) {
+	const std::wstring path = lowerPath(longPath(canonical));
+	if (path.size() <= 3) return true;
+	const auto coversListed = [&](const std::wstring& listed) {
+		return listed == path || listed.rfind(path + L"\\", 0) == 0;
+	};
+	const wchar_t* names[] = {L"USERPROFILE", L"SystemRoot", L"ProgramFiles", L"ProgramFiles(x86)",
+		L"ProgramData", L"LOCALAPPDATA", L"APPDATA", L"PUBLIC"};
+	for (const auto* name : names) {
+		const std::wstring value = envValue(name);
+		if (!value.empty() && coversListed(lowerPath(longPath(fullPath(value))))) return true;
+	}
+	const std::wstring localAppData = envValue(L"LOCALAPPDATA");
+	if (!localAppData.empty()) {
+		const std::wstring ledgerRoot = lowerPath(longPath(fullPath(localAppData + L"\\bound")));
+		if (path == ledgerRoot || path.rfind(ledgerRoot + L"\\", 0) == 0) return true;
+	}
+	return coversListed(lowerPath(longPath(systemDrive() + L"\\Users")));
+}
+
+bool isAppPackageSid(PSID sid) {
+	const SID_IDENTIFIER_AUTHORITY* authority = GetSidIdentifierAuthority(sid);
+	const SID_IDENTIFIER_AUTHORITY appPackage = SECURITY_APP_PACKAGE_AUTHORITY;
+	return authority && memcmp(authority, &appPackage, sizeof(appPackage)) == 0;
+}
+
+bool hasExplicitAce(PACL dacl, PSID sid, DWORD mask, BYTE aceType, BYTE inheritFlags) {
+	if (!dacl) return false;
+	for (DWORD index = 0; index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) continue;
+		const auto* header = static_cast<ACE_HEADER*>(raw);
+		if (header->AceType != aceType || (header->AceFlags & INHERITED_ACE)) continue;
+		if ((header->AceFlags & inheritAll) != inheritFlags) continue;
+		const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+		if (EqualSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)), sid) &&
+			(ace->Mask & mask) == mask) return true;
+	}
+	return false;
+}
+
+// Re-applies (add) or strips (remove) the inherited copy of sid's ACE on every descendant of
+// directory, one handle at a time through SetKernelObjectSecurity, which never walks on its own.
+// Reparse points (junctions, symlinks, mount points) are neither modified nor entered, and a
+// protected DACL ends the walk below it, so a junction planted inside a writable root cannot
+// carry a stamp or a revoke onto files outside it. Unwritable descendants are counted, not fatal.
+void propagateInheritedAce(const std::wstring& directory, PSID sid, DWORD mask, bool add,
+	unsigned& failures) {
+	WIN32_FIND_DATAW entry{};
+	HANDLE find = FindFirstFileExW((directory + L"\\*").c_str(), FindExInfoBasic, &entry,
+		FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+	if (find == INVALID_HANDLE_VALUE) {
+		if (GetLastError() != ERROR_FILE_NOT_FOUND) ++failures;
+		return;
+	}
+	do {
+		const std::wstring name = entry.cFileName;
+		if (name == L"." || name == L"..") continue;
+		if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+		const std::wstring path = directory + L"\\" + name;
+		Handle file;
+		if (!openForDacl(path, READ_CONTROL | WRITE_DAC, file)) {
+			++failures;
+			continue;
+		}
+		// Re-check on the handle: a junction swapped in after enumeration is skipped, not followed.
+		BY_HANDLE_FILE_INFORMATION info{};
+		if (!GetFileInformationByHandle(file.value, &info)) {
+			++failures;
+			continue;
+		}
+		if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+		const bool isDirectory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		PACL dacl = nullptr;
+		PSECURITY_DESCRIPTOR descriptor = nullptr;
+		if (GetSecurityInfo(file.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+			&dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+			++failures;
+			continue;
+		}
+		std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+		SECURITY_DESCRIPTOR_CONTROL control{};
+		DWORD revision{};
+		if (!dacl || !GetSecurityDescriptorControl(descriptor, &control, &revision)) continue;
+		// A protected DACL inherits nothing; its subtree inherits from it, so the walk stops there.
+		const bool isProtected = (control & SE_DACL_PROTECTED) != 0;
+		const DWORD capacity = dacl->AclSize + static_cast<DWORD>(sizeof(ACCESS_ALLOWED_ACE) + GetLengthSid(sid));
+		std::vector<unsigned char> storage(capacity);
+		PACL next = reinterpret_cast<PACL>(storage.data());
+		bool ok = InitializeAcl(next, capacity, ACL_REVISION) != FALSE;
+		bool changed = false;
+		for (DWORD index = 0; ok && index < dacl->AceCount; ++index) {
+			void* raw = nullptr;
+			if (!GetAce(dacl, index, &raw)) {
+				ok = false;
+				break;
+			}
+			const auto* header = static_cast<ACE_HEADER*>(raw);
+			if ((header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
+				(header->AceFlags & INHERITED_ACE) &&
+				EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart), sid)) {
+				changed = true;
+				continue;
+			}
+			ok = AddAce(next, ACL_REVISION, MAXDWORD, raw, header->AceSize) != FALSE;
+		}
+		if (ok && add && !isProtected) {
+			const BYTE flags = static_cast<BYTE>(INHERITED_ACE | (isDirectory ? inheritAll : 0));
+			ok = AddAccessAllowedAceEx(next, ACL_REVISION, flags, mask, sid) != FALSE;
+			changed = true;
+		}
+		if (!ok || (changed && !writeDaclInPlace(file.value, next, control))) {
+			++failures;
+			continue;
+		}
+		if (isDirectory && !isProtected) propagateInheritedAce(path, sid, mask, add, failures);
+	} while (FindNextFileW(find, &entry));
+	FindClose(find);
+}
+
+// True when any descendant of directory is a reparse point. Enumeration never enters one.
+bool subtreeHasReparsePoint(const std::wstring& directory) {
+	WIN32_FIND_DATAW entry{};
+	HANDLE find = FindFirstFileExW((directory + L"\\*").c_str(), FindExInfoBasic, &entry,
+		FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+	if (find == INVALID_HANDLE_VALUE) return false;
+	bool found = false;
+	do {
+		const std::wstring name = entry.cFileName;
+		if (name == L"." || name == L"..") continue;
+		if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) found = true;
+		else if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) found = subtreeHasReparsePoint(directory + L"\\" + name);
+	} while (!found && FindNextFileW(find, &entry));
+	FindClose(find);
+	return found;
+}
+
+// Writes an inheritable root DACL. SetNamedSecurityInfoW propagation follows junctions inside the
+// subtree (oracle: "first stamp does not propagate through a junction"), so a subtree holding any
+// reparse point is written by handle and walked by propagateInheritedAce, which skips them.
+bool writeInheritableRoot(const std::wstring& path, HANDLE file, PACL next,
+	SECURITY_DESCRIPTOR_CONTROL control, PSID sid, DWORD mask, bool add) {
+	if (!subtreeHasReparsePoint(path)) {
+		const DWORD status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+			DACL_SECURITY_INFORMATION, nullptr, nullptr, next, nullptr);
+		SetLastError(status);
+		return status == ERROR_SUCCESS;
+	}
+	if (!writeDaclInPlace(file, next, control | SE_DACL_AUTO_INHERITED)) return false;
+	unsigned skipped = 0;
+	propagateInheritedAce(path, sid, mask, add, skipped);
+	return true;
+}
+
+// Adds one explicit ACE for cap on path unless an identical stamp is already present; an\n// inheritable stamp goes through writeInheritableRoot. Returns false with GetLastError set.
+bool stampAce(const std::wstring& path, const Capability& cap, DWORD mask, DWORD inheritance,
+	ACCESS_MODE mode = GRANT_ACCESS) {
+	Handle file;
+	if (!openForDacl(path, READ_CONTROL, file)) return false;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	DWORD status = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+		&dacl, nullptr, &descriptor);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	const BYTE aceType = mode == DENY_ACCESS ? ACCESS_DENIED_ACE_TYPE : ACCESS_ALLOWED_ACE_TYPE;
+	const BYTE flags = inheritance == NO_INHERITANCE ? 0 : static_cast<BYTE>(inheritAll);
+	if (hasExplicitAce(dacl, cap.sid, mask, aceType, flags)) return true;
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	EXPLICIT_ACCESS_W access{};
+	access.grfAccessPermissions = mask;
+	access.grfAccessMode = mode;
+	access.grfInheritance = inheritance;
+	access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	access.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+	access.Trustee.ptstrName = static_cast<LPWSTR>(cap.sid);
+	PACL next = nullptr;
+	status = SetEntriesInAclW(1, &access, dacl, &next);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> nextGuard(next, &LocalFree);
+	if (!appendLedger(std::wstring(mode == DENY_ACCESS ? L"DENY\t" : L"ACE\t") + cap.sidString + L"\t" +
+		(flags ? L"1" : L"0") + L"\t" + path)) {
+		SetLastError(ERROR_WRITE_FAULT);
+		return false;
+	}
+	++aclWrites;
+	Handle writable;
+	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) return false;
+	if (flags) return writeInheritableRoot(path, writable, next, control, cap.sid, mask, true);
+	return writeDaclInPlace(writable, next, control);
+}
+
+// Grants cap `mask` on every ancestor of path (non-inheritable). Ancestors already open to ALL
+// APPLICATION PACKAGES (setup-host's C:\ and C:\Users) are skipped; failures become
+// missingGrants entries instead of failing the spawn.
+void stampAncestors(const std::wstring& rawPath, const Capability& cap, DWORD mask,
+	PSID allApplicationPackages) {
+	std::wstring path = fullPath(rawPath);
+	while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+	for (size_t slash = path.find_last_of(L'\\'); slash != std::wstring::npos && slash >= 2;
+		slash = path.find_last_of(L'\\', slash - 1)) {
+		const std::wstring ancestor = path.substr(0, slash == 2 ? 3 : slash);
+		if (!isReparsePoint(ancestor)) {
+			Handle file;
+			PACL dacl = nullptr;
+			PSECURITY_DESCRIPTOR descriptor = nullptr;
+			bool open = false;
+			if (openForDacl(ancestor, READ_CONTROL, file) &&
+				GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+					nullptr, &descriptor) == ERROR_SUCCESS) {
+				open = daclGrantsSid(dacl, allApplicationPackages, mask) || daclGrantsSid(dacl, cap.sid, mask);
+			}
+			if (descriptor) LocalFree(descriptor);
+			if (!open && !stampAce(ancestor, cap, mask, NO_INHERITANCE)) {
+				missingGrants.push_back(L"ancestor:" + ancestor);
+			}
+		}
+		if (slash == 2) break;
+	}
+}
+
+// User-level CLI configuration that tools read before touching the workspace. Git for Windows
+// aborts with exit 128 on an existing but unreadable global config (#356); gh, bun and npm
+// likewise read these on start. Only files that exist are granted, read-only, non-inheritable.
+// GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME and GH_CONFIG_DIR are honoured.
+std::vector<std::wstring> userConfigCandidates() {
+	std::vector<std::wstring> out;
+	const std::wstring profileDir = envValue(L"USERPROFILE");
+	const std::wstring xdg = envValue(L"XDG_CONFIG_HOME");
+	const std::wstring configHome = !xdg.empty() ? xdg : (profileDir.empty() ? L"" : profileDir + L"\\.config");
+	const std::wstring gitGlobal = envValue(L"GIT_CONFIG_GLOBAL");
+	if (!gitGlobal.empty()) out.push_back(gitGlobal);
+	else if (!profileDir.empty()) out.push_back(profileDir + L"\\.gitconfig");
+	if (!configHome.empty()) {
+		for (const wchar_t* leaf : {L"config", L"ignore", L"attributes"}) {
+			out.push_back(configHome + L"\\git\\" + leaf);
+		}
+		out.push_back(configHome + L"\\.bunfig.toml");
+	}
+	const std::wstring ghDir = envValue(L"GH_CONFIG_DIR");
+	const std::wstring appData = envValue(L"APPDATA");
+	const std::wstring ghBase = !ghDir.empty() ? ghDir : (appData.empty() ? L"" : appData + L"\\GitHub CLI");
+	if (!ghBase.empty()) {
+		out.push_back(ghBase + L"\\config.yml");
+		out.push_back(ghBase + L"\\hosts.yml");
+	}
+	if (!profileDir.empty()) {
+		out.push_back(profileDir + L"\\.bunfig.toml");
+		out.push_back(profileDir + L"\\.npmrc");
+	}
+	return out;
+}
+
+void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
+	for (const auto& raw : userConfigCandidates()) {
+		const std::wstring path = fullPath(raw);
+		if (path.empty()) continue;
+		const DWORD attributes = GetFileAttributesW(path.c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+		if (containsReparsePoint(path)) {
+			missingGrants.push_back(L"config:" + path);
+			continue;
+		}
+		stampAncestors(path, base, traverseOnlyAccess, allApplicationPackages);
+		if (!stampAce(path, base, FILE_GENERIC_READ, NO_INHERITANCE)) {
+			missingGrants.push_back(L"config:" + path);
 		}
 	}
+}
+
+// Persistent protection for one Git control surface (.git/config, .git/hooks, …). The DACL is
+// made protected: inherited ACEs are copied explicitly except app-package/capability ACEs that
+// carry write rights, and the base capability gets read/execute (inheritable on directories).
+// The original DACL is saved to the ledger so revoke-grants restores it. A surface that already
+// carries this shape is left untouched.
+bool protectGitSurfacePersistent(const std::wstring& rawPath, const Capability& base) {
+	const std::wstring path = fullPath(rawPath);
+	const DWORD attributes = GetFileAttributesW(path.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES) return true;
+	if (path.empty() || containsReparsePoint(path)) {
+		SetLastError(ERROR_ACCESS_DENIED);
+		return false;
+	}
+	const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+		nullptr, nullptr, &dacl, nullptr, &descriptor);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	const BYTE readFlags = directory ? static_cast<BYTE>(inheritAll) : 0;
+	bool writableByPackage = false;
+	for (DWORD index = 0; dacl && index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return false;
+		const auto* header = static_cast<ACE_HEADER*>(raw);
+		if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+		const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+		if (isAppPackageSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart))) &&
+			(ace->Mask & protectedGitWriteMask) != 0) writableByPackage = true;
+	}
+	if ((control & SE_DACL_PROTECTED) && !writableByPackage &&
+		hasExplicitAce(dacl, base.sid, readonlyRootAccess, ACCESS_ALLOWED_ACE_TYPE, readFlags)) {
+		return true;
+	}
+	if (directory) {
+		// Validates the hooks tree (no reparse points) only when the DACL is about to change.
+		std::vector<std::pair<std::wstring, bool>> descendants;
+		if (!collectExistingHookDescendants(path, descendants)) return false;
+	}
+	LPWSTR sddl = nullptr;
+	if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+		DACL_SECURITY_INFORMATION, &sddl, nullptr)) return false;
+	const std::wstring original = sddl;
+	LocalFree(sddl);
+	const DWORD capacity = (dacl ? dacl->AclSize : sizeof(ACL)) +
+		static_cast<DWORD>(sizeof(ACCESS_ALLOWED_ACE) + GetLengthSid(base.sid));
+	std::vector<unsigned char> storage(capacity);
+	PACL filtered = reinterpret_cast<PACL>(storage.data());
+	if (!InitializeAcl(filtered, capacity, ACL_REVISION)) return false;
+	for (DWORD index = 0; dacl && index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return false;
+		auto* header = static_cast<ACE_HEADER*>(raw);
+		if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+			const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+			if (isAppPackageSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart))) &&
+				(ace->Mask & protectedGitWriteMask) != 0) continue;
+		}
+		std::vector<unsigned char> copy(static_cast<const unsigned char*>(raw),
+			static_cast<const unsigned char*>(raw) + header->AceSize);
+		reinterpret_cast<ACE_HEADER*>(copy.data())->AceFlags &= static_cast<BYTE>(~INHERITED_ACE);
+		if (!AddAce(filtered, ACL_REVISION, MAXDWORD, copy.data(), header->AceSize)) return false;
+	}
+	if (!AddAccessAllowedAceEx(filtered, ACL_REVISION, readFlags, readonlyRootAccess, base.sid)) return false;
+	if (!appendLedger(L"PROTECT\t" + original + L"\t" + path)) {
+		SetLastError(ERROR_WRITE_FAULT);
+		return false;
+	}
+	++aclWrites;
+	// Directories propagate so existing hooks re-inherit the read-only shape; the walk covers
+	// only the (small) hooks tree, once.
+	status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+		DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, filtered,
+		nullptr);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
 	return true;
+}
+
+// Denies the sandbox DELETE/WRITE_DAC/WRITE_OWNER on the directory holding a protected surface
+// (.git, a worktree gitdir). This alone does not stop `ren .git x`: a parent granting
+// FILE_DELETE_CHILD still permits the rename. The watcher's pin handles (no FILE_SHARE_DELETE,
+// on every component from the surface up to the volume root) are what block renames and deletes;
+// the deny ACE keeps the sandbox from rewriting the container's own DACL to undo protection.
+bool denyContainerDelete(const std::wstring& rawPath, const Capability& base) {
+	const std::wstring path = fullPath(rawPath);
+	if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+	if (containsReparsePoint(path)) {
+		SetLastError(ERROR_ACCESS_DENIED);
+		return false;
+	}
+	return stampAce(path, base, DELETE | WRITE_DAC | WRITE_OWNER, NO_INHERITANCE, DENY_ACCESS);
+}
+
+// Removes every ledger grant: ACE/DENY lines drop the explicit capability ACE (re-propagating
+// when it was inheritable); PROTECT lines restore the saved DACL. Lines are processed newest
+// first so a later PROTECT restore happens before the older ACE removal above it.
+int revokeGrants() {
+	const std::wstring ledgerPath = grantsLedgerPath();
+	std::ifstream ledger(ledgerPath, std::ios::binary);
+	std::vector<std::wstring> lines;
+	for (std::string line; std::getline(ledger, line);) {
+		if (!line.empty()) lines.push_back(wide(line));
+	}
+	ledger.close();
+	unsigned failures = 0;
+	for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+		std::vector<std::wstring> parts;
+		size_t start = 0;
+		for (size_t tab = it->find(L'\t'); tab != std::wstring::npos; tab = it->find(L'\t', start)) {
+			parts.push_back(it->substr(start, tab - start));
+			start = tab + 1;
+		}
+		parts.push_back(it->substr(start));
+		bool ok = true;
+		if (parts[0] == L"PROTECT" && parts.size() == 3) {
+			if (GetFileAttributesW(parts[2].c_str()) != INVALID_FILE_ATTRIBUTES)
+				ok = restoreSecurityFromSddl(parts[2], parts[1]);
+		} else if ((parts[0] == L"ACE" || parts[0] == L"DENY") && parts.size() == 4) {
+			const std::wstring& path = parts[3];
+			if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+			PSID sid = nullptr;
+			if (!ConvertStringSidToSidW(parts[1].c_str(), &sid)) {
+				++failures;
+				continue;
+			}
+			std::unique_ptr<void, decltype(&LocalFree)> sidGuard(sid, &LocalFree);
+			const bool inheritable = parts[2] == L"1";
+			Handle file;
+			if (!openForDacl(path, READ_CONTROL | WRITE_DAC, file)) {
+				++failures;
+				continue;
+			}
+			PACL dacl = nullptr;
+			PSECURITY_DESCRIPTOR descriptor = nullptr;
+			if (GetSecurityInfo(file.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+				nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS || !dacl) {
+				if (descriptor) LocalFree(descriptor);
+				++failures;
+				continue;
+			}
+			std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+			SECURITY_DESCRIPTOR_CONTROL control{};
+			DWORD revision{};
+			if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+				++failures;
+				continue;
+			}
+			std::vector<unsigned char> storage(dacl->AclSize);
+			PACL next = reinterpret_cast<PACL>(storage.data());
+			ok = InitializeAcl(next, dacl->AclSize, ACL_REVISION) != FALSE;
+			for (DWORD index = 0; ok && index < dacl->AceCount; ++index) {
+				void* raw = nullptr;
+				if (!GetAce(dacl, index, &raw)) { ok = false; break; }
+				const auto* header = static_cast<ACE_HEADER*>(raw);
+				if ((header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
+					(header->AceFlags & INHERITED_ACE) == 0 &&
+					EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart), sid)) continue;
+				ok = AddAce(next, ACL_REVISION, MAXDWORD, raw, header->AceSize) != FALSE;
+			}
+			if (ok) {
+				ok = inheritable ? writeInheritableRoot(path, file.value, next, control, sid, 0, false)
+					: writeDaclInPlace(file.value, next, control);
+			}
+		}
+		if (!ok) ++failures;
+	}
+	if (failures == 0) DeleteFileW(ledgerPath.c_str());
+	std::cout << "{\"ok\":" << (failures == 0 ? "true" : "false") << ",\"entries\":" << lines.size()
+		<< ",\"failures\":" << failures << "}" << std::endl;
+	return failures == 0 ? 0 : 3;
+}
+
+struct MutexLock {
+	HANDLE value = nullptr;
+	~MutexLock() {
+		if (value) {
+			ReleaseMutex(value);
+			CloseHandle(value);
+		}
+	}
+};
+
+bool lockGrants(MutexLock& lock) {
+	lock.value = CreateMutexW(nullptr, FALSE, L"Local\\bound-lowbox-grants");
+	if (!lock.value) return false;
+	const DWORD wait = WaitForSingleObject(lock.value, INFINITE);
+	return wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+}
+
+struct GrantPlan {
+	Capability base;
+	std::vector<Capability> roots;
+};
+
+// Applies every persistent grant for one spawn and returns the capabilities its token carries.
+int applyPersistentGrants(const std::vector<std::wstring>& writable,
+	const std::vector<std::wstring>& readonly, const std::vector<std::wstring>& gitProtected,
+	GrantPlan& plan, const char*& code, const wchar_t*& operation) {
+	code = "LOWBOX_CAPABILITY";
+	operation = L"DeriveCapabilitySidsFromName";
+	if (!deriveCapability(baseCapabilityName(), plan.base)) return 1;
+	std::vector<unsigned char> aapStorage;
+	PSID allApplicationPackages = nullptr;
+	if (!createWellKnownSidBuffer(WinBuiltinAnyPackageSid, aapStorage, allApplicationPackages)) return 1;
+	MutexLock lock;
+	operation = L"CreateMutexW(grants)";
+	if (!lockGrants(lock)) return 1;
+	// Canonicalise and drop roots nested inside another root of the same spawn: the outer
+	// root's inheritable stamp already covers them.
+	std::vector<std::wstring> canonical;
+	for (const auto& raw : writable) {
+		std::wstring path = fullPath(raw);
+		while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+		if (path.empty()) continue;
+		canonical.push_back(path);
+	}
+	std::vector<std::wstring> outer;
+	for (const auto& path : canonical) {
+		const std::wstring lowered = lowerPath(path);
+		bool nested = false;
+		for (const auto& other : canonical) {
+			const std::wstring otherLowered = lowerPath(other);
+			if (otherLowered != lowered && lowered.rfind(otherLowered + L"\\", 0) == 0) nested = true;
+		}
+		for (const auto& existing : outer) {
+			if (lowerPath(existing) == lowered) nested = true;
+		}
+		if (!nested) outer.push_back(path);
+	}
+	for (const auto& path : outer) {
+		code = "LOWBOX_BROAD_ROOT";
+		operation = L"isBroadContainer(writable)";
+		if (isBroadContainer(path)) {
+			SetLastError(ERROR_ACCESS_DENIED);
+			return 1;
+		}
+		code = "LOWBOX_ACL";
+		operation = L"stampAce(writable)";
+		if (containsReparsePoint(path)) {
+			SetLastError(ERROR_ACCESS_DENIED);
+			return 1;
+		}
+		Capability cap;
+		if (!deriveCapability(rootCapabilityName(path), cap)) return 1;
+		if (!stampAce(path, cap, writableRootAccess, SUB_CONTAINERS_AND_OBJECTS_INHERIT)) return 1;
+		plan.roots.push_back(std::move(cap));
+		stampAncestors(path, plan.base, ancestorTraverseAccess, allApplicationPackages);
+	}
+	for (const auto& raw : readonly) {
+		const std::wstring path = fullPath(raw);
+		const DWORD attributes = GetFileAttributesW(path.c_str());
+		if (path.empty() || attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+		if (isBroadContainer(path) || containsReparsePoint(path) ||
+			!stampAce(path, plan.base, readonlyRootAccess, SUB_CONTAINERS_AND_OBJECTS_INHERIT)) {
+			missingGrants.push_back(L"readonly:" + path);
+			continue;
+		}
+		stampAncestors(path, plan.base, traverseOnlyAccess, allApplicationPackages);
+	}
+	grantUserConfigReads(plan.base, allApplicationPackages);
+	code = "LOWBOX_GIT_ACL";
+	operation = L"protectGitSurfacePersistent";
+	std::vector<std::wstring> containers;
+	for (const auto& path : gitProtected) {
+		if (!protectGitSurfacePersistent(path, plan.base)) return 1;
+		std::wstring parent = fullPath(path);
+		while (parent.size() > 3 && parent.back() == L'\\') parent.pop_back();
+		const size_t slash = parent.find_last_of(L'\\');
+		if (slash != std::wstring::npos && slash > 2) containers.push_back(parent.substr(0, slash));
+	}
+	operation = L"denyContainerDelete";
+	for (const auto& container : containers) {
+		if (!denyContainerDelete(container, plan.base)) return 1;
+	}
+	return 0;
 }
 
 std::string missingGrantsJson() {
@@ -2324,6 +3032,8 @@ std::string missingGrantsJson() {
 }
 
 int wmain(int argc, wchar_t** argv) {
+	const int posixExit = lowbox_posix::maybeDispatchPosixTool(argc, argv);
+	if (posixExit >= 0) return posixExit;
 	// Test-only descendant used by the mandatory Windows oracle. Keeping this in
 	// the already-built native helper removes nested PowerShell / Start-Process
 	// parsing from the job-tree test: the process writes proof that it executed,
@@ -2370,6 +3080,11 @@ int wmain(int argc, wchar_t** argv) {
 		}
 		std::cout << "{\"ok\":true}" << std::endl;
 		return 0;
+	}
+	if ((argc == 2 || (argc == 4 && std::wstring(argv[2]) == L"--test-namespace")) &&
+		std::wstring(argv[1]) == L"revoke-grants") {
+		if (argc == 4) testNamespace = argv[3];
+		return revokeGrants();
 	}
 	if (argc == 2 && std::wstring(argv[1]) == L"setup-host") {
 		return reportHostGrants(ensureHostDeviceGrants(true));
@@ -2483,7 +3198,7 @@ int wmain(int argc, wchar_t** argv) {
 	}
 
 	std::wstring cwd, shell, shellFlag, command, network;
-	std::vector<std::wstring> writable, gitProtected;
+	std::vector<std::wstring> writable, gitProtected, readonly, shellArgs;
 	for (int index = 1; index + 1 < argc; ++index) {
 		if (std::wstring(argv[index]) == L"--control-handle") {
 			parseControlFd(argv[index + 1], controlHandle);
@@ -2491,12 +3206,12 @@ int wmain(int argc, wchar_t** argv) {
 		}
 	}
 	if (!parseArguments(argc, argv, controlHandle, cwd, shell, shellFlag, command, network, writable,
-		gitProtected, testNamespace)) {
+		gitProtected, readonly, shellArgs, testNamespace)) {
 		// Exit 125 used to be silent here. Name the failure on stderr, and on the control pipe when
 		// --control-handle parsed, so the caller sees a protocol failure instead of a bare exit code.
 		std::wcerr << L"bound-lowbox: invalid arguments; usage: bound-lowbox spawn --control-handle <fd> "
 			L"--cwd <dir> --shell <exe> --shell-flag <flag> --command <cmd> --network open|blocked "
-			L"--writable <dir>... [--git-protected <path>...] | setup-host | check-host" << std::endl;
+			L"--writable <dir>... [--readonly <dir>...] [--shell-arg <arg>...] [--git-protected <path>...] | setup-host | check-host | revoke-grants" << std::endl;
 		return fail("LOWBOX_ARGUMENTS", L"parseArguments", ERROR_INVALID_PARAMETER);
 	}
 	if (!recoverStaleAuthority(testNamespace)) {
@@ -2513,26 +3228,36 @@ int wmain(int argc, wchar_t** argv) {
 	if (!createProfile(profile)) return fail("LOWBOX_PROFILE", L"CreateAppContainerProfile");
 
 	AclScope aclScope;
-	for (const auto& root : writable) {
-		if (!grantWritableRoot(root, profile.sid, aclScope)) {
+	GrantPlan grantPlan;
+	{
+		const char* grantCode = nullptr;
+		const wchar_t* grantOperation = nullptr;
+		if (applyPersistentGrants(writable, readonly, gitProtected, grantPlan, grantCode, grantOperation) != 0) {
 			const DWORD win32 = GetLastError();
-			return failAfterCheckedLocalAuthorityCleanup("LOWBOX_ACL", L"SetNamedSecurityInfoW", win32,
-				profile, aclScope);
+			return failAfterCheckedLocalAuthorityCleanup(grantCode, grantOperation, win32, profile, aclScope);
 		}
 	}
-	for (const auto& path : gitProtected) {
-		if (!protectGitControlSurface(path, profile.sid, aclScope)) {
-			const DWORD win32 = GetLastError();
-			return failAfterCheckedLocalAuthorityCleanup("LOWBOX_GIT_ACL",
-				L"SetNamedSecurityInfoW(git-protected)", win32, profile, aclScope);
+	traceStage(L"grants-applied");
+	{
+		// Git for Windows runs hooks through `sh`; put the helper's own POSIX sh/bash/env
+		// shims first on the child's PATH so hooks never need MSYS2 inside the lowbox (#347).
+		wchar_t selfPath[MAX_PATH];
+		std::wstring shimDir;
+		const DWORD selfLength = GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+		if (selfLength > 0 && selfLength < MAX_PATH &&
+			lowbox_posix::materializePosixShimDir(selfPath, shimDir)) {
+			std::vector<unsigned char> shimAapStorage;
+			PSID shimAap = nullptr;
+			if (createWellKnownSidBuffer(WinBuiltinAnyPackageSid, shimAapStorage, shimAap)) {
+				MutexLock shimLock;
+				if (lockGrants(shimLock)) stampAncestors(shimDir, grantPlan.base, traverseOnlyAccess, shimAap);
+			}
+			SetEnvironmentVariableW(L"BOUND_LOWBOX_SHIM_DIR", shimDir.c_str());
+			SetEnvironmentVariableW(L"PATH", lowbox_posix::buildLowboxChildPathEnv(shimDir).c_str());
+		} else {
+			missingGrants.push_back(L"posix-shim");
 		}
 	}
-	if (!grantAncestorsOfRoots(writable, profile.sid, aclScope)) {
-		const DWORD win32 = GetLastError();
-		return failAfterCheckedLocalAuthorityCleanup("LOWBOX_ANCESTOR_ACL", L"grantAncestorsOfRoots",
-			win32, profile, aclScope);
-	}
-
 	Handle stdoutRead, stdoutWrite, stderrRead, stderrWrite, stdinNull;
 	if (!makePipe(stdoutRead, stdoutWrite) || !makePipe(stderrRead, stderrWrite)) {
 		const DWORD win32 = GetLastError();
@@ -2551,16 +3276,20 @@ int wmain(int argc, wchar_t** argv) {
 	SECURITY_CAPABILITIES capabilities{};
 	capabilities.AppContainerSid = profile.sid;
 	std::vector<unsigned char> internetClientSid;
-	SID_AND_ATTRIBUTES internetClient{};
+	std::vector<SID_AND_ATTRIBUTES> tokenCapabilities;
+	tokenCapabilities.push_back({grantPlan.base.sid, SE_GROUP_ENABLED});
+	for (const auto& cap : grantPlan.roots) tokenCapabilities.push_back({cap.sid, SE_GROUP_ENABLED});
 	if (network == L"open") {
+		SID_AND_ATTRIBUTES internetClient{};
 		if (!createInternetClientCapability(internetClientSid, internetClient)) {
 			const DWORD win32 = GetLastError();
 			return failAfterCheckedLocalAuthorityCleanup("LOWBOX_CAPABILITY",
 				L"CreateWellKnownSid(WinCapabilityInternetClientSid)", win32, profile, aclScope);
 		}
-		capabilities.Capabilities = &internetClient;
-		capabilities.CapabilityCount = 1;
+		tokenCapabilities.push_back(internetClient);
 	}
+	capabilities.Capabilities = tokenCapabilities.data();
+	capabilities.CapabilityCount = static_cast<DWORD>(tokenCapabilities.size());
 	HANDLE inherited[] = {stdinNull.value, stdoutWrite.value, stderrWrite.value};
 	SIZE_T bytes = 0;
 	InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes);
@@ -2604,7 +3333,10 @@ int wmain(int argc, wchar_t** argv) {
 			profile, aclScope);
 	}
 
-	std::wstring commandLine = quoteArgument(shell) + L" " + quoteArgument(shellFlag) + L" " + quoteArgument(command);
+	std::wstring commandLine = quoteArgument(shell);
+	for (const auto& arg : shellArgs) commandLine += L" " + quoteArgument(arg);
+	commandLine += L" " + quoteArgument(shellFlag) + L" " + quoteArgument(command);
+	traceStage(L"create-process");
 	PROCESS_INFORMATION process{};
 	if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE,
 		EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, nullptr,
@@ -2622,6 +3354,7 @@ int wmain(int argc, wchar_t** argv) {
 		return cleanupAuthorityAfterUncontainedSuspendedChildDeath(childProcess.value, 125,
 			"LOWBOX_ASSIGN_JOB", L"AssignProcessToJobObject", win32, profile, aclScope);
 	}
+	traceStage(L"assigned");
 
 	// Mandatory-oracle hook: create a real second process in the same job from
 	// this unrestricted owner. AppContainer itself denies child creation
@@ -2708,6 +3441,7 @@ int wmain(int argc, wchar_t** argv) {
 		return cleanupAuthorityAfterUncontainedSuspendedChildDeath(childProcess.value, 125,
 			"LOWBOX_CHILD_IDENTITY", L"GetProcessTimes", win32, profile, aclScope);
 	}
+	traceStage(L"journal");
 	std::wstring journalPath;
 	if (!persistAuthorityJournal(profile, aclScope, journalPath, AuthorityJournalState::Transferring,
 		GetCurrentProcessId(), ownerCreationTime, 0, 0, childPid, childCreationTime, false)) {
@@ -2722,6 +3456,12 @@ int wmain(int argc, wchar_t** argv) {
 			job.value, childProcess.value, 125, profile, aclScope);
 	}
 	cleanupJournalPath = journalPath;
+	if (!writeGitPins(journalPath + L".pins", gitProtected)) {
+		const DWORD win32 = GetLastError();
+		return failAfterDurableAuthorityJournal("LOWBOX_WATCHER", L"writeGitPins", win32,
+			job.value, childProcess.value, 125, profile, aclScope);
+	}
+	traceStage(L"watcher-start");
 	const WatcherStartResult watcherStart =
 		startCleanupWatcher(executable, journalPath, profile.name, job.value, childProcess.value,
 			cleanupWatcher);
@@ -2747,7 +3487,7 @@ int wmain(int argc, wchar_t** argv) {
 	wchar_t failAfterWatcher[2]{};
 	if (GetEnvironmentVariableW(L"BOUND_LOWBOX_TEST_FAIL_AFTER_WATCHER", failAfterWatcher, 2) > 0) {
 		writeControl("{\"ok\":true,\"pid\":" + std::to_string(process.dwProcessId) +
-			",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"missingGrants\":" +
+			",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"aclWrites\":" + std::to_string(aclWrites) + ",\"missingGrants\":" +
 			missingGrantsJson() + "}");
 		Sleep(250);
 		requestArmedWatcherCancelAndObserve();
@@ -2790,7 +3530,7 @@ int wmain(int argc, wchar_t** argv) {
 	}
 	childThread.reset();
 	writeControl("{\"ok\":true,\"pid\":" + std::to_string(process.dwProcessId) +
-		",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"missingGrants\":" +
+		",\"profile\":\"" + jsonEscape(utf8(profile.name)) + "\",\"aclWrites\":" + std::to_string(aclWrites) + ",\"missingGrants\":" +
 		missingGrantsJson() + "}");
 	WatcherTerminalReport report{};
 	const WatcherTerminalStatus watcherStatus = awaitArmedWatcherTerminalStatus(report, INFINITE);

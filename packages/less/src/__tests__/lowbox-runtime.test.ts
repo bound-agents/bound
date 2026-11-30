@@ -1,5 +1,14 @@
 import { expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +17,7 @@ import {
 	parseLowboxFailure,
 	resolveLowboxHelperPath,
 	spawnLowbox,
+	userPathReadonlyRoots,
 } from "../tools/lowbox-runtime";
 
 const shell = {
@@ -71,7 +81,17 @@ it("captures helper close before awaiting readiness", async () => {
 
 it("builds the full native-helper flag protocol in order", () => {
 	expect(
-		buildLowboxArgs("Write-Output hi", "C:\\work", "C:\\repo", shell, sandbox, "C:\\tmp", "1234"),
+		buildLowboxArgs(
+			"Write-Output hi",
+			"C:\\work",
+			"C:\\repo",
+			shell,
+			sandbox,
+			"C:\\tmp",
+			"1234",
+			undefined,
+			[],
+		),
 	).toEqual([
 		"spawn",
 		"--control-handle",
@@ -94,7 +114,68 @@ it("builds the full native-helper flag protocol in order", () => {
 		"C:\\tmp",
 		"--writable",
 		"C:\\extra root",
+		"--shell-arg",
+		"-NoProfile",
 	]);
+});
+
+it("injects -NoProfile for PowerShell and pwsh but not cmd", () => {
+	const flags = (command: string) =>
+		buildLowboxArgs(
+			"x",
+			"C:\\w",
+			"C:\\w",
+			{ ...shell, command },
+			sandbox,
+			"C:\\t",
+			"1",
+			undefined,
+			[],
+		);
+	expect(flags("C:\\pwsh\\pwsh.exe")).toContain("-NoProfile");
+	expect(flags("powershell")).toContain("-NoProfile");
+	expect(flags("C:\\Windows\\System32\\cmd.exe")).not.toContain("-NoProfile");
+});
+
+it("passes explicit readonly roots and never reads ambient PATH under a test namespace", () => {
+	const args = buildLowboxArgs("x", "C:\\w", "C:\\w", shell, sandbox, "C:\\t", "1", undefined, [
+		"C:\\Users\\u\\.bun\\bin",
+	]);
+	expect(args.filter((arg) => arg === "--readonly")).toHaveLength(1);
+	expect(args[args.indexOf("--readonly") + 1]).toBe("C:\\Users\\u\\.bun\\bin");
+	expect(buildLowboxArgs("x", "C:\\w", "C:\\w", shell, sandbox, "C:\\t", "1", "ns")).not.toContain(
+		"--readonly",
+	);
+});
+
+it("resolves PATH entries through links, skips broad profile containers, and dedupes", () => {
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "lowbox-path-")));
+	try {
+		const profile = join(root, "profile");
+		const nvm = join(profile, "AppData", "Roaming", "nvm", "v22");
+		const bunBin = join(profile, ".bun", "bin");
+		const outside = join(root, "outside");
+		mkdirSync(nvm, { recursive: true });
+		mkdirSync(bunBin, { recursive: true });
+		mkdirSync(join(profile, "Documents"), { recursive: true });
+		mkdirSync(outside);
+		const junction = join(root, "nodejs");
+		symlinkSync(nvm, junction, "junction");
+		const pathValue = [
+			junction,
+			profile,
+			join(profile, "AppData"),
+			join(profile, "AppData", "Roaming"),
+			join(profile, "Documents"),
+			bunBin,
+			`${bunBin}\\`,
+			outside,
+			join(profile, "missing"),
+		].join(";");
+		expect(userPathReadonlyRoots(pathValue, profile)).toEqual([nvm, bunBin]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 it("grants linked-worktree git directories as writable roots before git-protected paths", () => {
@@ -114,6 +195,8 @@ it("grants linked-worktree git directories as writable roots before git-protecte
 		linked,
 		"C:\\tmp",
 		"1234",
+		undefined,
+		[],
 	);
 	expect(args.slice(args.indexOf("--writable"))).toEqual([
 		"--writable",
@@ -132,6 +215,8 @@ it("grants linked-worktree git directories as writable roots before git-protecte
 		"C:\\main\\.git\\config",
 		"--git-protected",
 		"C:\\main\\.git\\hooks",
+		"--shell-arg",
+		"-NoProfile",
 	]);
 });
 

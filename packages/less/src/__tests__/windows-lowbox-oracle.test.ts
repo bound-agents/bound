@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { kill } from "node:process";
 import { createBashTool } from "../tools/bash";
 import { type ResolvedSandboxConfig, resolveSandboxConfig } from "../tools/sandbox-policy";
@@ -278,8 +278,8 @@ function newRunId(): string {
 }
 
 /** Every S-1-15-2 ACE on each ancestor of `path`, as raw SDDL ACE strings. */
-function ancestorLowboxAces(path: string): string[] {
-	const script = `$p = '${path}'; while ($p) { $parent = Split-Path -Parent $p; if (-not $parent) { $parent = $null }; $p = $parent; if ($p) { ((Get-Acl -LiteralPath $p).Sddl | Select-String -AllMatches '\\([^)]*S-1-15-2-[^)]*\\)').Matches.Value } }`;
+function ancestorLowboxAces(path: string, kind: "2" | "3" = "2"): string[] {
+	const script = `$p = '${path}'; while ($p) { $parent = Split-Path -Parent $p; if (-not $parent) { $parent = $null }; $p = $parent; if ($p) { ((Get-Acl -LiteralPath $p).Sddl | Select-String -AllMatches '\\([^)]*S-1-15-${kind}-[^)]*\\)').Matches.Value } }`;
 	const run = spawnSync("powershell.exe", ["-NoProfile", "-Command", script], {
 		encoding: "utf8",
 		windowsHide: true,
@@ -305,6 +305,8 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				{ encoding: "utf8", windowsHide: true },
 			);
 			if (helper) {
+				// Drop any per-runId persistent grant ledger so no grants-*.ledger survives.
+				spawnSync(helper, ["revoke-grants", "--test-namespace", id], { windowsHide: true });
 				spawnSync(helper, ["cleanup-stale", "--test-namespace", id], {
 					encoding: "utf8",
 					windowsHide: true,
@@ -418,10 +420,10 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				expect(ready.ok, readyLine).toBe(true);
 				const childPid = ready.pid as number;
 				const profile = ready.profile as string;
-				// Ancestor traverse grants go through SetKernelObjectSecurity with NO_INHERITANCE:
-				// the ACE must carry no OI/CI/IO flags, or it would propagate down the drive.
-				const ancestorAces = ancestorLowboxAces(cwd);
-				expect(ancestorAces.length, "no lowbox ancestor ACE observed").toBeGreaterThan(0);
+				// Ancestor grants are persistent capability (S-1-15-3) stamps written in place with
+				// NO_INHERITANCE: no OI/CI/IO flags, or they would propagate down the drive.
+				const ancestorAces = ancestorLowboxAces(cwd, "3");
+				expect(ancestorAces.length, "no capability ancestor ACE observed").toBeGreaterThan(0);
 				for (const ace of ancestorAces) expect(ace).toMatch(/^\(A;;/);
 				let childDeadAt = 0;
 				let cleanupObservedAt = 0;
@@ -1203,6 +1205,119 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		}
 	});
 
+	it("grants persistent read on an existing global git config without listing its folder, then revokes it (#355, #356)", async () => {
+		const helper = lowboxHelperPath() as string;
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-cfg-${runId}`);
+		// Outside every writable root and not readable by AppContainers by default.
+		const configDir = join(process.env.LOCALAPPDATA as string, `bound-lowbox-cfg-${runId}`);
+		const configFile = join(configDir, "gitconfig");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(configFile, "[bound]\n\tprobe = lowbox-356\n");
+		writeFileSync(join(configDir, "sibling.txt"), "secret");
+		expect(spawnSync("git", ["init", "-q", cwd], { windowsHide: true }).status).toBe(0);
+		const ledger = join(
+			process.env.LOCALAPPDATA as string,
+			"bound",
+			"lowbox",
+			`grants-${runId}.ledger`,
+		);
+		const previous = process.env.GIT_CONFIG_GLOBAL;
+		const run = async (command: string) => {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				resolveSandboxConfig(
+					{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+					cwd,
+				),
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const result = await tool({ command, timeout: 60_000 }, new AbortController().signal, cwd);
+			return result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+		};
+		try {
+			process.env.GIT_CONFIG_GLOBAL = configFile;
+			const probe = [
+				"git config --global --get bound.probe",
+				'"CFG_EXIT=$LASTEXITCODE"',
+				"git status --porcelain",
+				'"STATUS_EXIT=$LASTEXITCODE"',
+				`cmd /c dir "${configDir}" 2>&1 | Out-Null`,
+				'"DIR_EXIT=$LASTEXITCODE"',
+				`try { Get-Content -LiteralPath '${join(configDir, "sibling.txt")}' -ErrorAction Stop; 'SIBLING=read' } catch { 'SIBLING=denied' }`,
+				"try { Rename-Item -LiteralPath .git -NewName git-moved -ErrorAction Stop; 'RENAME=ok' } catch { 'RENAME=denied' }",
+			].join("; ");
+			const first = await run(probe);
+			const lines = new Set(first.split(/\r?\n/).map((line) => line.trim()));
+			expect(lines.has("lowbox-356"), first).toBe(true);
+			expect(lines.has("CFG_EXIT=0"), first).toBe(true);
+			expect(lines.has("STATUS_EXIT=0"), first).toBe(true);
+			// Traverse-only ancestor: the folder holding the config is not listable.
+			expect(lines.has("DIR_EXIT=0"), first).toBe(false);
+			expect(lines.has("SIBLING=denied"), first).toBe(true);
+			// The .git container cannot be renamed out from under the protected config.
+			expect(lines.has("RENAME=denied"), first).toBe(true);
+			expect(readFileSync(ledger, "utf8")).toContain(configFile);
+			// Warm spawn: every stamp is present, so the ledger gains no line (zero ACL writes).
+			const before = readFileSync(ledger, "utf8");
+			const second = await run('git status --porcelain; "STATUS_EXIT=$LASTEXITCODE"');
+			expect(second, second).toContain("STATUS_EXIT=0");
+			expect(readFileSync(ledger, "utf8")).toBe(before);
+			// A missing global config is skipped, not granted and not reported.
+			process.env.GIT_CONFIG_GLOBAL = join(configDir, "absent");
+			const missing = await run('git status --porcelain; "STATUS_EXIT=$LASTEXITCODE"');
+			expect(missing, missing).toContain("STATUS_EXIT=0");
+			expect(readFileSync(ledger, "utf8")).not.toContain("absent");
+			const revoke = spawnSync(helper, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stdout + revoke.stderr).toBe(0);
+			expect(existsSync(ledger)).toBe(false);
+			const sddl = spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", `(Get-Acl -LiteralPath '${configFile}').Sddl`],
+				{ encoding: "utf8", windowsHide: true },
+			).stdout;
+			expect(sddl).not.toContain("S-1-15-3-");
+		} finally {
+			if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+			else process.env.GIT_CONFIG_GLOBAL = previous;
+			spawnSync(helper, ["revoke-grants", "--test-namespace", runId], { windowsHide: true });
+			rmSync(configDir, { recursive: true, force: true });
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it("rejects broad containers as writable roots", async () => {
+		const runId = newRunId();
+		const tool = createBashTool(
+			"windows-latest",
+			resolveShell(undefined),
+			resolveSandboxConfig(
+				{
+					writablePaths: [process.env.USERPROFILE as string],
+					network: "blocked",
+					onUnavailable: "error",
+				},
+				realpathSync.native(tmpdir()),
+			),
+			{ info: () => {}, warn: () => {} },
+			runId,
+		);
+		const result = await tool(
+			{ command: "'ran'", timeout: 30_000 },
+			new AbortController().signal,
+			realpathSync.native(tmpdir()),
+		);
+		const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+		expect(text).toContain("LOWBOX_BROAD_ROOT");
+	});
+
 	it("commits in a linked worktree with external gitdir while config/hooks stay read-only (#317)", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
@@ -1280,6 +1395,12 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				psTryWrite("CONFIG", configPath, "tampered"),
 				psTryWrite("PRECOMMIT", preCommit, "tampered"),
 				psTryWrite("POSTCOMMIT", postCommit, "tampered"),
+				// Parent FILE_DELETE_CHILD must not reach pinned surfaces: delete, move-over, rename.
+				`cmd.exe /c del /f /q "${configPath}" 2>$null`,
+				`Set-Content -Path '${join(commondir, "evil")}' -Value evil`,
+				`cmd.exe /c move /y "${join(commondir, "evil")}" "${configPath}" 2>$null`,
+				`cmd.exe /c ren "${join(commondir, "hooks")}" hooks2 2>$null`,
+				`cmd.exe /c del /f /q "${preCommit}" 2>$null`,
 			].join("; ");
 			const events: Array<{ event: string; fields?: Record<string, unknown> }> = [];
 			const logger = {
@@ -1328,7 +1449,120 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(readFileSync(configPath)).toEqual(configBytes);
 			expect(readFileSync(preCommit).equals(hookBytes)).toBe(true);
 			expect(existsSync(postCommit)).toBe(false);
+			expect(existsSync(join(commondir, "hooks2"))).toBe(false);
 		} finally {
+			spawnSync(lowboxHelperPath() as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
+	it("runs #!/bin/sh, #!/usr/bin/env sh, and #!/usr/bin/env bun pre-commit hooks inside the lowbox (#347)", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-hooks-${runId}`);
+		const bunDir = dirname(process.execPath);
+		const profile = process.env.USERPROFILE ?? "";
+		const readonlyRoots =
+			profile &&
+			resolve(bunDir)
+				.toLowerCase()
+				.startsWith(`${resolve(profile).toLowerCase()}\\`)
+				? [bunDir]
+				: [];
+		const runCase = async (name: string, hook: string) => {
+			const repo = join(fixture, name);
+			mkdirSync(join(repo, ".githooks"), { recursive: true });
+			const git = (args: string[]) => {
+				const out = spawnSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+				expect(out.status, `git ${args.join(" ")}: ${out.stderr}`).toBe(0);
+				return out.stdout.trim();
+			};
+			git(["init", "-q", "-b", "main"]);
+			git(["config", "core.hooksPath", ".githooks"]);
+			writeFileSync(join(repo, "seed.txt"), "seed");
+			git(["add", "seed.txt"]);
+			git([
+				"-c",
+				"user.name=seed",
+				"-c",
+				"user.email=seed@example.invalid",
+				"commit",
+				"-qm",
+				"seed",
+			]);
+			const seed = git(["rev-parse", "HEAD"]);
+			writeFileSync(join(repo, ".githooks", "pre-commit"), hook.replace(/\r/g, ""));
+			const sandbox = {
+				...resolveSandboxConfig(
+					{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+					repo,
+				),
+				lowboxReadonlyRoots: readonlyRoots,
+			};
+			const command = [
+				"$env:GIT_CONFIG_GLOBAL = 'NUL'",
+				"Set-Content -Path change.txt -Value lowbox",
+				"git add change.txt",
+				"git -c user.name=lowbox -c user.email=lowbox@example.invalid commit -q -m hook-commit 2>&1",
+				'"COMMIT_EXIT=$LASTEXITCODE"',
+			].join("; ");
+			const events: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+			const logger = {
+				info: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+				warn: (event: string, fields?: Record<string, unknown>) => events.push({ event, fields }),
+			};
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				sandbox,
+				logger,
+				runId,
+			);
+			const result = await tool({ command, timeout: 60_000 }, new AbortController().signal, repo);
+			const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+			expect(events.findLast((e) => e.event === "sandbox_spawn")?.fields?.backend, text).toBe(
+				"appcontainer_lowbox",
+			);
+			console.error("DBGCASE", name, text);
+			const exit = /COMMIT_EXIT=(\d+)/.exec(text)?.[1];
+			return { text, exit, seed, head: git(["rev-parse", "HEAD"]) };
+		};
+		try {
+			const posix = await runCase(
+				"bin-sh",
+				[
+					"#!/bin/sh",
+					"set -e",
+					'if [ -n "$(git status --porcelain)" ]; then state=dirty; else state=clean; fi',
+					'staged="$(git diff --cached --name-only)"',
+					'echo "POSIX_HOOK_RAN $state $staged" >&2',
+					"exit 0",
+					"",
+				].join("\n"),
+			);
+			expect(posix.exit, posix.text).toBe("0");
+			expect(posix.text).toContain("POSIX_HOOK_RAN");
+			expect(posix.head).not.toBe(posix.seed);
+
+			const reject = await runCase("env-sh", "#!/usr/bin/env sh\necho HOOK_REJECT >&2\nexit 1\n");
+			expect(reject.exit, reject.text).not.toBe("0");
+			expect(reject.exit, reject.text).toBeDefined();
+			expect(reject.head).toBe(reject.seed);
+
+			const bunHook = await runCase(
+				"env-bun",
+				'#!/usr/bin/env bun\nconsole.error("BUN_HOOK_RAN");\nprocess.exit(0);\n',
+			);
+			expect(bunHook.exit, bunHook.text).toBe("0");
+			expect(bunHook.text).toContain("BUN_HOOK_RAN");
+			expect(bunHook.head).not.toBe(bunHook.seed);
+		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
 			await removeFixtureAfterHandlesClose(fixture);
 		}
 	});
@@ -1383,6 +1617,311 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				"target must not be traversed",
 			);
 		} finally {
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
+	it("protects core.hooksPath and pins .git in a normal checkout; a warm spawn writes no ACLs", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const repo = join(realpathSync.native(tmpdir()), `bound-lowbox-pin-${runId}`);
+		const ledger = join(
+			process.env.LOCALAPPDATA ?? "",
+			"bound",
+			"lowbox",
+			`grants-${runId}.ledger`,
+		);
+		mkdirSync(join(repo, ".githooks"), { recursive: true });
+		const git = (args: string[]) => {
+			const out = spawnSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+			expect(out.status, `git ${args.join(" ")}: ${out.stderr}`).toBe(0);
+		};
+		git(["init", "-q", "-b", "main"]);
+		git(["config", "core.hooksPath", ".githooks"]);
+		const hook = join(repo, ".githooks", "pre-commit");
+		writeFileSync(hook, "#!/bin/sh\nexit 0\n");
+		const configPath = join(repo, ".git", "config");
+		const configBytes = readFileSync(configPath);
+		const tool = createBashTool(
+			"windows-latest",
+			resolveShell(undefined),
+			{
+				...resolveSandboxConfig(
+					{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+					repo,
+				),
+				lowboxReadonlyRoots: [],
+			},
+			{ info: () => {}, warn: () => {} },
+			runId,
+		);
+		const run = async (command: string) => {
+			const result = await tool({ command, timeout: 60_000 }, new AbortController().signal, repo);
+			return result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+		};
+		try {
+			const cold = await run("'cold'");
+			expect(cold, cold).toContain("cold");
+			const before = readFileSync(ledger, "utf8");
+			const text = await run(
+				[
+					psTryWrite("HOOKSPATH", hook, "tampered"),
+					"cmd.exe /c ren .git gitx 2>$null",
+					"cmd.exe /c mkdir .git 2>$null",
+					"'warm'",
+				].join("; "),
+			);
+			expect(text, text).toContain("warm");
+			// Every ACL write appends one ledger line, so an unchanged ledger is aclWrites === 0.
+			expect(readFileSync(ledger, "utf8")).toBe(before);
+			expect(text.split(/\r?\n/).map((l) => l.trim())).toContain("HOOKSPATH=DENIED");
+			expect(readFileSync(hook, "utf8")).toBe("#!/bin/sh\nexit 0\n");
+			expect(existsSync(join(repo, "gitx"))).toBe(false);
+			expect(readFileSync(configPath)).toEqual(configBytes);
+		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(repo);
+		}
+	});
+
+	it("revoke-grants does not re-propagate through a junction planted after stamping", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-revoke-junction-${runId}`);
+		const cwd = join(fixture, "work");
+		const outside = join(fixture, "outside");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(outside, "secret.txt"), "secret");
+		const sddlOf = (path: string) =>
+			spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", `(Get-Acl -LiteralPath '${path}').Sddl`],
+				{ encoding: "utf8", windowsHide: true },
+			).stdout.trim();
+		const outsideBefore = sddlOf(join(outside, "secret.txt"));
+		try {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				{ enabled: true, writablePaths: [], network: "blocked", onUnavailable: "error" },
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const result = await tool(
+				{ command: "'stamped'", timeout: 30_000 },
+				new AbortController().signal,
+				cwd,
+			);
+			expect(result.isError).toBeUndefined();
+			const junction = spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", join(cwd, "j"), outside], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(junction.status, junction.stderr).toBe(0);
+			const revoke = spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stdout + revoke.stderr).toBe(0);
+			const outsideAfter = sddlOf(join(outside, "secret.txt"));
+			expect(outsideAfter).toBe(outsideBefore);
+			expect(outsideAfter).not.toContain("S-1-15-3-");
+		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
+	it("first stamp does not propagate through a junction already inside the root", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-stamp-junction-${runId}`);
+		const cwd = join(fixture, "work");
+		// The victim sits outside every writable root (cwd and %TEMP% are both roots).
+		const outside = join(process.cwd(), `.lowbox-victim-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(outside, "secret.txt"), "secret");
+		const junction = spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", join(cwd, "j"), outside], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		expect(junction.status, junction.stderr).toBe(0);
+		const icacls = (path: string) =>
+			spawnSync("icacls.exe", [path], { encoding: "utf8", windowsHide: true }).stdout.replaceAll(
+				path,
+				"",
+			);
+		const before = [icacls(outside), icacls(join(outside, "secret.txt"))];
+		try {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				{ enabled: true, writablePaths: [], network: "blocked", onUnavailable: "error" },
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const result = await tool(
+				{
+					command: `Set-Content -LiteralPath '${join(cwd, "j", "secret.txt")}' x 2>$null; 'stamped'`,
+					timeout: 30_000,
+				},
+				new AbortController().signal,
+				cwd,
+			);
+			expect(result.isError).toBeUndefined();
+			expect([icacls(outside), icacls(join(outside, "secret.txt"))]).toEqual(before);
+			expect(readFileSync(join(outside, "secret.txt"), "utf8")).toBe("secret");
+			const revoke = spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stdout + revoke.stderr).toBe(0);
+			expect([icacls(outside), icacls(join(outside, "secret.txt"))]).toEqual(before);
+		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(fixture);
+			await removeFixtureAfterHandlesClose(outside);
+		}
+	});
+
+	it("blocks planting .git/hooks when it is absent, and rejects a .githooks junction", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-plant-${runId}`);
+		const repo = join(fixture, "repo");
+		mkdirSync(repo, { recursive: true });
+		const git = (cwd: string, args: string[]) => {
+			const out = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+			expect(out.status, `git ${args.join(" ")}: ${out.stderr}`).toBe(0);
+		};
+		git(repo, ["init", "-q", "-b", "main"]);
+		rmSync(join(repo, ".git", "hooks"), { recursive: true, force: true });
+		const makeTool = (cwd: string) =>
+			createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				{
+					...resolveSandboxConfig(
+						{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+						cwd,
+					),
+					lowboxReadonlyRoots: [],
+				},
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+		const hook = join(repo, ".git", "hooks", "pre-commit");
+		try {
+			const result = await makeTool(repo)(
+				{
+					command: `cmd.exe /c mkdir .git\\hooks 2>$null; ${psTryWrite("PLANT", hook, "#!/bin/sh")}`,
+					timeout: 30_000,
+				},
+				new AbortController().signal,
+				repo,
+			);
+			const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+			expect(text.split(/\r?\n/).map((l) => l.trim())).toContain("PLANT=DENIED");
+			expect(existsSync(hook)).toBe(false);
+
+			const repo2 = join(fixture, "repo2");
+			const target = join(fixture, "hooks-target");
+			mkdirSync(repo2, { recursive: true });
+			mkdirSync(target, { recursive: true });
+			git(repo2, ["init", "-q", "-b", "main"]);
+			git(repo2, ["config", "core.hooksPath", ".githooks"]);
+			const link = spawnSync(
+				"cmd.exe",
+				["/d", "/c", "mklink", "/J", join(repo2, ".githooks"), target],
+				{
+					encoding: "utf8",
+					windowsHide: true,
+				},
+			);
+			expect(link.status, link.stderr).toBe(0);
+			const rejected = await makeTool(repo2)(
+				{ command: "'should-not-run'", timeout: 30_000 },
+				new AbortController().signal,
+				repo2,
+			);
+			expect(rejected.isError).toBe(true);
+			expect(
+				rejected.content.map((item) => ("text" in item ? item.text : "")).join("\n"),
+			).not.toContain("should-not-run\n");
+		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
+	it("pins <commondir>\\worktrees so a linked worktree cannot rename it", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-wtpin-${runId}`);
+		const main = join(fixture, "main");
+		const linked = join(fixture, "linked");
+		mkdirSync(main, { recursive: true });
+		const git = (cwd: string, args: string[]) => {
+			const out = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+			expect(out.status, `git ${args.join(" ")}: ${out.stderr}`).toBe(0);
+		};
+		git(main, ["init", "-q", "-b", "main"]);
+		git(main, [
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"i",
+		]);
+		git(main, ["worktree", "add", "-q", linked]);
+		const worktrees = join(main, ".git", "worktrees");
+		try {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				{
+					...resolveSandboxConfig(
+						{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+						linked,
+					),
+					lowboxReadonlyRoots: [],
+				},
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const result = await tool(
+				{ command: `cmd.exe /c ren "${worktrees}" w2 2>$null; 'done'`, timeout: 30_000 },
+				new AbortController().signal,
+				linked,
+			);
+			expect(result.content.map((item) => ("text" in item ? item.text : "")).join("\n")).toContain(
+				"done",
+			);
+			expect(existsSync(worktrees)).toBe(true);
+			expect(existsSync(join(main, ".git", "w2"))).toBe(false);
+		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
 			await removeFixtureAfterHandlesClose(fixture);
 		}
 	});
