@@ -252,10 +252,99 @@ describe("extractSourceStructure", () => {
 		}
 	});
 
+	it("parses JSX in JavaScript module variants", () => {
+		for (const path of ["a.js", "a.mjs", "a.cjs"]) {
+			const structure = extractSourceStructure("export const El = () => <div>hi</div>;", path);
+			expect(structure.map((symbol) => symbol.name)).toEqual(["El"]);
+			expect(structure[0]?.anchor.startsWith("1:")).toBe(true);
+		}
+		for (const path of ["a.ts", "a.d.ts", "a.d.mts", "a.d.cts"]) {
+			expect(() => extractSourceStructure("export const El = () => <div>hi</div>;", path)).toThrow(
+				"could not parse source structure",
+			);
+		}
+	});
+
+	it("covers Tree-sitter TypeScript declaration edge cases", () => {
+		const source = [
+			"@sealed",
+			"class Local {}",
+			"const enum Flags { A }",
+			"declare function ambient(): void;",
+			"export type { Foo as Bar };",
+			"export const { a } = obj, kept = 1;",
+			"export const [b] = list;",
+			"export { foo };",
+		].join("\n");
+
+		expect(extractSourceStructure(source, "edge.ts")).toEqual([
+			{ name: "Local", anchor: `1:${computeLineHash("@sealed")}` },
+			{ name: "Flags", anchor: `3:${computeLineHash("const enum Flags { A }")}` },
+			{ name: "ambient", anchor: `4:${computeLineHash("declare function ambient(): void;")}` },
+			{ name: "Bar", anchor: `5:${computeLineHash("export type { Foo as Bar };")}` },
+			{ name: "kept", anchor: `6:${computeLineHash("export const { a } = obj, kept = 1;")}` },
+			{ name: "foo", anchor: `8:${computeLineHash("export { foo };")}` },
+		]);
+	});
+
+	it("names generator, abstract, overload, and global declarations", () => {
+		expect(
+			extractSourceStructure(
+				[
+					"function* generate() {}",
+					"abstract class Base {}",
+					"export function over(value: string): void;",
+					"export function over(value: unknown) {}",
+					"declare global {}",
+					'export * as ns from "mod";',
+					"export default value;",
+				].join("\n"),
+				"edge.ts",
+			).map((symbol) => symbol.name),
+		).toEqual(["generate", "Base", "over", "over", "global"]);
+	});
+
 	it("rejects malformed supported source", () => {
 		expect(() => extractSourceStructure("export const = ;", "broken.ts")).toThrow(
 			"could not parse source structure",
 		);
+	});
+
+	it("parses TypeScript 5.0 type-only star re-exports in barrels", () => {
+		for (const path of ["index.ts", "index.d.ts"]) {
+			expect(
+				extractSourceStructure('export type * from "./m";\nexport const visible = 1;', path).map(
+					(symbol) => symbol.name,
+				),
+			).toEqual(["visible"]);
+			expect(
+				extractSourceStructure(
+					'export type * as ns from "./m";\nexport interface Shape {}',
+					path,
+				).map((symbol) => symbol.name),
+			).toEqual(["Shape"]);
+		}
+	});
+
+	it("still rejects malformed star re-exports", () => {
+		for (const source of [
+			"export type * from;",
+			"export type *;",
+			'export bogus * from "./m";',
+			'export type * from "./m";\nexport const = ;',
+		]) {
+			expect(() => extractSourceStructure(source, "index.ts")).toThrow(
+				"could not parse source structure",
+			);
+		}
+	});
+
+	it("unquotes string-literal export specifier names", () => {
+		expect(
+			extractSourceStructure('const a = 1;\nexport { a as "b-c" };', "names.ts").map(
+				(symbol) => symbol.name,
+			),
+		).toEqual(["a", "b-c"]);
 	});
 
 	it("anchors each symbol at its AST declaration rather than leading trivia", () => {

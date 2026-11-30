@@ -25,6 +25,7 @@ const expectedNativePaths = {
 	"tree-sitter-ruby": ["tree-sitter-ruby.node", "tree_sitter_ruby_binding"],
 	"tree-sitter-rust": ["tree-sitter-rust.node", "tree_sitter_rust_binding"],
 	"tree-sitter-swift": ["tree-sitter-swift.node", "tree_sitter_swift_binding"],
+	"tree-sitter-typescript": ["tree-sitter-typescript.node", "tree_sitter_typescript_binding"],
 } as const;
 
 function elf(machine: number, littleEndian = true): Uint8Array {

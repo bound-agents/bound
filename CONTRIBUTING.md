@@ -79,7 +79,7 @@ For design rationale per package, see `docs/design/` — seven topic files cover
 ## Tech Stack
 
 - **Runtime**: Bun
-- **Language**: TypeScript 6.x (strict, ES2022, bundler module resolution)
+- **Language**: TypeScript 7.x (strict, ES2022, bundler module resolution)
 - **Database**: `bun:sqlite` in WAL mode with STRICT tables
 - **Validation**: Zod v4
 - **Typed reads**: Kysely as a compile-only SQL builder (`packages/core/src/query-builder.ts`); queries compile to SQL and run synchronously through `bun:sqlite`

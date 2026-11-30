@@ -54,7 +54,7 @@
 		"tree-sitter-rust": "^0.24.0",
 		"tree-sitter-sql": "0.1.0",
 		"tree-sitter-swift": "^0.7.1",
-		"typescript": "6.0.3",
+		"tree-sitter-typescript": "^0.23.2",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
