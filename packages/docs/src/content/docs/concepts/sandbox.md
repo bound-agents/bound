@@ -39,7 +39,8 @@ Reads can reach files that the client process's operating-system permissions all
 and shell commands run under OS-level write confinement: writes are restricted to the working
 directory and temporary directories allowed by the platform sandbox (seatbelt on macOS,
 bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks`
-stay read-only on every platform while ordinary Git state remains writable.
+stay read-only on every platform while ordinary Git state remains writable. On Windows they also
+cannot be deleted, moved over, or renamed while a command runs.
 
 ## Next steps
 

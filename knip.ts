@@ -34,6 +34,8 @@ const config: KnipConfig = {
 		"packages/less": {
 			entry: ["src/boundless.tsx"],
 			project: ["src/**/*.{ts,tsx}"],
+			// Windows system binaries the lowbox tests spawn to inspect ACLs and PATH resolution.
+			ignoreBinaries: ["icacls", "icacls.exe", "where"],
 		},
 		"packages/web": {
 			entry: ["scripts/**/*.ts"],

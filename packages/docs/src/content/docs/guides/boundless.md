@@ -209,9 +209,25 @@ non-inheritable traverse ACE on `<SystemDrive>:\` and `<SystemDrive>:\Users`, an
 (the directory ACEs persist on disk). `boundless --uninstall-sandbox-setup` removes the task and
 the helper copy; grants already applied stay in place.
 
-The helper also grants each command's AppContainer list-only access to every ancestor directory of
-its writable roots, and removes that ACE when the command ends. An ancestor your account cannot
+The helper also grants traverse-only access (no listing) to every ancestor directory of the
+writable roots. Writable roots, ancestors, and the read-only `.git` protections keep their ACLs
+after each command, so later commands start without ACL work; `bound-lowbox.exe revoke-grants`
+restores the original ACLs. An ancestor your account cannot
 change and that `setup-host` has not granted is reported as missing.
+
+Tools installed under your profile and listed on `PATH` (bun, cargo, npm globals, nvm-windows
+node, including junctions such as `C:\Program Files\nodejs`) and your global Git config files are
+granted read access once and stay granted, so later commands start without ACL work. Run
+`bound-lowbox.exe revoke-grants` to remove those grants. PowerShell runs with `-NoProfile`.
+
+Git hooks that start with `#!/bin/sh`, `#!/usr/bin/env sh`, or `#!/bin/bash` run under a POSIX
+`sh` and `env` subset built into the lowbox helper, because MSYS `sh.exe` cannot start inside an
+AppContainer. The subset covers variables and parameter expansion, command substitution, pipes,
+redirections, `if`/`for`/`while`/`case`, functions, `set -euxo pipefail`, `test`/`[`, and
+arithmetic, plus built-in `cat`, `grep`, `sed`, `head`, `tail`, `wc`, `tr`, `mkdir`, `rm`, and
+`uname`. Other commands run from `PATH` (for example `git` or `bun`). A construct the subset
+does not parse prints `syntax error ...` on stderr and exits non-zero, so the hook fails and Git
+aborts the commit rather than skipping it.
 
 When a grant is missing, `boundless` logs one warning per session naming it, for example
 `lowbox sandbox is missing host grants (device:MountPointManager)`. Run

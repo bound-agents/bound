@@ -266,3 +266,7 @@ console.log(Array.isArray(getCallSites())); // false on Bun 1.4.5: a string, so 
 ```
 
 One `bash.exec()` through just-bash 3.6.1 (with or without `defenseInDepth`, including the `createSandbox` shell) leaves the process in the same state: `Error.prepareStackTrace` still `===` the original native function, `getCallSites()` a string. The damage is process-wide, so the first `createLogger()` call after any sandbox command throws `TypeError: getCallSites().slice(2).map is not a function`. Restoring `Error.prepareStackTrace` does not repair it, so the only in-repo workaround is wrapping `node:util`'s `getCallSites`. Stay on `10.3.1`, which reads callers through `Error.prepareStackTrace` and never calls `getCallSites`, until Bun or pino fixes its side.
+
+## Bun's `child_process.spawn` never emits `'spawn'` for 4-fd stdio on Windows
+
+On Bun 1.4.5 for Windows, `node:child_process.spawn` with `stdio: ["ignore", "pipe", "pipe", "pipe"]` starts the OS process synchronously (`child.pid` is already a number on return) and, inside `bun test`, never emits the `'spawn'` event. Code that unconditionally awaits `child.once("spawn")` hangs forever. `spawnLowbox` (`packages/less/src/tools/lowbox-runtime.ts`) waits for `'spawn'` only when `typeof child.pid !== "number"` (EventEmitter test doubles) and keeps an `'error'` listener so launch failures still reject.

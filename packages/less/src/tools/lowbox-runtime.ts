@@ -1,6 +1,13 @@
 /// <reference path="./lowbox-embedded.d.ts" />
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -127,7 +134,11 @@ export function buildLowboxArgs(
 	tempRoot: string,
 	controlHandle: string,
 	testNamespace?: string,
+	readonlyRoots?: string[],
 ): string[] {
+	// Test namespaces mint a fresh capability SID per run, so walking the host's
+	// PATH toolchains there would restamp tens of thousands of files per test.
+	const roots = readonlyRoots ?? (testNamespace ? [] : defaultUserPathReadonlyRoots());
 	return [
 		"spawn",
 		"--control-handle",
@@ -160,7 +171,81 @@ export function buildLowboxArgs(
 			"--git-protected",
 			path,
 		]),
+		// User-profile PATH entries (bun, cargo, npm globals, …) are not readable by
+		// AppContainers by default; grant them read/execute so tools resolve.
+		...roots.flatMap((path) => ["--readonly", path]),
+		// PowerShell would otherwise load $PROFILE from Documents, which the
+		// sandbox cannot read, and print an error before every command.
+		...(isPowerShell(shell) ? ["--shell-arg", "-NoProfile"] : []),
 	];
+}
+
+function isPowerShell(shell: ResolvedShell): boolean {
+	return /(^|[\\/])(powershell|pwsh)(\.exe)?$/i.test(shell.command);
+}
+
+const BROAD_PROFILE_CHILDREN = [
+	"appdata",
+	"appdata\\local",
+	"appdata\\roaming",
+	"appdata\\locallow",
+	"documents",
+	"desktop",
+	"downloads",
+];
+
+function normalizeKey(path: string): string {
+	return path.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
+function realOrSelf(path: string): string {
+	try {
+		return realpathSync.native(path);
+	} catch {
+		return path;
+	}
+}
+
+/**
+ * Directories on PATH whose real location lives under the user profile (bun,
+ * cargo, npm globals, nvm-windows node). Each entry is resolved through
+ * junctions/symlinks first, so `C:\Program Files\nodejs` pointing into
+ * `%APPDATA%\nvm\vX` yields the real target. Broad containers (the profile,
+ * AppData and its Local/Roaming roots, Documents, Desktop, Downloads) are
+ * never returned.
+ */
+let defaultPathRootsCache: { key: string; roots: string[] } | undefined;
+
+/** {@link userPathReadonlyRoots} for the current process env, memoized per PATH/profile. */
+function defaultUserPathReadonlyRoots(): string[] {
+	const pathValue = process.env.PATH ?? process.env.Path ?? "";
+	const profile = process.env.USERPROFILE ?? homedir();
+	const key = `${profile}\0${pathValue}`;
+	if (defaultPathRootsCache?.key !== key) {
+		defaultPathRootsCache = { key, roots: userPathReadonlyRoots(pathValue, profile) };
+	}
+	return defaultPathRootsCache.roots;
+}
+
+export function userPathReadonlyRoots(
+	pathValue: string = process.env.PATH ?? process.env.Path ?? "",
+	profile: string = process.env.USERPROFILE ?? homedir(),
+): string[] {
+	if (!profile) return [];
+	const base = normalizeKey(realOrSelf(profile));
+	const broad = new Set([base, ...BROAD_PROFILE_CHILDREN.map((child) => `${base}\\${child}`)]);
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of pathValue.split(";")) {
+		const entry = raw.trim().replace(/^"|"$/g, "");
+		if (!entry || !existsSync(entry)) continue;
+		const real = realOrSelf(entry).replace(/[\\/]+$/, "");
+		const key = normalizeKey(real);
+		if (broad.has(key) || !key.startsWith(`${base}\\`) || seen.has(key)) continue;
+		seen.add(key);
+		out.push(real);
+	}
+	return out;
 }
 
 export function parseLowboxFailure(line: string): LowboxFailure | null {
@@ -206,6 +291,7 @@ export async function spawnLowbox(
 			process.env.TEMP ?? cwd,
 			String(controlFd),
 			testNamespace,
+			cfg.lowboxReadonlyRoots,
 		),
 		{
 			cwd,
@@ -213,11 +299,15 @@ export async function spawnLowbox(
 			windowsHide: true,
 		},
 	);
+	// Bun 1.4.5 on Windows starts a 4-fd stdio child synchronously (pid is set on
+	// return) and never emits 'spawn' under `bun test`; only wait for the event
+	// when no pid exists yet. See docs/gotchas.md.
 	const spawned = new Promise<void>((resolve, reject) => {
-		child.once("spawn", resolve);
 		child.once("error", (error) =>
 			reject(new LowboxUnavailableError(`native helper failed to launch: ${error.message}`)),
 		);
+		if (typeof child.pid === "number") resolve();
+		else child.once("spawn", resolve);
 	});
 	const exited = new Promise<number>((resolve) => {
 		child.once("close", (code) => resolve(code ?? -1));

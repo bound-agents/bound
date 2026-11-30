@@ -18,9 +18,11 @@ import {
 	accessSync,
 	constants as fsConstants,
 	lstatSync,
+	mkdirSync,
 	readdirSync,
 	realpathSync,
 	statSync,
+	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -123,6 +125,8 @@ export interface GitWorktreeMetadata {
 	commondir: string;
 	/** Existing Git execution surfaces resolved by Git before tool exposure. */
 	protectedPaths: string[];
+	/** Un-resolved `core.hooksPath` (Windows lowbox rejects it when it is a reparse point). */
+	hooksPathLexical?: string;
 }
 
 /** Normalized sandbox settings, resolved from the `sandbox` config field. */
@@ -134,6 +138,11 @@ export interface ResolvedSandboxConfig {
 	onUnavailable: SandboxOnUnavailable;
 	/** Captured once at session startup; never recompute from a tool-mutated workspace. */
 	gitWorktreeMetadata?: GitWorktreeMetadata;
+	/**
+	 * @internal Test-only override of the Windows lowbox read-only roots (the oracle pins an
+	 * exact set). Not part of the config schema; operators never set it.
+	 */
+	lowboxReadonlyRoots?: string[];
 }
 
 /**
@@ -495,8 +504,11 @@ export function computeGitProtectedPaths(
 				}
 			}
 		}
+		for (const pointer of worktreePointerFiles(cwd, metadata.gitdir)) protectedPaths.add(pointer);
+		if (metadata.hooksPathLexical) protectedPaths.add(metadata.hooksPathLexical);
 		return [...protectedPaths];
 	}
+	ensureGitControlSurfaces(cwd, join(cwd, ".git"), gitDiscoveryEnv());
 	const protectedPaths: string[] = [];
 	for (const rel of GIT_CONTROL_ENTRIES) {
 		const lexicalPath = join(cwd, ".git", rel);
@@ -512,7 +524,87 @@ export function computeGitProtectedPaths(
 			// Missing paths are never bound: a missing readonly bind aborts mxc.
 		}
 	}
+	// A configured core.hooksPath (e.g. `.githooks`) runs as the operator exactly like
+	// `.git/hooks`, so a normal checkout protects it too. On Windows the lexical path goes
+	// along so lowbox rejects a `.githooks` junction instead of pinning only its target.
+	if (protectedPaths.length > 0) {
+		const hooks = effectiveHooksPath(cwd, gitDiscoveryEnv());
+		if (hooks) {
+			if (_platform === "win32") protectedPaths.push(hooks.lexical);
+			protectedPaths.push(hooks.canonical);
+		}
+	}
 	return [...new Set(protectedPaths)];
+}
+
+/**
+ * Files that select which repository a linked worktree belongs to: `<worktree>/.git`
+ * (a `gitdir:` pointer), `<gitdir>/gitdir`, and `<gitdir>/commondir`. Rewriting any
+ * of them redirects the operator's git to attacker-controlled config, so they are
+ * protected alongside the control surface. Only existing regular files are returned.
+ */
+function worktreePointerFiles(cwd: string, gitdir: string): string[] {
+	const out: string[] = [];
+	for (const candidate of [join(cwd, ".git"), join(gitdir, "gitdir"), join(gitdir, "commondir")]) {
+		try {
+			if (statSync(candidate).isFile()) out.push(candidate);
+		} catch {
+			// Absent pointer: nothing to protect.
+		}
+	}
+	return out;
+}
+
+/**
+ * Pre-creates Git control surfaces that Git would honour if the sandbox planted them: an
+ * empty `hooks` directory, and `config.worktree` when `extensions.worktreeConfig` is on.
+ * Protection covers only existing entries, so an absent one would otherwise be writable.
+ */
+function ensureGitControlSurfaces(cwd: string, gitdir: string, env: NodeJS.ProcessEnv): void {
+	try {
+		if (!statSync(gitdir).isDirectory()) return;
+	} catch {
+		return;
+	}
+	try {
+		mkdirSync(join(gitdir, "hooks"));
+	} catch {
+		// Exists already (or the gitdir is not ours to write): nothing to plant into.
+	}
+	const worktreeConfig = spawnSync(
+		"git",
+		["-C", cwd, "config", "--bool", "--get", "extensions.worktreeConfig"],
+		{ encoding: "utf8", env },
+	);
+	if (worktreeConfig.status === 0 && worktreeConfig.stdout.trim() === "true") {
+		try {
+			writeFileSync(join(gitdir, "config.worktree"), "", { flag: "wx" });
+		} catch {
+			// Already present.
+		}
+	}
+}
+
+/** Effective `core.hooksPath` (lexical and canonical), or undefined when unset or missing. */
+function effectiveHooksPath(
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): { lexical: string; canonical: string } | undefined {
+	// Let Git parse its effective config (includes, quotes, escape sequences, and
+	// config.worktree overrides) and normalize the path before tools run.
+	const hooksPath = spawnSync("git", ["-C", cwd, "config", "--path", "--get", "core.hooksPath"], {
+		encoding: "utf8",
+		env,
+	});
+	const configured = hooksPath.status === 0 ? hooksPath.stdout.trim() : "";
+	if (!configured) return undefined;
+	const lexical = isAbsolute(configured) ? configured : resolve(cwd, configured);
+	try {
+		return { lexical, canonical: realpathSync(lexical) };
+	} catch {
+		// A missing hooks path is harmless: no bind is possible yet.
+		return undefined;
+	}
 }
 
 /**
@@ -567,6 +659,8 @@ function captureGitWorktreeMetadata(cwd: string): GitWorktreeMetadata | undefine
 		// <commondir>/worktrees. A normal checkout uses the common directory itself.
 		if (gitdir !== commondir && !isWithin(gitdir, join(commondir, "worktrees"))) return undefined;
 
+		ensureGitControlSurfaces(cwd, gitdir, env);
+		if (commondir !== gitdir) ensureGitControlSurfaces(cwd, commondir, env);
 		const protectedPaths: string[] = [];
 		for (const base of new Set([gitdir, commondir])) {
 			for (const rel of GIT_CONTROL_ENTRIES) {
@@ -577,27 +671,15 @@ function captureGitWorktreeMetadata(cwd: string): GitWorktreeMetadata | undefine
 				}
 			}
 		}
-		// Let Git parse its effective config (includes, quotes, escape sequences, and
-		// config.worktree overrides) and normalize the path before tools run.
-		const hooksPath = spawnSync("git", ["-C", cwd, "config", "--path", "--get", "core.hooksPath"], {
-			encoding: "utf8",
-			env,
-		});
-		if (hooksPath.status === 0 && hooksPath.stdout.trim()) {
-			try {
-				const configuredHooksPath = hooksPath.stdout.trim();
-				protectedPaths.push(
-					realpathSync(
-						isAbsolute(configuredHooksPath)
-							? configuredHooksPath
-							: resolve(cwd, configuredHooksPath),
-					),
-				);
-			} catch {
-				// A missing hooks path is harmless: no bind is possible yet.
-			}
-		}
-		return { gitdir, commondir, protectedPaths: [...new Set(protectedPaths)] };
+		const hooks = effectiveHooksPath(cwd, env);
+		if (hooks) protectedPaths.push(hooks.canonical);
+		if (gitdir !== commondir) protectedPaths.push(...worktreePointerFiles(cwd, gitdir));
+		return {
+			gitdir,
+			commondir,
+			protectedPaths: [...new Set(protectedPaths)],
+			...(hooks ? { hooksPathLexical: hooks.lexical } : {}),
+		};
 	} catch {
 		return undefined;
 	}
