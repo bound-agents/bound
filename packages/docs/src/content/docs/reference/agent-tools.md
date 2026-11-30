@@ -130,14 +130,22 @@ client's working directory:
 
 | Tool | Purpose |
 | --- | --- |
-| `boundless_read` | Reads files with stable line anchors. |
+| `boundless_read` | Reads one file, or several files in one call through `paths`, with stable line anchors. |
 | `boundless_read_structure` | Lists top-level declarations from supported source files with line anchors. |
 | `boundless_write` | Creates or replaces files atomically. |
 | `boundless_edit` | Applies anchored edits from a prior read. |
-| `boundless_search` | Searches files with regular expressions. |
+| `boundless_search` | Searches directories or individual files with regular expressions; `paths` searches several at once. |
 | `boundless_bash` | Executes a shell command under platform write confinement. |
 | `boundless_copy` | Copies a file between the host and Bound's virtual filesystem. |
 
+The file tools and `boundless_bash` accept an optional `cwd` that sets the directory relative
+paths resolve against, such as a worktree or subdirectory. Write confinement and the system
+database guard stay anchored to the session working directory whatever `cwd` names.
+`boundless_read_structure` only reads files inside its effective `cwd`.
+
 Write tools refuse paths targeting Bound's system database (`bound.db` and its WAL/SHM siblings).
+When a shell command slices or patches files with `sed`, `perl -i`, `python`, or `cat >`,
+`boundless_bash` prefixes its output with a `[tool-hint]` line pointing to the file tools. The
+command still runs.
 Shell output longer than 32 visual rows is elided in the middle, and output over 256 KiB is
 offloaded before reaching the transcript.

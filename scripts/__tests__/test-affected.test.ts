@@ -1,11 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import { resolve } from "node:path";
 import {
+	buildTestExecutionPlan,
 	buildWorkspaceGraph,
 	determineAffectedPackages,
 	gateIgnoreArgs,
+	gateTimeoutArg,
 	hasTestFiles,
 	isGlobalFile,
+	isNonCodePackageFile,
+	isParallelSafeDir,
 	packageDirForFile,
 	pkgDirFromGlobMatch,
 	sanitizedTestEnv,
@@ -242,5 +246,195 @@ describe("test-affected: sanitizedTestEnv", () => {
 		expect(cleaned.GIT_DIR).toBeUndefined();
 		expect(cleaned.GIT_INDEX_FILE).toBeUndefined();
 		expect(cleaned.GIT_WORK_TREE).toBeUndefined();
+	});
+});
+
+describe("test-affected: isNonCodePackageFile", () => {
+	it("excludes packages/docs files and package-root Markdown from direct package selection", () => {
+		expect(isNonCodePackageFile("packages/docs/src/content/docs/guides/boundless.md")).toBe(true);
+		expect(isNonCodePackageFile("packages/docs/STYLE_GUIDE.md")).toBe(true);
+		// Package-local Markdown that tests read must still select its package.
+		expect(
+			isNonCodePackageFile("packages/agent/src/bundled-skills/bound-reference/references/tools.md"),
+		).toBe(false);
+		expect(isNonCodePackageFile("packages/agent/README.md")).toBe(true);
+		expect(isNonCodePackageFile("packages/platforms/CLAUDE.md")).toBe(true);
+		// Markdown under src/, scripts/, or test dirs still selects its package.
+		expect(isNonCodePackageFile("packages/agent/src/bundled-skills/x/SKILL.md")).toBe(false);
+		expect(isNonCodePackageFile("packages/agent/scripts/agent-harness/README.md")).toBe(false);
+		expect(isNonCodePackageFile("packages/web/test/fixtures/a.md")).toBe(false);
+		// Package-root config and code still select their package.
+		expect(isNonCodePackageFile("packages/agent/package.json")).toBe(false);
+		expect(isNonCodePackageFile("packages/agent/tsconfig.json")).toBe(false);
+		expect(isNonCodePackageFile("packages/agent/index.ts")).toBe(false);
+	});
+
+	it("does not fan out a package-root Markdown edit to dependents", () => {
+		const graph = fixtureGraph();
+		expect(determineAffectedPackages(["packages/shared/CLAUDE.md"], graph).size).toBe(0);
+	});
+
+	it("drops docs-only changes from the affected set", () => {
+		const graph = fixtureGraph();
+		graph.deps.set("packages/docs", new Set());
+		graph.dependents.set("packages/docs", new Set());
+		expect(determineAffectedPackages(["packages/docs/src/x.md"], graph).size).toBe(0);
+		expect([
+			...determineAffectedPackages(["packages/docs/src/x.md", "packages/web/src/a.ts"], graph),
+		]).toEqual(["packages/web"]);
+	});
+});
+
+describe("test-affected: gateTimeoutArg / isParallelSafeDir", () => {
+	it("mirrors CI's per-test timeout", () => {
+		expect(gateTimeoutArg("win32")).toBe("--timeout=30000");
+		expect(gateTimeoutArg("darwin")).toBe("--timeout=15000");
+		expect(gateTimeoutArg("linux")).toBe("--timeout=15000");
+	});
+
+	it("mirrors CI's parallel rule", () => {
+		expect(isParallelSafeDir("packages/core", "win32")).toBe(false);
+		expect(isParallelSafeDir("packages/agent", "darwin")).toBe(false);
+		expect(isParallelSafeDir("packages/core", "darwin")).toBe(true);
+		expect(isParallelSafeDir("packages/agent", "linux")).toBe(true);
+	});
+});
+
+describe("test-affected: buildTestExecutionPlan", () => {
+	const ignore = gateIgnoreArgs();
+	const dirs = ["packages/agent", "packages/core", "scripts"];
+
+	describe("narrowed path (!isFull)", () => {
+		it("darwin: parallel-safe dirs together, packages/agent in its own serial run", () => {
+			expect(buildTestExecutionPlan(dirs, { isFull: false, platform: "darwin" })).toEqual([
+				{
+					dirs: ["packages/core", "scripts"],
+					args: [
+						"bun",
+						"--no-orphans",
+						"test",
+						"./packages/core",
+						"./scripts",
+						"--parallel=2",
+						"--timeout=15000",
+						...ignore,
+						"--changed=HEAD",
+					],
+				},
+				{
+					dirs: ["packages/agent"],
+					args: [
+						"bun",
+						"--no-orphans",
+						"test",
+						"./packages/agent",
+						"--timeout=15000",
+						...ignore,
+						"--changed=HEAD",
+					],
+				},
+			]);
+		});
+
+		it("darwin: omits the serial run when packages/agent is not affected", () => {
+			const plan = buildTestExecutionPlan(["packages/web"], { isFull: false, platform: "darwin" });
+			expect(plan).toHaveLength(1);
+			expect(plan[0].args).toContain("--parallel=2");
+		});
+
+		it("darwin: agent-only changes emit just the serial run", () => {
+			const plan = buildTestExecutionPlan(["packages/agent"], {
+				isFull: false,
+				platform: "darwin",
+			});
+			expect(plan).toHaveLength(1);
+			expect(plan[0].args.some((a) => a.startsWith("--parallel"))).toBe(false);
+		});
+
+		it("linux: one parallel run over every dir", () => {
+			expect(buildTestExecutionPlan(dirs, { isFull: false, platform: "linux" })).toEqual([
+				{
+					dirs,
+					args: [
+						"bun",
+						"--no-orphans",
+						"test",
+						"./packages/agent",
+						"./packages/core",
+						"./scripts",
+						"--parallel=2",
+						"--timeout=15000",
+						...ignore,
+						"--changed=HEAD",
+					],
+				},
+			]);
+		});
+
+		it("win32: one serial run with the 30s timeout", () => {
+			expect(buildTestExecutionPlan(dirs, { isFull: false, platform: "win32" })).toEqual([
+				{
+					dirs,
+					args: [
+						"bun",
+						"--no-orphans",
+						"test",
+						"./packages/agent",
+						"./packages/core",
+						"./scripts",
+						"--timeout=30000",
+						...ignore,
+						"--changed=HEAD",
+					],
+				},
+			]);
+		});
+
+		it("emits nothing for no dirs", () => {
+			expect(buildTestExecutionPlan([], { isFull: false, platform: "linux" })).toEqual([]);
+		});
+	});
+
+	describe("full path (isFull)", () => {
+		const full = ["packages/agent", "packages/core"];
+
+		it("darwin: per-dir runs, parallel except packages/agent, never --changed", () => {
+			expect(buildTestExecutionPlan(full, { isFull: true, platform: "darwin" })).toEqual([
+				{
+					dirs: ["packages/agent"],
+					args: ["bun", "--no-orphans", "test", "./packages/agent", "--timeout=15000", ...ignore],
+				},
+				{
+					dirs: ["packages/core"],
+					args: [
+						"bun",
+						"--no-orphans",
+						"test",
+						"./packages/core",
+						"--parallel=2",
+						"--timeout=15000",
+						...ignore,
+					],
+				},
+			]);
+		});
+
+		it("linux: every per-dir run is parallel", () => {
+			const plan = buildTestExecutionPlan(full, { isFull: true, platform: "linux" });
+			expect(plan.map((p) => p.dirs)).toEqual([["packages/agent"], ["packages/core"]]);
+			for (const p of plan) {
+				expect(p.args).toContain("--parallel=2");
+				expect(p.args).toContain("--timeout=15000");
+				expect(p.args).not.toContain("--changed=HEAD");
+			}
+		});
+
+		it("win32: every per-dir run is serial with the 30s timeout", () => {
+			const plan = buildTestExecutionPlan(full, { isFull: true, platform: "win32" });
+			for (const p of plan) {
+				expect(p.args.some((a) => a.startsWith("--parallel"))).toBe(false);
+				expect(p.args).toContain("--timeout=30000");
+			}
+		});
 	});
 });

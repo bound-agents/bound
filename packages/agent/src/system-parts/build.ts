@@ -37,7 +37,9 @@ export const CONCURRENCY_PARAGRAPH =
 	"in parallel in one turn, read full files rather than micro-paging small line slices, and " +
 	"batch all planned edits to a single file into one `edits` array rather than editing " +
 	"hunk-by-hunk across turns; sequence calls across turns only when a later call's arguments " +
-	"genuinely depend on an earlier result. Across turns, each conversation is a *thread*, and " +
+	"genuinely depend on an earlier result. On the file and search tools, pass `paths` to cover " +
+	"several files in one call (or issue parallel calls) and `cwd` to resolve relative paths, " +
+	"instead of shelling out to `sed`/`grep`/`python` to read or patch files. Across turns, each conversation is a *thread*, and " +
 	"bound can run many threads in parallel — including threads you spawn for yourself. Use " +
 	"`task` (action=schedule) to fan work out into sibling threads (deferred `--in`, recurring " +
 	"`--every`, or event-driven `--on`); each scheduled task runs in its own thread. Use `--after` " +

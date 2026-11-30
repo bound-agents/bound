@@ -133,13 +133,21 @@ describe("built-in-tools", () => {
 			expect(description).toContain(".rs");
 		});
 
-		it("exposes only the path parameter", () => {
+		it("exposes path plus an optional cwd parameter", () => {
 			const parameters = tool("bms_read_structure").toolDefinition.function.parameters as {
 				required: string[];
 				properties: Record<string, unknown>;
 			};
 			expect(parameters.required).toEqual(["path"]);
-			expect(Object.keys(parameters.properties)).toEqual(["path"]);
+			expect(Object.keys(parameters.properties)).toEqual(["path", "cwd"]);
+		});
+
+		it("resolves a relative path against cwd", async () => {
+			fs.writeFileSync("/home/user/proj/src/a.ts", "export const answer = 42;\n");
+			const result = String(
+				await tool("bms_read_structure").execute({ path: "src/a.ts", cwd: "/home/user/proj" }),
+			);
+			expect(result).toContain("answer");
 		});
 	});
 
@@ -238,6 +246,86 @@ describe("built-in-tools", () => {
 			const def = tool("bms_read").toolDefinition.function;
 			expect(def.description).toContain("Omit offset and limit");
 			expect(def.description).toContain("in parallel");
+			expect(def.description).toContain("paths");
+			const params = def.parameters as { required?: string[]; properties: Record<string, unknown> };
+			expect(params.required ?? []).not.toContain("path");
+			expect(Object.keys(params.properties)).toEqual(["path", "paths", "cwd", "offset", "limit"]);
+		});
+
+		it("resolves relative paths against /home/user by default and against cwd when given", async () => {
+			fs.writeFileSync("/home/user/a.txt", "home\n");
+			fs.writeFileSync("/tmp/proj/b.txt", "proj\n");
+			expect(await tool("bms_read").execute({ path: "a.txt" })).toBe(hl(1, "home"));
+			expect(await tool("bms_read").execute({ path: "b.txt", cwd: "/tmp/proj" })).toBe(
+				hl(1, "proj"),
+			);
+			expect(await tool("bms_read").execute({ path: "../a.txt", cwd: "proj" })).toBe(hl(1, "home"));
+			expect(await tool("bms_read").execute({ path: "missing.txt", cwd: "/tmp/proj" })).toBe(
+				"Error: file not found: /tmp/proj/missing.txt",
+			);
+		});
+
+		it("requires path or a non-empty paths array", async () => {
+			expect(await tool("bms_read").execute({})).toStartWith("Error:");
+			expect(await tool("bms_read").execute({ paths: [] })).toStartWith("Error:");
+		});
+
+		it("reads several files in one call as labeled sections with inline per-file errors", async () => {
+			fs.writeFileSync("/home/user/proj/one.txt", "first\n");
+			fs.writeFileSync("/home/user/proj/two.txt", "second\nthird\n");
+			const result = await tool("bms_read").execute({
+				paths: ["one.txt", "/home/user/proj/two.txt", "gone.txt"],
+				cwd: "/home/user/proj",
+			});
+			expect(result).toBe(
+				[
+					`=== /home/user/proj/one.txt ===\n${hl(1, "first")}`,
+					`=== /home/user/proj/two.txt ===\n${hl(1, "second")}\n${hl(2, "third")}`,
+					"=== /home/user/proj/gone.txt ===\nError: file not found: /home/user/proj/gone.txt",
+				].join("\n\n"),
+			);
+		});
+
+		it("applies offset/limit per file and includes path alongside paths without duplicates", async () => {
+			fs.writeFileSync("/home/user/a.txt", "a1\na2\na3\n");
+			fs.writeFileSync("/home/user/b.txt", "b1\nb2\n");
+			const result = await tool("bms_read").execute({
+				path: "a.txt",
+				paths: ["a.txt", "b.txt"],
+				offset: 2,
+				limit: 1,
+			});
+			expect(result).toBe(
+				[
+					`=== /home/user/a.txt ===\n${hl(2, "a2")}\n[Use offset=3 to continue]`,
+					`=== /home/user/b.txt ===\n${hl(2, "b2")}`,
+				].join("\n\n"),
+			);
+		});
+
+		it("returns an error string when every requested file fails", async () => {
+			const result = (await tool("bms_read").execute({
+				paths: ["/nope1", "C:\\host.txt"],
+			})) as string;
+			expect(result).toStartWith("Error: all 2 paths failed to read");
+			expect(result).toContain("=== /nope1 ===\nError: file not found: /nope1");
+			expect(result).toContain("Error: not a sandbox VFS path: C:\\host.txt");
+		});
+
+		it("returns content blocks when a multi-file read includes an image", async () => {
+			const png = Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+				"base64",
+			);
+			await fs.writeFile("/home/user/pic.png", png.toString("binary"));
+			fs.writeFileSync("/home/user/t.txt", "text\n");
+			const result = await tool("bms_read").execute({ paths: ["t.txt", "pic.png"] });
+			expect(Array.isArray(result)).toBe(true);
+			const blocks = result as Array<{ type: string; text?: string }>;
+			expect(blocks.map((b) => b.type)).toEqual(["text", "text", "text", "image"]);
+			expect(blocks[0].text).toBe(`=== /home/user/t.txt ===\n${hl(1, "text")}`);
+			expect(blocks[1].text).toBe("=== /home/user/pic.png ===");
+			expect(blocks[2].text).toBe("Image file: /home/user/pic.png");
 		});
 	});
 
@@ -317,9 +405,40 @@ describe("built-in-tools", () => {
 			expect(result).toStartWith("Error:");
 		});
 
-		it("rejects a relative path on write", async () => {
+		it("resolves a relative write path against /home/user", async () => {
 			const result = await tool("bms_write").execute({ path: "notes.md", content: "hi" });
-			expect(result).toStartWith("Error:");
+			expect(result).toBe("Wrote 2 bytes to /home/user/notes.md");
+			expect(await fs.readFile("/home/user/notes.md")).toBe("hi");
+		});
+
+		it("resolves a relative write path against cwd and still enforces writable roots", async () => {
+			const ok = await tool("bms_write").execute({ path: "x.txt", cwd: "/tmp/work", content: "y" });
+			expect(ok).toBe("Wrote 1 bytes to /tmp/work/x.txt");
+
+			const escaped = await tool("bms_write").execute({
+				path: "../../etc/passwd",
+				cwd: "/tmp/work",
+				content: "nope",
+			});
+			expect(escaped).toStartWith("Error: not a writable sandbox VFS path: /etc/passwd");
+
+			const outside = await tool("bms_write").execute({ path: "f", cwd: "/var", content: "n" });
+			expect(outside).toStartWith("Error: not a writable");
+		});
+
+		it("rejects a host-shaped cwd on every file tool", async () => {
+			const cwd = "C:\\Users\\user";
+			const results = await Promise.all([
+				tool("bms_read").execute({ path: "a.txt", cwd }),
+				tool("bms_read_structure").execute({ path: "a.ts", cwd }),
+				tool("bms_write").execute({ path: "a.txt", cwd, content: "x" }),
+				tool("bms_edit").execute({ path: "a.txt", cwd, edits: [] }),
+				tool("bms_search").execute({ pattern: "x", cwd }),
+			]);
+			for (const result of results) {
+				expect(result).toStartWith("Error: not a sandbox VFS path");
+			}
+			expect(await fs.readdir("/")).not.toContain("C:\\Users\\user");
 		});
 
 		it("allows writes under /tmp", async () => {
@@ -517,6 +636,17 @@ describe("built-in-tools", () => {
 			expect(result).toMatch(/@@ -\d/);
 		});
 
+		it("edits a relative path resolved against cwd", async () => {
+			fs.writeFileSync("/tmp/repo/src/x.ts", "old\n");
+			const result = await tool("bms_edit").execute({
+				path: "src/x.ts",
+				cwd: "/tmp/repo",
+				edits: [{ start: anchor(1, "old"), end: anchor(1, "old"), content: "new" }],
+			});
+			expect(result).toContain("--- /tmp/repo/src/x.ts");
+			expect(await fs.readFile("/tmp/repo/src/x.ts")).toBe("new\n");
+		});
+
 		it("documents multi-hunk edits[] batching and parallel file edits", () => {
 			const def = tool("bms_edit").toolDefinition.function;
 			expect(def.description).toContain("single edits array");
@@ -667,6 +797,43 @@ describe("built-in-tools", () => {
 			const result = (await tool("bms_search").execute({ pattern: "greeting" })) as string;
 			expect(result).toContain("/src/alpha.ts");
 			expect(result).not.toContain("node_modules");
+		});
+
+		it("matches the union of path and paths scopes", async () => {
+			await fs.writeFile("/other/gamma.ts", "hello gamma\n");
+			const result = (await tool("bms_search").execute({
+				pattern: "hello",
+				case_insensitive: true,
+				path: "/docs",
+				paths: ["/src/beta.ts"],
+			})) as string;
+			expect(result).toContain("/docs/readme.md");
+			expect(result).toContain("/src/beta.ts");
+			expect(result).not.toContain("/src/alpha.ts");
+			expect(result).not.toContain("/other/gamma.ts");
+		});
+
+		it("resolves relative scopes against cwd and defaults the scope to cwd", async () => {
+			await fs.writeFile("/home/user/proj/a.ts", "hello proj\n");
+			await fs.writeFile("/home/user/proj/sub/b.ts", "hello sub\n");
+			await fs.writeFile("/home/user/elsewhere.ts", "hello elsewhere\n");
+
+			const scoped = (await tool("bms_search").execute({
+				pattern: "hello",
+				paths: ["sub"],
+				cwd: "/home/user/proj",
+			})) as string;
+			expect(scoped).toContain("/home/user/proj/sub/b.ts");
+			expect(scoped).not.toContain("/home/user/proj/a.ts");
+
+			const cwdOnly = (await tool("bms_search").execute({
+				pattern: "hello",
+				cwd: "/home/user/proj",
+			})) as string;
+			expect(cwdOnly).toContain("/home/user/proj/a.ts");
+			expect(cwdOnly).toContain("/home/user/proj/sub/b.ts");
+			expect(cwdOnly).not.toContain("elsewhere");
+			expect(cwdOnly).not.toContain("/src/alpha.ts");
 		});
 
 		it("returns an error string for an invalid regex", async () => {

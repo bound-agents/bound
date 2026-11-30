@@ -3,7 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { applyHashlineEdits, formatWithHashes, type HashlineEdit } from "@bound/shared";
 import { contextFileStaleNote, isContextFile } from "./context-files";
 import { checkDbWrite } from "./db-guard";
-import { formatProvenance } from "./provenance";
+import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import { DISABLED_SANDBOX, guardWriteTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
@@ -48,7 +48,11 @@ async function editToolImpl(
 ): Promise<ToolResult> {
 	const { file_path } = args as { file_path?: string };
 
-	const provenance = formatProvenance(hostname, cwd, "boundless_edit");
+	// `cwd` only moves where a relative file_path resolves. Every guard below
+	// still validates the resolved target against the SESSION cwd, so the arg
+	// cannot widen write confinement or dodge the system-DB guard.
+	const effectiveCwd = resolveEffectiveCwd(cwd, args.cwd);
+	const provenance = formatProvenance(hostname, effectiveCwd, "boundless_edit");
 	const fail = (text: string): ToolResult => ({
 		content: [provenance, { type: "text", text }],
 		isError: true,
@@ -63,16 +67,16 @@ async function editToolImpl(
 		return fail(edits);
 	}
 
-	const resolvedPath = isAbsolute(file_path) ? file_path : resolve(cwd, file_path);
+	const resolvedPath = isAbsolute(file_path) ? file_path : resolve(effectiveCwd, file_path);
 
 	// System-DB guard (#207): same correctness rule as boundless_write.
-	const dbDenied = checkDbWrite("boundless_edit", file_path, cwd);
+	const dbDenied = checkDbWrite("boundless_edit", resolvedPath, cwd);
 	if (dbDenied) {
 		return fail(dbDenied);
 	}
 
 	// Guard before the read so a denied edit fails with the rich sandbox error.
-	const writeDenied = guardWriteTarget(TOOL_NAMES.edit, file_path, cwd, sandbox);
+	const writeDenied = guardWriteTarget(TOOL_NAMES.edit, resolvedPath, cwd, sandbox);
 	if (writeDenied) return fail(writeDenied);
 
 	try {
@@ -99,7 +103,7 @@ async function editToolImpl(
 				: summary;
 
 		const blocks: ToolResult["content"] = [provenance, { type: "text", text }];
-		if (isContextFile(file_path, cwd, contextFiles)) {
+		if (isContextFile(resolvedPath, cwd, contextFiles)) {
 			blocks.push({ type: "text", text: contextFileStaleNote(file_path) });
 		}
 

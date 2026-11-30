@@ -34,6 +34,17 @@ export interface BuildToolSetOptions {
 	contextFiles?: readonly string[];
 }
 
+/**
+ * Shared `cwd` parameter for the file tools. Like `boundless_bash`'s `cwd`, it
+ * only moves where relative paths resolve; write confinement stays anchored to
+ * the session working directory.
+ */
+const CWD_PARAM = {
+	type: "string",
+	description:
+		"Directory that relative paths resolve against (defaults to the working directory shown in your context), e.g. a worktree or subdirectory. Writes stay confined to the working directory regardless.",
+} as const;
+
 export function buildToolSet({
 	hostname,
 	mcpTools,
@@ -62,16 +73,23 @@ export function buildToolSet({
 					"without reproducing their text. Empty or whitespace-only lines use the visible hash 0000. " +
 					"Omit offset and limit to read the entire file at once so all of its anchors are in context; " +
 					"use offset and limit only when paging through very large files. " +
-					"When you need several files, call boundless_read for all of them in parallel in one turn.",
+					"When you need several files, pass them all in one call via paths (or call boundless_read for each in parallel in one turn).",
 				parameters: {
 					type: "object",
-					required: ["file_path"],
+					required: [],
 					properties: {
 						file_path: {
 							type: "string",
 							description:
-								"Path to file to read (relative to cwd if not absolute; prefer a relative path for files in the working tree and its subdirectories)",
+								"Path to one file to read (relative to cwd if not absolute; prefer a relative path for files in the working tree and its subdirectories). Pass file_path for one file or paths for several.",
 						},
+						paths: {
+							type: "array",
+							items: { type: "string" },
+							description:
+								"Several files to read in one call, each rendered under a `=== path ===` header. A missing file reports its error inline without failing the others.",
+						},
+						cwd: CWD_PARAM,
 						offset: {
 							type: "number",
 							description: "Starting line number (1-indexed, optional; omit to read from line 1)",
@@ -98,6 +116,11 @@ export function buildToolSet({
 							type: "string",
 							description: "Path to a file (relative to cwd if not absolute).",
 						},
+						cwd: {
+							type: "string",
+							description:
+								"Directory that path resolves against and must stay inside (defaults to the working directory shown in your context), e.g. a worktree.",
+						},
 					},
 				},
 			},
@@ -120,6 +143,7 @@ export function buildToolSet({
 							type: "string",
 							description: "Content to write",
 						},
+						cwd: CWD_PARAM,
 					},
 				},
 			},
@@ -148,6 +172,7 @@ export function buildToolSet({
 							description:
 								"Path to file to edit (relative to cwd if not absolute; prefer a relative path for files in the working tree and its subdirectories)",
 						},
+						cwd: CWD_PARAM,
 						edits: {
 							type: "array",
 							description:
@@ -258,8 +283,15 @@ export function buildToolSet({
 						path: {
 							type: "string",
 							description:
-								"Optional subdirectory to scope the search to (relative to cwd if not absolute; prefer a relative path). Defaults to the whole working directory.",
+								"Optional subdirectory or file to scope the search to (relative to cwd if not absolute; prefer a relative path). Defaults to the whole working directory.",
 						},
+						paths: {
+							type: "array",
+							items: { type: "string" },
+							description:
+								"Several directories and/or files to search in one call (combined with path when both are given; each file is reported once).",
+						},
+						cwd: CWD_PARAM,
 						case_insensitive: {
 							type: "boolean",
 							description: "Match case-insensitively (default false).",

@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { buildOffloadMessage, TOOL_RESULT_OFFLOAD_THRESHOLD } from "@bound/shared";
-import { checkDbCommand } from "./db-guard";
+import { checkDbCommand, checkShellFileSubstitute } from "./db-guard";
 import { spawnLowbox } from "./lowbox-runtime";
 import { createTreeKiller } from "./process-tree";
 import { formatProvenance } from "./provenance";
@@ -309,6 +309,9 @@ export async function bashToolWithStreaming(
 	// varied to pattern-block) when the command line reaches for the SQLite CLI
 	// or names the bound database file.
 	const dbNote = checkDbCommand(command);
+	// Tool-ergonomics nudge: shell sed/cat/python file slicing or patching
+	// regenerates file text the file tools address by anchor. Advisory only.
+	const toolHint = checkShellFileSubstitute(command);
 
 	const timeoutMs = timeout ?? DEFAULT_TIMEOUT_MS;
 
@@ -444,7 +447,7 @@ export async function bashToolWithStreaming(
 
 			// Assemble the full result, then offload to a local file if it's too
 			// large for the context window (mirrors the agent VFS offload path).
-			const notes = [dbNote, sandboxNote].filter(Boolean).join("\n");
+			const notes = [toolHint, dbNote, sandboxNote].filter(Boolean).join("\n");
 			const formattedOutput = `${notes ? `${notes}\n` : ""}${formatBashOutput(exitCode, stdout, stderr)}`;
 			const offloaded = offloadIfOversized(formattedOutput, shell.toolName);
 
