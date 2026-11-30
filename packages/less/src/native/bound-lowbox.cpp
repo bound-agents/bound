@@ -633,8 +633,13 @@ bool writeDaclInPlace(HANDLE file, PACL dacl, SECURITY_DESCRIPTOR_CONTROL contro
 	SECURITY_DESCRIPTOR descriptor{};
 	if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
 		!SetSecurityDescriptorDacl(&descriptor, TRUE, dacl, FALSE)) return false;
-	const SECURITY_DESCRIPTOR_CONTROL bits = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
-	if (!SetSecurityDescriptorControl(&descriptor, bits, control & bits)) return false;
+	// NtSetSecurityObject drops SE_DACL_AUTO_INHERITED unless SE_DACL_AUTO_INHERIT_REQ asks for it,
+	// which would turn a D:AI descriptor into D: on every in-place write (stamp and revoke alike).
+	const SECURITY_DESCRIPTOR_CONTROL bits =
+		SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+	SECURITY_DESCRIPTOR_CONTROL wanted = control & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
+	if (wanted & SE_DACL_AUTO_INHERITED) wanted |= SE_DACL_AUTO_INHERIT_REQ;
+	if (!SetSecurityDescriptorControl(&descriptor, bits, wanted)) return false;
 	return SetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, &descriptor) != FALSE;
 }
 
@@ -2530,17 +2535,32 @@ void propagateInheritedAce(const std::wstring& directory, PSID sid, DWORD mask, 
 		}
 		if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 		const bool isDirectory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-		PACL dacl = nullptr;
-		PSECURITY_DESCRIPTOR descriptor = nullptr;
-		if (GetSecurityInfo(file.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
-			&dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+		// Read the raw kernel descriptor. GetSecurityInfo synthesizes SE_DACL_PROTECTED for a child
+		// whose DACL lacks SE_DACL_AUTO_INHERITED under a parent that has it, which would end the
+		// walk at an ordinary directory; the kernel bit is set only on genuinely protected DACLs.
+		DWORD needed = 0;
+		GetKernelObjectSecurity(file.value, DACL_SECURITY_INFORMATION, nullptr, 0, &needed);
+		if (needed == 0) {
 			++failures;
 			continue;
 		}
-		std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+		std::vector<BYTE> sdBuffer(needed);
+		PSECURITY_DESCRIPTOR descriptor = sdBuffer.data();
+		if (!GetKernelObjectSecurity(file.value, DACL_SECURITY_INFORMATION, descriptor, needed, &needed)) {
+			++failures;
+			continue;
+		}
 		SECURITY_DESCRIPTOR_CONTROL control{};
 		DWORD revision{};
-		if (!dacl || !GetSecurityDescriptorControl(descriptor, &control, &revision)) continue;
+		BOOL present = FALSE;
+		BOOL defaulted = FALSE;
+		PACL dacl = nullptr;
+		if (!GetSecurityDescriptorControl(descriptor, &control, &revision) ||
+			!GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted)) {
+			++failures;
+			continue;
+		}
+		if (!present || !dacl) continue;
 		// A protected DACL inherits nothing; its subtree inherits from it, so the walk stops there.
 		const bool isProtected = (control & SE_DACL_PROTECTED) != 0;
 		const DWORD capacity = dacl->AclSize + static_cast<DWORD>(sizeof(ACCESS_ALLOWED_ACE) + GetLengthSid(sid));
@@ -2548,26 +2568,34 @@ void propagateInheritedAce(const std::wstring& directory, PSID sid, DWORD mask, 
 		PACL next = reinterpret_cast<PACL>(storage.data());
 		bool ok = InitializeAcl(next, capacity, ACL_REVISION) != FALSE;
 		bool changed = false;
-		for (DWORD index = 0; ok && index < dacl->AceCount; ++index) {
-			void* raw = nullptr;
-			if (!GetAce(dacl, index, &raw)) {
-				ok = false;
-				break;
-			}
-			const auto* header = static_cast<ACE_HEADER*>(raw);
-			if ((header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
-				(header->AceFlags & INHERITED_ACE) &&
-				EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart), sid)) {
+		// Canonical order: explicit ACEs first, then inherited ones (the new ACE leads them).
+		for (int pass = 0; ok && pass < 2; ++pass) {
+			if (pass == 1 && add && !isProtected) {
+				const BYTE flags = static_cast<BYTE>(INHERITED_ACE | (isDirectory ? inheritAll : 0));
+				ok = AddAccessAllowedAceEx(next, ACL_REVISION, flags, mask, sid) != FALSE;
 				changed = true;
-				continue;
 			}
-			ok = AddAce(next, ACL_REVISION, MAXDWORD, raw, header->AceSize) != FALSE;
+			for (DWORD index = 0; ok && index < dacl->AceCount; ++index) {
+				void* raw = nullptr;
+				if (!GetAce(dacl, index, &raw)) {
+					ok = false;
+					break;
+				}
+				const auto* header = static_cast<ACE_HEADER*>(raw);
+				const bool inherited = (header->AceFlags & INHERITED_ACE) != 0;
+				if (inherited != (pass == 1)) continue;
+				if ((header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
+					inherited &&
+					EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart), sid)) {
+					changed = true;
+					continue;
+				}
+				ok = AddAce(next, ACL_REVISION, MAXDWORD, raw, header->AceSize) != FALSE;
+			}
 		}
-		if (ok && add && !isProtected) {
-			const BYTE flags = static_cast<BYTE>(INHERITED_ACE | (isDirectory ? inheritAll : 0));
-			ok = AddAccessAllowedAceEx(next, ACL_REVISION, flags, mask, sid) != FALSE;
-			changed = true;
-		}
+		// An unprotected descendant inherits from its auto-inherit parent, so its DACL keeps
+		// SE_DACL_AUTO_INHERITED on revoke as on stamp; dropping it would turn D:AI into D:.
+		if (!isProtected) control |= SE_DACL_AUTO_INHERITED;
 		if (!ok || (changed && !writeDaclInPlace(file.value, next, control))) {
 			++failures;
 			continue;

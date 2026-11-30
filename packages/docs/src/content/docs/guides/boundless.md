@@ -215,8 +215,9 @@ after each command, so later commands start without ACL work; `bound-lowbox.exe 
 restores the original ACLs. An ancestor your account cannot
 change and that `setup-host` has not granted is reported as missing.
 
-Tools installed under your profile and listed on `PATH` (bun, cargo, npm globals, nvm-windows
-node, including junctions such as `C:\Program Files\nodejs`) and your global Git config files are
+Toolchains listed on `PATH` outside the system trees (bun, cargo, npm globals, nvm-windows
+node, `C:\hostedtoolcache`, Chocolatey shims), including junction and symlink targets such as
+`C:\Program Files\nodejs` or `~\.bun\bin\bun.exe`, and your global Git config files are
 granted read access once and stay granted, so later commands start without ACL work. Run
 `bound-lowbox.exe revoke-grants` to remove those grants. PowerShell runs with `-NoProfile`.
 

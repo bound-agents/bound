@@ -4,8 +4,10 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -207,12 +209,15 @@ function realOrSelf(path: string): string {
 }
 
 /**
- * Directories on PATH whose real location lives under the user profile (bun,
- * cargo, npm globals, nvm-windows node). Each entry is resolved through
+ * Non-system directories on PATH (bun, cargo, npm globals, nvm-windows node,
+ * hostedtoolcache, chocolatey shims). Each entry is resolved through
  * junctions/symlinks first, so `C:\Program Files\nodejs` pointing into
- * `%APPDATA%\nvm\vX` yields the real target. Broad containers (the profile,
- * AppData and its Local/Roaming roots, Documents, Desktop, Downloads) are
- * never returned.
+ * `%APPDATA%\nvm\vX` yields the real target. Small bin directories are also
+ * scanned for file symlinks (`~\.bun\bin\bun.exe -> C:\hostedtoolcache\...`)
+ * and the link targets' directories are included. Broad containers (drive
+ * roots, the profile and its AppData/Documents/Desktop/Downloads children,
+ * `\Users`, `\ProgramData`, `%LOCALAPPDATA%\bound`) and system trees
+ * (SystemRoot, Program Files) are never returned.
  */
 let defaultPathRootsCache: { key: string; roots: string[] } | undefined;
 
@@ -227,23 +232,87 @@ function defaultUserPathReadonlyRoots(): string[] {
 	return defaultPathRootsCache.roots;
 }
 
+const SMALL_BIN_DIR_LIMIT = 64;
+
 export function userPathReadonlyRoots(
 	pathValue: string = process.env.PATH ?? process.env.Path ?? "",
 	profile: string = process.env.USERPROFILE ?? homedir(),
+	env: NodeJS.ProcessEnv = process.env,
 ): string[] {
 	if (!profile) return [];
 	const base = normalizeKey(realOrSelf(profile));
-	const broad = new Set([base, ...BROAD_PROFILE_CHILDREN.map((child) => `${base}\\${child}`)]);
+	const drive = /^[a-z]:/.exec(base)?.[0] ?? "c:";
+	const sysDrive = normalizeKey(env.SystemDrive ?? "c:");
+	const systemRoots = [
+		env.SystemRoot ?? `${drive}\\windows`,
+		env.ProgramFiles ?? `${drive}\\program files`,
+		env.ProgramW6432 ?? `${drive}\\program files`,
+		env["ProgramFiles(x86)"] ?? `${drive}\\program files (x86)`,
+		...[drive, sysDrive].flatMap((d) => [
+			`${d}\\windows`,
+			`${d}\\program files`,
+			`${d}\\program files (x86)`,
+		]),
+	].map(normalizeKey);
+	const usersRoots = [...new Set([`${drive}\\users`, `${sysDrive}\\users`])];
+	const broad = new Set([
+		base,
+		...BROAD_PROFILE_CHILDREN.map((child) => `${base}\\${child}`),
+		...[drive, sysDrive].flatMap((d) =>
+			["users", "windows", "program files", "program files (x86)", "programdata"].map(
+				(dir) => `${d}\\${dir}`,
+			),
+		),
+		...systemRoots,
+	]);
+	const localAppData = env.LOCALAPPDATA ? normalizeKey(realOrSelf(env.LOCALAPPDATA)) : undefined;
+	if (localAppData) broad.add(`${localAppData}\\bound`);
+	// A redirected %APPDATA%/%LOCALAPPDATA% (folder redirection, roaming profile
+	// on another volume) is just as broad as the in-profile default.
+	for (const dir of [env.APPDATA, env.LOCALAPPDATA]) {
+		if (dir) broad.add(normalizeKey(realOrSelf(dir)));
+	}
+	const rejected = (key: string) =>
+		/^[a-z]:$/.test(key) ||
+		broad.has(key) ||
+		// Other users' profiles and Public: only this user's profile subtree is eligible.
+		usersRoots.some(
+			(root) => key === root || (key.startsWith(`${root}\\`) && !key.startsWith(`${base}\\`)),
+		) ||
+		systemRoots.some((root) => key === root || key.startsWith(`${root}\\`)) ||
+		(localAppData !== undefined && key.startsWith(`${localAppData}\\bound\\`));
 	const seen = new Set<string>();
 	const out: string[] = [];
+	const add = (real: string): boolean => {
+		const key = normalizeKey(real);
+		if (rejected(key) || seen.has(key)) return false;
+		seen.add(key);
+		out.push(real);
+		return true;
+	};
 	for (const raw of pathValue.split(";")) {
 		const entry = raw.trim().replace(/^"|"$/g, "");
 		if (!entry || !existsSync(entry)) continue;
 		const real = realOrSelf(entry).replace(/[\\/]+$/, "");
-		const key = normalizeKey(real);
-		if (broad.has(key) || !key.startsWith(`${base}\\`) || seen.has(key)) continue;
-		seen.add(key);
-		out.push(real);
+		if (!add(real)) continue;
+		try {
+			const entries = readdirSync(real, { withFileTypes: true });
+			if (entries.length > SMALL_BIN_DIR_LIMIT) continue;
+			for (const dirent of entries) {
+				if (!dirent.isSymbolicLink()) continue;
+				try {
+					const target = realpathSync.native(join(real, dirent.name));
+					const st = statSync(target);
+					// A directory link grants the directory itself, never its parent.
+					if (st.isDirectory()) add(target);
+					else if (st.isFile()) add(dirname(target));
+				} catch {
+					// Dangling link: nothing to grant.
+				}
+			}
+		} catch {
+			// Unreadable PATH dir: keep the dir grant, skip link discovery.
+		}
 	}
 	return out;
 }
