@@ -270,6 +270,15 @@ export interface BoundPreparedFrame extends PreparedLoopFrame {
  */
 const RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS = 30_000;
 
+/**
+ * A relayed aux call may wait in the session host's per-session admission
+ * queue (#315) before its execution clock starts there. The producer allows
+ * this many execution windows on top of the session host's own wait so a call
+ * queued behind a full cap does not expire here before it ever runs; the loop's
+ * abort still cuts the wait short.
+ */
+const RELAYED_CLIENT_TOOL_QUEUE_HEADROOM_FACTOR = 8;
+
 export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
 	private yielded = false;
@@ -2505,14 +2514,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		sessionHost: EligibleHost,
 		sessionWaitMs?: number,
 	): Promise<ToolExecutionResult> {
-		// `sessionWaitMs` is how long the session host waits on the client; it owns
-		// that call's expiry and its single result. The producer waits a little
-		// longer, so the session host's verdict (result or expiry) arrives first.
+		// `sessionWaitMs` is how long the session host waits on the client once it
+		// dispatches the call; it owns that call's expiry and its single result.
+		// The call may first wait in the session host's admission queue (#315),
+		// so the producer allows queue headroom plus slack, letting the session
+		// host's verdict (result or expiry) arrive first.
 		const clientWaitMs = sessionWaitMs ?? this.inferenceTimeoutMs;
 		const timeoutMs =
 			sessionWaitMs === undefined
 				? this.inferenceTimeoutMs
-				: sessionWaitMs + RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS;
+				: sessionWaitMs * RELAYED_CLIENT_TOOL_QUEUE_HEADROOM_FACTOR +
+					RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS;
 		const tracker = this.config.handleMessageTracker;
 		const dispatchCtx = tracker
 			? (tracker.openDispatch(this.config.threadId, toolCall.id, toolCall.name) as Context)

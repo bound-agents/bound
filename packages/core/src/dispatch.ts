@@ -638,12 +638,68 @@ export function getPendingClientToolCalls(db: Database, threadId: string): Dispa
 }
 
 /**
+ * Number of client tool calls a connection has in flight on the client: rows
+ * whose `tool:call` frame was sent (`processing`) and that no result, expiry,
+ * or cancel has settled yet (#315).
+ */
+export function countProcessingClientToolCallsForConnection(
+	db: Database,
+	connectionId: string,
+): number {
+	const row = db
+		.prepare(
+			`SELECT COUNT(*) as c FROM dispatch_queue
+			 WHERE claimed_by = ? AND event_type = ? AND status = 'processing'`,
+		)
+		.get(connectionId, CLIENT_TOOL_CALL) as { c: number } | null;
+	return row?.c ?? 0;
+}
+
+/**
+ * Client tool calls bound to a connection but not yet sent to it, oldest
+ * first (#315). These wait in the session host's admission queue.
+ */
+export function listQueuedClientToolCallsForConnection(
+	db: Database,
+	connectionId: string,
+): DispatchEntry[] {
+	return db
+		.prepare(
+			`SELECT * FROM dispatch_queue
+			 WHERE claimed_by = ? AND event_type = ? AND status = 'pending'
+			 ORDER BY created_at ASC, rowid ASC`,
+		)
+		.all(connectionId, CLIENT_TOOL_CALL) as DispatchEntry[];
+}
+
+/**
+ * Bind a queued (still `pending`) client tool call to the connection that will
+ * run it, without advancing its status or `modified_at` (#315). Queue listing
+ * and the connection-close reaper key on `claimed_by`, so a call queued under
+ * an empty or stale connection id is still found.
+ */
+export function assignQueuedClientToolCallConnection(
+	db: Database,
+	entryId: string,
+	connectionId: string,
+): void {
+	db.prepare(
+		`UPDATE dispatch_queue SET claimed_by = ?
+		 WHERE message_id = ? AND event_type = ? AND status = 'pending'`,
+	).run(connectionId, entryId, CLIENT_TOOL_CALL);
+}
+
+/**
  * Expire stale client tool calls that exceeded TTL.
  * Returns the list of expired entries.
  * Atomic SELECT + UPDATE inside BEGIN IMMEDIATE to prevent TOCTOU races.
  *
+ * A `processing` row ages from `modified_at`, the moment `tool:call` was sent,
+ * so time spent in the session host's admission queue (#315) never counts
+ * against execution. A `pending` row (never sent) ages from `created_at`.
+ *
  * `excludeThreadIds` skips entries whose thread is in the set. The TTL clock
- * starts at enqueue and does not reset, so a call that legitimately holds for a
+ * does not reset after dispatch, so a call that legitimately holds for a
  * passenger — a human deliberating at a permission gate, a slow local exec —
  * burns the same window as a genuinely stuck call. The expiry scan passes the
  * threads that still have a live client session here so those calls aren't
@@ -662,7 +718,11 @@ export function expireClientToolCalls(
 	const now = new Date().toISOString();
 	const cutoff = new Date(Date.now() - ttlMs).toISOString();
 
-	const conditions = ["event_type = ?", "status IN ('pending', 'processing')", "created_at < ?"];
+	const conditions = [
+		"event_type = ?",
+		"status IN ('pending', 'processing')",
+		"(CASE WHEN status = 'processing' THEN modified_at ELSE created_at END) < ?",
+	];
 	const params: string[] = [CLIENT_TOOL_CALL, cutoff];
 	if (threadId) {
 		conditions.push("thread_id = ?");

@@ -91,6 +91,27 @@ export interface EventMap {
 		callId: string;
 		reason: "timeout" | "aborted";
 	};
+	/**
+	 * The session host held a client tool call in its per-connection FIFO
+	 * queue because the connection was at its in-flight cap (#315). Emitted
+	 * synchronously inside the `client_tool_call:created` dispatch.
+	 */
+	"client_tool_call:queued": {
+		threadId: string;
+		callId: string;
+		entryId: string;
+		connectionId: string;
+	};
+	/**
+	 * The session host sent `tool:call` for this entry to the client (#315).
+	 * Waiters start their execution clock here, not at enqueue.
+	 */
+	"client_tool_call:dispatched": {
+		threadId: string;
+		callId: string;
+		entryId: string;
+		connectionId: string;
+	};
 	"stream:chunk": { thread_id: string; chunk: WsStreamChunk };
 	/** An aux invocation created its child thread and is now executing. */
 	"aux:started": {

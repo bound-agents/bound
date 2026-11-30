@@ -486,6 +486,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			appContext.config.allowlist.default_web_user,
 		);
 
+		const wsBlock = readSyncConfig(appContext.optionalConfig)?.ws;
+		const wsConfig = wsBlock ? wsSchema.parse(wsBlock) : wsSchema.parse({});
+
 		webServer = await createWebServer(appContext.db, appContext.eventBus, {
 			port: webPort,
 			host: webHost,
@@ -551,6 +554,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// Relayed /v1/responses inference honors sync.relay.inference_timeout_ms.
 			inferenceTimeoutMs: resolveRelayConfig(readSyncConfig(appContext.optionalConfig))
 				.inference_timeout_ms,
+			maxInflightClientToolsPerSession: wsConfig.max_inflight_client_tools_per_session,
 		});
 		await webServer.start();
 
@@ -565,9 +569,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 		// Start sync server if sync prerequisites are available
 		if (appContext.siteId && keyring && appContext.logger) {
-			const wsBlock = readSyncConfig(appContext.optionalConfig)?.ws;
-			const wsConfig = wsBlock ? wsSchema.parse(wsBlock) : undefined;
-
 			syncServer = await createSyncServer(appContext.db, appContext.eventBus, {
 				port: syncPort,
 				host: syncHost,
@@ -576,12 +577,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				logger: appContext.logger,
 				hubSiteId,
 				keyManager,
-				wsConfig: wsConfig
-					? {
-							idleTimeout: wsConfig.idle_timeout,
-							backpressureLimit: wsConfig.backpressure_limit,
-						}
-					: undefined,
+				wsConfig: {
+					idleTimeout: wsConfig.idle_timeout,
+					backpressureLimit: wsConfig.backpressure_limit,
+				},
 				wsTransportHolder,
 			});
 			if (syncServer) {

@@ -601,6 +601,13 @@ export const relaySchema = z
 
 export type RelayConfig = z.infer<typeof relaySchema>;
 
+/**
+ * Per-connection cap on in-flight inherited client tool calls from auxiliary
+ * threads (#315). Excess calls queue FIFO on the session host; the parent
+ * thread's own calls bypass the cap.
+ */
+export const DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION = 8;
+
 export const wsSchema = z
 	.object({
 		backfill_interval: z.number().int().min(0).default(300),
@@ -618,6 +625,14 @@ export const wsSchema = z
 		 *  timer and the client would latch dark until restart.
 		 *  0 = disabled, default 20000 (20s). */
 		handshake_timeout_ms: durationMsSchema({ min: 0 }).default(20_000),
+		/** Maximum concurrent in-flight client tool calls per client connection
+		 *  from auxiliary threads. Calls over the cap wait in a FIFO queue on the
+		 *  session host; the parent thread's own calls bypass it. Default 8. */
+		max_inflight_client_tools_per_session: z
+			.number()
+			.int()
+			.positive()
+			.default(DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION),
 	})
 	.strict();
 
