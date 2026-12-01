@@ -4,9 +4,13 @@
 
 import type { MCPClient } from "@bound/agent";
 import {
+	createRelayResourceReader,
 	createWorkspoolCommand,
 	generateRemoteMCPProxyCommands,
+	MCP_RESOURCE_MOUNT,
+	McpResourceFs,
 	resolveTopologyRole,
+	updateHostMCPInfo,
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import type { CommandDefinition } from "@bound/sandbox";
@@ -87,6 +91,27 @@ export async function initSandbox(
 		// creating the sandbox, so that hydrated files are not counted against
 		// the memory threshold (which only limits new agent-written content).
 		await hydrateWorkspace(clusterFs, appContext.db);
+
+		// MCP resources: a read-only filesystem at /mcp, mounted after hydration so
+		// no `files` row can ever be written into it. Local servers are read live;
+		// servers owned by another host are listed from its synced
+		// hosts.mcp_capabilities and read over the relay. A runtime
+		// `resources/list_changed` republishes this host's inventory so peers see it.
+		const mcpResourceFs = new McpResourceFs({
+			clients: mcpClientsMap,
+			db: appContext.db,
+			siteId: appContext.siteId,
+			remoteReader: createRelayResourceReader({
+				db: appContext.db,
+				siteId: appContext.siteId,
+				topologyRole: commandContext.topologyRole,
+			}),
+			onLocalInventoryChanged: () =>
+				updateHostMCPInfo(appContext.db, appContext.siteId, mcpClientsMap, appContext.logger),
+			logger: appContext.logger,
+		});
+		await mcpResourceFs.syncClients();
+		clusterFs.mount(MCP_RESOURCE_MOUNT, mcpResourceFs);
 
 		sandbox = await createSandbox({
 			clusterFs,

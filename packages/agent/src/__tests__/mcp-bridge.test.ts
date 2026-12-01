@@ -105,13 +105,13 @@ describe("MCP Bridge", () => {
 		const clients = new Map([["test-server", client]]);
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
-		// Should have generated 1 server command plus 4 MCP access commands
-		expect(commands.length).toBe(5); // 1 server command + 4 meta-commands
+		// 1 server command plus the prompts/prompt access commands. MCP resources
+		// are files under the read-only /mcp mount, not commands.
+		expect(commands.length).toBe(3);
 		expect(commands.map((c) => c.name)).toContain("test-server");
 		expect(serverNames).toEqual(new Set(["test-server"]));
-		// Verify meta-commands still present
-		expect(commands.map((c) => c.name)).toContain("resources");
-		expect(commands.map((c) => c.name)).toContain("resource");
+		expect(commands.map((c) => c.name)).not.toContain("resources");
+		expect(commands.map((c) => c.name)).not.toContain("resource");
 		expect(commands.map((c) => c.name)).toContain("prompts");
 		expect(commands.map((c) => c.name)).toContain("prompt");
 	});
@@ -167,69 +167,6 @@ describe("MCP Bridge", () => {
 			const result = await serverCmd.handler({ subcommand: "dangerous" }, mockCtx);
 			expect(result.exitCode).toBe(1);
 			expect(result.stderr).toContain("confirmation");
-		}
-	});
-
-	it("lists resources from all servers", async () => {
-		const client1 = makeMockClient(
-			{ name: "server1", transport: "stdio", command: "test" },
-			[],
-			[{ uri: "resource://file1", name: "File 1", description: "First file" }],
-			[],
-		);
-
-		const client2 = makeMockClient(
-			{ name: "server2", transport: "stdio", command: "test" },
-			[],
-			[{ uri: "resource://file2", name: "File 2", description: "Second file" }],
-			[],
-		);
-
-		const clients = new Map([
-			["server1", client1],
-			["server2", client2],
-		]);
-
-		const { commands } = await generateMCPCommands(clients);
-		const resourcesCmd = commands.find((c) => c.name === "resources");
-
-		expect(resourcesCmd).toBeDefined();
-
-		if (resourcesCmd) {
-			const mockCtx = createMockCommandContext();
-			const result = await resourcesCmd.handler({}, mockCtx);
-			expect(result.exitCode).toBe(0);
-			expect(result.stdout).toContain("resource://file1");
-			expect(result.stdout).toContain("resource://file2");
-		}
-	});
-
-	it("reads a specific resource", async () => {
-		const client = makeMockClient(
-			{ name: "test-server", transport: "stdio", command: "test" },
-			[],
-			[
-				{
-					uri: "resource://test",
-					name: "Test",
-					description: "Test resource",
-					mimeType: "text/plain",
-				},
-			],
-			[],
-		);
-
-		const clients = new Map([["test-server", client]]);
-		const { commands } = await generateMCPCommands(clients);
-		const resourceCmd = commands.find((c) => c.name === "resource");
-
-		expect(resourceCmd).toBeDefined();
-
-		if (resourceCmd) {
-			const mockCtx = createMockCommandContext();
-			const result = await resourceCmd.handler({ uri: "resource://test" }, mockCtx);
-			expect(result.exitCode).toBe(0);
-			expect(result.stdout).toContain("resource://test");
 		}
 	});
 
@@ -300,8 +237,8 @@ describe("MCP Bridge", () => {
 		const clients = new Map([["single-server", client]]);
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
-		// 1 server command + 4 meta-commands
-		expect(commands.length).toBe(5);
+		// 1 server command + prompts/prompt
+		expect(commands.length).toBe(3);
 		expect(serverNames.size).toBe(1);
 		expect(serverNames).toEqual(new Set(["single-server"]));
 		expect(commands.map((c) => c.name)).toContain("single-server");
@@ -335,8 +272,8 @@ describe("MCP Bridge", () => {
 		]);
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
-		// 3 server commands + 4 meta-commands
-		expect(commands.length).toBe(7);
+		// 3 server commands + prompts/prompt
+		expect(commands.length).toBe(5);
 		expect(serverNames.size).toBe(3);
 		expect(serverNames).toEqual(new Set(["server-1", "server-2", "server-3"]));
 	});
@@ -472,8 +409,8 @@ describe("MCP Bridge", () => {
 		const clients = new Map([["disconnected", disconnectedClient]]);
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
-		// Only 4 meta-commands, no server command
-		expect(commands.length).toBe(4);
+		// Only prompts/prompt, no server command
+		expect(commands.length).toBe(2);
 		expect(serverNames.size).toBe(0);
 		expect(commands.map((c) => c.name)).not.toContain("disconnected");
 	});
@@ -1225,7 +1162,7 @@ describe("MCP Bridge", () => {
 		expect(JSON.parse(result.stdout)).toMatchObject([
 			{
 				type: "text",
-				text: 'first\nsecond\n\n[Resource link: uri=file:///link name="link"]\nLoad with: resource "file:///link"',
+				text: 'first\nsecond\n\n[Resource link: uri=file:///link name="link"]\nRead with: bms_read /mcp/legacy-projection/file/_/link',
 			},
 			{ type: "image", source: { type: "base64", media_type: "image/png", data: "IMAGE" } },
 		]);
@@ -1409,7 +1346,7 @@ describe("MCP Bridge — binary resources and resource_link passthrough", () => 
 		expect(row.host_origin).toBe("test-site");
 	});
 
-	it("MCP tool returning a resource_link emits a text annotation referencing the bash resource command", async () => {
+	it("MCP tool returning a resource_link emits a text annotation naming its /mcp path", async () => {
 		const fakeClient = buildClient("link-server", {
 			listTools: async () => [
 				{
@@ -1445,106 +1382,14 @@ describe("MCP Bridge — binary resources and resource_link passthrough", () => 
 		expect(blocks).toHaveLength(1);
 		expect(blocks[0].type).toBe("text");
 		// Should mention the URI, the friendly name, the mime type, and the
-		// bash command the agent should run to dereference.
+		// /mcp VFS path the agent reads to dereference it.
 		expect(blocks[0].text).toContain("https://example.test/data.csv");
 		expect(blocks[0].text).toContain('name="Sales data"');
 		expect(blocks[0].text).toContain("mimeType=text/csv");
-		expect(blocks[0].text).toContain('Load with: resource "https://example.test/data.csv"');
-	});
-
-	it("bash `resource` command on a text resource returns plain-string stdout", async () => {
-		const fakeClient = buildClient("text-res", {
-			readResource: async (uri: string) => ({
-				uri,
-				mimeType: "text/plain",
-				content: "hello world",
-				isBinary: false,
-			}),
-		});
-
-		const clients = new Map([["text-res", fakeClient]]);
-		const { commands } = await generateMCPCommands(clients);
-		const resourceCmd = commands.find((c) => c.name === "resource");
-		expect(resourceCmd).toBeDefined();
-
-		const { ctx } = makeRealDbCtx();
-		// biome-ignore lint/style/noNonNullAssertion: test assertion after expect(defined)
-		const result = await resourceCmd!.handler(
-			{ uri: "file:///hello.txt", server: "text-res" },
-			ctx,
+		expect(blocks[0].text).toContain(
+			"Read with: bms_read /mcp/link-server/https/example.test/data.csv",
 		);
-		expect(result.exitCode).toBe(0);
-		expect(result.stdout).toBe("hello world\n");
-	});
-
-	it("bash `resource` command on a binary doc-mime resource persists to files and emits a file_ref document block", async () => {
-		const pdfBase64 = Buffer.from("%PDF-").toString("base64");
-		const fakeClient = buildClient("pdf-res", {
-			readResource: async (uri: string) => ({
-				uri,
-				mimeType: "application/pdf",
-				content: pdfBase64,
-				isBinary: true,
-			}),
-		});
-
-		const clients = new Map([["pdf-res", fakeClient]]);
-		const { commands } = await generateMCPCommands(clients);
-		const resourceCmd = commands.find((c) => c.name === "resource");
-		expect(resourceCmd).toBeDefined();
-
-		const { ctx, db } = makeRealDbCtx();
-		// biome-ignore lint/style/noNonNullAssertion: test assertion after expect(defined)
-		const result = await resourceCmd!.handler(
-			{ uri: "https://example.test/report.pdf", server: "pdf-res" },
-			ctx,
-		);
-		expect(result.exitCode).toBe(0);
-
-		const blocks = JSON.parse(result.stdout);
-		expect(blocks).toHaveLength(1);
-		expect(blocks[0]).toMatchObject({
-			type: "document",
-			source: { type: "file_ref", media_type: "application/pdf" },
-			title: "https://example.test/report.pdf",
-		});
-		const fileId = blocks[0].source.file_id;
-		const row = db.query("SELECT content FROM files WHERE id = ?").get(fileId) as {
-			content: string;
-		};
-		expect(row.content).toBe(pdfBase64);
-	});
-
-	it("bash `resource` command on a binary image-mime resource emits an image block (not document)", async () => {
-		const pngBase64 = "iVBORw0KGgo=";
-		const fakeClient = buildClient("img-res", {
-			readResource: async (uri: string) => ({
-				uri,
-				mimeType: "image/png",
-				content: pngBase64,
-				isBinary: true,
-			}),
-		});
-
-		const clients = new Map([["img-res", fakeClient]]);
-		const { commands } = await generateMCPCommands(clients);
-		const resourceCmd = commands.find((c) => c.name === "resource");
-		expect(resourceCmd).toBeDefined();
-
-		const { ctx } = makeRealDbCtx();
-		// biome-ignore lint/style/noNonNullAssertion: test assertion after expect(defined)
-		const result = await resourceCmd!.handler(
-			{ uri: "https://example.test/shot.png", server: "img-res" },
-			ctx,
-		);
-		expect(result.exitCode).toBe(0);
-
-		const blocks = JSON.parse(result.stdout);
-		expect(blocks).toHaveLength(1);
-		expect(blocks[0]).toEqual({
-			type: "image",
-			source: { type: "base64", media_type: "image/png", data: pngBase64 },
-		});
+		expect(blocks[0].text).not.toContain("Load with: resource");
 	});
 });
 

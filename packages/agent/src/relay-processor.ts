@@ -34,6 +34,7 @@ import type {
 	RelayInboxEntry,
 	RelayOutboxEntry,
 	ResourceReadPayload,
+	ResourceReadResult,
 	ResultPayload,
 	SerializedSpan,
 	ToolCallPayload,
@@ -56,6 +57,7 @@ import {
 	parseJsonSafe,
 	parseJsonUntyped,
 	RELAY_KIND_REGISTRY,
+	RESOURCE_READ_ENVELOPE_MARKER,
 	type RelayRequestKind,
 	routeHealthRequestPayloadSchema,
 } from "@bound/shared";
@@ -1759,8 +1761,31 @@ export class RelayProcessor {
 	}
 
 	private async executeResourceRead(payload: ResourceReadPayload): Promise<string> {
-		// Try to find a client that can read this resource
-		// Iterate through clients and try readResource
+		// Named server: read from exactly that client and answer with a JSON
+		// envelope so binary `blob` resources (base64 + isBinary) survive the hop.
+		if (payload.server_name) {
+			const client = this.mcpClients.get(payload.server_name);
+			if (!client?.isConnected()) {
+				throw new Error(`MCP server "${payload.server_name}" is not connected on this host`);
+			}
+			const resource = await client.readResource(payload.resource_uri);
+			const envelope: ResourceReadResult = {
+				[RESOURCE_READ_ENVELOPE_MARKER]: 1,
+				uri: resource.uri,
+				content: resource.content,
+				isBinary: resource.isBinary,
+				...(resource.mimeType ? { mimeType: resource.mimeType } : {}),
+			};
+			const resultPayload: ResultPayload = {
+				stdout: JSON.stringify(envelope),
+				stderr: "",
+				exit_code: 0,
+				execution_ms: 0,
+			};
+			return JSON.stringify(resultPayload);
+		}
+
+		// Legacy unnamed read: scan every client, answer with the raw content.
 		let lastError: Error | null = null;
 		for (const client of this.mcpClients.values()) {
 			try {
