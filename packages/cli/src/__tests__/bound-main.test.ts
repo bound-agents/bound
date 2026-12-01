@@ -271,7 +271,15 @@ describe("service install / uninstall / status / stop routing", () => {
 		const { io, logs } = captureIO();
 		await main(["--help"], io);
 		const help = logs.join("\n");
-		for (const cmd of ["install", "uninstall", "status", "stop", "restart"]) {
+		for (const cmd of [
+			"install",
+			"uninstall",
+			"status",
+			"stop",
+			"restart",
+			"upgrade",
+			"preflight",
+		]) {
 			expect(help).toContain(`bound service ${cmd}`);
 		}
 	});
@@ -328,6 +336,78 @@ describe("service install / uninstall / status / stop routing", () => {
 		expect(await parseServiceArgs(["service", "stop"])).toEqual({ command: "stop", args: {} });
 		await expect(parseServiceArgs(["service", "stop", "--bogus"])).rejects.toThrow("--bogus");
 		await expect(parseServiceArgs(["service", "install", "--bogus"])).rejects.toThrow("--bogus");
+	});
+
+	it("parses upgrade with defaults and with every flag", async () => {
+		expect(await parseServiceArgs(["service", "upgrade"])).toEqual({
+			command: "upgrade",
+			args: {
+				configDir: resolve("config"),
+				version: "latest",
+				repo: "bound-agents/bound",
+				readinessTimeoutMs: 30_000,
+			},
+		});
+		const parsed = await parseServiceArgs([
+			"service",
+			"upgrade",
+			"--version",
+			"v0.0.277",
+			"--repo",
+			"me/fork",
+			"--readiness-timeout",
+			"60000",
+			"--config-dir",
+			"/x/config",
+		]);
+		expect(parsed).toEqual({
+			command: "upgrade",
+			args: {
+				configDir: resolve("/x/config"),
+				version: "v0.0.277",
+				repo: "me/fork",
+				readinessTimeoutMs: 60_000,
+			},
+		});
+		await expect(
+			parseServiceArgs(["service", "upgrade", "--readiness-timeout", "-5"]),
+		).rejects.toThrow("positive integer");
+	});
+
+	it("parses preflight, which requires --db-path", async () => {
+		expect(
+			await parseServiceArgs([
+				"service",
+				"preflight",
+				"--db-path",
+				"scratch.db",
+				"--config-dir",
+				"c",
+			]),
+		).toEqual({
+			command: "preflight",
+			args: { configDir: resolve("c"), dbPath: resolve("scratch.db") },
+		});
+		await expect(parseServiceArgs(["service", "preflight"])).rejects.toThrow("db-path");
+	});
+
+	it("routes service preflight and service upgrade", async () => {
+		const preflight = captureIO();
+		const missing = join(tmpdir(), "bound-main-no-such-config", "config");
+		expect(
+			await main(
+				["service", "preflight", "--config-dir", missing, "--db-path", join(tmpdir(), "x.db")],
+				preflight.io,
+			),
+		).toBe(1);
+		expect(preflight.errors.join("\n")).toContain("does not exist");
+
+		// Under `bun test` the host is either unsupported or running from source.
+		const upgrade = captureIO();
+		expect(await main(["service", "upgrade", "--config-dir", missing], upgrade.io)).toBe(1);
+		expect(upgrade.errors.join("\n")).toMatch(
+			/running from source|not supported|no release binary/,
+		);
 	});
 
 	it("routes service install and refuses to install from a source checkout", async () => {

@@ -17,6 +17,7 @@ import type {
 	ServiceCommandArgs,
 	ServiceInstallArgs as ServiceInstallFlags,
 } from "./commands/service/commands.js";
+import type { ServiceUpgradeArgs as ServiceUpgradeFlags } from "./commands/service/upgrade.js";
 import {
 	booleanFlag,
 	type CliContext,
@@ -45,7 +46,7 @@ COMMANDS:
   login       Sign in to a provider or resolve an MCP OAuth challenge
   start       Start the Bound orchestrator
   supervise   Run the daemon under the restart supervisor (used by service units)
-  service     Manage the per-user Bound service (install, uninstall, status, stop, restart)
+  service     Manage the per-user Bound service (install, uninstall, status, stop, restart, upgrade)
   --help      Show this help message
   --version   Print the release version, commit, and build time (-V)
 
@@ -83,6 +84,11 @@ OPTIONS:
   bound service stop                Stop the service until the next login or boot
   bound service restart             Restart a supervised daemon in place (waits for the respawn)
   bound service restart --no-wait   Send the restart request and return immediately
+  bound service upgrade             Install the latest release: verify SHA256SUMS, preflight a DB copy,
+                                    swap the binaries, restart, and roll back if the daemon fails
+  bound service upgrade --version v0.0.277 --repo owner/repo --readiness-timeout 60000
+  bound service preflight --db-path FILE
+                                    Load the config and open FILE at the current schema, then exit
 
 EXAMPLES:
   bound init --ollama
@@ -93,6 +99,16 @@ EXAMPLES:
 `;
 
 const configDirFlag = defaultedStringFlag("Config directory", "config", "dir");
+
+// `bound service upgrade` defaults. Declared here so `bound init` never loads upgrade.ts.
+const DEFAULT_UPGRADE_REPO = "bound-agents/bound";
+const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
+
+function parsePositiveInt(value: string): number {
+	const n = Number(value);
+	if (!Number.isInteger(n) || n <= 0) throw new Error(`expected a positive integer, got ${value}`);
+	return n;
+}
 
 /** `bound init` flags: every preset/switch is a presence flag, values stay optional. */
 type InitFlags = Required<Omit<InitArgs, "anthropic" | "region" | "name">> &
@@ -286,7 +302,7 @@ const serviceRestartCommand = buildServiceRestartCommand(async (ctx, { configDir
 
 type ServiceAction = (ctx: CliContext, parsed: ServiceCommandArgs) => Promise<number>;
 
-/** `bound service install|uninstall|status|stop`, with one injectable action so flag mapping is testable. */
+/** `bound service install|uninstall|status|stop|preflight|upgrade`, with one injectable action so flag mapping is testable. */
 function buildServiceCommands(action: ServiceAction) {
 	const install = buildCommand({
 		docs: { brief: "Install and start the per-user service (launchd / systemd --user)" },
@@ -362,7 +378,63 @@ function buildServiceCommands(action: ServiceAction) {
 			exitWith(this, await action(this, { command: "stop", args: {} }));
 		},
 	});
-	return { install, uninstall, status, stop };
+	const preflight = buildCommand({
+		docs: {
+			brief: "Load the config and open a database at the current schema, then exit (no servers)",
+		},
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				dbPath: {
+					kind: "parsed",
+					parse: String,
+					brief: "Database to open; pass a scratch copy, since migrations write to it",
+					placeholder: "file",
+				},
+			},
+		},
+		async func(this: CliContext, flags: { configDir: string; dbPath: string }) {
+			const args = { configDir: resolve(flags.configDir), dbPath: resolve(flags.dbPath) };
+			exitWith(this, await action(this, { command: "preflight", args }));
+		},
+	});
+	const upgrade = buildCommand({
+		docs: {
+			brief:
+				"Upgrade to a release: verify, preflight a DB copy, swap, restart, and roll back on failure",
+		},
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				version: defaultedStringFlag("Release tag to install, or latest", "latest", "vX.Y.Z"),
+				repo: defaultedStringFlag(
+					"GitHub repository that publishes the releases",
+					DEFAULT_UPGRADE_REPO,
+					"owner/repo",
+				),
+				readinessTimeout: {
+					kind: "parsed",
+					parse: parsePositiveInt,
+					brief: "Milliseconds to wait for the restarted daemon",
+					default: String(DEFAULT_READINESS_TIMEOUT_MS),
+					placeholder: "ms",
+				},
+			},
+		},
+		async func(
+			this: CliContext,
+			flags: { configDir: string; version: string; repo: string; readinessTimeout: number },
+		) {
+			const args: ServiceUpgradeFlags = {
+				configDir: resolve(flags.configDir),
+				version: flags.version,
+				repo: flags.repo,
+				readinessTimeoutMs: flags.readinessTimeout,
+			};
+			exitWith(this, await action(this, { command: "upgrade", args }));
+		},
+	});
+	return { install, uninstall, status, stop, preflight, upgrade };
 }
 
 const serviceCommands = buildServiceCommands(async (ctx, parsed) => {
@@ -476,7 +548,7 @@ export async function parseServiceRestartArgs(args: string[]): Promise<ServiceRe
 }
 
 /**
- * Parses `bound service install|uninstall|status|stop ...` argv (command
+ * Parses `bound service install|uninstall|status|stop|preflight|upgrade ...` argv (command
  * words included) with the real command definitions and returns the mapped
  * flags without touching the service manager.
  */
