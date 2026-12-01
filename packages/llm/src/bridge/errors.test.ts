@@ -86,6 +86,144 @@ describe("mapError", () => {
 	});
 });
 
+/** The AI SDK's failed-2xx shape: statusCode 200, no body, explanation on `.cause`. */
+function failedSuccessfulResponse(cause: unknown): Error {
+	const err = apiCallError({ message: "Failed to process successful response", statusCode: 200 });
+	Object.assign(err, { cause });
+	return err;
+}
+
+function coded(message: string, code: string, cause?: unknown): Error {
+	const err = new Error(message, cause === undefined ? undefined : { cause });
+	Object.assign(err, { code });
+	return err;
+}
+
+function named(name: string, message: string, cause?: unknown): Error {
+	const err = new Error(message, cause === undefined ? undefined : { cause });
+	err.name = name;
+	return err;
+}
+
+describe("mapError — APICallError.cause on a failed 2xx response (#371)", () => {
+	it("appends a coded socket cause", () => {
+		const result = mapError(
+			failedSuccessfulResponse(coded("socket hang up", "ECONNRESET")),
+			"github-copilot",
+		);
+		expect(result.statusCode).toBe(200);
+		expect(result.message).toBe(
+			"github-copilot request failed: Failed to process successful response — ECONNRESET: socket hang up",
+		);
+	});
+
+	it("unwraps a nested undici cause chain", () => {
+		const cause = named("TypeError", "terminated", coded("other side closed", "UND_ERR_SOCKET"));
+		const msg = mapError(failedSuccessfulResponse(cause), "p").message;
+		expect(msg).toBe(
+			"p request failed: Failed to process successful response — TypeError: terminated ← UND_ERR_SOCKET: other side closed",
+		);
+	});
+
+	it("stops after three cause links", () => {
+		const chain = coded(
+			"one",
+			"E_ONE",
+			coded("two", "E_TWO", coded("three", "E_THREE", coded("four", "E_FOUR"))),
+		);
+		const msg = mapError(failedSuccessfulResponse(chain), "p").message;
+		expect(msg).toContain("E_THREE: three");
+		expect(msg).not.toContain("E_FOUR");
+	});
+
+	it("names a TypeValidationError without dumping the offending value", () => {
+		const secret = JSON.stringify({ choices: [{ delta: { content: "prompt text here" } }] });
+		const cause = named(
+			"AI_TypeValidationError",
+			`Type validation failed: Value: ${secret}.\nError message: expected string, received number`,
+		);
+		const msg = mapError(failedSuccessfulResponse(cause), "p").message;
+		expect(msg).toContain(
+			"AI_TypeValidationError: Type validation failed: Error message: expected string",
+		);
+		expect(msg).not.toContain("prompt text here");
+	});
+
+	it("strips the raw text from a JSONParseError", () => {
+		const cause = named(
+			"AI_JSONParseError",
+			"JSON parsing failed: Text: {not json at all.\nError message: Unexpected token",
+		);
+		const msg = mapError(failedSuccessfulResponse(cause), "p").message;
+		expect(msg).toContain(
+			"AI_JSONParseError: JSON parsing failed: Error message: Unexpected token",
+		);
+		expect(msg).not.toContain("not json at all");
+	});
+
+	it("cuts a JSONParseError payload that itself contains a period-newline", () => {
+		const cause = named(
+			"AI_JSONParseError",
+			'JSON parsing failed: Text: data: {"t":"The secret plan.\nStep two SECRET-PROMPT-TEXT here"}.\nError message: Unexpected token',
+		);
+		const msg = mapError(failedSuccessfulResponse(cause), "p").message;
+		expect(msg).toBe(
+			"p request failed: Failed to process successful response — AI_JSONParseError: JSON parsing failed: Error message: Unexpected token",
+		);
+		expect(msg).not.toContain("SECRET");
+		expect(msg).not.toContain("secret plan");
+	});
+
+	it("drops a TypeValidationError payload with no Error message separator", () => {
+		const cause = named(
+			"AI_TypeValidationError",
+			'Type validation failed: Value: {"a":"no terminator SECRET"}',
+		);
+		const msg = mapError(failedSuccessfulResponse(cause), "p").message;
+		expect(msg).toBe(
+			"p request failed: Failed to process successful response — AI_TypeValidationError: Type validation failed:",
+		);
+		expect(msg).not.toContain("SECRET");
+	});
+
+	it("bounds a long cause message", () => {
+		const msg = mapError(failedSuccessfulResponse(new Error("x".repeat(5000))), "p").message;
+		expect(msg.length).toBeLessThan(400);
+		expect(msg).toContain("…");
+	});
+
+	it("prefers the responseBody detail over the cause", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: '{"detail":"Store must be set to false"}',
+		});
+		Object.assign(err, { cause: coded("socket hang up", "ECONNRESET") });
+		const msg = mapError(err, "p").message;
+		expect(msg).toContain("Store must be set to false");
+		expect(msg).not.toContain("ECONNRESET");
+	});
+
+	it("does not repeat a cause already in the base message", () => {
+		const err = new Error("fetch failed", { cause: new Error("fetch failed") });
+		expect(mapError(err, "p").message).toBe("p request failed: fetch failed");
+	});
+
+	it("reads the cause through a RetryError's lastError", () => {
+		const retry = Object.assign(new Error("Failed after 3 attempts"), {
+			lastError: failedSuccessfulResponse(coded("broken pipe", "EPIPE")),
+		});
+		const result = mapError(retry, "p");
+		expect(result.statusCode).toBe(200);
+		expect(result.message).toContain("EPIPE: broken pipe");
+	});
+
+	it("handles a string cause", () => {
+		const msg = mapError(failedSuccessfulResponse("stream closed early"), "p").message;
+		expect(msg).toContain("— stream closed early");
+	});
+});
+
 describe("mapError — Gemini Interactions API safety blocks (R-RT15)", () => {
 	// The Gemini Interactions API surfaces a safety block as an HTTP 400 whose
 	// JSON body carries an error `code` naming the block. Unlike a 200-shaped
