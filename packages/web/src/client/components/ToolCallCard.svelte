@@ -6,6 +6,7 @@
 	import { mermaid } from "../lib/mermaid";
 	import { extractScheduledTaskRefs } from "../lib/scheduled-task-cards";
 	import { parseToolCallContent, type ToolUseBlock } from "../lib/tool-call-content";
+	import { parseToolResultContent } from "../lib/tool-result-content";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 	import TaskCard from "./TaskCard.svelte";
 
@@ -255,8 +256,24 @@
 								{#if isOpen}
 									<pre class="tr-input">{formatInput(tu.input)}</pre>
 									{#if result}
+										{@const display = parseToolResultContent(result.content)}
 										<div class="tr-divider"></div>
-										<pre class="tr-output" class:tr-output-error={isErr}>{result.content}</pre>
+										<div class="tr-result">
+											{#each display.parts as part, partIdx (partIdx)}
+												{#if part.kind === "text"}
+													<pre class="tr-output" class:tr-output-error={isErr}>{part.text}</pre>
+												{:else if part.kind === "image"}
+													<div class="tr-image">
+														<img src={part.src} alt={part.alt} loading="lazy" />
+													</div>
+												{:else}
+													<div class="tr-attachment">{part.label}</div>
+												{/if}
+											{/each}
+											{#if display.duration}
+												<div class="tr-duration">{display.duration}</div>
+											{/if}
+										</div>
 									{:else}
 										<div class="tr-pending">
 											<Cog size={11} /> <span>Awaiting result…</span>
@@ -491,6 +508,32 @@
 	.tr-output-error {
 		background: rgba(178, 34, 34, 0.06);
 		color: var(--err);
+	}
+
+	.tr-image {
+		padding: 8px 11px;
+		background: var(--paper);
+	}
+
+	.tr-image img {
+		max-width: 100%;
+		max-height: 480px;
+		object-fit: contain;
+		border: 1px solid var(--rule-faint);
+		border-radius: 4px;
+	}
+
+	.tr-attachment,
+	.tr-duration {
+		padding: 4px 11px;
+		background: var(--paper);
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+		color: var(--ink-4);
+	}
+
+	.tr-duration {
+		text-align: right;
 	}
 
 	.tr-pending {

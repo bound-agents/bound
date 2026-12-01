@@ -37,6 +37,14 @@ receives the full text, including the unverified-summary disclaimer. Boundless s
 notifications under a `◆ notification` or `◆ introspect` header. Other injected context
 notes render as muted system rows.
 
+Tool results that a tool returned as structured content blocks render as their content, not as
+the stored JSON array. Text blocks join into one output panel, images render inline, and
+documents show a short label with their title and media type. The web UI hides the
+`[boundless]` provenance tag and the `<subtree-context>` directory guidance a read appends,
+which are meant for the agent, and shows the `[duration: …]` footer as a small elapsed-time
+hint under the output. A result that is plain text, or JSON that is not a content-block array
+(such as `[1, 2, 3]`), renders unchanged.
+
 The composer stages multiple attachments, including images pasted from the clipboard, then
 sends them together. Press Escape with an empty input to clear staged attachments. An auxiliary
 invocation shows its card, with a working **Open line** link to the aux thread, as soon as

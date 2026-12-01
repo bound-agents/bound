@@ -128,6 +128,57 @@ describe("ToolCallCard", () => {
 		expect(target.querySelector(".tr-output")?.textContent).toContain("hi");
 	});
 
+	async function openSingleResult(content: string) {
+		const messages = [
+			toolCallMsg([
+				{ type: "tool_use", id: "t1", name: "boundless_bash", input: { command: "ls" } },
+			]),
+		];
+		const { target } = await mountCard({
+			messages,
+			resultsByToolUseId: { t1: { content, exit_code: 0 } },
+		});
+		await dom.fire(target.querySelector(".tg-header") as HTMLButtonElement, "click");
+		await dom.fire(target.querySelector(".tool-row-header") as HTMLButtonElement, "click");
+		return target;
+	}
+
+	it("#367: renders a boundless ContentBlock[] result as body text plus duration", async () => {
+		const body = "Exit code: 0\nstdout:\na.txt\n";
+		const target = await openSingleResult(
+			JSON.stringify([
+				{ type: "text", text: "[boundless] host=h1 cwd=/repo tool=boundless_bash" },
+				{ type: "text", text: body },
+				{ type: "text", text: "[duration: 0.665s]" },
+			]),
+		);
+		expect(target.querySelector(".tr-output")?.textContent).toBe(body);
+		expect(target.querySelector(".tr-duration")?.textContent).toBe("0.665s");
+		expect(target.textContent).not.toContain('[{"type"');
+		expect(target.textContent).not.toContain("[boundless]");
+	});
+
+	it("#367: keeps a plain JSON array result as raw text", async () => {
+		const target = await openSingleResult("[1, 2, 3]");
+		expect(target.querySelector(".tr-output")?.textContent).toBe("[1, 2, 3]");
+		expect(target.querySelector(".tr-duration")).toBeNull();
+	});
+
+	it("#367: renders image and document result blocks inline", async () => {
+		const target = await openSingleResult(
+			JSON.stringify([
+				{ type: "text", text: "shot" },
+				{ type: "image", source: { type: "file_ref", file_id: "img 1" } },
+				{ type: "document", source: { type: "base64", media_type: "text/csv", data: "CSVDATA" } },
+			]),
+		);
+		expect(target.querySelector(".tr-image img")?.getAttribute("src")).toBe(
+			"/api/files/download?id=img%201",
+		);
+		expect(target.querySelector(".tr-attachment")?.textContent).toBe("[document: text/csv]");
+		expect(target.textContent).not.toContain("CSVDATA");
+	});
+
 	it("marks a non-zero exit code as an error and shows pending when no result yet", async () => {
 		const messages = [
 			toolCallMsg([
