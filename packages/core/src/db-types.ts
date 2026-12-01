@@ -259,6 +259,11 @@ export const BOUND_TABLE_COLUMNS = {
 		deleted: "integer",
 		modified_at: "text",
 	},
+	snapshot_applied_rows: {
+		table_name: "text",
+		row_id: "text",
+		modified_at: "text?",
+	},
 	semantic_memory: {
 		id: "text",
 		key: "text",

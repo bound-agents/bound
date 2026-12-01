@@ -1146,6 +1146,21 @@ export function applySchema(db: Database): void {
 		ON mcp_auth_waiters(challenge_id)
 	`);
 
+	// snapshot_applied_rows (non-replicated, local-only): provenance markers for
+	// rows written by the snapshot / row-pull apply path (`applySnapshotRows`),
+	// which legitimately lands synced rows without a local change_log entry.
+	// The outbox audit exempts a row only while its current `modified_at` still
+	// matches the recorded image, so a later raw write that advances
+	// `modified_at` without going through the outbox is still flagged.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS snapshot_applied_rows (
+			table_name TEXT NOT NULL,
+			row_id TEXT NOT NULL,
+			modified_at TEXT,
+			PRIMARY KEY (table_name, row_id)
+		) STRICT
+	`);
+
 	// stream_id column migration (idempotent — ignore if column already exists).
 	// relay_outbox/relay_inbox were retired at release N+1; relay_cycles is
 	// retained telemetry and always migrated.

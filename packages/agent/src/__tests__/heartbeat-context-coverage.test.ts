@@ -176,3 +176,70 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 		expect(out).toContain("Error: boom error");
 	});
 });
+
+describe("buildHeartbeatContext outbox-audit reporting (#370)", () => {
+	interface CapturedRecord {
+		level: string;
+		msg: string;
+		ctx?: Record<string, unknown>;
+	}
+
+	function recordingLogger(sink: CapturedRecord[]) {
+		const at = (level: string) => (msg: string, ctx?: Record<string, unknown>) =>
+			sink.push({ level, msg, ctx });
+		return { info: at("info"), warn: at("warn"), error: at("error"), debug: at("debug") } as never;
+	}
+
+	it("logs capped structured violations, persists none, and drains legacy finding rows", async () => {
+		const { buildHeartbeatContext } = await import("../heartbeat-context");
+		const db = createDatabase(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+
+		// Evidence horizon 2h back so rows at -1h sit inside the audit window.
+		db.prepare(
+			"INSERT INTO change_log (hlc, table_name, row_id, site_id, timestamp, row_data) VALUES (?, 'users', 'anchor', ?, ?, '{}')",
+		).run("0000-anchor", SITE, iso(-2 * 60 * 60 * 1000));
+		const stable = iso(-60 * 60 * 1000);
+		for (let i = 0; i < 12; i++) {
+			db.prepare(
+				`INSERT INTO semantic_memory (id, key, value, tier, source, modified_at, created_at, deleted)
+				VALUES (?, ?, 'v', 'default', 'test', ?, ?, 0)`,
+			).run(`bypass-${i}`, `bypass-key-${i}`, stable, stable);
+		}
+		insertRow(
+			db,
+			"semantic_memory",
+			{
+				id: randomUUID(),
+				key: "_validation:outbox-audit:semantic_memory:legacy",
+				value: "{}",
+				tier: "default",
+				source: "validation:outbox-audit",
+				created_at: iso(),
+				modified_at: iso(),
+				deleted: 0,
+			},
+			SITE,
+		);
+
+		const logs: CapturedRecord[] = [];
+		buildHeartbeatContext(db, null, { siteId: SITE, logger: recordingLogger(logs) });
+
+		const violationLogs = logs.filter((l) => l.msg === "[heartbeat] Outbox audit violation");
+		expect(violationLogs).toHaveLength(10);
+		expect(violationLogs[0]?.level).toBe("warn");
+		expect(violationLogs[0]?.ctx).toMatchObject({ table: "semantic_memory", modified_at: stable });
+		const truncated = logs.find((l) => l.msg === "[heartbeat] Outbox audit violations truncated");
+		expect(truncated?.ctx).toEqual({ logged: 10, total: 12 });
+		expect(logs.some((l) => l.msg.includes("Pruned 1 legacy outbox-audit entries"))).toBe(true);
+
+		const liveFindings = db
+			.prepare(
+				"SELECT COUNT(*) AS n FROM semantic_memory WHERE key LIKE '\\_validation:outbox-audit:%' ESCAPE '\\' AND deleted = 0",
+			)
+			.get() as { n: number };
+		expect(liveFindings.n).toBe(0);
+		db.close();
+	});
+});

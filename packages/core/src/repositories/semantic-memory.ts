@@ -82,3 +82,27 @@ export function countActiveMemory(db: Database): number {
 	);
 	return row?.c ?? 0;
 }
+
+/**
+ * Ids of live entries whose key starts with `prefix` (exact prefix, not a
+ * LIKE pattern, so `_` in the prefix is literal), bounded by `limit`.
+ * Expressed as a key range so the `key` index serves it.
+ */
+export function listActiveMemoryIdsByKeyPrefix(
+	db: Database,
+	prefix: string,
+	limit: number,
+): Array<{ id: string; key: string }> {
+	if (prefix.length === 0) return [];
+	const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("semantic_memory")
+			.select(["id", "key"])
+			.where("key", ">=", prefix)
+			.where("key", "<", upper)
+			.where("deleted", "=", 0)
+			.limit(limit),
+	);
+}
