@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { createFileRefResolver, createRelayInferenceStream, resolveModel } from "@bound/agent";
+import {
+	createFileRefResolver,
+	createRelayInferenceStream,
+	resolveModel,
+	withRouteTrialSettlement,
+} from "@bound/agent";
 import { resolveRelayConfig } from "@bound/core";
 import type {
 	ContentBlock,
@@ -140,7 +145,9 @@ export function createResponsesRoutes(
 
 		// resolveModel checks local backends first, then remote hosts.
 		// Handles "default"/undefined → default model, same as the agent loop.
-		const resolution = resolveModel(body.model || undefined, modelRouter, db, siteId);
+		const resolution = resolveModel(body.model || undefined, modelRouter, db, siteId, undefined, {
+			claimTrial: true,
+		});
 		if (resolution.kind === "error") {
 			const status = resolution.reason === "unknown-model" ? 404 : 503;
 			return c.json(
@@ -167,7 +174,7 @@ export function createResponsesRoutes(
 						: requestedMaxTokens
 					: maxOutputCap;
 
-				return resolution.backend.chat({
+				const localStream = resolution.backend.chat({
 					threadId: providerSessionId,
 					messages,
 					tools,
@@ -182,6 +189,14 @@ export function createResponsesRoutes(
 					resolveFileRef: createFileRefResolver(db),
 					signal: c.req.raw.signal,
 				});
+				// A claimed half-open trial (#361, R-RT12) settles on the stream: clean
+				// completion records route success, a provider failure backs it off, an
+				// abort releases the slot. Unclaimed resolutions pass straight through.
+				return resolution.trialClaimed
+					? withRouteTrialSettlement(localStream, modelRouter, resolution.modelId, {
+							signal: c.req.raw.signal,
+						})
+					: localStream;
 			}
 			// Remote: relay through the cluster to a host that has this model.
 			const segments: ContextSegment[] = messages.map((msg) => ({

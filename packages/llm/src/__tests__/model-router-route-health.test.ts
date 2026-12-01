@@ -171,3 +171,48 @@ describe("ModelRouter route health — removeBackend clears health (#285, R-RT22
 		expect(router.getRouteHealthState("a").status).toBe("healthy");
 	});
 });
+
+describe("ModelRouter route health — releaseRouteTrial (#361, R-RT12)", () => {
+	it("releases a claimed half-open trial without settling, freeing it for re-trial", () => {
+		let now = 1_000;
+		const router = routerWith([{ id: "a" }], () => now);
+		router.recordRouteFailure("a", { errorKind: "server" });
+		now += BACKOFF_BASE_MS;
+		expect(router.getRouteHealthState("a").status).toBe("half_open");
+
+		// Claim the slot, then release it WITHOUT recording success/failure.
+		expect(router.canTrialRoute("a", { coldOrNewThread: true, claim: true })).toBe(true);
+		const claimed = router.getRouteHealthState("a");
+		expect(claimed.status === "half_open" && claimed.trial_in_flight).toBe(true);
+		router.releaseRouteTrial("a");
+
+		const released = router.getRouteHealthState("a");
+		// Still half_open (not settled to healthy/backoff) but the slot is free again,
+		// and the failure count is preserved.
+		expect(released.status).toBe("half_open");
+		if (released.status === "half_open") {
+			expect(released.trial_in_flight).toBe(false);
+			expect(released.consecutive_failures).toBe(1);
+		}
+		// A fresh cold thread can now trial again.
+		expect(router.canTrialRoute("a", { coldOrNewThread: true, claim: true })).toBe(true);
+	});
+
+	it("is a no-op on healthy, backoff, and un-claimed half_open routes", () => {
+		let now = 1_000;
+		const router = routerWith([{ id: "a" }], () => now);
+		// healthy → no-op
+		router.releaseRouteTrial("a");
+		expect(router.getRouteHealthState("a").status).toBe("healthy");
+		// backoff → no-op
+		router.recordRouteFailure("a", { errorKind: "server" });
+		router.releaseRouteTrial("a");
+		expect(router.getRouteHealthState("a").status).toBe("backoff");
+		// half_open with no trial claimed → no-op, slot stays free
+		now += BACKOFF_BASE_MS;
+		expect(router.getRouteHealthState("a").status).toBe("half_open");
+		router.releaseRouteTrial("a");
+		const state = router.getRouteHealthState("a");
+		expect(state.status === "half_open" && state.trial_in_flight).toBe(false);
+	});
+});

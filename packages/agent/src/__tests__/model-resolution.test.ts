@@ -1161,6 +1161,7 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 		// this IS the real-traffic trial. No stickiness because there is no prior turn.
 		const resolution = resolveModel(modelId, router, db, "local-site", undefined, {
 			threadId: "cold-new-thread",
+			claimTrial: true,
 			nowMs,
 		});
 		expect(resolution.kind).toBe("local");
@@ -1182,6 +1183,7 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 		// per-host trial slot.
 		const first = resolveModel(modelId, router, db, "local-site", undefined, {
 			threadId: "cold-thread-A",
+			claimTrial: true,
 			nowMs,
 		});
 		expect(first.kind).toBe("local");
@@ -1197,6 +1199,7 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 		// this model) rather than sending a second concurrent trial.
 		const second = resolveModel(modelId, router, db, "local-site", undefined, {
 			threadId: "cold-thread-B",
+			claimTrial: true,
 			nowMs,
 		});
 		expect(second.kind).toBe("error");
@@ -1223,6 +1226,7 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 
 		const resolution = resolveModel("gemini-4-carbon", router, db, "local-site", undefined, {
 			threadId,
+			claimTrial: true,
 			nowMs,
 		});
 		expect(resolution.kind).toBe("local");
@@ -1234,6 +1238,7 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 		// the trial is in flight does not send a concurrent trial.
 		const second = resolveModel("gemini-4-carbon", router, db, "local-site", undefined, {
 			threadId,
+			claimTrial: true,
 			nowMs,
 		});
 		expect(second.kind).toBe("error");
@@ -1314,6 +1319,7 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 
 		const resolution = resolveModel("gemini-4-carbon", router, db, "local-site", undefined, {
 			threadId,
+			claimTrial: true,
 			nowMs,
 		});
 		expect(resolution.kind).toBe("local");
@@ -1350,7 +1356,10 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 		router.recordRouteFailure(modelId, { errorKind: "transport" });
 		nowMs += 30_000;
 		// A cold resolution claims the single trial slot.
-		expect(resolveModel("gemini-4-carbon", router, db, "local-site").kind).toBe("local");
+		expect(
+			resolveModel("gemini-4-carbon", router, db, "local-site", undefined, { claimTrial: true })
+				.kind,
+		).toBe("local");
 
 		const resolution = resolveModel("gemini-4-carbon", router, db, "local-site");
 		expect(resolution.kind).toBe("error");
@@ -1358,6 +1367,152 @@ describe("route health half-open trial gating (#285, R-RT12)", () => {
 		expect(resolution.reason).toBe("transient-unavailable");
 		expect(resolution.error).not.toContain("Unknown model");
 		expect(resolution.error).toContain(`${routeId}: half-open trial in flight`);
+	});
+
+	it("a non-claiming validation caller resolves a half_open route WITHOUT claiming the trial slot (#361, Done-when #1)", () => {
+		const modelId = "gpt-5.6-sol";
+		let nowMs = 1_000_000;
+		const router = makeLocalRouter(modelId, () => nowMs);
+		router.recordRouteFailure(modelId, { errorKind: "server" });
+		nowMs += 30_000; // expire the window → half_open
+		expect(router.getRouteHealthState(modelId).status).toBe("half_open");
+
+		// No claimTrial (scheduler / task / model-hint validation): resolves local but
+		// leaves the per-host trial slot free — trial_in_flight stays false.
+		const resolution = resolveModel(modelId, router, db, "local-site", undefined, {
+			threadId: "cold-validation-thread",
+			nowMs,
+		});
+		expect(resolution.kind).toBe("local");
+		if (resolution.kind === "local") expect(resolution.trialClaimed).toBeUndefined();
+		const state = router.getRouteHealthState(modelId);
+		expect(state.status === "half_open" && state.trial_in_flight).toBe(false);
+
+		// A later claiming caller can still take the untouched slot.
+		const claimed = resolveModel(modelId, router, db, "local-site", undefined, {
+			threadId: "cold-claiming-thread",
+			nowMs,
+			claimTrial: true,
+		});
+		expect(claimed.kind).toBe("local");
+		if (claimed.kind === "local") expect(claimed.trialClaimed).toBe(true);
+		const after = router.getRouteHealthState(modelId);
+		expect(after.status === "half_open" && after.trial_in_flight).toBe(true);
+	});
+
+	it("a capability-rejected local candidate never claims the half_open trial slot (#361, Done-when #1)", () => {
+		const modelId = "gpt-5.6-sol";
+		let nowMs = 1_000_000;
+		const router = makeLocalRouter(modelId, () => nowMs); // backend advertises vision: false
+		router.recordRouteFailure(modelId, { errorKind: "server" });
+		nowMs += 30_000; // expire the window → half_open
+		expect(router.getRouteHealthState(modelId).status).toBe("half_open");
+
+		// A vision request the only (half_open) route cannot satisfy: resolution is a
+		// capability error and the trial slot stays untouched even though claimTrial is set.
+		const resolution = resolveModel(
+			modelId,
+			router,
+			db,
+			"local-site",
+			{ vision: true },
+			{ threadId: "cold-vision-thread", nowMs, claimTrial: true },
+		);
+		expect(resolution.kind).toBe("error");
+		const state = router.getRouteHealthState(modelId);
+		expect(state.status === "half_open" && state.trial_in_flight).toBe(false);
+	});
+
+	it("a COLD thread falls over to a healthy local sibling when the primary half_open trial slot is busy (#361, Done-when #2)", () => {
+		const halfOpenId = "bedrock-gemini-4-carbon";
+		const healthyId = "copilot-gemini-4-carbon";
+		let nowMs = 1_000_000;
+		const makeBackend = (id: string) => ({
+			id,
+			chat: async function* () {
+				yield { type: "text" as const, text: "ok" };
+			},
+			capabilities: () => ({
+				streaming: true,
+				tool_use: true,
+				system_prompt: true,
+				prompt_caching: false,
+				vision: false,
+				extended_thinking: false,
+				max_context: 200000,
+			}),
+		});
+		const router = new ModelRouter(
+			new Map([
+				[halfOpenId, makeBackend(halfOpenId)],
+				[healthyId, makeBackend(healthyId)],
+			]),
+			halfOpenId,
+			undefined,
+			new Map([
+				[
+					halfOpenId,
+					{
+						id: halfOpenId,
+						provider: "bedrock",
+						model: halfOpenId,
+						logicalModel: "gemini-4-carbon",
+					},
+				],
+				[
+					healthyId,
+					{ id: healthyId, provider: "copilot", model: healthyId, logicalModel: "gemini-4-carbon" },
+				],
+			]),
+			undefined,
+			() => nowMs,
+			new Map([
+				[
+					halfOpenId,
+					{
+						routeId: `local-site:bedrock:${halfOpenId}` as const,
+						reasoningOrigin: "local-site:bedrock",
+					},
+				],
+				[
+					healthyId,
+					{
+						routeId: `local-site:copilot:${healthyId}` as const,
+						reasoningOrigin: "local-site:copilot",
+					},
+				],
+			]),
+		);
+
+		router.recordRouteFailure(halfOpenId, { errorKind: "transport" });
+		nowMs += 30_000; // window expired -> half_open
+		expect(router.getRouteHealthState(halfOpenId).status).toBe("half_open");
+
+		// A first cold thread claims the single per-host trial slot on the primary.
+		const first = resolveModel("gemini-4-carbon", router, db, "local-site", undefined, {
+			threadId: "cold-A",
+			nowMs,
+			claimTrial: true,
+		});
+		expect(first.kind).toBe("local");
+		if (first.kind === "local") expect(first.modelId).toBe(halfOpenId);
+
+		// A second COLD thread cannot trial the busy slot, so it falls over to the
+		// healthy sibling rather than erroring (new cold-thread fallback).
+		const second = resolveModel("gemini-4-carbon", router, db, "local-site", undefined, {
+			threadId: "cold-B",
+			nowMs,
+			claimTrial: true,
+		});
+		expect(second.kind).toBe("local");
+		if (second.kind === "local") {
+			expect(second.modelId).toBe(healthyId);
+			// The sibling is healthy, so no new trial claim was taken.
+			expect(second.trialClaimed).toBeUndefined();
+		}
+		// The primary's single trial slot is still held by the first thread.
+		const primaryState = router.getRouteHealthState(halfOpenId);
+		expect(primaryState.status === "half_open" && primaryState.trial_in_flight).toBe(true);
 	});
 
 	it("a known model whose only route is drained reports the drain", () => {
