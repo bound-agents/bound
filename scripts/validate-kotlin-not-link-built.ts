@@ -23,11 +23,15 @@
  *
  * This script guards the invariant statically (no install, no agent loop):
  *   1. `trustedDependencies` exists and does NOT contain tree-sitter-kotlin.
- *   2. The root `postinstall` invokes the kotlin native build script, so the
+ *   2. `trustedDependencies` does NOT contain tree-sitter-cli. It arrives
+ *      transitively from tree-sitter-swift, nothing in the workspace runs it,
+ *      and its `node install.js` downloads a CLI binary from GitHub Releases
+ *      during `bun install` — a network fetch that flaked CI (`status: 618`).
+ *   3. The root `postinstall` invokes the kotlin native build script, so the
  *      addon still gets built after linking.
  *
- * If a future change re-adds tree-sitter-kotlin to the trusted set, or drops the
- * postinstall build, this fails loudly with the reason.
+ * If a future change re-adds tree-sitter-kotlin or tree-sitter-cli to the
+ * trusted set, or drops the postinstall build, this fails loudly with the reason.
  *
  * Run: bun run scripts/validate-kotlin-not-link-built.ts
  * Wired into: bun check (pre-commit / CI gate).
@@ -65,6 +69,13 @@ if (trusted.includes("tree-sitter-kotlin"))
 			"from the root postinstall instead (scripts/build-tree-sitter-kotlin.ts).",
 	);
 
+if (trusted.includes("tree-sitter-cli"))
+	fail(
+		"tree-sitter-cli must NOT be in `trustedDependencies`: it is an unused transitive dependency of " +
+			"tree-sitter-swift, and its install script downloads a CLI binary from GitHub Releases during " +
+			"`bun install`, which flakes CI on network errors.",
+	);
+
 const postinstall = pkg.scripts?.postinstall ?? "";
 if (!postinstall.includes("scripts/build-tree-sitter-kotlin.ts"))
 	fail(
@@ -73,6 +84,6 @@ if (!postinstall.includes("scripts/build-tree-sitter-kotlin.ts"))
 	);
 
 console.log(
-	"[validate-kotlin-not-link-built] OK: tree-sitter-kotlin excluded from trustedDependencies; " +
-		"postinstall builds it after linking",
+	"[validate-kotlin-not-link-built] OK: tree-sitter-kotlin and tree-sitter-cli excluded from " +
+		"trustedDependencies; postinstall builds kotlin after linking",
 );

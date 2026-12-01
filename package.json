@@ -34,8 +34,7 @@
 		"esbuild",
 		"node-pty",
 		"sharp",
-		"tree-sitter",
-		"tree-sitter-cli"
+		"tree-sitter"
 	],
 	"patchedDependencies": {
 		"@microsoft/mxc-sdk@1.1.0": "patches/@microsoft%2Fmxc-sdk@1.1.0.patch",
