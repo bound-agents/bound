@@ -1,0 +1,584 @@
+// `bound service upgrade`: replace the installed binaries with a release, with
+// every step that can fail done before the running service is touched.
+//
+//   1. Map the host to a release target and resolve the release tag.
+//   2. Download SHA256SUMS and each binary, and check every digest in memory.
+//   3. Stage the binaries as `<path>.next` beside the installed ones.
+//   4. Run the staged binary's `service preflight` against a VACUUM INTO copy
+//      of the live database; a failure removes the staged files and stops.
+//   5. Keep each installed binary as `<path>.prev`, then rename `.next` over it.
+//      Rename gives the path a new inode, so no running process sees its
+//      mapped pages change (on macOS, AMFI kills a process whose signed pages
+//      change under it).
+//   6. Restart the supervised daemon and watch supervisor.json until it has run
+//      the new binary for a stability window. Any failure renames the `.prev`
+//      copies back and restarts again.
+
+import { Database } from "bun:sqlite";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdtempSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { err, ok, type Result } from "@bound/shared";
+import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
+import { bunCommandRunner, type CommandResult } from "./manager.js";
+import { resolveServicePaths, type ServicePaths } from "./paths.js";
+import { runServiceRestart } from "./restart.js";
+import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
+
+/** Release targets `bound service upgrade` can install. */
+export type ReleaseTarget = "darwin-arm64" | "linux-amd64" | "linux-arm64";
+
+/** Sibling binaries upgraded along with `bound` when they sit in the same directory. */
+const SIBLINGS = ["boundctl", "boundless"] as const;
+
+const DEFAULT_STABILITY_MS = 10_000;
+const DEFAULT_POLL_MS = 250;
+
+export interface ServiceUpgradeArgs {
+	readonly configDir: string;
+	/** `latest`, or a release tag such as `v0.0.277` (a bare `0.0.277` gets the `v`). */
+	readonly version: string;
+	/** GitHub `owner/repo` that publishes the releases. */
+	readonly repo: string;
+	/** How long the restart may take to report a respawned daemon. */
+	readonly readinessTimeoutMs: number;
+}
+
+export interface ServiceUpgradeDeps {
+	platform: NodeJS.Platform;
+	arch: string;
+	execPath: string;
+	/** Entry module, for the compiled-binary check. */
+	main: string;
+	io: CliIO;
+	fetch: (url: string, init?: RequestInit) => Promise<Response>;
+	/** Runs the staged binary's `service preflight`; `cwd` is a scratch dir that catches its logs. */
+	runPreflight: (argv: string[], cwd: string) => Promise<CommandResult>;
+	/** Restarts the supervised daemon and waits up to `timeoutMs` for the respawn; returns an exit code. */
+	restart: (paths: ServicePaths, timeoutMs: number) => Promise<number>;
+	kill: (pid: number, signal: 0) => void;
+	sleep: (ms: number) => Promise<void>;
+	now: () => number;
+	pollIntervalMs: number;
+	/** How long the new daemon must stay up after the restart. */
+	stabilityMs: number;
+	/** Best-effort removal of the macOS download quarantine attribute. */
+	clearQuarantine: (path: string) => Promise<void>;
+}
+
+/** Maps `(platform, arch)` to the release target, or explains why there is none. */
+export function releaseTarget(
+	platform: NodeJS.Platform,
+	arch: string,
+): Result<ReleaseTarget, string> {
+	if (platform === "win32") {
+		return err(
+			"bound service upgrade is not supported on Windows yet (#27 slice D); download the release by hand",
+		);
+	}
+	if (platform === "darwin" && arch === "arm64") return ok("darwin-arm64");
+	if (platform === "linux" && arch === "x64") return ok("linux-amd64");
+	if (platform === "linux" && arch === "arm64") return ok("linux-arm64");
+	return err(
+		`no release binary for ${platform}-${arch} (published: darwin-arm64, linux-amd64, linux-arm64)`,
+	);
+}
+
+/** Parses `sha256sum` output: `<hex>  <name>` or `<hex> *<name>` per line. */
+export function parseSha256Sums(text: string): Result<Map<string, string>, string> {
+	const sums = new Map<string, string>();
+	for (const [index, raw] of text.split("\n").entries()) {
+		const line = raw.trim();
+		if (line === "") continue;
+		const match = /^([0-9a-fA-F]{64}) [ *](.+)$/.exec(line);
+		if (!match?.[1] || !match[2]) return err(`SHA256SUMS line ${index + 1} is malformed: ${line}`);
+		sums.set(match[2], match[1].toLowerCase());
+	}
+	return ok(sums);
+}
+
+/** `latest` stays as is; a bare `X.Y.Z` becomes `vX.Y.Z`. */
+function normalizeVersion(version: string): string {
+	return /^\d/.test(version) ? `v${version}` : version;
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+async function spawnPreflight(argv: string[], cwd: string): Promise<CommandResult> {
+	try {
+		const proc = Bun.spawn({ cmd: argv, cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		return { code, stdout, stderr };
+	} catch (error) {
+		return { code: 127, stdout: "", stderr: errorMessage(error) };
+	}
+}
+
+async function clearQuarantineWithXattr(path: string): Promise<void> {
+	await bunCommandRunner.run(["xattr", "-d", "com.apple.quarantine", path]);
+}
+
+function restartWithServiceRestart(io: CliIO) {
+	return (paths: ServicePaths, timeoutMs: number) =>
+		runServiceRestart({ paths, wait: true }, { io, timeoutMs });
+}
+
+function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps {
+	const io = overrides.io ?? defaultCliIO();
+	return {
+		platform: process.platform,
+		arch: process.arch,
+		execPath: process.execPath,
+		main: Bun.main,
+		io,
+		fetch: (url, init) => fetch(url, init),
+		runPreflight: spawnPreflight,
+		restart: restartWithServiceRestart(io),
+		kill: process.kill.bind(process),
+		sleep: Bun.sleep,
+		now: Date.now,
+		pollIntervalMs: DEFAULT_POLL_MS,
+		stabilityMs: DEFAULT_STABILITY_MS,
+		clearQuarantine: clearQuarantineWithXattr,
+		...overrides,
+	};
+}
+
+function isAlive(kill: ServiceUpgradeDeps["kill"], pid: number | null): pid is number {
+	if (pid === null) return false;
+	try {
+		kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** One binary to replace: where it lives and which release asset replaces it. */
+interface UpgradeSlot {
+	dest: string;
+	asset: string;
+}
+
+interface ReleaseAsset {
+	name: string;
+	browser_download_url: string;
+}
+
+interface Release {
+	tag: string;
+	assets: Map<string, string>;
+}
+
+const GITHUB_HEADERS = {
+	Accept: "application/vnd.github+json",
+	"User-Agent": "bound-service-upgrade",
+} as const;
+
+async function fetchRelease(
+	deps: ServiceUpgradeDeps,
+	repo: string,
+	version: string,
+): Promise<Result<Release, string>> {
+	const url =
+		version === "latest"
+			? `https://api.github.com/repos/${repo}/releases/latest`
+			: `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(version)}`;
+	let response: Response;
+	try {
+		response = await deps.fetch(url, { headers: GITHUB_HEADERS });
+	} catch (error) {
+		return err(`GET ${url} failed: ${errorMessage(error)}`);
+	}
+	if (!response.ok) return err(`GET ${url} returned HTTP ${response.status}`);
+	let body: { tag_name?: unknown; assets?: unknown };
+	try {
+		body = (await response.json()) as { tag_name?: unknown; assets?: unknown };
+	} catch (error) {
+		return err(`GET ${url} returned unreadable JSON: ${errorMessage(error)}`);
+	}
+	if (body === null || typeof body !== "object")
+		return err(`GET ${url} returned no tag_name/assets`);
+	if (typeof body.tag_name !== "string" || !Array.isArray(body.assets)) {
+		return err(`GET ${url} returned no tag_name/assets`);
+	}
+	const assets = new Map<string, string>();
+	for (const asset of body.assets as ReleaseAsset[]) {
+		if (typeof asset?.name === "string" && typeof asset.browser_download_url === "string") {
+			assets.set(asset.name, asset.browser_download_url);
+		}
+	}
+	return ok({ tag: body.tag_name, assets });
+}
+
+async function download(
+	deps: ServiceUpgradeDeps,
+	release: Release,
+	name: string,
+): Promise<Result<Uint8Array, string>> {
+	const url = release.assets.get(name);
+	if (url === undefined) return err(`release ${release.tag} has no asset ${name}`);
+	let response: Response;
+	try {
+		response = await deps.fetch(url, { headers: { "User-Agent": GITHUB_HEADERS["User-Agent"] } });
+	} catch (error) {
+		return err(`downloading ${name} failed: ${errorMessage(error)}`);
+	}
+	if (!response.ok) return err(`downloading ${name} returned HTTP ${response.status}`);
+	try {
+		return ok(new Uint8Array(await response.arrayBuffer()));
+	} catch (error) {
+		return err(`reading the ${name} download failed: ${errorMessage(error)}`);
+	}
+}
+
+/** Downloads every slot's asset and checks it against SHA256SUMS. Writes nothing. */
+async function downloadVerified(
+	deps: ServiceUpgradeDeps,
+	release: Release,
+	slots: readonly UpgradeSlot[],
+): Promise<Result<Uint8Array[], string>> {
+	const sumsBytes = await download(deps, release, "SHA256SUMS");
+	if (!sumsBytes.ok) return sumsBytes;
+	const sums = parseSha256Sums(new TextDecoder().decode(sumsBytes.value));
+	if (!sums.ok) return sums;
+	const verified: Uint8Array[] = [];
+	for (const slot of slots) {
+		const expected = sums.value.get(slot.asset);
+		if (expected === undefined) return err(`SHA256SUMS has no entry for ${slot.asset}`);
+		const bytes = await download(deps, release, slot.asset);
+		if (!bytes.ok) return bytes;
+		const actual = sha256Hex(bytes.value);
+		if (actual !== expected) {
+			return err(
+				`${slot.asset} digest mismatch: SHA256SUMS says ${expected}, download is ${actual}`,
+			);
+		}
+		verified.push(bytes.value);
+	}
+	return ok(verified);
+}
+
+const nextPath = (dest: string) => `${dest}.next`;
+const prevPath = (dest: string) => `${dest}.prev`;
+
+function removeStaged(slots: readonly UpgradeSlot[]): void {
+	for (const slot of slots) rmSync(nextPath(slot.dest), { force: true });
+}
+
+/** Writes each verified binary to a fresh `<dest>.next` inode at 0755. */
+async function stage(
+	deps: ServiceUpgradeDeps,
+	slots: readonly UpgradeSlot[],
+	binaries: readonly Uint8Array[],
+): Promise<void> {
+	for (const [index, slot] of slots.entries()) {
+		const next = nextPath(slot.dest);
+		rmSync(next, { force: true });
+		writeFileSync(next, binaries[index] as Uint8Array, { mode: 0o755 });
+		chmodSync(next, 0o755);
+		if (deps.platform === "darwin") {
+			try {
+				await deps.clearQuarantine(next);
+			} catch {
+				// Best effort: a file this process wrote has no quarantine attribute to clear.
+			}
+		}
+	}
+}
+
+/** Copies `from` to `to` through a temp file and a rename in `to`'s directory. */
+function copyAtomically(from: string, to: string): void {
+	const tmp = `${to}.tmp`;
+	rmSync(tmp, { force: true });
+	copyFileSync(from, tmp);
+	chmodSync(tmp, 0o755);
+	renameSync(tmp, to);
+}
+
+/**
+ * Snapshots the live database with VACUUM INTO (a consistent read while the
+ * daemon keeps writing through WAL) and runs the staged binary's preflight on
+ * the copy. Without a database the preflight still checks the config against a
+ * fresh one.
+ */
+async function preflight(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	stagedBinary: string,
+): Promise<Result<void, string>> {
+	let scratchDir: string | null = null;
+	try {
+		scratchDir = mkdtempSync(join(tmpdir(), "bound-upgrade-preflight-"));
+		const scratchDb = join(scratchDir, "bound.db");
+		const liveDb = join(paths.dataDir, "bound.db");
+		if (existsSync(liveDb)) {
+			const snapshot = snapshotDatabase(liveDb, scratchDb);
+			if (!snapshot.ok) return snapshot;
+		}
+		const argv = [
+			stagedBinary,
+			"service",
+			"preflight",
+			"--config-dir",
+			paths.configDir,
+			"--db-path",
+			scratchDb,
+		];
+		const result = await deps.runPreflight(argv, scratchDir);
+		if (result.code !== 0) {
+			const detail = (result.stderr.trim() || result.stdout.trim())
+				.split("\n")
+				.slice(-5)
+				.join("\n");
+			return err(
+				`preflight of the new binary exited ${result.code}${detail ? `:\n${detail}` : ""}`,
+			);
+		}
+		return ok(undefined);
+	} catch (error) {
+		return err(`preflight of the new binary could not run: ${errorMessage(error)}`);
+	} finally {
+		if (scratchDir !== null) rmSync(scratchDir, { recursive: true, force: true });
+	}
+}
+
+/** Opens `liveDb` read-only and copies it to `scratchDb` with VACUUM INTO. */
+function snapshotDatabase(liveDb: string, scratchDb: string): Result<void, string> {
+	let db: Database | null = null;
+	try {
+		db = new Database(liveDb, { readonly: true });
+		db.run("VACUUM INTO ?", [scratchDb]);
+		return ok(undefined);
+	} catch (error) {
+		return err(`snapshotting ${liveDb} failed: ${errorMessage(error)}`);
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// A read-only handle has nothing to flush; the snapshot result already stands.
+		}
+	}
+}
+
+/** Keeps each installed binary as `.prev`, then renames each `.next` over it. */
+function swap(slots: readonly UpgradeSlot[]): Result<void, string> {
+	try {
+		for (const slot of slots) copyAtomically(slot.dest, prevPath(slot.dest));
+	} catch (error) {
+		return err(`saving the current binaries as .prev failed: ${errorMessage(error)}`);
+	}
+	const swapped: UpgradeSlot[] = [];
+	try {
+		for (const slot of slots) {
+			renameSync(nextPath(slot.dest), slot.dest);
+			swapped.push(slot);
+		}
+	} catch (error) {
+		const restored = restore(swapped);
+		return err(
+			`swapping in the new binaries failed: ${errorMessage(error)}${restored.ok ? "" : `; ${restored.error}`}`,
+		);
+	}
+	return ok(undefined);
+}
+
+/** Puts each slot's `.prev` copy back at its path (temp copy + rename). */
+function restore(slots: readonly UpgradeSlot[]): Result<void, string> {
+	const failures: string[] = [];
+	for (const slot of slots) {
+		try {
+			copyAtomically(prevPath(slot.dest), slot.dest);
+		} catch (error) {
+			failures.push(`${slot.dest}: ${errorMessage(error)}`);
+		}
+	}
+	return failures.length === 0
+		? ok(undefined)
+		: err(`restoring .prev failed for ${failures.join(", ")}`);
+}
+
+/** The service must be up under `bound supervise` running this binary, or a restart cannot pick it up. */
+function checkSupervised(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+): Result<SupervisorState, string> {
+	const state = readSupervisorState(paths.stateFile);
+	if (!state || !isAlive(deps.kill, state.supervisorPid) || !isAlive(deps.kill, state.childPid)) {
+		return err(
+			`no running supervised daemon (checked ${paths.stateFile}); start it with \`bound service install\` before upgrading`,
+		);
+	}
+	if (state.binary !== paths.execPath) {
+		return err(
+			`the service runs ${state.binary}, not ${paths.execPath}; run that binary's \`service upgrade\``,
+		);
+	}
+	return ok(state);
+}
+
+/**
+ * After the restart reported a respawn: supervisor.json must name a child
+ * other than `previousChild`, and for the whole stability window that child
+ * must stay alive with an unchanged pid, the supervisor process must stay
+ * alive, and the last event must be `start` or `restart`.
+ */
+async function verifyStable(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	previousChild: number,
+): Promise<Result<number, string>> {
+	const first = readSupervisorState(paths.stateFile);
+	const child = first?.childPid ?? null;
+	if (!first || child === null || child === previousChild) {
+		return err("supervisor.json does not show a new daemon after the restart");
+	}
+	const deadline = deps.now() + deps.stabilityMs;
+	for (;;) {
+		const state = readSupervisorState(paths.stateFile);
+		const kind = state?.lastEvent.kind;
+		if (!state || (kind !== "start" && kind !== "restart")) {
+			return err(`supervisor reported "${kind ?? "no state"}" after the restart`);
+		}
+		if (state.childPid !== child) {
+			return err(`the daemon respawned again (pid ${child} -> ${state.childPid ?? "none"})`);
+		}
+		if (!isAlive(deps.kill, child)) return err(`the new daemon (pid ${child}) exited`);
+		if (!isAlive(deps.kill, state.supervisorPid)) return err("the supervisor exited");
+		if (deps.now() >= deadline) return ok(child);
+		await deps.sleep(deps.pollIntervalMs);
+	}
+}
+
+export async function runServiceUpgrade(
+	args: ServiceUpgradeArgs,
+	overrides: Partial<ServiceUpgradeDeps> = {},
+): Promise<number> {
+	const deps = resolveDeps(overrides);
+	const fail = (message: string) => {
+		deps.io.error(`upgrade failed: ${message}`);
+		return 1;
+	};
+
+	const target = releaseTarget(deps.platform, deps.arch);
+	if (!target.ok) return fail(target.error);
+	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main, deps.platform);
+	if (paths.scriptPath !== null) {
+		return fail(
+			`bound is running from source (${paths.scriptPath}); upgrade replaces the compiled binary, so run it from a release download or \`just install\``,
+		);
+	}
+	const supervised = checkSupervised(deps, paths);
+	if (!supervised.ok) return fail(supervised.error);
+
+	const binDir = dirname(paths.execPath);
+	const slots: UpgradeSlot[] = [
+		{ dest: paths.execPath, asset: `bound-${target.value}` },
+		...SIBLINGS.filter((name) => existsSync(join(binDir, name))).map((name) => ({
+			dest: join(binDir, name),
+			asset: `${name}-${target.value}`,
+		})),
+	];
+
+	const release = await fetchRelease(deps, args.repo, normalizeVersion(args.version));
+	if (!release.ok) return fail(release.error);
+	deps.io.log(`Upgrading to ${release.value.tag} (${target.value}).`);
+
+	const binaries = await downloadVerified(deps, release.value, slots);
+	if (!binaries.ok) return fail(binaries.error);
+	deps.io.log(`Verified ${slots.map((s) => s.asset).join(", ")} against SHA256SUMS.`);
+
+	const staged = await stageAndPreflight(deps, paths, slots, binaries.value);
+	if (!staged.ok) {
+		removeStaged(slots);
+		return fail(`${staged.error}\nThe installed binaries and the running service are unchanged.`);
+	}
+	deps.io.log("Preflight passed against a copy of the database.");
+
+	const swapped = swap(slots);
+	if (!swapped.ok) {
+		removeStaged(slots);
+		return fail(swapped.error);
+	}
+	deps.io.log(`Installed ${release.value.tag}; previous binaries kept as *.prev.`);
+
+	let failure: string | null;
+	try {
+		failure = await restartAndVerify(deps, paths, args.readinessTimeoutMs, supervised.value);
+	} catch (error) {
+		failure = `restarting the new binaries threw: ${errorMessage(error)}`;
+	}
+	if (failure === null) {
+		deps.io.log(`Upgrade to ${release.value.tag} complete.`);
+		return 0;
+	}
+
+	deps.io.error(`upgrade failed after the swap: ${failure}; rolling back`);
+	const restored = restore(slots);
+	if (!restored.ok) {
+		deps.io.error(`rollback failed: ${restored.error}`);
+		return 1;
+	}
+	let restartCode: number;
+	let restartError = "";
+	try {
+		restartCode = await deps.restart(paths, args.readinessTimeoutMs);
+	} catch (error) {
+		restartCode = 1;
+		restartError = ` (${errorMessage(error)})`;
+	}
+	deps.io.error(
+		restartCode === 0
+			? "Rolled back to the previous binaries and restarted the daemon."
+			: `Rolled back to the previous binaries; restarting them failed${restartError}, so the service manager restarts the supervisor with them.`,
+	);
+	return 1;
+}
+
+/** Stages the verified binaries and preflights the staged `bound`; never throws. */
+async function stageAndPreflight(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	slots: readonly UpgradeSlot[],
+	binaries: readonly Uint8Array[],
+): Promise<Result<void, string>> {
+	try {
+		await stage(deps, slots, binaries);
+	} catch (error) {
+		return err(`staging the new binaries failed: ${errorMessage(error)}`);
+	}
+	try {
+		return await preflight(deps, paths, nextPath(paths.execPath));
+	} catch (error) {
+		return err(`preflight of the new binary could not run: ${errorMessage(error)}`);
+	}
+}
+
+/** Null when the restarted daemon is up and stable; otherwise what went wrong. */
+async function restartAndVerify(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	timeoutMs: number,
+	before: SupervisorState,
+): Promise<string | null> {
+	const code = await deps.restart(paths, timeoutMs);
+	if (code !== 0) return `restart exited ${code}`;
+	const stable = await verifyStable(deps, paths, before.childPid ?? -1);
+	if (!stable.ok) return stable.error;
+	deps.io.log(`Daemon pid ${stable.value} stayed up for ${deps.stabilityMs}ms.`);
+	return null;
+}

@@ -19,10 +19,9 @@ import {
 	selectServiceManager,
 } from "./manager.js";
 import { isCompiledBinary, resolveServicePaths } from "./paths.js";
+import { missingConfigs, runServicePreflight, type ServicePreflightArgs } from "./preflight.js";
 import { readSupervisorState } from "./supervisor-state.js";
-
-/** Config files `bound start` refuses to run without. */
-const REQUIRED_CONFIGS = ["allowlist", "model_backends"] as const;
+import { runServiceUpgrade, type ServiceUpgradeArgs } from "./upgrade.js";
 
 const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
 
@@ -80,14 +79,6 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 
 function homeOf(deps: ServiceCommandDeps): string {
 	return deps.home ?? deps.processEnv.HOME ?? "";
-}
-
-/** Required config basenames with neither a `.js` nor a `.json` file. Never loads them. */
-function missingConfigs(configDir: string): string[] {
-	return REQUIRED_CONFIGS.filter(
-		(name) =>
-			!existsSync(join(configDir, `${name}.js`)) && !existsSync(join(configDir, `${name}.json`)),
-	);
 }
 
 export interface ServiceInstallArgs {
@@ -315,12 +306,14 @@ export async function runServiceStop(overrides: Partial<ServiceCommandDeps> = {}
 	return 0;
 }
 
-/** One parsed `bound service install|uninstall|status|stop` (restart has its own module). */
+/** One parsed `bound service install|uninstall|status|stop|preflight|upgrade` (restart has its own module). */
 export type ServiceCommandArgs =
 	| { readonly command: "install"; readonly args: ServiceInstallArgs }
 	| { readonly command: "uninstall"; readonly args: ServiceUninstallArgs }
 	| { readonly command: "status"; readonly args: { readonly configDir: string } }
-	| { readonly command: "stop"; readonly args: Record<string, never> };
+	| { readonly command: "stop"; readonly args: Record<string, never> }
+	| { readonly command: "preflight"; readonly args: ServicePreflightArgs }
+	| { readonly command: "upgrade"; readonly args: ServiceUpgradeArgs };
 
 /** Runs one parsed service command. */
 export function runServiceCommand(
@@ -336,5 +329,9 @@ export function runServiceCommand(
 			return runServiceStatus(parsed.args, overrides);
 		case "stop":
 			return runServiceStop(overrides);
+		case "preflight":
+			return runServicePreflight(parsed.args, { io: overrides.io ?? defaultCliIO() });
+		case "upgrade":
+			return runServiceUpgrade(parsed.args, { io: overrides.io ?? defaultCliIO() });
 	}
 }

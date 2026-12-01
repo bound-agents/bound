@@ -168,6 +168,8 @@ bound service uninstall [--config-dir DIR] [--purge-env]
 bound service status [--config-dir DIR]
 bound service stop
 bound service restart [--config-dir DIR] [--no-wait]
+bound service upgrade [--config-dir DIR] [--version TAG] [--repo OWNER/REPO] [--readiness-timeout MS]
+bound service preflight [--config-dir DIR] --db-path FILE
 ```
 
 | Command | Effect |
@@ -177,6 +179,8 @@ bound service restart [--config-dir DIR] [--no-wait]
 | `status` | Prints the manager state, `supervisor.json`, and whether the PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
 | `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux). |
 | `restart` | Sends `SIGUSR2` to a supervised daemon, which stops gracefully and exits `75` for the supervisor to respawn. Waits for the respawn unless `--no-wait` is set. |
+| `upgrade` | Downloads a release, verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
+| `preflight` | Loads the configuration and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
 
 Notes on `install`:
 
@@ -186,6 +190,29 @@ Notes on `install`:
 - Values from `service.env` never appear in the unit file.
 - It refuses to replace a unit that runs a different binary or config directory unless `--force`
   is set.
+
+Notes on `upgrade`:
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--version TAG` | `latest` | Release tag to install. A bare `0.0.277` is read as `v0.0.277`. |
+| `--repo OWNER/REPO` | `bound-agents/bound` | GitHub repository whose releases to install |
+| `--readiness-timeout MS` | `30000` | How long the restart may take to report a respawned daemon |
+
+- It requires the compiled `bound` binary and a running service whose `supervisor.json` names
+  that binary. It supports `darwin-arm64`, `linux-amd64`, and `linux-arm64`.
+- It upgrades `boundctl` and `boundless` too when they sit in the same directory as `bound`.
+- It stages new binaries as `<binary>.next` and replaces each installed binary by renaming over
+  it, so a running process keeps its original file. The previous binaries stay as `<binary>.prev`.
+- Before the swap, the staged binary runs `bound service preflight` against a `VACUUM INTO`
+  copy of `<data_dir>/bound.db` in a temporary directory. A failed preflight removes the staged
+  files and exits `1` without restarting.
+- After the restart, the new daemon must stay up for 10 seconds. A `crash`, `stop`, or
+  `restart-storm` event, a timeout, or a daemon exit restores the `.prev` binaries, restarts the
+  daemon on them, and exits `1`.
+
+`preflight` writes to the database it opens. Point `--db-path` at a copy, never the live
+`bound.db`.
 
 Unit locations:
 
