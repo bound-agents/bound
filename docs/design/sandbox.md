@@ -305,6 +305,10 @@ const result = await persistWorkspaceChanges(
 
 **Source:** `packages/less/src/tools/sandbox-policy.ts` (shared policy and config core), `packages/less/src/tools/sandbox.ts` (POSIX mxc spawn path), `packages/less/src/tools/lowbox-runtime.ts` and `packages/less/src/native/bound-lowbox.cpp` (Windows spawn and native confinement).
 
+### Subtree guidance on reads
+
+`boundless_read` is also the delivery path for instruction files nested below the session root. `createReadTool` owns one `SubtreeGuidanceTracker` (`packages/less/src/tools/subtree-context.ts`), and `buildToolSet` builds one read handler per session, so the tracker's `seen` set dedups per session. After a read, the tracker canonicalizes the session `cwd` and each successfully read path with `realpathSync`. It then walks from `dirname(file)` up to, but excluding, the root, and only while the directory is strictly inside the root, so a read outside the root walks nothing. Each directory contributes at most one file from each precedence pair, `AGENTS.md` over `CLAUDE.md` and `AGENTS.local.md` over `CLAUDE.local.md`, the same precedence `collectContextFiles` applies to the root. The walk is bounded by the session root, not the per-call `cwd` argument. Read paths enter `seen` before the walk, so an explicit read of an instruction file suppresses its later injection. New files are wrapped as `<subtree-context path="…">` nodes inside one `<subtree-context-files>` text block, outermost directory first, and appended after the file-body blocks. The provenance block stays at index 0 and the body blocks keep their positions. The TUI's `withoutBoundlessProvenance` drops the block by its `<subtree-context` prefix along with the provenance tag. `bms_read` does not participate: `createBuiltInTools` is rebuilt per agent loop, so a per-tool set would re-inject on every turn rather than once per session.
+
 ### The policy shape
 
 One rule, three knobs: read anything, write almost nothing, talk to the network freely. `buildPolicy` produces the cross-backend restriction shape that rides on an mxc 1.1.0 `ContainerRequest` (`filesystem` + directional `network`), with:

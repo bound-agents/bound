@@ -158,6 +158,26 @@ repository-scoped base file. When `AGENTS.md` is present, `CLAUDE.md` is skipped
 `AGENTS.local.md` similarly takes precedence over `CLAUDE.local.md`). Context files are loaded
 once at session start.
 
+#### Subtree guidance
+
+Instruction files below the working directory reach the agent when it first reads from their
+subtree. A successful `boundless_read` (single `file_path` or a `paths` batch) checks each directory
+between the read file and the session working directory for `AGENTS.md` (or `CLAUDE.md` when
+`AGENTS.md` is absent) and `AGENTS.local.md` (or `CLAUDE.local.md`). Any file not yet delivered this
+session is appended to the read result as one trailing `<subtree-context-files>` block, broader
+directories first.
+
+- The working directory itself is excluded: its instruction files are already in the system prompt.
+- A read outside the working directory never walks the host's ancestor directories.
+- Each file is injected at most once per session, and reading an instruction file directly counts
+  as delivering it.
+- `README.md`, `CONTRIBUTING.md`, and custom `contextFiles` entries are not injected this way.
+- `boundless_search` and `boundless_read_structure` do not inject guidance. Neither does the
+  server-side `bms_read`.
+
+The terminal UI hides the guidance block, so a read's line count and highlighted body describe only
+the file that was read.
+
 ## Read status and tool output
 
 The status row shows context-window usage (`ctx`), thread and daily spend, and active background
