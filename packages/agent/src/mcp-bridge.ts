@@ -19,6 +19,7 @@ import { coerceArgsFromSchema } from "./mcp-arg-coercion";
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider";
 import { upsertWaiter } from "./mcp-auth/waiters";
 import type { MCPClient } from "./mcp-client";
+import { MCP_RESOURCE_MOUNT, mcpResourcePath } from "./mcp-resource-paths";
 import { type EligibleHost, findEligibleHosts, routeRelayRequest } from "./relay-router";
 import { persistBinaryResource } from "./tool-result-images";
 
@@ -30,8 +31,6 @@ function capDescription(s: string, maxLen = 80): string {
 }
 
 const logger = createLogger("@bound/agent", "mcp-bridge");
-
-const IMAGE_MIME_PREFIX = "image/";
 
 /**
  * Project the MCP Apps tool binding used by both command dispatch and the
@@ -48,23 +47,32 @@ function getToolUiResourceUri(tool: Tool): string | undefined {
  * Format a single resource_link as a structured text annotation.
  *
  * MCP `resource_link` items point at a resource without inlining bytes, so
- * the model needs enough metadata to decide whether to dereference. The
- * `bash` shape `resource <uri> [--server <name>]` is intentionally
- * baked into the message — agents reading this should be able to copy
- * the command verbatim and run it.
+ * the model needs enough metadata to decide whether to dereference. MCP
+ * resources are mounted read-only under `/mcp/<server>/...`; when the
+ * producing server is known the annotation names the resource's VFS path so
+ * the agent can `bms_read` (or `cat`) it verbatim.
  */
-function formatResourceLink(link: {
-	uri: string;
-	name?: string;
-	mimeType?: string;
-	description?: string;
-}): string {
+export function formatResourceLink(
+	link: {
+		uri: string;
+		name?: string;
+		mimeType?: string;
+		description?: string;
+	},
+	serverName?: string,
+): string {
 	const parts = [`[Resource link: uri=${link.uri}`];
 	if (link.name) parts.push(` name=${JSON.stringify(link.name)}`);
 	if (link.mimeType) parts.push(` mimeType=${link.mimeType}`);
 	if (link.description) parts.push(` description=${JSON.stringify(link.description)}`);
 	parts.push("]");
-	parts.push(`\nLoad with: resource ${JSON.stringify(link.uri)}`);
+	if (serverName) {
+		parts.push(`\nRead with: bms_read ${mcpResourcePath(serverName, link.uri)}`);
+	} else {
+		parts.push(
+			`\nMCP resources are mounted read-only under ${MCP_RESOURCE_MOUNT}/<server>/; locate it with bms_search or find ${MCP_RESOURCE_MOUNT}`,
+		);
+	}
 	return parts.join("");
 }
 
@@ -88,7 +96,7 @@ function formatResourceLink(link: {
  * (small, hot path). Binary documents get persisted to the `files` table
  * and surface as `file_ref` document blocks so context-assembly can resolve
  * them on the next turn. Resource links are rendered as text annotations
- * naming the bash `resource` command — they are not pre-fetched.
+ * naming the resource's `/mcp/<server>/...` VFS path — they are not pre-fetched.
  */
 function buildToolResultContentBlocks(
 	parts: {
@@ -101,6 +109,8 @@ function buildToolResultContentBlocks(
 			mimeType?: string;
 			description?: string;
 		}>;
+		/** Producing MCP server, so resource links can name their `/mcp` path. */
+		serverName?: string;
 	},
 	db: Database,
 	siteId: string,
@@ -111,7 +121,7 @@ function buildToolResultContentBlocks(
 	if (parts.text) textChunks.push(parts.text);
 	if (parts.resourceLinks) {
 		for (const link of parts.resourceLinks) {
-			textChunks.push(formatResourceLink(link));
+			textChunks.push(formatResourceLink(link, parts.serverName));
 		}
 	}
 
@@ -359,7 +369,8 @@ export interface MCPCommandsResult {
 /**
  * Generate defineCommands from MCP tools discovered on connected servers.
  * Returns one CommandDefinition per connected server with internal subcommand dispatch,
- * plus 4 meta-commands for resources and prompts.
+ * plus the `prompts` / `prompt` meta-commands. MCP resources are not commands:
+ * they are files under the read-only `/mcp` VFS mount (McpResourceFs).
  *
  * Calls listTools() on each connected client to enumerate tools.
  */
@@ -520,6 +531,7 @@ export async function generateMCPCommands(
 								images: result.images,
 								documents: result.documents,
 								resourceLinks: result.resourceLinks,
+								serverName,
 							},
 							ctx.db,
 							ctx.siteId,
@@ -573,16 +585,14 @@ export async function generateMCPCommands(
 		serverNames.add(serverName);
 	}
 
-	// Meta-commands remain unchanged
-	commands.push(createResourcesCommand(clients));
-	commands.push(createResourceCommand(clients));
+	// Prompt meta-commands. Resources are served by the /mcp VFS mount instead.
 	commands.push(createPromptsCommand(clients));
 	commands.push(createPromptCommand(clients));
 
 	return { commands, serverNames };
 }
 
-/** Build the identically-shaped resource and prompt inventory commands. */
+/** Build the prompt inventory command. */
 function createInventoryCommand<Item>(
 	name: string,
 	description: string,
@@ -621,103 +631,6 @@ function createInventoryCommand<Item>(
 		},
 	};
 }
-
-/** Create the 'resources' command to list all resources across MCP servers. */
-function createResourcesCommand(clients: Map<string, MCPClient>): CommandDefinition {
-	return createInventoryCommand(
-		"resources",
-		"List all resources across MCP servers",
-		"resources",
-		clients,
-		(client) => client.listResources(),
-		(serverName, resource) => `${serverName}: ${resource.uri} (${resource.name})`,
-	);
-}
-
-/**
- * Create the 'resource' command to read a specific resource
- */
-function createResourceCommand(clients: Map<string, MCPClient>): CommandDefinition {
-	return {
-		name: "resource",
-		description: "Read a specific resource by URI",
-		args: [
-			{ name: "uri", required: true, description: "Resource URI to read" },
-			{ name: "server", required: false, description: "Server name (optional)" },
-		],
-		handler: async (args: Record<string, string>, ctx: CommandContext): Promise<CommandResult> => {
-			try {
-				const uri = args.uri;
-				const targetServer = args.server;
-
-				for (const [serverName, client] of clients) {
-					if (targetServer && serverName !== targetServer) {
-						continue;
-					}
-
-					if (!client.isConnected()) {
-						continue;
-					}
-
-					try {
-						const content = await client.readResource(uri);
-						// Text resource: plain-string stdout with a trailing
-						// newline for shell-pipe friendliness.
-						if (!content.isBinary) {
-							return {
-								stdout: `${content.content}\n`,
-								stderr: "",
-								exitCode: 0,
-							};
-						}
-						// Binary resource: persist to the files table and emit a
-						// JSON ContentBlock[] so the agent loop can route it
-						// through context-assembly + the AI SDK bridge as a
-						// proper file_ref (image when image-mime, document
-						// otherwise). This matches the MCP-tool-result path so
-						// the model sees the same shape regardless of how the
-						// bytes were fetched.
-						const mime = content.mimeType ?? "application/octet-stream";
-						const blocks = mime.startsWith(IMAGE_MIME_PREFIX)
-							? buildToolResultContentBlocks(
-									{ images: [{ media_type: mime, data: content.content }] },
-									ctx.db,
-									ctx.siteId,
-								)
-							: buildToolResultContentBlocks(
-									{
-										documents: [{ media_type: mime, data: content.content, uri: content.uri }],
-									},
-									ctx.db,
-									ctx.siteId,
-								);
-						return {
-							stdout: JSON.stringify(blocks),
-							stderr: "",
-							exitCode: 0,
-						};
-					} catch {
-						// Resource not found on this server, try next
-					}
-				}
-
-				return {
-					stdout: "",
-					stderr: `Resource not found: ${args.uri}\n`,
-					exitCode: 1,
-				};
-			} catch (error) {
-				const message = formatError(error);
-				return {
-					stdout: "",
-					stderr: `Failed to read resource: ${message}\n`,
-					exitCode: 1,
-				};
-			}
-		},
-	};
-}
-
 /** Create the 'prompts' command to list all prompts across MCP servers. */
 function createPromptsCommand(clients: Map<string, MCPClient>): CommandDefinition {
 	return createInventoryCommand(
@@ -1000,8 +913,12 @@ export async function updateHostMCPInfo(
 		// Full per-server capability inventory — the complete surface a server
 		// exposes to agents (serverInfo from the initialize handshake, tools,
 		// prompts, resources). Rendered by the web UI's Connections → MCP view.
-		// Bounded so a single chatty server can't bloat the hosts row.
+		// Bounded so a single chatty server can't bloat the hosts row. Resources
+		// get a much larger cap: the /mcp VFS mount on every other host lists a
+		// server's resources from this inventory, so it must carry every URI.
+		// Descriptions are kept only for the first MAX_CAPABILITY_LIST entries.
 		const MAX_CAPABILITY_LIST = 200;
+		const MAX_RESOURCE_INVENTORY = 10_000;
 		const MAX_DESCRIPTION_CHARS = 500;
 		const MAX_INSTRUCTIONS_CHARS = 2000;
 		const truncate = (s: string, max: number): string => (s.length > max ? s.slice(0, max) : s);
@@ -1017,7 +934,13 @@ export async function updateHostMCPInfo(
 				};
 				tools?: Array<{ name: string; description?: string }>;
 				prompts?: Array<{ name: string; description?: string }>;
-				resources?: Array<{ uri: string; name?: string; description?: string; mimeType?: string }>;
+				resources?: Array<{
+					uri: string;
+					name?: string;
+					description?: string;
+					mimeType?: string;
+					size?: number;
+				}>;
 			}
 		> = {};
 
@@ -1134,13 +1057,14 @@ export async function updateHostMCPInfo(
 					}
 					if (resourcesResult.ok) {
 						const resources = resourcesResult.resources;
-						capability.resources = resources.slice(0, MAX_CAPABILITY_LIST).map((r) => ({
+						capability.resources = resources.slice(0, MAX_RESOURCE_INVENTORY).map((r, i) => ({
 							uri: r.uri,
 							...(r.name ? { name: r.name } : {}),
-							...(r.description
+							...(r.description && i < MAX_CAPABILITY_LIST
 								? { description: truncate(r.description, MAX_DESCRIPTION_CHARS) }
 								: {}),
 							...(r.mimeType ? { mimeType: r.mimeType } : {}),
+							...(typeof r.size === "number" ? { size: r.size } : {}),
 						}));
 					}
 

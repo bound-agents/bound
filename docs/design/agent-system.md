@@ -1102,30 +1102,25 @@ Missing-argument errors in the dispatcher include a usage hint pointing to `<cmd
 
 The `context` flag on MCP command `CommandDefinition` objects carries bespoke phrasing specific to subcommand dispatch, replacing the generic `context` field on individual tool commands. This allows MCP bridge commands to inject usage hints that reference the `subcommand` parameter explicitly (e.g., `"Call with subcommand='help' to list available tools."`).
 
-### Access Commands
+### MCP Resources: the read-only `/mcp` mount
 
-`generateMCPCommands` also registers four fixed commands for browsing and invoking MCP capabilities:
+MCP resources are files, not commands. `initSandbox` mounts a `McpResourceFs` (`packages/agent/src/mcp-resource-fs.ts`) at `/mcp` on the ClusterFs after workspace hydration. Every resource of every MCP server in the cluster appears at `/mcp/<server>/<scheme>/<authority-or-_>/<path...>`, so `bms_read`, `bms_search`, and the bash `ls` / `cat` / `grep` / `find` builtins read them unchanged.
 
-#### `resources`
+**Path mapping** (`mcp-resource-paths.ts`). Each segment is percent-encoded to a POSIX- and shell-safe alphabet, so a URI cannot inject `/`, `..`, NUL, or a backslash. Opaque URIs (`memo:notes`) put `_` in the authority slot; an empty final segment (`https://h/docs/`) becomes a leaf named `_`. Query and fragment encode into the leaf before the extension (`img.png?size=2` → `img%3Fsize=2.png`), so the read and search tools see the real file type. `buildResourcePathIndex` sorts the inventory by `(server, uri)` and resolves collisions (a file that is also another resource's directory prefix, or two URIs that decode alike) with a `~N` suffix before the extension. The index maps both directions.
 
-List all resources across connected servers.
+**Inventory.** Local connected clients are listed live; each server's listing is cached and re-listed when its client instance changes (hot reload), its connection generation rises (in-place OAuth reconnect), or it sends `notifications/resources/list_changed`. A `list_changed` also republishes this host's `hosts.mcp_capabilities` through `updateHostMCPInfo`. Servers owned by another host are listed from that host's synced `hosts.mcp_capabilities.resources`, re-read on every listing call; a local server shadows a remote one with the same name. `updateHostMCPInfo` publishes up to 10,000 resources per server (descriptions only for the first 200) so peers can list every URI.
 
-| Argument | Required | Description |
-|---|---|---|
-| `server` | no | Filter output to a single server |
+**Contents** are fetched on read: from the local client, or over the relay with a `resource_read` request carrying `server_name` (`createRelayResourceReader`). A 2-second per-URI cache keeps one `grep -r` or `bms_search` pass from re-fetching a resource. `notifications/resources/updated` drops that URI's cache entry, and on servers advertising `capabilities.resources.subscribe` every listed URI is subscribed.
 
-Output format: `{server}: {uri} ({name})`, one entry per line.
+**Binary resources.** A `blob` resource reads as its exact bytes (`readFileBuffer` / `readFileBytes`, and a latin1 binary string from `readFile`), the same representation as a hydrated binary VFS file. `bms_read` returns PNG/JPEG/GIF/WebP as an image block and rejects other binary types; `bms_search` skips binary resources.
 
-#### `resource`
+**Read-only.** `McpResourceFs.readOnly === true`. The built-in write guard never treats a read-only mount as a writable root, and `bms_write` / `bms_edit` reject any `/mcp` path before touching the filesystem. Every mutating `IFileSystem` method throws `EROFS`. just-bash only turns `ENOENT` / `ENOTDIR` from a redirect target into a shell error, so the sandbox exec seam converts an escaped `EROFS` / `EACCES` / `EPERM` into a failed result (exit 1, `bash: EROFS: ...` on stderr). ClusterFs snapshots cover only its in-memory base and `/home/user` filesystems, so no `/mcp` path reaches the `files` table.
 
-Read the content of a specific resource by URI.
+A tool result's `resource_link` renders as a text annotation naming the link's `/mcp/<server>/...` path (`Read with: bms_read /mcp/...`).
 
-| Argument | Required | Description |
-|---|---|---|
-| `uri` | yes | Resource URI |
-| `server` | no | Hint to search a specific server first |
+### Prompt Commands
 
-Tries each connected server in turn until one returns content for the URI.
+`generateMCPCommands` also registers two fixed commands for MCP prompt templates:
 
 #### `prompts`
 
@@ -1418,7 +1413,7 @@ When a tool call targets a remote host (detected via `isRelayRequest()` in the M
 | Kind | Handler | Behaviour |
 |------|---------|-----------|
 | `tool_call` | `executeToolCall()` | Calls local MCP server via subcommand dispatch, writes `result`/`error` |
-| `resource_read` | `executeResourceRead()` | Reads MCP resource |
+| `resource_read` | `executeResourceRead()` | Reads an MCP resource. With `server_name`, reads from exactly that client and answers with a `{uri, content, isBinary, mimeType}` JSON envelope in `stdout` (base64 `content` for `blob` resources), backing remote reads on the `/mcp` mount. Without it, scans every client and answers with the raw content string. |
 | `prompt_invoke` | `executePromptInvoke()` | Invokes MCP prompt |
 | `cache_warm` | `executeCacheWarm()` | Warms the file cache for requested paths. |
 | `inference` | `executeInference()` | Runs local `LLMBackend.chat()`, writes streaming `stream_chunk`/`stream_end` outbox entries. Its request fence is `inference-stream:${stream_id}`. |

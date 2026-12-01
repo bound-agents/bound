@@ -22,6 +22,7 @@ The layout is fixed:
 |---|---|---|
 | `/` (base) | `InMemoryFs` | Catch-all for everything not otherwise mounted |
 | `/home/user` | `InMemoryFs` | The agent's primary working directory |
+| `/mcp` | `McpResourceFs` (`@bound/agent`) | Read-only MCP resources, mounted by `initSandbox` after hydration; never snapshotted or persisted (see `docs/design/agent-system.md`) |
 
 ```typescript
 import { createClusterFs } from "@bound/sandbox";

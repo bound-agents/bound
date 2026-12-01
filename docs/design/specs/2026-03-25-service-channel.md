@@ -193,9 +193,12 @@ Payloads carry operation-specific fields only. The requesting host's identity is
 ```json
 {
   "resource_uri": "github://repos/acme/app/readme",
+  "server_name": "github",
   "timeout_ms": 30000
 }
 ```
+
+The target reads from exactly the named server and answers with a JSON envelope in the result's `stdout`: `{"__bound_resource_envelope": 1, "uri": "...", "content": "...", "isBinary": false, "mimeType": "text/markdown"}`, where `content` is UTF-8 text when `isBinary` is false and base64 bytes when it is true. The `__bound_resource_envelope` sentinel separates an envelope from a raw resource body. A `stdout` that is not a sentinel-marked envelope is the resource's raw text, which is also what a target that does not recognise `server_name` returns.
 
 **Prompt invocation request:**
 
@@ -893,7 +896,7 @@ If cloud-vm has both GitHub MCP and Bedrock, the task runs entirely on cloud-vm 
 
 ### 6.6 Resource and Prompt Proxying
 
-MCP resources (`resource` command) and prompts (`prompt` command) are proxied through the relay using the typed payloads in §3.3.
+MCP resources (`/mcp` read-only VFS mount) and prompts (`prompt` command) are proxied through the relay using the typed payloads in §3.3.
 
 ### 6.7 Cancel Button (R-U20)
 

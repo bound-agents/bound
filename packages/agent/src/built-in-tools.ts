@@ -340,30 +340,56 @@ function resolveVfsPath(rawPath: string, cwdArg?: string): VfsPathResolution {
 }
 
 interface MountPointLister {
-	getMounts?: () => ReadonlyArray<{ mountPoint: string }>;
+	getMounts?: () => ReadonlyArray<{ mountPoint: string; filesystem?: unknown }>;
+}
+
+/** A mounted filesystem that marks itself read-only (e.g. the `/mcp` resource mount). */
+function isReadOnlyFs(filesystem: unknown): boolean {
+	return (filesystem as { readOnly?: unknown } | undefined)?.readOnly === true;
 }
 
 /**
- * Writable roots: the static defaults plus every mount point. A bare
- * InMemoryFs (unit tests) has no mount table and keeps the defaults.
+ * Writable roots: the static defaults plus every writable mount point. A bare
+ * InMemoryFs (unit tests) has no mount table and keeps the defaults. Read-only
+ * mounts (`readOnly === true`) are never writable roots.
  */
 function writableRoots(fs: IFileSystem): string[] {
 	const roots = new Set<string>(["/home/user", "/tmp"]);
 	const mounts = (fs as MountPointLister).getMounts?.();
 	if (mounts) {
-		for (const mount of mounts) roots.add(mount.mountPoint);
+		for (const mount of mounts) {
+			if (!isReadOnlyFs(mount.filesystem)) roots.add(mount.mountPoint);
+		}
 	}
 	return [...roots];
 }
 
 /**
- * Full write-path guard: host-shape rejection plus a writable-root
- * allowlist. Normalizes dot-dot segments first so traversal can't escape
- * a root after the prefix check.
+ * Reject a path that lands inside a read-only mount, before any read or write
+ * is attempted. Normalizes dot-dot segments first.
+ */
+function readOnlyPathError(fs: IFileSystem, path: string): string | null {
+	const normalized = posix.normalize(path.startsWith("/") ? path : `/${path}`);
+	const mounts = (fs as MountPointLister).getMounts?.() ?? [];
+	for (const mount of mounts) {
+		if (!isReadOnlyFs(mount.filesystem)) continue;
+		if (normalized === mount.mountPoint || normalized.startsWith(`${mount.mountPoint}/`)) {
+			return `Error: read-only sandbox VFS path: ${path} (${mount.mountPoint} is a read-only mount)`;
+		}
+	}
+	return null;
+}
+
+/**
+ * Full write-path guard: host-shape rejection, read-only mount rejection, and
+ * a writable-root allowlist. Normalizes dot-dot segments first so traversal
+ * can't escape a root after the prefix check.
  */
 function writePathError(fs: IFileSystem, path: string): string | null {
 	const shapeError = hostShapedPathError(path);
 	if (shapeError) return shapeError;
+	const readOnlyError = readOnlyPathError(fs, path);
+	if (readOnlyError) return readOnlyError;
 	const normalized = posix.normalize(path.startsWith("/") ? path : `/${path}`);
 	const roots = writableRoots(fs);
 	const allowed = roots.some((root) => normalized === root || normalized.startsWith(`${root}/`));
@@ -653,6 +679,9 @@ function createEditTool(fs: IFileSystem): BuiltInTool {
 			if (!resolved.ok) return resolved.error;
 			const path = resolved.path;
 			const edits = input.edits;
+
+			const readOnlyError = readOnlyPathError(fs, path);
+			if (readOnlyError) return readOnlyError;
 
 			// Read file
 			let raw: string;

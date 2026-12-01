@@ -151,6 +151,19 @@ ordinary `Failed to connect` WARN. Failures that aren't OAuth errors, such as a 
 connection, log `error` only. No record includes an access token, refresh token, client secret,
 authorization code, or PKCE verifier.
 
+## Read MCP resources
+
+The agent sees every MCP server's resources as read-only files under `/mcp/<server>/`, including
+servers configured on another host in the cluster. A resource URI maps to
+`/mcp/<server>/<scheme>/<authority>/<path>`, with `_` filling an empty authority or final segment.
+For example, `file:///guide/intro.md` on server `docs` appears at
+`/mcp/docs/file/_/guide/intro.md`. The agent reads these files with `bms_read`, `bms_search`, and
+`ls`, `cat`, `grep`, or `find` in `bms_bash`. Writes to `/mcp` fail.
+
+Binary resources behave like other binary files: `bms_read` returns PNG, JPEG, GIF, and WebP as
+images and rejects other binary types. When a server sends `notifications/resources/list_changed`
+or `notifications/resources/updated`, the listing or content changes without a restart.
+
 ## Use MCP Apps
 
 Compatible `http` servers can render interactive UI inline for tool results in the web UI,

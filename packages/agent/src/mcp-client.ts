@@ -73,8 +73,8 @@ interface ToolResultDocument {
 
 /**
  * MCP `resource_link` content type — a pointer to a resource without
- * inlining its bytes. Passed through as a structured text annotation;
- * the agent loads them on demand via the bash `resource` command.
+ * inlining its bytes. Passed through as a structured text annotation that
+ * names the resource's read-only `/mcp/<server>/...` VFS path.
  */
 interface ToolResultResourceLink {
 	uri: string;
@@ -92,6 +92,11 @@ export interface ToolResult {
 }
 
 const IMAGE_MIME_PREFIX = "image/";
+
+/** Ceiling on resources collected across all `resources/list` pages. */
+const MAX_RESOURCE_INVENTORY = 10_000;
+/** Ceiling on `resources/list` pages walked for one inventory. */
+const MAX_RESOURCE_PAGES = 200;
 
 function isImageMime(mime: string | undefined): boolean {
 	return typeof mime === "string" && mime.startsWith(IMAGE_MIME_PREFIX);
@@ -150,8 +155,8 @@ export function extractMCPToolResult(
 		} else if (item.type === "resource_link") {
 			// MCP `resource_link` carries a URI pointing at a resource, plus
 			// optional name/mimeType/description metadata. We don't fetch it
-			// here — the agent uses the bash `resource <uri>` command on
-			// demand. This keeps tool_result payloads small and lets the
+			// here — the agent reads it on demand from the read-only `/mcp`
+			// VFS mount. This keeps tool_result payloads small and lets the
 			// model decide whether the link is worth dereferencing.
 			const uri = typeof item.uri === "string" ? item.uri : undefined;
 			if (uri) {
@@ -192,6 +197,11 @@ export interface PromptResult {
 	messages: Array<{ role: string; content: string }>;
 }
 
+/** Listener for `notifications/resources/list_changed`. */
+export type ResourceListChangedListener = () => void;
+/** Listener for `notifications/resources/updated`; receives the updated URI. */
+export type ResourceUpdatedListener = (uri: string) => void;
+
 /**
  * MCPClient manages connections to external MCP servers using the real MCP SDK.
  */
@@ -199,10 +209,55 @@ export class MCPClient {
 	private serverConfig: MCPServerConfig;
 	private client: Client;
 	private connected = false;
+	private connectionGeneration = 0;
+	private readonly resourceListListeners = new Set<ResourceListChangedListener>();
+	private readonly resourceUpdatedListeners = new Set<ResourceUpdatedListener>();
 
 	constructor(serverConfig: MCPServerConfig) {
 		this.serverConfig = serverConfig;
-		this.client = new Client({ name: "bound", version: "0.0.1" });
+		this.client = this.createSdkClient();
+	}
+
+	/**
+	 * Build an SDK client with the resource notification handlers installed.
+	 * Listener sets live on this MCPClient, so they survive {@link reconnect}
+	 * swapping the underlying SDK client.
+	 */
+	private createSdkClient(): Client {
+		const client = new Client({ name: "bound", version: "0.0.1" });
+		client.setNotificationHandler("notifications/resources/list_changed", () => {
+			for (const listener of this.resourceListListeners) {
+				try {
+					listener();
+				} catch {
+					// A listener failure must not break notification dispatch for others.
+				}
+			}
+		});
+		client.setNotificationHandler("notifications/resources/updated", (notification) => {
+			const uri = (notification.params as { uri?: unknown } | undefined)?.uri;
+			if (typeof uri !== "string") return;
+			for (const listener of this.resourceUpdatedListeners) {
+				try {
+					listener(uri);
+				} catch {
+					// See above.
+				}
+			}
+		});
+		return client;
+	}
+
+	/** Register a `notifications/resources/list_changed` listener. Returns an unsubscribe. */
+	onResourcesListChanged(listener: ResourceListChangedListener): () => void {
+		this.resourceListListeners.add(listener);
+		return () => this.resourceListListeners.delete(listener);
+	}
+
+	/** Register a `notifications/resources/updated` listener. Returns an unsubscribe. */
+	onResourceUpdated(listener: ResourceUpdatedListener): () => void {
+		this.resourceUpdatedListeners.add(listener);
+		return () => this.resourceUpdatedListeners.delete(listener);
 	}
 
 	async connect(): Promise<void> {
@@ -240,6 +295,16 @@ export class MCPClient {
 			await this.client.connect(transport);
 		}
 		this.connected = true;
+		this.connectionGeneration++;
+	}
+
+	/**
+	 * Count of successful connects. Rises on every (re)connect, so a consumer
+	 * caching per-session state (e.g. the `/mcp` resource inventory) can tell an
+	 * in-place {@link reconnect} apart from the session it last listed.
+	 */
+	getConnectionGeneration(): number {
+		return this.connectionGeneration;
 	}
 
 	async disconnect(): Promise<void> {
@@ -258,7 +323,7 @@ export class MCPClient {
 	 */
 	async reconnect(): Promise<void> {
 		await this.disconnect();
-		this.client = new Client({ name: "bound", version: "0.0.1" });
+		this.client = this.createSdkClient();
 		await this.connect();
 	}
 
@@ -274,8 +339,24 @@ export class MCPClient {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
-		const result = await this.client.listResources();
-		return result.resources;
+		// Walk every page: a server may split its inventory across cursors, and a
+		// first-page-only listing hides the rest of the /mcp mount. The cursor
+		// guard and ceilings stop a misbehaving server from looping forever.
+		const resources: Resource[] = [];
+		const seenCursors = new Set<string>();
+		let cursor: string | undefined;
+		for (let page = 0; page < MAX_RESOURCE_PAGES; page++) {
+			const result = await this.client.listResources(cursor ? { cursor } : undefined);
+			resources.push(...result.resources);
+			if (resources.length >= MAX_RESOURCE_INVENTORY) {
+				return resources.slice(0, MAX_RESOURCE_INVENTORY);
+			}
+			const next = result.nextCursor;
+			if (!next || seenCursors.has(next)) break;
+			seenCursors.add(next);
+			cursor = next;
+		}
+		return resources;
 	}
 
 	async listPrompts(): Promise<Prompt[]> {
@@ -337,6 +418,17 @@ export class MCPClient {
 			content: "text" in first ? first.text : first.blob,
 			isBinary: !("text" in first),
 		};
+	}
+
+	/**
+	 * Subscribe to `notifications/resources/updated` for one URI. Only valid on
+	 * a server that advertises `capabilities.resources.subscribe`.
+	 */
+	async subscribeResource(uri: string): Promise<void> {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		await this.client.subscribeResource({ uri });
 	}
 
 	async invokePrompt(name: string, args: Record<string, string>): Promise<PromptResult> {
