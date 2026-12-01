@@ -54,6 +54,83 @@ export async function shutdownBeforeFatalExit(
 	exit(1);
 }
 
+export type FatalKind = "uncaughtException" | "unhandledRejection";
+
+export interface FatalProcessHandlerDeps {
+	logger: Pick<AppLogger, "error">;
+	threadId: string;
+	configDir: string;
+	terminalTitle: { restore(): void };
+	releaseLock?: (configDir: string, threadId: string) => void;
+	/** Final telemetry-flush + exit step; defaults to {@link shutdownBeforeFatalExit}. */
+	fatalExit?: () => Promise<void>;
+	writeStderr?: (text: string) => void;
+}
+
+/** The `process` surface the fatal handlers attach to (injectable for tests). */
+export interface FatalEventTarget {
+	on(event: FatalKind, listener: (error: unknown) => void): unknown;
+	off(event: FatalKind, listener: (error: unknown) => void): unknown;
+}
+
+function describeFatal(error: unknown): { error: string; stack?: string } {
+	if (error instanceof Error) return { error: error.message, stack: error.stack };
+	return { error: String(error) };
+}
+
+/**
+ * Install process-level fatal handlers for TUI mode. Without them an escaped
+ * rejection (#366: a stream promise rejecting after `tool:cancel`) kills Bun
+ * with exit 1 and nothing in application.log, leaving the thread lockfile
+ * stale and the terminal title rewritten. Each handler records the failure,
+ * releases the lock, restores the title, then exits through the telemetry
+ * flush. Every step is isolated so one failing cleanup cannot skip the rest,
+ * and only the first fatal runs the shutdown; later ones are logged only.
+ * Returns an uninstaller for the normal-exit path.
+ */
+export function installFatalProcessHandlers(
+	deps: FatalProcessHandlerDeps,
+	target: FatalEventTarget = process,
+): () => void {
+	const {
+		logger,
+		threadId,
+		configDir,
+		terminalTitle,
+		releaseLock: release = releaseLock,
+		fatalExit = () => shutdownBeforeFatalExit(),
+		writeStderr = (text) => process.stderr.write(text),
+	} = deps;
+	let shuttingDown = false;
+	const attempt = (step: () => void) => {
+		try {
+			step();
+		} catch {
+			// Fatal path: a failing cleanup step must not block the remaining ones.
+		}
+	};
+	const handle = (kind: FatalKind, error: unknown) => {
+		const event =
+			kind === "uncaughtException" ? "fatal_uncaught_exception" : "fatal_unhandled_rejection";
+		const details = describeFatal(error);
+		attempt(() => logger.error(event, { threadId, ...details }));
+		if (shuttingDown) return;
+		shuttingDown = true;
+		attempt(() => release(configDir, threadId));
+		attempt(() => terminalTitle.restore());
+		attempt(() => writeStderr(`Fatal error (${kind}): ${details.error}\n`));
+		void fatalExit();
+	};
+	const onException = (error: unknown) => handle("uncaughtException", error);
+	const onRejection = (error: unknown) => handle("unhandledRejection", error);
+	target.on("uncaughtException", onException);
+	target.on("unhandledRejection", onRejection);
+	return () => {
+		target.off("uncaughtException", onException);
+		target.off("unhandledRejection", onRejection);
+	};
+}
+
 export interface ParsedArgs {
 	attachArg: string | null;
 	urlArg: string | null;
@@ -435,6 +512,15 @@ async function main(): Promise<void> {
 			{ exitOnCtrlC: false },
 		);
 
+		// From here on logger, lock, and title are live: route any escaped
+		// exception/rejection through a logged, lock-releasing shutdown (#366).
+		const uninstallFatalHandlers = installFatalProcessHandlers({
+			logger,
+			threadId,
+			configDir,
+			terminalTitle,
+		});
+
 		// SIGTERM handler for graceful shutdown
 		process.on("SIGTERM", async () => {
 			await mcpManager.terminateAll();
@@ -452,6 +538,7 @@ async function main(): Promise<void> {
 		await mcpManager.terminateAll();
 		releaseLock(configDir, threadId);
 		client.disconnect();
+		uninstallFatalHandlers();
 		logger.close();
 		await shutdownTelemetry();
 		terminalTitle.restore();

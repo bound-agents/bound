@@ -171,6 +171,7 @@ export function App({
 		// viewed thread changes so /attach and /clear see the right thread's state.
 		useMemo(() => sandboxOverrides.resolverFor(state.threadId), [sandboxOverrides, state.threadId]),
 		state.threadId,
+		logger,
 	);
 	const { runningCount: mcpServerCount } = useMcpServers(mcpManager);
 	const connectionState = useConnectionState(client);
