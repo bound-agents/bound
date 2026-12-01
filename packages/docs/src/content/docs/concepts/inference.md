@@ -362,7 +362,11 @@ host-liveness eviction removes the dead host's row, the model is decommissioned 
 the picker for new threads and tasks. Existing threads targeting it stay readable and
 prompt the operator to choose another model on the next turn. Live scheduled tasks naming
 the model directly park with an advisory, while tasks and auxiliary agents targeting a
-cluster role or alias follow the mapping. Heartbeat and consolidation tasks stay active
+cluster role or alias follow the mapping. A task scheduled with `allow_fallback: true` (on the
+`task` tool's `schedule` or `update` action) runs each firing on the first resolvable model
+in the fallback chain instead, and keeps its stored `model_hint`; it parks only when the
+primary and every fallback are decommissioned, and waits when a fallback is temporarily
+unavailable. Heartbeat and consolidation tasks stay active
 and surface an advisory when their `model_hint` becomes dead. Any cluster role, alias,
 auxiliary agent, or scheduled task (live or parked) pointing to a decommissioned model
 raises an advisory. When a live task parks, its advisory stays open and its detail changes

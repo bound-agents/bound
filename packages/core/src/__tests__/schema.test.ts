@@ -1478,6 +1478,38 @@ describe("platform-connectors Phase 1 migrations", () => {
 
 		db.close();
 	});
+
+	it("tasks.allow_fallback is NOT NULL DEFAULT 0 and the migration backfills existing rows to 0", () => {
+		const db = createDatabase(dbPath);
+		applySchema(db);
+
+		const column = (
+			db.query("PRAGMA table_info(tasks)").all() as Array<{
+				name: string;
+				notnull: number;
+				dflt_value: string | null;
+			}>
+		).find((c) => c.name === "allow_fallback");
+		expect(column?.notnull).toBe(1);
+		expect(column?.dflt_value).toBe("0");
+
+		// Simulate a pre-migration deployment: drop the column, seed a task, re-apply.
+		db.run("ALTER TABLE tasks DROP COLUMN allow_fallback");
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at) VALUES ('legacy', 'cron', 'pending', '{}', ?, ?)",
+			[now, now],
+		);
+		applySchema(db);
+		applySchema(db);
+
+		const row = db.query("SELECT allow_fallback FROM tasks WHERE id = 'legacy'").get() as {
+			allow_fallback: number;
+		} | null;
+		expect(row?.allow_fallback).toBe(0);
+
+		db.close();
+	});
 });
 
 describe("memory_fts_update trigger scope", () => {

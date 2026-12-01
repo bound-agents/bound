@@ -145,6 +145,8 @@ export interface Task extends SoftDeletable {
 	consecutive_failures: number;
 	event_depth: number;
 	no_quiescence: number;
+	/** 1 when the task opts into its model's fallback chain if the primary model_hint is unresolvable (model-routing §6.3). */
+	allow_fallback: number;
 	system_prompt_addition: string | null;
 	heartbeat_at: string | null;
 	result: string | null;

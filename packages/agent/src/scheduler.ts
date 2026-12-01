@@ -44,6 +44,7 @@ import {
 	recordSchedulerClaimDelay,
 	recordSchedulerExecutionDuration,
 } from "./operational-metrics";
+import { resolveRequestFallback } from "./resolve-request-fallback";
 import {
 	computeFiringKey,
 	computeNextRunAt,
@@ -334,6 +335,56 @@ function isRoleTargetedHint(db: AppContext["db"], hint: string | null): boolean 
 	const parsed = parseJsonUntyped(row.value, "routing.model_roles");
 	if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") return false;
 	return Object.hasOwn(parsed.value, name);
+}
+
+type TaskModelValidation = ReturnType<NonNullable<SchedulerConfig["modelValidator"]>>;
+
+/**
+ * Validate a task's primary model hint and, when the task opted into fallback
+ * (`tasks.allow_fallback`), walk the logical model's fallback chain
+ * (2026-11-21-model-routing.md §6.3). Returns the validation outcome plus the
+ * fallback hint this firing should run on, if one resolved. The stored
+ * `model_hint` is never rewritten, so every firing tries the primary first.
+ *
+ * When no candidate resolves, the failure is permanent only if the primary AND
+ * every fallback candidate are permanent (an empty or `never` chain counts as
+ * exhausted). One transiently unavailable candidate keeps the task retryable.
+ */
+function validateTaskModelWithFallback(
+	db: AppContext["db"],
+	task: Task,
+	validator: NonNullable<SchedulerConfig["modelValidator"]>,
+): { validation: TaskModelValidation; fallbackModelHint: string | null } {
+	const primaryHint = task.model_hint ?? "";
+	const primary = validator(primaryHint);
+	if (primary.ok || !task.allow_fallback) {
+		return { validation: primary, fallbackModelHint: null };
+	}
+	const chain = resolveRequestFallback(db, primaryHint.trim() || DEFAULT_MODEL_HINT);
+	let allPermanent = true;
+	const attempts: string[] = [];
+	for (const candidate of chain.fallback_models) {
+		const result = validator(candidate);
+		if (result.ok) return { validation: result, fallbackModelHint: candidate };
+		if (!result.permanent) allPermanent = false;
+		attempts.push(
+			`"${candidate}" (${result.permanent ? "permanent" : "transient"}: ${result.error})`,
+		);
+	}
+	const chainDescription =
+		chain.fallback_policy.mode === "never"
+			? "fallback policy is 'never'"
+			: attempts.length === 0
+				? "fallback chain is empty"
+				: `fallback chain exhausted: ${attempts.join("; ")}`;
+	return {
+		validation: {
+			ok: false,
+			error: `Primary model "${primaryHint || DEFAULT_MODEL_HINT}" unresolvable (${primary.error}); ${chainDescription}`,
+			permanent: Boolean(primary.permanent) && allPermanent,
+		},
+		fallbackModelHint: null,
+	};
 }
 
 function parkTask(
@@ -2002,8 +2053,27 @@ export class Scheduler {
 
 				// Validate model hint at run time before creating the agent loop.
 				// This catches models that became unavailable after the task was scheduled.
-				if (task.model_hint && this.config.modelValidator) {
-					const validation = this.config.modelValidator(task.model_hint);
+				// A task that opted into fallback is validated even with an empty hint, and
+				// may run this firing on a resolvable fallback model (§6.3).
+				let fallbackModelHint: string | null = null;
+				if ((task.model_hint || task.allow_fallback) && this.config.modelValidator) {
+					const checked = validateTaskModelWithFallback(
+						this.ctx.db,
+						task,
+						this.config.modelValidator,
+					);
+					const validation = checked.validation;
+					fallbackModelHint = checked.fallbackModelHint;
+					if (fallbackModelHint) {
+						this.ctx.logger.info(
+							"[scheduler] Task primary model unresolvable; running on fallback",
+							{
+								taskId: task.id,
+								modelHint: task.model_hint,
+								fallbackModelHint,
+							},
+						);
+					}
 					if (!validation.ok) {
 						this.ctx.logger.warn("[scheduler] Task model validation failed", {
 							taskId: task.id,
@@ -2121,18 +2191,20 @@ export class Scheduler {
 					}
 				}
 
-				const modelId = resolveEffectiveModelHint(
-					this.ctx.db,
-					threadId,
-					DEFAULT_MODEL_HINT,
-					task.id,
-				);
+				const modelId =
+					fallbackModelHint ??
+					resolveEffectiveModelHint(this.ctx.db, threadId, DEFAULT_MODEL_HINT, task.id);
 				const loopConfig: AgentLoopConfig = {
 					threadId,
 					taskId: task.id,
 					taskType: task.type,
 					userId: "system",
 					modelId,
+					// The turn-boundary hint refresh compares against the stored hint the
+					// fallback stands in for, so it does not snap back to the primary.
+					modelHintBaseline: fallbackModelHint
+						? resolveEffectiveModelHint(this.ctx.db, threadId, DEFAULT_MODEL_HINT, task.id)
+						: undefined,
 					noHistory: task.no_history === 1,
 					systemPromptAddition: task.system_prompt_addition ?? undefined,
 					// Progress-driven heartbeat. The setInterval-driven heartbeat at
@@ -2598,7 +2670,13 @@ export class Scheduler {
 				// hint and so never caught this case). Event firings have no HRW
 				// rendezvous, so a self-decline cannot deadlock a sole capable host.
 				if (this.config.modelValidator) {
-					const validation = this.config.modelValidator(task.model_hint ?? "");
+					// A task that opted into fallback claims when any candidate in its
+					// model's fallback chain resolves here; the run re-derives the choice.
+					const { validation } = validateTaskModelWithFallback(
+						this.ctx.db,
+						task,
+						this.config.modelValidator,
+					);
 					if (!validation.ok) {
 						this.ctx.logger.info(
 							"[scheduler] Declining event-task claim: model unresolvable on this host",

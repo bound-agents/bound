@@ -343,6 +343,7 @@ export const BOUND_TABLE_COLUMNS = {
 		deleted: "integer?",
 		origin_thread_id: "text?",
 		system_prompt_addition: "text?",
+		allow_fallback: "integer",
 	},
 	threads: {
 		id: "text",

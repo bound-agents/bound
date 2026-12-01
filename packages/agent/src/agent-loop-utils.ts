@@ -14,15 +14,19 @@ import type { RegisteredTool } from "./types";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
 
 export function refreshModelHintAtTurnBoundary(
-	config: { modelId?: string },
+	config: { modelId?: string; modelHintBaseline?: string },
 	readEffectiveModelHint: () => string,
 	onChange: () => void,
 ): boolean {
 	const nextModelId = readEffectiveModelHint();
 	// An omitted model and the symbolic default are the same request; treating
 	// them as a change would reset cached turn state on every hintless turn.
-	if (nextModelId === (config.modelId ?? DEFAULT_MODEL_HINT)) return false;
+	// A fallback-dispatched task compares against the hint its fallback model
+	// stands in for, so an unchanged primary hint keeps the fallback model.
+	const baseline = config.modelHintBaseline ?? config.modelId ?? DEFAULT_MODEL_HINT;
+	if (nextModelId === baseline) return false;
 	config.modelId = nextModelId;
+	config.modelHintBaseline = undefined;
 	onChange();
 	return true;
 }

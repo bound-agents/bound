@@ -236,6 +236,7 @@ export function makeTask(
 		consecutive_failures: 0,
 		event_depth: 0,
 		no_quiescence: 0,
+		allow_fallback: 0,
 		heartbeat_at: null,
 		result: null,
 		error: null,

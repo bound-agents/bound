@@ -208,6 +208,35 @@ describe("Native Task Tool", () => {
 			expect(task.no_history).toBe(1);
 		});
 
+		it("should persist allow_fallback when provided and default it to 0", async () => {
+			const tool = createTaskTool(toolContext);
+			const optedIn = await getExecute(tool)({
+				action: "schedule",
+				task_description: "Test task",
+				cron: "0 * * * *",
+				allow_fallback: true,
+			});
+			const optedOut = await getExecute(tool)({
+				action: "schedule",
+				task_description: "Test task",
+				cron: "0 * * * *",
+			});
+
+			const inRow = db
+				.prepare("SELECT allow_fallback FROM tasks WHERE id = ?")
+				.get(optedIn.trim()) as any;
+			const outRow = db
+				.prepare("SELECT allow_fallback FROM tasks WHERE id = ?")
+				.get(optedOut.trim()) as any;
+			expect(inRow.allow_fallback).toBe(1);
+			expect(outRow.allow_fallback).toBe(0);
+
+			const log = db
+				.prepare("SELECT row_data FROM change_log WHERE table_name = 'tasks' AND row_id = ?")
+				.get(optedIn.trim()) as { row_data: string } | null;
+			expect(JSON.parse(log?.row_data ?? "{}").allow_fallback).toBe(1);
+		});
+
 		it("should accept alert_threshold parameter", async () => {
 			const tool = createTaskTool(toolContext);
 			const result = await getExecute(tool)({
@@ -395,6 +424,25 @@ describe("Native Task Tool", () => {
 
 			task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as any;
 			expect(task.no_history).toBe(1);
+		});
+
+		it("should toggle allow_fallback on and off via update", async () => {
+			const tool = createTaskTool(toolContext);
+			const taskId = await scheduleTask(tool);
+
+			const on = await getExecute(tool)({
+				action: "update",
+				task_id: taskId,
+				allow_fallback: true,
+			});
+			expect(on).toMatch(/Updated task/);
+			expect(on).toMatch(/allow_fallback/);
+			let task = db.prepare("SELECT allow_fallback FROM tasks WHERE id = ?").get(taskId) as any;
+			expect(task.allow_fallback).toBe(1);
+
+			await getExecute(tool)({ action: "update", task_id: taskId, allow_fallback: false });
+			task = db.prepare("SELECT allow_fallback FROM tasks WHERE id = ?").get(taskId) as any;
+			expect(task.allow_fallback).toBe(0);
 		});
 
 		it("should re-enable history (no_history=false) on update", async () => {
