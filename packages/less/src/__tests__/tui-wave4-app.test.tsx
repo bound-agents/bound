@@ -53,13 +53,30 @@ function renderApp(client: BoundClient | null) {
 	);
 }
 
+async function waitForFrame(
+	r: ReturnType<typeof renderApp>,
+	predicate: (frame: string) => boolean,
+	timeoutMs = 3000,
+): Promise<string> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const frame = r.lastFrame() ?? "";
+		if (predicate(frame)) return frame;
+		await tick(40);
+	}
+	return r.lastFrame() ?? "";
+}
+
 async function openAttach(r: ReturnType<typeof renderApp>) {
-	await tick();
+	await waitForFrame(r, (f) => f.includes("t-current"));
 	r.stdin.write("/attach");
-	await tick();
+	await waitForFrame(r, (f) => f.includes("/attach"));
 	r.stdin.write("\r");
-	await tick();
-	expect(r.lastFrame() ?? "").toContain("Select Thread");
+	// Wait for SelectList items (not just the loading header) + its useInput effect.
+	const frame = await waitForFrame(r, (f) => f.includes("Select Thread") && f.includes("Current"));
+	expect(frame).toContain("Select Thread");
+	expect(frame).toContain("Current");
+	await tick(40);
 }
 
 describe("App /attach transitions", () => {
@@ -68,8 +85,8 @@ describe("App /attach transitions", () => {
 		const r = renderApp(client);
 		await openAttach(r);
 		r.stdin.write("\r");
-		await tick();
-		expect(r.lastFrame() ?? "").not.toContain("Select Thread");
+		const frame = await waitForFrame(r, (f) => !f.includes("Select Thread"));
+		expect(frame).not.toContain("Select Thread");
 		expect(client.unsubscribe).not.toHaveBeenCalled();
 		r.unmount();
 	});
@@ -94,8 +111,8 @@ describe("App /attach transitions", () => {
 		const calls = getThread.mock.calls.filter((c) => c[0] === "t-other").length;
 		expect(calls).toBe(1);
 		reject(new Error("boom"));
-		await tick(250);
-		expect(r.lastFrame() ?? "").not.toContain("Select Thread");
+		const frame = await waitForFrame(r, (f) => !f.includes("Select Thread"));
+		expect(frame).not.toContain("Select Thread");
 		r.unmount();
 	});
 });
