@@ -260,6 +260,16 @@ happens to land on the recovering route:
   immediately to the next ranked route for the same model, so the trial never costs the
   thread its turn.
 
+Only a turn that will actually dispatch inference claims the single per-host trial. Listing
+and validation lookups — the scheduler checking a task's model, a model-hint parse, a
+route-provenance read — resolve a half-open route without taking its slot, so they never
+consume the trial on a route they will not drive. A cold or new thread that finds the slot
+already held by another in-flight trial falls over to a healthy local sibling for the same
+model before a remote route, the same preference a warm thread uses. If the dispatching turn
+ends without a verdict — it was cancelled, or the model refused, which is not a route failure
+— the slot is released so the next cold thread can trial the route, instead of staying pinned
+until the abandoning turn would have settled it.
+
 **No route available right now.** A model that the cluster still knows about can have every
 route in backoff, drained, on an offline host, or holding its half-open trial for another
 turn. A turn that hits this waits up to two minutes (or the relay inference timeout, if

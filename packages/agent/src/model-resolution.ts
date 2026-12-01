@@ -13,9 +13,12 @@ import {
 	type ChatParams,
 	DEFAULT_BACKEND_CAPABILITIES,
 	type LLMBackend,
+	LLMRefusalError,
 	type ModelRouter,
 	normalizeModelKey,
+	type StreamChunk,
 } from "@bound/llm";
+import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import {
 	type ClusterModelRoles,
 	type HostModelEntry,
@@ -66,6 +69,14 @@ export type ModelResolution =
 			 * fallback chain on a later refusal.
 			 */
 			substitutedFrom?: string;
+			/**
+			 * Set when this resolution CLAIMED the route's single per-host half-open
+			 * trial slot (#361, R-RT12): the caller passed `claimTrial` and the route
+			 * was half_open. The caller owns the claim and MUST settle it with exactly
+			 * one recordRouteSuccess / recordRouteFailure, or release it via
+			 * releaseRouteTrial on an exit that records neither (abort/refusal).
+			 */
+			trialClaimed?: boolean;
 	  }
 	| {
 			kind: "remote";
@@ -182,6 +193,103 @@ function buildLocalResolution(
 }
 
 /**
+ * Wrap a local inference stream so a claimed half-open trial (#361, R-RT12)
+ * settles exactly once. A clean completion records route SUCCESS (promoting a
+ * recovering route to healthy); a provider failure records route FAILURE
+ * (backing it off with its classified kind and any Retry-After); an abort or a
+ * model refusal (R-RT15, which must never touch route health) releases the slot
+ * without settling. Callers wrap ONLY when they hold a claimed trial
+ * (`resolution.trialClaimed`), so success/failure recording never fires on a
+ * route the caller does not own.
+ */
+export async function* withRouteTrialSettlement(
+	stream: AsyncIterable<StreamChunk>,
+	modelRouter: Pick<ModelRouter, "recordRouteSuccess" | "recordRouteFailure" | "releaseRouteTrial">,
+	modelId: string,
+	opts?: { signal?: AbortSignal },
+): AsyncIterable<StreamChunk> {
+	let settled = false;
+	try {
+		for await (const chunk of stream) {
+			yield chunk;
+		}
+		if (!opts?.signal?.aborted) {
+			modelRouter.recordRouteSuccess(modelId);
+			settled = true;
+		}
+	} catch (err) {
+		const aborted =
+			opts?.signal?.aborted === true || (err instanceof Error && err.name === "AbortError");
+		if (!aborted && !(err instanceof LLMRefusalError)) {
+			modelRouter.recordRouteFailure(modelId, {
+				errorKind: classifyRouteError(err),
+				retryAfterMs: getLlmRetryAfterMs(err),
+			});
+			settled = true;
+		}
+		throw err;
+	} finally {
+		if (!settled) modelRouter.releaseRouteTrial(modelId);
+	}
+}
+
+/**
+ * Wrap a local {@link LLMBackend} so a half-open trial (#361, R-RT12) is claimed
+ * LAZILY — only when a `chat()` stream is actually iterated — and then settles
+ * exactly once through {@link withRouteTrialSettlement}. Used by callers that
+ * hand a backend off to be driven elsewhere (summary extraction), which may
+ * never call `chat()` at all (no new input since the last summary): resolving
+ * with an up-front claim there would leave `trial_in_flight` set forever. A
+ * stream on a route that is not half-open, or whose slot another caller holds,
+ * passes through unclaimed and never touches route health. A Proxy preserves
+ * every other member (`capabilities`, `fallbackSupport`, `readiness`,
+ * `refreshAuth`) untouched.
+ */
+export function wrapLocalBackendLazyTrialClaim(
+	backend: LLMBackend,
+	modelRouter: Pick<
+		ModelRouter,
+		| "recordRouteSuccess"
+		| "recordRouteFailure"
+		| "releaseRouteTrial"
+		| "canTrialRoute"
+		| "getRouteHealthState"
+	>,
+	modelId: string,
+): LLMBackend {
+	async function* claimThenChat(
+		target: LLMBackend,
+		params: ChatParams,
+	): AsyncIterable<StreamChunk> {
+		const claimed =
+			!params.signal?.aborted &&
+			modelRouter.getRouteHealthState(modelId).status === "half_open" &&
+			modelRouter.canTrialRoute(modelId, { coldOrNewThread: true, claim: true });
+		if (!claimed) {
+			yield* target.chat(params);
+			return;
+		}
+		let stream: AsyncIterable<StreamChunk>;
+		try {
+			stream = target.chat(params);
+		} catch (err) {
+			// A synchronous chat() throw never reaches the settlement wrapper.
+			modelRouter.releaseRouteTrial(modelId);
+			throw err;
+		}
+		yield* withRouteTrialSettlement(stream, modelRouter, modelId, { signal: params.signal });
+	}
+	return new Proxy(backend, {
+		get(target, prop, receiver) {
+			if (prop === "chat") {
+				return (params: ChatParams): AsyncIterable<StreamChunk> => claimThenChat(target, params);
+			}
+			return Reflect.get(target, prop, receiver);
+		},
+	});
+}
+
+/**
  * Resolves a model ID through a three-phase pipeline: identify → qualify → dispatch.
  *
  * Phase 1 (identify): Check local backends first, then remote hosts.
@@ -264,6 +372,13 @@ export interface ResolveModelPrefs {
 	 * opt-in). Resolution itself stays side-effect free.
 	 */
 	onStickyUnresolvable?: (info: { routeId: string; modelId: string }) => void;
+	/**
+	 * Opt in to CLAIMING a half-open route's single per-host trial slot (#361,
+	 * R-RT12). Default false: validation / listing / provenance callers resolve a
+	 * half-open route WITHOUT ever setting `trial_in_flight`. Only an inference
+	 * caller that will dispatch a turn and settle the claim sets this.
+	 */
+	claimTrial?: boolean;
 }
 
 export function resolveModel(
@@ -357,10 +472,21 @@ export function resolveModel(
 	const warmThread = prefs?.threadId
 		? findLatestOkTurnRouteByThread(db, prefs.threadId) !== null
 		: false;
+	// When the primary local route is half_open, prefer a healthy undrained local
+	// sibling under the same logical model unless THIS caller can take the single
+	// per-host trial slot itself. A warm sticky thread never trials (R-RT12); a
+	// cold/new thread can only trial when the slot is free. The canTrialRoute probe
+	// below is NON-mutating (no claim) — the claim is deferred to the dispatch point
+	// and happens only for a claimTrial caller after qualification.
+	const primaryIsHalfOpen =
+		!!modelRouter.tryGetBackend(primaryLocalModelId) &&
+		modelRouter.getRouteHealthState(primaryLocalModelId).status === "half_open";
+	const callerCanTrialPrimary =
+		primaryIsHalfOpen &&
+		!warmThread &&
+		modelRouter.canTrialRoute(primaryLocalModelId, { coldOrNewThread: true });
 	const healthyLocalSibling =
-		warmThread &&
-		modelRouter.tryGetBackend(primaryLocalModelId) &&
-		modelRouter.getRouteHealthState(primaryLocalModelId).status === "half_open"
+		primaryIsHalfOpen && !callerCanTrialPrimary
 			? (modelRouter.listLocalBackendIdsForHint(effectiveModelId).find((id) => {
 					if (id === primaryLocalModelId || !modelRouter.isHealthyForSticky(id)) return false;
 					const siblingRouteId = modelRouter.getRouteId(id);
@@ -380,23 +506,26 @@ export function resolveModel(
 	// not only inside the sticky pool — so resolution falls through to a
 	// non-drained remote route for the same model.
 	//
-	// Half-open trial gating (#285, R-RT12): when the local route is `half_open`
-	// (its backoff window expired and it is selectable again) it accepts at most
-	// ONE concurrent trial turn per host, and only from a NEW or cold-cache thread
-	// — never a warm sticky thread (the sticky pool already excluded it via
-	// isHealthyForSticky, so a warm thread arrives here only with no prior turn).
-	// Claim the single per-host trial slot here; a losing claim (slot already held
-	// by a concurrent trial) drops the local route from THIS resolution so it falls
-	// through to a remote route for the same model. A `healthy` route needs no
-	// claim. `canTrialRoute` with `claim: true` is a no-op for non-half_open routes
-	// (returns false), so it is only consulted when the route is actually half_open.
-	const localTrialClaimable = (() => {
+	// Half-open trial gating (#285/#361, R-RT12): when the local route is
+	// `half_open` (its backoff window expired and it is selectable again) it
+	// accepts at most ONE concurrent trial turn per host, and only from a NEW or
+	// cold-cache thread — never a warm sticky thread (the sticky pool already
+	// excluded it via isHealthyForSticky, so a warm thread arrives here only with
+	// no prior turn). Selection here is NON-MUTATING: the probe never claims the
+	// slot. The claim is deferred to the dispatch point below and fires only for a
+	// `claimTrial` caller, after capability qualification succeeds — so a default
+	// validation caller and a capability-rejected candidate never set
+	// `trial_in_flight`. A half_open route this caller cannot trial (slot already
+	// in flight) drops from THIS resolution so it falls through to a healthy local
+	// sibling (preferred above) or a remote route for the same model.
+	const localTrialSelectable = (() => {
 		if (!localBackend) return true; // no local route; condition below handles it
 		if (modelRouter.getRouteHealthState(localModelId).status !== "half_open") {
 			return true; // healthy (or backoff, excluded by isRateLimited) — no claim needed
 		}
 		if (!warmThread) {
-			return modelRouter.canTrialRoute(localModelId, { coldOrNewThread: true, claim: true });
+			// Non-mutating probe: a cold/new thread may trial only when the slot is free.
+			return modelRouter.canTrialRoute(localModelId, { coldOrNewThread: true });
 		}
 		// A warm thread stays off a half_open route only so it can keep working on
 		// another eligible route. A healthy local sibling was already preferred
@@ -411,13 +540,13 @@ export function resolveModel(
 			{ routeOrder, drainedRouteIds, normalizeKey: normalizeModelKey },
 		);
 		if (remoteAlternative.ok) return false;
-		return modelRouter.canTrialRoute(localModelId, { coldOrNewThread: true, claim: true });
+		return modelRouter.canTrialRoute(localModelId, { coldOrNewThread: true });
 	})();
 	if (
 		localBackend &&
 		!modelRouter.isRateLimited(localModelId) &&
 		!(localRouteId && drainedRouteIds.has(localRouteId)) &&
-		localTrialClaimable
+		localTrialSelectable
 	) {
 		// Phase 2: Qualify (local)
 		if (requirements) {
@@ -464,9 +593,24 @@ export function resolveModel(
 			}
 		}
 
-		// Phase 3: Dispatch (local, qualification passed)
+		// Phase 3: Dispatch (local, qualification passed). Claim the single per-host
+		// half-open trial slot ONLY now — after capability qualification and a
+		// successful build — and ONLY for a caller that opted in (claimTrial). This is
+		// the sole mutation of route-health trial state in resolveModel (#361): a
+		// default validation caller and a capability-rejected candidate never reach a
+		// claim. The caller settles it with exactly one recordRouteSuccess /
+		// recordRouteFailure, or releaseRouteTrial on an exit recording neither.
 		const localResolution = buildLocalResolution(modelRouter, localBackend, localModelId, false);
-		if (localResolution) return localResolution;
+		if (localResolution) {
+			if (
+				prefs?.claimTrial === true &&
+				modelRouter.getRouteHealthState(localModelId).status === "half_open" &&
+				modelRouter.canTrialRoute(localModelId, { coldOrNewThread: true, claim: true })
+			) {
+				localResolution.trialClaimed = true;
+			}
+			return localResolution;
+		}
 		// A ready local backend that advertises no context window is a
 		// misconfiguration — surface it rather than dispatch on a guessed window.
 		return {

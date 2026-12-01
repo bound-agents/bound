@@ -481,6 +481,19 @@ export class ModelRouter {
 		return this.routeHealth.canTrial(id, opts);
 	}
 
+	/**
+	 * Release a half-open trial slot claimed via {@link canTrialRoute} with
+	 * `claim: true` WITHOUT settling the route (#285, R-RT12). The claiming
+	 * caller calls this on any exit that records neither success nor failure — an
+	 * abort/cancel, or a model refusal (R-RT15) that deliberately skips
+	 * {@link recordRouteFailure}. A no-op unless the route is still `half_open`
+	 * with a trial in flight, so it is safe to call even after the slot already
+	 * settled, and it never disturbs a slot another thread has since reclaimed.
+	 */
+	releaseRouteTrial(id: string): void {
+		this.routeHealth.releaseTrial(id);
+	}
+
 	/** Returns the local route-health state for a backend (#285). */
 	getRouteHealthState(id: string): ReturnType<RouteHealth["getState"]> {
 		return this.routeHealth.getState(id);

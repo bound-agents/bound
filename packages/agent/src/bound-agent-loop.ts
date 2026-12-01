@@ -108,6 +108,7 @@ import {
 	resolveModel,
 	resolveTargetCapabilities,
 	waitForModelResolution,
+	wrapLocalBackendLazyTrialClaim,
 } from "./model-resolution";
 import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
 import {
@@ -283,6 +284,44 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
 	private yielded = false;
 	protected lastModelResolution: ModelResolution | null = null;
+	/**
+	 * The local model id whose single per-host half-open trial slot THIS loop
+	 * claimed (#361, R-RT12), or null when the dispatched resolution holds no
+	 * claim. Set when a `claimTrial` resolution returns `trialClaimed`; cleared
+	 * when the claim settles (recordRouteSuccess / recordRouteFailure); released
+	 * without settling on an exit that records neither — an abort, or a model
+	 * refusal that deliberately skips route-health recording.
+	 */
+	private claimedTrialModelId: string | null = null;
+
+	/**
+	 * Mirror the claimed half-open trial slot of the currently dispatched
+	 * resolution (#361). Releasing first means a superseded claim (refusal
+	 * substitute, failover) never leaks; releaseRouteTrial is a no-op once the
+	 * prior slot settled, so this is safe on every resolution switch.
+	 */
+	private trackClaimedTrial(resolution: ModelResolution | null): void {
+		this.releaseClaimedTrialIfUnsettled();
+		this.claimedTrialModelId =
+			resolution?.kind === "local" && resolution.trialClaimed === true ? resolution.modelId : null;
+	}
+
+	/** Clear the tracked claim once it has settled via success/failure (#361). */
+	private settleClaimedTrial(modelId: string): void {
+		if (this.claimedTrialModelId === modelId) this.claimedTrialModelId = null;
+	}
+
+	/**
+	 * Release a claimed half-open trial that never settled (#361, R-RT12). A
+	 * no-op when no slot is held or it already settled; releaseRouteTrial itself
+	 * is a no-op on a non-half_open route, so the loop-end backstop and the
+	 * per-switch release can both call it freely.
+	 */
+	private releaseClaimedTrialIfUnsettled(): void {
+		if (this.claimedTrialModelId === null) return;
+		this.modelRouter.releaseRouteTrial(this.claimedTrialModelId);
+		this.claimedTrialModelId = null;
+	}
 	/** Aborts an in-flight model-resolution wait; set only while one runs. */
 	private resolutionWaitAbort: AbortController | null = null;
 	protected lastContextDebug?: ContextDebugInfo;
@@ -459,6 +498,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	protected override async afterRun(): Promise<void> {
+		// Release any half-open trial slot this loop claimed but never settled
+		// (#361, R-RT12): an aborted/cancelled run, or a surfaced refusal, records
+		// neither success nor failure. A no-op once the claim already settled.
+		this.releaseClaimedTrialIfUnsettled();
 		this.setPhase("FS_PERSIST");
 		const fsPersistSpan = getTracer().startSpan("agent-loop.fs-persist");
 		try {
@@ -552,6 +595,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const resolvePrefs = {
 			threadId: this.config.threadId,
 			pin,
+			claimTrial: true,
 			onStickyUnresolvable: (info: { routeId: string; modelId: string }) => {
 				this.ctx.logger.warn("[agent-loop] Sticky route unresolvable; using ranked resolution", {
 					threadId: this.config.threadId,
@@ -607,6 +651,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.resolutionWaitAbort = null;
 		}
 
+		this.trackClaimedTrial(this.lastModelResolution);
 		const unresolved = this.lastModelResolution;
 		if (unresolved.kind === "error" && unresolved.reason === "transient-unavailable") {
 			if (waitAbort.signal.aborted) {
@@ -1077,6 +1122,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.ctx.db,
 			this.ctx.siteId,
 			this.requirements,
+			{ claimTrial: true },
 		);
 		if (newResolution.kind === "error") {
 			return null;
@@ -1084,6 +1130,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// Never re-enter a route that already failed this turn — an exhausted
 		// chain ends in terminal handling instead of cycling.
 		if (newResolution.kind === "local" && this.failedOverBackends.has(newResolution.modelId)) {
+			// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
+			if (newResolution.trialClaimed) this.modelRouter.releaseRouteTrial(newResolution.modelId);
 			return null;
 		}
 		this.ctx.logger.warn("[agent-loop] Route failure, failing over to next route", {
@@ -1092,6 +1140,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			errorKind: classifyRouteError(error),
 		});
 		this.lastModelResolution = newResolution;
+		this.trackClaimedTrial(newResolution);
 		frame.resolution = newResolution;
 		frame.resolvedModelForDebug = getResolvedModelId(newResolution, this.config.modelId);
 		this.transportRetries = 0;
@@ -1275,10 +1324,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.ctx.db,
 				this.ctx.siteId,
 				this.requirements,
+				{ claimTrial: true },
 			);
 			if (next.kind === "error") continue;
 			const nextLogical = this.logicalModelOf(next) ?? next.modelId;
-			if (walk.tried.has(nextLogical) && nextLogical !== candidate) continue;
+			if (walk.tried.has(nextLogical) && nextLogical !== candidate) {
+				// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
+				if (next.kind === "local" && next.trialClaimed) {
+					this.modelRouter.releaseRouteTrial(next.modelId);
+				}
+				continue;
+			}
 			walk.tried.add(nextLogical);
 			this.ctx.logger.warn("[agent-loop] Model refused; substituting fallback model", {
 				refused: currentLogical,
@@ -1292,6 +1348,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				"The turn continued on the substitute model.",
 			);
 			this.lastModelResolution = next;
+			this.trackClaimedTrial(next);
 			frame.resolution = next;
 			frame.resolvedModelForDebug = getResolvedModelId(next, this.config.modelId);
 			this.activeSubstitutedFrom = walk.originalLogical;
@@ -1398,11 +1455,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// No refresh hook, refresh already tried, or refresh failed → back off and
 			// raise a re-login advisory (human action required).
 			this.modelRouter.recordRouteFailure(backendId, { errorKind, retryAfterMs });
+			this.settleClaimedTrial(backendId);
 			this.raiseRouteAdvisoryOnce(backendId, "auth", error);
 			return true;
 		}
 
 		this.modelRouter.recordRouteFailure(backendId, { errorKind, retryAfterMs });
+		this.settleClaimedTrial(backendId);
 		if (errorKind === "driver_bug") {
 			this.raiseRouteAdvisoryOnce(backendId, "driver_bug", error);
 		}
@@ -1885,6 +1944,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// only tracks health for its local routes.
 			if (metrics.status === "success" && dispatchedResolution?.kind === "local") {
 				this.modelRouter.recordRouteSuccess(dispatchedResolution.modelId);
+				this.settleClaimedTrial(dispatchedResolution.modelId);
 			}
 			if (metrics.status === "success") {
 				this.resetRouteFailureChain();
@@ -2863,10 +2923,20 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	// relay (the case that makes extraction run on a backendless host). An
 	// unresolvable model returns null and extraction is skipped.
 	protected acquireSummaryBackend(modelId: string): LLMBackend | null {
+		// No up-front claim (#361, R-RT12): extraction frequently returns without
+		// calling chat() (no new input since the last summary), so a claim taken
+		// here would leave trial_in_flight set forever. The wrapper claims a
+		// half-open trial only when a chat() stream actually runs, then settles it:
+		// a clean summary turn records success, a failure backs off, an abort or
+		// refusal releases the slot.
 		const resolution = resolveModel(modelId, this.modelRouter, this.ctx.db, this.ctx.siteId);
 		switch (resolution.kind) {
 			case "local":
-				return resolution.backend;
+				return wrapLocalBackendLazyTrialClaim(
+					resolution.backend,
+					this.modelRouter,
+					resolution.modelId,
+				);
 			case "remote":
 				return createRelayBackend(
 					{

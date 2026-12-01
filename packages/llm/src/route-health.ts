@@ -170,6 +170,22 @@ export class RouteHealth {
 	}
 
 	/**
+	 * Release a half-open trial slot WITHOUT settling the route (no success, no
+	 * failure). Used when a claiming caller exits before it could record an
+	 * outcome — an abort/cancel, or a model refusal that deliberately skips
+	 * {@link recordFailure}. Clears `trial_in_flight` while preserving
+	 * `consecutive_failures` so the next cold/new thread can trial the route
+	 * again. A no-op unless the route is `half_open` with a trial in flight, so
+	 * it is safe to call on any exit path even after the slot already settled to
+	 * `healthy`/`backoff`.
+	 */
+	releaseTrial(id: string): void {
+		const state = this.states.get(id);
+		if (state?.status !== "half_open" || !state.trial_in_flight) return;
+		this.states.set(id, { ...state, trial_in_flight: false });
+	}
+
+	/**
 	 * Whether a route is currently selectable for normal (non-trial) routing.
 	 * `healthy` and `half_open` are selectable (half-open accepts a real trial
 	 * turn); `backoff` is not.

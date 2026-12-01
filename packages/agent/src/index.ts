@@ -66,7 +66,7 @@ export {
 export type { MCPServerConfig, Prompt, Tool } from "./mcp-client";
 export { MCPClient } from "./mcp-client";
 export { loadModelBackendsConfig } from "./model-backends-config";
-export { resolveDefaultModelId, resolveModel } from "./model-resolution";
+export { resolveDefaultModelId, resolveModel, withRouteTrialSettlement } from "./model-resolution";
 export { formatNotification, injectNotificationMessage } from "./notification-injection";
 export { createModelCommandSpec } from "./platform-command-handlers";
 export { redactMessage, redactThread } from "./redaction";

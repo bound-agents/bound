@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
 import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
-import { ModelRouter } from "@bound/llm";
+import { LLMError, ModelRouter } from "@bound/llm";
 import type { RegisteredTool, ToolContext } from "../../types.js";
 import { createYardTool } from "../yard.js";
 
@@ -452,6 +452,95 @@ describe("createYardTool", () => {
 		});
 		expect(calls).toBe(4);
 		expect(JSON.parse(raw).result).toMatch(/^not json \| .*after 3 attempts/);
+	});
+
+	it("settles a claimed half-open local trial to healthy after a successful infer() (#361, R-RT12)", async () => {
+		let nowMs = 1_000_000;
+		const router = new ModelRouter(
+			new Map([["test-model", textBackend("classified")]]),
+			"test-model",
+			undefined,
+			undefined,
+			undefined,
+			() => nowMs,
+		);
+		router.recordRouteFailure("test-model", { errorKind: "server" });
+		nowMs += 30_000; // expire the backoff window → half_open
+		expect(router.getRouteHealthState("test-model").status).toBe("half_open");
+		ctx.modelRouter = router;
+
+		const raw = await invoke({
+			program: `function* main() { return yield infer("test-model", { prompt: "Classify." }); }`,
+		});
+		expect(JSON.parse(raw).result).toBe("classified");
+		// The completed infer turn recorded a route success through the settlement
+		// wrapper → the recovering route is healthy again and the slot is released.
+		expect(router.getRouteHealthState("test-model").status).toBe("healthy");
+	});
+
+	function halfOpenRouter(backend: LLMBackend) {
+		let nowMs = 1_000_000;
+		const router = new ModelRouter(
+			new Map([["test-model", backend]]),
+			"test-model",
+			undefined,
+			undefined,
+			undefined,
+			() => nowMs,
+		);
+		router.recordRouteFailure("test-model", { errorKind: "server" });
+		nowMs += 30_000; // expire the backoff window → half_open
+		expect(router.getRouteHealthState("test-model").status).toBe("half_open");
+		return router;
+	}
+
+	it("settles a claimed half-open trial to backoff when the infer() stream fails (#361)", async () => {
+		const failing: LLMBackend = {
+			...textBackend("unused"),
+			// biome-ignore lint/correctness/useYield: fails before the first yield
+			async *chat(): AsyncIterable<StreamChunk> {
+				throw new LLMError("upstream 500", "openai-compatible", 500);
+			},
+		};
+		const router = halfOpenRouter(failing);
+		ctx.modelRouter = router;
+
+		const raw = await invoke({
+			program: `function* main() { return yield infer("test-model", { prompt: "Classify." }); }`,
+		});
+		expect(raw).toMatch(/upstream 500/);
+		// The failed trial settled as a route failure: backed off again, slot freed.
+		expect(router.getRouteHealthState("test-model").status).toBe("backoff");
+	});
+
+	it("releases a claimed half-open trial when an infer() stream is aborted by the deadline (#361)", async () => {
+		const hanging: LLMBackend = {
+			...textBackend("unused"),
+			async *chat(params: ChatParams): AsyncIterable<StreamChunk> {
+				await new Promise<void>((resolve) => {
+					if (params.signal?.aborted) return resolve();
+					params.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				const err = new Error("aborted");
+				err.name = "AbortError";
+				throw err;
+			},
+		};
+		const router = halfOpenRouter(hanging);
+		ctx.modelRouter = router;
+
+		const raw = await invoke({
+			program: `function* main() { return yield infer("test-model", { prompt: "Classify." }); }`,
+			budget: { timeout_seconds: 1, concurrency: 2 },
+		});
+		expect(raw).toMatch(/Error:.*(deadline|timeout|timed out|abort)/i);
+		// Let the aborted stream unwind through the settlement wrapper's finally.
+		await new Promise((r) => setTimeout(r, 20));
+		// An abort records neither success nor failure: still half_open, slot free.
+		expect(router.getRouteHealthState("test-model")).toMatchObject({
+			status: "half_open",
+			trial_in_flight: false,
+		});
 	});
 
 	it("rejects an out-of-range schema_retries at construction", async () => {

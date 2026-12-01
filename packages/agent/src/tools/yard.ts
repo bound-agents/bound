@@ -4,7 +4,12 @@ import type { LLMBackend, ModelRouter } from "@bound/llm";
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
 import { context as otelContext, trace } from "@opentelemetry/api";
 import { z } from "zod";
-import { resolveModel } from "../model-resolution";
+import {
+	MAX_MODEL_RECONNECT_WAIT_MS,
+	resolveModel,
+	waitForModelResolution,
+	withRouteTrialSettlement,
+} from "../model-resolution";
 import { createRelayBackend } from "../relay-backend";
 import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types";
 import {
@@ -717,67 +722,105 @@ function createYardHost(
 				{ "yard.effect.kind": "inference", "yard.effect.model": model },
 				async () => {
 					if (!ctx.modelRouter) throw new Error("yard has no model router wired on this host");
-					const resolution = resolveModel(
-						model,
-						ctx.modelRouter as ModelRouter,
-						ctx.db,
-						ctx.siteId,
-					);
+					const modelRouter = ctx.modelRouter as ModelRouter;
+					let resolution = resolveModel(model, modelRouter, ctx.db, ctx.siteId, undefined, {
+						claimTrial: true,
+					});
+					if (resolution.kind === "error" && resolution.reason === "transient-unavailable") {
+						// A known model with no eligible route right now (every route in backoff,
+						// the half-open trial slot taken, a warming self-configuring backend). Wait
+						// — bounded by whatever remains of the tree deadline — re-resolving until a
+						// route frees up or the run's deadline/abort ends it.
+						resolution = await waitForModelResolution({
+							initial: resolution,
+							resolve: () =>
+								resolveModel(model, modelRouter, ctx.db, ctx.siteId, undefined, {
+									claimTrial: true,
+								}),
+							timeoutMs: Math.min(
+								MAX_MODEL_RECONNECT_WAIT_MS,
+								Math.max(0, scope.deadlineAt - Date.now()),
+							),
+							signal: scope.abort.signal,
+						});
+					}
 					if (resolution.kind === "error") {
 						throw new Error(`model "${model}" failed to resolve: ${resolution.error}`);
 					}
-					// Local resolution chats in-process; remote wraps the inference
-					// relay — the same acquisition split acquireSummaryBackend uses,
-					// so a backendless host runs yard infer() exactly like summary
-					// extraction. The relay per-host timeout is bounded by whatever
-					// remains of the root deadline: a relay hop can never outlive
-					// the tree that requested it.
-					const backend: LLMBackend =
-						resolution.kind === "local"
-							? resolution.backend
-							: createRelayBackend(
-									{
-										db: ctx.db,
-										eventBus: ctx.eventBus,
-										siteId: ctx.siteId,
-										logger: ctx.logger,
-										topologyRole: ctx.topologyRole,
-									},
-									resolution.hosts,
-									resolution.modelId,
-									Math.max(1, scope.deadlineAt - Date.now()),
-								);
-
-					const parts: string[] = [request.prompt];
-					if (request.input !== undefined) {
-						parts.push(`Input:\n${JSON.stringify(request.input)}`);
-					}
-					if (request.schema !== undefined) {
-						parts.push(
-							`Respond with ONLY a JSON value that conforms to this JSON Schema — no prose, no code fence:\n${JSON.stringify(request.schema)}`,
-						);
-					}
-					const requested = request.max_tokens ?? DEFAULT_INFER_MAX_TOKENS;
-					const maxTokens =
-						resolution.maxOutputTokens !== undefined
-							? Math.min(requested, resolution.maxOutputTokens)
-							: requested;
-
-					const prompt = parts.join("\n\n");
-					const retries = request.schema === undefined ? 0 : (request.schema_retries ?? 1);
-					const maxAttempts = 1 + retries;
-					const effectSpan = trace.getActiveSpan();
-
-					await scope.semaphore.acquire();
+					// Local route-health settlement (#361, R-RT12): a claimed half-open trial is
+					// promoted/backed-off on the stream below and released in finally if neither.
+					const settlesRouteHealth =
+						resolution.kind === "local" && resolution.trialClaimed === true;
+					const localTrialModelId = resolution.kind === "local" ? resolution.modelId : null;
+					// True while this call owns an unsettled claim that no settlement wrapper has
+					// taken over yet. The finally below releases it on ANY exit before a stream
+					// runs (a throw building the prompt, a semaphore rejection, an abort).
+					let trialPending = settlesRouteHealth && localTrialModelId !== null;
+					let semaphoreHeld = false;
 					try {
+						// Local resolution chats in-process; remote wraps the inference
+						// relay — the same acquisition split acquireSummaryBackend uses,
+						// so a backendless host runs yard infer() exactly like summary
+						// extraction. The relay per-host timeout is bounded by whatever
+						// remains of the root deadline: a relay hop can never outlive
+						// the tree that requested it.
+						const backend: LLMBackend =
+							resolution.kind === "local"
+								? resolution.backend
+								: createRelayBackend(
+										{
+											db: ctx.db,
+											eventBus: ctx.eventBus,
+											siteId: ctx.siteId,
+											logger: ctx.logger,
+											topologyRole: ctx.topologyRole,
+										},
+										resolution.hosts,
+										resolution.modelId,
+										Math.max(1, scope.deadlineAt - Date.now()),
+									);
+
+						const parts: string[] = [request.prompt];
+						if (request.input !== undefined) {
+							parts.push(`Input:\n${JSON.stringify(request.input)}`);
+						}
+						if (request.schema !== undefined) {
+							parts.push(
+								`Respond with ONLY a JSON value that conforms to this JSON Schema — no prose, no code fence:\n${JSON.stringify(request.schema)}`,
+							);
+						}
+						const requested = request.max_tokens ?? DEFAULT_INFER_MAX_TOKENS;
+						const maxTokens =
+							resolution.maxOutputTokens !== undefined
+								? Math.min(requested, resolution.maxOutputTokens)
+								: requested;
+
+						const prompt = parts.join("\n\n");
+						const retries = request.schema === undefined ? 0 : (request.schema_retries ?? 1);
+						const maxAttempts = 1 + retries;
+						const effectSpan = trace.getActiveSpan();
+
+						await scope.semaphore.acquire();
+						semaphoreHeld = true;
 						const consume = async (content: string): Promise<string> => {
 							const chunks: string[] = [];
-							for await (const chunk of backend.chat({
+							const rawStream = backend.chat({
 								threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
 								messages: [{ role: "user", content }],
 								max_tokens: maxTokens,
 								signal: scope.abort.signal,
-							})) {
+							});
+							// The first stream takes ownership of the claim; withRouteTrialSettlement
+							// then settles or releases it exactly once (success, failure, abort).
+							const ownsTrial = trialPending && localTrialModelId !== null;
+							if (ownsTrial) trialPending = false;
+							const stream =
+								ownsTrial && localTrialModelId
+									? withRouteTrialSettlement(rawStream, modelRouter, localTrialModelId, {
+											signal: scope.abort.signal,
+										})
+									: rawStream;
+							for await (const chunk of stream) {
 								if (chunk.type === "text") chunks.push(chunk.content);
 								if (chunk.type === "done") {
 									counters.inferenceTokens += chunk.usage.input_tokens + chunk.usage.output_tokens;
@@ -825,7 +868,13 @@ function createYardHost(
 							content = `${prompt}\n\nYour previous reply failed: ${outcome.error}.\nPrevious reply (excerpt):\n${excerpt}\n\nReply with ONLY a JSON value that conforms to the schema above — no prose, no code fence.`;
 						}
 					} finally {
-						scope.semaphore.release();
+						// Backstop (#361): free a claimed half-open slot no stream took over. Once a
+						// settlement wrapper owns the claim it settles or releases it itself, so
+						// the backstop never releases a slot another caller has since claimed.
+						if (trialPending && localTrialModelId) {
+							modelRouter.releaseRouteTrial(localTrialModelId);
+						}
+						if (semaphoreHeld) scope.semaphore.release();
 					}
 				},
 			);
