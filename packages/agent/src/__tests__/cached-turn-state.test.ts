@@ -194,6 +194,7 @@ describe("TurnStateStore isolation from caller mutation", () => {
 			fixedCacheIdx: -1,
 			lastMessageCreatedAt: "2026-04-23T10:00:00Z",
 			toolFingerprint: "fp",
+			agentName: null,
 		});
 
 		// Then inside the loop body: `llmMessages = storedMessages;

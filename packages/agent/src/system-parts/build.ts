@@ -53,6 +53,12 @@ export interface BuildStaticSystemPartsParams {
 	db: Database;
 	/** Resolved persona body, or `null` when the `cluster_config['persona']` row is absent. */
 	persona: string | null;
+	/**
+	 * Configured main-agent display name from `cluster_config['agent_name']`
+	 * (#349), rendered right after the persona. `null`/empty omits the line;
+	 * aux-agent assembly always passes `null`.
+	 */
+	agentName?: string | null;
 	commandRegistry: ReadonlyArray<CommandRegistryEntry>;
 	hostName: string | undefined;
 	siteId: string | undefined;
@@ -73,6 +79,11 @@ export function buildStaticSystemParts(params: BuildStaticSystemPartsParams): st
 
 	if (params.persona) {
 		parts.push(params.persona);
+	}
+
+	const agentName = params.agentName?.trim();
+	if (agentName) {
+		parts.push(`Configured display name: ${agentName}`);
 	}
 
 	parts.push(

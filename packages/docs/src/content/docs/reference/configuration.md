@@ -736,6 +736,14 @@ name as its sender, so the auxiliary agent sees `<user-message from="<name>" rol
 The name is recorded on each errand when it is sent: renaming the agent leaves earlier errands
 unchanged.
 
+The main agent also sees the name in its own system prompt, as the line
+`Configured display name: <name>` directly after the persona. Auxiliary agents run under their
+own identity and never receive it. A rename takes effect on the main agent's next turn.
+
+`agent_name` does not rename platform connector accounts. A Discord bot's username and
+nickname come from the bot's own Discord configuration, and other connectors work the same way;
+change them on the platform, not through `agent_name`.
+
 The name is trimmed, must be 1 to 64 characters, and must not contain newlines or other control
 characters. Set it with `boundctl set-agent-name <name>` or `POST /api/agent-name`; clear it with
 `boundctl set-agent-name --clear` or by posting `null` or an empty string.

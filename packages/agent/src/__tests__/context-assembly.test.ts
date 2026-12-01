@@ -192,6 +192,81 @@ describe("Context Assembly Pipeline", () => {
 
 			db.run("DELETE FROM cluster_config WHERE key = 'persona'");
 		});
+		// #349: the configured agent_name rides the main agent's static system
+		// prompt right after the persona; aux identities never see it.
+		it("includes the configured display name when cluster_config['agent_name'] is set", () => {
+			db.run(
+				"INSERT OR REPLACE INTO cluster_config (key, value, modified_at) VALUES ('persona', ?, ?)",
+				["I am the MAIN persona.", new Date().toISOString()],
+			);
+			db.run(
+				"INSERT OR REPLACE INTO cluster_config (key, value, modified_at) VALUES ('agent_name', ?, ?)",
+				["  Polaris  ", new Date().toISOString()],
+			);
+
+			const result = assembleContext({ db, threadId, userId });
+
+			expect(result.systemPrompt).toContain("Configured display name: Polaris\n");
+			expect(result.systemPrompt.indexOf("Configured display name: Polaris")).toBeGreaterThan(
+				result.systemPrompt.indexOf("MAIN persona"),
+			);
+
+			db.run("DELETE FROM cluster_config WHERE key IN ('persona', 'agent_name')");
+		});
+
+		it("omits the display name line when agent_name is unset or whitespace", () => {
+			const unset = assembleContext({ db, threadId, userId });
+			expect(unset.systemPrompt).not.toContain("Configured display name:");
+
+			db.run(
+				"INSERT OR REPLACE INTO cluster_config (key, value, modified_at) VALUES ('agent_name', ?, ?)",
+				["   ", new Date().toISOString()],
+			);
+			const blank = assembleContext({ db, threadId, userId });
+			expect(blank.systemPrompt).not.toContain("Configured display name:");
+
+			db.run("DELETE FROM cluster_config WHERE key = 'agent_name'");
+		});
+
+		it("omits the display name line for aux agents (personaOverride set)", () => {
+			db.run(
+				"INSERT OR REPLACE INTO cluster_config (key, value, modified_at) VALUES ('agent_name', ?, ?)",
+				["Polaris", new Date().toISOString()],
+			);
+
+			const aux = assembleContext({
+				db,
+				threadId,
+				userId,
+				personaOverride: "A meticulous software investigator.",
+			});
+			expect(aux.systemPrompt).not.toContain("Configured display name:");
+
+			const auxNoPersona = assembleContext({ db, threadId, userId, personaOverride: "" });
+			expect(auxNoPersona.systemPrompt).not.toContain("Configured display name:");
+
+			db.run("DELETE FROM cluster_config WHERE key = 'agent_name'");
+		});
+
+		it("agent_name leaves R-VC25 stable-prefix hashes untouched", () => {
+			const nowMs = Date.parse("2026-05-25T12:00:00Z");
+			const without = assembleContext({ db, threadId, userId, clock: frozenClock(nowMs) });
+
+			db.run(
+				"INSERT OR REPLACE INTO cluster_config (key, value, modified_at) VALUES ('agent_name', ?, ?)",
+				["Polaris", new Date().toISOString()],
+			);
+			const withName = assembleContext({ db, threadId, userId, clock: frozenClock(nowMs) });
+			db.run("DELETE FROM cluster_config WHERE key = 'agent_name'");
+
+			expect(withName.systemPrompt).toContain("Configured display name: Polaris");
+			expect(without.debug.stablePrefixInputFingerprint).toBeDefined();
+			expect(withName.debug.stablePrefixInputFingerprint).toBe(
+				without.debug.stablePrefixInputFingerprint,
+			);
+			expect(without.debug.stableSubsectionHash).toBeDefined();
+			expect(withName.debug.stableSubsectionHash).toBe(without.debug.stableSubsectionHash);
+		});
 	});
 
 	it("should inject persona from the cluster_config row", async () => {

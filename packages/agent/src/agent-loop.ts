@@ -17,6 +17,7 @@ import {
 	hasOrphanedToolCall,
 	refreshModelHintAtTurnBoundary,
 } from "./agent-loop-utils";
+import { loadAgentName } from "./agent-name";
 import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 import {
 	buildCacheMarkers,
@@ -323,6 +324,12 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// evicted, so getCachedTurnState returns undefined and the path falls to
 		// "no-stored-state" cold. predictCacheState remains for cache-warm-poke.
 		const cachedForWarm = this.getCachedTurnState();
+		// #349: the configured agent_name rides the static system prompt, which
+		// the warm path reuses verbatim from cache. A rename (locally or via sync
+		// replay) must force a cold rebuild or the old name would stick until the
+		// turn-state store evicts. MainAgentLoop never carries a personaOverride
+		// (aux loops override prepareFrame), so the main agent always reads it.
+		const currentAgentName = loadAgentName(this.ctx.db);
 		const currentVision = resolvedCaps?.vision;
 		const cacheProjectionMatches =
 			cachedForWarm !== undefined &&
@@ -332,6 +339,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			!this.config.noHistory &&
 			cachedForWarm !== undefined &&
 			cachedForWarm.toolFingerprint === currentFingerprint &&
+			cachedForWarm.agentName === currentAgentName &&
 			cacheProjectionMatches;
 
 		if (isWarmPathEligible && cachedForWarm) {
@@ -616,6 +624,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			fixedCacheIdx,
 			lastMessageCreatedAt: lastRow?.created_at ?? new Date().toISOString(),
 			toolFingerprint: currentFingerprint,
+			agentName: currentAgentName,
 			modelId: resolvedModelForDebug,
 			vision: currentVision,
 			debugSections: contextDebug.sections,
