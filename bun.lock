@@ -300,7 +300,6 @@
     "sharp",
     "tree-sitter",
     "node-pty",
-    "tree-sitter-cli",
   ],
   "patchedDependencies": {
     "@microsoft/mxc-sdk@1.1.0": "patches/@microsoft%2Fmxc-sdk@1.1.0.patch",
