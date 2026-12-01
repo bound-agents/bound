@@ -115,23 +115,35 @@ export function extractAuxInvokeRefs(
  * A foreground/background `aux invoke` that announced itself via `aux:started`
  * but whose `tool_call` row has not been persisted yet. The child thread exists
  * at `aux:started`, so the card's open-line link is live from invocation.
+ *
+ * `aux:completed` does not drop the entry: the invoking `tool_call` row only
+ * persists after the errand returns and the poll fetches it, so dropping at
+ * completion would blank the card for up to one poll interval (#352). The
+ * entry turns `completed` and is held until its `callId` persists or
+ * {@link COMPLETED_AUX_INVOKE_TTL_MS} elapses.
  */
 export interface PendingAuxInvoke {
 	/** The invoking `aux` tool_use id — the join key to the persisted row. */
 	callId: string;
 	threadId: string;
 	agentName: string;
+	status: "running" | "completed";
+	/** Epoch ms of the `aux:completed` frame; set once `status` is `completed`. */
+	completedAt?: number;
 }
+
+/** How long a completed card waits for its persisted row: over twice the 5 s poll. */
+export const COMPLETED_AUX_INVOKE_TTL_MS = 15_000;
 
 /**
  * Applies ephemeral aux lifecycle events to the pending-invoke list.
  *
  * - `aux:started` without `call_id` or `agent_name` is ignored: an older server
  *   gives nothing to anchor the card to, so nothing renders.
- * - `aux:started` upserts by `callId` (replacing an entry with the same callId
- *   or threadId).
- * - `aux:completed` drops by `callId` when present, else by `threadId`; it is a
- *   no-op when the start frame was missed.
+ * - `aux:started` upserts a `running` entry by `callId` (replacing an entry with
+ *   the same callId or threadId).
+ * - `aux:completed` marks the entry matching `callId` (else `threadId`)
+ *   `completed` at `now`; it is a no-op when the start frame was missed.
  */
 export function reducePendingAuxInvokes(
 	pending: PendingAuxInvoke[],
@@ -141,30 +153,41 @@ export function reducePendingAuxInvokes(
 		call_id?: string;
 		agent_name?: string;
 	},
+	now: number = Date.now(),
 ): PendingAuxInvoke[] {
 	if (event.type === "aux:completed") {
 		const callId = event.call_id;
-		return callId
-			? pending.filter((p) => p.callId !== callId)
-			: pending.filter((p) => p.threadId !== event.thread_id);
+		const matches = (p: PendingAuxInvoke): boolean =>
+			callId ? p.callId === callId : p.threadId === event.thread_id;
+		if (!pending.some((p) => matches(p) && p.status === "running")) return pending;
+		return pending.map((p) =>
+			matches(p) && p.status === "running" ? { ...p, status: "completed", completedAt: now } : p,
+		);
 	}
 	if (!event.call_id || !event.agent_name) return pending;
 	const callId = event.call_id;
 	return [
 		...pending.filter((p) => p.callId !== callId && p.threadId !== event.thread_id),
-		{ callId, threadId: event.thread_id, agentName: event.agent_name },
+		{ callId, threadId: event.thread_id, agentName: event.agent_name, status: "running" },
 	];
 }
 
 /**
- * Drops pending invokes whose `tool_use` has been persisted: the persisted row
- * renders its own card, so the same call never shows twice.
+ * Drops pending invokes whose `tool_use` has been persisted (the persisted row
+ * renders its own card, so the same call never shows twice) and completed
+ * invokes held longer than `ttlMs`.
  */
 export function prunePersistedAuxInvokes(
 	pending: PendingAuxInvoke[],
 	persistedToolUseIds: ReadonlySet<string>,
+	now: number = Date.now(),
+	ttlMs: number = COMPLETED_AUX_INVOKE_TTL_MS,
 ): PendingAuxInvoke[] {
 	if (pending.length === 0) return pending;
-	const kept = pending.filter((p) => !persistedToolUseIds.has(p.callId));
+	const kept = pending.filter(
+		(p) =>
+			!persistedToolUseIds.has(p.callId) &&
+			!(p.status === "completed" && p.completedAt !== undefined && now - p.completedAt >= ttlMs),
+	);
 	return kept.length === pending.length ? pending : kept;
 }

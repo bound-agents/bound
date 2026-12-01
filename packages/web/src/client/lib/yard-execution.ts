@@ -783,7 +783,15 @@ export function reconcileYardExecutions(
 	state: YardExecutionState,
 	messages: YardMessageLike[],
 ): YardExecutionState {
-	const reconstructed = reconstructCompletedYardExecutions(messages);
+	// A run's start time is the live root's `started_at`, not the persisted
+	// tool_call's `created_at`; keep it so the run-start anchor stays put (#365).
+	const priorStart = new Map<string, string>();
+	for (const tree of [...state.completed, ...state.live.values()])
+		if (tree.startedAt) priorStart.set(tree.traceId, tree.startedAt);
+	const reconstructed = reconstructCompletedYardExecutions(messages).map((tree) => {
+		const startedAt = priorStart.get(tree.traceId);
+		return startedAt && startedAt !== tree.startedAt ? { ...tree, startedAt } : tree;
+	});
 	const programsByCallId = new Map<string, string>();
 	for (const message of messages) {
 		if (message.role !== "tool_call") continue;

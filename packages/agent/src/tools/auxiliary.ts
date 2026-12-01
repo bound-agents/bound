@@ -396,6 +396,7 @@ async function handleInvoke(
 		parent_thread_id: parentThreadId,
 		agent_name: input.name,
 		...(callId ? { call_id: callId } : {}),
+		...(input.background ? { background: true } : {}),
 	});
 
 	insertRow(

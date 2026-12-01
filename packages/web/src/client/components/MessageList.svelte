@@ -17,7 +17,7 @@
 		parseContentBlocks,
 		toolUseIdsInItem,
 	} from "../lib/message-grouping";
-	import { anchorYardTrees } from "../lib/yard-anchoring";
+	import { captureYardAnchors, placeYardTrees, type YardRunAnchor } from "../lib/yard-anchoring";
 	import type { YardTreeSnapshot } from "../lib/yard-execution";
 	import AuxInvokeCard from "./AuxInvokeCard.svelte";
 	import McpAppPanel from "./McpAppPanel.svelte";
@@ -146,7 +146,7 @@
 			scrollContainer.scrollTo({
 				// Read scrollHeight inside the frame (#241): content can grow
 				// between the call and the frame it lands in (streaming chunks,
-				// async markdown/mermaid, trailing yard/MCP panels relocating
+				// async markdown/mermaid, trailing MCP panels relocating
 				// when their source row arrives), and a target captured at call
 				// time strands the viewport above the new bottom.
 				top: scrollContainer.scrollHeight,
@@ -166,7 +166,7 @@
 
 		// #241: async content growth changes scrollHeight WITHOUT a
 		// messages.length change — content-visibility rows realizing their real
-		// heights (#175), async markdown/mermaid, a trailing yard/MCP panel
+		// heights (#175), async markdown/mermaid, a trailing MCP panel
 		// relocating when its source row arrives — so the count-based effect
 		// never re-fires and the viewport drifts up off the bottom. Re-pin the
 		// viewport whenever the scroller's box changes while the user is at the
@@ -302,14 +302,25 @@
 		}),
 	);
 
-	// Lifecycle events can precede their persisted tool_call. Keep unmatched trees
-	// trailing until polling supplies their source row, then relocate every trace for that call.
-	const anchoredYardTrees = $derived.by(() =>
-		anchorYardTrees(
+	// Each Yard card renders where its run started (#365). The run-start anchor
+	// is captured once per traceId (plain Map, not reactive state: capture only
+	// ever adds keys) so mid-run messages and the run's own persisted
+	// tool_call/tool_result rows enrich the tree without moving its card.
+	const yardAnchors = new Map<string, YardRunAnchor>();
+	const placedYardTrees = $derived.by(() => {
+		captureYardAnchors(yardAnchors, yardTrees, messages);
+		return placeYardTrees(
 			yardTrees,
-			displayItems.map((item) => ({ key: item.key, toolCallIds: toolUseIdsInItem(item) })),
-		),
-	);
+			displayItems.map((item) => ({
+				key: item.key,
+				messageIds: (item.kind === "toolGroup" ? item.messages : [item.msg]).flatMap((m) =>
+					m.id ? [m.id] : [],
+				),
+			})),
+			yardAnchors,
+			messages,
+		);
+	});
 
 	// Anchor each live MCP App panel beneath the display item carrying the tool_use
 	// that spawned it (instance.callId === the persisted tool_use.id). `perItem`
@@ -345,7 +356,6 @@
 	// (not grouped by kind), so each renders at the call that spawned it.
 	type AnchoredPanel =
 		| { kind: "aux"; key: string; ref: AuxInvokeRef }
-		| { kind: "yard"; key: string; tree: YardTreeSnapshot }
 		| { kind: "app"; key: string; instance: McpAppInstance };
 
 	function itemToolUses(item: DisplayItem): Array<{ id: string; name: string; input: unknown }> {
@@ -372,17 +382,11 @@
 			const auxByCall = new Map(
 				extractAuxInvokeRefs(uses, resultsByToolUseId).map((r) => [r.toolUseId, r]),
 			);
-			const trees = anchoredYardTrees.perItem.get(item.key) ?? [];
 			const apps = anchoredInstances.perItem.get(item.key) ?? [];
 			const panels: AnchoredPanel[] = [];
 			for (const tu of uses) {
 				const ref = auxByCall.get(tu.id);
 				if (ref) panels.push({ kind: "aux", key: `aux:${tu.id}`, ref });
-				for (const tree of trees) {
-					if (tree.toolCallId === tu.id) {
-						panels.push({ kind: "yard", key: `yard:${tree.traceId}`, tree });
-					}
-				}
 				const app = apps.find((inst) => inst.callId === tu.id);
 				if (app) panels.push({ kind: "app", key: `app:${app.callId}`, instance: app });
 			}
@@ -392,7 +396,8 @@
 	});
 
 	// A persisted tool_use wins over its live `aux:started` entry, so the same
-	// call never renders twice; unmatched pending invokes trail the stream.
+	// call never renders twice; unmatched pending invokes trail the stream, a
+	// completed one until its row persists or its hold TTL lapses (#352).
 	const trailingAuxInvokes = $derived.by((): PendingAuxInvoke[] =>
 		prunePersistedAuxInvokes(
 			pendingAuxInvokes,
@@ -511,7 +516,7 @@
 			</div>
 		{/snippet}
 		{#snippet yardPanelRow(tree: YardTreeSnapshot)}
-			<div class="turn-row" data-message-role="tool_call">
+			<div class="turn-row" data-message-role="tool_call" data-yard-trace-id={tree.traceId}>
 				<div class="time-gutter mono"></div>
 				<div class="rail">
 					<div class="rail-line" style="background: {lineColor}"></div>
@@ -538,6 +543,9 @@
 				</div>
 			</div>
 		{/snippet}
+		{#each placedYardTrees.head as tree (tree.traceId)}
+			{@render yardPanelRow(tree)}
+		{/each}
 		{#if displayItems.length === 0 && emptyText}
 			<div class="empty-state">
 				<p>{emptyText}</p>
@@ -611,11 +619,12 @@
 							panel.ref.threadId,
 							panel.ref.status,
 						)}
-					{:else if panel.kind === "yard"}
-						{@render yardPanelRow(panel.tree)}
 					{:else}
 						{@render panelRow(panel.instance)}
 					{/if}
+				{/each}
+				{#each placedYardTrees.perItem.get(item.key) ?? [] as tree (tree.traceId)}
+					{@render yardPanelRow(tree)}
 				{/each}
 			{/each}
 		{/if}
@@ -653,10 +662,7 @@
 			</div>
 		{/if}
 		{#each trailingAuxInvokes as pending (pending.callId)}
-			{@render auxRow(pending.callId, pending.agentName, pending.threadId, "running")}
-		{/each}
-		{#each anchoredYardTrees.trailing as tree (tree.traceId)}
-			{@render yardPanelRow(tree)}
+			{@render auxRow(pending.callId, pending.agentName, pending.threadId, pending.status)}
 		{/each}
 		{#each anchoredInstances.trailing as instance (instance.callId)}
 			{@render panelRow(instance)}

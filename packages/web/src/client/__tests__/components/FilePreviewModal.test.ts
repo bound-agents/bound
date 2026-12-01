@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import type { FileMetadata } from "../../lib/file-tree";
 import { installDom } from "../harness/dom";
 
@@ -47,6 +47,10 @@ function meta(over: Partial<FileMetadata>): FileMetadata {
 		...over,
 	} as FileMetadata;
 }
+
+beforeAll(async () => {
+	await load();
+});
 
 beforeEach(() => {
 	createdBlobs.length = 0;
@@ -160,7 +164,14 @@ describe("FilePreviewModal", () => {
 			file: meta({ path: "x.ts" }),
 			onClose() {},
 		});
-		await dom.settle();
+		// Cold Shiki highlighter + grammar initialization can outlive a single
+		// 5-tick settle() on contended CI runners before renderedHtml commits.
+		for (let attempt = 0; attempt < 20 && !target.querySelector(".preview-code"); attempt++) {
+			await dom.settle();
+			if (!target.querySelector(".preview-code")) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+		}
 		const codeBox = target.querySelector(".preview-code");
 		expect(codeBox).not.toBeNull();
 		// highlightCode wraps output in a <pre>; the source text survives.

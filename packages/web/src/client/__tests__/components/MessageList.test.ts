@@ -406,23 +406,89 @@ describe("MessageList", () => {
 		PANEL_TIMEOUT,
 	);
 
+	// #365: a Yard card renders at its run-start position, never bottom-pinned.
+	function rowOrder(target: HTMLElement): string[] {
+		return [...target.querySelectorAll(".turn-row")].map((row) => {
+			const panel = row.querySelector(".yard-execution-panel");
+			if (panel) return `yard:${row.getAttribute("data-yard-trace-id")}`;
+			return row.getAttribute("data-message-id") ?? "?";
+		});
+	}
+
 	it(
-		"renders an unanchored yard tree as a trailing panel row",
+		"keeps a live Yard card at its run-start anchor when mid-run and persisted rows arrive",
 		async () => {
 			const Comp = await load();
 			const { target } = await dom.mount(Comp, {
-				messages: [msg({ id: "u", role: "user", content: "hi" })],
-				// No message carries this call id, so the tree falls to the trailing slot.
-				yardTrees: [yardTree({ traceId: "orphan01", phase: "started", toolCallId: "absent" })],
+				messages: [
+					msg({ id: "u1", role: "user", content: "go", created_at: "2026-01-01T10:00:00.000Z" }),
+					msg({
+						id: "u2",
+						role: "user",
+						content: "mid-run",
+						created_at: "2026-01-01T10:02:00.000Z",
+					}),
+					msg({
+						id: "tc",
+						role: "tool_call",
+						tool_name: "yard",
+						content: toolCallContent("yard", "call-yard"),
+						created_at: "2026-01-01T10:03:00.000Z",
+					}),
+					msg({
+						id: "a1",
+						role: "assistant",
+						content: "done",
+						created_at: "2026-01-01T10:04:00.000Z",
+					}),
+				],
+				yardTrees: [
+					yardTree({
+						traceId: "live01",
+						phase: "started",
+						toolCallId: "call-yard",
+						startedAt: "2026-01-01T10:01:00.000Z",
+					}),
+				],
 			});
 			await new Promise((resolve) => setTimeout(resolve, 1500));
 			await dom.settle(4);
-			const panel = target.querySelector(".yard-execution-panel");
-			expect(panel).not.toBeNull();
-			// The trailing panel is the last turn row in the stream, after the user row.
-			const rows = [...target.querySelectorAll(".turn-row")];
-			const last = rows.at(-1);
-			expect(last?.querySelector(".yard-execution-panel")).not.toBeNull();
+			expect(target.querySelectorAll(".yard-execution-panel")).toHaveLength(1);
+			// Inline after the run-start row, ahead of the mid-run row and of its
+			// own persisted tool_call group — and never the last row.
+			expect(rowOrder(target)).toEqual(["u1", "yard:live01", "u2", "?", "a1"]);
+		},
+		PANEL_TIMEOUT,
+	);
+
+	it(
+		"places concurrent runs at independent anchors with no bottom-pinned card",
+		async () => {
+			const Comp = await load();
+			const { target } = await dom.mount(Comp, {
+				messages: [
+					msg({ id: "u1", role: "user", content: "a", created_at: "2026-01-01T10:00:00.000Z" }),
+					msg({ id: "u2", role: "user", content: "b", created_at: "2026-01-01T10:02:00.000Z" }),
+					msg({ id: "u3", role: "user", content: "c", created_at: "2026-01-01T10:04:00.000Z" }),
+				],
+				yardTrees: [
+					yardTree({
+						traceId: "runB",
+						phase: "started",
+						toolCallId: "absent-b",
+						startedAt: "2026-01-01T10:03:00.000Z",
+					}),
+					yardTree({
+						traceId: "runA",
+						phase: "started",
+						toolCallId: "absent-a",
+						startedAt: "2026-01-01T10:01:00.000Z",
+					}),
+				],
+			});
+			await new Promise((resolve) => setTimeout(resolve, 1500));
+			await dom.settle(4);
+			expect(rowOrder(target)).toEqual(["u1", "yard:runA", "u2", "yard:runB", "u3"]);
 		},
 		PANEL_TIMEOUT,
 	);
@@ -479,7 +545,9 @@ describe("MessageList", () => {
 		const Comp = await load();
 		const { target } = await dom.mount(Comp, {
 			messages: [msg({ id: "u", role: "user", content: "go" })],
-			pendingAuxInvokes: [{ callId: "call-aux", threadId: AUX_THREAD, agentName: "scout" }],
+			pendingAuxInvokes: [
+				{ callId: "call-aux", threadId: AUX_THREAD, agentName: "scout", status: "running" },
+			],
 		});
 		await dom.settle();
 		const rows = [...target.querySelectorAll("[data-aux-call-id]")];
@@ -492,6 +560,27 @@ describe("MessageList", () => {
 			true,
 		);
 		expect(target.textContent).not.toContain("running · thread");
+	});
+
+	it("keeps a completed pending invoke on screen with a completed status until its row lands", async () => {
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {
+			messages: [msg({ id: "u", role: "user", content: "go" })],
+			pendingAuxInvokes: [
+				{
+					callId: "call-aux",
+					threadId: AUX_THREAD,
+					agentName: "scout",
+					status: "completed",
+					completedAt: Date.now(),
+				},
+			],
+		});
+		await dom.settle();
+		const rows = [...target.querySelectorAll("[data-aux-call-id]")];
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.textContent).not.toContain("Underway");
+		expect(rows[0]?.querySelector(".tl-open")).not.toBeNull();
 	});
 
 	it("moves the pending card inline once the tool_call row lands, rendering exactly one", async () => {
@@ -514,7 +603,9 @@ describe("MessageList", () => {
 				}),
 				msg({ id: "u2", role: "user", content: "after", created_at: "2026-01-01T10:01:00.000Z" }),
 			],
-			pendingAuxInvokes: [{ callId: "call-aux", threadId: AUX_THREAD, agentName: "scout" }],
+			pendingAuxInvokes: [
+				{ callId: "call-aux", threadId: AUX_THREAD, agentName: "scout", status: "running" },
+			],
 		});
 		await dom.settle();
 		const cards = [...target.querySelectorAll("[data-aux-call-id]")];

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import type { YardExecutionEvent } from "@bound/shared";
-import { anchorYardTrees } from "../yard-anchoring";
+import { captureYardAnchors, placeYardTrees, type YardRunAnchor } from "../yard-anchoring";
 import {
 	EMPTY_YARD_STATE,
 	extractYardProgramTopology,
+	reconcileYardExecutions,
 	reduceYardExecution,
 	yardProgress,
 } from "../yard-execution";
@@ -120,21 +121,131 @@ describe("Yard execution reducer", () => {
 	});
 });
 
-describe("Yard anchoring", () => {
-	it("keeps every trace under a shared tool call and relocates it when the source message arrives", () => {
-		const state = reduceYardExecution(
-			reduceYardExecution(EMPTY_YARD_STATE, event()),
-			event({ trace_id: "trace-2", run_id: "run-2", node_id: "run-2", tool_call_id: "call-1" }),
+describe("Yard run-start anchoring (#365)", () => {
+	const at = (minute: number) => `2026-08-24T20:${String(minute).padStart(2, "0")}:00.000Z`;
+	const items = (messages: Array<{ id: string }>) =>
+		messages.map((m) => ({ key: m.id, messageIds: [m.id] }));
+	const keysOf = (placement: ReturnType<typeof placeYardTrees>) => ({
+		head: placement.head.map((tree) => tree.traceId),
+		perItem: Object.fromEntries(
+			[...placement.perItem].map(([key, trees]) => [key, trees.map((tree) => tree.traceId)]),
+		),
+	});
+
+	it("anchors a live run after the latest message at or before startedAt", () => {
+		const state = reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(1) }));
+		const trees = [...state.live.values()];
+		const messages = [
+			{ id: "u1", created_at: at(0) },
+			{ id: "a1", created_at: at(1) },
+		];
+		const anchors = captureYardAnchors(new Map(), trees, messages);
+		expect(anchors.get("trace-1")).toBe("a1");
+		expect(keysOf(placeYardTrees(trees, items(messages), anchors, messages))).toEqual({
+			head: [],
+			perItem: { a1: ["trace-1"] },
+		});
+	});
+
+	it("keeps the card at its run-start anchor as mid-run and persisted rows arrive", () => {
+		const live = reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(1) }));
+		const anchors = new Map<string, YardRunAnchor>();
+		const before = [{ id: "u1", role: "user", content: "go", created_at: at(0) }];
+		captureYardAnchors(anchors, [...live.live.values()], before);
+
+		// Mid-run user message, then the run's own tool_call/tool_result rows,
+		// stamped earlier than the run start to prove the timestamp rule cannot move it.
+		const after = [
+			{ id: "u0", role: "user", content: "early", created_at: at(0) },
+			...before,
+			{ id: "u2", role: "user", content: "mid-run", created_at: at(2) },
+			{
+				id: "tc",
+				role: "tool_call",
+				content: JSON.stringify([
+					{ type: "tool_use", id: "call-1", name: "yard", input: { program: "return 1" } },
+				]),
+				created_at: at(0),
+			},
+			{
+				id: "tr",
+				role: "tool_result",
+				tool_name: "call-1",
+				content: JSON.stringify({ trace_id: "trace-1", result: 1 }),
+				created_at: at(3),
+			},
+		];
+		const reconciled = reconcileYardExecutions(live, after);
+		const trees = [...reconciled.live.values(), ...reconciled.completed];
+		captureYardAnchors(anchors, trees, after);
+
+		expect(trees.map((tree) => tree.traceId)).toEqual(["trace-1"]);
+		expect(trees[0]?.startedAt).toBe(at(1));
+		const placement = placeYardTrees(trees, items(after), anchors, after);
+		expect(keysOf(placement)).toEqual({ head: [], perItem: { u1: ["trace-1"] } });
+	});
+
+	it("reconstructs the same anchor from startedAt on WS replay into a fresh client", () => {
+		const messages = [
+			{ id: "u1", created_at: at(0) },
+			{ id: "u2", created_at: at(2) },
+		];
+		const replayed = reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(1) }));
+		const trees = [...replayed.live.values()];
+		const anchors = captureYardAnchors(new Map(), trees, messages);
+		expect(anchors.get("trace-1")).toBe("u1");
+	});
+
+	it("anchors a run that predates every message ahead of the first item", () => {
+		const trees = [
+			...reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(0) })).live.values(),
+		];
+		const messages = [{ id: "u1", created_at: at(5) }];
+		const anchors = captureYardAnchors(new Map(), trees, messages);
+		expect(anchors.get("trace-1")).toBeNull();
+		expect(keysOf(placeYardTrees(trees, items(messages), anchors, messages))).toEqual({
+			head: ["trace-1"],
+			perItem: {},
+		});
+	});
+
+	it("defers capture until the transcript loads", () => {
+		const trees = [...reduceYardExecution(EMPTY_YARD_STATE, event()).live.values()];
+		expect(captureYardAnchors(new Map(), trees, []).size).toBe(0);
+	});
+
+	it("keeps independent anchors for concurrent runs", () => {
+		let state = reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(1) }));
+		state = reduceYardExecution(
+			state,
+			event({
+				trace_id: "trace-2",
+				run_id: "run-2",
+				node_id: "run-2",
+				tool_call_id: "call-2",
+				started_at: at(3),
+			}),
 		);
 		const trees = [...state.live.values()];
+		const messages = [
+			{ id: "u1", created_at: at(0) },
+			{ id: "u2", created_at: at(2) },
+			{ id: "u3", created_at: at(4) },
+		];
+		const anchors = captureYardAnchors(new Map(), trees, messages);
+		expect(keysOf(placeYardTrees(trees, items(messages), anchors, messages))).toEqual({
+			head: [],
+			perItem: { u1: ["trace-1"], u2: ["trace-2"] },
+		});
+	});
 
-		expect(anchorYardTrees(trees, [])).toEqual({ perItem: new Map(), trailing: trees });
-		const anchored = anchorYardTrees(trees, [{ key: "message-1", toolCallIds: ["call-1"] }]);
-		expect(anchored.trailing).toEqual([]);
-		expect(anchored.perItem.get("message-1")?.map((tree) => tree.traceId)).toEqual([
-			"trace-1",
-			"trace-2",
-		]);
+	it("never places a tree after the transcript tail", () => {
+		const trees = [
+			...reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(9) })).live.values(),
+		];
+		const messages = [{ id: "u1", created_at: at(0) }];
+		const placement = placeYardTrees(trees, items(messages), new Map(), messages);
+		expect(keysOf(placement)).toEqual({ head: [], perItem: { u1: ["trace-1"] } });
 	});
 });
 describe("persisted Yard message reconstruction", () => {

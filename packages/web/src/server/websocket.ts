@@ -31,6 +31,7 @@ import {
 	withTx,
 } from "@bound/core";
 import type {
+	EventMap,
 	Logger,
 	Message,
 	SerializedSpan,
@@ -307,6 +308,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 * originating trace. Presence of a key means "queued, never sent".
 	 */
 	const queuedTraceCarriers = new Map<string, Record<string, string> | null | undefined>();
+	/**
+	 * In-flight foreground aux invokes (#352), keyed parent thread -> child
+	 * thread. A client that subscribes mid-run never saw the live `aux:started`
+	 * and the invoking tool_call row does not persist until the errand returns,
+	 * so subscribe replays these frames.
+	 */
+	const activeForegroundAux = new Map<string, Map<string, EventMap["aux:started"]>>();
 
 	function broadcastToThread(threadId: string, payload: unknown): void {
 		const message = JSON.stringify(payload);
@@ -512,6 +520,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		if (conn.ws.readyState === 1) {
 			for (const event of activeYardExecutions.forThread(msg.thread_id)) {
 				conn.ws.send(JSON.stringify({ type: "yard:execution", ...event }));
+			}
+			for (const data of activeForegroundAux.get(msg.thread_id)?.values() ?? []) {
+				conn.ws.send(JSON.stringify({ type: "aux:started", data }));
 			}
 		}
 
@@ -1704,11 +1715,24 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("client_tool_call:cancel", handleClientToolCallCancel);
 	eventBus.on("status:forward", handleStatusForward);
 	eventBus.on("stream:chunk", handleStreamChunk);
-	for (const type of ["aux:started", "aux:completed"] as const) {
-		eventBus.on(type, (data) => {
-			broadcastToThread(data.parent_thread_id, { type, data });
-		});
-	}
+	eventBus.on("aux:started", (data) => {
+		// Only foreground invokes block the parent turn without a persisted
+		// tool_call; a background invoke persists its placeholder row at once.
+		if (!data.background) {
+			const active = activeForegroundAux.get(data.parent_thread_id) ?? new Map();
+			active.set(data.thread_id, data);
+			activeForegroundAux.set(data.parent_thread_id, active);
+		}
+		broadcastToThread(data.parent_thread_id, { type: "aux:started", data });
+	});
+	eventBus.on("aux:completed", (data) => {
+		const active = activeForegroundAux.get(data.parent_thread_id);
+		if (active) {
+			active.delete(data.thread_id);
+			if (active.size === 0) activeForegroundAux.delete(data.parent_thread_id);
+		}
+		broadcastToThread(data.parent_thread_id, { type: "aux:completed", data });
+	});
 	eventBus.on("yard:execution", handleYardExecution);
 	eventBus.on("background:count", handleBackgroundCount);
 

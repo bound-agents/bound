@@ -1157,6 +1157,58 @@ describe("websocket real-server protocol", () => {
 		expect((got.data as Frame).aux_thread_id).toBe("aux-2");
 	});
 
+	it("replays in-flight foreground aux:started to a client that subscribes mid-run", async () => {
+		seedThread(srv.db, "thread-aux-replay");
+		srv.eventBus.emit("aux:started", {
+			thread_id: "aux-fg",
+			parent_thread_id: "thread-aux-replay",
+			agent_name: "implementer",
+			call_id: "call-fg",
+		});
+		srv.eventBus.emit("aux:started", {
+			thread_id: "aux-bg",
+			parent_thread_id: "thread-aux-replay",
+			agent_name: "scout",
+			call_id: "call-bg",
+			background: true,
+		});
+		srv.eventBus.emit("aux:started", {
+			thread_id: "aux-done",
+			parent_thread_id: "thread-aux-replay",
+			agent_name: "reviewer",
+			call_id: "call-done",
+		});
+		srv.eventBus.emit("aux:completed", {
+			thread_id: "aux-done",
+			parent_thread_id: "thread-aux-replay",
+			call_id: "call-done",
+		});
+
+		const c = await connect();
+		c.send({ type: "thread:subscribe", thread_id: "thread-aux-replay" });
+		const got = await c.waitFor((f) => f.type === "aux:started", "replayed aux:started");
+		expect(got.data).toEqual({
+			thread_id: "aux-fg",
+			parent_thread_id: "thread-aux-replay",
+			agent_name: "implementer",
+			call_id: "call-fg",
+		});
+		await Bun.sleep(40);
+		expect(c.frames.filter((f) => f.type === "aux:started")).toHaveLength(1);
+
+		// Once the foreground errand completes, a later subscriber gets no replay.
+		srv.eventBus.emit("aux:completed", {
+			thread_id: "aux-fg",
+			parent_thread_id: "thread-aux-replay",
+			call_id: "call-fg",
+		});
+		const late = await connect();
+		late.send({ type: "thread:subscribe", thread_id: "thread-aux-replay" });
+		await late.waitFor((f) => f.type === "background:count", "subscribe seed");
+		await Bun.sleep(40);
+		expect(late.frames.filter((f) => f.type === "aux:started")).toHaveLength(0);
+	});
+
 	it("reaps client_sessions rows whose connection is no longer live", async () => {
 		// Seed a client_sessions row for a connection id that is not among the
 		// live sockets, plus one for a live-looking id we also won't connect — both

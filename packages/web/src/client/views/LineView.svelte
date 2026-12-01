@@ -11,7 +11,11 @@
 	import ModelSelector from "../components/ModelSelector.svelte";
 	import StatusChip from "../components/StatusChip.svelte";
 	import ThreadModelChip from "../components/ThreadModelChip.svelte";
-	import { type PendingAuxInvoke, reducePendingAuxInvokes } from "../lib/aux-invoke-cards";
+	import {
+		type PendingAuxInvoke,
+		prunePersistedAuxInvokes,
+		reducePendingAuxInvokes,
+	} from "../lib/aux-invoke-cards";
 	import { client, connectWebSocket, subscribeToThread, wsEvents } from "../lib/bound";
 	import { fmtHhmm, formatRelativeTime } from "../lib/format-time";
 	import type { McpAppHost } from "../lib/mcp-app-host";
@@ -391,6 +395,8 @@
 		if (destroyed) return;
 
 		pollInterval = setInterval(() => {
+			// Release completed aux cards whose persisted row never arrived (#352).
+			pendingAuxInvokes = prunePersistedAuxInvokes(pendingAuxInvokes, new Set());
 			void pollMessages();
 			void pollStatus();
 		}, 5000);

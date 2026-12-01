@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+	COMPLETED_AUX_INVOKE_TTL_MS,
 	extractAuxInvokeRefs,
 	prunePersistedAuxInvokes,
 	reducePendingAuxInvokes,
@@ -225,29 +226,36 @@ describe("extractAuxInvokeRefs", () => {
 });
 
 describe("reducePendingAuxInvokes", () => {
+	const run = (callId: string, threadId: string, agentName: string) => ({
+		callId,
+		threadId,
+		agentName,
+		status: "running" as const,
+	});
+
 	it("ignores aux:completed when its start frame was missed", () => {
 		expect(reducePendingAuxInvokes([], { type: "aux:completed", thread_id: THREAD })).toEqual([]);
 	});
 
-	it("adds an invoke on aux:started, replacing a prior entry with the same callId", () => {
+	it("adds a running invoke on aux:started, replacing a prior entry with the same callId", () => {
 		const first = reducePendingAuxInvokes([], {
 			type: "aux:started",
 			thread_id: THREAD,
 			call_id: "c1",
 			agent_name: "scout",
 		});
-		expect(first).toEqual([{ callId: "c1", threadId: THREAD, agentName: "scout" }]);
+		expect(first).toEqual([run("c1", THREAD, "scout")]);
 		const second = reducePendingAuxInvokes(first, {
 			type: "aux:started",
 			thread_id: THREAD2,
 			call_id: "c1",
 			agent_name: "auditor",
 		});
-		expect(second).toEqual([{ callId: "c1", threadId: THREAD2, agentName: "auditor" }]);
+		expect(second).toEqual([run("c1", THREAD2, "auditor")]);
 	});
 
 	it("replaces an entry for the same thread under a new callId", () => {
-		const pending = [{ callId: "old", threadId: THREAD, agentName: "scout" }];
+		const pending = [run("old", THREAD, "scout")];
 		expect(
 			reducePendingAuxInvokes(pending, {
 				type: "aux:started",
@@ -255,11 +263,11 @@ describe("reducePendingAuxInvokes", () => {
 				call_id: "new",
 				agent_name: "scout",
 			}),
-		).toEqual([{ callId: "new", threadId: THREAD, agentName: "scout" }]);
+		).toEqual([run("new", THREAD, "scout")]);
 	});
 
 	it("ignores aux:started without call_id (older server) or agent_name", () => {
-		const pending = [{ callId: "c2", threadId: THREAD2, agentName: "keeper" }];
+		const pending = [run("c2", THREAD2, "keeper")];
 		expect(
 			reducePendingAuxInvokes(pending, {
 				type: "aux:started",
@@ -272,37 +280,87 @@ describe("reducePendingAuxInvokes", () => {
 		).toBe(pending);
 	});
 
-	it("drops by callId on aux:completed when present, else by threadId", () => {
-		const pending = [
-			{ callId: "c1", threadId: THREAD, agentName: "scout" },
-			{ callId: "c2", threadId: THREAD2, agentName: "auditor" },
-		];
+	it("marks completed by callId when present, else by threadId, without dropping the card", () => {
+		const pending = [run("c1", THREAD, "scout"), run("c2", THREAD2, "auditor")];
 		expect(
-			reducePendingAuxInvokes(pending, {
-				type: "aux:completed",
-				thread_id: "unrelated",
-				call_id: "c1",
-			}),
-		).toEqual([{ callId: "c2", threadId: THREAD2, agentName: "auditor" }]);
-		expect(reducePendingAuxInvokes(pending, { type: "aux:completed", thread_id: THREAD2 })).toEqual(
-			[{ callId: "c1", threadId: THREAD, agentName: "scout" }],
+			reducePendingAuxInvokes(
+				pending,
+				{ type: "aux:completed", thread_id: "unrelated", call_id: "c1" },
+				1000,
+			),
+		).toEqual([
+			{ ...run("c1", THREAD, "scout"), status: "completed", completedAt: 1000 },
+			pending[1],
+		]);
+		expect(
+			reducePendingAuxInvokes(pending, { type: "aux:completed", thread_id: THREAD2 }, 2000),
+		).toEqual([
+			pending[0],
+			{ ...run("c2", THREAD2, "auditor"), status: "completed", completedAt: 2000 },
+		]);
+	});
+
+	it("keeps the first completion time when aux:completed repeats", () => {
+		const done = reducePendingAuxInvokes(
+			[run("c1", THREAD, "scout")],
+			{ type: "aux:completed", thread_id: THREAD, call_id: "c1" },
+			1000,
 		);
+		expect(
+			reducePendingAuxInvokes(
+				done,
+				{ type: "aux:completed", thread_id: THREAD, call_id: "c1" },
+				9000,
+			),
+		).toBe(done);
 	});
 });
 
 describe("prunePersistedAuxInvokes", () => {
+	const running = {
+		callId: "c1",
+		threadId: THREAD,
+		agentName: "scout",
+		status: "running" as const,
+	};
+	const completed = {
+		callId: "c2",
+		threadId: THREAD2,
+		agentName: "auditor",
+		status: "completed" as const,
+		completedAt: 1000,
+	};
+
 	it("drops pending invokes whose tool_use has been persisted", () => {
-		const pending = [
-			{ callId: "c1", threadId: THREAD, agentName: "scout" },
-			{ callId: "c2", threadId: THREAD2, agentName: "auditor" },
-		];
-		expect(prunePersistedAuxInvokes(pending, new Set(["c1"]))).toEqual([
-			{ callId: "c2", threadId: THREAD2, agentName: "auditor" },
+		expect(prunePersistedAuxInvokes([running, completed], new Set(["c1"]), 1000)).toEqual([
+			completed,
+		]);
+		expect(prunePersistedAuxInvokes([running, completed], new Set(["c2"]), 1000)).toEqual([
+			running,
 		]);
 	});
 
+	it("holds a completed card until its TTL lapses, then drops it", () => {
+		const pending = [running, completed];
+		expect(
+			prunePersistedAuxInvokes(pending, new Set(), 1000 + COMPLETED_AUX_INVOKE_TTL_MS - 1),
+		).toBe(pending);
+		expect(
+			prunePersistedAuxInvokes(pending, new Set(), 1000 + COMPLETED_AUX_INVOKE_TTL_MS),
+		).toEqual([running]);
+	});
+
+	it("holds a completed card for more than two 5s poll intervals", () => {
+		expect(COMPLETED_AUX_INVOKE_TTL_MS).toBeGreaterThan(10_000);
+	});
+
+	it("never expires a running card", () => {
+		const pending = [running];
+		expect(prunePersistedAuxInvokes(pending, new Set(), Number.MAX_SAFE_INTEGER)).toBe(pending);
+	});
+
 	it("returns the same array when nothing is persisted", () => {
-		const pending = [{ callId: "c1", threadId: THREAD, agentName: "scout" }];
+		const pending = [running];
 		expect(prunePersistedAuxInvokes(pending, new Set(["other"]))).toBe(pending);
 	});
 });
