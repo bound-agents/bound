@@ -56,8 +56,9 @@ spoke can use to reach the hub. For example:
 ```
 
 Use `wss://` when the sync endpoint is configured for TLS. In the spoke's `keyring.json`, add
-a matching entry for that exact hub URL and the hub's public key. Neither `bound init` nor the
-connection handshake discovers, adds, or repoints this entry. Follow the instructions printed
+a matching entry for that exact hub URL and the hub's public key. Neither `bound init`,
+`bound start`, nor the connection handshake writes `keyring.json` or discovers, adds, or
+repoints this entry. Follow the instructions printed
 by `bound init` and the [`sync.json` configuration reference](/bound/reference/configuration/#syncjs--syncjson)
 for the keyring and URL fields.
 

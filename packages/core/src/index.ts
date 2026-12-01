@@ -23,7 +23,7 @@ export {
 	loadModelBackendsConfig,
 	loadOptionalConfigs,
 	loadRequiredConfigs,
-	type OptionalConfigs,
+	type OptionalConfigMap,
 	type RequiredConfig,
 	resolveRelayConfig,
 } from "./config-loader";

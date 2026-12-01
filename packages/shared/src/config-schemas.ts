@@ -740,6 +740,8 @@ export const memoryConfigSchema = z
 	})
 	.strict();
 
+export type MemoryConfig = z.infer<typeof memoryConfigSchema>;
+
 // Schema map for programmatic validation
 export const configSchemaMap = {
 	"allowlist.json": allowlistSchema,

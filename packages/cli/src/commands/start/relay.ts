@@ -6,7 +6,7 @@ import type { AppContext } from "@bound/core";
 import { resolveRelayConfig } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
 import type { ClusterFsResult } from "@bound/sandbox";
-import type { KeyringConfig, SyncConfig } from "@bound/shared";
+import type { KeyringConfig } from "@bound/shared";
 import type { KeyManager } from "@bound/sync";
 
 /** Keypair shape returned by ensureKeypair from @bound/sync. */
@@ -56,14 +56,14 @@ export async function initRelay(
 	appContext.logger.info("Initializing relay processor...");
 
 	const keyringResult = appContext.optionalConfig.keyring;
-	const keyring = keyringResult?.ok ? (keyringResult.value as KeyringConfig) : undefined;
+	const keyring = keyringResult?.ok ? keyringResult.value : undefined;
 
 	if (!keyring) {
 		appContext.logger.info("[relay] No keyring configured, relay processor disabled");
 	}
 
 	const syncConfigResult = appContext.optionalConfig.sync;
-	const syncConfig = syncConfigResult?.ok ? (syncConfigResult.value as SyncConfig) : undefined;
+	const syncConfig = syncConfigResult?.ok ? syncConfigResult.value : undefined;
 	const relayConfig = resolveRelayConfig(syncConfig);
 	// In single-host mode (no keyring), trust only self; in multi-host, trust all keyring peers.
 	const relayProcessor = new RelayProcessor(
@@ -128,7 +128,7 @@ export async function initRelay(
 	// KeyManager for the encrypted sync middleware
 	let keyManager: KeyManager | undefined;
 	if (keyringResult?.ok) {
-		const kr = keyringResult.value as KeyringConfig;
+		const kr = keyringResult.value;
 		const hasKeyringPeers = Object.keys(kr.hosts).length > 0;
 		if (hasKeyringPeers) {
 			try {

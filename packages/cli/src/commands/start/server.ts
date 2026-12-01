@@ -124,7 +124,7 @@ function resolveThreadClientTools(
 
 function readSyncConfig(optionalConfig: AppContext["optionalConfig"]): SyncConfig | undefined {
 	const result = optionalConfig.sync;
-	return result?.ok ? (result.value as SyncConfig) : undefined;
+	return result?.ok ? result.value : undefined;
 }
 
 function injectRelayTraceCarrier(): Record<string, string> | null {
@@ -536,7 +536,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// browser to them. Web-router only; never the sync router.
 			mcpConfig: ((): McpConfig | null => {
 				const cfg = appContext.optionalConfig.mcp;
-				return cfg?.ok ? (cfg.value as McpConfig) : null;
+				return cfg?.ok ? cfg.value : null;
 			})(),
 			statusForwardCache,
 			activeLoops: threadExecutor.activeThreads as Set<string>,
@@ -1430,7 +1430,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 	const platformsResult = appContext.optionalConfig.platforms;
 	if (platformsResult?.ok) {
-		const platformsConfig = platformsResult.value as import("@bound/shared").PlatformsConfig;
+		const platformsConfig = platformsResult.value;
 
 		platformMcpRegistry = new PlatformMcpRegistryClass({
 			db: appContext.db,

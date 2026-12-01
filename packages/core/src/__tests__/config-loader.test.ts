@@ -542,4 +542,43 @@ export default {
 			expect(result.ok).toBe(true);
 		});
 	});
+
+	describe("loadOptionalConfigs typed OptionalConfigMap", async () => {
+		it("returns each present optional config as a typed Result keyed by basename", async () => {
+			writeJsonConfig("sync.json", { hub: "wss://hub.example.com" });
+			writeJsonConfig("keyring.json", {
+				hosts: { hub: { public_key: "ed25519:abc", url: "wss://hub.example.com" } },
+			});
+			writeJsonConfig("memory.json", { pinned_count_cap: 3 });
+
+			const configs = await loadOptionalConfigs(configDir);
+
+			expect(Object.keys(configs).sort()).toEqual(["keyring", "memory", "sync"]);
+			const { sync, keyring, memory } = configs;
+			expect(sync?.ok).toBe(true);
+			expect(keyring?.ok).toBe(true);
+			expect(memory?.ok).toBe(true);
+			if (sync?.ok && keyring?.ok && memory?.ok) {
+				// Values are the schema outputs: no casts, and defaults are applied.
+				expect(sync.value.hub).toBe("wss://hub.example.com");
+				expect(keyring.value.hosts.hub?.url).toBe("wss://hub.example.com");
+				expect(memory.value.pinned_count_cap).toBe(3);
+				expect(memory.value.pinned_size_cap).toBe(2000);
+			}
+		});
+
+		it("omits absent files and reports a present-but-invalid file as an error Result", async () => {
+			writeJsonConfig("mcp.json", { servers: [], unknown_key: true });
+
+			const configs = await loadOptionalConfigs(configDir);
+
+			expect(Object.keys(configs)).toEqual(["mcp"]);
+			expect(configs.sync).toBeUndefined();
+			expect(configs.mcp?.ok).toBe(false);
+			if (configs.mcp && !configs.mcp.ok) {
+				expect(configs.mcp.error.filename).toBe("mcp.json");
+				expect(configs.mcp.error.notFound).toBeUndefined();
+			}
+		});
+	});
 });

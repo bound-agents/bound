@@ -5,7 +5,7 @@ import {
 	resolveEffectiveModelHint,
 } from "@bound/core";
 import type { ContentBlock } from "@bound/llm";
-import type { ContextDebugInfo, ContextSection, SyncConfig } from "@bound/shared";
+import type { ContextDebugInfo, ContextSection } from "@bound/shared";
 import { countContentTokens, formatError } from "@bound/shared";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 
@@ -564,7 +564,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			trace.setSpan(context.active(), assembleContextSpan),
 			async () => {
 				const syncResult = this.ctx.optionalConfig?.sync;
-				const syncConfig = syncResult?.ok ? (syncResult.value as SyncConfig) : undefined;
+				const syncConfig = syncResult?.ok ? syncResult.value : undefined;
 				const topologyRole: "hub" | "spoke" = syncConfig?.hub ? "spoke" : "hub";
 				return assembleContext({
 					db: this.ctx.db,
