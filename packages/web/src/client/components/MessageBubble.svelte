@@ -5,6 +5,7 @@
 	import { mermaid } from "../lib/mermaid";
 	import { isUnreadableBlockArray, UNREADABLE_CONTENT_PLACEHOLDER } from "../lib/message-grouping";
 	import { getLineColor } from "../lib/metro-lines";
+	import { parseToolResultContent } from "../lib/tool-result-content";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 
 	interface Props {
@@ -43,6 +44,10 @@
 	}: Props = $props();
 
 	const isError = $derived(role === "tool_result" && exitCode !== null && exitCode !== 0);
+
+	// Standalone tool results: project a serialized ContentBlock[] into text,
+	// images, and attachment labels instead of dumping the JSON array.
+	const toolResult = $derived(role === "tool_result" ? parseToolResultContent(content) : null);
 
 	// Developer rows carry injected context (#323). Notification rows parse into a
 	// labelled card with the provenance tag stripped; the agent still reads the
@@ -181,7 +186,18 @@
 				{roleLabel}
 			</span>
 		</div>
-		<pre class="tool-output" class:tool-output-error={isError}>{content}</pre>
+		{#each toolResult?.parts ?? [] as part, partIdx (partIdx)}
+			{#if part.kind === "text"}
+				<pre class="tool-output" class:tool-output-error={isError}>{part.text}</pre>
+			{:else if part.kind === "image"}
+				<div class="content-image"><img src={part.src} alt={part.alt} loading="lazy" /></div>
+			{:else}
+				<div class="tool-attachment mono">{part.label}</div>
+			{/if}
+		{/each}
+		{#if toolResult?.duration}
+			<div class="tool-duration mono">{toolResult.duration}</div>
+		{/if}
 	</div>
 {:else if role === "alert"}
 	<div class="message alert" style="--line-color: {lineColor}">
@@ -395,6 +411,14 @@
 	.tool-output-error {
 		color: var(--err);
 		border-color: var(--err);
+	}
+
+	.tool-attachment,
+	.tool-duration {
+		margin-top: 4px;
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+		color: var(--ink-4);
 	}
 
 	:global(.md-content > *:first-child) {

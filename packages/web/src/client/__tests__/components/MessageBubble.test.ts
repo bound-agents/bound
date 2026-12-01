@@ -62,6 +62,47 @@ describe("MessageBubble", () => {
 		expect(target.querySelector(".tool-output")?.textContent).toContain("command output here");
 		expect(target.querySelector(".tool-error")).toBeNull();
 	});
+	it("#367: renders a boundless ContentBlock[] tool_result as its body text", async () => {
+		const content = JSON.stringify([
+			{ type: "text", text: "[boundless] host=h1 cwd=/repo tool=boundless_read" },
+			{ type: "text", text: "1:abcd|const x = 1;" },
+			{ type: "text", text: '<subtree-context dir="pkg">guidance</subtree-context>' },
+			{ type: "text", text: "[duration: 0.003s]" },
+		]);
+		const { target } = await mountBubble({ role: "tool_result", content, exitCode: 0 });
+		expect(target.querySelector(".tool-output")?.textContent).toBe("1:abcd|const x = 1;");
+		expect(target.querySelector(".tool-duration")?.textContent).toBe("0.003s");
+		expect(target.textContent).not.toContain('[{"type"');
+		expect(target.textContent).not.toContain("[boundless]");
+		expect(target.textContent).not.toContain("subtree-context");
+	});
+
+	it("#367: keeps a non-ContentBlock JSON array tool_result as raw text", async () => {
+		const content = '[{"id": 1}, {"id": 2}]';
+		const { target } = await mountBubble({ role: "tool_result", content, exitCode: 0 });
+		expect(target.querySelector(".tool-output")?.textContent).toBe(content);
+	});
+
+	it("#367: renders image and document blocks in a tool_result without raw data", async () => {
+		const content = JSON.stringify([
+			{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } },
+			{ type: "image", source: { type: "file_ref", file_id: "f1" } },
+			{
+				type: "document",
+				source: { type: "base64", media_type: "application/pdf", data: "PDFDATA" },
+				title: "r.pdf",
+			},
+		]);
+		const { target } = await mountBubble({ role: "tool_result", content, exitCode: 0 });
+		const imgs = target.querySelectorAll(".content-image img");
+		expect(imgs.length).toBe(2);
+		expect(imgs[0].getAttribute("src")).toBe("data:image/png;base64,AAAA");
+		expect(imgs[1].getAttribute("src")).toBe("/api/files/download?id=f1");
+		expect(target.querySelector(".tool-attachment")?.textContent).toBe(
+			"[document: r.pdf · application/pdf]",
+		);
+		expect(target.textContent).not.toContain("PDFDATA");
+	});
 
 	it("renders a failed tool_result as an Error block with error styling", async () => {
 		const { target } = await mountBubble({
