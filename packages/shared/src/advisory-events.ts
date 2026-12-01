@@ -69,6 +69,27 @@ export function classifyAppliedAdvisory(advisory: Advisory): AdvisoryTransition 
 	return "status";
 }
 
+/**
+ * Whether a synced advisory row arrived as an `applied -> proposed` reopen
+ * (#348). {@link classifyAppliedAdvisory} folds a reopen into a plain `status`
+ * change, which never wakes an `advisory:created:<type>` triager — the signal a
+ * recurrence after `applied` must raise. With the prior row known (a live
+ * changelog push over a copy this host already held), the transition is
+ * explicit. On an initial backfill / snapshot seed no prior row was observed,
+ * so a `proposed` row whose `modified_at` has advanced past its `proposed_at`
+ * and which carries a `resolution_note` is treated as a reopen; an ordinary
+ * first-time `proposed` row (`proposed_at === modified_at`, no note) and a
+ * plain `proposed -> proposed` edit are not, so neither false-wakes a triager.
+ */
+export function isAdvisoryReopen(
+	row: Advisory,
+	previousRow: Record<string, unknown> | null | undefined,
+): boolean {
+	if (row.status !== "proposed") return false;
+	if (previousRow != null) return previousRow.status === "applied";
+	return row.proposed_at !== row.modified_at && (row.resolution_note ?? "").trim() !== "";
+}
+
 /** Whether soft-deleting a row in `status` must emit a terminal `deleted` event. */
 export function advisoryDeleteEmits(status: string): boolean {
 	return !TERMINAL_STATUSES.has(status);

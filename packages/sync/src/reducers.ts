@@ -200,7 +200,7 @@ export function applyLWWReducer(
 	db: Database,
 	event: ChangeLogEntry,
 	options?: ReducerOptions,
-): { applied: boolean } {
+): { applied: boolean; previousRow?: Record<string, unknown> } {
 	const rowData = parseReducerRowData(event);
 	if (!rowData) return { applied: false };
 
@@ -293,14 +293,14 @@ export function applyLWWReducer(
 	);
 
 	const changes = db.query("SELECT changes() as count").get() as Record<string, number>;
-	return { applied: changes.count > 0 };
+	return { applied: changes.count > 0, previousRow: existing };
 }
 
 export function applyEvent(
 	db: Database,
 	event: ChangeLogEntry,
 	options?: ReducerOptions,
-): { applied: boolean } {
+): { applied: boolean; previousRow?: Record<string, unknown> } {
 	const reducerType = TABLE_REDUCER_MAP[event.table_name];
 
 	if (reducerType === "append-only") {
@@ -321,6 +321,13 @@ export interface AppliedEventInfo {
 	site_id: string;
 	hlc: string;
 	row_data: RowData;
+	/**
+	 * The row that existed before an LWW overwrite, when one did (#348). Absent
+	 * on a fresh insert or an append-only apply. Lets transport callers tell a
+	 * genuine status transition (e.g. an `applied -> proposed` reopen) from a
+	 * backfill/snapshot seed where no prior row was observed.
+	 */
+	previousRowData?: Record<string, unknown>;
 }
 
 export function replayEvents(
@@ -379,6 +386,7 @@ export function replayEvents(
 						site_id: event.site_id,
 						hlc: event.hlc,
 						row_data: rowData,
+						previousRowData: result.previousRow,
 					});
 				}
 			} else {
