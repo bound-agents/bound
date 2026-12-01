@@ -547,10 +547,16 @@ export function applySnapshotRows(
 	const updateColumns = columns.filter((col) => col !== pkColumn);
 	// Snapshots carry a peer's current row image. If it is older than this
 	// node's copy, an unconditional upsert regresses fields such as message
-	// metadata. Apply the same modified_at ordering as replay whenever both
-	// sides expose that column; fresh inserts remain unaffected.
+	// metadata. Apply the same modified_at ordering as `mergeDiffEntries`
+	// (packages/core/src/consistency.ts) whenever both sides expose that
+	// column: the remote image wins when the local `modified_at` is NULL or
+	// when the remote `modified_at` is equal or newer (ties go to the peer).
+	// A strict `>` here made every tied or NULL-local row a silent no-op, so a
+	// backfill pull of a diverged table never converged and re-fired forever.
+	// A NULL remote `modified_at` against a non-NULL local compares NULL and
+	// is skipped, so a strictly newer local row is never clobbered.
 	const lwwWhere = columns.includes("modified_at")
-		? ` WHERE excluded.modified_at > ${tableName}.modified_at`
+		? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
 		: "";
 	const conflictClause =
 		updateColumns.length > 0
@@ -560,14 +566,40 @@ export function applySnapshotRows(
 			: `ON CONFLICT(${pkColumn}) DO NOTHING`;
 	const sql = `INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${placeholders}) ${conflictClause}`;
 
+	// Provenance marker for the outbox audit: a row that arrived through the
+	// snapshot / row-pull path legitimately has no local change_log entry.
+	// Recording `(table, pk, modified_at)` lets the audit exempt exactly this
+	// image while still flagging a later raw write that moves `modified_at`.
+	const provenanceSql =
+		"INSERT INTO snapshot_applied_rows (table_name, row_id, modified_at) VALUES (?, ?, ?) ON CONFLICT(table_name, row_id) DO UPDATE SET modified_at = excluded.modified_at";
+	// Partial test schemas may omit the local-only marker table; production
+	// always has it via `applySchema`. Skip the marker rather than failing the
+	// apply when it is absent.
+	const recordProvenance =
+		db
+			.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'snapshot_applied_rows'")
+			.get() !== null;
+	const provenanceParams = (row: Record<string, unknown>): SqlValue[] => [
+		tableName,
+		String(row[pkColumn]),
+		typeof row.modified_at === "string" ? row.modified_at : null,
+	];
+
 	db.exec("BEGIN IMMEDIATE");
 	try {
 		const stmt = db.prepare(sql);
+		const provenanceStmt = recordProvenance ? db.prepare(provenanceSql) : null;
 		for (const row of applicableRows) {
-			stmt.run(...coerceRowValues(columns, row));
-			applied++;
+			// Count only rows the upsert actually wrote: an LWW-skipped conflict
+			// reports zero changes and must not inflate `applied`.
+			const { changes } = stmt.run(...coerceRowValues(columns, row));
+			if (changes > 0) {
+				applied++;
+				provenanceStmt?.run(...provenanceParams(row));
+			}
 		}
 		stmt.finalize();
+		provenanceStmt?.finalize();
 		db.exec("COMMIT");
 	} catch (err) {
 		rollbackKeepingOriginalError(db);
@@ -581,8 +613,12 @@ export function applySnapshotRows(
 		let skipReason: "constraint" | "database" = "database";
 		for (const row of applicableRows) {
 			try {
-				db.run(sql, coerceRowValues(columns, row));
-				applied++;
+				const wrote = db.transaction(() => {
+					const { changes } = db.run(sql, coerceRowValues(columns, row));
+					if (changes > 0 && recordProvenance) db.run(provenanceSql, provenanceParams(row));
+					return changes > 0;
+				})();
+				if (wrote) applied++;
 			} catch (error) {
 				skipped++;
 				skipReason = classifySqliteError(error);

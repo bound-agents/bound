@@ -58,6 +58,21 @@ function seedHorizonAnchor(db: Database): void {
 	);
 }
 
+/**
+ * Mirrors what `applySnapshotRows` (@bound/sync) leaves behind for a peer row
+ * image: the row itself with no local change_log entry, plus a
+ * `snapshot_applied_rows` provenance marker for its `modified_at`.
+ */
+function seedSnapshotAppliedMemory(db: Database, id: string, modifiedAt: string): void {
+	db.prepare(
+		`INSERT INTO semantic_memory (id, key, value, tier, source, modified_at, last_accessed_at, created_at, deleted)
+		VALUES (?, ?, 'v', 'default', 'peer', ?, ?, ?, 0)`,
+	).run(id, `${id}-key`, modifiedAt, modifiedAt, modifiedAt);
+	db.prepare(
+		"INSERT INTO snapshot_applied_rows (table_name, row_id, modified_at) VALUES ('semantic_memory', ?, ?)",
+	).run(id, modifiedAt);
+}
+
 describe("runOutboxAuditValidation (integration)", () => {
 	let db: Database;
 
@@ -124,14 +139,45 @@ describe("runOutboxAuditValidation (integration)", () => {
 		expect(report.violationsFound).toBeGreaterThan(0);
 		expect(report.evidenceHorizon).not.toBeNull();
 
-		// Verify the violation key was persisted.
-		const finding = db
+		// Findings ride on the report and are NOT persisted to semantic_memory.
+		expect(report.violations).toContainEqual({
+			table: "semantic_memory",
+			row_id: "bypass-row-id",
+			modified_at: STABLE_PAST,
+		});
+		expect(report.violationsFound).toBe(report.violations.length);
+		const persisted = db
 			.prepare(
-				"SELECT key FROM semantic_memory WHERE key LIKE '_validation:outbox-audit:semantic_memory:%' AND deleted = 0",
+				"SELECT COUNT(*) AS n FROM semantic_memory WHERE key LIKE '\\_validation:outbox-audit:%' ESCAPE '\\'",
 			)
-			.get() as { key: string } | null;
-		expect(finding).not.toBeNull();
-		expect(finding?.key).toContain("bypass-row-id");
+			.get() as { n: number };
+		expect(persisted.n).toBe(0);
+	});
+
+	it("exempts rows whose current image was written by the snapshot apply path", () => {
+		seedHorizonAnchor(db);
+		seedSnapshotAppliedMemory(db, "snapshot-row-id", STABLE_PAST);
+
+		const report = runOutboxAuditValidation(db, SITE_ID, FIXED_NOW);
+		expect(report.violations.map((v) => v.row_id)).not.toContain("snapshot-row-id");
+	});
+
+	it("still flags a raw write that moves modified_at after a snapshot apply", () => {
+		seedHorizonAnchor(db);
+		const SNAPSHOT_AT = new Date(FIXED_NOW - 80 * 60 * 1000).toISOString();
+		seedSnapshotAppliedMemory(db, "snapshot-then-raw", SNAPSHOT_AT);
+		db.prepare("UPDATE semantic_memory SET value = ?, modified_at = ? WHERE id = ?").run(
+			"bypassed",
+			STABLE_PAST,
+			"snapshot-then-raw",
+		);
+
+		const report = runOutboxAuditValidation(db, SITE_ID, FIXED_NOW);
+		expect(report.violations).toContainEqual({
+			table: "semantic_memory",
+			row_id: "snapshot-then-raw",
+			modified_at: STABLE_PAST,
+		});
 	});
 
 	it("does NOT flag rows within the 30-minute stability window", () => {

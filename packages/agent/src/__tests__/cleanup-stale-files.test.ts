@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { cleanupStaleFiles } from "../cleanup-stale-files";
+import { cleanupOutboxAuditEntries, cleanupStaleFiles } from "../cleanup-stale-files";
 
 describe("cleanupStaleFiles", () => {
 	let tmpDir: string;
@@ -166,5 +166,72 @@ describe("cleanupStaleFiles", () => {
 
 		const { pruned } = cleanupStaleFiles(db, siteId);
 		expect(pruned).toBe(0);
+	});
+});
+
+describe("cleanupOutboxAuditEntries", () => {
+	let db: Database;
+	const siteId = "cleanup-site";
+
+	function seed(key: string, deleted = 0): void {
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"semantic_memory",
+			{
+				id: randomUUID(),
+				key,
+				value: "{}",
+				tier: "default",
+				source: "validation:outbox-audit",
+				created_at: now,
+				modified_at: now,
+				deleted,
+			},
+			siteId,
+		);
+	}
+
+	function liveKeys(): string[] {
+		return (
+			db.prepare("SELECT key FROM semantic_memory WHERE deleted = 0 ORDER BY key").all() as Array<{
+				key: string;
+			}>
+		).map((r) => r.key);
+	}
+
+	beforeEach(() => {
+		db = createDatabase(":memory:");
+		applySchema(db);
+	});
+
+	it("soft-deletes legacy per-row findings and keeps the cadence marker", () => {
+		seed("_validation:outbox-audit:semantic_memory:a");
+		seed("_validation:outbox-audit:tasks:b");
+		seed("_validation:outbox-audit-last-run");
+		seed("_validation:r-vc9-last-run");
+		seed("Xvalidation:outbox-audit:not-a-match");
+
+		const { pruned } = cleanupOutboxAuditEntries(db, siteId);
+		expect(pruned).toBe(2);
+		expect(liveKeys()).toEqual([
+			"Xvalidation:outbox-audit:not-a-match",
+			"_validation:outbox-audit-last-run",
+			"_validation:r-vc9-last-run",
+		]);
+		const tombstones = db
+			.prepare(
+				"SELECT COUNT(*) AS n FROM change_log WHERE table_name = 'semantic_memory' AND row_data LIKE '%\"deleted\":1%'",
+			)
+			.get() as { n: number };
+		expect(tombstones.n).toBe(2);
+	});
+
+	it("drains in bounded batches", () => {
+		for (let i = 0; i < 5; i++) seed(`_validation:outbox-audit:semantic_memory:row-${i}`);
+		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(2);
+		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(2);
+		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(1);
+		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(0);
 	});
 });
