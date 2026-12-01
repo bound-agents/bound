@@ -226,6 +226,22 @@ const POSIX_DEFAULT_SHELL: ResolvedShell = {
 	label: "POSIX shell (sh)",
 };
 
+/**
+ * Spawn seam for {@link bashToolWithStreaming}: same contract as the internal
+ * sandbox-aware spawner. Production callers never pass one; tests inject a fake
+ * process to drive stream/exit failure orderings the real backends produce only
+ * nondeterministically (e.g. MxcProcess destroying stderr after an abort).
+ */
+export type BashSpawner = (
+	command: string,
+	cwd: string,
+	policyCwd: string,
+	shell: ResolvedShell,
+	sandbox: ResolvedSandboxConfig,
+	logger?: BashEventLogger,
+	testNamespace?: string,
+) => Promise<{ proc: SandboxSpawnResult; note?: string }>;
+
 export interface BashToolWithStreamingOptions {
 	onStdoutChunk?: (chunk: string) => void;
 	hostname?: string;
@@ -233,6 +249,8 @@ export interface BashToolWithStreamingOptions {
 	sandbox?: ResolvedSandboxConfig;
 	logger?: BashEventLogger;
 	testNamespace?: string;
+	/** Test-only spawn override; defaults to the sandbox-aware spawner. */
+	spawn?: BashSpawner;
 }
 
 export function createBashTool(
@@ -264,6 +282,7 @@ export async function bashToolWithStreaming(
 		sandbox = DISABLED_SANDBOX,
 		logger,
 		testNamespace,
+		spawn = spawnForBash,
 	}: BashToolWithStreamingOptions = {},
 ): Promise<ToolResult> {
 	const {
@@ -333,7 +352,7 @@ export async function bashToolWithStreaming(
 			// Spawn the subprocess (inside the mxc filesystem sandbox or not,
 			// per resolved config). `sandboxNote` carries any degraded-to-
 			// passthrough warning to surface back to the agent.
-			const { proc, note: sandboxNote } = await spawnForBash(
+			const { proc, note: sandboxNote } = await spawn(
 				command,
 				spawnCwd,
 				cwd,
@@ -355,8 +374,14 @@ export async function bashToolWithStreaming(
 
 			internalController.signal.addEventListener("abort", abortHandler);
 
-			// Helper: race a promise against the internal abort signal
+			// Helper: race a promise against the internal abort signal. The
+			// rejection handler is attached BEFORE the already-aborted early return:
+			// once the signal has fired, the caller abandons `promise`, and a stream
+			// the backend tears down on kill (MxcProcess destroys stderr, which
+			// rejects `Bun.readableStreamToText`) would otherwise reject with no
+			// handler and crash the process with an unhandled rejection (#366).
 			function raceAbort<T>(promise: Promise<T>): Promise<T | "aborted"> {
+				promise.catch(() => {});
 				if (internalController.signal.aborted) return Promise.resolve("aborted" as const);
 				return new Promise<T | "aborted">((resolve) => {
 					const onAbort = () => resolve("aborted" as const);
@@ -432,7 +457,10 @@ export async function bashToolWithStreaming(
 			const exitResult = await raceAbort(proc.exited);
 			if (exitResult === "aborted") {
 				const reaped = await Promise.race([
-					proc.exited.then((code) => code),
+					proc.exited.then(
+						(code) => code,
+						() => null,
+					),
 					new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
 				]);
 				exitCode = reaped ?? 137; // SIGKILL convention if it truly never died

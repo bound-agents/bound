@@ -1,6 +1,6 @@
 import type { BoundClient, ToolCallRequest, ToolCallResult, ToolCancelEvent } from "@bound/client";
 import { useEffect, useRef, useState } from "react";
-import { bashToolWithStreaming } from "../../tools/bash";
+import { type BashEventLogger, bashToolWithStreaming } from "../../tools/bash";
 import type { SandboxResolver } from "../../tools/sandbox-override";
 import type { ResolvedSandboxConfig } from "../../tools/sandbox-policy";
 import type { ResolvedShell } from "../../tools/shell";
@@ -61,6 +61,12 @@ export function useToolCalls(
 	 * reconnect) so a missed `aux:completed` can't strand a card forever.
 	 */
 	viewedThreadId?: string,
+	/**
+	 * Structured logger (the TUI's `AppLogger`) for sandbox spawn/passthrough
+	 * events, so TUI shell commands leave the same durable record as ACP and
+	 * attach. Absent → events are dropped.
+	 */
+	logger?: BashEventLogger,
 ): UseToolCallsResult {
 	const [inFlightTools, setInFlightTools] = useState<Map<string, InFlightTool>>(new Map());
 	// Live controllers, aborted OUTSIDE setState updaters (updaters must be pure;
@@ -150,6 +156,7 @@ export function useToolCalls(
 								hostname,
 								shell,
 								sandbox: effectiveSandbox,
+								logger,
 							})
 						: await handler(args, controller.signal, cwd);
 
@@ -233,7 +240,7 @@ export function useToolCalls(
 			client.off("aux:started", handleAuxStarted);
 			client.off("aux:completed", handleAuxCompleted);
 		};
-	}, [client, handlers, hostname, cwd, shell, sandbox, sandboxResolver]);
+	}, [client, handlers, hostname, cwd, shell, sandbox, sandboxResolver, logger]);
 
 	const abortAll = () => {
 		for (const controller of controllersRef.current.values()) controller.abort();
