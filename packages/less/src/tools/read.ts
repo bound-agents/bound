@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { formatWithHashes, isLikelyBinary } from "@bound/shared";
 import { checkDbRead } from "./db-guard";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
+import { createSubtreeGuidanceTracker, type SubtreeGuidanceTracker } from "./subtree-context";
 import { type ImageMediaType, TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
 /**
@@ -42,9 +43,14 @@ function detectImageType(buffer: Buffer): ImageMediaType | undefined {
 	return undefined;
 }
 
+/**
+ * Each tool instance owns one subtree-guidance tracker, so a tool set built
+ * per session injects each subtree AGENTS.md / CLAUDE.md at most once.
+ */
 export function createReadTool(hostname: string): ToolHandler {
+	const tracker = createSubtreeGuidanceTracker();
 	return async (args, _signal, cwd) => {
-		return readToolImpl(hostname, args, cwd);
+		return readToolImpl(hostname, args, cwd, tracker);
 	};
 }
 
@@ -52,6 +58,8 @@ export function createReadTool(hostname: string): ToolHandler {
 interface ReadOneOutcome {
 	blocks: ToolResult["content"];
 	isError: boolean;
+	/** Absolute paths of the files that read successfully. */
+	readPaths: string[];
 }
 
 function readOne(
@@ -61,6 +69,11 @@ function readOne(
 	limit: number | undefined,
 ): ReadOneOutcome {
 	const resolvedPath = isAbsolute(displayPath) ? displayPath : resolve(cwd, displayPath);
+	const ok = (blocks: ToolResult["content"]): ReadOneOutcome => ({
+		blocks,
+		isError: false,
+		readPaths: [resolvedPath],
+	});
 
 	// System-DB guard (#207): reading the raw SQLite file works but races the
 	// WAL and returns bytes, not rows — advise toward `query` without blocking.
@@ -72,19 +85,16 @@ function readOne(
 		if (isLikelyBinary(buffer.subarray(0, 8192).toString("utf8"))) {
 			const imageType = detectImageType(buffer);
 			if (imageType) {
-				return {
-					blocks: [
-						{
-							type: "image",
-							source: {
-								type: "base64",
-								media_type: imageType,
-								data: buffer.toString("base64"),
-							},
+				return ok([
+					{
+						type: "image",
+						source: {
+							type: "base64",
+							media_type: imageType,
+							data: buffer.toString("base64"),
 						},
-					],
-					isError: false,
-				};
+					},
+				]);
 			}
 
 			const binaryBlocks: ToolResult["content"] = [];
@@ -93,7 +103,7 @@ function readOne(
 				type: "text",
 				text: `Binary file: ${displayPath} (${buffer.length} bytes)`,
 			});
-			return { blocks: binaryBlocks, isError: false };
+			return ok(binaryBlocks);
 		}
 
 		const content = buffer.toString("utf-8");
@@ -106,14 +116,14 @@ function readOne(
 		const blocks: ToolResult["content"] = [];
 		if (dbNote) blocks.push({ type: "text", text: dbNote });
 		blocks.push({ type: "text", text: hashedContent });
-		return { blocks, isError: false };
+		return ok(blocks);
 	} catch (err) {
 		const error = err as NodeJS.ErrnoException;
 		const text =
 			error?.code === "ENOENT"
 				? `Error: ENOENT: no such file or directory: ${displayPath}`
 				: `Error: ${error?.message || String(err)}`;
-		return { blocks: [{ type: "text", text }], isError: true };
+		return { blocks: [{ type: "text", text }], isError: true, readPaths: [] };
 	}
 }
 
@@ -138,9 +148,11 @@ function readMany(
 		}
 	};
 	let failures = 0;
+	const readPaths: string[] = [];
 	for (const p of paths) {
 		const outcome = readOne(p, cwd, offset, limit);
 		if (outcome.isError) failures++;
+		readPaths.push(...outcome.readPaths);
 		const header = `=== ${p} ===`;
 		const texts: string[] = [];
 		for (const block of outcome.blocks) {
@@ -156,13 +168,31 @@ function readMany(
 		if (texts.length > 0) pending.push([header, ...texts].join("\n"));
 	}
 	flush();
-	return { blocks, isError: failures === paths.length };
+	return { blocks, isError: failures === paths.length, readPaths };
+}
+
+/**
+ * Append newly discovered subtree guidance as one trailing text block. The
+ * walk is bounded by the session root (`sessionCwd`), not the per-call `cwd`
+ * argument: the root's own instruction files are already in the system prompt.
+ */
+function withSubtreeGuidance(
+	result: ToolResult,
+	outcome: ReadOneOutcome,
+	sessionCwd: string,
+	tracker: SubtreeGuidanceTracker,
+): ToolResult {
+	if (outcome.readPaths.length === 0) return result;
+	const guidance = tracker.collect(sessionCwd, outcome.readPaths);
+	if (guidance) result.content.push({ type: "text", text: guidance });
+	return result;
 }
 
 async function readToolImpl(
 	hostname: string,
 	args: Record<string, unknown>,
 	cwd: string,
+	tracker: SubtreeGuidanceTracker,
 ): Promise<ToolResult> {
 	const { file_path, paths, offset, limit } = args as {
 		file_path?: string;
@@ -191,7 +221,7 @@ async function readToolImpl(
 		const outcome = readMany(list as string[], effectiveCwd, offset, limit);
 		const result: ToolResult = { content: [provenance, ...outcome.blocks] };
 		if (outcome.isError) result.isError = true;
-		return result;
+		return withSubtreeGuidance(result, outcome, cwd, tracker);
 	}
 
 	if (!file_path || typeof file_path !== "string") {
@@ -201,7 +231,7 @@ async function readToolImpl(
 	const outcome = readOne(file_path, effectiveCwd, offset, limit);
 	const result: ToolResult = { content: [provenance, ...outcome.blocks] };
 	if (outcome.isError) result.isError = true;
-	return result;
+	return withSubtreeGuidance(result, outcome, cwd, tracker);
 }
 
 export const readTool: ToolHandler = createReadTool("unknown");

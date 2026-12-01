@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
 import { BOUNDLESS_PROVENANCE_PREFIX } from "../../tools/provenance";
+import { SUBTREE_CONTEXT_PREFIX } from "../../tools/subtree-context";
 import { parseMessageContent } from "./message-text";
 import { tildifyPath } from "./path";
 import { stripTerminalControlSequences } from "./terminal-control";
@@ -11,14 +12,21 @@ import { expandTabs } from "./wrap";
 export type ToolUseBlockLite = { name: string; input: Record<string, unknown> };
 export type MessageContent = string | ContentBlock[];
 
-/** Hide provenance only when doing so leaves an operator-visible result. */
+/**
+ * Hide agent-facing metadata blocks — the provenance tag and the trailing
+ * subtree AGENTS.md guidance a read appends — only when doing so leaves an
+ * operator-visible result. Dropping the guidance keeps a read's line count
+ * and syntax-highlighted body about the file actually read.
+ */
 export function withoutBoundlessProvenance(content: MessageContent): MessageContent {
 	if (!Array.isArray(content)) return content;
-	const visible = content.filter(
-		(block) =>
-			block.type !== "text" ||
-			!(block as { text: string }).text.startsWith(BOUNDLESS_PROVENANCE_PREFIX),
-	);
+	const visible = content.filter((block) => {
+		if (block.type !== "text") return true;
+		const text = (block as { text: string }).text;
+		return (
+			!text.startsWith(BOUNDLESS_PROVENANCE_PREFIX) && !text.startsWith(SUBTREE_CONTEXT_PREFIX)
+		);
+	});
 	return visible.length > 0 ? visible : content;
 }
 
