@@ -84,6 +84,14 @@ describe("mapError", () => {
 		const msg = mapError(err, "p").message;
 		expect(msg).toBe("p request failed: Service Unavailable");
 	});
+
+	it("surfaces and preserves a nested transport cause", () => {
+		const cause = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+		const err = Object.assign(new Error("Failed to process successful response"), { cause });
+		const mapped = mapError(err, "bedrock");
+		expect(mapped.message).toContain("socket hang up");
+		expect((mapped as Error & { cause?: unknown }).cause).toBe(err);
+	});
 });
 
 describe("mapError — Gemini Interactions API safety blocks (R-RT15)", () => {

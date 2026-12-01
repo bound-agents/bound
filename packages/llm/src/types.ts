@@ -638,6 +638,11 @@ export class LLMError extends Error {
 	) {
 		super(message);
 		this.name = "LLMError";
+		if (originalError !== undefined) {
+			// Keep the provider's nested transport error visible to the shared
+			// retry classifier, which walks standard Error.cause chains.
+			(this as Error & { cause?: Error }).cause = originalError;
+		}
 	}
 }
 

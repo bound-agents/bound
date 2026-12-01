@@ -31,6 +31,7 @@ export function mapError(err: unknown, provider: string): LLMError {
 				$metadata?: { httpStatusCode?: number };
 				responseHeaders?: Record<string, string>;
 				responseBody?: unknown;
+				cause?: unknown;
 		  }
 		| null
 		| undefined;
@@ -66,10 +67,15 @@ export function mapError(err: unknown, provider: string): LLMError {
 	}
 	const responseDetail = formatResponseBody(e?.responseBody);
 	const baseMessage = formatError(err);
+	const causeDetail = e?.cause !== undefined ? formatError(e.cause, "") : undefined;
+	const causeSuffix =
+		causeDetail && !baseMessage.includes(causeDetail) && !responseDetail?.includes(causeDetail)
+			? ` — ${causeDetail}`
+			: "";
 	const detailedMessage =
 		responseDetail && !baseMessage.includes(responseDetail)
 			? `${provider} request failed: ${baseMessage} — ${responseDetail}`
-			: `${provider} request failed: ${baseMessage}`;
+			: `${provider} request failed: ${baseMessage}${causeSuffix}`;
 	const message =
 		resetsAt !== undefined
 			? `${detailedMessage} (usage limit resets at ${new Date(resetsAt).toISOString()})`

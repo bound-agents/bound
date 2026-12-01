@@ -62,6 +62,19 @@ interface BedrockReasoningConfig {
 	maxReasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max";
 	display?: "omitted" | "summarized";
 }
+
+/** Bedrock Converse rejects maxTokens at its advertised 128000 boundary. */
+const BEDROCK_MAX_OUTPUT_TOKENS = 127_999;
+
+export function clampBedrockMaxOutputTokens(
+	requested: number | undefined,
+	reasoningConfig: BedrockReasoningConfig | undefined,
+): number | undefined {
+	if (requested === undefined) return undefined;
+	const reasoningBudget = reasoningConfig?.budgetTokens ?? 0;
+	return Math.min(requested, Math.max(1, BEDROCK_MAX_OUTPUT_TOKENS - reasoningBudget));
+}
+
 export class BedrockDriver implements LLMBackend {
 	private provider: AmazonBedrockProvider;
 	private model: string;
@@ -207,6 +220,7 @@ export class BedrockDriver implements LLMBackend {
 		const isAnthropicModel = modelId.includes("anthropic");
 		const tools = toToolSet(params.tools);
 		const reasoningConfig = buildReasoningConfig(params, modelId);
+		const maxOutputTokens = clampBedrockMaxOutputTokens(params.max_tokens, reasoningConfig);
 
 		// Build the messages + system anchor for ONE attempt, applying any
 		// cache-field recovery decision for this route: `drop` sends no cachePoint
@@ -272,7 +286,7 @@ export class BedrockDriver implements LLMBackend {
 						messages,
 						allowSystemInMessages: true,
 						...(tools && { tools }),
-						...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+						...(maxOutputTokens && { maxOutputTokens }),
 						// Reasoning requests disallow temperature on Anthropic; only set it
 						// when we're not in thinking mode. Mirrors the old validator gate.
 						...(params.temperature !== undefined &&
