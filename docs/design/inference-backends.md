@@ -147,6 +147,8 @@ class LLMError extends Error {
 
 All drivers throw `LLMError` on connection failures and non-2xx HTTP responses. `retryAfterMs` is populated by `checkHttpError` in `error-utils.ts`, which parses the `Retry-After` header on 429 and 529 responses (converting seconds to milliseconds, defaulting to 60 000 ms if the header is absent or non-numeric). The agent loop passes this value to `modelRouter.recordRouteFailure()` when failing over to another route. `mapError` in `bridge/errors.ts` also parses usage-limit reset times (`x-ratelimit-reset-*` and `anthropic-ratelimit-*-reset` headers, a `resets_at` / `resets_in_seconds` body field, or a "reset at <time>" message) into `LLMError.resetsAt`, appends the reset instant to the message, and uses it as `retryAfterMs` when no `Retry-After` was sent.
 
+When the AI SDK fails while reading a 2xx body (`APICallError("Failed to process successful response", statusCode: 200)`), there is no response body to quote. `mapError` instead appends a bounded summary of the error's `cause` chain (up to three links, `code-or-name: message`), e.g. `Failed to process successful response — ECONNRESET: socket hang up`. The payload embedded in `TypeValidationError` / `JSONParseError` messages (`Value: …` / `Text: …`) is stripped. `classifyRouteError` in `@bound/loop` classifies a 2xx failure as `transport` when the message or cause chain shows a dropped socket or a terminated stream (`ECONNRESET`, `EPIPE`, `UND_ERR_SOCKET`, `terminated`, `Premature close`, `fetch failed`, `AbortError`). Any other 2xx failure, such as a schema or parse error, stays `driver_bug`.
+
 ---
 
 ### OllamaDriver
@@ -222,6 +224,7 @@ const driver = new BedrockDriver({
 - Events are delivered as discriminated objects with camelCase keys: `contentBlockStart` (may carry `start.toolUse`), `contentBlockDelta` (`delta.text`, `delta.toolUse.input`, or `delta.thinking.text`), `contentBlockStop`, and `metadata`.
 - Token usage is reported on the `metadata` event, including `cacheWriteInputTokens` / `cacheReadInputTokens` when prompt caching is active.
 - Tool ids and names are sanitised at the shared AI SDK bridge (see "Shared bridge" above for both layers and the recovery semantics) — not in the driver itself.
+- `clampBedrockMaxOutputTokens` bounds the Converse `inferenceConfig.maxTokens`. Bedrock treats a 128000-token output limit as exclusive (127999 succeeds, 128000 returns HTTP 400), so a request at that limit is sent as 127999. For Anthropic `enabled` thinking, `@ai-sdk/amazon-bedrock` sends `maxTokens = maxOutputTokens + budgetTokens`; the driver lowers the visible-output share so the sum stays at or under the ceiling.
 
 **Capabilities:** streaming, tool use, system prompt, prompt caching, vision, extended thinking.
 

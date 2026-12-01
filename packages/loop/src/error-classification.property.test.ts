@@ -191,4 +191,67 @@ describe("classifyRouteError (#285, R-RT11/R-RT13 partition)", () => {
 		expect(classifyRouteError(err(404))).toBe("driver_bug");
 		expect(classifyRouteError(err(422))).toBe("driver_bug");
 	});
+
+	describe("failed 2xx read (#371)", () => {
+		const failed2xx = (message: string, originalError?: Error) =>
+			new LLMError(message, "test-provider", 200, originalError);
+		const base = "p request failed: Failed to process successful response";
+
+		it("maps a mid-stream socket drop to transport", () => {
+			for (const detail of [
+				"ECONNRESET: socket hang up",
+				"EPIPE: broken pipe",
+				"TypeError: terminated ← UND_ERR_SOCKET: other side closed",
+				"ERR_STREAM_PREMATURE_CLOSE: Premature close",
+				"TypeError: fetch failed",
+			]) {
+				expect(classifyRouteError(failed2xx(`${base} — ${detail}`))).toBe("transport");
+			}
+		});
+
+		it("reads the termination off the original error's cause chain", () => {
+			const original = new Error("Failed to process successful response", {
+				cause: new TypeError("terminated"),
+			});
+			expect(classifyRouteError(failed2xx(base, original))).toBe("transport");
+			const abort = new Error("Failed to process successful response", {
+				cause: Object.assign(new Error("body read"), { name: "AbortError" }),
+			});
+			expect(classifyRouteError(failed2xx(base, abort))).toBe("transport");
+		});
+
+		it("keeps a schema or parse failure on a 2xx body as driver_bug", () => {
+			expect(
+				classifyRouteError(
+					failed2xx(`${base} — AI_TypeValidationError: Type validation failed: Error message: x`),
+				),
+			).toBe("driver_bug");
+			expect(classifyRouteError(failed2xx(base))).toBe("driver_bug");
+		});
+
+		it("ignores termination words inside an embedded Value:/Text: payload", () => {
+			const payloadError = (name: string, message: string) =>
+				Object.assign(new Error(message), { name });
+			const causes = [
+				payloadError(
+					"AI_TypeValidationError",
+					'Type validation failed: Value: {"delta":{"content":"the deploy was aborted"}}.\nError message: expected string, received number',
+				),
+				payloadError(
+					"AI_JSONParseError",
+					'JSON parsing failed: Text: data: {"t":"connection terminated"}.\nError message: Unexpected token',
+				),
+				// Name lost in transit: the message prefix alone still marks a payload link.
+				new Error(
+					'Type validation failed: Value: {"t":"the deploy was aborted, connection terminated"}.\nError message: x',
+				),
+				// A non-AI-SDK link carrying an embedded payload suffix.
+				new Error('decode failed Value: {"t":"connection terminated"}'),
+			];
+			for (const cause of causes) {
+				const original = new Error("Failed to process successful response", { cause });
+				expect(classifyRouteError(failed2xx(base, original))).toBe("driver_bug");
+			}
+		});
+	});
 });
