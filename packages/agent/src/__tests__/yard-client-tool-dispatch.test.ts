@@ -91,7 +91,9 @@ describe("dispatchAwaitableClientTool", () => {
 		expect(events).toHaveLength(1);
 		expect(events[0]?.connectionId).toBeUndefined();
 		const dispatchRow = db
-			.prepare("SELECT status FROM dispatch_queue WHERE message_id = ?")
+			.prepare(
+				"SELECT CASE WHEN claim_state = 'consumed' THEN 'acknowledged' ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+			)
 			.get(events[0]?.entryId) as { status: string };
 		// Inline consumer owns continuation: close the WS handler's re-wake so
 		// another agent loop cannot consume the same result.

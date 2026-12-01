@@ -387,7 +387,7 @@ describe("per-session client tool admission (#315)", () => {
 		const relayedEntry = () =>
 			srv.db
 				.query(
-					"SELECT status FROM dispatch_queue WHERE thread_id = 'aux-2' AND event_type = 'client_tool_call'",
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE json_extract(payload, '$.thread_id') = 'aux-2' AND kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 				)
 				.get() as { status: string } | null;
 		await until(() => relayedEntry() !== null, "relayed call enqueued");

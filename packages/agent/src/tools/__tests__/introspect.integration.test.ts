@@ -1,13 +1,7 @@
 import Database from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import {
-	applyMetricsSchema,
-	applySchema,
-	insertRow,
-	setDurableDispatchEnqueueEnabledForTesting,
-	writeMessageMetadata,
-} from "@bound/core";
+import { applyMetricsSchema, applySchema, insertRow, writeMessageMetadata } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
 import { createIntrospectTool, runIntrospectResponseStamp } from "../introspect";
@@ -25,11 +19,9 @@ describe("introspect tool integration", () => {
 	});
 
 	beforeEach(() => {
-		// These tool contracts inspect the legacy bridge directly; core owns durable-dispatch behavior tests.
-		setDurableDispatchEnqueueEnabledForTesting(false);
 		// Clear all tables
 		db.exec(
-			"DELETE FROM threads; DELETE FROM messages; DELETE FROM dispatch_queue; DELETE FROM change_log; DELETE FROM turns;",
+			"DELETE FROM threads; DELETE FROM messages; DELETE FROM durable_work; DELETE FROM change_log; DELETE FROM turns;",
 		);
 
 		callerThreadId = randomUUID();
@@ -91,9 +83,7 @@ describe("introspect tool integration", () => {
 		};
 	});
 
-	afterEach(() => {
-		setDurableDispatchEnqueueEnabledForTesting(true);
-	});
+	afterEach(() => {});
 
 	afterAll(() => {
 		db.close();
@@ -113,9 +103,11 @@ describe("introspect tool integration", () => {
 			// Allow dispatch to happen
 			await new Promise((r) => setTimeout(r, 50));
 
-			// Query dispatch_queue to extract correlationId
+			// Query the dispatch row to extract correlationId
 			const queueEntry = db
-				.prepare("SELECT event_payload FROM dispatch_queue WHERE thread_id = ?")
+				.prepare(
+					"SELECT json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
 				.get(targetThreadId) as { event_payload: string } | null;
 			expect(queueEntry).not.toBeNull();
 
@@ -176,9 +168,11 @@ describe("introspect tool integration", () => {
 			// Allow dispatch to happen
 			await new Promise((r) => setTimeout(r, 50));
 
-			// Extract correlation ID from dispatch_queue
+			// Extract correlation ID from the dispatch row
 			const queueEntry = db
-				.prepare("SELECT event_payload FROM dispatch_queue WHERE thread_id = ?")
+				.prepare(
+					"SELECT json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
 				.get(targetThreadId) as { event_payload: string } | null;
 			const payload = JSON.parse(queueEntry?.event_payload ?? "");
 			const correlationId = payload.correlation_id;

@@ -14,7 +14,7 @@ import { formatWakeText, reconcileWaitersOnBoot, wakeWaitersForChallenge } from 
 /**
  * Waiter-store + wake tests (R-MO15/R-MO16/R-MO16b). The wake path is exercised
  * through routeNotificationWakeup, which with no client session enqueues locally
- * — we assert the dispatch_queue fence and the waiter consumption bookkeeping.
+ * — we assert the dispatch fence and the waiter consumption bookkeeping.
  */
 
 const SITE = "site-requester";

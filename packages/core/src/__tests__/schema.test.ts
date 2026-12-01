@@ -67,23 +67,23 @@ describe("Database Schema", () => {
 		expect(tableNames).not.toContain("relay_outbox");
 		expect(tableNames).not.toContain("relay_inbox");
 		expect(tableNames).toContain("relay_cycles");
-		expect(tableNames).toContain("dispatch_queue");
+		expect(tableNames).not.toContain("dispatch_queue");
 
 		// FTS5 virtual table + its shadow tables
-		// Still exactly 35 tables (29 base after relay_outbox/relay_inbox retired at
+		// Exactly 34 tables (28 base after dispatch_queue retired; after relay_outbox/relay_inbox retired at
 		// release N+1, mcp_auth_challenges added at MCP OAuth slice 1, routing
 		// preferences split into model_routing_rules/route_drains/model_aliases at
 		// routing slice 3, incl. local-only durable_work, local_flags,
 		// row_state_hashes cache, + 1 FTS5 virtual + 5 FTS5 shadow)
-		expect(tables.length).toBe(35);
+		expect(tables.length).toBe(34);
 
-		// 29 base tables (relay_outbox/relay_inbox retired at release N+1; includes
+		// 28 base tables (relay_outbox/relay_inbox retired at release N+1; includes
 		// local-only row_state_hashes cache, durable_work, and local_flags; +
 		// mcp_auth_challenges at MCP OAuth slice 1; + local-only mcp_auth_waiters at
 		// MCP OAuth slice 3; + model_routing_rules/route_drains/model_aliases at
-		// routing slice 3) + FTS5 virtual table + 5 FTS5 shadow tables = 35
+		// routing slice 3; dispatch_queue retired into durable_work) + FTS5 virtual table + 5 FTS5 shadow tables = 34
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(30); // 29 base + 1 FTS5 virtual table
+		expect(baseTables.length).toBe(29); // 28 base + 1 FTS5 virtual table
 
 		db.close();
 	});
@@ -292,13 +292,13 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		// Still exactly 35 tables (29 base after relay_outbox/relay_inbox retired at
+		// Exactly 34 tables (28 base after dispatch_queue retired; after relay_outbox/relay_inbox retired at
 		// release N+1, mcp_auth_challenges added at MCP OAuth slice 1, routing
 		// preferences split into model_routing_rules/route_drains/model_aliases at
 		// routing slice 3, incl. local-only durable_work, local_flags,
 		// row_state_hashes cache, + 1 FTS5 virtual + 5
 		// FTS5 shadow)
-		expect(tables.length).toBe(35);
+		expect(tables.length).toBe(34);
 
 		db.close();
 	});
@@ -1544,6 +1544,125 @@ describe("memory_fts_update trigger scope", () => {
 		expect(db.query("SELECT count(*) AS n FROM semantic_memory_fts").get()).toEqual({ n: 1 });
 		db.prepare("UPDATE semantic_memory SET deleted = 0 WHERE id = 'm1'").run();
 		expect(db.query("SELECT count(*) AS n FROM semantic_memory_fts").get()).toEqual({ n: 2 });
+		db.close();
+	});
+});
+
+describe("legacy dispatch_queue upgrade migration", () => {
+	it("drains unconsumed dispatch_queue rows into durable_work and drops the table", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		// Recreate the retired table as an upgrading host would carry it.
+		db.run(`CREATE TABLE dispatch_queue (
+			message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+			claimed_by TEXT, event_type TEXT NOT NULL DEFAULT 'user_message', event_payload TEXT,
+			created_at TEXT NOT NULL, modified_at TEXT NOT NULL) STRICT`);
+		db.run(
+			"CREATE INDEX idx_dispatch_queue_pending ON dispatch_queue(thread_id, status) WHERE status = 'pending'",
+		);
+		const at = "2026-01-01T00:00:00.000Z";
+		const insert = db.prepare(
+			"INSERT INTO dispatch_queue VALUES (?, 'thread-1', ?, ?, ?, ?, ?, ?)",
+		);
+		insert.run("msg-user", "pending", null, "user_message", null, at, at);
+		insert.run("msg-notify", "pending", null, "notification", '{"text":"hi"}', at, at);
+		insert.run(
+			"msg-client",
+			"processing",
+			"conn-7",
+			"client_tool_call",
+			'{"call_id":"c1","tool_name":"boundless_read","arguments":{}}',
+			at,
+			at,
+		);
+		insert.run("msg-done", "acknowledged", null, "user_message", null, at, at);
+
+		applySchema(db);
+
+		const rows = db
+			.query(
+				"SELECT id, payload, idempotency_key, claim_state, created_at FROM durable_work WHERE kind = 'dispatch_message' ORDER BY idempotency_key",
+			)
+			.all() as Array<{
+			id: string;
+			payload: string;
+			idempotency_key: string;
+			claim_state: string;
+			created_at: string;
+		}>;
+		expect(rows.map((r) => r.idempotency_key)).toEqual([
+			"client-tool-call:msg-client",
+			"msg-user",
+			"notify:msg-notify",
+		]);
+		for (const row of rows) {
+			expect(row.claim_state).toBe("pending");
+			expect(row.created_at).toBe(at);
+		}
+		const client = rows[0];
+		expect(client?.id).toBe("msg-client");
+		expect(JSON.parse(client?.payload ?? "{}")).toEqual({
+			message_id: "msg-client",
+			thread_id: "thread-1",
+			event_type: "client_tool_call",
+			event_payload: '{"call_id":"c1","tool_name":"boundless_read","arguments":{}}',
+			connection_id: "conn-7",
+		});
+		expect(JSON.parse(rows[2]?.payload ?? "{}").event_payload).toBe('{"text":"hi"}');
+		expect(
+			db
+				.query(
+					"SELECT name FROM sqlite_master WHERE name IN ('dispatch_queue', 'idx_dispatch_queue_pending')",
+				)
+				.all(),
+		).toEqual([]);
+
+		// Idempotent: a re-run with no legacy table is a no-op.
+		applySchema(db);
+		expect(
+			(
+				db
+					.query("SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message'")
+					.get() as {
+					c: number;
+				}
+			).c,
+		).toBe(3);
+		db.close();
+	});
+
+	it("does not copy a legacy row whose durable twin already exists", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		db.run(`CREATE TABLE dispatch_queue (
+			message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+			claimed_by TEXT, event_type TEXT NOT NULL DEFAULT 'user_message', event_payload TEXT,
+			created_at TEXT NOT NULL, modified_at TEXT NOT NULL) STRICT`);
+		const at = "2026-01-01T00:00:00.000Z";
+		db.run(
+			"INSERT INTO dispatch_queue VALUES ('tr-legacy', 'thread-1', 'pending', NULL, 'tool_result', '{\"call_id\":\"call_1\"}', ?, ?)",
+			[at, at],
+		);
+		db.run(
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES ('dw-1', 'local', 'dispatch_message', ?, 'tool-result:thread-1:call_1', 'consumed', 1, ?)`,
+			[
+				JSON.stringify({
+					message_id: "tr-durable",
+					thread_id: "thread-1",
+					event_type: "tool_result",
+					event_payload: '{"call_id":"call_1"}',
+				}),
+				at,
+			],
+		);
+		applySchema(db);
+		expect(
+			db.query("SELECT id, claim_state FROM durable_work WHERE kind = 'dispatch_message'").all(),
+		).toEqual([{ id: "dw-1", claim_state: "consumed" }]);
+		expect(db.query("SELECT name FROM sqlite_master WHERE name = 'dispatch_queue'").all()).toEqual(
+			[],
+		);
 		db.close();
 	});
 });

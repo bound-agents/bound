@@ -44,6 +44,7 @@ import {
 	findUnresolvedBackgroundPlaceholder,
 	hasPendingClientToolCalls,
 	insertRow,
+	listThreadsWithPendingDispatch,
 	resolveDeferredToolResult,
 	resolveRelayConfig,
 	softDelete,
@@ -291,7 +292,7 @@ export interface ResolveDelegationMessageIdResult {
  * reach the agent), and return a real `messages.id` for the claimed batch.
  *
  * This is the notification-injection step of the local turn. Its load-bearing
- * job is the side effect: a notification claim's dispatch_queue id is a
+ * job is the side effect: a notification claim's dispatch message id is a
  * synthetic UUID (from `enqueueNotification`), so the real developer-role
  * message must be written here before assembly so the agent sees it. The
  * returned id maps the batch to a real row (see the result type).
@@ -318,7 +319,7 @@ export function resolveDelegationMessageId(
 			}
 		} else if (firstRealMessageId === undefined) {
 			// enqueueMessage / enqueueToolResult store the real messages.id
-			// in dispatch_queue.message_id, so it's safe to forward verbatim.
+			// in the dispatch payload's message_id, so it's safe to forward verbatim.
 			firstRealMessageId = entry.message_id;
 		}
 	}
@@ -449,7 +450,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	handleMessageTracker.startWatchdog();
 
 	// `maybeCloseTurnIfIdle` lives on the tracker — it's the close-condition
-	// counterpart to `openTurn`/`closeTurn` and shares the dispatch_queue
+	// counterpart to `openTurn`/`closeTurn` and shares the dispatch-row
 	// semantics, so co-locating keeps invariants discoverable. See
 	// `packages/agent/src/handle-message-tracker.ts` and the integration test
 	// `handle-message-tracker.integration.test.ts` for the lifecycle contract.
@@ -846,7 +847,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			//
 			// BACKGROUND (seed stamped with metadata.background_parent): the
 			// dispatcher owns it. aux.invoke(background) enqueued the seed through
-			// dispatch_queue and returned a placeholder to the parent; this branch
+			// the dispatch spool and returned a placeholder to the parent; this branch
 			// runs the capability-scoped AuxAgentLoop over the child thread and
 			// resolves the parent's placeholder on completion. Restart durability is
 			// the ordinary dispatch machinery — bootstrap resets interrupted entries
@@ -1240,14 +1241,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		});
 
 		// Recover: dispatch any threads that have pending entries (from crash recovery)
-		const pendingThreads = appContext.db
-			.prepare(
-				`SELECT DISTINCT thread_id FROM dispatch_queue WHERE status = 'pending'
-				UNION SELECT DISTINCT json_extract(payload, '$.thread_id') AS thread_id FROM durable_work
-				WHERE target_site_id = ? AND kind = 'dispatch_message' AND claim_state = 'pending'`,
-			)
-			.all("local") as Array<{ thread_id: string }>;
-		for (const { thread_id } of pendingThreads) {
+		for (const thread_id of listThreadsWithPendingDispatch(appContext.db)) {
 			appContext.logger.info(`[recovery] Re-dispatching pending messages for thread ${thread_id}`);
 			handleThread(thread_id).catch((err) =>
 				appContext.logger.error("[recovery] Unhandled dispatch error", { error: formatError(err) }),

@@ -9,7 +9,7 @@ import type { TopologyRole } from "./topology";
  * Route a notify/introspect wakeup to the host that should run the woken
  * loop (#91 regression under unified delegation).
  *
- * dispatch_queue is LOCAL-ONLY: enqueueing a notification wakes a loop on
+ * Dispatch (`durable_work` kind `dispatch_message`) is LOCAL-ONLY: enqueueing a notification wakes a loop on
  * whatever host the notify happened to run on. When the target thread's live
  * boundless session — and typically its active loop — is on ANOTHER host,
  * that local enqueue mints a second, detached loop for the same thread:
@@ -22,7 +22,7 @@ import type { TopologyRole } from "./topology";
  * two-loops-per-thread behavior. Under R-UD1 the correct primitive is to
  * route the WAKEUP, not the loop: ship the notification payload to the
  * session host over the relay (kind "notify_wakeup"); that host enqueues
- * into its own dispatch_queue and wakes the thread beside its session.
+ * into its own dispatch spool and wakes the thread beside its session.
  *
  * Routing (mirrors resolveClientSessionHost semantics):
  *   1. live session on a REMOTE host → relay the wakeup there; NO local
@@ -102,7 +102,7 @@ export function routeNotificationWakeup(
 
 /**
  * Receiving-side delivery for a relayed "notify_wakeup": enqueue into THIS
- * host's dispatch_queue and wake the thread. Unconditional by design — see
+ * host's dispatch spool and wake the thread. Unconditional by design — see
  * routeNotificationWakeup's no-ping-pong contract.
  */
 export function deliverNotificationWakeup(

@@ -103,7 +103,7 @@ The unit "one user message → final assistant response, including all tool roun
 
 ### `agent.handle-message`
 
-One per logical message-handling cycle, keyed by `thread_id`. Opened when `handleThread` claims a batch whose trigger is a user message / notification / scheduler tick / webhook. Resumed (NOT reopened) when the trigger is `tool_result`. Closed in `maybeCloseTurn` after `acknowledgeBatch` when the close condition holds: agent loop is terminal (`yielded === false`) AND `dispatch_queue` has zero rows for the thread with `status IN ('pending','processing')`.
+One per logical message-handling cycle, keyed by `thread_id`. Opened when `handleThread` claims a batch whose trigger is a user message / notification / scheduler tick / webhook. Resumed (NOT reopened) when the trigger is `tool_result`. Closed in `maybeCloseTurn` after `acknowledgeBatch` when the close condition holds: agent loop is terminal (`yielded === false`) AND the thread has zero local `dispatch_message` rows in `durable_work` with `claim_state IN ('pending','processing')`.
 
 `client_tool_call` rows are INCLUDED in this count: they sit `pending` from the moment the agent enqueues a client tool until `handleToolResult` flips them to `acknowledged` — exactly the in-flight window that must keep the turn open. Also closed with `status = ERROR` on the catch path of `handleThread.runFn`.
 

@@ -1,11 +1,6 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import {
-	applySchema,
-	insertRow,
-	setDurableDispatchEnqueueEnabledForTesting,
-	softDelete,
-} from "@bound/core";
+import { applySchema, insertRow, softDelete } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
 import { createNotifyTool } from "../notify";
@@ -36,8 +31,6 @@ describe("notify tool", () => {
 	}
 
 	beforeEach(() => {
-		// These tool contracts inspect the legacy bridge directly; core owns durable-dispatch behavior tests.
-		setDurableDispatchEnqueueEnabledForTesting(false);
 		db = new Database(":memory:");
 		applySchema(db);
 		emittedEvents = [];
@@ -65,7 +58,6 @@ describe("notify tool", () => {
 
 	afterEach(() => {
 		db.close();
-		setDurableDispatchEnqueueEnabledForTesting(true);
 	});
 
 	it("enqueues notification for valid thread_id", async () => {
@@ -102,7 +94,9 @@ describe("notify tool", () => {
 		expect(emittedEvents[0].payload).toEqual({ thread_id: "target-thread" });
 
 		const queueEntry = db
-			.prepare("SELECT message_id FROM dispatch_queue WHERE thread_id = ? LIMIT 1")
+			.prepare(
+				"SELECT id FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? LIMIT 1",
+			)
 			.get("target-thread") as { message_id: string } | null;
 		expect(queueEntry).not.toBeNull();
 	});
@@ -135,7 +129,9 @@ describe("notify tool", () => {
 		expect(emittedEvents).toHaveLength(0);
 		expect(
 			db
-				.query("SELECT message_id FROM dispatch_queue WHERE thread_id = ?")
+				.query(
+					"SELECT id FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
 				.get("other-user-target"),
 		).toBeNull();
 	});

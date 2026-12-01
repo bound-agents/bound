@@ -176,7 +176,6 @@ Relay message kinds:
 | `relay_outbox` | Pending relay messages to send to other hosts | Local only |
 | `relay_inbox` | Received relay messages awaiting processing | Local only |
 | `relay_cycles` | Per-cycle relay metrics (latency, success) | Local only |
-| `dispatch_queue` | Local claim queue for thread message dispatch | Local only |
 
 Every write to a synced table also writes to `change_log` via the transactional outbox pattern, ensuring atomic event production. The three relay tables are local-only and use dedicated CRUD helpers (`writeOutbox`, `insertInbox`, `readUnprocessed`, `markProcessed`).
 

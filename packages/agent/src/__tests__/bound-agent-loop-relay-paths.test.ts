@@ -177,7 +177,9 @@ describe("MainAgentLoop deferred client-tool relay (afterToolPersistence)", () =
 		// The client call was enqueued for the live connection and announced.
 		expect(created).toEqual([{ callId: "call-c1", toolName: "client_read_file" }]);
 		const dq = db
-			.query("SELECT status, claimed_by, event_type FROM dispatch_queue WHERE thread_id = ?")
+			.query(
+				"SELECT claim_state AS status, json_extract(payload, '$.connection_id') AS claimed_by, json_extract(payload, '$.event_type') AS event_type FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+			)
 			.all(threadId) as Array<{ status: string; claimed_by: string; event_type: string }>;
 		expect(dq.some((r) => r.claimed_by === "conn-live" && r.status === "pending")).toBe(true);
 	});

@@ -1,9 +1,9 @@
 /**
  * Integration tests for the close-condition contract between
- * `HandleMessageTracker.maybeCloseTurnIfIdle` and the dispatch_queue
+ * `HandleMessageTracker.maybeCloseTurnIfIdle` and the local dispatch rows
  * lifecycle. The unit tests in `handle-message-tracker.test.ts` cover the
  * tracker in isolation; this file exercises the close-condition probe
- * against a real schema'd database with the actual dispatch_queue helpers
+ * against a real schema'd database with the actual dispatch helpers
  * the production code uses.
  *
  * Regression context: the first cut of the close-condition probe excluded
@@ -35,7 +35,7 @@ import {
 } from "@opentelemetry/sdk-trace";
 import { HandleMessageTracker } from "../handle-message-tracker";
 
-describe("HandleMessageTracker.maybeCloseTurnIfIdle (dispatch_queue integration)", () => {
+describe("HandleMessageTracker.maybeCloseTurnIfIdle (dispatch integration)", () => {
 	let exporter: InMemorySpanExporter;
 	let provider: TracerProvider;
 
@@ -64,7 +64,7 @@ describe("HandleMessageTracker.maybeCloseTurnIfIdle (dispatch_queue integration)
 		exporter.reset();
 	});
 
-	it("closes the turn when the dispatch_queue has no pending or processing rows", () => {
+	it("closes the turn when the thread has no pending or processing rows", () => {
 		tracker.openTurn(threadId);
 		const closed = tracker.maybeCloseTurnIfIdle(db, threadId);
 		expect(closed).toBe(true);
@@ -89,7 +89,7 @@ describe("HandleMessageTracker.maybeCloseTurnIfIdle (dispatch_queue integration)
 	it("keeps the turn open while a client_tool_call is pending (regression: don't fragment traces)", () => {
 		tracker.openTurn(threadId);
 		// Simulate the agent loop enqueueing a client tool dispatch. The
-		// resulting dispatch_queue row sits in `pending` until the WS handler
+		// resulting dispatch row sits in `pending` until the WS handler
 		// receives the tool result and calls acknowledgeClientToolCall. Our
 		// close probe MUST treat that row as "work in flight."
 		enqueueClientToolCall(
@@ -160,7 +160,7 @@ describe("HandleMessageTracker.maybeCloseTurnIfIdle (dispatch_queue integration)
 		expect(claimed2[0]?.event_type).toBe("tool_result");
 		acknowledgeBatch(db, claimed2);
 
-		// Now the dispatch_queue is fully drained — turn closes.
+		// Now the dispatch rows are fully drained — turn closes.
 		expect(tracker.maybeCloseTurnIfIdle(db, threadId)).toBe(true);
 		expect(tracker.listOpenTurns()).toEqual([]);
 	});
@@ -176,7 +176,7 @@ describe("HandleMessageTracker.maybeCloseTurnIfIdle (dispatch_queue integration)
 	});
 
 	it("is a no-op when no turn is open for the thread", () => {
-		// Pre-condition: dispatch_queue is empty.
+		// Pre-condition: no dispatch rows.
 		const closed = tracker.maybeCloseTurnIfIdle(db, threadId);
 		// Returns true (idle), but no span is emitted because nothing was open.
 		expect(closed).toBe(true);

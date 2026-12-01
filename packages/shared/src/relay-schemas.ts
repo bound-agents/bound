@@ -28,10 +28,10 @@ export const cancelPayloadSchema = z.object({
 });
 
 // Notification wakeup routed to the thread's live WS-session host (#91
-// regression under unified delegation). `payload` is the dispatch_queue
+// regression under unified delegation). `payload` is the dispatch
 // notification body (proactive/introspect/task_complete shapes) — opaque to
 // the relay; the receiving host enqueues it verbatim into its LOCAL
-// dispatch_queue and wakes the thread beside its session.
+// dispatch spool and wakes the thread beside its session.
 export const notifyWakeupPayloadSchema = z.object({
 	thread_id: z.string().min(1),
 	payload: z.record(z.string(), z.unknown()),

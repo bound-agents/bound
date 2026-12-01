@@ -3,7 +3,6 @@ import {
 	countChangeLogEntries,
 	countSyncStatePeers,
 	getChangeLogHlcAtOffset,
-	pruneAcknowledged,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
 	pruneRelayCycles,
@@ -114,10 +113,6 @@ export function startPruningLoop(
 			}
 
 			const dispatchCutoff = new Date(Date.now() - 3_600_000).toISOString();
-			const dispatchPruned = pruneAcknowledged(db, dispatchCutoff);
-			if (dispatchPruned > 0) {
-				logger?.debug("Pruned dispatch_queue", { count: dispatchPruned });
-			}
 			const durableDispatchPruned = pruneConsumedDurableWork(db, dispatchCutoff);
 			if (durableDispatchPruned > 0) {
 				logger?.debug("Pruned consumed durable_work", { count: durableDispatchPruned });

@@ -136,9 +136,9 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 			// The WS handler persists and acks in one step; the abort lands in the
 			// same tick, before the aux sees the result.
 			persistClientResult("call-A", "real output");
-			db.prepare("UPDATE dispatch_queue SET status = 'acknowledged' WHERE message_id = ?").run(
-				e.entryId,
-			);
+			db.prepare(
+				"UPDATE durable_work SET claim_state = 'consumed', consumed_at = ? WHERE id = ?",
+			).run(new Date().toISOString(), e.entryId);
 			loop.abortNow();
 		});
 
@@ -151,9 +151,9 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 	it("reports a dropped session, not a timeout, when a reaper expires the entry without a result", async () => {
 		const loop = makeLoop();
 		bus.on("client_tool_call:created", (e: { entryId: string }) => {
-			db.prepare("UPDATE dispatch_queue SET status = 'expired' WHERE message_id = ?").run(
-				e.entryId,
-			);
+			db.prepare(
+				"UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = 'client_tool_call expired' WHERE id = ?",
+			).run(new Date().toISOString(), e.entryId);
 		});
 
 		await loop.runDeferred({ id: "call-A", name: "boundless_bash", input: {} });

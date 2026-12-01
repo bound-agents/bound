@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, setDurableDispatchEnqueueEnabledForTesting } from "@bound/core";
+import { applySchema } from "@bound/core";
 import type { ToolContext } from "../../types";
 import { createAuxTool } from "../auxiliary";
 
@@ -16,8 +16,6 @@ describe("Native Aux Tool (invoke slice)", () => {
 	let ctx: ToolContext;
 
 	beforeEach(() => {
-		// These tool contracts inspect the legacy bridge directly; core owns durable-dispatch behavior tests.
-		setDurableDispatchEnqueueEnabledForTesting(false);
 		db = new Database(":memory:");
 		applySchema(db);
 		// Insert a parent thread so findThreadUserAndInterfaceById succeeds
@@ -46,7 +44,6 @@ describe("Native Aux Tool (invoke slice)", () => {
 
 	afterEach(() => {
 		db.close();
-		setDurableDispatchEnqueueEnabledForTesting(true);
 	});
 
 	describe("invoke validation", () => {
@@ -595,8 +592,6 @@ describe("invoke with background: true", () => {
 	let ctx: ToolContext;
 
 	beforeEach(() => {
-		// Background queue assertions inspect the legacy dispatch bridge directly.
-		setDurableDispatchEnqueueEnabledForTesting(false);
 		db = new Database(":memory:");
 		applySchema(db);
 		db.run(
@@ -614,7 +609,6 @@ describe("invoke with background: true", () => {
 
 	afterEach(() => {
 		db.close();
-		setDurableDispatchEnqueueEnabledForTesting(true);
 	});
 
 	it("returns a DeferredToolResult rather than the aux summary", async () => {
@@ -696,7 +690,7 @@ describe("invoke with background: true", () => {
 		});
 	});
 
-	it("enqueues the seed through dispatch_queue for the server dispatcher", async () => {
+	it("enqueues the seed through the dispatch spool for the server dispatcher", async () => {
 		const exec = getExecute(createAuxTool(ctx));
 		await exec({ action: "define", name: "tama", persona: "test" });
 
@@ -711,7 +705,7 @@ describe("invoke with background: true", () => {
 			.get(agent.id) as { id: string };
 		const entry = db
 			.query(
-				"SELECT status, event_type FROM dispatch_queue WHERE thread_id = ? ORDER BY created_at ASC LIMIT 1",
+				"SELECT claim_state AS status, json_extract(payload, '$.event_type') AS event_type FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? ORDER BY created_at ASC LIMIT 1",
 			)
 			.get(thread.id) as { status: string; event_type: string } | null;
 
@@ -798,7 +792,9 @@ describe("invoke with background: true", () => {
 		expect(metadata.background_parent).toBeUndefined();
 
 		const queued = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ?")
+			.query(
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+			)
 			.get(thread.id) as { c: number };
 		expect(queued.c).toBe(0);
 	});

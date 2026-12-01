@@ -417,17 +417,6 @@ const FULL_SCHEMA = `
 	CREATE INDEX IF NOT EXISTS idx_durable_work_claimable ON durable_work(target_site_id, claim_state, created_at) WHERE claim_state = 'pending';
 	CREATE INDEX IF NOT EXISTS idx_durable_work_expiry ON durable_work(expires_at) WHERE expires_at IS NOT NULL;
 
-	CREATE TABLE dispatch_queue (
-		message_id TEXT PRIMARY KEY,
-		thread_id TEXT NOT NULL,
-		status TEXT NOT NULL DEFAULT 'pending',
-		claimed_by TEXT,
-		event_type TEXT NOT NULL DEFAULT 'user_message',
-		event_payload TEXT,
-		created_at TEXT NOT NULL,
-		modified_at TEXT NOT NULL
-	) STRICT;
-
 	CREATE TABLE model_routing_rules (
 		logical_model   TEXT PRIMARY KEY,
 		route_order     TEXT,

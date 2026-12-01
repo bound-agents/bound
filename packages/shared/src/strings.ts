@@ -90,7 +90,7 @@ export function capToolResultContent(content: string): string {
  *
  * Negative `elapsedMs` returns the input unchanged (defensive against
  * clock skew on the WS-deferred client tool path where elapsed is derived
- * from `now - dispatch_queue.created_at` across hosts).
+ * from `now - dispatch created_at` across hosts).
  *
  * Call BEFORE `capToolResultContent` so the universal 256 KiB cap honors
  * the total budget; the middle-cut marker preserves the suffix in the tail.

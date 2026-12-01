@@ -102,16 +102,6 @@ export const BOUND_TABLE_COLUMNS = {
 		total_cost_usd: "real?",
 		turn_count: "integer?",
 	},
-	dispatch_queue: {
-		message_id: "text",
-		thread_id: "text",
-		status: "text",
-		claimed_by: "text?",
-		event_type: "text",
-		event_payload: "text?",
-		created_at: "text",
-		modified_at: "text",
-	},
 	durable_work: {
 		id: "text",
 		target_site_id: "text",

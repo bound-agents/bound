@@ -58,11 +58,6 @@ describe("pruning", () => {
 				expired INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
 			) STRICT;
 
-			CREATE TABLE dispatch_queue (
-				message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-				claimed_by TEXT, event_type TEXT NOT NULL DEFAULT 'user_message', event_payload TEXT,
-				created_at TEXT NOT NULL, modified_at TEXT NOT NULL
-			) STRICT;
 		`);
 	});
 

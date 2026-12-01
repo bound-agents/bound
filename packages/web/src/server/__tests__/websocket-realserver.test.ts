@@ -488,8 +488,8 @@ describe("websocket real-server protocol", () => {
 		const now = new Date().toISOString();
 		srv.db
 			.prepare(
-				`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, created_at, modified_at)
-				 VALUES (?, ?, 'expired', 'client_tool_call', ?, ?, ?)`,
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, last_error, attempt_count, created_at, consumed_at)
+				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', NULL), 'client-tool-call:' || ?1, 'consumed', 'client_tool_call expired', 0, ?4, ?5)`,
 			)
 			.run(
 				crypto.randomUUID(),
@@ -580,7 +580,9 @@ describe("websocket real-server protocol", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0]?.content).toContain("aux gave up");
 		const status = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
+			.query(
+				"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+			)
 			.get(entryId) as { status: string } | null;
 		expect(status?.status).toBe("expired");
 	});
@@ -912,7 +914,9 @@ describe("websocket real-server protocol", () => {
 
 		// Delivery claims the dispatch row for this connection ('processing').
 		const claimed = srv.db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
+			.query(
+				"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+			)
 			.get(entryId) as { status: string } | null;
 		expect(claimed?.status).toBe("processing");
 	});
@@ -1280,7 +1284,9 @@ describe("websocket real-server protocol", () => {
 
 		// Read back the connection id the delivery claimed the dispatch row for.
 		const claimed = srv.db
-			.query("SELECT claimed_by FROM dispatch_queue WHERE message_id = ?")
+			.query(
+				"SELECT json_extract(payload, '$.connection_id') AS claimed_by FROM durable_work WHERE id = ?",
+			)
 			.get(entryId) as { claimed_by: string | null } | null;
 		const holderConnId = claimed?.claimed_by;
 		expect(typeof holderConnId).toBe("string");

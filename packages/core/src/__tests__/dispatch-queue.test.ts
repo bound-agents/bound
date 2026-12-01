@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,27 +8,36 @@ import {
 	acknowledgeBatch,
 	acknowledgeClientToolCall,
 	acknowledgeToolResultForCall,
+	assignQueuedClientToolCallConnection,
 	CLIENT_TOOL_CALL,
 	cancelClientToolCalls,
 	claimPending,
 	claimPendingNotifications,
+	countProcessingClientToolCallsForConnection,
 	enqueueClientToolCall,
 	enqueueMessage,
 	enqueueNotification,
 	enqueueToolResult,
+	expireClientToolCallIfInFlight,
 	expireClientToolCalls,
 	expireClientToolCallsForConnection,
+	findClientToolCallEntry,
+	getClientToolCallStatus,
 	getPendingClientToolCalls,
+	hasExpiredClientToolCall,
+	hasInFlightClientToolCallsForConnection,
 	hasPending,
 	hasPendingClientToolCalls,
-	pruneAcknowledged,
-	resetProcessing,
-	resetProcessingForThread,
+	listQueuedClientToolCallsForConnection,
+	listThreadsWithPendingClientToolCalls,
+	listThreadsWithPendingDispatch,
+	resetProcessingClientToolCalls,
+	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,
-	setDurableDispatchEnqueueEnabledForTesting,
 	TOOL_RESULT,
 	updateClaimedBy,
 } from "../dispatch";
+import { resetProcessingDurableWork } from "../durable-work";
 import { findBackgroundPlaceholderDeliveryState } from "../repositories/messages";
 import { applySchema } from "../schema";
 
@@ -40,7 +48,6 @@ beforeEach(() => {
 	dbPath = join(tmpdir(), `bound-test-${randomBytes(4).toString("hex")}.db`);
 	db = createDatabase(dbPath);
 	applySchema(db);
-	setDurableDispatchEnqueueEnabledForTesting(false);
 });
 
 afterEach(() => {
@@ -52,1268 +59,557 @@ afterEach(() => {
 	}
 });
 
-describe("dispatch_queue schema", () => {
-	it("dispatch_queue table exists after applySchema", () => {
-		const tables = db
-			.query("SELECT name FROM sqlite_master WHERE type='table' AND name='dispatch_queue'")
-			.all() as Array<{ name: string }>;
-		expect(tables).toHaveLength(1);
-	});
+interface DispatchRow {
+	id: string;
+	message_id: string;
+	thread_id: string;
+	event_type: string;
+	event_payload: string | null;
+	connection_id: string | null;
+	claim_state: string;
+	idempotency_key: string;
+}
 
-	it("supports INSERT and SELECT on dispatch_queue", () => {
-		const msgId = randomUUID();
-		const threadId = randomUUID();
-		const now = new Date().toISOString();
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?)",
-			[msgId, threadId, now, now],
-		);
+/** Every local dispatch row for a thread (optionally one event type), oldest first. */
+function rowsFor(threadId: string, eventType?: string): DispatchRow[] {
+	return (
+		db
+			.query(
+				"SELECT id, payload, claim_state, idempotency_key FROM durable_work WHERE kind = 'dispatch_message' AND target_site_id = 'local' AND json_extract(payload, '$.thread_id') = ? ORDER BY created_at, rowid",
+			)
+			.all(threadId) as Array<{
+			id: string;
+			payload: string;
+			claim_state: string;
+			idempotency_key: string;
+		}>
+	)
+		.map((row) => {
+			const payload = JSON.parse(row.payload) as Omit<
+				DispatchRow,
+				"id" | "claim_state" | "idempotency_key"
+			>;
+			return {
+				id: row.id,
+				message_id: payload.message_id,
+				thread_id: payload.thread_id,
+				event_type: payload.event_type,
+				event_payload: payload.event_payload,
+				connection_id: payload.connection_id ?? null,
+				claim_state: row.claim_state,
+				idempotency_key: row.idempotency_key,
+			};
+		})
+		.filter((row) => eventType === undefined || row.event_type === eventType);
+}
 
-		const row = db.query("SELECT * FROM dispatch_queue WHERE message_id = ?").get(msgId) as {
-			message_id: string;
-			status: string;
-		} | null;
-		expect(row).not.toBeNull();
-		expect(row?.status).toBe("pending");
+function stateOf(messageId: string): string | undefined {
+	const row = db
+		.query(
+			"SELECT claim_state FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.message_id') = ?",
+		)
+		.get(messageId) as { claim_state: string } | null;
+	return row?.claim_state;
+}
+
+/** Seed a client tool call row directly, for aged/processing fixtures. */
+function seedClientCall(opts: {
+	threadId: string;
+	state: "pending" | "processing";
+	createdAt: string;
+	claimedAt?: string | null;
+	connectionId?: string;
+	payload?: Record<string, unknown>;
+}): string {
+	const id = randomUUID();
+	db.run(
+		`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, claimed_at, attempt_count, created_at)
+		 VALUES (?, 'local', 'dispatch_message', ?, ?, ?, ?, 0, ?)`,
+		[
+			id,
+			JSON.stringify({
+				message_id: id,
+				thread_id: opts.threadId,
+				event_type: CLIENT_TOOL_CALL,
+				event_payload: JSON.stringify(
+					opts.payload ?? { call_id: `call-${id}`, tool_name: "search", arguments: {} },
+				),
+				connection_id: opts.connectionId ?? "conn",
+			}),
+			`client-tool-call:${id}`,
+			opts.state,
+			opts.state === "processing" ? (opts.claimedAt ?? opts.createdAt) : null,
+			opts.createdAt,
+		],
+	);
+	return id;
+}
+
+const toolPayload = { call_id: "call-456", tool_name: "search", arguments: { query: "test" } };
+const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
+
+describe("dispatch storage", () => {
+	it("has no legacy dispatch_queue table after applySchema", () => {
+		expect(
+			db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='dispatch_queue'").all(),
+		).toEqual([]);
 	});
 });
 
 describe("enqueueMessage", () => {
-	it("inserts a pending entry into dispatch_queue", () => {
+	it("writes a pending local dispatch_message keyed on the message id", () => {
 		const msgId = randomUUID();
 		const threadId = randomUUID();
-
 		enqueueMessage(db, msgId, threadId);
-
-		const row = db.query("SELECT * FROM dispatch_queue WHERE message_id = ?").get(msgId) as {
-			message_id: string;
-			thread_id: string;
-			status: string;
-		} | null;
-		expect(row).not.toBeNull();
-		expect(row?.thread_id).toBe(threadId);
-		expect(row?.status).toBe("pending");
+		const [row] = rowsFor(threadId);
+		expect(row?.message_id).toBe(msgId);
+		expect(row?.event_type).toBe("user_message");
+		expect(row?.claim_state).toBe("pending");
+		expect(row?.idempotency_key).toBe(msgId);
 	});
 
-	it("is idempotent — duplicate message_id does not throw", () => {
+	it("is idempotent — a duplicate message id is one row", () => {
 		const msgId = randomUUID();
 		const threadId = randomUUID();
-
 		enqueueMessage(db, msgId, threadId);
-		enqueueMessage(db, msgId, threadId); // should not throw
+		enqueueMessage(db, msgId, threadId);
+		expect(rowsFor(threadId)).toHaveLength(1);
+	});
 
-		const count = db
-			.query("SELECT COUNT(*) as c FROM dispatch_queue WHERE message_id = ?")
-			.get(msgId) as { c: number };
-		expect(count.c).toBe(1);
+	it("keeps the consumed idempotency fence", () => {
+		const threadId = randomUUID();
+		const messageId = randomUUID();
+		enqueueMessage(db, messageId, threadId);
+		acknowledgeBatch(db, claimPending(db, threadId, "host-1"));
+		expect(stateOf(messageId)).toBe("consumed");
+		enqueueMessage(db, messageId, threadId);
+		expect(rowsFor(threadId)).toHaveLength(1);
 	});
 });
 
 describe("hasPending", () => {
-	it("returns true when pending messages exist for thread", () => {
-		const threadId = randomUUID();
-		const msgId = randomUUID();
-
-		enqueueMessage(db, msgId, threadId);
-
-		expect(hasPending(db, threadId)).toBe(true);
-	});
-
-	it("returns false when no pending messages exist", () => {
+	it("tracks pending executor rows only", () => {
 		const threadId = randomUUID();
 		expect(hasPending(db, threadId)).toBe(false);
-	});
-
-	it("returns false when all messages are processing", () => {
-		const threadId = randomUUID();
-		const siteId = randomBytes(8).toString("hex");
-		const msgId = randomUUID();
-
-		enqueueMessage(db, msgId, threadId);
-		claimPending(db, threadId, siteId);
-
+		enqueueMessage(db, randomUUID(), threadId);
+		expect(hasPending(db, threadId)).toBe(true);
+		claimPending(db, threadId, "host-1");
 		expect(hasPending(db, threadId)).toBe(false);
 	});
 
 	// Regression: a pending client_tool_call row must NOT make hasPending true,
-	// because claimPending skips them. Otherwise the executor drain loop spins
-	// (hasPending=true → claim=[] → hasPending=true → ...), pegging CPU at 100%.
+	// because claimPending skips them. Otherwise the executor drain loop spins.
 	it("returns false when only pending entry is a client_tool_call (drain-loop spin regression)", () => {
 		const threadId = randomUUID();
-		enqueueClientToolCall(
-			db,
-			threadId,
-			{ call_id: "call-1", tool_name: "boundless_read", arguments: {} },
-			"ws-conn-1",
-		);
-
+		enqueueClientToolCall(db, threadId, toolPayload, "ws-conn-1");
 		expect(hasPending(db, threadId)).toBe(false);
-	});
-
-	it("returns true for a regular pending message even when a client_tool_call is also pending", () => {
-		const threadId = randomUUID();
-		enqueueClientToolCall(
-			db,
-			threadId,
-			{ call_id: "call-1", tool_name: "boundless_read", arguments: {} },
-			"ws-conn-1",
-		);
 		enqueueMessage(db, randomUUID(), threadId);
-
 		expect(hasPending(db, threadId)).toBe(true);
 	});
 });
 
 describe("claimPending", () => {
-	it("returns pending messages for a thread and marks them processing", () => {
-		const threadId = randomUUID();
-		const msg1 = randomUUID();
-		const msg2 = randomUUID();
-
-		enqueueMessage(db, msg1, threadId);
-		enqueueMessage(db, msg2, threadId);
-
-		const claimed = claimPending(db, threadId, "host-1");
-
-		expect(claimed).toHaveLength(2);
-		expect(claimed.map((r) => r.message_id).sort()).toEqual([msg1, msg2].sort());
-
-		// All should be processing now
-		const rows = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE thread_id = ?")
-			.all(threadId) as Array<{ status: string; claimed_by: string | null }>;
-		for (const row of rows) {
-			expect(row.status).toBe("processing");
-			expect(row.claimed_by).toBe("host-1");
-		}
-	});
-
-	it("returns empty array when no pending messages exist", () => {
-		const threadId = randomUUID();
-		const claimed = claimPending(db, threadId, "host-1");
-		expect(claimed).toHaveLength(0);
-	});
-
-	it("does not claim messages from other threads", () => {
+	it("claims pending rows for one thread under claim tokens", () => {
 		const thread1 = randomUUID();
 		const thread2 = randomUUID();
 		const msg1 = randomUUID();
 		const msg2 = randomUUID();
-
+		const other = randomUUID();
 		enqueueMessage(db, msg1, thread1);
-		enqueueMessage(db, msg2, thread2);
+		enqueueMessage(db, msg2, thread1);
+		enqueueMessage(db, other, thread2);
 
 		const claimed = claimPending(db, thread1, "host-1");
-		expect(claimed).toHaveLength(1);
-		expect(claimed[0].message_id).toBe(msg1);
-
-		// thread2's message should still be pending
-		const row = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(msg2) as {
-			status: string;
-		};
-		expect(row.status).toBe("pending");
+		expect(claimed.map((r) => r.message_id).sort()).toEqual([msg1, msg2].sort());
+		for (const entry of claimed) {
+			expect(entry.status).toBe("processing");
+			expect(entry.claimed_by).toBe("host-1");
+			expect(entry.durable_claim_token).toBeTruthy();
+		}
+		expect(rowsFor(thread1).map((r) => r.claim_state)).toEqual(["processing", "processing"]);
+		expect(stateOf(other)).toBe("pending");
+		expect(claimPending(db, randomUUID(), "host-1")).toEqual([]);
 	});
-});
 
-describe("resetProcessingForThread", () => {
-	it("only resets processing entries for the specified thread", () => {
-		const thread1 = randomUUID();
-		const thread2 = randomUUID();
-		const msg1 = randomUUID();
-		const msg2 = randomUUID();
+	it("skips client_tool_call entries and claims user messages and notifications", () => {
+		const threadId = randomUUID();
+		const userMsgId = randomUUID();
+		enqueueMessage(db, userMsgId, threadId);
+		enqueueNotification(db, threadId, { type: "advisory" });
+		const callId = enqueueClientToolCall(db, threadId, toolPayload, "ws-conn-123");
 
-		enqueueMessage(db, msg1, thread1);
-		enqueueMessage(db, msg2, thread2);
-		claimPending(db, thread1, "host-1");
-		claimPending(db, thread2, "host-1");
-
-		// Both are processing
-		expect(
-			(
-				db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(msg1) as {
-					status: string;
-				}
-			).status,
-		).toBe("processing");
-		expect(
-			(
-				db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(msg2) as {
-					status: string;
-				}
-			).status,
-		).toBe("processing");
-
-		// Reset only thread1
-		const count = resetProcessingForThread(db, thread1);
-		expect(count).toBe(1);
-
-		// thread1 is pending, thread2 is still processing
-		expect(
-			(
-				db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(msg1) as {
-					status: string;
-				}
-			).status,
-		).toBe("pending");
-		expect(
-			(
-				db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(msg2) as {
-					status: string;
-				}
-			).status,
-		).toBe("processing");
+		const claimed = claimPending(db, threadId, "host-1");
+		expect(claimed.map((c) => c.event_type).sort()).toEqual(["notification", "user_message"]);
+		expect(getClientToolCallStatus(db, callId)).toBe("pending");
 	});
 });
 
 describe("acknowledgeBatch", () => {
-	it("marks processing messages as acknowledged", () => {
+	it("consumes claimed entries under their claim tokens", () => {
+		const threadId = randomUUID();
+		enqueueMessage(db, randomUUID(), threadId);
+		enqueueMessage(db, randomUUID(), threadId);
+		acknowledgeBatch(db, claimPending(db, threadId, "host-1"));
+		expect(rowsFor(threadId).map((r) => r.claim_state)).toEqual(["consumed", "consumed"]);
+	});
+
+	it("consumes in-flight executor rows by bare message id", () => {
 		const threadId = randomUUID();
 		const msg1 = randomUUID();
 		const msg2 = randomUUID();
-
 		enqueueMessage(db, msg1, threadId);
 		enqueueMessage(db, msg2, threadId);
 		claimPending(db, threadId, "host-1");
-
-		acknowledgeBatch(db, [msg1, msg2]);
-
-		const rows = db
-			.query("SELECT status FROM dispatch_queue WHERE thread_id = ?")
-			.all(threadId) as Array<{ status: string }>;
-		for (const row of rows) {
-			expect(row.status).toBe("acknowledged");
-		}
+		acknowledgeBatch(db, [msg1]);
+		expect(stateOf(msg1)).toBe("consumed");
+		expect(stateOf(msg2)).toBe("processing");
 	});
 });
 
-describe("resetProcessing", () => {
-	it("resets all processing entries back to pending", () => {
-		const threadId = randomUUID();
+describe("resetProcessingDurableDispatchForThread", () => {
+	it("only resets the given thread's executor claims, never client tool calls", () => {
+		const thread1 = randomUUID();
+		const thread2 = randomUUID();
 		const msg1 = randomUUID();
+		const msg2 = randomUUID();
+		enqueueMessage(db, msg1, thread1);
+		enqueueMessage(db, msg2, thread2);
+		const callId = enqueueClientToolCall(db, thread1, toolPayload, "conn-1");
+		updateClaimedBy(db, callId, "conn-1");
+		claimPending(db, thread1, "host-1");
+		claimPending(db, thread2, "host-1");
 
-		enqueueMessage(db, msg1, threadId);
-		claimPending(db, threadId, "host-1");
-
-		const count = resetProcessing(db);
-
-		expect(count).toBe(1);
-
-		const row = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE message_id = ?")
-			.get(msg1) as { status: string; claimed_by: string | null };
-		expect(row.status).toBe("pending");
-		expect(row.claimed_by).toBeNull();
-	});
-
-	it("does not touch acknowledged entries", () => {
-		const threadId = randomUUID();
-		const msg1 = randomUUID();
-
-		enqueueMessage(db, msg1, threadId);
-		claimPending(db, threadId, "host-1");
-		acknowledgeBatch(db, [msg1]);
-
-		const count = resetProcessing(db);
-		expect(count).toBe(0);
-
-		const row = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(msg1) as {
-			status: string;
-		};
-		expect(row.status).toBe("acknowledged");
-	});
-});
-
-describe("pruneAcknowledged", () => {
-	it("removes acknowledged entries older than the cutoff", () => {
-		const threadId = randomUUID();
-		const msg1 = randomUUID();
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString(); // 2 hours ago
-
-		// Insert directly with old timestamps to simulate aged entry
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, created_at, modified_at) VALUES (?, ?, 'acknowledged', ?, ?)",
-			[msg1, threadId, oldTime, oldTime],
-		);
-
-		const cutoff = new Date(Date.now() - 3600_000).toISOString(); // 1 hour ago
-		const pruned = pruneAcknowledged(db, cutoff);
-
-		expect(pruned).toBe(1);
-
-		const row = db.query("SELECT * FROM dispatch_queue WHERE message_id = ?").get(msg1);
-		expect(row).toBeNull();
-	});
-
-	it("does not prune recent acknowledged entries", () => {
-		const threadId = randomUUID();
-		const msg1 = randomUUID();
-
-		enqueueMessage(db, msg1, threadId);
-		claimPending(db, threadId, "host-1");
-		acknowledgeBatch(db, [msg1]);
-
-		const cutoff = new Date(Date.now() - 3600_000).toISOString();
-		const pruned = pruneAcknowledged(db, cutoff);
-
-		expect(pruned).toBe(0);
+		expect(resetProcessingDurableDispatchForThread(db, thread1)).toBe(1);
+		expect(stateOf(msg1)).toBe("pending");
+		expect(stateOf(msg2)).toBe("processing");
+		expect(getClientToolCallStatus(db, callId)).toBe("processing");
 	});
 });
 
 describe("enqueueNotification", () => {
-	it("inserts a pending entry with event_type and event_payload", () => {
+	it("writes a pending notification row with its payload", () => {
 		const threadId = randomUUID();
 		const payload = { type: "task_complete", task_id: "abc", task_name: "Daily summary" };
-
 		const entryId = enqueueNotification(db, threadId, payload);
-
-		const row = db.query("SELECT * FROM dispatch_queue WHERE message_id = ?").get(entryId) as {
-			message_id: string;
-			thread_id: string;
-			status: string;
-			event_type: string;
-			event_payload: string;
-		} | null;
-
-		expect(row).not.toBeNull();
-		expect(row?.thread_id).toBe(threadId);
-		expect(row?.status).toBe("pending");
+		const [row] = rowsFor(threadId);
+		expect(row?.message_id).toBe(entryId);
 		expect(row?.event_type).toBe("notification");
+		expect(row?.claim_state).toBe("pending");
+		expect(row?.idempotency_key).toBe(`notify:${entryId}`);
 		expect(JSON.parse(row?.event_payload ?? "{}")).toEqual(payload);
-	});
-
-	it("deduplicates relay notifications with the sender-derived key", () => {
-		const threadId = randomUUID();
-		const key = "notify-wakeup:sender-stable-key";
-		const first = enqueueNotification(db, threadId, { type: "task_complete" }, key);
-		const second = enqueueNotification(db, threadId, { type: "task_complete" }, key);
-		expect(second).toBe(first);
-		const count = db
-			.query("SELECT COUNT(*) AS n FROM dispatch_queue WHERE message_id = ?")
-			.get(key) as { n: number };
-		expect(count.n).toBe(1);
-	});
-
-	it("triggers hasPending for the thread", () => {
-		const threadId = randomUUID();
-
-		expect(hasPending(db, threadId)).toBe(false);
-		enqueueNotification(db, threadId, { type: "test" });
 		expect(hasPending(db, threadId)).toBe(true);
 	});
 
-	it("is claimed alongside user messages", () => {
+	it("uses the sender-derived key verbatim so duplicate wakeups share one row", () => {
 		const threadId = randomUUID();
-		const msgId = randomUUID();
-
-		enqueueMessage(db, msgId, threadId);
-		enqueueNotification(db, threadId, { type: "advisory_created" });
-
-		const claimed = claimPending(db, threadId, "host-1");
-		expect(claimed).toHaveLength(2);
-	});
-
-	it("default enqueueMessage has event_type user_message", () => {
-		const threadId = randomUUID();
-		const msgId = randomUUID();
-
-		enqueueMessage(db, msgId, threadId);
-
-		const row = db
-			.query("SELECT event_type FROM dispatch_queue WHERE message_id = ?")
-			.get(msgId) as {
-			event_type: string;
-		} | null;
-
-		expect(row?.event_type).toBe("user_message");
+		const key = `notify:${randomUUID()}`;
+		const first = enqueueNotification(db, threadId, { type: "relay-notify" }, key);
+		const second = enqueueNotification(db, threadId, { type: "dispatch-notify" }, key);
+		expect(second).toBe(first);
+		expect(rowsFor(threadId).map((r) => r.idempotency_key)).toEqual([key]);
 	});
 });
 
 describe("enqueueClientToolCall", () => {
-	it("inserts a pending entry with client_tool_call event_type and payload", () => {
+	it("writes a pending row whose id is the entry id and whose payload carries connection_id", () => {
 		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId);
-
-		const row = db.query("SELECT * FROM dispatch_queue WHERE message_id = ?").get(entryId) as {
-			message_id: string;
-			thread_id: string;
-			status: string;
-			event_type: string;
-			event_payload: string;
-			claimed_by: string | null;
-		} | null;
-
-		expect(row).not.toBeNull();
-		expect(row?.thread_id).toBe(threadId);
-		expect(row?.status).toBe("pending");
+		const entryId = enqueueClientToolCall(db, threadId, toolPayload, "ws-conn-123");
+		const [row] = rowsFor(threadId);
+		expect(row?.id).toBe(entryId);
+		expect(row?.message_id).toBe(entryId);
 		expect(row?.event_type).toBe(CLIENT_TOOL_CALL);
-		expect(row?.claimed_by).toBe(connectionId);
-		expect(JSON.parse(row?.event_payload ?? "{}")).toEqual(payload);
+		expect(row?.connection_id).toBe("ws-conn-123");
+		expect(row?.claim_state).toBe("pending");
+		expect(row?.idempotency_key).toBe(`client-tool-call:${entryId}`);
+		expect(JSON.parse(row?.event_payload ?? "{}")).toEqual(toolPayload);
+
+		const entry = findClientToolCallEntry(db, entryId);
+		expect(entry?.status).toBe("pending");
+		expect(entry?.claimed_by).toBe("ws-conn-123");
+		expect(entry?.thread_id).toBe(threadId);
+		expect(findClientToolCallEntry(db, randomUUID())).toBeNull();
+		expect(getClientToolCallStatus(db, randomUUID())).toBeNull();
 	});
 });
 
 describe("enqueueToolResult", () => {
-	it("inserts a pending entry with tool_result event_type", () => {
+	it("writes a pending tool_result row", () => {
 		const threadId = randomUUID();
-		const callId = "call-789";
-
-		const entryId = enqueueToolResult(db, threadId, callId);
-
-		const row = db.query("SELECT * FROM dispatch_queue WHERE message_id = ?").get(entryId) as {
-			message_id: string;
-			thread_id: string;
-			status: string;
-			event_type: string;
-			event_payload: string;
-		} | null;
-
-		expect(row).not.toBeNull();
-		expect(row?.thread_id).toBe(threadId);
-		expect(row?.status).toBe("pending");
+		const entryId = enqueueToolResult(db, threadId, "call-789");
+		const [row] = rowsFor(threadId);
+		expect(row?.message_id).toBe(entryId);
 		expect(row?.event_type).toBe(TOOL_RESULT);
-		expect(JSON.parse(row?.event_payload ?? "{}")).toEqual({ call_id: callId });
+		expect(row?.idempotency_key).toBe(`tool-result:${threadId}:call-789`);
+		expect(JSON.parse(row?.event_payload ?? "{}")).toEqual({ call_id: "call-789" });
 	});
 
-	// R-UD9 / AC.7c — re-driving the same (thread_id, call_id) is a no-op so a
-	// relayed client_result retry cannot double-enqueue or double-execute.
-	it("is idempotent on (thread_id, call_id): a second enqueue is a no-op", () => {
+	// R-UD9 / AC.7c — re-driving the same (thread_id, call_id) is a no-op.
+	it("is idempotent on (thread_id, call_id)", () => {
 		const threadId = randomUUID();
-		const callId = "call-dup";
-
-		const firstId = enqueueToolResult(db, threadId, callId);
-		const secondId = enqueueToolResult(db, threadId, callId);
-
-		// Same entry id returned, and exactly ONE row exists for this pair.
-		expect(secondId).toBe(firstId);
-		const count = db
-			.query(
-				"SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND event_type = ? AND event_payload = ?",
-			)
-			.get(threadId, TOOL_RESULT, JSON.stringify({ call_id: callId })) as { c: number };
-		expect(count.c).toBe(1);
-	});
-
-	// Regression: boundless reuses call_1, call_2, …
-	// every turn, so a call_id is NOT unique across a thread's lifetime — only
-	// within one turn. The idempotency guard must dedup only while a re-drive is
-	// still in flight (pending/processing). Once the re-drive row has been consumed
-	// (acknowledged), a later turn reusing the same call_id must enqueue a FRESH
-	// row — otherwise the loop never gets its wakeup and the thread stalls one
-	// message per turn until a user message forces it forward.
-	it("re-enqueues a reused call_id after the prior re-drive was acknowledged", () => {
-		const threadId = randomUUID();
-		const callId = "call_1";
-
-		// Turn N: enqueue + consume (claim → acknowledge) the re-drive.
-		const firstId = enqueueToolResult(db, threadId, callId);
-		acknowledgeBatch(db, [firstId]);
-
-		// Turn N+1: same call_id comes back. Must be a NEW pending row, not a no-op.
-		const secondId = enqueueToolResult(db, threadId, callId);
-
-		expect(secondId).not.toBe(firstId);
-		const pending = db
-			.query(
-				"SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND event_type = ? AND status = 'pending'",
-			)
-			.get(threadId, TOOL_RESULT) as { c: number };
-		expect(pending.c).toBe(1);
+		const firstId = enqueueToolResult(db, threadId, "call-dup");
+		expect(enqueueToolResult(db, threadId, "call-dup")).toBe(firstId);
+		expect(rowsFor(threadId, TOOL_RESULT)).toHaveLength(1);
 	});
 
 	it("distinguishes different call_ids and different threads", () => {
 		const threadA = randomUUID();
 		const threadB = randomUUID();
-
 		const a1 = enqueueToolResult(db, threadA, "call-1");
-		const a2 = enqueueToolResult(db, threadA, "call-2"); // different call → new row
-		const b1 = enqueueToolResult(db, threadB, "call-1"); // different thread → new row
-
-		expect(a1).not.toBe(a2);
-		expect(a1).not.toBe(b1);
-		const total = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE event_type = ?")
-			.get(TOOL_RESULT) as { c: number };
-		expect(total.c).toBe(3);
+		const a2 = enqueueToolResult(db, threadA, "call-2");
+		const b1 = enqueueToolResult(db, threadB, "call-1");
+		expect(new Set([a1, a2, b1]).size).toBe(3);
 	});
 });
 
-describe("acknowledgeClientToolCall", () => {
-	it("transitions status from pending to acknowledged", () => {
+describe("client tool call lifecycle", () => {
+	it("acknowledges an in-flight call exactly once", () => {
 		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId);
-
-		let row = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(entryId) as {
-			status: string;
-		};
-		expect(row.status).toBe("pending");
-
+		const entryId = enqueueClientToolCall(db, threadId, toolPayload, "conn");
 		acknowledgeClientToolCall(db, entryId);
-
-		row = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(entryId) as {
-			status: string;
-		};
-		expect(row.status).toBe("acknowledged");
-	});
-
-	it("is idempotent when called on already-acknowledged entry", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId);
+		expect(getClientToolCallStatus(db, entryId)).toBe("acknowledged");
 		acknowledgeClientToolCall(db, entryId);
-		acknowledgeClientToolCall(db, entryId); // Should not throw
-
-		const row = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(entryId) as {
-			status: string;
-		};
-		expect(row.status).toBe("acknowledged");
-	});
-});
-
-describe("claimPending with client_tool_call filtering", () => {
-	it("skips client_tool_call entries and only claims other types", () => {
-		const threadId = randomUUID();
-		const userMsgId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const toolPayload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		enqueueMessage(db, userMsgId, threadId);
-		enqueueClientToolCall(db, threadId, toolPayload, connectionId);
-
-		const claimed = claimPending(db, threadId, "host-1");
-
-		expect(claimed).toHaveLength(1);
-		expect(claimed[0].message_id).toBe(userMsgId);
-		expect(claimed[0].event_type).toBe("user_message");
-
-		// client_tool_call should still be pending
-		const toolCall = db
-			.query("SELECT status FROM dispatch_queue WHERE event_type = ?")
-			.get(CLIENT_TOOL_CALL) as { status: string };
-		expect(toolCall.status).toBe("pending");
-	});
-
-	it("claims user_message and notification but not client_tool_call from same thread", () => {
-		const threadId = randomUUID();
-		const userMsgId = randomUUID();
-		const notifPayload = { type: "advisory" };
-		const connectionId = "ws-conn-123";
-		const toolPayload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		enqueueMessage(db, userMsgId, threadId);
-		enqueueNotification(db, threadId, notifPayload);
-		enqueueClientToolCall(db, threadId, toolPayload, connectionId);
-
-		const claimed = claimPending(db, threadId, "host-1");
-
-		expect(claimed).toHaveLength(2);
-		expect(claimed.map((c) => c.event_type).sort()).toEqual(
-			["notification", "user_message"].sort(),
-		);
-	});
-});
-
-describe("hasPendingClientToolCalls", () => {
-	it("returns true when pending client_tool_call entries exist", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
+		expect(getClientToolCallStatus(db, entryId)).toBe("acknowledged");
+		expect(stateOf(entryId)).toBe("consumed");
 		expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
-		enqueueClientToolCall(db, threadId, payload, connectionId);
+	});
+
+	it("expireClientToolCallIfInFlight wins only against an in-flight call", () => {
+		const threadId = randomUUID();
+		const acked = enqueueClientToolCall(db, threadId, toolPayload, "conn");
+		acknowledgeClientToolCall(db, acked);
+		expect(expireClientToolCallIfInFlight(db, acked)).toBe(false);
+		expect(getClientToolCallStatus(db, acked)).toBe("acknowledged");
+
+		const live = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "c2" }, "conn");
+		expect(expireClientToolCallIfInFlight(db, live)).toBe(true);
+		expect(getClientToolCallStatus(db, live)).toBe("expired");
+		expect(expireClientToolCallIfInFlight(db, live)).toBe(false);
+		// An expired call cannot be acknowledged afterwards.
+		acknowledgeClientToolCall(db, live);
+		expect(getClientToolCallStatus(db, live)).toBe("expired");
+	});
+
+	it("hasExpiredClientToolCall matches the expired call by call_id", () => {
+		const threadId = randomUUID();
+		const entryId = enqueueClientToolCall(db, threadId, toolPayload, "conn");
+		expect(hasExpiredClientToolCall(db, threadId, "call-456")).toBe(false);
+		expireClientToolCallIfInFlight(db, entryId);
+		expect(hasExpiredClientToolCall(db, threadId, "call-456")).toBe(true);
+		expect(hasExpiredClientToolCall(db, threadId, "other")).toBe(false);
+		expect(hasExpiredClientToolCall(db, randomUUID(), "call-456")).toBe(false);
+	});
+
+	it("hasPendingClientToolCalls covers pending and processing", () => {
+		const threadId = randomUUID();
+		expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
+		enqueueMessage(db, randomUUID(), threadId);
+		expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
+		const entryId = enqueueClientToolCall(db, threadId, toolPayload, "conn");
 		expect(hasPendingClientToolCalls(db, threadId)).toBe(true);
-	});
-
-	it("returns true for processing entries", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId);
-
-		// Manually update to processing
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, entryId);
-
+		updateClaimedBy(db, entryId, "conn");
 		expect(hasPendingClientToolCalls(db, threadId)).toBe(true);
+		expect(listThreadsWithPendingClientToolCalls(db)).toEqual([threadId]);
 	});
 
-	it("returns false when all entries are acknowledged", () => {
+	it("getPendingClientToolCalls returns in-flight calls oldest first", () => {
 		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId);
-		acknowledgeClientToolCall(db, entryId);
-
-		expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
-	});
-
-	it("returns false when no client_tool_call entries exist", () => {
-		const threadId = randomUUID();
-		const userMsgId = randomUUID();
-
-		enqueueMessage(db, userMsgId, threadId);
-
-		expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
-	});
-});
-
-describe("getPendingClientToolCalls", () => {
-	it("returns pending/processing client_tool_call entries for a thread", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload1 = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test1" },
-		};
-		const payload2 = {
-			call_id: "call-789",
-			tool_name: "fetch",
-			arguments: { url: "https://example.com" },
-		};
-
-		const id1 = enqueueClientToolCall(db, threadId, payload1, connectionId);
-		const id2 = enqueueClientToolCall(db, threadId, payload2, connectionId);
-
-		const calls = getPendingClientToolCalls(db, threadId);
-
-		expect(calls).toHaveLength(2);
-		expect(calls.map((c) => c.message_id).sort()).toEqual([id1, id2].sort());
-		expect(JSON.parse(calls[0].event_payload ?? "{}")).toHaveProperty("call_id");
-	});
-
-	it("returns empty array when no pending/processing entries exist", () => {
-		const threadId = randomUUID();
-
-		const calls = getPendingClientToolCalls(db, threadId);
-		expect(calls).toHaveLength(0);
-	});
-
-	it("excludes acknowledged entries", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload1 = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test1" },
-		};
-		const payload2 = {
-			call_id: "call-789",
-			tool_name: "fetch",
-			arguments: { url: "https://example.com" },
-		};
-
-		const id1 = enqueueClientToolCall(db, threadId, payload1, connectionId);
-		const id2 = enqueueClientToolCall(db, threadId, payload2, connectionId);
+		const id1 = enqueueClientToolCall(db, threadId, toolPayload, "conn");
+		const id2 = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "c2" }, "conn");
+		const id3 = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "c3" }, "conn");
 		acknowledgeClientToolCall(db, id1);
-
 		const calls = getPendingClientToolCalls(db, threadId);
+		expect(calls.map((c) => c.message_id)).toEqual([id2, id3]);
+		expect(JSON.parse(calls[0]?.event_payload ?? "{}").call_id).toBe("c2");
+		expect(getPendingClientToolCalls(db, randomUUID())).toEqual([]);
+	});
 
-		expect(calls).toHaveLength(1);
-		expect(calls[0].message_id).toBe(id2);
+	it("updateClaimedBy rebinds the connection and marks the call sent", () => {
+		const threadId = randomUUID();
+		const entryId = enqueueClientToolCall(db, threadId, toolPayload, "ws-conn-123");
+		updateClaimedBy(db, entryId, "ws-conn-456");
+		const entry = findClientToolCallEntry(db, entryId);
+		expect(entry?.claimed_by).toBe("ws-conn-456");
+		expect(entry?.status).toBe("processing");
+		// A settled call is never resurrected.
+		acknowledgeClientToolCall(db, entryId);
+		updateClaimedBy(db, entryId, "ws-conn-789");
+		expect(findClientToolCallEntry(db, entryId)?.status).toBe("acknowledged");
+	});
+
+	it("tracks per-connection admission state (#315)", () => {
+		const threadId = randomUUID();
+		const sent = enqueueClientToolCall(db, threadId, toolPayload, "conn-a");
+		const queued = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "q" }, "");
+		updateClaimedBy(db, sent, "conn-a");
+		assignQueuedClientToolCallConnection(db, queued, "conn-a");
+		// Binding a queued call does not send it.
+		expect(getClientToolCallStatus(db, queued)).toBe("pending");
+		expect(countProcessingClientToolCallsForConnection(db, "conn-a")).toBe(1);
+		expect(listQueuedClientToolCallsForConnection(db, "conn-a").map((e) => e.message_id)).toEqual([
+			queued,
+		]);
+		expect(hasInFlightClientToolCallsForConnection(db, "conn-a")).toBe(true);
+		expect(hasInFlightClientToolCallsForConnection(db, "conn-b")).toBe(false);
+		// assign never touches a sent call.
+		assignQueuedClientToolCallConnection(db, sent, "conn-b");
+		expect(findClientToolCallEntry(db, sent)?.claimed_by).toBe("conn-a");
 	});
 });
 
 describe("expireClientToolCalls", () => {
 	it("expires old entries but not recent ones", () => {
 		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		// Insert old entry (2 hours ago)
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
-		const oldId = randomUUID();
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)",
-			[oldId, threadId, CLIENT_TOOL_CALL, JSON.stringify(payload), connectionId, oldTime, oldTime],
-		);
-
-		// Insert recent entry (5 minutes ago)
-		const recentId = enqueueClientToolCall(db, threadId, payload, connectionId);
-
-		// Expire with 1-hour TTL
-		const ttlMs = 3600_000;
-		const expired = expireClientToolCalls(db, ttlMs);
-
-		expect(expired).toHaveLength(1);
-		expect(expired[0].message_id).toBe(oldId);
-
-		// Check status changes
-		const oldRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(oldId) as { status: string };
-		expect(oldRow.status).toBe("expired");
-
-		const recentRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(recentId) as { status: string };
-		expect(recentRow.status).toBe("pending");
+		const oldId = seedClientCall({ threadId, state: "pending", createdAt: hoursAgo(2) });
+		const recentId = enqueueClientToolCall(db, threadId, toolPayload, "conn");
+		const expired = expireClientToolCalls(db, 3600_000);
+		expect(expired.map((e) => e.message_id)).toEqual([oldId]);
+		expect(expired[0]?.claimed_by).toBe("conn");
+		expect(getClientToolCallStatus(db, oldId)).toBe("expired");
+		expect(getClientToolCallStatus(db, recentId)).toBe("pending");
 	});
 
 	it("ages a processing row from its dispatch stamp, not its enqueue time (#315)", () => {
 		const threadId = randomUUID();
-		const payload = { call_id: "call-q", tool_name: "search", arguments: {} };
-		// Enqueued two hours ago, then held in the admission queue; dispatched a
-		// moment ago, so modified_at is fresh.
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
-		const freshTime = new Date().toISOString();
-		const queuedThenSent = randomUUID();
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, ?, ?, ?, ?)",
-			[
-				queuedThenSent,
-				threadId,
-				CLIENT_TOOL_CALL,
-				JSON.stringify(payload),
-				"c",
-				oldTime,
-				freshTime,
-			],
-		);
-		// A processing row whose dispatch stamp is itself stale still expires.
-		const staleSent = randomUUID();
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, ?, ?, ?, ?)",
-			[staleSent, threadId, CLIENT_TOOL_CALL, JSON.stringify(payload), "c", oldTime, oldTime],
-		);
-
+		const queuedThenSent = seedClientCall({
+			threadId,
+			state: "processing",
+			createdAt: hoursAgo(2),
+			claimedAt: new Date().toISOString(),
+		});
+		const staleSent = seedClientCall({ threadId, state: "processing", createdAt: hoursAgo(2) });
 		const expired = expireClientToolCalls(db, 3600_000);
-
 		expect(expired.map((e) => e.message_id)).toEqual([staleSent]);
-		const row = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(queuedThenSent) as { status: string };
-		expect(row.status).toBe("processing");
+		expect(getClientToolCallStatus(db, queuedThenSent)).toBe("processing");
 	});
 
 	it("does not expire entries for threads in the exclusion set", () => {
 		const liveThread = randomUUID();
 		const deadThread = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "boundless_write",
-			arguments: { path: "/tmp/x" },
-		};
-
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
-		const liveId = randomUUID();
-		const deadId = randomUUID();
-
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, ?, ?, ?, ?)",
-			[
-				liveId,
-				liveThread,
-				CLIENT_TOOL_CALL,
-				JSON.stringify(payload),
-				connectionId,
-				oldTime,
-				oldTime,
-			],
-		);
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, ?, ?, ?, ?)",
-			[
-				deadId,
-				deadThread,
-				CLIENT_TOOL_CALL,
-				JSON.stringify(payload),
-				connectionId,
-				oldTime,
-				oldTime,
-			],
-		);
-
-		// liveThread has a live client session — its call is holding for a
-		// passenger (human approval / slow local exec), not stuck. Exclude it.
+		const liveId = seedClientCall({
+			threadId: liveThread,
+			state: "processing",
+			createdAt: hoursAgo(2),
+		});
+		const deadId = seedClientCall({
+			threadId: deadThread,
+			state: "processing",
+			createdAt: hoursAgo(2),
+		});
 		const expired = expireClientToolCalls(db, 3600_000, undefined, [liveThread]);
-
-		expect(expired).toHaveLength(1);
-		expect(expired[0].thread_id).toBe(deadThread);
-
-		const liveRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(liveId) as { status: string };
-		expect(liveRow.status).toBe("processing");
-
-		const deadRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(deadId) as { status: string };
-		expect(deadRow.status).toBe("expired");
+		expect(expired.map((e) => e.thread_id)).toEqual([deadThread]);
+		expect(getClientToolCallStatus(db, liveId)).toBe("processing");
+		expect(getClientToolCallStatus(db, deadId)).toBe("expired");
 	});
 
 	it("spares a child thread's call while its parent's session is live (#295)", () => {
 		const parentThread = randomUUID();
 		const childThread = randomUUID();
 		const strayThread = randomUUID();
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
+		const oldTime = hoursAgo(2);
 		db.run(
 			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted, parent_thread_id) VALUES (?, 'u', 'aux', 'local', ?, ?, ?, 0, ?)",
 			[childThread, oldTime, oldTime, oldTime, parentThread],
 		);
-		const childId = randomUUID();
-		const strayId = randomUUID();
-		for (const [id, thread] of [
-			[childId, childThread],
-			[strayId, strayThread],
-		] as const) {
-			db.run(
-				"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'processing', ?, '{}', 'conn', ?, ?)",
-				[id, thread, CLIENT_TOOL_CALL, oldTime, oldTime],
-			);
-		}
-
+		const childId = seedClientCall({
+			threadId: childThread,
+			state: "processing",
+			createdAt: oldTime,
+		});
+		const strayId = seedClientCall({
+			threadId: strayThread,
+			state: "processing",
+			createdAt: oldTime,
+		});
 		const expired = expireClientToolCalls(db, 3600_000, undefined, [parentThread], [parentThread]);
-
 		expect(expired.map((e) => e.message_id)).toEqual([strayId]);
-		const childRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(childId) as { status: string };
-		expect(childRow.status).toBe("processing");
+		expect(getClientToolCallStatus(db, childId)).toBe("processing");
 	});
 
-	it("expires only entries for specified thread when threadId provided", () => {
+	it("expires only entries for the specified thread", () => {
 		const thread1 = randomUUID();
 		const thread2 = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
-		const oldId1 = randomUUID();
-		const oldId2 = randomUUID();
-
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)",
-			[oldId1, thread1, CLIENT_TOOL_CALL, JSON.stringify(payload), connectionId, oldTime, oldTime],
-		);
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)",
-			[oldId2, thread2, CLIENT_TOOL_CALL, JSON.stringify(payload), connectionId, oldTime, oldTime],
-		);
-
-		// Expire only thread1's entries
-		const ttlMs = 3600_000;
-		const expired = expireClientToolCalls(db, ttlMs, thread1);
-
-		expect(expired).toHaveLength(1);
-		expect(expired[0].thread_id).toBe(thread1);
-
-		// Check thread2's entry is still pending
-		const thread2Row = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(oldId2) as { status: string };
-		expect(thread2Row.status).toBe("pending");
-	});
-
-	it("hasPendingClientToolCalls returns false after expiry", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const oldTime = new Date(Date.now() - 2 * 3600_000).toISOString();
-		const oldId = randomUUID();
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)",
-			[oldId, threadId, CLIENT_TOOL_CALL, JSON.stringify(payload), connectionId, oldTime, oldTime],
-		);
-
-		expect(hasPendingClientToolCalls(db, threadId)).toBe(true);
-
-		const ttlMs = 3600_000;
-		expireClientToolCalls(db, ttlMs);
-
-		expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
+		seedClientCall({ threadId: thread1, state: "pending", createdAt: hoursAgo(2) });
+		const oldId2 = seedClientCall({ threadId: thread2, state: "pending", createdAt: hoursAgo(2) });
+		const expired = expireClientToolCalls(db, 3600_000, thread1);
+		expect(expired.map((e) => e.thread_id)).toEqual([thread1]);
+		expect(getClientToolCallStatus(db, oldId2)).toBe("pending");
+		expect(hasPendingClientToolCalls(db, thread1)).toBe(false);
 	});
 });
 
 describe("cancelClientToolCalls", () => {
-	it("expires all pending entries for a thread regardless of age", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload1 = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-		const payload2 = {
-			call_id: "call-789",
-			tool_name: "fetch",
-			arguments: { url: "https://example.com" },
-		};
-
-		enqueueClientToolCall(db, threadId, payload1, connectionId);
-		enqueueClientToolCall(db, threadId, payload2, connectionId);
-
-		const count = cancelClientToolCalls(db, threadId);
-
-		expect(count).toBe(2);
-
-		const entries = db
-			.query("SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = ?")
-			.all(threadId, CLIENT_TOOL_CALL) as Array<{ status: string }>;
-		for (const entry of entries) {
-			expect(entry.status).toBe("expired");
-		}
-	});
-
-	it("returns 0 when no pending entries exist", () => {
-		const threadId = randomUUID();
-
-		const count = cancelClientToolCalls(db, threadId);
-		expect(count).toBe(0);
-	});
-
-	it("does not affect other threads", () => {
+	it("expires every in-flight call for one thread regardless of age", () => {
 		const thread1 = randomUUID();
 		const thread2 = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const id1 = enqueueClientToolCall(db, thread1, payload, connectionId);
-		const id2 = enqueueClientToolCall(db, thread2, payload, connectionId);
-
-		cancelClientToolCalls(db, thread1);
-
-		const row1 = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(id1) as {
-			status: string;
-		};
-		expect(row1.status).toBe("expired");
-
-		const row2 = db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(id2) as {
-			status: string;
-		};
-		expect(row2.status).toBe("pending");
-	});
-});
-
-describe("updateClaimedBy", () => {
-	it("updates claimed_by and status to processing", () => {
-		const threadId = randomUUID();
-		const connectionId1 = "ws-conn-123";
-		const connectionId2 = "ws-conn-456";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId1);
-
-		updateClaimedBy(db, entryId, connectionId2);
-
-		const row = db
-			.query("SELECT claimed_by, status FROM dispatch_queue WHERE message_id = ?")
-			.get(entryId) as { claimed_by: string; status: string };
-
-		expect(row.claimed_by).toBe(connectionId2);
-		expect(row.status).toBe("processing");
-	});
-});
-
-describe("resetProcessing with client_tool_call filtering", () => {
-	it("does not touch client_tool_call entries", () => {
-		const threadId = randomUUID();
-		const userMsgId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const toolPayload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		enqueueMessage(db, userMsgId, threadId);
-		const toolCallId = enqueueClientToolCall(db, threadId, toolPayload, connectionId);
-
-		// Mark both as processing
-		claimPending(db, threadId, "host-1");
-
-		// Manually update tool call to processing
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, toolCallId);
-
-		const count = resetProcessing(db);
-
-		expect(count).toBe(1); // Only user_message, not client_tool_call
-
-		const userMsgRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(userMsgId) as { status: string };
-		expect(userMsgRow.status).toBe("pending");
-
-		const toolCallRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(toolCallId) as { status: string };
-		expect(toolCallRow.status).toBe("processing"); // Unchanged
-	});
-});
-
-describe("resetProcessingForThread with client_tool_call filtering", () => {
-	it("does not touch client_tool_call entries for the thread", () => {
-		const threadId = randomUUID();
-		const userMsgId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const toolPayload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		enqueueMessage(db, userMsgId, threadId);
-		const toolCallId = enqueueClientToolCall(db, threadId, toolPayload, connectionId);
-
-		// Claim user message
-		claimPending(db, threadId, "host-1");
-
-		// Manually update tool call to processing
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, toolCallId);
-
-		const count = resetProcessingForThread(db, threadId);
-
-		expect(count).toBe(1); // Only user_message
-
-		const userMsgRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(userMsgId) as { status: string };
-		expect(userMsgRow.status).toBe("pending");
-
-		const toolCallRow = db
-			.query("SELECT status FROM dispatch_queue WHERE message_id = ?")
-			.get(toolCallId) as { status: string };
-		expect(toolCallRow.status).toBe("processing"); // Unchanged
-	});
-});
-
-describe("Bootstrap recovery for client_tool_call entries (Task 4)", () => {
-	it("resets client_tool_call entries from processing to pending with claimed_by = NULL", () => {
-		const threadId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		// Simulate crash: tool call was being delivered (processing)
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId);
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, entryId);
-
-		// Simulate bootstrap recovery: reset processing entries
-		db.prepare(
-			`UPDATE dispatch_queue
-			 SET status = 'pending', claimed_by = NULL, modified_at = ?
-			 WHERE event_type = 'client_tool_call' AND status = 'processing'`,
-		).run(now);
-
-		const row = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE message_id = ?")
-			.get(entryId) as { status: string; claimed_by: string | null };
-
-		expect(row.status).toBe("pending");
-		expect(row.claimed_by).toBeNull();
-	});
-
-	it("does not affect user_message entries when recovering client_tool_call", () => {
-		const threadId = randomUUID();
-		const userMsgId = randomUUID();
-		const connectionId = "ws-conn-123";
-		const toolPayload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		// Enqueue both types
-		enqueueMessage(db, userMsgId, threadId);
-		const toolCallId = enqueueClientToolCall(db, threadId, toolPayload, connectionId);
-
-		// Claim both (puts them in processing)
-		claimPending(db, threadId, "host-1");
-
-		// Manually update tool call to processing (claimPending would have claimed it if we hadn't filtered)
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, toolCallId);
-
-		// Simulate bootstrap recovery: only reset client_tool_call entries
-		db.prepare(
-			`UPDATE dispatch_queue
-			 SET status = 'pending', claimed_by = NULL, modified_at = ?
-			 WHERE event_type = 'client_tool_call' AND status = 'processing'`,
-		).run(now);
-
-		const userMsgRow = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE message_id = ?")
-			.get(userMsgId) as { status: string; claimed_by: string | null };
-		const toolCallRow = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE message_id = ?")
-			.get(toolCallId) as { status: string; claimed_by: string | null };
-
-		// User message should still be processing from claimPending
-		expect(userMsgRow.status).toBe("processing");
-		expect(userMsgRow.claimed_by).toBe("host-1");
-
-		// Tool call should be reset
-		expect(toolCallRow.status).toBe("pending");
-		expect(toolCallRow.claimed_by).toBeNull();
-	});
-
-	it("respects claimed_by field set by reconnecting client on re-delivery", () => {
-		const threadId = randomUUID();
-		const connectionId1 = "ws-conn-old";
-		const connectionId2 = "ws-conn-new";
-		const payload = {
-			call_id: "call-456",
-			tool_name: "search",
-			arguments: { query: "test" },
-		};
-
-		// Original connection delivered the call
-		const entryId = enqueueClientToolCall(db, threadId, payload, connectionId1);
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, entryId);
-
-		// Server crashes and recovers
-		db.prepare(
-			`UPDATE dispatch_queue
-			 SET status = 'pending', claimed_by = NULL, modified_at = ?
-			 WHERE event_type = 'client_tool_call' AND status = 'processing'`,
-		).run(now);
-
-		// New client reconnects and requests re-delivery
-		updateClaimedBy(db, entryId, connectionId2);
-
-		const row = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE message_id = ?")
-			.get(entryId) as { status: string; claimed_by: string };
-
-		expect(row.status).toBe("processing");
-		expect(row.claimed_by).toBe(connectionId2);
+		enqueueClientToolCall(db, thread1, toolPayload, "conn");
+		enqueueClientToolCall(db, thread1, { ...toolPayload, call_id: "c2" }, "conn");
+		const other = enqueueClientToolCall(db, thread2, toolPayload, "conn");
+		expect(cancelClientToolCalls(db, thread1)).toBe(2);
+		expect(getPendingClientToolCalls(db, thread1)).toEqual([]);
+		expect(getClientToolCallStatus(db, other)).toBe("pending");
+		expect(cancelClientToolCalls(db, randomUUID())).toBe(0);
 	});
 });
 
 describe("expireClientToolCallsForConnection", () => {
-	it("expires pending and processing calls claimed by the given connection", () => {
+	it("expires pending and processing calls bound to the given connection", () => {
 		const thread1 = randomUUID();
 		const thread2 = randomUUID();
-		const dyingConn = "ws-conn-dying";
-		const liveConn = "ws-conn-live";
 		const payload = { call_id: "call-1", tool_name: "boundless_edit", arguments: {} };
+		const pendingId = enqueueClientToolCall(db, thread1, { ...payload, call_id: "p" }, "dying");
+		const processingId = enqueueClientToolCall(db, thread1, { ...payload, call_id: "q" }, "dying");
+		updateClaimedBy(db, processingId, "dying");
+		const otherId = enqueueClientToolCall(db, thread2, { ...payload, call_id: "r" }, "live");
 
-		// A pending call and a delivered ('processing') call, both on the dying connection.
-		const pendingId = enqueueClientToolCall(db, thread1, { ...payload, call_id: "p" }, dyingConn);
-		const processingId = enqueueClientToolCall(
-			db,
-			thread1,
-			{ ...payload, call_id: "q" },
-			dyingConn,
-		);
-		const now = new Date().toISOString();
-		db.prepare(
-			"UPDATE dispatch_queue SET status = 'processing', modified_at = ? WHERE message_id = ?",
-		).run(now, processingId);
-
-		// An unrelated call on a different (still-live) connection must be untouched.
-		const otherId = enqueueClientToolCall(db, thread2, { ...payload, call_id: "r" }, liveConn);
-
-		const expired = expireClientToolCallsForConnection(db, dyingConn);
-
-		// Both of the dying connection's calls are returned, the other is not.
+		const expired = expireClientToolCallsForConnection(db, "dying");
 		expect(expired.map((e) => e.message_id).sort()).toEqual([pendingId, processingId].sort());
-
-		const statusOf = (id: string) =>
-			(
-				db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(id) as {
-					status: string;
-				}
-			).status;
-		expect(statusOf(pendingId)).toBe("expired");
-		expect(statusOf(processingId)).toBe("expired");
-		expect(statusOf(otherId)).toBe("pending");
-
-		// The barrier on the dying connection's thread is cleared; the other thread's stands.
+		expect(getClientToolCallStatus(db, pendingId)).toBe("expired");
+		expect(getClientToolCallStatus(db, processingId)).toBe("expired");
+		expect(getClientToolCallStatus(db, otherId)).toBe("pending");
 		expect(hasPendingClientToolCalls(db, thread1)).toBe(false);
 		expect(hasPendingClientToolCalls(db, thread2)).toBe(true);
+		expect(expireClientToolCallsForConnection(db, "ws-conn-empty")).toHaveLength(0);
+	});
+});
+
+describe("boot recovery for client tool calls", () => {
+	it("resets sent calls to pending and unbound before the generic reset", () => {
+		const threadId = randomUUID();
+		const userMsgId = randomUUID();
+		enqueueMessage(db, userMsgId, threadId);
+		claimPending(db, threadId, "host-1");
+		const sent = enqueueClientToolCall(db, threadId, toolPayload, "ws-conn-old");
+		updateClaimedBy(db, sent, "ws-conn-old");
+		const queued = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "q" }, "bound");
+
+		expect(resetProcessingClientToolCalls(db)).toBe(1);
+		expect(findClientToolCallEntry(db, sent)).toMatchObject({
+			status: "pending",
+			claimed_by: null,
+		});
+		expect(findClientToolCallEntry(db, queued)?.claimed_by).toBe("bound");
+		// The executor claim is left for resetProcessingDurableWork.
+		expect(stateOf(userMsgId)).toBe("processing");
+		expect(resetProcessingDurableWork(db, "local")).toBe(1);
+		expect(stateOf(userMsgId)).toBe("pending");
+
+		// A reconnecting client takes the call over.
+		updateClaimedBy(db, sent, "ws-conn-new");
+		expect(findClientToolCallEntry(db, sent)).toMatchObject({
+			status: "processing",
+			claimed_by: "ws-conn-new",
+		});
 	});
 
-	it("returns an empty array when the connection has no in-flight calls", () => {
-		const threadId = randomUUID();
-		enqueueClientToolCall(
-			db,
-			threadId,
-			{ call_id: "x", tool_name: "read", arguments: {} },
-			"other",
-		);
-		expect(expireClientToolCallsForConnection(db, "ws-conn-empty")).toHaveLength(0);
+	it("listThreadsWithPendingDispatch covers every pending dispatch row", () => {
+		const a = randomUUID();
+		const b = randomUUID();
+		const c = randomUUID();
+		enqueueMessage(db, randomUUID(), a);
+		enqueueClientToolCall(db, b, toolPayload, "conn");
+		enqueueMessage(db, randomUUID(), c);
+		claimPending(db, c, "host-1");
+		expect(listThreadsWithPendingDispatch(db).sort()).toEqual([a, b].sort());
 	});
 });
 
@@ -1369,12 +665,10 @@ describe("resolveDeferredToolResult", () => {
 		expect(row.content).toBe("aux found 3 files");
 		expect(row.exit_code).toBe(0);
 
-		const pending = db
-			.query(
-				"SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND event_type = ? AND event_payload = ? AND status = 'pending'",
-			)
-			.get(threadId, TOOL_RESULT, JSON.stringify({ call_id: callId })) as { c: number };
-		expect(pending.c).toBe(1);
+		const pending = rowsFor(threadId, TOOL_RESULT).filter(
+			(r) => r.claim_state === "pending" && r.event_payload === JSON.stringify({ call_id: callId }),
+		);
+		expect(pending).toHaveLength(1);
 	});
 
 	it("marks exit_code 1 when the background work failed", () => {
@@ -1398,12 +692,9 @@ describe("resolveDeferredToolResult", () => {
 
 		resolveDeferredToolResult(db, threadId, callId, "result arrived early", false, siteId);
 
-		const pending = db
-			.query(
-				"SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND event_type = ? AND status = 'pending'",
-			)
-			.get(threadId, TOOL_RESULT) as { c: number };
-		expect(pending.c).toBe(1);
+		expect(rowsFor(threadId, TOOL_RESULT).filter((r) => r.claim_state === "pending")).toHaveLength(
+			1,
+		);
 	});
 
 	// call_ids are reused across turns (boundless emits call_1, call_2, … every
@@ -1469,12 +760,9 @@ describe("resolveDeferredToolResult", () => {
 		resolveDeferredToolResult(db, threadId, callId, "first", false, siteId);
 		resolveDeferredToolResult(db, threadId, callId, "second", false, siteId);
 
-		const pending = db
-			.query(
-				"SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND event_type = ? AND status = 'pending'",
-			)
-			.get(threadId, TOOL_RESULT) as { c: number };
-		expect(pending.c).toBe(1);
+		expect(rowsFor(threadId, TOOL_RESULT).filter((r) => r.claim_state === "pending")).toHaveLength(
+			1,
+		);
 	});
 
 	it("routes the placeholder update through the change-log outbox", () => {
@@ -1546,64 +834,34 @@ describe("resolveDeferredToolResult", () => {
 // nothing will ever claim the re-wake `enqueueToolResult` queued. Left pending it
 // becomes a phantom wakeup that crash recovery re-dispatches on the next boot.
 describe("acknowledgeToolResultForCall", () => {
-	function statusesFor(threadId: string): string[] {
-		return (
-			db
-				.query(
-					"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = ? ORDER BY created_at",
-				)
-				.all(threadId, TOOL_RESULT) as Array<{ status: string }>
-		).map((r) => r.status);
-	}
+	const statesFor = (threadId: string) => rowsFor(threadId, TOOL_RESULT).map((r) => r.claim_state);
 
-	it("acknowledges a pending tool_result entry for the call", () => {
+	it("retires the pending tool_result wakeup for the call only", () => {
 		const threadId = randomUUID();
-		enqueueToolResult(db, threadId, "call-1");
-
-		acknowledgeToolResultForCall(db, threadId, "call-1");
-
-		expect(statusesFor(threadId)).toEqual(["acknowledged"]);
-	});
-
-	it("acknowledges an entry already claimed into processing", () => {
-		const threadId = randomUUID();
-		const entryId = enqueueToolResult(db, threadId, "call-1");
-		updateClaimedBy(db, entryId, "conn-1");
-
-		acknowledgeToolResultForCall(db, threadId, "call-1");
-
-		expect(statusesFor(threadId)).toEqual(["acknowledged"]);
-	});
-
-	it("leaves other call_ids on the same thread untouched", () => {
-		const threadId = randomUUID();
+		const otherThread = randomUUID();
 		enqueueToolResult(db, threadId, "call-1");
 		enqueueToolResult(db, threadId, "call-2");
+		enqueueToolResult(db, otherThread, "call-1");
+		enqueueClientToolCall(
+			db,
+			threadId,
+			{ call_id: "call-1", tool_name: "boundless_read", arguments: {} },
+			"conn-1",
+		);
 
 		acknowledgeToolResultForCall(db, threadId, "call-1");
+		acknowledgeToolResultForCall(db, threadId, "call-1");
 
-		const rows = db
-			.query(
-				"SELECT event_payload, status FROM dispatch_queue WHERE thread_id = ? AND event_type = ?",
-			)
-			.all(threadId, TOOL_RESULT) as Array<{ event_payload: string; status: string }>;
 		const byCall = new Map(
-			rows.map((r) => [(JSON.parse(r.event_payload) as { call_id: string }).call_id, r.status]),
+			rowsFor(threadId, TOOL_RESULT).map((r) => [
+				(JSON.parse(r.event_payload ?? "{}") as { call_id: string }).call_id,
+				r.claim_state,
+			]),
 		);
-		expect(byCall.get("call-1")).toBe("acknowledged");
+		expect(byCall.get("call-1")).toBe("consumed");
 		expect(byCall.get("call-2")).toBe("pending");
-	});
-
-	it("scopes to the owning thread", () => {
-		const threadA = randomUUID();
-		const threadB = randomUUID();
-		enqueueToolResult(db, threadA, "call-1");
-		enqueueToolResult(db, threadB, "call-1");
-
-		acknowledgeToolResultForCall(db, threadA, "call-1");
-
-		expect(statusesFor(threadA)).toEqual(["acknowledged"]);
-		expect(statusesFor(threadB)).toEqual(["pending"]);
+		expect(statesFor(otherThread)).toEqual(["pending"]);
+		expect(rowsFor(threadId, CLIENT_TOOL_CALL).map((r) => r.claim_state)).toEqual(["pending"]);
 	});
 
 	// The inline resolver calls this unconditionally, including on paths where no
@@ -1611,204 +869,17 @@ describe("acknowledgeToolResultForCall", () => {
 	it("is a no-op when no matching entry exists", () => {
 		const threadId = randomUUID();
 		expect(() => acknowledgeToolResultForCall(db, threadId, "never")).not.toThrow();
-		expect(statusesFor(threadId)).toEqual([]);
+		expect(statesFor(threadId)).toEqual([]);
 	});
 
-	it("is idempotent on repeat calls", () => {
+	it("leaves no pending wakeups behind an aux loop that resolves inline (#253)", () => {
 		const threadId = randomUUID();
-		enqueueToolResult(db, threadId, "call-1");
-
-		acknowledgeToolResultForCall(db, threadId, "call-1");
-		acknowledgeToolResultForCall(db, threadId, "call-1");
-
-		expect(statusesFor(threadId)).toEqual(["acknowledged"]);
-	});
-
-	// Acknowledging clears the in-flight guard, so a later turn reusing the same
-	// call_id enqueues a fresh row rather than colliding with the closed one.
-	it("frees the call_id for a later turn to re-enqueue", () => {
-		const threadId = randomUUID();
-		const first = enqueueToolResult(db, threadId, "call_1");
-		acknowledgeToolResultForCall(db, threadId, "call_1");
-
-		const second = enqueueToolResult(db, threadId, "call_1");
-
-		expect(second).not.toBe(first);
-		expect(statusesFor(threadId).sort()).toEqual(["acknowledged", "pending"]);
-	});
-
-	it("does not touch client_tool_call entries for the same thread", () => {
-		const threadId = randomUUID();
-		enqueueClientToolCall(
-			db,
-			threadId,
-			{ call_id: "call-1", tool_name: "boundless_read", arguments: {} },
-			"conn-1",
-		);
-		enqueueToolResult(db, threadId, "call-1");
-
-		acknowledgeToolResultForCall(db, threadId, "call-1");
-
-		const ct = db
-			.query("SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = ?")
-			.get(threadId, CLIENT_TOOL_CALL) as { status: string };
-		expect(ct.status).toBe("pending");
-	});
-});
-
-describe("durable dispatch", () => {
-	beforeEach(() => setDurableDispatchEnqueueEnabledForTesting(true));
-
-	it("uses durable_work and preserves the consumed idempotency fence", () => {
-		const threadId = randomUUID();
-		const messageId = randomUUID();
-		enqueueMessage(db, messageId, threadId);
-		expect(db.query("SELECT COUNT(*) AS c FROM dispatch_queue").get()).toEqual({ c: 0 });
-		const claimed = claimPending(db, threadId, "host-1");
-		expect(claimed).toHaveLength(1);
-		acknowledgeBatch(db, claimed);
-		expect(db.query("SELECT claim_state FROM durable_work").get()).toEqual({
-			claim_state: "consumed",
-		});
-		enqueueMessage(db, messageId, threadId);
-		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 1 });
-	});
-
-	it("does not double-deliver a legacy row fenced by a durable row", () => {
-		const threadId = randomUUID();
-		const messageId = randomUUID();
-		enqueueMessage(db, messageId, threadId);
-		const now = new Date().toISOString();
-		db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?)",
-			[messageId, threadId, now, now],
-		);
-		expect(claimPending(db, threadId, "host-1").map((entry) => entry.message_id)).toEqual([
-			messageId,
-		]);
-	});
-});
-
-// Bridge fences must cover the durable row's entire retained lifecycle: a
-// legacy twin is acknowledged rather than left claimable after suppression.
-describe("durable dispatch bridge fences", () => {
-	beforeEach(() => setDurableDispatchEnqueueEnabledForTesting(true));
-
-	for (const [eventType, key, payload] of [
-		["user_message", "message-id", null],
-		["notification", "notification-id", JSON.stringify({ type: "test" })],
-		[TOOL_RESULT, "tool-result-id", JSON.stringify({ call_id: "call-id" })],
-	] as const) {
-		for (const durableState of ["processing", "consumed"] as const) {
-			it(`suppresses a pending legacy ${eventType} twin when durable is ${durableState}`, () => {
-				const threadId = randomUUID();
-				const durableMessageId = eventType === TOOL_RESULT ? randomUUID() : key;
-				const identity = eventType === TOOL_RESULT ? `tool-result:${threadId}:call-id` : key;
-				db.run(
-					`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
-					 VALUES (?, 'local', 'dispatch_message', ?, ?, ?, 0, ?)`,
-					[
-						randomUUID(),
-						JSON.stringify({
-							message_id: durableMessageId,
-							thread_id: threadId,
-							event_type: eventType,
-							event_payload: payload,
-						}),
-						identity,
-						durableState,
-						new Date().toISOString(),
-					],
-				);
-				db.run(
-					`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, created_at, modified_at)
-					 VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
-					[key, threadId, eventType, payload, new Date().toISOString(), new Date().toISOString()],
-				);
-				expect(claimPending(db, threadId, "host-1")).toEqual([]);
-				expect(db.query("SELECT status FROM dispatch_queue WHERE message_id = ?").get(key)).toEqual(
-					{ status: "acknowledged" },
-				);
-				expect(claimPending(db, threadId, "host-2")).toEqual([]);
-			});
-		}
-	}
-
-	it("BOUND_DURABLE_DISPATCH=0 routes new enqueues to legacy while the dual reader drains durable rows", () => {
-		const script = `import { Database } from "bun:sqlite";
-import { applySchema } from "./packages/core/src/schema";
-import { insertDurableWork } from "./packages/core/src/durable-work";
-import { claimPending, enqueueMessage } from "./packages/core/src/dispatch";
-const db = new Database(":memory:"); applySchema(db);
-insertDurableWork(db, { id: "durable", target_site_id: "local", kind: "dispatch_message", payload: JSON.stringify({ message_id: "durable-message", thread_id: "thread", event_type: "user_message", event_payload: null }), idempotency_key: "durable-message" });
-enqueueMessage(db, "legacy-message", "thread");
-console.log(JSON.stringify({ legacy: db.query("SELECT COUNT(*) AS c FROM dispatch_queue").get(), claimed: claimPending(db, "thread", "host").map((entry) => entry.message_id).sort() }));`;
-		const output = execFileSync("bun", ["-e", script], {
-			cwd: process.cwd(),
-			env: { ...process.env, BOUND_DURABLE_DISPATCH: "0" },
-			encoding: "utf8",
-		});
-		expect(JSON.parse(output.trim())).toEqual({
-			legacy: { c: 1 },
-			claimed: ["durable-message", "legacy-message"],
-		});
-	});
-
-	it("uses R-DW6 dispatch identities without a dispatch namespace", () => {
-		const threadId = randomUUID();
-		enqueueMessage(db, "message-id", threadId);
-		enqueueNotification(db, threadId, { type: "notification" });
-		enqueueToolResult(db, threadId, "call-id");
-		const keys = (
-			db
-				.query("SELECT idempotency_key FROM durable_work ORDER BY kind, idempotency_key")
-				.all() as Array<{ idempotency_key: string }>
-		).map((row) => row.idempotency_key);
-		expect(keys).toContain("message-id");
-		expect(keys).toContain(`tool-result:${threadId}:call-id`);
-		expect(keys.some((key) => key.startsWith("notify:"))).toBe(true);
-		expect(keys.some((key) => key.startsWith("dispatch:"))).toBe(false);
-	});
-
-	it("uses relay notification identities verbatim so duplicate dispatch wakeups share one durable row", () => {
-		const threadId = randomUUID();
-		const identity = `notify:${randomUUID()}`;
-		enqueueNotification(db, threadId, { type: "relay-notify" }, identity);
-		enqueueNotification(db, threadId, { type: "dispatch-notify" }, identity);
-		expect(db.query("SELECT idempotency_key FROM durable_work").all()).toEqual([
-			{ idempotency_key: identity },
-		]);
-	});
-
-	it("acknowledgeToolResultForCall retires the durable wakeup row an aux loop resolves inline", () => {
-		// Reproduces the #253 pending dispatch_message leak. A nested aux loop
-		// (aux-agent-loop.ts) resolves each client/deferred tool INLINE and keeps
-		// running in-process — it never returns to the ThreadExecutor's re-drain, so
-		// nothing claims the queued re-wake. To avoid a phantom wakeup on the next
-		// boot it calls `acknowledgeToolResultForCall` to close the entry it will
-		// never consume. Under BOUND_DURABLE_DISPATCH (the production default),
-		// `enqueueToolResult` writes the wakeup to `durable_work`, but
-		// `acknowledgeToolResultForCall` only touched the legacy `dispatch_queue`
-		// table — so the durable row orphaned as `pending` forever
-		// (dispatch_message ttlMs is null, nothing expires it). This is the exact
-		// mechanism behind aux threads accumulating hundreds of pending rows.
-		const threadId = randomUUID();
-
-		// An aux loop resolves five deferred tools inline over its lifetime.
 		for (let i = 0; i < 5; i++) {
-			const callId = `call_${i}`;
-			enqueueToolResult(db, threadId, callId);
-			acknowledgeToolResultForCall(db, threadId, callId);
+			enqueueToolResult(db, threadId, `call_${i}`);
+			acknowledgeToolResultForCall(db, threadId, `call_${i}`);
 		}
-
-		// Every wakeup the aux loop resolved inline must be retired: none may sit
-		// pending in the durable store waiting for a claim that will never come.
-		const pending = db
-			.query(
-				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND claim_state = 'pending'",
-			)
-			.get() as { c: number };
-		expect(pending.c).toBe(0);
+		expect(statesFor(threadId).every((state) => state === "consumed")).toBe(true);
+		expect(hasPending(db, threadId)).toBe(false);
 	});
 });
 
@@ -1821,43 +892,12 @@ describe("claimPendingNotifications (#294)", () => {
 		const notifId = enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
 
 		const claimed = claimPendingNotifications(db, threadId, "host-1");
-
 		expect(claimed.map((e) => e.message_id)).toEqual([notifId]);
-		const rows = db
-			.query("SELECT message_id, event_type, status FROM dispatch_queue WHERE thread_id = ?")
-			.all(threadId) as Array<{ message_id: string; event_type: string | null; status: string }>;
-		for (const row of rows) {
-			expect(row.status).toBe(row.message_id === notifId ? "processing" : "pending");
+		expect(claimed[0]?.durable_work_id).toBeTruthy();
+		for (const row of rowsFor(threadId)) {
+			expect(row.claim_state).toBe(row.message_id === notifId ? "processing" : "pending");
 		}
-	});
-
-	it("claims durable notification rows without touching durable tool_result wakeups", () => {
-		setDurableDispatchEnqueueEnabledForTesting(true);
-		try {
-			const threadId = randomUUID();
-			enqueueToolResult(db, threadId, "call-1");
-			enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
-
-			const claimed = claimPendingNotifications(db, threadId, "host-1");
-			expect(claimed).toHaveLength(1);
-			expect(claimed[0].event_type).toBe("notification");
-			expect(claimed[0].durable_work_id).toBeTruthy();
-
-			const states = db
-				.query(
-					"SELECT json_extract(payload, '$.event_type') AS event_type, claim_state FROM durable_work WHERE json_extract(payload, '$.thread_id') = ? ORDER BY event_type",
-				)
-				.all(threadId) as Array<{ event_type: string; claim_state: string }>;
-			expect(states).toEqual([
-				{ event_type: "notification", claim_state: "processing" },
-				{ event_type: "tool_result", claim_state: "pending" },
-			]);
-
-			acknowledgeBatch(db, claimed);
-			expect(claimPendingNotifications(db, threadId, "host-1")).toHaveLength(0);
-		} finally {
-			// Leave the production default behind: bun shares module state across files.
-			setDurableDispatchEnqueueEnabledForTesting(true);
-		}
+		acknowledgeBatch(db, claimed);
+		expect(claimPendingNotifications(db, threadId, "host-1")).toHaveLength(0);
 	});
 });

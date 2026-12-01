@@ -23,10 +23,12 @@ WHERE t.deleted = 0
   AND (ts.last_assistant_at IS NULL OR ts.last_assistant_at < ts.last_local_tool_at)
   AND (ts.last_interrupt_at IS NULL OR ts.last_interrupt_at < ts.last_local_tool_at)
   AND NOT EXISTS (
-	SELECT 1 FROM dispatch_queue dq
-	WHERE dq.thread_id = ts.thread_id
-	  AND dq.event_type = 'client_tool_call'
-	  AND dq.status IN ('pending', 'processing')
+	SELECT 1 FROM durable_work dw
+	WHERE dw.target_site_id = 'local'
+	  AND dw.kind = 'dispatch_message'
+	  AND json_extract(dw.payload, '$.event_type') = 'client_tool_call'
+	  AND json_extract(dw.payload, '$.thread_id') = ts.thread_id
+	  AND dw.claim_state IN ('pending', 'processing')
   )`;
 
 /**

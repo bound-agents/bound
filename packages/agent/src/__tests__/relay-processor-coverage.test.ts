@@ -569,7 +569,7 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 			return row?.claim_state === "consumed";
 		});
 		handle.stop();
-		// delivery emits at least one event (dispatch_queue / notification wakeup)
+		// delivery emits at least one event (dispatch row / notification wakeup)
 		expect(emitted.length).toBeGreaterThan(0);
 	});
 
@@ -1125,9 +1125,13 @@ describe("RelayProcessor - handleClientTool", () => {
 			{ timeoutMs: 6000 },
 		);
 		handle.stop();
-		// dispatch_queue row enqueued for the WS layer
+		// client tool dispatch row enqueued for the WS layer
 		const dispatchRows = (
-			db.query("SELECT COUNT(*) as n FROM dispatch_queue WHERE thread_id = ?").get("thread-ct") as {
+			db
+				.query(
+					"SELECT COUNT(*) as n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
+				.get("thread-ct") as {
 				n: number;
 			}
 		).n;
@@ -1160,7 +1164,8 @@ describe("RelayProcessor - handleClientTool", () => {
 		// result for an expired entry instead of persisting a second tool_result.
 		const statuses = db
 			.query(
-				"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+				"SELECT CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE claim_state END AS status " +
+					"FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 			)
 			.all("thread-ct") as Array<{ status: string }>;
 		expect(statuses.map((r) => r.status)).toEqual(["expired"]);

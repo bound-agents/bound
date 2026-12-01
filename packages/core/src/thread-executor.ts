@@ -1,11 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Logger } from "@bound/shared";
 import { formatError } from "@bound/shared";
-import {
-	hasPending,
-	resetProcessingDurableDispatchForThread,
-	resetProcessingForThread,
-} from "./dispatch";
+import { hasPending, resetProcessingDurableDispatchForThread } from "./dispatch";
 
 /** Large cold-cache contexts (200k+ tokens) can spend 10+ minutes in the
  *  silence-timeout retry loop alone, so a single run gets 30 minutes. */
@@ -91,7 +87,6 @@ export class ThreadExecutor {
 					});
 
 					if (result.yielded) {
-						resetProcessingForThread(this.db, threadId);
 						resetProcessingDurableDispatchForThread(this.db, threadId);
 						continue;
 					}
@@ -109,7 +104,6 @@ export class ThreadExecutor {
 						this.logger.error(`[thread-executor] ${threadId}: ${formatError(error)}`);
 					}
 					// Reset any processing entries so they can be re-claimed on next attempt
-					resetProcessingForThread(this.db, threadId);
 					resetProcessingDurableDispatchForThread(this.db, threadId);
 					break;
 				}
