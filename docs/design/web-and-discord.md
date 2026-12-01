@@ -475,7 +475,7 @@ A connector handle binds `(server_name, event_name, event_args)` to a `delivery_
 
 Cursors are the Discord-issued snowflake, not an in-process counter, so they survive daemon restarts without collision.
 
-**Loop activity.** The registry listens to `status:forward` on the local event bus. For every active subscription whose `threadId` matches the payload's `thread_id`, it sends the connector a client notification `notifications/bound/activity {params, state}`, where `params` is the subscription's `event_args` and `state` is `"idle"` for an `idle` status and `"working"` for any other (`thinking`, tool progress). The method sits outside `notifications/events/*`, which SEP-3415 reserves. Routing is an in-memory scan of the active subscriptions; there is no DB read. The listener is installed with the first registered server and removed in `shutdown()`. Only loops on this host emit `status:forward`, so a connector on a different host from the loop never receives `idle` for it.
+**Loop activity.** The registry listens to `status:forward` on the local event bus. For every active `message.received` subscription whose `threadId` matches the payload's `thread_id`, it sends the connector a client notification `notifications/bound/activity {params, state}`, where `params` is the subscription's `event_args` and `state` is `"idle"` for an `idle` status and `"working"` for any other (`thinking`, tool progress). The method sits outside `notifications/events/*`, which SEP-3415 reserves. Routing is an in-memory scan of the active subscriptions; there is no DB read. The listener is installed with the first registered server and removed in `shutdown()`. Subscriptions to other events (`interaction.received`, reactions) never receive activity: they acknowledge on their own and must not start channel typing. Only loops on this host emit `status:forward`, so the registry also listens to `task:status` and `task:completed`. The sync transport emits `task:status {task_id, status, thread_id}` whenever it applies a replicated `tasks` row. When a task moves to any status other than `running` or `claimed`, or completes, the registry sends `idle` to every `message.received` subscription whose `taskId` matches. An event turn that ran on another host therefore ends the indicator as soon as its task row syncs back to the connector leader.
 
 **`registerConnectorEventDelivery(registry, scheduler, eventBus)`** wires the `connector:event` eventBus signal to the scheduler's event-task wakeup. There is no `connector:list_changed` event; tool discovery happens at server registration, not per-thread.
 
@@ -510,7 +510,7 @@ Only the leader activates subscriptions; on promotion the new leader calls `reco
 - `notifications/bound/activity` from the registry: `working` starts the lease for `params.channel_id`, `idle` stops it. A notification without a string `channel_id` is ignored.
 - `close()` stops every lease.
 
-When the loop runs on a different host from the Discord leader, `idle` never arrives, so typing ends at the 120 s cap; each send still re-pulses while the lease lives.
+When the loop runs on a different host from the Discord leader, `idle` arrives once the task row syncs back (`task:status`), so typing ends then; the 120 s cap is the backstop when sync is down. Each send still re-pulses while the lease lives.
 
 ### Connector Handles and the connector Tool
 

@@ -95,25 +95,32 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 		db.close();
 	});
 
-	function bindHandle(threadId: string, channelId: string): ConnectorHandleRecord {
+	function bindHandle(
+		threadId: string,
+		channelId: string,
+		eventName = "message.received",
+	): ConnectorHandleRecord {
 		const taskId = `task-${randomBytes(4).toString("hex")}`;
 		const now = new Date().toISOString();
-		insertRow(
-			db,
-			"threads",
-			{
-				id: threadId,
-				user_id: "u",
-				interface: "discord",
-				host_origin: siteId,
-				summary: null,
-				last_message_at: now,
-				created_at: now,
-				deleted: 0,
-				modified_at: now,
-			},
-			siteId,
-		);
+		// Several handles may bind the same thread; insert it once.
+		if (!db.query("SELECT id FROM threads WHERE id = ?").get(threadId)) {
+			insertRow(
+				db,
+				"threads",
+				{
+					id: threadId,
+					user_id: "u",
+					interface: "discord",
+					host_origin: siteId,
+					summary: null,
+					last_message_at: now,
+					created_at: now,
+					deleted: 0,
+					modified_at: now,
+				},
+				siteId,
+			);
+		}
 		insertRow(
 			db,
 			"tasks",
@@ -131,7 +138,7 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 		);
 		const handleId = createConnectorHandle(db, siteId, {
 			serverName: "test-server",
-			eventName: "message.received",
+			eventName,
 			eventArgs: { channel_id: channelId },
 			deliveryMode: "poll",
 			taskId,
@@ -218,5 +225,73 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 		// A registry reused after leader loss listens again.
 		await registry.registerServer("test-server", makeServer(received));
 		expect(bus.count("status:forward")).toBe(1);
+	});
+
+	it("sends activity only to message.received subscriptions", async () => {
+		await registry.registerServer("test-server", makeServer(received));
+		await registry.activateSubscription(bindHandle("thread-a", "ch-msg"));
+		await registry.activateSubscription(
+			bindHandle("thread-a", "ch-interaction", "interaction.received"),
+		);
+
+		bus.emit("status:forward", {
+			thread_id: "thread-a",
+			status: "thinking",
+			detail: null,
+			tokens: 0,
+		});
+		bus.emit("status:forward", { thread_id: "thread-a", status: "idle", detail: null, tokens: 0 });
+		await sleep(20);
+
+		expect(received).toEqual([
+			{ params: { channel_id: "ch-msg" }, state: "working" },
+			{ params: { channel_id: "ch-msg" }, state: "idle" },
+		]);
+	});
+
+	it("sends idle when a bound task leaves running via task:status or task:completed", async () => {
+		await registry.registerServer("test-server", makeServer(received));
+		const a = bindHandle("thread-a", "ch-a");
+		const b = bindHandle("thread-b", "ch-b");
+		const interaction = bindHandle("thread-c", "ch-c", "interaction.received");
+		await registry.activateSubscription(a);
+		await registry.activateSubscription(b);
+		await registry.activateSubscription(interaction);
+
+		bus.emit("task:status", { task_id: a.task_id, status: "pending", thread_id: "thread-a" });
+		bus.emit("task:status", {
+			task_id: interaction.task_id,
+			status: "failed",
+			thread_id: "thread-c",
+		});
+		bus.emit("task:completed", { task_id: b.task_id, result: null });
+		await sleep(20);
+
+		expect(received).toEqual([
+			{ params: { channel_id: "ch-a" }, state: "idle" },
+			{ params: { channel_id: "ch-b" }, state: "idle" },
+		]);
+	});
+
+	it("does not send idle while a bound task is running or claimed", async () => {
+		await registry.registerServer("test-server", makeServer(received));
+		const a = bindHandle("thread-a", "ch-a");
+		await registry.activateSubscription(a);
+
+		bus.emit("task:status", { task_id: a.task_id, status: "claimed", thread_id: "thread-a" });
+		bus.emit("task:status", { task_id: a.task_id, status: "running", thread_id: "thread-a" });
+		bus.emit("task:status", { task_id: "task-other", status: "pending", thread_id: null });
+		await sleep(20);
+
+		expect(received).toEqual([]);
+	});
+
+	it("removes the task listeners on shutdown", async () => {
+		await registry.registerServer("test-server", makeServer(received));
+		expect(bus.count("task:status")).toBe(1);
+		expect(bus.count("task:completed")).toBe(1);
+		await registry.shutdown();
+		expect(bus.count("task:status")).toBe(0);
+		expect(bus.count("task:completed")).toBe(0);
 	});
 });

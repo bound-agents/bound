@@ -4,6 +4,7 @@ import { insertDurableWork, insertRow, listFreshRemotePlatforms } from "@bound/c
 import type { ToolDefinition } from "@bound/llm";
 import {
 	counter,
+	type EventMap,
 	histogram,
 	injectTraceContext,
 	type Logger,
@@ -322,6 +323,9 @@ export class PlatformMcpRegistry {
 	private readonly pollIntervalSeconds: number;
 	/** `status:forward` listener; installed with the first server, removed on shutdown. */
 	private statusListener: ((payload: StatusForwardPayload) => void) | null = null;
+	/** `task:status` / `task:completed` listeners that end activity for a finished task. */
+	private taskStatusListener: ((payload: EventMap["task:status"]) => void) | null = null;
+	private taskCompletedListener: ((payload: EventMap["task:completed"]) => void) | null = null;
 
 	constructor(deps: PlatformMcpRegistryDeps) {
 		this.deps = deps;
@@ -1597,32 +1601,62 @@ export class PlatformMcpRegistry {
 		const listener = (payload: StatusForwardPayload) => this.forwardLoopActivity(payload);
 		this.statusListener = listener;
 		this.deps.eventBus.on("status:forward", listener);
+		const onTaskStatus = (payload: EventMap["task:status"]) => {
+			if (payload.status === "running" || payload.status === "claimed") return;
+			this.forwardTaskIdle(payload.task_id);
+		};
+		const onTaskCompleted = (payload: EventMap["task:completed"]) =>
+			this.forwardTaskIdle(payload.task_id);
+		this.taskStatusListener = onTaskStatus;
+		this.taskCompletedListener = onTaskCompleted;
+		this.deps.eventBus.on("task:status", onTaskStatus);
+		this.deps.eventBus.on("task:completed", onTaskCompleted);
 	}
 
 	/**
 	 * Tells each connector bound to the thread that its loop is working or
 	 * idle (`notifications/bound/activity`), so the connector can show a
-	 * typing indicator in the subscription's channel. Only loops on this host
-	 * emit `status:forward`; a loop running elsewhere never sends `idle`, and
-	 * the connector's own cap ends its indicator. Routing is in-memory.
+	 * typing indicator in the subscription's channel. Only `message.received`
+	 * subscriptions receive it: other events (interactions, reactions) carry
+	 * their own acknowledgement and must not start channel typing. Only loops
+	 * on this host emit `status:forward`; a loop running elsewhere ends through
+	 * `forwardTaskIdle` when its task row syncs back. Routing is in-memory.
 	 */
 	private forwardLoopActivity(payload: StatusForwardPayload): void {
 		const state = payload.status === "idle" ? "idle" : "working";
 		for (const sub of this.activeSubscriptions.values()) {
 			if (sub.threadId !== payload.thread_id) continue;
-			const entry = this.servers.get(sub.serverName);
-			if (!entry) continue;
-			entry.client
-				.notification({
-					method: ACTIVITY_NOTIFICATION,
-					params: { params: sub.params, state },
-				})
-				.catch((err: unknown) => {
-					this.deps.logger.debug(
-						`Activity notification to '${sub.serverName}' failed for handle ${sub.handleId}: ${String(err)}`,
-					);
-				});
+			this.sendActivity(sub, state);
 		}
+	}
+
+	/**
+	 * Sends `idle` to every `message.received` subscription bound to a task
+	 * that stopped running. Covers an event turn that ran on another host:
+	 * its `status:forward` never reaches this host, but the synced task row
+	 * (`task:status`) or a local completion (`task:completed`) does.
+	 */
+	private forwardTaskIdle(taskId: string): void {
+		for (const sub of this.activeSubscriptions.values()) {
+			if (sub.taskId !== taskId) continue;
+			this.sendActivity(sub, "idle");
+		}
+	}
+
+	private sendActivity(sub: ActiveSubscription, state: "working" | "idle"): void {
+		if (sub.eventName !== "message.received") return;
+		const entry = this.servers.get(sub.serverName);
+		if (!entry) return;
+		entry.client
+			.notification({
+				method: ACTIVITY_NOTIFICATION,
+				params: { params: sub.params, state },
+			})
+			.catch((err: unknown) => {
+				this.deps.logger.debug(
+					`Activity notification to '${sub.serverName}' failed for handle ${sub.handleId}: ${String(err)}`,
+				);
+			});
 	}
 
 	/**
@@ -1632,6 +1666,14 @@ export class PlatformMcpRegistry {
 		if (this.statusListener) {
 			this.deps.eventBus.off("status:forward", this.statusListener);
 			this.statusListener = null;
+		}
+		if (this.taskStatusListener) {
+			this.deps.eventBus.off("task:status", this.taskStatusListener);
+			this.taskStatusListener = null;
+		}
+		if (this.taskCompletedListener) {
+			this.deps.eventBus.off("task:completed", this.taskCompletedListener);
+			this.taskCompletedListener = null;
 		}
 		// Stop all subscriptions
 		for (const handleId of Array.from(this.activeSubscriptions.keys())) {
