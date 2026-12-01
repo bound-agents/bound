@@ -582,6 +582,7 @@ export interface BoundClientEvents {
 		parent_thread_id: string;
 		agent_name: string;
 		call_id?: string;
+		background?: boolean;
 	}) => void;
 	"aux:completed": (data: {
 		thread_id: string;

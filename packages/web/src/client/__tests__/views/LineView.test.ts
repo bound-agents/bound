@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { client } from "../../lib/bound";
+import { client, wsEvents } from "../../lib/bound";
 import { installDom } from "../harness/dom";
 
 type Msg = {
@@ -79,6 +79,7 @@ afterEach(() => {
 	// across tests; disconnect so the next test's connectWebSocket() opens a
 	// fresh FakeWebSocket (connect() early-returns while this.ws is non-null).
 	client.disconnect();
+	wsEvents.set([]);
 	dom?.teardown();
 	dom = null;
 });
@@ -558,7 +559,30 @@ describe("LineView — live WS events and polling", () => {
 			},
 		});
 		await dom?.settle();
-		expect(target.querySelector("[data-aux-call-id]")).toBeNull();
+		const completedCard = target.querySelector('[data-aux-call-id="call-aux-1"]');
+		expect(completedCard).not.toBeNull();
+		expect(completedCard?.textContent).toContain("Completed");
+		// Once the parent loop persists the invoking tool_call row, the pending card yields to it (#352).
+		receive(requireDom(), {
+			type: "message:created",
+			data: {
+				thread_id: "thread-abc-1234567890",
+				id: "persisted-aux-1",
+				role: "tool_call",
+				content: JSON.stringify([
+					{
+						type: "tool_use",
+						id: "call-aux-1",
+						name: "aux",
+						input: { action: "invoke", name: "implementer", instructions: "work" },
+					},
+				]),
+				created_at: "2026-11-19T03:00:01.000Z",
+			},
+		});
+		await dom?.settle();
+		expect(target.querySelector('[data-aux-call-id="call-aux-1"]')).not.toBeNull();
+		expect(target.querySelectorAll('[data-aux-call-id="call-aux-1"]')).toHaveLength(1);
 	});
 
 	it("renders nothing for an aux:started without call_id (older server)", async () => {
@@ -656,10 +680,19 @@ describe("LineView — live WS events and polling", () => {
 
 	it("clears the waiting indicator when an assistant message:created arrives", async () => {
 		const { target } = await mountView({ thread: thread(), messages: [] });
-		// Enter the waiting state by sending.
+		// Enter the waiting state by sending; server echoes user + assistant message:created.
 		await dom?.type(target.querySelector("textarea") as Element, "hi");
 		await dom?.fire(target.querySelector("button.dispatch") as Element, "click");
-		// An assistant message clears waiting (shouldClearWaiting).
+		receive(requireDom(), {
+			type: "message:created",
+			data: {
+				thread_id: "thread-abc-1234567890",
+				id: "u1",
+				role: "user",
+				content: "hi",
+			},
+		});
+		// User echo alone does not clear waiting; assistant message:created clears it (shouldClearWaiting).
 		receive(requireDom(), {
 			type: "message:created",
 			data: {

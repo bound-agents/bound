@@ -42,15 +42,18 @@ sends them together. Press Escape with an empty input to clear staged attachment
 invocation shows its card, with a working **Open line** link to the aux thread, as soon as
 the invocation starts. While the run is in flight the card sits at the end of the
 conversation; once the invoking tool call is saved, the card moves to that call's position.
-A client that connects while a foreground invocation is already running sees the card once
-the result lands.
+When the invocation finishes, the card shows its final status and stays at the end until the
+saved tool call replaces it, for at most 15 seconds. A client that connects while a foreground
+invocation is already running sees the card at once.
 
 ### Yard execution graphs
 
-Yard runs render as interactive inline execution trees that can be panned and zoomed. Aux
-invocation cards, Yard execution graphs, and inline MCP App panels split the tool-call group
-at the call that spawned them, so each one renders where its call happened instead of below
-the whole group. Active
+Yard runs render as interactive inline execution trees that can be panned and zoomed. Each
+graph renders where its run started: after the latest message sent at or before the run's
+start time. Messages that arrive during the run, and the run's own saved tool call and result,
+render below it and never move it. Concurrent runs each keep their own position. Aux invocation
+cards and inline MCP App panels split the tool-call group at the call that spawned them, so
+each one renders where its call happened instead of below the whole group. Active
 trees update live while a run is in flight; completed trees rebuild on reload, while older
 results keep a compact final card.
 

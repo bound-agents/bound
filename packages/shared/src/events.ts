@@ -126,6 +126,8 @@ export interface EventMap {
 		agent_name: string;
 		/** The invoking `aux` tool_use id; anchors the live card to its persisted call. */
 		call_id?: string;
+		/** True for `background: true` invocations; the parent loop keeps running. */
+		background?: boolean;
 	};
 	"aux:completed": { thread_id: string; parent_thread_id: string; call_id?: string };
 	"yard:execution": YardExecutionEvent;
