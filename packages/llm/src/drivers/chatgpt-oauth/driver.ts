@@ -282,6 +282,7 @@ export class ChatGptOAuthDriver implements LLMBackend, SupportsModelDiscovery {
 						abortSignal: params.signal,
 					}).fullStream,
 				map: {
+					vendor: "openai",
 					estimateInputFromMessages: params.messages,
 					coalescePrefixItems: true,
 					// Stamp minted encrypted reasoning with this deployment's identity so a

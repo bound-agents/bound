@@ -2427,6 +2427,116 @@ describe("mapChunks — tool_use streaming-boundary semantics", () => {
 		}
 	});
 
+	it("tags an OpenAI-protocol content-filter finish as an openai refusal", async () => {
+		// OpenAI Responses/Chat drivers set vendor: "openai"; a collapsed content-filter
+		// finish then classifies as an OpenAI refusal (vendor "openai") rather than the
+		// category-less Copilot collapse.
+		const stream = events(
+			{ type: "text-delta", id: "t0", text: "I won't help with that." },
+			{
+				type: "finish",
+				finishReason: "content-filter",
+				totalUsage: { inputTokens: 5, outputTokens: 7 },
+			},
+		);
+		const chunks: StreamChunk[] = [];
+		for await (const c of mapChunks(stream, { vendor: "openai" })) chunks.push(c);
+		const done = chunks.find((c) => c.type === "done");
+		expect(done).toBeDefined();
+		if (done && done.type === "done") {
+			expect(done.declined).toBeDefined();
+			expect(done.declined?.vendor).toBe("openai");
+			expect(done.declined?.category).toBeNull();
+			expect(done.declined?.raw_reason).toBe("content-filter");
+			expect(done.declined?.substitutable).toBe(true);
+		}
+	});
+
+	it("does not tag an OpenAI-protocol stream on a normal finish", async () => {
+		const stream = events({
+			type: "finish",
+			finishReason: "stop",
+			totalUsage: { inputTokens: 1, outputTokens: 1 },
+		});
+		const chunks: StreamChunk[] = [];
+		for await (const c of mapChunks(stream, { vendor: "openai" })) chunks.push(c);
+		const done = chunks.find((c) => c.type === "done");
+		if (done && done.type === "done") expect(done.declined).toBeUndefined();
+	});
+
+	it("classifies a Gemini generateContent safety block from finish-step google metadata", async () => {
+		// Google AI / Vertex surface the candidate finishReason + safetyRatings under
+		// providerMetadata.google on the finish-step; the AI SDK collapses the terminal
+		// finishReason to content-filter. The bridge lifts the structured block off the
+		// finish-step metadata and classifies it with its category (vendor "google").
+		const stream = events(
+			{ type: "text-delta", id: "t0", text: "partial" },
+			{
+				type: "finish-step",
+				providerMetadata: {
+					google: {
+						finishReason: "SAFETY",
+						safetyRatings: [{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", blocked: true }],
+					},
+				},
+			},
+			{
+				type: "finish",
+				finishReason: "content-filter",
+				totalUsage: { inputTokens: 5, outputTokens: 2 },
+			},
+		);
+		const chunks: StreamChunk[] = [];
+		for await (const c of mapChunks(stream)) chunks.push(c);
+		const done = chunks.find((c) => c.type === "done");
+		expect(done).toBeDefined();
+		if (done && done.type === "done") {
+			expect(done.declined).toBeDefined();
+			expect(done.declined?.vendor).toBe("google");
+			expect(done.declined?.category).toBe("SAFETY");
+			expect(done.declined?.substitutable).toBe(true);
+		}
+	});
+
+	it("classifies a Gemini generateContent prompt-level block from google promptFeedback", async () => {
+		const stream = events(
+			{
+				type: "finish-step",
+				providerMetadata: {
+					google: { promptFeedback: { blockReason: "PROHIBITED_CONTENT" } },
+				},
+			},
+			{
+				type: "finish",
+				finishReason: "content-filter",
+				totalUsage: { inputTokens: 5, outputTokens: 0 },
+			},
+		);
+		const chunks: StreamChunk[] = [];
+		for await (const c of mapChunks(stream)) chunks.push(c);
+		const done = chunks.find((c) => c.type === "done");
+		if (done && done.type === "done") {
+			expect(done.declined?.vendor).toBe("google");
+			expect(done.declined?.category).toBe("PROHIBITED_CONTENT");
+		}
+	});
+
+	it("does not classify a Gemini generateContent clean STOP as a refusal", async () => {
+		const stream = events(
+			{ type: "text-delta", id: "t0", text: "done" },
+			{ type: "finish-step", providerMetadata: { google: { finishReason: "STOP" } } },
+			{
+				type: "finish",
+				finishReason: "stop",
+				totalUsage: { inputTokens: 5, outputTokens: 1 },
+			},
+		);
+		const chunks: StreamChunk[] = [];
+		for await (const c of mapChunks(stream)) chunks.push(c);
+		const done = chunks.find((c) => c.type === "done");
+		if (done && done.type === "done") expect(done.declined).toBeUndefined();
+	});
+
 	it("does not log when an illegal-charset id passes through within the length cap", async () => {
 		// Pathology signal == length-anomaly only. A 16-char `functions.memory:5`
 		// id is well under the 64-char cap, so no warn fires; that's normal AI

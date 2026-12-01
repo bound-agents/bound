@@ -1676,3 +1676,80 @@ describe("#340 chat-route reasoning_opaque cap", () => {
 		});
 	});
 });
+
+describe("GitHubCopilotDriver OpenAI Responses refusal", () => {
+	/** A /responses SSE that streams a model refusal: the @ai-sdk/openai Responses
+	 * parser sets hasRefusal from refusal.done and maps the terminal finish to
+	 * "content-filter". */
+	function responsesRefusalSse(modelId: string): Response {
+		const events = [
+			`event: response.created\ndata: ${JSON.stringify({
+				type: "response.created",
+				response: { id: "resp_r", created_at: 0, model: modelId },
+			})}`,
+			`event: response.incomplete\ndata: ${JSON.stringify({
+				type: "response.incomplete",
+				response: {
+					id: "resp_r",
+					model: modelId,
+					status: "incomplete",
+					incomplete_details: { reason: "content_filter" },
+					usage: {
+						input_tokens: 5,
+						input_tokens_details: { cached_tokens: 0 },
+						output_tokens: 7,
+						output_tokens_details: { reasoning_tokens: 0 },
+						total_tokens: 12,
+					},
+				},
+			})}`,
+		].join("\n\n");
+		return new Response(`${events}\n\n`, {
+			status: 200,
+			headers: { "content-type": "text/event-stream" },
+		});
+	}
+
+	it("classifies a Responses-route refusal as an openai model-declined outcome", async () => {
+		const requests: Request[] = [];
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const req = new Request(input, init);
+			requests.push(req);
+			const url = new URL(req.url);
+			if (url.pathname.endsWith("/models")) {
+				return new Response(
+					JSON.stringify({ data: [{ id: "gpt-5.6", supported_endpoints: ["/responses"] }] }),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (url.pathname.endsWith("/responses")) return responsesRefusalSse("gpt-5.6");
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "gpt-5.6",
+			contextWindow: 200000,
+			account,
+			fetch: fetchImpl,
+		});
+		const chunks = await collectChunks(
+			driver.chat({ messages: [{ role: "user", content: "hi" }] }),
+		);
+		expect(new URL(inferenceRequest(requests).url).pathname).toBe("/responses");
+		const done = chunks.find(
+			(
+				c,
+			): c is {
+				type: "done";
+				finish_reason?: string;
+				declined?: { vendor?: string; category?: unknown; substitutable?: boolean };
+			} => typeof c === "object" && c !== null && (c as { type?: string }).type === "done",
+		);
+		expect(done).toBeDefined();
+		expect(done?.finish_reason).toBe("content-filter");
+		expect(done?.declined).toBeDefined();
+		expect(done?.declined?.vendor).toBe("openai");
+		expect(done?.declined?.category).toBeNull();
+		expect(done?.declined?.substitutable).toBe(true);
+	});
+});

@@ -329,7 +329,7 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 											},
 										},
 									}).fullStream,
-								map: { estimateInputFromMessages: params.messages },
+								map: { estimateInputFromMessages: params.messages, vendor: "openai" },
 							}),
 						retryOptions,
 					),
@@ -374,7 +374,7 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 							headers,
 							abortSignal: params.signal,
 						}).fullStream,
-					map: { estimateInputFromMessages: params.messages },
+					map: { estimateInputFromMessages: params.messages, vendor: "openai" },
 				}),
 			retryOptions,
 		);

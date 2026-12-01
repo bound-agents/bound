@@ -11,6 +11,9 @@ import {
 	type AnthropicStopDetails,
 	classifyAnthropicRefusal,
 	classifyCopilotFinishReason,
+	classifyGeminiGenerateContent,
+	classifyOpenAIRefusal,
+	type GeminiGenerateContentFinish,
 } from "../model-declined";
 import type { LLMFinishReason, LLMMessage, StreamChunk } from "../types";
 import { LLMError } from "../types";
@@ -42,6 +45,16 @@ export interface MapChunksOptions {
 	 * includes this tag so operators can identify which provider is leaking.
 	 */
 	providerName?: string;
+	/**
+	 * Wire protocol / vendor of the route that produced this stream, used to pick
+	 * the 200-path refusal classifier for a collapsed `finishReason:
+	 * "content-filter"`. `"openai"` (set by every OpenAI Responses / Chat driver)
+	 * routes through classifyOpenAIRefusal → `vendor: "openai"`; `"copilot"` and
+	 * unset fall through to the category-less Copilot collapse (`vendor: "other"`).
+	 * `"anthropic"` and `"google"` refusals are instead detected from their
+	 * structured finish-step stop blocks and do not depend on this tag.
+	 */
+	vendor?: "anthropic" | "openai" | "copilot" | "google";
 	/**
 	 * Coalesce prefix-extending message items down to the final item.
 	 *
@@ -303,6 +316,13 @@ export async function* mapChunks(
 	// handler can classify the Anthropic refusal (with its credit) rather than only
 	// the category-less Copilot collapse.
 	let lastAnthropicStop: { stopReason?: string; stopDetails?: AnthropicStopDetails } | null = null;
+	// Last finish-step's raw Gemini generateContent safety metadata (R-RT15). The
+	// AI SDK collapses a 200-shaped Google SAFETY/PROHIBITED_CONTENT stop to
+	// finishReason="content-filter" at the `finish` layer; the structured
+	// promptFeedback / candidate finishReason / safetyRatings ride the preceding
+	// finish-step providerMetadata.google (or .vertex). Hold it so the `finish`
+	// handler can classify the Google refusal with its category.
+	let lastGoogleFinish: GeminiGenerateContentFinish | null = null;
 
 	for await (const raw of stream) {
 		const part = raw as { type: string } & Record<string, unknown>;
@@ -465,6 +485,22 @@ export async function* mapChunks(
 						stopDetails: anthropicMeta.stopDetails as AnthropicStopDetails | undefined,
 					};
 				}
+				// Capture Gemini generateContent safety metadata (R-RT15). Google AI /
+				// Vertex surface promptFeedback, the candidate finishReason, and
+				// safetyRatings under providerMetadata.google (or .vertex) on the
+				// finish-step; a 200-shaped safety block rides here before the AI SDK
+				// collapses it to finishReason "content-filter" at `finish`. Held for the
+				// `finish` handler, which classifies it into done.declined.
+				const googleMeta = (meta?.google ?? meta?.vertex) as
+					GeminiGenerateContentFinish | undefined;
+				if (
+					googleMeta &&
+					(googleMeta.promptFeedback != null ||
+						googleMeta.finishReason != null ||
+						googleMeta.safetyRatings != null)
+				) {
+					lastGoogleFinish = googleMeta;
+				}
 				break;
 			}
 			case "finish": {
@@ -511,8 +547,22 @@ export async function* mapChunks(
 							opts.reasoningOrigin,
 						)
 					: null;
-				const declined =
-					anthropicDeclined ?? classifyCopilotFinishReason(finishReason) ?? undefined;
+				// Vendor-specific 200-path classification. Anthropic and Google carry a
+				// structured stop block on the preceding finish-step (captured above), so
+				// prefer those — they recover the refusal category (and, for Anthropic, the
+				// fallback credit) that the content-filter collapse discards. Otherwise the
+				// only signal is the collapsed finishReason: an OpenAI-protocol route
+				// (opts.vendor === "openai") maps it through classifyOpenAIRefusal
+				// (vendor "openai"); every other route keeps the category-less Copilot
+				// collapse (vendor "other").
+				const googleDeclined = lastGoogleFinish
+					? classifyGeminiGenerateContent(lastGoogleFinish)
+					: null;
+				const vendorDeclined =
+					opts.vendor === "openai"
+						? classifyOpenAIRefusal(finishReason)
+						: classifyCopilotFinishReason(finishReason);
+				const declined = anthropicDeclined ?? googleDeclined ?? vendorDeclined ?? undefined;
 				yield {
 					type: "done",
 					usage: extractUsage(

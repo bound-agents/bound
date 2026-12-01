@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import {
 	classifyAnthropicRefusal,
 	classifyCopilotFinishReason,
+	classifyGeminiGenerateContent,
 	classifyGeminiInteractions400,
+	classifyOpenAIRefusal,
 	LLMRefusalError,
 } from "../model-declined";
 import { LLMError } from "../types";
@@ -95,6 +97,73 @@ describe("classifyCopilotFinishReason", () => {
 		expect(classifyCopilotFinishReason("length")).toBeNull();
 		expect(classifyCopilotFinishReason("tool-calls")).toBeNull();
 		expect(classifyCopilotFinishReason(undefined)).toBeNull();
+	});
+});
+
+describe("classifyOpenAIRefusal", () => {
+	it("maps a collapsed content-filter finish to a substitutable openai refusal", () => {
+		const outcome = classifyOpenAIRefusal("content-filter");
+		expect(outcome?.kind).toBe("model-declined");
+		expect(outcome?.vendor).toBe("openai");
+		expect(outcome?.category).toBeNull();
+		expect(outcome?.raw_reason).toBe("content-filter");
+		expect(outcome?.substitutable).toBe(true);
+	});
+
+	it("prefers the provider-native raw finish reason when supplied", () => {
+		const outcome = classifyOpenAIRefusal("content-filter", "content_filter");
+		expect(outcome?.raw_reason).toBe("content_filter");
+		expect(outcome?.vendor).toBe("openai");
+	});
+
+	it("returns null for non-content-filter finish reasons", () => {
+		expect(classifyOpenAIRefusal("stop")).toBeNull();
+		expect(classifyOpenAIRefusal("length")).toBeNull();
+		expect(classifyOpenAIRefusal("tool-calls")).toBeNull();
+		expect(classifyOpenAIRefusal(undefined)).toBeNull();
+	});
+});
+
+describe("classifyGeminiGenerateContent", () => {
+	it("maps a prompt-level blockReason to a substitutable google refusal", () => {
+		const outcome = classifyGeminiGenerateContent({
+			promptFeedback: { blockReason: "SAFETY" },
+		});
+		expect(outcome?.kind).toBe("model-declined");
+		expect(outcome?.vendor).toBe("google");
+		expect(outcome?.category).toBe("SAFETY");
+		expect(outcome?.raw_reason).toBe("SAFETY");
+		expect(outcome?.substitutable).toBe(true);
+	});
+
+	it.each(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"])(
+		"maps candidate finishReason=%s to a google refusal",
+		(reason) => {
+			const outcome = classifyGeminiGenerateContent({ finishReason: reason });
+			expect(outcome?.vendor).toBe("google");
+			expect(outcome?.category).toBe(reason);
+			expect(outcome?.substitutable).toBe(true);
+		},
+	);
+
+	it("maps a blocked safety rating with no explicit reason to a SAFETY refusal", () => {
+		const outcome = classifyGeminiGenerateContent({
+			finishReason: "STOP",
+			safetyRatings: [{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", blocked: true }],
+		});
+		expect(outcome?.vendor).toBe("google");
+		expect(outcome?.category).toBe("HARM_CATEGORY_DANGEROUS_CONTENT");
+		expect(outcome?.raw_reason).toBe("SAFETY");
+	});
+
+	it("returns null for a clean stop, unblocked ratings, and absent metadata", () => {
+		expect(classifyGeminiGenerateContent({ finishReason: "STOP" })).toBeNull();
+		expect(classifyGeminiGenerateContent({ finishReason: "MAX_TOKENS" })).toBeNull();
+		expect(
+			classifyGeminiGenerateContent({ safetyRatings: [{ category: "X", blocked: false }] }),
+		).toBeNull();
+		expect(classifyGeminiGenerateContent({})).toBeNull();
+		expect(classifyGeminiGenerateContent(undefined)).toBeNull();
 	});
 });
 

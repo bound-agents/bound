@@ -253,7 +253,7 @@ export class OpenAICompatibleDriver implements LLMBackend, SupportsModelDiscover
 						},
 					}),
 				}).fullStream,
-			map: { estimateInputFromMessages: params.messages },
+			map: { estimateInputFromMessages: params.messages, vendor: "openai" },
 		});
 	}
 
