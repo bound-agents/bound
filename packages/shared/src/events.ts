@@ -15,6 +15,12 @@ export interface EventMap {
 	"message:broadcast": { message: Message; thread_id: string };
 	"task:triggered": { task_id: string; trigger: string };
 	"task:completed": { task_id: string; result: string | null };
+	/**
+	 * A task row's status as last applied on this host. The sync transport emits
+	 * it when it applies a replicated `tasks` row, so a host that did not run the
+	 * task still learns when it stopped running (#351).
+	 */
+	"task:status": { task_id: string; status: string; thread_id: string | null };
 	"file:changed": { path: string; operation: "created" | "modified" | "deleted" };
 	"alert:created": { message: Message; thread_id: string };
 	"agent:cancel": { thread_id: string };

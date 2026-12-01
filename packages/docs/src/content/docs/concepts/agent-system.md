@@ -50,10 +50,11 @@ External events enter through integrations such as [webhooks](/bound/guides/webh
 contribute scoped tools appropriate to the receiving thread.
 
 While a connector-bound thread's loop runs, the connector can show that the agent is working.
-Discord shows a typing indicator in the subscribed channel from the moment a message reaches the
-agent until the loop finishes. Typing lasts at most two minutes, which also covers a loop that
-runs on a different host from the Discord connector and never reports that it finished. Channels
-without a subscription and slash commands never show typing.
+Discord shows a typing indicator in a channel with a `message.received` subscription from the
+moment a message reaches the agent until the loop finishes. When the loop runs on a different host
+from the Discord connector, typing ends once that host's task status syncs back. Typing lasts at
+most two minutes, which covers a host that never reports back. Channels without a
+`message.received` subscription and slash commands never show typing.
 
 A task runs on its own model hint first, then its thread's hint, then the cluster default model. The
 task hint applies even before the scheduler creates the task's thread. A deleted thread never

@@ -14,6 +14,7 @@ import {
 	findConnectorHandleForSyncNotification,
 	findHostWorkSpoolCapabilityById,
 	findMessageForSyncBroadcast,
+	findTaskById,
 	getBackfillableEntriesSorted,
 	getBackfillablePksSorted,
 	getCachedRowStateHashes,
@@ -648,6 +649,24 @@ export class WsTransport {
 						}
 					} catch (err) {
 						this.config.logger?.warn("WsTransport onApplied connector_handles failed", {
+							row_id: info.row_id,
+							err: err instanceof Error ? err.message : String(err),
+						});
+					}
+				} else if (info.table_name === "tasks") {
+					// Mirror a remote task's status locally so the connector leader can
+					// end activity for an event turn that ran on another host (#351).
+					try {
+						const task = findTaskById(this.config.db, info.row_id);
+						if (task) {
+							this.config.eventBus.emit("task:status", {
+								task_id: task.id,
+								status: task.status,
+								thread_id: task.thread_id ?? null,
+							});
+						}
+					} catch (err) {
+						this.config.logger?.warn("WsTransport onApplied tasks failed", {
 							row_id: info.row_id,
 							err: err instanceof Error ? err.message : String(err),
 						});
