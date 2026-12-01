@@ -33,6 +33,7 @@ import {
 	validateColumnName,
 } from "@bound/core";
 import type {
+	AdvisoryChangedEvent,
 	ChangeLogEntry,
 	Logger,
 	Message,
@@ -47,6 +48,7 @@ import {
 	generateHlc,
 	getTraceExporter,
 	HLC_ZERO,
+	isAdvisoryReopen,
 	reExportSpans,
 } from "@bound/shared";
 import { getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
@@ -627,7 +629,7 @@ export class WsTransport {
 					}
 				} else if (info.table_name === "advisories") {
 					try {
-						this.emitSyncedAdvisoryChange(info.row_id);
+						this.emitSyncedAdvisoryChange(info.row_id, info.previousRowData);
 					} catch (err) {
 						this.config.logger?.warn("WsTransport onApplied advisories failed", {
 							row_id: info.row_id,
@@ -674,13 +676,40 @@ export class WsTransport {
 	 * (#343), so a task waiting on this host wakes when the transition happened
 	 * on another host. Re-reads the committed row; a delete of an already
 	 * terminal row classifies to null and emits nothing.
+	 *
+	 * An `applied -> proposed` reopen (#348) classifies as a plain `status`
+	 * change, which never wakes `advisory:created:<type>` triagers. Detect the
+	 * reopen from the prior row (or, on a backfill/snapshot seed, from the row's
+	 * own reopen state) and emit a `created` event too, stamped with the reopen's
+	 * `modified_at` so its dedup key is distinct from the original creation and
+	 * from a later cycle, while a replay and a subsequent `proposed -> proposed`
+	 * edit collapse to the same key (or no reopen) and do not re-wake.
 	 */
-	private emitSyncedAdvisoryChange(advisoryId: string): void {
+	private emitSyncedAdvisoryChange(
+		advisoryId: string,
+		previousRow?: Record<string, unknown> | null,
+	): void {
 		const row = findAdvisoryById(this.config.db, advisoryId);
 		if (!row) return;
 		const transition = classifyAppliedAdvisory(row);
-		if (!transition) return;
-		const event = buildAdvisoryChangedEvent(row, transition);
+		if (transition) {
+			this.emitAdvisoryChangeOnce(buildAdvisoryChangedEvent(row, transition));
+		}
+		if (isAdvisoryReopen(row, previousRow)) {
+			this.emitAdvisoryChangeOnce({
+				...buildAdvisoryChangedEvent(row, "created"),
+				stamp: row.modified_at,
+			});
+		}
+	}
+
+	/**
+	 * Emit one synced `advisory:changed` event through the bounded FIFO dedup
+	 * (#343/#348). A hub re-forward, a repeated non-status edit, or a replayed
+	 * reopen maps to the same `<id>:<transition>:<status>:<stamp>` key and is
+	 * dropped; the delivery path's idempotency key is the durable backstop.
+	 */
+	private emitAdvisoryChangeOnce(event: AdvisoryChangedEvent): void {
 		const dedupKey = `${event.id}:${event.transition}:${event.status}:${event.stamp}`;
 		if (this.emittedAdvisoryChanges.has(dedupKey)) return;
 		this.emittedAdvisoryChanges.add(dedupKey);

@@ -14,6 +14,7 @@ import {
 } from "../advisories";
 import { deliverAdvisoryEvent, registerAdvisoryEventDelivery } from "../advisory-events";
 import { buildEventWakeupContent } from "../event-payload";
+import { reportFriction } from "../friction";
 
 const SITE = "site-home";
 
@@ -279,5 +280,88 @@ describe("advisory transition events (#343)", () => {
 		approveAdvisory(db, id, { note: "ok", by: "op" }, SITE);
 		expect(changes).toEqual([]);
 		expect(wakeups).toEqual([]);
+	});
+
+	it("a friction recurrence after applied re-wakes advisory:created:friction once per cycle (#348)", async () => {
+		seedEventTask(db, "advisory:created:friction");
+		const message = "relay stream stalled at seq 4";
+
+		// First sighting files the untriaged friction advisory and wakes the triager.
+		expect(reportFriction(db, { source: "probe", message, siteId: SITE, eventBus: bus })).toBe(
+			"created",
+		);
+		expect(wakeups.map((w) => w.trigger_key)).toEqual(["advisory:created:friction"]);
+		const id = (
+			db.query("SELECT id FROM advisories WHERE type = 'friction'").get() as { id: string }
+		).id;
+		expect(applyAdvisory(db, id, { note: "patched", by: "op" }, SITE, bus).ok).toBe(true);
+		wakeups = [];
+
+		// A recurrence after applied reopens to proposed and wakes the triager again.
+		await new Promise((r) => setTimeout(r, 5));
+		expect(reportFriction(db, { source: "probe", message, siteId: SITE, eventBus: bus })).toBe(
+			"reopened",
+		);
+		expect(wakeups.map((w) => w.trigger_key)).toEqual(["advisory:created:friction"]);
+		expect(intakeRows(db)).toHaveLength(2); // original creation + this reopen
+
+		// A re-report while still proposed writes nothing and does not re-wake.
+		wakeups = [];
+		expect(reportFriction(db, { source: "probe", message, siteId: SITE, eventBus: bus })).toBe(
+			"unchanged",
+		);
+		expect(wakeups).toEqual([]);
+
+		// A second genuine cycle (apply then recur) wakes the triager a third time.
+		expect(applyAdvisory(db, id, { note: "patched again", by: "op" }, SITE, bus).ok).toBe(true);
+		wakeups = [];
+		await new Promise((r) => setTimeout(r, 5));
+		expect(reportFriction(db, { source: "probe", message, siteId: SITE, eventBus: bus })).toBe(
+			"reopened",
+		);
+		expect(wakeups.map((w) => w.trigger_key)).toEqual(["advisory:created:friction"]);
+		expect(intakeRows(db)).toHaveLength(3);
+	});
+
+	it("a reopen created event delivers idempotently per modified_at stamp (#348)", () => {
+		const triager = seedEventTask(db, "advisory:created:friction");
+		const id = createAdvisory(
+			db,
+			{
+				type: "friction",
+				status: "proposed",
+				title: "friction: boom",
+				detail: "boom",
+				action: "",
+				impact: null,
+				evidence: null,
+			},
+			SITE,
+			null,
+			bus,
+		);
+		wakeups = [];
+		// The reopen created event the sync transport emits is stamped with the reopen
+		// modified_at, not the original proposed_at, so its idempotency key is distinct.
+		const reopen = {
+			id,
+			type: "friction" as const,
+			title: "friction: boom",
+			status: "proposed" as const,
+			transition: "created" as const,
+			resolved_by: null,
+			resolution_note: "recurred",
+			stamp: "2030-02-02T00:00:00.000Z",
+		};
+		expect(deliverAdvisoryEvent(db, bus, SITE, reopen)).toBe(1);
+		expect(deliverAdvisoryEvent(db, bus, SITE, reopen)).toBe(0); // replay is idempotent
+		expect(wakeups.map((w) => [w.trigger_key, w.task_id])).toEqual([
+			["advisory:created:friction", triager],
+		]);
+		// A later cycle carries a newer stamp and wakes again.
+		expect(
+			deliverAdvisoryEvent(db, bus, SITE, { ...reopen, stamp: "2030-03-03T00:00:00.000Z" }),
+		).toBe(1);
+		expect(wakeups).toHaveLength(2);
 	});
 });
