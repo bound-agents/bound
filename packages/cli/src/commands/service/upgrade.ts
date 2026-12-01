@@ -476,7 +476,7 @@ export async function runServiceUpgrade(
 
 	const target = releaseTarget(deps.platform, deps.arch);
 	if (!target.ok) return fail(target.error);
-	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main, deps.platform);
+	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main);
 	if (paths.scriptPath !== null) {
 		return fail(
 			`bound is running from source (${paths.scriptPath}); upgrade replaces the compiled binary, so run it from a release download or \`just install\``,

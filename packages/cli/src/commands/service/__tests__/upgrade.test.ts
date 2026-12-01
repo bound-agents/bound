@@ -33,6 +33,7 @@ const OLD_CHILD = 7001;
 const NEW_CHILD = 7002;
 const TAG = "v0.0.300";
 const TARGET = "darwin-arm64";
+const POSIX = process.platform !== "win32";
 
 let root: string;
 let configDir: string;
@@ -505,9 +506,9 @@ describe("runServiceUpgrade swap and readiness", () => {
 			const path = join(binDir, name);
 			expect(read(path)).toBe(`new-${name}`);
 			expect(read(`${path}.prev`)).toBe(`old-${name}`);
-			expect(statSync(path).mode & 0o777).toBe(0o755);
+			if (POSIX) expect(statSync(path).mode & 0o777).toBe(0o755);
 		}
-		expect(statSync(execPath).ino).not.toBe(inodeBefore);
+		if (POSIX) expect(statSync(execPath).ino).not.toBe(inodeBefore);
 		expect(stagedFiles()).toEqual([]);
 		expect(quarantined).toEqual(
 			["bound", "boundctl", "boundless"].map((name) => join(binDir, `${name}.next`)),
@@ -558,7 +559,7 @@ describe("runServiceUpgrade swap and readiness", () => {
 		expect(await runServiceUpgrade(args(), deps({ restart }))).toBe(1);
 		expect(read(execPath)).toBe("old-bound");
 		expect(read(join(binDir, "boundctl"))).toBe("old-boundctl");
-		expect(statSync(execPath).mode & 0o777).toBe(0o755);
+		if (POSIX) expect(statSync(execPath).mode & 0o777).toBe(0o755);
 		expect(restarts).toBe(2);
 		const message = errors.join("\n");
 		expect(message).toContain("upgrade failed after the swap: restart exited 1");
@@ -641,7 +642,7 @@ describe("runServiceUpgrade swap and readiness", () => {
 		for (const name of ["bound", "boundctl", "boundless"]) {
 			const path = join(binDir, name);
 			expect(read(path)).toBe(`old-${name}`);
-			expect(statSync(path).mode & 0o777).toBe(0o755);
+			if (POSIX) expect(statSync(path).mode & 0o777).toBe(0o755);
 		}
 		expect(stagedFiles()).toEqual([]);
 		expect(restarts).toBe(0);
