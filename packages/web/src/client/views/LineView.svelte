@@ -1,6 +1,11 @@
 <script lang="ts">
 	import type { ThreadDetail, TurnProvenanceInfo } from "@bound/client";
 	import type { YardExecutionEvent } from "@bound/shared";
+	import {
+		reduceStreamingToolInputs,
+		type StreamingToolChunk,
+		type StreamingToolInput,
+	} from "@bound/shared/streaming-tool-input";
 	import { ChevronLeft, Paperclip, Pencil } from "lucide-svelte";
 	import { onDestroy, onMount, tick } from "svelte";
 	import Btn from "../components/Btn.svelte";
@@ -72,14 +77,18 @@
 	$effect(() => {
 		void threadId;
 		pendingAuxInvokes = [];
+		streamingToolInputs = [];
 	});
 	let thread = $state<ThreadDetail | null>(null);
 	let panelMode = $state<"context" | "debugger">("context");
 
-	// Streaming state: accumulates partial text and reasoning from the agent while
-	// it's generating. Cleared when the full persisted message arrives via message:created.
+	// Streaming state: accumulates partial text, reasoning, and tool-call input
+	// from the agent while it's generating. Cleared when the full persisted message
+	// arrives via message:created, or when the agent goes idle.
 	let streamingText = $state("");
 	let streamingReasoning = $state("");
+	// Raw: the reducer returns a fresh array per chunk, so deep proxying is waste.
+	let streamingToolInputs = $state.raw<readonly StreamingToolInput[]>([]);
 
 	// A selected-turn range emitted by the debugger's turn scrubber. When set, the
 	// conversation dims other turns and scrolls the selected one into view.
@@ -252,8 +261,7 @@
 				// tool_call, or tool_result). The first persisted message after
 				// streaming means the turn progressed past the streaming phase.
 				if (msg.role !== "user") {
-					streamingText = "";
-					streamingReasoning = "";
+					clearStreaming();
 				}
 			}
 		}
@@ -285,9 +293,8 @@
 			const newMessages = latest.filter((m) => !known.has(m.id));
 			// If poll discovers new non-user messages, clear streaming text —
 			// the persisted content supersedes the streaming preview.
-			if ((streamingText || streamingReasoning) && newMessages.some((m) => m.role !== "user")) {
-				streamingText = "";
-				streamingReasoning = "";
+			if (hasStreaming() && newMessages.some((m) => m.role !== "user")) {
+				clearStreaming();
 			}
 			messages = mergeMessages(messages, latest);
 			yardState = reconcileYardExecutions(yardState, messages);
@@ -346,16 +353,27 @@
 		if (waiting && !status.active) waiting = false;
 		// Clear streaming text when the agent goes idle — defense-in-depth for
 		// cases where message:created arrives late or is dropped entirely.
-		if (!status.active && (streamingText || streamingReasoning)) {
-			streamingText = "";
-			streamingReasoning = "";
+		if (!status.active && hasStreaming()) {
+			clearStreaming();
 		}
+	}
+
+	function hasStreaming(): boolean {
+		return (
+			streamingText.length > 0 || streamingReasoning.length > 0 || streamingToolInputs.length > 0
+		);
+	}
+
+	function clearStreaming(): void {
+		streamingText = "";
+		streamingReasoning = "";
+		streamingToolInputs = [];
 	}
 
 	function handleStreamChunk(data: unknown): void {
 		const evt = data as {
 			thread_id?: string;
-			chunk?: { type?: string; content?: string; redacted_data?: string };
+			chunk?: StreamingToolChunk & { content?: string; redacted_data?: string };
 		};
 		if (evt.thread_id !== threadId) return;
 		if (evt.chunk?.type === "text" && evt.chunk.content) {
@@ -364,6 +382,8 @@
 		if (evt.chunk?.type === "thinking" && evt.chunk.content) {
 			streamingReasoning += evt.chunk.content;
 		}
+		const nextToolInputs = reduceStreamingToolInputs(streamingToolInputs, evt.chunk);
+		if (nextToolInputs !== streamingToolInputs) streamingToolInputs = nextToolInputs;
 	}
 
 	async function loadInitial(): Promise<void> {
@@ -798,6 +818,7 @@
 				{waiting}
 				{streamingText}
 				{streamingReasoning}
+				{streamingToolInputs}
 				turnRange={panelMode === "debugger" ? turnRange : null}
 				scrollRequest={panelMode === "context" ? scrollRequest : null}
 				threadColor={thread?.color ?? 0}

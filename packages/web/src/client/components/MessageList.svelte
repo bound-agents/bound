@@ -2,6 +2,7 @@
 	import type { TurnProvenanceInfo } from "@bound/client";
 	import { resolveAssistantLabel } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
+	import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
 	import { onMount, tick } from "svelte";
 	import {
 		type AuxInvokeRef,
@@ -26,6 +27,7 @@
 	import ModelSubstitutionNotice from "./ModelSubstitutionNotice.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 	import RouteFailoverNotice from "./RouteFailoverNotice.svelte";
+	import StreamingToolCall from "./StreamingToolCall.svelte";
 	import ToolCallCard from "./ToolCallCard.svelte";
 	import YardExecutionPanel from "./YardExecutionPanel.svelte";
 
@@ -57,6 +59,8 @@
 		waiting?: boolean;
 		streamingText?: string;
 		streamingReasoning?: string;
+		/** Tool calls whose arguments are still streaming in the live turn (#246). */
+		streamingToolInputs?: readonly StreamingToolInput[];
 		emptyText?: string | null;
 		turnRange?: TurnRange | null;
 		scrollRequest?: ScrollRequest | null;
@@ -103,6 +107,7 @@
 		waiting = false,
 		streamingText = "",
 		streamingReasoning = "",
+		streamingToolInputs = [],
 		emptyText = null,
 		turnRange = null,
 		scrollRequest = null,
@@ -647,7 +652,11 @@
 							{auxAgentName}
 							{threadColor}
 						/>
-					{:else if !streamingReasoning}
+					{/if}
+					{#each streamingToolInputs as input (input.id)}
+						<StreamingToolCall {input} {lineColor} />
+					{/each}
+					{#if !streamingText && !streamingReasoning && streamingToolInputs.length === 0}
 						<div class="role-label">{assistantLabel}</div>
 						<div class="thinking-caption">
 							<span>Thinking</span>

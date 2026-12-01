@@ -84,6 +84,10 @@ Attach several files to one message before sending it. Paste an image into the c
 
 Press Escape while the input is empty to clear every staged attachment.
 
+## Watch tool calls stream
+
+While the model writes a tool call's arguments, the live area shows a spinner with the tool name and up to four `key: value` argument lines, each trimmed to its newest text. The preview becomes the running tool card when the call dispatches to this terminal, and clears when the tool call is saved or the turn ends.
+
 ## Watch auxiliary work
 
 Foreground and background auxiliary invocations show a live running card while this terminal

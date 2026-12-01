@@ -298,6 +298,7 @@ The handler listens to six event bus events and pushes corresponding frames to c
 | `file:changed` | `"file_update"` | All connected clients | `{ path, operation }` where operation is `"created"`, `"modified"`, or `"deleted"` |
 | `alert:created` | `"alert"` | Thread subscribers only | The full alert message object |
 | `context:debug` | `"context:debug"` | Thread subscribers only | `{ turn_id, debug }` — context-budget breakdown for the debug panel |
+| `stream:chunk` | `"stream:chunk"` | Thread subscribers only | `{ thread_id, chunk }` — one live LLM stream delta (`text`, `thinking`, `tool_use_start`, `tool_use_args`, `tool_use_end`, `done`). Clients accumulate `text` / `thinking` into the in-progress turn and fold the three `tool_use_*` kinds into one live tool-call preview per call id (`reduceStreamingToolInputs` in `@bound/shared/streaming-tool-input`); every preview clears when a non-user `message:created` lands or the thread goes idle |
 
 All frames follow the envelope:
 ```json

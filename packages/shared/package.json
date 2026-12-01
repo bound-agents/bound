@@ -16,6 +16,7 @@
 		"./message-sender": "./src/message-sender.ts",
 		"./agent-name": "./src/agent-name.ts",
 		"./notification-format": "./src/notification-format.ts",
+		"./streaming-tool-input": "./src/streaming-tool-input.ts",
 		"./yard-format": "./src/yard-format.ts",
 		"./trace-collector": "./src/trace-collector.ts",
 		"./telemetry-api": "./src/telemetry-api.ts",

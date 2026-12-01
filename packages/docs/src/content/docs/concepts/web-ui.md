@@ -25,6 +25,8 @@ auxiliary child thread, instructions dispatched by the main agent carry the main
 instead of the operator's: the name recorded when the errand was sent, else the main agent's
 current name, else **agent**.
 
+While the agent is generating, the in-progress row shows its reasoning, its reply text, and any tool call whose arguments are still arriving. Each streaming tool call shows the tool name and one row per argument, with string values unescaped and long values trimmed to their newest text. The preview disappears when the persisted tool call appears or the agent goes idle.
+
 Agent turns, tool-call groups, and the in-progress thinking row use the same identity. In an
 auxiliary child thread they show the auxiliary agent's name; in any other thread they show the
 main agent's name from the **Persona** page, or **Agent** when no name is set.

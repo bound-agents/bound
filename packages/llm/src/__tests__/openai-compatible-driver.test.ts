@@ -147,6 +147,52 @@ describe("OpenAICompatibleDriver reasoning effort", () => {
 	});
 });
 
+describe("OpenAICompatibleDriver z.AI tool-argument streaming", () => {
+	const toolParams: ChatParams = {
+		...baseParams,
+		tools: [
+			{
+				type: "function",
+				function: { name: "lookup", description: "look up", parameters: { type: "object" } },
+			},
+		],
+	};
+
+	async function captureBody(providerName: string, params: ChatParams) {
+		let seenBody: Record<string, unknown> | undefined;
+		const captureFetch: typeof fetch = async (_input, init) => {
+			seenBody = init?.body ? JSON.parse(init.body as string) : undefined;
+			return sseResponse();
+		};
+		const driver = new OpenAICompatibleDriver({
+			baseUrl: "https://example.test/v1",
+			apiKey: "sk-test",
+			model: "test-model",
+			contextWindow: 8192,
+			providerName,
+			fetch: captureFetch,
+		});
+		await drain(driver.chat(params));
+		return seenBody ?? {};
+	}
+
+	it("sets tool_stream: true on z.AI requests that carry tools", async () => {
+		const body = await captureBody("zai", { ...toolParams, effort: "high" });
+		expect(body.tool_stream).toBe(true);
+		expect(body.reasoning_effort).toBe("high");
+	});
+
+	it("omits tool_stream when the z.AI request has no tools", async () => {
+		const body = await captureBody("zai", baseParams);
+		expect("tool_stream" in body).toBe(false);
+	});
+
+	it("never sends tool_stream to other OpenAI-compatible providers", async () => {
+		const body = await captureBody("cerebras", toolParams);
+		expect("tool_stream" in body).toBe(false);
+	});
+});
+
 describe("OpenAICompatibleDriver tool-result media", () => {
 	it("sends a tool-result image as a text placeholder, never as base64 in the tool message", async () => {
 		const imageData = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0MjQyNDI=";
