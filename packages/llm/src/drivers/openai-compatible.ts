@@ -247,11 +247,7 @@ export class OpenAICompatibleDriver implements LLMBackend, SupportsModelDiscover
 					// Unlike the mantle OpenAI Responses path, z.AI accepts "max" natively,
 					// so no folding is needed. Unset → omitted, leaving the provider's
 					// server-side default (z.AI: thinking on, effort "max").
-					...(params.effort && {
-						providerOptions: {
-							[this.providerName]: { reasoningEffort: params.effort },
-						},
-					}),
+					...openAICompatibleProviderOptions(this.providerName, params.effort, tools !== undefined),
 				}).fullStream,
 			map: { estimateInputFromMessages: params.messages, vendor: "openai" },
 		});
@@ -281,4 +277,24 @@ export class OpenAICompatibleDriver implements LLMBackend, SupportsModelDiscover
 			supports_fallback_credit: false,
 		};
 	}
+}
+
+/**
+ * Provider options for the OpenAI-compatible request body. Keys the SDK does
+ * not model (e.g. `tool_stream`) are spread verbatim into the wire body.
+ *
+ * z.AI only streams tool-call arguments incrementally when the request sets
+ * `tool_stream: true`; without it a GLM tool call arrives as one finished
+ * delta, so the live tool-input preview (`tool_use_args` stream chunks) has
+ * nothing to show until the call is complete.
+ */
+function openAICompatibleProviderOptions(
+	providerName: string,
+	effort: ChatParams["effort"],
+	hasTools: boolean,
+): { providerOptions?: Record<string, Record<string, string | boolean>> } {
+	const options: Record<string, string | boolean> = {};
+	if (effort) options.reasoningEffort = effort;
+	if (providerName === "zai" && hasTools) options.tool_stream = true;
+	return Object.keys(options).length > 0 ? { providerOptions: { [providerName]: options } } : {};
 }

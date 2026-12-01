@@ -235,6 +235,55 @@ describe("MessageList", () => {
 		);
 	});
 
+	it("renders streaming tool-call inputs as key/value previews in the live turn", async () => {
+		const Comp = await load();
+		const { target } = await dom.mount(Comp, {
+			messages: [msg({ id: "u", role: "user", content: "ping" })],
+			isAgentActive: true,
+			streamingToolInputs: [
+				{
+					id: "call-1",
+					name: "bash",
+					partialArgs: '{"command":"echo \\"hi\\"\\nls',
+					done: false,
+				},
+				{ id: "call-2", name: "read", partialArgs: "", done: true },
+			],
+		});
+		await dom.settle();
+		const first = target.querySelector('[data-streaming-tool-id="call-1"]');
+		expect(first?.textContent).toContain("bash");
+		expect(first?.textContent).toContain("writing arguments");
+		expect(first?.querySelector("dt")?.textContent).toBe("command");
+		expect(first?.querySelector("dd")?.textContent).toContain('echo "hi"\nls');
+		expect(target.querySelector('[data-streaming-tool-id="call-2"]')?.textContent).toContain(
+			"ready",
+		);
+		// A streaming tool row replaces the bare "Thinking" caption.
+		expect(target.querySelector(".thinking-caption")).toBeNull();
+	});
+
+	it("shows the newest lines of a long multi-line streaming value, not the oldest", async () => {
+		const Comp = await load();
+		const body = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\\n");
+		const { target } = await dom.mount(Comp, {
+			messages: [msg({ id: "u", role: "user", content: "ping" })],
+			isAgentActive: true,
+			streamingToolInputs: [
+				{ id: "call-1", name: "write", partialArgs: `{"content":"${body}`, done: false },
+			],
+		});
+		await dom.settle();
+		const dd = target.querySelector('[data-streaming-tool-id="call-1"] dd');
+		const text = dd?.textContent ?? "";
+		expect(text).toContain("line 20");
+		expect(text).toContain("line 13");
+		expect(text).not.toContain("line 12");
+		expect(text).not.toMatch(/line 1\n/);
+		// The value sits in a bottom-anchored box so the height cap clips old lines.
+		expect(dd?.querySelector(".streaming-tool-value")).not.toBeNull();
+	});
+
 	it("dims rows outside the active turn range and marks the active row", async () => {
 		const Comp = await load();
 		const { target } = await dom.mount(Comp, {

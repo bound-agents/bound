@@ -17,6 +17,7 @@ import { useCancelHandler } from "./hooks/useCancelHandler";
 import { useConnectionState } from "./hooks/useConnectionState";
 import { useMcpServers } from "./hooks/useMcpServers";
 import { useMessages } from "./hooks/useMessages";
+import { useStreamingToolInputs } from "./hooks/useStreamingToolInputs";
 import { useToolCalls } from "./hooks/useToolCalls";
 import { CLEAR_TERMINAL } from "./util/resizeRedraw";
 import { type ModelCandidate, resolveModelName } from "./util/resolve-model";
@@ -219,6 +220,8 @@ export function App({
 
 	// Track whether the agent loop is processing (for thinking indicator)
 	const [isProcessing, setIsProcessing] = useState(false);
+	// Tool calls whose arguments are still streaming from the model (#246).
+	const streamingToolInputs = useStreamingToolInputs(client, state.threadId);
 	useEffect(() => {
 		// A new thread starts idle: a spinner from the thread we left (whose
 		// inactive status we will never receive now) must not carry over.
@@ -585,6 +588,7 @@ export function App({
 				commitHash={commitHash}
 				messages={messages}
 				inFlightTools={inFlightTools}
+				streamingToolInputs={streamingToolInputs}
 				mcpServerCount={mcpServerCount}
 				bannerMessage={state.bannerMessage}
 				bannerType={state.bannerType}

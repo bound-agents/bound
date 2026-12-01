@@ -678,6 +678,70 @@ describe("LineView — live WS events and polling", () => {
 		expect(target.textContent).not.toContain("partial stream");
 	});
 
+	it("streams a live tool-call preview and clears it when the tool_call row lands", async () => {
+		const { target } = await mountView({
+			thread: thread(),
+			messages: [],
+			status: status({ active: true, state: "thinking" }),
+		});
+		const chunk = (c: Record<string, unknown>) =>
+			receive(requireDom(), { type: "stream:chunk", thread_id: "thread-abc-1234567890", chunk: c });
+		chunk({ type: "tool_use_start", id: "call-1", name: "boundless_write" });
+		chunk({
+			type: "tool_use_args",
+			id: "call-1",
+			partial_json: '{"path":"src/a.ts","content":"hel',
+		});
+		await dom?.settle();
+		const row = target.querySelector('[data-streaming-tool-id="call-1"]');
+		expect(row?.textContent).toContain("boundless_write");
+		expect(row?.textContent).toContain("src/a.ts");
+		expect(row?.textContent).toContain("hel");
+		expect(row?.textContent).not.toContain('"path"');
+		chunk({ type: "tool_use_args", id: "call-1", partial_json: 'lo"}' });
+		chunk({ type: "tool_use_end", id: "call-1" });
+		await dom?.settle();
+		expect(target.querySelector('[data-streaming-tool-id="call-1"]')?.textContent).toContain(
+			"hello",
+		);
+		receive(requireDom(), {
+			type: "message:created",
+			data: {
+				thread_id: "thread-abc-1234567890",
+				id: "tc-1",
+				role: "tool_call",
+				content: JSON.stringify([
+					{ type: "tool_use", id: "call-1", name: "boundless_write", input: {} },
+				]),
+			},
+		});
+		await dom?.settle();
+		expect(target.querySelector("[data-streaming-tool-id]")).toBeNull();
+	});
+
+	it("clears streaming tool-call previews when the agent goes idle", async () => {
+		const { target } = await mountView({
+			thread: thread(),
+			messages: [],
+			status: status({ active: true, state: "thinking" }),
+		});
+		receive(requireDom(), {
+			type: "stream:chunk",
+			thread_id: "thread-abc-1234567890",
+			chunk: { type: "tool_use_start", id: "call-2", name: "bash" },
+		});
+		await dom?.settle();
+		expect(target.querySelector('[data-streaming-tool-id="call-2"]')).not.toBeNull();
+		receive(requireDom(), {
+			type: "thread:status",
+			thread_id: "thread-abc-1234567890",
+			active: false,
+			state: null,
+		});
+		await dom?.settle();
+		expect(target.querySelector("[data-streaming-tool-id]")).toBeNull();
+	});
+
 	it("clears the waiting indicator when an assistant message:created arrives", async () => {
 		const { target } = await mountView({ thread: thread(), messages: [] });
 		// Enter the waiting state by sending; server echoes user + assistant message:created.

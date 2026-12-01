@@ -1,6 +1,7 @@
 import type { BoundClient, ConnectionState } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
 import { type Message, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
+import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
 import { Box, Static, Text, useStdout } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -25,6 +26,7 @@ import {
 	SessionHeader,
 	Spinner,
 	StatusBar,
+	StreamingToolInputCard,
 	TextInput,
 	ToolCallCard,
 	YardExecutionCard,
@@ -242,6 +244,8 @@ export interface ChatViewProps {
 			threadId?: string;
 		}
 	>;
+	/** Tool calls whose arguments are still streaming from the model (#246). */
+	streamingToolInputs?: readonly StreamingToolInput[];
 	mcpServerCount: number;
 	bannerMessage: string | null;
 	bannerType: "error" | "info" | null;
@@ -285,6 +289,8 @@ export interface ChatViewProps {
 	sandboxAvailable?: boolean | null;
 }
 
+const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
+
 /**
  * ChatView: Main conversation view with message history, text input, and status bar.
  *
@@ -305,6 +311,7 @@ export function ChatView({
 	commitHash,
 	messages,
 	inFlightTools,
+	streamingToolInputs = NO_STREAMING_TOOL_INPUTS,
 	mcpServerCount,
 	bannerMessage,
 	bannerType,
@@ -382,6 +389,12 @@ export function ChatView({
 					(!t.threadId || t.threadId === threadId),
 			),
 		[inFlightTools, threadId],
+	);
+	// Streaming tool-input rows hand off to the in-flight card once `tool:call`
+	// dispatches the same id, so the two never show the same call twice.
+	const visibleStreamingInputs = useMemo(
+		() => streamingToolInputs.filter((input) => !inFlightTools.has(input.id)),
+		[streamingToolInputs, inFlightTools],
 	);
 	// Live HUD: context-window gauge (context:debug events) + cluster spend
 	// (spoke-local /api/metrics over the synced turns table).
@@ -877,6 +890,16 @@ export function ChatView({
 						</Box>
 					)}
 
+					{/* Tool calls whose arguments are still streaming from the model.
+					    Each row hands off to its in-flight card as soon as `tool:call`
+					    dispatches the same id, and the hook clears the list when the
+					    persisted tool_call row lands or the thread goes idle. */}
+					{visibleStreamingInputs.map((input) => (
+						<Box key={`streaming-${input.id}`} marginBottom={1}>
+							<StreamingToolInputCard input={input} terminalColumns={termColumns} />
+						</Box>
+					))}
+
 					{/* In-flight tool calls. The per-card stdout budget is derived from
 					    the live terminal height and the number of concurrent tools so
 					    the whole dynamic region stays under the viewport — otherwise
@@ -901,14 +924,16 @@ export function ChatView({
 					    left no liveness signal at all. A live Yard run labels the
 					    spinner with whole-invocation progress and anchors elapsed
 					    at the run's start. */}
-					{(isProcessing || liveYard) && visibleInFlight.length === 0 && (
-						<Box>
-							<Spinner
-								label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
-								startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
-							/>
-						</Box>
-					)}
+					{(isProcessing || liveYard) &&
+						visibleInFlight.length === 0 &&
+						visibleStreamingInputs.length === 0 && (
+							<Box>
+								<Spinner
+									label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
+									startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
+								/>
+							</Box>
+						)}
 
 					{/* Ctrl-C hint */}
 					{ctrlCHint && (
