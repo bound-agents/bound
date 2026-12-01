@@ -222,7 +222,9 @@ operation](/bound/concepts/sync/) explains relay roles.
 **Purpose:** Inspect and edit the agent's shared persona.
 
 **Contains:** A **Main-agent name** field above a Markdown editor for the cluster-wide persona.
-The name labels the main agent's turns and its errands in auxiliary threads. **Save name** stores
+The name labels the main agent's turns and its errands in auxiliary threads, and the main agent
+sees it in its system prompt. It does not rename platform bot accounts such as the Discord bot,
+whose name comes from the platform's bot configuration. **Save name** stores
 the trimmed value, and **Clear**, or saving an empty field, returns to the default label. The field
 accepts up to 64 characters; a name the server rejects, such as one containing control
 characters, shows its error under the field and leaves the stored name unchanged.

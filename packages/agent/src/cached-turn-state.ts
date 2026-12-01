@@ -23,6 +23,12 @@ export interface CachedTurnState {
 	assemblyNowMs?: number;
 	/** Hash of tool definitions — change triggers cold path */
 	toolFingerprint: string;
+	/**
+	 * Configured main-agent display name (`cluster_config['agent_name']`, #349)
+	 * baked into the cached static system prompt; `null` when unset. A change
+	 * triggers the cold path so the warm path never reuses a stale name.
+	 */
+	agentName: string | null;
 	/** Resolved model id whose provider-facing projection produced this cache. */
 	modelId?: string;
 	/** Vision support used when image blocks were projected into cached messages. */

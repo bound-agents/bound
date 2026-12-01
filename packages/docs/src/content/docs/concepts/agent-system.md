@@ -23,6 +23,12 @@ work, or an external event. The loop then:
 The loop host coordinates this cycle. [Inference routing](/bound/concepts/inference/) and
 tool routing can place individual operations on another host without moving the loop itself.
 
+The main agent's system prompt carries the cluster-wide [persona](/bound/reference/configuration/#persona)
+and, when set, the configured [`agent_name`](/bound/reference/configuration/#agent_name) as
+`Configured display name: <name>`. Auxiliary agents replace the persona with their own identity
+and do not receive the name. Platform connector accounts, such as a Discord bot, keep the name
+their platform configuration gives them.
+
 ## Tool categories
 
 Bound combines several sources of tools in one registry:

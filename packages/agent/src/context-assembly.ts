@@ -32,6 +32,7 @@ import {
 } from "@bound/shared";
 import { context, createContextKey, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
+import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
 import { substituteUnsupportedBlocks } from "./content-substitution";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
@@ -1692,6 +1693,9 @@ Original output was too large for the context window. If you need the full conte
 		// "no persona slot at all".
 		persona:
 			params.personaOverride !== undefined ? params.personaOverride || null : loadPersona(db),
+		// #349: the configured display name rides beside the main persona only;
+		// an aux identity (personaOverride set) is not the main agent.
+		agentName: params.personaOverride === undefined ? loadAgentName(db) : null,
 		commandRegistry: params.commandRegistry ?? [],
 		hostName,
 		siteId,

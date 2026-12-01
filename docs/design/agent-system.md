@@ -241,6 +241,7 @@ The final message array is composed in this order:
 
 1. **Base system prompt** — a hardcoded instruction establishing the assistant identity and tool-use posture.
 2. **Persona** (optional) — the value of the synced `cluster_config['persona']` row, injected as a second `system` message. It is read live from the local SQLite on every cold assembly (no cache), so an edit on any host — via `boundctl set-persona` or `POST /api/persona` — propagates to every host and takes effect on the next turn. If the row is unset, this message is omitted.
+   - **Configured display name** (optional, #349) — when the synced `cluster_config['agent_name']` row is non-blank, `buildStaticSystemParts` pushes `Configured display name: <name>` directly after the persona. Main-agent assembly only: when `personaOverride` is set (aux loops) the line is never rendered. It is a static part, outside `stable-prefix/`, so `stableSubsectionHash` and `stablePrefixInputFingerprint` are unaffected (R-VC25). `CachedTurnState.agentName` records the name the cached system prompt was built with; `MainAgentLoop.prepareFrame` re-reads the row each turn and a mismatch disqualifies the warm path, so a rename forces a cold rebuild.
 3. **Orientation** — a stable `system` message listing available commands, current model, and host identity.
 4. **Skill body** (optional) — if the task's `payload` JSON contains `"skill": "<name>"` and that skill is active in the `skills` table, its SKILL.md content is injected as an additional `system` message. This injection happens outside the `noHistory` guard so it applies even when history is suppressed. If the referenced skill is not active, a note is deferred to the volatile context instead.
 5. **Message history** — all annotated messages from stage 5b.
@@ -258,6 +259,7 @@ The final message array is composed in this order:
 ```
 [ system: base prompt ]
 [ system: persona ]        <- only if the cluster_config['persona'] row is set
+[ system: display name ]   <- main agent only, if cluster_config['agent_name'] is set
 [ system: orientation ]    <- available commands, model, host identity
 [ system: skill body ]     <- only if task payload contains an active skill ref
 [ ... history messages ]
@@ -290,7 +292,11 @@ The persona is a single cluster-wide value stored in the synced `cluster_config[
 ```
 cluster_config['persona']   <- injected as a system message after the base prompt
                                (set via `boundctl set-persona` / the web UI)
+cluster_config['agent_name'] <- `Configured display name: <name>` after the persona,
+                               main agent only (set via `boundctl set-agent-name`)
 ```
+
+`agent_name` names the main agent inside Bound: errand sender labels, web UI turn labels, and the line above. It is deliberately decoupled from platform connector accounts — the Discord bot's username and nickname come from the bot's Discord configuration, not from this row.
 
 ---
 

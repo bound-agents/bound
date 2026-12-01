@@ -604,6 +604,91 @@ describe("warm-cold-path", () => {
 			expect(mockBackend.getCallCount()).toBeGreaterThanOrEqual(2);
 		});
 
+		it("#349: changing cluster_config['agent_name'] between turns forces cold reassembly", async () => {
+			globalDb.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, summary_through, summary_model_id, extracted_through, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				[
+					globalThreadId,
+					globalUserId,
+					"web",
+					"local",
+					0,
+					"Test Thread",
+					null,
+					null,
+					null,
+					null,
+					new Date().toISOString(),
+					new Date().toISOString(),
+					new Date().toISOString(),
+					0,
+				],
+			);
+			const setAgentName = (name: string) =>
+				globalDb.run(
+					"INSERT OR REPLACE INTO cluster_config (key, value, modified_at) VALUES ('agent_name', ?, ?)",
+					[name, new Date().toISOString()],
+				);
+			const insertUserMessage = (content: string) =>
+				globalDb.run(
+					"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+					[
+						randomUUID(),
+						globalThreadId,
+						"user",
+						content,
+						null,
+						null,
+						new Date().toISOString(),
+						new Date().toISOString(),
+						"local",
+						0,
+					],
+				);
+
+			const mockBackend = new MockLLMBackend();
+			const sharedStore = new InMemoryTurnStateStore();
+			const runTurn = async (pathLogs: CachePathLog[]) => {
+				const loop = new MainAgentLoop(
+					makeCtx(pathLogs, sharedStore),
+					createMockSandbox(),
+					createMockRouter(mockBackend),
+					{ threadId: globalThreadId, userId: globalUserId },
+				);
+				await loop.run();
+			};
+
+			try {
+				setAgentName("Polaris");
+				insertUserMessage("first question");
+				const logs1: CachePathLog[] = [];
+				await runTurn(logs1);
+				expect(logs1[0]?.path).toBe("cold");
+				const firstSystem = mockBackend.getCapturedParams()[0]?.system ?? "";
+				expect(firstSystem).toContain("Configured display name: Polaris");
+
+				// Unchanged name: the next turn stays warm.
+				insertUserMessage("second question");
+				const logs2: CachePathLog[] = [];
+				await runTurn(logs2);
+				expect(logs2[0]).toEqual({ path: "warm", reason: "warm-eligible" });
+
+				// Rename lands (locally or via sync replay): the warm path must not
+				// reuse the cached system prompt carrying the old name.
+				setAgentName("Vega");
+				insertUserMessage("third question");
+				const logs3: CachePathLog[] = [];
+				const callsBefore = mockBackend.getCapturedParams().length;
+				await runTurn(logs3);
+				expect(logs3[0]?.path).toBe("cold");
+				const renamedSystem = mockBackend.getCapturedParams()[callsBefore]?.system ?? "";
+				expect(renamedSystem).toContain("Configured display name: Vega");
+				expect(renamedSystem).not.toContain("Configured display name: Polaris");
+			} finally {
+				globalDb.run("DELETE FROM cluster_config WHERE key = 'agent_name'");
+			}
+		});
+
 		it("AC2.5: fresh volatile context generated each turn", async () => {
 			globalDb.run(
 				"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, summary_through, summary_model_id, extracted_through, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1226,6 +1311,7 @@ describe("warm-cold-path", () => {
 				fixedCacheIdx: seededMessages.length - 1,
 				lastMessageCreatedAt: new Date(Date.now() - 5_000).toISOString(),
 				toolFingerprint: computeToolFingerprint(undefined),
+				agentName: null,
 				debugSections: [],
 			});
 
