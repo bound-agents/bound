@@ -5,21 +5,24 @@ import { readMessageMetadata, updateRow } from "./change-log";
 import {
 	acknowledgeDurableWork,
 	consumePendingDispatchByIdempotencyKey,
+	type DurableWorkRow,
 	insertDurableWork,
 	LOCAL_WORK_TARGET,
 } from "./durable-work";
 import { countBackgroundToolCallsByThread } from "./repositories/messages";
 
-/** Set BOUND_DURABLE_DISPATCH=0 or false before startup to route new enqueues to legacy dispatch_queue. */
-let DURABLE_DISPATCH_ENQUEUE_ENABLED = !["0", "false"].includes(
-	process.env.BOUND_DURABLE_DISPATCH?.toLowerCase() ?? "",
-);
-
-/** Test seam for exercising the rollback route without changing production defaults. */
-export function setDurableDispatchEnqueueEnabledForTesting(enabled: boolean): void {
-	DURABLE_DISPATCH_ENQUEUE_ENABLED = enabled;
-}
-
+/**
+ * One dispatch event as consumers see it. Every dispatch row lives in
+ * `durable_work` (`kind = 'dispatch_message'`, `target_site_id = 'local'`);
+ * this projection keeps the queue-shaped field names the dispatcher, the WS
+ * session host, and the aux loops read.
+ *
+ * For a `client_tool_call`, `claimed_by` is the connection the call is bound
+ * to (`payload.connection_id`) and `status` is the client-call lifecycle:
+ * `pending` (not yet sent), `processing` (sent to the client), `acknowledged`
+ * (a result landed), or `expired` (TTL, connection close, cancel, or a nested
+ * loop that gave up on it).
+ */
 export interface DispatchEntry {
 	message_id: string;
 	thread_id: string;
@@ -33,25 +36,43 @@ export interface DispatchEntry {
 	durable_claim_token?: string | null;
 }
 
+/** JSON payload of a `dispatch_message` durable row. */
+export interface DispatchWorkPayload {
+	message_id: string;
+	thread_id: string;
+	event_type: string;
+	event_payload: string | null;
+	/** Connection a `client_tool_call` is bound to; null when unbound. */
+	connection_id?: string | null;
+}
+
 // Event type constants
 export const CLIENT_TOOL_CALL = "client_tool_call";
 export const TOOL_RESULT = "tool_result";
+
+/**
+ * `last_error` stamp that marks a consumed `client_tool_call` row as expired
+ * rather than acknowledged. Expiry is terminal and must never be redriven, so
+ * it retires to `consumed` (pruned with the other consumed fences) instead of
+ * `dead_letter` (which `workspool redrive` would put back on the wire).
+ */
+export const CLIENT_TOOL_CALL_EXPIRED = "client_tool_call expired";
+
+/** Every dispatch row: local-only, one durable kind, event type in the payload. */
+const DISPATCH_SCOPE = `target_site_id = '${LOCAL_WORK_TARGET}' AND kind = 'dispatch_message'`;
+/** Client tool calls wait on a client, never on the executor. */
+const CLIENT_CALL_SCOPE = `${DISPATCH_SCOPE} AND json_extract(payload, '$.event_type') = '${CLIENT_TOOL_CALL}'`;
+/** Executor-drained dispatch rows (everything except client tool calls). */
+const EXECUTOR_SCOPE = `${DISPATCH_SCOPE} AND json_extract(payload, '$.event_type') IS NOT '${CLIENT_TOOL_CALL}'`;
+const IN_FLIGHT = "claim_state IN ('pending', 'processing')";
 
 function toolResultIdempotencyKey(threadId: string, callId: string): string {
 	return `tool-result:${threadId}:${callId}`;
 }
 
-/**
- * Identity shared by the legacy queue and the durable spool: tool results key
- * on `(thread_id, call_id)` so a re-driven result is a no-op (R-UD9); every
- * other event keys on its message id.
- */
-function dispatchIdentity(
-	entry: Pick<DispatchEntry, "message_id" | "thread_id" | "event_type" | "event_payload">,
-): string {
-	return entry.event_type === TOOL_RESULT
-		? toolResultIdempotencyKey(entry.thread_id, JSON.parse(entry.event_payload ?? "{}").call_id)
-		: entry.message_id;
+/** Idempotency key of the durable row backing one client tool call entry. */
+export function clientToolCallIdempotencyKey(entryId: string): string {
+	return `client-tool-call:${entryId}`;
 }
 
 /** Dispatch wakeups share one durable kind; the event type stays in the payload. */
@@ -72,21 +93,14 @@ function enqueueDurableDispatch(
 			thread_id: threadId,
 			event_type: eventType,
 			event_payload: eventPayload,
-		}),
+		} satisfies DispatchWorkPayload),
 		idempotency_key: idempotencyKey,
 	});
 }
 
 /** Enqueue a user message for dispatch. Idempotent on its message id. */
 export function enqueueMessage(db: Database, messageId: string, threadId: string): void {
-	if (DURABLE_DISPATCH_ENQUEUE_ENABLED) {
-		enqueueDurableDispatch(db, threadId, messageId, "user_message", null, messageId);
-		return;
-	}
-	const now = new Date().toISOString();
-	db.prepare(
-		`INSERT OR IGNORE INTO dispatch_queue (message_id, thread_id, status, created_at, modified_at) VALUES (?, ?, 'pending', ?, ?)`,
-	).run(messageId, threadId, now, now);
+	enqueueDurableDispatch(db, threadId, messageId, "user_message", null, messageId);
 }
 
 /** Enqueue a notification for dispatch. */
@@ -97,26 +111,21 @@ export function enqueueNotification(
 	idempotencyKey?: string,
 ): string {
 	const entryId = idempotencyKey ?? randomUUID();
-	if (DURABLE_DISPATCH_ENQUEUE_ENABLED) {
-		enqueueDurableDispatch(
-			db,
-			threadId,
-			entryId,
-			"notification",
-			JSON.stringify(payload),
-			idempotencyKey ?? `notify:${entryId}`,
-		);
-		return entryId;
-	}
-	const now = new Date().toISOString();
-	db.prepare(
-		`INSERT OR IGNORE INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, created_at, modified_at) VALUES (?, ?, 'pending', 'notification', ?, ?, ?)`,
-	).run(entryId, threadId, JSON.stringify(payload), now, now);
+	enqueueDurableDispatch(
+		db,
+		threadId,
+		entryId,
+		"notification",
+		JSON.stringify(payload),
+		idempotencyKey ?? `notify:${entryId}`,
+	);
 	return entryId;
 }
 
 /**
- * Enqueue a client tool call for dispatch. The call waits on the client to execute and return a result.
+ * Enqueue a client tool call for dispatch. The call waits on the client to
+ * execute and return a result. The durable row's id IS the entry id, and the
+ * connection the call is bound to rides in `payload.connection_id`.
  * Returns the generated entry ID.
  */
 export function enqueueClientToolCall(
@@ -126,77 +135,51 @@ export function enqueueClientToolCall(
 	connectionId: string,
 ): string {
 	const messageId = randomUUID();
-	const now = new Date().toISOString();
-	db.prepare(
-		`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-		 VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)`,
-	).run(messageId, threadId, CLIENT_TOOL_CALL, JSON.stringify(payload), connectionId, now, now);
+	insertDurableWork(db, {
+		id: messageId,
+		target_site_id: LOCAL_WORK_TARGET,
+		kind: "dispatch_message",
+		payload: JSON.stringify({
+			message_id: messageId,
+			thread_id: threadId,
+			event_type: CLIENT_TOOL_CALL,
+			event_payload: JSON.stringify(payload),
+			connection_id: connectionId,
+		} satisfies DispatchWorkPayload),
+		idempotency_key: clientToolCallIdempotencyKey(messageId),
+	});
 	return messageId;
 }
 
 /**
  * Enqueue a tool result entry to trigger agent loop resume.
  *
- * IDEMPOTENT on `(thread_id, call_id)` (R-UD9) WHILE THE RE-DRIVE IS IN FLIGHT:
- * re-driving the same tool result — e.g. a relayed `client_result` retried after
- * a held/duplicated delivery — is a no-op that returns the EXISTING entry's id
- * rather than inserting a second row. Without this guard a relay retry would
- * double-enqueue and risk double-execution / a duplicate tool-result row.
- *
- * The dedup is scoped to rows still `pending`/`processing`. `call_id` is only
- * unique within one turn, NOT across a thread's lifetime — clients (boundless)
- * reuse `call_1, call_2, …` every turn. A guard that also matched already-
- * `acknowledged` rows would drop a legitimate NEW turn's re-drive for a reused
- * call_id, so the loop never gets its wakeup and the thread stalls one message
- * per turn (this was a real regression). Once the prior re-drive is
- * consumed (acknowledged), the same call_id is free to enqueue a fresh row; a
- * genuine retry arrives while the original is still in flight and is deduped.
- * The match is scoped to the canonical `{"call_id":"…"}` payload this function
- * writes, so it is stable across calls.
+ * IDEMPOTENT on `(thread_id, call_id)` (R-UD9): the durable row keys on
+ * `tool-result:<thread>:<call>`, so re-driving the same tool result — e.g. a
+ * relayed `client_result` retried after a held/duplicated delivery — is a
+ * no-op that returns the EXISTING entry's id rather than inserting a second
+ * row. Without this guard a relay retry would double-enqueue and risk
+ * double-execution / a duplicate tool-result row.
  *
  * Returns the (existing or newly-created) entry id.
  */
 export function enqueueToolResult(db: Database, threadId: string, callId: string): string {
 	const payload = JSON.stringify({ call_id: callId });
-	if (DURABLE_DISPATCH_ENQUEUE_ENABLED) {
-		const messageId = randomUUID();
-		enqueueDurableDispatch(
-			db,
-			threadId,
-			messageId,
-			TOOL_RESULT,
-			payload,
-			toolResultIdempotencyKey(threadId, callId),
-		);
-		const existing = db
-			.query(
-				"SELECT payload FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
-			)
-			.get(toolResultIdempotencyKey(threadId, callId)) as { payload: string } | null;
-		return existing
-			? (JSON.parse(existing.payload) as { message_id: string }).message_id
-			: messageId;
-	}
-	const existing = db
-		.prepare(
-			`SELECT message_id FROM dispatch_queue
-			 WHERE thread_id = ? AND event_type = ? AND event_payload = ?
-			   AND status IN ('pending', 'processing')
-			 LIMIT 1`,
-		)
-		.get(threadId, TOOL_RESULT, payload) as { message_id: string } | null;
-	if (existing) {
-		// Already enqueued for this (thread_id, call_id) — re-drive is a no-op.
-		return existing.message_id;
-	}
-
 	const messageId = randomUUID();
-	const now = new Date().toISOString();
-	db.prepare(
-		`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, created_at, modified_at)
-		 VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
-	).run(messageId, threadId, TOOL_RESULT, payload, now, now);
-	return messageId;
+	enqueueDurableDispatch(
+		db,
+		threadId,
+		messageId,
+		TOOL_RESULT,
+		payload,
+		toolResultIdempotencyKey(threadId, callId),
+	);
+	const existing = db
+		.query(
+			"SELECT payload FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
+		)
+		.get(toolResultIdempotencyKey(threadId, callId)) as { payload: string } | null;
+	return existing ? (JSON.parse(existing.payload) as { message_id: string }).message_id : messageId;
 }
 
 /**
@@ -269,19 +252,113 @@ export function resolveDeferredToolResult(
 	}
 }
 
+type ClientCallRow = Pick<
+	DurableWorkRow,
+	"id" | "payload" | "claim_state" | "last_error" | "created_at" | "claimed_at" | "consumed_at"
+>;
+
+const CLIENT_CALL_COLUMNS =
+	"id, payload, claim_state, last_error, created_at, claimed_at, consumed_at";
+
+function clientCallStatus(row: Pick<ClientCallRow, "claim_state" | "last_error">): string {
+	if (row.claim_state === "consumed")
+		return row.last_error === CLIENT_TOOL_CALL_EXPIRED ? "expired" : "acknowledged";
+	if (row.claim_state === "dead_letter") return "expired";
+	return row.claim_state;
+}
+
+function toClientEntry(row: ClientCallRow): DispatchEntry {
+	const payload = JSON.parse(row.payload) as DispatchWorkPayload;
+	return {
+		message_id: payload.message_id,
+		thread_id: payload.thread_id,
+		status: clientCallStatus(row),
+		claimed_by: payload.connection_id ?? null,
+		event_type: payload.event_type,
+		event_payload: payload.event_payload,
+		created_at: row.created_at,
+		modified_at: row.consumed_at ?? row.claimed_at ?? row.created_at,
+		durable_work_id: row.id,
+	};
+}
+
+function selectClientCalls(db: Database, where: string, params: string[]): DispatchEntry[] {
+	return (
+		db
+			.query(
+				`SELECT ${CLIENT_CALL_COLUMNS} FROM durable_work WHERE ${CLIENT_CALL_SCOPE} AND ${where} ORDER BY created_at ASC, rowid ASC`,
+			)
+			.all(...params) as ClientCallRow[]
+	).map(toClientEntry);
+}
+
+/** Retire in-flight client tool call rows matching `where` as expired. */
+function expireClientCallsWhere(db: Database, where: string, params: string[]): number {
+	return db.run(
+		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = ?, claim_token = NULL, claimed_at = NULL
+		 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND ${where}`,
+		[new Date().toISOString(), CLIENT_TOOL_CALL_EXPIRED, ...params],
+	).changes;
+}
+
+/** Atomic SELECT + expire inside BEGIN IMMEDIATE to prevent TOCTOU races. */
+function expireAndReturnClientCalls(
+	db: Database,
+	where: string,
+	params: string[],
+): DispatchEntry[] {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const expired = selectClientCalls(db, `${IN_FLIGHT} AND ${where}`, params);
+		if (expired.length > 0) {
+			const ids = expired.map((entry) => entry.message_id);
+			expireClientCallsWhere(db, `id IN (${ids.map(() => "?").join(",")})`, ids);
+		}
+		db.exec("COMMIT");
+		return expired;
+	} catch (error) {
+		try {
+			db.exec("ROLLBACK");
+		} catch {
+			// ROLLBACK may fail if transaction was already rolled back
+		}
+		throw error;
+	}
+}
+
 /** One client tool call entry by id, or null when it is gone. */
 export function findClientToolCallEntry(db: Database, entryId: string): DispatchEntry | null {
-	return db
-		.query("SELECT * FROM dispatch_queue WHERE message_id = ? AND event_type = ?")
-		.get(entryId, CLIENT_TOOL_CALL) as DispatchEntry | null;
+	const row = db
+		.query(`SELECT ${CLIENT_CALL_COLUMNS} FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`)
+		.get(entryId) as ClientCallRow | null;
+	return row ? toClientEntry(row) : null;
 }
 
 /** Current status of one client tool call entry, or null when it is gone. */
 export function getClientToolCallStatus(db: Database, entryId: string): string | null {
 	const row = db
-		.query("SELECT status FROM dispatch_queue WHERE message_id = ? AND event_type = ?")
-		.get(entryId, CLIENT_TOOL_CALL) as { status: string } | null;
-	return row?.status ?? null;
+		.query(`SELECT claim_state, last_error FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`)
+		.get(entryId) as Pick<ClientCallRow, "claim_state" | "last_error"> | null;
+	return row ? clientCallStatus(row) : null;
+}
+
+/**
+ * True when a `tool:result` for `(threadId, callId)` belongs to a client tool
+ * call that already expired (TTL, connection close, cancel). The WS result
+ * handler silently discards such a late result.
+ */
+export function hasExpiredClientToolCall(db: Database, threadId: string, callId: string): boolean {
+	const row = db
+		.query(
+			`SELECT 1 AS hit FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE}
+			   AND json_extract(payload, '$.thread_id') = ?
+			   AND ((claim_state = 'consumed' AND last_error = ?) OR claim_state = 'dead_letter')
+			   AND json_extract(json_extract(payload, '$.event_payload'), '$.call_id') = ?
+			 LIMIT 1`,
+		)
+		.get(threadId, CLIENT_TOOL_CALL_EXPIRED, callId) as { hit: number } | null;
+	return row !== null;
 }
 
 /**
@@ -292,303 +369,16 @@ export function getClientToolCallStatus(db: Database, entryId: string): string |
  * for an expired entry, and refuses to persist one for an entry it cannot ack.
  */
 export function expireClientToolCallIfInFlight(db: Database, entryId: string): boolean {
-	const now = new Date().toISOString();
-	const result = db
-		.prepare(
-			`UPDATE dispatch_queue SET status = 'expired', modified_at = ?
-			 WHERE message_id = ? AND event_type = ? AND status IN ('pending', 'processing')`,
-		)
-		.run(now, entryId, CLIENT_TOOL_CALL);
-	return result.changes > 0;
+	return expireClientCallsWhere(db, "id = ?", [entryId]) > 0;
 }
 
-/**
- * Mark a single client tool call entry as acknowledged.
- */
+/** Mark a single in-flight client tool call entry as acknowledged. */
 export function acknowledgeClientToolCall(db: Database, entryId: string): void {
-	const now = new Date().toISOString();
-	db.prepare(
-		`UPDATE dispatch_queue
-		 SET status = 'acknowledged', modified_at = ?
-		 WHERE message_id = ?`,
-	).run(now, entryId);
-}
-
-/**
- * Claim all pending messages for a thread. Returns the claimed entries and marks
- * them as 'processing' with the given host site ID.
- * Skips client_tool_call entries — they wait for client execution.
- */
-export function claimPending(db: Database, threadId: string, claimedBy: string): DispatchEntry[] {
-	const now = new Date().toISOString();
-	db.exec("BEGIN IMMEDIATE");
-	try {
-		// Durable first: this establishes the new-store fence before legacy rows are considered.
-		const durable = db
-			.query(
-				`SELECT * FROM durable_work WHERE target_site_id = ? AND kind = 'dispatch_message' AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ? ORDER BY created_at`,
-			)
-			.all(LOCAL_WORK_TARGET, threadId) as Array<{
-			id: string;
-			payload: string;
-			claim_token: string | null;
-			created_at: string;
-		}>;
-		const entries: DispatchEntry[] = [];
-		for (const row of durable) {
-			const token = randomUUID();
-			db.prepare(
-				"UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'",
-			).run(token, now, row.id);
-			const payload = JSON.parse(row.payload) as Pick<
-				DispatchEntry,
-				"message_id" | "thread_id" | "event_type" | "event_payload"
-			>;
-			entries.push({
-				...payload,
-				status: "processing",
-				claimed_by: claimedBy,
-				created_at: row.created_at,
-				modified_at: now,
-				durable_work_id: row.id,
-				durable_claim_token: token,
-			});
-		}
-		const pending = db
-			.prepare(
-				`SELECT * FROM dispatch_queue WHERE thread_id = ? AND status = 'pending' AND event_type != ? ORDER BY created_at ASC`,
-			)
-			.all(threadId, CLIENT_TOOL_CALL) as DispatchEntry[];
-		// Every durable state remains a bridge fence. In particular, allowing a
-		// legacy twin after a durable dead letter would silently bypass the durable
-		// failure decision; consumed rows retain the same fence during their TTL.
-		const durableFenceRows = db
-			.query(
-				`SELECT payload FROM durable_work
-				 WHERE target_site_id = ? AND kind = 'dispatch_message'
-				   AND json_extract(payload, '$.thread_id') = ?`,
-			)
-			.all(LOCAL_WORK_TARGET, threadId) as Array<{ payload: string }>;
-		const fenced = new Set(
-			durableFenceRows.map(({ payload }) =>
-				dispatchIdentity(
-					JSON.parse(payload) as Pick<
-						DispatchEntry,
-						"message_id" | "thread_id" | "event_type" | "event_payload"
-					>,
-				),
-			),
-		);
-		const legacy = pending.filter((entry) => !fenced.has(dispatchIdentity(entry)));
-		const suppressed = pending.filter((entry) => !legacy.includes(entry));
-		if (suppressed.length) {
-			const ids = suppressed.map((row) => row.message_id);
-			db.prepare(
-				`UPDATE dispatch_queue SET status = 'acknowledged', modified_at = ? WHERE message_id IN (${ids.map(() => "?").join(",")})`,
-			).run(now, ...ids);
-		}
-		if (legacy.length) {
-			const ids = legacy.map((r) => r.message_id);
-			const placeholders = ids.map(() => "?").join(",");
-			db.prepare(
-				`UPDATE dispatch_queue SET status = 'processing', claimed_by = ?, modified_at = ? WHERE message_id IN (${placeholders})`,
-			).run(claimedBy, now, ...ids);
-		}
-		db.exec("COMMIT");
-		return [...entries, ...legacy];
-	} catch (error) {
-		try {
-			db.exec("ROLLBACK");
-		} catch {}
-		throw error;
-	}
-}
-
-/**
- * Claim ONLY the pending `notification` entries for a thread (both stores).
- *
- * A nested aux loop owns its thread for the whole invocation, so the main
- * dispatcher refuses to claim for it (#294). The nested loop drains its own
- * notifications between turns through this narrower claim: `tool_result`
- * re-wakes, user messages, and client-tool calls stay untouched because the
- * inline client-tool resolver and the dispatcher own those.
- */
-export function claimPendingNotifications(
-	db: Database,
-	threadId: string,
-	claimedBy: string,
-): DispatchEntry[] {
-	const now = new Date().toISOString();
-	db.exec("BEGIN IMMEDIATE");
-	try {
-		const durable = db
-			.query(
-				`SELECT * FROM durable_work WHERE target_site_id = ? AND kind = 'dispatch_message' AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'notification' ORDER BY created_at`,
-			)
-			.all(LOCAL_WORK_TARGET, threadId) as Array<{
-			id: string;
-			payload: string;
-			created_at: string;
-		}>;
-		const entries: DispatchEntry[] = [];
-		for (const row of durable) {
-			const token = randomUUID();
-			db.prepare(
-				"UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'",
-			).run(token, now, row.id);
-			const payload = JSON.parse(row.payload) as Pick<
-				DispatchEntry,
-				"message_id" | "thread_id" | "event_type" | "event_payload"
-			>;
-			entries.push({
-				...payload,
-				status: "processing",
-				claimed_by: claimedBy,
-				created_at: row.created_at,
-				modified_at: now,
-				durable_work_id: row.id,
-				durable_claim_token: token,
-			});
-		}
-		const pending = db
-			.prepare(
-				`SELECT * FROM dispatch_queue WHERE thread_id = ? AND status = 'pending' AND event_type = 'notification' ORDER BY created_at ASC`,
-			)
-			.all(threadId) as DispatchEntry[];
-		// Same bridge fence as claimPending: a legacy twin of any durable row is
-		// suppressed, never delivered a second time.
-		const fenced = new Set(
-			(
-				db
-					.query(
-						`SELECT json_extract(payload, '$.message_id') AS message_id FROM durable_work
-						 WHERE target_site_id = ? AND kind = 'dispatch_message'
-						   AND json_extract(payload, '$.thread_id') = ?`,
-					)
-					.all(LOCAL_WORK_TARGET, threadId) as Array<{ message_id: string | null }>
-			).map((row) => row.message_id),
-		);
-		const legacy = pending.filter((entry) => !fenced.has(entry.message_id));
-		const suppressed = pending.filter((entry) => fenced.has(entry.message_id));
-		if (suppressed.length) {
-			const ids = suppressed.map((row) => row.message_id);
-			db.prepare(
-				`UPDATE dispatch_queue SET status = 'acknowledged', modified_at = ? WHERE message_id IN (${ids.map(() => "?").join(",")})`,
-			).run(now, ...ids);
-		}
-		if (legacy.length) {
-			const ids = legacy.map((r) => r.message_id);
-			db.prepare(
-				`UPDATE dispatch_queue SET status = 'processing', claimed_by = ?, modified_at = ? WHERE message_id IN (${ids.map(() => "?").join(",")})`,
-			).run(claimedBy, now, ...ids);
-		}
-		db.exec("COMMIT");
-		return [...entries, ...legacy];
-	} catch (error) {
-		try {
-			db.exec("ROLLBACK");
-		} catch {}
-		throw error;
-	}
-}
-
-/**
- * Mark a batch of message IDs as acknowledged (dispatch complete).
- */
-export function acknowledgeBatch(db: Database, entries: DispatchEntry[] | string[]): void {
-	if (entries.length > 0 && typeof entries[0] === "string") {
-		const now = new Date().toISOString();
-		const ids = entries as string[];
-		const placeholders = ids.map(() => "?").join(",");
-		db.prepare(
-			`UPDATE dispatch_queue SET status = 'acknowledged', modified_at = ? WHERE message_id IN (${placeholders})`,
-		).run(now, ...ids);
-		return;
-	}
-	const dispatchEntries = entries as DispatchEntry[];
-	const legacyIds = dispatchEntries
-		.filter((entry) => !entry.durable_work_id)
-		.map((entry) => entry.message_id);
-	if (legacyIds.length) {
-		const now = new Date().toISOString();
-		const placeholders = legacyIds.map(() => "?").join(",");
-		db.prepare(
-			`UPDATE dispatch_queue SET status = 'acknowledged', modified_at = ? WHERE message_id IN (${placeholders})`,
-		).run(now, ...legacyIds);
-	}
-	for (const entry of dispatchEntries)
-		if (entry.durable_work_id && entry.durable_claim_token)
-			acknowledgeDurableWork(db, entry.durable_work_id, entry.durable_claim_token);
-}
-
-/**
- * Reset all 'processing' entries back to 'pending'. Used at startup to recover
- * from interrupted inference. Returns the number of entries reset.
- * Excludes client_tool_call entries — they're handled separately.
- */
-export function resetProcessing(db: Database): number {
-	const now = new Date().toISOString();
-	db.prepare(
-		`UPDATE dispatch_queue
-		 SET status = 'pending', claimed_by = NULL, modified_at = ?
-		 WHERE status = 'processing' AND event_type != ?`,
-	).run(now, CLIENT_TOOL_CALL);
-	const row = db.query("SELECT changes() as c").get() as { c: number } | null;
-	return row?.c ?? 0;
-}
-
-/**
- * Reset 'processing' entries for a specific thread back to 'pending'.
- * Used when the drain loop yields cooperatively — only resets the yielding
- * thread's messages, not other threads' in-flight work.
- * Excludes client_tool_call entries — they're handled separately.
- */
-export function resetProcessingForThread(db: Database, threadId: string): number {
-	const now = new Date().toISOString();
-	db.prepare(
-		`UPDATE dispatch_queue
-		 SET status = 'pending', claimed_by = NULL, modified_at = ?
-		 WHERE status = 'processing' AND thread_id = ? AND event_type != ?`,
-	).run(now, threadId, CLIENT_TOOL_CALL);
-	const row = db.query("SELECT changes() as c").get() as { c: number } | null;
-	return row?.c ?? 0;
-}
-
-/** Release only this thread's abandoned durable dispatch claims after a yielded or failed loop. */
-export function resetProcessingDurableDispatchForThread(db: Database, threadId: string): number {
-	const row = db
-		.prepare(
-			`UPDATE durable_work
-			 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL
-			 WHERE target_site_id = ?
-			   AND kind = 'dispatch_message'
-			   AND claim_state = 'processing'
-			   AND json_extract(payload, '$.thread_id') = ?`,
-		)
-		.run(LOCAL_WORK_TARGET, threadId) as { changes: number };
-	return row.changes;
-}
-
-/**
- * Check if a thread has any pending (unclaimed) messages in the dispatch queue
- * that the executor should drain. Excludes client_tool_call entries — those are
- * waiting for client execution, not executor work, and would otherwise cause the
- * drain loop to spin (claimPending skips them, but the loop re-enters while
- * hasPending still reports true). See hasPendingClientToolCalls for the client
- * side of the queue.
- */
-export function hasPending(db: Database, threadId: string): boolean {
-	const row = db
-		.prepare(
-			`SELECT COUNT(*) as c FROM dispatch_queue WHERE thread_id = ? AND status = 'pending' AND event_type != ?`,
-		)
-		.get(threadId, CLIENT_TOOL_CALL) as { c: number };
-	const durable = db
-		.prepare(
-			`SELECT COUNT(*) as c FROM durable_work WHERE target_site_id = ? AND kind = 'dispatch_message' AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?`,
-		)
-		.get(LOCAL_WORK_TARGET, threadId) as { c: number };
-	return row.c + durable.c > 0;
+	db.run(
+		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = NULL, claim_token = NULL, claimed_at = NULL
+		 WHERE id = ? AND ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT}`,
+		[new Date().toISOString(), entryId],
+	);
 }
 
 /**
@@ -596,11 +386,11 @@ export function hasPending(db: Database, threadId: string): boolean {
  */
 export function hasPendingClientToolCalls(db: Database, threadId: string): boolean {
 	const row = db
-		.prepare(
-			`SELECT COUNT(*) as c FROM dispatch_queue
-			 WHERE thread_id = ? AND event_type = ? AND status IN ('pending', 'processing')`,
+		.query(
+			`SELECT COUNT(*) AS c FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?`,
 		)
-		.get(threadId, CLIENT_TOOL_CALL) as { c: number };
+		.get(threadId) as { c: number };
 	return row.c > 0;
 }
 
@@ -615,26 +405,34 @@ export function hasInFlightClientToolCallsForConnection(
 	connectionId: string,
 ): boolean {
 	const row = db
-		.prepare(
-			`SELECT COUNT(*) as c FROM dispatch_queue
-			 WHERE claimed_by = ? AND event_type = ? AND status IN ('pending', 'processing')`,
+		.query(
+			`SELECT COUNT(*) AS c FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.connection_id') = ?`,
 		)
-		.get(connectionId, CLIENT_TOOL_CALL) as { c: number };
+		.get(connectionId) as { c: number };
 	return row.c > 0;
 }
 
 /**
- * Get all pending/processing client tool calls for a thread.
+ * Get all pending/processing client tool calls for a thread, oldest first.
  * Returns the entries (event_payload is JSON-encoded).
  */
 export function getPendingClientToolCalls(db: Database, threadId: string): DispatchEntry[] {
-	return db
-		.prepare(
-			`SELECT * FROM dispatch_queue
-			 WHERE thread_id = ? AND event_type = ? AND status IN ('pending', 'processing')
-			 ORDER BY created_at ASC`,
-		)
-		.all(threadId, CLIENT_TOOL_CALL) as DispatchEntry[];
+	return selectClientCalls(db, `${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?`, [
+		threadId,
+	]);
+}
+
+/** Distinct threads holding an unresolved client tool call (boot recovery log). */
+export function listThreadsWithPendingClientToolCalls(db: Database): string[] {
+	return (
+		db
+			.query(
+				`SELECT DISTINCT json_extract(payload, '$.thread_id') AS thread_id FROM durable_work
+				 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT}`,
+			)
+			.all() as Array<{ thread_id: string }>
+	).map((row) => row.thread_id);
 }
 
 /**
@@ -647,11 +445,11 @@ export function countProcessingClientToolCallsForConnection(
 	connectionId: string,
 ): number {
 	const row = db
-		.prepare(
-			`SELECT COUNT(*) as c FROM dispatch_queue
-			 WHERE claimed_by = ? AND event_type = ? AND status = 'processing'`,
+		.query(
+			`SELECT COUNT(*) AS c FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND claim_state = 'processing' AND json_extract(payload, '$.connection_id') = ?`,
 		)
-		.get(connectionId, CLIENT_TOOL_CALL) as { c: number } | null;
+		.get(connectionId) as { c: number } | null;
 	return row?.c ?? 0;
 }
 
@@ -663,30 +461,29 @@ export function listQueuedClientToolCallsForConnection(
 	db: Database,
 	connectionId: string,
 ): DispatchEntry[] {
-	return db
-		.prepare(
-			`SELECT * FROM dispatch_queue
-			 WHERE claimed_by = ? AND event_type = ? AND status = 'pending'
-			 ORDER BY created_at ASC, rowid ASC`,
-		)
-		.all(connectionId, CLIENT_TOOL_CALL) as DispatchEntry[];
+	return selectClientCalls(
+		db,
+		"claim_state = 'pending' AND json_extract(payload, '$.connection_id') = ?",
+		[connectionId],
+	);
 }
 
 /**
  * Bind a queued (still `pending`) client tool call to the connection that will
- * run it, without advancing its status or `modified_at` (#315). Queue listing
- * and the connection-close reaper key on `claimed_by`, so a call queued under
- * an empty or stale connection id is still found.
+ * run it, without advancing its state or claim time (#315). Queue listing and
+ * the connection-close reaper key on `payload.connection_id`, so a call queued
+ * under an empty or stale connection id is still found.
  */
 export function assignQueuedClientToolCallConnection(
 	db: Database,
 	entryId: string,
 	connectionId: string,
 ): void {
-	db.prepare(
-		`UPDATE dispatch_queue SET claimed_by = ?
-		 WHERE message_id = ? AND event_type = ? AND status = 'pending'`,
-	).run(connectionId, entryId, CLIENT_TOOL_CALL);
+	db.run(
+		`UPDATE durable_work SET payload = json_set(payload, '$.connection_id', ?)
+		 WHERE id = ? AND ${CLIENT_CALL_SCOPE} AND claim_state = 'pending'`,
+		[connectionId, entryId],
+	);
 }
 
 /**
@@ -694,7 +491,7 @@ export function assignQueuedClientToolCallConnection(
  * Returns the list of expired entries.
  * Atomic SELECT + UPDATE inside BEGIN IMMEDIATE to prevent TOCTOU races.
  *
- * A `processing` row ages from `modified_at`, the moment `tool:call` was sent,
+ * A `processing` row ages from `claimed_at`, the moment `tool:call` was sent,
  * so time spent in the session host's admission queue (#315) never counts
  * against execution. A `pending` row (never sent) ages from `created_at`.
  *
@@ -715,22 +512,19 @@ export function expireClientToolCalls(
 	excludeThreadIds?: readonly string[],
 	excludeChildrenOfThreadIds?: readonly string[],
 ): DispatchEntry[] {
-	const now = new Date().toISOString();
 	const cutoff = new Date(Date.now() - ttlMs).toISOString();
-
+	const threadExpr = "json_extract(payload, '$.thread_id')";
 	const conditions = [
-		"event_type = ?",
-		"status IN ('pending', 'processing')",
-		"(CASE WHEN status = 'processing' THEN modified_at ELSE created_at END) < ?",
+		"(CASE WHEN claim_state = 'processing' THEN COALESCE(claimed_at, created_at) ELSE created_at END) < ?",
 	];
-	const params: string[] = [CLIENT_TOOL_CALL, cutoff];
+	const params: string[] = [cutoff];
 	if (threadId) {
-		conditions.push("thread_id = ?");
+		conditions.push(`${threadExpr} = ?`);
 		params.push(threadId);
 	}
 	const excluded = excludeThreadIds?.filter((t) => t.length > 0) ?? [];
 	if (excluded.length > 0) {
-		conditions.push(`thread_id NOT IN (${excluded.map(() => "?").join(", ")})`);
+		conditions.push(`${threadExpr} NOT IN (${excluded.map(() => "?").join(", ")})`);
 		params.push(...excluded);
 	}
 	// A child (aux) thread's call relayed here from another host waits under
@@ -738,43 +532,15 @@ export function expireClientToolCalls(
 	const parents = excludeChildrenOfThreadIds?.filter((t) => t.length > 0) ?? [];
 	if (parents.length > 0) {
 		conditions.push(
-			`thread_id NOT IN (SELECT id FROM threads WHERE parent_thread_id IN (${parents.map(() => "?").join(", ")}))`,
+			`${threadExpr} NOT IN (SELECT id FROM threads WHERE parent_thread_id IN (${parents.map(() => "?").join(", ")}))`,
 		);
 		params.push(...parents);
 	}
-	const whereClause = conditions.join(" AND ");
-
-	// Atomic SELECT + UPDATE inside BEGIN IMMEDIATE to prevent TOCTOU races
-	// in multi-process deployments. IMMEDIATE acquires a write lock before the
-	// SELECT, so no other process can modify the same entries concurrently.
-	db.exec("BEGIN IMMEDIATE");
-	try {
-		// Get the entries that will expire
-		const expired = db
-			.prepare(`SELECT * FROM dispatch_queue WHERE ${whereClause}`)
-			.all(...params) as DispatchEntry[];
-
-		// Update the entries to expired status
-		if (expired.length > 0) {
-			db.prepare(
-				`UPDATE dispatch_queue SET status = 'expired', modified_at = ? WHERE ${whereClause}`,
-			).run(now, ...params);
-		}
-
-		db.exec("COMMIT");
-		return expired;
-	} catch (error) {
-		try {
-			db.exec("ROLLBACK");
-		} catch {
-			// ROLLBACK may fail if transaction was already rolled back
-		}
-		throw error;
-	}
+	return expireAndReturnClientCalls(db, conditions.join(" AND "), params);
 }
 
 /**
- * Expire all in-flight (pending|processing) client tool calls claimed by a
+ * Expire all in-flight (pending|processing) client tool calls bound to a
  * specific connection, returning the affected entries.
  *
  * Used on WS close: a connection that just died can never deliver results for
@@ -790,102 +556,217 @@ export function expireClientToolCallsForConnection(
 	db: Database,
 	connectionId: string,
 ): DispatchEntry[] {
-	const now = new Date().toISOString();
-	const whereClause = "event_type = ? AND status IN ('pending', 'processing') AND claimed_by = ?";
-	const params = [CLIENT_TOOL_CALL, connectionId];
+	return expireAndReturnClientCalls(db, "json_extract(payload, '$.connection_id') = ?", [
+		connectionId,
+	]);
+}
 
+/**
+ * Cancel all in-flight client tool calls for a specific thread.
+ * Returns the count of cancelled entries.
+ */
+export function cancelClientToolCalls(db: Database, threadId: string): number {
+	return expireClientCallsWhere(db, "json_extract(payload, '$.thread_id') = ?", [threadId]);
+}
+
+/**
+ * Bind an in-flight client tool call to a connection and mark it sent
+ * (`processing`, claim time = now). Used when (re-)delivering tool calls.
+ */
+export function updateClaimedBy(db: Database, entryId: string, connectionId: string): void {
+	db.run(
+		`UPDATE durable_work
+		 SET payload = json_set(payload, '$.connection_id', ?), claim_state = 'processing', claimed_at = ?
+		 WHERE id = ? AND ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT}`,
+		[connectionId, new Date().toISOString(), entryId],
+	);
+}
+
+/**
+ * Boot recovery for client tool calls: a `processing` call was sent to a
+ * connection that died with the previous process. Reset it to `pending` and
+ * unbind it so a reconnecting client is re-assigned on its next connection.
+ * Returns the number of entries reset.
+ */
+export function resetProcessingClientToolCalls(db: Database): number {
+	return db.run(
+		`UPDATE durable_work
+		 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL,
+		     payload = json_set(payload, '$.connection_id', NULL)
+		 WHERE ${CLIENT_CALL_SCOPE} AND claim_state = 'processing'`,
+	).changes;
+}
+
+type DispatchRow = { id: string; payload: string; created_at: string };
+
+/** Claim the selected pending durable rows under fresh claim tokens. */
+function claimDispatchRows(
+	db: Database,
+	rows: DispatchRow[],
+	claimedBy: string,
+	now: string,
+): DispatchEntry[] {
+	const entries: DispatchEntry[] = [];
+	for (const row of rows) {
+		const token = randomUUID();
+		db.prepare(
+			"UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'",
+		).run(token, now, row.id);
+		const payload = JSON.parse(row.payload) as DispatchWorkPayload;
+		entries.push({
+			message_id: payload.message_id,
+			thread_id: payload.thread_id,
+			event_type: payload.event_type,
+			event_payload: payload.event_payload,
+			status: "processing",
+			claimed_by: claimedBy,
+			created_at: row.created_at,
+			modified_at: now,
+			durable_work_id: row.id,
+			durable_claim_token: token,
+		});
+	}
+	return entries;
+}
+
+function claimPendingWhere(
+	db: Database,
+	threadId: string,
+	claimedBy: string,
+	scope: string,
+): DispatchEntry[] {
+	const now = new Date().toISOString();
 	db.exec("BEGIN IMMEDIATE");
 	try {
-		const expired = db
-			.prepare(`SELECT * FROM dispatch_queue WHERE ${whereClause}`)
-			.all(...params) as DispatchEntry[];
-
-		if (expired.length > 0) {
-			db.prepare(
-				`UPDATE dispatch_queue SET status = 'expired', modified_at = ? WHERE ${whereClause}`,
-			).run(now, ...params);
-		}
-
+		const rows = db
+			.query(
+				`SELECT id, payload, created_at FROM durable_work
+				 WHERE ${scope} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+				 ORDER BY created_at, rowid`,
+			)
+			.all(threadId) as DispatchRow[];
+		const entries = claimDispatchRows(db, rows, claimedBy, now);
 		db.exec("COMMIT");
-		return expired;
+		return entries;
 	} catch (error) {
 		try {
 			db.exec("ROLLBACK");
-		} catch {
-			// ROLLBACK may fail if transaction was already rolled back
-		}
+		} catch {}
 		throw error;
 	}
 }
 
 /**
- * Cancel all pending client tool calls for a specific thread.
- * Returns the count of cancelled entries.
+ * Claim all pending messages for a thread. Returns the claimed entries and marks
+ * them as 'processing' under a fresh claim token.
+ * Skips client_tool_call entries — they wait for client execution.
  */
-export function cancelClientToolCalls(db: Database, threadId: string): number {
-	const now = new Date().toISOString();
-	db.prepare(
-		`UPDATE dispatch_queue
-		 SET status = 'expired', modified_at = ?
-		 WHERE thread_id = ? AND event_type = ? AND status IN ('pending', 'processing')`,
-	).run(now, threadId, CLIENT_TOOL_CALL);
-	const row = db.query("SELECT changes() as c").get() as { c: number } | null;
-	return row?.c ?? 0;
+export function claimPending(db: Database, threadId: string, claimedBy: string): DispatchEntry[] {
+	return claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE);
 }
 
 /**
- * Update the claimed_by and status fields of a dispatch_queue entry.
- * Used when re-delivering tool calls on reconnect.
+ * Claim ONLY the pending `notification` entries for a thread.
+ *
+ * A nested aux loop owns its thread for the whole invocation, so the main
+ * dispatcher refuses to claim for it (#294). The nested loop drains its own
+ * notifications between turns through this narrower claim: `tool_result`
+ * re-wakes, user messages, and client-tool calls stay untouched because the
+ * inline client-tool resolver and the dispatcher own those.
  */
-export function updateClaimedBy(db: Database, entryId: string, connectionId: string): void {
-	const now = new Date().toISOString();
-	db.prepare(
-		`UPDATE dispatch_queue
-		 SET claimed_by = ?, status = 'processing', modified_at = ?
-		 WHERE message_id = ?`,
-	).run(connectionId, now, entryId);
+export function claimPendingNotifications(
+	db: Database,
+	threadId: string,
+	claimedBy: string,
+): DispatchEntry[] {
+	return claimPendingWhere(
+		db,
+		threadId,
+		claimedBy,
+		`${DISPATCH_SCOPE} AND json_extract(payload, '$.event_type') = 'notification'`,
+	);
 }
 
 /**
- * Prune acknowledged entries older than the given ISO cutoff timestamp.
- * Returns the number of entries pruned.
+ * Mark a batch of dispatch entries as consumed (dispatch complete). Claimed
+ * entries retire under their claim token; bare message ids retire whichever
+ * in-flight executor row carries that message id.
  */
-export function pruneAcknowledged(db: Database, cutoff: string): number {
-	db.prepare(
-		`DELETE FROM dispatch_queue
-		 WHERE status = 'acknowledged' AND modified_at < ?`,
-	).run(cutoff);
-	const row = db.query("SELECT changes() as c").get() as { c: number } | null;
-	return row?.c ?? 0;
+export function acknowledgeBatch(db: Database, entries: DispatchEntry[] | string[]): void {
+	if (entries.length === 0) return;
+	if (typeof entries[0] === "string") {
+		const ids = entries as string[];
+		db.run(
+			`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
+			 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT}
+			   AND json_extract(payload, '$.message_id') IN (${ids.map(() => "?").join(",")})`,
+			[new Date().toISOString(), ...ids],
+		);
+		return;
+	}
+	for (const entry of entries as DispatchEntry[])
+		if (entry.durable_work_id && entry.durable_claim_token)
+			acknowledgeDurableWork(db, entry.durable_work_id, entry.durable_claim_token);
 }
 
 /**
- * Acknowledge any pending/processing `tool_result` dispatch entries for one
- * `(thread_id, call_id)`.
+ * Release only this thread's abandoned executor dispatch claims after a
+ * yielded or failed loop. Client tool calls keep their own lifecycle: a
+ * `processing` call is still out on the client.
+ */
+export function resetProcessingDurableDispatchForThread(db: Database, threadId: string): number {
+	return db.run(
+		`UPDATE durable_work
+		 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL
+		 WHERE ${EXECUTOR_SCOPE}
+		   AND claim_state = 'processing'
+		   AND json_extract(payload, '$.thread_id') = ?`,
+		[threadId],
+	).changes;
+}
+
+/**
+ * Check if a thread has any pending (unclaimed) dispatch rows that the
+ * executor should drain. Excludes client_tool_call entries — those are
+ * waiting for client execution, not executor work, and would otherwise cause
+ * the drain loop to spin (claimPending skips them, but the loop re-enters
+ * while hasPending still reports true). See hasPendingClientToolCalls for the
+ * client side.
+ */
+export function hasPending(db: Database, threadId: string): boolean {
+	const row = db
+		.query(
+			`SELECT COUNT(*) AS c FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?`,
+		)
+		.get(threadId) as { c: number };
+	return row.c > 0;
+}
+
+/** Distinct threads holding any pending dispatch row (boot re-dispatch). */
+export function listThreadsWithPendingDispatch(db: Database): string[] {
+	return (
+		db
+			.query(
+				`SELECT DISTINCT json_extract(payload, '$.thread_id') AS thread_id FROM durable_work
+				 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending'`,
+			)
+			.all() as Array<{ thread_id: string }>
+	).map((row) => row.thread_id);
+}
+
+/**
+ * Retire the pending `tool_result` re-wake for one `(thread_id, call_id)`.
  *
  * The normal client-tool track leaves this to the generic dispatcher: the loop
  * stops, `enqueueToolResult` queues a re-wake, and `claimPending` consumes it.
  * A NESTED loop (an aux invocation, #201) has no re-wake path — it resolves the
  * tool inline and keeps running — so nothing would ever claim the row. Left
- * pending it becomes a phantom wakeup that crash-recovery re-dispatches on the
- * next boot. The inline resolver calls this to close the entry it will never use.
- *
- * Closes the entry in BOTH stores: the legacy `dispatch_queue` twin AND, under
- * durable dispatch (the production default), the `durable_work` row
- * `enqueueToolResult` wrote. Without the durable arm the durable wakeup orphaned
- * as `pending` forever — `dispatch_message` carries a null TTL, so nothing
- * expired it — accumulating one row per inline tool call for the aux thread's
- * lifetime (#253).
+ * pending it becomes a phantom wakeup that never expires (`dispatch_message`
+ * carries a null TTL) and that crash-recovery re-dispatches on the next boot,
+ * accumulating one row per inline tool call for the aux thread's lifetime
+ * (#253). The inline resolver calls this to close the entry it will never use.
  */
 export function acknowledgeToolResultForCall(db: Database, threadId: string, callId: string): void {
-	const now = new Date().toISOString();
-	db.prepare(
-		`UPDATE dispatch_queue
-		 SET status = 'acknowledged', modified_at = ?
-		 WHERE thread_id = ? AND event_type = ? AND event_payload = ?
-		   AND status IN ('pending', 'processing')`,
-	).run(now, threadId, TOOL_RESULT, JSON.stringify({ call_id: callId }));
-	if (DURABLE_DISPATCH_ENQUEUE_ENABLED) {
-		consumePendingDispatchByIdempotencyKey(db, toolResultIdempotencyKey(threadId, callId), now);
-	}
+	consumePendingDispatchByIdempotencyKey(db, toolResultIdempotencyKey(threadId, callId));
 }

@@ -310,7 +310,7 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 				(
 					db
 						.query(
-							"SELECT COUNT(*) AS n FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+							"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 						)
 						.get(threadId) as { n: number }
 				).n > 0,
@@ -433,7 +433,9 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 		expect(readErrors(db, entry.id)).toHaveLength(0);
 
 		// Admitted, then answered inside the budget.
-		db.prepare("UPDATE dispatch_queue SET status = 'processing' WHERE message_id = ?").run(entryId);
+		db.prepare(
+			"UPDATE durable_work SET claim_state = 'processing', claimed_at = ? WHERE id = ?",
+		).run(new Date().toISOString(), entryId);
 		bus.emit("client_tool_call:dispatched", {
 			threadId,
 			callId,
@@ -475,7 +477,7 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 				(
 					db
 						.query(
-							"SELECT COUNT(*) AS n FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+							"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 						)
 						.get(threadId) as { n: number }
 				).n > 0,
@@ -498,7 +500,7 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 		const toolResultDispatchBefore = (
 			db
 				.query(
-					"SELECT COUNT(*) AS n FROM dispatch_queue WHERE thread_id = ? AND event_type = 'tool_result'",
+					"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'tool_result'",
 				)
 				.get(threadId) as { n: number }
 		).n;
@@ -532,7 +534,7 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 		const toolResultDispatchAfter = (
 			db
 				.query(
-					"SELECT COUNT(*) AS n FROM dispatch_queue WHERE thread_id = ? AND event_type = 'tool_result'",
+					"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'tool_result'",
 				)
 				.get(threadId) as { n: number }
 		).n;
@@ -598,7 +600,7 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 				(
 					db
 						.query(
-							"SELECT COUNT(*) AS n FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+							"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 						)
 						.get(threadId) as { n: number }
 				).n === 1,
@@ -614,7 +616,7 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 			(
 				db
 					.query(
-						"SELECT COUNT(*) AS n FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+						"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 					)
 					.get(threadId) as { n: number }
 			).n,

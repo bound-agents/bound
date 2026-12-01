@@ -1,12 +1,6 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import {
-	applyMetricsSchema,
-	applySchema,
-	insertRow,
-	setDurableDispatchEnqueueEnabledForTesting,
-	softDelete,
-} from "@bound/core";
+import { applyMetricsSchema, applySchema, insertRow, softDelete } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
 import { createIntrospectTool, runIntrospectResponseStamp } from "../introspect";
@@ -37,8 +31,6 @@ describe("introspect tool", () => {
 	}
 
 	beforeEach(() => {
-		// These tool contracts inspect the legacy bridge directly; core owns durable-dispatch behavior tests.
-		setDurableDispatchEnqueueEnabledForTesting(false);
 		db = new Database(":memory:");
 		applySchema(db);
 		applyMetricsSchema(db);
@@ -67,7 +59,6 @@ describe("introspect tool", () => {
 
 	afterEach(() => {
 		db.close();
-		setDurableDispatchEnqueueEnabledForTesting(true);
 	});
 
 	describe("AC1.1: Valid thread_id and message accepted", () => {
@@ -100,10 +91,12 @@ describe("introspect tool", () => {
 				timeout: 50, // Short timeout for immediate phase 1 verification
 			});
 
-			// Check dispatch_queue immediately (before timeout)
+			// Check the dispatch row immediately (before timeout)
 			await new Promise((r) => setTimeout(r, 10));
 			const queueEntry = db
-				.prepare("SELECT event_payload FROM dispatch_queue WHERE thread_id = ? LIMIT 1")
+				.prepare(
+					"SELECT json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? LIMIT 1",
+				)
 				.get("target-thread") as { event_payload: string } | null;
 			expect(queueEntry).not.toBeNull();
 
@@ -156,7 +149,9 @@ describe("introspect tool", () => {
 			expect(emittedEvents).toHaveLength(0);
 			expect(
 				db
-					.query("SELECT message_id FROM dispatch_queue WHERE thread_id = ?")
+					.query(
+						"SELECT id FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+					)
 					.get("other-user-target"),
 			).toBeNull();
 		});
@@ -316,10 +311,12 @@ describe("introspect tool", () => {
 				timeout: 50,
 			});
 
-			// Check dispatch_queue immediately (before timeout)
+			// Check the dispatch row immediately (before timeout)
 			await new Promise((r) => setTimeout(r, 10));
 			const queueEntry = db
-				.prepare("SELECT event_payload FROM dispatch_queue WHERE thread_id = ? LIMIT 1")
+				.prepare(
+					"SELECT json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? LIMIT 1",
+				)
 				.get("target-thread") as { event_payload: string } | null;
 
 			expect(queueEntry).not.toBeNull();
@@ -341,7 +338,7 @@ describe("introspect tool", () => {
 		const getCorrelationIdFromQueue = (threadId: string): string => {
 			const queueEntry = db
 				.prepare(
-					"SELECT event_payload FROM dispatch_queue WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1",
+					"SELECT json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? ORDER BY created_at DESC LIMIT 1",
 				)
 				.get(threadId) as { event_payload: string } | null;
 			if (!queueEntry) throw new Error("No queue entry found");

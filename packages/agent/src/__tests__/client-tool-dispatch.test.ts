@@ -440,9 +440,11 @@ describe("Client tool dispatch in MainAgentLoop", () => {
 			]);
 		}
 
-		// Verify dispatch_queue entry was created
+		// Verify the client tool dispatch row was created
 		const dispatchEntries = db
-			.prepare("SELECT * FROM dispatch_queue WHERE thread_id = ? AND event_type = ?")
+			.prepare(
+				"SELECT json_extract(payload, '$.connection_id') AS claimed_by, json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = ?",
+			)
 			.all(threadId, "client_tool_call") as any[];
 		expect(dispatchEntries.length).toBe(1);
 		const entry = dispatchEntries[0];
@@ -546,9 +548,11 @@ describe("Client tool dispatch in MainAgentLoop", () => {
 		expect(toolResultMsgs[0].content).toContain("server result");
 		expect(toolResultMsgs[0].content).toMatch(/\[duration: \d+\.\d{3}s\]$/);
 
-		// Verify dispatch_queue entry was created for client tool only
+		// Verify the client tool dispatch row was created for client tool only
 		const dispatchEntries = db
-			.prepare("SELECT * FROM dispatch_queue WHERE thread_id = ? AND event_type = ?")
+			.prepare(
+				"SELECT json_extract(payload, '$.connection_id') AS claimed_by, json_extract(payload, '$.event_payload') AS event_payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = ?",
+			)
 			.all(threadId, "client_tool_call") as any[];
 		expect(dispatchEntries.length).toBe(1);
 		const entry = dispatchEntries[0];

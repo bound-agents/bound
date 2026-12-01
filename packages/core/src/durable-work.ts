@@ -871,8 +871,7 @@ export function pruneConsumedDurableWork(db: Database, cutoff: string): number {
  * the re-wake `enqueueToolResult` queued. Left pending, that durable row is a
  * phantom wakeup that never expires (`dispatch_message` carries a null TTL) and
  * accumulates one row per inline tool call for the thread's lifetime (#253). The
- * inline resolver closes it here the same way it closes the legacy `dispatch_queue`
- * twin. Requiring `claim_state = 'pending'` leaves a concurrent claim untouched, so
+ * inline resolver closes it here. Requiring `claim_state = 'pending'` leaves a concurrent claim untouched, so
  * a row the ordinary dispatcher is mid-consuming is never clobbered. The consumed
  * row keeps the fence for its retention window (pruned by
  * {@link pruneConsumedDurableWork}), so a redelivered wakeup for the same identity

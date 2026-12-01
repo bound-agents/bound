@@ -23,12 +23,36 @@ function createMockDb(overrides?: {
 	return {
 		query: (_sql: string) => ({
 			get: overrides?.queryGet ? () => overrides.queryGet?.(_sql) : () => ({ id: "thread-123" }),
+			all: () => [],
 		}),
 		prepare: (_sql: string) => ({
 			run: overrides?.prepareRun ? () => overrides.prepareRun?.(_sql) : () => {},
 			all: overrides?.prepareAll ? () => overrides.prepareAll?.(_sql) : () => [],
 		}),
 	} as unknown as Database;
+}
+
+/** A client tool call row as `durable_work` stores it (dispatch reads go through `query().all`). */
+function durableClientCall(opts: {
+	status: "pending" | "processing";
+	connectionId: string | null;
+	at: string;
+}): Record<string, unknown> {
+	return {
+		id: "msg-1",
+		payload: JSON.stringify({
+			message_id: "msg-1",
+			thread_id: "thread-123",
+			event_type: "client_tool_call",
+			event_payload: JSON.stringify({ call_id: "call-123" }),
+			connection_id: opts.connectionId,
+		}),
+		claim_state: opts.status,
+		last_error: null,
+		created_at: opts.at,
+		claimed_at: opts.status === "processing" ? opts.at : null,
+		consumed_at: null,
+	};
 }
 
 describe("ClientConnection type and WS message schemas", () => {
@@ -759,26 +783,11 @@ describe("ClientConnection type and WS message schemas", () => {
 
 		it("should silently discard late tool:result for expired/canceled calls (AC3.4)", () => {
 			const eventBus = new TypedEventEmitter();
-			// Mock database with an old pending call (simulating expiration)
-			const oldTime = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+			// The call expired before its result arrived.
 			const mockDb = {
-				prepare: (_sql: string) => ({
-					all: () => [
-						{
-							message_id: "msg-1",
-							thread_id: "thread-123",
-							status: "expired",
-							claimed_by: null,
-							event_type: "client_tool_call",
-							event_payload: JSON.stringify({ call_id: "call-123" }),
-							created_at: oldTime,
-							modified_at: oldTime,
-						},
-					],
-					run: () => {},
-				}),
-				query: (_sql: string) => ({
-					get: () => null,
+				query: (sql: string) => ({
+					get: () => (sql.includes("'dead_letter'") ? { hit: 1 } : null),
+					all: () => [],
 				}),
 				exec: () => {},
 			} as unknown as Database;
@@ -818,23 +827,7 @@ describe("ClientConnection type and WS message schemas", () => {
 			const insertedMessages: Array<{ sql: string; values: unknown[] }> = [];
 
 			const mockDb = {
-				prepare: (sql: string) => ({
-					all: () => {
-						if (sql.includes("status = 'expired'")) return [];
-						// getPendingClientToolCalls path
-						return [
-							{
-								message_id: "msg-1",
-								thread_id: "thread-123",
-								status: "pending",
-								claimed_by: null,
-								event_type: "client_tool_call",
-								event_payload: JSON.stringify({ call_id: "call-123" }),
-								created_at: recentTime,
-								modified_at: recentTime,
-							},
-						];
-					},
+				prepare: (_sql: string) => ({
 					run: () => {},
 				}),
 				transaction: (fn: () => unknown) => () => {
@@ -850,7 +843,13 @@ describe("ClientConnection type and WS message schemas", () => {
 				query: (sql: string) => ({
 					// The handler re-reads the entry status inside its persist transaction.
 					get: () =>
-						sql.includes("SELECT status FROM dispatch_queue") ? { status: "pending" } : null,
+						sql.includes("SELECT claim_state, last_error FROM durable_work")
+							? { claim_state: "pending", last_error: null }
+							: null,
+					all: () =>
+						sql.includes("FROM durable_work")
+							? [durableClientCall({ status: "pending", connectionId: null, at: recentTime })]
+							: [],
 				}),
 				exec: () => {},
 			} as unknown as Database;
@@ -900,29 +899,9 @@ describe("ClientConnection type and WS message schemas", () => {
 			let acknowledged = false;
 
 			const mockDb = {
-				prepare: (sql: string) => ({
+				prepare: (_sql: string) => ({
 					get: () => null,
-					all: () => {
-						if (sql.includes("status = 'expired'")) return [];
-						// getPendingClientToolCalls path
-						return [
-							{
-								message_id: "msg-1",
-								thread_id: "thread-123",
-								status: "processing",
-								claimed_by: "conn-1",
-								event_type: "client_tool_call",
-								event_payload: JSON.stringify({ call_id: "call-123" }),
-								created_at: oldTime,
-								modified_at: oldTime,
-							},
-						];
-					},
-					run: (..._values: unknown[]) => {
-						if (sql.includes("status = 'acknowledged'")) {
-							acknowledged = true;
-						}
-					},
+					run: () => {},
 				}),
 				transaction: (fn: () => unknown) => () => {
 					fn();
@@ -932,12 +911,21 @@ describe("ClientConnection type and WS message schemas", () => {
 					if (sql.includes("INSERT INTO messages")) {
 						insertedMessages.push({ sql, values });
 					}
+					if (sql.includes("claim_state = 'consumed'") && sql.includes("last_error = NULL")) {
+						acknowledged = true;
+					}
 					return { changes: 1 };
 				},
 				query: (sql: string) => ({
 					// The handler re-reads the entry status inside its persist transaction.
 					get: () =>
-						sql.includes("SELECT status FROM dispatch_queue") ? { status: "pending" } : null,
+						sql.includes("SELECT claim_state, last_error FROM durable_work")
+							? { claim_state: "processing", last_error: null }
+							: null,
+					all: () =>
+						sql.includes("FROM durable_work")
+							? [durableClientCall({ status: "processing", connectionId: "conn-1", at: oldTime })]
+							: [],
 				}),
 				exec: () => {},
 			} as unknown as Database;
@@ -983,22 +971,7 @@ describe("ClientConnection type and WS message schemas", () => {
 			const insertedMessages: Array<{ sql: string; values: unknown[] }> = [];
 
 			const mockDb = {
-				prepare: (sql: string) => ({
-					all: () => {
-						if (sql.includes("status = 'expired'")) return [];
-						return [
-							{
-								message_id: "msg-1",
-								thread_id: "thread-123",
-								status: "pending",
-								claimed_by: null,
-								event_type: "client_tool_call",
-								event_payload: JSON.stringify({ call_id: "call-123" }),
-								created_at: recentTime,
-								modified_at: recentTime,
-							},
-						];
-					},
+				prepare: (_sql: string) => ({
 					run: () => {},
 				}),
 				transaction: (fn: () => unknown) => () => {
@@ -1014,7 +987,13 @@ describe("ClientConnection type and WS message schemas", () => {
 				query: (sql: string) => ({
 					// The handler re-reads the entry status inside its persist transaction.
 					get: () =>
-						sql.includes("SELECT status FROM dispatch_queue") ? { status: "pending" } : null,
+						sql.includes("SELECT claim_state, last_error FROM durable_work")
+							? { claim_state: "pending", last_error: null }
+							: null,
+					all: () =>
+						sql.includes("FROM durable_work")
+							? [durableClientCall({ status: "pending", connectionId: null, at: recentTime })]
+							: [],
 				}),
 				exec: () => {},
 			} as unknown as Database;

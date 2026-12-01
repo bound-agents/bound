@@ -20,6 +20,7 @@ import {
 	findUserDisplayNameById,
 	getClientToolCallStatus,
 	getPendingClientToolCalls,
+	hasExpiredClientToolCall,
 	hasInFlightClientToolCallsForConnection,
 	insertRow,
 	listClientSessionIdsByConnectionId,
@@ -1013,30 +1014,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		try {
 			const now = new Date().toISOString();
 
-			// First check for expired entries with this call_id
-			const expiredEntry = db
-				.prepare(
-					`SELECT * FROM dispatch_queue
-					 WHERE thread_id = ? AND event_type = 'client_tool_call' AND status = 'expired'`,
-				)
-				.all(msg.thread_id) as Array<{
-				message_id: string;
-				event_payload: string | null;
-			}>;
-
-			for (const entry of expiredEntry) {
-				if (!entry.event_payload) continue;
-				try {
-					const payload = JSON.parse(entry.event_payload) as { call_id?: string };
-					if (payload.call_id === msg.call_id) {
-						// Late tool:result for canceled call is silently discarded
-						// (accepted but not persisted, no error response)
-						return;
-					}
-				} catch {
-					// Ignore parse errors
-				}
-			}
+			// A late tool:result for an expired (canceled) call is silently
+			// discarded (accepted but not persisted, no error response).
+			if (hasExpiredClientToolCall(db, msg.thread_id, msg.call_id)) return;
 
 			// Look up the pending client tool call entry
 			const pendingCalls = getPendingClientToolCalls(db, msg.thread_id);
@@ -1604,7 +1584,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					enqueueToolResult(db, threadId, payload.call_id);
 
 					// Drive resume the same way the happy path does. enqueueToolResult
-					// alone only leaves a dispatch_queue row; the thread does not
+					// alone only leaves a dispatch row; the thread does not
 					// re-drive until something emits message:created — which is why a
 					// reaped call previously sat wedged until the next inbound message
 					// (a manual bump). Emitting it here routes through the server's
@@ -1756,7 +1736,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// Previously this scanned `status = 'pending'` only, so a call that had
 			// been delivered (→ 'processing') was missed entirely; and even for the
 			// rows it found, `emitToolCancel` writes the paired result but never
-			// flips the dispatch_queue status, so `hasPendingClientToolCalls` stayed
+			// flips the dispatch row's state, so `hasPendingClientToolCalls` stayed
 			// true forever and `server.ts` returned after one tool every turn. An
 			// editor restart re-claims the orphan to the new connection (see
 			// redeliverPendingToolCalls), defeating the TTL expiry scan's live-session

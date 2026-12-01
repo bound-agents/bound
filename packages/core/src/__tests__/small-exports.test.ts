@@ -57,7 +57,7 @@ describe("ThreadExecutor.activeThreads", () => {
 	});
 
 	it("reflects the active thread id for the duration of an execute() run", async () => {
-		// Real schema so hasPending / resetProcessingForThread can query dispatch_queue;
+		// Real schema so hasPending / resetProcessingDurableDispatchForThread can query durable_work;
 		// no pending rows → the loop runs once and releases the lock.
 		const db = createCoreTestDb();
 		const executor = new ThreadExecutor(db, silentLogger);

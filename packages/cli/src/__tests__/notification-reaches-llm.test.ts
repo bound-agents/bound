@@ -30,7 +30,7 @@ describe("Notification → LLM round-trip (Invariant #19)", () => {
 
 	beforeEach(() => {
 		siteId = randomUUID();
-		db.run("DELETE FROM dispatch_queue");
+		db.run("DELETE FROM durable_work");
 		db.run("DELETE FROM messages");
 		db.run("DELETE FROM threads");
 		db.run("DELETE FROM users");

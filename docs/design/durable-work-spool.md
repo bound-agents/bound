@@ -101,9 +101,17 @@ TTL keep the caller's value verbatim.
 
 ## Rollback and startup gates
 
-- **`BOUND_DURABLE_DISPATCH=0` (or `false`):** Routes new dispatch wakeups back to the legacy
-  `dispatch_queue`. Existing durable rows remain readable and drain first. Relay and intake work
-  always write to `durable_work`; non-advertising peer hops raise a typed routing error.
+- **Dispatch:** Every dispatch wakeup (`user_message`, `notification`, `tool_result`) and every
+  `client_tool_call` is a local `dispatch_message` row. Client tool calls carry their bound
+  connection in `payload.connection_id`; `claimPending` skips them. An acknowledged call retires to
+  `consumed`; an expired or cancelled one retires to `consumed` with
+  `last_error = 'client_tool_call expired'`, so `workspool redrive` never resends it. Relay and
+  intake work always write to `durable_work`; non-advertising peer hops raise a typed routing error.
+- **Legacy dispatch table:** `applySchema` drains `pending`/`processing` rows of a leftover
+  `dispatch_queue` table into `durable_work` (deterministic idempotency keys; rows whose dispatch
+  identity already has a durable twin are not copied; `client_tool_call` keeps `claimed_by` as
+  `connection_id`), then drops the table in the same transaction. A row that cannot be drained
+  aborts the transaction and keeps the table.
 - **Scheduled task fire:** The scheduler always fires due tasks through a `task_fire` durable-work row with a 5-minute TTL (`RPC_REQUEST_TTL_MS`).
 - **Startup refusal on populated legacy relay tables:** If a leftover `relay_outbox` or
   `relay_inbox` table exists at boot, Bound classifies rows per table into consumed

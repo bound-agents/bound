@@ -640,9 +640,8 @@ describe("API Routes", () => {
 			const now = new Date().toISOString();
 			const entryId = randomUUID();
 			db.prepare(
-				`INSERT INTO dispatch_queue
-				 (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-				 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 			).run(
 				entryId,
 				thread.id,
@@ -659,7 +658,7 @@ describe("API Routes", () => {
 			// Verify the entry is pending before cancel
 			const beforeCancel = db
 				.prepare(
-					`SELECT status FROM dispatch_queue WHERE message_id = ? AND event_type = 'client_tool_call'`,
+					`SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ? AND kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'client_tool_call'`,
 				)
 				.get(entryId) as { status: string };
 			expect(beforeCancel.status).toBe("pending");
@@ -675,7 +674,7 @@ describe("API Routes", () => {
 			// Verify the entry is now expired
 			const afterCancel = db
 				.prepare(
-					`SELECT status FROM dispatch_queue WHERE message_id = ? AND event_type = 'client_tool_call'`,
+					`SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ? AND kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'client_tool_call'`,
 				)
 				.get(entryId) as { status: string };
 			expect(afterCancel.status).toBe("expired");

@@ -422,7 +422,7 @@ async function handleInvoke(
 	// Background mode (#76): durable, dispatcher-owned execution. The original
 	// shape fired an untracked in-process promise, which died with the process
 	// and stranded the parent's placeholder forever. Instead, the seed message is
-	// enqueued through dispatch_queue and the thread handed to the server
+	// enqueued through the dispatch spool and the thread handed to the server
 	// dispatcher, which recognizes the correlation stamped on the seed, runs an
 	// AuxAgentLoop over the child thread, and resolves the placeholder on
 	// completion. Restart recovery is the ordinary dispatch machinery: bootstrap

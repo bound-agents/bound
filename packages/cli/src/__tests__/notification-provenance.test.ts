@@ -3,7 +3,7 @@
  *
  * The `notify` and introspect-style tools accept agent-authored
  * free-text content from a sibling thread. `enqueueNotification`
- * persists the payload into `dispatch_queue`; on dispatch claim,
+ * persists the payload into the dispatch spool (`durable_work`); on dispatch claim,
  * `resolveDelegationMessageId` calls `formatNotification` to render
  * the payload as a `role='developer'` message that gets inserted
  * into the target thread's history. The bridge then wraps developer
@@ -14,7 +14,7 @@
  * Live evidence (`_feedback:correction:misdiagnosis_from_secondary_summary_20260517`):
  * the agent saw a system-context summary with the phrase "byte-
  * different content + 1 notify fallback" and built a full dedup
- * fix in commit ae81ff1 (dispatch_queue dedup_key + 14 tests)
+ * fix in commit ae81ff1 (dispatch dedup_key + 14 tests)
  * BEFORE Kara said "that wasn't the problem at all" — at which
  * point checking the source thread immediately revealed the real
  * failure was in `ai-sdk-bridge.ts toModelMessages` dev-flush

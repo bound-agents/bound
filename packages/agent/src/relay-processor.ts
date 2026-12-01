@@ -1117,7 +1117,7 @@ export class RelayProcessor {
 	 * Receiving side of a routed notify/introspect wakeup (#91 under unified
 	 * delegation). The sender resolved THIS host as the holder of the thread's
 	 * live WS session and shipped the notification payload here instead of
-	 * enqueueing into its own local dispatch_queue — so exactly one host wakes
+	 * enqueueing into its own local dispatch spool — so exactly one host wakes
 	 * the thread, beside its session. Delivery is UNCONDITIONAL (no re-routing):
 	 * a session row churning mid-flight must not ping-pong the wakeup between
 	 * hosts. Worst case (session died in flight) the wakeup runs where the

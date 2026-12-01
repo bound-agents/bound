@@ -1187,7 +1187,7 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 	 * Seed a non-background web thread with a pending user_message, then wake it.
 	 * The fake agentLoopFactory runs a loop that resolves to a terminal text
 	 * result. We assert the loop ran (the core dispatch path executed), the turn
-	 * opened and closed, and the batch was acknowledged (the dispatch_queue entry
+	 * opened and closed, and the batch was acknowledged (the dispatch entry
 	 * is no longer pending).
 	 */
 	it("opens a turn, runs the local loop, and acknowledges the batch for a pending user message", async () => {
@@ -1271,7 +1271,9 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 		// The claimed user_message was acknowledged: no pending dispatch entry
 		// remains for this thread.
 		const pending = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND status = 'pending'")
+			.query(
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND claim_state = 'pending'",
+			)
 			.get(threadId) as { c: number };
 		expect(pending.c).toBe(0);
 
@@ -1421,7 +1423,9 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 		expect(loopRan).toBe(true);
 		// Error path still acknowledges so the entry is not stuck pending.
 		const pending = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND status = 'pending'")
+			.query(
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND claim_state = 'pending'",
+			)
 			.get(threadId) as { c: number };
 		expect(pending.c).toBe(0);
 		expect(result.threadExecutor.isActive(threadId)).toBe(false);
@@ -1494,7 +1498,9 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 
 		expect(loopRan).toBe(true);
 		const pending = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND status = 'pending'")
+			.query(
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND claim_state = 'pending'",
+			)
 			.get(threadId) as { c: number };
 		expect(pending.c).toBe(0);
 	});
@@ -1542,8 +1548,8 @@ describe("initServer — client-tool expiry scan", () => {
 		// session, so it is eligible for expiry.
 		const staleAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 		db.prepare(
-			`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-			 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 		).run(
 			randomUUID(),
 			threadId,
@@ -1570,7 +1576,7 @@ describe("initServer — client-tool expiry scan", () => {
 			await new Promise((r) => setTimeout(r, 25));
 			expiredRow = db
 				.query(
-					"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 				)
 				.get(threadId) as { status: string } | null;
 			if (expiredRow?.status === "expired") break;
@@ -1634,8 +1640,8 @@ describe("initServer — client-tool expiry scan", () => {
 
 		const staleAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 		db.prepare(
-			`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-			 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 		).run(
 			randomUUID(),
 			threadId,
@@ -1663,7 +1669,7 @@ describe("initServer — client-tool expiry scan", () => {
 
 		const row = db
 			.query(
-				"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+				"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 			)
 			.get(threadId) as { status: string } | null;
 		// Still pending: the live session shielded it from the TTL reap.
@@ -1731,8 +1737,8 @@ describe("initServer — client-tool expiry scan", () => {
 
 		const staleAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 		db.prepare(
-			`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-			 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 		).run(
 			randomUUID(),
 			childThreadId,
@@ -1756,7 +1762,7 @@ describe("initServer — client-tool expiry scan", () => {
 		await new Promise((r) => setTimeout(r, 200));
 		const row = db
 			.query(
-				"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+				"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 			)
 			.get(childThreadId) as { status: string } | null;
 		expect(row?.status).toBe("pending");
@@ -1775,8 +1781,8 @@ describe("initServer — client-tool expiry scan", () => {
 
 		const staleAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 		db.prepare(
-			`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-			 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 		).run(
 			randomUUID(),
 			threadId,
@@ -1802,7 +1808,7 @@ describe("initServer — client-tool expiry scan", () => {
 			await new Promise((r) => setTimeout(r, 200));
 			const spared = db
 				.query(
-					"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 				)
 				.get(threadId) as { status: string } | null;
 			expect(spared?.status).toBe("pending");
@@ -1815,7 +1821,7 @@ describe("initServer — client-tool expiry scan", () => {
 			await new Promise((r) => setTimeout(r, 25));
 			row = db
 				.query(
-					"SELECT status FROM dispatch_queue WHERE thread_id = ? AND event_type = 'client_tool_call'",
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'client_tool_call'",
 				)
 				.get(threadId) as { status: string } | null;
 			if (row?.status === "expired") break;
@@ -1928,7 +1934,7 @@ describe("initServer — warm-poke driver", () => {
 
 		// The driver enqueues a `cache_warm_poke` notification and immediately
 		// drives handleThread, which consumes (acks + deletes) the transient
-		// dispatch_queue notification row and injects a durable developer-role
+		// dispatch notification row and injects a durable developer-role
 		// `[cache-warm-poke]` marker message. Assert on that persistent marker —
 		// the queue row is gone by the time we poll.
 		let pokeCount = 0;
@@ -1970,7 +1976,7 @@ describe("initServer — warm-poke driver", () => {
 
 		const poke = db
 			.query(
-				"SELECT COUNT(*) AS c FROM dispatch_queue WHERE event_payload LIKE '%cache_warm_poke%'",
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND claim_state IN ('pending', 'processing') AND payload LIKE '%cache_warm_poke%'",
 			)
 			.get() as { c: number };
 		expect(poke.c).toBe(0);
@@ -2265,7 +2271,9 @@ describe("initServer — handleThread trace/recovery paths", () => {
 
 		expect(loopRan).toBe(true);
 		const pending = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND status = 'pending'")
+			.query(
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND claim_state = 'pending'",
+			)
 			.get(threadId) as { c: number };
 		expect(pending.c).toBe(0);
 	});
@@ -2308,7 +2316,7 @@ describe("initServer — handleThread trace/recovery paths", () => {
 
 	/**
 	 * initServer's boot-recovery block (server.ts ~1294-1305) scans
-	 * dispatch_queue for threads with pending entries and re-dispatches each.
+	 * the local dispatch spool for threads with pending entries and re-dispatches each.
 	 * Seeding a pending user message BEFORE initServer runs (no event emitted)
 	 * drives that recovery dispatch: the loop runs purely from the boot scan.
 	 */
@@ -2338,7 +2346,9 @@ describe("initServer — handleThread trace/recovery paths", () => {
 
 		expect(loopRan).toBe(true);
 		const pending = db
-			.query("SELECT COUNT(*) AS c FROM dispatch_queue WHERE thread_id = ? AND status = 'pending'")
+			.query(
+				"SELECT COUNT(*) AS c FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND claim_state = 'pending'",
+			)
 			.get(threadId) as { c: number };
 		expect(pending.c).toBe(0);
 	});
@@ -2356,8 +2366,8 @@ describe("initServer — handleThread trace/recovery paths", () => {
 		// An outstanding (un-acked) client tool call keeps the barrier closed.
 		const now = new Date().toISOString();
 		db.prepare(
-			`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-			 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 		).run(
 			randomUUID(),
 			threadId,

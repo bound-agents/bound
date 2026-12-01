@@ -1,12 +1,6 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import {
-	applySchema,
-	enqueueNotification,
-	enqueueToolResult,
-	insertRow,
-	setDurableDispatchEnqueueEnabledForTesting,
-} from "@bound/core";
+import { applySchema, enqueueNotification, enqueueToolResult, insertRow } from "@bound/core";
 import { AuxAgentLoop, isAuxLoopRunning, registerRunningAuxLoop } from "../aux-agent-loop";
 import type { BoundPreparedFrame } from "../bound-agent-loop";
 import { createNotifyTool } from "../tools/notify";
@@ -56,7 +50,6 @@ describe("aux loop notification delivery (#294)", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		applySchema(db);
-		setDurableDispatchEnqueueEnabledForTesting(true);
 		insertThread(db, "aux-thread", "agent-1");
 		insertThread(db, "main-thread", null);
 	});

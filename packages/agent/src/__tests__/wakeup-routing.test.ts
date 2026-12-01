@@ -7,7 +7,7 @@ import type { NotifyWakeupPayload } from "../wakeup-routing";
 import { deliverNotificationWakeup, routeNotificationWakeup } from "../wakeup-routing";
 
 /**
- * Wakeup routing (#91 regression under unified delegation): dispatch_queue is
+ * Wakeup routing (#91 regression under unified delegation): the local dispatch spool is
  * local-only, so a notify/introspect wakeup enqueued on host A runs a loop on
  * host A even when the thread's live boundless session (and typically its
  * active loop) is on host B — two hosts, two loops, one thread, no cross-host

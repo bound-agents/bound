@@ -4,8 +4,8 @@
  *
  * - `agent.handle-message` — one per logical message-handling cycle. Opened
  *   when the trigger is a user message / scheduler tick / notification /
- *   webhook; closed when the agent loop terminates AND no rows remain in
- *   `dispatch_queue` for the thread. Survives the gap between handler
+ *   webhook; closed when the agent loop terminates AND no local
+ *   `dispatch_message` rows remain in flight for the thread. Survives the gap between handler
  *   invocations created by client tool dispatches.
  *
  * - `tool.dispatch` — one per pending out-of-process tool dispatch (currently
@@ -297,12 +297,12 @@ export class HandleMessageTracker {
 
 	/**
 	 * Close the `agent.handle-message` for `threadId` only if the cycle is
-	 * idle: the dispatch_queue has no rows in `pending` or `processing` state
-	 * for the thread.
+	 * idle: the thread has no local `dispatch_message` rows in `pending` or
+	 * `processing` state.
 	 *
 	 * `client_tool_call` rows are INCLUDED in the count. They sit `pending`
 	 * from the moment the agent enqueues a client tool until
-	 * `acknowledgeClientToolCall` flips them to `acknowledged` — exactly the
+	 * `acknowledgeClientToolCall` retires them to `consumed` — exactly the
 	 * in-flight window during which the cycle must remain open. (An earlier
 	 * incarnation of this query excluded them, which closed the turn the
 	 * instant the first handler returned, fragmenting one logical message
@@ -319,13 +319,6 @@ export class HandleMessageTracker {
 		status: "ok" | "error" = "ok",
 		errorReason?: string,
 	): boolean {
-		const row = db
-			.prepare(
-				`SELECT COUNT(*) AS pending FROM dispatch_queue
-				 WHERE thread_id = ?
-				   AND status IN ('pending', 'processing')`,
-			)
-			.get(threadId) as { pending: number } | null;
 		const durable = db
 			.prepare(
 				`SELECT COUNT(*) AS pending FROM durable_work
@@ -335,8 +328,7 @@ export class HandleMessageTracker {
 				   AND json_extract(payload, '$.thread_id') = ?`,
 			)
 			.get(threadId) as { pending: number } | null;
-		const pending = (row?.pending ?? 0) + (durable?.pending ?? 0);
-		if (pending > 0) return false;
+		if ((durable?.pending ?? 0) > 0) return false;
 		this.closeTurn(threadId, status, errorReason);
 		return true;
 	}

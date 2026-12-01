@@ -1,8 +1,8 @@
 /**
  * Regression test for "thread notifications ignored when delegation fires"
- * bug. When a notification is claimed from dispatch_queue and the thread
+ * bug. When a notification is claimed from the dispatch spool and the thread
  * delegates to a remote host, the ProcessPayload.message_id must point to a
- * real row in `messages`. Previously, handleThread() used the dispatch_queue
+ * real row in `messages`. Previously, handleThread() used the dispatch
  * entry ID (claimedIds[0]) which for notifications is a synthetic UUID with
  * no matching messages row. The remote host's executeProcess() then hit
  * `Message not found` and silently wrote an error response.
@@ -49,7 +49,7 @@ describe("Notification delegation message_id invariant", () => {
 
 	beforeEach(() => {
 		siteId = randomUUID();
-		db.run("DELETE FROM dispatch_queue");
+		db.run("DELETE FROM durable_work");
 		db.run("DELETE FROM messages");
 		db.run("DELETE FROM threads");
 		db.run("DELETE FROM users");
@@ -107,7 +107,7 @@ describe("Notification delegation message_id invariant", () => {
 
 		// The invariant under test: the ID used for delegation MUST exist
 		// in the messages table. Before the fix, the code passed the
-		// dispatch_queue entry ID (claimed[0].message_id) which has no
+		// dispatch entry ID (claimed[0].message_id) which has no
 		// matching messages row, causing executeProcess to bail with
 		// "Message not found".
 		const row = db

@@ -54,20 +54,26 @@ function seedMessage(
 	insertRow(db, "messages", base, SITE_ID);
 }
 
-/** Enqueue a dispatch_queue row (non-synced local table) directly. */
+/** Seed a local `dispatch_message` durable row (non-synced local table) directly. */
 function seedDispatch(
 	db: Database,
 	row: { message_id: string; thread_id: string; status: string; event_type: string },
 ): void {
+	const claimState =
+		row.status === "pending" || row.status === "processing" ? row.status : "consumed";
 	db.run(
-		`INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, created_at, modified_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+		 VALUES (?, 'local', 'dispatch_message', ?, ?, ?, 0, ?)`,
 		[
 			row.message_id,
-			row.thread_id,
-			row.status,
-			row.event_type,
-			"2026-01-01T00:00:00.000Z",
+			JSON.stringify({
+				message_id: row.message_id,
+				thread_id: row.thread_id,
+				event_type: row.event_type,
+				event_payload: null,
+			}),
+			`client-tool-call:${row.message_id}`,
+			claimState,
 			"2026-01-01T00:00:00.000Z",
 		],
 	);

@@ -271,9 +271,11 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 		expect(decision).toEqual({ action: "retry", rebuildFrame: true });
 		expect(created).toEqual([{ callId: "c-live", toolName: "boundless_read" }]);
 
-		// A dispatch_queue row was enqueued for the live connection.
+		// A client tool dispatch row was enqueued for the live connection.
 		const dq = db
-			.query("SELECT status, claimed_by FROM dispatch_queue WHERE thread_id = ?")
+			.query(
+				"SELECT claim_state AS status, json_extract(payload, '$.connection_id') AS claimed_by FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+			)
 			.all(threadId) as Array<{ status: string; claimed_by: string }>;
 		expect(dq.some((r) => r.claimed_by === "conn-live")).toBe(true);
 

@@ -169,6 +169,132 @@ function ensureColumn(db: Database, table: string, column: string, type = "TEXT"
 }
 
 /**
+ * Drain the retired local `dispatch_queue` table into `durable_work` and drop it.
+ *
+ * Idempotent: a database without the table is a no-op. Every unconsumed row
+ * (`pending` / `processing`) becomes a `pending` local `dispatch_message` row
+ * with the same `message_id`, `thread_id`, `event_type`, `event_payload`, and
+ * `created_at`; a `client_tool_call` keeps its `claimed_by` as
+ * `payload.connection_id` and its entry id as the durable row id. Idempotency
+ * keys match the live enqueue paths, and a legacy row whose dispatch identity
+ * already has a durable twin is not copied (the twin is the delivery). The
+ * drain, the coverage check, and the DROP run in one transaction: if any
+ * unconsumed row is left without a durable row, it throws and the legacy table
+ * survives for the next boot.
+ */
+function migrateAndDropLegacyDispatchQueue(db: Database): void {
+	const exists = db
+		.query("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'dispatch_queue'")
+		.get() as { hit: number } | null;
+	if (!exists) return;
+
+	const identity = (eventType: string, messageId: string, eventPayload: string | null) => {
+		if (eventType !== "tool_result") return messageId;
+		let callId: unknown;
+		try {
+			callId = (JSON.parse(eventPayload ?? "{}") as { call_id?: unknown }).call_id;
+		} catch {
+			callId = undefined;
+		}
+		return typeof callId === "string" ? `tool-result-call:${callId}` : messageId;
+	};
+
+	db.transaction(() => {
+		const cols = new Set(
+			(db.query("PRAGMA table_info(dispatch_queue)").all() as Array<{ name: string }>).map(
+				(c) => c.name,
+			),
+		);
+		const eventTypeCol = cols.has("event_type") ? "event_type" : "'user_message'";
+		const eventPayloadCol = cols.has("event_payload") ? "event_payload" : "NULL";
+		const rows = db
+			.query(
+				`SELECT message_id, thread_id, claimed_by, ${eventTypeCol} AS event_type,
+				        ${eventPayloadCol} AS event_payload, created_at
+				 FROM dispatch_queue WHERE status IN ('pending', 'processing')
+				 ORDER BY created_at, rowid`,
+			)
+			.all() as Array<{
+			message_id: string;
+			thread_id: string;
+			claimed_by: string | null;
+			event_type: string;
+			event_payload: string | null;
+			created_at: string;
+		}>;
+
+		if (rows.length > 0) {
+			const twins = db
+				.query(
+					`SELECT json_extract(payload, '$.thread_id') AS thread_id,
+					        json_extract(payload, '$.message_id') AS message_id,
+					        json_extract(payload, '$.event_type') AS event_type,
+					        json_extract(payload, '$.event_payload') AS event_payload
+					 FROM durable_work WHERE kind = 'dispatch_message' AND target_site_id = 'local'`,
+				)
+				.all() as Array<{
+				thread_id: string;
+				message_id: string;
+				event_type: string;
+				event_payload: string | null;
+			}>;
+			const fenced = new Set(
+				twins.map(
+					(t) => `${t.thread_id}\u0000${identity(t.event_type, t.message_id, t.event_payload)}`,
+				),
+			);
+			const insert = db.prepare(
+				`INSERT INTO durable_work
+				 (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+				 VALUES (?, 'local', 'dispatch_message', ?, ?, 'pending', 0, ?)
+				 ON CONFLICT DO NOTHING`,
+			);
+			const hasKey = db.prepare(
+				"SELECT 1 AS hit FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
+			);
+			for (const row of rows) {
+				const fence = `${row.thread_id}\u0000${identity(row.event_type, row.message_id, row.event_payload)}`;
+				if (fenced.has(fence)) continue;
+				const isClientCall = row.event_type === "client_tool_call";
+				let key: string;
+				if (isClientCall) key = `client-tool-call:${row.message_id}`;
+				else if (row.event_type === "notification") key = `notify:${row.message_id}`;
+				else if (row.event_type === "tool_result") {
+					const callIdentity = identity(row.event_type, row.message_id, row.event_payload);
+					key =
+						callIdentity === row.message_id
+							? `legacy-dispatch:${row.message_id}`
+							: `tool-result:${row.thread_id}:${callIdentity.slice("tool-result-call:".length)}`;
+				} else if (row.event_type === "user_message") key = row.message_id;
+				else key = `legacy-dispatch:${row.message_id}`;
+				const payload: Record<string, unknown> = {
+					message_id: row.message_id,
+					thread_id: row.thread_id,
+					event_type: row.event_type,
+					event_payload: row.event_payload,
+				};
+				if (isClientCall) payload.connection_id = row.claimed_by;
+				insert.run(
+					isClientCall ? row.message_id : `legacy-dispatch:${row.message_id}`,
+					JSON.stringify(payload),
+					key,
+					row.created_at,
+				);
+				if (!hasKey.get(key)) {
+					throw new Error(
+						`dispatch_queue migration: unconsumed row ${row.message_id} (${row.event_type}) has no durable_work row; legacy table kept`,
+					);
+				}
+				fenced.add(fence);
+			}
+		}
+
+		db.run("DROP INDEX IF EXISTS idx_dispatch_queue_pending");
+		db.run("DROP TABLE IF EXISTS dispatch_queue");
+	})();
+}
+
+/**
  * Rebuild the local durable spool when upgrading from the 4A shape. SQLite
  * cannot alter a CHECK constraint, so adding `consumed` needs a table swap.
  */
@@ -1283,38 +1409,10 @@ export function applySchema(db: Database): void {
 		WHERE status = 'running' AND deleted = 0
 	`);
 
-	// Tracks message dispatch status for event-driven conversation model.
-	// NOT a synced table — dispatch state is local coordination only.
-	db.run(`
-		CREATE TABLE IF NOT EXISTS dispatch_queue (
-			message_id    TEXT PRIMARY KEY,
-			thread_id     TEXT NOT NULL,
-			status        TEXT NOT NULL DEFAULT 'pending',
-			claimed_by    TEXT,
-			event_type    TEXT NOT NULL DEFAULT 'user_message',
-			event_payload TEXT,
-			created_at    TEXT NOT NULL,
-			modified_at   TEXT NOT NULL
-		) STRICT
-	`);
-
-	// Idempotent column additions for existing databases
-	try {
-		db.run("ALTER TABLE dispatch_queue ADD COLUMN event_type TEXT NOT NULL DEFAULT 'user_message'");
-	} catch {
-		// Column already exists
-	}
-	try {
-		db.run("ALTER TABLE dispatch_queue ADD COLUMN event_payload TEXT");
-	} catch {
-		// Column already exists
-	}
-
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_dispatch_queue_pending
-		ON dispatch_queue(thread_id, status)
-		WHERE status = 'pending'
-	`);
+	// Dispatch state lives in durable_work (`kind = 'dispatch_message'`). A host
+	// upgrading from the retired local dispatch table drains its unconsumed rows
+	// into the spool and drops it.
+	migrateAndDropLegacyDispatchQueue(db);
 
 	// Hierarchical memory: add tier column for retrieval priority classification
 	try {

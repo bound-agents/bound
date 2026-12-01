@@ -133,7 +133,7 @@ describe("ThreadExecutor", () => {
 	});
 
 	describe("yielded result", () => {
-		it("triggers resetProcessingForThread and continues", async () => {
+		it("releases the thread's dispatch claims and continues", async () => {
 			const threadId = randomUUID();
 			enqueueMessage(db, randomUUID(), threadId);
 

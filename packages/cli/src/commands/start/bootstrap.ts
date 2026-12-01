@@ -23,8 +23,9 @@ import {
 	INTERRUPTED_TOOL_USE_SCAN_SQL,
 	insertRow,
 	listInterruptedToolUseThreadIds,
+	listThreadsWithPendingClientToolCalls,
 	normalizeEdgeRelations,
-	resetProcessing,
+	resetProcessingClientToolCalls,
 	resetProcessingDurableWork,
 	resetTransferringLocalDurableWork,
 	updateRow,
@@ -84,7 +85,7 @@ export const STALE_TASK_RESET_SQL =
  * meaningful chunk of bootstrap latency on slow disks. Profiled rewrite runs in
  * ~100ms.
  *
- * Excludes threads with a pending `client_tool_call` in `dispatch_queue` —
+ * Excludes threads with a pending local `client_tool_call` dispatch row —
  * those are waiting for client execution, not crashed server tools. Also
  * excludes auxiliary-agent threads (`threads.agent_id IS NOT NULL`): foreground
  * aux loops are owned by the parent invocation and cannot be resumed by the
@@ -428,10 +429,16 @@ export async function initBootstrap(
 			appContext.logger.info("[recovery] No crashed tasks found");
 		}
 
-		// Reset dispatch_queue entries left in 'processing' by a crashed inference
-		const dispatchReset = resetProcessing(appContext.db);
-		if (dispatchReset > 0) {
-			appContext.logger.info(`[recovery] Reset ${dispatchReset} in-flight dispatch(es) to pending`);
+		// Client tool calls sent to a connection that died with the previous
+		// process go back to pending and unbound, so a reconnecting client is
+		// re-assigned on its next connection. Runs before the generic reset,
+		// which would otherwise return them to pending still bound to the dead
+		// connection.
+		const clientToolCallReset = resetProcessingClientToolCalls(appContext.db);
+		if (clientToolCallReset > 0) {
+			appContext.logger.info(
+				`[recovery] Reset ${clientToolCallReset} orphaned client tool call(s) to pending`,
+			);
 		}
 
 		const durableDispatchReset = resetProcessingDurableWork(appContext.db, "local");
@@ -452,35 +459,8 @@ export async function initBootstrap(
 			);
 		}
 
-		// Recovery for client_tool_call entries: reset to pending with claimed_by = NULL
-		// so reconnecting clients can be re-assigned on next connection
-		const clientToolCallReset = (() => {
-			const now = new Date().toISOString();
-			appContext.db
-				.prepare(
-					`UPDATE dispatch_queue
-				 SET status = 'pending', claimed_by = NULL, modified_at = ?
-				 WHERE event_type = 'client_tool_call' AND status = 'processing'`,
-				)
-				.run(now);
-			// Raw read justification: SELECT changes() reads SQLite connection metadata.
-			// Raw read justification: SELECT changes() reads SQLite connection metadata.
-			const row = appContext.db.query("SELECT changes() as c").get() as { c: number } | null;
-			return row?.c ?? 0;
-		})();
-		if (clientToolCallReset > 0) {
-			appContext.logger.info(
-				`[recovery] Reset ${clientToolCallReset} orphaned client tool call(s) to pending`,
-			);
-		}
-
 		// Log pending client tool calls found during bootstrap
-		const clientToolCallThreads = appContext.db
-			.prepare(
-				`SELECT DISTINCT thread_id FROM dispatch_queue
-				 WHERE event_type = 'client_tool_call' AND status IN ('pending', 'processing')`,
-			)
-			.all() as Array<{ thread_id: string }>;
+		const clientToolCallThreads = listThreadsWithPendingClientToolCalls(appContext.db);
 		if (clientToolCallThreads.length > 0) {
 			appContext.logger.info(
 				`[recovery] Found pending client tool calls across ${clientToolCallThreads.length} thread(s) from prior server lifetime — will re-deliver on client reconnect`,

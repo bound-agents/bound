@@ -637,16 +637,7 @@ stream_id TEXT  -- added via idempotent ALTER TABLE
 ```
 Index: on `(created_at)`. Use dedicated CRUD helpers (`writeOutbox`, `insertInbox`, `readUndelivered`, `markDelivered`, `readUnprocessed`, `markProcessed`) from `@bound/core` — do not use the change-log outbox pattern for these tables.
 
-**`dispatch_queue`** — per-message dispatch coordination for the event-driven conversation model
-```sql
-message_id    TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
-status        TEXT NOT NULL DEFAULT 'pending',
-claimed_by    TEXT,
-event_type    TEXT NOT NULL DEFAULT 'user_message',
-event_payload TEXT,
-created_at    TEXT NOT NULL, modified_at TEXT NOT NULL
-```
-Index: on `(thread_id, status)` where `status = 'pending'`. Local coordination only — never synced. The `event_type` and `event_payload` columns are added via idempotent `ALTER TABLE` for older databases.
+**Dispatch** — per-message dispatch coordination for the event-driven conversation model lives in `durable_work` as local `dispatch_message` rows (`target_site_id = 'local'`). The payload is `{ message_id, thread_id, event_type, event_payload, connection_id? }`; `event_type` is `user_message`, `notification`, `tool_result`, or `client_tool_call`. Client tool calls use the entry id as the row id and keep their bound WS connection in `payload.connection_id`; the executor claim path skips them. The retired `dispatch_queue` table is drained into this kind and dropped by `applySchema` (`migrateAndDropLegacyDispatchQueue`).
 
 ---
 

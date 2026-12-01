@@ -70,9 +70,8 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			const entryId = randomUUID();
 
 			db.prepare(
-				`INSERT INTO dispatch_queue
-				 (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-				 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 			).run(
 				entryId,
 				threadId,
@@ -124,7 +123,7 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			// The entry should still be pending (not re-delivered)
 			const entry = db
 				.prepare(
-					`SELECT status FROM dispatch_queue WHERE message_id = ? AND event_type = 'client_tool_call'`,
+					`SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ? AND kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'client_tool_call'`,
 				)
 				.get(entryId) as { status: string };
 			expect(entry.status).toBe("pending");
@@ -141,9 +140,8 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			const oldConnectionId = "old-conn-id";
 
 			db.prepare(
-				`INSERT INTO dispatch_queue
-				 (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-				 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 			).run(
 				entryId,
 				threadId,
@@ -194,7 +192,7 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			// The claimed_by should be updated to the new connection ID
 			const updatedEntry = db
 				.prepare(
-					`SELECT claimed_by, status FROM dispatch_queue WHERE message_id = ? AND event_type = 'client_tool_call'`,
+					`SELECT json_extract(payload, '$.connection_id') AS claimed_by, CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ? AND kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'client_tool_call'`,
 				)
 				.get(entryId) as { claimed_by: string; status: string };
 
@@ -213,9 +211,8 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			const entryId = randomUUID();
 
 			db.prepare(
-				`INSERT INTO dispatch_queue
-				 (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-				 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 			).run(
 				entryId,
 				threadId,
@@ -267,7 +264,9 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 
 			// Re-delivery claimed the call to ws1 (claimed_by + processing).
 			const claimed = db
-				.prepare("SELECT status, claimed_by FROM dispatch_queue WHERE message_id = ?")
+				.prepare(
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status, json_extract(payload, '$.connection_id') AS claimed_by FROM durable_work WHERE id = ?",
+				)
 				.get(entryId) as { status: string; claimed_by: string };
 			expect(claimed.status).toBe("processing");
 
@@ -280,7 +279,9 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			handler.close(ws1);
 
 			const reaped = db
-				.prepare("SELECT status FROM dispatch_queue WHERE message_id = ?")
+				.prepare(
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+				)
 				.get(entryId) as { status: string };
 			expect(reaped.status).toBe("expired");
 
@@ -318,9 +319,8 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			const now = new Date().toISOString();
 			const entryId = randomUUID();
 			db.prepare(
-				`INSERT INTO dispatch_queue
-				 (message_id, thread_id, status, event_type, event_payload, claimed_by, created_at, modified_at)
-				 VALUES (?, ?, 'pending', 'client_tool_call', ?, ?, ?, ?)`,
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, COALESCE(?5, ?6))`,
 			).run(
 				entryId,
 				threadId,
@@ -358,7 +358,9 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			expect(closed).toBe(1);
 			// The in-flight call was reaped (terminal 'expired').
 			const row = db
-				.prepare("SELECT status FROM dispatch_queue WHERE message_id = ?")
+				.prepare(
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+				)
 				.get(entryId) as { status: string };
 			expect(row.status).toBe("expired");
 		});
@@ -368,7 +370,9 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			const closed = handler.sweepUnresponsiveConnections(45_000, Date.now() + 120_000);
 			expect(closed).toBe(0);
 			const row = db
-				.prepare("SELECT status FROM dispatch_queue WHERE message_id = ?")
+				.prepare(
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+				)
 				.get(entryId) as { status: string };
 			expect(row.status).toBe("processing");
 		});
@@ -379,7 +383,9 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 			const closed = handler.sweepUnresponsiveConnections(45_000);
 			expect(closed).toBe(0);
 			const row = db
-				.prepare("SELECT status FROM dispatch_queue WHERE message_id = ?")
+				.prepare(
+					"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+				)
 				.get(entryId) as { status: string };
 			expect(row.status).toBe("processing");
 		});

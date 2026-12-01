@@ -9,7 +9,7 @@
  *   - PID lockfile: a live foreign PID throws (installSignalHandlers: false
  *     path), a stale PID is cleaned up and boot proceeds;
  *   - crash recovery: stale own-claimed running task → pending, processing
- *     dispatch_queue rows → pending, orphaned client_tool_call rows → pending,
+ *     dispatch rows → pending, orphaned client_tool_call rows → pending,
  *     pending client_tool_call logging, interruption-notice insertion failure
  *     is caught and the boot still completes.
  *
@@ -255,25 +255,44 @@ describe("initBootstrap — crash recovery branches", () => {
 		// Seed crash conditions into the first boot's DB, then close it.
 		const taskId = seedRunningTask(first.appContext, siteId);
 
-		// A processing dispatch_queue row (generic inference dispatch).
+		// A processing dispatch row (generic inference dispatch).
 		const threadId = randomUUID();
 		first.appContext.db.run(
 			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, 'web', ?, ?, ?, ?, 0)",
 			[threadId, "system", siteId, now, now, now],
 		);
+		const userMsgId = randomUUID();
 		first.appContext.db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, created_at, modified_at) VALUES (?, ?, 'processing', 'user_message', ?, ?)",
-			[randomUUID(), threadId, now, now],
+			"INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at) VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', ?3, 'event_payload', NULL, 'connection_id', ?4), ?5, ?6, 0, ?7)",
+			[userMsgId, threadId, "user_message", null, userMsgId, "processing", now],
 		);
 		// An orphaned client_tool_call stuck in processing.
+		const orphanId = randomUUID();
 		first.appContext.db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, claimed_by, event_type, created_at, modified_at) VALUES (?, ?, 'processing', ?, 'client_tool_call', ?, ?)",
-			[randomUUID(), threadId, siteId, now, now],
+			"INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at) VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', ?3, 'event_payload', NULL, 'connection_id', ?4), ?5, ?6, 0, ?7)",
+			[
+				orphanId,
+				threadId,
+				"client_tool_call",
+				"dead-conn",
+				`client-tool-call:${orphanId}`,
+				"processing",
+				now,
+			],
 		);
 		// A pending client_tool_call so the "found pending" logging branch runs.
+		const pendingCallId = randomUUID();
 		first.appContext.db.run(
-			"INSERT INTO dispatch_queue (message_id, thread_id, status, event_type, created_at, modified_at) VALUES (?, ?, 'pending', 'client_tool_call', ?, ?)",
-			[randomUUID(), threadId, now, now],
+			"INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at) VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', ?3, 'event_payload', NULL, 'connection_id', ?4), ?5, ?6, 0, ?7)",
+			[
+				pendingCallId,
+				threadId,
+				"client_tool_call",
+				null,
+				`client-tool-call:${pendingCallId}`,
+				"pending",
+				now,
+			],
 		);
 		first.removePidFile();
 		first.appContext.db.close();
@@ -293,11 +312,20 @@ describe("initBootstrap — crash recovery branches", () => {
 		expect(task?.claimed_by).toBeNull();
 		expect(task?.lease_id).toBeNull();
 
-		// No dispatch_queue rows remain in 'processing' after recovery.
+		// No dispatch rows remain in 'processing' after recovery, and the
+		// orphaned client tool call is unbound from its dead connection.
 		const stillProcessing = db
-			.query("SELECT COUNT(*) as c FROM dispatch_queue WHERE status = 'processing'")
+			.query(
+				"SELECT COUNT(*) as c FROM durable_work WHERE kind = 'dispatch_message' AND claim_state = 'processing'",
+			)
 			.get() as { c: number };
 		expect(stillProcessing.c).toBe(0);
+		const orphan = db
+			.query(
+				"SELECT json_extract(payload, '$.connection_id') AS conn FROM durable_work WHERE id = ?",
+			)
+			.get(orphanId) as { conn: string | null } | null;
+		expect(orphan?.conn).toBeNull();
 	});
 
 	it("logs 'no crashed tasks' and completes when there is nothing to recover", async () => {
