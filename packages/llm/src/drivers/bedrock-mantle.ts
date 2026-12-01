@@ -592,6 +592,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 						},
 					}).fullStream,
 				map: {
+					vendor: "openai",
 					estimateInputFromMessages: params.messages,
 					// Mantle GPT-5.x streams the answer as a sequence of progressively
 					// re-stated `message` items (each a prefix-extension of the prior,

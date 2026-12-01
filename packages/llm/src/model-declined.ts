@@ -151,3 +151,96 @@ export function classifyCopilotFinishReason(
 		substitutable: true,
 	};
 }
+
+/**
+ * OpenAI Responses / Chat: the AI SDK collapses an OpenAI `content_filter` stop —
+ * and a `response.refusal` the model streams as a refusal message — to
+ * `finishReason: "content-filter"` before the bridge sees it, discarding any
+ * provider-native category. Map that collapsed signal to a substitutable refusal
+ * tagged `vendor: "openai"`. The optional `rawFinishReason` is the provider's own
+ * terminal reason when the adapter surfaces it (`content_filter` on an incomplete
+ * filter; absent on a completed-with-refusal turn); it is used verbatim as
+ * `raw_reason` when present, otherwise the collapsed `content-filter`.
+ */
+export function classifyOpenAIRefusal(
+	finishReason: LLMFinishReason | string | null | undefined,
+	rawFinishReason?: string | null,
+): ModelDeclinedOutcome | null {
+	if (finishReason !== "content-filter") return null;
+	return {
+		kind: "model-declined",
+		vendor: "openai",
+		category: null,
+		raw_reason: rawFinishReason ?? "content-filter",
+		substitutable: true,
+	};
+}
+
+/**
+ * Gemini `generateContent` candidate finish reasons / prompt block reasons that
+ * denote a safety or policy block (distinct from a clean `STOP` / `MAX_TOKENS`).
+ */
+const GEMINI_GENERATE_CONTENT_BLOCK_REASONS = new Set([
+	"SAFETY",
+	"PROHIBITED_CONTENT",
+	"BLOCKLIST",
+	"SPII",
+	"IMAGE_SAFETY",
+]);
+
+/** Gemini `generateContent` safety metadata surfaced on the AI SDK finish-step. */
+export interface GeminiGenerateContentFinish {
+	/** Prompt-level block: the request itself was refused before generation. */
+	promptFeedback?: { blockReason?: string | null } | null;
+	/** Candidate-level terminal reason (`STOP`, `SAFETY`, `PROHIBITED_CONTENT`, …). */
+	finishReason?: string | null;
+	/** Per-category safety ratings; a `blocked` rating denotes a refusal. */
+	safetyRatings?: Array<{ category?: string | null; blocked?: boolean | null }> | null;
+}
+
+/**
+ * Gemini `generateContent` (Google AI / Vertex): a 200-shaped response whose
+ * `promptFeedback.blockReason`, candidate `finishReason`, or a `blocked` safety
+ * rating signals a safety/policy block is a refusal, not a route failure
+ * (R-RT15). A clean `STOP` / `MAX_TOKENS` (and absent metadata) returns `null`,
+ * leaving the turn on its normal path. The AI SDK collapses the finish reason to
+ * `content-filter` at the `finish` layer, so the structured block rides the
+ * preceding finish-step `providerMetadata.google` (or `.vertex`), which is where
+ * this metadata is read from.
+ */
+export function classifyGeminiGenerateContent(
+	finish: GeminiGenerateContentFinish | undefined | null,
+): ModelDeclinedOutcome | null {
+	if (!finish) return null;
+	const promptBlock = finish.promptFeedback?.blockReason ?? null;
+	if (promptBlock) {
+		return {
+			kind: "model-declined",
+			vendor: "google",
+			category: promptBlock,
+			raw_reason: promptBlock,
+			substitutable: true,
+		};
+	}
+	const reason = finish.finishReason ?? null;
+	if (reason && GEMINI_GENERATE_CONTENT_BLOCK_REASONS.has(reason)) {
+		return {
+			kind: "model-declined",
+			vendor: "google",
+			category: reason,
+			raw_reason: reason,
+			substitutable: true,
+		};
+	}
+	const blocked = finish.safetyRatings?.find((r) => r?.blocked === true);
+	if (blocked) {
+		return {
+			kind: "model-declined",
+			vendor: "google",
+			category: blocked.category ?? null,
+			raw_reason: "SAFETY",
+			substitutable: true,
+		};
+	}
+	return null;
+}

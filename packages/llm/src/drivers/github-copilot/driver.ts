@@ -731,6 +731,10 @@ export class GitHubCopilotDriver implements LLMBackend {
 				// fallback), never changes today's cache_write_tokens for this route.
 				map: {
 					estimateInputFromMessages: params.messages,
+					// OpenAI-protocol route: tag the stream so a collapsed content-filter
+					// finish classifies as an OpenAI refusal (vendor "openai"). The chat
+					// route keeps the category-less Copilot collapse; messages is Anthropic.
+					...(route === "responses" && { vendor: "openai" as const }),
 					...(route === "messages" && { usageProvider: "anthropic" as const }),
 					// Only the Responses route mints OpenAI encrypted reasoning; stamp it
 					// with this deployment's origin so a later request-build on a DIFFERENT
