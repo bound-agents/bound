@@ -46,13 +46,7 @@ import {
 	type ToolResultErrorKind,
 } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
-import type {
-	ClientToolPayload,
-	ContextDebugInfo,
-	EventMap,
-	RelayConfig,
-	SyncConfig,
-} from "@bound/shared";
+import type { ClientToolPayload, ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
 import {
 	appendToolDuration,
 	capToolResultContent,
@@ -2896,7 +2890,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	private get relayConfig(): RelayConfig {
 		const syncResult = this.ctx.optionalConfig?.sync;
-		const syncConfig = syncResult?.ok ? (syncResult.value as SyncConfig) : undefined;
+		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
 		return resolveRelayConfig(syncConfig);
 	}
 

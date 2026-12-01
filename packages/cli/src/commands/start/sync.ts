@@ -5,7 +5,6 @@
 
 import type { AppContext } from "@bound/core";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
-import type { KeyringConfig, SyncConfig } from "@bound/shared";
 import { formatError, wsSchema } from "@bound/shared";
 import type { KeyManager, WsTransport as WsTransportType } from "@bound/sync";
 import { findKeyringHubSiteId } from "./relay.js";
@@ -33,11 +32,11 @@ export async function initSync(
 	appContext.logger.info("Initializing sync...");
 	const syncResult = appContext.optionalConfig.sync;
 	if (syncResult?.ok) {
-		const syncConfig = syncResult.value as SyncConfig;
+		const syncConfig = syncResult.value;
 		try {
 			const { WsSyncClient, WsTransport: WT } = await import("@bound/sync");
 			const keyringResult = appContext.optionalConfig.keyring;
-			const keyring = keyringResult?.ok ? (keyringResult.value as KeyringConfig) : { hosts: {} };
+			const keyring = keyringResult?.ok ? keyringResult.value : { hosts: {} };
 
 			// Initialize WsTransport if keyring has peers
 			const hasKeyringPeers = Object.keys(keyring.hosts).length > 0;

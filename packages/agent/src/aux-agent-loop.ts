@@ -9,7 +9,7 @@ import {
 	getClientToolCallStatus,
 } from "@bound/core";
 import type { LoopToolExecutionBatch, LoopTurnDecision, ParsedResponse } from "@bound/loop";
-import type { ContextDebugInfo, SyncConfig } from "@bound/shared";
+import type { ContextDebugInfo } from "@bound/shared";
 import { countTokens, injectTraceContext } from "@bound/shared";
 import { context } from "@opentelemetry/api";
 
@@ -209,7 +209,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		const assemblyNowMs = assemblyClock.nowMs();
 
 		const syncResult = this.ctx.optionalConfig?.sync;
-		const syncConfig = syncResult?.ok ? (syncResult.value as SyncConfig) : undefined;
+		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
 		const topologyRole: "hub" | "spoke" = syncConfig?.hub ? "spoke" : "hub";
 
 		const result = assembleContext({

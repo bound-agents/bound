@@ -10,7 +10,7 @@ import {
 	modelBackendsSchema,
 	TypedEventEmitter,
 } from "@bound/shared";
-import type { OptionalConfigs, RequiredConfig } from "./config-loader";
+import type { OptionalConfigMap, RequiredConfig } from "./config-loader";
 import { loadOptionalConfigs, loadRequiredConfigs } from "./config-loader";
 import { createDatabase } from "./database";
 import { applyMetricsSchema } from "./metrics-schema";
@@ -21,7 +21,7 @@ import { InMemoryTurnStateStore, type TurnStateStore } from "./turn-state-store"
 export interface AppContext {
 	db: Database;
 	config: RequiredConfig;
-	optionalConfig: OptionalConfigs;
+	optionalConfig: OptionalConfigMap;
 	eventBus: TypedEventEmitter;
 	logger: Logger;
 	siteId: string;

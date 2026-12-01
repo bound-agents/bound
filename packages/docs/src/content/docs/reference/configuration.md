@@ -54,7 +54,7 @@ works there as well.
 | [`network.js` / `network.json`](#networkjs--networkjson) | No | Outbound HTTP policy for sandbox and `just-bash` execution |
 | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, etc.) |
 | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
-| [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Per-host identity keys (auto-populated) |
+| [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
 | [`mcp.js` / `mcp.json`](#mcpjs--mcpjson) | No | MCP server connections |
 | [`memory.js` / `memory.json`](#memoryjs--memoryjson) | No | Pinned-memory caps |
 
@@ -651,9 +651,13 @@ Multi-host sync. Absent means single-host.
 
 ## `keyring.js` / `keyring.json`
 
-Per-host identity keys for sync trust. During initial multi-host setup, add the hub's
-reachable URL and public key to each spoke before connecting. Bound maintains known-host
-entries after the topology is configured.
+Peer public keys and sync URLs for sync trust. The operator writes and maintains every
+entry. `bound start` generates the host's own keypair, `data/host.key` and `data/host.pub`,
+on first boot when either file is absent. Neither `bound init`, `bound start`, nor the sync
+handshake writes `keyring.js` / `keyring.json`, and none of them adds, updates, or removes
+`keyring.json` entries. Before a spoke connects, add the hub's reachable URL and public key
+to the spoke's keyring. Add or repoint entries by hand when a host joins, moves, or rotates
+its key. See the [multi-host guide](/bound/guides/multi-host/) for the setup procedure.
 
 | Field | Type | Meaning |
 |-------|------|---------|

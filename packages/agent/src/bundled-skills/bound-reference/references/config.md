@@ -26,7 +26,7 @@ about *running* behavior, the loaded config is what matters, not the file on dis
 | `network.js` / `network.json` | no | sandbox outbound HTTP policy |
 | `platforms.js` / `platforms.json` | no | platform connector config (e.g. Discord bot token, MCP server settings) |
 | `sync.js` / `sync.json` | no | hub URL, sync interval, relay + WS settings |
-| `keyring.js` / `keyring.json` | no | per-host identity keys (auto-populated) |
+| `keyring.js` / `keyring.json` | no | operator-managed peer keys + sync URLs |
 | `mcp.js` / `mcp.json` | no | MCP server connections (stdio or http transport) |
 | `memory.js` / `memory.json` | no | pinned-memory caps (`pinned_count_cap`, `pinned_size_cap`) |
 
@@ -50,9 +50,18 @@ never parse config yourself; you observe its *effects* (which models resolve,
 which connectors are up).
 
 `config-reload` exists as an operator command to re-read config without a full
-restart for the subset of fields that support it. Identity keys in `keyring.json`
-and the Ed25519 host keypair (`data/host.key` / `data/host.pub`) are
-auto-generated and not something you edit.
+restart for the subset of fields that support it.
+
+Two kinds of key material exist, and only one is generated:
+
+- **This host's Ed25519 keypair** (`data/host.key` / `data/host.pub`) — generated
+  by `bound start` on first boot when absent, and not something you edit.
+- **The peer keyring** (`config/keyring.js` / `config/keyring.json`) — a map of
+  other hosts' public keys and sync URLs. The operator writes and maintains it.
+  `bound init`, `bound start`, and the sync handshake never write it or add,
+  update, or remove entries,
+  so a missing or stale peer entry is an operator fix, not something that heals
+  itself on reconnect.
 
 ## Config vs the sandbox — the mental model
 

@@ -1,6 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AllowlistConfig, ModelBackendsConfig } from "@bound/shared";
+import type {
+	AllowlistConfig,
+	KeyringConfig,
+	McpConfig,
+	MemoryConfig,
+	ModelBackendsConfig,
+	NetworkConfig,
+	PlatformsConfig,
+} from "@bound/shared";
 import {
 	err,
 	keyringSchema,
@@ -91,7 +99,26 @@ export type RequiredConfig = {
 	modelBackends: ModelBackendsConfig;
 };
 
-export type OptionalConfigs = Record<string, Result<Record<string, unknown>, ConfigError>>;
+/** Validated value type for each optional config file, keyed by basename. */
+interface OptionalConfigValues {
+	network: NetworkConfig;
+	platforms: PlatformsConfig;
+	sync: SyncConfig;
+	keyring: KeyringConfig;
+	mcp: McpConfig;
+	memory: MemoryConfig;
+}
+
+type OptionalConfigKey = keyof OptionalConfigValues;
+
+/**
+ * Loaded optional configs. A key is absent when neither `<key>.js` nor
+ * `<key>.json` exists; it holds an error Result when the selected file failed
+ * to evaluate or validate.
+ */
+export type OptionalConfigMap = {
+	[K in OptionalConfigKey]?: Result<OptionalConfigValues[K], ConfigError> | undefined;
+};
 
 export function resolveRelayConfig(syncConfig: SyncConfig | undefined): RelayConfig {
 	if (!syncConfig?.relay) {
@@ -246,25 +273,35 @@ export async function loadRequiredConfigs(
 	});
 }
 
-export async function loadOptionalConfigs(configDir: string): Promise<OptionalConfigs> {
-	const configs: OptionalConfigs = {};
-	// config-keys.test.ts scans this list for `key: "..."` literals.
-	const optionalConfigs: Array<{ key: string; schema: ZodSchema<unknown> }> = [
-		{ key: "network", schema: networkSchema as ZodSchema<unknown> },
-		{ key: "platforms", schema: platformsSchema as ZodSchema<unknown> },
-		{ key: "sync", schema: syncSchema as ZodSchema<unknown> },
-		{ key: "keyring", schema: keyringSchema as ZodSchema<unknown> },
-		{ key: "mcp", schema: mcpSchema as ZodSchema<unknown> },
-		{ key: "memory", schema: memoryConfigSchema as ZodSchema<unknown> },
-	];
-
-	for (const { key, schema } of optionalConfigs) {
-		const result = await loadConfigWithPrecedence(configDir, key, schema);
-		// A missing optional file is fine; a present-but-invalid one is reported.
-		if (result.ok || !result.error.notFound) {
-			configs[key] = result as Result<Record<string, unknown>, ConfigError>;
-		}
+async function loadOptionalConfig<K extends OptionalConfigKey>(
+	configs: OptionalConfigMap,
+	configDir: string,
+	key: K,
+	schema: ZodSchema<OptionalConfigValues[K]>,
+): Promise<void> {
+	const result = await loadConfigWithPrecedence(configDir, key, schema);
+	// A missing optional file is fine; a present-but-invalid one is reported.
+	if (result.ok || !result.error.notFound) {
+		// TS cannot correlate a generic key's read and write sides on a mapped
+		// optional type; narrowing to the single-key view is exact for this K.
+		(configs as Partial<Record<K, Result<OptionalConfigValues[K], ConfigError>>>)[key] = result;
 	}
+}
+
+export async function loadOptionalConfigs(configDir: string): Promise<OptionalConfigMap> {
+	const configs: OptionalConfigMap = {};
+	// config-keys.test.ts scans this file for `key: "..."` literals.
+	const load = <K extends OptionalConfigKey>(entry: {
+		key: K;
+		schema: ZodSchema<OptionalConfigValues[K]>;
+	}) => loadOptionalConfig(configs, configDir, entry.key, entry.schema);
+
+	await load({ key: "network", schema: networkSchema });
+	await load({ key: "platforms", schema: platformsSchema });
+	await load({ key: "sync", schema: syncSchema });
+	await load({ key: "keyring", schema: keyringSchema });
+	await load({ key: "mcp", schema: mcpSchema });
+	await load({ key: "memory", schema: memoryConfigSchema });
 
 	return configs;
 }

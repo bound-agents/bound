@@ -66,7 +66,7 @@ After `bound init`, `config/` contains:
 | `network.js` / `network.json` | No | Outbound HTTP allowlist for the sandbox, with per-URL header injection |
 | `platforms.js` / `platforms.json` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
 | `sync.js` / `sync.json` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
-| `keyring.js` / `keyring.json` | No | Per-host Ed25519 public keys and URLs (auto-populated by sync handshake) |
+| `keyring.js` / `keyring.json` | No | Operator-managed map of peer hosts' Ed25519 public keys and sync URLs; `bound init` and the sync handshake never write it |
 | `mcp.js` / `mcp.json` | No | MCP server connections (`stdio` or `http`; `io.modelcontextprotocol/ui` tools render inline in the web UI) |
 | `memory.js` / `memory.json` | No | Pinned-memory caps (`pinned_count_cap` default 10, `pinned_size_cap` default 2000 chars) |
 
