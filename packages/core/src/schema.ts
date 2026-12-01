@@ -377,6 +377,7 @@ export function applySchema(db: Database): void {
 			consecutive_failures INTEGER DEFAULT 0,
 			event_depth     INTEGER DEFAULT 0,
 			no_quiescence   INTEGER DEFAULT 0,
+			allow_fallback  INTEGER NOT NULL DEFAULT 0,
 			heartbeat_at    TEXT,
 			result          TEXT,
 			error           TEXT,
@@ -1184,6 +1185,11 @@ export function applySchema(db: Database): void {
 	} catch {
 		/* already exists */
 	}
+
+	// allow_fallback column on tasks — per-task opt-in to the logical model's
+	// fallback chain when the primary model_hint is unresolvable
+	// (2026-11-21-model-routing.md §6.3). Existing tasks default to opted out.
+	ensureColumn(db, "tasks", "allow_fallback", "INTEGER NOT NULL DEFAULT 0");
 
 	// deleted column on cluster_config — brings it under the soft-delete invariant
 	// (invariant #2). Existing rows default to live (0). Writers soft-delete via

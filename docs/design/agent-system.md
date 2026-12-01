@@ -409,6 +409,7 @@ Create a new task in the `tasks` table. Exactly one of `delay`, `cron`, or `on_e
 | `model_hint` | no | string | Model ID, logical model, or alias to suggest to scheduler |
 | `thread_id` | no | string | Thread ID for task context |
 | `no_history` | no | boolean | Skip loading conversation history |
+| `allow_fallback` | no | boolean | Run a firing on the model's fallback chain when `model_hint` is unresolvable, instead of parking; the stored hint is unchanged (default `false`, model-routing §6.3) |
 | `after` | no | string | Task ID this task depends on |
 | `require_success` | no | boolean | Require dependency to succeed |
 | `inject_mode` | no | string | How to inject dependency results: `results`, `all`, or `file` |
@@ -443,6 +444,7 @@ Mutate the config of an existing task in place — the original motivation (#100
 |---|---|---|---|
 | `task_id` | yes | string | ID of the task to update |
 | `no_history` | no | boolean | `true` disables history, `false` re-enables it; omit to leave unchanged |
+| `allow_fallback` | no | boolean | `true` opts into the fallback chain, `false` opts out; omit to leave unchanged |
 | `model_hint` | no | string | Set the hint; empty string clears it back to the system default |
 | `alert_threshold` | no | integer | Consecutive failures before advisory (must be > 0) |
 

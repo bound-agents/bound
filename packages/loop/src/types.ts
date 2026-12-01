@@ -124,6 +124,14 @@ export interface AgentLoopConfig {
 	taskType?: string;
 	userId: string;
 	modelId?: string;
+	/**
+	 * The effective task/thread model hint `modelId` was derived from, when the two
+	 * differ. A scheduled task that opted into fallback (`tasks.allow_fallback`) runs
+	 * on a fallback `modelId` while its stored hint still names the unresolvable
+	 * primary; the turn-boundary hint refresh compares against this baseline so it
+	 * does not snap the loop back to the primary. Absent means `modelId` is the baseline.
+	 */
+	modelHintBaseline?: string;
 	abortSignal?: AbortSignal;
 	onActivity?: () => void;
 	onStreamChunk?: (chunk: WsStreamChunk) => void;

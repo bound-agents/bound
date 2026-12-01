@@ -88,6 +88,12 @@ const taskSchema = z.object({
 		.describe(
 			"Skip loading conversation history. On update, false re-enables history; omit to leave unchanged.",
 		),
+	allow_fallback: z
+		.boolean()
+		.optional()
+		.describe(
+			"Opt into the model's fallback chain when model_hint is unresolvable at fire time: the firing runs on the first resolvable fallback model and the stored model_hint stays unchanged. Default false (a decommissioned literal model parks the task). On update, false opts back out; omit to leave unchanged.",
+		),
 	alert_threshold: z
 		.number()
 		.optional()
@@ -171,6 +177,7 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 	}
 
 	const noHistory = input.no_history ? 1 : 0;
+	const allowFallback = input.allow_fallback ? 1 : 0;
 	const dependsOn = input.after ? JSON.stringify([input.after]) : null;
 	const requireSuccess = input.require_success ? 1 : 0;
 	const injectMode = input.inject_mode ?? "results";
@@ -215,6 +222,7 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 			consecutive_failures: 0,
 			event_depth: 0,
 			no_quiescence: 0,
+			allow_fallback: allowFallback,
 			system_prompt_addition: null,
 			heartbeat_at: null,
 			result: null,
@@ -262,6 +270,10 @@ function handleUpdate(input: TaskInput, ctx: ToolContext): string {
 		updates.no_history = input.no_history ? 1 : 0;
 	}
 
+	if (input.allow_fallback !== undefined) {
+		updates.allow_fallback = input.allow_fallback ? 1 : 0;
+	}
+
 	if (input.model_hint !== undefined) {
 		// Empty string clears back to the system default (null).
 		if (input.model_hint === "") {
@@ -281,7 +293,7 @@ function handleUpdate(input: TaskInput, ctx: ToolContext): string {
 	}
 
 	if (Object.keys(updates).length === 0) {
-		return "Error: update requires at least one of: no_history, model_hint, alert_threshold";
+		return "Error: update requires at least one of: no_history, allow_fallback, model_hint, alert_threshold";
 	}
 
 	updateRow(ctx.db, "tasks", taskId, updates, ctx.siteId);
@@ -293,7 +305,7 @@ function handleUpdate(input: TaskInput, ctx: ToolContext): string {
 export function createTaskTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
 		"task",
-		"Manage scheduled tasks. action=schedule creates a deferred, cron, or event-driven task; action=update toggles no_history / model_hint / alert_threshold on an existing task by id. A task cannot update itself (use the model_hint tool to change the running task's model).",
+		"Manage scheduled tasks. action=schedule creates a deferred, cron, or event-driven task; action=update toggles no_history / allow_fallback / model_hint / alert_threshold on an existing task by id. A task cannot update itself (use the model_hint tool to change the running task's model).",
 		taskSchema,
 	);
 

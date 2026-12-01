@@ -38,4 +38,32 @@ describe("refreshModelHintAtTurnBoundary", () => {
 		).toBe(false);
 		expect(invalidations).toBe(1);
 	});
+
+	it("keeps a fallback modelId while the effective hint still equals its baseline", () => {
+		const config: { modelId?: string; modelHintBaseline?: string } = {
+			modelId: "fallback-model",
+			modelHintBaseline: "dead-model",
+		};
+		let invalidations = 0;
+		expect(
+			refreshModelHintAtTurnBoundary(
+				config,
+				() => "dead-model",
+				() => invalidations++,
+			),
+		).toBe(false);
+		expect(config.modelId).toBe("fallback-model");
+
+		// An operator changing the stored hint mid-run still takes effect.
+		expect(
+			refreshModelHintAtTurnBoundary(
+				config,
+				() => "new-model",
+				() => invalidations++,
+			),
+		).toBe(true);
+		expect(config.modelId).toBe("new-model");
+		expect(config.modelHintBaseline).toBeUndefined();
+		expect(invalidations).toBe(1);
+	});
 });
