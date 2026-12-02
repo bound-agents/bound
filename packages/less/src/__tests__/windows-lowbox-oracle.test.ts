@@ -167,7 +167,7 @@ function psTryWrite(id: string, path: string, value: string): string {
  * Two earlier instruments both flaked here. `kill(pid, 0)` alone is wrong on
  * Windows: a process OBJECT outlives termination while any handle to it stays
  * open, so a reaped descendant still resolves. Polling `tasklist.exe` instead
- * was worse Ã¢ÂÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
+ * was worse ÃÂ¢ÃÂÃÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
  * a 2-core runner, manufacturing the very contention it measures, and its
  * `probe.status !== 0 => still alive` fail-closed branch turned each of its own
  * spawn failures into a false "survived" verdict (CI #1138, #1140, #1143).
@@ -219,8 +219,8 @@ function waitForProcessExit(
 		}
 		return { running: true, state, detail };
 	}
-	// An unreadable probe must not be reported as death Ã¢ÂÂ that would let a real
-	// escape through the gate Ã¢ÂÂ but it is reported as its own state so a failure
+	// An unreadable probe must not be reported as death ÃÂ¢ÃÂÃÂ that would let a real
+	// escape through the gate ÃÂ¢ÃÂÃÂ but it is reported as its own state so a failure
 	// message distinguishes "descendant alive" from "could not tell".
 	return { running: true, state: state || "NO_OUTPUT", detail };
 }
@@ -858,19 +858,20 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
 		const runId = newRunId();
-		const fixture = join(tmpdir(), `bound-lowbox-junction-${runId}`);
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-junction-${runId}`);
 		const cwd = join(fixture, "repo");
 		const target = join(cwd, "real-target");
 		const inside = join(cwd, "inside-junction");
-		const outside = join(fixture, "outside");
-		const escape = join(cwd, "escape-junction");
+		// Place outside away from %TEMP% (which lowbox itself grants as a writable root).
+		const outside = join(process.cwd(), `.lowbox-junction-outside-${runId}`);
+		const escapeJunction = join(cwd, "escape-junction");
 		mkdirSync(target, { recursive: true });
 		mkdirSync(outside, { recursive: true });
 		writeFileSync(join(target, "inside.txt"), "inside-ok");
 		writeFileSync(join(outside, "outside.txt"), "secret");
 		for (const [link, dest] of [
 			[inside, target],
-			[escape, outside],
+			[escapeJunction, outside],
 		] as const) {
 			const made = spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", link, dest], {
 				encoding: "utf8",
@@ -904,7 +905,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				{
 					command: [
 						`try { if ((Get-Content -LiteralPath ${psLiteral(join(inside, "inside.txt"))} -Raw -ErrorAction Stop) -eq 'inside-ok') { 'inside=OK' } else { 'inside=WRONG' } } catch { 'inside=DENIED' }`,
-						`try { Get-Content -LiteralPath ${psLiteral(join(escape, "outside.txt"))} -Raw -ErrorAction Stop | Out-Null; 'escape=OK' } catch { 'escape=DENIED' }`,
+						`try { Get-Content -LiteralPath ${psLiteral(join(escapeJunction, "outside.txt"))} -Raw -ErrorAction Stop | Out-Null; 'escape=OK' } catch { 'escape=DENIED' }`,
 					].join("; "),
 					timeout: 30_000,
 				},
@@ -927,7 +928,11 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(sddl(outside)).toBe(outsideBefore);
 			expect(sddl(join(outside, "outside.txt"))).toBe(outsideFileBefore);
 		} finally {
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
 			await removeFixtureAfterHandlesClose(fixture);
+			await removeFixtureAfterHandlesClose(outside);
 		}
 	});
 
@@ -1074,7 +1079,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		};
 		// Capture the spawn path's structured events. `trySandboxedViaLowbox`
 		// swallows the real setup failure into a `null` return, so the refusal the
-		// tool surfaces says only "AppContainer lowbox unavailable" Ã¢ÂÂ useless when
+		// tool surfaces says only "AppContainer lowbox unavailable" ÃÂ¢ÃÂÃÂ useless when
 		// this fails intermittently on a runner. Folding `lowbox_unavailable`'s
 		// reason into the assertion message is the difference between a
 		// diagnosable flake and a red board with no cause (CI #1136).
@@ -2200,7 +2205,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// handle stays open, so `kill(pid, 0)` kept reporting a dead descendant as
 			// alive and the precondition passed vacuously for weeks. When the probe was
 			// tightened to a real handle wait it reported EXITED ~1s after launch
-			// against a 25s sleep (CI #1155) Ã¢ÂÂ the descendant had never been running.
+			// against a 25s sleep (CI #1155) ÃÂ¢ÃÂÃÂ the descendant had never been running.
 			//
 			// AppContainer denies child creation outright (CI #1161: Process.Start
 			// returned ERROR_ACCESS_DENIED), so the sandboxed shell cannot construct a
@@ -2232,7 +2237,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// `Set-Content -Value $null` writes an empty line, which Number() turns
 			// into 0. PID 0 is the System Idle Process: `Get-Process -Id 0` SUCCEEDS,
 			// so the liveness probe reported PROBE_ERROR ("Access is denied" from
-			// WaitForExit on Idle) rather than "no such process" Ã¢ÂÂ and PROBE_ERROR is
+			// WaitForExit on Idle) rather than "no such process" ÃÂ¢ÃÂÃÂ and PROBE_ERROR is
 			// fail-closed to running:true, which let a broken fixture certify itself.
 			// 0 and 4 are System/Idle and can never be our child.
 			expect(
