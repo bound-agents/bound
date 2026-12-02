@@ -2505,9 +2505,13 @@ bool hasExplicitAce(PACL dacl, PSID sid, DWORD mask, BYTE aceType, BYTE inheritF
 
 // Re-applies (add) or strips (remove) the inherited copy of sid's ACE on every descendant of
 // directory, one handle at a time through SetKernelObjectSecurity, which never walks on its own.
-// Reparse points (junctions, symlinks, mount points) are neither modified nor entered, and a
-// protected DACL ends the walk below it, so a junction planted inside a writable root cannot
-// carry a stamp or a revoke onto files outside it. Unwritable descendants are counted, not fatal.
+// A reparse point (junction, symlink, mount point) gets its OWN DACL updated in place: openForDacl
+// opens it with FILE_FLAG_OPEN_REPARSE_POINT and SetKernelObjectSecurity writes that handle, so the
+// target is never entered or modified. Traversing a junction needs access on the junction object
+// itself, so skipping it would leave pre-existing workspace junctions unusable. The walk never
+// recurses through a reparse point, and a protected DACL ends the walk below it, so a junction
+// planted inside a writable root cannot carry a stamp or a revoke onto files outside it.
+// Unwritable descendants are counted, not fatal.
 void propagateInheritedAce(const std::wstring& directory, PSID sid, DWORD mask, bool add,
 	unsigned& failures) {
 	WIN32_FIND_DATAW entry{};
@@ -2520,20 +2524,20 @@ void propagateInheritedAce(const std::wstring& directory, PSID sid, DWORD mask, 
 	do {
 		const std::wstring name = entry.cFileName;
 		if (name == L"." || name == L"..") continue;
-		if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 		const std::wstring path = directory + L"\\" + name;
 		Handle file;
 		if (!openForDacl(path, READ_CONTROL | WRITE_DAC, file)) {
 			++failures;
 			continue;
 		}
-		// Re-check on the handle: a junction swapped in after enumeration is skipped, not followed.
+		// Re-check on the handle: the handle never follows a reparse point, so a junction swapped in
+		// after enumeration only has its own DACL touched and is never recursed into.
 		BY_HANDLE_FILE_INFORMATION info{};
 		if (!GetFileInformationByHandle(file.value, &info)) {
 			++failures;
 			continue;
 		}
-		if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+		const bool isReparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 		const bool isDirectory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		// Read the raw kernel descriptor. GetSecurityInfo synthesizes SE_DACL_PROTECTED for a child
 		// whose DACL lacks SE_DACL_AUTO_INHERITED under a parent that has it, which would end the
@@ -2600,7 +2604,7 @@ void propagateInheritedAce(const std::wstring& directory, PSID sid, DWORD mask, 
 			++failures;
 			continue;
 		}
-		if (isDirectory && !isProtected) propagateInheritedAce(path, sid, mask, add, failures);
+		if (isDirectory && !isProtected && !isReparse) propagateInheritedAce(path, sid, mask, add, failures);
 	} while (FindNextFileW(find, &entry));
 	FindClose(find);
 }
@@ -2624,7 +2628,8 @@ bool subtreeHasReparsePoint(const std::wstring& directory) {
 
 // Writes an inheritable root DACL. SetNamedSecurityInfoW propagation follows junctions inside the
 // subtree (oracle: "first stamp does not propagate through a junction"), so a subtree holding any
-// reparse point is written by handle and walked by propagateInheritedAce, which skips them.
+// reparse point is written by handle and walked by propagateInheritedAce, which updates a reparse
+// point's own DACL but never enters it.
 bool writeInheritableRoot(const std::wstring& path, HANDLE file, PACL next,
 	SECURITY_DESCRIPTOR_CONTROL control, PSID sid, DWORD mask, bool add) {
 	if (!subtreeHasReparsePoint(path)) {
@@ -2889,7 +2894,7 @@ void collectGitConfigTargets(const std::wstring& configPath, const std::wstring&
 	}
 }
 
-// True when any component of the normalised path is ".git" â workspace control surfaces keep
+// True when any component of the normalised path is ".git" Ã¢ÂÂ workspace control surfaces keep
 // their own protected DACLs and must never receive a user-config grant.
 bool pathHasGitSegment(const std::wstring& path) {
 	size_t start = 0;
@@ -2963,7 +2968,7 @@ void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
 	}
 }
 
-// Persistent protection for one Git control surface (.git/config, .git/hooks, â¦). The DACL is
+// Persistent protection for one Git control surface (.git/config, .git/hooks, Ã¢ÂÂ¦). The DACL is
 // made protected: inherited ACEs are copied explicitly except app-package/capability ACEs that
 // carry write rights, and the base capability gets read/execute (inheritable on directories).
 // The original DACL is saved to the ledger so revoke-grants restores it. A surface that already
@@ -3166,6 +3171,57 @@ struct GrantPlan {
 	Capability base;
 	std::vector<Capability> roots;
 };
+
+// Adds a non-inheritable ancestorTraverseAccess ACE for sid on path unless one is present. Used
+// for the per-command AppContainer profile folder, which DeleteAppContainerProfile removes on exit,
+// so the ACE is not ledger-recorded.
+bool grantEphemeralTraverse(const std::wstring& path, PSID sid) {
+	Handle handle;
+	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, handle)) return false;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	if (GetSecurityInfo(handle.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+		nullptr, &descriptor) != ERROR_SUCCESS) return false;
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	if (daclGrantsSid(dacl, sid, ancestorTraverseAccess)) return true;
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	EXPLICIT_ACCESS_W access{};
+	access.grfAccessPermissions = ancestorTraverseAccess;
+	access.grfAccessMode = GRANT_ACCESS;
+	access.grfInheritance = NO_INHERITANCE;
+	access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	access.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+	access.Trustee.ptstrName = static_cast<LPWSTR>(sid);
+	PACL next = nullptr;
+	if (SetEntriesInAclW(1, &access, dacl, &next) != ERROR_SUCCESS) return false;
+	const bool written = writeDaclInPlace(handle.value, next, control);
+	LocalFree(next);
+	return written;
+}
+
+// PowerShell 5.1 normalizes $env:TEMP (%LOCALAPPDATA%\Packages\<profile>\AC\Temp) by reading the
+// attributes of every ancestor, and both Packages and Packages\<profile> deny that to the token.
+// Grant traverse + read-attributes (never list) on both: Packages for the base capability through
+// the ledger, Packages\<profile> for the profile SID directly. Failures are recorded, not fatal.
+void grantAppContainerTempAncestors(const Profile& profile, const Capability& base) {
+	const std::wstring localAppData = envValue(L"LOCALAPPDATA");
+	if (localAppData.empty() || profile.name.empty() || !profile.sid) return;
+	const std::wstring packages = localAppData + L"\\Packages";
+	const std::wstring profileDir = packages + L"\\" + profile.name;
+	if (GetFileAttributesW(packages.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+	{
+		MutexLock lock;
+		if (!lockGrants(lock) || !stampAce(packages, base, ancestorTraverseAccess, NO_INHERITANCE)) {
+			missingGrants.push_back(L"traverse:" + packages);
+		}
+	}
+	if (GetFileAttributesW(profileDir.c_str()) != INVALID_FILE_ATTRIBUTES &&
+		!grantEphemeralTraverse(profileDir, profile.sid)) {
+		missingGrants.push_back(L"traverse:" + profileDir);
+	}
+}
 
 // Applies every persistent grant for one spawn and returns the capabilities its token carries.
 int applyPersistentGrants(const std::vector<std::wstring>& writable,
@@ -3475,6 +3531,7 @@ int wmain(int argc, wchar_t** argv) {
 			return failAfterCheckedLocalAuthorityCleanup(grantCode, grantOperation, win32, profile, aclScope);
 		}
 	}
+	grantAppContainerTempAncestors(profile, grantPlan.base);
 	traceStage(L"grants-applied");
 	{
 		// Git for Windows runs hooks through `sh`; put the helper's own POSIX sh/bash/env

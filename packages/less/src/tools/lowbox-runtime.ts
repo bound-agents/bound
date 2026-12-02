@@ -38,7 +38,7 @@ export interface LowboxFailure {
 	message: string;
 }
 
-let helperMaterialized = false;
+let materializedHelperPath: string | null = null;
 let missingGrantsWarned = false;
 
 /**
@@ -69,7 +69,7 @@ export function resetMissingGrantsWarningForTest(): void {
  * `with { type: "file" }`, mirroring the mxc runtime) out to a stable
  * per-content-hash path under `~/.bound/less/lowbox-runtime/` and return it.
  * In a dev / source run the importer is null (non-Windows) or points at the
- * on-disk staged file â either way the caller treats a non-existent result as
+ * on-disk staged file Ã¢ÂÂ either way the caller treats a non-existent result as
  * "not bundled".
  */
 export function materializeLowboxHelper(
@@ -97,34 +97,53 @@ interface ResolveLowboxHelperOptions {
 	helperPath?: string;
 	/** Consult the helper embedded in this binary (default true). Tests disable it. */
 	allowEmbedded?: boolean;
+	/** Test seam: substitute the embedded helper descriptor (null = none bundled). */
+	embeddedHelper?: { path: string } | null;
+	/** Test seam: content hash used for the materialization directory. */
+	embeddedHash?: string;
+	/** Test seam: base directory for materialization. */
+	materializeDir?: string;
 }
 
 export function resolveLowboxHelperPath(options: ResolveLowboxHelperOptions = {}): string {
 	const platform = options.platform ?? process.platform;
 	if (platform !== "win32") throw new LowboxUnavailableError(`unsupported platform ${platform}`);
 	const sibling = join(dirname(options.executablePath ?? process.execPath), "bound-lowbox.exe");
-	// Resolution order: explicit helperPath/executablePath sibling (tests,
-	// operator override of the exe location) â BOUND_LOWBOX_HELPER env (CI
-	// oracle contract) â sibling of the running exe (dist layout, dev beside
-	// boundless) â helper embedded in this binary and materialized under
-	// ~/.bound/less/lowbox-runtime/<hash>/ (standalone compiled boundless).
-	const candidates: string[] =
-		"helperPath" in options
-			? [options.helperPath ?? sibling]
-			: [process.env.BOUND_LOWBOX_HELPER, sibling].filter((v): v is string => Boolean(v));
-	for (const candidate of candidates) {
-		if (existsSync(candidate)) return candidate;
+	// Resolution order: explicit helperPath (tests, operator override) â
+	// BOUND_LOWBOX_HELPER env (CI oracle contract) â helper embedded in this
+	// binary, materialized under ~/.bound/less/lowbox-runtime/<hash>/ â sibling
+	// of the running exe (dev / dist layout). Embedded wins over the sibling so
+	// a stale ~/.local/bin/bound-lowbox.exe cannot shadow a fresh build.
+	if ("helperPath" in options) {
+		const explicit = options.helperPath ?? sibling;
+		if (existsSync(explicit)) return explicit;
+	} else if (process.env.BOUND_LOWBOX_HELPER && existsSync(process.env.BOUND_LOWBOX_HELPER)) {
+		return process.env.BOUND_LOWBOX_HELPER;
 	}
-	if ((options.allowEmbedded ?? true) && LOWBOX_EMBEDDED_HELPER) {
-		if (!helperMaterialized) {
-			helperMaterialized = true;
-			const materialized = materializeLowboxHelper(LOWBOX_HELPER_HASH, LOWBOX_EMBEDDED_HELPER.path);
-			if (existsSync(materialized)) return materialized;
+	if (options.allowEmbedded ?? true) {
+		const embedded =
+			options.embeddedHelper === undefined ? LOWBOX_EMBEDDED_HELPER : options.embeddedHelper;
+		if (embedded) {
+			if (!materializedHelperPath || !existsSync(materializedHelperPath)) {
+				const materialized = materializeLowboxHelper(
+					options.embeddedHash ?? LOWBOX_HELPER_HASH,
+					embedded.path,
+					...(options.materializeDir ? [options.materializeDir] : []),
+				);
+				materializedHelperPath = existsSync(materialized) ? materialized : null;
+			}
+			if (materializedHelperPath) return materializedHelperPath;
 		}
 	}
+	if (!("helperPath" in options) && existsSync(sibling)) return sibling;
 	throw new LowboxUnavailableError(
 		`native helper not found at ${sibling} and no embedded helper is bundled`,
 	);
+}
+
+/** Test seam: forget the cached materialized helper path. */
+export function resetMaterializedHelperForTest(): void {
+	materializedHelperPath = null;
 }
 
 export function buildLowboxArgs(
@@ -173,7 +192,7 @@ export function buildLowboxArgs(
 			"--git-protected",
 			path,
 		]),
-		// User-profile PATH entries (bun, cargo, npm globals, â¦) are not readable by
+		// User-profile PATH entries (bun, cargo, npm globals, Ã¢ÂÂ¦) are not readable by
 		// AppContainers by default; grant them read/execute so tools resolve.
 		...roots.flatMap((path) => ["--readonly", path]),
 		// PowerShell would otherwise load $PROFILE from Documents, which the
@@ -345,7 +364,7 @@ function isWindowsPowerShell51(shell: ResolvedShell): boolean {
 const POWERSHELL_STARTUP_PREFIX_CAP = 256;
 
 // Windows PowerShell 5.1 inside the lowbox cannot query mapped network drives
-// (WNetGetConnectionW â ERROR_ACCESS_DENIED), so FileSystemProvider.InitializeDefaultDrives
+// (WNetGetConnectionW Ã¢ÂÂ ERROR_ACCESS_DENIED), so FileSystemProvider.InitializeDefaultDrives
 // writes one startup error line to stderr even though the command succeeds (#359). Only the
 // first stderr line is inspected; every later byte passes through untouched.
 export function filterPowerShellStartupStderr(
