@@ -380,11 +380,15 @@ class UmansReadiness implements BackendReadiness {
 			const descriptor: ModelDescriptor = {
 				id: m.id,
 				capabilities,
-				// Cache pricing omitted until umans exposes it (cost-0, not a bug).
-				pricing: {
-					inputPerM: m.pricePerMInput ?? 0,
-					outputPerM: m.pricePerMOutput ?? 0,
-				},
+				// Only prices umans lists. An unlisted component stays absent so cost
+				// falls through to catalog pricing; a listed 0 (free model) is kept.
+				// Cache pricing is never listed by umans today.
+				...((m.pricePerMInput !== undefined || m.pricePerMOutput !== undefined) && {
+					pricing: {
+						...(m.pricePerMInput !== undefined && { inputPerM: m.pricePerMInput }),
+						...(m.pricePerMOutput !== undefined && { outputPerM: m.pricePerMOutput }),
+					},
+				}),
 				maxOutputTokens: m.maxCompletionTokens,
 			};
 			const backend = new UmansDriver({

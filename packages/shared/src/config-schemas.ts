@@ -208,6 +208,10 @@ const modelOverrideSchema = z
 		// Operator capability override — e.g. force `prompt_caching: false` on a
 		// model whose provider advertises caching but whose live endpoint rejects it.
 		prompt_caching: z.boolean().optional(),
+		// Operator vision override — pins image-input capability for one expanded
+		// model when discovery publishes no modality list or the published list is
+		// wrong. Absent → discovery / models.dev decide.
+		vision: z.boolean().optional(),
 		// Per-model `price(turn)` callback — the per-model analogue of the top-level
 		// per-backend `price`. JS-config only: QuickJS-serialized JSON config cannot
 		// carry a function, so on a `.json` config this key is simply never present.

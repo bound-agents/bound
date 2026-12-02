@@ -223,6 +223,7 @@ export function toRouterConfig(
 								pricePerMCacheWrite1h: ov.price_per_m_cache_write_1h,
 								pricePerMCacheRead: ov.price_per_m_cache_read,
 								promptCaching: ov.prompt_caching,
+								vision: ov.vision,
 							},
 						]),
 					)
@@ -520,10 +521,15 @@ export function wireBackendReadiness(
 					defaults: sharedConfig.defaults,
 				} as SharedModelBackendsConfig).backends;
 				models.forEach(({ descriptor, backend }, i) => {
+					// An operator vision override reaches the router's effective caps for
+					// every namespace provider, not only drivers that fold it in themselves.
+					const vision = modelOverrideFor(descriptor, placeholder)?.vision;
+					const caps =
+						vision === undefined ? descriptor.capabilities : { ...descriptor.capabilities, vision };
 					modelRouter.addDynamicBackend(
 						descriptor.id,
 						backend,
-						descriptor.capabilities,
+						caps,
 						descriptor.maxOutputTokens,
 						{
 							routeId: makeRouteId(appContext.siteId, providerId, descriptor.id),
@@ -636,6 +642,46 @@ function ensureCatalogPass(
 	return created;
 }
 
+/** The namespace entry's per-model override for an expanded descriptor, if any. */
+function modelOverrideFor(
+	descriptor: ModelDescriptor,
+	placeholder: SharedBackendRow | undefined,
+): NonNullable<SharedBackendRow["model_overrides"]>[string] | undefined {
+	return descriptor.providerModelId
+		? placeholder?.model_overrides?.[descriptor.providerModelId]
+		: undefined;
+}
+
+/**
+ * Per-M price fields for an expanded row. A `model_overrides` price wins over
+ * the driver-published price, component by component. PRESENCE is the signal:
+ * an explicit `0` is kept, and a component neither source sets stays absent so
+ * `calculateTurnCost` falls through to catalog (`models.dev`) pricing instead of
+ * recording a fabricated `$0` with `source: "config"`.
+ */
+function expandedRowPricing(
+	descriptor: ModelDescriptor,
+	override: NonNullable<SharedBackendRow["model_overrides"]>[string] | undefined,
+): Partial<SharedBackendRow> {
+	const fields: Array<[keyof SharedBackendRow, number | undefined]> = [
+		["price_per_m_input", override?.price_per_m_input ?? descriptor.pricing?.inputPerM],
+		["price_per_m_output", override?.price_per_m_output ?? descriptor.pricing?.outputPerM],
+		[
+			"price_per_m_cache_write",
+			override?.price_per_m_cache_write ?? descriptor.pricing?.cacheWritePerM,
+		],
+		[
+			"price_per_m_cache_write_1h",
+			override?.price_per_m_cache_write_1h ?? descriptor.pricing?.cacheWrite1hPerM,
+		],
+		[
+			"price_per_m_cache_read",
+			override?.price_per_m_cache_read ?? descriptor.pricing?.cacheReadPerM,
+		],
+	];
+	return Object.fromEntries(fields.filter(([, v]) => v !== undefined)) as Partial<SharedBackendRow>;
+}
+
 /**
  * Build a snake_case shared-config row for a registered model descriptor,
  * cloning provider/api_key/base_url from the namespace placeholder. The row
@@ -663,9 +709,7 @@ function buildSharedRow(
 	// the blanket namespace-entry inheritance below, so an operator pins ONE
 	// model's reasoning/cache without listing every model. Non-namespace rows
 	// (`placeholder` without `model_overrides`) see an empty override.
-	const override = descriptor.providerModelId
-		? placeholder?.model_overrides?.[descriptor.providerModelId]
-		: undefined;
+	const override = modelOverrideFor(descriptor, placeholder);
 	const thinking = override?.thinking ?? placeholder?.thinking;
 	const effort = override?.effort ?? placeholder?.effort;
 	const cacheTtl = override?.cache_ttl ?? placeholder?.cache_ttl;
@@ -683,11 +727,11 @@ function buildSharedRow(
 		base_url: placeholder?.base_url,
 		api_key: placeholder?.api_key,
 		context_window: descriptor.capabilities.max_context,
-		price_per_m_input: descriptor.pricing?.inputPerM ?? 0,
-		price_per_m_output: descriptor.pricing?.outputPerM ?? 0,
-		price_per_m_cache_write: descriptor.pricing?.cacheWritePerM,
-		price_per_m_cache_write_1h: descriptor.pricing?.cacheWrite1hPerM,
-		price_per_m_cache_read: descriptor.pricing?.cacheReadPerM,
+		...expandedRowPricing(descriptor, override),
+		// An operator vision override lands in the row's config layer, so catalog
+		// resolution and advertisement carry it (including an explicit `false`).
+		// Without one the row stays silent and discovery / models.dev decide.
+		...(override?.vision !== undefined && { capabilities: { vision: override.vision } }),
 		// A per-model override's max_output_tokens / logical_model win over the
 		// catalog-derived values; otherwise the catalog values stand.
 		max_output_tokens: override?.max_output_tokens ?? descriptor.maxOutputTokens,
