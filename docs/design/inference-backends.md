@@ -388,6 +388,20 @@ const router = createModelRouter({
 | `getEarliestCapableRecovery(requirements?)` | Returns the earliest expiry timestamp (ms) among rate-limited backends that satisfy `requirements`, or `null` if none exists. Used by `resolveModel()` to populate `earliestRecovery` on transient-unavailable errors. |
 | `getEffectiveCapabilities(id)` | Returns the merged capabilities (driver-reported baseline plus any config `capabilities` override) for the given backend ID, or `null` if not found. |
 
+#### Bedrock namespace catalog lookup
+
+A self-configuring `bedrock` namespace entry expands one backend per callable foundation model (`BedrockNamespaceDriver`, `packages/llm/src/drivers/bedrock-namespace.ts`). An `ON_DEMAND` model calls its bare id. An `INFERENCE_PROFILE`-only model calls a `SYSTEM_DEFINED` profile covering the region's model ARN, chosen by the entry's `cross_region` (`crossRegion`, default `global`, falling back to the geo profile). The chosen id is carried as `ModelDescriptor.callableId` and `CatalogBackendInput.callableId`. It is runtime-only metadata: backend id, `providerModelId`, logical-model grouping, alias keys, and `model_overrides` keys stay on the bare id.
+
+`lookupModelsDevScoped(index, provider, providerModelId, callableId?)` probes the callable id's exact row in the backend's own `models.dev` namespace (`amazon-bedrock`) before the bare-id chain. A blank or identical callable id is a no-op. A miss falls through to the unchanged exact → scoped-canonical chain, and a provider with no mapped namespace ignores the callable id. A `global.` profile therefore reads the global row's rate card and display name while a direct route keeps the bare row. `resolveModelMetadata` then merges layers per field:
+
+| Field | Precedence (highest first) |
+|---|---|
+| Pricing (each component independently) | config (`model_overrides.<id>.price_per_m_*`, `price` callback) → provider listing → `models.dev` |
+| `display_name` | config → `models.dev` → provider listing (`modelName`) → `providerModelId` (`driver_default`) |
+| Capabilities, limits | config → provider → `models.dev` |
+
+The display name prefers `models.dev` over the provider listing so names stay uniform across providers. A component no layer prices stays absent, never `0`.
+
 #### Streaming a response
 
 ```typescript

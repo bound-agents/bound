@@ -91,6 +91,14 @@ export interface ModelDescriptor {
 	 * skipped.
 	 */
 	discovered?: DiscoveredModel;
+	/**
+	 * The provider-callable id the per-model driver sends (e.g. a Bedrock
+	 * inference-profile id `global.amazon.ergo-1.0` for a bare
+	 * `amazon.ergo-1.0`). Runtime-only catalog metadata: it picks the exact
+	 * `models.dev` row to fill gaps from, and never changes `id`,
+	 * `providerModelId`, logical-model grouping, or override keys.
+	 */
+	callableId?: string;
 	capabilities: BackendCapabilities;
 	/**
 	 * Operator-set per-M prices. Every component is optional and PRESENCE is the

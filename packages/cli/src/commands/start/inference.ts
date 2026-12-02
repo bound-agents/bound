@@ -394,6 +394,16 @@ const lastRegisteredByProvider = new Map<string, string[]>();
  */
 const expandedBackendDiscovery = new Map<string, DiscoveredModel | undefined>();
 
+/**
+ * Runtime-only provider-callable ids (e.g. a Bedrock inference-profile id) for
+ * expanded backends, keyed by backend id. Catalog resolution probes the exact
+ * `models.dev` row for this id before the bare provider model id; it never
+ * reaches the shared config row, the advertised `provider_model_id`, or
+ * grouping. Replaced on every re-registration with the same lifecycle as
+ * {@link expandedBackendDiscovery}.
+ */
+const expandedBackendCallableIds = new Map<string, string>();
+
 /** Outcome of one coalesced catalog pass, delivered to every schedule() it covered. */
 export type CatalogPassOutcome = { ok: true } | { ok: false; error: unknown };
 
@@ -595,9 +605,17 @@ export function wireBackendReadiness(
 				}
 
 				lastRegisteredByProvider.set(providerId, [...newIds]);
-				for (const id of priorIds) expandedBackendDiscovery.delete(id);
+				for (const id of priorIds) {
+					expandedBackendDiscovery.delete(id);
+					expandedBackendCallableIds.delete(id);
+				}
 				for (const { descriptor } of models) {
 					expandedBackendDiscovery.set(descriptor.id, descriptor.discovered);
+					if (descriptor.callableId) {
+						expandedBackendCallableIds.set(descriptor.id, descriptor.callableId);
+					} else {
+						expandedBackendCallableIds.delete(descriptor.id);
+					}
 				}
 
 				// 4. Re-advertise so peers learn the now-selectable model ids at once,
@@ -854,6 +872,9 @@ export async function resolveLocalCatalog(
 			backendId,
 			provider: rawBackend.provider,
 			providerModelId: rawBackend.model ?? "",
+			...(expandedBackendCallableIds.has(backendId) && {
+				callableId: expandedBackendCallableIds.get(backendId),
+			}),
 			config,
 			discovery,
 		});

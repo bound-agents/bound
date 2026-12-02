@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { indexModelsDevSnapshot } from "./models-dev-cache";
 import { resolveCatalog } from "./resolve-catalog";
 import type { MetadataLayer } from "./resolve-metadata";
 
@@ -262,5 +263,71 @@ describe("resolveCatalog", () => {
 			aliases: new Map(),
 		});
 		expect(result.get("opus")?.metadata.vendor).toBe("anthropic");
+	});
+});
+
+describe("resolveCatalog — runtime callable id", () => {
+	const modelsDev = indexModelsDevSnapshot({
+		"amazon-bedrock": {
+			models: {
+				"amazon.ergo-1.0": {
+					name: "Ergo 1.0",
+					limit: { context: 1048576, output: 32768 },
+					cost: { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 },
+				},
+				"us.amazon.ergo-1.0": {
+					name: "Ergo 1.0 (US)",
+					limit: { context: 1048576, output: 32768 },
+					cost: { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 },
+				},
+				"global.amazon.ergo-1.0": {
+					name: "Ergo 1.0 (Global)",
+					limit: { context: 1048576, output: 32768 },
+					cost: { input: 1, output: 3, cache_read: 0.03, cache_write: 1.25 },
+				},
+			},
+		},
+	});
+	const base = {
+		provider: "bedrock",
+		providerModelId: "amazon.ergo-1.0",
+		config: {},
+		discovery: [{ providerModelId: "amazon.ergo-1.0", displayName: "Ergo" }],
+	};
+
+	it("fills models.dev gaps from the callable row without changing identity or grouping", () => {
+		const result = resolveCatalog({
+			backends: [
+				{ ...base, backendId: "ns-amazon.ergo-1.0", callableId: "global.amazon.ergo-1.0" },
+				{ ...base, backendId: "direct" },
+			],
+			modelsDev,
+			aliases: new Map(),
+		});
+		const expanded = result.get("ns-amazon.ergo-1.0");
+		const direct = result.get("direct");
+		expect(expanded?.metadata.display_name).toBe("Ergo 1.0 (Global)");
+		expect(expanded?.metadata.pricing).toMatchObject({
+			input_per_m: 1,
+			output_per_m: 3,
+			cache_read_per_m: 0.03,
+			cache_write_5m_per_m: 1.25,
+		});
+		expect(expanded?.metadata.provider_model_id).toBe("amazon.ergo-1.0");
+		// The direct route (no callable id) keeps the bare row.
+		expect(direct?.metadata.display_name).toBe("Ergo 1.0");
+		expect(direct?.metadata.pricing?.input_per_m).toBe(1.1);
+		expect(expanded?.logicalModel).toBe(direct?.logicalModel ?? "unset");
+		expect(expanded?.groupingSource).toBe(direct?.groupingSource ?? "none");
+	});
+
+	it("keeps the bare chain on an exact-callable miss", () => {
+		const result = resolveCatalog({
+			backends: [{ ...base, backendId: "eu", callableId: "eu.amazon.ergo-1.0" }],
+			modelsDev,
+			aliases: new Map(),
+		});
+		expect(result.get("eu")?.metadata.display_name).toBe("Ergo 1.0");
+		expect(result.get("eu")?.metadata.pricing?.input_per_m).toBe(1.1);
 	});
 });

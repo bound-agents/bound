@@ -35,6 +35,12 @@ export interface CatalogBackendInput {
 	provider: string;
 	/** Raw upstream model id, used for normalization + `models.dev` matching. */
 	providerModelId: string;
+	/**
+	 * Runtime-only provider-callable id (e.g. the Bedrock inference-profile id an
+	 * expanded backend calls). Selects the exact `models.dev` row to fill gaps
+	 * from; identity, grouping, and alias keys stay on `providerModelId`.
+	 */
+	callableId?: string;
 	/** Local `model_backends` config overrides (highest-precedence layer). */
 	config: MetadataLayer;
 	/**
@@ -123,7 +129,7 @@ export function resolveCatalog(args: ResolveCatalogArgs): Map<string, ResolvedBa
 		// provider's limits. Falls back to the canonical index when the provider has
 		// no mapped namespace or the model is absent from it.
 		const modelsDev = b.providerModelId
-			? (lookupModelsDevScoped(args.modelsDev, b.provider, b.providerModelId) ?? {})
+			? (lookupModelsDevScoped(args.modelsDev, b.provider, b.providerModelId, b.callableId) ?? {})
 			: {};
 
 		const { metadata, ready, configGap } = resolveModelMetadata({

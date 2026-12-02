@@ -936,3 +936,92 @@ describe("ModelsDevCache — serialized refresh + stoppable schedule", () => {
 		expect(await run).toBe("updated");
 	});
 });
+
+describe("lookupModelsDevScoped — runtime callable-id probe", () => {
+	// Deterministic amazon-bedrock fixture: bare, US-geo, and global CRIS rows for
+	// one foundation model, each with its own display name and rate card.
+	const ERGO_ROWS = {
+		"amazon-bedrock": {
+			models: {
+				"amazon.ergo-1.0": {
+					name: "Ergo 1.0",
+					limit: { context: 1048576, output: 32768 },
+					cost: { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 },
+				},
+				"us.amazon.ergo-1.0": {
+					name: "Ergo 1.0 (US)",
+					limit: { context: 1048576, output: 32768 },
+					cost: { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 },
+				},
+				"global.amazon.ergo-1.0": {
+					name: "Ergo 1.0 (Global)",
+					limit: { context: 1048576, output: 32768 },
+					cost: { input: 1, output: 3, cache_read: 0.03, cache_write: 1.25 },
+				},
+			},
+		},
+	};
+
+	it("prefers the exact provider-scoped callable row over the US and bare rows", () => {
+		const index = indexModelsDevSnapshot(ERGO_ROWS);
+		const hit = lookupModelsDevScoped(
+			index,
+			"bedrock",
+			"amazon.ergo-1.0",
+			"global.amazon.ergo-1.0",
+		);
+		expect(hit?.display_name).toBe("Ergo 1.0 (Global)");
+		expect(hit?.pricing).toEqual({
+			input_per_m: 1,
+			output_per_m: 3,
+			cache_read_per_m: 0.03,
+			cache_write_5m_per_m: 1.25,
+		});
+	});
+
+	it("falls back to the unchanged bare-id chain on an exact-callable miss", () => {
+		const index = indexModelsDevSnapshot(ERGO_ROWS);
+		const bare = lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0");
+		expect(bare?.display_name).toBe("Ergo 1.0");
+		expect(
+			lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0", "eu.amazon.ergo-1.0"),
+		).toEqual(bare);
+		// Empty/blank or identical callable ids are no-ops.
+		expect(lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0", "  ")).toEqual(bare);
+		expect(lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0", "amazon.ergo-1.0")).toEqual(
+			bare,
+		);
+		// A miss with no bare exact row still reaches the scoped canonical step.
+		const noBare = indexModelsDevSnapshot({
+			"amazon-bedrock": {
+				models: { "us.amazon.ergo-1.0": ERGO_ROWS["amazon-bedrock"].models["us.amazon.ergo-1.0"] },
+			},
+		});
+		expect(
+			lookupModelsDevScoped(noBare, "bedrock", "amazon.ergo-1.0", "global.amazon.ergo-1.0")
+				?.display_name,
+		).toBe("Ergo 1.0 (US)");
+	});
+
+	it("only probes the backend's own provider namespace", () => {
+		const index = indexModelsDevSnapshot({
+			openrouter: {
+				models: { "global.amazon.ergo-1.0": { name: "Foreign", limit: { context: 1, output: 1 } } },
+			},
+			...ERGO_ROWS,
+		});
+		// A provider without a mapped namespace ignores the callable id entirely.
+		expect(
+			lookupModelsDevScoped(
+				index,
+				"openai-compatible",
+				"amazon.ergo-1.0",
+				"global.amazon.ergo-1.0",
+			),
+		).toEqual(lookupModelsDevScoped(index, "openai-compatible", "amazon.ergo-1.0"));
+		expect(
+			lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0", "global.amazon.ergo-1.0")
+				?.display_name,
+		).toBe("Ergo 1.0 (Global)");
+	});
+});
