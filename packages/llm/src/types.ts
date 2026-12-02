@@ -636,11 +636,10 @@ export class LLMError extends Error {
 		 */
 		public resetsAt?: number,
 	) {
-		super(message);
+		super(message, originalError !== undefined ? { cause: originalError } : undefined);
 		this.name = "LLMError";
 	}
 }
-
 // `tools` narrows the schema's `unknown[]` to the driver shape; `timeout_ms` is
 // producer-side only (the schema strips it on parse).
 export type InferenceRequestPayload = Omit<

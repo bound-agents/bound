@@ -423,3 +423,25 @@ describe("mapError usage-limit reset times (#265)", () => {
 		expect(mapped.resetsAt).toBeUndefined();
 	});
 });
+
+describe("LLMError native cause", () => {
+	it("preserves originalError as the native Error cause", () => {
+		const original = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+		const err = new LLMError("p request failed", "p", undefined, original);
+		expect(err.cause).toBe(original);
+		expect(err.originalError).toBe(original);
+	});
+
+	it("sets no cause when there is no originalError", () => {
+		const err = new LLMError("p request failed", "p", 500);
+		expect(err.cause).toBeUndefined();
+		expect(Object.hasOwn(err, "cause")).toBe(false);
+	});
+
+	it("carries the wrapped error as cause through mapError", () => {
+		const original = failedSuccessfulResponse(coded("broken pipe", "EPIPE"));
+		const mapped = mapError(original, "p");
+		expect(mapped.cause).toBe(mapped.originalError);
+		expect(mapped.cause).toBeDefined();
+	});
+});
