@@ -22,6 +22,8 @@
 			"Stable system prefix: persona, orientation, DB schema, skill body. Cached across threads.",
 		"volatile-prefix":
 			"Working Knowledge, archive index, and skill list. Cached with the system prefix.",
+		"session-frozen":
+			"Git context and context files the client session read once at attach. Cached with the system prefix.",
 		"ancient-marker": "Oldest history, shed to a fixed-size summary marker plus drop count.",
 		"middle-digest":
 			"Older tool cycles folded to a one-line action log. Recall preserved; no LLM summary.",

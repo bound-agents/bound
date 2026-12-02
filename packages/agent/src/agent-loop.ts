@@ -331,6 +331,12 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// (aux loops override prepareFrame), so the main agent always reads it.
 		const currentAgentName = loadAgentName(this.ctx.db);
 		const currentVision = resolvedCaps?.vision;
+		// Session-frozen prompt bytes ride the cached systemPrompt; any change
+		// (including appearing or being cleared) must force a cold rebuild.
+		const currentFrozenSessionPrompt = this.config.frozenSessionPrompt || undefined;
+		const frozenSessionPromptMatches =
+			cachedForWarm === undefined ||
+			(cachedForWarm.frozenSessionPrompt || undefined) === currentFrozenSessionPrompt;
 		const cacheProjectionMatches =
 			cachedForWarm !== undefined &&
 			(cachedForWarm.modelId === undefined || cachedForWarm.modelId === resolvedModelForDebug) &&
@@ -340,6 +346,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			cachedForWarm !== undefined &&
 			cachedForWarm.toolFingerprint === currentFingerprint &&
 			cachedForWarm.agentName === currentAgentName &&
+			frozenSessionPromptMatches &&
 			cacheProjectionMatches;
 
 		if (isWarmPathEligible && cachedForWarm) {
@@ -546,6 +553,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 			cachedForWarm.toolFingerprint !== currentFingerprint
 		) {
 			cachePathReason = "tool-change";
+		} else if (!frozenSessionPromptMatches) {
+			cachePathReason = "session-prompt-change";
 		}
 
 		const assembleContextSpan = getTracer().startSpan("agent-loop.assemble-context", {
@@ -588,6 +597,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 							? this.lastModelResolution.systemPromptSuffix
 							: undefined,
 					systemPromptAddition: this.config.systemPromptAddition,
+					frozenSessionPrompt: currentFrozenSessionPrompt,
 					platformInstructions: this.config.platformInstructions,
 					commandRegistry: this.ctx.commandRegistry,
 					stableSubsectionCache: sharedStableSubsectionCache,
@@ -624,6 +634,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			fixedCacheIdx,
 			lastMessageCreatedAt: lastRow?.created_at ?? new Date().toISOString(),
 			toolFingerprint: currentFingerprint,
+			frozenSessionPrompt: currentFrozenSessionPrompt,
 			agentName: currentAgentName,
 			modelId: resolvedModelForDebug,
 			vision: currentVision,

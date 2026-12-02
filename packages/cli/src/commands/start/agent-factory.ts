@@ -69,6 +69,11 @@ interface AuxLoopParentContext {
 	/** Connector/platform-authored instructions from the dispatching loop. */
 	platformInstructions?: string;
 	/**
+	 * Session-frozen prompt bytes (boundless git-context + context-files) the
+	 * dispatching session declared; the aux system prompt carries them once.
+	 */
+	frozenSessionPrompt?: string;
+	/**
 	 * The dispatching loop's abort signal. A synchronous aux invocation blocks
 	 * the parent in `await auxLoop.run()`, so the parent cannot observe its own
 	 * abort until the child returns — the child must share the brake line.
@@ -428,6 +433,7 @@ export function createAgentLoopFactory(
 				// Preserve the parent surface's complete injected context verbatim —
 				// notably boundless cwd/git/context-file blocks.
 				systemPromptAddition: parent.systemPromptAddition,
+				frozenSessionPrompt: parent.frozenSessionPrompt,
 				// The aux identity replaces the main persona in the stable prefix.
 				personaOverride: params.persona,
 				platformInstructions: parent.platformInstructions,
@@ -508,6 +514,7 @@ export function createAgentLoopFactory(
 			connectionId: config.connectionId,
 			platform: config.platform,
 			systemPromptAddition: config.systemPromptAddition,
+			frozenSessionPrompt: config.frozenSessionPrompt,
 			platformInstructions: config.platformInstructions,
 			abortSignal: config.abortSignal,
 		});

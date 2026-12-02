@@ -135,6 +135,26 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
 	}
 }
 
+const FROZEN = '<git-context head="x">frozen-bytes</git-context>';
+
+/** Every `session:configure` frame the fake daemon has received, in order. */
+function configureFrames(): Record<string, unknown>[] {
+	return fake.wsFrames.filter((f) => f.type === "session:configure");
+}
+
+/**
+ * Script the fake daemon's capability advertisement for every subsequent
+ * socket open: a list sends a `session:capabilities` frame, null sends none
+ * (an older daemon build).
+ */
+function advertiseCapabilities(capabilities: string[] | null): void {
+	(fake as unknown as { onOpen: (ws: ServerWebSocket<unknown>) => void }).onOpen = (ws) => {
+		if (capabilities !== null) {
+			ws.send(JSON.stringify({ type: "session:capabilities", capabilities }));
+		}
+	};
+}
+
 let fake: FakeServer;
 let client: BoundClient;
 
@@ -611,6 +631,136 @@ describe("BoundClient WebSocket lifecycle", () => {
 		const cfg = fake.wsFrames.find((f) => f.type === "session:configure");
 		expect(cfg).toMatchObject({ type: "session:configure", systemPromptAddition: "be terse" });
 		expect((cfg as { tools: unknown[] }).tools).toHaveLength(1);
+	});
+
+	it("sends the split frozenSessionPrompt to a daemon that advertises frozen-session-prompt", async () => {
+		advertiseCapabilities(["frozen-session-prompt"]);
+		let advertised = false;
+		client.on("session:capabilities", () => {
+			advertised = true;
+		});
+		await client.connect();
+		await waitFor(() => advertised);
+		client.configureTools([], {
+			systemPromptAddition: "varying",
+			frozenSessionPrompt: FROZEN,
+			legacySystemPromptAddition: `legacy\n${FROZEN}`,
+		});
+		await waitFor(() => configureFrames().length === 1);
+		expect(configureFrames()[0]).toEqual({
+			type: "session:configure",
+			tools: [],
+			systemPromptAddition: "varying",
+			frozenSessionPrompt: FROZEN,
+		});
+	});
+
+	it("upgrades a configure replayed before the capability frame to the split form", async () => {
+		advertiseCapabilities(["frozen-session-prompt"]);
+		client.configureTools([], {
+			systemPromptAddition: "varying",
+			frozenSessionPrompt: FROZEN,
+			legacySystemPromptAddition: `legacy\n${FROZEN}`,
+		});
+		await client.connect();
+		await waitFor(() => configureFrames().some((f) => "frozenSessionPrompt" in f));
+		const last = configureFrames().at(-1);
+		expect(last).toMatchObject({ systemPromptAddition: "varying", frozenSessionPrompt: FROZEN });
+		// Every frame carries the frozen bytes exactly once (legacy inline or split).
+		for (const frame of configureFrames()) {
+			const text = JSON.stringify(frame);
+			expect(text.split("frozen-bytes").length - 1).toBe(1);
+		}
+	});
+
+	it("sends the legacy combined addition when the daemon never advertises the capability", async () => {
+		await client.connect();
+		await waitFor(() => fake.sockets.size === 1);
+		client.configureTools([], {
+			systemPromptAddition: "varying",
+			frozenSessionPrompt: FROZEN,
+			legacySystemPromptAddition: `legacy\n${FROZEN}`,
+		});
+		await waitFor(() => configureFrames().length === 1);
+		const cfg = configureFrames()[0];
+		expect(cfg).not.toHaveProperty("frozenSessionPrompt");
+		expect(cfg?.systemPromptAddition).toBe(`legacy\n${FROZEN}`);
+	});
+
+	it("joins frozen + varying when no legacy text is supplied to a mixed-version daemon", async () => {
+		advertiseCapabilities(["some-other-capability"]);
+		let advertised = false;
+		client.on("session:capabilities", () => {
+			advertised = true;
+		});
+		await client.connect();
+		await waitFor(() => advertised);
+		client.configureTools([], { systemPromptAddition: "varying", frozenSessionPrompt: FROZEN });
+		await waitFor(() => configureFrames().length === 1);
+		const cfg = configureFrames()[0];
+		expect(cfg).not.toHaveProperty("frozenSessionPrompt");
+		expect(cfg?.systemPromptAddition).toBe(`${FROZEN}\nvarying`);
+	});
+
+	it("omits frozenSessionPrompt from session:configure when not supplied", async () => {
+		advertiseCapabilities(["frozen-session-prompt"]);
+		await client.connect();
+		await waitFor(() => fake.sockets.size === 1);
+		client.configureTools([], { systemPromptAddition: "varying" });
+		await waitFor(() => configureFrames().length >= 1);
+		const cfg = configureFrames().at(-1);
+		expect(cfg).not.toHaveProperty("frozenSessionPrompt");
+		expect(cfg?.systemPromptAddition).toBe("varying");
+	});
+
+	it("does not carry capability state across a reconnect to a daemon without it", async () => {
+		advertiseCapabilities(["frozen-session-prompt"]);
+		client.configureTools([], {
+			systemPromptAddition: "varying",
+			frozenSessionPrompt: FROZEN,
+			legacySystemPromptAddition: `legacy\n${FROZEN}`,
+		});
+		await client.connect();
+		await waitFor(() => configureFrames().some((f) => "frozenSessionPrompt" in f));
+
+		// The reconnect lands on an older daemon build that sends no frame.
+		advertiseCapabilities(null);
+		const before = configureFrames().length;
+		let reopened = 0;
+		client.on("open", () => {
+			reopened++;
+		});
+		for (const ws of fake.sockets) ws.close();
+		await waitFor(() => reopened >= 1 && configureFrames().length > before, 5000);
+		// Give a stale-capability upgrade frame a chance to (wrongly) appear.
+		await new Promise((r) => setTimeout(r, 50));
+		const after = configureFrames().slice(before);
+		expect(after).toHaveLength(1);
+		expect(after[0]).not.toHaveProperty("frozenSessionPrompt");
+		expect(after[0]?.systemPromptAddition).toBe(`legacy\n${FROZEN}`);
+	});
+
+	it("re-negotiates the split after a reconnect to a daemon that advertises it again", async () => {
+		advertiseCapabilities(["frozen-session-prompt"]);
+		client.configureTools([], { systemPromptAddition: "varying", frozenSessionPrompt: FROZEN });
+		await client.connect();
+		await waitFor(() => configureFrames().some((f) => "frozenSessionPrompt" in f));
+		const before = configureFrames().length;
+		for (const ws of fake.sockets) ws.close();
+		await waitFor(
+			() =>
+				configureFrames()
+					.slice(before)
+					.some((f) => "frozenSessionPrompt" in f),
+			5000,
+		);
+		const after = configureFrames().slice(before);
+		// Fresh socket starts legacy, then upgrades on this connection's frame.
+		expect(after[0]).not.toHaveProperty("frozenSessionPrompt");
+		expect(after.at(-1)).toMatchObject({
+			systemPromptAddition: "varying",
+			frozenSessionPrompt: FROZEN,
+		});
 	});
 
 	it("unsubscribe sends a thread:unsubscribe frame on an open socket", async () => {

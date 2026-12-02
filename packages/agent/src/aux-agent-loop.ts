@@ -229,6 +229,9 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			recentHardCeilingDeflator: 1,
 			platformInstructions: this.config.platformInstructions,
 			systemPromptAddition: this.config.systemPromptAddition,
+			// Inherited session-frozen bytes (boundless git-context +
+			// context-files) ride the aux system prompt once, like the parent's.
+			frozenSessionPrompt: this.config.frozenSessionPrompt,
 			// The aux identity IS the persona: replaces the main persona in the
 			// stable prefix instead of riding as a suffix under it (aux threads
 			// used to speak as the main agent).

@@ -264,13 +264,24 @@ The WebSocket handler is created by `createWebSocketHandler` in `packages/web/sr
 
 #### Connection Lifecycle
 
-- **open** — Registers a new `ClientConnection` keyed on the `WebSocket` object. Each connection starts with an empty subscription set.
+- **open** — Registers a new `ClientConnection` keyed on the `WebSocket` object. Each connection starts with an empty subscription set. The handler then sends one capability frame, `{ "type": "session:capabilities", "capabilities": ["frozen-session-prompt"] }` (`SESSION_CAPABILITIES_FRAME` / `SESSION_CAPABILITY_FROZEN_SESSION_PROMPT` in `@bound/shared`), naming the optional `session:configure` fields this daemon understands. An older client ignores the unknown frame type.
 - **message** — Parses the incoming JSON frame. Accepts two optional fields:
   - `subscribe: string[]` — adds each thread ID to the connection's subscription set
   - `unsubscribe: string[]` — removes each thread ID from the subscription set
 
   Non-string messages and unparseable frames are silently dropped.
 - **close** — Removes the connection from the client map.
+
+#### Session configure and capability fallback
+
+`session:configure` registers a client's tools and per-session prompt context. `systemPromptAddition` rides the agent's varying tail. `frozenSessionPrompt` holds the bytes the session keeps frozen for its lifetime (boundless: the exact `<git-context>` and `<context-files>` blocks), which the agent places in the cached system prompt (see [agent-system.md](agent-system.md#session-frozen-prompt)). Each configure replaces both fields: an omitted field clears the stored value for the connection and every thread it subscribes to. `thread:subscribe` copies the connection's current values onto the new thread. Unsubscribe, takeover by another connection, and close drop them. `ConnectionRegistry.getFrozenSessionPromptForThread` / `getSystemPromptAdditionForThread` return the value from the first subscribed connection that holds one.
+
+`BoundClient.configureTools(tools, { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition })` gates the split on the capability frame of the **current** connection:
+
+- The daemon advertised `frozen-session-prompt`: the frame carries `systemPromptAddition` plus `frozenSessionPrompt`.
+- The daemon advertised nothing, or a capability list without it: the frame carries only `systemPromptAddition`, set to `legacySystemPromptAddition` (the byte-identical pre-split text with the blocks inline) or, when that is absent, the frozen and varying text joined with a newline.
+
+The client resets its capability set whenever it opens a socket, so a reconnect to a different daemon build starts from the legacy form and never reuses the previous connection's answer. A configure replayed on open, before the frame arrives, goes out in the legacy form. When the frame changes the answer, the client resends configure in the split form. Because the daemon replaces both fields on every configure, the switch never duplicates or drops a block: each frame carries the frozen bytes exactly once.
 
 #### Subscription Protocol
 

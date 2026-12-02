@@ -9,7 +9,7 @@ import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
 import { withLessTelemetry } from "../telemetry";
-import { buildSystemPromptAddition, buildToolSet } from "../tools/registry";
+import { buildSessionPrompt, buildToolSet } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import { collectToolCallPairing } from "./tool-call-pairing";
@@ -191,14 +191,17 @@ async function performAttachInner(
 
 	// Configure tools on client
 	logger.info("attach_flow_configure", { threadId });
-	const systemPromptAddition = await buildSystemPromptAddition(cwd, hostname, {
-		injectContextFiles: params.injectContextFiles,
-		surface: params.surface,
-	});
+	const { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition } =
+		await buildSessionPrompt(cwd, hostname, {
+			injectContextFiles: params.injectContextFiles,
+			surface: params.surface,
+		});
 
 	span.addEvent("boundless.attach.tools.configured", { tool_count: toolSet.tools.length });
 	client.configureTools(toolSet.tools, {
 		systemPromptAddition,
+		frozenSessionPrompt,
+		legacySystemPromptAddition,
 	});
 
 	logger.info("attach_flow_complete", {

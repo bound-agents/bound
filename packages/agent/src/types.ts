@@ -1,5 +1,19 @@
+import type { AgentLoopConfig as LoopAgentLoopConfig } from "@bound/loop";
+
+/**
+ * Agent-side loop configuration: the reusable `@bound/loop` contract plus
+ * bound-specific prompt inputs.
+ */
+export interface AgentLoopConfig extends LoopAgentLoopConfig {
+	/**
+	 * Session-frozen prompt bytes declared by the client session (boundless:
+	 * the exact `<git-context>` + `<context-files>` blocks read at attach).
+	 * Assembled once into the cached system prompt, never the varying tail.
+	 */
+	frozenSessionPrompt?: string;
+}
+
 export type {
-	AgentLoopConfig,
 	AgentLoopResult,
 	AgentLoopState,
 	ClientToolCallRequest,

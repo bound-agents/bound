@@ -9,6 +9,10 @@ import type {
 	Task,
 	Thread,
 } from "@bound/shared";
+import {
+	SESSION_CAPABILITIES_FRAME,
+	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
+} from "@bound/shared";
 import { counter, histogram } from "@bound/shared/telemetry-api";
 import { injectTraceContext } from "@bound/shared/trace-collector";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -157,6 +161,24 @@ export interface AgentNameSaveResult {
 	agent_name: string | null;
 }
 
+/** Per-session prompt context for {@link BoundClient.configureTools}. */
+export interface SessionConfigureOptions {
+	/** Varying per-session text; rides the daemon's varying tail. */
+	systemPromptAddition?: string;
+	/**
+	 * Bytes the session holds frozen for its lifetime (boundless git-context +
+	 * context files). Sent as its own field only to a daemon advertising
+	 * `frozen-session-prompt`, which places it in the cached system prompt.
+	 */
+	frozenSessionPrompt?: string;
+	/**
+	 * The exact combined text an older daemon expects in `systemPromptAddition`
+	 * (frozen blocks inline). Used only when the daemon does not advertise the
+	 * split; when absent the client joins frozen + varying with a newline.
+	 */
+	legacySystemPromptAddition?: string;
+}
+
 export class BoundClient {
 	private readonly baseUrl: string;
 	private ws: WebSocket | null = null;
@@ -173,7 +195,12 @@ export class BoundClient {
 	private wsOpenedAt: number | null = null;
 	private wsAttemptHadError = false;
 	private wsAttemptFinished = false;
-	private configureOptions?: { systemPromptAddition?: string };
+	private configureOptions?: SessionConfigureOptions;
+	/**
+	 * Capabilities the daemon advertised on THIS connection (`session:capabilities`).
+	 * Reset on every new socket: a reconnect may land on a different daemon build.
+	 */
+	private daemonCapabilities = new Set<string>();
 	private _connectionState: ConnectionState = "disconnected";
 	/**
 	 * Long-lived tracing session for the current WS connection. Lazy-initialized
@@ -329,14 +356,46 @@ export class BoundClient {
 		this.sendWsMessage({ type: "thread:unsubscribe", thread_id: threadId });
 	}
 
-	configureTools(tools: ToolDefinition[], options?: { systemPromptAddition?: string }): void {
+	/**
+	 * Register client tools and per-session prompt context. `systemPromptAddition`
+	 * rides the daemon's varying tail; `frozenSessionPrompt` declares bytes the
+	 * session holds frozen for its lifetime (boundless git-context + context
+	 * files), which the daemon places in the cached system prompt. Omitting a
+	 * field clears any value the session sent before.
+	 */
+	configureTools(tools: ToolDefinition[], options?: SessionConfigureOptions): void {
 		this.clientTools = tools;
 		this.configureOptions = options;
-		const msg: Record<string, unknown> = { type: "session:configure", tools };
-		if (options?.systemPromptAddition !== undefined) {
+		this.sendWsMessage(this.buildSessionConfigure());
+	}
+
+	/**
+	 * Build `session:configure` for the daemon on the current connection. The
+	 * split `frozenSessionPrompt` field goes only to a daemon that advertised
+	 * `frozen-session-prompt`; an older daemon strips unknown fields, so it gets
+	 * the legacy combined text in `systemPromptAddition` instead. Either way the
+	 * frozen bytes appear exactly once in the frame.
+	 */
+	private buildSessionConfigure(): Record<string, unknown> {
+		const msg: Record<string, unknown> = { type: "session:configure", tools: this.clientTools };
+		const options = this.configureOptions;
+		const frozen = options?.frozenSessionPrompt;
+		if (
+			frozen !== undefined &&
+			this.daemonCapabilities.has(SESSION_CAPABILITY_FROZEN_SESSION_PROMPT)
+		) {
+			if (options?.systemPromptAddition !== undefined) {
+				msg.systemPromptAddition = options.systemPromptAddition;
+			}
+			msg.frozenSessionPrompt = frozen;
+		} else if (frozen !== undefined) {
+			msg.systemPromptAddition =
+				options?.legacySystemPromptAddition ??
+				[frozen, options?.systemPromptAddition].filter((p) => p !== undefined).join("\n");
+		} else if (options?.systemPromptAddition !== undefined) {
 			msg.systemPromptAddition = options.systemPromptAddition;
 		}
-		this.sendWsMessage(msg);
+		return msg;
 	}
 
 	onToolCall(handler: (call: ToolCallRequest) => Promise<ToolCallResult>): void {
@@ -386,6 +445,8 @@ export class BoundClient {
 		this.wsAttemptHadError = false;
 		this.wsAttemptFinished = false;
 		const ws = new WebSocket(this.wsUrl);
+		// A new socket may reach a different daemon build; start from legacy.
+		this.daemonCapabilities = new Set();
 
 		ws.onopen = () => {
 			this.reconnectAttempt = 0;
@@ -468,6 +529,24 @@ export class BoundClient {
 				return;
 			}
 
+			// Capability advertisement (sent once per connection by daemons that
+			// understand newer session:configure fields). Upgrade an already-sent
+			// legacy configure to the split form; the daemon replaces both fields on
+			// every configure, so the switch never duplicates or drops a block.
+			if (msg.type === SESSION_CAPABILITIES_FRAME) {
+				const caps = Array.isArray(msg.capabilities)
+					? msg.capabilities.filter((c): c is string => typeof c === "string")
+					: [];
+				const hadSplit = this.daemonCapabilities.has(SESSION_CAPABILITY_FROZEN_SESSION_PROMPT);
+				this.daemonCapabilities = new Set(caps);
+				const hasSplit = this.daemonCapabilities.has(SESSION_CAPABILITY_FROZEN_SESSION_PROMPT);
+				if (hadSplit !== hasSplit && this.configureOptions?.frozenSessionPrompt !== undefined) {
+					this.sendSessionConfigure();
+				}
+				this.emit(msg.type, msg);
+				return;
+			}
+
 			// Handle tool:cancel
 			if (msg.type === "tool:cancel") {
 				this.emit("tool:cancel", {
@@ -519,11 +598,7 @@ export class BoundClient {
 
 	private sendSessionConfigure(): void {
 		if (this.clientTools.length > 0 || this.configureOptions !== undefined) {
-			const msg: Record<string, unknown> = { type: "session:configure", tools: this.clientTools };
-			if (this.configureOptions?.systemPromptAddition !== undefined) {
-				msg.systemPromptAddition = this.configureOptions.systemPromptAddition;
-			}
-			this.sendWsMessage(msg);
+			this.sendWsMessage(this.buildSessionConfigure());
 		}
 	}
 

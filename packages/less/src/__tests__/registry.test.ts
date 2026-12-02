@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectContextFiles } from "../tools/context-files";
-import { buildSystemPromptAddition, buildToolSet, collectGitContext } from "../tools/registry";
+import {
+	buildSessionPrompt,
+	buildSystemPromptAddition,
+	buildToolSet,
+	collectGitContext,
+} from "../tools/registry";
 import { resolveShell } from "../tools/shell";
 
 // packages/less/src/__tests__ → packages/less/src → packages/less → packages → repo root
@@ -752,13 +757,13 @@ describe("buildSystemPromptAddition", () => {
 		expect(prompt.toLowerCase()).toContain("tool");
 	});
 
-	it("includes git context in the output", async () => {
+	it("keeps the frozen git-context block out of the varying addition", async () => {
 		// Use the bound repo itself — guaranteed to be a git repo
 		const prompt = await buildSystemPromptAddition(process.cwd(), "localhost");
 
-		// Should contain git context after the working directory line
-		expect(prompt).toContain("Git branch:");
-		expect(prompt).toContain("Recent commits:");
+		// The <git-context> block is session-frozen and travels separately.
+		expect(prompt).not.toContain("<git-context");
+		expect(prompt).not.toContain("Git branch:");
 	});
 
 	it("includes git warning for non-git directories", async () => {
@@ -970,21 +975,100 @@ describe("collectContextFiles", () => {
 	});
 });
 
+describe("buildSessionPrompt", () => {
+	it("splits exact git-context and context-files bytes into the frozen field", async () => {
+		const { systemPromptAddition, frozenSessionPrompt } = await buildSessionPrompt(
+			REPO_ROOT,
+			"localhost",
+		);
+		const git = await collectGitContext(REPO_ROOT);
+		const files = await collectContextFiles(REPO_ROOT);
+		expect(git.startsWith("<git-context")).toBe(true);
+		expect(files.startsWith("<context-files")).toBe(true);
+		expect(frozenSessionPrompt).toBe(`${git}\n${files}`);
+		expect(systemPromptAddition).not.toContain("<git-context");
+		expect(systemPromptAddition).not.toContain("<context-files");
+		expect(systemPromptAddition).toContain("Working directory:");
+		expect(systemPromptAddition).toContain("provenance metadata");
+	});
+
+	it("matches buildSystemPromptAddition for the varying half", async () => {
+		const { systemPromptAddition } = await buildSessionPrompt("/home/user", "example.com");
+		expect(systemPromptAddition).toBe(await buildSystemPromptAddition("/home/user", "example.com"));
+	});
+
+	it("keeps the non-repository git warning in the varying half and omits empty frozen", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "boundless-nogit-"));
+		try {
+			const { systemPromptAddition, frozenSessionPrompt } = await buildSessionPrompt(
+				dir,
+				"localhost",
+			);
+			expect(frozenSessionPrompt).toBeUndefined();
+			expect(systemPromptAddition).toContain("Git context: (");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the legacy combined text byte-identical with frozen blocks inline once", async () => {
+		const { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition } =
+			await buildSessionPrompt(REPO_ROOT, "localhost");
+		const git = await collectGitContext(REPO_ROOT);
+		const files = await collectContextFiles(REPO_ROOT);
+		const [surface, host, cwd] = systemPromptAddition.split("\n");
+		expect(legacySystemPromptAddition).toBe(
+			`${surface}\n${host}\n${cwd}\n${git}\n${files}\nTool results include provenance metadata showing which host and directory produced them.`,
+		);
+		expect(frozenSessionPrompt).toBeDefined();
+		expect(legacySystemPromptAddition.split("<git-context").length - 1).toBe(1);
+		expect(legacySystemPromptAddition.split("<context-files").length - 1).toBe(1);
+	});
+
+	it("keeps the legacy text equal to the varying half plus git warning outside a repo", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "boundless-nogit-"));
+		try {
+			const { systemPromptAddition, legacySystemPromptAddition } = await buildSessionPrompt(
+				dir,
+				"localhost",
+			);
+			// No frozen blocks: an older daemon receives the same bytes as the varying half.
+			expect(legacySystemPromptAddition).toBe(systemPromptAddition);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("routes an ACP surface line to the varying half only", async () => {
+		const { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition } =
+			await buildSessionPrompt(REPO_ROOT, "localhost", {
+				surface: { type: "acp", clientInfo: { name: "zed", title: "Zed", version: "1.0.0" } },
+			});
+		expect(systemPromptAddition).toContain("ACP-compatible editor (Zed 1.0.0)");
+		expect(legacySystemPromptAddition).toContain("ACP-compatible editor (Zed 1.0.0)");
+		expect(frozenSessionPrompt).not.toContain("(Zed 1.0.0)");
+	});
+});
+
 describe("buildSystemPromptAddition context files", () => {
-	it("includes context files by default when files are present", async () => {
+	it("routes context files into the frozen field when files are present", async () => {
 		// bound repo root has README.md — use REPO_ROOT so we hit the actual files
-		const prompt = await buildSystemPromptAddition(REPO_ROOT, "localhost");
-		expect(prompt).toContain("<context-files");
-		expect(prompt).toContain('<context-file path="README.md"');
+		const { systemPromptAddition, frozenSessionPrompt } = await buildSessionPrompt(
+			REPO_ROOT,
+			"localhost",
+		);
+		expect(systemPromptAddition).not.toContain("<context-files");
+		expect(frozenSessionPrompt).toContain("<context-files");
+		expect(frozenSessionPrompt).toContain('<context-file path="README.md"');
 	});
 
 	it("excludes context files when injectContextFiles is empty array", async () => {
-		const prompt = await buildSystemPromptAddition(process.cwd(), "localhost", {
+		const { frozenSessionPrompt } = await buildSessionPrompt(process.cwd(), "localhost", {
 			injectContextFiles: [],
 		});
-		expect(prompt).not.toContain("<context-files");
+		expect(frozenSessionPrompt).not.toContain("<context-files");
 		// But still has git context
-		expect(prompt).toContain("Git branch:");
+		expect(frozenSessionPrompt).toContain("Git branch:");
 	});
 
 	it("does not include context files block when none are present", async () => {

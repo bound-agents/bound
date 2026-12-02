@@ -307,6 +307,15 @@ export interface ContextParams {
 	/** Optional system prompt addition from client connection. Appended to system suffix. */
 	systemPromptAddition?: string;
 	/**
+	 * Session-frozen prompt bytes supplied explicitly by the client session
+	 * (boundless: the exact `<git-context>` + `<context-files>` blocks read once
+	 * at attach). Rendered verbatim as its own part of `systemPrompt`, exactly
+	 * once, before history, outside the R-VC25 stable volatile subsection.
+	 * Never parsed out of `systemPromptAddition` — the producer declares it
+	 * frozen. Empty string is treated as absent.
+	 */
+	frozenSessionPrompt?: string;
+	/**
 	 * Replaces the persona slot in the stable system prompt. The slot
 	 * otherwise loads the MAIN persona from cluster_config — which meant
 	 * every aux agent spoke as the main agent, with its own persona merely
@@ -1812,6 +1821,15 @@ Original output was too large for the context window. If you need the full conte
 	const volatilePrefixSectionIndex = sections.length;
 	sections.push({ name: "volatile-prefix", tokens: 0 });
 
+	// Session-frozen prompt (boundless git-context + context-files). Joins
+	// systemParts after the stable volatile fold (see the final system-prompt
+	// build below); its debug section sits pre-history in the same position.
+	const frozenSessionPrompt = params.frozenSessionPrompt || undefined;
+	const frozenSessionTokens = frozenSessionPrompt ? countTokens(frozenSessionPrompt) : 0;
+	if (frozenSessionPrompt) {
+		sections.push({ name: "session-frozen", tokens: frozenSessionTokens });
+	}
+
 	assembled.push(...finalAnnotated);
 
 	const historyChildren: ContextSection[] = [];
@@ -2146,6 +2164,11 @@ Original output was too large for the context window. If you need the full conte
 	// + skill index). Folding these into the `system` provider param keeps
 	// them inside the system-level cache breakpoint, so steady-state turns
 	// reuse the prefix across turns AND across threads (cron-task cache reuse).
+	// Session-frozen bytes ride after every cross-thread-stable part (static
+	// prefix, pinned skills, stable volatile subsection) and before the
+	// model-resolved suffix, so the shared prefix stays byte-identical across
+	// sessions while the per-session block stays inside the system breakpoint.
+	if (frozenSessionPrompt) systemParts.push(frozenSessionPrompt);
 	if (params.systemPromptSuffix) systemParts.push(params.systemPromptSuffix);
 	const systemPrompt = systemParts.join("\n\n");
 	// Drift-detector provenance, recorded on every debug return site. The
@@ -2318,7 +2341,9 @@ Original output was too large for the context window. If you need the full conte
 			.filter((m) => m.role === "system")
 			.reduce((sum, m) => sum + tokensForMessage(m), 0);
 		const suffixTokens = suffixContent ? countTokens(suffixContent) : 0;
-		const nonHistoryTokens = systemTokens + suffixTokens + toolTokens;
+		// The stable system prompt is not in `assembled`, so the session-frozen
+		// block (part of it) is added explicitly; it is counted exactly once here.
+		const nonHistoryTokens = systemTokens + suffixTokens + toolTokens + frozenSessionTokens;
 		const headroom = contextWindow - nonHistoryTokens;
 
 		if (headroom < 2000) {
@@ -2754,7 +2779,7 @@ export function rebuildWarmSections(params: {
 	// Stable-prefix sections from the cold-path snapshot. These are baked
 	// into systemPrompt and never change between turns while warm.
 	for (const s of params.cachedSections) {
-		if (s.name === "system" || s.name === "skill-context") {
+		if (s.name === "system" || s.name === "skill-context" || s.name === "session-frozen") {
 			sections.push(s);
 		}
 	}

@@ -5,13 +5,20 @@ import { TypedEventEmitter } from "@bound/shared";
 import type { ServerWebSocket } from "bun";
 import { createWebSocketHandler } from "../websocket";
 
-// Mock WebSocket class
+// Mock WebSocket class. The `session:capabilities` frame every open sends is
+// recorded separately so message-count assertions see only replies.
 class MockWebSocket {
 	readyState = 1;
 	messages: unknown[] = [];
+	capabilityFrames: unknown[] = [];
 
 	send(message: string | Buffer) {
-		this.messages.push(typeof message === "string" ? JSON.parse(message) : message);
+		const parsed = typeof message === "string" ? JSON.parse(message) : message;
+		if ((parsed as { type?: unknown })?.type === "session:capabilities") {
+			this.capabilityFrames.push(parsed);
+			return;
+		}
+		this.messages.push(parsed);
 	}
 }
 
@@ -370,6 +377,17 @@ describe("ClientConnection type and WS message schemas", () => {
 					handler.message(mockWs, JSON.stringify(msgType));
 				}).not.toThrow();
 			}
+		});
+	});
+
+	describe("session:capabilities advertisement", () => {
+		it("sends one frozen-session-prompt capability frame on open", () => {
+			const mockWs = new MockWebSocket();
+			handler.open(mockWs as unknown as ServerWebSocket<unknown>);
+			expect(mockWs.capabilityFrames).toEqual([
+				{ type: "session:capabilities", capabilities: ["frozen-session-prompt"] },
+			]);
+			expect(mockWs.messages).toEqual([]);
 		});
 	});
 
@@ -1710,6 +1728,85 @@ describe("ClientConnection type and WS message schemas", () => {
 			const connectionId = handler.registry.getConnectionForTool("thread-1", "tool_a");
 			expect(connectionId).toBeDefined();
 
+			handler.cleanup();
+		});
+	});
+
+	describe("frozenSessionPrompt", () => {
+		const FROZEN = '<git-context head="abc">frozen</git-context>';
+		function send(
+			handler: ReturnType<typeof createWebSocketHandler>,
+			ws: ServerWebSocket<unknown>,
+			msg: Record<string, unknown>,
+		) {
+			handler.message(ws, JSON.stringify(msg));
+		}
+
+		it("stores the frozen value per subscribed thread, separate from the addition", () => {
+			const handler = createWebSocketHandler({ eventBus: new TypedEventEmitter() });
+			const ws = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(ws);
+			send(handler, ws, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, ws, {
+				type: "session:configure",
+				tools: [],
+				systemPromptAddition: "varying",
+				frozenSessionPrompt: FROZEN,
+			});
+			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBe(FROZEN);
+			expect(handler.registry.getSystemPromptAdditionForThread("t1")).toBe("varying");
+			// A later subscription inherits the session's frozen value.
+			send(handler, ws, { type: "thread:subscribe", thread_id: "t2" });
+			expect(handler.registry.getFrozenSessionPromptForThread("t2")).toBe(FROZEN);
+			handler.cleanup();
+		});
+
+		it("clears the frozen value when a reconfigure omits it", () => {
+			const handler = createWebSocketHandler({ eventBus: new TypedEventEmitter() });
+			const ws = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(ws);
+			send(handler, ws, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, ws, { type: "session:configure", tools: [], frozenSessionPrompt: FROZEN });
+			send(handler, ws, { type: "session:configure", tools: [], systemPromptAddition: "v" });
+			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBeUndefined();
+			expect(handler.registry.getSystemPromptAdditionForThread("t1")).toBe("v");
+			send(handler, ws, { type: "thread:subscribe", thread_id: "t3" });
+			expect(handler.registry.getFrozenSessionPromptForThread("t3")).toBeUndefined();
+			handler.cleanup();
+		});
+
+		it("replaces the frozen value on reconfigure and drops it on unsubscribe", () => {
+			const handler = createWebSocketHandler({ eventBus: new TypedEventEmitter() });
+			const ws = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(ws);
+			send(handler, ws, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, ws, { type: "session:configure", tools: [], frozenSessionPrompt: FROZEN });
+			send(handler, ws, { type: "session:configure", tools: [], frozenSessionPrompt: "next" });
+			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBe("next");
+			send(handler, ws, { type: "thread:unsubscribe", thread_id: "t1" });
+			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBeUndefined();
+			handler.cleanup();
+		});
+
+		it("drops the evicted session's frozen value when a newer tool session takes the thread", () => {
+			const handler = createWebSocketHandler({ eventBus: new TypedEventEmitter() });
+			const older = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			const newer = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(older);
+			handler.open(newer);
+			const tool = {
+				type: "function",
+				function: { name: "boundless_read", description: "d", parameters: {} },
+			};
+			send(handler, older, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, older, {
+				type: "session:configure",
+				tools: [tool],
+				frozenSessionPrompt: FROZEN,
+			});
+			send(handler, newer, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, newer, { type: "session:configure", tools: [tool] });
+			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBeUndefined();
 			handler.cleanup();
 		});
 	});
