@@ -201,6 +201,33 @@ describe("claimForLogin by server name (R-MO17)", () => {
 		expect(result?.ok).toBe(true);
 		if (result?.ok) expect(result.challengeId).toBe(seeded.id);
 	});
+
+	it("sees an oauth server added to appContext.optionalConfig.mcp after startup (SIGHUP hot-reload)", async () => {
+		const ctx = appContextWith([oauthServer("sentry")]);
+		const wiring = createMcpOAuthWiring(ctx, "config", () => {}, 3001, makeFetchStub());
+		expect(wiring).not.toBeNull();
+
+		// Simulate SIGHUP reloading mcp.json with a newly added OAuth server.
+		ctx.optionalConfig.mcp = {
+			ok: true,
+			value: { servers: [oauthServer("sentry"), oauthServer("openrouter")] },
+		};
+		const seeded = seedChallenge("openrouter", SITE);
+
+		const claim = await wiring?.bridge.claimForLogin({ challengeId: seeded.id });
+		expect(claim?.ok).toBe(true);
+		if (claim?.ok) {
+			expect(claim.challengeId).toBe(seeded.id);
+			expect(claim.authorizeUrl).toContain(`${AS_ORIGIN}/authorize`);
+		}
+
+		// Owner-side helpers (co-location token lookup) also see the hot-reloaded server.
+		const tokenRes = await wiring?.getAccessTokenForServer("openrouter");
+		expect(tokenRes?.ok).toBe(false);
+		if (tokenRes && !tokenRes.ok) {
+			expect(tokenRes.error.kind).toBe("no_bundle");
+		}
+	});
 });
 
 describe("consumeHandoffPayload observability (smoke 2026-10-10)", () => {

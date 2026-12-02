@@ -144,8 +144,7 @@ export function createMcpOAuthWiring(
 	webPort = 3001,
 	fetchFn: typeof fetch = globalThis.fetch,
 ): McpOAuthWiring | null {
-	const servers = oauthServers(appContext);
-	if (servers.size === 0) return null;
+	if (oauthServers(appContext).size === 0) return null;
 
 	const { db, siteId, logger } = appContext;
 	const store = new McpTokenStore(defaultMcpAuthPath(configDir));
@@ -179,19 +178,21 @@ export function createMcpOAuthWiring(
 		);
 	};
 
-	// The resolver reads server config (url + non-secret client_id) live at
-	// resolution time (R-MO17). It is the in-process holder of live attempt state.
+	// Read live OAuth server config from `appContext.optionalConfig.mcp` on every
+	// lookup rather than capturing the startup snapshot, so servers added or
+	// edited via SIGHUP hot-reload are immediately claimable and exchangeable
+	// without a daemon restart.
 	const resolveResolverConfig = (serverName: string): ResolverServerConfig | null => {
-		const s = servers.get(serverName);
+		const s = oauthServers(appContext).get(serverName);
 		if (!s) return null;
 		return { name: s.name, url: s.url, scopes: s.scopes, clientId: s.clientId };
 	};
 	const resolver = new McpChallengeResolver(db, resolveResolverConfig, fetchFn, webPort);
 
-	// The owner reads its own config (url + client credentials it holds, R-MO4)
+	// The owner reads its own live config (url + client credentials it holds, R-MO4)
 	// to perform the code-for-token exchange (R-MO20).
 	const resolveOwnerConfig = (serverName: string): OwnerServerConfig | null => {
-		const s = servers.get(serverName);
+		const s = oauthServers(appContext).get(serverName);
 		if (!s) return null;
 		return {
 			name: s.name,
@@ -304,7 +305,7 @@ export function createMcpOAuthWiring(
 
 		// No existing challenge. Raise one if this host locally oauth-configures the
 		// server (pre-authorization), else send the operator to the config.
-		const entry = servers.get(serverName);
+		const entry = oauthServers(appContext).get(serverName);
 		if (!entry) {
 			return {
 				ok: false,
