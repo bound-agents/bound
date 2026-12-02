@@ -2714,6 +2714,194 @@ void stampAncestors(const std::wstring& rawPath, const Capability& cap, DWORD ma
 	}
 }
 
+// --- User-level Git config path targets (#360) -------------------------------------------
+// Git reads files named by path-valued keys in the user config before it touches the
+// workspace; an unreadable one prints "warning: unable to access ...: Permission denied".
+// A small bounded INI reader extracts those keys without spawning git.
+
+std::wstring lowerAscii(std::wstring value) {
+	for (auto& ch : value) ch = static_cast<wchar_t>(towlower(ch));
+	return value;
+}
+
+std::wstring trimWs(const std::wstring& value) {
+	size_t begin = 0, end = value.size();
+	while (begin < end && iswspace(value[begin])) ++begin;
+	while (end > begin && iswspace(value[end - 1])) --end;
+	return value.substr(begin, end - begin);
+}
+
+// Parses a git-config value: strips inline comments outside quotes, removes quotes, and
+// unescapes \\ \" \t \n inside or outside quotes.
+std::wstring parseGitConfigValue(const std::wstring& raw) {
+	std::wstring out;
+	bool quoted = false;
+	size_t lastNonSpace = 0;
+	const std::wstring value = trimWs(raw);
+	for (size_t i = 0; i < value.size(); ++i) {
+		const wchar_t ch = value[i];
+		if (ch == L'"') { quoted = !quoted; lastNonSpace = out.size(); continue; }
+		if (!quoted && (ch == L'#' || ch == L';')) break;
+		if (ch == L'\\' && i + 1 < value.size()) {
+			const wchar_t next = value[++i];
+			if (next == L'\\' || next == L'"') out.push_back(next);
+			else if (next == L't') out.push_back(L'\t');
+			else if (next == L'n') out.push_back(L'\n');
+			else { out.push_back(L'\\'); out.push_back(next); }
+			lastNonSpace = out.size();
+			continue;
+		}
+		out.push_back(ch);
+		if (quoted || !iswspace(ch)) lastNonSpace = out.size();
+	}
+	out.resize(lastNonSpace);
+	return out;
+}
+
+struct GitConfigEntry {
+	std::wstring section;     // lower-case section name
+	std::wstring subsection;  // optional subsection (unquoted, case preserved)
+	std::wstring name;        // lower-case key name
+	std::wstring value;
+};
+
+std::vector<GitConfigEntry> parseGitConfigText(const std::wstring& text) {
+	std::vector<GitConfigEntry> out;
+	std::wstring section;
+	std::wstring subsection;
+	size_t pos = 0;
+	while (pos < text.size()) {
+		size_t eol = text.find(L'\n', pos);
+		if (eol == std::wstring::npos) eol = text.size();
+		std::wstring line = trimWs(text.substr(pos, eol - pos));
+		pos = eol + 1;
+		if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+		if (line[0] == L'[') {
+			const size_t close = line.find(L']');
+			if (close == std::wstring::npos) { section.clear(); subsection.clear(); continue; }
+			const std::wstring header = trimWs(line.substr(1, close - 1));
+			subsection.clear();
+			const size_t space = header.find_first_of(L" \t\"");
+			if (space != std::wstring::npos) {
+				section = lowerAscii(header.substr(0, space));
+				const size_t q1 = header.find(L'"', space);
+				const size_t q2 = q1 != std::wstring::npos ? header.rfind(L'"') : std::wstring::npos;
+				if (q1 != std::wstring::npos && q2 != std::wstring::npos && q2 > q1) {
+					subsection = header.substr(q1 + 1, q2 - q1 - 1);
+				}
+			} else {
+				const size_t dot = header.find(L'.');
+				if (dot != std::wstring::npos) {
+					section = lowerAscii(header.substr(0, dot));
+					subsection = header.substr(dot + 1);
+				} else {
+					section = lowerAscii(header);
+				}
+			}
+			line = trimWs(line.substr(close + 1));
+			if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+		}
+		if (section.empty()) continue;
+		const size_t eq = line.find(L'=');
+		const std::wstring name = lowerAscii(trimWs(eq == std::wstring::npos ? line : line.substr(0, eq)));
+		if (name.empty() || eq == std::wstring::npos) continue;
+		out.push_back({section, subsection, name, parseGitConfigValue(line.substr(eq + 1))});
+	}
+	return out;
+}
+
+bool readSmallTextFile(const std::wstring& path, std::wstring& text) {
+	Handle file;
+	file.reset(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	if (file.value == INVALID_HANDLE_VALUE) return false;
+	LARGE_INTEGER size{};
+	if (!GetFileSizeEx(file.value, &size) || size.QuadPart > 1024 * 1024) return false;
+	std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+	DWORD read = 0;
+	if (!bytes.empty() && !ReadFile(file.value, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)) {
+		return false;
+	}
+	bytes.resize(read);
+	if (bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) bytes.erase(0, 3);
+	const int wide = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+	text.assign(static_cast<size_t>(wide), L'\0');
+	if (wide > 0) {
+		MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), text.data(), wide);
+	}
+	return true;
+}
+
+bool isAbsoluteWinPath(const std::wstring& path) {
+	return (path.size() >= 3 && iswalpha(path[0]) && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) ||
+		(path.size() >= 2 && (path[0] == L'\\' || path[0] == L'/') && (path[1] == L'\\' || path[1] == L'/'));
+}
+
+// Expands ~/ and ~\ against profileDir, resolves relative paths against base, normalises
+// separators. Returns empty when the value cannot be resolved.
+std::wstring resolveGitConfigPath(std::wstring value, const std::wstring& profileDir, const std::wstring& base) {
+	if (value.empty()) return L"";
+	for (auto& ch : value) if (ch == L'/') ch = L'\\';
+	if (value == L"~" ) return L"";
+	if (value.size() >= 2 && value[0] == L'~' && value[1] == L'\\') {
+		if (profileDir.empty()) return L"";
+		return profileDir + value.substr(1);
+	}
+	if (value[0] == L'~') return L"";  // ~user is not supported
+	if (isAbsoluteWinPath(value)) return value;
+	if (value[0] == L'\\') return L"";  // drive-relative root; ambiguous
+	if (base.empty()) return L"";
+	return base + L"\\" + value;
+}
+
+std::wstring parentDir(const std::wstring& path) {
+	const size_t slash = path.find_last_of(L"\\/");
+	return slash == std::wstring::npos ? L"" : path.substr(0, slash);
+}
+
+void collectGitConfigTargets(const std::wstring& configPath, const std::wstring& profileDir, int depth,
+	std::vector<std::wstring>& visited, std::vector<std::wstring>& out) {
+	if (depth > 5 || configPath.empty()) return;
+	const std::wstring key = lowerAscii(fullPath(configPath));
+	if (key.empty()) return;
+	if (std::find(visited.begin(), visited.end(), key) != visited.end()) return;
+	visited.push_back(key);
+	std::wstring text;
+	if (!readSmallTextFile(configPath, text)) return;
+	for (const auto& entry : parseGitConfigText(text)) {
+		// [include] path and [includeIf "<cond>"] path: conditions are not evaluated, so every
+		// conditional include target gets a read grant (harmless if git skips it).
+		if ((entry.section == L"include" || entry.section == L"includeif") && entry.name == L"path") {
+			const std::wstring target = resolveGitConfigPath(entry.value, profileDir, parentDir(configPath));
+			if (target.empty()) continue;
+			out.push_back(target);
+			collectGitConfigTargets(target, profileDir, depth + 1, visited, out);
+		} else if (
+			(entry.section == L"core" && entry.subsection.empty() &&
+				(entry.name == L"excludesfile" || entry.name == L"attributesfile")) ||
+			(entry.section == L"commit" && entry.subsection.empty() && entry.name == L"template") ||
+			(entry.section == L"blame" && entry.subsection.empty() && entry.name == L"ignorerevsfile") ||
+			(entry.section == L"gpg" && lowerAscii(entry.subsection) == L"ssh" &&
+				entry.name == L"allowedsignersfile")) {
+			const std::wstring target = resolveGitConfigPath(entry.value, profileDir, profileDir);
+			if (!target.empty()) out.push_back(target);
+		}
+	}
+}
+
+// True when any component of the normalised path is ".git" â workspace control surfaces keep
+// their own protected DACLs and must never receive a user-config grant.
+bool pathHasGitSegment(const std::wstring& path) {
+	size_t start = 0;
+	while (start <= path.size()) {
+		size_t end = path.find_first_of(L"\\/", start);
+		if (end == std::wstring::npos) end = path.size();
+		if (lowerAscii(path.substr(start, end - start)) == L".git") return true;
+		start = end + 1;
+	}
+	return false;
+}
+
 // User-level CLI configuration that tools read before touching the workspace. Git for Windows
 // aborts with exit 128 on an existing but unreadable global config (#356); gh, bun and npm
 // likewise read these on start. Only files that exist are granted, read-only, non-inheritable.
@@ -2732,6 +2920,18 @@ std::vector<std::wstring> userConfigCandidates() {
 		}
 		out.push_back(configHome + L"\\.bunfig.toml");
 	}
+	if (!profileDir.empty()) {
+		out.push_back(profileDir + L"\\.gitignore");
+		out.push_back(profileDir + L"\\.gitattributes");
+	}
+	{
+		std::vector<std::wstring> visited, targets;
+		const std::wstring globalConfig = !gitGlobal.empty() ? gitGlobal
+			: (profileDir.empty() ? L"" : profileDir + L"\\.gitconfig");
+		collectGitConfigTargets(globalConfig, profileDir, 0, visited, targets);
+		if (!configHome.empty()) collectGitConfigTargets(configHome + L"\\git\\config", profileDir, 0, visited, targets);
+		out.insert(out.end(), targets.begin(), targets.end());
+	}
 	const std::wstring ghDir = envValue(L"GH_CONFIG_DIR");
 	const std::wstring appData = envValue(L"APPDATA");
 	const std::wstring ghBase = !ghDir.empty() ? ghDir : (appData.empty() ? L"" : appData + L"\\GitHub CLI");
@@ -2749,7 +2949,7 @@ std::vector<std::wstring> userConfigCandidates() {
 void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
 	for (const auto& raw : userConfigCandidates()) {
 		const std::wstring path = fullPath(raw);
-		if (path.empty()) continue;
+		if (path.empty() || pathHasGitSegment(path)) continue;
 		const DWORD attributes = GetFileAttributesW(path.c_str());
 		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
 		if (containsReparsePoint(path)) {
@@ -2763,7 +2963,7 @@ void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
 	}
 }
 
-// Persistent protection for one Git control surface (.git/config, .git/hooks, …). The DACL is
+// Persistent protection for one Git control surface (.git/config, .git/hooks, â¦). The DACL is
 // made protected: inherited ACEs are copied explicitly except app-package/capability ACEs that
 // carry write rights, and the base capability gets read/execute (inheritable on directories).
 // The original DACL is saved to the ledger so revoke-grants restores it. A surface that already
@@ -3087,6 +3287,16 @@ int wmain(int argc, wchar_t** argv) {
 	}
 	if (argc == 2 && std::wstring(argv[1]) == L"self-test-authority-journal") {
 		return selfTestAuthorityJournal();
+	}
+	// self-test-git-config <config> <profileDir>: prints resolved Git config path targets, one per
+	// line, tagged SKIP when grantUserConfigReads would refuse them (.git segment).
+	if (argc == 4 && std::wstring(argv[1]) == L"self-test-git-config") {
+		std::vector<std::wstring> visited, targets;
+		collectGitConfigTargets(argv[2], argv[3], 0, visited, targets);
+		for (const auto& target : targets) {
+			std::wcout << (pathHasGitSegment(target) ? L"SKIP\t" : L"PATH\t") << target << L"\n";
+		}
+		return 0;
 	}
 	if (argc == 2 && std::wstring(argv[1]) == L"self-test-quote-argument") {
 		// Each case is what CreateProcessW's command-line parser must split back into the

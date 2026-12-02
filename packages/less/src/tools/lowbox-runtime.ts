@@ -69,7 +69,7 @@ export function resetMissingGrantsWarningForTest(): void {
  * `with { type: "file" }`, mirroring the mxc runtime) out to a stable
  * per-content-hash path under `~/.bound/less/lowbox-runtime/` and return it.
  * In a dev / source run the importer is null (non-Windows) or points at the
- * on-disk staged file — either way the caller treats a non-existent result as
+ * on-disk staged file â either way the caller treats a non-existent result as
  * "not bundled".
  */
 export function materializeLowboxHelper(
@@ -104,9 +104,9 @@ export function resolveLowboxHelperPath(options: ResolveLowboxHelperOptions = {}
 	if (platform !== "win32") throw new LowboxUnavailableError(`unsupported platform ${platform}`);
 	const sibling = join(dirname(options.executablePath ?? process.execPath), "bound-lowbox.exe");
 	// Resolution order: explicit helperPath/executablePath sibling (tests,
-	// operator override of the exe location) → BOUND_LOWBOX_HELPER env (CI
-	// oracle contract) → sibling of the running exe (dist layout, dev beside
-	// boundless) → helper embedded in this binary and materialized under
+	// operator override of the exe location) â BOUND_LOWBOX_HELPER env (CI
+	// oracle contract) â sibling of the running exe (dist layout, dev beside
+	// boundless) â helper embedded in this binary and materialized under
 	// ~/.bound/less/lowbox-runtime/<hash>/ (standalone compiled boundless).
 	const candidates: string[] =
 		"helperPath" in options
@@ -173,7 +173,7 @@ export function buildLowboxArgs(
 			"--git-protected",
 			path,
 		]),
-		// User-profile PATH entries (bun, cargo, npm globals, …) are not readable by
+		// User-profile PATH entries (bun, cargo, npm globals, â¦) are not readable by
 		// AppContainers by default; grant them read/execute so tools resolve.
 		...roots.flatMap((path) => ["--readonly", path]),
 		// PowerShell would otherwise load $PROFILE from Documents, which the
@@ -338,6 +338,60 @@ type SpawnLowboxOptions = {
 	spawn?: typeof spawn;
 };
 
+function isWindowsPowerShell51(shell: ResolvedShell): boolean {
+	return /(^|[\\/])powershell(\.exe)?$/i.test(shell.command);
+}
+
+const POWERSHELL_STARTUP_PREFIX_CAP = 256;
+
+// Windows PowerShell 5.1 inside the lowbox cannot query mapped network drives
+// (WNetGetConnectionW â ERROR_ACCESS_DENIED), so FileSystemProvider.InitializeDefaultDrives
+// writes one startup error line to stderr even though the command succeeds (#359). Only the
+// first stderr line is inspected; every later byte passes through untouched.
+export function filterPowerShellStartupStderr(
+	stream: ReadableStream<Uint8Array> | null,
+): ReadableStream<Uint8Array> | null {
+	if (!stream) return null;
+	let pending: Uint8Array | null = new Uint8Array(0);
+	const decide = (
+		buffer: Uint8Array,
+		controller: TransformStreamDefaultController<Uint8Array>,
+		final: boolean,
+	): boolean => {
+		const newline = buffer.indexOf(0x0a);
+		if (newline < 0 && buffer.length <= POWERSHELL_STARTUP_PREFIX_CAP && !final) return false;
+		const lineEnd = newline < 0 ? buffer.length : newline + 1;
+		const line = new TextDecoder().decode(buffer.subarray(0, lineEnd));
+		const matches =
+			newline >= 0 &&
+			lineEnd <= POWERSHELL_STARTUP_PREFIX_CAP + 1 &&
+			line.includes("InitializeDefaultDrives") &&
+			line.includes("'FileSystem'");
+		const rest = matches ? buffer.subarray(lineEnd) : buffer;
+		if (rest.length > 0) controller.enqueue(rest);
+		return true;
+	};
+	return stream.pipeThrough(
+		new TransformStream<Uint8Array, Uint8Array>({
+			transform(chunk, controller) {
+				if (!pending) {
+					controller.enqueue(chunk);
+					return;
+				}
+				const merged = new Uint8Array(pending.length + chunk.length);
+				merged.set(pending);
+				merged.set(chunk, pending.length);
+				if (decide(merged, controller, false)) pending = null;
+				else pending = merged;
+			},
+			flush(controller) {
+				if (pending && pending.length > 0) decide(pending, controller, true);
+				pending = null;
+			},
+		}),
+	);
+}
+
 export async function spawnLowbox(
 	command: string,
 	cwd: string,
@@ -467,7 +521,9 @@ export async function spawnLowbox(
 		stream ? (Readable.toWeb(stream as Readable) as unknown as ReadableStream<Uint8Array>) : null;
 	return {
 		stdout: toWeb(child.stdout),
-		stderr: toWeb(child.stderr),
+		stderr: isWindowsPowerShell51(shell)
+			? filterPowerShellStartupStderr(toWeb(child.stderr))
+			: toWeb(child.stderr),
 		exited,
 		pid: readyResult.pid,
 		kill: () => child.kill(),
