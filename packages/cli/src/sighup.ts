@@ -1,5 +1,5 @@
 import { loadModelBackendsConfig } from "@bound/agent";
-import type { AppContext } from "@bound/core";
+import type { AppContext, OptionalConfigMap } from "@bound/core";
 import { loadOptionalConfigs } from "@bound/core";
 import type {
 	KeyringConfig,
@@ -117,20 +117,17 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 
 		// Capture old MCP and sync configs before they get overwritten
 		const oldMcpResult = appContext.optionalConfig.mcp;
-		const oldMcpConfig: McpConfig | null = oldMcpResult?.ok
-			? (oldMcpResult.value as McpConfig)
-			: null;
+		const oldMcpConfig: McpConfig | null = oldMcpResult?.ok ? oldMcpResult.value : null;
 		const oldSyncResult = appContext.optionalConfig.sync;
-		const oldSyncConfig = oldSyncResult?.ok
-			? (oldSyncResult.value as Record<string, unknown>)
-			: null;
+		const oldSyncConfig = oldSyncResult?.ok ? oldSyncResult.value : null;
 
 		// Track what changed for logging
 		const changes: string[] = [];
 		const errors: string[] = [];
 
 		// Update each optional config in appContext
-		for (const [key, newResult] of Object.entries(newOptionalConfigs)) {
+		for (const key of Object.keys(newOptionalConfigs) as Array<keyof OptionalConfigMap>) {
+			const newResult = newOptionalConfigs[key];
 			if (!newResult) continue;
 
 			if (!newResult.ok) {
@@ -157,7 +154,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		if (keyManager && changes.includes("keyring")) {
 			const keyringResult = appContext.optionalConfig.keyring;
 			if (keyringResult?.ok) {
-				const newKeyring = keyringResult.value as KeyringConfig;
+				const newKeyring = keyringResult.value;
 				keyManager.reloadKeyring(newKeyring);
 				logger.info("KeyManager reloaded with updated keyring", {
 					peerCount: Object.keys(newKeyring.hosts).length,
@@ -172,7 +169,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		if (onMcpConfigChanged && changes.includes("mcp")) {
 			const mcpResult = appContext.optionalConfig.mcp;
 			if (mcpResult?.ok) {
-				const newConfig = mcpResult.value as McpConfig;
+				const newConfig = mcpResult.value;
 				try {
 					await onMcpConfigChanged(oldMcpConfig ?? { servers: [] }, newConfig);
 				} catch (err) {

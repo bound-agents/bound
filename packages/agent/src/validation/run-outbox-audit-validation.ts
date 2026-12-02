@@ -25,10 +25,13 @@
  *     do NOT advance `modified_at`. Audit keys on `modified_at` so
  *     these correctly fall outside the audit's claim space.
  *
- *   - Snapshot seeding on new spokes: rows arrive via the snapshot
- *     bulk-insert path before any change_log replay completes. We
- *     gate the audit on a stability threshold (rows older than
- *     30 minutes) to avoid false positives on recently-seeded rows.
+ *   - Snapshot seeding / row-pull backfill: `applySnapshotRows` lands
+ *     peer row images without a local change_log entry and records each
+ *     written `(table, row_id, modified_at)` in the local-only
+ *     `snapshot_applied_rows` table. A candidate whose current
+ *     `modified_at` still matches that recorded image is exempt; a later
+ *     raw write that moves `modified_at` without the outbox is flagged.
+ *     Rows younger than 30 minutes are also skipped (stability threshold).
  *
  *   - Pruned change_log entries (the **evidence horizon**):
  *     `change_log` retention is finite. Multi-host pruning
@@ -51,16 +54,16 @@
  *     compile-time bypasses and this validator's value is over the
  *     lifetime of a deployed system, not at the moment of pruning.
  *
- * Outcomes are written as `_validation:outbox-audit:<table>:<row_id>`
- * (tier `default`, `source: "validation:outbox-audit"`) idempotently
- * through `writeValidationEntry`.
+ * Findings are returned on the report's `violations` array and logged by
+ * the heartbeat; they are NOT persisted to `semantic_memory`. Only the
+ * `_validation:outbox-audit-last-run` cadence marker is written.
  *
  * Cadence: hourly from `heartbeat-context.ts`.
  */
 
 import type { Database } from "bun:sqlite";
 import { getChangeLogHorizon, getPkColumn, SYNCED_TABLE_NAMES } from "@bound/core";
-import { isValidationDue, recordValidationRun, writeValidationEntry } from "./validation-entries";
+import { isValidationDue, recordValidationRun } from "./validation-entries";
 
 const VALIDATION_INTERVAL_MS = 60 * 60 * 1000;
 const OUTBOX_AUDIT_LAST_RUN_KEY = "_validation:outbox-audit-last-run";
@@ -86,6 +89,8 @@ export interface OutboxAuditReport {
 	 * than this fall outside the audit's claim space and were skipped.
 	 */
 	evidenceHorizon: string | null;
+	/** Every flagged row, in scan order. Logged by the caller, never persisted. */
+	violations: Array<{ table: string; row_id: string; modified_at: string }>;
 }
 
 /**
@@ -115,13 +120,19 @@ export function runOutboxAuditValidation(
 	// and cannot distinguish bypass from pruned-but-legitimate. Skip
 	// cleanly rather than flag every row in the database.
 	if (evidenceHorizon === null) {
-		return { rowsExamined: 0, violationsFound: 0, tablesScanned: 0, evidenceHorizon: null };
+		return {
+			rowsExamined: 0,
+			violationsFound: 0,
+			tablesScanned: 0,
+			evidenceHorizon: null,
+			violations: [],
+		};
 	}
 
 	const stabilityCutoff = new Date(nowMs - STABILITY_THRESHOLD_MS).toISOString();
 
 	let rowsExamined = 0;
-	let violationsFound = 0;
+	const violations: OutboxAuditReport["violations"] = [];
 	let tablesScanned = 0;
 
 	for (const table of SYNCED_TABLE_NAMES) {
@@ -137,15 +148,26 @@ export function runOutboxAuditValidation(
 			// Upper bound: the stability cutoff. Rows newer than 30
 			// minutes are skipped to avoid false positives during
 			// snapshot seeding on new spokes.
+			//
+			// Provenance exemption: rows whose current image was written by
+			// the snapshot / row-pull apply path carry a matching
+			// `snapshot_applied_rows` marker and have no local change_log
+			// entry by design. `IS` compares NULL-safely.
 			rows = db
 				.prepare(
 					`SELECT ${pkCol} AS row_id, ${MODIFIED_AT_COLUMN} AS modified_at
 					FROM ${table}
 					WHERE ${MODIFIED_AT_COLUMN} >= ?
 						AND ${MODIFIED_AT_COLUMN} <= ?
+						AND NOT EXISTS (
+							SELECT 1 FROM snapshot_applied_rows s
+							WHERE s.table_name = ?
+								AND s.row_id = CAST(${table}.${pkCol} AS TEXT)
+								AND s.modified_at IS ${table}.${MODIFIED_AT_COLUMN}
+						)
 					LIMIT 1000`,
 				)
-				.all(evidenceHorizon, stabilityCutoff) as Array<{
+				.all(evidenceHorizon, stabilityCutoff, table) as Array<{
 				row_id: string;
 				modified_at: string;
 			}>;
@@ -174,13 +196,18 @@ export function runOutboxAuditValidation(
 				.get(table, row.row_id) as { hit: number } | null;
 
 			if (hasEntry === null) {
-				violationsFound++;
-				recordViolation(db, siteId, nowMs, table, row.row_id, row.modified_at);
+				violations.push({ table, row_id: row.row_id, modified_at: row.modified_at });
 			}
 		}
 	}
 
-	return { rowsExamined, violationsFound, tablesScanned, evidenceHorizon };
+	return {
+		rowsExamined,
+		violationsFound: violations.length,
+		tablesScanned,
+		evidenceHorizon,
+		violations,
+	};
 }
 
 /** True if the outbox-audit sweep has never run or its last run predates `VALIDATION_INTERVAL_MS`. */
@@ -190,27 +217,4 @@ export function shouldRunOutboxAuditValidation(db: Database, nowMs: number): boo
 
 function updateLastRun(db: Database, siteId: string, nowMs: number): void {
 	recordValidationRun(db, siteId, OUTBOX_AUDIT_LAST_RUN_KEY, "validation:outbox-audit", nowMs);
-}
-
-function recordViolation(
-	db: Database,
-	siteId: string,
-	nowMs: number,
-	table: string,
-	rowId: string,
-	modifiedAt: string,
-): void {
-	const outcomeKey = `_validation:outbox-audit:${table}:${rowId}`;
-	const outcomeBody = JSON.stringify({
-		table,
-		row_id: rowId,
-		modified_at: modifiedAt,
-		detected_at: new Date(nowMs).toISOString(),
-	});
-	writeValidationEntry(db, siteId, {
-		key: outcomeKey,
-		value: outcomeBody,
-		source: "validation:outbox-audit",
-		nowMs,
-	});
 }

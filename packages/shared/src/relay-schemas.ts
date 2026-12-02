@@ -14,6 +14,39 @@ export const toolCallPayloadSchema = z.object({
 export const resourceReadPayloadSchema = z.object({
 	resource_uri: z.string().min(1),
 	timeout_ms: z.number().int().positive(),
+	/**
+	 * Owning MCP server on the target host. When present the target reads from
+	 * exactly that client and answers with a {@link resourceReadResultSchema}
+	 * JSON envelope in `stdout`, so binary (`blob`) resources survive the hop.
+	 * When absent the target scans every client and answers with the raw
+	 * content string. A host that does not recognise `server_name` strips it
+	 * and answers with the raw content too, so readers accept both shapes.
+	 */
+	server_name: z.string().min(1).optional(),
+});
+
+/**
+ * Versioned sentinel field carried by every {@link resourceReadResultSchema}
+ * envelope. A host that predates named reads answers with the raw resource
+ * content instead, which may itself be a JSON document; the sentinel is what
+ * separates an envelope from such a resource, so a reader never mistakes one
+ * for the other.
+ */
+export const RESOURCE_READ_ENVELOPE_MARKER = "__bound_resource_envelope";
+
+/**
+ * `stdout` envelope of a `resource_read` result for a request that named its
+ * `server_name`. `content` is UTF-8 text when `isBinary` is false and base64
+ * bytes when it is true — the same split as the MCP wire's `text` / `blob`.
+ * Strict: a document carrying the sentinel plus unknown keys is not an
+ * envelope.
+ */
+export const resourceReadResultSchema = z.strictObject({
+	[RESOURCE_READ_ENVELOPE_MARKER]: z.literal(1),
+	uri: z.string(),
+	content: z.string(),
+	isBinary: z.boolean(),
+	mimeType: z.string().optional(),
 });
 
 export const promptInvokePayloadSchema = z.object({
@@ -382,6 +415,7 @@ export type WsStreamChunk = z.infer<typeof wsStreamChunkSchema>;
 
 export type ToolCallPayload = z.infer<typeof toolCallPayloadSchema>;
 export type ResourceReadPayload = z.infer<typeof resourceReadPayloadSchema>;
+export type ResourceReadResult = z.infer<typeof resourceReadResultSchema>;
 export type PromptInvokePayload = z.infer<typeof promptInvokePayloadSchema>;
 export type PlatformRequestPayload = z.infer<typeof platformRequestPayloadSchema>;
 export type ResultPayload = z.infer<typeof resultPayloadSchema>;

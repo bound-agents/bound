@@ -86,6 +86,45 @@ bound service uninstall   # stop and remove the unit
 starts it again. `bound service uninstall` keeps `service.env` unless you pass `--purge-env`,
 and it never disables lingering, because other user services may depend on it.
 
+## Upgrade to a new release
+
+Run `bound service upgrade` with the installed `bound` binary while the service is running:
+
+```bash
+bound service upgrade --config-dir ~/bound/config                    # latest release
+bound service upgrade --config-dir ~/bound/config --version v0.0.277 # a specific tag
+```
+
+The upgrade runs these steps in order and stops at the first failure:
+
+1. Resolve the release through the GitHub API and pick the asset for this host: `darwin-arm64`,
+   `linux-amd64`, or `linux-arm64`.
+2. Download `SHA256SUMS`, `bound-<target>`, and `boundctl-<target>` / `boundless-<target>` for
+   whichever of those is installed beside `bound`. Every digest must match `SHA256SUMS` before
+   anything is written to disk.
+3. Write the verified binaries beside the installed ones as `<binary>.next`, at mode `0755`.
+4. Copy the live database with SQLite `VACUUM INTO` to a temporary directory, and run
+   `bound service preflight` from the staged binary against the copy. Preflight loads the
+   configuration and applies the new schema and startup migrations, so a release that cannot
+   start on this database fails here.
+5. Copy each installed binary to `<binary>.prev`, then rename each `<binary>.next` over the
+   installed path.
+6. Restart the daemon under the supervisor and watch `<data_dir>/supervisor.json` until the new
+   daemon has stayed up for 10 seconds.
+
+A failure in steps 1 through 4 removes the staged files and leaves the installed binaries and the
+running service untouched. A failure in step 6 restores every `<binary>.prev` copy, restarts the
+daemon on it, and exits `1` with both the upgrade error and the rollback result. Step 6 fails when
+the restart reports `crash`, `stop`, or `restart-storm`, when no new daemon appears within
+`--readiness-timeout` milliseconds (default `30000`), or when the new daemon exits or respawns
+during the stability window.
+
+The `.prev` copies stay after a successful upgrade. To return to the previous release by hand,
+move each `.prev` file over its binary and run `bound service restart`.
+
+`--repo owner/repo` installs from a fork's releases. Upgrade requires the compiled binary,
+because it replaces the file at its own path, and it is not available on Windows.
+
 ## Read the logs
 
 The service writes two logs:
@@ -120,6 +159,15 @@ until then.
 **The supervisor exits with `invalid environment variable name`.** Each `service.env` line must
 be `KEY=VALUE` with no leading whitespace and no `export` prefix. Values are taken literally:
 quotes and `$` are not processed.
+
+**Upgrade fails with `preflight of the new binary exited 1`.** The new release could not load
+your configuration or migrate a copy of your database. The output names the failing file or
+migration; the running service is unchanged. Run the same check by hand against a copy of the
+database:
+
+```bash
+bound service preflight --config-dir ~/bound/config --db-path /tmp/bound-copy.db
+```
 
 **macOS: install fails with `Bootstrap failed: 5: Input/output error`.** launchd had not
 finished unloading the previous instance. Wait a few seconds and run install again.

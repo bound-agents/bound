@@ -1,0 +1,683 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import type { CliIO } from "../../../lib/cli-app";
+import { runInit } from "../../init";
+import type { CommandResult } from "../manager";
+import type { ServicePaths } from "../paths";
+import { runServicePreflight } from "../preflight";
+import { runServiceRestart } from "../restart";
+import { type SupervisorState, writeSupervisorState } from "../supervisor-state";
+import {
+	parseSha256Sums,
+	releaseTarget,
+	runServiceUpgrade,
+	type ServiceUpgradeArgs,
+	type ServiceUpgradeDeps,
+} from "../upgrade";
+
+const SUPERVISOR = 7000;
+const OLD_CHILD = 7001;
+const NEW_CHILD = 7002;
+const TAG = "v0.0.300";
+const TARGET = "darwin-arm64";
+const POSIX = process.platform !== "win32";
+
+let root: string;
+let configDir: string;
+let dataDir: string;
+let binDir: string;
+let execPath: string;
+let stateFile: string;
+let logs: string[];
+let errors: string[];
+let io: CliIO;
+let alive: Set<number>;
+let fetched: string[];
+let assets: Map<string, Uint8Array>;
+let preflightCalls: Array<{ argv: string[]; cwd: string }>;
+let restarts: number;
+
+function sha(bytes: Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+function state(overrides: Partial<SupervisorState> = {}): SupervisorState {
+	return {
+		supervisorPid: SUPERVISOR,
+		childPid: OLD_CHILD,
+		binary: execPath,
+		commit: "old",
+		startedAt: "2026-12-01T00:00:00.000Z",
+		restartCount: 0,
+		lastEvent: { kind: "start", at: "2026-12-01T00:00:00.000Z", exitCode: null, signal: null },
+		...overrides,
+	};
+}
+
+/** Publishes `name` with `contents` and lists it in SHA256SUMS. */
+function publish(name: string, contents: string): void {
+	assets.set(name, new TextEncoder().encode(contents));
+}
+
+function sumsText(overrides: Record<string, string> = {}): string {
+	return [...assets]
+		.filter(([name]) => name !== "SHA256SUMS")
+		.map(([name, bytes]) => `${overrides[name] ?? sha(bytes)}  ${name}`)
+		.join("\n");
+}
+
+function releaseJson(tag: string) {
+	return {
+		tag_name: tag,
+		assets: [...assets.keys(), "SHA256SUMS"].map((name) => ({
+			name,
+			browser_download_url: `https://dl.test/${tag}/${name}`,
+		})),
+	};
+}
+
+function fakeFetch(
+	opts: { sums?: string; status?: Record<string, number> } = {},
+): ServiceUpgradeDeps["fetch"] {
+	return async (url) => {
+		fetched.push(url);
+		const status = opts.status?.[url];
+		if (status !== undefined) return new Response("nope", { status });
+		if (url.endsWith("/releases/latest") || url.includes("/releases/tags/")) {
+			const tag = url.endsWith("/releases/latest")
+				? TAG
+				: decodeURIComponent(url.split("/").pop() ?? "");
+			return Response.json(releaseJson(tag));
+		}
+		const name = url.split("/").pop() ?? "";
+		if (name === "SHA256SUMS") return new Response(opts.sums ?? sumsText());
+		const bytes = assets.get(name);
+		return bytes ? new Response(bytes) : new Response("missing", { status: 404 });
+	};
+}
+
+/** Parses the staged binary's preflight argv and runs the real preflight in-process. */
+async function inProcessPreflight(argv: string[], cwd: string): Promise<CommandResult> {
+	preflightCalls.push({ argv, cwd });
+	const configIndex = argv.indexOf("--config-dir");
+	const dbIndex = argv.indexOf("--db-path");
+	const out: string[] = [];
+	const err: string[] = [];
+	const code = await runServicePreflight(
+		{ configDir: argv[configIndex + 1] as string, dbPath: argv[dbIndex + 1] as string },
+		{ io: { log: (m) => out.push(m), error: (m) => err.push(m) } },
+	);
+	return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+}
+
+/** A restart that the fake supervisor answers by respawning onto NEW_CHILD. */
+function respawningRestart(): ServiceUpgradeDeps["restart"] {
+	return async () => {
+		restarts += 1;
+		alive.delete(OLD_CHILD);
+		alive.add(NEW_CHILD);
+		writeSupervisorState(
+			stateFile,
+			state({
+				childPid: NEW_CHILD,
+				restartCount: restarts,
+				lastEvent: { ...state().lastEvent, kind: "restart", exitCode: 75 },
+			}),
+		);
+		return 0;
+	};
+}
+
+function kill(): ServiceUpgradeDeps["kill"] {
+	return (pid) => {
+		if (!alive.has(pid)) throw new Error("ESRCH");
+	};
+}
+
+/** A clock that advances one poll interval per read, so the stability window ends in a few polls. */
+function steppingClock(step = 100): () => number {
+	let t = 0;
+	return () => {
+		t += step;
+		return t;
+	};
+}
+
+function deps(overrides: Partial<ServiceUpgradeDeps> = {}): Partial<ServiceUpgradeDeps> {
+	return {
+		platform: "darwin",
+		arch: "arm64",
+		execPath,
+		main: "/$bunfs/root/bound",
+		io,
+		fetch: fakeFetch(),
+		runPreflight: inProcessPreflight,
+		restart: respawningRestart(),
+		kill: kill(),
+		sleep: async () => {},
+		now: steppingClock(),
+		pollIntervalMs: 100,
+		stabilityMs: 500,
+		clearQuarantine: async () => {},
+		...overrides,
+	};
+}
+
+function args(overrides: Partial<ServiceUpgradeArgs> = {}): ServiceUpgradeArgs {
+	return {
+		configDir,
+		version: "latest",
+		repo: "bound-agents/bound",
+		readinessTimeoutMs: 1000,
+		...overrides,
+	};
+}
+
+const read = (path: string) => readFileSync(path, "utf-8");
+
+/** `bound init` writes model_backends.js, which wins over JSON; replace it with one that fails the schema. */
+function breakModelBackends(): void {
+	writeFileSync(
+		join(configDir, "model_backends.js"),
+		'export default { backends: "not-a-list" };\n',
+	);
+}
+const stagedFiles = () => readdirSync(binDir).filter((f) => f.endsWith(".next"));
+
+beforeEach(async () => {
+	root = mkdtempSync(join(tmpdir(), "bound-service-upgrade-"));
+	configDir = join(root, "config");
+	dataDir = join(root, "data");
+	binDir = join(root, "bin");
+	execPath = join(binDir, "bound");
+	stateFile = join(dataDir, "supervisor.json");
+	mkdirSync(dataDir, { recursive: true });
+	mkdirSync(binDir, { recursive: true });
+	await runInit({ ollama: true, name: "upgrade-operator", configDir });
+	writeFileSync(execPath, "old-bound", { mode: 0o755 });
+	logs = [];
+	errors = [];
+	io = { log: (m) => logs.push(m), error: (m) => errors.push(m) };
+	alive = new Set([SUPERVISOR, OLD_CHILD]);
+	fetched = [];
+	assets = new Map();
+	preflightCalls = [];
+	restarts = 0;
+	publish(`bound-${TARGET}`, "new-bound");
+	publish(`boundctl-${TARGET}`, "new-boundctl");
+	publish(`boundless-${TARGET}`, "new-boundless");
+	writeSupervisorState(stateFile, state());
+});
+
+afterEach(() => cleanupTmpDirSync(root));
+
+describe("releaseTarget", () => {
+	it("maps published hosts and rejects the rest", () => {
+		expect(releaseTarget("darwin", "arm64")).toEqual({ ok: true, value: "darwin-arm64" });
+		expect(releaseTarget("linux", "x64")).toEqual({ ok: true, value: "linux-amd64" });
+		expect(releaseTarget("linux", "arm64")).toEqual({ ok: true, value: "linux-arm64" });
+		const intel = releaseTarget("darwin", "x64");
+		expect(intel.ok).toBe(false);
+		if (!intel.ok) expect(intel.error).toContain("no release binary for darwin-x64");
+		const windows = releaseTarget("win32", "x64");
+		expect(windows.ok).toBe(false);
+		if (!windows.ok) expect(windows.error).toContain("not supported on Windows");
+	});
+});
+
+describe("parseSha256Sums", () => {
+	it("reads text and binary mode lines, lowercasing digests", () => {
+		const a = "A".repeat(64);
+		const b = "b".repeat(64);
+		const parsed = parseSha256Sums(`${a}  bound-linux-amd64\n${b} *boundctl-linux-amd64\n\n`);
+		expect(parsed.ok).toBe(true);
+		if (parsed.ok) {
+			expect(parsed.value.get("bound-linux-amd64")).toBe("a".repeat(64));
+			expect(parsed.value.get("boundctl-linux-amd64")).toBe(b);
+		}
+	});
+
+	it("rejects a malformed line", () => {
+		const parsed = parseSha256Sums("deadbeef  bound-linux-amd64");
+		expect(parsed.ok).toBe(false);
+		if (!parsed.ok) expect(parsed.error).toContain("line 1 is malformed");
+	});
+});
+
+describe("runServicePreflight", () => {
+	it("opens a database at the current schema and closes it", async () => {
+		const dbPath = join(root, "scratch.db");
+		expect(await runServicePreflight({ configDir, dbPath }, { io })).toBe(0);
+		const db = new Database(dbPath, { readonly: true });
+		const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+		db.close();
+		expect(tables.length).toBeGreaterThan(5);
+		expect(logs.join("\n")).toContain("Preflight passed");
+	});
+
+	it("fails on a missing config dir, a missing config file, or an invalid config", async () => {
+		const dbPath = join(root, "scratch.db");
+		expect(await runServicePreflight({ configDir: join(root, "nope"), dbPath }, { io })).toBe(1);
+		expect(errors.pop()).toContain("does not exist");
+
+		const empty = join(root, "empty-config");
+		mkdirSync(empty);
+		expect(await runServicePreflight({ configDir: empty, dbPath }, { io })).toBe(1);
+		expect(errors.pop()).toContain("allowlist.js/.json, model_backends.js/.json");
+
+		breakModelBackends();
+		expect(await runServicePreflight({ configDir, dbPath }, { io })).toBe(1);
+		expect(errors.pop()).toContain("preflight failed: model_backends");
+	});
+
+	it("reports a context whose database fails to close", async () => {
+		const code = await runServicePreflight(
+			{ configDir, dbPath: "x.db" },
+			{
+				io,
+				openContext: async () => ({
+					db: {
+						close: () => {
+							throw new Error("busy");
+						},
+					},
+				}),
+			},
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("closing x.db: busy");
+	});
+});
+
+describe("runServiceUpgrade refusals", () => {
+	it("refuses unsupported platforms before any network call", async () => {
+		for (const [platform, arch] of [
+			["win32", "x64"],
+			["darwin", "x64"],
+			["freebsd", "x64"],
+		] as const) {
+			expect(await runServiceUpgrade(args(), deps({ platform, arch }))).toBe(1);
+		}
+		expect(errors[0]).toContain("not supported on Windows");
+		expect(errors[1]).toContain("darwin-x64");
+		expect(fetched).toEqual([]);
+	});
+
+	it("refuses to run from uncompiled source", async () => {
+		expect(await runServiceUpgrade(args(), deps({ main: "/repo/packages/cli/src/bound.ts" }))).toBe(
+			1,
+		);
+		expect(errors.join("\n")).toContain("running from source");
+		expect(fetched).toEqual([]);
+	});
+
+	it("refuses when no supervised daemon runs this binary", async () => {
+		alive.delete(OLD_CHILD);
+		expect(await runServiceUpgrade(args(), deps())).toBe(1);
+		expect(errors.pop()).toContain("no running supervised daemon");
+
+		alive.add(OLD_CHILD);
+		writeSupervisorState(stateFile, state({ binary: "/opt/other/bound" }));
+		expect(await runServiceUpgrade(args(), deps())).toBe(1);
+		expect(errors.pop()).toContain("the service runs /opt/other/bound");
+		expect(fetched).toEqual([]);
+	});
+});
+
+describe("runServiceUpgrade release verification", () => {
+	it("resolves latest through the releases API and a tag through releases/tags", async () => {
+		await runServiceUpgrade(args(), deps());
+		expect(fetched[0]).toBe("https://api.github.com/repos/bound-agents/bound/releases/latest");
+		fetched = [];
+		await runServiceUpgrade(args({ version: "0.0.299", repo: "me/fork" }), deps());
+		expect(fetched[0]).toBe("https://api.github.com/repos/me/fork/releases/tags/v0.0.299");
+	});
+
+	it("fails on an HTTP error from the release API or an asset download", async () => {
+		const latest = "https://api.github.com/repos/bound-agents/bound/releases/latest";
+		expect(
+			await runServiceUpgrade(args(), deps({ fetch: fakeFetch({ status: { [latest]: 404 } }) })),
+		).toBe(1);
+		expect(errors.pop()).toContain("returned HTTP 404");
+
+		const asset = `https://dl.test/${TAG}/bound-${TARGET}`;
+		expect(
+			await runServiceUpgrade(args(), deps({ fetch: fakeFetch({ status: { [asset]: 500 } }) })),
+		).toBe(1);
+		expect(errors.pop()).toContain(`downloading bound-${TARGET} returned HTTP 500`);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+	});
+
+	it("rejects a digest mismatch before staging anything", async () => {
+		const sums = sumsText({ [`bound-${TARGET}`]: "0".repeat(64) });
+		expect(await runServiceUpgrade(args(), deps({ fetch: fakeFetch({ sums }) }))).toBe(1);
+		expect(errors.pop()).toContain(`bound-${TARGET} digest mismatch`);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(preflightCalls).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("rejects an asset missing from SHA256SUMS", async () => {
+		const sums = sumsText()
+			.split("\n")
+			.filter((l) => !l.endsWith(`bound-${TARGET}`))
+			.join("\n");
+		expect(await runServiceUpgrade(args(), deps({ fetch: fakeFetch({ sums }) }))).toBe(1);
+		expect(errors.pop()).toContain(`SHA256SUMS has no entry for bound-${TARGET}`);
+		expect(stagedFiles()).toEqual([]);
+	});
+
+	it("fails cleanly when the release JSON or an asset body cannot be read", async () => {
+		const badJson: ServiceUpgradeDeps["fetch"] = async (url) => {
+			fetched.push(url);
+			return new Response("{not json");
+		};
+		expect(await runServiceUpgrade(args(), deps({ fetch: badJson }))).toBe(1);
+		expect(errors.pop()).toContain("returned unreadable JSON");
+
+		const inner = fakeFetch();
+		const badBody: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			if (!url.endsWith(`bound-${TARGET}`)) return inner(url, init);
+			const body = new ReadableStream({
+				start(controller) {
+					controller.error(new Error("connection reset"));
+				},
+			});
+			return new Response(body);
+		};
+		expect(await runServiceUpgrade(args(), deps({ fetch: badBody }))).toBe(1);
+		expect(errors.pop()).toContain(`reading the bound-${TARGET} download failed`);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+	});
+});
+
+describe("runServiceUpgrade database preflight", () => {
+	it("snapshots a live WAL database with VACUUM INTO and preflights the staged binary on the copy", async () => {
+		const live = new Database(join(dataDir, "bound.db"));
+		live.run("PRAGMA journal_mode = WAL");
+		live.run("CREATE TABLE marker (v TEXT)");
+		live.run("INSERT INTO marker VALUES ('live-row')");
+		let scratchRow: unknown = null;
+		const runPreflight = async (argv: string[], cwd: string) => {
+			expect(argv[0]).toBe(`${execPath}.next`);
+			expect(read(argv[0] as string)).toBe("new-bound");
+			expect(argv.slice(1, 3)).toEqual(["service", "preflight"]);
+			const scratch = new Database(argv[argv.indexOf("--db-path") + 1] as string, {
+				readonly: true,
+			});
+			scratchRow = scratch.query("SELECT v FROM marker").get();
+			scratch.close();
+			return inProcessPreflight(argv, cwd);
+		};
+		try {
+			expect(await runServiceUpgrade(args(), deps({ runPreflight }))).toBe(0);
+		} finally {
+			live.close();
+		}
+		expect(scratchRow).toEqual({ v: "live-row" });
+		expect(preflightCalls).toHaveLength(1);
+		const call = preflightCalls[0];
+		expect(call?.argv).toContain(configDir);
+		expect(existsSync(call?.cwd as string)).toBe(false);
+		// The live database was only read: no schema tables were added to it.
+		const check = new Database(join(dataDir, "bound.db"), { readonly: true });
+		const tables = check.query("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+		check.close();
+		expect(tables).toEqual([{ name: "marker" }]);
+	});
+
+	it("aborts before the swap when the staged binary's preflight fails", async () => {
+		new Database(join(dataDir, "bound.db")).close();
+		breakModelBackends();
+		expect(await runServiceUpgrade(args(), deps())).toBe(1);
+		const message = errors.join("\n");
+		expect(message).toContain("preflight of the new binary exited 1");
+		expect(message).toContain("unchanged");
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(existsSync(`${execPath}.prev`)).toBe(false);
+		expect(restarts).toBe(0);
+		expect(existsSync(preflightCalls[0]?.cwd as string)).toBe(false);
+	});
+
+	it("preflights against a fresh database when none exists yet", async () => {
+		expect(await runServiceUpgrade(args(), deps())).toBe(0);
+		expect(preflightCalls).toHaveLength(1);
+	});
+
+	it("removes the staged files when the live database cannot be opened", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl", { mode: 0o755 });
+		writeFileSync(join(binDir, "boundless"), "old-boundless", { mode: 0o755 });
+		// A directory where bound.db should be: existsSync passes, opening it throws.
+		mkdirSync(join(dataDir, "bound.db"));
+		expect(await runServiceUpgrade(args(), deps())).toBe(1);
+		const message = errors.join("\n");
+		expect(message).toContain(`snapshotting ${join(dataDir, "bound.db")} failed`);
+		expect(message).toContain("unchanged");
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(read(join(binDir, "boundctl"))).toBe("old-boundctl");
+		expect(existsSync(`${execPath}.prev`)).toBe(false);
+		expect(preflightCalls).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("removes the staged files when running the preflight throws", async () => {
+		const runPreflight = async () => {
+			throw new Error("spawn EACCES");
+		};
+		expect(await runServiceUpgrade(args(), deps({ runPreflight }))).toBe(1);
+		expect(errors.join("\n")).toContain("preflight of the new binary could not run: spawn EACCES");
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(0);
+	});
+});
+
+describe("runServiceUpgrade swap and readiness", () => {
+	it("swaps bound and its siblings, keeps .prev copies, and verifies the respawn", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl", { mode: 0o755 });
+		writeFileSync(join(binDir, "boundless"), "old-boundless", { mode: 0o755 });
+		const quarantined: string[] = [];
+		const inodeBefore = statSync(execPath).ino;
+		const code = await runServiceUpgrade(
+			args(),
+			deps({ clearQuarantine: async (p) => void quarantined.push(p) }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			const path = join(binDir, name);
+			expect(read(path)).toBe(`new-${name}`);
+			expect(read(`${path}.prev`)).toBe(`old-${name}`);
+			if (POSIX) expect(statSync(path).mode & 0o777).toBe(0o755);
+		}
+		if (POSIX) expect(statSync(execPath).ino).not.toBe(inodeBefore);
+		expect(stagedFiles()).toEqual([]);
+		expect(quarantined).toEqual(
+			["bound", "boundctl", "boundless"].map((name) => join(binDir, `${name}.next`)),
+		);
+		expect(restarts).toBe(1);
+		expect(logs.join("\n")).toContain(`Upgrade to ${TAG} complete.`);
+	});
+
+	it("only upgrades siblings that are installed beside bound, and skips quarantine off macOS", async () => {
+		const quarantined: string[] = [];
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				platform: "linux",
+				arch: "x64",
+				fetch: (() => {
+					assets = new Map();
+					publish("bound-linux-amd64", "new-bound");
+					return fakeFetch();
+				})(),
+				clearQuarantine: async (p) => void quarantined.push(p),
+			}),
+		);
+		expect(code).toBe(0);
+		expect(read(execPath)).toBe("new-bound");
+		expect(existsSync(join(binDir, "boundctl"))).toBe(false);
+		expect(fetched.some((u) => u.endsWith("boundctl-linux-amd64"))).toBe(false);
+		expect(quarantined).toEqual([]);
+	});
+
+	it("rolls back when the supervisor records a crash after the swap", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl", { mode: 0o755 });
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			if (restarts === 1) {
+				alive.delete(OLD_CHILD);
+				writeSupervisorState(
+					stateFile,
+					state({
+						childPid: null,
+						lastEvent: { ...state().lastEvent, kind: "crash", exitCode: 1 },
+					}),
+				);
+				return 1;
+			}
+			return 0;
+		};
+		expect(await runServiceUpgrade(args(), deps({ restart }))).toBe(1);
+		expect(read(execPath)).toBe("old-bound");
+		expect(read(join(binDir, "boundctl"))).toBe("old-boundctl");
+		if (POSIX) expect(statSync(execPath).mode & 0o777).toBe(0o755);
+		expect(restarts).toBe(2);
+		const message = errors.join("\n");
+		expect(message).toContain("upgrade failed after the swap: restart exited 1");
+		expect(message).toContain("Rolled back to the previous binaries and restarted the daemon.");
+	});
+
+	it("rolls back when the new daemon dies inside the stability window", async () => {
+		let polls = 0;
+		const sleep = async () => {
+			polls += 1;
+			if (polls === 2) alive.delete(NEW_CHILD);
+		};
+		expect(await runServiceUpgrade(args(), deps({ sleep }))).toBe(1);
+		expect(errors.join("\n")).toContain(`the new daemon (pid ${NEW_CHILD}) exited`);
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(2);
+	});
+
+	it("rolls back when the supervisor reports a restart storm during the stability window", async () => {
+		let polls = 0;
+		const sleep = async () => {
+			polls += 1;
+			if (polls === 1) {
+				writeSupervisorState(
+					stateFile,
+					state({
+						childPid: NEW_CHILD,
+						lastEvent: { ...state().lastEvent, kind: "restart-storm", exitCode: 75 },
+					}),
+				);
+			}
+		};
+		expect(await runServiceUpgrade(args(), deps({ sleep }))).toBe(1);
+		expect(errors.join("\n")).toContain('supervisor reported "restart-storm"');
+		expect(read(execPath)).toBe("old-bound");
+	});
+
+	it("rolls back when the restart times out, and reports a failed restart of the old binary", async () => {
+		writeFileSync(join(dataDir, "bound.pid"), String(OLD_CHILD));
+		const killWithSignals = (pid: number) => {
+			if (!alive.has(pid)) throw new Error("ESRCH");
+		};
+		let calls = 0;
+		// The real restart path against a supervisor that never respawns the daemon.
+		const restart = async (paths: ServicePaths, timeoutMs: number) => {
+			calls += 1;
+			if (calls === 2) return 1;
+			return runServiceRestart(
+				{ paths, wait: true },
+				{
+					io,
+					platform: "darwin",
+					kill: killWithSignals,
+					sleep: async () => {},
+					now: steppingClock(400),
+					timeoutMs,
+				},
+			);
+		};
+		expect(await runServiceUpgrade(args({ readinessTimeoutMs: 1000 }), deps({ restart }))).toBe(1);
+		const message = errors.join("\n");
+		expect(message).toContain("timed out after 1000ms");
+		expect(message).toContain("upgrade failed after the swap: restart exited 1");
+		expect(message).toContain("restarting them failed");
+		expect(read(execPath)).toBe("old-bound");
+		expect(calls).toBe(2);
+	});
+
+	it("restores every swapped slot when a sibling's rename fails mid-swap", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl", { mode: 0o755 });
+		writeFileSync(join(binDir, "boundless"), "old-boundless", { mode: 0o755 });
+		// Preflight runs after staging and before the swap: pull boundctl.next out
+		// from under it so bound swaps in and the boundctl rename fails.
+		const runPreflight = async (argv: string[], cwd: string) => {
+			rmSync(join(binDir, "boundctl.next"));
+			return inProcessPreflight(argv, cwd);
+		};
+		expect(await runServiceUpgrade(args(), deps({ runPreflight }))).toBe(1);
+		expect(errors.join("\n")).toContain("swapping in the new binaries failed");
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			const path = join(binDir, name);
+			expect(read(path)).toBe(`old-${name}`);
+			if (POSIX) expect(statSync(path).mode & 0o777).toBe(0o755);
+		}
+		expect(stagedFiles()).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("rolls back every binary when the post-swap restart throws", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl", { mode: 0o755 });
+		writeFileSync(join(binDir, "boundless"), "old-boundless", { mode: 0o755 });
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			if (restarts === 1) throw new Error("kill ESRCH");
+			return 0;
+		};
+		expect(await runServiceUpgrade(args(), deps({ restart }))).toBe(1);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			expect(read(join(binDir, name))).toBe(`old-${name}`);
+		}
+		expect(restarts).toBe(2);
+		const message = errors.join("\n");
+		expect(message).toContain(
+			"upgrade failed after the swap: restarting the new binaries threw: kill ESRCH",
+		);
+		expect(message).toContain("Rolled back to the previous binaries and restarted the daemon.");
+	});
+
+	it("reports both failures when the rollback restart throws too", async () => {
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			throw new Error(`restart ${restarts} ESRCH`);
+		};
+		expect(await runServiceUpgrade(args(), deps({ restart }))).toBe(1);
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(2);
+		const message = errors.join("\n");
+		expect(message).toContain("restarting the new binaries threw: restart 1 ESRCH");
+		expect(message).toContain("restarting them failed (restart 2 ESRCH)");
+	});
+});

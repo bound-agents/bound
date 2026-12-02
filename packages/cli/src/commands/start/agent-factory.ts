@@ -180,7 +180,7 @@ function baseToolDefinitions(builtInTools: Map<string, BuiltInTool> | undefined)
 function resolveMemoryLimits(appContext: AppContext): ToolContext["memoryLimits"] {
 	const result = appContext.optionalConfig.memory;
 	if (!result?.ok || !result.value) return undefined;
-	const memory = result.value as { pinned_count_cap: number; pinned_size_cap: number };
+	const memory = result.value;
 	return { pinnedCountCap: memory.pinned_count_cap, pinnedSizeCap: memory.pinned_size_cap };
 }
 

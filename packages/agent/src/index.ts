@@ -65,6 +65,8 @@ export {
 } from "./mcp-bridge";
 export type { MCPServerConfig, Prompt, Tool } from "./mcp-client";
 export { MCPClient } from "./mcp-client";
+export { createRelayResourceReader, McpResourceFs } from "./mcp-resource-fs";
+export { MCP_RESOURCE_MOUNT } from "./mcp-resource-paths";
 export { loadModelBackendsConfig } from "./model-backends-config";
 export { resolveDefaultModelId, resolveModel, withRouteTrialSettlement } from "./model-resolution";
 export { formatNotification, injectNotificationMessage } from "./notification-injection";

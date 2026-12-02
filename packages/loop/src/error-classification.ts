@@ -209,9 +209,66 @@ export function classifyRouteError(error: unknown): RouteErrorClassification {
 	if (statusCode === undefined) {
 		return isTransientLLMError(error) ? "transport" : "server";
 	}
+	// A 2xx status means the provider accepted the request and the failure came
+	// while reading or parsing its body (`APICallError("Failed to process
+	// successful response", statusCode: 200, cause)`). A dropped socket or a
+	// terminated stream mid-body is a transport fault, not a malformed request;
+	// a schema or parse failure on the body stays driver_bug so it advises.
+	if (statusCode >= 200 && statusCode < 300) {
+		return isTransientLLMError(error) || isStreamTerminationError(error)
+			? "transport"
+			: "driver_bug";
+	}
 	// A 4xx other than 400/401/403/402/429 (e.g. 404/422) is a hard client error;
 	// classify as driver_bug so it backs off and advises rather than looping.
 	return "driver_bug";
+}
+
+/**
+ * Message fragments for a response body that stopped arriving: undici's
+ * `TypeError: terminated` / `other side closed`, Node stream `Premature close`,
+ * a `fetch failed` wrapper, and an `AbortError` on the body read.
+ */
+const STREAM_TERMINATION_PATTERN =
+	/\bterminated\b|premature close|other side closed|fetch failed|socket hang up|aborted/i;
+
+/**
+ * AI SDK errors whose message embeds the offending response payload
+ * (`Value: …` / `Text: …`). The payload is model output, so its text says
+ * nothing about the transport; such a link means the body arrived and failed
+ * to parse or validate.
+ */
+const PAYLOAD_ERROR_NAMES: ReadonlySet<string> = new Set([
+	"AI_TypeValidationError",
+	"AI_JSONParseError",
+]);
+const PAYLOAD_ERROR_PREFIX = /^(?:Type validation failed:|JSON parsing failed:)/;
+const EMBEDDED_PAYLOAD = /\b(?:Value|Text): [\s\S]*/;
+
+/** Whether `error` or its cause chain reports a body stream cut off mid-read. */
+function isStreamTerminationError(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth++) {
+		const { name, message, cause, originalError } = current as {
+			name?: unknown;
+			message?: unknown;
+			cause?: unknown;
+			originalError?: unknown;
+		};
+		// A schema or parse failure on a delivered body is not a termination; its
+		// message and causes (e.g. a SyntaxError quoting the text) carry payload.
+		if (typeof name === "string" && PAYLOAD_ERROR_NAMES.has(name)) return false;
+		if (typeof message === "string" && PAYLOAD_ERROR_PREFIX.test(message)) return false;
+		if (name === "AbortError") return true;
+		if (
+			typeof message === "string" &&
+			STREAM_TERMINATION_PATTERN.test(message.replace(EMBEDDED_PAYLOAD, ""))
+		) {
+			return true;
+		}
+		current = cause ?? originalError;
+	}
+	return false;
 }
 
 /**

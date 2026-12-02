@@ -62,19 +62,6 @@ interface BedrockReasoningConfig {
 	maxReasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max";
 	display?: "omitted" | "summarized";
 }
-
-/** Bedrock Converse rejects maxTokens at its advertised 128000 boundary. */
-const BEDROCK_MAX_OUTPUT_TOKENS = 127_999;
-
-export function clampBedrockMaxOutputTokens(
-	requested: number | undefined,
-	reasoningConfig: BedrockReasoningConfig | undefined,
-): number | undefined {
-	if (requested === undefined) return undefined;
-	const reasoningBudget = reasoningConfig?.budgetTokens ?? 0;
-	return Math.min(requested, Math.max(1, BEDROCK_MAX_OUTPUT_TOKENS - reasoningBudget));
-}
-
 export class BedrockDriver implements LLMBackend {
 	private provider: AmazonBedrockProvider;
 	private model: string;
@@ -220,7 +207,6 @@ export class BedrockDriver implements LLMBackend {
 		const isAnthropicModel = modelId.includes("anthropic");
 		const tools = toToolSet(params.tools);
 		const reasoningConfig = buildReasoningConfig(params, modelId);
-		const maxOutputTokens = clampBedrockMaxOutputTokens(params.max_tokens, reasoningConfig);
 
 		// Build the messages + system anchor for ONE attempt, applying any
 		// cache-field recovery decision for this route: `drop` sends no cachePoint
@@ -275,6 +261,9 @@ export class BedrockDriver implements LLMBackend {
 			credit?: { step: CreditStep; token: string },
 		): AsyncIterable<StreamChunk> => {
 			const messages = buildMessages(cacheDecision);
+			const maxOutputTokens = clampBedrockMaxOutputTokens(params.max_tokens, reasoningConfig, {
+				isAnthropicModel: effectiveModel.includes("anthropic"),
+			});
 			const betaFlags = credit ? ["fallback-credit-2026-07-01"] : undefined;
 			return runProviderStream({
 				modelId: effectiveModel,
@@ -286,7 +275,7 @@ export class BedrockDriver implements LLMBackend {
 						messages,
 						allowSystemInMessages: true,
 						...(tools && { tools }),
-						...(maxOutputTokens && { maxOutputTokens }),
+						...(maxOutputTokens !== undefined && { maxOutputTokens }),
 						// Reasoning requests disallow temperature on Anthropic; only set it
 						// when we're not in thinking mode. Mirrors the old validator gate.
 						...(params.temperature !== undefined &&
@@ -436,4 +425,51 @@ export function buildReasoningConfig(
 		}
 	}
 	return Object.keys(config).length > 0 ? config : undefined;
+}
+
+/**
+ * The Converse output limit that Bedrock enforces exclusively: on a model whose
+ * limit is 128000, `maxTokens: 127999` succeeds and `maxTokens: 128000` returns
+ * HTTP 400 "The maximum tokens you requested exceeds the model limit of
+ * 128000". models.dev and discovery advertise the limit itself (128000), so a
+ * request clamped to the advertised limit lands exactly on the rejected value.
+ */
+const BEDROCK_EXCLUSIVE_OUTPUT_LIMIT = 128_000;
+
+/**
+ * Compute the `maxOutputTokens` handed to `@ai-sdk/amazon-bedrock` so the
+ * Converse `inferenceConfig.maxTokens` it builds stays under the model's output
+ * ceiling.
+ *
+ * Two ceilings apply:
+ *   - A 128000-token limit is exclusive (see `BEDROCK_EXCLUSIVE_OUTPUT_LIMIT`),
+ *     so the usable ceiling is 127999.
+ *   - For Anthropic models with `reasoningConfig.type: "enabled"`, the SDK sends
+ *     `maxTokens = maxOutputTokens + budgetTokens`. The visible-output share is
+ *     reduced so the sum stays at or below the ceiling.
+ *
+ * The ceiling is 127999, or the requested value when that already exceeds
+ * 128000 (a model with a larger limit is never shrunk on a guess). Returns
+ * `undefined` when no positive `maxTokens` was requested, matching the driver's
+ * omit-when-unset behavior.
+ */
+export function clampBedrockMaxOutputTokens(
+	maxTokens: number | undefined,
+	reasoning: Pick<BedrockReasoningConfig, "type" | "budgetTokens"> | undefined,
+	opts: { isAnthropicModel: boolean },
+): number | undefined {
+	if (maxTokens === undefined || maxTokens <= 0) return undefined;
+	const ceiling =
+		maxTokens > BEDROCK_EXCLUSIVE_OUTPUT_LIMIT ? maxTokens : BEDROCK_EXCLUSIVE_OUTPUT_LIMIT - 1;
+	let effective = Math.min(maxTokens, ceiling);
+	const budget = reasoning?.budgetTokens;
+	if (
+		opts.isAnthropicModel &&
+		reasoning?.type === "enabled" &&
+		typeof budget === "number" &&
+		effective + budget > ceiling
+	) {
+		effective = Math.max(1, ceiling - budget);
+	}
+	return effective;
 }

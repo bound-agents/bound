@@ -859,6 +859,7 @@ export type {
 	PlatformRequestPayload,
 	PromptInvokePayload,
 	ResourceReadPayload,
+	ResourceReadResult,
 	ResultPayload,
 	StatusForwardPayload,
 	ToolCallPayload,

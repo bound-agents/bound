@@ -1,5 +1,5 @@
 import type { MountableFs } from "just-bash";
-import { Bash, type CustomCommand, type ExecOptions } from "just-bash";
+import { Bash, type BashExecResult, type CustomCommand, type ExecOptions } from "just-bash";
 import {
 	type MemoryThresholdResult,
 	MemoryTracker,
@@ -30,9 +30,29 @@ export const SANDBOX_DEFENSE_IN_DEPTH = {
 	excludeViolationTypes: ["performance_timing"],
 } satisfies NonNullable<ConstructorParameters<typeof Bash>[0]>["defenseInDepth"];
 
+/**
+ * Filesystem errnos that mean "this path refuses writes". just-bash turns only
+ * ENOENT / ENOTDIR from a redirect target into a shell error; any other code
+ * (e.g. EROFS from the read-only `/mcp` resource mount) escapes `exec()` as a
+ * rejection. The seam converts these into a failed command result instead.
+ */
+const WRITE_REFUSAL_CODES = new Set(["EROFS", "EACCES", "EPERM"]);
+
+function writeRefusalMessage(error: unknown): string | null {
+	const code = (error as { code?: unknown } | null)?.code;
+	if (typeof code !== "string" || !WRITE_REFUSAL_CODES.has(code)) return null;
+	return error instanceof Error ? error.message : code;
+}
+
 class RawScriptBash extends Bash {
-	override exec(commandLine: string, options?: ExecOptions) {
-		return super.exec(commandLine, { ...options, rawScript: true });
+	override async exec(commandLine: string, options?: ExecOptions): Promise<BashExecResult> {
+		try {
+			return await super.exec(commandLine, { ...options, rawScript: true });
+		} catch (error) {
+			const message = writeRefusalMessage(error);
+			if (message === null) throw error;
+			return { stdout: "", stderr: `bash: ${message}\n`, exitCode: 1, env: {} };
+		}
 	}
 }
 

@@ -67,15 +67,17 @@ export function mapError(err: unknown, provider: string): LLMError {
 	}
 	const responseDetail = formatResponseBody(e?.responseBody);
 	const baseMessage = formatError(err);
-	const causeDetail = e?.cause !== undefined ? formatError(e.cause, "") : undefined;
-	const causeSuffix =
-		causeDetail && !baseMessage.includes(causeDetail) && !responseDetail?.includes(causeDetail)
-			? ` — ${causeDetail}`
-			: "";
+	// A failed 2xx read (`APICallError("Failed to process successful response",
+	// statusCode: 200, cause)`) has no response body: the explanation lives on
+	// `.cause` (a dropped socket, a stream termination, a schema mismatch). Surface
+	// a bounded summary of it so the route-health advisory and the operator see
+	// why the request failed, not just that it did.
+	const causeDetail = responseDetail ? undefined : formatCauseDetail(e?.cause);
+	const detail = responseDetail ?? causeDetail;
 	const detailedMessage =
-		responseDetail && !baseMessage.includes(responseDetail)
-			? `${provider} request failed: ${baseMessage} — ${responseDetail}`
-			: `${provider} request failed: ${baseMessage}${causeSuffix}`;
+		detail && !baseMessage.includes(detail)
+			? `${provider} request failed: ${baseMessage} — ${detail}`
+			: `${provider} request failed: ${baseMessage}`;
 	const message =
 		resetsAt !== undefined
 			? `${detailedMessage} (usage limit resets at ${new Date(resetsAt).toISOString()})`
@@ -107,6 +109,87 @@ function formatResponseBody(body: unknown): string | undefined {
 	}
 	const trimmed = body.trim();
 	return trimmed.length > 0 ? trimmed.slice(0, 500) : undefined;
+}
+
+const MAX_CAUSE_DEPTH = 3;
+const MAX_CAUSE_PART_CHARS = 200;
+const MAX_CAUSE_DETAIL_CHARS = 400;
+
+/**
+ * Summarize an error's `cause` chain (up to `MAX_CAUSE_DEPTH` links) as
+ * `code-or-name: message` parts, e.g. `ECONNRESET: socket hang up` or
+ * `TypeError: terminated ← UND_ERR_SOCKET: other side closed`. The AI SDK's
+ * `TypeValidationError` / `JSONParseError` messages embed the offending payload
+ * (`Value: …` / `Text: …`); that segment is cut so a raw response chunk never
+ * reaches the message. Each part and the whole summary are length-bounded.
+ */
+function formatCauseDetail(cause: unknown): string | undefined {
+	const parts: string[] = [];
+	let current: unknown = cause;
+	for (
+		let depth = 0;
+		depth < MAX_CAUSE_DEPTH && current !== undefined && current !== null;
+		depth++
+	) {
+		if (typeof current !== "object") {
+			const text = boundCausePart(String(current));
+			if (text) parts.push(text);
+			break;
+		}
+		const {
+			name,
+			code,
+			message,
+			cause: next,
+		} = current as {
+			name?: unknown;
+			code?: unknown;
+			message?: unknown;
+			cause?: unknown;
+		};
+		const label =
+			typeof code === "string" && code.length > 0
+				? code
+				: typeof name === "string" && name.length > 0 && name !== "Error"
+					? name
+					: undefined;
+		const text = typeof message === "string" ? boundCausePart(message) : "";
+		const part =
+			label && text ? (text.includes(label) ? text : `${label}: ${text}`) : (label ?? text);
+		if (part && !parts.some((existing) => existing.includes(part))) parts.push(part);
+		current = next === current ? undefined : next;
+	}
+	if (parts.length === 0) return undefined;
+	const joined = parts.join(" ← ");
+	return joined.length > MAX_CAUSE_DETAIL_CHARS
+		? `${joined.slice(0, MAX_CAUSE_DETAIL_CHARS)}…`
+		: joined;
+}
+
+const PAYLOAD_MARKER = /\b(?:Value|Text): /;
+const PAYLOAD_SEPARATOR = ".\nError message:";
+
+/**
+ * Cut the payload the AI SDK embeds in `TypeValidationError` /
+ * `JSONParseError` messages. The SDK writes `Value: <payload>.\nError message:
+ * <reason>`; the payload can itself contain `.\n`, so the cut runs from the
+ * marker to the LAST `.\nError message:` separator and keeps the reason. With no
+ * separator after the marker, everything from the marker on is dropped.
+ */
+function stripEmbeddedPayload(text: string): string {
+	const marker = PAYLOAD_MARKER.exec(text);
+	if (!marker) return text;
+	const separator = text.lastIndexOf(PAYLOAD_SEPARATOR);
+	const head = text.slice(0, marker.index);
+	// Keep the reason from `Error message:` on; drop the payload and its `.\n`.
+	return separator >= marker.index ? `${head}${text.slice(separator + 2)}` : head;
+}
+
+function boundCausePart(text: string): string {
+	const cleaned = stripEmbeddedPayload(text).replace(/\s+/g, " ").trim();
+	return cleaned.length > MAX_CAUSE_PART_CHARS
+		? `${cleaned.slice(0, MAX_CAUSE_PART_CHARS)}…`
+		: cleaned;
 }
 
 /**

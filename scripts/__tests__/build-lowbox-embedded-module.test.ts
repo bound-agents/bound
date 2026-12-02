@@ -29,6 +29,14 @@ describe("writeEmbeddedLowboxModule", () => {
 			const generated = readFileSync(join(stageDir, "embedded.ts"), "utf8");
 			expect(generated).toContain('import bin0 from "./bound-lowbox.exe.lowboxbin"');
 			expect(generated).not.toContain('LOWBOX_HELPER_HASH = "none"');
+
+			// Re-running with null clears the previously staged binary in place without
+			// calling recursive rmSync on stageDir itself (avoids Bun Windows EFAULT).
+			writeEmbeddedLowboxModule(null, stageDir);
+			expect(existsSync(join(stageDir, "bound-lowbox.exe.lowboxbin"))).toBe(false);
+			expect(readFileSync(join(stageDir, "embedded.ts"), "utf8")).toContain(
+				'LOWBOX_HELPER_HASH = "none"',
+			);
 		} finally {
 			rmSync(work, { recursive: true, force: true });
 		}

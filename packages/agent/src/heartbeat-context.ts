@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Logger } from "@bound/shared";
 import { pruneResolvedAdvisories } from "./advisories";
-import { cleanupStaleFiles } from "./cleanup-stale-files";
+import { cleanupOutboxAuditEntries, cleanupStaleFiles } from "./cleanup-stale-files";
 import { buildDetectorSection } from "./heartbeat-detectors";
 import {
 	runOutboxAuditValidation,
@@ -15,6 +15,9 @@ import {
 
 const DEFAULT_INSTRUCTIONS =
 	"Review system state. If advisories need attention, address them. If tasks have failed, investigate. Otherwise, note what you observed.";
+
+/** Per-row outbox-audit violations logged per run; the rest are summarized. */
+const OUTBOX_AUDIT_LOG_SAMPLE_CAP = 10;
 
 export function buildHeartbeatContext(
 	db: Database,
@@ -33,6 +36,14 @@ export function buildHeartbeatContext(
 		const { pruned: filesPruned } = cleanupStaleFiles(db, options.siteId);
 		if (filesPruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${filesPruned} stale files`);
+		}
+
+		// Cleanup: drain legacy per-row outbox-audit findings from
+		// semantic_memory, 500 per heartbeat so the changelog burst stays
+		// bounded. The audit no longer writes them (#370).
+		const { pruned: auditPruned } = cleanupOutboxAuditEntries(db, options.siteId);
+		if (auditPruned > 0) {
+			options.logger?.info(`[heartbeat] Pruned ${auditPruned} legacy outbox-audit entries`);
 		}
 	}
 
@@ -71,6 +82,19 @@ export function buildHeartbeatContext(
 				options.logger?.info(
 					`[heartbeat] Outbox audit: ${report.violationsFound} violations across ${report.tablesScanned} tables (${report.rowsExamined} rows examined, horizon ${report.evidenceHorizon})`,
 				);
+				// Logs are the durable home for findings (kept out of
+				// semantic_memory, #370). Cap the per-row records so a broad
+				// bypass cannot flood the log either.
+				const samples = report.violations.slice(0, OUTBOX_AUDIT_LOG_SAMPLE_CAP);
+				for (const violation of samples) {
+					options.logger?.warn("[heartbeat] Outbox audit violation", { ...violation });
+				}
+				if (report.violations.length > samples.length) {
+					options.logger?.warn("[heartbeat] Outbox audit violations truncated", {
+						logged: samples.length,
+						total: report.violations.length,
+					});
+				}
 			}
 		} catch (validationError) {
 			options.logger?.warn("[heartbeat] Outbox audit validation error (advisory, non-blocking)", {

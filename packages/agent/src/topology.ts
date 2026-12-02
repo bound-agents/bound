@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getPeerSiteId } from "@bound/core";
-import type { SyncConfig } from "@bound/shared";
+import { getPeerSiteId, type OptionalConfigMap } from "@bound/core";
 
 /** Cluster topology role of a host: the hub (others connect to it) or a spoke. */
 export type TopologyRole = "hub" | "spoke";
@@ -47,11 +46,10 @@ export function resolveHubSiteId(
  * hub (or a standalone node, which behaves as a hub for routing purposes).
  * Returns `undefined` when sync config is absent or failed to load.
  */
-export function resolveTopologyRole(optionalConfig: {
-	sync?: { ok: boolean; value?: unknown };
-}): TopologyRole | undefined {
+export function resolveTopologyRole(
+	optionalConfig: Pick<OptionalConfigMap, "sync">,
+): TopologyRole | undefined {
 	const syncResult = optionalConfig?.sync;
 	if (!syncResult?.ok) return undefined;
-	const syncConfig = syncResult.value as SyncConfig | undefined;
-	return syncConfig?.hub ? "spoke" : "hub";
+	return syncResult.value.hub ? "spoke" : "hub";
 }

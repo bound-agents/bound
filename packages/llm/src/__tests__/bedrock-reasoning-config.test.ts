@@ -24,7 +24,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { buildReasoningConfig, clampBedrockMaxOutputTokens } from "../drivers/bedrock";
+import { buildReasoningConfig } from "../drivers/bedrock";
 
 describe("buildReasoningConfig — Anthropic models", () => {
 	it("keeps budgetTokens for enabled thinking on Anthropic", () => {
@@ -170,24 +170,5 @@ describe("buildReasoningConfig — empty / irrelevant input", () => {
 	it("returns undefined when no thinking and no effort regardless of model", () => {
 		expect(buildReasoningConfig({ messages: [] }, "anthropic.claude-opus-4-7")).toBeUndefined();
 		expect(buildReasoningConfig({ messages: [] }, "moonshotai.kimi-k2.5")).toBeUndefined();
-	});
-});
-
-describe("clampBedrockMaxOutputTokens", () => {
-	it("clamps the exclusive 128000 boundary", () => {
-		expect(clampBedrockMaxOutputTokens(128000, undefined)).toBe(127999);
-		expect(clampBedrockMaxOutputTokens(200000, undefined)).toBe(127999);
-	});
-
-	it("reserves the Anthropic thinking budget before the SDK adds it", () => {
-		expect(clampBedrockMaxOutputTokens(128000, { type: "enabled", budgetTokens: 16000 })).toBe(
-			111999,
-		);
-	});
-
-	it("leaves lower requests unchanged", () => {
-		expect(clampBedrockMaxOutputTokens(64000, { type: "enabled", budgetTokens: 16000 })).toBe(
-			64000,
-		);
 	});
 });
