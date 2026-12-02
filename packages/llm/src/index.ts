@@ -1,6 +1,10 @@
 export { installAiSdkWarningHook } from "./ai-sdk-warning-hook";
 export { type DiscoveredModel, supportsModelDiscovery } from "./catalog/discovery";
-export { ModelsDevCache, type RefreshStatus } from "./catalog/models-dev-cache";
+export {
+	ModelsDevCache,
+	type ModelsDevScheduleOptions,
+	type RefreshStatus,
+} from "./catalog/models-dev-cache";
 export { normalizeModelKey } from "./catalog/normalize";
 export {
 	type CatalogBackendInput,

@@ -9,7 +9,12 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { normalizeModelKey } from "./normalize";
+import {
+	aggregatorAliasNamespaces,
+	aggregatorBedrockAliasKey,
+	isBedrockStyleNamespace,
+	normalizeModelKey,
+} from "./normalize";
 
 describe("normalizeModelKey", () => {
 	describe("region/routing prefixes", () => {
@@ -298,5 +303,47 @@ describe("Bedrock/Mantle namespace expansion grouping (requirement 6)", () => {
 		const bare = normalizeModelKey("bedrock", "moonshotai.kimi-k3.1").key;
 		expect(normalizeModelKey("bedrock", "us.moonshotai.kimi-k3.1").key).toBe(bare);
 		expect(normalizeModelKey("bedrock", "bedrock-us.moonshotai.kimi-k3.1").key).toBe(bare);
+	});
+});
+
+describe("aggregatorBedrockAliasKey (#372)", () => {
+	it("maps an aggregator `<vendor>/<model>` id onto the Bedrock family key", () => {
+		const bedrock = normalizeModelKey("bedrock", "amazon.ergo-1.0").key;
+		expect(bedrock).toBe("ergo-1-0");
+		for (const ns of ["openrouter", "vercel", "kilo"]) {
+			expect(aggregatorBedrockAliasKey(ns, "amazon/ergo-1.0")).toBe(bedrock);
+		}
+		// Synthetic future vendor: structural, not enumerated.
+		expect(aggregatorBedrockAliasKey("openrouter", "newvendor/zephyr-2.5")).toBe(
+			normalizeModelKey("bedrock", "newvendor.zephyr-2.5").key,
+		);
+	});
+
+	it("returns undefined outside the aggregator namespaces", () => {
+		for (const ns of ["openai", "openai-compatible", "amazon-bedrock", "bedrock", "xai"]) {
+			expect(aggregatorBedrockAliasKey(ns, "amazon/ergo-1.0")).toBeUndefined();
+		}
+	});
+
+	it("rejects ids that are not exactly one digit-free vendor segment plus a model body", () => {
+		expect(aggregatorBedrockAliasKey("openrouter", "ergo-1.0")).toBeUndefined();
+		expect(aggregatorBedrockAliasKey("openrouter", "a/b/c")).toBeUndefined();
+		expect(aggregatorBedrockAliasKey("openrouter", "amazon/")).toBeUndefined();
+		expect(aggregatorBedrockAliasKey("openrouter", "/ergo-1.0")).toBeUndefined();
+		expect(aggregatorBedrockAliasKey("openrouter", "gpt-5/thing")).toBeUndefined();
+		expect(aggregatorBedrockAliasKey("openrouter", "us.amazon/ergo-1.0")).toBeUndefined();
+	});
+
+	it("leaves normalizeModelKey for aggregator ids unchanged", () => {
+		expect(normalizeModelKey("openrouter", "amazon/ergo-1.0").key).toBe("amazon/ergo-1-0");
+		expect(normalizeModelKey("vercel", "amazon/ergo-1.0").key).toBe("amazon/ergo-1-0");
+	});
+
+	it("exposes the fixed precedence order and the Bedrock-style predicate", () => {
+		expect(aggregatorAliasNamespaces()).toEqual(["openrouter", "vercel", "kilo"]);
+		expect(isBedrockStyleNamespace("bedrock")).toBe(true);
+		expect(isBedrockStyleNamespace("bedrock-mantle")).toBe(true);
+		expect(isBedrockStyleNamespace("amazon-bedrock")).toBe(true);
+		expect(isBedrockStyleNamespace("openai-compatible")).toBe(false);
 	});
 });

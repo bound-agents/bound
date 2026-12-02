@@ -246,10 +246,12 @@ async function bootNode(
 		commandContext,
 		{ configDir },
 	);
-	// Await the detached models.dev background refresh (R-MC6) and any expanded-
-	// backend catalog pass before closing the DB they re-advertise off of. Neither
-	// rejects.
+	// Stop the models.dev cache (periodic timer, queued run, in-flight fetch, and
+	// a result hook already re-advertising) BEFORE the DB it writes closes, then
+	// await the detached startup refresh and any trailing catalog pass. Nothing
+	// here rejects.
 	stack.defer(async () => {
+		await modelsDevCache?.stop();
 		await modelsDevRefresh;
 		if (modelRouter) await settleExpandedBackendPasses(modelRouter);
 	});
