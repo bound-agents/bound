@@ -17,6 +17,13 @@ export {
 	encryptBody,
 } from "./encryption.js";
 export { KeyManager } from "./key-manager.js";
+// Partial-wedge detection (#377)
+export {
+	DEFAULT_PARTIAL_WEDGE_THRESHOLD,
+	PartialWedgeDetector,
+	type PartialWedgeObservation,
+	type PartialWedgeVerdict,
+} from "./partial-wedge.js";
 // Peer sync cursors — getConfirmedSyncWatermark is the sole anchor authority
 // for delegation range segments (R-UD11).
 export { getConfirmedSyncWatermark, getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
@@ -25,7 +32,6 @@ export { drainFreelistOnStartup, startPruningLoop } from "./pruning.js";
 // Reducers and column cache
 export { applyLWWReducer, clearColumnCache } from "./reducers.js";
 export { signRequest } from "./signing.js";
-
 // WebSocket client
 export { type WsClientConfig, WsSyncClient } from "./ws-client.js";
 // WebSocket frame codec

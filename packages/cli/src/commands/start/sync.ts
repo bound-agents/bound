@@ -14,6 +14,7 @@ export interface SyncResult {
 	wsTransport: WsTransportType | undefined;
 	wsClient: {
 		close: () => void;
+		forceReconnect: (reason?: string) => "cycling" | "dialing" | "in_progress" | "stopped";
 		updateReconnectConfig: (max?: number) => void;
 		updateBackpressureLimit: (limit?: number) => void;
 		updateBackfillInterval: (seconds?: number) => void;
@@ -72,6 +73,7 @@ export async function initSync(
 						const backfillIntervalSeconds = wsConfig.backfill_interval;
 						const receiveTimeoutMs = wsConfig.receive_timeout_ms;
 						const handshakeTimeoutMs = wsConfig.handshake_timeout_ms;
+						const partialWedgeThreshold = wsConfig.partial_wedge_threshold;
 
 						const wsClientInstance = new WsSyncClient({
 							hubUrl,
@@ -86,6 +88,7 @@ export async function initSync(
 							backfillIntervalSeconds,
 							receiveTimeoutMs,
 							handshakeTimeoutMs,
+							...(partialWedgeThreshold !== undefined && { partialWedgeThreshold }),
 							// Surfaces handshake failures on sync_state.sync_errors so hostinfo
 							// and the web UI stop reporting a clean mesh over a dark link.
 							db: appContext.db,
