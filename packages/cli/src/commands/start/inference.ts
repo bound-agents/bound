@@ -74,6 +74,28 @@ export interface InferenceResult {
 	 * `models.dev` is disabled or no router was built.
 	 */
 	modelsDevCache?: ModelsDevCache | null;
+	/**
+	 * Operator trigger for the `models.dev` cache (#372): forces a conditional
+	 * refresh through the cache's serialized run queue and re-runs the catalog
+	 * resolve → R-MC4 gate → apply → advertise pass in the result hook, even when
+	 * the registry answers 304. Absent when no cache was built.
+	 */
+	refreshModelsDev?: () => Promise<ModelsDevRefreshOutcome>;
+}
+
+/** What an operator-triggered `models.dev` refresh observed. */
+interface ModelsDevRefreshOutcome {
+	/** The refresh run's status (`stopped` when the node is tearing down). */
+	status: RefreshStatus;
+	/** ISO time of the snapshot now held, or null when none was ever loaded. */
+	fetchedAt: string | null;
+	/** Backends still gated unready (R-MC4) after the re-resolution pass. */
+	notReady: string[];
+	/**
+	 * The resolve → gate → apply → advertise pass this refresh ran (or joined).
+	 * `ok: false` carries the formatted error; the route turns it into a non-2xx.
+	 */
+	catalogPass: { ok: true } | { ok: false; error: string };
 }
 
 /** Optional seams for `initInference` — injected only by tests. */
@@ -902,6 +924,7 @@ export async function initInference(
 
 	let modelsDevRefresh: Promise<RefreshStatus> | undefined;
 	let modelsDevCache: ModelsDevCache | null = null;
+	let refreshModelsDev: InferenceResult["refreshModelsDev"];
 	let modelRouter: ReturnType<typeof createModelRouter> | null = null;
 	try {
 		modelRouter = createModelRouter(routerConfig, {
@@ -954,15 +977,16 @@ export async function initInference(
 		const catalog = ensureCatalogPass(appContext, modelRouter, modelsDevCache);
 		if (modelsDevCache) {
 			const cache = modelsDevCache;
+			const router = modelRouter;
 			await cache.load();
-			// Every refresh — startup and periodic (R-MC5) — goes through the
+			// Every refresh — startup, periodic (R-MC5), operator — goes through the
 			// cache's serialized run queue and lands here. The cache awaits this hook
 			// before starting another run, and `stop()` awaits a hook already running,
 			// so teardown never closes the DB under it. First-boot trap (R-MC4): a
 			// backend gated unready against an empty snapshot flips ready when an
 			// `updated` run lands, with no restart. The returned outcome rides on the
-			// run (`refreshRun().hookResult`); background runs ignore it (onError
-			// already logged).
+			// run (`refreshRun().hookResult`) so the operator trigger reports the pass
+			// its own run executed; background runs ignore it (onError already logged).
 			const onResult = async (status: RefreshStatus): Promise<CatalogPassOutcome | undefined> => {
 				if (isDbClosed(appContext.db)) return undefined;
 				appContext.logger.info(`[llm] models.dev cache refresh: ${status}`);
@@ -975,6 +999,31 @@ export async function initInference(
 			// arms off this run's completion instead of firing a second fetch.
 			modelsDevRefresh = cache.refresh();
 			cache.start({ onResult });
+			refreshModelsDev = async () => {
+				const run = await cache.refreshRun();
+				const snapshot = () => {
+					const fetchedAtMs = cache.getFetchedAtMs();
+					return {
+						fetchedAt: fetchedAtMs === null ? null : new Date(fetchedAtMs).toISOString(),
+						notReady: router.listAllBackendIds().filter((id) => router.isNotReady(id)),
+					};
+				};
+				if (run.status === "stopped" || isDbClosed(appContext.db)) {
+					return { status: "stopped", ...snapshot(), catalogPass: { ok: true } };
+				}
+				// An `updated` run already re-resolved inside its hook; reuse that pass's
+				// outcome. A 304 / fetch error (or a hook that bailed) gets its own pass so
+				// the operator trigger always re-runs the R-MC4 gate over the live config.
+				const hookOutcome = run.hookResult as CatalogPassOutcome | undefined;
+				const outcome = hookOutcome ?? (await catalog.pass.schedule());
+				return {
+					status: run.status,
+					...snapshot(),
+					catalogPass: outcome.ok
+						? { ok: true }
+						: { ok: false, error: formatError(outcome.error as Error) },
+				};
+			};
 		}
 
 		// The startup resolve → gate → apply → advertise, through the same pass so
@@ -1013,5 +1062,12 @@ export async function initInference(
 		}
 	}
 
-	return { modelRouter, routerConfig, backendModelMap, modelsDevRefresh, modelsDevCache };
+	return {
+		modelRouter,
+		routerConfig,
+		backendModelMap,
+		modelsDevRefresh,
+		modelsDevCache,
+		...(refreshModelsDev && { refreshModelsDev }),
+	};
 }

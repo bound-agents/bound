@@ -420,6 +420,43 @@ Compare synchronized row sets with a hub:
 boundctl consistency-check [--spoke-url URL] [--tables T1,T2] [--verbose]
 ```
 
+Cycle a spoke's hub connection without restarting the daemon:
+
+```text
+boundctl sync-reconnect [--url URL]
+```
+
+Run it on the spoke. It posts to that host's web API (default `http://localhost:3001`), which
+closes the hub WebSocket and dials a new one at once, skipping reconnect backoff. The new session
+re-drains the change log and runs a backfill. Boundless and web sessions on the daemon stay
+connected. Output names what happened: `cycling` (an open socket is closing and redials),
+`dialing` (no socket was open, so a dial started now), or `in_progress` (a dial was already
+running, so nothing new started). The command exits 1 on the hub, which has no hub connection of
+its own, and on a host with no sync client. Confirm recovery with `boundctl sync-status`: the hub's
+`last_received` should advance.
+
+`sync-reconnect` and `catalog-refresh` call routes that only exist in a daemon started from a build
+that includes them. Installing new binaries replaces `boundctl` at once, but the daemon already
+running keeps serving the old build's routes, so both commands fail with `HTTP 404` until you
+restart `bound` from the new build once (`bound service upgrade` does this for a service install).
+After that one restart, both commands run against the live daemon and need no further restart.
+
+### Refresh the model catalog
+
+```text
+boundctl catalog-refresh [--url URL]
+```
+
+Forces a conditional `models.dev` refresh on the running host, then re-resolves the catalog,
+re-runs the readiness gate, and re-advertises models. The gate re-runs even when the registry
+answers `304`, so a `context_window` added to the live config takes effect here too. The command
+waits for that resolve, gate, apply, and advertise pass to finish. Output prints the refresh status
+(`updated` or `not-modified`), the snapshot time, and any backends still unready. It exits 1 when
+the pass failed (the daemon answers `HTTP 500` with the error, and the unready list may be stale),
+when the fetch failed (the gate still re-ran against the cached snapshot), when the host is
+shutting down, or when `models_dev.enabled` is `false`. A later run after the cause is fixed
+succeeds normally.
+
 ### Drain scheduled work before changing a hub designation
 
 Run this from the current hub's configuration and data context after preparing the replacement

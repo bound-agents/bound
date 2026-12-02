@@ -4,6 +4,12 @@ export {
 	type SyncAppConfig,
 	type WebAppConfig,
 } from "./server/index";
+export type {
+	ForceSyncReconnect,
+	ModelsDevRefreshResult,
+	RefreshModelsDev,
+	SyncReconnectOutcome,
+} from "./server/lib/handler-types";
 export { OAUTH_MCP_CALLBACK_PATH, type OauthMcpResolverBridge } from "./server/routes/oauth-mcp";
 export {
 	createSyncServer,

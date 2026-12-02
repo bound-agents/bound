@@ -171,3 +171,160 @@ describe("models.dev refresh publication (#372)", () => {
 		await result.modelsDevCache?.stop();
 	});
 });
+
+describe("operator models.dev trigger (#372)", () => {
+	it("re-runs the readiness gate even when the registry answers 304", async () => {
+		const script = scriptedFetch([
+			{ kind: "200", body: WITHOUT_MODEL, etag: '"v1"' },
+			{ kind: "304" },
+		]);
+		const cfg = config();
+		const ctx = appContext(cfg);
+		const result = await initInference(ctx, {}, { modelsDevFetch: script.fetch });
+		const router = result.modelRouter;
+		if (!router || !result.refreshModelsDev) throw new Error("no trigger");
+		await result.modelsDevRefresh;
+		expect(router.isNotReady("launch")).toBe(true);
+
+		// The operator supplies the launch-day window in the live config.
+		(cfg.backends[0] as { context_window?: number }).context_window = 8192;
+		const outcome = await result.refreshModelsDev();
+
+		expect(outcome.status).toBe("not-modified");
+		expect(outcome.notReady).toEqual([]);
+		expect(typeof outcome.fetchedAt).toBe("string");
+		expect(router.isNotReady("launch")).toBe(false);
+		expect(advertisedIds()).toContain("launch");
+		await result.modelsDevCache?.stop();
+	});
+
+	it("a trigger during an in-flight run joins one queued follow-up fetch", async () => {
+		const script = scriptedFetch([
+			{ kind: "200", body: WITHOUT_MODEL, etag: '"v1"' },
+			{ kind: "200", body: WITH_LIMIT, etag: '"v2"' },
+		]);
+		script.hold();
+		const ctx = appContext(config());
+		const result = await initInference(ctx, {}, { modelsDevFetch: script.fetch });
+		if (!result.refreshModelsDev) throw new Error("no trigger");
+		const first = result.refreshModelsDev();
+		const second = result.refreshModelsDev();
+		script.release();
+		const [a, b] = await Promise.all([first, second]);
+		expect(a.status).toBe("updated");
+		expect(b.status).toBe("updated");
+		// Startup run + exactly one queued follow-up.
+		expect(script.calls()).toBe(2);
+		expect(a.notReady).toEqual([]);
+		await result.modelsDevCache?.stop();
+	});
+
+	it("is absent when models.dev is disabled", async () => {
+		const cfg = {
+			...config(),
+			models_dev: { enabled: false, url: "https://models.dev/api.json", refresh_interval_ms: 1000 },
+		} as SharedModelBackendsConfig;
+		const result = await initInference(appContext(cfg), {});
+		expect(result.refreshModelsDev).toBeUndefined();
+		expect(result.modelsDevCache).toBeNull();
+	});
+
+	it("reports a failed catalog pass on a 304 refresh, then a later refresh succeeds", async () => {
+		const script = scriptedFetch([
+			{ kind: "200", body: WITHOUT_MODEL, etag: '"v1"' },
+			{ kind: "304" },
+		]);
+		const cfg = config();
+		const result = await initInference(appContext(cfg), {}, { modelsDevFetch: script.fetch });
+		const router = result.modelRouter;
+		if (!router || !result.refreshModelsDev) throw new Error("no trigger");
+		await result.modelsDevRefresh;
+		(cfg.backends[0] as { context_window?: number }).context_window = 8192;
+
+		const apply = router.applyResolvedCatalog.bind(router);
+		router.applyResolvedCatalog = () => {
+			throw new Error("apply boom");
+		};
+		const failed = await result.refreshModelsDev();
+		expect(failed.status).toBe("not-modified");
+		expect(failed.catalogPass.ok).toBe(false);
+		if (!failed.catalogPass.ok) expect(failed.catalogPass.error).toContain("apply boom");
+		// Background logging still fires for the failed pass.
+		expect(logs.some((l) => l.level === "warn" && l.msg.includes("Catalog"))).toBe(true);
+
+		router.applyResolvedCatalog = apply;
+		const ok = await result.refreshModelsDev();
+		expect(ok.catalogPass).toEqual({ ok: true });
+		expect(ok.notReady).toEqual([]);
+		expect(advertisedIds()).toContain("launch");
+		await result.modelsDevCache?.stop();
+	});
+
+	it("an updated refresh reports the hook's own pass failure without a second pass", async () => {
+		const script = scriptedFetch([
+			{ kind: "200", body: WITHOUT_MODEL, etag: '"v1"' },
+			{ kind: "200", body: WITH_LIMIT, etag: '"v2"' },
+		]);
+		const result = await initInference(appContext(config()), {}, { modelsDevFetch: script.fetch });
+		const router = result.modelRouter;
+		if (!router || !result.refreshModelsDev) throw new Error("no trigger");
+		await result.modelsDevRefresh;
+
+		let applies = 0;
+		router.applyResolvedCatalog = () => {
+			applies++;
+			throw new Error("advertise path down");
+		};
+		const outcome = await result.refreshModelsDev();
+		expect(outcome.status).toBe("updated");
+		expect(outcome.catalogPass.ok).toBe(false);
+		expect(applies).toBe(1);
+		await result.modelsDevCache?.stop();
+	});
+});
+
+describe("models.dev shutdown ordering (#372)", () => {
+	it("stop() before DB close: the in-flight run settles as stopped and never touches the DB", async () => {
+		const script = scriptedFetch([{ kind: "200", body: WITH_LIMIT, etag: '"v1"' }]);
+		script.hold();
+		const ctx = appContext(config());
+		const result = await initInference(ctx, {}, { modelsDevFetch: script.fetch });
+		const cache = result.modelsDevCache;
+		if (!cache) throw new Error("no cache");
+
+		// Teardown order from startNode: stop the cache, await the startup
+		// refresh, THEN close the DB.
+		let stopped = false;
+		const stopping = cache.stop().then(() => {
+			stopped = true;
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		expect(stopped).toBe(false);
+		script.release();
+		await stopping;
+		expect(await result.modelsDevRefresh).toBe("stopped");
+		db.close();
+
+		// No hook ran: nothing logged a refresh status, and later triggers no-op.
+		expect(logs.some((l) => l.msg.startsWith("[llm] models.dev cache refresh"))).toBe(false);
+		expect((await result.refreshModelsDev?.())?.status).toBe("stopped");
+		expect(script.calls()).toBe(1);
+	});
+
+	it("stop() waits for a result hook that is already re-advertising", async () => {
+		const script = scriptedFetch([{ kind: "200", body: WITH_LIMIT, etag: '"v1"' }]);
+		const ctx = appContext(config());
+		const result = await initInference(ctx, {}, { modelsDevFetch: script.fetch });
+		const router = result.modelRouter;
+		const cache = result.modelsDevCache;
+		if (!router || !cache) throw new Error("no cache");
+		// Stop races the hook; stop() must not resolve before the hook finishes,
+		// so the backend is already ready when it does.
+		const status = result.modelsDevRefresh;
+		await cache.stop();
+		expect(cache.isRefreshing()).toBe(false);
+		const settled = await status;
+		if (settled === "updated") expect(router.isNotReady("launch")).toBe(false);
+		db.close();
+	});
+});

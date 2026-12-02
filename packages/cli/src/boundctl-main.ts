@@ -10,6 +10,7 @@ import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
 import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
 import { runDrain } from "./commands/drain.js";
+import { runCatalogRefresh, runSyncReconnect } from "./commands/operator-actions.js";
 import { runRestore } from "./commands/restore.js";
 import { runSetAgentName } from "./commands/set-agent-name.js";
 import { runSetHub } from "./commands/set-hub.js";
@@ -64,6 +65,8 @@ COMMANDS:
   config reload <target>     Hot-reload configuration
   sync-status                Show sync status for all peers
   consistency-check          Compare local DB against hub via sync protocol
+  sync-reconnect             Cycle this spoke's hub connection without a restart
+  catalog-refresh            Refresh models.dev now and re-run the readiness gate
   drain <new-hub>            Graceful hub decommissioning
   skill list                 List all skills with usage telemetry
   skill view <name>          View SKILL.md and file listing for a skill
@@ -111,6 +114,13 @@ OPTIONS:
 
   boundctl consistency-check [--spoke-url <url>] [--tables <t1,t2,...>] [--verbose]
     Compare synced table row sets between local spoke and remote hub.
+
+  boundctl sync-reconnect [--url <url>]
+    Close and immediately redial this spoke's hub WebSocket. The new session
+    re-drains the changelog and runs a backfill. Refused on the hub.
+
+  boundctl catalog-refresh [--url <url>]
+    Force a conditional models.dev refresh and re-run the model readiness gate.
 
   boundctl drain <new-hub> [--timeout <seconds>]
     Gracefully drain current hub and switch to new hub (default timeout: 120s)
@@ -410,6 +420,26 @@ const consistencyCheckCommand = buildCommand({
 	},
 	async func(this: CliContext, flags: { spokeUrl?: string; tables?: string; verbose: boolean }) {
 		exitWith(this, await guarded(this.io, "consistency-check", () => runConsistencyCheck(flags)));
+	},
+});
+
+const syncReconnectCommand = buildCommand({
+	docs: { brief: "Cycle this spoke's hub connection without a restart" },
+	parameters: {
+		flags: { url: stringFlag("Local bound web URL (default http://localhost:3001)", "url") },
+	},
+	async func(this: CliContext, flags: { url?: string }) {
+		exitWith(this, await guarded(this.io, "sync-reconnect", () => runSyncReconnect(flags)));
+	},
+});
+
+const catalogRefreshCommand = buildCommand({
+	docs: { brief: "Refresh models.dev now and re-run the readiness gate" },
+	parameters: {
+		flags: { url: stringFlag("Local bound web URL (default http://localhost:3001)", "url") },
+	},
+	async func(this: CliContext, flags: { url?: string }) {
+		exitWith(this, await guarded(this.io, "catalog-refresh", () => runCatalogRefresh(flags)));
 	},
 });
 
@@ -744,6 +774,8 @@ const app = buildApplication<CliContext>(
 			config: configRoutes,
 			"sync-status": syncStatusCommand,
 			"consistency-check": consistencyCheckCommand,
+			"sync-reconnect": syncReconnectCommand,
+			"catalog-refresh": catalogRefreshCommand,
 			drain: drainCommand,
 			skill: skillRoutes,
 			webhook: webhookRoutes,
