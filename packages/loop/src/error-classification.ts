@@ -39,23 +39,54 @@ const TRANSIENT_STALL_CODES: ReadonlySet<string> = new Set([
  */
 const TRANSPORT_CODE_PATTERN = /^[A-Z][A-Z0-9_]+$/;
 
-/** Walk `error` and its `cause` chain (bounded) collecting messages and transport codes. */
+/**
+ * AI SDK errors whose message embeds the offending response payload
+ * (`Value: …` / `Text: …`). The payload is model output, so its text says
+ * nothing about the transport; such a link means the body arrived and failed
+ * to parse or validate.
+ */
+const PAYLOAD_ERROR_NAMES: ReadonlySet<string> = new Set([
+	"AI_TypeValidationError",
+	"AI_JSONParseError",
+]);
+const PAYLOAD_ERROR_PREFIX = /^(?:Type validation failed:|JSON parsing failed:)/;
+const EMBEDDED_PAYLOAD = /\b(?:Value|Text): [\s\S]*/;
+
+/** Cause links walked when collecting transport signals. */
+const MAX_SIGNAL_DEPTH = 6;
+
+/**
+ * Walk `error` and its `cause ?? originalError` chain (bounded) collecting
+ * messages and transport codes. An embedded `Value:`/`Text:` payload is cut
+ * from each message, and the walk stops at a payload link (a parse or schema
+ * failure on a delivered body): model output quoted there must not read as a
+ * connection error.
+ */
 function collectErrorSignals(error: unknown): { messages: string[]; codes: string[] } {
 	const messages: string[] = [];
 	const codes: string[] = [];
 	let current: unknown = error;
-	for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
+	for (
+		let depth = 0;
+		depth < MAX_SIGNAL_DEPTH && current !== undefined && current !== null;
+		depth++
+	) {
 		if (typeof current === "object") {
-			const { message, code, cause } = current as {
+			const { name, message, code, cause, originalError } = current as {
+				name?: unknown;
 				message?: unknown;
 				code?: unknown;
 				cause?: unknown;
+				originalError?: unknown;
 			};
-			if (typeof message === "string") messages.push(message);
+			if (typeof name === "string" && PAYLOAD_ERROR_NAMES.has(name)) break;
+			if (typeof message === "string" && PAYLOAD_ERROR_PREFIX.test(message)) break;
+			if (typeof message === "string") messages.push(message.replace(EMBEDDED_PAYLOAD, ""));
 			if (typeof code === "string" && TRANSPORT_CODE_PATTERN.test(code)) codes.push(code);
-			current = cause;
+			current = cause ?? originalError;
 		} else {
-			messages.push(String(current));
+			const text = String(current);
+			if (!PAYLOAD_ERROR_PREFIX.test(text)) messages.push(text.replace(EMBEDDED_PAYLOAD, ""));
 			break;
 		}
 	}
@@ -231,19 +262,6 @@ export function classifyRouteError(error: unknown): RouteErrorClassification {
  */
 const STREAM_TERMINATION_PATTERN =
 	/\bterminated\b|premature close|other side closed|fetch failed|socket hang up|aborted/i;
-
-/**
- * AI SDK errors whose message embeds the offending response payload
- * (`Value: …` / `Text: …`). The payload is model output, so its text says
- * nothing about the transport; such a link means the body arrived and failed
- * to parse or validate.
- */
-const PAYLOAD_ERROR_NAMES: ReadonlySet<string> = new Set([
-	"AI_TypeValidationError",
-	"AI_JSONParseError",
-]);
-const PAYLOAD_ERROR_PREFIX = /^(?:Type validation failed:|JSON parsing failed:)/;
-const EMBEDDED_PAYLOAD = /\b(?:Value|Text): [\s\S]*/;
 
 /** Whether `error` or its cause chain reports a body stream cut off mid-read. */
 function isStreamTerminationError(error: unknown): boolean {

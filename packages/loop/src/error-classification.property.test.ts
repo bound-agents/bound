@@ -22,6 +22,7 @@ import { LLMError } from "@bound/llm";
 import fc from "fast-check";
 import {
 	classifyRouteError,
+	isConnectionLevelError,
 	isQuotaCapMessage,
 	isRateLimitStatus,
 	isTransientLLMError,
@@ -253,5 +254,65 @@ describe("classifyRouteError (#285, R-RT11/R-RT13 partition)", () => {
 				expect(classifyRouteError(failed2xx(base, original))).toBe("driver_bug");
 			}
 		});
+	});
+});
+
+describe("isConnectionLevelError — cause traversal and payload boundaries", () => {
+	const coded = (message: string, code: string, cause?: unknown) =>
+		Object.assign(new Error(message, cause !== undefined ? { cause } : undefined), { code });
+	const wrap = (depth: number, inner: unknown): unknown => {
+		let current = inner;
+		for (let i = 0; i < depth; i++) current = new Error(`wrapper ${i}`, { cause: current });
+		return current;
+	};
+
+	it("reads a transport code through LLMError's native cause", () => {
+		const err = new LLMError("p request failed", "p", undefined, coded("dns", "ENOTFOUND"));
+		expect(isConnectionLevelError(err)).toBe(true);
+		expect(classifyRouteError(err)).toBe("transport");
+	});
+
+	it("finds a transport code six links deep and no deeper", () => {
+		expect(isConnectionLevelError(wrap(5, coded("refused", "ECONNREFUSED")))).toBe(true);
+		expect(isConnectionLevelError(wrap(6, coded("refused", "ECONNREFUSED")))).toBe(false);
+	});
+
+	it("falls back to a legacy originalError link when cause is absent", () => {
+		const legacy = Object.assign(new Error("p request failed"), {
+			originalError: new Error("wrapped", { cause: coded("reset", "ECONNRESET") }),
+		});
+		expect(isConnectionLevelError(legacy)).toBe(true);
+	});
+
+	it("does not classify connection words inside model payloads as connection errors", () => {
+		const named = (name: string, message: string) => Object.assign(new Error(message), { name });
+		const lookalikes = [
+			named(
+				"AI_TypeValidationError",
+				'Type validation failed: Value: {"t":"fetch failed: getaddrinfo ENOTFOUND"}.\nError message: x',
+			),
+			named(
+				"AI_JSONParseError",
+				'JSON parsing failed: Text: {"t":"ECONNREFUSED"}.\nError message: y',
+			),
+			// Name lost in transit: the prefix alone marks the boundary.
+			new Error('Type validation failed: Value: {"t":"ECONNRESET fetch failed"}'),
+			// A non-AI-SDK link with an embedded payload suffix.
+			new Error('decode failed Value: {"t":"getaddrinfo ENOTFOUND api.example.com"}'),
+			// A coded transport error behind a payload boundary is not reached.
+			Object.assign(
+				new Error("Type validation failed: Value: {}", { cause: coded("x", "ENOTFOUND") }),
+				{
+					name: "AI_TypeValidationError",
+				},
+			),
+		];
+		for (const lookalike of lookalikes) {
+			const original = new Error("Failed to process successful response", { cause: lookalike });
+			expect(isConnectionLevelError(original)).toBe(false);
+			expect(
+				isConnectionLevelError(new LLMError("p request failed", "p", undefined, original)),
+			).toBe(false);
+		}
 	});
 });
