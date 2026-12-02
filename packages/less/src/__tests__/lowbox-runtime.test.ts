@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -13,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	buildLowboxArgs,
+	filterPowerShellStartupStderr,
 	materializeLowboxHelper,
 	parseLowboxFailure,
 	resolveLowboxHelperPath,
@@ -331,7 +333,7 @@ it("refuses unsupported platforms", () => {
 
 it("materializes the embedded helper under a content-hash dir and reuses it", () => {
 	const dir = mkdtempSync(join(tmpdir(), "lowbox-embedded-"));
-	// Materialize under a tmpdir base rather than the real home directory —
+	// Materialize under a tmpdir base rather than the real home directory â
 	// the default base writes to ~/.bound, which is unwritable under the
 	// boundless sandbox and pollutes the developer's home dir on every run.
 	const base = join(dir, "lowbox-runtime");
@@ -353,3 +355,150 @@ it("materializes the embedded helper under a content-hash dir and reuses it", ()
 
 	rmSync(dir, { recursive: true, force: true });
 });
+
+async function readAll(stream: ReadableStream<Uint8Array> | null): Promise<string> {
+	return stream ? await new Response(stream).text() : "";
+}
+
+function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
+	const encoder = new TextEncoder();
+	return new ReadableStream({
+		start(controller) {
+			for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+			controller.close();
+		},
+	});
+}
+
+const startupNoise =
+	"Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.";
+
+it("strips the PowerShell 5.1 InitializeDefaultDrives startup line (#359)", async () => {
+	expect(
+		await readAll(filterPowerShellStartupStderr(streamOf(`${startupNoise}\r\nreal\r\n`))),
+	).toBe("real\r\n");
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(`${startupNoise}\n`)))).toBe("");
+	const localized =
+		"Fehler beim AusfÃ¼hren des Vorgangs InitializeDefaultDrives fÃ¼r den Anbieter 'FileSystem'.\n";
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(localized, "after\n")))).toBe(
+		"after\n",
+	);
+});
+
+it("strips the startup line when delivered in chunks split mid-line (#359)", async () => {
+	const parts = [
+		startupNoise.slice(0, 10),
+		startupNoise.slice(10, 40),
+		startupNoise.slice(40),
+		"\r",
+		"\nnext 1\n",
+		"next 2\n",
+	];
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(...parts)))).toBe("next 1\nnext 2\n");
+});
+
+it("keeps stderr verbatim when the first line is something else (#359)", async () => {
+	const text = `first error\n${startupNoise}\n`;
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(text)))).toBe(text);
+	const long = `${"x".repeat(300)} InitializeDefaultDrives 'FileSystem'\n`;
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(long)))).toBe(long);
+	expect(await readAll(filterPowerShellStartupStderr(streamOf("partial")))).toBe("partial");
+	expect(filterPowerShellStartupStderr(null)).toBeNull();
+});
+
+it("wraps stderr only for Windows PowerShell 5.1, not pwsh or cmd (#359)", async () => {
+	const { EventEmitter } = await import("node:events");
+	const { PassThrough } = await import("node:stream");
+	const previousHelper = process.env.BOUND_LOWBOX_HELPER;
+	process.env.BOUND_LOWBOX_HELPER = process.execPath;
+	const run = async (command: string) => {
+		const stderr = new PassThrough();
+		const control = new PassThrough();
+		const child = Object.assign(new EventEmitter(), {
+			pid: 1,
+			stdout: new PassThrough(),
+			stderr,
+			stdio: [null, null, null, control],
+			kill: () => true,
+		});
+		const fake = (() => {
+			queueMicrotask(() => {
+				control.write('{"ok":true,"pid":7}\n');
+				stderr.end(`${startupNoise}\r\nkept\r\n`);
+			});
+			return child;
+		}) as never;
+		const result = await spawnLowbox(
+			"x",
+			"C:\\w",
+			"C:\\w",
+			{ ...shell, command },
+			sandbox as never,
+			undefined,
+			{ spawn: fake },
+		);
+		return readAll(result.stderr);
+	};
+	expect(await run("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")).toBe(
+		"kept\r\n",
+	);
+	expect(await run("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toContain(
+		"InitializeDefaultDrives",
+	);
+	try {
+		expect(await run("C:\\Windows\\System32\\cmd.exe")).toContain("InitializeDefaultDrives");
+	} finally {
+		if (previousHelper === undefined) delete process.env.BOUND_LOWBOX_HELPER;
+		else process.env.BOUND_LOWBOX_HELPER = previousHelper;
+	}
+});
+
+it.skipIf(process.platform !== "win32")(
+	"resolves user-level git config path targets in the native helper (#360)",
+	() => {
+		const distHelper = join(import.meta.dir, "..", "..", "..", "..", "dist", "bound-lowbox.exe");
+		const helper = process.env.BOUND_LOWBOX_HELPER ?? (existsSync(distHelper) ? distHelper : null);
+		if (!helper || !existsSync(helper)) return;
+		const dir = mkdtempSync(join(tmpdir(), "lowbox-gitcfg-"));
+		try {
+			const profile = join(dir, "profile");
+			mkdirSync(join(profile, "sub"), { recursive: true });
+			const main = join(profile, ".gitconfig");
+			writeFileSync(
+				main,
+				[
+					"# comment",
+					"[CORE]",
+					"\tExcludesFile = ~/custom-ignore ; trailing",
+					`\tattributesFile = "${join(dir, "q a").replace(/\\/g, "\\\\")}"`,
+					"[commit] template = tmpl.txt",
+					"[include]",
+					"\tpath = sub/inc.cfg",
+					"[blame]",
+					"\tignoreRevsFile = C:/repo/.git/revs",
+					'[includeIf "gitdir:~/work/"]',
+					"\tpath = cond.cfg",
+				].join("\n"),
+			);
+			writeFileSync(
+				join(profile, "sub", "inc.cfg"),
+				`[gpg "ssh"]\n\tallowedSignersFile = ~\\signers\n[include]\n\tpath = ${main.replace(/\\/g, "/")}\n`,
+			);
+			const run = spawnSync(helper, ["self-test-git-config", main, profile], { encoding: "utf8" });
+			expect(run.status, run.stderr).toBe(0);
+			const lines = run.stdout.trim().split(/\r?\n/);
+			expect(lines).toContain(`PATH\t${profile}\\custom-ignore`);
+			expect(lines).toContain(`PATH\t${join(dir, "q a")}`);
+			expect(lines).toContain(`PATH\t${profile}\\tmpl.txt`);
+			expect(lines).toContain(`PATH\t${profile}\\sub\\inc.cfg`);
+			expect(lines).toContain(`PATH\t${profile}\\signers`);
+			expect(lines).toContain("SKIP\tC:\\repo\\.git\\revs");
+			// includeIf conditions are not evaluated; every conditional include is granted.
+			expect(lines).toContain(`PATH\t${profile}\\cond.cfg`);
+			// Cycle guard: the re-include of the main config is listed once and not re-expanded.
+			expect(lines.filter((line) => line.endsWith("custom-ignore"))).toHaveLength(1);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
