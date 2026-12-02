@@ -9,6 +9,7 @@ import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import {
 	errorPayloadSchema,
+	gateRemoteEffort,
 	getTraceExporter,
 	injectTraceContext,
 	parseJsonSafe,
@@ -369,6 +370,23 @@ function createStreamReducer(
 	};
 }
 
+/**
+ * The payload for one destination host. `payload.effort` carries the ORIGINAL
+ * requested effort; it is gated independently against each host's own
+ * advertisement (§5.6) right before that attempt is serialized, so a failover
+ * never inherits a value clamped for an earlier host. A think-tool route or one
+ * without a reasoning advertisement gets no `effort` field at all — an older
+ * executor forwards `payload.effort` to its driver ungated.
+ */
+function payloadForHost(
+	payload: InferenceRequestPayload,
+	host: EligibleHost,
+): InferenceRequestPayload {
+	const { effort: requested, ...rest } = payload;
+	const effort = gateRemoteEffort(requested, host);
+	return effort === undefined ? rest : { ...rest, effort };
+}
+
 export function createRelayStream$(
 	deps: RelayStreamDeps,
 	payload: InferenceRequestPayload,
@@ -385,7 +403,7 @@ export function createRelayStream$(
 	return from(eligibleHosts).pipe(
 		concatMap((host, hostIndex) => {
 			const streamId = randomUUID();
-			const serializedPayload = JSON.stringify(payload);
+			const serializedPayload = JSON.stringify(payloadForHost(payload, host));
 			const traceContext = injectTraceContext();
 			const maxPayloadBytes = deps.maxPayloadBytes ?? 2 * 1024 * 1024;
 			const serializedBytes = new TextEncoder().encode(serializedPayload).byteLength;

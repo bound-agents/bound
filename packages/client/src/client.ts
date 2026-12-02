@@ -1066,6 +1066,10 @@ export class BoundClient {
 		default_fallback_models?: string[];
 		/** Reserved roles (default/heavy/fast) and custom alias names → logical model. */
 		roles?: Record<string, string>;
+		/** Cluster default reasoning effort; null clears it. */
+		default_effort?: string | null;
+		/** Patch of logical model → effort; a null value clears that entry. */
+		model_efforts?: Record<string, string | null>;
 	}): Promise<{ ok: true }> {
 		return this.fetchJson("/api/routing/cluster-defaults", {
 			method: "PUT",

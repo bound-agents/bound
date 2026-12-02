@@ -369,6 +369,8 @@ export function findBackgroundAuxSeed(
 	parentCallId: string;
 	instructions: string;
 	timeoutAttempts: number;
+	/** The invocation's reasoning effort, when the caller set one. */
+	effort?: string;
 } | null {
 	const row = getOne(
 		db,
@@ -382,6 +384,7 @@ export function findBackgroundAuxSeed(
 				sql<unknown>`json_extract(metadata, '$.background_timeout_attempts')`.as(
 					"timeout_attempts",
 				),
+				sql<unknown>`json_extract(metadata, '$.effort')`.as("effort"),
 			])
 			.where("thread_id", "=", threadId)
 			.where("role", "=", "user")
@@ -403,6 +406,7 @@ export function findBackgroundAuxSeed(
 			timeoutAttempts > 0
 				? timeoutAttempts
 				: 0,
+		...(typeof row.effort === "string" && row.effort.length > 0 && { effort: row.effort }),
 	};
 }
 

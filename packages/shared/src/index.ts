@@ -16,6 +16,7 @@ export * from "./network.js";
 export * from "./offload.js";
 export * from "./parse-json.js";
 export * from "./read-structure.js";
+export * from "./reasoning-effort.js";
 export * from "./relay-schemas.js";
 export * from "./result.js";
 export * from "./search.js";

@@ -430,6 +430,8 @@ export function createAgentLoopFactory(
 				threadId: params.threadId,
 				userId: params.userId,
 				modelId: params.modelHint ?? undefined,
+				// Invocation effort (aux invoke `effort`): highest runtime precedence.
+				...(params.effort !== undefined && { effort: params.effort }),
 				// Preserve the parent surface's complete injected context verbatim —
 				// notably boundless cwd/git/context-file blocks.
 				systemPromptAddition: parent.systemPromptAddition,

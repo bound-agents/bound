@@ -1,3 +1,4 @@
+import { isReasoningEffortLevel, REASONING_EFFORT_LEVELS } from "@bound/shared";
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
 import { newQuickJSWASMModuleFromVariant, type QuickJSHandle } from "quickjs-emscripten-core";
 import { AUX_DISPATCH_REJECTED_KEY, type AuxFatalKey } from "../tools/aux-dispatch-rejection";
@@ -51,6 +52,12 @@ export interface YardInferenceRequest {
 	 * MAX_SCHEMA_RETRIES.
 	 */
 	schema_retries?: number;
+	/**
+	 * Per-invocation reasoning effort (one of `REASONING_EFFORT_LEVELS`). Highest
+	 * runtime precedence; the executing host still applies the model's
+	 * reasoning gates and ladder clamp.
+	 */
+	effort?: string;
 }
 
 /** Ceiling on `infer()` schema-repair re-asks per effect. */
@@ -334,6 +341,9 @@ const BOOTSTRAP_SOURCE = `(() => {
 		) {
 			throw new TypeError("infer() schema_retries must be an integer from 0 to ${MAX_SCHEMA_RETRIES}");
 		}
+		if (request.effort !== undefined && !${JSON.stringify(REASONING_EFFORT_LEVELS)}.includes(request.effort)) {
+			throw new TypeError("infer() effort must be one of: ${REASONING_EFFORT_LEVELS.join(", ")}");
+		}
 		assertJsonCompatible(request, "infer() request");
 		return brand({ kind: "inference", model: model, request: detach(request) });
 	};
@@ -497,6 +507,12 @@ function validateEffectPayload(value: unknown, depth = 0): YardEffectPayload {
 			}
 			if (typeof (request as Record<string, unknown>).prompt !== "string") {
 				throw new Error("inference request requires a prompt string");
+			}
+			const effort = (request as Record<string, unknown>).effort;
+			if (effort !== undefined && !isReasoningEffortLevel(effort)) {
+				throw new Error(
+					`inference request effort must be one of: ${REASONING_EFFORT_LEVELS.join(", ")}`,
+				);
 			}
 			return {
 				kind: "inference",

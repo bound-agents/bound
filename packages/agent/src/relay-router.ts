@@ -63,6 +63,8 @@ export interface EligibleHost {
 	routeId?: string;
 	/** Bound-side reasoning transport advertised by the serving host. */
 	thinkingMode?: "tool";
+	/** Advertised reasoning surface (`HostModelEntry.reasoning`); absent on older peers. */
+	reasoning?: { supported: boolean; effort_values?: string[] };
 	/**
 	 * Whether this host entry was parsed from legacy string format (no metadata).
 	 * Unverified hosts are used as fallback when no verified match exists.
@@ -246,6 +248,7 @@ export function findEligibleHostsByModel(
 					maxOutputTokens: hostEntry.max_output_tokens,
 					routeId: hostEntry.route_id,
 					thinkingMode: hostEntry.thinking_mode,
+					reasoning: hostEntry.reasoning,
 					unverified: false,
 				};
 				const verifiedBucket = isLiteral ? verified : logicalVerified;
@@ -384,6 +387,7 @@ export function findAnyRemoteModel(
 				capabilities,
 				maxOutputTokens: hostEntry?.max_output_tokens,
 				thinkingMode: hostEntry?.thinking_mode,
+				reasoning: hostEntry?.reasoning,
 				modelId,
 			});
 		}
@@ -416,6 +420,7 @@ export function findAnyRemoteModel(
 				capabilities: best.capabilities,
 				maxOutputTokens: best.maxOutputTokens,
 				thinkingMode: best.thinkingMode,
+				reasoning: best.reasoning,
 			},
 		],
 		modelId: best.modelId,

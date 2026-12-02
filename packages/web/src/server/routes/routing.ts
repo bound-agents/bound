@@ -25,6 +25,7 @@ import type { Database } from "bun:sqlite";
 import {
 	analyzeModelReferences,
 	findClusterConfigKeyByKey,
+	findClusterConfigKeyByKeyIncludingDeleted,
 	findClusterConfigValueByKey,
 	findModelAliasIncludingDeleted,
 	findModelRoutingRule,
@@ -43,9 +44,14 @@ import {
 } from "@bound/core";
 import { type ModelRouter, normalizeModelKey } from "@bound/llm";
 import {
+	isReasoningEffortLevel,
 	isValidModelRoleName,
 	type ModelFallbackPolicy,
+	parseClusterEffortConfig,
+	REASONING_EFFORT_LEVELS,
+	ROUTING_DEFAULT_EFFORT_KEY,
 	ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
+	ROUTING_MODEL_EFFORTS_KEY,
 	ROUTING_MODEL_ROLES_KEY,
 	type RouteHealthSnapshot,
 } from "@bound/shared";
@@ -338,7 +344,7 @@ export function createRoutingRoutes(
 	// Upsert a cluster_config JSON row, un-tombstoning a soft-deleted key.
 	function upsertClusterConfig(key: string, value: unknown): void {
 		const site = resolveSiteId();
-		if (findClusterConfigKeyByKey(db, key)) {
+		if (findClusterConfigKeyByKeyIncludingDeleted(db, key)) {
 			updateRow(db, "cluster_config", key, { value: JSON.stringify(value), deleted: 0 }, site);
 		} else {
 			insertRow(
@@ -639,7 +645,8 @@ export function createRoutingRoutes(
 			}
 		})
 
-		// PUT /cluster-defaults — the cluster default fallback list + model roles.
+		// PUT /cluster-defaults — the cluster default fallback list, model roles,
+		// and runtime effort controls.
 		.put("/cluster-defaults", async (c) => {
 			let body: unknown;
 			try {
@@ -647,8 +654,48 @@ export function createRoutingRoutes(
 			} catch {
 				return c.json({ error: "Invalid JSON body" }, 400);
 			}
+			if (typeof body !== "object" || body === null || Array.isArray(body)) {
+				return c.json({ error: "Request body must be a JSON object" }, 400);
+			}
 			const fallback = (body as { default_fallback_models?: unknown }).default_fallback_models;
 			const roles = (body as { roles?: unknown }).roles;
+			// Runtime effort controls (§5.6). `default_effort`: a level sets it, null
+			// clears it. `model_efforts`: a patch keyed by logical model — a level sets
+			// that entry, null clears it, absent keys keep their stored value.
+			const defaultEffort = (body as { default_effort?: unknown }).default_effort;
+			const modelEfforts = (body as { model_efforts?: unknown }).model_efforts;
+			if (defaultEffort !== undefined && defaultEffort !== null) {
+				if (!isReasoningEffortLevel(defaultEffort)) {
+					return c.json(
+						{
+							error: `default_effort must be null or one of: ${REASONING_EFFORT_LEVELS.join(", ")}`,
+						},
+						400,
+					);
+				}
+			}
+			if (modelEfforts !== undefined) {
+				if (
+					typeof modelEfforts !== "object" ||
+					modelEfforts === null ||
+					Array.isArray(modelEfforts)
+				) {
+					return c.json({ error: "model_efforts must be an object" }, 400);
+				}
+				for (const [model, effort] of Object.entries(modelEfforts as Record<string, unknown>)) {
+					if (model.length === 0) {
+						return c.json({ error: "model_efforts keys must be non-empty logical models" }, 400);
+					}
+					if (effort !== null && !isReasoningEffortLevel(effort)) {
+						return c.json(
+							{
+								error: `model_efforts["${model}"] must be null or one of: ${REASONING_EFFORT_LEVELS.join(", ")}`,
+							},
+							400,
+						);
+					}
+				}
+			}
 			if (fallback !== undefined) {
 				if (!Array.isArray(fallback) || !fallback.every((m) => typeof m === "string")) {
 					return c.json({ error: "default_fallback_models must be an array of strings" }, 400);
@@ -702,9 +749,42 @@ export function createRoutingRoutes(
 					}
 				}
 			}
+			let nextModelEfforts: Record<string, string> | undefined;
+			if (modelEfforts !== undefined) {
+				const stored = parseClusterEffortConfig(
+					null,
+					findClusterConfigValueByKey(db, ROUTING_MODEL_EFFORTS_KEY)?.value,
+				).modelEfforts;
+				const supplied = collectSupply(db);
+				nextModelEfforts = { ...stored };
+				for (const [model, effort] of Object.entries(modelEfforts as Record<string, unknown>)) {
+					if (effort === null) {
+						delete nextModelEfforts[model];
+						continue;
+					}
+					// Same rule as role targets: a key must name an advertised logical
+					// model, unless it is already stored (re-saving a dormant entry).
+					if (!supplied.has(model) && stored[model] === undefined) {
+						return c.json({ error: `model_efforts targets unknown model "${model}"` }, 422);
+					}
+					nextModelEfforts[model] = effort as string;
+				}
+			}
 			try {
 				if (fallback !== undefined) {
 					upsertClusterConfig(ROUTING_DEFAULT_FALLBACK_MODELS_KEY, fallback);
+				}
+				if (defaultEffort !== undefined) {
+					if (defaultEffort === null) {
+						if (findClusterConfigKeyByKey(db, ROUTING_DEFAULT_EFFORT_KEY)) {
+							softDelete(db, "cluster_config", ROUTING_DEFAULT_EFFORT_KEY, resolveSiteId());
+						}
+					} else {
+						upsertClusterConfig(ROUTING_DEFAULT_EFFORT_KEY, defaultEffort);
+					}
+				}
+				if (nextModelEfforts !== undefined) {
+					upsertClusterConfig(ROUTING_MODEL_EFFORTS_KEY, nextModelEfforts);
 				}
 				if (roles !== undefined) {
 					upsertClusterConfig(ROUTING_MODEL_ROLES_KEY, roles);
@@ -729,9 +809,15 @@ export function createRoutingRoutes(
 						return null;
 					}
 				};
+				const efforts = parseClusterEffortConfig(
+					findClusterConfigValueByKey(db, ROUTING_DEFAULT_EFFORT_KEY)?.value,
+					findClusterConfigValueByKey(db, ROUTING_MODEL_EFFORTS_KEY)?.value,
+				);
 				return c.json({
 					default_fallback_models: parse(fbRow?.value) ?? [],
 					roles: parse(rolesRow?.value) ?? {},
+					default_effort: efforts.defaultEffort ?? null,
+					model_efforts: efforts.modelEfforts,
 					aliases: listModelAliases(db).map((a) => ({
 						provider_key: a.provider_key,
 						logical_model: a.logical_model,

@@ -11,6 +11,13 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	 * Assembled once into the cached system prompt, never the varying tail.
 	 */
 	frozenSessionPrompt?: string;
+	/**
+	 * Per-invocation reasoning effort (aux `invoke` `effort`). Highest runtime
+	 * precedence; validated against `REASONING_EFFORT_LEVELS` at the tool
+	 * boundary. Forwarded on a relay payload; the executing host applies the
+	 * model's reasoning gates.
+	 */
+	effort?: string;
 }
 
 export type {
@@ -73,6 +80,8 @@ export interface ToolContext {
 		agentId: string;
 		persona: string;
 		modelHint: string | null;
+		/** Invocation reasoning effort (aux `invoke` `effort`), already validated. */
+		effort?: string;
 		allowlistedTools: string[] | null;
 		instructions: string;
 		userId: string;

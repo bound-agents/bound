@@ -76,6 +76,10 @@ export function createRelayBackend(
 			if (params.max_tokens !== undefined) payload.max_tokens = params.max_tokens;
 			if (params.temperature !== undefined) payload.temperature = params.temperature;
 			if (params.thinking !== undefined) payload.thinking = params.thinking;
+			// The ORIGINAL requested effort. createRelayStream$ gates it against each
+			// destination host's own advertisement right before serializing that
+			// attempt: a think-tool or non-reasoning route gets no effort field, a
+			// narrower ladder gets the clamped value, and failover re-gates.
 			if (params.effort !== undefined) payload.effort = params.effort;
 			if (params.cache_ttl !== undefined) payload.cache_ttl = params.cache_ttl;
 			if (params.fallback_policy !== undefined) payload.fallback_policy = params.fallback_policy;

@@ -345,6 +345,12 @@ export const hostModelsSchema = z.union([
 			max_output_tokens: z.number().int().optional(),
 			cache_ttl: z.string().optional(),
 			thinking_mode: z.literal("tool").optional(),
+			reasoning: z
+				.object({
+					supported: z.boolean(),
+					effort_values: z.array(z.string()).optional(),
+				})
+				.optional(),
 			capabilities: z
 				.object({
 					streaming: z.boolean().optional(),

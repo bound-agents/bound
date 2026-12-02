@@ -563,6 +563,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// Summary/memory extraction is MainAgentLoop-specific.
 	}
 
+	/**
+	 * The invocation-level effort inputs this loop carries (§5.6). The cluster
+	 * rows and static config are resolved by whichever host executes the request.
+	 */
+	protected effortRequest(): { explicit?: string } {
+		return this.config.effort !== undefined ? { explicit: this.config.effort } : {};
+	}
+
 	protected override async resolveModel(): Promise<
 		BoundPreparedFrame["resolution"] | (LoopModelResolution & { kind: "error"; error: string })
 	> {
@@ -590,6 +598,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			threadId: this.config.threadId,
 			pin,
 			claimTrial: true,
+			effort: this.effortRequest(),
 			onStickyUnresolvable: (info: { routeId: string; modelId: string }) => {
 				this.ctx.logger.warn("[agent-loop] Sticky route unresolvable; using ranked resolution", {
 					threadId: this.config.threadId,
@@ -859,6 +868,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				max_tokens: this.resolvedMaxOutputTokens(resolution),
 				temperature: undefined,
 				...(resolution.thinkingConfig && { thinking: resolution.thinkingConfig }),
+				// Only an invocation-level effort crosses the relay (§5.6). Cluster
+				// rows and static config are resolved by the executing host from its
+				// own replica. This is the ORIGINAL requested effort: createRelayStream$
+				// gates it against each destination host right before serializing that
+				// attempt, so a failover host never inherits the first host's clamp.
+				...(this.config.effort !== undefined && { effort: this.config.effort }),
 				...(forcedThinkChoice && { tool_choice: forcedThinkChoice }),
 				timeout_ms: this.inferenceTimeoutMs,
 				// R-RT18: the executing host's driver needs the resolved chain to decide
@@ -1116,7 +1131,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.ctx.db,
 			this.ctx.siteId,
 			this.requirements,
-			{ claimTrial: true },
+			{ claimTrial: true, effort: this.effortRequest() },
 		);
 		if (newResolution.kind === "error") {
 			return null;
@@ -1318,7 +1333,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.ctx.db,
 				this.ctx.siteId,
 				this.requirements,
-				{ claimTrial: true },
+				{ claimTrial: true, effort: this.effortRequest() },
 			);
 			if (next.kind === "error") continue;
 			const nextLogical = this.logicalModelOf(next) ?? next.modelId;

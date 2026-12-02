@@ -3,7 +3,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, claimLocalDurableWork, getDurableWork, insertDurableWork } from "@bound/core";
+import {
+	applySchema,
+	claimLocalDurableWork,
+	getDurableWork,
+	insertDurableWork,
+	insertRow,
+} from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { Logger } from "@bound/shared";
@@ -2155,5 +2161,84 @@ describe("RelayProcessor - executeInference", () => {
 		expect(mockBackend.capturedParams[0].effort).toBe("medium");
 		expect(mockBackend.capturedParams[0].cache_ttl).toBe("1h");
 		expect(mockBackend.capturedParams[0].max_tokens).toBe(16384);
+	});
+
+	it("resolves effort on the executing host: payload.effort > routing.model_efforts > static (§5.6)", async () => {
+		const run = async (payloadEffort: string | undefined): Promise<string | undefined> => {
+			const mockBackend = new MockBackend();
+			mockBackend.setTextResponse("ok");
+			const id = "bedrock-main-openai.gpt-6.1-sol";
+			const router = new ModelRouter(
+				new Map<string, LLMBackend>([[id, mockBackend]]),
+				id,
+				undefined,
+				new Map([
+					[id, { id, provider: "bedrock", model: "openai.gpt-6.1-sol", effort: "medium" as const }],
+				]),
+			);
+			const processor = new RelayProcessor(
+				db,
+				"target-site",
+				new Map(),
+				router,
+				createMockLogger(),
+				createMockEventBus(),
+			);
+			const now = new Date();
+			const streamId = randomUUID();
+			const requestId = randomUUID();
+			db.run(
+				`INSERT INTO durable_work (id, target_site_id, kind, ref_id, idempotency_key, stream_id, payload, expires_at, source_site, received_at, claim_state, attempt_count, created_at)
+				 VALUES (?, 'target-site', 'inference', NULL, ?, ?, ?, ?, 'target-site', ?, 'pending', 0, ?)`,
+				[
+					requestId,
+					requestId,
+					streamId,
+					JSON.stringify({
+						threadId: "thread-effort",
+						model: "gpt-6.1-sol",
+						segments: [{ kind: "inline", message: { role: "user", content: "hi" } }],
+						nowMs: 0,
+						timeout_ms: 5000,
+						...(payloadEffort !== undefined && { effort: payloadEffort }),
+					}),
+					new Date(now.getTime() + 60000).toISOString(),
+					now.toISOString(),
+					now.toISOString(),
+				],
+			);
+			const handle = processor.start(10);
+			await waitFor(
+				() =>
+					(
+						db
+							.query(
+								"SELECT COUNT(*) as n FROM durable_work WHERE stream_id = ? AND kind = 'stream_end'",
+							)
+							.get(streamId) as { n: number } | null
+					)?.n > 0,
+				{ message: "stream_end not written for effort relay test" },
+			);
+			handle.stop();
+			return mockBackend.capturedParams[0]?.effort;
+		};
+
+		// No cluster row: static config.
+		expect(await run(undefined)).toBe("medium");
+		// The executor's own replica row wins over static, read live (no restart).
+		insertRow(
+			db,
+			"cluster_config",
+			{
+				key: "routing.model_efforts",
+				value: JSON.stringify({ "gpt-6-1-sol": "high" }),
+				modified_at: new Date().toISOString(),
+				deleted: 0,
+			},
+			"target-site",
+		);
+		expect(await run(undefined)).toBe("high");
+		// An invocation-level payload effort wins over the cluster row.
+		expect(await run("low")).toBe("low");
 	});
 });
