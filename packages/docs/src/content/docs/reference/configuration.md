@@ -502,6 +502,26 @@ price component. An explicit `0` records the model as free. An omitted component
 `models.dev`; Bound never fills a missing price with `0`, so a model no source prices records no
 cost rather than a false `$0`.
 
+**Catalog lookup by callable id.** An expanded backend keeps the bare foundation-model id as its
+identity: its backend id, `provider_model_id`, logical-model grouping, and `model_overrides` keys
+all stay on `amazon.ergo-1.0` whichever profile it calls. The id it actually calls (the selected
+`cross_region` profile such as `global.amazon.ergo-1.0`, or the bare id for an `ON_DEMAND` model) is
+runtime-only catalog metadata. `models.dev` gaps are filled from that callable id's exact row in the
+`amazon-bedrock` namespace first, so a global profile reads the global row's rate card and name. When
+the namespace has no row for the callable id, the lookup falls back to the bare-id chain. A
+model-bearing `bedrock` entry has no callable id and always uses the bare-id chain.
+
+Per-field precedence after that lookup:
+
+| Field | Precedence (highest first) |
+|-------|----------------------------|
+| Pricing components | `model_overrides.<id>.price_per_m_*` → control-plane listing → `models.dev` row |
+| Display name | `model_overrides` / config `display_name` → `models.dev` row name → control-plane `modelName` → the provider model id |
+
+Each pricing component resolves on its own, so an override that sets only `price_per_m_input`
+keeps the `models.dev` output and cache prices. The display name prefers `models.dev` over the
+provider's listing name so names read the same across providers.
+
 **Summarized reasoning.** A model served over OpenAI Responses on `bedrock-runtime` sends
 `reasoning.summary: "auto"` when its `thinking` sets `display: "summarized"`, so visible reasoning
 text streams back. If that route rejects the field with `400 Unsupported parameter:

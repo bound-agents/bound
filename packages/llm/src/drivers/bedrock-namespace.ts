@@ -273,6 +273,7 @@ class BedrockNamespaceLineup {
 			id: backendId,
 			providerModelId: entry.providerModelId,
 			discovered,
+			callableId: entry.callableId,
 			capabilities,
 			...(pricing !== undefined && { pricing }),
 			...(override?.logicalModel !== undefined && { logicalModel: override.logicalModel }),

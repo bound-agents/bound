@@ -359,3 +359,69 @@ describe("BedrockNamespaceDriver descriptor vision + pricing (#374)", () => {
 		expect(summaries(find(mantle, "amazon.ergo-1.0")?.backend)).toBe(false);
 	});
 });
+
+describe("BedrockNamespaceDriver descriptor callable id (runtime catalog metadata)", () => {
+	const profileOnlyErgo = {
+		modelSummaries: [
+			{
+				modelId: "amazon.ergo-1.0",
+				modelName: "Ergo 1.0",
+				modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.ergo-1.0",
+				providerName: "Amazon",
+				inputModalities: ["TEXT"],
+				outputModalities: ["TEXT"],
+				modelLifecycle: { status: "ACTIVE" },
+				inferenceTypesSupported: ["INFERENCE_PROFILE"],
+				inferenceAPIsSupported: { converse: { streaming: false }, openAiResponses: true },
+				explicitPromptCaching: { isSupported: true },
+			},
+			...foundationModels.modelSummaries.filter((m) => m.modelId === "zai.glm-5"),
+		],
+	};
+	const ergoProfiles = {
+		inferenceProfileSummaries: [
+			{
+				inferenceProfileId: "us.amazon.ergo-1.0",
+				type: "SYSTEM_DEFINED",
+				status: "ACTIVE",
+				models: [{ modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.ergo-1.0" }],
+			},
+			{
+				inferenceProfileId: "global.amazon.ergo-1.0",
+				type: "SYSTEM_DEFINED",
+				status: "ACTIVE",
+				models: [{ modelArn: "arn:aws:bedrock:::foundation-model/amazon.ergo-1.0" }],
+			},
+		],
+	};
+
+	it("carries the selected profile id as callableId without changing id or providerModelId", async () => {
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: profileOnlyErgo, inferenceProfiles: ergoProfiles }),
+			}),
+		);
+		const ergo = registered.find((r) => r.descriptor.providerModelId === "amazon.ergo-1.0");
+		expect(ergo?.descriptor.id).toBe("bedrock-use1-amazon.ergo-1.0");
+		expect(ergo?.descriptor.callableId).toBe("global.amazon.ergo-1.0");
+		// An ON_DEMAND model calls its bare id.
+		const glm = registered.find((r) => r.descriptor.providerModelId === "zai.glm-5");
+		expect(glm?.descriptor.callableId).toBe("zai.glm-5");
+	});
+
+	it("follows the operator cross_region preference", async () => {
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				crossRegion: "us",
+				fetch: fixtureFetch({ foundationModels: profileOnlyErgo, inferenceProfiles: ergoProfiles }),
+			}),
+		);
+		const ergo = registered.find((r) => r.descriptor.providerModelId === "amazon.ergo-1.0");
+		expect(ergo?.descriptor.id).toBe("bedrock-use1-amazon.ergo-1.0");
+		expect(ergo?.descriptor.callableId).toBe("us.amazon.ergo-1.0");
+	});
+});

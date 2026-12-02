@@ -1392,3 +1392,220 @@ describe("umans expanded rows: listed prices only", () => {
 		expect(Object.keys(coderRow).filter((k) => k.startsWith("price_per_m_"))).toEqual([]);
 	});
 });
+
+// --- Bedrock callable id reaches the models.dev lookup ------------------------
+// An INFERENCE_PROFILE-only model is called through its selected profile id
+// (`global.amazon.ergo-1.0`). That id is runtime-only catalog metadata: it picks
+// the priced models.dev row, while backend.id, provider_model_id, and the
+// logical model stay keyed off the bare foundation-model id.
+
+function ergoFoundationModels(inferenceTypes: string[]) {
+	return {
+		modelSummaries: [
+			{
+				modelId: "amazon.ergo-1.0",
+				modelName: "Ergo 1.0 (provider)",
+				modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.ergo-1.0",
+				providerName: "Amazon",
+				inputModalities: ["TEXT"],
+				outputModalities: ["TEXT"],
+				modelLifecycle: { status: "ACTIVE" },
+				inferenceTypesSupported: inferenceTypes,
+				inferenceAPIsSupported: { converse: { streaming: false }, openAiResponses: true },
+				explicitPromptCaching: { isSupported: true },
+			},
+		],
+	};
+}
+
+const ERGO_PROFILES = {
+	inferenceProfileSummaries: [
+		{
+			inferenceProfileId: "us.amazon.ergo-1.0",
+			type: "SYSTEM_DEFINED",
+			status: "ACTIVE",
+			models: [{ modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.ergo-1.0" }],
+		},
+		{
+			inferenceProfileId: "global.amazon.ergo-1.0",
+			type: "SYSTEM_DEFINED",
+			status: "ACTIVE",
+			models: [{ modelArn: "arn:aws:bedrock:::foundation-model/amazon.ergo-1.0" }],
+		},
+	],
+};
+
+function ergoFetch(inferenceTypes: string[]): typeof fetch {
+	return (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const path = new URL(new Request(input, init).url).pathname;
+		if (path.endsWith("/foundation-models")) {
+			return new Response(JSON.stringify(ergoFoundationModels(inferenceTypes)), { status: 200 });
+		}
+		if (path.endsWith("/inference-profiles")) {
+			return new Response(JSON.stringify(ERGO_PROFILES), { status: 200 });
+		}
+		return new Response("not found", { status: 404 });
+	}) as typeof fetch;
+}
+
+const ERGO_LIMIT = { context: 1048576, output: 32768 };
+const ERGO_BARE_COST = { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 };
+const ERGO_MODELS_DEV = {
+	"amazon-bedrock": {
+		models: {
+			"amazon.ergo-1.0": { name: "Ergo 1.0", limit: ERGO_LIMIT, cost: ERGO_BARE_COST },
+			"us.amazon.ergo-1.0": { name: "Ergo 1.0 (US)", limit: ERGO_LIMIT, cost: ERGO_BARE_COST },
+			"global.amazon.ergo-1.0": {
+				name: "Ergo 1.0 (Global)",
+				limit: ERGO_LIMIT,
+				cost: { input: 1, output: 3, cache_read: 0.03, cache_write: 1.25 },
+			},
+		},
+	},
+};
+
+async function ergoModelsDevCache(payload: unknown = ERGO_MODELS_DEV): Promise<ModelsDevCache> {
+	const cache = new ModelsDevCache({
+		cachePath: null,
+		fetchImpl: (async () =>
+			new Response(JSON.stringify(payload), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			})) as unknown as typeof fetch,
+	});
+	expect(await cache.refresh()).toBe("updated");
+	return cache;
+}
+
+/** A direct (non-namespace) Bedrock route with no discovery hook. */
+const DIRECT_STUB = {
+	async *chat() {},
+	capabilities: () => NAMESPACE_CAPS,
+	fallbackSupport: () => ({
+		server_side_auto: false,
+		publishes_allowed_targets: false,
+		supports_fallback_credit: false,
+	}),
+};
+
+function ergoShared() {
+	return {
+		backends: [
+			{ id: "bedrock-main", provider: "bedrock", region: "us-east-1" },
+			{ id: "ergo-direct", provider: "bedrock", region: "us-east-1", model: "amazon.ergo-1.0" },
+		] as Array<Record<string, unknown>>,
+		default: "bedrock-main",
+	};
+}
+
+function seedErgo(router: ReturnType<typeof createModelRouter>, inferenceTypes: string[]) {
+	router.addDynamicBackend(
+		"bedrock-main",
+		new BedrockNamespaceDriver({
+			namespaceId: "bedrock-main",
+			region: "us-east-1",
+			fetch: ergoFetch(inferenceTypes),
+		}),
+		NAMESPACE_CAPS,
+	);
+	router.markNotReady("bedrock-main");
+}
+
+type AdvertisedErgo = {
+	id: string;
+	logical_model?: string;
+	display_name?: string;
+	provider_model_id?: string;
+};
+
+describe("expanded Bedrock backends resolve models.dev by callable id", () => {
+	const expanded = "bedrock-main-amazon.ergo-1.0";
+
+	it("prices and names the global profile row while identity stays on the bare id", async () => {
+		const cache = await ergoModelsDevCache();
+		const shared = ergoShared();
+		const router = createModelRouter({ backends: [], default: "bedrock-main" });
+		router.addDynamicBackend("ergo-direct", DIRECT_STUB as never, NAMESPACE_CAPS);
+		seedErgo(router, ["INFERENCE_PROFILE"]);
+		const appContext = makeAppContext(shared);
+
+		wireBackendReadiness(appContext, router, { modelsDevCache: cache });
+		await waitFor(() => router.tryGetBackend("bedrock-main") === null);
+		await settleExpandedBackendPasses(router);
+
+		const advertised = advertisedModels() as AdvertisedErgo[];
+		const ergo = advertised.find((m) => m.id === expanded);
+		expect(ergo?.display_name).toBe("Ergo 1.0 (Global)");
+		expect(ergo?.provider_model_id).toBe("amazon.ergo-1.0");
+		expect(ergo?.logical_model).toBe("ergo-1-0");
+		// The shared row keeps the bare provider model id; no callable id leaks into config.
+		const row = shared.backends.find((b) => b.id === expanded) ?? {};
+		expect(row.model).toBe("amazon.ergo-1.0");
+		expect(JSON.stringify(row)).not.toContain("global.");
+
+		const catalog = await resolveLocalCatalog(router, shared as never, cache, new Map());
+		expect(catalog.get(expanded)?.metadata.pricing).toMatchObject({
+			input_per_m: 1,
+			output_per_m: 3,
+			cache_read_per_m: 0.03,
+			cache_write_5m_per_m: 1.25,
+		});
+		expect(catalog.get(expanded)?.metadata.provider_model_id).toBe("amazon.ergo-1.0");
+
+		// The direct model route is unchanged: bare row, same logical model.
+		const direct = advertised.find((m) => m.id === "ergo-direct");
+		expect(direct?.display_name).toBe("Ergo 1.0");
+		expect(direct?.logical_model).toBe("ergo-1-0");
+		expect(catalog.get("ergo-direct")?.metadata.pricing?.input_per_m).toBe(1.1);
+	});
+
+	it("falls back to the bare row when the callable id has no exact models.dev row", async () => {
+		const payload = structuredClone(ERGO_MODELS_DEV) as {
+			"amazon-bedrock": { models: Record<string, unknown> };
+		};
+		delete payload["amazon-bedrock"].models["global.amazon.ergo-1.0"];
+		const cache = await ergoModelsDevCache(payload);
+		const shared = ergoShared();
+		const router = createModelRouter({ backends: [], default: "bedrock-main" });
+		router.addDynamicBackend("ergo-direct", DIRECT_STUB as never, NAMESPACE_CAPS);
+		seedErgo(router, ["INFERENCE_PROFILE"]);
+		wireBackendReadiness(makeAppContext(shared), router, { modelsDevCache: cache });
+		await waitFor(() => router.tryGetBackend("bedrock-main") === null);
+		await settleExpandedBackendPasses(router);
+
+		const ergo = (advertisedModels() as AdvertisedErgo[]).find((m) => m.id === expanded);
+		expect(ergo?.display_name).toBe("Ergo 1.0");
+		const catalog = await resolveLocalCatalog(router, shared as never, cache, new Map());
+		expect(catalog.get(expanded)?.metadata.pricing?.input_per_m).toBe(1.1);
+	});
+
+	it("replaces the callable id on re-expansion", async () => {
+		const cache = await ergoModelsDevCache();
+		const shared = ergoShared();
+		const router = createModelRouter({ backends: [], default: "bedrock-main" });
+		router.addDynamicBackend("ergo-direct", DIRECT_STUB as never, NAMESPACE_CAPS);
+		seedErgo(router, ["INFERENCE_PROFILE"]);
+		const appContext = makeAppContext(shared);
+		wireBackendReadiness(appContext, router, { modelsDevCache: cache });
+		await waitFor(() => router.tryGetBackend("bedrock-main") === null);
+		await settleExpandedBackendPasses(router);
+		expect(
+			(advertisedModels() as AdvertisedErgo[]).find((m) => m.id === expanded)?.display_name,
+		).toBe("Ergo 1.0 (Global)");
+
+		// Reload: the model is now ON_DEMAND, so it calls its bare id.
+		const reloaded = ergoShared();
+		(appContext.config as { modelBackends: unknown }).modelBackends = reloaded;
+		router.reload({ backends: [], default: "bedrock-main" });
+		router.addDynamicBackend("ergo-direct", DIRECT_STUB as never, NAMESPACE_CAPS);
+		seedErgo(router, ["ON_DEMAND"]);
+		wireBackendReadiness(appContext, router);
+		await waitFor(() => router.tryGetBackend("bedrock-main") === null);
+		await settleExpandedBackendPasses(router);
+
+		const ergo = (advertisedModels() as AdvertisedErgo[]).find((m) => m.id === expanded);
+		expect(ergo?.display_name).toBe("Ergo 1.0");
+		const catalog = await resolveLocalCatalog(router, reloaded as never, cache, new Map());
+		expect(catalog.get(expanded)?.metadata.pricing?.input_per_m).toBe(1.1);
+	});
+});

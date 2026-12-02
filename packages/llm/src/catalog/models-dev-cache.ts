@@ -370,10 +370,23 @@ export function lookupModelsDevScoped(
 	index: ReadonlyMap<string, MetadataLayer>,
 	provider: string,
 	providerModelId: string,
+	/**
+	 * Runtime-only provider-callable id (a Bedrock inference-profile id such as
+	 * `global.amazon.ergo-1.0`). When set, its exact row in the backend's own
+	 * namespace is probed before step 1; a miss falls through to the unchanged
+	 * bare-id chain. Never affects the canonical grouping key.
+	 */
+	callableId?: string,
 ): MetadataLayer | undefined {
 	const namespace = modelsDevNamespaceFor(provider);
 	const { key } = normalizeModelKey(provider, providerModelId);
 	if (namespace !== undefined) {
+		// 0. Exact callable-id row (the profile the backend actually calls).
+		const callable = callableId?.trim();
+		if (callable && callable !== providerModelId.trim()) {
+			const hit = index.get(exactKey(namespace, callable));
+			if (hit !== undefined) return hit;
+		}
 		// 1. Exact raw-id row (keeps regional/global/in-region profiles distinct).
 		const exact = index.get(exactKey(namespace, providerModelId.trim()));
 		if (exact !== undefined) return exact;
