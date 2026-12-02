@@ -1003,3 +1003,40 @@ describe("MessageList agent names (#339)", () => {
 		unmount();
 	});
 });
+
+describe("MessageList MCP challenge card placement", () => {
+	it("renders McpChallengeCard after the transcript messages rather than pinned at the top", async () => {
+		dom.route("GET", "/api/mcp-challenges", () => ({
+			challenges: [
+				{
+					challengeId: "chal-openrouter",
+					serverName: "openrouter",
+					scopeDemand: "",
+					failureReason: null,
+				},
+			],
+			loopback: true,
+			canResolve: true,
+		}));
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({ id: "u1", role: "user", content: "hello" }),
+				msg({
+					id: "a1",
+					role: "assistant",
+					content: "world",
+					created_at: "2026-01-01T09:31:00.000Z",
+				}),
+			],
+		});
+		await dom.settle();
+		const lastRow = target.querySelector('[data-message-id="a1"]');
+		const challenge = target.querySelector(".challenge-list");
+		expect(lastRow).not.toBeNull();
+		expect(challenge).not.toBeNull();
+		// Node.DOCUMENT_POSITION_FOLLOWING === 4
+		expect((lastRow?.compareDocumentPosition(challenge as Node) ?? 0) & 4).toBe(4);
+		unmount();
+	});
+});

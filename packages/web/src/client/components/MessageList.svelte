@@ -499,7 +499,6 @@
 
 <div class="board">
 	<div class="messages" bind:this={scrollContainer} onscroll={handleScroll}>
-		<McpChallengeCard />
 		{#snippet auxRow(
 			callId: string,
 			agentName: string,
@@ -697,6 +696,7 @@
 				{/if}
 			</div>
 		{/if}
+		<McpChallengeCard />
 	</div>
 </div>
 
