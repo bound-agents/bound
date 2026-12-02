@@ -167,7 +167,7 @@ function psTryWrite(id: string, path: string, value: string): string {
  * Two earlier instruments both flaked here. `kill(pid, 0)` alone is wrong on
  * Windows: a process OBJECT outlives termination while any handle to it stays
  * open, so a reaped descendant still resolves. Polling `tasklist.exe` instead
- * was worse â a 20ms poll against a 10s deadline spawns up to 500 processes on
+ * was worse Ã¢ÂÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
  * a 2-core runner, manufacturing the very contention it measures, and its
  * `probe.status !== 0 => still alive` fail-closed branch turned each of its own
  * spawn failures into a false "survived" verdict (CI #1138, #1140, #1143).
@@ -219,8 +219,8 @@ function waitForProcessExit(
 		}
 		return { running: true, state, detail };
 	}
-	// An unreadable probe must not be reported as death â that would let a real
-	// escape through the gate â but it is reported as its own state so a failure
+	// An unreadable probe must not be reported as death Ã¢ÂÂ that would let a real
+	// escape through the gate Ã¢ÂÂ but it is reported as its own state so a failure
 	// message distinguishes "descendant alive" from "could not tell".
 	return { running: true, state: state || "NO_OUTPUT", detail };
 }
@@ -854,6 +854,122 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		}
 	});
 
+	it("stamps pre-existing in-workspace junctions in place without touching escape targets", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(tmpdir(), `bound-lowbox-junction-${runId}`);
+		const cwd = join(fixture, "repo");
+		const target = join(cwd, "real-target");
+		const inside = join(cwd, "inside-junction");
+		const outside = join(fixture, "outside");
+		const escape = join(cwd, "escape-junction");
+		mkdirSync(target, { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(target, "inside.txt"), "inside-ok");
+		writeFileSync(join(outside, "outside.txt"), "secret");
+		for (const [link, dest] of [
+			[inside, target],
+			[escape, outside],
+		] as const) {
+			const made = spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", link, dest], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(made.status, made.stderr || made.stdout).toBe(0);
+		}
+		const sddl = (path: string) =>
+			spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", `(Get-Acl -LiteralPath ${psLiteral(path)}).Sddl`],
+				{ encoding: "utf8", windowsHide: true },
+			).stdout.trim();
+		const outsideBefore = sddl(outside);
+		const outsideFileBefore = sddl(join(outside, "outside.txt"));
+		const sandbox: ResolvedSandboxConfig = {
+			enabled: true,
+			writablePaths: [],
+			network: "blocked",
+			onUnavailable: "error",
+		};
+		try {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				sandbox,
+				undefined,
+				runId,
+			);
+			const result = await tool(
+				{
+					command: [
+						`try { if ((Get-Content -LiteralPath ${psLiteral(join(inside, "inside.txt"))} -Raw -ErrorAction Stop) -eq 'inside-ok') { 'inside=OK' } else { 'inside=WRONG' } } catch { 'inside=DENIED' }`,
+						`try { Get-Content -LiteralPath ${psLiteral(join(escape, "outside.txt"))} -Raw -ErrorAction Stop | Out-Null; 'escape=OK' } catch { 'escape=DENIED' }`,
+					].join("; "),
+					timeout: 30_000,
+				},
+				new AbortController().signal,
+				cwd,
+			);
+			const text = result.content[1]?.text ?? "";
+			const outcomes = new Set(text.split(/\r?\n/).map((line) => line.trim()));
+			expect(outcomes.has("inside=OK"), text).toBe(true);
+			expect(outcomes.has("escape=DENIED"), text).toBe(true);
+			expect(sddl(outside)).toBe(outsideBefore);
+			expect(sddl(join(outside, "outside.txt"))).toBe(outsideFileBefore);
+			expect(sddl(inside)).toMatch(/S-1-15-3-/);
+			const revoke = spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stderr || revoke.stdout).toBe(0);
+			expect(sddl(inside)).not.toMatch(/S-1-15-3-/);
+			expect(sddl(outside)).toBe(outsideBefore);
+			expect(sddl(join(outside, "outside.txt"))).toBe(outsideFileBefore);
+		} finally {
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
+	it("lets PowerShell 5.1 normalize and remove under $env:TEMP without listing Packages", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(tmpdir(), `bound-lowbox-actemp-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		const sandbox: ResolvedSandboxConfig = {
+			enabled: true,
+			writablePaths: [],
+			network: "blocked",
+			onUnavailable: "error",
+		};
+		try {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				sandbox,
+				undefined,
+				runId,
+			);
+			const command = [
+				`$d = Join-Path $env:TEMP 'bound-rm-${runId}'`,
+				"New-Item -ItemType Directory -Path (Join-Path $d 'nested') -Force | Out-Null",
+				"Push-Location $env:TEMP; Pop-Location",
+				"try { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop; if (Test-Path -LiteralPath $d) { 'remove=LEFT' } else { 'remove=OK' } } catch { \"remove=ERR $($_.Exception.Message)\" }",
+				"try { Get-ChildItem -LiteralPath \"$env:LOCALAPPDATA\\Packages\" -ErrorAction Stop | Out-Null; 'packages-list=OK' } catch { 'packages-list=DENIED' }",
+			].join("; ");
+			const result = await tool({ command, timeout: 30_000 }, new AbortController().signal, cwd);
+			const text = result.content[1]?.text ?? "";
+			expect(result.isError, text).toBeUndefined();
+			expect(text).not.toMatch(/Access is denied/i);
+			const outcomes = new Set(text.split(/\r?\n/).map((line) => line.trim()));
+			expect(outcomes.has("remove=OK"), text).toBe(true);
+			expect(outcomes.has("packages-list=DENIED"), text).toBe(true);
+		} finally {
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
 	it("confines writes to explicit roots and preserves protected git control surfaces", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
@@ -958,7 +1074,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		};
 		// Capture the spawn path's structured events. `trySandboxedViaLowbox`
 		// swallows the real setup failure into a `null` return, so the refusal the
-		// tool surfaces says only "AppContainer lowbox unavailable" â useless when
+		// tool surfaces says only "AppContainer lowbox unavailable" Ã¢ÂÂ useless when
 		// this fails intermittently on a runner. Folding `lowbox_unavailable`'s
 		// reason into the assertion message is the difference between a
 		// diagnosable flake and a red board with no cause (CI #1136).
@@ -2084,7 +2200,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// handle stays open, so `kill(pid, 0)` kept reporting a dead descendant as
 			// alive and the precondition passed vacuously for weeks. When the probe was
 			// tightened to a real handle wait it reported EXITED ~1s after launch
-			// against a 25s sleep (CI #1155) â the descendant had never been running.
+			// against a 25s sleep (CI #1155) Ã¢ÂÂ the descendant had never been running.
 			//
 			// AppContainer denies child creation outright (CI #1161: Process.Start
 			// returned ERROR_ACCESS_DENIED), so the sandboxed shell cannot construct a
@@ -2116,7 +2232,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// `Set-Content -Value $null` writes an empty line, which Number() turns
 			// into 0. PID 0 is the System Idle Process: `Get-Process -Id 0` SUCCEEDS,
 			// so the liveness probe reported PROBE_ERROR ("Access is denied" from
-			// WaitForExit on Idle) rather than "no such process" â and PROBE_ERROR is
+			// WaitForExit on Idle) rather than "no such process" Ã¢ÂÂ and PROBE_ERROR is
 			// fail-closed to running:true, which let a broken fixture certify itself.
 			// 0 and 4 are System/Idle and can never be our child.
 			expect(

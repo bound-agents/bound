@@ -18,6 +18,7 @@ import {
 	materializeLowboxHelper,
 	parseLowboxFailure,
 	resolveLowboxHelperPath,
+	resetMaterializedHelperForTest,
 	spawnLowbox,
 	userPathReadonlyRoots,
 } from "../tools/lowbox-runtime";
@@ -331,9 +332,97 @@ it("refuses unsupported platforms", () => {
 	);
 });
 
+function helperFixture(): {
+	dir: string;
+	exe: string;
+	sibling: string;
+	embedded: string;
+	out: string;
+} {
+	const dir = mkdtempSync(join(tmpdir(), "lowbox-resolve-"));
+	const exe = join(dir, "boundless.exe");
+	const sibling = join(dir, "bound-lowbox.exe");
+	const embedded = join(dir, "embedded-helper.bin");
+	writeFileSync(sibling, "stale");
+	writeFileSync(embedded, "fresh");
+	return { dir, exe, sibling, embedded, out: join(dir, "materialized") };
+}
+
+it("prefers BOUND_LOWBOX_HELPER over the embedded and sibling helpers", () => {
+	const f = helperFixture();
+	const override = join(f.dir, "override.exe");
+	writeFileSync(override, "override");
+	const previous = process.env.BOUND_LOWBOX_HELPER;
+	process.env.BOUND_LOWBOX_HELPER = override;
+	try {
+		resetMaterializedHelperForTest();
+		expect(
+			resolveLowboxHelperPath({
+				platform: "win32",
+				executablePath: f.exe,
+				embeddedHelper: { path: f.embedded },
+				embeddedHash: "h-env",
+				materializeDir: f.out,
+			}),
+		).toBe(override);
+	} finally {
+		if (previous === undefined) delete process.env.BOUND_LOWBOX_HELPER;
+		else process.env.BOUND_LOWBOX_HELPER = previous;
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("prefers the embedded helper over a stale sibling on every call", () => {
+	const f = helperFixture();
+	const previous = process.env.BOUND_LOWBOX_HELPER;
+	delete process.env.BOUND_LOWBOX_HELPER;
+	try {
+		resetMaterializedHelperForTest();
+		const options = {
+			platform: "win32" as const,
+			executablePath: f.exe,
+			embeddedHelper: { path: f.embedded },
+			embeddedHash: "h-embedded",
+			materializeDir: f.out,
+		};
+		const first = resolveLowboxHelperPath(options);
+		const second = resolveLowboxHelperPath(options);
+		expect(first).toBe(join(f.out, "h-embedded", "bound-lowbox.exe"));
+		expect(second).toBe(first);
+		expect(readFileSync(first, "utf8")).toBe("fresh");
+		rmSync(first);
+		expect(resolveLowboxHelperPath(options)).toBe(first);
+		expect(existsSync(first)).toBe(true);
+	} finally {
+		resetMaterializedHelperForTest();
+		if (previous !== undefined) process.env.BOUND_LOWBOX_HELPER = previous;
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("falls back to the sibling helper when the embedded helper is disallowed", () => {
+	const f = helperFixture();
+	const previous = process.env.BOUND_LOWBOX_HELPER;
+	delete process.env.BOUND_LOWBOX_HELPER;
+	try {
+		resetMaterializedHelperForTest();
+		expect(
+			resolveLowboxHelperPath({
+				platform: "win32",
+				executablePath: f.exe,
+				embeddedHelper: { path: f.embedded },
+				allowEmbedded: false,
+			}),
+		).toBe(f.sibling);
+	} finally {
+		if (previous !== undefined) process.env.BOUND_LOWBOX_HELPER = previous;
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 it("materializes the embedded helper under a content-hash dir and reuses it", () => {
 	const dir = mkdtempSync(join(tmpdir(), "lowbox-embedded-"));
-	// Materialize under a tmpdir base rather than the real home directory Ã¢ÂÂ
+	// Materialize under a tmpdir base rather than the real home directory ÃÂ¢ÃÂÃÂ
 	// the default base writes to ~/.bound, which is unwritable under the
 	// boundless sandbox and pollutes the developer's home dir on every run.
 	const base = join(dir, "lowbox-runtime");
@@ -379,7 +468,7 @@ it("strips the PowerShell 5.1 InitializeDefaultDrives startup line (#359)", asyn
 	).toBe("real\r\n");
 	expect(await readAll(filterPowerShellStartupStderr(streamOf(`${startupNoise}\n`)))).toBe("");
 	const localized =
-		"Fehler beim AusfÃÂ¼hren des Vorgangs InitializeDefaultDrives fÃÂ¼r den Anbieter 'FileSystem'.\n";
+		"Fehler beim AusfÃÂÃÂ¼hren des Vorgangs InitializeDefaultDrives fÃÂÃÂ¼r den Anbieter 'FileSystem'.\n";
 	expect(await readAll(filterPowerShellStartupStderr(streamOf(localized, "after\n")))).toBe(
 		"after\n",
 	);
