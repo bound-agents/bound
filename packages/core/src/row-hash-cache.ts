@@ -4,6 +4,21 @@ import { CryptoHasher } from "bun";
 import { getPkColumn, validateColumnName } from "./change-log.js";
 
 const HASH_EXCLUDED_COLUMNS = new Set(["modified_at"]);
+/**
+ * Tables whose `modified_at` is replicated state rather than bookkeeping. A
+ * `hosts` heartbeat writes only `modified_at`, and peer liveness (`resolveModel`,
+ * `hostinfo`, task eviction, leader election) reads it, so heartbeat-only drift
+ * must change the row hash and the table-state digest (#376).
+ */
+const MODIFIED_AT_STATE_TABLES: ReadonlySet<string> = new Set(["hosts"]);
+/**
+ * Cache-format marker for tables whose hash recipe changed. A cached entry
+ * without its table's marker was written by an older recipe and is treated as a
+ * miss, so a pre-upgrade `hosts` hash that ignored `modified_at` can never mask
+ * heartbeat-only drift. The marker lives only in `row_state_hashes`; callers and
+ * the wire always see the bare hex digest.
+ */
+const CACHE_FORMAT_MARKERS: Readonly<Record<string, string>> = { hosts: "rsh2:" };
 const IN_BATCH_SIZE = 500;
 const logger = createLogger("core", "row-hash-cache");
 let warnedMissingCacheTable = false;
@@ -39,9 +54,9 @@ function utf8Range(pks: readonly string[]): [string, string] {
 	return [first, last];
 }
 
-function canonicalSerialize(row: Record<string, unknown>): string {
+function canonicalSerialize(row: Record<string, unknown>, includeModifiedAt: boolean): string {
 	const keys = Object.keys(row)
-		.filter((key) => !HASH_EXCLUDED_COLUMNS.has(key))
+		.filter((key) => includeModifiedAt || !HASH_EXCLUDED_COLUMNS.has(key))
 		.sort();
 	let out = "{";
 	for (let index = 0; index < keys.length; index++) {
@@ -52,11 +67,29 @@ function canonicalSerialize(row: Record<string, unknown>): string {
 	return `${out}}`;
 }
 
-/** Deterministic state hash shared by cache warming and consistency comparison. */
-export function computeRowStateHash(row: Record<string, unknown>): string {
+/**
+ * Deterministic state hash shared by cache warming and consistency comparison.
+ * `modified_at` is excluded except for tables where it is replicated state
+ * (`hosts`); omitting `table` keeps the table-agnostic recipe.
+ */
+export function computeRowStateHash(row: Record<string, unknown>, table?: SyncedTableName): string {
 	const hasher = new CryptoHasher("sha256");
-	hasher.update(canonicalSerialize(row));
+	hasher.update(
+		canonicalSerialize(row, table !== undefined && MODIFIED_AT_STATE_TABLES.has(table)),
+	);
 	return hasher.digest("hex");
+}
+
+function encodeCachedHash(table: SyncedTableName, hash: string): string {
+	const marker = CACHE_FORMAT_MARKERS[table];
+	return marker === undefined ? hash : `${marker}${hash}`;
+}
+
+/** Returns null for an entry written by an older hash recipe for this table. */
+function decodeCachedHash(table: SyncedTableName, stored: string): string | null {
+	const marker = CACHE_FORMAT_MARKERS[table];
+	if (marker === undefined) return stored;
+	return stored.startsWith(marker) ? stored.slice(marker.length) : null;
 }
 
 export interface CachedRowStateHashes {
@@ -102,7 +135,7 @@ export function getCachedRowStateHashes(
 			const rows = db
 				.query(`SELECT * FROM ${table} WHERE ${pkColumn} IN (${batch.map(() => "?").join(", ")})`)
 				.all(...batch) as Array<Record<string, unknown>>;
-			for (const row of rows) hashes.set(String(row[pkColumn]), computeRowStateHash(row));
+			for (const row of rows) hashes.set(String(row[pkColumn]), computeRowStateHash(row, table));
 		}
 		return { hashes, cacheHitCount: 0, cacheMissCount: uniquePks.length };
 	}
@@ -114,7 +147,11 @@ export function getCachedRowStateHashes(
 				"SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND pk >= ? AND pk <= ? ORDER BY pk ASC",
 			)
 			.all(table, firstPk, lastPk) as Array<{ pk: string; state_hash: string }>;
-		for (const row of cached) if (requested.has(row.pk)) hashes.set(row.pk, row.state_hash);
+		for (const row of cached) {
+			if (!requested.has(row.pk)) continue;
+			const hash = decodeCachedHash(table, row.state_hash);
+			if (hash !== null) hashes.set(row.pk, hash);
+		}
 		for (const pk of uniquePks) if (!hashes.has(pk)) missing.push(pk);
 		const pkColumn = getPkColumn(table);
 		validateColumnName(pkColumn);
@@ -126,11 +163,11 @@ export function getCachedRowStateHashes(
 				.all(...batch) as Array<Record<string, unknown>>;
 			for (const row of rows) {
 				const pk = String(row[pkColumn]);
-				const stateHash = computeRowStateHash(row);
+				const stateHash = computeRowStateHash(row, table);
 				hashes.set(pk, stateHash);
 				db.run(
 					"INSERT INTO row_state_hashes (table_name, pk, state_hash, hashed_at) VALUES (?, ?, ?, ?) ON CONFLICT(table_name, pk) DO UPDATE SET state_hash = excluded.state_hash, hashed_at = excluded.hashed_at",
-					[table, pk, stateHash, new Date().toISOString()],
+					[table, pk, encodeCachedHash(table, stateHash), new Date().toISOString()],
 				);
 			}
 		}

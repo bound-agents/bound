@@ -8,6 +8,7 @@ import {
 	softDelete,
 	updateRow,
 } from "../change-log.js";
+import { computeTableStateDigest } from "../consistency.js";
 import { applyMetricsSchema } from "../metrics-schema.js";
 import { computeRowStateHash, getCachedRowStateHashes } from "../row-hash-cache.js";
 import { applySchema, installRowHashInvalidationTriggers } from "../schema.js";
@@ -221,5 +222,87 @@ describe("row state hash cache", () => {
 			),
 		);
 		db.close();
+	});
+
+	describe("hosts modified_at is replicated state (#376)", () => {
+		const insertHost = (db: Database, siteId: string, modifiedAt: string) =>
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, modified_at, work_spool_capable) VALUES (?, 'h', ?, 1)",
+				[siteId, modifiedAt],
+			);
+		const hostRow = (db: Database, siteId: string) =>
+			db.query("SELECT * FROM hosts WHERE site_id = ?").get(siteId) as Record<string, unknown>;
+
+		test("hosts hashes change on a heartbeat-only modified_at bump; other tables ignore it", () => {
+			const host = { site_id: "s", host_name: "h", modified_at: "2026-12-01T23:00:00.000Z" };
+			const beat = { ...host, modified_at: "2026-12-02T00:00:00.000Z" };
+			expect(computeRowStateHash(host, "hosts")).not.toBe(computeRowStateHash(beat, "hosts"));
+			const memory = { id: "m", value: "v", modified_at: "2026-12-01T23:00:00.000Z" };
+			const touched = { ...memory, modified_at: "2026-12-02T00:00:00.000Z" };
+			expect(computeRowStateHash(memory, "semantic_memory")).toBe(
+				computeRowStateHash(touched, "semantic_memory"),
+			);
+			expect(computeRowStateHash(memory, "semantic_memory")).toBe(computeRowStateHash(memory));
+			expect(computeRowStateHash(host)).toBe(computeRowStateHash(beat));
+		});
+
+		test("cache entries resolve to the table-aware hash and stay unprefixed for non-hosts tables", () => {
+			const db = createCoreTestDb();
+			insertHost(db, "s1", "2026-12-01T23:00:00.000Z");
+			db.run(
+				"INSERT INTO semantic_memory (id, key, value, created_at, modified_at) VALUES ('m1', 'key', 'value', 'now', 'now')",
+			);
+			const cold = getCachedRowStateHashes(db, "hosts", ["s1"]);
+			expect(cold.hashes.get("s1")).toBe(computeRowStateHash(hostRow(db, "s1"), "hosts"));
+			const warm = getCachedRowStateHashes(db, "hosts", ["s1"]);
+			expect(warm.cacheHitCount).toBe(1);
+			expect(warm.hashes.get("s1")).toBe(cold.hashes.get("s1"));
+			getCachedRowStateHashes(db, "semantic_memory", ["m1"]);
+			const stored = db
+				.query("SELECT table_name, state_hash FROM row_state_hashes ORDER BY table_name")
+				.all() as Array<{ table_name: string; state_hash: string }>;
+			expect(stored.find((row) => row.table_name === "hosts")?.state_hash).toBe(
+				`rsh2:${cold.hashes.get("s1")}`,
+			);
+			expect(stored.find((row) => row.table_name === "semantic_memory")?.state_hash).toMatch(
+				/^[0-9a-f]{64}$/,
+			);
+			db.close();
+		});
+
+		test("a pre-upgrade cached hosts hash is a miss, so it cannot mask heartbeat-only drift", () => {
+			const local = createCoreTestDb();
+			const remote = createCoreTestDb();
+			insertHost(local, "msi", "2026-12-01T23:00:27.130Z");
+			insertHost(remote, "msi", "2026-12-02T00:10:00.000Z");
+			// Both replicas carry the old recipe's entry, which ignored modified_at and
+			// so is identical on both sides despite the heartbeat gap.
+			for (const db of [local, remote]) {
+				const legacy = computeRowStateHash(hostRow(db, "msi"));
+				db.run("INSERT INTO row_state_hashes VALUES ('hosts', 'msi', ?, '2026-12-01T23:02:18Z')", [
+					legacy,
+				]);
+			}
+			const localResult = getCachedRowStateHashes(local, "hosts", ["msi"]);
+			const remoteResult = getCachedRowStateHashes(remote, "hosts", ["msi"]);
+			expect(localResult.cacheMissCount).toBe(1);
+			expect(localResult.hashes.get("msi")).not.toBe(remoteResult.hashes.get("msi"));
+			expect(computeTableStateDigest(local, "hosts").digest).not.toBe(
+				computeTableStateDigest(remote, "hosts").digest,
+			);
+			// The miss rewrote the entry in the current format, so the next read hits.
+			expect(getCachedRowStateHashes(local, "hosts", ["msi"]).cacheHitCount).toBe(1);
+			local.close();
+			remote.close();
+		});
+
+		test("a heartbeat UPDATE moves the hosts table-state digest", () => {
+			const db = createCoreTestDb();
+			insertHost(db, "hub", "2026-12-01T23:00:51.553Z");
+			const before = computeTableStateDigest(db, "hosts").digest;
+			db.run("UPDATE hosts SET modified_at = '2026-12-02T00:00:00.000Z' WHERE site_id = 'hub'");
+			expect(computeTableStateDigest(db, "hosts").digest).not.toBe(before);
+			db.close();
+		});
 	});
 });
