@@ -545,14 +545,38 @@ export async function collectGitContext(cwd: string): Promise<string> {
 	}
 }
 
-export async function buildSystemPromptAddition(
+interface SessionPromptOptions {
+	injectContextFiles?: string[];
+	surface?: { type: "terminal" } | { type: "acp"; clientInfo: Implementation };
+}
+
+/**
+ * The two halves of a boundless session's prompt contribution.
+ *
+ * `frozenSessionPrompt` carries the exact `<git-context>` and `<context-files>`
+ * bytes read once at attach. The session declares them frozen explicitly so the
+ * daemon can place them in the cached system prompt; it never has to parse them
+ * back out of free-form prompt text. Undefined when neither block exists.
+ *
+ * `systemPromptAddition` carries everything else (surface line, host, cwd, a
+ * git-unavailable warning, provenance note) and stays in the varying tail.
+ */
+export interface SessionPrompt {
+	systemPromptAddition: string;
+	frozenSessionPrompt?: string;
+	/**
+	 * The combined pre-split text (frozen blocks inline, byte-identical to what
+	 * older daemons received). Sent only to a daemon that does not advertise
+	 * `frozen-session-prompt`.
+	 */
+	legacySystemPromptAddition: string;
+}
+
+export async function buildSessionPrompt(
 	cwd: string,
 	hostname: string,
-	options?: {
-		injectContextFiles?: string[];
-		surface?: { type: "terminal" } | { type: "acp"; clientInfo: Implementation };
-	},
-): Promise<string> {
+	options?: SessionPromptOptions,
+): Promise<SessionPrompt> {
 	// Deliberately no tool enumeration here. The daemon advertises every
 	// registered tool as a JSON schema on each turn (registry + client +
 	// platform, merged in getMergedTools), so a prose list duplicated that
@@ -561,7 +585,11 @@ export async function buildSystemPromptAddition(
 
 	const gitContext = await collectGitContext(cwd);
 	const contextFilesSection = await collectContextFiles(cwd, options?.injectContextFiles);
-	const contextFilesBlock = contextFilesSection ? `${contextFilesSection}\n` : "";
+	// Only the enveloped success block is session-frozen; the plain-text
+	// "Git context: (...)" warning stays with the varying addition.
+	const frozenGitContext = gitContext.startsWith("<git-context") ? gitContext : "";
+	const gitWarningLine = frozenGitContext ? "" : `${gitContext}\n`;
+	const frozenParts = [frozenGitContext, contextFilesSection].filter((part) => part.length > 0);
 
 	// The opening line tells the agent which surface is driving it. Over ACP the
 	// editor renders reads/edits inline (diffs + a follow-along cursor) and gates
@@ -572,9 +600,32 @@ export async function buildSystemPromptAddition(
 			? `You are connected to a boundless session driving an ACP-compatible editor (${options.surface.clientInfo.title ?? options.surface.clientInfo.name} ${options.surface.clientInfo.version}). The editor renders your file reads and edits inline as diffs and follows its cursor to the locations you touch, so you do not need to echo file contents back to describe a change. When you cite a file location, write it as a bare workspace-relative \`path:line\` (optionally \`path:line:col\`) so the editor turns it into a clickable jump target — do NOT wrap it in brackets or use a line range like \`path:120-135\`, which suppresses the link. Tool calls may be gated through the editor's permission modes (ask before each call, auto-accept edits, or bypass).`
 			: "You are connected to a boundless terminal client.";
 
-	return `${surfaceLine}
+	const systemPromptAddition = `${surfaceLine}
+Host: ${hostname}
+Working directory: ${cwd}
+${gitWarningLine}Tool results include provenance metadata showing which host and directory produced them.`;
+
+	const contextFilesBlock = contextFilesSection ? `${contextFilesSection}\n` : "";
+	const legacySystemPromptAddition = `${surfaceLine}
 Host: ${hostname}
 Working directory: ${cwd}
 ${gitContext}
 ${contextFilesBlock}Tool results include provenance metadata showing which host and directory produced them.`;
+
+	return frozenParts.length > 0
+		? {
+				systemPromptAddition,
+				frozenSessionPrompt: frozenParts.join("\n"),
+				legacySystemPromptAddition,
+			}
+		: { systemPromptAddition, legacySystemPromptAddition };
+}
+
+/** The varying half of {@link buildSessionPrompt}. */
+export async function buildSystemPromptAddition(
+	cwd: string,
+	hostname: string,
+	options?: SessionPromptOptions,
+): Promise<string> {
+	return (await buildSessionPrompt(cwd, hostname, options)).systemPromptAddition;
 }

@@ -501,6 +501,7 @@ export function buildCacheMarkers(args: {
 		tokensFor("system") +
 		tokensFor("skill-context") +
 		tokensFor("volatile-prefix") +
+		tokensFor("session-frozen") +
 		tokensFor("tools");
 	// Prefer the placer-supplied positionTokens (set by `coldPathPlaceCacheMarker`,
 	// represents the actual on-wire bytes leading up to the cachePoint) over the

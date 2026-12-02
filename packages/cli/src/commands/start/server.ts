@@ -109,6 +109,7 @@ function resolveThreadClientTools(
 	clientTools: AgentLoopConfig["clientTools"];
 	connectionId: string | undefined;
 	systemPromptAddition: string | undefined;
+	frozenSessionPrompt: string | undefined;
 } {
 	const registered = wsRegistry?.getClientToolsForThread(threadId);
 	const clientTools = registered && registered.size > 0 ? registered : undefined;
@@ -119,6 +120,7 @@ function resolveThreadClientTools(
 			? wsRegistry?.getConnectionForTool(threadId, firstToolName)
 			: undefined,
 		systemPromptAddition: wsRegistry?.getSystemPromptAdditionForThread(threadId),
+		frozenSessionPrompt: wsRegistry?.getFrozenSessionPromptForThread?.(threadId),
 	};
 }
 
@@ -719,10 +721,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// client tool registry. For boundless this includes the frozen cwd,
 						// git context, and injected context-file bodies. For connector/event
 						// surfaces it includes their platform-authored instructions.
-						const { clientTools, connectionId, systemPromptAddition } = resolveThreadClientTools(
-							wsRegistry,
-							seed.parentThreadId,
-						);
+						const { clientTools, connectionId, systemPromptAddition, frozenSessionPrompt } =
+							resolveThreadClientTools(wsRegistry, seed.parentThreadId);
 						const platformInstructions = platformMcpRegistry?.getInstructionsForThread(
 							seed.parentThreadId,
 						);
@@ -737,6 +737,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							connectionId,
 							platform,
 							systemPromptAddition,
+							frozenSessionPrompt,
 							platformInstructions,
 							abortSignal,
 						});
@@ -998,6 +999,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								clientTools: resolvedClientTools,
 								connectionId: resolvedConnectionId,
 								systemPromptAddition,
+								frozenSessionPrompt,
 							} = resolveThreadClientTools(wsRegistry, thread_id);
 
 							// Emit "thinking" status so WebSocket clients (TUI) show thinking indicator
@@ -1035,7 +1037,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 										userId,
 										modelId: activeModelId,
 										activeLoopAbortControllers,
-										agentLoopFactory,
+										// runLocalAgentLoop forwards a fixed field list; layer the
+										// session-frozen prompt onto the config it builds.
+										agentLoopFactory:
+											frozenSessionPrompt === undefined
+												? agentLoopFactory
+												: (loopConfig) => agentLoopFactory({ ...loopConfig, frozenSessionPrompt }),
 										shouldYield,
 										abortSignal,
 										platform,

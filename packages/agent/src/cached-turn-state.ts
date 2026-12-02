@@ -21,6 +21,12 @@ export interface CachedTurnState {
 	 * cached-state fixtures.
 	 */
 	assemblyNowMs?: number;
+	/**
+	 * Session-frozen prompt bytes baked into `systemPrompt` (boundless
+	 * git-context + context-files). Any change, including appearing or being
+	 * cleared, triggers the cold path. Undefined when the session sent none.
+	 */
+	frozenSessionPrompt?: string;
 	/** Hash of tool definitions — change triggers cold path */
 	toolFingerprint: string;
 	/**

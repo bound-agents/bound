@@ -201,6 +201,12 @@ export interface ClientToolResolver {
 	getClientToolsForThread(threadId: string): AgentLoopConfig["clientTools"];
 	getConnectionForTool(threadId: string, toolName: string): string | undefined;
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
+	/**
+	 * Session-frozen prompt bytes (boundless git-context + context-files) the
+	 * live session declared for this thread. Optional for resolvers that
+	 * predate the field.
+	 */
+	getFrozenSessionPromptForThread?(threadId: string): string | undefined;
 }
 
 export class RelayProcessor {
@@ -2638,6 +2644,10 @@ export class RelayProcessor {
 			const sessionSysPrompt = this.wsRegistry.getSystemPromptAdditionForThread(req.threadId);
 			if (sessionSysPrompt !== undefined) {
 				loopConfig.systemPromptAddition = sessionSysPrompt;
+			}
+			const frozenSessionPrompt = this.wsRegistry.getFrozenSessionPromptForThread?.(req.threadId);
+			if (frozenSessionPrompt !== undefined) {
+				loopConfig.frozenSessionPrompt = frozenSessionPrompt;
 			}
 		}
 

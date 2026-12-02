@@ -162,6 +162,16 @@ repository-scoped base file. When `AGENTS.md` is present, `CLAUDE.md` is skipped
 `AGENTS.local.md` similarly takes precedence over `CLAUDE.local.md`). Context files are loaded
 once at session start.
 
+The git context and context files read at attach are held frozen for the session. Against a
+daemon that advertises the `frozen-session-prompt` capability, `boundless` sends those exact
+`<git-context>` and `<context-files>` bytes as a separate session-frozen field, and the daemon
+places them in the cached system prompt; the surface line, host, working directory, and a
+`Git context: (...)` warning for a non-repository directory stay in the per-turn tail. Against an
+older daemon that sends no capability frame, `boundless` falls back to the previous combined
+addition, with both blocks inline. The capability is negotiated again on every connection, so a
+reconnect to a different daemon build never reuses the previous connection's answer. Either way
+the blocks appear in the prompt exactly once.
+
 #### Subtree guidance
 
 Instruction files below the working directory reach the agent when it first reads from their

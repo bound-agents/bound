@@ -49,6 +49,8 @@ import {
 	formatFileAttachment,
 	getTraceExporter,
 	reExportSpans,
+	SESSION_CAPABILITIES_FRAME,
+	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
 } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import type { ServerWebSocket } from "bun";
@@ -109,6 +111,8 @@ const sessionConfigureSchema = z.object({
 		}),
 	),
 	systemPromptAddition: z.string().optional(),
+	/** Session-frozen prompt bytes (boundless git-context + context-files). */
+	frozenSessionPrompt: z.string().optional(),
 });
 
 // ContentBlock variants accepted from clients on the prompt + tool:result
@@ -224,6 +228,9 @@ interface ClientConnection {
 	>;
 	systemPromptAddition: string | undefined;
 	threadSystemPromptAdditions: Map<string, string>;
+	/** Session-frozen prompt bytes from the latest session:configure, if any. */
+	frozenSessionPrompt: string | undefined;
+	threadFrozenSessionPrompts: Map<string, string>;
 	/**
 	 * Epoch ms of the last inbound WS message on this connection (any type,
 	 * including the application-level heartbeat). The liveness sweep compares
@@ -263,6 +270,8 @@ export interface ConnectionRegistry {
 	getConnectionForTool(threadId: string, toolName: string): string | undefined;
 	/** Get systemPromptAddition for a thread from the first subscribed connection that has one */
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
+	/** Get the session-frozen prompt for a thread from the first subscribed connection that has one */
+	getFrozenSessionPromptForThread(threadId: string): string | undefined;
 }
 
 export interface WebSocketHandlerConfig {
@@ -476,6 +485,17 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			conn.threadSystemPromptAdditions.clear();
 		}
 
+		// Same replace-or-clear semantics for the session-frozen prompt: a
+		// reconfigure that omits it clears it, so the loop sees the change and
+		// drops warm reuse built over the old bytes.
+		conn.frozenSessionPrompt = msg.frozenSessionPrompt;
+		conn.threadFrozenSessionPrompts.clear();
+		if (msg.frozenSessionPrompt !== undefined) {
+			for (const threadId of conn.subscriptions) {
+				conn.threadFrozenSessionPrompts.set(threadId, msg.frozenSessionPrompt);
+			}
+		}
+
 		// Update tool-bearing client-session affinity rows for all subscribed
 		// threads. A plain web UI subscribes to receive message/status events but
 		// registers no client tools, so it must not pin inference to its host; a
@@ -511,6 +531,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		if (conn.systemPromptAddition !== undefined) {
 			conn.threadSystemPromptAdditions.set(msg.thread_id, conn.systemPromptAddition);
+		}
+		if (conn.frozenSessionPrompt !== undefined) {
+			conn.threadFrozenSessionPrompts.set(msg.thread_id, conn.frozenSessionPrompt);
 		}
 
 		// Re-deliver in case session:configure happened before thread:subscribe
@@ -548,6 +571,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		clearClientSession(conn, msg.thread_id);
 
 		conn.threadSystemPromptAdditions.delete(msg.thread_id);
+		conn.threadFrozenSessionPrompts.delete(msg.thread_id);
 	}
 
 	/**
@@ -585,6 +609,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 			other.subscriptions.delete(threadId);
 			other.threadSystemPromptAdditions.delete(threadId);
+			other.threadFrozenSessionPrompts.delete(threadId);
 			clearClientSession(other, threadId);
 
 			if (ws.readyState === 1) {
@@ -1669,6 +1694,18 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 			return undefined;
 		},
+
+		getFrozenSessionPromptForThread(threadId: string): string | undefined {
+			for (const [, conn] of clients) {
+				if (conn.subscriptions.has(threadId)) {
+					const frozen = conn.threadFrozenSessionPrompts.get(threadId);
+					if (frozen !== undefined) {
+						return frozen;
+					}
+				}
+			}
+			return undefined;
+		},
 	};
 
 	eventBus.on("message:created", handleMessageCreated);
@@ -1774,10 +1811,21 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				clientTools: new Map(),
 				systemPromptAddition: undefined,
 				threadSystemPromptAdditions: new Map(),
+				frozenSessionPrompt: undefined,
+				threadFrozenSessionPrompts: new Map(),
 				lastSeenAt: Date.now(),
 				heartbeatSeen: false,
 			};
 			clients.set(ws, conn);
+			// Advertise optional session:configure fields this daemon understands.
+			// An older client ignores the unknown frame type; a newer client sends
+			// the split frozen/varying prompt only after seeing it.
+			ws.send(
+				JSON.stringify({
+					type: SESSION_CAPABILITIES_FRAME,
+					capabilities: [SESSION_CAPABILITY_FROZEN_SESSION_PROMPT],
+				}),
+			);
 		},
 
 		message(ws: ServerWebSocket<unknown>, rawMessage: string | Buffer): void {

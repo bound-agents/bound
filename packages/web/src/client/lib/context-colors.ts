@@ -22,6 +22,9 @@ export const SECTION_COLORS: Record<string, string> = {
 	// red block. The deeper hue also reads visually as "denser, more durable",
 	// which matches the cache-stability semantics.
 	"volatile-prefix": "var(--accent-2)",
+	// Session-frozen boundless git-context + context-files: cached with the
+	// system prefix, per-session rather than cross-thread.
+	"session-frozen": "var(--accent-2)",
 	"volatile-tail": "var(--line-N)",
 	"volatile-other": "var(--line-N)",
 	scratchpad: "var(--ink-3)",

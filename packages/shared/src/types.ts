@@ -1154,6 +1154,8 @@ export interface ContextDebugInfo {
 	 *   `truncationTargetTokens` even after in-place compaction fired (or
 	 *   none was applicable).
 	 * - `"no-history"` — `noHistory` task threads always cold-assemble.
+	 * - `"session-prompt-change"` — the session-frozen prompt bytes changed,
+	 *   appeared, or were cleared since the cached turn state was built.
 	 *
 	 * Warm-side reasons:
 	 * - `"warm-eligible"` — warm path ran to completion within budget.
@@ -1164,6 +1166,7 @@ export interface ContextDebugInfo {
 		| "no-stored-state"
 		| "cache-expired"
 		| "tool-change"
+		| "session-prompt-change"
 		| "orphaned-tool-call"
 		| "purge-message"
 		| "budget-exceeded"
@@ -1415,3 +1418,17 @@ export type YardExecutionEvent = {
 	summary?: string;
 	tool_call_id?: string;
 };
+
+/**
+ * Daemon → client WebSocket capability frame (`session:capabilities`), sent
+ * once when a client connection opens. A client gates newer `session:configure`
+ * fields on it; a daemon that sends no frame is treated as advertising nothing.
+ */
+export const SESSION_CAPABILITIES_FRAME = "session:capabilities";
+
+/**
+ * The daemon accepts `session:configure.frozenSessionPrompt` and places it in the
+ * cached system prompt. Without it, a client sends the legacy combined
+ * `systemPromptAddition` (git-context and context-files inline).
+ */
+export const SESSION_CAPABILITY_FROZEN_SESSION_PROMPT = "frozen-session-prompt";

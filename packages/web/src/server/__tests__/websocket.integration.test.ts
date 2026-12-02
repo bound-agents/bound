@@ -27,8 +27,10 @@ async function waitForNoWebSocketMessages(
 	quietMs = 20,
 ): Promise<void> {
 	await Bun.sleep(quietMs);
-	if (messages.length > 0) {
-		throw new Error(`Expected no ${description}; received: ${JSON.stringify(messages)}`);
+	// The per-connection capability frame sent on open is not thread traffic.
+	const threadMessages = messages.filter((m) => m.type !== "session:capabilities");
+	if (threadMessages.length > 0) {
+		throw new Error(`Expected no ${description}; received: ${JSON.stringify(threadMessages)}`);
 	}
 }
 
