@@ -3,7 +3,12 @@ import type { ModelRouter } from "@bound/llm";
 import type { McpConfig, StatusForwardPayload, TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
 import type { MountableFs } from "just-bash";
-import type { EmitToolCancel, RequestConsistency } from "../lib/handler-types";
+import type {
+	EmitToolCancel,
+	ForceSyncReconnect,
+	RefreshModelsDev,
+	RequestConsistency,
+} from "../lib/handler-types";
 import { createAdvisoriesRoutes } from "./advisories";
 import { createAgentNameRoutes } from "./agent-name";
 import { createConnectorsRoutes } from "./connectors";
@@ -56,6 +61,16 @@ export interface RoutesConfig {
 	activeLoops?: Set<string>;
 	emitToolCancel?: EmitToolCancel;
 	requestConsistency?: RequestConsistency;
+	/**
+	 * Operator sync reconnect (#377): cycles this spoke's hub WebSocket via
+	 * `WsSyncClient.forceReconnect('operator')`. Backs `POST /api/status/sync-reconnect`.
+	 */
+	forceSyncReconnect?: ForceSyncReconnect;
+	/**
+	 * Operator models.dev refresh (#372). Backs `POST /api/status/catalog-refresh`.
+	 * Absent when models.dev is disabled or no model router was built.
+	 */
+	refreshModelsDev?: RefreshModelsDev;
 	/**
 	 * Live sandbox cluster filesystem reference. When present, exposes
 	 * `/api/sandbox/file` for arbitrary path read/write — used by the
@@ -163,6 +178,10 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			undefined,
 			emitToolCancel,
 			requestConsistency,
+			{
+				forceSyncReconnect: config.forceSyncReconnect,
+				refreshModelsDev: config.refreshModelsDev,
+			},
 		),
 		tasks: createTasksRoutes(db),
 		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),

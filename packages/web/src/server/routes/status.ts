@@ -26,7 +26,12 @@ import {
 	type TypedEventEmitter,
 } from "@bound/shared";
 import { Hono } from "hono";
-import type { EmitToolCancel, RequestConsistency } from "../lib/handler-types";
+import type {
+	EmitToolCancel,
+	ForceSyncReconnect,
+	RefreshModelsDev,
+	RequestConsistency,
+} from "../lib/handler-types";
 import {
 	collectSupply,
 	disambiguateDisplayNames,
@@ -66,6 +71,12 @@ export function createStatusRoutes(
 	logger?: ReturnType<typeof createLogger>,
 	emitToolCancel?: EmitToolCancel,
 	requestConsistency?: RequestConsistency,
+	operatorActions?: {
+		/** #377: cycle the spoke's hub socket without a daemon restart. */
+		forceSyncReconnect?: ForceSyncReconnect;
+		/** #372: force a models.dev refresh and re-run the readiness gate. */
+		refreshModelsDev?: RefreshModelsDev;
+	},
 ) {
 	const log = logger ?? createLogger("@bound/web", "status");
 	const app = new Hono()
@@ -365,6 +376,65 @@ export function createStatusRoutes(
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json({ error: "Consistency check failed", details: message }, 500);
+			}
+		})
+
+		// POST /sync-reconnect — operator escape hatch for a partially wedged hub
+		// session (#377). Cycles the WebSocket through WsSyncClient.forceReconnect;
+		// the reconnect's own handleOpen re-drains the changelog and schedules the
+		// reconnect backfill, so no separate backfill starts here.
+		.post("/sync-reconnect", (c) => {
+			const action = operatorActions?.forceSyncReconnect;
+			if (!action) {
+				return c.json(
+					{ error: "Sync reconnect not available on this host", reason: "no_client" },
+					503,
+				);
+			}
+			try {
+				const outcome = action();
+				if (outcome.ok) return c.json({ result: outcome.result }, 202);
+				const status = outcome.reason === "hub_role" ? 409 : 503;
+				return c.json({ error: outcome.message, reason: outcome.reason }, status);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Sync reconnect failed", details: message }, 500);
+			}
+		})
+
+		// POST /catalog-refresh — force a conditional models.dev refresh and re-run
+		// the R-MC4 readiness gate without a restart (#372). The action awaits the
+		// coalesced resolve → gate → apply → advertise pass; a failed pass is a
+		// 500, because `not_ready` would otherwise report stale readiness as fresh.
+		.post("/catalog-refresh", async (c) => {
+			const action = operatorActions?.refreshModelsDev;
+			if (!action) {
+				return c.json(
+					{ error: "models.dev refresh not available (models_dev disabled or no model router)" },
+					503,
+				);
+			}
+			try {
+				const result = await action();
+				const body = {
+					status: result.status,
+					fetched_at: result.fetchedAt,
+					not_ready: result.notReady,
+				};
+				if (!result.catalogPass.ok) {
+					return c.json(
+						{
+							error: "Catalog resolve/gate/apply/advertise pass failed",
+							details: result.catalogPass.error,
+							...body,
+						},
+						500,
+					);
+				}
+				return c.json(body);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "models.dev refresh failed", details: message }, 500);
 			}
 		});
 

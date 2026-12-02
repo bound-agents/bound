@@ -7,7 +7,7 @@ export type { StartArgs } from "./bootstrap.js";
 export { buildMcpToolDefinitions } from "./mcp.js";
 
 import type { MCPServerConfig } from "@bound/agent";
-import { HandleMessageTracker } from "@bound/agent";
+import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
@@ -26,6 +26,7 @@ import {
 } from "./inference.js";
 import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
+import { createSyncReconnectAction } from "./operator-actions.js";
 import { initRelay } from "./relay.js";
 import { initSandbox } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
@@ -241,7 +242,7 @@ async function bootNode(
 		});
 
 	// Phase 4: Model router and inference setup
-	const { modelRouter, modelsDevRefresh, modelsDevCache } = await initInference(
+	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await initInference(
 		appContext,
 		commandContext,
 		{ configDir },
@@ -283,10 +284,17 @@ async function bootNode(
 	// Initialize wsClient reference for SIGHUP callback
 	let wsClient: {
 		close: () => void;
+		forceReconnect: (reason?: string) => "cycling" | "dialing" | "in_progress" | "stopped";
 		updateReconnectConfig: (max?: number) => void;
 		updateBackpressureLimit: (limit?: number) => void;
 		updateBackfillInterval: (seconds?: number) => void;
 	} | null = null;
+	// #377 operator reconnect. Late-bound: the web server starts before Phase 8
+	// creates wsClient, so the action reads the live reference per call.
+	const forceSyncReconnect = createSyncReconnectAction({
+		role: () => resolveTopologyRole(appContext.optionalConfig),
+		client: () => wsClient,
+	});
 
 	// Phase 6: Agent loop factory
 	if (!modelRouter) {
@@ -309,6 +317,8 @@ async function bootNode(
 					clusterFsObj,
 					relayProcessor,
 					oauthMcpBridge: mcpOAuth?.bridge ?? null,
+					forceSyncReconnect,
+					...(refreshModelsDev && { refreshModelsDev }),
 					ports: {
 						syncPort: options.syncPort,
 						webPort: options.webPort,

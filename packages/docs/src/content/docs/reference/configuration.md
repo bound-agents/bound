@@ -176,6 +176,17 @@ catalog every 24 hours.
 | `url` | url | `https://models.dev/api.json` | Catalog endpoint. Point at a private mirror when the public host is unreachable. |
 | `refresh_interval_ms` | duration | `24h` | Background refresh cadence. Refreshes send `If-None-Match` with the cached `ETag`; a `304` keeps the existing snapshot. |
 
+Startup, periodic, and operator refreshes share one queue, so only one fetch runs at a time and a
+refresh requested during a fetch joins one follow-up fetch. When a refresh lands a changed snapshot,
+the host re-resolves its catalog, re-runs the readiness gate, and re-advertises its models without a
+restart, so a backend that started unready for want of a `max_context` becomes routable as soon as
+`models.dev` lists it. `boundctl catalog-refresh` forces a refresh and always re-runs the gate, even
+on a `304`; see [Refresh the model catalog](/bound/guides/cli-operations/#refresh-the-model-catalog).
+The shared queue, the re-resolution on a changed snapshot, and the `catalog-refresh` route belong to
+the daemon process: a host picks them up when `bound` restarts from a build that has them, not when
+the binaries are installed. After that restart, refreshes and `boundctl catalog-refresh` need no
+further restart.
+
 A failed fetch never blocks startup: the host falls back to its cached snapshot,
 or to local config and provider APIs alone when no cache exists. A backend whose
 `max_context` is unresolved across all three layers (local config, provider

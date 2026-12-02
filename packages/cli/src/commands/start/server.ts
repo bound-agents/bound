@@ -84,7 +84,7 @@ import {
 	wsSchema,
 } from "@bound/shared";
 import type { KeyManager } from "@bound/sync";
-import type { OauthMcpResolverBridge } from "@bound/web";
+import type { ForceSyncReconnect, OauthMcpResolverBridge, RefreshModelsDev } from "@bound/web";
 import { createSyncServer, createWebServer } from "@bound/web";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler";
@@ -377,6 +377,10 @@ export interface ServerDeps {
 	 * host with no oauth-configured MCP server.
 	 */
 	oauthMcpBridge?: OauthMcpResolverBridge | null;
+	/** #377 operator sync reconnect, forwarded to `POST /api/status/sync-reconnect`. */
+	forceSyncReconnect?: ForceSyncReconnect;
+	/** #372 operator models.dev refresh, forwarded to `POST /api/status/catalog-refresh`. */
+	refreshModelsDev?: RefreshModelsDev;
 	/**
 	 * Co-location token accessor (R-MO27b LEG A). Forwarded to the web server so the
 	 * MCP-Apps proxy attaches the owner's OAuth token at this host's fetch edge for a
@@ -436,6 +440,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		getMcpAppAccessToken,
 		ports,
 		scanIntervals,
+		forceSyncReconnect,
+		refreshModelsDev,
 	} = deps;
 
 	// Wire the factory into the relay processor so process relays run with full sandbox + tools.
@@ -541,6 +547,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			statusForwardCache,
 			activeLoops: threadExecutor.activeThreads as Set<string>,
 			requestConsistency: (tables: string[]) => wsTransportHolder.requestConsistency(tables),
+			...(forceSyncReconnect && { forceSyncReconnect }),
+			...(refreshModelsDev && { refreshModelsDev }),
 			handleMessageTracker,
 			clusterFs: clusterFsObj?.fs ?? null,
 			modelRouter,

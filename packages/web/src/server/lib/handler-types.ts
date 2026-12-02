@@ -18,3 +18,30 @@ export type RequestConsistency = (
 export interface HandleMessageTracker {
 	closeDispatch(callId: string, status?: "ok" | "error", reason?: string): void;
 }
+
+/**
+ * Outcome of the operator sync reconnect (#377). `ok` results mirror
+ * `WsSyncClient.forceReconnect`: `cycling` (open socket closing, dials at once),
+ * `dialing` (no socket existed; backoff cancelled), `in_progress` (a dial or a
+ * forced cycle is already under way, so nothing new started). Failures name why
+ * no reconnect was attempted.
+ */
+export type SyncReconnectOutcome =
+	| { ok: true; result: "cycling" | "dialing" | "in_progress" }
+	| { ok: false; reason: "hub_role" | "no_client" | "stopped"; message: string };
+
+export type ForceSyncReconnect = () => SyncReconnectOutcome;
+
+/** Result of the operator `models.dev` refresh (#372). */
+export interface ModelsDevRefreshResult {
+	status: "updated" | "not-modified" | "error" | "disabled" | "stopped";
+	fetchedAt: string | null;
+	notReady: string[];
+	/**
+	 * Outcome of the catalog resolve → gate → apply → advertise pass the
+	 * refresh awaited. A failure means `notReady` may describe stale readiness.
+	 */
+	catalogPass: { ok: true } | { ok: false; error: string };
+}
+
+export type RefreshModelsDev = () => Promise<ModelsDevRefreshResult>;
