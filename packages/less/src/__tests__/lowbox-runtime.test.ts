@@ -333,7 +333,7 @@ it("refuses unsupported platforms", () => {
 
 it("materializes the embedded helper under a content-hash dir and reuses it", () => {
 	const dir = mkdtempSync(join(tmpdir(), "lowbox-embedded-"));
-	// Materialize under a tmpdir base rather than the real home directory â
+	// Materialize under a tmpdir base rather than the real home directory Ã¢ÂÂ
 	// the default base writes to ~/.bound, which is unwritable under the
 	// boundless sandbox and pollutes the developer's home dir on every run.
 	const base = join(dir, "lowbox-runtime");
@@ -379,7 +379,7 @@ it("strips the PowerShell 5.1 InitializeDefaultDrives startup line (#359)", asyn
 	).toBe("real\r\n");
 	expect(await readAll(filterPowerShellStartupStderr(streamOf(`${startupNoise}\n`)))).toBe("");
 	const localized =
-		"Fehler beim AusfÃ¼hren des Vorgangs InitializeDefaultDrives fÃ¼r den Anbieter 'FileSystem'.\n";
+		"Fehler beim AusfÃÂ¼hren des Vorgangs InitializeDefaultDrives fÃÂ¼r den Anbieter 'FileSystem'.\n";
 	expect(await readAll(filterPowerShellStartupStderr(streamOf(localized, "after\n")))).toBe(
 		"after\n",
 	);
@@ -406,52 +406,55 @@ it("keeps stderr verbatim when the first line is something else (#359)", async (
 	expect(filterPowerShellStartupStderr(null)).toBeNull();
 });
 
-it("wraps stderr only for Windows PowerShell 5.1, not pwsh or cmd (#359)", async () => {
-	const { EventEmitter } = await import("node:events");
-	const { PassThrough } = await import("node:stream");
-	const previousHelper = process.env.BOUND_LOWBOX_HELPER;
-	process.env.BOUND_LOWBOX_HELPER = process.execPath;
-	const run = async (command: string) => {
-		const stderr = new PassThrough();
-		const control = new PassThrough();
-		const child = Object.assign(new EventEmitter(), {
-			pid: 1,
-			stdout: new PassThrough(),
-			stderr,
-			stdio: [null, null, null, control],
-			kill: () => true,
-		});
-		const fake = (() => {
-			queueMicrotask(() => {
-				control.write('{"ok":true,"pid":7}\n');
-				stderr.end(`${startupNoise}\r\nkept\r\n`);
+it.skipIf(process.platform !== "win32")(
+	"wraps stderr only for Windows PowerShell 5.1, not pwsh or cmd (#359)",
+	async () => {
+		const { EventEmitter } = await import("node:events");
+		const { PassThrough } = await import("node:stream");
+		const previousHelper = process.env.BOUND_LOWBOX_HELPER;
+		process.env.BOUND_LOWBOX_HELPER = process.execPath;
+		const run = async (command: string) => {
+			const stderr = new PassThrough();
+			const control = new PassThrough();
+			const child = Object.assign(new EventEmitter(), {
+				pid: 1,
+				stdout: new PassThrough(),
+				stderr,
+				stdio: [null, null, null, control],
+				kill: () => true,
 			});
-			return child;
-		}) as never;
-		const result = await spawnLowbox(
-			"x",
-			"C:\\w",
-			"C:\\w",
-			{ ...shell, command },
-			sandbox as never,
-			undefined,
-			{ spawn: fake },
+			const fake = (() => {
+				queueMicrotask(() => {
+					control.write('{"ok":true,"pid":7}\n');
+					stderr.end(`${startupNoise}\r\nkept\r\n`);
+				});
+				return child;
+			}) as never;
+			const result = await spawnLowbox(
+				"x",
+				"C:\\w",
+				"C:\\w",
+				{ ...shell, command },
+				sandbox as never,
+				undefined,
+				{ spawn: fake },
+			);
+			return readAll(result.stderr);
+		};
+		expect(await run("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")).toBe(
+			"kept\r\n",
 		);
-		return readAll(result.stderr);
-	};
-	expect(await run("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")).toBe(
-		"kept\r\n",
-	);
-	expect(await run("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toContain(
-		"InitializeDefaultDrives",
-	);
-	try {
-		expect(await run("C:\\Windows\\System32\\cmd.exe")).toContain("InitializeDefaultDrives");
-	} finally {
-		if (previousHelper === undefined) delete process.env.BOUND_LOWBOX_HELPER;
-		else process.env.BOUND_LOWBOX_HELPER = previousHelper;
-	}
-});
+		expect(await run("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toContain(
+			"InitializeDefaultDrives",
+		);
+		try {
+			expect(await run("C:\\Windows\\System32\\cmd.exe")).toContain("InitializeDefaultDrives");
+		} finally {
+			if (previousHelper === undefined) delete process.env.BOUND_LOWBOX_HELPER;
+			else process.env.BOUND_LOWBOX_HELPER = previousHelper;
+		}
+	},
+);
 
 it.skipIf(process.platform !== "win32")(
 	"resolves user-level git config path targets in the native helper (#360)",
