@@ -265,6 +265,12 @@ export interface HostModelEntry {
 	cache_ttl?: string;
 	/** Bound-side reasoning transport selected by this host's backend config. */
 	thinking_mode?: "tool";
+	/**
+	 * Reasoning surface this route applies: `supported` is false when the
+	 * serving host would suppress every effort, `effort_values` the resolved
+	 * ladder. Absent on older advertisements; a requester then sends no effort.
+	 */
+	reasoning?: { supported: boolean; effort_values?: string[] };
 	capabilities?: {
 		streaming?: boolean;
 		tool_use?: boolean;

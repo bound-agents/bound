@@ -8,7 +8,7 @@ import {
 	listAgentsForToolView,
 	updateRow,
 } from "@bound/core";
-import type { Agent } from "@bound/shared";
+import { type Agent, REASONING_EFFORT_LEVELS } from "@bound/shared";
 import { z } from "zod";
 import { extractAssistantText } from "../agent-loop-utils";
 import { loadAgentName } from "../agent-name";
@@ -81,6 +81,12 @@ const auxSchema = z.object({
 		.optional()
 		.describe(
 			"Override the definition's model_hint for this invocation only (for invoke). Same rule: a logical model name or role/alias, not a provider-specific backend id.",
+		),
+	effort: z
+		.enum(REASONING_EFFORT_LEVELS)
+		.optional()
+		.describe(
+			"Reasoning effort for this invocation only (for invoke). Overrides the cluster's routing.model_efforts and routing.default_effort; the executing host still clamps it to what the model supports.",
 		),
 	background: z
 		.boolean()
@@ -381,6 +387,9 @@ async function handleInvoke(
 	const seedMetadata: Record<string, unknown> = {
 		sender_role: "main",
 		...(agentName ? { user_name: agentName } : {}),
+		// The invocation effort rides the durable seed so a background run (or
+		// its post-restart recovery) applies the same value the caller asked for.
+		...(input.effort !== undefined ? { effort: input.effort } : {}),
 	};
 	if (input.background && callId) {
 		seedMetadata.background_parent = {
@@ -450,6 +459,7 @@ async function handleInvoke(
 				agentId: agent.id,
 				persona: agent.persona,
 				modelHint: input.model ?? agent.model_hint ?? null,
+				...(input.effort !== undefined && { effort: input.effort }),
 				allowlistedTools,
 				instructions: input.instructions,
 				userId: parentInfo.user_id,

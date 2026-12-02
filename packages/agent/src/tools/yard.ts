@@ -723,8 +723,15 @@ function createYardHost(
 				async () => {
 					if (!ctx.modelRouter) throw new Error("yard has no model router wired on this host");
 					const modelRouter = ctx.modelRouter as ModelRouter;
+					// infer()'s `effort` is the explicit-invocation level (§5.6). A local
+					// route resolves it here; a remote route forwards it through
+					// createRelayBackend, which gates it against the selected route's
+					// advertised reasoning surface before the payload is written.
+					const effortPrefs =
+						request.effort !== undefined ? { effort: { explicit: request.effort } } : {};
 					let resolution = resolveModel(model, modelRouter, ctx.db, ctx.siteId, undefined, {
 						claimTrial: true,
+						...effortPrefs,
 					});
 					if (resolution.kind === "error" && resolution.reason === "transient-unavailable") {
 						// A known model with no eligible route right now (every route in backoff,
@@ -736,6 +743,7 @@ function createYardHost(
 							resolve: () =>
 								resolveModel(model, modelRouter, ctx.db, ctx.siteId, undefined, {
 									claimTrial: true,
+									...effortPrefs,
 								}),
 							timeoutMs: Math.min(
 								MAX_MODEL_RECONNECT_WAIT_MS,
@@ -796,6 +804,7 @@ function createYardHost(
 								: requested;
 
 						const prompt = parts.join("\n\n");
+						const inferEffort = resolution.kind === "local" ? resolution.effort : request.effort;
 						const retries = request.schema === undefined ? 0 : (request.schema_retries ?? 1);
 						const maxAttempts = 1 + retries;
 						const effectSpan = trace.getActiveSpan();
@@ -808,6 +817,7 @@ function createYardHost(
 								threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
 								messages: [{ role: "user", content }],
 								max_tokens: maxTokens,
+								...(inferEffort !== undefined && { effort: inferEffort }),
 								signal: scope.abort.signal,
 							});
 							// The first stream takes ownership of the claim; withRouteTrialSettlement

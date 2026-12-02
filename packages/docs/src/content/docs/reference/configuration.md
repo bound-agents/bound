@@ -121,7 +121,7 @@ An empty `backends` array is valid for a hub-only node that relays all inference
 | `price` | function | absent | Optional `price(turn)` callback returning this turn's USD cost. Highest-precedence pricing source: it overrides the static `price_per_m_*` fields, provider pricing, and `models.dev`. It runs in the bounded evaluator and receives the turn's usage and static prices. Candidate evaluation and validation errors reject startup or reload; an error in a runtime-only branch falls back to the static/derived pricing. |
 | `capabilities` | capabilities override | absent | Force capability flags (see below). |
 | `thinking` | thinking config | absent | Extended-thinking / reasoning config (see below). |
-| `effort` | string (non-empty) | absent | Provider-validated reasoning depth. Common Anthropic and Bedrock Converse values are `low`, `medium`, `high`, `xhigh`, and `max`; other providers may support different values. An `effort` a model does not list is clamped to the nearest value it does, using the resolved reasoning ladder; with no resolved ladder the value is forwarded for the driver to accept or drop. Inherited from the top-level `defaults.effort` when unset here. |
+| `effort` | string (non-empty) | absent | Provider-validated reasoning depth. Common Anthropic and Bedrock Converse values are `low`, `medium`, `high`, `xhigh`, and `max`; other providers may support different values. An `effort` a model does not list is clamped to the nearest value it does, using the resolved reasoning ladder; with no resolved ladder the value is forwarded for the driver to accept or drop. Inherited from the top-level `defaults.effort` when unset here. At runtime the [`routing.model_efforts` and `routing.default_effort`](#routingdefault_effort-and-routingmodel_efforts) rows take precedence over this value, and an explicit per-invocation effort takes precedence over both; the winning value still passes the reasoning gates and ladder clamp. |
 | `max_output_tokens` | int > 0 | absent | Optional override of the per-backend output-token cap, applied as the lower of this value and the default limit. Normally resolved automatically from the provider's discovery API, then `models.dev`; set it to cap output below what those sources report, or for a model neither source knows. A resolved (non-override) value larger than 25% of the resolved context window is capped at 25%, because context management reserves the output limit out of the window; an explicit override here is always respected. |
 | `system_prompt_suffix` | string | absent | Text appended to the system prompt only when this backend serves the turn. |
 | `cache_ttl` | enum `5m`\|`1h` | absent (`5m`) | Prompt-cache TTL hint. Unsupported `1h` hints fall back to `5m`. |
@@ -199,7 +199,7 @@ entry.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `effort` | string (non-empty) | absent | Default reasoning depth for backends that set no `effort`. Clamped per-model to the nearest listed value, same as a per-backend `effort`. |
+| `effort` | string (non-empty) | absent | Default reasoning depth for backends that set no `effort`. Clamped per-model to the nearest listed value, same as a per-backend `effort`. At runtime the [`routing.model_efforts` and `routing.default_effort`](#routingdefault_effort-and-routingmodel_efforts) rows take precedence over this value, and an explicit per-invocation effort takes precedence over both; the winning value still passes the reasoning gates and ladder clamp. |
 | `cache_ttl` | enum `5m`\|`1h` | absent | Default prompt-cache TTL hint for backends that set no `cache_ttl`. |
 
 `thinking` is deliberately not a `defaults` field: the `thinking` shapes are
@@ -823,6 +823,44 @@ Names must be non-empty and must not contain `@` (reserved for `logical@RouteId`
 backend or advertised-entry id always beats an alias of the same name (see
 [Expanded ids and existing references](#expanded-ids-and-existing-references) for the full resolution
 order). Because the map is replicated, every host agrees on what each name means.
+
+### `routing.default_effort` and `routing.model_efforts`
+
+Two replicated, cluster-wide rows change reasoning effort at runtime, with no `model_backends` edit
+and no restart:
+
+- `routing.default_effort` is a JSON string, the cluster default effort.
+- `routing.model_efforts` is a JSON object mapping logical model to effort, for example
+  `{ "ergo-1-0": "low", "claude-opus-5-5": "high" }`.
+
+Accepted levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The host that
+executes the provider request reads both rows from its own replica on every inference and picks one
+requested effort:
+
+1. An explicit per-invocation effort (aux `invoke` `effort`, Yard `infer()` `effort`, or the
+   `effort` field a remote inference request carries).
+2. The `routing.model_efforts` entry for the logical model the executing backend serves.
+3. `routing.default_effort`.
+4. The static `model_backends` `effort` (the backend's own value, else `defaults.effort`).
+
+The winning value then passes the same per-backend gates a static `effort` does: `thinking: { type:
+"tool" }` suppresses it, a model the catalog marks non-reasoning drops it unless the backend sets
+`thinking`, and an unlisted level clamps to the nearest value on the model's resolved ladder. A
+remote route forwards only an explicit invocation effort; the executing host resolves levels 2–4
+from its own replica. Before sending, the requester applies the same gates against each
+destination host's own advertisement (`thinking_mode` and `reasoning` in `hosts.models`), separately
+for every attempt: it omits the effort field when that host's route uses `thinking: { type: "tool" }`
+or does not advertise reasoning support, and clamps it to that host's advertised ladder otherwise.
+On failover (for example after a first-token timeout) the next host is gated from the original
+requested effort, never from the value clamped for the previous host. The executing host still
+applies its own gates on receipt. A stored value outside the vocabulary, malformed JSON, or a non-object map
+contributes nothing, so resolution falls through to the next level instead of failing the turn.
+
+The rows are edited through `PUT /api/routing/cluster-defaults` (`default_effort`: a level sets it,
+`null` clears it; `model_efforts`: a patch where a level sets one entry, `null` removes it, and absent
+keys keep their stored value). A new `model_efforts` key must name an advertised logical model, else
+the route answers `422`. `boundctl effort show|set|clear` wraps the route; see
+[CLI & Operations](/bound/guides/cli-operations/#change-reasoning-effort-at-runtime).
 
 ### `routing.default_fallback_models`
 

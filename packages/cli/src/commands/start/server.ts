@@ -620,6 +620,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				parentCallId: string;
 				instructions: string;
 				timeoutAttempts: number;
+				effort?: string;
 			},
 		): Promise<boolean> => {
 			let claimed: DispatchEntry[] = [];
@@ -761,6 +762,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							agentId: agent.id,
 							persona: agent.persona,
 							modelHint,
+							...(seed.effort !== undefined && { effort: seed.effort }),
 							allowlistedTools: agent.tools ? (JSON.parse(agent.tools) as string[]) : null,
 							instructions: seed.instructions,
 							userId: threadInfo?.user_id ?? operatorUserId,

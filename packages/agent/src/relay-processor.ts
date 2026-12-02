@@ -80,6 +80,7 @@ import { stripCacheMarkersIfUnsupported } from "./cache-marker.js";
 import { reconcileDarkConnectorHandles } from "./connector-handle-reconciler.js";
 import { resolveSegments } from "./delegation-segments.js";
 import { DURABLE_WORK_REGISTRY } from "./durable-work-registry.js";
+import { resolveRuntimeEffort } from "./effort-resolution.js";
 import {
 	type InferenceRequestPart,
 	InferenceRequestPartAssembler,
@@ -2252,7 +2253,13 @@ export class RelayProcessor {
 			}
 			const effectiveThinking =
 				payload.thinking ?? this.modelRouter.getThinkingConfig(resolvedModelId);
-			const effectiveEffort = payload.effort ?? this.modelRouter.getEffort(resolvedModelId);
+			// Effort resolves HERE, on the executing host (§5.6): an invocation-level
+			// payload.effort wins, then this host's replica of routing.model_efforts
+			// / routing.default_effort, then the static backend config. The router's
+			// reasoning gates apply to whichever level won.
+			const effectiveEffort = resolveRuntimeEffort(this.db, this.modelRouter, resolvedModelId, {
+				...(payload.effort !== undefined && { explicit: payload.effort }),
+			});
 			// Defense-in-depth: clamp the requester's max_tokens to this host's
 			// per-backend cap. Without this, a stale requester binary (or a hub
 			// routing decision made against stale peer capabilities) can send an

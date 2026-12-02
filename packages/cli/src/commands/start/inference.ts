@@ -295,6 +295,7 @@ export function advertiseLocalModels(
 				typeof rawBackend?.thinking === "object" && rawBackend.thinking?.type === "tool"
 					? "tool"
 					: undefined,
+			reasoning: modelRouter.getAdvertisedReasoning(b.id),
 			capabilities:
 				resolvedMaxContext !== undefined
 					? { ...b.capabilities, max_context: resolvedMaxContext }

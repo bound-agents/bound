@@ -1,5 +1,9 @@
 import type { Logger } from "@bound/shared";
-import { hintMatchesLogicalModel } from "@bound/shared";
+import {
+	type AdvertisedReasoning,
+	clampEffortToLadder,
+	hintMatchesLogicalModel,
+} from "@bound/shared";
 import { createBackendFromConfig } from "./backend-factory";
 import { normalizeModelKey } from "./catalog/normalize";
 import { type RouteErrorKind, RouteHealth } from "./route-health";
@@ -64,44 +68,6 @@ export function makeRouteId(siteId: string, provider: string, backendId: string)
  * `max_output_tokens` set in local config is never capped.
  */
 const MAX_OUTPUT_CONTEXT_FRACTION = 0.25;
-
-/**
- * Reasoning-effort levels in ascending strength, used to clamp a configured or
- * default effort to the nearest value a model actually lists
- * (`2026-11-21-model-catalog.md` §3.1). This is a protocol-level strength ordering,
- * not a per-model capability list — the per-model ladder is the resolved
- * `effort_values`, which this only walks to pick the nearest listed neighbour.
- */
-const EFFORT_STRENGTH_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/**
- * Clamp `effort` to the nearest value in the model's resolved `ladder`.
- * When the model lists the exact value, it passes through. When
- * it does not, the nearest listed level by strength rank wins (ties resolve to
- * the stronger side). A value or ladder entry outside the known strength order,
- * or an absent/empty ladder, means there is nothing to clamp against, so the
- * value passes through unchanged and the driver's own protocol gate decides.
- */
-function clampEffortToLadder(effort: string, ladder: string[] | undefined): string {
-	if (!ladder || ladder.length === 0) return effort;
-	if (ladder.includes(effort)) return effort;
-	const target = EFFORT_STRENGTH_ORDER.indexOf(effort);
-	if (target < 0) return effort; // unknown vocabulary — leave it to the driver.
-	let best: string | undefined;
-	let bestDist = Number.POSITIVE_INFINITY;
-	for (const level of ladder) {
-		const rank = EFFORT_STRENGTH_ORDER.indexOf(level);
-		if (rank < 0) continue;
-		const dist = Math.abs(rank - target);
-		// Strict `<` keeps the first-seen on a tie; walk highest-first so a tie
-		// resolves to the stronger neighbour.
-		if (dist < bestDist) {
-			bestDist = dist;
-			best = level;
-		}
-	}
-	return best ?? effort;
-}
 
 /**
  * Conservative capability descriptor for a backend whose real surface is not
@@ -901,22 +867,28 @@ export class ModelRouter {
 	}
 
 	/**
-	 * Returns the `effort` level configured for a backend, or undefined if
-	 * unset. Tool-thinking mode deliberately suppresses it: absence is not a
-	 * disable request on several providers, but the explicit disabled thinking
-	 * config from getThinkingConfig() is.
+	 * Returns the `effort` level to send for a backend, or undefined if unset.
+	 *
+	 * `requested` is a runtime effort resolved above the static config
+	 * (explicit invocation, aux-thread override, `routing.model_efforts`,
+	 * `routing.default_effort`). When supplied it replaces the backend's static
+	 * `effort`; either way the same reasoning gates apply. Tool-thinking mode
+	 * deliberately suppresses it: absence is not a disable request on several
+	 * providers, but the explicit disabled thinking config from
+	 * getThinkingConfig() is.
 	 */
-	getEffort(backendId: string): ChatParams["effort"] | undefined {
+	getEffort(backendId: string, requested?: string): ChatParams["effort"] | undefined {
 		if (this.usesThinkingTool(backendId)) return undefined;
 		const config = this.backendConfigs.get(backendId);
 		if (!config) return undefined;
 		// When the catalog explicitly marks a model as non-reasoning and the
 		// operator didn't explicitly enable thinking on this backend, suppress
-		// effort (e.g. inherited from top-level `defaults.effort`) so drivers
-		// don't send reasoning parameters to models that reject them.
+		// effort (e.g. inherited from top-level `defaults.effort` or a cluster
+		// runtime default) so drivers don't send reasoning parameters to models
+		// that reject them.
 		const resolved = this.resolvedReasoning.get(backendId)?.reasoning;
 		if (resolved?.supported === false && config.thinking === undefined) return undefined;
-		const effort = config.effort as ChatParams["effort"] | undefined;
+		const effort = (requested ?? config.effort) as ChatParams["effort"] | undefined;
 		if (effort === undefined) return undefined;
 		// Clamp an effort the model does not list to the nearest listed value.
 		// The ladder comes from resolved catalog reasoning metadata;
@@ -924,6 +896,23 @@ export class ModelRouter {
 		// (`BEDROCK_EFFORTS` / `ANTHROPIC_EFFORTS` / Copilot `resolveReasoningEffort`)
 		// decides. Never a model-ID test.
 		return clampEffortToLadder(effort, resolved?.effort_values);
+	}
+
+	/**
+	 * The reasoning surface this host advertises for a backend
+	 * (`HostModelEntry.reasoning`), so a remote requester can apply the same
+	 * gates {@link getEffort} applies here before it sends an effort over the
+	 * relay. `supported` is false exactly when getEffort() would suppress any
+	 * effort for the catalog/config reason; the think-tool transport is
+	 * advertised separately as `thinking_mode`.
+	 */
+	getAdvertisedReasoning(backendId: string): AdvertisedReasoning | undefined {
+		const config = this.backendConfigs.get(backendId);
+		if (!config) return undefined;
+		const resolved = this.resolvedReasoning.get(backendId)?.reasoning;
+		const supported = !(resolved?.supported === false && config.thinking === undefined);
+		const ladder = resolved?.effort_values;
+		return ladder && ladder.length > 0 ? { supported, effort_values: [...ladder] } : { supported };
 	}
 
 	/**

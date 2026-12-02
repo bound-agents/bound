@@ -415,6 +415,55 @@ describe("ModelRouter — derive thinking/effort from resolved reasoning metadat
 		expect(router.getEffort("opus")).toBe("high");
 	});
 
+	it("applies the same reasoning gates to a runtime-requested effort", () => {
+		const router = createModelRouter({
+			backends: [
+				{
+					id: "opus",
+					provider: "bedrock",
+					model: "anthropic.claude-opus-5-5",
+					region: "us-east-1",
+					contextWindow: 200000,
+					effort: "medium",
+				},
+				{
+					id: "nr",
+					provider: "bedrock",
+					model: "amazon.nova-pro-v1:0",
+					region: "us-east-1",
+					contextWindow: 200000,
+				},
+			],
+			default: "opus",
+		});
+		router.applyResolvedCatalog(
+			new Map([
+				[
+					"opus",
+					resolvedBackend({
+						maxContext: 200000,
+						reasoning: { supported: true, effort_values: ["low", "medium", "high"] },
+					}),
+				],
+				["nr", resolvedBackend({ maxContext: 200000, reasoning: { supported: false } })],
+			]),
+		);
+		// A requested value replaces the static one, and is clamped to the ladder.
+		expect(router.getEffort("opus", "low")).toBe("low");
+		expect(router.getEffort("opus", "max")).toBe("high");
+		// Absent request keeps the static value.
+		expect(router.getEffort("opus")).toBe("medium");
+		// A non-reasoning model drops a runtime cluster default too.
+		expect(router.getEffort("nr", "high")).toBeUndefined();
+		// The advertised reasoning surface mirrors the same gates for remote requesters.
+		expect(router.getAdvertisedReasoning("opus")).toEqual({
+			supported: true,
+			effort_values: ["low", "medium", "high"],
+		});
+		expect(router.getAdvertisedReasoning("nr")).toEqual({ supported: false });
+		expect(router.getAdvertisedReasoning("missing")).toBeUndefined();
+	});
+
 	it("passes a configured effort through unchanged when the model lists it", () => {
 		const router = createModelRouter({
 			backends: [

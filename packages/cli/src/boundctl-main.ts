@@ -10,6 +10,7 @@ import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
 import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
 import { runDrain } from "./commands/drain.js";
+import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
 import { runCatalogRefresh, runSyncReconnect } from "./commands/operator-actions.js";
 import { runRestore } from "./commands/restore.js";
 import { runSetAgentName } from "./commands/set-agent-name.js";
@@ -67,6 +68,7 @@ COMMANDS:
   consistency-check          Compare local DB against hub via sync protocol
   sync-reconnect             Cycle this spoke's hub connection without a restart
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
+  effort show|set|clear      Show or change runtime reasoning effort (no restart)
   drain <new-hub>            Graceful hub decommissioning
   skill list                 List all skills with usage telemetry
   skill view <name>          View SKILL.md and file listing for a skill
@@ -121,6 +123,14 @@ OPTIONS:
 
   boundctl catalog-refresh [--url <url>]
     Force a conditional models.dev refresh and re-run the model readiness gate.
+
+  boundctl effort show [--url <url>]
+  boundctl effort set <level> [--model <logical-model>] [--url <url>]
+  boundctl effort clear [--model <logical-model>] [--url <url>]
+    Edit the synced routing.default_effort / routing.model_efforts rows.
+    Levels: none, minimal, low, medium, high, xhigh, max. The executing host
+    reads them on every inference; no restart. Precedence: explicit invocation
+    > per-model > cluster default > model_backends effort.
 
   boundctl drain <new-hub> [--timeout <seconds>]
     Gracefully drain current hub and switch to new hub (default timeout: 120s)
@@ -231,6 +241,7 @@ const FAMILY_USAGE = {
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
 	task: "Usage: boundctl task update <id> [--no-history|--history] [--model <id>] [--alert-threshold <n>]",
 	db: "Usage: boundctl db vacuum",
+	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
 } as const;
 
 /**
@@ -440,6 +451,54 @@ const catalogRefreshCommand = buildCommand({
 	},
 	async func(this: CliContext, flags: { url?: string }) {
 		exitWith(this, await guarded(this.io, "catalog-refresh", () => runCatalogRefresh(flags)));
+	},
+});
+
+const effortUrlFlag = stringFlag("Local bound web URL (default http://localhost:3001)", "url");
+const effortModelFlag = stringFlag(
+	"Logical model to target (omit for the cluster default)",
+	"logical-model",
+);
+
+const effortRoutes = buildRouteMap({
+	docs: {
+		brief: "Show or change runtime reasoning effort (no restart)",
+		hideRoute: HIDE_UNKNOWN,
+	},
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		show: buildCommand({
+			docs: { brief: "Show the cluster default and per-model efforts" },
+			parameters: { flags: { url: effortUrlFlag } },
+			async func(this: CliContext, flags: { url?: string }) {
+				exitWith(this, await guarded(this.io, "effort show", () => runEffortShow(flags)));
+			},
+		}),
+		set: buildCommand({
+			docs: { brief: "Set the cluster default effort, or one model's effort with --model" },
+			parameters: {
+				flags: { url: effortUrlFlag, model: effortModelFlag },
+				positional: optionalPositional("level", "none|minimal|low|medium|high|xhigh|max"),
+			},
+			async func(this: CliContext, flags: { url?: string; model?: string }, level?: string) {
+				if (!level) {
+					this.io.error("Error: level is required. Example: boundctl effort set high --model opus");
+					return exitWith(this, 1);
+				}
+				const args = { ...flags, level };
+				exitWith(this, await guarded(this.io, "effort set", () => runEffortSet(args)));
+			},
+		}),
+		clear: buildCommand({
+			docs: { brief: "Clear the cluster default effort, or one model's effort with --model" },
+			parameters: { flags: { url: effortUrlFlag, model: effortModelFlag } },
+			async func(this: CliContext, flags: { url?: string; model?: string }) {
+				exitWith(this, await guarded(this.io, "effort clear", () => runEffortClear(flags)));
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({}, (io) => {
+			io.error(FAMILY_USAGE.effort);
+		}),
 	},
 });
 
@@ -776,6 +835,7 @@ const app = buildApplication<CliContext>(
 			"consistency-check": consistencyCheckCommand,
 			"sync-reconnect": syncReconnectCommand,
 			"catalog-refresh": catalogRefreshCommand,
+			effort: effortRoutes,
 			drain: drainCommand,
 			skill: skillRoutes,
 			webhook: webhookRoutes,

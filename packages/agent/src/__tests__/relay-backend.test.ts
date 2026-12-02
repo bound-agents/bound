@@ -199,4 +199,74 @@ describe("createRelayBackend", () => {
 		expect(caps.tool_use).toBe(false);
 		expect(caps.max_context).toBe(0);
 	});
+
+	// An old-style executor forwards payload.effort to its driver ungated, so the
+	// stub below records exactly what such an executor would send: the outbound
+	// payload's `effort` field. The requester must gate before it is written.
+	async function effortAnOldExecutorWouldSend(
+		host: EligibleHost,
+		effort: string,
+	): Promise<string | undefined> {
+		({ db, tmpDir } = createTestDb());
+		const eventBus = new TypedEventEmitter();
+		seedCapableHost(db, host.site_id, host.host_name);
+		const backend = createRelayBackend(
+			{ db, eventBus, siteId: "local-spoke", logger: mockLogger },
+			[host],
+			"opus",
+			5000,
+		);
+		const abort = new AbortController();
+		const consume = (async () => {
+			try {
+				for await (const _chunk of backend.chat({
+					threadId: "thread-effort",
+					messages: [{ role: "user", content: "hi" }],
+					effort: effort as never,
+					signal: abort.signal,
+				})) {
+					/* drain */
+				}
+			} catch {
+				/* aborted */
+			}
+		})();
+		expect(await waitFor(() => getInferenceOutboxRow(db) !== null)).toBe(true);
+		const row = getInferenceOutboxRow(db);
+		if (!row) throw new Error("no inference outbox row");
+		const payload = JSON.parse(row.payload) as { effort?: string };
+		abort.abort();
+		await consume;
+		return payload.effort;
+	}
+
+	it("sends no effort to a route that advertises no reasoning support", async () => {
+		const host = {
+			...eligibleHost("remote-spoke", "remote-spoke.local"),
+			reasoning: { supported: false },
+		};
+		expect(await effortAnOldExecutorWouldSend(host, "high")).toBeUndefined();
+	});
+
+	it("sends no effort to an older peer with no reasoning advertisement", async () => {
+		const host = eligibleHost("remote-spoke", "remote-spoke.local");
+		expect(await effortAnOldExecutorWouldSend(host, "high")).toBeUndefined();
+	});
+
+	it("sends no effort to a think-tool route even when reasoning is advertised", async () => {
+		const host: EligibleHost = {
+			...eligibleHost("remote-spoke", "remote-spoke.local"),
+			thinkingMode: "tool",
+			reasoning: { supported: true },
+		};
+		expect(await effortAnOldExecutorWouldSend(host, "high")).toBeUndefined();
+	});
+
+	it("clamps the effort to a reasoning route's narrower advertised ladder", async () => {
+		const host = {
+			...eligibleHost("remote-spoke", "remote-spoke.local"),
+			reasoning: { supported: true, effort_values: ["low", "medium", "high"] },
+		};
+		expect(await effortAnOldExecutorWouldSend(host, "max")).toBe("high");
+	});
 });

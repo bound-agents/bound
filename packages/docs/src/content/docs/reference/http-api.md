@@ -142,7 +142,8 @@ Skill authoring limits:
 | `GET /api/routing/models` | Settings › Models assembly, sorted by display name; drained routes carry `drain_reason` and `drained_at` |
 | `PUT /api/routing/models/:logical/route-order` | Set route order; `[]` resets to the default order; `422` for a RouteId neither advertised nor already listed |
 | `PUT /api/routing/models/:logical/fallback-policy` | Set refusal fallback; `422` for self-fallback or an unadvertised target; an empty custom list is stored as `never` |
-| `PUT /api/routing/cluster-defaults` | Set roles, aliases, and the cluster fallback list; `422` when a new target is not advertised (empty clears; unchanged dangling targets are kept) |
+| `GET /api/routing/cluster-defaults` | Cluster defaults: `default_fallback_models` (array), `roles` (role → logical model), `aliases` (array of `{ provider_key, logical_model }` objects), `default_effort` (level or `null`), and `model_efforts` (logical model → level) |
+| `PUT /api/routing/cluster-defaults` | Set roles, aliases, the cluster fallback list, and runtime effort. The body must be a JSON object. `default_effort` is a level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or `null` to clear it. `model_efforts` is a patch map: a level sets that logical model's entry, `null` clears the key, absent keys keep their stored value. `400` for a non-object body, an invalid level, or an invalid shape; `422` when a new target or `model_efforts` key names an unknown model (empty clears; unchanged dangling targets are kept) |
 | `POST /api/routing/routes/:routeId/drain` | Disable a route with an optional `reason`; `422` for an unadvertised route |
 | `POST /api/status/cancel/:threadId` | Cancel an active turn on a thread |
 | `GET /api/metrics` | Query inference cost, token, cache, latency, and relay metrics, including per-provider usage (`tokens.byProvider`) |

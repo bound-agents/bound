@@ -457,6 +457,38 @@ when the fetch failed (the gate still re-ran against the cached snapshot), when 
 shutting down, or when `models_dev.enabled` is `false`. A later run after the cause is fixed
 succeeds normally.
 
+### Change reasoning effort at runtime
+
+```text
+boundctl effort show [--url URL]
+boundctl effort set <level> [--model <logical-model>] [--url URL]
+boundctl effort clear [--model <logical-model>] [--url URL]
+```
+
+Reads or edits the synced [`routing.default_effort` and
+`routing.model_efforts`](/bound/reference/configuration/#routingdefault_effort-and-routingmodel_efforts)
+rows through the running daemon's `/api/routing/cluster-defaults` route. Every executing host reads
+the rows on its next inference, so no restart and no `model_backends` edit is needed.
+
+- `show` prints the cluster default (or `(unset)`), each per-model entry sorted by model, and the
+  precedence line.
+- `set <level>` sets the cluster default; with `--model` it sets one logical model's entry and
+  leaves the others alone. `<level>` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  or `max`; any other value exits 1 before a request is sent.
+- `clear` removes the cluster default; with `--model` it removes that model's entry.
+
+Precedence on the executing host is explicit invocation effort (aux `invoke`, Yard `infer()`) >
+per-model entry > cluster default > the static `model_backends` `effort`. The model's reasoning gates
+and ladder clamp still apply to the winner. A `--model` that names no advertised logical model and
+has no stored entry exits 1 with the daemon's `HTTP 422` error. `show` against a daemon built
+before the effort fields exits 1 and asks for a restart from the new build.
+
+```bash
+boundctl effort set low --model ergo-1-0
+boundctl effort show
+boundctl effort clear --model ergo-1-0
+```
+
 ### Drain scheduled work before changing a hub designation
 
 Run this from the current hub's configuration and data context after preparing the replacement

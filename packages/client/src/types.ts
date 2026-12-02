@@ -200,6 +200,10 @@ export interface ClusterDefaultsResponse {
 	 */
 	roles: { default?: string; heavy?: string; fast?: string; [name: string]: string | undefined };
 	aliases: Array<{ provider_key: string; logical_model: string | null }>;
+	/** Cluster default reasoning effort (`routing.default_effort`), or null when unset. */
+	default_effort: string | null;
+	/** Logical model → reasoning effort (`routing.model_efforts`). */
+	model_efforts: Record<string, string>;
 }
 
 /** Stale/dangling routing reference report (`GET /api/routing/references`). */

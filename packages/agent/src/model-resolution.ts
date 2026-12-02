@@ -26,6 +26,7 @@ import {
 	ROUTING_MODEL_ROLES_KEY,
 	resolveModelRoleTarget,
 } from "@bound/shared";
+import { type EffortRequest, resolveRuntimeEffort } from "./effort-resolution";
 import { type EligibleHost, findAnyRemoteModel, findEligibleHostsByModel } from "./relay-router";
 import {
 	cacheTtlToMs,
@@ -87,6 +88,8 @@ export type ModelResolution =
 			thinkingTool?: boolean;
 			thinkingConfig?: ChatParams["thinking"];
 			maxOutputTokens?: number;
+			/** Mirrored from the serving host's `HostModelEntry.reasoning` advertisement. */
+			reasoning?: { supported: boolean; effort_values?: string[] };
 			max_context: number;
 			/** See the local variant: the requested logical model a sticky substitute serves. */
 			substitutedFrom?: string;
@@ -379,9 +382,36 @@ export interface ResolveModelPrefs {
 	 * caller that will dispatch a turn and settle the claim sets this.
 	 */
 	claimTrial?: boolean;
+	/**
+	 * Effort inputs above the synced cluster rows (§5.6). A local resolution's
+	 * `effort` is resolved on this host from these, `routing.model_efforts`,
+	 * `routing.default_effort`, then the static backend config.
+	 */
+	effort?: EffortRequest;
 }
 
+/**
+ * Resolve `modelId` to a dispatch target. A local result carries the runtime
+ * effort resolved on this host at call time (§5.6), so a `cluster_config` edit
+ * reaches the next inference without a restart. A remote result carries none:
+ * the executing host resolves effort from its own replica.
+ */
 export function resolveModel(
+	modelId: string | undefined,
+	modelRouter: ModelRouter,
+	db: Database,
+	localSiteId: string,
+	requirements?: CapabilityRequirements,
+	prefs?: ResolveModelPrefs,
+): ModelResolution {
+	const resolution = resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
+	if (resolution.kind === "local") {
+		resolution.effort = resolveRuntimeEffort(db, modelRouter, resolution.modelId, prefs?.effort);
+	}
+	return resolution;
+}
+
+function resolveModelRoute(
 	modelId: string | undefined,
 	modelRouter: ModelRouter,
 	db: Database,
@@ -641,6 +671,7 @@ export function resolveModel(
 				thinkingConfig:
 					anyRemote.hosts[0]?.thinkingMode === "tool" ? { type: "disabled" } : undefined,
 				maxOutputTokens: anyRemote.hosts[0]?.maxOutputTokens,
+				reasoning: anyRemote.hosts[0]?.reasoning,
 				max_context,
 			};
 		}
@@ -674,6 +705,7 @@ export function resolveModel(
 			thinkingConfig:
 				remoteResult.hosts[0]?.thinkingMode === "tool" ? { type: "disabled" } : undefined,
 			maxOutputTokens: remoteResult.hosts[0]?.maxOutputTokens,
+			reasoning: remoteResult.hosts[0]?.reasoning,
 			max_context,
 		};
 	}
@@ -941,6 +973,7 @@ function buildSingleRemoteResolution(
 		thinkingTool: host.thinkingMode === "tool",
 		thinkingConfig: host.thinkingMode === "tool" ? { type: "disabled" } : undefined,
 		maxOutputTokens: host.maxOutputTokens,
+		reasoning: host.reasoning,
 		max_context,
 	};
 }
