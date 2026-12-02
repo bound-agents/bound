@@ -145,9 +145,14 @@ export function parseBedrockFoundationModels(body: unknown): DiscoveredModel[] {
 		const vendor = stringField(row, "providerName");
 		if (vendor) model.vendor = vendor;
 		if (isRecord(row) && Array.isArray(row.inputModalities)) {
-			if (row.inputModalities.some((m) => typeof m === "string" && m.toUpperCase() === "IMAGE")) {
-				model.capabilities = { vision: true };
-			}
+			// A published modality list is authoritative both ways: IMAGE present →
+			// vision, a list without IMAGE (text-only) → explicitly NOT vision. A row
+			// with no modality list leaves `vision` unset (unknown) for lower layers.
+			model.capabilities = {
+				vision: row.inputModalities.some(
+					(m) => typeof m === "string" && m.toUpperCase() === "IMAGE",
+				),
+			};
 		}
 		if (isRecord(row) && isRecord(row.converse)) {
 			// Bedrock Converse publishes the model's maximum output tokens here

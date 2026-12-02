@@ -295,3 +295,58 @@ describe("toRouterConfig", () => {
 		expect(router.isNotReady("mantle-main")).toBe(true);
 	});
 });
+
+describe("toRouterConfig model_overrides vision and pricing", () => {
+	function namespaceWith(
+		overrides: Record<string, Record<string, unknown>>,
+	): SharedModelBackendsConfig {
+		return {
+			backends: [
+				{
+					id: "bedrock-main",
+					provider: "bedrock",
+					region: "us-east-1",
+					model_overrides: overrides,
+				},
+			],
+			default: "bedrock-main",
+		} as SharedModelBackendsConfig;
+	}
+
+	it("carries an explicit vision false and true, and leaves an omitted vision undefined", () => {
+		const ov = toRouterConfig(
+			namespaceWith({ off: { vision: false }, on: { vision: true }, unset: { effort: "low" } }),
+		).backends[0].modelOverrides;
+		expect(ov?.off?.vision).toBe(false);
+		expect(ov?.on?.vision).toBe(true);
+		expect(ov?.unset?.vision).toBeUndefined();
+		expect(ov?.unset && "vision" in ov.unset ? ov.unset.vision : undefined).toBeUndefined();
+	});
+
+	it("keeps explicit zero prices and leaves omitted components undefined", () => {
+		const ov = toRouterConfig(
+			namespaceWith({
+				free: {
+					price_per_m_input: 0,
+					price_per_m_output: 0,
+					price_per_m_cache_read: 0,
+					price_per_m_cache_write: 0,
+					price_per_m_cache_write_1h: 0,
+				},
+				partial: { price_per_m_output: 7 },
+			}),
+		).backends[0].modelOverrides;
+		expect(ov?.free).toMatchObject({
+			pricePerMInput: 0,
+			pricePerMOutput: 0,
+			pricePerMCacheRead: 0,
+			pricePerMCacheWrite: 0,
+			pricePerMCacheWrite1h: 0,
+		});
+		expect(ov?.partial?.pricePerMOutput).toBe(7);
+		expect(ov?.partial?.pricePerMInput).toBeUndefined();
+		expect(ov?.partial?.pricePerMCacheRead).toBeUndefined();
+		expect(ov?.partial?.pricePerMCacheWrite).toBeUndefined();
+		expect(ov?.partial?.pricePerMCacheWrite1h).toBeUndefined();
+	});
+});

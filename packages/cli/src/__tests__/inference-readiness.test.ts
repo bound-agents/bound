@@ -1266,3 +1266,129 @@ describe("createCoalescedPass", () => {
 		await pass.settled();
 	});
 });
+
+// buildSharedRow (via the registrar): model_overrides vision and pricing reach
+// the expanded shared-config row. PRESENCE is the signal: an explicit `false`
+// or `0` is written, an omitted field leaves the row silent so discovery /
+// models.dev decide.
+describe("expanded shared rows carry vision and pricing overrides", () => {
+	async function expandBedrock(overrides: Record<string, Record<string, unknown>>) {
+		const shared = {
+			backends: [
+				{
+					id: "bedrock-main",
+					provider: "bedrock",
+					region: "us-east-1",
+					model_overrides: overrides,
+				},
+			],
+			default: "bedrock-main",
+		};
+		const routerConfig = toRouterConfig(shared as never);
+		const router = createModelRouter({ backends: [], default: "bedrock-main" });
+		router.addDynamicBackend(
+			"bedrock-main",
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-main",
+				region: "us-east-1",
+				fetch: bedrockFixtureFetch(),
+				modelOverrides: routerConfig.backends[0].modelOverrides,
+			}),
+			NAMESPACE_CAPS,
+		);
+		router.markNotReady("bedrock-main");
+		wireBackendReadiness(makeAppContext(shared), router, {
+			modelsDevCache: await loadedModelsDevCache(),
+		});
+		await waitFor(() => router.tryGetBackend("bedrock-main") === null);
+		await settleExpandedBackendPasses(router);
+		const rows = shared.backends as Array<Record<string, unknown>>;
+		return { router, row: (id: string) => rows.find((b) => b.id === id) };
+	}
+
+	const HAIKU = "bedrock-main-anthropic.claude-haiku-5-5";
+	const GPT = "bedrock-main-openai.gpt-5.6-sol";
+
+	it("writes an explicit vision false into the row and the router caps", async () => {
+		const { router, row } = await expandBedrock({
+			"anthropic.claude-haiku-5-5": { vision: false },
+		});
+		expect(row(HAIKU)?.capabilities).toEqual({ vision: false });
+		expect(router.getEffectiveCapabilities(HAIKU)?.vision).toBe(false);
+	});
+
+	it("writes an explicit vision true", async () => {
+		const { row } = await expandBedrock({ "openai.gpt-5.6-sol": { vision: true } });
+		expect(row(GPT)?.capabilities).toEqual({ vision: true });
+	});
+
+	it("leaves capabilities off the row when vision is omitted", async () => {
+		const { router, row } = await expandBedrock({
+			"anthropic.claude-haiku-5-5": { effort: "low" },
+		});
+		expect(row(HAIKU)).toBeDefined();
+		expect("capabilities" in (row(HAIKU) ?? {})).toBe(false);
+		// Discovery (IMAGE input modality) decides.
+		expect(router.getEffectiveCapabilities(HAIKU)?.vision).toBe(true);
+	});
+
+	it("keeps explicit zero prices and omits unset components", async () => {
+		const { row } = await expandBedrock({
+			"anthropic.claude-haiku-5-5": {
+				price_per_m_input: 0,
+				price_per_m_output: 0,
+				price_per_m_cache_read: 0,
+			},
+			"openai.gpt-5.6-sol": { price_per_m_output: 7 },
+		});
+		const haiku = row(HAIKU) ?? {};
+		expect(haiku.price_per_m_input).toBe(0);
+		expect(haiku.price_per_m_output).toBe(0);
+		expect(haiku.price_per_m_cache_read).toBe(0);
+		expect("price_per_m_cache_write" in haiku).toBe(false);
+		expect("price_per_m_cache_write_1h" in haiku).toBe(false);
+
+		const gpt = row(GPT) ?? {};
+		expect(gpt.price_per_m_output).toBe(7);
+		for (const key of [
+			"price_per_m_input",
+			"price_per_m_cache_read",
+			"price_per_m_cache_write",
+			"price_per_m_cache_write_1h",
+		]) {
+			expect(key in gpt).toBe(false);
+		}
+	});
+
+	it("writes no price fields at all when neither override nor driver prices a model", async () => {
+		const { row } = await expandBedrock({});
+		const haiku = row(HAIKU) ?? {};
+		expect(Object.keys(haiku).filter((k) => k.startsWith("price_per_m_"))).toEqual([]);
+	});
+});
+
+describe("umans expanded rows: listed prices only", () => {
+	it("keeps a listed zero price and omits unlisted components", async () => {
+		const meta = lineup();
+		const flash = meta.get("umans-flash");
+		const coder = meta.get("umans-coder");
+		if (!flash || !coder) throw new Error("fixture");
+		flash.pricePerMInput = 0;
+		flash.pricePerMOutput = undefined;
+		coder.pricePerMInput = undefined;
+		coder.pricePerMOutput = undefined;
+		const { router, shared } = buildRouterWithUmans(
+			async () => ({ ok: true as const, value: meta }),
+			async () => ({ ok: true as const, value: { concurrencyLimit: 4 } satisfies UmansUsage }),
+		);
+		wireBackendReadiness(makeAppContext(shared), router);
+		await waitFor(() => router.tryGetBackend("umans") === null);
+		await settleExpandedBackendPasses(router);
+		const rows = shared.backends as Array<Record<string, unknown>>;
+		const flashRow = rows.find((b) => b.id === "umans-flash") ?? {};
+		const coderRow = rows.find((b) => b.id === "umans-coder") ?? {};
+		expect(flashRow.price_per_m_input).toBe(0);
+		expect("price_per_m_output" in flashRow).toBe(false);
+		expect(Object.keys(coderRow).filter((k) => k.startsWith("price_per_m_"))).toEqual([]);
+	});
+});

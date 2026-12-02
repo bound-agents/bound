@@ -81,20 +81,24 @@ describe("parseBedrockFoundationModels", () => {
 					responseStreamingSupported: true,
 				},
 				{ modelId: "meta.llama4-70b-v1:0", providerName: "Meta", inputModalities: ["TEXT"] },
+				{ modelId: "acme.unknown-v1", providerName: "Acme" },
 			],
 		};
 		const out = parseBedrockFoundationModels(body);
 		expect(out.map((m) => m.providerModelId)).toEqual([
 			"anthropic.claude-opus-4-20250101-v1:0",
 			"meta.llama4-70b-v1:0",
+			"acme.unknown-v1",
 		]);
 		expect(out[0]?.displayName).toBe("Claude Opus 4");
 		expect(out[1]?.displayName).toBeUndefined();
 		expect(out[0]?.vendor).toBe("Anthropic");
 		// IMAGE input modality surfaces as a vision capability.
 		expect(out[0]?.capabilities?.vision).toBe(true);
-		// TEXT-only lineup carries no vision claim (left for lower layers).
-		expect(out[1]?.capabilities?.vision).toBeUndefined();
+		// A published TEXT-only list is an explicit text-only fact, not a gap.
+		expect(out[1]?.capabilities?.vision).toBe(false);
+		// No modality list at all is unknown: left unset for lower layers.
+		expect(out[2]?.capabilities?.vision).toBeUndefined();
 	});
 
 	it("reads converse.maxTokensMaximum as the provider output limit; null/absent leaves it unset", () => {

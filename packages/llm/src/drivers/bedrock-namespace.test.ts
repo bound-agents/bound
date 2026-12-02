@@ -199,3 +199,163 @@ describe("BedrockNamespaceDriver (self-configuring expansion)", () => {
 		expect(haiku?.descriptor.logicalModel).toBe("haiku");
 	});
 });
+
+// Text-only Responses model with no models.dev join (the #374 Ergo shape) and a
+// row that publishes no modality list at all (unknown capability).
+const ergoFoundationModels = {
+	modelSummaries: [
+		...foundationModels.modelSummaries,
+		{
+			modelId: "amazon.ergo-1.0",
+			modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.ergo-1.0",
+			providerName: "Amazon",
+			inputModalities: ["TEXT"],
+			outputModalities: ["TEXT"],
+			modelLifecycle: { status: "ACTIVE" },
+			inferenceTypesSupported: ["ON_DEMAND"],
+			inferenceAPIsSupported: { converse: { streaming: false }, openAiResponses: true },
+			explicitPromptCaching: { isSupported: false },
+		},
+	],
+};
+
+describe("BedrockNamespaceDriver descriptor vision + pricing (#374)", () => {
+	const find = (
+		registered: Array<{ descriptor: ModelDescriptor; backend: LLMBackend }>,
+		id: string,
+	) => registered.find((r) => r.descriptor.providerModelId === id);
+
+	it("derives vision from the published modality list: IMAGE true, text-only false", async () => {
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: ergoFoundationModels, inferenceProfiles }),
+			}),
+		);
+		expect(find(registered, "anthropic.claude-haiku-5-5")?.descriptor.capabilities.vision).toBe(
+			true,
+		);
+		expect(find(registered, "zai.glm-5")?.descriptor.capabilities.vision).toBe(false);
+		const ergo = find(registered, "amazon.ergo-1.0");
+		expect(ergo?.descriptor.capabilities.vision).toBe(false);
+		// The catalog provider layer sees the same explicit text-only fact.
+		expect(ergo?.descriptor.discovered?.capabilities?.vision).toBe(false);
+	});
+
+	// "Unknown" (no modality list) never reaches the descriptor through the
+	// lineup: selectBedrockLineup requires a published TEXT input modality, so an
+	// unlisted row is excluded. The unknown-vs-text-only split is pinned at the
+	// parse layer (discovery-fetch.test.ts); buildDescriptor keeps `true` only for
+	// that unreachable-today case.
+	it("excludes a row with no modality list rather than guessing its capability", async () => {
+		const noModalities = {
+			modelSummaries: ergoFoundationModels.modelSummaries.map((m) =>
+				m.modelId === "amazon.ergo-1.0" ? { ...m, inputModalities: undefined } : m,
+			),
+		};
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: noModalities, inferenceProfiles }),
+			}),
+		);
+		expect(find(registered, "amazon.ergo-1.0")).toBeUndefined();
+	});
+
+	it("an explicit vision override wins over discovery in both directions", async () => {
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: ergoFoundationModels, inferenceProfiles }),
+				modelOverrides: {
+					"amazon.ergo-1.0": { vision: true },
+					// Matched by the resolved inference-profile id, too.
+					"global.anthropic.claude-haiku-5-5": { vision: false },
+				},
+			}),
+		);
+		expect(find(registered, "amazon.ergo-1.0")?.descriptor.capabilities.vision).toBe(true);
+		expect(find(registered, "anthropic.claude-haiku-5-5")?.descriptor.capabilities.vision).toBe(
+			false,
+		);
+	});
+
+	it("carries price_per_m overrides onto the descriptor, preserving explicit zeros", async () => {
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: ergoFoundationModels, inferenceProfiles }),
+				modelOverrides: {
+					"amazon.ergo-1.0": {
+						pricePerMInput: 1.25,
+						pricePerMOutput: 10,
+						pricePerMCacheRead: 0,
+						pricePerMCacheWrite: 0,
+					},
+					// Output-only override: input stays absent, not zero.
+					"zai.glm-5": { pricePerMOutput: 0 },
+				},
+			}),
+		);
+		expect(find(registered, "amazon.ergo-1.0")?.descriptor.pricing).toEqual({
+			inputPerM: 1.25,
+			outputPerM: 10,
+			cacheReadPerM: 0,
+			cacheWritePerM: 0,
+		});
+		const glm = find(registered, "zai.glm-5")?.descriptor.pricing;
+		expect(glm).toEqual({ outputPerM: 0 });
+		expect(glm && "inputPerM" in glm).toBe(false);
+	});
+
+	it("leaves pricing unset when no override names a price (catalog stays in charge)", async () => {
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: ergoFoundationModels, inferenceProfiles }),
+				modelOverrides: { "amazon.ergo-1.0": { logicalModel: "ergo" } },
+			}),
+		);
+		for (const r of registered) expect(r.descriptor.pricing).toBeUndefined();
+	});
+
+	it("enables reasoning summaries on bedrock-runtime Responses, never on the Mantle host", async () => {
+		const summaries = (b: LLMBackend | undefined) =>
+			(b as unknown as { reasoningSummaries?: boolean } | undefined)?.reasoningSummaries;
+		const runtime = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-use1",
+				region: "us-east-1",
+				fetch: fixtureFetch({ foundationModels: ergoFoundationModels, inferenceProfiles }),
+			}),
+		);
+		expect(summaries(find(runtime, "amazon.ergo-1.0")?.backend)).toBe(true);
+
+		const mantleFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = new URL(new Request(input, init).url);
+			if (url.pathname.endsWith("/foundation-models")) {
+				return new Response(JSON.stringify(ergoFoundationModels), { status: 200 });
+			}
+			if (url.pathname.endsWith("/v1/models")) {
+				return new Response(JSON.stringify({ data: [{ id: "amazon.ergo-1.0" }] }), {
+					status: 200,
+				});
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+		const mantle = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "mantle-use1",
+				region: "us-east-1",
+				mantle: true,
+				fetch: mantleFetch,
+			}),
+		);
+		expect(summaries(find(mantle, "amazon.ergo-1.0")?.backend)).toBe(false);
+	});
+});

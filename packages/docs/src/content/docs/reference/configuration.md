@@ -480,6 +480,23 @@ to the geo profile, else excluded).
 `converse.streaming: true` → Converse. Else the model is excluded. `explicitPromptCaching.isSupported`
 becomes the backend's `prompt_caching` capability (a `model_overrides.prompt_caching` still wins).
 
+**Vision.** A published `inputModalities` list decides image input: a list with `IMAGE` → vision,
+a text-only list such as `amazon.ergo-1.0`'s `["TEXT"]` → no vision. A model whose listing carries
+no modality list keeps vision on until `models.dev` refines it. Set `model_overrides.<id>.vision` to
+pin it either way; an explicit `false` wins over the listing and over `models.dev`.
+
+**Pricing overrides.** `model_overrides.<id>.price_per_m_input`, `price_per_m_output`,
+`price_per_m_cache_read`, `price_per_m_cache_write`, and `price_per_m_cache_write_1h` each set one
+price component. An explicit `0` records the model as free. An omitted component is left to
+`models.dev`; Bound never fills a missing price with `0`, so a model no source prices records no
+cost rather than a false `$0`.
+
+**Summarized reasoning.** A model served over OpenAI Responses on `bedrock-runtime` sends
+`reasoning.summary: "auto"` when its `thinking` sets `display: "summarized"`, so visible reasoning
+text streams back. If that route rejects the field with `400 Unsupported parameter:
+'reasoning.summary'`, Bound retries the turn once without it and stops sending it for that model
+until the host restarts. Models on the Mantle host never send the field.
+
 **Mantle namespace.** A `bedrock-mantle` namespace entry needs no `provider_mode` (the per-model
 protocol is derived from the join). Its lineup comes from the Mantle `GET /v1/models` listing joined
 with `ListFoundationModels` on the exact model id; a Mantle id with no protocol-bearing

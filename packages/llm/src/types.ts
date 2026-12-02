@@ -92,9 +92,15 @@ export interface ModelDescriptor {
 	 */
 	discovered?: DiscoveredModel;
 	capabilities: BackendCapabilities;
+	/**
+	 * Operator-set per-M prices. Every component is optional and PRESENCE is the
+	 * override signal: an explicit `0` (a free model) is a price, an absent field
+	 * is a gap that falls through to catalog pricing. Never default a missing
+	 * component to `0` when mapping this into a shared-config row.
+	 */
 	pricing?: {
-		inputPerM: number;
-		outputPerM: number;
+		inputPerM?: number;
+		outputPerM?: number;
 		cacheReadPerM?: number;
 		cacheWritePerM?: number;
 		cacheWrite1hPerM?: number;
@@ -612,6 +618,8 @@ export interface BackendConfig {
 			pricePerMCacheWrite1h?: number;
 			pricePerMCacheRead?: number;
 			promptCaching?: boolean;
+			/** Operator vision override; absent → discovery / models.dev decide. */
+			vision?: boolean;
 		}
 	>;
 	[key: string]: unknown;

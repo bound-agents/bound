@@ -828,3 +828,200 @@ describe("BedrockMantleDriver — route-prefix recovery (requirement 4)", () => 
 		expect(urls.every((u) => u.startsWith("/v1"))).toBe(true);
 	});
 });
+
+describe("Responses reasoning summaries and always-reasoning guards (#374)", () => {
+	type WireBody = {
+		max_output_tokens?: number;
+		reasoning?: { effort?: string; summary?: string | null };
+	};
+	const summaryRejection = () =>
+		new Response(
+			JSON.stringify({
+				error: {
+					message: "Unsupported parameter: 'reasoning.summary'",
+					type: "invalid_request_error",
+				},
+			}),
+			{ status: 400, headers: { "content-type": "application/json" } },
+		);
+	function makeDriver(opts: {
+		model: string;
+		reasoningSummaries?: boolean;
+		respond?: (call: number) => Response;
+	}) {
+		const bodies: WireBody[] = [];
+		let call = 0;
+		const captureFetch: typeof fetch = async (input, init) => {
+			const req = new Request(input as RequestInfo, init);
+			bodies.push(JSON.parse(await req.clone().text()) as WireBody);
+			call++;
+			return opts.respond ? opts.respond(call) : responsesSse();
+		};
+		const driver = new BedrockMantleDriver({
+			region: "us-east-1",
+			model: opts.model,
+			contextWindow: 1_000_000,
+			providerMode: "openai_responses",
+			fetch: captureFetch,
+			credentials: fakeCredentials,
+			...(opts.reasoningSummaries !== undefined && {
+				reasoningSummaries: opts.reasoningSummaries,
+			}),
+		});
+		return { driver, bodies };
+	}
+	const summarized = (model: string, extra: Partial<ChatParams> = {}): ChatParams => ({
+		model,
+		messages: [{ role: "user", content: "hello" }],
+		effort: "low",
+		thinking: { type: "adaptive", display: "summarized" },
+		...extra,
+	});
+
+	it("sends reasoning.summary auto on a bedrock-runtime route for a summarized turn", async () => {
+		const { driver, bodies } = makeDriver({ model: "amazon.ergo-1.0", reasoningSummaries: true });
+		await drain(driver.chat(summarized("amazon.ergo-1.0")));
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]?.reasoning?.summary).toBe("auto");
+	});
+
+	it("never sends reasoning.summary on a Mantle-host route, even for a summarized turn", async () => {
+		const { driver, bodies } = makeDriver({ model: "openai.gpt-5.6-sol" });
+		await drain(driver.chat(summarized("openai.gpt-5.6-sol")));
+		expect(bodies[0]?.reasoning?.summary ?? null).toBeNull();
+		expect(bodies[0]?.reasoning?.effort).toBe("low");
+	});
+
+	it("omits reasoning.summary on a runtime route when the turn does not ask for it", async () => {
+		const { driver, bodies } = makeDriver({ model: "amazon.ergo-1.0", reasoningSummaries: true });
+		await drain(
+			driver.chat({
+				model: "amazon.ergo-1.0",
+				messages: [{ role: "user", content: "hi" }],
+				effort: "low",
+			}),
+		);
+		expect(bodies[0]?.reasoning?.summary ?? null).toBeNull();
+	});
+
+	it("retries once without the summary on an unsupported-summary 400 and remembers it", async () => {
+		const { driver, bodies } = makeDriver({
+			model: "amazon.ergo-1.0",
+			reasoningSummaries: true,
+			respond: (call) => (call === 1 ? summaryRejection() : responsesSse()),
+		});
+		const out = await collect(driver.chat(summarized("amazon.ergo-1.0")));
+		expect(bodies).toHaveLength(2);
+		expect(bodies[0]?.reasoning?.summary).toBe("auto");
+		expect(bodies[1]?.reasoning?.summary ?? null).toBeNull();
+		expect(out.some((c) => c.type === "text" && c.content.includes("answer"))).toBe(true);
+		// The next turn on the same route starts without the summary: no new rejection.
+		await drain(driver.chat(summarized("amazon.ergo-1.0")));
+		expect(bodies).toHaveLength(3);
+		expect(bodies[2]?.reasoning?.summary ?? null).toBeNull();
+	});
+
+	it("retries at most once: a rejection on the summary-free retry propagates", async () => {
+		const { driver, bodies } = makeDriver({
+			model: "amazon.ergo-1.0",
+			reasoningSummaries: true,
+			respond: () => summaryRejection(),
+		});
+		await expect(collect(driver.chat(summarized("amazon.ergo-1.0")))).rejects.toThrow();
+		expect(bodies).toHaveLength(2);
+	});
+
+	it("does not retry a different 400 on a summarized turn", async () => {
+		const { driver, bodies } = makeDriver({
+			model: "amazon.ergo-1.0",
+			reasoningSummaries: true,
+			respond: () =>
+				new Response(JSON.stringify({ error: { message: "model is overloaded" } }), {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				}),
+		});
+		await expect(collect(driver.chat(summarized("amazon.ergo-1.0")))).rejects.toThrow();
+		expect(bodies).toHaveLength(1);
+	});
+
+	it("maps a disabled-thinking turn to low effort on Ergo, never none", async () => {
+		const { driver, bodies } = makeDriver({ model: "amazon.ergo-1.0", reasoningSummaries: true });
+		await drain(
+			driver.chat({
+				model: "amazon.ergo-1.0",
+				messages: [{ role: "user", content: "hi" }],
+				thinking: { type: "disabled" },
+			}),
+		);
+		expect(bodies[0]?.reasoning?.effort).toBe("low");
+	});
+
+	it("keeps none on a disabled-thinking turn for a model that can switch reasoning off", async () => {
+		const { driver, bodies } = makeDriver({ model: "openai.gpt-5.6-sol" });
+		await drain(
+			driver.chat({
+				model: "openai.gpt-5.6-sol",
+				messages: [{ role: "user", content: "hi" }],
+				thinking: { type: "disabled" },
+			}),
+		);
+		expect(bodies[0]?.reasoning?.effort).toBe("none");
+	});
+
+	for (const small of [100, 200, 800]) {
+		it(`floors a ${small}-token internal-call cap to 4096 on Ergo (profile id too)`, async () => {
+			const { driver, bodies } = makeDriver({ model: "us.amazon.ergo-1.0" });
+			await drain(
+				driver.chat({
+					model: "us.amazon.ergo-1.0",
+					messages: [{ role: "user", content: "title?" }],
+					max_tokens: small,
+				}),
+			);
+			expect(bodies[0]?.max_output_tokens).toBe(4096);
+		});
+	}
+
+	it("leaves an ordinary cap above the floor unchanged on Ergo", async () => {
+		const { driver, bodies } = makeDriver({ model: "amazon.ergo-1.0" });
+		await drain(
+			driver.chat({
+				model: "amazon.ergo-1.0",
+				messages: [{ role: "user", content: "x" }],
+				max_tokens: 32_768,
+			}),
+		);
+		expect(bodies[0]?.max_output_tokens).toBe(32_768);
+	});
+
+	it("does not floor a small cap on a model outside the always-reasoning list", async () => {
+		const { driver, bodies } = makeDriver({ model: "openai.gpt-5.6-sol" });
+		await drain(
+			driver.chat({
+				model: "openai.gpt-5.6-sol",
+				messages: [{ role: "user", content: "x" }],
+				max_tokens: 100,
+			}),
+		);
+		expect(bodies[0]?.max_output_tokens).toBe(100);
+	});
+
+	it("buildMantleOpenAIOptions keeps the null summary pin unless a route opts in", () => {
+		expect(buildMantleOpenAIOptions("low").reasoningSummary).toBe(null);
+		expect(
+			buildMantleOpenAIOptions("low", false, undefined, { reasoningSummary: "auto" })
+				.reasoningSummary,
+		).toBe("auto");
+		expect(
+			buildMantleOpenAIOptions(undefined, true, undefined, { alwaysReasoning: true })
+				.reasoningEffort,
+		).toBe("low");
+		expect(
+			buildMantleOpenAIOptions("high", false, undefined, { alwaysReasoning: true }).reasoningEffort,
+		).toBe("high");
+		expect(
+			buildMantleOpenAIOptions("none", false, undefined, { alwaysReasoning: true }).reasoningEffort,
+		).toBe("low");
+	});
+});

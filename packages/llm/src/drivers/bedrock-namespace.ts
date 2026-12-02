@@ -52,6 +52,31 @@ import { createSigV4Fetch } from "./sigv4-fetch";
 const LINEUP_RETRY_BASE_MS = 2_000;
 
 /**
+ * The operator's per-M price overrides for one expanded model, preserving an
+ * explicit `0` and omitting absent components. `undefined` when the override
+ * sets no price at all, so catalog pricing stays in charge.
+ */
+function overridePricing(
+	override: NamespaceModelOverride | undefined,
+): ModelDescriptor["pricing"] | undefined {
+	if (!override) return undefined;
+	const pricing: NonNullable<ModelDescriptor["pricing"]> = {
+		...(override.pricePerMInput !== undefined && { inputPerM: override.pricePerMInput }),
+		...(override.pricePerMOutput !== undefined && { outputPerM: override.pricePerMOutput }),
+		...(override.pricePerMCacheRead !== undefined && {
+			cacheReadPerM: override.pricePerMCacheRead,
+		}),
+		...(override.pricePerMCacheWrite !== undefined && {
+			cacheWritePerM: override.pricePerMCacheWrite,
+		}),
+		...(override.pricePerMCacheWrite1h !== undefined && {
+			cacheWrite1hPerM: override.pricePerMCacheWrite1h,
+		}),
+	};
+	return Object.keys(pricing).length > 0 ? pricing : undefined;
+}
+
+/**
  * The bedrock-runtime OpenAI Responses base URL for a region (the AI SDK's
  * OpenAI provider appends `/responses`). Distinct from the mantle host, which is
  * `bedrock-mantle.{region}.api.aws/openai/v1`. Both sign SigV4 service `bedrock`.
@@ -225,12 +250,17 @@ class BedrockNamespaceLineup {
 			this.cfg.modelOverrides?.[entry.providerModelId] ??
 			this.cfg.modelOverrides?.[entry.callableId];
 		const promptCaching = override?.promptCaching ?? entry.promptCaching;
+		// Vision: an explicit override wins; else a published modality list decides
+		// (false for a text-only list such as `amazon.ergo-1.0`'s `["TEXT"]`); a row
+		// with no modality list is unknown and keeps the permissive default the
+		// catalog layer refines from models.dev.
+		const vision = override?.vision ?? discovered.capabilities?.vision ?? true;
 		const capabilities: BackendCapabilities = {
 			streaming: true,
 			tool_use: true,
 			system_prompt: true,
 			prompt_caching: promptCaching,
-			vision: true,
+			vision,
 			// Reasoning capability is resolved by the catalog layer from
 			// models.dev / provider metadata; the descriptor carries a
 			// conservative default that the catalog refines.
@@ -238,11 +268,13 @@ class BedrockNamespaceLineup {
 			...(override?.contextWindow !== undefined && { max_context: override.contextWindow }),
 		};
 		const backendId = `${this.cfg.namespaceId}-${entry.providerModelId}`;
+		const pricing = overridePricing(override);
 		const descriptor: ModelDescriptor = {
 			id: backendId,
 			providerModelId: entry.providerModelId,
 			discovered,
 			capabilities,
+			...(pricing !== undefined && { pricing }),
 			...(override?.logicalModel !== undefined && { logicalModel: override.logicalModel }),
 			...(override?.maxOutputTokens !== undefined && {
 				maxOutputTokens: override.maxOutputTokens,
@@ -271,7 +303,12 @@ class BedrockNamespaceLineup {
 				providerMode: "openai_responses",
 				...(this.cfg.mantle
 					? {}
-					: { baseUrl: deriveBedrockRuntimeResponsesBaseUrl(this.cfg.region) }),
+					: {
+							baseUrl: deriveBedrockRuntimeResponsesBaseUrl(this.cfg.region),
+							// bedrock-runtime Responses publishes summarized reasoning; the
+							// Mantle host rejects `reasoning.summary` and keeps it off.
+							reasoningSummaries: true,
+						}),
 				...(this.cfg.profile !== undefined && { profile: this.cfg.profile }),
 				...(this.cfg.logger !== undefined && { logger: this.cfg.logger }),
 				...(this.cfg.siteId !== undefined && { siteId: this.cfg.siteId }),

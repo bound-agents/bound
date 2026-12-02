@@ -62,6 +62,7 @@ import type { CreditStep } from "../fallback-credit";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "../types";
 import { resolveAwsCredentials } from "./aws-credential-cache";
+import { floorAlwaysReasoningMaxTokens, isAlwaysReasoningModel } from "./bedrock-reasoning-guards";
 import {
 	CacheFieldRecoveryState,
 	classifyCacheFieldRejection,
@@ -219,6 +220,15 @@ function quantizeResponsesCacheTtl(cacheTtl: string | undefined): ResponsesCache
  * `400 Unsupported parameter: 'reasoning.summary'` (it uses encrypted reasoning, not summaries). Pinning
  * `null` (the SDK checks `!== undefined`, schema is `.nullish()`) takes the explicit branch and drops the
  * field from the wire body. `undefined` would fall back into the `"detailed"` default and NOT fix it.
+ *
+ * `reasoningSummary` is the one exception: a route that publishes summarized
+ * reasoning (bedrock-runtime Responses, e.g. `amazon.ergo-1.0`) passes
+ * `"auto"` when the turn asks for `thinking.display: "summarized"`. The Mantle
+ * host never sets it, so Mantle turns keep the pinned `null`.
+ *
+ * `alwaysReasoning` marks a model that cannot switch reasoning off. A
+ * disabled-thinking turn then maps to `"low"` instead of `"none"`, which such a
+ * model rejects or ignores (see `bedrock-reasoning-guards.ts`).
  */
 export function buildMantleOpenAIOptions(
 	effort: ChatParams["effort"],
@@ -235,17 +245,42 @@ export function buildMantleOpenAIOptions(
 	 * (GPT-5.x caches nothing without it).
 	 */
 	cacheTtl?: string,
+	opts: { reasoningSummary?: "auto" | null; alwaysReasoning?: boolean } = {},
 ): Record<string, string | boolean | null | Record<string, string>> {
-	const reasoningEffort = reasoningDisabled ? "none" : toReasoningEffort(effort);
+	const reasoningEffort = opts.alwaysReasoning
+		? ((reasoningDisabled ? undefined : toReasoningEffort(effort)) ?? "low")
+		: reasoningDisabled
+			? "none"
+			: toReasoningEffort(effort);
 	const responsesTtl = quantizeResponsesCacheTtl(cacheTtl);
 	return {
 		store: false,
 		promptCacheRetention: "24h",
 		forceReasoning: true,
-		reasoningSummary: null,
+		reasoningSummary: opts.reasoningSummary ?? null,
 		...(responsesTtl !== undefined && { promptCacheOptions: { ttl: responsesTtl } }),
 		...(reasoningEffort && { reasoningEffort }),
 	};
+}
+
+/**
+ * Classify a Responses `400 Unsupported parameter: 'reasoning.summary'`. Walks
+ * the same error chain as the cache-field classifier and matches the parameter
+ * name only, so any other 400 is left alone.
+ */
+function isReasoningSummaryRejection(err: unknown): boolean {
+	for (const node of walkErrorChain(err)) {
+		const e = node as { message?: unknown; responseBody?: unknown };
+		for (const text of [e.message, e.responseBody]) {
+			if (
+				typeof text === "string" &&
+				/unsupported parameter:?\s*'?reasoning\.summary/i.test(text)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
@@ -285,6 +320,12 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 	private readonly routePrefixByModel = new Map<string, "/v1" | "/openai/v1">();
 	// Retained so the openai provider can be rebuilt with the alternate prefix.
 	private readonly rebuildOpenAIProvider?: (prefix: "/v1" | "/openai/v1") => void;
+	// True when this route publishes summarized reasoning (bedrock-runtime
+	// Responses). The Mantle host rejects `reasoning.summary`, so it stays false.
+	private readonly reasoningSummaries: boolean;
+	// Models whose route rejected `reasoning.summary` once. Remembered per served
+	// model id so later turns send `null` and the one-shot retry never repeats.
+	private readonly reasoningSummaryRejected = new Set<string>();
 
 	constructor(config: {
 		region: string;
@@ -312,11 +353,18 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		 * Omitted in tests that don't exercise the cross-host path.
 		 */
 		siteId?: string;
+		/**
+		 * Route publishes summarized reasoning on Responses (bedrock-runtime). When
+		 * true, a turn asking for `thinking.display: "summarized"` sends
+		 * `reasoning.summary: "auto"`. Absent/false keeps Mantle's pinned `null`.
+		 */
+		reasoningSummaries?: boolean;
 	}) {
 		this.model = config.model;
 		this.contextWindow = config.contextWindow;
 		this.providerMode = config.providerMode;
 		this.logger = config.logger;
+		this.reasoningSummaries = config.reasoningSummaries === true;
 		this.discoveryRegion = config.region;
 		this.reasoningOrigin = buildReasoningOrigin({
 			siteId: config.siteId,
@@ -566,6 +614,17 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 					: params.cache_ttl;
 
 		// new request (new SigV4 signature, new stream), not a replayed one.
+		// Always-reasoning guards (bedrock-reasoning-guards.ts): no `none` effort and
+		// a cap floor so a small internal-call budget still leaves room for text.
+		const alwaysReasoning = isAlwaysReasoningModel(modelId);
+		const maxOutputTokens = floorAlwaysReasoningMaxTokens(params.max_tokens || undefined, modelId);
+		// Summarized reasoning: only on a route that publishes it (bedrock-runtime),
+		// only when the turn asks for it, and never again after this route rejected it.
+		const sendReasoningSummary =
+			this.reasoningSummaries &&
+			params.thinking?.type === "adaptive" &&
+			params.thinking.display === "summarized" &&
+			!this.reasoningSummaryRejected.has(modelId);
 		const runAttempt = (
 			attemptMessages: ReturnType<typeof buildMessages>,
 		): AsyncIterable<StreamChunk> =>
@@ -578,7 +637,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 						allowSystemInMessages: true,
 						...(systemParam && { system: systemParam }),
 						...(tools && { tools }),
-						...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+						...(maxOutputTokens !== undefined && { maxOutputTokens }),
 						...(params.temperature !== undefined && { temperature: params.temperature }),
 						...(params.top_p !== undefined && { topP: params.top_p }),
 						...(tools && params.tool_choice && { toolChoice: params.tool_choice }),
@@ -588,6 +647,10 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 								params.effort,
 								params.thinking?.type === "disabled",
 								requestedCacheTtl,
+								{
+									reasoningSummary: sendReasoningSummary ? "auto" : null,
+									alwaysReasoning,
+								},
 							),
 						},
 					}).fullStream,
@@ -643,6 +706,21 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		try {
 			yield* runWithReasoningRetry();
 		} catch (err) {
+			// Unsupported reasoning summary: this route advertised summaries but rejected
+			// `reasoning.summary`. Only reachable when this attempt SENT a summary (a
+			// bedrock-runtime route + a summarized turn), so a Mantle-host route never
+			// retries here. Record the rejection for this model and reissue ONCE; the
+			// retry sends `null` (the recorded rejection gates `sendReasoningSummary`),
+			// so a second summary rejection is impossible and any other error propagates.
+			if (sendReasoningSummary && isReasoningSummaryRejection(err)) {
+				this.reasoningSummaryRejected.add(modelId);
+				this.logger?.warn?.(
+					`[${PROVIDER_NAME}] reasoning.summary rejected; retrying once without it and remembering for this route`,
+					{ model: modelId },
+				);
+				yield* this.chatStream(params);
+				return;
+			}
 			// A cache-field rejection: record the per-route decision and reissue once.
 			// The ttl field accepts duration strings; a provider-listed value is reused
 			// only when it is one (a Responses endpoint listing implicit/explicit modes
