@@ -239,8 +239,11 @@ export interface WsServerConfig {
 		continueConsistencyStream: (peerSiteId: string) => void;
 	};
 	/**
-	 * Delay before the hub retries a connection whose `ws.send` threw. A throw
-	 * queues nothing, so Bun's drain event never fires for it. Default 1000ms.
+	 * Delay before the hub retries a connection left in "pressured": either
+	 * `ws.send` threw (nothing queued, so Bun's drain never fires for it) or it
+	 * returned -1 (queued) and Bun's drain may still never arrive (#376). The
+	 * retry only resumes paused streams; it never re-sends a queued frame.
+	 * Default 1000ms.
 	 */
 	sendRetryMs?: number;
 	logger?: Logger;
@@ -352,7 +355,11 @@ export function createWsHandlers(config: WsServerConfig): {
 						if (result === -1) {
 							// Data was queued — report success so the caller advances
 							// its cursor. Mark pressured so the NEXT send waits for drain.
+							// Bun is not guaranteed to fire drain() for this socket, so arm
+							// the deduplicated retry as a bounded fallback (#376). The
+							// queued frame is never re-sent: the retry only resumes streams.
 							ws.data.sendState = "pressured";
+							scheduleSendRetry(ws);
 							return true;
 						}
 						// result === 0: socket closed

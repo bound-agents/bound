@@ -190,6 +190,31 @@ describe("consistency table digest short-circuit (#248)", () => {
 		expect(result.backfilled).toBe(1);
 	});
 
+	it("a hub heartbeat-only hosts.modified_at bump is drift the spoke pulls (#376)", async () => {
+		for (const db of [cluster.hub.db, cluster.spokes[0].db]) {
+			db.run(
+				"INSERT OR REPLACE INTO hosts (site_id, host_name, version, online_at, modified_at, work_spool_capable, deleted) VALUES ('msi-site', 'MSI', '0.0.0', '2026-12-01T23:00:27.130Z', '2026-12-01T23:00:27.130Z', 1, 0)",
+			);
+		}
+		const converged = await runBackfill();
+		expect(converged.frames.find((frame) => frame.table === "hosts")?.digest_match).toBe(true);
+
+		// startHostHeartbeat writes only modified_at.
+		cluster.hub.db.run(
+			"UPDATE hosts SET modified_at = '2026-12-02T00:10:00.000Z' WHERE site_id = 'msi-site'",
+		);
+		const { result, frames } = await runBackfill();
+		const hosts = frames.find((frame) => frame.table === "hosts");
+		expect(hosts?.digest_match).not.toBe(true);
+		expect(result.requested).toBeGreaterThanOrEqual(1);
+		await until("hub heartbeat applied on spoke", () => {
+			const row = cluster.spokes[0].db
+				.query("SELECT modified_at FROM hosts WHERE site_id = 'msi-site'")
+				.get() as { modified_at: string } | null;
+			return row?.modified_at === "2026-12-02T00:10:00.000Z";
+		});
+	});
+
 	it("hub and spoke digests agree for every converged table", () => {
 		for (const table of ["semantic_memory", "messages", "hosts", "cluster_config"] as const) {
 			expect(computeTableStateDigest(cluster.hub.db, table).digest).toBe(
