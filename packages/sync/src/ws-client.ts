@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { Logger } from "@bound/shared";
 import type { KeyManager } from "./key-manager.js";
-import { incrementSyncErrors, resetSyncErrors } from "./peer-cursor.js";
+import { DEFAULT_PARTIAL_WEDGE_THRESHOLD, PartialWedgeDetector } from "./partial-wedge.js";
+import { getPeerCursor, incrementSyncErrors, resetSyncErrors } from "./peer-cursor.js";
 import { signRequest } from "./signing.js";
 import { type HandshakeSpan, startWsHandshake } from "./telemetry.js";
 import type {
@@ -76,6 +77,11 @@ export interface WsClientConfig {
 	 *  synchronous catch, and a stalled upgrade reaches neither.
 	 *  0 = disabled, default 20000 (20s). */
 	handshakeTimeoutMs?: number;
+	/** Partial-wedge detection (#377): consecutive periodic consistency passes
+	 *  that find remote drift while the hub's `sync_state.last_received` stays
+	 *  put before the client cycles its socket via `forceReconnect`. Requires
+	 *  `db`. 0 = disabled, default 3. */
+	partialWedgeThreshold?: number;
 	/** Local DB, used to record handshake failures on `sync_state.sync_errors`
 	 *  so `hostinfo` / the web UI stop reporting a clean mesh over a dark link. */
 	db?: Database;
@@ -99,6 +105,13 @@ export class WsSyncClient {
 	private hasOpenedOnce = false;
 	private connectionHealthy = false;
 	private stopped = false;
+	/** Set by forceReconnect() while the current socket closes: the next
+	 *  scheduleReconnect() dials immediately instead of waiting out backoff. */
+	private forceReconnectPending = false;
+	/** True between connect() entry and the socket being assigned (or failing),
+	 *  so forceReconnect() cannot start a second dial during signing. */
+	private connectInFlight = false;
+	private readonly wedgeDetector: PartialWedgeDetector | null;
 
 	/** Stable per-WsSyncClient identity (#253 spool-wedge canary). 8 hex chars minted
 	 *  once at construction so every log this instance emits can be tied back to a
@@ -149,7 +162,10 @@ export class WsSyncClient {
 	onConnected: (() => void) | null = null;
 	onDisconnected: (() => void) | null = null;
 
-	constructor(private config: WsClientConfig) {}
+	constructor(private config: WsClientConfig) {
+		const threshold = config.partialWedgeThreshold ?? DEFAULT_PARTIAL_WEDGE_THRESHOLD;
+		this.wedgeDetector = threshold > 0 ? new PartialWedgeDetector(threshold) : null;
+	}
 
 	/**
 	 * Establish WebSocket connection to hub with Ed25519 authentication.
@@ -168,6 +184,7 @@ export class WsSyncClient {
 
 		this.handshakeSpan?.complete("failed", new Error("superseded handshake"));
 		this.handshakeSpan = startWsHandshake();
+		this.connectInFlight = true;
 		try {
 			const { wsUrl } = this.deriveWsUrl(this.config.hubUrl);
 			const signedHeaders = await signRequest(
@@ -195,6 +212,8 @@ export class WsSyncClient {
 			this.recordHandshakeFailure(error instanceof Error ? error.message : String(error));
 			this.finishHandshake("failed", error);
 			this.scheduleReconnect();
+		} finally {
+			this.connectInFlight = false;
 		}
 	}
 
@@ -413,6 +432,7 @@ export class WsSyncClient {
 	 */
 	close(): void {
 		this.stopped = true;
+		this.forceReconnectPending = false;
 		this.stopBackfillTimer();
 		this.stopReconnectBackfillTimer();
 		this.stopLivenessTimer();
@@ -433,6 +453,52 @@ export class WsSyncClient {
 			}
 			this.ws = null;
 		}
+	}
+
+	/**
+	 * Nonterminal reconnect (#377). Cycles the hub socket and dials the next one
+	 * without waiting out reconnect backoff, so `handleOpen` re-drains the
+	 * changelog from `last_sent` and schedules a fresh backfill. The backoff
+	 * interval itself is left untouched for later, unforced failures.
+	 *
+	 * - `stopped`: close() already ran; nothing happens.
+	 * - `in_progress`: a dial or a forced cycle is already under way; nothing new
+	 *   is started, so repeated calls never create a second socket.
+	 * - `dialing`: no socket existed (waiting on backoff); the pending reconnect
+	 *   timer is cancelled and a dial starts now.
+	 * - `cycling`: the open socket is closing; its close handler dials at once.
+	 */
+	forceReconnect(reason = "operator"): "cycling" | "dialing" | "in_progress" | "stopped" {
+		if (this.stopped) return "stopped";
+		if (this.forceReconnectPending || this.connectInFlight) return "in_progress";
+		const ws = this.ws;
+		if (ws && ws.readyState === WebSocket.CONNECTING) return "in_progress";
+		this.config.logger?.warn("WsSyncClient: forced reconnect", {
+			reason,
+			peerSiteId: this.config.hubSiteId,
+			socketGeneration: this.socketGeneration,
+		});
+		if (!ws) {
+			if (this.reconnectTimer) {
+				clearTimeout(this.reconnectTimer);
+				this.reconnectTimer = null;
+			}
+			this.connect().catch((error) => {
+				this.config.logger?.error("WsSyncClient: forced reconnection attempt failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			return "dialing";
+		}
+		this.forceReconnectPending = true;
+		if (ws.readyState === WebSocket.OPEN) {
+			try {
+				ws.close();
+			} catch {
+				// best effort — handleClose still dials when the close lands
+			}
+		}
+		return "cycling";
 	}
 
 	/**
@@ -495,6 +561,10 @@ export class WsSyncClient {
 		this.finishHandshake("connected");
 		this.connectionHealthy = false;
 		this.sendState = "ready";
+		this.forceReconnectPending = false;
+		// A fresh socket is a fresh changelog session: re-base the wedge detector on
+		// the cursor as this connection opens, so the first periodic pass can count.
+		this.seedPartialWedgeBaseline();
 
 		// Wire up WsTransport peer
 		if (this.config.wsTransport && this.symmetricKey) {
@@ -807,12 +877,78 @@ export class WsSyncClient {
 		const intervalSeconds = this.config.backfillIntervalSeconds ?? 300;
 		if (intervalSeconds <= 0) return;
 		this.backfillTimer = setInterval(() => {
-			this.config.wsTransport?.runBackfill({ trigger: "periodic" }).catch((err: Error) => {
-				this.config.logger?.warn("[backfill] Periodic backfill failed", {
-					error: err.message,
+			const transport = this.config.wsTransport;
+			if (!transport) return;
+			transport
+				.runBackfill({ trigger: "periodic" })
+				.then((result) => this.observePartialWedge(result))
+				.catch((err: Error) => {
+					this.config.logger?.warn("[backfill] Periodic backfill failed", {
+						error: err.message,
+					});
 				});
-			});
 		}, intervalSeconds * 1000);
+	}
+
+	/**
+	 * Re-base the partial-wedge detector for a fresh socket (#377). The baseline
+	 * is the hub cursor as this connection opens, so the first periodic pass on
+	 * the connection already counts and `threshold` qualifying passes trigger on
+	 * the `threshold`-th. Changelog pushes this connection delivers move the
+	 * cursor off the baseline, which the detector treats as progress, not a
+	 * stall. An unreadable cursor leaves the baseline unknown: the first pass
+	 * then only re-establishes it.
+	 */
+	private seedPartialWedgeBaseline(): void {
+		if (!this.wedgeDetector) return;
+		if (!this.config.db) {
+			this.wedgeDetector.reset();
+			return;
+		}
+		try {
+			this.wedgeDetector.reset(
+				getPeerCursor(this.config.db, this.config.hubSiteId)?.last_received ?? null,
+			);
+		} catch (error) {
+			this.wedgeDetector.reset();
+			this.config.logger?.debug("WsSyncClient: partial-wedge baseline read failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * Feed one completed periodic consistency pass to the partial-wedge detector
+	 * (#377). Skipped passes (cooldown / already running) are not observations.
+	 * Remote drift means the pass had rows to pull from the hub, which includes
+	 * `hosts` heartbeat-only drift now that `hosts.modified_at` is hashed (#376).
+	 */
+	private observePartialWedge(result: { requested: number; skipped?: string }): void {
+		if (!this.wedgeDetector || !this.config.db || result.skipped) return;
+		if (this.stopped || !this.connected) return;
+		let changelogCursor: string | null;
+		try {
+			changelogCursor = getPeerCursor(this.config.db, this.config.hubSiteId)?.last_received ?? null;
+		} catch (error) {
+			this.config.logger?.debug("WsSyncClient: partial-wedge cursor read failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return;
+		}
+		const verdict = this.wedgeDetector.observe({
+			remoteDrift: result.requested > 0,
+			changelogCursor,
+		});
+		if (verdict.action !== "reconnect") return;
+		this.config.logger?.warn(
+			"WsSyncClient: partial wedge — remote drift with stalled changelog cursor, forcing reconnect",
+			{
+				peerSiteId: this.config.hubSiteId,
+				stalledObservations: verdict.stalledObservations,
+				lastReceived: verdict.changelogCursor,
+			},
+		);
+		this.forceReconnect("partial_wedge");
 	}
 
 	private stopBackfillTimer(): void {
@@ -1012,6 +1148,31 @@ export class WsSyncClient {
 	 */
 	private scheduleReconnect(): void {
 		if (this.stopped) {
+			return;
+		}
+		// One pending reconnect at a time: a second schedule replaces the first
+		// instead of racing it into a duplicate socket.
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+
+		if (this.forceReconnectPending) {
+			// forceReconnect() asked for this cycle: dial on the next tick and leave
+			// the backoff interval as it was. A timer (not a direct call) keeps
+			// close() able to cancel the dial.
+			this.forceReconnectPending = false;
+			this.config.logger?.info("WsSyncClient: scheduling forced reconnection", {
+				delaySeconds: 0,
+			});
+			this.reconnectTimer = setTimeout(() => {
+				this.reconnectTimer = null;
+				this.connect().catch((error) => {
+					this.config.logger?.error("WsSyncClient: reconnection attempt failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			}, 0);
 			return;
 		}
 

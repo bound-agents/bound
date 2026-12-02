@@ -2672,10 +2672,14 @@ export class WsTransport {
 	private static readonly BACKFILL_COOLDOWN_MS = 5 * 60 * 1000;
 	private backfillRunning = false;
 	private lastBackfillAt = 0;
-	async runBackfill(opts?: {
-		isFirstConnect?: boolean;
-		trigger?: BackfillTrigger;
-	}): Promise<{ backfilled: number; tables: number; requested: number; pulled: number }> {
+	async runBackfill(opts?: { isFirstConnect?: boolean; trigger?: BackfillTrigger }): Promise<{
+		backfilled: number;
+		tables: number;
+		requested: number;
+		pulled: number;
+		/** Set when no consistency pass ran, so the zero counts are not an observation. */
+		skipped?: "running" | "cooldown";
+	}> {
 		const trigger = opts?.trigger ?? (opts?.isFirstConnect ? "initial" : "periodic");
 		if (this.backfillRunning) {
 			// A concurrent backfill is normal on slow or unstable connections (#160):
@@ -2684,7 +2688,7 @@ export class WsTransport {
 			// callers don't log warn-level noise for an expected condition.
 			this.config.logger?.debug("[backfill] Skipping — already in progress");
 			startBackfill.skip("running", trigger);
-			return { backfilled: 0, tables: 0, requested: 0, pulled: 0 };
+			return { backfilled: 0, tables: 0, requested: 0, pulled: 0, skipped: "running" };
 		}
 		const elapsed = Date.now() - this.lastBackfillAt;
 		if (this.lastBackfillAt > 0 && elapsed < WsTransport.BACKFILL_COOLDOWN_MS) {
@@ -2692,7 +2696,7 @@ export class WsTransport {
 				remainingMs: WsTransport.BACKFILL_COOLDOWN_MS - elapsed,
 			});
 			startBackfill.skip("cooldown", trigger);
-			return { backfilled: 0, tables: 0, requested: 0, pulled: 0 };
+			return { backfilled: 0, tables: 0, requested: 0, pulled: 0, skipped: "cooldown" };
 		}
 		this.backfillRunning = true;
 		const operation = startBackfill(trigger);

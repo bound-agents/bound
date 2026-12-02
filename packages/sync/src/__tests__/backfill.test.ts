@@ -192,7 +192,13 @@ describe("WsTransport.runBackfill", () => {
 		// path, rather than throwing — otherwise callers log warn-level noise for an
 		// expected condition.
 		const second = await transport.runBackfill();
-		expect(second).toEqual({ backfilled: 0, tables: 0, requested: 0, pulled: 0 });
+		expect(second).toEqual({
+			backfilled: 0,
+			tables: 0,
+			requested: 0,
+			pulled: 0,
+			skipped: "running",
+		});
 
 		resolveFirst?.(new Map());
 		await first;

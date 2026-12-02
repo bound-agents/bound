@@ -625,6 +625,12 @@ export const wsSchema = z
 		 *  timer and the client would latch dark until restart.
 		 *  0 = disabled, default 20000 (20s). */
 		handshake_timeout_ms: durationMsSchema({ min: 0 }).default(20_000),
+		/** Partial-wedge detection: consecutive periodic backfill passes that find
+		 *  rows to pull from the hub while the hub's `sync_state.last_received`
+		 *  stays put before the spoke cycles its hub socket. Counts passes, not
+		 *  seconds, so detection latency is this times `backfill_interval`.
+		 *  0 = disabled. Omitted → the client default (3). */
+		partial_wedge_threshold: z.number().int().min(0).optional(),
 		/** Maximum concurrent in-flight client tool calls per client connection
 		 *  from auxiliary threads. Calls over the cap wait in a FIFO queue on the
 		 *  session host; the parent thread's own calls bypass it. Default 8. */

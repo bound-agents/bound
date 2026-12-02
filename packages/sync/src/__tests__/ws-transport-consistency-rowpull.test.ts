@@ -566,7 +566,13 @@ describe("WsTransport.runBackfill — local-only push and remote-only pull diff"
 		const second = await spoke.transport.runBackfill();
 		await first;
 		// The concurrent second call short-circuits to the running-skip path.
-		expect(second).toEqual({ backfilled: 0, tables: 0, requested: 0, pulled: 0 });
+		expect(second).toEqual({
+			backfilled: 0,
+			tables: 0,
+			requested: 0,
+			pulled: 0,
+			skipped: "running",
+		});
 	});
 
 	it("pulls remote-only rows (drives the row-pull leg of executeBackfill)", async () => {
