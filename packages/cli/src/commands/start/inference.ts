@@ -371,36 +371,53 @@ const lastRegisteredByProvider = new Map<string, string[]>();
  */
 const expandedBackendDiscovery = new Map<string, DiscoveredModel | undefined>();
 
+/** Outcome of one coalesced catalog pass, delivered to every schedule() it covered. */
+export type CatalogPassOutcome = { ok: true } | { ok: false; error: unknown };
+
 /**
  * A coalescing runner for an async pass. `schedule()` starts a pass on the next
  * microtask when idle, so N synchronous schedules (N namespaces registering in
  * one tick) run once; a schedule that lands while a pass is running queues
  * exactly one trailing pass, so the last state is always resolved without
  * passes ever running concurrently. A failing pass is reported through
- * `onError` and never rejects. `settled()` resolves once the queue drains.
+ * `onError` (background logging) and never rejects. `schedule()` resolves with
+ * the outcome of the pass that covers that request, so a caller that must
+ * report failure (the operator refresh) can await it; fire-and-forget callers
+ * ignore it. `settled()` resolves once the queue drains.
  */
 export function createCoalescedPass(
 	run: () => Promise<void>,
 	onError: (error: unknown) => void,
-): { schedule(): void; settled(): Promise<void> } {
+): { schedule(): Promise<CatalogPassOutcome>; settled(): Promise<void> } {
 	let draining: Promise<void> | null = null;
 	let pending = false;
+	let waiters: Array<(outcome: CatalogPassOutcome) => void> = [];
 	const drain = async (): Promise<void> => {
 		await Promise.resolve();
 		while (pending) {
 			pending = false;
+			// Requests that arrived before this pass started are covered by it;
+			// later ones wait for the trailing pass.
+			const covered = waiters;
+			waiters = [];
+			let outcome: CatalogPassOutcome;
 			try {
 				await run();
+				outcome = { ok: true };
 			} catch (error) {
 				onError(error);
+				outcome = { ok: false, error };
 			}
+			for (const resolve of covered) resolve(outcome);
 		}
 		draining = null;
 	};
 	return {
 		schedule() {
 			pending = true;
+			const result = new Promise<CatalogPassOutcome>((resolve) => waiters.push(resolve));
 			if (!draining) draining = drain();
+			return result;
 		},
 		settled() {
 			return draining ?? Promise.resolve();
@@ -469,36 +486,7 @@ export function wireBackendReadiness(
 	// through a per-router coalescing runner: namespaces registering together at
 	// boot share one pass, and a registration during a running pass gets one
 	// trailing pass over the latest live config.
-	let state = expandedCatalogPasses.get(modelRouter);
-	if (!state) {
-		const created = {
-			cache: options?.modelsDevCache ?? null,
-			pass: createCoalescedPass(
-				async () => {
-					if (isDbClosed(appContext.db)) return;
-					const aliases = new Map<string, string | null>(
-						listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
-					);
-					await resolveGateApplyAdvertise(
-						appContext,
-						modelRouter,
-						appContext.config.modelBackends,
-						created.cache,
-						aliases,
-					);
-				},
-				(error) =>
-					appContext.logger.warn("[llm] Expanded-backend catalog pass failed", {
-						error: formatError(error as Error),
-					}),
-			),
-		};
-		state = created;
-		expandedCatalogPasses.set(modelRouter, state);
-	} else if (options?.modelsDevCache !== undefined) {
-		state.cache = options.modelsDevCache;
-	}
-	const catalogPass = state.pass;
+	const catalogPass = ensureCatalogPass(appContext, modelRouter, options?.modelsDevCache).pass;
 
 	for (const { id: namespaceId } of readinessBackends) {
 		const registrar: ModelRegistrar = {
@@ -589,7 +577,7 @@ export function wireBackendReadiness(
 				//    rows and the router carry resolved logical model, window,
 				//    pricing and reasoning, and unready models are gated (R-MC4).
 				advertiseLocalModels(appContext, modelRouter, appContext.config.modelBackends);
-				catalogPass.schedule();
+				void catalogPass.schedule();
 
 				appContext.logger.info("[llm] Dynamic backend lineup registered", {
 					providerId,
@@ -602,6 +590,50 @@ export function wireBackendReadiness(
 		const backend = modelRouter.tryGetBackend(namespaceId);
 		backend?.readiness?.start(registrar);
 	}
+}
+
+/**
+ * The per-router catalog pass (resolve → gate → apply → advertise over the LIVE
+ * shared config), created once and reused by startup, expanded-backend
+ * registration, and every `models.dev` refresh result. Its coalescing runner is
+ * the single serialization point, so two triggers never gate or apply
+ * concurrently. A later call with an explicit `cache` replaces the cache the
+ * pass resolves against (SIGHUP re-wiring).
+ */
+function ensureCatalogPass(
+	appContext: AppContext,
+	modelRouter: ReturnType<typeof createModelRouter>,
+	cache?: ModelsDevCache | null,
+): { cache: ModelsDevCache | null; pass: ReturnType<typeof createCoalescedPass> } {
+	const existing = expandedCatalogPasses.get(modelRouter);
+	if (existing) {
+		if (cache !== undefined) existing.cache = cache;
+		return existing;
+	}
+	const created: { cache: ModelsDevCache | null; pass: ReturnType<typeof createCoalescedPass> } = {
+		cache: cache ?? null,
+		pass: createCoalescedPass(
+			async () => {
+				if (isDbClosed(appContext.db)) return;
+				const aliases = new Map<string, string | null>(
+					listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
+				);
+				await resolveGateApplyAdvertise(
+					appContext,
+					modelRouter,
+					appContext.config.modelBackends,
+					created.cache,
+					aliases,
+				);
+			},
+			(error) =>
+				appContext.logger.warn("[llm] Catalog resolve/gate/advertise pass failed", {
+					error: formatError(error as Error),
+				}),
+		),
+	};
+	expandedCatalogPasses.set(modelRouter, created);
+	return created;
 }
 
 /**
@@ -872,58 +904,39 @@ export async function initInference(
 						}),
 						...(options?.modelsDevFetch && { fetchImpl: options.modelsDevFetch }),
 					});
+		// One catalog pass per router (resolve → gate → apply → advertise), shared
+		// by startup, every models.dev refresh result, and expanded-backend
+		// registration; its coalescing runner serializes them.
+		const catalog = ensureCatalogPass(appContext, modelRouter, modelsDevCache);
 		if (modelsDevCache) {
-			await modelsDevCache.load();
-			// The refresh is DETACHED (R-MC6: an unreachable registry must not block
-			// startup). Its continuation re-advertises off the node-owned DB, so it
-			// MUST NOT run after the node tears down and closes that DB — a stray write
-			// to a closed `bun:sqlite` handle throws `RangeError: Cannot use a closed
-			// database`, which as an unhandled rejection from a detached promise crashes
-			// whatever is running at that moment (under the test runner, an unrelated
-			// test). The node lifecycle owns this promise: it is returned on
-			// `InferenceResult.modelsDevRefresh` so `startNode`'s `stop()` awaits it, and
-			// the continuation re-checks DB liveness before touching it.
-			modelsDevRefresh = modelsDevCache.refresh().then(async (status) => {
-				if (isDbClosed(appContext.db)) return status;
+			const cache = modelsDevCache;
+			await cache.load();
+			// Every refresh — startup and periodic (R-MC5) — goes through the
+			// cache's serialized run queue and lands here. The cache awaits this hook
+			// before starting another run, and `stop()` awaits a hook already running,
+			// so teardown never closes the DB under it. First-boot trap (R-MC4): a
+			// backend gated unready against an empty snapshot flips ready when an
+			// `updated` run lands, with no restart. The returned outcome rides on the
+			// run (`refreshRun().hookResult`); background runs ignore it (onError
+			// already logged).
+			const onResult = async (status: RefreshStatus): Promise<CatalogPassOutcome | undefined> => {
+				if (isDbClosed(appContext.db)) return undefined;
 				appContext.logger.info(`[llm] models.dev cache refresh: ${status}`);
-				// First-boot trap (R-MC4): a fresh host with no cache resolves against
-				// an empty snapshot, so a backend that depends on models.dev for its
-				// max_context starts unready. When the refresh lands a CHANGED snapshot,
-				// re-resolve the catalog, flip any newly-ready backends on
-				// (`gateUnreadyBackends` clears their not-ready flag), and re-advertise
-				// so peers learn them — all without a restart.
-				if (status !== "updated") return status;
-				// The LIVE config: expanded namespace rows and a SIGHUP-reloaded config
-				// replace the startup snapshot, and a first-boot-unready expanded backend
-				// must be able to recover its window from this refresh too.
-				const liveBackends = appContext.config.modelBackends;
-				const refreshedCatalog = await resolveLocalCatalog(
-					modelRouter,
-					liveBackends,
-					modelsDevCache,
-					aliases,
-					appContext.logger,
-				);
-				// The async re-resolution above can straddle teardown; re-check before
-				// the DB-touching gate + advertise.
-				if (isDbClosed(appContext.db)) return status;
-				gateUnreadyBackends(modelRouter, refreshedCatalog, appContext.logger);
-				// Re-apply resolved metadata to the local routing path so a backend whose
-				// window/output budget now resolves from the refreshed models.dev snapshot
-				// starts using the real values without a restart (requirement 1).
-				modelRouter.applyResolvedCatalog(refreshedCatalog, appContext.logger);
-				advertiseLocalModels(appContext, modelRouter, liveBackends, refreshedCatalog);
-				return status;
-			});
+				if (status !== "updated") return undefined;
+				return catalog.pass.schedule();
+			};
+			// The startup refresh is DETACHED (R-MC6: an unreachable registry must not
+			// block startup). The node lifecycle owns the promise and awaits it after
+			// `cache.stop()` at teardown. Issued before start() so the periodic timer
+			// arms off this run's completion instead of firing a second fetch.
+			modelsDevRefresh = cache.refresh();
+			cache.start({ onResult });
 		}
 
-		// Resolve the catalog, gate R-MC4 unready backends, apply resolved metadata
-		// to the local routing path, and advertise — the shared sequence reused by
-		// the models.dev refresh continuation and the SIGHUP reload path.
-		const aliases = new Map<string, string | null>(
-			listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
-		);
-		await resolveGateApplyAdvertise(appContext, modelRouter, rawBackends, modelsDevCache, aliases);
+		// The startup resolve → gate → apply → advertise, through the same pass so
+		// it cannot interleave with a fast-landing refresh result.
+		void catalog.pass.schedule();
+		await catalog.pass.settled();
 		// Kick off any self-configuring backends' background lineup fetch. Does
 		// NOT block startup — readiness backends stay not-ready (excluded from
 		// selection) until their fetch lands. Generic; umans is the first user.

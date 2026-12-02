@@ -582,3 +582,357 @@ describe("ModelsDevCache — in-memory only (cachePath null)", () => {
 		expect(cache.getIndex().size).toBeGreaterThan(0);
 	});
 });
+
+describe("aggregator alias fallback for Bedrock-style ids (#372)", () => {
+	const ergoRow = (context: number, input: number) => ({
+		name: "Amazon: Ergo 1.0",
+		limit: { context, output: 131072 },
+		cost: { input, output: 3, cache_read: 0.03 },
+		modalities: { input: ["text", "image"] },
+		reasoning: true,
+	});
+
+	it("resolves a Bedrock id from an aggregator-only row with limits but no pricing or name", () => {
+		const index = indexModelsDevSnapshot({
+			openrouter: { models: { "amazon/ergo-1.0": ergoRow(1048576, 1) } },
+		});
+		for (const provider of ["bedrock", "bedrock-mantle"]) {
+			const hit = lookupModelsDevScoped(index, provider, "amazon.ergo-1.0");
+			expect(hit?.capabilities?.max_context).toBe(1048576);
+			expect(hit?.max_output_tokens).toBe(131072);
+			expect(hit?.capabilities?.vision).toBe(true);
+			expect(hit?.pricing).toBeUndefined();
+			expect(hit?.display_name).toBeUndefined();
+		}
+		// Region-prefixed profile resolves to the same family alias.
+		expect(
+			lookupModelsDevScoped(index, "bedrock", "us.amazon.ergo-1.0")?.capabilities?.max_context,
+		).toBe(1048576);
+	});
+
+	it("uses openrouter > vercel > kilo precedence regardless of payload key order", () => {
+		const index = indexModelsDevSnapshot({
+			kilo: { models: { "amazon/ergo-1.0": ergoRow(3, 1) } },
+			vercel: { models: { "amazon/ergo-1.0": ergoRow(2, 1) } },
+			openrouter: { models: { "amazon/ergo-1.0": ergoRow(1, 1) } },
+		});
+		expect(
+			lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0")?.capabilities?.max_context,
+		).toBe(1);
+		const noOpenrouter = indexModelsDevSnapshot({
+			kilo: { models: { "amazon/ergo-1.0": ergoRow(3, 1) } },
+			vercel: { models: { "amazon/ergo-1.0": ergoRow(2, 1) } },
+		});
+		expect(
+			lookupModelsDevScoped(noOpenrouter, "bedrock", "amazon.ergo-1.0")?.capabilities?.max_context,
+		).toBe(2);
+	});
+
+	it("never outranks the exact, scoped, or cross-provider canonical rows", () => {
+		const primary = { limit: { context: 500, output: 50 }, cost: { input: 9, output: 9 } };
+		const payload = {
+			openrouter: { models: { "amazon/ergo-1.0": ergoRow(1048576, 1) } },
+			"amazon-bedrock": {
+				models: {
+					"amazon.ergo-1.0": primary,
+					"global.amazon.ergo-1.0": { ...primary, limit: { context: 600, output: 50 } },
+				},
+			},
+		};
+		const index = indexModelsDevSnapshot(payload);
+		expect(
+			lookupModelsDevScoped(index, "bedrock", "global.amazon.ergo-1.0")?.capabilities?.max_context,
+		).toBe(600);
+		expect(
+			lookupModelsDevScoped(index, "bedrock", "eu.amazon.ergo-1.0")?.capabilities?.max_context,
+		).toBe(500);
+		expect(lookupModelsDevScoped(index, "bedrock", "amazon.ergo-1.0")?.pricing?.input_per_m).toBe(
+			9,
+		);
+
+		// A bare first-party row elsewhere (cross-provider canonical) also beats the alias.
+		const crossOnly = indexModelsDevSnapshot({
+			openrouter: { models: { "amazon/ergo-1.0": ergoRow(1048576, 1) } },
+			someprovider: { models: { "ergo-1.0": primary } },
+		});
+		expect(
+			lookupModelsDevScoped(crossOnly, "bedrock", "amazon.ergo-1.0")?.capabilities?.max_context,
+		).toBe(500);
+	});
+
+	it("does not change openai-compatible or other non-Bedrock lookups", () => {
+		const payload = {
+			openrouter: { models: { "amazon/ergo-1.0": ergoRow(1048576, 1) } },
+			anthropic: SAMPLE_PAYLOAD.anthropic,
+		};
+		const withAlias = indexModelsDevSnapshot(payload);
+		// Same lookups against an index with the alias space removed.
+		const withoutAlias = new Map(
+			[...withAlias].filter(([k]) => !k.startsWith("\u0000bedrock-alias")),
+		);
+		expect(withoutAlias.size).toBeLessThan(withAlias.size);
+		const probes: Array<[string, string]> = [
+			["openai-compatible", "ergo-1.0"],
+			["openai-compatible", "amazon/ergo-1.0"],
+			["openai-compatible", "amazon.ergo-1.0"],
+			["openai", "ergo-1.0"],
+			["anthropic", "ergo-1.0"],
+			["github-copilot", "ergo-1.0"],
+			["openai-compatible", "claude-opus-4"],
+		];
+		for (const [provider, id] of probes) {
+			expect(lookupModelsDevScoped(withAlias, provider, id)).toEqual(
+				lookupModelsDevScoped(withoutAlias, provider, id),
+			);
+			expect(lookupModelsDev(withAlias, provider, id)).toEqual(
+				lookupModelsDev(withoutAlias, provider, id),
+			);
+		}
+		expect(lookupModelsDevScoped(withAlias, "openai-compatible", "ergo-1.0")).toBeUndefined();
+		// The aggregator's own row still keys under its unchanged canonical key.
+		expect(
+			lookupModelsDevScoped(withAlias, "openai-compatible", "amazon/ergo-1.0")?.pricing
+				?.input_per_m,
+		).toBe(1);
+	});
+});
+
+/** A fetch whose responses the test releases one at a time. */
+function gatedFetch() {
+	const pending: Array<{ resolve: (r: Response) => void; signal?: AbortSignal | null }> = [];
+	let active = 0;
+	let maxActive = 0;
+	let calls = 0;
+	const fetchImpl = ((_url: unknown, init?: RequestInit) => {
+		calls += 1;
+		active += 1;
+		maxActive = Math.max(maxActive, active);
+		return new Promise<Response>((resolve, reject) => {
+			const done = (r: Response) => {
+				active -= 1;
+				resolve(r);
+			};
+			init?.signal?.addEventListener("abort", () => {
+				active -= 1;
+				reject(new DOMException("aborted", "AbortError"));
+			});
+			pending.push({ resolve: done, signal: init?.signal });
+		});
+	}) as unknown as typeof fetch;
+	return {
+		fetchImpl,
+		release: (body: unknown = SAMPLE_PAYLOAD) => pending.shift()?.resolve(jsonResponse(body)),
+		get calls() {
+			return calls;
+		},
+		get maxActive() {
+			return maxActive;
+		},
+		get pending() {
+			return pending.length;
+		},
+	};
+}
+
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+describe("ModelsDevCache — serialized refresh + stoppable schedule", () => {
+	it("never overlaps fetches; concurrent callers share one queued follow-up", async () => {
+		const gate = gatedFetch();
+		const cache = new ModelsDevCache({ cachePath: null, fetchImpl: gate.fetchImpl });
+		const first = cache.refresh(1);
+		const second = cache.refresh(2);
+		const third = cache.refresh(3);
+		expect(second).toBe(third);
+		await tick();
+		expect(gate.calls).toBe(1);
+		expect(cache.isRefreshing()).toBe(true);
+		gate.release();
+		expect(await first).toBe("updated");
+		await tick();
+		expect(gate.calls).toBe(2);
+		gate.release();
+		expect(await second).toBe("updated");
+		expect(await third).toBe("updated");
+		expect(gate.maxActive).toBe(1);
+		expect(cache.isRefreshing()).toBe(false);
+		await cache.stop();
+	});
+
+	it("runs the result hook inside the serialized section", async () => {
+		const gate = gatedFetch();
+		const cache = new ModelsDevCache({ cachePath: null, fetchImpl: gate.fetchImpl });
+		const events: string[] = [];
+		let releaseHook: () => void = () => {};
+		let hookCalls = 0;
+		cache.start({
+			initialDelayMs: 60_000,
+			onResult: async (status) => {
+				hookCalls += 1;
+				events.push(`hook-start:${status}`);
+				if (hookCalls === 1) await new Promise<void>((r) => (releaseHook = r));
+				events.push("hook-end");
+			},
+		});
+		const a = cache.refresh();
+		await tick();
+		gate.release();
+		await tick();
+		const b = cache.refresh();
+		await tick();
+		// Hook for run 1 is still blocked; run 2 must not have fetched.
+		expect(gate.calls).toBe(1);
+		releaseHook();
+		expect(await a).toBe("updated");
+		await tick();
+		expect(gate.calls).toBe(2);
+		gate.release();
+		expect(await b).toBe("updated");
+		expect(events).toEqual(["hook-start:updated", "hook-end", "hook-start:updated", "hook-end"]);
+		await cache.stop();
+	});
+
+	it("swallows a throwing hook without changing the status", async () => {
+		const cache = new ModelsDevCache({
+			cachePath: null,
+			fetchImpl: (async () => jsonResponse(SAMPLE_PAYLOAD)) as unknown as typeof fetch,
+		});
+		cache.start({
+			initialDelayMs: 60_000,
+			onResult: () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await cache.refresh()).toBe("updated");
+		await cache.stop();
+	});
+
+	it("fires periodic ticks, skipping ticks that land mid-run", async () => {
+		const gate = gatedFetch();
+		const cache = new ModelsDevCache({
+			cachePath: null,
+			fetchImpl: gate.fetchImpl,
+			refreshIntervalMs: 5,
+		});
+		const statuses: string[] = [];
+		cache.start({ initialDelayMs: 0, onResult: (s) => void statuses.push(s) });
+		await tick(30);
+		// First tick is in flight and blocked; later ticks were skipped, not queued.
+		expect(gate.calls).toBe(1);
+		gate.release();
+		await tick(30);
+		expect(gate.calls).toBe(2);
+		expect(gate.maxActive).toBe(1);
+		await cache.stop();
+		expect(statuses).toEqual(["updated"]);
+	});
+
+	it("derives the first periodic delay from the loaded snapshot age", async () => {
+		const { path, cleanup } = tmpCachePath();
+		try {
+			writeFileSync(
+				path,
+				JSON.stringify({ etag: null, fetchedAtMs: Date.now(), payload: SAMPLE_PAYLOAD }),
+			);
+			let calls = 0;
+			const cache = new ModelsDevCache({
+				cachePath: path,
+				refreshIntervalMs: 60_000,
+				fetchImpl: (async () => {
+					calls += 1;
+					return jsonResponse({}, { status: 304 });
+				}) as unknown as typeof fetch,
+			});
+			await cache.load();
+			cache.start();
+			await tick(20);
+			expect(calls).toBe(0);
+			await cache.stop();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("stop() aborts an in-flight fetch, cancels the queued run, and blocks later work", async () => {
+		const { path, cleanup } = tmpCachePath();
+		try {
+			const gate = gatedFetch();
+			const statuses: string[] = [];
+			const cache = new ModelsDevCache({
+				cachePath: path,
+				fetchImpl: gate.fetchImpl,
+				refreshIntervalMs: 5,
+			});
+			cache.start({ initialDelayMs: 60_000, onResult: (s) => void statuses.push(s) });
+			const inFlight = cache.refresh();
+			const queued = cache.refresh();
+			await tick();
+			await cache.stop();
+			expect(await inFlight).toBe("stopped");
+			expect(await queued).toBe("stopped");
+			expect(gate.calls).toBe(1);
+			expect(cache.isRefreshing()).toBe(false);
+			expect(cache.getIndex().size).toBe(0);
+			expect(existsSync(path)).toBe(false);
+			expect(statuses).toEqual([]);
+			expect(await cache.refresh()).toBe("stopped");
+			await tick(20);
+			expect(gate.calls).toBe(1);
+			expect(() => cache.start()).toThrow();
+			await cache.stop(); // idempotent
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("stop() during the body read discards the snapshot", async () => {
+		let releaseBody: () => void = () => {};
+		const cache = new ModelsDevCache({
+			cachePath: null,
+			fetchImpl: (async () =>
+				({
+					status: 200,
+					ok: true,
+					headers: new Headers(),
+					json: () =>
+						new Promise((r) => {
+							releaseBody = () => r(SAMPLE_PAYLOAD);
+						}),
+				}) as unknown as Response) as unknown as typeof fetch,
+		});
+		const run = cache.refresh();
+		await tick();
+		const stopping = cache.stop();
+		releaseBody();
+		await stopping;
+		expect(await run).toBe("stopped");
+		expect(cache.getIndex().size).toBe(0);
+	});
+
+	it("stop() awaits a result hook that is already running", async () => {
+		const cache = new ModelsDevCache({
+			cachePath: null,
+			fetchImpl: (async () => jsonResponse(SAMPLE_PAYLOAD)) as unknown as typeof fetch,
+		});
+		let releaseHook: () => void = () => {};
+		let hookDone = false;
+		cache.start({
+			initialDelayMs: 60_000,
+			onResult: async () => {
+				await new Promise<void>((r) => (releaseHook = r));
+				hookDone = true;
+			},
+		});
+		const run = cache.refresh();
+		await tick(5);
+		let stopped = false;
+		const stopping = cache.stop().then(() => (stopped = true));
+		await tick(5);
+		expect(stopped).toBe(false);
+		releaseHook();
+		await stopping;
+		expect(hookDone).toBe(true);
+		// The fetch completed before stop(), so the run reports its real status.
+		expect(await run).toBe("updated");
+	});
+});

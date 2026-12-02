@@ -16,14 +16,27 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { isRecord } from "../is-record";
-import { modelsDevNamespaceFor, normalizeModelKey } from "./normalize";
+import {
+	aggregatorAliasNamespaces,
+	aggregatorBedrockAliasKey,
+	isBedrockStyleNamespace,
+	modelsDevNamespaceFor,
+	normalizeModelKey,
+} from "./normalize";
 import type { MetadataLayer, PricingTier, ResolvedReasoning } from "./resolve-metadata";
 
 const DEFAULT_URL = "https://models.dev/api.json";
 const DEFAULT_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h (R-MC5)
 
-/** Outcome of a `refresh()` call, for the caller to log (never thrown). */
-export type RefreshStatus = "updated" | "not-modified" | "error" | "disabled";
+/**
+ * Outcome of a `refresh()` call, for the caller to log (never thrown).
+ * `stopped` means the cache was stopped before or during the run; a stopped run
+ * never mutates the index, never persists, and never calls the result hook.
+ */
+export type RefreshStatus = "updated" | "not-modified" | "error" | "disabled" | "stopped";
+
+/** Largest delay `setTimeout` accepts without overflowing to an immediate fire. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 /** Shape of the on-disk cache file. */
 interface CacheFile {
@@ -223,6 +236,30 @@ function exactKey(namespace: string, rawModelId: string): string {
 }
 
 /**
+ * Compose the AGGREGATOR-ALIAS index key: `\u0000bedrock-alias\u0000${bedrockKey}`.
+ * The leading NUL keeps it disjoint from the bare canonical keys, the scoped keys
+ * (which start with a namespace), and the exact keys. Only the Bedrock-style
+ * step 4 of {@link lookupModelsDevScoped} reads this key space.
+ */
+function bedrockAliasKey(bedrockKey: string): string {
+	return `\u0000bedrock-alias\u0000${bedrockKey}`;
+}
+
+/**
+ * Reduce an aggregator row to the fields a Bedrock backend may borrow from it:
+ * limits and capabilities. Pricing is dropped because aggregator prices are the
+ * aggregator's own rate card, not Bedrock's (in-region profiles bill list + 10%).
+ * The display name is dropped because aggregators prefix it with the vendor
+ * (`Amazon: Ergo 1.0`). Returns `undefined` when nothing usable remains.
+ */
+function aliasLayerFrom(layer: MetadataLayer): MetadataLayer | undefined {
+	const alias: MetadataLayer = {};
+	if (layer.capabilities !== undefined) alias.capabilities = layer.capabilities;
+	if (layer.max_output_tokens !== undefined) alias.max_output_tokens = layer.max_output_tokens;
+	return Object.keys(alias).length > 0 ? alias : undefined;
+}
+
+/**
  * Index a raw `models.dev` api.json payload into a `Map<canonicalKey,
  * MetadataLayer>`. The payload is an object keyed by provider namespace, each
  * with a `.models` map keyed by provider model id. Keys are canonicalized with
@@ -265,6 +302,26 @@ export function indexModelsDevSnapshot(raw: unknown): Map<string, MetadataLayer>
 			if (!index.has(ek)) index.set(ek, layer);
 		}
 	}
+
+	// Aggregator alias pass (#372), run only after every primary row is indexed so
+	// it can never take a canonical, scoped, or exact slot. A launch-day Bedrock
+	// model can reach openrouter/vercel/kilo as `<vendor>/<model>` before
+	// amazon-bedrock lists it. Key those rows under the Bedrock family key in a
+	// separate key space that only Bedrock-style lookups read. Namespaces are
+	// visited in fixed precedence order, first writer wins.
+	for (const namespace of aggregatorAliasNamespaces()) {
+		const providerEntry = raw[namespace];
+		if (!isRecord(providerEntry) || !isRecord(providerEntry.models)) continue;
+		for (const [modelId, modelEntry] of Object.entries(providerEntry.models)) {
+			const aliasKey = aggregatorBedrockAliasKey(namespace, modelId);
+			if (aliasKey === undefined) continue;
+			const k = bedrockAliasKey(aliasKey);
+			if (index.has(k)) continue;
+			const layer = parseModelEntry(modelEntry, modelId);
+			const alias = layer && aliasLayerFrom(layer);
+			if (alias) index.set(k, alias);
+		}
+	}
 	return index;
 }
 
@@ -284,7 +341,7 @@ export function lookupModelsDev(
 }
 
 /**
- * Provider-scoped lookup (catalog §5.2). Resolves in three
+ * Provider-scoped lookup (catalog §5.2). Resolves in four
  * steps, most specific first:
  *   1. EXACT `(namespace, raw model id)`: the row for the exact
  *      provider model id the backend calls. Distinguishes differently-priced
@@ -298,9 +355,16 @@ export function lookupModelsDev(
  *      otherwise resolves to another provider's row.
  *   3. CROSS-PROVIDER canonical: the bare canonical index, when the provider has
  *      no mapped namespace or the model is absent from steps 1 and 2.
+ *   4. AGGREGATOR ALIAS, Bedrock-style providers only (#372): an
+ *      openrouter/vercel/kilo `<vendor>/<model>` row keyed under the Bedrock
+ *      family key, carrying limits and capabilities but no pricing. It fills a
+ *      launch-day model's `max_context` before amazon-bedrock lists it. Every
+ *      other provider stops at step 3, so the aliases cannot change an
+ *      `openai-compatible` or direct-vendor lookup.
  *
- * The canonical grouping key is unchanged — scoping and exact indexing affect
- * ONLY which `models.dev` metadata row fills gaps, never logical-model pooling.
+ * The canonical grouping key is unchanged — scoping, exact indexing, and
+ * aliasing affect ONLY which `models.dev` metadata row fills gaps, never
+ * logical-model pooling.
  */
 export function lookupModelsDevScoped(
 	index: ReadonlyMap<string, MetadataLayer>,
@@ -308,17 +372,21 @@ export function lookupModelsDevScoped(
 	providerModelId: string,
 ): MetadataLayer | undefined {
 	const namespace = modelsDevNamespaceFor(provider);
+	const { key } = normalizeModelKey(provider, providerModelId);
 	if (namespace !== undefined) {
 		// 1. Exact raw-id row (keeps regional/global/in-region profiles distinct).
 		const exact = index.get(exactKey(namespace, providerModelId.trim()));
 		if (exact !== undefined) return exact;
 		// 2. Scoped canonical (own-provider entry over a cross-provider collision).
-		const { key } = normalizeModelKey(provider, providerModelId);
 		const scoped = index.get(scopedKey(namespace, key));
 		if (scoped !== undefined) return scoped;
 	}
 	// 3. Cross-provider canonical fallback.
-	return lookupModelsDev(index, provider, providerModelId);
+	const canonical = index.get(key);
+	if (canonical !== undefined) return canonical;
+	// 4. Aggregator alias, Bedrock-style providers only.
+	if (isBedrockStyleNamespace(provider)) return index.get(bedrockAliasKey(key));
+	return undefined;
 }
 
 export interface ModelsDevCacheOptions {
@@ -328,16 +396,48 @@ export interface ModelsDevCacheOptions {
 	url?: string;
 	/** When false, no network fetch happens (air-gapped); default true. */
 	enabled?: boolean;
-	/** Background refresh cadence in ms (default 24h). */
+	/**
+	 * Periodic refresh cadence in ms (default 24h, R-MC5). Read only by
+	 * {@link ModelsDevCache.start}; a non-positive or non-finite value disables the
+	 * periodic timer (explicit `refresh()` calls still work).
+	 */
 	refreshIntervalMs?: number;
 	/** Injectable fetch for tests; default `globalThis.fetch`. */
 	fetchImpl?: typeof globalThis.fetch;
+}
+
+/** Options for {@link ModelsDevCache.start}. */
+export interface ModelsDevScheduleOptions {
+	/**
+	 * Called once per completed refresh run from ANY trigger (periodic, startup,
+	 * manual), inside the serialized section: the next run does not start until
+	 * the returned promise settles, so a catalog re-resolve + gate + advertise
+	 * never overlaps a second refresh. Not called for `stopped` runs. A throw or
+	 * rejection is swallowed (the hook owns its own logging) and does not change
+	 * the run's status.
+	 */
+	onResult?: (status: RefreshStatus) => unknown;
+	/**
+	 * Delay before the first periodic tick. Default: the time left until the
+	 * loaded snapshot is `refreshIntervalMs` old, or 0 when no snapshot was
+	 * loaded.
+	 */
+	initialDelayMs?: number;
 }
 
 /**
  * Manages the on-disk `models.dev` snapshot: load from disk, conditional ETag
  * refresh, and the in-memory canonical index. All failures are swallowed into a
  * `RefreshStatus` so the daemon start path never blocks on the registry.
+ *
+ * Refresh runs are SERIALIZED: at most one fetch (plus its result hook) is in
+ * flight. A `refresh()` that arrives mid-run joins ONE queued follow-up run that
+ * starts after the current run settles, so a manual trigger always observes a
+ * fetch that began after it was requested, and any number of concurrent
+ * callers cost at most one extra fetch. A periodic tick that lands mid-run is
+ * skipped, since the run's completion re-arms the timer. `stop()` cancels the
+ * timer and the queued run, aborts the in-flight fetch, and resolves once the
+ * in-flight run (including a hook already executing) has settled.
  */
 export class ModelsDevCache {
 	private readonly cachePath: string | null;
@@ -350,6 +450,18 @@ export class ModelsDevCache {
 	private fetchedAtMs: number | null = null;
 	private index: Map<string, MetadataLayer> = new Map();
 
+	private inFlight: Promise<{ status: RefreshStatus; hookResult: unknown }> | null = null;
+	private queued: Promise<{ status: RefreshStatus; hookResult: unknown }> | null = null;
+	private readonly statusByRun = new WeakMap<
+		Promise<{ status: RefreshStatus; hookResult: unknown }>,
+		Promise<RefreshStatus>
+	>();
+	private abortController: AbortController | null = null;
+	private stopped = false;
+	private scheduled = false;
+	private timer: ReturnType<typeof setTimeout> | null = null;
+	private onResult: ModelsDevScheduleOptions["onResult"];
+
 	constructor(opts: ModelsDevCacheOptions) {
 		this.cachePath = opts.cachePath;
 		this.url = opts.url ?? DEFAULT_URL;
@@ -361,6 +473,16 @@ export class ModelsDevCache {
 	/** Current in-memory canonical index. */
 	getIndex(): ReadonlyMap<string, MetadataLayer> {
 		return this.index;
+	}
+
+	/** Wall-clock ms of the snapshot currently held, or null when none was ever loaded or fetched. */
+	getFetchedAtMs(): number | null {
+		return this.fetchedAtMs;
+	}
+
+	/** True while a refresh run (fetch or result hook) is executing. */
+	isRefreshing(): boolean {
+		return this.inFlight !== null;
 	}
 
 	/**
@@ -387,16 +509,142 @@ export class ModelsDevCache {
 	 * Conditionally refresh from the registry. Sends `If-None-Match` when an ETag
 	 * is held. On 200 → re-index + persist; on 304 → keep; on any failure →
 	 * keep + report. Resolves a `RefreshStatus`, NEVER rejects (R-MC6).
+	 *
+	 * Serialized (see the class doc): a call during an in-flight run resolves
+	 * with the queued follow-up run's status. The follow-up uses the `nowMs` of
+	 * the first caller that queued it. After `stop()` this resolves `stopped`
+	 * without fetching.
 	 */
-	async refresh(nowMs: number = Date.now()): Promise<RefreshStatus> {
+	refresh(nowMs?: number): Promise<RefreshStatus> {
+		const run = this.refreshRun(nowMs);
+		// Callers that join one run share one status promise.
+		let status = this.statusByRun.get(run);
+		if (!status) {
+			status = run.then((r) => r.status);
+			this.statusByRun.set(run, status);
+		}
+		return status;
+	}
+
+	/**
+	 * {@link refresh}, plus the value the result hook returned for THE run this
+	 * call joined (`undefined` when no hook ran, the hook threw, or the run was
+	 * `stopped`). Concurrent callers that join one queued run share its result,
+	 * so a caller can learn what that run's hook did without racing other runs.
+	 */
+	refreshRun(nowMs?: number): Promise<{ status: RefreshStatus; hookResult: unknown }> {
+		if (this.stopped) return Promise.resolve({ status: "stopped", hookResult: undefined });
+		const current = this.inFlight;
+		if (current === null) return this.startRun(nowMs);
+		if (this.queued === null) {
+			const queued: Promise<{ status: RefreshStatus; hookResult: unknown }> = current.then(() => {
+				if (this.queued === queued) this.queued = null;
+				return this.stopped
+					? { status: "stopped" as const, hookResult: undefined }
+					: this.startRun(nowMs);
+			});
+			this.queued = queued;
+		}
+		return this.queued;
+	}
+
+	/**
+	 * Arm the periodic refresh timer and register the per-run result hook. The
+	 * timer is `unref`'d so it never holds the process open. Idempotent while
+	 * running. Throws after `stop()`, because a stopped cache cannot be restarted.
+	 * The startup refresh is NOT issued here: call `refresh()` for it, so the
+	 * caller keeps a promise it can await or hand to teardown.
+	 */
+	start(opts: ModelsDevScheduleOptions = {}): void {
+		if (this.stopped) throw new Error("ModelsDevCache.start() after stop()");
+		this.onResult = opts.onResult;
+		if (this.scheduled) return;
+		this.scheduled = true;
+		const delay =
+			opts.initialDelayMs ??
+			(this.fetchedAtMs === null
+				? 0
+				: Math.max(0, this.fetchedAtMs + this.refreshIntervalMs - Date.now()));
+		if (this.inFlight === null) this.armTimer(delay);
+		// Otherwise the in-flight run's completion arms the timer.
+	}
+
+	/**
+	 * Stop the cache for teardown: cancel the periodic timer and any queued run,
+	 * abort an in-flight fetch, and resolve once the in-flight run has settled
+	 * (a result hook already executing is awaited, never interrupted). Later
+	 * `refresh()` calls resolve `stopped`. Idempotent; never rejects.
+	 */
+	async stop(): Promise<void> {
+		this.stopped = true;
+		this.scheduled = false;
+		if (this.timer !== null) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
+		this.abortController?.abort();
+		await Promise.allSettled([this.inFlight, this.queued]);
+	}
+
+	private armTimer(delayMs: number): void {
+		if (!this.scheduled || this.stopped) return;
+		if (!Number.isFinite(this.refreshIntervalMs) || this.refreshIntervalMs <= 0) return;
+		if (this.timer !== null) clearTimeout(this.timer);
+		const timer = setTimeout(
+			() => {
+				this.timer = null;
+				// A tick that lands mid-run is skipped; that run re-arms on completion.
+				if (this.inFlight === null) void this.refresh();
+			},
+			Math.min(Math.max(0, delayMs), MAX_TIMER_DELAY_MS),
+		);
+		(timer as { unref?: () => void }).unref?.();
+		this.timer = timer;
+	}
+
+	private startRun(
+		nowMs: number | undefined,
+	): Promise<{ status: RefreshStatus; hookResult: unknown }> {
+		const run = this.runOnce(nowMs).finally(() => {
+			if (this.inFlight === run) this.inFlight = null;
+			// Every completed run, whatever triggered it, restarts the periodic clock.
+			this.armTimer(this.refreshIntervalMs);
+		});
+		this.inFlight = run;
+		return run;
+	}
+
+	private async runOnce(
+		nowMs: number | undefined,
+	): Promise<{ status: RefreshStatus; hookResult: unknown }> {
+		const status = await this.fetchOnce(nowMs ?? Date.now());
+		if (status === "stopped" || this.stopped) return { status: "stopped", hookResult: undefined };
+		const hook = this.onResult;
+		let hookResult: unknown;
+		if (hook) {
+			try {
+				hookResult = await hook(status);
+			} catch {
+				// The hook owns its logging; a failure never changes the run status.
+			}
+		}
+		return { status, hookResult };
+	}
+
+	private async fetchOnce(nowMs: number): Promise<RefreshStatus> {
 		if (!this.enabled) return "disabled";
+		const controller = new AbortController();
+		this.abortController = controller;
 		try {
 			const headers: Record<string, string> = { accept: "application/json" };
 			if (this.etag) headers["if-none-match"] = this.etag;
-			const res = await this.fetchImpl(this.url, { headers });
+			const res = await this.fetchImpl(this.url, { headers, signal: controller.signal });
+			if (this.stopped) return "stopped";
 			if (res.status === 304) return "not-modified";
 			if (!res.ok) return "error";
 			const payload = (await res.json()) as unknown;
+			// A stop() that lands while the body streams must not publish the snapshot.
+			if (this.stopped) return "stopped";
 			const etag = res.headers.get("etag");
 			this.index = indexModelsDevSnapshot(payload);
 			this.etag = etag;
@@ -405,7 +653,9 @@ export class ModelsDevCache {
 			return "updated";
 		} catch {
 			// Transport/parse failure — keep the prior index, surface status.
-			return "error";
+			return this.stopped ? "stopped" : "error";
+		} finally {
+			if (this.abortController === controller) this.abortController = null;
 		}
 	}
 

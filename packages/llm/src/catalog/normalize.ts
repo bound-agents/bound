@@ -61,6 +61,45 @@ const DASHED_VENDOR_PREFIXES = ["copilot", "bedrock"];
 const BEDROCK_STYLE_NAMESPACES = new Set(["bedrock", "bedrock-mantle", "amazon-bedrock"]);
 
 /**
+ * `models.dev` aggregator namespaces that publish `<vendor>/<model>` ids and can
+ * carry a launch-day Bedrock model before `amazon-bedrock` lists it (#372). The
+ * array order is the alias precedence: the first namespace that yields an alias
+ * key wins it, independent of the payload's key order.
+ */
+const AGGREGATOR_ALIAS_NAMESPACES = ["openrouter", "vercel", "kilo"] as const;
+
+/** Aggregator namespaces whose `<vendor>/<model>` rows feed the Bedrock alias fallback, in precedence order. */
+export function aggregatorAliasNamespaces(): readonly string[] {
+	return AGGREGATOR_ALIAS_NAMESPACES;
+}
+
+/** True for Bound providers and models.dev namespaces that address models as `<vendor>.<model>`. */
+export function isBedrockStyleNamespace(namespace: string): boolean {
+	return BEDROCK_STYLE_NAMESPACES.has(namespace);
+}
+
+/**
+ * The Bedrock-family key an aggregator row would have if `amazon-bedrock`
+ * listed it: `openrouter` `amazon/ergo-1.0` → `ergo-1-0`, the same key
+ * `normalizeModelKey("bedrock", "amazon.ergo-1.0")` derives. Returns
+ * `undefined` outside {@link aggregatorAliasNamespaces} or when the id is not
+ * exactly one digit-free `<vendor>/` segment followed by a non-empty model body.
+ * The vendor test is the same structural rule the Bedrock dotted strip uses.
+ *
+ * This key is a lookup alias only. `normalizeModelKey` is unchanged for
+ * aggregator ids (`amazon/ergo-1.0` still keys as `amazon/ergo-1-0`), so
+ * logical-model grouping and every non-Bedrock lookup see no difference.
+ */
+export function aggregatorBedrockAliasKey(namespace: string, modelId: string): string | undefined {
+	if (!(AGGREGATOR_ALIAS_NAMESPACES as readonly string[]).includes(namespace)) return undefined;
+	const match = /^([^/.]+)\/([^/]+)$/.exec(modelId.trim());
+	if (!match) return undefined;
+	const [, vendor, body] = match as unknown as [string, string, string];
+	if (/\d/.test(vendor)) return undefined;
+	return normalizeModelKey("amazon-bedrock", `${vendor}.${body}`).key;
+}
+
+/**
  * Provider-local pseudo-models: a provider's own session-router token that is
  * NOT a model (e.g. GitHub Copilot `auto`, which makes Copilot pick a concrete
  * model per session). A bare canonical key would pool it across providers, so

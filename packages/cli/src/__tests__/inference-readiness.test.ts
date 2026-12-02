@@ -1196,7 +1196,7 @@ describe("expanded-backend catalog pass failure", () => {
 		await waitFor(() => router.tryGetBackend("bedrock-main") === null);
 		await settleExpandedBackendPasses(router);
 
-		expect(warnings).toContain("[llm] Expanded-backend catalog pass failed");
+		expect(warnings).toContain("[llm] Catalog resolve/gate/advertise pass failed");
 		expect(advertisedModels().map((m) => m.id)).toContain("bedrock-main-openai.gpt-5.6-sol");
 	});
 });
