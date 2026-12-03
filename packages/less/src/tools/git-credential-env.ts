@@ -1,7 +1,7 @@
 import { nonInteractiveEnv } from "./sandbox-policy";
 
 /** Env var naming the per-command credential pipe inside the lowbox. */
-export const CREDENTIAL_PIPE_ENV = "BOUND_CREDENTIAL_PIPE";
+const CREDENTIAL_PIPE_ENV = "BOUND_CREDENTIAL_PIPE";
 
 /**
  * Child environment for a Windows lowbox command. Git inside the AppContainer

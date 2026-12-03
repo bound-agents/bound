@@ -53,14 +53,14 @@ export function normalizeRemote(url: string): RemoteEndpoint | null {
 	return null;
 }
 
-export interface UrlRewrite {
+interface UrlRewrite {
 	base: string;
 	prefix: string;
 	push: boolean;
 }
 
 /** Applies git's longest-prefix `url.<base>.insteadOf` / `pushInsteadOf` rewrite. */
-export function applyInsteadOf(url: string, rewrites: UrlRewrite[], push: boolean): string {
+function applyInsteadOf(url: string, rewrites: UrlRewrite[], push: boolean): string {
 	let best: UrlRewrite | undefined;
 	for (const rule of rewrites) {
 		if (rule.push !== push) continue;
@@ -72,7 +72,7 @@ export function applyInsteadOf(url: string, rewrites: UrlRewrite[], push: boolea
 }
 
 /** Parses `git config --get-regexp` output into remote URLs and rewrite rules. */
-export function parseRemoteConfig(output: string): {
+function parseRemoteConfig(output: string): {
 	urls: string[];
 	pushUrls: string[];
 	rewrites: UrlRewrite[];
@@ -247,7 +247,7 @@ export function parseCredentialRequest(text: string): CredentialRequest | null {
 	return { verb, attributes };
 }
 
-export function serializeCredential(attributes: Array<[string, string]>): string {
+function serializeCredential(attributes: Array<[string, string]>): string {
 	return `${attributes.map(([key, value]) => `${key}=${value}`).join("\n")}\n\n`;
 }
 
@@ -285,9 +285,7 @@ export function filterReply(output: string): string {
 export type CredentialForwarder = (request: CredentialRequest) => Promise<string>;
 
 /** Keeps only whitelisted request attributes for host `git credential fill`. */
-export function forwardableAttributes(
-	attributes: Array<[string, string]>,
-): Array<[string, string]> {
+function forwardableAttributes(attributes: Array<[string, string]>): Array<[string, string]> {
 	return attributes.filter(([key]) => FORWARD_KEYS.has(key));
 }
 
