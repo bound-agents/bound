@@ -275,6 +275,37 @@ fails at startup with an error naming the file and the matching `bound login ...
 command. See
 [multiple accounts on one host](/bound/reference/configuration/#multiple-accounts-on-one-host).
 
+#### Sign in from the web UI
+
+**Settings › Models › OAuth providers** lists every `github-copilot` and `chatgpt-oauth`
+backend declared in this host's `model_backends`, with its sign-in state, account, and access-token
+expiry. **Sign in** (or **Re-authenticate**) runs the same flow as `bound login` against that
+backend's resolved `token_store_path`, then hands the new tokens to the running backend through its
+auth-refresh hook. A backend that had no tokens at startup was never constructed; the server
+rebuilds the model router from the current config instead, so no restart is needed.
+
+- **GitHub Copilot** shows the verification URL and a copyable user code, polls in the background,
+  and flips to *Signed in* once you approve the device on github.com.
+- **ChatGPT** opens the authorize URL in a new tab. When the web server is bound to loopback and
+  `127.0.0.1:1455` is free, a temporary callback listener catches the redirect and finishes the
+  login on its own. When the port is taken (a `bound login --chatgpt` or Codex login is already
+  listening) or the web server is not loopback-bound, expand **Paste the redirect URL**, copy the
+  full `http://localhost:1455/auth/callback?code=…&state=…` address from the browser, and submit
+  it. A URL whose `state` does not match the attempt is rejected and the attempt stays open. An
+  unfinished ChatGPT attempt expires after 10 minutes.
+
+Starting a new sign-in for a backend cancels its previous attempt. Login sessions live in the
+serving host's memory; they run against that host's token stores only. API-key backends do not
+appear in this panel.
+
+**Add another OAuth backend** builds a `model_backends.js` entry with its own
+`token_store_path` for a second account. Add it to the config, reload Bound (`SIGHUP` or restart),
+then sign it in from the panel.
+
+The panel is backed by `GET /api/oauth/providers` and
+`POST /api/oauth/providers/:backendId/{start,complete,cancel}` plus
+`GET /api/oauth/providers/:backendId/status?sessionId=…` on the web port.
+
 Authorize an OAuth-protected MCP server through a running local daemon:
 
 ```text

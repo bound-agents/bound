@@ -609,3 +609,72 @@ export interface BoundClientEvents {
 	/** Fires whenever the client's connection state transitions. */
 	"connection:state": (state: ConnectionState) => void;
 }
+
+// --- OAuth provider login (#329) ---
+
+/** OAuth providers the web UI can sign in. */
+export type OAuthProviderKind = "github-copilot" | "chatgpt-oauth";
+
+/** Lifecycle of one web-UI OAuth login session. */
+export type OAuthSessionStatus = "pending" | "completed" | "error" | "cancelled";
+
+/** One login session, as `GET /api/oauth/providers/:id/status` returns it. */
+export interface OAuthLoginSession {
+	sessionId: string;
+	backendId: string;
+	flow: "device_code" | "pkce";
+	status: OAuthSessionStatus;
+	error?: string;
+	/** Tokens saved, but the running backend did not pick them up. */
+	warning?: string;
+	accountLabel?: string;
+	startedAt: string;
+	finishedAt?: string;
+	verificationUri?: string;
+	userCode?: string;
+	expiresAt?: string;
+	authorizeUrl?: string;
+	callbackListening?: boolean;
+}
+
+/** A declared OAuth backend on the serving host. */
+export interface OAuthProviderInfo {
+	id: string;
+	provider: OAuthProviderKind;
+	authenticated: boolean;
+	/** Access-token expiry (ISO). The backend refreshes it automatically. */
+	expiresAt?: string;
+	accountLabel?: string;
+	/** True when the web server is loopback-bound, so a callback listener is reachable. */
+	loopback: boolean;
+	/** The latest login session for this backend, if any. */
+	session: OAuthLoginSession | null;
+}
+
+export interface OAuthProvidersResponse {
+	/** False when the host runs no OAuth login support. */
+	available: boolean;
+	providers: OAuthProviderInfo[];
+}
+
+/** `POST /api/oauth/providers/:id/start` for a github-copilot backend. */
+export interface OAuthDeviceCodeStart {
+	flow: "device_code";
+	sessionId: string;
+	verificationUri: string;
+	userCode: string;
+	/** Seconds until the device code expires. */
+	expiresIn: number;
+}
+
+/** `POST /api/oauth/providers/:id/start` for a chatgpt-oauth backend. */
+export interface OAuthPkceStart {
+	flow: "pkce";
+	sessionId: string;
+	authorizeUrl: string;
+	/** True when a 127.0.0.1:1455 callback listener will complete the login on its own. */
+	callbackListening: boolean;
+	supportsPasteFallback: true;
+}
+
+export type OAuthLoginStart = OAuthDeviceCodeStart | OAuthPkceStart;

@@ -26,6 +26,7 @@ import {
 } from "./inference.js";
 import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
+import { createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
 import { initRelay } from "./relay.js";
 import { initSandbox } from "./sandbox.js";
@@ -304,6 +305,42 @@ async function bootNode(
 		? createAgentLoopFactory(appContext, modelRouter, sandbox, clusterFsObj)
 		: null;
 
+	/**
+	 * Rebuild the router from `newConfig` (SIGHUP, and web-UI OAuth login of a
+	 * backend that had no tokens at boot, #329).
+	 */
+	async function applyModelBackends(
+		newConfig: AppContext["config"]["modelBackends"],
+	): Promise<void> {
+		if (!modelRouter) return;
+		// loadModelBackendsConfig() has already evaluated, schema-validated,
+		// sample-validated, and atomically published the candidate pricing
+		// callbacks. Schema rows no longer contain those functions, so compiling
+		// oldConfig here would clear the live registry rather than restore it.
+		modelRouter.reload(toRouterConfig(newConfig, configDir));
+		appContext.config.modelBackends = newConfig;
+		// Re-resolve the catalog and re-apply resolved metadata to the local
+		// routing path: `reload()` rebuilt the router from static config, dropping
+		// the applied max_context / max_output_tokens, so a plain advertise would
+		// ship the sentinel-0 windows again. `resolveGateApplyAdvertise` runs the
+		// R-MC4 gate, applies resolved metadata (requirement 1), and advertises.
+		const aliases = new Map<string, string | null>(
+			listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
+		);
+		await resolveGateApplyAdvertise(
+			appContext,
+			modelRouter,
+			newConfig,
+			modelsDevCache ?? null,
+			aliases,
+		);
+		wireBackendReadiness(appContext, modelRouter, { modelsDevCache: modelsDevCache ?? null });
+		appContext.logger.info("[sighup] Model router reloaded", {
+			backends: modelRouter.listBackends().map((b) => b.id),
+			default: modelRouter.getDefaultId(),
+		});
+	}
+
 	// Phase 7: Web server, message handler, platform connectors
 	const serverResult =
 		agentLoopFactory && modelRouter
@@ -319,6 +356,12 @@ async function bootNode(
 					oauthMcpBridge: mcpOAuth?.bridge ?? null,
 					forceSyncReconnect,
 					...(refreshModelsDev && { refreshModelsDev }),
+					oauthProviders: createOAuthProvidersWiring({
+						getModelBackends: () => appContext.config.modelBackends,
+						modelRouter,
+						configDir,
+						reloadModelBackends: () => applyModelBackends(appContext.config.modelBackends),
+					}),
 					ports: {
 						syncPort: options.syncPort,
 						webPort: options.webPort,
@@ -394,33 +437,7 @@ async function bootNode(
 				);
 				return;
 			}
-
-			// loadModelBackendsConfig() has already evaluated, schema-validated,
-			// sample-validated, and atomically published the candidate pricing
-			// callbacks. Schema rows no longer contain those functions, so compiling
-			// oldConfig here would clear the live registry rather than restore it.
-			modelRouter.reload(toRouterConfig(newConfig, configDir));
-			appContext.config.modelBackends = newConfig;
-			// Re-resolve the catalog and re-apply resolved metadata to the local
-			// routing path: `reload()` rebuilt the router from static config, dropping
-			// the applied max_context / max_output_tokens, so a plain advertise would
-			// ship the sentinel-0 windows again. `resolveGateApplyAdvertise` runs the
-			// R-MC4 gate, applies resolved metadata (requirement 1), and advertises.
-			const aliases = new Map<string, string | null>(
-				listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
-			);
-			await resolveGateApplyAdvertise(
-				appContext,
-				modelRouter,
-				newConfig,
-				modelsDevCache ?? null,
-				aliases,
-			);
-			wireBackendReadiness(appContext, modelRouter, { modelsDevCache: modelsDevCache ?? null });
-			appContext.logger.info("[sighup] Model router reloaded", {
-				backends: modelRouter.listBackends().map((b) => b.id),
-				default: modelRouter.getDefaultId(),
-			});
+			await applyModelBackends(newConfig);
 		},
 		onWsConfigChanged: async (newWsConfig) => {
 			// Update WS client config. Changes take effect on next reconnection/connection.
