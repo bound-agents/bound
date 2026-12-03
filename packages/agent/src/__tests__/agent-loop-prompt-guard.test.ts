@@ -99,7 +99,15 @@ describe("MainAgentLoop — persisted prompt item outside the ModelMessage schem
 			apiKey: "test-key",
 			model: "claude-test",
 			contextWindow: 200_000,
-			fetch: async (_input, init) => {
+			fetch: async (input, init) => {
+				const url =
+					typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				if (url.includes("/count_tokens")) {
+					return new Response(JSON.stringify({ input_tokens: 42 }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					});
+				}
 				bodies.push(String(init?.body ?? ""));
 				return anthropicSse();
 			},
