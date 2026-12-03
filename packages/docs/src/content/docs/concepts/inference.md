@@ -246,6 +246,16 @@ keeps the thread's prompt cache. A route that already failed in the current turn
 never retried in it. When every route fails, the surfaced error lists each route and
 its own cause in order, including a route on another host that the turn failed over to. A model refusal is not a route failure and never fails over.
 
+When a usage or rate limit hits the only route left for the model and the provider
+reported a reset time less than six hours away, the turn parks instead of failing. The
+thread gets a status message naming the model, the route, and the reset time, and a
+one-shot deferred resume task fires on the same thread two seconds after the reset.
+The web UI and `boundless` show "Waiting for <model> quota reset at <time>". Sending a
+message, switching models, or cancelling the thread drops the pending resume, and a
+thread never holds more than one. A missing, past, or more-than-six-hours-away reset
+ends the turn with an error that states the reset time when known, and a thread stops
+re-parking after three consecutive resumes that hit the limit again.
+
 **Half-open** is the recovery probe. When the wait expires, the route becomes a candidate
 again for one real trial turn per host at a time, never a synthetic health ping. The trial
 comes from a new or cold-cache thread whenever the model has another eligible route. A warm

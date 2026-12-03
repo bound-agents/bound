@@ -178,7 +178,10 @@ export type LoopTerminalOutcome =
 	| "model-failed"
 	| "max-turns"
 	| `guard:${string}`
-	| "after-run-failed";
+	| "after-run-failed"
+	// #387: the turn hit a usage limit on its only route and was parked until
+	// the provider-reported reset; a deferred resume task continues it.
+	| "parked";
 
 export interface AgentLoopResult {
 	messagesCreated: number;

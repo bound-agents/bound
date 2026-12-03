@@ -71,6 +71,26 @@ export interface LlmFallbackEvent {
 	policy_mode: "auto" | "never" | "custom";
 }
 
+/** WS `llm:rate_limit_parked` frame payload (#387). */
+export interface LlmRateLimitParkedEvent {
+	thread_id: string;
+	task_id?: string;
+	model: string;
+	route_id: string | null;
+	/** ISO instant the provider reported the usage limit resets. */
+	resets_at: string;
+	/** ISO instant the parked turn resumes automatically. */
+	resume_at: string;
+	resume_task_id: string;
+}
+
+/** WS `llm:rate_limit_park_cleared` frame payload (#387). */
+export interface LlmRateLimitParkClearedEvent {
+	thread_id: string;
+	reason: "resumed" | "superseded" | "cancelled";
+	cancelled_task_ids: string[];
+}
+
 export interface CreateThreadOptions {
 	/**
 	 * Optional interface/surface tag for the new thread. Must match
@@ -628,6 +648,10 @@ export interface BoundClientEvents {
 	"llm:refusal": (data: LlmRefusalEvent) => void;
 	/** The outcome of a refusal-fallback walk on a thread (#391). */
 	"llm:fallback": (data: LlmFallbackEvent) => void;
+	/** A turn parked on a single-route usage limit until its reset (#387). */
+	"llm:rate_limit_parked": (data: LlmRateLimitParkedEvent) => void;
+	/** A parked turn resumed or its resume was superseded/cancelled (#387). */
+	"llm:rate_limit_park_cleared": (data: LlmRateLimitParkClearedEvent) => void;
 	/**
 	 * Number of background (deferred, #76) tool calls in flight on a thread.
 	 * Server-recomputed on every change, so a client that missed a frame resyncs

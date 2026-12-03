@@ -84,4 +84,30 @@ describe("WS llm:refusal / llm:fallback broadcast (#391)", () => {
 		});
 		expect(ofType(subscribed, "llm:fallback")).toHaveLength(0);
 	});
+
+	// #387: the usage-limit park and its clearing reach the thread's subscribers.
+	it("broadcasts llm:rate_limit_parked and llm:rate_limit_park_cleared to the thread only", () => {
+		eventBus.emit("llm:rate_limit_parked", {
+			thread_id: "t-1",
+			model: "gpt-6-sol",
+			route_id: "spoke:chatgpt-oauth:sol",
+			resets_at: "2026-12-03T21:00:00.000Z",
+			resume_at: "2026-12-03T21:00:02.000Z",
+			resume_task_id: "task-1",
+		});
+		eventBus.emit("llm:rate_limit_park_cleared", {
+			thread_id: "t-1",
+			reason: "superseded",
+			cancelled_task_ids: ["task-1"],
+		});
+		const parked = ofType(subscribed, "llm:rate_limit_parked");
+		expect(parked).toHaveLength(1);
+		expect(parked[0].data).toMatchObject({
+			model: "gpt-6-sol",
+			resets_at: "2026-12-03T21:00:00.000Z",
+		});
+		expect(ofType(subscribed, "llm:rate_limit_park_cleared")).toHaveLength(1);
+		expect(ofType(other, "llm:rate_limit_parked")).toHaveLength(0);
+		expect(ofType(other, "llm:rate_limit_park_cleared")).toHaveLength(0);
+	});
 });

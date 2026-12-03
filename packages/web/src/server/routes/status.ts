@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { cancelRateLimitParkTasks } from "@bound/agent";
 import {
 	cancelClientToolCalls,
 	compareAllTables,
@@ -336,6 +337,16 @@ export function createStatusRoutes(
 				// delegation to propagate a cancel to anymore. In-flight relayed
 				// inference is cancelled by the loop's own relay cancel path.
 				eventBus.emit("agent:cancel", { thread_id: threadId });
+				// #387: a cancel also drops a pending usage-limit resume so a parked
+				// turn never restarts on its own after the operator stopped it.
+				const cancelledResumes = cancelRateLimitParkTasks(db, siteId, threadId);
+				if (cancelledResumes.length > 0) {
+					eventBus.emit("llm:rate_limit_park_cleared", {
+						thread_id: threadId,
+						reason: "cancelled",
+						cancelled_task_ids: cancelledResumes,
+					});
+				}
 
 				return c.json({
 					cancelled: true,

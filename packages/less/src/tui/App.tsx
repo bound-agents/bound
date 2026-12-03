@@ -299,6 +299,34 @@ export function App({
 		};
 	}, [client]);
 
+	// #387: a turn parked on a single-route usage limit. Show the reset time in
+	// the info banner; a resume, a superseding send, or a cancel clears it.
+	useEffect(() => {
+		if (!client) return;
+		const onParked = (data: unknown) => {
+			const park = data as { thread_id?: unknown; model?: unknown; resets_at?: unknown };
+			if (park.thread_id !== state.threadId) return;
+			if (typeof park.model !== "string" || typeof park.resets_at !== "string") return;
+			setIsProcessing(false);
+			dispatch({
+				type: "SET_BANNER",
+				message: `Waiting for ${truncateLabel(park.model, 40)} quota reset at ${new Date(park.resets_at).toLocaleString()} (send a message or /model to override)`,
+				bannerType: "info",
+			});
+		};
+		const onCleared = (data: unknown) => {
+			const cleared = data as { thread_id?: unknown };
+			if (cleared.thread_id !== state.threadId) return;
+			dispatch({ type: "SET_BANNER", message: null, bannerType: null });
+		};
+		client.on("llm:rate_limit_parked", onParked);
+		client.on("llm:rate_limit_park_cleared", onCleared);
+		return () => {
+			client.off("llm:rate_limit_parked", onParked);
+			client.off("llm:rate_limit_park_cleared", onCleared);
+		};
+	}, [client, state.threadId]);
+
 	// One-time sandbox availability probe, so `/sandbox` can report a passthrough
 	// host (mxc/lowbox can't contain here) and explain that `/sandbox allow` has no
 	// effect there. The underlying check is memoized per process in the sandbox

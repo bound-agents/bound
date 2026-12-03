@@ -71,6 +71,15 @@ export { loadModelBackendsConfig } from "./model-backends-config";
 export { resolveDefaultModelId, resolveModel, withRouteTrialSettlement } from "./model-resolution";
 export { formatNotification, injectNotificationMessage } from "./notification-injection";
 export { createModelCommandSpec } from "./platform-command-handlers";
+export {
+	cancelRateLimitParkTasks,
+	decideRateLimitPark,
+	parseRateLimitParkSpec,
+	RATE_LIMIT_PARK_JITTER_MS,
+	RATE_LIMIT_PARK_MAX_CHAIN,
+	RATE_LIMIT_PARK_MAX_MS,
+	scheduleRateLimitResume,
+} from "./rate-limit-park";
 export { redactMessage, redactThread } from "./redaction";
 export { awaitPlatformRequestResponse } from "./relay-await-helpers.js";
 export { createRelayInferenceStream } from "./relay-inference-stream.js";

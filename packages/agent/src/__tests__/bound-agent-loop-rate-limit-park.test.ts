@@ -1,0 +1,366 @@
+import type { Database } from "bun:sqlite";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AppContext } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	createDatabase,
+	findTaskById,
+	listPendingRateLimitParkTasksForThread,
+} from "@bound/core";
+import type { BackendConfig, LLMBackend, StreamChunk } from "@bound/llm";
+import { LLMError, ModelRouter } from "@bound/llm";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { MainAgentLoop } from "../agent-loop";
+import {
+	cancelRateLimitParkTasks,
+	decideRateLimitPark,
+	parseRateLimitParkSpec,
+	RATE_LIMIT_PARK_JITTER_MS,
+	RATE_LIMIT_PARK_MAX_CHAIN,
+	RATE_LIMIT_PARK_MAX_MS,
+	scheduleRateLimitResume,
+} from "../rate-limit-park";
+
+/**
+ * Single-route usage-limit parking (#387). When the only route serving a model
+ * returns a usage limit with a known future reset, the turn parks: a one-shot
+ * deferred resume task fires on the same thread at `resetsAt` + jitter, and a
+ * newer run on the thread (user message, model switch) or a cancel supersedes
+ * it. Unknown/past/over-cap resets end the turn with a clean terminal error,
+ * and a model with a second route still fails over instead of parking.
+ */
+
+const CAPS = {
+	streaming: true,
+	tool_use: true,
+	system_prompt: true,
+	prompt_caching: false,
+	vision: false,
+	max_context: 8000,
+};
+
+class FailingBackend implements LLMBackend {
+	calls = 0;
+	constructor(private readonly makeError: () => unknown) {}
+	// biome-ignore lint/correctness/useYield: throws before the first yield
+	async *chat(): AsyncGenerator<StreamChunk> {
+		this.calls++;
+		throw this.makeError();
+	}
+	capabilities() {
+		return CAPS;
+	}
+}
+
+class TextBackend implements LLMBackend {
+	calls = 0;
+	constructor(private readonly text: string) {}
+	async *chat(): AsyncGenerator<StreamChunk> {
+		this.calls++;
+		yield { type: "text" as const, content: this.text };
+		yield {
+			type: "done" as const,
+			usage: {
+				input_tokens: 10,
+				output_tokens: 5,
+				cache_write_tokens: null,
+				cache_read_tokens: null,
+				estimated: false,
+			},
+		};
+	}
+	capabilities() {
+		return CAPS;
+	}
+}
+
+function makeRouter(...routes: LLMBackend[]): ModelRouter {
+	const backends = new Map<string, LLMBackend>();
+	const configs = new Map<string, BackendConfig>();
+	routes.forEach((backend, i) => {
+		const id = `route-${String.fromCharCode(97 + i)}`;
+		backends.set(id, backend);
+		configs.set(id, { id, provider: "openai-compatible", model: "m1", logicalModel: "m1" });
+	});
+	return new ModelRouter(backends, "route-a", undefined, configs);
+}
+
+const usageLimit = (resetsAt: number | undefined) => () =>
+	new LLMError("Usage limit reached", "chatgpt-oauth", 429, undefined, undefined, resetsAt);
+
+describe("single-route usage-limit parking (#387)", () => {
+	let tmpDir: string;
+	let db: Database;
+	let threadId: string;
+	let events: Array<{ name: string; data: Record<string, unknown> }>;
+
+	beforeAll(() => {
+		tmpDir = mkdtempSync(join(tmpdir(), "rate-limit-park-"));
+		db = createDatabase(join(tmpDir, "test.db"));
+		applySchema(db);
+		applyMetricsSchema(db);
+	});
+
+	afterAll(async () => {
+		db.close();
+		await cleanupTmpDir(tmpDir);
+	});
+
+	beforeEach(() => {
+		threadId = randomUUID();
+		events = [];
+	});
+
+	function makeCtx(): AppContext {
+		return {
+			db,
+			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+			eventBus: {
+				on: () => {},
+				off: () => {},
+				emit: (name: string, data: Record<string, unknown>) => {
+					events.push({ name, data });
+				},
+			},
+			hostName: "test-host",
+			siteId: "test-site-id",
+		} as unknown as AppContext;
+	}
+
+	const sandbox = { exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) };
+
+	function makeLoop(router: ModelRouter, taskId?: string) {
+		return new MainAgentLoop(makeCtx(), sandbox, router, {
+			threadId,
+			userId: "test-user",
+			modelId: "m1",
+			...(taskId ? { taskId, taskType: "deferred" } : {}),
+		});
+	}
+
+	function threadMessages(role: string): string[] {
+		return (
+			db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = ? ORDER BY created_at")
+				.all(threadId, role) as Array<{ content: string }>
+		).map((r) => r.content);
+	}
+
+	function named(name: string) {
+		return events.filter((e) => e.name === name).map((e) => e.data);
+	}
+
+	it("parks a single-route usage limit with a known reset and schedules one resume at resetsAt", async () => {
+		const resetsAt = Date.now() + 30 * 60 * 1000;
+		const capped = new FailingBackend(usageLimit(resetsAt));
+		const result = await makeLoop(makeRouter(capped)).run();
+
+		expect(result.outcome).toBe("parked");
+		expect(result.error).toBeUndefined();
+		// No spin: the capped route is called once, not retried in a loop.
+		expect(capped.calls).toBe(1);
+
+		const pending = listPendingRateLimitParkTasksForThread(db, threadId);
+		expect(pending).toHaveLength(1);
+		const task = findTaskById(db, pending[0].id);
+		expect(task?.type).toBe("deferred");
+		expect(task?.thread_id).toBe(threadId);
+		expect(task?.max_runs).toBe(1);
+		expect(task?.next_run_at).toBe(new Date(resetsAt + RATE_LIMIT_PARK_JITTER_MS).toISOString());
+		const spec = parseRateLimitParkSpec(task?.trigger_spec);
+		expect(spec?.resets_at).toBe(new Date(resetsAt).toISOString());
+		expect(spec?.model).toBe("m1");
+		expect(spec?.attempt).toBe(1);
+
+		const status = threadMessages("developer").find((c) => c.startsWith("[Usage limit]"));
+		expect(status).toContain("m1");
+		expect(status).toContain("route-a");
+		expect(status).toContain(new Date(resetsAt).toISOString());
+		expect(threadMessages("alert")).toHaveLength(0);
+
+		const parked = named("llm:rate_limit_parked");
+		expect(parked).toHaveLength(1);
+		expect(parked[0]).toMatchObject({
+			thread_id: threadId,
+			model: "m1",
+			resets_at: new Date(resetsAt).toISOString(),
+			resume_task_id: pending[0].id,
+		});
+	}, 20_000);
+
+	it("never piles up duplicate resume tasks on re-park", async () => {
+		const first = Date.now() + 10 * 60 * 1000;
+		await makeLoop(makeRouter(new FailingBackend(usageLimit(first)))).run();
+		const second = Date.now() + 20 * 60 * 1000;
+		await makeLoop(makeRouter(new FailingBackend(usageLimit(second)))).run();
+
+		const pending = listPendingRateLimitParkTasksForThread(db, threadId);
+		expect(pending).toHaveLength(1);
+		expect(parseRateLimitParkSpec(pending[0].trigger_spec)?.resets_at).toBe(
+			new Date(second).toISOString(),
+		);
+	}, 20_000);
+
+	it("cancels the parked resume when a new run (user message / model switch) supersedes it", async () => {
+		await makeLoop(makeRouter(new FailingBackend(usageLimit(Date.now() + 60_000 * 15)))).run();
+		const [parkedTask] = listPendingRateLimitParkTasksForThread(db, threadId);
+		expect(parkedTask).toBeDefined();
+		events = [];
+
+		const healthy = new TextBackend("override served");
+		const result = await makeLoop(makeRouter(healthy)).run();
+
+		expect(result.error).toBeUndefined();
+		expect(healthy.calls).toBe(1);
+		expect(listPendingRateLimitParkTasksForThread(db, threadId)).toHaveLength(0);
+		expect(findTaskById(db, parkedTask.id)?.status).toBe("cancelled");
+		expect(named("llm:rate_limit_park_cleared")).toEqual([
+			{ thread_id: threadId, reason: "superseded", cancelled_task_ids: [parkedTask.id] },
+		]);
+	}, 20_000);
+
+	it("cancelRateLimitParkTasks (thread cancel path) drops only this thread's pending resume", () => {
+		const other = randomUUID();
+		const resetsAt = Date.now() + 60_000;
+		const mine = scheduleRateLimitResume(db, "test-site-id", {
+			threadId,
+			model: "m1",
+			modelHint: "m1",
+			routeId: "route-a",
+			resetsAt,
+			attempt: 1,
+		});
+		const theirs = scheduleRateLimitResume(db, "test-site-id", {
+			threadId: other,
+			model: "m1",
+			modelHint: "m1",
+			routeId: "route-a",
+			resetsAt,
+			attempt: 1,
+		});
+
+		expect(cancelRateLimitParkTasks(db, "test-site-id", threadId)).toEqual([mine.taskId]);
+		expect(findTaskById(db, mine.taskId)?.status).toBe("cancelled");
+		expect(findTaskById(db, mine.taskId)?.next_run_at).toBeNull();
+		expect(findTaskById(db, theirs.taskId)?.status).toBe("pending");
+	});
+
+	it("the resume run clears the parked state without cancelling itself", async () => {
+		const { taskId } = scheduleRateLimitResume(db, "test-site-id", {
+			threadId,
+			model: "m1",
+			modelHint: "m1",
+			routeId: "route-a",
+			resetsAt: Date.now() - 1_000,
+			attempt: 1,
+		});
+		const result = await makeLoop(makeRouter(new TextBackend("resumed")), taskId).run();
+
+		expect(result.error).toBeUndefined();
+		expect(findTaskById(db, taskId)?.status).toBe("pending");
+		expect(named("llm:rate_limit_park_cleared")).toEqual([
+			{ thread_id: threadId, reason: "resumed", cancelled_task_ids: [] },
+		]);
+	}, 20_000);
+
+	const terminalCases: Array<[string, () => number | undefined, string]> = [
+		["an unknown reset time", () => undefined, "did not report a reset time"],
+		[
+			"a reset beyond the auto-park window",
+			() => Date.now() + RATE_LIMIT_PARK_MAX_MS + 3_600_000,
+			"auto-park window",
+		],
+		["a reset that already passed", () => Date.now() - 60_000, "already passed"],
+	];
+	for (const [label, resetsAt, note] of terminalCases) {
+		it(`fails cleanly without parking on ${label}`, async () => {
+			const capped = new FailingBackend(usageLimit(resetsAt()));
+			const result = await makeLoop(makeRouter(capped)).run();
+
+			expect(result.error).toBeDefined();
+			expect(result.error).toContain(note);
+			expect(result.outcome).not.toBe("parked");
+			expect(capped.calls).toBe(1);
+			expect(listPendingRateLimitParkTasksForThread(db, threadId)).toHaveLength(0);
+			expect(named("llm:rate_limit_parked")).toHaveLength(0);
+			expect(threadMessages("alert").some((a) => a.includes(note))).toBe(true);
+		}, 20_000);
+	}
+
+	it("stops re-parking once the park chain cap is reached", async () => {
+		const { taskId } = scheduleRateLimitResume(db, "test-site-id", {
+			threadId,
+			model: "m1",
+			modelHint: "m1",
+			routeId: "route-a",
+			resetsAt: Date.now() - 1_000,
+			attempt: RATE_LIMIT_PARK_MAX_CHAIN,
+		});
+		const result = await makeLoop(
+			makeRouter(new FailingBackend(usageLimit(Date.now() + 60_000))),
+			taskId,
+		).run();
+
+		expect(result.error).toContain("parked resumes");
+		// Only the (pending) resume task itself remains; no new park was scheduled.
+		const pending = listPendingRateLimitParkTasksForThread(db, threadId);
+		expect(pending.map((p) => p.id)).toEqual([taskId]);
+		expect(named("llm:rate_limit_parked")).toHaveLength(0);
+	}, 20_000);
+
+	it("a model with a second route fails over instead of parking", async () => {
+		const capped = new FailingBackend(usageLimit(Date.now() + 30 * 60 * 1000));
+		const healthy = new TextBackend("served by route-b");
+		const result = await makeLoop(makeRouter(capped, healthy)).run();
+
+		expect(result.error).toBeUndefined();
+		expect(result.outcome).not.toBe("parked");
+		expect(capped.calls).toBe(1);
+		expect(healthy.calls).toBe(1);
+		expect(listPendingRateLimitParkTasksForThread(db, threadId)).toHaveLength(0);
+		expect(named("llm:rate_limit_parked")).toHaveLength(0);
+	}, 20_000);
+});
+
+describe("decideRateLimitPark (#387)", () => {
+	const now = 1_800_000_000_000;
+	const err = (resetsAt?: number) =>
+		new LLMError("limit", "p", 429, undefined, undefined, resetsAt);
+
+	it("ignores errors that are not usage/rate limits", () => {
+		expect(decideRateLimitPark(new LLMError("boom", "p", 500), now)).toBeNull();
+		expect(decideRateLimitPark(new LLMError("nope", "p", 401), now)).toBeNull();
+	});
+
+	it("parks within the window and reports the wait", () => {
+		expect(decideRateLimitPark(err(now + 5_000), now)).toEqual({
+			kind: "park",
+			resetsAt: now + 5_000,
+			waitMs: 5_000,
+		});
+		expect(decideRateLimitPark(err(now + RATE_LIMIT_PARK_MAX_MS), now)?.kind).toBe("park");
+	});
+
+	it("classifies the terminal cases", () => {
+		expect(decideRateLimitPark(err(), now)).toEqual({ kind: "terminal", reason: "unknown_reset" });
+		expect(decideRateLimitPark(err(now), now)).toMatchObject({ reason: "reset_passed" });
+		expect(decideRateLimitPark(err(now + RATE_LIMIT_PARK_MAX_MS + 1), now)).toMatchObject({
+			reason: "beyond_cap",
+		});
+		expect(decideRateLimitPark(err(now + 1_000), now, RATE_LIMIT_PARK_MAX_CHAIN)).toMatchObject({
+			reason: "chain_exhausted",
+		});
+	});
+
+	it("treats a 402 quota exhaustion as a usage limit", () => {
+		expect(
+			decideRateLimitPark(new LLMError("quota", "p", 402, undefined, undefined, now + 1_000), now)
+				?.kind,
+		).toBe("park");
+	});
+});

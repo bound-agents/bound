@@ -112,6 +112,28 @@ export function countRunningTasks(db: Database): { count: number } | null {
 	);
 }
 
+/**
+ * Pending, live deferred resume tasks that a usage-limit park (#387) scheduled
+ * for `threadId`. Park tasks are marked by `"reason":"rate_limit_park"` in
+ * their deferred `trigger_spec` JSON.
+ */
+export function listPendingRateLimitParkTasksForThread(
+	db: Database,
+	threadId: string,
+): Array<{ id: string; trigger_spec: string; model_hint: string | null }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("tasks")
+			.select(["id", "trigger_spec", "model_hint"])
+			.where("thread_id", "=", threadId)
+			.where("type", "=", "deferred")
+			.where("status", "=", "pending")
+			.where("deleted", "=", 0)
+			.where("trigger_spec", "like", '%"reason":"rate_limit_park"%'),
+	);
+}
+
 export function findRunningTaskIdForThread(db: Database, threadId: string): { id: string } | null {
 	return getOne(
 		db,

@@ -540,6 +540,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	const handleLlmFallback = (data: EventMap["llm:fallback"]): void => {
 		broadcastToThread(data.thread_id, { type: "llm:fallback", data });
 	};
+	// #387: a usage-limit park and its clearing, so clients show the waiting state.
+	const handleRateLimitParked = (data: EventMap["llm:rate_limit_parked"]): void => {
+		broadcastToThread(data.thread_id, { type: "llm:rate_limit_parked", data });
+	};
+	const handleRateLimitParkCleared = (data: EventMap["llm:rate_limit_park_cleared"]): void => {
+		broadcastToThread(data.thread_id, { type: "llm:rate_limit_park_cleared", data });
+	};
 
 	function handleSessionConfigure(
 		conn: ClientConnection,
@@ -1811,6 +1818,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("background:count", handleBackgroundCount);
 	eventBus.on("llm:refusal", handleLlmRefusal);
 	eventBus.on("llm:fallback", handleLlmFallback);
+	eventBus.on("llm:rate_limit_parked", handleRateLimitParked);
+	eventBus.on("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
 
 	/**
 	 * Reap a connection's in-flight client tool calls and drop its session
@@ -1981,6 +1990,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("background:count", handleBackgroundCount);
 			eventBus.off("llm:refusal", handleLlmRefusal);
 			eventBus.off("llm:fallback", handleLlmFallback);
+			eventBus.off("llm:rate_limit_parked", handleRateLimitParked);
+			eventBus.off("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
 			clients.clear();
 			dispatchedEntryIds.clear();
 			queuedTraceCarriers.clear();
