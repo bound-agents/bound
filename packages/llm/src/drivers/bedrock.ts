@@ -34,7 +34,13 @@ import {
 } from "../catalog/discovery-fetch";
 import type { CreditStep } from "../fallback-credit";
 import type { DriverFallbackSupport } from "../fallback-policy";
-import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "../types";
+import type {
+	BackendCapabilities,
+	ChatParams,
+	CountTokensOptions,
+	LLMBackend,
+	StreamChunk,
+} from "../types";
 import { resolveAwsCredentials } from "./aws-credential-cache";
 import {
 	type CacheFieldDecision,
@@ -55,6 +61,14 @@ import {
 } from "./shared";
 import { createSigV4Fetch } from "./sigv4-fetch";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "./system-cache";
+import {
+	bedrockCountTokensModelId,
+	bedrockSupportsCountTokens,
+	captureProviderRequest,
+	forwardableHeaders,
+	readTokenCount,
+	toBedrockCountTokensBody,
+} from "./token-count";
 
 interface BedrockReasoningConfig {
 	type?: "enabled" | "disabled" | "adaptive";
@@ -192,10 +206,19 @@ export class BedrockDriver implements LLMBackend {
 		];
 	}
 
-	async *chat(params: ChatParams): AsyncIterable<StreamChunk> {
-		// Use `||` not `??` — callers sometimes pass `model: ""` as a "use default"
-		// sentinel (see openai-compatible-driver.ts for the same note).
-		const modelId = params.model || this.model;
+	/**
+	 * Build the messages + system anchor for ONE attempt, applying any
+	 * cache-field recovery decision for this route: `drop` sends no cachePoint
+	 * (caching disabled this turn), `use-value` resends with the provider-listed
+	 * ttl. `undefined` sends the configured cache_ttl. The recoverable field is
+	 * the Bedrock Converse `cachePoint` (its optional `ttl`). Shared by `chat()`
+	 * and `countTokens()` so the counted body is the sent body.
+	 */
+	private buildRequestMessages(
+		params: ChatParams,
+		modelId: string,
+		decision: CacheFieldDecision | undefined,
+	): ModelMessage[] {
 		// Reasoning-block signature/redactedData passthrough is Anthropic-only.
 		// Non-Anthropic Bedrock models (Kimi, MiniMax, GLM, Nova, …) reject
 		// `reasoningContent.reasoningText.signature` outright. Detection mirrors
@@ -205,49 +228,137 @@ export class BedrockDriver implements LLMBackend {
 		// else on Bedrock-Converse can carry the looser `[a-zA-Z0-9_.:-]{1,64}`
 		// shape — notably Kimi's native `functions.<name>:<index>` fallback ids.
 		const isAnthropicModel = modelId.includes("anthropic");
+		const effectiveTtl: "5m" | "1h" | undefined =
+			decision?.kind === "drop"
+				? undefined
+				: decision?.kind === "use-value" && (decision.value === "5m" || decision.value === "1h")
+					? decision.value
+					: quantizeCacheTtl(params.cache_ttl);
+		const cachingDropped = decision?.kind === "drop";
+		const bridgeMessages = toModelMessages(params.messages, {
+			cacheProvider: cachingDropped ? null : "bedrock",
+			cacheTtl: effectiveTtl,
+			resolveFileRef: params.resolveFileRef,
+			// Anthropic-on-Bedrock replays its signed reasoning blocks via the
+			// "bedrock" policy. Non-Anthropic Converse models can't carry a
+			// reasoning signature, but `null` here means "replay signature-less
+			// reasoning as bare text", which re-accumulates a reasoning-heavy
+			// model's prior chain-of-thought every turn — the same context bloat
+			// that degraded the OpenCode Go models. Use "openai" so signature-less
+			// reasoning is dropped on replay (kept only if it carries replayable
+			// encrypted content), matching every other non-signature leg.
+			reasoningProviderOptions: isAnthropicModel ? "bedrock" : "openai",
+			targetEnvelope: isAnthropicModel ? ANTHROPIC_ENVELOPE : BEDROCK_PERMISSIVE_ENVELOPE,
+		});
+		const systemMessage = buildCachedSystemMessage("bedrock", {
+			system: params.system,
+			cacheEnabled:
+				!cachingDropped &&
+				shouldEnableSystemCache("bedrock", {
+					cacheTtl: effectiveTtl,
+					bridgeMessages,
+				}),
+			cacheTtl: effectiveTtl,
+		});
+		return systemMessage ? [systemMessage, ...bridgeMessages] : bridgeMessages;
+	}
+
+	/**
+	 * Exact input-token count via Bedrock Runtime `CountTokens`
+	 * (`POST /model/{modelId}/count-tokens`, #383). Supported for Anthropic Claude
+	 * models; other model families resolve `null` without a network call. The
+	 * Converse body is produced by the same AI SDK conversion `chat()` uses
+	 * (captured, never sent) and re-wrapped as `{ input: { converse } }`. Auth
+	 * reuses a captured `AWS_BEARER_TOKEN_BEDROCK` bearer header when present,
+	 * otherwise the request is SigV4-signed with this host's credential chain. A
+	 * `fetch` override (harness/test) is used verbatim, unsigned. Any failure
+	 * resolves `null`.
+	 */
+	async countTokens(params: ChatParams, options?: CountTokensOptions): Promise<number | null> {
+		const modelId = params.model || this.model;
+		if (!bedrockSupportsCountTokens(modelId)) return null;
+		const signal = options?.signal ?? params.signal;
+		try {
+			const tools = toToolSet(params.tools);
+			const reasoningConfig = buildReasoningConfig(params, modelId);
+			const maxOutputTokens = clampBedrockMaxOutputTokens(params.max_tokens, reasoningConfig, {
+				isAnthropicModel: true,
+			});
+			const messages = this.buildRequestMessages(params, modelId, undefined);
+			const captured = await captureProviderRequest(
+				async (captureFetch) => {
+					// The captured request is never sent, so placeholder credentials are
+					// enough for the SDK to build it. A configured bearer token still wins
+					// inside the SDK and is forwarded to the count call.
+					const provider = createAmazonBedrock({
+						region: this.discoveryRegion,
+						credentialProvider: async () => ({
+							accessKeyId: "bound-capture",
+							secretAccessKey: "bound-capture",
+						}),
+						fetch: captureFetch,
+					});
+					const result = streamText({
+						model: provider.languageModel(modelId),
+						messages,
+						allowSystemInMessages: true,
+						...(tools && { tools }),
+						...(maxOutputTokens !== undefined && { maxOutputTokens }),
+						...(params.tool_choice && tools && { toolChoice: params.tool_choice }),
+						maxRetries: 0,
+						onError: () => {},
+						...(signal && { abortSignal: signal }),
+						...(reasoningConfig && {
+							providerOptions: {
+								bedrock: { reasoningConfig } as Record<string, unknown> as never,
+							},
+						}),
+					});
+					for await (const _ of result.fullStream) {
+						// drain: the capture sentinel ends the stream
+					}
+				},
+				(url) => /\/model\/[^/]+\/converse(-stream)?$/.test(new URL(url).pathname),
+			);
+			if (!captured || signal?.aborted) return null;
+			const body = toBedrockCountTokensBody(captured.body);
+			if (!body) return null;
+			const origin = new URL(captured.url).origin;
+			const url = `${origin}/model/${encodeURIComponent(bedrockCountTokensModelId(modelId))}/count-tokens`;
+			const headers = forwardableHeaders(captured.headers);
+			const bearer = headers.has("authorization");
+			const fetchImpl =
+				this.discoveryFetch ??
+				(bearer
+					? globalThis.fetch
+					: createSigV4Fetch({
+							credentials: () => resolveAwsCredentials(this.discoveryProfile),
+							service: "bedrock",
+							region: this.discoveryRegion,
+						}));
+			const res = await fetchImpl(url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify(body),
+				...(signal && { signal }),
+			});
+			return await readTokenCount(res, "inputTokens");
+		} catch {
+			return null;
+		}
+	}
+
+	async *chat(params: ChatParams): AsyncIterable<StreamChunk> {
+		// Use `||` not `??` — callers sometimes pass `model: ""` as a "use default"
+		// sentinel (see openai-compatible-driver.ts for the same note).
+		const modelId = params.model || this.model;
 		const tools = toToolSet(params.tools);
 		const reasoningConfig = buildReasoningConfig(params, modelId);
 
 		// Build the messages + system anchor for ONE attempt, applying any
-		// cache-field recovery decision for this route: `drop` sends no cachePoint
-		// (caching disabled this turn), `use-value` resends with the provider-listed
-		// ttl. `undefined` sends the configured cache_ttl. The recoverable field is
-		// the Bedrock Converse `cachePoint` (its optional `ttl`).
-		const buildMessages = (decision: CacheFieldDecision | undefined): ModelMessage[] => {
-			const effectiveTtl: "5m" | "1h" | undefined =
-				decision?.kind === "drop"
-					? undefined
-					: decision?.kind === "use-value" && (decision.value === "5m" || decision.value === "1h")
-						? decision.value
-						: quantizeCacheTtl(params.cache_ttl);
-			const cachingDropped = decision?.kind === "drop";
-			const bridgeMessages = toModelMessages(params.messages, {
-				cacheProvider: cachingDropped ? null : "bedrock",
-				cacheTtl: effectiveTtl,
-				resolveFileRef: params.resolveFileRef,
-				// Anthropic-on-Bedrock replays its signed reasoning blocks via the
-				// "bedrock" policy. Non-Anthropic Converse models can't carry a
-				// reasoning signature, but `null` here means "replay signature-less
-				// reasoning as bare text", which re-accumulates a reasoning-heavy
-				// model's prior chain-of-thought every turn — the same context bloat
-				// that degraded the OpenCode Go models. Use "openai" so signature-less
-				// reasoning is dropped on replay (kept only if it carries replayable
-				// encrypted content), matching every other non-signature leg.
-				reasoningProviderOptions: isAnthropicModel ? "bedrock" : "openai",
-				targetEnvelope: isAnthropicModel ? ANTHROPIC_ENVELOPE : BEDROCK_PERMISSIVE_ENVELOPE,
-			});
-			const systemMessage = buildCachedSystemMessage("bedrock", {
-				system: params.system,
-				cacheEnabled:
-					!cachingDropped &&
-					shouldEnableSystemCache("bedrock", {
-						cacheTtl: effectiveTtl,
-						bridgeMessages,
-					}),
-				cacheTtl: effectiveTtl,
-			});
-			return systemMessage ? [systemMessage, ...bridgeMessages] : bridgeMessages;
-		};
+		// cache-field recovery decision for this route (see buildRequestMessages).
+		const buildMessages = (decision: CacheFieldDecision | undefined): ModelMessage[] =>
+			this.buildRequestMessages(params, modelId, decision);
 
 		// Build one Bedrock streaming attempt for `effectiveModel`. `credit`, when
 		// set, carries the fallback-credit redemption state for an inline credited

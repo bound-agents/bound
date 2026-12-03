@@ -42,6 +42,7 @@ import type {
 	BackendCapabilities,
 	BackendReadiness,
 	ChatParams,
+	CountTokensOptions,
 	LLMBackend,
 	StreamChunk,
 } from "../types";
@@ -63,6 +64,12 @@ import {
 } from "./namespace-readiness";
 import { quantizeCacheTtl } from "./shared";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "./system-cache";
+import {
+	captureProviderRequest,
+	forwardableHeaders,
+	readTokenCount,
+	toAnthropicCountTokensBody,
+} from "./token-count";
 
 /**
  * The `providerOptions.anthropic` reasoning payload. Mirrors the subset of
@@ -259,6 +266,107 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		return parseAnthropicModelsList(await res.json());
 	}
 
+	/**
+	 * Build the messages + system anchor for ONE attempt, applying any
+	 * cache-field recovery decision for this route: `drop` sends no cache_control
+	 * (caching disabled this turn), `use-value` resends with the provider-listed
+	 * ttl. `undefined` sends the configured cache_ttl. The recoverable field is
+	 * the Anthropic Messages `cache_control` (its optional `ttl`). Shared by
+	 * `chat()` and `countTokens()` so the counted body is the sent body.
+	 */
+	private buildRequestMessages(params: ChatParams, decision: CacheFieldDecision | undefined) {
+		const effectiveTtl: "5m" | "1h" | undefined =
+			decision?.kind === "drop"
+				? undefined
+				: decision?.kind === "use-value" && (decision.value === "5m" || decision.value === "1h")
+					? decision.value
+					: quantizeCacheTtl(params.cache_ttl);
+		const cachingDropped = decision?.kind === "drop";
+		const bridgeMessages = toModelMessages(params.messages, {
+			cacheProvider: cachingDropped ? null : "anthropic",
+			cacheTtl: effectiveTtl,
+			resolveFileRef: params.resolveFileRef,
+			reasoningProviderOptions: "anthropic",
+			targetEnvelope: ANTHROPIC_ENVELOPE,
+		});
+		const systemMessage = buildCachedSystemMessage("anthropic", {
+			system: params.system,
+			cacheEnabled:
+				!cachingDropped &&
+				shouldEnableSystemCache("anthropic", {
+					cacheTtl: effectiveTtl,
+					bridgeMessages,
+				}),
+			cacheTtl: effectiveTtl,
+		});
+		return systemMessage ? [systemMessage, ...bridgeMessages] : bridgeMessages;
+	}
+
+	/**
+	 * Exact input-token count via Anthropic's free `POST /v1/messages/count_tokens`
+	 * (#383). The Messages body is produced by the same AI SDK conversion `chat()`
+	 * uses (captured, never sent), then trimmed to the count endpoint's fields and
+	 * posted with the same auth / `anthropic-version` / `anthropic-beta` headers.
+	 * Any failure resolves `null`.
+	 */
+	async countTokens(params: ChatParams, options?: CountTokensOptions): Promise<number | null> {
+		if (this.isNamespace) return null;
+		const signal = options?.signal ?? params.signal;
+		try {
+			const modelId = params.model || this.model;
+			const tools = toToolSet(params.tools);
+			const reasoning = buildAnthropicReasoningOptions(params);
+			const messages = this.buildRequestMessages(params, undefined);
+			const captured = await captureProviderRequest(
+				async (captureFetch) => {
+					const provider = createAnthropic({
+						apiKey: this.discoveryApiKey,
+						baseURL: this.discoveryBaseUrl,
+						fetch: captureFetch,
+					});
+					const result = streamText({
+						model: provider.languageModel(modelId),
+						messages,
+						allowSystemInMessages: true,
+						...(tools && { tools }),
+						...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+						...(params.tool_choice && tools && { toolChoice: params.tool_choice }),
+						maxRetries: 0,
+						onError: () => {},
+						...(signal && { abortSignal: signal }),
+						...(reasoning && {
+							providerOptions: {
+								anthropic: reasoning as Record<string, unknown> as never,
+							},
+						}),
+					});
+					for await (const _ of result.fullStream) {
+						// drain: the capture sentinel ends the stream
+					}
+				},
+				(url) => new URL(url).pathname.endsWith("/messages"),
+			);
+			if (!captured || signal?.aborted) return null;
+			const body = toAnthropicCountTokensBody(captured.body);
+			if (!body) return null;
+			const headers = forwardableHeaders(captured.headers);
+			if (!headers.has("x-api-key")) headers.set("x-api-key", this.discoveryApiKey);
+			if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
+			const res = await this.discoveryFetch(
+				`${this.discoveryBaseUrl.replace(/\/$/, "")}/messages/count_tokens`,
+				{
+					method: "POST",
+					headers,
+					body: JSON.stringify(body),
+					...(signal && { signal }),
+				},
+			);
+			return await readTokenCount(res, "input_tokens");
+		} catch {
+			return null;
+		}
+	}
+
 	async *chat(params: ChatParams): AsyncIterable<StreamChunk> {
 		// Namespace guard: the placeholder owns no concrete model and must never
 		// serve inference, even if a caller bypasses the readiness gate.
@@ -279,37 +387,9 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		const reasoning = buildAnthropicReasoningOptions(params);
 
 		// Build the messages + system anchor for ONE attempt, applying any
-		// cache-field recovery decision for this route: `drop` sends no cache_control
-		// (caching disabled this turn), `use-value` resends with the provider-listed
-		// ttl. `undefined` sends the configured cache_ttl. The recoverable field is
-		// the Anthropic Messages `cache_control` (its optional `ttl`).
-		const buildMessages = (decision: CacheFieldDecision | undefined) => {
-			const effectiveTtl: "5m" | "1h" | undefined =
-				decision?.kind === "drop"
-					? undefined
-					: decision?.kind === "use-value" && (decision.value === "5m" || decision.value === "1h")
-						? decision.value
-						: quantizeCacheTtl(params.cache_ttl);
-			const cachingDropped = decision?.kind === "drop";
-			const bridgeMessages = toModelMessages(params.messages, {
-				cacheProvider: cachingDropped ? null : "anthropic",
-				cacheTtl: effectiveTtl,
-				resolveFileRef: params.resolveFileRef,
-				reasoningProviderOptions: "anthropic",
-				targetEnvelope: ANTHROPIC_ENVELOPE,
-			});
-			const systemMessage = buildCachedSystemMessage("anthropic", {
-				system: params.system,
-				cacheEnabled:
-					!cachingDropped &&
-					shouldEnableSystemCache("anthropic", {
-						cacheTtl: effectiveTtl,
-						bridgeMessages,
-					}),
-				cacheTtl: effectiveTtl,
-			});
-			return systemMessage ? [systemMessage, ...bridgeMessages] : bridgeMessages;
-		};
+		// cache-field recovery decision for this route (see buildRequestMessages).
+		const buildMessages = (decision: CacheFieldDecision | undefined) =>
+			this.buildRequestMessages(params, decision);
 
 		// Emit heartbeat immediately. Extended thinking can produce a 60s+ gap
 		// before the first content event, which would trip the relay silence

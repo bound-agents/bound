@@ -1085,6 +1085,19 @@ export interface ContextDebugInfo {
 	 * predating this field still parse.
 	 */
 	actualTotalTokens?: number;
+	/**
+	 * Exact input-token count reported by the provider's free counting endpoint
+	 * (Anthropic `count_tokens`, Bedrock `CountTokens`) right before the local
+	 * model call (#383). Covers system + messages + tools. Absent when the
+	 * backend has no counting endpoint, the count failed, or it timed out.
+	 */
+	providerCountedTokens?: number;
+	/**
+	 * True when `providerCountedTokens` was obtained and used for the pre-call
+	 * budget measurement; false when the loop fell back to the local estimator.
+	 * Absent on remote (relayed) turns and on rows predating #383.
+	 */
+	providerTokenCountUsed?: boolean;
 	model: string;
 	sections: ContextSection[];
 	budgetPressure: boolean;

@@ -105,6 +105,7 @@ import {
 	wrapLocalBackendLazyTrialClaim,
 } from "./model-resolution";
 import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
+import { countTokensBounded } from "./provider-token-count";
 import {
 	type AttemptRecord,
 	buildTurnCostBreakdownWithAttempts,
@@ -929,22 +930,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			};
 		}
 
-		const totalEstimatedTokens =
-			(this.lastContextDebug?.totalEstimated ?? 0) + frame.toolTokenEstimate;
-		const effectiveSilenceTimeout = scaledSilenceTimeout(
-			this.config.silenceTimeoutMs ?? DEFAULT_SILENCE_TIMEOUT_MS,
-			totalEstimatedTokens,
-		);
-		this.currentDriverSpan = getTracer().startSpan("llm-driver.chat", {
-			attributes: {
-				"llm.model": getResolvedModelId(this.lastModelResolution, this.config.modelId || "unknown"),
-				"llm.provider": "local",
-			},
-		});
 		const silenceAbortController = new AbortController();
-		const abortOnParentAbort = () => silenceAbortController.abort();
-		this.config.abortSignal?.addEventListener("abort", abortOnParentAbort, { once: true });
-		const source = resolution.backend.chat({
+		const chatParams: ChatParams = {
 			threadId: this.config.threadId,
 			messages: frame.messages,
 			system: frame.assembled.systemPrompt || undefined,
@@ -960,7 +947,37 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			...this.resolveFallbackFields(resolution),
 			resolveFileRef: createFileRefResolver(this.ctx.db),
 			signal: silenceAbortController.signal,
+		};
+		// Pre-call budget measurement (#383): prefer the provider's exact count
+		// (system + messages + tools) when the driver exposes one, bounded so a
+		// slow or failing count never delays the turn past the deadline; fall back
+		// to the local estimate otherwise.
+		const providerCount = await countTokensBounded(resolution.backend, chatParams, {
+			...(this.config.abortSignal && { signal: this.config.abortSignal }),
 		});
+		if (this.lastContextDebug) {
+			this.lastContextDebug.providerTokenCountUsed = providerCount !== null;
+			if (providerCount !== null) {
+				this.lastContextDebug.providerCountedTokens = providerCount;
+			} else {
+				delete this.lastContextDebug.providerCountedTokens;
+			}
+		}
+		const totalEstimatedTokens =
+			providerCount ?? (this.lastContextDebug?.totalEstimated ?? 0) + frame.toolTokenEstimate;
+		const effectiveSilenceTimeout = scaledSilenceTimeout(
+			this.config.silenceTimeoutMs ?? DEFAULT_SILENCE_TIMEOUT_MS,
+			totalEstimatedTokens,
+		);
+		this.currentDriverSpan = getTracer().startSpan("llm-driver.chat", {
+			attributes: {
+				"llm.model": getResolvedModelId(this.lastModelResolution, this.config.modelId || "unknown"),
+				"llm.provider": "local",
+			},
+		});
+		const abortOnParentAbort = () => silenceAbortController.abort();
+		this.config.abortSignal?.addEventListener("abort", abortOnParentAbort, { once: true });
+		const source = resolution.backend.chat(chatParams);
 		return {
 			chunks: this.withSilenceAbort(
 				source,

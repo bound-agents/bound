@@ -43,6 +43,20 @@ export interface LLMBackend {
 	 * failure as unrecoverable and advises immediately.
 	 */
 	refreshAuth?(): Promise<boolean>;
+	/**
+	 * Optional exact input-token count from a free provider endpoint (#383):
+	 * Anthropic `POST /v1/messages/count_tokens`, Bedrock Runtime `CountTokens`.
+	 * Counts the request `chat(params)` would send (system, messages, tools,
+	 * thinking). Resolves `null` on any failure or when the model is unsupported;
+	 * it never throws for a provider-side error, so callers fall back to the local
+	 * estimator. Absent on drivers with no counting endpoint.
+	 */
+	countTokens?(params: ChatParams, options?: CountTokensOptions): Promise<number | null>;
+}
+
+export interface CountTokensOptions {
+	/** Aborts the count request (e.g. the caller's bounded timeout). */
+	signal?: AbortSignal;
 }
 
 /**
