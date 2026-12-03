@@ -20,7 +20,7 @@ export interface TranscriptLine {
 	text: string;
 }
 
-export interface ViewportAnchor {
+interface ViewportAnchor {
 	itemKey: string;
 	/** Line offset inside the item when the anchor was taken. */
 	offset: number;
@@ -82,7 +82,7 @@ export function resolveViewportTop(
 }
 
 /** Anchor for an absolute top line. */
-export function anchorAt(lines: readonly TranscriptLine[], top: number): ViewportAnchor {
+function anchorAt(lines: readonly TranscriptLine[], top: number): ViewportAnchor {
 	const line = lines[top];
 	if (!line) return { itemKey: "", offset: 0, itemLines: 0, top };
 	const span = itemSpans(lines).get(line.itemKey) ?? { start: top, count: 1 };
