@@ -34,6 +34,7 @@ import type {
 	BackendCapabilities,
 	BackendReadiness,
 	ChatParams,
+	CountTokensOptions,
 	LLMBackend,
 	ModelDescriptor,
 	ModelRegistrar,
@@ -59,6 +60,7 @@ import {
 	resolveProviderFetch,
 	withEmptyRetry,
 } from "./shared";
+import { countAnthropicMessagesTokens } from "./token-count";
 
 const PROVIDER_NAME = "umans";
 /** Pro-safe default until the lineup fetch sets the real account limit. */
@@ -144,6 +146,8 @@ export interface UmansAccount {
 	metadataFetch: typeof fetchUmansModelMetadata;
 	usageFetch: typeof fetchUmansUsage;
 	retryScheduler: UmansRetryScheduler;
+	/** Transport for direct (non-SDK) calls such as `count_tokens`; default global fetch. */
+	fetch?: typeof globalThis.fetch;
 }
 
 /**
@@ -247,6 +251,7 @@ export function createUmansAccount(config: {
 		metadataFetch: config.metadataFetch ?? fetchUmansModelMetadata,
 		usageFetch: config.usageFetch ?? fetchUmansUsage,
 		retryScheduler: config.scheduler ?? realRetryScheduler,
+		fetch: customFetch ?? globalThis.fetch,
 	};
 }
 
@@ -450,6 +455,43 @@ export class UmansDriver implements LLMBackend {
 				opts.namespaceId ?? PROVIDER_NAME,
 				this.logger,
 			);
+		}
+	}
+
+	/**
+	 * Exact input-token count via umans's Anthropic route
+	 * `POST {baseUrl}/v1/messages/count_tokens` (#408). The Messages body comes
+	 * from the same bridge conversion `chat()` uses; the namespace placeholder
+	 * resolves `null` without a network call. Any failure resolves `null`.
+	 */
+	async countTokens(params: ChatParams, options?: CountTokensOptions): Promise<number | null> {
+		if (this.isNamespace) return null;
+		const modelId = params.model || this.modelId;
+		if (!modelId) return null;
+		const signal = options?.signal ?? params.signal;
+		try {
+			const messages = toModelMessages(params.messages, {
+				cacheProvider: "anthropic",
+				resolveFileRef: params.resolveFileRef,
+				targetEnvelope: ANTHROPIC_ENVELOPE,
+				cacheTtl: quantizeCacheTtl(params.cache_ttl),
+				reasoningProviderOptions: "anthropic",
+				midConversationSystem: true,
+			});
+			const tools = toToolSet(params.tools);
+			return await countAnthropicMessagesTokens({
+				modelId,
+				messages,
+				...(params.system && { system: params.system }),
+				...(tools && { tools }),
+				...(params.tool_choice && { toolChoice: params.tool_choice }),
+				baseUrl: `${this.account.baseUrl.replace(/\/$/, "")}/v1`,
+				fetch: this.account.fetch ?? globalThis.fetch,
+				headers: { "x-api-key": this.account.apiKey },
+				...(signal && { signal }),
+			});
+		} catch {
+			return null;
 		}
 	}
 

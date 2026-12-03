@@ -41,7 +41,9 @@ import type {
 	LLMBackend,
 	StreamChunk,
 } from "../types";
+import { buildAnthropicReasoningOptions } from "./anthropic";
 import { resolveAwsCredentials } from "./aws-credential-cache";
+import { deriveMantleBaseUrlForMode, MANTLE_SIGV4_SERVICE } from "./bedrock-mantle";
 import {
 	type CacheFieldDecision,
 	CacheFieldRecoveryState,
@@ -65,6 +67,7 @@ import {
 	bedrockCountTokensModelId,
 	bedrockSupportsCountTokens,
 	captureProviderRequest,
+	countAnthropicMessagesTokens,
 	forwardableHeaders,
 	readTokenCount,
 	toBedrockCountTokensBody,
@@ -342,7 +345,65 @@ export class BedrockDriver implements LLMBackend {
 				body: JSON.stringify(body),
 				...(signal && { signal }),
 			});
+			// Newer CRIS-only Claude models are rejected by bedrock-runtime CountTokens
+			// (400/404) but counted by the Mantle Anthropic surface (#408).
+			if (res.status === 400 || res.status === 404) {
+				const bearerToken = headers.get("authorization")?.replace(/^bearer\s+/i, "");
+				return await this.countTokensViaMantle(params, modelId, bearerToken, signal);
+			}
 			return await readTokenCount(res, "inputTokens");
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * Fallback count via `bedrock-mantle.{region}.api.aws/anthropic/v1/messages/count_tokens`
+	 * with an Anthropic Messages body. A Bedrock API key rides as `x-api-key`;
+	 * otherwise the request is SigV4-signed (service `bedrock`, as the Mantle data
+	 * plane). A `fetch` override (harness/test) is used verbatim. Any failure
+	 * resolves `null`.
+	 */
+	private async countTokensViaMantle(
+		params: ChatParams,
+		modelId: string,
+		bearerToken: string | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<number | null> {
+		if (signal?.aborted) return null;
+		try {
+			const messages = toModelMessages(params.messages, {
+				cacheProvider: "anthropic",
+				cacheTtl: quantizeCacheTtl(params.cache_ttl),
+				resolveFileRef: params.resolveFileRef,
+				targetEnvelope: ANTHROPIC_ENVELOPE,
+				reasoningProviderOptions: "anthropic",
+				midConversationSystem: true,
+			});
+			const tools = toToolSet(params.tools);
+			const reasoning = buildAnthropicReasoningOptions(params);
+			const fetchImpl =
+				this.discoveryFetch ??
+				(bearerToken
+					? globalThis.fetch
+					: createSigV4Fetch({
+							credentials: () => resolveAwsCredentials(this.discoveryProfile),
+							service: MANTLE_SIGV4_SERVICE,
+							region: this.discoveryRegion,
+						}));
+			return await countAnthropicMessagesTokens({
+				modelId: bedrockCountTokensModelId(modelId),
+				messages,
+				...(params.system && { system: params.system }),
+				...(tools && { tools }),
+				...(params.tool_choice && { toolChoice: params.tool_choice }),
+				...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+				...(reasoning && { anthropicOptions: reasoning as Record<string, unknown> }),
+				baseUrl: deriveMantleBaseUrlForMode(this.discoveryRegion, "anthropic"),
+				fetch: fetchImpl,
+				...(bearerToken && { headers: { "x-api-key": bearerToken } }),
+				...(signal && { signal }),
+			});
 		} catch {
 			return null;
 		}

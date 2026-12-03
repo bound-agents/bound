@@ -43,6 +43,7 @@ import type {
 	BackendReadiness,
 	ChatParams,
 	ContentBlock,
+	CountTokensOptions,
 	LLMBackend,
 	LLMMessage,
 	ModelDescriptor,
@@ -66,6 +67,7 @@ import {
 	withEncryptedReasoningRetry,
 } from "../shared";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "../system-cache";
+import { countAnthropicMessagesTokens } from "../token-count";
 import type { CopilotAccountInfo } from "./auth-core";
 import { type CopilotAutoSession, CopilotAutoSessionCache } from "./auto-session";
 import {
@@ -920,22 +922,17 @@ export class GitHubCopilotDriver implements LLMBackend {
 		return params.cache_ttl !== undefined ? "30m" : undefined;
 	}
 
-	/** Anthropic Messages route via @ai-sdk/anthropic, baseURL `${api}/v1`. */
-	private streamMessages(
-		modelId: string,
-		apiEndpoint: string,
+	/**
+	 * The Messages-route bridge messages (system anchor first) for one attempt,
+	 * applying any cache-field recovery decision (R-MC14): `drop` disables
+	 * cache_control this turn, `use-value` resends the provider-listed ttl,
+	 * `undefined` sends the configured cache_ttl. Shared by `streamMessages()` and
+	 * `countTokens()` so the counted body is the sent body.
+	 */
+	private buildMessagesRouteMessages(
 		params: ChatParams,
 		cacheDecision: CacheFieldDecision | undefined,
-	): AsyncIterable<unknown> {
-		const provider = createAnthropic({
-			apiKey: "copilot", // placeholder — the fetch wrapper strips x-api-key and sets the Bearer
-			baseURL: `${apiEndpoint}/v1`,
-			fetch: this.copilotFetch(),
-			headers: { "anthropic-version": "2023-06-01" },
-		});
-		// Apply any cache-field recovery decision for this route (R-MC14): `drop`
-		// disables cache_control this turn, `use-value` resends the provider-listed
-		// ttl. `undefined` sends the configured cache_ttl. The field is cache_control.
+	): ModelMessage[] {
 		const cachingDropped = cacheDecision?.kind === "drop";
 		const requestedTtl: "5m" | "1h" =
 			cacheDecision?.kind === "use-value" &&
@@ -962,9 +959,66 @@ export class GitHubCopilotDriver implements LLMBackend {
 				}),
 			cacheTtl: requestedTtl,
 		});
-		const messages: ModelMessage[] = systemMessage
-			? [systemMessage, ...bridgeMessages]
-			: bridgeMessages;
+		return systemMessage ? [systemMessage, ...bridgeMessages] : bridgeMessages;
+	}
+
+	/**
+	 * Exact input-token count via Copilot's Anthropic-format
+	 * `POST {apiEndpoint}/v1/messages/count_tokens` (#408). Copilot answers it for
+	 * every vendor it fronts (Claude, GPT, Grok, MAI, Gemini), so the Messages body
+	 * is built with the Messages-route conversion regardless of the model's chat
+	 * route, and posted with the standard Copilot headers. `auto` resolves `null`
+	 * (counting must not mint an auto session), as does the namespace placeholder.
+	 * Any failure resolves `null`.
+	 */
+	async countTokens(params: ChatParams, options?: CountTokensOptions): Promise<number | null> {
+		if (this.isNamespace) return null;
+		const modelId = params.model || this.model;
+		if (!modelId || modelId === AUTO_MODEL) return null;
+		const signal = options?.signal ?? params.signal;
+		if (signal?.aborted) return null;
+		try {
+			const { apiEndpoint } = await this.endpoint();
+			const requestContext: CopilotRequestContext = {
+				initiator: resolveInitiator(latestRole(params.messages)),
+				hasImages: messagesHaveImages(params.messages),
+			};
+			const tools = toToolSet(params.tools);
+			const reasoning = buildAnthropicReasoningOptions(params);
+			return await countAnthropicMessagesTokens({
+				modelId,
+				messages: this.buildMessagesRouteMessages(params, undefined),
+				...(tools && { tools }),
+				...(params.tool_choice && { toolChoice: params.tool_choice }),
+				...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+				...(reasoning && { anthropicOptions: reasoning as Record<string, unknown> }),
+				baseUrl: `${apiEndpoint}/v1`,
+				fetch: createCopilotFetch({
+					getAccessToken: () => this.tokenManager.getAccessToken(),
+					getRequestContext: () => requestContext,
+					baseFetch: this.baseFetch,
+				}),
+				...(signal && { signal }),
+			});
+		} catch {
+			return null;
+		}
+	}
+
+	/** Anthropic Messages route via @ai-sdk/anthropic, baseURL `${api}/v1`. */
+	private streamMessages(
+		modelId: string,
+		apiEndpoint: string,
+		params: ChatParams,
+		cacheDecision: CacheFieldDecision | undefined,
+	): AsyncIterable<unknown> {
+		const provider = createAnthropic({
+			apiKey: "copilot", // placeholder — the fetch wrapper strips x-api-key and sets the Bearer
+			baseURL: `${apiEndpoint}/v1`,
+			fetch: this.copilotFetch(),
+			headers: { "anthropic-version": "2023-06-01" },
+		});
+		const messages = this.buildMessagesRouteMessages(params, cacheDecision);
 		const tools = toToolSet(params.tools);
 		const reasoning = buildAnthropicReasoningOptions(params);
 		return streamText({
