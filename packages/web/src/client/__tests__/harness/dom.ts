@@ -163,6 +163,7 @@ export interface DomHarness {
  * instead of closing it.
  */
 let sharedDom: JSDOM | undefined;
+let activeHarness: DomHarness | null = null;
 
 function acquireDom(url: string): JSDOM {
 	if (!sharedDom) {
@@ -184,6 +185,10 @@ function acquireDom(url: string): JSDOM {
 }
 
 export function installDom(options: { url?: string } = {}): DomHarness {
+	// If a previous harness was overwritten without calling teardown() (e.g. a
+	// test reassigning `dom = installDom()`), restore globals first so `saved`
+	// always captures the real host globals rather than an earlier fake fetch.
+	activeHarness?.teardown();
 	const dom = acquireDom(options.url ?? "http://localhost/");
 	const window = dom.window as unknown as Window & typeof globalThis;
 	const global = globalThis as Record<string, unknown>;
@@ -390,6 +395,7 @@ export function installDom(options: { url?: string } = {}): DomHarness {
 		teardown() {
 			if (tornDown) return;
 			tornDown = true;
+			if (activeHarness === harness) activeHarness = null;
 			// Unmount synchronously while jsdom globals are still live. svelte's
 			// effect-teardown dereferences `document`; deferring to an async import
 			// would race the global restoration below and throw "document is not
@@ -412,5 +418,6 @@ export function installDom(options: { url?: string } = {}): DomHarness {
 			window.document.body.innerHTML = "";
 		},
 	};
+	activeHarness = harness;
 	return harness;
 }
