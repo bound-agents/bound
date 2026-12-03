@@ -13,7 +13,12 @@
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
-	import { type ModelHealthState, modelHealthState, routeHealthLabel } from "../lib/model-health";
+	import {
+		HEALTH_STATE_LABELS,
+		type ModelHealthState,
+		modelHealthState,
+		routeHealthLabel,
+	} from "../lib/model-health";
 	import { buildModelLabels, compareLabels } from "../lib/model-labels";
 
 	// Settings › Models (2026-11-21-model-routing.md §9.3, 2026-11-21-model-catalog.md §9).
@@ -209,6 +214,50 @@
 		);
 	}
 
+	/** The cluster default fallback list, tolerating a malformed payload. */
+	function defaultFallbacks(): string[] {
+		const list = defaults?.default_fallback_models;
+		return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
+	}
+	const cdList = $derived(defaultFallbacks());
+
+	function moveDefaultFallback(index: number, dir: -1 | 1): void {
+		const next = swapped(defaultFallbacks(), index, dir);
+		if (next) setDefaultFallbacks(next);
+	}
+
+	/** A copy of `list` with `index` swapped one step in `dir`, or null at an edge. */
+	function swapped(list: string[], index: number, dir: -1 | 1): string[] | null {
+		const target = index + dir;
+		if (index < 0 || target < 0 || target >= list.length) return null;
+		const out = [...list];
+		[out[index], out[target]] = [out[target] as string, out[index] as string];
+		return out;
+	}
+
+	/** Models offered by an "Add fallback model" picker: never one already listed or `self`. */
+	function fallbackCandidates(present: readonly string[], self?: string): ModelRoutingInfo[] {
+		const taken = new Set(present);
+		return sorted.filter((x) => x.logical_model !== self && !taken.has(x.logical_model));
+	}
+
+	/** Health of a fallback target; a model absent from the cluster has no route. */
+	function fallbackHealth(logical: string): ModelHealthState {
+		const target = models.find((x) => x.logical_model === logical);
+		return target ? modelHealth(target) : "none";
+	}
+
+	function fallbackHealthTitle(logical: string): string {
+		const target = models.find((x) => x.logical_model === logical);
+		if (!target) return "Unavailable: not advertised in this cluster";
+		const state = modelHealth(target);
+		if (state === "none") {
+			return target.routes.length > 0 ? "Disabled: every route is drained" : "No route available";
+		}
+		if (state === "degraded") return "Degraded: routes are backing off";
+		return HEALTH_STATE_LABELS[state];
+	}
+
 	function clearRole(i: number): void {
 		const row = roles[i];
 		if (row) row.model = "";
@@ -228,27 +277,44 @@
 		);
 	}
 
+	/** The policy mode, defaulting to `auto` when the payload is malformed. */
+	function fallbackMode(m: ModelRoutingInfo): FallbackPolicyInfo["mode"] {
+		const mode = m.fallback_policy?.mode;
+		return mode === "custom" || mode === "never" ? mode : "auto";
+	}
+
+	/** The custom fallback list, tolerating a missing or malformed `models`. */
+	function fallbackModels(m: ModelRoutingInfo): string[] {
+		const policy = m.fallback_policy;
+		if (policy?.mode !== "custom" || !Array.isArray(policy.models)) return [];
+		return policy.models.filter((x): x is string => typeof x === "string");
+	}
+
 	function onFallbackMode(m: ModelRoutingInfo, mode: string): void {
 		if (mode === "auto") setFallback(m, { mode: "auto" });
 		else if (mode === "never") setFallback(m, { mode: "never" });
-		else {
-			const existing = m.fallback_policy.mode === "custom" ? m.fallback_policy.models : [];
-			setFallback(m, { mode: "custom", models: existing });
-		}
+		else setFallback(m, { mode: "custom", models: fallbackModels(m) });
 	}
 
 	function addFallbackModel(m: ModelRoutingInfo, logical: string): void {
-		if (!logical || m.fallback_policy.mode !== "custom") return;
-		if (m.fallback_policy.models.includes(logical)) return;
-		setFallback(m, { mode: "custom", models: [...m.fallback_policy.models, logical] });
+		if (!logical || fallbackMode(m) !== "custom") return;
+		const list = fallbackModels(m);
+		if (logical === m.logical_model || list.includes(logical)) return;
+		setFallback(m, { mode: "custom", models: [...list, logical] });
 	}
 
 	function removeFallbackModel(m: ModelRoutingInfo, logical: string): void {
-		if (m.fallback_policy.mode !== "custom") return;
+		if (fallbackMode(m) !== "custom") return;
 		setFallback(m, {
 			mode: "custom",
-			models: m.fallback_policy.models.filter((x) => x !== logical),
+			models: fallbackModels(m).filter((x) => x !== logical),
 		});
+	}
+
+	function moveFallbackModel(m: ModelRoutingInfo, index: number, dir: -1 | 1): void {
+		if (fallbackMode(m) !== "custom") return;
+		const next = swapped(fallbackModels(m), index, dir);
+		if (next) setFallback(m, { mode: "custom", models: next });
 	}
 
 	function addAlias(): void {
@@ -436,7 +502,7 @@
 					<div class="fallback">
 						<select
 							aria-label="Fallback policy for {m.display_name}"
-							value={m.fallback_policy.mode}
+							value={fallbackMode(m)}
 							disabled={busy !== null}
 							onchange={(e) => onFallbackMode(m, (e.currentTarget as HTMLSelectElement).value)}
 						>
@@ -444,17 +510,30 @@
 							<option value="custom">Custom list</option>
 							<option value="never">Never fall back</option>
 						</select>
-						{#if m.fallback_policy.mode === "auto"}
+						{#if fallbackMode(m) === "auto"}
 							<span class="muted"
-								>Uses: {defaults?.default_fallback_models.map(displayFor).join(", ") ||
-									"None"}</span
+								>Uses: {defaultFallbacks().map(displayFor).join(", ") || "None"}</span
 							>
 						{/if}
-						{#if m.fallback_policy.mode === "custom"}
-							<ul class="chips">
-								{#each m.fallback_policy.models as fb (fb)}
+						{#if fallbackMode(m) === "custom"}
+							{@const fbList = fallbackModels(m)}
+							<ul class="chips" aria-label="Fallback models for {m.display_name}">
+								{#each fbList as fb, i (fb)}
 									<li class="chip">
+										<ModelHealthDot state={fallbackHealth(fb)} title={fallbackHealthTitle(fb)} />
 										{displayFor(fb)}
+										<button
+											type="button"
+											aria-label="Move {displayFor(fb)} up"
+											disabled={i === 0 || busy !== null}
+											onclick={() => moveFallbackModel(m, i, -1)}>↑</button
+										>
+										<button
+											type="button"
+											aria-label="Move {displayFor(fb)} down"
+											disabled={i === fbList.length - 1 || busy !== null}
+											onclick={() => moveFallbackModel(m, i, 1)}>↓</button
+										>
 										<button
 											type="button"
 											aria-label="Remove {displayFor(fb)}"
@@ -471,7 +550,7 @@
 								onchange={(e) => addFallbackModel(m, (e.currentTarget as HTMLSelectElement).value)}
 							>
 								<option value="">Add a model…</option>
-								{#each sorted.filter((x) => x.logical_model !== m.logical_model) as x (x.logical_model)}
+								{#each fallbackCandidates(fbList, m.logical_model) as x (x.logical_model)}
 									<option value={x.logical_model}>{x.display_name}</option>
 								{/each}
 							</select>
@@ -547,18 +626,28 @@
 				</div>
 				<div class="cd-row">
 					<span class="cd-label">Cluster fallback list</span>
-					<ul class="chips">
-						{#each defaults.default_fallback_models as fb (fb)}
+					<ul class="chips" aria-label="Cluster fallback list">
+						{#each cdList as fb, i (fb)}
 							<li class="chip">
+								<ModelHealthDot state={fallbackHealth(fb)} title={fallbackHealthTitle(fb)} />
 								{displayFor(fb)}
+								<button
+									type="button"
+									aria-label="Move {displayFor(fb)} up in cluster fallback list"
+									disabled={i === 0 || busy !== null}
+									onclick={() => moveDefaultFallback(i, -1)}>↑</button
+								>
+								<button
+									type="button"
+									aria-label="Move {displayFor(fb)} down in cluster fallback list"
+									disabled={i === cdList.length - 1 || busy !== null}
+									onclick={() => moveDefaultFallback(i, 1)}>↓</button
+								>
 								<button
 									type="button"
 									aria-label="Remove {displayFor(fb)} from cluster fallback list"
 									disabled={busy !== null}
-									onclick={() =>
-										defaults &&
-										setDefaultFallbacks(defaults.default_fallback_models.filter((x) => x !== fb))}
-									>×</button
+									onclick={() => setDefaultFallbacks(cdList.filter((x) => x !== fb))}>×</button
 								>
 							</li>
 						{/each}
@@ -569,12 +658,11 @@
 						disabled={busy !== null}
 						onchange={(e) => {
 							const v = (e.currentTarget as HTMLSelectElement).value;
-							if (v && defaults && !defaults.default_fallback_models.includes(v))
-								setDefaultFallbacks([...defaults.default_fallback_models, v]);
+							if (v && !cdList.includes(v)) setDefaultFallbacks([...cdList, v]);
 						}}
 					>
 						<option value="">Add a model…</option>
-						{#each sorted as x (x.logical_model)}
+						{#each fallbackCandidates(cdList) as x (x.logical_model)}
 							<option value={x.logical_model}>{x.display_name}</option>
 						{/each}
 					</select>

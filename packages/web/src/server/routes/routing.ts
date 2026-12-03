@@ -90,17 +90,63 @@ interface ModelSettings {
 	stale_routes: StaleRoute[];
 }
 
+/**
+ * Parse a persisted fallback policy, validating its full discriminated shape.
+ * A malformed row never throws: unparseable JSON or an unknown mode reads as
+ * `auto`; a `custom` row whose `models` is not an array reads as an empty
+ * custom list, and non-string entries are dropped.
+ */
 function parseFallbackPolicy(raw: string | null): ModelFallbackPolicy {
 	if (!raw) return { mode: "auto" };
+	let parsed: unknown;
 	try {
-		const parsed = JSON.parse(raw) as ModelFallbackPolicy;
-		if (parsed && (parsed.mode === "auto" || parsed.mode === "never" || parsed.mode === "custom")) {
-			return parsed;
-		}
+		parsed = JSON.parse(raw);
 	} catch {
-		// fall through
+		return { mode: "auto" };
+	}
+	if (!parsed || typeof parsed !== "object") return { mode: "auto" };
+	const mode = (parsed as { mode?: unknown }).mode;
+	if (mode === "auto") return { mode: "auto" };
+	if (mode === "never") return { mode: "never" };
+	if (mode === "custom") {
+		const models = (parsed as { models?: unknown }).models;
+		return {
+			mode: "custom",
+			models: Array.isArray(models) ? models.filter((m): m is string => typeof m === "string") : [],
+		};
 	}
 	return { mode: "auto" };
+}
+
+/**
+ * Find a fallback cycle that saving `models` as `logical`'s custom list would
+ * create, walking every other persisted custom policy. Returns the cycle path
+ * (starting and ending at `logical`), or null when the graph stays acyclic.
+ */
+function findFallbackCycle(
+	logical: string,
+	models: string[],
+	policies: Map<string, string[]>,
+): string[] | null {
+	const edges = (node: string): string[] =>
+		node === logical ? models : (policies.get(node) ?? []);
+	const visited = new Set<string>();
+	const path: string[] = [logical];
+	const walk = (node: string): boolean => {
+		for (const next of edges(node)) {
+			if (next === logical) {
+				path.push(next);
+				return true;
+			}
+			if (visited.has(next)) continue;
+			visited.add(next);
+			path.push(next);
+			if (walk(next)) return true;
+			path.pop();
+		}
+		return false;
+	};
+	return walk(logical) ? path : null;
 }
 
 function parseRouteOrder(raw: string | null): string[] | null {
@@ -517,6 +563,15 @@ export function createRoutingRoutes(
 				const unknown = policy.models.find((m) => !supplied.has(m) && !priorModels.has(m));
 				if (unknown !== undefined) {
 					return c.json({ error: `Unknown fallback model "${unknown}"` }, 422);
+				}
+				const persisted = new Map<string, string[]>();
+				for (const rule of listModelRoutingRules(db)) {
+					const p = parseFallbackPolicy(rule.fallback_policy ?? null);
+					if (p.mode === "custom") persisted.set(rule.logical_model, p.models);
+				}
+				const cycle = findFallbackCycle(logical, policy.models, persisted);
+				if (cycle) {
+					return c.json({ error: `Fallback cycle detected: ${cycle.join(" -> ")}` }, 400);
 				}
 				if (policy.models.length === 0) policy = { mode: "never" };
 			}

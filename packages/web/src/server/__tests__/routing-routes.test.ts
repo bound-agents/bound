@@ -814,6 +814,114 @@ describe("Wave 3 validation (422)", () => {
 		expect(JSON.parse(row.fallback_policy)).toEqual({ mode: "never" });
 	});
 
+	it("rejects an indirect two-model fallback cycle with 400", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		const first = await put(app, "/models/opus/fallback-policy", {
+			mode: "custom",
+			models: ["haiku"],
+		});
+		expect(first.status).toBe(200);
+		const back = await put(app, "/models/haiku/fallback-policy", {
+			mode: "custom",
+			models: ["opus"],
+		});
+		expect(back.status).toBe(400);
+		expect(((await back.json()) as { error: string }).error).toBe(
+			"Fallback cycle detected: haiku -> opus -> haiku",
+		);
+		const row = db
+			.prepare("SELECT fallback_policy FROM model_routing_rules WHERE logical_model = 'haiku'")
+			.get();
+		expect(row).toBeNull();
+	});
+
+	it("rejects a longer fallback cycle through persisted policies", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		insertRow(
+			db,
+			"model_routing_rules",
+			{
+				logical_model: "haiku",
+				route_order: null,
+				fallback_policy: JSON.stringify({ mode: "custom", models: ["sonnet"] }),
+				deleted: 0,
+				modified_at: "2026-01-01T00:00:00.000Z",
+			},
+			siteId,
+		);
+		insertRow(
+			db,
+			"model_routing_rules",
+			{
+				logical_model: "sonnet",
+				route_order: null,
+				fallback_policy: JSON.stringify({ mode: "custom", models: ["opus"] }),
+				deleted: 0,
+				modified_at: "2026-01-01T00:00:00.000Z",
+			},
+			siteId,
+		);
+		const res = await put(app, "/models/opus/fallback-policy", {
+			mode: "custom",
+			models: ["haiku"],
+		});
+		expect(res.status).toBe(400);
+		expect(((await res.json()) as { error: string }).error).toBe(
+			"Fallback cycle detected: opus -> haiku -> sonnet -> opus",
+		);
+	});
+
+	it("allows an acyclic chain and replacing a model's own list", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		expect(
+			(await put(app, "/models/opus/fallback-policy", { mode: "custom", models: ["haiku"] }))
+				.status,
+		).toBe(200);
+		// opus -> haiku already exists; haiku -> (nothing back to opus) is fine.
+		expect((await put(app, "/models/opus/fallback-policy", { mode: "never" })).status).toBe(200);
+		// With opus no longer custom, haiku -> opus is not a cycle.
+		expect(
+			(await put(app, "/models/haiku/fallback-policy", { mode: "custom", models: ["opus"] }))
+				.status,
+		).toBe(200);
+	});
+
+	it("reads malformed persisted fallback policies without throwing", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		const rows: Array<[string, string]> = [
+			["opus", JSON.stringify({ mode: "custom", models: "haiku" })],
+			["haiku", JSON.stringify({ mode: "custom", models: ["opus", 7, null] })],
+			["ghost-a", JSON.stringify({ mode: "bogus" })],
+			["ghost-b", "not json"],
+			["ghost-c", JSON.stringify(42)],
+		];
+		for (const [logical, policy] of rows) {
+			insertRow(
+				db,
+				"model_routing_rules",
+				{
+					logical_model: logical,
+					route_order: null,
+					fallback_policy: policy,
+					deleted: 0,
+					modified_at: "2026-01-01T00:00:00.000Z",
+				},
+				siteId,
+			);
+		}
+		const res = await app.fetch(new Request("http://localhost/models"));
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as {
+			models: Array<{ logical_model: string; fallback_policy: unknown }>;
+		};
+		const policy = (m: string) => body.models.find((x) => x.logical_model === m)?.fallback_policy;
+		expect(policy("opus")).toEqual({ mode: "custom", models: [] });
+		expect(policy("haiku")).toEqual({ mode: "custom", models: ["opus"] });
+		expect(policy("ghost-a")).toEqual({ mode: "auto" });
+		expect(policy("ghost-b")).toEqual({ mode: "auto" });
+		expect(policy("ghost-c")).toEqual({ mode: "auto" });
+	});
+
 	it("rejects a role targeting an unadvertised model but allows clearing and unchanged dangling roles", async () => {
 		const app = createRoutingRoutes(db, siteId, null);
 		const bad = await put(app, "/cluster-defaults", { roles: { default: "ghost" } });
