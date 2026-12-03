@@ -1172,6 +1172,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		/** Logical models actually dispatched (and refused) during the walk. */
 		attempted: Set<string>;
 		attempts: AttemptRecord[];
+		/** Candidates skipped without dispatch, with the reason each was ineligible. */
+		skipped: Array<{ model: string; reason: string }>;
 		lastDeclined: ModelDeclinedOutcome | null;
 	} | null = null;
 
@@ -1312,6 +1314,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				tried: new Set([originalLogical, currentLogical]),
 				attempted: new Set([originalLogical]),
 				attempts: [],
+				skipped: [],
 				lastDeclined: null,
 			};
 		}
@@ -1335,13 +1338,20 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.requirements,
 				{ claimTrial: true, effort: this.effortRequest() },
 			);
-			if (next.kind === "error") continue;
+			if (next.kind === "error") {
+				walk.skipped.push({ model: candidate, reason: next.error });
+				continue;
+			}
 			const nextLogical = this.logicalModelOf(next) ?? next.modelId;
 			if (walk.tried.has(nextLogical) && nextLogical !== candidate) {
 				// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
 				if (next.kind === "local" && next.trialClaimed) {
 					this.modelRouter.releaseRouteTrial(next.modelId);
 				}
+				walk.skipped.push({
+					model: candidate,
+					reason: `resolves to already-tried model ${nextLogical}`,
+				});
 				continue;
 			}
 			walk.tried.add(nextLogical);
@@ -1353,7 +1363,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			});
 			this.reportFriction(
 				"refusal_substitution",
-				`Model ${currentLogical} refused (${declined.category}); substituted ${nextLogical}`,
+				`Model ${currentLogical} refused (${declined.category ?? declined.raw_reason ?? "refusal"}); substituted ${nextLogical}`,
 				"The turn continued on the substitute model.",
 			);
 			this.lastModelResolution = next;
@@ -1367,11 +1377,22 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		return false;
 	}
 
-	/** Operator-facing refusal text, carrying category and explanation when present. */
-	private describeRefusal(declined: ModelDeclinedOutcome | null, fallbackReason: string): string {
-		const parts = [`reason=${declined?.raw_reason ?? fallbackReason}`];
+	/**
+	 * Operator-facing refusal text, carrying category and explanation when present.
+	 * `lead` replaces the opening phrase; `finishReason`, when given, is stated once
+	 * and the raw reason is only added when it says something different.
+	 */
+	private describeRefusal(
+		declined: ModelDeclinedOutcome | null,
+		fallbackReason: string,
+		opts: { lead?: string; finishReason?: string } = {},
+	): string {
+		const parts: string[] = [];
+		if (opts.finishReason) parts.push(`finishReason=${opts.finishReason}`);
+		const reason = declined?.raw_reason ?? fallbackReason;
+		if (reason !== opts.finishReason) parts.push(`reason=${reason}`);
 		if (declined?.category) parts.push(`category=${declined.category}`);
-		const base = `Model refused the request (${parts.join(", ")})`;
+		const base = `${opts.lead ?? "Model refused the request"} (${parts.join(", ")})`;
 		const explanation = declined?.explanation ? `: ${declined.explanation}` : "";
 		const stop = explanation.endsWith(".") ? "" : ".";
 		const walk = this.refusalWalk ?? this.closedRefusalWalk;
@@ -1384,6 +1405,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			tail = ` The fallback policy for ${walk.originalLogical} is "never".`;
 		} else if (walk && walk.attempted.size > 1) {
 			tail = ` No fallback model served the turn (tried: ${[...walk.attempted].join(", ")}).`;
+		} else if (walk && walk.skipped.length > 0) {
+			const summary = walk.skipped.map((s) => `${s.model}: ${s.reason}`).join("; ");
+			tail = ` No eligible fallback model was available (skipped ${summary}).`;
 		} else {
 			tail = " No eligible fallback model was available.";
 		}
@@ -2126,7 +2150,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// and end the turn without retrying.
 		if (parsed.finishReason === "content-filter" || parsed.declined !== null) {
 			this.emitAlert(
-				`Model safety filter stopped generation (finishReason=${parsed.finishReason ?? "refusal"}). ${this.describeRefusal(parsed.declined, "content-filter")} The refused partial output was not persisted.`,
+				`${this.describeRefusal(parsed.declined, "content-filter", {
+					lead: "Model safety filter stopped generation",
+					finishReason: parsed.finishReason ?? "refusal",
+				})} The refused partial output was not persisted.`,
 			);
 			return;
 		}

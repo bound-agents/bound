@@ -635,6 +635,78 @@ describe("MainAgentLoop refusal-fallback walk (§7.3)", () => {
 		expect(turns()).toHaveLength(1);
 	});
 
+	it("names the refusal reason, never (null), in the substitution friction when category is null", async () => {
+		seedDefaults(["m2"]);
+		const refusing = new RefusingBackend(declined({ category: null }));
+		const substitute = new TextBackend("served by m2");
+		const router = makeRouter({ "route-a": refusing, "route-b": substitute });
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toBeUndefined();
+		const details = (
+			db.query("SELECT detail FROM advisories WHERE type = 'friction'").all() as Array<{
+				detail: string;
+			}>
+		).map((r) => r.detail);
+		const substitution = details.find((d) => d.includes("substituted"));
+		expect(substitution).toBe("Model m1 refused (refusal); substituted m2");
+		expect(details.some((d) => d.includes("(null)"))).toBe(false);
+	});
+
+	it("states the content-filter reason once in the terminal safety-filter alert", async () => {
+		const refusing = new RefusingBackend(null);
+		const router = makeRouter({ "route-a": refusing });
+		const pin = `m1@${makeRouteId(SITE, "openai-compatible", "route-a")}`;
+
+		await makeLoop(router, pin).run();
+
+		const alert = messages().find((m) => m.role === "alert")?.content ?? "";
+		expect(alert).toStartWith(
+			"Model safety filter stopped generation (finishReason=content-filter).",
+		);
+		expect(alert.split("content-filter")).toHaveLength(2);
+		expect(alert).not.toContain("Model refused the request");
+		expect(alert).toContain("The refused partial output was not persisted.");
+	});
+
+	it("keeps a distinct raw reason and category alongside the finish reason", async () => {
+		const refusing = new RefusingBackend(declined({ explanation: undefined }));
+		const router = makeRouter({ "route-a": refusing });
+		const pin = `m1@${makeRouteId(SITE, "openai-compatible", "route-a")}`;
+
+		await makeLoop(router, pin).run();
+
+		const alert = messages().find((m) => m.role === "alert")?.content ?? "";
+		expect(alert).toContain(
+			"Model safety filter stopped generation (finishReason=content-filter, reason=refusal, category=cyber).",
+		);
+	});
+
+	it("lists skipped fallback candidates and why when none was eligible", async () => {
+		seedDefaults(["missing-model"]);
+		const refusing = new RefusingBackend();
+		const router = makeRouter({ "route-a": refusing });
+
+		await makeLoop(router).run();
+
+		const alert = messages().find((m) => m.role === "alert")?.content ?? "";
+		expect(alert).toMatch(
+			/No eligible fallback model was available \(skipped missing-model: .+\)\./,
+		);
+		expect(alert).not.toContain("No eligible fallback model was available.");
+	});
+
+	it("lists skipped candidates for a thrown refusal with no eligible substitute", async () => {
+		seedDefaults(["missing-model"]);
+		const refusing = new ThrowingRefusalBackend(declined());
+		const router = makeRouter({ "route-a": refusing });
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toContain("skipped missing-model: ");
+	});
+
 	it("fails over across the substitute's own routes without bouncing back to the refused original", async () => {
 		seedDefaults(["m2"]);
 		const m1 = new RefusingBackend();
