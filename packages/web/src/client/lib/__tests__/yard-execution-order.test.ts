@@ -1,7 +1,13 @@
 import { describe, expect, it } from "bun:test";
+import type { YardExecutionEvent } from "@bound/shared";
 import type { YardTreeSnapshot } from "../yard-execution";
-import { extractYardProgramTopology } from "../yard-execution";
-import { yardTreeToFlow } from "../yard-graph";
+import {
+	EMPTY_YARD_STATE,
+	extractYardProgramTopology,
+	reconcileYardExecutions,
+	reduceYardExecution,
+} from "../yard-execution";
+import { buildYardTimeline, formatDuration, type YardTimelineNode } from "../yard-timeline";
 
 const tonight = `function* main(input) {
   const listing = yield tool("boundless_bash", { command: "git log" });
@@ -18,452 +24,286 @@ function tree(program: string, phase: YardTreeSnapshot["phase"] = "started"): Ya
 	};
 }
 
-describe("Yard execution-order topology", () => {
-	it("chains tonight's top-level yields in program order through Result", () => {
-		const flow = yardTreeToFlow(tree(tonight));
-		const id = (label: string) => flow.nodes.find((node) => node.data.label === label)?.id;
-		const root = id("Yard run");
-		const bash = id("boundless_bash");
-		const all = id("All");
-		const infer = flow.nodes.find((node) => node.data.kind === "inference")?.id;
-		const result = "trace:result";
-		expect([root, bash, all, infer, result]).not.toContain(undefined);
-		expect(flow.edges.map((edge) => `${edge.source}:${edge.target}`)).toEqual(
-			expect.arrayContaining([
-				`${root}:${bash}`,
-				`${bash}:${all}`,
-				`${all}:${infer}`,
-				`${infer}:${result}`,
-			]),
-		);
+function ev(over: Partial<YardExecutionEvent>): YardExecutionEvent {
+	return {
+		thread_id: "thread",
+		trace_id: "trace-live",
+		run_id: "run-live",
+		node_id: "run-live",
+		parent_id: null,
+		seq: 1,
+		phase: "started",
+		node: { kind: "run", depth: 0 },
+		...over,
+	};
+}
+
+const find = (nodes: YardTimelineNode[], pred: (n: YardTimelineNode) => boolean) => {
+	for (const node of nodes) {
+		if (pred(node)) return node;
+		const hit = find(node.children, pred);
+		if (hit) return hit;
+	}
+	return undefined;
+};
+
+describe("Yard timeline from program topology", () => {
+	it("lists top-level steps in program order with all children nested as parallel lanes", () => {
+		const { root } = buildYardTimeline(tree(tonight));
+		expect(root.children.map((step) => step.kind)).toEqual(["tool", "all", "infer"]);
+		const all = root.children[1];
+		expect(all?.children.map((child) => [child.kind, child.detailLabel])).toEqual([
+			["aux", "code"],
+			["aux", "tests"],
+			["aux", "docs"],
+		]);
+		// A live run whose effects have not started shows them as pending, not complete.
+		expect(all?.children.every((child) => child.status === "pending")).toBe(true);
 	});
 
-	it("renders all as a container with parented parallel children and no inter-child edges", () => {
-		const flow = yardTreeToFlow(tree(tonight));
-		const all = flow.nodes.find((node) => node.data.label === "All");
-		if (!all) throw new Error("missing all container");
-		const children = flow.nodes.filter((node) => node.parentId === all.id);
-		expect(all.type).toBe("yardGroup");
-		expect(children.map((node) => node.data.kind)).toEqual(["aux", "aux", "aux"]);
-		expect(children.every((node) => node.extent === "parent")).toBe(true);
-		expect(
-			flow.edges.some(
-				(edge) =>
-					children.some((node) => edge.source === node.id) &&
-					children.some((node) => edge.target === node.id),
-			),
-		).toBe(false);
-	});
-
-	it("chains sequence children and supports nested all containers", () => {
-		const flow = yardTreeToFlow(
+	it("numbers sequence children and nests all inside sequence", () => {
+		const { root } = buildYardTimeline(
 			tree(`function* main() {
       yield sequence([tool("first", {}), all([aux("a", "a"), aux("b", "b")]), tool("last", {})]);
     }`),
 		);
-		const sequence = flow.nodes.find((node) => node.data.label === "Sequence");
-		const all = flow.nodes.find((node) => node.data.label === "All");
-		if (!sequence || !all) throw new Error("missing containers");
-		const sequenceChildren = flow.nodes.filter((node) => node.parentId === sequence.id);
-		expect(all.parentId).toBe(sequence.id);
-		expect(sequenceChildren.every((node) => node.extent === "parent")).toBe(true);
-		expect(flow.edges.map((edge) => `${edge.source}:${edge.target}`)).toEqual(
-			expect.arrayContaining([
-				`${sequenceChildren[0]?.id}:${all.id}`,
-				`${all.id}:${sequenceChildren[2]?.id}`,
-			]),
-		);
+		const sequence = root.children[0];
+		expect(sequence?.kind).toBe("sequence");
+		expect(sequence?.children.map((child) => [child.ordinal, child.kind])).toEqual([
+			[1, "tool"],
+			[2, "all"],
+			[3, "tool"],
+		]);
 	});
 
-	it("derives aggregate container state from its children", () => {
+	it("aggregates container status from its children", () => {
 		const snapshot = tree(tonight);
 		const all = snapshot.nodes.find((node) => node.construct === "all");
 		if (!all) throw new Error("missing all");
-		snapshot.nodes = snapshot.nodes.map((node, index) =>
-			node.parentId === all.id ? { ...node, phase: index === 3 ? "failed" : "completed" } : node,
-		);
-		expect(yardTreeToFlow(snapshot).nodes.find((node) => node.id === all.id)?.data.phase).toBe(
-			"failed",
-		);
+		let first = true;
+		snapshot.nodes = snapshot.nodes.map((node) => {
+			if (node.parentId !== all.id) return node;
+			const phase = first ? "failed" : "completed";
+			first = false;
+			return { ...node, phase, runtimeId: `rt-${node.id}` };
+		});
+		const timeline = buildYardTimeline(snapshot);
+		expect(find(timeline.root.children, (n) => n.id === all.id)?.status).toBe("error");
 	});
 
-	it("lays out containers deterministically without sibling overlap", () => {
-		const first = yardTreeToFlow(tree(tonight));
-		const second = yardTreeToFlow(tree(tonight));
-		expect(second).toEqual(first);
-		const all = first.nodes.find((node) => node.data.label === "All");
-		if (!all) throw new Error("missing all");
-		const children = first.nodes.filter((node) => node.parentId === all.id);
-		expect(new Set(children.map((node) => `${node.position.x}:${node.position.y}`)).size).toBe(
-			children.length,
-		);
+	it("is deterministic", () => {
+		expect(buildYardTimeline(tree(tonight), 0)).toEqual(buildYardTimeline(tree(tonight), 0));
 	});
 
-	describe("result detail preservation", () => {
-		for (const [name, resultPreview, expected] of [
-			["an empty string", "", ""],
-			["serialized zero", "0", "0"],
-			["serialized false", "false", "false"],
-			["serialized null", "null", "null"],
-		] as const) {
-			it(`keeps ${name} in the Result node detail`, () => {
-				const flow = yardTreeToFlow({ ...tree(tonight, "completed"), resultPreview });
-				const result = flow.nodes.find((node) => node.data.kind === "result");
-				expect(result?.data.detail).toMatchObject({ result: expected });
-			});
-		}
+	it("carries full static instructions and prompts into expandable sections", () => {
+		const { root } = buildYardTimeline(tree(tonight));
+		const code = find(root.children, (n) => n.detailLabel === "code");
+		expect(code?.sections.find((s) => s.key === "instructions")?.value).toContain("review code");
+		const infer = find(root.children, (n) => n.kind === "infer");
+		expect(infer?.sections.map((s) => s.key)).toContain("prompt");
+	});
+
+	it("marks a persisted-only completion as reconstructed and settled", () => {
+		const settled = tree(tonight, "completed");
+		settled.nodes = settled.nodes.map((node) => ({ ...node, phase: "settled" }));
+		const timeline = buildYardTimeline(settled);
+		expect(timeline.reconstructed).toBe(true);
+		expect(timeline.root.status).toBe("settled");
+		expect(timeline.root.children.every((step) => step.status === "settled")).toBe(true);
 	});
 });
 
-describe("live Yard topology contracts", () => {
+describe("Yard timeline from runtime lifecycle", () => {
 	const liveProgram = `function* main(input) {
 		yield tool("read", {});
 		yield all([aux("code", "review"), aux("tests", "test")]);
 		return yield infer(input.model, { prompt: "summarize" });
 	}`;
 
-	it("renders the complete pending program graph from the root lifecycle preview before any effects run", async () => {
-		const { EMPTY_YARD_STATE, reduceYardExecution } = await import("../yard-execution");
-		const state = reduceYardExecution(EMPTY_YARD_STATE, {
-			thread_id: "thread",
-			trace_id: "trace-live",
-			run_id: "run-live",
-			node_id: "run-live",
-			parent_id: null,
-			seq: 1,
-			phase: "started",
-			node: { kind: "run", depth: 0 },
-			program_preview: liveProgram,
-		});
-		const tree = state.live.get("trace-live");
-		if (!tree) throw new Error("missing live tree");
-		const flow = yardTreeToFlow(tree);
-		const labels = flow.nodes.map((node) => node.data.label);
-
-		expect(labels).toEqual(
-			expect.arrayContaining([
-				"Yard run",
-				"read",
-				"All",
-				"aux: code",
-				"aux: tests",
-				"infer (dynamic)",
-				"Result",
-			]),
+	it("updates statuses, previews, durations and aux thread links as events stream in", () => {
+		let state = reduceYardExecution(
+			EMPTY_YARD_STATE,
+			ev({ program_preview: liveProgram, started_at: "2026-12-03T10:00:00.000Z" }),
 		);
-		expect(
-			flow.nodes
-				.filter((node) => node.data.kind !== "run" && node.data.kind !== "result")
-				.every((node) => node.data.phase === "unknown"),
-		).toBe(true);
-		const id = (label: string) => flow.nodes.find((node) => node.data.label === label)?.id;
-		expect(
-			flow.edges.some((edge) => edge.source === id("Yard run") && edge.target === id("read")),
-		).toBe(true);
-		expect(
-			flow.edges.some((edge) => edge.source === id("All") && edge.target === id("infer (dynamic)")),
-		).toBe(true);
-		expect(
-			flow.edges.some(
-				(edge) =>
-					edge.target === "run-live:result" &&
-					flow.nodes.find((node) => node.id === edge.source)?.data.kind === "inference",
-			),
-		).toBe(true);
+		const timeline0 = buildYardTimeline(state.live.get("trace-live") as YardTreeSnapshot);
+		expect(timeline0.root.children.map((step) => step.status)).toEqual([
+			"pending",
+			"pending",
+			"pending",
+		]);
 
-		const afterTool = reduceYardExecution(state, {
-			thread_id: "thread",
-			trace_id: "trace-live",
-			run_id: "run-live",
-			node_id: "runtime-read",
-			parent_id: "run-live",
-			seq: 2,
-			phase: "started",
-			node: { kind: "tool", name: "read" },
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 2,
+				node_id: "rt-read",
+				parent_id: "run-live",
+				node: { kind: "tool", name: "read" },
+				started_at: "2026-12-03T10:00:01.000Z",
+				input_preview: '{"path":"README.md"}',
+			}),
+		);
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 3,
+				phase: "completed",
+				node_id: "rt-read",
+				parent_id: "run-live",
+				node: { kind: "tool", name: "read" },
+				finished_at: "2026-12-03T10:00:01.250Z",
+				result_preview: "# bound",
+			}),
+		);
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 4,
+				node_id: "rt-all",
+				parent_id: "run-live",
+				node: { kind: "tool", name: "all" },
+				started_at: "2026-12-03T10:00:02.000Z",
+			}),
+		);
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 5,
+				node_id: "rt-code",
+				parent_id: "rt-all",
+				node: { kind: "tool", name: "aux:code" },
+				started_at: "2026-12-03T10:00:02.000Z",
+			}),
+		);
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 6,
+				phase: "completed",
+				node_id: "rt-code",
+				parent_id: "rt-all",
+				node: { kind: "tool", name: "aux:code" },
+				finished_at: "2026-12-03T10:00:12.000Z",
+				result_preview: "LGTM",
+				aux_thread_id: "aux-thread-code",
+			}),
+		);
+		const live = state.live.get("trace-live") as YardTreeSnapshot;
+		const timeline = buildYardTimeline(live, Date.parse("2026-12-03T10:00:20.000Z"));
+		const [read, all] = timeline.root.children;
+		expect(read).toMatchObject({ kind: "tool", status: "ok", durationMs: 250, observed: true });
+		expect(read?.sections.map((s) => [s.key, s.value])).toEqual([
+			["args", '{"path":"README.md"}'],
+			["result", "# bound"],
+		]);
+		expect(all?.status).toBe("running");
+		const [code, tests] = all?.children ?? [];
+		expect(code).toMatchObject({
+			status: "ok",
+			threadId: "aux-thread-code",
+			durationMs: 10000,
 		});
-		const updated = afterTool.live.get("trace-live");
-		if (!updated) throw new Error("missing updated live tree");
-		const updatedFlow = yardTreeToFlow(updated);
-		expect(updatedFlow.nodes.map((node) => node.id)).toEqual(flow.nodes.map((node) => node.id));
-		expect(updatedFlow.nodes.find((node) => node.id === id("read"))?.data.phase).toBe("started");
+		expect(tests?.status).toBe("pending");
+		expect(formatDuration(timeline.durationMs)).toBe("20s");
 	});
 
-	it("upgrades an early runtime-only live card to the persisted program skeleton without losing lifecycle state", async () => {
-		const { EMPTY_YARD_STATE, reconcileYardExecutions, reduceYardExecution } =
-			await import("../yard-execution");
-		const started = reduceYardExecution(EMPTY_YARD_STATE, {
-			thread_id: "thread",
-			trace_id: "trace-persisted",
-			run_id: "run-persisted",
-			node_id: "run-persisted",
-			parent_id: null,
-			seq: 1,
-			phase: "started",
-			node: { kind: "run", depth: 0 },
-			tool_call_id: "call-persisted",
-		});
-		const running = reduceYardExecution(started, {
-			thread_id: "thread",
-			trace_id: "trace-persisted",
-			run_id: "run-persisted",
-			node_id: "runtime-read",
-			parent_id: "run-persisted",
-			seq: 2,
-			phase: "started",
-			node: { kind: "tool", name: "read" },
-			tool_call_id: "call-persisted",
-		});
-		const reconciled = reconcileYardExecutions(running, [
+	it("keeps observed runtime steps when the durable result arrives", () => {
+		let state = reduceYardExecution(EMPTY_YARD_STATE, ev({ tool_call_id: "call-live" }));
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 2,
+				node_id: "rt-aux",
+				parent_id: "run-live",
+				node: { kind: "tool", name: "aux:reviewer" },
+			}),
+		);
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 3,
+				phase: "failed",
+				node_id: "rt-aux",
+				parent_id: "run-live",
+				node: { kind: "tool", name: "aux:reviewer" },
+				summary: "reviewer crashed",
+				aux_thread_id: "aux-thread-reviewer",
+			}),
+		);
+		state = reduceYardExecution(state, ev({ seq: 4, phase: "completed" }));
+		const reconciled = reconcileYardExecutions(state, [
 			{
 				role: "tool_call",
 				content: JSON.stringify([
-					{ type: "tool_use", id: "call-persisted", name: "yard", input: { program: liveProgram } },
+					{
+						type: "tool_use",
+						id: "call-live",
+						name: "yard",
+						input: {
+							program: `function* main() { yield aux("reviewer", "go"); yield tool("x", {}); }`,
+						},
+					},
 				]),
 			},
+			{
+				role: "tool_result",
+				tool_name: "call-live",
+				content: JSON.stringify({ trace_id: "trace-live", result: "done" }),
+			},
 		]);
-		const live = reconciled.live.get("trace-persisted");
-		if (!live) throw new Error("missing reconciled live tree");
-		const flow = yardTreeToFlow(live);
-		expect(flow.nodes.map((node) => node.data.label)).toEqual(
-			expect.arrayContaining(["Yard run", "read", "All", "Result"]),
+		const completed = reconciled.completed.find((t) => t.traceId === "trace-live");
+		if (!completed) throw new Error("missing completed tree");
+		expect(completed.resultPreview).toBe('"done"');
+		const timeline = buildYardTimeline(completed);
+		expect(timeline.reconstructed).toBe(false);
+		// Only what actually ran is shown; the unexecuted static tool("x") guess is gone.
+		expect(timeline.root.children).toHaveLength(1);
+		expect(timeline.root.children[0]).toMatchObject({
+			kind: "aux",
+			detailLabel: "reviewer",
+			status: "error",
+			threadId: "aux-thread-reviewer",
+		});
+		expect(timeline.root.children[0]?.sections.find((s) => s.key === "error")?.value).toBe(
+			"reviewer crashed",
 		);
-		expect(flow.nodes.find((node) => node.data.label === "read")?.data.phase).toBe("started");
-		expect(
-			flow.nodes.filter((node) => node.data.kind !== "result").map((node) => node.id),
-		).not.toContain("runtime-read");
 	});
 
-	it("labels sequence children with source order and all containers with parallel cardinality", () => {
-		const flow = yardTreeToFlow(
-			tree(`function* main() {
-			yield sequence([tool("first", {}), infer("model", { prompt: "next" }), tool("last", {})]);
-			yield all([aux("one", "one"), aux("two", "two")]);
-		}`),
+	it("attaches runtime-only effects without a program under the root", () => {
+		let state = reduceYardExecution(EMPTY_YARD_STATE, ev({}));
+		state = reduceYardExecution(
+			state,
+			ev({
+				seq: 2,
+				node_id: "rt-infer",
+				parent_id: "run-live",
+				node: { kind: "inference", model: "opus" },
+			}),
 		);
-		const sequence = flow.nodes.find((node) => node.data.construct === "sequence");
-		const all = flow.nodes.find((node) => node.data.construct === "all");
-		if (!sequence || !all) throw new Error("missing containers");
-
-		expect(
-			flow.nodes.filter((node) => node.parentId === sequence.id).map((node) => node.data.ordinal),
-		).toEqual([1, 2, 3]);
-		expect(all.data.parallelCount).toBe(2);
-		expect(
-			flow.nodes
-				.filter((node) => node.parentId === all.id)
-				.every((node) => node.data.ordinal === undefined),
-		).toBe(true);
-	});
-
-	it("connects terminal all and sequence containers directly to Result", () => {
-		for (const [program, construct] of [
-			[
-				`function* main() { yield tool("one", {}); yield all([aux("a", "a"), aux("b", "b")]); return 1; }`,
-				"all",
-			],
-			[
-				`function* main() { yield sequence([tool("one", {}), infer("model", { prompt: "two" })]); return 1; }`,
-				"sequence",
-			],
-		] as const) {
-			const flow = yardTreeToFlow(tree(program));
-			const terminal = flow.nodes.find((node) => node.data.construct === construct);
-			expect(
-				flow.edges.some((edge) => edge.source === terminal?.id && edge.target === "trace:result"),
-			).toBe(true);
-		}
-	});
-
-	it("connects every top-level execution step once and converges each shape on Result", () => {
-		for (const program of [
-			`function* main() { yield tool("one", {}); yield all([aux("a", "a"), aux("b", "b")]); return 1; }`,
-			`function* main() { yield sequence([tool("one", {}), infer("model", { prompt: "two" })]); return 1; }`,
-			`function* main() { yield all([aux("a", "a")]); yield tool("after", {}); return 1; }`,
-		]) {
-			const flow = yardTreeToFlow(tree(program));
-			const result = "trace:result";
-			const top = flow.nodes.filter(
-				(node) => node.data.kind === "run" || (!node.parentId && node.data.kind !== "result"),
-			);
-			for (const node of top)
-				expect(flow.edges.filter((edge) => edge.source === node.id)).toHaveLength(1);
-			expect(flow.edges.filter((edge) => edge.target === result)).toHaveLength(1);
-		}
-	});
-});
-
-describe("container geometry contracts", () => {
-	it("keeps empty and singleton containers visible, parented, and connected", () => {
-		for (const program of [
-			"function* main() { yield all([]); }",
-			'function* main() { yield sequence([tool("only", {})]); }',
-		]) {
-			const flow = yardTreeToFlow(tree(program));
-			const group = flow.nodes.find((node) => node.type === "yardGroup");
-			if (!group) throw new Error("missing container");
-			expect(group.width).toBeGreaterThan(184);
-			expect(group.height).toBeGreaterThan(68);
-			expect(
-				flow.edges.some((edge) => edge.source === group.id && edge.target === "trace:result"),
-			).toBe(true);
-			const children = flow.nodes.filter((node) => node.parentId === group.id);
-			expect(children.every((node) => node.extent === "parent")).toBe(true);
-		}
-	});
-});
-
-describe("variable-composed Yard topology", () => {
-	const variableComposed = `function* main(input) {
-		const jobs = [
-			aux("scout", "instruction A"),
-			aux("scout", "instruction B"),
-			aux("scout", "instruction C"),
-		];
-		return yield all(jobs, { concurrency: 3, errors: "settled" });
-	}`;
-
-	it("adopts a resolved effect array into its yielded all container without stray chain steps", () => {
-		const snapshot = tree(variableComposed);
-		const flow = yardTreeToFlow(snapshot);
-		const all = flow.nodes.find((node) => node.data.construct === "all");
-		if (!all) throw new Error("missing all container");
-		const children = flow.nodes.filter((node) => node.parentId === all.id);
-		const topLevel = flow.nodes
-			.filter((node) => !node.parentId)
-			.sort((a, b) => a.position.x - b.position.x)
-			.map((node) => node.data.label);
-
-		expect(topLevel).toEqual(["Yard run", "All", "Result"]);
-		expect(children.map((node) => node.data.label)).toEqual([
-			"aux: scout",
-			"aux: scout",
-			"aux: scout",
-		]);
-		expect(all.data.parallelCount).toBe(3);
-		expect(flow.edges.filter((edge) => edge.target === "trace:result")).toHaveLength(1);
-	});
-
-	it("renders a dynamic placeholder when a yielded all argument is not statically resolvable", () => {
-		const flow = yardTreeToFlow(
-			tree("function* main() { return yield all(parts.map(([name, i]) => aux(name, i))); }"),
-		);
-		const all = flow.nodes.find((node) => node.data.construct === "all");
-		if (!all) throw new Error("missing all container");
-		const children = flow.nodes.filter((node) => node.parentId === all.id);
-
-		expect(children).toHaveLength(1);
-		expect(children[0]?.data.label).toBe("dynamic ×?");
-		expect(all.data.parallelCount).toBe(1);
-	});
-
-	it("resolves a trivially assigned effect yielded by identifier", () => {
-		const flow = yardTreeToFlow(tree(`function* main() { const t = tool("x", {}); yield t; }`));
-		expect(flow.nodes.filter((node) => !node.parentId).map((node) => node.data.label)).toEqual([
-			"Yard run",
-			"x",
-			"Result",
+		const timeline = buildYardTimeline(state.live.get("trace-live") as YardTreeSnapshot);
+		expect(timeline.root.children.map((s) => [s.kind, s.detailLabel, s.status])).toEqual([
+			["infer", "opus", "running"],
 		]);
 	});
-});
 
-const trace372d30ce = `function* main(input) {
-  const log = yield tool("boundless_bash", {});
-  const scoping = yield all([aux("reviewer", "review"), aux("scout", "survey")], { concurrency: 2, errors: "settled" });
-  const plan = yield sequence([tool("boundless_bash", {}), infer(input.planner_model, { prompt: "plan", schema: {} })]);
-  return { commits: log, plan: plan[1] };
-}`;
-
-function assertRenderedReducerParity(snapshot: YardTreeSnapshot) {
-	const flow = yardTreeToFlow(snapshot);
-	const rendered = flow.nodes.filter((node) => node.data.kind !== "result");
-	expect(rendered).toHaveLength(snapshot.nodes.length);
-	expect(new Set(rendered.map((node) => node.id))).toEqual(
-		new Set(snapshot.nodes.map((node) => node.id)),
-	);
-}
-
-describe("372d30ce Yard layout regression", () => {
-	it("keeps both duplicate-name tools and every reducer node in the rendered flow", () => {
-		const snapshot = tree(trace372d30ce, "completed");
-		const flow = yardTreeToFlow(snapshot);
-		const sequence = flow.nodes.find((node) => node.data.construct === "sequence");
-		if (!sequence) throw new Error("missing sequence");
-		expect(
-			flow.nodes.filter((node) => node.parentId === sequence.id).map((node) => node.data.label),
-		).toEqual(["boundless_bash", "infer (dynamic)"]);
-		assertRenderedReducerParity(snapshot);
-	});
-
-	it("sizes a two-child sequence from child widths, one gap, and horizontal padding", () => {
-		const flow = yardTreeToFlow(tree(trace372d30ce));
-		const sequence = flow.nodes.find((node) => node.data.construct === "sequence");
-		if (!sequence) throw new Error("missing sequence");
-		expect(sequence.width).toBe(184 * 2 + 34 + 32 * 2);
+	it("reports a lost terminal event on a finished run as settled, not running", () => {
+		let state = reduceYardExecution(EMPTY_YARD_STATE, ev({}));
+		state = reduceYardExecution(
+			state,
+			ev({ seq: 2, node_id: "rt-t", parent_id: "run-live", node: { kind: "tool", name: "t" } }),
+		);
+		state = reduceYardExecution(state, ev({ seq: 3, phase: "completed" }));
+		const timeline = buildYardTimeline(state.completed[0] as YardTreeSnapshot);
+		expect(timeline.root.children[0]?.status).toBe("settled");
 	});
 });
 
-describe("control-flow and lexical static topology", () => {
-	const labels = (program: string) =>
-		extractYardProgramTopology(program, "control").map((entry) =>
-			entry.node.kind === "tool" ? entry.node.name : entry.node.kind,
-		);
-
-	it("represents if/else yields as one conditional region", () => {
-		const nodes = extractYardProgramTopology(
-			`function* main() { if (ok) { yield tool("a", {}); } else { yield tool("b", {}); } }`,
-			"control",
-		);
-		expect(
-			nodes.filter(
-				(node) => node.node.kind === "tool" && node.node.name === "Conditional (dynamic)",
-			),
-		).toHaveLength(1);
-		expect(
-			nodes
-				.filter((node) => node.node.kind === "tool" && ["a", "b"].includes(node.node.name))
-				.every((node) => node.parentId !== "control:root"),
-		).toBe(true);
-	});
-
-	it("represents loop and try yields as dynamic regions", () => {
-		expect(labels(`function* main() { for (const x of xs) { yield tool("a", {}); } }`)).toContain(
-			"Loop (dynamic)",
-		);
-		expect(
-			labels(`function* main() { try { yield tool("a", {}); } catch { yield tool("b", {}); } }`),
-		).toContain("Try (dynamic)");
-	});
-
-	it("ignores yield-shaped text in comments and strings", () => {
-		const nodes = extractYardProgramTopology(
-			`function* main() { // yield tool("bad", {})\n const note = "yield tool('also bad', {})"; yield tool("good", {}); }`,
-			"control",
-		);
-		expect(nodes.map((node) => node.node)).toEqual(
-			expect.arrayContaining([{ kind: "tool", name: "good" }]),
-		);
-		expect(nodes.map((node) => node.node)).not.toEqual(
-			expect.arrayContaining([{ kind: "tool", name: "bad" }]),
-		);
-	});
-
-	it("resolves a lexical shadowing binding at its use site", () => {
-		expect(
-			labels(`function* main() { const t = tool("a", {}); { const t = tool("b", {}); yield t; } }`),
-		).toContain("b");
-	});
-
-	it("keeps unresolved yields distinct and unwraps parenthesized effects", () => {
-		const unresolved = extractYardProgramTopology(
-			"function* main() { yield first; yield second; }",
-			"control",
-		);
-		expect(
-			unresolved.filter(
-				(node) => node.node.kind === "tool" && node.node.name === "Dynamic effect region",
-			),
-		).toHaveLength(2);
-		expect(new Set(unresolved.map((node) => node.id)).size).toBe(unresolved.length);
-		expect(labels(`function* main() { yield (tool("wrapped", {})); }`)).toContain("wrapped");
+describe("formatDuration", () => {
+	it("formats ms, seconds and minutes", () => {
+		expect(formatDuration(undefined)).toBe("");
+		expect(formatDuration(340)).toBe("340ms");
+		expect(formatDuration(2500)).toBe("2.5s");
+		expect(formatDuration(42000)).toBe("42s");
+		expect(formatDuration(125000)).toBe("2m 5s");
 	});
 });

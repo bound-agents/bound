@@ -58,7 +58,7 @@ describe("MessageList", () => {
 	it("renders the empty state when there are no messages and emptyText is set", async () => {
 		// First mount in the file pays a one-time module-compilation cost through the
 		// shared jsdom window (MessageList statically imports YardExecutionPanel →
-		// SvelteFlow → Shiki); under a loaded concurrent run that cold compile can
+		// YardCodeBlock → Shiki); under a loaded concurrent run that cold compile can
 		// cross the 5000ms default, so this test takes a wider budget.
 		const Comp = await load();
 		const { target } = await dom.mount(Comp, {
@@ -397,12 +397,9 @@ describe("MessageList", () => {
 	});
 
 	// --- Yard execution + MCP app panel rows ---
-	// Round 1 claimed these could not mount under jsdom (@xyflow/svelte
-	// rune_outside_svelte). Round 2 proved that false: the svelte-test-plugin now
-	// compiles .svelte.js/.svelte.ts runes modules, so SvelteFlow mounts and
-	// renders YardExecutionPanel's graph. SvelteFlow keeps scheduling rAFs under
-	// jsdom so settle() never fully quiesces — give these rows explicit long
-	// timeouts and read the DOM once it has rendered.
+	// These rows mount YardExecutionPanel (stage timeline + Shiki code blocks)
+	// and McpAppPanel under jsdom. Shiki highlighting resolves asynchronously, so
+	// give these rows explicit long timeouts and read the DOM once it has rendered.
 	const PANEL_TIMEOUT = 30000;
 
 	function yardTree(over: Record<string, unknown> = {}) {
@@ -440,14 +437,14 @@ describe("MessageList", () => {
 				],
 				yardTrees: [yardTree({ toolCallId: "call-yard" })],
 			});
-			// SvelteFlow never idles; poll the DOM after it has had time to render.
+			// Let async highlighting settle before reading the DOM.
 			await new Promise((resolve) => setTimeout(resolve, 1500));
 			await dom.settle(4);
 			// The yard panel renders inside a tool_call turn row, driven by the
 			// yardPanelRow snippet, with the shared assistant rail dot.
 			const panel = target.querySelector(".yard-execution-panel");
 			expect(panel).not.toBeNull();
-			expect(target.querySelector(".svelte-flow")).not.toBeNull();
+			expect(panel?.querySelector(".yard-timeline")).not.toBeNull();
 			// It sits in a row that also holds the tool card for the same call.
 			const panelRow = panel?.closest(".turn-row");
 			expect(panelRow?.querySelector(".rail-dot-assistant")).not.toBeNull();

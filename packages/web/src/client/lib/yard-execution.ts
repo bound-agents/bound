@@ -1,6 +1,7 @@
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
 import { parseLeadingJsonValue } from "@bound/shared/yard-format";
-export type YardNodePhase = "unknown" | "started" | "completed" | "failed" | "settled";
+
+type YardNodePhase = "unknown" | "started" | "completed" | "failed" | "settled";
 
 interface YardNodeDetail {
 	[key: string]: unknown;
@@ -32,6 +33,12 @@ export interface YardNodeState {
 	effectKey?: string;
 	/** Runtime event id bound to this stable topology node. */
 	runtimeId?: string;
+	/** Bounded runtime preview of the effect's arguments or inference request. */
+	inputPreview?: string;
+	/** Bounded runtime preview of the effect's resolved value. */
+	resultPreview?: string;
+	/** Child thread an `aux` effect ran on. */
+	threadId?: string;
 }
 
 export interface YardTreeSnapshot {
@@ -115,6 +122,22 @@ export function effectMatches(
 	);
 }
 
+/** Per-effect runtime payload previews; a later event never erases an earlier fact. */
+function runtimeFacts(
+	event: YardExecutionEvent,
+	existing: YardNodeState | undefined,
+): Pick<YardNodeState, "inputPreview" | "resultPreview" | "threadId"> {
+	const inputPreview = existing?.inputPreview ?? event.input_preview;
+	const resultPreview = event.result_preview ?? existing?.resultPreview;
+	// Read structurally: the field is optional on the wire and absent from older daemons.
+	const threadId = (event as { aux_thread_id?: string }).aux_thread_id ?? existing?.threadId;
+	return {
+		...(inputPreview !== undefined && { inputPreview }),
+		...(resultPreview !== undefined && { resultPreview }),
+		...(threadId !== undefined && { threadId }),
+	};
+}
+
 function fold(
 	tree: YardTreeSnapshot | undefined,
 	event: YardExecutionEvent,
@@ -157,9 +180,15 @@ function fold(
 			effectKey: existing?.effectKey,
 			executionParentId: existing?.executionParentId,
 			runtimeId: event.node_id,
+			...runtimeFacts(event, existing),
 		});
 	} else if (event.seq < existing.seq) {
-		nodes.set(targetId, { ...existing, startSeq: Math.min(existing.startSeq, event.seq) });
+		nodes.set(targetId, {
+			...existing,
+			startSeq: Math.min(existing.startSeq, event.seq),
+			startedAt: existing.startedAt ?? event.started_at,
+			...runtimeFacts(event, existing),
+		});
 	}
 	return {
 		traceId: event.trace_id,
@@ -778,6 +807,12 @@ function enrichLiveTopology(tree: YardTreeSnapshot, program: string): YardTreeSn
 	};
 }
 
+function hasRuntimeEffects(tree: YardTreeSnapshot): boolean {
+	return tree.nodes.some(
+		(node) => node.runtimeId !== undefined && !(node.node.kind === "run" && node.parentId === null),
+	);
+}
+
 /** Message-derived terminal topology supersedes transient trace state for that run. */
 export function reconcileYardExecutions(
 	state: YardExecutionState,
@@ -786,11 +821,26 @@ export function reconcileYardExecutions(
 	// A run's start time is the live root's `started_at`, not the persisted
 	// tool_call's `created_at`; keep it so the run-start anchor stays put (#365).
 	const priorStart = new Map<string, string>();
-	for (const tree of [...state.completed, ...state.live.values()])
+	// Runtime lifecycle is the truth about which effects ran; the durable program
+	// only proves the run settled. Keep observed runtime nodes when we have them.
+	const priorRuntime = new Map<string, YardTreeSnapshot>();
+	for (const tree of [...state.completed, ...state.live.values()]) {
 		if (tree.startedAt) priorStart.set(tree.traceId, tree.startedAt);
+		if (hasRuntimeEffects(tree)) priorRuntime.set(tree.traceId, tree);
+	}
 	const reconstructed = reconstructCompletedYardExecutions(messages).map((tree) => {
 		const startedAt = priorStart.get(tree.traceId);
-		return startedAt && startedAt !== tree.startedAt ? { ...tree, startedAt } : tree;
+		const runtime = priorRuntime.get(tree.traceId);
+		const merged = runtime
+			? {
+					...tree,
+					phase: runtime.phase === "failed" ? ("failed" as const) : tree.phase,
+					finishedAt: runtime.finishedAt ?? tree.finishedAt,
+					inputPreview: runtime.inputPreview ?? tree.inputPreview,
+					nodes: runtime.nodes,
+				}
+			: tree;
+		return startedAt && startedAt !== merged.startedAt ? { ...merged, startedAt } : merged;
 	});
 	const programsByCallId = new Map<string, string>();
 	for (const message of messages) {

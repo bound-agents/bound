@@ -1434,6 +1434,8 @@ export type YardExecutionEvent = {
 	 */
 	program_preview?: string;
 	result_preview?: string;
+	/** Child thread an `aux` effect ran on (terminal events only). */
+	aux_thread_id?: string;
 	summary?: string;
 	tool_call_id?: string;
 };

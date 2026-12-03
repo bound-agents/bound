@@ -466,16 +466,23 @@ function* main(input) {
  * (design plan, "Trace": each yielded tool or inference call and its
  * timing/status).
  */
+/** Facts an effect body learns while running, carried on its terminal lifecycle event. */
+interface EffectReport {
+	/** Child thread an `aux` effect ran on, so the UI can link straight to it. */
+	auxThreadId?: string;
+}
+
 async function withEffectSpan<T>(
 	ctx: ToolContext,
 	scope: YardRunScope,
 	node: YardExecutionNode,
 	attributes: Record<string, string | number>,
-	fn: () => Promise<T>,
+	fn: (report: EffectReport) => Promise<T>,
 ): Promise<T> {
 	const nodeId = randomUUID();
 	const parentId = yardNodeStorage.getStore() ?? null;
 	const runId = scope.runId ?? scope.traceId;
+	const report: EffectReport = {};
 	emitLifecycle(ctx, scope, {
 		run_id: runId,
 		node_id: nodeId,
@@ -487,7 +494,7 @@ async function withEffectSpan<T>(
 	const span = getTracer().startSpan("yard.effect", { attributes }, otelContext.active());
 	try {
 		const value = await yardNodeStorage.run(nodeId, () =>
-			otelContext.with(trace.setSpan(otelContext.active(), span), fn),
+			otelContext.with(trace.setSpan(otelContext.active(), span), () => fn(report)),
 		);
 		span.setAttribute("yard.effect.status", "ok");
 		emitLifecycle(ctx, scope, {
@@ -497,6 +504,7 @@ async function withEffectSpan<T>(
 			phase: "completed",
 			node,
 			finished_at: new Date().toISOString(),
+			...(report.auxThreadId && { aux_thread_id: report.auxThreadId }),
 		});
 		return value;
 	} catch (err) {
@@ -509,6 +517,7 @@ async function withEffectSpan<T>(
 			node,
 			finished_at: new Date().toISOString(),
 			summary: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
+			...(report.auxThreadId && { aux_thread_id: report.auxThreadId }),
 		});
 		throw err;
 	} finally {
@@ -591,7 +600,7 @@ function createYardHost(
 				scope,
 				{ kind: "tool", name: lifecycleName },
 				{ "yard.effect.kind": "tool", "yard.effect.tool": name },
-				async () => {
+				async (report) => {
 					// Dispatch-time guard for the raw tool("aux", ...) bypass: the aux()
 					// constructor already fails at construction, but the driver never
 					// trusts guest memory — the same steering error fires here.
@@ -677,6 +686,10 @@ function createYardHost(
 					if (!isNestedYard) await scope.semaphore.acquire();
 					try {
 						const raw = await raceDeadline(Promise.resolve(execute()), scope, `tool "${name}"`);
+						const auxThread = (raw as { metadata?: { aux_thread?: unknown } } | null)?.metadata
+							?.aux_thread;
+						if (typeof auxThread === "string" && auxThread.length > 0)
+							report.auxThreadId = auxThread;
 						const fatalHit = fatalDispatchReason(raw);
 						if (fatalHit !== null) {
 							// No aux can run anywhere in this tree: cancel in-flight

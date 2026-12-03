@@ -58,23 +58,30 @@ invocation is already running sees the card at once.
 
 ### Yard execution graphs
 
-Yard runs render as interactive inline execution trees that can be panned and zoomed. Each
-graph renders where its run started: after the latest message sent at or before the run's
-start time. Messages that arrive during the run, and the run's own saved tool call and result,
-render below it and never move it. Concurrent runs each keep their own position. Aux invocation
-cards and inline MCP App panels split the tool-call group at the call that spawned them, so
-each one renders where its call happened instead of below the whole group. Active
-trees update live while a run is in flight; completed trees rebuild on reload, while older
-results keep a compact final card.
+Yard runs render as inline stage timelines. Each timeline renders where its run started:
+after the latest message sent at or before the run's start time. Messages that arrive during
+the run, and the run's own saved tool call and result, render below it and never move it.
+Concurrent runs each keep their own position. Aux invocation cards and inline MCP App panels
+split the tool-call group at the call that spawned them, so each one renders where its call
+happened instead of below the whole group. Active timelines update live while a run is in
+flight; completed timelines rebuild on reload, while older results keep a compact final card.
 
-Straight-line `yield` expressions form the execution chain and finish at a **Result**
-terminus. `sequence([...])` children show source ordinals; `all([...])` children run in
-parallel and show a `×N` tag. Yields inside conditionals, loops, and `try` blocks render as
-dynamic regions rather than guaranteed steps.
+The header shows the trace id, elapsed time, and overall status; the progress line counts
+settled, running, and failed nodes. A collapsed **Program** block holds the Yard source.
+Each `yield` renders as one step with its kind (`aux`, `infer`, `tool`) and the agent,
+model, or tool it targets. `sequence([...])` steps list their children in order with source
+ordinals; `all([...])` steps list children that run in parallel and show a `×N` tag. Both
+show a done/total count. Yields inside conditionals, loops, and `try` blocks render as
+dynamic regions rather than guaranteed steps. An aux step links straight to its thread with
+**open line ↗**.
 
-Nodes show **Pending**, **Running**, **Complete**, **Failed**, or **Settled** status.
-Select a node to open the inspector below the canvas with its source details and formatted
-values. Press Escape or click the canvas to close the inspector.
+Steps show **Pending**, **Running**, **Complete**, **Failed**, **Cancelled**, **Settled**, or
+**Not run** status. **Cancelled** marks a step stopped by an abort or deadline; **Not run**
+marks a planned step the run finished without reaching. Click a step to expand its recorded
+arguments, prompt, and result as formatted values, plus its start and finish times; use
+**Expand all** or **Collapse all** to toggle every step at once. When a page loads after the
+run without its runtime events, the timeline is rebuilt from the program alone and labeled
+**reconstructed from program · per-step status not recorded**.
 
 **Related documentation:** [Agent system](/bound/concepts/agent-system/) explains how a
 thread advances through the agent loop. [Work lifecycle](/bound/concepts/work-lifecycle/)
