@@ -76,7 +76,7 @@ export function resetMissingGrantsWarningForTest(): void {
  * `with { type: "file" }`, mirroring the mxc runtime) out to a stable
  * per-content-hash path under `~/.bound/less/lowbox-runtime/` and return it.
  * In a dev / source run the importer is null (non-Windows) or points at the
- * on-disk staged file Ã¢ÂÂ either way the caller treats a non-existent result as
+ * on-disk staged file ÃÂ¢ÃÂÃÂ either way the caller treats a non-existent result as
  * "not bundled".
  */
 export function materializeLowboxHelper(
@@ -116,9 +116,9 @@ export function resolveLowboxHelperPath(options: ResolveLowboxHelperOptions = {}
 	const platform = options.platform ?? process.platform;
 	if (platform !== "win32") throw new LowboxUnavailableError(`unsupported platform ${platform}`);
 	const sibling = join(dirname(options.executablePath ?? process.execPath), "bound-lowbox.exe");
-	// Resolution order: explicit helperPath (tests, operator override) â
-	// BOUND_LOWBOX_HELPER env (CI oracle contract) â helper embedded in this
-	// binary, materialized under ~/.bound/less/lowbox-runtime/<hash>/ â sibling
+	// Resolution order: explicit helperPath (tests, operator override) Ã¢ÂÂ
+	// BOUND_LOWBOX_HELPER env (CI oracle contract) Ã¢ÂÂ helper embedded in this
+	// binary, materialized under ~/.bound/less/lowbox-runtime/<hash>/ Ã¢ÂÂ sibling
 	// of the running exe (dev / dist layout). Embedded wins over the sibling so
 	// a stale ~/.local/bin/bound-lowbox.exe cannot shadow a fresh build.
 	if ("helperPath" in options) {
@@ -146,6 +146,22 @@ export function resolveLowboxHelperPath(options: ResolveLowboxHelperOptions = {}
 	throw new LowboxUnavailableError(
 		`native helper not found at ${sibling} and no embedded helper is bundled`,
 	);
+}
+
+/**
+ * Reports whether Bound's native Windows AppContainer lowbox helper is
+ * resolvable on this host, without importing `@microsoft/mxc-sdk`.
+ */
+export function checkLowboxAvailable(options: ResolveLowboxHelperOptions = {}): {
+	supported: boolean;
+	reason?: string;
+} {
+	try {
+		resolveLowboxHelperPath(options);
+		return { supported: true };
+	} catch (err) {
+		return { supported: false, reason: err instanceof Error ? err.message : String(err) };
+	}
 }
 
 /** Test seam: forget the cached materialized helper path. */
@@ -199,7 +215,7 @@ export function buildLowboxArgs(
 			"--git-protected",
 			path,
 		]),
-		// User-profile PATH entries (bun, cargo, npm globals, Ã¢ÂÂ¦) are not readable by
+		// User-profile PATH entries (bun, cargo, npm globals, ÃÂ¢ÃÂÃÂ¦) are not readable by
 		// AppContainers by default; grant them read/execute so tools resolve.
 		...roots.flatMap((path) => ["--readonly", path]),
 		// PowerShell would otherwise load $PROFILE from Documents, which the
@@ -387,7 +403,7 @@ function isWindowsPowerShell51(shell: ResolvedShell): boolean {
 const POWERSHELL_STARTUP_PREFIX_CAP = 256;
 
 // Windows PowerShell 5.1 inside the lowbox cannot query mapped network drives
-// (WNetGetConnectionW Ã¢ÂÂ ERROR_ACCESS_DENIED), so FileSystemProvider.InitializeDefaultDrives
+// (WNetGetConnectionW ÃÂ¢ÃÂÃÂ ERROR_ACCESS_DENIED), so FileSystemProvider.InitializeDefaultDrives
 // writes one startup error line to stderr even though the command succeeds (#359). Only the
 // first stderr line is inspected; every later byte passes through untouched.
 export function filterPowerShellStartupStderr(

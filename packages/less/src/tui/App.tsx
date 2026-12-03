@@ -14,6 +14,7 @@ import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
 import { transitionThread } from "../session/transition";
+import { checkLowboxAvailable } from "../tools/lowbox-runtime";
 import { checkSandboxAvailable } from "../tools/sandbox";
 import { SandboxOverrideStore } from "../tools/sandbox-override";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
@@ -275,7 +276,7 @@ export function App({
 		};
 	}, [client, state.threadId]);
 
-	// Server `error` frames (`{ type: "error", code, message }`, #402) — e.g. a
+	// Server `error` frames (`{ type: "error", code, message }`, #402) â e.g. a
 	// rejected `message:send`. Surface them in the error banner and drop the
 	// thinking indicator: a rejected send never starts a turn, so no inactive
 	// `thread:status` would ever clear it. Socket-level `error` events carry no
@@ -334,7 +335,11 @@ export function App({
 	const [sandboxAvailable, setSandboxAvailable] = useState<boolean | null>(null);
 	useEffect(() => {
 		let cancelled = false;
-		void checkSandboxAvailable()
+		const probe =
+			process.platform === "win32"
+				? Promise.resolve(checkLowboxAvailable())
+				: checkSandboxAvailable();
+		void probe
 			.then((r) => {
 				if (!cancelled) setSandboxAvailable(r.supported);
 			})
@@ -346,7 +351,7 @@ export function App({
 		};
 	}, []);
 
-	// Logical model id → display name (spec §2.1), fetched once so the status line
+	// Logical model id â display name (spec Â§2.1), fetched once so the status line
 	// shows the user-facing name the picker displays, never the internal id. The
 	// id itself is the fallback until the fetch lands (or when it has no entry).
 	const [modelDisplayNames, setModelDisplayNames] = useState<ReadonlyMap<string, string>>(
@@ -495,7 +500,7 @@ export function App({
 	// (#258). Read on the same poll as the terminal title.
 	const [userDisplayName, setUserDisplayName] = useState<string | null>(null);
 	// The main agent's configured name and, in an aux thread, the aux identity's
-	// name (#339) — label main-agent rows and assistant headers. Same poll.
+	// name (#339) â label main-agent rows and assistant headers. Same poll.
 	const [agentName, setAgentName] = useState<string | null>(null);
 	const [auxAgentName, setAuxAgentName] = useState<string | null>(null);
 
@@ -585,7 +590,7 @@ export function App({
 				dispatch({
 					type: "SET_BANNER",
 					message: result.degraded
-						? `Attach failed and rollback failed: ${result.error}. Session may be degraded — consider restarting.`
+						? `Attach failed and rollback failed: ${result.error}. Session may be degraded â consider restarting.`
 						: `Attach failed: ${result.error}. Staying on current thread.`,
 					bannerType: "error",
 				});
@@ -630,7 +635,7 @@ export function App({
 	// A warning suffix when the selected model cannot currently serve (#392).
 	const availabilityWarning = (logical: string): string => {
 		const label = availabilityLabel(modelAvailability(logical, catalogModels, routingModels));
-		return label ? ` — warning: ${label}; turns may fall back or fail` : "";
+		return label ? ` â warning: ${label}; turns may fall back or fail` : "";
 	};
 
 	// `/model <name>`: resolve against the available models so a typo is an
@@ -662,7 +667,7 @@ export function App({
 			const label = availabilityLabel(modelAvailability(match, res.models, routing?.models ?? []));
 			if (label) {
 				handleSetBanner(
-					`Model switched to ${bannerModel(match)} — warning: ${label}; turns may fall back or fail`,
+					`Model switched to ${bannerModel(match)} â warning: ${label}; turns may fall back or fail`,
 					"error",
 				);
 			} else {
@@ -680,7 +685,7 @@ export function App({
 
 	// `/effort [level|clear]` (#392). There is no per-thread effort API, so the
 	// knob is the cluster's per-model effort (`routing.model_efforts`) for the
-	// requested logical model — it applies to every thread using that model.
+	// requested logical model â it applies to every thread using that model.
 	const handleEffort = async (arg: string) => {
 		if (!client) return;
 		const level = arg.toLowerCase();
@@ -739,7 +744,7 @@ export function App({
 		const result = await transitionThread({
 			client,
 			oldThreadId: state.threadId,
-			newThreadId: null, // /clear → create fresh thread
+			newThreadId: null, // /clear â create fresh thread
 			configDir,
 			cwd,
 			hostname,
@@ -757,7 +762,7 @@ export function App({
 			dispatch({
 				type: "SET_BANNER",
 				message: result.degraded
-					? `Clear failed and rollback failed: ${result.error}. Session may be degraded — consider restarting.`
+					? `Clear failed and rollback failed: ${result.error}. Session may be degraded â consider restarting.`
 					: `Clear failed: ${result.error}. Staying on current thread.`,
 				bannerType: "error",
 			});
@@ -793,7 +798,7 @@ export function App({
 			// Optimistically render the user's message immediately. The real
 			// `message:created` (sometimes >3s later) reconciles this placeholder;
 			// see #88 and useMessages.appendPendingUserMessage. Block sends
-			// (image paste) flatten to a text sketch for the placeholder — the
+			// (image paste) flatten to a text sketch for the placeholder â the
 			// real message renders the preview when it arrives.
 			const placeholderText =
 				typeof message === "string"
@@ -806,7 +811,7 @@ export function App({
 			try {
 				await client.sendMessage(state.threadId, message, { modelId: state.model || undefined });
 			} catch (error) {
-				// The send never reached the server — drop the placeholder so it
+				// The send never reached the server â drop the placeholder so it
 				// doesn't linger as a phantom turn.
 				clearPendingUserMessage();
 				const errorMsg = error instanceof Error ? error.message : String(error);
