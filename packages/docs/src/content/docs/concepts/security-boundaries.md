@@ -19,7 +19,8 @@ confinement, and transport encryption separately.
 - **Transport encryption** protects data in transit between endpoints.
 
 Before comparing surfaces, it helps to separate the roles. An **operator** configures and
-runs Bound. A **user or caller** sends work. A **Bound host** receives or runs that work.
+runs Bound. A **sender**, such as a platform user, a webhook source, or a Responses API client,
+sends work. A **Bound host** receives or runs that work.
 A **provider** supplies a model or tool, and a host or live client owns the connection used
 to reach it. One person or machine can fill more than one role.
 
@@ -34,7 +35,7 @@ to reach it. One person or machine can fill more than one role.
 | ACP editor | Bound supplies the agent and model access while the editor supplies workspace tools. | Editor permissions and the live client session. |
 | Configured MCP server | The server supplies tools and receives their arguments through the host connected to it. | Server settings, the allowed-tool list, and confirmation for selected tools. |
 | Relayed inference | The host running the loop sends model context to the selected inference host. | Trust between cluster hosts, provider credentials, and encrypted cluster transport where documented. |
-| Responses API | The caller supplies complete stateless model input. Bound does not load agent memory, skills, or thread history. | Network access or an operator-provided authenticated proxy. The endpoint has no bearer-token authentication; any supplied bearer token is ignored. |
+| Responses API | The Responses API client supplies complete stateless model input. Bound does not load agent memory, skills, or thread history. | Network access or an operator-provided authenticated proxy. The endpoint has no bearer-token authentication; any supplied bearer token is ignored. |
 
 ## Network and host boundaries
 
@@ -66,13 +67,13 @@ process's OS permissions and confines writes to allowed roots. See
 
 ## Limits of these controls
 
-Each control protects one layer and cannot stand in for the others. Loopback binding
-restricts network reachability as a deployment boundary, leaving application-level
-authentication to an external proxy (the Responses API ignores bearer tokens). Transport
-encryption protects traffic in transit while leaving party authorization to keys and
-allowlists. Tool confirmation gates operator approval for a call while leaving process
-isolation to the host OS. Write confinement restricts where host writes can land while
-leaving read access and outbound tools governed by their own permissions.
+Each control protects one layer. Loopback binding restricts network reachability as a
+deployment boundary. Application-level authentication for the web server belongs to an
+external proxy, because the Responses API ignores bearer tokens. Transport encryption
+protects traffic in transit. Keys and allowlists govern party authorization. Tool
+confirmation gates operator approval for a call. The host OS provides process isolation.
+Write confinement restricts where host writes can land. Read access and outbound tools
+follow their own permissions.
 
 ## Related documentation
 

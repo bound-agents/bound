@@ -139,11 +139,23 @@ Skill authoring limits:
 | `GET /api/status` | Read host status |
 | `GET /api/status/network` | Read cluster network and sync status |
 | `GET /api/status/models` | List advertised models across the cluster, one row per logical model, sorted by display name; `drained` is true when every route is disabled |
-| `GET /api/routing/models` | Settings › Models assembly, sorted by display name; drained routes carry `drain_reason` and `drained_at` |
+| `GET /api/routing/models` | Settings > Models assembly, sorted by display name; drained routes carry `drain_reason` and `drained_at` |
 | `PUT /api/routing/models/:logical/route-order` | Set route order; `[]` resets to the default order; `422` for a RouteId neither advertised nor already listed |
 | `PUT /api/routing/models/:logical/fallback-policy` | Set refusal fallback; `422` for self-fallback or an unadvertised target; an empty custom list is stored as `never` |
-| `GET /api/routing/cluster-defaults` | Cluster defaults: `default_fallback_models` (array), `roles` (role → logical model), `aliases` (array of `{ provider_key, logical_model }` objects), `default_effort` (level or `null`), and `model_efforts` (logical model → level) |
+| `GET /api/routing/cluster-defaults` | Cluster defaults: `default_fallback_models` (array), `roles` (role to logical model), `aliases` (array of `{ provider_key, logical_model }` objects), `default_effort` (level or `null`), and `model_efforts` (logical model to level) |
 | `PUT /api/routing/cluster-defaults` | Set roles, aliases, the cluster fallback list, and runtime effort. The body must be a JSON object. `default_effort` is a level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or `null` to clear it. `model_efforts` is a patch map: a level sets that logical model's entry, `null` clears the key, absent keys keep their stored value. `400` for a non-object body, an invalid level, or an invalid shape; `422` when a new target or `model_efforts` key names an unknown model (empty clears; unchanged dangling targets are kept) |
 | `POST /api/routing/routes/:routeId/drain` | Disable a route with an optional `reason`; `422` for an unadvertised route |
 | `POST /api/status/cancel/:threadId` | Cancel an active turn on a thread |
 | `GET /api/metrics` | Query inference cost, token, cache, latency, and relay metrics, including per-provider usage (`tokens.byProvider`) |
+
+## OAuth providers
+
+These endpoints sign in model backends that use OAuth tokens (`chatgpt-oauth` and `github-copilot`).
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/oauth/providers` | List OAuth backends as `{ available, providers }`; each provider reports `id`, `provider`, `authenticated`, optional `expiresAt` and `accountLabel`, `loopback`, and the latest sign-in `session` |
+| `POST /api/oauth/providers/:backendId/start` | Start a sign-in. GitHub Copilot returns a device-code flow with `verificationUri` and `userCode`; ChatGPT returns a PKCE flow with `authorizeUrl` and `callbackListening` |
+| `POST /api/oauth/providers/:backendId/complete` | Finish a PKCE sign-in with `{ sessionId, redirectUrl }` pasted from the browser; `409` when the session is no longer pending |
+| `GET /api/oauth/providers/:backendId/status` | Read a sign-in session, selected by the optional `sessionId` query parameter |
+| `POST /api/oauth/providers/:backendId/cancel` | Cancel a sign-in session (the latest one when `sessionId` is omitted) |

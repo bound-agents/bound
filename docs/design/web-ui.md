@@ -189,7 +189,7 @@ Scheduled task management view. Vertical layout with departure board strip at to
 
 **Default sort:** Primary by status weight (Running > Failed > Pending > Cancelled > Completed), secondary by `next_run` ascending. Visual divider between active tasks (running/failed/pending) and inactive tasks (cancelled/completed) with muted "INACTIVE" group label.
 
-**Row expansion:** Click row to reveal full details — payload JSON, execution history, consecutive failures, associated thread link. Expansion replaces the standalone `/task/:id` route (removed in web-ui-redesign).
+**Row expansion:** Click a row to reveal full details: payload JSON, execution history, consecutive failures, and the associated thread link. Task details render inline in the list; there is no standalone task-detail route.
 
 **Filtering:** Quick-filter chips above table for status (Pending, Running, Failed, Cancelled) alongside "All Services" dropdown.
 

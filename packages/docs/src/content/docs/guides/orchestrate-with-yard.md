@@ -8,7 +8,7 @@ independent sources, or making a change that requires investigation, implementat
 Ask for the outcome in ordinary language. The agent decides whether that shape fits the work;
 it authors and controls its own internal workflow.
 
-When it does, the agent sets up a **Yard**—a trainyard-like, bounded coordination plan that routes
+When it does, the agent sets up a **Yard**: a trainyard-like, bounded coordination plan that routes
 focused errands through the work and gathers their results.
 
 ## When a Yard fits
@@ -32,12 +32,12 @@ response.
 
 A substantial request can therefore take a recognizable shape:
 
-1. **Parallel investigation** — specialists examine separate, independent scopes at the same time.
-2. **Synthesis** — the main agent compares their findings and turns them into a decision or concrete
+1. **Parallel investigation**: specialists examine separate, independent scopes at the same time.
+2. **Synthesis**: the main agent compares their findings and turns them into a decision or concrete
    next steps.
-3. **Implementation and review** — a worker may make a focused change while another checks the
+3. **Implementation and review**: a worker may make a focused change while another checks the
    actual result against the request.
-4. **Targeted repair** — a failed check or review finding goes back only to the relevant scope,
+4. **Targeted repair**: a failed check or review finding goes back only to the relevant scope,
    rather than restarting all of the work.
 
 A request may need only one specialist, or stop after investigation when the evidence does not
@@ -45,7 +45,7 @@ support a change.
 
 ### An illustrative internal plan
 
-The agent writes and runs a Yard program on its own. This simplified example shows the recognizable
+The agent writes and runs a Yard program on its own. This example shows the recognizable
 shape of a request to compare two options: two auxiliary agents investigate in parallel, then the
 main agent synthesizes their findings.
 
@@ -63,9 +63,9 @@ function* main(input) {
 }
 ```
 
-The details of this internal program—its JavaScript, tool calls, models, and worker identities—are
-not part of the user interface. What matters is the work shape: focused investigation, a synthesis
-step, and a final answer from the main agent.
+The internal program (its JavaScript, tool calls, models, and worker identities) stays inside the
+agent. The visible work shape is focused investigation, a synthesis step, and a final answer from
+the main agent.
 
 Progress may be grouped by scope or stage rather than reported as a stream of every internal step.
 This keeps the conversation focused on decisions, results, and exceptions. See

@@ -84,7 +84,7 @@ Deactivation affects that thread only.
 2. Select the skill to remove.
 3. Choose **Delete** and confirm the action.
 
-Bundled (built-in) skills have no **Delete** button in the web UI — remove them with the CLI or API instead (see below).
+Remove bundled (built-in) skills with the CLI or the API, described below.
 
 ### Delete with the CLI
 

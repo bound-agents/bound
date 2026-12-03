@@ -16,7 +16,7 @@ This document covers the two foundational packages in the Bound agent system: `@
    - [Zod Config Schemas](#zod-config-schemas)
 2. [@bound/core](#boundcore)
    - [Database Initialization](#database-initialization)
-   - [Schema — 19 STRICT Tables](#schema--19-strict-tables)
+   - [Schema: 29 STRICT tables](#schema-29-strict-tables)
    - [Change Log and Transactional Outbox](#change-log-and-transactional-outbox)
    - [Config Loader](#config-loader)
    - [AppContext Factory](#appcontext-factory)
@@ -70,10 +70,20 @@ type SyncedTableName =
   | "cluster_config"
   | "advisories"
   | "skills"
-  | "memory_edges";
+  | "agents"
+  | "memory_edges"
+  | "connector_handles"
+  | "webhooks"
+  | "rss_feeds"
+  | "client_sessions"
+  | "mcp_auth_challenges"
+  | "model_routing_rules"
+  | "route_drains"
+  | "model_aliases"
+  | "turns";
 ```
 
-These eleven names are the tables that participate in cross-host replication. Every write to one of these tables must be accompanied by a `change_log` entry (see [Change Log](#change-log-and-transactional-outbox)).
+These 21 names are the tables that participate in cross-host replication (`turns` is created by `metrics-schema.ts`). Every write to one of these tables must be accompanied by a `change_log` entry (see [Change Log](#change-log-and-transactional-outbox)).
 
 #### TABLE_REDUCER_MAP
 
@@ -81,7 +91,7 @@ These eleven names are the tables that participate in cross-host replication. Ev
 const TABLE_REDUCER_MAP: Record<SyncedTableName, ReducerType>
 ```
 
-Maps each synced table to its conflict resolution strategy. `"lww"` (last-write-wins) uses `modified_at` to resolve conflicts. `"append-only"` (used by `messages`) never updates existing rows.
+Maps each synced table to its conflict resolution strategy. `"lww"` (last-write-wins) uses `modified_at` to resolve conflicts. `"append-only"` (used by `messages` and `turns`) never updates existing rows.
 
 #### Entity Interfaces
 
@@ -125,7 +135,8 @@ interface ChangeLogEntry {
 interface SyncState {
   peer_site_id: string;
   last_received: string;     // Highest change_log HLC received from peer
-  last_sent: string;         // Highest change_log HLC sent to peer
+  last_sent: string;         // Highest change_log HLC sent to peer (optimistic)
+  last_confirmed: string;    // Highest change_log HLC the peer acknowledged; sole anchor for delegation range segments
   last_sync_at: string | null;
   sync_errors: number;
 }
@@ -463,15 +474,15 @@ const db = createDatabase("/data/bound.db");
 
 ---
 
-### Schema — 19 STRICT Tables
+### Schema: 29 STRICT tables
 
-`schema.ts` exports `applySchema(db: Database): void`, which issues `CREATE TABLE IF NOT EXISTS` statements for all 19 tables (12 synced + 7 local-only). Every table uses the `STRICT` keyword, which makes SQLite enforce declared column types rather than accepting arbitrary affinities.
+`schema.ts` exports `applySchema(db: Database): void`, which issues `CREATE TABLE IF NOT EXISTS` statements for 29 tables (20 synced + 9 local-only). The synced `turns` table and the local `daily_summary` table are created by `metrics-schema.ts` (see [Metrics Schema](#metrics-schema)). Every table uses the `STRICT` keyword, which makes SQLite enforce declared column types rather than accepting arbitrary affinities.
 
 `applySchema` is idempotent and safe to call on every startup. It also runs a number of in-place migrations (HLC conversion for `change_log` / `sync_state`, idempotent `ALTER TABLE` additions for newer columns, data backfills, and an `auto_vacuum` configuration).
 
 #### Synced Tables (participate in replication)
 
-These 12 tables are the source of truth for replicated state. Every mutation should go through the change-log helpers in `change-log.ts`.
+These 20 tables are the source of truth for replicated state. Every mutation should go through the change-log helpers in `change-log.ts`. The sections below cover the core tables plus `route_drains` and `model_aliases`; `agents`, `connector_handles`, `webhooks`, `rss_feeds`, `client_sessions`, `mcp_auth_challenges`, and `model_routing_rules` follow the same LWW conventions (DDL in `schema.ts`).
 
 **`users`**
 ```sql
@@ -579,9 +590,23 @@ deleted INTEGER DEFAULT 0
 ```
 Indexes: unique partial index on `(source_key, target_key, relation)` where `deleted = 0`; partial indexes on `source_key` and `target_key` where `deleted = 0`. Stores directed, weighted relations between `semantic_memory.key` values.
 
+**`route_drains`**
+```sql
+route_id TEXT PRIMARY KEY, drained_at TEXT NOT NULL, reason TEXT,
+deleted INTEGER NOT NULL DEFAULT 0, modified_at TEXT NOT NULL
+```
+Operator drains of individual inference routes. Automatic health transitions never write this table.
+
+**`model_aliases`**
+```sql
+provider_key TEXT PRIMARY KEY, logical_model TEXT,
+deleted INTEGER NOT NULL DEFAULT 0, modified_at TEXT NOT NULL
+```
+Cluster-global alias overrides keyed by `${provider}:${provider_model_id}`. A null `logical_model` keeps a provider model ungrouped.
+
 #### Local-Only Tables (not replicated)
 
-These seven tables hold node-local state and are never included in sync payloads.
+These nine tables (`change_log`, `sync_state`, `host_meta`, `local_flags`, `row_state_hashes`, `durable_work`, `relay_cycles`, `mcp_auth_waiters`, `snapshot_applied_rows`) hold node-local state and are never included in sync payloads. The main ones are described below.
 
 **`change_log`** — the transactional outbox
 ```sql
@@ -594,11 +619,12 @@ The primary key is an HLC string (see `@bound/shared/hlc.ts`), which provides pe
 **`sync_state`** — per-peer sync cursors
 ```sql
 peer_site_id  TEXT PRIMARY KEY,
-last_received TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000',
-last_sent     TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000',
-last_sync_at  TEXT, sync_errors INTEGER DEFAULT 0
+last_received  TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000',
+last_sent      TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000',
+last_confirmed TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000',
+last_sync_at   TEXT, sync_errors INTEGER DEFAULT 0
 ```
-Cursors are HLC strings (matching `change_log.hlc`). A one-time migration (`migrateSyncStateToHlc`) resets integer cursors from any older schema to `HLC_ZERO`.
+Cursors are HLC strings (matching `change_log.hlc`). `last_sent` advances optimistically; `last_confirmed` advances only on the peer's changelog acknowledgement. A one-time migration (`migrateSyncStateToHlc`) resets integer cursors from any older schema to `HLC_ZERO`.
 
 **`host_meta`** — local node identity
 ```sql
@@ -606,25 +632,18 @@ key TEXT PRIMARY KEY, value TEXT NOT NULL
 ```
 Used to persist the `site_id` UUID across restarts.
 
-**`relay_outbox`** — pending relay messages to send to other hosts
+**`durable_work`** — the per-host work spool for relay, dispatch, intake, and task-fire work
 ```sql
-id TEXT PRIMARY KEY, source_site_id TEXT, target_site_id TEXT NOT NULL,
-kind TEXT NOT NULL, ref_id TEXT, idempotency_key TEXT,
-payload TEXT NOT NULL, created_at TEXT NOT NULL,
-expires_at TEXT NOT NULL, delivered INTEGER DEFAULT 0,
-stream_id TEXT  -- added via idempotent ALTER TABLE
+id TEXT PRIMARY KEY, target_site_id TEXT NOT NULL, kind TEXT NOT NULL,
+payload TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+claim_state TEXT NOT NULL DEFAULT 'pending',  -- pending | processing | transferring | consumed | dead_letter
+claim_token TEXT, claimed_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0,
+last_error TEXT, created_at TEXT NOT NULL, expires_at TEXT,
+dead_lettered_at TEXT, consumed_at TEXT, ref_id TEXT, source_site TEXT,
+received_at TEXT, stream_id TEXT, trace_context TEXT,
+reclassify_count INTEGER NOT NULL DEFAULT 0
 ```
-Index: on `(target_site_id, delivered)` where `delivered = 0`; partial index on `(stream_id)` where `stream_id IS NOT NULL`.
-
-**`relay_inbox`** — received relay messages awaiting processing
-```sql
-id TEXT PRIMARY KEY, source_site_id TEXT NOT NULL, kind TEXT NOT NULL,
-ref_id TEXT, idempotency_key TEXT,
-payload TEXT NOT NULL, expires_at TEXT NOT NULL,
-received_at TEXT NOT NULL, processed INTEGER DEFAULT 0,
-stream_id TEXT  -- added via idempotent ALTER TABLE
-```
-Index: on `(processed)` where `processed = 0`; partial index on `(stream_id, processed)` where `stream_id IS NOT NULL AND processed = 0`.
+Indexes: unique on `(kind, idempotency_key)`; partial `(target_site_id, claim_state, created_at)` where `claim_state = 'pending'`; partial `(expires_at)` where `expires_at IS NOT NULL`. See [Durable work spool](durable-work-spool.md).
 
 **`relay_cycles`** — per-cycle relay metrics
 ```sql
@@ -635,7 +654,7 @@ latency_ms INTEGER, expired INTEGER NOT NULL DEFAULT 0,
 success INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
 stream_id TEXT  -- added via idempotent ALTER TABLE
 ```
-Index: on `(created_at)`. Use dedicated CRUD helpers (`writeOutbox`, `insertInbox`, `readUndelivered`, `markDelivered`, `readUnprocessed`, `markProcessed`) from `@bound/core` — do not use the change-log outbox pattern for these tables.
+Index: on `(created_at)`. `durable_work` and `relay_cycles` are written through dedicated helpers in `@bound/core`, never the change-log outbox pattern.
 
 **Dispatch** — per-message dispatch coordination for the event-driven conversation model lives in `durable_work` as local `dispatch_message` rows (`target_site_id = 'local'`). The payload is `{ message_id, thread_id, event_type, event_payload, connection_id? }`; `event_type` is `user_message`, `notification`, `tool_result`, or `client_tool_call`. Client tool calls use the entry id as the row id and keep their bound WS connection in `payload.connection_id`; the executor claim path skips them. The retired `dispatch_queue` table is drained into this kind and dropped by `applySchema` (`migrateAndDropLegacyDispatchQueue`).
 

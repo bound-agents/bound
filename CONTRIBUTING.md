@@ -54,7 +54,7 @@ bun run --cwd packages/docs check                  # Lint, build, links, and str
 
 ## Repo Layout
 
-12 packages in a Bun workspace monorepo. Detailed dependency graph and per-package responsibilities live in [docs/design/architecture.md](docs/design/architecture.md).
+13 packages in a Bun workspace monorepo. Detailed dependency graph and per-package responsibilities live in [docs/design/architecture.md](docs/design/architecture.md).
 
 Top-level:
 
@@ -72,6 +72,7 @@ packages/
   client/       BoundClient (HTTP + WS) for external consumers
   less/         Terminal coding agent client (boundless)
   cli/          bound/boundctl/boundless binaries
+  docs/         Astro/Starlight documentation site
 ```
 
 For design rationale per package, see `docs/design/` — seven topic files covering core infrastructure, sync protocol, agent system, sandboxing, inference backends, web+platforms, and the top-level architecture overview.
@@ -87,7 +88,7 @@ For design rationale per package, see `docs/design/` — seven topic files cover
 - **Linting**: Biome linter (its formatter is disabled)
 - **Formatting**: `bun fmt` (tabs, 100-char lines, configured in `bunfig.toml` `[fmt]`; Markdown and YAML excluded via `.prettierignore`)
 - **Typechecking**: `bun check` (tsc-compatible diagnostics, multi-threaded)
-- **Testing**: `bun:test`, Playwright for e2e, `fast-check` for property-based tests (currently used only for the R-VC25 stable-prefix purity properties in `packages/agent/src/stable-prefix/__tests__/`)
+- **Testing**: `bun:test`, Playwright for e2e, `fast-check` for property-based tests across packages (in `*.property.test.ts` files)
 
 ## Testing Conventions
 
