@@ -2897,7 +2897,7 @@ void collectGitConfigTargets(const std::wstring& configPath, const std::wstring&
 	}
 }
 
-// True when any component of the normalised path is ".git" ÃÂ¢ÃÂÃÂ workspace control surfaces keep
+// True when any component of the normalised path is ".git" ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ workspace control surfaces keep
 // their own protected DACLs and must never receive a user-config grant.
 bool pathHasGitSegment(const std::wstring& path) {
 	size_t start = 0;
@@ -2971,7 +2971,7 @@ void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
 	}
 }
 
-// Persistent protection for one Git control surface (.git/config, .git/hooks, ÃÂ¢ÃÂÃÂ¦). The DACL is
+// Persistent protection for one Git control surface (.git/config, .git/hooks, ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ¦). The DACL is
 // made protected: inherited ACEs are copied explicitly except app-package/capability ACEs that
 // carry write rights, and the base capability gets read/execute (inheritable on directories).
 // The original DACL is saved to the ledger so revoke-grants restores it. A surface that already
@@ -3431,6 +3431,26 @@ int wmain(int argc, wchar_t** argv) {
 		}
 		std::cout << "{\"ok\":true}" << std::endl;
 		return 0;
+	}
+	if (argc == 6 && std::wstring(argv[1]) == L"self-test-stamp-no-wdac" &&
+		std::wstring(argv[2]) == L"--path" && std::wstring(argv[4]) == L"--test-namespace") {
+		// Disable all token privileges (e.g. SeRestorePrivilege on elevated CI runners) so
+		// FILE_FLAG_BACKUP_SEMANTICS cannot bypass the directory's DACL during the test.
+		HANDLE token = nullptr;
+		if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token)) {
+			AdjustTokenPrivileges(token, TRUE, nullptr, 0, nullptr, nullptr);
+			CloseHandle(token);
+		}
+		testNamespace = argv[5];
+		Capability cap;
+		if (!deriveCapability(baseCapabilityName(), cap)) {
+			std::cout << "{\"ok\":false,\"stage\":\"derive\"}" << std::endl;
+			return 1;
+		}
+		const bool stamped = stampAce(fullPath(argv[3]), cap, readonlyRootAccess, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+		const DWORD err = stamped ? ERROR_SUCCESS : GetLastError();
+		std::cout << "{\"stamped\":" << (stamped ? "true" : "false") << ",\"win32\":" << err << "}" << std::endl;
+		return stamped ? 1 : 0;
 	}
 	if ((argc == 2 || (argc == 4 && std::wstring(argv[2]) == L"--test-namespace")) &&
 		std::wstring(argv[1]) == L"revoke-grants") {
