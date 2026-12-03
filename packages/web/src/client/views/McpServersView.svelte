@@ -111,9 +111,15 @@
 		loading = false;
 	}
 
+	const handleChallengesUpdated = () => {
+		void loadChallenges();
+		void loadServers();
+	};
+
 	onMount(() => {
 		loadServers();
 		loadChallenges();
+		client.on("mcp_challenges:updated", handleChallengesUpdated);
 		pollInterval = setInterval(() => {
 			loadServers();
 			loadChallenges();
@@ -121,6 +127,7 @@
 	});
 
 	onDestroy(() => {
+		client.off("mcp_challenges:updated", handleChallengesUpdated);
 		if (pollInterval !== null) clearInterval(pollInterval);
 	});
 

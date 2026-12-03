@@ -1451,6 +1451,26 @@ describe("ClientConnection type and WS message schemas", () => {
 			expect(messages.length).toBeGreaterThan(0);
 			expect((messages[0] as Record<string, unknown>).type).toBe("file:updated");
 
+			// Emit changelog:written for mcp_auth_challenges and verify
+			(mockWs as unknown as MockWebSocket).messages = [];
+			eventBus.emit("changelog:written", {
+				hlc: "2026-12-03T00:00:00.000Z_0000_s1",
+				tableName: "mcp_auth_challenges",
+				siteId: "s1",
+			});
+			messages = (mockWs as unknown as MockWebSocket).messages;
+			expect(messages.length).toBeGreaterThan(0);
+			expect((messages[0] as Record<string, unknown>).type).toBe("mcp_challenges:updated");
+
+			// Other synced tables must not trigger mcp_challenges:updated
+			(mockWs as unknown as MockWebSocket).messages = [];
+			eventBus.emit("changelog:written", {
+				hlc: "2026-12-03T00:00:01.000Z_0000_s1",
+				tableName: "messages",
+				siteId: "s1",
+			});
+			expect((mockWs as unknown as MockWebSocket).messages).toHaveLength(0);
+
 			testHandler.cleanup();
 		});
 	});

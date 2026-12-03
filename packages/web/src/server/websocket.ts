@@ -436,6 +436,16 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		broadcastAll({ type: "file:updated", data: { path: data.path, operation: data.operation } });
 	};
 
+	const handleChangelogWritten = (entry: {
+		hlc: string;
+		tableName: string;
+		siteId: string;
+	}): void => {
+		if (entry.tableName === "mcp_auth_challenges") {
+			broadcastAll({ type: "mcp_challenges:updated", data: {} });
+		}
+	};
+
 	const handleAlertCreated = (data: { message: unknown; thread_id: string }): void => {
 		broadcastToThread(data.thread_id, { type: "alert", data: data.message });
 	};
@@ -1714,6 +1724,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("message:broadcast", handleMessageCreated);
 	eventBus.on("task:completed", handleTaskCompleted);
 	eventBus.on("file:changed", handleFileChanged);
+	eventBus.on("changelog:written", handleChangelogWritten);
 	eventBus.on("alert:created", handleAlertCreated);
 	eventBus.on("context:debug", handleContextDebug);
 	eventBus.on("client_tool_call:created", handleClientToolCallCreated);
@@ -1911,6 +1922,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("message:broadcast", handleMessageCreated);
 			eventBus.off("task:completed", handleTaskCompleted);
 			eventBus.off("file:changed", handleFileChanged);
+			eventBus.off("changelog:written", handleChangelogWritten);
 			eventBus.off("alert:created", handleAlertCreated);
 			eventBus.off("context:debug", handleContextDebug);
 			eventBus.off("client_tool_call:created", handleClientToolCallCreated);

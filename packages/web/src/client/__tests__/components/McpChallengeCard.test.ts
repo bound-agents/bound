@@ -201,4 +201,26 @@ describe("McpChallengeCard", () => {
 		release?.({ authorizeUrl: "https://a/b" });
 		await dom.settle();
 	});
+
+	it("refreshes and clears the card when mcp_challenges:updated arrives over WebSocket", async () => {
+		dom = installDom();
+		let pending: Challenge[] = [
+			{ challengeId: "chal-1", serverName: "openrouter", scopeDemand: "", failureReason: null },
+		];
+		dom.route("GET", "/api/mcp-challenges", () => challengesResponse(pending, true, true));
+		const { client } = await import("../../lib/bound");
+		const McpChallengeCard = (await import("../../components/McpChallengeCard.svelte")).default;
+		const { target, unmount } = await dom.mount(McpChallengeCard, {});
+		await dom.settle();
+		expect(target.querySelector(".challenge-list")).not.toBeNull();
+
+		pending = [];
+		(client as unknown as { emit: (event: string, data: unknown) => void }).emit(
+			"mcp_challenges:updated",
+			{},
+		);
+		await dom.settle();
+		expect(target.querySelector(".challenge-list")).toBeNull();
+		unmount();
+	});
 });
