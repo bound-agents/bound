@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AnthropicDriver } from "../drivers/anthropic";
 import { BedrockDriver } from "../drivers/bedrock";
+import { BedrockMantleDriver } from "../drivers/bedrock-mantle";
+import type { CopilotAccountInfo } from "../drivers/github-copilot/auth-core";
+import { GitHubCopilotDriver } from "../drivers/github-copilot/driver";
+import type { CopilotTokenManager } from "../drivers/github-copilot/token-store";
 import {
 	bedrockCountTokensModelId,
 	bedrockSupportsCountTokens,
@@ -10,6 +14,7 @@ import {
 	toAnthropicCountTokensBody,
 	toBedrockCountTokensBody,
 } from "../drivers/token-count";
+import { createUmansAccount, UmansDriver } from "../drivers/umans";
 import type { ChatParams } from "../types";
 
 interface Call {
@@ -345,5 +350,241 @@ describe("BedrockDriver.countTokens", () => {
 			if (savedSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
 			else process.env.AWS_SECRET_ACCESS_KEY = savedSecret;
 		}
+	});
+});
+
+describe("BedrockDriver.countTokens Mantle fallback", () => {
+	const savedToken = process.env.AWS_BEARER_TOKEN_BEDROCK;
+	beforeEach(() => {
+		process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bearer";
+	});
+	afterEach(() => {
+		if (savedToken === undefined) delete process.env.AWS_BEARER_TOKEN_BEDROCK;
+		else process.env.AWS_BEARER_TOKEN_BEDROCK = savedToken;
+	});
+
+	function driver(fetchImpl: typeof fetch) {
+		return new BedrockDriver({
+			region: "us-east-1",
+			model: "us.anthropic.claude-opus-4-8",
+			contextWindow: 200_000,
+			fetch: fetchImpl,
+		});
+	}
+
+	for (const status of [400, 404]) {
+		it(`falls back to Mantle /anthropic/v1/messages/count_tokens on a runtime ${status}`, async () => {
+			const { fetch, calls } = recordingFetch((call) =>
+				call.url.endsWith("/count-tokens")
+					? json({ message: "model not supported" }, status)
+					: json({ input_tokens: 321 }),
+			);
+			expect(await driver(fetch).countTokens(baseParams)).toBe(321);
+			expect(calls).toHaveLength(2);
+			const mantle = calls[1];
+			expect(mantle.url).toBe(
+				"https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens",
+			);
+			expect(mantle.headers.get("x-api-key")).toBe("test-bearer");
+			expect(mantle.headers.get("anthropic-version")).toBe("2023-06-01");
+			expect(mantle.body.model).toBe("anthropic.claude-opus-4-8");
+			expect(Array.isArray(mantle.body.messages)).toBe(true);
+			expect(JSON.stringify(mantle.body.system)).toContain("You are terse.");
+			expect(JSON.stringify(mantle.body.tools)).toContain("lookup");
+			expect(mantle.body.max_tokens).toBeUndefined();
+		});
+	}
+
+	it("does not fall back on other runtime errors", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ message: "throttled" }, 429));
+		expect(await driver(fetch).countTokens(baseParams)).toBeNull();
+		expect(calls).toHaveLength(1);
+	});
+
+	it("returns null when the Mantle fallback also fails", async () => {
+		for (const status of [400, 404, 405, 500]) {
+			const { fetch, calls } = recordingFetch(() => json({ message: "nope" }, status));
+			expect(await driver(fetch).countTokens(baseParams)).toBeNull();
+			if (status === 400 || status === 404) expect(calls).toHaveLength(2);
+		}
+	});
+});
+
+describe("BedrockMantleDriver.countTokens", () => {
+	const credentials = async () => ({ accessKeyId: "AKIDTEST", secretAccessKey: "secret" });
+	function driver(
+		model: string,
+		fetchImpl: typeof fetch,
+		providerMode: "anthropic" | "openai_responses" = "anthropic",
+	) {
+		return new BedrockMantleDriver({
+			region: "us-west-2",
+			model,
+			contextWindow: 200_000,
+			providerMode,
+			fetch: fetchImpl,
+			credentials,
+		});
+	}
+
+	it("posts a SigV4-signed Messages count body and returns input_tokens", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 99 }));
+		expect(await driver("anthropic.claude-sonnet-5", fetch).countTokens(baseParams)).toBe(99);
+		expect(calls).toHaveLength(1);
+		const call = calls[0];
+		expect(call.url).toBe(
+			"https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+		);
+		expect(call.headers.get("authorization")).toMatch(/^AWS4-HMAC-SHA256 /);
+		expect(call.headers.get("anthropic-version")).toBe("2023-06-01");
+		expect(call.headers.get("x-api-key")).toBeNull();
+		expect(call.body.model).toBe("anthropic.claude-sonnet-5");
+		expect(JSON.stringify(call.body.system)).toContain("You are terse.");
+		expect(JSON.stringify(call.body.tools)).toContain("lookup");
+		expect(call.body.max_tokens).toBeUndefined();
+	});
+
+	it("counts Claude on the Mantle Anthropic base even from an openai_responses driver", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 7 }));
+		expect(
+			await driver("anthropic.claude-haiku-4-5", fetch, "openai_responses").countTokens(baseParams),
+		).toBe(7);
+		expect(calls[0]?.url).toBe(
+			"https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+		);
+	});
+
+	it("returns null for non-Claude models without a network call", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 1 }));
+		expect(
+			await driver("openai.gpt-5.5", fetch, "openai_responses").countTokens(baseParams),
+		).toBeNull();
+		expect(calls).toHaveLength(0);
+	});
+
+	it("returns null on 400/404/405 and transport failure", async () => {
+		for (const status of [400, 404, 405]) {
+			const { fetch } = recordingFetch(() => json({ message: "nope" }, status));
+			expect(await driver("anthropic.claude-opus-5", fetch).countTokens(baseParams)).toBeNull();
+		}
+		const failing = (async () => {
+			throw new TypeError("fetch failed");
+		}) as unknown as typeof fetch;
+		expect(await driver("anthropic.claude-opus-5", failing).countTokens(baseParams)).toBeNull();
+	});
+
+	it("returns null when the signal is already aborted", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 1 }));
+		const ac = new AbortController();
+		ac.abort();
+		expect(
+			await driver("anthropic.claude-opus-5", fetch).countTokens(baseParams, { signal: ac.signal }),
+		).toBeNull();
+		expect(calls).toHaveLength(0);
+	});
+});
+
+describe("UmansDriver.countTokens", () => {
+	function driver(fetchImpl: typeof fetch, modelId: string | null = "claude-opus-4-7") {
+		const account = createUmansAccount({
+			apiKey: "umans-key",
+			baseUrl: "https://umans.test",
+			fetch: fetchImpl,
+		});
+		return new UmansDriver({ account, ...(modelId !== null && { modelId }) });
+	}
+
+	it("posts the Messages count body to {base}/v1/messages/count_tokens", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 55 }));
+		expect(await driver(fetch).countTokens(baseParams)).toBe(55);
+		expect(calls).toHaveLength(1);
+		const call = calls[0];
+		expect(call.url).toBe("https://umans.test/v1/messages/count_tokens");
+		expect(call.headers.get("x-api-key")).toBe("umans-key");
+		expect(call.headers.get("anthropic-version")).toBe("2023-06-01");
+		expect(call.body.model).toBe("claude-opus-4-7");
+		expect(JSON.stringify(call.body.system)).toContain("You are terse.");
+		expect(call.body.reasoning_effort).toBeUndefined();
+	});
+
+	it("returns null on 4xx and transport failure", async () => {
+		for (const status of [400, 404, 405, 429]) {
+			const { fetch } = recordingFetch(() => json({ error: "x" }, status));
+			expect(await driver(fetch).countTokens(baseParams)).toBeNull();
+		}
+		const failing = (async () => {
+			throw new TypeError("fetch failed");
+		}) as unknown as typeof fetch;
+		expect(await driver(failing).countTokens(baseParams)).toBeNull();
+	});
+
+	it("returns null for the namespace placeholder and an aborted signal without a network call", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 1 }));
+		expect(await driver(fetch, null).countTokens(baseParams)).toBeNull();
+		const ac = new AbortController();
+		ac.abort();
+		expect(await driver(fetch).countTokens(baseParams, { signal: ac.signal })).toBeNull();
+		expect(calls).toHaveLength(0);
+	});
+});
+
+describe("GitHubCopilotDriver.countTokens", () => {
+	const account: CopilotAccountInfo = {
+		chatEnabled: true,
+		copilotPlan: "individual",
+		apiEndpoint: "https://api.copilot.test",
+	};
+	const tokenManager = {
+		getAccessToken: async () => "ghu_abc",
+	} as unknown as CopilotTokenManager;
+
+	function driver(fetchImpl: typeof fetch, model: string | null = "claude-sonnet-5") {
+		return new GitHubCopilotDriver({
+			tokenManager,
+			...(model !== null && { model }),
+			contextWindow: 200_000,
+			account,
+			fetch: fetchImpl,
+		});
+	}
+
+	for (const model of ["claude-sonnet-5", "gpt-6.2-sol", "gemini-4-neon"]) {
+		it(`posts an Anthropic count body to {api}/v1/messages/count_tokens for ${model}`, async () => {
+			const { fetch, calls } = recordingFetch(() => json({ input_tokens: 4242 }));
+			expect(await driver(fetch, model).countTokens(baseParams)).toBe(4242);
+			expect(calls).toHaveLength(1);
+			const call = calls[0];
+			expect(call.url).toBe("https://api.copilot.test/v1/messages/count_tokens");
+			expect(call.headers.get("authorization")).toBe("Bearer ghu_abc");
+			expect(call.headers.get("copilot-integration-id")).toBe("copilot-developer-cli");
+			expect(call.headers.get("anthropic-version")).toBe("2023-06-01");
+			expect(call.headers.get("x-api-key")).toBeNull();
+			expect(call.headers.get("x-initiator")).toBe("user");
+			expect(call.body.model).toBe(model);
+			expect(JSON.stringify(call.body.system)).toContain("You are terse.");
+			expect(JSON.stringify(call.body.tools)).toContain("lookup");
+			expect(call.body.max_tokens).toBeUndefined();
+		});
+	}
+
+	it("returns null on 400/404/405 and transport failure", async () => {
+		for (const status of [400, 404, 405]) {
+			const { fetch } = recordingFetch(() => json({ error: "x" }, status));
+			expect(await driver(fetch).countTokens(baseParams)).toBeNull();
+		}
+		const failing = (async () => {
+			throw new TypeError("fetch failed");
+		}) as unknown as typeof fetch;
+		expect(await driver(failing).countTokens(baseParams)).toBeNull();
+	});
+
+	it("returns null for auto, the namespace, and an aborted signal without a network call", async () => {
+		const { fetch, calls } = recordingFetch(() => json({ input_tokens: 1 }));
+		expect(await driver(fetch, "auto").countTokens(baseParams)).toBeNull();
+		expect(await driver(fetch, null).countTokens(baseParams)).toBeNull();
+		const ac = new AbortController();
+		ac.abort();
+		expect(await driver(fetch).countTokens(baseParams, { signal: ac.signal })).toBeNull();
+		expect(calls).toHaveLength(0);
 	});
 });

@@ -15,6 +15,11 @@
  * falls back to its local estimator and the turn never fails on a count.
  */
 
+import { createAnthropic } from "@ai-sdk/anthropic";
+import type { ModelMessage, ToolSet } from "ai";
+import { streamText } from "ai";
+import type { ChatParams } from "../types";
+
 export interface CapturedProviderRequest {
 	url: string;
 	headers: Headers;
@@ -145,6 +150,102 @@ export function bedrockCountTokensModelId(modelId: string): string {
  */
 export function bedrockSupportsCountTokens(modelId: string): boolean {
 	return modelId.includes("anthropic.claude");
+}
+
+/**
+ * Anthropic Messages `count_tokens` serves Claude models on every surface that
+ * exposes it except where a route proxies other vendors (Copilot), which skips
+ * this gate. Mantle answers 400/405 for non-Claude ids, so those resolve `null`
+ * without a network call.
+ */
+export function anthropicCountTokensSupported(modelId: string): boolean {
+	return /claude/i.test(modelId);
+}
+
+export interface AnthropicMessagesCountRequest {
+	modelId: string;
+	/** Bridge-converted messages, exactly as the driver's `chat()` builds them. */
+	messages: ModelMessage[];
+	/** Top-level system prompt when the driver passes it outside `messages`. */
+	system?: string;
+	tools?: ToolSet;
+	toolChoice?: ChatParams["tool_choice"];
+	maxOutputTokens?: number;
+	/** `providerOptions.anthropic` (thinking config etc.) as `chat()` sends it. */
+	anthropicOptions?: Record<string, unknown>;
+	/** Anthropic Messages base URL; the SDK appends `/messages`. */
+	baseUrl: string;
+	/** Transport for the count POST (auth/signing lives here). */
+	fetch: typeof fetch;
+	/** Extra headers for the count POST (e.g. `x-api-key`). */
+	headers?: Record<string, string>;
+	signal?: AbortSignal;
+}
+
+/**
+ * Count input tokens against an Anthropic Messages-compatible
+ * `POST {baseUrl}/messages/count_tokens` (Copilot, Bedrock Mantle, umans). The
+ * Messages body is built by the same AI SDK Anthropic conversion the drivers use
+ * for `chat()` (captured, never sent), trimmed to the count fields, and posted
+ * through `fetch` with `anthropic-version: 2023-06-01` plus `headers`. Any
+ * failure resolves `null`.
+ */
+export async function countAnthropicMessagesTokens(
+	req: AnthropicMessagesCountRequest,
+): Promise<number | null> {
+	const { signal } = req;
+	if (signal?.aborted) return null;
+	const base = req.baseUrl.replace(/\/$/, "");
+	try {
+		const captured = await captureProviderRequest(
+			async (captureFetch) => {
+				const provider = createAnthropic({
+					apiKey: "bound-capture",
+					baseURL: base,
+					fetch: captureFetch,
+				});
+				const result = streamText({
+					model: provider.languageModel(req.modelId),
+					messages: req.messages,
+					allowSystemInMessages: true,
+					...(req.system && { system: req.system }),
+					...(req.tools && { tools: req.tools }),
+					...(req.maxOutputTokens && { maxOutputTokens: req.maxOutputTokens }),
+					...(req.toolChoice && req.tools && { toolChoice: req.toolChoice }),
+					maxRetries: 0,
+					onError: () => {},
+					...(signal && { abortSignal: signal }),
+					...(req.anthropicOptions && {
+						providerOptions: { anthropic: req.anthropicOptions as never },
+					}),
+				});
+				for await (const _ of result.fullStream) {
+					// drain: the capture sentinel ends the stream
+				}
+			},
+			(url) => new URL(url).pathname.endsWith("/messages"),
+		);
+		if (!captured || signal?.aborted) return null;
+		const body = toAnthropicCountTokensBody(captured.body);
+		if (!body) return null;
+		const headers = new Headers({
+			"content-type": "application/json",
+			accept: "application/json",
+			"anthropic-version": "2023-06-01",
+		});
+		const beta = captured.headers.get("anthropic-beta");
+		if (beta) headers.set("anthropic-beta", beta);
+		for (const [k, v] of Object.entries(req.headers ?? {})) headers.set(k, v);
+		const res = await req.fetch(`${base}/messages/count_tokens`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			...(signal && { signal }),
+		});
+		return await readTokenCount(res, "input_tokens");
+	} catch {
+		return null;
+	}
 }
 
 /** Read a non-negative integer field from a JSON response, or null. */

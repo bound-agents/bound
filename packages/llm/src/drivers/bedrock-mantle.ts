@@ -60,7 +60,13 @@ import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discove
 import { parseOpenAIModelsList } from "../catalog/discovery-fetch";
 import type { CreditStep } from "../fallback-credit";
 import type { DriverFallbackSupport } from "../fallback-policy";
-import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "../types";
+import type {
+	BackendCapabilities,
+	ChatParams,
+	CountTokensOptions,
+	LLMBackend,
+	StreamChunk,
+} from "../types";
 import { resolveAwsCredentials } from "./aws-credential-cache";
 import { floorAlwaysReasoningMaxTokens, isAlwaysReasoningModel } from "./bedrock-reasoning-guards";
 import {
@@ -86,9 +92,10 @@ import {
 	withEncryptedReasoningRetry,
 } from "./shared";
 import { createSigV4Fetch, type SigV4Credentials } from "./sigv4-fetch";
+import { anthropicCountTokensSupported, countAnthropicMessagesTokens } from "./token-count";
 
 /** SigV4 service name for the Bedrock mantle endpoint. */
-const MANTLE_SIGV4_SERVICE = "bedrock";
+export const MANTLE_SIGV4_SERVICE = "bedrock";
 
 const PROVIDER_NAME = "bedrock-mantle";
 
@@ -305,6 +312,10 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 	// region-root `/v1/models` endpoint without reaching into the AI SDK provider.
 	private readonly discoveryRegion: string;
 	private readonly discoveryFetch: typeof fetch;
+	// Anthropic Messages base on the mantle host for `countTokens()`. In anthropic
+	// mode it honors a `baseUrl` override; in openai_responses mode the override
+	// names the Responses surface, so the default mantle Anthropic base is used.
+	private readonly anthropicCountBaseUrl: string;
 	// Local, in-memory prompt-cache request-recovery state (R-MC14). Keyed per
 	// route (the model id this driver serves) and protocol field; never synced,
 	// never keyed across models. Remembers which cache fields this provider
@@ -392,6 +403,10 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		// The signing fetch is also the discovery transport: `discoverModels()`
 		// hits the region-root `/v1/models` endpoint with the same SigV4 credentials.
 		this.discoveryFetch = signedFetch;
+		this.anthropicCountBaseUrl =
+			config.providerMode === "anthropic"
+				? deriveMantleBaseUrlForMode(config.region, "anthropic", config.baseUrl)
+				: deriveMantleBaseUrlForMode(config.region, "anthropic");
 
 		if (config.providerMode === "anthropic") {
 			this.anthropicProvider = createAnthropic({
@@ -437,6 +452,47 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 
 	chat(params: ChatParams): AsyncIterable<StreamChunk> {
 		return bindAsyncIterable(context.active(), this.chatStream(params));
+	}
+
+	/**
+	 * Exact input-token count via Mantle's Anthropic
+	 * `POST /anthropic/v1/messages/count_tokens` (#408), SigV4-signed like the
+	 * data plane. Claude models only: Mantle answers 400/405 for other vendors, so
+	 * a non-Claude id resolves `null` without a network call. The Messages body is
+	 * built with the same bridge conversion the anthropic-mode `chat()` uses. Any
+	 * failure resolves `null`.
+	 */
+	async countTokens(params: ChatParams, options?: CountTokensOptions): Promise<number | null> {
+		const modelId = params.model || this.model;
+		if (!anthropicCountTokensSupported(modelId)) return null;
+		const signal = options?.signal ?? params.signal;
+		try {
+			const messages = toModelMessages(params.messages, {
+				cacheProvider: "anthropic",
+				cacheTtl: quantizeCacheTtl(params.cache_ttl),
+				resolveFileRef: params.resolveFileRef,
+				targetEnvelope: ANTHROPIC_ENVELOPE,
+				reasoningProviderOptions: "anthropic",
+				midConversationSystem: true,
+			});
+			const tools = toToolSet(params.tools);
+			return await countAnthropicMessagesTokens({
+				modelId,
+				messages,
+				...(params.system && { system: params.system }),
+				...(tools && { tools }),
+				...(params.tool_choice && { toolChoice: params.tool_choice }),
+				...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+				...(params.thinking?.type === "disabled" && {
+					anthropicOptions: { thinking: { type: "disabled" } },
+				}),
+				baseUrl: this.anthropicCountBaseUrl,
+				fetch: this.discoveryFetch,
+				...(signal && { signal }),
+			});
+		} catch {
+			return null;
+		}
 	}
 
 	private async *chatStream(params: ChatParams): AsyncIterable<StreamChunk> {
