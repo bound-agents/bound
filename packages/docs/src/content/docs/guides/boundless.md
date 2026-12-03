@@ -173,6 +173,7 @@ viewport keeps its height while a turn streams.
 | Jump back to the bottom | Click the `↓ N more lines` row |
 | Copy the last agent message | `Alt+y` |
 | Search the transcript | `Ctrl+F` |
+| Inspect Yard runs and aux agents | `Ctrl+O`, or click a Yard card |
 
 Plain `↑` / `↓` still recall input history, and printable keys still type into the input. While the
 view is at the bottom, new output scrolls into view. Scrolling up stops following and shows a
@@ -189,7 +190,25 @@ URL in the text copies as written. The activity line confirms with `Copied link 
 from a link still selects text.
 
 Running Yard cards render in the transcript at the point where their run started, next to the
-`yard` call, and stay there when the run finishes.
+`yard` call, and stay there when the run finishes. In fullscreen a card shows the first 8 program
+lines and the first 12 lines of its input and result. A `… +N more lines · Ctrl+O to inspect` row
+marks each cut.
+
+`Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector in place of the transcript.
+The list holds every Yard run in the session, each run's effects indented beneath it, and every
+`aux` invocation from this thread. Each row shows status, duration, and the aux thread ID.
+Aux invocations made outside a Yard are listed after the runs. `Enter` opens the selected entry in
+full:
+
+- a Yard run shows the whole highlighted program, input, every effect, result, and summary
+- an effect shows its status, timing, error, and output
+- an aux invocation also loads the aux thread's messages, starting with its instructions, and
+  reloads them every 2 seconds while the run is active
+
+Lifecycle events never carry an effect's arguments, so the inspector cannot show them for tool
+or `infer()` effects. `↑`/`↓` or `j`/`k` move and scroll, `PgUp`/`PgDn` page, `g`/`G` jump to
+either end, the mouse wheel scrolls, `n`/`p` step to the next or previous entry, and `Esc` goes
+back one level, from detail to the list and then out of the inspector.
 
 Dragging across the transcript highlights the span and copies the underlying raw message text on
 release, without inserting line breaks from terminal soft-wrapping and with message gutters,
@@ -287,9 +306,13 @@ reaching the transcript, while failed calls retain their diagnostic output.
 
 ## Follow Yard execution
 
-A running `yard` call renders as an inline card with a live execution graph showing sequential
-steps, parallel groups, and each step's running, done, or failed status. When the run finishes,
-the card moves into terminal scrollback alongside its program, input, and result.
+A running `yard` call renders as an inline card with a live execution view built from the run's
+lifecycle events. Effects that ran concurrently group under a `∥ parallel ×N` row. Sequential
+effects get one row each, and a nested `yard()` run indents beneath its effect. Each effect row
+shows a status glyph, an `aux · <name>`, `infer · <model>`, or tool label, its duration, and a
+one-line outcome: the error on failure, otherwise the summary or the start of the result. The
+header counts effects by status. When the run finishes, the card moves into terminal scrollback
+alongside its program, input, and result.
 With `--fullscreen`, running cards render at the position where the run started instead of below
 the transcript.
 

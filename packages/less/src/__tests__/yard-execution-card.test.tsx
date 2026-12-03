@@ -45,7 +45,7 @@ describe("YardExecutionCard", () => {
 		const { lastFrame } = render(React.createElement(YardExecutionCard, { tree, running: true }));
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("Yard · running · 2 effects");
-		expect(frame).toContain("aux:skeptic");
+		expect(frame).toContain("aux · skeptic");
 		expect(frame).toContain("infer · gpt-5.6-sol");
 		expect(frame).not.toContain("result ·");
 	});
@@ -77,7 +77,7 @@ describe("YardExecutionCard", () => {
 		expect(frame).not.toContain("// line 7");
 		expect(frame).toContain("+6 more lines");
 		// Graph still renders under the program within the shared budget.
-		expect(frame).toContain("aux:skeptic");
+		expect(frame).toContain("aux · skeptic");
 	});
 
 	it("renders the full program on the committed card", () => {
@@ -119,7 +119,7 @@ describe("YardExecutionCard", () => {
 		// Whole-run elapsed on the header (2m 27s).
 		expect(frame).toContain("2 effects · 2m 27s");
 		// Per-node elapsed on the aux row (2m 10.9s → "2m 11s").
-		expect(frame).toContain("aux:skeptic · 2m 11s");
+		expect(frame).toContain("aux · skeptic · 2m 11s");
 		// Nodes without both instants render no duration fragment.
 		expect(frame).toContain("infer · gpt-5.6-sol · provider error");
 	});
@@ -131,7 +131,7 @@ describe("YardExecutionCard", () => {
 		// (2-space indent from JSON.stringify) instead of a one-line `input ·`.
 		expect(frame).toContain("input");
 		expect(frame).toContain('"query": "yard"');
-		expect(frame).toContain("✓ aux:skeptic");
+		expect(frame).toContain("✓ aux · skeptic");
 		expect(frame).toContain("✗ infer · gpt-5.6-sol · provider error");
 		expect(frame).toContain("result");
 		expect(frame).toContain('"matches": 3');
@@ -333,6 +333,8 @@ describe("YardExecutionCard", () => {
 					seq: 1,
 					startSeq: 1,
 				},
+				// A real fan-out: every scout starts before any finishes, so all
+				// members share one concurrency wave.
 				...Array.from({ length: 6 }, (_, i) => ({
 					id: `scout-${i}`,
 					parentId: "root",
@@ -341,6 +343,8 @@ describe("YardExecutionCard", () => {
 						"failed" | "completed" | "started",
 					seq: 2 + i,
 					startSeq: 2 + i,
+					startedAt: `2026-12-03T10:00:0${i}.000Z`,
+					...(i < 4 ? { finishedAt: `2026-12-03T10:01:0${i}.000Z` } : {}),
 					...(i === 2 ? { summary: "aux failed: lint errors" } : {}),
 				})),
 				{
@@ -359,23 +363,29 @@ describe("YardExecutionCard", () => {
 		const frame = lastFrame() ?? "";
 		const rows = frame.split("\n");
 
+		// The concurrent members sit under one wave header.
+		const waveRow = rows.find((row) => row.includes("∥ parallel ×7"));
+		expect(waveRow).toBeDefined();
 		// One dense row for all six scouts: label ×6 + glyph cluster.
 		const groupRow = rows.find((row) => row.includes("×6"));
 		expect(groupRow).toBeDefined();
-		expect(groupRow).toContain("aux:test-matrix-scout");
+		expect(groupRow).toContain("aux · test-matrix-scout");
 		// Glyph cluster carries per-member state in dispatch order:
 		// 2 done, 1 failed, 1 done, 2 running.
 		expect(groupRow).toContain("✓✓✗✓◌◌");
+		// The group indents under the wave header.
+		expect((groupRow ?? "").indexOf("aux")).toBeGreaterThan((waveRow ?? "").indexOf("∥"));
 		// The failed member gets an indexed detail row with its summary.
 		const failRow = rows.find((row) => row.includes("#3"));
 		expect(failRow).toBeDefined();
 		expect(failRow).toContain("aux failed: lint errors");
 		// No per-member rows beyond the group + fail detail.
-		expect(rows.filter((row) => row.includes("aux:test-matrix-scout")).length).toBe(1);
+		expect(rows.filter((row) => row.includes("aux · test-matrix-scout")).length).toBe(1);
 		// The lone inference leaf stays an individual row.
 		expect(frame).toContain("infer · gpt-5.6-terra");
-		// Header counts every member.
+		// Header counts every member and tallies their status.
 		expect(frame).toContain("7 effects");
+		expect(frame).toContain("✓3 ✗1 ◌3");
 	});
 
 	// Live-card height guard (thread febfe45e): enough aux nodes made the
@@ -416,10 +426,11 @@ describe("YardExecutionCard", () => {
 			}),
 		);
 		const liveFrame = live.lastFrame() ?? "";
-		// 4 kept rows + 1 overflow line.
-		expect(liveFrame).toContain("tool-3");
-		expect(liveFrame).not.toContain("tool-4");
-		expect(liveFrame).toContain("+8 more effects");
+		// Wave header + 3 kept rows + 1 overflow line.
+		expect(liveFrame).toContain("∥ parallel ×12");
+		expect(liveFrame).toContain("tool-2");
+		expect(liveFrame).not.toContain("tool-3");
+		expect(liveFrame).toContain("+9 more effects");
 
 		// Committed card ignores the budget entirely.
 		const committed = render(
@@ -432,5 +443,134 @@ describe("YardExecutionCard", () => {
 		const committedFrame = committed.lastFrame() ?? "";
 		expect(committedFrame).toContain("tool-11");
 		expect(committedFrame).not.toContain("more effects");
+	});
+});
+
+// #406: in fullscreen the Inspector overlay holds the untruncated text, so
+// the card previews long sections with a Ctrl+O pointer instead of a dead-end
+// elide, shows each effect's concise outcome, and still renders whole in the
+// default <Static> mode (no inspector there).
+describe("YardExecutionCard — inspectable (fullscreen, #406)", () => {
+	const longProgram = `function* main(input) {\n${Array.from({ length: 20 }, (_, i) => `  // step ${i + 1}`).join("\n")}\n}`;
+	const inspectableTree: YardTreeSnapshot = {
+		...tree,
+		programPreview: longProgram,
+		nodes: [
+			tree.nodes[0],
+			{
+				...tree.nodes[1],
+				startedAt: "2026-12-03T10:00:00.000Z",
+				finishedAt: "2026-12-03T10:00:04.000Z",
+				resultPreview: '{"verdict":"ship it"}',
+			},
+			tree.nodes[2],
+		],
+	};
+
+	it("previews the program head with an inspect pointer and a header hint", () => {
+		const { lastFrame } = render(
+			React.createElement(YardExecutionCard, {
+				tree: inspectableTree,
+				terminalColumns: 100,
+				inspectable: true,
+			}),
+		);
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("[Ctrl+O to inspect]");
+		expect(frame).toContain("// step 7");
+		expect(frame).not.toContain("// step 8");
+		expect(frame).toContain("+14 more lines · Ctrl+O to inspect");
+	});
+
+	it("keeps rendering the whole program when not inspectable (<Static> mode)", () => {
+		const { lastFrame } = render(
+			React.createElement(YardExecutionCard, { tree: inspectableTree, terminalColumns: 100 }),
+		);
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("// step 20");
+		expect(frame).not.toContain("Ctrl+O");
+	});
+
+	it("shows per-effect status, duration, result preview, and error snippet", () => {
+		const { lastFrame } = render(
+			React.createElement(YardExecutionCard, {
+				tree: inspectableTree,
+				terminalColumns: 120,
+				inspectable: true,
+			}),
+		);
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("✓ aux · skeptic · 4.0s");
+		expect(frame).toContain('→ {"verdict":"ship it"}');
+		expect(frame).toContain("✗ infer · gpt-5.6-sol · provider error");
+		expect(frame).toContain("✓1 ✗1");
+	});
+
+	it("clamps long payloads on an inspectable card with a pointer", () => {
+		const big: YardTreeSnapshot = {
+			...tree,
+			resultPreview: JSON.stringify(
+				Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`k${i}`, i])),
+			),
+		};
+		const { lastFrame } = render(
+			React.createElement(YardExecutionCard, {
+				tree: big,
+				terminalColumns: 100,
+				inspectable: true,
+			}),
+		);
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain('"k0": 0');
+		expect(frame).not.toContain('"k29": 29');
+		expect(frame).toMatch(/\+\d+ more lines · Ctrl\+O to inspect/);
+	});
+
+	it("renders sequential siblings as separate rows and overlapping ones as a wave", () => {
+		const waves: YardTreeSnapshot = {
+			traceId: "t",
+			runId: "root",
+			phase: "completed",
+			nodes: [
+				{
+					id: "root",
+					parentId: null,
+					node: { kind: "run", depth: 0 },
+					phase: "completed",
+					seq: 1,
+					startSeq: 1,
+				},
+				{
+					id: "a",
+					parentId: "root",
+					node: { kind: "tool", name: "boundless_search" },
+					phase: "completed",
+					seq: 2,
+					startSeq: 2,
+					startedAt: "2026-12-03T10:00:00.000Z",
+					finishedAt: "2026-12-03T10:00:01.000Z",
+				},
+				...["x", "y"].map((name, i) => ({
+					id: name,
+					parentId: "root",
+					node: { kind: "tool" as const, name: `aux:${name}` },
+					phase: "completed" as const,
+					seq: 3 + i,
+					startSeq: 3 + i,
+					startedAt: "2026-12-03T10:00:02.000Z",
+					finishedAt: `2026-12-03T10:00:0${5 + i}.000Z`,
+				})),
+			],
+		};
+		const { lastFrame } = render(
+			React.createElement(YardExecutionCard, { tree: waves, terminalColumns: 100 }),
+		);
+		const rows = (lastFrame() ?? "").split("\n");
+		expect(rows.find((r) => r.includes("boundless_search"))).toContain("├─");
+		const wave = rows.find((r) => r.includes("∥ parallel ×2"));
+		expect(wave).toContain("└─");
+		expect(wave).toContain("3.0s–4.0s");
+		expect(rows.find((r) => r.includes("aux · x"))).toContain("├─");
+		expect(rows.find((r) => r.includes("aux · y"))).toContain("└─");
 	});
 });

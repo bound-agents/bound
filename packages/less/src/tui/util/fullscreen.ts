@@ -137,19 +137,25 @@ export function isYankKey(input: string, key: ScrollKeyLike): boolean {
 	return Boolean(key.meta) && !key.ctrl && input === "y";
 }
 
+/** Ctrl+O opens the fullscreen Yard/aux Inspector overlay (#406). */
+export function isInspectorKey(input: string, key: ScrollKeyLike): boolean {
+	return Boolean(key.ctrl) && !key.meta && input === "o";
+}
+
 /**
  * Whether fullscreen owns this keypress — TextInput's `shouldIgnoreInput`
  * predicate in fullscreen mode, so a wheel tick or scroll chord never edits
  * the draft. Non-wheel mouse reports (clicks, drags) are claimed too: with
  * tracking on they would otherwise leak into the input as text. Ctrl+F
- * (search) and Alt+y (yank) belong to the viewport as well.
+ * (search), Alt+y (yank), and Ctrl+O (inspector) belong to the viewport too.
  */
 export function isFullscreenReservedInput(input: string, key: ScrollKeyLike): boolean {
 	return (
 		parseSgrMouse(input) !== null ||
 		classifyScrollKey(input, key) !== null ||
 		isSearchKey(input, key) ||
-		isYankKey(input, key)
+		isYankKey(input, key) ||
+		isInspectorKey(input, key)
 	);
 }
 

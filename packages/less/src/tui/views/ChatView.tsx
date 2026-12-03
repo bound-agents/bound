@@ -39,7 +39,9 @@ import {
 	TextInput,
 	ToolCallCard,
 	YardExecutionCard,
+	YardInspectorOverlay,
 } from "../components";
+import { useAuxRuns } from "../hooks/useAuxRuns";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
 import { useTerminalSize } from "../hooks/useTerminalSize";
@@ -52,6 +54,7 @@ import {
 	classifyScrollKey,
 	isFollowRowClick,
 	isFullscreenReservedInput,
+	isInspectorKey,
 	isPlainClick,
 	isSearchKey,
 	isYankKey,
@@ -126,6 +129,7 @@ import {
 	type ViewportState,
 	viewportWindow,
 } from "../util/viewport";
+import { buildYardInspectorEntries, yardProgramsByToolCall } from "../util/yard-inspector";
 
 /**
  * Slash-command palette for the input's completion menu. Kept adjacent to
@@ -487,6 +491,7 @@ export function ChatView({
 		}>
 	>([]);
 	const yardExecutions = useYardExecutions(client, threadId);
+	const auxRuns = useAuxRuns(client, threadId);
 	const { columns: termColumns, rows: termRows } = useTerminalSize();
 	// The oldest live Yard run on this thread anchors the processing spinner:
 	// a scatter-gather run works for minutes while the generic "Thinking"
@@ -608,9 +613,10 @@ export function ChatView({
 
 	// Fullscreen renders in-flight tool cards and streaming tool inputs inside
 	// the viewport (#396) through renderToString, which snapshots their elapsed
-	// counters and spinner frames. A 1 s tick in their signatures re-renders
-	// them while any are active, and a ref tracks each streaming input's start
-	// time so its elapsed counter advances across snapshots instead of staying 0s.
+	// counters and spinner frames. An 80ms tick (matching Spinner's
+	// FRAME_INTERVAL_MS) keeps their braille spinners animating at the same
+	// cadence as the bottom activity spinner, and a ref tracks each streaming
+	// input's start time so its elapsed counter advances across snapshots.
 	const streamingStartTimesRef = useRef(new Map<string, number>());
 	const activeInputIds = new Set(visibleStreamingInputs.map((i) => i.id));
 	for (const input of visibleStreamingInputs) {
@@ -626,7 +632,7 @@ export function ChatView({
 		fullscreen && (visibleInFlight.length > 0 || visibleStreamingInputs.length > 0);
 	useEffect(() => {
 		if (!hasLiveTools) return;
-		const timer = setInterval(() => setLiveTick((n) => n + 1), 1_000);
+		const timer = setInterval(() => setLiveTick((n) => n + 1), 80);
 		return () => clearInterval(timer);
 	}, [hasLiveTools]);
 
@@ -669,6 +675,7 @@ export function ChatView({
 							tree={item.snapshot}
 							running={item.running}
 							terminalColumns={transcriptColumns}
+							inspectable
 						/>
 					),
 				};
@@ -946,6 +953,34 @@ export function ChatView({
 			? Math.min(Math.max(search.active, 0), searchMatches.length - 1)
 			: -1;
 
+	// Yard/aux Inspector overlay (#406): Ctrl+O, or a click on a Yard card.
+	// `initialKey` preselects an entry and opens straight into its detail.
+	const [inspector, setInspector] = useState<{ initialKey: string | null } | null>(null);
+	const inspectorOpen = fullscreen && inspector !== null;
+	// Running durations in the overlay advance on this clock while it's open.
+	const [inspectorTick, setInspectorTick] = useState(0);
+	useEffect(() => {
+		if (!inspectorOpen) return;
+		const timer = setInterval(() => setInspectorTick((n) => n + 1), 1_000);
+		return () => clearInterval(timer);
+	}, [inspectorOpen]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: inspectorTick refreshes live durations
+	const inspectorEntries = useMemo(
+		() =>
+			inspectorOpen
+				? buildYardInspectorEntries(
+						[
+							...yardExecutions.completed.map((tree) => ({ tree, running: false })),
+							...yardExecutions.live.map((tree) => ({ tree, running: true })),
+						],
+						auxRuns,
+						Date.now(),
+						yardProgramsByToolCall(messages),
+					)
+				: [],
+		[inspectorOpen, yardExecutions, auxRuns, messages, inspectorTick],
+	);
+
 	// Plain-click targets (#398): the press cell and whether a drag left it.
 	const pressRef = useRef<CellPoint | null>(null);
 	const pressMovedRef = useRef(false);
@@ -958,8 +993,16 @@ export function ChatView({
 				return true;
 			}
 			if (y < 1 || y > win.visible.length) return false;
-			const url = linkAtColumn(win.visible[y - 1].text, x - 1);
-			if (!url) return false;
+			const clicked = win.visible[y - 1];
+			const url = linkAtColumn(clicked.text, x - 1);
+			if (!url) {
+				// A click on a Yard card opens the inspector on that run (#406).
+				if (clicked.itemKey.startsWith("yard:")) {
+					setInspector({ initialKey: clicked.itemKey });
+					return true;
+				}
+				return false;
+			}
 			const shown = url.length > 60 ? `${url.slice(0, 59)}…` : url;
 			copyText(url, `Copied link ${shown}`);
 			return true;
@@ -1067,9 +1110,9 @@ export function ChatView({
 	// Mouse (primary scroll + drag-to-select): reports arrive from the
 	// fullscreen stdin proxy, never through useInput (Ink drops key-less CSI).
 	useEffect(() => {
-		if (!fullscreen || !active) return;
+		if (!fullscreen || !active || inspectorOpen) return;
 		return onFullscreenMouse(handleMouseEvents);
-	}, [fullscreen, active, handleMouseEvents]);
+	}, [fullscreen, active, inspectorOpen, handleMouseEvents]);
 	useInput(
 		(input, key) => {
 			const lines = fullscreenLinesRef.current;
@@ -1084,6 +1127,11 @@ export function ChatView({
 				setSearch(searchRef.current ?? { query: "", active: -1 });
 				return;
 			}
+			if (isInspectorKey(input, key)) {
+				setSearch(null);
+				setInspector({ initialKey: null });
+				return;
+			}
 			if (isYankKey(input, key)) {
 				copyText(lastAssistantText(committedRef.current));
 				return;
@@ -1094,7 +1142,7 @@ export function ChatView({
 			const action = classifyScrollKey(input, key);
 			if (action) setViewport((v) => applyScrollAction(v, action, lines, height));
 		},
-		{ isActive: fullscreen && active },
+		{ isActive: fullscreen && active && !inspectorOpen },
 	);
 	// Account for the rounded input frame: 2 cols of border + 2 cols of
 	// paddingX={1} + 2 cols of "❯ " prompt = 6 cols of chrome around the
@@ -1575,7 +1623,7 @@ export function ChatView({
 							return handleSubmit(value);
 						}}
 						columns={inputColumns}
-						hasFocus={!overlayCapturingInput && !(fullscreen && search !== null)}
+						hasFocus={!overlayCapturingInput && !(fullscreen && search !== null) && !inspectorOpen}
 						history={inputHistory}
 						completions={CHAT_SLASH_COMPLETIONS}
 						onPasteImage={handlePasteImage}
@@ -1601,7 +1649,12 @@ export function ChatView({
 					{ keys: "/help", label: "more" },
 					{ keys: "/model", label: "switch model" },
 					{ keys: "/attach", label: "switch thread" },
-					...(fullscreen ? [{ keys: "Ctrl-F", label: "find" }] : []),
+					...(fullscreen
+						? [
+								{ keys: "Ctrl-F", label: "find" },
+								{ keys: "Ctrl-O", label: "inspect yard/aux" },
+							]
+						: []),
 					{ keys: "Esc", label: "clear input" },
 					{ keys: "Ctrl-C", label: "exit" },
 				]}
@@ -1627,26 +1680,38 @@ export function ChatView({
 		return (
 			<Box flexDirection="column" height={frameRows} overflow="hidden">
 				<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
-					{win.visible.map((line, i) => {
-						const text = paint(line, win.top + i);
-						if (!scrollbar) {
+					{inspectorOpen ? (
+						<YardInspectorOverlay
+							key={inspector?.initialKey ?? "inspector"}
+							entries={inspectorEntries}
+							client={client}
+							width={termColumns}
+							height={viewportHeight}
+							initialKey={inspector?.initialKey ?? null}
+							onClose={() => setInspector(null)}
+						/>
+					) : null}
+					{!inspectorOpen &&
+						win.visible.map((line, i) => {
+							const text = paint(line, win.top + i);
+							if (!scrollbar) {
+								return (
+									// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
+									<Text key={win.top + i} wrap="truncate">
+										{text.length > 0 ? text : " "}
+									</Text>
+								);
+							}
 							return (
 								// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-								<Text key={win.top + i} wrap="truncate">
-									{text.length > 0 ? text : " "}
-								</Text>
-							);
-						}
-						return (
-							// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-							<Box key={win.top + i} flexDirection="row">
-								<Box width={transcriptColumns} flexShrink={0}>
-									<Text wrap="truncate">{text.length > 0 ? text : " "}</Text>
+								<Box key={win.top + i} flexDirection="row">
+									<Box width={transcriptColumns} flexShrink={0}>
+										<Text wrap="truncate">{text.length > 0 ? text : " "}</Text>
+									</Box>
+									<Text dimColor>{scrollbar[i]}</Text>
 								</Box>
-								<Text dimColor>{scrollbar[i]}</Text>
-							</Box>
-						);
-					})}
+							);
+						})}
 				</Box>
 				<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
 					{!win.pinned && (

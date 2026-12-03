@@ -1,0 +1,383 @@
+import { describe, expect, it, vi } from "bun:test";
+import type { Message } from "@bound/shared";
+import { render } from "ink-testing-library";
+import React from "react";
+import { YardInspectorOverlay } from "../tui/components/YardInspectorOverlay";
+import { type AuxRun, reduceAuxCompleted, reduceAuxStarted } from "../tui/hooks/useAuxRuns";
+import {
+	EMPTY_YARD_STATE,
+	reduceYardExecution,
+	type YardTreeSnapshot,
+} from "../tui/hooks/useYardExecutions";
+import { isFullscreenReservedInput, isInspectorKey } from "../tui/util/fullscreen";
+import {
+	buildYardInspectorDetailRows,
+	buildYardInspectorEntries,
+	yardProgramsByToolCall,
+} from "../tui/util/yard-inspector";
+import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
+
+const tick = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+const NOW = Date.parse("2026-12-03T10:05:00.000Z");
+
+const LONG_INSTRUCTIONS = Array.from({ length: 40 }, (_, i) => `instruction line ${i + 1}`).join(
+	"\n",
+);
+const LONG_PROGRAM = `function* main() {\n${Array.from({ length: 30 }, (_, i) => `  // stage ${i + 1}`).join("\n")}\n}`;
+
+const tree: YardTreeSnapshot = {
+	traceId: "trace-1",
+	runId: "run-1",
+	phase: "completed",
+	programPreview: LONG_PROGRAM,
+	inputPreview: '{"goal":"audit"}',
+	resultPreview: '{"ok":true}',
+	startedAt: "2026-12-03T10:00:00.000Z",
+	finishedAt: "2026-12-03T10:02:00.000Z",
+	nodes: [
+		{
+			id: "run-1",
+			parentId: null,
+			node: { kind: "run", depth: 0 },
+			phase: "completed",
+			seq: 1,
+			startSeq: 1,
+		},
+		{
+			id: "aux-node",
+			parentId: "run-1",
+			node: { kind: "tool", name: "aux:reviewer" },
+			phase: "completed",
+			seq: 2,
+			startSeq: 2,
+			startedAt: "2026-12-03T10:00:01.000Z",
+			finishedAt: "2026-12-03T10:01:01.000Z",
+			inputPreview: JSON.stringify({ name: "reviewer", instructions: LONG_INSTRUCTIONS }),
+			resultPreview: "REVIEW-RESULT-TEXT",
+		},
+		{
+			id: "tool-node",
+			parentId: "run-1",
+			node: { kind: "tool", name: "boundless_bash" },
+			phase: "failed",
+			seq: 3,
+			startSeq: 3,
+			summary: "exit 2: boom",
+		},
+	],
+};
+
+const auxRuns: AuxRun[] = [
+	{
+		threadId: "aaaaaaaa-1111-2222-3333-444444444444",
+		agentName: "reviewer",
+		background: false,
+		startedAt: NOW - 240_000,
+		finishedAt: NOW - 180_000,
+	},
+	{ threadId: "bbbbbbbb-5555", agentName: "scout", background: true, startedAt: NOW - 10_000 },
+];
+
+const auxMessages: Message[] = Array.from({ length: 30 }, (_, i) => ({
+	id: `am${i}`,
+	thread_id: auxRuns[0].threadId,
+	role: i % 2 === 0 ? "user" : "assistant",
+	content: `AUX-MESSAGE-${i}`,
+	model_id: null,
+	tool_name: null,
+	created_at: `2026-12-03T10:00:${String(i).padStart(2, "0")}.000Z`,
+	modified_at: null,
+	host_origin: "h",
+	deleted: 0,
+})) as unknown as Message[];
+
+describe("aux run reducers (#406)", () => {
+	it("tracks started/completed runs for the viewed parent only, once each", () => {
+		let runs = reduceAuxStarted(
+			[],
+			{ thread_id: "c1", parent_thread_id: "p", agent_name: "impl", call_id: "tu1" },
+			"p",
+			100,
+		);
+		runs = reduceAuxStarted(
+			runs,
+			{ thread_id: "c1", parent_thread_id: "p", agent_name: "impl" },
+			"p",
+			200,
+		);
+		runs = reduceAuxStarted(
+			runs,
+			{ thread_id: "c2", parent_thread_id: "other", agent_name: "x" },
+			"p",
+			300,
+		);
+		expect(runs).toHaveLength(1);
+		expect(runs[0]).toMatchObject({
+			threadId: "c1",
+			agentName: "impl",
+			callId: "tu1",
+			startedAt: 100,
+		});
+		runs = reduceAuxCompleted(runs, { thread_id: "c1", parent_thread_id: "p" }, "p", 500);
+		expect(runs[0].finishedAt).toBe(500);
+		expect(reduceAuxCompleted(runs, { thread_id: "c1", parent_thread_id: "p" }, "p", 900)).toBe(
+			runs,
+		);
+	});
+
+	it("keeps per-effect input/result previews from lifecycle events", () => {
+		let state = reduceYardExecution(EMPTY_YARD_STATE, {
+			thread_id: "t",
+			trace_id: "tr",
+			run_id: "r",
+			node_id: "r",
+			parent_id: null,
+			seq: 1,
+			phase: "started",
+			node: { kind: "run", depth: 0 },
+		});
+		state = reduceYardExecution(state, {
+			thread_id: "t",
+			trace_id: "tr",
+			run_id: "r",
+			node_id: "n",
+			parent_id: "r",
+			seq: 2,
+			phase: "started",
+			node: { kind: "tool", name: "aux:x" },
+			input_preview: '{"instructions":"do it"}',
+		});
+		state = reduceYardExecution(state, {
+			thread_id: "t",
+			trace_id: "tr",
+			run_id: "r",
+			node_id: "n",
+			parent_id: "r",
+			seq: 3,
+			phase: "completed",
+			node: { kind: "tool", name: "aux:x" },
+			result_preview: "done",
+		});
+		const node = state.live.get("tr")?.nodes.find((n) => n.id === "n");
+		expect(node?.inputPreview).toBe('{"instructions":"do it"}');
+		expect(node?.resultPreview).toBe("done");
+	});
+});
+
+describe("buildYardInspectorEntries (#406)", () => {
+	it("lists Yards, their effects, matched aux threads, and standalone aux runs", () => {
+		const entries = buildYardInspectorEntries([{ tree, running: false }], auxRuns, NOW);
+		expect(entries.map((e) => e.kind)).toEqual(["yard", "node", "node", "aux"]);
+		expect(entries[0].label).toContain("Yard · completed · 2/2 effects · 2m 0s");
+		expect(entries[1].label).toContain("aux · reviewer · 1m 0s · thread aaaaaaaa");
+		expect(entries[1].auxRun?.threadId).toBe(auxRuns[0].threadId);
+		expect(entries[2].label).toContain("boundless_bash · exit 2: boom");
+		expect(entries[3].label).toContain(
+			"aux · scout · running · 10.0s · thread bbbbbbbb · background",
+		);
+	});
+
+	it("builds untruncated detail rows: whole program, full args, and aux thread messages", () => {
+		const entries = buildYardInspectorEntries([{ tree, running: false }], auxRuns, NOW);
+		const text = (rows: ReturnType<typeof buildYardInspectorDetailRows>) =>
+			rows.map((r) => r.map((t) => t.content).join("")).join("\n");
+		const yard = text(buildYardInspectorDetailRows(entries[0], 80, undefined, NOW));
+		expect(yard).toContain("// stage 30");
+		expect(yard).toContain("✗ boundless_bash · exit 2: boom");
+		const node = text(
+			buildYardInspectorDetailRows(entries[1], 80, { messages: auxMessages.slice(0, 2) }, NOW),
+		);
+		expect(node).toContain("instruction line 40");
+		expect(node).toContain("REVIEW-RESULT-TEXT");
+		expect(node).toContain(`thread id: ${auxRuns[0].threadId}`);
+		expect(node).toContain("AUX-MESSAGE-1");
+		const loading = text(buildYardInspectorDetailRows(entries[3], 80, undefined, NOW));
+		expect(loading).toContain("loading aux thread messages");
+	});
+
+	it("reads the whole program from the persisted yard tool_call row, past the 4,000-char preview", () => {
+		const full = `function* main() {\n${"  // filler line\n".repeat(400)}  return "PROGRAM-TAIL-MARKER";\n}`;
+		expect(full.length).toBeGreaterThan(4000);
+		const preview = `${full.slice(0, 4000)}…`;
+		const longTree: YardTreeSnapshot = { ...tree, toolCallId: "tu-yard", programPreview: preview };
+		const toolCall = {
+			...auxMessages[0],
+			id: "tc1",
+			role: "tool_call",
+			content: JSON.stringify([
+				{ type: "tool_use", id: "tu-other", name: "boundless_bash", input: { command: "ls" } },
+				{ type: "tool_use", id: "tu-yard", name: "yard", input: { program: full } },
+			]),
+		} as unknown as Message;
+		const programs = yardProgramsByToolCall([auxMessages[0], toolCall]);
+		expect([...programs.keys()]).toEqual(["tu-yard"]);
+		const text = (rows: ReturnType<typeof buildYardInspectorDetailRows>) =>
+			rows.map((r) => r.map((t) => t.content).join("")).join("\n");
+		const [withRow] = buildYardInspectorEntries(
+			[{ tree: longTree, running: false }],
+			[],
+			NOW,
+			programs,
+		);
+		expect(text(buildYardInspectorDetailRows(withRow, 80, undefined, NOW))).toContain(
+			"PROGRAM-TAIL-MARKER",
+		);
+		// No persisted row: fall back to the preview.
+		const [noRow] = buildYardInspectorEntries([{ tree: longTree, running: false }], [], NOW);
+		const fallback = text(buildYardInspectorDetailRows(noRow, 80, undefined, NOW));
+		expect(fallback).toContain("// filler line");
+		expect(fallback).not.toContain("PROGRAM-TAIL-MARKER");
+	});
+});
+
+describe("YardInspectorOverlay (#406)", () => {
+	function renderOverlay(onClose = vi.fn()) {
+		const listMessages = vi.fn(async () => auxMessages);
+		const entries = buildYardInspectorEntries([{ tree, running: false }], auxRuns, NOW);
+		const r = render(
+			React.createElement(YardInspectorOverlay, {
+				entries,
+				client: { listMessages } as never,
+				width: 90,
+				height: 16,
+				onClose,
+				initialKey: null,
+				now: () => NOW,
+			}),
+		);
+		return { ...r, listMessages, onClose };
+	}
+
+	it("opens on the newest entry, navigates, and walks back out with Esc", async () => {
+		const { lastFrame, stdin, onClose, unmount } = renderOverlay();
+		await tick();
+		expect(lastFrame()).toContain("Yard & aux inspector — 4 entries");
+		expect(lastFrame()).toMatch(/❯ .*aux · scout/);
+		stdin.write("k");
+		await tick();
+		stdin.write("k");
+		await tick();
+		expect(lastFrame()).toMatch(/❯ .*aux · reviewer/);
+		stdin.write("\r");
+		await tick();
+		expect(lastFrame()).toContain("instructions / args");
+		expect(lastFrame()).toContain("(2/4)");
+		stdin.write("\u001B");
+		await tick();
+		expect(lastFrame()).toContain("Enter open");
+		stdin.write("\u001B");
+		await tick();
+		expect(onClose).toHaveBeenCalled();
+		unmount();
+	});
+
+	it("scrolls untruncated aux detail and fetches the aux thread's messages", async () => {
+		const { lastFrame, stdin, listMessages, unmount } = renderOverlay();
+		await tick();
+		stdin.write("k");
+		await tick();
+		stdin.write("k");
+		await tick();
+		stdin.write("\r");
+		await tick();
+		expect(listMessages).toHaveBeenCalledWith(auxRuns[0].threadId);
+		expect(lastFrame()).not.toContain("instruction line 40");
+		expect(lastFrame()).toMatch(/↓ \d+ more/);
+		stdin.write("\u001B[6~"); // PgDn
+		await tick();
+		expect(lastFrame()).toMatch(/↑ \d+ more/);
+		stdin.write("G");
+		await tick();
+		expect(lastFrame()).toContain("AUX-MESSAGE-29");
+		stdin.write("g");
+		await tick();
+		stdin.write("j");
+		await tick();
+		expect(lastFrame()).toContain("↑ 1 more");
+		// n steps to the next entry without leaving the detail.
+		stdin.write("n");
+		await tick();
+		expect(lastFrame()).toContain("(3/4)");
+		expect(lastFrame()).toContain("exit 2: boom");
+		unmount();
+	});
+});
+
+describe("ChatView --fullscreen inspector (#406)", () => {
+	it("Ctrl+O is reserved from the input", () => {
+		expect(isInspectorKey("o", { ctrl: true })).toBe(true);
+		expect(isFullscreenReservedInput("o", { ctrl: true })).toBe(true);
+		expect(isInspectorKey("o", {})).toBe(false);
+	});
+
+	it("opens the overlay with Ctrl+O, shows the Yard run, and closes with Esc", async () => {
+		const listeners = new Map<string, Set<(e: unknown) => void>>();
+		const client = {
+			on: vi.fn((ch: string, fn: (e: unknown) => void) => {
+				if (!listeners.has(ch)) listeners.set(ch, new Set());
+				listeners.get(ch)?.add(fn);
+			}),
+			off: vi.fn((ch: string, fn: (e: unknown) => void) => listeners.get(ch)?.delete(fn)),
+			listMessages: vi.fn(async () => []),
+		} as unknown as ChatViewProps["client"];
+		const emit = (ch: string, e: unknown) => {
+			for (const fn of listeners.get(ch) ?? []) fn(e);
+		};
+		const props: ChatViewProps = {
+			client,
+			threadId: "thread-123",
+			model: "m",
+			connectionState: "connected",
+			cwd: "/tmp/w",
+			commitHash: "sha",
+			messages: [],
+			inFlightTools: new Map(),
+			mcpServerCount: 0,
+			bannerMessage: null,
+			bannerType: null,
+			ctrlCHint: null,
+			isProcessing: false,
+			onModelChange: vi.fn(),
+			onModelPicker: vi.fn(),
+			onAttachThread: vi.fn(),
+			onMcpView: vi.fn(),
+			onInspect: vi.fn(),
+			onClear: vi.fn(),
+			onBannerDismiss: vi.fn(),
+			onSendMessage: vi.fn(),
+			fullscreen: true,
+		};
+		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
+		await tick();
+		emit("yard:execution", {
+			thread_id: "thread-123",
+			trace_id: "tr-9",
+			run_id: "r9",
+			node_id: "r9",
+			parent_id: null,
+			seq: 1,
+			phase: "started",
+			node: { kind: "run", depth: 0 },
+			program_preview: "function* main() { yield 1; }",
+		});
+		emit("aux:started", {
+			thread_id: "aux-thread-77",
+			parent_thread_id: "thread-123",
+			agent_name: "solo",
+		});
+		await tick();
+		expect(lastFrame()).toContain("[Ctrl+O to inspect]");
+		stdin.write("\u000F");
+		await tick();
+		const open = lastFrame() ?? "";
+		expect(open).toContain("Yard & aux inspector — 2 entries");
+		expect(open).toContain("Yard · running");
+		expect(open).toContain("aux · solo · running");
+		// The draft never received the chord.
+		expect(open).not.toContain("\u000F");
+		stdin.write("\u001B");
+		await tick();
+		expect(lastFrame()).not.toContain("Yard & aux inspector");
+		unmount();
+	});
+});
