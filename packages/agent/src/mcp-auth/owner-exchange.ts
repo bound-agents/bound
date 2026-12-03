@@ -236,6 +236,14 @@ export async function consumeHandoff(
 		// saveBundle unions scopes on write, so a resolution never narrows a
 		// previously-held grant (R-MO20 custody clause).
 		await deps.store.saveBundle(payload.server_name, bundle);
+		// R-MO19/R-MO25: cache the DCR client_id under the validated issuer so
+		// future token refreshes (including after a daemon restart) authenticate
+		// with the same client identity that minted the refresh token.
+		if (!config.clientId) {
+			await deps.store.saveRegistration(asMetadata.issuer, {
+				clientId: clientInformation.client_id,
+			});
+		}
 		// Union what the store now holds for the resolved row's granted_scopes.
 		const persisted = deps.store.getBundle(payload.server_name);
 		const grantedScopes = persisted?.scopes ?? scopes;

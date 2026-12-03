@@ -205,6 +205,23 @@ describe("buildOwnerRefreshFn", () => {
 		if (!result.ok) expect(result.error.kind).toBe("transient");
 	});
 
+	it("falls back to a cached DCR registration when config omits clientId", async () => {
+		const refresh = buildOwnerRefreshFn(
+			"srv",
+			() => ownerConfig({ clientId: undefined, clientSecret: undefined }),
+			makeFetchStub(),
+			(issuer) => (issuer === AS_ORIGIN ? { clientId: "dcr-client-99" } : null),
+		);
+		const result = await refresh({
+			accessToken: "stale",
+			refreshToken: "rt-123",
+			scopes: "read",
+			accessTokenExpiresAt: 0,
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) expect(result.value.accessToken).toBe("rotated-at");
+	});
+
 	it("classifies a terminal token-endpoint error as lost_grant", async () => {
 		const refresh = buildOwnerRefreshFn(
 			"srv",

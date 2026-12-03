@@ -154,6 +154,18 @@ describe("consumeHandoff exchange success (R-MO20)", () => {
 		expect(bundle?.scopes.split(" ").sort()).toEqual(["read", "write"]);
 		expect(reconnected).toBe("srv");
 	});
+
+	it("persists the DCR client_id under the validated issuer when config omits clientId", async () => {
+		const id = seedPending("srv");
+		const outcome = await consumeHandoff(db, codeHandoff(id, { client_id: "dcr-client-99" }), {
+			siteId: SITE,
+			store,
+			resolveConfig: () => ownerConfig({ clientId: undefined, clientSecret: undefined }),
+			fetchFn: makeFetchStub(),
+		});
+		expect(outcome.kind).toBe("resolved");
+		expect(store.getRegistration(AS_ORIGIN)).toEqual({ clientId: "dcr-client-99" });
+	});
 });
 
 describe("consumeHandoff idempotency + validation (R-MO20)", () => {

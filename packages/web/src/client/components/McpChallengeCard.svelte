@@ -59,6 +59,13 @@
 
 	$effect(() => {
 		void load();
+		const onUpdated = () => {
+			void load();
+		};
+		client.on("mcp_challenges:updated", onUpdated);
+		return () => {
+			client.off("mcp_challenges:updated", onUpdated);
+		};
 	});
 </script>
 

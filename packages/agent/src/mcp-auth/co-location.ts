@@ -12,6 +12,7 @@ import { canonicalResource } from "./resolver";
 import {
 	bundleFromStoredTokens,
 	classifyTokenEndpointError,
+	type McpClientRegistration,
 	type McpTokenBundle,
 	type McpTokenStore,
 	type RefreshError,
@@ -57,6 +58,7 @@ export function buildOwnerRefreshFn(
 	serverName: string,
 	resolveConfig: (name: string) => CoLocationServerConfig | null,
 	fetchFn: typeof globalThis.fetch = globalThis.fetch,
+	getRegistration?: (issuer: string) => McpClientRegistration | null,
 ): RefreshFn {
 	return async (bundle: McpTokenBundle): Promise<Result<McpTokenBundle, RefreshError>> => {
 		const config = resolveConfig(serverName);
@@ -93,11 +95,12 @@ export function buildOwnerRefreshFn(
 				detail: `insecure token endpoint: ${e instanceof Error ? e.message : String(e)}`,
 			});
 		}
+		const cachedClientId = getRegistration?.(asMetadata.issuer)?.clientId;
 		const clientInformation: OAuthClientInformationMixed = config.clientId
 			? config.clientSecret
 				? { client_id: config.clientId, client_secret: config.clientSecret }
 				: { client_id: config.clientId }
-			: { client_id: "" };
+			: { client_id: cachedClientId ?? "" };
 		if (!clientInformation.client_id) {
 			return err({ kind: "transient", detail: `no client_id configured for ${serverName}` });
 		}
@@ -153,7 +156,9 @@ export async function getCoLocationAccessToken(
 	if (!resolveConfig(serverName)) return { ok: false, error: { kind: "not_oauth" } };
 	const result = await store.getValidAccessToken(
 		serverName,
-		buildOwnerRefreshFn(serverName, resolveConfig, fetchFn),
+		buildOwnerRefreshFn(serverName, resolveConfig, fetchFn, (issuer) =>
+			store.getRegistration(issuer),
+		),
 	);
 	if (result.ok) return { ok: true, value: result.value };
 	return { ok: false, error: result.error };
