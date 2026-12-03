@@ -4,6 +4,10 @@
  * Creates minimal config files in a temp directory and starts the server
  * with an in-memory database.
  *
+ * Set BOUND_TEST_SEED_PERF=1 to seed the perf fixture (#257-A: 2000 threads,
+ * 5000 memories, 2500 edges); override counts with BOUND_TEST_SEED_THREADS /
+ * BOUND_TEST_SEED_MEMORIES / BOUND_TEST_SEED_EDGES.
+ *
  * Must be located within a workspace package directory so Bun can resolve
  * @bound/* workspace packages correctly.
  */
@@ -13,6 +17,15 @@ import { join } from "node:path";
 import { createAppContext } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { createWebServer } from "../src/index";
+import { seedPerfDb } from "./seed-perf-db";
+
+function envCount(name: string): number | undefined {
+	const raw = process.env[name];
+	if (raw === undefined || raw === "") return undefined;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer`);
+	return n;
+}
 
 // Create minimal config files in a temp directory
 const configDir = join(tmpdir(), `bound-test-${Date.now()}`);
@@ -48,6 +61,15 @@ writeFileSync(
 async function main() {
 	try {
 		const ctx = await createAppContext(configDir, ":memory:");
+		if (process.env.BOUND_TEST_SEED_PERF === "1") {
+			const seeded = seedPerfDb(ctx.db, {
+				threadCount: envCount("BOUND_TEST_SEED_THREADS"),
+				memoryCount: envCount("BOUND_TEST_SEED_MEMORIES"),
+				edgeCount: envCount("BOUND_TEST_SEED_EDGES"),
+				siteId: ctx.siteId,
+			});
+			console.log(`Seeded perf fixture: ${JSON.stringify(seeded)}`);
+		}
 		const eventBus = new TypedEventEmitter();
 		const webServer = await createWebServer(ctx.db, eventBus, {
 			port: Number(process.env.E2E_PORT ?? 3000),
