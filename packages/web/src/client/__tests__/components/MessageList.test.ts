@@ -543,6 +543,49 @@ describe("MessageList", () => {
 	);
 
 	it(
+		"anchors a live Yard card beneath the tool group of a preceding tool_call + tool_result (#381)",
+		async () => {
+			const Comp = await load();
+			const { target } = await dom.mount(Comp, {
+				messages: [
+					msg({ id: "u1", role: "user", content: "go", created_at: "2026-01-01T10:00:00.000Z" }),
+					msg({
+						id: "tc",
+						role: "tool_call",
+						tool_name: "bash",
+						content: toolCallContent("bash", "call-bash"),
+						created_at: "2026-01-01T10:01:00.000Z",
+					}),
+					msg({
+						id: "tr",
+						role: "tool_result",
+						tool_name: "call-bash",
+						content: "ok",
+						created_at: "2026-01-01T10:02:00.000Z",
+					}),
+				],
+				yardTrees: [
+					yardTree({
+						traceId: "live381",
+						phase: "started",
+						toolCallId: "absent-yard",
+						startedAt: "2026-01-01T10:03:00.000Z",
+					}),
+				],
+			});
+			await new Promise((resolve) => setTimeout(resolve, 1500));
+			await dom.settle(4);
+			const order = rowOrder(target);
+			expect(order.filter((row) => row.startsWith("yard:"))).toEqual(["yard:live381"]);
+			// Never at the head: after the user row and the tool group, not before them.
+			expect(order[0]).toBe("u1");
+			expect(order.at(-1)).toBe("yard:live381");
+			expect(order.indexOf("yard:live381")).toBeGreaterThan(1);
+		},
+		PANEL_TIMEOUT,
+	);
+
+	it(
 		"anchors an MCP app panel beneath the tool_call row carrying its callId",
 		async () => {
 			const Comp = await load();
