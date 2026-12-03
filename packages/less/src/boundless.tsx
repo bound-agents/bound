@@ -40,6 +40,8 @@ import { SandboxOverrideStore } from "./tools/sandbox-override";
 import { resolveSandboxConfig } from "./tools/sandbox-policy";
 import { type ResolvedShell, resolveShell } from "./tools/shell";
 import { App } from "./tui/App";
+import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
+import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 
 export async function shutdownBeforeFatalExit(
@@ -140,6 +142,8 @@ export interface ParsedArgs {
 	setupSandbox: boolean;
 	/** Windows: remove the boot task and helper copy installed by --setup-sandbox. */
 	uninstallSandboxSetup: boolean;
+	/** Opt-in fullscreen TUI (#322): alternate screen, app-owned scrolling, mouse wheel. */
+	fullscreen: boolean;
 }
 
 const parseArgsCommand = buildCommand({
@@ -178,6 +182,12 @@ const parseArgsCommand = buildCommand({
 				default: false,
 				withNegated: false,
 			},
+			fullscreen: {
+				kind: "boolean",
+				brief: "Use the alternate screen with app-owned, mouse-wheel scrolling",
+				default: false,
+				withNegated: false,
+			},
 		},
 		positional: { kind: "array", parameter: { brief: "Ignored", parse: String } },
 	},
@@ -189,6 +199,7 @@ const parseArgsCommand = buildCommand({
 			acp: boolean;
 			setupSandbox: boolean;
 			uninstallSandboxSetup: boolean;
+			fullscreen: boolean;
 		},
 		..._ignored: string[]
 	): void {
@@ -198,6 +209,7 @@ const parseArgsCommand = buildCommand({
 			acp: flags.acp,
 			setupSandbox: flags.setupSandbox,
 			uninstallSandboxSetup: flags.uninstallSandboxSetup,
+			fullscreen: flags.fullscreen,
 		};
 	},
 });
@@ -488,6 +500,10 @@ async function main(): Promise<void> {
 
 		terminalTitle.set(formatThreadTitleForTerminal(initialThread.title));
 
+		// Fullscreen peels SGR mouse reports off stdin before Ink sees them
+		// (Ink 8 drops key-less CSI sequences ahead of useInput).
+		const fullscreenStdin = parsed.fullscreen ? createFullscreenStdin(process.stdin) : null;
+
 		const { waitUntilExit } = render(
 			<App
 				client={client}
@@ -508,8 +524,9 @@ async function main(): Promise<void> {
 				shell={shell}
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
+				fullscreen={parsed.fullscreen}
 			/>,
-			{ exitOnCtrlC: false },
+			fullscreenStdin ? { exitOnCtrlC: false, stdin: fullscreenStdin } : { exitOnCtrlC: false },
 		);
 
 		// From here on logger, lock, and title are live: route any escaped
@@ -533,6 +550,15 @@ async function main(): Promise<void> {
 		});
 
 		await waitUntilExit();
+
+		// Fullscreen took the transcript with the alternate screen; leave a
+		// short summary on the primary screen (Ink has unmounted, so the
+		// alternate screen is already restored).
+		if (parsed.fullscreen) {
+			fullscreenStdin?.dispose();
+			const summary = takeFullscreenExitSummary();
+			if (summary) process.stdout.write(summary);
+		}
 
 		// Clean up on normal exit
 		await mcpManager.terminateAll();

@@ -15,6 +15,7 @@ import type { ResolvedShell } from "../tools/shell";
 import type { ToolHandler } from "../tools/types";
 import { useCancelHandler } from "./hooks/useCancelHandler";
 import { useConnectionState } from "./hooks/useConnectionState";
+import { useFullscreenTerminal } from "./hooks/useFullscreenTerminal";
 import { useMcpServers } from "./hooks/useMcpServers";
 import { useMessages } from "./hooks/useMessages";
 import { useStreamingToolInputs } from "./hooks/useStreamingToolInputs";
@@ -103,6 +104,8 @@ export interface AppProps {
 	 * read-only resolver; the `/sandbox` dispatch in ChatView mutates it.
 	 */
 	sandboxOverrides?: SandboxOverrideStore;
+	/** Opt-in fullscreen mode (`--fullscreen`, #322): alternate screen + app-owned viewport. */
+	fullscreen?: boolean;
 }
 
 /**
@@ -130,6 +133,7 @@ export function App({
 	shell,
 	sandbox,
 	sandboxOverrides: providedSandboxOverrides,
+	fullscreen = false,
 }: AppProps): React.ReactElement {
 	// Callers that don't wire the store (tests, embedded renders) get a private
 	// session-scoped one, so `/sandbox` still works and the tool path still reads
@@ -159,6 +163,8 @@ export function App({
 		appendPendingUserMessage,
 		clearPendingUserMessage,
 	} = useMessages(client, initialMessages, viewedThreadRef);
+	// Fullscreen terminal modes + exit summary (#322); a no-op by default.
+	useFullscreenTerminal(fullscreen, state.threadId, messages);
 	const { inFlightTools, abortAll } = useToolCalls(
 		client,
 		toolHandlers,
@@ -606,6 +612,7 @@ export function App({
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
 				sandboxAvailable={sandboxAvailable}
+				fullscreen={fullscreen}
 			/>
 			{state.view === "mcp" && (
 				<McpView

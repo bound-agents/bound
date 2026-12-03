@@ -118,7 +118,7 @@ The override isn't persisted. The default URL is `http://localhost:3001`.
 ## Command-line arguments
 
 ```text
-boundless [--attach thread-id] [--url url] [--acp]
+boundless [--attach thread-id] [--url url] [--acp] [--fullscreen]
 ```
 
 Each flag takes its value either as the next argument or attached with `=`, so
@@ -129,6 +129,40 @@ Each flag takes its value either as the next argument or attached with `=`, so
 
 `boundless` has no single-dash short flags. A token such as `-x` fails with
 `Error: Unknown flag: -x` and exits 1, as does an unknown long flag such as `--bogus`.
+
+`--fullscreen` opts into the fullscreen layout described in
+[Use the fullscreen layout](#use-the-fullscreen-layout). Without it, `boundless` keeps the default
+layout.
+
+## Use the fullscreen layout
+
+`boundless --fullscreen` switches the terminal to its alternate screen and scrolls the transcript
+inside `boundless` instead of in the terminal's own scrollback. The input, status row, and
+in-flight tool cards stay pinned below the transcript.
+
+| Action | Keys |
+|--------|------|
+| Scroll 3 lines | Mouse wheel |
+| Scroll 1 line | `Shift+↑` / `Shift+↓` or `Ctrl+↑` / `Ctrl+↓` |
+| Scroll one page | `PgUp` / `PgDn` |
+| Jump to the top | `Home` or `Alt+g` |
+| Jump to the bottom and follow new output | `End` or `Alt+G` |
+
+Plain `↑` / `↓` still recall input history, and printable keys still type into the input. While the
+view is at the bottom, new output scrolls into view. Scrolling up stops following and shows a
+`↓ N more lines` row above the input; returning to the last page, pressing `End`, or sending a
+message resumes following. A terminal resize re-wraps the transcript and keeps the top line in
+place.
+
+Running Yard cards render in the transcript at the point where their run started, next to the
+`yard` call, and stay there when the run finishes.
+
+`--fullscreen` enables terminal mouse reporting, so the terminal's own click-and-drag selection
+needs its bypass modifier (`Shift` in most terminals, `Option` in iTerm2 and Terminal.app).
+Inline terminal-graphics images show their caption without the picture. On exit, `boundless`
+restores the primary screen and prints a short summary: message counts, the last exchange, and the
+`boundless --attach <thread-id> --fullscreen` command to resume. The transcript itself stays in
+the thread. Use `/inspect`, or reattach, to read it again.
 
 ## Resume an existing thread
 
@@ -203,6 +237,8 @@ reaching the transcript, while failed calls retain their diagnostic output.
 A running `yard` call renders as an inline card with a live execution graph showing sequential
 steps, parallel groups, and each step's running, done, or failed status. When the run finishes,
 the card moves into terminal scrollback alongside its program, input, and result.
+With `--fullscreen`, running cards render at the position where the run started instead of below
+the transcript.
 
 ## Connect an ACP editor
 
