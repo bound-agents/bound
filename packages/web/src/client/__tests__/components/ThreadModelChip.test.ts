@@ -38,3 +38,28 @@ describe("ThreadModelChip", () => {
 		expect(chip.querySelector("svg")).not.toBeNull();
 	});
 });
+
+describe("ThreadModelChip substitution (#391)", () => {
+	it("names the substitute beside the requested model before the via suffix", async () => {
+		const { target } = await mountChip({
+			model: "Claude Opus 5.5",
+			substitute: "GLM 5.4",
+			viaHost: "MSI",
+			viaProvider: "zai",
+			kind: "substitution",
+		});
+		const text = (target.querySelector(".chip")?.textContent ?? "").replace(/\s+/g, " ").trim();
+		expect(text).toBe("Claude Opus 5.5 → GLM 5.4 · via MSI / zai");
+	});
+
+	it("omits the substitute on a same-model failover", async () => {
+		const { target } = await mountChip({
+			model: "GPT 6 Sol",
+			substitute: "GLM 5.4",
+			viaHost: "MSI",
+			viaProvider: "codex",
+			kind: "failover",
+		});
+		expect(target.querySelector(".sub")).toBeNull();
+	});
+});

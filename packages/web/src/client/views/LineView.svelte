@@ -1,5 +1,10 @@
 <script lang="ts">
-	import type { ThreadDetail, TurnProvenanceInfo } from "@bound/client";
+	import type {
+		LlmFallbackEvent,
+		LlmRefusalEvent,
+		ThreadDetail,
+		TurnProvenanceInfo,
+	} from "@bound/client";
 	import type { YardExecutionEvent } from "@bound/shared";
 	import {
 		reduceStreamingToolInputs,
@@ -33,8 +38,10 @@
 	} from "../lib/mcp-app-store";
 	import { contentPreviewText } from "../lib/message-grouping";
 	import { getLineColor, getLineName } from "../lib/metro-lines";
+	import { requestedModelForNextTurn } from "../lib/model-hint";
 	import { buildModelLabels, type ModelLabels, parseRouteId } from "../lib/model-labels";
 	import { modelStore } from "../lib/modelStore";
+	import { buildRouteFailover, type RouteFailoverInfo } from "../lib/route-failover";
 	import { navigateTo } from "../lib/router";
 	import {
 		attachedSessionHosts,
@@ -406,6 +413,8 @@
 	onMount(async () => {
 		client.on("yard:execution", onYardExecution);
 		client.on("thread:status", handleThreadStatus);
+		client.on("llm:refusal", onLlmRefusal);
+		client.on("llm:fallback", onLlmFallback);
 		client.on("stream:chunk", handleStreamChunk);
 		connectWebSocket();
 		subscribeToThread(threadId);
@@ -446,6 +455,8 @@
 		if (pollInterval !== null) clearInterval(pollInterval);
 		if (namesInterval !== null) clearInterval(namesInterval);
 		client.off("thread:status", handleThreadStatus);
+		client.off("llm:refusal", onLlmRefusal);
+		client.off("llm:fallback", onLlmFallback);
 		client.off("stream:chunk", handleStreamChunk);
 	});
 
@@ -612,12 +623,13 @@
 
 	// Thread's active model. An explicit pick in ModelSelector, the thread's
 	// model_hint, or a running turn's live model wins immediately; otherwise the
-	// latest message's model, then the picker's store value.
+	// model the next turn will request (#390: a refusal substitute yields to the
+	// original), then the picker's store value.
 	const activeModel = $derived.by((): string => {
 		if (pickedModel) return pickedModel;
 		if (thread?.model_hint) return thread.model_hint;
 		if (agentActive && liveModel) return liveModel;
-		return latestMessageModel ?? (storeModel || "\u2014");
+		return requestedFallbackModel ?? (storeModel || "\u2014");
 	});
 	// Thread header chip + off-preferred / pin styling (§9.1). The latest turn's
 	// route_id tells us the serving host/provider; when it differs from the
@@ -630,6 +642,12 @@
 		if (turnProvenance.length === 0) return null;
 		return turnProvenance.reduce((a, b) => (a.created_at >= b.created_at ? a : b));
 	});
+
+	// The model a hint-less thread's next turn requests (#390): a temporary
+	// refusal substitute must not hijack it, so the original wins.
+	const requestedFallbackModel = $derived(
+		requestedModelForNextTurn(latestTurn, latestMessageModel),
+	);
 
 	function routeParts(routeId: string | null): { host: string | null; provider: string | null } {
 		const parsed = routeId ? parseRouteId(routeId) : null;
@@ -654,68 +672,99 @@
 		return routeParts(t.route_id);
 	});
 
+	// The substitute's display name for the header chip (#391): the via suffix
+	// belongs to the substitute, so the chip names it beside the requested model.
+	const chipSubstitute = $derived(
+		chipKind === "substitution" && latestTurn ? modelDisplay(latestTurn.model_id) : null,
+	);
+
+	// Live substitution from the `llm:fallback` WS frame (#391), shown until any
+	// newer saved turn lands: the provenance refetch it triggers either carries
+	// the substitution durably or, on a later normal turn, retires it.
+	let liveSubstitution = $state<{
+		original: string;
+		substitute: string | null;
+		category: string | null;
+		noticeId: string;
+		/** Latest saved turn when the frame arrived; a different one supersedes it. */
+		afterTurnId: string | null;
+	} | null>(null);
+	let liveRefusalCategory: string | null = null;
+
+	function onLlmRefusal(data: LlmRefusalEvent): void {
+		if (data.thread_id !== threadId) return;
+		liveRefusalCategory = data.category;
+	}
+
+	function onLlmFallback(data: LlmFallbackEvent): void {
+		if (data.thread_id !== threadId) return;
+		liveSubstitution = {
+			original: data.refused_model,
+			substitute: data.substitute_model,
+			category: liveRefusalCategory,
+			noticeId: `live:${data.refused_model}:${Date.now()}`,
+			afterTurnId: latestTurn?.id ?? null,
+		};
+		liveRefusalCategory = null;
+		void loadProvenance();
+	}
+
+	// A newer saved turn retires the live notice, so it cannot outlive its turn
+	// and reappear over later normal, non-substituted turns.
+	$effect(() => {
+		const live = liveSubstitution;
+		const t = latestTurn;
+		if (live && t && t.id !== live.afterTurnId) liveSubstitution = null;
+	});
+
 	// Model-substitution notice (§9.2): surfaced when the latest turn ran a
-	// different model than requested. `substituted_from` is the original.
+	// different model than requested. `substituted_from` is the original. A live
+	// WS substitution shows before the turn row lands.
 	const modelSubstitution = $derived.by(
 		(): {
 			original: string;
 			substitute: string | null;
 			category: string | null;
 			explanation: string | null;
+			noticeId: string;
 		} | null => {
 			const t = latestTurn;
-			if (!t?.substituted_from) return null;
-			const refusal = t.attempts?.find((a) => a.outcome === "refusal");
-			return {
-				original: t.substituted_from,
-				substitute: t.model_id,
-				category: refusal?.refusal_category ?? null,
-				explanation: null,
-			};
+			if (t?.substituted_from && t.substituted_from !== t.model_id) {
+				const refusal = t.attempts?.find((a) => a.outcome === "refusal");
+				return {
+					original: t.substituted_from,
+					substitute: t.model_id,
+					category: refusal?.refusal_category ?? null,
+					explanation: null,
+					noticeId: `substitution:${t.id}`,
+				};
+			}
+			if (liveSubstitution) {
+				const { afterTurnId: _after, ...live } = liveSubstitution;
+				return { ...live, explanation: null };
+			}
+			return null;
 		},
 	);
 
-	// Route-failover notice (§9.2): a single thread-level notice once one route
-	// has failed repeatedly across the recent turn window. Count route-error
-	// attempts per route over the last turns; surface the worst offender when it
-	// crosses the threshold and a healthier route is now serving.
-	const FAILOVER_WINDOW = 5;
-	const FAILOVER_THRESHOLD = 3;
-	const routeFailover = $derived.by(
-		(): {
-			failedRoute: string;
-			failedCount: number;
-			windowSize: number;
-			servingRoute: string;
-		} | null => {
-			const recent = turnProvenance.slice(-FAILOVER_WINDOW);
-			if (recent.length === 0) return null;
-			const failures = new Map<string, number>();
-			for (const t of recent) {
-				for (const a of t.attempts ?? []) {
-					if (a.outcome === "route-error" && a.route_id) {
-						failures.set(a.route_id, (failures.get(a.route_id) ?? 0) + 1);
-					}
-				}
-			}
-			let worst: { route: string; count: number } | null = null;
-			for (const [route, count] of failures) {
-				if (!worst || count > worst.count) worst = { route, count };
-			}
-			if (!worst || worst.count < FAILOVER_THRESHOLD) return null;
-			const serving = latestTurn?.route_id;
-			if (!serving || serving === worst.route) return null;
-			const label = (routeId: string): string => {
-				const p = routeParts(routeId);
-				return p.host && p.provider ? `${p.host} / ${p.provider}` : routeId;
-			};
-			return {
-				failedRoute: label(worst.route),
-				failedCount: worst.count,
-				windowSize: recent.length,
-				servingRoute: label(serving),
-			};
-		},
+	// Retry the original model (#391): the next send requests it. There is no
+	// server-side substitution pin, so selecting the original is the whole retry.
+	function retrySubstitution(): void {
+		const original = modelSubstitution?.original;
+		if (!original) return;
+		pickedModel = original;
+		modelStore.setModel(original);
+		liveSubstitution = null;
+	}
+
+	// Route-failover notice (§9.2): the full notice once one route has failed
+	// repeatedly across the recent turn window, and a compact one on the first
+	// failover (#391) so a one-off is visible too.
+	const routeFailover = $derived.by((): RouteFailoverInfo | null =>
+		buildRouteFailover(turnProvenance, (routeId) => {
+			const p = routeParts(routeId);
+			return p.host && p.provider ? `${p.host} / ${p.provider}` : routeId;
+		}),
 	);
 
 	// User-message turn stops for the mini-timeline in the Context pane. Each
@@ -787,6 +836,7 @@
 				<StatusChip status={agentActive ? "active" : "idle"} />
 				<ThreadModelChip
 					model={modelDisplay(activeModel)}
+					substitute={chipSubstitute}
 					viaHost={chipVia.host}
 					viaProvider={chipVia.provider}
 					kind={chipKind}
@@ -835,6 +885,8 @@
 				{modelDisplay}
 				{routeFailover}
 				{modelSubstitution}
+				onRetrySubstitution={retrySubstitution}
+				{threadId}
 			/>
 
 			<!-- Input bar -->
@@ -859,7 +911,7 @@
 				<div class="input-meta">
 					<ModelSelector
 						modelHint={thread?.model_hint}
-						fallbackModel={latestMessageModel}
+						fallbackModel={requestedFallbackModel}
 						onselect={(id) => {
 							pickedModel = id;
 						}}

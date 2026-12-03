@@ -476,6 +476,18 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		});
 	};
 
+	/**
+	 * Push classified refusals and refusal-fallback outcomes (#391) to the
+	 * thread's subscribers so the Web UI can surface a substitution notice the
+	 * moment it happens instead of on the next provenance poll.
+	 */
+	const handleLlmRefusal = (data: EventMap["llm:refusal"]): void => {
+		broadcastToThread(data.thread_id, { type: "llm:refusal", data });
+	};
+	const handleLlmFallback = (data: EventMap["llm:fallback"]): void => {
+		broadcastToThread(data.thread_id, { type: "llm:fallback", data });
+	};
+
 	function handleSessionConfigure(
 		conn: ClientConnection,
 		msg: z.infer<typeof sessionConfigureSchema>,
@@ -1763,6 +1775,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	});
 	eventBus.on("yard:execution", handleYardExecution);
 	eventBus.on("background:count", handleBackgroundCount);
+	eventBus.on("llm:refusal", handleLlmRefusal);
+	eventBus.on("llm:fallback", handleLlmFallback);
 
 	/**
 	 * Reap a connection's in-flight client tool calls and drop its session
@@ -1930,6 +1944,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("status:forward", handleStatusForward);
 			eventBus.off("stream:chunk", handleStreamChunk);
 			eventBus.off("yard:execution", handleYardExecution);
+			eventBus.off("background:count", handleBackgroundCount);
+			eventBus.off("llm:refusal", handleLlmRefusal);
+			eventBus.off("llm:fallback", handleLlmFallback);
 			clients.clear();
 			dispatchedEntryIds.clear();
 			queuedTraceCarriers.clear();

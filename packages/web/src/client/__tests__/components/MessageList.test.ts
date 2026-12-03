@@ -1040,3 +1040,141 @@ describe("MessageList MCP challenge card placement", () => {
 		unmount();
 	});
 });
+
+describe("MessageList provenance alignment + notice wiring (#390, #391)", () => {
+	function turn(id: string, created_at: string, over: Record<string, unknown> = {}) {
+		return {
+			id,
+			created_at,
+			model_id: "gpt-6-sol",
+			route_id: "site-hub:codex:sol",
+			substituted_from: null,
+			status: "ok",
+			cost_usd: 0,
+			attempts: null,
+			...over,
+		};
+	}
+
+	it("a failed turn never shifts later turns' provenance off by one", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "a1",
+					role: "assistant",
+					content: "one",
+					model_id: "gpt-6-sol",
+					created_at: "2026-01-01T09:31:05.000Z",
+				}),
+				msg({ id: "u2", role: "user", content: "again", created_at: "2026-01-01T09:32:00.000Z" }),
+				msg({
+					id: "a2",
+					role: "assistant",
+					content: "two",
+					model_id: "gpt-6-sol",
+					created_at: "2026-01-01T09:33:05.000Z",
+				}),
+			],
+			turnProvenance: [
+				turn("t1", "2026-01-01T09:31:00.000Z"),
+				// Aborted turn between the two answers: produced no assistant message.
+				turn("t-bad", "2026-01-01T09:32:30.000Z", {
+					status: "error",
+					substituted_from: "claude-opus-5-5",
+				}),
+				turn("t2", "2026-01-01T09:33:00.000Z", { substituted_from: "claude-opus-5-5" }),
+			],
+		});
+		await dom.settle();
+		expect(target.querySelector('[data-message-id="a1"] .model-note')).toBeNull();
+		expect(target.querySelector('[data-message-id="a2"] .model-note')?.textContent).toBe(
+			"· fallback from claude-opus-5-5",
+		);
+		unmount();
+	});
+
+	it("a tool-call turn inside the window loses to the turn that answered", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				msg({
+					id: "a1",
+					role: "assistant",
+					content: "done",
+					model_id: "gpt-6-sol",
+					created_at: "2026-01-01T09:31:05.000Z",
+				}),
+			],
+			turnProvenance: [
+				turn("t-tool", "2026-01-01T09:30:30.000Z"),
+				turn("t-answer", "2026-01-01T09:31:00.000Z", { substituted_from: "opus-4.8" }),
+			],
+		});
+		await dom.settle();
+		expect(target.querySelector('[data-message-id="a1"] .model-note')?.textContent).toBe(
+			"· fallback from opus-4.8",
+		);
+		unmount();
+	});
+
+	it("wires onRetrySubstitution to the notice's retry button with display names", async () => {
+		const Comp = await load();
+		let retried = 0;
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [msg({ id: "a1", role: "assistant", content: "answer" })],
+			modelSubstitution: {
+				original: "claude-opus-5-5",
+				substitute: "zai-glm-5.4",
+				category: null,
+				explanation: null,
+				noticeId: "substitution:t9",
+			},
+			modelDisplay: (id: string | null) =>
+				id === "claude-opus-5-5"
+					? "Claude Opus 5.5"
+					: id === "zai-glm-5.4"
+						? "GLM 5.4"
+						: (id ?? ""),
+			onRetrySubstitution: () => {
+				retried++;
+			},
+			threadId: "t-retry",
+		});
+		await dom.settle();
+		const notice = target.querySelector(".subst-notice");
+		expect(notice?.textContent).toContain("GLM 5.4");
+		const retry = [...target.querySelectorAll(".subst-notice button")].find((b) =>
+			b.textContent?.includes("Try Claude Opus 5.5 again"),
+		);
+		expect(retry).toBeDefined();
+		retry?.dispatchEvent(new (globalThis as typeof window).Event("click", { bubbles: true }));
+		await dom.settle();
+		expect(retried).toBe(1);
+		expect(target.querySelector(".subst-notice .dismiss")).not.toBeNull();
+		unmount();
+	});
+
+	it("renders a compact route-failover notice for a one-off failover", async () => {
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [msg({ id: "a1", role: "assistant", content: "answer" })],
+			routeFailover: {
+				failedRoute: "MSI / Codex",
+				failedCount: 1,
+				windowSize: 1,
+				servingRoute: "hub / Bedrock",
+				compact: true,
+				noticeId: "failover:x:t1",
+			},
+			threadId: "t-fo",
+		});
+		await dom.settle();
+		const notice = target.querySelector(".failover-notice");
+		expect(notice?.className).toContain("compact");
+		expect(notice?.textContent?.replace(/\s+/g, " ")).toContain(
+			"MSI / Codex failed; using hub / Bedrock",
+		);
+		unmount();
+	});
+});

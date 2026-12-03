@@ -27,3 +27,41 @@ describe("RouteFailoverNotice", () => {
 		expect(text).toContain("using hub / Bedrock");
 	});
 });
+
+describe("RouteFailoverNotice one-off + dismissal (#391)", () => {
+	it("renders the compact form for a first failover", async () => {
+		const { target } = await mountNotice({
+			failedRoute: "MSI / Codex",
+			failedCount: 1,
+			windowSize: 1,
+			servingRoute: "hub / Bedrock",
+			compact: true,
+		});
+		const text = target.querySelector(".text")?.textContent?.replace(/\s+/g, " ").trim();
+		expect(text).toBe("MSI / Codex failed; using hub / Bedrock");
+		// No thread/notice id → not dismissible.
+		expect(target.querySelector(".dismiss")).toBeNull();
+	});
+
+	it("dismisses per thread + notice id and stays dismissed on remount", async () => {
+		const props = {
+			failedRoute: "MSI / Codex",
+			failedCount: 3,
+			windowSize: 5,
+			servingRoute: "hub / Bedrock",
+			threadId: "thread-fo",
+			noticeId: "failover:msi:t3",
+		};
+		const first = await mountNotice(props);
+		const btn = first.target.querySelector(".dismiss") as HTMLElement;
+		expect(btn).not.toBeNull();
+		btn.dispatchEvent(new (globalThis as typeof window).Event("click", { bubbles: true }));
+		await dom.settle();
+		expect(first.target.querySelector(".failover-notice")).toBeNull();
+		const again = await mountNotice(props);
+		expect(again.target.querySelector(".failover-notice")).toBeNull();
+		// A different notice on the same thread still shows.
+		const next = await mountNotice({ ...props, noticeId: "failover:msi:t4" });
+		expect(next.target.querySelector(".failover-notice")).not.toBeNull();
+	});
+});

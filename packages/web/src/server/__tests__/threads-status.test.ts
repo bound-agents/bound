@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, createDatabase } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import type { StatusForwardPayload } from "@bound/shared";
 import type { Hono } from "hono";
 import { createThreadsRoutes } from "../routes/threads";
@@ -164,3 +164,73 @@ describe("/api/threads/{id}/status with status_forward cache (AC6.3)", () => {
 // cancel endpoint never propagates a relay `cancel` to a delegated host. The
 // local `agent:cancel` event reaches the locally-running loop directly, and
 // in-flight relayed inference is cancelled by the loop's own relay cancel path.
+
+describe("/api/threads/{id}/status requested vs serving model (#391)", () => {
+	let db: Database;
+	let app: Hono;
+	const threadId = "thread-391";
+
+	beforeEach(() => {
+		db = createDatabase(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		app = createThreadsRoutes(db, "test-operator", "default-model", new Map());
+		const now = new Date().toISOString();
+		db.prepare(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, title, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+		).run(threadId, "default_web_user", "web", "localhost:3000", 0, "", now, now, now);
+	});
+
+	function seedTurn(
+		id: string,
+		at: string,
+		modelId: string,
+		opts: { status?: string; substitutedFrom?: string | null; routeId?: string | null } = {},
+	): void {
+		db.prepare(
+			`INSERT INTO turns (id, thread_id, created_at, model_id, tokens_in, tokens_out, status, route_id, substituted_from)
+			VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+		).run(
+			id,
+			threadId,
+			at,
+			modelId,
+			opts.status ?? "ok",
+			opts.routeId ?? null,
+			opts.substitutedFrom ?? null,
+		);
+	}
+
+	async function status(): Promise<Record<string, unknown>> {
+		const res = await app.fetch(new Request(`http://localhost/${threadId}/status`));
+		expect(res.status).toBe(200);
+		return (await res.json()) as Record<string, unknown>;
+	}
+
+	it("reports the original as requested and the substitute as serving", async () => {
+		seedTurn("t1", "2026-01-01T00:00:00Z", "zai-glm-5.4", {
+			substitutedFrom: "claude-opus-5-5",
+			routeId: "msi:zai:glm-5.4",
+		});
+		const body = await status();
+		expect(body.model).toBe("default-model");
+		expect(body.requested_model).toBe("claude-opus-5-5");
+		expect(body.serving_model).toBe("zai-glm-5.4");
+		expect(body.serving_route).toBe("msi:zai:glm-5.4");
+		expect(body.substituted_from).toBe("claude-opus-5-5");
+	});
+
+	it("ignores a failed latest turn when picking the serving model", async () => {
+		seedTurn("t1", "2026-01-01T00:00:00Z", "kimi-k3");
+		seedTurn("t2", "2026-01-01T00:01:00Z", "gpt-6-sol", { status: "error" });
+		const body = await status();
+		expect(body.serving_model).toBe("kimi-k3");
+		expect(body.requested_model).toBe("kimi-k3");
+	});
+
+	it("falls back to the default model with no turns", async () => {
+		const body = await status();
+		expect(body.requested_model).toBe("default-model");
+		expect(body.serving_model).toBeNull();
+	});
+});

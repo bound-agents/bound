@@ -863,6 +863,65 @@ describe("LineView — live WS events and polling", () => {
 		const note = target.querySelector('[data-message-id="a1"] .model-note');
 		expect(note?.textContent).toBe("\u00b7 fallback from opus-4.8");
 	});
+
+	// --- Live `llm:fallback` substitution notice lifetime (#391) ---
+
+	const normalTurn = (id: string, created_at: string) => ({
+		id,
+		created_at,
+		model_id: "opus-4.8",
+		route_id: "site-hub:bedrock:opus",
+		substituted_from: null,
+		status: "ok",
+		cost_usd: 0.1,
+		attempts: null,
+	});
+
+	async function mountWithProvenance(provenance: () => unknown) {
+		const threadId = "thread-abc-1234567890";
+		dom = installDom();
+		dom.route("GET", new RegExp(`/api/threads/${threadId}$`), () => thread());
+		dom.route("GET", new RegExp(`/api/threads/${threadId}/messages`), () => []);
+		dom.route("GET", new RegExp(`/api/threads/${threadId}/status`), () => status());
+		dom.route("GET", "/api/status/models", () => ({ models: [], default: "" }));
+		dom.route("GET", new RegExp(`/api/threads/${threadId}/provenance`), provenance);
+		const Component = (await import("../../views/LineView.svelte")).default;
+		const mounted = await dom.mount(Component, { threadId });
+		await openSockets(dom);
+		await dom.settle();
+		return mounted;
+	}
+
+	const fallbackFrame = {
+		type: "llm:fallback",
+		data: {
+			thread_id: "thread-abc-1234567890",
+			refused_model: "opus-4.8",
+			substitute_model: "gpt-5.6-sol",
+			credit_redeemed: false,
+			policy_mode: "auto",
+		},
+	};
+
+	it("shows a live substitution notice until a newer turn lands", async () => {
+		const turns = [normalTurn("turn-1", "2026-11-19T01:00:00.000Z")];
+		const { target } = await mountWithProvenance(() => ({ turns }));
+		expect(target.querySelector(".subst-notice")).toBeNull();
+		receive(requireDom(), fallbackFrame);
+		await requireDom().settle();
+		// The refetch still has only the pre-fallback turn: the live notice holds.
+		expect(target.querySelector(".subst-notice")).not.toBeNull();
+	});
+
+	it("retires the live substitution notice once a newer normal turn is saved", async () => {
+		const turns = [normalTurn("turn-1", "2026-11-19T01:00:00.000Z")];
+		const { target } = await mountWithProvenance(() => ({ turns: [...turns] }));
+		// The fallback's own refetch returns a later, non-substituted turn.
+		turns.push(normalTurn("turn-2", "2026-11-19T01:05:00.000Z"));
+		receive(requireDom(), fallbackFrame);
+		await requireDom().settle();
+		expect(target.querySelector(".subst-notice")).toBeNull();
+	});
 });
 
 describe("LineView — inline rename", () => {

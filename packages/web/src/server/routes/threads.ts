@@ -4,6 +4,7 @@ import { loadAgentName } from "@bound/agent";
 import {
 	countThreadsDirectory,
 	findAgentById,
+	findLatestOkTurnRouteByThread,
 	findLatestThreadColorExcludingInterfaces,
 	findLiveThreadById,
 	findRunningTaskIdForThread,
@@ -318,12 +319,34 @@ export function createThreadsRoutes(
 					forwarded?.status === "thinking" ||
 					forwarded?.status === "tool_call";
 
+				// #391: the requested model (what the operator asked for) and the
+				// serving model (what actually answered the latest ok turn) are
+				// reported separately so a refusal substitute never masquerades as
+				// the thread's model. `model` keeps its historical meaning. A database
+				// without the metrics schema (no `turns` table) degrades to nulls.
+				let latestOk: ReturnType<typeof findLatestOkTurnRouteByThread> = null;
+				try {
+					latestOk = findLatestOkTurnRouteByThread(db, id);
+				} catch {
+					latestOk = null;
+				}
+				const requestedModel =
+					thread.model_hint ??
+					latestOk?.substituted_from ??
+					latestOk?.model_id ??
+					defaultModel ??
+					null;
+
 				return c.json({
 					active: isActive,
 					state: forwarded?.status ?? (localLoopActive || runningTask ? "thinking" : null),
 					detail: forwarded?.detail ?? null,
 					tokens: forwarded?.tokens ?? 0,
 					model: thread.model_hint ?? defaultModel ?? null,
+					requested_model: requestedModel,
+					serving_model: latestOk?.model_id ?? null,
+					serving_route: latestOk?.route_id ?? null,
+					substituted_from: latestOk?.substituted_from ?? null,
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";

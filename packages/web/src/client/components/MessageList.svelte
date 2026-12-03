@@ -90,6 +90,10 @@
 			failedCount: number;
 			windowSize: number;
 			servingRoute: string;
+			/** One-off failover below the repeated-failure threshold (#391). */
+			compact?: boolean;
+			/** Stable id for per-thread dismissal (#391). */
+			noticeId?: string | null;
 		} | null;
 		/** Thread-level model-substitution notice (§9.2), or null when none active. */
 		modelSubstitution?: {
@@ -97,9 +101,13 @@
 			substitute: string | null;
 			category: string | null;
 			explanation: string | null;
+			/** Stable id for per-thread dismissal (#391). */
+			noticeId?: string | null;
 		} | null;
-		/** Clears an active substitution pin; wired to the notice's retry action. */
+		/** Retries the original model of an active substitution; wired to the notice's retry action. */
 		onRetrySubstitution?: () => void;
+		/** Thread id, used to key per-thread notice dismissal (#391). */
+		threadId?: string | null;
 	}
 
 	const {
@@ -126,6 +134,7 @@
 		routeFailover = null,
 		modelSubstitution = null,
 		onRetrySubstitution = undefined,
+		threadId = null,
 	}: Props = $props();
 
 	// Header for the in-progress agent turn: the aux identity in an aux thread,
@@ -411,27 +420,32 @@
 	);
 
 	// Match each assistant message to the turn that answered it (§9.1). A turn's
-	// `created_at` lands at or just before its answering assistant message; attach
-	// the latest turn whose timestamp is ≤ the message and still after any earlier
-	// assistant message, so each turn footers exactly one assistant row. Messages
-	// without a created_at or with no eligible turn carry no footer.
+	// `created_at` lands at or just before its answering assistant message, so an
+	// assistant message takes the latest turn whose timestamp is ≤ the message
+	// and after the previous assistant message. Only answering turns compete
+	// (#390): a failed or aborted turn (status other than ok; legacy NULL counts
+	// as ok) produced no assistant message, and letting it claim one shifted every
+	// later footer off by one. A tool-call turn inside the same window loses to
+	// the later turn that actually answered. Messages without a created_at or with
+	// no eligible turn carry no footer.
 	const provenanceByMessageId = $derived.by((): Map<string, TurnProvenanceInfo> => {
 		const out = new Map<string, TurnProvenanceInfo>();
 		if (turnProvenance.length === 0) return out;
-		// Turns oldest-first (the server returns them that way); assistant messages in
-		// timeline order. Walk both: assign each turn to the first later assistant
-		// message not yet claimed.
-		const turnsAsc = [...turnProvenance].sort((a, b) =>
-			a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0,
-		);
+		const turnsAsc = turnProvenance
+			.filter((t) => t.status === null || t.status === undefined || t.status === "ok")
+			.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
 		const assistants = messages.filter((m) => m.role === "assistant" && m.id && m.created_at);
-		let mi = 0;
-		for (const t of turnsAsc) {
-			while (mi < assistants.length && (assistants[mi].created_at ?? "") < t.created_at) mi++;
-			if (mi >= assistants.length) break;
-			const msg = assistants[mi];
-			if (msg.id) out.set(msg.id, t);
-			mi++;
+		let ti = 0;
+		for (const msg of assistants) {
+			const at = msg.created_at ?? "";
+			// Turns at or before the previous assistant message were consumed by it,
+			// so the window here is (previous message, this message].
+			let match: TurnProvenanceInfo | null = null;
+			while (ti < turnsAsc.length && turnsAsc[ti].created_at <= at) {
+				match = turnsAsc[ti];
+				ti++;
+			}
+			if (match && msg.id) out.set(msg.id, match);
 		}
 		return out;
 	});
@@ -683,6 +697,9 @@
 						failedCount={routeFailover.failedCount}
 						windowSize={routeFailover.windowSize}
 						servingRoute={routeFailover.servingRoute}
+						compact={routeFailover.compact ?? false}
+						{threadId}
+						noticeId={routeFailover.noticeId ?? null}
 					/>
 				{/if}
 				{#if modelSubstitution}
@@ -692,6 +709,9 @@
 						category={modelSubstitution.category}
 						explanation={modelSubstitution.explanation}
 						onRetry={onRetrySubstitution}
+						{modelDisplay}
+						{threadId}
+						noticeId={modelSubstitution.noticeId ?? null}
 					/>
 				{/if}
 			</div>

@@ -40,6 +40,35 @@ export interface ThreadStatus {
 	detail: unknown | null;
 	tokens: number;
 	model: string | null;
+	/** The model the operator asked for (#391); absent on older servers. */
+	requested_model?: string | null;
+	/** The model that served the latest ok turn (#391); absent on older servers. */
+	serving_model?: string | null;
+	/** RouteId that served the latest ok turn (#391). */
+	serving_route?: string | null;
+	/** The original model when the latest ok turn was a refusal substitute (#391). */
+	substituted_from?: string | null;
+}
+
+/** WS `llm:refusal` frame payload (#391). */
+export interface LlmRefusalEvent {
+	thread_id: string;
+	task_id?: string;
+	model: string;
+	route_id: string | null;
+	vendor: string;
+	category: string | null;
+	substitutable: boolean;
+}
+
+/** WS `llm:fallback` frame payload (#391). */
+export interface LlmFallbackEvent {
+	thread_id: string;
+	task_id?: string;
+	refused_model: string;
+	substitute_model: string | null;
+	credit_redeemed: boolean;
+	policy_mode: "auto" | "never" | "custom";
 }
 
 export interface CreateThreadOptions {
@@ -595,6 +624,10 @@ export interface BoundClientEvents {
 		call_id?: string;
 	}) => void;
 	"yard:execution": (data: YardExecutionEvent) => void;
+	/** A classified model refusal on a thread (#391), broadcast live to its subscribers. */
+	"llm:refusal": (data: LlmRefusalEvent) => void;
+	/** The outcome of a refusal-fallback walk on a thread (#391). */
+	"llm:fallback": (data: LlmFallbackEvent) => void;
 	/**
 	 * Number of background (deferred, #76) tool calls in flight on a thread.
 	 * Server-recomputed on every change, so a client that missed a frame resyncs

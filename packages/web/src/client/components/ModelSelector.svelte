@@ -137,17 +137,20 @@
 
 	// Late fallback: the thread's messages often load after the model list, so a
 	// hint-less thread must still adopt its latest message's model rather than
-	// keep the host default it was prefilled with.
-	let fallbackApplied = $state(false);
+	// keep the host default it was prefilled with. The fallback may change once
+	// turn provenance lands (#390: a refusal substitute yields to the original
+	// requested model), so re-apply whenever the value moves, until the operator
+	// picks explicitly.
+	let appliedFallback = $state<string | null>(null);
 	let userPicked = false;
 	$effect(() => {
-		if (modelHint || userPicked || fallbackApplied || !fallbackModel || options.length === 0)
-			return;
+		if (modelHint || userPicked || !fallbackModel || options.length === 0) return;
+		if (fallbackModel === appliedFallback) return;
 		const logical = logicalModelFor(fallbackModel, options, models, routing);
 		if (logical) {
 			selectedModel = logical;
 			modelStore.setModel(logical);
-			fallbackApplied = true;
+			appliedFallback = fallbackModel;
 		}
 	});
 
