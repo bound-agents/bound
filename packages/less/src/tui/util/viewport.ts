@@ -18,6 +18,19 @@ export interface TranscriptLine {
 	itemKey: string;
 	/** Display text, already wrapped to the viewport width (may carry SGR styling). */
 	text: string;
+	/**
+	 * Inline images whose top-left cell sits on this line (#400). Fullscreen
+	 * places them out of band (see fullscreen-images.ts); the text only holds
+	 * the reserved blank rows and the caption.
+	 */
+	images?: readonly TranscriptLineImage[];
+}
+
+export interface TranscriptLineImage {
+	/** Preview-cache key (the `pv:` hash stamped into the image block). */
+	hash: string;
+	/** Visible cell (0-based) of the image's left edge on its first line. */
+	col: number;
 }
 
 interface ViewportAnchor {

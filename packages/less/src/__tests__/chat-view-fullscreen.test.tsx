@@ -207,6 +207,81 @@ describe("ChatView --fullscreen", () => {
 		unmount();
 	});
 
+	it("draws a right-edge scrollbar only once the transcript outgrows the viewport", async () => {
+		const short = render(
+			React.createElement(
+				ChatView,
+				makeProps({ fullscreen: true, messages: manyMessages.slice(0, 2) }),
+			),
+		);
+		await tick();
+		expect(stripAnsi(short.lastFrame() ?? "")).not.toContain("┃");
+		short.unmount();
+
+		const long = render(
+			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+		);
+		await tick(160);
+		const rows = stripAnsi(long.lastFrame() ?? "").split("\n");
+		// Pinned to the bottom: the thumb sits on the viewport's last rows.
+		const thumbRows = rows.filter((row) => row.endsWith("┃"));
+		expect(thumbRows.length).toBeGreaterThan(0);
+		expect(rows[0].endsWith("│")).toBe(true);
+		// The transcript narrowed by one column, so no row overflows the terminal.
+		for (const row of rows) expect([...row].length).toBeLessThanOrEqual(100);
+		long.unmount();
+	});
+
+	it("clicking the ↓ more lines row jumps back to the bottom", async () => {
+		const { lastFrame, unmount } = render(
+			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+		);
+		await tick(160);
+		emitFullscreenMouse(parseSgrMouse("\u001B[<64;5;5M") ?? []);
+		await tick();
+		const rows = stripAnsi(lastFrame() ?? "").split("\n");
+		const y = rows.findIndex((row) => /more lines? · Ctrl\+G/.test(row)) + 1;
+		expect(y).toBeGreaterThan(0);
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;4;${y}M\u001B[<0;4;${y}m`) ?? []);
+		await tick();
+		const frame = lastFrame() ?? "";
+		expect(frame).not.toMatch(/more lines? · Ctrl\+G/);
+		expect(frame).toContain("message number 29");
+		unmount();
+	});
+
+	it("clicking a URL copies it and confirms in the activity row; a drag still selects", async () => {
+		const clipboard = vi.fn(async () => ({ osc52: true, native: null }));
+		const messages = [
+			msg({ id: "u1", role: "user", content: "where are the docs" }),
+			msg({ id: "a1", role: "assistant", content: "see https://example.com/docs now" }),
+		];
+		const { lastFrame, unmount } = render(
+			React.createElement(ChatView, makeProps({ fullscreen: true, messages, clipboard })),
+		);
+		await tick();
+		const rows = stripAnsi(lastFrame() ?? "").split("\n");
+		const y = rows.findIndex((row) => row.includes("https://example.com/docs")) + 1;
+		expect(y).toBeGreaterThan(0);
+		const x = rows[y - 1].indexOf("https") + 3;
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;${x};${y}M\u001B[<0;${x};${y}m`) ?? []);
+		await tick();
+		expect(clipboard).toHaveBeenCalledTimes(1);
+		expect((clipboard.mock.calls[0] as unknown as [string])[0]).toBe("https://example.com/docs");
+		expect(lastFrame() ?? "").toContain("Copied link https://example.com/docs");
+
+		// Press on the URL, drag away: the drag-select path owns it, not the click.
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;${x};${y}M`) ?? []);
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<32;${x + 6};${y}M`) ?? []);
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;${x + 6};${y}m`) ?? []);
+		await tick();
+		expect(clipboard).toHaveBeenCalledTimes(2);
+		expect((clipboard.mock.calls[1] as unknown as [string])[0]).not.toBe(
+			"https://example.com/docs",
+		);
+		unmount();
+	});
+
 	it("Alt+y yanks the last assistant message without touching the draft", async () => {
 		const clipboard = vi.fn(async () => ({ osc52: false, native: "pbcopy" }));
 		const { lastFrame, stdin, unmount } = render(
