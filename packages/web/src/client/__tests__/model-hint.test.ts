@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { buildModelOptions, logicalModelFor, resolveInitialModel } from "../lib/model-hint";
+import {
+	buildModelOptions,
+	logicalModelFor,
+	requestedModelForNextTurn,
+	resolveInitialModel,
+} from "../lib/model-hint";
 
 const models = [
 	{ id: "zai-glm-5.3-flash", logical_model: "glm-5-3-flash", display_name: "GLM-5.3 Flash" },
@@ -103,5 +108,33 @@ describe("resolveInitialModel", () => {
 				routing,
 			}).modelId,
 		).toBe("claude-opus-5-5");
+	});
+});
+
+describe("requestedModelForNextTurn (#390)", () => {
+	it("prefers the original requested model when the latest turn was a substitute", () => {
+		expect(
+			requestedModelForNextTurn(
+				{ model_id: "zai-glm-5.4", substituted_from: "claude-opus-5-5" },
+				"zai-glm-5.4",
+			),
+		).toBe("claude-opus-5-5");
+	});
+
+	it("keeps the latest message model when the latest turn was not substituted", () => {
+		expect(
+			requestedModelForNextTurn({ model_id: "gpt-6-astra", substituted_from: null }, "gpt-6-astra"),
+		).toBe("gpt-6-astra");
+	});
+
+	it("ignores a same-model failover marker", () => {
+		expect(
+			requestedModelForNextTurn({ model_id: "kimi-k3", substituted_from: "kimi-k3" }, "kimi-k3"),
+		).toBe("kimi-k3");
+	});
+
+	it("falls back to the latest message model with no provenance", () => {
+		expect(requestedModelForNextTurn(null, "kimi-k3")).toBe("kimi-k3");
+		expect(requestedModelForNextTurn(undefined, null)).toBeNull();
 	});
 });

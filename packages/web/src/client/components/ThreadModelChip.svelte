@@ -4,17 +4,22 @@
 	// Thread header chip (2026-11-21-model-routing.md §9.1). Shows the logical
 	// model name. When the thread is running off its preferred route, a quiet
 	// `· via <host> / <provider>` suffix appears with an explanatory tooltip. A
-	// hard route pin renders with a distinct lock indicator so a forgotten debug
-	// pin stands out.
+	// refusal substitution (#391) names the substitute beside the requested model
+	// (`Claude Opus 5.5 → GLM 5.4 · via MSI / zai`), so the route reads as the
+	// substitute's, never grafted onto the requested model. A hard route pin
+	// renders with a distinct lock indicator so a forgotten debug pin stands out.
 
 	const {
 		model,
+		substitute = null,
 		viaHost = null,
 		viaProvider = null,
 		pinned = false,
 		kind = null,
 	} = $props<{
 		model: string;
+		/** Display name of the substitute that served the latest turn, when `kind` is substitution. */
+		substitute?: string | null;
 		/** Friendly host name of the serving route when off-preferred, else null. */
 		viaHost?: string | null;
 		/** Provider of the serving route when off-preferred, else null. */
@@ -41,6 +46,9 @@
 		<Lock size={11} aria-label="Pinned route" />
 	{/if}
 	<span class="name">{model}</span>
+	{#if kind === "substitution" && substitute && substitute !== model}
+		<span class="sub" title="Model substituted after a refusal">→ {substitute}</span>
+	{/if}
 	{#if offPreferred}
 		<span class="via" title={viaTitle}>
 			· via {viaLabel}
@@ -66,6 +74,9 @@
 		color: var(--accent);
 	}
 	.via {
+		color: var(--warn);
+	}
+	.sub {
 		color: var(--warn);
 	}
 </style>

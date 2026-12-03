@@ -55,3 +55,46 @@ describe("ModelSubstitutionNotice", () => {
 		expect(retry).toBeUndefined();
 	});
 });
+
+describe("ModelSubstitutionNotice display names + dismissal (#391)", () => {
+	const names: Record<string, string> = {
+		"claude-opus-5-5": "Claude Opus 5.5",
+		"zai-glm-5.4": "GLM 5.4",
+	};
+	const modelDisplay = (id: string | null) => (id ? (names[id] ?? id) : "—");
+
+	it("renders display names, not raw ids, including the retry label", async () => {
+		const { target } = await mountNotice({
+			original: "claude-opus-5-5",
+			substitute: "zai-glm-5.4",
+			modelDisplay,
+			onRetry: () => {},
+		});
+		const text = target.textContent ?? "";
+		expect(text).toContain("Claude Opus 5.5");
+		expect(text).toContain("GLM 5.4");
+		expect(text).not.toContain("zai-glm-5.4");
+		const retry = [...target.querySelectorAll("button")].find((b) =>
+			b.textContent?.includes("Try Claude Opus 5.5 again"),
+		);
+		expect(retry).toBeDefined();
+	});
+
+	it("dismisses per thread + notice id", async () => {
+		const props = {
+			original: "claude-opus-5-5",
+			substitute: "zai-glm-5.4",
+			threadId: "thread-sub",
+			noticeId: "substitution:turn-9",
+		};
+		const first = await mountNotice(props);
+		const btn = first.target.querySelector(".dismiss") as HTMLElement;
+		btn.dispatchEvent(new (globalThis as typeof window).Event("click", { bubbles: true }));
+		await dom.settle();
+		expect(first.target.querySelector(".subst-notice")).toBeNull();
+		const again = await mountNotice(props);
+		expect(again.target.querySelector(".subst-notice")).toBeNull();
+		const other = await mountNotice({ ...props, noticeId: "substitution:turn-10" });
+		expect(other.target.querySelector(".subst-notice")).not.toBeNull();
+	});
+});

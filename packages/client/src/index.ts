@@ -30,6 +30,8 @@ export type {
 	FallbackPolicyInfo,
 	FileListEntry,
 	HostStatus,
+	LlmFallbackEvent,
+	LlmRefusalEvent,
 	MemoryGraphEdge,
 	MemoryGraphNode,
 	MemoryGraphResponse,

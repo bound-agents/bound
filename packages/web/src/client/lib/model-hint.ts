@@ -104,3 +104,27 @@ export function resolveInitialModel(
 	}
 	return { selectedModel: defaultModel, modelId: defaultModel };
 }
+
+/** The latest turn's routing provenance fields relevant to model prefill. */
+export interface LatestTurnModel {
+	model_id: string;
+	substituted_from: string | null;
+	created_at?: string;
+}
+
+/**
+ * The model a hint-less thread should request on its next turn (#390). A
+ * refusal fallback is temporary: when the latest turn was served by a
+ * substitute, `substituted_from` names the model the operator asked for, and
+ * the next turn retries it instead of inheriting the serving fallback backend.
+ * Otherwise the latest message's model stands.
+ */
+export function requestedModelForNextTurn(
+	latestTurn: LatestTurnModel | null | undefined,
+	latestMessageModel: string | null | undefined,
+): string | null {
+	if (latestTurn?.substituted_from && latestTurn.substituted_from !== latestTurn.model_id) {
+		return latestTurn.substituted_from;
+	}
+	return latestMessageModel ?? null;
+}
