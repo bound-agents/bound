@@ -161,3 +161,36 @@ describe("ChatView offline submit", () => {
 		r.unmount();
 	});
 });
+
+describe("App server error frames (#402)", () => {
+	function errorHandler(client: BoundClient): (data: unknown) => void {
+		const on = client.on as unknown as { mock: { calls: Array<[string, (d: unknown) => void]> } };
+		const call = on.mock.calls.find((c) => c[0] === "error");
+		if (!call) throw new Error("App did not subscribe to error frames");
+		return call[1];
+	}
+
+	it("shows a server error frame in the error banner", async () => {
+		const client = makeClient();
+		const r = renderApp(client);
+		await tick();
+		errorHandler(client)({
+			type: "error",
+			code: "invalid_content",
+			message: "Content must not be empty",
+		});
+		const frame = await waitForFrame(r, (f) => f.includes("Content must not be empty"));
+		expect(frame).toContain("Server error: Content must not be empty");
+		r.unmount();
+	});
+
+	it("ignores socket-level error events without a code", async () => {
+		const client = makeClient();
+		const r = renderApp(client);
+		await tick();
+		errorHandler(client)({ type: "error", message: "socket hiccup" });
+		await tick();
+		expect(r.lastFrame() ?? "").not.toContain("socket hiccup");
+		r.unmount();
+	});
+});
