@@ -516,7 +516,7 @@ async function main(): Promise<void> {
 				mcpConfigs={mcpConfig.servers}
 				logger={logger}
 				initialMessages={attachResult.messages}
-				model={attachResult.lastUsedModelId ?? config.model}
+				model={attachResult.requestedModelHint ?? attachResult.lastUsedModelId ?? config.model}
 				toolHandlers={toolSet.handlers}
 				initialThreadTitle={initialThread.title}
 				terminalTitle={terminalTitle}

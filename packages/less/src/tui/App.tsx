@@ -1,6 +1,12 @@
-import type { BoundClient } from "@bound/client";
+import type {
+	BoundClient,
+	ClusterModelInfo,
+	ModelRoutingInfo,
+	TurnProvenanceInfo,
+} from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
+import { isReasoningEffortLevel, REASONING_EFFORT_LEVELS } from "@bound/shared";
 import { Box } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -20,6 +26,16 @@ import { useMcpServers } from "./hooks/useMcpServers";
 import { useMessages } from "./hooks/useMessages";
 import { useStreamingToolInputs } from "./hooks/useStreamingToolInputs";
 import { useToolCalls } from "./hooks/useToolCalls";
+import {
+	annotateMessagesWithProvenance,
+	availabilityLabel,
+	buildLogicalModelIndex,
+	buildMessageProvenanceMap,
+	buildSiteHostIndex,
+	describeTurnProvenance,
+	modelAvailability,
+	toLogicalModel,
+} from "./util/model-provenance";
 import { CLEAR_TERMINAL } from "./util/resizeRedraw";
 import { type ModelCandidate, resolveModelName } from "./util/resolve-model";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./util/terminal-title";
@@ -228,14 +244,29 @@ export function App({
 	const [isProcessing, setIsProcessing] = useState(false);
 	// Tool calls whose arguments are still streaming from the model (#246).
 	const streamingToolInputs = useStreamingToolInputs(client, state.threadId);
+	// Model actually serving the live turn (`thread:status.model`, #392). Kept
+	// apart from `state.model` (what the session requests) so a fallback
+	// substitute shows in the status bar without changing the next request.
+	const [servingModelId, setServingModelId] = useState<string | null>(null);
+	// Bumped when a turn finishes, so provenance re-loads for the new turn.
+	const [turnsCompleted, setTurnsCompleted] = useState(0);
+	const wasActiveRef = useRef(false);
 	useEffect(() => {
 		// A new thread starts idle: a spinner from the thread we left (whose
 		// inactive status we will never receive now) must not carry over.
 		setIsProcessing(false);
+		setServingModelId(null);
+		wasActiveRef.current = false;
 		if (!client) return;
-		const handler = (data: { thread_id: string; active: boolean }) => {
+		const handler = (data: { thread_id: string; active: boolean; model?: string | null }) => {
 			if (data.thread_id === state.threadId) {
 				setIsProcessing(data.active);
+				if (data.active) {
+					if (data.model) setServingModelId(data.model);
+				} else if (wasActiveRef.current) {
+					setTurnsCompleted((n) => n + 1);
+				}
+				wasActiveRef.current = data.active;
 			}
 		};
 		client.on("thread:status", handler);
@@ -269,6 +300,10 @@ export function App({
 	const [modelDisplayNames, setModelDisplayNames] = useState<ReadonlyMap<string, string>>(
 		() => new Map(),
 	);
+	// Catalogs kept for logical-model normalization, availability, and failover
+	// host names (#390, #392).
+	const [catalogModels, setCatalogModels] = useState<readonly ClusterModelInfo[]>([]);
+	const [routingModels, setRoutingModels] = useState<readonly ModelRoutingInfo[]>([]);
 	useEffect(() => {
 		if (!client) return;
 		let cancelled = false;
@@ -309,6 +344,8 @@ export function App({
 					if (m.logical_model && !names.has(m.logical_model)) names.set(m.logical_model, name);
 				}
 				setModelDisplayNames(names);
+				setCatalogModels(res.models);
+				setRoutingModels(routing.models);
 			})
 			.catch(() => {
 				// Best-effort: an older server / failed fetch leaves the id showing.
@@ -322,6 +359,82 @@ export function App({
 		[modelDisplayNames],
 	);
 	const modelDisplay = state.model ? displayModel(state.model) : null;
+	const logicalIndex = useMemo(
+		() => buildLogicalModelIndex(catalogModels, routingModels),
+		[catalogModels, routingModels],
+	);
+	const siteHosts = useMemo(() => buildSiteHostIndex(routingModels), [routingModels]);
+
+	// Per-turn provenance (#392): loaded on attach and after every completed
+	// turn, folded into assistant metadata so MessageBlock renders a durable
+	// fallback/failover annotation.
+	const [turnProvenance, setTurnProvenance] = useState<readonly TurnProvenanceInfo[]>([]);
+	useEffect(() => {
+		if (!client || typeof client.getThreadProvenance !== "function") return;
+		let cancelled = false;
+		void turnsCompleted;
+		Promise.resolve()
+			.then(() => client.getThreadProvenance(state.threadId))
+			.then((res) => {
+				if (!cancelled) setTurnProvenance(res.turns ?? []);
+			})
+			.catch(() => {
+				// Best-effort annotation; an older server has no endpoint.
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [client, state.threadId, turnsCompleted]);
+	const annotatedMessages = useMemo(
+		() =>
+			annotateMessagesWithProvenance(
+				messages,
+				buildMessageProvenanceMap(messages, turnProvenance, siteHosts),
+			),
+		[messages, turnProvenance, siteHosts],
+	);
+	// Latest turn's failover host, for the status bar.
+	const latestProvenance = useMemo(() => {
+		const last = [...turnProvenance].sort(
+			(a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
+		)[turnProvenance.length - 1];
+		return last ? describeTurnProvenance(last, siteHosts) : null;
+	}, [turnProvenance, siteHosts]);
+	// Serving model for the status bar: the live turn's model, else the latest
+	// substituted turn's. Hidden when it is the requested model.
+	const servingRaw = servingModelId ?? latestProvenance?.servedModel ?? null;
+	const servingDiffers =
+		servingRaw !== null &&
+		state.model !== null &&
+		toLogicalModel(servingRaw, logicalIndex) !== toLogicalModel(state.model, logicalIndex);
+	const servingDisplay = servingDiffers && servingRaw ? displayModel(servingRaw) : null;
+
+	// Effective reasoning effort for the requested model (#392): the cluster's
+	// per-model effort, else the cluster default. Server-owned; `/effort` edits it.
+	const [effortConfig, setEffortConfig] = useState<{
+		default_effort: string | null;
+		model_efforts: Record<string, string>;
+	} | null>(null);
+	const loadEffortConfig = useCallback(async () => {
+		if (!client || typeof client.getClusterDefaults !== "function") return null;
+		const res = await client.getClusterDefaults();
+		const next = {
+			default_effort: res.default_effort ?? null,
+			model_efforts: res.model_efforts ?? {},
+		};
+		setEffortConfig(next);
+		return next;
+	}, [client]);
+	useEffect(() => {
+		void loadEffortConfig().catch(() => {
+			// Best-effort: an older server leaves effort hidden.
+		});
+	}, [loadEffortConfig]);
+	const requestedLogical = state.model ? toLogicalModel(state.model, logicalIndex) : null;
+	const effectiveEffort = effortConfig
+		? ((requestedLogical ? effortConfig.model_efforts[requestedLogical] : undefined) ??
+			effortConfig.default_effort)
+		: null;
 	// Banners stay one line: a long display name must not grow the frame past
 	// stdout.rows (Ink then full-clears the terminal).
 	const bannerModel = (id: string) => truncateLabel(displayModel(id), 40);
@@ -438,10 +551,15 @@ export function App({
 			replaceMessages(result.attachResult.messages);
 			dispatch({ type: "SET_THREAD", threadId: result.threadId });
 
-			// Resume the thread on the model it last used. A thread with no
-			// model-bearing history (fresh thread, or model rows outside the
-			// fetch window) keeps the current selection.
-			const inheritedModel = result.attachResult.lastUsedModelId;
+			// Resume the thread on the model it REQUESTS (`model_hint`), never the
+			// fallback that last served it (#390). Without a hint, the last serving
+			// backend normalized to its logical model. A thread with neither keeps
+			// the current selection.
+			const inheritedModel =
+				result.attachResult.requestedModelHint ??
+				(result.attachResult.lastUsedModelId
+					? toLogicalModel(result.attachResult.lastUsedModelId, logicalIndex)
+					: null);
 			if (inheritedModel && inheritedModel !== state.model) {
 				dispatch({ type: "SET_MODEL", model: inheritedModel });
 				dispatch({
@@ -457,12 +575,23 @@ export function App({
 		dispatch({ type: "SET_MODEL", model });
 	};
 
+	// A warning suffix when the selected model cannot currently serve (#392).
+	const availabilityWarning = (logical: string): string => {
+		const label = availabilityLabel(modelAvailability(logical, catalogModels, routingModels));
+		return label ? ` — warning: ${label}; turns may fall back or fail` : "";
+	};
+
 	// `/model <name>`: resolve against the available models so a typo is an
 	// error, not a silently-accepted unknown id.
 	const handleModelByName = async (name: string) => {
 		if (!client) return;
 		try {
-			const res = await client.listModels();
+			const [res, routing] = await Promise.all([
+				client.listModels(),
+				Promise.resolve()
+					.then(() => client.getRoutingModels())
+					.catch(() => ({ models: [] as ModelRoutingInfo[] })),
+			]);
 			const candidates: ModelCandidate[] = res.models.map((m) => ({
 				id: m.logical_model ?? m.id,
 				aliases: [
@@ -478,7 +607,15 @@ export function App({
 				return;
 			}
 			handleSetModel(match);
-			handleSetBanner(`Model switched to ${bannerModel(match)}`, "info");
+			const label = availabilityLabel(modelAvailability(match, res.models, routing?.models ?? []));
+			if (label) {
+				handleSetBanner(
+					`Model switched to ${bannerModel(match)} — warning: ${label}; turns may fall back or fail`,
+					"error",
+				);
+			} else {
+				handleSetBanner(`Model switched to ${bannerModel(match)}`, "info");
+			}
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : String(error);
 			handleSetBanner(`Could not load models: ${errorMsg}`, "error");
@@ -487,6 +624,54 @@ export function App({
 
 	const handleSetBanner = (message: string | null, bannerType: "error" | "info" | null) => {
 		dispatch({ type: "SET_BANNER", message, bannerType });
+	};
+
+	// `/effort [level|clear]` (#392). There is no per-thread effort API, so the
+	// knob is the cluster's per-model effort (`routing.model_efforts`) for the
+	// requested logical model — it applies to every thread using that model.
+	const handleEffort = async (arg: string) => {
+		if (!client) return;
+		const level = arg.toLowerCase();
+		const target = requestedLogical;
+		try {
+			if (!level) {
+				const cfg = (await loadEffortConfig()) ?? effortConfig;
+				const perModel = target ? cfg?.model_efforts[target] : undefined;
+				const effective = perModel ?? cfg?.default_effort ?? null;
+				const source = perModel ? "per-model" : cfg?.default_effort ? "cluster default" : "";
+				handleSetBanner(
+					effective
+						? `Effort: ${effective} (${source}${target ? ` for ${bannerModel(target)}` : ""}). Levels: ${REASONING_EFFORT_LEVELS.join(", ")}`
+						: `Effort: provider default (none configured). Levels: ${REASONING_EFFORT_LEVELS.join(", ")}`,
+					"info",
+				);
+				return;
+			}
+			if (!target) {
+				handleSetBanner("/effort needs a selected model: run /model first.", "error");
+				return;
+			}
+			if (level !== "clear" && !isReasoningEffortLevel(level)) {
+				handleSetBanner(
+					`Unknown effort: ${arg}. Use one of: ${REASONING_EFFORT_LEVELS.join(", ")}, or clear`,
+					"error",
+				);
+				return;
+			}
+			await client.setClusterDefaults({
+				model_efforts: { [target]: level === "clear" ? null : level },
+			});
+			await loadEffortConfig().catch(() => null);
+			handleSetBanner(
+				level === "clear"
+					? `Effort for ${bannerModel(target)} cleared (cluster-wide)`
+					: `Effort for ${bannerModel(target)} set to ${level} (cluster-wide)`,
+				"info",
+			);
+		} catch (error) {
+			const errorMsg = error instanceof Error ? error.message : String(error);
+			handleSetBanner(`/effort failed: ${errorMsg}`, "error");
+		}
 	};
 
 	const handleDismissBanner = () => {
@@ -592,7 +777,7 @@ export function App({
 				connectionState={connectionState}
 				cwd={cwd}
 				commitHash={commitHash}
-				messages={messages}
+				messages={annotatedMessages}
 				inFlightTools={inFlightTools}
 				streamingToolInputs={streamingToolInputs}
 				mcpServerCount={mcpServerCount}
@@ -601,6 +786,12 @@ export function App({
 				ctrlCHint={ctrlCHint}
 				isProcessing={isProcessing}
 				onModelChange={(name) => void handleModelByName(name)}
+				onEffort={(level) => void handleEffort(level)}
+				statusExtras={{
+					servingModel: servingDisplay,
+					failoverHost: latestProvenance?.failoverHost ?? null,
+					effort: effectiveEffort,
+				}}
 				onModelPicker={() => handleSetView("picker", "model")}
 				onAttachThread={() => handleSetView("picker", "thread")}
 				onMcpView={() => handleSetView("mcp")}
@@ -622,15 +813,21 @@ export function App({
 						/* hot-reload handled inside McpView */
 					}}
 					onCancel={() => handleSetView("chat")}
+					fullscreen={fullscreen}
 				/>
 			)}
 			{state.view === "inspector" && (
-				<InspectorView messages={messages} onClose={() => handleSetView("chat")} />
+				<InspectorView
+					messages={messages}
+					onClose={() => handleSetView("chat")}
+					fullscreen={fullscreen}
+				/>
 			)}
 			{state.view === "picker" && state.pickerMode && (
 				<PickerView
 					mode={state.pickerMode}
 					client={client}
+					fullscreen={fullscreen}
 					currentValue={state.pickerMode === "model" ? (state.model ?? undefined) : undefined}
 					onSelect={(value) => {
 						if (state.pickerMode === "thread") {
@@ -638,7 +835,11 @@ export function App({
 						} else if (state.pickerMode === "model") {
 							handleSetModel(value);
 							handleSetView("chat");
-							handleSetBanner(`Model switched to ${bannerModel(value)}`, "info");
+							const warning = availabilityWarning(value);
+							handleSetBanner(
+								`Model switched to ${bannerModel(value)}${warning}`,
+								warning ? "error" : "info",
+							);
 						}
 					}}
 					onCancel={() => handleSetView("chat")}

@@ -3,6 +3,7 @@ import type React from "react";
 import type { McpServerConfig } from "../../config";
 import type { McpServerManager } from "../../mcp/manager";
 import { ActionBar, Badge, ModalOverlay, SelectList } from "../components";
+import { useTerminalSize } from "../hooks/useTerminalSize";
 import { tokens } from "../theme";
 
 export interface McpViewProps {
@@ -10,6 +11,8 @@ export interface McpViewProps {
 	mcpConfigs: McpServerConfig[];
 	onConfigChange: (configs: McpServerConfig[]) => void;
 	onCancel: () => void;
+	/** Fullscreen mode (#399): clip to the terminal height; the wheel moves the selection. */
+	fullscreen?: boolean;
 }
 
 /**
@@ -22,12 +25,14 @@ export function McpView({
 	mcpConfigs,
 	onConfigChange: _onConfigChange,
 	onCancel,
+	fullscreen = false,
 }: McpViewProps): React.ReactElement {
 	const serverStates = mcpManager.getServerStates();
+	const { rows: termRows } = useTerminalSize();
 
 	const items = mcpConfigs.map((config) => ({ config, state: serverStates.get(config.name) }));
 
-	return (
+	const body = (
 		<ModalOverlay onDismiss={onCancel}>
 			<Box flexDirection="column">
 				<Text bold>MCP Server Configuration</Text>
@@ -43,6 +48,7 @@ export function McpView({
 							}}
 							onCancel={onCancel}
 							handleCancelKeys={false}
+							wheel={fullscreen}
 							renderItem={(item) => (
 								<Box>
 									<Text>{item.config.name}</Text>
@@ -71,5 +77,12 @@ export function McpView({
 				</Box>
 			</Box>
 		</ModalOverlay>
+	);
+
+	if (!fullscreen) return body;
+	return (
+		<Box flexDirection="column" height={Math.max(1, termRows - 1)} overflow="hidden">
+			{body}
+		</Box>
 	);
 }

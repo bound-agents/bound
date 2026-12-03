@@ -12,6 +12,11 @@ import { withLessTelemetry } from "../telemetry";
 import { buildSessionPrompt, buildToolSet } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
+import {
+	annotateMessagesWithProvenance,
+	buildMessageProvenanceMap,
+	buildSiteHostIndex,
+} from "../tui/util/model-provenance";
 import { collectToolCallPairing } from "./tool-call-pairing";
 
 /** Recent-message window fetched on attach/replay; bounds memory on very long threads. */
@@ -44,13 +49,21 @@ export interface AttachResult {
 	pendingToolCallIds: string[];
 	mcpFailures: Array<{ serverName: string; error: string }>;
 	/**
-	 * The model that most recently produced a message in this thread, or null
+	 * The backend that most recently produced a message in this thread, or null
 	 * when no fetched message carries one (new/empty thread, or a thread whose
-	 * model-bearing rows fell outside the fetch window). Callers use this to
-	 * seed the session's selected model so an attach resumes the thread on
-	 * the model it was last using rather than the client-config default.
+	 * model-bearing rows fell outside the fetch window). This is the SERVING
+	 * model: on a substituted or failed-over turn it differs from what the thread
+	 * asked for, so callers must not adopt it as the next requested model when
+	 * `requestedModelHint` is set.
 	 */
 	lastUsedModelId: string | null;
+	/**
+	 * The thread's requested logical model (`threads.model_hint`), or null when
+	 * unset or unreadable. Callers seed the session's selected model from this
+	 * first, so reattaching a substituted thread keeps requesting the original
+	 * model instead of silently switching to the fallback that served last.
+	 */
+	requestedModelHint: string | null;
 }
 
 /**
@@ -126,6 +139,39 @@ async function performAttachInner(
 				}),
 			};
 		});
+	}
+
+	// Durable per-turn provenance (#392): fold fallback/failover annotations into
+	// assistant metadata so they render with the history on first paint. Best-
+	// effort; an older server without the endpoint leaves messages untouched.
+	if (typeof client.getThreadProvenance === "function") {
+		try {
+			const [provenance, routing] = await Promise.all([
+				client.getThreadProvenance(threadId),
+				typeof client.getRoutingModels === "function"
+					? client.getRoutingModels().catch(() => ({ models: [] }))
+					: Promise.resolve({ models: [] }),
+			]);
+			const map = buildMessageProvenanceMap(
+				messages,
+				provenance.turns ?? [],
+				buildSiteHostIndex(routing.models ?? []),
+			);
+			messages = annotateMessagesWithProvenance(messages, map);
+		} catch {
+			// Provenance is an annotation; losing it must not fail the attach.
+		}
+	}
+
+	// The thread's requested model, kept apart from the serving model (#390).
+	let requestedModelHint: string | null = null;
+	if (typeof client.getThread === "function") {
+		try {
+			const thread = await client.getThread(threadId);
+			requestedModelHint = thread?.model_hint ?? null;
+		} catch {
+			// Unreadable thread row: fall back to the serving model.
+		}
 	}
 
 	// Scan for unpaired tool calls: a tool_use dispatched without a matching
@@ -227,5 +273,6 @@ async function performAttachInner(
 		pendingToolCallIds,
 		mcpFailures,
 		lastUsedModelId,
+		requestedModelHint,
 	};
 }

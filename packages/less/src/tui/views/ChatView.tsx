@@ -123,7 +123,6 @@ import {
  */
 /** How long a `/sandbox` confirmation stays on screen before clearing itself. */
 const SANDBOX_NOTICE_MS = 8_000;
-
 export const CHAT_SLASH_COMPLETIONS = [
 	{ value: "/help", description: "Show available commands" },
 	{
@@ -133,6 +132,12 @@ export const CHAT_SLASH_COMPLETIONS = [
 		takesArgs: true,
 	},
 	{ value: "/attach", description: "Switch to a different thread" },
+	{
+		value: "/effort",
+		usage: "/effort [level|clear]",
+		description: "Show or set the model's reasoning effort",
+		takesArgs: true,
+	},
 	{ value: "/mcp", description: "MCP server configuration" },
 	{ value: "/inspect", description: "Browse the transcript at full fidelity" },
 	{
@@ -306,6 +311,14 @@ export interface ChatViewProps {
 	ctrlCHint: string | null;
 	isProcessing: boolean;
 	onModelChange: (model: string) => void;
+	/** `/effort [level]` (#392): show (no level) or set the effective reasoning effort. */
+	onEffort?: (level: string) => void;
+	/** Extra StatusBar segments owned by App: serving model, failover host, effort (#392). */
+	statusExtras?: {
+		servingModel?: string | null;
+		failoverHost?: string | null;
+		effort?: string | null;
+	};
 	onModelPicker: () => void;
 	onAttachThread: () => void;
 	onMcpView: () => void;
@@ -408,6 +421,8 @@ export function ChatView({
 	ctrlCHint,
 	isProcessing,
 	onModelChange,
+	onEffort,
+	statusExtras,
 	onModelPicker,
 	onAttachThread,
 	onMcpView,
@@ -1081,6 +1096,12 @@ export function ChatView({
 				return;
 			}
 
+			if (command === "effort") {
+				if (onEffort) onEffort(args.trim());
+				else setCommandError("/effort is not available in this session.");
+				return;
+			}
+
 			if (command === "attach") {
 				onAttachThread();
 				return;
@@ -1422,6 +1443,7 @@ export function ChatView({
 				cwd={cwd}
 				hud={hud}
 				sandboxOverride={describeSandboxOverride(sandboxOverride)}
+				{...statusExtras}
 			/>
 			<ActionBar
 				actions={[

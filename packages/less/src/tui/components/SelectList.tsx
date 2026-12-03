@@ -1,8 +1,9 @@
 import { Box, Text, useInput } from "ink";
 import type React from "react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTerminalSize } from "../hooks/useTerminalSize";
 import { tokens } from "../theme";
+import { onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
 
 export interface SelectListProps<T> {
 	items: T[];
@@ -42,6 +43,12 @@ export interface SelectListProps<T> {
 	 * double-Ctrl-C exit). Defaults to true for standalone lists.
 	 */
 	handleCancelKeys?: boolean;
+	/**
+	 * Fullscreen mode (#399): subscribe to mouse-wheel reports peeled off stdin
+	 * so the wheel moves the selection. Off by default — outside fullscreen the
+	 * terminal owns the wheel (native scrollback).
+	 */
+	wheel?: boolean;
 }
 
 // Hard safety cap to avoid Yoga choking on huge lists.
@@ -64,6 +71,7 @@ export function SelectList<T>({
 	pageSize,
 	reservedRows = DEFAULT_RESERVED_ROWS,
 	handleCancelKeys = true,
+	wheel = false,
 }: SelectListProps<T>): React.ReactElement {
 	const [rawIndex, setSelectedIndex] = useState(0);
 	// Clamp after the list shrinks so the cursor always stays visible.
@@ -79,6 +87,18 @@ export function SelectList<T>({
 		Math.min(MAX_PAGE_SIZE, terminalRows - reservedRows - 2),
 	);
 	const effectivePageSize = pageSize ?? autoSize;
+
+	const itemCountRef = useRef(items.length);
+	itemCountRef.current = items.length;
+	useEffect(() => {
+		if (!wheel) return;
+		return onFullscreenMouse((events) => {
+			const delta = wheelScrollDelta(events);
+			if (delta === 0) return;
+			const last = Math.max(0, itemCountRef.current - 1);
+			setSelectedIndex((prev) => Math.max(0, Math.min(last, Math.min(prev, last) + delta)));
+		});
+	}, [wheel]);
 
 	useInput((input, key) => {
 		if (key.upArrow) {

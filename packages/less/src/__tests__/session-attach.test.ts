@@ -289,6 +289,69 @@ describe("performAttach", () => {
 		expect(result.lastUsedModelId).toBe("glm-5");
 	});
 
+	it("surfaces the thread's requested model_hint apart from the serving model (#390)", async () => {
+		mockClient.listMessages = vi.fn(async () => [
+			{
+				id: "m1",
+				thread_id: "thread1",
+				role: "assistant",
+				content: "served by the fallback",
+				model_id: "sonnet-backend",
+				tool_name: null,
+				created_at: "2026-04-18T00:00:02Z",
+				modified_at: null,
+				host_origin: "local",
+			} as Message,
+		]);
+		(mockClient as unknown as { getThread: unknown }).getThread = vi.fn(async () => ({
+			id: "thread1",
+			model_hint: "claude-opus-5-5",
+		}));
+
+		const result = await performAttach(baseParams());
+
+		expect(result.lastUsedModelId).toBe("sonnet-backend");
+		expect(result.requestedModelHint).toBe("claude-opus-5-5");
+	});
+
+	it("folds substitution provenance into assistant metadata on attach (#392)", async () => {
+		mockClient.listMessages = vi.fn(async () => [
+			{
+				id: "m1",
+				thread_id: "thread1",
+				role: "assistant",
+				content: "done",
+				model_id: "sonnet-backend",
+				tool_name: null,
+				created_at: "2026-04-18T00:00:02Z",
+				modified_at: null,
+				host_origin: "local",
+			} as Message,
+		]);
+		(mockClient as unknown as { getThreadProvenance: unknown }).getThreadProvenance = vi.fn(
+			async () => ({
+				turns: [
+					{
+						id: "turn1",
+						created_at: "2026-04-18T00:00:01Z",
+						model_id: "sonnet-backend",
+						route_id: "site:bedrock:sonnet-backend",
+						substituted_from: "claude-opus-5-5",
+						status: "ok",
+						cost_usd: 0,
+						attempts: null,
+					},
+				],
+			}),
+		);
+
+		const result = await performAttach(baseParams());
+
+		const metadata = JSON.parse(result.messages[0].metadata ?? "{}");
+		expect(metadata.provenance.substitutedFrom).toBe("claude-opus-5-5");
+		expect(metadata.provenance.servedModel).toBe("sonnet-backend");
+	});
+
 	it("returns null lastUsedModelId when no message carries a model", async () => {
 		// The default beforeEach fixture has model_id: null on every row.
 		const result = await performAttach(baseParams());

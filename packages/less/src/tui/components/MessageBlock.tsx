@@ -11,6 +11,11 @@ import { tokens } from "../theme";
 import { parseAuthChallengeNotice } from "../util/auth-challenge";
 import { getImageGraphics, getImagePreview, parseImageDescription } from "../util/image-preview";
 import { parseConversationContent, parseMessageContent } from "../util/message-text";
+import {
+	classifyAlert,
+	formatMessageProvenance,
+	readMessageProvenance,
+} from "../util/model-provenance";
 import { linkifyPath } from "../util/osc8";
 import { tildifyPath, tildifyText } from "../util/path";
 import { stripTerminalControlSequences } from "../util/terminal-control";
@@ -663,6 +668,8 @@ export function MessageBlock({
 		const cacheFragment = cacheUsage
 			? `cache ${formatCompactCount(cacheUsage.read)} r / ${formatCompactCount(cacheUsage.write)} w`
 			: null;
+		const provenance = readMessageProvenance(message.metadata);
+		const provenanceText = provenance ? formatMessageProvenance(provenance) : null;
 		return (
 			<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 				<Text>
@@ -672,6 +679,11 @@ export function MessageBlock({
 					{activitySummary ? <Text dimColor> · {activitySummary}</Text> : null}
 					{cacheFragment ? <Text dimColor> · {cacheFragment}</Text> : null}
 				</Text>
+				{provenanceText ? (
+					<Text color={tokens.warningNotice} wrap="truncate-end">
+						↻ {provenanceText}
+					</Text>
+				) : null}
 				{renderContent(parsedContent)}
 			</StripeBox>
 		);
@@ -1132,19 +1144,21 @@ export function MessageBlock({
 	}
 
 	if (message.role === "alert") {
-		// System-generated error surfacing (e.g. failed inference). Red stripe
-		// + "alert" header so it reads as a turn in the transcript like every
-		// other message, not as raw floating text (#139).
+		// System-generated alerts. Fatal ones (failed inference, refusals) get a
+		// red stripe + "alert" header so they read as a transcript turn (#139).
+		// Informational fallback/substitution/failover notices (#392) get the
+		// warning color and a "notice" header: the turn continued, nothing broke.
+		const alertText = stripTerminalControlSequences(
+			typeof parsedContent === "string" ? parsedContent : JSON.stringify(parsedContent),
+		);
+		const isNotice = classifyAlert(alertText, message.metadata) === "notice";
+		const alertColor = isNotice ? tokens.warningNotice : tokens.alertStripe;
 		return (
-			<StripeBox color={tokens.alertStripe} width={stripeWidth}>
-				<Text bold color={tokens.alertStripe}>
-					alert
+			<StripeBox color={alertColor} width={stripeWidth}>
+				<Text bold color={alertColor}>
+					{isNotice ? "notice" : "alert"}
 				</Text>
-				<Text color={tokens.alertStripe}>
-					{stripTerminalControlSequences(
-						typeof parsedContent === "string" ? parsedContent : JSON.stringify(parsedContent),
-					)}
-				</Text>
+				{isNotice ? <Text>{alertText}</Text> : <Text color={alertColor}>{alertText}</Text>}
 			</StripeBox>
 		);
 	}
