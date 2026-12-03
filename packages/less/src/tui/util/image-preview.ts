@@ -13,7 +13,7 @@
  * hosts) miss the cache and degrade to a text placeholder — correct: their
  * bytes were never on this terminal's clipboard.
  */
-import type { GraphicsCursorMode } from "./terminal-graphics";
+import type { GraphicsCursorMode, GraphicsProtocol } from "./terminal-graphics";
 
 const cache = new Map<string, string[]>();
 /** Parallel cache: the graphics-protocol escape for a hash, when the terminal
@@ -36,6 +36,12 @@ export interface GraphicsPreview {
 	/** Cursor-footprint strategy the escape was encoded for; GraphicsImage must
 	 *  render to match. Absent → `reserve` (the historical default). */
 	mode?: GraphicsCursorMode;
+	/** Protocol the escape was encoded for. Fullscreen (#400) places kitty
+	 *  images out of band and needs to know which escapes it may re-issue. */
+	protocol?: GraphicsProtocol;
+	/** Raw PNG base64, kept for kitty only: fullscreen uploads it once by id
+	 *  and re-places it as the viewport scrolls instead of re-emitting `escape`. */
+	pngBase64?: string;
 }
 
 /** FNV-1a 32-bit over the raw bytes, hex-encoded. Identity, not security. */

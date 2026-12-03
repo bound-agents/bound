@@ -48,15 +48,28 @@ import { tokens } from "../theme";
 import { readClipboardImage } from "../util/clipboard-image";
 import {
 	applyScrollAction,
+	type CellPoint,
 	classifyScrollKey,
+	isFollowRowClick,
 	isFullscreenReservedInput,
+	isPlainClick,
 	isSearchKey,
 	isYankKey,
+	linkAtColumn,
 	onFullscreenMouse,
 	parseSgrMouse,
+	renderScrollbar,
 	type SgrMouseEvent,
 	wheelScrollDelta,
+	writeSynchronized,
 } from "../util/fullscreen";
+import {
+	createFullscreenImageManager,
+	type FullscreenImageManager,
+	lookupFullscreenImage,
+	prepareViewportLines,
+	visibleImagePlacements,
+} from "../util/fullscreen-images";
 import {
 	cycleMatch,
 	findSearchMatches,
@@ -103,7 +116,6 @@ import {
 import {
 	buildTranscriptLines,
 	createTranscriptLineCache,
-	stripGraphicsEscapes,
 	type TranscriptLineSource,
 } from "../util/transcript-lines";
 import {
@@ -609,6 +621,11 @@ export function ChatView({
 	// Ordered transcript with live AND completed Yard cards interleaved at
 	// their run-start position (#314), flattened to wrapped lines for the
 	// app-owned viewport. Empty (and free) in the default mode.
+	// The 1-column scrollbar (#398) narrows the transcript by one column while
+	// it shows. It shows once the transcript (rendered at the current width)
+	// outgrows the viewport; the flip is stable because narrowing only adds lines.
+	const [scrollbarShown, setScrollbarShown] = useState(false);
+	const transcriptColumns = Math.max(1, termColumns - (fullscreen && scrollbarShown ? 1 : 0));
 	const fullscreenSources = useMemo<TranscriptLineSource[]>(() => {
 		if (!fullscreen) return [];
 		const items = buildFullscreenTranscriptItems(
@@ -638,7 +655,7 @@ export function ChatView({
 						<YardExecutionCard
 							tree={item.snapshot}
 							running={item.running}
-							terminalColumns={termColumns}
+							terminalColumns={transcriptColumns}
 						/>
 					),
 				};
@@ -671,11 +688,12 @@ export function ChatView({
 						showRequest={meta?.total != null && meta.total > 1}
 						callCreatedAt={meta?.callCreatedAt}
 						activitySummary={activity}
-						terminalColumns={termColumns}
+						terminalColumns={transcriptColumns}
 						cwd={cwd}
 						userDisplayName={userDisplayName}
 						agentName={agentName}
 						auxAgentName={auxAgentName}
+						inlineImageMarkers
 					/>
 				),
 			};
@@ -694,11 +712,12 @@ export function ChatView({
 				render: () => (
 					<MessageBlock
 						message={pending}
-						terminalColumns={termColumns}
+						terminalColumns={transcriptColumns}
 						cwd={cwd}
 						userDisplayName={userDisplayName}
 						agentName={agentName}
 						auxAgentName={auxAgentName}
+						inlineImageMarkers
 					/>
 				),
 			});
@@ -710,7 +729,7 @@ export function ChatView({
 				signature: `${input.name}\u0000${input.partialArgs.length}\u0000${input.done}`,
 				marginTop: 0,
 				marginBottom: 1,
-				render: () => <StreamingToolInputCard input={input} terminalColumns={termColumns} />,
+				render: () => <StreamingToolInputCard input={input} terminalColumns={transcriptColumns} />,
 			});
 		}
 		const stdoutBudget = computeStdoutRowBudget(termRows, visibleInFlight.length);
@@ -727,7 +746,7 @@ export function ChatView({
 						startTime={tool.startTime}
 						stdout={tool.stdout}
 						argsSummary={tool.args ? summarizeToolArgs(tool.toolName, tool.args) : undefined}
-						terminalColumns={termColumns}
+						terminalColumns={transcriptColumns}
 						maxStdoutRows={stdoutBudget}
 					/>
 				),
@@ -746,7 +765,7 @@ export function ChatView({
 		toolResultMeta,
 		turnActivity,
 		layout,
-		termColumns,
+		transcriptColumns,
 		termRows,
 		commitHash,
 		cwd,
@@ -762,13 +781,17 @@ export function ChatView({
 	useEffect(() => {
 		if (!fullscreen) return;
 		const timer = setTimeout(() => {
-			const lines = buildTranscriptLines(fullscreenSources, termColumns, lineCacheRef.current);
-			setFullscreenLines(
-				lines.map((line) => ({ itemKey: line.itemKey, text: stripGraphicsEscapes(line.text) })),
+			const lines = buildTranscriptLines(
+				fullscreenSources,
+				transcriptColumns,
+				lineCacheRef.current,
 			);
+			// Image markers come off the lines into `images` (#400); any stray
+			// graphics escape is dropped so a repaint never re-blits it.
+			setFullscreenLines(prepareViewportLines(lines));
 		}, 0);
 		return () => clearTimeout(timer);
-	}, [fullscreen, fullscreenSources, termColumns]);
+	}, [fullscreen, fullscreenSources, transcriptColumns]);
 	const [viewport, setViewport] = useState<ViewportState>(PINNED_VIEWPORT);
 	const chromeRef = useRef<DOMElement>(null);
 	const chromeMetrics = useBoxMetrics(chromeRef);
@@ -777,6 +800,49 @@ export function ChatView({
 		? chromeMetrics.height
 		: FULLSCREEN_CHROME_ESTIMATE_ROWS;
 	const viewportHeight = Math.max(1, frameRows - chromeRows);
+	const fullscreenLineCount = fullscreenLines.length;
+	useEffect(() => {
+		if (!fullscreen) return;
+		setScrollbarShown(fullscreenLineCount > viewportHeight);
+	}, [fullscreen, fullscreenLineCount, viewportHeight]);
+	const viewportTop = fullscreen
+		? resolveViewportTop(viewport, fullscreenLines, viewportHeight)
+		: 0;
+	// Inline kitty images (#400): placed out of band at their line's current
+	// viewport row, re-placed on scroll/re-wrap, deleted when they leave the
+	// window or the viewport is hidden. ChatView remounts per thread (and
+	// `/clear` starts a new thread), so the unmount reset also covers thread
+	// switches and fullscreen exit.
+	const imageManagerRef = useRef<FullscreenImageManager | null>(null);
+	useEffect(() => {
+		if (!fullscreen || !stdout) return;
+		imageManagerRef.current ??= createFullscreenImageManager();
+		const manager = imageManagerRef.current;
+		const ops = active
+			? manager.sync(
+					visibleImagePlacements(
+						fullscreenLines,
+						viewportTop,
+						viewportHeight,
+						lookupFullscreenImage,
+					),
+					lookupFullscreenImage,
+				)
+			: manager.hide();
+		writeSynchronized(stdout, ops);
+	}, [fullscreen, stdout, active, fullscreenLines, viewportTop, viewportHeight]);
+	useEffect(() => {
+		if (!fullscreen || !stdout) return;
+		return () => {
+			const manager = imageManagerRef.current;
+			if (!manager) return;
+			try {
+				writeSynchronized(stdout, manager.reset());
+			} catch {
+				// Stream already closed during shutdown.
+			}
+		};
+	}, [fullscreen, stdout]);
 	const fullscreenLinesRef = useRef(fullscreenLines);
 	fullscreenLinesRef.current = fullscreenLines;
 	const viewportHeightRef = useRef(viewportHeight);
@@ -819,7 +885,7 @@ export function ChatView({
 		return () => clearTimeout(timer);
 	}, [copyNotice]);
 	const copyText = useCallback(
-		(text: string) => {
+		(text: string, successNotice?: string) => {
 			if (text.length === 0) {
 				setCopyNotice("Nothing to copy");
 				return;
@@ -831,7 +897,7 @@ export function ChatView({
 				(result) =>
 					setCopyNotice(
 						result.osc52 || result.native
-							? `Copied ${count} char${count === 1 ? "" : "s"}`
+							? (successNotice ?? `Copied ${count} char${count === 1 ? "" : "s"}`)
 							: "Copy failed: no clipboard available",
 					),
 				() => setCopyNotice("Copy failed"),
@@ -858,6 +924,26 @@ export function ChatView({
 			? Math.min(Math.max(search.active, 0), searchMatches.length - 1)
 			: -1;
 
+	// Plain-click targets (#398): the press cell and whether a drag left it.
+	const pressRef = useRef<CellPoint | null>(null);
+	const pressMovedRef = useRef(false);
+	/** Handle a plain left-click at terminal cell (x, y). True when consumed. */
+	const handleClick = useCallback(
+		(x: number, y: number, lines: readonly TranscriptLine[], height: number): boolean => {
+			const win = viewportWindow(viewportRef.current, lines, height);
+			if (isFollowRowClick(y, height, win.pinned)) {
+				setViewport(PINNED_VIEWPORT);
+				return true;
+			}
+			if (y < 1 || y > win.visible.length) return false;
+			const url = linkAtColumn(win.visible[y - 1].text, x - 1);
+			if (!url) return false;
+			const shown = url.length > 60 ? `${url.slice(0, 59)}…` : url;
+			copyText(url, `Copied link ${shown}`);
+			return true;
+		},
+		[copyText],
+	);
 	const handleMouseEvents = useCallback(
 		(events: readonly SgrMouseEvent[]) => {
 			const lines = fullscreenLinesRef.current;
@@ -866,6 +952,24 @@ export function ChatView({
 			if (delta !== 0) setViewport((v) => scrollViewport(v, lines, height, delta));
 			for (const event of events) {
 				if (event.kind === "wheel" || event.button !== 0) continue;
+				if (event.kind === "button" && !event.release) {
+					pressRef.current = { x: event.x, y: event.y };
+					pressMovedRef.current = false;
+				} else if (event.kind === "drag") {
+					const press = pressRef.current;
+					if (press && (press.x !== event.x || press.y !== event.y)) pressMovedRef.current = true;
+				} else {
+					const press = pressRef.current;
+					pressRef.current = null;
+					if (
+						isPlainClick(press, event, pressMovedRef.current) &&
+						handleClick(event.x, event.y, lines, height)
+					) {
+						draggingRef.current = false;
+						setSelection(null);
+						continue;
+					}
+				}
 				const query = {
 					top: resolveViewportTop(viewportRef.current, lines, height),
 					height,
@@ -898,7 +1002,7 @@ export function ChatView({
 				copyText(extractSelectionText(lines, next, rawTextByItemRef.current));
 			}
 		},
-		[copyText, setSelection],
+		[copyText, handleClick, setSelection],
 	);
 
 	// Search-bar keys while search is open. Returns true when consumed; scroll
@@ -1218,7 +1322,15 @@ export function ChatView({
 					protocol === "kitty"
 						? encodeKittyImage(base64, box, mode)
 						: encodeItermImage(base64, box, img.bytes.byteLength, mode);
-				storeImageGraphics(hash, { escape: graphicsEscape, rows: box.rows, cols: box.cols, mode });
+				storeImageGraphics(hash, {
+					escape: graphicsEscape,
+					rows: box.rows,
+					cols: box.cols,
+					mode,
+					protocol,
+					// Fullscreen (#400) re-places kitty images by id, so it needs the bytes.
+					...(protocol === "kitty" ? { pngBase64: base64 } : {}),
+				});
 			}
 			const block: ContentBlock = {
 				type: "image",
@@ -1480,6 +1592,7 @@ export function ChatView({
 		// whole screen to them. The viewport state stays mounted for the return.
 		if (!active) return <Box />;
 		const win = viewportWindow(viewport, fullscreenLines, viewportHeight);
+		const scrollbar = renderScrollbar(fullscreenLines.length, viewportHeight, win.top);
 		const paint = (line: TranscriptLine, index: number): string => {
 			const selected = selection ? selectionRangeOnLine(selection, index) : null;
 			if (selected) return applyHighlights(line.text, [{ ...selected, style: "selection" }]);
@@ -1494,11 +1607,22 @@ export function ChatView({
 				<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
 					{win.visible.map((line, i) => {
 						const text = paint(line, win.top + i);
+						if (!scrollbar) {
+							return (
+								// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
+								<Text key={win.top + i} wrap="truncate">
+									{text.length > 0 ? text : " "}
+								</Text>
+							);
+						}
 						return (
 							// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-							<Text key={win.top + i} wrap="truncate">
-								{text.length > 0 ? text : " "}
-							</Text>
+							<Box key={win.top + i} flexDirection="row">
+								<Box width={transcriptColumns} flexShrink={0}>
+									<Text wrap="truncate">{text.length > 0 ? text : " "}</Text>
+								</Box>
+								<Text dimColor>{scrollbar[i]}</Text>
+							</Box>
 						);
 					})}
 				</Box>

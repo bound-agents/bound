@@ -11,6 +11,7 @@
  */
 
 import type { Message } from "@bound/shared";
+import { plainCellWidth } from "./fullscreen-selection";
 import { extractFullText } from "./message-text";
 import {
 	PINNED_VIEWPORT,
@@ -321,4 +322,176 @@ export function onFullscreenMouse(listener: MouseListener): () => void {
 export function emitFullscreenMouse(events: readonly SgrMouseEvent[]): void {
 	if (events.length === 0) return;
 	for (const listener of mouseListeners) listener(events);
+}
+
+// ── Viewport scrollbar (#398) ───────────────────────────────────────────
+
+export const SCROLLBAR_TRACK = "│";
+export const SCROLLBAR_THUMB = "┃";
+
+export interface ScrollbarGeometry {
+	/** First viewport row (0-based) the thumb covers. */
+	thumbStart: number;
+	/** Rows the thumb covers; always at least 1. */
+	thumbSize: number;
+}
+
+/**
+ * Thumb placement for a `height`-row viewport over `totalLines` lines whose
+ * window starts at `top`. Null when everything fits: no bar is drawn and the
+ * transcript keeps the full width. The thumb is `height² / totalLines` rows
+ * (proportional to `height / totalLines`), and slides from row 0 at the top
+ * of the transcript to the last row when pinned to the bottom.
+ */
+export function scrollbarGeometry(
+	totalLines: number,
+	height: number,
+	top: number,
+): ScrollbarGeometry | null {
+	const rows = Math.max(1, height);
+	if (totalLines <= rows) return null;
+	const thumbSize = Math.max(1, Math.min(rows, Math.round((rows * rows) / totalLines)));
+	const maxTop = totalLines - rows;
+	const clampedTop = Math.min(maxTop, Math.max(0, top));
+	const thumbStart = Math.round((clampedTop / maxTop) * (rows - thumbSize));
+	return { thumbStart, thumbSize };
+}
+
+/** One glyph per viewport row (track or thumb), or null when no bar is needed. */
+export function renderScrollbar(totalLines: number, height: number, top: number): string[] | null {
+	const geometry = scrollbarGeometry(totalLines, height, top);
+	if (!geometry) return null;
+	const rows = Math.max(1, height);
+	const out: string[] = [];
+	for (let row = 0; row < rows; row++) {
+		const inThumb = row >= geometry.thumbStart && row < geometry.thumbStart + geometry.thumbSize;
+		out.push(inThumb ? SCROLLBAR_THUMB : SCROLLBAR_TRACK);
+	}
+	return out;
+}
+
+// ── Click targets (#398) ────────────────────────────────────────────────
+
+export interface CellPoint {
+	x: number;
+	y: number;
+}
+
+/**
+ * A plain click: the left button went down and came back up on the same
+ * cell with no drag motion to another cell in between. Anything else is a
+ * drag-select gesture and stays with the selection path.
+ */
+export function isPlainClick(press: CellPoint | null, release: CellPoint, moved: boolean): boolean {
+	return press !== null && !moved && press.x === release.x && press.y === release.y;
+}
+
+/**
+ * Whether terminal row `y` (1-based) is the detached-scroll `↓ N more lines`
+ * row. It is the first chrome row, directly under the `viewportHeight`-row
+ * viewport, and only exists while the view is detached from the bottom.
+ */
+export function isFollowRowClick(y: number, viewportHeight: number, pinned: boolean): boolean {
+	return !pinned && y === viewportHeight + 1;
+}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matches terminal escape sequences, which start with ESC
+const OSC8_AT_RE = /^\u001B\]8;[^;\u0007\u001B]*;([^\u0007\u001B]*)(?:\u0007|\u001B\\)/;
+const ANSI_AT_RE =
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: matches terminal escape sequences, which start with ESC
+	/^(?:\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][\s\S]*?(?:\u0007|\u001B\\)|\u001B[@-Z\\-_])/;
+const PLAIN_URL_RE = /\bhttps?:\/\/[^\s<>"'`│┃]+/g;
+const URL_TRAILING_PUNCTUATION_RE = /[.,;:!?)\]}]+$/;
+
+/**
+ * The link under visible cell `col` (0-based) of a styled viewport line: the
+ * target of an OSC 8 hyperlink covering that cell, else a bare `http(s)://`
+ * URL in the visible text covering it. Null when the cell holds no link.
+ */
+export function linkAtColumn(text: string, col: number): string | null {
+	if (col < 0) return null;
+	let visible = "";
+	const starts: number[] = [];
+	const widths: number[] = [];
+	const hrefs: Array<string | null> = [];
+	let href: string | null = null;
+	let cell = 0;
+	let i = 0;
+	while (i < text.length) {
+		if (text[i] === "\u001B") {
+			const rest = text.slice(i);
+			const osc8 = OSC8_AT_RE.exec(rest);
+			if (osc8) {
+				href = osc8[1].length > 0 ? osc8[1] : null;
+				i += osc8[0].length;
+				continue;
+			}
+			const other = ANSI_AT_RE.exec(rest);
+			i += other ? other[0].length : 1;
+			continue;
+		}
+		const cp = text.codePointAt(i) ?? 0;
+		const ch = String.fromCodePoint(cp);
+		const width = plainCellWidth(ch);
+		for (let k = 0; k < ch.length; k++) {
+			starts.push(cell);
+			widths.push(width);
+			hrefs.push(href);
+		}
+		visible += ch;
+		cell += width;
+		i += ch.length;
+	}
+	for (let k = 0; k < visible.length; k++) {
+		if (col >= starts[k] && col < starts[k] + Math.max(1, widths[k])) {
+			if (hrefs[k]) return hrefs[k];
+			break;
+		}
+	}
+	for (const match of visible.matchAll(PLAIN_URL_RE)) {
+		const url = match[0].replace(URL_TRAILING_PUNCTUATION_RE, "");
+		const from = match.index ?? 0;
+		const to = from + url.length;
+		if (to <= from) continue;
+		const startCell = starts[from];
+		const endCell = starts[to - 1] + Math.max(1, widths[to - 1]);
+		if (col >= startCell && col < endCell) return url;
+	}
+	return null;
+}
+
+// ── Synchronized output (DEC 2026, #398) ────────────────────────────────
+
+/** Begin Synchronized Update: the terminal buffers until {@link SYNC_OUTPUT_END}. */
+export const SYNC_OUTPUT_BEGIN = "\u001B[?2026h";
+/** End Synchronized Update: the terminal paints everything since BEGIN at once. */
+export const SYNC_OUTPUT_END = "\u001B[?2026l";
+
+/**
+ * Bracket `data` in a DEC 2026 synchronized update so the terminal paints it
+ * as one frame. Not a TTY (piped, redirected, a test stream) → returned as
+ * is, since nothing on the other end would interpret the mode. Empty data
+ * stays empty.
+ */
+export function wrapSynchronizedOutput(data: string, isTTY: boolean): string {
+	if (!isTTY || data.length === 0) return data;
+	return `${SYNC_OUTPUT_BEGIN}${data}${SYNC_OUTPUT_END}`;
+}
+
+export interface SynchronizedWritable {
+	write(data: string): unknown;
+	isTTY?: boolean;
+}
+
+/**
+ * Write `data` as one synchronized update. Ink 8 already brackets its own
+ * frame writes with DEC 2026 on an interactive TTY; this is for fullscreen's
+ * out-of-frame writes (inline image placements), which would otherwise land
+ * between frames and tear against a scroll. Never call it from inside an Ink
+ * frame write: the modes do not nest, so an inner END would release the
+ * outer bracket early.
+ */
+export function writeSynchronized(stream: SynchronizedWritable, data: string): void {
+	if (data.length === 0) return;
+	stream.write(wrapSynchronizedOutput(data, Boolean(stream.isTTY)));
 }

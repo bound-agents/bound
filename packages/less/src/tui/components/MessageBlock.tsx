@@ -9,6 +9,7 @@ import type React from "react";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { tokens } from "../theme";
 import { parseAuthChallengeNotice } from "../util/auth-challenge";
+import { imageMarker } from "../util/fullscreen-images";
 import { getImageGraphics, getImagePreview, parseImageDescription } from "../util/image-preview";
 import { parseConversationContent, parseMessageContent } from "../util/message-text";
 import {
@@ -531,6 +532,13 @@ export interface MessageBlockProps {
 	agentName?: string | null;
 	/** In an aux thread, the aux identity's name; labels that thread's assistant headers. */
 	auxAgentName?: string | null;
+	/**
+	 * Fullscreen viewport rendering (#400). Images never embed a graphics
+	 * escape here: a kitty preview reserves its rows behind a zero-width marker
+	 * that fullscreen-images.ts lifts off the line and places out of band; any
+	 * other preview falls back to half-block art, then the caption.
+	 */
+	inlineImageMarkers?: boolean;
 }
 
 /**
@@ -557,6 +565,7 @@ export function MessageBlock({
 	userDisplayName,
 	agentName,
 	auxAgentName,
+	inlineImageMarkers = false,
 }: MessageBlockProps): React.ReactElement {
 	const assistantLabel = resolveAssistantLabel({ auxAgentName, agentName }) ?? "agent";
 	// Stripe width budget: leave 1 col of right-side gutter for terminals
@@ -598,6 +607,26 @@ export function MessageBlock({
 				);
 				const graphics = hash ? getImageGraphics(hash) : undefined;
 				const preview = hash ? getImagePreview(hash) : undefined;
+				if (inlineImageMarkers) {
+					const kitty =
+						hash && graphics?.protocol === "kitty" && graphics.pngBase64 ? graphics : undefined;
+					parts.push(
+						<Box key={`i-${key++}`} flexDirection="column">
+							{kitty && hash ? (
+								<Box flexDirection="column" height={kitty.rows}>
+									<Text>{imageMarker(hash)}</Text>
+								</Box>
+							) : (
+								preview?.map((line, i) => (
+									// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable per render
+									<Text key={i}>{line}</Text>
+								))
+							)}
+							<Text dimColor>[{label}]</Text>
+						</Box>,
+					);
+					continue;
+				}
 				parts.push(
 					<Box key={`i-${key++}`} flexDirection="column">
 						{graphics ? (

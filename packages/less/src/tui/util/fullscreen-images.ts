@@ -1,0 +1,271 @@
+/**
+ * Viewport-aware inline images for fullscreen mode (#400).
+ *
+ * The default TUI writes a graphics escape into `<Static>` once. Fullscreen
+ * repaints the viewport on every scroll and keystroke, so an escape embedded
+ * in a viewport line would re-transmit and stack the image on each frame.
+ * Instead:
+ *
+ * 1. MessageBlock (with `inlineImageMarkers`) renders a marker (an OSC 8
+ *    link with a private scheme around one space) on the image's first
+ *    reserved row, in place of the escape.
+ * 2. {@link prepareViewportLines} lifts each marker off its line into
+ *    `TranscriptLine.images`, recording the cell column it sat at. The text
+ *    keeps the blank reserved rows and the `[image …]` caption.
+ * 3. A {@link FullscreenImageManager} uploads each kitty image once under a
+ *    stable id, places it at the cursor position its line currently occupies
+ *    in the viewport, re-places it when the viewport scrolls or the terminal
+ *    re-wraps, and deletes the placement when its rows leave the window.
+ *
+ * Only kitty-protocol terminals take this path: the placement model (upload
+ * by id, place by cursor position, delete by id) is kitty's. iTerm2 has no
+ * place-by-id or delete, so fullscreen renders the half-block preview (or
+ * just the caption) there and never emits an iTerm2 escape.
+ *
+ * Partially visible images are not drawn: a kitty placement covers its full
+ * cell box, and drawing one that straddles the viewport edge would paint
+ * over the chrome. The reserved rows and the caption stay visible.
+ */
+
+import { plainCellWidth, stripAnsi } from "./fullscreen-selection";
+import { getImageGraphics } from "./image-preview";
+import { stripGraphicsEscapes } from "./transcript-lines";
+import type { TranscriptLine, TranscriptLineImage } from "./viewport";
+
+const ESC = "\u001B";
+const ST = "\u001B\\";
+
+// Ink 8 sanitizes every OSC and APC it does not recognize out of rendered
+// text; OSC 8 hyperlinks are the one string escape it passes through intact.
+// So the marker is an OSC 8 link with a private `bound-image:` scheme around a
+// single space: one blank cell on an otherwise blank reserved row, measured
+// as exactly that by Ink. It never reaches the terminal: prepareViewportLines
+// removes the link escapes and keeps the space.
+const MARKER_SCHEME = "bound-image:";
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matches terminal escape sequences, which start with ESC
+const MARKER_OPEN_RE = /\u001B\]8;[^;\u0007\u001B]*;bound-image:([0-9a-f]{8})(?:\u0007|\u001B\\)/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matches terminal escape sequences, which start with ESC
+const OSC8_CLOSE_RE = /\u001B\]8;;(?:\u0007|\u001B\\)/;
+
+/** Zero-payload placeholder MessageBlock renders where a fullscreen image starts. */
+export function imageMarker(hash: string): string {
+	return `\u001B]8;;${MARKER_SCHEME}${hash}\u0007 \u001B]8;;\u0007`;
+}
+
+/**
+ * Pull image markers out of one rendered line. Each marker's column is the
+ * visible width of the text before it, so a marker inside a bordered card
+ * lands to the right of the stripe.
+ */
+export function extractImageMarkers(text: string): {
+	text: string;
+	images: TranscriptLineImage[];
+} {
+	if (!text.includes(MARKER_SCHEME)) return { text, images: [] };
+	const images: TranscriptLineImage[] = [];
+	let rest = text;
+	let out = "";
+	for (;;) {
+		const open = MARKER_OPEN_RE.exec(rest);
+		if (!open) break;
+		out += rest.slice(0, open.index);
+		images.push({ hash: open[1], col: plainCellWidth(stripAnsi(out)) });
+		rest = rest.slice(open.index + open[0].length);
+		const close = OSC8_CLOSE_RE.exec(rest);
+		if (close) {
+			out += rest.slice(0, close.index);
+			rest = rest.slice(close.index + close[0].length);
+		}
+	}
+	return { text: out + rest, images };
+}
+
+/** Rendered transcript lines → viewport lines: markers lifted, stray graphics dropped. */
+export function prepareViewportLines(lines: readonly TranscriptLine[]): TranscriptLine[] {
+	return lines.map((line) => {
+		const { text, images } = extractImageMarkers(line.text);
+		const clean = stripGraphicsEscapes(text);
+		return images.length > 0
+			? { itemKey: line.itemKey, text: clean, images }
+			: { itemKey: line.itemKey, text: clean };
+	});
+}
+
+interface FullscreenImageSource {
+	/** PNG bytes, base64. */
+	pngBase64: string;
+	/** Cell box the image is scaled into. */
+	rows: number;
+	cols: number;
+}
+
+export type FullscreenImageLookup = (hash: string) => FullscreenImageSource | undefined;
+
+/** The paste-time kitty preview for `hash`, when this terminal speaks kitty. */
+export const lookupFullscreenImage: FullscreenImageLookup = (hash) => {
+	const graphics = getImageGraphics(hash);
+	if (graphics?.protocol !== "kitty" || !graphics.pngBase64) return undefined;
+	return { pngBase64: graphics.pngBase64, rows: graphics.rows, cols: graphics.cols };
+};
+
+export interface ImagePlacement {
+	hash: string;
+	/** Viewport row (0-based) of the image's top edge. */
+	row: number;
+	/** Cell column (0-based) of the image's left edge. */
+	col: number;
+	rows: number;
+	cols: number;
+}
+
+/**
+ * Placements for every image whose whole cell box lies inside the window
+ * `[top, top + height)`. An image partly scrolled out is left undrawn.
+ */
+export function visibleImagePlacements(
+	lines: readonly TranscriptLine[],
+	top: number,
+	height: number,
+	lookup: FullscreenImageLookup,
+): ImagePlacement[] {
+	const placements: ImagePlacement[] = [];
+	const end = Math.min(lines.length, top + Math.max(0, height));
+	for (let index = Math.max(0, top); index < end; index++) {
+		const images = lines[index]?.images;
+		if (!images) continue;
+		for (const image of images) {
+			const source = lookup(image.hash);
+			if (!source) continue;
+			if (index + source.rows > top + height) continue;
+			placements.push({
+				hash: image.hash,
+				row: index - top,
+				col: image.col,
+				rows: source.rows,
+				cols: source.cols,
+			});
+		}
+	}
+	return placements;
+}
+
+/** Stable kitty image id for a preview hash (ids must be non-zero u32). */
+export function kittyImageId(hash: string): number {
+	const id = Number.parseInt(hash, 16) >>> 0;
+	return id === 0 ? 1 : id;
+}
+
+const KITTY_CHUNK = 4096;
+
+/** Transmit (`a=t`) a PNG under `id` without displaying it. Chunked per spec. */
+export function kittyTransmit(id: number, pngBase64: string): string {
+	const controls = `a=t,f=100,i=${id},q=2`;
+	if (pngBase64.length <= KITTY_CHUNK) return `${ESC}_G${controls};${pngBase64}${ST}`;
+	const parts: string[] = [];
+	for (let offset = 0; offset < pngBase64.length; offset += KITTY_CHUNK) {
+		const chunk = pngBase64.slice(offset, offset + KITTY_CHUNK);
+		const more = offset + KITTY_CHUNK < pngBase64.length ? 1 : 0;
+		parts.push(
+			offset === 0
+				? `${ESC}_G${controls},m=${more};${chunk}${ST}`
+				: `${ESC}_Gm=${more};${chunk}${ST}`,
+		);
+	}
+	return parts.join("");
+}
+
+/**
+ * Move to the placement's cell and display image `id` there as placement 1,
+ * scaled to its cell box, without moving the cursor (C=1). Re-placing the
+ * same id/placement pair replaces the old one, so a scroll never stacks.
+ * `originRow` is the terminal row (1-based) of viewport row 0.
+ */
+export function kittyPlace(id: number, placement: ImagePlacement, originRow = 1): string {
+	const cup = `${ESC}[${originRow + placement.row};${placement.col + 1}H`;
+	return `${cup}${ESC}_Ga=p,i=${id},p=1,c=${placement.cols},r=${placement.rows},C=1,q=2${ST}`;
+}
+
+/** Delete image `id`'s placement, keeping the uploaded data for a later re-place. */
+export function kittyDeletePlacement(id: number): string {
+	return `${ESC}_Ga=d,d=i,i=${id},p=1,q=2${ST}`;
+}
+
+/** Delete every placement of image `id` and free its data. */
+export function kittyFreeImage(id: number): string {
+	return `${ESC}_Ga=d,d=I,i=${id},q=2${ST}`;
+}
+
+/** DECSC / DECRC: out-of-frame writes must leave Ink's cursor where Ink left it. */
+const SAVE_CURSOR = `${ESC}7`;
+const RESTORE_CURSOR = `${ESC}8`;
+
+function placementKey(p: ImagePlacement): string {
+	return `${p.row}:${p.col}:${p.rows}:${p.cols}`;
+}
+
+export interface FullscreenImageManager {
+	/**
+	 * Escapes that bring the terminal from the current placements to
+	 * `desired`: upload anything never sent, place new or moved images, and
+	 * delete placements that left the window. Empty when nothing changed.
+	 */
+	sync(desired: readonly ImagePlacement[], lookup: FullscreenImageLookup): string;
+	/** Delete every placement but keep uploads (the viewport is hidden). */
+	hide(): string;
+	/** Delete every placement and free every upload (thread switch, `/clear`, exit). */
+	reset(): string;
+	/** Current placements by hash. */
+	readonly placed: ReadonlyMap<string, ImagePlacement>;
+	/** Hashes whose bytes the terminal holds. */
+	readonly uploaded: ReadonlySet<string>;
+}
+
+export function createFullscreenImageManager(originRow = 1): FullscreenImageManager {
+	const uploaded = new Set<string>();
+	const placed = new Map<string, ImagePlacement>();
+	const bracket = (ops: string): string =>
+		ops.length > 0 ? `${SAVE_CURSOR}${ops}${RESTORE_CURSOR}` : "";
+	return {
+		sync(desired, lookup) {
+			let ops = "";
+			const want = new Map<string, ImagePlacement>();
+			// One placement per image id: a hash shown twice keeps its first slot.
+			for (const p of desired) if (!want.has(p.hash)) want.set(p.hash, p);
+			for (const [hash] of placed) {
+				if (!want.has(hash)) {
+					ops += kittyDeletePlacement(kittyImageId(hash));
+					placed.delete(hash);
+				}
+			}
+			for (const [hash, p] of want) {
+				const current = placed.get(hash);
+				if (current && placementKey(current) === placementKey(p)) continue;
+				const id = kittyImageId(hash);
+				if (!uploaded.has(hash)) {
+					const source = lookup(hash);
+					if (!source) continue;
+					ops += kittyTransmit(id, source.pngBase64);
+					uploaded.add(hash);
+				}
+				ops += kittyPlace(id, p, originRow);
+				placed.set(hash, p);
+			}
+			return bracket(ops);
+		},
+		hide() {
+			let ops = "";
+			for (const [hash] of placed) ops += kittyDeletePlacement(kittyImageId(hash));
+			placed.clear();
+			return bracket(ops);
+		},
+		reset() {
+			let ops = "";
+			for (const hash of uploaded) ops += kittyFreeImage(kittyImageId(hash));
+			uploaded.clear();
+			placed.clear();
+			return bracket(ops);
+		},
+		placed,
+		uploaded,
+	};
+}

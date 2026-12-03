@@ -150,14 +150,24 @@ viewport keeps its height while a turn streams.
 | Jump to the top | `Home` or `Alt+g` |
 | Jump to the bottom and follow new output | `Ctrl+G`, `End`, or `Alt+Shift+G` |
 | Select and copy text | Drag with the left mouse button |
+| Copy a link | Click it |
+| Jump back to the bottom | Click the `↓ N more lines` row |
 | Copy the last agent message | `Alt+y` |
 | Search the transcript | `Ctrl+F` |
 
 Plain `↑` / `↓` still recall input history, and printable keys still type into the input. While the
 view is at the bottom, new output scrolls into view. Scrolling up stops following and shows a
-`↓ N more lines` row above the input; returning to the last page, pressing `Ctrl+G` or `End`, or sending a
+`↓ N more lines` row above the input; clicking that row, returning to the last page, pressing
+`Ctrl+G` or `End`, or sending a
 message resumes following. A terminal resize re-wraps the transcript and keeps the top line in
-place.
+place. Once the transcript is taller than the viewport, a one-column scrollbar (`│` track, `┃`
+thumb) runs down the right edge; the thumb's length is the visible share of the transcript and its
+position is the view's place in it. The transcript wraps one column narrower while the bar shows.
+
+A plain left click (press and release on the same cell, no drag) on a hyperlink copies its target:
+OSC 8 links such as file paths copy their `file://` or web URL, and a bare `http://` or `https://`
+URL in the text copies as written. The activity line confirms with `Copied link <url>`. Dragging
+from a link still selects text.
 
 Running Yard cards render in the transcript at the point where their run started, next to the
 `yard` call, and stay there when the run finishes.
@@ -176,7 +186,14 @@ the active match uses a different color. `Esc` closes the search and returns typ
 
 The terminal's own click-and-drag selection still works behind its bypass modifier (`Shift` in most
 terminals, `Option` in iTerm2 and Terminal.app).
-Inline terminal-graphics images show their caption without the picture. On exit, `boundless`
+
+Images pasted in this session render in place on kitty-protocol terminals (kitty, Ghostty,
+Konsole). Each image uploads once and is drawn at its current row while all of its rows are inside
+the viewport. It moves as the view scrolls or the terminal re-wraps, and it is removed when any
+row leaves the viewport, when another view takes the screen, and on thread switch, `/clear`, or
+exit. The reserved rows and the `[image …]` caption stay in the transcript. On iTerm2, WezTerm, and
+terminals with no graphics protocol, fullscreen shows the half-block preview (when one exists)
+and the caption, and never sends an image escape. On exit, `boundless`
 restores the primary screen and prints a short summary: message counts, the last exchange, and the
 `boundless --attach <thread-id> --fullscreen` command to resume. The transcript itself stays in
 the thread. Use `/inspect`, or reattach, to read it again.
