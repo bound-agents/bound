@@ -70,11 +70,36 @@ const mcpDeliveryDuration = histogram("bound.platform.mcp.delivery.duration", {
 });
 const platformTracer = trace.getTracer("bound.platforms");
 
+/**
+ * Safety-net cadence for re-polling remote platform tool inventories over the
+ * relay. Discovery is event-driven first: startup and every
+ * `connector:handle_synced` trigger an immediate pass. This timer only catches
+ * peers that came online or changed tools without a handle sync.
+ */
+const REMOTE_TOOL_REFRESH_INTERVAL_MS = 15 * 60_000;
+
+type RemoteDiscoveryFailureKind = "timeout" | "transport" | "remote";
+
+/**
+ * Classify a remote `tools/list` failure from the relay proxy's error text.
+ * The proxy (`createRemotePlatformRequest`) throws plain Errors: a timeout
+ * while awaiting the durable response, a routing/no-fresh-host failure before
+ * anything is sent, or the remote host's own error payload.
+ */
+function classifyRemoteDiscoveryFailure(err: unknown): RemoteDiscoveryFailureKind {
+	const message = err instanceof Error ? err.message : String(err);
+	if (/time(d)?\s?out/i.test(message)) return "timeout";
+	if (/no fresh remote host|route|routing|work_spool|transport|ECONN|socket|relay/i.test(message)) {
+		return "transport";
+	}
+	return "remote";
+}
+
 interface PlatformSpanLike {
 	setAttribute(name: string, value: string | number | boolean): void;
 	addEvent(name: string, attributes?: Record<string, string | number | boolean>): void;
 	recordException(error: Error): void;
-	setStatus(status: { code: SpanStatusCode }): void;
+	setStatus(status: { code: SpanStatusCode; message?: string }): void;
 	end(): void;
 }
 
@@ -319,6 +344,10 @@ export class PlatformMcpRegistry {
 	// getReadOnlyPlatformTools() / getAllPlatformTools().
 	private remoteTools = new Map<string, Map<string, PlatformRegisteredTool>>(); // serverName → toolName → PlatformRegisteredTool
 	private remotePlatformRequest: RemotePlatformRequest | null = null;
+	/** In-flight remote discovery pass; concurrent callers join it (see discoverRemoteTools). */
+	private remoteDiscovery: Promise<void> | null = null;
+	/** Set when a trigger arrives mid-pass, forcing one trailing pass over fresher state. */
+	private remoteDiscoveryRerun = false;
 	private deps: PlatformMcpRegistryDeps;
 	private readonly pollIntervalSeconds: number;
 	/** `status:forward` listener; installed with the first server, removed on shutdown. */
@@ -605,8 +634,66 @@ export class PlatformMcpRegistry {
 	 *
 	 * No-op when `setRemotePlatformRequest()` has not been called yet, so
 	 * tests/single-host setups without a relay proxy stay quiet.
+	 *
+	 * Concurrent triggers coalesce: a call while a pass is in flight joins it and
+	 * schedules at most one trailing pass, so a burst of `connector:handle_synced`
+	 * events costs two relay rounds per server, not one per event.
 	 */
-	async discoverRemoteTools(): Promise<void> {
+	discoverRemoteTools(): Promise<void> {
+		if (this.remoteDiscovery) {
+			this.remoteDiscoveryRerun = true;
+			return this.remoteDiscovery;
+		}
+		const run = (async () => {
+			try {
+				do {
+					this.remoteDiscoveryRerun = false;
+					await this.runRemoteDiscovery();
+				} while (this.remoteDiscoveryRerun);
+			} finally {
+				this.remoteDiscovery = null;
+			}
+		})();
+		this.remoteDiscovery = run;
+		return run;
+	}
+
+	/**
+	 * Starts event-driven remote tool discovery: one eager pass now, one on every
+	 * `connector:handle_synced`, and a 15-minute safety-net refresh for peers
+	 * whose inventory changed without a handle sync. Returns a stop function.
+	 * Failures are logged here; discovery itself never throws per server.
+	 */
+	startRemoteToolRefresh(
+		timers: {
+			setInterval: (fn: () => void, ms: number) => unknown;
+			clearInterval: (handle: unknown) => void;
+		} = {
+			setInterval: (fn, ms) => setInterval(fn, ms),
+			clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+		},
+	): () => void {
+		const trigger = (reason: string) => {
+			this.discoverRemoteTools().catch((error) => {
+				this.deps.logger.warn(`[platforms-mcp] Remote tool discovery (${reason}) failed`, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		};
+		const onHandleSynced = () => trigger("handle_synced");
+		this.deps.eventBus.on("connector:handle_synced", onHandleSynced);
+		const handle = timers.setInterval(() => trigger("periodic"), REMOTE_TOOL_REFRESH_INTERVAL_MS);
+		trigger("startup");
+		let stopped = false;
+		return () => {
+			if (stopped) return;
+			stopped = true;
+			timers.clearInterval(handle);
+			this.deps.eventBus.off("connector:handle_synced", onHandleSynced);
+		};
+	}
+
+	private async runRemoteDiscovery(): Promise<void> {
 		const remotePlatformRequest = this.remotePlatformRequest;
 		if (!remotePlatformRequest) return;
 
@@ -684,10 +771,16 @@ export class PlatformMcpRegistry {
 						span.setAttribute("outcome", "success");
 						span.setStatus({ code: SpanStatusCode.OK });
 					} catch (err) {
+						const failureKind = classifyRemoteDiscoveryFailure(err);
+						const errorMessage = err instanceof Error ? err.message : String(err);
 						span.addEvent("platform.mcp.tool-discovery.attempt", { attempt: 2, outcome: "error" });
 						span.setAttribute("outcome", "error");
-						span.recordException(err instanceof Error ? err : new Error(String(err)));
-						span.setStatus({ code: SpanStatusCode.ERROR });
+						span.setAttribute("error.type", failureKind);
+						span.recordException(err instanceof Error ? err : new Error(errorMessage));
+						span.setStatus({
+							code: SpanStatusCode.ERROR,
+							message: `tools/list ${failureKind} error after 2 attempts: ${errorMessage || "unknown error"}`,
+						});
 						this.deps.logger.error(
 							`Failed to discover remote tools from platform '${serverName}': ${err}`,
 						);

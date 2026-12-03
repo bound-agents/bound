@@ -1614,28 +1614,17 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		// discord_list_channels on the host that owns the Discord connector.
 		if (connectorCtx.remotePlatformRequest) {
 			platformMcpRegistry.setRemotePlatformRequest(connectorCtx.remotePlatformRequest);
-			// Eager initial discovery — fire-and-forget so startup isn't blocked
-			// on a remote relay round-trip (which has a 15s timeout per call).
-			// Errors are logged inside discoverRemoteTools().
-			platformMcpRegistry.discoverRemoteTools().catch((error) => {
-				appContext.logger.warn("[platforms-mcp] Initial remote tool discovery failed", {
-					error: formatError(error),
-				});
-			});
-			// Periodic refresh: picks up new remote platforms that came online
-			// after our daemon started, and drops tools whose host went away.
-			// 60s is a tradeoff between pickup latency and relay traffic — a
-			// remote daemon advertising a new tool will be visible within one
-			// cycle.
-			const remoteRefreshInterval = setInterval(() => {
-				platformMcpRegistry?.discoverRemoteTools().catch((error) => {
-					appContext.logger.warn("[platforms-mcp] Remote tool refresh failed", {
-						error: formatError(error),
-					});
-				});
-			}, 60_000);
+			// Event-driven remote tool discovery: an eager fire-and-forget pass now
+			// (startup isn't blocked on a 15s relay round-trip), an eager pass on
+			// every `connector:handle_synced` (§7) so attached/removed connectors show
+			// up within one sync cycle, and a 15-minute safety-net refresh. This runs
+			// on EVERY host (not just the platform leader) — any host may run a loop
+			// that references a remote platform tool by name, and assembly must see
+			// that tool's definition wherever the loop lands (R-UD1). Concurrent
+			// triggers coalesce inside the registry.
+			const stopRemoteToolRefresh = platformMcpRegistry.startRemoteToolRefresh();
 			const clearRemoteRefresh = () => {
-				clearInterval(remoteRefreshInterval);
+				stopRemoteToolRefresh();
 				process.off("exit", clearRemoteRefresh);
 				process.off("SIGINT", clearRemoteRefresh);
 				process.off("SIGTERM", clearRemoteRefresh);
@@ -1644,20 +1633,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			process.on("exit", clearRemoteRefresh);
 			process.on("SIGINT", clearRemoteRefresh);
 			process.on("SIGTERM", clearRemoteRefresh);
-
-			// Eager discovery at the connector-sync boundary (§7): when a connector
-			// handle syncs in, re-discover remote tools immediately rather than
-			// waiting up to 60s for the next periodic refresh. This runs on EVERY
-			// host (not just the platform leader) — any host may run a loop that
-			// references a remote platform tool by name, and assembly must see that
-			// tool's definition wherever the loop lands (R-UD1).
-			appContext.eventBus.on("connector:handle_synced", () => {
-				platformMcpRegistry?.discoverRemoteTools().catch((error) => {
-					appContext.logger.warn("[platforms-mcp] handle_synced remote tool discovery failed", {
-						error: formatError(error),
-					});
-				});
-			});
 		}
 
 		// Advertise platform names in hosts.platforms for relay platform affinity routing.
