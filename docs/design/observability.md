@@ -1,7 +1,5 @@
 # Observability
 
-Last verified: 2026-08-26
-
 OpenTelemetry tracing and metrics across process binaries (`bound`, `boundless`, `boundctl`) and the relay protocol. Telemetry is opt-in via `OTEL_ENABLED=1`; when unset, the OpenTelemetry API returns no-op spans and instruments. When enabled, OTLP/HTTP exporters send both signals to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4318`). Signal-specific `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` override the full exporter URL.
 
 ## Bootstrap
@@ -88,7 +86,7 @@ All layers use `@opentelemetry/api` directly; no auto-instrumentation.
 | `bound.agent-loop` | Per-turn spans, per-state child spans (`hydrate-fs`, `assemble-context`, `llm-call`, `tool-execute`), plus `agent.handle-message` and `tool.dispatch` (see below) |
 | `bound.web` | `web.handle-message` per handler invocation (NOT a root span when `agent.handle-message` is open) |
 | `bound.scheduler` | `scheduler.execute-task` root span per scheduled task execution |
-| `bound.relay` | `relay.execute-process` root span for delegated inference on hub |
+| `bound.relay` | `relay.request.receive` per durable_work request claimed by the executing host's relay lane, `relay.hub-inference` for inference served on the hub, `relay.run-local-thread-loop` root span for a thread loop run by the relay processor |
 | `bound.yard` | `yard.run` per Yard execution (root + nested, linked by `yard.trace_id`), `yard.effect` per dispatched tool/inference effect |
 
 `bound.core` emits `durable_work.operation` spans only when an active parent span exists, so idle background spool polls never flood trace stores with standalone single-span root traces.
@@ -121,16 +119,15 @@ The root of a boundless-originated trace is `client.send-message`, emitted by th
 
 When `agent.handle-message` is open, `web.handle-message` is parented under it (turnCtx becomes the parent context, not the inbound `client.send-message` carrier directly — the carrier is consumed by `openTurn`'s `parentContext` arg on the FIRST handler invocation only, so `agent.handle-message` itself parents under `client.send-message` when present). Subsequent handler invocations on the resumed cycle find the existing turn context via `getTurnContext` and skip the open call.
 
-The open/resume logic and the `web.handle-message` span both wrap the delegation branch and the local-loop branch in `handleThread`. The two branches are distinguished by the `agent.execution` attribute on `web.handle-message` (`"local"` vs `"delegated"`). Delegation propagates the W3C carrier into `relay_outbox.trace_context` via `injectTraceContext` while `web.handle-message` is the active span, so the remote `relay.execute-process` flow re-exports under the local `agent.handle-message` and the whole turn — including hub-side inference — lives on one trace.
+The open/resume logic and the `web.handle-message` span wrap the thread loop in `handleThread`, which always runs locally (`agent.execution = "local"`). Work that leaves the host does so per operation: each inference, tool call, or other relay request is a `durable_work` row whose `trace_context` carries the W3C carrier injected while the requesting span is active. The executing host's `relay.request.receive` span parents under that carrier, and its spans return through `trace_data` for re-export, so the whole turn, including hub-side inference, lives on one trace under `agent.handle-message` (see the next section).
 
 The close-condition probe lives on the tracker as `maybeCloseTurnIfIdle(db, threadId, status?, reason?)`. It runs in `handleThread.runFn` after `acknowledgeBatch`. Integration coverage in `packages/agent/src/__tests__/handle-message-tracker.integration.test.ts` pins the lifecycle (especially the `client_tool_call` keep-open semantics).
 
 ## Cross-host trace propagation (relay protocol)
 
-- `relay_outbox.trace_context` and `relay_inbox.trace_context` columns (nullable TEXT, idempotent `ALTER TABLE` migration in `schema.ts`)
-- Spoke injects W3C traceparent into relay outbox entries via `injectTraceContext()` from `@bound/shared`.
-- Hub extracts parent context via `extractTraceContext()`, creates a `ScopedTraceCollector` (in-memory provider, NOT global), runs inference spans under it, flushes serialized spans as `trace_data` relay response (relay kind, dispatch: `"response"`).
-- Spoke receives `trace_data`, calls `reExportSpans()` to feed `SerializedSpan[]` into the local OTLP exporter via `getTraceExporter()`.
+- `durable_work.trace_context` (nullable TEXT, added idempotently by `ensureColumn` in `schema.ts`) carries a serialized W3C carrier on each relay request row. `relay-router.ts` writes it from the caller's `traceContext`, and it travels with the row through `SPOOL_TRANSFER`.
+- The executing host's relay lane parses it with `parseTraceCarrier`, extracts the parent context via `extractTraceContext()`, creates a `ScopedTraceCollector` (in-memory provider, not the global one), runs inference spans under it, and writes the serialized spans as a `trace_data` response row (dispatch `"response"`). Responses it writes for the request reuse the request's carrier.
+- The requester's awaiter claims `trace_data` from `durable_work` and calls `reExportSpans()` (`relay-stream$.ts`) to feed `SerializedSpan[]` into the local OTLP exporter from `getTraceExporter()`.
 - The hub publishes `trace_data` from its `finally`, after the terminal `stream_end` or `error` row, so the spoke's stream poller has usually stopped when it lands. A batch that lands in the same poll tick as the terminal row (including an `error` row) is re-exported and acked in that tick. After a remote terminal whose tick did not consume a batch, the spoke starts a detached drain (`startLateTraceDrain` in `relay-stream$.ts`) that keeps polling for that stream's `trace_data` for `lateTraceDrainMs` (default 60 s), claims and re-exports the batch, and acks it under its claim token. The drain ends at the first consumed batch and never delays the stream's completion. Cancelled and timed-out streams start no drain; their late batches expire unconsumed.
 
 ## Client tool trace propagation (WS protocol)

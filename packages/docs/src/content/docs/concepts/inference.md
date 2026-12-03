@@ -28,8 +28,8 @@ The decision has three broad questions:
 2. **Which backends are eligible?** Eligibility depends on the advertised model, provider
    capabilities, and current backend configuration.
 3. **Where can the request run?** Bound gathers every eligible route for the model
-   across the loop host and the live remote hosts into one candidate pool — a local
-   backend does not shadow a remote one. It then ranks them deterministically:
+   across the loop host and the live remote hosts into one candidate pool, where local and
+   remote backends compete on equal terms. It then ranks them deterministically:
    local routes before remote routes, and ties broken by a stable route identity
    (`${site}:${provider}:${backend}`). Heartbeat freshness decides only whether a
    host is live, never the order between live routes. When a route fails with a
@@ -54,7 +54,7 @@ in authentication, model discovery, request controls, and prompt-cache support. 
 [configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson) for the
 current providers, credentials, and backend fields.
 
-A backend's metadata — context window, output limit, capabilities, and pricing —
+A backend's metadata (context window, output limit, capabilities, and pricing)
 resolves in a fixed precedence: explicit values in `model_backends` config win,
 then the provider's own discovery API (where the account's live model lineup and
 limits come from), then the `models.dev` fallback registry. `context_window` and
@@ -91,9 +91,9 @@ request.
 - **Request.** When a route's protocol has a cache-lifetime field, Bound sends the configured
   `cache_ttl` in it: Anthropic Messages `cache_control.ttl`, Bedrock Converse `cachePoint.ttl`,
   and OpenAI Responses `prompt_cache_options.ttl`. A protocol without such a field gets none.
-  If a provider rejects a request because of a cache field, Bound retries once — with the
+  If a provider rejects a request because of a cache field, Bound retries once: with the
   provider's listed value when the error names one and it fits the field, otherwise without the
-  field — and remembers that outcome for the route. The rejection does not mark the route
+  field. It remembers that outcome for the route. The rejection does not mark the route
   unhealthy and does not count as a refusal.
 - **Observe.** Bound reads back cache-read and cache-write token counts, and, when the provider
   reports one, a per-lifetime write split (how many write tokens went to each lifetime, such as
@@ -127,8 +127,8 @@ advertises adaptive thinking gets adaptive thinking. A backend with no resolved 
 metadata and no config keeps whatever default its driver and protocol apply. The decision
 reads published capabilities, never the model's name.
 
-An `effort` level — whether set on the backend or inherited from the top-level `defaults`
-block — is clamped to the nearest value the model actually lists before it reaches the
+An `effort` level, whether set on the backend or inherited from the top-level `defaults`
+block, is clamped to the nearest value the model actually lists before it reaches the
 provider. A model that lists `low | medium | high` receives `high` for a configured
 `xhigh`; a model that publishes no effort ladder has its configured value forwarded
 unchanged for the driver's own validation to accept or drop. This keeps a cluster-wide
@@ -179,7 +179,7 @@ substitution happens:
 - **Never** shows the refusal and substitutes nothing.
 
 A candidate model is skipped when it cannot meet the capabilities the turn needs. Some
-refusals are prompt-fixable rather than model-specific — a request for reasoning the model
+refusals are prompt-fixable rather than model-specific, such as a request for reasoning the model
 will not expose, for example. Bound marks these as not substitutable and surfaces the refusal
 cause directly so the prompt or tool schema can be corrected, rather than retrying another
 model that would decline for the same reason. A [hard-pinned](#hard-route-pins) turn never
@@ -187,7 +187,7 @@ substitutes.
 
 After a substitution succeeds, the thread stays on the substitute model while its
 prompt-cache window is warm, so a run of similar turns does not pay repeated refusals. Once
-the window goes cold — or when an operator resets the thread's model — the thread returns to
+the window goes cold, or when an operator resets the thread's model, the thread returns to
 the original model. Auxiliary agents and Yard `infer()` calls resolve their own fallback chain
 per request and do not inherit a thread's substitution.
 
@@ -204,8 +204,8 @@ again. Credit is bound to the endpoint that minted it and expires in five minute
 Bound redeems a credit only when the next candidate model is served by the same endpoint on
 the inference host that holds the credit. The retry reuses the refused prompt with the same
 provider options and keeps earlier reasoning content in place. If the provider rejects the
-credited form, Bound steps down cleanly — it tries a continuation of the refused response,
-then the unchanged prompt with the credit, then the prompt without the credit — and stops
+credited form, Bound steps down cleanly: it tries a continuation of the refused response,
+then the unchanged prompt with the credit, then the prompt without the credit. It stops
 stepping down if billed server tools already ran on the refused attempt, surfacing the
 refusal instead of running those tools again uncredited. A candidate on a different endpoint,
 host, or provider forfeits the credit and goes back through the loop host's router as an
@@ -215,8 +215,8 @@ boundary.
 ### Cost of a substituted turn
 
 A turn that refuses and then substitutes runs more than one model attempt. Bound records each
-attempt on its own — the model, the route, the outcome, whether a credit was redeemed, and
-the tokens and cost — and never adds one model's tokens into another model's totals. The
+attempt on its own (the model, the route, the outcome, whether a credit was redeemed, and
+the tokens and cost) and keeps each model's tokens in that model's own totals. The
 thread's cost view shows the attempts separately so a substituted turn's spend is attributed
 to the model that actually incurred it.
 
@@ -230,7 +230,7 @@ trial when a route's backoff expires. A route is in one of three states:
 
 **Backing off** starts the moment a route fails. The host stops routing new turns to it
 and waits before trying again. The wait starts at 30 seconds and doubles on each further
-failure — 30 seconds, one minute, two minutes, and so on — up to a ceiling of four hours.
+failure (30 seconds, one minute, two minutes, and so on) up to a ceiling of four hours.
 When a rate-limited provider sends a `Retry-After`, the host waits exactly that long
 instead of the doubling schedule. When a provider reports when a usage limit resets
 (reset headers, a `resets_at` field, or a "will reset at" message, as ChatGPT, z.AI,
@@ -244,7 +244,7 @@ errors (`5xx`), malformed-request `400`s that are not refusals, and transport er
 Server and transport errors first retry the same route a few times, so a brief blip
 keeps the thread's prompt cache. A route that already failed in the current turn is
 never retried in it. When every route fails, the surfaced error lists each route and
-its own cause in order, including a route on another host that the turn failed over to. A model refusal is not a route failure and never fails over.
+its own cause in order, including a route on another host that the turn failed over to. A model refusal stays a model outcome and ends the route attempt without failover.
 
 When a usage or rate limit hits the only route left for the model and the provider
 reported a reset time less than six hours away, the turn parks instead of failing. The
@@ -271,14 +271,13 @@ happens to land on the recovering route:
   thread its turn.
 
 Only a turn that will actually dispatch inference claims the single per-host trial. Listing
-and validation lookups — the scheduler checking a task's model, a model-hint parse, a
-route-provenance read — resolve a half-open route without taking its slot, so they never
-consume the trial on a route they will not drive. A cold or new thread that finds the slot
+and validation lookups (the scheduler checking a task's model, a model-hint parse, a
+route-provenance read) resolve a half-open route without taking its slot, which leaves the
+trial for a turn that will drive the route. A cold or new thread that finds the slot
 already held by another in-flight trial falls over to a healthy local sibling for the same
 model before a remote route, the same preference a warm thread uses. If the dispatching turn
-ends without a verdict — it was cancelled, or the model refused, which is not a route failure
-— the slot is released so the next cold thread can trial the route, instead of staying pinned
-until the abandoning turn would have settled it.
+ends without a verdict (it was cancelled, or the model refused, which leaves route health
+unchanged), the slot is released at once so the next cold thread can trial the route.
 
 **No route available right now.** A model that the cluster still knows about can have every
 route in backoff, drained, on an offline host, or holding its half-open trial for another
@@ -332,7 +331,7 @@ the route remains eligible and the turn is still within the route's prompt-cache
 holds even when a higher-ranked route recovers in the meantime, and it holds across hosts:
 if the next turn triggers on a different host, that host reads the same prior-turn record
 and makes the same choice. This keeps a warm thread on its warm cache and its
-provider-bound state instead of flapping back to a just-recovered route. Once the cache
+provider-bound state instead of flapping back to a recently recovered route. Once the cache
 window goes cold, or the sticky route becomes ineligible, the thread resolves from the
 ranked list again. Only a successful prior turn pins a thread; a failed or aborted turn
 never holds a thread to a dead route.
@@ -356,8 +355,8 @@ Routes and models come and go as providers are added, removed, or temporarily lo
 their lineup. Bound distinguishes a route or model that is temporarily unavailable from
 one that is permanently removed, preserving operator preferences during temporary outages.
 
-**Removing one route of several.** When a host drops a route — a provider is removed from
-its config, or a lineup refresh no longer lists it — that route leaves the host's
+**Removing one route of several.** When a host drops a route (a provider is removed from
+its config, or a lineup refresh no longer lists it), that route leaves the host's
 advertisement and its local health state is discarded. Threads sticky to the removed
 route move to the next ranked route for the same model on their next turn. A hard pin on
 the removed route fails with an error. Any route order, drain, alias, or fallback-list

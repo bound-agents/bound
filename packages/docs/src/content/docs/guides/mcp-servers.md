@@ -126,7 +126,7 @@ resulting token on the host that owns the server. Once authorized, the waiting t
 the model can retry the call.
 
 If the authorization server rejects a stored grant (`invalid_grant`, `invalid_client`, or
-`unauthorized_client`, for example after you revoke access), Bound deletes the rejected tokens and
+`unauthorized_client`, for example after access is revoked), Bound deletes the rejected tokens and
 raises a new challenge for the server instead of retrying them. This applies at startup as well:
 the server waits for authorization rather than dropping out of the server list, and resolving the
 challenge reconnects it without a restart. Network failures, rate limits, and server errors leave
@@ -157,8 +157,9 @@ The agent sees every MCP server's resources as read-only files under `/mcp/<serv
 servers configured on another host in the cluster. A resource URI maps to
 `/mcp/<server>/<scheme>/<authority>/<path>`, with `_` filling an empty authority or final segment.
 For example, `file:///guide/intro.md` on server `docs` appears at
-`/mcp/docs/file/_/guide/intro.md`. The agent reads these files with `bms_read`, `bms_search`, and
-`ls`, `cat`, `grep`, or `find` in `bms_bash`. Writes to `/mcp` fail.
+`/mcp/docs/file/_/guide/intro.md`. The agent reads these files with the VFS tools `bms_read` and
+`bms_search`, or with shell commands such as `ls`, `cat`, `grep`, and `find` run through
+`bms_bash`. Writes to `/mcp` fail.
 
 Binary resources behave like other binary files: `bms_read` returns PNG, JPEG, GIF, and WebP as
 images and rejects other binary types. When a server sends `notifications/resources/list_changed`

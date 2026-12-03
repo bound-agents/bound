@@ -5,7 +5,7 @@ description: How Bound separates replicated virtual files from host files expose
 
 Bound exposes two filesystem models with different storage, availability, and security
 boundaries. Distinguishing them explains why a file can be durable across agent turns but
-separate from a project on your computer.
+separate from a project on the operator's computer.
 
 ## Operation and boundary matrix
 
@@ -24,16 +24,15 @@ The tool name and active client context determine which filesystem an operation 
 The agent virtual filesystem is an in-memory workspace backed by Bound's database. Reads
 and writes operate on virtual files rather than directly on a host disk.
 
-This model gives the agent durable working files without granting host filesystem access.
-Its contents follow Bound's state model rather than the directory layout of a connected
-computer.
+This model gives the agent durable working files inside Bound's own storage, with host
+filesystem access left to a connected client. Its contents follow Bound's state model, with
+their own paths independent of any connected computer's directory layout.
 
 ## Connected client filesystem
 
-A connected `boundless` terminal client — the command-line client that connects a local
-working directory to Bound — can provide file and shell tools. These tools operate on the
-connected client's filesystem, so their availability and effects are tied to that session
-rather than to the replicated virtual filesystem.
+A connected `boundless` terminal client, the command-line client that connects a local
+working directory to Bound, can provide file and shell tools. These tools operate on the
+connected client's filesystem, so their availability and effects are tied to that session.
 
 Reads can reach files that the client process's operating-system permissions allow. Writes
 and shell commands run under OS-level write confinement: writes are restricted to the working

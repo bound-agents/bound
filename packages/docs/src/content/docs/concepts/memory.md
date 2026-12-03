@@ -11,8 +11,8 @@ into every prompt.
 ## Entries and keys
 
 A memory entry contains a key, content, and a tier. Descriptive key namespaces such as
-`curiosity:*` or `person:*` help organize entries, but a key's spelling does not determine
-how prominently the entry appears. The tier is the pinning and context-selection signal.
+`curiosity:*` or `person:*` help organize entries, while the tier alone sets how prominently
+the entry appears: it is the pinning and context-selection signal.
 
 The agent can create, retrieve, remove, and connect entries through its memory tool. See
 [Agent tools](/bound/reference/agent-tools/) for action names and parameters.
@@ -60,7 +60,7 @@ changes and the current turn:
 When a turn needs the full body behind a title or pointer, the agent retrieves it on demand,
 keeping the default prompt smaller while retaining access to the archive.
 
-## Live State
+## Live state
 
 Each turn also includes Live State: short-lived operational pointers such as cross-thread
 activity, task runs, file changes, and recently applied advisories. Live State helps the

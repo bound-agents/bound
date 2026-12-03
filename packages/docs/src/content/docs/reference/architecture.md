@@ -71,6 +71,3 @@ The implementation has these runtime boundaries:
 
 See [Security boundaries](/bound/concepts/security-boundaries/) for the trust and confinement
 model.
-
-Contributors can find internal design references — including dependency graphs, protocol
-notes, and the database schema — in the repository's `docs/design/` directory.

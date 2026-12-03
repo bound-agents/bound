@@ -55,7 +55,7 @@ compiled native-addon probes from an empty directory with a bare environment, an
 that each binary's `--version` line names the release version.
 
 Verify downloads against `SHA256SUMS` from the directory that holds them;
-`--ignore-missing` skips the assets you did not download:
+`--ignore-missing` skips assets that were not downloaded:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing         # Linux
@@ -260,7 +260,7 @@ token, and expiry live in that Bound-owned file; the running server refreshes th
 automatically before each expiry.
 
 The Copilot API fronts several model families. Bound routes each model to the matching wire
-surface automatically — Claude over Anthropic Messages, GPT-5.x and Grok over OpenAI
+surface automatically: Claude over Anthropic Messages, GPT-5.x and Grok over OpenAI
 Responses, and the rest over chat completions. On a Free plan only zero-priced models (such as
 `gpt-4.1`, `gpt-4o`, and `gpt-5.4-nano`) and the `auto` selector are callable; a paid plan
 unlocks the rest. After signing in, add a backend with `provider: "github-copilot"` to
@@ -285,12 +285,12 @@ auth-refresh hook. A backend that had no tokens at startup was never constructed
 rebuilds the model router from the current config instead, so no restart is needed.
 
 - **GitHub Copilot** shows the verification URL and a copyable user code, polls in the background,
-  and flips to *Signed in* once you approve the device on github.com.
+  and flips to **Signed in** once the device is approved on github.com.
 - **ChatGPT** opens the authorize URL in a new tab. When the web server is bound to loopback and
   `127.0.0.1:1455` is free, a temporary callback listener catches the redirect and finishes the
   login on its own. When the port is taken (a `bound login --chatgpt` or Codex login is already
   listening) or the web server is not loopback-bound, expand **Paste the redirect URL**, copy the
-  full `http://localhost:1455/auth/callback?code=…&state=…` address from the browser, and submit
+  full `http://localhost:1455/auth/callback?code=<code>&state=<state>` address from the browser, and submit
   it. A URL whose `state` does not match the attempt is rejected and the attempt stays open. An
   unfinished ChatGPT attempt expires after 10 minutes.
 
@@ -304,7 +304,7 @@ then sign it in from the panel.
 
 The panel is backed by `GET /api/oauth/providers` and
 `POST /api/oauth/providers/:backendId/{start,complete,cancel}` plus
-`GET /api/oauth/providers/:backendId/status?sessionId=…` on the web port.
+`GET /api/oauth/providers/:backendId/status?sessionId=<id>` on the web port.
 
 Authorize an OAuth-protected MCP server through a running local daemon:
 
@@ -468,8 +468,8 @@ its own, and on a host with no sync client. Confirm recovery with `boundctl sync
 
 `sync-reconnect` and `catalog-refresh` call routes that only exist in a daemon started from a build
 that includes them. Installing new binaries replaces `boundctl` at once, but the daemon already
-running keeps serving the old build's routes, so both commands fail with `HTTP 404` until you
-restart `bound` from the new build once (`bound service upgrade` does this for a service install).
+running keeps serving the old build's routes, so both commands fail with `HTTP 404` until
+`bound` is restarted from the new build once (`bound service upgrade` does this for a service install).
 After that one restart, both commands run against the live daemon and need no further restart.
 
 ### Refresh the model catalog

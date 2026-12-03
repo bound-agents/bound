@@ -4,11 +4,10 @@ description: Install Bound as a per-user launchd or systemd service that starts 
 ---
 
 Use this guide to run `bound start` as a per-user service on macOS or Linux. The service
-starts when you log in (macOS) or when the machine boots (Linux, with lingering), restarts
+starts at user login (macOS) or when the machine boots (Linux, with lingering), restarts
 the daemon after a crash, and lets the daemon restart itself in place.
 
-Windows service support is not available yet; it is tracked in
-[#27](https://github.com/bound-agents/bound/issues/27).
+Windows service support is not available.
 
 ## Prerequisites
 
@@ -50,7 +49,7 @@ Variables already in `service.env` are kept; `--env-file` values override them, 
 values override both. The file is written with mode `0600`.
 
 On Linux, install also runs `loginctl enable-linger <user>`, so the user manager keeps the
-service running after you log out and starts it at boot. If your system refuses (for example,
+service running after logout and starts it at boot. If the system refuses (for example,
 through polkit), install prints a warning with the `sudo` command to run and still succeeds.
 Pass `--no-linger` to skip this step.
 
@@ -83,7 +82,7 @@ bound service uninstall   # stop and remove the unit
 ```
 
 `bound service stop` leaves the unit installed. On Linux, `systemctl --user start bound.service`
-starts it again. `bound service uninstall` keeps `service.env` unless you pass `--purge-env`,
+starts it again. `bound service uninstall` keeps `service.env` unless `--purge-env` is passed,
 and it never disables lingering, because other user services may depend on it.
 
 ## Upgrade to a new release
@@ -148,20 +147,28 @@ Reinstalling with the same binary and config directory needs no flag; it picks u
 
 ## Troubleshooting
 
-**A provider fails with missing credentials under the service but works from your shell.** The
+### Missing provider credentials under the service
+
+A provider fails with missing credentials under the service but works from an interactive shell. The
 service does not read `.zshrc`, `.bashrc`, or `.profile`. Add the variable with
 `bound service install --env NAME`, or edit `service.env` directly.
 
-**The supervisor exits at startup with a `chmod 600` message.** `service.env` is readable by
+### Supervisor exits with a `chmod 600` message
+
+`service.env` is readable by
 other users. Run the `chmod 600` command from the message; the supervisor refuses the file
 until then.
 
-**The supervisor exits with `invalid environment variable name`.** Each `service.env` line must
+### Supervisor exits with `invalid environment variable name`
+
+Each `service.env` line must
 be `KEY=VALUE` with no leading whitespace and no `export` prefix. Values are taken literally:
 quotes and `$` are not processed.
 
-**Upgrade fails with `preflight of the new binary exited 1`.** The new release could not load
-your configuration or migrate a copy of your database. The output names the failing file or
+### Upgrade fails with `preflight of the new binary exited 1`
+
+The new release could not load
+the configuration or migrate a copy of the database. The output names the failing file or
 migration; the running service is unchanged. Run the same check by hand against a copy of the
 database:
 
@@ -169,7 +176,9 @@ database:
 bound service preflight --config-dir ~/bound/config --db-path /tmp/bound-copy.db
 ```
 
-**macOS: install fails with `Bootstrap failed: 5: Input/output error`.** launchd had not
+### macOS: install fails with `Bootstrap failed: 5: Input/output error`
+
+launchd had not
 finished unloading the previous instance. Wait a few seconds and run install again.
 
 For every flag, see [CLI and operations](/bound/guides/cli-operations/#bound-service).

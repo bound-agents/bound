@@ -29,7 +29,7 @@ The exchange consists of frame kinds that move in both directions:
 3. **`spool_transfer`** — a peer-targeted `durable_work` row travels host-to-host. Active relay traffic — remote tool calls, inference requests (including multi-part `inference_part` requests), responses (`result`/`error`/`client_result`/`trace_data`), and stream chunks — rides the durable-work spool, not a dedicated relay frame. The sender begins a transfer (`pending` → `transferring`, retaining its claim token), ships immutable work identity only, and retires its copy on ack.
 4. **`spool_transfer_ack`** — the receiver, having durably inserted each transferred row (`INSERT OR IGNORE` fenced by the `(kind, idempotency_key)` unique index), echoes each id plus the sender's transfer token so the sender retires the source row exactly-once.
 
-A stale `relay_send` frame from a version-skewed peer that still believes the legacy transport exists is warn-and-dropped: after release N+1 the `relay_outbox` / `relay_inbox` tables are demolished and there is no legacy fallback. The sender must re-read this host's `work_spool_capable` advertisement and re-send over the spool.
+A received `relay_send` frame is logged and dropped. Hosts carry no `relay_outbox` / `relay_inbox` tables and no legacy relay fallback; a sender re-reads this host's `work_spool_capable` advertisement and sends over the spool.
 
 On reconnection, the transport drains any changelog entries missed while disconnected and resumes the spool transfer of pending and in-flight peer-targeted `durable_work` rows, then resumes event-driven replication.
 
@@ -479,7 +479,7 @@ On receipt, `WsTransport.handleChangelogAck` advances `sync_state.last_sent` for
 
 ### `RELAY_SEND` / `RELAY_DELIVER` / `RELAY_ACK`
 
-The legacy relay frame family remains decodable for version skew. Release-N+1 nodes do not own relay tables or route relay payloads: `RELAY_SEND` received from a stale peer is logged and dropped without acknowledgement, preserving the connection while the peer refreshes its work-spool capability view. Active cross-host work uses `SPOOL_TRANSFER` / `SPOOL_TRANSFER_ACK` and local loopback uses the `LOCAL_WORK_TARGET` durable-work sentinel.
+The relay frame family remains decodable. Hosts own no relay tables and route no relay payloads: a received `RELAY_SEND` is logged and dropped without acknowledgement, and the connection stays open while the sender refreshes its work-spool capability view. Cross-host work uses `SPOOL_TRANSFER` / `SPOOL_TRANSFER_ACK`, and local loopback uses the `LOCAL_WORK_TARGET` durable-work sentinel.
 
 ### `DRAIN_COMPLETE`
 
@@ -547,7 +547,15 @@ Returns `{ deleted: N }` where `N` is the number of rows removed.
 
 ### `startPruningLoop(db, intervalMs, logger?): { stop: () => void }`
 
-Starts a `setInterval`-based loop that on each tick calls `determinePruningMode` and `pruneChangeLog`, prunes the `relay_cycles` table (30-day retention), prunes acknowledged dispatch-queue entries (1-hour retention), and runs `PRAGMA incremental_vacuum(64)` to reclaim freed pages.
+Starts a `setInterval`-based loop. Each tick:
+
+1. Calls `determinePruningMode` and `pruneChangeLog`. Single-host mode keeps the newest 100,000 `change_log` entries; multi-host mode deletes entries at or below `getMinConfirmedHlc`.
+2. Prunes `relay_cycles` rows older than 30 days (`pruneRelayCycles`).
+3. Deletes `durable_work` rows consumed more than one hour ago (`pruneConsumedDurableWork`).
+4. Deletes `durable_work` dead letters past their `expires_at` (`pruneExpiredDeadLetters`; dead-letter writers stamp `dead_lettered_at + 7d`). Pending rows are never age-pruned; `workspool purge` handles pending residue.
+5. Runs `runIncrementalVacuum` (`PRAGMA incremental_vacuum(8192)`, 32 MB per cycle at 4 KB pages).
+
+At startup, `drainFreelistOnStartup` drains the whole freelist when it holds 1,000 or more pages.
 
 ```typescript
 const pruner = startPruningLoop(db, 60_000, logger); // prune every minute
@@ -570,7 +578,7 @@ Directed work is local durable-work spool state, not changelog state. `durable_w
 
 Every peer hop must advertise work-spool capability. A non-advertising target or hub hop is a typed routing error. A self-targeted request uses `LOCAL_WORK_TARGET` and is consumed in-process, never transferred. Deterministic `(kind, idempotency_key)` fences duplicate transfers; awaiters token-claim, deliver, then ack durable response rows.
 
-`RELAY_SEND`, `RELAY_DELIVER`, and `RELAY_ACK` are retained only for wire compatibility. A release-N+1 receiver warns and drops a stale `RELAY_SEND` frame rather than closing the socket or reviving legacy routing.
+`RELAY_SEND`, `RELAY_DELIVER`, and `RELAY_ACK` stay in the frame codec for wire compatibility only. A received `RELAY_SEND` frame is logged and dropped; the socket stays open and no legacy routing runs.
 
 ### Relay Kinds
 

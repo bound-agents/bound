@@ -28,17 +28,17 @@ interfaces on different machines available to the same agent.
 
 ## Capabilities
 
-- **Continue your work:** Carry context and durable memory across conversations and
+- **Continue work across sessions:** Carry context and durable memory across conversations and
   interfaces.
 - **Use available models:** Work with local and remote model backends and route requests
   based on their capabilities.
 - **Automate recurring work:** Run tasks on schedules, after a delay, or in response to
   external events.
-- **Extend your agent:** Add MCP servers and client-provided tools to support your workflows.
-- **Choose your interface:** Use the web UI, Discord, or the `boundless` terminal client
+- **Extend the agent:** Add MCP servers and client-provided tools to support additional workflows.
+- **Choose an interface:** Use the web UI, Discord, or the `boundless` terminal client
   with the same agent state.
 
-## Choose your next step
+## Next steps
 
 - **Run Bound locally:** [Complete the quick start](/bound/guides/quick-start/).
 - **Understand the system:** Read [How Bound fits together](/bound/concepts/system-model/).

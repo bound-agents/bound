@@ -136,7 +136,7 @@ discovery and `models.dev`: `streaming`, `tool_use`, `system_prompt`,
 per-driver `max_context` default: a backend whose `max_context` is set by none of
 local config (`context_window` or this override), provider discovery, or
 `models.dev` stays unready, unadvertised, and unroutable, and the host logs the missing
-field. Set `context_window` for any model absent from both your provider's discovery API
+field. Set `context_window` for any model absent from both the provider's discovery API
 and `models.dev`.
 
 **Thinking config** (`thinking`) — either the literal `true` (legacy shorthand), or an
@@ -794,8 +794,8 @@ The main agent also sees the name in its own system prompt, as the line
 own identity and never receive it. A rename takes effect on the main agent's next turn.
 
 `agent_name` does not rename platform connector accounts. A Discord bot's username and
-nickname come from the bot's own Discord configuration, and other connectors work the same way;
-change them on the platform, not through `agent_name`.
+nickname come from the bot's own Discord configuration, and other connectors work the same way.
+Connector account names change on the platform.
 
 The name is trimmed, must be 1 to 64 characters, and must not contain newlines or other control
 characters. Set it with `boundctl set-agent-name <name>` or `POST /api/agent-name`; clear it with

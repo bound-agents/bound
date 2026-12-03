@@ -49,34 +49,35 @@ graph](/bound/concepts/memory/) explains memory tiers, edges, and context select
 
 ## Capability boundaries
 
-Auxiliary agents do not receive orchestration capabilities for delegation, scheduling, or
-cross-thread messaging. Delegation is one level deep, and the main agent remains the
-scheduler. A tool allowlist can narrow the remaining capabilities for an identity.
+The main agent holds the orchestration capabilities for delegation, scheduling, and
+cross-thread messaging, and auxiliary agents run without them. Delegation is one level deep,
+and the main agent remains the scheduler. A tool allowlist can narrow the remaining
+capabilities for an identity.
 
 An invocation inherits the dispatching thread's surface context as well as its eligible
 client tools. A `boundless` invocation therefore receives the same working directory, Git
 context, and injected context files as its parent; connector and web invocations preserve
 their corresponding platform context. The auxiliary persona replaces the main agent's
-persona in the child thread's system prompt, so the identity speaks as itself with no
-main-agent persona appended. Inheritance does not remove orchestration restrictions, and
+persona in the child thread's system prompt, so the identity speaks as itself. Orchestration
+restrictions still apply to inherited context, and
 host access still follows the [sandbox and filesystem model](/bound/concepts/sandbox/).
 [Security boundaries](/bound/concepts/security-boundaries/) places these identity and
 capability limits in the broader trust model.
 
 Client tools reach an auxiliary agent even when its loop runs on a different host from the
 parent's client session: each call relays to the session host. When the parent thread is
-attached to a client session, the errand needs client tools, and no live session can serve
-them, the invocation fails before the errand starts with `client session unavailable for aux
-dispatch`. An errand needs client tools when its identity has no allowlist or its allowlist
-names a tool that no server-side source provides. In a Yard program, that failure ends the whole
-run: in-flight effects are cancelled, unstarted `all()` and `sequence()` children are never
-dispatched (even with `errors: "settled"`), a `try`/`catch` in the program cannot catch it, and
-the `yard` call fails with `client session unavailable for aux dispatch`. A nested Yard that hits
-it ends its parent run too. If the parent loop is aborted while an aux errand runs, for example
-because the parent turn was cancelled, the errand returns as aborted and ends the enclosing Yard
-run the same way, before the program can dispatch another wave of errands that would abort too.
-Other aux failures, such as an errand that completes with an error, stay visible to the program,
-which decides whether to retry or rework.
+attached to a client session, the errand needs client tools, and every live session that could
+serve them is gone, the invocation fails before the errand starts with `client session
+unavailable for aux dispatch`. An errand needs client tools when its identity has no allowlist
+or its allowlist names a tool available only from a client. In a Yard program, that failure
+ends the whole run: in-flight effects are cancelled, unstarted `all()` and `sequence()` children
+stay undispatched (including under `errors: "settled"`), the failure propagates past any
+`try`/`catch` in the program, and the `yard` call fails with `client session unavailable for
+aux dispatch`. A nested Yard that hits it ends its parent run too. If the parent loop is aborted
+while an aux errand runs, for example because the parent turn was cancelled, the errand returns
+as aborted and ends the enclosing Yard run the same way, before the program can dispatch another
+wave of errands that would abort too. Other aux failures, such as an errand that completes with
+an error, stay visible to the program, which decides whether to retry or rework.
 
 An auxiliary agent waits on each inherited client tool for the call's own `timeout` plus 30
 seconds, and never less than 300 seconds. A relayed call gets the same wait on the session

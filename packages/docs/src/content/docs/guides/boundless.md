@@ -114,7 +114,7 @@ client is connected. Clients connecting after an invocation starts see the compl
 it lands.
 
 User-role messages carry their sender in the header: the display name stamped when the message
-was sent, else the thread owner's display name, else `you`. When you attach to an auxiliary
+was sent, else the thread owner's display name, else `you`. In an attached auxiliary
 child thread, the main agent's dispatched instructions carry the main agent's name rather than an
 operator name: the name recorded when the errand was sent, else the main agent's current name,
 else `agent`.

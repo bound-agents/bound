@@ -75,9 +75,7 @@ Use a publicly routable `http` or `https` URL. See
 
 In a multi-host cluster, only the elected RSS leader polls feeds. Bound replicates up to 500 seen
 item identifiers on the feed record so a replacement leader can continue without replaying recent
-items. For how hosts share feed state, read [Synchronization](/bound/concepts/sync/).
-
-For how polling work proceeds, read [Work lifecycle](/bound/concepts/work-lifecycle/). For
+items. For how polling work proceeds, read [Work lifecycle](/bound/concepts/work-lifecycle/). For
 how hosts share feed state, read [Synchronization](/bound/concepts/sync/).
 
 ## Related concepts

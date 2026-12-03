@@ -40,9 +40,9 @@ The endpoint accepts the subset of the Responses schema that maps to Bound model
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `model` | string | router default | Model id to resolve. `"default"` and omitted both use the cluster default role, or the host's bootstrap default when no role is set. A model held by another host relays over the cluster transport. |
-| `input` | string \| item[] | — | A string is one user turn. An item array carries the complete conversation. |
-| `instructions` | string | — | Maps to the system prompt. |
-| `tools` | tool[] | — | Responses-flat function tools: `{ type: "function", name, description?, parameters }`. |
+| `input` | string \| item[] | none | A string is one user turn. An item array carries the complete conversation. |
+| `instructions` | string | none | Maps to the system prompt. |
+| `tools` | tool[] | none | Responses-flat function tools: `{ type: "function", name, description?, parameters }`. |
 | `tool_choice` | string \| object | `"auto"` | Forwarded to the driver when tools are present. Echoed on the response for strict software development kit (SDK) parsers. |
 | `parallel_tool_calls` | boolean | `true` | Echoed on the response. The driver ignores it for now. |
 | `reasoning.effort` | string | per-model | Maps to effort (`low`, `medium`, `high`, `xhigh`, or `max` for Anthropic). |
@@ -83,7 +83,7 @@ Message `content` is either a string or a parts array. The endpoint handles thes
 | `input_text` / `output_text` / `text` | Used as text content |
 | `input_image` with inline `data:` URL | Used as image content |
 | `input_file` with inline `data:` URL | Used as document content |
-| `input_image` / `input_file` with `file_id` / `file_url` / HTTP `image_url` | The external file reference is not retrieved. A text placeholder is included instead because the endpoint has no file store. |
+| `input_image` / `input_file` with `file_id` / `file_url` / HTTP `image_url` | Replaced with a text placeholder; the endpoint has no file store and leaves external references unfetched. |
 
 ### Tool lifecycle
 
@@ -133,20 +133,20 @@ The following sequence illustrates the event boundaries. Delta events can repeat
 response can contain multiple reasoning, text, or function-call output items.
 
 ```text
-response.created → response.in_progress
-  → (reasoning) output_item.added(reasoning)
-               → response.reasoning_summary_text.delta (repeats as needed)
-               → response.reasoning_summary_text.done
-               → output_item.done
-  → (text)     output_item.added → content_part.added
-               → response.output_text.delta (repeats as needed)
-               → response.output_text.done
-               → content_part.done → output_item.done
-  → (tool call) output_item.added(function_call)
-               → response.function_call_arguments.delta (repeats as needed)
-               → response.function_call_arguments.done
-               → output_item.done
-  → response.completed   (or response.failed on error)
+response.created -> response.in_progress
+  -> (reasoning) output_item.added(reasoning)
+               -> response.reasoning_summary_text.delta (repeats as needed)
+               -> response.reasoning_summary_text.done
+               -> output_item.done
+  -> (text)     output_item.added -> content_part.added
+               -> response.output_text.delta (repeats as needed)
+               -> response.output_text.done
+               -> content_part.done -> output_item.done
+  -> (tool call) output_item.added(function_call)
+               -> response.function_call_arguments.delta (repeats as needed)
+               -> response.function_call_arguments.done
+               -> output_item.done
+  -> response.completed   (or response.failed on error)
 ```
 
 The endpoint sends a heartbeat every 5 seconds while it waits for the first model token.
@@ -172,11 +172,10 @@ table lists failures for unknown or unavailable models.
 
 ## Client configuration
 
-The default web server listens only on loopback. Bound accepts and ignores any bearer token so
-clients that require an API-key value can connect. Bound never validates or uses that value for
-authorization — do not treat a dummy API key as access control. See
-[Security boundaries](/bound/concepts/security-boundaries/) before exposing the endpoint
-beyond its default network boundary.
+The default web server listens only on loopback. Bound accepts any bearer token so clients that
+require an API-key value can connect, and ignores the value. The network boundary provides access
+control. See [Security boundaries](/bound/concepts/security-boundaries/) before exposing the
+endpoint beyond its default network boundary.
 
 ### OpenAI Python SDK
 

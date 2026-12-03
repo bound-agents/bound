@@ -39,13 +39,13 @@ receives the full text, including the unverified-summary disclaimer. Boundless s
 notifications under a `◆ notification` or `◆ introspect` header. Other injected context
 notes render as muted system rows.
 
-Tool results that a tool returned as structured content blocks render as their content, not as
-the stored JSON array. Text blocks join into one output panel, images render inline, and
+Tool results that a tool returned as structured content blocks render as their content.
+Text blocks join into one output panel, images render inline, and
 documents show a short label with their title and media type. The web UI hides the
 `[boundless]` provenance tag and the `<subtree-context>` directory guidance a read appends,
-which are meant for the agent, and shows the `[duration: …]` footer as a small elapsed-time
-hint under the output. A result that is plain text, or JSON that is not a content-block array
-(such as `[1, 2, 3]`), renders unchanged.
+which are meant for the agent, and shows the `[duration: ...]` footer as a small elapsed-time
+hint under the output. Plain-text results and JSON other than a content-block array
+(such as `[1, 2, 3]`) render as stored.
 
 The composer stages multiple attachments, including images pasted from the clipboard, then
 sends them together. Press Escape with an empty input to clear staged attachments. An auxiliary
@@ -60,11 +60,11 @@ invocation is already running sees the card at once.
 
 Yard runs render as inline stage timelines. Each timeline renders where its run started:
 after the latest message sent at or before the run's start time. Messages that arrive during
-the run, and the run's own saved tool call and result, render below it and never move it.
-Concurrent runs each keep their own position. Aux invocation cards and inline MCP App panels
-split the tool-call group at the call that spawned them, so each one renders where its call
-happened instead of below the whole group. Active timelines update live while a run is in
-flight; completed timelines rebuild on reload, while older results keep a compact final card.
+the run, and the run's own saved tool call and result, render below it, and the timeline keeps
+its place. Concurrent runs each keep their own position. Aux invocation cards and inline MCP
+App panels split the tool-call group at the call that spawned them, so each one renders where
+its call happened instead of below the whole group. Active timelines update live while a run is
+in flight; completed timelines rebuild on reload, while older results keep a compact final card.
 
 The header shows the trace id, elapsed time, and overall status; the progress line counts
 settled, running, and failed nodes. A collapsed **Program** block holds the Yard source.
@@ -114,7 +114,7 @@ the task actions available to the agent.
 
 **Purpose:** Inspect the multi-host deployment.
 
-**Contains:** Hosts, synchronization state, connectivity, and advertised models—the models
+**Contains:** Hosts, synchronization state, connectivity, and advertised models: the models
 each host reports it can serve through its configured backends.
 
 **Related documentation:** [State, consistency, and multi-host
