@@ -15,7 +15,7 @@
  * path, and it LAZY-loads the SDK: the import happens inside the async
  * functions, not at module-eval. That matters because
  * the SDK's entrypoint eagerly re-exports `sandbox.js` whose top-level
- * `import pty from 'node-pty'` loads a native addon — so a static top-level
+ * `import pty from 'node-pty'` loads a native addon â so a static top-level
  * import would drag node-pty in just to import this module (e.g. at boundless
  * startup with `sandbox: false`, or in a unit test of the pure logic). Deferring
  * the import means node-pty is only touched when a command is actually
@@ -36,8 +36,8 @@ let sdkPromise: Promise<MxcSdk> | undefined;
 
 /**
  * Dynamically import the mxc v1 SDK, memoizing the promise. Deferring the
- * import to call-time (rather than a static top-level import) keeps node-pty —
- * which the SDK can load transitively — and the koffi→libmxc_ffi FFI load out
+ * import to call-time (rather than a static top-level import) keeps node-pty â
+ * which the SDK can load transitively â and the koffiâlibmxc_ffi FFI load out
  * of the import graph until a command is actually sandboxed.
  */
 function loadMxcSdk(): Promise<MxcSdk> {
@@ -54,7 +54,7 @@ function loadMxcSdk(): Promise<MxcSdk> {
  * `MXC_FFI_DIR` is set before the SDK loads its FFI library. Returns a
  * reason string when unsupported, suitable for the `onUnavailable` warning.
  *
- * Async because the SDK is lazy-loaded — and the try/catch also absorbs a
+ * Async because the SDK is lazy-loaded â and the try/catch also absorbs a
  * failed SDK/node-pty load, reporting it as "unsupported" so an unloadable
  * native module degrades to `onUnavailable` instead of throwing at the caller.
  */
@@ -73,6 +73,16 @@ let availabilityPromise: Promise<{ supported: boolean; reason?: string }> | unde
 const SANDBOX_PROBE_TIMEOUT_MS = 10_000;
 
 async function probeSandboxAvailable(): Promise<{ supported: boolean; reason?: string }> {
+	// Windows uses Bound's native AppContainer lowbox, never mxc. Short-circuit
+	// before importing `@microsoft/mxc-sdk/v1`, whose `diagnostic.js` eagerly
+	// runs `whoami /user /fo csv /nh` (which prints an error on stderr when Git
+	// for Windows' GNU `whoami` precedes System32 on PATH).
+	if (process.platform === "win32") {
+		return {
+			supported: false,
+			reason: "mxc is POSIX-only; Windows uses Bound's AppContainer lowbox",
+		};
+	}
 	try {
 		ensureMxcRuntime();
 		const { getPlatformSupport } = await loadMxcSdk();
@@ -125,7 +135,7 @@ async function runSandboxProbe(): Promise<{ supported: boolean; reason?: string 
 	if (exit !== 0) {
 		return {
 			supported: false,
-			reason: `mxc could not start a sandboxed process here (probe exit ${exit}) — the platform backend is unavailable or requires host preparation`,
+			reason: `mxc could not start a sandboxed process here (probe exit ${exit}) â the platform backend is unavailable or requires host preparation`,
 		};
 	}
 	return { supported: true };
@@ -168,7 +178,7 @@ function adaptChildProcess(proc: MxcProcess): SandboxSpawnResult {
 		),
 		pid,
 		kill: (signal) => {
-			// Host-side tree reaper first (it honors the caller's SIGTERM→SIGKILL
+			// Host-side tree reaper first (it honors the caller's SIGTERMâSIGKILL
 			// escalation), then the native handle, which reaps the sandbox's tree.
 			killTree?.(signal ?? "SIGTERM");
 			try {
@@ -202,7 +212,7 @@ export async function spawnSandboxed(
 	// hence `git push`) always, and with the network open the resolver services
 	// behind getaddrinfo(3) plus the trustd services Security.framework TLS
 	// verification calls (Go's `crypto/x509`, hence `gh`/`kubectl`). All are
-	// lookups with no write capability — consistent with deny-writes-only — and
+	// lookups with no write capability â consistent with deny-writes-only â and
 	// travel through the SDK's `extraMachLookups` escape hatch, which lives only
 	// on SeatbeltConfig. On Linux we omit `containment` so the abstract default
 	// resolves to bubblewrap (identity via NSS, TLS trust via `/etc/ssl` files);

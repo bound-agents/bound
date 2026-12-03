@@ -9,7 +9,7 @@ import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 /**
  * Live mxc enforcement. Unlike `sandbox-policy.test.ts` (pure, SDK-free, runs
  * everywhere), this file imports `../tools/sandbox`, which lazy-loads
- * `@microsoft/mxc-sdk` on first call. The import itself is cheap — node-pty is
+ * `@microsoft/mxc-sdk` on first call. The import itself is cheap â node-pty is
  * only touched when `checkSandboxAvailable`/`spawnSandboxed` actually run, and a
  * failed native-addon load surfaces as `{ supported: false }` rather than a
  * module-eval crash. So this file loads safely on every runner; the real
@@ -20,6 +20,10 @@ describe("checkSandboxAvailable", () => {
 		const result = await checkSandboxAvailable();
 		expect(typeof result.supported).toBe("boolean");
 		if (!result.supported) expect(typeof result.reason).toBe("string");
+		if (process.platform === "win32") {
+			expect(result.supported).toBe(false);
+			expect(result.reason).toContain("AppContainer lowbox");
+		}
 	});
 });
 
@@ -27,7 +31,7 @@ describe("checkSandboxAvailable", () => {
  * End-to-end write denial. Only runs where mxc can actually contain (a staged
  * binary + supported backend); skipped on runners without one so the suite
  * stays green cross-platform while still proving real enforcement where it can.
- * The skip gate uses a top-level await of `checkSandboxAvailable()` — the SDK is
+ * The skip gate uses a top-level await of `checkSandboxAvailable()` â the SDK is
  * lazy-loaded, so availability can only be known asynchronously.
  *
  * NOTE on cwd: the sandbox is spawned with `process.cwd()` as the working
@@ -35,8 +39,8 @@ describe("checkSandboxAvailable", () => {
  * launch directory). mxc's backend fails to exec (exit 255, no output) when the
  * working directory differs from the spawning process's cwd, so tests must not
  * invent a fresh workdir to pass as cwd. Write targets are absolute paths
- * instead: tmpdir() (always in the writable set → allowed) and a home-dir path
- * (outside it → denied).
+ * instead: tmpdir() (always in the writable set â allowed) and a home-dir path
+ * (outside it â denied).
  */
 const sandboxAvailability = await checkSandboxAvailable();
 const sandboxLive = sandboxAvailability.supported;
@@ -46,7 +50,7 @@ if (!sandboxLive) {
 }
 
 /**
- * Detect a NESTED runner — i.e. this test process is itself running inside a
+ * Detect a NESTED runner â i.e. this test process is itself running inside a
  * filesystem sandbox (the boundless shell's own mxc sandbox). When nested, the
  * outer sandbox denies the inner mxc backend's child-spawn for any spawn that
  * carries non-empty `experimental.seatbelt` content (the identity mach-lookups

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	buildLowboxArgs,
+	checkLowboxAvailable,
 	filterPowerShellStartupStderr,
 	materializeLowboxHelper,
 	parseLowboxFailure,
@@ -333,6 +334,31 @@ it("refuses unsupported platforms", () => {
 	);
 });
 
+it("checkLowboxAvailable reports helper availability without throwing", () => {
+	const f = helperFixture();
+	try {
+		expect(
+			checkLowboxAvailable({
+				platform: "win32",
+				executablePath: f.exe,
+				allowEmbedded: false,
+			}),
+		).toEqual({ supported: true });
+		const missing = checkLowboxAvailable({
+			platform: "win32",
+			executablePath: "Z:\\missing.exe",
+			helperPath: undefined,
+			allowEmbedded: false,
+		});
+		expect(missing.supported).toBe(false);
+		expect(missing.reason).toContain("LOWBOX_HELPER_UNAVAILABLE");
+		const nonWin = checkLowboxAvailable({ platform: "darwin" });
+		expect(nonWin.supported).toBe(false);
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 function helperFixture(): {
 	dir: string;
 	exe: string;
@@ -423,7 +449,7 @@ it("falls back to the sibling helper when the embedded helper is disallowed", ()
 
 it("materializes the embedded helper under a content-hash dir and reuses it", () => {
 	const dir = mkdtempSync(join(tmpdir(), "lowbox-embedded-"));
-	// Materialize under a tmpdir base rather than the real home directory ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ
+	// Materialize under a tmpdir base rather than the real home directory ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ
 	// the default base writes to ~/.bound, which is unwritable under the
 	// boundless sandbox and pollutes the developer's home dir on every run.
 	const base = join(dir, "lowbox-runtime");
@@ -469,7 +495,7 @@ it("strips the PowerShell 5.1 InitializeDefaultDrives startup line (#359)", asyn
 	).toBe("real\r\n");
 	expect(await readAll(filterPowerShellStartupStderr(streamOf(`${startupNoise}\n`)))).toBe("");
 	const localized =
-		"Fehler beim AusfÃÂÃÂÃÂÃÂ¼hren des Vorgangs InitializeDefaultDrives fÃÂÃÂÃÂÃÂ¼r den Anbieter 'FileSystem'.\n";
+		"Fehler beim AusfÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¼hren des Vorgangs InitializeDefaultDrives fÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¼r den Anbieter 'FileSystem'.\n";
 	expect(await readAll(filterPowerShellStartupStderr(streamOf(localized, "after\n")))).toBe(
 		"after\n",
 	);
