@@ -121,6 +121,55 @@ describe("extractSelectionText", () => {
 			extractSelectionText(lines, { anchor: { line: 1, col: 3 }, focus: { line: 1, col: 3 } }),
 		).toBe("");
 	});
+
+	it("copies raw message text without soft-wrap newlines when rawTextByItem is provided", () => {
+		const raw = "The quick brown fox jumps over the lazy dog near the station.";
+		const wrapped = [
+			line(`${green("│")} \u001B[1m${green("agent")}\u001B[22m`, "m1"),
+			line(`${green("│")} The quick brown fox`, "m1"),
+			line(`${green("│")} jumps over the lazy`, "m1"),
+			line(`${green("│")} dog near the station.`, "m1"),
+		];
+		const rawMap = new Map([["m1", raw]]);
+		const text = extractSelectionText(
+			wrapped,
+			{ anchor: { line: 1, col: 0 }, focus: { line: 3, col: 30 } },
+			rawMap,
+		);
+		expect(text).toBe(raw);
+	});
+
+	it("preserves real line breaks while stripping soft-wrap breaks in raw mode", () => {
+		const raw = "First paragraph that wraps across two visual lines.\n\nSecond paragraph here.";
+		const wrapped = [
+			line(`${green("│")} First paragraph that wraps`, "m1"),
+			line(`${green("│")} across two visual lines.`, "m1"),
+			line(`${green("│")} `, "m1"),
+			line(`${green("│")} Second paragraph here.`, "m1"),
+		];
+		const rawMap = new Map([["m1", raw]]);
+		const text = extractSelectionText(
+			wrapped,
+			{ anchor: { line: 0, col: 0 }, focus: { line: 3, col: 30 } },
+			rawMap,
+		);
+		expect(text).toBe(raw);
+	});
+
+	it("aligns selections through inline markdown syntax and partial-line bounds", () => {
+		const raw = "Run `bun test` and check **bold** or [docs](https://example.com) now.";
+		const wrapped = [
+			line(`${green("│")} Run bun test and check`, "m1"),
+			line(`${green("│")} bold or docs now.`, "m1"),
+		];
+		const rawMap = new Map([["m1", raw]]);
+		const text = extractSelectionText(
+			wrapped,
+			{ anchor: { line: 0, col: 6 }, focus: { line: 1, col: 13 } },
+			rawMap,
+		);
+		expect(text).toBe("bun test` and check **bold** or [docs");
+	});
 });
 
 describe("applyHighlights", () => {

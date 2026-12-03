@@ -96,6 +96,8 @@ describe("classifyScrollKey", () => {
 		expect(classifyScrollKey("g", { meta: true })).toEqual({ kind: "top" });
 		expect(classifyScrollKey("G", { meta: true })).toEqual({ kind: "bottom" });
 		expect(classifyScrollKey("g", { meta: true, shift: true })).toEqual({ kind: "bottom" });
+		expect(classifyScrollKey("g", { ctrl: true })).toEqual({ kind: "bottom" });
+		expect(classifyScrollKey("G", { ctrl: true })).toEqual({ kind: "bottom" });
 	});
 
 	it("leaves normal typing and editing keys to the input", () => {

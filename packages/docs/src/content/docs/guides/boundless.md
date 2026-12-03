@@ -148,21 +148,22 @@ viewport keeps its height while a turn streams.
 | Scroll 1 line | `Shift+↑` / `Shift+↓` or `Ctrl+↑` / `Ctrl+↓` |
 | Scroll one page | `PgUp` / `PgDn` |
 | Jump to the top | `Home` or `Alt+g` |
-| Jump to the bottom and follow new output | `End` or `Alt+G` |
+| Jump to the bottom and follow new output | `Ctrl+G`, `End`, or `Alt+Shift+G` |
 | Select and copy text | Drag with the left mouse button |
 | Copy the last agent message | `Alt+y` |
 | Search the transcript | `Ctrl+F` |
 
 Plain `↑` / `↓` still recall input history, and printable keys still type into the input. While the
 view is at the bottom, new output scrolls into view. Scrolling up stops following and shows a
-`↓ N more lines` row above the input; returning to the last page, pressing `End`, or sending a
+`↓ N more lines` row above the input; returning to the last page, pressing `Ctrl+G` or `End`, or sending a
 message resumes following. A terminal resize re-wraps the transcript and keeps the top line in
 place.
 
 Running Yard cards render in the transcript at the point where their run started, next to the
 `yard` call, and stay there when the run finishes.
 
-Dragging across the transcript highlights the span and copies it on release, with message gutters,
+Dragging across the transcript highlights the span and copies the underlying raw message text on
+release, without inserting line breaks from terminal soft-wrapping and with message gutters,
 card borders, and styling removed. The copy goes out as an OSC 52 escape (wrapped for tmux and GNU
 screen, which need clipboard passthrough enabled) and through the native clipboard command when
 one is present: `pbcopy`, `clip.exe`, `wl-copy`, `xclip`, or `xsel`. The activity line confirms

@@ -108,14 +108,16 @@ export type ScrollAction =
 /**
  * Map a keypress to a viewport scroll, or null when the key belongs to the
  * input. Only chords TextInput never uses for editing are claimed:
- * PgUp/PgDn, Shift/Ctrl+↑/↓ (plain ↑/↓ stay history recall), Home/End, and
- * Alt+g / Alt+G (less/vim top/bottom).
+ * PgUp/PgDn, Shift/Ctrl+↑/↓ (plain ↑/↓ stay history recall), Home/End,
+ * Ctrl+G (jump to bottom — works on macOS without End or Option-as-Meta),
+ * and Alt+g / Alt+Shift+G (less/vim top/bottom).
  */
 export function classifyScrollKey(input: string, key: ScrollKeyLike): ScrollAction | null {
 	if (key.pageUp) return { kind: "page", direction: -1 };
 	if (key.pageDown) return { kind: "page", direction: 1 };
 	if (key.home) return { kind: "top" };
 	if (key.end) return { kind: "bottom" };
+	if (key.ctrl && !key.meta && (input === "g" || input === "G")) return { kind: "bottom" };
 	if ((key.shift || key.ctrl) && key.upArrow) return { kind: "line", delta: -1 };
 	if ((key.shift || key.ctrl) && key.downArrow) return { kind: "line", delta: 1 };
 	if (key.meta && (input === "g" || input === "G")) {

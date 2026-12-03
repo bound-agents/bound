@@ -71,7 +71,7 @@ describe("ChatView --fullscreen", () => {
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("message number 29");
 		expect(frame).not.toContain("message number 0\n");
-		expect(frame).not.toMatch(/more lines? · End/);
+		expect(frame).not.toMatch(/more lines? · Ctrl\+G/);
 		unmount();
 	});
 
@@ -90,14 +90,14 @@ describe("ChatView --fullscreen", () => {
 		stdin.write("hi");
 		await tick();
 		const frame = lastFrame() ?? "";
-		expect(frame).toMatch(/↓ \d+ more lines? · End or Alt\+G to follow/);
+		expect(frame).toMatch(/↓ \d+ more lines? · Ctrl\+G or End to follow/);
 		expect(frame).toContain("hi");
 		expect(frame).not.toContain("[<64");
 		expect(frame).not.toContain("5;5M");
-		// End re-follows the bottom.
-		stdin.write("\u001B[F");
+		// Ctrl+G re-follows the bottom.
+		stdin.write("\u0007");
 		await tick();
-		expect(lastFrame() ?? "").not.toMatch(/more lines? · End/);
+		expect(lastFrame() ?? "").not.toMatch(/more lines? · Ctrl\+G/);
 		unmount();
 	});
 
@@ -111,7 +111,7 @@ describe("ChatView --fullscreen", () => {
 		stdin.write("gG");
 		await tick();
 		const frame = lastFrame() ?? "";
-		expect(frame).toMatch(/more lines? · End/);
+		expect(frame).toMatch(/more lines? · Ctrl\+G/);
 		expect(frame).toContain("gG");
 		unmount();
 	});
@@ -165,7 +165,7 @@ describe("ChatView --fullscreen", () => {
 		await tick();
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("message number 0");
-		expect(frame).not.toMatch(/more lines? · End/);
+		expect(frame).not.toMatch(/more lines? · Ctrl\+G/);
 		unmount();
 	});
 
@@ -244,7 +244,7 @@ describe("ChatView --fullscreen", () => {
 		// Pinned: the newest transcript line is still on screen above the card.
 		expect(after.indexOf("message number 29")).toBeLessThan(liveAt);
 		expect(promptRow(after)).toBe(promptRow(before));
-		expect(after).not.toMatch(/more lines? · End/);
+		expect(after).not.toMatch(/more lines? · Ctrl\+G/);
 		unmount();
 	});
 
@@ -295,7 +295,7 @@ describe("ChatView --fullscreen", () => {
 		// The active match is highlighted in place, so compare the plain text.
 		expect(frame).toContain("\u001B[30m\u001B[105mnumber 3");
 		expect(stripAnsi(frame)).toContain("message number 3");
-		expect(frame).toMatch(/more lines? · End/);
+		expect(frame).toMatch(/more lines? · Ctrl\+G/);
 		// The query never reached the chat input.
 		expect(frame).not.toMatch(/❯ NUMBER/);
 		stdin.write("\u001B");
