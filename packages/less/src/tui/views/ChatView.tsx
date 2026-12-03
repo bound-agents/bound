@@ -606,11 +606,24 @@ export function ChatView({
 		];
 	}, [committed, yardExecutions.completed]);
 
-	// Fullscreen renders in-flight tool cards inside the viewport (#396) through
-	// renderToString, which snapshots their elapsed counters. A 1 s tick in the
-	// card signature re-renders them while any are running.
+	// Fullscreen renders in-flight tool cards and streaming tool inputs inside
+	// the viewport (#396) through renderToString, which snapshots their elapsed
+	// counters and spinner frames. A 1 s tick in their signatures re-renders
+	// them while any are active, and a ref tracks each streaming input's start
+	// time so its elapsed counter advances across snapshots instead of staying 0s.
+	const streamingStartTimesRef = useRef(new Map<string, number>());
+	const activeInputIds = new Set(visibleStreamingInputs.map((i) => i.id));
+	for (const input of visibleStreamingInputs) {
+		if (!streamingStartTimesRef.current.has(input.id)) {
+			streamingStartTimesRef.current.set(input.id, Date.now());
+		}
+	}
+	for (const id of streamingStartTimesRef.current.keys()) {
+		if (!activeInputIds.has(id)) streamingStartTimesRef.current.delete(id);
+	}
 	const [liveTick, setLiveTick] = useState(0);
-	const hasLiveTools = fullscreen && visibleInFlight.length > 0;
+	const hasLiveTools =
+		fullscreen && (visibleInFlight.length > 0 || visibleStreamingInputs.length > 0);
 	useEffect(() => {
 		if (!hasLiveTools) return;
 		const timer = setInterval(() => setLiveTick((n) => n + 1), 1_000);
@@ -723,13 +736,21 @@ export function ChatView({
 			});
 		}
 		for (const input of visibleStreamingInputs) {
+			const inputStartTime = streamingStartTimesRef.current.get(input.id);
 			sources.push({
 				key: `live:input:${input.id}`,
 				cacheRef: input,
-				signature: `${input.name}\u0000${input.partialArgs.length}\u0000${input.done}`,
+				signature: `${input.name}\u0000${input.partialArgs.length}\u0000${input.done}\u0000${liveTick}`,
 				marginTop: 0,
 				marginBottom: 1,
-				render: () => <StreamingToolInputCard input={input} terminalColumns={transcriptColumns} />,
+				render: () => (
+					<StreamingToolInputCard
+						input={input}
+						terminalColumns={transcriptColumns}
+						startTime={inputStartTime}
+						spinnerFrame={liveTick}
+					/>
+				),
 			});
 		}
 		const stdoutBudget = computeStdoutRowBudget(termRows, visibleInFlight.length);
@@ -748,6 +769,7 @@ export function ChatView({
 						argsSummary={tool.args ? summarizeToolArgs(tool.toolName, tool.args) : undefined}
 						terminalColumns={transcriptColumns}
 						maxStdoutRows={stdoutBudget}
+						spinnerFrame={liveTick}
 					/>
 				),
 			});
