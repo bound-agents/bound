@@ -783,6 +783,23 @@ export function ChatView({
 	viewportHeightRef.current = viewportHeight;
 	const viewportRef = useRef(viewport);
 	viewportRef.current = viewport;
+	const rawTextByItem = useMemo(() => {
+		const map = new Map<string, string>();
+		if (!fullscreen) return map;
+		for (const msg of committed) {
+			if (msg.role === "user" || msg.role === "assistant" || msg.role === "alert") {
+				const raw = extractFullText(msg);
+				if (raw.length > 0) map.set(msg.id, raw);
+			}
+		}
+		if (pending) {
+			const raw = extractFullText(pending);
+			if (raw.length > 0) map.set("live:pending", raw);
+		}
+		return map;
+	}, [fullscreen, committed, pending]);
+	const rawTextByItemRef = useRef(rawTextByItem);
+	rawTextByItemRef.current = rawTextByItem;
 	const committedRef = useRef(committed);
 	committedRef.current = committed;
 
@@ -878,7 +895,7 @@ export function ChatView({
 					setSelection(null);
 					continue;
 				}
-				copyText(extractSelectionText(lines, next));
+				copyText(extractSelectionText(lines, next, rawTextByItemRef.current));
 			}
 		},
 		[copyText, setSelection],
@@ -1488,7 +1505,8 @@ export function ChatView({
 				<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
 					{!win.pinned && (
 						<Text dimColor>
-							↓ {win.linesBelow} more line{win.linesBelow === 1 ? "" : "s"} · End or Alt+G to follow
+							↓ {win.linesBelow} more line{win.linesBelow === 1 ? "" : "s"} · Ctrl+G or End to
+							follow
 						</Text>
 					)}
 					{search && (
