@@ -167,7 +167,7 @@ function psTryWrite(id: string, path: string, value: string): string {
  * Two earlier instruments both flaked here. `kill(pid, 0)` alone is wrong on
  * Windows: a process OBJECT outlives termination while any handle to it stays
  * open, so a reaped descendant still resolves. Polling `tasklist.exe` instead
- * was worse ÃÂ¢ÃÂÃÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
+ * was worse ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
  * a 2-core runner, manufacturing the very contention it measures, and its
  * `probe.status !== 0 => still alive` fail-closed branch turned each of its own
  * spawn failures into a false "survived" verdict (CI #1138, #1140, #1143).
@@ -219,8 +219,8 @@ function waitForProcessExit(
 		}
 		return { running: true, state, detail };
 	}
-	// An unreadable probe must not be reported as death ÃÂ¢ÃÂÃÂ that would let a real
-	// escape through the gate ÃÂ¢ÃÂÃÂ but it is reported as its own state so a failure
+	// An unreadable probe must not be reported as death ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ that would let a real
+	// escape through the gate ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ but it is reported as its own state so a failure
 	// message distinguishes "descendant alive" from "could not tell".
 	return { running: true, state: state || "NO_OUTPUT", detail };
 }
@@ -384,6 +384,84 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		});
 		expect(probe.status, probe.stderr || probe.stdout).toBe(0);
 		expect(JSON.parse(probe.stdout)).toEqual({ ok: true });
+	});
+
+	it("does not ledger a stamp the helper cannot WRITE_DAC (#405)", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		activeRunIds.push(runId);
+		const cwd = join(tmpdir(), `bound-lowbox-nowdac-cwd-${runId}`);
+		const locked = join(tmpdir(), `bound-lowbox-nowdac-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(locked, { recursive: true });
+		const user = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
+		let child: ChildProcess | undefined;
+		try {
+			// Owners get implicit WRITE_DAC unless an OWNER RIGHTS ACE overrides it, so deny
+			// WDAC to both the current user and OWNER RIGHTS (S-1-3-4).
+			const deny = spawnSync(
+				"icacls",
+				[locked, "/deny", `${user}:(WDAC)`, "/deny", "*S-1-3-4:(WDAC)"],
+				{ encoding: "utf8", windowsHide: true },
+			);
+			expect(deny.status, deny.stderr || deny.stdout).toBe(0);
+			child = spawn(
+				helper as string,
+				[
+					"spawn",
+					"--control-handle",
+					"3",
+					"--cwd",
+					cwd,
+					"--shell",
+					resolveShell(undefined).command,
+					"--shell-flag",
+					resolveShell(undefined).execFlag,
+					"--command",
+					"exit 0",
+					"--network",
+					"blocked",
+					"--writable",
+					cwd,
+					"--readonly",
+					locked,
+					"--test-namespace",
+					runId,
+				],
+				{ stdio: ["ignore", "pipe", "pipe", "pipe"], windowsHide: true },
+			);
+			const reports = collectControlLines(child.stdio[3] as NodeJS.ReadableStream);
+			await reports.waitForFirstLine();
+			await waitForClose(child);
+			const ledger = join(
+				process.env.LOCALAPPDATA ?? "",
+				"bound",
+				"lowbox",
+				`grants-${runId}.ledger`,
+			);
+			const phantom = existsSync(ledger)
+				? readFileSync(ledger, "utf8")
+						.split(/\r?\n/)
+						.filter((line) => {
+							const parts = line.split("\t");
+							return (
+								(parts[0] === "ACE" || parts[0] === "DENY") &&
+								parts[parts.length - 1]?.toLowerCase() === locked.toLowerCase()
+							);
+						})
+				: [];
+			expect(phantom, watcherDiagnostics(reports.lines)).toEqual([]);
+		} finally {
+			await stopAndClose(child);
+			// Best effort: with OWNER RIGHTS denied WDAC this can fail; the empty directory is
+			// still removable through the parent's FILE_DELETE_CHILD, taking the deny ACEs with it.
+			spawnSync("icacls", [locked, "/remove:d", user, "/remove:d", "*S-1-3-4"], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(locked);
+			await removeFixtureAfterHandlesClose(cwd);
+		}
 	});
 
 	describe("normal completion", () => {
@@ -936,6 +1014,60 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		}
 	});
 
+	it("revoke-grants skips duplicate, unwritable, and missing ledger entries and deletes the ledger", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const fixture = join(realpathSync.native(tmpdir()), `bound-lowbox-revoke-${runId}`);
+		const stamped = join(fixture, "stamped");
+		mkdirSync(stamped, { recursive: true });
+		const sid = `S-1-15-3-1024-${Date.now() % 1_000_000_000}-405-405-405-405-405-405`;
+		const ledgerDir = join(process.env.LOCALAPPDATA ?? "", "bound", "lowbox");
+		const ledger = join(ledgerDir, `grants-${runId}.ledger`);
+		const sddl = (path: string) =>
+			spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", `(Get-Acl -LiteralPath ${psLiteral(path)}).Sddl`],
+				{ encoding: "utf8", windowsHide: true },
+			).stdout.trim();
+		try {
+			const grant = spawnSync("icacls.exe", [stamped, "/grant", `*${sid}:(OI)(CI)(RX)`], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(grant.status, grant.stderr || grant.stdout).toBe(0);
+			expect(sddl(stamped)).toContain(sid);
+			const system32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+			expect(sddl(system32)).not.toContain(sid);
+			mkdirSync(ledgerDir, { recursive: true });
+			writeFileSync(
+				ledger,
+				[
+					`ACE\t${sid}\t1\t${stamped}`,
+					`ACE\t${sid}\t0\t${system32}`,
+					`ACE\t${sid}\t1\t${stamped}`,
+					`ACE\t${sid}\t0\t${join(fixture, "does-not-exist")}`,
+					"",
+				].join("\n"),
+			);
+			const revoke = spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stderr || revoke.stdout).toBe(0);
+			const report = JSON.parse(revoke.stdout.trim()) as {
+				ok: boolean;
+				entries: number;
+				failures: number;
+			};
+			expect(report).toEqual({ ok: true, entries: 4, failures: 0 });
+			expect(existsSync(ledger)).toBe(false);
+			expect(sddl(stamped)).not.toContain(sid);
+		} finally {
+			await removeFixtureAfterHandlesClose(fixture);
+		}
+	});
+
 	it("lets PowerShell 5.1 normalize and remove under $env:TEMP without listing Packages", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
@@ -1079,7 +1211,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		};
 		// Capture the spawn path's structured events. `trySandboxedViaLowbox`
 		// swallows the real setup failure into a `null` return, so the refusal the
-		// tool surfaces says only "AppContainer lowbox unavailable" ÃÂ¢ÃÂÃÂ useless when
+		// tool surfaces says only "AppContainer lowbox unavailable" ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ useless when
 		// this fails intermittently on a runner. Folding `lowbox_unavailable`'s
 		// reason into the assertion message is the difference between a
 		// diagnosable flake and a red board with no cause (CI #1136).
@@ -2205,7 +2337,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// handle stays open, so `kill(pid, 0)` kept reporting a dead descendant as
 			// alive and the precondition passed vacuously for weeks. When the probe was
 			// tightened to a real handle wait it reported EXITED ~1s after launch
-			// against a 25s sleep (CI #1155) ÃÂ¢ÃÂÃÂ the descendant had never been running.
+			// against a 25s sleep (CI #1155) ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ the descendant had never been running.
 			//
 			// AppContainer denies child creation outright (CI #1161: Process.Start
 			// returned ERROR_ACCESS_DENIED), so the sandboxed shell cannot construct a
@@ -2237,7 +2369,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// `Set-Content -Value $null` writes an empty line, which Number() turns
 			// into 0. PID 0 is the System Idle Process: `Get-Process -Id 0` SUCCEEDS,
 			// so the liveness probe reported PROBE_ERROR ("Access is denied" from
-			// WaitForExit on Idle) rather than "no such process" ÃÂ¢ÃÂÃÂ and PROBE_ERROR is
+			// WaitForExit on Idle) rather than "no such process" ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ and PROBE_ERROR is
 			// fail-closed to running:true, which let a broken fixture certify itself.
 			// 0 and 4 are System/Idle and can never be our child.
 			expect(

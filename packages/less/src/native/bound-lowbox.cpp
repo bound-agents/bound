@@ -2678,14 +2678,17 @@ bool stampAce(const std::wstring& path, const Capability& cap, DWORD mask, DWORD
 		return false;
 	}
 	std::unique_ptr<void, decltype(&LocalFree)> nextGuard(next, &LocalFree);
+	// Open WRITE_DAC before recording the grant: a path the caller cannot rewrite (system or
+	// non-user-owned ancestors, read-only roots) must fail without leaving a phantom ledger line.
+	// The ledger is still written before the DACL mutates, so a crash leaves a revocable record.
+	Handle writable;
+	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) return false;
 	if (!appendLedger(std::wstring(mode == DENY_ACCESS ? L"DENY\t" : L"ACE\t") + cap.sidString + L"\t" +
 		(flags ? L"1" : L"0") + L"\t" + path)) {
 		SetLastError(ERROR_WRITE_FAULT);
 		return false;
 	}
 	++aclWrites;
-	Handle writable;
-	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) return false;
 	if (flags) return writeInheritableRoot(path, writable, next, control, cap.sid, mask, true);
 	return writeDaclInPlace(writable, next, control);
 }
@@ -2894,7 +2897,7 @@ void collectGitConfigTargets(const std::wstring& configPath, const std::wstring&
 	}
 }
 
-// True when any component of the normalised path is ".git" Ã¢ÂÂ workspace control surfaces keep
+// True when any component of the normalised path is ".git" ÃÂ¢ÃÂÃÂ workspace control surfaces keep
 // their own protected DACLs and must never receive a user-config grant.
 bool pathHasGitSegment(const std::wstring& path) {
 	size_t start = 0;
@@ -2968,7 +2971,7 @@ void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
 	}
 }
 
-// Persistent protection for one Git control surface (.git/config, .git/hooks, Ã¢ÂÂ¦). The DACL is
+// Persistent protection for one Git control surface (.git/config, .git/hooks, ÃÂ¢ÃÂÃÂ¦). The DACL is
 // made protected: inherited ACEs are copied explicitly except app-package/capability ACEs that
 // carry write rights, and the base capability gets read/execute (inheritable on directories).
 // The original DACL is saved to the ledger so revoke-grants restores it. A surface that already
@@ -3039,6 +3042,10 @@ bool protectGitSurfacePersistent(const std::wstring& rawPath, const Capability& 
 		if (!AddAce(filtered, ACL_REVISION, MAXDWORD, copy.data(), header->AceSize)) return false;
 	}
 	if (!AddAccessAllowedAceEx(filtered, ACL_REVISION, readFlags, readonlyRootAccess, base.sid)) return false;
+	{
+		Handle writable;
+		if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) return false;
+	}
 	if (!appendLedger(L"PROTECT\t" + original + L"\t" + path)) {
 		SetLastError(ERROR_WRITE_FAULT);
 		return false;
@@ -3073,83 +3080,10 @@ bool denyContainerDelete(const std::wstring& rawPath, const Capability& base) {
 
 // Removes every ledger grant: ACE/DENY lines drop the explicit capability ACE (re-propagating
 // when it was inheritable); PROTECT lines restore the saved DACL. Lines are processed newest
-// first so a later PROTECT restore happens before the older ACE removal above it.
-int revokeGrants() {
-	const std::wstring ledgerPath = grantsLedgerPath();
-	std::ifstream ledger(ledgerPath, std::ios::binary);
-	std::vector<std::wstring> lines;
-	for (std::string line; std::getline(ledger, line);) {
-		if (!line.empty()) lines.push_back(wide(line));
-	}
-	ledger.close();
-	unsigned failures = 0;
-	for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
-		std::vector<std::wstring> parts;
-		size_t start = 0;
-		for (size_t tab = it->find(L'\t'); tab != std::wstring::npos; tab = it->find(L'\t', start)) {
-			parts.push_back(it->substr(start, tab - start));
-			start = tab + 1;
-		}
-		parts.push_back(it->substr(start));
-		bool ok = true;
-		if (parts[0] == L"PROTECT" && parts.size() == 3) {
-			if (GetFileAttributesW(parts[2].c_str()) != INVALID_FILE_ATTRIBUTES)
-				ok = restoreSecurityFromSddl(parts[2], parts[1]);
-		} else if ((parts[0] == L"ACE" || parts[0] == L"DENY") && parts.size() == 4) {
-			const std::wstring& path = parts[3];
-			if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-			PSID sid = nullptr;
-			if (!ConvertStringSidToSidW(parts[1].c_str(), &sid)) {
-				++failures;
-				continue;
-			}
-			std::unique_ptr<void, decltype(&LocalFree)> sidGuard(sid, &LocalFree);
-			const bool inheritable = parts[2] == L"1";
-			Handle file;
-			if (!openForDacl(path, READ_CONTROL | WRITE_DAC, file)) {
-				++failures;
-				continue;
-			}
-			PACL dacl = nullptr;
-			PSECURITY_DESCRIPTOR descriptor = nullptr;
-			if (GetSecurityInfo(file.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-				nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS || !dacl) {
-				if (descriptor) LocalFree(descriptor);
-				++failures;
-				continue;
-			}
-			std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
-			SECURITY_DESCRIPTOR_CONTROL control{};
-			DWORD revision{};
-			if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
-				++failures;
-				continue;
-			}
-			std::vector<unsigned char> storage(dacl->AclSize);
-			PACL next = reinterpret_cast<PACL>(storage.data());
-			ok = InitializeAcl(next, dacl->AclSize, ACL_REVISION) != FALSE;
-			for (DWORD index = 0; ok && index < dacl->AceCount; ++index) {
-				void* raw = nullptr;
-				if (!GetAce(dacl, index, &raw)) { ok = false; break; }
-				const auto* header = static_cast<ACE_HEADER*>(raw);
-				if ((header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
-					(header->AceFlags & INHERITED_ACE) == 0 &&
-					EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart), sid)) continue;
-				ok = AddAce(next, ACL_REVISION, MAXDWORD, raw, header->AceSize) != FALSE;
-			}
-			if (ok) {
-				ok = inheritable ? writeInheritableRoot(path, file.value, next, control, sid, 0, false)
-					: writeDaclInPlace(file.value, next, control);
-			}
-		}
-		if (!ok) ++failures;
-	}
-	if (failures == 0) DeleteFileW(ledgerPath.c_str());
-	std::cout << "{\"ok\":" << (failures == 0 ? "true" : "false") << ",\"entries\":" << lines.size()
-		<< ",\"failures\":" << failures << "}" << std::endl;
-	return failures == 0 ? 0 : 3;
-}
-
+// first so a later PROTECT restore happens before the older ACE removal above it. An ACE/DENY
+// line whose path is gone, or whose object carries no explicit ACE for the SID (a duplicate
+// already revoked, or a stale entry on a path the stamp never wrote), counts as revoked without
+// opening WRITE_DAC. Failed lines are kept in the ledger in original order; the rest are dropped.
 struct MutexLock {
 	HANDLE value = nullptr;
 	~MutexLock() {
@@ -3165,6 +3099,129 @@ bool lockGrants(MutexLock& lock) {
 	if (!lock.value) return false;
 	const DWORD wait = WaitForSingleObject(lock.value, INFINITE);
 	return wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+}
+
+bool isExplicitSidAce(void* raw, PSID sid) {
+	const auto* header = static_cast<ACE_HEADER*>(raw);
+	return (header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
+		(header->AceFlags & INHERITED_ACE) == 0 &&
+		EqualSid(reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart), sid);
+}
+
+// Revokes one ACE/DENY ledger entry. A missing path, or an object with no explicit ACE for the
+// SID, is already revoked: READ_CONTROL alone decides that, so unwritable paths never fail here.
+bool revokeLedgerAce(const std::wstring& path, const std::wstring& sidString, bool inheritable) {
+	if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+	PSID sid = nullptr;
+	if (!ConvertStringSidToSidW(sidString.c_str(), &sid)) return false;
+	std::unique_ptr<void, decltype(&LocalFree)> sidGuard(sid, &LocalFree);
+	{
+		Handle readHandle;
+		if (!openForDacl(path, READ_CONTROL, readHandle)) return false;
+		PACL dacl = nullptr;
+		PSECURITY_DESCRIPTOR descriptor = nullptr;
+		if (GetSecurityInfo(readHandle.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+			nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+			if (descriptor) LocalFree(descriptor);
+			return false;
+		}
+		std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+		bool present = false;
+		for (DWORD index = 0; dacl && !present && index < dacl->AceCount; ++index) {
+			void* raw = nullptr;
+			if (!GetAce(dacl, index, &raw)) return false;
+			present = isExplicitSidAce(raw, sid);
+		}
+		if (!present) return true;
+	}
+	Handle file;
+	if (!openForDacl(path, READ_CONTROL | WRITE_DAC, file)) return false;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	if (GetSecurityInfo(file.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+		&dacl, nullptr, &descriptor) != ERROR_SUCCESS || !dacl) {
+		if (descriptor) LocalFree(descriptor);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	std::vector<unsigned char> storage(dacl->AclSize);
+	PACL next = reinterpret_cast<PACL>(storage.data());
+	if (!InitializeAcl(next, dacl->AclSize, ACL_REVISION)) return false;
+	for (DWORD index = 0; index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return false;
+		if (isExplicitSidAce(raw, sid)) continue;
+		if (!AddAce(next, ACL_REVISION, MAXDWORD, raw, static_cast<ACE_HEADER*>(raw)->AceSize)) return false;
+	}
+	return inheritable ? writeInheritableRoot(path, file.value, next, control, sid, 0, false)
+		: writeDaclInPlace(file.value, next, control);
+}
+
+int revokeGrants() {
+	MutexLock lock;
+	if (!lockGrants(lock)) {
+		std::cout << "{\"ok\":false,\"entries\":0,\"failures\":1}" << std::endl;
+		return 3;
+	}
+	const std::wstring ledgerPath = grantsLedgerPath();
+	std::ifstream ledger(ledgerPath, std::ios::binary);
+	std::vector<std::wstring> lines;
+	std::vector<std::string> rawLines;
+	for (std::string line; std::getline(ledger, line);) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty()) continue;
+		rawLines.push_back(line);
+		lines.push_back(wide(line));
+	}
+	ledger.close();
+	unsigned failures = 0;
+	std::vector<bool> failed(lines.size(), false);
+	for (size_t position = lines.size(); position-- > 0;) {
+		const std::wstring& entry = lines[position];
+		std::vector<std::wstring> parts;
+		size_t start = 0;
+		for (size_t tab = entry.find(L'\t'); tab != std::wstring::npos; tab = entry.find(L'\t', start)) {
+			parts.push_back(entry.substr(start, tab - start));
+			start = tab + 1;
+		}
+		parts.push_back(entry.substr(start));
+		bool ok = true;
+		if (parts[0] == L"PROTECT" && parts.size() == 3) {
+			if (GetFileAttributesW(parts[2].c_str()) != INVALID_FILE_ATTRIBUTES)
+				ok = restoreSecurityFromSddl(parts[2], parts[1]);
+		} else if ((parts[0] == L"ACE" || parts[0] == L"DENY") && parts.size() == 4) {
+			ok = revokeLedgerAce(parts[3], parts[1], parts[2] == L"1");
+		}
+		if (!ok) {
+			++failures;
+			failed[position] = true;
+		}
+	}
+	if (failures == 0) {
+		DeleteFileW(ledgerPath.c_str());
+	} else {
+		const std::wstring tempPath = ledgerPath + L".tmp";
+		bool written = false;
+		{
+			std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+			if (out) {
+				for (size_t index = 0; index < rawLines.size(); ++index) {
+					if (failed[index]) out << rawLines[index] << "\n";
+				}
+				written = static_cast<bool>(out.flush());
+			}
+		}
+		if (!written || !MoveFileExW(tempPath.c_str(), ledgerPath.c_str(),
+				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+			DeleteFileW(tempPath.c_str());
+		}
+	}
+	std::cout << "{\"ok\":" << (failures == 0 ? "true" : "false") << ",\"entries\":" << lines.size()
+		<< ",\"failures\":" << failures << "}" << std::endl;
+	return failures == 0 ? 0 : 3;
 }
 
 struct GrantPlan {
