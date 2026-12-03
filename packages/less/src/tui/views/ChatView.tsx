@@ -41,9 +41,11 @@ import {
 	YardExecutionCard,
 	YardInspectorOverlay,
 } from "../components";
+import { StreamingOutputBlock } from "../components/StreamingOutputBlock";
 import { useAuxRuns } from "../hooks/useAuxRuns";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
+import { useStreamingOutput } from "../hooks/useStreamingOutput";
 import { useTerminalSize } from "../hooks/useTerminalSize";
 import { useYardExecutions, type YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
@@ -129,7 +131,14 @@ import {
 	type ViewportState,
 	viewportWindow,
 } from "../util/viewport";
-import { buildYardInspectorEntries, yardProgramsByToolCall } from "../util/yard-inspector";
+import {
+	buildYardInspectorEntries,
+	mergeAuxRuns,
+	mergeInspectableYards,
+	reconstructPersistedAuxRuns,
+	reconstructPersistedYards,
+	yardProgramsByToolCall,
+} from "../util/yard-inspector";
 
 /**
  * Slash-command palette for the input's completion menu. Kept adjacent to
@@ -396,6 +405,11 @@ const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
 
 /** How long a fullscreen copy confirmation stays in the activity row. */
 const COPY_NOTICE_MS = 2_500;
+/**
+ * Rows the default layout keeps free below the live streaming output (#409):
+ * input box, status bar, action bar, spinner, and margins.
+ */
+const STREAMING_OUTPUT_CHROME_ROWS = 12;
 
 /** Text of the newest assistant message with any text, for Alt+y. */
 function lastAssistantText(messages: readonly Message[]): string {
@@ -492,6 +506,8 @@ export function ChatView({
 	>([]);
 	const yardExecutions = useYardExecutions(client, threadId);
 	const auxRuns = useAuxRuns(client, threadId);
+	// Live assistant text + reasoning for the turn in progress (#409).
+	const streamingOutput = useStreamingOutput(client, threadId);
 	const { columns: termColumns, rows: termRows } = useTerminalSize();
 	// The oldest live Yard run on this thread anchors the processing spinner:
 	// a scatter-gather run works for minutes while the generic "Thinking"
@@ -742,6 +758,25 @@ export function ChatView({
 				),
 			});
 		}
+		if (streamingOutput.text.length > 0 || streamingOutput.reasoning.length > 0) {
+			sources.push({
+				key: "live:stream",
+				cacheRef: streamingOutput,
+				signature: `${streamingOutput.text.length}\u0000${streamingOutput.reasoning.length}\u0000${agentName}\u0000${auxAgentName}`,
+				marginTop: 0,
+				marginBottom: 1,
+				render: () => (
+					<StreamingOutputBlock
+						output={streamingOutput}
+						threadId={threadId}
+						terminalColumns={transcriptColumns}
+						cwd={cwd}
+						agentName={agentName}
+						auxAgentName={auxAgentName}
+					/>
+				),
+			});
+		}
 		for (const input of visibleStreamingInputs) {
 			const inputStartTime = streamingStartTimesRef.current.get(input.id);
 			sources.push({
@@ -787,6 +822,8 @@ export function ChatView({
 		committed,
 		pending,
 		visibleStreamingInputs,
+		streamingOutput,
+		threadId,
 		visibleInFlight,
 		liveTick,
 		yardExecutions.live,
@@ -964,21 +1001,32 @@ export function ChatView({
 		const timer = setInterval(() => setInspectorTick((n) => n + 1), 1_000);
 		return () => clearInterval(timer);
 	}, [inspectorOpen]);
+	// Persisted runs (#415): a freshly attached thread saw none of its Yard /
+	// aux lifecycle events, so the inspector rebuilds them from the persisted
+	// tool_call + tool_result rows and merges in the session's live state.
+	const persistedRuns = useMemo(
+		() =>
+			inspectorOpen
+				? {
+						yards: reconstructPersistedYards(messages),
+						auxRuns: reconstructPersistedAuxRuns(messages),
+						programs: yardProgramsByToolCall(messages),
+					}
+				: null,
+		[inspectorOpen, messages],
+	);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: inspectorTick refreshes live durations
 	const inspectorEntries = useMemo(
 		() =>
-			inspectorOpen
+			persistedRuns
 				? buildYardInspectorEntries(
-						[
-							...yardExecutions.completed.map((tree) => ({ tree, running: false })),
-							...yardExecutions.live.map((tree) => ({ tree, running: true })),
-						],
-						auxRuns,
+						mergeInspectableYards(yardExecutions, persistedRuns.yards),
+						mergeAuxRuns(auxRuns, persistedRuns.auxRuns),
 						Date.now(),
-						yardProgramsByToolCall(messages),
+						persistedRuns.programs,
 					)
 				: [],
-		[inspectorOpen, yardExecutions, auxRuns, messages, inspectorTick],
+		[persistedRuns, yardExecutions, auxRuns, inspectorTick],
 	);
 
 	// Plain-click targets (#398): the press cell and whether a drag left it.
@@ -1515,6 +1563,24 @@ export function ChatView({
 						userDisplayName={userDisplayName}
 						agentName={agentName}
 						auxAgentName={auxAgentName}
+					/>
+				</Box>
+			)}
+
+			{/* Live streaming reasoning + assistant text (#409). Bounded to the
+				    terminal height minus the chrome so a long answer never pushes the
+				    dynamic area past the viewport and strands its top in scrollback.
+				    Cleared when the persisted assistant row lands or the thread idles. */}
+			{!fullscreen && (streamingOutput.text.length > 0 || streamingOutput.reasoning.length > 0) && (
+				<Box marginBottom={1}>
+					<StreamingOutputBlock
+						output={streamingOutput}
+						threadId={threadId}
+						terminalColumns={termColumns}
+						cwd={cwd}
+						agentName={agentName}
+						auxAgentName={auxAgentName}
+						maxRows={Math.max(3, termRows - STREAMING_OUTPUT_CHROME_ROWS)}
 					/>
 				</Box>
 			)}
