@@ -9,6 +9,7 @@
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ModelHealthDot from "../components/ModelHealthDot.svelte";
+	import OAuthProvidersPanel from "../components/OAuthProvidersPanel.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
@@ -581,6 +582,7 @@
 			</section>
 		{/if}
 	{/if}
+	<OAuthProvidersPanel />
 </Page>
 
 <style>

@@ -39,6 +39,9 @@ import type {
 	ModelReferenceReportInfo,
 	ModelsResponse,
 	NetworkStatus,
+	OAuthLoginSession,
+	OAuthLoginStart,
+	OAuthProvidersResponse,
 	RedactMessageResult,
 	RedactThreadResult,
 	RoutingModelsResponse,
@@ -1009,6 +1012,42 @@ export class BoundClient {
 
 	async getClusterDefaults(): Promise<ClusterDefaultsResponse> {
 		return this.fetchJson("/api/routing/cluster-defaults");
+	}
+
+	// --- OAuth provider login (#329) ---
+
+	/** Declared OAuth backends on the serving host, with auth status and the latest session. */
+	async listOAuthProviders(): Promise<OAuthProvidersResponse> {
+		return this.fetchJson("/api/oauth/providers");
+	}
+
+	/** Start a login: a device-code grant (github-copilot) or a PKCE authorize URL (chatgpt-oauth). */
+	async startOAuthLogin(backendId: string): Promise<OAuthLoginStart> {
+		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/start`, "POST", {});
+	}
+
+	/** Finish a pending chatgpt-oauth login from the redirect URL pasted out of the browser. */
+	async completeOAuthLogin(
+		backendId: string,
+		sessionId: string,
+		redirectUrl: string,
+	): Promise<OAuthLoginSession> {
+		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/complete`, "POST", {
+			sessionId,
+			redirectUrl,
+		});
+	}
+
+	async getOAuthLoginStatus(backendId: string, sessionId: string): Promise<OAuthLoginSession> {
+		return this.fetchJson(
+			`/api/oauth/providers/${encodeURIComponent(backendId)}/status?sessionId=${encodeURIComponent(sessionId)}`,
+		);
+	}
+
+	async cancelOAuthLogin(backendId: string, sessionId: string): Promise<OAuthLoginSession> {
+		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/cancel`, "POST", {
+			sessionId,
+		});
 	}
 
 	async getModelReferences(): Promise<ModelReferenceReportInfo> {

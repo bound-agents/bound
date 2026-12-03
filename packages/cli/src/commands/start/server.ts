@@ -384,6 +384,11 @@ export interface ServerDeps {
 	/** #372 operator models.dev refresh, forwarded to `POST /api/status/catalog-refresh`. */
 	refreshModelsDev?: RefreshModelsDev;
 	/**
+	 * Web-UI OAuth provider login (#329), forwarded to `/api/oauth/providers`.
+	 * Absent → the panel lists nothing and every action is a 503.
+	 */
+	oauthProviders?: import("./oauth-providers.js").OAuthProvidersWiring;
+	/**
 	 * Co-location token accessor (R-MO27b LEG A). Forwarded to the web server so the
 	 * MCP-Apps proxy attaches the owner's OAuth token at this host's fetch edge for a
 	 * locally-owned app-bearing server. Null on a host with no oauth MCP server.
@@ -444,6 +449,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		scanIntervals,
 		forceSyncReconnect,
 		refreshModelsDev,
+		oauthProviders,
 	} = deps;
 
 	// Wire the factory into the relay processor so process relays run with full sandbox + tools.
@@ -551,6 +557,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			requestConsistency: (tables: string[]) => wsTransportHolder.requestConsistency(tables),
 			...(forceSyncReconnect && { forceSyncReconnect }),
 			...(refreshModelsDev && { refreshModelsDev }),
+			...(oauthProviders && { oauthProviders }),
 			handleMessageTracker,
 			clusterFs: clusterFsObj?.fs ?? null,
 			modelRouter,

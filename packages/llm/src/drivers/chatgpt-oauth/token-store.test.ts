@@ -162,4 +162,30 @@ describe("TokenManager", () => {
 		// The stale bundle is retained; nothing was persisted.
 		expect(await store.load()).toBeNull();
 	});
+
+	it("forceRefresh adopts a newer persisted bundle (a re-login) instead of POSTing a stale refresh token", async () => {
+		const store = new FileTokenStore(tempPath());
+		let calls = 0;
+		const manager = new TokenManager(
+			tokens({ accessTokenExpiresAt: 10_000_000 }),
+			{
+				fetch: (async () => {
+					calls++;
+					return new Response("invalid_grant", { status: 400 });
+				}) as typeof fetch,
+				now: () => 0,
+			},
+			store,
+		);
+		store.save(
+			tokens({
+				accessToken: "access-relogin",
+				refreshToken: "refresh-relogin",
+				accessTokenExpiresAt: 10_000_000,
+			}),
+		);
+		expect(await manager.forceRefresh()).toBe(true);
+		expect(calls).toBe(0);
+		expect((await manager.getAccessToken()).accessToken).toBe("access-relogin");
+	});
 });

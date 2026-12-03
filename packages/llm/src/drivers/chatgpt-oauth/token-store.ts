@@ -75,6 +75,19 @@ export class TokenManager {
 	private refresh(): Promise<ChatGptTokens> {
 		if (!this.refreshInFlight) {
 			this.refreshInFlight = (async () => {
+				// A fresh re-login (CLI or web UI, #329) may have written a new bundle to
+				// the store. Our refresh token is dead once that lineage replaced it, so
+				// adopt a non-expired persisted bundle that differs from ours instead of
+				// POSTing with a stale refresh token. Mirrors CopilotTokenManager.
+				const persisted = this.store.load();
+				if (
+					persisted &&
+					persisted.refreshToken !== this.tokens.refreshToken &&
+					!isExpired(persisted, (this.deps.now ?? Date.now)())
+				) {
+					this.tokens = persisted;
+					return persisted;
+				}
 				const rotated = await refreshTokens(this.deps, this.tokens);
 				await this.store.save(rotated);
 				this.tokens = rotated;

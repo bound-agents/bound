@@ -9,6 +9,7 @@ import type {
 	RefreshModelsDev,
 	RequestConsistency,
 } from "../lib/handler-types";
+import { isLoopbackHost } from "../lib/loopback";
 import { createAdvisoriesRoutes } from "./advisories";
 import { createAgentNameRoutes } from "./agent-name";
 import { createConnectorsRoutes } from "./connectors";
@@ -20,6 +21,7 @@ import { createMemoryRoutes } from "./memory";
 import { createMessagesRoutes } from "./messages";
 import { type BackendPricing, createMetricsRoutes } from "./metrics.js";
 import { createOauthMcpRoutes, type OauthMcpResolverBridge } from "./oauth-mcp";
+import { createOAuthProvidersRoutes, type OAuthProvidersDeps } from "./oauth-providers";
 import { createPersonaRoutes } from "./persona";
 import { createResponsesRoutes } from "./responses";
 import { createRoutingRoutes } from "./routing";
@@ -126,6 +128,13 @@ export interface RoutesConfig {
 	 * durable-work kind. Absent → remote routes report `unknown`.
 	 */
 	relayRouteHealth?: import("./routing").RelayRouteHealth;
+	/**
+	 * Web-UI OAuth provider login (#329): lists this host's declared
+	 * github-copilot / chatgpt-oauth backends and signs them in place. The
+	 * route's `loopback` flag is derived from `webBindHost`, so callers omit it.
+	 * Absent → the list is empty and every action is a 503.
+	 */
+	oauthProviders?: Omit<OAuthProvidersDeps, "loopback"> & { loopback?: boolean };
 }
 
 export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config: RoutesConfig) {
@@ -219,6 +228,14 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		routing: createRoutingRoutes(db, siteId, modelRouter ?? null, {
 			relayRouteHealth: config.relayRouteHealth,
 		}),
+		oauthProviders: createOAuthProvidersRoutes(
+			config.oauthProviders
+				? {
+						...config.oauthProviders,
+						loopback: config.oauthProviders.loopback ?? isLoopbackHost(webBindHost),
+					}
+				: null,
+		),
 	};
 }
 
@@ -249,6 +266,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/persona", routes.persona)
 		.route("/api/agent-name", routes.agentName)
 		.route("/api/routing", routes.routing)
+		.route("/api/oauth/providers", routes.oauthProviders)
 		.route("/v1/responses", routes.responses)
 		.route("/oauth/mcp", routes.oauthMcp)
 		.route("/api/mcp-challenges", routes.mcpChallenges);
