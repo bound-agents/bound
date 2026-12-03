@@ -7,6 +7,8 @@ import {
 	EXIT_FULLSCREEN,
 	formatFullscreenExitSummary,
 	isFullscreenReservedInput,
+	isSearchKey,
+	isYankKey,
 	parseSgrMouse,
 	setFullscreenExitSummary,
 	takeFullscreenExitSummary,
@@ -46,6 +48,14 @@ describe("parseSgrMouse", () => {
 			{ kind: "button", button: 0, x: 7, y: 8, release: false },
 		]);
 		expect(parseSgrMouse("\u001B[<0;7;8m")?.[0]).toMatchObject({ release: true });
+	});
+
+	it("parses button-motion (bit 32) reports as drags", () => {
+		expect(parseSgrMouse("\u001B[<32;12;3M")).toEqual([{ kind: "drag", button: 0, x: 12, y: 3 }]);
+		// Shift held during the drag is masked like any modifier.
+		expect(parseSgrMouse("\u001B[<36;1;2M")?.[0]).toMatchObject({ kind: "drag", button: 0 });
+		// Motion with no button held (any-motion tracking) reports button 3.
+		expect(parseSgrMouse("\u001B[<35;1;2M")?.[0]).toMatchObject({ kind: "drag", button: 3 });
 	});
 
 	it("parses several concatenated reports", () => {
@@ -127,8 +137,8 @@ describe("createFullscreenTerminalController", () => {
 		controller.restore();
 		controller.restore();
 		expect(writes).toEqual([ENTER_FULLSCREEN, EXIT_FULLSCREEN]);
-		expect(ENTER_FULLSCREEN).toBe("\u001B[?1049h\u001B[?1000h\u001B[?1006h");
-		expect(EXIT_FULLSCREEN).toBe("\u001B[?1006l\u001B[?1000l\u001B[?1049l");
+		expect(ENTER_FULLSCREEN).toBe("\u001B[?1049h\u001B[?1000h\u001B[?1002h\u001B[?1006h");
+		expect(EXIT_FULLSCREEN).toBe("\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?1049l");
 	});
 
 	it("swallows a write failure during shutdown", () => {
@@ -161,5 +171,18 @@ describe("formatFullscreenExitSummary", () => {
 		setFullscreenExitSummary("bye\n");
 		expect(takeFullscreenExitSummary()).toBe("bye\n");
 		expect(takeFullscreenExitSummary()).toBeNull();
+	});
+});
+
+describe("search and yank keys", () => {
+	it("claims Ctrl+F and Alt+y for the viewport", () => {
+		expect(isSearchKey("f", { ctrl: true })).toBe(true);
+		expect(isSearchKey("f", {})).toBe(false);
+		expect(isYankKey("y", { meta: true })).toBe(true);
+		expect(isYankKey("y", {})).toBe(false);
+		expect(isFullscreenReservedInput("f", { ctrl: true })).toBe(true);
+		expect(isFullscreenReservedInput("y", { meta: true })).toBe(true);
+		expect(isFullscreenReservedInput("\u001B[<32;4;4M", {})).toBe(true);
+		expect(isFullscreenReservedInput("y", {})).toBe(false);
 	});
 });

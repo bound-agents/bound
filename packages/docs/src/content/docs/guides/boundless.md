@@ -137,8 +137,10 @@ layout.
 ## Use the fullscreen layout
 
 `boundless --fullscreen` switches the terminal to its alternate screen and scrolls the transcript
-inside `boundless` instead of in the terminal's own scrollback. The input, status row, and
-in-flight tool cards stay pinned below the transcript.
+inside `boundless` instead of in the terminal's own scrollback. The input, status row, and a
+one-row activity line stay pinned below the transcript. The turn in progress (the pending message,
+streaming tool arguments, and in-flight tool cards) renders at the end of the transcript, so the
+viewport keeps its height while a turn streams.
 
 | Action | Keys |
 |--------|------|
@@ -147,6 +149,9 @@ in-flight tool cards stay pinned below the transcript.
 | Scroll one page | `PgUp` / `PgDn` |
 | Jump to the top | `Home` or `Alt+g` |
 | Jump to the bottom and follow new output | `End` or `Alt+G` |
+| Select and copy text | Drag with the left mouse button |
+| Copy the last agent message | `Alt+y` |
+| Search the transcript | `Ctrl+F` |
 
 Plain `↑` / `↓` still recall input history, and printable keys still type into the input. While the
 view is at the bottom, new output scrolls into view. Scrolling up stops following and shows a
@@ -157,8 +162,19 @@ place.
 Running Yard cards render in the transcript at the point where their run started, next to the
 `yard` call, and stay there when the run finishes.
 
-`--fullscreen` enables terminal mouse reporting, so the terminal's own click-and-drag selection
-needs its bypass modifier (`Shift` in most terminals, `Option` in iTerm2 and Terminal.app).
+Dragging across the transcript highlights the span and copies it on release, with message gutters,
+card borders, and styling removed. The copy goes out as an OSC 52 escape (wrapped for tmux and GNU
+screen, which need clipboard passthrough enabled) and through the native clipboard command when
+one is present: `pbcopy`, `clip.exe`, `wl-copy`, `xclip`, or `xsel`. The activity line confirms
+the character count.
+
+`Ctrl+F` opens a search bar above the input. Typing matches case-insensitively and jumps to the
+first match at or below the current view; the bar shows the active match as `N/M`. `Enter` or `↓`
+moves to the next match, `Shift+Enter` or `↑` to the previous one. Matches are highlighted, and
+the active match uses a different color. `Esc` closes the search and returns typing to the input.
+
+The terminal's own click-and-drag selection still works behind its bypass modifier (`Shift` in most
+terminals, `Option` in iTerm2 and Terminal.app).
 Inline terminal-graphics images show their caption without the picture. On exit, `boundless`
 restores the primary screen and prints a short summary: message counts, the last exchange, and the
 `boundless --attach <thread-id> --fullscreen` command to resume. The transcript itself stays in

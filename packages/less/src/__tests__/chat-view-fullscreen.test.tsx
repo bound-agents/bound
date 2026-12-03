@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { render } from "ink-testing-library";
 import React from "react";
 import { emitFullscreenMouse, parseSgrMouse } from "../tui/util/fullscreen";
+import { stripAnsi } from "../tui/util/fullscreen-selection";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
 import { messageFixture as msg, toolCall } from "./tui-message-fixtures";
 
@@ -165,6 +166,162 @@ describe("ChatView --fullscreen", () => {
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("message number 0");
 		expect(frame).not.toMatch(/more lines? · End/);
+		unmount();
+	});
+
+	it("drag-to-select copies the covered text on release and confirms in the chrome", async () => {
+		const clipboard = vi.fn(async () => ({ osc52: true, native: null }));
+		const messages = manyMessages.slice(0, 4);
+		const { lastFrame, unmount } = render(
+			React.createElement(ChatView, makeProps({ fullscreen: true, messages, clipboard })),
+		);
+		await tick();
+		const rows = (lastFrame() ?? "").split("\n");
+		const y = rows.findIndex((row) => row.includes("message number 1")) + 1;
+		expect(y).toBeGreaterThan(0);
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;1;${y}M`) ?? []);
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<32;30;${y + 3}M`) ?? []);
+		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;80;${y + 3}m`) ?? []);
+		await tick();
+		expect(clipboard).toHaveBeenCalledTimes(1);
+		const copied = (clipboard.mock.calls[0] as unknown as [string])[0];
+		expect(copied).toContain("message number 1");
+		expect(copied).not.toContain("│");
+		expect(copied).not.toContain("\u001B");
+		expect(lastFrame() ?? "").toMatch(/Copied \d+ chars/);
+		unmount();
+	});
+
+	it("a plain click copies nothing", async () => {
+		const clipboard = vi.fn(async () => ({ osc52: true, native: null }));
+		const { unmount } = render(
+			React.createElement(
+				ChatView,
+				makeProps({ fullscreen: true, messages: manyMessages.slice(0, 4), clipboard }),
+			),
+		);
+		await tick();
+		emitFullscreenMouse(parseSgrMouse("\u001B[<0;3;3M\u001B[<0;3;3m") ?? []);
+		await tick();
+		expect(clipboard).not.toHaveBeenCalled();
+		unmount();
+	});
+
+	it("Alt+y yanks the last assistant message without touching the draft", async () => {
+		const clipboard = vi.fn(async () => ({ osc52: false, native: "pbcopy" }));
+		const { lastFrame, stdin, unmount } = render(
+			React.createElement(
+				ChatView,
+				makeProps({ fullscreen: true, messages: manyMessages.slice(0, 4), clipboard }),
+			),
+		);
+		await tick();
+		stdin.write("\u001By");
+		await tick();
+		expect(clipboard).toHaveBeenCalledTimes(1);
+		expect((clipboard.mock.calls[0] as unknown as [string])[0]).toBe("message number 3");
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("Copied 16 chars");
+		expect(frame).not.toMatch(/❯ y/);
+		unmount();
+	});
+
+	it("flows an in-flight tool through the viewport while pinned, keeping the chrome fixed", async () => {
+		const props = makeProps({ fullscreen: true, messages: manyMessages, isProcessing: true });
+		const { lastFrame, rerender, unmount } = render(React.createElement(ChatView, props));
+		await tick();
+		const promptRow = (frame: string) => frame.split("\n").findIndex((row) => row.includes("❯"));
+		const before = lastFrame() ?? "";
+		const inFlightTools = new Map([
+			["call-1", { toolName: "bash", startTime: Date.now(), stdout: "LIVE-STDOUT-LINE" }],
+		]);
+		rerender(React.createElement(ChatView, { ...props, inFlightTools }));
+		await tick();
+		const after = lastFrame() ?? "";
+		const liveAt = after.indexOf("LIVE-STDOUT-LINE");
+		expect(liveAt).toBeGreaterThan(-1);
+		expect(liveAt).toBeLessThan(after.indexOf("❯"));
+		// Pinned: the newest transcript line is still on screen above the card.
+		expect(after.indexOf("message number 29")).toBeLessThan(liveAt);
+		expect(promptRow(after)).toBe(promptRow(before));
+		expect(after).not.toMatch(/more lines? · End/);
+		unmount();
+	});
+
+	it("keeps a detached reader's place while live output streams below", async () => {
+		const props = makeProps({ fullscreen: true, messages: manyMessages, isProcessing: true });
+		const { lastFrame, rerender, unmount } = render(React.createElement(ChatView, props));
+		await tick();
+		for (let i = 0; i < 4; i++) {
+			emitFullscreenMouse(parseSgrMouse("\u001B[<64;5;5M") ?? []);
+			await tick(20);
+		}
+		await tick();
+		const firstRow = (frame: string) => frame.split("\n")[0];
+		const linesBelow = (frame: string) => Number(/↓ (\d+) more line/.exec(frame)?.[1] ?? -1);
+		const before = lastFrame() ?? "";
+		expect(linesBelow(before)).toBeGreaterThan(0);
+		const tool = { toolName: "bash", startTime: Date.now(), stdout: "out-1" };
+		rerender(React.createElement(ChatView, { ...props, inFlightTools: new Map([["c1", tool]]) }));
+		await tick();
+		const mid = lastFrame() ?? "";
+		rerender(
+			React.createElement(ChatView, {
+				...props,
+				inFlightTools: new Map([["c1", { ...tool, stdout: "out-1\nout-2\nout-3" }]]),
+			}),
+		);
+		await tick();
+		const after = lastFrame() ?? "";
+		expect(firstRow(mid)).toBe(firstRow(before));
+		expect(firstRow(after)).toBe(firstRow(before));
+		expect(linesBelow(after)).toBeGreaterThan(linesBelow(before));
+		expect(after).not.toContain("out-3");
+		unmount();
+	});
+
+	it("Ctrl+F searches the transcript, jumps to the match, and Esc returns to the input", async () => {
+		const { lastFrame, stdin, unmount } = render(
+			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+		);
+		await tick();
+		stdin.write("\u0006");
+		await tick();
+		expect(lastFrame() ?? "").toContain("Find:");
+		stdin.write("NUMBER 3");
+		await tick();
+		let frame = lastFrame() ?? "";
+		expect(frame).toContain("1/1");
+		// The active match is highlighted in place, so compare the plain text.
+		expect(frame).toContain("\u001B[30m\u001B[105mnumber 3");
+		expect(stripAnsi(frame)).toContain("message number 3");
+		expect(frame).toMatch(/more lines? · End/);
+		// The query never reached the chat input.
+		expect(frame).not.toMatch(/❯ NUMBER/);
+		stdin.write("\u001B");
+		await tick();
+		stdin.write("hi");
+		await tick();
+		frame = lastFrame() ?? "";
+		expect(frame).not.toContain("Find:");
+		expect(frame).toContain("hi");
+		unmount();
+	});
+
+	it("Enter cycles through several matches", async () => {
+		const { lastFrame, stdin, unmount } = render(
+			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+		);
+		await tick();
+		stdin.write("\u0006");
+		await tick();
+		stdin.write("number 2");
+		await tick();
+		const total = Number(/\d+\/(\d+)/.exec(lastFrame() ?? "")?.[1]);
+		expect(total).toBe(11);
+		stdin.write("\r");
+		await tick();
+		expect(lastFrame() ?? "").toMatch(new RegExp(`\\d+/${total}`));
 		unmount();
 	});
 });
