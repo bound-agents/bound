@@ -271,3 +271,119 @@ describe("SettingsModelsView", () => {
 		expect(target.querySelector("[role=alert]")).not.toBeNull();
 	});
 });
+
+describe("SettingsModelsView fallback lists", () => {
+	type Model = RoutingModelsResponse["models"][number];
+	const base = MODELS.models[0] as Model;
+	const mk = (
+		id: string,
+		name: string,
+		health: "healthy" | "backoff",
+		extra: Partial<Model> = {},
+	) =>
+		({
+			...base,
+			logical_model: id,
+			display_name: name,
+			route_order: null,
+			fallback_policy: { mode: "auto" },
+			stale_routes: [],
+			routes: [
+				{
+					...(base.routes[0] as Model["routes"][number]),
+					route_id: `site-hub:p:${id}`,
+					display_name: name,
+					health,
+				},
+			],
+			...extra,
+		}) as Model;
+
+	/** "A Sol" sorts first, so it is the selected model on mount. */
+	const fixture = (policy: unknown): RoutingModelsResponse => ({
+		models: [
+			mk("sol", "A Sol", "healthy", { fallback_policy: policy as Model["fallback_policy"] }),
+			mk("haiku", "Haiku", "healthy"),
+			mk("opus", "Opus", "backoff"),
+			mk("glm", "GLM", "healthy", {
+				routes: [
+					{ ...(mk("glm", "GLM", "healthy").routes[0] as Model["routes"][number]), drained: true },
+				],
+			}),
+		],
+	});
+	const CD: ClusterDefaultsResponse = {
+		default_fallback_models: ["opus", "haiku"],
+		roles: {},
+		aliases: [],
+	};
+	const options = (target: Element, label: string) =>
+		[...(target.querySelector(`select[aria-label="${label}"]`)?.querySelectorAll("option") ?? [])]
+			.map((o) => (o as HTMLOptionElement).value)
+			.filter(Boolean);
+	const button = (target: Element, label: string) =>
+		target.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+	it("renders a malformed custom fallback list as empty without throwing", async () => {
+		const { target } = await mount(fixture({ mode: "custom", models: "haiku" }), CD);
+		const list = target.querySelector('ul[aria-label="Fallback models for A Sol"]');
+		expect(list).not.toBeNull();
+		expect(list?.querySelectorAll("li").length).toBe(0);
+		expect(options(target, "Add fallback model")).toEqual(["glm", "haiku", "opus"]);
+	});
+
+	it("filters already-listed models and the model itself from both add pickers", async () => {
+		const { target } = await mount(fixture({ mode: "custom", models: ["haiku"] }), CD);
+		expect(options(target, "Add fallback model")).toEqual(["glm", "opus"]);
+		expect(options(target, "Add cluster fallback model")).toEqual(["sol", "glm"]);
+	});
+
+	it("reorders a per-model custom fallback list", async () => {
+		const { target } = await mount(fixture({ mode: "custom", models: ["haiku", "opus"] }), CD);
+		let putBody: unknown = null;
+		dom?.route("PUT", /\/api\/routing\/models\/sol\/fallback-policy/, (req) => {
+			putBody = req.body;
+			return { ok: true };
+		});
+		expect(button(target, "Move Haiku up")?.disabled).toBe(true);
+		expect(button(target, "Move Opus down")?.disabled).toBe(true);
+		click(button(target, "Move Opus up"));
+		await dom?.settle();
+		expect(putBody).toEqual({ mode: "custom", models: ["opus", "haiku"] });
+	});
+
+	it("reorders the cluster default fallback list", async () => {
+		const { target } = await mount(fixture({ mode: "auto" }), CD);
+		let putBody: unknown = null;
+		dom?.route("PUT", "/api/routing/cluster-defaults", (req) => {
+			putBody = req.body;
+			return { ok: true };
+		});
+		expect(button(target, "Move Opus up in cluster fallback list")?.disabled).toBe(true);
+		click(button(target, "Move Opus down in cluster fallback list"));
+		await dom?.settle();
+		expect(putBody).toEqual({ default_fallback_models: ["haiku", "opus"] });
+	});
+
+	it("shows a health indicator beside each fallback model in both lists", async () => {
+		const { target } = await mount(
+			fixture({ mode: "custom", models: ["haiku", "opus", "glm", "ghost"] }),
+			CD,
+		);
+		const dots = (selector: string) =>
+			[...target.querySelectorAll(`${selector} li .health-dot`)].map((d) => ({
+				label: d.getAttribute("aria-label"),
+				title: d.getAttribute("title"),
+			}));
+		expect(dots('ul[aria-label="Fallback models for A Sol"]')).toEqual([
+			{ label: "Healthy", title: "Healthy" },
+			{ label: "Degraded", title: "Degraded: routes are backing off" },
+			{ label: "No route available", title: "Disabled: every route is drained" },
+			{ label: "No route available", title: "Unavailable: not advertised in this cluster" },
+		]);
+		expect(dots('ul[aria-label="Cluster fallback list"]')).toEqual([
+			{ label: "Degraded", title: "Degraded: routes are backing off" },
+			{ label: "Healthy", title: "Healthy" },
+		]);
+	});
+});
