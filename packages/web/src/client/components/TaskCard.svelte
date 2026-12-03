@@ -50,6 +50,22 @@
 
 	// `claimed` is an in-flight task; render it as "running" to match the Timetable.
 	const chipStatus = $derived(task?.status === "claimed" ? "running" : (task?.status ?? "pending"));
+
+	// #393: surface and toggle the task's model-fallback policy inline.
+	let togglingFallback = $state(false);
+	async function toggleAllowFallback(event: MouseEvent): Promise<void> {
+		event.stopPropagation();
+		if (!task || togglingFallback) return;
+		togglingFallback = true;
+		try {
+			await client.updateTask(task.id, { allow_fallback: !task.allow_fallback });
+			await load();
+		} catch (error) {
+			console.error("Failed to toggle task model fallback:", error);
+		} finally {
+			togglingFallback = false;
+		}
+	}
 </script>
 
 <ThreadLinkCard
@@ -74,6 +90,18 @@
 			{#if task.schedule}
 				<span class="tc-schedule">{task.schedule}</span>
 			{/if}
+			<button
+				type="button"
+				class="tc-fallback mono"
+				class:off={!task.allow_fallback}
+				disabled={togglingFallback}
+				onclick={toggleAllowFallback}
+				title={task.allow_fallback
+					? "Model fallback allowed — click to require the preferred model"
+					: "Model fallback disabled — click to allow fallback models"}
+			>
+				{togglingFallback ? "…" : task.allow_fallback ? "fallback allowed" : "fallback off"}
+			</button>
 		</div>
 	{/if}
 </ThreadLinkCard>
@@ -111,5 +139,25 @@
 	.tc-schedule {
 		color: var(--ink-3);
 		font-size: 0.75rem;
+	}
+
+	.tc-fallback {
+		align-self: flex-start;
+		background: none;
+		border: 1px solid var(--rule-soft);
+		border-radius: 4px;
+		padding: 0 0.35rem;
+		font-size: 0.7rem;
+		color: var(--ok, var(--ink-2));
+		cursor: pointer;
+	}
+
+	.tc-fallback.off {
+		color: var(--ink-3);
+	}
+
+	.tc-fallback:disabled {
+		cursor: wait;
+		opacity: 0.6;
 	}
 </style>

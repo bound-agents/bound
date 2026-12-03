@@ -16,6 +16,10 @@ type Row = {
 	tokens_out: number;
 	cache_read: number;
 	cache_write: number;
+	turn_count?: number;
+	substituted_turns?: number;
+	substituted_tokens?: number;
+	substituted_cost_usd?: number;
 };
 
 function row(partial: Partial<Row> & { model_id: string }): Row {
@@ -128,6 +132,42 @@ describe("TokenBarChart", () => {
 		expect(target.textContent).toContain("m2");
 		await dom.fire(bars[4] as Element, "mousemove", { clientX: 5, clientY: 5 });
 		expect(target.textContent).toContain("m1");
+		unmount();
+	});
+	it("marks fallback share and adds fallback lines to the tooltip (#394)", async () => {
+		const data = [
+			row({
+				model_id: "opus",
+				tokens_in: 600,
+				tokens_out: 400,
+				turn_count: 10,
+				substituted_turns: 4,
+				substituted_tokens: 250,
+				substituted_cost_usd: 0.5,
+			}),
+			row({ model_id: "haiku", tokens_in: 100 }),
+		];
+		const { target, unmount } = await mountChart(data);
+		await dom.settle();
+		const markers = target.querySelectorAll("rect.fallback-marker");
+		expect(markers.length).toBe(1);
+		expect(markers[0]?.getAttribute("aria-label")).toBe("Fallback share 25%");
+		expect(target.textContent).toContain("Fallback share");
+		await dom.fire(target.querySelectorAll("rect.bar")[0] as Element, "mouseenter", {
+			clientX: 5,
+			clientY: 5,
+		});
+		const text = target.textContent?.replace(/\s+/g, " ") ?? "";
+		expect(text).toContain("250 tok (25%) over 4 of 10 turns");
+		expect(text).toContain("$0.5000");
+		unmount();
+	});
+
+	it("omits fallback markers and legend when nothing was substituted", async () => {
+		const { target, unmount } = await mountChart([row({ model_id: "opus", tokens_in: 10 })]);
+		await dom.settle();
+		expect(target.querySelector("rect.fallback-marker")).toBeNull();
+		expect(target.textContent).not.toContain("Fallback share");
 		unmount();
 	});
 });

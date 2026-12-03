@@ -186,6 +186,53 @@ describe("MetricsView", () => {
 		expect(target.textContent).toContain("Turn Count");
 	});
 
+	it("renders fallback attribution summary and requested-model table (#394)", async () => {
+		const { target } = await mountMetrics(() => {
+			const m = sampleMetrics();
+			Object.assign(m.tokens.byModel[0] as Record<string, unknown>, {
+				substituted_turns: 3,
+				substituted_tokens: 450,
+				substituted_cost_usd: 0.4,
+			});
+			return {
+				...m,
+				tokens: {
+					...m.tokens,
+					fallbackAttribution: {
+						substituted_turns: 3,
+						substituted_tokens: 450,
+						substituted_cost_usd: 0.4,
+						byRequestedModel: [
+							{
+								requested_model: "claude-y",
+								model_id: "gpt-x",
+								turn_count: 3,
+								tokens: 450,
+								cost_usd: 0.4,
+							},
+						],
+					},
+				},
+			};
+		});
+		const summary = target.querySelector(".fallback-summary")?.textContent?.replace(/\s+/g, " ");
+		// 3 of 10 turns → 30.0%.
+		expect(summary).toContain("3 turns (30.0%)");
+		expect(summary).toContain("$0.4000");
+		const table = target.querySelector(".fallback-table")?.textContent ?? "";
+		expect(table).toContain("claude-y");
+		expect(table).toContain("gpt-x");
+		// The token bar chart marks the fallback share.
+		expect(target.querySelector(".fallback-marker")).not.toBeNull();
+	});
+
+	it("hides fallback attribution when the server omits it or nothing was substituted", async () => {
+		const { target } = await mountMetrics(() => sampleMetrics());
+		expect(target.querySelector(".fallback-summary")).toBeNull();
+		expect(target.querySelector(".fallback-table")).toBeNull();
+		expect(target.querySelector(".fallback-marker")).toBeNull();
+	});
+
 	it("renders the relay performance section with success rate and latency", async () => {
 		const { target } = await mountMetrics(() => sampleMetrics());
 		expect(target.textContent?.replace(/\s+/g, " ")).toContain("Relay Performance");

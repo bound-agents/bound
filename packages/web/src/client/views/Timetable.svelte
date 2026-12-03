@@ -129,6 +129,22 @@
 		}
 	}
 
+	let togglingFallbackId = $state<string | null>(null);
+
+	// #393: allow_fallback lets a scheduled run fall back to another model when
+	// its preferred one is unavailable. Stored as 0|1; the PATCH takes a boolean.
+	async function toggleAllowFallback(task: TaskListEntry): Promise<void> {
+		togglingFallbackId = task.id;
+		try {
+			await client.updateTask(task.id, { allow_fallback: !task.allow_fallback });
+			await loadTasks();
+		} catch (error) {
+			console.error("Failed to toggle task model fallback:", error);
+		} finally {
+			togglingFallbackId = null;
+		}
+	}
+
 	function canCancel(status: string): boolean {
 		return status === "pending" || status === "running" || status === "claimed";
 	}
@@ -337,6 +353,27 @@
 												: task.no_history
 													? "disabled"
 													: "enabled"}
+										</button>
+									</div>
+									<div class="detail-row">
+										<span class="detail-kicker kicker">Fallback</span>
+										<button
+											class="history-toggle fallback-toggle mono"
+											class:off={!task.allow_fallback}
+											disabled={togglingFallbackId === task.id}
+											onclick={(e) => {
+												e.stopPropagation();
+												toggleAllowFallback(task);
+											}}
+											title={task.allow_fallback
+												? "Model fallback allowed — click to require the preferred model"
+												: "Model fallback disabled — click to allow fallback models"}
+										>
+											{togglingFallbackId === task.id
+												? "…"
+												: task.allow_fallback
+													? "allowed"
+													: "disabled"}
 										</button>
 									</div>
 									<div class="detail-row">

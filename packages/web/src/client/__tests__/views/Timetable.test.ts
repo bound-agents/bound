@@ -14,6 +14,7 @@ type Task = {
 	run_count: number;
 	consecutive_failures: number;
 	no_history: number;
+	allow_fallback: number;
 	thread_id: string | null;
 	error: string | null;
 };
@@ -31,6 +32,7 @@ const task = (over: Partial<Task> = {}): Task => ({
 	run_count: 4,
 	consecutive_failures: 0,
 	no_history: 0,
+	allow_fallback: 0,
 	thread_id: null,
 	error: null,
 	...over,
@@ -205,6 +207,25 @@ describe("Timetable", () => {
 		expect(
 			dom.requests.some((r) => r.method === "PATCH" && /\/api\/tasks\/task-hist0001$/.test(r.path)),
 		).toBe(true);
+	});
+
+	it("shows and toggles allow_fallback from the expanded panel (#393)", async () => {
+		let patchBody: unknown = null;
+		dom = installDom();
+		dom.route("GET", "/api/tasks", () => [task({ id: "task-fb000001", allow_fallback: 1 })]);
+		dom.route("PATCH", /\/api\/tasks\/task-fb000001$/, (req) => {
+			patchBody = req.body;
+			return task({ id: "task-fb000001", allow_fallback: 0 });
+		});
+		const Timetable = (await import("../../views/Timetable.svelte")).default;
+		const { target } = await dom.mount(Timetable, {});
+		await dom.settle();
+		const row = target.querySelector(".task-row") as HTMLElement;
+		await dom.fire(row, "click");
+		const toggle = target.querySelector("button.fallback-toggle") as HTMLElement;
+		expect(toggle?.textContent?.trim()).toBe("allowed");
+		await dom.fire(toggle, "click");
+		expect(patchBody).toEqual({ allow_fallback: false });
 	});
 
 	it("navigates to the task's thread from the expanded panel", async () => {

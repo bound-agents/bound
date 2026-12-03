@@ -79,6 +79,53 @@ describe("tasks routes — PATCH /:id (#100)", () => {
 		expect(row.no_history).toBe(1);
 	});
 
+	it("toggles allow_fallback true and false (#393)", async () => {
+		const id = seedTask({ allow_fallback: 0 });
+		const on = await app.request(`/${id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ allow_fallback: true }),
+		});
+		expect(on.status).toBe(200);
+		expect(((await on.json()) as { allow_fallback: number }).allow_fallback).toBe(1);
+		const off = await app.request(`/${id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ allow_fallback: false }),
+		});
+		expect(off.status).toBe(200);
+		const row = db.query("SELECT allow_fallback FROM tasks WHERE id = ?").get(id) as {
+			allow_fallback: number;
+		};
+		expect(row.allow_fallback).toBe(0);
+	});
+
+	it("400s on a non-boolean allow_fallback (#393)", async () => {
+		const id = seedTask();
+		const res = await app.request(`/${id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ allow_fallback: 1 }),
+		});
+		expect(res.status).toBe(400);
+		expect(((await res.json()) as { error: string }).error).toBe(
+			"allow_fallback must be a boolean",
+		);
+	});
+
+	it("lists allow_fallback in the empty-update error and GET response (#393)", async () => {
+		const id = seedTask({ allow_fallback: 1 });
+		const res = await app.request(`/${id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		expect(res.status).toBe(400);
+		expect(((await res.json()) as { error: string }).error).toContain("allow_fallback");
+		const get = await app.request(`/${id}`);
+		expect(((await get.json()) as { allow_fallback: number }).allow_fallback).toBe(1);
+	});
+
 	it("re-enables history with no_history false", async () => {
 		const id = seedTask({ no_history: 1 });
 		const res = await app.request(`/${id}`, {

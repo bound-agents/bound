@@ -869,10 +869,14 @@ export class BoundClient {
 	async cancelTask(id: string): Promise<Task> {
 		return this.fetchJson(`/api/tasks/${id}/cancel`, { method: "POST" });
 	}
-
 	async updateTask(
 		id: string,
-		updates: { no_history?: boolean; model_hint?: string; alert_threshold?: number },
+		updates: {
+			no_history?: boolean;
+			model_hint?: string;
+			alert_threshold?: number;
+			allow_fallback?: boolean;
+		},
 	): Promise<Task> {
 		return this.json(`/api/tasks/${id}`, "PATCH", updates);
 	}

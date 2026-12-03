@@ -127,8 +127,9 @@ export function createTasksRoutes(db: Database) {
 		})
 
 		// PATCH /:id — update mutable task config (no_history, model_hint,
-		// alert_threshold) in place. Mirrors the agent `task` tool's update action
-		// so the agent doesn't have to recreate a task to toggle these (#100).
+		// alert_threshold, allow_fallback) in place. Mirrors the agent `task`
+		// tool's update action so the agent doesn't have to recreate a task to
+		// toggle these (#100, #393).
 		// Lifecycle/scheduling fields are not mutable here — use the cancel route.
 		.patch("/:id", async (c) => {
 			try {
@@ -143,6 +144,7 @@ export function createTasksRoutes(db: Database) {
 					no_history?: unknown;
 					model_hint?: unknown;
 					alert_threshold?: unknown;
+					allow_fallback?: unknown;
 				} | null;
 
 				if (!body || typeof body !== "object") {
@@ -173,9 +175,19 @@ export function createTasksRoutes(db: Database) {
 					updates.alert_threshold = body.alert_threshold;
 				}
 
+				if (body.allow_fallback !== undefined) {
+					if (typeof body.allow_fallback !== "boolean") {
+						return c.json({ error: "allow_fallback must be a boolean" }, 400);
+					}
+					updates.allow_fallback = body.allow_fallback ? 1 : 0;
+				}
+
 				if (Object.keys(updates).length === 0) {
 					return c.json(
-						{ error: "Provide at least one of: no_history, model_hint, alert_threshold" },
+						{
+							error:
+								"Provide at least one of: no_history, model_hint, alert_threshold, allow_fallback",
+						},
 						400,
 					);
 				}

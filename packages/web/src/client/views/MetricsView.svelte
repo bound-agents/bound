@@ -175,6 +175,57 @@
 		(data?.relay.recentCycles ?? []) as unknown as Record<string, unknown>[],
 	);
 
+	// Fallback attribution (#394). Older servers omit it; the section hides.
+	const fallback = $derived(data?.tokens.fallbackAttribution ?? null);
+	const fallbackByModel = $derived.by(() => {
+		const out: Record<string, { turns: number; cost_usd: number; total_cost_usd: number }> = {};
+		for (const m of data?.tokens.byModel ?? []) {
+			if ((m.substituted_turns ?? 0) > 0) {
+				out[m.model_id] = {
+					turns: m.substituted_turns,
+					cost_usd: m.substituted_cost_usd ?? 0,
+					total_cost_usd: m.cost_usd,
+				};
+			}
+		}
+		return out;
+	});
+	const fallbackTableRows = $derived(
+		(fallback?.byRequestedModel ?? []).map((r) => ({
+			requested: routeLabel(r.requested_model),
+			served: routeLabel(r.model_id),
+			turns: r.turn_count,
+			tokens: r.tokens,
+			cost_usd: r.cost_usd,
+		})) as unknown as Record<string, unknown>[],
+	);
+	const fallbackColumns = [
+		{ key: "requested", label: "Requested", mono: true, sortable: true },
+		{ key: "served", label: "Served by", mono: true, sortable: true },
+		{ key: "turns", label: "Turns", width: "80px", mono: true, sortable: true },
+		{
+			key: "tokens",
+			label: "Tokens",
+			width: "110px",
+			mono: true,
+			sortable: true,
+			format: (v: unknown) => Number(v).toLocaleString(),
+		},
+		{
+			key: "cost_usd",
+			label: "Cost",
+			width: "100px",
+			mono: true,
+			sortable: true,
+			format: (v: unknown) => `$${Number(v).toFixed(4)}`,
+		},
+	];
+	const fallbackTurnPct = $derived(
+		fallback && data && data.tokens.totals.turn_count > 0
+			? (fallback.substituted_turns / data.tokens.totals.turn_count) * 100
+			: 0,
+	);
+
 	// Row accent function for relay cycles
 	function relayRowAccent(row: Record<string, unknown>): string | null {
 		if (row.success === false) return "var(--err)";
@@ -265,10 +316,25 @@
 							{/snippet}
 						</MetroCard>
 					</div>
-
 					<TokenBarChart data={data.tokens.byModel} labelFor={routeLabel} />
-					<CostTimeline data={data.tokens.costByModelTimeline} labelFor={routeLabel} />
+					<CostTimeline
+						data={data.tokens.costByModelTimeline}
+						labelFor={routeLabel}
+						{fallbackByModel}
+					/>
 
+					{#if fallback && fallback.substituted_turns > 0}
+						<div class="table-caption fallback-summary">
+							Fallback substitutions: {fallback.substituted_turns.toLocaleString()} turns ({fallbackTurnPct.toFixed(
+								1,
+							)}%) · {fallback.substituted_tokens.toLocaleString()} tokens · ${fallback.substituted_cost_usd.toFixed(
+								4,
+							)}
+						</div>
+						<div class="provider-table fallback-table">
+							<DataTable columns={fallbackColumns} rows={fallbackTableRows} sortable={true} />
+						</div>
+					{/if}
 					{#if providerTableRows.length > 0}
 						<div class="table-caption">By provider</div>
 						<div class="provider-table">

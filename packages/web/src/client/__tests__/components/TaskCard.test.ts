@@ -106,4 +106,26 @@ describe("TaskCard", () => {
 		expect(dom.requests.length).toBe(0);
 		expect(target.querySelector(".tc-name")?.textContent).toBe("nightly-summary");
 	});
+
+	it("shows allow_fallback state and toggles it via PATCH (#393)", async () => {
+		let patchBody: unknown = null;
+		let allow = 0;
+		dom.route("GET", /\/api\/tasks\/task-fb$/, () =>
+			taskEntry({ id: "task-fb", allow_fallback: allow }),
+		);
+		dom.route("PATCH", /\/api\/tasks\/task-fb$/, (req) => {
+			patchBody = req.body;
+			allow = 1;
+			return taskEntry({ id: "task-fb", allow_fallback: 1 });
+		});
+		const { target } = await mountCard({ taskId: "task-fb" });
+		const btn = target.querySelector("button.tc-fallback") as HTMLElement;
+		expect(btn.textContent?.trim()).toBe("fallback off");
+		await dom.fire(btn, "click");
+		await dom.settle();
+		expect(patchBody).toEqual({ allow_fallback: true });
+		expect(target.querySelector("button.tc-fallback")?.textContent?.trim()).toBe(
+			"fallback allowed",
+		);
+	});
 });
