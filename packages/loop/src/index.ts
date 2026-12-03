@@ -2,6 +2,7 @@ export * from "./error-classification";
 export * from "./extensions";
 export * from "./loop-guards";
 export * from "./modular-agent-loop";
+export * from "./phase-spans";
 export * from "./retry-policy";
 export * from "./silence-timeout";
 export * from "./stream-parser";

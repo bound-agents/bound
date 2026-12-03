@@ -9,6 +9,7 @@ import {
 	getClientToolCallStatus,
 } from "@bound/core";
 import type { LoopToolExecutionBatch, LoopTurnDecision, ParsedResponse } from "@bound/loop";
+import { type LoopWaitOutcome, traceLoopWait } from "@bound/loop";
 import type { ContextDebugInfo } from "@bound/shared";
 import { countTokens, injectTraceContext } from "@bound/shared";
 import { context } from "@opentelemetry/api";
@@ -25,7 +26,7 @@ import type { AgentLoopResult } from "./types";
 
 /** Poll cadence for the inline client-tool wait. */
 const CLIENT_TOOL_POLL_MS = 150;
-/** Wait floor when the call names no timeout of its own. */
+/** Wait budget when the call names no timeout of its own. */
 export const CLIENT_TOOL_TIMEOUT_MS = 300_000;
 /** Headroom past the call's own timeout for the client's kill grace and the result's trip back. */
 const CLIENT_TOOL_TIMEOUT_GRACE_MS = 30_000;
@@ -36,22 +37,28 @@ type ClientToolWaitOutcome =
 	| { kind: "aborted" }
 	| { kind: "dropped" };
 
+/** Settle reason recorded on the `loop.client_tool_wait` span; a dropped session ended the wait early. */
+function clientToolWaitOutcome(outcome: ClientToolWaitOutcome): LoopWaitOutcome {
+	if (outcome.kind === "result") return "resolved";
+	if (outcome.kind === "timeout") return "timeout";
+	return "aborted";
+}
+
 function requestedClientToolTimeoutMs(input: Record<string, unknown>): number | null {
 	const timeout = input.timeout;
 	return typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : null;
 }
 
 /**
- * How long the aux waits on one client tool call (#278): the call's own
- * `timeout` (ms, as boundless tools take it) plus a grace margin, never less
- * than {@link CLIENT_TOOL_TIMEOUT_MS}.
+ * How long the aux waits on one client tool call (#278, #413): the call's own
+ * `timeout` (ms, as boundless tools take it) plus a grace margin, or
+ * {@link CLIENT_TOOL_TIMEOUT_MS} when it names none. The client kills the
+ * command at its own timeout and returns the result, so a wait past
+ * timeout + grace only holds the turn open on a client that stopped answering.
  */
 export function clientToolWaitMs(input: Record<string, unknown>): number {
 	const requested = requestedClientToolTimeoutMs(input);
-	return Math.max(
-		CLIENT_TOOL_TIMEOUT_MS,
-		requested === null ? 0 : requested + CLIENT_TOOL_TIMEOUT_GRACE_MS,
-	);
+	return requested === null ? CLIENT_TOOL_TIMEOUT_MS : requested + CLIENT_TOOL_TIMEOUT_GRACE_MS;
 }
 
 /** The result text for a call the aux stopped waiting on, naming the real reason. */
@@ -391,11 +398,15 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			}
 
 			const waitMs = this.resolveClientToolWaitMs(toolCall.input);
-			const outcome = await this.awaitClientToolResultInline(
-				toolCall.id,
-				entryId,
+			const outcome = await traceLoopWait(
+				"loop.client_tool_wait",
 				waitMs,
-				queuedInitially,
+				() => this.awaitClientToolResultInline(toolCall.id, entryId, waitMs, queuedInitially),
+				clientToolWaitOutcome,
+				{
+					attributes: { "tool.name": toolCall.name, "tool.call_id": toolCall.id },
+					isAborted: () => this.aborted,
+				},
 			);
 			let resolved: { content: string; isError: boolean } | null =
 				outcome.kind === "result" ? outcome : null;

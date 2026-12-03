@@ -694,14 +694,15 @@ describe("Tool Dispatch Spans (OTEL)", () => {
 
 		const spans = exporter.getFinishedSpans();
 		const turnSpan = spans.find((s) => s.name === "loop.turn");
+		const phaseSpan = spans.find((s) => s.name === "loop.tool_execute");
 		const toolSpan = spans.find((s) => s.name === "tool.execute");
 
 		expect(turnSpan).toBeDefined();
+		expect(phaseSpan).toBeDefined();
 		expect(toolSpan).toBeDefined();
-		// tool.execute should nest under the turn span (loop.turn). The discrete
-		// agent-loop.tool-execute phase span was removed when the loop core moved
-		// to @bound/loop; the turn span is now the dispatch parent.
-		expect(toolSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
+		// tool.execute nests under loop.tool_execute, which nests under loop.turn (#413).
+		expect(phaseSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
+		expect(toolSpan?.parentSpanContext?.spanId).toBe(phaseSpan?.spanContext().spanId);
 	});
 
 	it("should record tool.input_size and tool.output_size attributes", async () => {
