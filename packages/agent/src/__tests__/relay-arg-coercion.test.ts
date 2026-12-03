@@ -223,7 +223,7 @@ describe("RelayProcessor arg coercion", () => {
 		expect(client.lastCallName).toBe("triage_issue");
 	});
 
-	it("revalidates the live dispatch registry before each relay call", async () => {
+	it("reuses the cached dispatch registry across steady-state relay calls (#411)", async () => {
 		const client = new RecordingMCPClient([triageTool]);
 		const processor = makeProcessor(new Map([["github", client]]));
 
@@ -236,8 +236,9 @@ describe("RelayProcessor arg coercion", () => {
 		await callExecute(processor, payload);
 		await callExecute(processor, payload);
 		await callExecute(processor, payload);
-
-		expect(client.listToolsCalls).toBe(3);
+		// One listing serves every call until reconnect / tools/list_changed / a
+		// subcommand miss invalidates it (see relay-tool-call-registry-cache.test.ts).
+		expect(client.listToolsCalls).toBe(1);
 	});
 
 	it("rejects relay dispatch when the policy registry cannot be loaded", async () => {
