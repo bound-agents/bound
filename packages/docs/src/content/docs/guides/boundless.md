@@ -380,6 +380,19 @@ When a grant is missing, `boundless` logs one warning per session naming it, for
 `lowbox sandbox is missing host grants (device:MountPointManager)`. Run
 `bound-lowbox.exe check-host` to print the state of all four host grants without changing anything.
 
+### Push and fetch over HTTPS from the Windows sandbox
+
+Git inside the AppContainer cannot read Windows Credential Manager, so `boundless` brokers
+credentials from the host. `git push` and `git fetch` over `https://` work for hosts named by
+this workspace's remotes (`remote.*.url`, `remote.*.pushurl`, after `url.*.insteadOf` and
+`pushInsteadOf` rewrites). The broker answers `get` only: `git credential approve` and `reject`
+succeed inside the sandbox without touching the host store, and a request for any other host,
+or for `http://`, gets no credentials and fails without a prompt.
+
+Inside the sandbox, the broker helper replaces any configured `credential.helper` settings.
+SSH remotes are not brokered. Sandbox network access is unchanged: with
+`sandbox.network: "blocked"` the push itself still has no network.
+
 ### Windows sandbox is unavailable
 
 On Windows, `boundless` requires unprivileged AppContainer profile creation. If host policy

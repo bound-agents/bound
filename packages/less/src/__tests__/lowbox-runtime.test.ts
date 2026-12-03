@@ -78,7 +78,8 @@ it("captures helper close before awaiting readiness", async () => {
 		expect(await Promise.race([result.exited, Bun.sleep(100).then(() => "timeout")])).toBe(0);
 	} finally {
 		if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
-		process.env.BOUND_LOWBOX_HELPER = originalHelper;
+		if (originalHelper === undefined) delete process.env.BOUND_LOWBOX_HELPER;
+		else process.env.BOUND_LOWBOX_HELPER = originalHelper;
 	}
 });
 
