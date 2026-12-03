@@ -167,7 +167,7 @@ function psTryWrite(id: string, path: string, value: string): string {
  * Two earlier instruments both flaked here. `kill(pid, 0)` alone is wrong on
  * Windows: a process OBJECT outlives termination while any handle to it stays
  * open, so a reaped descendant still resolves. Polling `tasklist.exe` instead
- * was worse ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
+ * was worse ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ a 20ms poll against a 10s deadline spawns up to 500 processes on
  * a 2-core runner, manufacturing the very contention it measures, and its
  * `probe.status !== 0 => still alive` fail-closed branch turned each of its own
  * spawn failures into a false "survived" verdict (CI #1138, #1140, #1143).
@@ -219,8 +219,8 @@ function waitForProcessExit(
 		}
 		return { running: true, state, detail };
 	}
-	// An unreadable probe must not be reported as death ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ that would let a real
-	// escape through the gate ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ but it is reported as its own state so a failure
+	// An unreadable probe must not be reported as death ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ that would let a real
+	// escape through the gate ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ but it is reported as its own state so a failure
 	// message distinguishes "descendant alive" from "could not tell".
 	return { running: true, state: state || "NO_OUTPUT", detail };
 }
@@ -392,21 +392,12 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		const runId = newRunId();
 		activeRunIds.push(runId);
 		const cwd = join(tmpdir(), `bound-lowbox-nowdac-cwd-${runId}`);
-		const locked = join(tmpdir(), `bound-lowbox-nowdac-${runId}`);
+		// Owned by TrustedInstaller; Administrators only have Modify (no WRITE_DAC), so even
+		// elevated CI runners hit ERROR_ACCESS_DENIED on openForDacl(READ_CONTROL | WRITE_DAC).
+		const locked = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "drivers");
 		mkdirSync(cwd, { recursive: true });
-		mkdirSync(locked, { recursive: true });
-		const user = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
 		let child: ChildProcess | undefined;
 		try {
-			// Owners get implicit READ_CONTROL|WRITE_DAC unless an *allow* ACE for OWNER RIGHTS
-			// (S-1-3-4) overrides it (Windows ignores deny ACEs on S-1-3-4). Strip inherited ACEs
-			// (including BUILTIN\Administrators on elevated CI runners) and grant only RX + RC.
-			const deny = spawnSync(
-				"icacls",
-				[locked, "/inheritance:r", "/grant:r", `${user}:(RX)`, "/grant", "*S-1-3-4:(RC)"],
-				{ encoding: "utf8", windowsHide: true },
-			);
-			expect(deny.status, deny.stderr || deny.stdout).toBe(0);
 			child = spawn(
 				helper as string,
 				[
@@ -433,8 +424,16 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				{ stdio: ["ignore", "pipe", "pipe", "pipe"], windowsHide: true },
 			);
 			const reports = collectControlLines(child.stdio[3] as NodeJS.ReadableStream);
-			await reports.waitForFirstLine();
+			const first = JSON.parse(await reports.waitForFirstLine()) as {
+				ok?: boolean;
+				missingGrants?: string[];
+			};
 			await waitForClose(child);
+			expect(first.ok, watcherDiagnostics(reports.lines)).toBe(true);
+			expect(
+				(first.missingGrants ?? []).map((entry) => entry.toLowerCase()),
+				watcherDiagnostics(reports.lines),
+			).toContain(`readonly:${locked.toLowerCase()}`);
 			const ledger = join(
 				process.env.LOCALAPPDATA ?? "",
 				"bound",
@@ -455,8 +454,6 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(phantom, watcherDiagnostics(reports.lines)).toEqual([]);
 		} finally {
 			await stopAndClose(child);
-			// The empty directory is removable through %TEMP%'s FILE_DELETE_CHILD without WRITE_DAC.
-			await removeFixtureAfterHandlesClose(locked);
 			await removeFixtureAfterHandlesClose(cwd);
 		}
 	});
@@ -1208,7 +1205,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		};
 		// Capture the spawn path's structured events. `trySandboxedViaLowbox`
 		// swallows the real setup failure into a `null` return, so the refusal the
-		// tool surfaces says only "AppContainer lowbox unavailable" ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ useless when
+		// tool surfaces says only "AppContainer lowbox unavailable" ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ useless when
 		// this fails intermittently on a runner. Folding `lowbox_unavailable`'s
 		// reason into the assertion message is the difference between a
 		// diagnosable flake and a red board with no cause (CI #1136).
@@ -2334,7 +2331,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// handle stays open, so `kill(pid, 0)` kept reporting a dead descendant as
 			// alive and the precondition passed vacuously for weeks. When the probe was
 			// tightened to a real handle wait it reported EXITED ~1s after launch
-			// against a 25s sleep (CI #1155) ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ the descendant had never been running.
+			// against a 25s sleep (CI #1155) ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ the descendant had never been running.
 			//
 			// AppContainer denies child creation outright (CI #1161: Process.Start
 			// returned ERROR_ACCESS_DENIED), so the sandboxed shell cannot construct a
@@ -2366,7 +2363,7 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			// `Set-Content -Value $null` writes an empty line, which Number() turns
 			// into 0. PID 0 is the System Idle Process: `Get-Process -Id 0` SUCCEEDS,
 			// so the liveness probe reported PROBE_ERROR ("Access is denied" from
-			// WaitForExit on Idle) rather than "no such process" ÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ and PROBE_ERROR is
+			// WaitForExit on Idle) rather than "no such process" ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¢ÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ and PROBE_ERROR is
 			// fail-closed to running:true, which let a broken fixture certify itself.
 			// 0 and 4 are System/Idle and can never be our child.
 			expect(
