@@ -4,6 +4,7 @@ import type React from "react";
 import type { YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { formatDuration } from "../util/transcript";
+import { effectLabel, elapsedMs, oneLine, phaseColor, phaseGlyph } from "../util/yard-inspector";
 import { HighlightedCodeBlock } from "./HighlightedCode";
 import { StripeBox } from "./MessageBlock";
 
@@ -29,7 +30,22 @@ export interface YardExecutionCardProps {
 	 * this — <Static> scrollback has no height constraint.
 	 */
 	maxGraphRows?: number;
+	/**
+	 * Fullscreen (#406): the Yard/aux Inspector overlay (Ctrl+O) can show the
+	 * full program, every effect's args/output, and aux threads. The card
+	 * then previews long sections (program head, payload head) with a
+	 * `Ctrl+O to inspect` pointer instead of rendering them whole — nothing
+	 * is a dead end because the inspector holds the untruncated text. The
+	 * default <Static> mode has no inspector, so it keeps rendering in full.
+	 */
+	inspectable?: boolean;
 }
+
+/** Program rows shown on an inspectable (fullscreen) card. */
+const INSPECTABLE_PROGRAM_ROWS = 8;
+/** Payload (input/result) rows shown on an inspectable (fullscreen) card. */
+const INSPECTABLE_PAYLOAD_ROWS = 12;
+const INSPECT_HINT = "Ctrl+O to inspect";
 
 /**
  * Yard's lifecycle events carry previews up to 4,000 chars INCLUDING
@@ -43,12 +59,6 @@ export interface YardExecutionCardProps {
  * live in the persisted yard tool_call/tool_result rows.
  */
 const LINE_CLAMP = 160;
-
-function clampLine(text: string): string {
-	const flat = text.replace(/\s*[\r\n]+\s*/g, " ").trim();
-	if (flat.length <= LINE_CLAMP) return flat;
-	return `${flat.slice(0, LINE_CLAMP - 1)}…`;
-}
 
 /**
  * Rows of generator source shown on the LIVE card. The program is the best
@@ -151,53 +161,7 @@ export function partitionLiveYards<T>(
 
 type NodeState = YardTreeSnapshot["nodes"][number];
 
-function label(node: NodeState): string {
-	switch (node.node.kind) {
-		case "run":
-			return `run · depth ${node.node.depth}`;
-		case "tool":
-			return node.node.name;
-		case "inference":
-			return `infer · ${node.node.model}`;
-	}
-}
-
-function glyph(phase: NodeState["phase"]): string {
-	if (phase === "completed") return "✓";
-	if (phase === "failed") return "✗";
-	return "◌";
-}
-
-/**
- * Elapsed ms between a node's lifecycle instants, when both have arrived.
- * Rendered with the same magnitude grading MessageBlock uses for tool
- * results — dim under 10s, yellow to a minute, red beyond — so the one slow
- * effect pops out of a wall of green rows without reading every number.
- */
-function durationMs(started?: string, finished?: string): number | null {
-	if (!started || !finished) return null;
-	const ms = Date.parse(finished) - Date.parse(started);
-	return Number.isFinite(ms) && ms >= 0 ? ms : null;
-}
-
-function DurationFragment({ ms }: { ms: number }): React.ReactElement {
-	const color =
-		ms >= 60_000 ? tokens.durationCritical : ms >= 10_000 ? tokens.durationCaution : undefined;
-	return color ? (
-		<Text color={color}> · {formatDuration(ms)}</Text>
-	) : (
-		<Text dimColor> · {formatDuration(ms)}</Text>
-	);
-}
-
-/** State → color, used for glyphs and the header phase word. */
-function phaseColor(phase: NodeState["phase"]): string {
-	if (phase === "completed") return tokens.phaseCompleted;
-	if (phase === "failed") return tokens.phaseFailed;
-	return tokens.yardRunning;
-}
-
-/** Node kind → label color, so tool / inference / nested-run rows read apart. */
+/** Kind → label color, so tool / inference / nested-run rows read apart. */
 function kindColor(node: NodeState): string | undefined {
 	switch (node.node.kind) {
 		case "run":
@@ -210,31 +174,102 @@ function kindColor(node: NodeState): string | undefined {
 }
 
 /**
+ * Rendered with the same magnitude grading MessageBlock uses for tool
+ * results — dim under 10s, yellow to a minute, red beyond — so the one slow
+ * effect pops out of a wall of green rows without reading every number.
+ */
+function DurationFragment({ ms }: { ms: number }): React.ReactElement {
+	const color =
+		ms >= 60_000 ? tokens.durationCritical : ms >= 10_000 ? tokens.durationCaution : undefined;
+	return color ? (
+		<Text color={color}> · {formatDuration(ms)}</Text>
+	) : (
+		<Text dimColor> · {formatDuration(ms)}</Text>
+	);
+}
+
+/** `✓3 ✗1 ◌2` status tally; zero buckets are omitted. */
+function StatusTally({ nodes }: { nodes: readonly NodeState[] }): React.ReactElement | null {
+	const counts = { completed: 0, failed: 0, started: 0 };
+	for (const node of nodes) counts[node.phase]++;
+	const parts = (["completed", "failed", "started"] as const).filter((p) => counts[p] > 0);
+	if (parts.length === 0) return null;
+	return (
+		<>
+			{parts.map((phase) => (
+				<Text key={phase} color={phaseColor(phase)}>
+					{" "}
+					{phaseGlyph(phase)}
+					{counts[phase]}
+				</Text>
+			))}
+		</>
+	);
+}
+
+/**
  * Same-label leaf siblings at or above this count pack into ONE dense row
  * (`label ×N` + a per-member glyph cluster in dispatch order). Scatter-
  * gather fan-outs dispatch the same aux specialist across every partition;
- * one row per member wasted the horizontal axis and grew the card vertically
- * without adding information.
+ * one row per member wasted the horizontal axis and grew the card
+ * vertically without adding information.
  */
 const GROUP_THRESHOLD = 3;
 
 type DisplayRow =
 	| { key: string; kind: "node"; node: NodeState; prefix: string }
-	| { key: string; kind: "group"; nodes: NodeState[]; prefix: string; contPrefix: string }
+	| { key: string; kind: "wave"; nodes: NodeState[]; prefix: string }
+	| { key: string; kind: "group"; nodes: NodeState[]; prefix: string }
 	| { key: string; kind: "fail-detail"; node: NodeState; index: number; prefix: string }
 	| { key: string; kind: "overflow"; count: number };
 
+type Unit = { node: NodeState } | { group: NodeState[] } | { wave: NodeState[] };
+
 /**
- * Flatten the execution graph into display rows via depth-first walk from
- * the tree root. Children are ordered by startSeq (event arrival), so
- * concurrent siblings read in dispatch order. The tree ROOT run itself is
- * not emitted — the card header is that node; nested runs ARE emitted as
- * interior nodes with their subtrees indented beneath them.
- *
- * Leaf siblings sharing a label (the scatter-gather fan-out shape) pack
- * into one dense group row when the group reaches GROUP_THRESHOLD; failed
- * members with summaries keep an indexed detail row beneath the group so
- * the dense form never hides a failure reason.
+ * Split dispatch-ordered siblings into concurrency waves. A sibling joins the
+ * current wave when it started while a wave member was still running —
+ * either the member has no finish yet, or the sibling's start precedes the
+ * member's finish. That is exactly what an `all([...])` (or any concurrent
+ * fan-out) looks like on the lifecycle stream, and a `sequence` reads as
+ * one-member waves, so the grouping is derived from runtime truth rather
+ * than parsed out of the program.
+ */
+function splitWaves(children: readonly NodeState[]): NodeState[][] {
+	const waves: NodeState[][] = [];
+	let current: NodeState[] = [];
+	let openUntil = Number.NEGATIVE_INFINITY;
+	let stillRunning = false;
+	for (const child of children) {
+		const start = child.startedAt ? Date.parse(child.startedAt) : Number.NaN;
+		const overlaps =
+			current.length > 0 && (stillRunning || (Number.isFinite(start) && start < openUntil));
+		if (!overlaps && current.length > 0) {
+			waves.push(current);
+			current = [];
+			openUntil = Number.NEGATIVE_INFINITY;
+			stillRunning = false;
+		}
+		current.push(child);
+		if (child.finishedAt) {
+			const end = Date.parse(child.finishedAt);
+			if (Number.isFinite(end)) openUntil = Math.max(openUntil, end);
+		} else if (child.phase === "started") {
+			stillRunning = true;
+		}
+	}
+	if (current.length > 0) waves.push(current);
+	return waves;
+}
+
+/**
+ * Flatten the execution tree into display rows via a depth-first walk from
+ * the tree root. Each sibling list splits into concurrency waves: a
+ * multi-member wave renders a `∥ parallel ×N` header with its members
+ * indented beneath, a single-member wave renders its node directly. Inside a
+ * wave, same-label leaves (the scatter-gather fan-out shape) pack into one
+ * dense group row; failed members keep an indexed detail row so the dense
+ * form never hides a failure reason. Nested yard() runs are interior nodes
+ * whose subtrees indent beneath them. The tree ROOT run is the card header.
  *
  * Defensive: nodes whose parent chain never reaches the root (out-of-order
  * delivery edge cases) are appended flat at the end rather than dropped,
@@ -252,54 +287,52 @@ function flattenTree(tree: YardTreeSnapshot): DisplayRow[] {
 	const rows: DisplayRow[] = [];
 	const visited = new Set<string>();
 
-	const walk = (parentId: string, indent: string): void => {
-		const children = (childrenOf.get(parentId) ?? []).filter((c) => !visited.has(c.id));
-
-		// Group LEAF children by label; interior nodes always stay individual.
-		const leafGroups = new Map<string, NodeState[]>();
-		for (const child of children) {
-			if (childrenOf.has(child.id)) continue;
-			const lbl = label(child);
-			const group = leafGroups.get(lbl);
-			if (group) group.push(child);
-			else leafGroups.set(lbl, [child]);
+	const groupUnits = (members: readonly NodeState[]): Unit[] => {
+		const byLabel = new Map<string, NodeState[]>();
+		for (const member of members) {
+			if (childrenOf.has(member.id)) continue;
+			const lbl = effectLabel(member);
+			const group = byLabel.get(lbl);
+			if (group) group.push(member);
+			else byLabel.set(lbl, [member]);
 		}
-
-		// Emit units in first-appearance order: interior nodes individually,
-		// dense groups once at their first member's position, small groups as
-		// individual rows.
-		type Unit = { node?: NodeState; group?: NodeState[] };
 		const units: Unit[] = [];
-		const placedGroups = new Set<string>();
-		for (const child of children) {
-			if (childrenOf.has(child.id)) {
-				units.push({ node: child });
-				continue;
-			}
-			const lbl = label(child);
-			const group = leafGroups.get(lbl) ?? [];
-			if (group.length >= GROUP_THRESHOLD) {
-				if (!placedGroups.has(lbl)) {
-					placedGroups.add(lbl);
+		const placed = new Set<string>();
+		for (const member of members) {
+			const group = childrenOf.has(member.id) ? undefined : byLabel.get(effectLabel(member));
+			if (group && group.length >= GROUP_THRESHOLD) {
+				const lbl = effectLabel(member);
+				if (!placed.has(lbl)) {
+					placed.add(lbl);
 					units.push({ group });
 				}
 			} else {
-				units.push({ node: child });
+				units.push({ node: member });
 			}
 		}
+		return units;
+	};
 
+	const emit = (units: readonly Unit[], indent: string): void => {
 		units.forEach((unit, i) => {
 			const last = i === units.length - 1;
 			const branch = `${indent}${last ? "└─" : "├─"} `;
 			const cont = `${indent}${last ? "   " : "│  "}`;
-			if (unit.group) {
+			if ("wave" in unit) {
+				rows.push({
+					key: `wave:${unit.wave[0].id}`,
+					kind: "wave",
+					nodes: unit.wave,
+					prefix: branch,
+				});
+				emit(groupUnits(unit.wave), cont);
+			} else if ("group" in unit) {
 				for (const member of unit.group) visited.add(member.id);
 				rows.push({
 					key: `group:${unit.group[0].id}`,
 					kind: "group",
 					nodes: unit.group,
 					prefix: branch,
-					contPrefix: cont,
 				});
 				unit.group.forEach((member, idx) => {
 					if (member.phase === "failed" && member.summary) {
@@ -312,12 +345,21 @@ function flattenTree(tree: YardTreeSnapshot): DisplayRow[] {
 						});
 					}
 				});
-			} else if (unit.node) {
+			} else {
 				visited.add(unit.node.id);
 				rows.push({ key: unit.node.id, kind: "node", node: unit.node, prefix: branch });
 				walk(unit.node.id, cont);
 			}
 		});
+	};
+
+	const walk = (parentId: string, indent: string): void => {
+		const children = (childrenOf.get(parentId) ?? []).filter((c) => !visited.has(c.id));
+		for (const child of children) visited.add(child.id);
+		const units = splitWaves(children).flatMap((wave): Unit[] =>
+			wave.length === 1 ? [{ node: wave[0] }] : [{ wave }],
+		);
+		emit(units, indent);
 	};
 
 	const root = tree.nodes.find((node) => node.parentId === null);
@@ -331,10 +373,10 @@ function flattenTree(tree: YardTreeSnapshot): DisplayRow[] {
 	return rows;
 }
 
-/** min–max elapsed across group members that have both instants, or null. */
-function groupDurationRange(nodes: NodeState[]): string | null {
+/** min–max elapsed across members that have both instants, or null. */
+function durationRange(nodes: readonly NodeState[]): string | null {
 	const values = nodes
-		.map((node) => durationMs(node.startedAt, node.finishedAt))
+		.map((node) => elapsedMs(node.startedAt, node.finishedAt))
 		.filter((ms): ms is number => ms !== null);
 	if (values.length === 0) return null;
 	const min = Math.min(...values);
@@ -342,69 +384,141 @@ function groupDurationRange(nodes: NodeState[]): string | null {
 	return min === max ? formatDuration(max) : `${formatDuration(min)}–${formatDuration(max)}`;
 }
 
+/** Concise one-line outcome for a leaf row: error on failure, else summary or result head. */
+function nodeDetail(node: NodeState): { text: string; failed: boolean } | null {
+	if (node.phase === "failed") {
+		return node.summary ? { text: oneLine(node.summary), failed: true } : null;
+	}
+	if (node.summary) return { text: oneLine(node.summary), failed: false };
+	if (node.phase === "completed" && node.resultPreview) {
+		return { text: `→ ${oneLine(node.resultPreview, 100)}`, failed: false };
+	}
+	return null;
+}
+
+/** Head of `text` capped at `rows` lines, plus how many lines were held back. */
+function headLines(text: string, rows: number): { head: string; hidden: number } {
+	const lines = text.split("\n");
+	if (lines.length <= rows) return { head: text, hidden: 0 };
+	return { head: lines.slice(0, rows).join("\n"), hidden: lines.length - rows };
+}
+
+/** `… +N more lines` elide line, pointing at the inspector when one exists. */
+function moreHint(hidden: number, unit: string, inspectable: boolean): React.ReactElement {
+	return (
+		<Text dimColor>
+			… +{hidden} more {unit}
+			{inspectable ? ` · ${INSPECT_HINT}` : ""}
+		</Text>
+	);
+}
+
 /**
  * Renders a Yard execution tree as a transcript turn. Uses the SAME
  * StripeBox wrapper as message/alert blocks — a magenta left stripe with an
- * explicit width — instead of a bespoke bordered card, so long previews
- * wrap inside the stripe with the exact wrapping semantics every other
- * turn already has.
+ * explicit width — so long previews wrap inside the stripe with the exact
+ * wrapping semantics every other turn already has.
+ *
+ * Layout (#406): header (phase, effect count, duration, status tally), the
+ * syntax-highlighted program, the input, a hierarchical execution view of
+ * the runtime node tree (concurrency waves, nested runs, per-effect status,
+ * duration, and one-line outcome), then the result.
  */
 export function YardExecutionCard({
 	tree,
 	running = false,
 	terminalColumns = 80,
 	maxGraphRows,
+	inspectable = false,
 }: YardExecutionCardProps): React.ReactElement {
 	const programLines = tree.programPreview ? tree.programPreview.split("\n") : [];
+	// Program head budget: the live <Static>-mode card keeps a short head
+	// (dynamic-region height); an inspectable card previews a longer head and
+	// points at the inspector; a committed <Static> card renders it whole.
+	const programRows = inspectable
+		? INSPECTABLE_PROGRAM_ROWS
+		: running
+			? LIVE_PROGRAM_ROWS
+			: Number.POSITIVE_INFINITY;
+	const programShown = Math.min(programLines.length, programRows);
+	const programHidden = programLines.length - programShown;
 	const liveProgramRows =
-		running && programLines.length > 0
-			? 1 +
-				Math.min(programLines.length, LIVE_PROGRAM_ROWS) +
-				Number(programLines.length > LIVE_PROGRAM_ROWS)
-			: 0;
+		running && programLines.length > 0 ? 1 + programShown + Number(programHidden > 0) : 0;
 	// Program and graph share one live viewport. Reserve a graph row even
 	// when the program has exhausted the budget so its overflow remains a
 	// truthful summary of in-flight work.
 	const graphBudget =
 		running && maxGraphRows !== undefined ? Math.max(1, maxGraphRows - liveProgramRows) : undefined;
 	const graphRows = flattenTree(tree);
-	const rows =
+	const rows: DisplayRow[] =
 		graphBudget !== undefined && graphRows.length > graphBudget
 			? [
 					...graphRows.slice(0, Math.max(1, graphBudget - 1)),
 					{
 						key: "overflow",
-						kind: "overflow" as const,
+						kind: "overflow",
 						count: graphRows.length - Math.max(1, graphBudget - 1),
 					},
 				]
 			: graphRows;
-	const effectCount = tree.nodes.filter((node) => node.node.kind !== "run").length;
+	const effects = tree.nodes.filter((node) => node.node.kind !== "run");
+	const effectCount = effects.length;
 	// Mirrors MessageBlock's stripeWidth computation so Yard turns align
 	// with every other turn in the transcript.
 	const stripeWidth = Math.max(20, terminalColumns - 1);
+	const codeWidth = Math.max(10, stripeWidth - 2);
 	// Live card: one bounded line per preview (dynamic-region height safety).
 	// Committed card: full text, hard-wrapped by Ink inside the stripe.
-	const preview = (text: string): string => (running ? clampLine(text) : text);
+	const preview = (text: string): string => (running ? oneLine(text, LINE_CLAMP) : text);
 	const previewWrap = running ? ("truncate-end" as const) : ("wrap" as const);
-	const treeMs = running ? null : durationMs(tree.startedAt, tree.finishedAt);
+	const treeMs = running ? null : elapsedMs(tree.startedAt, tree.finishedAt);
 	// Committed cards format payloads through the same formatter the web UI's
-	// YardExecutionPanel uses (formatYardValue, #243): persistence envelopes
-	// unwrap, sensitive reasoning fields sanitize away, object literals from
-	// topology extraction render as JavaScript, and everything else that
-	// parses renders as pretty JSON — so a Yard result reads identically in
-	// both surfaces. Live cards keep one-line clamps (dynamic-region height
-	// safety). A preview that yard.ts middle-elided no longer parses; the
-	// formatter classifies it as a plain string and the caller falls back to
-	// raw wrapped text — formatting is best-effort, never a gate on content.
+	// YardExecutionPanel uses (formatYardValue, #243), so a Yard result reads
+	// identically in both surfaces. Formatting is best-effort, never a gate on
+	// content: an unparseable preview falls back to raw wrapped text.
 	const formattedInput = !running && tree.inputPreview ? formatYardValue(tree.inputPreview) : null;
 	const formattedResult =
 		!running && tree.resultPreview ? formatYardValue(tree.resultPreview) : null;
 	const formatLang = (f: { isJson: boolean; isJavaScript?: boolean }): string =>
 		f.isJavaScript ? "javascript" : f.isJson ? "json" : "text";
+	const payload = (text: string): { head: string; hidden: number } =>
+		inspectable ? headLines(text, INSPECTABLE_PAYLOAD_ROWS) : { head: text, hidden: 0 };
+
+	const renderPayload = (
+		label: string,
+		raw: string,
+		formatted: ReturnType<typeof formatYardValue> | null,
+		labelColor?: string,
+	): React.ReactElement => {
+		const labelProps = labelColor ? { color: labelColor } : { dimColor: true };
+		if (running || formatted === null || (!formatted.isJson && !formatted.isJavaScript)) {
+			const { head, hidden } = running ? { head: raw, hidden: 0 } : payload(raw);
+			return (
+				<>
+					<Text wrap={previewWrap}>
+						<Text {...labelProps}>{label} · </Text>
+						{preview(head)}
+					</Text>
+					{hidden > 0 ? moreHint(hidden, "lines", inspectable) : null}
+				</>
+			);
+		}
+		const { head, hidden } = payload(formatted.display);
+		return (
+			<>
+				<Text {...labelProps}>
+					{label} · {formatted.hint}
+				</Text>
+				<HighlightedCodeBlock code={head} lang={formatLang(formatted)} width={codeWidth} />
+				{hidden > 0 ? moreHint(hidden, "lines", inspectable) : null}
+				{formatted.tail ? <Text dimColor>{formatted.tail}</Text> : null}
+			</>
+		);
+	};
+
 	return (
 		<StripeBox color={tokens.yardStripe} width={stripeWidth}>
-			<Text>
+			<Text wrap="truncate-end">
 				<Text color={tokens.yardStripe} bold>
 					Yard
 				</Text>
@@ -415,68 +529,52 @@ export function YardExecutionCard({
 				<Text dimColor> · </Text>
 				{effectCount} {effectCount === 1 ? "effect" : "effects"}
 				{treeMs !== null ? <DurationFragment ms={treeMs} /> : null}
+				<StatusTally nodes={effects} />
+				{inspectable ? <Text dimColor> [{INSPECT_HINT}]</Text> : null}
 			</Text>
 			{programLines.length > 0 ? (
-				running ? (
-					<>
-						<Text dimColor>program</Text>
-						<HighlightedCodeBlock
-							code={programLines.slice(0, LIVE_PROGRAM_ROWS).join("\n")}
-							lang="js"
-						/>
-						{programLines.length > LIVE_PROGRAM_ROWS ? (
-							<Text dimColor>… +{programLines.length - LIVE_PROGRAM_ROWS} more lines</Text>
-						) : null}
-					</>
-				) : (
-					<>
-						<Text dimColor>program</Text>
-						<HighlightedCodeBlock
-							code={tree.programPreview ?? ""}
-							lang="js"
-							width={Math.max(10, stripeWidth - 2)}
-						/>
-					</>
-				)
+				<>
+					<Text dimColor>program</Text>
+					<HighlightedCodeBlock
+						code={programLines.slice(0, programShown).join("\n")}
+						lang="js"
+						width={running && !inspectable ? undefined : codeWidth}
+					/>
+					{programHidden > 0 ? moreHint(programHidden, "lines", inspectable) : null}
+				</>
 			) : null}
-			{tree.inputPreview ? (
-				running ||
-				formattedInput === null ||
-				(!formattedInput.isJson && !formattedInput.isJavaScript) ? (
-					<Text wrap={previewWrap}>
-						<Text dimColor>input · </Text>
-						{preview(tree.inputPreview)}
-					</Text>
-				) : (
-					<>
-						<Text dimColor>input · {formattedInput.hint}</Text>
-						<HighlightedCodeBlock
-							code={formattedInput.display}
-							lang={formatLang(formattedInput)}
-							width={Math.max(10, stripeWidth - 2)}
-						/>
-					</>
-				)
-			) : null}
+			{tree.inputPreview ? renderPayload("input", tree.inputPreview, formattedInput) : null}
+			{rows.length > 0 ? <Text dimColor>execution</Text> : null}
 			{rows.map((row) => {
 				if (row.kind === "overflow") {
 					return (
 						<Text key={row.key} dimColor>
-							… +{row.count} more effects
+							… +{row.count} more effects{inspectable ? ` · ${INSPECT_HINT}` : ""}
+						</Text>
+					);
+				}
+				if (row.kind === "wave") {
+					const range = durationRange(row.nodes);
+					return (
+						<Text key={row.key} wrap="truncate-end">
+							<Text dimColor>{row.prefix}</Text>
+							<Text color={tokens.nodeRun}>∥ parallel ×{row.nodes.length}</Text>
+							<StatusTally nodes={row.nodes} />
+							{range ? <Text dimColor> · {range}</Text> : null}
 						</Text>
 					);
 				}
 				if (row.kind === "group") {
 					const first = row.nodes[0];
-					const range = groupDurationRange(row.nodes);
+					const range = durationRange(row.nodes);
 					return (
 						<Text key={row.key} wrap="truncate-end">
 							<Text dimColor>{row.prefix}</Text>
-							<Text color={kindColor(first)}>{label(first)}</Text>
+							<Text color={kindColor(first)}>{effectLabel(first)}</Text>
 							<Text dimColor> ×{row.nodes.length} </Text>
 							{row.nodes.map((member) => (
 								<Text key={member.id} color={phaseColor(member.phase)}>
-									{glyph(member.phase)}
+									{phaseGlyph(member.phase)}
 								</Text>
 							))}
 							{range ? <Text dimColor> · {range}</Text> : null}
@@ -488,41 +586,33 @@ export function YardExecutionCard({
 						<Text key={row.key} wrap="truncate-end">
 							<Text dimColor>{row.prefix}</Text>
 							<Text color={tokens.phaseFailed}>✗ #{row.index}</Text>
-							<Text dimColor> · {clampLine(row.node.summary ?? "")}</Text>
+							<Text dimColor> · {oneLine(row.node.summary ?? "", LINE_CLAMP)}</Text>
 						</Text>
 					);
 				}
-				const ms = durationMs(row.node.startedAt, row.node.finishedAt);
+				const ms = elapsedMs(row.node.startedAt, row.node.finishedAt);
+				const detail = nodeDetail(row.node);
 				return (
 					<Text key={row.key} wrap="truncate-end">
 						<Text dimColor>{row.prefix}</Text>
-						<Text color={phaseColor(row.node.phase)}>{glyph(row.node.phase)}</Text>{" "}
+						<Text color={phaseColor(row.node.phase)}>{phaseGlyph(row.node.phase)}</Text>{" "}
 						<Text color={row.node.phase === "failed" ? tokens.phaseFailed : kindColor(row.node)}>
-							{label(row.node)}
+							{effectLabel(row.node)}
 						</Text>
 						{ms !== null ? <DurationFragment ms={ms} /> : null}
-						{row.node.summary ? <Text dimColor> · {clampLine(row.node.summary)}</Text> : null}
+						{detail ? (
+							detail.failed ? (
+								<Text color={tokens.phaseFailed}> · {detail.text}</Text>
+							) : (
+								<Text dimColor> · {detail.text}</Text>
+							)
+						) : null}
 					</Text>
 				);
 			})}
-			{!running && tree.resultPreview ? (
-				formattedResult === null || (!formattedResult.isJson && !formattedResult.isJavaScript) ? (
-					<Text wrap={previewWrap}>
-						<Text color={tokens.yardStripe}>result · </Text>
-						{preview(tree.resultPreview)}
-					</Text>
-				) : (
-					<>
-						<Text color={tokens.yardStripe}>result · {formattedResult.hint}</Text>
-						<HighlightedCodeBlock
-							code={formattedResult.display}
-							lang={formatLang(formattedResult)}
-							width={Math.max(10, stripeWidth - 2)}
-						/>
-						{formattedResult.tail ? <Text dimColor>{formattedResult.tail}</Text> : null}
-					</>
-				)
-			) : null}
+			{!running && tree.resultPreview
+				? renderPayload("result", tree.resultPreview, formattedResult, tokens.yardStripe)
+				: null}
 		</StripeBox>
 	);
 }

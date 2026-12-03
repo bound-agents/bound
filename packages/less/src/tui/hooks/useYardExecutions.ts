@@ -19,7 +19,13 @@ interface YardNodeState {
 	/** ISO start/finish instants from the lifecycle events — drive durations. */
 	startedAt?: string;
 	finishedAt?: string;
+	/** Bounded effect args (tool args / aux instructions / infer request). */
+	inputPreview?: string;
+	/** Bounded effect result, carried on the completed event. */
+	resultPreview?: string;
 }
+
+export type YardNodeSnapshot = YardNodeState;
 
 export interface YardTreeSnapshot {
 	traceId: string;
@@ -88,6 +94,8 @@ export function reduceYardExecution(
 		summary: event.summary ?? existing?.summary,
 		startedAt: existing?.startedAt ?? event.started_at,
 		finishedAt: event.finished_at ?? existing?.finishedAt,
+		inputPreview: event.input_preview ?? existing?.inputPreview,
+		resultPreview: event.result_preview ?? existing?.resultPreview,
 	});
 
 	// Tree-level fields come from tree-root events only. A nested run's

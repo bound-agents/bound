@@ -15,3 +15,4 @@ export {
 	partitionLiveYards,
 	YardExecutionCard,
 } from "./YardExecutionCard.js";
+export { YardInspectorOverlay } from "./YardInspectorOverlay.js";

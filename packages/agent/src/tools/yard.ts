@@ -505,6 +505,10 @@ async function withEffectSpan<T>(
 			node,
 			finished_at: new Date().toISOString(),
 			...(report.auxThreadId && { aux_thread_id: report.auxThreadId }),
+			// Effect OUTPUT only (bounded): boundless's inspector shows what an
+			// effect returned (#406). Arguments are deliberately never emitted on
+			// lifecycle events (see yard-lifecycle.test.ts).
+			result_preview: preview(value),
 		});
 		return value;
 	} catch (err) {
