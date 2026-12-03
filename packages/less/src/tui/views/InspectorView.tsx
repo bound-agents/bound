@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 import type { Message } from "@bound/shared";
 import { Box, Text, useInput } from "ink";
 import type React from "react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { SelectList } from "../components";
 import { highlightLineToRows, langFromPath, TokenSpan } from "../components/HighlightedCode";
 import { useTerminalSize } from "../hooks/useTerminalSize";
 import { tokens } from "../theme";
+import { onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
 import { extractFullText, parseMessageContent } from "../util/message-text";
 import { tildifyPath } from "../util/path";
 import { stripTerminalControlSequences } from "../util/terminal-control";
@@ -37,6 +38,11 @@ import { expandTabs } from "../util/wrap";
 export interface InspectorViewProps {
 	messages: Message[];
 	onClose: () => void;
+	/**
+	 * Fullscreen mode (#399): clip to the terminal height, and route the mouse
+	 * wheel to the list selection (list) or the body scroll (detail).
+	 */
+	fullscreen?: boolean;
 }
 
 /**
@@ -188,7 +194,11 @@ export function buildInspectorDetail(
 	};
 }
 
-export function InspectorView({ messages, onClose }: InspectorViewProps): React.ReactElement {
+export function InspectorView({
+	messages,
+	onClose,
+	fullscreen = false,
+}: InspectorViewProps): React.ReactElement {
 	const { columns, rows } = useTerminalSize();
 	const meta = useMemo(() => buildToolResultMetaMap(messages), [messages]);
 	const items = useMemo(() => buildInspectorItems(messages, meta), [messages, meta]);
@@ -221,6 +231,19 @@ export function InspectorView({ messages, onClose }: InspectorViewProps): React.
 	const viewportRows = Math.max(4, rows - 9);
 	const maxScroll = Math.max(0, bodyRows.length - viewportRows);
 
+	// Detail-pane wheel scroll. The list pane's wheel is SelectList's own.
+	const maxScrollRef = useRef(maxScroll);
+	maxScrollRef.current = maxScroll;
+	const detailOpen = selected !== null;
+	useEffect(() => {
+		if (!fullscreen || !detailOpen) return;
+		return onFullscreenMouse((events) => {
+			const delta = wheelScrollDelta(events);
+			if (delta === 0) return;
+			setScroll((s) => Math.max(0, Math.min(maxScrollRef.current, s + delta)));
+		});
+	}, [fullscreen, detailOpen]);
+
 	useInput(
 		(input, key) => {
 			// List mode: SelectList owns navigation, Enter, and Esc (onCancel
@@ -250,7 +273,13 @@ export function InspectorView({ messages, onClose }: InspectorViewProps): React.
 	const hiddenBelow = Math.max(0, bodyRows.length - scroll - visible.length);
 
 	return (
-		<Box flexDirection="column" borderStyle="round" borderColor={tokens.yardStripe} paddingX={1}>
+		<Box
+			flexDirection="column"
+			borderStyle="round"
+			borderColor={tokens.yardStripe}
+			paddingX={1}
+			{...(fullscreen ? { height: Math.max(4, rows - 1), overflow: "hidden" as const } : {})}
+		>
 			<Text bold color={tokens.yardStripe}>
 				Inspector{selected ? "" : ` — ${items.length} messages`}
 			</Text>
@@ -264,6 +293,7 @@ export function InspectorView({ messages, onClose }: InspectorViewProps): React.
 						}}
 						onCancel={onClose}
 						reservedRows={6}
+						wheel={fullscreen}
 						renderItem={(it, sel) => (
 							<Text color={sel ? tokens.selectedRow : undefined} wrap="truncate-end">
 								{sel ? "❯ " : "  "}

@@ -36,6 +36,16 @@ export interface StatusBarProps {
 	 * patterns / describeSandboxOverride).
 	 */
 	sandboxOverride?: string | null;
+	/**
+	 * The model actually serving the live turn (`thread:status.model`, display
+	 * name) when it differs from the requested `model` — a fallback substitute
+	 * (#392). Null/absent or equal to `model` → hidden.
+	 */
+	servingModel?: string | null;
+	/** Host serving the turn after a failover to a backup host; null → hidden. */
+	failoverHost?: string | null;
+	/** Effective reasoning effort for the requested model; null → hidden. */
+	effort?: string | null;
 }
 
 /** Color for the context gauge: calm → caution → pressure. */
@@ -86,6 +96,9 @@ export function StatusBar({
 	cwd,
 	hud,
 	sandboxOverride,
+	servingModel,
+	failoverHost,
+	effort,
 }: StatusBarProps): React.ReactElement {
 	// ConnectionState's three values ("connecting" | "connected" | "disconnected")
 	// are all valid BadgeStatus values, so the prop passes through directly.
@@ -154,6 +167,11 @@ export function StatusBar({
 					<Text dimColor>{threadId}</Text>
 					{sep}
 					<Text color={tokens.modelName}>{model || "default"}</Text>
+					{servingModel && servingModel !== model && (
+						<Text color={tokens.warningNotice}> → {servingModel} serving</Text>
+					)}
+					{failoverHost && <Text color={tokens.warningNotice}> via {failoverHost}</Text>}
+					{effort && <Text dimColor> · effort {effort}</Text>}
 					{mcpServerCount > 0 && (
 						<>
 							{sep}
