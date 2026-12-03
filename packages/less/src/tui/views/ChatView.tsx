@@ -50,10 +50,32 @@ import {
 	applyScrollAction,
 	classifyScrollKey,
 	isFullscreenReservedInput,
+	isSearchKey,
+	isYankKey,
 	onFullscreenMouse,
 	parseSgrMouse,
+	type SgrMouseEvent,
 	wheelScrollDelta,
 } from "../util/fullscreen";
+import {
+	cycleMatch,
+	findSearchMatches,
+	firstMatchAtOrAfter,
+	formatMatchCount,
+	groupMatchesByLine,
+	searchHighlightRanges,
+	viewportForMatch,
+} from "../util/fullscreen-search";
+import {
+	applyHighlights,
+	type CopyToClipboard,
+	copyToClipboard,
+	extractSelectionText,
+	isSelectionEmpty,
+	type Selection,
+	selectionRangeOnLine,
+	viewportCellToPoint,
+} from "../util/fullscreen-selection";
 import { buildFullscreenTranscriptItems } from "../util/fullscreen-transcript";
 import { renderHalfBlocks } from "../util/half-blocks";
 import {
@@ -86,6 +108,7 @@ import {
 } from "../util/transcript-lines";
 import {
 	PINNED_VIEWPORT,
+	resolveViewportTop,
 	scrollViewport,
 	type TranscriptLine,
 	type ViewportState,
@@ -325,6 +348,11 @@ export interface ChatViewProps {
 	 * position (#314). Defaults to false: the normal transcript is untouched.
 	 */
 	fullscreen?: boolean;
+	/**
+	 * Clipboard writer for fullscreen drag-to-copy and Alt+y (#395). Defaults
+	 * to OSC 52 plus the native clipboard command; tests inject a fake.
+	 */
+	clipboard?: CopyToClipboard;
 }
 
 /** Rows reserved under the frame so Ink never takes its full-viewport clear path. */
@@ -336,6 +364,22 @@ const fullscreenIgnoreInput = (input: string, key: Key): boolean =>
 	isFullscreenReservedInput(input, key);
 
 const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
+
+/** How long a fullscreen copy confirmation stays in the activity row. */
+const COPY_NOTICE_MS = 2_500;
+
+/** Text of the newest assistant message with any text, for Alt+y. */
+function lastAssistantText(messages: readonly Message[]): string {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "assistant") continue;
+		const text = extractFullText(m).trim();
+		if (text.length > 0) return text;
+	}
+	return "";
+}
+
+type SearchState = { query: string; active: number };
 
 /**
  * ChatView: Main conversation view with message history, text input, and status bar.
@@ -376,6 +420,7 @@ export function ChatView({
 	sandboxOverrides: providedSandboxOverrides,
 	sandboxAvailable = null,
 	fullscreen = false,
+	clipboard = copyToClipboard,
 }: ChatViewProps): React.ReactElement {
 	// Renders that don't wire the store (tests, embedded views) get a private one.
 	const [fallbackSandboxOverrides] = useState(() => new SandboxOverrideStore());
@@ -534,6 +579,17 @@ export function ChatView({
 		];
 	}, [committed, yardExecutions.completed]);
 
+	// Fullscreen renders in-flight tool cards inside the viewport (#396) through
+	// renderToString, which snapshots their elapsed counters. A 1 s tick in the
+	// card signature re-renders them while any are running.
+	const [liveTick, setLiveTick] = useState(0);
+	const hasLiveTools = fullscreen && visibleInFlight.length > 0;
+	useEffect(() => {
+		if (!hasLiveTools) return;
+		const timer = setInterval(() => setLiveTick((n) => n + 1), 1_000);
+		return () => clearInterval(timer);
+	}, [hasLiveTools]);
+
 	// ── Fullscreen (#322) ────────────────────────────────────────────────
 	// Ordered transcript with live AND completed Yard cards interleaved at
 	// their run-start position (#314), flattened to wrapped lines for the
@@ -545,7 +601,7 @@ export function ChatView({
 			yardExecutions.live,
 			yardExecutions.completed,
 		);
-		return items.map((item): TranscriptLineSource => {
+		const sources = items.map((item): TranscriptLineSource => {
 			if (item.kind === "splash") {
 				return {
 					key: item.key,
@@ -609,15 +665,74 @@ export function ChatView({
 				),
 			};
 		});
+		// Live turn output flows as trailing transcript items (#396), not as
+		// chrome: the viewport height stays fixed while a turn streams, a pinned
+		// view follows the new lines, and a detached reader's anchor (an item
+		// above) never moves.
+		if (pending) {
+			sources.push({
+				key: "live:pending",
+				cacheRef: pending,
+				signature: JSON.stringify([userDisplayName, agentName, auxAgentName]),
+				marginTop: 0,
+				marginBottom: 1,
+				render: () => (
+					<MessageBlock
+						message={pending}
+						terminalColumns={termColumns}
+						cwd={cwd}
+						userDisplayName={userDisplayName}
+						agentName={agentName}
+						auxAgentName={auxAgentName}
+					/>
+				),
+			});
+		}
+		for (const input of visibleStreamingInputs) {
+			sources.push({
+				key: `live:input:${input.id}`,
+				cacheRef: input,
+				signature: `${input.name}\u0000${input.partialArgs.length}\u0000${input.done}`,
+				marginTop: 0,
+				marginBottom: 1,
+				render: () => <StreamingToolInputCard input={input} terminalColumns={termColumns} />,
+			});
+		}
+		const stdoutBudget = computeStdoutRowBudget(termRows, visibleInFlight.length);
+		for (const [callId, tool] of visibleInFlight) {
+			sources.push({
+				key: `live:tool:${callId}`,
+				cacheRef: tool,
+				signature: `${tool.stdout?.length ?? 0}\u0000${liveTick}\u0000${stdoutBudget}`,
+				marginTop: 0,
+				marginBottom: 1,
+				render: () => (
+					<ToolCallCard
+						toolName={tool.toolName}
+						startTime={tool.startTime}
+						stdout={tool.stdout}
+						argsSummary={tool.args ? summarizeToolArgs(tool.toolName, tool.args) : undefined}
+						terminalColumns={termColumns}
+						maxStdoutRows={stdoutBudget}
+					/>
+				),
+			});
+		}
+		return sources;
 	}, [
 		fullscreen,
 		committed,
+		pending,
+		visibleStreamingInputs,
+		visibleInFlight,
+		liveTick,
 		yardExecutions.live,
 		yardExecutions.completed,
 		toolResultMeta,
 		turnActivity,
 		layout,
 		termColumns,
+		termRows,
 		commitHash,
 		cwd,
 		userDisplayName,
@@ -651,28 +766,173 @@ export function ChatView({
 	fullscreenLinesRef.current = fullscreenLines;
 	const viewportHeightRef = useRef(viewportHeight);
 	viewportHeightRef.current = viewportHeight;
-	// Mouse wheel (primary scroll): reports arrive from the fullscreen stdin
-	// proxy, never through useInput (Ink drops key-less CSI sequences).
+	const viewportRef = useRef(viewport);
+	viewportRef.current = viewport;
+	const committedRef = useRef(committed);
+	committedRef.current = committed;
+
+	// Drag-to-select (#395). The ref is the source of truth so a press, drags,
+	// and a release delivered in one batch see each other's updates.
+	const [selection, setSelectionState] = useState<Selection | null>(null);
+	const selectionRef = useRef<Selection | null>(null);
+	const draggingRef = useRef(false);
+	const setSelection = useCallback((next: Selection | null) => {
+		selectionRef.current = next;
+		setSelectionState(next);
+	}, []);
+	const [copyNotice, setCopyNotice] = useState<string | null>(null);
 	useEffect(() => {
-		if (!fullscreen || !active) return;
-		return onFullscreenMouse((events) => {
-			const delta = wheelScrollDelta(events);
-			if (delta === 0) return;
+		if (copyNotice === null) return;
+		const timer = setTimeout(() => setCopyNotice(null), COPY_NOTICE_MS);
+		return () => clearTimeout(timer);
+	}, [copyNotice]);
+	const copyText = useCallback(
+		(text: string) => {
+			if (text.length === 0) {
+				setCopyNotice("Nothing to copy");
+				return;
+			}
+			const count = [...text].length;
+			void clipboard(text, {
+				writeTerminal: stdout ? (data) => stdout.write(data) : undefined,
+			}).then(
+				(result) =>
+					setCopyNotice(
+						result.osc52 || result.native
+							? `Copied ${count} char${count === 1 ? "" : "s"}`
+							: "Copy failed: no clipboard available",
+					),
+				() => setCopyNotice("Copy failed"),
+			);
+		},
+		[clipboard, stdout],
+	);
+
+	// In-transcript search (#397). Same ref-mirroring as the selection.
+	const [search, setSearchState] = useState<SearchState | null>(null);
+	const searchRef = useRef<SearchState | null>(null);
+	const setSearch = useCallback((next: SearchState | null) => {
+		searchRef.current = next;
+		setSearchState(next);
+	}, []);
+	const searchQuery = search?.query ?? "";
+	const searchMatches = useMemo(
+		() => (fullscreen && searchQuery ? findSearchMatches(fullscreenLines, searchQuery) : []),
+		[fullscreen, fullscreenLines, searchQuery],
+	);
+	const matchesByLine = useMemo(() => groupMatchesByLine(searchMatches), [searchMatches]);
+	const activeMatch =
+		search && searchMatches.length > 0
+			? Math.min(Math.max(search.active, 0), searchMatches.length - 1)
+			: -1;
+
+	const handleMouseEvents = useCallback(
+		(events: readonly SgrMouseEvent[]) => {
 			const lines = fullscreenLinesRef.current;
 			const height = viewportHeightRef.current;
-			setViewport((v) => scrollViewport(v, lines, height, delta));
-		});
-	}, [fullscreen, active]);
+			const delta = wheelScrollDelta(events);
+			if (delta !== 0) setViewport((v) => scrollViewport(v, lines, height, delta));
+			for (const event of events) {
+				if (event.kind === "wheel" || event.button !== 0) continue;
+				const query = {
+					top: resolveViewportTop(viewportRef.current, lines, height),
+					height,
+					totalLines: lines.length,
+					x: event.x,
+					y: event.y,
+				};
+				if (event.kind === "button" && !event.release) {
+					const point = viewportCellToPoint(query);
+					draggingRef.current = point !== null;
+					setSelection(point ? { anchor: point, focus: point } : null);
+					continue;
+				}
+				const current = selectionRef.current;
+				if (!draggingRef.current || !current) continue;
+				const point = viewportCellToPoint({ ...query, clamp: true });
+				const next = point ? { anchor: current.anchor, focus: point } : current;
+				setSelection(next);
+				if (event.kind === "drag") {
+					// Dragging into the chrome below extends the selection downward.
+					if (event.y > height) setViewport((v) => scrollViewport(v, lines, height, 1));
+					continue;
+				}
+				// Release: copy what the drag covered; a plain click clears.
+				draggingRef.current = false;
+				if (isSelectionEmpty(next)) {
+					setSelection(null);
+					continue;
+				}
+				copyText(extractSelectionText(lines, next));
+			}
+		},
+		[copyText, setSelection],
+	);
+
+	// Search-bar keys while search is open. Returns true when consumed; scroll
+	// chords fall through so the reader can still page around the matches.
+	const handleSearchKey = useCallback(
+		(input: string, key: Key, lines: readonly TranscriptLine[], height: number): boolean => {
+			const current = searchRef.current;
+			if (!current) return false;
+			if (key.escape) {
+				setSearch(null);
+				return true;
+			}
+			const plainArrow = (key.upArrow || key.downArrow) && !key.shift && !key.ctrl;
+			if (key.return || plainArrow) {
+				const matches = findSearchMatches(lines, current.query);
+				const direction = key.return ? (key.shift ? -1 : 1) : key.upArrow ? -1 : 1;
+				const active = cycleMatch(current.active, matches.length, direction);
+				setSearch({ query: current.query, active });
+				if (active >= 0) setViewport(viewportForMatch(lines, height, matches[active]));
+				return true;
+			}
+			let query = current.query;
+			if (key.backspace || key.delete) {
+				query = [...query].slice(0, -1).join("");
+			} else if (key.ctrl || key.meta || key.tab || input.length === 0 || input.startsWith("[<")) {
+				return false;
+			} else {
+				query += input.replace(/[\r\n\t]/g, " ");
+			}
+			const matches = findSearchMatches(lines, query);
+			const top = resolveViewportTop(viewportRef.current, lines, height);
+			const active = firstMatchAtOrAfter(matches, top);
+			setSearch({ query, active });
+			if (active >= 0) setViewport(viewportForMatch(lines, height, matches[active]));
+			return true;
+		},
+		[setSearch],
+	);
+
+	// Mouse (primary scroll + drag-to-select): reports arrive from the
+	// fullscreen stdin proxy, never through useInput (Ink drops key-less CSI).
+	useEffect(() => {
+		if (!fullscreen || !active) return;
+		return onFullscreenMouse(handleMouseEvents);
+	}, [fullscreen, active, handleMouseEvents]);
 	useInput(
 		(input, key) => {
 			const lines = fullscreenLinesRef.current;
 			const height = viewportHeightRef.current;
 			const mouse = parseSgrMouse(input);
 			if (mouse) {
-				const delta = wheelScrollDelta(mouse);
-				if (delta !== 0) setViewport((v) => scrollViewport(v, lines, height, delta));
+				handleMouseEvents(mouse);
 				return;
 			}
+			if (handleSearchKey(input, key, lines, height)) return;
+			if (isSearchKey(input, key)) {
+				setSearch(searchRef.current ?? { query: "", active: -1 });
+				return;
+			}
+			if (isYankKey(input, key)) {
+				copyText(lastAssistantText(committedRef.current));
+				return;
+			}
+			// Esc also drops a lingering selection highlight (TextInput still
+			// receives it and clears the draft as usual).
+			if (key.escape && selectionRef.current) setSelection(null);
 			const action = classifyScrollKey(input, key);
 			if (action) setViewport((v) => applyScrollAction(v, action, lines, height));
 		},
@@ -797,7 +1057,10 @@ export function ChatView({
 		setShowHelp(false);
 		setSandboxNotice(null);
 		// Sending re-follows the bottom so the reply streams into view.
-		if (fullscreen) setViewport(PINNED_VIEWPORT);
+		if (fullscreen) {
+			setViewport(PINNED_VIEWPORT);
+			setSelection(null);
+		}
 
 		if (input.startsWith("/")) {
 			const parts = input.slice(1).split(" ");
@@ -1022,7 +1285,8 @@ export function ChatView({
 					    dynamic area — NOT in <Static> — so the reconciliation that
 					    removes it once the real user message:created arrives actually
 					    repaints. See partitionPendingMessage / #134. */}
-			{pending && (
+			{/* Fullscreen flows the live turn through the viewport instead (#396). */}
+			{!fullscreen && pending && (
 				<Box marginBottom={1}>
 					<MessageBlock
 						message={pending}
@@ -1039,29 +1303,31 @@ export function ChatView({
 					    Each row hands off to its in-flight card as soon as `tool:call`
 					    dispatches the same id, and the hook clears the list when the
 					    persisted tool_call row lands or the thread goes idle. */}
-			{visibleStreamingInputs.map((input) => (
-				<Box key={`streaming-${input.id}`} marginBottom={1}>
-					<StreamingToolInputCard input={input} terminalColumns={termColumns} />
-				</Box>
-			))}
+			{!fullscreen &&
+				visibleStreamingInputs.map((input) => (
+					<Box key={`streaming-${input.id}`} marginBottom={1}>
+						<StreamingToolInputCard input={input} terminalColumns={termColumns} />
+					</Box>
+				))}
 
 			{/* In-flight tool calls. The per-card stdout budget is derived from
 					    the live terminal height and the number of concurrent tools so
 					    the whole dynamic region stays under the viewport — otherwise
 					    Ink's `outputHeight >= rows` branch strands the spinner card in
 					    scrollback (see computeStdoutRowBudget). */}
-			{visibleInFlight.map(([callId, { toolName, startTime, stdout, args }]) => (
-				<Box key={callId} marginBottom={1}>
-					<ToolCallCard
-						toolName={toolName}
-						startTime={startTime}
-						stdout={stdout}
-						argsSummary={args ? summarizeToolArgs(toolName, args) : undefined}
-						terminalColumns={termColumns}
-						maxStdoutRows={computeStdoutRowBudget(termRows, visibleInFlight.length)}
-					/>
-				</Box>
-			))}
+			{!fullscreen &&
+				visibleInFlight.map(([callId, { toolName, startTime, stdout, args }]) => (
+					<Box key={callId} marginBottom={1}>
+						<ToolCallCard
+							toolName={toolName}
+							startTime={startTime}
+							stdout={stdout}
+							argsSummary={args ? summarizeToolArgs(toolName, args) : undefined}
+							terminalColumns={termColumns}
+							maxStdoutRows={computeStdoutRowBudget(termRows, visibleInFlight.length)}
+						/>
+					</Box>
+				))}
 
 			{/* Processing indicator. Gated on DISPLAYED cards, not the raw
 					    in-flight map — during a Yard run every in-flight tool is
@@ -1069,7 +1335,8 @@ export function ChatView({
 					    left no liveness signal at all. A live Yard run labels the
 					    spinner with whole-invocation progress and anchors elapsed
 					    at the run's start. */}
-			{(isProcessing || liveYard) &&
+			{!fullscreen &&
+				(isProcessing || liveYard) &&
 				visibleInFlight.length === 0 &&
 				visibleStreamingInputs.length === 0 && (
 					<Box>
@@ -1136,7 +1403,7 @@ export function ChatView({
 							return handleSubmit(value);
 						}}
 						columns={inputColumns}
-						hasFocus={!overlayCapturingInput}
+						hasFocus={!overlayCapturingInput && !(fullscreen && search !== null)}
 						history={inputHistory}
 						completions={CHAT_SLASH_COMPLETIONS}
 						onPasteImage={handlePasteImage}
@@ -1161,6 +1428,7 @@ export function ChatView({
 					{ keys: "/help", label: "more" },
 					{ keys: "/model", label: "switch model" },
 					{ keys: "/attach", label: "switch thread" },
+					...(fullscreen ? [{ keys: "Ctrl-F", label: "find" }] : []),
 					{ keys: "Esc", label: "clear input" },
 					{ keys: "Ctrl-C", label: "exit" },
 				]}
@@ -1173,15 +1441,27 @@ export function ChatView({
 		// whole screen to them. The viewport state stays mounted for the return.
 		if (!active) return <Box />;
 		const win = viewportWindow(viewport, fullscreenLines, viewportHeight);
+		const paint = (line: TranscriptLine, index: number): string => {
+			const selected = selection ? selectionRangeOnLine(selection, index) : null;
+			if (selected) return applyHighlights(line.text, [{ ...selected, style: "selection" }]);
+			const lineMatches = matchesByLine.get(index);
+			if (lineMatches) {
+				return applyHighlights(line.text, searchHighlightRanges(lineMatches, activeMatch));
+			}
+			return line.text;
+		};
 		return (
 			<Box flexDirection="column" height={frameRows} overflow="hidden">
 				<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
-					{win.visible.map((line, i) => (
-						// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-						<Text key={win.top + i} wrap="truncate">
-							{line.text.length > 0 ? line.text : " "}
-						</Text>
-					))}
+					{win.visible.map((line, i) => {
+						const text = paint(line, win.top + i);
+						return (
+							// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
+							<Text key={win.top + i} wrap="truncate">
+								{text.length > 0 ? text : " "}
+							</Text>
+						);
+					})}
 				</Box>
 				<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
 					{!win.pinned && (
@@ -1189,6 +1469,33 @@ export function ChatView({
 							↓ {win.linesBelow} more line{win.linesBelow === 1 ? "" : "s"} · End or Alt+G to follow
 						</Text>
 					)}
+					{search && (
+						<Box>
+							<Text color={tokens.commandHighlight}>Find: </Text>
+							<Text>{search.query}</Text>
+							<Text inverse> </Text>
+							<Text dimColor>
+								{"  "}
+								{formatMatchCount(activeMatch, searchMatches.length)} · Enter next · Shift+Enter
+								prev · Esc close
+							</Text>
+						</Box>
+					)}
+					{/* Fixed one-row activity slot: a copy confirmation, else the
+					    processing spinner, else blank. Always one row, so the
+					    viewport height never changes as a turn starts or ends. */}
+					<Box height={1}>
+						{copyNotice ? (
+							<Text color={tokens.systemStripe}>{copyNotice}</Text>
+						) : isProcessing || liveYard ? (
+							<Spinner
+								label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
+								startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
+							/>
+						) : (
+							<Text> </Text>
+						)}
+					</Box>
 					{dynamicArea}
 				</Box>
 			</Box>

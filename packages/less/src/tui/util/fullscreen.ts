@@ -21,17 +21,22 @@ import {
 	viewportAtTop,
 } from "./viewport";
 
-/** Enter the alternate screen, then enable button tracking with SGR (1006) encoding. */
-export const ENTER_FULLSCREEN = "\u001B[?1049h\u001B[?1000h\u001B[?1006h";
+/**
+ * Enter the alternate screen, then enable button tracking (1000), button-motion
+ * tracking for drag-to-select (1002, #395), and SGR (1006) encoding.
+ */
+export const ENTER_FULLSCREEN = "\u001B[?1049h\u001B[?1000h\u001B[?1002h\u001B[?1006h";
 /** Reverse of {@link ENTER_FULLSCREEN}, in reverse order. */
-export const EXIT_FULLSCREEN = "\u001B[?1006l\u001B[?1000l\u001B[?1049l";
+export const EXIT_FULLSCREEN = "\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?1049l";
 
 /** Lines moved per mouse-wheel tick. */
 export const WHEEL_SCROLL_LINES = 3;
 
 export type SgrMouseEvent =
 	| { kind: "wheel"; direction: "up" | "down"; x: number; y: number }
-	| { kind: "button"; button: number; x: number; y: number; release: boolean };
+	| { kind: "button"; button: number; x: number; y: number; release: boolean }
+	/** Pointer motion with `button` held (bit 32 of the report; 3 = no button). */
+	| { kind: "drag"; button: number; x: number; y: number };
 
 // ESC is optional: some input paths hand the sequence over with the leading
 // ESC already consumed (TextInput's legacy `[<` filter guards the same case).
@@ -44,8 +49,9 @@ const SGR_MOUSE_RE = /^(?:\u001B)?\[<(\d+);(\d+);(\d+)([Mm])/;
  * paste that happens to contain `[<`) never parses as mouse input.
  *
  * Wheel reports set bit 64 of the button code; the low two bits pick the
- * direction (0 up, 1 down). Modifier bits (4 shift, 8 meta, 16 ctrl) are
- * masked off so Shift+wheel still scrolls.
+ * direction (0 up, 1 down). Motion reports (button-motion tracking, 1002)
+ * set bit 32 and keep the held button in the low two bits. Modifier bits
+ * (4 shift, 8 meta, 16 ctrl) are masked off so Shift+wheel still scrolls.
  */
 export function parseSgrMouse(input: string): SgrMouseEvent[] | null {
 	if (input.length === 0) return null;
@@ -60,6 +66,8 @@ export function parseSgrMouse(input: string): SgrMouseEvent[] | null {
 		const base = code & ~(4 | 8 | 16);
 		if ((base & 64) !== 0 && (base & 3) <= 1) {
 			events.push({ kind: "wheel", direction: (base & 3) === 0 ? "up" : "down", x, y });
+		} else if ((base & 32) !== 0 && (base & 64) === 0) {
+			events.push({ kind: "drag", button: base & 3, x, y });
 		} else {
 			events.push({ kind: "button", button: base, x, y, release: match[4] === "m" });
 		}
@@ -116,14 +124,30 @@ export function classifyScrollKey(input: string, key: ScrollKeyLike): ScrollActi
 	return null;
 }
 
+/** Ctrl+F opens in-transcript search (#397). */
+export function isSearchKey(input: string, key: ScrollKeyLike): boolean {
+	return Boolean(key.ctrl) && !key.meta && input === "f";
+}
+
+/** Alt+y copies the last assistant message (#395). */
+export function isYankKey(input: string, key: ScrollKeyLike): boolean {
+	return Boolean(key.meta) && !key.ctrl && input === "y";
+}
+
 /**
  * Whether fullscreen owns this keypress — TextInput's `shouldIgnoreInput`
  * predicate in fullscreen mode, so a wheel tick or scroll chord never edits
- * the draft. Non-wheel mouse reports (clicks) are claimed too: with tracking
- * on they would otherwise leak into the input as text.
+ * the draft. Non-wheel mouse reports (clicks, drags) are claimed too: with
+ * tracking on they would otherwise leak into the input as text. Ctrl+F
+ * (search) and Alt+y (yank) belong to the viewport as well.
  */
 export function isFullscreenReservedInput(input: string, key: ScrollKeyLike): boolean {
-	return parseSgrMouse(input) !== null || classifyScrollKey(input, key) !== null;
+	return (
+		parseSgrMouse(input) !== null ||
+		classifyScrollKey(input, key) !== null ||
+		isSearchKey(input, key) ||
+		isYankKey(input, key)
+	);
 }
 
 export interface FullscreenTerminalController {
