@@ -15,6 +15,13 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { LOWBOX_EMBEDDED_HELPER, LOWBOX_HELPER_HASH } from "../_lowbox/embedded";
 import {
+	type CredentialBroker,
+	protectedGitConfigPath,
+	resolveAllowedHosts,
+	startCredentialBroker,
+} from "./git-credential-broker";
+import { buildLowboxEnv } from "./git-credential-env";
+import {
 	computeGitProtectedPaths,
 	type ResolvedSandboxConfig,
 	type SandboxSpawnResult,
@@ -355,7 +362,23 @@ export function parseLowboxFailure(line: string): LowboxFailure | null {
 
 type SpawnLowboxOptions = {
 	spawn?: typeof spawn;
+	/** Test seam: allowed https credential hosts read from the pinned repo config file. */
+	resolveCredentialHosts?: (configPath: string) => Promise<ReadonlySet<string>>;
+	/** Test seam: start the host-side credential broker. */
+	startBroker?: typeof startCredentialBroker;
 };
+
+const CREDENTIAL_HOSTS_TTL_MS = 10_000;
+const credentialHostsCache = new Map<string, { at: number; hosts: Promise<ReadonlySet<string>> }>();
+
+/** Allowed https remote hosts from `configPath`, cached briefly so back-to-back commands skip host git. */
+function cachedCredentialHosts(configPath: string): Promise<ReadonlySet<string>> {
+	const hit = credentialHostsCache.get(configPath);
+	if (hit && Date.now() - hit.at < CREDENTIAL_HOSTS_TTL_MS) return hit.hosts;
+	const hosts = resolveAllowedHosts(configPath).catch(() => new Set<string>());
+	credentialHostsCache.set(configPath, { at: Date.now(), hosts });
+	return hosts;
+}
 
 function isWindowsPowerShell51(shell: ResolvedShell): boolean {
 	return /(^|[\\/])powershell(\.exe)?$/i.test(shell.command);
@@ -422,25 +445,56 @@ export async function spawnLowbox(
 ): Promise<SandboxSpawnResult> {
 	const helper = resolveLowboxHelperPath();
 	const controlFd = 3;
-	const child = (options.spawn ?? spawn)(
-		helper,
-		buildLowboxArgs(
-			command,
+	// #414: git inside the lowbox gets credentials only through the get-only host broker,
+	// scoped to the https remotes in the pinned repo config (session-start commondir, read
+	// with --file/--no-includes so a sandbox-written .git/commondir cannot redirect it).
+	const allowedHosts = await (options.resolveCredentialHosts ?? cachedCredentialHosts)(
+		protectedGitConfigPath(policyCwd, cfg.gitWorktreeMetadata?.commondir),
+	);
+	let broker: CredentialBroker | undefined;
+	if (allowedHosts.size > 0) {
+		try {
+			broker = await (options.startBroker ?? startCredentialBroker)({ allowed: allowedHosts });
+		} catch (error) {
+			console.error(
+				`[boundless] git credential broker unavailable: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	let brokerClosed = false;
+	const closeBroker = () => {
+		if (brokerClosed || !broker) return;
+		brokerClosed = true;
+		void broker.close();
+	};
+	const args = buildLowboxArgs(
+		command,
+		cwd,
+		policyCwd,
+		shell,
+		cfg,
+		process.env.TEMP ?? cwd,
+		String(controlFd),
+		testNamespace,
+		cfg.lowboxReadonlyRoots,
+	);
+	if (broker) args.push("--credential-broker", broker.pipeName);
+	// Git runs the credential-helper client (this helper exe) inside the lowbox.
+	args.push("--readonly", dirname(helper));
+	let child: ReturnType<typeof spawn>;
+	try {
+		child = (options.spawn ?? spawn)(helper, args, {
 			cwd,
-			policyCwd,
-			shell,
-			cfg,
-			process.env.TEMP ?? cwd,
-			String(controlFd),
-			testNamespace,
-			cfg.lowboxReadonlyRoots,
-		),
-		{
-			cwd,
+			env: buildLowboxEnv(undefined, { helperPath: helper }),
 			stdio: ["ignore", "pipe", "pipe", "pipe"],
 			windowsHide: true,
-		},
-	);
+		});
+	} catch (error) {
+		closeBroker();
+		throw error;
+	}
+	child.once("close", closeBroker);
+	child.once("error", closeBroker);
 	// Bun 1.4.5 on Windows starts a 4-fd stdio child synchronously (pid is set on
 	// return) and never emits 'spawn' under `bun test`; only wait for the event
 	// when no pid exists yet. See docs/gotchas.md.
@@ -535,7 +589,10 @@ export async function spawnLowbox(
 			);
 		}
 	});
-	const readyResult = await ready;
+	const readyResult = await ready.catch((error: unknown) => {
+		closeBroker();
+		throw error;
+	});
 	const toWeb = (stream: NodeJS.ReadableStream | null): ReadableStream<Uint8Array> | null =>
 		stream ? (Readable.toWeb(stream as Readable) as unknown as ReadableStream<Uint8Array>) : null;
 	return {
@@ -545,6 +602,9 @@ export async function spawnLowbox(
 			: toWeb(child.stderr),
 		exited,
 		pid: readyResult.pid,
-		kill: () => child.kill(),
+		kill: () => {
+			child.kill();
+			closeBroker();
+		},
 	};
 }

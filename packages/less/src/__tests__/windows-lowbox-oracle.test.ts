@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { kill } from "node:process";
 import { createBashTool } from "../tools/bash";
-import { userPathReadonlyRoots } from "../tools/lowbox-runtime";
+import {
+	protectedGitConfigPath,
+	resolveAllowedHosts,
+	startCredentialBroker,
+} from "../tools/git-credential-broker";
+import { spawnLowbox, userPathReadonlyRoots } from "../tools/lowbox-runtime";
 import { type ResolvedSandboxConfig, resolveSandboxConfig } from "../tools/sandbox-policy";
 import { resolveShell } from "../tools/shell";
 
@@ -2424,6 +2429,110 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 			expect(journals.status, journals.stderr).toBe(0);
 			expect(journals.count, "cancellation left an authority journal").toBe(0);
 			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it("brokers get-only git credentials for configured https remotes inside the lowbox (#414)", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-cred-${runId}`);
+		// TEMP is a writable root, so probe confinement under the profile instead.
+		const outside = join(process.env.USERPROFILE ?? "C:\\", `.bound-lowbox-cred-out-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		expect(spawnSync("git", ["init", "-q", cwd], { windowsHide: true }).status).toBe(0);
+		expect(
+			spawnSync("git", ["-C", cwd, "remote", "add", "origin", "https://allowed.example/x.git"], {
+				windowsHide: true,
+			}).status,
+		).toBe(0);
+		const forwarded: string[] = [];
+		let hostPipe = "";
+		const previousHostPipe = process.env.BOUND_TEST_HOST_PIPE;
+		try {
+			const allowed = await resolveAllowedHosts(protectedGitConfigPath(cwd));
+			expect([...allowed]).toEqual(["https://allowed.example"]);
+			const sandbox = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				cwd,
+			);
+			// Feed git through cmd redirection: PowerShell pipes re-encode and add CRLF/BOM noise.
+			const write = (name: string, body: string) =>
+				`[IO.File]::WriteAllText("$PWD\\${name}", "${body.replace(/\n/g, "`n")}")`;
+			const git = (verb: string, name: string) => `cmd /c "git credential ${verb} < ${name}"`;
+			const command = [
+				write("ok.req", "protocol=https\nhost=allowed.example\n"),
+				write("evil.req", "protocol=https\nhost=evil.example\n"),
+				write("store.req", "protocol=https\nhost=allowed.example\nusername=u\npassword=stored\n"),
+				git("fill", "ok.req"),
+				'"ALLOWED_EXIT=$LASTEXITCODE"',
+				`${git("fill", "evil.req")} 2>&1 | Out-Null`,
+				'"EVIL_EXIT=$LASTEXITCODE"',
+				git("approve", "store.req"),
+				'"APPROVE_EXIT=$LASTEXITCODE"',
+				git("reject", "store.req"),
+				'"REJECT_EXIT=$LASTEXITCODE"',
+				"try { $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', $env:BOUND_TEST_HOST_PIPE, 'InOut'); $c.Connect(2000); 'HOSTPIPE=OPEN' } catch { 'HOSTPIPE=DENIED' }",
+				`try { Set-Content -LiteralPath '${join(outside, "x.txt")}' -Value x -ErrorAction Stop; 'OUTSIDE=WROTE' } catch { 'OUTSIDE=DENIED' }`,
+				"try { Add-Content -LiteralPath '.git\\config' -Value '#x' -ErrorAction Stop; 'GITCONFIG=WROTE' } catch { 'GITCONFIG=DENIED' }",
+				"try { Set-Content -LiteralPath '.git\\hooks\\pre-commit' -Value x -ErrorAction Stop; 'HOOKS=WROTE' } catch { 'HOOKS=DENIED' }",
+				'try { New-Item -ItemType Directory -Force evilcommon | Out-Null; Set-Content -LiteralPath \'evilcommon\\config\' -Value "[remote `"x`"]`n`turl = https://evil.example/r`n[credential]`n`thelper = !echo pwned" -ErrorAction Stop; [IO.File]::WriteAllText("$PWD\\.git\\commondir", "$PWD\\evilcommon"); \'COMMONDIR=WROTE\' } catch { \'COMMONDIR=DENIED\' }',
+			].join("; ");
+			const result = await spawnLowbox(command, cwd, cwd, resolveShell(undefined), sandbox, runId, {
+				resolveCredentialHosts: async () => allowed,
+				startBroker: async (options) => {
+					const broker = await startCredentialBroker({
+						...options,
+						forward: async (request) => {
+							forwarded.push(
+								`${request.verb}:${request.attributes.map(([k, v]) => `${k}=${v}`).join(",")}`,
+							);
+							return "protocol=https\nhost=allowed.example\nusername=u\npassword=s3cret\n";
+						},
+					});
+					hostPipe = broker.pipeName.replace(/^\\\\\.\\pipe\\/, "");
+					process.env.BOUND_TEST_HOST_PIPE = hostPipe;
+					return broker;
+				},
+			});
+			const [text, stderr] = await Promise.all([
+				new Response(result.stdout).text(),
+				new Response(result.stderr).text(),
+			]);
+			await result.exited;
+			const lines = new Set(text.split(/\r?\n/).map((line) => line.trim()));
+			const diag = `${text}\n${stderr}\nforwarded=${JSON.stringify(forwarded)}`;
+			expect(hostPipe, diag).not.toBe("");
+			// (a) allowed host: the host broker answers inside the AppContainer with network blocked.
+			expect(lines.has("password=s3cret"), diag).toBe(true);
+			expect(lines.has("ALLOWED_EXIT=0"), diag).toBe(true);
+			// (b) disallowed host: no password, nonzero exit, no prompt.
+			expect(lines.has("EVIL_EXIT=0"), diag).toBe(false);
+			expect(text.match(/password=/g)?.length, diag).toBe(1);
+			// (c) store/erase succeed locally and never reach the host.
+			expect(lines.has("APPROVE_EXIT=0"), diag).toBe(true);
+			expect(lines.has("REJECT_EXIT=0"), diag).toBe(true);
+			expect(forwarded, diag).toEqual(["get:protocol=https,host=allowed.example"]);
+			// The host broker pipe itself is unreachable from the AppContainer.
+			expect(lines.has("HOSTPIPE=DENIED"), diag).toBe(true);
+			// (d) write confinement and the .git/config / .git/hooks pins stay intact.
+			expect(lines.has("OUTSIDE=DENIED"), diag).toBe(true);
+			expect(lines.has("GITCONFIG=DENIED"), diag).toBe(true);
+			expect(lines.has("HOOKS=DENIED"), diag).toBe(true);
+			expect(existsSync(join(outside, "x.txt"))).toBe(false);
+			// (e) a sandbox-written .git/commondir cannot widen the allowlist on the next command.
+			if (lines.has("COMMONDIR=WROTE")) {
+				const after = await resolveAllowedHosts(
+					protectedGitConfigPath(cwd, sandbox.gitWorktreeMetadata?.commondir),
+				);
+				expect([...after], diag).toEqual(["https://allowed.example"]);
+			}
+		} finally {
+			if (previousHostPipe === undefined) delete process.env.BOUND_TEST_HOST_PIPE;
+			else process.env.BOUND_TEST_HOST_PIPE = previousHostPipe;
+			await removeFixtureAfterHandlesClose(cwd);
+			rmSync(outside, { recursive: true, force: true });
 		}
 	});
 });

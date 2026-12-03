@@ -504,6 +504,10 @@ bool parseInheritedHandle(const std::wstring& value, HANDLE& handle) {
 	return true;
 }
 
+// Host-side credential broker pipe (served by boundless, default DACL: AppContainers cannot open it).
+// When set, spawn creates a per-command AppContainer-facing pipe and proxies to it (#414).
+std::wstring credentialBrokerPipe;
+
 bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd,
 	std::wstring& shell, std::wstring& shellFlag, std::wstring& command, std::wstring& network,
 	std::vector<std::wstring>& writable, std::vector<std::wstring>& gitProtected,
@@ -525,6 +529,7 @@ bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd
 		else if (flag == L"--readonly") readonly.push_back(value);
 		else if (flag == L"--shell-arg") shellArgs.push_back(value);
 		else if (flag == L"--test-namespace") namespaceValue = value;
+		else if (flag == L"--credential-broker") credentialBrokerPipe = value;
 		else return false;
 	}
 	return control != INVALID_HANDLE_VALUE && !cwd.empty() && !shell.empty() && !shellFlag.empty() &&
@@ -3372,7 +3377,196 @@ std::string missingGrantsJson() {
 	return out + "]";
 }
 
+// ---- Git credential broker (#414) ----
+// Requests are `key=value` lines terminated by a blank line; replies end at EOF.
+constexpr DWORD CREDENTIAL_REQUEST_CAP = 16 * 1024;
+constexpr DWORD CREDENTIAL_REPLY_CAP = 64 * 1024;
+constexpr DWORD CREDENTIAL_TIMEOUT_MS = 30000;
+
+bool hasRequestTerminator(const std::string& data) {
+	return data.find("\n\n") != std::string::npos;
+}
+
+// Reads until a blank-line terminator, EOF, or the cap. Returns false on overflow.
+bool readCredentialRequest(HANDLE pipe, std::string& out) {
+	char buffer[4096];
+	while (!hasRequestTerminator(out)) {
+		DWORD got = 0;
+		if (!ReadFile(pipe, buffer, sizeof(buffer), &got, nullptr) || got == 0) break;
+		out.append(buffer, got);
+		if (out.size() > CREDENTIAL_REQUEST_CAP) return false;
+	}
+	return hasRequestTerminator(out);
+}
+
+void readUntilEof(HANDLE handle, std::string& out, DWORD cap) {
+	char buffer[4096];
+	for (;;) {
+		DWORD got = 0;
+		if (!ReadFile(handle, buffer, sizeof(buffer), &got, nullptr) || got == 0) return;
+		if (out.size() + got > cap) return;
+		out.append(buffer, got);
+	}
+}
+
+bool writeAll(HANDLE handle, const std::string& data) {
+	size_t offset = 0;
+	while (offset < data.size()) {
+		DWORD wrote = 0;
+		if (!WriteFile(handle, data.data() + offset, static_cast<DWORD>(data.size() - offset), &wrote,
+			nullptr) || wrote == 0)
+			return false;
+		offset += wrote;
+	}
+	return true;
+}
+
+HANDLE openPipeClient(const std::wstring& name) {
+	for (int attempt = 0; attempt < 50; ++attempt) {
+		HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+			nullptr);
+		if (pipe != INVALID_HANDLE_VALUE) return pipe;
+		if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
+		WaitNamedPipeW(name.c_str(), 200);
+	}
+	return INVALID_HANDLE_VALUE;
+}
+
+// `bound-lowbox credential-helper <op>`: git's credential helper inside the lowbox. Only `get`
+// contacts the broker; store/erase are accepted and ignored so git never errors on them.
+int runCredentialHelper(const std::wstring& op) {
+	if (op != L"get") return 0;
+	wchar_t pipeName[512]{};
+	const DWORD length = GetEnvironmentVariableW(L"BOUND_CREDENTIAL_PIPE", pipeName, 512);
+	if (length == 0 || length >= 512) return 1;
+	std::string request;
+	readUntilEof(GetStdHandle(STD_INPUT_HANDLE), request, CREDENTIAL_REQUEST_CAP);
+	std::string normalized;
+	for (char ch : request)
+		if (ch != '\r') normalized.push_back(ch);
+	while (!normalized.empty() && normalized.back() == '\n') normalized.pop_back();
+	normalized = "bound-op=get\n" + normalized + "\n\n";
+	Handle pipe;
+	pipe.reset(openPipeClient(pipeName));
+	if (pipe.value == INVALID_HANDLE_VALUE) return 1;
+	if (!writeAll(pipe.value, normalized)) return 1;
+	std::string reply;
+	readUntilEof(pipe.value, reply, CREDENTIAL_REPLY_CAP);
+	if (reply.empty()) return 1;
+	return writeAll(GetStdHandle(STD_OUTPUT_HANDLE), reply) ? 0 : 1;
+}
+
+struct CredentialProxy {
+	std::wstring name;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+};
+
+DWORD WINAPI credentialProxyThread(LPVOID raw) {
+	auto* proxy = static_cast<CredentialProxy*>(raw);
+	SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), proxy->descriptor, FALSE};
+	for (;;) {
+		Handle server;
+		server.reset(CreateNamedPipeW(proxy->name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096,
+			CREDENTIAL_TIMEOUT_MS, &attributes));
+		if (server.value == INVALID_HANDLE_VALUE) return 1;
+		if (!ConnectNamedPipe(server.value, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) continue;
+		std::string request;
+		std::string reply;
+		// A stalled sandbox client must not hold the single pipe instance: a watchdog cancels this
+		// thread's blocking I/O once CREDENTIAL_TIMEOUT_MS elapses for the whole exchange.
+		struct Watchdog {
+			HANDLE thread;
+			HANDLE done;
+		} watchdog{nullptr, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+		DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &watchdog.thread, 0, FALSE,
+			DUPLICATE_SAME_ACCESS);
+		HANDLE watcher = (watchdog.done && watchdog.thread)
+			? CreateThread(nullptr, 0,
+				  [](LPVOID p) -> DWORD {
+					  auto* w = static_cast<Watchdog*>(p);
+					  if (WaitForSingleObject(w->done, CREDENTIAL_TIMEOUT_MS) == WAIT_TIMEOUT)
+						  CancelSynchronousIo(w->thread);
+					  return 0;
+				  },
+				  &watchdog, 0, nullptr)
+			: nullptr;
+		if (readCredentialRequest(server.value, request)) {
+			Handle host;
+			host.reset(openPipeClient(credentialBrokerPipe));
+			if (host.value != INVALID_HANDLE_VALUE && writeAll(host.value, request))
+				readUntilEof(host.value, reply, CREDENTIAL_REPLY_CAP);
+		}
+		if (!reply.empty()) writeAll(server.value, reply);
+		if (watchdog.done) SetEvent(watchdog.done);
+		if (watcher) {
+			WaitForSingleObject(watcher, INFINITE);
+			CloseHandle(watcher);
+		}
+		if (watchdog.thread) CloseHandle(watchdog.thread);
+		if (watchdog.done) CloseHandle(watchdog.done);
+		if (!reply.empty()) writeAll(server.value, reply);
+		FlushFileBuffers(server.value);
+		DisconnectNamedPipe(server.value);
+	}
+}
+
+// Creates \\.\pipe\bound-cred-<random> whose DACL grants only the current user and this
+// command's AppContainer SID, exports its name to the child, and proxies each connection to the
+// host broker. Returns false (child gets no BOUND_CREDENTIAL_PIPE) on any failure.
+bool startCredentialProxy(PSID appContainerSid) {
+	SetEnvironmentVariableW(L"BOUND_CREDENTIAL_PIPE", nullptr);
+	if (credentialBrokerPipe.empty() || !appContainerSid) return false;
+	HANDLE token = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+	std::vector<unsigned char> userBuffer(256);
+	DWORD needed = 0;
+	const BOOL gotUser = GetTokenInformation(token, TokenUser, userBuffer.data(),
+		static_cast<DWORD>(userBuffer.size()), &needed);
+	CloseHandle(token);
+	if (!gotUser) return false;
+	LPWSTR userText = nullptr;
+	LPWSTR containerText = nullptr;
+	if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(userBuffer.data())->User.Sid, &userText))
+		return false;
+	if (!ConvertSidToStringSidW(appContainerSid, &containerText)) {
+		LocalFree(userText);
+		return false;
+	}
+	// GRGW for the AppContainer; the low-integrity mandatory label lets the lowbox token write.
+	const std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(userText) + L")(A;;GRGW;;;" +
+		std::wstring(containerText) + L")S:(ML;;NW;;;LW)";
+	LocalFree(userText);
+	LocalFree(containerText);
+	auto* proxy = new CredentialProxy();
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+		&proxy->descriptor, nullptr)) {
+		delete proxy;
+		return false;
+	}
+	unsigned char random[16]{};
+	if (BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+		LocalFree(proxy->descriptor);
+		delete proxy;
+		return false;
+	}
+	wchar_t hex[33]{};
+	for (int i = 0; i < 16; ++i) swprintf(hex + i * 2, 3, L"%02x", random[i]);
+	proxy->name = std::wstring(L"\\\\.\\pipe\\bound-cred-") + hex;
+	HANDLE thread = CreateThread(nullptr, 0, credentialProxyThread, proxy, 0, nullptr);
+	if (!thread) {
+		LocalFree(proxy->descriptor);
+		delete proxy;
+		return false;
+	}
+	CloseHandle(thread);
+	// The proxy lives until this helper exits, which is after the child exits.
+	SetEnvironmentVariableW(L"BOUND_CREDENTIAL_PIPE", proxy->name.c_str());
+	return true;
+}
+
 int wmain(int argc, wchar_t** argv) {
+	if (argc == 3 && std::wstring(argv[1]) == L"credential-helper") return runCredentialHelper(argv[2]);
 	const int posixExit = lowbox_posix::maybeDispatchPosixTool(argc, argv);
 	if (posixExit >= 0) return posixExit;
 	// Test-only descendant used by the mandatory Windows oracle. Keeping this in
@@ -3629,6 +3823,9 @@ int wmain(int argc, wchar_t** argv) {
 		} else {
 			missingGrants.push_back(L"posix-shim");
 		}
+	}
+	if (!credentialBrokerPipe.empty() && !startCredentialProxy(profile.sid)) {
+		missingGrants.push_back(L"credential-broker");
 	}
 	Handle stdoutRead, stdoutWrite, stderrRead, stderrWrite, stdinNull;
 	if (!makePipe(stdoutRead, stdoutWrite) || !makePipe(stderrRead, stderrWrite)) {
