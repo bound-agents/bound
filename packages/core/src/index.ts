@@ -28,19 +28,29 @@ export {
 	resolveRelayConfig,
 } from "./config-loader";
 export {
+	BUCKET_DIGEST_MAX_AGE_MS,
+	type BucketScopeCursor,
 	type ConsistencyDiff,
 	type ConsistencyEntry,
 	compareAllTables,
+	computeTableBucketDigests,
 	computeTableStateDigest,
 	countUnsyncableLocalOnly,
 	getBackfillableEntriesSorted,
 	getBackfillablePksSorted,
+	getBucketScopePage,
 	getLocalPksSorted,
+	isBucketDigestSummary,
+	isBucketScope,
+	isTableBucketDigests,
 	isTableStateDigest,
 	mergeDiffEntries,
 	mergeDiffPks,
+	mismatchedBuckets,
+	summarizeBucketDigests,
 	syncableRowPredicate,
 	syncableWhereClause,
+	type TableBucketDigests,
 	type TableDiff,
 	type TableStateDigest,
 } from "./consistency";
@@ -160,6 +170,7 @@ export {
 	recordTurnRelayMetrics,
 } from "./relay-metrics";
 export * from "./repositories";
+export { computePkBucket, TABLE_DIGEST_BUCKET_COUNT } from "./row-buckets";
 export {
 	type CachedRowStateHashes,
 	computeRowStateHash,

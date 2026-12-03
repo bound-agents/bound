@@ -245,6 +245,7 @@ export const BOUND_TABLE_COLUMNS = {
 		pk: "text",
 		state_hash: "text",
 		hashed_at: "text",
+		bucket: "integer",
 	},
 	rss_feeds: {
 		id: "text",
@@ -304,6 +305,13 @@ export const BOUND_TABLE_COLUMNS = {
 		last_confirmed: "text",
 		last_sync_at: "text?",
 		sync_errors: "integer?",
+	},
+	table_bucket_digests: {
+		table_name: "text",
+		bucket: "integer",
+		digest: "text",
+		row_count: "integer",
+		computed_at: "text",
 	},
 	tasks: {
 		id: "text",

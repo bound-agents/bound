@@ -19,7 +19,10 @@ function until(description: string, isReady: () => boolean): Promise<boolean> {
 type TransportInternals = {
 	backfillRunning: boolean;
 	lastBackfillAt: number;
-	computeLocalTableDigests: (tables: readonly string[]) => Map<string, string>;
+	computeLocalTableDigests: (
+		tables: readonly string[],
+		includeV1: boolean,
+	) => { digests: Map<string, string>; bucketDigests: Map<string, string[]> };
 	handleConsistencyRequest: (peerSiteId: string, payload: Record<string, unknown>) => void;
 	handleConsistencyResponse: (payload: ConsistencyResponsePayload) => void;
 };
@@ -132,7 +135,7 @@ describe("consistency table digest short-circuit (#248)", () => {
 	it("an old spoke without digests gets the full row stream and converges", async () => {
 		const transport = cluster.spokes[0].wsTransport;
 		const spoke = internals(transport);
-		spoke.computeLocalTableDigests = () => new Map();
+		spoke.computeLocalTableDigests = () => ({ digests: new Map(), bucketDigests: new Map() });
 		const { result, frames } = await runBackfill();
 		expect(frames.some((frame) => frame.digest_match === true)).toBe(false);
 		const memory = frames.find((frame) => frame.table === "semantic_memory");
@@ -158,11 +161,11 @@ describe("consistency table digest short-circuit (#248)", () => {
 		const transport = cluster.spokes[0].wsTransport;
 		const spoke = internals(transport);
 		const real = spoke.computeLocalTableDigests.bind(transport);
-		spoke.computeLocalTableDigests = (tables) => {
-			const digests = real(tables);
-			digests.set("semantic_memory", "not-a-digest");
-			digests.set("messages", `v1:${"0".repeat(64)}`);
-			return digests;
+		spoke.computeLocalTableDigests = (tables, includeV1) => {
+			const local = real(tables, includeV1);
+			local.digests.set("semantic_memory", "not-a-digest");
+			local.digests.set("messages", `v1:${"0".repeat(64)}`);
+			return local;
 		};
 		const { result, frames } = await runBackfill();
 		const rowTables = frames.filter((frame) => frame.digest_match !== true).map((f) => f.table);

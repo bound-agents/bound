@@ -71,16 +71,17 @@ describe("Database Schema", () => {
 		expect(tableNames).not.toContain("dispatch_queue");
 
 		// FTS5 virtual table + its shadow tables
-		// Exactly 35 tables (29 base after dispatch_queue retired and snapshot_applied_rows added;
+		// Exactly 36 tables (29 base after dispatch_queue retired and snapshot_applied_rows added;
 		// after relay_outbox/relay_inbox retired at release N+1, mcp_auth_challenges added at
 		// MCP OAuth slice 1, routing preferences split into model_routing_rules/route_drains/model_aliases
 		// at routing slice 3, incl. local-only durable_work, local_flags,
-		// row_state_hashes cache, snapshot_applied_rows, + 1 FTS5 virtual + 5 FTS5 shadow)
-		expect(tables.length).toBe(35);
+		// row_state_hashes cache, table_bucket_digests cache (#410), snapshot_applied_rows,
+		// + 1 FTS5 virtual + 5 FTS5 shadow)
+		expect(tables.length).toBe(36);
 
 		// 29 base tables + FTS5 virtual table + 5 FTS5 shadow tables = 35
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(30); // 29 base + 1 FTS5 virtual table
+		expect(baseTables.length).toBe(31); // 30 base (incl. table_bucket_digests, #410) + 1 FTS5 virtual table
 
 		db.close();
 	});
@@ -289,8 +290,8 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		// Exactly 35 tables (29 base + 1 FTS5 virtual + 5 FTS5 shadow)
-		expect(tables.length).toBe(35);
+		// Exactly 36 tables (30 base + 1 FTS5 virtual + 5 FTS5 shadow)
+		expect(tables.length).toBe(36);
 
 		db.close();
 	});

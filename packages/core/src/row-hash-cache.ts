@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createLogger, type SyncedTableName } from "@bound/shared";
 import { CryptoHasher } from "bun";
 import { getPkColumn, validateColumnName } from "./change-log.js";
+import { computePkBucket } from "./row-buckets.js";
 
 const HASH_EXCLUDED_COLUMNS = new Set(["modified_at"]);
 /**
@@ -102,11 +103,16 @@ export interface CachedRowStateHashes {
  * Resolve state hashes for a page without scanning its table. Cache misses alone
  * select full rows and are populated before the surrounding consistency exchange
  * observes the returned map.
+ *
+ * With `bucket`, every requested PK must belong to that digest bucket (#410):
+ * the cache is then read through the `(table_name, bucket, pk)` index instead
+ * of a PK range, which for a hash-spread bucket would span the whole table.
  */
 export function getCachedRowStateHashes(
 	db: Database,
 	table: SyncedTableName,
 	pks: readonly string[],
+	bucket?: number,
 ): CachedRowStateHashes {
 	if (pks.length === 0) return { hashes: new Map(), cacheHitCount: 0, cacheMissCount: 0 };
 	const uniquePks = [...new Set(pks)];
@@ -141,12 +147,21 @@ export function getCachedRowStateHashes(
 	}
 	const resolve = db.transaction(() => {
 		const requested = new Set(uniquePks);
-		const [firstPk, lastPk] = utf8Range(uniquePks);
-		const cached = db
-			.query(
-				"SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND pk >= ? AND pk <= ? ORDER BY pk ASC",
-			)
-			.all(table, firstPk, lastPk) as Array<{ pk: string; state_hash: string }>;
+		let cached: Array<{ pk: string; state_hash: string }>;
+		if (bucket === undefined) {
+			const [firstPk, lastPk] = utf8Range(uniquePks);
+			cached = db
+				.query(
+					"SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND pk >= ? AND pk <= ? ORDER BY pk ASC",
+				)
+				.all(table, firstPk, lastPk) as Array<{ pk: string; state_hash: string }>;
+		} else {
+			cached = db
+				.query(
+					"SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND bucket = ? ORDER BY pk ASC",
+				)
+				.all(table, bucket) as Array<{ pk: string; state_hash: string }>;
+		}
 		for (const row of cached) {
 			if (!requested.has(row.pk)) continue;
 			const hash = decodeCachedHash(table, row.state_hash);
@@ -166,8 +181,14 @@ export function getCachedRowStateHashes(
 				const stateHash = computeRowStateHash(row, table);
 				hashes.set(pk, stateHash);
 				db.run(
-					"INSERT INTO row_state_hashes (table_name, pk, state_hash, hashed_at) VALUES (?, ?, ?, ?) ON CONFLICT(table_name, pk) DO UPDATE SET state_hash = excluded.state_hash, hashed_at = excluded.hashed_at",
-					[table, pk, encodeCachedHash(table, stateHash), new Date().toISOString()],
+					"INSERT INTO row_state_hashes (table_name, pk, state_hash, hashed_at, bucket) VALUES (?, ?, ?, ?, ?) ON CONFLICT(table_name, pk) DO UPDATE SET state_hash = excluded.state_hash, hashed_at = excluded.hashed_at, bucket = excluded.bucket",
+					[
+						table,
+						pk,
+						encodeCachedHash(table, stateHash),
+						new Date().toISOString(),
+						computePkBucket(pk),
+					],
 				);
 			}
 		}
