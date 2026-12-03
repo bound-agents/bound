@@ -1,127 +1,193 @@
 <script lang="ts">
-	import {
-		Background,
-		BackgroundVariant,
-		Controls,
-		type Edge,
-		MiniMap,
-		type Node,
-		SvelteFlow,
-	} from "@xyflow/svelte";
-	import "@xyflow/svelte/dist/style.css";
 	import { formatYardInspectorValue, formatYardValue } from "@bound/shared/yard-format";
-	import { tick } from "svelte";
 	import { type YardTreeSnapshot, yardProgress } from "../lib/yard-execution";
-	import { yardTreeToFlow } from "../lib/yard-graph";
+	import {
+		buildYardTimeline,
+		formatDuration,
+		type YardTimelineNode,
+		type YardTimelineStatus,
+	} from "../lib/yard-timeline";
 	import YardCodeBlock from "./YardCodeBlock.svelte";
-	import YardFlowNode from "./YardFlowNode.svelte";
 
 	const { tree }: { tree: YardTreeSnapshot } = $props();
-	const flow = $derived(yardTreeToFlow(tree));
-	const nodeTypes = { yard: YardFlowNode, yardGroup: YardFlowNode };
+
+	// Running durations tick once a second while the run is live; terminal runs
+	// render fixed durations from their recorded timestamps.
+	let nowMs = $state(Date.now());
+	$effect(() => {
+		if (tree.phase !== "started") return;
+		nowMs = Date.now();
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
+	});
+
+	const timeline = $derived(buildYardTimeline(tree, nowMs));
 	const heading = $derived(tree.phase === "started" ? "Yard execution" : `Yard ${tree.phase}`);
 	const counts = $derived(yardProgress(tree));
+	const statusText = $derived(
+		tree.phase === "started" ? "Running" : tree.phase === "failed" ? "Failed" : "Complete",
+	);
 	const result = $derived.by(() => {
 		const raw = tree.resultPreview ?? tree.summary;
 		return raw ? formatYardValue(raw) : null;
 	});
-	function formatDetail(key: string, value: unknown) {
-		const raw = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-		return formatYardInspectorValue(raw, key);
-	}
-	const statusText = $derived(
-		tree.phase === "started" ? "Running" : tree.phase === "failed" ? "Failed" : "Complete",
+	const program = $derived(
+		tree.programPreview ??
+			(tree.nodes.find((node) => node.node.kind === "run" && node.parentId === null)?.detail
+				?.program as string | undefined),
 	);
-	const showMiniMap = $derived(flow.nodes.length > 8);
-	// Remount only when topology geometry changes so SvelteFlow's initial fitView observes
-	// the settled layout; phase-only lifecycle updates preserve a reader's pan and zoom.
-	const flowStructure = $derived(
-		flow.nodes
-			.map((node) =>
-				[
-					node.id,
-					node.parentId ?? "",
-					node.position.x,
-					node.position.y,
-					node.width ?? "",
-					node.height ?? "",
-				].join(":"),
-			)
-			.join("|"),
-	);
-	let selectedId = $state<string | null>(null);
-	let triggerId = $state<string | null>(null);
-	let panel = $state<HTMLElement | null>(null);
+	const programLines = $derived(program ? program.split("\n").length : 0);
+
+	let expanded = $state<Set<string>>(new Set());
 	let announcedStatus = $state("");
-	const inspectorId = (nodeId: string) => `yard-inspector-${tree.traceId}-${nodeId}`;
-	const nodeTriggerId = (nodeId: string) => `yard-node-${tree.traceId}-${nodeId}`;
-	const nodes = $derived(
-		flow.nodes.map((node) => ({
-			...node,
-			data: {
-				...node.data,
-				selected: node.id === selectedId,
-				inspectorId: inspectorId(node.id),
-				triggerId: nodeTriggerId(node.id),
-			},
-		})),
-	);
 	const progressStatus = $derived(
 		`Yard execution${tree.phase === "started" ? "" : ` ${tree.phase}`}: ${counts.settled} of ${counts.total} nodes settled; ${counts.running} running; ${counts.failed} failed`,
 	);
 	$effect(() => {
-		if (selectedId && !flow.nodes.some((node) => node.id === selectedId)) {
-			selectedId = null;
-			triggerId = null;
-		}
-	});
-	$effect(() => {
+		const status = progressStatus;
 		const timer = setTimeout(() => {
-			announcedStatus = progressStatus;
+			announcedStatus = status;
 		}, 200);
 		return () => clearTimeout(timer);
 	});
-	$effect(() => {
-		if (!selected) return;
-		const id = inspectorId(selected.id);
-		tick().then(() => {
-			const element = document.getElementById(id);
-			if (element && panel?.contains(element) && selectedId === selected.id) element.focus();
-		});
-	});
-	const selected = $derived(flow.nodes.find((node) => node.id === selectedId) ?? null);
-	function closeInspector() {
-		selectedId = null;
-		const element = triggerId ? document.getElementById(triggerId) : null;
-		if (element instanceof HTMLElement && panel?.contains(element)) element.focus();
-		triggerId = null;
+
+	const detailId = (nodeId: string) => `yard-step-${tree.traceId}-${nodeId}`;
+	function toggle(id: string) {
+		const next = new Set(expanded);
+		if (next.has(id)) next.delete(id);
+		else next.add(id);
+		expanded = next;
 	}
-	function selectNode(event: { node: { id: string }; event?: Event }) {
-		triggerId = nodeTriggerId(event.node.id);
-		selectedId = selectedId === event.node.id ? null : event.node.id;
+	const allExpanded = $derived(
+		timeline.ids.length > 0 && timeline.ids.every((id) => expanded.has(id)),
+	);
+	function toggleAll() {
+		expanded = allExpanded ? new Set() : new Set(timeline.ids);
 	}
-	const miniMapNodeColor = (node: Node) => {
-		switch ((node.data as { kind?: string }).kind) {
-			case "run":
-				return "var(--line-6)";
-			case "tool":
-				return "var(--line-3)";
-			case "inference":
-				return "var(--line-9)";
-			case "aux":
-				return "var(--line-7)";
-			case "group":
-				return "var(--line-4)";
-			default:
-				return "var(--idle)";
-		}
+	function formatSection(key: string, value: string) {
+		return formatYardInspectorValue(value, key === "args" || key === "input" ? "args" : key);
+	}
+
+	const STATUS_LABEL: Record<YardTimelineStatus, string> = {
+		pending: "Pending",
+		running: "Running",
+		ok: "Complete",
+		error: "Failed",
+		cancelled: "Cancelled",
+		settled: "Settled",
+		skipped: "Not run",
 	};
+	const KIND_ICON: Record<YardTimelineNode["kind"], string> = {
+		run: "▣",
+		all: "⫴",
+		sequence: "⇢",
+		aux: "◆",
+		infer: "✦",
+		tool: "⚙",
+		dynamic: "?",
+	};
+	function countLeaves(node: YardTimelineNode): { done: number; total: number } {
+		let done = 0;
+		let total = 0;
+		for (const child of node.children) {
+			if (child.children.length) {
+				const inner = countLeaves(child);
+				done += inner.done;
+				total += inner.total;
+			} else {
+				total++;
+				if (!["pending", "running"].includes(child.status)) done++;
+			}
+		}
+		return { done, total };
+	}
 </script>
 
+{#snippet step(node: YardTimelineNode)}
+	{@const open = expanded.has(node.id)}
+	{@const hasDetail = node.sections.length > 0 || Boolean(node.summary)}
+	{@const container = node.kind === "all" || node.kind === "sequence" || node.kind === "run"}
+	{@const leaves = container ? countLeaves(node) : null}
+	<li
+		class="yard-step kind-{node.kind} status-{node.status}"
+		class:observed={node.observed}
+		data-node-id={node.id}
+		data-kind={node.kind}
+		data-status={node.status}
+	>
+		<div class="step-row">
+			<button
+				type="button"
+				class="step-toggle"
+				aria-expanded={open}
+				aria-controls={detailId(node.id)}
+				onclick={() => toggle(node.id)}
+			>
+				<span class="caret" aria-hidden="true">{open ? "▾" : "▸"}</span>
+				<span class="status-dot" aria-hidden="true"></span>
+				{#if node.ordinal !== undefined}<span class="ordinal mono">{node.ordinal}</span>{/if}
+				<span class="kind-icon" aria-hidden="true">{KIND_ICON[node.kind]}</span>
+				<span class="step-label">{node.label}</span>
+				{#if node.detailLabel}<span class="step-detail-label mono">{node.detailLabel}</span>{/if}
+				{#if node.kind === "all"}<span class="badge mono">×{node.children.length}</span>{/if}
+				{#if leaves && leaves.total && node.kind !== "run"}<span class="badge mono"
+						>{leaves.done}/{leaves.total}</span
+					>{/if}
+				<span class="spacer"></span>
+				<span class="step-status" aria-label={`Status: ${STATUS_LABEL[node.status]}`}
+					>{STATUS_LABEL[node.status]}</span
+				>
+				{#if node.durationMs !== undefined}<span class="badge duration mono"
+						>{formatDuration(node.durationMs)}</span
+					>{/if}
+			</button>
+			{#if node.threadId}
+				<a class="aux-link mono" href={`#/line/${node.threadId}`} title="Open the aux line"
+					>open line ↗</a
+				>
+			{/if}
+		</div>
+		{#if open}
+			<div class="step-detail" id={detailId(node.id)}>
+				{#if !hasDetail}
+					<p class="muted">
+						{node.observed
+							? "No payload was recorded for this step."
+							: "This step has not reported runtime events."}
+					</p>
+				{/if}
+				{#each node.sections as section (section.key)}
+					{@const formatted = formatSection(section.key, section.value)}
+					<div class="detail-field" data-section={section.key}>
+						<div class="detail-heading">
+							<strong>{section.label}</strong><span>{formatted.hint}</span>
+						</div>
+						<YardCodeBlock code={formatted.display} lang={formatted.lang} />
+						{#if formatted.tail}<p class="detail-tail">{formatted.tail}</p>{/if}
+					</div>
+				{/each}
+				{#if node.startedAt || node.finishedAt}
+					<p class="timing mono">
+						{#if node.startedAt}started {new Date(node.startedAt).toLocaleTimeString()}{/if}
+						{#if node.finishedAt}· finished {new Date(node.finishedAt).toLocaleTimeString()}{/if}
+					</p>
+				{/if}
+			</div>
+		{/if}
+		{#if node.children.length}
+			<ol class="step-children" class:parallel={node.kind === "all"}>
+				{#each node.children as child (child.id)}
+					{@render step(child)}
+				{/each}
+			</ol>
+		{/if}
+	</li>
+{/snippet}
+
 <section
-	bind:this={panel}
 	class="yard-execution-panel {tree.phase}"
-	onkeydown={(event) => event.key === "Escape" && selectedId && closeInspector()}
 	aria-labelledby={`yard-title-${tree.traceId}`}
 	data-trace-id={tree.traceId}
 >
@@ -130,73 +196,53 @@
 			<span class="eyebrow" id={`yard-title-${tree.traceId}`}>{heading}</span>
 			<span class="trace mono">trace {tree.traceId.slice(0, 8)}</span>
 		</div>
-		<span class="phase-chip" aria-label={`Execution status: ${statusText}`}
-			><span aria-hidden="true"></span>{statusText}</span
-		>
+		<div class="header-right">
+			{#if timeline.durationMs !== undefined}<span class="elapsed mono"
+					>{formatDuration(timeline.durationMs)}</span
+				>{/if}
+			<span class="phase-chip" aria-label={`Execution status: ${statusText}`}
+				><span aria-hidden="true"></span>{statusText}</span
+			>
+		</div>
 	</header>
 	<div class="progress">
 		<span>{counts.settled}/{counts.total} nodes settled</span>
 		{#if counts.running}<span>{counts.running} running</span>{/if}
 		{#if counts.failed}<span class="failure-count">{counts.failed} failed</span>{/if}
+		{#if timeline.reconstructed}<span class="reconstructed"
+				>reconstructed from program · per-step status not recorded</span
+			>{/if}
+		<span class="spacer"></span>
+		<button type="button" class="link-button" onclick={toggleAll}
+			>{allExpanded ? "Collapse all" : "Expand all"}</button
+		>
 	</div>
 	<p class="sr-only" aria-live="polite" aria-atomic="true">{announcedStatus}</p>
-	<div class="flow-wrap">
-		{#key flowStructure}
-			<SvelteFlow
-				id={`yard-${tree.traceId}`}
-				{nodeTypes}
-				nodes={nodes as Node[]}
-				edges={flow.edges as Edge[]}
-				fitView
-				fitViewOptions={{ padding: 0.28 }}
-				minZoom={0.2}
-				maxZoom={1.5}
-				nodesDraggable={false}
-				nodesConnectable={false}
-				nodesFocusable={false}
-				elementsSelectable={true}
-				onnodeclick={selectNode}
-				onpaneclick={() => selectedId && closeInspector()}
+	{#if program}
+		<details class="yard-program">
+			<summary
+				><span class="result-title"
+					><span class="disclosure-caret" aria-hidden="true">▸</span>Program</span
+				><span class="result-hint">{programLines} {programLines === 1 ? "line" : "lines"}</span
+				></summary
 			>
-				<Background variant={BackgroundVariant.Dots} gap={16} size={1} />
-				<Controls showInteractive={false} />
-				{#if showMiniMap}<MiniMap
-						pannable
-						zoomable
-						nodeColor={miniMapNodeColor}
-						aria-label="Yard graph overview"
-					/>{/if}
-			</SvelteFlow>
-		{/key}
-	</div>
-	{#if selected}
-		<aside
-			id={inspectorId(selected.id)}
-			class="yard-inspector"
-			aria-labelledby={`${inspectorId(selected.id)}-heading`}
-			tabindex="-1"
-		>
-			<div class="inspector-heading">
-				<strong id={`${inspectorId(selected.id)}-heading`}>{selected.data.label}</strong><button
-					onclick={closeInspector}
-					aria-label="Close details">×</button
-				>
-			</div>
-			<p>{selected.data.kind} · {selected.data.phase}</p>
-			{#if selected.data.detail}
-				{#each Object.entries(selected.data.detail) as [key, value]}
-					{@const formatted = formatDetail(key, value)}
-					<div class="detail-field">
-						<div class="detail-heading"><strong>{key}</strong><span>{formatted.hint}</span></div>
-						<YardCodeBlock code={formatted.display} lang={formatted.lang} />
-						{#if formatted.tail}<p class="detail-tail">{formatted.tail}</p>{/if}
-					</div>
-				{/each}
-			{:else if selected.data.summary}<p>{selected.data.summary}</p>{:else}<p>
-					No additional details.
-				</p>{/if}
-		</aside>
+			<YardCodeBlock
+				code={formatYardInspectorValue(program, "program").display}
+				lang="javascript"
+			/>
+		</details>
 	{/if}
+	<ol class="yard-timeline" aria-label="Yard execution steps">
+		{#if timeline.root.children.length}
+			{#each timeline.root.children as child (child.id)}
+				{@render step(child)}
+			{/each}
+		{:else}
+			<li class="empty muted">
+				{tree.phase === "started" ? "Waiting for the first effect…" : "No effects were recorded."}
+			</li>
+		{/if}
+	</ol>
 	{#if result}
 		<footer>
 			<details>
@@ -238,11 +284,16 @@
 		border-bottom: 1px solid var(--rule-soft);
 		background: var(--paper-2);
 	}
-	.title-group {
+	.title-group,
+	.header-right {
 		display: flex;
 		min-width: 0;
 		align-items: baseline;
 		gap: 8px;
+	}
+	.header-right {
+		align-items: center;
+		flex: 0 0 auto;
 	}
 	.eyebrow {
 		font-size: 11px;
@@ -250,7 +301,8 @@
 		letter-spacing: 0.09em;
 		text-transform: uppercase;
 	}
-	.trace {
+	.trace,
+	.elapsed {
 		overflow: hidden;
 		color: var(--ink-2);
 		font-size: 11px;
@@ -277,9 +329,13 @@
 		border-radius: 50%;
 		background: var(--state);
 	}
+	.started .phase-chip span {
+		animation: pulse 1.2s ease-in-out infinite;
+	}
 	.progress {
 		display: flex;
 		flex-wrap: wrap;
+		align-items: center;
 		gap: 4px 12px;
 		padding: 6px 12px;
 		border-bottom: 1px solid var(--rule-soft);
@@ -289,38 +345,185 @@
 	.failure-count {
 		color: var(--err);
 	}
-	.flow-wrap {
-		height: clamp(240px, 38vw, 440px);
-		width: 100%;
+	.reconstructed {
+		font-style: italic;
 	}
-	footer {
+	.spacer {
+		flex: 1 1 auto;
+	}
+	.link-button {
 		padding: 0;
-		border-top: 1px solid var(--rule-soft);
+		border: 0;
+		background: none;
+		color: var(--accent);
+		cursor: pointer;
+		font: inherit;
+		text-decoration: underline;
 	}
-	.yard-inspector {
+	.yard-program {
+		border-bottom: 1px solid var(--rule-soft);
+	}
+	.yard-timeline,
+	.step-children {
 		margin: 0;
-		padding: 10px 12px;
-		border-top: 1px solid var(--rule-soft);
+		padding: 0;
+		list-style: none;
+	}
+	.yard-timeline {
+		padding: 8px 12px 10px;
+	}
+	.step-children {
+		margin-left: 10px;
+		padding-left: 10px;
+		border-left: 1px dashed var(--rule-soft);
+	}
+	.step-children.parallel {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+		gap: 6px;
+		padding-top: 4px;
+		border-left: 2px solid color-mix(in srgb, var(--line-4) 60%, var(--rule-soft));
+	}
+	.step-children.parallel > .yard-step {
+		border: 1px solid var(--rule-soft);
+		border-radius: 4px;
+		background: var(--paper-2);
+	}
+	.yard-step {
+		--step: var(--idle);
+		margin: 2px 0;
+	}
+	.yard-step.status-running {
+		--step: var(--warn);
+	}
+	.yard-step.status-ok {
+		--step: var(--ok);
+	}
+	.yard-step.status-error {
+		--step: var(--err);
+	}
+	.yard-step.status-cancelled {
+		--step: var(--ink-2);
+	}
+	.yard-step.status-pending,
+	.yard-step.status-skipped {
+		opacity: 0.62;
+	}
+	.step-row {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.step-toggle {
+		display: flex;
+		flex: 1 1 auto;
+		min-width: 0;
+		align-items: center;
+		gap: 6px;
+		padding: 5px 6px;
+		border: 0;
+		border-radius: 3px;
+		background: transparent;
+		color: var(--ink);
+		cursor: pointer;
+		font: 12px/1.3 var(--font-mono);
+		text-align: left;
+	}
+	.step-toggle:hover {
+		background: color-mix(in srgb, var(--step) 8%, transparent);
+	}
+	.step-toggle:focus-visible,
+	.aux-link:focus-visible,
+	.link-button:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: -2px;
+	}
+	.caret {
+		width: 10px;
+		color: var(--ink-2);
+	}
+	.status-dot {
+		flex: 0 0 auto;
+		width: 8px;
+		height: 8px;
+		border: 1px solid var(--step);
+		border-radius: 50%;
+		background: var(--step);
+	}
+	.status-pending .status-dot,
+	.status-skipped .status-dot {
+		background: transparent;
+	}
+	.status-running .status-dot {
+		animation: pulse 1.2s ease-in-out infinite;
+	}
+	.ordinal {
+		color: var(--ink-2);
+		font-size: 10px;
+	}
+	.kind-icon {
+		color: var(--ink-2);
+	}
+	.kind-aux .kind-icon {
+		color: var(--line-7);
+	}
+	.kind-infer .kind-icon {
+		color: var(--line-9);
+	}
+	.kind-tool .kind-icon {
+		color: var(--line-3);
+	}
+	.step-label {
+		font-weight: 700;
+	}
+	.step-detail-label {
+		overflow: hidden;
+		min-width: 0;
+		color: var(--ink-2);
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.badge {
+		flex: 0 0 auto;
+		padding: 1px 5px;
+		border: 1px solid var(--rule-soft);
+		border-radius: 99px;
+		color: var(--ink-2);
+		font-size: 10px;
+	}
+	.step-status {
+		flex: 0 0 auto;
+		color: var(--step);
+		font-size: 10px;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+	.aux-link {
+		flex: 0 0 auto;
+		padding: 2px 6px;
+		border: 1px solid color-mix(in srgb, var(--line-7) 50%, var(--rule-soft));
+		border-radius: 3px;
+		color: var(--line-7);
+		font-size: 10px;
+		text-decoration: none;
+	}
+	.step-detail {
+		margin: 2px 0 6px 22px;
+		padding: 6px 8px;
+		border-left: 2px solid var(--step);
 		background: var(--paper-2);
 		color: var(--ink-2);
 		font: 11px/1.4 var(--font-mono);
 	}
-	.inspector-heading {
-		display: flex;
-		justify-content: space-between;
-		color: var(--ink);
+	.muted {
+		color: var(--ink-2);
+		font: 11px var(--font-mono);
 	}
-	.inspector-heading button {
-		border: 1px solid var(--rule-soft);
-		background: var(--paper);
-		color: var(--ink);
-		cursor: pointer;
+	.empty {
+		padding: 6px;
 	}
-	.yard-inspector p {
-		margin: 4px 0;
-	}
-	.detail-field {
-		margin-top: 10px;
+	.detail-field + .detail-field {
+		margin-top: 8px;
 	}
 	.detail-heading {
 		display: flex;
@@ -342,13 +545,22 @@
 		text-transform: none;
 		white-space: nowrap;
 	}
-	.detail-tail {
+	.detail-tail,
+	.result-tail {
 		margin: 0;
 		padding: 8px 12px;
 		border: 1px solid var(--rule-soft);
 		border-top: 0;
 		color: var(--ink-2);
 		font: 10px var(--font-mono);
+	}
+	.timing {
+		margin: 6px 0 0;
+		font-size: 10px;
+	}
+	footer {
+		padding: 0;
+		border-top: 1px solid var(--rule-soft);
 	}
 	details {
 		min-width: 0;
@@ -380,7 +592,7 @@
 		line-height: 1;
 		transition: transform 120ms ease;
 	}
-	details[open] .disclosure-caret {
+	details[open] > summary .disclosure-caret {
 		transform: rotate(90deg);
 	}
 	summary:focus-visible {
@@ -395,13 +607,6 @@
 		text-transform: none;
 		white-space: nowrap;
 	}
-	.result-tail {
-		margin: 0;
-		padding: 8px 12px;
-		border-top: 1px solid var(--rule-soft);
-		color: var(--ink-2);
-		font: 10px var(--font-mono);
-	}
 	.sr-only {
 		position: absolute;
 		width: 1px;
@@ -412,52 +617,25 @@
 		white-space: nowrap;
 		border: 0;
 	}
-	:global(.yard-execution-panel .svelte-flow__node) {
-		border: 0;
-		border-radius: 6px;
-		background: transparent;
-		box-shadow: none;
-	}
-	:global(.yard-execution-panel .svelte-flow__edge-path) {
-		stroke: var(--idle);
-		stroke-width: 1.4;
-	}
-	:global(.yard-execution-panel .yard-edge-started .svelte-flow__edge-path) {
-		stroke: var(--warn);
-	}
-	:global(.yard-execution-panel .yard-edge-completed .svelte-flow__edge-path) {
-		stroke: var(--ok);
-	}
-	:global(.yard-execution-panel .yard-edge-failed .svelte-flow__edge-path) {
-		stroke: var(--err);
-	}
-	:global(.yard-execution-panel .svelte-flow__controls),
-	:global(.yard-execution-panel .svelte-flow__minimap) {
-		border: 1px solid var(--rule-soft);
-		border-radius: 4px;
-		background: var(--paper);
-		box-shadow: 1px 1px 0 color-mix(in srgb, var(--ink) 8%, transparent);
-	}
-	:global(.yard-execution-panel .svelte-flow__controls-button) {
-		border-color: var(--rule-soft);
-		fill: var(--ink-2);
+	@keyframes pulse {
+		50% {
+			opacity: 0.35;
+		}
 	}
 	@media (max-width: 640px) {
-		.flow-wrap {
-			height: clamp(220px, 70vw, 320px);
-		}
-		:global(.yard-execution-panel .svelte-flow__minimap) {
-			display: none;
-		}
 		.trace {
 			max-width: 86px;
+		}
+		.step-children.parallel {
+			grid-template-columns: 1fr;
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.disclosure-caret {
 			transition: none;
 		}
-		:global(.yard-execution-panel .svelte-flow__edge.animated path) {
+		.status-running .status-dot,
+		.started .phase-chip span {
 			animation: none;
 		}
 	}

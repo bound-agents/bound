@@ -115,4 +115,4 @@ execution tree that updates live while the trace is running and rebuilds from th
 program and result after reload. See
 [Web UI reference](/bound/concepts/web-ui/#yard-execution-graphs) and
 [Follow Yard execution](/bound/guides/boundless/#follow-yard-execution) for status states and
-inspector controls.
+step controls.

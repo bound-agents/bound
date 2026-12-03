@@ -2,14 +2,10 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import type { YardNodeState, YardTreeSnapshot } from "../../lib/yard-execution";
 import { installDom } from "../harness/dom";
 
-// YardExecutionPanel renders a Yard run as a SvelteFlow graph plus a status
-// header, a live-region progress line, a selectable node inspector, and a
-// collapsible result footer. It drives YardFlowNode as the custom node type, so
-// mounting the panel is also the only way to exercise YardFlowNode: that
-// component's <Handle> throws outside a SvelteFlow store context, so it cannot
-// be mounted standalone. SvelteFlow keeps scheduling rAFs under jsdom, so the
-// harness settle() never fully quiesces — every test takes an explicit long
-// timeout and reads the DOM once it has rendered rather than waiting for idle.
+// YardExecutionPanel renders a Yard run as a status header, a collapsible
+// program, and a stage tree of real runtime steps (all/sequence groups, aux,
+// infer, tool). Every step is a <button> that expands its details in place;
+// aux steps carry a direct link to their child line.
 
 const dom = installDom();
 afterAll(() => dom.teardown());
@@ -37,11 +33,11 @@ function tree(over: Partial<YardTreeSnapshot> = {}): YardTreeSnapshot {
 		runId: "run0",
 		phase: "started",
 		nodes: [
-			node({ id: "run0", node: { kind: "run", depth: 0 }, phase: "started", startSeq: 0 }),
+			node({ id: "run0", runtimeId: "run0", phase: "started", startSeq: 0 }),
 			node({
 				id: "tool0",
 				parentId: "run0",
-				executionParentId: "run0",
+				runtimeId: "tool0",
 				node: { kind: "tool", name: "read" },
 				phase: "completed",
 				startSeq: 1,
@@ -59,22 +55,23 @@ async function mountPanel(snapshot: YardTreeSnapshot) {
 	return handle;
 }
 
+const click = (el: Element | null | undefined) =>
+	el?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+const stepOf = (target: Element, id: string) =>
+	target.querySelector(`.yard-step[data-node-id="${id}"]`);
+
 describe("YardExecutionPanel", () => {
 	it(
 		"renders the running header, trace id, phase chip and progress counts",
 		async () => {
 			const { target } = await mountPanel(tree());
 			const panel = target.querySelector(".yard-execution-panel");
-			expect(panel).not.toBeNull();
-			// phase="started" → "Running" heading + chip, "started" class on the section.
 			expect(panel?.classList.contains("started")).toBe(true);
 			expect(target.querySelector(".eyebrow")?.textContent).toBe("Yard execution");
-			// Trace id is shown truncated to the first 8 chars.
 			expect(target.querySelector(".trace")?.textContent).toContain("abcd1234");
 			expect(target.querySelector(".phase-chip")?.getAttribute("aria-label")).toBe(
 				"Execution status: Running",
 			);
-			// 2 nodes, one completed (settled) one running.
 			const progress = target.querySelector(".progress")?.textContent ?? "";
 			expect(progress).toContain("1/2 nodes settled");
 			expect(progress).toContain("1 running");
@@ -83,20 +80,18 @@ describe("YardExecutionPanel", () => {
 	);
 
 	it(
-		"renders the SvelteFlow graph with YardFlowNode custom nodes",
+		"renders steps as buttons with kind, label and status, never clickable divs",
 		async () => {
 			const { target } = await mountPanel(tree());
-			// SvelteFlow mounted and rendered our custom node type.
-			expect(target.querySelector(".svelte-flow")).not.toBeNull();
-			const flowNodes = target.querySelectorAll(".yard-flow-node");
-			expect(flowNodes.length).toBeGreaterThan(0);
-			// The run node carries its label and the "Running" status text from YardFlowNode.
-			const text = target.querySelector(".flow-wrap")?.textContent ?? "";
-			expect(text).toContain("Yard run");
-			expect(text).toContain("Running");
-			// A tool node renders its kind icon (⚙) and the tool label.
-			expect(text).toContain("read");
-			expect(text).toContain("Complete");
+			const step = stepOf(target, "tool0");
+			expect(step?.getAttribute("data-kind")).toBe("tool");
+			expect(step?.getAttribute("data-status")).toBe("ok");
+			const toggle = step?.querySelector("button.step-toggle");
+			expect(toggle?.getAttribute("type")).toBe("button");
+			expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+			expect(toggle?.textContent).toContain("read");
+			expect(toggle?.textContent).toContain("Complete");
+			expect(target.querySelector(".svelte-flow")).toBeNull();
 		},
 		TIMEOUT,
 	);
@@ -107,145 +102,186 @@ describe("YardExecutionPanel", () => {
 			const snapshot = tree({
 				phase: "failed",
 				nodes: [
-					node({ id: "run0", node: { kind: "run", depth: 0 }, phase: "failed", startSeq: 0 }),
+					node({ id: "run0", runtimeId: "run0", phase: "failed" }),
 					node({
 						id: "tool0",
 						parentId: "run0",
-						executionParentId: "run0",
+						runtimeId: "tool0",
 						node: { kind: "tool", name: "read" },
 						phase: "failed",
 						startSeq: 1,
+						summary: "ENOENT",
 					}),
 				],
 			});
 			const { target } = await mountPanel(snapshot);
-			const panel = target.querySelector(".yard-execution-panel");
-			expect(panel?.classList.contains("failed")).toBe(true);
-			expect(target.querySelector(".phase-chip")?.getAttribute("aria-label")).toBe(
-				"Execution status: Failed",
+			expect(target.querySelector(".yard-execution-panel")?.classList.contains("failed")).toBe(
+				true,
 			);
-			// Heading for a non-started phase is "Yard failed".
 			expect(target.querySelector(".eyebrow")?.textContent).toBe("Yard failed");
-			const failure = target.querySelector(".failure-count");
-			expect(failure).not.toBeNull();
-			expect(failure?.textContent).toContain("failed");
+			expect(target.querySelector(".failure-count")?.textContent).toContain("failed");
+			expect(stepOf(target, "tool0")?.getAttribute("data-status")).toBe("error");
 		},
 		TIMEOUT,
 	);
 
 	it(
-		"opens an inspector with a code block when a node with detail is selected",
+		"expands a step in place to show its args and result, and collapses it again",
 		async () => {
 			const snapshot = tree({
 				nodes: [
-					node({ id: "run0", node: { kind: "run", depth: 0 }, phase: "completed", startSeq: 0 }),
+					node({ id: "run0", runtimeId: "run0" }),
 					node({
 						id: "tool0",
 						parentId: "run0",
-						executionParentId: "run0",
+						runtimeId: "tool0",
 						node: { kind: "tool", name: "read" },
 						phase: "completed",
 						startSeq: 1,
-						detail: { args: '{"path":"README.md"}' },
+						inputPreview: '{"path":"README.md"}',
+						resultPreview: "# bound readme",
 					}),
 				],
 			});
 			const { target } = await mountPanel(snapshot);
-			// No inspector until a node is clicked.
-			expect(target.querySelector(".yard-inspector")).toBeNull();
-			const toolButton = [...target.querySelectorAll(".yard-flow-node")].find((el) =>
-				el.textContent?.includes("read"),
-			) as HTMLElement | undefined;
-			expect(toolButton).toBeDefined();
-			toolButton?.dispatchEvent(
-				new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }),
-			);
+			const toggle = stepOf(target, "tool0")?.querySelector("button.step-toggle");
+			expect(stepOf(target, "tool0")?.querySelector(".step-detail")).toBeNull();
+			click(toggle);
 			await dom.settle(6);
-			const inspector = target.querySelector(".yard-inspector");
-			expect(inspector).not.toBeNull();
-			// Inspector shows the node's "kind · phase" line and the detail field heading.
-			expect(inspector?.textContent).toContain("tool");
-			expect(inspector?.textContent).toContain("args");
-			// The detail value is rendered through a YardCodeBlock.
-			expect(inspector?.querySelector(".yard-code-block")).not.toBeNull();
-			expect(inspector?.textContent).toContain("README.md");
+			const detail = stepOf(target, "tool0")?.querySelector(".step-detail");
+			expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+			expect(detail?.id).toBe(toggle?.getAttribute("aria-controls") ?? "missing");
+			expect(detail?.querySelector('[data-section="args"]')?.textContent).toContain("README.md");
+			expect(detail?.querySelector('[data-section="result"]')?.textContent).toContain(
+				"bound readme",
+			);
+			expect(detail?.querySelector(".yard-code-block")).not.toBeNull();
+			click(toggle);
+			await dom.settle(6);
+			expect(stepOf(target, "tool0")?.querySelector(".step-detail")).toBeNull();
 		},
 		TIMEOUT,
 	);
 
 	it(
-		"closes the inspector via its close button and the panel click handler",
+		"renders all groups as parallel lanes with aux agents, infer models and thread links",
 		async () => {
 			const snapshot = tree({
 				nodes: [
-					node({ id: "run0", node: { kind: "run", depth: 0 }, phase: "completed", startSeq: 0 }),
+					node({ id: "run0", runtimeId: "run0" }),
 					node({
-						id: "tool0",
+						id: "grp0",
 						parentId: "run0",
-						executionParentId: "run0",
-						node: { kind: "tool", name: "write" },
-						phase: "completed",
+						runtimeId: "grp0",
+						node: { kind: "tool", name: "all" },
+						phase: "started",
 						startSeq: 1,
-						summary: "wrote output",
+					}),
+					node({
+						id: "aux0",
+						parentId: "grp0",
+						runtimeId: "aux0",
+						node: { kind: "tool", name: "aux:reviewer" },
+						phase: "completed",
+						startSeq: 2,
+						threadId: "child-thread-1",
+						resultPreview: "LGTM",
+					}),
+					node({
+						id: "inf0",
+						parentId: "grp0",
+						runtimeId: "inf0",
+						node: { kind: "inference", model: "opus" },
+						phase: "started",
+						startSeq: 3,
 					}),
 				],
 			});
 			const { target } = await mountPanel(snapshot);
-			const toolButton = [...target.querySelectorAll(".yard-flow-node")].find((el) =>
-				el.textContent?.includes("write"),
-			) as HTMLElement | undefined;
-			toolButton?.dispatchEvent(
-				new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }),
-			);
-			await dom.settle(6);
-			expect(target.querySelector(".yard-inspector")).not.toBeNull();
-			// A node with only a summary (no detail) renders the summary text.
-			expect(target.querySelector(".yard-inspector")?.textContent).toContain("wrote output");
-			const close = target.querySelector(".yard-inspector button") as HTMLElement;
-			close.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
-			await dom.settle(6);
-			expect(target.querySelector(".yard-inspector")).toBeNull();
+			const group = stepOf(target, "grp0");
+			expect(group?.getAttribute("data-kind")).toBe("all");
+			expect(group?.getAttribute("data-status")).toBe("running");
+			expect(group?.querySelector(".step-children.parallel")).not.toBeNull();
+			expect(group?.querySelector(".step-toggle")?.textContent).toContain("×2");
+			const aux = stepOf(target, "aux0");
+			expect(aux?.textContent).toContain("reviewer");
+			const link = aux?.querySelector("a.aux-link");
+			expect(link?.getAttribute("href")).toBe("#/line/child-thread-1");
+			// The link sits beside the toggle button, not nested inside it.
+			expect(link?.closest("button")).toBeNull();
+			expect(stepOf(target, "inf0")?.textContent).toContain("opus");
+			expect(stepOf(target, "inf0")?.getAttribute("data-status")).toBe("running");
 		},
 		TIMEOUT,
 	);
 
 	it(
-		"toggles selection off when the same node is clicked twice",
+		"expands and collapses every step at once",
 		async () => {
 			const { target } = await mountPanel(tree());
-			const toolButton = [...target.querySelectorAll(".yard-flow-node")].find((el) =>
-				el.textContent?.includes("read"),
-			) as HTMLElement | undefined;
-			const click = () =>
-				toolButton?.dispatchEvent(
-					new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }),
-				);
-			click();
+			const all = target.querySelector(".progress button.link-button");
+			expect(all?.textContent).toBe("Expand all");
+			click(all);
 			await dom.settle(6);
-			expect(target.querySelector(".yard-inspector")).not.toBeNull();
-			click();
+			expect(target.querySelectorAll(".step-detail").length).toBe(1);
+			expect(all?.textContent).toBe("Collapse all");
+			click(all);
 			await dom.settle(6);
-			expect(target.querySelector(".yard-inspector")).toBeNull();
+			expect(target.querySelectorAll(".step-detail").length).toBe(0);
 		},
 		TIMEOUT,
 	);
 
 	it(
-		"renders a collapsible result footer with a code block when a result preview is present",
+		"keeps the program collapsible and never truncated",
 		async () => {
-			const snapshot = tree({
+			const program = `function* main() {\n${'  yield tool("read", {});\n'.repeat(50)}}`;
+			const { target } = await mountPanel(tree({ programPreview: program }));
+			const details = target.querySelector("details.yard-program") as HTMLDetailsElement | null;
+			expect(details).not.toBeNull();
+			expect(details?.open).toBe(false);
+			expect(details?.querySelector("summary")?.textContent).toContain("52 lines");
+			const code = details?.querySelector(".yard-code-block")?.textContent ?? "";
+			expect(code.split('yield tool("read"').length - 1).toBe(50);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"renders a persisted completion as a settled reconstruction with a result footer",
+		async () => {
+			const snapshot: YardTreeSnapshot = {
+				traceId: "persisted01",
+				runId: "persisted01",
 				phase: "completed",
 				resultPreview: JSON.stringify({ answer: 42, ok: true }),
-			});
+				startedAt: "2026-12-03T10:00:00.000Z",
+				finishedAt: "2026-12-03T10:01:05.000Z",
+				nodes: [
+					node({ id: "persisted01:root", phase: "settled" }),
+					node({
+						id: "persisted01:0",
+						parentId: "persisted01:root",
+						node: { kind: "tool", name: "aux: scout" },
+						phase: "settled",
+						startSeq: 1,
+						detail: { instructions: "survey the repo" },
+					}),
+				],
+			};
 			const { target } = await mountPanel(snapshot);
+			expect(target.querySelector(".reconstructed")).not.toBeNull();
+			expect(target.querySelector(".elapsed")?.textContent).toBe("1m 5s");
+			const step = stepOf(target, "persisted01:0");
+			expect(step?.getAttribute("data-status")).toBe("settled");
+			click(step?.querySelector(".step-toggle"));
+			await dom.settle(6);
+			expect(step?.querySelector('[data-section="instructions"]')?.textContent).toContain(
+				"survey the repo",
+			);
 			const footer = target.querySelector("footer");
-			expect(footer).not.toBeNull();
 			expect(footer?.querySelector("summary")?.textContent).toContain("Result");
-			// JSON result preview is formatted and shown through a YardCodeBlock.
-			const code = footer?.querySelector(".yard-code-block");
-			expect(code).not.toBeNull();
-			expect(code?.textContent).toContain("42");
-			expect(code?.textContent).toContain("answer");
+			expect(footer?.querySelector(".yard-code-block")?.textContent).toContain("answer");
 		},
 		TIMEOUT,
 	);
@@ -260,72 +296,11 @@ describe("YardExecutionPanel", () => {
 	);
 
 	it(
-		"renders group container nodes for all/sequence constructs",
-		async () => {
-			const snapshot = tree({
-				nodes: [
-					node({ id: "run0", node: { kind: "run", depth: 0 }, phase: "started", startSeq: 0 }),
-					node({
-						id: "grp0",
-						parentId: "run0",
-						executionParentId: "run0",
-						node: { kind: "tool", name: "all" },
-						construct: "all",
-						phase: "started",
-						startSeq: 1,
-					}),
-					node({
-						id: "inf0",
-						parentId: "grp0",
-						node: { kind: "inference", model: "opus" },
-						phase: "started",
-						startSeq: 2,
-					}),
-				],
-			});
-			const { target } = await mountPanel(snapshot);
-			// Group constructs render YardFlowNode's group branch (.yard-flow-group).
-			expect(target.querySelector(".yard-flow-group")).not.toBeNull();
-			const flowText = target.querySelector(".flow-wrap")?.textContent ?? "";
-			// The all-construct group is labelled "All"; its inference child shows the model.
-			expect(flowText).toContain("All");
-			expect(flowText).toContain("opus");
-		},
-		TIMEOUT,
-	);
-
-	it(
-		"shows the minimap once the graph exceeds eight nodes",
-		async () => {
-			const many: YardNodeState[] = [
-				node({ id: "run0", node: { kind: "run", depth: 0 }, phase: "started", startSeq: 0 }),
-			];
-			for (let i = 1; i <= 9; i++) {
-				many.push(
-					node({
-						id: `tool${i}`,
-						parentId: "run0",
-						executionParentId: "run0",
-						node: { kind: "tool", name: `op${i}` },
-						phase: "completed",
-						startSeq: i,
-					}),
-				);
-			}
-			const { target } = await mountPanel(tree({ nodes: many }));
-			// showMiniMap is flow.nodes.length > 8; with 10 nodes the minimap renders.
-			expect(target.querySelector(".svelte-flow__minimap")).not.toBeNull();
-		},
-		TIMEOUT,
-	);
-
-	it(
 		"announces progress to the live region after the debounce",
 		async () => {
 			const { target } = await mountPanel(tree());
 			const live = target.querySelector(".sr-only") as HTMLElement;
 			expect(live.getAttribute("aria-live")).toBe("polite");
-			// The announced status is written on a 200ms setTimeout; settle past it.
 			await new Promise((resolve) => setTimeout(resolve, 260));
 			await dom.settle(4);
 			expect(live.textContent).toContain("nodes settled");

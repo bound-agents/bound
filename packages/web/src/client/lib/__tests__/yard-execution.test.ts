@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { YardExecutionEvent } from "@bound/shared";
+import { formatYardValue } from "@bound/shared/yard-format";
 import { captureYardAnchors, placeYardTrees, type YardRunAnchor } from "../yard-anchoring";
 import {
 	EMPTY_YARD_STATE,
@@ -8,7 +9,7 @@ import {
 	reduceYardExecution,
 	yardProgress,
 } from "../yard-execution";
-import { yardTreeToFlow } from "../yard-graph";
+import { buildYardTimeline } from "../yard-timeline";
 
 function event(overrides: Partial<YardExecutionEvent> = {}): YardExecutionEvent {
 	return {
@@ -406,11 +407,9 @@ describe("persisted Yard message reconstruction", () => {
 		]);
 
 		for (const tree of completed) {
-			const resultNode = yardTreeToFlow(tree).nodes.find((node) => node.data.kind === "result");
-			expect(resultNode?.data.summary).toMatch(/^object · 2 keys · /);
-			expect(resultNode?.data.detail?.result).toBe(
-				'{\n  "listing": "first\\nsecond",\n  "status": "ok"\n}',
-			);
+			const formatted = formatYardValue(tree.resultPreview ?? "");
+			expect(formatted.hint).toMatch(/^object · 2 keys · /);
+			expect(formatted.display).toBe('{\n  "listing": "first\\nsecond",\n  "status": "ok"\n}');
 		}
 	});
 	it("keeps duration-suffixed persisted Yard results intact for graph formatting", async () => {
@@ -433,13 +432,11 @@ describe("persisted Yard message reconstruction", () => {
 
 		if (!tree) throw new Error("missing reconstructed tree");
 		expect(tree).toMatchObject({ traceId: "trace-suffixed", resultPreview: raw });
-		const resultNode = yardTreeToFlow(tree).nodes.find((node) => node.data.kind === "result");
-		expect(resultNode?.data).toMatchObject({
-			summary: `object · 2 keys · ${new TextEncoder().encode(raw).byteLength} B`,
-			detail: {
-				result: '{\n  "listing": "first\\nsecond",\n  "status": "ok"\n}',
-				metadata: "[duration: 900.005s]",
-			},
+		const formatted = formatYardValue(tree.resultPreview ?? "");
+		expect(formatted).toMatchObject({
+			hint: `object · 2 keys · ${new TextEncoder().encode(raw).byteLength} B`,
+			display: '{\n  "listing": "first\\nsecond",\n  "status": "ok"\n}',
+			tail: "[duration: 900.005s]",
 		});
 	});
 });
@@ -477,9 +474,7 @@ describe("message/live reconciliation", () => {
 		const tree = state.live.get("trace-1");
 		expect(tree?.programPreview).toBe(preview);
 		if (!tree) throw new Error("missing live Yard execution");
-		expect(
-			yardTreeToFlow(tree).nodes.find((node) => node.data.kind === "run")?.data.detail?.program,
-		).toBe(preview);
+		expect(tree.nodes.find((node) => node.node.kind === "run")?.detail?.program).toBe(preview);
 	});
 
 	it("replaces a live replay graph with its program-derived durable completion", async () => {
@@ -566,26 +561,20 @@ describe("lexically safe Yard topology extraction", () => {
 	});
 });
 
-function assertFlowIntegrity(
+function assertTimelineIntegrity(
 	tree: import("../yard-execution").YardTreeSnapshot,
 	staticOnly = false,
 ) {
-	const flow = yardTreeToFlow(tree);
-	const ids = new Set(flow.nodes.map((node) => node.id));
-	const rendered = flow.nodes.filter((node) => node.data.kind !== "result");
-	expect(rendered).toHaveLength(tree.nodes.length);
-	expect(new Set(rendered.map((node) => node.id))).toEqual(
-		new Set(tree.nodes.map((node) => node.id)),
-	);
-	expect(flow.edges.every((edge) => ids.has(edge.source) && ids.has(edge.target))).toBe(true);
-	expect(flow.edges.filter((edge) => edge.target === `${tree.runId}:result`)).toHaveLength(1);
-	expect(new Set(flow.nodes.map((node) => node.id)).size).toBe(flow.nodes.length);
+	const timeline = buildYardTimeline(tree);
+	const treeIds = new Set(tree.nodes.map((node) => node.id));
+	// Every rendered step maps to exactly one reducer node; nothing is invented or duplicated.
+	expect(new Set(timeline.ids).size).toBe(timeline.ids.length);
+	expect(timeline.ids.every((id) => treeIds.has(id))).toBe(true);
 	if (staticOnly) {
 		const staticIds = new Set(
 			extractYardProgramTopology(tree.programPreview, tree.runId).map((node) => node.id),
 		);
-		staticIds.add(`${tree.runId}:result`);
-		expect(flow.nodes.every((node) => staticIds.has(node.id))).toBe(true);
+		expect(timeline.ids.every((id) => staticIds.has(id))).toBe(true);
 	}
 }
 
@@ -651,7 +640,7 @@ describe("static Yard topology lifecycle matching", () => {
 			if (!tree) throw new Error("missing tree");
 			if (count === 0) count = tree.nodes.length;
 			expect(tree.nodes).toHaveLength(count);
-			assertFlowIntegrity(tree);
+			assertTimelineIntegrity(tree);
 			const ids = new Set(tree.nodes.map((node) => node.id));
 			expect(tree.nodes.filter((node) => node.parentId === null).map((node) => node.id)).toEqual([
 				"runtime-root:root",
@@ -746,7 +735,7 @@ describe("static Yard topology lifecycle matching", () => {
 			if (!snapshot) throw new Error("missing live tree");
 			if (!count) count = snapshot.nodes.length;
 			expect(snapshot.nodes).toHaveLength(count);
-			assertFlowIntegrity(snapshot, true);
+			assertTimelineIntegrity(snapshot, true);
 		}
 		const snapshot = state.live.get("trace-1");
 		if (!snapshot) throw new Error("missing final tree");
@@ -755,14 +744,8 @@ describe("static Yard topology lifecycle matching", () => {
 			"runtime-reviewer-1",
 			"runtime-reviewer-2",
 		]);
-		const flow = yardTreeToFlow(snapshot);
-		const chain = ["Yard run", "boundless_bash", "All", "Sequence", "Result"];
-		expect(
-			flow.nodes
-				.filter((node) => chain.includes(node.data.label) && !node.parentId)
-				.sort((a, b) => a.position.x - b.position.x)
-				.map((node) => node.data.label),
-		).toEqual(chain);
+		const steps = buildYardTimeline(snapshot).root.children;
+		expect(steps.map((step) => step.kind)).toEqual(["tool", "all", "sequence"]);
 	});
 
 	it("binds repeated identical aux effects in source order without runtime duplicates", () => {
@@ -795,7 +778,7 @@ describe("static Yard topology lifecycle matching", () => {
 			);
 			const snapshot = state.live.get("trace-1");
 			if (!snapshot) throw new Error("missing tree");
-			assertFlowIntegrity(snapshot);
+			assertTimelineIntegrity(snapshot);
 		}
 		const nodes =
 			state.live.get("trace-1")?.nodes.filter((node) => node.node.name === "aux: reviewer") ?? [];
@@ -858,7 +841,7 @@ describe("static Yard topology lifecycle matching", () => {
 		);
 		const updated = state.live.get("trace-1");
 		if (!updated) throw new Error("missing tree");
-		assertFlowIntegrity(updated);
+		assertTimelineIntegrity(updated);
 		expect(updated.nodes.find((node) => node.runtimeId === "runtime-review-2")?.parentId).toBe(
 			all[1]?.id,
 		);
@@ -913,6 +896,6 @@ describe("variable-composed static topology lifecycle matching", () => {
 			"runtime-scout-2",
 			"runtime-scout-3",
 		]);
-		assertFlowIntegrity(snapshot, true);
+		assertTimelineIntegrity(snapshot, true);
 	});
 });
