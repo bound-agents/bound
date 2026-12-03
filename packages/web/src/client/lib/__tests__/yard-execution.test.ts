@@ -247,6 +247,44 @@ describe("Yard run-start anchoring (#365)", () => {
 		const placement = placeYardTrees(trees, items(messages), new Map(), messages);
 		expect(keysOf(placement)).toEqual({ head: [], perItem: { u1: ["trace-1"] } });
 	});
+
+	it("anchors a run after a tool_call + tool_result pair beneath that turn's tool group (#381)", () => {
+		const trees = [
+			...reduceYardExecution(EMPTY_YARD_STATE, event({ started_at: at(3) })).live.values(),
+		];
+		const messages = [
+			{ id: "u1", role: "user", content: "go", created_at: at(0) },
+			{
+				id: "tc",
+				role: "tool_call",
+				content: JSON.stringify([{ type: "tool_use", id: "bash-1", name: "bash", input: {} }]),
+				created_at: at(1),
+			},
+			{ id: "tr", role: "tool_result", tool_name: "bash-1", content: "ok", created_at: at(2) },
+		];
+		// groupMessages folds the tool_result into the tool_call's group: one item, keyed `tc`.
+		const grouped = [
+			{ key: "u1", messageIds: ["u1"] },
+			{ key: "tc", messageIds: ["tc"] },
+		];
+		const anchors = captureYardAnchors(new Map(), trees, messages);
+		expect(anchors.get("trace-1")).toBe("tc");
+		expect(keysOf(placeYardTrees(trees, grouped, anchors, messages))).toEqual({
+			head: [],
+			perItem: { tc: ["trace-1"] },
+		});
+		// The uncaptured (provisional) path resolves to the same slot.
+		expect(keysOf(placeYardTrees(trees, grouped, new Map(), messages))).toEqual({
+			head: [],
+			perItem: { tc: ["trace-1"] },
+		});
+		// A stale captured tool_result anchor falls back to the rendered tool group.
+		const stale = new Map<string, YardRunAnchor>([["trace-1", "tr"]]);
+		expect(keysOf(placeYardTrees(trees, grouped, stale, messages))).toEqual({
+			head: [],
+			perItem: { tc: ["trace-1"] },
+		});
+	});
 });
 describe("persisted Yard message reconstruction", () => {
 	it("reconstructs a multi-node topology from a historical Yard program without an execution payload", async () => {

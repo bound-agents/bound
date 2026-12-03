@@ -6,9 +6,15 @@ import type { YardTreeSnapshot } from "./yard-execution";
 // The anchor is captured once per `traceId` and never moves afterwards, so
 // mid-run user/assistant rows and the run's own persisted tool_call /
 // tool_result rows (which only enrich the tree) cannot relocate the card.
+//
+// Only rows the transcript actually renders can anchor a card (#381).
+// `groupMessages` folds every `tool_result` into its tool_call's card, so a
+// tool_result id never maps to a display item; anchoring to one would drop the
+// card to the transcript head instead of beneath the turn's tool group.
 
 interface AnchorMessage {
 	id?: string;
+	role?: string;
 	created_at?: string;
 }
 
@@ -29,16 +35,22 @@ export interface YardPlacement {
 }
 
 /**
- * Derives a run's anchor from its start timestamp: the latest message with
- * `created_at <= startedAt`. A tree without `startedAt` anchors after the
- * newest message present, which is the transcript end at the moment it is
- * first seen.
+ * Derives a run's anchor from its start timestamp: the latest renderable
+ * message with `created_at <= startedAt`. A tree without `startedAt` anchors
+ * after the newest renderable message present, which is the transcript end at
+ * the moment it is first seen. `renderable` narrows candidates to ids that
+ * map to a display item; `tool_result` rows are never candidates.
  */
-function runStartAnchor(tree: YardTreeSnapshot, messages: AnchorMessage[]): YardRunAnchor {
+function runStartAnchor(
+	tree: YardTreeSnapshot,
+	messages: AnchorMessage[],
+	renderable?: ReadonlyMap<string, string>,
+): YardRunAnchor {
 	let anchor: YardRunAnchor = null;
 	let anchorAt: string | undefined;
 	for (const message of messages) {
-		if (!message.id) continue;
+		if (!message.id || message.role === "tool_result") continue;
+		if (renderable && !renderable.has(message.id)) continue;
 		if (tree.startedAt === undefined) {
 			anchor = message.id;
 			continue;
@@ -99,10 +111,11 @@ export function placeYardTrees(
 		if (seen.has(tree.traceId)) continue;
 		seen.add(tree.traceId);
 		const captured = anchors.get(tree.traceId);
-		let anchor = captured === undefined ? runStartAnchor(tree, messages) : captured;
+		let anchor =
+			captured === undefined ? runStartAnchor(tree, messages, itemByMessageId) : captured;
 		let key = anchor === null ? undefined : itemByMessageId.get(anchor);
 		if (anchor !== null && key === undefined) {
-			anchor = runStartAnchor(tree, messages);
+			anchor = runStartAnchor(tree, messages, itemByMessageId);
 			key = anchor === null ? undefined : itemByMessageId.get(anchor);
 		}
 		if (key === undefined) {
