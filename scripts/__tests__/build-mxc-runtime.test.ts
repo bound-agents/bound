@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { pickKoffiSubdir } from "../build-mxc-runtime";
+import { formatStageSummary, hostBinaryNames, pickKoffiSubdir } from "../build-mxc-runtime";
 
 describe("pickKoffiSubdir", () => {
 	// Directory order from readdirSync is filesystem-dependent; ext4 on the
@@ -28,5 +28,22 @@ describe("pickKoffiSubdir", () => {
 		expect(pickKoffiSubdir(["darwin_universal"], "darwin", "arm64", false)).toBe(
 			"darwin_universal",
 		);
+	});
+});
+
+describe("formatStageSummary", () => {
+	it("does not warn about unavailable sandboxing on Windows where lowbox replaces mxc", () => {
+		const names = hostBinaryNames("win32");
+		expect(names).toEqual([]);
+		const summary = formatStageSummary("win32", "x64", names.length, 0);
+		expect(summary.warn).toBeUndefined();
+		expect(summary.info).toContain("Windows uses Bound's lowbox helper");
+	});
+
+	it("still warns when an mxc platform stages 0 binaries", () => {
+		const names = hostBinaryNames("linux");
+		expect(names.length).toBeGreaterThan(0);
+		const summary = formatStageSummary("linux", "x64", names.length, 0);
+		expect(summary.warn).toContain("Sandboxing will be unavailable");
 	});
 });
