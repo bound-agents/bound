@@ -65,6 +65,29 @@ export interface EventMap {
 		/** Resolved policy mode that governed the walk. */
 		policy_mode: "auto" | "never" | "custom";
 	};
+	/**
+	 * #387: a turn hit a usage limit on the only route serving its model and was
+	 * parked until the provider-reported reset. A one-shot deferred resume task
+	 * (`resume_task_id`) re-runs the thread at `resume_at`; a new user message,
+	 * model switch, or thread cancel supersedes it.
+	 */
+	"llm:rate_limit_parked": {
+		thread_id: string;
+		task_id?: string;
+		model: string;
+		route_id: string | null;
+		/** ISO instant the provider reported the limit resets. */
+		resets_at: string;
+		/** ISO instant the resume task fires (`resets_at` plus jitter). */
+		resume_at: string;
+		resume_task_id: string;
+	};
+	/** #387: a parked turn resumed, or a newer run / cancel superseded its resume. */
+	"llm:rate_limit_park_cleared": {
+		thread_id: string;
+		reason: "resumed" | "superseded" | "cancelled";
+		cancelled_task_ids: string[];
+	};
 	"changelog:written": { hlc: string; tableName: string; siteId: string };
 	"relay:outbox-written": { id: string; target_site_id: string };
 	/** Emitted after a NEW durable_work row is committed (never on INSERT-OR-IGNORE

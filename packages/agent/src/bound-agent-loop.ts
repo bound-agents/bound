@@ -4,6 +4,7 @@ import {
 	enqueueClientToolCall,
 	enqueueToolResult,
 	findMessageById,
+	findTaskById,
 	getLatestChangeLogHlcForRows,
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessagesByThreadNewestFirst,
@@ -106,6 +107,13 @@ import {
 } from "./model-resolution";
 import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
 import { countTokensBounded } from "./provider-token-count";
+import {
+	cancelRateLimitParkTasks,
+	decideRateLimitPark,
+	describeRateLimitTerminal,
+	parseRateLimitParkSpec,
+	scheduleRateLimitResume,
+} from "./rate-limit-park";
 import {
 	type AttemptRecord,
 	buildTurnCostBreakdownWithAttempts,
@@ -1684,15 +1692,142 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				});
 			}
 		}
+		// #387: a usage/rate limit on the only route left for this model (the
+		// failover chain found no alternate route) parks the turn until the
+		// provider-reported reset instead of failing outright, bounded by the
+		// auto-park window and the per-thread park chain cap.
+		let rateLimitNote: string | null = null;
+		if (!this.aborted && failureChain.length <= 1) {
+			const parked = this.tryParkOnUsageLimit(error);
+			if (parked?.kind === "parked") return parked.decision;
+			if (parked?.kind === "terminal") rateLimitNote = parked.note;
+		}
 		this.setPhase("ERROR_PERSIST");
 		this.ctx.logger.error("[agent-loop] LLM call failed (non-retryable)", {
 			error: errMsg,
 			statusCode: getLlmStatusCode(error) ?? null,
 			model: getResolvedModelId(this.lastModelResolution, this.config.modelId || "unknown"),
 		});
-		const finalError = formatRouteFailureChain(formatError(error), failureChain);
+		const chainError = formatRouteFailureChain(formatError(error), failureChain);
+		const finalError = rateLimitNote ? `${chainError}\n${rateLimitNote}` : chainError;
 		this.emitAlert(`Error: ${finalError}`);
 		return { action: "error", error: finalError };
+	}
+
+	/**
+	 * The park chain length that led to this run: the resume task's recorded
+	 * attempt when this run IS a usage-limit resume, else 0.
+	 */
+	private currentParkAttempt(): number {
+		if (!this.config.taskId) return 0;
+		const task = findTaskById(this.ctx.db, this.config.taskId);
+		const spec = parseRateLimitParkSpec(task?.trigger_spec);
+		return spec?.attempt ?? 0;
+	}
+
+	/**
+	 * Park the turn on a single-route usage limit (#387): schedule a one-shot
+	 * resume at `resetsAt` (+ jitter) on this thread, persist a developer status
+	 * message, and emit `llm:rate_limit_parked`. Returns null for errors that are
+	 * not usage limits, a terminal note when the limit cannot be parked.
+	 */
+	private tryParkOnUsageLimit(
+		error: unknown,
+	): { kind: "parked"; decision: LoopTurnDecision } | { kind: "terminal"; note: string } | null {
+		const model =
+			this.logicalModelOf(this.lastModelResolution) ?? this.config.modelId ?? "the model";
+		const decision = decideRateLimitPark(error, Date.now(), this.currentParkAttempt());
+		if (decision === null) return null;
+		if (decision.kind === "terminal") {
+			return { kind: "terminal", note: describeRateLimitTerminal(decision, model) };
+		}
+		const routeId = this.currentRouteLabel();
+		const resetsAtIso = new Date(decision.resetsAt).toISOString();
+		let scheduled: { taskId: string; runAt: string };
+		try {
+			scheduled = scheduleRateLimitResume(this.ctx.db, this.ctx.siteId, {
+				threadId: this.config.threadId,
+				model,
+				modelHint: this.config.modelHintBaseline ?? this.config.modelId ?? null,
+				routeId,
+				resetsAt: decision.resetsAt,
+				attempt: this.currentParkAttempt() + 1,
+			});
+		} catch (scheduleError) {
+			this.ctx.logger.warn("[agent-loop] Failed to schedule usage-limit resume", {
+				threadId: this.config.threadId,
+				error: formatError(scheduleError),
+			});
+			return null;
+		}
+		this.setPhase("ERROR_PERSIST");
+		const status =
+			`[Usage limit] ${model} hit its usage limit on route ${routeId ?? "unknown"} and no other route serves it. ` +
+			`The turn is parked until the limit resets at ${resetsAtIso}; it resumes automatically at ${scheduled.runAt}. ` +
+			"Send a message or switch models to override.";
+		const statusId = insertThreadMessage(
+			this.ctx.db,
+			{
+				threadId: this.config.threadId,
+				role: "developer",
+				content: status,
+				hostOrigin: this.ctx.siteId,
+			},
+			this.ctx.siteId,
+		);
+		this.broadcastMessage(statusId);
+		this.messagesCreated++;
+		this.ctx.eventBus.emit("llm:rate_limit_parked", {
+			thread_id: this.config.threadId,
+			...(this.config.taskId ? { task_id: this.config.taskId } : {}),
+			model,
+			route_id: routeId,
+			resets_at: resetsAtIso,
+			resume_at: scheduled.runAt,
+			resume_task_id: scheduled.taskId,
+		});
+		this.ctx.logger.warn("[agent-loop] Usage limit on the only route; turn parked", {
+			threadId: this.config.threadId,
+			model,
+			routeId,
+			resetsAt: resetsAtIso,
+			resumeTaskId: scheduled.taskId,
+		});
+		return {
+			kind: "parked",
+			decision: {
+				action: "stop",
+				outcome: "parked",
+				reason: `usage limit; resumes at ${scheduled.runAt}`,
+			},
+		};
+	}
+
+	/**
+	 * A run on this thread supersedes any pending usage-limit resume (#387): a
+	 * user message, a model switch (which arrives with a message), or any other
+	 * trigger cancels the parked resume so it never fires later. The resume run
+	 * itself clears the parked state instead of cancelling.
+	 */
+	private supersedeRateLimitPark(): void {
+		try {
+			const isResume = this.currentParkAttempt() > 0;
+			const cancelled = isResume
+				? []
+				: cancelRateLimitParkTasks(this.ctx.db, this.ctx.siteId, this.config.threadId);
+			if (isResume || cancelled.length > 0) {
+				this.ctx.eventBus.emit("llm:rate_limit_park_cleared", {
+					thread_id: this.config.threadId,
+					reason: isResume ? "resumed" : "superseded",
+					cancelled_task_ids: cancelled,
+				});
+			}
+		} catch (supersedeError) {
+			this.ctx.logger.warn("[agent-loop] Failed to clear usage-limit park", {
+				threadId: this.config.threadId,
+				error: formatError(supersedeError),
+			});
+		}
 	}
 
 	/**
@@ -2827,6 +2962,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	async run(): Promise<AgentLoopResult> {
+		this.supersedeRateLimitPark();
 		return super.run();
 	}
 

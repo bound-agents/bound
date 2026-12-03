@@ -31,6 +31,8 @@ export type {
 	FileListEntry,
 	HostStatus,
 	LlmFallbackEvent,
+	LlmRateLimitParkClearedEvent,
+	LlmRateLimitParkedEvent,
 	LlmRefusalEvent,
 	MemoryGraphEdge,
 	MemoryGraphNode,

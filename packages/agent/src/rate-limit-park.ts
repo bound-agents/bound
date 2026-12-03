@@ -1,0 +1,213 @@
+import type { Database } from "bun:sqlite";
+import { insertRow, listPendingRateLimitParkTasksForThread, updateRow } from "@bound/core";
+import { classifyRouteError } from "@bound/loop";
+import { randomUUID } from "@bound/shared";
+
+/**
+ * Usage-limit parking (#387). When the only route serving a model returns a
+ * usage/rate-limit error with a known future reset time, the turn parks: a
+ * one-shot deferred resume task fires on the same thread at `resetsAt` plus a
+ * small jitter, instead of the turn failing outright or spinning on retries.
+ */
+
+/** Longest wait a turn auto-parks for. A later (or unknown) reset ends the turn. */
+export const RATE_LIMIT_PARK_MAX_MS = 6 * 60 * 60 * 1000;
+
+/** Added to `resetsAt` so the resume lands just after the provider's window reopens. */
+export const RATE_LIMIT_PARK_JITTER_MS = 2_000;
+
+/**
+ * Consecutive parks one thread may chain (park → resume → capped again → park)
+ * before the turn ends with a terminal error. Bounds a provider whose reset
+ * time keeps sliding forward.
+ */
+export const RATE_LIMIT_PARK_MAX_CHAIN = 3;
+
+/** `trigger_spec.reason` marking a deferred task as a usage-limit resume. */
+const RATE_LIMIT_PARK_REASON = "rate_limit_park";
+
+export interface RateLimitParkSpec {
+	type: "deferred";
+	at: string;
+	reason: typeof RATE_LIMIT_PARK_REASON;
+	model: string;
+	route_id: string | null;
+	resets_at: string;
+	/** 1 for the first park in a chain, incremented on each re-park. */
+	attempt: number;
+}
+
+export type RateLimitParkDecision =
+	| { kind: "park"; resetsAt: number; waitMs: number }
+	| {
+			kind: "terminal";
+			reason: "unknown_reset" | "reset_passed" | "beyond_cap" | "chain_exhausted";
+			resetsAt?: number;
+	  };
+
+function readResetsAt(error: unknown): number | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	const value = (error as { resetsAt?: unknown }).resetsAt;
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Decide whether a terminal model error should park the turn. Returns null for
+ * errors that are not usage/rate limits (those keep the ordinary terminal
+ * path). `priorAttempts` is the park chain length that led to this run (0 when
+ * the run was not itself a park resume).
+ */
+export function decideRateLimitPark(
+	error: unknown,
+	nowMs: number,
+	priorAttempts = 0,
+	maxWaitMs: number = RATE_LIMIT_PARK_MAX_MS,
+): RateLimitParkDecision | null {
+	if (classifyRouteError(error) !== "rate_limit") return null;
+	const resetsAt = readResetsAt(error);
+	if (resetsAt === undefined) return { kind: "terminal", reason: "unknown_reset" };
+	const waitMs = resetsAt - nowMs;
+	if (waitMs <= 0) return { kind: "terminal", reason: "reset_passed", resetsAt };
+	if (waitMs > maxWaitMs) return { kind: "terminal", reason: "beyond_cap", resetsAt };
+	if (priorAttempts >= RATE_LIMIT_PARK_MAX_CHAIN) {
+		return { kind: "terminal", reason: "chain_exhausted", resetsAt };
+	}
+	return { kind: "park", resetsAt, waitMs };
+}
+
+/** Parse a task `trigger_spec` as a park spec, or null when it is not one. */
+export function parseRateLimitParkSpec(
+	triggerSpec: string | null | undefined,
+): RateLimitParkSpec | null {
+	if (!triggerSpec) return null;
+	try {
+		const parsed = JSON.parse(triggerSpec) as Partial<RateLimitParkSpec>;
+		if (parsed?.type === "deferred" && parsed.reason === RATE_LIMIT_PARK_REASON) {
+			return parsed as RateLimitParkSpec;
+		}
+	} catch {
+		// Not JSON → not a park spec.
+	}
+	return null;
+}
+
+/**
+ * Cancel every pending park resume task on `threadId`. Called when a newer run
+ * supersedes the park (a user message, a model switch, or a thread cancel), so
+ * a stale resume never fires later. Returns the cancelled task ids.
+ */
+export function cancelRateLimitParkTasks(db: Database, siteId: string, threadId: string): string[] {
+	const pending = listPendingRateLimitParkTasksForThread(db, threadId);
+	const now = new Date().toISOString();
+	for (const task of pending) {
+		updateRow(
+			db,
+			"tasks",
+			task.id,
+			{ status: "cancelled", next_run_at: null, modified_at: now },
+			siteId,
+		);
+	}
+	return pending.map((t) => t.id);
+}
+
+export interface ScheduleRateLimitResumeParams {
+	threadId: string;
+	/** Logical model the parked turn requested; the resume reruns on it. */
+	model: string;
+	/** Thread/task model hint to carry onto the resume task. */
+	modelHint: string | null;
+	routeId: string | null;
+	resetsAt: number;
+	attempt: number;
+	/** Thread that owns the parked turn (for task provenance). */
+	originThreadId?: string | null;
+}
+
+/**
+ * Schedule the one-shot resume for a parked turn. Idempotent per thread: any
+ * earlier pending park task for the thread is cancelled first, so a thread
+ * holds at most one pending resume. Returns the new task id and run instant.
+ */
+export function scheduleRateLimitResume(
+	db: Database,
+	siteId: string,
+	params: ScheduleRateLimitResumeParams,
+): { taskId: string; runAt: string } {
+	cancelRateLimitParkTasks(db, siteId, params.threadId);
+	const taskId = randomUUID();
+	const now = new Date().toISOString();
+	const runAt = new Date(params.resetsAt + RATE_LIMIT_PARK_JITTER_MS).toISOString();
+	const resetsAtIso = new Date(params.resetsAt).toISOString();
+	const spec: RateLimitParkSpec = {
+		type: "deferred",
+		at: runAt,
+		reason: RATE_LIMIT_PARK_REASON,
+		model: params.model,
+		route_id: params.routeId,
+		resets_at: resetsAtIso,
+		attempt: params.attempt,
+	};
+	insertRow(
+		db,
+		"tasks",
+		{
+			id: taskId,
+			type: "deferred",
+			status: "pending",
+			trigger_spec: JSON.stringify(spec),
+			payload:
+				`The previous turn on this thread was parked because ${params.model} hit its usage limit ` +
+				`(route ${params.routeId ?? "unknown"}, reset at ${resetsAtIso}). The limit has now reset: ` +
+				"continue the interrupted work from where it stopped.",
+			created_at: now,
+			created_by: siteId,
+			thread_id: params.threadId,
+			origin_thread_id: params.originThreadId ?? params.threadId,
+			claimed_by: null,
+			claimed_at: null,
+			lease_id: null,
+			next_run_at: runAt,
+			last_run_at: null,
+			run_count: 0,
+			max_runs: 1,
+			requires: null,
+			model_hint: params.modelHint,
+			no_history: 0,
+			inject_mode: "results",
+			depends_on: null,
+			require_success: 0,
+			alert_threshold: 1,
+			consecutive_failures: 0,
+			event_depth: 0,
+			no_quiescence: 1,
+			heartbeat_at: null,
+			result: null,
+			error: null,
+			modified_at: now,
+			deleted: 0,
+			allow_fallback: 0,
+			system_prompt_addition: null,
+		},
+		siteId,
+	);
+	return { taskId, runAt };
+}
+
+/** Operator-facing reason text for a usage-limit error that did not park. */
+export function describeRateLimitTerminal(
+	decision: Extract<RateLimitParkDecision, { kind: "terminal" }>,
+	model: string,
+): string {
+	const at = decision.resetsAt !== undefined ? new Date(decision.resetsAt).toISOString() : null;
+	switch (decision.reason) {
+		case "unknown_reset":
+			return `${model} hit its usage limit and the provider did not report a reset time, so the turn was not parked. Switch models or retry later.`;
+		case "reset_passed":
+			return `${model} hit its usage limit; the reported reset time ${at} has already passed. Retry, or switch models if the limit persists.`;
+		case "beyond_cap":
+			return `${model} hit its usage limit and resets at ${at}, beyond the ${RATE_LIMIT_PARK_MAX_MS / 3_600_000}h auto-park window, so the turn was not parked. Switch models or retry after the reset.`;
+		case "chain_exhausted":
+			return `${model} is still usage-limited after ${RATE_LIMIT_PARK_MAX_CHAIN} parked resumes (latest reset ${at}); the turn was not parked again. Switch models or retry after the reset.`;
+	}
+}

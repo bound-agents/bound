@@ -1,6 +1,8 @@
 <script lang="ts">
 	import type {
 		LlmFallbackEvent,
+		LlmRateLimitParkClearedEvent,
+		LlmRateLimitParkedEvent,
 		LlmRefusalEvent,
 		ThreadDetail,
 		TurnProvenanceInfo,
@@ -422,6 +424,8 @@
 		client.on("thread:status", handleThreadStatus);
 		client.on("llm:refusal", onLlmRefusal);
 		client.on("llm:fallback", onLlmFallback);
+		client.on("llm:rate_limit_parked", onRateLimitParked);
+		client.on("llm:rate_limit_park_cleared", onRateLimitParkCleared);
 		client.on("stream:chunk", handleStreamChunk);
 		client.on("error", handleServerError);
 		connectWebSocket();
@@ -465,6 +469,8 @@
 		client.off("thread:status", handleThreadStatus);
 		client.off("llm:refusal", onLlmRefusal);
 		client.off("llm:fallback", onLlmFallback);
+		client.off("llm:rate_limit_parked", onRateLimitParked);
+		client.off("llm:rate_limit_park_cleared", onRateLimitParkCleared);
 		client.off("stream:chunk", handleStreamChunk);
 		client.off("error", handleServerError);
 	});
@@ -730,6 +736,20 @@
 		liveRefusalCategory = data.category;
 	}
 
+	// #387: the turn is parked on a single-route usage limit until its reset.
+	// Cleared when the resume runs, a new message supersedes it, or a cancel.
+	let rateLimitPark = $state<LlmRateLimitParkedEvent | null>(null);
+
+	function onRateLimitParked(data: LlmRateLimitParkedEvent): void {
+		if (data.thread_id !== threadId) return;
+		rateLimitPark = data;
+	}
+
+	function onRateLimitParkCleared(data: LlmRateLimitParkClearedEvent): void {
+		if (data.thread_id !== threadId) return;
+		rateLimitPark = null;
+	}
+
 	function onLlmFallback(data: LlmFallbackEvent): void {
 		if (data.thread_id !== threadId) return;
 		liveSubstitution = {
@@ -893,6 +913,12 @@
 			{/if}
 		</div>
 	</div>
+	{#if rateLimitPark}
+		<div class="rate-limit-park" role="status">
+			Waiting for {modelDisplay(rateLimitPark.model)} quota reset at
+			{new Date(rateLimitPark.resets_at).toLocaleString()} (send a message or switch model to override)
+		</div>
+	{/if}
 
 	<!-- Body: conversation + right panel -->
 	<div class="body">
@@ -1595,6 +1621,13 @@
 		.panel-body {
 			padding: 16px 14px;
 		}
+	}
+
+	.rate-limit-park {
+		padding: 6px 16px;
+		font-size: 12px;
+		color: var(--text-secondary, inherit);
+		border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.3));
 	}
 
 	.load-error {
