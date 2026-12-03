@@ -13,6 +13,10 @@ import { isFullscreenReservedInput, isInspectorKey } from "../tui/util/fullscree
 import {
 	buildYardInspectorDetailRows,
 	buildYardInspectorEntries,
+	mergeAuxRuns,
+	mergeInspectableYards,
+	reconstructPersistedAuxRuns,
+	reconstructPersistedYards,
 	yardProgramsByToolCall,
 } from "../tui/util/yard-inspector";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
@@ -379,5 +383,211 @@ describe("ChatView --fullscreen inspector (#406)", () => {
 		await tick();
 		expect(lastFrame()).not.toContain("Yard & aux inspector");
 		unmount();
+	});
+
+	it("Ctrl+O on a freshly attached thread lists Yard and aux runs that exist only in persisted messages (#415)", async () => {
+		const AUX_THREAD = "cccccccc-1111-2222-3333-444444444444";
+		const BG_THREAD = "dddddddd-1111-2222-3333-444444444444";
+		const row = (id: string, role: string, created: string, extra: Partial<Message>): Message =>
+			({
+				id,
+				thread_id: "thread-123",
+				role,
+				content: "",
+				model_id: null,
+				tool_name: null,
+				created_at: created,
+				modified_at: null,
+				host_origin: "h",
+				deleted: 0,
+				exit_code: null,
+				metadata: null,
+				...extra,
+			}) as Message;
+		const messages: Message[] = [
+			row("u1", "user", "2026-12-03T10:00:00.000Z", { content: "go" }),
+			row("c1", "tool_call", "2026-12-03T10:00:01.000Z", {
+				content: JSON.stringify([
+					{
+						type: "tool_use",
+						id: "tu-yard",
+						name: "yard",
+						input: { program: "function* main() { return 'PERSISTED-PROGRAM'; }" },
+					},
+				]),
+			}),
+			row("r1", "tool_result", "2026-12-03T10:01:01.000Z", {
+				tool_name: "tu-yard",
+				content: JSON.stringify({ result: { ok: "YARD-RESULT" }, trace_id: "trace-persisted" }),
+			}),
+			row("c2", "tool_call", "2026-12-03T10:02:00.000Z", {
+				content: JSON.stringify([
+					{
+						type: "tool_use",
+						id: "tu-aux",
+						name: "aux",
+						input: { action: "invoke", name: "historian", instructions: "dig" },
+					},
+					{
+						type: "tool_use",
+						id: "tu-bg",
+						name: "aux",
+						input: { action: "invoke", name: "courier", instructions: "run", background: true },
+					},
+				]),
+			}),
+			row("r2", "tool_result", "2026-12-03T10:03:00.000Z", {
+				tool_name: "tu-aux",
+				content: "found it",
+				metadata: JSON.stringify({ aux_thread: AUX_THREAD }),
+			}),
+			// Legacy background placeholder: thread only in the text, still running.
+			row("r3", "tool_result", "2026-12-03T10:03:01.000Z", {
+				tool_name: "tu-bg",
+				content: `Auxiliary agent 'courier' queued on thread ${BG_THREAD} — running in background.`,
+				metadata: JSON.stringify({ background: true }),
+			}),
+		];
+		const auxThreadMessages = [
+			{ ...auxMessages[0], thread_id: AUX_THREAD, content: "HISTORIAN-ERRAND" },
+			{ ...auxMessages[1], thread_id: AUX_THREAD, content: "HISTORIAN-REPLY" },
+		] as Message[];
+		const listMessages = vi.fn(async (id: string) => (id === AUX_THREAD ? auxThreadMessages : []));
+		const client = {
+			on: vi.fn(),
+			off: vi.fn(),
+			listMessages,
+		} as unknown as ChatViewProps["client"];
+		const props: ChatViewProps = {
+			client,
+			threadId: "thread-123",
+			model: "m",
+			connectionState: "connected",
+			cwd: "/tmp/w",
+			commitHash: "sha",
+			messages,
+			inFlightTools: new Map(),
+			mcpServerCount: 0,
+			bannerMessage: null,
+			bannerType: null,
+			ctrlCHint: null,
+			isProcessing: false,
+			onModelChange: vi.fn(),
+			onModelPicker: vi.fn(),
+			onAttachThread: vi.fn(),
+			onMcpView: vi.fn(),
+			onInspect: vi.fn(),
+			onClear: vi.fn(),
+			onBannerDismiss: vi.fn(),
+			onSendMessage: vi.fn(),
+			fullscreen: true,
+		};
+		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
+		await tick();
+		stdin.write("\u000F");
+		await tick();
+		const open = lastFrame() ?? "";
+		expect(open).toContain("Yard & aux inspector — 3 entries");
+		expect(open).toContain("Yard · completed");
+		expect(open).toContain("aux · historian · done · 1m 0s · thread cccccccc");
+		expect(open).toMatch(/❯ .*aux · courier · running.*thread dddddddd · background/);
+		// Open the historical aux entry: its full thread loads and scrolls.
+		stdin.write("k");
+		await tick();
+		stdin.write("\r");
+		await tick();
+		expect(listMessages).toHaveBeenCalledWith(AUX_THREAD);
+		stdin.write("G");
+		await tick();
+		const detail = lastFrame() ?? "";
+		expect(detail).toContain("HISTORIAN-REPLY");
+		// And the persisted Yard: whole program + result.
+		stdin.write("\u001B");
+		await tick();
+		stdin.write("g");
+		await tick();
+		stdin.write("\r");
+		await tick();
+		stdin.write("G");
+		await tick();
+		const yard = lastFrame() ?? "";
+		expect(yard).toContain("YARD-RESULT");
+		unmount();
+	});
+});
+
+describe("persisted run reconstruction (#415)", () => {
+	const live: YardTreeSnapshot = { ...tree, traceId: "trace-live", toolCallId: "tu-y" };
+	const callRow = {
+		...auxMessages[0],
+		id: "c",
+		role: "tool_call",
+		created_at: "2026-12-03T10:00:00.000Z",
+		content: JSON.stringify([
+			{ type: "tool_use", id: "tu-y", name: "yard", input: { program: "P", input: { a: 1 } } },
+			{ type: "tool_use", id: "tu-a", name: "aux", input: { action: "invoke", name: "x" } },
+			{ type: "tool_use", id: "tu-v", name: "aux", input: { action: "invoke", name: "nope" } },
+		]),
+	} as unknown as Message;
+	const resultRow = (toolName: string, content: string, metadata: string | null = null) =>
+		({
+			...auxMessages[0],
+			id: `r-${toolName}`,
+			role: "tool_result",
+			tool_name: toolName,
+			created_at: "2026-12-03T10:00:30.000Z",
+			content,
+			metadata,
+		}) as unknown as Message;
+	const messages = [
+		callRow,
+		resultRow("tu-y", `${JSON.stringify({ result: 7, trace_id: "trace-live" })}\n[duration: 1s]`),
+		resultRow("tu-a", "ok", JSON.stringify({ aux_thread: "child-1" })),
+		resultRow("tu-v", "Error: no active auxiliary agent named 'nope'"),
+	];
+
+	it("rebuilds yard trees and aux runs, skipping calls that name no thread", () => {
+		const [yard] = reconstructPersistedYards(messages);
+		expect(yard).toMatchObject({
+			traceId: "trace-live",
+			phase: "completed",
+			programPreview: "P",
+			inputPreview: '{"a":1}',
+			toolCallId: "tu-y",
+			startedAt: "2026-12-03T10:00:00.000Z",
+			finishedAt: "2026-12-03T10:00:30.000Z",
+		});
+		expect(reconstructPersistedAuxRuns(messages)).toEqual([
+			{
+				threadId: "child-1",
+				agentName: "x",
+				callId: "tu-a",
+				background: false,
+				startedAt: Date.parse("2026-12-03T10:00:00.000Z"),
+				finishedAt: Date.parse("2026-12-03T10:00:30.000Z"),
+			},
+		]);
+	});
+
+	it("live session state wins duplicates on trace id, tool-call id, thread id, or call id", () => {
+		const persisted = reconstructPersistedYards(messages);
+		const byCall = { ...persisted[0], traceId: "other-trace" };
+		const merged = mergeInspectableYards({ live: [live], completed: [] }, [...persisted, byCall]);
+		expect(merged).toEqual([{ tree: live, running: true }]);
+		const historical = { ...persisted[0], traceId: "t-old", toolCallId: "tu-old" };
+		expect(mergeInspectableYards({ live: [], completed: [] }, [historical])).toEqual([
+			{ tree: historical, running: false },
+		]);
+		const [persistedAux] = reconstructPersistedAuxRuns(messages);
+		const liveAux: AuxRun = {
+			threadId: "child-1",
+			agentName: "x",
+			background: false,
+			startedAt: 1,
+		};
+		expect(mergeAuxRuns([liveAux], [persistedAux])).toEqual([liveAux]);
+		const liveByCall: AuxRun = { ...liveAux, threadId: "child-9", callId: "tu-a" };
+		expect(mergeAuxRuns([liveByCall], [persistedAux])).toEqual([liveByCall]);
+		expect(mergeAuxRuns([], [persistedAux])).toEqual([persistedAux]);
 	});
 });

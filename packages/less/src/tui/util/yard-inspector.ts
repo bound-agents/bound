@@ -1,5 +1,5 @@
 import type { Message, ThemedToken } from "@bound/shared";
-import { formatYardValue } from "@bound/shared/yard-format";
+import { formatYardValue, parseLeadingJsonValue } from "@bound/shared/yard-format";
 import { highlightLineToRows, wrapTokenRow } from "../components/HighlightedCode";
 import type { AuxRun } from "../hooks/useAuxRuns";
 import type { YardNodeSnapshot, YardTreeSnapshot } from "../hooks/useYardExecutions";
@@ -155,6 +155,194 @@ export function yardProgramsByToolCall(messages: readonly Message[]): Map<string
 		}
 	}
 	return programs;
+}
+
+type ToolUseBlock = { id: string; name: string; input: unknown };
+
+function toolUseBlocks(msg: Message): ToolUseBlock[] {
+	if (msg.role !== "tool_call" || typeof msg.content !== "string") return [];
+	const blocks = parseMessageContent<ToolUseLite>(msg.content);
+	if (typeof blocks === "string") return [];
+	return blocks.flatMap((block) =>
+		block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string"
+			? [{ id: block.id, name: block.name, input: block.input }]
+			: [],
+	);
+}
+
+/** Persisted tool_result rows keyed by the tool_use id they answer (`tool_name`). */
+function resultsByCallId(messages: readonly Message[]): Map<string, Message> {
+	const results = new Map<string, Message>();
+	for (const msg of messages) {
+		if (msg.role === "tool_result" && msg.tool_name) results.set(msg.tool_name, msg);
+	}
+	return results;
+}
+
+function readMetadataBag(metadata: unknown): Record<string, unknown> | undefined {
+	if (metadata == null) return undefined;
+	let bag: unknown = metadata;
+	if (typeof metadata === "string") {
+		try {
+			bag = JSON.parse(metadata);
+		} catch {
+			return undefined;
+		}
+	}
+	return typeof bag === "object" && bag !== null && !Array.isArray(bag)
+		? (bag as Record<string, unknown>)
+		: undefined;
+}
+
+function readString(input: unknown, key: string): string | undefined {
+	if (typeof input !== "object" || input === null) return undefined;
+	const value = (input as Record<string, unknown>)[key];
+	return typeof value === "string" ? value : undefined;
+}
+
+function resultText(msg: Message): string {
+	if (typeof msg.content !== "string") return "";
+	const text = extractFullText(msg);
+	return text.length > 0 ? text : msg.content;
+}
+
+/**
+ * Completed Yard runs rebuilt from persisted `yard` tool_call + tool_result
+ * pairs (#415). A freshly attached thread saw none of its runs' lifecycle
+ * events, so this is the inspector's only record of them. The result row's
+ * `{ result, trace_id, usage }` JSON supplies the trace id; effects are not
+ * persisted, so the tree holds only its root run node.
+ */
+export function reconstructPersistedYards(messages: readonly Message[]): YardTreeSnapshot[] {
+	const results = resultsByCallId(messages);
+	const trees: YardTreeSnapshot[] = [];
+	for (const msg of messages) {
+		for (const block of toolUseBlocks(msg)) {
+			if (block.name !== "yard") continue;
+			const result = results.get(block.id);
+			if (!result) continue;
+			const raw = resultText(result);
+			const parsed = parseLeadingJsonValue(raw);
+			const value = parsed?.value as { trace_id?: unknown; result?: unknown } | undefined;
+			const traceId = typeof value?.trace_id === "string" ? value.trace_id : block.id;
+			const program = readString(block.input, "program");
+			const input = (block.input as { input?: unknown } | null | undefined)?.input;
+			const failed = (result.exit_code != null && result.exit_code !== 0) || /^\s*Error:/.test(raw);
+			const phase = failed ? "failed" : "completed";
+			trees.push({
+				traceId,
+				runId: traceId,
+				phase,
+				...(program !== undefined ? { programPreview: program } : {}),
+				...(input !== undefined ? { inputPreview: JSON.stringify(input) } : {}),
+				resultPreview:
+					value && typeof value === "object" && "result" in value && !parsed?.tail
+						? JSON.stringify(value.result)
+						: raw,
+				toolCallId: block.id,
+				startedAt: msg.created_at,
+				finishedAt: result.created_at,
+				nodes: [
+					{
+						id: traceId,
+						parentId: null,
+						node: { kind: "run", depth: 0 },
+						phase,
+						seq: 0,
+						startSeq: 0,
+						startedAt: msg.created_at,
+						finishedAt: result.created_at,
+					},
+				],
+			});
+		}
+	}
+	return trees;
+}
+
+/**
+ * Every Yard run the inspector lists: session lifecycle snapshots first, then
+ * persisted runs no snapshot covers. A live/session tree wins a duplicate on
+ * either its trace id or its invoking tool-call id.
+ */
+export function mergeInspectableYards(
+	session: { live: readonly YardTreeSnapshot[]; completed: readonly YardTreeSnapshot[] },
+	persisted: readonly YardTreeSnapshot[],
+): InspectableYard[] {
+	const sessionTrees = [...session.completed, ...session.live];
+	const traceIds = new Set(sessionTrees.map((tree) => tree.traceId));
+	const callIds = new Set(
+		sessionTrees.flatMap((tree) => (tree.toolCallId ? [tree.toolCallId] : [])),
+	);
+	const historical = persisted.filter(
+		(tree) => !traceIds.has(tree.traceId) && !(tree.toolCallId && callIds.has(tree.toolCallId)),
+	);
+	return [
+		...historical.map((tree) => ({ tree, running: false })),
+		...session.completed.map((tree) => ({ tree, running: false })),
+		...session.live.map((tree) => ({ tree, running: true })),
+	];
+}
+
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const THREAD_TRAILER_RE = new RegExp(`\\bThread: (${UUID})\\s*$`, "i");
+const QUEUED_RE = new RegExp(`\\bqueued on thread (${UUID})\\b`, "i");
+
+/**
+ * Aux invocations rebuilt from persisted `aux` (action=invoke) tool_call +
+ * tool_result pairs (#415). The child thread comes from the result row's
+ * `metadata.aux_thread`, falling back to the legacy `Thread: <uuid>` trailer
+ * or background "queued on thread <uuid>" placeholder. A background
+ * placeholder still carrying `metadata.background` is reported running.
+ * Calls whose result names no thread (validation errors) are skipped.
+ */
+export function reconstructPersistedAuxRuns(messages: readonly Message[]): AuxRun[] {
+	const results = resultsByCallId(messages);
+	const runs: AuxRun[] = [];
+	for (const msg of messages) {
+		for (const block of toolUseBlocks(msg)) {
+			if (block.name !== "aux" || readString(block.input, "action") !== "invoke") continue;
+			const agentName = readString(block.input, "name");
+			const result = results.get(block.id);
+			if (!agentName || !result) continue;
+			const bag = readMetadataBag(result.metadata);
+			const text = resultText(result);
+			const threadId =
+				(typeof bag?.aux_thread === "string" ? bag.aux_thread : undefined) ??
+				text.match(THREAD_TRAILER_RE)?.[1] ??
+				text.match(QUEUED_RE)?.[1];
+			if (!threadId) continue;
+			const startedAt = Date.parse(msg.created_at);
+			const finishedAt = Date.parse(result.created_at);
+			const inFlight = bag?.background === true;
+			runs.push({
+				threadId,
+				agentName,
+				callId: block.id,
+				background: (block.input as { background?: unknown }).background === true,
+				startedAt: Number.isFinite(startedAt) ? startedAt : 0,
+				...(!inFlight && Number.isFinite(finishedAt) ? { finishedAt } : {}),
+			});
+		}
+	}
+	return runs;
+}
+
+/**
+ * Persisted aux runs plus this session's live ones, oldest first. A live run
+ * wins a duplicate on its child thread id or invoking call id.
+ */
+export function mergeAuxRuns(
+	live: readonly AuxRun[],
+	persisted: readonly AuxRun[],
+): readonly AuxRun[] {
+	if (persisted.length === 0) return live;
+	const threadIds = new Set(live.map((run) => run.threadId));
+	const callIds = new Set(live.flatMap((run) => (run.callId ? [run.callId] : [])));
+	const historical = persisted.filter(
+		(run) => !threadIds.has(run.threadId) && !(run.callId && callIds.has(run.callId)),
+	);
+	return [...historical, ...live];
 }
 
 function auxRunLabel(run: AuxRun, nowMs: number): string {

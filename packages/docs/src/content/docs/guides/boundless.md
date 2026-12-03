@@ -107,6 +107,10 @@ Press Escape while the input is empty to clear every staged attachment.
 
 While the model writes a tool call's arguments, the live area shows a spinner with the tool name and up to four `key: value` argument lines, each trimmed to its newest text. The preview becomes the running tool card when the call dispatches to this terminal, and clears when the tool call is saved or the turn ends.
 
+## Watch replies stream
+
+The agent's reply renders as the model writes it, as in the web UI. Reasoning shows as a dim `∴ thinking` block, and the reply text renders as Markdown under the agent header. Both clear when the saved assistant message arrives or the thread goes idle. In the default layout the preview keeps its newest lines and stays within the terminal height, with a `… N earlier lines streaming` row marking the cut. The fullscreen layout streams the whole reply at the end of the transcript.
+
 ## Watch auxiliary work
 
 Foreground and background auxiliary invocations show a live running card while this terminal
@@ -195,10 +199,13 @@ lines and the first 12 lines of its input and result. A `… +N more lines · Ct
 marks each cut.
 
 `Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector in place of the transcript.
-The list holds every Yard run in the session, each run's effects indented beneath it, and every
+The list holds every Yard run on the thread, each run's effects indented beneath it, and every
 `aux` invocation from this thread. Each row shows status, duration, and the aux thread ID.
-Aux invocations made outside a Yard are listed after the runs. `Enter` opens the selected entry in
-full:
+Runs that finished before this terminal attached come from the thread's saved tool calls and
+results. They list without per-effect rows, because effects are not saved, but you can still open
+them: a saved Yard shows its program, input, and result, and a saved aux invocation loads its
+thread. Aux invocations made outside a Yard are listed after the runs. `Enter` opens the selected
+entry in full:
 
 - a Yard run shows the whole highlighted program, input, every effect, result, and summary
 - an effect shows its status, timing, error, and output
