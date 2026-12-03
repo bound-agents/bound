@@ -206,6 +206,21 @@ export type ConsistencyRequestPayload = {
 	 * keeps the full row stream for that table.
 	 */
 	table_digests?: Record<string, string>;
+	/**
+	 * Requester's per-bucket state digests (#410): for each table, exactly
+	 * `TABLE_DIGEST_BUCKET_COUNT` `b1:<sha256 hex>` entries indexed by bucket. A
+	 * responder that understands them streams only the rows of mismatched
+	 * buckets, or answers the table with one `digest_match` frame whose `digest`
+	 * is the `bt1:` summary when every bucket matches. Older responders ignore
+	 * the field; a missing or malformed entry falls back to `table_digests`.
+	 */
+	table_bucket_digests?: Record<string, string[]>;
+	/**
+	 * Bucket scope of the table at `resume_table_index`, echoed from the
+	 * interrupted stream's `bucket_scope` so the responder resumes `resume_offset`
+	 * inside the same `(bucket, pk)`-ordered row set.
+	 */
+	resume_bucket_scope?: number[];
 };
 
 export type ConsistencyResponsePayload = {
@@ -238,6 +253,12 @@ export type ConsistencyResponsePayload = {
 	digest_match?: boolean;
 	/** The responder's table digest, echoed so the requester can verify a match. */
 	digest?: string;
+	/**
+	 * Ascending bucket indexes this table's advertisement is limited to (#410).
+	 * Present on every frame of a bucket-scoped table; the requester diffs only
+	 * its local rows in these buckets. Absent means the whole table.
+	 */
+	bucket_scope?: number[];
 };
 
 export type RowPullRequestPayload = {

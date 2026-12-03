@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { SyncedTableName } from "@bound/shared";
 import { CryptoHasher } from "bun";
 import { CONSISTENCY_TABLES, getPkColumn, validateColumnName } from "./change-log.js";
+import { bucketSqlExpression, TABLE_DIGEST_BUCKET_COUNT } from "./row-buckets.js";
 import { getCachedRowStateHashes } from "./row-hash-cache.js";
 
 export interface TableDiff {
@@ -167,13 +168,21 @@ export interface ConsistencyEntry {
  * Spoke-side helper: fetch all backfillable rows from the table, hash each,
  * and return sorted entries. Matches the `messages.role != 'system'` filter
  * from `getBackfillablePksSorted` (system messages are reducer-rejected).
+ *
+ * With `buckets`, only rows of those digest buckets are returned (#410), so a
+ * bucket-scoped advertisement is diffed against exactly the same row set.
  */
 export function getBackfillableEntriesSorted(
 	db: Database,
 	table: SyncedTableName,
+	buckets?: readonly number[],
 ): ConsistencyEntry[] {
 	const pkCol = getPkColumn(table);
-	const query = `SELECT ${pkCol}, modified_at FROM ${table}${syncableWhereClause(table)} ORDER BY ${pkCol} ASC`;
+	validateColumnName(pkCol);
+	const conditions = [syncableRowPredicate(table)];
+	if (buckets !== undefined) conditions.push(bucketScopeCondition(pkCol, buckets));
+	const where = conditions.filter((condition): condition is string => condition !== null);
+	const query = `SELECT ${pkCol}, modified_at FROM ${table}${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${pkCol} ASC`;
 	const rows = db.query(query).all() as Array<Record<string, unknown>>;
 	const cached = getCachedRowStateHashes(
 		db,
@@ -323,4 +332,221 @@ export function computeTableStateDigest(
 		cursor = pks[pks.length - 1];
 	}
 	return { digest: `v1:${hasher.digest("hex")}`, rowCount, cacheHitCount, cacheMissCount };
+}
+
+// ── Bucketed table digests (#410) ─────────────────────────────────────────
+
+const BUCKET_DIGEST_PATTERN = /^b1:[0-9a-f]{64}$/;
+const BUCKET_SUMMARY_PATTERN = /^bt1:[0-9a-f]{64}$/;
+
+/**
+ * Maximum age of a cached bucket digest before it is recomputed from rows.
+ * Triggers invalidate a bucket on every SQL write, raw writes included, so this
+ * is a safeguard: a bucket whose invalidation was somehow missed (a table that
+ * predates its trigger, a cache row restored from a backup) can hide drift for
+ * at most this long.
+ */
+export const BUCKET_DIGEST_MAX_AGE_MS = 60 * 60 * 1000;
+
+export interface TableBucketDigests {
+	/** One `b1:<sha256 hex>` digest per bucket, indexed by bucket. */
+	digests: string[];
+	/** Syncable row count per bucket, parallel to `digests`. */
+	rowCounts: number[];
+	/** Buckets rebuilt from rows during this call (dirty, expired, or forced). */
+	recomputedBuckets: number;
+	cacheHitCount: number;
+	cacheMissCount: number;
+}
+
+/** True only for an array of exactly {@link TABLE_DIGEST_BUCKET_COUNT} well-formed digests. */
+export function isTableBucketDigests(value: unknown): value is string[] {
+	return (
+		Array.isArray(value) &&
+		value.length === TABLE_DIGEST_BUCKET_COUNT &&
+		value.every((digest) => typeof digest === "string" && BUCKET_DIGEST_PATTERN.test(digest))
+	);
+}
+
+/** True for a well-formed bucket summary (`bt1:<sha256 hex>`). */
+export function isBucketDigestSummary(value: unknown): value is string {
+	return typeof value === "string" && BUCKET_SUMMARY_PATTERN.test(value);
+}
+
+/**
+ * Collapse a table's bucket digests into one echoable value. A responder whose
+ * buckets all match answers with this summary; the requester recomputes it from
+ * the digests it sent to verify the claim.
+ */
+export function summarizeBucketDigests(digests: readonly string[]): string {
+	const hasher = new CryptoHasher("sha256");
+	for (const digest of digests) hasher.update(`${digest}\n`);
+	return `bt1:${hasher.digest("hex")}`;
+}
+
+/**
+ * True for a strictly ascending list of in-range bucket indexes. Bucket scopes
+ * arrive over the wire, so they are validated before they narrow a diff.
+ */
+export function isBucketScope(value: unknown): value is number[] {
+	if (!Array.isArray(value) || value.length === 0) return false;
+	let previous = -1;
+	for (const bucket of value) {
+		if (!Number.isInteger(bucket) || bucket <= previous || bucket >= TABLE_DIGEST_BUCKET_COUNT)
+			return false;
+		previous = bucket;
+	}
+	return true;
+}
+
+function bucketScopeCondition(pkCol: string, buckets: readonly number[]): string {
+	if (!isBucketScope(buckets)) throw new Error("Invalid digest bucket scope");
+	return `${bucketSqlExpression(pkCol)} IN (${buckets.join(", ")})`;
+}
+
+function recomputeBucketDigest(
+	db: Database,
+	table: SyncedTableName,
+	pkCol: string,
+	bucket: number,
+): { digest: string; rowCount: number; cacheHitCount: number; cacheMissCount: number } {
+	const predicate = syncableRowPredicate(table);
+	const rows = db
+		.query(
+			`SELECT ${pkCol} AS pk FROM ${table} WHERE ${predicate ? `${predicate} AND ` : ""}${bucketSqlExpression(pkCol)} = ? ORDER BY ${pkCol} ASC`,
+		)
+		.all(bucket) as Array<{ pk: unknown }>;
+	const pks = rows.map((row) => String(row.pk));
+	const cached = getCachedRowStateHashes(db, table, pks, bucket);
+	const hasher = new CryptoHasher("sha256");
+	let rowCount = 0;
+	for (const pk of pks) {
+		const hash = cached.hashes.get(pk);
+		if (!hash) continue;
+		hasher.update(`${JSON.stringify([pk, hash])}\n`);
+		rowCount++;
+	}
+	return {
+		digest: `b1:${hasher.digest("hex")}`,
+		rowCount,
+		cacheHitCount: cached.cacheHitCount,
+		cacheMissCount: cached.cacheMissCount,
+	};
+}
+
+/**
+ * Per-bucket digests over the same `(pk, row state hash)` lines that
+ * {@link computeTableStateDigest} hashes, restricted to each bucket's rows in
+ * SQLite's binary PK order. Clean buckets come from `table_bucket_digests` in
+ * O(1); a bucket missing there (invalidated by a write), older than `maxAgeMs`,
+ * or forced is rebuilt from its rows through the bucket expression index. The
+ * whole read-recompute-store runs in one IMMEDIATE transaction, so a concurrent
+ * writer cannot slip a row between the rows read and the digest stored.
+ */
+export function computeTableBucketDigests(
+	db: Database,
+	table: SyncedTableName,
+	options: { maxAgeMs?: number; now?: number; force?: boolean } = {},
+): TableBucketDigests {
+	const pkCol = getPkColumn(table);
+	validateColumnName(pkCol);
+	const now = options.now ?? Date.now();
+	const maxAgeMs = options.maxAgeMs ?? BUCKET_DIGEST_MAX_AGE_MS;
+	const run = db.transaction((): TableBucketDigests => {
+		const stored = new Map<number, { digest: string; row_count: number; computed_at: string }>();
+		if (!options.force) {
+			const rows = db
+				.query(
+					"SELECT bucket, digest, row_count, computed_at FROM table_bucket_digests WHERE table_name = ?",
+				)
+				.all(table) as Array<{
+				bucket: number;
+				digest: string;
+				row_count: number;
+				computed_at: string;
+			}>;
+			for (const row of rows) stored.set(row.bucket, row);
+		}
+		const digests: string[] = [];
+		const rowCounts: number[] = [];
+		let recomputedBuckets = 0;
+		let cacheHitCount = 0;
+		let cacheMissCount = 0;
+		const computedAt = new Date(now).toISOString();
+		for (let bucket = 0; bucket < TABLE_DIGEST_BUCKET_COUNT; bucket++) {
+			const cached = stored.get(bucket);
+			const age = cached ? now - Date.parse(cached.computed_at) : Number.NaN;
+			if (cached && BUCKET_DIGEST_PATTERN.test(cached.digest) && age >= 0 && age <= maxAgeMs) {
+				digests.push(cached.digest);
+				rowCounts.push(cached.row_count);
+				continue;
+			}
+			const fresh = recomputeBucketDigest(db, table, pkCol, bucket);
+			recomputedBuckets++;
+			cacheHitCount += fresh.cacheHitCount;
+			cacheMissCount += fresh.cacheMissCount;
+			digests.push(fresh.digest);
+			rowCounts.push(fresh.rowCount);
+			db.run(
+				"INSERT INTO table_bucket_digests (table_name, bucket, digest, row_count, computed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(table_name, bucket) DO UPDATE SET digest = excluded.digest, row_count = excluded.row_count, computed_at = excluded.computed_at",
+				[table, bucket, fresh.digest, fresh.rowCount, computedAt],
+			);
+		}
+		return { digests, rowCounts, recomputedBuckets, cacheHitCount, cacheMissCount };
+	});
+	return run.immediate();
+}
+
+/** Indexes of buckets whose digests differ between two well-formed digest lists. */
+export function mismatchedBuckets(local: readonly string[], remote: readonly string[]): number[] {
+	const out: number[] = [];
+	for (let bucket = 0; bucket < TABLE_DIGEST_BUCKET_COUNT; bucket++) {
+		if (local[bucket] !== remote[bucket]) out.push(bucket);
+	}
+	return out;
+}
+
+/** Position inside a bucket-scoped stream: the last `(bucket, pk)` already sent. */
+export interface BucketScopeCursor {
+	bucket: number;
+	pk: string;
+}
+
+/**
+ * One page of a bucket-scoped consistency advertisement, ordered by
+ * `(bucket, pk)` and drawn from the same syncable rows the bucket digests cover.
+ * Pages after the first resume from `after` (live stream) or `offset` (a
+ * reconnect resume, which only carries a row offset).
+ */
+export function getBucketScopePage(
+	db: Database,
+	table: SyncedTableName,
+	buckets: readonly number[],
+	position: { after?: BucketScopeCursor; offset?: number },
+	limit: number,
+): Array<{ pk: string; modified_at: string | null; bucket: number }> {
+	const pkCol = getPkColumn(table);
+	validateColumnName(pkCol);
+	const bucketExpr = bucketSqlExpression(pkCol);
+	const conditions = [syncableRowPredicate(table), bucketScopeCondition(pkCol, buckets)].filter(
+		(condition): condition is string => condition !== null,
+	);
+	const params: Array<string | number> = [];
+	if (position.after) {
+		conditions.push(`(${bucketExpr}, ${pkCol}) > (?, ?)`);
+		params.push(position.after.bucket, position.after.pk);
+	}
+	params.push(limit);
+	const offsetClause = !position.after && position.offset ? " OFFSET ?" : "";
+	if (offsetClause) params.push(position.offset ?? 0);
+	const rows = db
+		.query(
+			`SELECT ${pkCol} AS pk, modified_at, ${bucketExpr} AS bucket FROM ${table} WHERE ${conditions.join(" AND ")} ORDER BY ${bucketExpr} ASC, ${pkCol} ASC LIMIT ?${offsetClause}`,
+		)
+		.all(...params) as Array<{ pk: unknown; modified_at: unknown; bucket: number }>;
+	return rows.map((row) => ({
+		pk: String(row.pk),
+		modified_at: typeof row.modified_at === "string" ? row.modified_at : null,
+		bucket: row.bucket,
+	}));
 }

@@ -52,7 +52,7 @@ describe("memory_edges schema and triggers", () => {
 
 			const triggers = db
 				.query(
-					"SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='memory_edges' AND name NOT LIKE 'rsh_inv_%' ORDER BY name",
+					"SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='memory_edges' AND name NOT LIKE 'rsh_inv_%' AND name NOT LIKE 'tbd_inv_%' ORDER BY name",
 				)
 				.all() as Array<{ name: string }>;
 

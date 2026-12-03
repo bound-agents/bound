@@ -1,0 +1,291 @@
+import { Database } from "bun:sqlite";
+import { beforeEach, describe, expect, it } from "bun:test";
+import {
+	BUCKET_DIGEST_MAX_AGE_MS,
+	computeTableBucketDigests,
+	getBackfillableEntriesSorted,
+	getBucketScopePage,
+	isBucketScope,
+	isTableBucketDigests,
+	mismatchedBuckets,
+	summarizeBucketDigests,
+} from "../consistency";
+import { bucketSqlExpression, computePkBucket, TABLE_DIGEST_BUCKET_COUNT } from "../row-buckets";
+import { applySchema, installRowHashInvalidationTriggers } from "../schema";
+
+const NOW = Date.parse("2026-12-03T12:00:00.000Z");
+
+function insertMessage(db: Database, id: string, role = "user", content = "content"): void {
+	db.run(
+		"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted) VALUES (?, 'thread-1', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 'hub', 0)",
+		[id, role, content],
+	);
+}
+
+function freshDb(): Database {
+	const db = new Database(":memory:");
+	applySchema(db);
+	return db;
+}
+
+/** A PK whose bucket is `bucket`, deterministic per (bucket, n). */
+function pkInBucket(bucket: number, n: number): string {
+	for (let i = 0; ; i++) {
+		const pk = `msg-${n}-${i}`;
+		if (computePkBucket(pk) === bucket) return pk;
+	}
+}
+
+describe("digest bucket function (#410)", () => {
+	it("the TypeScript bucket matches the SQLite expression for every kind of PK", () => {
+		const db = new Database(":memory:");
+		const pks = [
+			"",
+			"a",
+			"ab",
+			"abc",
+			"abcd",
+			"é",
+			"😀",
+			"x😀y",
+			"kéy😀z",
+			"12345",
+			"0",
+			crypto.randomUUID(),
+			"site-id-hex-0123456789abcdef",
+		];
+		for (let i = 0; i < 500; i++) pks.push(crypto.randomUUID());
+		for (const pk of pks) {
+			const row = db.query(`SELECT ${bucketSqlExpression("?1")} AS bucket`).get(pk) as {
+				bucket: number;
+			};
+			expect(row.bucket).toBe(computePkBucket(pk));
+			expect(row.bucket).toBeGreaterThanOrEqual(0);
+			expect(row.bucket).toBeLessThan(TABLE_DIGEST_BUCKET_COUNT);
+		}
+	});
+
+	it("spreads random UUIDs across every bucket", () => {
+		const counts = new Array<number>(TABLE_DIGEST_BUCKET_COUNT).fill(0);
+		for (let i = 0; i < 20_000; i++) counts[computePkBucket(crypto.randomUUID())]++;
+		const expected = 20_000 / TABLE_DIGEST_BUCKET_COUNT;
+		expect(Math.min(...counts)).toBeGreaterThan(expected * 0.6);
+		expect(Math.max(...counts)).toBeLessThan(expected * 1.4);
+	});
+
+	it("bucket-scoped reads use the expression index instead of a table scan", () => {
+		const db = freshDb();
+		const plan = db
+			.query(
+				`EXPLAIN QUERY PLAN SELECT id FROM messages WHERE role != 'system' AND ${bucketSqlExpression("id")} = ? ORDER BY id`,
+			)
+			.all(3) as Array<{ detail: string }>;
+		expect(plan.some((step) => step.detail.includes("idx_messages_digest_bucket"))).toBe(true);
+	});
+});
+
+describe("bucketed table digests (#410)", () => {
+	let db: Database;
+
+	beforeEach(() => {
+		db = freshDb();
+		for (let i = 0; i < 300; i++) insertMessage(db, `m-${i}`);
+	});
+
+	it("covers exactly the rows getBackfillableEntriesSorted returns", () => {
+		insertMessage(db, "sys-1", "system");
+		const digests = computeTableBucketDigests(db, "messages", { now: NOW });
+		const entries = getBackfillableEntriesSorted(db, "messages");
+		expect(digests.digests).toHaveLength(TABLE_DIGEST_BUCKET_COUNT);
+		expect(digests.rowCounts.reduce((sum, count) => sum + count, 0)).toBe(entries.length);
+		expect(entries.some((entry) => entry.pk === "sys-1")).toBe(false);
+		const allBuckets = Array.from({ length: TABLE_DIGEST_BUCKET_COUNT }, (_, bucket) => bucket);
+		expect(getBackfillableEntriesSorted(db, "messages", allBuckets)).toEqual(entries);
+		for (let bucket = 0; bucket < TABLE_DIGEST_BUCKET_COUNT; bucket++) {
+			const scoped = getBackfillableEntriesSorted(db, "messages", [bucket]);
+			expect(scoped.length).toBe(digests.rowCounts[bucket]);
+			expect(scoped.every((entry) => computePkBucket(entry.pk) === bucket)).toBe(true);
+		}
+	});
+
+	it("excludes role='system' messages so they never break digest equality", () => {
+		const other = freshDb();
+		for (let i = 0; i < 300; i++) insertMessage(other, `m-${i}`);
+		insertMessage(db, "sys-only-here", "system");
+		expect(computeTableBucketDigests(db, "messages", { now: NOW }).digests).toEqual(
+			computeTableBucketDigests(other, "messages", { now: NOW }).digests,
+		);
+	});
+
+	it("reuses cached bucket digests without re-walking rows", () => {
+		const first = computeTableBucketDigests(db, "messages", { now: NOW });
+		expect(first.recomputedBuckets).toBe(TABLE_DIGEST_BUCKET_COUNT);
+		const second = computeTableBucketDigests(db, "messages", { now: NOW + 1000 });
+		expect(second.recomputedBuckets).toBe(0);
+		expect(second.cacheHitCount + second.cacheMissCount).toBe(0);
+		expect(second.digests).toEqual(first.digests);
+		expect(second.rowCounts).toEqual(first.rowCounts);
+	});
+
+	it("a one-row change dirties only that row's bucket", () => {
+		const before = computeTableBucketDigests(db, "messages", { now: NOW });
+		db.run("UPDATE messages SET content = 'edited' WHERE id = 'm-42'");
+		const after = computeTableBucketDigests(db, "messages", { now: NOW });
+		expect(after.recomputedBuckets).toBe(1);
+		expect(mismatchedBuckets(before.digests, after.digests)).toEqual([computePkBucket("m-42")]);
+	});
+
+	it("inserts and physical deletes invalidate their bucket, raw SQL included", () => {
+		const before = computeTableBucketDigests(db, "messages", { now: NOW });
+		insertMessage(db, "brand-new");
+		db.run("DELETE FROM messages WHERE id = 'm-7'");
+		const after = computeTableBucketDigests(db, "messages", { now: NOW });
+		const expected = [...new Set([computePkBucket("brand-new"), computePkBucket("m-7")])].sort(
+			(a, b) => a - b,
+		);
+		expect(after.recomputedBuckets).toBe(expected.length);
+		expect(mismatchedBuckets(before.digests, after.digests)).toEqual(expected);
+	});
+
+	it("a role flip into or out of 'system' changes the bucket digest", () => {
+		const before = computeTableBucketDigests(db, "messages", { now: NOW });
+		db.run("UPDATE messages SET role = 'system' WHERE id = 'm-9'");
+		const hidden = computeTableBucketDigests(db, "messages", { now: NOW });
+		const bucket = computePkBucket("m-9");
+		expect(mismatchedBuckets(before.digests, hidden.digests)).toEqual([bucket]);
+		expect(hidden.rowCounts[bucket]).toBe((before.rowCounts[bucket] ?? 0) - 1);
+	});
+
+	it("expired or forced digests are recomputed, so a missed invalidation cannot hide drift forever", () => {
+		const truth = computeTableBucketDigests(db, "messages", { now: NOW });
+		// Simulate a missed invalidation: the stored digest no longer matches rows.
+		db.run(
+			"UPDATE table_bucket_digests SET digest = ? WHERE table_name = 'messages' AND bucket = 5",
+			[`b1:${"0".repeat(64)}`],
+		);
+		const stale = computeTableBucketDigests(db, "messages", { now: NOW + 1 });
+		expect(stale.digests[5]).toBe(`b1:${"0".repeat(64)}`);
+		const forced = computeTableBucketDigests(db, "messages", { now: NOW + 2, force: true });
+		expect(forced.recomputedBuckets).toBe(TABLE_DIGEST_BUCKET_COUNT);
+		expect(forced.digests).toEqual(truth.digests);
+
+		db.run(
+			"UPDATE table_bucket_digests SET digest = ? WHERE table_name = 'messages' AND bucket = 5",
+			[`b1:${"0".repeat(64)}`],
+		);
+		const expired = computeTableBucketDigests(db, "messages", {
+			now: NOW + 2 + BUCKET_DIGEST_MAX_AGE_MS + 1,
+		});
+		expect(expired.recomputedBuckets).toBe(TABLE_DIGEST_BUCKET_COUNT);
+		expect(expired.digests).toEqual(truth.digests);
+	});
+
+	it("a malformed stored digest is treated as dirty", () => {
+		computeTableBucketDigests(db, "messages", { now: NOW });
+		db.run(
+			"UPDATE table_bucket_digests SET digest = 'garbage' WHERE table_name = 'messages' AND bucket = 2",
+		);
+		expect(computeTableBucketDigests(db, "messages", { now: NOW }).recomputedBuckets).toBe(1);
+	});
+
+	it("equal tables summarize equal; any bucket difference changes the summary", () => {
+		const other = freshDb();
+		for (let i = 0; i < 300; i++) insertMessage(other, `m-${i}`);
+		const left = computeTableBucketDigests(db, "messages", { now: NOW }).digests;
+		const right = computeTableBucketDigests(other, "messages", { now: NOW }).digests;
+		expect(summarizeBucketDigests(left)).toBe(summarizeBucketDigests(right));
+		other.run("UPDATE messages SET content = 'x' WHERE id = 'm-1'");
+		const changed = computeTableBucketDigests(other, "messages", { now: NOW }).digests;
+		expect(summarizeBucketDigests(changed)).not.toBe(summarizeBucketDigests(left));
+		expect(mismatchedBuckets(left, changed)).toEqual([computePkBucket("m-1")]);
+	});
+
+	it("records each row's bucket in row_state_hashes", () => {
+		computeTableBucketDigests(db, "messages", { now: NOW });
+		const rows = db
+			.query("SELECT pk, bucket FROM row_state_hashes WHERE table_name = 'messages'")
+			.all() as Array<{ pk: string; bucket: number }>;
+		expect(rows).toHaveLength(300);
+		expect(rows.every((row) => row.bucket === computePkBucket(row.pk))).toBe(true);
+	});
+});
+
+describe("bucket-scoped pages (#410)", () => {
+	it("cursor pages and offset pages walk the same (bucket, pk)-ordered row set", () => {
+		const db = freshDb();
+		const scope = [3, 17, 40];
+		for (const bucket of scope)
+			for (let n = 0; n < 7; n++) insertMessage(db, pkInBucket(bucket, n));
+		for (let i = 0; i < 50; i++) insertMessage(db, `noise-${i}`);
+		insertMessage(db, pkInBucket(17, 99), "system");
+
+		const expected = getBackfillableEntriesSorted(db, "messages", scope)
+			.map((entry) => ({ bucket: computePkBucket(entry.pk), pk: entry.pk }))
+			.sort((a, b) => a.bucket - b.bucket || (a.pk < b.pk ? -1 : a.pk > b.pk ? 1 : 0));
+
+		const viaCursor: Array<{ bucket: number; pk: string }> = [];
+		let after: { bucket: number; pk: string } | undefined;
+		for (;;) {
+			const page = getBucketScopePage(db, "messages", scope, { after }, 4);
+			viaCursor.push(...page.map((row) => ({ bucket: row.bucket, pk: row.pk })));
+			if (page.length < 4) break;
+			const last = page.at(-1);
+			if (!last) break;
+			after = { bucket: last.bucket, pk: last.pk };
+		}
+		expect(viaCursor).toEqual(expected);
+
+		const viaOffset = getBucketScopePage(db, "messages", scope, { offset: 5 }, 100).map((row) => ({
+			bucket: row.bucket,
+			pk: row.pk,
+		}));
+		expect(viaOffset).toEqual(expected.slice(5));
+	});
+
+	it("rejects non-canonical scopes", () => {
+		expect(isBucketScope([1, 2, 3])).toBe(true);
+		expect(isBucketScope([])).toBe(false);
+		expect(isBucketScope([2, 1])).toBe(false);
+		expect(isBucketScope([1, 1])).toBe(false);
+		expect(isBucketScope([TABLE_DIGEST_BUCKET_COUNT])).toBe(false);
+		expect(isBucketScope([1.5])).toBe(false);
+		expect(isBucketScope("1")).toBe(false);
+		const db = freshDb();
+		expect(() => getBucketScopePage(db, "messages", [2, 1], {}, 10)).toThrow();
+	});
+
+	it("validates bucket digest lists", () => {
+		const good = new Array(TABLE_DIGEST_BUCKET_COUNT).fill(`b1:${"a".repeat(64)}`);
+		expect(isTableBucketDigests(good)).toBe(true);
+		expect(isTableBucketDigests(good.slice(1))).toBe(false);
+		expect(isTableBucketDigests([...good.slice(1), "v1:bad"])).toBe(false);
+		expect(isTableBucketDigests({})).toBe(false);
+	});
+});
+
+describe("row_state_hashes bucket migration (#410)", () => {
+	it("adds and backfills the bucket column on a pre-#410 cache", () => {
+		const db = new Database(":memory:");
+		db.run(`CREATE TABLE row_state_hashes (
+			table_name TEXT NOT NULL, pk TEXT NOT NULL, state_hash TEXT NOT NULL, hashed_at TEXT NOT NULL,
+			PRIMARY KEY (table_name, pk)
+		) STRICT, WITHOUT ROWID`);
+		for (const pk of ["alpha", "beta", "m-1", crypto.randomUUID()]) {
+			db.run("INSERT INTO row_state_hashes VALUES ('messages', ?, 'h', 'now')", [pk]);
+		}
+		applySchema(db);
+		installRowHashInvalidationTriggers(db);
+		const rows = db.query("SELECT pk, bucket FROM row_state_hashes").all() as Array<{
+			pk: string;
+			bucket: number;
+		}>;
+		expect(rows).toHaveLength(4);
+		expect(rows.every((row) => row.bucket === computePkBucket(row.pk))).toBe(true);
+		const indexes = db
+			.query(
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'row_state_hashes'",
+			)
+			.all() as Array<{ name: string }>;
+		expect(indexes.map((index) => index.name)).toContain("idx_row_state_hashes_bucket");
+	});
+});

@@ -1,9 +1,11 @@
 import type { Database, Statement } from "bun:sqlite";
 import {
 	acknowledgeDurableWorkTransfer,
+	type BucketScopeCursor,
 	beginDurableWorkTransfer,
 	CONSISTENCY_TABLES,
 	type ConsistencyEntry,
+	computeTableBucketDigests,
 	computeTableStateDigest,
 	createChangeLogEntry,
 	DURABLE_WORK_MAX_ATTEMPTS,
@@ -17,18 +19,24 @@ import {
 	findTaskById,
 	getBackfillableEntriesSorted,
 	getBackfillablePksSorted,
+	getBucketScopePage,
 	getCachedRowStateHashes,
 	getPkColumn as getPkColumnTyped,
 	InvalidDurableWorkRowError,
 	insertDurableWork,
+	isBucketDigestSummary,
+	isBucketScope,
+	isTableBucketDigests,
 	isTableStateDigest,
 	LOCAL_WORK_TARGET,
 	mergeDiffEntries,
 	mergeDiffPks,
+	mismatchedBuckets,
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
 	reclassifyTransferExhaustedDeadLetters,
 	rollbackUnsentDurableWorkTransfer,
+	summarizeBucketDigests,
 	sweepStaleTransferringDurableWork,
 	syncableWhereClause,
 	validateColumnName,
@@ -294,6 +302,8 @@ interface SnapshotState {
  * `digestRejected` marks a short-circuit claim that failed verification; the
  * table carries no rows either, so it is skipped for this cycle rather than
  * diffed against an empty advertisement.
+ * `bucketScope` limits the advertisement to those digest buckets (#410); the
+ * diff then compares only local rows in the same buckets.
  */
 type ConsistencyTableData = {
 	count: number;
@@ -301,7 +311,30 @@ type ConsistencyTableData = {
 	entries?: ConsistencyEntry[];
 	digestMatch?: boolean;
 	digestRejected?: boolean;
+	bucketScope?: number[];
 };
+
+/**
+ * Responder-side bucket state carried across pages (#410): the requester's
+ * per-table bucket digests, plus the scope and `(bucket, pk)` cursor of the
+ * table currently streaming, when it is bucket-scoped.
+ */
+type ConsistencyBucketStreamState = {
+	remote: Map<string, string[]>;
+	scope?: number[];
+	after?: BucketScopeCursor;
+};
+
+/** Requester-side resume position; `bucketScope` belongs to `tableIndex`. */
+type ConsistencyCursor = { tableIndex: number; offset: number; bucketScope?: number[] };
+
+function sameBucketScope(
+	left: readonly number[] | undefined,
+	right: readonly number[] | undefined,
+) {
+	if (left === undefined || right === undefined) return left === right;
+	return left.length === right.length && left.every((bucket, index) => bucket === right[index]);
+}
 
 interface ConsistencyObserver {
 	requestSent(details: {
@@ -2012,6 +2045,8 @@ export class WsTransport {
 			resume_offset?: number;
 			trace_context?: { traceparent: string; tracestate?: string };
 			table_digests?: unknown;
+			table_bucket_digests?: unknown;
+			resume_bucket_scope?: unknown;
 		},
 	): void {
 		if (!this.config.isHub) return;
@@ -2034,6 +2069,14 @@ export class WsTransport {
 		const resumeTable = payload.resume_table_index ?? 0;
 		const resumeOffset = payload.resume_offset ?? 0;
 		const remoteDigests = WsTransport.parseTableDigests(payload.table_digests, tables);
+		const remoteBucketDigests = WsTransport.parseTableBucketDigests(
+			payload.table_bucket_digests,
+			tables,
+		);
+		const resumeBucketScope =
+			resumeOffset > 0 && isBucketScope(payload.resume_bucket_scope)
+				? payload.resume_bucket_scope
+				: undefined;
 		if (resumeTable > 0 || resumeOffset > 0) {
 			this.config.logger?.debug("[consistency] Resuming from cursor", {
 				peerSiteId,
@@ -2069,6 +2112,7 @@ export class WsTransport {
 				serving,
 				new Map(),
 				remoteDigests,
+				{ remote: remoteBucketDigests, scope: resumeBucketScope },
 			);
 		} catch (error) {
 			this.failConsistencyServing(peerSiteId, payload.request_id, serving, error);
@@ -2091,6 +2135,25 @@ export class WsTransport {
 		for (const table of tables) {
 			const digest = Object.hasOwn(record, table) ? record[table] : undefined;
 			if (isTableStateDigest(digest)) digests.set(table, digest);
+		}
+		return digests;
+	}
+
+	/**
+	 * Keep only well-formed bucket digest lists for tables in this exchange
+	 * (#410). A table without one falls back to its v1 table digest, then to the
+	 * full row stream.
+	 */
+	private static parseTableBucketDigests(
+		value: unknown,
+		tables: readonly SyncedTableName[],
+	): Map<string, string[]> {
+		const digests = new Map<string, string[]>();
+		if (typeof value !== "object" || value === null || Array.isArray(value)) return digests;
+		const record = value as Record<string, unknown>;
+		for (const table of tables) {
+			const buckets = Object.hasOwn(record, table) ? record[table] : undefined;
+			if (isTableBucketDigests(buckets)) digests.set(table, buckets);
 		}
 		return digests;
 	}
@@ -2136,8 +2199,50 @@ export class WsTransport {
 			backpressureStartedAt?: number;
 			counts: Map<number, number>;
 			remoteDigests: Map<string, string>;
+			bucketState: ConsistencyBucketStreamState;
 		}
 	>();
+
+	/**
+	 * Compare the requester's bucket digests with ours at the start of a table
+	 * (#410). Returns `undefined` when this table has no usable bucket digests
+	 * (absent, malformed, or locally uncomputable), which falls back to the v1
+	 * table digest.
+	 */
+	private compareBucketDigests(
+		table: SyncedTableName,
+		remote: readonly string[],
+		serving: ConsistencyServingSpan | undefined,
+	): { matchDigest?: string; scope?: number[]; rowCount: number } | undefined {
+		const startedAt = performance.now();
+		let local: ReturnType<typeof computeTableBucketDigests>;
+		try {
+			local = computeTableBucketDigests(this.config.db, table);
+		} catch (error) {
+			this.config.logger?.debug("[consistency] Bucket digests unavailable; using v1 digest", {
+				table,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return undefined;
+		}
+		const scope = mismatchedBuckets(local.digests, remote);
+		serving?.digest?.({
+			matched: scope.length === 0,
+			durationMs: performance.now() - startedAt,
+			cacheHitCount: local.cacheHitCount,
+			cacheMissCount: local.cacheMissCount,
+		});
+		if (scope.length === 0) {
+			return {
+				matchDigest: summarizeBucketDigests(local.digests),
+				rowCount: local.rowCounts.reduce((sum, count) => sum + count, 0),
+			};
+		}
+		return {
+			scope,
+			rowCount: scope.reduce((sum, bucket) => sum + (local.rowCounts[bucket] ?? 0), 0),
+		};
+	}
 
 	private streamConsistencyPages(
 		peerSiteId: string,
@@ -2149,6 +2254,7 @@ export class WsTransport {
 		serving?: ConsistencyServingSpan,
 		counts: Map<number, number> = new Map(),
 		remoteDigests: Map<string, string> = new Map(),
+		bucketState: ConsistencyBucketStreamState = { remote: new Map() },
 	): void {
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) {
@@ -2169,13 +2275,27 @@ export class WsTransport {
 		// `syncableWhereClause` so the two sides cannot drift apart again.
 		const whereClause = syncableWhereClause(table);
 
-		// #248 short-circuit: at the start of a table, compare the requester's
-		// state digest with ours. Equal digests answer the table with one
-		// row-free frame; a mismatch falls through to the row advertisement.
-		// A table resumed mid-stream (offset/cursor set) always keeps streaming.
-		const remoteDigest =
-			offset === 0 && cursor === undefined ? remoteDigests.get(table) : undefined;
+		// At the start of a table, compare digests. Bucket digests (#410) come
+		// first: all-equal answers the table with one row-free frame, otherwise
+		// only the mismatched buckets stream. Without usable bucket digests the
+		// #248 v1 table digest decides between one row-free frame and the full
+		// table. A table resumed mid-stream keeps the scope it was streaming.
+		const atTableStart = offset === 0 && cursor === undefined && bucketState.after === undefined;
 		let digestMatch: { digest: string; rowCount: number } | undefined;
+		let bucketScope = atTableStart ? undefined : bucketState.scope;
+		const remoteBuckets = atTableStart ? bucketState.remote.get(table) : undefined;
+		const bucketResult =
+			remoteBuckets === undefined
+				? undefined
+				: this.compareBucketDigests(table, remoteBuckets, serving);
+		if (bucketResult?.matchDigest !== undefined) {
+			digestMatch = { digest: bucketResult.matchDigest, rowCount: bucketResult.rowCount };
+		} else if (bucketResult?.scope !== undefined) {
+			bucketScope = bucketResult.scope;
+			counts.set(tableIndex, bucketResult.rowCount);
+		}
+		const remoteDigest =
+			atTableStart && bucketResult === undefined ? remoteDigests.get(table) : undefined;
 		if (remoteDigest !== undefined) {
 			const digestStartedAt = performance.now();
 			const local = computeTableStateDigest(this.config.db, table);
@@ -2192,50 +2312,79 @@ export class WsTransport {
 		const countStartedAt = performance.now();
 		let count = digestMatch?.rowCount ?? counts.get(tableIndex);
 		if (count === undefined) {
-			const countRow = this.config.db
-				.query(`SELECT COUNT(*) AS c FROM ${table}${whereClause}`)
-				.get() as { c: number };
-			count = countRow.c;
+			if (bucketScope !== undefined) {
+				// A reconnect resume inside a bucket scope: the scope's row count
+				// comes from the (cached) bucket digests.
+				const scope = bucketScope;
+				const local = computeTableBucketDigests(this.config.db, table);
+				count = scope.reduce((sum, bucket) => sum + (local.rowCounts[bucket] ?? 0), 0);
+			} else {
+				const countRow = this.config.db
+					.query(`SELECT COUNT(*) AS c FROM ${table}${whereClause}`)
+					.get() as { c: number };
+				count = countRow.c;
+			}
 			counts.set(tableIndex, count);
 		}
 		const countMs = performance.now() - countStartedAt;
 
 		// Metadata paging remains narrow; only cache misses read full rows.
 		const selectStartedAt = performance.now();
-		const rows: Array<Record<string, unknown>> = digestMatch
-			? []
-			: cursor === undefined && offset > 0
-				? (this.config.db
-						.query(
-							`SELECT ${pkCol}, modified_at FROM ${table}${whereClause} ORDER BY ${pkCol} ASC LIMIT ? OFFSET ?`,
-						)
-						.all(pageSize + 1, offset) as Array<Record<string, unknown>>)
-				: (this.config.db
-						.query(
-							`SELECT ${pkCol}, modified_at FROM ${table}${cursor === undefined ? whereClause : `${whereClause ? `${whereClause} AND` : " WHERE"} ${pkCol} > ?`} ORDER BY ${pkCol} ASC LIMIT ?`,
-						)
-						.all(...(cursor === undefined ? [pageSize + 1] : [cursor, pageSize + 1])) as Array<
-						Record<string, unknown>
-					>);
+		let rows: Array<{ pk: string; modified_at: string | null; bucket?: number }>;
+		if (digestMatch) {
+			rows = [];
+		} else if (bucketScope !== undefined) {
+			rows = getBucketScopePage(
+				this.config.db,
+				table,
+				bucketScope,
+				{ after: bucketState.after, offset },
+				pageSize + 1,
+			);
+		} else {
+			const raw =
+				cursor === undefined && offset > 0
+					? (this.config.db
+							.query(
+								`SELECT ${pkCol}, modified_at FROM ${table}${whereClause} ORDER BY ${pkCol} ASC LIMIT ? OFFSET ?`,
+							)
+							.all(pageSize + 1, offset) as Array<Record<string, unknown>>)
+					: (this.config.db
+							.query(
+								`SELECT ${pkCol}, modified_at FROM ${table}${cursor === undefined ? whereClause : `${whereClause ? `${whereClause} AND` : " WHERE"} ${pkCol} > ?`} ORDER BY ${pkCol} ASC LIMIT ?`,
+							)
+							.all(...(cursor === undefined ? [pageSize + 1] : [cursor, pageSize + 1])) as Array<
+							Record<string, unknown>
+						>);
+			rows = raw.map((row) => ({
+				pk: String(row[pkCol]),
+				modified_at: typeof row.modified_at === "string" ? row.modified_at : null,
+			}));
+		}
 		const selectMs = performance.now() - selectStartedAt;
 		const hasMore = rows.length > pageSize;
 		const pageRows = rows.slice(0, pageSize);
-		const pks = pageRows.map((row) => String(row[pkCol]));
+		const pks = pageRows.map((row) => row.pk);
 		const hashStartedAt = performance.now();
 		const cached = getCachedRowStateHashes(this.config.db, table, pks);
 		const entries = pageRows.flatMap((row) => {
-			const pk = String(row[pkCol]);
-			const hash = cached.hashes.get(pk);
-			return hash
-				? [{ pk, hash, modified_at: typeof row.modified_at === "string" ? row.modified_at : null }]
-				: [];
+			const hash = cached.hashes.get(row.pk);
+			return hash ? [{ pk: row.pk, hash, modified_at: row.modified_at }] : [];
 		});
 		const hashMs = performance.now() - hashStartedAt;
 		const isLastTable = tableIndex === tables.length - 1;
 		const allDone = isLastTable && !hasMore;
 		const nextTableIndex = hasMore ? tableIndex : tableIndex + 1;
 		const nextOffset = hasMore ? offset + pageSize : 0;
-		const nextCursor = hasMore ? String(pageRows.at(-1)?.[pkCol]) : undefined;
+		const lastRow = pageRows.at(-1);
+		const nextCursor = hasMore && bucketScope === undefined ? lastRow?.pk : undefined;
+		const nextBucketState: ConsistencyBucketStreamState = {
+			remote: bucketState.remote,
+			...(hasMore && bucketScope !== undefined && lastRow?.bucket !== undefined
+				? { scope: bucketScope, after: { bucket: lastRow.bucket, pk: lastRow.pk } }
+				: {}),
+		};
+		const scopeFields = bucketScope !== undefined ? { bucket_scope: bucketScope } : {};
 
 		const encodeStartedAt = performance.now();
 		let frame = encodeFrame(
@@ -2254,6 +2403,7 @@ export class WsTransport {
 				next_offset: allDone ? undefined : nextOffset,
 				trace_data: undefined,
 				...(digestMatch ? { digest_match: true, digest: digestMatch.digest } : {}),
+				...scopeFields,
 			},
 			peer.symmetricKey,
 		);
@@ -2287,6 +2437,7 @@ export class WsTransport {
 					request_id: requestId,
 					trace_data: serving?.getTraceData?.(),
 					...(digestMatch ? { digest_match: true, digest: digestMatch.digest } : {}),
+					...scopeFields,
 				},
 				peer.symmetricKey,
 			);
@@ -2306,6 +2457,7 @@ export class WsTransport {
 				backpressureStartedAt: performance.now(),
 				counts,
 				remoteDigests,
+				bucketState: nextBucketState,
 			});
 			return;
 		}
@@ -2327,6 +2479,7 @@ export class WsTransport {
 					serving,
 					counts,
 					remoteDigests,
+					nextBucketState,
 				);
 			} catch (error) {
 				if (serving) this.failConsistencyServing(peerSiteId, requestId, serving, error);
@@ -2368,6 +2521,7 @@ export class WsTransport {
 					state.serving,
 					state.counts,
 					state.remoteDigests,
+					state.bucketState,
 				);
 			} catch (error) {
 				this.failConsistencyServing(peerSiteId, state.requestId, state.serving, error);
@@ -2385,9 +2539,17 @@ export class WsTransport {
 	 * connection makes the all-or-nothing exchange impossible to complete.
 	 */
 	private consistencyResumeState: {
-		cursor: { tableIndex: number; offset: number };
+		cursor: ConsistencyCursor;
 		data: Map<string, ConsistencyTableData>;
 	} | null = null;
+
+	/**
+	 * Connections whose responder has answered with bucket-digest semantics
+	 * (#410). Once a connection proves it, requests on it omit the O(N) v1
+	 * table digest; a new connection starts over, so a downgraded hub gets v1
+	 * digests again on its first exchange.
+	 */
+	private bucketDigestPeers = new WeakSet<PeerConnection>();
 
 	private pendingConsistencyRequests = new Map<
 		string,
@@ -2396,12 +2558,14 @@ export class WsTransport {
 			reject: (err: Error) => void;
 			data: Map<string, ConsistencyTableData>;
 			timer: Timer;
-			cursor: { tableIndex: number; offset: number };
+			cursor: ConsistencyCursor;
 			observer?: ConsistencyObserver;
 			/** Connection the request was sent on; responses can only arrive over it. */
 			peer: PeerConnection;
 			/** Table digests sent with this request; a `digest_match` must echo one. */
 			sentDigests: Map<string, string>;
+			/** `bt1:` summaries of the bucket digests sent; also gate bucket scopes. */
+			sentBucketSummaries: Map<string, string>;
 		}
 	>();
 
@@ -2444,6 +2608,7 @@ export class WsTransport {
 		const initialData = resume?.data ?? new Map();
 		const resumeTableIndex = resume?.cursor.tableIndex ?? 0;
 		const resumeOffset = resume?.cursor.offset ?? 0;
+		const resumeBucketScope = resumeOffset > 0 ? resume?.cursor.bucketScope : undefined;
 
 		const requestId = `cr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 		const framePayload: {
@@ -2453,12 +2618,23 @@ export class WsTransport {
 			resume_offset?: number;
 			trace_context?: { traceparent: string; tracestate?: string };
 			table_digests?: Record<string, string>;
+			table_bucket_digests?: Record<string, string[]>;
+			resume_bucket_scope?: number[];
 		} = { tables, request_id: requestId, trace_context: injectConsistencyTraceCarrier() };
-		const sentDigests = this.computeLocalTableDigests(tables);
+		const local = this.computeLocalTableDigests(tables, !this.bucketDigestPeers.has(hubPeer));
+		const sentDigests = local.digests;
+		const sentBucketSummaries = new Map<string, string>();
+		for (const [table, buckets] of local.bucketDigests) {
+			sentBucketSummaries.set(table, summarizeBucketDigests(buckets));
+		}
 		if (sentDigests.size > 0) framePayload.table_digests = Object.fromEntries(sentDigests);
+		if (local.bucketDigests.size > 0) {
+			framePayload.table_bucket_digests = Object.fromEntries(local.bucketDigests);
+		}
 		if (resumeTableIndex > 0 || resumeOffset > 0) {
 			framePayload.resume_table_index = resumeTableIndex;
 			framePayload.resume_offset = resumeOffset;
+			if (resumeBucketScope !== undefined) framePayload.resume_bucket_scope = resumeBucketScope;
 		}
 		const frame = encodeFrame(
 			WsMessageType.CONSISTENCY_REQUEST,
@@ -2473,7 +2649,7 @@ export class WsTransport {
 			resumeUsed: resume !== null,
 			resumeTableIndex,
 			resumeOffset,
-			digestCount: sentDigests.size,
+			digestCount: sentDigests.size + local.bucketDigests.size,
 		});
 
 		this.config.logger?.debug("[consistency] Request sent", {
@@ -2500,24 +2676,46 @@ export class WsTransport {
 				reject,
 				data: initialData,
 				timer,
-				cursor: { tableIndex: resumeTableIndex, offset: resumeOffset },
+				cursor: {
+					tableIndex: resumeTableIndex,
+					offset: resumeOffset,
+					...(resumeBucketScope !== undefined ? { bucketScope: resumeBucketScope } : {}),
+				},
 				observer,
 				peer: hubPeer,
 				sentDigests,
+				sentBucketSummaries,
 			});
 		});
 	}
 
 	/**
-	 * Local state digests for the requested tables (#248). A table whose digest
-	 * cannot be computed (e.g. absent from this schema) is simply omitted, which
-	 * keeps its full row advertisement.
+	 * Local digests for the requested tables. Bucket digests (#410) are computed
+	 * for every table; the v1 table digest (#248) only when `includeV1` (the
+	 * responder has not yet shown it understands buckets) or when a table's
+	 * bucket digests are unavailable. A table with neither keeps its full row
+	 * advertisement.
 	 */
-	private computeLocalTableDigests(tables: readonly string[]): Map<string, string> {
+	private computeLocalTableDigests(
+		tables: readonly string[],
+		includeV1: boolean,
+	): { digests: Map<string, string>; bucketDigests: Map<string, string[]> } {
 		const digests = new Map<string, string>();
+		const bucketDigests = new Map<string, string[]>();
 		const wanted = tables.length > 0 ? new Set(tables) : undefined;
 		for (const table of CONSISTENCY_TABLES) {
 			if (wanted && !wanted.has(table)) continue;
+			let bucketed = false;
+			try {
+				bucketDigests.set(table, computeTableBucketDigests(this.config.db, table).digests);
+				bucketed = true;
+			} catch (error) {
+				this.config.logger?.debug("[consistency] Bucket digests unavailable; using v1 digest", {
+					table,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			if (bucketed && !includeV1) continue;
 			try {
 				digests.set(table, computeTableStateDigest(this.config.db, table).digest);
 			} catch (error) {
@@ -2527,7 +2725,7 @@ export class WsTransport {
 				});
 			}
 		}
-		return digests;
+		return { digests, bucketDigests };
 	}
 
 	handleConsistencyResponse(payload: {
@@ -2545,15 +2743,35 @@ export class WsTransport {
 		trace_data?: string;
 		digest_match?: boolean;
 		digest?: string;
+		bucket_scope?: unknown;
 	}): void {
 		const rid = payload.request_id;
 		if (!rid) return;
 		const req = this.pendingConsistencyRequests.get(rid);
 		if (!req) return;
+		// A bucket scope narrows the diff, so it is trusted only for a table we
+		// sent bucket digests for, and only in canonical form.
+		const rawScope = payload.bucket_scope;
+		const scope =
+			rawScope !== undefined &&
+			isBucketScope(rawScope) &&
+			req.sentBucketSummaries.has(payload.table)
+				? rawScope
+				: undefined;
+		const scopeRejected = rawScope !== undefined && scope === undefined;
+		if (scope !== undefined || isBucketDigestSummary(payload.digest)) {
+			this.bucketDigestPeers.add(req.peer);
+		}
 		// Track the cursor so that if this exchange times out, we can resume
-		// from where the hub left off rather than restarting from scratch.
+		// from where the hub left off rather than restarting from scratch. A
+		// cursor still inside a bucket-scoped table carries that scope.
 		if (typeof payload.next_table_index === "number" && typeof payload.next_offset === "number") {
-			req.cursor = { tableIndex: payload.next_table_index, offset: payload.next_offset };
+			const sameTable = payload.next_table_index === payload.table_index && payload.next_offset > 0;
+			req.cursor = {
+				tableIndex: payload.next_table_index,
+				offset: payload.next_offset,
+				...(sameTable && scope !== undefined ? { bucketScope: scope } : {}),
+			};
 		}
 		req.observer?.response({
 			tableIndex: req.cursor.tableIndex,
@@ -2563,34 +2781,57 @@ export class WsTransport {
 		});
 
 		const existing = req.data.get(payload.table);
-		if (payload.digest_match === true) {
-			// #248: the hub answered this table with a row-free frame. Trust it only
-			// when it echoes the digest we sent; either way the table carries no rows,
-			// so it must never reach the diff as an empty advertisement.
-			const verified =
-				isTableStateDigest(payload.digest) && req.sentDigests.get(payload.table) === payload.digest;
-			if (!verified) {
-				this.config.logger?.warn("[consistency] Unverifiable digest match; skipping table", {
-					table: payload.table,
-				});
-			}
+		const rejectTable = (reason: string) => {
+			this.config.logger?.warn(reason, { table: payload.table });
 			req.data.set(payload.table, {
 				count: payload.count,
 				pks: [],
 				entries: [],
-				...(verified ? { digestMatch: true } : { digestRejected: true }),
+				digestRejected: true,
 			});
-		} else if (existing) {
-			existing.pks.push(...payload.pks);
-			if (payload.entries) {
-				existing.entries = (existing.entries ?? []).concat(payload.entries);
+		};
+		if (payload.digest_match === true) {
+			// #248/#410: the hub answered this table with a row-free frame. Trust it
+			// only when it echoes a digest we sent (v1 table digest or bucket
+			// summary); either way the table carries no rows, so it must never
+			// reach the diff as an empty advertisement.
+			const verified =
+				(isTableStateDigest(payload.digest) &&
+					req.sentDigests.get(payload.table) === payload.digest) ||
+				(isBucketDigestSummary(payload.digest) &&
+					req.sentBucketSummaries.get(payload.table) === payload.digest);
+			if (verified) {
+				req.data.set(payload.table, {
+					count: payload.count,
+					pks: [],
+					entries: [],
+					digestMatch: true,
+				});
+			} else {
+				rejectTable("[consistency] Unverifiable digest match; skipping table");
 			}
-			existing.count = payload.count;
+		} else if (scopeRejected) {
+			rejectTable("[consistency] Unverifiable bucket scope; skipping table");
+		} else if (existing?.digestRejected) {
+			// Later pages of a rejected table stay rejected for this cycle.
+		} else if (existing) {
+			if (!sameBucketScope(existing.bucketScope, scope)) {
+				// A resumed stream switched row sets mid-table; the accumulated
+				// pages no longer describe one ordered advertisement.
+				rejectTable("[consistency] Bucket scope changed mid-table; skipping table");
+			} else {
+				existing.pks.push(...payload.pks);
+				if (payload.entries) {
+					existing.entries = (existing.entries ?? []).concat(payload.entries);
+				}
+				existing.count = payload.count;
+			}
 		} else {
 			req.data.set(payload.table, {
 				count: payload.count,
 				pks: [...payload.pks],
 				entries: payload.entries ? [...payload.entries] : undefined,
+				...(scope !== undefined ? { bucketScope: scope } : {}),
 			});
 		}
 
@@ -2864,7 +3105,13 @@ export class WsTransport {
 			let remoteNewerMismatchCount = 0;
 
 			if (remote.entries) {
-				const localEntries = getBackfillableEntriesSorted(this.config.db, table);
+				// #410: a bucket-scoped advertisement covers only its buckets, so the
+				// local side of the diff is narrowed to the same buckets.
+				const localEntries = getBackfillableEntriesSorted(
+					this.config.db,
+					table,
+					remote.bucketScope,
+				);
 				const remoteEntriesSorted = remote.entries
 					.slice()
 					.sort((a, b) => (a.pk < b.pk ? -1 : a.pk > b.pk ? 1 : 0));
@@ -2880,7 +3127,12 @@ export class WsTransport {
 					"[backfill] Peer omitted state hashes; falling back to PK-only diff",
 					{ table },
 				);
-				const localPks = getBackfillablePksSorted(this.config.db, table);
+				const localPks =
+					remote.bucketScope === undefined
+						? getBackfillablePksSorted(this.config.db, table)
+						: getBackfillableEntriesSorted(this.config.db, table, remote.bucketScope).map(
+								(entry) => entry.pk,
+							);
 				const remotePksSorted = remote.pks.slice().sort();
 				const diff = mergeDiffPks(localPks, remotePksSorted);
 				pushPks = diff.localOnly;

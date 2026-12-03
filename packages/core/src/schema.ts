@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { HLC_ZERO } from "@bound/shared";
-import { getPkColumn, SYNCED_TABLE_NAMES, validateColumnName } from "./change-log.js";
+import {
+	CONSISTENCY_TABLES,
+	getPkColumn,
+	SYNCED_TABLE_NAMES,
+	validateColumnName,
+} from "./change-log.js";
 import { CANONICAL_RELATIONS } from "./memory-relations";
+import { bucketSqlExpression } from "./row-buckets.js";
 
 /**
  * Migrate change_log from seq INTEGER PK to hlc TEXT PK.
@@ -345,9 +351,32 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS row_state_hashes (
 			table_name TEXT NOT NULL, pk TEXT NOT NULL, state_hash TEXT NOT NULL, hashed_at TEXT NOT NULL,
+			bucket INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (table_name, pk)
 		) STRICT, WITHOUT ROWID
 	`);
+	const cacheColumns = db.query("PRAGMA table_info(row_state_hashes)").all() as Array<{
+		name: string;
+	}>;
+	if (!cacheColumns.some((column) => column.name === "bucket")) {
+		// One-time local cache migration (#410): the cache is host-local and
+		// never synced, so backfilling the bucket in place is safe.
+		db.run("ALTER TABLE row_state_hashes ADD COLUMN bucket INTEGER NOT NULL DEFAULT 0");
+		db.run(`UPDATE row_state_hashes SET bucket = ${bucketSqlExpression("pk")}`);
+	}
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_row_state_hashes_bucket ON row_state_hashes (table_name, bucket, pk)",
+	);
+	// Host-local per-bucket digest cache (#410). A missing row means the bucket
+	// is dirty; the triggers below delete the row on any write to the bucket.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS table_bucket_digests (
+			table_name TEXT NOT NULL, bucket INTEGER NOT NULL, digest TEXT NOT NULL,
+			row_count INTEGER NOT NULL, computed_at TEXT NOT NULL,
+			PRIMARY KEY (table_name, bucket)
+		) STRICT, WITHOUT ROWID
+	`);
+	const consistencyTables = new Set<string>(CONSISTENCY_TABLES);
 	for (const table of SYNCED_TABLE_NAMES) {
 		const exists = db
 			.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
@@ -363,6 +392,22 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		] as const) {
 			db.run(
 				`CREATE TRIGGER IF NOT EXISTS rsh_inv_${table}_${operation} AFTER ${operation.toUpperCase()} ON ${table} BEGIN DELETE FROM row_state_hashes WHERE table_name = '${table}' AND pk = ${reference}.${pk}; END`,
+			);
+		}
+		if (!consistencyTables.has(table)) continue;
+		// Bucket-scoped reads (`WHERE <bucket expr> = ? ORDER BY pk`) walk this
+		// index instead of the whole table.
+		db.run(
+			`CREATE INDEX IF NOT EXISTS idx_${table}_digest_bucket ON ${table} (${bucketSqlExpression(pk)}, ${pk})`,
+		);
+		for (const [operation, references] of [
+			["insert", ["NEW"]],
+			["update", ["NEW", "OLD"]],
+			["delete", ["OLD"]],
+		] as const) {
+			const buckets = references.map((reference) => bucketSqlExpression(`${reference}.${pk}`));
+			db.run(
+				`CREATE TRIGGER IF NOT EXISTS tbd_inv_${table}_${operation} AFTER ${operation.toUpperCase()} ON ${table} BEGIN DELETE FROM table_bucket_digests WHERE table_name = '${table}' AND bucket IN (${buckets.join(", ")}); END`,
 			);
 		}
 	}

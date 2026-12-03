@@ -190,7 +190,9 @@ describe("row state hash cache", () => {
 			modified_at: "now",
 			deleted: 0,
 		});
-		db.run("INSERT INTO row_state_hashes VALUES ('semantic_memory', 'insert', 'stale', 'now')");
+		db.run(
+			"INSERT INTO row_state_hashes (table_name, pk, state_hash, hashed_at) VALUES ('semantic_memory', 'insert', 'stale', 'now')",
+		);
 		insertRow(db, "semantic_memory", memory("insert", "v"), "site");
 		expect(db.query("SELECT 1 FROM row_state_hashes WHERE pk = 'insert'").get()).toBeNull();
 		insertRow(db, "semantic_memory", memory("update", "v"), "site");
@@ -279,9 +281,10 @@ describe("row state hash cache", () => {
 			// so is identical on both sides despite the heartbeat gap.
 			for (const db of [local, remote]) {
 				const legacy = computeRowStateHash(hostRow(db, "msi"));
-				db.run("INSERT INTO row_state_hashes VALUES ('hosts', 'msi', ?, '2026-12-01T23:02:18Z')", [
-					legacy,
-				]);
+				db.run(
+					"INSERT INTO row_state_hashes (table_name, pk, state_hash, hashed_at) VALUES ('hosts', 'msi', ?, '2026-12-01T23:02:18Z')",
+					[legacy],
+				);
 			}
 			const localResult = getCachedRowStateHashes(local, "hosts", ["msi"]);
 			const remoteResult = getCachedRowStateHashes(remote, "hosts", ["msi"]);
