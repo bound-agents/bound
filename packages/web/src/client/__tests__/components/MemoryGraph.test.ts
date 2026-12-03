@@ -270,4 +270,104 @@ describe("MemoryGraph", () => {
 		await dom.fire(group, "click");
 		expect(target.querySelector(".detail-panel")).toBeNull();
 	});
+
+	describe("hover preview popover (#102a)", () => {
+		const groupFor = (target: Element, key: string) =>
+			target.querySelector(`g[role="button"][data-key="${key}"]`) as SVGElement;
+
+		it("shows key, tier badge and value snippet on pointerenter", async () => {
+			const { target } = await mount({
+				nodes: [node({ key: "hover:me", value: "short   body\n\ntext", tier: "summary" })],
+				edges: [],
+			});
+			expect(target.querySelector(".node-preview")).toBeNull();
+			await dom.fire(groupFor(target, "hover:me"), "pointerenter");
+			const preview = target.querySelector(".node-preview") as HTMLElement;
+			expect(preview).not.toBeNull();
+			expect(preview.getAttribute("role")).toBe("tooltip");
+			expect(preview.querySelector(".preview-key")?.textContent).toBe("hover:me");
+			const badge = preview.querySelector(".preview-tier");
+			expect(badge?.textContent?.trim()).toBe("SUMMARY");
+			expect(badge?.classList.contains("tier-summary")).toBe(true);
+			// Whitespace collapses into a single compact line.
+			expect(preview.querySelector(".preview-snippet")?.textContent).toBe("short body text");
+			// Positioned inside the container (jsdom has no layout, so the clamp
+			// pins it to the margin).
+			expect(preview.style.left).toBe("8px");
+			expect(preview.style.top).toBe("8px");
+		});
+
+		it("truncates long values to ~160 chars with an ellipsis", async () => {
+			const long = "x".repeat(400);
+			const { target } = await mount({
+				nodes: [node({ key: "long:value", value: long })],
+				edges: [],
+			});
+			await dom.fire(groupFor(target, "long:value"), "pointerenter");
+			const snippet = target.querySelector(".preview-snippet")?.textContent ?? "";
+			expect(snippet.length).toBe(160);
+			expect(snippet.endsWith("…")).toBe(true);
+			expect(snippet.slice(0, 159)).toBe("x".repeat(159));
+		});
+
+		it("does not truncate values at or under the limit", async () => {
+			const exact = "y".repeat(160);
+			const { target } = await mount({
+				nodes: [node({ key: "exact:value", value: exact })],
+				edges: [],
+			});
+			await dom.fire(groupFor(target, "exact:value"), "pointerenter");
+			expect(target.querySelector(".preview-snippet")?.textContent).toBe(exact);
+		});
+
+		it("dismisses on pointerleave", async () => {
+			const { target } = await mount({
+				nodes: [node({ key: "leave:me" })],
+				edges: [],
+			});
+			const g = groupFor(target, "leave:me");
+			await dom.fire(g, "pointerenter");
+			expect(target.querySelector(".node-preview")).not.toBeNull();
+			await dom.fire(g, "pointerleave");
+			expect(target.querySelector(".node-preview")).toBeNull();
+		});
+
+		it("follows the hovered node and ignores a stale leave from another node", async () => {
+			const { target } = await mount({
+				nodes: [node({ key: "n:a", tier: "pinned" }), node({ key: "n:b", tier: "detail" })],
+				edges: [],
+			});
+			await dom.fire(groupFor(target, "n:a"), "pointerenter");
+			await dom.fire(groupFor(target, "n:b"), "pointerenter");
+			await dom.fire(groupFor(target, "n:a"), "pointerleave");
+			const preview = target.querySelector(".node-preview");
+			expect(preview?.querySelector(".preview-key")?.textContent).toBe("n:b");
+			expect(preview?.querySelector(".preview-tier")?.textContent?.trim()).toBe("DETAIL");
+		});
+
+		it("dismisses when the hovered node is clicked/selected", async () => {
+			const { target } = await mount({
+				nodes: [node({ key: "select:me", value: "body" })],
+				edges: [],
+			});
+			const g = groupFor(target, "select:me");
+			await dom.fire(g, "pointerenter");
+			expect(target.querySelector(".node-preview")).not.toBeNull();
+			await dom.fire(g, "click");
+			expect(target.querySelector(".node-preview")).toBeNull();
+			expect(target.querySelector(".detail-panel")).not.toBeNull();
+		});
+
+		it("dismisses when the hovered node is selected via keyboard", async () => {
+			const { target } = await mount({
+				nodes: [node({ key: "kbd:me" })],
+				edges: [],
+			});
+			const g = groupFor(target, "kbd:me");
+			await dom.fire(g, "pointerenter");
+			await dom.fire(g, "keydown", { key: "Enter" });
+			expect(target.querySelector(".node-preview")).toBeNull();
+			expect(target.querySelector(".detail-panel")).not.toBeNull();
+		});
+	});
 });

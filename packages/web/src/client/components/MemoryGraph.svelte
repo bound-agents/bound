@@ -54,6 +54,7 @@
 		detail: "var(--ink-4)",
 	};
 
+	const PREVIEW_SNIPPET_MAX = 160;
 	const VB_W = 1100;
 	const VB_H = 640;
 	const CX = VB_W / 2;
@@ -97,6 +98,19 @@
 	let dragState = $state<{ startX: number; startY: number; panX: number; panY: number } | null>(
 		null,
 	);
+
+	// Hover preview popover (#102a). Pixel position is relative to `.svg-wrap`
+	// and computed once at pointerenter; hovering again recomputes it.
+	const PREVIEW_W = 260;
+	const PREVIEW_H = 76;
+	const PREVIEW_GAP = 12;
+	const PREVIEW_MARGIN = 8;
+	let wrapEl = $state<HTMLDivElement | null>(null);
+	let hoveredNodeId = $state<string | null>(null);
+	let hoverPos = $state<{ left: number; top: number }>({
+		left: PREVIEW_MARGIN,
+		top: PREVIEW_MARGIN,
+	});
 
 	// Thread id -> color index lookup (for source coloring).
 	const threadColorMap = $derived(new Map(threads.map((t) => [t.id, t.color] as const)));
@@ -239,6 +253,7 @@
 
 	function handleMouseDown(e: MouseEvent): void {
 		if (zoom <= 1) return;
+		hoveredNodeId = null;
 		dragState = {
 			startX: e.clientX,
 			startY: e.clientY,
@@ -303,8 +318,51 @@
 		return 1;
 	}
 
+	function previewSnippet(value: string, max = PREVIEW_SNIPPET_MAX): string {
+		const flat = value.replace(/\s+/g, " ").trim();
+		return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+	}
+
+	/** Map a node's viewBox coordinates to `.svg-wrap` pixels (xMidYMid meet). */
+	function nodeToWrapPx(n: PlacedNode, w: number, h: number): { x: number; y: number } {
+		const scale = Math.min(w / view.w, h / view.h);
+		const offX = (w - view.w * scale) / 2;
+		const offY = (h - view.h * scale) / 2;
+		return { x: offX + (n.x - view.x) * scale, y: offY + (n.y - view.y) * scale };
+	}
+
+	function onNodePointerEnter(n: PlacedNode): void {
+		if (dragState) return;
+		const w = wrapEl?.clientWidth ?? 0;
+		const h = wrapEl?.clientHeight ?? 0;
+		const maxLeft = Math.max(PREVIEW_MARGIN, w - PREVIEW_W - PREVIEW_MARGIN);
+		const maxTop = Math.max(PREVIEW_MARGIN, h - PREVIEW_H - PREVIEW_MARGIN);
+		const clamp = (v: number, hi: number) => Math.min(Math.max(v, PREVIEW_MARGIN), hi);
+		if (w > 0 && h > 0) {
+			const p = nodeToWrapPx(n, w, h);
+			// Prefer the right side of the node; flip left when it would overflow.
+			let left = p.x + PREVIEW_GAP;
+			if (left + PREVIEW_W > w - PREVIEW_MARGIN) left = p.x - PREVIEW_GAP - PREVIEW_W;
+			hoverPos = { left: clamp(left, maxLeft), top: clamp(p.y - PREVIEW_H / 2, maxTop) };
+		} else {
+			hoverPos = { left: PREVIEW_MARGIN, top: PREVIEW_MARGIN };
+		}
+		hoveredNodeId = n.id;
+	}
+
+	function onNodePointerLeave(n: PlacedNode): void {
+		if (hoveredNodeId === n.id) hoveredNodeId = null;
+	}
+
+	const hoveredNode = $derived(
+		hoveredNodeId && hoveredNodeId !== selectedNodeId
+			? (placedById.get(hoveredNodeId) ?? null)
+			: null,
+	);
+
 	function onNodeClick(n: PlacedNode, e: MouseEvent): void {
 		e.stopPropagation();
+		hoveredNodeId = null;
 		if (selectedNodeId === n.id) {
 			selectedNodeId = null;
 		} else {
@@ -379,7 +437,7 @@
 	</div>
 
 	<div class="canvas" class:with-panel={selectedNode}>
-		<div class="svg-wrap">
+		<div class="svg-wrap" bind:this={wrapEl}>
 			{#if loading}
 				<div class="center-state">
 					<div class="splash-dots">
@@ -487,9 +545,13 @@
 						<g
 							style="opacity: {nodeOpacity(n)}; transition: opacity 0.18s ease; cursor: pointer;"
 							onclick={(e) => onNodeClick(n, e)}
+							onpointerenter={() => onNodePointerEnter(n)}
+							onpointerleave={() => onNodePointerLeave(n)}
+							data-key={n.key}
 							onkeydown={(e) => {
 								if (e.key === "Enter" || e.key === " ") {
 									e.preventDefault();
+									hoveredNodeId = null;
 									selectedNodeId = selectedNodeId === n.id ? null : n.id;
 									if (selectedNodeId === n.id) focusOn(n);
 								}
@@ -581,6 +643,26 @@
 					<span class="kicker">Memories from</span>
 					<span class="hover-title">{hoveredThreadTitle}</span>
 					<span class="mono tnum">{hoveredCount}</span>
+				</div>
+			{/if}
+
+			<!-- Hover preview popover (#102a) -->
+			{#if hoveredNode}
+				<div
+					class="node-preview"
+					role="tooltip"
+					style="left: {hoverPos.left}px; top: {hoverPos.top}px; width: {PREVIEW_W}px;"
+				>
+					<div class="preview-head">
+						<span class="preview-dot" style="background: {hoveredNode.lineColor}"></span>
+						<span class="preview-key mono">{hoveredNode.key}</span>
+						<span
+							class="preview-tier tier-{hoveredNode.tier}"
+							style="color: {TIER_TEXT[hoveredNode.tier as Tier] ?? 'var(--ink-2)'}"
+							>{TIER_LABEL[hoveredNode.tier as Tier] ?? hoveredNode.tier}</span
+						>
+					</div>
+					<div class="preview-snippet">{previewSnippet(hoveredNode.value)}</div>
 				</div>
 			{/if}
 		</div>
@@ -950,6 +1032,66 @@
 	.hover-callout .mono {
 		font-size: 12px;
 		color: var(--ink-3);
+	}
+
+	.node-preview {
+		position: absolute;
+		z-index: 3;
+		pointer-events: none;
+		box-sizing: border-box;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 7px 10px;
+		background: rgba(239, 234, 224, 0.96);
+		border: 1px solid var(--rule-soft);
+		box-shadow: 0 4px 14px rgba(26, 24, 20, 0.12);
+	}
+
+	.preview-head {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.preview-dot {
+		flex: none;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+	}
+
+	.preview-key {
+		flex: 1;
+		min-width: 0;
+		font-size: 11.5px;
+		color: var(--ink);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.preview-tier {
+		flex: none;
+		font-family: var(--font-mono);
+		font-size: 9.5px;
+		font-weight: 600;
+		letter-spacing: 0.12em;
+		padding: 1px 5px;
+		border: 1px solid currentColor;
+	}
+
+	.preview-snippet {
+		font-size: 12px;
+		line-height: 1.35;
+		color: var(--ink-2);
+		overflow: hidden;
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		-webkit-box-orient: vertical;
+		overflow-wrap: anywhere;
 	}
 
 	.detail-panel {
