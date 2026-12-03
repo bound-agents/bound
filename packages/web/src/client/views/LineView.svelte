@@ -77,6 +77,12 @@
 	let agentState = $state<string | null>(null);
 	let uploadStatus = $state<string | null>(null);
 	let pendingFiles = $state<File[]>([]);
+	// Server `error` frame text (#402), shown in the composer until the next send.
+	let sendError = $state<string | null>(null);
+	// The draft + staged files of the last dispatched send, held until the
+	// server echoes the user's message (or another send starts). A rejected
+	// send restores it so the user can retry without retyping.
+	let lastSend: { text: string; files: File[] } | null = null;
 	// Aux invokes announced by `aux:started` but not yet persisted as a tool_call
 	// row; MessageList renders each as a live card with an open-line link.
 	let pendingAuxInvokes = $state<PendingAuxInvoke[]>([]);
@@ -261,6 +267,7 @@
 					// app panel mounts live, not only on the next reload.
 					scanForAppPanels();
 				}
+				if (msg.role === "user") lastSend = null;
 				if (shouldClearWaiting(msg.role ?? "")) {
 					waiting = false;
 				}
@@ -416,6 +423,7 @@
 		client.on("llm:refusal", onLlmRefusal);
 		client.on("llm:fallback", onLlmFallback);
 		client.on("stream:chunk", handleStreamChunk);
+		client.on("error", handleServerError);
 		connectWebSocket();
 		subscribeToThread(threadId);
 		void loadModelDisplayNames();
@@ -458,12 +466,36 @@
 		client.off("llm:refusal", onLlmRefusal);
 		client.off("llm:fallback", onLlmFallback);
 		client.off("stream:chunk", handleStreamChunk);
+		client.off("error", handleServerError);
 	});
+
+	/**
+	 * A server `error` frame (`{ type: "error", code, message }`) — e.g. a
+	 * rejected `message:send` (#402). Socket-level `error` events carry no
+	 * string `code`, so they are ignored here; the reconnect loop owns those.
+	 */
+	function handleServerError(data: unknown): void {
+		if (typeof data !== "object" || data === null) return;
+		const err = data as { code?: unknown; message?: unknown };
+		if (typeof err.code !== "string" || typeof err.message !== "string") return;
+		sendError = err.message;
+		waiting = false;
+		const snapshot = lastSend;
+		lastSend = null;
+		if (!snapshot) return;
+		if (!inputText.trim()) inputText = snapshot.text;
+		if (snapshot.files.length > 0) {
+			pendingFiles = [...snapshot.files, ...pendingFiles];
+			uploadStatus = `${pendingFiles.length} attachment${pendingFiles.length === 1 ? "" : "s"} staged`;
+		}
+	}
 
 	async function handleSendMessage(): Promise<void> {
 		if (!inputText.trim() && pendingFiles.length === 0) return;
 		if (sending) return;
 		sending = true;
+		sendError = null;
+		lastSend = null;
 		try {
 			// #158: the attachment is held client-side until now and uploaded as
 			// part of the send. If the upload fails, abort the whole send — keep the
@@ -483,10 +515,12 @@
 					return;
 				}
 			}
-			client.sendMessage(threadId, inputText.trim(), {
+			const text = inputText.trim();
+			client.sendMessage(threadId, text, {
 				modelId: modelStore.getModel() || undefined,
 				fileIds,
 			});
+			lastSend = { text: inputText, files: pendingFiles };
 			inputText = "";
 			pendingFiles = [];
 			uploadStatus = null;
@@ -927,7 +961,9 @@
 							bind:this={fileInputEl}
 						/>
 					</label>
-					{#if uploadStatus}
+					{#if sendError}
+						<span class="send-error mono" role="alert">Send failed: {sendError}</span>
+					{:else if uploadStatus}
 						<span class="upload-status mono">{uploadStatus}</span>
 					{/if}
 					<div class="spacer"></div>
@@ -1313,6 +1349,12 @@
 		font-family: var(--font-mono);
 		font-size: 11px;
 		color: var(--ok);
+	}
+
+	.send-error {
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--err);
 	}
 
 	.spacer {

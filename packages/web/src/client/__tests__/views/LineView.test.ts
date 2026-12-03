@@ -1014,3 +1014,65 @@ describe("LineView — inline rename", () => {
 		expect(target.querySelector(".rename-error")?.textContent).toContain("Rename failed");
 	});
 });
+
+describe("LineView — server error frames (#402)", () => {
+	function receive(d: ReturnType<typeof installDom>, frame: unknown): void {
+		const ctor = d.window.WebSocket as unknown as {
+			instances: Array<{ readyState: number; receive: (f: unknown) => void }>;
+		};
+		for (const ws of ctor.instances) {
+			if (ws.readyState === 1) ws.receive(frame);
+		}
+	}
+
+	it("shows the error in the composer and restores the rejected draft and staged files", async () => {
+		const { target } = await mountView({ thread: thread(), messages: [] });
+		dom?.route("POST", "/api/files/upload", () => ({ id: "file-1" }));
+		const fileInput = target.querySelector("input[type=file]") as HTMLInputElement;
+		const file = new File(["data"], "a.txt", { type: "text/plain" });
+		Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
+		await dom?.fire(fileInput, "change");
+		const textarea = target.querySelector("textarea") as HTMLTextAreaElement;
+		await dom?.type(textarea, "too big to send");
+		await dom?.fire(target.querySelector("button.dispatch") as Element, "click");
+		await dom?.settle();
+		expect((target.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+
+		receive(requireDom(), {
+			type: "error",
+			code: "content_too_large",
+			message: "Maximum content length is 512KB",
+		});
+		await dom?.settle();
+
+		const status = target.querySelector(".send-error");
+		expect(status?.textContent).toContain("Maximum content length is 512KB");
+		expect((target.querySelector("textarea") as HTMLTextAreaElement).value).toBe("too big to send");
+		expect(target.querySelector(".thinking-row")).toBeNull();
+
+		// The restored attachment is re-uploaded on retry, and the status line clears.
+		await dom?.fire(target.querySelector("button.dispatch") as Element, "click");
+		await dom?.settle();
+		const uploads = dom?.requests.filter(
+			(r) => r.method === "POST" && r.path.startsWith("/api/files/upload"),
+		);
+		expect(uploads).toHaveLength(2);
+		expect(target.querySelector(".send-error")).toBeNull();
+	});
+
+	it("does not restore a draft once the user's message was persisted", async () => {
+		const { target } = await mountView({ thread: thread(), messages: [] });
+		const textarea = target.querySelector("textarea") as HTMLTextAreaElement;
+		await dom?.type(textarea, "accepted");
+		await dom?.fire(target.querySelector("button.dispatch") as Element, "click");
+		receive(requireDom(), {
+			type: "message:created",
+			data: { thread_id: "thread-abc-1234567890", id: "u1", role: "user", content: "accepted" },
+		});
+		await dom?.settle();
+		receive(requireDom(), { type: "error", code: "thread_not_found", message: "Thread not found" });
+		await dom?.settle();
+		expect(target.querySelector(".send-error")?.textContent).toContain("Thread not found");
+		expect((target.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+	});
+});

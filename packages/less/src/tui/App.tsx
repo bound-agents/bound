@@ -275,6 +275,30 @@ export function App({
 		};
 	}, [client, state.threadId]);
 
+	// Server `error` frames (`{ type: "error", code, message }`, #402) — e.g. a
+	// rejected `message:send`. Surface them in the error banner and drop the
+	// thinking indicator: a rejected send never starts a turn, so no inactive
+	// `thread:status` would ever clear it. Socket-level `error` events carry no
+	// string `code` and are left to the reconnect loop.
+	useEffect(() => {
+		if (!client) return;
+		const handler = (data: unknown) => {
+			if (typeof data !== "object" || data === null) return;
+			const err = data as { code?: unknown; message?: unknown };
+			if (typeof err.code !== "string" || typeof err.message !== "string") return;
+			setIsProcessing(false);
+			dispatch({
+				type: "SET_BANNER",
+				message: `Server error: ${err.message}`,
+				bannerType: "error",
+			});
+		};
+		client.on("error", handler);
+		return () => {
+			client.off("error", handler);
+		};
+	}, [client]);
+
 	// One-time sandbox availability probe, so `/sandbox` can report a passthrough
 	// host (mxc/lowbox can't contain here) and explain that `/sandbox allow` has no
 	// effect there. The underlying check is memoized per process in the sandbox
