@@ -184,6 +184,24 @@ describe("MessageBubble", () => {
 		expect(target.querySelector(".image-caption")).toBeNull();
 	});
 
+	it("#382: renders a user row's file_ref image block from a file_ids attachment", async () => {
+		const content = JSON.stringify([
+			{ type: "text", text: "look at this" },
+			{
+				type: "image",
+				source: { type: "file_ref", media_type: "image/png", file_id: "file-png" },
+				description: "shot.png (attached file saved to /home/user/uploads/shot.png)",
+			},
+		]);
+		const { target } = await mountBubble({ role: "user", content });
+		const img = target.querySelector(".content-image img") as HTMLImageElement;
+		expect(img).not.toBeNull();
+		expect(img.getAttribute("src")).toBe("/api/files/download?id=file-png");
+		expect(target.querySelector(".image-caption")?.textContent).toContain("shot.png");
+		expect(target.textContent).toContain("look at this");
+		expect(target.textContent).not.toContain('"file_ref"');
+	});
+
 	it("renders only the role header when the JSON array parses to no renderable blocks", async () => {
 		const content = JSON.stringify([{ type: "unknown" }]);
 		const { target } = await mountBubble({ role: "assistant", content });

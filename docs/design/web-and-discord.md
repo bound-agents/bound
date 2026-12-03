@@ -361,7 +361,7 @@ On mount it:
 3. Calls `connectWebSocket()` and `subscribeToThread(threadId)` to receive real-time updates.
 4. Starts two polling timers — a 5 s poll on `api.listMessages` (belt-and-braces over the WS) and a 2 s poll on `/api/threads/:id/status` to drive the active/idle/"thinking"/"using tool" indicator and its Cancel button.
 
-The bottom area contains a file-attachment control (uploading via `POST /api/files/upload` and stashing the returned file ID as a pending attachment), a `<textarea>`, and a Send button. `handleSendMessage` calls `api.sendMessage` with the currently selected model (from `modelStore`) and any pending `file_id`. A debug toggle in the header opens a context-debug panel. A back button navigates to `#/`.
+The bottom area contains a file-attachment control (uploading via `POST /api/files/upload` and stashing the returned file ID as a pending attachment), a `<textarea>`, and a Send button. `handleSendMessage` calls `api.sendMessage` with the currently selected model (from `modelStore`) and any pending `file_id`; text may be empty when a file is attached. On `message:send` the server turns each file it can resolve into a prompt block after the text, in `file_ids` order: a file whose bytes sniff as JPEG, PNG, GIF, or WebP becomes a `file_ref` image block whose `description` names the file and its stored path, and the row persists as a JSON `ContentBlock[]` that `MessageBubble` renders as an image; any other file becomes a `[Attached file: …]` text line. A debug toggle in the header opens a context-debug panel. A back button navigates to `#/`.
 
 Messages are rendered by a `MessageList` component, which in turn renders each message through `MessageBubble`.
 
