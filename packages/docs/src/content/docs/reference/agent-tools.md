@@ -137,6 +137,7 @@ client's working directory:
 | `boundless_search` | Searches directories or individual files with regular expressions; `paths` searches several at once. |
 | `boundless_bash` | Executes a shell command under platform write confinement. |
 | `boundless_copy` | Copies a file between the host and Bound's virtual filesystem. |
+| `boundless_processes` | Lists the current user's host processes and kills processes descended from this session's shell commands. Not available on Windows. |
 
 The file tools and `boundless_bash` accept an optional `cwd` that sets the directory relative
 paths resolve against, such as a worktree or subdirectory. Write confinement and the system

@@ -8,6 +8,8 @@ import { type BashEventLogger, createBashTool } from "./bash";
 import { CONTEXT_FILE_CANDIDATES, collectContextFiles } from "./context-files";
 import { createCopyTool } from "./copy";
 import { createEditTool } from "./edit";
+import { readDetailedProcessTable, SessionProcessTracker } from "./process-tree";
+import { createProcessesTool } from "./processes";
 import { createReadTool } from "./read";
 import { createReadStructureTool } from "./read-structure";
 import type { ResolvedSandboxConfig } from "./sandbox-policy";
@@ -32,6 +34,8 @@ export interface BuildToolSetOptions {
 	sandbox?: ResolvedSandboxConfig;
 	logger?: BashEventLogger;
 	contextFiles?: readonly string[];
+	/** Session process tracker shared by the shell tool and boundless_processes. */
+	processTracker?: SessionProcessTracker;
 }
 
 /**
@@ -55,8 +59,12 @@ export function buildToolSet({
 	sandbox,
 	logger,
 	contextFiles,
+	processTracker,
 }: BuildToolSetOptions): BuildToolSetResult {
 	const resolvedShell = shell ?? resolveShell(undefined);
+	const tracker =
+		processTracker ??
+		new SessionProcessTracker({ readTable: readDetailedProcessTable, pollIntervalMs: 1500 });
 	const toolDefinitions: ToolDefinition[] = [];
 	const handlers = new Map<string, ToolHandler>();
 	const toolNameMapping = new Map<string, ToolNameMapping>();
@@ -267,6 +275,47 @@ export function buildToolSet({
 		{
 			type: "function",
 			function: {
+				name: TOOL_NAMES.processes,
+				description:
+					"List the current user's host processes, or kill one this session started. Runs in the boundless client outside the shell sandbox, so it works where ps/pgrep/pkill are denied. list (default) returns pid, ppid, pgid, uid, elapsed, command, args and is_session_descendant; filter with name (exact executable name, like pgrep), pattern (regex or substring over the command line, like pgrep -f) and descendants_only. kill signals one pid only if it is currently a descendant of a command this session's shell tool spawned and its process group and start time still match; anything else, including a reused pid, is refused. Unsupported on Windows.",
+				parameters: {
+					type: "object",
+					properties: {
+						action: {
+							type: "string",
+							enum: ["list", "kill"],
+							description: 'Operation (default "list").',
+						},
+						name: {
+							type: "string",
+							description: "list: exact executable name to match.",
+						},
+						pattern: {
+							type: "string",
+							description:
+								"list: regex (or literal substring if not a valid regex) matched against the full command line.",
+						},
+						descendants_only: {
+							type: "boolean",
+							description: "list: only processes descended from this session's shell commands.",
+						},
+						limit: {
+							type: "number",
+							description: "list: maximum rows to return (default 200).",
+						},
+						pid: { type: "number", description: "kill: process id to signal." },
+						signal: {
+							type: "string",
+							enum: ["SIGTERM", "SIGKILL", "SIGINT"],
+							description: 'kill: signal to send (default "SIGTERM").',
+						},
+					},
+				},
+			},
+		},
+		{
+			type: "function",
+			function: {
 				name: TOOL_NAMES.search,
 				description:
 					// biome-ignore lint/suspicious/noTemplateCurlyInString: literal `${line}:${hash}` placeholder text in a tool description
@@ -319,7 +368,11 @@ export function buildToolSet({
 		createEditTool(hostname, sandbox, contextFiles ?? CONTEXT_FILE_CANDIDATES),
 	);
 	handlers.set(TOOL_NAMES.search, createSearchTool(hostname));
-	handlers.set(resolvedShell.toolName, createBashTool(hostname, resolvedShell, sandbox, logger));
+	handlers.set(
+		resolvedShell.toolName,
+		createBashTool(hostname, resolvedShell, sandbox, logger, undefined, tracker),
+	);
+	handlers.set(TOOL_NAMES.processes, createProcessesTool(hostname, tracker));
 	handlers.set(
 		TOOL_NAMES.copy,
 		createCopyTool({
