@@ -28,4 +28,5 @@ export const TOOL_NAMES = {
 	search: "boundless_search",
 	readStructure: "boundless_read_structure",
 	copy: "boundless_copy",
+	processes: "boundless_processes",
 } as const;

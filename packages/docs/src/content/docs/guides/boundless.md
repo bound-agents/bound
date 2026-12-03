@@ -59,6 +59,25 @@ With the network open, sandboxed commands can resolve hostnames and verify TLS c
 against the system trust store, so Go-based CLIs such as `gh` and `kubectl` work on macOS as
 well as tools like `curl` that read a CA bundle file.
 
+### Find and stop processes
+
+The shell sandbox denies `ps`, `pgrep`, and `pkill` their process-table reads, so a teardown
+that scans for a process inside `boundless_bash` finds nothing. `boundless_processes` runs in the
+`boundless` client outside the sandbox and covers that case:
+
+- `action: "list"` (the default) returns the current user's processes with `pid`, `ppid`,
+  `pgid`, `uid`, `elapsed`, `command`, `args`, and `is_session_descendant`. Narrow the list with
+  `name` (an exact executable name), `pattern` (a regular expression over the command line, or a
+  literal substring when the pattern isn't a valid expression), or `descendants_only`.
+- `action: "kill"` sends `SIGTERM`, `SIGKILL`, or `SIGINT` to one `pid`. It refuses any process
+  that is not a descendant of a command this session's shell tool started, and any pid whose
+  process group or start time changed since the session saw it, because the operating system
+  reused that pid.
+
+A server started with `bun run dev &` in one shell call stays a session descendant after that
+call returns, so a later call can find it with `pattern` and stop it with `kill`. On Windows the
+tool returns an unsupported error; use `Get-Process` and `Stop-Process` from the PowerShell tool.
+
 For details about host-tool trust boundaries and shell write confinement, read
 [Security boundaries](/bound/concepts/security-boundaries/) and
 [Sandbox and filesystems](/bound/concepts/sandbox/).

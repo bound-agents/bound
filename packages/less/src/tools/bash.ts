@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { buildOffloadMessage, TOOL_RESULT_OFFLOAD_THRESHOLD } from "@bound/shared";
 import { checkDbCommand, checkShellFileSubstitute } from "./db-guard";
 import { spawnLowbox } from "./lowbox-runtime";
-import { createTreeKiller } from "./process-tree";
+import { createTreeKiller, type SessionProcessTracker } from "./process-tree";
 import { formatProvenance } from "./provenance";
 import { checkSandboxAvailable, spawnSandboxed } from "./sandbox";
 import {
@@ -251,6 +251,8 @@ export interface BashToolWithStreamingOptions {
 	testNamespace?: string;
 	/** Test-only spawn override; defaults to the sandbox-aware spawner. */
 	spawn?: BashSpawner;
+	/** Session tracker that records each spawned root pid for boundless_processes. */
+	processTracker?: SessionProcessTracker;
 }
 
 export function createBashTool(
@@ -259,6 +261,7 @@ export function createBashTool(
 	sandbox: ResolvedSandboxConfig = DISABLED_SANDBOX,
 	logger?: BashEventLogger,
 	testNamespace?: string,
+	processTracker?: SessionProcessTracker,
 ): ToolHandler {
 	return (args, signal, cwd) => {
 		return bashToolWithStreaming(args, signal, cwd, {
@@ -267,6 +270,7 @@ export function createBashTool(
 			sandbox,
 			logger,
 			testNamespace,
+			processTracker,
 		});
 	};
 }
@@ -283,6 +287,7 @@ export async function bashToolWithStreaming(
 		logger,
 		testNamespace,
 		spawn = spawnForBash,
+		processTracker,
 	}: BashToolWithStreamingOptions = {},
 ): Promise<ToolResult> {
 	const {
@@ -361,6 +366,7 @@ export async function bashToolWithStreaming(
 				logger,
 				testNamespace,
 			);
+			if (proc.pid > 0) processTracker?.track(proc.pid);
 
 			// Handle abort: SIGTERM -> 2s wait -> SIGKILL, each to the whole
 			// process tree. `proc.kill` walks the host process table: the command
