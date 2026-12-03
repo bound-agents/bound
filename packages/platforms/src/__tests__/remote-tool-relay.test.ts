@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { applySchema, insertRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { McpServer } from "@modelcontextprotocol/server";
+import { SpanStatusCode } from "@opentelemetry/api";
 import { z } from "zod";
 import { PlatformMcpRegistry, setPlatformTelemetry } from "../mcp-registry.js";
 
@@ -212,8 +213,137 @@ describe("PlatformMcpRegistry: remote tool relay (Option 2)", () => {
 			"platform.category": "discord",
 			"server.category": "remote",
 			outcome: "error",
+			"error.type": "timeout",
 		});
 		expect(JSON.stringify(attributes)).not.toContain("raw-id-456");
+	});
+
+	function captureDiscoveryStatus(): Array<{ code: number; message?: string }> {
+		const statuses: Array<{ code: number; message?: string }> = [];
+		setPlatformTelemetry({
+			async withSpan(_name, _attributes, operation) {
+				return operation({
+					setAttribute() {},
+					addEvent() {},
+					recordException() {},
+					setStatus(status) {
+						statuses.push(status);
+					},
+					end() {},
+				});
+			},
+		});
+		return statuses;
+	}
+
+	it.each([
+		["Timeout waiting for platform_request response from remote-A", "timeout"],
+		["No fresh remote host found for platform server 'discord'", "transport"],
+		["discord connector rejected tools/list", "remote"],
+	])(
+		"records a non-empty, classified ERROR status message when discovery fails (%s)",
+		async (raw, kind) => {
+			seedRemoteHost("remote-A", ["discord"]);
+			const statuses = captureDiscoveryStatus();
+			registry.setRemotePlatformRequest(async () => {
+				throw new Error(raw);
+			});
+
+			await registry.discoverRemoteTools();
+
+			expect(statuses).toHaveLength(1);
+			expect(statuses[0]?.code).toBe(SpanStatusCode.ERROR);
+			expect(statuses[0]?.message).toBe(`tools/list ${kind} error after 2 attempts: ${raw}`);
+		},
+	);
+
+	it("records a non-empty ERROR status message even for an empty error", async () => {
+		seedRemoteHost("remote-A", ["discord"]);
+		const statuses = captureDiscoveryStatus();
+		registry.setRemotePlatformRequest(async () => {
+			throw new Error("");
+		});
+
+		await registry.discoverRemoteTools();
+
+		expect(statuses[0]?.message).toBe("tools/list remote error after 2 attempts: unknown error");
+	});
+
+	it("coalesces concurrent discovery triggers into one in-flight pass plus one trailing pass", async () => {
+		seedRemoteHost("remote-A", ["discord"]);
+		let calls = 0;
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		registry.setRemotePlatformRequest(async () => {
+			calls++;
+			if (calls === 1) await gate;
+			return { tools: [] };
+		});
+
+		const first = registry.discoverRemoteTools();
+		const joined = [
+			registry.discoverRemoteTools(),
+			registry.discoverRemoteTools(),
+			registry.discoverRemoteTools(),
+		];
+		release();
+		await Promise.all([first, ...joined]);
+
+		// One pass for the first trigger, one trailing pass for the three that
+		// arrived mid-flight — not four.
+		expect(calls).toBe(2);
+		for (const p of joined) expect(p).toBe(first);
+	});
+
+	it("startRemoteToolRefresh discovers eagerly, on connector:handle_synced, and every 15 minutes", async () => {
+		seedRemoteHost("remote-A", ["discord"]);
+		const bus = new SimpleEventBus();
+		registry = new PlatformMcpRegistry({
+			db,
+			siteId,
+			eventBus: bus as unknown as TypedEventEmitter,
+			logger: mockLogger,
+		});
+		let calls = 0;
+		registry.setRemotePlatformRequest(async () => {
+			calls++;
+			return { tools: [] };
+		});
+		const intervals: Array<{ fn: () => void; ms: number }> = [];
+		const cleared: unknown[] = [];
+		const handle = Symbol("interval");
+		const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+		const stop = registry.startRemoteToolRefresh({
+			setInterval(fn, ms) {
+				intervals.push({ fn, ms });
+				return handle;
+			},
+			clearInterval(h) {
+				cleared.push(h);
+			},
+		});
+
+		expect(intervals).toHaveLength(1);
+		expect(intervals[0]?.ms).toBe(15 * 60_000);
+		await flush();
+		expect(calls).toBe(1); // eager startup pass
+
+		bus.emit("connector:handle_synced", { handle_id: "h1", server_name: "discord" });
+		await flush();
+		expect(calls).toBe(2); // immediate, not deferred to the safety net
+
+		intervals[0]?.fn();
+		await flush();
+		expect(calls).toBe(3);
+
+		stop();
+		expect(cleared).toEqual([handle]);
+		bus.emit("connector:handle_synced", { handle_id: "h2", server_name: "discord" });
+		await flush();
+		expect(calls).toBe(3);
 	});
 
 	it("discovers remote read-only tools and surfaces them through getReadOnlyPlatformTools()", async () => {
