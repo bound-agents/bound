@@ -781,6 +781,103 @@ describe("websocket real-server protocol", () => {
 		expect(row.content).toContain("/home/user/uploads/report.txt");
 	});
 
+	const PNG_1X1 =
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+	function seedFile(
+		id: string,
+		path: string,
+		content: string,
+		isBinary: 0 | 1,
+		sizeBytes: number,
+	): void {
+		const now = new Date().toISOString();
+		insertRow(
+			srv.db,
+			"files",
+			{
+				id,
+				path,
+				content,
+				is_binary: isBinary,
+				size_bytes: sizeBytes,
+				created_at: now,
+				modified_at: now,
+				deleted: 0,
+				created_by: USER_ID,
+				host_origin: "localhost:3000",
+			},
+			SITE_ID,
+		);
+	}
+	async function sendAndReadUserRow(
+		threadId: string,
+		payload: Record<string, unknown>,
+	): Promise<string> {
+		seedThread(srv.db, threadId);
+		const c = await connect();
+		c.send({ type: "thread:subscribe", thread_id: threadId });
+		await Bun.sleep(10);
+		c.send({ type: "message:send", thread_id: threadId, ...payload });
+		await c.waitFor((f) => f.type === "message:created", "echoed message:created");
+		const row = srv.db
+			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'user'")
+			.get(threadId) as { content: string } | null;
+		if (!row) throw new Error("no user row");
+		return row.content;
+	}
+
+	it("#382: persists an image file_id as a file_ref image block with sniffed media_type", async () => {
+		// Stored under a misleading .bin name: media_type comes from the bytes.
+		seedFile("file-png", "/home/user/uploads/shot.bin", PNG_1X1, 1, 68);
+		const content = await sendAndReadUserRow("thread-imgfile", {
+			content: "look at this",
+			file_ids: ["file-png"],
+		});
+		const blocks = JSON.parse(content) as Array<Record<string, unknown>>;
+		expect(blocks).toEqual([
+			{ type: "text", text: "look at this" },
+			{
+				type: "image",
+				source: { type: "file_ref", media_type: "image/png", file_id: "file-png" },
+				description: "shot.bin (attached file saved to /home/user/uploads/shot.bin)",
+			},
+		]);
+	});
+
+	it("#382: keeps file_ids order for mixed image and text attachments", async () => {
+		seedFile("mix-txt", "/home/user/uploads/notes.txt", "hello", 0, 5);
+		seedFile("mix-png", "/home/user/uploads/pic.png", PNG_1X1, 1, 68);
+		// SVG is binary-flagged here but never sniffs as an image: stays a text line.
+		seedFile(
+			"mix-svg",
+			"/home/user/uploads/logo.svg",
+			Buffer.from("<svg></svg>").toString("base64"),
+			1,
+			11,
+		);
+		const content = await sendAndReadUserRow("thread-mixfiles", {
+			content: "three files",
+			file_ids: ["mix-txt", "mix-png", "mix-svg"],
+		});
+		const blocks = JSON.parse(content) as Array<Record<string, unknown>>;
+		expect(blocks.map((b) => b.type)).toEqual(["text", "text", "image", "text"]);
+		expect(blocks[0].text).toBe("three files");
+		expect(blocks[1].text).toContain("/home/user/uploads/notes.txt");
+		expect((blocks[2].source as Record<string, unknown>).file_id).toBe("mix-png");
+		expect(blocks[3].text).toContain("/home/user/uploads/logo.svg");
+	});
+
+	it("#382: persists an attachment-only send with empty text", async () => {
+		seedFile("only-png", "/home/user/uploads/only.png", PNG_1X1, 1, 68);
+		const content = await sendAndReadUserRow("thread-attachonly", {
+			content: "  ",
+			file_ids: ["only-png"],
+		});
+		const blocks = JSON.parse(content) as Array<Record<string, unknown>>;
+		expect(blocks).toHaveLength(1);
+		expect(blocks[0].type).toBe("image");
+	});
+
 	it("removes a subscription on thread:unsubscribe so later events are not delivered", async () => {
 		seedThread(srv.db, "thread-unsub");
 		const c = await connect();

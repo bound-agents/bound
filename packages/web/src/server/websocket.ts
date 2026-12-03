@@ -31,6 +31,7 @@ import {
 	updateRow,
 	withTx,
 } from "@bound/core";
+import { sniffImageMediaType } from "@bound/llm";
 import type {
 	EventMap,
 	Logger,
@@ -96,6 +97,58 @@ const MAX_CONTENT_LENGTH = 512 * 1024;
 // or accidental megablob before it hits the files table.
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_IDS = 20;
+
+/**
+ * Turn `message:send` file_ids into prompt blocks, preserving file_ids order.
+ * A stored file whose bytes sniff as jpeg/png/gif/webp becomes a `file_ref`
+ * image block (the description names the file and its path, so the Stage 5b
+ * `[Image: …]` substitution still tells a non-vision model what was attached);
+ * every other file (text, SVG, other binaries) stays a formatted text
+ * attachment line. Unresolvable ids are skipped.
+ */
+function resolveFileAttachmentBlocks(
+	db: Database,
+	fileIds: readonly string[],
+): Array<Record<string, unknown>> {
+	const blocks: Array<Record<string, unknown>> = [];
+	for (const fileId of fileIds) {
+		const file = findFileByIdActive(db, fileId);
+		if (!file) continue;
+		const name = file.path.split("/").pop() ?? file.path;
+		// Binary rows store base64; 16 base64 chars decode to the 12 bytes the
+		// magic-number sniff needs. Text rows are never images.
+		const mediaType =
+			file.is_binary === 1 && typeof file.content === "string"
+				? sniffImageMediaType(Buffer.from(file.content.slice(0, 16), "base64"))
+				: null;
+		if (mediaType) {
+			blocks.push({
+				type: "image",
+				source: { type: "file_ref", media_type: mediaType, file_id: file.id },
+				description: `${name} (attached file saved to ${file.path})`,
+			});
+		} else {
+			blocks.push({ type: "text", text: formatFileAttachment(name, file.path, file.size_bytes) });
+		}
+	}
+	return blocks;
+}
+
+/**
+ * Persist prompt blocks: a JSON ContentBlock[] only when a non-text block is
+ * present — the exact condition parseContentBlocks parses back on readback. A
+ * text-only array flattens to a plain string (identical delivery), so the
+ * readback always round-trips.
+ */
+function serializePromptBlocks(blocks: Array<Record<string, unknown>>): string {
+	const hasNonText = blocks.some((b) => b.type === "image" || b.type === "document");
+	return hasNonText
+		? JSON.stringify(blocks)
+		: blocks
+				.map((b) => (b.type === "text" ? ((b.text as string) ?? "") : ""))
+				.filter((t) => t.length > 0)
+				.join("\n\n");
+}
 
 // Zod schemas for all client→server message types
 const sessionConfigureSchema = z.object({
@@ -724,8 +777,15 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		}
 
 		try {
+			// Resolve file_ids once, up front: an attachment-only send (empty text
+			// with at least one resolvable file) is a valid message.
+			const fileIds: string[] = (Array.isArray(msg.file_ids) ? msg.file_ids : [])
+				.filter((id): id is string => typeof id === "string")
+				.slice(0, MAX_FILE_IDS);
+			const attachmentBlocks = resolveFileAttachmentBlocks(db, fileIds);
+
 			if (typeof msg.content !== "string") {
-				if (msg.content.length === 0) {
+				if (msg.content.length === 0 && attachmentBlocks.length === 0) {
 					conn.ws.send(
 						JSON.stringify({
 							type: "error",
@@ -736,7 +796,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					return;
 				}
 			} else {
-				if (!msg.content.trim()) {
+				if (!msg.content.trim() && attachmentBlocks.length === 0) {
 					conn.ws.send(
 						JSON.stringify({
 							type: "error",
@@ -773,29 +833,15 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				return;
 			}
 
-			// Resolve file_ids (text attachments) — shared by both content forms.
-			const fileIds: string[] = (Array.isArray(msg.file_ids) ? msg.file_ids : [])
-				.filter((id): id is string => typeof id === "string")
-				.slice(0, MAX_FILE_IDS);
-			const fileAttachmentText = (): string[] => {
-				const lines: string[] = [];
-				for (const fileId of fileIds) {
-					const file = findFileByIdActive(db, fileId);
-					if (!file) continue;
-					const name = file.path.split("/").pop() ?? file.path;
-					lines.push(formatFileAttachment(name, file.path, file.size_bytes));
-				}
-				return lines;
-			};
-
 			let persistedContent: string;
 			if (typeof msg.content === "string") {
-				// Text prompt: append any file_ids as formatted text attachments.
-				let content = msg.content;
-				for (const line of fileAttachmentText()) {
-					content += `\n\n${line}`;
-				}
-				persistedContent = content;
+				// Text prompt: file_ids follow the text in order. Image files ride
+				// as file_ref image blocks (forcing a ContentBlock[] row); other
+				// files stay formatted text attachment lines.
+				const blocks: Array<Record<string, unknown>> = [];
+				if (msg.content.trim()) blocks.push({ type: "text", text: msg.content });
+				blocks.push(...attachmentBlocks);
+				persistedContent = serializePromptBlocks(blocks);
 			} else {
 				// Block prompt (image/document attachments). Rewrite any inline
 				// base64 image/document source to a file_ref by writing the bytes
@@ -841,22 +887,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						blocks.push(block as Record<string, unknown>);
 					}
 				}
-				// file_ids ride along as trailing text blocks (parity with the
-				// text path — the agent loop renders text blocks identically).
-				for (const line of fileAttachmentText()) {
-					blocks.push({ type: "text", text: line });
-				}
-				// Only persist as a JSON ContentBlock[] when a non-text block is
-				// present — that is the exact condition parseContentBlocks parses
-				// back on readback. A text-only array flattens to a plain string
-				// (identical delivery) so the readback always round-trips.
-				const hasNonText = blocks.some((b) => b.type === "image" || b.type === "document");
-				persistedContent = hasNonText
-					? JSON.stringify(blocks)
-					: blocks
-							.map((b) => (b.type === "text" ? ((b.text as string) ?? "") : ""))
-							.filter((t) => t.length > 0)
-							.join("\n\n");
+				// file_ids follow the prompt blocks in order: image files as
+				// file_ref image blocks, other files as text attachment lines.
+				blocks.push(...attachmentBlocks);
+				persistedContent = serializePromptBlocks(blocks);
 			}
 
 			// Persist the message
