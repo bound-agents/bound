@@ -38,9 +38,11 @@ class WaitProbeLoop extends AuxAgentLoop {
 }
 
 describe("aux client-tool wait budget (#278)", () => {
-	it("derives the wait from the call's own timeout plus grace, floored at the default", () => {
+	it("derives the wait from the call's own timeout plus grace, or the default when it names none", () => {
 		expect(clientToolWaitMs({})).toBe(CLIENT_TOOL_TIMEOUT_MS);
-		expect(clientToolWaitMs({ timeout: 10_000 })).toBe(CLIENT_TOOL_TIMEOUT_MS);
+		// #413: a short timeout no longer inherits the 300s floor.
+		expect(clientToolWaitMs({ timeout: 10_000 })).toBe(40_000);
+		expect(clientToolWaitMs({ timeout: 60_000 })).toBe(90_000);
 		expect(clientToolWaitMs({ timeout: 600_000 })).toBe(630_000);
 		expect(clientToolWaitMs({ timeout: "600000" })).toBe(CLIENT_TOOL_TIMEOUT_MS);
 	});

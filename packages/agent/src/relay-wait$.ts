@@ -50,6 +50,9 @@ export interface RelayWaitOptions {
 	timeoutMs?: number;
 }
 
+/** Per-host wait for a relayed tool call's response when the caller names none. */
+export const RELAY_TOOL_WAIT_TIMEOUT_MS = 30_000;
+
 /**
  * Result of a relay wait. `content` is the formatted response text the agent
  * loop will render into the tool_result message; `retriable` propagates the
@@ -115,7 +118,7 @@ export function createRelayWait$(
 	aborted$: Observable<unknown>,
 	options?: RelayWaitOptions,
 ): Observable<RelayWaitResult> {
-	const timeoutMs = options?.timeoutMs ?? 30_000;
+	const timeoutMs = options?.timeoutMs ?? RELAY_TOOL_WAIT_TIMEOUT_MS;
 	const relayStartTime = Date.now();
 	const totalHosts = params.eligibleHosts.length;
 

@@ -36,6 +36,7 @@ import {
 	type LoopModelStream,
 	type LoopToolExecutionBatch,
 	type LoopTurnDecision,
+	type LoopWaitOutcome,
 	ModularAgentLoop,
 	type ParsedResponse,
 	type ParsedToolCall,
@@ -43,8 +44,10 @@ import {
 	SILENCE_HEARTBEAT_INTERVAL_MS,
 	scaledSilenceTimeout,
 	shouldRetryRelayCall,
+	startLoopWait,
 	type ToolExecutionResult,
 	type ToolResultErrorKind,
+	traceLoopWait,
 } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
 import type { ClientToolPayload, ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
@@ -122,7 +125,21 @@ import { readDurableResponseEntry } from "./relay-await-helpers";
 import { createRelayBackend } from "./relay-backend";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
 import { createRelayStream$ } from "./relay-stream$";
-import { createRelayWait$, type RelayWaitResult } from "./relay-wait$";
+import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
+
+/** What the tool relay wait yields when the loop is cancelled before a response. */
+const RELAY_WAIT_CANCELLED: RelayWaitResult = {
+	content: "Cancelled: relay request was cancelled by user",
+	retriable: false,
+};
+
+/** Settle reason for a `loop.relay_wait` span. */
+function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
+	if (result === RELAY_WAIT_CANCELLED || result.content.startsWith("Cancelled:")) return "aborted";
+	if (result.content.startsWith("Timeout:")) return "timeout";
+	return "resolved";
+}
+
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
@@ -891,6 +908,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			};
 
 			const previousState = this.enterPhaseOverlay("RELAY_STREAM");
+			const streamWait = startLoopWait("loop.relay_stream", this.inferenceTimeoutMs, {
+				"wait.first_token_timeout_ms": this.firstTokenTimeoutMs,
+				"relay.eligible_hosts": resolution.hosts.length,
+			});
 			const aborted$ = new Observable<void>((subscriber) => {
 				if (this.aborted) {
 					subscriber.next();
@@ -933,7 +954,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				},
 			);
 			return {
-				chunks: this.withRestoredPhase(observableToAsyncIterable(relayStream), previousState),
+				chunks: this.withRestoredPhase(
+					observableToAsyncIterable(relayStream),
+					previousState,
+					streamWait.settle,
+				),
 				useSilenceTimeout: false,
 			};
 		}
@@ -997,13 +1022,30 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		};
 	}
 
+	/**
+	 * Restore the pre-stream phase when the relay stream ends, and settle its
+	 * `loop.relay_stream` wait: a drained stream resolved, an early consumer
+	 * exit (abort / yield) aborted, and a thrown all-hosts timeout timed out.
+	 */
 	private async *withRestoredPhase<T>(
 		source: AsyncIterable<T>,
 		previousState: AgentLoopState,
+		settleWait?: (outcome: LoopWaitOutcome, error?: unknown) => void,
 	): AsyncGenerator<T> {
+		let drained = false;
 		try {
 			yield* source;
+			drained = true;
+			settleWait?.("resolved");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			settleWait?.(
+				this.aborted ? "aborted" : message.includes("timed out") ? "timeout" : "resolved",
+				error,
+			);
+			throw error;
 		} finally {
+			if (!drained) settleWait?.("aborted");
 			this.restorePhase(previousState);
 		}
 	}
@@ -2418,6 +2460,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					let dispatchResult = await this.executeToolCall(toolCall, context.active());
 					for (;;) {
 						if ("outboxEntryId" in dispatchResult) {
+							const relayRequest = dispatchResult;
 							const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
 							const aborted$ = new Subject<void>();
 							const abortCheck = setInterval(() => {
@@ -2428,31 +2471,42 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							}, 100);
 							let waitResult: RelayWaitResult;
 							try {
-								waitResult = await firstValueFrom(
-									createRelayWait$(
-										{
-											db: this.ctx.db,
-											eventBus: this.ctx.eventBus,
-											siteId: this.ctx.siteId,
-											logger: this.ctx.logger,
-											topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-										},
-										{
-											outboxEntryId: dispatchResult.outboxEntryId,
-											toolName: dispatchResult.toolName,
-											toolInput: toolCall.input,
-											eligibleHosts: dispatchResult.eligibleHosts,
-											currentHostIndex: dispatchResult.currentHostIndex,
-											currentTurnId: this.currentTurnId,
-											threadId: this.config.threadId,
-										},
-										aborted$,
-									),
+								waitResult = await traceLoopWait(
+									"loop.relay_wait",
+									RELAY_TOOL_WAIT_TIMEOUT_MS,
+									() =>
+										firstValueFrom(
+											createRelayWait$(
+												{
+													db: this.ctx.db,
+													eventBus: this.ctx.eventBus,
+													siteId: this.ctx.siteId,
+													logger: this.ctx.logger,
+													topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+												},
+												{
+													outboxEntryId: relayRequest.outboxEntryId,
+													toolName: relayRequest.toolName,
+													toolInput: toolCall.input,
+													eligibleHosts: relayRequest.eligibleHosts,
+													currentHostIndex: relayRequest.currentHostIndex,
+													currentTurnId: this.currentTurnId,
+													threadId: this.config.threadId,
+												},
+												aborted$,
+											),
+											{ defaultValue: RELAY_WAIT_CANCELLED },
+										),
+									relayWaitOutcome,
 									{
-										defaultValue: {
-											content: "Cancelled: relay request was cancelled by user",
-											retriable: false,
+										attributes: {
+											"tool.name": toolCall.name,
+											"tool.call_id": toolCall.id,
+											"relay.retry": retryAttempt,
+											"relay.eligible_hosts":
+												relayRequest.eligibleHosts.length - relayRequest.currentHostIndex,
 										},
+										isAborted: () => this.aborted,
 									},
 								);
 							} finally {
@@ -2834,9 +2888,23 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		}, 100);
 		let resolved: { content: string; isError: boolean } | null;
 		try {
-			resolved = await firstValueFrom(this.createClientResultWait$(awaitId, timeoutMs, aborted$), {
-				defaultValue: null,
-			});
+			resolved = await traceLoopWait(
+				"loop.client_tool_wait",
+				timeoutMs,
+				() =>
+					firstValueFrom(this.createClientResultWait$(awaitId, timeoutMs, aborted$), {
+						defaultValue: null,
+					}),
+				(value) => (value !== null ? "resolved" : this.aborted ? "aborted" : "timeout"),
+				{
+					attributes: {
+						"tool.name": toolCall.name,
+						"tool.call_id": toolCall.id,
+						"client_tool.session_host": sessionHost.host_name,
+					},
+					isAborted: () => this.aborted,
+				},
+			);
 		} finally {
 			clearInterval(abortCheck);
 			this.restorePhase(previousRelayState);

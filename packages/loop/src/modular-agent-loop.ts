@@ -21,6 +21,7 @@ import {
 	toolErrorSignature,
 	truncateForNudge,
 } from "./loop-guards";
+import { traceLoopPhase } from "./phase-spans";
 import { withSilenceTimeout } from "./silence-timeout";
 import {
 	hasUnparseableArgs,
@@ -592,9 +593,15 @@ export abstract class ModularAgentLoop {
 				}
 
 				const parsed = this.parseResponseChunks(chunks);
-				const parseDecision = await this.afterParse(parsed, frame, turn);
-				const turnId = await this.recordParsedTurn(parsed, frame, currentDebug, turnSpan);
-				const recordDecision = await this.afterRecord(parsed, frame, turnId, turn);
+				const { parseDecision, recordDecision } = await traceLoopPhase(
+					"loop.record_turn",
+					async () => {
+						const parseDecision = await this.afterParse(parsed, frame, turn);
+						const turnId = await this.recordParsedTurn(parsed, frame, currentDebug, turnSpan);
+						const recordDecision = await this.afterRecord(parsed, frame, turnId, turn);
+						return { parseDecision, recordDecision };
+					},
+				);
 				const degenerateDecision = this.checkDegenerateRetry(parsed);
 				const decision =
 					recordDecision.action !== "continue"
@@ -612,7 +619,9 @@ export abstract class ModularAgentLoop {
 				}
 
 				if (parsed.toolCalls.length === 0) {
-					await this.handleFinalResponse(parsed, frame);
+					await traceLoopPhase("loop.response_persist", () =>
+						this.handleFinalResponse(parsed, frame),
+					);
 					turnSpan.addEvent("bound.loop.turn.outcome", { "loop.turn.outcome": "completed" });
 					recordTurnMetric("completed");
 					turnSpan.setStatus({ code: SpanStatusCode.OK });
@@ -1193,19 +1202,29 @@ export abstract class ModularAgentLoop {
 			return beforeDecision;
 		}
 
-		const batch = await this.executeToolRoundTrip(parsed, frame, turn);
+		const batch = await traceLoopPhase("loop.tool_execute", () =>
+			this.executeToolRoundTrip(parsed, frame, turn),
+		);
 		this.recordToolErrorSignatures(batch);
-		const executionDecision = await this.afterToolExecution(parsed, frame, batch, turn);
+		const executionDecision = await traceLoopPhase("loop.tool_post_execute", () =>
+			this.afterToolExecution(parsed, frame, batch, turn),
+		);
 		if (executionDecision.action !== "continue") {
 			return executionDecision;
 		}
 
-		await this.persistToolMessages(parsed, frame, batch, turn);
-		const persistenceDecision = await this.afterToolPersistence(parsed, frame, batch, turn);
+		await traceLoopPhase("loop.tool_persist", () =>
+			this.persistToolMessages(parsed, frame, batch, turn),
+		);
+		const persistenceDecision = await traceLoopPhase("loop.post_persist", () =>
+			this.afterToolPersistence(parsed, frame, batch, turn),
+		);
 		if (persistenceDecision.action !== "continue") {
 			return persistenceDecision;
 		}
-		return this.runPostExecutionGuards(batch, frame);
+		return traceLoopPhase("loop.post_execution_guards", () =>
+			this.runPostExecutionGuards(batch, frame),
+		);
 	}
 
 	/**
