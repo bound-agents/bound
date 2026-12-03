@@ -92,6 +92,8 @@ export interface ToolCallCardProps {
 	 * short terminals. See `computeStdoutRowBudget`.
 	 */
 	maxStdoutRows?: number;
+	/** Optional spinner frame index for stateless fullscreen snapshots. */
+	spinnerFrame?: number;
 }
 
 /**
@@ -103,10 +105,12 @@ export interface ToolCallCardProps {
  */
 export function ToolCallCard({
 	toolName,
+	startTime,
 	stdout,
 	argsSummary,
 	terminalColumns,
 	maxStdoutRows = MAX_STDOUT_ROWS,
+	spinnerFrame,
 }: ToolCallCardProps): React.ReactElement {
 	// Effective cap: never above the legacy hard cap, never below zero. A cap of
 	// 0 means the dynamic region has no room for streamed output, so we render
@@ -186,7 +190,7 @@ export function ToolCallCard({
 	return (
 		<Box flexDirection="column">
 			<Box>
-				<Spinner label={displayToolName(toolName)} />
+				<Spinner label={displayToolName(toolName)} startTime={startTime} frame={spinnerFrame} />
 				{argsLine ? (
 					<Text dimColor wrap="truncate-end">
 						{" "}

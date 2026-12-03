@@ -399,4 +399,30 @@ describe("ChatView --fullscreen", () => {
 		expect(lastFrame() ?? "").toMatch(new RegExp(`\\d+/${total}`));
 		unmount();
 	});
+
+	it("renders real elapsed time and animated spinner frame on in-flight tool cards in fullscreen", async () => {
+		const startTime = Date.now() - 42_000;
+		const inFlightTools = new Map([
+			[
+				"call-spin",
+				{ toolName: "aux", startTime, args: { action: "invoke", name: "implementer" } },
+			],
+		]);
+		const { lastFrame, unmount } = render(
+			React.createElement(
+				ChatView,
+				makeProps({
+					fullscreen: true,
+					messages: manyMessages.slice(0, 4),
+					isProcessing: true,
+					inFlightTools,
+				}),
+			),
+		);
+		await tick();
+		const frame = stripAnsi(lastFrame() ?? "");
+		expect(frame).toMatch(/4[2-5]s aux/);
+		expect(frame).not.toContain("0s aux");
+		unmount();
+	});
 });

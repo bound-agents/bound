@@ -15,6 +15,10 @@ const MAX_FIELD_ROWS = 4;
 export interface StreamingToolInputCardProps {
 	input: StreamingToolInput;
 	terminalColumns: number;
+	/** Epoch ms when this streaming input started, for elapsed time in fullscreen snapshots. */
+	startTime?: number;
+	/** Optional spinner frame index for stateless fullscreen snapshots. */
+	spinnerFrame?: number;
 }
 
 /**
@@ -26,6 +30,8 @@ export interface StreamingToolInputCardProps {
 export function StreamingToolInputCard({
 	input,
 	terminalColumns,
+	startTime,
+	spinnerFrame,
 }: StreamingToolInputCardProps): React.ReactElement {
 	const fields = parsePartialToolArgs(input.partialArgs);
 	// Name, keys, and values all come from model-emitted JSON; a decoded
@@ -35,7 +41,7 @@ export function StreamingToolInputCard({
 	const shown = fields.slice(-MAX_FIELD_ROWS);
 	return (
 		<Box flexDirection="column">
-			<Spinner label={label} />
+			<Spinner label={label} startTime={startTime} frame={spinnerFrame} />
 			{shown.map((field) => {
 				const key = stripTerminalControlSequences(field.key);
 				const prefix = `  ${key}: `;

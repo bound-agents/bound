@@ -13,20 +13,32 @@ export interface SpinnerProps {
 	 * mount.
 	 */
 	startTime?: number;
+	/**
+	 * Explicit animation frame index for stateless snapshot renders
+	 * (`renderToString` in `--fullscreen` mode, where `useEffect` timers never
+	 * fire). When omitted, the internal 80ms interval drives the frame.
+	 */
+	frame?: number;
 }
-export function Spinner({ label, startTime }: SpinnerProps): React.ReactElement {
-	const [frame, setFrame] = useState(0);
+export function Spinner({
+	label,
+	startTime,
+	frame: externalFrame,
+}: SpinnerProps): React.ReactElement {
+	const [internalFrame, setInternalFrame] = useState(0);
 	const mountTime = useRef(Date.now());
 
 	useEffect(() => {
+		if (externalFrame !== undefined) return;
 		const interval = setInterval(() => {
-			setFrame((prev) => prev + 1);
+			setInternalFrame((prev) => prev + 1);
 		}, FRAME_INTERVAL_MS);
 
 		return () => clearInterval(interval);
-	}, []);
+	}, [externalFrame]);
 
-	const spinner = SPINNER_CHARS[frame % SPINNER_CHARS.length];
+	const activeFrame = externalFrame ?? internalFrame;
+	const spinner = SPINNER_CHARS[activeFrame % SPINNER_CHARS.length];
 	const elapsed = Math.max(0, Math.floor((Date.now() - (startTime ?? mountTime.current)) / 1000));
 
 	return (
