@@ -109,7 +109,13 @@ describe("relay trace topology", () => {
 		expect(receive).toBeDefined();
 		expect(receive?.attributes["relay.kind"]).toBe("tool_call");
 		expect(receive?.attributes["relay.durable"]).toBe(true);
-		expect(child?.parentSpanContext?.spanId).toBe(receive?.spanContext().spanId);
+		// #411: the MCP call runs inside relay.tool_call.mcp.call_tool, itself a
+		// child of the receive span, so handler work nests under the receive span.
+		const callTool = exporter
+			.getFinishedSpans()
+			.find((span) => span.name === "relay.tool_call.mcp.call_tool");
+		expect(callTool?.parentSpanContext?.spanId).toBe(receive?.spanContext().spanId);
+		expect(child?.parentSpanContext?.spanId).toBe(callTool?.spanContext().spanId);
 	});
 
 	it("does not create receive spans for passive mailbox rows", async () => {

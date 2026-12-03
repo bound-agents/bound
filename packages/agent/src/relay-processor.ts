@@ -62,7 +62,7 @@ import {
 	routeHealthRequestPayloadSchema,
 } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
-import { context, SpanStatusCode, trace } from "@opentelemetry/api";
+import { type Attributes, context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
 	catchError,
 	EMPTY,
@@ -113,7 +113,12 @@ function parseTraceCarrier(raw: string | null | undefined): Record<string, strin
 	return null;
 }
 
-import { buildMCPDispatchRegistry, formatMcpHelp, formatToolParamHint } from "./mcp-bridge.js";
+import {
+	buildMCPDispatchRegistry,
+	formatMcpHelp,
+	formatToolParamHint,
+	type MCPDispatchEntry,
+} from "./mcp-bridge.js";
 import type { MCPClient } from "./mcp-client.js";
 import { reconcileModelReferenceAdvisories } from "./model-reference-reconciler.js";
 import { fromEventBus } from "./rx-utils.js";
@@ -130,6 +135,42 @@ import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider.js";
 export const INTAKE_RECONCILIATION_STARTUP_GRACE_MS = 20 * 60 * 1000;
 
 const getTracer = () => trace.getTracer("bound.relay");
+
+/**
+ * Run `fn` inside an ACTIVE child span of the current context (for a relayed
+ * `tool_call`, the `relay.request.receive` span), so work done inside nests
+ * under it. A throw is recorded on the span and rethrown. (#411)
+ */
+async function inRelayChildSpan<T>(
+	name: string,
+	attributes: Attributes,
+	fn: (span: Span) => Promise<T>,
+): Promise<T> {
+	return getTracer().startActiveSpan(name, { attributes }, async (span) => {
+		try {
+			return await fn(span);
+		} catch (error) {
+			span.recordException(error instanceof Error ? error : new Error(String(error)));
+			span.setStatus({
+				code: SpanStatusCode.ERROR,
+				message: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		} finally {
+			span.end();
+		}
+	});
+}
+
+/**
+ * A server's policy-filtered dispatch registry, cached for relayed `tool_call`
+ * (#411). Valid only for the connection generation it was listed on; a
+ * `notifications/tools/list_changed` drops it outright.
+ */
+interface McpRegistryCacheEntry {
+	generation: number;
+	registry: Map<string, MCPDispatchEntry>;
+}
 
 /**
  * Handler for a relay request kind. Returns a response string (written as a
@@ -234,6 +275,10 @@ export class RelayProcessor {
 	private readonly intakeReconciliationNotBeforeMs: number;
 	private readonly now: () => number;
 	private mcpConfirmGates = new Map<string, string[]>();
+	/** Relayed tool_call dispatch registries, per MCP client (#411). */
+	private mcpRegistryCache = new WeakMap<MCPClient, McpRegistryCacheEntry>();
+	/** Clients whose tools/list_changed notification already drops their cache entry. */
+	private readonly mcpToolsListWatched = new WeakSet<MCPClient>();
 	/**
 	 * Owner-side MCP OAuth handoff consumer (MCP OAuth RFC §8, R-MO20). Injected
 	 * after startup by the connect site that holds the token store + MCP config
@@ -311,6 +356,8 @@ export class RelayProcessor {
 	/** Inject the agent loop factory after startup completes (avoids circular init order). */
 	setMcpConfirmationGates(gates: Map<string, string[]>): void {
 		this.mcpConfirmGates = gates;
+		// Confirm gates are baked into each cached registry entry.
+		this.mcpRegistryCache = new WeakMap();
 	}
 
 	setAgentLoopFactory(factory: (config: AgentLoopConfig) => MainAgentLoop): void {
@@ -685,10 +732,7 @@ export class RelayProcessor {
 	 * malformed row that can't be adapted) propagate to the caller so the durable
 	 * lane can keep the row `processing` instead of acking it consumed.
 	 */
-	private async dispatchActiveEntry(
-		entry: RelayInboxEntry,
-		receiveSpan: import("@opentelemetry/api").Span,
-	): Promise<void> {
+	private async dispatchActiveEntry(entry: RelayInboxEntry, receiveSpan: Span): Promise<void> {
 		{
 			// Authorization keys on the authenticated delivering peer, not on
 			// entry.source_site_id (#50, R-SR1/R-SR2/R-SR7). The frame that produced
@@ -718,7 +762,7 @@ export class RelayProcessor {
 				const cached = this.idempotencyCache.get(entry.idempotency_key);
 				if (cached && cached.expiresAt > Date.now()) {
 					// Cache hit - return cached response
-					this.writeResponse(entry, "result", cached.response);
+					this.persistResponse(entry, "result", cached.response);
 					return;
 				}
 				// Cache expired or not found, proceed with execution
@@ -761,7 +805,7 @@ export class RelayProcessor {
 					retriable: true,
 				};
 				response = JSON.stringify(errorResponse);
-				this.writeResponse(entry, "error", response);
+				this.persistResponse(entry, "error", response);
 				receiveSpan.addEvent("relay.response.enqueued", { "relay.response.kind": "error" });
 				// Record relay cycle for error
 				const executionMs = Date.now() - executionStartTime;
@@ -787,7 +831,7 @@ export class RelayProcessor {
 
 			// Step 6: Write response (null means handler already wrote chunks)
 			if (response !== null) {
-				this.writeResponse(entry, "result", response);
+				this.persistResponse(entry, "result", response);
 				receiveSpan.addEvent("relay.response.enqueued", { "relay.response.kind": "result" });
 			}
 
@@ -1690,45 +1734,93 @@ export class RelayProcessor {
 
 		// A relay request is untrusted input. Resolve it through the same filtered
 		// registry as local MCP dispatch; never forward an unadvertised subcommand.
-		const tools = await client.listTools();
-		const dispatchTable = buildMCPDispatchRegistry(
-			tools,
-			client.getConfig(),
-			this.mcpConfirmGates.get(serverName) ?? [],
+		// The registry is cached per client (#411); a subcommand absent from a
+		// cached registry refreshes once before it is rejected, so a server that
+		// added a tool without emitting tools/list_changed still resolves it.
+		const dispatchTable = await inRelayChildSpan(
+			"relay.tool_call.mcp.list_tools",
+			{ "mcp.server": serverName },
+			async (span) => {
+				let resolved = await this.resolveMcpDispatchRegistry(serverName, client, false);
+				if (resolved.cacheHit && !resolved.registry.has(subcommand)) {
+					resolved = await this.resolveMcpDispatchRegistry(serverName, client, true);
+					span.setAttribute("mcp.refreshed_on_miss", true);
+				}
+				span.setAttributes({
+					"mcp.tool_count": resolved.registry.size,
+					"mcp.cache_hit": resolved.cacheHit,
+				});
+				return resolved.registry;
+			},
 		);
-		const entry = dispatchTable.get(subcommand);
-		if (!entry) throw new Error(`Unknown subcommand: ${subcommand}`);
-		// Relay calls are autonomous: there is no human at this host to confirm one.
-		if (entry.isConfirmed) {
-			throw new Error(
-				`Subcommand ${subcommand} requires confirmation and cannot be used in autonomous mode`,
-			);
-		}
-		const { subcommand: _, ...toolArgs } = payload.args;
-		const inputSchema = entry.tool.inputSchema;
-		const coercedArgs = coerceArgsFromSchema(toolArgs, inputSchema);
-		let result: Awaited<ReturnType<typeof client.callTool>>;
-		try {
-			result = await client.callTool(subcommand, coercedArgs);
-		} catch (error) {
-			// R-MO11: an oauth-configured server on the OWNING host raised a challenge
-			// instead of running. Settle the RELAYED call the same way the local path
-			// does — return the actionable auth_challenge_raised text as a SUCCESS
-			// result (exit_code 0), never a relay error — so the requester persists it
-			// as an ordinary tool result and writes its local waiter (R-MO14/R-MO15).
-			// The requester never dangles across the consent step (R-MO11). The typed
-			// error class travels by name; owner and requester share @bound/agent.
-			if (error instanceof AuthChallengeRaisedError) {
-				const settled: ResultPayload = {
-					stdout: error.outcomeText,
-					stderr: "",
-					exit_code: 0,
-					execution_ms: 0,
+		const { entry, coercedArgs } = await inRelayChildSpan(
+			"relay.tool_call.registry",
+			{ "mcp.server": serverName, "mcp.subcommand": subcommand },
+			async (span) => {
+				const found = dispatchTable.get(subcommand);
+				if (!found) {
+					span.setAttribute("mcp.registry.outcome", "unknown_subcommand");
+					throw new Error(`Unknown subcommand: ${subcommand}`);
+				}
+				// Relay calls are autonomous: there is no human at this host to confirm one.
+				if (found.isConfirmed) {
+					span.setAttribute("mcp.registry.outcome", "confirmation_required");
+					throw new Error(
+						`Subcommand ${subcommand} requires confirmation and cannot be used in autonomous mode`,
+					);
+				}
+				span.setAttribute("mcp.registry.outcome", "admitted");
+				const { subcommand: _, ...toolArgs } = payload.args;
+				return {
+					entry: found,
+					coercedArgs: coerceArgsFromSchema(toolArgs, found.tool.inputSchema),
 				};
-				return JSON.stringify(settled);
-			}
-			throw error;
+			},
+		);
+		const inputSchema = entry.tool.inputSchema;
+		// Span attributes carry names, outcome, and size only — never arguments
+		// or result content.
+		const callOutcome = await inRelayChildSpan(
+			"relay.tool_call.mcp.call_tool",
+			{ "mcp.server": serverName, "mcp.subcommand": subcommand },
+			async (span) => {
+				try {
+					const result = await client.callTool(subcommand, coercedArgs);
+					span.setAttributes({
+						"mcp.outcome": result.isError ? "tool_error" : "ok",
+						"mcp.result_bytes": Buffer.byteLength(result.content ?? "", "utf8"),
+					});
+					return { kind: "result" as const, result };
+				} catch (error) {
+					// R-MO11: an oauth-configured server on the OWNING host raised a challenge
+					// instead of running. Settle the RELAYED call the same way the local path
+					// does — return the actionable auth_challenge_raised text as a SUCCESS
+					// result (exit_code 0), never a relay error — so the requester persists it
+					// as an ordinary tool result and writes its local waiter (R-MO14/R-MO15).
+					// The requester never dangles across the consent step (R-MO11). The typed
+					// error class travels by name; owner and requester share @bound/agent.
+					if (error instanceof AuthChallengeRaisedError) {
+						span.setAttributes({
+							"mcp.outcome": "auth_challenge",
+							"mcp.result_bytes": Buffer.byteLength(error.outcomeText, "utf8"),
+						});
+						return { kind: "auth_challenge" as const, outcomeText: error.outcomeText };
+					}
+					span.setAttribute("mcp.outcome", "exception");
+					throw error;
+				}
+			},
+		);
+		if (callOutcome.kind === "auth_challenge") {
+			const settled: ResultPayload = {
+				stdout: callOutcome.outcomeText,
+				stderr: "",
+				exit_code: 0,
+				execution_ms: 0,
+			};
+			return JSON.stringify(settled);
 		}
+		const result = callOutcome.result;
 		const resultPayload: ResultPayload = {
 			stdout: result.content,
 			// Mirror the local dispatch path: a failed call echoes the tool's
@@ -1739,6 +1831,40 @@ export class RelayProcessor {
 			execution_ms: 0,
 		};
 		return JSON.stringify(resultPayload);
+	}
+
+	/**
+	 * Return `client`'s policy-filtered dispatch registry, listing tools only on
+	 * a cache miss (#411). The cache entry is keyed by client identity (a config
+	 * reload swaps the client, starting a fresh entry), pinned to the connection
+	 * generation (an in-place reconnect invalidates it), and dropped on
+	 * `notifications/tools/list_changed`. `forceRefresh` bypasses the cache.
+	 */
+	private async resolveMcpDispatchRegistry(
+		serverName: string,
+		client: MCPClient,
+		forceRefresh: boolean,
+	): Promise<{ registry: Map<string, MCPDispatchEntry>; cacheHit: boolean }> {
+		if (!this.mcpToolsListWatched.has(client)) {
+			this.mcpToolsListWatched.add(client);
+			// Optional call: test doubles may lack the hook (mirrors McpResourceFs).
+			client.onToolsListChanged?.(() => {
+				this.mcpRegistryCache.delete(client);
+			});
+		}
+		const generation = client.getConnectionGeneration?.() ?? 0;
+		const cached = this.mcpRegistryCache.get(client);
+		if (!forceRefresh && cached && cached.generation === generation) {
+			return { registry: cached.registry, cacheHit: true };
+		}
+		const tools = await client.listTools();
+		const registry = buildMCPDispatchRegistry(
+			tools,
+			client.getConfig(),
+			this.mcpConfirmGates.get(serverName) ?? [],
+		);
+		this.mcpRegistryCache.set(client, { generation, registry });
+		return { registry, cacheHit: false };
 	}
 
 	private async executePlatformRequest(payload: PlatformRequestPayload): Promise<string> {
@@ -1848,6 +1974,35 @@ export class RelayProcessor {
 			execution_ms: 0,
 		};
 		return JSON.stringify(resultPayload);
+	}
+
+	/**
+	 * Write a relay response; for a `tool_call`, inside a
+	 * `relay.tool_call.response.persist` child of the receive span (#411).
+	 */
+	private persistResponse(entry: RelayInboxEntry, kind: "result" | "error", payload: string): void {
+		if (entry.kind !== "tool_call") {
+			this.writeResponse(entry, kind, payload);
+			return;
+		}
+		const span = getTracer().startSpan("relay.tool_call.response.persist", {
+			attributes: {
+				"relay.response.kind": kind,
+				"relay.response.bytes": Buffer.byteLength(payload, "utf8"),
+			},
+		});
+		try {
+			this.writeResponse(entry, kind, payload);
+		} catch (error) {
+			span.recordException(error instanceof Error ? error : new Error(String(error)));
+			span.setStatus({
+				code: SpanStatusCode.ERROR,
+				message: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		} finally {
+			span.end();
+		}
 	}
 
 	private writeResponse(

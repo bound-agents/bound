@@ -212,6 +212,7 @@ export class MCPClient {
 	private connectionGeneration = 0;
 	private readonly resourceListListeners = new Set<ResourceListChangedListener>();
 	private readonly resourceUpdatedListeners = new Set<ResourceUpdatedListener>();
+	private readonly toolListListeners = new Set<() => void>();
 
 	constructor(serverConfig: MCPServerConfig) {
 		this.serverConfig = serverConfig;
@@ -219,8 +220,8 @@ export class MCPClient {
 	}
 
 	/**
-	 * Build an SDK client with the resource notification handlers installed.
-	 * Listener sets live on this MCPClient, so they survive {@link reconnect}
+	 * Build an SDK client with the resource and tool-list notification handlers
+	 * installed. Listener sets live on this MCPClient, so they survive {@link reconnect}
 	 * swapping the underlying SDK client.
 	 */
 	private createSdkClient(): Client {
@@ -245,6 +246,15 @@ export class MCPClient {
 				}
 			}
 		});
+		client.setNotificationHandler("notifications/tools/list_changed", () => {
+			for (const listener of this.toolListListeners) {
+				try {
+					listener();
+				} catch {
+					// See above.
+				}
+			}
+		});
 		return client;
 	}
 
@@ -258,6 +268,12 @@ export class MCPClient {
 	onResourceUpdated(listener: ResourceUpdatedListener): () => void {
 		this.resourceUpdatedListeners.add(listener);
 		return () => this.resourceUpdatedListeners.delete(listener);
+	}
+
+	/** Register a `notifications/tools/list_changed` listener. Returns an unsubscribe. */
+	onToolsListChanged(listener: () => void): () => void {
+		this.toolListListeners.add(listener);
+		return () => this.toolListListeners.delete(listener);
 	}
 
 	async connect(): Promise<void> {
