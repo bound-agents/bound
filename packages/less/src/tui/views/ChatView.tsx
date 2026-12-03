@@ -2,9 +2,18 @@ import type { BoundClient, ConnectionState } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
 import { type Message, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
-import { Box, Static, Text, useStdout } from "ink";
+import {
+	Box,
+	type DOMElement,
+	type Key,
+	Static,
+	Text,
+	useBoxMetrics,
+	useInput,
+	useStdout,
+} from "ink";
 import type React from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	applySandboxOverride,
 	describeSandboxOverride,
@@ -37,6 +46,15 @@ import { useTerminalSize } from "../hooks/useTerminalSize";
 import { useYardExecutions, type YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { readClipboardImage } from "../util/clipboard-image";
+import {
+	applyScrollAction,
+	classifyScrollKey,
+	isFullscreenReservedInput,
+	onFullscreenMouse,
+	parseSgrMouse,
+	wheelScrollDelta,
+} from "../util/fullscreen";
+import { buildFullscreenTranscriptItems } from "../util/fullscreen-transcript";
 import { renderHalfBlocks } from "../util/half-blocks";
 import {
 	hashImageBytes,
@@ -60,6 +78,19 @@ import {
 	buildTurnActivityMap,
 	summarizeToolArgs,
 } from "../util/transcript";
+import {
+	buildTranscriptLines,
+	createTranscriptLineCache,
+	stripGraphicsEscapes,
+	type TranscriptLineSource,
+} from "../util/transcript-lines";
+import {
+	PINNED_VIEWPORT,
+	scrollViewport,
+	type TranscriptLine,
+	type ViewportState,
+	viewportWindow,
+} from "../util/viewport";
 
 /**
  * Slash-command palette for the input's completion menu. Kept adjacent to
@@ -287,7 +318,22 @@ export interface ChatViewProps {
 	 * one-time probe is still settling.
 	 */
 	sandboxAvailable?: boolean | null;
+	/**
+	 * Opt-in fullscreen mode (`boundless --fullscreen`, #322). Replaces
+	 * `<Static>` scrollback with an app-owned viewport scrolled by mouse wheel
+	 * and keybinds, and renders live Yard cards inline at their run-start
+	 * position (#314). Defaults to false: the normal transcript is untouched.
+	 */
+	fullscreen?: boolean;
 }
+
+/** Rows reserved under the frame so Ink never takes its full-viewport clear path. */
+const FULLSCREEN_FRAME_SLACK_ROWS = 1;
+/** Chrome-height guess before the first layout measurement lands. */
+const FULLSCREEN_CHROME_ESTIMATE_ROWS = 6;
+
+const fullscreenIgnoreInput = (input: string, key: Key): boolean =>
+	isFullscreenReservedInput(input, key);
 
 const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
 
@@ -329,6 +375,7 @@ export function ChatView({
 	sandbox = DISABLED_SANDBOX,
 	sandboxOverrides: providedSandboxOverrides,
 	sandboxAvailable = null,
+	fullscreen = false,
 }: ChatViewProps): React.ReactElement {
 	// Renders that don't wire the store (tests, embedded views) get a private one.
 	const [fallbackSandboxOverrides] = useState(() => new SandboxOverrideStore());
@@ -406,7 +453,9 @@ export function ChatView({
 	// a narrower terminal strands the top of the old input box as junk).
 	const [redrawNonce, setRedrawNonce] = useState(0);
 	useEffect(() => {
-		if (!stdout) return;
+		// Fullscreen owns its own viewport: no scrollback to wipe, no <Static> to
+		// remount. The viewport re-wraps from React state on resize instead.
+		if (!stdout || fullscreen) return;
 		const handler = createResizeRedrawHandler({
 			initialColumns: (stdout as { columns?: number }).columns ?? 80,
 			write: (data) => stdout.write(data),
@@ -418,7 +467,7 @@ export function ChatView({
 			stdout.off("resize", onResize);
 			handler.dispose();
 		};
-	}, [stdout]);
+	}, [stdout, fullscreen]);
 	// Per-tool_result metadata (file_path for syntax highlighting +
 	// isLastInGroup for parallel-call group margin collapsing). Memoized
 	// over the messages array so we walk it only when new messages arrive,
@@ -484,6 +533,151 @@ export function ChatView({
 			}),
 		];
 	}, [committed, yardExecutions.completed]);
+
+	// ── Fullscreen (#322) ────────────────────────────────────────────────
+	// Ordered transcript with live AND completed Yard cards interleaved at
+	// their run-start position (#314), flattened to wrapped lines for the
+	// app-owned viewport. Empty (and free) in the default mode.
+	const fullscreenSources = useMemo<TranscriptLineSource[]>(() => {
+		if (!fullscreen) return [];
+		const items = buildFullscreenTranscriptItems(
+			committed,
+			yardExecutions.live,
+			yardExecutions.completed,
+		);
+		return items.map((item): TranscriptLineSource => {
+			if (item.kind === "splash") {
+				return {
+					key: item.key,
+					cacheRef: SPLASH_ITEM,
+					signature: `${commitHash}\u0000${cwd}`,
+					marginTop: 0,
+					marginBottom: 1,
+					render: () => <SessionHeader commitHash={commitHash} cwd={cwd} />,
+				};
+			}
+			if (item.kind === "yard") {
+				return {
+					key: item.key,
+					cacheRef: item.snapshot,
+					signature: item.running ? "running" : "done",
+					marginTop: 0,
+					marginBottom: 1,
+					render: () => (
+						<YardExecutionCard
+							tree={item.snapshot}
+							running={item.running}
+							terminalColumns={termColumns}
+						/>
+					),
+				};
+			}
+			const msg = item.msg;
+			const meta = toolResultMeta.get(msg.id);
+			const activity = turnActivity.get(msg.id);
+			const m = layout.margins.get(msg.id) ?? { top: 0, bottom: 1 };
+			return {
+				key: item.key,
+				cacheRef: msg,
+				signature: JSON.stringify([
+					meta?.filePath,
+					meta?.toolName,
+					meta?.total,
+					meta?.callCreatedAt,
+					activity,
+					userDisplayName,
+					agentName,
+					auxAgentName,
+				]),
+				marginTop: m.top,
+				marginBottom: m.bottom,
+				render: () => (
+					<MessageBlock
+						message={msg}
+						filePath={meta?.filePath}
+						toolName={meta?.toolName}
+						toolInput={meta?.input}
+						showRequest={meta?.total != null && meta.total > 1}
+						callCreatedAt={meta?.callCreatedAt}
+						activitySummary={activity}
+						terminalColumns={termColumns}
+						cwd={cwd}
+						userDisplayName={userDisplayName}
+						agentName={agentName}
+						auxAgentName={auxAgentName}
+					/>
+				),
+			};
+		});
+	}, [
+		fullscreen,
+		committed,
+		yardExecutions.live,
+		yardExecutions.completed,
+		toolResultMeta,
+		turnActivity,
+		layout,
+		termColumns,
+		commitHash,
+		cwd,
+		userDisplayName,
+		agentName,
+		auxAgentName,
+	]);
+	const lineCacheRef = useRef(createTranscriptLineCache());
+	const [fullscreenLines, setFullscreenLines] = useState<TranscriptLine[]>([]);
+	// Ink's renderToString re-enters the shared reconciler/Yoga runtime, which
+	// crashes when called from inside this root's render or commit. Deferring
+	// to a macrotask runs it outside both; the cache keeps it to changed items.
+	useEffect(() => {
+		if (!fullscreen) return;
+		const timer = setTimeout(() => {
+			const lines = buildTranscriptLines(fullscreenSources, termColumns, lineCacheRef.current);
+			setFullscreenLines(
+				lines.map((line) => ({ itemKey: line.itemKey, text: stripGraphicsEscapes(line.text) })),
+			);
+		}, 0);
+		return () => clearTimeout(timer);
+	}, [fullscreen, fullscreenSources, termColumns]);
+	const [viewport, setViewport] = useState<ViewportState>(PINNED_VIEWPORT);
+	const chromeRef = useRef<DOMElement>(null);
+	const chromeMetrics = useBoxMetrics(chromeRef);
+	const frameRows = Math.max(2, termRows - FULLSCREEN_FRAME_SLACK_ROWS);
+	const chromeRows = chromeMetrics.hasMeasured
+		? chromeMetrics.height
+		: FULLSCREEN_CHROME_ESTIMATE_ROWS;
+	const viewportHeight = Math.max(1, frameRows - chromeRows);
+	const fullscreenLinesRef = useRef(fullscreenLines);
+	fullscreenLinesRef.current = fullscreenLines;
+	const viewportHeightRef = useRef(viewportHeight);
+	viewportHeightRef.current = viewportHeight;
+	// Mouse wheel (primary scroll): reports arrive from the fullscreen stdin
+	// proxy, never through useInput (Ink drops key-less CSI sequences).
+	useEffect(() => {
+		if (!fullscreen || !active) return;
+		return onFullscreenMouse((events) => {
+			const delta = wheelScrollDelta(events);
+			if (delta === 0) return;
+			const lines = fullscreenLinesRef.current;
+			const height = viewportHeightRef.current;
+			setViewport((v) => scrollViewport(v, lines, height, delta));
+		});
+	}, [fullscreen, active]);
+	useInput(
+		(input, key) => {
+			const lines = fullscreenLinesRef.current;
+			const height = viewportHeightRef.current;
+			const mouse = parseSgrMouse(input);
+			if (mouse) {
+				const delta = wheelScrollDelta(mouse);
+				if (delta !== 0) setViewport((v) => scrollViewport(v, lines, height, delta));
+				return;
+			}
+			const action = classifyScrollKey(input, key);
+			if (action) setViewport((v) => applyScrollAction(v, action, lines, height));
+		},
+		{ isActive: fullscreen && active },
+	);
 	// Account for the rounded input frame: 2 cols of border + 2 cols of
 	// paddingX={1} + 2 cols of "❯ " prompt = 6 cols of chrome around the
 	// input. Off-by-one here makes the explicit \n breaks emitted by
@@ -602,6 +796,8 @@ export function ChatView({
 		setCommandError(null);
 		setShowHelp(false);
 		setSandboxNotice(null);
+		// Sending re-follows the bottom so the reply streams into view.
+		if (fullscreen) setViewport(PINNED_VIEWPORT);
 
 		if (input.startsWith("/")) {
 			const parts = input.slice(1).split(" ");
@@ -743,6 +939,262 @@ export function ChatView({
 		})();
 	}, [termColumns]);
 
+	// The dynamic area: live Yard cards (default mode only), banners, in-flight
+	// tools, spinner, input, status. Shared by both layouts.
+	const dynamicArea = (
+		<>
+			{/* A compact read/search run carries no bottom margin (its rows
+					    stack); supply the turn-separating gap before the dynamic area. */}
+			{!fullscreen && layout.endsInCompactRun && <Box height={1} />}
+			{/* Fullscreen renders live Yard cards inline in the transcript (#314). */}
+			{!fullscreen &&
+				(() => {
+					// #263: N concurrent live Yard cards, each clamped only
+					// individually, jointly exceeded termRows and Ink reflowed
+					// the dynamic region every frame. Compute one shared row
+					// budget for the whole dynamic Yard region (cards + the
+					// thinking/aux indicator line that shares it) and collapse
+					// the overflow: render the newest cards fully while they fit
+					// (each still individually clamped by maxGraphRows) and fold
+					// the remainder into one "+N more running" line. A single live
+					// Yard is unchanged — it always fits and keeps its budget.
+					const indicatorRows = liveYard && visibleInFlight.length === 0 ? 1 : 0;
+					const { visible, collapsedCount, maxGraphRows } = partitionLiveYards(
+						yardExecutions.live,
+						indicatorRows,
+						computeYardRegionBudget(termRows),
+					);
+					return (
+						<>
+							{visible.map((tree) => (
+								<Box key={`yard-live:${tree.traceId}:${tree.runId}`} marginBottom={1}>
+									<YardExecutionCard
+										tree={tree}
+										running
+										terminalColumns={termColumns}
+										maxGraphRows={maxGraphRows}
+									/>
+								</Box>
+							))}
+							{collapsedCount > 0 && (
+								<Box marginBottom={1}>
+									<Text dimColor>… +{collapsedCount} more running</Text>
+								</Box>
+							)}
+						</>
+					);
+				})()}
+			{/* Banners */}
+			{bannerMessage && bannerType && (
+				<Box marginBottom={1}>
+					<Banner type={bannerType} message={bannerMessage} onDismiss={onBannerDismiss} />
+				</Box>
+			)}
+			{showHelp && (
+				<Box flexDirection="column" marginBottom={1}>
+					<Text bold>Available commands:</Text>
+					{CHAT_HELP_ROWS.map(([cmd, desc]) => (
+						<Box key={cmd}>
+							<Box width={CHAT_HELP_COLUMN_WIDTH} flexShrink={0}>
+								<Text color={tokens.commandHighlight}>{cmd}</Text>
+							</Box>
+							<Text>{desc}</Text>
+						</Box>
+					))}
+				</Box>
+			)}
+			{commandError && (
+				<Box marginBottom={1}>
+					<Banner type="error" message={commandError} onDismiss={() => setCommandError(null)} />
+				</Box>
+			)}
+
+			{/* Transient `/sandbox` confirmation (dynamic area, not <Static>, not
+					    the messages table). Clears on the next submit, a thread switch,
+					    or after SANDBOX_NOTICE_MS. */}
+			{sandboxNotice && (
+				<Box marginBottom={1}>
+					<Text color={tokens.systemStripe}>{sandboxNotice}</Text>
+				</Box>
+			)}
+
+			{/* Optimistic "sending…" placeholder. Rendered here in the redrawn
+					    dynamic area — NOT in <Static> — so the reconciliation that
+					    removes it once the real user message:created arrives actually
+					    repaints. See partitionPendingMessage / #134. */}
+			{pending && (
+				<Box marginBottom={1}>
+					<MessageBlock
+						message={pending}
+						terminalColumns={termColumns}
+						cwd={cwd}
+						userDisplayName={userDisplayName}
+						agentName={agentName}
+						auxAgentName={auxAgentName}
+					/>
+				</Box>
+			)}
+
+			{/* Tool calls whose arguments are still streaming from the model.
+					    Each row hands off to its in-flight card as soon as `tool:call`
+					    dispatches the same id, and the hook clears the list when the
+					    persisted tool_call row lands or the thread goes idle. */}
+			{visibleStreamingInputs.map((input) => (
+				<Box key={`streaming-${input.id}`} marginBottom={1}>
+					<StreamingToolInputCard input={input} terminalColumns={termColumns} />
+				</Box>
+			))}
+
+			{/* In-flight tool calls. The per-card stdout budget is derived from
+					    the live terminal height and the number of concurrent tools so
+					    the whole dynamic region stays under the viewport — otherwise
+					    Ink's `outputHeight >= rows` branch strands the spinner card in
+					    scrollback (see computeStdoutRowBudget). */}
+			{visibleInFlight.map(([callId, { toolName, startTime, stdout, args }]) => (
+				<Box key={callId} marginBottom={1}>
+					<ToolCallCard
+						toolName={toolName}
+						startTime={startTime}
+						stdout={stdout}
+						argsSummary={args ? summarizeToolArgs(toolName, args) : undefined}
+						terminalColumns={termColumns}
+						maxStdoutRows={computeStdoutRowBudget(termRows, visibleInFlight.length)}
+					/>
+				</Box>
+			))}
+
+			{/* Processing indicator. Gated on DISPLAYED cards, not the raw
+					    in-flight map — during a Yard run every in-flight tool is
+					    filtered (yard-client / aux-thread), and gating on raw size
+					    left no liveness signal at all. A live Yard run labels the
+					    spinner with whole-invocation progress and anchors elapsed
+					    at the run's start. */}
+			{(isProcessing || liveYard) &&
+				visibleInFlight.length === 0 &&
+				visibleStreamingInputs.length === 0 && (
+					<Box>
+						<Spinner
+							label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
+							startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
+						/>
+					</Box>
+				)}
+
+			{/* Ctrl-C hint */}
+			{ctrlCHint && (
+				<Box>
+					<Text dimColor>{ctrlCHint}</Text>
+				</Box>
+			)}
+
+			{/* Staged image chip (Ctrl+V): the half-block preview plus a
+					    caption line. Every preview line is one real text row (pure
+					    SGR half-block art), so the dynamic region's height stays
+					    fully counted by Ink and log-update can repaint it cleanly on
+					    every keystroke. Real graphics escapes CANNOT live here — see
+					    GraphicsImage's doc: the whole dynamic frame re-emits per
+					    keystroke, so each redraw blits a fresh image and stacks. Real
+					    pixels stay in the committed card (<Static>, emit-once). */}
+			{stagedImages.length > 0 && (
+				<Box flexDirection="column" marginBottom={0}>
+					{stagedImages.map((image, imageIndex) => (
+						// biome-ignore lint/suspicious/noArrayIndexKey: staged images can share a label; the index disambiguates an append-only list
+						<Box key={`${image.label}-${imageIndex}`} flexDirection="column">
+							{image.preview.map((line, i) => (
+								// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable once staged
+								<Text key={i}>{line}</Text>
+							))}
+							<Text dimColor>⧉ {image.label} staged</Text>
+						</Box>
+					))}
+					<Text dimColor>
+						{stagedImages.length} image{stagedImages.length === 1 ? "" : "s"} staged · Enter sends ·
+						Esc removes
+					</Text>
+				</Box>
+			)}
+
+			{/* Input area — frame color tracks connection health */}
+			<Box borderStyle="round" borderColor={frameColor} paddingX={1} flexDirection="row">
+				<Text color={frameColor}>{"❯ "}</Text>
+				<Box flexGrow={1} flexShrink={1}>
+					<TextInput
+						placeholder="Enter message or /help"
+						onSubmit={(value) => {
+							// Offline: refuse a message send synchronously so TextInput keeps
+							// the draft. Slash commands still run.
+							if (
+								connectionState !== "connected" &&
+								value.trim().length > 0 &&
+								!value.trim().startsWith("/")
+							) {
+								setCommandError(
+									"Not connected - message not sent. Your text is kept; press Enter again once reconnected.",
+								);
+								return false;
+							}
+							return handleSubmit(value);
+						}}
+						columns={inputColumns}
+						hasFocus={!overlayCapturingInput}
+						history={inputHistory}
+						completions={CHAT_SLASH_COMPLETIONS}
+						onPasteImage={handlePasteImage}
+						onEscapeEmpty={() => setStagedImages([])}
+						shouldIgnoreInput={fullscreen ? fullscreenIgnoreInput : undefined}
+					/>
+				</Box>
+			</Box>
+
+			{/* Status bar and action hints */}
+			<StatusBar
+				threadId={threadId}
+				model={model}
+				connectionState={connectionState}
+				mcpServerCount={mcpServerCount}
+				cwd={cwd}
+				hud={hud}
+				sandboxOverride={describeSandboxOverride(sandboxOverride)}
+			/>
+			<ActionBar
+				actions={[
+					{ keys: "/help", label: "more" },
+					{ keys: "/model", label: "switch model" },
+					{ keys: "/attach", label: "switch thread" },
+					{ keys: "Esc", label: "clear input" },
+					{ keys: "Ctrl-C", label: "exit" },
+				]}
+			/>
+		</>
+	);
+
+	if (fullscreen) {
+		// Picker/MCP/inspector views render below ChatView in App; yield the
+		// whole screen to them. The viewport state stays mounted for the return.
+		if (!active) return <Box />;
+		const win = viewportWindow(viewport, fullscreenLines, viewportHeight);
+		return (
+			<Box flexDirection="column" height={frameRows} overflow="hidden">
+				<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
+					{win.visible.map((line, i) => (
+						// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
+						<Text key={win.top + i} wrap="truncate">
+							{line.text.length > 0 ? line.text : " "}
+						</Text>
+					))}
+				</Box>
+				<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
+					{!win.pinned && (
+						<Text dimColor>
+							↓ {win.linesBelow} more line{win.linesBelow === 1 ? "" : "s"} · End or Alt+G to follow
+						</Text>
+					)}
+					{dynamicArea}
+				</Box>
+			</Box>
+		);
+	}
+
 	return (
 		<Box flexDirection="column">
 			{/* Wrap <Static> in a zero-height Box to prevent Ink's Yoga layout
@@ -798,229 +1250,7 @@ export function ChatView({
 			{/* Dynamic area — suppressed when active is false so <Static> stays mounted
 			    and its high-water mark is preserved across picker/mcp view transitions,
 			    preventing the splash header from re-rendering on return to ChatView. */}
-			{active && (
-				<>
-					{/* A compact read/search run carries no bottom margin (its rows
-					    stack); supply the turn-separating gap before the dynamic area. */}
-					{layout.endsInCompactRun && <Box height={1} />}
-					{(() => {
-						// #263: N concurrent live Yard cards, each clamped only
-						// individually, jointly exceeded termRows and Ink reflowed
-						// the dynamic region every frame. Compute one shared row
-						// budget for the whole dynamic Yard region (cards + the
-						// thinking/aux indicator line that shares it) and collapse
-						// the overflow: render the newest cards fully while they fit
-						// (each still individually clamped by maxGraphRows) and fold
-						// the remainder into one "+N more running" line. A single live
-						// Yard is unchanged — it always fits and keeps its budget.
-						const indicatorRows = liveYard && visibleInFlight.length === 0 ? 1 : 0;
-						const { visible, collapsedCount, maxGraphRows } = partitionLiveYards(
-							yardExecutions.live,
-							indicatorRows,
-							computeYardRegionBudget(termRows),
-						);
-						return (
-							<>
-								{visible.map((tree) => (
-									<Box key={`yard-live:${tree.traceId}:${tree.runId}`} marginBottom={1}>
-										<YardExecutionCard
-											tree={tree}
-											running
-											terminalColumns={termColumns}
-											maxGraphRows={maxGraphRows}
-										/>
-									</Box>
-								))}
-								{collapsedCount > 0 && (
-									<Box marginBottom={1}>
-										<Text dimColor>… +{collapsedCount} more running</Text>
-									</Box>
-								)}
-							</>
-						);
-					})()}
-					{/* Banners */}
-					{bannerMessage && bannerType && (
-						<Box marginBottom={1}>
-							<Banner type={bannerType} message={bannerMessage} onDismiss={onBannerDismiss} />
-						</Box>
-					)}
-					{showHelp && (
-						<Box flexDirection="column" marginBottom={1}>
-							<Text bold>Available commands:</Text>
-							{CHAT_HELP_ROWS.map(([cmd, desc]) => (
-								<Box key={cmd}>
-									<Box width={CHAT_HELP_COLUMN_WIDTH} flexShrink={0}>
-										<Text color={tokens.commandHighlight}>{cmd}</Text>
-									</Box>
-									<Text>{desc}</Text>
-								</Box>
-							))}
-						</Box>
-					)}
-					{commandError && (
-						<Box marginBottom={1}>
-							<Banner type="error" message={commandError} onDismiss={() => setCommandError(null)} />
-						</Box>
-					)}
-
-					{/* Transient `/sandbox` confirmation (dynamic area, not <Static>, not
-					    the messages table). Clears on the next submit, a thread switch,
-					    or after SANDBOX_NOTICE_MS. */}
-					{sandboxNotice && (
-						<Box marginBottom={1}>
-							<Text color={tokens.systemStripe}>{sandboxNotice}</Text>
-						</Box>
-					)}
-
-					{/* Optimistic "sending…" placeholder. Rendered here in the redrawn
-					    dynamic area — NOT in <Static> — so the reconciliation that
-					    removes it once the real user message:created arrives actually
-					    repaints. See partitionPendingMessage / #134. */}
-					{pending && (
-						<Box marginBottom={1}>
-							<MessageBlock
-								message={pending}
-								terminalColumns={termColumns}
-								cwd={cwd}
-								userDisplayName={userDisplayName}
-								agentName={agentName}
-								auxAgentName={auxAgentName}
-							/>
-						</Box>
-					)}
-
-					{/* Tool calls whose arguments are still streaming from the model.
-					    Each row hands off to its in-flight card as soon as `tool:call`
-					    dispatches the same id, and the hook clears the list when the
-					    persisted tool_call row lands or the thread goes idle. */}
-					{visibleStreamingInputs.map((input) => (
-						<Box key={`streaming-${input.id}`} marginBottom={1}>
-							<StreamingToolInputCard input={input} terminalColumns={termColumns} />
-						</Box>
-					))}
-
-					{/* In-flight tool calls. The per-card stdout budget is derived from
-					    the live terminal height and the number of concurrent tools so
-					    the whole dynamic region stays under the viewport — otherwise
-					    Ink's `outputHeight >= rows` branch strands the spinner card in
-					    scrollback (see computeStdoutRowBudget). */}
-					{visibleInFlight.map(([callId, { toolName, startTime, stdout, args }]) => (
-						<Box key={callId} marginBottom={1}>
-							<ToolCallCard
-								toolName={toolName}
-								startTime={startTime}
-								stdout={stdout}
-								argsSummary={args ? summarizeToolArgs(toolName, args) : undefined}
-								terminalColumns={termColumns}
-								maxStdoutRows={computeStdoutRowBudget(termRows, visibleInFlight.length)}
-							/>
-						</Box>
-					))}
-
-					{/* Processing indicator. Gated on DISPLAYED cards, not the raw
-					    in-flight map — during a Yard run every in-flight tool is
-					    filtered (yard-client / aux-thread), and gating on raw size
-					    left no liveness signal at all. A live Yard run labels the
-					    spinner with whole-invocation progress and anchors elapsed
-					    at the run's start. */}
-					{(isProcessing || liveYard) &&
-						visibleInFlight.length === 0 &&
-						visibleStreamingInputs.length === 0 && (
-							<Box>
-								<Spinner
-									label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
-									startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
-								/>
-							</Box>
-						)}
-
-					{/* Ctrl-C hint */}
-					{ctrlCHint && (
-						<Box>
-							<Text dimColor>{ctrlCHint}</Text>
-						</Box>
-					)}
-
-					{/* Staged image chip (Ctrl+V): the half-block preview plus a
-					    caption line. Every preview line is one real text row (pure
-					    SGR half-block art), so the dynamic region's height stays
-					    fully counted by Ink and log-update can repaint it cleanly on
-					    every keystroke. Real graphics escapes CANNOT live here — see
-					    GraphicsImage's doc: the whole dynamic frame re-emits per
-					    keystroke, so each redraw blits a fresh image and stacks. Real
-					    pixels stay in the committed card (<Static>, emit-once). */}
-					{stagedImages.length > 0 && (
-						<Box flexDirection="column" marginBottom={0}>
-							{stagedImages.map((image, imageIndex) => (
-								// biome-ignore lint/suspicious/noArrayIndexKey: staged images can share a label; the index disambiguates an append-only list
-								<Box key={`${image.label}-${imageIndex}`} flexDirection="column">
-									{image.preview.map((line, i) => (
-										// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable once staged
-										<Text key={i}>{line}</Text>
-									))}
-									<Text dimColor>⧉ {image.label} staged</Text>
-								</Box>
-							))}
-							<Text dimColor>
-								{stagedImages.length} image{stagedImages.length === 1 ? "" : "s"} staged · Enter
-								sends · Esc removes
-							</Text>
-						</Box>
-					)}
-
-					{/* Input area — frame color tracks connection health */}
-					<Box borderStyle="round" borderColor={frameColor} paddingX={1} flexDirection="row">
-						<Text color={frameColor}>{"❯ "}</Text>
-						<Box flexGrow={1} flexShrink={1}>
-							<TextInput
-								placeholder="Enter message or /help"
-								onSubmit={(value) => {
-									// Offline: refuse a message send synchronously so TextInput keeps
-									// the draft. Slash commands still run.
-									if (
-										connectionState !== "connected" &&
-										value.trim().length > 0 &&
-										!value.trim().startsWith("/")
-									) {
-										setCommandError(
-											"Not connected - message not sent. Your text is kept; press Enter again once reconnected.",
-										);
-										return false;
-									}
-									return handleSubmit(value);
-								}}
-								columns={inputColumns}
-								hasFocus={!overlayCapturingInput}
-								history={inputHistory}
-								completions={CHAT_SLASH_COMPLETIONS}
-								onPasteImage={handlePasteImage}
-								onEscapeEmpty={() => setStagedImages([])}
-							/>
-						</Box>
-					</Box>
-
-					{/* Status bar and action hints */}
-					<StatusBar
-						threadId={threadId}
-						model={model}
-						connectionState={connectionState}
-						mcpServerCount={mcpServerCount}
-						cwd={cwd}
-						hud={hud}
-						sandboxOverride={describeSandboxOverride(sandboxOverride)}
-					/>
-					<ActionBar
-						actions={[
-							{ keys: "/help", label: "more" },
-							{ keys: "/model", label: "switch model" },
-							{ keys: "/attach", label: "switch thread" },
-							{ keys: "Esc", label: "clear input" },
-							{ keys: "Ctrl-C", label: "exit" },
-						]}
-					/>
-				</>
-			)}
+			{active && dynamicArea}
 		</Box>
 	);
 }

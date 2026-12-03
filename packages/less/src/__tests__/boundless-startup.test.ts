@@ -84,6 +84,22 @@ describe("boundless startup", () => {
 			expect(result?.setupSandbox).toBe(false);
 		});
 
+		it("should default fullscreen to false", async () => {
+			const result = await parseArgs([]);
+			expect(result?.fullscreen).toBe(false);
+		});
+
+		it("should parse --fullscreen", async () => {
+			const result = await parseArgs(["--fullscreen"]);
+			expect(result?.fullscreen).toBe(true);
+		});
+
+		it("should parse --fullscreen combined with --attach", async () => {
+			const result = await parseArgs(["--attach", "thread-123", "--fullscreen"]);
+			expect(result?.fullscreen).toBe(true);
+			expect(result?.attachArg).toBe("thread-123");
+		});
+
 		it("should reject unknown flags", async () => {
 			const args = ["--unknown"];
 			await expect(parseArgs(args)).rejects.toThrow("Unknown flag: --unknown");

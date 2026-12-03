@@ -1,4 +1,4 @@
-import { Box, Text, useInput } from "ink";
+import { Box, type Key, Text, useInput } from "ink";
 import type React from "react";
 import { useCallback, useRef, useState } from "react";
 import { tokens } from "../theme";
@@ -55,6 +55,11 @@ export interface TextInputProps {
 	 *  attachment — the same key that clears text clears the attachment,
 	 *  in the same order: text first, then the stage. */
 	onEscapeEmpty?: () => void;
+	/** Keypresses a parent owns outright (fullscreen scroll chords and mouse
+	 *  reports). Returning true drops the event before any editing branch, so
+	 *  a wheel tick or Shift+↑ never reaches history recall or the buffer.
+	 *  Unset by default: the normal TUI claims nothing. */
+	shouldIgnoreInput?: (input: string, key: Key) => boolean;
 }
 
 /**
@@ -261,6 +266,7 @@ export function TextInput({
 	completions = [],
 	onPasteImage,
 	onEscapeEmpty,
+	shouldIgnoreInput,
 }: TextInputProps): React.ReactElement {
 	// Combine value + cursor position in a single state atom so that
 	// rapid-fire keystrokes (which all close over the same render's state)
@@ -337,6 +343,9 @@ export function TextInput({
 	useInput(
 		(input, key) => {
 			if (disabled) {
+				return;
+			}
+			if (shouldIgnoreInput?.(input, key)) {
 				return;
 			}
 
