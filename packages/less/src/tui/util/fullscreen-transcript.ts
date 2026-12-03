@@ -23,7 +23,7 @@ export type FullscreenTranscriptItem =
 	| { kind: "message"; key: string; msg: Message }
 	| { kind: "yard"; key: string; snapshot: YardTreeSnapshot; running: boolean };
 
-export function yardItemKey(snapshot: YardTreeSnapshot): string {
+function yardItemKey(snapshot: YardTreeSnapshot): string {
 	return `yard:${snapshot.traceId}`;
 }
 
