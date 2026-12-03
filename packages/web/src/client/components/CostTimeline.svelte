@@ -25,9 +25,15 @@
 		}>;
 		/** Maps a backend id to its user-facing route label (`provider:model`). */
 		labelFor?: (id: string) => string;
+		/**
+		 * Optional per-serving-model fallback attribution over the whole range
+		 * (#394). When a model's cost includes fallback substitutions, its
+		 * tooltip notes the range-wide fallback share.
+		 */
+		fallbackByModel?: Record<string, { turns: number; cost_usd: number; total_cost_usd: number }>;
 	}
 
-	let { data, labelFor = (id: string) => id }: Props = $props();
+	let { data, labelFor = (id: string) => id, fallbackByModel = {} }: Props = $props();
 
 	// Tooltip state
 	let tooltipVisible = $state(false);
@@ -212,6 +218,14 @@
 		if (point.cache_write > 0) {
 			lines.push(
 				`  Cache write: ${formatUSD(point.cost_cache_write_usd)}  (${point.cache_write.toLocaleString()} tok)`,
+			);
+		}
+
+		const fb = fallbackByModel[series.model_id];
+		if (fb && fb.turns > 0) {
+			const share = fb.total_cost_usd > 0 ? (fb.cost_usd / fb.total_cost_usd) * 100 : 0;
+			lines.push(
+				`Fallback (range): ${fb.turns.toLocaleString()} turns, ${formatUSD(fb.cost_usd)} (${share.toFixed(0)}% of cost)`,
 			);
 		}
 

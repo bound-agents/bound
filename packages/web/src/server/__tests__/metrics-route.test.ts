@@ -312,6 +312,77 @@ describe("metrics routes", () => {
 			expect(opusEntry?.turn_count).toBe(2);
 		});
 
+		it("attributes fallback substitutions per serving and requested model (#394)", async () => {
+			const app = createMetricsRoutes(db);
+			const from = new Date("2026-05-18T00:00:00Z").toISOString();
+			const to = new Date("2026-05-19T00:00:00Z").toISOString();
+			const insert = db.prepare(
+				`INSERT INTO turns (id, thread_id, created_at, model_id, tokens_in, tokens_out,
+				tokens_cache_read, cost_usd, status, substituted_from)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			);
+			// Direct opus turn, a sonnet->opus fallback, a haiku->opus fallback,
+			// and a no-op stamp (substituted_from === model_id) that must not count.
+			insert.run("t1", "th", "2026-05-18T10:00:00Z", "opus", 100, 200, 0, 0.1, "ok", null);
+			insert.run("t2", "th", "2026-05-18T11:00:00Z", "opus", 50, 50, 100, 0.2, "ok", "sonnet");
+			insert.run("t3", "th", "2026-05-18T12:00:00Z", "opus", 10, 10, 0, 0.05, "ok", "haiku");
+			insert.run("t4", "th", "2026-05-18T13:00:00Z", "opus", 10, 10, 0, 0.01, "ok", "sonnet");
+			insert.run("t5", "th", "2026-05-18T14:00:00Z", "haiku", 5, 5, 0, 0.01, "ok", "haiku");
+
+			const response = await app.fetch(
+				new Request(`http://localhost/?from=${from}&to=${to}`, { method: "GET" }),
+			);
+			expect(response.status).toBe(200);
+			const json = (await response.json()) as {
+				tokens: {
+					byModel: Array<Record<string, number | string>>;
+					fallbackAttribution: {
+						substituted_turns: number;
+						substituted_tokens: number;
+						substituted_cost_usd: number;
+						byRequestedModel: Array<Record<string, number | string>>;
+					};
+				};
+			};
+			const opus = json.tokens.byModel.find((m) => m.model_id === "opus");
+			expect(opus?.turn_count).toBe(4);
+			expect(opus?.substituted_turns).toBe(3);
+			expect(opus?.substituted_tokens).toBe(200 + 20 + 20);
+			expect(opus?.substituted_cost_usd as number).toBeCloseTo(0.26, 10);
+			const haiku = json.tokens.byModel.find((m) => m.model_id === "haiku");
+			expect(haiku?.substituted_turns).toBe(0);
+
+			const fb = json.tokens.fallbackAttribution;
+			expect(fb.substituted_turns).toBe(3);
+			expect(fb.substituted_tokens).toBe(240);
+			expect(fb.substituted_cost_usd).toBeCloseTo(0.26, 10);
+			expect(
+				fb.byRequestedModel.map((r) => ({
+					...r,
+					cost_usd: Number((r.cost_usd as number).toFixed(6)),
+				})),
+			).toEqual([
+				{ requested_model: "sonnet", model_id: "opus", turn_count: 2, tokens: 220, cost_usd: 0.21 },
+				{ requested_model: "haiku", model_id: "opus", turn_count: 1, tokens: 20, cost_usd: 0.05 },
+			]);
+		});
+
+		it("returns an empty fallback attribution when no turn was substituted (#394)", async () => {
+			const app = createMetricsRoutes(db);
+			const response = await app.fetch(
+				new Request("http://localhost/?from=2026-05-18T00:00:00Z&to=2026-05-19T00:00:00Z", {
+					method: "GET",
+				}),
+			);
+			const json = (await response.json()) as { tokens: { fallbackAttribution: unknown } };
+			expect(json.tokens.fallbackAttribution).toEqual({
+				substituted_turns: 0,
+				substituted_tokens: 0,
+				substituted_cost_usd: 0,
+				byRequestedModel: [],
+			});
+		});
+
 		it("aggregates totals correctly", async () => {
 			const app = createMetricsRoutes(db);
 			const from = new Date("2026-05-18T00:00:00Z").toISOString();

@@ -52,6 +52,14 @@ export interface MetricsResponse {
 			cache_write: number;
 			cost_usd: number;
 			turn_count: number;
+			/**
+			 * Share of this serving model's usage that ran as a fallback for a
+			 * different requested model (`turns.substituted_from` set and not
+			 * equal to `model_id`). Tokens span all four token classes.
+			 */
+			substituted_turns: number;
+			substituted_tokens: number;
+			substituted_cost_usd: number;
 		}>;
 		/**
 		 * Per (date, model_id) cost broken down across the four token classes.
@@ -86,6 +94,12 @@ export interface MetricsResponse {
 		 * descending (ties by name); the unattributed bucket is always last.
 		 */
 		byProvider: ProviderMetrics[];
+		/**
+		 * Fallback attribution (#394): how much usage ran on a model other than
+		 * the one requested. `byRequestedModel` pairs each requested model with
+		 * the model that actually served it, sorted by turn count descending.
+		 */
+		fallbackAttribution: FallbackAttribution;
 		totals: {
 			tokens_in: number;
 			tokens_out: number;
@@ -151,6 +165,24 @@ export interface MetricsResponse {
 		}>;
 	};
 }
+
+interface FallbackAttribution {
+	substituted_turns: number;
+	substituted_tokens: number;
+	substituted_cost_usd: number;
+	byRequestedModel: Array<{
+		requested_model: string;
+		model_id: string;
+		turn_count: number;
+		tokens: number;
+		cost_usd: number;
+	}>;
+}
+
+/** A turn counts as substituted when it ran on a model other than requested. */
+const SUBSTITUTED_PREDICATE = "substituted_from IS NOT NULL AND substituted_from != model_id";
+const ALL_TOKENS_SQL =
+	"tokens_in + tokens_out + COALESCE(tokens_cache_read, 0) + COALESCE(tokens_cache_write, 0)";
 
 export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) {
 	const pricingById = new Map<string, BackendPricing>();
@@ -241,7 +273,10 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					SUM(COALESCE(tokens_cache_read, 0)) as cache_read,
 					SUM(COALESCE(tokens_cache_write, 0)) as cache_write,
 					SUM(COALESCE(cost_usd, 0)) as cost_usd,
-					COUNT(*) as turn_count
+					COUNT(*) as turn_count,
+					SUM(CASE WHEN ${SUBSTITUTED_PREDICATE} THEN 1 ELSE 0 END) as substituted_turns,
+					SUM(CASE WHEN ${SUBSTITUTED_PREDICATE} THEN ${ALL_TOKENS_SQL} ELSE 0 END) as substituted_tokens,
+					SUM(CASE WHEN ${SUBSTITUTED_PREDICATE} THEN COALESCE(cost_usd, 0) ELSE 0 END) as substituted_cost_usd
 				FROM turns
 				WHERE created_at BETWEEN ? AND ? AND deleted = 0
 				GROUP BY model_id
@@ -255,7 +290,36 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				cache_write: number;
 				cost_usd: number;
 				turn_count: number;
+				substituted_turns: number;
+				substituted_tokens: number;
+				substituted_cost_usd: number;
 			}>;
+
+			const fallbackRows = _db
+				.prepare(
+					`SELECT
+					substituted_from as requested_model,
+					model_id,
+					COUNT(*) as turn_count,
+					SUM(${ALL_TOKENS_SQL}) as tokens,
+					SUM(COALESCE(cost_usd, 0)) as cost_usd
+				FROM turns
+				WHERE created_at BETWEEN ? AND ? AND deleted = 0 AND ${SUBSTITUTED_PREDICATE}
+				GROUP BY substituted_from, model_id
+				ORDER BY turn_count DESC, requested_model ASC, model_id ASC`,
+				)
+				.all(fromISO, toISO) as FallbackAttribution["byRequestedModel"];
+			const fallbackAttribution: FallbackAttribution = {
+				substituted_turns: 0,
+				substituted_tokens: 0,
+				substituted_cost_usd: 0,
+				byRequestedModel: fallbackRows,
+			};
+			for (const row of fallbackRows) {
+				fallbackAttribution.substituted_turns += row.turn_count;
+				fallbackAttribution.substituted_tokens += row.tokens ?? 0;
+				fallbackAttribution.substituted_cost_usd += row.cost_usd ?? 0;
+			}
 
 			// Hourly buckets carry an explicit Z suffix: `created_at` is stored as
 			// UTC ISO-8601, so the bucket label is a UTC instant. Without the Z,
@@ -642,9 +706,15 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 			// Build response with all queries populated
 			const response: MetricsResponse = {
 				tokens: {
-					byModel: byModelRows || [],
+					byModel: (byModelRows || []).map((row) => ({
+						...row,
+						substituted_turns: row.substituted_turns ?? 0,
+						substituted_tokens: row.substituted_tokens ?? 0,
+						substituted_cost_usd: row.substituted_cost_usd ?? 0,
+					})),
 					costByModelTimeline: costByModelTimelineWithComponents,
 					byProvider,
+					fallbackAttribution,
 					totals: {
 						tokens_in: totalsRow?.tokens_in ?? 0,
 						tokens_out: totalsRow?.tokens_out ?? 0,

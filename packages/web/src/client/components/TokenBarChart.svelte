@@ -10,6 +10,11 @@
 			tokens_out: number;
 			cache_read: number;
 			cache_write: number;
+			/** Fallback attribution (#394); absent on older servers. */
+			turn_count?: number;
+			substituted_turns?: number;
+			substituted_tokens?: number;
+			substituted_cost_usd?: number;
 		}>;
 		/** Maps a backend id to its user-facing route label (`provider:model`). */
 		labelFor?: (id: string) => string;
@@ -89,7 +94,7 @@
 		tooltipX = event.clientX - rect.left;
 		tooltipY = event.clientY - rect.top;
 		const total = rowTotal(d);
-		tooltipLines = [
+		const lines = [
 			labelFor(d.model_id),
 			`Input:       ${d.tokens_in.toLocaleString()}`,
 			`Output:      ${d.tokens_out.toLocaleString()}`,
@@ -97,7 +102,22 @@
 			`Cache write: ${d.cache_write.toLocaleString()}`,
 			`Total:       ${total.toLocaleString()}`,
 		];
+		const subTurns = d.substituted_turns ?? 0;
+		if (subTurns > 0) {
+			const subTokens = d.substituted_tokens ?? 0;
+			lines.push(
+				`Fallback:    ${subTokens.toLocaleString()} tok (${fallbackPct(d)}%) over ${subTurns.toLocaleString()}${d.turn_count ? ` of ${d.turn_count.toLocaleString()}` : ""} turns`,
+				`Fallback $:  $${(d.substituted_cost_usd ?? 0).toFixed(4)}`,
+			);
+		}
+		tooltipLines = lines;
 		tooltipVisible = true;
+	}
+
+	/** Percent of a row's tokens that came from fallback substitutions. */
+	function fallbackPct(d: Props["data"][number]): string {
+		const total = rowTotal(d);
+		return total > 0 ? (((d.substituted_tokens ?? 0) / total) * 100).toFixed(0) : "0";
 	}
 
 	function hideTooltip(): void {
@@ -134,6 +154,23 @@
 					{truncateLabel(labelFor(d.model_id))}
 				</text>
 			</g>
+
+			{#if (d.substituted_turns ?? 0) > 0}
+				<!-- Fallback marker: thin strip sized to the substituted token count. -->
+				<rect
+					x={padding.left}
+					y={padding.top + i * rowHeight + rowHeight - 6}
+					width={xScale(d.substituted_tokens ?? 0)}
+					height={3}
+					fill="var(--warn)"
+					class="fallback-marker"
+					role="img"
+					aria-label="Fallback share {fallbackPct(d)}%"
+					onmouseenter={(e) => showTooltip(e, d)}
+					onmousemove={(e) => showTooltip(e, d)}
+					onmouseleave={hideTooltip}
+				/>
+			{/if}
 
 			<!-- Input - blue -->
 			<rect
@@ -219,6 +256,12 @@
 			<div class="legend-color" style="background-color: var(--line-6)"></div>
 			<span>Cache write</span>
 		</div>
+		{#if sortedData.some((d) => (d.substituted_turns ?? 0) > 0)}
+			<div class="legend-item">
+				<div class="legend-color legend-fallback" style="background-color: var(--warn)"></div>
+				<span>Fallback share</span>
+			</div>
+		{/if}
 	</div>
 
 	<ChartTooltip visible={tooltipVisible} x={tooltipX} y={tooltipY} lines={tooltipLines} />
