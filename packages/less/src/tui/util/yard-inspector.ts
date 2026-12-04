@@ -2,7 +2,11 @@ import type { Message, ThemedToken } from "@bound/shared";
 import { formatYardValue, parseLeadingJsonValue } from "@bound/shared/yard-format";
 import { highlightLineToRows, wrapTokenRow } from "../components/HighlightedCode";
 import type { AuxRun } from "../hooks/useAuxRuns";
-import type { YardNodeSnapshot, YardTreeSnapshot } from "../hooks/useYardExecutions";
+import type {
+	PersistedYardUsage,
+	YardNodeSnapshot,
+	YardTreeSnapshot,
+} from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { extractFullText, parseMessageContent } from "./message-text";
 import { stripTerminalControlSequences } from "./terminal-control";
@@ -223,12 +227,17 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 			if (!result) continue;
 			const raw = resultText(result);
 			const parsed = parseLeadingJsonValue(raw);
-			const value = parsed?.value as { trace_id?: unknown; result?: unknown } | undefined;
+			const value = parsed?.value as
+				{ trace_id?: unknown; result?: unknown; usage?: unknown } | undefined;
 			const traceId = typeof value?.trace_id === "string" ? value.trace_id : block.id;
 			const program = readString(block.input, "program");
 			const input = (block.input as { input?: unknown } | null | undefined)?.input;
 			const failed = (result.exit_code != null && result.exit_code !== 0) || /^\s*Error:/.test(raw);
 			const phase = failed ? "failed" : "completed";
+			// The tool_call and tool_result rows are written together after the
+			// run returns (~ms apart), so their created_at gap is never the run's
+			// duration (#416). `startedAt` keeps transcript ordering; durations
+			// come only from `persistedUsage`.
 			trees.push({
 				traceId,
 				runId: traceId,
@@ -242,6 +251,7 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 				toolCallId: block.id,
 				startedAt: msg.created_at,
 				finishedAt: result.created_at,
+				persistedUsage: readYardUsage(value?.usage),
 				nodes: [
 					{
 						id: traceId,
@@ -250,8 +260,6 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 						phase,
 						seq: 0,
 						startSeq: 0,
-						startedAt: msg.created_at,
-						finishedAt: result.created_at,
 					},
 				],
 			});
@@ -322,6 +330,7 @@ export function reconstructPersistedAuxRuns(messages: readonly Message[]): AuxRu
 				background: (block.input as { background?: unknown }).background === true,
 				startedAt: Number.isFinite(startedAt) ? startedAt : 0,
 				...(!inFlight && Number.isFinite(finishedAt) ? { finishedAt } : {}),
+				persisted: true,
 			});
 		}
 	}
@@ -345,10 +354,112 @@ export function mergeAuxRuns(
 	return [...historical, ...live];
 }
 
-function auxRunLabel(run: AuxRun, nowMs: number): string {
-	const ms = (run.finishedAt ?? nowMs) - run.startedAt;
+/** Finite, non-negative number from a usage field, else undefined. */
+function readCount(bag: Record<string, unknown>, key: string): number | undefined {
+	const value = bag[key];
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** The `usage` block of a persisted yard result, keeping only valid fields. */
+function readYardUsage(usage: unknown): PersistedYardUsage {
+	if (typeof usage !== "object" || usage === null || Array.isArray(usage)) return {};
+	const bag = usage as Record<string, unknown>;
+	const out: PersistedYardUsage = {};
+	const elapsed = readCount(bag, "elapsed_ms");
+	const tools = readCount(bag, "tool_calls");
+	const infers = readCount(bag, "inference_calls");
+	const tokensUsed = readCount(bag, "inference_tokens");
+	if (elapsed !== undefined) out.elapsedMs = elapsed;
+	if (tools !== undefined) out.toolCalls = tools;
+	if (infers !== undefined) out.inferenceCalls = infers;
+	if (tokensUsed !== undefined) out.inferenceTokens = tokensUsed;
+	return out;
+}
+
+/**
+ * A Yard's duration: the persisted `usage.elapsed_ms` for a rebuilt run (null
+ * when absent — never the tool_call → tool_result row gap), else the
+ * lifecycle span (live runs count to `nowMs`).
+ */
+function yardDurationMs(tree: YardTreeSnapshot, running: boolean, nowMs: number): number | null {
+	if (tree.persistedUsage) return tree.persistedUsage.elapsedMs ?? null;
+	return elapsedMs(tree.startedAt, running ? undefined : tree.finishedAt, nowMs);
+}
+
+function plural(count: number, noun: string): string {
+	return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * Effect counter for a Yard: `done/total effects` from lifecycle nodes; for a
+ * rebuilt run with no nodes, the persisted `usage` counts (`10 tools, 1
+ * infer`); null when neither exists, so no misleading `0/0` is shown.
+ */
+function yardEffectsSummary(tree: YardTreeSnapshot): string | null {
+	const effects = tree.nodes.filter((node) => node.node.kind !== "run");
+	if (effects.length > 0 || !tree.persistedUsage) {
+		const done = effects.filter((node) => node.phase !== "started").length;
+		return `${done}/${effects.length} effects`;
+	}
+	const { toolCalls, inferenceCalls } = tree.persistedUsage;
+	if (toolCalls === undefined && inferenceCalls === undefined) return null;
+	const parts: string[] = [];
+	if (toolCalls !== undefined) parts.push(plural(toolCalls, "tool"));
+	if (inferenceCalls !== undefined) parts.push(`${inferenceCalls} infer`);
+	return parts.join(", ");
+}
+
+function yardSummaryLabel(tree: YardTreeSnapshot, running: boolean, nowMs: number): string {
+	const ms = yardDurationMs(tree, running, nowMs);
+	const effects = yardEffectsSummary(tree);
+	return `Yard · ${running ? "running" : tree.phase}${effects !== null ? ` · ${effects}` : ""}${ms !== null ? ` · ${formatDuration(ms)}` : ""}`;
+}
+
+/**
+ * Wall-clock span of a loaded aux thread: last message minus first. Null
+ * with fewer than two messages or unparseable timestamps.
+ */
+export function auxThreadSpanMs(messages: readonly Message[] | null | undefined): number | null {
+	if (!messages || messages.length < 2) return null;
+	const first = Date.parse(messages[0].created_at);
+	const last = Date.parse(messages[messages.length - 1].created_at);
+	if (!Number.isFinite(first) || !Number.isFinite(last)) return null;
+	const ms = last - first;
+	return ms >= 0 ? ms : null;
+}
+
+/**
+ * An aux run's duration. A live run counts its receipt instants (to `nowMs`
+ * while running). A persisted run's tool rows carry no duration, so it is
+ * the loaded thread's message span, or null before the thread loads (#416).
+ */
+function auxRunDurationMs(
+	run: AuxRun,
+	thread: AuxThreadState | undefined,
+	nowMs: number,
+): number | null {
+	if (run.persisted) return auxThreadSpanMs(thread?.messages);
+	return Math.max(0, (run.finishedAt ?? nowMs) - run.startedAt);
+}
+
+function auxRunLabel(run: AuxRun, nowMs: number, thread?: AuxThreadState): string {
+	const ms = auxRunDurationMs(run, thread, nowMs);
 	const status = run.finishedAt === undefined ? "running" : "done";
-	return `aux · ${run.agentName} · ${status} · ${formatDuration(Math.max(0, ms))} · thread ${run.threadId.slice(0, 8)}${run.background ? " · background" : ""}`;
+	return `aux · ${run.agentName} · ${status}${ms !== null ? ` · ${formatDuration(ms)}` : ""} · thread ${run.threadId.slice(0, 8)}${run.background ? " · background" : ""}`;
+}
+
+/**
+ * An entry's header label with whatever the inspector has loaded since the
+ * list was built: a persisted aux run gains its real duration once its
+ * thread's messages arrive.
+ */
+export function inspectorEntryLabel(
+	entry: YardInspectorEntry,
+	thread: AuxThreadState | undefined,
+	nowMs: number,
+): string {
+	if (entry.kind === "aux" && entry.auxRun) return auxRunLabel(entry.auxRun, nowMs, thread);
+	return entry.label;
 }
 
 /**
@@ -376,9 +487,6 @@ export function buildYardInspectorEntries(
 	for (const { tree, running } of yards) {
 		const program =
 			(tree.toolCallId ? programs.get(tree.toolCallId) : undefined) ?? tree.programPreview;
-		const effects = tree.nodes.filter((node) => node.node.kind !== "run");
-		const done = effects.filter((node) => node.phase !== "started").length;
-		const ms = elapsedMs(tree.startedAt, running ? undefined : tree.finishedAt, nowMs);
 		const phase: Phase = running ? "started" : tree.phase;
 		entries.push({
 			key: `yard:${tree.traceId}`,
@@ -386,7 +494,7 @@ export function buildYardInspectorEntries(
 			depth: 0,
 			glyph: phaseGlyph(phase),
 			color: phaseColor(phase),
-			label: `Yard · ${running ? "running" : tree.phase} · ${done}/${effects.length} effects${ms !== null ? ` · ${formatDuration(ms)}` : ""}`,
+			label: yardSummaryLabel(tree, running, nowMs),
 			tree,
 			...(program !== undefined ? { program } : {}),
 			running,
@@ -483,6 +591,12 @@ function messageColor(msg: Message): string {
 export interface AuxThreadState {
 	messages: readonly Message[] | null;
 	error?: string;
+	/**
+	 * The thread's messages rendered through the transcript's `<MessageBlock>`
+	 * pipeline (ANSI lines at the detail width, #417). Absent until the
+	 * off-render pass finishes; the detail falls back to plain text meanwhile.
+	 */
+	renderedLines?: readonly string[];
 }
 
 function auxThreadRows(
@@ -493,7 +607,7 @@ function auxThreadRows(
 ): InspectorRow[] {
 	const rows: InspectorRow[] = [];
 	rows.push(...heading(`aux thread · ${run.agentName}`, width));
-	rows.push(...plainRows(auxRunLabel(run, nowMs), width));
+	rows.push(...plainRows(auxRunLabel(run, nowMs, thread), width));
 	rows.push(...plainRows(`thread id: ${run.threadId}`, width));
 	if (run.callId) rows.push(...plainRows(`call id: ${run.callId}`, width));
 	if (!thread || (thread.messages === null && !thread.error)) {
@@ -508,6 +622,13 @@ function auxThreadRows(
 	}
 	const messages = thread.messages ?? [];
 	rows.push(...plainRows(`${messages.length} message${messages.length === 1 ? "" : "s"}`, width));
+	if (thread.renderedLines) {
+		rows.push([]);
+		// Pre-rendered ANSI lines ride as single uncolored tokens: their own
+		// escapes carry the styling, and they are already wrapped to `width`.
+		for (const line of thread.renderedLines) rows.push([{ content: line, offset: 0 }]);
+		return rows;
+	}
 	for (const msg of messages) {
 		rows.push([]);
 		rows.push(...plainRows(`● ${msg.role} · ${messageTime(msg)}`, width, messageColor(msg)));
@@ -525,15 +646,11 @@ function yardRows(
 	nowMs: number,
 ): InspectorRow[] {
 	const rows: InspectorRow[] = [];
-	const effects = tree.nodes.filter((n) => n.node.kind !== "run");
-	const ms = elapsedMs(tree.startedAt, running ? undefined : tree.finishedAt, nowMs);
-	rows.push(
-		...plainRows(
-			`Yard · ${running ? "running" : tree.phase} · ${effects.length} effects${ms !== null ? ` · ${formatDuration(ms)}` : ""}`,
-			width,
-			tokens.yardStripe,
-		),
-	);
+	rows.push(...plainRows(yardSummaryLabel(tree, running, nowMs), width, tokens.yardStripe));
+	const usage = tree.persistedUsage;
+	if (usage?.inferenceTokens !== undefined && usage.inferenceTokens > 0) {
+		rows.push(...plainRows(`${usage.inferenceTokens} inference tokens`, width));
+	}
 	rows.push(...plainRows(`trace ${tree.traceId} · run ${tree.runId}`, width));
 	if (tree.toolCallId) rows.push(...plainRows(`tool call ${tree.toolCallId}`, width));
 	if (program) {

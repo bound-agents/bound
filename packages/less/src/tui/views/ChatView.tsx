@@ -76,6 +76,13 @@ import {
 	visibleImagePlacements,
 } from "../util/fullscreen-images";
 import {
+	BASE_FOCUS,
+	type FocusStack,
+	focusOwner,
+	popFocus,
+	pushFocus,
+} from "../util/fullscreen-layout";
+import {
 	cycleMatch,
 	findSearchMatches,
 	firstMatchAtOrAfter,
@@ -410,6 +417,9 @@ const COPY_NOTICE_MS = 2_500;
  * input box, status bar, action bar, spinner, and margins.
  */
 const STREAMING_OUTPUT_CHROME_ROWS = 12;
+
+/** Focus-stack id of the Yard/aux inspector pane (#417). */
+const INSPECTOR_LAYER = "inspector";
 
 /** Text of the newest assistant message with any text, for Alt+y. */
 function lastAssistantText(messages: readonly Message[]): string {
@@ -992,8 +1002,17 @@ export function ChatView({
 
 	// Yard/aux Inspector overlay (#406): Ctrl+O, or a click on a Yard card.
 	// `initialKey` preselects an entry and opens straight into its detail.
-	const [inspector, setInspector] = useState<{ initialKey: string | null } | null>(null);
-	const inspectorOpen = fullscreen && inspector !== null;
+	// The overlay is a floating pane on the focus stack (#417): while it is
+	// the top layer it owns keyboard and wheel input and the transcript
+	// handlers below stand down.
+	const [focusStack, setFocusStack] = useState<FocusStack>(BASE_FOCUS);
+	const [inspectorKey, setInspectorKey] = useState<string | null>(null);
+	const inspectorOpen = fullscreen && focusOwner(focusStack) === INSPECTOR_LAYER;
+	const openInspector = useCallback((initialKey: string | null) => {
+		setInspectorKey(initialKey);
+		setFocusStack((stack) => pushFocus(stack, INSPECTOR_LAYER));
+	}, []);
+	const closeInspector = useCallback(() => setFocusStack((stack) => popFocus(stack)), []);
 	// Running durations in the overlay advance on this clock while it's open.
 	const [inspectorTick, setInspectorTick] = useState(0);
 	useEffect(() => {
@@ -1046,7 +1065,7 @@ export function ChatView({
 			if (!url) {
 				// A click on a Yard card opens the inspector on that run (#406).
 				if (clicked.itemKey.startsWith("yard:")) {
-					setInspector({ initialKey: clicked.itemKey });
+					openInspector(clicked.itemKey);
 					return true;
 				}
 				return false;
@@ -1055,7 +1074,7 @@ export function ChatView({
 			copyText(url, `Copied link ${shown}`);
 			return true;
 		},
-		[copyText],
+		[copyText, openInspector],
 	);
 	const handleMouseEvents = useCallback(
 		(events: readonly SgrMouseEvent[]) => {
@@ -1177,7 +1196,7 @@ export function ChatView({
 			}
 			if (isInspectorKey(input, key)) {
 				setSearch(null);
-				setInspector({ initialKey: null });
+				openInspector(null);
 				return;
 			}
 			if (isYankKey(input, key)) {
@@ -1747,14 +1766,19 @@ export function ChatView({
 			<Box flexDirection="column" height={frameRows} overflow="hidden">
 				<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
 					{inspectorOpen ? (
+						// The transcript stays on screen behind the floating pane,
+						// dimmed around its border (#417).
 						<YardInspectorOverlay
-							key={inspector?.initialKey ?? "inspector"}
+							key={inspectorKey ?? "inspector"}
 							entries={inspectorEntries}
 							client={client}
 							width={termColumns}
 							height={viewportHeight}
-							initialKey={inspector?.initialKey ?? null}
-							onClose={() => setInspector(null)}
+							initialKey={inspectorKey}
+							onClose={closeInspector}
+							baseLines={win.visible.map((line) => line.text)}
+							cwd={cwd}
+							userDisplayName={userDisplayName ?? undefined}
 						/>
 					) : null}
 					{!inspectorOpen &&

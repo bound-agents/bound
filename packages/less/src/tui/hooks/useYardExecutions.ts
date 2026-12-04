@@ -39,7 +39,20 @@ export interface YardTreeSnapshot {
 	toolCallId?: string;
 	startedAt?: string;
 	finishedAt?: string;
+	/**
+	 * Present only on runs rebuilt from a persisted `yard` tool_result (#416):
+	 * the result's `usage` block. Lifecycle nodes were never persisted, so this
+	 * is the only record of the run's duration and effect counts.
+	 */
+	persistedUsage?: PersistedYardUsage;
 	nodes: YardNodeState[];
+}
+
+export interface PersistedYardUsage {
+	elapsedMs?: number;
+	toolCalls?: number;
+	inferenceCalls?: number;
+	inferenceTokens?: number;
 }
 
 export interface YardExecutionState {
