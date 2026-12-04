@@ -304,6 +304,18 @@ async function bootNode(
 	const agentLoopFactory = modelRouter
 		? createAgentLoopFactory(appContext, modelRouter, sandbox, clusterFsObj)
 		: null;
+	if (agentLoopFactory) {
+		// #384: background tool executions die with this process. Resolve the
+		// placeholders a previous run left behind, cancel a thread's executions
+		// when the operator cancels it, and abort the rest on shutdown.
+		const backgroundTools = agentLoopFactory.backgroundTools;
+		const reaped = backgroundTools.reapOrphans();
+		if (reaped > 0) {
+			appContext.logger.warn("[agent] Reaped orphaned background tool executions", { reaped });
+		}
+		backgroundTools.attachThreadCancellation();
+		stack.defer(() => backgroundTools.shutdown());
+	}
 
 	/**
 	 * Rebuild the router from `newConfig` (SIGHUP, and web-UI OAuth login of a

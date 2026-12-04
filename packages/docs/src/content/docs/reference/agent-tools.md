@@ -16,7 +16,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `memory` | Stores, retrieves, searches, and removes durable knowledge; it can also maintain relationships between memory entries. |
 | `skill` | Lists, reads, activates, and deactivates reusable instruction sets for the current thread. |
 | `task` | Creates and manages deferred, recurring, and event-driven scheduled work. |
-| `cancel` | Cancels scheduled work. |
+| `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. |
 | `model_hint` | Changes the model selection for the current task. |
 | `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. |
 | `introspect` | Asks another thread for reflection. |
@@ -109,6 +109,31 @@ multi-user deployments.
 runs. That loop injects the notification as a developer message before its next model call,
 including after an answer it was about to finish with. When no aux loop is running for the
 target there, `notify` returns an error and queues nothing.
+
+## Background tool execution
+
+`bms_bash`, the MCP server commands that run through it, and client shell tools such as
+`boundless_bash` take an optional `background: true`. A background call returns a placeholder at
+once and the thread keeps working. The placeholder names a background execution id
+(`bg-...`) and how to stop it.
+
+The host that received the call runs the command out of band. When it finishes, its output
+replaces the placeholder and wakes the thread, the same way a background `aux` invocation
+delivers. Failures and timeouts arrive the same way, as error results. Output gets the usual
+treatment: results over 50,000 characters are offloaded to a file, and the 256 KiB cap applies.
+
+Active background executions count toward the background badge in the `boundless` status row
+and the web UI, next to background auxiliary agents. Any of these stops an execution and
+delivers a cancellation error to the thread:
+
+- `cancel` with `background_id` set to the execution id.
+- Cancelling the thread.
+- Shutting down the host. On the next start, the host resolves leftover placeholders from
+  executions it no longer runs with an interrupted error.
+
+Inside a [Yard](/bound/guides/orchestrate-with-yard/) program, `background: true` is rejected
+for every tool, because a deferred result has no resolution path in a Yard run. Yield several
+effects through `all()` for concurrency instead.
 
 ## Tool sources
 

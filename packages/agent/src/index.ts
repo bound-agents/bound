@@ -15,6 +15,8 @@ export {
 	listRunningAuxLoopThreadIds,
 	registerRunningAuxLoop,
 } from "./aux-agent-loop";
+export type { BackgroundToolExecution } from "./background-tools";
+export { BackgroundToolManager } from "./background-tools";
 export type { BuiltInTool } from "./built-in-tools";
 export { createBuiltInTools } from "./built-in-tools";
 export { isBuiltinSkillId } from "./builtin-skill-ids";

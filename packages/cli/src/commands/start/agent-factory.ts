@@ -6,6 +6,7 @@
 import type { AgentLoopConfig, BuiltInTool, RegisteredTool, ToolContext } from "@bound/agent";
 import {
 	AuxAgentLoop,
+	BackgroundToolManager,
 	ConcurrentCap,
 	createAgentTools,
 	createBuiltInTools,
@@ -53,6 +54,11 @@ export const sandboxTool: ToolDefinition = {
 					description:
 						"Working directory for this command, restored afterward (defaults to /home/user). Relative paths resolve against the current directory. Use this instead of a leading `cd`.",
 				},
+				background: {
+					type: "boolean",
+					description:
+						"Run the command (including an MCP command) in the background. Returns a placeholder with a background execution id immediately; the real output replaces it and re-wakes the thread when the command finishes. Cancel with the cancel tool's background_id. Not supported inside yard.",
+				},
 			},
 			required: ["command"],
 		},
@@ -87,6 +93,8 @@ interface AuxLoopParentContext {
 export interface AgentLoopFactory {
 	(config: AgentLoopConfig): MainAgentLoop;
 	createAuxLoopRunner(parent: AuxLoopParentContext): NonNullable<ToolContext["auxLoopRunner"]>;
+	/** Process-wide background tool runner (#384) shared by every loop. */
+	backgroundTools: BackgroundToolManager;
 }
 
 /**
@@ -195,6 +203,14 @@ export function createAgentLoopFactory(
 	sandbox: SandboxResult["sandbox"],
 	clusterFsObj: ClusterFsResult | null,
 ): AgentLoopFactory {
+	// #384: one dispatcher-owned background tool runner per process, shared by
+	// every loop this factory produces (main and aux).
+	const backgroundTools = new BackgroundToolManager({
+		db: appContext.db,
+		siteId: appContext.siteId,
+		eventBus: appContext.eventBus,
+		logger: appContext.logger,
+	});
 	// Process-lifetime VFS re-hydration closure, shared by every agent loop this
 	// factory produces. The VFS (clusterFsObj.fs) is a per-host singleton, so the
 	// re-hydration cursor — "what has already been pulled from the files table" —
@@ -446,6 +462,7 @@ export function createAgentLoopFactory(
 				// Carries the parent's WS connection so the inline client-tool
 				// dispatch takes the local path rather than resolving a relay host.
 				connectionId: parent.connectionId,
+				backgroundTools,
 				// Couple the parent's brake line: agent:cancel aborts the parent's
 				// controller, and a synchronous aux blocks the parent until it
 				// returns — so the nested loop must observe the same signal.
@@ -537,6 +554,7 @@ export function createAgentLoopFactory(
 			memoryLimits,
 			topologyRole,
 			auxLoopRunner,
+			backgroundTools,
 			executeSandboxTool: async (command, timeout, cwd) => {
 				if (!loopSandbox.exec) throw new Error("sandbox execution not available");
 				return loopSandbox.exec(command, { timeout, cwd });
@@ -575,8 +593,10 @@ export function createAgentLoopFactory(
 			...config,
 			tools: [...baseToolDefinitions(builtInTools), ...platformToolDefs],
 			toolRegistry,
+			backgroundTools,
 		});
 	};
 	factory.createAuxLoopRunner = createAuxLoopRunner;
+	factory.backgroundTools = backgroundTools;
 	return factory;
 }

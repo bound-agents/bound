@@ -140,6 +140,7 @@ function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
 	return "resolved";
 }
 
+import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
@@ -290,6 +291,14 @@ export interface BoundPreparedFrame extends PreparedLoopFrame {
  * own wait, so the session host's result-or-expiry verdict lands first.
  */
 const RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS = 30_000;
+
+/**
+ * #384: a background client tool call (e.g. `boundless_bash` with
+ * `background: true`) waits this long past its own `timeout` arg for the
+ * client's verdict; without a `timeout` arg it waits the default below.
+ */
+const BACKGROUND_CLIENT_TOOL_SLACK_MS = 60_000;
+const DEFAULT_BACKGROUND_CLIENT_TOOL_TIMEOUT_MS = 360_000;
 
 /**
  * A relayed aux call may wait in the session host's per-session admission
@@ -3288,6 +3297,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		command: string,
 		timeoutArg: unknown,
 		cwdArg?: unknown,
+		externalSignal?: AbortSignal,
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
 		const exec = this.sandbox.exec;
 		if (!exec) {
@@ -3303,9 +3313,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const cwd = typeof cwdArg === "string" && cwdArg.length > 0 ? cwdArg : undefined;
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		const onExternalAbort = (): void => controller.abort();
+		if (externalSignal?.aborted) controller.abort();
+		else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 		try {
 			return await exec(command, { signal: controller.signal, ...(cwd ? { cwd } : {}) });
 		} catch (err) {
+			if (externalSignal?.aborted) {
+				return { stdout: "", stderr: "Command cancelled", exitCode: 130 };
+			}
 			if (controller.signal.aborted) {
 				return {
 					stdout: "",
@@ -3316,6 +3332,151 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			throw err;
 		} finally {
 			clearTimeout(timer);
+			externalSignal?.removeEventListener("abort", onExternalAbort);
+		}
+	}
+
+	/**
+	 * #384: start a `background: true` sandbox or client tool call on the
+	 * dispatcher-owned runner and return its placeholder. The `background` flag
+	 * is stripped before the underlying tool sees the arguments.
+	 */
+	private startBackgroundTool(
+		toolCall: ParsedToolCall,
+		kind: "sandbox" | "client",
+	): DeferredToolResult | { content: string; exitCode: number } {
+		const manager = this.config.backgroundTools;
+		if (!manager) {
+			return {
+				content: `Error: background execution is not available on this host; re-run "${toolCall.name}" without background: true`,
+				exitCode: 1,
+			};
+		}
+		const { background: _background, ...args } = toolCall.input;
+		const threadId = this.config.threadId;
+		const writeFile = this.sandbox.writeFile;
+		const finalize = async (content: string, durationMs: number): Promise<string> => {
+			let out = content;
+			if (writeFile && out.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
+				const filePath = offloadToolResultPath(toolCall.id);
+				const originalLength = out.length;
+				await writeFile(filePath, out);
+				out = buildOffloadMessage(filePath, originalLength, toolCall.name);
+			}
+			return appendToolDuration(out, durationMs);
+		};
+
+		if (kind === "sandbox") {
+			const command = args.command;
+			if (typeof command !== "string") {
+				return { content: `Error: bash tool requires a "command" string parameter`, exitCode: 1 };
+			}
+			return manager.start({
+				threadId,
+				callId: toolCall.id,
+				toolName: toolCall.name,
+				finalize,
+				run: async (signal) => {
+					const sandboxResult = await this.execSandboxWithTimeout(
+						command,
+						args.timeout,
+						args.cwd,
+						signal,
+					);
+					if (isRelayRequest(sandboxResult)) {
+						return this.awaitBackgroundRelay(sandboxResult, toolCall, signal);
+					}
+					return {
+						content: buildCommandOutput(
+							sandboxResult.stdout,
+							sandboxResult.stderr,
+							sandboxResult.exitCode,
+						),
+						exitCode: sandboxResult.exitCode,
+					};
+				},
+			});
+		}
+
+		const timeoutMs =
+			typeof args.timeout === "number" && Number.isFinite(args.timeout) && args.timeout > 0
+				? args.timeout + BACKGROUND_CLIENT_TOOL_SLACK_MS
+				: DEFAULT_BACKGROUND_CLIENT_TOOL_TIMEOUT_MS;
+		return manager.start({
+			threadId,
+			callId: toolCall.id,
+			toolName: toolCall.name,
+			finalize,
+			run: async (signal) => {
+				const resolved = await dispatchAwaitableClientTool({
+					db: this.ctx.db,
+					eventBus: this.ctx.eventBus,
+					siteId: this.ctx.siteId,
+					threadId,
+					toolName: toolCall.name,
+					args,
+					connectionId: this.config.connectionId,
+					timeoutMs,
+					signal,
+					topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+				});
+				if (!resolved) {
+					return {
+						content: signal.aborted
+							? `Error: client tool "${toolCall.name}" was cancelled`
+							: `Error: client tool "${toolCall.name}" timed out after ${timeoutMs}ms or has no live session`,
+						exitCode: 1,
+					};
+				}
+				const content =
+					resolved.isError && !resolved.content.startsWith("Error:")
+						? `Error: ${resolved.content}`
+						: resolved.content;
+				return { content, exitCode: resolved.isError ? 1 : 0 };
+			},
+		});
+	}
+
+	/** Await a relayed (remote MCP) sandbox command for a background run. */
+	private async awaitBackgroundRelay(
+		relayRequest: RelayToolCallRequest,
+		toolCall: ParsedToolCall,
+		signal: AbortSignal,
+	): Promise<{ content: string; exitCode: number }> {
+		const aborted$ = new Subject<void>();
+		const onAbort = (): void => {
+			aborted$.next();
+			aborted$.complete();
+		};
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const waitResult = await firstValueFrom(
+				createRelayWait$(
+					{
+						db: this.ctx.db,
+						eventBus: this.ctx.eventBus,
+						siteId: this.ctx.siteId,
+						logger: this.ctx.logger,
+						topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+					},
+					{
+						outboxEntryId: relayRequest.outboxEntryId,
+						toolName: relayRequest.toolName,
+						toolInput: toolCall.input,
+						eligibleHosts: relayRequest.eligibleHosts,
+						currentHostIndex: relayRequest.currentHostIndex,
+						currentTurnId: this.currentTurnId,
+						threadId: this.config.threadId,
+					},
+					aborted$,
+				),
+				{ defaultValue: RELAY_WAIT_CANCELLED },
+			);
+			const content = waitResult.content;
+			return { content, exitCode: content.startsWith("Error:") ? 1 : 0 };
+		} finally {
+			signal.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -3342,6 +3503,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					content: `Error: unknown tool "${toolCall.name}"`,
 					exitCode: 1,
 				};
+			}
+
+			// #384: opt-in background execution for sandbox (bms_bash, MCP bridge
+			// commands) and client (boundless_bash, ...) tools. The placeholder
+			// returns now; the dispatcher-owned runner delivers the real result.
+			if (
+				toolCall.input.background === true &&
+				(tool.kind === "client" || tool.kind === "sandbox")
+			) {
+				return this.startBackgroundTool(toolCall, tool.kind);
 			}
 
 			// Client tools are deferred — no execution span here

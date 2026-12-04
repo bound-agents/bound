@@ -646,6 +646,15 @@ function createYardHost(
 					if (!registry) throw new Error("yard has no tool registry wired on this host");
 					const tool = registry.get(name);
 					if (!tool) throw new Error(`tool "${name}" is not available in the current toolset`);
+					// #384: background execution defers its result to a later loop wake;
+					// a Yard run has no resolution path for it. Refuse up front for every
+					// tool (bms_bash, client tools, aux) instead of silently running the
+					// call in the foreground.
+					if ((args as Record<string, unknown> | null)?.background === true) {
+						throw new Error(
+							`tool "${name}": background: true is not supported inside yard (deferred results have no resolution path in a Yard run); omit it and use all() for concurrency`,
+						);
+					}
 					// Client tools are awaitable inside Yard: dispatch through the live
 					// local WS session or relay client_tool/client_result to its host,
 					// then resume this generator with the completed value. The shared

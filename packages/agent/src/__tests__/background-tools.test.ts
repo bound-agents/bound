@@ -1,0 +1,253 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { randomUUID } from "node:crypto";
+import {
+	applySchema,
+	countBackgroundToolCallsByThread,
+	findBackgroundPlaceholderDeliveryState,
+	insertRow,
+} from "@bound/core";
+import { isDeferredToolResult } from "@bound/loop";
+import { MAX_TOOL_RESULT_BYTES, TypedEventEmitter } from "@bound/shared";
+import { BackgroundToolManager } from "../background-tools";
+
+const SITE = "site-local";
+const THREAD = "thread-bg";
+
+let db: Database;
+let eventBus: TypedEventEmitter;
+let manager: BackgroundToolManager;
+
+/** Persist the placeholder the loop's TOOL_PERSIST stage would write. */
+function persistPlaceholder(callId: string, metadata: Record<string, unknown>, host = SITE): void {
+	const now = new Date().toISOString();
+	insertRow(
+		db,
+		"messages",
+		{
+			id: randomUUID(),
+			thread_id: THREAD,
+			role: "tool_result",
+			content: "[placeholder]",
+			model_id: null,
+			tool_name: callId,
+			created_at: now,
+			modified_at: now,
+			host_origin: host,
+			deleted: 0,
+			exit_code: 0,
+			metadata: JSON.stringify({ ...metadata, background: true }),
+		},
+		SITE,
+	);
+}
+
+function readResult(callId: string): {
+	content: string;
+	exit_code: number | null;
+	metadata: string;
+} {
+	return db
+		.query(
+			"SELECT content, exit_code, metadata FROM messages WHERE thread_id = ? AND tool_name = ? AND role = 'tool_result'",
+		)
+		.get(THREAD, callId) as { content: string; exit_code: number | null; metadata: string };
+}
+
+function pendingWakes(): number {
+	return (
+		db
+			.query(
+				"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND claim_state = 'pending'",
+			)
+			.get() as { n: number }
+	).n;
+}
+
+beforeEach(() => {
+	db = new Database(":memory:");
+	applySchema(db);
+	eventBus = new TypedEventEmitter();
+	manager = new BackgroundToolManager({
+		db,
+		siteId: SITE,
+		eventBus,
+		placeholderPollMs: 5,
+		placeholderWaitMs: 2_000,
+	});
+});
+
+afterEach(() => {
+	manager.shutdown();
+	db.close();
+});
+
+describe("BackgroundToolManager", () => {
+	it("returns a deferred placeholder immediately and wakes the thread on completion", async () => {
+		let release: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const notified: string[] = [];
+		eventBus.on("notify:enqueued", (e) => notified.push(e.thread_id));
+
+		const deferred = manager.start({
+			threadId: THREAD,
+			callId: "call-1",
+			toolName: "bms_bash",
+			run: async () => {
+				await gate;
+				return { content: "hello\n", exitCode: 0 };
+			},
+		});
+
+		expect(isDeferredToolResult(deferred)).toBe(true);
+		const meta = deferred.metadata?.background_tool as { execution_id: string };
+		expect(meta.execution_id).toStartWith("bg-");
+		expect(deferred.description).toContain(meta.execution_id);
+		expect(deferred.description).toContain("background_id");
+		expect(manager.list(THREAD)).toHaveLength(1);
+
+		persistPlaceholder("call-1", deferred.metadata ?? {});
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(1);
+
+		release?.();
+		await manager.whenIdle();
+
+		const row = readResult("call-1");
+		expect(row.content).toBe("hello\n");
+		expect(row.exit_code).toBe(0);
+		expect(findBackgroundPlaceholderDeliveryState(db, THREAD, "call-1")?.delivered).toBe(true);
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(0);
+		expect(pendingWakes()).toBe(1);
+		expect(notified).toEqual([THREAD]);
+		expect(manager.list()).toHaveLength(0);
+	});
+
+	it("waits for a late placeholder before delivering a fast result", async () => {
+		const deferred = manager.start({
+			threadId: THREAD,
+			callId: "call-fast",
+			toolName: "bms_bash",
+			run: async () => ({ content: "done", exitCode: 0 }),
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		persistPlaceholder("call-fast", deferred.metadata ?? {});
+		await manager.whenIdle();
+		expect(readResult("call-fast").content).toBe("done");
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(0);
+	});
+
+	it("caps oversized output at 256 KiB after finalize", async () => {
+		const deferred = manager.start({
+			threadId: THREAD,
+			callId: "call-big",
+			toolName: "boundless_bash",
+			run: async () => ({ content: "x".repeat(MAX_TOOL_RESULT_BYTES * 2), exitCode: 0 }),
+			finalize: (content, durationMs) => `${content}\n[took ${durationMs}ms]`,
+		});
+		persistPlaceholder("call-big", deferred.metadata ?? {});
+		await manager.whenIdle();
+		const row = readResult("call-big");
+		expect(Buffer.byteLength(row.content, "utf8")).toBeLessThanOrEqual(MAX_TOOL_RESULT_BYTES);
+		expect(row.content).toContain("truncated");
+		expect(row.content).toContain("ms]");
+	});
+
+	it("delivers failures as error results and wakes the thread", async () => {
+		const deferred = manager.start({
+			threadId: THREAD,
+			callId: "call-err",
+			toolName: "bms_bash",
+			run: async () => {
+				throw new Error("boom");
+			},
+		});
+		persistPlaceholder("call-err", deferred.metadata ?? {});
+		await manager.whenIdle();
+		const row = readResult("call-err");
+		expect(row.content).toBe("Error: boom");
+		expect(row.exit_code).toBe(1);
+		expect(pendingWakes()).toBe(1);
+	});
+
+	it("non-zero exit codes are delivered as errors", async () => {
+		const deferred = manager.start({
+			threadId: THREAD,
+			callId: "call-exit",
+			toolName: "bms_bash",
+			run: async () => ({ content: "Exit code: 2", exitCode: 2 }),
+		});
+		persistPlaceholder("call-exit", deferred.metadata ?? {});
+		await manager.whenIdle();
+		expect(readResult("call-exit").exit_code).toBe(1);
+	});
+
+	it("cancel aborts the in-flight run and delivers a cancellation error once", async () => {
+		let sawAbort = false;
+		const deferred = manager.start({
+			threadId: THREAD,
+			callId: "call-cancel",
+			toolName: "bms_bash",
+			run: (signal) =>
+				new Promise((resolve) => {
+					signal.addEventListener("abort", () => {
+						sawAbort = true;
+						resolve({ content: "late output", exitCode: 0 });
+					});
+				}),
+		});
+		persistPlaceholder("call-cancel", deferred.metadata ?? {});
+		const id = (deferred.metadata?.background_tool as { execution_id: string }).execution_id;
+		// Let the run start before cancelling it.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+
+		expect(manager.cancel(id, "cancelled by test")).toBe(true);
+		expect(manager.cancel(id)).toBe(false);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(sawAbort).toBe(true);
+		const row = readResult("call-cancel");
+		expect(row.content).toContain(id);
+		expect(row.content).toContain("cancelled by test");
+		expect(row.exit_code).toBe(1);
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(0);
+		expect(manager.list()).toHaveLength(0);
+	});
+
+	it("thread cancellation (agent:cancel) stops that thread's executions only", async () => {
+		manager.attachThreadCancellation();
+		const never = (signal: AbortSignal) =>
+			new Promise<{ content: string; exitCode: number }>((resolve) => {
+				signal.addEventListener("abort", () => resolve({ content: "", exitCode: 130 }));
+			});
+		const a = manager.start({ threadId: THREAD, callId: "a", toolName: "bms_bash", run: never });
+		manager.start({ threadId: "other-thread", callId: "b", toolName: "bms_bash", run: never });
+		persistPlaceholder("a", a.metadata ?? {});
+
+		eventBus.emit("agent:cancel", { thread_id: THREAD });
+
+		expect(manager.list(THREAD)).toHaveLength(0);
+		expect(manager.list("other-thread")).toHaveLength(1);
+		expect(readResult("a").content).toContain("thread cancelled");
+	});
+
+	it("reapOrphans resolves this host's placeholders with no live execution", () => {
+		persistPlaceholder("orphan", {
+			background_tool: { execution_id: "bg-dead", tool: "bms_bash" },
+		});
+		persistPlaceholder(
+			"remote",
+			{ background_tool: { execution_id: "bg-remote", tool: "bms_bash" } },
+			"other-site",
+		);
+		// An aux placeholder (no background_tool) is not ours to reap.
+		persistPlaceholder("aux-call", { aux_thread: "t" });
+
+		expect(manager.reapOrphans()).toBe(1);
+		const row = readResult("orphan");
+		expect(row.content).toContain("interrupted");
+		expect(row.exit_code).toBe(1);
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(2);
+	});
+});
