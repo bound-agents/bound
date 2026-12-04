@@ -88,6 +88,49 @@ describe("yard lifecycle events", () => {
 		expect(effect?.node).toEqual({ kind: "tool", name: "aux:skeptic" });
 	});
 
+	it("persists aux child threads as aux_threads metadata, leaving content unchanged (#418)", async () => {
+		let n = 0;
+		registry.set("aux", {
+			kind: "builtin",
+			toolDefinition: {
+				type: "function",
+				function: { name: "aux", description: "x", parameters: {} },
+			},
+			execute: async () => {
+				n += 1;
+				return { content: `done ${n}`, metadata: { aux_thread: `child-${n}` } };
+			},
+		});
+		const tool = createYardTool(ctx);
+		registry.set("yard", tool);
+		const raw = (await tool.execute?.({
+			program:
+				'function* main() { const a = yield aux("skeptic", "one"); const b = yield aux("skeptic", "two"); return [a, b]; }',
+		})) as { content: string; metadata: { aux_threads: Array<Record<string, unknown>> } };
+		expect(typeof raw).toBe("object");
+		const body = JSON.parse(raw.content) as { result: unknown; trace_id: string; usage: unknown };
+		expect(body.result).toEqual(["done 1", "done 2"]);
+		expect(typeof body.trace_id).toBe("string");
+		expect(body.usage).toBeDefined();
+		const threads = raw.metadata.aux_threads;
+		expect(threads.map((t) => t.thread_id)).toEqual(["child-1", "child-2"]);
+		expect(threads.every((t) => t.agent_name === "skeptic" && t.phase === "completed")).toBe(true);
+		for (const t of threads) {
+			expect(Date.parse(String(t.started_at))).toBeLessThanOrEqual(
+				Date.parse(String(t.finished_at)),
+			);
+		}
+		const terminal = events.filter(
+			(event) => event.node.kind === "tool" && event.phase === "completed",
+		);
+		expect(terminal.map((event) => event.aux_thread_id)).toEqual(["child-1", "child-2"]);
+	});
+
+	it("returns bare JSON content when no aux thread ran", async () => {
+		const out = await invoke("function* main() { return 1; }");
+		expect(typeof out).toBe("string");
+	});
+
 	it("marks a failed effect but completed root when the guest catches it", async () => {
 		registry.set("boom", {
 			kind: "builtin",

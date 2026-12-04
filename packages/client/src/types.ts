@@ -33,6 +33,18 @@ export interface ThreadDetail extends Thread {
 	auxAgentName: string | null;
 }
 
+/** One live child thread from GET /api/threads/:id/children (#418). */
+export interface ChildThreadSummary {
+	id: string;
+	title: string | null;
+	/** The owning aux identity; null for a non-aux child thread. */
+	agent_id: string | null;
+	/** That identity's name; null when there is none. */
+	agent_name: string | null;
+	created_at: string;
+	last_message_at: string;
+}
+
 /** GET /api/threads/:id/status */
 export interface ThreadStatus {
 	active: boolean;

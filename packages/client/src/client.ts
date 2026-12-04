@@ -23,6 +23,7 @@ import type {
 	ApiErrorBody,
 	BoundClientEvents,
 	CancelResult,
+	ChildThreadSummary,
 	ClusterDefaultsResponse,
 	ConnectionState,
 	ConnectorBindingEntry,
@@ -691,6 +692,14 @@ export class BoundClient {
 
 	async getThread(id: string): Promise<ThreadDetail> {
 		return this.fetchJson(`/api/threads/${id}`);
+	}
+
+	/** Live child threads (aux invocations) of a thread, oldest first (#418). */
+	async listChildThreads(threadId: string): Promise<ChildThreadSummary[]> {
+		const data = await this.fetchJson<{ children: ChildThreadSummary[] }>(
+			`/api/threads/${threadId}/children`,
+		);
+		return data.children;
 	}
 
 	async getThreadStatus(id: string): Promise<ThreadStatus> {

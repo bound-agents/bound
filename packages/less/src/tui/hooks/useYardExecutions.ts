@@ -23,6 +23,12 @@ interface YardNodeState {
 	inputPreview?: string;
 	/** Bounded effect result, carried on the completed event. */
 	resultPreview?: string;
+	/**
+	 * Child thread an `aux:<name>` effect ran on — from the terminal event's
+	 * `aux_thread_id`, or a persisted yard result's `metadata.aux_threads`
+	 * (#418). Links the effect to its aux thread exactly, never by name order.
+	 */
+	auxThreadId?: string;
 }
 
 export type YardNodeSnapshot = YardNodeState;
@@ -109,6 +115,9 @@ export function reduceYardExecution(
 		finishedAt: event.finished_at ?? existing?.finishedAt,
 		inputPreview: event.input_preview ?? existing?.inputPreview,
 		resultPreview: event.result_preview ?? existing?.resultPreview,
+		...(event.aux_thread_id || existing?.auxThreadId
+			? { auxThreadId: event.aux_thread_id ?? existing?.auxThreadId }
+			: {}),
 	});
 
 	// Tree-level fields come from tree-root events only. A nested run's

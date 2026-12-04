@@ -17,6 +17,7 @@ import {
 	findThreadSummaryStateById,
 	findThreadTitleById,
 	findThreadUserAndInterfaceById,
+	listChildThreadsByParentId,
 } from "../threads";
 
 const SITE_ID = "site-test";
@@ -361,6 +362,68 @@ describe("threads repository", () => {
 			seedThread(db, { id: "gone", agent_id: "agent-abc" });
 			softDelete(db, "threads", "gone", SITE_ID);
 			expect(findThreadAgentIdById(db, "gone")).toBeNull();
+		});
+	});
+
+	describe("listChildThreadsByParentId", () => {
+		it("lists live children oldest first with the aux identity name", () => {
+			seedThread(db, { id: "parent" });
+			insertRow(
+				db,
+				"agents",
+				{
+					id: "agent-1",
+					name: "skeptic",
+					persona: "p",
+					tools: null,
+					model_hint: null,
+					retired_at: null,
+					created_by_thread: null,
+					created_at: "2026-01-01T00:00:00.000Z",
+					modified_at: "2026-01-01T00:00:00.000Z",
+					deleted: 0,
+				},
+				SITE_ID,
+			);
+			seedThread(db, {
+				id: "child-b",
+				parent_thread_id: "parent",
+				agent_id: "agent-1",
+				title: "aux: skeptic",
+				created_at: "2026-01-01T00:02:00.000Z",
+				last_message_at: "2026-01-01T00:03:00.000Z",
+			});
+			seedThread(db, {
+				id: "child-a",
+				parent_thread_id: "parent",
+				created_at: "2026-01-01T00:01:00.000Z",
+			});
+			seedThread(db, { id: "gone", parent_thread_id: "parent" });
+			softDelete(db, "threads", "gone", SITE_ID);
+			seedThread(db, { id: "other", parent_thread_id: "someone-else" });
+
+			expect(listChildThreadsByParentId(db, "parent")).toEqual([
+				{
+					id: "child-a",
+					title: null,
+					agent_id: null,
+					agent_name: null,
+					created_at: "2026-01-01T00:01:00.000Z",
+					last_message_at: "2026-01-01T00:00:00.000Z",
+				},
+				{
+					id: "child-b",
+					title: "aux: skeptic",
+					agent_id: "agent-1",
+					agent_name: "skeptic",
+					created_at: "2026-01-01T00:02:00.000Z",
+					last_message_at: "2026-01-01T00:03:00.000Z",
+				},
+			]);
+		});
+
+		it("returns an empty list for a thread with no children", () => {
+			expect(listChildThreadsByParentId(db, "nobody")).toEqual([]);
 		});
 	});
 });
