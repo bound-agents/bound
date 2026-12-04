@@ -156,7 +156,7 @@ export function compileSearchPattern(options: SearchOptions): RegExp {
  * long lines are windowed around the match with ellipsis markers on truncated
  * ends, so the preview stays close to `maxChars` regardless of line length.
  */
-function buildPreview(
+export function buildPreview(
 	line: string,
 	matchStart: number,
 	matchEnd: number,

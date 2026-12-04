@@ -26,7 +26,7 @@ function toRel(cwd: string, abs: string): string {
  * that names a single file yields just that file (when it passes the exclude
  * filter), so callers can search specific files.
  */
-function collectPaths(root: string, cwd: string): string[] {
+export function collectPaths(root: string, cwd: string): string[] {
 	const out: string[] = [];
 	try {
 		if (statSync(root).isFile()) {
@@ -68,7 +68,7 @@ function collectPaths(root: string, cwd: string): string[] {
  * until the consumer (the shared search core) pulls the file, so once the core
  * hits its match cap and stops iterating, remaining files are never read.
  */
-function* readLazily(paths: string[], cwd: string): Generator<SearchFileInput> {
+export function* readLazily(paths: string[], cwd: string): Generator<SearchFileInput> {
 	for (const rel of paths) {
 		let content: string;
 		try {

@@ -490,6 +490,74 @@ const EXTRACTORS: ReadonlyMap<string, StructureExtractor> = new Map([
 	...SQL_EXTENSIONS.map((extension) => [extension, extractSqlStructure] as const),
 ]);
 
+/** Grammar handle accepted by `Parser.setLanguage` and `new Parser.Query`. */
+export type TreeSitterLanguage = NonNullable<Parameters<Parser["setLanguage"]>[0]>;
+
+/**
+ * Languages whose grammars load through the synchronous Bun path, so a full
+ * syntax tree (not a scanner outline) is available for code-intelligence work.
+ * C#, PHP, Lua, and SQL stay scanner-backed and are absent here.
+ */
+const TREE_SITTER_LANGUAGES = {
+	typescript: TypeScript,
+	tsx: Tsx,
+	javascript: Tsx,
+	python: Python,
+	go: Go,
+	rust: Rust,
+	ruby: Ruby,
+	java: Java,
+	kotlin: Kotlin,
+	c: C,
+	cpp: Cpp,
+	swift: Swift,
+	bash: Bash,
+} as const satisfies Record<string, TreeSitterLanguage>;
+
+export type TreeSitterLanguageName = keyof typeof TREE_SITTER_LANGUAGES;
+
+export const TREE_SITTER_LANGUAGE_NAMES = Object.keys(
+	TREE_SITTER_LANGUAGES,
+) as readonly TreeSitterLanguageName[];
+
+const EXTENSIONS_BY_LANGUAGE_NAME: ReadonlyArray<
+	readonly [TreeSitterLanguageName, readonly string[]]
+> = [
+	["typescript", [...TYPESCRIPT_ONLY_EXTENSIONS]],
+	["tsx", [".tsx"]],
+	["javascript", [".jsx", ".mjs", ".cjs", ".js"]],
+	["python", PYTHON_EXTENSIONS],
+	["go", GO_EXTENSIONS],
+	["rust", RUST_EXTENSIONS],
+	["ruby", RUBY_EXTENSIONS],
+	["java", JAVA_EXTENSIONS],
+	["kotlin", KOTLIN_EXTENSIONS],
+	["c", C_EXTENSIONS],
+	["cpp", CPP_EXTENSIONS],
+	["swift", SWIFT_EXTENSIONS],
+	["bash", SHELL_EXTENSIONS],
+];
+
+const LANGUAGE_NAME_BY_EXTENSION: ReadonlyMap<string, TreeSitterLanguageName> = new Map(
+	EXTENSIONS_BY_LANGUAGE_NAME.flatMap(([name, extensions]) =>
+		extensions.map((extension) => [extension, name] as const),
+	),
+);
+
+/** The parser-backed language for a path's extension, or undefined when none is registered. */
+export function treeSitterLanguageNameForPath(path: string): TreeSitterLanguageName | undefined {
+	const extension = extensionForPath(path);
+	return extension ? LANGUAGE_NAME_BY_EXTENSION.get(extension) : undefined;
+}
+
+export function isTreeSitterLanguageName(name: string): name is TreeSitterLanguageName {
+	return Object.hasOwn(TREE_SITTER_LANGUAGES, name);
+}
+
+export function treeSitterLanguage(name: TreeSitterLanguageName): TreeSitterLanguage {
+	return TREE_SITTER_LANGUAGES[name];
+}
+
 function lineStarts(source: string): number[] {
 	const starts = [0];
 	for (let index = 0; index < source.length; index++) {

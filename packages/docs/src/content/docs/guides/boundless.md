@@ -47,6 +47,12 @@ While connected, `boundless` exposes file, search, and shell tools scoped to you
 directory. See [Agent tools](/bound/reference/agent-tools/#boundless-client-tools) for the tool
 list.
 
+`boundless_find_symbol` and `boundless_ast_query` answer structural questions that a regex search
+answers poorly. `boundless_find_symbol` separates a symbol's definitions from its references.
+`boundless_ast_query` matches presets such as `functions` or `imports`, node types, or tree-sitter
+S-expressions. Both return `path:line:hash:kind:preview` hits whose `line:hash` anchor feeds
+`boundless_edit` directly. See [Code-intelligence tools](/bound/reference/agent-tools/#code-intelligence-tools).
+
 :::danger[Filesystem access]
 Read access follows the operating-system permissions of the `boundless` process. Writes and shell
 commands are confined to the working directory and temporary directories by the platform sandbox
@@ -310,7 +316,8 @@ directories first.
 - Each file is injected at most once per session, and reading an instruction file directly counts
   as delivering it.
 - `README.md`, `CONTRIBUTING.md`, and custom `contextFiles` entries are not injected this way.
-- `boundless_search` and `boundless_read_structure` do not inject guidance. Neither does the
+- `boundless_search`, `boundless_read_structure`, `boundless_find_symbol`, and
+  `boundless_ast_query` do not inject guidance. Neither does the
   server-side `bms_read`.
 
 The terminal UI hides the guidance block, so a read's line count and highlighted body describe only

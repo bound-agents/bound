@@ -29,13 +29,15 @@ describe("built-in-tools", () => {
 		return t;
 	}
 
-	it("creates exactly five tools: read, write, edit, search, retrieve_task", () => {
-		expect(tools.size).toBe(6);
+	it("creates the built-in VFS tools and retrieve_task", () => {
+		expect(tools.size).toBe(8);
 		expect(tools.has("bms_read")).toBe(true);
 		expect(tools.has("bms_read_structure")).toBe(true);
 		expect(tools.has("bms_write")).toBe(true);
 		expect(tools.has("bms_edit")).toBe(true);
 		expect(tools.has("bms_search")).toBe(true);
+		expect(tools.has("bms_find_symbol")).toBe(true);
+		expect(tools.has("bms_ast_query")).toBe(true);
 		expect(tools.has("retrieve_task")).toBe(true);
 	});
 
