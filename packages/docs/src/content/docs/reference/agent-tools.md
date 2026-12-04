@@ -135,6 +135,8 @@ client's working directory:
 | `boundless_write` | Creates or replaces files atomically. |
 | `boundless_edit` | Applies anchored edits from a prior read. |
 | `boundless_search` | Searches directories or individual files with regular expressions; `paths` searches several at once. |
+| `boundless_find_symbol` | Finds a symbol's definitions and references with tree-sitter; each hit carries an edit-ready line anchor. |
+| `boundless_ast_query` | Runs a structural tree-sitter query (preset, node types, or S-expression) over source files. |
 | `boundless_bash` | Executes a shell command under platform write confinement. |
 | `boundless_copy` | Copies a file between the host and Bound's virtual filesystem. |
 | `boundless_processes` | Lists the current user's host processes and kills processes descended from this session's shell commands. Not available on Windows. |
@@ -143,6 +145,34 @@ The file tools and `boundless_bash` accept an optional `cwd` that sets the direc
 paths resolve against, such as a worktree or subdirectory. Write confinement and the system
 database guard stay anchored to the session working directory whatever `cwd` names.
 `boundless_read_structure` only reads files inside its effective `cwd`.
+
+### Code-intelligence tools
+
+`boundless_find_symbol` and `boundless_ast_query` parse source files with tree-sitter. The sandbox
+tools `bms_find_symbol` and `bms_ast_query` take the same parameters and return the same output
+over Bound's virtual filesystem. Supported languages: TypeScript, TSX, JavaScript, Python, Go,
+Rust, Ruby, Java, Kotlin, C, C++, Swift, and shell. Files in other languages are skipped and not
+counted as searched. Both tools skip the same vendor and VCS directories and binary files as
+`boundless_search`.
+
+Each hit renders as `path:line:hash:kind:preview`. `line:hash` is a hashline anchor that feeds
+`boundless_edit` or `bms_edit` without a separate read.
+
+| Parameter | Tool | Meaning |
+| --- | --- | --- |
+| `symbol` | find_symbol | Identifier to find. Exact match unless `prefix` is `true`; `case_insensitive` folds case. |
+| `kind` | find_symbol | `all` (default), `definition`, or `reference`. |
+| `query` | ast_query | A preset (`imports`, `exports`, `functions`, `classes`, `calls`), one or more node types such as `call_expression`, or an S-expression with at least one `@capture`. |
+| `language` | ast_query | Restricts the scan to one language, such as `typescript` or `python`. |
+| `path`, `paths`, `cwd` | both | Scope the scan to directories or files, as in `boundless_search`. |
+| `max_results` | both | Result cap: 200 by default, 1000 at most. Output notes when it truncated. |
+
+A definition is the name a declaration introduces: a function, class, type, or variable
+declarator, a parameter, or a Python or Ruby assignment target. Every other identifier use is a
+reference. Comments and strings never match. For `boundless_ast_query`, `kind` is the matched node
+type or the capture name. An S-expression that does not compile for some scanned languages skips
+them and names them in the summary. One that compiles for none returns an `Error: Invalid query`
+result.
 
 Write tools refuse paths targeting Bound's system database (`bound.db` and its WAL/SHM siblings).
 When a shell command slices or patches files with `sed`, `perl -i`, `python`, or `cat >`,

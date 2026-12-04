@@ -81,6 +81,8 @@ export function toolNameToKind(toolName: string): ToolKind {
 		case TOOL_NAMES.edit:
 			return "edit";
 		case TOOL_NAMES.search:
+		case TOOL_NAMES.findSymbol:
+		case TOOL_NAMES.astQuery:
 			return "search";
 		case TOOL_NAMES.copy:
 			return "move";

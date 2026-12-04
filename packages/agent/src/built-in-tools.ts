@@ -3,9 +3,12 @@ import type { ContentBlock, ToolDefinition } from "@bound/llm";
 import {
 	applyHashlineEdits,
 	computeLineHash,
+	findSymbols,
+	formatCodeIntelResults,
 	formatSearchResults,
 	formatSourceStructure,
 	isLikelyBinary,
+	queryStructure,
 	type SearchFileInput,
 	searchFiles,
 	shouldSearchPath,
@@ -135,6 +138,62 @@ const searchSchema = z.object({
 		.boolean()
 		.optional()
 		.describe("Treat the pattern as a literal string rather than a regex (default false)."),
+});
+
+const scopePathField = z
+	.string()
+	.optional()
+	.describe(
+		"Optional VFS directory or file to scope the scan to (relative paths resolve against cwd). Defaults to cwd when cwd is given, else the whole filesystem.",
+	);
+
+const scopePathsField = z
+	.array(z.string())
+	.optional()
+	.describe(
+		"Several VFS directories or files to scan in one call; matches the union of path and paths.",
+	);
+
+const maxResultsField = z
+	.number()
+	.optional()
+	.describe("Maximum hits to return (default 200, capped at 1000).");
+
+const findSymbolSchema = z.object({
+	symbol: z.string().min(1).describe("Identifier to find (exact match by default)."),
+	path: scopePathField,
+	paths: scopePathsField,
+	cwd: cwdField,
+	kind: z
+		.enum(["all", "definition", "reference"])
+		.optional()
+		.describe('Which hits to return (default "all").'),
+	case_insensitive: z
+		.boolean()
+		.optional()
+		.describe("Match the symbol case-insensitively (default false)."),
+	prefix: z
+		.boolean()
+		.optional()
+		.describe("Match identifiers that start with symbol (default false)."),
+	max_results: maxResultsField,
+});
+
+const astQuerySchema = z.object({
+	query: z
+		.string()
+		.min(1)
+		.describe("Preset name, node type(s), or tree-sitter S-expression query."),
+	path: scopePathField,
+	paths: scopePathsField,
+	cwd: cwdField,
+	language: z
+		.string()
+		.optional()
+		.describe(
+			"Restrict to one language: typescript, tsx, javascript, python, go, rust, ruby, java, kotlin, c, cpp, swift, bash.",
+		),
+	max_results: maxResultsField,
 });
 
 /** Skip individual files larger than this to avoid pulling huge blobs into memory. */
@@ -826,44 +885,9 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
 			const parsed = parseToolInput(searchSchema, inputRaw, "bms_search");
 			if (!parsed.ok) return parsed.error;
 			const input = parsed.value;
-
-			const rawScopes = [
-				...(input.path && input.path.length > 0 ? [input.path] : []),
-				...(input.paths ?? []).filter((p) => p.length > 0),
-			];
-			if (rawScopes.length === 0 && input.cwd) rawScopes.push(input.cwd);
-
-			const prefixes: string[] = [];
-			for (const raw of rawScopes) {
-				const resolved = resolveVfsPath(raw, input.cwd);
-				if (!resolved.ok) return resolved.error;
-				prefixes.push(resolved.path);
-			}
-
-			// Enumerate candidate paths (cheap), then read content for the ones that
-			// pass the path/exclude filters. The VFS is in-memory and size-bounded,
-			// so eager reads are acceptable here.
-			const candidates = fs
-				.getAllPaths()
-				.filter((p) =>
-					prefixes.length > 0
-						? prefixes.some((prefix) => p === prefix || p.startsWith(prefix))
-						: true,
-				)
-				.filter((p) => shouldSearchPath(p));
-
-			const files: SearchFileInput[] = [];
-			for (const path of candidates) {
-				let content: string;
-				try {
-					content = await fs.readFile(path);
-				} catch {
-					continue; // unreadable / directory / vanished — skip
-				}
-				if (content.length > MAX_SEARCH_FILE_BYTES) continue;
-				if (isLikelyBinary(content)) continue;
-				files.push({ path, content });
-			}
+			const collected = await collectVfsFiles(fs, input);
+			if (!collected.ok) return collected.error;
+			const files = collected.files;
 
 			try {
 				const result = searchFiles(files, {
@@ -880,6 +904,119 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
+/**
+ * Resolve path/paths/cwd scopes and read every searchable, non-binary VFS file
+ * under them. Shared by bms_search and the code-intel tools so their scoping
+ * rules cannot drift.
+ */
+async function collectVfsFiles(
+	fs: IFileSystem,
+	scope: { path?: string; paths?: string[]; cwd?: string },
+): Promise<{ ok: true; files: SearchFileInput[] } | { ok: false; error: string }> {
+	const rawScopes = [
+		...(scope.path && scope.path.length > 0 ? [scope.path] : []),
+		...(scope.paths ?? []).filter((p) => p.length > 0),
+	];
+	if (rawScopes.length === 0 && scope.cwd) rawScopes.push(scope.cwd);
+
+	const prefixes: string[] = [];
+	for (const raw of rawScopes) {
+		const resolved = resolveVfsPath(raw, scope.cwd);
+		if (!resolved.ok) return { ok: false, error: resolved.error };
+		prefixes.push(resolved.path);
+	}
+
+	// Enumerate candidate paths (cheap), then read content for the ones that
+	// pass the path/exclude filters. The VFS is in-memory and size-bounded,
+	// so eager reads are acceptable here.
+	const candidates = fs
+		.getAllPaths()
+		.filter((p) =>
+			prefixes.length > 0 ? prefixes.some((prefix) => p === prefix || p.startsWith(prefix)) : true,
+		)
+		.filter((p) => shouldSearchPath(p));
+
+	const files: SearchFileInput[] = [];
+	for (const path of candidates) {
+		let content: string;
+		try {
+			content = await fs.readFile(path);
+		} catch {
+			continue; // unreadable / directory / vanished — skip
+		}
+		if (content.length > MAX_SEARCH_FILE_BYTES) continue;
+		if (isLikelyBinary(content)) continue;
+		files.push({ path, content });
+	}
+	return { ok: true, files };
+}
+
+function createFindSymbolTool(fs: IFileSystem): BuiltInTool {
+	return {
+		toolDefinition: {
+			type: "function",
+			function: {
+				name: "bms_find_symbol",
+				description:
+					"Find a symbol's definitions and references with tree-sitter across supported source files (TypeScript/JavaScript, Python, Go, Rust, Ruby, Java, Kotlin, C, C++, Swift, shell) in the sandbox filesystem. Each hit is path:line:hash:kind:preview, where kind is definition or reference and line:hash feeds bms_edit directly. Matches identifiers only, never comments or strings. Skips vendor/vcs dirs and binary files; results are capped. Same parameters and output as the host boundless_find_symbol.",
+				parameters: zodToToolParams(findSymbolSchema),
+			},
+		},
+		async execute(inputRaw) {
+			const parsed = parseToolInput(findSymbolSchema, inputRaw, "bms_find_symbol");
+			if (!parsed.ok) return parsed.error;
+			const input = parsed.value;
+			const collected = await collectVfsFiles(fs, input);
+			if (!collected.ok) return collected.error;
+			try {
+				return formatCodeIntelResults(
+					findSymbols(collected.files, {
+						symbol: input.symbol,
+						kind: input.kind,
+						caseInsensitive: input.case_insensitive === true,
+						prefix: input.prefix === true,
+						maxResults: input.max_results,
+					}),
+				);
+			} catch (err) {
+				return `Error: ${(err as Error).message}`;
+			}
+		},
+	};
+}
+
+function createAstQueryTool(fs: IFileSystem): BuiltInTool {
+	return {
+		toolDefinition: {
+			type: "function",
+			function: {
+				name: "bms_ast_query",
+				description:
+					'Run a structural tree-sitter query over supported source files in the sandbox filesystem. query is a preset (imports, exports, functions, classes, calls), one or more node types (e.g. "call_expression"), or an S-expression with @captures (e.g. "(call_expression function: (identifier) @fn)"). Each hit is path:line:hash:kind:preview, where kind is the node type or capture name and line:hash feeds bms_edit directly. Invalid queries return an error. Same parameters and output as the host boundless_ast_query.',
+				parameters: zodToToolParams(astQuerySchema),
+			},
+		},
+		async execute(inputRaw) {
+			const parsed = parseToolInput(astQuerySchema, inputRaw, "bms_ast_query");
+			if (!parsed.ok) return parsed.error;
+			const input = parsed.value;
+			const collected = await collectVfsFiles(fs, input);
+			if (!collected.ok) return collected.error;
+			try {
+				return formatCodeIntelResults(
+					queryStructure(collected.files, {
+						query: input.query,
+						language: input.language,
+						maxResults: input.max_results,
+					}),
+				);
+			} catch (err) {
+				return `Error: ${(err as Error).message}`;
+			}
+		},
+	};
+}
+
 export function createBuiltInTools(fs: IFileSystem): Map<string, BuiltInTool> {
 	const map = new Map<string, BuiltInTool>();
 	map.set("bms_read", createReadTool(fs));
@@ -887,6 +1024,8 @@ export function createBuiltInTools(fs: IFileSystem): Map<string, BuiltInTool> {
 	map.set("bms_write", createWriteTool(fs));
 	map.set("bms_edit", createEditTool(fs));
 	map.set("bms_search", createSearchTool(fs));
+	map.set("bms_find_symbol", createFindSymbolTool(fs));
+	map.set("bms_ast_query", createAstQueryTool(fs));
 	map.set("retrieve_task", createRetrieveTaskTool());
 	return map;
 }

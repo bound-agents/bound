@@ -5,6 +5,7 @@ import { DEFAULT_BOUND_URL, type McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
 import { proxyToolCall, type ToolNameMapping } from "../mcp/proxy";
 import { type BashEventLogger, createBashTool } from "./bash";
+import { createAstQueryTool, createFindSymbolTool } from "./code-intel";
 import { CONTEXT_FILE_CANDIDATES, collectContextFiles } from "./context-files";
 import { createCopyTool } from "./copy";
 import { createEditTool } from "./edit";
@@ -47,6 +48,24 @@ const CWD_PARAM = {
 	type: "string",
 	description:
 		"Directory that relative paths resolve against (defaults to the working directory shown in your context), e.g. a worktree or subdirectory. Writes stay confined to the working directory regardless.",
+} as const;
+
+const SCOPE_PATH_PARAM = {
+	type: "string",
+	description:
+		"Optional subdirectory or file to scope the scan to (relative to cwd if not absolute). Defaults to the whole working directory.",
+} as const;
+
+const SCOPE_PATHS_PARAM = {
+	type: "array",
+	items: { type: "string" },
+	description:
+		"Several directories and/or files to scan in one call (combined with path; each file is reported once).",
+} as const;
+
+const MAX_RESULTS_PARAM = {
+	type: "number",
+	description: "Maximum hits to return (default 200, capped at 1000).",
 } as const;
 
 export function buildToolSet({
@@ -129,6 +148,65 @@ export function buildToolSet({
 							description:
 								"Directory that path resolves against and must stay inside (defaults to the working directory shown in your context), e.g. a worktree.",
 						},
+					},
+				},
+			},
+		},
+		{
+			type: "function",
+			function: {
+				name: TOOL_NAMES.findSymbol,
+				description:
+					"Find a symbol's definitions and references with tree-sitter across supported source files (TypeScript/JavaScript, Python, Go, Rust, Ruby, Java, Kotlin, C, C++, Swift, shell) under the working directory. Each hit is path:line:hash:kind:preview, where kind is definition or reference and line:hash feeds boundless_edit directly. Matches identifiers only, never comments or strings. Skips vendor/vcs dirs and binary files; results are capped.",
+				parameters: {
+					type: "object",
+					required: ["symbol"],
+					properties: {
+						symbol: { type: "string", description: "Identifier to find (exact match by default)." },
+						path: SCOPE_PATH_PARAM,
+						paths: SCOPE_PATHS_PARAM,
+						cwd: CWD_PARAM,
+						kind: {
+							type: "string",
+							enum: ["all", "definition", "reference"],
+							description: 'Which hits to return (default "all").',
+						},
+						case_insensitive: {
+							type: "boolean",
+							description: "Match the symbol case-insensitively (default false).",
+						},
+						prefix: {
+							type: "boolean",
+							description: "Match identifiers that start with symbol (default false).",
+						},
+						max_results: MAX_RESULTS_PARAM,
+					},
+				},
+			},
+		},
+		{
+			type: "function",
+			function: {
+				name: TOOL_NAMES.astQuery,
+				description:
+					'Run a structural tree-sitter query over supported source files under the working directory. query is a preset (imports, exports, functions, classes, calls), one or more node types (e.g. "call_expression"), or an S-expression with @captures (e.g. "(call_expression function: (identifier) @fn)"). Each hit is path:line:hash:kind:preview, where kind is the node type or capture name and line:hash feeds boundless_edit directly. Invalid queries return an error.',
+				parameters: {
+					type: "object",
+					required: ["query"],
+					properties: {
+						query: {
+							type: "string",
+							description: "Preset name, node type(s), or tree-sitter S-expression query.",
+						},
+						path: SCOPE_PATH_PARAM,
+						paths: SCOPE_PATHS_PARAM,
+						cwd: CWD_PARAM,
+						language: {
+							type: "string",
+							description:
+								"Restrict to one language: typescript, tsx, javascript, python, go, rust, ruby, java, kotlin, c, cpp, swift, bash.",
+						},
+						max_results: MAX_RESULTS_PARAM,
 					},
 				},
 			},
@@ -368,6 +446,8 @@ export function buildToolSet({
 		createEditTool(hostname, sandbox, contextFiles ?? CONTEXT_FILE_CANDIDATES),
 	);
 	handlers.set(TOOL_NAMES.search, createSearchTool(hostname));
+	handlers.set(TOOL_NAMES.findSymbol, createFindSymbolTool(hostname));
+	handlers.set(TOOL_NAMES.astQuery, createAstQueryTool(hostname));
 	handlers.set(
 		resolvedShell.toolName,
 		createBashTool(hostname, resolvedShell, sandbox, logger, undefined, tracker),

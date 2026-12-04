@@ -22,8 +22,8 @@ describe("buildToolSet", () => {
 	it("returns core tools with correct structure", () => {
 		const { tools, handlers } = buildToolSet({ hostname: "localhost" });
 
-		// Should have exactly 8 core tools (read, structure, write, edit, shell, copy, processes, search)
-		expect(tools).toHaveLength(8);
+		// Should have exactly 10 core tools (read, structure, find_symbol, ast_query, write, edit, shell, copy, processes, search)
+		expect(tools).toHaveLength(10);
 
 		// Check tool names
 		const toolNames = tools.map((t) => t.function.name);
@@ -35,9 +35,11 @@ describe("buildToolSet", () => {
 		expect(toolNames).toContain("boundless_copy");
 		expect(toolNames).toContain("boundless_processes");
 		expect(toolNames).toContain("boundless_search");
+		expect(toolNames).toContain("boundless_find_symbol");
+		expect(toolNames).toContain("boundless_ast_query");
 
 		// Check handlers exist
-		expect(handlers.size).toBe(8);
+		expect(handlers.size).toBe(10);
 		expect(handlers.has("boundless_read")).toBe(true);
 		expect(handlers.has("boundless_read_structure")).toBe(true);
 		expect(handlers.has("boundless_write")).toBe(true);
@@ -205,8 +207,8 @@ describe("buildToolSet", () => {
 
 		const { tools, handlers } = buildToolSet({ hostname: "localhost", mcpTools });
 
-		// Should have 8 core + 1 MCP tool
-		expect(tools).toHaveLength(9);
+		// Should have 10 core + 1 MCP tool
+		expect(tools).toHaveLength(11);
 
 		// Check MCP tool name
 		const coreNames = [
@@ -218,6 +220,8 @@ describe("buildToolSet", () => {
 			"boundless_copy",
 			"boundless_processes",
 			"boundless_search",
+			"boundless_find_symbol",
+			"boundless_ast_query",
 		];
 		const mcpToolName = tools.find((t) => !coreNames.includes(t.function.name));
 		expect(mcpToolName?.function.name).toBe("boundless_mcp_github_list_repos");
@@ -257,8 +261,8 @@ describe("buildToolSet", () => {
 
 		const { tools } = buildToolSet({ hostname: "localhost", mcpTools });
 
-		// Should have 8 core + 1 MCP tool (no collision)
-		expect(tools).toHaveLength(9);
+		// Should have 10 core + 1 MCP tool (no collision)
+		expect(tools).toHaveLength(11);
 
 		// MCP tool should be present
 		expect(tools.find((t) => t.function.name === "boundless_mcp_testserver_test")).toBeDefined();
@@ -315,8 +319,8 @@ describe("buildToolSet", () => {
 
 		const { tools } = buildToolSet({ hostname: "localhost", mcpTools });
 
-		// Should have 8 core tools only (both MCP servers rejected due to collision)
-		expect(tools).toHaveLength(8);
+		// Should have 10 core tools only (both MCP servers rejected due to collision)
+		expect(tools).toHaveLength(10);
 
 		// Verify the colliding tools are NOT present
 		expect(tools.find((t) => t.function.name === "boundless_mcp_a_b_read")).toBeUndefined();
@@ -377,8 +381,8 @@ describe("buildToolSet", () => {
 
 		const { tools } = buildToolSet({ hostname: "localhost", mcpTools });
 
-		// Should have 8 core + 3 MCP tools
-		expect(tools).toHaveLength(11);
+		// Should have 10 core + 3 MCP tools
+		expect(tools).toHaveLength(13);
 
 		// All MCP tools should be present
 		expect(tools.find((t) => t.function.name === "boundless_mcp_github_list_repos")).toBeDefined();
@@ -436,8 +440,8 @@ describe("buildToolSet", () => {
 
 		const { tools, handlers } = buildToolSet({ hostname: "localhost", mcpTools });
 
-		// Should have 8 core + 2 MCP tools
-		expect(tools).toHaveLength(10);
+		// Should have 10 core + 2 MCP tools
+		expect(tools).toHaveLength(12);
 
 		// Check both MCP tools present
 		expect(tools.find((t) => t.function.name === "boundless_mcp_github_list_repos")).toBeDefined();
@@ -488,8 +492,8 @@ describe("buildToolSet", () => {
 
 		const { tools } = buildToolSet({ hostname: "localhost", mcpTools });
 
-		// Should have 8 core + 2 MCP tools (delete excluded)
-		expect(tools).toHaveLength(10);
+		// Should have 10 core + 2 MCP tools (delete excluded)
+		expect(tools).toHaveLength(12);
 
 		// Check allowed tools are present
 		expect(tools.find((t) => t.function.name === "boundless_mcp_fileserver_read")).toBeDefined();
@@ -714,8 +718,8 @@ describe("buildToolSet", () => {
 
 		const { tools, handlers } = buildToolSet({ hostname: "localhost", mcpTools, confirmFn });
 
-		// Should have 8 core + 2 MCP tools (delete excluded)
-		expect(tools).toHaveLength(10);
+		// Should have 10 core + 2 MCP tools (delete excluded)
+		expect(tools).toHaveLength(12);
 
 		// read should exist without confirmation
 		expect(tools.find((t) => t.function.name === "boundless_mcp_admin_read")).toBeDefined();
