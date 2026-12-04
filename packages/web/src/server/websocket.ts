@@ -56,10 +56,12 @@ import {
 	DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION,
 	extractTraceContext,
 	formatFileAttachment,
+	getBuildInfo,
 	getTraceExporter,
 	reExportSpans,
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
+	SESSION_WELCOME_FRAME,
 } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import type { ServerWebSocket } from "bun";
@@ -2142,6 +2144,16 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				JSON.stringify({
 					type: SESSION_CAPABILITIES_FRAME,
 					capabilities: [SESSION_CAPABILITY_FROZEN_SESSION_PROMPT],
+				}),
+			);
+			// Daemon build identity (#344): a client that reconnects to a different
+			// build after an upgrade re-execs itself between turns.
+			const build = getBuildInfo();
+			ws.send(
+				JSON.stringify({
+					type: SESSION_WELCOME_FRAME,
+					version: build.version,
+					commit_hash: build.commitHash,
 				}),
 			);
 		},

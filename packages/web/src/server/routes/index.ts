@@ -24,6 +24,7 @@ import { createOauthMcpRoutes, type OauthMcpResolverBridge } from "./oauth-mcp";
 import { createOAuthProvidersRoutes, type OAuthProvidersDeps } from "./oauth-providers";
 import { createPersonaRoutes } from "./persona";
 import { createResponsesRoutes } from "./responses";
+import { createRolloutRoutes } from "./rollout";
 import { createRoutingRoutes } from "./routing";
 import { createRssFeedsRoutes } from "./rss";
 import { createSandboxRoutes } from "./sandbox";
@@ -216,6 +217,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		sandbox: createSandboxRoutes(clusterFs ?? null),
 		persona: createPersonaRoutes(db),
 		agentName: createAgentNameRoutes(db),
+		rollout: createRolloutRoutes(db),
 		responses: createResponsesRoutes(
 			db,
 			modelRouter ?? null,
@@ -265,6 +267,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/sandbox", routes.sandbox)
 		.route("/api/persona", routes.persona)
 		.route("/api/agent-name", routes.agentName)
+		.route("/api/rollout", routes.rollout)
 		.route("/api/routing", routes.routing)
 		.route("/api/oauth/providers", routes.oauthProviders)
 		.route("/v1/responses", routes.responses)

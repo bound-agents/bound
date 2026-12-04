@@ -84,6 +84,7 @@ COMMANDS:
   webhook rotate-secret <name>  Rotate webhook secret
   task update <id>           Update a task's history, model, or alert threshold
   db vacuum                  Run VACUUM to reclaim disk space
+  rollout status|set|clear|resume  Staged cluster rollout of daemon upgrades
   --help                     Show this help message
   --version                  Print the release version, commit, and build time (-V)
 
@@ -254,6 +255,7 @@ const FAMILY_USAGE = {
 	task: "Usage: boundctl task update <id> [--no-history|--history] [--model <id>] [--alert-threshold <n>]",
 	db: "Usage: boundctl db vacuum",
 	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
+	rollout: "Usage: boundctl rollout {status|set <version>|clear|resume}",
 } as const;
 
 /**
@@ -859,6 +861,106 @@ const dbRoutes = buildRouteMap({
 	},
 });
 
+// ---------------------------------------------------------------------------
+// Staged rollout (#344)
+// ---------------------------------------------------------------------------
+
+const rolloutRoutes = buildRouteMap({
+	docs: { brief: "Staged cluster rollout of daemon upgrades", hideRoute: HIDE_UNKNOWN },
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		status: buildCommand({
+			docs: { brief: "Show the rollout target, canary order, per-host state, and any halt" },
+			parameters: {
+				flags: { json: booleanFlag("Print the status as JSON"), dataDir: dataDirFlag },
+			},
+			async func(this: CliContext, flags: { json: boolean; dataDir: string }) {
+				const { runRolloutStatus } = await import("./commands/rollout.js");
+				exitWith(
+					this,
+					await withDb(this.io, flags.dataDir, "rollout status", (db) =>
+						runRolloutStatus(db, this.io, flags.json),
+					),
+				);
+			},
+		}),
+		set: buildCommand({
+			docs: { brief: "Set the release every host upgrades to (resets any halt)" },
+			parameters: {
+				flags: {
+					artifactUrlTemplate: stringFlag(
+						"Per-asset URL template ({asset}, {tag}, {version}); default GitHub releases",
+						"url",
+					),
+					sha256sumsUrl: stringFlag("SHA256SUMS URL; default the GitHub release asset", "url"),
+					sha256sumsSigUrl: stringFlag("Detached ML-DSA-87 signature over SHA256SUMS", "url"),
+					signingPublicKey: stringFlag("Base64 SPKI ML-DSA-87 public key", "key"),
+					hubFirst: booleanFlag("Upgrade the hub before the spokes"),
+					repo: stringFlag("GitHub owner/repo for the default URLs", "owner/repo"),
+					dataDir: dataDirFlag,
+				},
+				positional: optionalPositional("version", "Release version, e.g. v0.0.280"),
+			},
+			async func(
+				this: CliContext,
+				flags: {
+					artifactUrlTemplate?: string;
+					sha256sumsUrl?: string;
+					sha256sumsSigUrl?: string;
+					signingPublicKey?: string;
+					hubFirst: boolean;
+					repo?: string;
+					dataDir: string;
+				},
+				version?: string,
+			) {
+				if (!version) {
+					this.io.error("Error: version is required. Usage: boundctl rollout set <version>");
+					return exitWith(this, 1);
+				}
+				const { runRolloutSet } = await import("./commands/rollout.js");
+				const { dataDir, ...rest } = flags;
+				exitWith(
+					this,
+					await withDb(this.io, dataDir, "rollout set", (db) =>
+						runRolloutSet(db, this.io, { ...rest, version }),
+					),
+				);
+			},
+		}),
+		clear: buildCommand({
+			docs: { brief: "Clear the rollout target, halt, and per-host statuses" },
+			parameters: { flags: { dataDir: dataDirFlag } },
+			async func(this: CliContext, flags: DataDirFlags) {
+				const { runRolloutClear } = await import("./commands/rollout.js");
+				exitWith(
+					this,
+					await withDb(this.io, flags.dataDir, "rollout clear", (db) =>
+						runRolloutClear(db, this.io),
+					),
+				);
+			},
+		}),
+		resume: buildCommand({
+			docs: { brief: "Lift a halt and retry the same target" },
+			parameters: { flags: { dataDir: dataDirFlag } },
+			async func(this: CliContext, flags: DataDirFlags) {
+				const { runRolloutResume } = await import("./commands/rollout.js");
+				exitWith(
+					this,
+					await withDb(this.io, flags.dataDir, "rollout resume", (db) =>
+						runRolloutResume(db, this.io),
+					),
+				);
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({ dataDir: dataDirFlag }, (io, input) => {
+			io.error(`Unknown rollout subcommand: ${input}`);
+			io.error(FAMILY_USAGE.rollout);
+		}),
+	},
+});
+
 const app = buildApplication<CliContext>(
 	buildRouteMap({
 		docs: { brief: "Bound orchestrator management CLI" },
@@ -882,6 +984,7 @@ const app = buildApplication<CliContext>(
 			webhook: webhookRoutes,
 			task: taskRoutes,
 			db: dbRoutes,
+			rollout: rolloutRoutes,
 		},
 	}),
 	{

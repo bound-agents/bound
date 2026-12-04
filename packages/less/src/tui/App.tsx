@@ -14,6 +14,7 @@ import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
 import { transitionThread } from "../session/transition";
+import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { checkLowboxAvailable } from "../tools/lowbox-runtime";
 import { checkSandboxAvailable } from "../tools/sandbox";
 import { SandboxOverrideStore } from "../tools/sandbox-override";
@@ -123,6 +124,11 @@ export interface AppProps {
 	sandboxOverrides?: SandboxOverrideStore;
 	/** Opt-in fullscreen mode (`--fullscreen`, #322): alternate screen + app-owned viewport. */
 	fullscreen?: boolean;
+	/**
+	 * Called once, between turns, after the daemon reconnects on a different
+	 * build (#344). boundless.tsx unmounts and re-execs itself with `--attach`.
+	 */
+	onDaemonUpgraded?: () => void;
 }
 
 /**
@@ -151,6 +157,7 @@ export function App({
 	sandbox,
 	sandboxOverrides: providedSandboxOverrides,
 	fullscreen = false,
+	onDaemonUpgraded,
 }: AppProps): React.ReactElement {
 	// Callers that don't wire the store (tests, embedded renders) get a private
 	// session-scoped one, so `/sandbox` still works and the tool path still reads
@@ -327,6 +334,34 @@ export function App({
 			client.off("llm:rate_limit_park_cleared", onCleared);
 		};
 	}, [client, state.threadId]);
+
+	// #344: the daemon came back on a different build. Re-exec between turns so
+	// this client's tool schemas match the upgraded daemon.
+	const upgradeGateRef = useRef<UpgradeReexecGate | null>(null);
+	if (upgradeGateRef.current === null && onDaemonUpgraded) {
+		upgradeGateRef.current = new UpgradeReexecGate(onDaemonUpgraded);
+	}
+	useEffect(() => {
+		if (!client) return;
+		const handler = (data: unknown) => {
+			const change = data as { current?: { version?: unknown } };
+			const version =
+				typeof change.current?.version === "string" ? change.current.version : "a new build";
+			dispatch({
+				type: "SET_BANNER",
+				message: `Daemon upgraded to ${version}; boundless restarts after the current turn.`,
+				bannerType: "info",
+			});
+			upgradeGateRef.current?.noteDaemonUpgraded();
+		};
+		client.on("daemon:version_changed", handler);
+		return () => {
+			client.off("daemon:version_changed", handler);
+		};
+	}, [client]);
+	useEffect(() => {
+		upgradeGateRef.current?.setTurnActive(isProcessing || inFlightTools.size > 0);
+	}, [isProcessing, inFlightTools]);
 
 	// One-time sandbox availability probe, so `/sandbox` can report a passthrough
 	// host (mxc/lowbox can't contain here) and explain that `/sandbox allow` has no

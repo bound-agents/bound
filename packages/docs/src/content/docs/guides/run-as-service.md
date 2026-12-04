@@ -124,6 +124,64 @@ move each `.prev` file over its binary and run `bound service restart`.
 `--repo owner/repo` installs from a fork's releases. Upgrade requires the compiled binary,
 because it replaces the file at its own path, and it is not available on Windows.
 
+For a mirror, pass `--artifact-url-template` and `--sha256sums-url`; add `--sha256sums-sig-url`
+and `--signing-public-key` to require an ML-DSA-87 signature over `SHA256SUMS`. See
+[`bound service`](/bound/guides/cli-operations/#bound-service) for the flags.
+
+## Roll out a release across the cluster
+
+`boundctl rollout set v0.0.280` upgrades every host in the cluster, one at a time: spokes first in
+`site_id` order, the hub last (or first with `--hub-first`). Each host's daemon runs a reconciler
+that starts its own upgrade once every host before it reports `upgraded` for the target. Watch progress with
+`boundctl rollout status`; the commands are listed under
+[`boundctl rollout`](/bound/guides/cli-operations/#roll-out-a-release-across-the-cluster).
+
+When it is a host's turn, its daemon starts `bound service upgrade` as a detached process with the
+target's URLs and `--outcome-file <data_dir>/rollout-outcome.json`. The upgrade runs the steps
+above, so the host needs the compiled binary under `bound service install`. Its output goes to
+`<data_dir>/rollout-upgrade.log`. The new daemon boots before the upgrade finishes its stability
+watch, so the host stays `upgrading` and the next host keeps waiting until the outcome file lands.
+The daemon running at that point reads it: the new daemon records `upgraded` on an `ok: true`
+outcome for the target, and the old daemon after a rollback writes the halt and files the
+advisory. A host that runs `bound` from source halts the rollout with that reason instead.
+
+### Hosts that cannot replace their own binary
+
+A hub in a container cannot swap its image from inside. Set `BOUND_ROLLOUT_HOOK` in the daemon's
+environment to a shell command (`/bin/sh -c`; `cmd /c` on Windows), and the reconciler runs it
+instead of `bound service upgrade`. The hook receives the target in its environment:
+
+| Variable | Value |
+| --- | --- |
+| `BOUND_ROLLOUT_VERSION` | `0.0.280` |
+| `BOUND_ROLLOUT_TAG` | `v0.0.280` |
+| `BOUND_ROLLOUT_ARTIFACT_URL_TEMPLATE` | The target's per-asset URL template |
+| `BOUND_ROLLOUT_SHA256SUMS_URL` | The target's `SHA256SUMS` URL |
+| `BOUND_ROLLOUT_SHA256SUMS_SIG_URL` | The signature URL, or empty |
+| `BOUND_ROLLOUT_SIGNING_PUBLIC_KEY` | The ML-DSA-87 key, or empty |
+| `BOUND_ROLLOUT_OUTCOME_FILE` | Where the hook must write its outcome for the next daemon |
+
+A non-zero exit halts the rollout with the hook's last output lines as the error. A zero exit
+records nothing: the hook must write `{"version": "0.0.280", "ok": true}` (or `"ok": false` with an
+`"error"`) to `BOUND_ROLLOUT_OUTCOME_FILE` once the new daemon has proven stable, or once the
+upgrade failed. Until that file appears the host stays `upgrading` and no later host starts; an
+attempt with no outcome after 30 minutes halts the rollout. A hook that recreates the container
+ends the daemon that ran it, so it has to hand the work to something that outlives the container
+and keep the outcome file on a volume the new container mounts at the same path. For example, with
+the host's Docker socket and `/srv/bound` mounted into the container:
+
+```bash
+BOUND_ROLLOUT_HOOK='docker run -d --rm -v /var/run/docker.sock:/var/run/docker.sock -v /srv/bound:/srv/bound -e BOUND_ROLLOUT_TAG -e BOUND_ROLLOUT_VERSION -e BOUND_ROLLOUT_OUTCOME_FILE docker:cli sh /srv/bound/upgrade.sh'
+```
+
+where `upgrade.sh` pulls `ghcr.io/example/bound:$BOUND_ROLLOUT_TAG`, runs
+`docker compose -f /srv/bound/compose.yml up -d --no-deps bound`, waits for the new container to
+stay healthy, and writes the outcome (rolling back to the previous image and writing `"ok": false`
+if it does not).
+
+The image must stamp the release version into the build, because the gate compares
+`hosts.version`; a source-built `dev` image never matches a target.
+
 ## Read the logs
 
 The service writes two logs:

@@ -14,7 +14,9 @@ class MockWebSocket {
 
 	send(message: string | Buffer) {
 		const parsed = typeof message === "string" ? JSON.parse(message) : message;
-		if ((parsed as { type?: unknown })?.type === "session:capabilities") {
+		const frameType = (parsed as { type?: unknown })?.type;
+		if (frameType === "session:welcome") return;
+		if (frameType === "session:capabilities") {
 			this.capabilityFrames.push(parsed);
 			return;
 		}

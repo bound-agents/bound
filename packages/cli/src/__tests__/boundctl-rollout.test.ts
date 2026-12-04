@@ -1,0 +1,129 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { applySchema, haltRollout, readRolloutSnapshot } from "@bound/core";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { type CliIO, main } from "../boundctl-main";
+import { buildRolloutTarget, formatRolloutView } from "../commands/rollout";
+
+const SITE_ID = "site-rollout-ctl";
+
+function captureIO(): { io: CliIO; logs: string[]; errors: string[] } {
+	const logs: string[] = [];
+	const errors: string[] = [];
+	return { io: { log: (m) => logs.push(m), error: (m) => errors.push(m) }, logs, errors };
+}
+
+describe("boundctl rollout (#344)", () => {
+	let dataDir: string;
+	const open = () => new Database(join(dataDir, "bound.db"));
+
+	beforeEach(() => {
+		dataDir = mkdtempSync(join(tmpdir(), "boundctl-rollout-"));
+		const db = open();
+		applySchema(db);
+		db.query("INSERT INTO host_meta (key, value) VALUES ('site_id', ?)").run(SITE_ID);
+		db.close();
+	});
+	afterEach(() => cleanupTmpDirSync(dataDir));
+
+	it("sets a target with GitHub defaults, reports status, then clears it", async () => {
+		const set = captureIO();
+		expect(
+			await main(["rollout", "set", "v0.0.280", "--hub-first", "--data-dir", dataDir], set.io),
+		).toBe(0);
+		let db = open();
+		const target = readRolloutSnapshot(db).target;
+		db.close();
+		expect(target?.version).toBe("0.0.280");
+		expect(target?.hub_first).toBe(true);
+		expect(target?.sha256sums_url).toBe(
+			"https://github.com/bound-agents/bound/releases/download/v0.0.280/SHA256SUMS",
+		);
+		expect(target?.artifact_url_template).toBe(
+			"https://github.com/bound-agents/bound/releases/download/{tag}/{asset}",
+		);
+
+		const status = captureIO();
+		expect(await main(["rollout", "status", "--data-dir", dataDir], status.io)).toBe(0);
+		expect(status.logs[0]).toBe("Target:   0.0.280 (hub first)");
+
+		const json = captureIO();
+		expect(await main(["rollout", "status", "--json", "--data-dir", dataDir], json.io)).toBe(0);
+		expect(JSON.parse(json.logs[0] ?? "{}").target.version).toBe("0.0.280");
+
+		expect(await main(["rollout", "clear", "--data-dir", dataDir], captureIO().io)).toBe(0);
+		db = open();
+		expect(readRolloutSnapshot(db).target).toBeNull();
+		db.close();
+	});
+
+	it("exits 2 on status while halted and resume lifts the halt", async () => {
+		await main(["rollout", "set", "0.0.280", "--data-dir", dataDir], captureIO().io);
+		const db = open();
+		haltRollout(
+			db,
+			{
+				site_id: "site-b",
+				host_name: "spoke-b",
+				version: "0.0.280",
+				error: "preflight failed",
+				halted_at: new Date().toISOString(),
+			},
+			"site-b",
+		);
+		db.close();
+		const status = captureIO();
+		expect(await main(["rollout", "status", "--data-dir", dataDir], status.io)).toBe(2);
+		expect(status.logs.some((l) => l.startsWith("HALTED:   spoke-b"))).toBe(true);
+		const resume = captureIO();
+		expect(await main(["rollout", "resume", "--data-dir", dataDir], resume.io)).toBe(0);
+		expect(resume.logs[0]).toContain("Halt lifted");
+		expect(await main(["rollout", "status", "--data-dir", dataDir], captureIO().io)).toBe(0);
+	});
+
+	it("rejects a half-configured signature, a missing version, and unknown subcommands", async () => {
+		const half = captureIO();
+		expect(
+			await main(
+				["rollout", "set", "0.0.280", "--signing-public-key", "AAAA", "--data-dir", dataDir],
+				half.io,
+			),
+		).toBe(1);
+		expect(half.errors[0]).toContain("go together");
+		const missing = captureIO();
+		expect(await main(["rollout", "set", "--data-dir", dataDir], missing.io)).toBe(1);
+		const unknown = captureIO();
+		expect(await main(["rollout", "bogus"], unknown.io)).toBe(1);
+		expect(unknown.errors.join("\n")).toContain("Usage: boundctl rollout");
+		const bare = captureIO();
+		expect(await main(["rollout"], bare.io)).toBe(1);
+	});
+
+	it("formats an empty view and honours explicit URLs", () => {
+		expect(formatRolloutView({ target: null, halt: null, hosts: [] })).toEqual([
+			"No rollout target is set.",
+		]);
+		const t = buildRolloutTarget(
+			{
+				version: "0.0.281",
+				artifactUrlTemplate: "https://mirror/{version}/{asset}",
+				sha256sumsUrl: "https://mirror/0.0.281/SHA256SUMS",
+				sha256sumsSigUrl: "https://mirror/0.0.281/SHA256SUMS.sig",
+				signingPublicKey: "AAAA",
+				hubFirst: false,
+			},
+			new Date("2026-12-04T10:00:00.000Z"),
+		);
+		expect(t).toEqual({
+			version: "0.0.281",
+			artifact_url_template: "https://mirror/{version}/{asset}",
+			sha256sums_url: "https://mirror/0.0.281/SHA256SUMS",
+			sha256sums_sig_url: "https://mirror/0.0.281/SHA256SUMS.sig",
+			signing_public_key: "AAAA",
+			set_at: "2026-12-04T10:00:00.000Z",
+		});
+	});
+});

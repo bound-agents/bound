@@ -25,6 +25,34 @@
 	let advisoryCount = $state({ red: 0, yellow: 0 });
 	let advisoryPollInterval: ReturnType<typeof setInterval> | null = null;
 
+	// Staged rollout (#344): a compact line while a target or halt is live.
+	let rollout = $state<{ text: string; halted: boolean; title: string } | null>(null);
+
+	async function loadRollout(): Promise<void> {
+		try {
+			const view = await client.getRollout();
+			if (view.target === null && view.halt === null) {
+				rollout = null;
+				return;
+			}
+			const done = view.hosts.filter((h) => h.state === "upgraded").length;
+			const version = view.target?.version ?? view.halt?.version ?? "?";
+			rollout = view.halt
+				? {
+						text: `Rollout ${version} halted on ${view.halt.host_name}`,
+						halted: true,
+						title: view.halt.error,
+					}
+				: {
+						text: `Rollout ${version} · ${done}/${view.hosts.length}`,
+						halted: false,
+						title: view.hosts.map((h) => `${h.host_name}: ${h.state}`).join("\n"),
+					};
+		} catch {
+			// Ignore rollout fetch errors
+		}
+	}
+
 	async function loadAdvisoryCount(): Promise<void> {
 		try {
 			const data = await client.countAdvisories();
@@ -65,7 +93,11 @@
 
 		window.addEventListener("hashchange", onHashChange);
 		loadAdvisoryCount();
-		advisoryPollInterval = setInterval(loadAdvisoryCount, 10000);
+		loadRollout();
+		advisoryPollInterval = setInterval(() => {
+			loadAdvisoryCount();
+			loadRollout();
+		}, 10000);
 	});
 
 	onDestroy(() => {
@@ -111,6 +143,12 @@
 	</nav>
 
 	<div class="spacer"></div>
+
+	{#if rollout}
+		<div class="rollout" class:rollout-halted={rollout.halted} title={rollout.title}>
+			{rollout.text}
+		</div>
+	{/if}
 
 	<div class="clock">
 		<div class="clock-kicker">Local time · {tz}</div>
@@ -248,6 +286,23 @@
 
 	.spacer {
 		flex: 1;
+	}
+
+	.rollout {
+		padding: 4px 10px;
+		margin: 0 12px;
+		border: 1px solid var(--ink);
+		font-family: var(--font-mono);
+		font-size: 11px;
+		letter-spacing: 0.04em;
+		color: var(--ink);
+		white-space: nowrap;
+	}
+
+	.rollout-halted {
+		background: var(--accent);
+		border-color: var(--accent);
+		color: #fff;
 	}
 
 	.clock {

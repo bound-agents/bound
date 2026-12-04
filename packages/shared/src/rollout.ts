@@ -1,0 +1,251 @@
+/**
+ * Cluster-wide staged rollout (#344): the synced `cluster_config` records that
+ * drive it and the pure functions every host evaluates over them.
+ *
+ * - `release.target` names the version every host should run, where its
+ *   artifacts and `SHA256SUMS` live, and (optionally) an ML-DSA-87 key that
+ *   signs `SHA256SUMS`.
+ * - `release.halt` records the first host whose upgrade failed. While it is
+ *   live no further host upgrades.
+ * - `release.status:<site_id>` records each host's own progress. A host is
+ *   `upgraded` only once its upgrade reported success for the target, after
+ *   the post-restart stability watch, not when the new daemon first boots.
+ *
+ * Hosts upgrade one at a time in canary order: spokes in lexical `site_id`
+ * order, then the hub (or the hub first when the target sets `hub_first`).
+ */
+
+import { z } from "zod";
+
+export const RELEASE_TARGET_KEY = "release.target";
+export const RELEASE_HALT_KEY = "release.halt";
+export const RELEASE_STATUS_KEY_PREFIX = "release.status:";
+
+/** The `cluster_config` key holding one host's rollout status. */
+export function releaseStatusKey(siteId: string): string {
+	return `${RELEASE_STATUS_KEY_PREFIX}${siteId}`;
+}
+
+const nonEmpty = z.string().min(1);
+
+export const releaseTargetSchema = z
+	.object({
+		/** Release version, `0.0.280` or `v0.0.280`; compared without the `v`. */
+		version: nonEmpty,
+		/** Per-asset download URL; `{asset}`, `{tag}` and `{version}` are substituted. */
+		artifact_url_template: nonEmpty,
+		sha256sums_url: nonEmpty,
+		/** Detached ML-DSA-87 signature over the exact `SHA256SUMS` bytes. */
+		sha256sums_sig_url: nonEmpty.optional(),
+		/** Base64 SPKI ML-DSA-87 public key that verifies `sha256sums_sig_url`. */
+		signing_public_key: nonEmpty.optional(),
+		/** Upgrade the hub before the spokes. */
+		hub_first: z.boolean().optional(),
+		/** ISO 8601 time the target was set; gates `online_at` of upgraded hosts. */
+		set_at: nonEmpty,
+	})
+	.strict()
+	.refine((t) => (t.sha256sums_sig_url === undefined) === (t.signing_public_key === undefined), {
+		message: "sha256sums_sig_url and signing_public_key must be set together",
+	});
+export type ReleaseTarget = z.infer<typeof releaseTargetSchema>;
+
+export const releaseHaltSchema = z
+	.object({
+		site_id: nonEmpty,
+		host_name: nonEmpty,
+		version: nonEmpty,
+		error: z.string(),
+		halted_at: nonEmpty,
+	})
+	.strict();
+export type ReleaseHalt = z.infer<typeof releaseHaltSchema>;
+
+export const releaseHostStatusSchema = z
+	.object({
+		site_id: nonEmpty,
+		version: nonEmpty,
+		state: z.enum(["upgrading", "upgraded", "failed"]),
+		at: nonEmpty,
+		error: z.string().optional(),
+	})
+	.strict();
+export type ReleaseHostStatus = z.infer<typeof releaseHostStatusSchema>;
+
+/** Parses a stored JSON value against `schema`; null when absent, unparseable or invalid. */
+export function parseRolloutRecord<T>(
+	schema: z.ZodType<T>,
+	raw: string | null | undefined,
+): T | null {
+	if (raw === null || raw === undefined) return null;
+	let json: unknown;
+	try {
+		json = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	const parsed = schema.safeParse(json);
+	return parsed.success ? parsed.data : null;
+}
+
+/** `v0.0.280` and `0.0.280` name the same release. */
+export function bareVersion(version: string): string {
+	return version.startsWith("v") && /^v\d/.test(version) ? version.slice(1) : version;
+}
+
+export function versionsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+	if (!a || !b) return false;
+	return bareVersion(a) === bareVersion(b);
+}
+
+/** Substitutes `{asset}`, `{tag}` (`v`-prefixed) and `{version}` (bare) in an artifact URL template. */
+export function expandArtifactUrl(template: string, version: string, asset: string): string {
+	const bare = bareVersion(version);
+	return template
+		.replaceAll("{asset}", asset)
+		.replaceAll("{tag}", `v${bare}`)
+		.replaceAll("{version}", bare);
+}
+
+/** The `hosts` columns the rollout reads. */
+export interface RolloutHost {
+	site_id: string;
+	host_name: string;
+	version: string | null;
+	online_at: string | null;
+}
+
+/**
+ * Deterministic canary order: spokes in lexical `site_id` order, then the hub;
+ * the hub first instead when `hubFirst`. An unknown hub orders every host as a spoke.
+ */
+export function canaryOrder(
+	hosts: readonly RolloutHost[],
+	hubSiteId: string | null,
+	hubFirst = false,
+): RolloutHost[] {
+	const byId = (a: RolloutHost, b: RolloutHost) =>
+		a.site_id < b.site_id ? -1 : a.site_id > b.site_id ? 1 : 0;
+	const spokes = hosts.filter((h) => h.site_id !== hubSiteId).sort(byId);
+	const hub = hosts.filter((h) => h.site_id === hubSiteId);
+	return hubFirst ? [...hub, ...spokes] : [...spokes, ...hub];
+}
+
+/** True when a host runs the target and has come online since the target was set. */
+export function hostCompletedTarget(host: RolloutHost, target: ReleaseTarget): boolean {
+	if (!versionsMatch(host.version, target.version)) return false;
+	if (host.online_at === null) return false;
+	return Date.parse(host.online_at) >= Date.parse(target.set_at);
+}
+
+/** True when `status` records a finished, successful upgrade to the target. */
+export function statusUpgradedTo(
+	status: ReleaseHostStatus | undefined,
+	target: ReleaseTarget,
+): boolean {
+	return status?.state === "upgraded" && versionsMatch(status.version, target.version);
+}
+
+export type RolloutGate =
+	| { eligible: true }
+	| {
+			eligible: false;
+			reason: "no-target" | "halted" | "already-upgraded" | "waiting" | "unknown-host";
+			/** For `waiting`: the earlier host that has not finished yet. */
+			waitingOn?: string;
+	  };
+
+export interface RolloutGateInput {
+	target: ReleaseTarget | null;
+	halt: ReleaseHalt | null;
+	statuses: readonly ReleaseHostStatus[];
+	hosts: readonly RolloutHost[];
+	hubSiteId: string | null;
+	siteId: string;
+	/** This host's running version (authoritative over its possibly stale `hosts` row). */
+	localVersion: string;
+}
+
+/**
+ * Whether `siteId` may start its upgrade now: a target is set, no halt is
+ * live, this host does not already run the target, and every host before it
+ * in canary order runs the target, has come online since it was set, and has
+ * recorded `upgraded` for it. The status is what closes the stability window:
+ * a new daemon registers its version at boot, before the upgrade that started
+ * it has finished watching it, and a rollback inside that window must still
+ * stop the next host.
+ */
+export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
+	const { target, halt, statuses, hosts, hubSiteId, siteId, localVersion } = input;
+	if (target === null) return { eligible: false, reason: "no-target" };
+	if (halt !== null) return { eligible: false, reason: "halted" };
+	if (versionsMatch(localVersion, target.version)) {
+		return { eligible: false, reason: "already-upgraded" };
+	}
+	const order = canaryOrder(hosts, hubSiteId, target.hub_first === true);
+	const index = order.findIndex((h) => h.site_id === siteId);
+	if (index === -1) return { eligible: false, reason: "unknown-host" };
+	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
+	for (const prior of order.slice(0, index)) {
+		if (
+			!hostCompletedTarget(prior, target) ||
+			!statusUpgradedTo(statusBySite.get(prior.site_id), target)
+		) {
+			return { eligible: false, reason: "waiting", waitingOn: prior.site_id };
+		}
+	}
+	return { eligible: true };
+}
+
+export type RolloutHostState = "upgraded" | "pending" | "upgrading" | "halted";
+
+export interface RolloutHostView {
+	site_id: string;
+	host_name: string;
+	version: string | null;
+	online_at: string | null;
+	is_hub: boolean;
+	state: RolloutHostState;
+	error?: string;
+}
+
+export interface RolloutView {
+	target: ReleaseTarget | null;
+	halt: ReleaseHalt | null;
+	hosts: RolloutHostView[];
+}
+
+export interface RolloutViewInput {
+	target: ReleaseTarget | null;
+	halt: ReleaseHalt | null;
+	statuses: readonly ReleaseHostStatus[];
+	hosts: readonly RolloutHost[];
+	hubSiteId: string | null;
+}
+
+/** Per-host rollout state in canary order, for `boundctl rollout status` and `/api/rollout`. */
+export function computeRolloutView(input: RolloutViewInput): RolloutView {
+	const { target, halt, statuses, hosts, hubSiteId } = input;
+	const order = canaryOrder(hosts, hubSiteId, target?.hub_first === true);
+	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
+	const views = order.map((host): RolloutHostView => {
+		const base = {
+			site_id: host.site_id,
+			host_name: host.host_name,
+			version: host.version,
+			online_at: host.online_at,
+			is_hub: host.site_id === hubSiteId,
+		};
+		if (target === null) return { ...base, state: "pending" };
+		if (halt !== null && halt.site_id === host.site_id) {
+			return { ...base, state: "halted", error: halt.error };
+		}
+		const status = statusBySite.get(host.site_id);
+		if (statusUpgradedTo(status, target)) return { ...base, state: "upgraded" };
+		if (status && versionsMatch(status.version, target.version) && status.state === "upgrading") {
+			return { ...base, state: "upgrading" };
+		}
+		return { ...base, state: "pending" };
+	});
+	return { target, halt, hosts: views };
+}

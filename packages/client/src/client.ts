@@ -4,6 +4,8 @@ import type {
 	AdvisoryStatus,
 	AgentFile,
 	Message,
+	RolloutView,
+	SessionWelcome,
 	Skill,
 	SkillResponse,
 	Task,
@@ -12,6 +14,7 @@ import type {
 import {
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
+	SESSION_WELCOME_FRAME,
 } from "@bound/shared";
 import { counter, histogram } from "@bound/shared/telemetry-api";
 import { injectTraceContext } from "@bound/shared/trace-collector";
@@ -208,6 +211,9 @@ export class BoundClient {
 	 * Reset on every new socket: a reconnect may land on a different daemon build.
 	 */
 	private daemonCapabilities = new Set<string>();
+	/** The daemon build first seen on this client (`session:welcome`), and the latest. */
+	private initialDaemonBuild: SessionWelcome | null = null;
+	private latestDaemonBuild: SessionWelcome | null = null;
 	private _connectionState: ConnectionState = "disconnected";
 	/**
 	 * Long-lived tracing session for the current WS connection. Lazy-initialized
@@ -548,6 +554,16 @@ export class BoundClient {
 							message: String(err),
 						});
 					});
+				return;
+			}
+
+			// Daemon build identity (#344): pin the first build, flag a later change.
+			if (msg.type === SESSION_WELCOME_FRAME) {
+				const version = typeof msg.version === "string" ? msg.version : null;
+				const commitHash = typeof msg.commit_hash === "string" ? msg.commit_hash : null;
+				if (version !== null && commitHash !== null) {
+					this.noteDaemonBuild({ version, commit_hash: commitHash });
+				}
 				return;
 			}
 
@@ -1186,6 +1202,43 @@ export class BoundClient {
 			persona,
 			...(expectedModifiedAt ? { expected_modified_at: expectedModifiedAt } : {}),
 		});
+	}
+
+	/**
+	 * Records a `session:welcome` build. The first one seen pins the build this
+	 * client started against; a later one that differs means the daemon was
+	 * upgraded (#344) and emits `daemon:version_changed` with both builds.
+	 */
+	private noteDaemonBuild(build: SessionWelcome): void {
+		this.latestDaemonBuild = build;
+		if (this.initialDaemonBuild === null) {
+			this.initialDaemonBuild = build;
+			return;
+		}
+		if (this.daemonVersionChanged) {
+			this.emit("daemon:version_changed", {
+				previous: this.initialDaemonBuild,
+				current: build,
+			});
+		}
+	}
+
+	/** The daemon build on the current connection, from `session:welcome`, or null. */
+	get daemonBuild(): SessionWelcome | null {
+		return this.latestDaemonBuild;
+	}
+
+	/** True once a reconnect reached a daemon build other than the one this client started with. */
+	get daemonVersionChanged(): boolean {
+		const first = this.initialDaemonBuild;
+		const latest = this.latestDaemonBuild;
+		if (first === null || latest === null) return false;
+		return first.version !== latest.version || first.commit_hash !== latest.commit_hash;
+	}
+
+	/** Staged rollout status (#344): target, canary order with per-host state, and any halt. */
+	async getRollout(): Promise<RolloutView> {
+		return this.fetchJson("/api/rollout");
 	}
 
 	async getAgentName(): Promise<AgentNameResponse> {

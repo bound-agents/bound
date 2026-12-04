@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getOne, queryBuilder } from "../query-builder";
+import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /**
  * `cluster_config` is keyed by `key`, not `id`.
@@ -69,4 +69,20 @@ export function findClusterConfigKeyByKeyIncludingDeleted(
 	key: string,
 ): { key: string } | null {
 	return getOne(db, queryBuilder.selectFrom("cluster_config").select("key").where("key", "=", key));
+}
+
+/** Every LIVE cluster_config row whose key starts with `prefix`, ordered by key. */
+export function listClusterConfigEntriesByPrefix(
+	db: Database,
+	prefix: string,
+): Array<{ key: string; value: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("cluster_config")
+			.select(["key", "value"])
+			.where("key", "like", `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
+			.where("deleted", "=", 0)
+			.orderBy("key"),
+	).filter((row) => row.key.startsWith(prefix));
 }

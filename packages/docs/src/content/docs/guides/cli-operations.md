@@ -198,6 +198,11 @@ Notes on `upgrade`:
 | `--version TAG` | `latest` | Release tag to install. A bare `0.0.277` is read as `v0.0.277`. |
 | `--repo OWNER/REPO` | `bound-agents/bound` | GitHub repository whose releases to install |
 | `--readiness-timeout MS` | `30000` | How long the restart may take to report a respawned daemon |
+| `--artifact-url-template URL` | none | Download each binary from this URL instead of the GitHub API. `{asset}`, `{tag}` (`v0.0.280`), and `{version}` (`0.0.280`) are substituted. Needs `--sha256sums-url`. |
+| `--sha256sums-url URL` | none | `SHA256SUMS` location for `--artifact-url-template` |
+| `--sha256sums-sig-url URL` | none | Detached ML-DSA-87 signature over the exact `SHA256SUMS` bytes, raw or base64. Needs `--signing-public-key`. |
+| `--signing-public-key KEY` | none | Base64 SPKI ML-DSA-87 public key. A signature that does not verify fails the upgrade before any digest is trusted. |
+| `--outcome-file PATH` | none | Write `{ version, ok, error, finished_at }` as JSON when the upgrade ends. The staged rollout uses it. |
 
 - It requires the compiled `bound` binary and a running service whose `supervisor.json` names
   that binary. It supports `darwin-arm64`, `linux-amd64`, and `linux-arm64`.
@@ -587,6 +592,49 @@ boundctl task update ID [--no-history|--history] [--model ID] [--alert-threshold
 
 An empty `--model ""` value returns the task to the system default. Scheduling and lifecycle
 fields are not mutable through this command.
+
+### Roll out a release across the cluster
+
+```text
+boundctl rollout status [--json] [--data-dir DIR]
+boundctl rollout set <version> [--hub-first] [--artifact-url-template URL] [--sha256sums-url URL]
+    [--sha256sums-sig-url URL --signing-public-key KEY] [--repo OWNER/REPO] [--data-dir DIR]
+boundctl rollout resume [--data-dir DIR]
+boundctl rollout clear [--data-dir DIR]
+```
+
+`set` writes the synced `cluster_config['release.target']` row. Every host runs a rollout
+reconciler that reads it, and hosts upgrade one at a time in canary order: spokes in lexical
+`site_id` order, then the hub. `--hub-first` puts the hub first, for a release whose spokes need
+an endpoint only the new hub serves. A host starts only when every host before it reports the
+target in `hosts.version`, an `online_at` at or after the target's `set_at`, and
+`release.status:<site_id>` = `upgraded` for the target. A host records `upgraded` only after its
+upgrade writes an `ok: true` outcome, which happens after the post-restart stability watch, so a
+rollback inside that window still halts the rollout before the next host starts. Without URL flags,
+the target points at the GitHub release for `<version>` in `--repo` (default
+`bound-agents/bound`). `--sha256sums-sig-url` and `--signing-public-key` make every host verify
+an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest.
+
+A host whose upgrade fails (download, signature, digest, preflight, or a rollback after the
+swap) writes `cluster_config['release.halt']` with its site id, host name, version, error, and
+time, and files one `rollout` advisory. No later host starts while the halt is live.
+
+| Command | Effect |
+| --- | --- |
+| `status` | Prints the target, the canary order with each host's state (`upgraded`, `upgrading`, `pending`, `halted`), and the halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
+| `set` | Sets or replaces the target. Clears any halt and the per-host statuses, so the rollout restarts from the first host not yet on the target. |
+| `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
+| `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |
+
+The reconciler runs every 60 seconds; `BOUND_ROLLOUT_INTERVAL_MS` overrides it. An attempt that
+reports no outcome within 30 minutes counts as failed. The web UI top bar shows the target's
+progress, or the halt, while either is set. See
+[Run Bound as a service](/bound/guides/run-as-service/#roll-out-a-release-across-the-cluster)
+for how each host performs its upgrade.
+
+An attached `boundless` notices when its daemon comes back on a different build, waits for the
+current turn to finish, and re-execs itself with `--attach <thread-id>` so its tool schemas
+match the upgraded daemon.
 
 ### Reclaim database space
 

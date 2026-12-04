@@ -13,6 +13,8 @@ export type AdvisoryType =
 	| "memory"
 	| "model"
 	| "general"
+	// Staged rollout halted after a host failed to upgrade (#344).
+	| "rollout"
 	// Route-health advisories (#285, R-RT13): auth refresh failed (re-login
 	// required) and sustained non-refusal driver-bug 400s on a route.
 	| "route_auth_expired"
@@ -1461,6 +1463,20 @@ export type YardExecutionEvent = {
  * fields on it; a daemon that sends no frame is treated as advertising nothing.
  */
 export const SESSION_CAPABILITIES_FRAME = "session:capabilities";
+
+/**
+ * Daemon → client WebSocket frame (`session:welcome`) sent once when a client
+ * connection opens, carrying the daemon's release `version` and `commit_hash`.
+ * A client that reconnects to a different build learns the daemon was
+ * upgraded (#344) and can re-exec itself so its tool schemas match.
+ */
+export const SESSION_WELCOME_FRAME = "session:welcome";
+
+/** Payload of {@link SESSION_WELCOME_FRAME}. */
+export interface SessionWelcome {
+	version: string;
+	commit_hash: string;
+}
 
 /**
  * The daemon accepts `session:configure.frozenSessionPrompt` and places it in the

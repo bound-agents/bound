@@ -6,6 +6,7 @@
 export type { StartArgs } from "./bootstrap.js";
 export { buildMcpToolDefinitions } from "./mcp.js";
 
+import { rmSync } from "node:fs";
 import type { MCPServerConfig } from "@bound/agent";
 import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
@@ -543,6 +544,37 @@ async function bootNode(
 		logger: appContext.logger,
 	});
 	stack.defer(() => heartbeatHandle?.stop());
+
+	// Staged rollout (#344): one reconciler per host, driven by release.target.
+	{
+		const rollout = await import("../service/rollout.js");
+		const { getBuildInfo } = await import("@bound/shared");
+		const rolloutConfigDir = args.configDir || "config";
+		const rolloutDataDir = resolveDataDir(rolloutConfigDir);
+		const outcomeFile = rollout.rolloutOutcomePath(rolloutDataDir);
+		const rolloutHandle = rollout.startRolloutReconciler(
+			{
+				db: appContext.db,
+				siteId: appContext.siteId,
+				hostName: appContext.hostName,
+				localVersion: getBuildInfo().version,
+				now: () => new Date(),
+				launch: rollout.createRolloutLauncher({
+					configDir: rolloutConfigDir,
+					dataDir: rolloutDataDir,
+					execPath: process.execPath,
+					main: Bun.main,
+					env: process.env,
+					platform: process.platform,
+				}),
+				readOutcome: () => rollout.readOutcomeFile(outcomeFile),
+				clearOutcome: () => rmSync(outcomeFile, { force: true }),
+				log: (message, meta) => appContext.logger.info(message, meta),
+			},
+			rollout.rolloutIntervalMs(process.env),
+		);
+		stack.defer(() => rolloutHandle.stop());
+	}
 	const { schedulerHandle } = agentLoopFactory
 		? initScheduler(
 				appContext,

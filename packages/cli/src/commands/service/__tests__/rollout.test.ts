@@ -1,0 +1,481 @@
+import type { Database } from "bun:sqlite";
+import { Database as SqliteDatabase } from "bun:sqlite";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	applySchema,
+	insertRow,
+	listAdvisoriesByType,
+	loadRolloutView,
+	ROLLOUT_HALT_ADVISORY_TYPE,
+	setRolloutTarget,
+	updateRow,
+} from "@bound/core";
+import type { ReleaseTarget } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import {
+	type RolloutReconcilerDeps,
+	readOutcomeFile,
+	reconcileRolloutOnce,
+	rolloutHookEnv,
+	rolloutIntervalMs,
+	rolloutOutcomePath,
+	startRolloutReconciler,
+	upgradeArgv,
+} from "../rollout";
+import type { UpgradeOutcome } from "../upgrade";
+
+const OLD = "0.0.279";
+const NEW = "0.0.280";
+const SET_AT = "2026-12-04T10:00:00.000Z";
+
+function target(overrides: Partial<ReleaseTarget> = {}): ReleaseTarget {
+	return {
+		version: NEW,
+		artifact_url_template: "https://example.test/{tag}/{asset}",
+		sha256sums_url: "https://example.test/v0.0.280/SHA256SUMS",
+		set_at: SET_AT,
+		...overrides,
+	};
+}
+
+/**
+ * A three-host cluster over one converged replica: each host is its own
+ * reconciler (own site id, own running version, own outcome slot). A
+ * "successful" launch plays the new daemon booting: it re-registers the host
+ * row with the target version and a fresh online_at, as bootstrap does. The
+ * detached upgrade's stability verdict lands separately: immediately when
+ * `autoSettle`, otherwise when the test calls `settle`. A failed verdict rolls
+ * the host back to the old version before writing the outcome.
+ */
+interface SimHost {
+	siteId: string;
+	hostName: string;
+	deps: RolloutReconcilerDeps;
+	launches: string[];
+	outcome: UpgradeOutcome | null;
+	failNext: string | null;
+	autoSettle: boolean;
+	settle: (ok: boolean, error?: string) => void;
+}
+
+function createCluster(db: Database, clock: { ms: number }) {
+	const hosts = new Map<string, SimHost>();
+	const add = (siteId: string, hostName: string) => {
+		insertRow(
+			db,
+			"hosts",
+			{
+				site_id: siteId,
+				host_name: hostName,
+				version: OLD,
+				commit_hash: null,
+				sync_url: null,
+				mcp_servers: null,
+				mcp_tools: null,
+				mcp_tool_annotations: null,
+				mcp_capabilities: null,
+				work_spool_capable: 1,
+				models: null,
+				online_at: "2026-12-04T09:00:00.000Z",
+				modified_at: "2026-12-04T09:00:00.000Z",
+				platforms: null,
+				deleted: 0,
+			},
+			siteId,
+		);
+		const host: SimHost = {
+			siteId,
+			hostName,
+			launches: [],
+			outcome: null,
+			failNext: null,
+			autoSettle: true,
+			settle: (ok, error) => {
+				const version = host.launches.at(-1) ?? NEW;
+				if (!ok) {
+					// The stability watch saw the new daemon die: roll back to the
+					// old binary, whose daemon re-registers the old version.
+					clock.ms += 1_000;
+					host.deps.localVersion = OLD;
+					updateRow(
+						db,
+						"hosts",
+						siteId,
+						{ version: OLD, online_at: new Date(clock.ms).toISOString() },
+						siteId,
+					);
+				}
+				host.outcome = {
+					version,
+					ok,
+					error: ok ? null : (error ?? "upgrade failed"),
+					finished_at: new Date(clock.ms).toISOString(),
+				};
+			},
+			deps: undefined as unknown as RolloutReconcilerDeps,
+		};
+		host.deps = {
+			db,
+			siteId,
+			hostName,
+			localVersion: OLD,
+			now: () => new Date(clock.ms),
+			launch: async (t) => {
+				host.launches.push(t.version);
+				if (host.failNext !== null) {
+					// Preflight fails before the swap: the old daemon keeps running
+					// and the detached upgrade leaves a failed outcome behind.
+					host.outcome = {
+						version: t.version,
+						ok: false,
+						error: host.failNext,
+						finished_at: new Date(clock.ms).toISOString(),
+					};
+					host.failNext = null;
+					return;
+				}
+				// The new daemon boots and re-registers its host row.
+				clock.ms += 1_000;
+				host.deps.localVersion = t.version;
+				updateRow(
+					db,
+					"hosts",
+					siteId,
+					{ version: t.version, online_at: new Date(clock.ms).toISOString() },
+					siteId,
+				);
+				if (host.autoSettle) host.settle(true);
+			},
+			readOutcome: () => host.outcome,
+			clearOutcome: () => {
+				host.outcome = null;
+			},
+		};
+		hosts.set(siteId, host);
+		return host;
+	};
+	return { hosts, add };
+}
+
+function freshDb(): Database {
+	const db = new SqliteDatabase(":memory:");
+	applySchema(db);
+	return db;
+}
+
+describe("staged rollout across a three-host cluster", () => {
+	let db: Database;
+	let clock: { ms: number };
+	let cluster: ReturnType<typeof createCluster>;
+	let spokeA: SimHost;
+	let spokeB: SimHost;
+	let hub: SimHost;
+
+	beforeEach(() => {
+		db = freshDb();
+		clock = { ms: Date.parse(SET_AT) + 60_000 };
+		cluster = createCluster(db, clock);
+		spokeA = cluster.add("site-a", "spoke-a");
+		spokeB = cluster.add("site-b", "spoke-b");
+		hub = cluster.add("site-hub", "hub");
+		insertRow(
+			db,
+			"cluster_config",
+			{ key: "cluster_hub", value: "hub", modified_at: SET_AT, deleted: 0 },
+			"site-hub",
+		);
+	});
+
+	const tickAll = async () => {
+		const out: Record<string, string> = {};
+		for (const h of [hub, spokeB, spokeA]) {
+			out[h.siteId] = (await reconcileRolloutOnce(h.deps)).action;
+		}
+		return out;
+	};
+
+	it("idles without a target", async () => {
+		expect(await tickAll()).toEqual({ "site-hub": "idle", "site-b": "idle", "site-a": "idle" });
+	});
+
+	it("upgrades the spokes in site_id order, then the hub, each waiting on the prior host", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+
+		// Pass 1: only spoke-a is first in order.
+		expect(await reconcileRolloutOnce(hub.deps)).toEqual({
+			action: "waiting",
+			waitingOn: "site-a",
+		});
+		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({
+			action: "waiting",
+			waitingOn: "site-a",
+		});
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect(spokeA.launches).toEqual([NEW]);
+		expect(spokeB.launches).toEqual([]);
+		expect(hub.launches).toEqual([]);
+
+		// Pass 2: spoke-a reports upgraded; spoke-b goes; the hub still waits.
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("upgraded");
+		expect(await reconcileRolloutOnce(hub.deps)).toEqual({
+			action: "waiting",
+			waitingOn: "site-b",
+		});
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("launched");
+
+		// Pass 3: spoke-b reads its ok outcome; only then does the hub go.
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("waiting");
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect(await tickAll()).toEqual({
+			"site-hub": "upgraded",
+			"site-b": "upgraded",
+			"site-a": "upgraded",
+		});
+		expect(loadRolloutView(db).hosts.map((h) => h.state)).toEqual([
+			"upgraded",
+			"upgraded",
+			"upgraded",
+		]);
+		expect(hub.launches).toEqual([NEW]);
+		expect(listAdvisoriesByType(db, ROLLOUT_HALT_ADVISORY_TYPE)).toEqual([]);
+	});
+
+	it("halts on a preflight failure on the second host, leaves the third untouched, files one advisory", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeB.failNext = "preflight of the new binary exited 1:\nschema migration refused";
+
+		for (let pass = 0; pass < 6; pass++) await tickAll();
+
+		expect(spokeA.deps.localVersion).toBe(NEW);
+		expect(spokeB.launches).toEqual([NEW]);
+		expect(spokeB.deps.localVersion).toBe(OLD);
+		expect(hub.launches).toEqual([]);
+		expect(hub.deps.localVersion).toBe(OLD);
+
+		const view = loadRolloutView(db);
+		expect(view.halt?.site_id).toBe("site-b");
+		expect(view.halt?.error).toContain("schema migration refused");
+		expect(view.hosts.map((h) => [h.site_id, h.state])).toEqual([
+			["site-a", "upgraded"],
+			["site-b", "halted"],
+			["site-hub", "pending"],
+		]);
+		const advisories = listAdvisoriesByType(db, ROLLOUT_HALT_ADVISORY_TYPE);
+		expect(advisories).toHaveLength(1);
+		expect(advisories[0]?.title).toBe("Rollout to 0.0.280 halted: spoke-b failed to upgrade");
+		expect(await reconcileRolloutOnce(hub.deps)).toEqual({ action: "halted" });
+
+		// Re-setting the target resumes from the first unfinished host.
+		setRolloutTarget(db, target({ set_at: new Date(clock.ms).toISOString() }), "site-hub");
+		for (let pass = 0; pass < 4; pass++) await tickAll();
+		expect(spokeB.deps.localVersion).toBe(NEW);
+		expect(hub.deps.localVersion).toBe(NEW);
+	});
+
+	it("upgrades the hub first under hub_first", async () => {
+		setRolloutTarget(db, target({ hub_first: true }), "site-hub");
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({
+			action: "waiting",
+			waitingOn: "site-hub",
+		});
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		// The hub runs the target but has not read its outcome yet.
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({
+			action: "waiting",
+			waitingOn: "site-hub",
+		});
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("upgraded");
+		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "launched", version: NEW });
+	});
+
+	it("holds the next host through the prior host's stability watch, then halts when it rolls back", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.autoSettle = false;
+		spokeA.deps.attemptTimeoutMs = 10 * 60_000;
+
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		// spoke-a's new daemon is up on the target, hosts row and all, but the
+		// detached upgrade is still watching it.
+		expect(spokeA.deps.localVersion).toBe(NEW);
+		for (let pass = 0; pass < 3; pass++) {
+			clock.ms += 60_000;
+			expect(await tickAll()).toEqual({
+				"site-hub": "waiting",
+				"site-b": "waiting",
+				"site-a": "upgrading",
+			});
+		}
+		expect(loadRolloutView(db).hosts[0]?.state).toBe("upgrading");
+		expect(spokeB.launches).toEqual([]);
+
+		spokeA.settle(false, "bound exited 1 within 10s of the restart; rolled back");
+		for (let pass = 0; pass < 3; pass++) await tickAll();
+
+		expect(spokeA.deps.localVersion).toBe(OLD);
+		expect(spokeB.launches).toEqual([]);
+		expect(hub.launches).toEqual([]);
+		const view = loadRolloutView(db);
+		expect(view.halt?.site_id).toBe("site-a");
+		expect(view.halt?.error).toContain("rolled back");
+		expect(listAdvisoriesByType(db, ROLLOUT_HALT_ADVISORY_TYPE)).toHaveLength(1);
+		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "halted" });
+	});
+
+	it("releases the next host only once the prior host reads an ok outcome", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.autoSettle = false;
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("waiting");
+		spokeA.settle(true);
+		// The outcome exists, but spoke-b waits until spoke-a's reconciler records it.
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("waiting");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("launched");
+	});
+
+	it("halts when the new daemon's upgrade never reports an outcome", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.autoSettle = false;
+		spokeA.deps.attemptTimeoutMs = 60_000;
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("upgrading");
+		clock.ms += 61_000;
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("failed");
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("halted");
+		expect(spokeB.launches).toEqual([]);
+	});
+
+	it("records a host that already ran the target without an attempt as upgraded", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.deps.localVersion = NEW;
+		updateRow(
+			db,
+			"hosts",
+			"site-a",
+			{ version: NEW, online_at: new Date(clock.ms).toISOString() },
+			"site-a",
+		);
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("upgraded");
+		expect(spokeA.launches).toEqual([]);
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("launched");
+	});
+
+	it("halts when the launch itself throws (a failing rollout hook)", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.deps.launch = async () => {
+			throw new Error("BOUND_ROLLOUT_HOOK exited 2:\ndocker pull failed");
+		};
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({
+			action: "failed",
+			error: "BOUND_ROLLOUT_HOOK exited 2:\ndocker pull failed",
+		});
+		expect(loadRolloutView(db).halt?.host_name).toBe("spoke-a");
+	});
+
+	it("keeps an in-flight attempt, then halts when it outlives the attempt timeout", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.deps.launch = async () => {};
+		spokeA.deps.attemptTimeoutMs = 60_000;
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("upgrading");
+		expect(loadRolloutView(db).hosts[0]?.state).toBe("upgrading");
+		clock.ms += 61_000;
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("failed");
+		expect(listAdvisoriesByType(db, ROLLOUT_HALT_ADVISORY_TYPE)).toHaveLength(1);
+	});
+
+	it("drops a stale outcome for another version", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.outcome = { version: "0.0.100", ok: false, error: "old", finished_at: SET_AT };
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect(loadRolloutView(db).halt).toBeNull();
+	});
+});
+
+describe("rollout helpers", () => {
+	it("builds the upgrade argv, with the signature when configured", () => {
+		const signed = target({
+			sha256sums_sig_url: "https://example.test/SHA256SUMS.sig",
+			signing_public_key: "AAAA",
+		});
+		expect(upgradeArgv(signed, "/srv/bound/config", "/srv/bound/data/out.json")).toEqual([
+			"service",
+			"upgrade",
+			"--config-dir",
+			"/srv/bound/config",
+			"--version",
+			NEW,
+			"--artifact-url-template",
+			"https://example.test/{tag}/{asset}",
+			"--sha256sums-url",
+			"https://example.test/v0.0.280/SHA256SUMS",
+			"--outcome-file",
+			"/srv/bound/data/out.json",
+			"--sha256sums-sig-url",
+			"https://example.test/SHA256SUMS.sig",
+			"--signing-public-key",
+			"AAAA",
+		]);
+		expect(upgradeArgv(target(), "/c", "/o")).not.toContain("--signing-public-key");
+	});
+
+	it("hands the hook the target in its environment", () => {
+		expect(rolloutHookEnv(target({ version: "v0.0.280" }), "/o.json")).toEqual({
+			BOUND_ROLLOUT_VERSION: "0.0.280",
+			BOUND_ROLLOUT_TAG: "v0.0.280",
+			BOUND_ROLLOUT_ARTIFACT_URL_TEMPLATE: "https://example.test/{tag}/{asset}",
+			BOUND_ROLLOUT_SHA256SUMS_URL: "https://example.test/v0.0.280/SHA256SUMS",
+			BOUND_ROLLOUT_SHA256SUMS_SIG_URL: "",
+			BOUND_ROLLOUT_SIGNING_PUBLIC_KEY: "",
+			BOUND_ROLLOUT_OUTCOME_FILE: "/o.json",
+		});
+	});
+
+	it("reads outcome files and the interval override", () => {
+		const dir = mkdtempSync(join(tmpdir(), "rollout-outcome-"));
+		try {
+			const path = rolloutOutcomePath(dir);
+			expect(readOutcomeFile(path)).toBeNull();
+			writeFileSync(path, "not json");
+			expect(readOutcomeFile(path)).toBeNull();
+			writeFileSync(path, JSON.stringify({ version: NEW, ok: false, error: "x" }));
+			expect(readOutcomeFile(path)).toEqual({
+				version: NEW,
+				ok: false,
+				error: "x",
+				finished_at: "",
+			});
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+		expect(rolloutIntervalMs({})).toBe(60_000);
+		expect(rolloutIntervalMs({ BOUND_ROLLOUT_INTERVAL_MS: "5000" })).toBe(5000);
+		expect(rolloutIntervalMs({ BOUND_ROLLOUT_INTERVAL_MS: "-1" })).toBe(60_000);
+	});
+
+	it("runs one pass at a time and stops cleanly", async () => {
+		const db = freshDb();
+		const handle = startRolloutReconciler(
+			{
+				db,
+				siteId: "site-a",
+				hostName: "a",
+				localVersion: OLD,
+				now: () => new Date(),
+				launch: async () => {},
+				readOutcome: () => null,
+				clearOutcome: () => {},
+			},
+			60_000,
+		);
+		expect(await handle.tick()).toEqual({ action: "idle" });
+		handle.stop();
+		expect(await handle.tick()).toBeNull();
+	});
+});

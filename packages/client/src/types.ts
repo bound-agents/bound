@@ -4,6 +4,7 @@ import type {
 	ContextDebugInfo,
 	MemoryTier,
 	Message,
+	SessionWelcome,
 	Task,
 	Thread,
 	WsStreamChunk,
@@ -681,8 +682,9 @@ export interface BoundClientEvents {
 	close: () => void;
 	/** Fires whenever the client's connection state transitions. */
 	"connection:state": (state: ConnectionState) => void;
+	/** A reconnect reached a daemon build other than the one this client started against (#344). */
+	"daemon:version_changed": (data: { previous: SessionWelcome; current: SessionWelcome }) => void;
 }
-
 // --- OAuth provider login (#329) ---
 
 /** OAuth providers the web UI can sign in. */

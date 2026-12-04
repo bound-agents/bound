@@ -31,6 +31,7 @@ class MockWebSocket {
 		const parsed = typeof message === "string" ? JSON.parse(message) : message;
 		// The per-connection capability frame sent on open is not a stream chunk.
 		if ((parsed as { type?: unknown }).type === "session:capabilities") return;
+		if ((parsed as { type?: unknown }).type === "session:welcome") return;
 		this.messages.push(parsed);
 	}
 }

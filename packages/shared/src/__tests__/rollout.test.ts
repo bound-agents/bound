@@ -1,0 +1,227 @@
+import { describe, expect, it } from "bun:test";
+import {
+	bareVersion,
+	canaryOrder,
+	computeRolloutView,
+	evaluateRolloutStep,
+	expandArtifactUrl,
+	parseRolloutRecord,
+	type ReleaseTarget,
+	type RolloutHost,
+	releaseTargetSchema,
+	versionsMatch,
+} from "../rollout";
+
+const SET_AT = "2026-12-04T10:00:00.000Z";
+const AFTER = "2026-12-04T10:05:00.000Z";
+const BEFORE = "2026-12-04T09:00:00.000Z";
+
+function target(overrides: Partial<ReleaseTarget> = {}): ReleaseTarget {
+	return {
+		version: "0.0.280",
+		artifact_url_template: "https://example.test/{tag}/{asset}",
+		sha256sums_url: "https://example.test/v0.0.280/SHA256SUMS",
+		set_at: SET_AT,
+		...overrides,
+	};
+}
+
+const hosts: RolloutHost[] = [
+	{ site_id: "site-c", host_name: "spoke-c", version: "0.0.279", online_at: BEFORE },
+	{ site_id: "site-hub", host_name: "hub", version: "0.0.279", online_at: BEFORE },
+	{ site_id: "site-a", host_name: "spoke-a", version: "0.0.279", online_at: BEFORE },
+];
+
+describe("canaryOrder", () => {
+	it("orders spokes lexically by site_id, then the hub", () => {
+		expect(canaryOrder(hosts, "site-hub").map((h) => h.site_id)).toEqual([
+			"site-a",
+			"site-c",
+			"site-hub",
+		]);
+	});
+
+	it("puts the hub first when hub_first", () => {
+		expect(canaryOrder(hosts, "site-hub", true).map((h) => h.site_id)).toEqual([
+			"site-hub",
+			"site-a",
+			"site-c",
+		]);
+	});
+
+	it("orders every host as a spoke when the hub is unknown", () => {
+		expect(canaryOrder(hosts, null).map((h) => h.site_id)).toEqual([
+			"site-a",
+			"site-c",
+			"site-hub",
+		]);
+	});
+});
+
+describe("evaluateRolloutStep", () => {
+	const base = {
+		halt: null,
+		statuses: [],
+		hosts,
+		hubSiteId: "site-hub",
+		localVersion: "0.0.279",
+	};
+	const upgradedA = [
+		{ site_id: "site-a", version: "0.0.280", state: "upgraded" as const, at: AFTER },
+	];
+
+	it("lets the first canary go and holds the rest", () => {
+		expect(evaluateRolloutStep({ ...base, target: target(), siteId: "site-a" })).toEqual({
+			eligible: true,
+		});
+		expect(evaluateRolloutStep({ ...base, target: target(), siteId: "site-c" })).toEqual({
+			eligible: false,
+			reason: "waiting",
+			waitingOn: "site-a",
+		});
+	});
+
+	it("needs the prior host's version AND an online_at at or after set_at", () => {
+		const staleOnline = hosts.map((h) =>
+			h.site_id === "site-a" ? { ...h, version: "v0.0.280", online_at: BEFORE } : h,
+		);
+		expect(
+			evaluateRolloutStep({
+				...base,
+				statuses: upgradedA,
+				hosts: staleOnline,
+				target: target(),
+				siteId: "site-c",
+			}).eligible,
+		).toBe(false);
+		const fresh = hosts.map((h) =>
+			h.site_id === "site-a" ? { ...h, version: "v0.0.280", online_at: AFTER } : h,
+		);
+		expect(
+			evaluateRolloutStep({
+				...base,
+				statuses: upgradedA,
+				hosts: fresh,
+				target: target(),
+				siteId: "site-c",
+			}),
+		).toEqual({ eligible: true });
+	});
+
+	it("holds the next host while the prior host runs the target but has not reported upgraded", () => {
+		const fresh = hosts.map((h) =>
+			h.site_id === "site-a" ? { ...h, version: "0.0.280", online_at: AFTER } : h,
+		);
+		const waiting = { eligible: false, reason: "waiting", waitingOn: "site-a" };
+		// New daemon booted, stability watch still running.
+		for (const statuses of [
+			[],
+			[{ site_id: "site-a", version: "0.0.280", state: "upgrading" as const, at: AFTER }],
+			[{ site_id: "site-a", version: "0.0.279", state: "upgraded" as const, at: AFTER }],
+		]) {
+			expect(
+				evaluateRolloutStep({
+					...base,
+					statuses,
+					hosts: fresh,
+					target: target(),
+					siteId: "site-c",
+				}),
+			).toEqual(waiting);
+		}
+	});
+
+	it("refuses under a halt, without a target, and once upgraded", () => {
+		const halt = {
+			site_id: "site-a",
+			host_name: "spoke-a",
+			version: "0.0.280",
+			error: "boom",
+			halted_at: AFTER,
+		};
+		expect(evaluateRolloutStep({ ...base, halt, target: target(), siteId: "site-a" })).toEqual({
+			eligible: false,
+			reason: "halted",
+		});
+		expect(evaluateRolloutStep({ ...base, target: null, siteId: "site-a" }).eligible).toBe(false);
+		expect(
+			evaluateRolloutStep({ ...base, localVersion: "0.0.280", target: target(), siteId: "site-a" }),
+		).toEqual({ eligible: false, reason: "already-upgraded" });
+	});
+
+	it("reports an unknown host", () => {
+		expect(evaluateRolloutStep({ ...base, target: target(), siteId: "site-z" })).toEqual({
+			eligible: false,
+			reason: "unknown-host",
+		});
+	});
+
+	it("gates spokes behind the hub under hub_first", () => {
+		const t = target({ hub_first: true });
+		expect(evaluateRolloutStep({ ...base, target: t, siteId: "site-a" })).toEqual({
+			eligible: false,
+			reason: "waiting",
+			waitingOn: "site-hub",
+		});
+		expect(evaluateRolloutStep({ ...base, target: t, siteId: "site-hub" }).eligible).toBe(true);
+	});
+});
+
+describe("computeRolloutView", () => {
+	it("marks upgraded, upgrading, halted, and pending hosts in canary order", () => {
+		const view = computeRolloutView({
+			target: target(),
+			halt: {
+				site_id: "site-c",
+				host_name: "spoke-c",
+				version: "0.0.280",
+				error: "preflight failed",
+				halted_at: AFTER,
+			},
+			statuses: [
+				{ site_id: "site-a", version: "0.0.280", state: "upgraded", at: AFTER },
+				{ site_id: "site-hub", version: "0.0.280", state: "upgrading", at: AFTER },
+			],
+			hosts: hosts.map((h) => (h.site_id === "site-a" ? { ...h, version: "0.0.280" } : h)),
+			hubSiteId: "site-hub",
+		});
+		expect(view.hosts.map((h) => [h.site_id, h.state, h.is_hub])).toEqual([
+			["site-a", "upgraded", false],
+			["site-c", "halted", false],
+			["site-hub", "upgrading", true],
+		]);
+		expect(view.hosts[1]?.error).toBe("preflight failed");
+	});
+});
+
+describe("records and helpers", () => {
+	it("requires the signature URL and key together", () => {
+		expect(
+			releaseTargetSchema.safeParse(target({ sha256sums_sig_url: "https://x/sig" })).success,
+		).toBe(false);
+		expect(
+			releaseTargetSchema.safeParse(
+				target({ sha256sums_sig_url: "https://x/sig", signing_public_key: "AAAA" }),
+			).success,
+		).toBe(true);
+	});
+
+	it("rejects unknown keys and bad JSON", () => {
+		expect(
+			parseRolloutRecord(releaseTargetSchema, JSON.stringify({ ...target(), extra: 1 })),
+		).toBeNull();
+		expect(parseRolloutRecord(releaseTargetSchema, "{nope")).toBeNull();
+		expect(parseRolloutRecord(releaseTargetSchema, null)).toBeNull();
+		expect(parseRolloutRecord(releaseTargetSchema, JSON.stringify(target()))).toEqual(target());
+	});
+
+	it("normalizes versions and expands artifact templates", () => {
+		expect(bareVersion("v0.0.280")).toBe("0.0.280");
+		expect(bareVersion("dev")).toBe("dev");
+		expect(versionsMatch("v0.0.280", "0.0.280")).toBe(true);
+		expect(versionsMatch(null, "0.0.280")).toBe(false);
+		expect(
+			expandArtifactUrl("https://h/{tag}/{version}/{asset}", "0.0.280", "bound-linux-amd64"),
+		).toBe("https://h/v0.0.280/0.0.280/bound-linux-amd64");
+	});
+});

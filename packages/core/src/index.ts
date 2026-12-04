@@ -170,6 +170,18 @@ export {
 	recordTurnRelayMetrics,
 } from "./relay-metrics";
 export * from "./repositories";
+export {
+	clearRolloutTarget,
+	haltRollout,
+	loadRolloutView,
+	ROLLOUT_HALT_ADVISORY_TYPE,
+	type RolloutSnapshot,
+	readRolloutSnapshot,
+	recordRolloutStatus,
+	resumeRollout,
+	rolloutHaltAdvisoryTitle,
+	setRolloutTarget,
+} from "./rollout";
 export { computePkBucket, TABLE_DIGEST_BUCKET_COUNT } from "./row-buckets";
 export {
 	type CachedRowStateHashes,
