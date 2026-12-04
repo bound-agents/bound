@@ -708,6 +708,20 @@ export interface OAuthLoginSession {
 	expiresAt?: string;
 	authorizeUrl?: string;
 	callbackListening?: boolean;
+	/** The host catching the localhost:1455 callback, while `callbackListening`. */
+	callbackHost?: OAuthCaptureHost;
+	/** Why no callback listener runs (port busy, peer unreachable); paste instead. */
+	callbackError?: string;
+}
+
+/**
+ * A host that can catch the ChatGPT localhost:1455 redirect: the serving host
+ * (`remote: false`) or an online peer that relays the callback back (#329).
+ */
+export interface OAuthCaptureHost {
+	siteId: string;
+	hostName: string;
+	remote: boolean;
 }
 
 /** A declared OAuth backend on the serving host. */
@@ -728,6 +742,8 @@ export interface OAuthProvidersResponse {
 	/** False when the host runs no OAuth login support. */
 	available: boolean;
 	providers: OAuthProviderInfo[];
+	/** Where a ChatGPT callback can be caught: the serving host first, then online peers. */
+	captureHosts?: OAuthCaptureHost[];
 }
 
 /** `POST /api/oauth/providers/:id/start` for a github-copilot backend. */
@@ -747,7 +763,17 @@ export interface OAuthPkceStart {
 	authorizeUrl: string;
 	/** True when a 127.0.0.1:1455 callback listener will complete the login on its own. */
 	callbackListening: boolean;
+	/** The host catching the callback, while `callbackListening`. */
+	callbackHost?: OAuthCaptureHost;
+	/** Why no callback listener runs; the paste fallback is the way in. */
+	callbackError?: string;
 	supportsPasteFallback: true;
+}
+
+/** Options for `POST /api/oauth/providers/:id/start`. */
+export interface OAuthLoginStartOptions {
+	/** `local`, a peer site id, or `auto` (default): where to catch the ChatGPT callback. */
+	captureHost?: string;
 }
 
 export type OAuthLoginStart = OAuthDeviceCodeStart | OAuthPkceStart;

@@ -159,6 +159,61 @@ export const mcpAppProxyPayloadSchema = z.object({
 export const routeHealthRequestPayloadSchema = z.object({}).strict();
 
 /**
+ * `oauth_callback_listen` payload (#329). Asks a capture host — the machine the
+ * operator's browser runs on — to bind (`start`) or release (`stop`) a temporary
+ * `127.0.0.1:1455` ChatGPT OAuth callback listener for one web-UI login session
+ * that lives on the requesting host. The PKCE verifier never leaves the
+ * requester: the capture host only learns the session id, the CSRF `state` it
+ * must match, and how long to listen.
+ */
+export const oauthCallbackListenPayloadSchema = z.discriminatedUnion("action", [
+	z.strictObject({
+		action: z.literal("start"),
+		session_id: z.string().min(1),
+		state: z.string().min(1),
+		ttl_ms: z.number().int().positive(),
+	}),
+	z.strictObject({
+		action: z.literal("stop"),
+		session_id: z.string().min(1),
+	}),
+]);
+
+export type OAuthCallbackListenPayload = z.infer<typeof oauthCallbackListenPayloadSchema>;
+
+/**
+ * `oauth_callback_listen` answer, carried as the JSON `stdout` of a `result`
+ * response. `listening: false` carries the reason (port busy, no capture
+ * support wired) so the requester falls back to the paste-redirect path.
+ */
+export const oauthCallbackListenResultSchema = z.strictObject({
+	listening: z.boolean(),
+	error: z.string().optional(),
+});
+
+export type OAuthCallbackListenResult = z.infer<typeof oauthCallbackListenResultSchema>;
+
+/**
+ * `oauth_callback_deliver` payload (#329). The capture host relays the caught
+ * authorize-leg outcome back to the host that owns the login session, which
+ * alone holds the PKCE verifier and performs the code-for-token exchange.
+ * Exactly one of `code` (success) or `error` (authorize-leg error) is set.
+ * NEVER a token.
+ */
+export const oauthCallbackDeliverPayloadSchema = z
+	.strictObject({
+		session_id: z.string().min(1),
+		state: z.string().min(1),
+		code: z.string().min(1).optional(),
+		error: z.string().min(1).optional(),
+	})
+	.refine((p) => (p.code === undefined) !== (p.error === undefined), {
+		message: "exactly one of code or error must be set",
+	});
+
+export type OAuthCallbackDeliverPayload = z.infer<typeof oauthCallbackDeliverPayloadSchema>;
+
+/**
  * One route in a `route_health` snapshot. `next_trial_in_ms` is RELATIVE to the
  * moment the owner built the snapshot, so the requester converts it against its
  * own receipt clock instead of trusting a peer's wall clock (clock skew between

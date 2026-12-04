@@ -85,7 +85,7 @@ export {
 export { redactMessage, redactThread } from "./redaction";
 export { awaitPlatformRequestResponse } from "./relay-await-helpers.js";
 export { createRelayInferenceStream } from "./relay-inference-stream.js";
-export type { ClientToolResolver } from "./relay-processor";
+export type { ClientToolResolver, OAuthCallbackConsumer } from "./relay-processor";
 export { RelayProcessor } from "./relay-processor";
 export { routeRelayRequest, serializeRelayTraceCarrier } from "./relay-router";
 export { Scheduler } from "./scheduler";

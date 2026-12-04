@@ -42,6 +42,7 @@ import type {
 	NetworkStatus,
 	OAuthLoginSession,
 	OAuthLoginStart,
+	OAuthLoginStartOptions,
 	OAuthProvidersResponse,
 	RedactMessageResult,
 	RedactThreadResult,
@@ -1052,8 +1053,13 @@ export class BoundClient {
 	}
 
 	/** Start a login: a device-code grant (github-copilot) or a PKCE authorize URL (chatgpt-oauth). */
-	async startOAuthLogin(backendId: string): Promise<OAuthLoginStart> {
-		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/start`, "POST", {});
+	async startOAuthLogin(
+		backendId: string,
+		options: OAuthLoginStartOptions = {},
+	): Promise<OAuthLoginStart> {
+		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/start`, "POST", {
+			...(options.captureHost && { captureHost: options.captureHost }),
+		});
 	}
 
 	/** Finish a pending chatgpt-oauth login from the redirect URL pasted out of the browser. */
