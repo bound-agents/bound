@@ -241,7 +241,12 @@ interface IdempotencyCacheEntry {
  */
 export interface ClientToolResolver {
 	getClientToolsForThread(threadId: string): AgentLoopConfig["clientTools"];
-	getConnectionForTool(threadId: string, toolName: string): string | undefined;
+	/**
+	 * Live local connection holding `toolName` for `threadId`. A relayed call
+	 * may pass the session thread's `workspace` ref (#421) so the resolver can
+	 * attach a matching local workspace connection before the binding syncs.
+	 */
+	getConnectionForTool(threadId: string, toolName: string, workspace?: string): string | undefined;
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
 	/**
 	 * Session-frozen prompt bytes (boundless git-context + context-files) the
@@ -1408,9 +1413,12 @@ export class RelayProcessor {
 		// Step 1: confirm a live LOCAL WS connection holds this tool. The producer
 		// resolved us from the synced `client_sessions` table, which can lag a
 		// session move/drop; the authoritative check is the in-memory registry.
+		// `workspace` lets a workspace host attach the thread on demand when the
+		// call outruns the binding row's sync (#421).
 		const connectionId = this.wsRegistry?.getConnectionForTool(
 			payload.thread_id,
 			payload.tool_name,
+			payload.workspace,
 		);
 		if (!connectionId) {
 			this.logger.warn("[relay] client_tool: no live local WS session for thread/tool", {

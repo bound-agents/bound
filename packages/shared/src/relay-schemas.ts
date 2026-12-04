@@ -118,6 +118,12 @@ export const clientToolPayloadSchema = z.object({
 	tool_name: z.string().min(1),
 	args: z.record(z.string(), z.unknown()),
 	timeout_ms: z.number().int().positive(),
+	/**
+	 * Workspace reference (`name` or `name@host`) the session thread is bound to
+	 * (#342/#421). Lets the workspace host attach the thread on demand when the
+	 * call arrives before the binding row has synced.
+	 */
+	workspace: z.string().min(1).optional(),
 });
 
 /**

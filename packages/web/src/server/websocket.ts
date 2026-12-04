@@ -30,6 +30,7 @@ import {
 	listQueuedClientToolCallsForConnection,
 	listRemoteClientToolsForThreads,
 	listRemoteWorkspaceSessionsForThreads,
+	parseWorkspaceRef,
 	reapStaleWorkspaceSessions,
 	softDelete,
 	updateClaimedBy,
@@ -104,6 +105,11 @@ const MAX_CONTENT_LENGTH = 512 * 1024;
 // or accidental megablob before it hits the files table.
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_IDS = 20;
+/**
+ * How long a workspace thread attached on demand from a relayed call (#421)
+ * stays attached without a synced binding row before reconcile releases it.
+ */
+const WORKSPACE_ON_DEMAND_GRACE_MS = 5 * 60_000;
 
 /**
  * Turn `message:send` file_ids into prompt blocks, preserving file_ids order.
@@ -318,6 +324,13 @@ interface ClientConnection {
 	workspaceName?: string;
 	/** Threads this workspace connection holds through a binding (not a subscribe). */
 	workspaceThreads: Set<string>;
+	/**
+	 * Threads attached on demand from a relayed call's `workspace` ref (#421)
+	 * before their binding row synced, keyed to the attach time. Reconcile keeps
+	 * them attached for `WORKSPACE_ON_DEMAND_GRACE_MS` while the binding
+	 * catches up.
+	 */
+	pendingWorkspaceThreads: Map<string, number>;
 }
 
 export interface WebSocketConfig {
@@ -339,8 +352,13 @@ export interface ConnectionRegistry {
 			};
 		}
 	>;
-	/** Get the connectionId of the connection that has a specific tool for a thread */
-	getConnectionForTool(threadId: string, toolName: string): string | undefined;
+	/**
+	 * Get the connectionId of the connection that has a specific tool for a
+	 * thread. `workspace` (a relayed call's `name` / `name@host` ref, #421)
+	 * attaches a matching local workspace connection on demand when the
+	 * thread's binding row has not synced here yet.
+	 */
+	getConnectionForTool(threadId: string, toolName: string, workspace?: string): string | undefined;
 	/** Get systemPromptAddition for a thread from the first subscribed connection that has one */
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
 	/** Get the session-frozen prompt for a thread from the first subscribed connection that has one */
@@ -822,28 +840,25 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			});
 			return;
 		}
+		const now = Date.now();
 		for (const conn of workspaces) {
 			const name = conn.workspaceName as string;
 			const desired = new Set(
 				bindings.filter((b) => workspaceRefMatches(b.ref, name, hostName)).map((b) => b.threadId),
 			);
 			for (const threadId of desired) {
+				conn.pendingWorkspaceThreads.delete(threadId);
 				if (conn.subscriptions.has(threadId)) continue;
 				if (hasOtherToolBearingSubscriber(conn, threadId)) continue;
-				conn.subscriptions.add(threadId);
-				conn.workspaceThreads.add(threadId);
-				recordClientSession(conn, threadId);
-				if (conn.systemPromptAddition !== undefined) {
-					conn.threadSystemPromptAdditions.set(threadId, conn.systemPromptAddition);
-				}
-				if (conn.frozenSessionPrompt !== undefined) {
-					conn.threadFrozenSessionPrompts.set(threadId, conn.frozenSessionPrompt);
-				}
-				sendFrame(conn, { type: "workspace:thread_bound", thread_id: threadId });
-				redeliverPendingToolCalls(conn, threadId);
+				attachWorkspaceThread(conn, threadId);
 			}
 			for (const threadId of [...conn.workspaceThreads]) {
 				if (desired.has(threadId)) continue;
+				// An on-demand attach (#421) outran its binding row; hold it while
+				// the binding syncs instead of unbinding the worker mid-task.
+				const attachedAt = conn.pendingWorkspaceThreads.get(threadId);
+				if (attachedAt !== undefined && now - attachedAt < WORKSPACE_ON_DEMAND_GRACE_MS) continue;
+				conn.pendingWorkspaceThreads.delete(threadId);
 				conn.workspaceThreads.delete(threadId);
 				if (conn.subscriptions.delete(threadId)) clearClientSession(conn, threadId);
 				conn.threadSystemPromptAdditions.delete(threadId);
@@ -851,6 +866,55 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				sendFrame(conn, { type: "workspace:thread_unbound", thread_id: threadId });
 			}
 		}
+	}
+
+	/** Server-side subscribe of a workspace connection to a bound thread (#342). */
+	function attachWorkspaceThread(conn: ClientConnection, threadId: string): void {
+		conn.subscriptions.add(threadId);
+		conn.workspaceThreads.add(threadId);
+		recordClientSession(conn, threadId);
+		if (conn.systemPromptAddition !== undefined) {
+			conn.threadSystemPromptAdditions.set(threadId, conn.systemPromptAddition);
+		}
+		if (conn.frozenSessionPrompt !== undefined) {
+			conn.threadFrozenSessionPrompts.set(threadId, conn.frozenSessionPrompt);
+		}
+		sendFrame(conn, { type: "workspace:thread_bound", thread_id: threadId });
+		redeliverPendingToolCalls(conn, threadId);
+	}
+
+	/**
+	 * Attach `threadId` to a live local workspace connection serving `rawRef`
+	 * and registering `toolName`, for a relayed call that arrived before the
+	 * thread's binding row synced here (#421). Returns the connection id, or
+	 * undefined when no local workspace matches or an interactive tool-bearing
+	 * session already holds the thread.
+	 */
+	function attachWorkspaceOnDemand(
+		threadId: string,
+		toolName: string,
+		rawRef: string,
+	): string | undefined {
+		if (!db || !siteId) return undefined;
+		const ref = parseWorkspaceRef(rawRef);
+		if (!ref) return undefined;
+		let hostName = "";
+		try {
+			hostName = findHostSiteIdAndNameById(db, siteId)?.host_name ?? "";
+		} catch {
+			return undefined;
+		}
+		for (const conn of clients.values()) {
+			if (conn.workspaceName === undefined || !conn.clientTools.has(toolName)) continue;
+			if (!workspaceRefMatches(ref, conn.workspaceName, hostName)) continue;
+			if (hasOtherToolBearingSubscriber(conn, threadId)) return undefined;
+			if (!conn.subscriptions.has(threadId)) {
+				conn.pendingWorkspaceThreads.set(threadId, Date.now());
+				attachWorkspaceThread(conn, threadId);
+			}
+			return conn.connectionId;
+		}
+		return undefined;
 	}
 
 	/** Tool definitions synced with the session row, or null when none are registered. */
@@ -1896,7 +1960,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			return merged;
 		},
 
-		getConnectionForTool(threadId: string, toolName: string): string | undefined {
+		getConnectionForTool(
+			threadId: string,
+			toolName: string,
+			workspace?: string,
+		): string | undefined {
 			// Same parent fallback as handleClientToolCallCreated: an aux thread has no
 			// subscriptions of its own, so its client tools resolve against the
 			// dispatching thread's live session.
@@ -1914,7 +1982,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// A relayed call for a workspace-bound thread can land before the
 			// 10s reconcile tick attaches the synced binding (#342).
 			reconcileWorkspaceSessions();
-			return find();
+			const reconciled = find();
+			if (reconciled !== undefined || workspace === undefined) return reconciled;
+			// The relayed call names the workspace its session thread is bound to,
+			// but the binding row has not synced here yet (#421): attach the
+			// session thread (the parent, for an aux call) on demand.
+			const sessionThreadId = candidates[candidates.length - 1] ?? threadId;
+			return attachWorkspaceOnDemand(sessionThreadId, toolName, workspace);
 		},
 
 		getSystemPromptAdditionForThread(threadId: string): string | undefined {
@@ -2058,6 +2132,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				lastSeenAt: Date.now(),
 				heartbeatSeen: false,
 				workspaceThreads: new Set(),
+				pendingWorkspaceThreads: new Map(),
 			};
 			clients.set(ws, conn);
 			// Advertise optional session:configure fields this daemon understands.
