@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyMetricsSchema, applySchema } from "@bound/core";
@@ -129,16 +129,34 @@ describe("boundctl main() — parsing and routing", () => {
 describe("boundctl main() — DB-backed command dispatch", () => {
 	let tmp: string;
 	let dataDir: string;
+	// One schema-applied template DB for this block, copied into each test's data
+	// dir. A fresh on-disk applySchema + applyMetricsSchema per test cost seconds
+	// per test on Windows; a file copy is a single write. The template is closed
+	// cleanly (WAL checkpointed) before any copy is taken.
+	let templateDir: string;
+	let templateDbPath: string;
+
+	beforeAll(() => {
+		templateDir = mkdtempSync(
+			join(tmpdir(), `boundctl-main-tpl-${randomBytes(4).toString("hex")}-`),
+		);
+		templateDbPath = join(templateDir, "bound.db");
+		const db = new Database(templateDbPath);
+		applySchema(db);
+		applyMetricsSchema(db);
+		db.query("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", "site-ctl-1234");
+		db.close();
+	});
+
+	afterAll(() => {
+		cleanupTmpDirSync(templateDir);
+	});
 
 	beforeEach(() => {
 		tmp = mkdtempSync(join(tmpdir(), `boundctl-main-${randomBytes(4).toString("hex")}-`));
 		dataDir = join(tmp, "data");
 		mkdirSync(dataDir);
-		const db = new Database(join(dataDir, "bound.db"));
-		applySchema(db);
-		applyMetricsSchema(db);
-		db.query("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", "site-ctl-1234");
-		db.close();
+		copyFileSync(templateDbPath, join(dataDir, "bound.db"));
 	});
 
 	afterEach(() => {

@@ -1,12 +1,8 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applySchema, insertDurableWork } from "@bound/core";
 import type { StreamChunk } from "@bound/llm";
 import { setTraceExporter, TypedEventEmitter } from "@bound/shared";
-import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { lastValueFrom, Subject } from "rxjs";
 import { tap } from "rxjs/operators";
 import { createRelayStream$ } from "../relay-stream$";
@@ -18,11 +14,10 @@ const mockLogger = {
 	debug: () => {},
 };
 
-function createTestDb(): { db: Database; tmpDir: string } {
-	// tmpdir() works on Windows where the previous "/tmp" path did not exist.
-	const tmpDir = mkdtempSync(join(tmpdir(), "bound-test-"));
-	const dbPath = join(tmpDir, "test.db");
-	const db = new Database(dbPath);
+function createTestDb(): { db: Database } {
+	// In-memory: every test passes `db` directly and never reopens it from a path.
+	// A file-backed DB per test cost seconds per test on Windows (NTFS + Defender + WAL).
+	const db = new Database(":memory:");
 	applySchema(db);
 	// Post-N+1: routeRelayRequest requires the target (and, for a spoke, the hub
 	// hop) to advertise work_spool_capable, else it returns a typed routing error
@@ -36,18 +31,15 @@ function createTestDb(): { db: Database; tmpDir: string } {
 			[siteId, `${siteId}.local`, new Date().toISOString(), new Date().toISOString()],
 		);
 	}
-	return { db, tmpDir };
+	return { db };
 }
 
-async function cleanup(db: Database, tmpDir: string) {
+function cleanup(db: Database): void {
 	try {
 		db.close();
 	} catch (_e) {
 		/* already closed */
 	}
-	// cleanupTmpDir retries on Windows EBUSY where SQLite WAL/SHM handles
-	// occasionally outlive db.close(); bare rmSync fails immediately.
-	await cleanupTmpDir(tmpDir);
 }
 
 function getStreamIdFromOutbox(db: Database): string {
@@ -142,14 +134,13 @@ const payloadFixture = {
 
 describe("createRelayStream$", () => {
 	let db: Database;
-	let tmpDir: string;
 
 	afterEach(async () => {
-		await cleanup(db, tmpDir);
+		cleanup(db);
 	});
 
 	it("AC1.1: Sequential chunks emitted immediately", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -207,7 +198,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.2: Out-of-order chunks reordered correctly", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -266,7 +257,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.3: Normal completion on stream_end", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -315,7 +306,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.9: Metadata capture on first chunk", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const metadataRef: { hostName?: string; firstChunkLatencyMs?: number } = {};
@@ -365,7 +356,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.10: Two-host failover when first host times out, second succeeds", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -471,7 +462,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.11: Single host timeout errors with correct message", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -510,7 +501,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.12: Host returning error propagates error message", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -556,7 +547,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("fails over when heartbeats arrive but no model content reaches the first-token deadline", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -621,7 +612,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("AC1.4: Only first host is tried when it succeeds immediately", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -680,7 +671,7 @@ describe("createRelayStream$", () => {
 	});
 
 	it("splits an oversized inference request into relay-safe parts", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -724,7 +715,7 @@ describe("createRelayStream$", () => {
 		// (source_site, stream_id, expires_at) differs from the triggering part. Inserting
 		// ~2 MiB parts takes milliseconds each, so a per-part clock read drifts expires_at.
 		// Tick the wall clock forward on every read to make that drift deterministic.
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const RealDate = Date;
 		let tick = 0;
 		class TickingDate extends RealDate {
@@ -767,10 +758,9 @@ describe("createRelayStream$", () => {
 });
 describe("createRelayStream$ — 4D-D durable chunk union", () => {
 	let db: Database;
-	let tmpDir: string;
 
 	afterEach(async () => {
-		await cleanup(db, tmpDir);
+		cleanup(db);
 	});
 
 	// The reducer reads the UNION of legacy relay_inbox chunk rows and pending
@@ -810,7 +800,7 @@ describe("createRelayStream$ — 4D-D durable chunk union", () => {
 	}
 
 	it("folds durable chunk rows through seq-dedup and consumes them, completing on durable stream_end", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -866,7 +856,7 @@ describe("createRelayStream$ — 4D-D durable chunk union", () => {
 	});
 
 	it("a redelivered durable chunk (same seq) does not duplicate output", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -938,7 +928,7 @@ describe("createRelayStream$ — 4D-D durable chunk union", () => {
 		// and 1, simulate a crash before their acks (boot-reset processing → pending), then
 		// re-fold. seq-dedup (nextExpectedSeq guard) must suppress the replayed seqs, so
 		// downstream output has NO duplicates and NO gaps.
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -1021,7 +1011,7 @@ describe("createRelayStream$ — 4D-D durable chunk union", () => {
 		// stream_end. They do not collide because the unique index is (kind,
 		// idempotency_key) and the kinds differ. Prove both rows persist at the same seq
 		// and the terminator is not dropped (dropping it would hang the await path).
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const chunks: StreamChunk[] = [];
@@ -1086,10 +1076,9 @@ describe("createRelayStream$ — 4D-D durable chunk union", () => {
 
 describe("createRelayStream$ — remote error settlement (#310)", () => {
 	let db: Database;
-	let tmpDir: string;
 
 	afterEach(async () => {
-		await cleanup(db, tmpDir);
+		cleanup(db);
 	});
 
 	function rowState(database: Database, id: string) {
@@ -1099,7 +1088,7 @@ describe("createRelayStream$ — remote error settlement (#310)", () => {
 	}
 
 	it("propagates the original remote error AND acknowledges the claimed error response", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -1150,7 +1139,7 @@ describe("createRelayStream$ — remote error settlement (#310)", () => {
 	});
 
 	it("an aborted stream does not acknowledge an error response it never delivered", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -1191,7 +1180,7 @@ describe("createRelayStream$ — remote error settlement (#310)", () => {
 	});
 
 	it("an unsubscribed stream does not acknowledge an error response it never delivered", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
 		const remoteHost = "spoke-1";
@@ -1234,7 +1223,6 @@ describe("createRelayStream$ — remote error settlement (#310)", () => {
 
 describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	let db: Database;
-	let tmpDir: string;
 	let exported: string[];
 
 	beforeEach(() => {
@@ -1250,7 +1238,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 
 	afterEach(async () => {
 		setTraceExporter(null);
-		await cleanup(db, tmpDir);
+		cleanup(db);
 	});
 
 	const remoteHost = "spoke-1";
@@ -1311,7 +1299,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	}
 
 	it("re-exports a trace batch that arrives before the terminal row", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const { eventBus, stream$ } = startStream(5_000);
 		const done = lastValueFrom(stream$, { defaultValue: undefined });
 		await new Promise((r) => setTimeout(r, 20));
@@ -1332,7 +1320,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	});
 
 	it("consumes and re-exports a trace batch published after stream_end without delaying completion", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const { eventBus, stream$ } = startStream(5_000);
 		const done = lastValueFrom(stream$, { defaultValue: undefined });
 		await new Promise((r) => setTimeout(r, 20));
@@ -1359,7 +1347,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	});
 
 	it("stops draining after the bounded window when no trace batch arrives", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const { eventBus, stream$ } = startStream(60);
 		const done = lastValueFrom(stream$, { defaultValue: undefined });
 		await new Promise((r) => setTimeout(r, 20));
@@ -1380,7 +1368,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	});
 
 	it("drains a trace batch published after a remote error", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const { eventBus, stream$ } = startStream(5_000);
 		let error: Error | null = null;
 		const done = lastValueFrom(stream$, { defaultValue: undefined }).catch((err) => {
@@ -1410,7 +1398,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	});
 
 	it("re-exports and consumes a trace batch claimed in the same tick as a remote error", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const { eventBus, stream$ } = startStream(5_000);
 		let error: Error | null = null;
 		const done = lastValueFrom(stream$, { defaultValue: undefined }).catch((err) => {
@@ -1444,7 +1432,7 @@ describe("createRelayStream$ — late trace_data drain (#309)", () => {
 	});
 
 	it("does not drain trace batches for a cancelled stream", async () => {
-		({ db, tmpDir } = createTestDb());
+		({ db } = createTestDb());
 		const { eventBus, aborted$, stream$ } = startStream(5_000);
 		const done = lastValueFrom(stream$, { defaultValue: undefined });
 		await new Promise((r) => setTimeout(r, 20));

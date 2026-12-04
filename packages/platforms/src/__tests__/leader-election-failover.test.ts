@@ -1,8 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applySchema } from "@bound/core";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { PlatformLeaderElection, platformMetricName } from "../leader-election.js";
@@ -13,7 +10,6 @@ import { PlatformLeaderElection, platformMetricName } from "../leader-election.j
 // the current leader's hosts row has vanished entirely.
 
 let db: Database;
-let testDbPath: string;
 
 const createCapturingLogger = () => {
 	const warnings: Array<{ message: string; context?: Record<string, unknown> }> = [];
@@ -28,10 +24,10 @@ const createCapturingLogger = () => {
 };
 
 beforeEach(() => {
-	const testId = randomBytes(4).toString("hex");
-	testDbPath = join(tmpdir(), `test-leader-failover-${testId}.db`);
+	// In-memory: these tests pass `db` directly and never reopen it from a path.
+	// A file-backed DB per test cost seconds per test on Windows (NTFS + Defender + WAL).
 	const sqlite3 = require("bun:sqlite");
-	db = new sqlite3.Database(testDbPath);
+	db = new sqlite3.Database(":memory:");
 	applySchema(db);
 });
 
@@ -40,11 +36,6 @@ afterEach(() => {
 		db.close();
 	} catch {
 		// already closed
-	}
-	try {
-		require("node:fs").unlinkSync(testDbPath);
-	} catch {
-		// already deleted
 	}
 });
 

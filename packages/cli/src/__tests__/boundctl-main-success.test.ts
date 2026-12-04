@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyMetricsSchema, applySchema, getSiteId } from "@bound/core";
@@ -39,6 +39,29 @@ interface Harness {
 	dbPath: string;
 }
 
+// One schema-applied template DB per file, copied into each test's data dir.
+// Running applySchema + applyMetricsSchema against a fresh on-disk WAL DB in
+// every test cost seconds per test on Windows; a file copy is a single write.
+// The template is closed cleanly (WAL checkpointed) before any copy is taken.
+let templateDir: string;
+let templateDbPath: string;
+
+beforeAll(() => {
+	templateDir = mkdtempSync(
+		join(tmpdir(), `boundctl-success-tpl-${randomBytes(4).toString("hex")}-`),
+	);
+	templateDbPath = join(templateDir, "bound.db");
+	const db = new Database(templateDbPath);
+	applySchema(db);
+	applyMetricsSchema(db);
+	db.query("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", SITE_ID);
+	db.close();
+});
+
+afterAll(() => {
+	cleanupTmpDirSync(templateDir);
+});
+
 function seed(): Harness {
 	const tmp = mkdtempSync(join(tmpdir(), `boundctl-success-${randomBytes(4).toString("hex")}-`));
 	const configDir = join(tmp, "config");
@@ -46,11 +69,7 @@ function seed(): Harness {
 	mkdirSync(configDir);
 	mkdirSync(dataDir);
 	const dbPath = join(dataDir, "bound.db");
-	const db = new Database(dbPath);
-	applySchema(db);
-	applyMetricsSchema(db);
-	db.query("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", SITE_ID);
-	db.close();
+	copyFileSync(templateDbPath, dbPath);
 	return { tmp, configDir, dataDir, dbPath };
 }
 

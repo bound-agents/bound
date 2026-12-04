@@ -1,8 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applyMetricsSchema, applySchema } from "@bound/core";
 import { ModelRouter } from "@bound/llm";
 import { type ModelResolution, resolveModel, resolveTargetCapabilities } from "../model-resolution";
@@ -10,13 +7,12 @@ import { findAnyRemoteModel } from "../relay-router";
 
 // Test database setup
 let db: Database;
-let testDbPath: string;
 
 beforeEach(() => {
-	const testId = randomBytes(4).toString("hex");
-	testDbPath = join(tmpdir(), `test-model-resolution-${testId}.db`);
+	// In-memory: these tests pass `db` directly and never reopen it from a path.
+	// A file-backed DB per test cost seconds per test on Windows (NTFS + Defender + WAL).
 	const sqlite3 = require("bun:sqlite");
-	db = new sqlite3.Database(testDbPath);
+	db = new sqlite3.Database(":memory:");
 	applySchema(db);
 	applyMetricsSchema(db);
 });
@@ -26,11 +22,6 @@ afterEach(() => {
 		db.close();
 	} catch {
 		// Already closed
-	}
-	try {
-		require("node:fs").unlinkSync(testDbPath);
-	} catch {
-		// Already deleted
 	}
 });
 

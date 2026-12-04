@@ -13,9 +13,6 @@
 
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applySchema } from "@bound/core";
 import type { Logger, ToolCallPayload, TypedEventEmitter } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
@@ -83,13 +80,12 @@ const triageTool: Tool = {
 };
 
 let db: Database;
-let testDbPath: string;
 
 beforeEach(() => {
-	const testId = randomBytes(4).toString("hex");
-	testDbPath = join(tmpdir(), `test-relay-arg-coercion-${testId}.db`);
+	// In-memory: these tests pass `db` directly and never reopen it from a path.
+	// A file-backed DB per test cost seconds per test on Windows (NTFS + Defender + WAL).
 	const sqlite3 = require("bun:sqlite");
-	db = new sqlite3.Database(testDbPath);
+	db = new sqlite3.Database(":memory:");
 	applySchema(db);
 });
 
@@ -98,11 +94,6 @@ afterEach(() => {
 		db.close();
 	} catch {
 		/* already closed */
-	}
-	try {
-		require("node:fs").unlinkSync(testDbPath);
-	} catch {
-		/* already deleted */
 	}
 });
 
