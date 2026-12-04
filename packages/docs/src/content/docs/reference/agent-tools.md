@@ -15,7 +15,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | --- | --- |
 | `memory` | Stores, retrieves, searches, and removes durable knowledge; it can also maintain relationships between memory entries. |
 | `skill` | Lists, reads, activates, and deactivates reusable instruction sets for the current thread. |
-| `task` | Creates and manages deferred, recurring, and event-driven scheduled work. |
+| `task` | Creates and manages deferred, recurring, and event-driven scheduled work. `workspace` (`name` or `name@host`) binds the task's thread to a headless `boundless --workspace` session; see [Serve unattended threads from a workspace](/bound/guides/boundless/#serve-unattended-threads-from-a-workspace). |
 | `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. |
 | `model_hint` | Changes the model selection for the current task. |
 | `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. |

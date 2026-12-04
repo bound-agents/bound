@@ -672,6 +672,10 @@ export interface BoundClientEvents {
 	"background:count": (data: { thread_id: string; count: number }) => void;
 	"tool:call": (call: ToolCallRequest) => void;
 	"tool:cancel": (event: ToolCancelEvent) => void;
+	/** A thread was bound to this headless workspace session (#342). */
+	"workspace:thread_bound": (event: { type: string; thread_id: string }) => void;
+	/** A thread's workspace binding went away (unbound, rebound, or thread deleted). */
+	"workspace:thread_unbound": (event: { type: string; thread_id: string }) => void;
 	error: (err: Event | Error | { code: string; message: string }) => void;
 	open: () => void;
 	close: () => void;

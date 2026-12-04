@@ -1,5 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { CLIENT_SESSION_HOST_STALE_MS } from "@bound/core";
+import {
+	CLIENT_SESSION_HOST_STALE_MS,
+	findHostRoutingRowById,
+	listRemoteWorkspaceSessionsForThreads,
+} from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
 import type { EligibleHost } from "./relay-router";
 
@@ -161,7 +165,7 @@ export function resolveClientSessionHost(
 	const rows = db
 		.query("SELECT site_id FROM client_sessions WHERE thread_id = ? AND deleted = 0")
 		.all(threadId) as Array<{ site_id: string }>;
-	if (rows.length === 0) return null;
+	if (rows.length === 0) return resolveWorkspaceSessionHost(db, threadId, localSiteId, staleMs);
 
 	const cutoff = Date.now() - staleMs;
 	const seen = new Set<string>();
@@ -205,4 +209,21 @@ export function resolveClientSessionHost(
 		}
 	}
 	return best;
+}
+
+/**
+ * Relay target for a workspace-bound thread (#342) that has no per-thread
+ * `client_sessions` row yet: the freshest live remote host advertising the
+ * bound workspace. The serving host attaches the thread when the call (or the
+ * synced binding) arrives, so the first turn of a cross-host task can already
+ * run `boundless_*` tools.
+ */
+function resolveWorkspaceSessionHost(
+	db: Database,
+	threadId: string,
+	localSiteId: string,
+	staleMs: number,
+): EligibleHost | null {
+	const [ad] = listRemoteWorkspaceSessionsForThreads(db, [threadId], localSiteId, staleMs);
+	return ad ? findHostRoutingRowById(db, ad.siteId) : null;
 }

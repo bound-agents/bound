@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { persistImageBlocksAsFileRefs } from "@bound/agent";
 import {
 	acknowledgeClientToolCall,
+	advertiseWorkspaceSession,
 	assignQueuedClientToolCallConnection,
 	countBackgroundToolCallsByThread,
 	countProcessingClientToolCallsForConnection,
@@ -11,6 +12,7 @@ import {
 	findClientSessionIdById,
 	findClientToolCallEntry,
 	findFileByIdActive,
+	findHostSiteIdAndNameById,
 	findLatestTurnCacheStateByThread,
 	findLiveClientSessionIdById,
 	findLiveThreadById,
@@ -24,12 +26,17 @@ import {
 	hasInFlightClientToolCallsForConnection,
 	insertRow,
 	listClientSessionIdsByConnectionId,
+	listLiveThreadWorkspaceBindings,
 	listQueuedClientToolCallsForConnection,
 	listRemoteClientToolsForThreads,
+	listRemoteWorkspaceSessionsForThreads,
+	reapStaleWorkspaceSessions,
 	softDelete,
 	updateClaimedBy,
 	updateRow,
+	withdrawWorkspaceSession,
 	withTx,
+	workspaceRefMatches,
 } from "@bound/core";
 import { sniffImageMediaType } from "@bound/llm";
 import type {
@@ -253,6 +260,14 @@ const pingSchema = z.object({
 	type: z.literal("ping"),
 });
 
+// Headless workspace registration (#342, `boundless --workspace`). The
+// connection serves client tools for every thread bound to this workspace name
+// (see `reconcileWorkspaceSessions`) rather than for threads it subscribes to.
+const workspaceRegisterSchema = z.object({
+	type: z.literal("workspace:register"),
+	name: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+});
+
 // Discriminated union for all message types
 const wsClientMessageSchema = z.discriminatedUnion("type", [
 	sessionConfigureSchema,
@@ -262,6 +277,7 @@ const wsClientMessageSchema = z.discriminatedUnion("type", [
 	toolResultSchema,
 	contextStageSchema,
 	pingSchema,
+	workspaceRegisterSchema,
 ]);
 
 interface ClientConnection {
@@ -298,6 +314,10 @@ interface ClientConnection {
 	 * existing TTL/idle behavior and is never force-closed mid-tool-call.
 	 */
 	heartbeatSeen: boolean;
+	/** Workspace name from `workspace:register` (#342); undefined for interactive sessions. */
+	workspaceName?: string;
+	/** Threads this workspace connection holds through a binding (not a subscribe). */
+	workspaceThreads: Set<string>;
 }
 
 export interface WebSocketConfig {
@@ -353,6 +373,7 @@ export interface WebSocketHandlerConfig {
 export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocketConfig & {
 	cleanup: () => void;
 	reapStaleSessions: () => number;
+	reconcileWorkspaceSessions: () => void;
 	sweepUnresponsiveConnections: (staleMs: number, nowMs?: number) => number;
 	registry: ConnectionRegistry;
 	emitToolCancel: EmitToolCancel;
@@ -497,6 +518,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		if (entry.tableName === "mcp_auth_challenges") {
 			broadcastAll({ type: "mcp_challenges:updated", data: {} });
 		}
+		// A binding write or thread (un)delete may change which threads a
+		// workspace connection serves. Coalesce a burst into one pass.
+		if (entry.tableName === "cluster_config" || entry.tableName === "threads") {
+			scheduleWorkspaceReconcile();
+		}
 	};
 
 	const handleAlertCreated = (data: { message: unknown; thread_id: string }): void => {
@@ -594,6 +620,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		for (const threadId of conn.subscriptions) {
 			redeliverPendingToolCalls(conn, threadId);
+		}
+
+		if (conn.workspaceName !== undefined) {
+			advertiseWorkspace(conn);
+			reconcileWorkspaceSessions();
 		}
 	}
 
@@ -702,6 +733,122 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						reason: "superseded_by_new_tool_session",
 					}),
 				);
+			}
+		}
+	}
+
+	let workspaceReconcileQueued = false;
+	function scheduleWorkspaceReconcile(): void {
+		if (workspaceReconcileQueued) return;
+		workspaceReconcileQueued = true;
+		queueMicrotask(() => {
+			workspaceReconcileQueued = false;
+			reconcileWorkspaceSessions();
+		});
+	}
+
+	/** True when a tool-bearing connection other than `self` is subscribed to `threadId`. */
+	function hasOtherToolBearingSubscriber(self: ClientConnection, threadId: string): boolean {
+		for (const other of clients.values()) {
+			if (other === self) continue;
+			if (other.clientTools.size > 0 && other.subscriptions.has(threadId)) return true;
+		}
+		return false;
+	}
+
+	function sendFrame(conn: ClientConnection, payload: unknown): void {
+		if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify(payload));
+	}
+
+	/**
+	 * Publish this workspace connection's tools + host as a synced advertisement
+	 * (#342), or withdraw it while the connection registers no tools. Any loop
+	 * host reads it to give a workspace-bound thread its `boundless_*` tools and
+	 * relay target on the first turn, before this host has attached the thread
+	 * and synced back a per-thread `client_sessions` row.
+	 */
+	function advertiseWorkspace(conn: ClientConnection): void {
+		if (!db || !siteId || conn.workspaceName === undefined) return;
+		try {
+			const clientTools = serializeClientTools(conn);
+			if (clientTools === null) {
+				withdrawWorkspaceSession(db, siteId, conn.connectionId);
+				return;
+			}
+			advertiseWorkspaceSession(db, {
+				siteId,
+				connectionId: conn.connectionId,
+				name: conn.workspaceName,
+				hostName: findHostSiteIdAndNameById(db, siteId)?.host_name ?? "",
+				clientTools,
+			});
+		} catch (error) {
+			logger?.warn("workspace session advertisement failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * Attach every registered workspace connection (#342) to the threads bound
+	 * to its name, and detach it from threads whose binding went away (unbound,
+	 * rebound elsewhere, or the thread was deleted/archived).
+	 *
+	 * Attaching is a server-side subscribe: it writes the same tool-bearing
+	 * `client_sessions` row a boundless TUI attach writes, so local dispatch,
+	 * cross-host discovery (`listRemoteClientToolsForThreads`), relay routing
+	 * (`resolveClientSessionHost`, invariant #21), the #315 admission cap, and the
+	 * close-time reap all apply unchanged. An interactive tool-bearing session on
+	 * the thread takes precedence in either attach order: a terminal attaching
+	 * after the workspace evicts it through `evictOtherToolBearingSessions` (a
+	 * `session:evicted` frame, not an unbind, so the worker keeps the worktree),
+	 * reconcile never attaches over a tool-bearing subscriber, and the workspace
+	 * resumes the thread once that session leaves.
+	 */
+	function reconcileWorkspaceSessions(): void {
+		if (!db || !siteId) return;
+		const workspaces = [...clients.values()].filter(
+			(c) => c.workspaceName !== undefined && c.clientTools.size > 0,
+		);
+		if (workspaces.length === 0) return;
+		let bindings: ReturnType<typeof listLiveThreadWorkspaceBindings>;
+		let hostName = "";
+		try {
+			bindings = listLiveThreadWorkspaceBindings(db);
+			hostName = findHostSiteIdAndNameById(db, siteId)?.host_name ?? "";
+		} catch (error) {
+			logger?.warn("workspace binding reconcile failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return;
+		}
+		for (const conn of workspaces) {
+			const name = conn.workspaceName as string;
+			const desired = new Set(
+				bindings.filter((b) => workspaceRefMatches(b.ref, name, hostName)).map((b) => b.threadId),
+			);
+			for (const threadId of desired) {
+				if (conn.subscriptions.has(threadId)) continue;
+				if (hasOtherToolBearingSubscriber(conn, threadId)) continue;
+				conn.subscriptions.add(threadId);
+				conn.workspaceThreads.add(threadId);
+				recordClientSession(conn, threadId);
+				if (conn.systemPromptAddition !== undefined) {
+					conn.threadSystemPromptAdditions.set(threadId, conn.systemPromptAddition);
+				}
+				if (conn.frozenSessionPrompt !== undefined) {
+					conn.threadFrozenSessionPrompts.set(threadId, conn.frozenSessionPrompt);
+				}
+				sendFrame(conn, { type: "workspace:thread_bound", thread_id: threadId });
+				redeliverPendingToolCalls(conn, threadId);
+			}
+			for (const threadId of [...conn.workspaceThreads]) {
+				if (desired.has(threadId)) continue;
+				conn.workspaceThreads.delete(threadId);
+				if (conn.subscriptions.delete(threadId)) clearClientSession(conn, threadId);
+				conn.threadSystemPromptAdditions.delete(threadId);
+				conn.threadFrozenSessionPrompts.delete(threadId);
+				sendFrame(conn, { type: "workspace:thread_unbound", thread_id: threadId });
 			}
 		}
 	}
@@ -1714,21 +1861,37 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// Aux children are never directly subscribed by boundless. Resolve their
 			// definitions through the parent subscription, matching delivery below.
 			const candidates = subscriptionCandidates(threadId);
-			for (const [, conn] of clients) {
-				if (candidates.some((candidate) => conn.subscriptions.has(candidate))) {
-					for (const [name, def] of conn.clientTools) {
-						merged.set(name, def);
+			const mergeLocal = (): void => {
+				for (const [, conn] of clients) {
+					if (candidates.some((candidate) => conn.subscriptions.has(candidate))) {
+						for (const [name, def] of conn.clientTools) {
+							merged.set(name, def);
+						}
 					}
 				}
-			}
+			};
+			mergeLocal();
 			if (merged.size > 0 || !db || !siteId) return merged;
+			// A workspace binding that reached this host by sync fires no
+			// `changelog:written`; attach a local workspace session now (#342).
+			reconcileWorkspaceSessions();
+			mergeLocal();
+			if (merged.size > 0) return merged;
 			// No local connection holds this thread's tools: fall back to sessions
 			// synced from other hosts. Calls for these tools resolve no local
 			// connection and relay to the session host (invariant #21).
-			for (const raw of listRemoteClientToolsForThreads(db, candidates, siteId)) {
+			const mergeRaw = (raw: string): void => {
 				for (const def of parseClientTools(raw)) {
 					if (!merged.has(def.function.name)) merged.set(def.function.name, def);
 				}
+			};
+			for (const raw of listRemoteClientToolsForThreads(db, candidates, siteId)) mergeRaw(raw);
+			if (merged.size > 0) return merged;
+			// A workspace-bound thread whose serving host has not yet attached it
+			// (and synced back a session row) resolves the tools from that host's
+			// workspace advertisement, so its first turn already has them (#342).
+			for (const ad of listRemoteWorkspaceSessionsForThreads(db, candidates, siteId)) {
+				mergeRaw(ad.clientTools);
 			}
 			return merged;
 		},
@@ -1738,12 +1901,20 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// subscriptions of its own, so its client tools resolve against the
 			// dispatching thread's live session.
 			const candidates = subscriptionCandidates(threadId);
-			for (const [, conn] of clients) {
-				if (candidates.some((t) => conn.subscriptions.has(t)) && conn.clientTools.has(toolName)) {
-					return conn.connectionId;
+			const find = (): string | undefined => {
+				for (const [, conn] of clients) {
+					if (candidates.some((t) => conn.subscriptions.has(t)) && conn.clientTools.has(toolName)) {
+						return conn.connectionId;
+					}
 				}
-			}
-			return undefined;
+				return undefined;
+			};
+			const found = find();
+			if (found !== undefined) return found;
+			// A relayed call for a workspace-bound thread can land before the
+			// 10s reconcile tick attaches the synced binding (#342).
+			reconcileWorkspaceSessions();
+			return find();
 		},
 
 		getSystemPromptAdditionForThread(threadId: string): string | undefined {
@@ -1866,6 +2037,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// notify/introspect wakeups stop being routed to a host whose
 			// session just went away (issue #91).
 			clearAllClientSessions(conn);
+			if (conn.workspaceName !== undefined) {
+				withdrawWorkspaceSession(db, siteId, conn.connectionId);
+			}
 		}
 		clients.delete(ws);
 	}
@@ -1883,6 +2057,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				threadFrozenSessionPrompts: new Map(),
 				lastSeenAt: Date.now(),
 				heartbeatSeen: false,
+				workspaceThreads: new Set(),
 			};
 			clients.set(ws, conn);
 			// Advertise optional session:configure fields this daemon understands.
@@ -1948,6 +2123,12 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						handleToolResult(conn, message);
 						break;
 					}
+					case "workspace:register": {
+						conn.workspaceName = message.name;
+						advertiseWorkspace(conn);
+						reconcileWorkspaceSessions();
+						break;
+					}
 					case "ping": {
 						// Heartbeat. lastSeenAt was already bumped above; flag that this
 						// connection heartbeats so the liveness sweep is allowed to act on
@@ -2003,13 +2184,16 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		 * restart) and periodically (to catch dropped TCP connections that
 		 * never fired `close`). Returns the count of reaped rows.
 		 */
+		reconcileWorkspaceSessions,
+
 		reapStaleSessions(): number {
 			if (!db || !siteId) return 0;
 			const liveConnectionIds = new Set<string>();
 			for (const conn of clients.values()) {
 				liveConnectionIds.add(conn.connectionId);
 			}
-			return reapStaleClientSessions(db, siteId, liveConnectionIds).length;
+			const reaped = reapStaleClientSessions(db, siteId, liveConnectionIds).length;
+			return reaped + reapStaleWorkspaceSessions(db, siteId, liveConnectionIds);
 		},
 
 		/**

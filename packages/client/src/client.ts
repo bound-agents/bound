@@ -200,6 +200,8 @@ export class BoundClient {
 	private wsAttemptHadError = false;
 	private wsAttemptFinished = false;
 	private configureOptions?: SessionConfigureOptions;
+	/** Headless workspace name (#342), re-registered on every new socket. */
+	private workspaceName: string | null = null;
 	/**
 	 * Capabilities the daemon advertised on THIS connection (`session:capabilities`).
 	 * Reset on every new socket: a reconnect may land on a different daemon build.
@@ -402,6 +404,18 @@ export class BoundClient {
 		return msg;
 	}
 
+	/**
+	 * Register this connection as the headless workspace session `name`
+	 * (`boundless --workspace`, #342). The daemon then attaches the connection to
+	 * every thread bound to that workspace and emits `workspace:thread_bound` /
+	 * `workspace:thread_unbound` as bindings change. Re-sent after reconnect,
+	 * following the session configure, so the tools are in place first.
+	 */
+	registerWorkspace(name: string): void {
+		this.workspaceName = name;
+		this.sendWsMessage({ type: "workspace:register", name });
+	}
+
 	onToolCall(handler: (call: ToolCallRequest) => Promise<ToolCallResult>): void {
 		this.toolCallHandler = handler;
 	}
@@ -457,6 +471,9 @@ export class BoundClient {
 			this.wsOpenedAt = performance.now();
 			wsLifecycleCounter.add(1, { event: "opened" });
 			this.sendSessionConfigure();
+			if (this.workspaceName !== null) {
+				this.sendWsMessage({ type: "workspace:register", name: this.workspaceName });
+			}
 			this.resendSubscriptions();
 			this.setConnectionState("connected");
 			this.emit("open");

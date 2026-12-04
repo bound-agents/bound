@@ -48,6 +48,27 @@ export function findHostSiteIdAndNameById(
 	);
 }
 
+/** Relay-routing view of a live host row (`EligibleHost` shape). */
+export function findHostRoutingRowById(
+	db: Database,
+	siteId: string,
+): {
+	site_id: string;
+	host_name: string;
+	sync_url: string | null;
+	online_at: string | null;
+	modified_at: string | null;
+} | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "host_name", "sync_url", "online_at", "modified_at"])
+			.where("site_id", "=", siteId)
+			.where("deleted", "=", 0),
+	);
+}
+
 export function listHostsWithLiveness(db: Database): Array<{
 	site_id: string;
 	host_name: string;

@@ -105,6 +105,7 @@ export async function createWebServer(
 	let server: ReturnType<typeof Bun.serve> | null = null;
 	let reapInterval: ReturnType<typeof setInterval> | null = null;
 	let livenessInterval: ReturnType<typeof setInterval> | null = null;
+	let workspaceInterval: ReturnType<typeof setInterval> | null = null;
 
 	return {
 		async start(): Promise<void> {
@@ -166,12 +167,17 @@ export async function createWebServer(
 				}
 			}, 15_000);
 
+			// Workspace bindings (#342) written on another host arrive by sync;
+			// re-attach headless workspace sessions to newly bound threads.
+			workspaceInterval = setInterval(() => wsHandler.reconcileWorkspaceSessions(), 10_000);
+
 			logger.info("Web server listening", { host, port, url: `http://${host}:${port}` });
 		},
 
 		async stop(): Promise<void> {
 			if (reapInterval) clearInterval(reapInterval);
 			if (livenessInterval) clearInterval(livenessInterval);
+			if (workspaceInterval) clearInterval(workspaceInterval);
 			wsHandler.cleanup();
 			if (server) {
 				server.stop(true);
