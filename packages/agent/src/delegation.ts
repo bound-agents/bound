@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
 	CLIENT_SESSION_HOST_STALE_MS,
 	findHostRoutingRowById,
+	findThreadWorkspaceBinding,
 	listRemoteWorkspaceSessionsForThreads,
 } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
@@ -166,6 +167,7 @@ export function resolveClientSessionHost(
 		.query("SELECT site_id FROM client_sessions WHERE thread_id = ? AND deleted = 0")
 		.all(threadId) as Array<{ site_id: string }>;
 	if (rows.length === 0) return resolveWorkspaceSessionHost(db, threadId, localSiteId, staleMs);
+	let hasLocalSession = false;
 
 	const cutoff = Date.now() - staleMs;
 	const seen = new Set<string>();
@@ -174,7 +176,10 @@ export function resolveClientSessionHost(
 	for (const { site_id } of rows) {
 		// A local session is never a relay target — the caller runs the tool
 		// itself through its own connection.
-		if (site_id === localSiteId) continue;
+		if (site_id === localSiteId) {
+			hasLocalSession = true;
+			continue;
+		}
 		if (seen.has(site_id)) continue;
 		seen.add(site_id);
 
@@ -208,7 +213,10 @@ export function resolveClientSessionHost(
 			};
 		}
 	}
-	return best;
+	if (best || hasLocalSession) return best;
+	// Every session row points at a stale/offline remote host (#421): a dead
+	// interactive session must not shadow a live workspace serving the thread.
+	return resolveWorkspaceSessionHost(db, threadId, localSiteId, staleMs);
 }
 
 /**
@@ -226,4 +234,15 @@ function resolveWorkspaceSessionHost(
 ): EligibleHost | null {
 	const [ad] = listRemoteWorkspaceSessionsForThreads(db, [threadId], localSiteId, staleMs);
 	return ad ? findHostRoutingRowById(db, ad.siteId) : null;
+}
+
+/**
+ * The thread's workspace binding (#342) as its `name` / `name@host` wire form,
+ * or undefined when unbound. Rides on relayed `client_tool` payloads so the
+ * workspace host can attach the thread before the binding row syncs (#421).
+ */
+export function findThreadWorkspaceRefString(db: Database, threadId: string): string | undefined {
+	const ref = findThreadWorkspaceBinding(db, threadId);
+	if (!ref) return undefined;
+	return ref.host ? `${ref.name}@${ref.host}` : ref.name;
 }

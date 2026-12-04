@@ -235,20 +235,26 @@ describe("sandbox-written .git/commondir (real git)", () => {
 			expect([...hosts]).toEqual(["https://github.com"]);
 
 			// Host git as the forwarder runs it, even if launched from inside the workspace.
-			const probe = await defaultRunGit(["config", "--get-all", "remote.x.url"], {
-				cwd: repo,
-				env: hostGitEnv(),
-			});
+			// The two probes are independent; run them concurrently to halve the
+			// real-git wall time under parallel-worker contention.
+			const [probe, helper] = await Promise.all([
+				defaultRunGit(["config", "--get-all", "remote.x.url"], {
+					cwd: repo,
+					env: hostGitEnv(),
+				}),
+				defaultRunGit(["config", "--get-all", "credential.helper"], {
+					cwd: hostGitCwd(),
+					env: hostGitEnv(),
+				}),
+			]);
 			expect(probe.stdout).not.toContain("evil.example");
-			const helper = await defaultRunGit(["config", "--get-all", "credential.helper"], {
-				cwd: hostGitCwd(),
-				env: hostGitEnv(),
-			});
 			expect(helper.stdout).not.toContain("pwned");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
-	});
+		// Six real git spawns: well under a second idle, but macOS CI runners
+		// under parallel workers have pushed it past the 15s default.
+	}, 60_000);
 
 	it("never invokes the forwarder for rejected requests and returns empty", async () => {
 		let called = 0;

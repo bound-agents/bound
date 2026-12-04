@@ -1,11 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	advertiseWorkspaceSession,
 	applyMetricsSchema,
 	applySchema,
 	enqueueToolResult,
 	insertDurableWork,
 	insertRow,
+	setThreadWorkspaceBinding,
 } from "@bound/core";
 import type { ChatParams, LLMBackend } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
@@ -280,6 +282,51 @@ describe("resolveClientSessionHost (producer-side session resolution)", () => {
 		insertSession("t1", "remote-b");
 		const host = resolveClientSessionHost(db, "t1", LOCAL);
 		expect(host?.site_id).toBe("remote-b");
+	});
+
+	describe("workspace fallback (#421)", () => {
+		const WORKSPACE_HOST = "workspace-site";
+
+		function advertiseRemoteWorkspace(): void {
+			insertHost(WORKSPACE_HOST, new Date().toISOString());
+			advertiseWorkspaceSession(db, {
+				siteId: WORKSPACE_HOST,
+				connectionId: "ws-conn",
+				name: "bound",
+				hostName: `host-${WORKSPACE_HOST}`,
+				clientTools: JSON.stringify([
+					{
+						type: "function",
+						function: { name: "boundless_read", description: "", parameters: {} },
+					},
+				]),
+			});
+			setThreadWorkspaceBinding(db, "t1", "bound", LOCAL);
+		}
+
+		it("falls back to a live remote workspace when every session row is stale", () => {
+			const stale = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+			insertHost(REMOTE, stale);
+			insertSession("t1", REMOTE);
+			expect(resolveClientSessionHost(db, "t1", LOCAL)).toBeNull();
+
+			advertiseRemoteWorkspace();
+			expect(resolveClientSessionHost(db, "t1", LOCAL)?.site_id).toBe(WORKSPACE_HOST);
+		});
+
+		it("prefers a live remote session over the workspace advertisement", () => {
+			insertHost(REMOTE, new Date(Date.now() - 1000).toISOString());
+			insertSession("t1", REMOTE);
+			advertiseRemoteWorkspace();
+			expect(resolveClientSessionHost(db, "t1", LOCAL)?.site_id).toBe(REMOTE);
+		});
+
+		it("keeps a local session ahead of the workspace advertisement", () => {
+			insertHost(LOCAL, new Date().toISOString());
+			insertSession("t1", LOCAL);
+			advertiseRemoteWorkspace();
+			expect(resolveClientSessionHost(db, "t1", LOCAL)).toBeNull();
+		});
 	});
 });
 

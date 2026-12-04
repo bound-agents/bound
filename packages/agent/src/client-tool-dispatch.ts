@@ -16,7 +16,7 @@ import {
 	YARD_CLIENT_CALL_ID_PREFIX,
 } from "@bound/shared";
 import { context } from "@opentelemetry/api";
-import { resolveClientSessionHost } from "./delegation";
+import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { routeRelayRequest, type TopologyRole } from "./relay-router";
 
@@ -237,18 +237,17 @@ export async function dispatchAwaitableClientTool(
 		return result;
 	}
 
-	const sessionHost = resolveClientSessionHost(
-		deps.db,
-		deps.sessionThreadId ?? deps.threadId,
-		deps.siteId,
-	);
+	const sessionThreadId = deps.sessionThreadId ?? deps.threadId;
+	const sessionHost = resolveClientSessionHost(deps.db, sessionThreadId, deps.siteId);
 	if (!sessionHost) return null;
+	const workspace = findThreadWorkspaceRefString(deps.db, sessionThreadId);
 	const payload: ClientToolPayload = {
 		thread_id: deps.threadId,
 		call_id: callId,
 		tool_name: deps.toolName,
 		args: deps.args,
 		timeout_ms: deps.timeoutMs,
+		...(workspace ? { workspace } : {}),
 	};
 	const dispatchContext = context.active();
 	const traceContext = context.with(dispatchContext, () => injectTraceContext());

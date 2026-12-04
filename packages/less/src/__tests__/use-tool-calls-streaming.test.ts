@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BoundClient, ToolCallRequest, ToolCallResult } from "@bound/client";
 import { Text } from "ink";
 import { render } from "ink-testing-library";
@@ -17,6 +20,22 @@ import { useToolCalls } from "../tui/hooks/useToolCalls";
  * card, then confirms the final result carries the command output.
  */
 const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+/**
+ * Poll `predicate` until it holds. Real bash spawns and React/Ink commits are
+ * slow and unordered under parallel-worker contention (macOS CI), so the tests
+ * wait for the observable state instead of sleeping a fixed interval.
+ */
+async function waitUntil(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error("waitUntil: condition not met before deadline");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+/** Per-test budget: a real shell spawn under contention can take seconds. */
+const STREAM_TEST_TIMEOUT_MS = 30_000;
 
 type EventHandler = (...args: unknown[]) => void;
 interface MockClient extends BoundClient {
@@ -76,17 +95,19 @@ describe("useToolCalls shell streaming branch", () => {
 				thread_id: "t1",
 			} as ToolCallRequest);
 
-			// While it runs, the card exists under the call id and streams stdout.
-			await tick();
 			const resolved = await resultPromise;
 
 			expect(resolved.call_id).toBe("bash1");
 			const text = JSON.stringify(resolved.content);
 			expect(text).toContain("streaming-marker");
-			// After completion the in-flight card is cleared.
+			// After completion the in-flight card is cleared. The removal is a
+			// React state update that commits after the handler resolves, so wait
+			// for the commit rather than asserting on the same tick.
+			await waitUntil(() => !result().inFlightTools.has("bash1"));
 			expect(result().inFlightTools.has("bash1")).toBe(false);
 			unmount();
 		},
+		STREAM_TEST_TIMEOUT_MS,
 	);
 
 	it.skipIf(process.platform === "win32")(
@@ -105,22 +126,33 @@ describe("useToolCalls shell streaming branch", () => {
 			const { unmount } = render(React.createElement(Harness));
 			await tick();
 
-			const resultPromise = client.fireToolCall({
-				call_id: "bash2",
-				tool_name: shell.toolName,
-				// Pause briefly between lines so the first chunk lands on the card mid-run
-				// before `finally` removes the completed entry under React 19 batching.
-				arguments: { command: "printf 'chunk-a\\n'; sleep 0.12; printf 'chunk-b\\n'" },
-				thread_id: "t1",
-			} as ToolCallRequest);
-			await tick();
-			const resolved = await resultPromise;
-			await tick();
+			const dir = mkdtempSync(join(tmpdir(), "bound-stream-"));
+			const gate = join(dir, "release");
+			try {
+				const resultPromise = client.fireToolCall({
+					call_id: "bash2",
+					tool_name: shell.toolName,
+					// Hold the command after the first chunk until the test has seen it
+					// on the card, so the mid-run render cannot lose a race with
+					// `finally` removing the completed entry.
+					arguments: {
+						command: `printf 'chunk-a\\n'; while [ ! -e '${gate}' ]; do sleep 0.02; done; printf 'chunk-b\\n'`,
+					},
+					thread_id: "t1",
+				} as ToolCallRequest);
+				await waitUntil(() => (seenStdout ?? "").includes("chunk-a"));
+				writeFileSync(gate, "");
+				const resolved = await resultPromise;
 
-			// The streamed-into-card text (captured during the run) carried output.
-			expect(seenStdout ?? "").toContain("chunk-a");
-			expect(JSON.stringify(resolved.content)).toContain("chunk-b");
-			unmount();
+				// The streamed-into-card text (captured during the run) carried output.
+				expect(seenStdout ?? "").toContain("chunk-a");
+				expect(JSON.stringify(resolved.content)).toContain("chunk-b");
+			} finally {
+				writeFileSync(gate, "");
+				unmount();
+				rmSync(dir, { recursive: true, force: true });
+			}
 		},
+		STREAM_TEST_TIMEOUT_MS,
 	);
 });

@@ -95,7 +95,7 @@ import {
 	serializeAssistantText,
 } from "./agent-loop-utils";
 import { applyActualUsageToContextDebug } from "./context-assembly";
-import { resolveClientSessionHost } from "./delegation";
+import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
 import { segmentAssembledMessages } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
@@ -2841,6 +2841,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			? (tracker.openDispatch(this.config.threadId, toolCall.id, toolCall.name) as Context)
 			: context.active();
 		const traceCarrier = context.with(dispatchCtx, () => injectTraceContext());
+		const workspace = findThreadWorkspaceRefString(this.ctx.db, this.config.threadId);
 
 		const payload: ClientToolPayload = {
 			thread_id: this.config.threadId,
@@ -2848,6 +2849,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			tool_name: toolCall.name,
 			args: toolCall.input,
 			timeout_ms: clientWaitMs,
+			...(workspace ? { workspace } : {}),
 		};
 		const clientToolKey = `client-tool:${this.config.threadId}:${toolCall.id}`;
 		let awaitId: string;

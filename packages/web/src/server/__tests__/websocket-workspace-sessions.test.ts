@@ -389,5 +389,49 @@ describe("headless workspace sessions (#342)", () => {
 			expect(liveSessions("t1")).toHaveLength(1);
 			expect(ws.frames("workspace:thread_bound")).toHaveLength(1);
 		});
+
+		it("attaches on demand for a relayed call whose binding has not synced (#421)", () => {
+			const ws = openWorkspace("bound");
+			seedThread("t1");
+			// No workspace_binding row on this host yet: plain lookup finds nothing.
+			expect(handler.registry.getConnectionForTool("t1", "boundless_read")).toBeUndefined();
+			// A ref naming another workspace or another host does not attach.
+			expect(
+				handler.registry.getConnectionForTool("t1", "boundless_read", "other"),
+			).toBeUndefined();
+			expect(
+				handler.registry.getConnectionForTool("t1", "boundless_read", "bound@desktop"),
+			).toBeUndefined();
+
+			const conn = handler.registry.getConnectionForTool("t1", "boundless_read", "bound@laptop");
+			expect(conn).toBeDefined();
+			expect(liveSessions("t1")).toEqual([{ connection_id: conn as string, site_id: LOCAL }]);
+			expect(ws.frames("workspace:thread_bound")).toEqual([
+				{ type: "workspace:thread_bound", thread_id: "t1" },
+			]);
+
+			// The first attempt executes: the call dispatches to the worker now.
+			eventBus.emit("client_tool_call:created", {
+				threadId: "t1",
+				callId: "call-1",
+				entryId: "entry-1",
+				toolName: "boundless_read",
+				arguments: { file_path: "README.md" },
+			});
+			expect(ws.frames("tool:call")).toMatchObject([{ call_id: "call-1", thread_id: "t1" }]);
+
+			// Reconcile before the binding syncs holds the on-demand attach.
+			handler.reconcileWorkspaceSessions();
+			expect(ws.frames("workspace:thread_unbound")).toHaveLength(0);
+			expect(handler.registry.getConnectionForTool("t1", "boundless_read")).toBe(conn);
+
+			// Once the binding arrives the attach is an ordinary bound one.
+			setThreadWorkspaceBinding(db, "t1", "bound", REMOTE);
+			handler.reconcileWorkspaceSessions();
+			expect(ws.frames("workspace:thread_bound")).toHaveLength(1);
+			setThreadWorkspaceBinding(db, "t1", null, REMOTE);
+			handler.reconcileWorkspaceSessions();
+			expect(ws.frames("workspace:thread_unbound")).toHaveLength(1);
+		});
 	});
 });

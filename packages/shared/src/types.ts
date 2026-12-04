@@ -965,6 +965,8 @@ export interface ClientToolPayload {
 	tool_name: string;
 	args: Record<string, unknown>;
 	timeout_ms: number;
+	/** Workspace ref (`name` / `name@host`) the session thread is bound to (#421). */
+	workspace?: string;
 }
 
 /**
