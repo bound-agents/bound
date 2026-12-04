@@ -43,6 +43,7 @@ import { App } from "./tui/App";
 import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
 import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
+import { resolveWorkspaceArgs, runWorkspaceWorker } from "./workspace/run";
 
 export async function shutdownBeforeFatalExit(
 	shutdown: () => Promise<void> = shutdownTelemetry,
@@ -144,6 +145,14 @@ export interface ParsedArgs {
 	uninstallSandboxSetup: boolean;
 	/** Opt-in fullscreen TUI (#322): alternate screen, app-owned scrolling, mouse wheel. */
 	fullscreen: boolean;
+	/** Headless workspace mode (#342): repo path served to bound threads, or null. */
+	workspace: string | null;
+	/** Workspace name threads bind to (default: basename of the repo path). */
+	workspaceName: string | null;
+	/** Idle period before a thread's worktree is removed (ms or duration string). */
+	idleTtl: string | null;
+	/** Directory for per-thread worktrees (default `<repo>/.worktrees`). */
+	worktreeDir: string | null;
 }
 
 const parseArgsCommand = buildCommand({
@@ -188,6 +197,34 @@ const parseArgsCommand = buildCommand({
 				default: false,
 				withNegated: false,
 			},
+			workspace: {
+				kind: "parsed",
+				parse: String,
+				brief: "Run headless, serving boundless tools for threads bound to this repo",
+				optional: true,
+				placeholder: "repo-path",
+			},
+			workspaceName: {
+				kind: "parsed",
+				parse: String,
+				brief: "Workspace name threads bind to (default: repo directory name)",
+				optional: true,
+				placeholder: "name",
+			},
+			idleTtl: {
+				kind: "parsed",
+				parse: String,
+				brief: "Remove a thread's idle worktree after this long (default 24h)",
+				optional: true,
+				placeholder: "duration",
+			},
+			worktreeDir: {
+				kind: "parsed",
+				parse: String,
+				brief: "Directory for per-thread worktrees (default <repo>/.worktrees)",
+				optional: true,
+				placeholder: "path",
+			},
 		},
 		positional: { kind: "array", parameter: { brief: "Ignored", parse: String } },
 	},
@@ -200,6 +237,10 @@ const parseArgsCommand = buildCommand({
 			setupSandbox: boolean;
 			uninstallSandboxSetup: boolean;
 			fullscreen: boolean;
+			workspace?: string;
+			workspaceName?: string;
+			idleTtl?: string;
+			worktreeDir?: string;
 		},
 		..._ignored: string[]
 	): void {
@@ -210,6 +251,10 @@ const parseArgsCommand = buildCommand({
 			setupSandbox: flags.setupSandbox,
 			uninstallSandboxSetup: flags.uninstallSandboxSetup,
 			fullscreen: flags.fullscreen,
+			workspace: flags.workspace ?? null,
+			workspaceName: flags.workspaceName ?? null,
+			idleTtl: flags.idleTtl ?? null,
+			worktreeDir: flags.worktreeDir ?? null,
 		};
 	},
 });
@@ -346,6 +391,56 @@ async function runAcpMode(args: {
 	}
 }
 
+/**
+ * Runs boundless headless as a named workspace session (`--workspace`, #342):
+ * no TUI, no thread of its own. Threads bound to the workspace name get the
+ * boundless tool set, each in its own linked worktree of the repo.
+ */
+async function runWorkspaceMode(parsed: ParsedArgs & { workspace: string }): Promise<void> {
+	let resolved: ReturnType<typeof resolveWorkspaceArgs>;
+	try {
+		resolved = resolveWorkspaceArgs({
+			repoPath: parsed.workspace,
+			name: parsed.workspaceName,
+			idleTtl: parsed.idleTtl,
+			worktreeDir: parsed.worktreeDir,
+		});
+	} catch (error) {
+		process.stderr.write(`Error: ${(error as Error).message}\n`);
+		process.exit(1);
+	}
+	await loadBuildInfo();
+	const configDir = join(homedir(), ".bound", "less");
+	mkdirSync(configDir, { recursive: true });
+	const config = await loadConfig(configDir);
+	if (parsed.urlArg) config.url = parsed.urlArg;
+	let shell: ResolvedShell;
+	try {
+		shell = resolveShell(config.shell);
+	} catch (error) {
+		process.stderr.write(`${(error as Error).message}\n`);
+		process.exit(1);
+	}
+	const logger = new AppLogger(configDir);
+	try {
+		await runWorkspaceWorker({
+			...resolved,
+			url: config.url,
+			hostname: getHostname(),
+			shell,
+			sandboxSetting: config.sandbox,
+			logger,
+			contextFiles: config.contextFiles,
+		});
+	} catch (error) {
+		process.stderr.write(`Error: ${(error as Error).message}\n`);
+		process.exitCode = 1;
+	} finally {
+		logger.close();
+		await shutdownTelemetry();
+	}
+}
+
 async function main(): Promise<void> {
 	const terminalTitle = new TerminalTitleController();
 	try {
@@ -379,6 +474,10 @@ async function main(): Promise<void> {
 		// so initialize() can report the running commit as the agent version.
 		if (acp) {
 			await runAcpMode({ attachArg, urlArg });
+			return;
+		}
+		if (parsed.workspace !== null) {
+			await runWorkspaceMode({ ...parsed, workspace: parsed.workspace });
 			return;
 		}
 

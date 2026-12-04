@@ -1,6 +1,6 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
+import { applySchema, findTaskWorkspaceBinding } from "@bound/core";
 import type { ToolContext } from "../../types";
 import { createTaskTool } from "../task";
 
@@ -388,6 +388,33 @@ describe("Native Task Tool", () => {
 
 			expect(result).toMatch(/Error/);
 			expect(result).toMatch(/s, m, h, or d/);
+		});
+	});
+
+	describe("action=schedule workspace (#342)", () => {
+		it("binds the task to a headless workspace", async () => {
+			const tool = createTaskTool(toolContext);
+			const taskId = await getExecute(tool)({
+				action: "schedule",
+				task_description: "run the tests",
+				delay: "now",
+				workspace: "bound@MSI",
+			});
+			expect(taskId).not.toMatch(/Error/);
+			expect(findTaskWorkspaceBinding(db, taskId.trim())).toEqual({ name: "bound", host: "MSI" });
+		});
+
+		it("rejects a malformed workspace and creates no task", async () => {
+			const tool = createTaskTool(toolContext);
+			const result = await getExecute(tool)({
+				action: "schedule",
+				task_description: "x",
+				delay: "now",
+				workspace: "not valid",
+			});
+			expect(result).toMatch(/^Error: invalid workspace/);
+			const count = db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as { n: number };
+			expect(count.n).toBe(0);
 		});
 	});
 

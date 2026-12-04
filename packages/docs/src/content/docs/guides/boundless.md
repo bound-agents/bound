@@ -157,6 +157,7 @@ The override isn't persisted. The default URL is `http://localhost:3001`.
 
 ```text
 boundless [--attach thread-id] [--url url] [--acp] [--fullscreen]
+boundless --workspace repo-path [--workspace-name name] [--idle-ttl duration] [--worktree-dir path] [--url url]
 ```
 
 Each flag takes its value either as the next argument or attached with `=`, so
@@ -171,6 +172,9 @@ Each flag takes its value either as the next argument or attached with `=`, so
 `--fullscreen` opts into the fullscreen layout described in
 [Use the fullscreen layout](#use-the-fullscreen-layout). Without it, `boundless` keeps the default
 layout.
+
+`--workspace` runs `boundless` headless as a named workspace session instead of opening the
+terminal UI. See [Serve unattended threads from a workspace](#serve-unattended-threads-from-a-workspace).
 
 ## Use the fullscreen layout
 
@@ -349,6 +353,59 @@ header counts effects by status. When the run finishes, the card moves into term
 alongside its program, input, and result.
 With `--fullscreen`, running cards render at the position where the run started instead of below
 the transcript.
+
+## Serve unattended threads from a workspace
+
+A scheduled task, webhook wakeup, or heartbeat thread has no terminal attached, so it normally gets
+no `boundless_*` tools. A headless workspace session serves those tools for every thread bound to
+it:
+
+```bash
+boundless --workspace ~/src/bound
+```
+
+The command connects to the Bound server, registers the workspace under the repository directory's
+name (`bound` here; override with `--workspace-name`), and runs until `Ctrl+C` or `SIGTERM`. It
+renders no terminal UI and attaches to no thread of its own.
+
+Bind a thread to the workspace by scheduling a task with the `task` tool's `workspace` parameter.
+Each firing binds the task's thread to that workspace:
+
+```text
+task action=schedule delay=now workspace=bound task_description="Run git status and bun test packages/core"
+```
+
+`workspace` takes `name` (any host serving that name) or `name@host` (only the session on the host
+whose name is `host`), so one thread can run macOS and Windows commands by binding to each host's
+workspace in turn. A loop running on another host reaches the workspace through the same client-tool
+relay an interactive session uses. Each registered workspace advertises its tools and host to the
+whole cluster, so a task that fires on one host and binds a workspace on another has the
+`boundless_*` tools on its first turn.
+
+Each bound thread gets its own linked git worktree, `<repo>/.worktrees/ws-<thread-id>`, created with
+`git worktree add --detach` at the repository's `HEAD` on the thread's first tool call. Every tool
+call for that thread runs with that worktree as its working directory, so two concurrent threads on
+one workspace never see each other's uncommitted changes. Set `--worktree-dir` to keep the worktrees
+somewhere else; add `.worktrees/` to the repository's `.gitignore` if it isn't there.
+
+The tool set and sandbox policy match the terminal client: writes are confined to the thread's
+worktree and temporary directories, `.git/config` and `.git/hooks` stay read-only, the database
+guard applies, results are capped at 256 KiB, and auxiliary threads queue behind the per-session
+in-flight cap.
+
+Worktrees are removed:
+
+- When the thread's workspace binding goes away, or the thread is deleted. Uncommitted changes in
+  that worktree are discarded.
+- After `--idle-ttl` without a tool call (default 24 hours; accepts milliseconds, `6h`, or
+  `PT6H`). A worktree that still holds uncommitted changes is kept and checked again after another
+  idle period.
+
+Stopping the worker leaves worktrees on disk; a restarted worker reuses them. The server drops the
+workspace session when the worker disconnects, and a tool call that was in flight fails with the
+usual lost-client-session error. An interactive `boundless` attach to a bound thread takes
+precedence over the workspace; the workspace resumes serving the thread once that terminal
+detaches.
 
 ## Connect an ACP editor
 

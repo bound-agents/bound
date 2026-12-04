@@ -1,4 +1,10 @@
-import { findTaskExistenceById, insertRow, updateRow } from "@bound/core";
+import {
+	findTaskExistenceById,
+	insertRow,
+	parseWorkspaceRef,
+	setTaskWorkspaceBinding,
+	updateRow,
+} from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
 import { randomUUID } from "@bound/shared";
 import { z } from "zod";
@@ -73,6 +79,12 @@ const taskSchema = z.object({
 		.enum(["results", "status", "file"])
 		.optional()
 		.describe("How to inject dependency results (for schedule)"),
+	workspace: z
+		.string()
+		.optional()
+		.describe(
+			"Headless boundless workspace to bind the task's thread to (for schedule): 'name' or 'name@host'. The thread's boundless_* tools then run in an isolated worktree served by `boundless --workspace` even with no terminal attached.",
+		),
 	// ── update fields ──
 	task_id: z.string().optional().describe("ID of the task to update (for update)"),
 	// ── mutable config fields (schedule + update) ──
@@ -192,6 +204,11 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 
 	const threadId = input.thread_id ?? ctx.threadId ?? null;
 
+	const workspace = input.workspace?.trim() ? input.workspace.trim() : undefined;
+	if (workspace !== undefined && !parseWorkspaceRef(workspace)) {
+		return `Error: invalid workspace '${workspace}' (expected 'name' or 'name@host'; names use letters, digits, '.', '_', '-')`;
+	}
+
 	insertRow(
 		ctx.db,
 		"tasks",
@@ -232,6 +249,10 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 		},
 		ctx.siteId,
 	);
+
+	if (workspace !== undefined) {
+		setTaskWorkspaceBinding(ctx.db, taskId, workspace, ctx.siteId);
+	}
 
 	return taskId;
 }

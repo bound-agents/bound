@@ -8,14 +8,17 @@ import {
 	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
 	findClusterConfigValueByKey,
+	findTaskWorkspaceBinding,
 	findThreadById,
 	findThreadIdById,
+	findThreadWorkspaceBinding,
 	HOST_HEARTBEAT_INTERVAL,
 	insertDurableWork,
 	insertRow,
 	listEventTasksByTrigger,
 	releaseDurableWorkClaim,
 	resolveEffectiveModelHint,
+	setThreadWorkspaceBinding,
 	updateRow,
 	updateRowIf,
 	withTx,
@@ -1835,6 +1838,24 @@ export class Scheduler {
 						},
 						this.ctx.siteId,
 					);
+				}
+
+				// #342: a task scheduled with `workspace` binds its thread to that
+				// headless workspace session on every firing (cron rotation mints a
+				// fresh thread), so the run gets boundless_* tools with no TUI.
+				const taskWorkspace = findTaskWorkspaceBinding(this.ctx.db, task.id);
+				if (taskWorkspace) {
+					const current = findThreadWorkspaceBinding(this.ctx.db, threadId);
+					if (current?.name !== taskWorkspace.name || current?.host !== taskWorkspace.host) {
+						setThreadWorkspaceBinding(
+							this.ctx.db,
+							threadId,
+							taskWorkspace.host
+								? `${taskWorkspace.name}@${taskWorkspace.host}`
+								: taskWorkspace.name,
+							this.ctx.siteId,
+						);
+					}
 				}
 
 				// Deliver the task payload as a synthetic retrieve_task tool call.

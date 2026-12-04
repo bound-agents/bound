@@ -60,3 +60,4 @@ export * from "./threads";
 export * from "./turns";
 export * from "./users";
 export * from "./webhooks";
+export * from "./workspace-bindings";
