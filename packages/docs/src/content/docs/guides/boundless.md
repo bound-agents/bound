@@ -204,9 +204,13 @@ keyboard and mouse-wheel input until it closes.
 The list holds every Yard run on the thread, each run's effects indented beneath it, and every
 `aux` invocation from this thread. Each row shows status, duration, and the aux thread ID.
 Runs that finished before this terminal attached come from the thread's saved tool calls and
-results. They list without per-effect rows, because effects are not saved, but you can still open
-them: a saved Yard shows its program, input, and result, and a saved aux invocation loads its
-thread. A saved Yard takes its duration and tool and `infer()` counts from the run's recorded usage,
+results. Their tool and `infer()` effects are not saved, but you can still open them: a saved Yard
+shows its program, input, and result, and a saved aux invocation loads its thread.
+Every `aux` effect inside a Yard links to the exact aux thread it ran on, and `Enter` on it opens
+that thread. A saved Yard lists its aux effects indented beneath it from the thread IDs its result
+recorded. Yards saved before results recorded them match the thread's child threads by time: a
+child thread created while the Yard ran lists under it, and any other child thread lists as a
+standalone aux invocation. A saved Yard takes its duration and tool and `infer()` counts from the run's recorded usage,
 for example `10 tools, 1 infer · 1m 23s`, and omits them when the result recorded none. A saved aux
 invocation shows no duration until its thread loads, then the span from the thread's first message
 to its last. Aux invocations made outside a Yard are listed after the runs. `Enter` opens the selected

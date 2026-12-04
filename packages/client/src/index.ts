@@ -14,6 +14,7 @@ export type {
 	BoundClientEvents,
 	CacheMarker,
 	CancelResult,
+	ChildThreadSummary,
 	ClusterDefaultsResponse,
 	ClusterModelInfo,
 	ConnectionState,

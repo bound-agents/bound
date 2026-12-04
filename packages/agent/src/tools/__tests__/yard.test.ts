@@ -749,7 +749,10 @@ describe("createYardTool", () => {
 					catch (e) { return [report, e.message]; }
 				}`,
 			});
-			expect(JSON.parse(raw).result).toEqual([
+			// An aux_thread-bearing effect makes the root result carry
+			// metadata.aux_threads (#418); the LLM-visible content is unchanged.
+			const content = typeof raw === "string" ? raw : (raw as { content: string }).content;
+			expect(JSON.parse(content).result).toEqual([
 				"Auxiliary agent 'impl' completed with error: tests failed",
 				"Error: file not found",
 			]);

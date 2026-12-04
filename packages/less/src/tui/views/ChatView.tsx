@@ -1,4 +1,4 @@
-import type { BoundClient, ConnectionState } from "@bound/client";
+import type { BoundClient, ChildThreadSummary, ConnectionState } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
 import { type Message, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
@@ -139,6 +139,7 @@ import {
 	viewportWindow,
 } from "../util/viewport";
 import {
+	attachHistoricalChildThreads,
 	buildYardInspectorEntries,
 	mergeAuxRuns,
 	mergeInspectableYards,
@@ -1034,19 +1035,40 @@ export function ChatView({
 				: null,
 		[inspectorOpen, messages],
 	);
+	// Child threads (#418): Yard runs persisted before their results carried
+	// `metadata.aux_threads` link to their aux threads only through the
+	// thread's children. Fetched each time the inspector opens; an older
+	// server (404) or a client without the method leaves the list empty.
+	const [childThreads, setChildThreads] = useState<readonly ChildThreadSummary[]>([]);
+	useEffect(() => {
+		setChildThreads([]);
+		if (!inspectorOpen || !client || typeof client.listChildThreads !== "function") return;
+		let cancelled = false;
+		client.listChildThreads(threadId).then(
+			(children) => {
+				if (!cancelled && Array.isArray(children)) setChildThreads(children);
+			},
+			() => {},
+		);
+		return () => {
+			cancelled = true;
+		};
+	}, [inspectorOpen, client, threadId]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: inspectorTick refreshes live durations
-	const inspectorEntries = useMemo(
-		() =>
-			persistedRuns
-				? buildYardInspectorEntries(
-						mergeInspectableYards(yardExecutions, persistedRuns.yards),
-						mergeAuxRuns(auxRuns, persistedRuns.auxRuns),
-						Date.now(),
-						persistedRuns.programs,
-					)
-				: [],
-		[persistedRuns, yardExecutions, auxRuns, inspectorTick],
-	);
+	const inspectorEntries = useMemo(() => {
+		if (!persistedRuns) return [];
+		const linked = attachHistoricalChildThreads(
+			mergeInspectableYards(yardExecutions, persistedRuns.yards),
+			mergeAuxRuns(auxRuns, persistedRuns.auxRuns),
+			childThreads,
+		);
+		return buildYardInspectorEntries(
+			linked.yards,
+			linked.auxRuns,
+			Date.now(),
+			persistedRuns.programs,
+		);
+	}, [persistedRuns, yardExecutions, auxRuns, childThreads, inspectorTick]);
 
 	// Plain-click targets (#398): the press cell and whether a drag left it.
 	const pressRef = useRef<CellPoint | null>(null);

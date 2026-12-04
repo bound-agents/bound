@@ -13,6 +13,7 @@ import {
 import { isFullscreenReservedInput, isInspectorKey } from "../tui/util/fullscreen";
 import { buildTranscriptLines, createTranscriptLineCache } from "../tui/util/transcript-lines";
 import {
+	attachHistoricalChildThreads,
 	auxThreadSpanMs,
 	buildYardInspectorDetailRows,
 	buildYardInspectorEntries,
@@ -772,5 +773,299 @@ describe("nested aux threads render through <MessageBlock> (#417)", () => {
 		expect(frame).toContain("BASE-ROW-0");
 		expect(frame).toContain("╭─ Yard & aux inspector (1/1)");
 		r.unmount();
+	});
+});
+
+describe("Yard → aux thread linkage (#418)", () => {
+	const row = (id: string, role: string, created: string, extra: Partial<Message>): Message =>
+		({
+			id,
+			thread_id: "thread-123",
+			role,
+			content: "",
+			model_id: null,
+			tool_name: null,
+			created_at: created,
+			modified_at: null,
+			host_origin: "h",
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+			...extra,
+		}) as Message;
+	const yardCall = (id: string, created: string) =>
+		row(`c-${id}`, "tool_call", created, {
+			content: JSON.stringify([{ type: "tool_use", id, name: "yard", input: { program: "P" } }]),
+		});
+	const yardResult = (id: string, created: string, elapsedMs: number, metadata: unknown = null) =>
+		row(`r-${id}`, "tool_result", created, {
+			tool_name: id,
+			content: JSON.stringify({
+				result: "ok",
+				trace_id: `trace-${id}`,
+				usage: { elapsed_ms: elapsedMs, tool_calls: 2, inference_calls: 0 },
+			}),
+			metadata: metadata === null ? null : JSON.stringify(metadata),
+		});
+
+	it("binds live aux effects by aux_thread_id, even two auxes with the same agent name", () => {
+		const base = { thread_id: "t", trace_id: "tr", run_id: "r" } as const;
+		let state = reduceYardExecution(EMPTY_YARD_STATE, {
+			...base,
+			node_id: "r",
+			parent_id: null,
+			seq: 1,
+			phase: "started",
+			node: { kind: "run", depth: 0 },
+		});
+		const effect = (
+			nodeId: string,
+			seq: number,
+			phase: "started" | "completed",
+			auxId?: string,
+		) => {
+			state = reduceYardExecution(state, {
+				...base,
+				node_id: nodeId,
+				parent_id: "r",
+				seq,
+				phase,
+				node: { kind: "tool", name: "aux:skeptic" },
+				...(phase === "started"
+					? { started_at: "2026-12-03T10:00:00.000Z" }
+					: { finished_at: "2026-12-03T10:00:05.000Z" }),
+				...(auxId ? { aux_thread_id: auxId } : {}),
+			});
+		};
+		effect("n1", 2, "started");
+		effect("n2", 3, "started");
+		// n2 finishes first; its aux:started event arrived first too.
+		effect("n2", 4, "completed", "thread-second");
+		effect("n1", 5, "completed", "thread-first");
+		const live = state.live.get("tr");
+		expect(live?.nodes.find((n) => n.id === "n1")?.auxThreadId).toBe("thread-first");
+		expect(live?.nodes.find((n) => n.id === "n2")?.auxThreadId).toBe("thread-second");
+		const runs: AuxRun[] = [
+			{ threadId: "thread-second", agentName: "skeptic", background: false, startedAt: 1 },
+			// thread-first has no aux:started event: synthesized from the node.
+		];
+		const entries = buildYardInspectorEntries(
+			[{ tree: live as YardTreeSnapshot, running: true }],
+			runs,
+			NOW,
+		);
+		const nodes = entries.filter((e) => e.kind === "node");
+		expect(nodes.map((e) => e.auxRun?.threadId)).toEqual(["thread-first", "thread-second"]);
+		expect(nodes[0].auxRun).toMatchObject({ agentName: "skeptic", background: false });
+		expect(nodes[0].auxRun?.finishedAt).toBe(Date.parse("2026-12-03T10:00:05.000Z"));
+		// No standalone duplicate of an exactly-linked run.
+		expect(entries.some((e) => e.kind === "aux")).toBe(false);
+	});
+
+	it("rebuilds persisted yard metadata.aux_threads into indented child aux entries", () => {
+		const messages = [
+			yardCall("tu-y", "2026-12-03T10:00:10.000Z"),
+			yardResult("tu-y", "2026-12-03T10:00:10.002Z", 10_000, {
+				aux_threads: [
+					{
+						thread_id: "eeeeeeee-1",
+						agent_name: "skeptic",
+						phase: "completed",
+						started_at: "2026-12-03T10:00:01.000Z",
+						finished_at: "2026-12-03T10:00:04.000Z",
+					},
+					{
+						thread_id: "ffffffff-2",
+						agent_name: "skeptic",
+						phase: "failed",
+						started_at: "2026-12-03T10:00:02.000Z",
+						finished_at: "2026-12-03T10:00:09.000Z",
+					},
+					{ thread_id: 7 },
+				],
+			}),
+		];
+		const [yard] = reconstructPersistedYards(messages);
+		expect(yard.nodes.slice(1)).toMatchObject([
+			{
+				parentId: "trace-tu-y",
+				node: { kind: "tool", name: "aux:skeptic" },
+				auxThreadId: "eeeeeeee-1",
+			},
+			{ parentId: "trace-tu-y", phase: "failed", auxThreadId: "ffffffff-2" },
+		]);
+		const entries = buildYardInspectorEntries([{ tree: yard, running: false }], [], NOW);
+		expect(entries.map((e) => [e.kind, e.depth])).toEqual([
+			["yard", 0],
+			["node", 1],
+			["node", 1],
+		]);
+		expect(entries[1].label).toContain("aux · skeptic · 3.0s · thread eeeeeeee");
+		expect(entries[2].auxRun?.threadId).toBe("ffffffff-2");
+	});
+
+	it("attaches historical child threads by Yard time window, else lists them standalone", () => {
+		const yards = reconstructPersistedYards([
+			yardCall("tu-a", "2026-12-03T10:01:00.000Z"),
+			yardResult("tu-a", "2026-12-03T10:01:00.002Z", 60_000),
+		]).map((tree) => ({ tree, running: false }));
+		const known: AuxRun = {
+			threadId: "known",
+			agentName: "x",
+			background: false,
+			startedAt: Date.parse("2026-12-03T10:00:30.000Z"),
+		};
+		const child = (id: string, created: string, name: string | null = "skeptic") => ({
+			id,
+			title: `aux: ${id}`,
+			agent_id: name ? "agent" : null,
+			agent_name: name,
+			created_at: created,
+			last_message_at: "2026-12-03T10:00:50.000Z",
+		});
+		const linked = attachHistoricalChildThreads(
+			yards,
+			[known],
+			[
+				child("in-window", "2026-12-03T10:00:20.000Z"),
+				child("slack-edge", "2026-12-03T09:59:58.500Z"),
+				child("known", "2026-12-03T10:00:30.000Z"),
+				child("before", "2026-12-03T09:50:00.000Z", null),
+			],
+		);
+		const nodes = linked.yards[0].tree.nodes.slice(1);
+		expect(nodes.map((n) => n.auxThreadId)).toEqual(["in-window", "slack-edge"]);
+		expect(nodes[0]).toMatchObject({
+			parentId: "trace-tu-a",
+			node: { kind: "tool", name: "aux:skeptic" },
+			phase: "completed",
+			startedAt: "2026-12-03T10:00:20.000Z",
+			finishedAt: "2026-12-03T10:00:50.000Z",
+		});
+		expect(linked.auxRuns.map((r) => r.threadId)).toEqual(["before", "known"]);
+		expect(linked.auxRuns[0]).toMatchObject({ agentName: "aux: before", persisted: true });
+		// A Yard that already lists aux children is never window-matched.
+		const again = attachHistoricalChildThreads(
+			linked.yards,
+			[],
+			[child("late", "2026-12-03T10:00:40.000Z")],
+		);
+		expect(again.yards[0].tree.nodes).toHaveLength(3);
+		expect(again.auxRuns.map((r) => r.threadId)).toEqual(["late"]);
+	});
+
+	it("Ctrl+O opens a Yard-nested historical aux thread and renders its messages", async () => {
+		const CHILD = "abcdef12-1111-2222-3333-444444444444";
+		const messages = [
+			row("u1", "user", "2026-12-03T10:00:00.000Z", { content: "go" }),
+			yardCall("tu-h", "2026-12-03T10:01:00.000Z"),
+			yardResult("tu-h", "2026-12-03T10:01:00.002Z", 60_000),
+		];
+		const childMessages = [
+			{ ...auxMessages[0], thread_id: CHILD, content: "NESTED-ERRAND" },
+			{ ...auxMessages[1], thread_id: CHILD, content: "NESTED-REPLY" },
+		] as Message[];
+		const listMessages = vi.fn(async (id: string) => (id === CHILD ? childMessages : []));
+		const listChildThreads = vi.fn(async () => [
+			{
+				id: CHILD,
+				title: "aux: skeptic",
+				agent_id: "agent-1",
+				agent_name: "skeptic",
+				created_at: "2026-12-03T10:00:10.000Z",
+				last_message_at: "2026-12-03T10:00:40.000Z",
+			},
+		]);
+		const client = {
+			on: vi.fn(),
+			off: vi.fn(),
+			listMessages,
+			listChildThreads,
+		} as unknown as ChatViewProps["client"];
+		const props: ChatViewProps = {
+			client,
+			threadId: "thread-123",
+			model: "m",
+			connectionState: "connected",
+			cwd: "/tmp/w",
+			commitHash: "sha",
+			messages,
+			inFlightTools: new Map(),
+			mcpServerCount: 0,
+			bannerMessage: null,
+			bannerType: null,
+			ctrlCHint: null,
+			isProcessing: false,
+			onModelChange: vi.fn(),
+			onModelPicker: vi.fn(),
+			onAttachThread: vi.fn(),
+			onMcpView: vi.fn(),
+			onInspect: vi.fn(),
+			onClear: vi.fn(),
+			onBannerDismiss: vi.fn(),
+			onSendMessage: vi.fn(),
+			fullscreen: true,
+		};
+		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
+		await tick();
+		stdin.write("\u000F");
+		await tick();
+		expect(listChildThreads).toHaveBeenCalledWith("thread-123");
+		const open = lastFrame() ?? "";
+		expect(open).toContain("Yard & aux inspector — 2 entries");
+		// The child list arrives after the pane mounts on the Yard row.
+		expect(open).toContain("aux · skeptic · 30.0s · thread abcdef12");
+		stdin.write("j");
+		await tick();
+		expect(lastFrame()).toMatch(/❯ .*aux · skeptic · 30\.0s · thread abcdef12/);
+		stdin.write("\r");
+		await tick();
+		expect(listMessages).toHaveBeenCalledWith(CHILD);
+		stdin.write("G");
+		await tick();
+		expect(lastFrame()).toContain("NESTED-REPLY");
+		unmount();
+	});
+
+	it("tolerates a server without GET /api/threads/:id/children", async () => {
+		const client = {
+			on: vi.fn(),
+			off: vi.fn(),
+			listMessages: vi.fn(async () => []),
+			listChildThreads: vi.fn(async () => {
+				throw new Error("HTTP 404");
+			}),
+		} as unknown as ChatViewProps["client"];
+		const { lastFrame, stdin, unmount } = render(
+			React.createElement(ChatView, {
+				client,
+				threadId: "thread-123",
+				model: "m",
+				connectionState: "connected",
+				cwd: "/tmp/w",
+				commitHash: "sha",
+				messages: [],
+				inFlightTools: new Map(),
+				mcpServerCount: 0,
+				bannerMessage: null,
+				bannerType: null,
+				ctrlCHint: null,
+				isProcessing: false,
+				onModelChange: vi.fn(),
+				onModelPicker: vi.fn(),
+				onAttachThread: vi.fn(),
+				onMcpView: vi.fn(),
+				onInspect: vi.fn(),
+				onClear: vi.fn(),
+				onBannerDismiss: vi.fn(),
+				onSendMessage: vi.fn(),
+				fullscreen: true,
+			} satisfies ChatViewProps),
+		);
+		await tick();
+		stdin.write("\u000F");
+		await tick();
+		expect(lastFrame()).toContain("No Yard runs or aux invocations in this thread yet.");
+		unmount();
 	});
 });

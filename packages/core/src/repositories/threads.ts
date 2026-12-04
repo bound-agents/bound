@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Thread } from "@bound/shared";
-import { getOne, queryBuilder } from "../query-builder";
+import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /**
  * `SELECT *` over `threads`, narrowed to the `Thread` domain shape: the DDL
@@ -127,5 +127,41 @@ export function findThreadAgentIdById(
 			.select("agent_id")
 			.where("id", "=", id)
 			.where("deleted", "=", 0),
+	);
+}
+
+/** One live child thread of a parent, with its aux identity's name when it has one. */
+export interface ChildThreadRow {
+	id: string;
+	title: string | null;
+	agent_id: string | null;
+	agent_name: string | null;
+	created_at: string;
+	last_message_at: string;
+}
+
+/**
+ * Live threads whose `parent_thread_id` is `parentThreadId`, oldest first.
+ * Aux child threads carry their identity's name (from `agents`) so a UI can
+ * label them without a second lookup (#418).
+ */
+export function listChildThreadsByParentId(db: Database, parentThreadId: string): ChildThreadRow[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("threads as t")
+			.leftJoin("agents as a", "a.id", "t.agent_id")
+			.select([
+				"t.id as id",
+				"t.title as title",
+				"t.agent_id as agent_id",
+				"a.name as agent_name",
+				"t.created_at as created_at",
+				"t.last_message_at as last_message_at",
+			])
+			.where("t.parent_thread_id", "=", parentThreadId)
+			.where("t.deleted", "=", 0)
+			.orderBy("t.created_at", "asc")
+			.orderBy("t.id", "asc"),
 	);
 }

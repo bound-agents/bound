@@ -24,6 +24,7 @@ For stateless OpenAI-compatible inference at `POST /v1/responses`, see the
 | `PATCH /api/threads/:id` | Rename or update a thread |
 | `GET /api/threads/:id/status` | Get live turn status |
 | `GET /api/threads/:id/cost` | Get thread spend summary |
+| `GET /api/threads/:id/children` | List a thread's live child threads (aux invocations), oldest first, as `{ children: [{ id, title, agent_id, agent_name, created_at, last_message_at }] }`; 404 when the thread does not exist |
 | `GET /api/threads/:id/messages` | List messages in a thread |
 | `POST /api/threads/:id/messages` | Send a message to a thread |
 | `POST /api/threads/:id/redact` | Redact messages in a thread |

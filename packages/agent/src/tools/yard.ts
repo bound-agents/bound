@@ -78,6 +78,22 @@ interface YardRunScope {
 	 * CANCELS in-flight work instead of merely abandoning the await.
 	 */
 	abort: AbortController;
+	/**
+	 * Every aux effect in the tree that reported its child thread, in finish
+	 * order. Shared by reference across nested runs; the root invocation
+	 * persists it as `metadata.aux_threads` on its tool_result row so a
+	 * reattached boundless can link the Yard to its aux threads (#418).
+	 */
+	auxThreads: YardAuxThreadRecord[];
+}
+
+/** One aux child thread a Yard effect dispatched, as persisted in `metadata.aux_threads`. */
+interface YardAuxThreadRecord {
+	thread_id: string;
+	agent_name: string;
+	phase: "completed" | "failed";
+	started_at: string;
+	finished_at: string;
 }
 
 function getTracer() {
@@ -483,13 +499,24 @@ async function withEffectSpan<T>(
 	const parentId = yardNodeStorage.getStore() ?? null;
 	const runId = scope.runId ?? scope.traceId;
 	const report: EffectReport = {};
+	const startedAt = new Date().toISOString();
+	const recordAuxThread = (phase: "completed" | "failed", finishedAt: string): void => {
+		if (!report.auxThreadId || node.kind !== "tool") return;
+		scope.auxThreads.push({
+			thread_id: report.auxThreadId,
+			agent_name: node.name.startsWith("aux:") ? node.name.slice(4) : node.name,
+			phase,
+			started_at: startedAt,
+			finished_at: finishedAt,
+		});
+	};
 	emitLifecycle(ctx, scope, {
 		run_id: runId,
 		node_id: nodeId,
 		parent_id: parentId,
 		phase: "started",
 		node,
-		started_at: new Date().toISOString(),
+		started_at: startedAt,
 	});
 	const span = getTracer().startSpan("yard.effect", { attributes }, otelContext.active());
 	try {
@@ -497,13 +524,15 @@ async function withEffectSpan<T>(
 			otelContext.with(trace.setSpan(otelContext.active(), span), () => fn(report)),
 		);
 		span.setAttribute("yard.effect.status", "ok");
+		const finishedAt = new Date().toISOString();
+		recordAuxThread("completed", finishedAt);
 		emitLifecycle(ctx, scope, {
 			run_id: runId,
 			node_id: nodeId,
 			parent_id: parentId,
 			phase: "completed",
 			node,
-			finished_at: new Date().toISOString(),
+			finished_at: finishedAt,
 			...(report.auxThreadId && { aux_thread_id: report.auxThreadId }),
 			// Effect OUTPUT only (bounded): boundless's inspector shows what an
 			// effect returned (#406). Arguments are deliberately never emitted on
@@ -513,13 +542,15 @@ async function withEffectSpan<T>(
 		return value;
 	} catch (err) {
 		span.setAttribute("yard.effect.status", "error");
+		const finishedAt = new Date().toISOString();
+		recordAuxThread("failed", finishedAt);
 		emitLifecycle(ctx, scope, {
 			run_id: runId,
 			node_id: nodeId,
 			parent_id: parentId,
 			phase: "failed",
 			node,
-			finished_at: new Date().toISOString(),
+			finished_at: finishedAt,
 			summary: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
 			...(report.auxThreadId && { aux_thread_id: report.auxThreadId }),
 		});
@@ -995,7 +1026,10 @@ async function runYard(
 						inferenceTokens: out.usage.inference_tokens,
 						elapsedMs: out.usage.elapsed_ms,
 					});
-					return JSON.stringify({ result: out.result, trace_id: scope.traceId, usage: out.usage });
+					return withAuxThreads(
+						scope,
+						JSON.stringify({ result: out.result, trace_id: scope.traceId, usage: out.usage }),
+					);
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
 					span.setAttribute("yard.status", "failed");
@@ -1031,6 +1065,17 @@ async function runYard(
 	} finally {
 		span.end();
 	}
+}
+
+/**
+ * The ROOT run's successful return value: the LLM-visible content unchanged, plus
+ * `metadata.aux_threads` on the persisted tool_result row when any aux effect
+ * in the tree ran on a child thread. Nested runs return bare content — the
+ * root sees their aux threads through the shared scope array.
+ */
+function withAuxThreads(scope: YardRunScope, content: string): string | ToolResultWithMetadata {
+	if (scope.depth !== 0 || scope.auxThreads.length === 0) return content;
+	return { content, metadata: { aux_threads: scope.auxThreads.map((record) => ({ ...record })) } };
 }
 
 export function createYardTool(ctx: ToolContext): RegisteredTool {
@@ -1088,6 +1133,7 @@ export function createYardTool(ctx: ToolContext): RegisteredTool {
 				sequence: { value: 0 },
 				toolCallId: callId,
 				abort,
+				auxThreads: [],
 			};
 			try {
 				return await yardRunStorage.run(rootScope, () => runYard(ctx, parsed.value, rootScope));

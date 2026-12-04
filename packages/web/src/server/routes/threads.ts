@@ -14,6 +14,7 @@ import {
 	getHostMetaHostName,
 	getSiteId,
 	insertRow,
+	listChildThreadsByParentId,
 	listContextDebugTurnsByThread,
 	listThreadsDirectory,
 	sumTurnCostByThreadAndDirectChildren,
@@ -289,6 +290,22 @@ export function createThreadsRoutes(
 					},
 					500,
 				);
+			}
+		})
+
+		// #418: live child threads (aux invocations) of a thread, so boundless's
+		// inspector can link already-persisted Yard runs to the aux threads
+		// they dispatched.
+		.get("/:id/children", (c) => {
+			try {
+				const { id } = c.req.param();
+				if (!findLiveThreadById(db, id)) {
+					return c.json({ error: "Thread not found" }, 404);
+				}
+				return c.json({ children: listChildThreadsByParentId(db, id) });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to list child threads", details: message }, 500);
 			}
 		})
 

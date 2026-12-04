@@ -1,3 +1,4 @@
+import type { ChildThreadSummary } from "@bound/client";
 import type { Message, ThemedToken } from "@bound/shared";
 import { formatYardValue, parseLeadingJsonValue } from "@bound/shared/yard-format";
 import { highlightLineToRows, wrapTokenRow } from "../components/HighlightedCode";
@@ -261,11 +262,42 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 						seq: 0,
 						startSeq: 0,
 					},
+					...persistedAuxNodes(traceId, readMetadataBag(result.metadata)?.aux_threads),
 				],
 			});
 		}
 	}
 	return trees;
+}
+
+/**
+ * Child `aux:<name>` effect nodes from a persisted yard result's
+ * `metadata.aux_threads` (#418), parented under the run root so they list
+ * indented under the Yard. Malformed records are skipped.
+ */
+function persistedAuxNodes(traceId: string, records: unknown): YardNodeSnapshot[] {
+	if (!Array.isArray(records)) return [];
+	const nodes: YardNodeSnapshot[] = [];
+	for (const record of records) {
+		const threadId = readString(record, "thread_id");
+		const agentName = readString(record, "agent_name");
+		if (!threadId || !agentName) continue;
+		const seq = nodes.length + 1;
+		const startedAt = readString(record, "started_at");
+		const finishedAt = readString(record, "finished_at");
+		nodes.push({
+			id: `aux:${threadId}`,
+			parentId: traceId,
+			node: { kind: "tool", name: `aux:${agentName}` },
+			phase: readString(record, "phase") === "failed" ? "failed" : "completed",
+			seq,
+			startSeq: seq,
+			...(startedAt ? { startedAt } : {}),
+			...(finishedAt ? { finishedAt } : {}),
+			auxThreadId: threadId,
+		});
+	}
+	return nodes;
 }
 
 /**
@@ -464,12 +496,14 @@ export function inspectorEntryLabel(
 
 /**
  * Flatten Yard runs and aux invocations into the inspector list. Each Yard
- * run is followed by its effects (depth-indented); `aux:<name>` effects are
- * matched to the session's aux runs by agent name in dispatch order, so an
- * effect's entry carries the aux thread to fetch. Aux runs no Yard effect
- * claimed are listed after the Yards as standalone invocations. `programs`
- * (from {@link yardProgramsByToolCall}) supplies each Yard's full program by
- * tool-call id; a Yard without a persisted row falls back to its preview.
+ * run is followed by its effects (depth-indented). An `aux:<name>` effect
+ * that knows its child thread (`auxThreadId`, #418) links to that exact aux
+ * run — synthesized from the node when no `aux:started` event was seen;
+ * one without falls back to the session's aux runs by agent name in dispatch
+ * order. Aux runs no Yard effect claimed are listed after the Yards as
+ * standalone invocations. `programs` (from {@link yardProgramsByToolCall})
+ * supplies each Yard's full program by tool-call id; a Yard without a
+ * persisted row falls back to its preview.
  */
 export function buildYardInspectorEntries(
 	yards: readonly InspectableYard[],
@@ -480,9 +514,30 @@ export function buildYardInspectorEntries(
 	const entries: YardInspectorEntry[] = [];
 	const claimed = new Set<string>();
 	const claim = (name: string): AuxRun | undefined => {
-		const run = auxRuns.find((r) => r.agentName === name && !claimed.has(r.threadId));
+		const run = auxRuns.find(
+			(r) => r.agentName === name && !claimed.has(r.threadId) && !linkedIds.has(r.threadId),
+		);
 		if (run) claimed.add(run.threadId);
 		return run;
+	};
+	// Threads some effect names exactly; name-order fallback never takes them.
+	const linkedIds = new Set(
+		yards.flatMap(({ tree }) => tree.nodes.flatMap((n) => (n.auxThreadId ? [n.auxThreadId] : []))),
+	);
+	const linkExact = (node: YardNodeSnapshot, name: string, threadId: string): AuxRun => {
+		claimed.add(threadId);
+		const seen = auxRuns.find((r) => r.threadId === threadId);
+		if (seen) return seen;
+		const started = node.startedAt ? Date.parse(node.startedAt) : Number.NaN;
+		const finished = node.finishedAt ? Date.parse(node.finishedAt) : Number.NaN;
+		return {
+			threadId,
+			agentName: name,
+			background: false,
+			startedAt: Number.isFinite(started) ? started : 0,
+			...(Number.isFinite(finished) ? { finishedAt: finished } : {}),
+			...(!Number.isFinite(started) ? { persisted: true } : {}),
+		};
 	};
 	for (const { tree, running } of yards) {
 		const program =
@@ -501,7 +556,12 @@ export function buildYardInspectorEntries(
 		});
 		for (const { node, depth } of orderedNodes(tree)) {
 			const aux = auxNameOf(node);
-			const auxRun = aux !== null ? claim(aux) : undefined;
+			const auxRun =
+				aux === null
+					? undefined
+					: node.auxThreadId
+						? linkExact(node, aux, node.auxThreadId)
+						: claim(aux);
 			const nodeMs = elapsedMs(node.startedAt, node.finishedAt);
 			const detail =
 				node.phase === "failed" && node.summary
@@ -537,6 +597,88 @@ export function buildYardInspectorEntries(
 		});
 	}
 	return entries;
+}
+
+/** Slack around a persisted Yard's execution window when matching child threads. */
+const HISTORICAL_WINDOW_SLACK_MS = 2_000;
+
+/**
+ * Link a thread's already-persisted child threads (GET
+ * /api/threads/:id/children, #418) into the inspector. Runs persisted before
+ * yard results carried `metadata.aux_threads` have no record of their aux
+ * threads, so a child whose `created_at` falls inside a persisted Yard's
+ * execution window (`finishedAt - usage.elapsed_ms` … `finishedAt`, ±2s) is
+ * attached to it as an indented `aux:<name>` effect. Every other unlinked
+ * child becomes a standalone persisted aux run, so no child thread is left
+ * out of the list. Children already linked by a Yard node or an aux run are
+ * skipped.
+ */
+export function attachHistoricalChildThreads(
+	yards: readonly InspectableYard[],
+	auxRuns: readonly AuxRun[],
+	children: readonly ChildThreadSummary[],
+): { yards: InspectableYard[]; auxRuns: AuxRun[] } {
+	const known = new Set<string>(auxRuns.map((run) => run.threadId));
+	for (const { tree } of yards) {
+		for (const node of tree.nodes) if (node.auxThreadId) known.add(node.auxThreadId);
+	}
+	const windows = yards.map(({ tree, running }) => {
+		const hasAuxChild = tree.nodes.some((node) => auxNameOf(node) !== null);
+		const finished = tree.finishedAt ? Date.parse(tree.finishedAt) : Number.NaN;
+		const elapsed = tree.persistedUsage?.elapsedMs;
+		if (running || hasAuxChild || elapsed === undefined || !Number.isFinite(finished)) return null;
+		return {
+			from: finished - elapsed - HISTORICAL_WINDOW_SLACK_MS,
+			to: finished + HISTORICAL_WINDOW_SLACK_MS,
+		};
+	});
+	const attached = new Map<number, YardNodeSnapshot[]>();
+	const standalone: AuxRun[] = [];
+	for (const child of children) {
+		if (known.has(child.id)) continue;
+		known.add(child.id);
+		const agentName = child.agent_name ?? child.title ?? "thread";
+		const created = Date.parse(child.created_at);
+		const lastMessage = Date.parse(child.last_message_at);
+		const at = Number.isFinite(created)
+			? windows.findIndex((w) => w !== null && created >= w.from && created <= w.to)
+			: -1;
+		if (at >= 0) {
+			const list = attached.get(at) ?? [];
+			const tree = yards[at].tree;
+			const seq = tree.nodes.length + list.length + 1;
+			list.push({
+				id: `aux:${child.id}`,
+				parentId: tree.nodes.find((node) => node.parentId === null)?.id ?? tree.traceId,
+				node: { kind: "tool", name: `aux:${agentName}` },
+				phase: "completed",
+				seq,
+				startSeq: seq,
+				startedAt: child.created_at,
+				finishedAt: child.last_message_at,
+				auxThreadId: child.id,
+			});
+			attached.set(at, list);
+			continue;
+		}
+		standalone.push({
+			threadId: child.id,
+			agentName,
+			background: false,
+			startedAt: Number.isFinite(created) ? created : 0,
+			...(Number.isFinite(lastMessage) ? { finishedAt: lastMessage } : {}),
+			persisted: true,
+		});
+	}
+	return {
+		yards: yards.map((yard, i) => {
+			const extra = attached.get(i);
+			return extra
+				? { ...yard, tree: { ...yard.tree, nodes: [...yard.tree.nodes, ...extra] } }
+				: yard;
+		}),
+		auxRuns: [...auxRuns, ...standalone].sort((a, b) => a.startedAt - b.startedAt),
+	};
 }
 
 // ── Detail rows ────────────────────────────────────────────────────────
