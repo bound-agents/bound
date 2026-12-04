@@ -17,6 +17,12 @@ export interface AuxRun {
 	/** Client-side receipt instants (ms) — the events carry no timestamps. */
 	startedAt: number;
 	finishedAt?: number;
+	/**
+	 * Rebuilt from persisted tool_call/tool_result rows (#415). Those rows are
+	 * written together after the call returns, so their timestamps carry no
+	 * duration; the real span comes from the aux thread's own messages (#416).
+	 */
+	persisted?: boolean;
 }
 
 export interface AuxRunStartedEvent {

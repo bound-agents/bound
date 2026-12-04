@@ -135,6 +135,11 @@ export const tokens = {
 	scrollIndicator: semantic.muted,
 	overflowIndicator: semantic.muted,
 
+	// --- Fullscreen floating panes (#417) ---
+	floatingPaneBorder: semantic.special,
+	floatingPaneTitle: semantic.special,
+	floatingPaneHint: semantic.muted,
+
 	// --- Diffs ---
 	diffAdded: semantic.ok,
 	diffRemoved: semantic.err,

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import type { Message } from "@bound/shared";
 import { render } from "ink-testing-library";
 import React from "react";
+import { buildAuxThreadSources } from "../tui/components/AuxThreadTranscript";
 import { YardInspectorOverlay } from "../tui/components/YardInspectorOverlay";
 import { type AuxRun, reduceAuxCompleted, reduceAuxStarted } from "../tui/hooks/useAuxRuns";
 import {
@@ -10,9 +11,12 @@ import {
 	type YardTreeSnapshot,
 } from "../tui/hooks/useYardExecutions";
 import { isFullscreenReservedInput, isInspectorKey } from "../tui/util/fullscreen";
+import { buildTranscriptLines, createTranscriptLineCache } from "../tui/util/transcript-lines";
 import {
+	auxThreadSpanMs,
 	buildYardInspectorDetailRows,
 	buildYardInspectorEntries,
+	inspectorEntryLabel,
 	mergeAuxRuns,
 	mergeInspectableYards,
 	reconstructPersistedAuxRuns,
@@ -286,10 +290,18 @@ describe("YardInspectorOverlay (#406)", () => {
 		await tick();
 		expect(listMessages).toHaveBeenCalledWith(auxRuns[0].threadId);
 		expect(lastFrame()).not.toContain("instruction line 40");
-		expect(lastFrame()).toMatch(/↓ \d+ more/);
+		// The right-edge rail replaces the old ↑/↓ N more text (#417).
+		const railAt = (frame: string) =>
+			Bun.stripANSI(frame)
+				.split("\n")
+				.filter((line) => line.includes("│") && !line.includes("╭") && !line.includes("╰"))
+				.findIndex((line) => line.includes("┃"));
+		expect(lastFrame()).not.toMatch(/[↑↓] \d+ more/);
+		const thumbTop = railAt(lastFrame() ?? "");
+		expect(thumbTop).toBe(0);
 		stdin.write("\u001B[6~"); // PgDn
 		await tick();
-		expect(lastFrame()).toMatch(/↑ \d+ more/);
+		expect(railAt(lastFrame() ?? "")).toBeGreaterThan(thumbTop);
 		stdin.write("G");
 		await tick();
 		expect(lastFrame()).toContain("AUX-MESSAGE-29");
@@ -297,7 +309,7 @@ describe("YardInspectorOverlay (#406)", () => {
 		await tick();
 		stdin.write("j");
 		await tick();
-		expect(lastFrame()).toContain("↑ 1 more");
+		expect(lastFrame()).not.toContain("✓ aux · reviewer · completed");
 		// n steps to the next entry without leaving the detail.
 		stdin.write("n");
 		await tick();
@@ -489,7 +501,8 @@ describe("ChatView --fullscreen inspector (#406)", () => {
 		const open = lastFrame() ?? "";
 		expect(open).toContain("Yard & aux inspector — 3 entries");
 		expect(open).toContain("Yard · completed");
-		expect(open).toContain("aux · historian · done · 1m 0s · thread cccccccc");
+		// No fabricated duration from the tool rows' created_at gap (#416).
+		expect(open).toContain("aux · historian · done · thread cccccccc");
 		expect(open).toMatch(/❯ .*aux · courier · running.*thread dddddddd · background/);
 		// Open the historical aux entry: its full thread loads and scrolls.
 		stdin.write("k");
@@ -497,6 +510,8 @@ describe("ChatView --fullscreen inspector (#406)", () => {
 		stdin.write("\r");
 		await tick();
 		expect(listMessages).toHaveBeenCalledWith(AUX_THREAD);
+		// Once loaded, the header shows the thread's real message span (#416).
+		expect(lastFrame()).toContain("aux · historian · done · 1.0s · thread cccccccc");
 		stdin.write("G");
 		await tick();
 		const detail = lastFrame() ?? "";
@@ -565,6 +580,7 @@ describe("persisted run reconstruction (#415)", () => {
 				background: false,
 				startedAt: Date.parse("2026-12-03T10:00:00.000Z"),
 				finishedAt: Date.parse("2026-12-03T10:00:30.000Z"),
+				persisted: true,
 			},
 		]);
 	});
@@ -589,5 +605,172 @@ describe("persisted run reconstruction (#415)", () => {
 		const liveByCall: AuxRun = { ...liveAux, threadId: "child-9", callId: "tu-a" };
 		expect(mergeAuxRuns([liveByCall], [persistedAux])).toEqual([liveByCall]);
 		expect(mergeAuxRuns([], [persistedAux])).toEqual([persistedAux]);
+	});
+});
+
+describe("persisted durations and effect counts (#416)", () => {
+	const row = (id: string, role: string, created: string, extra: Partial<Message>): Message =>
+		({
+			id,
+			thread_id: "p",
+			role,
+			content: "",
+			model_id: null,
+			tool_name: null,
+			created_at: created,
+			modified_at: null,
+			host_origin: "h",
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+			...extra,
+		}) as Message;
+	// persistToolRoundTrip writes both rows ~2ms apart, after execution.
+	const call = (id: string) =>
+		row(`c-${id}`, "tool_call", "2026-12-03T10:00:00.000Z", {
+			content: JSON.stringify([{ type: "tool_use", id, name: "yard", input: { program: "P" } }]),
+		});
+	const result = (id: string, payload: unknown) =>
+		row(`r-${id}`, "tool_result", "2026-12-03T10:00:00.002Z", {
+			tool_name: id,
+			content: JSON.stringify(payload),
+		});
+	const text = (rows: ReturnType<typeof buildYardInspectorDetailRows>) =>
+		rows.map((r) => r.map((t) => t.content).join("")).join("\n");
+
+	it("reads elapsed time and tool/infer counts from the yard result's usage", () => {
+		const messages = [
+			call("tu-1"),
+			result("tu-1", {
+				result: 1,
+				trace_id: "t1",
+				usage: { elapsed_ms: 83_000, tool_calls: 10, inference_calls: 1, inference_tokens: 512 },
+			}),
+		];
+		const [tree] = reconstructPersistedYards(messages);
+		expect(tree.persistedUsage).toEqual({
+			elapsedMs: 83_000,
+			toolCalls: 10,
+			inferenceCalls: 1,
+			inferenceTokens: 512,
+		});
+		const [entry] = buildYardInspectorEntries([{ tree, running: false }], [], NOW);
+		expect(entry.label).toBe("Yard · completed · 10 tools, 1 infer · 1m 23s");
+		expect(entry.label).not.toContain("0/0 effects");
+		const detail = text(buildYardInspectorDetailRows(entry, 80, undefined, NOW));
+		expect(detail).toContain("Yard · completed · 10 tools, 1 infer · 1m 23s");
+		expect(detail).toContain("512 inference tokens");
+	});
+
+	it("omits duration and the effect counter when usage is absent or invalid", () => {
+		const messages = [
+			call("tu-2"),
+			result("tu-2", { result: 1, trace_id: "t2" }),
+			call("tu-3"),
+			result("tu-3", { result: 1, trace_id: "t3", usage: { elapsed_ms: -5, tool_calls: "x" } }),
+		];
+		for (const tree of reconstructPersistedYards(messages)) {
+			const [entry] = buildYardInspectorEntries([{ tree, running: false }], [], NOW);
+			expect(entry.label).toBe("Yard · completed");
+			const detail = text(buildYardInspectorDetailRows(entry, 80, undefined, NOW));
+			expect(detail).not.toContain("0.0s");
+			expect(detail).not.toContain("0/0 effects");
+		}
+	});
+
+	it("a persisted aux run shows no duration until its thread loads, then the message span", () => {
+		const messages = [
+			row("c", "tool_call", "2026-12-03T10:00:00.000Z", {
+				content: JSON.stringify([
+					{ type: "tool_use", id: "tu-a", name: "aux", input: { action: "invoke", name: "x" } },
+				]),
+			}),
+			row("r", "tool_result", "2026-12-03T10:00:00.002Z", {
+				tool_name: "tu-a",
+				content: "ok",
+				metadata: JSON.stringify({ aux_thread: "child-1" }),
+			}),
+		];
+		const runs = reconstructPersistedAuxRuns(messages);
+		const [entry] = buildYardInspectorEntries([], runs, NOW);
+		expect(entry.label).toBe("aux · x · done · thread child-1");
+		expect(inspectorEntryLabel(entry, undefined, NOW)).toBe("aux · x · done · thread child-1");
+		const thread = {
+			messages: [
+				{ ...auxMessages[0], created_at: "2026-12-03T09:58:00.000Z" },
+				{ ...auxMessages[1], created_at: "2026-12-03T09:59:30.000Z" },
+			],
+		};
+		expect(inspectorEntryLabel(entry, thread, NOW)).toBe(
+			"aux · x · done · 1m 30s · thread child-1",
+		);
+		expect(text(buildYardInspectorDetailRows(entry, 80, thread, NOW))).toContain(
+			"aux · x · done · 1m 30s",
+		);
+		// One message (or garbage timestamps) has no span.
+		expect(auxThreadSpanMs([auxMessages[0]])).toBeNull();
+		expect(auxThreadSpanMs([{ ...auxMessages[0], created_at: "nope" }, auxMessages[1]])).toBeNull();
+		// Live runs keep their live wall-clock duration.
+		const [live] = buildYardInspectorEntries([], [auxRuns[1]], NOW);
+		expect(live.label).toContain("running · 10.0s");
+	});
+});
+
+describe("nested aux threads render through <MessageBlock> (#417)", () => {
+	const aux = (id: string, role: string, content: string, extra: Partial<Message> = {}) =>
+		({ ...auxMessages[0], id, role, content, ...extra }) as unknown as Message;
+	const threadMessages = [
+		aux("m1", "user", "please **audit** it"),
+		aux("m2", "assistant", "Done.\n\n```ts\nconst AUX_CODE = 1;\n```\n\nSee **BOLD-WORD**."),
+		aux(
+			"m3",
+			"tool_call",
+			JSON.stringify([
+				{ type: "tool_use", id: "tu-b", name: "boundless_bash", input: { command: "ls -la" } },
+			]),
+		),
+		aux("m4", "tool_result", "TOOL-OUTPUT", { tool_name: "tu-b" }),
+	];
+
+	it("renders Markdown and tool cards, not the raw text dump", () => {
+		const lines = buildTranscriptLines(
+			buildAuxThreadSources(threadMessages, { columns: 70, cwd: "/tmp/w", agentName: "reviewer" }),
+			70,
+			createTranscriptLineCache(),
+		).map((line) => Bun.stripANSI(line.text));
+		const joined = lines.join("\n");
+		expect(joined).toContain("BOLD-WORD");
+		expect(joined).not.toContain("**BOLD-WORD**");
+		expect(joined).toContain("const AUX_CODE = 1;");
+		expect(joined).not.toContain("```");
+		expect(joined).toContain("TOOL-OUTPUT");
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(70);
+	});
+
+	it("the overlay swaps the plain dump for the rendered thread once it is ready", async () => {
+		const listMessages = vi.fn(async () => threadMessages);
+		const run: AuxRun = { ...auxRuns[0] };
+		const entries = buildYardInspectorEntries([], [run], NOW);
+		const r = render(
+			React.createElement(YardInspectorOverlay, {
+				entries,
+				client: { listMessages } as never,
+				width: 90,
+				height: 40,
+				onClose: vi.fn(),
+				initialKey: entries[0].key,
+				now: () => NOW,
+				baseLines: Array.from({ length: 40 }, (_, i) => `BASE-ROW-${i}`),
+			}),
+		);
+		await tick(200);
+		const frame = Bun.stripANSI(r.lastFrame() ?? "");
+		expect(frame).toContain("BOLD-WORD");
+		expect(frame).not.toContain("**BOLD-WORD**");
+		expect(frame).not.toContain("● assistant ·");
+		// The transcript stays visible around the pane.
+		expect(frame).toContain("BASE-ROW-0");
+		expect(frame).toContain("╭─ Yard & aux inspector (1/1)");
+		r.unmount();
 	});
 });

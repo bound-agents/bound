@@ -198,22 +198,29 @@ Running Yard cards render in the transcript at the point where their run started
 lines and the first 12 lines of its input and result. A `… +N more lines · Ctrl+O to inspect` row
 marks each cut.
 
-`Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector in place of the transcript.
+`Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector as a floating pane over the
+transcript. The transcript stays visible, dimmed, around the pane's border, and the pane takes
+keyboard and mouse-wheel input until it closes.
 The list holds every Yard run on the thread, each run's effects indented beneath it, and every
 `aux` invocation from this thread. Each row shows status, duration, and the aux thread ID.
 Runs that finished before this terminal attached come from the thread's saved tool calls and
 results. They list without per-effect rows, because effects are not saved, but you can still open
 them: a saved Yard shows its program, input, and result, and a saved aux invocation loads its
-thread. Aux invocations made outside a Yard are listed after the runs. `Enter` opens the selected
+thread. A saved Yard takes its duration and tool and `infer()` counts from the run's recorded usage,
+for example `10 tools, 1 infer · 1m 23s`, and omits them when the result recorded none. A saved aux
+invocation shows no duration until its thread loads, then the span from the thread's first message
+to its last. Aux invocations made outside a Yard are listed after the runs. `Enter` opens the selected
 entry in full:
 
 - a Yard run shows the whole highlighted program, input, every effect, result, and summary
 - an effect shows its status, timing, error, and output
 - an aux invocation also loads the aux thread's messages, starting with its instructions, and
-  reloads them every 2 seconds while the run is active
+  reloads them every 2 seconds while the run is active. The messages render the same way as the
+  main transcript, with Markdown, highlighted code, and tool cards
 
 Lifecycle events never carry an effect's arguments, so the inspector cannot show them for tool
-or `infer()` effects. `↑`/`↓` or `j`/`k` move and scroll, `PgUp`/`PgDn` page, `g`/`G` jump to
+or `infer()` effects. Both the list and the detail scroll with the same right-edge scrollbar as the
+transcript. `↑`/`↓` or `j`/`k` move and scroll, `PgUp`/`PgDn` page, `g`/`G` jump to
 either end, the mouse wheel scrolls, `n`/`p` step to the next or previous entry, and `Esc` goes
 back one level, from detail to the list and then out of the inspector.
 

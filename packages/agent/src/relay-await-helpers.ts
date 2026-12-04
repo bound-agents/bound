@@ -59,7 +59,7 @@ export function readDurableResponseEntry(
 	};
 }
 
-export interface PlatformResponseAwaitDeps {
+interface PlatformResponseAwaitDeps {
 	db: Database;
 	siteId: string;
 }
