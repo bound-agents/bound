@@ -264,6 +264,14 @@ export interface WsServerConfig {
 	 * unauthenticated before the hub closes it (4008). Default 20000ms.
 	 */
 	handshakeTimeoutMs?: number;
+	/**
+	 * Handshake suites only: how many upgraded sockets may be unauthenticated
+	 * (pending or verifying HANDSHAKE_INIT) at once. Sockets past the cap are
+	 * closed with 1013 before any ML-DSA-87 verification runs, so a flood of
+	 * unauthenticated connections cannot queue unbounded signature work.
+	 * Default 64.
+	 */
+	maxPendingHandshakes?: number;
 	logger?: Logger;
 	idleTimeout?: number; // seconds, default 120
 	backpressureLimit?: number; // bytes, default 2097152 (2MB)
@@ -368,7 +376,10 @@ export function createWsHandlers(config: WsServerConfig): {
 	};
 
 	const handshakeTimeoutMs = config.handshakeTimeoutMs ?? 20_000;
+	const maxPendingHandshakes = config.maxPendingHandshakes ?? 64;
 	const replayCache = new HandshakeReplayCache();
+	/** Unauthenticated sockets counted against `maxPendingHandshakes`. */
+	const pendingSockets = new Set<ServerWebSocket<WsConnectionData>>();
 	const handshakeTimers = new Map<
 		ServerWebSocket<WsConnectionData>,
 		ReturnType<typeof setTimeout>
@@ -412,6 +423,7 @@ export function createWsHandlers(config: WsServerConfig): {
 			return;
 		}
 		clearHandshakeTimer(ws);
+		pendingSockets.delete(ws);
 		const { peerSiteId, fingerprint, sessionKey, responseFrame } = result.value;
 		ws.data.siteId = peerSiteId;
 		ws.data.fingerprint = fingerprint;
@@ -504,6 +516,14 @@ export function createWsHandlers(config: WsServerConfig): {
 				activatePeer(ws);
 				return;
 			}
+			if (pendingSockets.size >= maxPendingHandshakes) {
+				logger?.warn("WS pending handshake cap reached, rejecting socket", {
+					maxPendingHandshakes,
+				});
+				ws.close(HandshakeCloseCode.TRY_AGAIN_LATER, "Too many pending handshakes");
+				return;
+			}
+			pendingSockets.add(ws);
 			if (handshakeTimeoutMs > 0) {
 				const timer = setTimeout(() => {
 					handshakeTimers.delete(ws);
@@ -670,10 +690,16 @@ export function createWsHandlers(config: WsServerConfig): {
 			});
 
 			closedSockets.add(ws);
+			pendingSockets.delete(ws);
 			clearHandshakeTimer(ws);
 			clearSendRetry(ws);
 			// A socket that never authenticated was never registered.
 			if (!isAuthenticated(ws)) return;
+			if (code === HandshakeCloseCode.PSK_MISMATCH) {
+				logger?.warn("WS spoke rejected key confirmation (pre-shared key mismatch)", {
+					siteId: ws.data.siteId,
+				});
+			}
 
 			if (config.wsTransport) {
 				config.wsTransport.removePeer(ws.data.siteId);

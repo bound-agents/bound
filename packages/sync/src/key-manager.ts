@@ -34,6 +34,8 @@ export class KeyManager {
 	private localX25519Priv: Uint8Array | null = null;
 	private localFingerprint: string | null = null;
 	private peers: Map<string, PeerCrypto> = new Map();
+	/** Per-peer pre-shared keys mixed into the handshake key schedule (#403). */
+	private psks: Map<string, Uint8Array> = new Map();
 
 	constructor(
 		private readonly localKeypair: LocalKeypair,
@@ -103,6 +105,28 @@ export class KeyManager {
 			throw new Error("KeyManager not initialized");
 		}
 		return this.localFingerprint;
+	}
+
+	/** The pre-shared key configured for `siteId`, or null when none is. */
+	getPsk(siteId: string): Uint8Array | null {
+		return this.psks.get(siteId) ?? null;
+	}
+
+	/**
+	 * Replace the pre-shared key set. Returns the site ids whose key was added,
+	 * removed, or changed, so callers can drop sessions keyed under the old value.
+	 */
+	setPsks(psks: ReadonlyMap<string, Uint8Array>): string[] {
+		const changed = new Set<string>();
+		for (const [siteId, oldKey] of this.psks) {
+			const newKey = psks.get(siteId);
+			if (!newKey || !Buffer.from(newKey).equals(Buffer.from(oldKey))) changed.add(siteId);
+		}
+		for (const siteId of psks.keys()) {
+			if (!this.psks.has(siteId)) changed.add(siteId);
+		}
+		this.psks = new Map(Array.from(psks, ([siteId, key]) => [siteId, new Uint8Array(key)]));
+		return [...changed];
 	}
 
 	/**

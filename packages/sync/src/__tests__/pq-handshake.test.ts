@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, generateHostKeypair, type HostKeypair } from "../crypto.js";
 import {
 	acceptHandshakeInit,
+	closeCodeFor,
 	completeHandshake,
 	createHandshakeInit,
 	HandshakeCloseCode,
@@ -69,7 +71,7 @@ describe("handshake protocol", () => {
 	it("derives the same session key on both sides with mutual ML-DSA-87 verification", async () => {
 		const { hosts, managers } = await mesh(2);
 		const [hub, spoke] = hosts;
-		const init = await createHandshakeInit(pq, spoke.siteId, spoke.privateKey);
+		const init = await createHandshakeInit(pq, spoke.siteId, hub.siteId, spoke.privateKey);
 		const accepted = await acceptHandshakeInit(init.frame, {
 			keyManager: managers[0],
 			hubSiteId: hub.siteId,
@@ -97,6 +99,7 @@ describe("handshake protocol", () => {
 		const init = await createHandshakeInit(
 			{ ...pq, id: ed.id },
 			hosts[1].siteId,
+			hosts[0].siteId,
 			hosts[1].privateKey,
 		);
 		const result = await acceptHandshakeInit(init.frame, {
@@ -114,7 +117,12 @@ describe("handshake protocol", () => {
 			hubSiteId: hosts[0].siteId,
 			replayCache: new HandshakeReplayCache(),
 		};
-		const init = await createHandshakeInit(pq, hosts[1].siteId, hosts[1].privateKey);
+		const init = await createHandshakeInit(
+			pq,
+			hosts[1].siteId,
+			hosts[0].siteId,
+			hosts[1].privateKey,
+		);
 		expect((await acceptHandshakeInit(init.frame, deps)).ok).toBe(true);
 		const replay = await acceptHandshakeInit(init.frame, deps);
 		expect(replay.ok || replay.error.code).toBe("replay");
@@ -122,13 +130,19 @@ describe("handshake protocol", () => {
 		const stale = await createHandshakeInit(
 			pq,
 			hosts[1].siteId,
+			hosts[0].siteId,
 			hosts[1].privateKey,
 			new Date(Date.now() - 10 * 60_000),
 		);
 		const staleResult = await acceptHandshakeInit(stale.frame, deps);
 		expect(staleResult.ok || staleResult.error.code).toBe("stale_timestamp");
 
-		const fresh = await createHandshakeInit(pq, hosts[1].siteId, hosts[1].privateKey);
+		const fresh = await createHandshakeInit(
+			pq,
+			hosts[1].siteId,
+			hosts[0].siteId,
+			hosts[1].privateKey,
+		);
 		const tampered = new Uint8Array(fresh.frame);
 		tampered[tampered.length - 5000] ^= 1; // inside the ephemeral KEM key
 		const tamperedResult = await acceptHandshakeInit(tampered, deps);
@@ -137,12 +151,22 @@ describe("handshake protocol", () => {
 		expect((await acceptHandshakeInit(fresh.frame, deps)).ok).toBe(true);
 
 		const outsider = await host();
-		const foreign = await createHandshakeInit(pq, outsider.siteId, outsider.privateKey);
+		const foreign = await createHandshakeInit(
+			pq,
+			outsider.siteId,
+			hosts[0].siteId,
+			outsider.privateKey,
+		);
 		const foreignResult = await acceptHandshakeInit(foreign.frame, deps);
 		expect(foreignResult.ok || foreignResult.error.code).toBe("unknown_site");
 
 		// Signed by an outsider but claiming the spoke's site id.
-		const impostor = await createHandshakeInit(pq, hosts[1].siteId, outsider.privateKey);
+		const impostor = await createHandshakeInit(
+			pq,
+			hosts[1].siteId,
+			hosts[0].siteId,
+			outsider.privateKey,
+		);
 		const impostorResult = await acceptHandshakeInit(impostor.frame, deps);
 		expect(impostorResult.ok || impostorResult.error.code).toBe("invalid_signature");
 
@@ -153,7 +177,7 @@ describe("handshake protocol", () => {
 	it("spoke rejects a tampered transcript or a response signed by a non-hub key", async () => {
 		const { hosts, managers } = await mesh(3);
 		const [hub, spoke, other] = hosts;
-		const init = await createHandshakeInit(pq, spoke.siteId, spoke.privateKey);
+		const init = await createHandshakeInit(pq, spoke.siteId, hub.siteId, spoke.privateKey);
 		const accepted = await acceptHandshakeInit(init.frame, {
 			keyManager: managers[0],
 			hubSiteId: hub.siteId,
@@ -170,7 +194,7 @@ describe("handshake protocol", () => {
 		expect(tamperedResult.ok || tamperedResult.error.code).toBe("invalid_signature");
 
 		// The spoke binds the response to the INIT it sent: a response to a different INIT fails.
-		const otherInit = await createHandshakeInit(pq, spoke.siteId, spoke.privateKey);
+		const otherInit = await createHandshakeInit(pq, spoke.siteId, hub.siteId, spoke.privateKey);
 		const crossed = await completeHandshake(accepted.value.responseFrame, otherInit, {
 			keyManager: managers[1],
 			hubSiteId: hub.siteId,
@@ -178,17 +202,109 @@ describe("handshake protocol", () => {
 		expect(crossed.ok || crossed.error.code).toBe("invalid_signature");
 
 		// A peer in the keyring answering as itself is not the configured hub.
-		const fromOther = await acceptHandshakeInit(init.frame, {
+		const toOther = await createHandshakeInit(pq, spoke.siteId, other.siteId, spoke.privateKey);
+		const fromOther = await acceptHandshakeInit(toOther.frame, {
 			keyManager: managers[2],
 			hubSiteId: other.siteId,
 			replayCache: new HandshakeReplayCache(),
 		});
 		if (!fromOther.ok) throw new Error(fromOther.error.message);
-		const wrongPeer = await completeHandshake(fromOther.value.responseFrame, init, {
+		const wrongPeer = await completeHandshake(fromOther.value.responseFrame, toOther, {
 			keyManager: managers[1],
 			hubSiteId: hub.siteId,
 		});
 		expect(wrongPeer.ok || wrongPeer.error.code).toBe("wrong_peer");
+	});
+
+	it("rejects an INIT addressed to another hub before signature work (cross-hub replay)", async () => {
+		const { hosts, managers } = await mesh(3);
+		const [hub, spoke, successor] = hosts;
+		// Captured on its way to `hub`, replayed to `successor` (e.g. during drain).
+		const init = await createHandshakeInit(pq, spoke.siteId, hub.siteId, spoke.privateKey);
+		const replayCache = new HandshakeReplayCache();
+		const replayed = await acceptHandshakeInit(init.frame, {
+			keyManager: managers[2],
+			hubSiteId: successor.siteId,
+			replayCache,
+		});
+		expect(replayed.ok || replayed.error.code).toBe("wrong_hub");
+		if (!replayed.ok) expect(closeCodeFor(replayed.error)).toBe(HandshakeCloseCode.WRONG_HUB);
+
+		// Rewriting the addressed hub field breaks the spoke's signature.
+		const rewritten = await createHandshakeInit(
+			pq,
+			spoke.siteId,
+			successor.siteId,
+			spoke.privateKey,
+		);
+		const forged = new Uint8Array(init.frame);
+		const hubField = new TextEncoder().encode(hub.siteId);
+		const offset = Buffer.from(forged).indexOf(Buffer.from(hubField));
+		forged.set(new TextEncoder().encode(successor.siteId), offset);
+		const forgedResult = await acceptHandshakeInit(forged, {
+			keyManager: managers[2],
+			hubSiteId: successor.siteId,
+			replayCache,
+		});
+		expect(forgedResult.ok || forgedResult.error.code).toBe("invalid_signature");
+		// The genuine INIT for the successor still works.
+		expect(
+			(
+				await acceptHandshakeInit(rewritten.frame, {
+					keyManager: managers[2],
+					hubSiteId: successor.siteId,
+					replayCache,
+				})
+			).ok,
+		).toBe(true);
+	});
+});
+
+const PSK_A = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+const PSK_B = Uint8Array.from({ length: 32 }, (_, i) => 255 - i);
+
+async function pskHandshake(hubPsk: Uint8Array | null, spokePsk: Uint8Array | null) {
+	const { hosts, managers } = await mesh(2);
+	const [hub, spoke] = hosts;
+	if (hubPsk) managers[0].setPsks(new Map([[spoke.siteId, hubPsk]]));
+	if (spokePsk) managers[1].setPsks(new Map([[hub.siteId, spokePsk]]));
+	const init = await createHandshakeInit(pq, spoke.siteId, hub.siteId, spoke.privateKey);
+	const accepted = await acceptHandshakeInit(init.frame, {
+		keyManager: managers[0],
+		hubSiteId: hub.siteId,
+		replayCache: new HandshakeReplayCache(),
+	});
+	if (!accepted.ok) throw new Error(accepted.error.message);
+	const done = await completeHandshake(accepted.value.responseFrame, init, {
+		keyManager: managers[1],
+		hubSiteId: hub.siteId,
+	});
+	return { accepted: accepted.value, done };
+}
+
+describe("pre-shared key (#403)", () => {
+	it("matching PSKs round-trip frames under the session key", async () => {
+		const { accepted, done } = await pskHandshake(PSK_A, PSK_A);
+		if (!done.ok) throw new Error(done.error.message);
+		expect(done.value.sessionKey).toEqual(accepted.sessionKey);
+		const frame = encodeFrame(
+			WsMessageType.CHANGELOG_ACK,
+			{ cursor: "psk" },
+			done.value.sessionKey,
+		);
+		const decoded = decodeFrame(frame, accepted.sessionKey);
+		expect(decoded.ok && decoded.value.payload).toEqual({ cursor: "psk" });
+	});
+
+	it("fails closed as psk_mismatch when only one side or both sides with different keys", async () => {
+		for (const [hubPsk, spokePsk] of [
+			[PSK_A, null],
+			[null, PSK_A],
+			[PSK_A, PSK_B],
+		] as const) {
+			const { done } = await pskHandshake(hubPsk, spokePsk);
+			expect(done.ok || done.error.code).toBe("psk_mismatch");
+		}
 	});
 });
 
@@ -207,7 +323,8 @@ function recorder(calls: Call[]) {
 	);
 }
 
-async function startHub(handshakeTimeoutMs = 20_000) {
+async function startHub(opts: { handshakeTimeoutMs?: number; maxPendingHandshakes?: number } = {}) {
+	const { handshakeTimeoutMs = 20_000, maxPendingHandshakes } = opts;
 	const net = await mesh(2);
 	const [hub] = net.hosts;
 	const hubCalls: Call[] = [];
@@ -218,6 +335,7 @@ async function startHub(handshakeTimeoutMs = 20_000) {
 		keyManager: net.managers[0],
 		wsTransport: recorder(hubCalls) as any,
 		handshakeTimeoutMs,
+		maxPendingHandshakes,
 	});
 	const server = Bun.serve({
 		port: 0,
@@ -300,6 +418,7 @@ describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
 		const init = await createHandshakeInit(
 			{ ...pq, id: "ed25519-x25519" },
 			spoke.siteId,
+			env.hub.siteId,
 			spoke.privateKey,
 		);
 		const { ws, closed } = await rawSocket(env.url);
@@ -316,7 +435,7 @@ describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
 	});
 
 	it("closes an unauthenticated socket after handshake_timeout_ms with 4008", async () => {
-		const env = await startHub(150);
+		const env = await startHub({ handshakeTimeoutMs: 150 });
 		const { closed } = await rawSocket(env.url);
 		expect(await closed).toBe(HandshakeCloseCode.TIMEOUT);
 		expect(env.connectionManager.size).toBe(0);
@@ -325,7 +444,7 @@ describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
 	it("never lets an unauthenticated or replayed INIT evict a live spoke", async () => {
 		const env = await startHub();
 		const spoke = env.hosts[1];
-		const init = await createHandshakeInit(pq, spoke.siteId, spoke.privateKey);
+		const init = await createHandshakeInit(pq, spoke.siteId, env.hub.siteId, spoke.privateKey);
 
 		const live = await rawSocket(env.url);
 		const responses: Uint8Array[] = [];
@@ -342,7 +461,7 @@ describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
 
 		// An unsigned client claiming the site id gets nowhere either.
 		const outsider = await host();
-		const forged = await createHandshakeInit(pq, spoke.siteId, outsider.privateKey);
+		const forged = await createHandshakeInit(pq, spoke.siteId, env.hub.siteId, outsider.privateKey);
 		const attacker = await rawSocket(env.url);
 		attacker.ws.send(forged.frame);
 		expect(await attacker.closed).toBe(HandshakeCloseCode.UNAUTHORIZED);
@@ -361,5 +480,105 @@ describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
 		});
 		await new Promise((r) => setTimeout(r, 50));
 		expect(liveClosed).toBe(false);
+	});
+
+	it("closes sockets past maxPendingHandshakes with 1013 before any verification", async () => {
+		const env = await startHub({ maxPendingHandshakes: 2 });
+		const spoke = env.hosts[1];
+		const a = await rawSocket(env.url);
+		const b = await rawSocket(env.url);
+		const c = await rawSocket(env.url);
+		// The third socket is closed at open; nothing it sends is ever verified.
+		const init = await createHandshakeInit(pq, spoke.siteId, env.hub.siteId, spoke.privateKey);
+		c.ws.send(init.frame);
+		expect(await c.closed).toBe(HandshakeCloseCode.TRY_AGAIN_LATER);
+		expect(env.connectionManager.size).toBe(0);
+
+		// A pending slot frees when its socket closes; a genuine spoke then gets in.
+		a.ws.close();
+		await a.closed;
+		await new Promise((r) => setTimeout(r, 20));
+		const d = await rawSocket(env.url);
+		d.ws.send(init.frame);
+		await until(() => env.connectionManager.has(spoke.siteId));
+		// Authenticated sockets do not hold pending slots.
+		const e = await rawSocket(env.url);
+		let eClosed = false;
+		e.closed.then(() => {
+			eClosed = true;
+		});
+		await new Promise((r) => setTimeout(r, 50));
+		expect(eClosed).toBe(false);
+		b.ws.close();
+	});
+
+	it("closes an INIT addressed to another hub with 4004", async () => {
+		const env = await startHub();
+		const spoke = env.hosts[1];
+		const init = await createHandshakeInit(pq, spoke.siteId, "some-other-hub", spoke.privateKey);
+		const { ws, closed } = await rawSocket(env.url);
+		ws.send(init.frame);
+		expect(await closed).toBe(HandshakeCloseCode.WRONG_HUB);
+		expect(env.connectionManager.size).toBe(0);
+	});
+
+	it("fails closed on a one-sided PSK and records the error on sync_state.sync_errors", async () => {
+		const env = await startHub();
+		const spoke = env.hosts[1];
+		// Hub requires a PSK for this spoke; the spoke has none.
+		env.managers[0].setPsks(new Map([[spoke.siteId, crypto.getRandomValues(new Uint8Array(32))]]));
+		const db = new Database(":memory:");
+		cleanups.push(() => db.close());
+		db.run(`CREATE TABLE sync_state (
+			peer_site_id TEXT PRIMARY KEY,
+			last_received TEXT NOT NULL,
+			last_sent TEXT NOT NULL,
+			last_sync_at TEXT,
+			sync_errors INTEGER DEFAULT 0
+		)`);
+		const spokeCalls: Call[] = [];
+		const client = new WsSyncClient({
+			hubUrl: env.url,
+			privateKey: spoke.privateKey,
+			siteId: spoke.siteId,
+			keyManager: env.managers[1],
+			hubSiteId: env.hub.siteId,
+			wsTransport: recorder(spokeCalls) as any,
+			db,
+		});
+		cleanups.push(() => client.close());
+		await client.connect();
+		await until(() => client.lastHandshakeError !== null);
+		expect(client.lastHandshakeError).toBe("handshake rejected: psk_mismatch");
+		const row = db
+			.query("SELECT sync_errors FROM sync_state WHERE peer_site_id = ?")
+			.get(env.hub.siteId) as { sync_errors: number } | null;
+		expect(row?.sync_errors).toBeGreaterThanOrEqual(1);
+		expect(client.connected).toBe(false);
+		expect(spokeCalls.some((c) => c.name === "addPeer")).toBe(false);
+	});
+
+	it("connects end to end when both sides hold the same PSK", async () => {
+		const env = await startHub();
+		const spoke = env.hosts[1];
+		const psk = crypto.getRandomValues(new Uint8Array(32));
+		env.managers[0].setPsks(new Map([[spoke.siteId, psk]]));
+		env.managers[1].setPsks(new Map([[env.hub.siteId, psk]]));
+		const spokeCalls: Call[] = [];
+		const client = new WsSyncClient({
+			hubUrl: env.url,
+			privateKey: spoke.privateKey,
+			siteId: spoke.siteId,
+			keyManager: env.managers[1],
+			hubSiteId: env.hub.siteId,
+			wsTransport: recorder(spokeCalls) as any,
+		});
+		cleanups.push(() => client.close());
+		await client.connect();
+		await until(() => client.connected && env.connectionManager.has(spoke.siteId));
+		const hubKey = env.hubCalls.find((c) => c.name === "addPeer")?.args[2];
+		const spokeKey = spokeCalls.find((c) => c.name === "addPeer")?.args[2];
+		expect(spokeKey).toEqual(hubKey);
+		expect(client.lastHandshakeError).toBeNull();
 	});
 });

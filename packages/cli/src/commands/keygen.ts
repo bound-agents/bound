@@ -1,10 +1,18 @@
 import { SIGNATURE_ALGORITHMS, type SignatureAlgorithm } from "@bound/shared";
-import { encodeKeyringPublicKey, generateHostKeypair, loadKeypair } from "@bound/sync";
+import {
+	encodeKeyringPublicKey,
+	generateHostKeypair,
+	generateLocalPsk,
+	LOCAL_PSK_FILE,
+	loadKeypair,
+} from "@bound/sync";
 import { resolveDataDir } from "../lib/db";
 
 export interface KeygenArgs {
 	/** Signature algorithm to generate (default ed25519). */
 	alg?: string;
+	/** Generate the spoke's sync pre-shared key (`host.psk`) instead of a keypair. */
+	psk?: boolean;
 	configDir?: string;
 }
 
@@ -24,14 +32,24 @@ function printKeyringEntry(alg: SignatureAlgorithm, publicKey: string): void {
 }
 
 /**
- * Stage a host identity keypair for `alg` (`host.<alg>.key` / `host.<alg>.pub`,
+ * With `psk`, generate the spoke's 32-byte sync pre-shared key
+ * (`<data_dir>/host.psk`, mode 0600) and print it once for the hub's psk.json.
+ * Otherwise stage a host identity keypair for `alg` (`host.<alg>.key` / `host.<alg>.pub`,
  * or the legacy `host.key` / `host.pub` for ed25519) without touching the
  * running suite, then print the base64 SPKI for peers' keyrings. Refuses to
  * overwrite an existing keypair.
  */
 export async function runKeygen(args: KeygenArgs): Promise<void> {
-	const alg = parseAlgorithm(args.alg);
 	const dataDir = resolveDataDir(args.configDir);
+	if (args.psk) {
+		if (args.alg !== undefined) throw new Error("--psk and --alg are mutually exclusive");
+		const encoded = generateLocalPsk(dataDir);
+		console.log(`Generated ${LOCAL_PSK_FILE} (mode 0600) in ${dataDir}`);
+		console.log("Add this under psk.json peers.<this host's site_id> on the hub:");
+		console.log(encoded);
+		return;
+	}
+	const alg = parseAlgorithm(args.alg);
 	const keypair = await generateHostKeypair(dataDir, alg);
 	console.log(`Generated ${alg} host keypair in ${dataDir}`);
 	printKeyringEntry(alg, encodeKeyringPublicKey(keypair));

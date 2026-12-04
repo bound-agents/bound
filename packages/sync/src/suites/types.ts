@@ -40,8 +40,16 @@ export interface CryptoSuite {
 	fingerprint(spki: Uint8Array): string;
 	/** 32-hex-char site id derived from a freshly generated identity SPKI. */
 	deriveSiteId(spki: Uint8Array): string;
-	/** Derive the 32-byte session key from a KEM shared secret and handshake transcript. */
-	deriveSessionKey(sharedSecret: Uint8Array, transcript: Uint8Array): Promise<Uint8Array>;
+	/**
+	 * Derive the 32-byte session key from a KEM shared secret and handshake
+	 * transcript. A configured pre-shared key is appended to the shared secret
+	 * as HKDF input keying material (`sharedSecret || psk`).
+	 */
+	deriveSessionKey(
+		sharedSecret: Uint8Array,
+		transcript: Uint8Array,
+		psk?: Uint8Array | null,
+	): Promise<Uint8Array>;
 }
 
 /** Copy into an ArrayBuffer-backed view, the shape WebCrypto's BufferSource accepts. */

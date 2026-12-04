@@ -157,4 +157,63 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 
 		expect(logger.getMessages("error")).toContain("WS config reload failed");
 	});
+
+	it("swaps pre-shared keys on reload and reports only the peers whose key changed", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const appContext: TestAppContext = { logger, optionalConfig: {} };
+		let current = new Map<string, Uint8Array>([
+			["spoke-a", new Uint8Array(32).fill(1)],
+			["spoke-b", new Uint8Array(32).fill(2)],
+		]);
+		const installed: Array<ReadonlyMap<string, Uint8Array>> = [];
+		const keyManager = {
+			setPsks(psks: ReadonlyMap<string, Uint8Array>) {
+				installed.push(psks);
+				const prev = installed.length > 1 ? installed[installed.length - 2] : new Map();
+				const changed = new Set<string>();
+				for (const [id, key] of psks) {
+					if (!prev.get(id) || !Buffer.from(prev.get(id) as Uint8Array).equals(Buffer.from(key)))
+						changed.add(id);
+				}
+				for (const id of prev.keys()) if (!psks.has(id)) changed.add(id);
+				return [...changed];
+			},
+		};
+		keyManager.setPsks(current);
+		const dropped: string[][] = [];
+		const run = () =>
+			reloadConfigs({
+				appContext: appContext as never,
+				configDir: tempDir,
+				logger,
+				keyManager: keyManager as never,
+				loadPsks: () => current,
+				onPskChanged: (ids) => dropped.push(ids),
+			});
+
+		await run();
+		expect(dropped).toEqual([]);
+
+		current = new Map([["spoke-a", new Uint8Array(32).fill(9)]]);
+		await run();
+		expect(dropped).toEqual([["spoke-a", "spoke-b"]]);
+		// Key material never reaches the log.
+		expect(JSON.stringify(logger.logs)).not.toContain("9,9,9");
+
+		// A throwing loader keeps the previous set and reports a psk error.
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			keyManager: keyManager as never,
+			loadPsks: () => {
+				throw new Error("host.psk must hold 32 bytes");
+			},
+			onPskChanged: (ids) => dropped.push(ids),
+		});
+		expect(dropped).toHaveLength(1);
+		expect(logger.getMessages("error")).toContain(
+			"Failed to reload pre-shared keys; keeping previous set",
+		);
+	});
 });

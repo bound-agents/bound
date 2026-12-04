@@ -12,6 +12,8 @@ import type { AppContext } from "@bound/core";
 import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
+import { HandshakeCloseCode } from "@bound/sync";
+import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler } from "../../sighup.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
@@ -28,6 +30,7 @@ import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js"
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
+import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
 import { initSandbox } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
@@ -269,6 +272,22 @@ async function bootNode(
 	);
 	stack.defer(() => relayProcessorHandle?.stop());
 
+	// #403: optional pre-shared keys join the handshake key schedule. A PSK the
+	// operator configured that fails to load is fatal rather than silently dropped.
+	const dataDir = resolveDataDir(configDir);
+	const loadPsks = () => resolvePeerPsks(appContext, dataDir, hubSiteId);
+	if (keyManager) {
+		const psks = loadPsks();
+		keyManager.setPsks(psks);
+		if (psks.size > 0 && !keyManager.suite.kem) {
+			appContext.logger.warn(
+				"[sync] pre-shared keys are configured but sync.crypto_suite has no handshake; they take effect only under mlkem1024-mldsa87",
+			);
+		} else if (psks.size > 0) {
+			appContext.logger.info("[sync] pre-shared keys loaded", { peers: psks.size });
+		}
+	}
+
 	// MCP OAuth (slice 3.5): wire the owner-exchange handoff consumer so incoming
 	// mcp_auth_handoff durable_work rows are consumed (R-MO19/R-MO20) — both
 	// self-owned (LOCAL_WORK_TARGET) and peer-transferred. Without this the
@@ -421,6 +440,16 @@ async function bootNode(
 		configDir,
 		keyManager,
 		logger: appContext.logger,
+		loadPsks,
+		onPskChanged: (siteIds) => {
+			// Sessions keyed under the old PSK must re-handshake under the new one.
+			for (const siteId of siteIds) {
+				if (siteId === hubSiteId && wsClient) wsClient.forceReconnect("pre-shared key rotated");
+				serverResult.syncServer?.wsConnectionManager
+					?.get(siteId)
+					?.close(HandshakeCloseCode.PSK_ROTATED, "Pre-shared key rotated");
+			}
+		},
 		// Bust the AWS shared-config credential cache once per reload so an
 		// edited ~/.aws profile (or a newly-added one) is picked up on SIGHUP
 		// instead of staying invisible until a full process restart.

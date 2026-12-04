@@ -16,7 +16,7 @@ replicates or belongs to a single request or thread.
 
 | Scope | Meaning | Entries on this page |
 | --- | --- | --- |
-| **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json` |
+| **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `psk.js` / `psk.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json` |
 | **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name) |
 | **Per-thread or client-local concept** | Selected or derived for a single thread, turn, or client. | Per-thread backend cache windows and per-call model effort |
 
@@ -55,6 +55,7 @@ works there as well.
 | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, etc.) |
 | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
 | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
+| [`psk.js` / `psk.json`](#pskjs--pskjson) | No | Hub-side sync pre-shared keys per spoke (secret) |
 | [`mcp.js` / `mcp.json`](#mcpjs--mcpjson) | No | MCP server connections |
 | [`memory.js` / `memory.json`](#memoryjs--memoryjson) | No | Pinned-memory caps |
 
@@ -62,7 +63,7 @@ works there as well.
 
 ## JavaScript alternatives
 
-Every operator config supports a JavaScript alternative: `allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `mcp.js`, and `memory.js`. When both forms exist, Bound selects `.js`; it never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
+Every operator config supports a JavaScript alternative: `allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `psk.js`, `mcp.js`, and `memory.js`. When both forms exist, Bound selects `.js`; it never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
 
 A JavaScript file is an ESM-like module that `export default`s one object. Comments and helper declarations (for example a shared pricing function assigned to a `const`) may precede the export. Bound evaluates it in a bounded QuickJS runtime, expands `${NAME}` and `${NAME:-default}` in the resulting string values, then applies the same strict Zod schema as JSON. Expansion runs on evaluated values, not on the source text, so template literals such as `` `test-${id}` `` evaluate as ordinary JavaScript; write an env reference as a plain quoted string (`"${API_KEY}"`). JavaScript serves as configuration within a constrained surface: `model_backends.js` alone may contain `backend.price(turn)` callbacks; all other config values must be data.
 
@@ -721,6 +722,41 @@ its key. See the [multi-host guide](/bound/guides/multi-host/) for the setup pro
 
 A host's site id is fixed the first time it boots and stays the same when it rotates keys or
 switches `crypto_suite`, so its keyring entry keeps its key.
+
+---
+
+## `psk.js` / `psk.json`
+
+Optional pre-shared keys mixed into the `mlkem1024-mldsa87` handshake. A configured key is
+appended to the ML-KEM-1024 shared secret before HKDF, so recorded sync traffic stays
+confidential even against an adversary who later breaks ML-KEM. The keyring never carries
+these values: they are secrets, and this file holds them on the hub only.
+
+On the spoke, `boundctl keygen --psk` writes `data/host.psk` (base64 of 32 random bytes,
+mode 0600) and prints the value once. Bound refuses to start when `host.psk` is malformed or
+readable by group or others. Copy the value into the hub's `psk.json` under the spoke's site
+id:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `peers` | map&lt;site-id, string&gt; | Base64 encoding of exactly 32 bytes per spoke. |
+
+```json
+{
+  "peers": {
+    "3f9c0d5e8a1b4c7d9e2f6a0b1c3d5e7f": "q1y3Jc9mY0mI2a6n3w0bQkqv8p0eYc7dJxk2v3H5r1E="
+  }
+}
+```
+
+The two sides must agree. When only one side has a key, or the keys differ, the spoke
+rejects the handshake as `psk_mismatch`, closes with code 4009, and counts the failure in
+`sync_state.sync_errors`; it never falls back to a session without the key. To rotate,
+delete `data/host.psk`, run `boundctl keygen --psk` again, update `psk.json`, and send
+SIGHUP to both hosts: the hub drops every session whose key changed (code 4010) and the
+spoke reconnects under the new key. Key values never appear in logs, `boundctl
+sync-status`, or `hostinfo`. On `ed25519-x25519` pre-shared keys have no effect; Bound logs
+a warning when they are configured.
 
 ```json
 {
