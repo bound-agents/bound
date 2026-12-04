@@ -211,4 +211,36 @@ describe("Native Cancel Tool", () => {
 		expect(result).not.toMatch(/^Error/);
 		expect(result).toMatch(/not found|0|no tasks/i);
 	});
+	it("cancels an in-flight background tool execution by background_id (#384)", async () => {
+		const { BackgroundToolManager } = await import("../../background-tools");
+		const { TypedEventEmitter } = await import("@bound/shared");
+		const manager = new BackgroundToolManager({
+			db,
+			siteId,
+			eventBus: new TypedEventEmitter(),
+			placeholderPollMs: 5,
+		});
+		const deferred = manager.start({
+			threadId: "t-bg",
+			callId: "c-bg",
+			toolName: "bms_bash",
+			run: (signal) =>
+				new Promise((resolve) => {
+					signal.addEventListener("abort", () => resolve({ content: "", exitCode: 130 }));
+				}),
+		});
+		const id = (deferred.metadata?.background_tool as { execution_id: string }).execution_id;
+		const tool = createCancelTool({ ...toolContext, backgroundTools: manager });
+		const result = await getExecute(tool)({ background_id: id });
+		expect(result).toBe(`Background execution cancelled: ${id}`);
+		expect(manager.list()).toHaveLength(0);
+		const again = await getExecute(tool)({ background_id: id });
+		expect(again).toContain("Error: no in-flight background execution");
+	});
+
+	it("reports background cancellation as unavailable without a runner", async () => {
+		const tool = createCancelTool(toolContext);
+		const result = await getExecute(tool)({ background_id: "bg-x" });
+		expect(result).toBe("Error: background execution is not available on this host");
+	});
 });

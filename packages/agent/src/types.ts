@@ -18,6 +18,13 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	 * model's reasoning gates.
 	 */
 	effort?: string;
+	/**
+	 * Dispatcher-owned background runner (#384). When set, `background: true`
+	 * on a sandbox (`bms_bash`, MCP bridge commands) or client tool
+	 * (`boundless_bash`, ...) returns a placeholder immediately and the tool
+	 * runs out of band; absent, such calls are refused with an error.
+	 */
+	backgroundTools?: import("./background-tools").BackgroundToolManager;
 }
 
 export type {
@@ -119,6 +126,11 @@ export interface ToolContext {
 		stderr?: string;
 		exitCode?: number;
 	}>;
+	/**
+	 * #384: the process-wide background tool runner, so `cancel` can stop an
+	 * in-flight background execution by its id.
+	 */
+	backgroundTools?: import("./background-tools").BackgroundToolManager;
 	/**
 	 * Yard seam for client-kind tools. Executes through the existing local WS
 	 * dispatch or cross-host client_tool/client_result relay and resolves

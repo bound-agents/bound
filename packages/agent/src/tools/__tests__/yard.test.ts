@@ -208,6 +208,34 @@ describe("createYardTool", () => {
 		expect(seen).toEqual([{ command: "search", timeout: 1000, cwd: "/x" }]);
 	});
 
+	it("rejects background: true on any tool before dispatching it (#384)", async () => {
+		let ran = false;
+		ctx.executeSandboxTool = async () => {
+			ran = true;
+			return { stdout: "ok", stderr: "", exitCode: 0 };
+		};
+		registry.set("bms_bash", {
+			kind: "sandbox",
+			toolDefinition: {
+				type: "function",
+				function: { name: "bms_bash", description: "x", parameters: {} },
+			},
+		});
+		const raw = await invoke({
+			program: `function* main() {
+				try {
+					yield tool("bms_bash", { command: "build", background: true });
+					return "ran";
+				} catch (e) {
+					return String(e);
+				}
+			}`,
+		});
+		const result = JSON.parse(raw).result as string;
+		expect(result).toContain("background: true is not supported inside yard");
+		expect(ran).toBe(false);
+	});
+
 	it("returns non-JSON tool output to the guest as a string", async () => {
 		registry.set("plain", {
 			kind: "builtin",

@@ -65,6 +65,15 @@ With the network open, sandboxed commands can resolve hostnames and verify TLS c
 against the system trust store, so Go-based CLIs such as `gh` and `kubectl` work on macOS as
 well as tools like `curl` that read a CA bundle file.
 
+### Run a command in the background
+
+Pass `background: true` to `boundless_bash` to start a long command, such as a test suite or a
+build, without blocking the thread. The call returns a placeholder with a background execution
+id, and the command's output replaces it and wakes the thread when the command exits. The
+status row counts the command as background work until then. Cancel it with the `cancel`
+tool's `background_id`, or by cancelling the thread. See
+[Background tool execution](/bound/reference/agent-tools/#background-tool-execution).
+
 ### Find and stop processes
 
 The shell sandbox denies `ps`, `pgrep`, and `pkill` their process-table reads, so a teardown

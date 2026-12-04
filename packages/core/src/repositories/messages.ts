@@ -456,6 +456,35 @@ export function findBackgroundPlaceholderDeliveryState(
 	return { id: row.id, delivered: row.delivered === 1 };
 }
 
+/**
+ * #384: unresolved background TOOL placeholders (bms_bash / client tools run by
+ * the dispatcher-owned background runner) written by this host. A placeholder
+ * carries `metadata.background = true` plus `metadata.background_tool` (the
+ * execution id). Only the host that started the execution can finish it, so a
+ * row still unresolved after that host restarts is an orphan to reap.
+ */
+export function listUnresolvedBackgroundToolPlaceholders(
+	db: Database,
+	hostOrigin: string,
+): Array<{ id: string; thread_id: string; call_id: string; execution_id: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select([
+				"id",
+				"thread_id",
+				sql<string>`tool_name`.as("call_id"),
+				sql<string>`json_extract(metadata, '$.background_tool.execution_id')`.as("execution_id"),
+			])
+			.where("role", "=", "tool_result")
+			.where("deleted", "=", 0)
+			.where("host_origin", "=", hostOrigin)
+			.where(sql`json_extract(metadata, '$.background')`, "=", 1)
+			.where(sql`json_extract(metadata, '$.background_tool.execution_id')`, "is not", null),
+	);
+}
+
 /** Includes tombstones because sync notifications describe the row just applied. */
 export function findMessageForSyncBroadcast<T>(db: Database, id: string): T | null {
 	return getOne(

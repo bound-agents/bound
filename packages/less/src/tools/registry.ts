@@ -310,6 +310,11 @@ export function buildToolSet({
 							description:
 								"Working directory for this command (defaults to the working directory shown in your context). Relative paths resolve against it and are preferred — e.g. a worktree or subdirectory under the working dir; writes stay confined to the working directory regardless. Use this instead of a leading `cd`.",
 						},
+						background: {
+							type: "boolean",
+							description:
+								"Run the command in the background. Returns a placeholder with a background execution id immediately; the real output replaces it and re-wakes the thread when the command finishes. Cancel with the cancel tool's background_id. Not supported inside yard.",
+						},
 					},
 				},
 			},

@@ -6,12 +6,18 @@ import { defineToolSchema } from "./tool-schema";
 const cancelSchema = z.object({
 	task_id: z.string().optional().describe("Task ID to cancel"),
 	payload_match: z.string().optional().describe("Cancel all tasks matching this payload substring"),
+	background_id: z
+		.string()
+		.optional()
+		.describe(
+			"Cancel an in-flight background tool execution (bms_bash / boundless_bash / MCP command run with background: true) by the id its placeholder reported",
+		),
 });
 
 export function createCancelTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
 		"cancel",
-		"Cancel a scheduled task (supports task-id or payload-match)",
+		"Cancel a scheduled task (supports task-id or payload-match) or an in-flight background tool execution (background_id)",
 		cancelSchema,
 	);
 
@@ -28,6 +34,14 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 			const input = parsed.value;
 
 			try {
+				if (input.background_id) {
+					const manager = ctx.backgroundTools;
+					if (!manager) return "Error: background execution is not available on this host";
+					return manager.cancel(input.background_id, "cancelled via the cancel tool")
+						? `Background execution cancelled: ${input.background_id}`
+						: `Error: no in-flight background execution with id ${input.background_id} on this host`;
+				}
+
 				const payloadMatch = input.payload_match;
 				const taskId = input.task_id;
 
@@ -66,7 +80,7 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 				}
 
 				if (!taskId) {
-					return "Error: must specify task_id or payload_match";
+					return "Error: must specify task_id, payload_match, or background_id";
 				}
 
 				// Check if task exists and fetch type for the heartbeat guard below.
