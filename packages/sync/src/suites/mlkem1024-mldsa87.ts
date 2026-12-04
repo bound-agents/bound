@@ -89,7 +89,8 @@ function fingerprint(spki: Uint8Array): string {
 /**
  * Post-quantum suite: ML-DSA-87 identities mutually authenticate an in-band
  * handshake whose ephemeral ML-KEM-1024 exchange yields a per-connection
- * XChaCha20-Poly1305 key via HKDF-SHA512.
+ * XChaCha20-Poly1305 key via HKDF-SHA512. An optional per-peer pre-shared key
+ * joins the input keying material as `mlkem_ss || psk`.
  */
 export const mlkem1024Mldsa87Suite: CryptoSuite = {
 	id: SUITE_ID,
@@ -99,7 +100,7 @@ export const mlkem1024Mldsa87Suite: CryptoSuite = {
 	deriveSiteId(spki) {
 		return Buffer.from(sha512(spki).slice(0, 16)).toString("hex");
 	},
-	async deriveSessionKey(sharedSecret, transcript) {
+	async deriveSessionKey(sharedSecret, transcript, psk) {
 		const suiteBytes = new TextEncoder().encode(SUITE_ID);
 		const transcriptHash = sha512(transcript);
 		const info = new Uint8Array(
@@ -108,7 +109,8 @@ export const mlkem1024Mldsa87Suite: CryptoSuite = {
 		info.set(HKDF_INFO_PREFIX, 0);
 		info.set(suiteBytes, HKDF_INFO_PREFIX.length);
 		info.set(transcriptHash, HKDF_INFO_PREFIX.length + suiteBytes.length);
-		const ikm = await crypto.subtle.importKey("raw", bufferSource(sharedSecret), "HKDF", false, [
+		const material = psk ? new Uint8Array([...sharedSecret, ...psk]) : sharedSecret;
+		const ikm = await crypto.subtle.importKey("raw", bufferSource(material), "HKDF", false, [
 			"deriveBits",
 		]);
 		const bits = await crypto.subtle.deriveBits(

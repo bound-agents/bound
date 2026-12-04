@@ -8,6 +8,7 @@ import type {
 	ModelBackendsConfig,
 	NetworkConfig,
 	PlatformsConfig,
+	PskConfig,
 } from "@bound/shared";
 import {
 	err,
@@ -17,6 +18,7 @@ import {
 	networkSchema,
 	ok,
 	platformsSchema,
+	pskSchema,
 	type RelayConfig,
 	type Result,
 	relaySchema,
@@ -105,6 +107,7 @@ interface OptionalConfigValues {
 	platforms: PlatformsConfig;
 	sync: SyncConfig;
 	keyring: KeyringConfig;
+	psk: PskConfig;
 	mcp: McpConfig;
 	memory: MemoryConfig;
 }
@@ -300,6 +303,7 @@ export async function loadOptionalConfigs(configDir: string): Promise<OptionalCo
 	await load({ key: "platforms", schema: platformsSchema });
 	await load({ key: "sync", schema: syncSchema });
 	await load({ key: "keyring", schema: keyringSchema });
+	await load({ key: "psk", schema: pskSchema });
 	await load({ key: "mcp", schema: mcpSchema });
 	await load({ key: "memory", schema: memoryConfigSchema });
 

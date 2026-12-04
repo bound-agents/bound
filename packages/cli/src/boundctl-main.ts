@@ -452,9 +452,15 @@ const keygenAlgFlag = stringFlag(
 );
 
 const keygenCommand = buildCommand({
-	docs: { brief: "Stage a host identity keypair (ed25519, ml-dsa-87)" },
-	parameters: { flags: { alg: keygenAlgFlag, configDir: configDirFlag } },
-	async func(this: CliContext, flags: { alg?: string; configDir: string }) {
+	docs: { brief: "Stage a host identity keypair (ed25519, ml-dsa-87) or a sync pre-shared key" },
+	parameters: {
+		flags: {
+			alg: keygenAlgFlag,
+			psk: booleanFlag("Generate data/host.psk (32-byte sync pre-shared key) instead"),
+			configDir: configDirFlag,
+		},
+	},
+	async func(this: CliContext, flags: { alg?: string; psk: boolean; configDir: string }) {
 		exitWith(this, await guarded(this.io, "keygen", () => runKeygen(flags)));
 	},
 });

@@ -4,6 +4,7 @@ import type { Logger } from "@bound/shared";
 import {
 	completeHandshake,
 	createHandshakeInit,
+	HandshakeCloseCode,
 	type PendingClientHandshake,
 } from "./handshake.js";
 import type { KeyManager } from "./key-manager.js";
@@ -166,6 +167,7 @@ export class WsSyncClient {
 	private pendingHandshake: PendingClientHandshake | null = null;
 	/** Frames that arrived while the HANDSHAKE_RESPONSE was still verifying. */
 	private handshakeBacklog: Uint8Array[] | null = null;
+	private lastHandshakeErrorReason: string | null = null;
 
 	onMessage: ((data: Uint8Array) => void) | null = null;
 	onConnected: (() => void) | null = null;
@@ -204,6 +206,7 @@ export class WsSyncClient {
 				const pending = await createHandshakeInit(
 					suite,
 					this.config.siteId,
+					this.config.hubSiteId,
 					this.config.privateKey,
 				);
 				this.pendingHandshake = pending;
@@ -697,7 +700,12 @@ export class WsSyncClient {
 					this.recordHandshakeFailure(`handshake rejected: ${result.error.code}`);
 					this.pendingHandshake = null;
 					this.handshakeBacklog = null;
-					ws.close();
+					// Tell the hub why, so its log names the mismatch instead of a bare close.
+					if (result.error.code === "psk_mismatch") {
+						ws.close(HandshakeCloseCode.PSK_MISMATCH, "Pre-shared key mismatch");
+					} else {
+						ws.close();
+					}
 					return;
 				}
 				const backlog = this.handshakeBacklog ?? [];
@@ -1191,7 +1199,17 @@ export class WsSyncClient {
 	 * failures — a transport that never completes a handshake left the mesh
 	 * reporting "0 errors" over a day of total silence.
 	 */
+	/**
+	 * The reason for the most recent failed connection attempt (e.g.
+	 * `handshake rejected: psk_mismatch`), cleared on the next success. The
+	 * failure itself is counted on `sync_state.sync_errors`.
+	 */
+	get lastHandshakeError(): string | null {
+		return this.lastHandshakeErrorReason;
+	}
+
 	private recordHandshakeFailure(reason: string): void {
+		this.lastHandshakeErrorReason = reason;
 		if (!this.config.db) return;
 		try {
 			incrementSyncErrors(this.config.db, this.config.hubSiteId);
@@ -1204,6 +1222,7 @@ export class WsSyncClient {
 	}
 
 	private recordHandshakeSuccess(): void {
+		this.lastHandshakeErrorReason = null;
 		if (!this.config.db) return;
 		try {
 			resetSyncErrors(this.config.db, this.config.hubSiteId);

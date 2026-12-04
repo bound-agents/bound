@@ -1,13 +1,22 @@
 // In-band mutual handshake for handshake crypto suites (suites with a KEM).
 //
-// HANDSHAKE_INIT     = 0x08 || fields(suiteId, siteId, timestamp, clientNonce, kemPublicKey, signature)
-// HANDSHAKE_RESPONSE = 0x09 || fields(hubSiteId, serverNonce, kemCiphertext, signature)
+// HANDSHAKE_INIT     = 0x08 || fields(suiteId, siteId, hubSiteId, timestamp, clientNonce,
+//                                      kemPublicKey, signature)
+// HANDSHAKE_RESPONSE = 0x09 || fields(hubSiteId, serverNonce, kemCiphertext, signature,
+//                                      keyConfirmation)
 //
 // Each field is a 4-byte big-endian length followed by its bytes. The spoke
-// signs INIT_LABEL || fields(first five INIT fields). The hub signs
-// RESPONSE_LABEL || transcript, where transcript = full INIT frame || 0x09 ||
-// fields(first three RESPONSE fields). Both sides derive the session key as
-// HKDF-SHA512(sharedSecret, salt = "bound", info = "sync-v2" || suiteId || SHA-512(transcript)).
+// signs INIT_LABEL || fields(first six INIT fields), binding the INIT to the
+// one hub it is addressed to. The hub signs RESPONSE_LABEL || transcript, where
+// transcript = full INIT frame || 0x09 || fields(first three RESPONSE fields).
+// Both sides derive the session key as
+// HKDF-SHA512(sharedSecret [|| psk], salt = "bound", info = "sync-v2" || suiteId || SHA-512(transcript)),
+// appending the per-peer pre-shared key when one is configured. keyConfirmation
+// is HMAC-SHA-512(confirmKey, CONFIRM_LABEL || SHA-512(transcript)) truncated to
+// 32 bytes, with confirmKey = HKDF-SHA512(sessionKey, salt = "bound",
+// info = "sync-v2 key-confirm"). A spoke whose key disagrees (a PSK on one side
+// only, or two different PSKs) rejects the response instead of opening a
+// session whose every frame would fail AEAD verification.
 
 import type { Result } from "@bound/shared";
 import { err, ok } from "@bound/shared";
@@ -17,6 +26,10 @@ import { WsMessageType } from "./ws-frames.js";
 
 const INIT_LABEL = new TextEncoder().encode("bound-sync-v2 handshake-init");
 const RESPONSE_LABEL = new TextEncoder().encode("bound-sync-v2 handshake-response");
+const CONFIRM_LABEL = new TextEncoder().encode("bound-sync-v2 key-confirm hub");
+const CONFIRM_KEY_INFO = new TextEncoder().encode("sync-v2 key-confirm");
+const CONFIRM_SALT = new TextEncoder().encode("bound");
+const CONFIRM_LENGTH = 32;
 const NONCE_LENGTH = 32;
 const MAX_FIELD_LENGTH = 64 * 1024;
 const HANDSHAKE_TIMESTAMP_TOLERANCE_MS = 5 * 60 * 1000;
@@ -25,7 +38,15 @@ const HANDSHAKE_TIMESTAMP_TOLERANCE_MS = 5 * 60 * 1000;
 export const HandshakeCloseCode = {
 	SUITE_MISMATCH: 4001,
 	UNAUTHORIZED: 4003,
+	/** HANDSHAKE_INIT is addressed to a different hub site id. */
+	WRONG_HUB: 4004,
 	TIMEOUT: 4008,
+	/** Spoke-sent: the hub's key confirmation failed (pre-shared key mismatch). */
+	PSK_MISMATCH: 4009,
+	/** Hub-sent: the peer's pre-shared key changed on reload; reconnect under the new key. */
+	PSK_ROTATED: 4010,
+	/** Too many unauthenticated sockets are pending; retry later (RFC 6455 1013). */
+	TRY_AGAIN_LATER: 1013,
 } as const;
 
 type HandshakeErrorCode =
@@ -36,7 +57,9 @@ type HandshakeErrorCode =
 	| "unknown_site"
 	| "invalid_signature"
 	| "invalid_kem_key"
-	| "wrong_peer";
+	| "wrong_peer"
+	| "wrong_hub"
+	| "psk_mismatch";
 
 export interface HandshakeError {
 	code: HandshakeErrorCode;
@@ -97,9 +120,44 @@ function fail(code: HandshakeErrorCode, message: string): Result<never, Handshak
 
 /** Close code for a rejected handshake. */
 export function closeCodeFor(error: HandshakeError): number {
-	return error.code === "suite_mismatch"
-		? HandshakeCloseCode.SUITE_MISMATCH
-		: HandshakeCloseCode.UNAUTHORIZED;
+	if (error.code === "suite_mismatch") return HandshakeCloseCode.SUITE_MISMATCH;
+	if (error.code === "wrong_hub") return HandshakeCloseCode.WRONG_HUB;
+	if (error.code === "psk_mismatch") return HandshakeCloseCode.PSK_MISMATCH;
+	return HandshakeCloseCode.UNAUTHORIZED;
+}
+
+/** Key confirmation tag the hub sends and the spoke checks (see header). */
+async function keyConfirmation(
+	sessionKey: Uint8Array,
+	transcript: Uint8Array,
+): Promise<Uint8Array> {
+	const ikm = await crypto.subtle.importKey("raw", new Uint8Array(sessionKey), "HKDF", false, [
+		"deriveBits",
+	]);
+	const confirmKeyBits = await crypto.subtle.deriveBits(
+		{ name: "HKDF", hash: "SHA-512", salt: CONFIRM_SALT, info: CONFIRM_KEY_INFO },
+		ikm,
+		512,
+	);
+	const macKey = await crypto.subtle.importKey(
+		"raw",
+		confirmKeyBits,
+		{ name: "HMAC", hash: "SHA-512" },
+		false,
+		["sign"],
+	);
+	const transcriptHash = new Uint8Array(
+		await crypto.subtle.digest("SHA-512", new Uint8Array(transcript)),
+	);
+	const tag = await crypto.subtle.sign("HMAC", macKey, concat(CONFIRM_LABEL, transcriptHash));
+	return new Uint8Array(tag).slice(0, CONFIRM_LENGTH);
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.length !== b.length) return false;
+	let diff = 0;
+	for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+	return diff === 0;
 }
 
 export interface PendingClientHandshake {
@@ -108,10 +166,14 @@ export interface PendingClientHandshake {
 	kemPrivateKey: CryptoKey;
 }
 
-/** Spoke side: build and sign HANDSHAKE_INIT with a fresh ephemeral KEM key. */
+/**
+ * Spoke side: build and sign HANDSHAKE_INIT with a fresh ephemeral KEM key,
+ * addressed to `hubSiteId` so no other hub can accept a replay of it.
+ */
 export async function createHandshakeInit(
 	suite: CryptoSuite,
 	siteId: string,
+	hubSiteId: string,
 	signingKey: CryptoKey,
 	now: Date = new Date(),
 ): Promise<PendingClientHandshake> {
@@ -121,6 +183,7 @@ export async function createHandshakeInit(
 	const unsigned = [
 		encoder.encode(suite.id),
 		encoder.encode(siteId),
+		encoder.encode(hubSiteId),
 		encoder.encode(now.toISOString()),
 		clientNonce,
 		kem.publicKey,
@@ -172,8 +235,12 @@ export interface AcceptedHandshake {
 
 /**
  * Hub side: verify HANDSHAKE_INIT and answer it. Checks run cheapest first:
- * framing, suite id, timestamp freshness, replay, keyring membership, then the
- * ML-DSA signature. Only a fully verified INIT enters the replay cache.
+ * framing, suite id, addressed hub, timestamp freshness, replay, keyring
+ * membership, then the ML-DSA signature. Only a fully verified INIT enters the
+ * replay cache. The addressed-hub check closes the gap the per-process replay
+ * cache leaves open: an INIT captured on its way to one hub cannot open a
+ * session on another (e.g. the successor hub during `drain`), and the signature
+ * covers the field so it cannot be rewritten.
  */
 export async function acceptHandshakeInit(
 	frame: Uint8Array,
@@ -190,18 +257,33 @@ export async function acceptHandshakeInit(
 	if (frame[0] !== WsMessageType.HANDSHAKE_INIT) {
 		return fail("malformed", "expected HANDSHAKE_INIT");
 	}
-	const fields = decodeFields(frame.subarray(1), 6);
+	const fields = decodeFields(frame.subarray(1), 7);
 	if (!fields) return fail("malformed", "HANDSHAKE_INIT framing is invalid");
-	const [suiteBytes, siteIdBytes, timestampBytes, clientNonce, kemPublicKey, signature] = fields;
+	const [
+		suiteBytes,
+		siteIdBytes,
+		hubSiteIdBytes,
+		timestampBytes,
+		clientNonce,
+		kemPublicKey,
+		signature,
+	] = fields;
 
 	const suiteId = text(suiteBytes);
 	if (suiteId !== suite.id) {
 		return fail("suite_mismatch", `peer offered suite '${suiteId}', hub runs '${suite.id}'`);
 	}
 	const siteId = text(siteIdBytes);
+	const addressedHub = text(hubSiteIdBytes);
 	const timestamp = text(timestampBytes);
-	if (!siteId || !timestamp || clientNonce.length !== NONCE_LENGTH) {
+	if (!siteId || !addressedHub || !timestamp || clientNonce.length !== NONCE_LENGTH) {
 		return fail("malformed", "HANDSHAKE_INIT fields are invalid");
+	}
+	if (addressedHub !== deps.hubSiteId) {
+		return fail(
+			"wrong_hub",
+			`HANDSHAKE_INIT is addressed to hub '${addressedHub}', this hub is '${deps.hubSiteId}'`,
+		);
 	}
 
 	const now = deps.now ?? Date.now();
@@ -224,7 +306,7 @@ export async function acceptHandshakeInit(
 		return fail("unknown_site", `site '${siteId}' has no ${suite.signature.algorithm} key`);
 	}
 
-	const signedBytes = concat(INIT_LABEL, encodeFields(fields.slice(0, 5)));
+	const signedBytes = concat(INIT_LABEL, encodeFields(fields.slice(0, 6)));
 	let valid = false;
 	try {
 		const peerKey = await suite.signature.importPublicKey(peerSpki);
@@ -260,9 +342,14 @@ export async function acceptHandshakeInit(
 		deps.keyManager.getLocalPrivateKey(),
 		concat(RESPONSE_LABEL, transcript),
 	);
-	const sessionKey = await suite.deriveSessionKey(encapsulated.sharedSecret, transcript);
+	const sessionKey = await suite.deriveSessionKey(
+		encapsulated.sharedSecret,
+		transcript,
+		deps.keyManager.getPsk(siteId),
+	);
+	const confirmation = await keyConfirmation(sessionKey, transcript);
 
-	// Re-frame with the signature appended as the fourth field.
+	// Re-frame with the signature and key confirmation appended.
 	const responseFrame = concat(
 		new Uint8Array([WsMessageType.HANDSHAKE_RESPONSE]),
 		encodeFields([
@@ -270,6 +357,7 @@ export async function acceptHandshakeInit(
 			serverNonce,
 			encapsulated.ciphertext,
 			hubSignature,
+			confirmation,
 		]),
 	);
 	return ok({ peerSiteId: siteId, fingerprint, sessionKey, responseFrame });
@@ -277,7 +365,10 @@ export async function acceptHandshakeInit(
 
 /**
  * Spoke side: verify HANDSHAKE_RESPONSE against the hub's keyring key over the
- * full transcript, decapsulate, and derive the session key.
+ * full transcript, decapsulate, derive the session key (mixing in the PSK
+ * configured for the hub, if any), and check the hub's key confirmation. A
+ * confirmation mismatch after a valid signature means the two sides hold
+ * different pre-shared keys; it fails closed as `psk_mismatch`.
  */
 export async function completeHandshake(
 	responseFrame: Uint8Array,
@@ -290,15 +381,19 @@ export async function completeHandshake(
 	if (responseFrame[0] !== WsMessageType.HANDSHAKE_RESPONSE) {
 		return fail("malformed", "expected HANDSHAKE_RESPONSE");
 	}
-	const fields = decodeFields(responseFrame.subarray(1), 4);
+	const fields = decodeFields(responseFrame.subarray(1), 5);
 	if (!fields) return fail("malformed", "HANDSHAKE_RESPONSE framing is invalid");
-	const [hubSiteIdBytes, serverNonce, ciphertext, signature] = fields;
+	const [hubSiteIdBytes, serverNonce, ciphertext, signature, confirmation] = fields;
 
 	const hubSiteId = text(hubSiteIdBytes);
 	if (hubSiteId !== deps.hubSiteId) {
 		return fail("wrong_peer", `expected hub '${deps.hubSiteId}', got '${hubSiteId}'`);
 	}
-	if (serverNonce.length !== NONCE_LENGTH || ciphertext.length !== kemScheme.ciphertextLength) {
+	if (
+		serverNonce.length !== NONCE_LENGTH ||
+		ciphertext.length !== kemScheme.ciphertextLength ||
+		confirmation.length !== CONFIRM_LENGTH
+	) {
 		return fail("malformed", "HANDSHAKE_RESPONSE fields are invalid");
 	}
 	const hubSpki = deps.keyManager.getPeerSigningKey(hubSiteId);
@@ -319,6 +414,16 @@ export async function completeHandshake(
 	if (!valid) return fail("invalid_signature", "HANDSHAKE_RESPONSE signature does not verify");
 
 	const sharedSecret = await kemScheme.decapsulate(pending.kemPrivateKey, ciphertext);
-	const sessionKey = await suite.deriveSessionKey(sharedSecret, transcript);
+	const sessionKey = await suite.deriveSessionKey(
+		sharedSecret,
+		transcript,
+		deps.keyManager.getPsk(hubSiteId),
+	);
+	if (!constantTimeEqual(confirmation, await keyConfirmation(sessionKey, transcript))) {
+		return fail(
+			"psk_mismatch",
+			"hub key confirmation failed: the pre-shared key differs or is configured on only one side",
+		);
+	}
 	return ok({ sessionKey });
 }

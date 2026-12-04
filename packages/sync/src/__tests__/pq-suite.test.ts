@@ -17,6 +17,9 @@ import {
 import { KeyManager } from "../key-manager.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { HKDF_INFO_PREFIX, HKDF_SALT } from "../suites/mlkem1024-mldsa87.js";
+import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
+
+const PSK_VECTOR_HEX = "0da2bdf6778555e724afd5afa205f63cfe95d6ba6424c5a62fba8f2fefbdeef4";
 
 const pq = getCryptoSuite("mlkem1024-mldsa87");
 const dirs: string[] = [];
@@ -86,6 +89,47 @@ describe("mlkem1024-mldsa87 primitives", () => {
 		// Deterministic, and bound to the transcript.
 		expect(await pq.deriveSessionKey(ss, transcript)).toEqual(key);
 		expect(await pq.deriveSessionKey(ss, new TextEncoder().encode("other"))).not.toEqual(key);
+	});
+
+	it("PSK key schedule is HKDF-SHA512(ss || psk, 'bound', 'sync-v2' || suite || SHA-512(transcript))", async () => {
+		const ss = Uint8Array.from({ length: 32 }, (_, i) => i);
+		const psk = Uint8Array.from({ length: 32 }, (_, i) => 0xa0 + i);
+		const transcript = new TextEncoder().encode("fixed transcript");
+		const key = await pq.deriveSessionKey(ss, transcript, psk);
+		// Pinned vector: a change to the PSK key schedule must change this test.
+		expect(Buffer.from(key).toString("hex")).toBe(PSK_VECTOR_HEX);
+		const info = new Uint8Array([
+			...HKDF_INFO_PREFIX,
+			...new TextEncoder().encode("mlkem1024-mldsa87"),
+			...sha512(transcript),
+		]);
+		const ikm = new Uint8Array([...ss, ...psk]);
+		expect(Buffer.from(key).toString("hex")).toBe(
+			Buffer.from(hkdf(sha512, ikm, HKDF_SALT, info, 32)).toString("hex"),
+		);
+		// A PSK changes the key for the same transcript; null and omitted are the no-PSK schedule.
+		const noPsk = await pq.deriveSessionKey(ss, transcript);
+		expect(noPsk).not.toEqual(key);
+		expect(await pq.deriveSessionKey(ss, transcript, null)).toEqual(noPsk);
+	});
+
+	it("a frame recorded under a PSK session fails AEAD verification without the PSK, even with known ss", async () => {
+		const ss = crypto.getRandomValues(new Uint8Array(32));
+		const psk = crypto.getRandomValues(new Uint8Array(32));
+		const transcript = crypto.getRandomValues(new Uint8Array(256));
+		const sessionKey = await pq.deriveSessionKey(ss, transcript, psk);
+		const recorded = encodeFrame(WsMessageType.CHANGELOG_ACK, { cursor: "secret" }, sessionKey);
+		expect(decodeFrame(recorded, sessionKey).ok).toBe(true);
+		// An adversary who recovers mlkem_ss (e.g. a future KEM break) but lacks the PSK:
+		const withoutPsk = await pq.deriveSessionKey(ss, transcript);
+		const attempt = decodeFrame(recorded, withoutPsk);
+		expect(attempt.ok).toBe(false);
+		const wrongPsk = await pq.deriveSessionKey(
+			ss,
+			transcript,
+			crypto.getRandomValues(new Uint8Array(32)),
+		);
+		expect(decodeFrame(recorded, wrongPsk).ok).toBe(false);
 	});
 
 	it("fingerprint and site id use SHA-512 of the SPKI", async () => {

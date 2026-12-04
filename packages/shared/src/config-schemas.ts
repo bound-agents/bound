@@ -757,7 +757,33 @@ export const keyringSchema = z
 	.strict();
 
 export type KeyringConfig = z.infer<typeof keyringSchema>;
-export type KeyringHostConfig = KeyringConfig["hosts"][string];
+
+/** Byte length of a sync pre-shared key. */
+export const PSK_LENGTH = 32;
+
+/** Decode a base64 pre-shared key, or null unless it is exactly 32 bytes. */
+export function decodePskValue(value: string): Uint8Array | null {
+	if (!BASE64_REGEX.test(value)) return null;
+	const bytes = new Uint8Array(Buffer.from(value, "base64"));
+	return bytes.length === PSK_LENGTH ? bytes : null;
+}
+
+/**
+ * Hub-side pre-shared keys (`psk.json`), keyed by spoke site id. Kept apart
+ * from keyring.json so the keyring only ever carries public keys.
+ */
+export const pskSchema = z
+	.object({
+		peers: z.record(
+			z.string().min(1),
+			z.string().refine((value) => decodePskValue(value) !== null, {
+				message: "each pre-shared key must be the base64 encoding of exactly 32 bytes",
+			}),
+		),
+	})
+	.strict();
+
+export type PskConfig = z.infer<typeof pskSchema>;
 
 /**
  * The base64 SPKI public key a keyring host advertises for `alg`, or null.
@@ -862,6 +888,7 @@ export const configSchemaMap = {
 	"platforms.json": platformsSchema,
 	"sync.json": syncSchema,
 	"keyring.json": keyringSchema,
+	"psk.json": pskSchema,
 	"mcp.json": mcpSchema,
 	"memory.json": memoryConfigSchema,
 } as const;

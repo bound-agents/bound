@@ -49,6 +49,17 @@ interface SighupHandlerConfig {
 	 */
 	onKeyringChanged?: (newKeyring: KeyringConfig) => void;
 	/**
+	 * Resolve the current pre-shared key set (psk.json peers plus the spoke's
+	 * host.psk). Invoked on every reload after optional configs update; the
+	 * result replaces KeyManager's PSKs. A throw keeps the previous set.
+	 */
+	loadPsks?: () => ReadonlyMap<string, Uint8Array>;
+	/**
+	 * Called with the site ids whose pre-shared key was added, removed, or
+	 * changed, so their live sessions can be dropped and re-handshaken.
+	 */
+	onPskChanged?: (siteIds: string[]) => void;
+	/**
 	 * Called once at the start of every reload, before any config file is read,
 	 * regardless of what (if anything) changed. The composition root uses this
 	 * to invalidate process-global caches that a reload should refresh — today,
@@ -78,6 +89,8 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		onWsConfigChanged,
 		onModelBackendsChanged,
 		onKeyringChanged,
+		loadPsks,
+		onPskChanged,
 		onReloadStart,
 		logger,
 		delayMs,
@@ -177,6 +190,26 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				// Propagate new site IDs to any component (e.g. RelayProcessor) that
 				// captured keyringSiteIds at construction time.
 				onKeyringChanged?.(newKeyring);
+			}
+		}
+
+		// Pre-shared keys: host.psk is not a config file, so re-resolve the set on
+		// every reload and let KeyManager report which peers actually changed.
+		if (keyManager && loadPsks) {
+			try {
+				const changedPeers = keyManager.setPsks(loadPsks());
+				if (changedPeers.length > 0) {
+					changes.push("psk");
+					logger.info("Pre-shared keys changed; dropping affected sessions", {
+						peers: changedPeers.length,
+					});
+					onPskChanged?.(changedPeers);
+				}
+			} catch (err) {
+				errors.push("psk");
+				logger.error("Failed to reload pre-shared keys; keeping previous set", {
+					error: err instanceof Error ? err.message : String(err),
+				});
 			}
 		}
 
