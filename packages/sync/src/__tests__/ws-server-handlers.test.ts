@@ -263,6 +263,7 @@ describe("createWsHandlers — handleUpgrade failure paths", () => {
 	it("returns a 500 when server.upgrade reports the upgrade failed", async () => {
 		const manager = new WsConnectionManager();
 		const keyManager = {
+			suite: { kem: null },
 			getSymmetricKey: () => new Uint8Array(32),
 			getFingerprint: () => "0123456789abcdef",
 		} as any;

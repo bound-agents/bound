@@ -11,6 +11,7 @@ import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
 import { runDrain } from "./commands/drain.js";
 import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
+import { runKeygen, runPubkey } from "./commands/keygen.js";
 import { runCatalogRefresh, runSyncReconnect } from "./commands/operator-actions.js";
 import { runRestore } from "./commands/restore.js";
 import { runSetAgentName } from "./commands/set-agent-name.js";
@@ -70,6 +71,8 @@ COMMANDS:
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
   effort show|set|clear      Show or change runtime reasoning effort (no restart)
   drain <new-hub>            Graceful hub decommissioning
+  keygen --alg <alg>         Stage a host identity keypair (ed25519, ml-dsa-87)
+  pubkey --alg <alg>         Print a staged host public key for keyring.json
   skill list                 List all skills with usage telemetry
   skill view <name>          View SKILL.md and file listing for a skill
   skill delete <name>        Delete a skill; use --reason "..." to explain
@@ -134,6 +137,15 @@ OPTIONS:
 
   boundctl drain <new-hub> [--timeout <seconds>]
     Gracefully drain current hub and switch to new hub (default timeout: 120s)
+
+  boundctl keygen [--alg ed25519|ml-dsa-87]
+    Generate host.<alg>.key / host.<alg>.pub in the data directory (ed25519
+    uses the legacy host.key / host.pub) without changing the running suite,
+    and print the public_keys entry peers add to keyring.json. Refuses to
+    overwrite an existing keypair.
+
+  boundctl pubkey [--alg ed25519|ml-dsa-87]
+    Print the base64 SPKI public key of a staged keypair.
 
   boundctl db vacuum
     Run a full VACUUM to reclaim disk space immediately
@@ -431,6 +443,27 @@ const consistencyCheckCommand = buildCommand({
 	},
 	async func(this: CliContext, flags: { spokeUrl?: string; tables?: string; verbose: boolean }) {
 		exitWith(this, await guarded(this.io, "consistency-check", () => runConsistencyCheck(flags)));
+	},
+});
+
+const keygenAlgFlag = stringFlag(
+	"Signature algorithm: ed25519 or ml-dsa-87 (default ed25519)",
+	"alg",
+);
+
+const keygenCommand = buildCommand({
+	docs: { brief: "Stage a host identity keypair (ed25519, ml-dsa-87)" },
+	parameters: { flags: { alg: keygenAlgFlag, configDir: configDirFlag } },
+	async func(this: CliContext, flags: { alg?: string; configDir: string }) {
+		exitWith(this, await guarded(this.io, "keygen", () => runKeygen(flags)));
+	},
+});
+
+const pubkeyCommand = buildCommand({
+	docs: { brief: "Print a staged host public key for keyring.json" },
+	parameters: { flags: { alg: keygenAlgFlag, configDir: configDirFlag } },
+	async func(this: CliContext, flags: { alg?: string; configDir: string }) {
+		exitWith(this, await guarded(this.io, "pubkey", () => runPubkey(flags)));
 	},
 });
 
@@ -837,6 +870,8 @@ const app = buildApplication<CliContext>(
 			"catalog-refresh": catalogRefreshCommand,
 			effort: effortRoutes,
 			drain: drainCommand,
+			keygen: keygenCommand,
+			pubkey: pubkeyCommand,
 			skill: skillRoutes,
 			webhook: webhookRoutes,
 			task: taskRoutes,

@@ -1,12 +1,14 @@
 import { loadModelBackendsConfig } from "@bound/agent";
 import type { AppContext, OptionalConfigMap } from "@bound/core";
 import { loadOptionalConfigs } from "@bound/core";
-import type {
-	KeyringConfig,
-	Logger,
-	McpConfig,
-	ModelBackendsConfig,
-	WsConfig,
+import {
+	DEFAULT_CRYPTO_SUITE,
+	type KeyringConfig,
+	type Logger,
+	type McpConfig,
+	type ModelBackendsConfig,
+	type SyncConfig,
+	type WsConfig,
 } from "@bound/shared";
 import type { KeyManager } from "@bound/sync";
 
@@ -137,6 +139,19 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 					error: newResult.error,
 				});
 				continue;
+			}
+
+			// crypto_suite is latched at boot: keep the booted suite and warn.
+			if (key === "sync") {
+				const bootSuite = oldSyncConfig?.crypto_suite ?? DEFAULT_CRYPTO_SUITE;
+				const syncValue = newResult.value as SyncConfig;
+				if (syncValue.crypto_suite !== bootSuite) {
+					logger.warn(
+						"sync.crypto_suite changed on reload; ignoring until restart (crypto suite is fixed at boot)",
+						{ booted: bootSuite, requested: syncValue.crypto_suite },
+					);
+					(newResult as { value: SyncConfig }).value = { ...syncValue, crypto_suite: bootSuite };
+				}
 			}
 
 			// Check if config actually changed

@@ -648,9 +648,29 @@ export const wsSchema = z
 
 export type WsConfig = z.infer<typeof wsSchema>;
 
+/**
+ * Sync crypto suites. The booted suite is latched at startup: every host in a
+ * cluster runs the same suite, and changing it requires a restart.
+ */
+export const CRYPTO_SUITE_IDS = ["ed25519-x25519", "mlkem1024-mldsa87"] as const;
+export type CryptoSuiteId = (typeof CRYPTO_SUITE_IDS)[number];
+export const DEFAULT_CRYPTO_SUITE: CryptoSuiteId = "ed25519-x25519";
+
+/** Host identity signature algorithms, the key names of `keyring.hosts.*.public_keys`. */
+export const SIGNATURE_ALGORITHMS = ["ed25519", "ml-dsa-87"] as const;
+export type SignatureAlgorithm = (typeof SIGNATURE_ALGORITHMS)[number];
+
+/** The identity signature algorithm each crypto suite authenticates with. */
+export const SUITE_SIGNATURE_ALGORITHM: Record<CryptoSuiteId, SignatureAlgorithm> = {
+	"ed25519-x25519": "ed25519",
+	"mlkem1024-mldsa87": "ml-dsa-87",
+};
+
 export const syncSchema = z
 	.object({
 		hub: z.string().min(1).optional(),
+		/** Boot-time crypto suite for sync authentication and encryption. Changes take effect only on restart. */
+		crypto_suite: z.enum(CRYPTO_SUITE_IDS).default(DEFAULT_CRYPTO_SUITE),
 		relay: relaySchema.optional(),
 		ws: wsSchema.optional(),
 	})
@@ -658,21 +678,103 @@ export const syncSchema = z
 
 export type SyncConfig = z.infer<typeof syncSchema>;
 
+const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/** Strip an optional `<alg>:` prefix and require base64 SPKI. */
+function normalizeKeyValue(alg: string, value: string): string | null {
+	const bare = value.startsWith(`${alg}:`) ? value.slice(alg.length + 1) : value;
+	return BASE64_REGEX.test(bare) ? bare : null;
+}
+
+const keyringHostSchema = z
+	.object({
+		/** Legacy single Ed25519 key, `ed25519:<base64 SPKI>`. Normalized into `public_keys.ed25519`. */
+		public_key: z.string().min(1).optional(),
+		/** Base64 SPKI public keys by signature algorithm. */
+		public_keys: z.partialRecord(z.enum(SIGNATURE_ALGORITHMS), z.string().min(1)).optional(),
+		url: z.string().url(),
+	})
+	.strict()
+	.transform((host, ctx) => {
+		const publicKeys: Partial<Record<SignatureAlgorithm, string>> = {};
+		if (host.public_key !== undefined) {
+			if (!host.public_key.startsWith("ed25519:")) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["public_key"],
+					message: "public_key must be 'ed25519:<base64 SPKI>'",
+				});
+				return z.NEVER;
+			}
+			const legacy = normalizeKeyValue("ed25519", host.public_key);
+			if (!legacy) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["public_key"],
+					message: "public_key is not valid base64",
+				});
+				return z.NEVER;
+			}
+			publicKeys.ed25519 = legacy;
+		}
+		for (const [alg, value] of Object.entries(host.public_keys ?? {})) {
+			if (value === undefined) continue;
+			const normalized = normalizeKeyValue(alg, value);
+			if (!normalized) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["public_keys", alg],
+					message: `public_keys.${alg} is not valid base64`,
+				});
+				return z.NEVER;
+			}
+			const existing = publicKeys[alg as SignatureAlgorithm];
+			if (existing !== undefined && existing !== normalized) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["public_keys", alg],
+					message: `public_keys.${alg} conflicts with public_key`,
+				});
+				return z.NEVER;
+			}
+			publicKeys[alg as SignatureAlgorithm] = normalized;
+		}
+		if (Object.keys(publicKeys).length === 0) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["public_keys"],
+				message: "each keyring host needs public_keys (or the legacy public_key)",
+			});
+			return z.NEVER;
+		}
+		return { public_keys: publicKeys, url: host.url };
+	});
+
 export const keyringSchema = z
 	.object({
-		hosts: z.record(
-			z.string(),
-			z
-				.object({
-					public_key: z.string().min(1),
-					url: z.string().url(),
-				})
-				.strict(),
-		),
+		hosts: z.record(z.string(), keyringHostSchema),
 	})
 	.strict();
 
 export type KeyringConfig = z.infer<typeof keyringSchema>;
+export type KeyringHostConfig = KeyringConfig["hosts"][string];
+
+/**
+ * The base64 SPKI public key a keyring host advertises for `alg`, or null.
+ * Accepts both the normalized `public_keys` map and the legacy
+ * `public_key: "ed25519:<b64>"` shape (unparsed fixtures and pre-parse callers).
+ */
+export function resolveKeyringPublicKey(
+	host: { public_key?: string; public_keys?: Partial<Record<string, string>> },
+	alg: SignatureAlgorithm,
+): string | null {
+	const fromMap = host.public_keys?.[alg];
+	if (fromMap) return normalizeKeyValue(alg, fromMap);
+	if (alg === "ed25519" && host.public_key?.startsWith("ed25519:")) {
+		return normalizeKeyValue("ed25519", host.public_key);
+	}
+	return null;
+}
 
 const mcpServerBaseSchema = z.object({
 	name: z.string().min(1),

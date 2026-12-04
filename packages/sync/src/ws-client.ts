@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { Logger } from "@bound/shared";
+import {
+	completeHandshake,
+	createHandshakeInit,
+	type PendingClientHandshake,
+} from "./handshake.js";
 import type { KeyManager } from "./key-manager.js";
 import { DEFAULT_PARTIAL_WEDGE_THRESHOLD, PartialWedgeDetector } from "./partial-wedge.js";
 import { getPeerCursor, incrementSyncErrors, resetSyncErrors } from "./peer-cursor.js";
@@ -157,6 +162,10 @@ export class WsSyncClient {
 	 *  CONNECTING zombie that no other path will ever reconnect. */
 	private handshakeTimer: Timer | null = null;
 	private handshakeSpan: HandshakeSpan | null = null;
+	/** Handshake suites: the signed INIT awaiting the hub's HANDSHAKE_RESPONSE. */
+	private pendingHandshake: PendingClientHandshake | null = null;
+	/** Frames that arrived while the HANDSHAKE_RESPONSE was still verifying. */
+	private handshakeBacklog: Uint8Array[] | null = null;
 
 	onMessage: ((data: Uint8Array) => void) | null = null;
 	onConnected: (() => void) | null = null;
@@ -187,6 +196,29 @@ export class WsSyncClient {
 		this.connectInFlight = true;
 		try {
 			const { wsUrl } = this.deriveWsUrl(this.config.hubUrl);
+			const suite = this.config.keyManager.suite;
+			if (suite.kem) {
+				// Handshake suite: no upgrade headers; authenticate in-band once open.
+				this.symmetricKey = null;
+				this.handshakeBacklog = null;
+				const pending = await createHandshakeInit(
+					suite,
+					this.config.siteId,
+					this.config.privateKey,
+				);
+				this.pendingHandshake = pending;
+				const ws = new WebSocket(wsUrl);
+				this.ws = ws;
+				ws.binaryType = "nodebuffer" as BinaryType;
+				ws.onopen = () => {
+					if (this.ws === ws) ws.send(pending.frame);
+				};
+				ws.onmessage = (event) => this.handleMessage(event);
+				ws.onclose = () => this.handleClose();
+				ws.onerror = (event) => this.handleError(event);
+				this.startHandshakeTimer();
+				return;
+			}
 			const signedHeaders = await signRequest(
 				this.config.privateKey,
 				this.config.siteId,
@@ -629,110 +661,168 @@ export class WsSyncClient {
 		}
 
 		if (data) {
-			// Receive-side liveness: any inbound frame proves the hub→spoke path is alive.
-			this.lastReceivedAt = Date.now();
+			if (this.pendingHandshake) {
+				this.handleHandshakeFrame(data);
+				return;
+			}
+			this.processFrame(data);
+		}
+	}
 
-			this.config.logger?.debug("WsSyncClient: received binary frame", { size: data.length });
-
-			// Decode frame and dispatch to WsTransport handlers
-			if (this.symmetricKey) {
-				const decodeResult = decodeFrame(data, this.symmetricKey);
-				if (!decodeResult.ok) {
-					this.config.logger?.warn("WsSyncClient: frame decode failed", {
-						error: decodeResult.error,
-						frameTypeByte: data[0],
-						frameSize: data.length,
+	/**
+	 * Handshake suites: the first hub frame must be HANDSHAKE_RESPONSE. Frames
+	 * the hub sends right after it (snapshot, drain) can land while the response
+	 * is still verifying; they queue and replay once the session key exists.
+	 */
+	private handleHandshakeFrame(data: Uint8Array): void {
+		if (this.handshakeBacklog) {
+			this.handshakeBacklog.push(data);
+			return;
+		}
+		const pending = this.pendingHandshake;
+		const ws = this.ws;
+		if (!pending || !ws) return;
+		this.handshakeBacklog = [];
+		completeHandshake(data, pending, {
+			keyManager: this.config.keyManager,
+			hubSiteId: this.config.hubSiteId,
+		})
+			.then((result) => {
+				if (this.ws !== ws || this.pendingHandshake !== pending) return;
+				if (!result.ok) {
+					this.config.logger?.warn("WsSyncClient: hub handshake rejected", {
+						error: result.error.code,
+						message: result.error.message,
 					});
+					this.recordHandshakeFailure(`handshake rejected: ${result.error.code}`);
+					this.pendingHandshake = null;
+					this.handshakeBacklog = null;
+					ws.close();
 					return;
 				}
-
-				const decodedFrame = decodeResult.value;
-				this.markConnectionHealthy();
-
-				// Dispatch to WsTransport handlers
-				if (this.config.wsTransport) {
-					if (decodedFrame.type === WsMessageType.CHANGELOG_PUSH) {
-						this.config.wsTransport.handleChangelogPush(
-							this.config.hubSiteId,
-							decodedFrame.payload,
-						);
-					} else if (decodedFrame.type === WsMessageType.CHANGELOG_ACK) {
-						this.config.wsTransport.handleChangelogAck(this.config.hubSiteId, decodedFrame.payload);
-					} else if (decodedFrame.type === WsMessageType.RELAY_DELIVER) {
-						this.config.wsTransport.handleRelayDeliver(
-							this.config.hubSiteId,
-							decodedFrame.payload as RelayDeliverPayload,
-						);
-					} else if (decodedFrame.type === WsMessageType.RELAY_ACK) {
-						this.config.wsTransport.handleRelayAck(
-							this.config.hubSiteId,
-							decodedFrame.payload as RelayAckPayload,
-						);
-					} else if (decodedFrame.type === WsMessageType.RELAY_SEND) {
-						this.config.logger?.warn("WsSyncClient: received relay_send from hub (unexpected)", {});
-					} else if (decodedFrame.type === WsMessageType.SPOOL_TRANSFER) {
-						// Hub→spoke durable-work spool delivery (R-DW10): without this
-						// dispatch, spool responses targeted at this spoke are silently
-						// dropped and the hub's sender copies stay transferring forever.
-						// senderIsOriginator defaults to false: a hub-delivered row may be a
-						// FORWARDED multi-hop request whose true origin is upstream of the
-						// hub, so a missing source_site must NOT be backfilled with the hub
-						// (that would misaddress the response to the forwarder, #253).
-						this.config.wsTransport.handleSpoolTransfer(
-							this.config.hubSiteId,
-							decodedFrame.payload as SpoolTransferPayload,
-						);
-					} else if (decodedFrame.type === WsMessageType.SPOOL_TRANSFER_ACK) {
-						this.config.wsTransport.handleSpoolTransferAck(
-							this.config.hubSiteId,
-							decodedFrame.payload as SpoolTransferAckPayload,
-						);
-					}
+				const backlog = this.handshakeBacklog ?? [];
+				this.pendingHandshake = null;
+				this.handshakeBacklog = null;
+				this.symmetricKey = result.value.sessionKey;
+				this.lastReceivedAt = Date.now();
+				this.handleOpen();
+				for (const frame of backlog) this.processFrame(frame);
+			})
+			.catch((error) => {
+				const message = error instanceof Error ? error.message : String(error);
+				this.config.logger?.error("WsSyncClient: handshake failed", {
+					error: message,
+				});
+				if (this.ws === ws) {
+					this.recordHandshakeFailure(`handshake failed: ${message}`);
+					this.pendingHandshake = null;
+					this.handshakeBacklog = null;
+					ws.close();
 				}
+			});
+	}
 
-				// Handle snapshot seeding frames (hub → spoke initial state handoff).
-				// Applied immediately per-chunk; SNAPSHOT_ACK sent after SNAPSHOT_END.
-				if (decodedFrame.type === WsMessageType.SNAPSHOT_BEGIN) {
-					try {
-						this.handleSnapshotBegin(decodedFrame.payload as SnapshotBeginPayload);
-					} catch (err) {
-						this.config.logger?.error("[snapshot] Error handling SNAPSHOT_BEGIN", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					}
-				} else if (decodedFrame.type === WsMessageType.SNAPSHOT_CHUNK) {
-					try {
-						this.handleSnapshotChunk(decodedFrame.payload as SnapshotChunkPayload);
-					} catch (err) {
-						this.config.logger?.error("[snapshot] Error handling SNAPSHOT_CHUNK", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					}
-				} else if (decodedFrame.type === WsMessageType.SNAPSHOT_END) {
-					try {
-						this.handleSnapshotEnd(decodedFrame.payload as SnapshotEndPayload);
-					} catch (err) {
-						this.config.logger?.error("[snapshot] Error handling SNAPSHOT_END", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					}
-				}
+	private processFrame(data: Uint8Array): void {
+		// Receive-side liveness: any inbound frame proves the hub→spoke path is alive.
+		this.lastReceivedAt = Date.now();
 
-				if (decodedFrame.type === WsMessageType.CONSISTENCY_RESPONSE && this.config.wsTransport) {
-					this.config.wsTransport.handleConsistencyResponse(decodedFrame.payload);
-				}
+		this.config.logger?.debug("WsSyncClient: received binary frame", { size: data.length });
 
-				if (decodedFrame.type === WsMessageType.ERROR && this.config.wsTransport) {
-					this.config.wsTransport.handleConsistencyError(decodedFrame.payload);
-				}
+		// Decode frame and dispatch to WsTransport handlers
+		if (this.symmetricKey) {
+			const decodeResult = decodeFrame(data, this.symmetricKey);
+			if (!decodeResult.ok) {
+				this.config.logger?.warn("WsSyncClient: frame decode failed", {
+					error: decodeResult.error,
+					frameTypeByte: data[0],
+					frameSize: data.length,
+				});
+				return;
+			}
 
-				if (decodedFrame.type === WsMessageType.ROW_PULL_RESPONSE && this.config.wsTransport) {
-					this.config.wsTransport.handleRowPullResponse(decodedFrame.payload);
+			const decodedFrame = decodeResult.value;
+			this.markConnectionHealthy();
+
+			// Dispatch to WsTransport handlers
+			if (this.config.wsTransport) {
+				if (decodedFrame.type === WsMessageType.CHANGELOG_PUSH) {
+					this.config.wsTransport.handleChangelogPush(this.config.hubSiteId, decodedFrame.payload);
+				} else if (decodedFrame.type === WsMessageType.CHANGELOG_ACK) {
+					this.config.wsTransport.handleChangelogAck(this.config.hubSiteId, decodedFrame.payload);
+				} else if (decodedFrame.type === WsMessageType.RELAY_DELIVER) {
+					this.config.wsTransport.handleRelayDeliver(
+						this.config.hubSiteId,
+						decodedFrame.payload as RelayDeliverPayload,
+					);
+				} else if (decodedFrame.type === WsMessageType.RELAY_ACK) {
+					this.config.wsTransport.handleRelayAck(
+						this.config.hubSiteId,
+						decodedFrame.payload as RelayAckPayload,
+					);
+				} else if (decodedFrame.type === WsMessageType.RELAY_SEND) {
+					this.config.logger?.warn("WsSyncClient: received relay_send from hub (unexpected)", {});
+				} else if (decodedFrame.type === WsMessageType.SPOOL_TRANSFER) {
+					// Hub→spoke durable-work spool delivery (R-DW10): without this
+					// dispatch, spool responses targeted at this spoke are silently
+					// dropped and the hub's sender copies stay transferring forever.
+					// senderIsOriginator defaults to false: a hub-delivered row may be a
+					// FORWARDED multi-hop request whose true origin is upstream of the
+					// hub, so a missing source_site must NOT be backfilled with the hub
+					// (that would misaddress the response to the forwarder, #253).
+					this.config.wsTransport.handleSpoolTransfer(
+						this.config.hubSiteId,
+						decodedFrame.payload as SpoolTransferPayload,
+					);
+				} else if (decodedFrame.type === WsMessageType.SPOOL_TRANSFER_ACK) {
+					this.config.wsTransport.handleSpoolTransferAck(
+						this.config.hubSiteId,
+						decodedFrame.payload as SpoolTransferAckPayload,
+					);
 				}
 			}
 
-			this.onMessage?.(data);
+			// Handle snapshot seeding frames (hub → spoke initial state handoff).
+			// Applied immediately per-chunk; SNAPSHOT_ACK sent after SNAPSHOT_END.
+			if (decodedFrame.type === WsMessageType.SNAPSHOT_BEGIN) {
+				try {
+					this.handleSnapshotBegin(decodedFrame.payload as SnapshotBeginPayload);
+				} catch (err) {
+					this.config.logger?.error("[snapshot] Error handling SNAPSHOT_BEGIN", {
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			} else if (decodedFrame.type === WsMessageType.SNAPSHOT_CHUNK) {
+				try {
+					this.handleSnapshotChunk(decodedFrame.payload as SnapshotChunkPayload);
+				} catch (err) {
+					this.config.logger?.error("[snapshot] Error handling SNAPSHOT_CHUNK", {
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			} else if (decodedFrame.type === WsMessageType.SNAPSHOT_END) {
+				try {
+					this.handleSnapshotEnd(decodedFrame.payload as SnapshotEndPayload);
+				} catch (err) {
+					this.config.logger?.error("[snapshot] Error handling SNAPSHOT_END", {
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			}
+
+			if (decodedFrame.type === WsMessageType.CONSISTENCY_RESPONSE && this.config.wsTransport) {
+				this.config.wsTransport.handleConsistencyResponse(decodedFrame.payload);
+			}
+
+			if (decodedFrame.type === WsMessageType.ERROR && this.config.wsTransport) {
+				this.config.wsTransport.handleConsistencyError(decodedFrame.payload);
+			}
+
+			if (decodedFrame.type === WsMessageType.ROW_PULL_RESPONSE && this.config.wsTransport) {
+				this.config.wsTransport.handleRowPullResponse(decodedFrame.payload);
+			}
 		}
+
+		this.onMessage?.(data);
 	}
 	private markConnectionHealthy(): void {
 		if (this.connectionHealthy) return;
@@ -761,6 +851,8 @@ export class WsSyncClient {
 	private handleClose(): void {
 		this.config.logger?.debug("WsSyncClient: connection closed");
 		this.ws = null;
+		this.pendingHandshake = null;
+		this.handshakeBacklog = null;
 		this.stopBackfillTimer();
 		this.stopReconnectBackfillTimer();
 		this.stopLivenessTimer();
@@ -1048,8 +1140,8 @@ export class WsSyncClient {
 		if (timeoutMs <= 0) return;
 		this.handshakeTimer = setTimeout(() => {
 			this.handshakeTimer = null;
-			// Already open (or already gone) — nothing half-open to tear down.
-			if (!this.ws || this.ws.readyState === WebSocket.OPEN) return;
+			// Already open and authenticated (or already gone) — nothing half-open to tear down.
+			if (!this.ws || (this.ws.readyState === WebSocket.OPEN && !this.pendingHandshake)) return;
 
 			this.config.logger?.warn(
 				"WsSyncClient: handshake deadline exceeded — tearing down half-open socket",

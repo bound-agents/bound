@@ -1,5 +1,11 @@
 import type { KeyringConfig, Logger, Result } from "@bound/shared";
 import { err, ok } from "@bound/shared";
+import {
+	acceptHandshakeInit,
+	closeCodeFor,
+	HandshakeCloseCode,
+	HandshakeReplayCache,
+} from "./handshake.js";
 import type { KeyManager } from "./key-manager.js";
 import { verifyRequest } from "./signing.js";
 import type {
@@ -53,6 +59,13 @@ export interface WsConnectionData {
 	symmetricKey: Uint8Array;
 	fingerprint: string;
 	sendState: "ready" | "pressured";
+	/**
+	 * Handshake suites upgrade unauthenticated sockets in `pending` and move to
+	 * `handshaking` while HANDSHAKE_INIT verifies. Until the socket reaches
+	 * `authenticated` it is never registered with the connection manager or the
+	 * transport. Absent means authenticated at upgrade (ed25519-x25519).
+	 */
+	phase?: "pending" | "handshaking" | "authenticated";
 }
 
 /**
@@ -246,6 +259,11 @@ export interface WsServerConfig {
 	 * Default 1000ms.
 	 */
 	sendRetryMs?: number;
+	/**
+	 * Handshake suites only: how long an upgraded socket may stay
+	 * unauthenticated before the hub closes it (4008). Default 20000ms.
+	 */
+	handshakeTimeoutMs?: number;
 	logger?: Logger;
 	idleTimeout?: number; // seconds, default 120
 	backpressureLimit?: number; // bytes, default 2097152 (2MB)
@@ -316,6 +334,22 @@ export function createWsHandlers(config: WsServerConfig): {
 		req: Request,
 		server: Server<WsConnectionData>,
 	): Promise<Response | undefined> => {
+		if (keyManager.suite.kem) {
+			// Handshake suite: authentication happens in-band after the upgrade.
+			const pending: WsConnectionData = {
+				siteId: "",
+				symmetricKey: new Uint8Array(0),
+				fingerprint: "",
+				sendState: "ready",
+				phase: "pending",
+			};
+			if (!server.upgrade(req, { data: pending })) {
+				logger?.warn("WS upgrade failed to upgrade connection");
+				return new Response("WebSocket upgrade failed", { status: 500 });
+			}
+			return undefined;
+		}
+
 		const authResult = await authenticateWsUpgrade(req, keyring, keyManager, logger);
 
 		if (!authResult.ok) {
@@ -333,83 +367,173 @@ export function createWsHandlers(config: WsServerConfig): {
 		return undefined;
 	};
 
+	const handshakeTimeoutMs = config.handshakeTimeoutMs ?? 20_000;
+	const replayCache = new HandshakeReplayCache();
+	const handshakeTimers = new Map<
+		ServerWebSocket<WsConnectionData>,
+		ReturnType<typeof setTimeout>
+	>();
+	const closedSockets = new WeakSet<ServerWebSocket<WsConnectionData>>();
+
+	const clearHandshakeTimer = (ws: ServerWebSocket<WsConnectionData>): void => {
+		const timer = handshakeTimers.get(ws);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			handshakeTimers.delete(ws);
+		}
+	};
+
+	const isAuthenticated = (ws: ServerWebSocket<WsConnectionData>): boolean =>
+		ws.data.phase === undefined || ws.data.phase === "authenticated";
+
+	/**
+	 * Verify HANDSHAKE_INIT on a pending socket. The socket touches the
+	 * connection manager only after verification, so an unauthenticated client
+	 * can never evict a live spoke.
+	 */
+	const runHandshake = async (
+		ws: ServerWebSocket<WsConnectionData>,
+		frame: Uint8Array,
+	): Promise<void> => {
+		ws.data.phase = "handshaking";
+		const result = await acceptHandshakeInit(frame, {
+			keyManager,
+			hubSiteId: keyManager.getLocalSiteId(),
+			replayCache,
+		});
+		if (closedSockets.has(ws)) return;
+		if (!result.ok) {
+			logger?.warn("WS handshake rejected", {
+				error: result.error.code,
+				message: result.error.message,
+			});
+			clearHandshakeTimer(ws);
+			ws.close(closeCodeFor(result.error), "Handshake rejected");
+			return;
+		}
+		clearHandshakeTimer(ws);
+		const { peerSiteId, fingerprint, sessionKey, responseFrame } = result.value;
+		ws.data.siteId = peerSiteId;
+		ws.data.fingerprint = fingerprint;
+		ws.data.symmetricKey = sessionKey;
+		ws.data.phase = "authenticated";
+		// The response must precede every encrypted frame activatePeer() triggers.
+		ws.send(responseFrame, true);
+		logger?.debug("WS handshake authenticated", { siteId: peerSiteId, fingerprint });
+		activatePeer(ws);
+	};
+
+	const activatePeer = (ws: ServerWebSocket<WsConnectionData>): void => {
+		connectionManager.add(ws.data.siteId, ws);
+
+		// Wire up WsTransport peer
+		if (config.wsTransport) {
+			const sendFrame = (frame: Uint8Array): boolean => {
+				if (ws.data.sendState === "pressured") {
+					return false;
+				}
+				try {
+					const result = ws.send(frame, true);
+					// result >= 1: success
+					// result -1: backpressure, set pressured state and return false
+					// result 0: socket closed, close and return false
+					if (result >= 1) {
+						return true;
+					}
+					if (result === -1) {
+						// Data was queued — report success so the caller advances
+						// its cursor. Mark pressured so the NEXT send waits for drain.
+						// Bun is not guaranteed to fire drain() for this socket, so arm
+						// the deduplicated retry as a bounded fallback (#376). The
+						// queued frame is never re-sent: the retry only resumes streams.
+						ws.data.sendState = "pressured";
+						scheduleSendRetry(ws);
+						return true;
+					}
+					// result === 0: socket closed
+					logger?.warn("WS send returned 0 (socket closed)", {
+						siteId: ws.data.siteId,
+						frameSize: frame.length,
+						sendState: ws.data.sendState,
+					});
+					ws.close(1011, "Internal server error");
+					return false;
+				} catch {
+					const now = Date.now();
+					const lastWarningAt = sendFailureWarnings.get(ws.data.siteId) ?? 0;
+					if (now - lastWarningAt >= SEND_FAILURE_WARNING_INTERVAL_MS) {
+						sendFailureWarnings.set(ws.data.siteId, now);
+						logger?.warn("WS send threw", {
+							peer_site_id: ws.data.siteId,
+							frame_size: frame.length,
+						});
+					}
+					// Nothing was queued, so drain() will never fire for this
+					// refusal. Hold further sends and retry on our own timer.
+					ws.data.sendState = "pressured";
+					scheduleSendRetry(ws);
+					return false;
+				}
+			};
+
+			const ping = (): void => {
+				ws.ping();
+			};
+			config.wsTransport.addPeer(
+				ws.data.siteId,
+				sendFrame,
+				ws.data.symmetricKey,
+				ping,
+				ws.data.siteId,
+			);
+
+			// Seed new peers with a full DB snapshot before the normal
+			// changelog drain (which only contains entries newer than
+			// what the pruning window already deleted).
+			config.wsTransport.seedNewPeer(ws.data.siteId);
+
+			config.wsTransport.drainChangelog(ws.data.siteId);
+			config.wsTransport.drainDurableWorkSpool(ws.data.siteId, "reconnect");
+		}
+	};
+
 	const websocket: WebSocketHandler<WsConnectionData> = {
 		open(ws) {
 			logger?.debug("WS connection opened", { siteId: ws.data.siteId });
-			connectionManager.add(ws.data.siteId, ws);
-
-			// Wire up WsTransport peer
-			if (config.wsTransport) {
-				const sendFrame = (frame: Uint8Array): boolean => {
-					if (ws.data.sendState === "pressured") {
-						return false;
-					}
-					try {
-						const result = ws.send(frame, true);
-						// result >= 1: success
-						// result -1: backpressure, set pressured state and return false
-						// result 0: socket closed, close and return false
-						if (result >= 1) {
-							return true;
-						}
-						if (result === -1) {
-							// Data was queued — report success so the caller advances
-							// its cursor. Mark pressured so the NEXT send waits for drain.
-							// Bun is not guaranteed to fire drain() for this socket, so arm
-							// the deduplicated retry as a bounded fallback (#376). The
-							// queued frame is never re-sent: the retry only resumes streams.
-							ws.data.sendState = "pressured";
-							scheduleSendRetry(ws);
-							return true;
-						}
-						// result === 0: socket closed
-						logger?.warn("WS send returned 0 (socket closed)", {
-							siteId: ws.data.siteId,
-							frameSize: frame.length,
-							sendState: ws.data.sendState,
-						});
-						ws.close(1011, "Internal server error");
-						return false;
-					} catch {
-						const now = Date.now();
-						const lastWarningAt = sendFailureWarnings.get(ws.data.siteId) ?? 0;
-						if (now - lastWarningAt >= SEND_FAILURE_WARNING_INTERVAL_MS) {
-							sendFailureWarnings.set(ws.data.siteId, now);
-							logger?.warn("WS send threw", {
-								peer_site_id: ws.data.siteId,
-								frame_size: frame.length,
-							});
-						}
-						// Nothing was queued, so drain() will never fire for this
-						// refusal. Hold further sends and retry on our own timer.
-						ws.data.sendState = "pressured";
-						scheduleSendRetry(ws);
-						return false;
-					}
-				};
-
-				const ping = (): void => {
-					ws.ping();
-				};
-				config.wsTransport.addPeer(
-					ws.data.siteId,
-					sendFrame,
-					ws.data.symmetricKey,
-					ping,
-					ws.data.siteId,
-				);
-
-				// Seed new peers with a full DB snapshot before the normal
-				// changelog drain (which only contains entries newer than
-				// what the pruning window already deleted).
-				config.wsTransport.seedNewPeer(ws.data.siteId);
-
-				config.wsTransport.drainChangelog(ws.data.siteId);
-				config.wsTransport.drainDurableWorkSpool(ws.data.siteId, "reconnect");
+			if (isAuthenticated(ws)) {
+				activatePeer(ws);
+				return;
+			}
+			if (handshakeTimeoutMs > 0) {
+				const timer = setTimeout(() => {
+					handshakeTimers.delete(ws);
+					if (isAuthenticated(ws) || closedSockets.has(ws)) return;
+					logger?.warn("WS handshake timed out", { timeoutMs: handshakeTimeoutMs });
+					ws.close(HandshakeCloseCode.TIMEOUT, "Handshake timeout");
+				}, handshakeTimeoutMs);
+				(timer as { unref?: () => void }).unref?.();
+				handshakeTimers.set(ws, timer);
 			}
 		},
 
 		message(ws, message) {
+			if (!isAuthenticated(ws)) {
+				const first = typeof message === "string" ? undefined : (message as Uint8Array)[0];
+				if (ws.data.phase !== "pending" || first !== WsMessageType.HANDSHAKE_INIT) {
+					logger?.warn("WS frame before handshake completed, closing connection");
+					clearHandshakeTimer(ws);
+					ws.close(HandshakeCloseCode.UNAUTHORIZED, "Handshake required");
+					return;
+				}
+				void runHandshake(ws, new Uint8Array(message as Uint8Array)).catch((error) => {
+					logger?.error("WS handshake failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					if (!closedSockets.has(ws)) ws.close(HandshakeCloseCode.UNAUTHORIZED, "Handshake failed");
+				});
+				return;
+			}
+
 			// Validate binary frame (reject text messages with close code 1003)
 			if (typeof message === "string") {
 				logger?.warn("WS received text message, closing connection", {
@@ -545,7 +669,11 @@ export function createWsHandlers(config: WsServerConfig): {
 				reason,
 			});
 
+			closedSockets.add(ws);
+			clearHandshakeTimer(ws);
 			clearSendRetry(ws);
+			// A socket that never authenticated was never registered.
+			if (!isAuthenticated(ws)) return;
 
 			if (config.wsTransport) {
 				config.wsTransport.removePeer(ws.data.siteId);

@@ -52,6 +52,8 @@ Layer authenticated encryption on top of the existing Ed25519 signing protocol. 
 
 The signing protocol (§13.4) remains unchanged. Signing headers continue to authenticate identity and provide replay protection. The encrypted body replaces the plaintext JSON body. The hub uses the `X-Site-Id` header (plaintext) to look up the correct shared secret for decryption.
 
+The scheme above is the `ed25519-x25519` crypto suite. A host boots exactly one suite, selected by `sync.crypto_suite` (§3.7). The post-quantum `mlkem1024-mldsa87` suite replaces the static ECDH key with a per-connection ML-KEM-1024 exchange mutually authenticated by ML-DSA-87 signatures inside the WebSocket (§3.7, §5.6); frame encryption (XChaCha20-Poly1305) is identical across suites.
+
 ### 2.2 What This Changes
 
 | Section | Change |
@@ -113,7 +115,7 @@ Requirements use the prefix `R-SE` (Sync Encryption). Numbering is independent.
 
 ### 3.4 Optional / Deferred
 
-**R-SE15.** Forward secrecy via ephemeral key exchange per sync cycle is deferred. Static ECDH means a compromised Ed25519 private key allows decryption of all past captured traffic encrypted with that key pair. Ephemeral ECDH (a fresh X25519 keypair per sync cycle, with the ephemeral public key signed by Ed25519 and included in the request) would provide forward secrecy at the cost of one additional round trip for key agreement and per-cycle key state on both sides. This is a future enhancement if the threat model warrants it.
+**R-SE15.** The `ed25519-x25519` suite does not provide forward secrecy: static ECDH means a compromised Ed25519 private key allows decryption of all past captured traffic encrypted with that key pair. The `mlkem1024-mldsa87` suite provides forward secrecy per connection (R-SE27): its session key comes from an ephemeral ML-KEM-1024 keypair that exists only for the duration of one handshake.
 
 **R-SE16.** Encryption of the WebSocket transport (`/ws`) is deferred. The WebSocket serves the localhost-only web UI (§2.3, R-U4) and is not part of inter-host communication. If the web UI is ever extended to support remote access, WebSocket encryption should be revisited.
 
@@ -133,13 +135,44 @@ Requirements use the prefix `R-SE` (Sync Encryption). Numbering is independent.
 
 **R-SE22.** Error responses for encryption-layer failures (R-SE10 plaintext rejection, R-SE11 decryption failure, R-SE12 fingerprint mismatch) shall be sent as plaintext JSON with `Content-Type: application/json`. The encryption channel is broken in these cases — the hub may not be able to produce ciphertext the spoke can decrypt (e.g., keyring mismatch means different shared secrets). Error responses for application-layer failures (sync logic errors, malformed changesets) shall be encrypted normally, since the encryption channel is intact. The spoke shall detect plaintext error responses by the absence of the `X-Encryption` header and parse them as JSON directly.
 
+### 3.7 Crypto Suites
+
+**R-SE23.** The system shall select its sync crypto suite from `sync.json` `crypto_suite`, one of `ed25519-x25519` (default) and `mlkem1024-mldsa87`, once at startup. Every host in a cluster runs the same suite. A SIGHUP reload that changes `crypto_suite` shall log a WARNING and keep the booted suite; the change takes effect only on restart. Rationale: a live suite switch would tear down every authenticated session at once and cannot be made atomic across hosts.
+
+**R-SE24.** Each suite shall bind one host identity signature algorithm: `ed25519` for `ed25519-x25519`, `ml-dsa-87` for `mlkem1024-mldsa87`. Host keys live in the data directory as `host.<alg>.key` (PKCS#8, mode 0600) and `host.<alg>.pub` (SPKI DER). For `ed25519` the legacy pair `host.key` (PKCS#8) and `host.pub` (text `ed25519:<base64 SPKI>`) is read when no tagged pair exists, and is the pair generated on first boot. `boundctl keygen --alg <alg>` generates a keypair without touching the running suite and prints its base64 SPKI; `boundctl pubkey --alg <alg>` prints the public key of a staged keypair. Neither overwrites an existing keypair.
+
+**R-SE25.** The KeyManager shall read only the keyring entries for the booted suite's signature algorithm. Keys for other algorithms may be present in `keyring.json` and reloaded on SIGHUP without affecting live sync.
+
+**R-SE26.** While booted on `mlkem1024-mldsa87`, the system shall fail closed at startup when the local `ml-dsa-87` keypair is missing or when any keyring peer lacks an `ml-dsa-87` key. It shall not generate keys implicitly, read `host.key`, or derive X25519 keys.
+
+**R-SE27.** While booted on `mlkem1024-mldsa87`, the spoke and hub shall authenticate each WebSocket connection with the in-band handshake of §5.6 and encrypt frames with the 32-byte session key it derives: `HKDF-SHA512(ikm = ML-KEM shared secret, salt = "bound", info = "sync-v2" || suite_id || SHA-512(transcript))`.
+
+**R-SE28.** The hub shall hold a socket that has not completed the handshake in a pre-authentication state: it shall not register the socket with the connection manager or the sync transport, so an unauthenticated client cannot displace (close code 1008) a live spoke connection. A socket that does not complete the handshake within `sync.ws.handshake_timeout_ms` shall be closed with code 4008. A handshake carrying a different suite id shall be closed with code 4001 before any signature verification; every other handshake failure (malformed frame, stale timestamp, replayed nonce, unknown site, invalid signature, invalid KEM key) shall be closed with code 4003.
+
+**R-SE29.** The site id persisted in `host_meta` is the host's durable identity. The system shall derive a site id from the active public key — SHA-256(SPKI)[0:16] for `ed25519`, SHA-512(SPKI)[0:16] for `ml-dsa-87`, hex — only when no site id is persisted yet. Rotating keys or switching suites shall not change the site id, so keyring entries keep their keys.
+
+**R-SE30.** The key fingerprint shall be SHA-256(X25519 public key raw)[0:8] for `ed25519-x25519` (R-SE5) and SHA-512(ML-DSA-87 SPKI)[0:8] for `mlkem1024-mldsa87`, both as 16 hex characters.
+
 ---
 
 ## 4. Data Model Changes
 
 ### 4.1 Keyring Extension
 
-The keyring schema (`config/keyring.json`) does not change structurally. X25519 public keys are derived from the Ed25519 public keys already present in the keyring — no additional fields are needed. The derivation is performed at startup when the keyring is loaded.
+The keyring lists each host's public keys by signature algorithm:
+
+```json
+{
+  "hosts": {
+    "<site_id>": {
+      "public_keys": { "ed25519": "<base64 SPKI>", "ml-dsa-87": "<base64 SPKI>" },
+      "url": "https://host.example"
+    }
+  }
+}
+```
+
+The single-key form `"public_key": "ed25519:<base64 SPKI>"` is accepted and normalized into `public_keys.ed25519`; the two forms may be combined when they agree. The schema is strict: unknown algorithm names, non-base64 values, and hosts with no key are rejected. For `ed25519-x25519`, X25519 public keys are derived from the Ed25519 keys; no additional fields are needed. The derivation is performed at startup when the keyring is loaded.
 
 Internally, the loaded keyring representation gains a computed field per host:
 
@@ -278,6 +311,36 @@ Eager push (`eagerPushToSpoke`) follows the same encryption scheme. The hub encr
 
 **Capture workflow:** To capture encrypted sync traffic for offline analysis, an operator can use a packet capture tool (tcpdump, mitmproxy) to extract the HTTP body and the `X-Nonce` header value separately. The body is passed on stdin; the nonce via `--nonce`. Alternatively, a future diagnostic mode could emit nonce-prefixed blobs to a file for single-command decryption.
 
+### 5.6 In-Band Handshake (`mlkem1024-mldsa87`)
+
+The spoke opens `/sync/ws` with no signature headers and sends one plaintext `HANDSHAKE_INIT` frame (type `0x08`). The hub answers with one plaintext `HANDSHAKE_RESPONSE` frame (type `0x09`). Every frame after that is an XChaCha20-Poly1305 frame under the session key. Each handshake field is a 4-byte big-endian length followed by its bytes.
+
+```
+HANDSHAKE_INIT     = 0x08 || suite_id || site_id || timestamp (ISO 8601)
+                          || client_nonce (32 B) || ML-KEM-1024 public key (1568 B)
+                          || ML-DSA-87 signature (4627 B)
+HANDSHAKE_RESPONSE = 0x09 || hub_site_id || server_nonce (32 B)
+                          || ML-KEM-1024 ciphertext (1568 B) || ML-DSA-87 signature (4627 B)
+
+spoke signs  "bound-sync-v2 handshake-init"     || INIT fields 1-5
+transcript = full HANDSHAKE_INIT frame || 0x09 || RESPONSE fields 1-3
+hub signs    "bound-sync-v2 handshake-response" || transcript
+session_key = HKDF-SHA512(shared_secret, salt="bound",
+                          info="sync-v2" || suite_id || SHA-512(transcript), 32)
+```
+
+Hub verification order, cheapest first:
+
+1. Frame type and field framing (else 4003).
+2. `suite_id` equals the booted suite (else 4001, no signature work).
+3. `timestamp` within ±5 minutes (else 4003).
+4. `client_nonce` not in the replay cache (else 4003). Only fully verified INITs enter the cache, which holds them for twice the timestamp window.
+5. `site_id` has an `ml-dsa-87` key in the keyring (else 4003).
+6. ML-DSA-87 signature verifies against that key (else 4003).
+7. Encapsulate to the ephemeral ML-KEM-1024 key, derive the session key, send `HANDSHAKE_RESPONSE`, then register the connection and start the transport (snapshot seeding, changelog drain, spool drain).
+
+The spoke checks that `hub_site_id` is the configured hub, verifies the hub's ML-DSA-87 signature over the transcript against the hub's keyring key, decapsulates, and derives the same session key. Because the transcript contains the whole INIT, a response minted for any other INIT fails verification. Frames that arrive while the spoke is still verifying the response are queued and processed once the session key exists. A spoke that sees no valid response within `sync.ws.handshake_timeout_ms` tears the socket down and reconnects with a fresh ephemeral key.
+
 ---
 
 ## 6. Interaction with Existing Specifications
@@ -301,7 +364,7 @@ Eager push (`eagerPushToSpoke`) follows the same encryption scheme. The hub encr
 ### 6.3 Sync Protocol Design Doc
 
 - **Request signing** (`packages/sync/src/signing.ts`): The `signRequest()` and `verifyRequest()` functions are unchanged. They continue to sign/verify over the body bytes — which are now ciphertext bytes. No modification needed.
-- **Crypto module** (`packages/sync/src/crypto.ts`): Extended with X25519 derivation functions and ECDH shared secret computation. Existing Ed25519 functions are unchanged.
+- **Crypto module** (`packages/sync/src/crypto.ts`): Loads and generates algorithm-tagged host keys. Suite primitives live behind the `CryptoSuite` interface in `packages/sync/src/suites/`; a new suite adds one implementation and one `crypto_suite` enum value. The in-band handshake is `packages/sync/src/handshake.ts`.
 
 ---
 
@@ -327,6 +390,10 @@ Static ECDH is chosen because:
 ### 7.3 Why HKDF
 
 The raw ECDH output is a group element, not a uniformly random key. HKDF-SHA256 with a fixed salt (`"bound"`) and info string (`"sync-v1"`) extracts a proper symmetric key and domain-separates it from any other use of the same shared secret (future-proofing for key derivation if additional protocols are added). The non-empty salt follows RFC 5869's recommendation for the extract step, and the info string enables deriving distinct keys for different purposes from the same shared secret if needed in the future.
+
+### 7.4 Why ML-KEM-1024 and ML-DSA-87
+
+Shor's algorithm breaks X25519 and Ed25519 on a large quantum computer, and captured static-ECDH traffic can be decrypted retroactively once that happens. ML-KEM (FIPS 203) and ML-DSA (FIPS 204) are the NIST-standardized lattice replacements; the 1024 / 87 parameter sets are the Category 5 levels, matching the 256-bit symmetric strength of XChaCha20-Poly1305. An ephemeral KEM per connection adds forward secrecy, which static ECDH (§7.2) gave up. The cost is size, paid once per connection: about 6.2 KB for `HANDSHAKE_INIT` and 6.3 KB for `HANDSHAKE_RESPONSE`, and a 2,614-byte SPKI per keyring entry. HKDF uses SHA-512 so the hash output does not cap the derived key's post-quantum margin, and the transcript hash in `info` binds the session key to both signed handshake messages. Bun's WebCrypto implements all three primitives, so the suite adds no dependency.
 
 ---
 

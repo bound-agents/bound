@@ -32,7 +32,7 @@ Quiescence reduces sync interval to 5 minutes when no user has interacted recent
 
 Replace the HTTP polling loop (`sync-loop.ts`) and eager push mechanism (`eager-push.ts`) with persistent WebSocket connections from spokes to hub. Replication becomes event-driven: changelog writes and relay outbox writes trigger immediate frame sends over the WebSocket. The hub routes relay messages and fans out changelog entries to connected spokes in real time. Polling is eliminated. NAT spokes are first-class: they initiate outbound connections to the hub, so inbound reachability is no longer required.
 
-Encryption is preserved: the WebSocket upgrade is authenticated with Ed25519 signatures (same as HTTP sync), and all frames are encrypted with XChaCha20-Poly1305 using the per-peer symmetric key derived via ECDH (same as HTTP sync body encryption). The frame structure is: `[1 byte type][24 bytes nonce][N bytes ciphertext]`. The nonce and ciphertext are the same format as the HTTP body encryption — only the framing differs.
+Encryption is preserved: every frame is encrypted with XChaCha20-Poly1305. How the connection is authenticated and keyed depends on the boot-time crypto suite (`sync.crypto_suite`, sync-encryption spec §3.7). On `ed25519-x25519` the WebSocket upgrade is authenticated with Ed25519 signature headers and frames use the per-peer symmetric key derived via static ECDH. On `mlkem1024-mldsa87` the upgrade carries no credentials; the spoke and hub run the in-band ML-DSA-87 / ML-KEM-1024 handshake (sync-encryption spec §5.6) as the first two frames and use the per-connection session key it derives. The frame structure is: `[1 byte type][24 bytes nonce][N bytes ciphertext]`. The nonce and ciphertext are the same format as the HTTP body encryption — only the framing differs.
 
 Database tables (`change_log`, `relay_outbox`, `relay_inbox`) remain as durable buffers. The WebSocket is purely a transport layer. Disconnections are handled with exponential backoff reconnection and drain-on-reconnect to catch up missed entries from the last confirmed cursor. No changelog or relay data is lost during disconnections.
 
@@ -64,7 +64,7 @@ Requirements use the prefix `R-WS` (WebSocket Sync).
 
 ### 3.1 Ubiquitous
 
-**R-WS1.** The system shall establish a persistent WebSocket connection from each spoke to the hub at `/sync/ws` on startup. The connection shall use WSS (WebSocket Secure) when the hub URL is HTTPS and WS when HTTP. The WebSocket upgrade request shall be authenticated with Ed25519 signature headers (`X-Site-Id`, `X-Timestamp`, `X-Signature`, `X-Agent-Version`) using the same signing scheme as HTTP sync. The hub shall verify the signature and derive the per-peer XChaCha20-Poly1305 symmetric key before accepting the upgrade. If signature verification fails or the site ID is not in the keyring, the hub shall reject the upgrade with HTTP 401 or 403 (same status codes as HTTP sync authentication failures).
+**R-WS1.** The system shall establish a persistent WebSocket connection from each spoke to the hub at `/sync/ws` on startup. The connection shall use WSS (WebSocket Secure) when the hub URL is HTTPS and WS when HTTP. On `ed25519-x25519`, the WebSocket upgrade request shall be authenticated with Ed25519 signature headers (`X-Site-Id`, `X-Timestamp`, `X-Signature`, `X-Agent-Version`) using the same signing scheme as HTTP sync; the hub shall verify the signature and look up the per-peer XChaCha20-Poly1305 symmetric key before accepting the upgrade, and shall reject a failed or unknown signer with HTTP 401 (408 for a stale timestamp). On `mlkem1024-mldsa87`, the hub shall accept the upgrade unauthenticated, hold the socket outside the connection manager and transport until `HANDSHAKE_INIT` verifies, and close it with 4001 (suite mismatch), 4003 (any other handshake failure), or 4008 (no handshake within `ws.handshake_timeout_ms`).
 
 **R-WS2.** The system shall encrypt all WebSocket frames with XChaCha20-Poly1305 using the per-peer symmetric key derived at connection time. Frame format: `[1 byte type][24 bytes nonce][N bytes ciphertext]`. The type byte is plaintext (for routing before decryption); the nonce is random per frame; the ciphertext is the JSON payload encrypted with the symmetric key and the nonce. The receiving side shall decrypt the frame and discard it (not close the connection) if decryption fails. Frame encryption and decryption shall reuse the same `encryptBody` / `decryptBody` functions from HTTP sync body encryption.
 
@@ -124,8 +124,8 @@ Acceptance criteria map 1:1 to automated tests. Each R-WS requirement with obser
 
 - **AC3.1 Success.** WebSocket frames are XChaCha20-Poly1305 encrypted with per-peer symmetric key derived via ECDH.
 - **AC3.2 Success.** Each frame uses a random 24-byte nonce.
-- **AC3.3 Success.** WebSocket upgrade request is authenticated via Ed25519 signature (X-Site-Id, X-Timestamp, X-Signature headers).
-- **AC3.4 Failure.** Upgrade request with invalid signature is rejected (HTTP 401 before upgrade).
+- **AC3.3 Success.** On `ed25519-x25519`, the WebSocket upgrade request is authenticated via Ed25519 signature (X-Site-Id, X-Timestamp, X-Signature headers). On `mlkem1024-mldsa87`, the connection is authenticated by mutual ML-DSA-87 signatures in the in-band handshake and frames use the ML-KEM-1024-derived session key.
+- **AC3.4 Failure.** On `ed25519-x25519`, an upgrade request with an invalid signature is rejected (HTTP 401 before upgrade). On `mlkem1024-mldsa87`, a suite-mismatched, replayed, stale, tampered, or unknown-signer handshake closes the socket (4001/4003) without registering it, so it cannot evict a live spoke.
 - **AC3.5 Failure.** Upgrade request from unknown siteId (not in keyring) is rejected.
 - **AC3.6 Failure.** Frame with tampered ciphertext fails decryption and is discarded (connection not killed).
 
@@ -157,7 +157,7 @@ Acceptance criteria map 1:1 to automated tests. Each R-WS requirement with obser
 
 ### 4.1 Frame Types
 
-All WebSocket frames are binary (`Uint8Array`). Frame format: `[1 byte type][24 bytes nonce][N bytes ciphertext]`.
+All WebSocket frames are binary (`Uint8Array`). Frame format: `[1 byte type][24 bytes nonce][N bytes ciphertext]`, except the two plaintext handshake frames of the `mlkem1024-mldsa87` suite, which carry length-prefixed fields after the type byte (sync-encryption spec §5.6).
 
 | Type | Byte | Direction | Purpose |
 |------|------|-----------|---------|
@@ -168,6 +168,8 @@ All WebSocket frames are binary (`Uint8Array`). Frame format: `[1 byte type][24 
 | `relay_ack` | `0x05` | Both | Confirm relay entries delivered/processed |
 | `drain_request` | `0x06` | Both | Request full drain of pending entries |
 | `drain_complete` | `0x07` | Both | Drain finished |
+| `handshake_init` | `0x08` | Spoke→Hub | `mlkem1024-mldsa87` only: signed suite id, site id, timestamp, nonce, ephemeral ML-KEM-1024 key (plaintext) |
+| `handshake_response` | `0x09` | Hub→Spoke | `mlkem1024-mldsa87` only: hub site id, nonce, ML-KEM-1024 ciphertext, signature over the transcript (plaintext) |
 | `error` | `0xFF` | Both | Transport-level error |
 
 The plaintext type byte leaks nothing sensitive (equivalent to HTTP path visibility). Authentication is established at connection level.
@@ -206,7 +208,7 @@ Bun's `backpressureLimit` is set to 2MB (matches `relay.max_payload_bytes`). No 
 Spoke-side exponential backoff: 1s → 2s → 4s → ... capped at 60s (configurable `ws.reconnect_max_interval`), with jitter (random 0-25% of interval). Retries indefinitely until `close()` called.
 
 On successful reconnect:
-1. Spoke re-authenticates (Ed25519 signed upgrade).
+1. Spoke re-authenticates (Ed25519 signed upgrade on `ed25519-x25519`; a fresh in-band handshake with a new ephemeral ML-KEM-1024 key on `mlkem1024-mldsa87`).
 2. Spoke sends `drain_request` with its `last_sent` HLC cursor.
 3. Hub responds with changelog entries since that cursor + undelivered relay_outbox entries targeting this spoke.
 4. Hub sends `drain_request` with its `last_sent` cursor for this spoke.
@@ -241,9 +243,9 @@ The `relay:inbox` event payload: `{ ref_id?: string; stream_id?: string; kind: R
 
 ### 4.6 Interaction with HTTP Sync Encryption
 
-WebSocket frame encryption reuses the same `encryptBody` / `decryptBody` functions from HTTP sync body encryption. The per-peer symmetric key is derived once at connection time (during WebSocket upgrade) and stored in Bun's `ws.data` metadata. The frame nonce is random per frame (24 bytes). The ciphertext is the JSON payload encrypted with the symmetric key and nonce.
+WebSocket frame encryption reuses the same `encryptBody` / `decryptBody` functions from HTTP sync body encryption. The frame key is stored in Bun's `ws.data` metadata: the static per-peer key on `ed25519-x25519`, or the per-connection handshake session key on `mlkem1024-mldsa87`. The frame nonce is random per frame (24 bytes). The ciphertext is the JSON payload encrypted with the symmetric key and nonce.
 
-The WebSocket upgrade authentication uses the same Ed25519 signature scheme as HTTP sync requests: `X-Site-Id`, `X-Timestamp`, `X-Signature`, `X-Agent-Version` headers. The hub verifies the signature and derives the symmetric key before accepting the upgrade.
+On `ed25519-x25519`, the WebSocket upgrade authentication uses the same Ed25519 signature scheme as HTTP sync requests: `X-Site-Id`, `X-Timestamp`, `X-Signature`, `X-Agent-Version` headers, verified before the upgrade is accepted. On `mlkem1024-mldsa87`, authentication and key agreement happen after the upgrade, in the handshake frames.
 
 ### 4.7 Hub Connection Tracking
 
@@ -274,9 +276,12 @@ Sync config (`sync.json`) changes:
     "backpressure_limit": 2097152,
     "idle_timeout": 120,
     "reconnect_max_interval": 60
-  }
+  },
+  "crypto_suite": "ed25519-x25519"
 }
 ```
+
+`crypto_suite` (`ed25519-x25519` default, or `mlkem1024-mldsa87`) is read once at boot; a SIGHUP that changes it logs a warning and is ignored until restart.
 
 The `ws` section is optional with defaults. `interval_seconds` and `relay.eager_push` are removed.
 

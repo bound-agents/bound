@@ -35,12 +35,13 @@ import { installAiSdkWarningHook } from "@bound/llm";
 import {
 	BOUND_NAMESPACE,
 	createLogger,
+	DEFAULT_CRYPTO_SUITE,
 	deterministicUUID,
 	formatError,
 	getBuildInfo,
 	loadBuildInfo,
 } from "@bound/shared";
-import { clearColumnCache, ensureKeypair } from "@bound/sync";
+import { clearColumnCache, type HostKeypair, loadSuiteKeypair } from "@bound/sync";
 import { resolveDataDir } from "../../lib/db";
 
 // Build metadata (generated at compile time, gitignored). The shared loader
@@ -93,6 +94,18 @@ export const STALE_TASK_RESET_SQL =
  * and dispatch queue rather than this generic interrupted-turn notice.
  */
 
+/**
+ * The site id this boot runs under. A site id persisted in `host_meta` is the
+ * host's durable identity and survives key rotation and crypto-suite changes.
+ * The key-derived id is adopted only when this boot minted the placeholder, or
+ * when the persisted value is still a minted `randomUUID` placeholder (dashed;
+ * derived ids are 32 hex chars) left by a boot that stopped before adoption.
+ */
+export function resolveBootSiteId(persisted: string, minted: boolean, derived: string): string {
+	if (minted || persisted.includes("-")) return derived;
+	return persisted;
+}
+
 export interface StartArgs {
 	configDir?: string;
 	/** If true, wipes the local DB and requests a full reseed from the hub. */
@@ -101,7 +114,7 @@ export interface StartArgs {
 
 export interface BootstrapResult {
 	appContext: AppContext;
-	keypair: Awaited<ReturnType<typeof ensureKeypair>>;
+	keypair: HostKeypair;
 	configDir: string;
 	/**
 	 * Removes this process's PID lockfile if it still owns it. Registered on
@@ -263,17 +276,25 @@ export async function initBootstrap(
 		throw error;
 	}
 
-	// 2. Ensure Ed25519 keypair via @bound/sync
+	// 2. Load the host keypair for the boot-time crypto suite via @bound/sync.
+	// The suite is latched here: SIGHUP never changes it (see sighup.ts).
 	appContext.logger.info("Initializing cryptography...");
-	const keypair = await ensureKeypair(dataDir);
-	// Update site_id in host_meta to the value derived from the Ed25519 public key.
-	// On first startup, createAppContext generated a randomUUID placeholder because
-	// the keypair did not yet exist. Now that the keypair is available, replace it.
-	if (appContext.siteId !== keypair.siteId) {
-		appContext.db.run("UPDATE host_meta SET value = ? WHERE key = 'site_id'", [keypair.siteId]);
-		appContext.siteId = keypair.siteId;
-		appContext.logger.info("Updated site_id from Ed25519 public key", {
-			siteId: keypair.siteId,
+	const syncConfigResult = appContext.optionalConfig.sync;
+	const cryptoSuite = syncConfigResult?.ok
+		? syncConfigResult.value.crypto_suite
+		: DEFAULT_CRYPTO_SUITE;
+	const keypair = await loadSuiteKeypair(dataDir, cryptoSuite);
+	const siteId = resolveBootSiteId(
+		appContext.siteId,
+		appContext.siteIdMinted === true,
+		keypair.siteId,
+	);
+	if (appContext.siteId !== siteId) {
+		appContext.db.run("UPDATE host_meta SET value = ? WHERE key = 'site_id'", [siteId]);
+		appContext.siteId = siteId;
+		appContext.logger.info("Adopted site_id derived from the host public key", {
+			siteId,
+			cryptoSuite,
 		});
 	}
 

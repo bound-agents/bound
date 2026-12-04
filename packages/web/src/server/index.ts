@@ -49,6 +49,8 @@ export interface SyncAppConfig {
 	wsConfig?: {
 		idleTimeout?: number;
 		backpressureLimit?: number;
+		/** Handshake suites: deadline for an upgraded socket to authenticate. */
+		handshakeTimeoutMs?: number;
 	};
 	wsTransportHolder?: {
 		addPeer: (

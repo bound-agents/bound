@@ -11,6 +11,9 @@ export enum WsMessageType {
 	RELAY_ACK = 0x05,
 	DRAIN_REQUEST = 0x06,
 	DRAIN_COMPLETE = 0x07,
+	/** Plaintext in-band handshake (handshake suites only); never passes through encode/decodeFrame. */
+	HANDSHAKE_INIT = 0x08,
+	HANDSHAKE_RESPONSE = 0x09,
 	SNAPSHOT_BEGIN = 0x10,
 	SNAPSHOT_CHUNK = 0x11,
 	SNAPSHOT_END = 0x12,
