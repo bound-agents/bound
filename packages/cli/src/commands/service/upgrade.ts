@@ -26,9 +26,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { err, ok, type Result } from "@bound/shared";
+import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { bunCommandRunner, type CommandResult } from "./manager.js";
+import { verifyManifestSignature } from "./manifest-signature.js";
 import { resolveServicePaths, type ServicePaths } from "./paths.js";
 import { runServiceRestart } from "./restart.js";
 import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
@@ -50,7 +51,29 @@ export interface ServiceUpgradeArgs {
 	readonly repo: string;
 	/** How long the restart may take to report a respawned daemon. */
 	readonly readinessTimeoutMs: number;
+	/**
+	 * Download the release from these URLs instead of the GitHub releases API
+	 * (the staged rollout's `release.target`, #344). `{asset}`, `{tag}` and
+	 * `{version}` in the template are substituted per binary.
+	 */
+	readonly source?: UpgradeSource;
+	/** Verify a detached ML-DSA-87 signature over SHA256SUMS before trusting any digest. */
+	readonly signature?: ManifestSignature;
 }
+
+interface UpgradeSource {
+	readonly artifactUrlTemplate: string;
+	readonly sha256sumsUrl: string;
+}
+
+interface ManifestSignature {
+	/** URL of the detached signature over the exact SHA256SUMS bytes. */
+	readonly url: string;
+	/** Base64 SPKI ML-DSA-87 public key. */
+	readonly publicKey: string;
+}
+
+const SIGNATURE_ASSET = "SHA256SUMS.sig";
 
 export interface ServiceUpgradeDeps {
 	platform: NodeJS.Platform;
@@ -246,14 +269,46 @@ async function download(
 	}
 }
 
-/** Downloads every slot's asset and checks it against SHA256SUMS. Writes nothing. */
+/** A release addressed by URL template rather than looked up through the GitHub API. */
+function releaseFromSource(
+	source: UpgradeSource,
+	version: string,
+	slots: readonly UpgradeSlot[],
+): Release {
+	const assets = new Map<string, string>([["SHA256SUMS", source.sha256sumsUrl]]);
+	for (const slot of slots) {
+		assets.set(slot.asset, expandArtifactUrl(source.artifactUrlTemplate, version, slot.asset));
+	}
+	return { tag: version, assets };
+}
+
+/**
+ * Downloads every slot's asset and checks it against SHA256SUMS, after
+ * verifying SHA256SUMS itself when a signature is configured. Writes nothing.
+ */
 async function downloadVerified(
 	deps: ServiceUpgradeDeps,
 	release: Release,
 	slots: readonly UpgradeSlot[],
+	signature?: ManifestSignature,
 ): Promise<Result<Uint8Array[], string>> {
 	const sumsBytes = await download(deps, release, "SHA256SUMS");
 	if (!sumsBytes.ok) return sumsBytes;
+	if (signature !== undefined) {
+		const sigRelease: Release = {
+			tag: release.tag,
+			assets: new Map([[SIGNATURE_ASSET, signature.url]]),
+		};
+		const sigBytes = await download(deps, sigRelease, SIGNATURE_ASSET);
+		if (!sigBytes.ok) return sigBytes;
+		const verified = await verifyManifestSignature(
+			sumsBytes.value,
+			sigBytes.value,
+			signature.publicKey,
+		);
+		if (!verified.ok) return verified;
+		deps.io.log("Verified the ML-DSA-87 signature over SHA256SUMS.");
+	}
 	const sums = parseSha256Sums(new TextDecoder().decode(sumsBytes.value));
 	if (!sums.ok) return sums;
 	const verified: Uint8Array[] = [];
@@ -464,9 +519,54 @@ async function verifyStable(
 	}
 }
 
+/** What `--outcome-file` records for the staged-rollout reconciler (#344). */
+export interface UpgradeOutcome {
+	version: string;
+	ok: boolean;
+	error: string | null;
+	finished_at: string;
+}
+
+/**
+ * Runs the upgrade. With `outcomeFile`, also writes an {@link UpgradeOutcome}
+ * there when it finishes, so the daemon that comes up afterwards (the new one,
+ * or the old one after a rollback) can report the result to the cluster.
+ */
 export async function runServiceUpgrade(
-	args: ServiceUpgradeArgs,
+	args: ServiceUpgradeArgs & { readonly outcomeFile?: string },
 	overrides: Partial<ServiceUpgradeDeps> = {},
+): Promise<number> {
+	if (args.outcomeFile === undefined) return runUpgradeSteps(args, overrides);
+	const io = overrides.io ?? defaultCliIO();
+	const errors: string[] = [];
+	const code = await runUpgradeSteps(args, {
+		...overrides,
+		io: {
+			...io,
+			log: (message: string) => io.log(message),
+			error: (message: string) => {
+				errors.push(message);
+				io.error(message);
+			},
+		},
+	});
+	const outcome: UpgradeOutcome = {
+		version: args.version,
+		ok: code === 0,
+		error: code === 0 ? null : errors.join("\n") || `upgrade exited ${code}`,
+		finished_at: new Date().toISOString(),
+	};
+	try {
+		writeFileSync(args.outcomeFile, `${JSON.stringify(outcome)}\n`);
+	} catch (error) {
+		io.error(`writing ${args.outcomeFile} failed: ${errorMessage(error)}`);
+	}
+	return code;
+}
+
+async function runUpgradeSteps(
+	args: ServiceUpgradeArgs,
+	overrides: Partial<ServiceUpgradeDeps>,
 ): Promise<number> {
 	const deps = resolveDeps(overrides);
 	const fail = (message: string) => {
@@ -494,11 +594,13 @@ export async function runServiceUpgrade(
 		})),
 	];
 
-	const release = await fetchRelease(deps, args.repo, normalizeVersion(args.version));
+	const release: Result<Release, string> = args.source
+		? ok(releaseFromSource(args.source, normalizeVersion(args.version), slots))
+		: await fetchRelease(deps, args.repo, normalizeVersion(args.version));
 	if (!release.ok) return fail(release.error);
 	deps.io.log(`Upgrading to ${release.value.tag} (${target.value}).`);
 
-	const binaries = await downloadVerified(deps, release.value, slots);
+	const binaries = await downloadVerified(deps, release.value, slots, args.signature);
 	if (!binaries.ok) return fail(binaries.error);
 	deps.io.log(`Verified ${slots.map((s) => s.asset).join(", ")} against SHA256SUMS.`);
 

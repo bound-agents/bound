@@ -48,7 +48,7 @@ import { resolveDataDir } from "../../lib/db";
 // idempotently dynamically-imports the generated file with a "dev"/"unknown"
 // fallback when running from source.
 await loadBuildInfo();
-const { commitHash: COMMIT_HASH, buildTime: BUILD_TIME } = getBuildInfo();
+const { commitHash: COMMIT_HASH, buildTime: BUILD_TIME, version: VERSION } = getBuildInfo();
 
 const bootstrapLogger = createLogger("@bound/cli", "start-bootstrap");
 
@@ -375,8 +375,8 @@ export async function initBootstrap(
 		if (existingHost) {
 			withChangeLog(appContext.db, appContext.siteId, () => {
 				appContext.db.run(
-					"UPDATE hosts SET host_name = ?, commit_hash = ?, work_spool_capable = 1, online_at = ?, modified_at = ? WHERE site_id = ?", // outbox-routed: withChangeLog(db, siteId, callback) emits the changelog entry
-					[appContext.hostName, COMMIT_HASH, now, now, appContext.siteId],
+					"UPDATE hosts SET host_name = ?, commit_hash = ?, version = ?, work_spool_capable = 1, online_at = ?, modified_at = ? WHERE site_id = ?", // outbox-routed: withChangeLog(db, siteId, callback) emits the changelog entry
+					[appContext.hostName, COMMIT_HASH, VERSION, now, now, appContext.siteId],
 				);
 				const updatedRow = findHostRowForChangeLog<Record<string, unknown>>(
 					appContext.db,
@@ -397,6 +397,7 @@ export async function initBootstrap(
 				site_id: appContext.siteId,
 				host_name: appContext.hostName,
 				commit_hash: COMMIT_HASH,
+				version: VERSION,
 				work_spool_capable: 1,
 				online_at: now,
 				modified_at: now,
@@ -404,8 +405,8 @@ export async function initBootstrap(
 			};
 			withChangeLog(appContext.db, appContext.siteId, () => {
 				appContext.db.run(
-					"INSERT INTO hosts (site_id, host_name, commit_hash, work_spool_capable, online_at, modified_at, deleted) VALUES (?, ?, ?, 1, ?, ?, 0)", // outbox-routed: withChangeLog(db, siteId, callback) emits the changelog entry
-					[appContext.siteId, appContext.hostName, COMMIT_HASH, now, now],
+					"INSERT INTO hosts (site_id, host_name, commit_hash, version, work_spool_capable, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, 1, ?, ?, 0)", // outbox-routed: withChangeLog(db, siteId, callback) emits the changelog entry
+					[appContext.siteId, appContext.hostName, COMMIT_HASH, VERSION, now, now],
 				);
 				return {
 					tableName: "hosts" as const,

@@ -31,3 +31,33 @@ describe("BoundClient sendMessage", () => {
 		expect(send).toHaveBeenCalledWith(expect.objectContaining({ file_ids: ["first", "second"] }));
 	});
 });
+
+describe("daemon build tracking (#344)", () => {
+	const welcome = (version: string, commit: string) =>
+		JSON.stringify({ type: "session:welcome", version, commit_hash: commit });
+
+	it("pins the first build and emits daemon:version_changed when a reconnect reaches another", () => {
+		const client = new BoundClient("http://localhost:3001");
+		const changes: unknown[] = [];
+		client.on("daemon:version_changed", (data) => changes.push(data));
+		client.handleWsMessage(welcome("0.0.279", "aaa"));
+		expect(client.daemonBuild).toEqual({ version: "0.0.279", commit_hash: "aaa" });
+		expect(client.daemonVersionChanged).toBe(false);
+		client.handleWsMessage(welcome("0.0.279", "aaa"));
+		expect(changes).toEqual([]);
+		client.handleWsMessage(welcome("0.0.280", "bbb"));
+		expect(client.daemonVersionChanged).toBe(true);
+		expect(changes).toEqual([
+			{
+				previous: { version: "0.0.279", commit_hash: "aaa" },
+				current: { version: "0.0.280", commit_hash: "bbb" },
+			},
+		]);
+	});
+
+	it("ignores a malformed welcome", () => {
+		const client = new BoundClient("http://localhost:3001");
+		client.handleWsMessage(JSON.stringify({ type: "session:welcome", version: 1 }));
+		expect(client.daemonBuild).toBeNull();
+	});
+});

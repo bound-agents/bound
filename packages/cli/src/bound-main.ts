@@ -419,17 +419,58 @@ function buildServiceCommands(action: ServiceAction) {
 					default: String(DEFAULT_READINESS_TIMEOUT_MS),
 					placeholder: "ms",
 				},
+				artifactUrlTemplate: stringFlag(
+					"Download binaries from this URL template ({asset}, {tag}, {version}) instead of the GitHub API",
+					"url",
+				),
+				sha256sumsUrl: stringFlag("SHA256SUMS URL (with --artifact-url-template)", "url"),
+				sha256sumsSigUrl: stringFlag(
+					"Detached ML-DSA-87 signature over SHA256SUMS (with --signing-public-key)",
+					"url",
+				),
+				signingPublicKey: stringFlag("Base64 SPKI ML-DSA-87 key for --sha256sums-sig-url", "key"),
+				outcomeFile: stringFlag("Write a JSON outcome record here when the upgrade ends", "path"),
 			},
 		},
 		async func(
 			this: CliContext,
-			flags: { configDir: string; version: string; repo: string; readinessTimeout: number },
+			flags: {
+				configDir: string;
+				version: string;
+				repo: string;
+				readinessTimeout: number;
+				artifactUrlTemplate?: string;
+				sha256sumsUrl?: string;
+				sha256sumsSigUrl?: string;
+				signingPublicKey?: string;
+				outcomeFile?: string;
+			},
 		) {
+			if ((flags.artifactUrlTemplate === undefined) !== (flags.sha256sumsUrl === undefined)) {
+				this.io.error("Error: --artifact-url-template and --sha256sums-url go together");
+				return exitWith(this, 1);
+			}
+			if ((flags.sha256sumsSigUrl === undefined) !== (flags.signingPublicKey === undefined)) {
+				this.io.error("Error: --sha256sums-sig-url and --signing-public-key go together");
+				return exitWith(this, 1);
+			}
 			const args: ServiceUpgradeFlags = {
 				configDir: resolve(flags.configDir),
 				version: flags.version,
 				repo: flags.repo,
 				readinessTimeoutMs: flags.readinessTimeout,
+				...(flags.artifactUrlTemplate !== undefined && flags.sha256sumsUrl !== undefined
+					? {
+							source: {
+								artifactUrlTemplate: flags.artifactUrlTemplate,
+								sha256sumsUrl: flags.sha256sumsUrl,
+							},
+						}
+					: {}),
+				...(flags.sha256sumsSigUrl !== undefined && flags.signingPublicKey !== undefined
+					? { signature: { url: flags.sha256sumsSigUrl, publicKey: flags.signingPublicKey } }
+					: {}),
+				...(flags.outcomeFile !== undefined ? { outcomeFile: resolve(flags.outcomeFile) } : {}),
 			};
 			exitWith(this, await action(this, { command: "upgrade", args }));
 		},

@@ -202,3 +202,33 @@ export function listWorkSpoolPeersWithLiveness(
 			.where("site_id", "!=", localSiteId),
 	);
 }
+
+/** Live hosts with the columns the staged rollout (#344) gates on. */
+export function listHostRolloutRows(db: Database): Array<{
+	site_id: string;
+	host_name: string;
+	version: string | null;
+	online_at: string | null;
+}> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "host_name", "version", "online_at"])
+			.where("deleted", "=", 0),
+	);
+}
+
+/** Site id of the live host named `hostName`, or null. */
+export function findHostSiteIdByName(db: Database, hostName: string): { site_id: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select("site_id")
+			.where("host_name", "=", hostName)
+			.where("deleted", "=", 0)
+			.orderBy("site_id")
+			.limit(1),
+	);
+}

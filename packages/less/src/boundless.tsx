@@ -33,6 +33,7 @@ import { acquireLock, releaseLock } from "./lockfile";
 import { AppLogger } from "./logging";
 import { McpServerManager } from "./mcp/manager";
 import { performAttach } from "./session/attach";
+import { buildReexecArgv } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
 import { buildToolSet } from "./tools/registry";
@@ -603,7 +604,16 @@ async function main(): Promise<void> {
 		// (Ink 8 drops key-less CSI sequences ahead of useInput).
 		const fullscreenStdin = parsed.fullscreen ? createFullscreenStdin(process.stdin) : null;
 
-		const { waitUntilExit } = render(
+		// #344: App calls this between turns once the daemon reconnects on a new
+		// build; we unmount, clean up, and re-exec with --attach <threadId>.
+		let reexecRequested = false;
+		let unmountApp: (() => void) | null = null;
+		const onDaemonUpgraded = () => {
+			reexecRequested = true;
+			unmountApp?.();
+		};
+
+		const { waitUntilExit, unmount } = render(
 			<App
 				client={client}
 				threadId={threadId}
@@ -624,9 +634,11 @@ async function main(): Promise<void> {
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
 				fullscreen={parsed.fullscreen}
+				onDaemonUpgraded={onDaemonUpgraded}
 			/>,
 			fullscreenStdin ? { exitOnCtrlC: false, stdin: fullscreenStdin } : { exitOnCtrlC: false },
 		);
+		unmountApp = unmount;
 
 		// From here on logger, lock, and title are live: route any escaped
 		// exception/rejection through a logged, lock-releasing shutdown (#366).
@@ -667,6 +679,12 @@ async function main(): Promise<void> {
 		logger.close();
 		await shutdownTelemetry();
 		terminalTitle.restore();
+		if (reexecRequested) {
+			const argv = buildReexecArgv(process.execPath, Bun.main, process.argv.slice(2), threadId);
+			process.stderr.write("Daemon upgraded; restarting boundless on the same thread.\n");
+			const child = Bun.spawn({ cmd: argv, stdio: ["inherit", "inherit", "inherit"] });
+			process.exit(await child.exited);
+		}
 	} catch (error) {
 		terminalTitle.restore();
 		process.stderr.write(`Fatal error: ${(error as Error).message}\n`);

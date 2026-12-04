@@ -21,6 +21,7 @@ export * from "./read-structure.js";
 export * from "./reasoning-effort.js";
 export * from "./relay-schemas.js";
 export * from "./result.js";
+export * from "./rollout.js";
 export * from "./search.js";
 export * from "./site-id-span-processor.js";
 export * from "./strings.js";
