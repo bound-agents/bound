@@ -667,6 +667,7 @@ Multi-host sync. Absent means single-host.
 | Field | Type | Meaning |
 |-------|------|---------|
 | `hub` | string (non-empty) | Reachable WebSocket URL of the hub this spoke syncs to. Absent on the hub itself. |
+| `crypto_suite` | `"ed25519-x25519"` \| `"mlkem1024-mldsa87"` | Sync authentication and encryption suite, default `ed25519-x25519`. Every host in the cluster must run the same suite. Read once at startup: a SIGHUP that changes it logs a warning and is ignored until restart. `mlkem1024-mldsa87` authenticates each connection with mutual ML-DSA-87 signatures and derives a per-connection key from an ephemeral ML-KEM-1024 exchange. It refuses to start unless `data/host.ml-dsa-87.key` exists (`boundctl keygen --alg ml-dsa-87`) and every keyring host lists a `public_keys.ml-dsa-87` key. |
 | `relay` | relay block | Inference-relay tuning (see below). |
 | `ws` | ws block | WebSocket sync tuning (see below). |
 
@@ -692,7 +693,7 @@ Multi-host sync. Absent means single-host.
 | `idle_timeout` | int > 0 | `120` | Seconds before an idle WS connection is closed. |
 | `reconnect_max_interval` | int > 0 | `10` | Max seconds between reconnect attempts (backoff ceiling). |
 | `receive_timeout_ms` | int ≥ 0 | `300000` (5m) | Receive-side liveness timeout. A spoke that gets no frame from the hub inside this window tears the connection down and reconnects — the changelog drain can stall while pings keep the socket alive. `0` disables. |
-| `handshake_timeout_ms` | int ≥ 0 | `20000` (20s) | Handshake deadline. A socket that reaches neither `open` nor `close` inside this window is torn down and retried. A stalled upgrade fires no close event, so without this deadline the sync client stops attempting reconnects entirely and every remote host ages into `STALE` while the daemon keeps running. `0` disables. |
+| `handshake_timeout_ms` | int ≥ 0 | `20000` (20s) | Handshake deadline. A socket that reaches neither `open` nor `close` inside this window is torn down and retried. A stalled upgrade fires no close event, so without this deadline the sync client stops attempting reconnects entirely and every remote host ages into `STALE` while the daemon keeps running. On `mlkem1024-mldsa87` the deadline also covers the in-band handshake: the spoke redials when no valid `HANDSHAKE_RESPONSE` arrives, and the hub closes an unauthenticated socket with code `4008`. `0` disables. |
 | `partial_wedge_threshold` | int ≥ 0 | absent (`3`) | Spoke-side partial-wedge detection. Counts consecutive periodic backfill passes that find rows to pull from the hub while the hub's change-log cursor (`sync_state.last_received`) has not moved since the previous pass, or, for the first pass on a connection, since that connection opened. The spoke closes and redials its hub connection on the pass that reaches the threshold (the third with the default), which re-drains the change log and runs a backfill. A pass that sees the cursor move or finds nothing to pull restarts the count; a skipped pass neither counts nor restarts it; every new connection restarts it. Detection takes about this many `backfill_interval` periods. Requires a daemon started from a build that has it; installing the binaries alone changes nothing. Ignored on the hub. `0` disables. |
 | `max_inflight_client_tools_per_session` | int > 0 | `8` | Most inherited client tool calls from auxiliary threads that one client connection runs at once. Calls over the cap wait in a first-in, first-out queue on the session host, and their wait starts when they are sent to the client. The parent thread's own client tool calls bypass the cap. |
 
@@ -701,8 +702,11 @@ Multi-host sync. Absent means single-host.
 ## `keyring.js` / `keyring.json`
 
 Peer public keys and sync URLs for sync trust. The operator writes and maintains every
-entry. `bound start` generates the host's own keypair, `data/host.key` and `data/host.pub`,
-on first boot when either file is absent. Neither `bound init`, `bound start`, nor the sync
+entry. `bound start` generates the host's own Ed25519 keypair, `data/host.key` and
+`data/host.pub`, on first boot when either file is absent. Other algorithms are staged with
+`boundctl keygen --alg ml-dsa-87`, which writes `data/host.ml-dsa-87.key` (mode 0600) and
+`data/host.ml-dsa-87.pub` and prints the value for peers' keyrings; `boundctl pubkey --alg
+ml-dsa-87` prints it again. Neither `bound init`, `bound start`, nor the sync
 handshake writes `keyring.js` / `keyring.json`, and none of them adds, updates, or removes
 `keyring.json` entries. Before a spoke connects, add the hub's reachable URL and public key
 to the spoke's keyring. Add or repoint entries by hand when a host joins, moves, or rotates
@@ -710,7 +714,24 @@ its key. See the [multi-host guide](/bound/guides/multi-host/) for the setup pro
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `hosts` | map&lt;host-name, { public_key, url }&gt; | Each known host's Ed25519 `public_key` (non-empty string) and `url` (sync endpoint). |
+| `hosts` | map&lt;site-id, host&gt; | Each known host, keyed by its site id. |
+| `hosts.*.public_keys` | map&lt;`ed25519` \| `ml-dsa-87`, string&gt; | Base64 SPKI public keys by signature algorithm. At least one key is required. Bound reads only the key for the booted `crypto_suite`, so keys for another suite can be added ahead of a suite change and reloaded with SIGHUP without disturbing live sync. |
+| `hosts.*.public_key` | string | Single-key form `ed25519:<base64 SPKI>`, read as `public_keys.ed25519`. May sit alongside `public_keys` when the two Ed25519 values agree. |
+| `hosts.*.url` | url | Sync endpoint. |
+
+A host's site id is fixed the first time it boots and stays the same when it rotates keys or
+switches `crypto_suite`, so its keyring entry keeps its key.
+
+```json
+{
+  "hosts": {
+    "3f9c0d5e8a1b4c7d9e2f6a0b1c3d5e7f": {
+      "public_keys": { "ed25519": "MCowBQYDK2VwAyEA...", "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." },
+      "url": "https://hub.example.com"
+    }
+  }
+}
+```
 
 ---
 

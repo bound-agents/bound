@@ -7,6 +7,7 @@ import {
 	modelBackendsSchema,
 	networkSchema,
 	platformsSchema,
+	resolveKeyringPublicKey,
 	syncSchema,
 	userEntrySchema,
 } from "../config-schemas.js";
@@ -1360,16 +1361,26 @@ describe("Config schemas", () => {
 		});
 	});
 
+	describe("syncSchema crypto_suite", () => {
+		it("defaults to ed25519-x25519 and accepts mlkem1024-mldsa87", () => {
+			expect(syncSchema.parse({}).crypto_suite).toBe("ed25519-x25519");
+			expect(syncSchema.parse({ crypto_suite: "mlkem1024-mldsa87" }).crypto_suite).toBe(
+				"mlkem1024-mldsa87",
+			);
+			expect(syncSchema.safeParse({ crypto_suite: "rsa" }).success).toBe(false);
+		});
+	});
+
 	describe("keyringSchema", () => {
 		it("validates correct keyring config", () => {
 			const config = {
 				hosts: {
 					host1: {
-						public_key: "key123",
+						public_key: "ed25519:a2V5MTIz",
 						url: "https://host1.example.com",
 					},
 					host2: {
-						public_key: "key456",
+						public_key: "ed25519:a2V5NDU2",
 						url: "https://host2.example.com",
 					},
 				},
@@ -1378,11 +1389,53 @@ describe("Config schemas", () => {
 			expect(result.success).toBe(true);
 		});
 
+		it("normalizes the legacy public_key into public_keys.ed25519", () => {
+			const result = keyringSchema.parse({
+				hosts: { h: { public_key: "ed25519:a2V5MTIz", url: "https://h.example.com" } },
+			});
+			expect(result.hosts.h).toEqual({
+				public_keys: { ed25519: "a2V5MTIz" },
+				url: "https://h.example.com",
+			});
+		});
+
+		it("accepts staged keys for several algorithms alongside the legacy key", () => {
+			const result = keyringSchema.parse({
+				hosts: {
+					h: {
+						public_key: "ed25519:a2V5MTIz",
+						public_keys: { "ml-dsa-87": "bWxkc2E=" },
+						url: "https://h.example.com",
+					},
+				},
+			});
+			expect(result.hosts.h.public_keys).toEqual({ ed25519: "a2V5MTIz", "ml-dsa-87": "bWxkc2E=" });
+			expect(resolveKeyringPublicKey(result.hosts.h, "ml-dsa-87")).toBe("bWxkc2E=");
+			expect(
+				resolveKeyringPublicKey({ public_key: "ed25519:a2V5MTIz", url: "x" } as never, "ed25519"),
+			).toBe("a2V5MTIz");
+		});
+
+		it("rejects hosts without keys, unknown algorithms, bad base64, and conflicting ed25519 keys", () => {
+			const url = "https://h.example.com";
+			for (const host of [
+				{ url },
+				{ public_keys: {}, url },
+				{ public_keys: { rsa: "YQ==" }, url },
+				{ public_keys: { "ml-dsa-87": "not base64!" }, url },
+				{ public_key: "a2V5MTIz", url },
+				{ public_key: "ed25519:a2V5MTIz", public_keys: { ed25519: "b3RoZXI=" }, url },
+				{ public_keys: { ed25519: "YQ==" }, url, extra: 1 },
+			]) {
+				expect(keyringSchema.safeParse({ hosts: { h: host } }).success).toBe(false);
+			}
+		});
+
 		it("requires valid URLs", () => {
 			const config = {
 				hosts: {
 					host1: {
-						public_key: "key123",
+						public_key: "ed25519:a2V5MTIz",
 						url: "not-a-url",
 					},
 				},
@@ -1648,7 +1701,7 @@ describe("Config schemas — unknown-key rejection (strict mode guardrail)", () 
 		},
 		"keyring.json": {
 			hosts: {
-				peer1: { public_key: "abc123", url: "https://peer1.example.com" },
+				peer1: { public_key: "ed25519:YWJjMTIz", url: "https://peer1.example.com" },
 			},
 		},
 		"mcp.json": {

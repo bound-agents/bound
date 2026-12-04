@@ -1,12 +1,17 @@
-// @bound/sync — Event-sourced sync protocol with Ed25519 authentication
+// @bound/sync — Event-sourced sync protocol with suite-selected authentication and encryption
 
 // Crypto and signing
 export {
 	deriveSiteId,
+	encodeKeyringPublicKey,
 	ensureKeypair,
 	exportPublicKey,
+	generateHostKeypair,
+	type HostKeypair,
 	importPrivateKey,
 	importPublicKey,
+	loadKeypair,
+	loadSuiteKeypair,
 } from "./crypto.js";
 // Encryption and key management
 export {
@@ -16,6 +21,7 @@ export {
 	ed25519ToX25519Public,
 	encryptBody,
 } from "./encryption.js";
+export { HandshakeCloseCode } from "./handshake.js";
 export { KeyManager } from "./key-manager.js";
 // Partial-wedge detection (#377)
 export {

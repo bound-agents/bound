@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KeyringConfig, Logger, ModelBackendsConfig } from "@bound/shared";
+import { keyringSchema } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import type { KeyManager } from "@bound/sync";
 
@@ -93,6 +94,33 @@ describe("SIGHUP handler", () => {
 		expect(mockAppContext.optionalConfig.keyring?.ok).toBe(true);
 	});
 
+	it("warns and ignores a crypto_suite change on reload (suite is latched at boot)", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		writeFileSync(
+			join(tempDir, "sync.json"),
+			JSON.stringify({ hub: "http://hub", crypto_suite: "mlkem1024-mldsa87" }),
+		);
+		const mockAppContext: TestAppContext = {
+			logger: testLogger,
+			optionalConfig: {
+				sync: { ok: true, value: { hub: "http://hub", crypto_suite: "ed25519-x25519" } },
+			},
+		};
+
+		await reloadConfigs({
+			appContext: mockAppContext,
+			configDir: tempDir,
+			logger: testLogger,
+		} as never);
+
+		expect(
+			(mockAppContext.optionalConfig.sync?.value as { crypto_suite: string }).crypto_suite,
+		).toBe("ed25519-x25519");
+		expect(testLogger.getMessages("warn").some((m) => m.includes("crypto_suite changed"))).toBe(
+			true,
+		);
+	});
+
 	it("AC12.2: calls keyManager.reloadKeyring when keyring changed", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 
@@ -155,7 +183,7 @@ describe("SIGHUP handler", () => {
 			optionalConfig: {
 				keyring: {
 					ok: true,
-					value: keyringValue,
+					value: keyringSchema.parse(keyringValue),
 				},
 			},
 		};
@@ -189,8 +217,8 @@ describe("SIGHUP handler", () => {
 		// Initial state has peers A and B
 		const keyringWithBoth = {
 			hosts: {
-				peer_a: { public_key: "ed25519:test_a", url: "http://peer_a:8080" },
-				peer_b: { public_key: "ed25519:test_b", url: "http://peer_b:8080" },
+				peer_a: { public_key: "ed25519:dGVzdGE=", url: "http://peer_a:8080" },
+				peer_b: { public_key: "ed25519:dGVzdGI=", url: "http://peer_b:8080" },
 			},
 		};
 
@@ -199,7 +227,7 @@ describe("SIGHUP handler", () => {
 			optionalConfig: {
 				keyring: {
 					ok: true,
-					value: keyringWithBoth,
+					value: keyringSchema.parse(keyringWithBoth),
 				},
 			},
 		};
@@ -207,7 +235,7 @@ describe("SIGHUP handler", () => {
 		// Reload with only peer A (peer B removed)
 		const keyringWithoutB = {
 			hosts: {
-				peer_a: { public_key: "ed25519:test_a", url: "http://peer_a:8080" },
+				peer_a: { public_key: "ed25519:dGVzdGE=", url: "http://peer_a:8080" },
 			},
 		};
 
@@ -681,7 +709,7 @@ describe("SIGHUP handler", () => {
 		const mockAppContext: TestAppContext = {
 			logger: testLogger,
 			optionalConfig: {
-				keyring: { ok: true, value: keyringValue },
+				keyring: { ok: true, value: keyringSchema.parse(keyringValue) },
 			},
 		};
 

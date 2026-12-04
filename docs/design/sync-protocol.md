@@ -1,13 +1,13 @@
 # Sync Protocol
 
-The `@bound/sync` package implements event-sourced synchronisation between distributed Bound instances. Each instance maintains a local SQLite change log and exchanges changesets with a designated hub over a persistent WebSocket connection. The WebSocket upgrade is authenticated with an Ed25519 request signature and all frames are encrypted with XChaCha20-Poly1305 using a per-peer symmetric key derived via ECDH. Merge conflicts are resolved through deterministic LWW or append-only reducers.
+The `@bound/sync` package implements event-sourced synchronisation between distributed Bound instances. Each instance maintains a local SQLite change log and exchanges changesets with a designated hub over a persistent WebSocket connection. Authentication and key agreement follow the boot-time crypto suite (`sync.crypto_suite`): `ed25519-x25519` signs the WebSocket upgrade with Ed25519 and derives a per-peer key via static ECDH; `mlkem1024-mldsa87` runs an in-band ML-DSA-87 / ML-KEM-1024 handshake and derives a per-connection key. Every frame is encrypted with XChaCha20-Poly1305. Merge conflicts are resolved through deterministic LWW or append-only reducers.
 
 ---
 
 ## Table of Contents
 
 1. [Overview](#overview)
-2. [Ed25519 Keypair Management](#ed25519-keypair-management)
+2. [Host Keys and Crypto Suites](#host-keys-and-crypto-suites)
 3. [Request Signing](#request-signing)
 4. [Reducers](#reducers)
 5. [Peer Cursors](#peer-cursors)
@@ -34,17 +34,30 @@ A received `relay_send` frame is logged and dropped. Hosts carry no `relay_outbo
 On reconnection, the transport drains any changelog entries missed while disconnected and resumes the spool transfer of pending and in-flight peer-targeted `durable_work` rows, then resumes event-driven replication.
 
 
-The WebSocket upgrade request is signed with the caller's Ed25519 private key. The receiving side authenticates the upgrade by verifying the signature against the caller's public key, which it retrieves from a shared `keyring` configuration file. This means no pre-shared passwords or TLS client certificates are required — identity is entirely key-based. Once the upgrade succeeds, subsequent frames are encrypted with the per-peer symmetric key and no further per-message signatures are used.
+Identity is entirely key-based: each side verifies the other against the public key listed in a shared `keyring` configuration file, so no pre-shared passwords or TLS client certificates are required. On `ed25519-x25519` the WebSocket upgrade request is signed with the caller's Ed25519 private key and frames use the per-peer static key. On `mlkem1024-mldsa87` the spoke and hub exchange signed `handshake_init` / `handshake_response` frames after the upgrade and frames use the session key that exchange derives. Either way, once authenticated no further per-message signatures are used.
 
 The change log is append-only at the SQLite level. Rows are never mutated in the log itself; instead, reducers apply log entries to the live application tables using either last-write-wins (LWW) or append-only semantics. The log accumulates until a pruning pass removes entries that all known peers have confirmed receiving.
 
 ---
 
-## Ed25519 Keypair Management
+## Host Keys and Crypto Suites
 
-**Source:** `packages/sync/src/crypto.ts`
+**Source:** `packages/sync/src/crypto.ts`, `packages/sync/src/suites/`, `packages/sync/src/handshake.ts`
 
-Each Bound instance has exactly one Ed25519 identity keypair. The public key uniquely identifies the instance across the network; the site ID is derived from it so that the identifier is stable and reproducible from the key material alone.
+A host boots one crypto suite, read from `sync.json` `crypto_suite` at startup and never changed by SIGHUP (a changed value logs a warning and is ignored until restart). Each suite authenticates with one signature algorithm:
+
+| Suite | Identity key | Session key | Fingerprint |
+|---|---|---|---|
+| `ed25519-x25519` (default) | Ed25519 | Static per peer: X25519 ECDH + HKDF-SHA256 | SHA-256(X25519 pub)[0:8] |
+| `mlkem1024-mldsa87` | ML-DSA-87 | Per connection: ephemeral ML-KEM-1024 + HKDF-SHA512 over the handshake transcript | SHA-512(ML-DSA-87 SPKI)[0:8] |
+
+Suite primitives sit behind the `CryptoSuite` interface (`suites/types.ts`); a new suite adds one implementation and one `crypto_suite` enum value. `KeyManager` reads only the keyring keys for the booted suite's algorithm, so keys for another suite can be staged in `keyring.json` without affecting live sync. On `mlkem1024-mldsa87`, startup fails closed when the local `ml-dsa-87` key or any peer's `ml-dsa-87` key is missing, and no Ed25519 or X25519 material is loaded.
+
+Host keys live in the data directory as `host.<alg>.key` (PKCS#8, mode `0600`) and `host.<alg>.pub` (SPKI DER). Ed25519 also uses the legacy `host.key` / `host.pub` pair (`host.pub` holds `ed25519:<base64 SPKI>`), which is what first boot generates. `loadKeypair(dataDir, alg)` loads without generating, `generateHostKeypair(dataDir, alg)` refuses to overwrite, and `loadSuiteKeypair(dataDir, suite)` is the boot entry point. Operators stage keys with `boundctl keygen --alg ml-dsa-87` and print them for peers' keyrings with `boundctl pubkey --alg ml-dsa-87`.
+
+The site ID persisted in `host_meta` is the host's durable identity. A site ID derived from the active public key (SHA-256(SPKI)[0:16] for Ed25519, SHA-512(SPKI)[0:16] for ML-DSA-87) is adopted only when no site ID is persisted yet, so rotating keys or switching suites keeps the site ID and the keyring entries keyed by it.
+
+The Ed25519 helpers below implement the `ed25519-x25519` suite and the signed upgrade headers.
 
 ### Functions
 
@@ -92,9 +105,9 @@ const siteId = await deriveSiteId(publicKey);
 
 The site ID is used as the key into the keyring and as the `peer_site_id` in `sync_state`.
 
-#### `ensureKeypair(dataDir: string): Promise<{ publicKey: CryptoKey; privateKey: CryptoKey; siteId: string }>`
+#### `ensureKeypair(dataDir: string, alg = "ed25519"): Promise<HostKeypair>`
 
-The primary entry point for key management. Checks `<dataDir>/host.key` and `<dataDir>/host.pub` for an existing keypair and loads it; if neither file exists, generates a new keypair, writes the private key as binary with mode `0600` and the public key as an `ed25519:`-prefixed text file, then returns both keys together with the derived site ID.
+Loads the keypair for `alg` (for Ed25519: `host.ed25519.key`/`.pub`, else the legacy `host.key`/`host.pub`); if none exists, generates one, writes the private key as binary with mode `0600` and the public key (for Ed25519 as the legacy `ed25519:`-prefixed text file), then returns `{ algorithm, publicKey, privateKey, publicKeySpki, siteId }`. `siteId` is the key-derived ID; bootstrap adopts it only when `host_meta` has none.
 
 ```typescript
 const { publicKey, privateKey, siteId } = await ensureKeypair("/var/lib/bound");
@@ -382,6 +395,8 @@ On the server side, the sync listener mounts a WebSocket upgrade handler at `/sy
 4. Returns a `WsConnectionData` record containing `{ siteId, symmetricKey, fingerprint, sendState }` which Bun attaches to the upgraded socket as `ws.data`.
 
 The `WsConnectionManager` tracks one connection per `siteId`; a fresh upgrade from the same site closes the prior connection with code `1008` ("Duplicate connection").
+
+On `mlkem1024-mldsa87`, `handleUpgrade` skips `authenticateWsUpgrade` and upgrades the socket in a `pending` phase. The socket is not registered with `WsConnectionManager` or `WsTransport` until its `handshake_init` verifies, so only an authenticated reconnect can trigger the `1008` replacement above. Verification order: suite id (mismatch closes `4001` before any signature work), timestamp within ±5 minutes, client-nonce replay cache, keyring `ml-dsa-87` key, ML-DSA-87 signature; any failure after the suite check closes `4003`. A socket that does not authenticate within `ws.handshake_timeout_ms` closes `4008`. On success the hub encapsulates to the spoke's ephemeral ML-KEM-1024 key, derives the session key with HKDF-SHA512 over the transcript, sends `handshake_response` signed over the full transcript, and only then registers the peer and starts seeding and drains. The spoke verifies the hub's signature against the hub's keyring key, decapsulates, derives the same key, and queues any frames that arrive before it finishes. The wire format is in the sync-encryption spec §5.6.
 
 ### `WsTransport`
 

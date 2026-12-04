@@ -25,6 +25,12 @@ export interface AppContext {
 	eventBus: TypedEventEmitter;
 	logger: Logger;
 	siteId: string;
+	/**
+	 * True when this boot minted the `host_meta.site_id` placeholder (first
+	 * boot). Bootstrap then adopts the site id derived from the host key; an
+	 * established site id is never replaced.
+	 */
+	siteIdMinted?: boolean;
 	hostName: string;
 	/**
 	 * Keyed by threadId. Outlives MainAgentLoop instances so warm-path cache
@@ -67,6 +73,7 @@ export async function createAppContext(
 		eventBus: new TypedEventEmitter(),
 		logger,
 		siteId,
+		siteIdMinted: created,
 		hostName: hostname() || "localhost",
 		turnStateStore: new InMemoryTurnStateStore(55 * 60 * 1000),
 		commandRegistry: [],

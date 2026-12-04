@@ -208,7 +208,7 @@ export async function createSyncServer(
 	const host = config.host ?? "localhost";
 
 	// Create WebSocket connection manager and handlers
-	// WS upgrade requires keyManager for Ed25519 authentication
+	// WS sync requires keyManager: it authenticates peers for the booted crypto suite
 	if (!config.keyManager) {
 		throw new Error("keyManager is required for WebSocket sync transport");
 	}
@@ -222,6 +222,7 @@ export async function createSyncServer(
 			logger: config.logger,
 			idleTimeout: config.wsConfig?.idleTimeout,
 			backpressureLimit: config.wsConfig?.backpressureLimit,
+			handshakeTimeoutMs: config.wsConfig?.handshakeTimeoutMs,
 			wsTransport: config.wsTransportHolder ?? undefined,
 		}),
 	);

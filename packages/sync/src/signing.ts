@@ -1,5 +1,5 @@
 import type { KeyringConfig, Result } from "@bound/shared";
-import { err, ok } from "@bound/shared";
+import { err, ok, resolveKeyringPublicKey } from "@bound/shared";
 import { CryptoHasher } from "bun";
 
 export interface SignatureError {
@@ -69,18 +69,10 @@ export async function verifyRequest(
 		});
 	}
 
-	// Find host by siteId
-	let hostName: string | null = null;
-	let publicKeyEncoded: string | null = null;
-	for (const [name, hostConfig] of Object.entries(
-		keyring.hosts as Record<string, { public_key: string; url: string }>,
-	)) {
-		if (name === siteId) {
-			hostName = name;
-			publicKeyEncoded = hostConfig.public_key;
-			break;
-		}
-	}
+	// Find host by siteId; only its Ed25519 key authenticates signed requests.
+	const hostConfig = Object.hasOwn(keyring.hosts, siteId) ? keyring.hosts[siteId] : undefined;
+	const hostName = hostConfig ? siteId : null;
+	const publicKeyEncoded = hostConfig ? resolveKeyringPublicKey(hostConfig, "ed25519") : null;
 
 	if (!hostName || !publicKeyEncoded) {
 		return err({
@@ -121,7 +113,7 @@ export async function verifyRequest(
 	try {
 		const publicKey = await crypto.subtle.importKey(
 			"spki",
-			Buffer.from(publicKeyEncoded.slice("ed25519:".length), "base64"),
+			Buffer.from(publicKeyEncoded, "base64"),
 			"Ed25519",
 			true,
 			["verify"],

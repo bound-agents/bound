@@ -6,15 +6,12 @@ import type { AppContext } from "@bound/core";
 import { resolveRelayConfig } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
 import type { ClusterFsResult } from "@bound/sandbox";
-import type { KeyringConfig } from "@bound/shared";
-import type { KeyManager } from "@bound/sync";
+import { DEFAULT_CRYPTO_SUITE, type KeyringConfig } from "@bound/shared";
+import type { HostKeypair, KeyManager } from "@bound/sync";
 
-/** Keypair shape returned by ensureKeypair from @bound/sync. */
-export interface Keypair {
-	publicKey: CryptoKey;
-	privateKey: CryptoKey;
-	siteId: string;
-}
+/** Host keypair shape returned by loadSuiteKeypair from @bound/sync. */
+export type Keypair = Pick<HostKeypair, "publicKey" | "privateKey" | "siteId"> &
+	Partial<Pick<HostKeypair, "algorithm" | "publicKeySpki">>;
 
 /**
  * The keyring site id whose URL is the configured hub. Read from the keyring,
@@ -133,15 +130,16 @@ export async function initRelay(
 		if (hasKeyringPeers) {
 			try {
 				const { KeyManager: KM } = await import("@bound/sync");
-				keyManager = new KM(keypair, appContext.siteId);
+				const cryptoSuite = syncConfig?.crypto_suite ?? DEFAULT_CRYPTO_SUITE;
+				keyManager = new KM(keypair, appContext.siteId, cryptoSuite);
 				await keyManager.init(kr);
 				appContext.logger.info(
-					`Encryption initialized: ${Object.keys(kr.hosts).length} peers, local fingerprint ${keyManager.getLocalFingerprint()}`,
+					`Encryption initialized (${cryptoSuite}): ${Object.keys(kr.hosts).length} peers, local fingerprint ${keyManager.getLocalFingerprint()}`,
 				);
 			} catch (err) {
 				// R-SE19: Key derivation failure is FATAL
 				appContext.logger.error(
-					"FATAL: Failed to initialize encryption key manager. Sync encryption requires valid Ed25519 keys.",
+					"FATAL: Failed to initialize encryption key manager. Sync encryption requires valid host and keyring keys for the booted crypto suite.",
 					{
 						error: err instanceof Error ? err.message : String(err),
 					},

@@ -598,6 +598,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				wsConfig: {
 					idleTimeout: wsConfig.idle_timeout,
 					backpressureLimit: wsConfig.backpressure_limit,
+					handshakeTimeoutMs: wsConfig.handshake_timeout_ms,
 				},
 				wsTransportHolder,
 			});
