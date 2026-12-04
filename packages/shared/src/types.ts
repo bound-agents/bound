@@ -809,6 +809,19 @@ export const RELAY_KIND_REGISTRY = {
 	// awaiter like platform_request, and the requester bounds the wait.
 	route_health: { dispatch: "async" },
 
+	// `oauth_callback_listen` asks a capture host (the machine the operator's
+	// browser runs on) to bind or release a temporary 127.0.0.1:1455 ChatGPT
+	// OAuth callback listener for a web-UI login session owned by the requester
+	// (#329). The PKCE verifier stays on the requester. async: the capture host
+	// answers `{listening, error?}` over the `response:<requestId>` awaiter.
+	oauth_callback_listen: { dispatch: "async" },
+
+	// `oauth_callback_deliver` carries the caught callback (`code` + `state`, or
+	// an authorize-leg `error`) from the capture host back to the session owner,
+	// which performs the PKCE token exchange (#329). NEVER a token. async:
+	// fire-and-forget; the owner flips its session out-of-band.
+	oauth_callback_deliver: { dispatch: "async" },
+
 	// Passive kinds — durable mailbox rows owned by a non-relay-processor
 	// consumer. The relay-processor must NOT markProcessed these.
 	//

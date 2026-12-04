@@ -372,7 +372,7 @@ describe("chatgpt-oauth PKCE flow", () => {
 		// must still arrive intact instead of ECONNRESET.
 		const res = await fetch(`http://127.0.0.1:${port}/auth/callback?code=code-1&state=state-1`);
 		expect(res.status).toBe(200);
-		expect(await res.text()).toBe("Signed in to ChatGPT for bound. You can close this tab.");
+		expect(await res.text()).toContain("Signed in to ChatGPT for bound. You can close this tab.");
 		expect(h.listener.stopped).toBe(1);
 		expect(h.saved).toEqual(["codex"]);
 		expect(await waitUntilClosed(port)).toBe(true);
@@ -385,7 +385,7 @@ describe("chatgpt-oauth PKCE flow", () => {
 
 		const res = await fetch(`http://127.0.0.1:${port}/auth/callback?error=access_denied`);
 		expect(res.status).toBe(400);
-		expect(await res.text()).toBe("Login failed: access_denied. You can close this tab.");
+		expect(await res.text()).toContain("Login failed: access_denied. You can close this tab.");
 		expect(h.listener.stopped).toBe(1);
 		expect(h.exchanged).toEqual([]);
 		const s = (await (
@@ -512,5 +512,256 @@ describe("backend validation", () => {
 			sessionId: string;
 		};
 		expect((await h.app.request(`/copilot/status?sessionId=${sessionId}`)).status).toBe(404);
+	});
+});
+
+describe("chatgpt-oauth spoke-relayed callback capture (#329)", () => {
+	interface FakeRelay {
+		relay: NonNullable<OAuthProvidersDeps["callbackRelay"]>;
+		listens: Array<{
+			siteId: string;
+			payload: { session_id: string; state: string; ttl_ms: number };
+		}>;
+		stops: Array<{ siteId: string; sessionId: string }>;
+		deliver: (
+			payload: { session_id: string; state: string; code?: string; error?: string },
+			sourceSiteId: string,
+		) => Promise<void>;
+	}
+
+	function relaySetup(
+		opts: {
+			hosts?: Array<{ siteId: string; hostName: string }>;
+			answer?: { listening: boolean; error?: string } | "throw";
+			loopback?: boolean;
+		} = {},
+	) {
+		const f: FakeRelay = {
+			listens: [],
+			stops: [],
+			deliver: async () => {
+				throw new Error("onDeliver was never registered");
+			},
+			relay: {
+				listHosts: () => opts.hosts ?? [{ siteId: "laptop", hostName: "kara-mbp" }],
+				listen: async (siteId, payload) => {
+					f.listens.push({ siteId, payload });
+					if (opts.answer === "throw") throw new Error("route_health timeout");
+					return opts.answer ?? { listening: true };
+				},
+				stop: async (siteId, sessionId) => {
+					f.stops.push({ siteId, sessionId });
+				},
+				onDeliver: (handler) => {
+					f.deliver = handler;
+				},
+			},
+		};
+		const h = setup({ loopback: opts.loopback ?? false });
+		return { h, f };
+	}
+
+	// The shared harness builds its app before a relay exists; rebuild here with
+	// the harness' core and stores so every assertion runs through real routes.
+	function build(opts: Parameters<typeof relaySetup>[0] = {}) {
+		const { h, f } = relaySetup(opts);
+		const chatgptStores = h.chatgptStores;
+		const exchanged = h.exchanged;
+		const saved = h.saved;
+		h.app = createOAuthProvidersRoutes({
+			listBackends: () => BACKENDS,
+			onTokensSaved: async (id) => {
+				saved.push(id);
+				return true;
+			},
+			loopback: opts.loopback ?? false,
+			now: () => 1_000_000,
+			core: {
+				generatePkce: () => ({ verifier: "verifier-1", challenge: "challenge-1" }),
+				generateState: () => "state-1",
+				buildAuthorizeUrl: ({ state }) => `https://auth.openai.com/oauth/authorize?state=${state}`,
+				exchangeCodeForTokens: async (_d, params) => {
+					exchanged.push(params);
+					if (params.code === "bad") throw new Error("token exchange failed: 400");
+					return CHATGPT_TOKENS;
+				},
+				extractIdClaims: () => ({ email: "kara@example.com" }),
+				createChatGptStore: (path) => {
+					let s = chatgptStores.get(path);
+					if (!s) {
+						s = new MemStore<ChatGptTokens>();
+						chatgptStores.set(path, s);
+					}
+					return s;
+				},
+			},
+			startCallbackListener: (handler) => {
+				h.listener.handler = handler;
+				return { stop: () => h.listener.stopped++ };
+			},
+			callbackRelay: f.relay,
+			localHost: { siteId: "hub", hostName: "polaris" },
+		});
+		return { h, f };
+	}
+
+	const status = async (h: Harness, sessionId: string) =>
+		(await (await h.app.request(`/codex/status?sessionId=${sessionId}`)).json()) as Record<
+			string,
+			unknown
+		>;
+
+	it("lists the serving host and online peers as capture hosts", async () => {
+		const { h } = build();
+		const body = (await (await h.app.request("/")).json()) as { captureHosts: unknown };
+		expect(body.captureHosts).toEqual([
+			{ siteId: "hub", hostName: "polaris", remote: false },
+			{ siteId: "laptop", hostName: "kara-mbp", remote: true },
+		]);
+	});
+
+	it("asks the best online peer to listen when the web server is not loopback-bound", async () => {
+		const { h, f } = build();
+		const start = (await (await post(h.app, "/codex/start")).json()) as Record<string, unknown>;
+		expect(start).toMatchObject({
+			flow: "pkce",
+			callbackListening: true,
+			callbackHost: { siteId: "laptop", hostName: "kara-mbp", remote: true },
+			supportsPasteFallback: true,
+		});
+		expect(f.listens).toEqual([
+			{
+				siteId: "laptop",
+				payload: { session_id: start.sessionId as string, state: "state-1", ttl_ms: 600_000 },
+			},
+		]);
+		// The PKCE verifier never rides the relay.
+		expect(JSON.stringify(f.listens)).not.toContain("verifier-1");
+		expect(h.listener.handler).toBeNull();
+		expect(await status(h, start.sessionId as string)).toMatchObject({
+			status: "pending",
+			callbackHost: { hostName: "kara-mbp", remote: true },
+		});
+	});
+
+	it("completes the PKCE exchange from a callback the peer relays back", async () => {
+		const { h, f } = build();
+		const { sessionId } = (await (await post(h.app, "/codex/start")).json()) as {
+			sessionId: string;
+		};
+		await f.deliver({ session_id: sessionId, state: "state-1", code: "code-r" }, "laptop");
+		expect(h.exchanged).toEqual([{ code: "code-r", codeVerifier: "verifier-1" }]);
+		expect(h.chatgptStores.get("/cfg/chatgpt-auth.json")?.value).toEqual(CHATGPT_TOKENS);
+		expect(h.saved).toEqual(["codex"]);
+		expect(await status(h, sessionId)).toMatchObject({
+			status: "completed",
+			accountLabel: "kara@example.com",
+		});
+		// The peer released its listener after delivering; no stop round trip.
+		expect(f.stops).toEqual([]);
+	});
+
+	it("ignores a relayed callback with the wrong state, session, or capture host", async () => {
+		const { h, f } = build();
+		const { sessionId } = (await (await post(h.app, "/codex/start")).json()) as {
+			sessionId: string;
+		};
+		await f.deliver({ session_id: sessionId, state: "other", code: "c" }, "laptop");
+		await f.deliver({ session_id: sessionId, state: "state-1", code: "c" }, "intruder");
+		await f.deliver({ session_id: "nope", state: "state-1", code: "c" }, "laptop");
+		expect(h.exchanged).toEqual([]);
+		expect((await status(h, sessionId)).status).toBe("pending");
+	});
+
+	it("records a relayed authorize-leg error", async () => {
+		const { h, f } = build();
+		const { sessionId } = (await (await post(h.app, "/codex/start")).json()) as {
+			sessionId: string;
+		};
+		await f.deliver({ session_id: sessionId, state: "state-1", error: "access_denied" }, "laptop");
+		expect(await status(h, sessionId)).toMatchObject({
+			status: "error",
+			error: "Authorization failed: access_denied",
+		});
+		expect(h.exchanged).toEqual([]);
+	});
+
+	it("falls back to paste when the peer's port is busy", async () => {
+		const { h } = build({
+			answer: { listening: false, error: "localhost:1455 is busy (EADDRINUSE)" },
+		});
+		const start = (await (await post(h.app, "/codex/start")).json()) as Record<string, unknown>;
+		expect(start.callbackListening).toBe(false);
+		expect(start.callbackHost).toBeUndefined();
+		expect(start.callbackError).toContain("kara-mbp could not listen on localhost:1455");
+		const res = await post(h.app, "/codex/complete", {
+			sessionId: start.sessionId,
+			redirectUrl: "http://localhost:1455/auth/callback?code=code-p&state=state-1",
+		});
+		expect(res.status).toBe(200);
+		expect(h.exchanged).toEqual([{ code: "code-p", codeVerifier: "verifier-1" }]);
+	});
+
+	it("falls back to paste when the peer does not answer", async () => {
+		const { h } = build({ answer: "throw" });
+		const start = (await (await post(h.app, "/codex/start")).json()) as Record<string, unknown>;
+		expect(start.callbackListening).toBe(false);
+		expect(start.callbackError).toContain("did not answer the callback capture request");
+	});
+
+	it("falls back to paste when no peer is online", async () => {
+		const { h, f } = build({ hosts: [] });
+		const start = (await (await post(h.app, "/codex/start")).json()) as Record<string, unknown>;
+		expect(start.callbackListening).toBe(false);
+		expect(start.callbackError).toBeUndefined();
+		expect(f.listens).toEqual([]);
+	});
+
+	it("cancel and expiry release the peer's listener", async () => {
+		const { h, f } = build();
+		const { sessionId } = (await (await post(h.app, "/codex/start")).json()) as {
+			sessionId: string;
+		};
+		await post(h.app, "/codex/cancel", { sessionId });
+		expect(f.stops).toEqual([{ siteId: "laptop", sessionId }]);
+		// A late relayed callback for the cancelled session does nothing.
+		await f.deliver({ session_id: sessionId, state: "state-1", code: "late" }, "laptop");
+		expect(h.exchanged).toEqual([]);
+	});
+
+	it("honours an explicit capture host choice", async () => {
+		const { h, f } = build({
+			loopback: true,
+			hosts: [
+				{ siteId: "laptop", hostName: "kara-mbp" },
+				{ siteId: "desk", hostName: "MSI" },
+			],
+		});
+		const viaDesk = (await (
+			await post(h.app, "/codex/start", { captureHost: "desk" })
+		).json()) as Record<string, unknown>;
+		expect(viaDesk.callbackHost).toEqual({ siteId: "desk", hostName: "MSI", remote: true });
+		expect(f.listens.at(-1)?.siteId).toBe("desk");
+
+		const local = (await (
+			await post(h.app, "/codex/start", { captureHost: "local" })
+		).json()) as Record<string, unknown>;
+		expect(local.callbackHost).toEqual({ siteId: "hub", hostName: "polaris", remote: false });
+		expect(h.listener.handler).not.toBeNull();
+		// Starting the local attempt superseded the MSI one, which releases its listener.
+		expect(f.stops).toEqual([{ siteId: "desk", sessionId: viaDesk.sessionId as string }]);
+
+		const unknown = await post(h.app, "/codex/start", { captureHost: "ghost" });
+		expect(unknown.status).toBe(400);
+	});
+
+	it("serves an HTML page from the local listener", async () => {
+		const { h } = build({ loopback: true });
+		await post(h.app, "/codex/start");
+		const res = await h.listener.handler?.(
+			new URL("http://localhost:1455/auth/callback?code=code-1&state=state-1"),
+		);
+		expect(res?.headers.get("content-type")).toContain("text/html");
+		expect(await res?.text()).toContain("Signed in to ChatGPT for bound");
 	});
 });

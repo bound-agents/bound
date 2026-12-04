@@ -4,9 +4,33 @@
 // `toRouterConfig` resolves them) and the post-login hook that makes the
 // running backend pick the new tokens up.
 
+import type { Database } from "bun:sqlite";
+import {
+	awaitPlatformRequestResponse,
+	type OAuthCallbackConsumer,
+	resolveTopologyRole,
+	routeRelayRequest,
+} from "@bound/agent";
+import {
+	type AppContext,
+	listHostSiteIdAndName,
+	listWorkSpoolPeersWithLiveness,
+} from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
 import { resolveTokenStorePath } from "@bound/llm";
-import type { ModelBackendsConfig } from "@bound/shared";
+import {
+	type ModelBackendsConfig,
+	type OAuthCallbackDeliverPayload,
+	type OAuthCallbackListenPayload,
+	type OAuthCallbackListenResult,
+	oauthCallbackListenResultSchema,
+} from "@bound/shared";
+import {
+	type CaptureHostInfo,
+	createOAuthCallbackCaptureHost,
+	type OAuthCallbackCaptureHost,
+	type OAuthCallbackRelay,
+} from "@bound/web";
 
 export interface OAuthProvidersWiringOptions {
 	/** Live getter: SIGHUP reassigns `appContext.config.modelBackends` in place. */
@@ -19,11 +43,16 @@ export interface OAuthProvidersWiringOptions {
 	 * construction failed and it was never registered).
 	 */
 	reloadModelBackends?: () => Promise<void>;
+	callbackRelay?: OAuthCallbackRelay;
+	localHost?: CaptureHostInfo;
 }
 
 export interface OAuthProvidersWiring {
 	listBackends: () => Array<{ id: string; provider: string; tokenStorePath?: string }>;
 	onTokensSaved: (backendId: string) => Promise<boolean>;
+	/** Spoke-relayed callback capture; see {@link createOAuthCallbackRelayWiring}. */
+	callbackRelay?: OAuthCallbackRelay;
+	localHost?: CaptureHostInfo;
 }
 
 /**
@@ -48,6 +77,8 @@ export function createOAuthProvidersWiring(
 	opts: OAuthProvidersWiringOptions,
 ): OAuthProvidersWiring {
 	return {
+		...(opts.callbackRelay && { callbackRelay: opts.callbackRelay }),
+		...(opts.localHost && { localHost: opts.localHost }),
 		listBackends: () =>
 			opts.getModelBackends().backends.map((b) => ({
 				id: b.id,
@@ -69,5 +100,127 @@ export function createOAuthProvidersWiring(
 			await opts.reloadModelBackends();
 			return true;
 		},
+	};
+}
+
+/** Bound on one `oauth_callback_listen` round trip. */
+const CALLBACK_LISTEN_TIMEOUT_MS = 15_000;
+/** Matches the relay router's liveness threshold (spec R-RT8). */
+const CAPTURE_HOST_LIVENESS_MS = 5 * 60_000;
+
+export interface OAuthCallbackRelayWiringOptions {
+	db: Database;
+	siteId: string;
+	optionalConfig: AppContext["optionalConfig"];
+	/** Wall clock for host liveness. Injectable for tests. */
+	now?: () => number;
+	/** Relay request routing. Injectable for tests. */
+	routeRequest?: typeof routeRelayRequest;
+	/** Response awaiter. Injectable for tests. */
+	awaitResponse?: typeof awaitPlatformRequestResponse;
+	/** Capture-host listener factory. Injectable for tests. */
+	captureHost?: OAuthCallbackCaptureHost;
+}
+
+export interface OAuthCallbackRelayWiring {
+	/** The session-owner side, handed to the web OAuth providers route. */
+	relay: OAuthCallbackRelay;
+	/** Both relay kinds' consumer, handed to `relayProcessor.setOAuthCallbackConsumer`. */
+	consumer: OAuthCallbackConsumer;
+	/** Release this host's capture listener (shutdown). */
+	stop: () => void;
+}
+
+/**
+ * Spoke-relayed ChatGPT OAuth callback capture (#329). The session owner (the
+ * host serving the web UI) asks a peer to bind 127.0.0.1:1455 over
+ * `oauth_callback_listen`; the peer relays the caught callback back over
+ * `oauth_callback_deliver`. Both kinds ride the Ed25519-authenticated durable
+ * work spool, so a capture host can only deliver to the owner that asked it
+ * and the owner matches the delivering peer, the session, and the state.
+ */
+export function createOAuthCallbackRelayWiring(
+	opts: OAuthCallbackRelayWiringOptions,
+): OAuthCallbackRelayWiring {
+	const now = opts.now ?? Date.now;
+	const route = opts.routeRequest ?? routeRelayRequest;
+	const awaitResponse = opts.awaitResponse ?? awaitPlatformRequestResponse;
+	let deliverHandler:
+		((payload: OAuthCallbackDeliverPayload, sourceSiteId: string) => Promise<void>) | null = null;
+
+	const sendRequest = (
+		targetSiteId: string,
+		kind: "oauth_callback_listen" | "oauth_callback_deliver",
+		payload: OAuthCallbackListenPayload | OAuthCallbackDeliverPayload,
+	): string => {
+		const routed = route(opts.db, {
+			targetSiteId,
+			sourceSiteId: opts.siteId,
+			kind,
+			payload: JSON.stringify(payload),
+			timeoutMs: CALLBACK_LISTEN_TIMEOUT_MS,
+			topologyRole: resolveTopologyRole(opts.optionalConfig),
+		});
+		if (routed.path === "error") throw new Error(routed.reason);
+		return routed.id;
+	};
+
+	const listen = async (
+		targetSiteId: string,
+		payload: OAuthCallbackListenPayload,
+	): Promise<OAuthCallbackListenResult> => {
+		const id = sendRequest(targetSiteId, "oauth_callback_listen", payload);
+		const raw = await awaitResponse({ db: opts.db, siteId: opts.siteId }, id, {
+			deadline: Date.now() + CALLBACK_LISTEN_TIMEOUT_MS,
+			targetSiteId,
+			pollIntervalMs: 50,
+		});
+		const parsed = oauthCallbackListenResultSchema.safeParse(raw);
+		if (!parsed.success) {
+			throw new Error(`Invalid oauth_callback_listen answer from ${targetSiteId}`);
+		}
+		return parsed.data;
+	};
+
+	const hostName = (siteId: string) =>
+		listHostSiteIdAndName(opts.db).find((h) => h.site_id === siteId)?.host_name;
+
+	const captureHost =
+		opts.captureHost ??
+		createOAuthCallbackCaptureHost({
+			sendDeliver: async (targetSiteId, payload) => {
+				sendRequest(targetSiteId, "oauth_callback_deliver", payload);
+			},
+			hostNameFor: hostName,
+		});
+
+	return {
+		relay: {
+			listHosts: () => {
+				const cutoff = now() - CAPTURE_HOST_LIVENESS_MS;
+				return listWorkSpoolPeersWithLiveness(opts.db, opts.siteId)
+					.map((h) => ({ ...h, at: h.online_at ? Date.parse(h.online_at) : Number.NaN }))
+					.filter((h) => Number.isFinite(h.at) && h.at >= cutoff)
+					.sort((a, b) => b.at - a.at || a.host_name.localeCompare(b.host_name))
+					.map((h) => ({ siteId: h.site_id, hostName: h.host_name }));
+			},
+			listen: (siteId, payload) => listen(siteId, { action: "start", ...payload }),
+			stop: async (siteId, sessionId) => {
+				await listen(siteId, { action: "stop", session_id: sessionId });
+			},
+			onDeliver: (handler) => {
+				deliverHandler = handler;
+			},
+		},
+		consumer: {
+			listen: (payload, sourceSiteId) => captureHost.listen(payload, sourceSiteId),
+			deliver: async (payload, sourceSiteId) => {
+				if (!deliverHandler) {
+					throw new Error("no OAuth login session consumer is wired on this host");
+				}
+				await deliverHandler(payload, sourceSiteId);
+			},
+		},
+		stop: () => captureHost.stopAll(),
 	};
 }

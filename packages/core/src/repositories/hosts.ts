@@ -183,3 +183,22 @@ export function findHostWorkSpoolCapabilityById(
 			.where("deleted", "=", 0),
 	);
 }
+
+/**
+ * Peers (excluding `localSiteId`) that advertise the durable work spool, with
+ * their heartbeat, for relay request kinds that need a live peer to answer.
+ */
+export function listWorkSpoolPeersWithLiveness(
+	db: Database,
+	localSiteId: string,
+): Array<{ site_id: string; host_name: string; online_at: string | null }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "host_name", "online_at"])
+			.where("deleted", "=", 0)
+			.where("work_spool_capable", "=", 1)
+			.where("site_id", "!=", localSiteId),
+	);
+}

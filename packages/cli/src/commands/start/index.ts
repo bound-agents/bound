@@ -28,7 +28,7 @@ import {
 } from "./inference.js";
 import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
-import { createOAuthProvidersWiring } from "./oauth-providers.js";
+import { createOAuthCallbackRelayWiring, createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
 import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
@@ -301,6 +301,17 @@ async function bootNode(
 		relayProcessor.setMcpAppProxyConsumer(mcpOAuth.handleMcpAppProxy);
 	}
 
+	// #329: spoke-relayed ChatGPT OAuth callback capture. This host can catch a
+	// localhost:1455 redirect for a peer's web-UI login (oauth_callback_listen)
+	// and consume callbacks a peer caught for its own logins (oauth_callback_deliver).
+	const oauthCallback = createOAuthCallbackRelayWiring({
+		db: appContext.db,
+		siteId: appContext.siteId,
+		optionalConfig: appContext.optionalConfig,
+	});
+	relayProcessor.setOAuthCallbackConsumer(oauthCallback.consumer);
+	stack.defer(() => oauthCallback.stop());
+
 	// Initialize wsClient reference for SIGHUP callback
 	let wsClient: {
 		close: () => void;
@@ -392,6 +403,8 @@ async function bootNode(
 						modelRouter,
 						configDir,
 						reloadModelBackends: () => applyModelBackends(appContext.config.modelBackends),
+						callbackRelay: oauthCallback.relay,
+						localHost: { siteId: appContext.siteId, hostName: appContext.hostName },
 					}),
 					ports: {
 						syncPort: options.syncPort,

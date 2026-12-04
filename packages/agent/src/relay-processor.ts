@@ -53,6 +53,11 @@ import {
 	mcpAppProxyPayloadSchema,
 	mcpAuthHandoffPayloadSchema,
 	notifyWakeupPayloadSchema,
+	type OAuthCallbackDeliverPayload,
+	type OAuthCallbackListenPayload,
+	type OAuthCallbackListenResult,
+	oauthCallbackDeliverPayloadSchema,
+	oauthCallbackListenPayloadSchema,
 	type PASSIVE_INTAKE_KINDS,
 	parseJsonSafe,
 	parseJsonUntyped,
@@ -239,6 +244,20 @@ interface IdempotencyCacheEntry {
  * concrete `ConnectionRegistry` is structurally assignable and injected at
  * startup via {@link RelayProcessor.setWsRegistry}.
  */
+/**
+ * ChatGPT OAuth callback capture consumer (#329), wired by the start path.
+ * `listen` runs on the capture host (the machine the operator's browser runs
+ * on); `deliver` runs on the host that owns the login session. `sourceSiteId`
+ * is the authenticated sync peer that sent the row.
+ */
+export interface OAuthCallbackConsumer {
+	listen(
+		payload: OAuthCallbackListenPayload,
+		sourceSiteId: string,
+	): OAuthCallbackListenResult | Promise<OAuthCallbackListenResult>;
+	deliver(payload: OAuthCallbackDeliverPayload, sourceSiteId: string): void | Promise<void>;
+}
+
 export interface ClientToolResolver {
 	getClientToolsForThread(threadId: string): AgentLoopConfig["clientTools"];
 	/**
@@ -308,6 +327,15 @@ export class RelayProcessor {
 		| null = null;
 
 	/**
+	 * ChatGPT OAuth callback capture consumer (#329). `listen` binds or releases a
+	 * temporary 127.0.0.1:1455 listener on THIS host for a login session owned by
+	 * the requesting peer; `deliver` hands a caught callback relayed back from a
+	 * capture host to this host's login session. Unset hosts answer `listen` with
+	 * `{listening: false}` and dead-letter `deliver`.
+	 */
+	private oauthCallbackConsumer: OAuthCallbackConsumer | null = null;
+
+	/**
 	 * Typed handler map — every HandledRequestKind MUST have an entry.
 	 * Adding a new kind to RELAY_KIND_REGISTRY with dispatch "sync" or "async"
 	 * without adding a handler here is a compile error.
@@ -338,6 +366,8 @@ export class RelayProcessor {
 		mcp_auth_handoff: (entry) => this.handleMcpAuthHandoff(entry),
 		mcp_app_proxy: (entry) => this.handleMcpAppProxy(entry),
 		route_health: (entry) => this.handleRouteHealth(entry),
+		oauth_callback_listen: (entry) => this.handleOAuthCallbackListen(entry),
+		oauth_callback_deliver: (entry) => this.handleOAuthCallbackDeliver(entry),
 	};
 
 	constructor(
@@ -419,6 +449,11 @@ export class RelayProcessor {
 		}) => Promise<{ status: number; headers: Record<string, string>; body_base64: string }>,
 	): void {
 		this.mcpAppProxyConsumer = fn;
+	}
+
+	/** Inject the ChatGPT OAuth callback capture consumer (#329). */
+	setOAuthCallbackConsumer(consumer: OAuthCallbackConsumer): void {
+		this.oauthCallbackConsumer = consumer;
 	}
 
 	start(
@@ -1261,6 +1296,75 @@ export class RelayProcessor {
 			execution_ms: Date.now() - started,
 		};
 		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
+	}
+
+	/**
+	 * Bind or release a ChatGPT OAuth callback listener on this host for a peer's
+	 * web-UI login session (#329). The answer rides the `platform_request` result
+	 * envelope (JSON `{listening, error?}` in `stdout`). A host with no capture
+	 * consumer answers `listening: false` so the requester falls back to paste.
+	 */
+	private async handleOAuthCallbackListen(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const payloadResult = parseJsonSafe(
+			oauthCallbackListenPayloadSchema,
+			entry.payload,
+			entry.kind,
+		);
+		if (!payloadResult.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${payloadResult.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		let answer: OAuthCallbackListenResult;
+		if (!this.oauthCallbackConsumer) {
+			answer = {
+				listening: false,
+				error: `OAuth callback capture is not available on ${this.siteId}`,
+			};
+		} else {
+			try {
+				answer = await this.oauthCallbackConsumer.listen(payloadResult.value, entry.source_site_id);
+			} catch (err) {
+				answer = { listening: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		const result: ResultPayload = {
+			stdout: JSON.stringify(answer),
+			stderr: "",
+			exit_code: 0,
+			execution_ms: Date.now() - started,
+		};
+		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
+	}
+
+	/**
+	 * Hand a ChatGPT OAuth callback caught on a capture host to this host's login
+	 * session (#329). The consumer matches session id, state, and the sending
+	 * capture host before it exchanges the code; nothing here logs the payload.
+	 * A host with no consumer dead-letters the row through the thrown error.
+	 */
+	private async handleOAuthCallbackDeliver(entry: RelayInboxEntry): Promise<null> {
+		const payloadResult = parseJsonSafe(
+			oauthCallbackDeliverPayloadSchema,
+			entry.payload,
+			entry.kind,
+		);
+		if (!payloadResult.ok) {
+			this.logger.error("Invalid relay payload", { kind: entry.kind, entryId: entry.id });
+			throw new PayloadParseError();
+		}
+		if (!this.oauthCallbackConsumer) {
+			throw new Error(
+				`no OAuth callback consumer wired on ${this.siteId}; cannot consume oauth_callback_deliver`,
+			);
+		}
+		await this.oauthCallbackConsumer.deliver(payloadResult.value, entry.source_site_id);
 		return null;
 	}
 

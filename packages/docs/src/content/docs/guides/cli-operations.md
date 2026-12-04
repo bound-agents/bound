@@ -286,16 +286,31 @@ rebuilds the model router from the current config instead, so no restart is need
 
 - **GitHub Copilot** shows the verification URL and a copyable user code, polls in the background,
   and flips to **Signed in** once the device is approved on github.com.
-- **ChatGPT** opens the authorize URL in a new tab. When the web server is bound to loopback and
-  `127.0.0.1:1455` is free, a temporary callback listener catches the redirect and finishes the
-  login on its own. When the port is taken (a `bound login --chatgpt` or Codex login is already
-  listening) or the web server is not loopback-bound, expand **Paste the redirect URL**, copy the
+- **ChatGPT** opens the authorize URL in a new tab. OpenAI redirects that tab to
+  `http://localhost:1455/auth/callback`, so the callback listener has to run on the machine the
+  browser runs on (the *capture host*):
+  - When the web server is bound to loopback, the serving host binds `127.0.0.1:1455` itself and
+    finishes the login on its own.
+  - When you browse a remote host (a hub's web UI from your laptop), the serving host asks an online
+    peer to listen instead: by default the peer with the freshest heartbeat, or the host you pick
+    under **Catch the ChatGPT localhost:1455 redirect on** (shown when peers are online). The panel
+    reads **Listening via `<host>` (localhost:1455)**. That peer catches the redirect, checks its
+    `state`, shows the tab a confirmation page, and relays the `code` back over the authenticated
+    sync connection. The serving host, which alone holds the PKCE verifier, exchanges the code and
+    writes its own token store. Tokens and the verifier never leave the serving host. The peer
+    releases its listener once it relays the callback, when the attempt is cancelled or
+    superseded, or when it expires.
+
+  When no capture host is available (port 1455 is taken by a `bound login --chatgpt` or Codex
+  login, the peer does not answer, or no peer is online), the panel says why; expand **Paste the redirect URL**, copy the
   full `http://localhost:1455/auth/callback?code=<code>&state=<state>` address from the browser, and submit
   it. A URL whose `state` does not match the attempt is rejected and the attempt stays open. An
   unfinished ChatGPT attempt expires after 10 minutes.
 
 Starting a new sign-in for a backend cancels its previous attempt. Login sessions live in the
-serving host's memory; they run against that host's token stores only. API-key backends do not
+serving host's memory; they run against that host's token stores only. A relayed capture needs the
+peer to run a bound version with the `oauth_callback_listen` / `oauth_callback_deliver` relay kinds;
+an older peer leaves the attempt on the paste fallback. API-key backends do not
 appear in this panel.
 
 **Add another OAuth backend** builds a `model_backends.js` entry with its own

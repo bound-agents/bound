@@ -9,10 +9,14 @@
  *   - `github-copilot`: OAuth 2.0 device grant. `start` opens the grant and a
  *     background poller; the browser shows the verification URL + user code.
  *   - `chatgpt-oauth`: Authorization Code + PKCE. `start` mints the PKCE pair +
- *     state and, when the web server is loopback-bound, a temporary callback
- *     listener on 127.0.0.1:1455 (the registered redirect_uri port). When that
- *     port is taken or the bind is not loopback, the operator pastes the
- *     redirect URL into `complete` instead.
+ *     state and a temporary callback listener on 127.0.0.1:1455 (the registered
+ *     redirect_uri port) on the CAPTURE HOST: the machine the operator's browser
+ *     runs on. That is this host when the web server is loopback-bound, or an
+ *     online peer asked over the `oauth_callback_listen` relay kind when the
+ *     operator browses a remote host. The peer relays the caught `code` +
+ *     `state` back (`oauth_callback_deliver`) and THIS host, which alone holds
+ *     the PKCE verifier, exchanges it. When no capture host is reachable or the
+ *     port is taken, the operator pastes the redirect URL into `complete`.
  *
  * Sessions are in-memory and per host: a login runs against THIS host's token
  * store and backend. API-key backends are out of scope.
@@ -36,6 +40,7 @@ import {
 	pollDeviceToken,
 	startDeviceFlow,
 } from "@bound/llm";
+import type { OAuthCallbackDeliverPayload, OAuthCallbackListenResult } from "@bound/shared";
 import { Hono } from "hono";
 
 export type OAuthProviderKind = "github-copilot" | "chatgpt-oauth";
@@ -104,13 +109,21 @@ export interface CallbackListener {
  * Throws when the port cannot be bound (EADDRINUSE: a CLI login or Codex is
  * already listening).
  */
-type StartCallbackListener = (
+export type StartCallbackListener = (
 	handler: (url: URL) => Response | Promise<Response>,
 ) => CallbackListener;
 
 /** The ChatGPT redirect_uri is http://localhost:1455/auth/callback. */
 const CHATGPT_CALLBACK_PORT = 1455;
-const CHATGPT_CALLBACK_PATH = "/auth/callback";
+export const CHATGPT_CALLBACK_PATH = "/auth/callback";
+
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+
+/** The small HTML page a callback listener serves to the browser tab. */
+export function callbackPage(status: number, title: string, message: string): Response {
+	const html = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></body></html>`;
+	return new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+}
 
 /**
  * Delay between a `stop()` call and closing the listener. The callback handler
@@ -148,6 +161,34 @@ export function startLoopbackCallbackListener(
 const defaultStartCallbackListener: StartCallbackListener = (handler) =>
 	startLoopbackCallbackListener(handler);
 
+/** A host that can bind the localhost:1455 callback listener for a login. */
+export interface CaptureHostInfo {
+	siteId: string;
+	hostName: string;
+}
+
+/**
+ * Relays ChatGPT callback capture to a peer (#329): the peer binds
+ * 127.0.0.1:1455 where the operator's browser runs and relays the caught
+ * callback back. Wired by the start path over the `oauth_callback_listen` /
+ * `oauth_callback_deliver` durable-work kinds.
+ */
+export interface OAuthCallbackRelay {
+	/** Online peers that can capture, best candidate first. Excludes this host. */
+	listHosts(): CaptureHostInfo[];
+	/** Ask `siteId` to listen for `session_id`. Throws on a routing error or timeout. */
+	listen(
+		siteId: string,
+		payload: { session_id: string; state: string; ttl_ms: number },
+	): Promise<OAuthCallbackListenResult>;
+	/** Ask `siteId` to release its listener for `sessionId`. Best effort. */
+	stop(siteId: string, sessionId: string): Promise<void>;
+	/** Register the consumer of callbacks relayed back by a capture host. */
+	onDeliver(
+		handler: (payload: OAuthCallbackDeliverPayload, sourceSiteId: string) => Promise<void>,
+	): void;
+}
+
 export interface OAuthProvidersDeps {
 	/** Every backend declared on this host (OAuth or not), read live per request. */
 	listBackends: () => DeclaredBackend[];
@@ -169,6 +210,16 @@ export interface OAuthProvidersDeps {
 	sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 	/** How long a ChatGPT PKCE session stays open (default 10 minutes). */
 	pkceSessionTtlMs?: number;
+	/** Peer callback capture. Absent: only this host's listener and paste. */
+	callbackRelay?: OAuthCallbackRelay;
+	/** This host's identity, shown as the local capture host. */
+	localHost?: CaptureHostInfo;
+}
+
+/** Where a ChatGPT login's localhost:1455 callback is being caught. */
+interface OAuthCallbackHostView extends CaptureHostInfo {
+	/** True when a peer catches it and relays it back to this host. */
+	remote: boolean;
 }
 
 export type OAuthSessionStatus = "pending" | "completed" | "error" | "cancelled";
@@ -190,6 +241,10 @@ export interface OAuthSessionView {
 	expiresAt?: string;
 	authorizeUrl?: string;
 	callbackListening?: boolean;
+	/** The host catching the callback, while `callbackListening`. */
+	callbackHost?: OAuthCallbackHostView;
+	/** Why no callback listener runs (port busy, peer unreachable); paste instead. */
+	callbackError?: string;
 }
 
 interface Session {
@@ -199,6 +254,8 @@ interface Session {
 	timer: ReturnType<typeof setTimeout> | null;
 	/** PKCE only. */
 	pkce?: { pkce: PkcePair; state: string; storePath: string; inFlight: boolean };
+	/** The peer holding this session's callback listener, while it holds it. */
+	remoteCapture: string | null;
 }
 
 const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> =>
@@ -222,6 +279,8 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 	const sleep = deps?.sleep ?? defaultSleep;
 	const startListener = deps?.startCallbackListener ?? defaultStartCallbackListener;
 	const pkceTtl = deps?.pkceSessionTtlMs ?? 10 * 60_000;
+	const relay = deps?.callbackRelay;
+	const localHost: CaptureHostInfo = deps?.localHost ?? { siteId: "local", hostName: "this host" };
 
 	const sessions = new Map<string, Session>();
 	/** The latest session per backend. */
@@ -235,6 +294,9 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 		session.listener = null;
 		if (session.timer) clearTimeout(session.timer);
 		session.timer = null;
+		const peer = session.remoteCapture;
+		session.remoteCapture = null;
+		if (peer && relay) void relay.stop(peer, session.view.sessionId).catch(() => {});
 	}
 
 	function finish(
@@ -295,6 +357,7 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 			abort: new AbortController(),
 			listener: null,
 			timer: null,
+			remoteCapture: null,
 		};
 		sessions.set(sessionId, session);
 		latestByBackend.set(backendId, sessionId);
@@ -384,6 +447,85 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 		return { ok: true, session };
 	}
 
+	/** The local listener's callback handler: validate, exchange, answer the tab. */
+	function localCallbackHandler(session: Session, state: string) {
+		return async (url: URL): Promise<Response> => {
+			if (url.pathname !== CHATGPT_CALLBACK_PATH) {
+				return new Response("not found", { status: 404 });
+			}
+			const errorParam = url.searchParams.get("error");
+			if (errorParam) {
+				finish(session, "error", { error: `Authorization failed: ${errorParam}` });
+				return callbackPage(
+					400,
+					"Login failed",
+					`Login failed: ${errorParam}. You can close this tab.`,
+				);
+			}
+			const code = url.searchParams.get("code");
+			if (!code || url.searchParams.get("state") !== state) {
+				return callbackPage(
+					400,
+					"Invalid callback",
+					"Invalid callback (missing code or state mismatch).",
+				);
+			}
+			await completePkce(session, code);
+			return session.view.status === "completed"
+				? callbackPage(200, "Signed in", "Signed in to ChatGPT for bound. You can close this tab.")
+				: callbackPage(
+						400,
+						"Login failed",
+						`Login failed: ${session.view.error ?? "unknown error"}`,
+					);
+		};
+	}
+
+	/**
+	 * Pick the capture host: an explicit `local` / peer site id, else this host
+	 * when the web server is loopback-bound, else the best online peer.
+	 */
+	function resolveCaptureHost(
+		requested: string | undefined,
+	): { ok: true; host: CaptureHostInfo | null; remote: boolean } | { ok: false; error: string } {
+		const peers = relay?.listHosts() ?? [];
+		if (requested === "local" || requested === localHost.siteId) {
+			return { ok: true, host: localHost, remote: false };
+		}
+		if (requested && requested !== "auto") {
+			const peer = peers.find((p) => p.siteId === requested);
+			if (!peer) {
+				return { ok: false, error: `Host "${requested}" is not online for callback capture` };
+			}
+			return { ok: true, host: peer, remote: true };
+		}
+		if (deps?.loopback) return { ok: true, host: localHost, remote: false };
+		const best = peers[0];
+		return best ? { ok: true, host: best, remote: true } : { ok: true, host: null, remote: false };
+	}
+
+	// A capture host relays the caught callback back here. Match the session,
+	// the capture host that holds it, and the state before exchanging the code;
+	// anything else is dropped without detail (the payload carries a code).
+	relay?.onDeliver(async (payload, sourceSiteId) => {
+		const session = sessions.get(payload.session_id);
+		if (
+			!session?.pkce ||
+			session.view.status !== "pending" ||
+			session.remoteCapture !== sourceSiteId ||
+			payload.state !== session.pkce.state
+		) {
+			return;
+		}
+		// The capture host already released its listener after delivering.
+		session.remoteCapture = null;
+		if (payload.error) {
+			finish(session, "error", { error: `Authorization failed: ${payload.error}` });
+			return;
+		}
+		if (payload.code) await completePkce(session, payload.code);
+	});
+
 	return new Hono()
 		.get("/", (c) => {
 			const backends = deps?.listBackends() ?? [];
@@ -427,7 +569,12 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 						session,
 					};
 				});
-			return c.json({ available: deps !== null, providers });
+			if (!deps) return c.json({ available: false, providers });
+			const captureHosts = [
+				{ ...localHost, remote: false },
+				...(relay?.listHosts() ?? []).map((h) => ({ ...h, remote: true })),
+			];
+			return c.json({ available: true, providers, captureHosts });
 		})
 		.post("/:backendId/start", async (c) => {
 			const resolved = resolveBackend(c.req.param("backendId"));
@@ -457,53 +604,63 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 				});
 			}
 
+			const body = (await c.req.json().catch(() => null)) as { captureHost?: unknown } | null;
+			const capture = resolveCaptureHost(
+				typeof body?.captureHost === "string" ? body.captureHost : undefined,
+			);
+			if (!capture.ok) return c.json({ error: capture.error }, 400);
+
 			const pkce = core.generatePkce();
 			const state = core.generateState();
 			const authorizeUrl = core.buildAuthorizeUrl({ pkce, state });
 			const session = newSession(backend.id, "pkce");
 			session.pkce = { pkce, state, storePath: backend.tokenStorePath, inFlight: false };
-			let callbackListening = false;
-			if (deps?.loopback) {
-				try {
-					session.listener = startListener(async (url) => {
-						if (url.pathname !== CHATGPT_CALLBACK_PATH) {
-							return new Response("not found", { status: 404 });
-						}
-						const errorParam = url.searchParams.get("error");
-						if (errorParam) {
-							finish(session, "error", { error: `Authorization failed: ${errorParam}` });
-							return new Response(`Login failed: ${errorParam}. You can close this tab.`, {
-								status: 400,
-							});
-						}
-						const code = url.searchParams.get("code");
-						if (!code || url.searchParams.get("state") !== state) {
-							return new Response("Invalid callback (missing code or state mismatch).", {
-								status: 400,
-							});
-						}
-						await completePkce(session, code);
-						return session.view.status === "completed"
-							? new Response("Signed in to ChatGPT for bound. You can close this tab.", {
-									headers: { "content-type": "text/plain" },
-								})
-							: new Response(`Login failed: ${session.view.error ?? "unknown error"}`, {
-									status: 400,
-								});
-					});
-					callbackListening = true;
-				} catch {
-					// EADDRINUSE (CLI login or Codex holds 1455): fall back to paste.
-					session.listener = null;
-				}
-			}
 			session.timer = setTimeout(() => {
 				finish(session, "error", { error: "The sign-in window expired. Sign in again." });
 			}, pkceTtl);
 			(session.timer as { unref?: () => void }).unref?.();
+
+			let callbackListening = false;
+			let callbackHost: OAuthCallbackHostView | undefined;
+			let callbackError: string | undefined;
+			const host = capture.host;
+			if (host && !capture.remote) {
+				try {
+					session.listener = startListener(localCallbackHandler(session, state));
+					callbackListening = true;
+				} catch {
+					// EADDRINUSE (CLI login or Codex holds 1455): fall back to paste.
+					session.listener = null;
+					callbackError = `localhost:1455 is busy on ${host.hostName}`;
+				}
+			} else if (host && relay) {
+				try {
+					const answer = await relay.listen(host.siteId, {
+						session_id: session.view.sessionId,
+						state,
+						ttl_ms: pkceTtl,
+					});
+					if (answer.listening) {
+						if (session.view.status === "pending") {
+							session.remoteCapture = host.siteId;
+							callbackListening = true;
+						} else {
+							// Cancelled or superseded while the peer was binding.
+							void relay.stop(host.siteId, session.view.sessionId).catch(() => {});
+						}
+					} else {
+						callbackError = `${host.hostName} could not listen on localhost:1455${answer.error ? `: ${answer.error}` : ""}`;
+					}
+				} catch (e) {
+					callbackError = `${host.hostName} did not answer the callback capture request: ${errorMessage(e)}`;
+				}
+			}
+			if (callbackListening && host) callbackHost = { ...host, remote: capture.remote };
 			Object.assign(session.view, {
 				authorizeUrl,
 				callbackListening,
+				...(callbackHost && { callbackHost }),
+				...(callbackError && { callbackError }),
 				expiresAt: iso(now() + pkceTtl),
 			});
 			return c.json({
@@ -511,6 +668,8 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 				sessionId: session.view.sessionId,
 				authorizeUrl,
 				callbackListening,
+				...(callbackHost && { callbackHost }),
+				...(callbackError && { callbackError }),
 				supportsPasteFallback: true as const,
 			});
 		})

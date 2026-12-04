@@ -155,8 +155,8 @@ These endpoints sign in model backends that use OAuth tokens (`chatgpt-oauth` an
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/oauth/providers` | List OAuth backends as `{ available, providers }`; each provider reports `id`, `provider`, `authenticated`, optional `expiresAt` and `accountLabel`, `loopback`, and the latest sign-in `session` |
-| `POST /api/oauth/providers/:backendId/start` | Start a sign-in. GitHub Copilot returns a device-code flow with `verificationUri` and `userCode`; ChatGPT returns a PKCE flow with `authorizeUrl` and `callbackListening` |
+| `GET /api/oauth/providers` | List OAuth backends as `{ available, providers, captureHosts }` (`captureHosts`: the serving host, then online peers that can catch the ChatGPT `localhost:1455` redirect, each `{ siteId, hostName, remote }`); each provider reports `id`, `provider`, `authenticated`, optional `expiresAt` and `accountLabel`, `loopback`, and the latest sign-in `session` |
+| `POST /api/oauth/providers/:backendId/start` | Start a sign-in. GitHub Copilot returns a device-code flow with `verificationUri` and `userCode`; ChatGPT accepts an optional `{ captureHost }` body (`auto`, `local`, or a peer `siteId`; `400` for a peer that is not online) and returns a PKCE flow with `authorizeUrl`, `callbackListening`, `callbackHost` (`{ siteId, hostName, remote }` while a listener runs), and `callbackError` (why none runs) |
 | `POST /api/oauth/providers/:backendId/complete` | Finish a PKCE sign-in with `{ sessionId, redirectUrl }` pasted from the browser; `409` when the session is no longer pending |
 | `GET /api/oauth/providers/:backendId/status` | Read a sign-in session, selected by the optional `sessionId` query parameter |
 | `POST /api/oauth/providers/:backendId/cancel` | Cancel a sign-in session (the latest one when `sessionId` is omitted) |

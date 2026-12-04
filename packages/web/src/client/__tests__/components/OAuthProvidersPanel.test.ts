@@ -124,6 +124,71 @@ describe("OAuthProvidersPanel", () => {
 		expect(row.textContent).toContain("Signed in as kara@example.com");
 	});
 
+	it("shows spoke-relayed callback capture and sends the chosen capture host", async () => {
+		const { target } = await mount({
+			...LIST,
+			captureHosts: [
+				{ siteId: "hub", hostName: "polaris", remote: false },
+				{ siteId: "laptop", hostName: "kara-mbp", remote: true },
+			],
+		});
+		const select = target.querySelector(".capture select") as HTMLSelectElement;
+		expect(select).not.toBeNull();
+		expect(select.textContent).toContain("polaris (this server)");
+		expect(select.textContent).toContain("kara-mbp");
+		await dom?.type(select, "laptop");
+		let startBody: unknown = null;
+		dom?.route("POST", "/api/oauth/providers/codex/start", (req) => {
+			startBody = req.body;
+			return {
+				flow: "pkce",
+				sessionId: "s-codex",
+				authorizeUrl: "https://auth.openai.com/oauth/authorize?state=x",
+				callbackListening: true,
+				callbackHost: { siteId: "laptop", hostName: "kara-mbp", remote: true },
+				supportsPasteFallback: true,
+			};
+		});
+		dom?.route("GET", "/api/oauth/providers/codex/status", () => pending("codex", "pkce"));
+		const row = target.querySelector('[data-backend="codex"]') as Element;
+		await click(buttonByText(row, "Re-authenticate"));
+		await dom?.settle();
+		expect(JSON.stringify(startBody)).toContain('"captureHost":"laptop"');
+		expect(row.querySelector(".status.relay")?.textContent).toContain(
+			"Listening via kara-mbp (localhost:1455)",
+		);
+		// The paste fallback stays available, collapsed.
+		const paste = row.querySelector("details.paste") as HTMLDetailsElement;
+		expect(paste).not.toBeNull();
+		expect(paste.open).toBe(false);
+	});
+
+	it("explains a failed relay capture and opens the paste fallback", async () => {
+		const { target } = await mount();
+		dom?.route("POST", "/api/oauth/providers/codex/start", () => ({
+			flow: "pkce",
+			sessionId: "s-codex",
+			authorizeUrl: "https://auth.openai.com/oauth/authorize?state=x",
+			callbackListening: false,
+			callbackError: "kara-mbp could not listen on localhost:1455: busy",
+			supportsPasteFallback: true,
+		}));
+		dom?.route("GET", "/api/oauth/providers/codex/status", () => pending("codex", "pkce"));
+		const row = target.querySelector('[data-backend="codex"]') as Element;
+		await click(buttonByText(row, "Re-authenticate"));
+		await dom?.settle();
+		expect(row.textContent).toContain("kara-mbp could not listen on localhost:1455: busy");
+		expect((row.querySelector("details.paste") as HTMLDetailsElement).open).toBe(true);
+	});
+
+	it("hides the capture host picker when no peers are online", async () => {
+		const { target } = await mount({
+			...LIST,
+			captureHosts: [{ siteId: "hub", hostName: "polaris", remote: false }],
+		});
+		expect(target.querySelector(".capture")).toBeNull();
+	});
+
 	it("builds a copyable model_backends.js snippet for a new backend id", async () => {
 		const { target } = await mount();
 		const id = target.querySelector(".snippet-id") as HTMLInputElement;

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type {
+		OAuthCaptureHost,
 		OAuthLoginSession,
 		OAuthLoginStart,
 		OAuthProviderInfo,
@@ -12,7 +13,8 @@
 	// Settings › Models › OAuth providers (#329). Signs a declared
 	// github-copilot / chatgpt-oauth backend in on THIS host, writing its token
 	// store in place. Copilot runs the device-code grant; ChatGPT runs PKCE with
-	// a loopback callback listener and a paste-the-redirect-URL fallback.
+	// a localhost:1455 callback listener — on this host, or on the online peer the
+	// browser runs on, which relays the callback back — and a paste fallback.
 
 	const POLL_MS = 2_000;
 	const PROVIDER_LABEL: Record<OAuthProviderKind, string> = {
@@ -32,6 +34,10 @@
 	let pasteValue = $state<Record<string, string>>({});
 	let pasteError = $state<Record<string, string | null>>({});
 	let copied = $state<string | null>(null);
+	/** Where a ChatGPT callback can be caught; more than one means peers are online. */
+	let captureHosts = $state<OAuthCaptureHost[]>([]);
+	/** `auto`, `local`, or a peer site id. */
+	let captureChoice = $state("auto");
 
 	let snippetOpen = $state(false);
 	let snippetProvider = $state<OAuthProviderKind>("github-copilot");
@@ -61,6 +67,14 @@
 			const res = await client.listOAuthProviders();
 			available = res.available;
 			providers = res.providers;
+			captureHosts = res.captureHosts ?? [];
+			if (
+				captureChoice !== "auto" &&
+				captureChoice !== "local" &&
+				!captureHosts.some((h) => h.siteId === captureChoice)
+			) {
+				captureChoice = "auto";
+			}
 			for (const p of res.providers) {
 				if (p.session && !sessions[p.id]) sessions[p.id] = p.session;
 			}
@@ -97,7 +111,10 @@
 		error = null;
 		pasteError[p.id] = null;
 		try {
-			const res = await client.startOAuthLogin(p.id);
+			const res = await client.startOAuthLogin(
+				p.id,
+				p.provider === "chatgpt-oauth" ? { captureHost: captureChoice } : {},
+			);
 			starts[p.id] = res;
 			sessions[p.id] = await client.getOAuthLoginStatus(p.id, res.sessionId);
 			if (res.flow === "pkce") {
@@ -167,6 +184,22 @@
 		{#if error}
 			<p class="error" role="alert">{error}</p>
 		{/if}
+		{#if captureHosts.length > 1 && providers.some((p) => p.provider === "chatgpt-oauth")}
+			<label class="capture small">
+				Catch the ChatGPT localhost:1455 redirect on
+				<select bind:value={captureChoice} aria-label="Callback capture host">
+					<option value="auto">Automatic</option>
+					{#each captureHosts as h (h.siteId)}
+						<option value={h.remote ? h.siteId : "local"}
+							>{h.hostName}{h.remote ? "" : " (this server)"}</option
+						>
+					{/each}
+				</select>
+			</label>
+			<p class="muted small">
+				Pick the host your browser runs on; it relays the sign-in back to this server.
+			</p>
+		{/if}
 		{#if providers.length === 0}
 			<p class="muted empty">
 				No github-copilot or chatgpt-oauth backends are declared on this host.
@@ -231,13 +264,20 @@
 								<a href={st.authorizeUrl} target="_blank" rel="noopener noreferrer">Open it again</a
 								>
 							</p>
-							{#if st.callbackListening}
+							{#if st.callbackListening && st.callbackHost?.remote}
+								<p class="muted small status relay">
+									Listening via {st.callbackHost.hostName} (localhost:1455). Finish signing in in the
+									browser on that machine; it relays the sign-in back here.
+								</p>
+							{:else if st.callbackListening}
 								<p class="muted small status">
 									Waiting for the browser redirect to localhost:1455…
 								</p>
 							{:else}
 								<p class="muted small status">
-									The callback listener is not running here, so paste the redirect URL below.
+									{st.callbackError
+										? `${st.callbackError}. Paste the redirect URL below.`
+										: "The callback listener is not running here, so paste the redirect URL below."}
 								</p>
 							{/if}
 							<details
@@ -386,6 +426,12 @@
 		min-width: 0;
 		font-family: var(--font-mono, monospace);
 		font-size: var(--text-sm);
+	}
+	.capture {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin: 8px 0 2px;
 	}
 	.snippet-controls {
 		display: flex;
