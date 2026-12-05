@@ -16,8 +16,10 @@
  *   calls `stop()`, which terminates the worker. A guest stuck in a kernel
  *   livelock (pithings/unkernel#6) cannot block teardown, because the worker
  *   is killed from this thread rather than asked to exit.
- * - Supported targets are darwin-arm64 and linux-arm64. Elsewhere `exec()`
- *   rejects with {@link UnkernelUnsupportedError}.
+ * - The executor boots on any host whose runtime provides WebAssembly JSPI
+ *   (`WebAssembly.Suspending` / `WebAssembly.promising`); the guest CPU is
+ *   emulated, so the host OS and architecture do not matter. Without JSPI
+ *   `exec()` rejects with {@link UnkernelUnsupportedError}.
  */
 
 import type { IFileSystem } from "just-bash";
@@ -29,9 +31,6 @@ import {
 	type TreeManifest,
 	writeGuestTreeBack,
 } from "./workspace-bridge";
-
-/** `${process.platform}-${process.arch}` targets the executor boots on. */
-export const UNKERNEL_SUPPORTED_TARGETS = ["darwin-arm64", "linux-arm64"] as const;
 
 /** ClusterFs subtrees synced into and out of the guest on every exec. */
 const UNKERNEL_SYNCED_ROOTS = ["/home/user", "/tmp"] as const;
@@ -82,21 +81,16 @@ export class UnkernelUnsupportedError extends Error {
 }
 
 /**
- * Whether this host can boot unkernel: a supported OS/architecture and the
- * WebAssembly JSPI APIs (`WebAssembly.Suspending` / `WebAssembly.promising`).
+ * Whether this host can boot unkernel. The only requirement is WebAssembly
+ * JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`); the guest's
+ * aarch64 CPU is emulated, so any host OS and architecture qualifies.
+ * `platform` and `arch` only format the reported `target`.
  */
 export function checkUnkernelSupport(
 	platform: string = process.platform,
 	arch: string = process.arch,
 ): UnkernelSupport {
 	const target = `${platform}-${arch}`;
-	if (!(UNKERNEL_SUPPORTED_TARGETS as readonly string[]).includes(target)) {
-		return {
-			supported: false,
-			target,
-			reason: `supported targets are ${UNKERNEL_SUPPORTED_TARGETS.join(", ")}`,
-		};
-	}
 	const wasm = WebAssembly as unknown as Record<string, unknown>;
 	if (typeof wasm.Suspending !== "function" || typeof wasm.promising !== "function") {
 		return { supported: false, target, reason: "the runtime lacks WebAssembly JSPI" };
@@ -115,12 +109,12 @@ export interface UnkernelExecutorOptions {
 	maxOutputBytes?: number;
 	/** Run the kernel on a worker thread (default true; the watchdog relies on it to kill a livelocked guest). */
 	worker?: boolean;
-	/** Override the platform/arch the support check uses (tests). */
+	/** Override the platform/arch reported in `support.target` (tests). */
 	platform?: string;
 	arch?: string;
 	/** Kernel image path override (tests); defaults to the embedded `unkernel.wasm`. */
 	kernelPath?: string;
-	/** Module loader override (tests); lets unit tests exercise exec/watchdog/error paths on non-arm64 hosts. */
+	/** Module loader override (tests); lets unit tests exercise exec/watchdog/error paths without booting a guest. */
 	loadModule?: () => Promise<UnkernelModule>;
 }
 

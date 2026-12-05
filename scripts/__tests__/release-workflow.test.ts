@@ -77,16 +77,17 @@ describe("release workflow contract", () => {
 		);
 	});
 
-	test("gates apt, native staging, bubblewrap, and every Docker step to Linux", () => {
+	test("gates apt, bubblewrap, and every Docker step to Linux; stages Tree-sitter addons on every OS", () => {
 		const linuxOnly = build.steps.filter(
-			(s) =>
-				s.uses?.startsWith("docker/") ||
-				/apt-get|tree-sitter-native-staging|docker |binaries\//.test(s.run ?? ""),
+			(s) => s.uses?.startsWith("docker/") || /apt-get|docker |binaries\//.test(s.run ?? ""),
 		);
 		expect(linuxOnly.length).toBeGreaterThanOrEqual(8);
 		for (const s of linuxOnly) {
 			expect(s.if ?? "", s.name ?? s.uses).toContain("runner.os == 'Linux'");
 		}
+		// tree-sitter-kotlin has no prebuilds, so Windows and macOS stage the
+		// postinstall build too (#429).
+		expect(step(build, "Audit and stage Tree-sitter native addons").if).toBeUndefined();
 	});
 
 	test("reads the release tag from prepare, never github.ref_name, after the prepare job", () => {
@@ -114,6 +115,15 @@ describe("release workflow contract", () => {
 		expect(treeSitter.run).toContain("SYSTEMROOT=");
 		expect(treeSitter.run).toContain("WINDIR=");
 
+		const unkernel = step(build, "Smoke-test compiled unkernel executor");
+		expect(unkernel.if).toBeUndefined();
+		expect(unkernel.run).toContain("dist/unkernel-sandbox-probe.exe");
+		expect(unkernel.run).toContain('dist/unkernel-sandbox-probe"');
+		expect(unkernel.run).toContain("SYSTEMROOT=");
+		expect(step(build, "Assert build outputs exist").run).toContain(
+			"expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe)",
+		);
+
 		const oracle = step(build, "Windows AppContainer lowbox oracle");
 		expect(oracle.if).toBe("runner.os == 'Windows'");
 		expect(oracle.env?.BOUND_LOWBOX_HELPER).toBe("${{ github.workspace }}\\dist\\bound-lowbox.exe");
@@ -126,7 +136,7 @@ describe("release workflow contract", () => {
 
 		const names = build.steps.map((s) => s.name);
 		const rename = names.indexOf("Rename binaries for release");
-		for (const probe of [mxc, treeSitter, oracle, version]) {
+		for (const probe of [mxc, treeSitter, unkernel, oracle, version]) {
 			expect(names.indexOf(probe.name)).toBeLessThan(rename);
 		}
 	});
