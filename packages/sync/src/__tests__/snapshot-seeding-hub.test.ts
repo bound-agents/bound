@@ -361,10 +361,10 @@ describe("clearSyncedTables", () => {
 	let transport: WsTransport;
 
 	// A reseed wipes only the consistency tables; a missing one throws, so the
-	// happy path needs them all present. model_aliases stands in for every
+	// happy path needs them all present. connector_handles stands in for every
 	// synced table outside that set, which must survive the clear.
 	const SYNCED_TABLES = [...CONSISTENCY_TABLES];
-	const NON_CONSISTENCY_TABLE = "model_aliases";
+	const NON_CONSISTENCY_TABLE = "connector_handles";
 
 	beforeEach(() => {
 		db = new Database(":memory:");

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+	CONSISTENCY_TABLES,
 	computePkBucket,
 	computeTableBucketDigests,
 	getBackfillableEntriesSorted,
@@ -112,7 +113,7 @@ describe("consistency bucketed digests (#410)", () => {
 
 	it("a converged cluster answers every table with a verified bucket summary", async () => {
 		const { result, frames } = await runBackfill();
-		expect(frames.length).toBe(12);
+		expect(frames.length).toBe(CONSISTENCY_TABLES.length);
 		expect(frames.every((frame) => frame.digest_match === true)).toBe(true);
 		expect(frames.every((frame) => frame.digest?.startsWith("bt1:"))).toBe(true);
 		expect(frames.reduce((sum, frame) => sum + frame.pks.length, 0)).toBe(0);
@@ -173,7 +174,9 @@ describe("consistency bucketed digests (#410)", () => {
 		insertMemory(cluster.spokes[0].db, "spoke-only", "local");
 		const first = await runBackfill();
 		expect(first.frames.some((frame) => frame.bucket_scope !== undefined)).toBe(false);
-		expect(first.frames.filter((frame) => frame.digest_match === true).length).toBe(11);
+		expect(first.frames.filter((frame) => frame.digest_match === true).length).toBe(
+			CONSISTENCY_TABLES.length - 1,
+		);
 		expect(first.frames.every((frame) => !frame.digest?.startsWith("bt1:"))).toBe(true);
 		expect(first.result).toMatchObject({ backfilled: 1, requested: 0 });
 		// Still no bucket evidence from this hub, so the next request keeps v1.
