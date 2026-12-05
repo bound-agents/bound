@@ -572,6 +572,64 @@ describe("PlatformMcpRegistry: remote tool relay (Option 2)", () => {
 		expect(registry.getReadOnlyPlatformTools().size).toBe(0);
 	});
 
+	it("follows nextCursor across tools/list pages", async () => {
+		seedRemoteHost("remote-A", ["paged"]);
+		const cursorsSeen: Array<unknown> = [];
+		const tool = (name: string) => ({
+			name,
+			description: name,
+			inputSchema: { type: "object", properties: {} },
+			annotations: { readOnlyHint: true },
+		});
+		const pages: Record<string, { tools: unknown[]; nextCursor?: string }> = {
+			"": { tools: [tool("page_one")], nextCursor: "c2" },
+			c2: { tools: [tool("page_two")], nextCursor: "c3" },
+			c3: { tools: [tool("page_three")] },
+		};
+		registry.setRemotePlatformRequest(async (_server, method, params) => {
+			if (method !== "tools/list") throw new Error("only tools/list is exercised here");
+			cursorsSeen.push(params.cursor);
+			return pages[(params.cursor as string | undefined) ?? ""];
+		});
+		await registry.discoverRemoteTools();
+
+		const tools = registry.getReadOnlyPlatformTools();
+		expect([...tools.keys()].sort()).toEqual(["page_one", "page_three", "page_two"]);
+		expect(cursorsSeen).toEqual([undefined, "c2", "c3"]);
+	});
+
+	it("stops tools/list pagination on a repeated cursor, keeps the partial catalog, and warns", async () => {
+		seedRemoteHost("remote-A", ["loopy"]);
+		const warnings: string[] = [];
+		registry = new PlatformMcpRegistry({
+			db,
+			siteId,
+			eventBus: new SimpleEventBus() as unknown as TypedEventEmitter,
+			logger: { ...mockLogger, warn: (msg: string) => warnings.push(msg) },
+		});
+		let calls = 0;
+		registry.setRemotePlatformRequest(async () => {
+			calls++;
+			return {
+				tools: [
+					{
+						name: `loop_${calls}`,
+						inputSchema: { type: "object", properties: {} },
+						annotations: { readOnlyHint: true },
+					},
+				],
+				nextCursor: "same",
+			};
+		});
+		await registry.discoverRemoteTools();
+
+		expect(calls).toBe(2);
+		const tools = registry.getReadOnlyPlatformTools();
+		expect(tools.has("loop_1")).toBe(true);
+		expect(tools.has("loop_2")).toBe(true);
+		expect(warnings.some((w) => w.includes("repeated cursor 'same'"))).toBe(true);
+	});
+
 	it("re-discovery replaces stale remote tools rather than accumulating them", async () => {
 		seedRemoteHost("remote-A", ["plat"]);
 

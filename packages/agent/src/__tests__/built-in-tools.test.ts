@@ -751,6 +751,30 @@ describe("built-in-tools", () => {
 			await fs.writeFile("/docs/readme.md", "Say hello to the docs.\n");
 		});
 
+		it("names files skipped for exceeding 2 MiB instead of omitting them silently", async () => {
+			await fs.writeFile("/src/huge.ts", `const greeting = 1;\n${"x".repeat(2 * 1024 * 1024)}`);
+			const search = (await tool("bms_search").execute({ pattern: "greeting" })) as string;
+			expect(search).toContain("/src/alpha.ts:1:");
+			expect(search).toContain("[skipped 1 file(s) > 2 MiB: /src/huge.ts]");
+			const symbols = (await tool("bms_find_symbol").execute({ symbol: "greeting" })) as string;
+			expect(symbols).toContain("[skipped 1 file(s) > 2 MiB: /src/huge.ts]");
+			const ast = (await tool("bms_ast_query").execute({ query: "functions" })) as string;
+			expect(ast).toContain("[skipped 1 file(s) > 2 MiB: /src/huge.ts]");
+		});
+
+		it("omits the oversize note when nothing was skipped", async () => {
+			const result = (await tool("bms_search").execute({ pattern: "greeting" })) as string;
+			expect(result).not.toContain("[skipped");
+		});
+
+		it("rejects max_results below 1 on the code-intel tools", async () => {
+			const result = (await tool("bms_find_symbol").execute({
+				symbol: "greeting",
+				max_results: 0,
+			})) as string;
+			expect(result).toContain("Error");
+		});
+
 		it("returns grep-style path:line:hash:preview matches across files", async () => {
 			const result = (await tool("bms_search").execute({ pattern: "greeting" })) as string;
 			expect(result).toContain("/src/alpha.ts:1:");

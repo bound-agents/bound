@@ -4,7 +4,6 @@ import {
 	type CodeIntelMatch,
 	findSymbols,
 	formatCodeIntelResults,
-	MAX_CODE_INTEL_RESULTS,
 	queryStructure,
 } from "../code-intel";
 import { computeLineHash } from "../hashline";
@@ -131,10 +130,21 @@ describe("findSymbols", () => {
 		expect(formatCodeIntelResults(result)).toContain("results truncated");
 	});
 
-	it("clamps maxResults to the hard ceiling", () => {
-		const content = Array.from({ length: MAX_CODE_INTEL_RESULTS + 5 }, () => "x();").join("\n");
+	it("honours maxResults above the old 1000 ceiling", () => {
+		const content = Array.from({ length: 1500 }, () => "x();").join("\n");
 		const result = findSymbols([{ path: "a.ts", content }], { symbol: "x", maxResults: 10_000 });
-		expect(result.matches).toHaveLength(MAX_CODE_INTEL_RESULTS);
+		expect(result.matches).toHaveLength(1500);
+		expect(result.truncated).toBe(false);
+	});
+
+	it("rejects maxResults below 1", () => {
+		const content = "x();";
+		expect(() => findSymbols([{ path: "a.ts", content }], { symbol: "x", maxResults: 0 })).toThrow(
+			"maxResults must be a finite number >= 1",
+		);
+		expect(() =>
+			queryStructure([{ path: "a.ts", content }], { query: "calls", maxResults: -3 }),
+		).toThrow("maxResults must be a finite number >= 1");
 	});
 
 	it("rejects an empty symbol", () => {

@@ -156,8 +156,11 @@ const scopePathsField = z
 
 const maxResultsField = z
 	.number()
+	.min(1)
 	.optional()
-	.describe("Maximum hits to return (default 200, capped at 1000).");
+	.describe(
+		"Maximum hits to return (default 200; must be >= 1). Output is still bounded by the universal tool-result size cap.",
+	);
 
 const findSymbolSchema = z.object({
 	symbol: z.string().min(1).describe("Identifier to find (exact match by default)."),
@@ -636,7 +639,7 @@ function createReadStructureTool(fs: IFileSystem): BuiltInTool {
 			function: {
 				name: "bms_read_structure",
 				description:
-					"Return a supported source file's top-level declaration structure without source bodies. Registered extensions: .ts, .tsx, .js, .jsx, .mjs, .cjs, .d.ts, .d.mts, .d.cts, .py, .pyi, .go, .rs; other extensions return empty. Each symbol includes a hashline-compatible LINE:HASH anchor.",
+					"Return a supported source file's top-level declaration structure without source bodies. Languages: TypeScript/JavaScript, Python, Go, Rust, Ruby, PHP, Java, Kotlin, C, C++, C#, Swift, Lua, shell, SQL. Registered extensions: .ts, .tsx, .js, .jsx, .mjs, .cjs, .d.ts, .d.mts, .d.cts, .py, .pyi, .go, .rs, .rb, .rake, .gemspec, .php, .php3, .php4, .php5, .phtml, .java, .kt, .kts, .c, .h, .cc, .cp, .cpp, .cxx, .c++, .hh, .hpp, .hxx, .cs, .csx, .swift, .lua, .sh, .bash, .zsh, .ksh, .sql; other extensions return empty. Each symbol includes a hashline-compatible LINE:HASH anchor.",
 				parameters: zodToToolParams(readStructureSchema),
 			},
 		},
@@ -895,7 +898,7 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
 					flags: input.case_insensitive ? "i" : undefined,
 					fixedStrings: input.fixed_strings === true,
 				});
-				return formatSearchResults(result);
+				return withOversizedNote(formatSearchResults(result), collected.oversized);
 			} catch (err) {
 				// compileSearchPattern throws on an invalid regex.
 				return `Error: ${(err as Error).message}`;
@@ -912,7 +915,9 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
 async function collectVfsFiles(
 	fs: IFileSystem,
 	scope: { path?: string; paths?: string[]; cwd?: string },
-): Promise<{ ok: true; files: SearchFileInput[] } | { ok: false; error: string }> {
+): Promise<
+	{ ok: true; files: SearchFileInput[]; oversized: string[] } | { ok: false; error: string }
+> {
 	const rawScopes = [
 		...(scope.path && scope.path.length > 0 ? [scope.path] : []),
 		...(scope.paths ?? []).filter((p) => p.length > 0),
@@ -937,6 +942,7 @@ async function collectVfsFiles(
 		.filter((p) => shouldSearchPath(p));
 
 	const files: SearchFileInput[] = [];
+	const oversized: string[] = [];
 	for (const path of candidates) {
 		let content: string;
 		try {
@@ -944,11 +950,31 @@ async function collectVfsFiles(
 		} catch {
 			continue; // unreadable / directory / vanished — skip
 		}
-		if (content.length > MAX_SEARCH_FILE_BYTES) continue;
+		if (Buffer.byteLength(content, "utf8") > MAX_SEARCH_FILE_BYTES) {
+			oversized.push(path);
+			continue;
+		}
 		if (isLikelyBinary(content)) continue;
 		files.push({ path, content });
 	}
-	return { ok: true, files };
+	return { ok: true, files, oversized };
+}
+
+/** How many skipped paths the oversize note names before summarizing the rest. */
+const MAX_OVERSIZED_PATHS_LISTED = 10;
+
+/**
+ * Append a note naming files that were skipped for exceeding
+ * MAX_SEARCH_FILE_BYTES, so an empty or partial result is never mistaken for
+ * "no matches" in a file that was never scanned.
+ */
+function withOversizedNote(output: string, oversized: readonly string[]): string {
+	if (oversized.length === 0) return output;
+	const listed = oversized.slice(0, MAX_OVERSIZED_PATHS_LISTED).join(", ");
+	const rest = oversized.length - MAX_OVERSIZED_PATHS_LISTED;
+	const more = rest > 0 ? `, and ${rest} more` : "";
+	const limitMiB = MAX_SEARCH_FILE_BYTES / (1024 * 1024);
+	return `${output}\n[skipped ${oversized.length} file(s) > ${limitMiB} MiB: ${listed}${more}]`;
 }
 
 function createFindSymbolTool(fs: IFileSystem): BuiltInTool {
@@ -969,14 +995,17 @@ function createFindSymbolTool(fs: IFileSystem): BuiltInTool {
 			const collected = await collectVfsFiles(fs, input);
 			if (!collected.ok) return collected.error;
 			try {
-				return formatCodeIntelResults(
-					findSymbols(collected.files, {
-						symbol: input.symbol,
-						kind: input.kind,
-						caseInsensitive: input.case_insensitive === true,
-						prefix: input.prefix === true,
-						maxResults: input.max_results,
-					}),
+				return withOversizedNote(
+					formatCodeIntelResults(
+						findSymbols(collected.files, {
+							symbol: input.symbol,
+							kind: input.kind,
+							caseInsensitive: input.case_insensitive === true,
+							prefix: input.prefix === true,
+							maxResults: input.max_results,
+						}),
+					),
+					collected.oversized,
 				);
 			} catch (err) {
 				return `Error: ${(err as Error).message}`;
@@ -1003,12 +1032,15 @@ function createAstQueryTool(fs: IFileSystem): BuiltInTool {
 			const collected = await collectVfsFiles(fs, input);
 			if (!collected.ok) return collected.error;
 			try {
-				return formatCodeIntelResults(
-					queryStructure(collected.files, {
-						query: input.query,
-						language: input.language,
-						maxResults: input.max_results,
-					}),
+				return withOversizedNote(
+					formatCodeIntelResults(
+						queryStructure(collected.files, {
+							query: input.query,
+							language: input.language,
+							maxResults: input.max_results,
+						}),
+					),
+					collected.oversized,
 				);
 			} catch (err) {
 				return `Error: ${(err as Error).message}`;

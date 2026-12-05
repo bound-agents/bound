@@ -65,7 +65,9 @@ const SCOPE_PATHS_PARAM = {
 
 const MAX_RESULTS_PARAM = {
 	type: "number",
-	description: "Maximum hits to return (default 200, capped at 1000).",
+	minimum: 1,
+	description:
+		"Maximum hits to return (default 200; must be >= 1). Output is still bounded by the universal tool-result size cap.",
 } as const;
 
 export function buildToolSet({
@@ -134,7 +136,7 @@ export function buildToolSet({
 			function: {
 				name: TOOL_NAMES.readStructure,
 				description:
-					"Return a supported source file's top-level declaration structure without source bodies. Registered extensions: .ts, .tsx, .js, .jsx, .mjs, .cjs, .d.ts, .d.mts, .d.cts, .py, .pyi, .go, .rs; other extensions return empty. Each symbol includes a hashline-compatible LINE:HASH anchor.",
+					"Return a supported source file's top-level declaration structure without source bodies. Languages: TypeScript/JavaScript, Python, Go, Rust, Ruby, PHP, Java, Kotlin, C, C++, C#, Swift, Lua, shell, SQL. Registered extensions: .ts, .tsx, .js, .jsx, .mjs, .cjs, .d.ts, .d.mts, .d.cts, .py, .pyi, .go, .rs, .rb, .rake, .gemspec, .php, .php3, .php4, .php5, .phtml, .java, .kt, .kts, .c, .h, .cc, .cp, .cpp, .cxx, .c++, .hh, .hpp, .hxx, .cs, .csx, .swift, .lua, .sh, .bash, .zsh, .ksh, .sql; other extensions return empty. Each symbol includes a hashline-compatible LINE:HASH anchor.",
 				parameters: {
 					type: "object",
 					required: ["path"],

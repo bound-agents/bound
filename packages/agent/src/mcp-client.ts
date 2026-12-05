@@ -1,3 +1,4 @@
+import { createLogger } from "@bound/shared";
 import type {
 	OAuthClientProvider,
 	Prompt,
@@ -92,6 +93,18 @@ export interface ToolResult {
 }
 
 const IMAGE_MIME_PREFIX = "image/";
+
+const logger = createLogger("@bound/agent", "mcp-client");
+
+/** Why a `resources/list` walk stopped before the server ran out of pages. */
+type ResourceListTruncationReason = "repeated_cursor" | "page_limit" | "resource_limit";
+
+/** A `resources/list` inventory plus whether pagination stopped early. */
+export interface ResourceListing {
+	resources: Resource[];
+	truncated: boolean;
+	reason?: ResourceListTruncationReason;
+}
 
 /** Ceiling on resources collected across all `resources/list` pages. */
 const MAX_RESOURCE_INVENTORY = 10_000;
@@ -352,27 +365,61 @@ export class MCPClient {
 	}
 
 	async listResources(): Promise<Resource[]> {
+		return (await this.listResourcesWithStatus()).resources;
+	}
+
+	/**
+	 * Walk every `resources/list` page and report whether the inventory is
+	 * complete. A server may split its inventory across cursors, and a
+	 * first-page-only listing hides the rest of the /mcp mount. A repeated
+	 * cursor (a server looping) or the page/resource ceilings stop the walk;
+	 * either way the result says so and a warning is logged, so a partial
+	 * inventory is never mistaken for the whole one.
+	 */
+	async listResourcesWithStatus(): Promise<ResourceListing> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
-		// Walk every page: a server may split its inventory across cursors, and a
-		// first-page-only listing hides the rest of the /mcp mount. The cursor
-		// guard and ceilings stop a misbehaving server from looping forever.
+		const server = this.serverConfig.name;
 		const resources: Resource[] = [];
 		const seenCursors = new Set<string>();
 		let cursor: string | undefined;
 		for (let page = 0; page < MAX_RESOURCE_PAGES; page++) {
 			const result = await this.client.listResources(cursor ? { cursor } : undefined);
 			resources.push(...result.resources);
-			if (resources.length >= MAX_RESOURCE_INVENTORY) {
-				return resources.slice(0, MAX_RESOURCE_INVENTORY);
-			}
 			const next = result.nextCursor;
-			if (!next || seenCursors.has(next)) break;
+			if (resources.length >= MAX_RESOURCE_INVENTORY) {
+				const overflow = resources.length > MAX_RESOURCE_INVENTORY || Boolean(next);
+				if (!overflow) return { resources, truncated: false };
+				logger.warn("resources/list stopped at the resource ceiling with more pages remaining", {
+					server,
+					limit: MAX_RESOURCE_INVENTORY,
+					pages: page + 1,
+				});
+				return {
+					resources: resources.slice(0, MAX_RESOURCE_INVENTORY),
+					truncated: true,
+					reason: "resource_limit",
+				};
+			}
+			if (!next) return { resources, truncated: false };
+			if (seenCursors.has(next)) {
+				logger.warn("resources/list returned a repeated nextCursor; stopping pagination", {
+					server,
+					cursor: next,
+					pages: page + 1,
+				});
+				return { resources, truncated: true, reason: "repeated_cursor" };
+			}
 			seenCursors.add(next);
 			cursor = next;
 		}
-		return resources;
+		logger.warn("resources/list stopped at the page ceiling with nextCursor still present", {
+			server,
+			limit: MAX_RESOURCE_PAGES,
+			resources: resources.length,
+		});
+		return { resources, truncated: true, reason: "page_limit" };
 	}
 
 	async listPrompts(): Promise<Prompt[]> {
