@@ -166,14 +166,13 @@ jobs:
           else
             expected+=(mxc-sandbox-probe)
           fi
-          for bin in "${expected[@]}"; do
-            test -f "dist/$bin$ext" || { echo "::error::missing dist/$bin$ext"; exit 1; }
-          done
-            expected+=(mxc-sandbox-probe)
-          fi
           case "${{ matrix.target }}" in
             darwin-arm64|linux-arm64) expected+=(unkernel-sandbox-probe) ;;
           esac
+          for bin in "${expected[@]}"; do
+            test -f "dist/$bin$ext" || { echo "::error::missing dist/$bin$ext"; exit 1; }
+          done
+
       # mxc's Linux backend is bubblewrap, which the runner image lacks, and
       # Ubuntu 24.04's AppArmor blocks the unprivileged user namespaces it needs.
       - name: Prepare Linux bubblewrap sandbox
