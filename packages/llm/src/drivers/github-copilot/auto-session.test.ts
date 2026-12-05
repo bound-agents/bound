@@ -22,7 +22,7 @@ function autoFetch(
 }
 
 describe("resolveAutoSession", () => {
-	it("POSTs the truncated prompt and parses session_token + selected model", async () => {
+	it("POSTs the full prompt and parses session_token + selected model", async () => {
 		let seen: Request | undefined;
 		const session = await resolveAutoSession(
 			{
@@ -46,7 +46,7 @@ describe("resolveAutoSession", () => {
 		);
 		expect(seen?.url).toBe(`${apiEndpoint}/auto`);
 		const body = (await seen?.clone().json()) as { prompt: string };
-		expect(body.prompt.length).toBe(4000); // truncated to AUTO_PROMPT_MAX_CHARS
+		expect(body.prompt.length).toBe(10000); // forwarded intact, no client-side clamp
 		expect(session.sessionToken).toBe("sess-xyz");
 		expect(session.selectedModelId).toBe("mai-code-2-flash");
 		expect(session.expiresAt).toBe(2000 * 1000); // seconds → ms

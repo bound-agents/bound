@@ -49,8 +49,10 @@ the precedence-selected model backends config via `toRouterConfig()`, platform c
 never parse config yourself; you observe its *effects* (which models resolve,
 which connectors are up).
 
-`config-reload` exists as an operator command to re-read config without a full
-restart for the subset of fields that support it.
+`boundctl config reload <target>` is the operator command to re-read config without a
+full restart: it validates the target file, then sends `SIGHUP` to the running daemon,
+which reloads `model_backends`, `mcp`, `keyring`, `psk`, `sync`, `platforms`, `network`,
+and `memory` in place. `allowlist` and `sync.crypto_suite` need a restart.
 
 Two kinds of key material exist, and only one is generated:
 
@@ -70,7 +72,7 @@ Two kinds of key material exist, and only one is generated:
 - **Config** (`config/` on host disk, loaded into `AppContext`): operator-owned
   inputs that shape how bound runs. Not in the VFS, not reachable with your file
   tools, strict-schema validated, changed by the operator and (for some fields)
-  `config-reload`.
+  `boundctl config reload`.
 - **`cluster_config` table** (synced): a *different* thing from the `config/`
   files despite the name — it holds runtime cluster state like the platform-leader
   pointer and emergency stop/resume flags, written through the outbox, not loaded

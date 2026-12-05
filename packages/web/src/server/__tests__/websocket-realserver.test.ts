@@ -878,6 +878,27 @@ describe("websocket real-server protocol", () => {
 		expect(blocks[0].type).toBe("image");
 	});
 
+	it("rejects message:send with more than 20 file_ids instead of trimming them", async () => {
+		seedThread(srv.db, "thread-toomany");
+		const c = await connect();
+		const ids = Array.from({ length: 21 }, (_, i) => `f-${i}`);
+		c.send({
+			type: "message:send",
+			thread_id: "thread-toomany",
+			content: "many files",
+			file_ids: ids,
+		});
+		const err = await c.waitFor((f) => f.type === "error", "error frame");
+		expect(err.code).toBe("too_many_attachments");
+		expect(String(err.message)).toContain("20");
+		expect(String(err.message)).toContain("21");
+
+		const rows = srv.db
+			.query("SELECT id FROM messages WHERE thread_id = ?")
+			.all("thread-toomany") as unknown[];
+		expect(rows).toHaveLength(0);
+	});
+
 	it("removes a subscription on thread:unsubscribe so later events are not delivered", async () => {
 		seedThread(srv.db, "thread-unsub");
 		const c = await connect();
