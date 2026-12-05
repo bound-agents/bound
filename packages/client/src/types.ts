@@ -166,8 +166,21 @@ export interface HostStatus {
 	};
 }
 
+/** One `hosts` row as returned by `GET /api/status/network`. */
+export interface NetworkHost {
+	site_id: string;
+	host_name: string;
+	/** Raw `{"suite","pskPeers"}` JSON advertisement; null when the host publishes none. */
+	sync_crypto?: string | null;
+	/** The host's booted sync `crypto_suite`; null when it advertises none. */
+	crypto_suite?: string | null;
+	/** Peer site ids the host holds a pre-shared key for; null when it advertises none. */
+	psk_peers?: string[] | null;
+	[column: string]: unknown;
+}
+
 export interface NetworkStatus {
-	hosts: Record<string, unknown>[];
+	hosts: NetworkHost[];
 	hub: { siteId: string; hostName: string } | null;
 	syncState: Record<string, unknown>[];
 	localSiteId: string;

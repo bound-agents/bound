@@ -163,6 +163,63 @@ describe("NetworkStatus", () => {
 		expect(target.textContent).toContain("DEGRADED");
 	});
 
+	describe("sync crypto (#430)", () => {
+		function cryptoNetwork() {
+			const payload = sampleNetwork() as ReturnType<typeof sampleNetwork> & {
+				hosts: Array<Record<string, unknown>>;
+			};
+			Object.assign(payload.hosts[0], {
+				crypto_suite: "mlkem1024-mldsa87",
+				psk_peers: [HUB_SITE],
+			});
+			Object.assign(payload.hosts[1], {
+				crypto_suite: "mlkem1024-mldsa87",
+				psk_peers: [LOCAL_SITE, PEER_SITE],
+			});
+			// The stale peer advertises nothing (predates #430).
+			return payload;
+		}
+
+		it("renders each host's crypto suite and PSK peers by host name", async () => {
+			const { target } = await mountNetwork(cryptoNetwork());
+			const suites = Array.from(target.querySelectorAll(".crypto-suite")).map((el) =>
+				el.textContent?.trim(),
+			);
+			expect(suites).toEqual(["mlkem1024-mldsa87", "mlkem1024-mldsa87", "unknown"]);
+			const psk = Array.from(target.querySelectorAll(".psk-peers")).map((el) =>
+				el.textContent?.trim(),
+			);
+			expect(psk).toEqual(["hub-node", "local-node, peer-node", "unknown"]);
+		});
+
+		it("shows 'none' for a host that advertises an empty PSK set", async () => {
+			const payload = cryptoNetwork();
+			payload.hosts[0].psk_peers = [];
+			const { target } = await mountNetwork(payload);
+			expect(target.querySelector(".psk-peers")?.textContent?.trim()).toBe("none");
+		});
+
+		it("marks each Sync Mesh peer PSK on/off from the local host's advertisement", async () => {
+			const { target } = await mountNetwork(cryptoNetwork());
+			const rows = Array.from(target.querySelectorAll(".mesh-row")).map((r) => [
+				r.querySelector(".peer")?.textContent,
+				r.querySelector(".mesh-psk")?.textContent?.trim(),
+			]);
+			expect(rows).toEqual([
+				["hub-node", "ON"],
+				["peer-node", "OFF"],
+			]);
+		});
+
+		it("marks Sync Mesh PSK unknown when the local host advertises nothing", async () => {
+			const { target } = await mountNetwork(sampleNetwork());
+			const psk = Array.from(target.querySelectorAll(".mesh-psk")).map((el) =>
+				el.textContent?.trim(),
+			);
+			expect(psk).toEqual(["UNKNOWN", "UNKNOWN"]);
+		});
+	});
+
 	it("shows the error state when the network request fails", async () => {
 		dom.route("GET", "/api/status/network", () => new Response("nope", { status: 500 }));
 		const NetworkStatus = (await import("../../views/NetworkStatus.svelte")).default;

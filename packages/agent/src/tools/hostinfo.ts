@@ -1,4 +1,4 @@
-import { getSyncCryptoStatus } from "@bound/core";
+import { getSyncCryptoStatus, parseSyncCryptoStatus, type SyncCryptoStatus } from "@bound/core";
 import { formatError, HLC_ZERO, parseHlc } from "@bound/shared";
 import { z } from "zod";
 import { getClientSessions } from "../delegation.js";
@@ -18,6 +18,7 @@ interface HostRow {
 	online_at: string | null;
 	modified_at: string;
 	platforms: string | null;
+	sync_crypto: string | null;
 }
 
 const STALE_THRESHOLD_S = 120; // 2 minutes
@@ -103,9 +104,19 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 				}[];
 				const syncByPeer = new Map(syncStates.map((s) => [s.peer_site_id, s]));
 
-				// #427: the local daemon's booted sync crypto (membership only, never
-				// key material). Absent until the daemon records it at boot.
-				const crypto = getSyncCryptoStatus(ctx.db);
+				// #430: every host advertises its booted sync crypto on its synced
+				// hosts row (membership only, never key material). The local node
+				// prefers its own host_meta record (#427), which is current even
+				// before the hosts-row update has been written.
+				const advertised = new Map<string, SyncCryptoStatus | null>(
+					hosts.map((h) => [h.site_id, parseSyncCryptoStatus(h.sync_crypto)]),
+				);
+				const crypto =
+					getSyncCryptoStatus(ctx.db) ??
+					(localSiteId ? (advertised.get(localSiteId) ?? null) : null);
+				if (localSiteId && crypto) advertised.set(localSiteId, crypto);
+				const hostNameOf = (id: string): string =>
+					hosts.find((h) => h.site_id === id)?.host_name ?? id;
 				const pskPeers = new Set(crypto?.pskPeers ?? []);
 				const pskLabel = (peerSiteId: string): string =>
 					crypto ? (pskPeers.has(peerSiteId) ? "psk on" : "psk off") : "psk unknown";
@@ -211,6 +222,37 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 				lines.push(`Sync crypto: ${crypto?.suite ?? "unknown"}`);
 				lines.push("");
 
+				// A PSK is mixed into both ends' key schedule, so a pair where only
+				// one side holds a key for the other cannot complete a handshake.
+				// Only flag pairs where both hosts advertise a status.
+				const pskMismatches: string[] = [];
+				const suiteMismatches = new Set<string>();
+				for (const [a, aStatus] of advertised) {
+					if (!aStatus) continue;
+					for (const [b, bStatus] of advertised) {
+						if (!bStatus || a >= b) continue;
+						const aHas = aStatus.pskPeers.includes(b);
+						const bHas = bStatus.pskPeers.includes(a);
+						if (aHas !== bHas) {
+							const [holder, missing] = aHas ? [a, b] : [b, a];
+							pskMismatches.push(
+								`${hostNameOf(holder)} has a PSK for ${hostNameOf(missing)}, but not the reverse`,
+							);
+						}
+						if (aStatus.suite !== bStatus.suite) {
+							suiteMismatches.add(
+								`${hostNameOf(a)}=${aStatus.suite} vs ${hostNameOf(b)}=${bStatus.suite}`,
+							);
+						}
+					}
+				}
+				if (pskMismatches.length > 0 || suiteMismatches.size > 0) {
+					lines.push("⚠ Sync crypto mismatches:");
+					for (const m of suiteMismatches) lines.push(`  suite: ${m}`);
+					for (const m of pskMismatches) lines.push(`  psk: ${m}`);
+					lines.push("");
+				}
+
 				// Model distribution
 				if (clusterModels.size > 0) {
 					lines.push("Models:");
@@ -302,7 +344,12 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 					if (host.commit_hash) lines.push(`  commit:      ${host.commit_hash}`);
 					if (host.version) lines.push(`  version:     ${host.version}`);
 					if (host.sync_url) lines.push(`  sync_url:    ${host.sync_url}`);
-					if (isLocal && crypto) lines.push(`  crypto:      ${crypto.suite}`);
+					const hostCrypto = advertised.get(host.site_id) ?? null;
+					if (hostCrypto) {
+						lines.push(`  crypto:      ${hostCrypto.suite}`);
+						const peers = hostCrypto.pskPeers.map(hostNameOf).sort((x, y) => x.localeCompare(y));
+						lines.push(`  psk peers:   ${peers.length > 0 ? peers.join(", ") : "none"}`);
+					}
 
 					// Display parsed model IDs instead of raw JSON
 					if (host.models) {

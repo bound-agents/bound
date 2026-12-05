@@ -32,6 +32,31 @@ export interface SyncCryptoStatus {
 }
 
 /**
+ * Canonical JSON encoding of a sync crypto status: `{suite, pskPeers}` with the
+ * peer site ids sorted, so an unchanged status always serializes to the same
+ * bytes. Shared by the local `host_meta` record and the synced
+ * `hosts.sync_crypto` advertisement (#430).
+ */
+export function serializeSyncCryptoStatus(status: SyncCryptoStatus): string {
+	return JSON.stringify({ suite: status.suite, pskPeers: [...status.pskPeers].sort() });
+}
+
+/** Parse a serialized sync crypto status; null when absent or malformed. */
+export function parseSyncCryptoStatus(raw: string | null | undefined): SyncCryptoStatus | null {
+	if (!raw) return null;
+	try {
+		const parsed = JSON.parse(raw) as { suite?: unknown; pskPeers?: unknown } | null;
+		if (!parsed || typeof parsed.suite !== "string" || !Array.isArray(parsed.pskPeers)) {
+			return null;
+		}
+		const pskPeers = parsed.pskPeers.filter((p): p is string => typeof p === "string");
+		return { suite: parsed.suite, pskPeers };
+	} catch {
+		return null;
+	}
+}
+
+/**
  * Record (or clear, with `null`) the booted sync crypto status. `host_meta` is
  * local and unsynced, so the write skips the change-log outbox.
  */
@@ -40,25 +65,15 @@ export function setSyncCryptoStatus(db: Database, status: SyncCryptoStatus | nul
 		db.run("DELETE FROM host_meta WHERE key = ?", [SYNC_CRYPTO_STATUS_KEY]);
 		return;
 	}
-	const value = JSON.stringify({ suite: status.suite, pskPeers: [...status.pskPeers].sort() });
 	db.run("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)", [
 		SYNC_CRYPTO_STATUS_KEY,
-		value,
+		serializeSyncCryptoStatus(status),
 	]);
 }
 
 /** The recorded sync crypto status, or null when none was recorded or it is malformed. */
 export function getSyncCryptoStatus(db: Database): SyncCryptoStatus | null {
-	const raw = getHostMetaValue(db, SYNC_CRYPTO_STATUS_KEY);
-	if (!raw) return null;
-	try {
-		const parsed = JSON.parse(raw) as { suite?: unknown; pskPeers?: unknown };
-		if (typeof parsed.suite !== "string" || !Array.isArray(parsed.pskPeers)) return null;
-		const pskPeers = parsed.pskPeers.filter((p): p is string => typeof p === "string");
-		return { suite: parsed.suite, pskPeers };
-	} catch {
-		return null;
-	}
+	return parseSyncCryptoStatus(getHostMetaValue(db, SYNC_CRYPTO_STATUS_KEY));
 }
 
 /** Returns the persisted `site_id`, minting and storing one on first boot. */

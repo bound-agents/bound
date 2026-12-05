@@ -155,6 +155,7 @@ export const BOUND_TABLE_COLUMNS = {
 		online_at: "text?",
 		modified_at: "text",
 		platforms: "text?",
+		sync_crypto: "text?",
 		deleted: "integer?",
 	},
 	local_flags: {

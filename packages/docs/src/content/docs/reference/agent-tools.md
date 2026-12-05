@@ -24,7 +24,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `advisory` | Creates and manages operational advisories. |
 | `notify` | Sends a user-facing notification through an available interface. |
 | `archive` | Archives a thread to long-term storage. |
-| `hostinfo` | Displays registered-host and capability information, including the local node's booted sync crypto suite and, for each sync peer, whether a pre-shared key protects it (`psk on` / `psk off`; never key material). |
+| `hostinfo` | Displays registered-host and capability information, including the local node's booted sync crypto suite and, for each sync peer, whether a pre-shared key protects it (`psk on` / `psk off`; never key material). Each node block also shows the suite and PSK peers that host advertises on its synced `hosts` row (`crypto:` / `psk peers:`), and a **Sync crypto mismatches** section flags host pairs whose suites differ or where only one side holds a pre-shared key for the other, which cannot complete a handshake. |
 | `connector` | Manages connector access when platform connectors make it available. `channels` returns each event's `delivery` and `payloadSchema`; `attach` accepts an optional `delivery_mode`. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
 | `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Work orchestration with Yards](/bound/guides/orchestrate-with-yard/). |

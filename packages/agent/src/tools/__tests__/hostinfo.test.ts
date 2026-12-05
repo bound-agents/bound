@@ -368,6 +368,59 @@ describe("hostinfo tool", () => {
 			expect(result).toMatch(/peer-plain \([^)]*psk off\)/);
 		});
 
+		function advertise(site: string, suite: string, pskPeers: string[]): void {
+			db.prepare("UPDATE hosts SET sync_crypto = ? WHERE site_id = ?").run(
+				JSON.stringify({ suite, pskPeers }),
+				site,
+			);
+		}
+
+		it("renders remote hosts' advertised suite and PSK peers (#430)", async () => {
+			seedMesh();
+			setSyncCryptoStatus(db, { suite: "mlkem1024-mldsa87", pskPeers: ["peer-on"] });
+			advertise("peer-on", "mlkem1024-mldsa87", [siteId]);
+			const result = await run();
+
+			expect(result).toMatch(
+				/Host: peer-protected[\s\S]*?crypto: {6}mlkem1024-mldsa87\n {2}psk peers: {3}local-node/,
+			);
+			expect(result).toMatch(/Host: local-node[\s\S]*?psk peers: {3}peer-protected/);
+			// peer-plain advertises nothing: no crypto line in its block.
+			const plainBlock = (result.split("Host: peer-plain")[1] ?? "").split("Host: ")[0];
+			expect(plainBlock).not.toContain("crypto:");
+			expect(result).not.toContain("mismatches");
+		});
+
+		it("falls back to the local hosts-row advertisement when host_meta has none", async () => {
+			seedMesh();
+			advertise(siteId, "mlkem1024-mldsa87", []);
+			const result = await run();
+
+			expect(result).toContain("Sync crypto: mlkem1024-mldsa87");
+			expect(result).toMatch(/peer-plain \([^)]*psk off\)/);
+			expect(result).toMatch(/Host: local-node[\s\S]*?psk peers: {3}none/);
+		});
+
+		it("flags a one-sided PSK pair, which cannot complete a handshake", async () => {
+			seedMesh();
+			setSyncCryptoStatus(db, { suite: "mlkem1024-mldsa87", pskPeers: ["peer-on"] });
+			advertise("peer-on", "mlkem1024-mldsa87", []);
+			const result = await run();
+
+			expect(result).toContain("⚠ Sync crypto mismatches:");
+			expect(result).toContain("psk: local-node has a PSK for peer-protected, but not the reverse");
+		});
+
+		it("never renders key material from the advertisement", async () => {
+			seedMesh();
+			db.prepare("UPDATE hosts SET sync_crypto = ? WHERE site_id = ?").run(
+				JSON.stringify({ suite: "mlkem1024-mldsa87", pskPeers: [], psk: "SECRET-KEY" }),
+				"peer-on",
+			);
+			const result = await run();
+			expect(result).not.toContain("SECRET-KEY");
+		});
+
 		it("reports unknown when the daemon has not recorded its crypto status", async () => {
 			seedMesh();
 			const result = await run();

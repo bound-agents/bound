@@ -10,12 +10,7 @@ import { rmSync } from "node:fs";
 import type { MCPServerConfig } from "@bound/agent";
 import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import {
-	listModelAliases,
-	setSyncCryptoStatus,
-	startHostHeartbeat,
-	ThreadExecutor,
-} from "@bound/core";
+import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
 import { HandshakeCloseCode } from "@bound/sync";
@@ -42,6 +37,7 @@ import { initSandbox } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
 import { initServer } from "./server.js";
 import { initSync } from "./sync.js";
+import { publishSyncCryptoStatus } from "./sync-crypto-status.js";
 import { createWsTransportHolderStubs, wireWsTransportHolder } from "./wire-ws-transport-holder.js";
 
 /**
@@ -282,11 +278,13 @@ async function bootNode(
 	// operator configured that fails to load is fatal rather than silently dropped.
 	const dataDir = resolveDataDir(configDir);
 	const loadPsks = () => resolvePeerPsks(appContext, dataDir, hubSiteId);
-	// #427: record the booted suite and PSK-protected peers (membership only, never
-	// key material) in local host_meta so boundctl sync-status and hostinfo can read it.
+	// #427/#430: record the booted suite and PSK-protected peers (membership only,
+	// never key material) in local host_meta for boundctl sync-status, and advertise
+	// it on the synced hosts row so every node's hostinfo and Network page see it.
 	const recordSyncCryptoStatus = () =>
-		setSyncCryptoStatus(
+		publishSyncCryptoStatus(
 			appContext.db,
+			appContext.siteId,
 			keyManager ? { suite: keyManager.suite.id, pskPeers: keyManager.getPskPeerIds() } : null,
 		);
 	if (keyManager) {
