@@ -385,9 +385,28 @@ jobs:
         shell: bash
         run: bun install --frozen-lockfile
 
+      # #429: tree-sitter-kotlin ships no win32-x64 prebuild. Stage the
+      # postinstall node-gyp build into prebuilds/win32-x64 (PE x86-64 audit)
+      # so the compile embeds it, exactly as the release job does.
+      - name: Audit and stage Tree-sitter native addons
+        shell: bash
+        run: bun run scripts/tree-sitter-native-staging.ts
+
       - name: Build compiled binaries
         shell: bash
         run: bun run build
+
+      # Loads and parses with every grammar (Kotlin included) from the compiled
+      # probe, with no node_modules and a bare environment.
+      - name: Smoke-test compiled Tree-sitter native addons
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          exe="$GITHUB_WORKSPACE/dist/tree-sitter-native-probe.exe"
+          test -f "$exe" || { echo "::error::missing dist/tree-sitter-native-probe.exe"; exit 1; }
+          env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$exe"
 
       - name: Smoke-test --version and --help on compiled binaries
         shell: bash
