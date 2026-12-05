@@ -239,7 +239,13 @@ interface SandboxConfig {
   memoryThresholdBytes?: number;
   allowedUrlPrefixes?: string[];
   executor?: "just-bash" | "unkernel"; // default "just-bash"
-  unkernel?: { memoryMiB?: number; timeoutMs?: number; maxOutputBytes?: number; worker?: boolean };
+  unkernel?: {
+    memoryMiB?: number;
+    timeoutMs?: number;
+    idleTimeoutMs?: number; // default 300000; 0 = stop after every command
+    maxOutputBytes?: number;
+    worker?: boolean;
+  };
 }
 
 interface Sandbox {
@@ -307,12 +313,20 @@ const result = await persistWorkspaceChanges(
 
 `createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. just-bash remains the default and keeps serving `bash`, the MCP bridge commands, and the native file tools; nothing routes to the unkernel executor unless a caller invokes `linuxExecutor.exec()`.
 
-`exec(command, { cwd, env, stdin, timeoutMs, signal })` resolves with `{ stdout, stderr, exitCode, timedOut, aborted }`. Each call:
+`exec(command, { cwd, env, stdin, timeoutMs, signal })` resolves with `{ stdout, stderr, exitCode, timedOut, aborted }`. The executor keeps one warm VM across calls:
 
-1. Stages the ClusterFs `/home/user` and `/tmp` trees (files, directories, symlinks, exact bytes) into fresh in-memory filesystems.
-2. Boots a fresh kernel on a worker thread and mounts those filesystems over 9p. `/home/user` mounts in place; the guest's `/tmp` is already a tmpfs mount point, so the synced tree mounts at `/run/bound/tmp` and a prelude bind-mounts it over `/tmp` before entering `cwd` (default `/home/user`).
-3. Runs `sh -c <command>` in the base system bundled inside `unkernel.wasm` (busybox plus unkernel's tools; no distro image is downloaded).
-4. Stops the VM and writes the guest's final tree back into the ClusterFs through its ordinary mutators: only changed paths are written, removed paths are `rm`'d, and an untouched tree leaves the ClusterFs mutation version unchanged.
+1. The first `exec()` stages the ClusterFs `/home/user` and `/tmp` trees (files, directories, symlinks, exact bytes) into in-memory filesystems (unkernel `MemoryFs`) and boots a kernel on a worker thread with those filesystems mounted over 9p. `/home/user` mounts in place; the guest's `/tmp` is already a tmpfs mount point, so the synced tree mounts at `/run/bound/tmp` and a prelude bind-mounts it over `/tmp` (once per VM; the prelude checks `/proc/mounts` first) before entering `cwd` (default `/home/user`).
+2. Each command runs as `sh -c <command>` in the base system bundled inside `unkernel.wasm` (busybox plus unkernel's tools; no distro image is downloaded). Later calls reuse the running VM: a warm command costs a few milliseconds instead of a 150–550 ms boot.
+3. Before a warm command, the executor walks the ClusterFs roots and applies only the paths that differ from the manifest the guest and ClusterFs last shared (`syncHostTreeIntoGuest`). The guest mounts use `cache=loose` with `metatimeout=1000`, so a file the host replaced can still read stale bytes from the guest page cache; when the sync applied anything, the prelude runs `echo 3 > /proc/sys/vm/drop_caches` first, and the command always sees the host's latest writes.
+4. After a command, each mount whose `MemoryFs.onChange` fired is written back into the ClusterFs through its ordinary mutators: only changed paths are written, removed paths are `rm`'d, and an untouched tree leaves the ClusterFs mutation version unchanged.
+
+Calls are serialized through one queue, so two commands never share the VM concurrently, and idle teardown and `dispose()` wait behind a running command. A signal that aborts while its call is still queued returns `aborted` without running. A warm VM is stopped and its last changes are written back when:
+
+- it has been idle for `idleTimeoutMs` (default 5 minutes; `0` stops it after every command). The idle timer is unref'd. A running VM does keep the process alive, so a long-lived owner calls `dispose()` on shutdown.
+- `dispose()` is called. The executor stays usable; the next `exec()` boots a new VM.
+- a command times out, is aborted, or fails to start (exit 126), or the VM exits on its own (exit 126, `the VM exited unexpectedly`). A wedged or dead VM is never reused; the next `exec()` boots fresh.
+
+State in the guest outside the synced mounts (processes started in the background, files under other paths, kernel tunables) persists until the VM is stopped. `bootCount` and `warm` report the lifecycle.
 
 Because write-back uses the same ClusterFs the agent loop snapshots, guest writes reach the `files` table through the unchanged `snapshotWorkspace` → `persistWorkspaceChanges` path, with OCC conflict detection, `BEGIN IMMEDIATE`, and post-commit `file:changed` events (invariant #5). Only the ClusterFs is ever mounted: no host path reaches the guest, and unkernel's `nodeFs()` adapter is not used.
 
@@ -322,7 +336,7 @@ Containment:
 |---|---|
 | Network | Default deny: `net` is never passed, so the guest has only `lo` |
 | Memory | Fixed per boot: `memoryMiB` default 256, bounded to [64, 4096]; one CPU, no memory fallback |
-| Wall clock | Per-command watchdog (`timeoutMs`, default 60 s) covering boot and the command; on expiry `stop()` terminates the kernel's worker thread and the result has `timedOut: true`, exit code 124 |
+| Wall clock | Per-command watchdog (`timeoutMs`, default 60 s) covering boot, the host sync, and the command; on expiry `stop()` terminates the kernel's worker thread and the result has `timedOut: true`, exit code 124 |
 | Cancellation | An aborted `signal` tears the VM down the same way; exit code 130 |
 | Output | `maxOutputBytes` (default 8 MiB) per stream; beyond it the guest program is killed |
 | Devices | No disks, display, sound, USB, serial, or host commands; JIT off |

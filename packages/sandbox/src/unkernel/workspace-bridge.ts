@@ -1,11 +1,15 @@
 /**
- * Copy-in / copy-out bridge between Bound's `ClusterFs` and the unkernel
- * guest's 9p mounts.
+ * Bridge between Bound's `ClusterFs` and the unkernel guest's 9p mounts.
  *
- * Each exec stages `/home/user` and `/tmp` from the ClusterFs into fresh
- * in-memory guest filesystems, then writes the guest's final tree back into
- * the ClusterFs. Only the ClusterFs is ever mounted: the guest never sees a
- * host path, and unkernel's `nodeFs()` adapter is not used.
+ * `/home/user` and `/tmp` are served to the guest from in-memory guest
+ * filesystems (unkernel `MemoryFs`). A freshly booted VM gets the full
+ * ClusterFs subtree staged into them ({@link stageTreeIntoGuest}). A warm VM
+ * keeps its mounts across commands: before each command only the paths the
+ * host changed since the last sync are applied to the guest
+ * ({@link syncHostTreeIntoGuest}), and after it only the paths the guest
+ * changed are written back ({@link writeGuestTreeBack}). Only the ClusterFs
+ * is ever mounted: the guest never sees a host path, and unkernel's
+ * `nodeFs()` adapter is not used.
  *
  * Write-back goes through the ClusterFs's ordinary mutators, so the agent
  * loop's pre/post `snapshotWorkspace` diff and `persistWorkspaceChanges` see
@@ -23,13 +27,14 @@ export interface GuestTreeFs {
 	mkdirp(path: string, opts?: { mode?: number }): void;
 	writeLink(path: string, target: string): void;
 	readlink(path: string): string;
+	rm(path: string, opts?: { recursive?: boolean; force?: boolean }): void;
 	list(path?: string): string[];
 	stat(path: string): { type: "file" | "dir" | "symlink"; mode?: number } | undefined;
 }
 
 type Entry =
-	| { kind: "dir" }
-	| { kind: "file"; hash: string; bytes?: Uint8Array }
+	| { kind: "dir"; mode?: number }
+	| { kind: "file"; hash: string; bytes?: Uint8Array; mode?: number }
 	| { kind: "symlink"; target: string };
 
 /** Relative path (leading `/`, root = `/`) → entry signature. */
@@ -48,14 +53,10 @@ function childRel(parent: string, name: string): string {
 }
 
 /**
- * Copy the ClusterFs subtree at `root` into `guest`, returning the manifest
- * the write-back diffs against. A missing root stages an empty tree.
+ * Read the ClusterFs subtree at `root`, file bytes included. A missing root
+ * reads as an empty manifest (no `/` entry).
  */
-export async function stageTreeIntoGuest(
-	fs: IFileSystem,
-	root: string,
-	guest: GuestTreeFs,
-): Promise<TreeManifest> {
+async function readHostTree(fs: IFileSystem, root: string): Promise<TreeManifest> {
 	const manifest: TreeManifest = new Map();
 	if (!(await fs.exists(root))) return manifest;
 	manifest.set("/", { kind: "dir" });
@@ -67,22 +68,126 @@ export async function stageTreeIntoGuest(
 			const childAbs = join(root, childPath);
 			const st = await fs.lstat(childAbs);
 			if (st.isSymbolicLink) {
-				const target = await fs.readlink(childAbs);
-				guest.writeLink(childPath, target);
-				manifest.set(childPath, { kind: "symlink", target });
+				manifest.set(childPath, { kind: "symlink", target: await fs.readlink(childAbs) });
 			} else if (st.isDirectory) {
-				guest.mkdirp(childPath, { mode: st.mode & 0o7777 });
-				manifest.set(childPath, { kind: "dir" });
+				manifest.set(childPath, { kind: "dir", mode: st.mode & 0o7777 });
 				await walk(childPath);
 			} else if (st.isFile) {
 				const bytes = await fs.readFileBuffer(childAbs);
-				guest.writeFile(childPath, bytes, { mode: st.mode & 0o7777 });
-				manifest.set(childPath, { kind: "file", hash: hashBytes(bytes) });
+				manifest.set(childPath, {
+					kind: "file",
+					hash: hashBytes(bytes),
+					bytes,
+					mode: st.mode & 0o7777,
+				});
 			}
 		}
 	};
 	await walk("/");
 	return manifest;
+}
+
+/** A manifest without file bytes: what a sync keeps between commands. */
+function withoutBytes(manifest: TreeManifest): TreeManifest {
+	const out: TreeManifest = new Map();
+	for (const [rel, entry] of manifest) {
+		out.set(rel, entry.kind === "file" ? { kind: "file", hash: entry.hash } : entry);
+	}
+	return out;
+}
+
+function sameEntry(a: Entry, b: Entry): boolean {
+	if (a.kind !== b.kind) return false;
+	if (a.kind === "file" && b.kind === "file") return a.hash === b.hash;
+	if (a.kind === "symlink" && b.kind === "symlink") return a.target === b.target;
+	return true;
+}
+
+interface TreeDiff {
+	/** Paths to remove, deepest first, none beneath another removed path. */
+	remove: string[];
+	/** Entries to create or replace, shallowest first. */
+	write: Array<[string, Entry]>;
+}
+
+/** What turns `before` into `after`; a kind change is a removal plus a creation. */
+function diffTrees(before: TreeManifest, after: TreeManifest): TreeDiff {
+	const removed = [...before.entries()]
+		.filter(([rel, entry]) => {
+			if (rel === "/") return false;
+			const next = after.get(rel);
+			return next === undefined || next.kind !== entry.kind;
+		})
+		.map(([rel]) => rel)
+		.sort((a, b) => b.length - a.length);
+	const removedSet = new Set(removed);
+	const remove = removed.filter(
+		(rel) => !removed.some((other) => other !== rel && rel.startsWith(`${other}/`)),
+	);
+	const write = [...after.entries()]
+		.filter(([rel, entry]) => {
+			const prev = before.get(rel);
+			return prev === undefined || !sameEntry(prev, entry) || removedSet.has(rel);
+		})
+		.sort(([a], [b]) => a.length - b.length || a.localeCompare(b));
+	return { remove, write };
+}
+
+function applyToGuest(guest: GuestTreeFs, before: TreeManifest, diff: TreeDiff): number {
+	for (const rel of diff.remove) guest.rm(rel, { recursive: true, force: true });
+	for (const [rel, entry] of diff.write) {
+		if (rel === "/") continue;
+		if (entry.kind === "dir") {
+			guest.mkdirp(rel, entry.mode === undefined ? undefined : { mode: entry.mode });
+		} else if (entry.kind === "symlink") {
+			if (before.get(rel)?.kind === "symlink") guest.rm(rel, { force: true });
+			guest.writeLink(rel, entry.target);
+		} else if (entry.bytes) {
+			guest.writeFile(
+				rel,
+				entry.bytes,
+				entry.mode === undefined ? undefined : { mode: entry.mode },
+			);
+		}
+	}
+	return diff.remove.length + diff.write.filter(([rel]) => rel !== "/").length;
+}
+
+/**
+ * Copy the ClusterFs subtree at `root` into an empty `guest`, returning the
+ * manifest later syncs diff against. A missing root stages an empty tree.
+ */
+export async function stageTreeIntoGuest(
+	fs: IFileSystem,
+	root: string,
+	guest: GuestTreeFs,
+): Promise<TreeManifest> {
+	const host = await readHostTree(fs, root);
+	applyToGuest(guest, new Map(), diffTrees(new Map(), host));
+	return withoutBytes(host);
+}
+
+export interface HostSyncResult {
+	/** The manifest guest and ClusterFs now share. */
+	synced: TreeManifest;
+	/** How many guest paths were removed, created, or replaced. */
+	applied: number;
+}
+
+/**
+ * Bring a warm guest tree up to date with the ClusterFs: `synced` is what the
+ * two held in common after the previous command, and only the paths the host
+ * changed since then are touched in `guest`.
+ */
+export async function syncHostTreeIntoGuest(
+	fs: IFileSystem,
+	root: string,
+	guest: GuestTreeFs,
+	synced: TreeManifest,
+): Promise<HostSyncResult> {
+	const host = await readHostTree(fs, root);
+	const applied = applyToGuest(guest, synced, diffTrees(synced, host));
+	return { synced: withoutBytes(host), applied };
 }
 
 /** Read the guest tree's final state. */
@@ -108,23 +213,19 @@ export function readGuestTree(guest: GuestTreeFs): TreeManifest {
 	return manifest;
 }
 
-function sameEntry(a: Entry, b: Entry): boolean {
-	if (a.kind !== b.kind) return false;
-	if (a.kind === "file" && b.kind === "file") return a.hash === b.hash;
-	if (a.kind === "symlink" && b.kind === "symlink") return a.target === b.target;
-	return true;
-}
-
 export interface WriteBackSummary {
 	written: string[];
 	removed: string[];
+	/** `after` without file bytes: the manifest the next host sync diffs against. */
+	synced: TreeManifest;
 }
 
 /**
- * Apply the difference between `before` (what was staged) and `after` (the
- * guest's final tree) to the ClusterFs subtree at `root`. Unchanged paths are
- * not touched, so a command that only reads leaves the ClusterFs mutation
- * version (and the agent loop's snapshot cache) where it was.
+ * Apply the difference between `before` (what guest and ClusterFs last held
+ * in common) and `after` (the guest's tree now) to the ClusterFs subtree at
+ * `root`. Unchanged paths are not touched, so a command that only reads
+ * leaves the ClusterFs mutation version (and the agent loop's snapshot
+ * cache) where it was.
  */
 export async function writeGuestTreeBack(
 	fs: IFileSystem,
@@ -134,35 +235,18 @@ export async function writeGuestTreeBack(
 ): Promise<WriteBackSummary> {
 	const written: string[] = [];
 	const removed: string[] = [];
+	const diff = diffTrees(before, after);
 
-	// Removals first, deepest paths first; a kind change counts as a removal
-	// followed by a creation.
-	const toRemove = [...before.entries()]
-		.filter(([rel, entry]) => {
-			if (rel === "/") return false;
-			const next = after.get(rel);
-			return next === undefined || next.kind !== entry.kind;
-		})
-		.map(([rel]) => rel)
-		.sort((a, b) => b.length - a.length);
-	for (const rel of toRemove) {
-		const parentGone = toRemove.some((other) => other !== rel && rel.startsWith(`${other}/`));
-		if (parentGone) continue;
+	for (const rel of diff.remove) {
 		await fs.rm(join(root, rel), { recursive: true, force: true });
 		removed.push(join(root, rel));
 	}
-
-	const toWrite = [...after.entries()]
-		.filter(([rel, entry]) => {
-			const prev = before.get(rel);
-			return prev === undefined || !sameEntry(prev, entry) || toRemove.includes(rel);
-		})
-		.sort(([a], [b]) => a.length - b.length || a.localeCompare(b));
-	for (const [rel, entry] of toWrite) {
+	for (const [rel, entry] of diff.write) {
 		const abs = join(root, rel);
 		if (entry.kind === "dir") {
 			await fs.mkdir(abs, { recursive: true });
 		} else if (entry.kind === "symlink") {
+			if (before.get(rel)?.kind === "symlink") await fs.rm(abs, { force: true });
 			await fs.symlink(entry.target, abs);
 			written.push(abs);
 		} else if (entry.bytes) {
@@ -170,5 +254,5 @@ export async function writeGuestTreeBack(
 			written.push(abs);
 		}
 	}
-	return { written, removed };
+	return { written, removed, synced: withoutBytes(after) };
 }

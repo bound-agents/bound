@@ -4,9 +4,24 @@
  *
  * just-bash stays Bound's default shell. This executor is a separate,
  * explicitly selected backend (`createSandbox({ executor: "unkernel" })`) that
- * runs a command in a real Linux guest. Each `exec()` boots a fresh kernel,
- * stages `/home/user` and `/tmp` from the ClusterFs, runs the command, writes
- * the guest's tree back, and tears the VM down.
+ * runs a command in a real Linux guest.
+ *
+ * Warm VM lifecycle:
+ * - The first `exec()` boots one kernel and stages `/home/user` and `/tmp`
+ *   from the ClusterFs into in-memory 9p mounts. Later `exec()` calls reuse
+ *   that VM (a few ms each instead of a cold boot).
+ * - Calls are serialized: one command runs on the VM at a time, and idle
+ *   teardown and `dispose()` queue behind a running command.
+ * - Before each warm command, only the paths the host changed since the last
+ *   sync are applied to the guest mounts; when anything was applied, the
+ *   guest drops its 9p dentry/inode/page caches so the command reads the new
+ *   bytes rather than the mount's cached copy (`cache=loose`,
+ *   `metatimeout=1000`). After the command, only the paths the guest changed
+ *   are written back to the ClusterFs.
+ * - An idle VM is stopped after `idleTimeoutMs` (unref'd timer) and the next
+ *   `exec()` boots a fresh one. `dispose()` stops it explicitly.
+ * - A command that times out, is aborted, or fails to run, and a VM that
+ *   exits on its own, tears the VM down; the next `exec()` boots fresh.
  *
  * Containment:
  * - No network device: `net` is never passed, so the guest has only `lo`.
@@ -28,11 +43,12 @@ import {
 	type GuestTreeFs,
 	readGuestTree,
 	stageTreeIntoGuest,
+	syncHostTreeIntoGuest,
 	type TreeManifest,
 	writeGuestTreeBack,
 } from "./workspace-bridge";
 
-/** ClusterFs subtrees synced into and out of the guest on every exec. */
+/** ClusterFs subtrees mounted into the guest and kept in sync with it. */
 const UNKERNEL_SYNCED_ROOTS = ["/home/user", "/tmp"] as const;
 
 /**
@@ -47,11 +63,14 @@ function guestMountPoint(root: (typeof UNKERNEL_SYNCED_ROOTS)[number]): string {
 }
 
 /**
- * Runs as `sh -c GUEST_PRELUDE sh <command> <cwd>`: bind the synced `/tmp`
- * over the guest tmpfs, enter the working directory (after the bind, so a
- * cwd under `/tmp` sees the synced tree), then run the command.
+ * Runs as `sh -c GUEST_PRELUDE sh <command> <cwd> <host-changed>`: bind the
+ * synced `/tmp` over the guest tmpfs unless an earlier command on this VM
+ * already did, drop the guest's file caches when the host changed the
+ * mounts since the last command, enter the working directory (after the
+ * bind, so a cwd under `/tmp` sees the synced tree), then run the command.
  */
-const GUEST_PRELUDE = `mount -o bind ${TMP_STAGING_MOUNT} /tmp || exit 125
+const GUEST_PRELUDE = `grep -qs '^[^ ]* /tmp 9p ' /proc/mounts || mount -o bind ${TMP_STAGING_MOUNT} /tmp || exit 125
+[ "$3" = 1 ] && echo 3 > /proc/sys/vm/drop_caches
 cd "$2" || exit 1
 exec sh -c "$1"`;
 
@@ -59,7 +78,9 @@ const UNKERNEL_DEFAULT_MEMORY_MIB = 256;
 const UNKERNEL_MIN_MEMORY_MIB = 64;
 const UNKERNEL_MAX_MEMORY_MIB = 4096;
 const UNKERNEL_DEFAULT_TIMEOUT_MS = 60_000;
+const UNKERNEL_DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const UNKERNEL_DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 /** Exit status of a command the watchdog killed (matches coreutils `timeout`). */
 export const UNKERNEL_TIMEOUT_EXIT_CODE = 124;
 /** Exit status of a command cancelled through its AbortSignal. */
@@ -105,6 +126,12 @@ export interface UnkernelExecutorOptions {
 	memoryMiB?: number;
 	/** Default per-command wall-clock limit in ms. Default 60000. */
 	timeoutMs?: number;
+	/**
+	 * How long a warm VM may sit idle before it is stopped, in ms; the next
+	 * `exec()` boots a fresh one. `0` stops the VM after every command.
+	 * Default 300000 (5 minutes). The timer is unref'd.
+	 */
+	idleTimeoutMs?: number;
 	/** Most bytes each of stdout and stderr may hold before the guest program is killed. Default 8 MiB. */
 	maxOutputBytes?: number;
 	/** Run the kernel on a worker thread (default true; the watchdog relies on it to kill a livelocked guest). */
@@ -148,7 +175,19 @@ export interface UnkernelExecutor {
 	readonly network: "deny";
 	readonly memoryMiB: number;
 	readonly timeoutMs: number;
+	readonly idleTimeoutMs: number;
+	/** How many VMs this executor has booted. */
+	readonly bootCount: number;
+	/** Whether a warm VM is running now. */
+	readonly warm: boolean;
 	exec(command: string, options?: UnkernelExecOptions): Promise<UnkernelExecResult>;
+	/**
+	 * Stop the warm VM, if any, after the running command (if any) finishes,
+	 * writing the guest's last changes back to the ClusterFs. A later `exec()`
+	 * boots a fresh VM. A running VM keeps the host process alive, so
+	 * long-lived owners call this on shutdown.
+	 */
+	dispose(): Promise<void>;
 }
 
 type UnkernelModule = typeof import("unkernel");
@@ -187,6 +226,36 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+type GuestMemoryFs = InstanceType<UnkernelModule["MemoryFs"]>;
+
+interface WarmMount {
+	root: string;
+	guest: GuestMemoryFs & GuestTreeFs;
+	/** What guest and ClusterFs held in common after the last sync. */
+	synced: TreeManifest;
+	/** The guest changed this mount since the last write-back. */
+	dirty: boolean;
+	unsubscribe: () => void;
+}
+
+interface WarmVm {
+	vm: KernelHandle;
+	mounts: WarmMount[];
+	/** Settles with an error outcome if the VM exits while not being stopped. */
+	died: Promise<Outcome>;
+	dead: boolean;
+	stopping: boolean;
+}
+
+function stopQuietly(vm: KernelHandle): void {
+	try {
+		const stopped = vm.stop() as unknown;
+		if (stopped instanceof Promise) stopped.catch(() => {});
+	} catch {
+		// A VM that already exited may refuse stop(); nothing is left to reclaim.
+	}
+}
+
 export function createUnkernelExecutor(options: UnkernelExecutorOptions): UnkernelExecutor {
 	const support = checkUnkernelSupport(options.platform, options.arch);
 	const memoryMiB = validatePositiveInt(
@@ -199,7 +268,13 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		"timeoutMs",
 		options.timeoutMs ?? UNKERNEL_DEFAULT_TIMEOUT_MS,
 		1,
-		24 * 60 * 60 * 1000,
+		ONE_DAY_MS,
+	);
+	const idleTimeoutMs = validatePositiveInt(
+		"idleTimeoutMs",
+		options.idleTimeoutMs ?? UNKERNEL_DEFAULT_IDLE_TIMEOUT_MS,
+		0,
+		ONE_DAY_MS,
 	);
 	const maxOutputBytes = validatePositiveInt(
 		"maxOutputBytes",
@@ -211,6 +286,223 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	const fs = options.clusterFs;
 	const getUnkernel = options.loadModule ?? loadUnkernel;
 
+	let warm: WarmVm | null = null;
+	let bootCount = 0;
+	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	let queue: Promise<void> = Promise.resolve();
+
+	/** Run `task` after every earlier queued task, one at a time. */
+	function serialize<T>(task: () => Promise<T>): Promise<T> {
+		const run = queue.then(task);
+		queue = run.then(
+			() => {},
+			() => {},
+		);
+		return run;
+	}
+
+	function clearIdleTimer(): void {
+		if (idleTimer !== undefined) clearTimeout(idleTimer);
+		idleTimer = undefined;
+	}
+
+	function armIdleTimer(): void {
+		clearIdleTimer();
+		idleTimer = setTimeout(() => {
+			idleTimer = undefined;
+			void serialize(() => (warm && idleTimer === undefined ? teardown() : Promise.resolve()));
+		}, idleTimeoutMs);
+		idleTimer.unref?.();
+	}
+
+	/** Write each mount the guest changed back to the ClusterFs. */
+	async function flushGuestChanges(w: WarmVm): Promise<void> {
+		for (const mount of w.mounts) {
+			if (!mount.dirty) continue;
+			mount.dirty = false;
+			const summary = await writeGuestTreeBack(
+				fs,
+				mount.root,
+				mount.synced,
+				readGuestTree(mount.guest),
+			);
+			mount.synced = summary.synced;
+		}
+	}
+
+	/**
+	 * Stop the warm VM and write its last changes back. Guest writes reach the
+	 * in-memory mounts as they happen, so a timed-out or aborted command's
+	 * partial writes are synced back too: the ClusterFs mirrors what the guest
+	 * did, as it does for just-bash.
+	 */
+	async function teardown(): Promise<void> {
+		const w = warm;
+		if (!w) return;
+		warm = null;
+		clearIdleTimer();
+		w.stopping = true;
+		if (!w.dead) {
+			// stop() terminates the kernel's worker thread, which reclaims a
+			// guest that never yields (pithings/unkernel#6).
+			stopQuietly(w.vm);
+			const settle = delay(TEARDOWN_WAIT_MS, null);
+			await Promise.race([w.vm.exited.catch(() => null), settle.promise]);
+			settle.cancel();
+		}
+		for (const mount of w.mounts) mount.unsubscribe();
+		await flushGuestChanges(w);
+	}
+
+	async function stageMounts(uk: UnkernelModule): Promise<WarmMount[]> {
+		const mounts: WarmMount[] = [];
+		for (const root of UNKERNEL_SYNCED_ROOTS) {
+			const guest = new uk.MemoryFs() as GuestMemoryFs & GuestTreeFs;
+			const synced = await stageTreeIntoGuest(fs, root, guest);
+			const mount: WarmMount = { root, guest, synced, dirty: false, unsubscribe: () => {} };
+			// onChange hears only the guest's changes, never the host's own writes.
+			mount.unsubscribe = guest.onChange(() => {
+				mount.dirty = true;
+			});
+			mounts.push(mount);
+		}
+		return mounts;
+	}
+
+	function adopt(vm: KernelHandle, mounts: WarmMount[]): WarmVm {
+		const w: WarmVm = {
+			vm,
+			mounts,
+			died: Promise.resolve({ kind: "error", message: "" }),
+			dead: false,
+			stopping: false,
+		};
+		w.died = new Promise<Outcome>((resolve) => {
+			const onExit = (reason: string): void => {
+				w.dead = true;
+				if (!w.stopping)
+					resolve({ kind: "error", message: `the VM exited unexpectedly (${reason})` });
+			};
+			Promise.resolve(vm.exited).then(
+				(r) => onExit((r as { reason?: string } | undefined)?.reason ?? "exited"),
+				(error: unknown) => onExit(errorMessage(error)),
+			);
+		});
+		return w;
+	}
+
+	async function run(command: string, execOptions: UnkernelExecOptions, limitMs: number) {
+		const signal = execOptions.signal;
+		if (signal?.aborted) return abortedBeforeStart();
+		clearIdleTimer();
+		// A VM that died while idle is reclaimed (and its last writes kept)
+		// before a fresh one boots.
+		if (warm?.dead) await teardown();
+
+		// One watchdog covers boot, sync and the command: a kernel that wedges
+		// while booting is reclaimed the same way as one that wedges mid-command.
+		const watchdog = delay<Outcome>(limitMs, { kind: "timeout" });
+		let onAbort: (() => void) | undefined;
+		const aborted = new Promise<Outcome>((resolve) => {
+			onAbort = () => resolve({ kind: "aborted" });
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
+
+		let outcome: Outcome;
+		try {
+			let hostChanged = false;
+			if (warm) {
+				for (const mount of warm.mounts) {
+					const sync = await syncHostTreeIntoGuest(fs, mount.root, mount.guest, mount.synced);
+					mount.synced = sync.synced;
+					if (sync.applied > 0) hostChanged = true;
+				}
+			} else {
+				const uk = await getUnkernel();
+				const mounts = await stageMounts(uk);
+				const mountOption: Record<string, { fs: GuestMemoryFs }> = {};
+				for (const mount of mounts) {
+					mountOption[guestMountPoint(mount.root as (typeof UNKERNEL_SYNCED_ROOTS)[number])] = {
+						fs: mount.guest,
+					};
+				}
+				bootCount++;
+				const bootPromise = uk.createKernel({
+					kernel: loadUnkernelKernel(options.kernelPath),
+					memoryMiB,
+					memoryFallbackMiB: [],
+					cpus: 1,
+					jit: false,
+					worker,
+					mounts: mountOption,
+					log: () => {},
+				} as Parameters<UnkernelModule["createKernel"]>[0]) as Promise<KernelHandle>;
+				const booted = await Promise.race([
+					bootPromise.then(
+						(handle) => ({ kind: "booted" as const, handle }),
+						(error: unknown): Outcome => ({
+							kind: "error",
+							message: `boot failed: ${errorMessage(error)}`,
+						}),
+					),
+					watchdog.promise,
+					aborted,
+				]);
+				if (booted.kind !== "booted") {
+					// The boot lost the race; reclaim the VM whenever it does come up.
+					void bootPromise.then(stopQuietly, () => {});
+					for (const mount of mounts) mount.unsubscribe();
+					return result(booted, limitMs);
+				}
+				warm = adopt(booted.handle, mounts);
+			}
+
+			const current = warm;
+			const exec = current.vm
+				.exec(
+					"sh",
+					[
+						"-c",
+						GUEST_PRELUDE,
+						"sh",
+						command,
+						execOptions.cwd ?? "/home/user",
+						hostChanged ? "1" : "0",
+					],
+					{
+						cwd: "/",
+						env: execOptions.env,
+						input: execOptions.stdin,
+						maxBuffer: maxOutputBytes,
+					},
+				)
+				.then(
+					(r): Outcome => ({
+						kind: "done",
+						stdout: String(r.stdout),
+						stderr: String(r.stderr),
+						exitCode: r.exitCode ?? 128,
+					}),
+					(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
+				);
+			outcome = await Promise.race([exec, watchdog.promise, aborted, current.died]);
+		} catch (error) {
+			outcome = { kind: "error", message: errorMessage(error) };
+		} finally {
+			watchdog.cancel();
+			if (onAbort) signal?.removeEventListener("abort", onAbort);
+		}
+
+		if (outcome.kind !== "done" || idleTimeoutMs === 0) {
+			// A timed-out, aborted, failed or dead VM is never reused.
+			await teardown();
+		} else if (warm) {
+			await flushGuestChanges(warm);
+			armIdleTimer();
+		}
+		return result(outcome, limitMs);
+	}
+
 	async function exec(
 		command: string,
 		execOptions: UnkernelExecOptions = {},
@@ -219,143 +511,9 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		const limitMs =
 			execOptions.timeoutMs === undefined
 				? timeoutMs
-				: validatePositiveInt("timeoutMs", execOptions.timeoutMs, 1, 24 * 60 * 60 * 1000);
-		const signal = execOptions.signal;
-		if (signal?.aborted) {
-			return {
-				stdout: "",
-				stderr: "unkernel: aborted before start\n",
-				exitCode: UNKERNEL_ABORT_EXIT_CODE,
-				timedOut: false,
-				aborted: true,
-			};
-		}
-
-		const uk = await getUnkernel();
-		const staged: Array<{ root: string; guest: GuestTreeFs; before: TreeManifest }> = [];
-		const mounts: Record<string, { fs: InstanceType<UnkernelModule["MemoryFs"]> }> = {};
-		for (const root of UNKERNEL_SYNCED_ROOTS) {
-			const guest = new uk.MemoryFs();
-			const before = await stageTreeIntoGuest(fs, root, guest);
-			staged.push({ root, guest, before });
-			mounts[guestMountPoint(root)] = { fs: guest };
-		}
-
-		// One watchdog covers boot and the command: a kernel that wedges while
-		// booting is reclaimed the same way as one that wedges mid-command.
-		const watchdog = delay<Outcome>(limitMs, { kind: "timeout" });
-		let onAbort: (() => void) | undefined;
-		const aborted = new Promise<Outcome>((resolve) => {
-			onAbort = () => resolve({ kind: "aborted" });
-			signal?.addEventListener("abort", onAbort, { once: true });
-		});
-
-		const bootPromise = uk.createKernel({
-			kernel: loadUnkernelKernel(options.kernelPath),
-			memoryMiB,
-			memoryFallbackMiB: [],
-			cpus: 1,
-			jit: false,
-			worker,
-			mounts,
-			log: () => {},
-		} as Parameters<UnkernelModule["createKernel"]>[0]) as Promise<KernelHandle>;
-
-		let vm: KernelHandle | null = null;
-		let outcome: Outcome;
-		try {
-			const booted = await Promise.race([
-				bootPromise.then(
-					(handle) => ({ kind: "booted" as const, handle }),
-					(error: unknown) => ({
-						kind: "error" as const,
-						message: `boot failed: ${errorMessage(error)}`,
-					}),
-				),
-				watchdog.promise,
-				aborted,
-			]);
-			if (booted.kind === "booted") {
-				vm = booted.handle;
-				const run = vm
-					.exec("sh", ["-c", GUEST_PRELUDE, "sh", command, execOptions.cwd ?? "/home/user"], {
-						cwd: "/",
-						env: execOptions.env,
-						input: execOptions.stdin,
-						maxBuffer: maxOutputBytes,
-					})
-					.then(
-						(r): Outcome => ({
-							kind: "done",
-							stdout: String(r.stdout),
-							stderr: String(r.stderr),
-							exitCode: r.exitCode ?? 128,
-						}),
-						(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
-					);
-				outcome = await Promise.race([run, watchdog.promise, aborted]);
-			} else {
-				outcome = booted;
-				// The boot lost the race; reclaim the VM whenever it does come up.
-				void bootPromise.then(
-					(late) => late.stop(),
-					() => {},
-				);
-			}
-		} finally {
-			watchdog.cancel();
-			if (onAbort) signal?.removeEventListener("abort", onAbort);
-			if (vm) {
-				// stop() terminates the kernel's worker thread, which reclaims a
-				// guest that never yields (pithings/unkernel#6).
-				vm.stop();
-				const settle = delay(TEARDOWN_WAIT_MS, null);
-				await Promise.race([vm.exited.catch(() => null), settle.promise]);
-				settle.cancel();
-			}
-		}
-
-		// Guest writes reach the in-memory mounts as they happen, so even a
-		// timed-out or aborted command's partial writes are synced back: the
-		// ClusterFs mirrors what the guest did, as it does for just-bash.
-		for (const { root, guest, before } of staged) {
-			await writeGuestTreeBack(fs, root, before, readGuestTree(guest));
-		}
-
-		switch (outcome.kind) {
-			case "done":
-				return {
-					stdout: outcome.stdout,
-					stderr: outcome.stderr,
-					exitCode: outcome.exitCode,
-					timedOut: false,
-					aborted: false,
-				};
-			case "error":
-				return {
-					stdout: "",
-					stderr: `unkernel: ${outcome.message}\n`,
-					exitCode: 126,
-					timedOut: false,
-					aborted: false,
-				};
-			case "timeout":
-				return {
-					stdout: "",
-					stderr: `unkernel: command exceeded the ${limitMs} ms wall-clock limit; the VM was torn down\n`,
-					exitCode: UNKERNEL_TIMEOUT_EXIT_CODE,
-					timedOut: true,
-					aborted: false,
-				};
-			case "aborted":
-				return {
-					stdout: "",
-					stderr: "unkernel: aborted; the VM was torn down\n",
-					exitCode: UNKERNEL_ABORT_EXIT_CODE,
-					timedOut: false,
-					aborted: true,
-				};
-		}
+				: validatePositiveInt("timeoutMs", execOptions.timeoutMs, 1, ONE_DAY_MS);
+		if (execOptions.signal?.aborted) return abortedBeforeStart();
+		return serialize(() => run(command, execOptions, limitMs));
 	}
 
 	return {
@@ -364,6 +522,61 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		network: "deny",
 		memoryMiB,
 		timeoutMs,
+		idleTimeoutMs,
+		get bootCount() {
+			return bootCount;
+		},
+		get warm() {
+			return warm !== null && !warm.dead;
+		},
 		exec,
+		dispose: () => serialize(teardown),
 	};
+}
+
+function abortedBeforeStart(): UnkernelExecResult {
+	return {
+		stdout: "",
+		stderr: "unkernel: aborted before start\n",
+		exitCode: UNKERNEL_ABORT_EXIT_CODE,
+		timedOut: false,
+		aborted: true,
+	};
+}
+
+function result(outcome: Outcome, limitMs: number): UnkernelExecResult {
+	switch (outcome.kind) {
+		case "done":
+			return {
+				stdout: outcome.stdout,
+				stderr: outcome.stderr,
+				exitCode: outcome.exitCode,
+				timedOut: false,
+				aborted: false,
+			};
+		case "error":
+			return {
+				stdout: "",
+				stderr: `unkernel: ${outcome.message}\n`,
+				exitCode: 126,
+				timedOut: false,
+				aborted: false,
+			};
+		case "timeout":
+			return {
+				stdout: "",
+				stderr: `unkernel: command exceeded the ${limitMs} ms wall-clock limit; the VM was torn down\n`,
+				exitCode: UNKERNEL_TIMEOUT_EXIT_CODE,
+				timedOut: true,
+				aborted: false,
+			};
+		case "aborted":
+			return {
+				stdout: "",
+				stderr: "unkernel: aborted; the VM was torn down\n",
+				exitCode: UNKERNEL_ABORT_EXIT_CODE,
+				timedOut: false,
+				aborted: true,
+			};
+	}
 }
