@@ -169,7 +169,7 @@ export function resolveSegments(
 		const upToAnchor = rowsAsc.filter((r) => r.created_at <= segment.anchor_created_at);
 		if (upToAnchor.length < segment.count) {
 			throw new Error(
-				`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${upToAnchor.length} are present (R-UD10: confirmed-synced prefix missing on consumer)`,
+				`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${upToAnchor.length} are present (the confirmed-synced history prefix has not reached this host yet)`,
 			);
 		}
 		const window = upToAnchor.slice(0, segment.count);

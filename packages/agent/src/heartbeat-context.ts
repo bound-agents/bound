@@ -53,14 +53,17 @@ export function buildHeartbeatContext(
 			const report = runR_VC9Validation(db, options.siteId, Date.now());
 			if (report.rVc9NonCompliantCount > 0 || report.rVc9bNonCompliantCount > 0) {
 				options.logger?.info(
-					`[heartbeat] R-VC9 validation: ${report.rVc9NonCompliantCount} non-compliant entries, ${report.rVc9bNonCompliantCount} R-VC9b issues detected`,
+					`[heartbeat] Memory compliance validation: ${report.rVc9NonCompliantCount} non-compliant entries, ${report.rVc9bNonCompliantCount} summary-gloss coverage issues detected`,
 				);
 			}
 		} catch (validationError) {
 			// Validation is advisory — errors do not break the heartbeat
-			options.logger?.warn("[heartbeat] R-VC9 validation error (advisory, non-blocking)", {
-				error: String(validationError),
-			});
+			options.logger?.warn(
+				"[heartbeat] Memory compliance validation error (advisory, non-blocking)",
+				{
+					error: String(validationError),
+				},
+			);
 		}
 	}
 

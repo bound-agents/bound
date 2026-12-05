@@ -359,10 +359,13 @@ export function gateUnreadyBackends(
 		if (!modelRouter.isNotReady(backendId)) {
 			modelRouter.markNotReady(backendId);
 			newlyGated.add(backendId);
-			logger.warn("[llm] Backend unready — excluded from advertisement + routing (R-MC4)", {
-				backend: backendId,
-				configGap: resolved.configGap,
-			});
+			logger.warn(
+				"[llm] Backend unready — excluded from advertisement + routing until its model metadata (e.g. context window) resolves",
+				{
+					backend: backendId,
+					configGap: resolved.configGap,
+				},
+			);
 		}
 	}
 	return newlyGated;

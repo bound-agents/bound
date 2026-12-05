@@ -584,7 +584,9 @@ export function createRelayStream$(
 		}),
 		throwIfEmpty(
 			() =>
-				new Error(`inference-relay.AC1.5: all ${eligibleHosts.length} eligible host(s) timed out`),
+				new Error(
+					`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`,
+				),
 		),
 		catchError((err) => {
 			if (

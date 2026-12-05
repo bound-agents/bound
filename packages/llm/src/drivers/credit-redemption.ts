@@ -215,7 +215,7 @@ class ServerToolsRanRefusalError extends Error {
 	constructor(public outcome: ModelDeclinedOutcome) {
 		super(
 			"Model refused after billed server tools ran; surfacing the refusal " +
-				"instead of retrying uncredited (R-RT18, §7.3).",
+				"instead of retrying uncredited, so billed server tools are not re-run.",
 		);
 		this.name = "ServerToolsRanRefusalError";
 	}
