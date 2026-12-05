@@ -399,6 +399,85 @@ describe("mapError usage-limit reset times (#265)", () => {
 		expect(mapped.retryAfterMs).toBeGreaterThan(0);
 	});
 
+	const OPENCODE_GO_SAMPLE =
+		"OpenCode Go usage limit reached (5-hour, resets in 4h 21m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KQ5ECSXE0944B5GMB9ERNDD7/go.";
+	const FOUR_H_21M = (4 * 60 + 21) * 60_000;
+
+	it("parses OpenCode Go's relative 'resets in 4h 21m' from the response body", () => {
+		const mapped = withNow(() =>
+			mapError(
+				apiCallError({
+					message: OPENCODE_GO_SAMPLE,
+					statusCode: 429,
+					responseBody: JSON.stringify({
+						type: "error",
+						error: { type: "usage_limit", message: OPENCODE_GO_SAMPLE },
+					}),
+				}),
+				"ai-sdk",
+			),
+		);
+		expect(mapped.resetsAt).toBe(NOW + FOUR_H_21M);
+		expect(mapped.retryAfterMs).toBe(FOUR_H_21M);
+	});
+
+	it("parses the relative reset from the message through the 'Failed after 3 attempts' RetryError", () => {
+		// The advisory sample: the reset phrase is on the last APICallError's
+		// message, with no parseable response body.
+		const inner = apiCallError({ message: OPENCODE_GO_SAMPLE, statusCode: 429 });
+		const retryError = new Error(
+			`Failed after 3 attempts. Last error: AI_APICallError: ${OPENCODE_GO_SAMPLE}`,
+		);
+		Object.assign(retryError, { lastError: inner });
+		const mapped = withNow(() => mapError(retryError, "ai-sdk"));
+		expect(mapped.statusCode).toBe(429);
+		expect(mapped.resetsAt).toBe(NOW + FOUR_H_21M);
+		expect(mapped.message).toContain("usage limit resets at 2026-11-25T16:21:00.000Z");
+	});
+
+	it("parses the relative reset from a bare RetryError message with no lastError", () => {
+		const retryError = new Error(
+			`Failed after 3 attempts. Last error: AI_APICallError: ${OPENCODE_GO_SAMPLE}`,
+		);
+		const mapped = withNow(() => mapError(retryError, "ai-sdk"));
+		expect(mapped.resetsAt).toBe(NOW + FOUR_H_21M);
+	});
+
+	it.each([
+		["resets in 21m", 21 * 60_000],
+		["resets in 2d 3h", (2 * 24 + 3) * 3_600_000],
+		["resets in 45s", 45_000],
+		["resets in 1h", 3_600_000],
+		["resets in 1h30m", 90 * 60_000],
+		["will reset in 2 hours 5 minutes", 125 * 60_000],
+		["Resets in 3 days", 3 * 24 * 3_600_000],
+	])("parses relative reset phrasing %p", (phrase, expectedMs) => {
+		const mapped = withNow(() =>
+			mapError(
+				apiCallError({
+					message: "Too Many Requests",
+					statusCode: 429,
+					responseBody: JSON.stringify({ error: { message: `Usage limit reached (${phrase}).` } }),
+				}),
+				"ai-sdk",
+			),
+		);
+		expect(mapped.resetsAt).toBe(NOW + expectedMs);
+	});
+
+	it("ignores 'resets in' with no duration", () => {
+		const mapped = withNow(() =>
+			mapError(
+				apiCallError({
+					message: "Usage limit reached, resets in a while",
+					statusCode: 429,
+				}),
+				"ai-sdk",
+			),
+		);
+		expect(mapped.resetsAt).toBeUndefined();
+	});
+
 	it("keeps an explicit Retry-After over a parsed reset time", () => {
 		const mapped = withNow(() =>
 			mapError(

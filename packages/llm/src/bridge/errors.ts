@@ -43,8 +43,15 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// reset headers or the error body. It backs the route off until the cap
 	// lifts when no Retry-After was sent, and is surfaced in the message.
 	const now = Date.now();
+	// The textual fallbacks cover providers that only phrase the reset in the
+	// error message (OpenCode Go: "... (5-hour, resets in 4h 21m)"): the last
+	// APICallError's message first, then the outer wrapper's (a RetryError
+	// "Failed after 3 attempts. Last error: ..." with no lastError attached).
 	const resetsAt =
-		parseResetHeaders(e?.responseHeaders, now) ?? parseResetFromBody(e?.responseBody, now);
+		parseResetHeaders(e?.responseHeaders, now) ??
+		parseResetFromBody(e?.responseBody, now) ??
+		(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
+		(source !== err && err instanceof Error ? parseResetFromText(err.message, now) : undefined);
 	const retryAfterMs =
 		explicitRetryAfterMs ?? (resetsAt !== undefined ? Math.max(0, resetsAt - now) : undefined);
 	// The AI SDK's APICallError sets `.message` to the bare HTTP status text
@@ -251,8 +258,8 @@ function epochToMs(n: number, now: number): number {
 
 /**
  * Structured or textual reset in an error body: Codex `usage_limit_reached`
- * sends `resets_at` (epoch s) / `resets_in_seconds`; z.AI and OpenCode Go
- * phrase it as "... will reset at 2026-11-25 14:30:00".
+ * sends `resets_at` (epoch s) / `resets_in_seconds`; z.AI phrases it as
+ * "... will reset at 2026-11-25 14:30:00"; OpenCode Go as "resets in 4h 21m".
  */
 function parseResetFromBody(body: unknown, now: number): number | undefined {
 	if (typeof body !== "string" || body.length === 0) return undefined;
@@ -263,7 +270,7 @@ function parseResetFromBody(body: unknown, now: number): number | undefined {
 	} catch {
 		// Not JSON — fall through to the textual pattern.
 	}
-	return parseResetFromText(body);
+	return parseResetFromText(body, now);
 }
 
 function findResetField(value: unknown, now: number, depth: number): number | undefined {
@@ -287,21 +294,48 @@ function findResetField(value: unknown, now: number, depth: number): number | un
 			if (found !== undefined) return found;
 		}
 		if (typeof nested === "string") {
-			const found = parseResetFromText(nested);
+			const found = parseResetFromText(nested, now);
 			if (found !== undefined) return found;
 		}
 	}
 	return undefined;
 }
 
-function parseResetFromText(text: string): number | undefined {
+function parseResetFromText(text: string, now: number): number | undefined {
 	const match =
 		/\breset(?:s)?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(
 			text,
 		);
-	if (!match?.[1]) return undefined;
-	const ts = Date.parse(match[1].replace(" ", "T"));
-	return Number.isNaN(ts) ? undefined : ts;
+	if (match?.[1]) {
+		const ts = Date.parse(match[1].replace(" ", "T"));
+		if (!Number.isNaN(ts)) return ts;
+	}
+	const relativeMs = parseRelativeReset(text);
+	return relativeMs !== undefined ? now + relativeMs : undefined;
+}
+
+const RELATIVE_UNIT = "(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])";
+const RELATIVE_RESET = new RegExp(
+	`\\breset(?:s)?\\s+in\\s+((?:\\d+(?:\\.\\d+)?\\s*${RELATIVE_UNIT}[\\s,]*(?:and\\s+)?)+)`,
+	"i",
+);
+const RELATIVE_PART = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${RELATIVE_UNIT})`, "gi");
+
+/**
+ * Relative reset phrasing: "resets in 4h 21m", "resets in 21m", "resets in
+ * 2d 3h", "will reset in 2 hours 5 minutes" → ms; undefined without a duration.
+ */
+function parseRelativeReset(text: string): number | undefined {
+	const phrase = RELATIVE_RESET.exec(text)?.[1];
+	if (!phrase) return undefined;
+	let total = 0;
+	for (const part of phrase.matchAll(RELATIVE_PART)) {
+		const unit = (part[2] ?? "").toLowerCase()[0];
+		const scale =
+			unit === "d" ? 86_400_000 : unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : 1000;
+		total += Number(part[1]) * scale;
+	}
+	return total > 0 ? total : undefined;
 }
 
 function parseRetryAfter(header: string): number | undefined {
