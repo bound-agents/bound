@@ -596,8 +596,7 @@ export function createRoutingRoutes(
 			let reason: string | null = null;
 			try {
 				const body = (await c.req.json()) as { reason?: unknown };
-				if (typeof body.reason === "string" && body.reason.trim())
-					reason = body.reason.trim().slice(0, 200);
+				if (typeof body.reason === "string" && body.reason.trim()) reason = body.reason.trim();
 			} catch {
 				// No body is fine — drain with a null reason.
 			}

@@ -449,13 +449,30 @@ A non-preview restore changes synchronized cluster state. Run `--preview` first 
 the selected timestamp and tables.
 :::
 
-### Reload MCP configuration
+### Reload configuration
 
 ```bash
 boundctl config reload mcp
+boundctl config reload all
 ```
 
-This reconnects MCP servers without restarting the Bound process.
+`boundctl config reload <target>` validates the target config with the same loader the daemon
+uses, then sends `SIGHUP` to the `bound` process recorded in `data/bound.pid`. A file that fails
+to load or validate exits non-zero and sends no signal.
+
+Targets: `all`, `model_backends`, `mcp`, `keyring`, `psk`, `sync`, `platforms`, `network`, and
+`memory`. An explicit target fails when its `.js`/`.json` file is missing; `all` validates
+`model_backends` plus every optional config that exists.
+
+The target scopes only the validation. On `SIGHUP` the daemon re-reads every hot-reloadable config:
+it reconnects changed MCP servers, rebuilds the model router, reloads the keyring and pre-shared
+keys, and applies `sync.ws` changes. A file that fails inside the daemon keeps its previous value
+and is logged. `sync.crypto_suite` stays at the booted suite until restart.
+
+`allowlist` is read once at boot; the command rejects it and a restart applies the change. With no
+live daemon, the command reports that the configuration applies on the next start. Windows has no
+`SIGHUP`, so the command validates and then exits non-zero; restart Bound (`bound service restart`)
+to apply the change.
 
 ### Inspect synchronization
 

@@ -998,10 +998,22 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		try {
 			// Resolve file_ids once, up front: an attachment-only send (empty text
-			// with at least one resolvable file) is a valid message.
-			const fileIds: string[] = (Array.isArray(msg.file_ids) ? msg.file_ids : [])
-				.filter((id): id is string => typeof id === "string")
-				.slice(0, MAX_FILE_IDS);
+			// with at least one resolvable file) is a valid message. Over-limit
+			// attachment lists are rejected rather than silently trimmed, so the
+			// sender never loses files without being told.
+			const fileIds: string[] = (Array.isArray(msg.file_ids) ? msg.file_ids : []).filter(
+				(id): id is string => typeof id === "string",
+			);
+			if (fileIds.length > MAX_FILE_IDS) {
+				conn.ws.send(
+					JSON.stringify({
+						type: "error",
+						code: "too_many_attachments",
+						message: `Maximum ${MAX_FILE_IDS} attachments per message (got ${fileIds.length})`,
+					}),
+				);
+				return;
+			}
 			const attachmentBlocks = resolveFileAttachmentBlocks(db, fileIds);
 
 			if (typeof msg.content !== "string") {

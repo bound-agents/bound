@@ -427,7 +427,7 @@ describe("boundctl main() — command handler error arms", () => {
 	it("config reload maps an unsupported target to 'config reload failed' and exit 1", async () => {
 		const { io, errors } = captureIO();
 		// `reload` passes the subcommand guard; an unsupported target reaches
-		// runConfigReload, which throws before opening the DB.
+		// runConfigReload, which throws before validating or signaling.
 		const code = await main(["config", "reload", "bogus-target", "--config-dir", configDir], io);
 		expect(code).toBe(1);
 		expect(errors.join("\n")).toContain("config reload failed:");

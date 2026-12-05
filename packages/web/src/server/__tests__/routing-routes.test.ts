@@ -248,6 +248,24 @@ describe("POST/DELETE /routes/:routeId/drain", () => {
 			.get(routeId) as { reason: string } | null;
 		expect(row).toBeNull();
 	});
+
+	it("stores a long drain reason intact (no 200-char clamp)", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		const routeId = `${siteId}:anthropic:opus`;
+		const reason = `incident ${"x".repeat(500)}`;
+		const drain = await app.fetch(
+			new Request(`http://localhost/routes/${encodeURIComponent(routeId)}/drain`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ reason: `  ${reason}  ` }),
+			}),
+		);
+		expect(drain.status).toBe(200);
+		const row = db
+			.prepare("SELECT reason FROM route_drains WHERE route_id = ? AND deleted = 0")
+			.get(routeId) as { reason: string } | null;
+		expect(row?.reason).toBe(reason);
+	});
 });
 
 describe("PUT /models/:logical/fallback-policy", () => {

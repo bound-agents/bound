@@ -2,23 +2,49 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, createDatabase, findClusterConfigValueByKey } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { runConfigReload } from "../config-reload.js";
+import { type ConfigReloadDeps, runConfigReload } from "../config-reload.js";
 
 /**
- * runConfigReload opens bound.db in a `data` directory sibling to the config
- * directory and reads mcp config from configDir, writing a
- * config_reload_requested marker into cluster_config on success. The fixture
- * lays out <root>/config and <root>/data.
+ * runConfigReload validates the selected config(s) in configDir, then signals
+ * the daemon whose pid sits in <root>/data/bound.pid. The fixture lays out
+ * <root>/config and <root>/data; signals go through an injected kill.
  */
 
-const SITE = "reload-site";
+const MODEL_BACKENDS = {
+	default: "m",
+	backends: [
+		{
+			id: "m",
+			provider: "openai-compatible",
+			model: "llama3",
+			base_url: "http://localhost:11434/v1",
+			context_window: 8192,
+		},
+	],
+};
 
 describe("runConfigReload", () => {
 	let root: string;
 	let configDir: string;
 	let dataDir: string;
+	let signals: Array<{ pid: number; signal: NodeJS.Signals | 0 }>;
+	let logs: string[];
+	let alive: Set<number>;
+
+	function deps(overrides: Partial<ConfigReloadDeps> = {}): ConfigReloadDeps {
+		return {
+			platform: "linux",
+			log: (line) => logs.push(line),
+			kill: (pid, signal) => {
+				if (!alive.has(pid)) {
+					throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+				}
+				signals.push({ pid, signal });
+			},
+			...overrides,
+		};
+	}
 
 	beforeEach(() => {
 		root = mkdtempSync(join(tmpdir(), "bound-reload-"));
@@ -26,119 +52,120 @@ describe("runConfigReload", () => {
 		dataDir = join(root, "data");
 		mkdirSync(configDir, { recursive: true });
 		mkdirSync(dataDir, { recursive: true });
+		signals = [];
+		logs = [];
+		alive = new Set();
 	});
 
 	afterEach(async () => {
 		await cleanupTmpDir(root);
 	});
 
-	function setupDb(withSiteId = true) {
-		const db = createDatabase(join(dataDir, "bound.db"));
-		applySchema(db);
-		if (withSiteId) {
-			db.exec("INSERT OR REPLACE INTO host_meta (key, value) VALUES ('site_id', ?)", [SITE]);
-		}
-		db.close();
+	function writeMcp(servers: unknown[]) {
+		writeFileSync(join(configDir, "mcp.json"), JSON.stringify({ servers }));
 	}
 
-	function silence() {
-		const orig = console.log;
-		console.log = () => {};
-		return () => {
-			console.log = orig;
-		};
+	function runDaemon(pid: number) {
+		writeFileSync(join(dataDir, "bound.pid"), String(pid));
+		alive.add(pid);
 	}
 
-	it("rejects an unsupported config target before opening the DB", async () => {
-		await expect(runConfigReload({ target: "sync", configDir })).rejects.toThrow(
-			/unsupported config target: sync/,
+	it("rejects an unknown target and lists the supported ones", async () => {
+		await expect(runConfigReload({ target: "bogus", configDir }, deps())).rejects.toThrow(
+			/unsupported config target: bogus \(supported targets: all, model_backends, mcp, keyring/,
 		);
 	});
 
-	it("throws when site_id is unreadable", async () => {
-		setupDb(false);
-		writeFileSync(join(configDir, "mcp.json"), JSON.stringify({ servers: [] }));
-		const restore = silence();
-		try {
-			await expect(runConfigReload({ target: "mcp", configDir })).rejects.toThrow(
-				/Failed to read site_id/,
-			);
-		} finally {
-			restore();
-		}
+	it("rejects allowlist as boot-only", async () => {
+		await expect(runConfigReload({ target: "allowlist", configDir }, deps())).rejects.toThrow(
+			/allowlist is read once at boot/,
+		);
 	});
 
-	it("throws when the mcp config fails to load", async () => {
-		setupDb();
-		// Invalid JSON → loader returns a non-ok result.
+	it("throws when the mcp config fails to load and never signals", async () => {
+		runDaemon(4242);
 		writeFileSync(join(configDir, "mcp.json"), "{ not valid json");
-		const restore = silence();
-		try {
-			await expect(runConfigReload({ target: "mcp", configDir })).rejects.toThrow(/Failed to load/);
-		} finally {
-			restore();
-		}
+		await expect(runConfigReload({ target: "mcp", configDir }, deps())).rejects.toThrow(
+			/Failed to load mcp.json/,
+		);
+		expect(signals).toHaveLength(0);
+	});
+
+	it("throws when an explicitly targeted config file is missing", async () => {
+		await expect(runConfigReload({ target: "keyring", configDir }, deps())).rejects.toThrow(
+			/Failed to load keyring.json: File not found/,
+		);
 	});
 
 	it("throws on a duplicate server name in the mcp config", async () => {
-		setupDb();
-		writeFileSync(
-			join(configDir, "mcp.json"),
-			JSON.stringify({
-				servers: [
-					{ name: "dup", transport: "stdio", command: "a" },
-					{ name: "dup", transport: "stdio", command: "b" },
-				],
-			}),
+		writeMcp([
+			{ name: "dup", transport: "stdio", command: "a" },
+			{ name: "dup", transport: "stdio", command: "b" },
+		]);
+		await expect(runConfigReload({ target: "mcp", configDir }, deps())).rejects.toThrow(
+			/duplicate server name: dup/,
 		);
-		const restore = silence();
-		try {
-			await expect(runConfigReload({ target: "mcp", configDir })).rejects.toThrow(
-				/duplicate server name: dup/,
-			);
-		} finally {
-			restore();
-		}
 	});
 
-	it("writes a config_reload_requested marker on a valid mcp config", async () => {
-		setupDb();
-		writeFileSync(
-			join(configDir, "mcp.json"),
-			JSON.stringify({ servers: [{ name: "ok", transport: "stdio", command: "x" }] }),
-		);
-		const restore = silence();
-		try {
-			await runConfigReload({ target: "mcp", configDir });
-		} finally {
-			restore();
-		}
-
-		const db = createDatabase(join(dataDir, "bound.db"));
-		const marker = findClusterConfigValueByKey(db, "config_reload_requested");
-		expect(marker?.value).toBeTruthy();
-		db.close();
+	it("sends SIGHUP to the running daemon after a valid mcp config", async () => {
+		runDaemon(4242);
+		writeMcp([{ name: "ok", transport: "stdio", command: "x" }]);
+		await runConfigReload({ target: "mcp", configDir }, deps());
+		expect(signals).toEqual([
+			{ pid: 4242, signal: 0 },
+			{ pid: 4242, signal: "SIGHUP" },
+		]);
+		expect(logs.join("\n")).toContain("Sent SIGHUP to bound (pid 4242)");
 	});
 
-	it("un-tombstones the marker via UPDATE on a second reload (single row)", async () => {
-		setupDb();
-		writeFileSync(
-			join(configDir, "mcp.json"),
-			JSON.stringify({ servers: [{ name: "ok", transport: "stdio", command: "x" }] }),
-		);
-		const restore = silence();
-		try {
-			await runConfigReload({ target: "mcp", configDir });
-			await runConfigReload({ target: "mcp", configDir });
-		} finally {
-			restore();
-		}
+	it("validates model_backends plus every present optional config for `all`", async () => {
+		runDaemon(77);
+		writeFileSync(join(configDir, "model_backends.json"), JSON.stringify(MODEL_BACKENDS));
+		writeMcp([]);
+		await runConfigReload({ target: "all", configDir }, deps());
+		expect(logs[0]).toBe("Validated: model_backends, mcp");
+		expect(signals.at(-1)).toEqual({ pid: 77, signal: "SIGHUP" });
+	});
 
-		const db = createDatabase(join(dataDir, "bound.db"));
-		const count = db
-			.query("SELECT COUNT(*) AS n FROM cluster_config WHERE key = 'config_reload_requested'")
-			.get() as { n: number };
-		expect(count.n).toBe(1);
-		db.close();
+	it("fails `all` when model_backends is invalid", async () => {
+		writeFileSync(join(configDir, "model_backends.json"), JSON.stringify({ backends: "nope" }));
+		await expect(runConfigReload({ target: "all", configDir }, deps())).rejects.toThrow(
+			/Failed to load model_backends/,
+		);
+	});
+
+	it("reports when no daemon is running (no pid file)", async () => {
+		writeMcp([]);
+		await runConfigReload({ target: "mcp", configDir }, deps());
+		expect(signals).toHaveLength(0);
+		expect(logs.join("\n")).toContain("No running bound daemon found");
+	});
+
+	it("treats a stale pid file as no running daemon", async () => {
+		writeFileSync(join(dataDir, "bound.pid"), "999999");
+		writeMcp([]);
+		await runConfigReload({ target: "mcp", configDir }, deps());
+		expect(signals).toHaveLength(0);
+		expect(logs.join("\n")).toContain("No running bound daemon found");
+	});
+
+	it("surfaces EPERM on a daemon owned by another user", async () => {
+		writeFileSync(join(dataDir, "bound.pid"), "55");
+		writeMcp([]);
+		const kill = () => {
+			throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+		};
+		await expect(runConfigReload({ target: "mcp", configDir }, deps({ kill }))).rejects.toThrow(
+			/pid 55\) is running but this user may not signal it/,
+		);
+	});
+
+	it("explains that Windows has no SIGHUP after validating", async () => {
+		runDaemon(4242);
+		writeMcp([]);
+		await expect(
+			runConfigReload({ target: "mcp", configDir }, deps({ platform: "win32" })),
+		).rejects.toThrow(/Windows has no SIGHUP; restart bound/);
+		expect(signals).toHaveLength(0);
 	});
 });

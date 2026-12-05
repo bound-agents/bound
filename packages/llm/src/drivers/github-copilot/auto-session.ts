@@ -1,8 +1,8 @@
 /**
  * GitHub Copilot `model: "auto"` session resolution.
  *
- * Verified wire flow: POST `{api}/auto` with body `{prompt: <last user text,
- * truncated>}` and the standard Copilot headers returns
+ * Verified wire flow: POST `{api}/auto` with body `{prompt: <last user text>}`
+ * (sent intact) and the standard Copilot headers returns
  * `{session_token, selected_model:{id}, expires_at (unix seconds),
  * selection_reason}`. The SELECTED model id is then called with a
  * `Copilot-Session-Token: <session_token>` header; the token is scoped to that
@@ -20,9 +20,6 @@
 
 /** Re-resolve a session when within this margin of its expiry. */
 export const AUTO_SESSION_EXPIRY_MARGIN_MS = 5 * 60_000;
-
-/** Max characters of the prompt forwarded to the auto selector. */
-const AUTO_PROMPT_MAX_CHARS = 4000;
 
 export interface CopilotAutoSession {
 	sessionToken: string;
@@ -47,7 +44,7 @@ export async function resolveAutoSession(
 	const res = await deps.fetch(`${deps.apiEndpoint}/auto`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Accept: "application/json" },
-		body: JSON.stringify({ prompt: prompt.slice(0, AUTO_PROMPT_MAX_CHARS) }),
+		body: JSON.stringify({ prompt }),
 	});
 	if (!res.ok) {
 		const detail = await res.text().catch(() => "");

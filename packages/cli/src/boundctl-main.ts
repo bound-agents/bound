@@ -113,7 +113,10 @@ OPTIONS:
     Restore to point-in-time state. Use --preview to see changes without executing.
 
   boundctl config reload <target>
-    Hot-reload configuration. Supported targets: mcp
+    Validate the target config, then SIGHUP the running bound daemon, which
+    reloads every hot-reloadable config. Targets: all, model_backends, mcp,
+    keyring, psk, sync, platforms, network, memory. allowlist needs a restart.
+    Not available on Windows (no SIGHUP); restart instead.
 
   boundctl sync-status
     Display write propagation status for all peers
@@ -405,10 +408,16 @@ const configRoutes = buildRouteMap({
 	defaultCommand: UNKNOWN_ROUTE,
 	routes: {
 		reload: buildCommand({
-			docs: { brief: "Hot-reload configuration. Supported targets: mcp" },
+			docs: {
+				brief:
+					"Validate config and SIGHUP the daemon. Targets: all, model_backends, mcp, keyring, psk, sync, platforms, network, memory",
+			},
 			parameters: {
 				flags: { configDir: configDirFlag },
-				positional: optionalPositional("target", "Configuration to reload (mcp)"),
+				positional: optionalPositional(
+					"target",
+					"Configuration to validate before reloading (all, mcp, ...)",
+				),
 			},
 			async func(this: CliContext, flags: ConfigDirFlags, target?: string) {
 				if (!target) {
