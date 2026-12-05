@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { createAgentTools, createBuiltInTools } from "@bound/agent";
-import { InMemoryFs } from "just-bash";
+import { InMemoryFs } from "@bound/sandbox";
 import { createToolRegistry } from "../commands/start/agent-factory";
 
 describe("tool registry", () => {

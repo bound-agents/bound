@@ -1,18 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { listWorkspaceFiles, listWorkspaceFilesModifiedSince } from "@bound/core";
-import { type IFileSystem, InMemoryFs, MountableFs } from "just-bash";
+import { type IFileSystem, InMemoryFs, MountableFs } from "./vfs";
 
-/**
- * Check whether an error is an expected filesystem error (ENOENT or EISDIR).
- * just-bash's VFS throws Error objects without the Node.js `.code` property,
- * so we also inspect `.message` for the error code strings.
- */
+/** Whether `err` is an expected filesystem error (ENOENT or EISDIR). */
 function isExpectedFsError(err: unknown): boolean {
 	const code = (err as NodeJS.ErrnoException)?.code;
-	if (code === "ENOENT" || code === "EISDIR") return true;
-	const msg = err instanceof Error ? err.message : "";
-	return msg.startsWith("ENOENT:") || msg.startsWith("EISDIR:");
+	return code === "ENOENT" || code === "EISDIR";
 }
 
 export interface ClusterFsConfig {
@@ -55,18 +49,14 @@ interface WorkspaceSnapshot {
 }
 
 /**
- * Every InMemoryFs method that can change stored entries (just-bash 3.6.x).
- * `materializeLazy` also writes the backing map, but only to cache bytes a
- * lazy entry already denotes, so it is not a content mutation. The
- * cluster-fs test pins this list against InMemoryFs.prototype so a just-bash
- * upgrade that adds a method fails loudly instead of slipping past the cache.
+ * Every InMemoryFs method that can change stored entries. The cluster-fs
+ * test pins this list against InMemoryFs.prototype, so a new mutator fails
+ * loudly instead of slipping past the snapshot cache.
  */
 const IN_MEMORY_FS_MUTATORS = [
 	"writeFile",
 	"writeFileSync",
-	"writeFileLazy",
 	"appendFile",
-	"createExclusive",
 	"mkdir",
 	"mkdirSync",
 	"rm",
@@ -86,7 +76,7 @@ const MOUNTABLE_FS_MUTATORS = ["mount", "unmount"] as const;
  * before the call and again once it settles (returns, throws, resolves, or
  * rejects). Bumping on both edges means a snapshot that starts or finishes
  * while a mutation is in flight sees the version move. Internal
- * `this.method()` calls inside just-bash hit the wrapper too, so they bump
+ * `this.method()` calls inside InMemoryFs hit the wrapper too, so they bump
  * more than once; the counter only has to be monotonic.
  */
 function instrumentMutators(target: object, names: readonly string[], bump: () => void): void {

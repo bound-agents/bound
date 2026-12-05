@@ -1,5 +1,5 @@
 /**
- * A read-only unkernel 9p {@link Fs} over a just-bash {@link IFileSystem}
+ * A read-only unkernel 9p {@link Fs} over a Bound VFS {@link IFileSystem}
  * (#435), used to expose MCP resources (`McpResourceFs`, mounted at `/mcp` on
  * the ClusterFs) inside the unkernel guest.
  *
@@ -20,8 +20,8 @@
  */
 
 import { posix } from "node:path";
-import type { FsStat, IFileSystem } from "just-bash";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags, FsStatFs } from "unkernel";
+import type { FsStat, IFileSystem } from "../vfs";
 
 const ERRNO: Record<string, number> = {
 	EPERM: 1,

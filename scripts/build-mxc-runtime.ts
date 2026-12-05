@@ -2,8 +2,7 @@
  * Stages mxc's FFI library (`libmxc_ffi.dylib`/`.so`) and koffi's prebuilt
  * `koffi.node` out of node_modules and into `packages/less/src/_mxc/`, then
  * generates the `embedded.ts` importer that `bun build --compile` reads to
- * embed them into the compiled `boundless`. Mirrors `scripts/build-sandbox-runtime.ts`
- * (which does the same for `just-bash`'s worker assets).
+ * embed them into the compiled `boundless`.
  *
  * Runs from both `postinstall` and the compile step in `scripts/build.ts`, so
  * the generated importer always exists on disk before typecheck or compile.

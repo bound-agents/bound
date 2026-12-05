@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
 import type { BuiltInToolResult } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import { createClusterFs, createSandbox } from "@bound/sandbox";
+import { checkUnkernelSupport, createClusterFs, createSandbox } from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
 import { RESOURCE_READ_ENVELOPE_MARKER, TypedEventEmitter } from "@bound/shared";
 import { createBuiltInTools } from "../built-in-tools";
@@ -264,24 +264,34 @@ describe("McpResourceFs — local resources through the sandbox tools", () => {
 		expect(bin).not.toContain("blob.dat");
 	});
 
-	it("bms_bash ls/cat/grep/find work and writes fail", async () => {
-		const { cluster } = await setup(localClients(new FakeMcpClient(items())));
-		const sandbox = await createSandbox({ clusterFs: cluster.fs, commands: [] });
-		const ls = await sandbox.bash.exec("ls /mcp/docs/file/_");
-		expect(ls.stdout.split("\n").filter(Boolean).sort()).toEqual(["bin", "guide", "img"]);
-		const cat = await sandbox.bash.exec("cat /mcp/docs/memo/_/notes");
-		expect(cat.stdout).toBe("opaque needle note");
-		const grep = await sandbox.bash.exec("grep -rl needle /mcp/docs");
-		expect(grep.stdout).toContain("/mcp/docs/file/_/guide/intro.md");
-		const find = await sandbox.bash.exec("find /mcp -name '*.png'");
-		expect(find.stdout.trim()).toBe("/mcp/docs/file/_/img/logo.png");
-		const bytes = await sandbox.bash.exec("cat /mcp/docs/file/_/bin/blob.dat | base64");
-		expect(bytes.stdout.trim()).toBe(BIN_B64);
-		const write = await sandbox.bash.exec("echo hi > /mcp/docs/x.txt");
-		expect(write.exitCode).not.toBe(0);
-		const rm = await sandbox.bash.exec("rm /mcp/docs/memo/_/notes");
-		expect(rm.exitCode).not.toBe(0);
-	});
+	it.skipIf(!checkUnkernelSupport().supported)(
+		"bms_bash ls/cat/grep/find work and writes fail",
+		async () => {
+			const { cluster, mcpFs } = await setup(localClients(new FakeMcpClient(items())));
+			const sandbox = await createSandbox({
+				clusterFs: cluster.fs,
+				unkernel: { readOnlyMounts: { "/mcp": mcpFs } },
+			});
+			try {
+				const ls = await sandbox.executor.exec("ls /mcp/docs/file/_");
+				expect(ls.stdout.split("\n").filter(Boolean).sort()).toEqual(["bin", "guide", "img"]);
+				const cat = await sandbox.executor.exec("cat /mcp/docs/memo/_/notes");
+				expect(cat.stdout).toBe("opaque needle note");
+				const grep = await sandbox.executor.exec("grep -rl needle /mcp/docs");
+				expect(grep.stdout).toContain("/mcp/docs/file/_/guide/intro.md");
+				const find = await sandbox.executor.exec("find /mcp -name '*.png'");
+				expect(find.stdout.trim()).toBe("/mcp/docs/file/_/img/logo.png");
+				const bytes = await sandbox.executor.exec("cat /mcp/docs/file/_/bin/blob.dat | base64");
+				expect(bytes.stdout.trim()).toBe(BIN_B64);
+				const write = await sandbox.executor.exec("echo hi > /mcp/docs/x.txt");
+				expect(write.exitCode).not.toBe(0);
+				const rm = await sandbox.executor.exec("rm /mcp/docs/memo/_/notes");
+				expect(rm.exitCode).not.toBe(0);
+			} finally {
+				await sandbox.dispose();
+			}
+		},
+	);
 
 	it("never persists /mcp into the workspace snapshot", async () => {
 		const { cluster } = await setup(localClients(new FakeMcpClient(items())));

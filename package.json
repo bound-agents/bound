@@ -10,12 +10,12 @@
 		"test:e2e": "bunx playwright test -c e2e/playwright.config.ts",
 		"lint": "bunx @biomejs/biome check . && bun fmt --no-script --check .",
 		"lint:fix": "bunx @biomejs/biome check --write . && bun fmt --no-script .",
-		"check": "bun lint && bun typecheck && bun run scripts/validate-outbox-invariant.ts && bun run scripts/validate-no-fk-on-synced-tables.ts && bun run scripts/validate-events-after-commit.ts && bun run scripts/validate-read-centralization.ts && bun run scripts/validate-sandbox-exec-seam.ts && bun run scripts/validate-just-bash-patch.ts && bun run scripts/validate-no-files-relay-offload.ts && bun run scripts/validate-kotlin-not-link-built.ts",
+		"check": "bun lint && bun typecheck && bun run scripts/validate-outbox-invariant.ts && bun run scripts/validate-no-fk-on-synced-tables.ts && bun run scripts/validate-events-after-commit.ts && bun run scripts/validate-read-centralization.ts && bun run scripts/validate-no-files-relay-offload.ts && bun run scripts/validate-kotlin-not-link-built.ts",
 		"typecheck": "bun scripts/typecheck-all.ts",
 		"knip": "knip",
 		"build": "bun run scripts/build.ts",
 		"prepare": "bun run scripts/install-git-hooks.ts",
-		"postinstall": "bun run scripts/build-sandbox-runtime.ts && bun run scripts/build-mxc-runtime.ts && bun run scripts/build-lowbox-helper.ts --optional && bun run scripts/build-tree-sitter-kotlin.ts"
+		"postinstall": "bun run scripts/build-mxc-runtime.ts && bun run scripts/build-lowbox-helper.ts --optional && bun run scripts/build-tree-sitter-kotlin.ts"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.9",
@@ -27,9 +27,7 @@
 		"nopt": "10.0.1",
 		"typescript": "^7.0.2"
 	},
-	"dependencies": {
-		"just-bash": "^3.6.1"
-	},
+	"dependencies": {},
 	"trustedDependencies": [
 		"esbuild",
 		"node-pty",

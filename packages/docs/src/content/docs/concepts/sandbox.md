@@ -30,17 +30,16 @@ their own paths independent of any connected computer's directory layout.
 
 ### Linux executor
 
-The agent shell over this filesystem runs real aarch64 Linux programs on hosts that support
-it, through an experimental executor backed by
+The agent shell over this filesystem runs real aarch64 Linux programs through
 [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
-Bound picks the executor at startup with no configuration: when the runtime provides
-WebAssembly JSPI (the Bun version Bound ships with does), `bms_bash` commands run in the
-Linux guest; otherwise they run in just-bash, a TypeScript bash interpreter. The startup log
-names the active one (`[sandbox] Sandbox ready (executor: unkernel)` or `just-bash`). MCP
-server commands and the read-only `/mcp` resource mount are available under either, and an
-MCP config reload reaches a running guest without a restart.
+Every `bms_bash` command runs in the Linux guest; it needs no configuration. The guest needs
+WebAssembly JSPI, which the Bun version Bound ships with provides. Startup logs
+`[sandbox] Sandbox ready (executor: unkernel)`; on a runtime without JSPI it logs a warning,
+the file tools keep working, and `bms_bash` commands fail. MCP server commands and the
+read-only `/mcp` resource mount are available in the guest, and an MCP config reload reaches
+a running guest without a restart.
 
-When a caller selects it, the first command boots a Linux guest and copies the virtual
+The first command boots a Linux guest and copies the virtual
 `/home/user` and `/tmp` into it. Later commands reuse that running guest, which takes a few
 milliseconds instead of a fresh boot. Before each command, only the files you changed in the
 virtual filesystem are copied in, and the command always sees those changes. After it, only

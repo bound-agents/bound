@@ -13,12 +13,12 @@
  *
  * Write-back goes through the ClusterFs's ordinary mutators, so the agent
  * loop's pre/post `snapshotWorkspace` diff and `persistWorkspaceChanges` see
- * guest writes exactly like just-bash writes and keep OCC persistence
+ * guest writes exactly like any other VFS write and keep OCC persistence
  * (invariant #5) unchanged.
  */
 
 import { createHash } from "node:crypto";
-import type { IFileSystem } from "just-bash";
+import type { IFileSystem } from "../vfs";
 
 /** The subset of unkernel's `MemoryFs` the bridge drives. */
 export interface GuestTreeFs {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { InMemoryFs } from "just-bash";
 import { MemoryTracker, wrapWithMemoryTracking } from "../memory-tracker";
+import { InMemoryFs } from "../vfs";
 
 describe("MemoryTracker", () => {
 	test("starts with zero memory usage", () => {

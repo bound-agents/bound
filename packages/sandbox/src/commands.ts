@@ -2,9 +2,8 @@ import type Database from "bun:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Logger, McpAppBinding, TypedEventEmitter } from "@bound/shared";
 import { formatError } from "@bound/shared";
-import type { CustomCommand, IFileSystem } from "just-bash";
-import { defineCommand } from "just-bash";
 import { withCommandTelemetry } from "./telemetry";
+import type { IFileSystem } from "./vfs";
 
 /**
  * Per-loop execution context injected by the agent loop factory.
@@ -12,24 +11,24 @@ import { withCommandTelemetry } from "./telemetry";
  * requiring a mutable shared context (which would be unsafe for
  * concurrent agent loops running on different threads).
  *
- * Usage in start.ts loopSandbox.exec:
- *   loopContextStorage.run({ threadId, taskId }, () => sandbox.bash.exec(cmd, opts))
+ * Usage in the agent factory's bms_bash wrapper:
+ *   loopContextStorage.run({ threadId, taskId }, () => sandbox.executor.exec(cmd, opts))
  */
 export const loopContextStorage = new AsyncLocalStorage<{
 	threadId?: string;
 	taskId?: string;
 	/**
-	 * Side-channel for relay requests from remote MCP proxy commands.
-	 * just-bash normalizes custom command return values to { stdout, stderr, exitCode, env },
-	 * stripping extra fields like outboxEntryId. Command handlers that need to signal a relay
-	 * request set this field; the agent loop checks it after sandbox.exec returns.
+	 * Side-channel for relay requests from remote MCP proxy commands. A
+	 * command's result is reduced to { stdout, stderr, exitCode } before it
+	 * reaches the agent loop, so handlers that need to signal a relay request
+	 * set this field; the agent loop checks it after the exec returns.
 	 */
 	relayRequest?: unknown;
 	/**
 	 * Side-channel for MCP Apps bindings, set by MCP bridge command handlers
 	 * when the dispatched tool carries a `_meta.ui.resourceUri`. Same rationale
-	 * as `relayRequest`: just-bash strips extra fields off the return value, so
-	 * the exec wrapper lifts this off the store after `.run()` returns.
+	 * as `relayRequest`: the exec wrapper lifts this off the store after
+	 * `.run()` returns.
 	 */
 	mcpApp?: McpAppBinding;
 }>();
@@ -53,10 +52,7 @@ export interface CommandContext {
 	/** Cluster role ("hub"|"spoke"), for durable-relay routing. Optional: absent
 	 * on synthetic contexts, where relay routing falls back to legacy. */
 	topologyRole?: "hub" | "spoke";
-	/**
-	 * Piped stdin as UTF-8 text, set only by executors that forward it (the
-	 * unkernel host-command bridge). just-bash dispatch leaves it unset.
-	 */
+	/** Piped stdin as UTF-8 text, forwarded by the unkernel host-command bridge. */
 	stdin?: string;
 	/** Cancellation of the invoking guest process, set only by the unkernel host-command bridge. */
 	signal?: AbortSignal;
@@ -112,10 +108,9 @@ function formatHelp(def: CommandDefinition): CommandResult {
 }
 
 /**
- * Parse `argv` the way every Bound command sees it and run the handler. Shared
- * by the just-bash custom commands ({@link createDefineCommands}) and the
- * unkernel host-command bridge, so both executors parse flags, repeated flags,
- * `--help`, positional and JSON arguments identically.
+ * Parse `argv` the way every Bound command sees it and run the handler: the
+ * unkernel host-command bridge and direct callers share flag, repeated-flag,
+ * `--help`, positional and JSON argument parsing.
  */
 export async function runCommandDefinition(
 	def: CommandDefinition,
@@ -240,19 +235,4 @@ export async function runCommandDefinition(
 			exitCode: 1,
 		};
 	}
-}
-
-export function createDefineCommands(
-	definitions: CommandDefinition[],
-	context: CommandContext,
-): (CustomCommand & { handler: (argv: string[]) => Promise<CommandResult> })[] {
-	return definitions.map((def) => {
-		const handler = (argv: string[]) => runCommandDefinition(def, context, argv);
-
-		const customCommand = defineCommand(def.name, handler) as CustomCommand & {
-			handler?: (argv: string[]) => Promise<CommandResult>;
-		};
-		customCommand.handler = handler;
-		return customCommand as CustomCommand & { handler: (argv: string[]) => Promise<CommandResult> };
-	});
 }

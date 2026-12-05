@@ -127,8 +127,7 @@ describe("startNode lifecycle teardown", () => {
 			{ configDir },
 			{ webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
 		);
-		const executor = node.__test?.linuxExecutor ?? null;
-		// JSPI-capable runtimes (every Bun this repo pins) select unkernel.
+		const executor = node.__test?.executor ?? null;
 		expect(executor).not.toBeNull();
 		if (!executor) {
 			await node.stop();

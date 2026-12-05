@@ -51,7 +51,7 @@ works there as well.
 |------|----------|---------|
 | [`allowlist.js` / `allowlist.json`](#allowlistjs--allowlistjson) | Yes | Who may talk to the agent |
 | [`model_backends.js` / `model_backends.json`](#model_backendsjs--model_backendsjson) | Yes | LLM backends, routing, pricing, caching |
-| [`network.js` / `network.json`](#networkjs--networkjson) | No | Outbound HTTP policy for sandbox and `just-bash` execution |
+| [`network.js` / `network.json`](#networkjs--networkjson) | No | Outbound HTTP policy for sandbox execution |
 | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, etc.) |
 | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
 | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
@@ -628,7 +628,7 @@ concrete backend.
 
 ## `network.js` / `network.json`
 
-Outbound HTTP policy for sandbox and `just-bash` egress only. Bound's own provider, sync,
+Outbound HTTP policy for sandbox egress only. Bound's own provider, sync,
 platform, and MCP clients are unaffected.
 
 | Field | Type | Meaning |

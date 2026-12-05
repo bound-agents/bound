@@ -6,7 +6,7 @@
  *
  * Drives the real production path: ScriptedLLM emits a {command, timeout} tool
  * call → MainAgentLoop "sandbox" dispatch → execSandboxWithTimeout → mock exec that
- * honors opts.signal (mirroring just-bash's cooperative abort).
+ * honors opts.signal (mirroring the executor's abort).
  */
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -129,9 +129,9 @@ function makeCtx(db: Database): AppContext {
 }
 
 /**
- * Mock sandbox exec that honors opts.signal the way just-bash does cooperatively:
+ * Mock sandbox exec that honors opts.signal the way the executor does:
  * a "slow" command never resolves on its own — it only settles when the signal
- * aborts (rejecting, as just-bash throws ExecutionAbortedError at the boundary).
+ * aborts (rejecting at the boundary).
  * Any other command resolves immediately.
  */
 function makeSandbox(): {
@@ -242,7 +242,7 @@ describe("bms_bash timeout dispatch", () => {
 		expect(sawSignal).toBe(true);
 	});
 
-	it("forwards the cwd arg into exec opts so just-bash scopes the run dir", async () => {
+	it("forwards the cwd arg into exec opts so the executor scopes the run dir", async () => {
 		const backend = new ScriptedLLMBackend();
 		backend.toolThenText("call-4", { command: "pwd", cwd: "/home/user/pkg" }, "done");
 		let sawCwd: unknown;

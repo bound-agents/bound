@@ -1,12 +1,12 @@
 /**
- * #431: `initSandbox()` picks the unkernel Linux executor on JSPI hosts with no
- * operator config, and every consumer of the sandbox follows that choice:
+ * #431 / #291: the unkernel Linux executor is the sandbox's only shell, and
+ * every consumer of the sandbox drives it:
  *
- *  - `initSandbox` selects `unkernel` (MCP bridge commands + the read-only
- *    `/mcp` resource mount) when the runtime has WebAssembly JSPI and falls
- *    back to just-bash (`linuxExecutor: null`) when it does not;
- *  - `createAgentLoopFactory` routes `bms_bash` through `linuxExecutor.exec`
- *    inside `loopContextStorage`, and through `sandbox.bash.exec` when null;
+ *  - `initSandbox` builds it with the MCP bridge commands and the read-only
+ *    `/mcp` resource mount; without WebAssembly JSPI the sandbox still comes
+ *    up and logs that shell commands will fail;
+ *  - `createAgentLoopFactory` routes `bms_bash` through `executor.exec`
+ *    inside `loopContextStorage`;
  *  - `reloadMcpServers` / `reconnectResolvedMcpServer` push the live command
  *    set (built-in `workspool` and remote proxies included) onto the executor.
  *
@@ -27,6 +27,7 @@ import {
 	createClusterFs,
 	loopContextStorage,
 	type UnkernelExecutor,
+	UnkernelUnsupportedError,
 } from "@bound/sandbox";
 import type { McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
@@ -72,7 +73,9 @@ function makeAppContext(db: Database, infos: string[] = []): AppContext {
 			info: (msg: string) => {
 				infos.push(msg);
 			},
-			warn: () => {},
+			warn: (msg: string) => {
+				infos.push(msg);
+			},
 			error: () => {},
 		},
 		eventBus: new TypedEventEmitter(),
@@ -101,8 +104,8 @@ function stubNoJspi(): void {
 	});
 }
 
-describe("initSandbox executor selection (#431)", () => {
-	it("selects unkernel on a JSPI host, bridging MCP commands and mounting /mcp read-only", async () => {
+describe("initSandbox executor (#431)", () => {
+	it("builds unkernel on a JSPI host, bridging MCP commands and mounting /mcp read-only", async () => {
 		const infos: string[] = [];
 		const appContext = makeAppContext(makeDb(), infos);
 		const { sandbox, commandContext } = await initSandbox(
@@ -112,7 +115,7 @@ describe("initSandbox executor selection (#431)", () => {
 			new Set(["probe-server"]),
 		);
 		expect(sandbox).not.toBeNull();
-		const executor = sandbox?.linuxExecutor ?? null;
+		const executor = sandbox?.executor ?? null;
 		expect(executor).not.toBeNull();
 		if (!executor) return;
 		executors.push(executor);
@@ -130,7 +133,7 @@ describe("initSandbox executor selection (#431)", () => {
 		expect(result.stdout).toContain("mcp-readonly");
 	}, 120_000);
 
-	it("falls back to just-bash when the runtime lacks WebAssembly JSPI", async () => {
+	it("still builds the sandbox without WebAssembly JSPI, with a failing shell", async () => {
 		stubNoJspi();
 		const infos: string[] = [];
 		const appContext = makeAppContext(makeDb(), infos);
@@ -141,10 +144,13 @@ describe("initSandbox executor selection (#431)", () => {
 			new Set(["probe-server"]),
 		);
 		expect(sandbox).not.toBeNull();
-		expect(sandbox?.linuxExecutor).toBeNull();
-		expect(infos).toContain("[sandbox] Sandbox ready (executor: just-bash)");
-		const result = await sandbox?.bash.exec("probe-server");
-		expect(result?.stdout).toContain("probe-server ran");
+		if (!sandbox) return;
+		executors.push(sandbox.executor);
+		expect(sandbox.executor.support.supported).toBe(false);
+		expect(infos.some((m) => m.includes("WebAssembly JSPI unavailable"))).toBe(true);
+		await expect(sandbox.executor.exec("probe-server")).rejects.toBeInstanceOf(
+			UnkernelUnsupportedError,
+		);
 	}, 60_000);
 });
 
@@ -211,23 +217,16 @@ function makeRouter(backend: LLMBackend): ModelRouter {
 }
 
 describe("createAgentLoopFactory bms_bash routing (#431)", () => {
-	it("routes bms_bash through sandbox.linuxExecutor inside the loop store", async () => {
+	it("routes bms_bash through sandbox.executor inside the loop store", async () => {
 		const db = makeDb();
-		const bashCalls: string[] = [];
 		const linuxCalls: Array<{
 			cmd: string;
 			opts: Record<string, unknown> | undefined;
 			store: { threadId?: string } | undefined;
 		}> = [];
 		const sandbox = {
-			bash: {
-				exec: async (cmd: string) => {
-					bashCalls.push(cmd);
-					return { stdout: "", stderr: "", exitCode: 0, env: {} };
-				},
-			},
 			checkMemoryThreshold: () => ({ overThreshold: false }),
-			linuxExecutor: {
+			executor: {
 				exec: async (cmd: string, opts?: Record<string, unknown>) => {
 					linuxCalls.push({
 						cmd,
@@ -254,7 +253,6 @@ describe("createAgentLoopFactory bms_bash routing (#431)", () => {
 		const { threadId, userId } = seedThread(db);
 		await factory({ threadId, userId, modelId: "mock-model" } as never).run();
 
-		expect(bashCalls).toEqual([]);
 		expect(linuxCalls).toHaveLength(1);
 		expect(linuxCalls[0]?.cmd).toBe("uname -s");
 		expect(linuxCalls[0]?.opts?.cwd).toBe("/tmp");
@@ -264,31 +262,6 @@ describe("createAgentLoopFactory bms_bash routing (#431)", () => {
 			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
 			.get(threadId) as { content: string } | null;
 		expect(toolRow?.content).toContain("from-linux");
-	}, 30_000);
-
-	it("falls back to sandbox.bash when linuxExecutor is null", async () => {
-		const db = makeDb();
-		const bashCalls: string[] = [];
-		const sandbox = {
-			bash: {
-				exec: async (cmd: string) => {
-					bashCalls.push(cmd);
-					return { stdout: "from-bash\n", stderr: "", exitCode: 0, env: {} };
-				},
-			},
-			checkMemoryThreshold: () => ({ overThreshold: false }),
-			linuxExecutor: null,
-		};
-		const backend = new ToolThenTextBackend("echo hi");
-		const factory = createAgentLoopFactory(
-			makeAppContext(db),
-			makeRouter(backend),
-			sandbox as never,
-			createClusterFs({ db, siteId: "test-site-id" }),
-		);
-		const { threadId, userId } = seedThread(db);
-		await factory({ threadId, userId, modelId: "mock-model" } as never).run();
-		expect(bashCalls).toEqual(["echo hi"]);
 	}, 30_000);
 });
 
@@ -311,17 +284,10 @@ function makeMockClient(name: string, tools: string[]): MCPClient {
 
 function makeSyncRecorder() {
 	const syncs: string[][] = [];
-	const registered: string[] = [];
 	return {
 		syncs,
-		registered,
 		sandbox: {
-			bash: {
-				registerCommand: (cmd: { name: string }) => {
-					registered.push(cmd.name);
-				},
-			},
-			linuxExecutor: {
+			executor: {
 				syncCommands: async (defs: CommandDefinition[]) => {
 					syncs.push(defs.map((d) => d.name));
 				},
@@ -412,7 +378,6 @@ describe("MCP live reload syncs the unkernel executor (#431)", () => {
 			},
 			serverName: "sentry",
 		});
-		expect(recorder.registered).toContain("sentry");
 		expect(recorder.syncs).toHaveLength(1);
 		expect(recorder.syncs[0]).toEqual(expect.arrayContaining(["workspool", "sentry"]));
 	});

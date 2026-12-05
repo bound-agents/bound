@@ -18,7 +18,7 @@
  * file is therefore the whole guest.
  */
 
-/// <reference path="../runtime/runtime-assets.d.ts" />
+/// <reference path="./wasm.d.ts" />
 
 import { readFileSync } from "node:fs";
 import unkernelWasmPath from "unkernel/unkernel.wasm" with { type: "file" };

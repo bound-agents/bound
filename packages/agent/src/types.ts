@@ -55,7 +55,7 @@ export interface ToolContext {
 	threadId?: string;
 	taskId?: string;
 	modelRouter?: import("@bound/llm").ModelRouter;
-	fs?: import("just-bash").IFileSystem;
+	fs?: import("@bound/sandbox").IFileSystem;
 	/**
 	 * Caps on pinned-memory creation/promotion (issue #101). When absent the
 	 * enforcement code falls back to DEFAULT_PINNED_COUNT_CAP /

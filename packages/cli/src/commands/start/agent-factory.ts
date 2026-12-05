@@ -180,9 +180,14 @@ export function createToolRegistry(
 	return registry;
 }
 
-type SandboxExecResult = Awaited<ReturnType<NonNullable<SandboxResult["sandbox"]>["bash"]["exec"]>>;
+interface SandboxExecResult {
+	stdout: string;
+	stderr: string;
+	exitCode: number;
+	env: Record<string, string>;
+}
 
-/** bash first, then the built-in VFS file tools. */
+/** bms_bash first, then the built-in VFS file tools. */
 function baseToolDefinitions(builtInTools: Map<string, BuiltInTool> | undefined): ToolDefinition[] {
 	return [
 		sandboxTool,
@@ -231,22 +236,20 @@ export function createAgentLoopFactory(
 		// Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
 		const builtInTools = clusterFsObj ? createBuiltInTools(clusterFsObj.fs) : undefined;
-		// bms_bash runs in the unkernel Linux guest when initSandbox selected it
-		// (JSPI hosts), else in just-bash. Both run inside the same loop store.
-		const linuxExecutor = sandbox?.linuxExecutor ?? null;
+		// bms_bash runs in the unkernel Linux guest, inside the loop store.
+		const executor = sandbox?.executor ?? null;
 		const runCommand = (
 			cmd: string,
 			opts?: Record<string, unknown>,
 		): Promise<SandboxExecResult> => {
-			if (!sandbox) throw new Error("sandbox execution not available");
-			if (!linuxExecutor) return sandbox.bash.exec(cmd, opts);
+			if (!executor) throw new Error("sandbox execution not available");
 			const cwd = typeof opts?.cwd === "string" ? opts.cwd : undefined;
 			const signal = opts?.signal instanceof AbortSignal ? opts.signal : undefined;
 			const timeoutMs =
 				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
 					? Math.floor(opts.timeout)
 					: undefined;
-			return linuxExecutor
+			return executor
 				.exec(cmd, {
 					...(cwd ? { cwd } : {}),
 					...(signal ? { signal } : {}),

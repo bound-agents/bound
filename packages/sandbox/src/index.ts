@@ -12,17 +12,12 @@ export {
 	type CommandContext,
 	type CommandDefinition,
 	type CommandResult,
-	createDefineCommands,
 	loopContextStorage,
+	runCommandDefinition,
 } from "./commands";
 export { persistWorkspaceChanges } from "./fs-persist";
 
-export {
-	createSandbox,
-	SANDBOX_DEFENSE_IN_DEPTH,
-	type Sandbox,
-	type SandboxExecutorKind,
-} from "./sandbox-factory";
+export { createSandbox, type Sandbox, type SandboxConfig } from "./sandbox-factory";
 export {
 	type FetchUnkernelDistro,
 	type ResolvedUnkernelDistro,
@@ -54,3 +49,19 @@ export {
 	type ReadOnlyFsMountOptions,
 	ReadOnlyMountError,
 } from "./unkernel/readonly-fs-mount";
+export {
+	type BufferEncoding,
+	type ByteString,
+	type CpOptions,
+	type DirentEntry,
+	type FileContent,
+	type FsStat,
+	type IFileSystem,
+	InMemoryFs,
+	type MkdirOptions,
+	MountableFs,
+	type MountableFsOptions,
+	type ReadFileOptions,
+	type RmOptions,
+	type WriteFileOptions,
+} from "./vfs";

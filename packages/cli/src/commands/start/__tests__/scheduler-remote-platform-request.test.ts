@@ -74,7 +74,6 @@ describe("initScheduler — connector tool remotePlatformRequest", () => {
 			appContext,
 			agentLoopFactory,
 			null, // no model router — scheduler still wires the connector tool
-			{ bash: undefined },
 			registry,
 		);
 		schedulerHandle = result.schedulerHandle;
@@ -198,7 +197,7 @@ describe("initScheduler — seed arms and scheduler-start failure handling", () 
 		// No model router here: the seed arms (52-67) and the scheduler start run
 		// identically with or without a router, and the connector-tool path is
 		// covered by the describe block above.
-		const result = initScheduler(appContext, agentLoopFactory, null, { bash: undefined }, null);
+		const result = initScheduler(appContext, agentLoopFactory, null, null);
 		schedulerHandle = result.schedulerHandle;
 		expect(result.schedulerHandle).not.toBeNull();
 		// Both seed calls ran — the heartbeat + consolidation task rows prove the
@@ -220,7 +219,7 @@ describe("initScheduler — seed arms and scheduler-start failure handling", () 
 		let threw = false;
 		let result: ReturnType<typeof initScheduler> | null = null;
 		try {
-			result = initScheduler(appContext, agentLoopFactory, null, { bash: undefined }, null);
+			result = initScheduler(appContext, agentLoopFactory, null, null);
 		} catch {
 			threw = true;
 		}

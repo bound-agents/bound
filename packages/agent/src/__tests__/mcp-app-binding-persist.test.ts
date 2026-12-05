@@ -7,7 +7,7 @@
  * This drives the full production path end-to-end:
  *   ScriptedLLM emits {name:"bash", command:"github get_me"}
  *     → MainAgentLoop dispatch (sees "bash")
- *     → sandbox.exec → just-bash → the real generateMCPCommands github handler
+ *     → sandbox.exec → runCommandDefinition → the real generateMCPCommands github handler
  *     → handler stashes the binding on the loopContextStorage store
  *     → exec wrapper lifts store.mcpApp onto the result (replicated here, as
  *       relay-mcp-proxy.test.ts replicates the relayRequest wrapper)
@@ -25,10 +25,9 @@ import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, createDatabase, readMessageMetadata } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import { createDefineCommands, loopContextStorage, SANDBOX_DEFENSE_IN_DEPTH } from "@bound/sandbox";
+import { loopContextStorage, runCommandDefinition } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { Bash, InMemoryFs } from "just-bash";
 import { MainAgentLoop } from "../agent-loop";
 import { generateMCPCommands } from "../mcp-bridge";
 import type { MCPClient, MCPServerConfig, Tool } from "../mcp-client";
@@ -211,9 +210,12 @@ describe("MCP App binding persisted to tool_result metadata", () => {
 			eventBus: new TypedEventEmitter(),
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
-		const customCommands = createDefineCommands(commands, ctx as never);
-		const fs = new InMemoryFs();
-		const bash = new Bash({ fs, customCommands, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
+		const run = (cmd: string) => {
+			const [name, ...argv] = cmd.split(" ");
+			const def = commands.find((c) => c.name === name);
+			if (!def) throw new Error(`no command ${name}`);
+			return runCommandDefinition(def, ctx as never, argv);
+		};
 
 		// Replicate the production agent-factory exec wrapper: run inside a
 		// loopContextStorage scope so command handlers can stash the binding,
@@ -226,7 +228,7 @@ describe("MCP App binding persisted to tool_result metadata", () => {
 					relayRequest?: unknown;
 					mcpApp?: unknown;
 				} = { threadId: "test-thread", taskId: undefined };
-				const result = await loopContextStorage.run(store, () => bash.exec(cmd));
+				const result = await loopContextStorage.run(store, () => run(cmd));
 				if (store.mcpApp) {
 					return { ...(result as object), mcpApp: store.mcpApp };
 				}

@@ -18,10 +18,8 @@ import {
 	type ClusterFsResult,
 	checkUnkernelSupport,
 	createClusterFs,
-	createDefineCommands,
 	createSandbox,
 	hydrateWorkspace,
-	type SandboxExecutorKind,
 } from "@bound/sandbox";
 import { formatError } from "@bound/shared";
 
@@ -88,7 +86,6 @@ export async function initSandbox(
 			name: d.name,
 			description: d.description,
 		}));
-		const registeredCommands = createDefineCommands(allDefinitions, commandContext);
 		// Restore previously persisted VFS state from the files table BEFORE
 		// creating the sandbox, so that hydrated files are not counted against
 		// the memory threshold (which only limits new agent-written content).
@@ -115,30 +112,25 @@ export async function initSandbox(
 		await mcpResourceFs.syncClients();
 		clusterFs.mount(MCP_RESOURCE_MOUNT, mcpResourceFs);
 
-		// Executor selection needs no operator config: unkernel boots wherever the
-		// runtime has WebAssembly JSPI, and just-bash serves every other host.
+		// unkernel is the only shell. It boots wherever the runtime has WebAssembly
+		// JSPI; without it the sandbox still comes up (VFS tools keep working) and
+		// every bms_bash call fails with UnkernelUnsupportedError.
 		const support = checkUnkernelSupport();
-		const executor: SandboxExecutorKind = support.supported ? "unkernel" : "just-bash";
 		sandbox = await createSandbox({
 			clusterFs,
-			commands: registeredCommands,
-			executor,
-			...(executor === "unkernel"
-				? {
-						commandDefinitions: allDefinitions,
-						commandContext,
-						unkernel: { readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs } },
-					}
-				: {}),
+			commandDefinitions: allDefinitions,
+			commandContext,
+			unkernel: { readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs } },
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
-		if (!support.supported) {
-			appContext.logger.info("[sandbox] unkernel unavailable, using just-bash", {
-				target: support.target,
-				reason: support.reason,
-			});
+		if (support.supported) {
+			appContext.logger.info("[sandbox] Sandbox ready (executor: unkernel)");
+		} else {
+			appContext.logger.warn(
+				"[sandbox] WebAssembly JSPI unavailable: bms_bash commands will fail until Bound runs on a JSPI-capable runtime",
+				{ target: support.target, reason: support.reason },
+			);
 		}
-		appContext.logger.info(`[sandbox] Sandbox ready (executor: ${executor})`);
 	} catch (error) {
 		appContext.logger.warn("[sandbox] Failed to create sandbox", { error: formatError(error) });
 	}

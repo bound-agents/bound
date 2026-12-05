@@ -6,13 +6,7 @@ import type { KnipConfig } from "knip";
 const config: KnipConfig = {
 	workspaces: {
 		".": {
-			entry: [
-				"scripts/*.ts",
-				"scripts/__tests__/**/*.ts",
-				// Compiled by scripts/test-sandbox-compiled.ts via Bun.build entrypoints.
-				"scripts/fixtures/sandbox-smoke.ts",
-				"e2e/**/*.ts",
-			],
+			entry: ["scripts/*.ts", "scripts/__tests__/**/*.ts", "e2e/**/*.ts"],
 			project: ["scripts/**/*.ts", "e2e/**/*.ts"],
 			ignoreDependencies: [
 				// Pinned so node-gyp's lifecycle deps resolve for the kotlin postinstall build.
@@ -23,8 +17,6 @@ const config: KnipConfig = {
 				"svelte",
 				/^tree-sitter(-.+)?$/,
 			],
-			// Spawned as `bun scripts/build-sandbox-runtime.ts` from the repo root, not a relative import.
-			ignoreUnresolved: ["scripts/build-sandbox-runtime.ts"],
 		},
 		"packages/cli": {
 			// Spawned by path from the supervisor tests, not imported.

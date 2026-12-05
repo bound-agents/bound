@@ -1,8 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { createDatabase } from "@bound/core";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
-import type { CommandDefinition } from "../commands";
-import { createDefineCommands, loopContextStorage } from "../commands";
+import type { CommandContext, CommandDefinition } from "../commands";
+import { loopContextStorage, runCommandDefinition } from "../commands";
+
+/** Bind each definition to `context`, the way an executor dispatches it. */
+function bindCommands(definitions: CommandDefinition[], context: CommandContext) {
+	return definitions.map((def) => ({
+		name: def.name,
+		handler: (argv: string[]) => runCommandDefinition(def, context, argv),
+	}));
+}
 
 // Mock logger and event bus for testing
 const mockLogger: Logger = {
@@ -41,7 +49,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		expect(commands.length).toBe(1);
 		expect(commands[0]).toBeDefined();
 
@@ -75,7 +83,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["value1", "value2"]);
 
 		expect(receivedContext).toEqual(context);
@@ -109,7 +117,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		// Single-token SQL arg containing "=" — should reach args.query intact
 		const result = await commands[0].handler([sql]);
 
@@ -147,7 +155,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		// Simulates: emit test_event --payload '{"x":1}'
 		const result = await commands[0].handler(["test_event", "--payload", '{"x":1}']);
 
@@ -186,7 +194,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["my_key", "my_value", "--source", "agent"]);
 
 		expect(result.exitCode).toBe(0);
@@ -221,7 +229,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		// key=value style: "key=foo" has no space before "="
 		const result = await commands[0].handler(["key=foo", "val=bar"]);
 
@@ -248,7 +256,7 @@ describe("Command Framework", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler([]);
 
 		expect(result.exitCode).toBe(1);
@@ -281,7 +289,7 @@ describe("loopContextStorage — per-loop thread/task injection", () => {
 			logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as Logger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler([]);
 
 		// Outside loopContextStorage.run, threadId must be undefined
@@ -309,7 +317,7 @@ describe("loopContextStorage — per-loop thread/task injection", () => {
 			logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as Logger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 
 		// Simulate what loopSandbox.exec does: wrap the call in loopContextStorage.run
 		await loopContextStorage.run(
@@ -341,7 +349,7 @@ describe("loopContextStorage — per-loop thread/task injection", () => {
 			logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as Logger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 
 		await loopContextStorage.run({ threadId: "t1", taskId: "task-42" }, () =>
 			commands[0].handler([]),
@@ -373,7 +381,7 @@ describe("loopContextStorage — per-loop thread/task injection", () => {
 			logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as Logger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 
 		// Two concurrent runs with different threadIds — each must see its own
 		await Promise.all([
@@ -426,7 +434,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["--help"]);
 
 		expect(result.exitCode).toBe(0);
@@ -457,7 +465,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const resultHelp = await commands[0].handler(["--help"]);
 		const resultH = await commands[0].handler(["-h"]);
 
@@ -498,7 +506,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["--help"]);
 
 		expect(handlerCalled).toBe(true);
@@ -534,7 +542,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["-h"]);
 
 		expect(capturedHelp).toBe("true");
@@ -564,7 +572,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["--help", "extra-arg"]);
 
 		// Should NOT trigger formatHelp, instead handler is called with parsed args
@@ -597,7 +605,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["--verbose"]);
 
 		expect(result.exitCode).toBe(0);
@@ -629,7 +637,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler(["--flag1", "--flag2"]);
 
 		expect(result.exitCode).toBe(0);
@@ -659,7 +667,7 @@ describe("--help and missing-arg hint", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		const result = await commands[0].handler([]);
 
 		expect(result.exitCode).toBe(1);
@@ -684,7 +692,7 @@ describe("--help and missing-arg hint", () => {
 			eventBus: mockEventBus,
 			logger: mockLogger,
 		};
-		const result = await createDefineCommands([def], context)[0].handler(["--help"]);
+		const result = await bindCommands([def], context)[0].handler(["--help"]);
 
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("mycommand — Does something useful");
@@ -708,7 +716,7 @@ describe("--help and missing-arg hint", () => {
 			eventBus: mockEventBus,
 			logger: mockLogger,
 		};
-		const result = await createDefineCommands([def], context)[0].handler(["--help"]);
+		const result = await bindCommands([def], context)[0].handler(["--help"]);
 
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("special — Special command");
@@ -754,7 +762,7 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--tag", "first", "--tag", "second"]);
 
 		// Without preserveRepeatedFlags, last value wins
@@ -785,7 +793,7 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--tag", "first", "--tag", "second"]);
 
 		expect(capturedTag).toBe(JSON.stringify(["first", "second"]));
@@ -815,7 +823,7 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--tag", "only"]);
 
 		// Single occurrence: plain string, not wrapped in an array
@@ -846,7 +854,7 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--tags", "a", "--tags", "b", "--tags", "c"]);
 
 		expect(capturedTags).toBe(JSON.stringify(["a", "b", "c"]));
@@ -878,7 +886,7 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 			logger: mockLogger,
 		};
 
-		const commands = createDefineCommands(definitions, context);
+		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--a", "x", "--b", "y", "--a", "z"]);
 
 		// --a accumulated, --b single value

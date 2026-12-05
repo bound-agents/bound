@@ -107,7 +107,7 @@ async function readSource(
 /**
  * Write raw bytes to the target filesystem. Host writes create parent
  * directories on the way (matching boundless_write); sandbox writes go
- * over `/api/sandbox/file` PUT and let just-bash's MountableFs handle
+ * over `/api/sandbox/file` PUT and let the sandbox MountableFs handle
  * directory semantics.
  */
 async function writeTarget(

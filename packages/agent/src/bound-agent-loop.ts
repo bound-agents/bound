@@ -219,10 +219,9 @@ function containsRoutingSuggestion(content: string): boolean {
  * Mirrors boundless_bash's DEFAULT_TIMEOUT_MS (packages/less/src/tools/bash.ts)
  * so the two bash tools expose the same `timeout` contract and default. NOTE on
  * the residual difference: boundless_bash runs a subprocess and enforces the
- * timeout with SIGTERM/SIGKILL, whereas the sandbox is an in-process just-bash
- * interpreter — the timeout fires an AbortSignal that stops execution at the
- * next statement boundary (cooperative). It reliably bounds shell-level loops,
- * but a single synchronous python3/js-exec worker call runs to completion.
+ * timeout with SIGTERM/SIGKILL, whereas the sandbox runs in the unkernel Linux
+ * guest — the timeout fires an AbortSignal and the executor's watchdog stops
+ * the VM, so the next command boots a fresh one.
  */
 const DEFAULT_SANDBOX_EXEC_TIMEOUT_MS = 300_000;
 
@@ -3287,7 +3286,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * Run a sandbox (bms_bash) command with a wall-clock timeout derived from the
 	 * tool call's optional `timeout` arg (ms), defaulting to
 	 * DEFAULT_SANDBOX_EXEC_TIMEOUT_MS. The timeout fires an AbortSignal that
-	 * just-bash honors cooperatively (see the constant's note). On timeout we
+	 * the unkernel executor honors (see the constant's note). On timeout we
 	 * synthesize a 124 result (the conventional `timeout(1)` exit code) rather
 	 * than letting the abort throw escape the dispatch.
 	 *
@@ -3309,9 +3308,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			typeof timeoutArg === "number" && Number.isFinite(timeoutArg) && timeoutArg > 0
 				? timeoutArg
 				: DEFAULT_SANDBOX_EXEC_TIMEOUT_MS;
-		// just-bash applies `cwd` for this execution only and restores it afterward
-		// (ExecOptions.cwd), so the dedicated arg gives the same one-command scope an
-		// inline `cd` would, without leaking the directory into the next command.
+		// The executor applies `cwd` for this execution only, so the dedicated arg
+		// gives the same one-command scope an inline `cd` would, without leaking the
+		// directory into the next command.
 		const cwd = typeof cwdArg === "string" && cwdArg.length > 0 ? cwdArg : undefined;
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -3801,7 +3800,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 		// The exec wrapper in agent-factory.ts propagates RelayToolCallRequest
 		// objects from remote MCP proxy commands via loopContextStorage side-channel
-		// (just-bash strips extra fields from custom command return values).
+		// (command results are reduced to { stdout, stderr, exitCode }).
 		if (isRelayRequest(result)) {
 			return result;
 		}

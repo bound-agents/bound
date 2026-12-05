@@ -1,4 +1,4 @@
-import type { IFileSystem } from "just-bash";
+import type { IFileSystem } from "./vfs";
 
 const DEFAULT_MEMORY_THRESHOLD_BYTES = 500 * 1024 * 1024;
 

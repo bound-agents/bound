@@ -487,7 +487,7 @@ export async function generateMCPCommands(
 				// MCP Apps binding: if the dispatched tool carries `_meta.ui.resourceUri`
 				// (the `io.modelcontextprotocol/ui` capability), stash it on the loop
 				// context store so the agent loop can stamp it onto the persisted
-				// tool_result row's metadata. just-bash strips extra fields off the
+				// tool_result row's metadata. The sandbox strips extra fields off the
 				// return value, so — like relayRequest — this rides the side-channel.
 				// The binding describes the tool, so it is recorded regardless of call
 				// outcome; a UI-capable surface renders the result, error or not.
@@ -849,8 +849,8 @@ export function generateRemoteMCPProxyCommands(
 					if (hints.readOnlyHint !== undefined) annotations.readOnly = hints.readOnlyHint;
 				}
 
-				// Build RelayToolCallRequest. just-bash normalizes custom command
-				// return values to { stdout, stderr, exitCode, env }, stripping
+				// Build RelayToolCallRequest. The sandbox reduces command return
+				// values to { stdout, stderr, exitCode }, stripping
 				// extra fields like outboxEntryId. Store the full request in
 				// loopContextStorage so the agent loop can retrieve it after
 				// sandbox.exec returns.

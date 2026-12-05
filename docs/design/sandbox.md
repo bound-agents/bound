@@ -8,7 +8,16 @@ The two solve different problems. `@bound/sandbox` is an in-memory VFS whose con
 
 ## @bound/sandbox
 
-The sandbox package provides a controlled Bash execution environment built on top of the `just-bash` library. It manages a virtual filesystem, persists workspace changes to a SQLite database, and defines custom commands that agents can invoke.
+The sandbox package provides the agent's shell and virtual filesystem. It implements a native in-memory VFS, runs every shell command in the unkernel Linux guest, persists workspace changes to a SQLite database, and bridges Bound commands into the guest.
+
+### Virtual filesystem
+
+**Source:** `packages/sandbox/src/vfs/`
+
+`IFileSystem` is the VFS contract every sandbox filesystem implements (`InMemoryFs`, `MountableFs`, `McpResourceFs`). Paths are absolute POSIX paths; implementations collapse `.`/`..`, duplicate slashes, and trailing slashes. Failures throw Node-style errors whose `code` is the errno (`ENOENT`, `EISDIR`, `ENOTDIR`, `EEXIST`, `ENOTEMPTY`, `EINVAL`, `ELOOP`, `EPERM`, `EXDEV`, `EBUSY`, `EROFS`) and whose message starts with it (`ENOENT: no such file or directory, open '/x'`).
+
+- **`InMemoryFs`** stores bytes. A string write is encoded with the write's encoding (UTF-8 by default) and a read decodes with the read's, so a latin1 "binary string" (one char per byte, the form hydrated binary `files` rows take) written and read with the defaults round-trips unchanged. Writes create missing parent directories. Symlinks resolve on every path component (`lstat`, `readlink`, `rm`, `cp`, and `mv` do not follow the last one), with `ELOOP` after 40 hops. Hard links share one node, so a write through either path shows through both. `chmod` keeps permission bits only; `utimes` sets `mtime`.
+- **`MountableFs`** routes each path to the filesystem mounted at its matching prefix, or to its base. Mounts may not nest or sit at `/`. Mount points and their ancestors read as directories; `rm` and `mv` of a mount point fail with `EBUSY`. `cp` and `mv` across filesystems copy bytes, modes, and symlinks, then (for `mv`) remove the source; `link` across them fails with `EXDEV`. `getAllPaths()` merges the base with every mount's paths under its prefix.
 
 ### ClusterFs
 
@@ -135,7 +144,7 @@ interface PersistOptions {
 
 **Source:** `packages/sandbox/src/commands.ts`
 
-Custom commands give agents access to system capabilities (database queries, event publishing, etc.) that are not available through standard shell utilities. The framework wraps the `just-bash` `defineCommand` primitive with typed argument parsing and a shared context object.
+Custom commands give agents access to system capabilities (database queries, event publishing, etc.) that are not available through standard shell utilities. The framework pairs typed argument parsing with a shared context object; the unkernel host-command bridge dispatches each guest invocation through it.
 
 #### Types
 
@@ -167,11 +176,9 @@ interface CommandResult {
 
 `CommandContext` is injected at registration time and shared across all commands in the set. It provides access to the database, the CRDT site identifier, the event bus, and optional thread/task scoping.
 
-#### createDefineCommands
+#### runCommandDefinition
 
-> **Note:** `createDefineCommands()` now only processes MCP bridge commands. Native agent tools bypass this entirely and dispatch through the unified tool registry.
-
-`createDefineCommands(definitions, context)` takes an array of `CommandDefinition` objects and a single `CommandContext` and returns a list of `just-bash` `CustomCommand` objects ready to be passed to `createSandbox`.
+`runCommandDefinition(def, context, argv, io?)` parses `argv` and runs the handler. The unkernel host-command bridge calls it for every guest invocation, passing piped stdin and the guest process's `AbortSignal` as `io`.
 
 Argument parsing supports three input styles, chosen per-invocation based on the shape of `argv`:
 
@@ -183,10 +190,10 @@ If a required argument is absent (positional mode only), the handler returns `ex
 
 Per-invocation `threadId` and `taskId` are propagated through `loopContextStorage` (an `AsyncLocalStorage`) and merged into the `CommandContext` passed to the handler, so concurrent agent loops see their own scoping without sharing mutable context.
 
-#### Example: registering a custom command
+#### Example: defining a command
 
 ```typescript
-import { createDefineCommands } from "@bound/sandbox";
+import { runCommandDefinition } from "@bound/sandbox";
 import type { CommandDefinition, CommandContext } from "@bound/sandbox";
 
 const definitions: CommandDefinition[] = [
@@ -221,7 +228,7 @@ const context: CommandContext = {
   logger,
 };
 
-const commands = createDefineCommands(definitions, context);
+const result = await runCommandDefinition(definitions[0], context, ["SELECT 1"]);
 ```
 
 ---
@@ -230,15 +237,13 @@ const commands = createDefineCommands(definitions, context);
 
 **Source:** `packages/sandbox/src/sandbox-factory.ts`
 
-`createSandbox` assembles a `Sandbox` wrapping a `just-bash` `Bash` instance from a `ClusterFs`, a set of custom commands, and optional memory threshold and URL allowlist configuration. The returned `Sandbox` exposes `bash`, a `checkMemoryThreshold()` helper, the underlying `MemoryTracker`, a `UrlFilter`, and `linuxExecutor` (the opt-in unkernel executor, or `null`).
+`createSandbox` builds the sandbox's unkernel executor over a `ClusterFs`, wraps the ClusterFs with memory tracking, and applies an optional URL allowlist. The returned `Sandbox` exposes `executor` (the only shell), a `checkMemoryThreshold()` helper, the underlying `MemoryTracker`, a `UrlFilter`, and `dispose()` (stops the warm VM).
 
 ```typescript
 interface SandboxConfig {
   clusterFs: MountableFs;
-  commands: CustomCommand[];
   memoryThresholdBytes?: number;
   allowedUrlPrefixes?: string[];
-  executor?: "just-bash" | "unkernel"; // default "just-bash"
   unkernel?: {
     memoryMiB?: number;
     timeoutMs?: number;
@@ -251,38 +256,26 @@ interface SandboxConfig {
     distro?: UnkernelDistroSpec; // default { kind: "builtin" }
     fetchDistro?: FetchUnkernelDistro; // test seam; default unkernel's fetchDistro
   };
-  // Bridged into the unkernel guest as host commands; ignored under just-bash.
+  // Bridged into the guest as host commands when both are set.
   commandDefinitions?: CommandDefinition[];
   commandContext?: CommandContext;
 }
 
 interface Sandbox {
-  bash: Bash;
+  executor: UnkernelExecutor;
   checkMemoryThreshold: () => MemoryThresholdResult;
   memoryTracker: MemoryTracker;
   urlFilter: UrlFilter;
-  linuxExecutor: UnkernelExecutor | null;
+  dispose: () => Promise<void>;
 }
 ```
 
-Execution limits are fixed inside `createSandbox` and are not configurable:
-
-| Limit | Value |
-|---|---|
-| `maxCallDepth` | 50 |
-| `maxCommandCount` | 10 000 |
-| `maxLoopIterations` | 10 000 |
-
-`createSandbox` is the only place a `just-bash` `Bash` is constructed. It builds a private `Bash` subclass whose `exec(cmd, opts)` always calls the parent with `{ ...opts, rawScript: true }`. just-bash's default script normalization `trimStart()`s every non-heredoc line without tracking quotes, which strips indentation inside quoted multiline arguments (a `python3 -c` body, a `printf` literal) while the command still exits 0. With `rawScript` forced at the seam, every caller's script reaches the interpreter byte-for-byte, and no caller can opt out by omitting a flag.
-
-The subclass keeps the `Bash` type, so `registerCommand` and `fs` work unchanged. The interpreter re-enters through `this.exec`, so nested `bash -c` and `source` inherit `rawScript`. All other options (`signal`, `cwd`, `env`, `stdin`) pass through as given.
-
-Code outside `sandbox-factory.ts` never constructs `Bash` and never sets `rawScript`. `scripts/validate-sandbox-exec-seam.ts` (part of `bun check`) fails on any `new Bash(` or `rawScript` reference in `packages/*/src` outside the seam, and its allowlist is empty.
+The guest shell receives each command string byte-for-byte as `sh -c <command>`, so indentation inside quoted multiline arguments and heredocs is preserved.
 
 #### End-to-end sandbox creation example
 
 ```typescript
-import { createClusterFs, createDefineCommands, createSandbox } from "@bound/sandbox";
+import { createClusterFs, createSandbox, hydrateWorkspace } from "@bound/sandbox";
 
 // 1. Build the filesystem
 const clusterFs = createClusterFs({
@@ -296,36 +289,34 @@ await hydrateWorkspace(clusterFs, db);
 // 3. Take a pre-snapshot before the agent runs (scope to in-memory paths only)
 const preSnapshot = await snapshotWorkspace(clusterFs, { paths: clusterFs.getInMemoryPaths() });
 
-// 4. Register commands
-const commands = createDefineCommands(definitions, context);
-
-// 5. Create the sandbox
+// 4. Create the sandbox, bridging Bound commands into the guest
 const sandbox = await createSandbox({
   clusterFs,
-  commands,
+  commandDefinitions: definitions,
+  commandContext: context,
 });
 
-// 6. Run the agent's shell script inside the sandbox
-await sandbox.bash.exec('echo "hello from the sandbox"');
+// 5. Run the agent's shell script in the guest
+await sandbox.executor.exec('echo "hello from the sandbox"');
 
-// 7. Persist any changes the agent made
+// 6. Persist any changes the agent made
 const postSnapshot = await snapshotWorkspace(clusterFs, { paths: clusterFs.getInMemoryPaths() });
 const result = await persistWorkspaceChanges(
   db, siteId, preSnapshot, postSnapshot, eventBus, {}, clusterFs
 );
 ```
 
-### unkernel Linux executor
+### unkernel executor
 
 **Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `distro.ts`, `workspace-bridge.ts`, `host-commands.ts`, `readonly-fs-mount.ts`, `assets.ts`); selection in `packages/cli/src/commands/start/sandbox.ts`
 
-`createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. `createSandbox` itself defaults to `"just-bash"`, where `linuxExecutor` is `null`.
+Every sandbox shell command runs in [unkernel](https://github.com/pithings/unkernel), the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU.
 
-The daemon picks the executor with no operator config. `initSandbox()` calls `checkUnkernelSupport()`: when the runtime has WebAssembly JSPI it creates the sandbox with `executor: "unkernel"`, the same command definitions it hands just-bash (`workspool`, local MCP commands, remote MCP proxies) as `commandDefinitions` + `commandContext`, and `unkernel: { readOnlyMounts: { "/mcp": mcpResourceFs } }`. Without JSPI it keeps `executor: "just-bash"`. Startup logs `[sandbox] Sandbox ready (executor: unkernel)` or `(executor: just-bash)`. Under unkernel:
+`initSandbox()` creates the sandbox with `workspool`, the local MCP commands, and the remote MCP proxies as `commandDefinitions` + `commandContext`, and `unkernel: { readOnlyMounts: { "/mcp": mcpResourceFs } }`. It needs no operator config. Startup logs `[sandbox] Sandbox ready (executor: unkernel)`; on a runtime without WebAssembly JSPI it logs a warning instead, the VFS tools keep working, and every `bms_bash` call fails with `UnkernelUnsupportedError`. The daemon wiring:
 
-- `bms_bash` runs through `linuxExecutor.exec(cmd, { cwd, signal, timeoutMs })` inside `loopContextStorage.run(...)` (`createLoopSandbox` in `agent-factory.ts`), so bridged MCP commands see the loop's `threadId` / `taskId` and the `relayRequest` / `mcpApp` side channels. With `linuxExecutor` null it runs through `sandbox.bash.exec`. The native file tools always use the ClusterFs directly.
-- MCP hot reload (`reloadMcpServers`) and a resolved OAuth reconnect (`reconnectResolvedMcpServer`) call `linuxExecutor.syncCommands(...)` with `workspool`, the regenerated MCP commands, and the remote proxies, so a warm VM sees added, removed, and reconnected servers without a restart.
-- `NodeHandle.stop()` awaits `linuxExecutor.dispose()` before the DB closes, so the warm VM's worker thread never pins process exit and its last guest writes reach the ClusterFs.
+- `bms_bash` runs through `executor.exec(cmd, { cwd, signal, timeoutMs })` inside `loopContextStorage.run(...)` (`createLoopSandbox` in `agent-factory.ts`), so bridged MCP commands see the loop's `threadId` / `taskId` and the `relayRequest` / `mcpApp` side channels. The native file tools always use the ClusterFs directly.
+- MCP hot reload (`reloadMcpServers`) and a resolved OAuth reconnect (`reconnectResolvedMcpServer`) call `executor.syncCommands(...)` with `workspool`, the regenerated MCP commands, and the remote proxies, so a warm VM sees added, removed, and reconnected servers without a restart.
+- `NodeHandle.stop()` awaits `executor.dispose()` before the DB closes, so the warm VM's worker thread never pins process exit and its last guest writes reach the ClusterFs.
 
 `exec(command, { cwd, env, stdin, timeoutMs, signal })` resolves with `{ stdout, stderr, exitCode, timedOut, aborted }`. The executor keeps one warm VM across calls:
 
@@ -357,7 +348,7 @@ Containment:
 | Host mounts | Only the ClusterFs roots and the caller's `readOnlyMounts`, the latter served with `readOnly: true` |
 | Devices | No disks, display, sound, USB, or serial; JIT off; host commands only the ones registered (below) |
 
-The worker-thread boot matters for the watchdog: a guest stuck in a kernel livelock ([pithings/unkernel#6](https://github.com/pithings/unkernel/issues/6)) never yields, but the watchdog runs on the host thread and `stop()` kills the worker instead of asking the guest to exit. A timed-out or aborted command's partial writes are still synced back, matching just-bash's behavior for writes made before a failure.
+The worker-thread boot matters for the watchdog: a guest stuck in a kernel livelock ([pithings/unkernel#6](https://github.com/pithings/unkernel/issues/6)) never yields, but the watchdog runs on the host thread and `stop()` kills the worker instead of asking the guest to exit. A timed-out or aborted command's partial writes are still synced back.
 
 #### MCP host commands
 
@@ -365,10 +356,10 @@ The worker-thread boot matters for the watchdog: a guest stuck in a kernel livel
 
 The MCP bridge commands (`github-bound`, `tavily`, `workspool`, and every relayed server) are `CommandDefinition`s. `bridgeCommandDefinition(def, ctx)` adapts one to an unkernel `HostCommand`; unkernel links it at `/run/kw/bin/<name>`, first on the guest `PATH`, so a guest pipeline such as `echo q | tavily search --query - | jq .` runs the host handler as an ordinary guest process.
 
-- Arguments go through `runCommandDefinition`, the parser `createDefineCommands` uses for just-bash. `--flag value`, `key=value`, positional arguments, JSON arguments, repeated flags under `preserveRepeatedFlags`, missing-argument errors, and `--help` produce the same `args` record under both executors.
+- Arguments go through `runCommandDefinition`: `--flag value`, `key=value`, positional arguments, JSON arguments, repeated flags under `preserveRepeatedFlags`, missing-argument errors, and `--help` produce the same `args` record as a direct call.
 - Piped stdin is read (Web Stream, bounded by `maxStdinBytes`) and passed to the handler as `ctx.stdin`; a terminal stdin is never read, so an interactive guest never blocks on it. The guest process's `AbortSignal` arrives as `ctx.signal`.
 - The handler's `stdout` and `stderr` are written to the guest streams, truncated at `maxOutputBytes`. Its exit code is clamped to 0–255. A throw becomes stderr text and exit 1; the guest process going away (Ctrl-C, a closed pipe, VM teardown) aborts the signal and ends the call with exit 130. A rejected guest write is swallowed. Nothing a handler does rejects into unkernel.
-- unkernel invokes handlers from its vsock listener, outside the calling `exec()`'s async context. The executor captures the caller's `loopContextStorage` store at `exec()` time and runs each bridged handler inside it, so `threadId`, `taskId`, and the `relayRequest` / `mcpApp` side channels reach the agent loop as they do under just-bash.
+- unkernel invokes handlers from its vsock listener, outside the calling `exec()`'s async context. The executor captures the caller's `loopContextStorage` store at `exec()` time and runs each bridged handler inside it, so `threadId`, `taskId`, and the `relayRequest` / `mcpApp` side channels reach the agent loop.
 
 Registration lives on the executor, not the VM. `commandDefinitions` + `commandContext` (or `createSandbox({ commandDefinitions, commandContext })`) and raw `commands` seed the set; `addCommand(def, ctx)`, `addCommand(name, handler)`, `removeCommand(name)`, and `syncCommands(defs, ctx)` change it. A warm VM receives each change through `vm.addCommand` / `vm.removeCommand` without a reboot. Every boot links the current set through `createKernel({ commands })`, and changes made while a VM boots are reconciled onto it once it is up, so commands survive idle, watchdog, and crash teardown. A failed change on a VM that died or is being stopped is not an error; the next boot links the set. Names must match `[A-Za-z0-9_][A-Za-z0-9._+-]*`, and `kwcmd` / `kwbox` are reserved.
 
@@ -376,7 +367,7 @@ Registration lives on the executor, not the VM. `commandDefinitions` + `commandC
 
 **Source:** `packages/sandbox/src/unkernel/readonly-fs-mount.ts`
 
-`readOnlyMounts: { "/mcp": mcpResourceFs }` exposes MCP resources inside the guest. `createReadOnlyFsMount(source, { root?, makeError? })` wraps any just-bash `IFileSystem` (`McpResourceFs`, a ClusterFs subtree) as an unkernel 9p `Fs`:
+`readOnlyMounts: { "/mcp": mcpResourceFs }` exposes MCP resources inside the guest. `createReadOnlyFsMount(source, { root?, makeError? })` wraps any `IFileSystem` (`McpResourceFs`, a ClusterFs subtree) as an unkernel 9p `Fs`:
 
 - `getattr` (from `lstat`), `readdir` (`readdirWithFileTypes`, else `readdir` + `lstat`), `open` + `read(offset, length)`, `readlink`, and `statfs` read the source on demand.
 - Write bits are stripped from every mode, and regular files report `version: 0`, so the guest never caches resource data. An open file's `getattr` reports the size of the bytes it serves, which covers sources such as `McpResourceFs` whose listing reports size 0.

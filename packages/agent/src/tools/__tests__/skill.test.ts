@@ -1,9 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
-import { hydrateWorkspace } from "@bound/sandbox";
+import { hydrateWorkspace, InMemoryFs, MountableFs } from "@bound/sandbox";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
-import { InMemoryFs, MountableFs } from "just-bash";
 import type { ToolContext } from "../../types";
 import { createSkillTool } from "../skill";
 import { importSkillFromFiles } from "../skill-utils";

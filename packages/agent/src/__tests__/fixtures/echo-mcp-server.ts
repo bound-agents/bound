@@ -5,7 +5,7 @@
  * protocol via the official SDK server transport. Registered tools record the
  * exact `arguments` object they receive and echo it straight back, so a test
  * can compare what it put on the wire against what the server observed —
- * isolating every byte-handling hop that Bound controls (just-bash tokenizer,
+ * isolating every byte-handling hop that Bound controls (guest shell tokenizer,
  * the `--key value` parser, MCP arg coercion, JSON serialization, and the real
  * HTTP request body) from anything that happens inside a third-party MCP
  * service.

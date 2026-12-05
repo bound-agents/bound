@@ -6,7 +6,7 @@
  * this module. Each surface owns only its file *enumeration*; the matcher, the
  * bounded-preview contract, and the output format live here so the two cannot
  * diverge (the failure mode that bit us when the host shelled out to system grep
- * while the sandbox used just-bash's own regex engine).
+ * while the sandbox used its own regex engine).
  *
  * Matching is line-oriented (grep semantics): the pattern is tested against each
  * line independently, so it never spans a newline. Previews are windowed so a

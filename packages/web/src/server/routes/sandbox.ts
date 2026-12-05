@@ -1,6 +1,6 @@
 import { posix } from "node:path";
+import type { MountableFs } from "@bound/sandbox";
 import { Hono } from "hono";
-import type { MountableFs } from "just-bash";
 
 /**
  * Routes for direct read/write access to the sandbox cluster filesystem at
@@ -8,11 +8,11 @@ import type { MountableFs } from "just-bash";
  * (where the boundless TUI runs) and the bound runtime sandbox without
  * round-tripping bytes through the LLM context window.
  *
- * The cluster FS is a virtual `MountableFs` from just-bash, distinct from
+ * The cluster FS is the sandbox's virtual `MountableFs`, distinct from
  * the synced `files` table that `/api/files` exposes — those are an
  * end-of-loop snapshot of selected paths, while these endpoints hit the
  * live sandbox. Bytes are passed as raw octet-stream bodies and converted
- * to/from just-bash's binary-string convention (each char = 1 byte).
+ * to/from the VFS binary-string convention (each char = 1 byte).
  *
  * Security: relies on the same Host-header DNS-rebinding protection as
  * the rest of `/api/*`. No additional auth — the boundless TUI is the
@@ -47,7 +47,7 @@ export function createSandboxRoutes(clusterFs: MountableFs | null) {
 			}
 
 			try {
-				// just-bash IFileSystem returns string; binary content uses
+				// IFileSystem.readFile returns string; binary content uses
 				// "binary" encoding (each char = 1 byte). Round-trip through Buffer
 				// to produce raw octets for the wire.
 				const content = await clusterFs.readFile(path);
@@ -87,7 +87,7 @@ export function createSandboxRoutes(clusterFs: MountableFs | null) {
 
 			try {
 				const arrayBuffer = await c.req.arrayBuffer();
-				// Convert raw octets to just-bash's binary-string convention.
+				// Convert raw octets to the VFS binary-string convention.
 				const content = Buffer.from(arrayBuffer).toString("binary");
 				await clusterFs.writeFile(path, content);
 				return c.json({ bytes: arrayBuffer.byteLength });
