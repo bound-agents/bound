@@ -8,6 +8,7 @@ import {
 	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
 	findClusterConfigValueByKey,
+	findMessageById,
 	findTaskWorkspaceBinding,
 	findThreadById,
 	findThreadIdById,
@@ -436,6 +437,82 @@ function parkTask(
 		threadId: task.thread_id,
 		error: errorMsg,
 	});
+}
+
+/**
+ * Release a firing another dispatcher already started (#432). The deterministic
+ * wakeup message id for `(task.id, next_run_at)` already exists in `messages`,
+ * either because a peer's wakeup triplet replicated here before this host
+ * dispatched the same firing or because a prior local dispatch persisted it
+ * before dying (stale-running recovery). Re-inserting would throw
+ * `UNIQUE constraint failed: messages.id`, and the hard-error path would then
+ * fail the task and write a `failalert` into the live thread. The firing is not
+ * a failure, so the claim is released the way a completed firing releases it,
+ * without touching `consecutive_failures`, `run_count`, or the thread:
+ *  - cron: advance to the next cron instant (lease-guarded).
+ *  - heartbeat / consolidation: release the claim, then advance to the next boundary.
+ *  - event: release to `pending`; intake was not folded, so it stays pending for re-arm.
+ *  - deferred: one-shot, owned by the dispatcher that started it. Re-pending it
+ *    would re-derive the same firing key and skip forever, so it is closed as
+ *    `completed` with a result naming the existing wakeup. A peer's own
+ *    completion or failure write for the firing lands later and wins LWW.
+ * Every write is CAS-guarded on this dispatcher's lease; a miss means a peer
+ * already re-owned the row.
+ */
+function releaseAlreadyDispatchedFiring(
+	db: AppContext["db"],
+	task: Task,
+	logger: AppContext["logger"],
+	siteId: string,
+	leaseId: string,
+	wakeupMessageId: string,
+	lastUserInteractionAt: Date,
+): void {
+	const context = "already dispatched";
+	logger.info("[scheduler] Firing already dispatched elsewhere; releasing claim", {
+		taskId: task.id,
+		type: task.type,
+		nextRunAt: task.next_run_at,
+		wakeupMessageId,
+	});
+	if (task.type === "cron") {
+		rescheduleCronTask(db, task, logger, context, siteId, leaseId);
+		return;
+	}
+	if (task.type === "deferred") {
+		updateRowIf(
+			db,
+			"tasks",
+			task.id,
+			{ status: "running", lease_id: leaseId },
+			{
+				status: "completed",
+				result: `skipped: firing already dispatched (wakeup message ${wakeupMessageId} exists)`,
+				claimed_by: null,
+				claimed_at: null,
+				lease_id: null,
+			},
+			siteId,
+		);
+		return;
+	}
+	const released = updateRowIf(
+		db,
+		"tasks",
+		task.id,
+		{ status: "running", lease_id: leaseId },
+		{ status: "pending", claimed_by: null, claimed_at: null, lease_id: null },
+		siteId,
+	);
+	if (!released) {
+		logger.info(`[scheduler] Claim release skipped (${context}): lease no longer held`, {
+			taskId: task.id,
+			leaseId,
+		});
+		return;
+	}
+	rescheduleHeartbeat(db, task, logger, context, siteId, lastUserInteractionAt);
+	resetEventTask(db, task, logger, context, siteId);
 }
 
 /**
@@ -1884,6 +1961,27 @@ export class Scheduler {
 				const wakeupMessageId = firingIds?.wakeupMessageId ?? randomUUID();
 				const toolCallMessageId = firingIds?.toolCallMessageId ?? randomUUID();
 				const toolResultMessageId = firingIds?.toolResultMessageId ?? randomUUID();
+				// #432: the deterministic wakeup id already existing proves another
+				// dispatcher (a peer whose rows replicated here, or a prior local run
+				// before stale-running recovery) started this exact firing. Release
+				// the claim instead of re-inserting (UNIQUE violation → hard-error →
+				// failed task + failalert) or running a second loop. Checked before the
+				// event fold so no durable intake is claimed for a skipped firing; no
+				// await separates this check from the inserts below.
+				if (firingIds && findMessageById(this.ctx.db, wakeupMessageId)) {
+					releaseAlreadyDispatchedFiring(
+						this.ctx.db,
+						task,
+						this.ctx.logger,
+						this.ctx.siteId,
+						leaseId,
+						wakeupMessageId,
+						this.lastUserInteractionAt,
+					);
+					schedulerOutcome = "already_dispatched";
+					this.runningTasks.delete(task.id);
+					return;
+				}
 				let taskContent: string;
 				let durableClaimsToAck: { id: string; token: string }[] = [];
 				if (task.type === "heartbeat") {
@@ -2046,29 +2144,36 @@ export class Scheduler {
 
 						const quiescenceNote = `[System note: Quiescence is active (idle ${idleDuration}). Task intervals are stretched by ${multiplier}x. Normal interval: ${baseInterval}, effective: ${effectiveInterval}.]`;
 
-						insertRow(
-							this.ctx.db,
-							"messages",
-							{
-								// Same firing-key convergence as the wakeup triplet (#46): two
-								// hosts racing this firing derive the same id, so the quiescence
-								// note they each insert LWW-collapses to one row instead of
-								// doubling in the thread. Random fallback for event firings.
-								id: firingKey ? deriveFiringArtifactId(firingKey, "quiescence") : randomUUID(),
-								thread_id: threadId,
-								role: "developer",
-								content: quiescenceNote,
-								model_id: null,
-								tool_name: null,
-								created_at: taskNow,
-								modified_at: taskNow,
-								host_origin: this.ctx.siteId,
-								deleted: 0,
-								exit_code: null,
-								metadata: null,
-							},
-							this.ctx.siteId,
-						);
+						// Same firing-key convergence as the wakeup triplet (#46): two
+						// hosts racing this firing derive the same id, so the quiescence
+						// note they each insert LWW-collapses to one row instead of
+						// doubling in the thread. Random fallback for event firings. An
+						// already-present row (#432) is the same note, so skip the insert
+						// rather than throw a UNIQUE violation into the hard-error path.
+						const quiescenceId = firingKey
+							? deriveFiringArtifactId(firingKey, "quiescence")
+							: randomUUID();
+						if (!firingKey || !findMessageById(this.ctx.db, quiescenceId)) {
+							insertRow(
+								this.ctx.db,
+								"messages",
+								{
+									id: quiescenceId,
+									thread_id: threadId,
+									role: "developer",
+									content: quiescenceNote,
+									model_id: null,
+									tool_name: null,
+									created_at: taskNow,
+									modified_at: taskNow,
+									host_origin: this.ctx.siteId,
+									deleted: 0,
+									exit_code: null,
+									metadata: null,
+								},
+								this.ctx.siteId,
+							);
+						}
 					}
 				}
 
