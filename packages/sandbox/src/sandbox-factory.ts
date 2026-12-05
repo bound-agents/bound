@@ -1,5 +1,6 @@
 import type { MountableFs } from "just-bash";
 import { Bash, type BashExecResult, type CustomCommand, type ExecOptions } from "just-bash";
+import type { CommandContext, CommandDefinition } from "./commands";
 import {
 	type MemoryThresholdResult,
 	MemoryTracker,
@@ -79,6 +80,14 @@ export interface SandboxConfig {
 	executor?: SandboxExecutorKind;
 	/** unkernel executor tuning, used only when `executor` is `"unkernel"`. */
 	unkernel?: Omit<UnkernelExecutorOptions, "clusterFs">;
+	/**
+	 * Bound command definitions bridged into the unkernel guest as host
+	 * commands (`/run/kw/bin/<name>`), used only when `executor` is
+	 * `"unkernel"` and `commandContext` is set too. just-bash takes its
+	 * commands from `commands`.
+	 */
+	commandDefinitions?: CommandDefinition[];
+	commandContext?: CommandContext;
 }
 
 export interface Sandbox {
@@ -119,7 +128,16 @@ export async function createSandbox(config: SandboxConfig): Promise<Sandbox> {
 
 	const linuxExecutor =
 		config.executor === "unkernel"
-			? createUnkernelExecutor({ ...config.unkernel, clusterFs: config.clusterFs })
+			? createUnkernelExecutor({
+					...(config.commandDefinitions && config.commandContext
+						? {
+								commandDefinitions: config.commandDefinitions,
+								commandContext: config.commandContext,
+							}
+						: {}),
+					...config.unkernel,
+					clusterFs: config.clusterFs,
+				})
 			: null;
 
 	return {

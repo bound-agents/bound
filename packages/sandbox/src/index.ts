@@ -32,3 +32,16 @@ export {
 	type UnkernelExecutorOptions,
 	UnkernelUnsupportedError,
 } from "./unkernel/executor";
+export {
+	bridgeCommandDefinition,
+	bridgeCommandDefinitions,
+	HOST_COMMAND_ABORT_EXIT_CODE,
+	type HostCommandBridgeOptions,
+	type HostCommandLimits,
+	isValidHostCommandName,
+} from "./unkernel/host-commands";
+export {
+	createReadOnlyFsMount,
+	type ReadOnlyFsMountOptions,
+	ReadOnlyMountError,
+} from "./unkernel/readonly-fs-mount";

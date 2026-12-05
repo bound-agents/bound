@@ -53,6 +53,17 @@ whole guest is torn down. The guest's CPU is emulated, so it runs on any host op
 and architecture whose runtime provides WebAssembly JSPI (the Bun version Bound ships with
 does); without JSPI it reports an explicit unsupported error.
 
+Inside the guest, Bound's MCP server commands (such as `github-bound` or `tavily`) can be
+registered as host commands. Each one appears as a program on the guest's `PATH`, so it can
+sit in an ordinary pipeline (`echo hello | tavily search --query - | tr a-z A-Z`). Its
+arguments, `--help`, and repeated flags behave exactly as in the default shell. Piped input
+is capped at 1 MiB and each output stream at 8 MiB. Commands can be added or removed while
+the guest runs, and a fresh guest gets the current set.
+
+MCP resources can be mounted read-only at `/mcp` in the guest. Programs list and read them
+like files; any write fails with a read-only filesystem error, and nothing under `/mcp` is
+copied back into the virtual filesystem.
+
 ## Connected client filesystem
 
 A connected `boundless` terminal client, the command-line client that connects a local

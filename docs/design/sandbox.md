@@ -245,7 +245,13 @@ interface SandboxConfig {
     idleTimeoutMs?: number; // default 300000; 0 = stop after every command
     maxOutputBytes?: number;
     worker?: boolean;
+    commands?: Record<string, HostCommand>;     // raw unkernel host commands
+    hostCommandLimits?: { maxStdinBytes?: number; maxOutputBytes?: number };
+    readOnlyMounts?: Record<string, IFileSystem>; // e.g. { "/mcp": mcpResourceFs }
   };
+  // Bridged into the unkernel guest as host commands; ignored under just-bash.
+  commandDefinitions?: CommandDefinition[];
+  commandContext?: CommandContext;
 }
 
 interface Sandbox {
@@ -309,7 +315,7 @@ const result = await persistWorkspaceChanges(
 
 ### Opt-in unkernel Linux executor
 
-**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `workspace-bridge.ts`, `assets.ts`)
+**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `workspace-bridge.ts`, `host-commands.ts`, `readonly-fs-mount.ts`, `assets.ts`)
 
 `createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. just-bash remains the default and keeps serving `bash`, the MCP bridge commands, and the native file tools; nothing routes to the unkernel executor unless a caller invokes `linuxExecutor.exec()`.
 
@@ -339,9 +345,36 @@ Containment:
 | Wall clock | Per-command watchdog (`timeoutMs`, default 60 s) covering boot, the host sync, and the command; on expiry `stop()` terminates the kernel's worker thread and the result has `timedOut: true`, exit code 124 |
 | Cancellation | An aborted `signal` tears the VM down the same way; exit code 130 |
 | Output | `maxOutputBytes` (default 8 MiB) per stream; beyond it the guest program is killed |
-| Devices | No disks, display, sound, USB, serial, or host commands; JIT off |
+| Output of host commands | Piped stdin read up to `maxStdinBytes` (default 1 MiB, more fails the command with exit 1); each of stdout and stderr truncated at `maxOutputBytes` (default 8 MiB) with a note on stderr |
+| Host mounts | Only the ClusterFs roots and the caller's `readOnlyMounts`, the latter served with `readOnly: true` |
+| Devices | No disks, display, sound, USB, or serial; JIT off; host commands only the ones registered (below) |
 
 The worker-thread boot matters for the watchdog: a guest stuck in a kernel livelock ([pithings/unkernel#6](https://github.com/pithings/unkernel/issues/6)) never yields, but the watchdog runs on the host thread and `stop()` kills the worker instead of asking the guest to exit. A timed-out or aborted command's partial writes are still synced back, matching just-bash's behavior for writes made before a failure.
+
+#### MCP host commands
+
+**Source:** `packages/sandbox/src/unkernel/host-commands.ts`
+
+The MCP bridge commands (`github-bound`, `tavily`, `workspool`, and every relayed server) are `CommandDefinition`s. `bridgeCommandDefinition(def, ctx)` adapts one to an unkernel `HostCommand`; unkernel links it at `/run/kw/bin/<name>`, first on the guest `PATH`, so a guest pipeline such as `echo q | tavily search --query - | jq .` runs the host handler as an ordinary guest process.
+
+- Arguments go through `runCommandDefinition`, the parser `createDefineCommands` uses for just-bash. `--flag value`, `key=value`, positional arguments, JSON arguments, repeated flags under `preserveRepeatedFlags`, missing-argument errors, and `--help` produce the same `args` record under both executors.
+- Piped stdin is read (Web Stream, bounded by `maxStdinBytes`) and passed to the handler as `ctx.stdin`; a terminal stdin is never read, so an interactive guest never blocks on it. The guest process's `AbortSignal` arrives as `ctx.signal`.
+- The handler's `stdout` and `stderr` are written to the guest streams, truncated at `maxOutputBytes`. Its exit code is clamped to 0–255. A throw becomes stderr text and exit 1; the guest process going away (Ctrl-C, a closed pipe, VM teardown) aborts the signal and ends the call with exit 130. A rejected guest write is swallowed. Nothing a handler does rejects into unkernel.
+- unkernel invokes handlers from its vsock listener, outside the calling `exec()`'s async context. The executor captures the caller's `loopContextStorage` store at `exec()` time and runs each bridged handler inside it, so `threadId`, `taskId`, and the `relayRequest` / `mcpApp` side channels reach the agent loop as they do under just-bash.
+
+Registration lives on the executor, not the VM. `commandDefinitions` + `commandContext` (or `createSandbox({ commandDefinitions, commandContext })`) and raw `commands` seed the set; `addCommand(def, ctx)`, `addCommand(name, handler)`, `removeCommand(name)`, and `syncCommands(defs, ctx)` change it. A warm VM receives each change through `vm.addCommand` / `vm.removeCommand` without a reboot. Every boot links the current set through `createKernel({ commands })`, and changes made while a VM boots are reconciled onto it once it is up, so commands survive idle, watchdog, and crash teardown. A failed change on a VM that died or is being stopped is not an error; the next boot links the set. Names must match `[A-Za-z0-9_][A-Za-z0-9._+-]*`, and `kwcmd` / `kwbox` are reserved.
+
+#### Read-only `/mcp` 9p mount
+
+**Source:** `packages/sandbox/src/unkernel/readonly-fs-mount.ts`
+
+`readOnlyMounts: { "/mcp": mcpResourceFs }` exposes MCP resources inside the guest. `createReadOnlyFsMount(source, { root?, makeError? })` wraps any just-bash `IFileSystem` (`McpResourceFs`, a ClusterFs subtree) as an unkernel 9p `Fs`:
+
+- `getattr` (from `lstat`), `readdir` (`readdirWithFileTypes`, else `readdir` + `lstat`), `open` + `read(offset, length)`, `readlink`, and `statfs` read the source on demand.
+- Write bits are stripped from every mode, and regular files report `version: 0`, so the guest never caches resource data. An open file's `getattr` reports the size of the bytes it serves, which covers sources such as `McpResourceFs` whose listing reports size 0.
+- `create`, `mkdir`, `symlink`, `remove`, `rename`, `link`, `setattr`, and opening for write, truncate, or append throw `EROFS`. Source errors answer with their errno (the error's `code`, a leading `E…:` token in its message, else `EIO`). The executor builds these as unkernel `FsError`s.
+
+Read-only mounts are attached at boot with `{ readOnly: true }`, so the guest kernel refuses writes (`Read-only file system`) before they reach the host. They are never part of the synced mount set, so teardown writes nothing back and nothing under them reaches the `files` table. Mount paths may not overlap `/home/user`, `/tmp`, or `/run/bound/tmp`.
 
 The executor gates only on WebAssembly JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`; Bun 1.4.5 provides both). The guest's aarch64 CPU is emulated, so there is no OS or architecture allowlist: `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, and `win32-x64` all qualify. Without JSPI the executor is still created, `support` reports the reason, and `exec()` rejects with `UnkernelUnsupportedError` (`code: "UNKERNEL_UNSUPPORTED"`).
 
