@@ -9,8 +9,8 @@
  * `parsed: false` with zero counts.
  */
 
-import Parser from "tree-sitter";
-import Bash from "tree-sitter-bash";
+import type Parser from "tree-sitter";
+import { createTreeSitterParser } from "./tree-sitter-grammars.js";
 
 export interface BashCommandAnalysis {
 	/** False when the parser could not run; every count is then zero. */
@@ -81,9 +81,9 @@ let parser: Parser | undefined;
 
 function bashParser(): Parser {
 	if (!parser) {
-		const created = new Parser();
-		created.setLanguage(Bash);
-		parser = created;
+		// Throws a clean unavailable error when the bash grammar addon cannot
+		// load; analyzeBashCommand catches it and returns an unparsed analysis.
+		parser = createTreeSitterParser("bash");
 	}
 	return parser;
 }

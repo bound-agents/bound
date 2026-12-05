@@ -35,9 +35,13 @@ export function elfMachineName(machine: number): string {
 	return `ELF machine ${machine}`;
 }
 
-/** All native modules loaded by read-structure: its runtime plus each grammar. */
+/** All native modules loaded lazily by tree-sitter-grammars: its runtime plus each grammar. */
 export function treeSitterImports(source: string): string[] {
-	return [...source.matchAll(/^import\s+(?:.+?\s+from\s+)?["'](tree-sitter(?:-[^"']+)?)["'];?$/gm)]
+	return [
+		...source.matchAll(
+			/(?:^import\s+(?:.+?\s+from\s+)?|\brequire\()["'](tree-sitter(?:-[^"']+)?)["']/gm,
+		),
+	]
 		.map((match) => match[1])
 		.filter((name, index, all) => all.indexOf(name) === index)
 		.sort();
@@ -169,7 +173,7 @@ export async function stageTreeSitterNativeAddons(options: {
 	workspaceRoot: string;
 	arch: ReleaseArchitecture;
 }): Promise<void> {
-	const sourcePath = join(options.workspaceRoot, "packages/shared/src/read-structure.ts");
+	const sourcePath = join(options.workspaceRoot, "packages/shared/src/tree-sitter-grammars.ts");
 	const packageNames = treeSitterImports(await readFile(sourcePath, "utf8"));
 	if (packageNames.length === 0) throw new Error(`${sourcePath}: no Tree-sitter imports found`);
 	const entries = buildNativePackageManifest(packageNames, options.workspaceRoot, options.arch);

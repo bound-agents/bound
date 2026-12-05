@@ -51,7 +51,7 @@ describe("Tree-sitter native release staging", () => {
 	});
 
 	it("derives every staged filename from the installed Bun loader and binding.gyp target", () => {
-		const source = readFileSync(join(root, "packages/shared/src/read-structure.ts"), "utf8");
+		const source = readFileSync(join(root, "packages/shared/src/tree-sitter-grammars.ts"), "utf8");
 		const packageNames = treeSitterImports(source);
 		expect(packageNames).toEqual(Object.keys(expectedNativePaths));
 

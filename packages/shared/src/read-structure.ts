@@ -1,18 +1,12 @@
-import Parser from "tree-sitter";
-import Bash from "tree-sitter-bash";
-import C from "tree-sitter-c";
-import Cpp from "tree-sitter-cpp";
-import Go from "tree-sitter-go";
-import Java from "tree-sitter-java";
-import Kotlin from "tree-sitter-kotlin";
-import Python from "tree-sitter-python";
-import Ruby from "tree-sitter-ruby";
-import Rust from "tree-sitter-rust";
-import Swift from "tree-sitter-swift";
-import TypeScriptGrammars from "tree-sitter-typescript";
+import type Parser from "tree-sitter";
 import { computeLineHash } from "./hashline";
-
-const { typescript: TypeScript, tsx: Tsx } = TypeScriptGrammars;
+import {
+	createTreeSitterParser,
+	isTreeSitterUnavailableError,
+	loadTreeSitterGrammar,
+	type TreeSitterGrammarId,
+	type TreeSitterLanguage,
+} from "./tree-sitter-grammars";
 
 export interface StructureSymbol {
 	name: string;
@@ -213,8 +207,9 @@ function hasOnlyTolerableTypeScriptErrors(root: Parser.SyntaxNode): boolean {
 function extractTypeScriptStructure(source: string, path: string): ExtractedSymbol[] {
 	const extension = extensionForPath(path);
 	if (!extension) return [];
-	const parser = new Parser();
-	parser.setLanguage(TYPESCRIPT_ONLY_EXTENSIONS.has(extension) ? TypeScript : Tsx);
+	const parser = createTreeSitterParser(
+		TYPESCRIPT_ONLY_EXTENSIONS.has(extension) ? "typescript" : "tsx",
+	);
 	const tree = parser.parse(source);
 	if (tree.rootNode.hasError && !hasOnlyTolerableTypeScriptErrors(tree.rootNode)) {
 		throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
@@ -227,13 +222,12 @@ function extractTypeScriptStructure(source: string, path: string): ExtractedSymb
 }
 
 function parserExtractor(
-	language: Parameters<Parser["setLanguage"]>[0],
+	language: TreeSitterGrammarId,
 	nodeTypes: readonly string[],
 	nameField = "name",
 ): StructureExtractor {
 	return (source) => {
-		const parser = new Parser();
-		parser.setLanguage(language);
+		const parser = createTreeSitterParser(language);
 		const tree = parser.parse(source);
 		if (tree.rootNode.hasError) throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
 		return tree.rootNode.namedChildren.flatMap((node) => {
@@ -279,13 +273,16 @@ function parserExtractor(
 	};
 }
 
-const extractPythonStructure = parserExtractor(Python, ["class_definition", "function_definition"]);
-const extractGoStructure = parserExtractor(Go, [
+const extractPythonStructure = parserExtractor("python", [
+	"class_definition",
+	"function_definition",
+]);
+const extractGoStructure = parserExtractor("go", [
 	"type_declaration",
 	"function_declaration",
 	"method_declaration",
 ]);
-const extractRustStructure = parserExtractor(Rust, [
+const extractRustStructure = parserExtractor("rust", [
 	"struct_item",
 	"enum_item",
 	"union_item",
@@ -298,7 +295,7 @@ const extractRustStructure = parserExtractor(Rust, [
 	"const_item",
 ]);
 
-const extractJavaStructure = parserExtractor(Java, [
+const extractJavaStructure = parserExtractor("java", [
 	"class_declaration",
 	"interface_declaration",
 	"enum_declaration",
@@ -306,13 +303,12 @@ const extractJavaStructure = parserExtractor(Java, [
 	"annotation_type_declaration",
 ]);
 function parserExtractorWithName(
-	language: Parameters<Parser["setLanguage"]>[0],
+	language: TreeSitterGrammarId,
 	nodeTypes: readonly string[],
 	nameForNode: (node: Parser.SyntaxNode) => string | undefined,
 ): StructureExtractor {
 	return (source) => {
-		const parser = new Parser();
-		parser.setLanguage(language);
+		const parser = createTreeSitterParser(language);
 		const tree = parser.parse(source);
 		if (tree.rootNode.hasError) throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
 		return tree.rootNode.namedChildren.flatMap((node) => {
@@ -324,7 +320,7 @@ function parserExtractorWithName(
 }
 
 const extractKotlinStructure = parserExtractorWithName(
-	Kotlin,
+	"kotlin",
 	[
 		"class_declaration",
 		"object_declaration",
@@ -359,7 +355,7 @@ function declaratorName(node: Parser.SyntaxNode): string | undefined {
 }
 
 const extractCStructure = parserExtractorWithName(
-	C,
+	"c",
 	["struct_specifier", "union_specifier", "enum_specifier", "function_definition"],
 	(node) =>
 		node.childForFieldName("name")?.text ??
@@ -367,7 +363,7 @@ const extractCStructure = parserExtractorWithName(
 );
 
 const extractCppStructure = parserExtractorWithName(
-	Cpp,
+	"cpp",
 	[
 		"class_specifier",
 		"struct_specifier",
@@ -397,7 +393,7 @@ const extractCSharpStructure: StructureExtractor = (source) => {
 	}
 	return symbols;
 };
-const extractSwiftStructure = parserExtractor(Swift, [
+const extractSwiftStructure = parserExtractor("swift", [
 	"class_declaration",
 	"protocol_declaration",
 	"function_declaration",
@@ -417,8 +413,7 @@ const extractLuaStructure: StructureExtractor = (source) => {
 };
 
 const extractShellStructure: StructureExtractor = (source) => {
-	const parser = new Parser();
-	parser.setLanguage(Bash);
+	const parser = createTreeSitterParser("bash");
 	const tree = parser.parse(source);
 	if (tree.rootNode.hasError) throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
 	return tree.rootNode.namedChildren.flatMap((node) => {
@@ -446,8 +441,7 @@ const extractSqlStructure: StructureExtractor = (source) => {
 };
 
 const extractRubyStructure: StructureExtractor = (source) => {
-	const parser = new Parser();
-	parser.setLanguage(Ruby);
+	const parser = createTreeSitterParser("ruby");
 	const tree = parser.parse(source);
 	if (tree.rootNode.hasError) throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
 	return tree.rootNode.namedChildren.flatMap((node) => {
@@ -490,29 +484,27 @@ const EXTRACTORS: ReadonlyMap<string, StructureExtractor> = new Map([
 	...SQL_EXTENSIONS.map((extension) => [extension, extractSqlStructure] as const),
 ]);
 
-/** Grammar handle accepted by `Parser.setLanguage` and `new Parser.Query`. */
-export type TreeSitterLanguage = NonNullable<Parameters<Parser["setLanguage"]>[0]>;
-
 /**
  * Languages whose grammars load through the synchronous Bun path, so a full
  * syntax tree (not a scanner outline) is available for code-intelligence work.
- * C#, PHP, Lua, and SQL stay scanner-backed and are absent here.
+ * C#, PHP, Lua, and SQL stay scanner-backed and are absent here. Values are
+ * grammar ids resolved lazily by `tree-sitter-grammars.ts`.
  */
 const TREE_SITTER_LANGUAGES = {
-	typescript: TypeScript,
-	tsx: Tsx,
-	javascript: Tsx,
-	python: Python,
-	go: Go,
-	rust: Rust,
-	ruby: Ruby,
-	java: Java,
-	kotlin: Kotlin,
-	c: C,
-	cpp: Cpp,
-	swift: Swift,
-	bash: Bash,
-} as const satisfies Record<string, TreeSitterLanguage>;
+	typescript: "typescript",
+	tsx: "tsx",
+	javascript: "tsx",
+	python: "python",
+	go: "go",
+	rust: "rust",
+	ruby: "ruby",
+	java: "java",
+	kotlin: "kotlin",
+	c: "c",
+	cpp: "cpp",
+	swift: "swift",
+	bash: "bash",
+} as const satisfies Record<string, TreeSitterGrammarId>;
 
 export type TreeSitterLanguageName = keyof typeof TREE_SITTER_LANGUAGES;
 
@@ -554,7 +546,13 @@ export function isTreeSitterLanguageName(name: string): name is TreeSitterLangua
 	return Object.hasOwn(TREE_SITTER_LANGUAGES, name);
 }
 
+/** The grammar for a language. Throws a clean unavailable error when its native addon cannot load. */
 export function treeSitterLanguage(name: TreeSitterLanguageName): TreeSitterLanguage {
+	return loadTreeSitterGrammar(TREE_SITTER_LANGUAGES[name]);
+}
+
+/** The grammar id backing a language name. */
+export function treeSitterGrammarIdForLanguage(name: TreeSitterLanguageName): TreeSitterGrammarId {
 	return TREE_SITTER_LANGUAGES[name];
 }
 
@@ -598,7 +596,9 @@ export function extractSourceStructure(source: string, path = "structure.ts"): S
 	let extracted: ExtractedSymbol[];
 	try {
 		extracted = extractor(normalized, path);
-	} catch {
+	} catch (err) {
+		// A grammar whose native addon is missing on this host is not a parse error.
+		if (isTreeSitterUnavailableError(err)) throw err;
 		throw new Error(SOURCE_STRUCTURE_PARSE_ERROR);
 	}
 
