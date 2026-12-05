@@ -122,6 +122,24 @@ describe("startNode lifecycle teardown", () => {
 		expect(closeSpy).toHaveBeenCalledTimes(1);
 	}, 60_000);
 
+	it("stop() disposes the sandbox's unkernel executor", async () => {
+		const node = await startNode(
+			{ configDir },
+			{ webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
+		);
+		const executor = node.__test?.linuxExecutor ?? null;
+		// JSPI-capable runtimes (every Bun this repo pins) select unkernel.
+		expect(executor).not.toBeNull();
+		if (!executor) {
+			await node.stop();
+			return;
+		}
+		const disposeSpy = spyOn(executor, "dispose");
+		restorers.push(() => disposeSpy.mockRestore());
+		await node.stop();
+		expect(disposeSpy).toHaveBeenCalledTimes(1);
+	}, 60_000);
+
 	it("a late-phase startup failure unwinds every initialized phase and rethrows", async () => {
 		// initServer swallows its own bind failures (the node keeps running without
 		// a web UI), so the throw is injected at Phase 9 instead: the last phase,

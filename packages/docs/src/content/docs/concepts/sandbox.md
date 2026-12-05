@@ -28,12 +28,17 @@ This model gives the agent durable working files inside Bound's own storage, wit
 filesystem access left to a connected client. Its contents follow Bound's state model, with
 their own paths independent of any connected computer's directory layout.
 
-### Experimental Linux executor
+### Linux executor
 
-The agent shell over this filesystem is just-bash, a TypeScript bash interpreter. The sandbox
-package also carries an opt-in experimental executor backed by
-[unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly that
-runs real aarch64 Linux programs. It is off by default and is not wired to any agent tool yet.
+The agent shell over this filesystem runs real aarch64 Linux programs on hosts that support
+it, through an experimental executor backed by
+[unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
+Bound picks the executor at startup with no configuration: when the runtime provides
+WebAssembly JSPI (the Bun version Bound ships with does), `bms_bash` commands run in the
+Linux guest; otherwise they run in just-bash, a TypeScript bash interpreter. The startup log
+names the active one (`[sandbox] Sandbox ready (executor: unkernel)` or `just-bash`). MCP
+server commands and the read-only `/mcp` resource mount are available under either, and an
+MCP config reload reaches a running guest without a restart.
 
 When a caller selects it, the first command boots a Linux guest and copies the virtual
 `/home/user` and `/tmp` into it. Later commands reuse that running guest, which takes a few

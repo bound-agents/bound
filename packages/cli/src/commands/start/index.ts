@@ -91,6 +91,8 @@ export interface NodeHandle {
 	__test?: {
 		mcpClients: Map<string, { disconnect(): Promise<void> }>;
 		reloadMcpForReconnect(serverName: string): Promise<void>;
+		/** The sandbox's unkernel executor, or null under the just-bash fallback. */
+		linuxExecutor: { dispose(): Promise<void> } | null;
 	};
 }
 
@@ -220,6 +222,11 @@ async function bootNode(
 		mcpCommands,
 		mcpServerNames,
 	);
+	// A warm unkernel VM runs on a worker thread that pins process exit; stop it
+	// (flushing its last guest writes to the ClusterFs) before the DB closes.
+	stack.defer(async () => {
+		await sandbox?.linuxExecutor?.dispose();
+	});
 	const mcpCommandContext = commandContext ?? {
 		db: appContext.db,
 		siteId: appContext.siteId,
@@ -624,6 +631,7 @@ Press Ctrl+C to stop.
 			mcpClients: mcpClientsMap,
 			reloadMcpForReconnect: (serverName: string): Promise<void> =>
 				reloadMcpForReconnect?.(serverName) ?? Promise.resolve(),
+			linuxExecutor: sandbox?.linuxExecutor ?? null,
 		},
 	};
 }
