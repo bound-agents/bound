@@ -105,10 +105,17 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 	}
 
 	const CRON_SPEC = JSON.stringify({ type: "cron", expression: "0 * * * *" });
+	const HEARTBEAT_SPEC = JSON.stringify({ type: "heartbeat", interval_ms: 1_800_000 });
+
+	function specFor(type: "cron" | "deferred" | "heartbeat"): string {
+		if (type === "cron") return CRON_SPEC;
+		if (type === "heartbeat") return HEARTBEAT_SPEC;
+		return '{"type":"deferred"}';
+	}
 
 	function insertTask(opts: {
 		id: string;
-		type: "cron" | "deferred";
+		type: "cron" | "deferred" | "heartbeat";
 		threadId: string;
 		nextRunAt: string;
 	}): void {
@@ -129,15 +136,7 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 				0, 0, 0,
 				NULL, NULL, NULL, ?, 'system', ?, 0
 			)`,
-			[
-				opts.id,
-				opts.type,
-				opts.type === "cron" ? CRON_SPEC : '{"type":"deferred"}',
-				opts.threadId,
-				opts.nextRunAt,
-				now,
-				now,
-			],
+			[opts.id, opts.type, specFor(opts.type), opts.threadId, opts.nextRunAt, now, now],
 		);
 	}
 
@@ -301,4 +300,89 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 		// Wakeup triplet + the one pre-existing quiescence note.
 		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(4);
 	});
+
+	// The 2026-12-05T06:07Z incident (#445): the hub ran the 06:00 heartbeat
+	// firing and its wakeup triplet + quiescence note replicated to the spoke;
+	// the spoke then claimed the same pending row (same next_run_at) and its
+	// second insert of the deterministic ids threw UNIQUE constraint failed.
+	it("releases a heartbeat firing whose peer triplet and quiescence note already replicated", async () => {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		const nextRunAt = new Date(Date.now() - 60_000).toISOString();
+		insertThread(threadId);
+		insertTask({ id: taskId, type: "heartbeat", threadId, nextRunAt });
+		seedWakeupTriplet(taskId, nextRunAt, threadId);
+		insertMessage(
+			deriveFiringArtifactId(computeFiringKey(taskId, nextRunAt) as string, "quiescence"),
+			threadId,
+			"developer",
+			"peer quiescence note",
+		);
+
+		const configs: AgentLoopConfig[] = [];
+		const scheduler = new Scheduler(makeCtx(), recordingFactory(configs));
+		const { stop } = scheduler.start(10);
+		(scheduler as unknown as { lastUserInteractionAt: Date }).lastUserInteractionAt = new Date(
+			Date.now() - 2 * 3_600_000,
+		);
+		try {
+			await waitFor(
+				() => {
+					const t = taskRow(taskId);
+					return t.status === "pending" && t.next_run_at !== nextRunAt;
+				},
+				{ timeoutMs: 5000, message: "heartbeat firing was not released and advanced" },
+			);
+			await sleep(100);
+		} finally {
+			stop();
+		}
+
+		const task = taskRow(taskId);
+		expect(task.consecutive_failures).toBe(0);
+		expect(task.error ?? "").not.toContain("UNIQUE");
+		expect(task.lease_id).toBeNull();
+		expect(configs).toHaveLength(0);
+		expect(count("SELECT COUNT(*) AS c FROM messages WHERE role = 'alert'")).toBe(0);
+		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(4);
+	});
+
+	// A firing whose tool_call / tool_result rows exist without the wakeup row
+	// (wakeup lost from a partially-applied replication batch, or a partial local
+	// persist) must also release rather than collide on the second triplet insert.
+	for (const present of ["toolCallMessageId", "toolResultMessageId"] as const) {
+		it(`releases a firing when only the ${present} row of the triplet exists`, async () => {
+			const taskId = randomUUID();
+			const threadId = randomUUID();
+			const nextRunAt = new Date(Date.now() - 60_000).toISOString();
+			insertThread(threadId);
+			insertTask({ id: taskId, type: "cron", threadId, nextRunAt });
+			const ids = deriveFiringWakeupIds(computeFiringKey(taskId, nextRunAt) as string);
+			insertMessage(ids[present], threadId, "tool_result", "peer partial");
+
+			const configs: AgentLoopConfig[] = [];
+			const scheduler = new Scheduler(makeCtx(), recordingFactory(configs));
+			const { stop } = scheduler.start(10);
+			try {
+				await waitFor(
+					() => {
+						const t = taskRow(taskId);
+						return t.status !== "running" && t.next_run_at !== nextRunAt;
+					},
+					{ timeoutMs: 5000, message: "partial-triplet firing was not released" },
+				);
+				await sleep(100);
+			} finally {
+				stop();
+			}
+
+			const task = taskRow(taskId);
+			expect(task.status).toBe("pending");
+			expect(task.consecutive_failures).toBe(0);
+			expect(task.error ?? "").not.toContain("UNIQUE");
+			expect(configs).toHaveLength(0);
+			expect(count("SELECT COUNT(*) AS c FROM messages WHERE role = 'alert'")).toBe(0);
+			expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(1);
+		});
+	}
 });

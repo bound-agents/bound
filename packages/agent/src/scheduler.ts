@@ -1961,21 +1961,30 @@ export class Scheduler {
 				const wakeupMessageId = firingIds?.wakeupMessageId ?? randomUUID();
 				const toolCallMessageId = firingIds?.toolCallMessageId ?? randomUUID();
 				const toolResultMessageId = firingIds?.toolResultMessageId ?? randomUUID();
-				// #432: the deterministic wakeup id already existing proves another
+				// #432: any deterministic triplet id already existing proves another
 				// dispatcher (a peer whose rows replicated here, or a prior local run
 				// before stale-running recovery) started this exact firing. Release
 				// the claim instead of re-inserting (UNIQUE violation → hard-error →
-				// failed task + failalert) or running a second loop. Checked before the
-				// event fold so no durable intake is claimed for a skipped firing; no
-				// await separates this check from the inserts below.
-				if (firingIds && findMessageById(this.ctx.db, wakeupMessageId)) {
+				// failed task + failalert) or running a second loop. Every triplet id
+				// is checked, not just the wakeup (#445): a partially-present triplet
+				// (tool_call or tool_result without its wakeup row) collides on the
+				// second or third insert otherwise, after the wakeup row has already
+				// been written. Checked before the event fold so no durable intake is
+				// claimed for a skipped firing; no await separates this check from the
+				// inserts below.
+				const existingFiringId = firingIds
+					? [wakeupMessageId, toolCallMessageId, toolResultMessageId].find(
+							(id) => findMessageById(this.ctx.db, id) !== null,
+						)
+					: undefined;
+				if (existingFiringId !== undefined) {
 					releaseAlreadyDispatchedFiring(
 						this.ctx.db,
 						task,
 						this.ctx.logger,
 						this.ctx.siteId,
 						leaseId,
-						wakeupMessageId,
+						existingFiringId,
 						this.lastUserInteractionAt,
 					);
 					schedulerOutcome = "already_dispatched";
@@ -2685,29 +2694,35 @@ export class Scheduler {
 							// the claim-time instant (the reschedule below runs after this and
 							// does not mutate the in-memory task), so it yields the same key.
 							const firingKey = computeFiringKey(task.id, task.next_run_at);
-							insertRow(
-								this.ctx.db,
-								"messages",
-								{
-									// Firing-key convergence (#46): a split-brain double-dispatch
-									// that fails on both hosts derives the same alert id, so the
-									// "Task failed" rows LWW-collapse to one instead of doubling.
-									// Random fallback for event firings (no scheduled instant).
-									id: firingKey ? deriveFiringArtifactId(firingKey, "failalert") : randomUUID(),
-									thread_id: task.thread_id,
-									role: "alert",
-									content: `Task ${task.id} failed: ${errorMsg}`,
-									model_id: null,
-									tool_name: null,
-									created_at: now,
-									modified_at: now,
-									host_origin: this.ctx.siteId,
-									deleted: 0,
-									exit_code: null,
-									metadata: null,
-								},
-								this.ctx.siteId,
-							);
+							const alertId = firingKey
+								? deriveFiringArtifactId(firingKey, "failalert")
+								: randomUUID();
+							// A peer that failed the same firing already wrote this alert
+							// (same deterministic id); skip instead of colliding (#445).
+							if (!firingKey || findMessageById(this.ctx.db, alertId) === null)
+								insertRow(
+									this.ctx.db,
+									"messages",
+									{
+										// Firing-key convergence (#46): a split-brain double-dispatch
+										// that fails on both hosts derives the same alert id, so the
+										// "Task failed" rows LWW-collapse to one instead of doubling.
+										// Random fallback for event firings (no scheduled instant).
+										id: alertId,
+										thread_id: task.thread_id,
+										role: "alert",
+										content: `Task ${task.id} failed: ${errorMsg}`,
+										model_id: null,
+										tool_name: null,
+										created_at: now,
+										modified_at: now,
+										host_origin: this.ctx.siteId,
+										deleted: 0,
+										exit_code: null,
+										metadata: null,
+									},
+									this.ctx.siteId,
+								);
 						} catch (alertError) {
 							this.ctx.logger.error("Failed to persist task failure alert", {
 								error: alertError instanceof Error ? alertError.message : String(alertError),
