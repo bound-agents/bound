@@ -53,6 +53,19 @@ export interface CommandContext {
 	/** Cluster role ("hub"|"spoke"), for durable-relay routing. Optional: absent
 	 * on synthetic contexts, where relay routing falls back to legacy. */
 	topologyRole?: "hub" | "spoke";
+	/**
+	 * Piped stdin as UTF-8 text, set only by executors that forward it (the
+	 * unkernel host-command bridge). just-bash dispatch leaves it unset.
+	 */
+	stdin?: string;
+	/** Cancellation of the invoking guest process, set only by the unkernel host-command bridge. */
+	signal?: AbortSignal;
+}
+
+/** Per-invocation I/O an executor forwards into a {@link CommandDefinition} handler. */
+export interface CommandInvocationIo {
+	stdin?: string;
+	signal?: AbortSignal;
 }
 
 export interface CommandDefinition {
@@ -98,129 +111,143 @@ function formatHelp(def: CommandDefinition): CommandResult {
 	};
 }
 
+/**
+ * Parse `argv` the way every Bound command sees it and run the handler. Shared
+ * by the just-bash custom commands ({@link createDefineCommands}) and the
+ * unkernel host-command bridge, so both executors parse flags, repeated flags,
+ * `--help`, positional and JSON arguments identically.
+ */
+export async function runCommandDefinition(
+	def: CommandDefinition,
+	context: CommandContext,
+	argv: readonly string[],
+	io?: CommandInvocationIo,
+): Promise<CommandResult> {
+	if (!def.customHelp && argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+		return formatHelp(def);
+	}
+
+	const args: Record<string, string> = {};
+
+	// Detect if argv uses --key value or key=value format.
+	// Use a strict regex: a key=value token must start with an identifier
+	// (no whitespace before "="). This prevents SQL strings like
+	// "SELECT … WHERE deleted=0" from triggering key=value parsing — those
+	// tokens contain spaces before "=", so they fail /^[^\s=]+=/
+	const hasFlags = argv.some((a) => a === "-h" || a.startsWith("--") || /^[^\s=]+=/.test(a));
+
+	if (hasFlags) {
+		// Parse --key value pairs, key=value pairs, and leading positional args.
+		// Commands may mix positional and named-flag syntax, e.g.:
+		//   emit event_name --payload json
+		//   memorize key value --source agent
+		// Tokens that are neither --flags nor key=value are assigned to the
+		// next unfilled positional arg definition in declaration order.
+		let positionalCount = 0;
+		for (let i = 0; i < argv.length; i++) {
+			const arg = argv[i];
+			if (arg === "-h") {
+				args.help = "true";
+			} else if (arg.startsWith("--")) {
+				const flag = arg.slice(2);
+				const next = argv[i + 1];
+				if (next !== undefined && !next.startsWith("--")) {
+					// --flag value: consume next token as the value.
+					// When preserveRepeatedFlags is set and the flag was already seen,
+					// accumulate values as a JSON array string so MCP array params can
+					// be built from multiple --flag passes (e.g. --tag a --tag b).
+					if (def.preserveRepeatedFlags && flag in args) {
+						const prev = args[flag];
+						let arr: string[];
+						try {
+							const parsed = JSON.parse(prev);
+							arr = Array.isArray(parsed) ? parsed : [prev];
+						} catch {
+							arr = [prev];
+						}
+						arr.push(next);
+						args[flag] = JSON.stringify(arr);
+					} else {
+						args[flag] = next;
+					}
+					i++;
+				} else {
+					// Bare --flag (last token or followed by another --flag): boolean true
+					args[flag] = "true";
+				}
+			} else if (/^[^\s=]+=/.test(arg)) {
+				const eqIdx = arg.indexOf("=");
+				args[arg.slice(0, eqIdx)] = arg.slice(eqIdx + 1);
+			} else if (positionalCount < def.args.length) {
+				args[def.args[positionalCount].name] = arg;
+				positionalCount++;
+			}
+		}
+	} else if (def.args.length > 0) {
+		let argIndex = 0;
+		for (const argDef of def.args) {
+			if (argIndex < argv.length) {
+				args[argDef.name] = argv[argIndex];
+				argIndex++;
+			} else if (argDef.required) {
+				return {
+					stdout: "",
+					stderr: `Missing required argument: ${argDef.name}\n(run '${def.name} --help' for usage)\n`,
+					exitCode: 1,
+				};
+			}
+		}
+	} else if (argv.length > 0) {
+		try {
+			const jsonArgs = JSON.parse(argv.join(" "));
+			if (typeof jsonArgs === "object" && jsonArgs !== null) {
+				for (const [k, v] of Object.entries(jsonArgs)) {
+					args[k] = String(v);
+				}
+			}
+		} catch {
+			for (let i = 0; i < argv.length; i++) {
+				args[`arg${i}`] = argv[i];
+			}
+		}
+	}
+
+	try {
+		// Merge per-loop threadId/taskId from AsyncLocalStorage with the shared
+		// startup context, so commands like `purge --last` and `schedule` can
+		// access ctx.threadId without it being passed as an explicit argument.
+		// Safe for concurrent agent loops: AsyncLocalStorage propagates the
+		// correct value through async/await for each independent execution.
+		const loopStore = loopContextStorage.getStore();
+		let effectiveCtx: CommandContext = loopStore
+			? {
+					...context,
+					threadId: loopStore.threadId ?? context.threadId,
+					taskId: loopStore.taskId ?? context.taskId,
+				}
+			: context;
+		if (io) effectiveCtx = { ...effectiveCtx, stdin: io.stdin, signal: io.signal };
+
+		return await withCommandTelemetry(def.name, (span) => {
+			span.addEvent("sandbox.command.dispatch");
+			return def.handler(args, effectiveCtx);
+		});
+	} catch (error) {
+		const errorMsg = formatError(error);
+		return {
+			stdout: "",
+			stderr: `${errorMsg}\n`,
+			exitCode: 1,
+		};
+	}
+}
+
 export function createDefineCommands(
 	definitions: CommandDefinition[],
 	context: CommandContext,
 ): (CustomCommand & { handler: (argv: string[]) => Promise<CommandResult> })[] {
 	return definitions.map((def) => {
-		const handler = async (argv: string[]) => {
-			if (!def.customHelp && argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
-				return formatHelp(def);
-			}
-
-			const args: Record<string, string> = {};
-
-			// Detect if argv uses --key value or key=value format.
-			// Use a strict regex: a key=value token must start with an identifier
-			// (no whitespace before "="). This prevents SQL strings like
-			// "SELECT … WHERE deleted=0" from triggering key=value parsing — those
-			// tokens contain spaces before "=", so they fail /^[^\s=]+=/
-			const hasFlags = argv.some((a) => a === "-h" || a.startsWith("--") || /^[^\s=]+=/.test(a));
-
-			if (hasFlags) {
-				// Parse --key value pairs, key=value pairs, and leading positional args.
-				// Commands may mix positional and named-flag syntax, e.g.:
-				//   emit event_name --payload json
-				//   memorize key value --source agent
-				// Tokens that are neither --flags nor key=value are assigned to the
-				// next unfilled positional arg definition in declaration order.
-				let positionalCount = 0;
-				for (let i = 0; i < argv.length; i++) {
-					const arg = argv[i];
-					if (arg === "-h") {
-						args.help = "true";
-					} else if (arg.startsWith("--")) {
-						const flag = arg.slice(2);
-						const next = argv[i + 1];
-						if (next !== undefined && !next.startsWith("--")) {
-							// --flag value: consume next token as the value.
-							// When preserveRepeatedFlags is set and the flag was already seen,
-							// accumulate values as a JSON array string so MCP array params can
-							// be built from multiple --flag passes (e.g. --tag a --tag b).
-							if (def.preserveRepeatedFlags && flag in args) {
-								const prev = args[flag];
-								let arr: string[];
-								try {
-									const parsed = JSON.parse(prev);
-									arr = Array.isArray(parsed) ? parsed : [prev];
-								} catch {
-									arr = [prev];
-								}
-								arr.push(next);
-								args[flag] = JSON.stringify(arr);
-							} else {
-								args[flag] = next;
-							}
-							i++;
-						} else {
-							// Bare --flag (last token or followed by another --flag): boolean true
-							args[flag] = "true";
-						}
-					} else if (/^[^\s=]+=/.test(arg)) {
-						const eqIdx = arg.indexOf("=");
-						args[arg.slice(0, eqIdx)] = arg.slice(eqIdx + 1);
-					} else if (positionalCount < def.args.length) {
-						args[def.args[positionalCount].name] = arg;
-						positionalCount++;
-					}
-				}
-			} else if (def.args.length > 0) {
-				let argIndex = 0;
-				for (const argDef of def.args) {
-					if (argIndex < argv.length) {
-						args[argDef.name] = argv[argIndex];
-						argIndex++;
-					} else if (argDef.required) {
-						return {
-							stdout: "",
-							stderr: `Missing required argument: ${argDef.name}\n(run '${def.name} --help' for usage)\n`,
-							exitCode: 1,
-						};
-					}
-				}
-			} else if (argv.length > 0) {
-				try {
-					const jsonArgs = JSON.parse(argv.join(" "));
-					if (typeof jsonArgs === "object" && jsonArgs !== null) {
-						for (const [k, v] of Object.entries(jsonArgs)) {
-							args[k] = String(v);
-						}
-					}
-				} catch {
-					for (let i = 0; i < argv.length; i++) {
-						args[`arg${i}`] = argv[i];
-					}
-				}
-			}
-
-			try {
-				// Merge per-loop threadId/taskId from AsyncLocalStorage with the shared
-				// startup context, so commands like `purge --last` and `schedule` can
-				// access ctx.threadId without it being passed as an explicit argument.
-				// Safe for concurrent agent loops: AsyncLocalStorage propagates the
-				// correct value through async/await for each independent execution.
-				const loopStore = loopContextStorage.getStore();
-				const effectiveCtx: CommandContext = loopStore
-					? {
-							...context,
-							threadId: loopStore.threadId ?? context.threadId,
-							taskId: loopStore.taskId ?? context.taskId,
-						}
-					: context;
-
-				return await withCommandTelemetry(def.name, (span) => {
-					span.addEvent("sandbox.command.dispatch");
-					return def.handler(args, effectiveCtx);
-				});
-			} catch (error) {
-				const errorMsg = formatError(error);
-				return {
-					stdout: "",
-					stderr: `${errorMsg}\n`,
-					exitCode: 1,
-				};
-			}
-		};
+		const handler = (argv: string[]) => runCommandDefinition(def, context, argv);
 
 		const customCommand = defineCommand(def.name, handler) as CustomCommand & {
 			handler?: (argv: string[]) => Promise<CommandResult>;

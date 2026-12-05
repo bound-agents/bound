@@ -26,7 +26,15 @@
  * Containment:
  * - No network device: `net` is never passed, so the guest has only `lo`.
  * - A fixed guest memory size (`memoryMiB`, bounded), one CPU, no JIT, no
- *   disks, no display/sound/USB/serial devices, no host commands.
+ *   disks, no display/sound/USB/serial devices.
+ * - Host commands are only the ones the owner registers (`commands`,
+ *   `commandDefinitions`, `addCommand()`): Bound's MCP bridge commands linked
+ *   at `/run/kw/bin/<name>` through `host-commands.ts`, with stdin/output
+ *   caps. They are re-applied to every fresh VM, so a reboot after idle or
+ *   watchdog teardown keeps them.
+ * - `readOnlyMounts` (e.g. MCP resources at `/mcp`) are served by
+ *   `readonly-fs-mount.ts` with `{ readOnly: true }`; they are never part of
+ *   the write-back set.
  * - The kernel runs in a worker thread; a per-command wall-clock watchdog
  *   calls `stop()`, which terminates the worker. A guest stuck in a kernel
  *   livelock (pithings/unkernel#6) cannot block teardown, because the worker
@@ -38,7 +46,16 @@
  */
 
 import type { IFileSystem } from "just-bash";
+import type { HostCommand } from "unkernel";
+import { type CommandContext, type CommandDefinition, loopContextStorage } from "../commands";
 import { loadUnkernelKernel } from "./assets";
+import {
+	assertValidHostCommandName,
+	bridgeCommandDefinition,
+	bridgeCommandDefinitions,
+	type HostCommandLimits,
+} from "./host-commands";
+import { createReadOnlyFsMount } from "./readonly-fs-mount";
 import {
 	type GuestTreeFs,
 	readGuestTree,
@@ -143,6 +160,23 @@ export interface UnkernelExecutorOptions {
 	kernelPath?: string;
 	/** Module loader override (tests); lets unit tests exercise exec/watchdog/error paths without booting a guest. */
 	loadModule?: () => Promise<UnkernelModule>;
+	/** Raw unkernel host commands, by name, linked into every VM this executor boots. */
+	commands?: Record<string, HostCommand>;
+	/**
+	 * Bound command definitions (MCP bridge commands) bridged into host commands
+	 * through `host-commands.ts`; requires `commandContext`. A definition replaces
+	 * a raw `commands` entry of the same name.
+	 */
+	commandDefinitions?: CommandDefinition[];
+	commandContext?: CommandContext;
+	/** Stdin/output caps for bridged command definitions. */
+	hostCommandLimits?: HostCommandLimits;
+	/**
+	 * Read-only filesystems mounted into the guest at boot, by guest path (e.g.
+	 * `{ "/mcp": mcpResourceFs }`). Served over 9p with `readOnly: true`; the
+	 * guest's writes fail with EROFS and nothing is written back.
+	 */
+	readOnlyMounts?: Record<string, IFileSystem>;
 }
 
 export interface UnkernelExecOptions {
@@ -188,6 +222,18 @@ export interface UnkernelExecutor {
 	 * long-lived owners call this on shutdown.
 	 */
 	dispose(): Promise<void>;
+	/** The host commands registered now, applied to the warm VM and every later boot. */
+	readonly commandNames: readonly string[];
+	/**
+	 * Register a host command (a Bound definition bridged with `context`, or a
+	 * raw unkernel handler). Applied to a warm VM at once, without a reboot.
+	 */
+	addCommand(def: CommandDefinition, context: CommandContext): Promise<void>;
+	addCommand(name: string, handler: HostCommand): Promise<void>;
+	/** Unregister a host command and remove its link from a warm VM. */
+	removeCommand(name: string): Promise<void>;
+	/** Replace every registered command with `definitions` (e.g. after an MCP hot reload). */
+	syncCommands(definitions: CommandDefinition[], context: CommandContext): Promise<void>;
 }
 
 type UnkernelModule = typeof import("unkernel");
@@ -285,6 +331,31 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	const worker = options.worker ?? true;
 	const fs = options.clusterFs;
 	const getUnkernel = options.loadModule ?? loadUnkernel;
+	const commandLimits = options.hostCommandLimits ?? {};
+	const readOnlyMounts = validateReadOnlyMounts(options.readOnlyMounts ?? {});
+
+	/** The agent-loop store of the exec() running now, handed to bridged commands. */
+	let activeLoopStore: ReturnType<typeof loopContextStorage.getStore>;
+	const bridgeOptions = { ...commandLimits, loopContext: () => activeLoopStore };
+
+	/** Every registered host command; each boot links this set, warm VMs get deltas. */
+	const registered = new Map<string, HostCommand>();
+	for (const [name, handler] of Object.entries(options.commands ?? {})) {
+		assertValidHostCommandName(name);
+		registered.set(name, handler);
+	}
+	if (options.commandDefinitions?.length) {
+		if (!options.commandContext) {
+			throw new TypeError("unkernel commandDefinitions require a commandContext");
+		}
+		for (const [name, handler] of bridgeCommandDefinitions(
+			options.commandDefinitions,
+			options.commandContext,
+			bridgeOptions,
+		)) {
+			registered.set(name, handler);
+		}
+	}
 
 	let warm: WarmVm | null = null;
 	let bootCount = 0;
@@ -420,12 +491,23 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			} else {
 				const uk = await getUnkernel();
 				const mounts = await stageMounts(uk);
-				const mountOption: Record<string, { fs: GuestMemoryFs }> = {};
+				const mountOption: Record<string, { fs: unknown; readOnly?: boolean }> = {};
 				for (const mount of mounts) {
 					mountOption[guestMountPoint(mount.root as (typeof UNKERNEL_SYNCED_ROOTS)[number])] = {
 						fs: mount.guest,
 					};
 				}
+				// Read-only mounts are served live from their source and never
+				// joined to `mounts`, so teardown never writes them back.
+				for (const [guestPath, source] of readOnlyMounts) {
+					mountOption[guestPath] = {
+						fs: createReadOnlyFsMount(source, {
+							makeError: (code, message) => new uk.FsError(code, message),
+						}),
+						readOnly: true,
+					};
+				}
+				const bootCommands = new Map(registered);
 				bootCount++;
 				const bootPromise = uk.createKernel({
 					kernel: loadUnkernelKernel(options.kernelPath),
@@ -435,6 +517,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					jit: false,
 					worker,
 					mounts: mountOption,
+					...(bootCommands.size > 0 ? { commands: Object.fromEntries(bootCommands) } : {}),
 					log: () => {},
 				} as Parameters<UnkernelModule["createKernel"]>[0]) as Promise<KernelHandle>;
 				const booted = await Promise.race([
@@ -455,6 +538,8 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					return result(booted, limitMs);
 				}
 				warm = adopt(booted.handle, mounts);
+				// Commands added or removed while the VM booted.
+				await reconcileCommands(warm, bootCommands);
 			}
 
 			const current = warm;
@@ -513,7 +598,82 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 				? timeoutMs
 				: validatePositiveInt("timeoutMs", execOptions.timeoutMs, 1, ONE_DAY_MS);
 		if (execOptions.signal?.aborted) return abortedBeforeStart();
-		return serialize(() => run(command, execOptions, limitMs));
+		const loopStore = loopContextStorage.getStore();
+		return serialize(async () => {
+			activeLoopStore = loopStore;
+			try {
+				return await run(command, execOptions, limitMs);
+			} finally {
+				activeLoopStore = undefined;
+			}
+		});
+	}
+
+	/** Bring a freshly booted VM's links in line with `registered`. */
+	async function reconcileCommands(w: WarmVm, linked: Map<string, HostCommand>): Promise<void> {
+		for (const [name, handler] of registered) {
+			if (linked.get(name) !== handler) await w.vm.addCommand(name, handler);
+		}
+		for (const name of linked.keys()) {
+			if (!registered.has(name)) await w.vm.removeCommand(name);
+		}
+	}
+
+	/**
+	 * Apply a registry change to the warm VM, if one is up. A VM that dies or
+	 * is torn down meanwhile is not an error: the next boot links `registered`.
+	 */
+	async function applyToWarm(change: (vm: KernelHandle) => Promise<void>): Promise<void> {
+		const w = warm;
+		if (!w || w.dead || w.stopping) return;
+		try {
+			await change(w.vm);
+		} catch (error) {
+			if (warm === w && !w.dead && !w.stopping) throw error;
+		}
+	}
+
+	function addCommand(
+		defOrName: CommandDefinition | string,
+		contextOrHandler: CommandContext | HostCommand,
+	): Promise<void> {
+		let name: string;
+		let handler: HostCommand;
+		if (typeof defOrName === "string") {
+			if (typeof contextOrHandler !== "function") {
+				throw new TypeError("unkernel addCommand(name, handler) needs a handler function");
+			}
+			assertValidHostCommandName(defOrName);
+			name = defOrName;
+			handler = contextOrHandler;
+		} else {
+			if (typeof contextOrHandler === "function") {
+				throw new TypeError("unkernel addCommand(def, context) needs a CommandContext");
+			}
+			name = defOrName.name;
+			handler = bridgeCommandDefinition(defOrName, contextOrHandler, bridgeOptions);
+		}
+		registered.set(name, handler);
+		return applyToWarm((vm) => vm.addCommand(name, handler));
+	}
+
+	function removeCommand(name: string): Promise<void> {
+		if (!registered.delete(name)) return Promise.resolve();
+		return applyToWarm((vm) => vm.removeCommand(name));
+	}
+
+	async function syncCommands(
+		definitions: CommandDefinition[],
+		context: CommandContext,
+	): Promise<void> {
+		const next = bridgeCommandDefinitions(definitions, context, bridgeOptions);
+		const removed = [...registered.keys()].filter((name) => !next.has(name));
+		registered.clear();
+		for (const [name, handler] of next) registered.set(name, handler);
+		await applyToWarm(async (vm) => {
+			for (const name of removed) await vm.removeCommand(name);
+			for (const [name, handler] of next) await vm.addCommand(name, handler);
+		});
 	}
 
 	return {
@@ -531,7 +691,30 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		},
 		exec,
 		dispose: () => serialize(teardown),
+		get commandNames() {
+			return [...registered.keys()];
+		},
+		addCommand: addCommand as UnkernelExecutor["addCommand"],
+		removeCommand,
+		syncCommands,
 	};
+}
+
+/** Guest paths the executor's own synced mounts and their staging points occupy. */
+const RESERVED_GUEST_PATHS = [...UNKERNEL_SYNCED_ROOTS, TMP_STAGING_MOUNT];
+
+function validateReadOnlyMounts(mounts: Record<string, IFileSystem>): Map<string, IFileSystem> {
+	const valid = new Map<string, IFileSystem>();
+	for (const [guestPath, source] of Object.entries(mounts)) {
+		const overlaps = RESERVED_GUEST_PATHS.some(
+			(r) => r === guestPath || r.startsWith(`${guestPath}/`) || guestPath.startsWith(`${r}/`),
+		);
+		if (!/^\/[^\0]+$/.test(guestPath) || /\/\.{0,2}(\/|$)/.test(guestPath) || overlaps) {
+			throw new RangeError(`unkernel readOnlyMounts path is not allowed: ${guestPath}`);
+		}
+		valid.set(guestPath, source);
+	}
+	return valid;
 }
 
 function abortedBeforeStart(): UnkernelExecResult {
