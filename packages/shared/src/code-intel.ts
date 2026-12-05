@@ -13,13 +13,14 @@
  * errors are tolerated: tree-sitter's error recovery still yields usable nodes.
  */
 
-import Parser from "tree-sitter";
+import type Parser from "tree-sitter";
 import { computeLineHash } from "./hashline.js";
 import {
 	isTreeSitterLanguageName,
 	MAX_SOURCE_STRUCTURE_INPUT_BYTES,
 	TREE_SITTER_LANGUAGE_NAMES,
 	type TreeSitterLanguageName,
+	treeSitterGrammarIdForLanguage,
 	treeSitterLanguage,
 	treeSitterLanguageNameForPath,
 } from "./read-structure.js";
@@ -29,6 +30,11 @@ import {
 	DEFAULT_MAX_PREVIEW_CHARS,
 	type SearchFileInput,
 } from "./search.js";
+import {
+	createTreeSitterParser,
+	isTreeSitterGrammarAvailable,
+	treeSitterParserClass,
+} from "./tree-sitter-grammars.js";
 
 /** Hard ceiling on `maxResults`, whatever the caller asks for. */
 export const MAX_CODE_INTEL_RESULTS = 1000;
@@ -128,11 +134,16 @@ export const AST_QUERY_PRESETS: Readonly<Record<string, readonly string[]>> = {
 
 const parsers = new Map<TreeSitterLanguageName, Parser>();
 
+/**
+ * Parse `content`, or return undefined when it cannot be parsed. A language
+ * whose native grammar is unavailable on this host is skipped the same way, so
+ * one missing addon never fails a whole multi-language scan.
+ */
 function parse(language: TreeSitterLanguageName, content: string): Parser.SyntaxNode | undefined {
 	let parser = parsers.get(language);
 	if (!parser) {
-		parser = new Parser();
-		parser.setLanguage(treeSitterLanguage(language));
+		if (!isTreeSitterGrammarAvailable(treeSitterGrammarIdForLanguage(language))) return undefined;
+		parser = createTreeSitterParser(treeSitterGrammarIdForLanguage(language));
 		parsers.set(language, parser);
 	}
 	try {
@@ -410,7 +421,7 @@ function classifyQuery(query: string): CompiledQuery {
 
 function nodeTypeExists(language: TreeSitterLanguageName, type: string): boolean {
 	try {
-		new Parser.Query(treeSitterLanguage(language), `(${type})`);
+		new (treeSitterParserClass().Query)(treeSitterLanguage(language), `(${type})`);
 		return true;
 	} catch {
 		return false;
@@ -443,7 +454,7 @@ export function queryStructure(
 		let entry = queries.get(name);
 		if (!entry && compiled.mode === "sexp") {
 			try {
-				entry = new Parser.Query(treeSitterLanguage(name), compiled.source);
+				entry = new (treeSitterParserClass().Query)(treeSitterLanguage(name), compiled.source);
 			} catch (err) {
 				entry = err instanceof Error ? err : new Error(String(err));
 			}

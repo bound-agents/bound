@@ -357,3 +357,60 @@ jobs:
           # process-level failure is reconstructable offline from the artifact.
           path: test-results/
           if-no-files-found: ignore
+
+  # #428: a compiled Windows bound.exe/boundctl.exe once aborted on startup
+  # (even `--version`) because a Tree-sitter grammar without a Windows native
+  # build was evaluated at module load. Compile the real binaries and prove
+  # each one starts from an empty dir with a bare environment, the way the
+  # release job probes them. Windows needs SYSTEMROOT/WINDIR for Winsock and
+  # crypto initialization, and TEMP/TMP to extract embedded addons.
+  windows-binary-smoke:
+    name: Windows compiled binary smoke
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+
+      - name: Build compiled binaries
+        shell: bash
+        run: bun run build
+
+      - name: Smoke-test --version and --help on compiled binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          run_bare() {
+            env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$@"
+          }
+          for bin in bound boundctl boundless; do
+            exe="$GITHUB_WORKSPACE/dist/$bin.exe"
+            test -f "$exe" || { echo "::error::missing dist/$bin.exe"; exit 1; }
+            out="$(run_bare "$exe" --version 2>&1)" || { echo "$out"; echo "::error::$bin.exe --version exited non-zero"; exit 1; }
+            echo "$out"
+            case "$out" in
+              "$bin "*) ;;
+              *) echo "::error::$bin.exe --version printed '$out', expected prefix '$bin '"; exit 1 ;;
+            esac
+          done
+          for bin in bound boundctl; do
+            out="$(run_bare "$GITHUB_WORKSPACE/dist/$bin.exe" --help 2>&1)" || { echo "$out"; echo "::error::$bin.exe --help exited non-zero"; exit 1; }
+            case "$out" in
+              *"No native build was found"*) echo "$out"; echo "::error::$bin.exe --help loaded a native addon at startup"; exit 1 ;;
+            esac
+          done
