@@ -263,11 +263,11 @@ export function createBashTool(
 	testNamespace?: string,
 	processTracker?: SessionProcessTracker,
 ): ToolHandler {
-	return (args, signal, cwd) => {
+	return (args, signal, cwd, context) => {
 		return bashToolWithStreaming(args, signal, cwd, {
 			hostname,
 			shell,
-			sandbox,
+			sandbox: context?.sandbox ?? sandbox,
 			logger,
 			testNamespace,
 			processTracker,

@@ -1,14 +1,30 @@
 import type { ContentBlock } from "@bound/llm";
+import type { ResolvedSandboxConfig } from "./sandbox-policy";
 
 export interface ToolResult {
 	content: ContentBlock[];
 	isError?: boolean;
 }
 
+/**
+ * Per-call execution context a dispatcher may hand a tool handler.
+ *
+ * `sandbox` is the EFFECTIVE filesystem policy for this one call — the
+ * session's current posture (a TUI `/sandbox off|allow` override, or ACP
+ * `bypassPermissions`), resolved by the dispatcher at call time. It wins over
+ * the policy the handler captured at construction, so a live policy change
+ * reaches every confined tool (shell, write, edit, copy) on the next call
+ * without rebuilding the tool set. Absent → the construction-time policy.
+ */
+export interface ToolCallContext {
+	sandbox?: ResolvedSandboxConfig;
+}
+
 export type ToolHandler = (
 	args: Record<string, unknown>,
 	signal: AbortSignal,
 	cwd: string,
+	context?: ToolCallContext,
 ) => Promise<ToolResult>;
 
 /** The image media types a ContentBlock image source can carry. */

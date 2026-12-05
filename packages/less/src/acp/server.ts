@@ -405,6 +405,7 @@ export class BoundAcpAgent {
 			clientToolNames,
 			modelId,
 			logger: this.opts.logger,
+			sandbox: this.opts.sandbox,
 		});
 		const entry: SessionEntry = {
 			session,
@@ -447,10 +448,18 @@ export class BoundAcpAgent {
 				category: "model",
 				type: "select",
 				currentValue,
+				// Show the catalog display name (`Gemini 4 Neon`), never the internal id,
+				// as the web UI and TUI picker do (#423). The id stays the option value —
+				// the selection and routing key — and rides in the description so
+				// same-named entries stay distinguishable. Older servers omit
+				// display_name; fall back to the id.
 				options: sortClusterModelsById(models.models).map((model) => ({
 					value: model.id,
-					name: model.id,
-					description: `${model.provider} via ${model.host}`,
+					name: model.display_name || model.id,
+					description:
+						model.display_name && model.display_name !== model.id
+							? `${model.id} · ${model.provider} via ${model.host}`
+							: `${model.provider} via ${model.host}`,
 				})),
 			},
 		];

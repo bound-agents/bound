@@ -814,3 +814,96 @@ describe("AcpSession turn-fatal alert propagation", () => {
 		expect(res.stopReason).toBe("cancelled");
 	});
 });
+
+describe("AcpSession mode-driven sandbox (#424)", () => {
+	const CONFIGURED = {
+		enabled: true,
+		writablePaths: ["/granted"],
+		network: "blocked" as const,
+		onUnavailable: "error" as const,
+	};
+
+	function sandboxSetup() {
+		const seen: Array<{ tool: string; sandbox: unknown }> = [];
+		const recordingHandler =
+			(tool: string) =>
+			async (
+				_args: Record<string, unknown>,
+				_signal: AbortSignal,
+				_cwd: string,
+				context?: { sandbox?: unknown },
+			) => {
+				seen.push({ tool, sandbox: context?.sandbox });
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			};
+		const tools = ["boundless_write", "boundless_edit", "boundless_copy", "boundless_bash"];
+		const session = new AcpSession({
+			sessionId: "t1",
+			cwd: "/work",
+			hostname: "h",
+			shell: { toolName: "boundless_bash" } as AcpSessionDeps["shell"],
+			conn: {
+				sessionUpdate: async () => {},
+				requestPermission: async () => ({
+					outcome: { outcome: "selected", optionId: "allow_once" },
+				}),
+			},
+			client: {
+				sendMessage: () => {},
+				cancelThread: async (threadId: string) => ({
+					cancelled: true as const,
+					thread_id: threadId,
+				}),
+			},
+			toolHandlers: new Map(
+				tools.map((t) => [t, recordingHandler(t)]),
+			) as AcpSessionDeps["toolHandlers"],
+			clientToolNames: new Set(tools),
+			modelId: null,
+			sandbox: CONFIGURED,
+			logger: {
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+			} as unknown as AcpSessionDeps["logger"],
+		});
+		const runAll = async () => {
+			seen.length = 0;
+			for (const [i, tool] of tools.entries()) {
+				await session.handleToolCall(
+					call({
+						call_id: `c${i}-${Math.random()}`,
+						tool_name: tool,
+						arguments: { command: "true" },
+					}),
+				);
+			}
+			return [...seen];
+		};
+		return { session, runAll, tools };
+	}
+
+	it("default and acceptEdits keep the configured sandbox for file and shell tools", async () => {
+		const { session, runAll, tools } = sandboxSetup();
+		for (const mode of ["default", "acceptEdits"] as const) {
+			session.setMode(mode);
+			const seen = await runAll();
+			expect(seen.map((s) => s.tool)).toEqual(tools);
+			for (const s of seen) expect(s.sandbox).toEqual(CONFIGURED);
+		}
+	});
+
+	it("bypassPermissions disables the sandbox, and leaving it restores confinement", async () => {
+		const { session, runAll } = sandboxSetup();
+		session.setMode("bypassPermissions");
+		for (const s of await runAll()) {
+			expect(s.sandbox).toMatchObject({ enabled: false, writablePaths: [] });
+		}
+		session.setMode("acceptEdits");
+		for (const s of await runAll()) expect(s.sandbox).toEqual(CONFIGURED);
+		session.setMode("bypassPermissions");
+		for (const s of await runAll()) expect(s.sandbox).toMatchObject({ enabled: false });
+		session.setMode("default");
+		for (const s of await runAll()) expect(s.sandbox).toEqual(CONFIGURED);
+	});
+});

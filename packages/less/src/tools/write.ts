@@ -12,8 +12,8 @@ export function createWriteTool(
 	sandbox: ResolvedSandboxConfig = DISABLED_SANDBOX,
 	contextFiles?: readonly string[],
 ): ToolHandler {
-	return async (args, _signal, cwd) => {
-		return writeToolImpl(hostname, args, cwd, sandbox, contextFiles);
+	return async (args, _signal, cwd, context) => {
+		return writeToolImpl(hostname, args, cwd, context?.sandbox ?? sandbox, contextFiles);
 	};
 }
 

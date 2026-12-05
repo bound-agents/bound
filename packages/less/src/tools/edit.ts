@@ -12,8 +12,8 @@ export function createEditTool(
 	sandbox: ResolvedSandboxConfig = DISABLED_SANDBOX,
 	contextFiles?: readonly string[],
 ): ToolHandler {
-	return async (args, _signal, cwd) => {
-		return editToolImpl(hostname, args, cwd, sandbox, contextFiles);
+	return async (args, _signal, cwd, context) => {
+		return editToolImpl(hostname, args, cwd, context?.sandbox ?? sandbox, contextFiles);
 	};
 }
 
