@@ -169,7 +169,11 @@ jobs:
           for bin in "${expected[@]}"; do
             test -f "dist/$bin$ext" || { echo "::error::missing dist/$bin$ext"; exit 1; }
           done
-
+            expected+=(mxc-sandbox-probe)
+          fi
+          case "${{ matrix.target }}" in
+            darwin-arm64|linux-arm64) expected+=(unkernel-sandbox-probe) ;;
+          esac
       # mxc's Linux backend is bubblewrap, which the runner image lacks, and
       # Ubuntu 24.04's AppArmor blocks the unprivileged user namespaces it needs.
       - name: Prepare Linux bubblewrap sandbox
@@ -188,6 +192,15 @@ jobs:
           probe_dir="$(mktemp -d)"
           cd "$probe_dir"
           env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/mxc-sandbox-probe"
+
+      # The opt-in unkernel executor must boot its embedded unkernel.wasm from a
+      # node_modules-free binary on the arm64 targets it supports.
+      - name: Smoke-test compiled unkernel executor
+        if: matrix.target == 'darwin-arm64' || matrix.target == 'linux-arm64'
+        run: |
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe"
 
       # Windows needs SYSTEMROOT/WINDIR for Winsock and crypto initialization,
       # and TEMP/TMP so the binary can extract its embedded addons.

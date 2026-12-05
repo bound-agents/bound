@@ -230,7 +230,7 @@ const commands = createDefineCommands(definitions, context);
 
 **Source:** `packages/sandbox/src/sandbox-factory.ts`
 
-`createSandbox` assembles a `Sandbox` wrapping a `just-bash` `Bash` instance from a `ClusterFs`, a set of custom commands, and optional memory threshold and URL allowlist configuration. The returned `Sandbox` exposes `bash`, a `checkMemoryThreshold()` helper, the underlying `MemoryTracker`, and a `UrlFilter`.
+`createSandbox` assembles a `Sandbox` wrapping a `just-bash` `Bash` instance from a `ClusterFs`, a set of custom commands, and optional memory threshold and URL allowlist configuration. The returned `Sandbox` exposes `bash`, a `checkMemoryThreshold()` helper, the underlying `MemoryTracker`, a `UrlFilter`, and `linuxExecutor` (the opt-in unkernel executor, or `null`).
 
 ```typescript
 interface SandboxConfig {
@@ -238,6 +238,8 @@ interface SandboxConfig {
   commands: CustomCommand[];
   memoryThresholdBytes?: number;
   allowedUrlPrefixes?: string[];
+  executor?: "just-bash" | "unkernel"; // default "just-bash"
+  unkernel?: { memoryMiB?: number; timeoutMs?: number; maxOutputBytes?: number; worker?: boolean };
 }
 
 interface Sandbox {
@@ -245,6 +247,7 @@ interface Sandbox {
   checkMemoryThreshold: () => MemoryThresholdResult;
   memoryTracker: MemoryTracker;
   urlFilter: UrlFilter;
+  linuxExecutor: UnkernelExecutor | null;
 }
 ```
 
@@ -297,6 +300,42 @@ const result = await persistWorkspaceChanges(
   db, siteId, preSnapshot, postSnapshot, eventBus, {}, clusterFs
 );
 ```
+
+### Opt-in unkernel Linux executor
+
+**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `workspace-bridge.ts`, `assets.ts`)
+
+`createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. just-bash remains the default and keeps serving `bash`, the MCP bridge commands, and the native file tools; nothing routes to the unkernel executor unless a caller invokes `linuxExecutor.exec()`.
+
+`exec(command, { cwd, env, stdin, timeoutMs, signal })` resolves with `{ stdout, stderr, exitCode, timedOut, aborted }`. Each call:
+
+1. Stages the ClusterFs `/home/user` and `/tmp` trees (files, directories, symlinks, exact bytes) into fresh in-memory filesystems.
+2. Boots a fresh kernel on a worker thread and mounts those filesystems over 9p. `/home/user` mounts in place; the guest's `/tmp` is already a tmpfs mount point, so the synced tree mounts at `/run/bound/tmp` and a prelude bind-mounts it over `/tmp` before entering `cwd` (default `/home/user`).
+3. Runs `sh -c <command>` in the base system bundled inside `unkernel.wasm` (busybox plus unkernel's tools; no distro image is downloaded).
+4. Stops the VM and writes the guest's final tree back into the ClusterFs through its ordinary mutators: only changed paths are written, removed paths are `rm`'d, and an untouched tree leaves the ClusterFs mutation version unchanged.
+
+Because write-back uses the same ClusterFs the agent loop snapshots, guest writes reach the `files` table through the unchanged `snapshotWorkspace` → `persistWorkspaceChanges` path, with OCC conflict detection, `BEGIN IMMEDIATE`, and post-commit `file:changed` events (invariant #5). Only the ClusterFs is ever mounted: no host path reaches the guest, and unkernel's `nodeFs()` adapter is not used.
+
+Containment:
+
+| Gate | Behavior |
+|---|---|
+| Network | Default deny: `net` is never passed, so the guest has only `lo` |
+| Memory | Fixed per boot: `memoryMiB` default 256, bounded to [64, 4096]; one CPU, no memory fallback |
+| Wall clock | Per-command watchdog (`timeoutMs`, default 60 s) covering boot and the command; on expiry `stop()` terminates the kernel's worker thread and the result has `timedOut: true`, exit code 124 |
+| Cancellation | An aborted `signal` tears the VM down the same way; exit code 130 |
+| Output | `maxOutputBytes` (default 8 MiB) per stream; beyond it the guest program is killed |
+| Devices | No disks, display, sound, USB, serial, or host commands; JIT off |
+
+The worker-thread boot matters for the watchdog: a guest stuck in a kernel livelock ([pithings/unkernel#6](https://github.com/pithings/unkernel/issues/6)) never yields, but the watchdog runs on the host thread and `stop()` kills the worker instead of asking the guest to exit. A timed-out or aborted command's partial writes are still synced back, matching just-bash's behavior for writes made before a failure.
+
+Supported targets are `darwin-arm64` and `linux-arm64` with WebAssembly JSPI (Bun 1.4.5 provides it). On other targets the executor is still created, `support` reports the reason, and `exec()` rejects with `UnkernelUnsupportedError` (`code: "UNKERNEL_UNSUPPORTED"`).
+
+#### Compiled-binary embedding
+
+unkernel's default loader reads `unkernel.wasm` from beside its entry module, which inside a `bun build --compile` binary is `/$bunfs/root/`, where the bundler never placed the file (`BootError: cannot read /$bunfs/root/unkernel.wasm: ENOENT`). `assets.ts` imports `unkernel/unkernel.wasm` with `{ type: "file" }`, so the compiler embeds it, and the executor passes the bytes to `createKernel({ kernel })`. The base initramfs lives inside the kernel image, so this one embedded file is the whole guest. Each boot gets its own copy of the bytes, because a worker boot transfers (detaches) the buffer.
+
+`scripts/unkernel-sandbox-probe.ts` is the compiled smoke probe. `scripts/build.ts` compiles it to `dist/unkernel-sandbox-probe` on `darwin-arm64` and `linux-arm64`, and the release workflow runs it from an empty directory with a bare environment. It checks the ClusterFs round trip, loopback-only networking, and watchdog teardown followed by a clean boot.
 
 ---
 
