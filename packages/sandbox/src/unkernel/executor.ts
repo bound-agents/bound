@@ -43,12 +43,33 @@
  *   (`WebAssembly.Suspending` / `WebAssembly.promising`); the guest CPU is
  *   emulated, so the host OS and architecture do not matter. Without JSPI
  *   `exec()` rejects with {@link UnkernelUnsupportedError}.
+ *
+ * Root filesystem:
+ * - By default the guest runs the base system embedded in `unkernel.wasm`
+ *   (busybox and the kw tools), which needs no download. `distro` selects a
+ *   read-only distro image instead (see `./distro`), mounted under an
+ *   in-memory overlay, so the image never changes and every boot starts from
+ *   it. The image is resolved (and, for a named image, fetched) once per
+ *   executor, before the first boot's watchdog starts, and reused by later
+ *   boots. A resolution failure rejects `exec()`.
+ * - Distro images run programs as `user` by default; the executor runs the
+ *   prelude and command as root on every root filesystem, because the `/tmp`
+ *   bind mount and the cache drop need it (the base system's default user is
+ *   root already).
  */
 
 import type { IFileSystem } from "just-bash";
 import type { HostCommand } from "unkernel";
 import { type CommandContext, type CommandDefinition, loopContextStorage } from "../commands";
 import { loadUnkernelKernel } from "./assets";
+import {
+	type FetchUnkernelDistro,
+	type ResolvedUnkernelDistro,
+	resolveUnkernelDistro,
+	type UnkernelDistroFallback,
+	type UnkernelDistroSpec,
+	validateUnkernelDistroSpec,
+} from "./distro";
 import {
 	assertValidHostCommandName,
 	bridgeCommandDefinition,
@@ -71,7 +92,10 @@ const UNKERNEL_SYNCED_ROOTS = ["/home/user", "/tmp"] as const;
 /**
  * The guest's `/tmp` is a tmpfs mount point before any 9p mount lands, so the
  * ClusterFs `/tmp` is mounted at a staging path and bind-mounted over `/tmp`
- * by {@link GUEST_PRELUDE}. `/home/user` mounts in place.
+ * by {@link GUEST_PRELUDE}. `/home/user` mounts in place. unkernel creates
+ * both mount points and mounts them through its guest agent once init has
+ * run, so a distro init that mounts its own tmpfs on `/run` or `/tmp` does so
+ * first and cannot hide them.
  */
 const TMP_STAGING_MOUNT = "/run/bound/tmp";
 
@@ -158,6 +182,10 @@ export interface UnkernelExecutorOptions {
 	arch?: string;
 	/** Kernel image path override (tests); defaults to the embedded `unkernel.wasm`. */
 	kernelPath?: string;
+	/** Root filesystem. Default `{ kind: "builtin" }`: the embedded base system, no network. */
+	distro?: UnkernelDistroSpec;
+	/** `fetchDistro` override for `named` distros (tests); defaults to unkernel's. */
+	fetchDistro?: FetchUnkernelDistro;
 	/** Module loader override (tests); lets unit tests exercise exec/watchdog/error paths without booting a guest. */
 	loadModule?: () => Promise<UnkernelModule>;
 	/** Raw unkernel host commands, by name, linked into every VM this executor boots. */
@@ -214,6 +242,13 @@ export interface UnkernelExecutor {
 	readonly bootCount: number;
 	/** Whether a warm VM is running now. */
 	readonly warm: boolean;
+	/**
+	 * The distro image the last boot mounted as its root, or `null` for the
+	 * embedded base system (also before the first boot).
+	 */
+	readonly activeDistro: ResolvedUnkernelDistro | null;
+	/** Set when a `named` distro with `offlineFallback` booted the base system instead. */
+	readonly distroFallback: UnkernelDistroFallback | null;
 	exec(command: string, options?: UnkernelExecOptions): Promise<UnkernelExecResult>;
 	/**
 	 * Stop the warm VM, if any, after the running command (if any) finishes,
@@ -287,6 +322,8 @@ interface WarmMount {
 interface WarmVm {
 	vm: KernelHandle;
 	mounts: WarmMount[];
+	/** The distro image this VM booted, or `null` for the base system. */
+	distro: ResolvedUnkernelDistro | null;
 	/** Settles with an error outcome if the VM exits while not being stopped. */
 	died: Promise<Outcome>;
 	dead: boolean;
@@ -357,10 +394,40 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		}
 	}
 
+	const distroSpec = validateUnkernelDistroSpec(options.distro);
+	const injectedFetchDistro = options.fetchDistro;
+	const loadFetchDistro = injectedFetchDistro
+		? async () => injectedFetchDistro
+		: async () => ((await getUnkernel()) as unknown as typeof import("unkernel/node")).fetchDistro;
+
 	let warm: WarmVm | null = null;
 	let bootCount = 0;
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
 	let queue: Promise<void> = Promise.resolve();
+	let distroResolution: Promise<ResolvedUnkernelDistro | null> | null = null;
+	let activeDistro: ResolvedUnkernelDistro | null = null;
+	let distroFallback: UnkernelDistroFallback | null = null;
+
+	/**
+	 * The root image for the next boot, resolved once per executor. A failed
+	 * resolution is not kept, so a later `exec()` tries again.
+	 */
+	async function resolveDistro(signal: AbortSignal | undefined) {
+		if (distroSpec.kind === "builtin") return null;
+		distroResolution ??= resolveUnkernelDistro(distroSpec, {
+			fetchDistro: loadFetchDistro,
+			signal,
+			onFallback: (fallback) => {
+				distroFallback = fallback;
+			},
+		});
+		try {
+			return await distroResolution;
+		} catch (error) {
+			distroResolution = null;
+			throw error;
+		}
+	}
 
 	/** Run `task` after every earlier queued task, one at a time. */
 	function serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -440,10 +507,15 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		return mounts;
 	}
 
-	function adopt(vm: KernelHandle, mounts: WarmMount[]): WarmVm {
+	function adopt(
+		vm: KernelHandle,
+		mounts: WarmMount[],
+		distro: ResolvedUnkernelDistro | null,
+	): WarmVm {
 		const w: WarmVm = {
 			vm,
 			mounts,
+			distro,
 			died: Promise.resolve({ kind: "error", message: "" }),
 			dead: false,
 			stopping: false,
@@ -469,6 +541,19 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		// A VM that died while idle is reclaimed (and its last writes kept)
 		// before a fresh one boots.
 		if (warm?.dead) await teardown();
+
+		// The image is resolved outside the watchdog: a first download of a
+		// named distro can outlast any one command's limit.
+		let distro: ResolvedUnkernelDistro | null = null;
+		if (!warm) {
+			try {
+				distro = await resolveDistro(signal);
+			} catch (error) {
+				if (signal?.aborted) return result({ kind: "aborted" }, limitMs);
+				throw error;
+			}
+			if (signal?.aborted) return result({ kind: "aborted" }, limitMs);
+		}
 
 		// One watchdog covers boot, sync and the command: a kernel that wedges
 		// while booting is reclaimed the same way as one that wedges mid-command.
@@ -509,8 +594,10 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 				}
 				const bootCommands = new Map(registered);
 				bootCount++;
+				activeDistro = distro;
 				const bootPromise = uk.createKernel({
 					kernel: loadUnkernelKernel(options.kernelPath),
+					...(distro ? { distro: distro.path } : {}),
 					memoryMiB,
 					memoryFallbackMiB: [],
 					cpus: 1,
@@ -537,7 +624,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					for (const mount of mounts) mount.unsubscribe();
 					return result(booted, limitMs);
 				}
-				warm = adopt(booted.handle, mounts);
+				warm = adopt(booted.handle, mounts, distro);
 				// Commands added or removed while the VM booted.
 				await reconcileCommands(warm, bootCommands);
 			}
@@ -559,6 +646,8 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 						env: execOptions.env,
 						input: execOptions.stdin,
 						maxBuffer: maxOutputBytes,
+						// Distro images default to `user`; the bind mount needs root.
+						...(current.distro ? { user: "root" } : {}),
 					},
 				)
 				.then(
@@ -688,6 +777,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		},
 		get warm() {
 			return warm !== null && !warm.dead;
+		},
+		get activeDistro() {
+			return activeDistro;
+		},
+		get distroFallback() {
+			return distroFallback;
 		},
 		exec,
 		dispose: () => serialize(teardown),

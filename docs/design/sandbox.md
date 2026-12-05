@@ -248,6 +248,8 @@ interface SandboxConfig {
     commands?: Record<string, HostCommand>;     // raw unkernel host commands
     hostCommandLimits?: { maxStdinBytes?: number; maxOutputBytes?: number };
     readOnlyMounts?: Record<string, IFileSystem>; // e.g. { "/mcp": mcpResourceFs }
+    distro?: UnkernelDistroSpec; // default { kind: "builtin" }
+    fetchDistro?: FetchUnkernelDistro; // test seam; default unkernel's fetchDistro
   };
   // Bridged into the unkernel guest as host commands; ignored under just-bash.
   commandDefinitions?: CommandDefinition[];
@@ -315,14 +317,14 @@ const result = await persistWorkspaceChanges(
 
 ### Opt-in unkernel Linux executor
 
-**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `workspace-bridge.ts`, `host-commands.ts`, `readonly-fs-mount.ts`, `assets.ts`)
+**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `distro.ts`, `workspace-bridge.ts`, `host-commands.ts`, `readonly-fs-mount.ts`, `assets.ts`)
 
 `createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. just-bash remains the default and keeps serving `bash`, the MCP bridge commands, and the native file tools; nothing routes to the unkernel executor unless a caller invokes `linuxExecutor.exec()`.
 
 `exec(command, { cwd, env, stdin, timeoutMs, signal })` resolves with `{ stdout, stderr, exitCode, timedOut, aborted }`. The executor keeps one warm VM across calls:
 
 1. The first `exec()` stages the ClusterFs `/home/user` and `/tmp` trees (files, directories, symlinks, exact bytes) into in-memory filesystems (unkernel `MemoryFs`) and boots a kernel on a worker thread with those filesystems mounted over 9p. `/home/user` mounts in place; the guest's `/tmp` is already a tmpfs mount point, so the synced tree mounts at `/run/bound/tmp` and a prelude bind-mounts it over `/tmp` (once per VM; the prelude checks `/proc/mounts` first) before entering `cwd` (default `/home/user`).
-2. Each command runs as `sh -c <command>` in the base system bundled inside `unkernel.wasm` (busybox plus unkernel's tools; no distro image is downloaded). Later calls reuse the running VM: a warm command costs a few milliseconds instead of a 150–550 ms boot.
+2. Each command runs as `sh -c <command>` in the guest's root filesystem: by default the base system bundled inside `unkernel.wasm` (busybox plus unkernel's tools; no distro image is downloaded), or a distro image selected by `distro` (see [Root filesystem](#root-filesystem)). Later calls reuse the running VM: a warm command costs a few milliseconds instead of a 150–550 ms boot.
 3. Before a warm command, the executor walks the ClusterFs roots and applies only the paths that differ from the manifest the guest and ClusterFs last shared (`syncHostTreeIntoGuest`). The guest mounts use `cache=loose` with `metatimeout=1000`, so a file the host replaced can still read stale bytes from the guest page cache; when the sync applied anything, the prelude runs `echo 3 > /proc/sys/vm/drop_caches` first, and the command always sees the host's latest writes.
 4. After a command, each mount whose `MemoryFs.onChange` fired is written back into the ClusterFs through its ordinary mutators: only changed paths are written, removed paths are `rm`'d, and an untouched tree leaves the ClusterFs mutation version unchanged.
 
@@ -377,6 +379,29 @@ Registration lives on the executor, not the VM. `commandDefinitions` + `commandC
 Read-only mounts are attached at boot with `{ readOnly: true }`, so the guest kernel refuses writes (`Read-only file system`) before they reach the host. They are never part of the synced mount set, so teardown writes nothing back and nothing under them reaches the `files` table. Mount paths may not overlap `/home/user`, `/tmp`, or `/run/bound/tmp`.
 
 The executor gates only on WebAssembly JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`; Bun 1.4.5 provides both). The guest's aarch64 CPU is emulated, so there is no OS or architecture allowlist: `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, and `win32-x64` all qualify. Without JSPI the executor is still created, `support` reports the reason, and `exec()` rejects with `UnkernelUnsupportedError` (`code: "UNKERNEL_UNSUPPORTED"`).
+
+#### Root filesystem
+
+`distro` (an `UnkernelDistroSpec`, resolved by `distro.ts`) picks what the guest boots. There is no operator config file for it; callers pass it through `createSandbox({ unkernel: { distro } })` or `createUnkernelExecutor({ distro })`.
+
+| Spec | Root filesystem | Network |
+|---|---|---|
+| `{ kind: "builtin" }` (default, also when omitted) | The base initramfs embedded in `unkernel.wasm`: busybox and the kw tools | None; works offline |
+| `{ kind: "file", path }` | A local erofs or ext4 image labelled `kwroot` | None |
+| `{ kind: "named", name: "alpine" \| "debian", cacheDir?, releaseUrl?, offlineFallback? }` | An image from the unkernel release matching the installed package, via unkernel's `fetchDistro()` | First use only |
+
+A distro image is passed to `createKernel({ distro })`, which attaches it read-only as the first disk and lays an in-memory overlay over it as the root. The guest's root writes land in the overlay and vanish with the VM, so the image is byte-identical on every boot and safe to share between executors and processes. `/home/user` and `/tmp` still come from the ClusterFs over 9p, exactly as on the base system.
+
+Resolution happens once per executor, at the first cold boot, before that boot's watchdog starts: a first download of the Debian image (about 78 MB) can outlast any one command's `timeoutMs`. The `exec()` `signal` still cancels it. Later cold boots reuse the resolved path. `activeDistro` reports `{ kind, name, path }` for the image the last boot mounted, or `null` for the base system.
+
+- `file`: the path is made absolute and must name a readable regular file. A missing, unreadable, or non-file path rejects `exec()` with `UnkernelDistroError` (`code: "UNKERNEL_DISTRO_MISSING"`), and nothing boots.
+- `named`: `fetchDistro(name, { cacheDir, releaseUrl, signal })` downloads the image once, checks it against the release's `distros.json` (size and SHA-256), and keeps it in unkernel's cache directory (`defaultCacheDir()`: `$UNKERNEL_CACHE_DIR`, else `$XDG_CACHE_HOME/unkernel` or `~/.cache/unkernel`) unless `cacheDir` overrides it. A verified cached copy needs no network. A fetch failure rejects `exec()` with `UnkernelDistroError` (`code: "UNKERNEL_DISTRO_FETCH"`, the `DistroFetchError` as `cause`). A failed resolution is not kept, so the next `exec()` tries again.
+- `offlineFallback: true`: when `fetchDistro` fails with `offline` set (the network is unreachable and nothing usable is cached), the executor boots the base system instead, `activeDistro` stays `null`, and `distroFallback` records `{ name, reason }`. The fallback holds for the executor's lifetime. Integrity failures (a size or SHA-256 mismatch) never fall back.
+- An invalid spec (empty path, unknown name or kind) throws `UnkernelDistroError` (`code: "UNKERNEL_DISTRO_INVALID"`) when the executor is created.
+
+Distro images run `exec()` programs as the account `user` by default, but the prelude's bind mount and `drop_caches` write need root. On a distro the executor passes `user: "root"`, so commands run as root on every root filesystem, as they already do on the base system. unkernel creates the `/home/user` and `/run/bound/tmp` mount points and mounts them through its guest agent after init has run, so a distro init that mounts its own tmpfs on `/run` or `/tmp` does so first and cannot hide them; the prelude's `/proc/mounts` check and bind work the same under busybox and util-linux `mount`.
+
+The executor never snapshots a VM. A caller adding `snapshot()` / `createKernel({ restore })` would need to restore against the same distro image (unkernel identifies it by content and rejects a different one) and pass the same `mounts`; the 9p mounts' contents are not part of a snapshot, so the ClusterFs trees would have to be restaged first.
 
 #### Compiled-binary embedding
 
