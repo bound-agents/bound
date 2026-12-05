@@ -15,7 +15,7 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
-import { ensureKeypair, exportPublicKey } from "../crypto.js";
+import { encodeKeyringPublicKey, ensureKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
 import { WsSyncClient } from "../ws-client.js";
@@ -236,15 +236,15 @@ describe("WsSyncClient — handshake failure recording", () => {
 		const hubKp = await ensureKeypair(join(tmpDir, "hub"));
 		spokeDb = new Database(":memory:");
 		createSyncTestSchema(spokeDb);
-		// Minimal keyring so getSymmetricKey resolves for the (never-reached) hub.
+		// Minimal keyring so the KeyManager knows the (never-reached) hub.
 		const keyring = {
 			hosts: {
 				[hubKp.siteId]: {
-					public_key: await exportPublicKey(hubKp.publicKey),
+					public_keys: { "ml-dsa-87": encodeKeyringPublicKey(hubKp) },
 					url: "http://localhost:1",
 				},
 				[kp.siteId]: {
-					public_key: await exportPublicKey(kp.publicKey),
+					public_keys: { "ml-dsa-87": encodeKeyringPublicKey(kp) },
 					url: "http://localhost:2",
 				},
 			},

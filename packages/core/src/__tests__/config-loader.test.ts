@@ -547,7 +547,7 @@ export default {
 		it("returns each present optional config as a typed Result keyed by basename", async () => {
 			writeJsonConfig("sync.json", { hub: "wss://hub.example.com" });
 			writeJsonConfig("keyring.json", {
-				hosts: { hub: { public_key: "ed25519:abc", url: "wss://hub.example.com" } },
+				hosts: { hub: { public_keys: { "ml-dsa-87": "abc" }, url: "wss://hub.example.com" } },
 			});
 			writeJsonConfig("memory.json", { pinned_count_cap: 3 });
 

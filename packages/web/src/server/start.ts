@@ -201,7 +201,7 @@ export async function createWebServer(
 }
 
 /**
- * Create the sync server: WebSocket sync transport with Ed25519 auth.
+ * Create the sync server: WebSocket sync transport with in-band ML-DSA-87 handshake auth.
  * Binds to PORT (default 3000) on BIND_HOST (default localhost).
  * Returns null if sync prerequisites are missing.
  */
@@ -223,7 +223,6 @@ export async function createSyncServer(
 	const wsHandlers = instrumentSyncWebSocketHandlers(
 		createWsHandlers({
 			connectionManager: wsConnectionManager,
-			keyring: config.keyring,
 			keyManager: config.keyManager,
 			logger: config.logger,
 			idleTimeout: config.wsConfig?.idleTimeout,

@@ -41,7 +41,7 @@ Bound is a distributed, model-agnostic personal agent system built as a Bun mono
                                           |
                               +-----------v-----------+
                               |      @bound/sync      |
-                              |  Ed25519 | HTTP Sync  |
+                              |   ML-DSA-87 WS Sync   |
                               +-----------+-----------+
 ```
 
@@ -215,12 +215,12 @@ Every write to a synced table also writes to `change_log` via the transactional 
 
 **Agent skills system.** Skills are operator-defined SKILL.md files stored in the `skills` table (synced via LWW). When a task's payload specifies a skill name, its body is injected as a system message into the context assembly pipeline. Skills include frontmatter with name, description, and activation triggers. Four built-in commands (`skill-activate`, `skill-list`, `skill-read`, `skill-retire`) manage the lifecycle. A bundled skill-authoring skill is seeded idempotently on startup via `seedSkillAuthoring()`.
 
-**Ed25519 cryptographic identity.** Each host's site_id is derived from its Ed25519 public key (first 16 bytes of SHA-256, hex). Keypair stored at `data/host.key` (mode 0600) and `data/host.pub`.
+**ML-DSA-87 cryptographic identity.** A new host's site_id is derived from its ML-DSA-87 public key (first 16 bytes of SHA-512 over the SPKI, hex) and then persisted in `host_meta`. Keypair stored at `data/host.ml-dsa-87.key` (mode 0600) and `data/host.ml-dsa-87.pub`.
 
 ## Further Reading
 
 - [Core Infrastructure](core-infrastructure.md) -- `@bound/shared` types and config schemas, `@bound/core` SQLite schema and change log
-- [Sync Protocol](sync-protocol.md) -- Ed25519 signing, reducers, three-phase sync
+- [Sync Protocol](sync-protocol.md) -- ML-KEM-1024 / ML-DSA-87 handshake, reducers, three-phase sync
 - [Sandbox](sandbox.md) -- virtual filesystem, command framework, boundless filesystem sandbox
 - [Inference Backends](inference-backends.md) -- LLM driver shims, capabilities, model routing
 - [Agent System](agent-system.md) -- agent loop, scheduler, commands, MCP bridge

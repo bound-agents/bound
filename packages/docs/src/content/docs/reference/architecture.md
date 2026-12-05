@@ -16,7 +16,7 @@ Bound is a Bun workspace with these package responsibilities:
 | --- | --- |
 | `shared` | Types, events, and configuration schemas |
 | `core` | SQLite schema, database layer, and change-log outbox |
-| `sync` | Ed25519 identity, encrypted WebSocket sync, and conflict resolution |
+| `sync` | ML-DSA-87 identity, encrypted WebSocket sync, and conflict resolution |
 | `sandbox` | In-memory virtual filesystem and command framework |
 | `llm` | Large language model (LLM) driver shims for Bedrock, Anthropic, OpenAI-compatible providers, and others |
 | `loop` | Agent-loop contracts, stream parsing, retries, and timeouts |

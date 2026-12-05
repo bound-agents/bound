@@ -130,7 +130,6 @@ describe("createWsHandlers — server sendFrame result handling", () => {
 		} as any;
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring: { hosts: {} },
 			keyManager: {} as any,
 			wsTransport,
 			sendRetryMs,
@@ -143,6 +142,7 @@ describe("createWsHandlers — server sendFrame result handling", () => {
 			siteId: "fake-peer",
 			symmetricKey: new Uint8Array(32).fill(1),
 			sendState: "ready" as "ready" | "pressured",
+			phase: "authenticated" as const,
 		};
 		const closed: Array<{ code: number }> = [];
 		const ws = {
@@ -263,36 +263,19 @@ describe("createWsHandlers — handleUpgrade failure paths", () => {
 	it("returns a 500 when server.upgrade reports the upgrade failed", async () => {
 		const manager = new WsConnectionManager();
 		const keyManager = {
-			suite: { kem: null },
-			getSymmetricKey: () => new Uint8Array(32),
 			getFingerprint: () => "0123456789abcdef",
 		} as any;
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring: { hosts: {} },
 			keyManager,
 		});
 
-		// A request with valid-looking auth is hard to forge here; instead verify the
-		// server.upgrade === false branch: authenticateWsUpgrade must first pass, so
-		// drive a request the mock keyManager accepts. Missing signature headers make
-		// auth fail → 401 (covered elsewhere). To reach the upgrade-false branch we
-		// stub authenticateWsUpgrade's prerequisites by making the mock server return
-		// false from upgrade() after a successful auth. Since we cannot easily forge a
-		// signature, assert the auth-failure response shape instead, which exercises
-		// the !authResult.ok branch of handleUpgrade.
-		const request = new Request("http://localhost:3000/sync/ws", {
-			method: "GET",
-			headers: { "x-site-id": "unknown" },
-		});
+		// The upgrade carries no auth headers; a failed server.upgrade() is a 500.
+		const request = new Request("http://localhost:3000/sync/ws", { method: "GET" });
 		const mockServer = {
 			upgrade: () => false,
 		} as any;
 		const response = await handlers.handleUpgrade(request, mockServer);
-		expect(response).toBeDefined();
-		if (response) {
-			// Unsigned request → auth fails with 401 before the upgrade attempt.
-			expect(response.status).toBe(401);
-		}
+		expect(response?.status).toBe(500);
 	});
 });

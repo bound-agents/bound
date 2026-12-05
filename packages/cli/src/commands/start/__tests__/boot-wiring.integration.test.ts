@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createWebhookBinding } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { ensureKeypair, exportPublicKey } from "@bound/sync";
+import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -96,11 +96,11 @@ describe("bound start — fully configured boot wiring", () => {
 		mkdirSync(dataDir, { recursive: true });
 		const kp = await ensureKeypair(dataDir);
 		siteId = kp.siteId;
-		const pub = await exportPublicKey(kp.publicKey);
+		const pub = encodeKeyringPublicKey(kp);
 		writeFileSync(
 			join(configDir, "keyring.json"),
 			`${JSON.stringify(
-				{ hosts: { [siteId]: { public_key: pub, url: "http://localhost:0" } } },
+				{ hosts: { [siteId]: { public_keys: { "ml-dsa-87": pub }, url: "http://localhost:0" } } },
 				null,
 				2,
 			)}\n`,

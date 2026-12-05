@@ -106,7 +106,7 @@ export interface HarnessRunOptions {
 	logger: Logger;
 	/** Enable remote (relay-backed) model resolution via the hub. */
 	remote: boolean;
-	/** Path to the data directory containing host.key/host.pub. */
+	/** Path to the data directory containing host.ml-dsa-87.key/host.ml-dsa-87.pub. */
 	dataDir: string;
 }
 

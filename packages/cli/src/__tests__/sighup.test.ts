@@ -103,7 +103,7 @@ describe("SIGHUP handler", () => {
 		const mockAppContext: TestAppContext = {
 			logger: testLogger,
 			optionalConfig: {
-				sync: { ok: true, value: { hub: "http://hub", crypto_suite: "ed25519-x25519" } },
+				sync: { ok: true, value: { hub: "http://hub", crypto_suite: "booted-suite" as never } },
 			},
 		};
 
@@ -115,7 +115,7 @@ describe("SIGHUP handler", () => {
 
 		expect(
 			(mockAppContext.optionalConfig.sync?.value as { crypto_suite: string }).crypto_suite,
-		).toBe("ed25519-x25519");
+		).toBe("booted-suite");
 		expect(testLogger.getMessages("warn").some((m) => m.includes("crypto_suite changed"))).toBe(
 			true,
 		);
@@ -148,7 +148,7 @@ describe("SIGHUP handler", () => {
 		writeFileSync(
 			join(tempDir, "keyring.json"),
 			JSON.stringify({
-				hosts: { peer1: { public_key: "ed25519:test", url: "http://peer1:8080" } },
+				hosts: { peer1: { public_keys: { "ml-dsa-87": "test" }, url: "http://peer1:8080" } },
 			}),
 		);
 
@@ -175,7 +175,7 @@ describe("SIGHUP handler", () => {
 		};
 
 		const keyringValue = {
-			hosts: { peer1: { public_key: "ed25519:test", url: "http://peer1:8080" } },
+			hosts: { peer1: { public_keys: { "ml-dsa-87": "test" }, url: "http://peer1:8080" } },
 		};
 
 		const mockAppContext: TestAppContext = {
@@ -217,8 +217,8 @@ describe("SIGHUP handler", () => {
 		// Initial state has peers A and B
 		const keyringWithBoth = {
 			hosts: {
-				peer_a: { public_key: "ed25519:dGVzdGE=", url: "http://peer_a:8080" },
-				peer_b: { public_key: "ed25519:dGVzdGI=", url: "http://peer_b:8080" },
+				peer_a: { public_keys: { "ml-dsa-87": "dGVzdGE=" }, url: "http://peer_a:8080" },
+				peer_b: { public_keys: { "ml-dsa-87": "dGVzdGI=" }, url: "http://peer_b:8080" },
 			},
 		};
 
@@ -235,7 +235,7 @@ describe("SIGHUP handler", () => {
 		// Reload with only peer A (peer B removed)
 		const keyringWithoutB = {
 			hosts: {
-				peer_a: { public_key: "ed25519:dGVzdGE=", url: "http://peer_a:8080" },
+				peer_a: { public_keys: { "ml-dsa-87": "dGVzdGE=" }, url: "http://peer_a:8080" },
 			},
 		};
 
@@ -276,7 +276,7 @@ describe("SIGHUP handler", () => {
 		writeFileSync(
 			join(tempDir, "keyring.json"),
 			JSON.stringify({
-				hosts: { peer1: { public_key: "ed25519:test", url: "http://peer1:8080" } },
+				hosts: { peer1: { public_keys: { "ml-dsa-87": "test" }, url: "http://peer1:8080" } },
 			}),
 		);
 
@@ -675,8 +675,8 @@ describe("SIGHUP handler", () => {
 			join(tempDir, "keyring.json"),
 			JSON.stringify({
 				hosts: {
-					peer1: { public_key: "ed25519:aaaa", url: "http://peer1:8080" },
-					peer2: { public_key: "ed25519:bbbb", url: "http://peer2:8080" },
+					peer1: { public_keys: { "ml-dsa-87": "aaaa" }, url: "http://peer1:8080" },
+					peer2: { public_keys: { "ml-dsa-87": "bbbb" }, url: "http://peer2:8080" },
 				},
 			}),
 		);
@@ -703,7 +703,7 @@ describe("SIGHUP handler", () => {
 		};
 
 		const keyringValue = {
-			hosts: { peer1: { public_key: "ed25519:aaaa", url: "http://peer1:8080" } },
+			hosts: { peer1: { public_keys: { "ml-dsa-87": "aaaa" }, url: "http://peer1:8080" } },
 		};
 
 		const mockAppContext: TestAppContext = {

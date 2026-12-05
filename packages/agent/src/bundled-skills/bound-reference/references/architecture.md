@@ -13,7 +13,7 @@ Bound is a Bun monorepo of focused packages. The ones that define your behavior:
   pipeline, the native tools, the scheduler, and the MCP bridge.
 - **core** — the SQLite database (WAL mode, STRICT tables), the change-log
   outbox that makes writes sync, and relay CRUD.
-- **sync** — Ed25519-signed, XChaCha20-encrypted WebSocket sync between hosts,
+- **sync** — ML-DSA-87-authenticated, XChaCha20-encrypted WebSocket sync between hosts,
   with HLC-ordered change-log reducers.
 - **sandbox** — your virtual filesystem and the command framework.
 - **llm** — driver shims (Bedrock, OpenAI-compatible) over the Vercel AI SDK,

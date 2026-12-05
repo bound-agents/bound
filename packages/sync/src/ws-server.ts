@@ -1,5 +1,4 @@
-import type { KeyringConfig, Logger, Result } from "@bound/shared";
-import { err, ok } from "@bound/shared";
+import type { Logger } from "@bound/shared";
 import {
 	acceptHandshakeInit,
 	closeCodeFor,
@@ -7,7 +6,6 @@ import {
 	HandshakeReplayCache,
 } from "./handshake.js";
 import type { KeyManager } from "./key-manager.js";
-import { verifyRequest } from "./signing.js";
 import type {
 	ChangelogAckPayload,
 	ChangelogPushPayload,
@@ -22,34 +20,6 @@ import type {
 } from "./ws-frames.js";
 import { decodeFrame, isSpoolFrameByte, WsMessageType } from "./ws-frames.js";
 
-const AUTH_FAILURE_BODY = "Unauthorized";
-const AUTH_REPLAY_WINDOW_MS = 5 * 60 * 1000;
-const seenUpgradeSignatures = new Map<string, number>();
-
-function pruneSeenUpgradeSignatures(now: number): void {
-	for (const [key, expiresAt] of seenUpgradeSignatures) {
-		if (expiresAt <= now) {
-			seenUpgradeSignatures.delete(key);
-		}
-	}
-}
-
-function markUpgradeSignatureSeen(headers: Record<string, string>): boolean {
-	const siteId = headers["x-site-id"];
-	const timestamp = headers["x-timestamp"];
-	const signature = headers["x-signature"];
-	if (!siteId || !timestamp || !signature) return false;
-
-	const now = Date.now();
-	pruneSeenUpgradeSignatures(now);
-	const key = `${siteId}:${timestamp}:${signature}`;
-	if (seenUpgradeSignatures.has(key)) {
-		return false;
-	}
-	seenUpgradeSignatures.set(key, now + AUTH_REPLAY_WINDOW_MS);
-	return true;
-}
-
 /**
  * Per-connection metadata attached to a WebSocket connection.
  * Contains authentication info and backpressure state for the sync protocol.
@@ -60,99 +30,11 @@ export interface WsConnectionData {
 	fingerprint: string;
 	sendState: "ready" | "pressured";
 	/**
-	 * Handshake suites upgrade unauthenticated sockets in `pending` and move to
-	 * `handshaking` while HANDSHAKE_INIT verifies. Until the socket reaches
-	 * `authenticated` it is never registered with the connection manager or the
-	 * transport. Absent means authenticated at upgrade (ed25519-x25519).
+	 * Sockets upgrade unauthenticated in `pending` and move to `handshaking`
+	 * while HANDSHAKE_INIT verifies. Until the socket reaches `authenticated` it
+	 * is never registered with the connection manager or the transport.
 	 */
-	phase?: "pending" | "handshaking" | "authenticated";
-}
-
-/**
- * Authenticates a WebSocket upgrade request from a spoke.
- * Adapts the sync auth middleware pipeline for WS upgrade context:
- * 1. Validate Ed25519 signature headers
- * 2. Lookup symmetric key via KeyManager
- * 3. Lookup fingerprint via KeyManager
- * 4. Return populated WsConnectionData on success
- *
- * The WS upgrade request has no body (empty string ""),
- * method "GET", path "/sync/ws".
- */
-export async function authenticateWsUpgrade(
-	request: Request,
-	keyring: KeyringConfig,
-	keyManager: KeyManager,
-	logger?: Logger,
-): Promise<Result<WsConnectionData, { status: number; body: string }>> {
-	const method = "GET";
-	const path = "/sync/ws";
-	const body = "";
-
-	// Extract headers (case-insensitive lookup)
-	const headers: Record<string, string> = {};
-	request.headers.forEach((value, key) => {
-		headers[key.toLowerCase()] = value;
-	});
-
-	// Step 1: Verify signature headers
-	const verifyResult = await verifyRequest(keyring, method, path, headers, body);
-	if (!verifyResult.ok) {
-		const error = verifyResult.error;
-		let statusCode: 401 | 408;
-
-		if (error.code === "stale_timestamp") {
-			statusCode = 408;
-		} else {
-			statusCode = 401;
-		}
-
-		logger?.warn("WS upgrade signature verification failed", {
-			error: error.code,
-			message: error.message,
-		});
-
-		return err({ status: statusCode, body: AUTH_FAILURE_BODY });
-	}
-
-	const { siteId } = verifyResult.value;
-
-	if (!markUpgradeSignatureSeen(headers)) {
-		logger?.warn("WS upgrade replay rejected", { siteId });
-		return err({ status: 401, body: AUTH_FAILURE_BODY });
-	}
-
-	// Step 2: Look up symmetric key via KeyManager
-	const symmetricKey = keyManager.getSymmetricKey(siteId);
-	if (!symmetricKey) {
-		logger?.warn("WS upgrade: symmetric key not found", { siteId });
-		return err({
-			status: 401,
-			body: AUTH_FAILURE_BODY,
-		});
-	}
-
-	// Step 3: Look up fingerprint via KeyManager
-	const fingerprint = keyManager.getFingerprint(siteId);
-	if (!fingerprint) {
-		logger?.warn("WS upgrade: fingerprint not found", { siteId });
-		return err({
-			status: 401,
-			body: AUTH_FAILURE_BODY,
-		});
-	}
-
-	// Step 4: Return success with populated WsConnectionData
-	const connectionData: WsConnectionData = {
-		siteId,
-		symmetricKey,
-		fingerprint,
-		sendState: "ready",
-	};
-
-	logger?.debug("WS upgrade authenticated", { siteId, fingerprint });
-
-	return ok(connectionData);
+	phase: "pending" | "handshaking" | "authenticated";
 }
 
 /**
@@ -212,7 +94,6 @@ export class WsConnectionManager {
 
 export interface WsServerConfig {
 	connectionManager: WsConnectionManager;
-	keyring: KeyringConfig;
 	keyManager: KeyManager;
 	wsTransport?: {
 		addPeer: (
@@ -279,7 +160,7 @@ export interface WsServerConfig {
 
 /**
  * Create WebSocket handlers and upgrade logic for the sync server.
- * Binds keyring and keyManager at creation time, so handleUpgrade(req, server)
+ * Binds keyManager at creation time, so handleUpgrade(req, server)
  * can be called without additional parameters.
  */
 export function createWsHandlers(config: WsServerConfig): {
@@ -288,7 +169,6 @@ export function createWsHandlers(config: WsServerConfig): {
 } {
 	const {
 		connectionManager,
-		keyring,
 		keyManager,
 		logger,
 		idleTimeout = 120,
@@ -342,36 +222,18 @@ export function createWsHandlers(config: WsServerConfig): {
 		req: Request,
 		server: Server<WsConnectionData>,
 	): Promise<Response | undefined> => {
-		if (keyManager.suite.kem) {
-			// Handshake suite: authentication happens in-band after the upgrade.
-			const pending: WsConnectionData = {
-				siteId: "",
-				symmetricKey: new Uint8Array(0),
-				fingerprint: "",
-				sendState: "ready",
-				phase: "pending",
-			};
-			if (!server.upgrade(req, { data: pending })) {
-				logger?.warn("WS upgrade failed to upgrade connection");
-				return new Response("WebSocket upgrade failed", { status: 500 });
-			}
-			return undefined;
-		}
-
-		const authResult = await authenticateWsUpgrade(req, keyring, keyManager, logger);
-
-		if (!authResult.ok) {
-			return new Response(authResult.error.body, {
-				status: authResult.error.status,
-			});
-		}
-
-		const upgraded = server.upgrade(req, { data: authResult.value });
-		if (!upgraded) {
+		// Authentication happens in-band (HANDSHAKE_INIT) after the upgrade.
+		const pending: WsConnectionData = {
+			siteId: "",
+			symmetricKey: new Uint8Array(0),
+			fingerprint: "",
+			sendState: "ready",
+			phase: "pending",
+		};
+		if (!server.upgrade(req, { data: pending })) {
 			logger?.warn("WS upgrade failed to upgrade connection");
 			return new Response("WebSocket upgrade failed", { status: 500 });
 		}
-
 		return undefined;
 	};
 
@@ -395,7 +257,7 @@ export function createWsHandlers(config: WsServerConfig): {
 	};
 
 	const isAuthenticated = (ws: ServerWebSocket<WsConnectionData>): boolean =>
-		ws.data.phase === undefined || ws.data.phase === "authenticated";
+		ws.data.phase === "authenticated";
 
 	/**
 	 * Verify HANDSHAKE_INIT on a pending socket. The socket touches the

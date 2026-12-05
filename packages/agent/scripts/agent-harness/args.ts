@@ -33,7 +33,7 @@ export interface HarnessArgs {
 	dumpWire: string | null;
 	/** Enable remote (relay-backed) model resolution via the hub. */
 	remote: boolean;
-	/** Path to the data directory containing host.key/host.pub. Default: ~/bound/data */
+	/** Path to the data directory containing host.ml-dsa-87.key/.pub. Default: ~/bound/data */
 	dataDir: string;
 }
 
@@ -63,7 +63,7 @@ Optional:
                             Loads keypair + sync config from --config-dir /
                             --data-dir and connects to the hub via WsSyncClient.
                             Stop the production daemon first (same site_id).
-  --data-dir <path>         Directory containing host.key/host.pub.
+  --data-dir <path>         Directory containing host.ml-dsa-87.key/.pub.
                             Default: ~/bound/data
   -h, --help                Print this message and exit.
 `;

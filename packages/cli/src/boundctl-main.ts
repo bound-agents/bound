@@ -71,7 +71,7 @@ COMMANDS:
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
   effort show|set|clear      Show or change runtime reasoning effort (no restart)
   drain <new-hub>            Graceful hub decommissioning
-  keygen --alg <alg>         Stage a host identity keypair (ed25519, ml-dsa-87)
+  keygen --alg <alg>         Stage a host identity keypair (ml-dsa-87)
   pubkey --alg <alg>         Print a staged host public key for keyring.json
   skill list                 List all skills with usage telemetry
   skill view <name>          View SKILL.md and file listing for a skill
@@ -139,13 +139,12 @@ OPTIONS:
   boundctl drain <new-hub> [--timeout <seconds>]
     Gracefully drain current hub and switch to new hub (default timeout: 120s)
 
-  boundctl keygen [--alg ed25519|ml-dsa-87]
-    Generate host.<alg>.key / host.<alg>.pub in the data directory (ed25519
-    uses the legacy host.key / host.pub) without changing the running suite,
-    and print the public_keys entry peers add to keyring.json. Refuses to
+  boundctl keygen [--alg ml-dsa-87]
+    Generate host.<alg>.key / host.<alg>.pub in the data directory without
+    touching the running process, and print the public_keys entry peers add to keyring.json. Refuses to
     overwrite an existing keypair.
 
-  boundctl pubkey [--alg ed25519|ml-dsa-87]
+  boundctl pubkey [--alg ml-dsa-87]
     Print the base64 SPKI public key of a staged keypair.
 
   boundctl db vacuum
@@ -449,12 +448,12 @@ const consistencyCheckCommand = buildCommand({
 });
 
 const keygenAlgFlag = stringFlag(
-	"Signature algorithm: ed25519 or ml-dsa-87 (default ed25519)",
+	"Signature algorithm: ml-dsa-87 (the default and only algorithm)",
 	"alg",
 );
 
 const keygenCommand = buildCommand({
-	docs: { brief: "Stage a host identity keypair (ed25519, ml-dsa-87) or a sync pre-shared key" },
+	docs: { brief: "Stage a host identity keypair (ml-dsa-87) or a sync pre-shared key" },
 	parameters: {
 		flags: {
 			alg: keygenAlgFlag,

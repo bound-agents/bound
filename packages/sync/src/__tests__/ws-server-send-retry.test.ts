@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import type { KeyringConfig } from "@bound/shared";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 
 /**
@@ -13,9 +12,7 @@ describe("ws-server send retry after a queued (-1) send", () => {
 
 	function setup() {
 		const manager = new WsConnectionManager();
-		const keyring: KeyringConfig = { hosts: {} };
 		const keyManager = {
-			getSymmetricKey: () => new Uint8Array(32),
 			getFingerprint: () => "f",
 		} as any;
 		const resumes: string[] = [];
@@ -23,7 +20,6 @@ describe("ws-server send retry after a queued (-1) send", () => {
 		const noop = () => {};
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 			sendRetryMs: RETRY_MS,
 			wsTransport: {
@@ -59,6 +55,7 @@ describe("ws-server send retry after a queued (-1) send", () => {
 				symmetricKey: new Uint8Array(32),
 				fingerprint: "f",
 				sendState: "ready" as "ready" | "pressured",
+				phase: "authenticated",
 			},
 			send: (frame: Uint8Array) => {
 				sent.push(frame);

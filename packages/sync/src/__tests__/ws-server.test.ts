@@ -1,203 +1,5 @@
-import { beforeEach, describe, expect, it } from "bun:test";
-import type { KeyringConfig } from "@bound/shared";
-import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto.js";
-import { KeyManager } from "../key-manager.js";
-import { signRequest } from "../signing.js";
+import { describe, expect, it } from "bun:test";
 import { encodeFrame, WsMessageType } from "../ws-frames.js";
-import { authenticateWsUpgrade } from "../ws-server.js";
-
-describe("authenticateWsUpgrade", () => {
-	let hubKeypair: { publicKey: CryptoKey; privateKey: CryptoKey };
-	let spokeKeypair: { publicKey: CryptoKey; privateKey: CryptoKey };
-
-	let hubSiteId: string;
-	let spokeSiteId: string;
-
-	let hubPubKey: string;
-	let spokePubKey: string;
-
-	let keyManager: KeyManager;
-
-	beforeEach(async () => {
-		// Generate hub and spoke keypairs
-		hubKeypair = await generateKeypair();
-		spokeKeypair = await generateKeypair();
-
-		// Derive site IDs
-		hubSiteId = await deriveSiteId(hubKeypair.publicKey);
-		spokeSiteId = await deriveSiteId(spokeKeypair.publicKey);
-
-		// Export public keys
-		hubPubKey = await exportPublicKey(hubKeypair.publicKey);
-		spokePubKey = await exportPublicKey(spokeKeypair.publicKey);
-
-		// Create keyring with both hub and spoke
-		const keyring: KeyringConfig = {
-			hosts: {
-				[hubSiteId]: { public_key: hubPubKey, url: "http://localhost:3000" },
-				[spokeSiteId]: { public_key: spokePubKey, url: "http://localhost:3100" },
-			},
-		};
-
-		// Initialize hub's KeyManager with the keyring
-		keyManager = new KeyManager(hubKeypair, hubSiteId);
-		await keyManager.init(keyring);
-	});
-
-	describe("ws-transport.AC3.4 — Invalid signature rejected", () => {
-		it("rejects upgrade with tampered signature", async () => {
-			// Sign the request with spoke's private key
-			let signatureHeaders = await signRequest(
-				spokeKeypair.privateKey,
-				spokeSiteId,
-				"GET",
-				"/sync/ws",
-				"",
-			);
-
-			// Tamper with the signature by inverting the last hex character.
-			// This is deterministic (never a no-op) and always produces a different signature.
-			const sig = signatureHeaders["X-Signature"];
-			const lastChar = sig[sig.length - 1];
-			const inverted = lastChar === "0" ? "1" : "0";
-			const tampered = sig.slice(0, -1) + inverted;
-			signatureHeaders = {
-				...signatureHeaders,
-				"X-Signature": tampered,
-			};
-
-			const request = new Request("http://localhost:3000/sync/ws", {
-				method: "GET",
-				headers: signatureHeaders,
-			});
-
-			const keyring: KeyringConfig = {
-				hosts: {
-					[spokeSiteId]: { public_key: spokePubKey, url: "http://localhost:3100" },
-				},
-			};
-
-			const result = await authenticateWsUpgrade(request, keyring, keyManager);
-
-			expect(result.ok).toBe(false);
-			if (!result.ok) {
-				expect(result.error.status).toBe(401);
-				expect(result.error.body).toBe("Unauthorized");
-			}
-		});
-	});
-
-	describe("ws-transport.AC3.5 — Unknown siteId rejected", () => {
-		it("rejects upgrade with unknown siteId", async () => {
-			// Generate a third keypair not in keyring
-			const unknownKeypair = await generateKeypair();
-			const unknownSiteId = await deriveSiteId(unknownKeypair.publicKey);
-
-			// Sign with the unknown keypair
-			const signatureHeaders = await signRequest(
-				unknownKeypair.privateKey,
-				unknownSiteId,
-				"GET",
-				"/sync/ws",
-				"",
-			);
-
-			const request = new Request("http://localhost:3000/sync/ws", {
-				method: "GET",
-				headers: signatureHeaders,
-			});
-
-			const keyring: KeyringConfig = {
-				hosts: {
-					[spokeSiteId]: { public_key: spokePubKey, url: "http://localhost:3100" },
-				},
-			};
-
-			const result = await authenticateWsUpgrade(request, keyring, keyManager);
-
-			expect(result.ok).toBe(false);
-			if (!result.ok) {
-				expect(result.error.status).toBe(401);
-				expect(result.error.body).toBe("Unauthorized");
-			}
-		});
-	});
-
-	describe("Stale timestamp rejected", () => {
-		it("rejects upgrade with timestamp older than 5 minutes", async () => {
-			// Create a timestamp 6 minutes in the past
-			const staleTimestamp = new Date(Date.now() - 6 * 60 * 1000).toISOString();
-
-			// Re-sign with stale timestamp (because signature includes timestamp)
-			// We need to create the signature with stale timestamp
-			const method = "GET";
-			const path = "/sync/ws";
-			const body = "";
-			const bodyHasher = new (await import("bun")).CryptoHasher("sha256");
-			bodyHasher.update(body);
-			const bodyHashHex = Buffer.from(bodyHasher.digest()).toString("hex");
-			const signingBase = `${method}\n${path}\n${staleTimestamp}\n${bodyHashHex}`;
-			const signingBaseBytes = new TextEncoder().encode(signingBase);
-			const signatureBytes = await crypto.subtle.sign(
-				"Ed25519",
-				spokeKeypair.privateKey,
-				signingBaseBytes,
-			);
-			const signatureHex = Buffer.from(signatureBytes).toString("hex");
-
-			const request = new Request("http://localhost:3000/sync/ws", {
-				method: "GET",
-				headers: {
-					"X-Site-Id": spokeSiteId,
-					"X-Timestamp": staleTimestamp,
-					"X-Signature": signatureHex,
-					"X-Agent-Version": "0.0.1",
-				},
-			});
-
-			const keyring: KeyringConfig = {
-				hosts: {
-					[spokeSiteId]: { public_key: spokePubKey, url: "http://localhost:3100" },
-				},
-			};
-
-			const result = await authenticateWsUpgrade(request, keyring, keyManager);
-
-			expect(result.ok).toBe(false);
-			if (!result.ok) {
-				expect(result.error.status).toBe(408);
-			}
-		});
-	});
-
-	describe("Missing headers rejected", () => {
-		it("rejects upgrade with no X-Site-Id header", async () => {
-			// Create request without X-Site-Id
-			const request = new Request("http://localhost:3000/sync/ws", {
-				method: "GET",
-				headers: {
-					"X-Timestamp": new Date().toISOString(),
-					"X-Signature": "0".repeat(128),
-					"X-Agent-Version": "0.0.1",
-				},
-			});
-
-			const keyring: KeyringConfig = {
-				hosts: {
-					[spokeSiteId]: { public_key: spokePubKey, url: "http://localhost:3100" },
-				},
-			};
-
-			const result = await authenticateWsUpgrade(request, keyring, keyManager);
-
-			expect(result.ok).toBe(false);
-			if (!result.ok) {
-				expect(result.error.status).toBe(401);
-				expect(result.error.body).toBe("Unauthorized");
-			}
-		});
-	});
-});
 
 describe("WsConnectionManager", async () => {
 	const { WsConnectionManager } = await import("../ws-server.js");
@@ -209,6 +11,7 @@ describe("WsConnectionManager", async () => {
 				data: {
 					siteId: "test-site-1",
 					sendState: "ready",
+					phase: "authenticated",
 				},
 				close: () => {},
 			};
@@ -228,6 +31,7 @@ describe("WsConnectionManager", async () => {
 				data: {
 					siteId: "test-site-1",
 					sendState: "ready",
+					phase: "authenticated",
 				},
 				close: () => {},
 			};
@@ -250,6 +54,7 @@ describe("WsConnectionManager", async () => {
 				data: {
 					siteId: "test-site-1",
 					sendState: "ready",
+					phase: "authenticated",
 				},
 				close: (code?: number) => {
 					oldClosed = true;
@@ -261,6 +66,7 @@ describe("WsConnectionManager", async () => {
 				data: {
 					siteId: "test-site-1",
 					sendState: "ready",
+					phase: "authenticated",
 				},
 				close: () => {},
 			};
@@ -280,15 +86,15 @@ describe("WsConnectionManager", async () => {
 			const manager = new WsConnectionManager();
 
 			const mockWs1 = {
-				data: { siteId: "site-1", sendState: "ready" },
+				data: { siteId: "site-1", sendState: "ready", phase: "authenticated" },
 				close: () => {},
 			};
 			const mockWs2 = {
-				data: { siteId: "site-2", sendState: "ready" },
+				data: { siteId: "site-2", sendState: "ready", phase: "authenticated" },
 				close: () => {},
 			};
 			const mockWs3 = {
-				data: { siteId: "site-3", sendState: "ready" },
+				data: { siteId: "site-3", sendState: "ready", phase: "authenticated" },
 				close: () => {},
 			};
 
@@ -310,18 +116,16 @@ describe("createWsHandlers", async () => {
 	const { WsConnectionManager, createWsHandlers } = await import("../ws-server.js");
 
 	// Helper to create minimal keyring and keyManager for tests
-	const createMockKeyringAndManager = () => {
-		const keyring: KeyringConfig = { hosts: {} };
+	const createMockKeyManager = () => {
 		const keyManager = {
-			getSymmetricKey: () => new Uint8Array(32),
 			getFingerprint: () => "0123456789abcdef",
 		} as any;
-		return { keyring, keyManager };
+		return { keyManager };
 	};
 
 	it("logs a 'spool frame received' canary for a spool-typed raw frame before decode (#253)", () => {
 		const manager = new WsConnectionManager();
-		const { keyring, keyManager } = createMockKeyringAndManager();
+		const { keyManager } = createMockKeyManager();
 		const logs: Array<{ level: string; msg: string; meta?: unknown }> = [];
 		const logger = {
 			debug: (msg: string, meta?: unknown) => logs.push({ level: "debug", msg, meta }),
@@ -331,7 +135,6 @@ describe("createWsHandlers", async () => {
 		};
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 			logger: logger as any,
 		});
@@ -342,6 +145,7 @@ describe("createWsHandlers", async () => {
 				siteId: "spoke-site",
 				symmetricKey,
 				sendState: "ready",
+				phase: "authenticated",
 			},
 			close: () => {},
 		} as any;
@@ -385,7 +189,7 @@ describe("createWsHandlers", async () => {
 
 	it("a valid spool frame with a transport dispatches to its handler and does NOT fall off the chain (#253)", () => {
 		const manager = new WsConnectionManager();
-		const { keyring, keyManager } = createMockKeyringAndManager();
+		const { keyManager } = createMockKeyManager();
 		const logs: Array<{ level: string; msg: string; meta?: unknown }> = [];
 		const logger = {
 			debug: (msg: string, meta?: unknown) => logs.push({ level: "debug", msg, meta }),
@@ -401,7 +205,6 @@ describe("createWsHandlers", async () => {
 		} as any;
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 			logger: logger as any,
 			wsTransport,
@@ -409,7 +212,7 @@ describe("createWsHandlers", async () => {
 
 		const symmetricKey = new Uint8Array(32).fill(7);
 		const mockWs = {
-			data: { siteId: "spoke-site", symmetricKey, sendState: "ready" },
+			data: { siteId: "spoke-site", symmetricKey, sendState: "ready", phase: "authenticated" },
 			close: () => {},
 		} as any;
 
@@ -444,7 +247,7 @@ describe("createWsHandlers", async () => {
 		// undefined and this assertion fails — restoring the legacy first-hop
 		// "response cannot be addressed" dead-letter.
 		const manager = new WsConnectionManager();
-		const { keyring, keyManager } = createMockKeyringAndManager();
+		const { keyManager } = createMockKeyManager();
 		let captured: { sourceSiteId: string; payload: unknown; senderIsOriginator: unknown } | null =
 			null;
 		const wsTransport = {
@@ -458,14 +261,13 @@ describe("createWsHandlers", async () => {
 		} as any;
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 			wsTransport,
 		});
 
 		const symmetricKey = new Uint8Array(32).fill(7);
 		const mockWs = {
-			data: { siteId: "spoke-site", symmetricKey, sendState: "ready" },
+			data: { siteId: "spoke-site", symmetricKey, sendState: "ready", phase: "authenticated" },
 			close: () => {},
 		} as any;
 
@@ -500,7 +302,7 @@ describe("createWsHandlers", async () => {
 
 	it("decode-fail warn carries frameTypeByte and frameSize (#253)", () => {
 		const manager = new WsConnectionManager();
-		const { keyring, keyManager } = createMockKeyringAndManager();
+		const { keyManager } = createMockKeyManager();
 		const logs: Array<{ level: string; msg: string; meta?: unknown }> = [];
 		const logger = {
 			debug: (msg: string, meta?: unknown) => logs.push({ level: "debug", msg, meta }),
@@ -510,7 +312,6 @@ describe("createWsHandlers", async () => {
 		};
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 			logger: logger as any,
 		});
@@ -520,6 +321,7 @@ describe("createWsHandlers", async () => {
 				siteId: "spoke-site",
 				symmetricKey: new Uint8Array(32).fill(7),
 				sendState: "ready",
+				phase: "authenticated",
 			},
 			close: () => {},
 		} as any;
@@ -538,10 +340,9 @@ describe("createWsHandlers", async () => {
 
 	it("uses configured idleTimeout and backpressureLimit", () => {
 		const manager = new WsConnectionManager();
-		const { keyring, keyManager } = createMockKeyringAndManager();
+		const { keyManager } = createMockKeyManager();
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 			idleTimeout: 60,
 			backpressureLimit: 1024,
@@ -553,10 +354,9 @@ describe("createWsHandlers", async () => {
 
 	it("uses default idleTimeout and backpressureLimit", () => {
 		const manager = new WsConnectionManager();
-		const { keyring, keyManager } = createMockKeyringAndManager();
+		const { keyManager } = createMockKeyManager();
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring,
 			keyManager,
 		});
 
@@ -576,6 +376,7 @@ describe("createWsHandlers", async () => {
 					symmetricKey,
 					fingerprint: "0123456789abcdef",
 					sendState: "ready" as const,
+					phase: "authenticated" as const,
 				},
 				close: (code?: number, reason?: string) => closeCalls.push([code, reason]),
 				closeCalls,
@@ -590,7 +391,7 @@ describe("createWsHandlers", async () => {
 			"contains a throwing %s handler and records the peer, frame type, and error class",
 			(frameType, handlerName, payload) => {
 				const manager = new WsConnectionManager();
-				const { keyring, keyManager } = createMockKeyringAndManager();
+				const { keyManager } = createMockKeyManager();
 				const errors: Array<{ message: string; context?: Record<string, unknown> }> = [];
 				const transport = new Proxy(
 					{},
@@ -605,7 +406,6 @@ describe("createWsHandlers", async () => {
 				) as any;
 				const handlers = createWsHandlers({
 					connectionManager: manager,
-					keyring,
 					keyManager,
 					wsTransport: transport,
 					logger: {
@@ -635,12 +435,11 @@ describe("createWsHandlers", async () => {
 
 		it("warns once without logging a payload when ws.send throws", () => {
 			const manager = new WsConnectionManager();
-			const { keyring, keyManager } = createMockKeyringAndManager();
+			const { keyManager } = createMockKeyManager();
 			const warnings: Array<{ message: string; context?: Record<string, unknown> }> = [];
 			let sendFrame: ((frame: Uint8Array) => boolean) | undefined;
 			const handlers = createWsHandlers({
 				connectionManager: manager,
-				keyring,
 				keyManager,
 				wsTransport: {
 					addPeer: (_peer, send) => {

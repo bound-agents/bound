@@ -7,13 +7,7 @@ import { keyringSchema } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha512 } from "@noble/hashes/sha2.js";
-import {
-	encodeKeyringPublicKey,
-	ensureKeypair,
-	generateHostKeypair,
-	loadKeypair,
-	loadSuiteKeypair,
-} from "../crypto.js";
+import { encodeKeyringPublicKey, generateHostKeypair, loadKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { HKDF_INFO_PREFIX, HKDF_SALT } from "../suites/mlkem1024-mldsa87.js";
@@ -54,7 +48,6 @@ describe("mlkem1024-mldsa87 primitives", () => {
 
 	it("ML-KEM-1024 encapsulation round-trips with FIPS 203 sizes", async () => {
 		const kem = pq.kem;
-		if (!kem) throw new Error("expected a KEM");
 		const { publicKey, privateKey } = await kem.generateKeypair();
 		expect(publicKey.length).toBe(1568);
 		const { sharedSecret, ciphertext } = await kem.encapsulate(publicKey);
@@ -156,75 +149,15 @@ describe("algorithm-tagged key files", () => {
 		expect(loaded?.siteId).toBe(kp.siteId);
 		await expect(generateHostKeypair(dir, "ml-dsa-87")).rejects.toThrow(/already exists/);
 	});
-
-	it("keeps the legacy host.key / host.pub pair for ed25519", async () => {
-		const dir = tempDir();
-		const kp = await ensureKeypair(dir);
-		expect(kp.algorithm).toBe("ed25519");
-		expect(readFileSync(join(dir, "host.pub"), "utf-8")).toBe(
-			`ed25519:${encodeKeyringPublicKey(kp)}`,
-		);
-		expect((await ensureKeypair(dir)).siteId).toBe(kp.siteId);
-	});
-
-	it("loadSuiteKeypair fails closed without a staged ML-DSA-87 key and never reads host.key", async () => {
-		const dir = tempDir();
-		await ensureKeypair(dir); // only ed25519 present
-		await expect(loadSuiteKeypair(dir, "mlkem1024-mldsa87")).rejects.toThrow(
-			/requires a ml-dsa-87 host key/,
-		);
-		await generateHostKeypair(dir, "ml-dsa-87");
-		const kp = await loadSuiteKeypair(dir, "mlkem1024-mldsa87");
-		expect(kp.algorithm).toBe("ml-dsa-87");
-	});
 });
 
 async function makeHost(dir: string) {
-	const ed = await ensureKeypair(dir, "ed25519");
 	const ml = await generateHostKeypair(dir, "ml-dsa-87");
-	return { ed, ml, siteId: ed.siteId };
+	return { ml, siteId: ml.siteId };
 }
 
-describe("KeyManager per suite", () => {
-	it("ed25519-x25519 ignores staged ml-dsa-87 keys and keeps the static ECDH key", async () => {
-		const a = await makeHost(tempDir());
-		const b = await makeHost(tempDir());
-		const legacy = keyringSchema.parse({
-			hosts: {
-				[a.siteId]: { public_key: `ed25519:${encodeKeyringPublicKey(a.ed)}`, url: "http://a" },
-				[b.siteId]: { public_key: `ed25519:${encodeKeyringPublicKey(b.ed)}`, url: "http://b" },
-			},
-		});
-		const staged = keyringSchema.parse({
-			hosts: {
-				[a.siteId]: {
-					public_key: `ed25519:${encodeKeyringPublicKey(a.ed)}`,
-					public_keys: { "ml-dsa-87": encodeKeyringPublicKey(a.ml) },
-					url: "http://a",
-				},
-				[b.siteId]: {
-					public_keys: {
-						ed25519: encodeKeyringPublicKey(b.ed),
-						"ml-dsa-87": encodeKeyringPublicKey(b.ml),
-					},
-					url: "http://b",
-				},
-			},
-		});
-		const kmLegacy = new KeyManager(a.ed, a.siteId);
-		await kmLegacy.init(legacy);
-		const kmStaged = new KeyManager(a.ed, a.siteId, "ed25519-x25519");
-		await kmStaged.init(staged);
-		expect(kmStaged.getSymmetricKey(b.siteId)).toEqual(kmLegacy.getSymmetricKey(b.siteId));
-		expect(kmStaged.getFingerprint(b.siteId)).toBe(kmLegacy.getFingerprint(b.siteId));
-
-		// Reloading a keyring that only adds staged keys keeps the same peer object.
-		const before = kmLegacy.getSymmetricKey(b.siteId);
-		kmLegacy.reloadKeyring(staged);
-		expect(kmLegacy.getSymmetricKey(b.siteId)).toBe(before);
-	});
-
-	it("mlkem1024-mldsa87 loads ML-DSA-87 peer keys and has no static symmetric key", async () => {
+describe("KeyManager", () => {
+	it("loads ML-DSA-87 peer keys and fingerprints", async () => {
 		const a = await makeHost(tempDir());
 		const b = await makeHost(tempDir());
 		const keyring = keyringSchema.parse({
@@ -233,30 +166,62 @@ describe("KeyManager per suite", () => {
 				[b.siteId]: { public_keys: { "ml-dsa-87": encodeKeyringPublicKey(b.ml) }, url: "http://b" },
 			},
 		});
-		const km = new KeyManager(a.ml, a.siteId, "mlkem1024-mldsa87");
+		const km = new KeyManager(a.ml, a.siteId);
 		await km.init(keyring);
-		expect(km.getSymmetricKey(b.siteId)).toBeNull();
+		expect(km.suite.id).toBe("mlkem1024-mldsa87");
 		expect(km.getPeerSigningKey(b.siteId)).toEqual(b.ml.publicKeySpki);
+		expect(km.getPeerSigningKey(a.siteId)).toBeNull();
 		expect(km.getFingerprint(b.siteId)).toBe(pq.fingerprint(b.ml.publicKeySpki));
 		expect(km.getLocalFingerprint()).toBe(pq.fingerprint(a.ml.publicKeySpki));
+
+		// Reloading an identical keyring keeps the same peer object.
+		const before = km.getPeerSigningKey(b.siteId);
+		km.reloadKeyring(keyring);
+		expect(km.getPeerSigningKey(b.siteId)).toBe(before);
 	});
 
-	it("mlkem1024-mldsa87 fails closed when a peer lacks an ml-dsa-87 key", async () => {
+	it("reload evicts removed peers and picks up changed keys", async () => {
 		const a = await makeHost(tempDir());
 		const b = await makeHost(tempDir());
-		const keyring: KeyringConfig = keyringSchema.parse({
-			hosts: {
-				[a.siteId]: { public_keys: { "ml-dsa-87": encodeKeyringPublicKey(a.ml) }, url: "http://a" },
-				[b.siteId]: { public_key: `ed25519:${encodeKeyringPublicKey(b.ed)}`, url: "http://b" },
-			},
-		});
-		const km = new KeyManager(a.ml, a.siteId, "mlkem1024-mldsa87");
-		await expect(km.init(keyring)).rejects.toThrow(/has no ml-dsa-87 public key/);
+		const b2 = await makeHost(tempDir());
+		const km = new KeyManager(a.ml, a.siteId);
+		await km.init(
+			keyringSchema.parse({
+				hosts: {
+					[b.siteId]: {
+						public_keys: { "ml-dsa-87": encodeKeyringPublicKey(b.ml) },
+						url: "http://b",
+					},
+				},
+			}),
+		);
+		km.reloadKeyring(
+			keyringSchema.parse({
+				hosts: {
+					[b.siteId]: {
+						public_keys: { "ml-dsa-87": encodeKeyringPublicKey(b2.ml) },
+						url: "http://b",
+					},
+				},
+			}),
+		);
+		expect(km.getPeerSigningKey(b.siteId)).toEqual(b2.ml.publicKeySpki);
+		km.reloadKeyring({ hosts: {} });
+		expect(km.getPeerSigningKey(b.siteId)).toBeNull();
 	});
 
-	it("mlkem1024-mldsa87 rejects an Ed25519 local key", async () => {
+	it("fails closed when a peer's key is not a valid ML-DSA-87 SPKI", async () => {
 		const a = await makeHost(tempDir());
-		const km = new KeyManager(a.ed, a.siteId, "mlkem1024-mldsa87");
+		const keyring: KeyringConfig = keyringSchema.parse({
+			hosts: { peer: { public_keys: { "ml-dsa-87": "a2V5MTIz" }, url: "http://b" } },
+		});
+		const km = new KeyManager(a.ml, a.siteId);
+		await expect(km.init(keyring)).rejects.toThrow(/Keyring host 'peer' ml-dsa-87 key is/);
+	});
+
+	it("rejects a non-ML-DSA-87 local key", async () => {
+		const a = await makeHost(tempDir());
+		const km = new KeyManager({ ...a.ml, algorithm: "ed25519" as never }, a.siteId);
 		await expect(km.init({ hosts: {} })).rejects.toThrow(/requires a ml-dsa-87 host key/);
 	});
 });

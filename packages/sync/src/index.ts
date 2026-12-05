@@ -2,25 +2,15 @@
 
 // Crypto and signing
 export {
-	deriveSiteId,
 	encodeKeyringPublicKey,
 	ensureKeypair,
-	exportPublicKey,
 	generateHostKeypair,
 	type HostKeypair,
-	importPrivateKey,
-	importPublicKey,
 	loadKeypair,
 	loadSuiteKeypair,
 } from "./crypto.js";
-// Encryption and key management
-export {
-	decryptBody,
-	deriveSharedSecret,
-	ed25519ToX25519Private,
-	ed25519ToX25519Public,
-	encryptBody,
-} from "./encryption.js";
+// Frame encryption
+export { decryptBody, encryptBody } from "./encryption.js";
 export { HandshakeCloseCode } from "./handshake.js";
 export { KeyManager } from "./key-manager.js";
 // Partial-wedge detection (#377)
@@ -39,7 +29,6 @@ export { drainFreelistOnStartup, startPruningLoop } from "./pruning.js";
 export { buildPskMap, generateLocalPsk, LOCAL_PSK_FILE, loadLocalPsk } from "./psk.js";
 // Reducers and column cache
 export { applyLWWReducer, clearColumnCache } from "./reducers.js";
-export { signRequest } from "./signing.js";
 // WebSocket client
 export { type WsClientConfig, WsSyncClient } from "./ws-client.js";
 // WebSocket frame codec
@@ -72,7 +61,6 @@ export {
 } from "./ws-frames.js";
 // WebSocket server
 export {
-	authenticateWsUpgrade,
 	createWsHandlers,
 	type WsConnectionData,
 	WsConnectionManager,

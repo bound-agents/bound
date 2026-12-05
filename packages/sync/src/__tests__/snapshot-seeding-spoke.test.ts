@@ -58,9 +58,7 @@ function makeStubTransport(appliedPerChunk = 1): {
 // Minimal KeyManager stub — snapshot handlers only need a symmetric key present.
 const symKey = new Uint8Array(32).fill(5);
 function makeKeyManagerStub(): KeyManager {
-	return {
-		getSymmetricKey: () => symKey,
-	} as unknown as KeyManager;
+	return {} as unknown as KeyManager;
 }
 
 function makeClient(

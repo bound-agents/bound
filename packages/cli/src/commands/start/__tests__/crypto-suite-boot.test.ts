@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { ensureKeypair, generateHostKeypair, loadSuiteKeypair } from "@bound/sync";
+import { generateHostKeypair, loadSuiteKeypair } from "@bound/sync";
 import { runKeygen, runPubkey } from "../../keygen";
 import { resolveBootSiteId } from "../bootstrap";
 
@@ -20,19 +20,20 @@ describe("resolveBootSiteId", () => {
 		expect(resolveBootSiteId("123e4567-e89b-42d3-a456-426614174000", false, derived)).toBe(derived);
 	});
 
-	it("keeps an established site id across key and crypto-suite changes", async () => {
+	it("keeps an established site id across key changes", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "bound-siteid-"));
 		dirs.push(dir);
-		const ed = await ensureKeypair(dir);
-		const established = resolveBootSiteId("placeholder-uuid-x", true, ed.siteId);
-		expect(established).toBe(ed.siteId);
+		const first = await loadSuiteKeypair(dir, "mlkem1024-mldsa87");
+		const established = resolveBootSiteId("placeholder-uuid-x", true, first.siteId);
+		expect(established).toBe(first.siteId);
 
-		// Staging and booting the post-quantum key derives a different id...
-		await generateHostKeypair(dir, "ml-dsa-87");
-		const pq = await loadSuiteKeypair(dir, "mlkem1024-mldsa87");
-		expect(pq.siteId).not.toBe(ed.siteId);
+		// A replacement identity key derives a different id...
+		const otherDir = mkdtempSync(join(tmpdir(), "bound-siteid-"));
+		dirs.push(otherDir);
+		const replaced = await generateHostKeypair(otherDir, "ml-dsa-87");
+		expect(replaced.siteId).not.toBe(first.siteId);
 		// ...but the persisted host_meta.site_id wins.
-		expect(resolveBootSiteId(established, false, pq.siteId)).toBe(ed.siteId);
+		expect(resolveBootSiteId(established, false, replaced.siteId)).toBe(first.siteId);
 	});
 });
 
@@ -56,7 +57,8 @@ describe("boundctl keygen / pubkey", () => {
 
 			await expect(runKeygen({ alg: "ml-dsa-87", configDir })).rejects.toThrow(/already exists/);
 			await expect(runKeygen({ alg: "rsa", configDir })).rejects.toThrow(/Unknown --alg/);
-			await expect(runPubkey({ alg: "ed25519", configDir })).rejects.toThrow(/No ed25519 keypair/);
+			await expect(runKeygen({ alg: "ed25519", configDir })).rejects.toThrow(/Unknown --alg/);
+			await expect(runPubkey({ alg: "ed25519", configDir })).rejects.toThrow(/Unknown --alg/);
 		} finally {
 			log.mockRestore();
 		}

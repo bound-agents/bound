@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { ensureKeypair, exportPublicKey } from "../crypto.js";
+import { encodeKeyringPublicKey, ensureKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
@@ -514,7 +514,7 @@ export async function createWsTestCluster(config: {
 				keypairs.map(async (kp, i) => [
 					kp.siteId,
 					{
-						public_key: await exportPublicKey(kp.publicKey),
+						public_keys: { "ml-dsa-87": encodeKeyringPublicKey(kp) },
 						url: `http://localhost:${basePort + i}`,
 					},
 				]),
@@ -560,7 +560,6 @@ export async function createWsTestCluster(config: {
 
 	const wsHandlers = createWsHandlers({
 		connectionManager,
-		keyring,
 		keyManager: hubKeyManager,
 		wsTransport: hubTransport,
 	});

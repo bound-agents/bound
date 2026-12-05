@@ -18,7 +18,7 @@ This is observable in production today. A modelless spoke issues a request; the 
 
 ### 1.2 Context / Domain Framing
 
-Sync and relay frames are encrypted hop-by-hop, not end-to-end. Each pair of directly-connected hosts derives a shared symmetric key from its own X25519 private key and the peer's published X25519 public key; frames between them are sealed with that per-peer key. A spoke connects only to the hub, so a spoke holds exactly one peer key: the hub's. When the hub forwards a relay entry from spoke A to spoke B, spoke B decrypts the frame with the hub's key -- not spoke A's. Spoke B never needs spoke A's key to receive, decrypt, or authenticate the delivered frame.
+Sync and relay frames are encrypted hop-by-hop, not end-to-end. Each directly-connected spoke-hub pair derives a session key from a mutually ML-DSA-87-authenticated ML-KEM-1024 handshake; frames between them are sealed with that session key. A spoke connects only to the hub, so a spoke holds exactly one session: the hub's. When the hub forwards a relay entry from spoke A to spoke B, spoke B decrypts the frame with the hub's key -- not spoke A's. Spoke B never needs spoke A's key to receive, decrypt, or authenticate the delivered frame.
 
 Successful frame decode is itself authentication of the delivering peer. A frame seals under exactly one per-peer symmetric key; a host can only produce a frame another host decrypts if both sides derived the same shared secret, which requires each holding the other's public key in the keyring. A spoke that decodes a frame has thereby established that the frame came from a keyring peer -- and a spoke's only keyring peer is the hub.
 
@@ -99,7 +99,7 @@ The observable change is narrow: a modelless spoke's inference requests, relayed
 
 ### 3.5 Trust Attestation
 
-**R-SR9.** A host shall derive the per-peer frame key from its own X25519 private key and the peer's published X25519 public key. A frame that decodes under a peer's derived key constitutes authentication of that peer as the delivering peer (R-SR1).
+**R-SR9.** A host shall seal frames to a peer with the session key derived by that connection's handshake, in which both sides prove possession of the ML-DSA-87 identity key listed in the keyring. A frame that decodes under a peer's session key constitutes authentication of that peer as the delivering peer (R-SR1).
 
 **R-SR10.** The hub's stamped `source_site_id` (R-SR6) shall be the receiver's basis for attributing a relayed request to its origin for response routing and audit. The receiver shall rely on this attestation rather than independently authenticating the origin.
 
@@ -153,7 +153,7 @@ A user message lands on `spoke-M`. It resolves `M`, finds no local backend, and 
 
 ### 5.2 Delivery-Boundary Authentication
 
-The authorization that admits a relay entry is discharged when the receiving host decodes the frame. A relay frame is sealed with the symmetric key derived from the sender's and receiver's X25519 key pair (R-SR9); a host can decode it only if it holds the sender's public key in its keyring. A frame that fails to decode is dropped at the transport boundary and never becomes a relay-inbox entry (R-SR3). Therefore every relay-inbox entry on a host was either delivered by an authenticated keyring peer or originated locally on that host. Both are trusted; neither requires a `source_site_id` check.
+The authorization that admits a relay entry is discharged when the receiving host decodes the frame. A relay frame is sealed with the session key of the sender-receiver connection (R-SR9); that session exists only if the sender authenticated against its keyring public key. A frame that fails to decode is dropped at the transport boundary and never becomes a relay-inbox entry (R-SR3). Therefore every relay-inbox entry on a host was either delivered by an authenticated keyring peer or originated locally on that host. Both are trusted; neither requires a `source_site_id` check.
 
 No third path can introduce an inbox entry. The relay tables are not members of the synced-table set, so they are excluded from every cross-host state-transfer path -- the steady-state change-log outbox, the initial snapshot seeded to a newly-joining spoke, and backfill/restore reconciliation alike (§6.6). Hub-buffered asynchronous entries re-delivered on reconnect are re-delivered as `relay_deliver` frames and pass per-peer decode again on arrival, so they are the authenticated-delivery case, not an exception to it. The two-path enumeration is therefore exhaustive, which is what makes removing the origin check sound (R-SR3, R-SR7): an inbox entry's mere presence carries the delivery-time authentication that the removed check would otherwise re-assert.
 
