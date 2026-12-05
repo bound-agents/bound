@@ -17,6 +17,7 @@ import {
 import {
 	readGuestTree,
 	stageTreeIntoGuest,
+	syncHostTreeIntoGuest,
 	writeGuestTreeBack,
 } from "../unkernel/workspace-bridge";
 
@@ -184,8 +185,61 @@ describe("ClusterFs ↔ guest workspace bridge", () => {
 		const before = await stageTreeIntoGuest(result.fs, "/home/user", guest);
 		const version = result.getMutationVersion();
 		const summary = await writeGuestTreeBack(result.fs, "/home/user", before, readGuestTree(guest));
-		expect(summary).toEqual({ written: [], removed: [] });
+		expect(summary).toMatchObject({ written: [], removed: [] });
 		expect(result.getMutationVersion()).toBe(version);
+	});
+
+	test("a host sync touches only the paths the host changed", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		await fs.writeFile("/home/user/same.txt", "same");
+		await fs.writeFile("/home/user/edit.txt", "old");
+		await fs.writeFile("/home/user/gone/x.txt", "x");
+		await fs.writeFile("/home/user/t.txt", "t");
+		await fs.symlink("t.txt", "/home/user/link");
+		await fs.writeFile("/home/user/kind", "file");
+		const guest = new MemoryFs();
+		const synced = await stageTreeIntoGuest(fs, "/home/user", guest);
+
+		const untouched = await syncHostTreeIntoGuest(fs, "/home/user", guest, synced);
+		expect(untouched.applied).toBe(0);
+
+		const writes: string[] = [];
+		const original = guest.writeFile.bind(guest);
+		guest.writeFile = (path, content, opts) => {
+			writes.push(path);
+			original(path, content, opts);
+		};
+		await fs.writeFile("/home/user/edit.txt", "new");
+		await fs.rm("/home/user/gone", { recursive: true });
+		await fs.writeFile("/home/user/made/deep.txt", "deep");
+		await fs.rm("/home/user/link");
+		await fs.symlink("same.txt", "/home/user/link");
+		await fs.rm("/home/user/kind");
+		await fs.mkdir("/home/user/kind");
+		const changed = await syncHostTreeIntoGuest(fs, "/home/user", guest, untouched.synced);
+		expect(changed.applied).toBeGreaterThan(0);
+		expect(writes.sort()).toEqual(["/edit.txt", "/made/deep.txt"]);
+		expect(guest.readText("/edit.txt")).toBe("new");
+		expect(guest.exists("/gone")).toBe(false);
+		expect(guest.readlink("/link")).toBe("same.txt");
+		expect(guest.stat("/kind")?.type).toBe("dir");
+
+		// A guest-side symlink retarget writes back over the existing link.
+		guest.rm("/link");
+		guest.writeLink("/link", "edit.txt");
+		await writeGuestTreeBack(fs, "/home/user", changed.synced, readGuestTree(guest));
+		expect(await fs.readlink("/home/user/link")).toBe("edit.txt");
+	});
+
+	test("a host root that is missing stages and syncs as an empty tree", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const guest = new MemoryFs();
+		const synced = await stageTreeIntoGuest(fs, "/nope", guest);
+		expect(synced.size).toBe(0);
+		await fs.writeFile("/nope/a.txt", "a");
+		const sync = await syncHostTreeIntoGuest(fs, "/nope", guest, synced);
+		expect(sync.applied).toBe(1);
+		expect(guest.readText("/a.txt")).toBe("a");
 	});
 });
 
@@ -193,14 +247,15 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 	type FakeKernelOpts = {
 		mounts: Record<string, { fs: MemoryFs }>;
 	};
+	type FakeExec = (
+		cmd: string,
+		args: string[],
+		opts?: Record<string, unknown>,
+	) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
 	type FakeKernel = {
-		exec: (
-			cmd: string,
-			args: string[],
-			opts?: Record<string, unknown>,
-		) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
+		exec: FakeExec;
 		stop: () => void;
-		exited: Promise<void>;
+		exited: Promise<{ reason: string }>;
 	};
 
 	function fakeLoader(createKernel: (opts: FakeKernelOpts) => Promise<FakeKernel>) {
@@ -211,13 +266,40 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			}) as unknown as typeof import("unkernel");
 	}
 
+	/** A fake VM whose `exited` settles on stop() or crash(). */
+	function fakeVm(exec: FakeExec) {
+		let resolveExit!: (r: { reason: string }) => void;
+		const state = { stops: 0 };
+		const vm: FakeKernel = {
+			exec,
+			stop: () => {
+				state.stops++;
+				resolveExit({ reason: "stopped" });
+			},
+			exited: new Promise((r) => {
+				resolveExit = r;
+			}),
+		};
+		return { vm, state, crash: (reason: string) => resolveExit({ reason }) };
+	}
+
+	const ok = async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 });
+
+	/** Write through the 9p-facing Fs methods, as a guest does (fires onChange). */
+	async function guestWrite(guest: MemoryFs | undefined, path: string, text: string) {
+		if (!guest) throw new Error("no mount");
+		const file = await guest.create(path, 0o644);
+		await file.write?.(0, new TextEncoder().encode(text));
+		await file.close?.();
+	}
+	const base = { platform: "linux", arch: "arm64" } as const;
+
 	test("returns aborted immediately when AbortSignal is already aborted", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		let called = false;
 		const executor = createUnkernelExecutor({
 			clusterFs: fs,
-			platform: "linux",
-			arch: "arm64",
+			...base,
 			loadModule: fakeLoader(async () => {
 				called = true;
 				throw new Error("should not boot");
@@ -236,36 +318,58 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		});
 	});
 
-	test("runs a command, syncs mounts back, and tears down cleanly", async () => {
+	test("a signal aborted while the command is queued never runs it", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
-		await fs.writeFile("/home/user/in.txt", "hi");
-		let stopped = false;
+		let release!: () => void;
+		const gate = new Promise<void>((r) => {
+			release = r;
+		});
+		const ran: string[] = [];
+		const fake = fakeVm(async (_c, args) => {
+			ran.push(String(args[3]));
+			if (args[3] === "first") await gate;
+			return { stdout: "", stderr: "", exitCode: 0 };
+		});
 		const executor = createUnkernelExecutor({
 			clusterFs: fs,
-			platform: "linux",
-			arch: "arm64",
+			...base,
+			loadModule: fakeLoader(async () => fake.vm),
+		});
+		const first = executor.exec("first");
+		const controller = new AbortController();
+		const second = executor.exec("second", { signal: controller.signal });
+		controller.abort();
+		release();
+		expect((await first).exitCode).toBe(0);
+		expect((await second).stderr).toBe("unkernel: aborted before start\n");
+		expect(ran).toEqual(["first"]);
+		await executor.dispose();
+	});
+
+	test("boots once and reuses the warm VM across commands, syncing both ways", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		await fs.writeFile("/home/user/in.txt", "hi");
+		let boots = 0;
+		let home: MemoryFs | undefined;
+		const seen: string[] = [];
+		const fake = fakeVm(async (_cmd, args) => {
+			seen.push(`${args[3]}|${args[5]}|${home?.readText("/in.txt")}`);
+			if (args[3] === "write") await guestWrite(home, "/out.txt", "written");
+			return { stdout: "ok\n", stderr: "", exitCode: 0 };
+		});
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
 			loadModule: fakeLoader(async ({ mounts }) => {
-				let resolveExit!: () => void;
-				const exited = new Promise<void>((r) => {
-					resolveExit = r;
-				});
-				return {
-					exec: async (_cmd, args) => {
-						expect(args[3]).toBe("echo ok");
-						mounts["/home/user"]?.fs.writeFile("/out.txt", "written");
-						return { stdout: "ok\n", stderr: "", exitCode: 0 };
-					},
-					stop: () => {
-						stopped = true;
-						resolveExit();
-					},
-					exited,
-				};
+				boots++;
+				home = mounts["/home/user"]?.fs;
+				expect(Object.keys(mounts).sort()).toEqual(["/home/user", "/run/bound/tmp"]);
+				return fake.vm;
 			}),
 		});
-		const res = await executor.exec("echo ok");
-		expect(stopped).toBe(true);
-		expect(res).toEqual({
+		expect(executor.warm).toBe(false);
+		const r1 = await executor.exec("write");
+		expect(r1).toEqual({
 			stdout: "ok\n",
 			stderr: "",
 			exitCode: 0,
@@ -273,14 +377,145 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			aborted: false,
 		});
 		expect(await fs.readFile("/home/user/out.txt")).toBe("written");
+		expect(executor.warm).toBe(true);
+
+		await fs.writeFile("/home/user/in.txt", "updated");
+		await executor.exec("read");
+		await executor.exec("again");
+		expect(boots).toBe(1);
+		expect(executor.bootCount).toBe(1);
+		expect(fake.state.stops).toBe(0);
+		// The host's change reached the guest before the second command, which
+		// was told to drop the guest's caches; the third had nothing to sync.
+		expect(seen).toEqual(["write|0|hi", "read|1|updated", "again|0|updated"]);
+
+		await executor.dispose();
+		expect(fake.state.stops).toBe(1);
+		expect(executor.warm).toBe(false);
+		await executor.dispose();
+		expect(fake.state.stops).toBe(1);
+	});
+
+	test("concurrent exec calls run one at a time on the same VM", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let active = 0;
+		let maxActive = 0;
+		const fake = fakeVm(async (_c, args) => {
+			active++;
+			maxActive = Math.max(maxActive, active);
+			await new Promise((r) => setTimeout(r, 5));
+			active--;
+			return { stdout: String(args[3]), stderr: "", exitCode: 0 };
+		});
+		let boots = 0;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: fakeLoader(async () => {
+				boots++;
+				return fake.vm;
+			}),
+		});
+		const results = await Promise.all(["a", "b", "c"].map((c) => executor.exec(c)));
+		expect(results.map((r) => r.stdout)).toEqual(["a", "b", "c"]);
+		expect(maxActive).toBe(1);
+		expect(boots).toBe(1);
+		await executor.dispose();
+	});
+
+	test("the idle timer stops a warm VM and the next exec boots a fresh one", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const vms: ReturnType<typeof fakeVm>[] = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			idleTimeoutMs: 20,
+			loadModule: fakeLoader(async () => {
+				const fake = fakeVm(ok);
+				vms.push(fake);
+				return fake.vm;
+			}),
+		});
+		expect(executor.idleTimeoutMs).toBe(20);
+		await executor.exec("one");
+		await executor.exec("two");
+		expect(vms.length).toBe(1);
+		await new Promise((r) => setTimeout(r, 60));
+		expect(vms[0]?.state.stops).toBe(1);
+		expect(executor.warm).toBe(false);
+		await executor.exec("three");
+		expect(vms.length).toBe(2);
+		expect(executor.bootCount).toBe(2);
+		await executor.dispose();
+		expect(vms[1]?.state.stops).toBe(1);
+	});
+
+	test("idleTimeoutMs 0 stops the VM after every command", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const vms: ReturnType<typeof fakeVm>[] = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			idleTimeoutMs: 0,
+			loadModule: fakeLoader(async ({ mounts }) => {
+				const fake = fakeVm(async () => {
+					await guestWrite(mounts["/home/user"]?.fs, "/cold.txt", "cold");
+					return { stdout: "", stderr: "", exitCode: 0 };
+				});
+				vms.push(fake);
+				return fake.vm;
+			}),
+		});
+		await executor.exec("one");
+		await executor.exec("two");
+		expect(vms.map((v) => v.state.stops)).toEqual([1, 1]);
+		expect(await fs.readFile("/home/user/cold.txt")).toBe("cold");
+		expect(() => createUnkernelExecutor({ clusterFs: fs, idleTimeoutMs: -1 })).toThrow(RangeError);
+	});
+
+	test("a VM that exits on its own is replaced on the next exec", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const vms: ReturnType<typeof fakeVm>[] = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: fakeLoader(async ({ mounts }) => {
+				const fake = fakeVm(async (_c, args) => {
+					if (args[3] === "crash-now") {
+						await guestWrite(mounts["/home/user"]?.fs, "/last.txt", "last");
+						fake.crash("fatal");
+						return new Promise(() => {});
+					}
+					return { stdout: "ok\n", stderr: "", exitCode: 0 };
+				});
+				vms.push(fake);
+				return fake.vm;
+			}),
+		});
+		// Dies while idle.
+		await executor.exec("one");
+		vms[0]?.crash("fatal");
+		await new Promise((r) => setTimeout(r, 1));
+		expect(executor.warm).toBe(false);
+		expect((await executor.exec("two")).stdout).toBe("ok\n");
+		expect(vms.length).toBe(2);
+
+		// Dies mid-command: the command fails, its writes are kept, and the
+		// next exec boots fresh.
+		const died = await executor.exec("crash-now");
+		expect(died.exitCode).toBe(126);
+		expect(died.stderr).toBe("unkernel: the VM exited unexpectedly (fatal)\n");
+		expect(await fs.readFile("/home/user/last.txt")).toBe("last");
+		expect((await executor.exec("three")).stdout).toBe("ok\n");
+		expect(vms.length).toBe(3);
+		await executor.dispose();
 	});
 
 	test("surfaces boot failure and exec failure as exit code 126", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const bootFail = createUnkernelExecutor({
 			clusterFs: fs,
-			platform: "linux",
-			arch: "arm64",
+			...base,
 			loadModule: fakeLoader(async () => {
 				throw new Error("boom-boot");
 			}),
@@ -293,18 +528,15 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			timedOut: false,
 			aborted: false,
 		});
+		expect(bootFail.warm).toBe(false);
 
+		const fake = fakeVm(async () => {
+			throw "boom-exec";
+		});
 		const execFail = createUnkernelExecutor({
 			clusterFs: fs,
-			platform: "linux",
-			arch: "arm64",
-			loadModule: fakeLoader(async () => ({
-				exec: async () => {
-					throw "boom-exec";
-				},
-				stop: () => {},
-				exited: Promise.resolve(),
-			})),
+			...base,
+			loadModule: fakeLoader(async () => fake.vm),
 		});
 		const r2 = await execFail.exec("echo hi");
 		expect(r2).toEqual({
@@ -314,16 +546,164 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			timedOut: false,
 			aborted: false,
 		});
+		// A failed exec is never reused.
+		expect(fake.state.stops).toBe(1);
+		expect(execFail.warm).toBe(false);
+
+		const loadFail = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: async () => {
+				throw new Error("no module");
+			},
+		});
+		expect((await loadFail.exec("echo hi")).stderr).toBe("unkernel: no module\n");
 	});
 
-	test("watchdog reclaims a late-booting VM and an active exec", async () => {
+	test("a VM whose stop() throws is still released", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
-		let lateStopped = false;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: fakeLoader(async () => ({
+				exec: ok,
+				stop: () => {
+					throw new Error("already gone");
+				},
+				exited: Promise.reject(new Error("never started")).catch(
+					() => new Promise<{ reason: string }>(() => {}),
+				),
+			})),
+		});
+		await executor.exec("one");
+		expect(executor.warm).toBe(true);
+		const stopping = executor.dispose();
+		expect(executor.warm).toBe(true);
+		await new Promise((r) => setTimeout(r, 1));
+		expect(executor.warm).toBe(false);
+		void stopping;
+	});
+
+	test("a stop() that returns a rejected promise is tolerated", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let resolveExit!: (r: { reason: string }) => void;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: fakeLoader(async () => ({
+				exec: ok,
+				stop: (() => {
+					resolveExit({ reason: "stopped" });
+					return Promise.reject(new Error("worker gone"));
+				}) as unknown as () => void,
+				exited: new Promise((r) => {
+					resolveExit = r;
+				}),
+			})),
+		});
+		await executor.exec("one");
+		await executor.dispose();
+		expect(executor.warm).toBe(false);
+	});
+
+	test("a VM whose exited promise rejects counts as dead", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let rejectExit!: (e: unknown) => void;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: fakeLoader(async () => ({
+				exec: () => {
+					rejectExit(new Error("worker died"));
+					return new Promise(() => {});
+				},
+				stop: () => {},
+				exited: new Promise((_r, reject) => {
+					rejectExit = reject;
+				}),
+			})),
+		});
+		const res = await executor.exec("one");
+		expect(res.stderr).toBe("unkernel: the VM exited unexpectedly (worker died)\n");
+		expect(executor.warm).toBe(false);
+	});
+
+	test("watchdog reclaims a late-booting VM and the next exec boots clean", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const late = fakeVm(ok);
 		let resolveBoot!: (vm: FakeKernel) => void;
+		let boots = 0;
 		const slowBoot = createUnkernelExecutor({
 			clusterFs: fs,
-			platform: "linux",
-			arch: "arm64",
+			...base,
+			loadModule: fakeLoader(() => {
+				boots++;
+				if (boots > 1) return Promise.resolve(fakeVm(ok).vm);
+				return new Promise<FakeKernel>((resolve) => {
+					resolveBoot = resolve;
+				});
+			}),
+		});
+		const rBoot = await slowBoot.exec("echo hi", { timeoutMs: 25 });
+		expect(rBoot.timedOut).toBe(true);
+		expect(rBoot.exitCode).toBe(UNKERNEL_TIMEOUT_EXIT_CODE);
+		expect(rBoot.stderr).toContain("25 ms wall-clock limit");
+		resolveBoot(late.vm);
+		await new Promise((r) => setTimeout(r, 10));
+		expect(late.state.stops).toBe(1);
+		expect((await slowBoot.exec("echo hi")).stdout).toBe("ok\n");
+		expect(boots).toBe(2);
+		await slowBoot.dispose();
+	});
+
+	test("a timed-out or aborted command tears the warm VM down; the next exec boots fresh", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const vms: ReturnType<typeof fakeVm>[] = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			loadModule: fakeLoader(async ({ mounts }) => {
+				const fake = fakeVm(async (_c, args) => {
+					if (args[3] === "hang") {
+						// Each VM stages the previous partial write, so name the file per VM.
+						await guestWrite(mounts["/home/user"]?.fs, `/partial-${vms.length}.txt`, "partial");
+						return new Promise(() => {});
+					}
+					return { stdout: "ok\n", stderr: "", exitCode: 0 };
+				});
+				vms.push(fake);
+				return fake.vm;
+			}),
+		});
+		await executor.exec("warm-up");
+		const spin = await executor.exec("hang", { timeoutMs: 20 });
+		expect(spin.timedOut).toBe(true);
+		expect(vms[0]?.state.stops).toBe(1);
+		expect(await fs.readFile("/home/user/partial-1.txt")).toBe("partial");
+		expect(executor.warm).toBe(false);
+
+		expect((await executor.exec("next")).stdout).toBe("ok\n");
+		expect(vms.length).toBe(2);
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 20);
+		const rAbort = await executor.exec("hang", { signal: controller.signal });
+		expect(rAbort.aborted).toBe(true);
+		expect(rAbort.exitCode).toBe(130);
+		expect(rAbort.stderr).toBe("unkernel: aborted; the VM was torn down\n");
+		expect(vms[1]?.state.stops).toBe(1);
+
+		expect((await executor.exec("after")).stdout).toBe("ok\n");
+		expect(vms.length).toBe(3);
+		await executor.dispose();
+	});
+
+	test("an abort during boot reclaims the VM once it comes up", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const late = fakeVm(ok);
+		let resolveBoot!: (vm: FakeKernel) => void;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
 			loadModule: fakeLoader(
 				() =>
 					new Promise<FakeKernel>((resolve) => {
@@ -331,38 +711,14 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 					}),
 			),
 		});
-		const rBoot = await slowBoot.exec("echo hi", { timeoutMs: 25 });
-		expect(rBoot.timedOut).toBe(true);
-		expect(rBoot.exitCode).toBe(UNKERNEL_TIMEOUT_EXIT_CODE);
-		resolveBoot({
-			exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
-			stop: () => {
-				lateStopped = true;
-			},
-			exited: Promise.resolve(),
-		});
-		await new Promise((r) => setTimeout(r, 10));
-		expect(lateStopped).toBe(true);
-
-		let execStopped = false;
-		const slowExec = createUnkernelExecutor({
-			clusterFs: fs,
-			platform: "linux",
-			arch: "arm64",
-			loadModule: fakeLoader(async () => ({
-				exec: () => new Promise(() => {}),
-				stop: () => {
-					execStopped = true;
-				},
-				exited: Promise.resolve(),
-			})),
-		});
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 20);
-		const rAbort = await slowExec.exec("sleep 30", { signal: controller.signal });
-		expect(execStopped).toBe(true);
-		expect(rAbort.aborted).toBe(true);
-		expect(rAbort.exitCode).toBe(130);
+		setTimeout(() => controller.abort(), 10);
+		const res = await executor.exec("echo hi", { signal: controller.signal });
+		expect(res.aborted).toBe(true);
+		resolveBoot(late.vm);
+		await new Promise((r) => setTimeout(r, 5));
+		expect(late.state.stops).toBe(1);
+		expect(executor.warm).toBe(false);
 	});
 });
 
@@ -376,6 +732,18 @@ describe.skipIf(!hostSupported)("unkernel executor (live guest)", () => {
 		eventBus = new TypedEventEmitter();
 	});
 
+	/** Every live test disposes its executor: a running VM keeps the process alive. */
+	async function withExecutor<T>(
+		executor: ReturnType<typeof createUnkernelExecutor>,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		try {
+			return await fn();
+		} finally {
+			await executor.dispose();
+		}
+	}
+
 	test("runs a command and round-trips /home/user and /tmp with OCC persistence", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		await fs.writeFile("/home/user/in.txt", "from-cluster\n");
@@ -385,11 +753,13 @@ describe.skipIf(!hostSupported)("unkernel executor (live guest)", () => {
 		const pre = await snapshotWorkspace(fs);
 
 		const executor = createUnkernelExecutor({ clusterFs: fs });
-		const result = await executor.exec(
-			"cat in.txt /tmp/seed.txt; uname -m; pwd; echo guest > out.txt; rm old.txt; printf '\\000\\377' > bin.dat; echo t > /tmp/new.txt; rm /tmp/seed.txt",
-		);
-		expect(result).toMatchObject({ exitCode: 0, timedOut: false, aborted: false, stderr: "" });
-		expect(result.stdout).toBe("from-cluster\nseed\naarch64\n/home/user\n");
+		await withExecutor(executor, async () => {
+			const result = await executor.exec(
+				"cat in.txt /tmp/seed.txt; uname -m; pwd; echo guest > out.txt; rm old.txt; printf '\\000\\377' > bin.dat; echo t > /tmp/new.txt; rm /tmp/seed.txt",
+			);
+			expect(result).toMatchObject({ exitCode: 0, timedOut: false, aborted: false, stderr: "" });
+			expect(result.stdout).toBe("from-cluster\nseed\naarch64\n/home/user\n");
+		});
 
 		expect(await fs.readFile("/home/user/out.txt")).toBe("guest\n");
 		expect(await fs.exists("/home/user/old.txt")).toBe(false);
@@ -409,58 +779,160 @@ describe.skipIf(!hostSupported)("unkernel executor (live guest)", () => {
 		expect(rows.find((r) => r.path === "/home/user/out.txt")?.content).toBe("guest\n");
 	}, 60_000);
 
+	test("consecutive commands reuse one warm VM and see host writes made between them", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		await fs.writeFile("/home/user/note.txt", "one\n");
+		await fs.writeFile("/home/user/drop.txt", "drop\n");
+		await fs.mkdir("/tmp", { recursive: true });
+		await fs.writeFile("/tmp/t.txt", "t1\n");
+		const executor = createUnkernelExecutor({ clusterFs: fs });
+		await withExecutor(executor, async () => {
+			const bootId = "cat /proc/sys/kernel/random/boot_id";
+			const first = await executor.exec(`${bootId}; cat note.txt /tmp/t.txt; ls`);
+			expect(first.exitCode).toBe(0);
+			const [id1, ...rest1] = first.stdout.trim().split("\n");
+			expect(rest1).toEqual(["one", "t1", "drop.txt", "note.txt"]);
+
+			// Host writes between two warm commands: a longer replacement, a
+			// shorter one, a new file and a removal, all inside the guest mount's
+			// one-second metadata cache window.
+			await fs.writeFile("/home/user/note.txt", "two-and-longer\n");
+			await fs.writeFile("/tmp/t.txt", "2\n");
+			await fs.writeFile("/home/user/new.txt", "new\n");
+			await fs.rm("/home/user/drop.txt");
+			const started = performance.now();
+			const second = await executor.exec(`${bootId}; cat note.txt /tmp/t.txt; ls`);
+			const warmMs = performance.now() - started;
+			const [id2, ...rest2] = second.stdout.trim().split("\n");
+			expect(rest2).toEqual(["two-and-longer", "2", "new.txt", "note.txt"]);
+			expect(id2).toBe(id1);
+			expect(executor.bootCount).toBe(1);
+			expect(warmMs).toBeLessThan(5_000);
+
+			// Guest writes on the warm VM reach the ClusterFs after each command.
+			await executor.exec("echo guest > g.txt; rm new.txt");
+			expect(await fs.readFile("/home/user/g.txt")).toBe("guest\n");
+			expect(await fs.exists("/home/user/new.txt")).toBe(false);
+			const third = await executor.exec("cat g.txt; cat /proc/sys/kernel/random/boot_id");
+			expect(third.stdout).toBe(`guest\n${id1}\n`);
+		});
+		expect(executor.warm).toBe(false);
+	}, 60_000);
+
+	test("warm guest writes flow through snapshotWorkspace and OCC persistence", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const executor = createUnkernelExecutor({ clusterFs: fs });
+		await withExecutor(executor, async () => {
+			await executor.exec("echo first > a.txt");
+			const pre = await snapshotWorkspace(fs);
+			await executor.exec("echo second > a.txt; echo b > b.txt");
+			const post = await snapshotWorkspace(fs);
+			const persisted = await persistWorkspaceChanges(
+				db,
+				"site",
+				pre,
+				post,
+				eventBus,
+				undefined,
+				fs,
+			);
+			expect(persisted.ok).toBe(true);
+			const rows = db.query("SELECT path, content FROM files ORDER BY path").all() as Array<{
+				path: string;
+				content: string;
+			}>;
+			expect(rows.find((r) => r.path === "/home/user/a.txt")?.content).toBe("second\n");
+			expect(rows.find((r) => r.path === "/home/user/b.txt")?.content).toBe("b\n");
+			expect(executor.bootCount).toBe(1);
+		});
+	}, 60_000);
+
+	test("idle teardown stops the warm VM and the next command boots a new one", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const executor = createUnkernelExecutor({ clusterFs: fs, idleTimeoutMs: 200 });
+		await withExecutor(executor, async () => {
+			const first = await executor.exec("cat /proc/sys/kernel/random/boot_id");
+			expect(executor.warm).toBe(true);
+			await new Promise((r) => setTimeout(r, 1_000));
+			expect(executor.warm).toBe(false);
+			const second = await executor.exec("cat /proc/sys/kernel/random/boot_id");
+			expect(second.stdout).not.toBe(first.stdout);
+			expect(executor.bootCount).toBe(2);
+		});
+	}, 60_000);
+
 	test("honours cwd under the synced /tmp and passes env and stdin", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		await fs.mkdir("/tmp/work", { recursive: true });
 		await fs.writeFile("/tmp/work/f.txt", "f\n");
 		const executor = createUnkernelExecutor({ clusterFs: fs });
-		const result = await executor.exec('pwd; cat f.txt; echo "$GREETING"; cat', {
-			cwd: "/tmp/work",
-			env: { GREETING: "hi" },
-			stdin: "piped\n",
+		await withExecutor(executor, async () => {
+			const result = await executor.exec('pwd; cat f.txt; echo "$GREETING"; cat', {
+				cwd: "/tmp/work",
+				env: { GREETING: "hi" },
+				stdin: "piped\n",
+			});
+			expect(result.stdout).toBe("/tmp/work\nf\nhi\npiped\n");
+			// A second command on the warm VM keeps exactly one /tmp bind.
+			const again = await executor.exec("grep -c ' /tmp 9p ' /proc/mounts", { cwd: "/tmp/work" });
+			expect(again.stdout).toBe("1\n");
 		});
-		expect(result.stdout).toBe("/tmp/work\nf\nhi\npiped\n");
 	}, 60_000);
 
 	test("the guest has no network device beyond loopback", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const executor = createUnkernelExecutor({ clusterFs: fs });
-		const result = await executor.exec("ls /sys/class/net");
-		expect(result.stdout.trim()).toBe("lo");
-	}, 60_000);
-
-	test("the watchdog tears down a spinning guest and the next exec boots clean", async () => {
-		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
-		const executor = createUnkernelExecutor({ clusterFs: fs });
-		const started = performance.now();
-		const spin = await executor.exec("echo partial > /home/user/p.txt; while :; do :; done", {
-			timeoutMs: 1_500,
+		await withExecutor(executor, async () => {
+			const result = await executor.exec("ls /sys/class/net");
+			expect(result.stdout.trim()).toBe("lo");
 		});
-		expect(spin.timedOut).toBe(true);
-		expect(spin.exitCode).toBe(UNKERNEL_TIMEOUT_EXIT_CODE);
-		expect(performance.now() - started).toBeLessThan(10_000);
-		expect(await fs.readFile("/home/user/p.txt")).toBe("partial\n");
-
-		const next = await executor.exec("echo alive");
-		expect(next.stdout).toBe("alive\n");
 	}, 60_000);
 
-	test("an AbortSignal cancels the command and tears the VM down", async () => {
+	test("the watchdog tears down a spinning warm guest and the next exec boots clean", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const executor = createUnkernelExecutor({ clusterFs: fs });
-		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 500);
-		const result = await executor.exec("sleep 30", { signal: controller.signal });
-		expect(result.aborted).toBe(true);
-		expect(result.exitCode).toBe(130);
+		await withExecutor(executor, async () => {
+			const warmUp = await executor.exec("cat /proc/sys/kernel/random/boot_id");
+			const started = performance.now();
+			const spin = await executor.exec("echo partial > /home/user/p.txt; while :; do :; done", {
+				timeoutMs: 1_500,
+			});
+			expect(spin.timedOut).toBe(true);
+			expect(spin.exitCode).toBe(UNKERNEL_TIMEOUT_EXIT_CODE);
+			expect(performance.now() - started).toBeLessThan(10_000);
+			expect(await fs.readFile("/home/user/p.txt")).toBe("partial\n");
+			expect(executor.warm).toBe(false);
+
+			const next = await executor.exec("echo alive; cat /proc/sys/kernel/random/boot_id");
+			expect(next.stdout.startsWith("alive\n")).toBe(true);
+			expect(next.stdout).not.toContain(warmUp.stdout.trim());
+			expect(executor.bootCount).toBe(2);
+		});
+	}, 60_000);
+
+	test("an AbortSignal cancels the command, tears the VM down, and the next exec boots", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const executor = createUnkernelExecutor({ clusterFs: fs });
+		await withExecutor(executor, async () => {
+			const controller = new AbortController();
+			setTimeout(() => controller.abort(), 500);
+			const result = await executor.exec("sleep 30", { signal: controller.signal });
+			expect(result.aborted).toBe(true);
+			expect(result.exitCode).toBe(130);
+			expect(executor.warm).toBe(false);
+			expect((await executor.exec("echo back")).stdout).toBe("back\n");
+			expect(executor.bootCount).toBe(2);
+		});
 	}, 60_000);
 
 	test("guest memory is fixed at the configured size", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const executor = createUnkernelExecutor({ clusterFs: fs, memoryMiB: 128 });
-		const result = await executor.exec("head -1 /proc/meminfo");
-		const kib = Number(/MemTotal:\s+(\d+)/.exec(result.stdout)?.[1]);
-		expect(kib).toBeGreaterThan(64 * 1024);
-		expect(kib).toBeLessThanOrEqual(128 * 1024);
+		await withExecutor(executor, async () => {
+			const result = await executor.exec("head -1 /proc/meminfo");
+			const kib = Number(/MemTotal:\s+(\d+)/.exec(result.stdout)?.[1]);
+			expect(kib).toBeGreaterThan(64 * 1024);
+			expect(kib).toBeLessThanOrEqual(128 * 1024);
+		});
 	}, 60_000);
 });

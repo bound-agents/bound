@@ -35,9 +35,19 @@ package also carries an opt-in experimental executor backed by
 [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly that
 runs real aarch64 Linux programs. It is off by default and is not wired to any agent tool yet.
 
-When a caller selects it, each command boots a fresh Linux guest, copies the virtual
-`/home/user` and `/tmp` into it, runs the command, and copies the guest's changes back, so they
-persist like any other virtual-file write. The guest has no network access, a fixed memory size
+When a caller selects it, the first command boots a Linux guest and copies the virtual
+`/home/user` and `/tmp` into it. Later commands reuse that running guest, which takes a few
+milliseconds instead of a fresh boot. Before each command, only the files you changed in the
+virtual filesystem are copied in, and the command always sees those changes. After it, only
+the files the guest changed are copied back, so they persist like any other virtual-file
+write.
+
+The guest is stopped after five minutes without a command (`idleTimeoutMs`; `0` stops it after
+every command), when its owner calls `dispose()`, or when a command times out, is cancelled, or
+the guest crashes. The next command then boots a fresh guest. While the guest runs, background
+processes and files outside `/home/user` and `/tmp` carry over between commands.
+
+The guest has no network access, a fixed memory size
 (256 MiB by default), and a per-command time limit (60 seconds by default) after which the
 whole guest is torn down. The guest's CPU is emulated, so it runs on any host operating system
 and architecture whose runtime provides WebAssembly JSPI (the Bun version Bound ships with
