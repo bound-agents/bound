@@ -72,7 +72,7 @@ test.describe("Network status view", () => {
 		await open(page);
 		await expect(page.getByRole("heading", { name: "Sync Mesh" })).toBeVisible();
 		const columns = page.locator(".mesh-columns span");
-		await expect(columns).toHaveText(["Peer", "Sent", "Received", "Last Sync", "Errors"]);
+		await expect(columns).toHaveText(["Peer", "Sent", "Received", "Last Sync", "PSK", "Errors"]);
 		await expect(page.locator(".mesh-row")).not.toHaveCount(0);
 	});
 

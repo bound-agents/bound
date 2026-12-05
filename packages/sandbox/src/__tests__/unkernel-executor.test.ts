@@ -35,6 +35,21 @@ describe("unkernel support gate", () => {
 		expect(checkUnkernelSupport("darwin", "x64").supported).toBe(false);
 	});
 
+	test("reports unsupported when WebAssembly JSPI is missing", () => {
+		const wasm = WebAssembly as unknown as Record<string, unknown>;
+		const origSuspending = wasm.Suspending;
+		try {
+			wasm.Suspending = undefined;
+			expect(checkUnkernelSupport("linux", "arm64")).toEqual({
+				supported: false,
+				target: "linux-arm64",
+				reason: "the runtime lacks WebAssembly JSPI",
+			});
+		} finally {
+			wasm.Suspending = origSuspending;
+		}
+	});
+
 	test("exec on an unsupported target rejects with an explicit UnkernelUnsupportedError", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const executor = createUnkernelExecutor({ clusterFs: fs, platform: "win32", arch: "x64" });
@@ -123,6 +138,21 @@ describe("ClusterFs ↔ guest workspace bridge", () => {
 		expect(await fs.readFile("/home/user/keep.txt")).toBe("keep");
 	});
 
+	test("stages and writes back symlinks alongside files", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		await fs.writeFile("/home/user/target.txt", "hello");
+		await fs.symlink("target.txt", "/home/user/link.txt");
+
+		const guest = new MemoryFs();
+		const before = await stageTreeIntoGuest(fs, "/home/user", guest);
+		expect(guest.readlink("/link.txt")).toBe("target.txt");
+
+		guest.writeLink("/guest-link.txt", "target.txt");
+		const summary = await writeGuestTreeBack(fs, "/home/user", before, readGuestTree(guest));
+		expect(summary.written).toEqual(["/home/user/guest-link.txt"]);
+		expect(await fs.readlink("/home/user/guest-link.txt")).toBe("target.txt");
+	});
+
 	test("an untouched guest tree causes no ClusterFs mutation", async () => {
 		const result = createClusterFs({
 			hostName: "t",
@@ -137,6 +167,183 @@ describe("ClusterFs ↔ guest workspace bridge", () => {
 		const summary = await writeGuestTreeBack(result.fs, "/home/user", before, readGuestTree(guest));
 		expect(summary).toEqual({ written: [], removed: [] });
 		expect(result.getMutationVersion()).toBe(version);
+	});
+});
+
+describe("unkernel executor lifecycle (host-independent)", () => {
+	type FakeKernelOpts = {
+		mounts: Record<string, { fs: MemoryFs }>;
+	};
+	type FakeKernel = {
+		exec: (
+			cmd: string,
+			args: string[],
+			opts?: Record<string, unknown>,
+		) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
+		stop: () => void;
+		exited: Promise<void>;
+	};
+
+	function fakeLoader(createKernel: (opts: FakeKernelOpts) => Promise<FakeKernel>) {
+		return async () =>
+			({
+				MemoryFs,
+				createKernel,
+			}) as unknown as typeof import("unkernel");
+	}
+
+	test("returns aborted immediately when AbortSignal is already aborted", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let called = false;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			platform: "linux",
+			arch: "arm64",
+			loadModule: fakeLoader(async () => {
+				called = true;
+				throw new Error("should not boot");
+			}),
+		});
+		const controller = new AbortController();
+		controller.abort();
+		const res = await executor.exec("echo hi", { signal: controller.signal });
+		expect(called).toBe(false);
+		expect(res).toEqual({
+			stdout: "",
+			stderr: "unkernel: aborted before start\n",
+			exitCode: 130,
+			timedOut: false,
+			aborted: true,
+		});
+	});
+
+	test("runs a command, syncs mounts back, and tears down cleanly", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		await fs.writeFile("/home/user/in.txt", "hi");
+		let stopped = false;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			platform: "linux",
+			arch: "arm64",
+			loadModule: fakeLoader(async ({ mounts }) => {
+				let resolveExit!: () => void;
+				const exited = new Promise<void>((r) => {
+					resolveExit = r;
+				});
+				return {
+					exec: async (_cmd, args) => {
+						expect(args[3]).toBe("echo ok");
+						mounts["/home/user"]?.fs.writeFile("/out.txt", "written");
+						return { stdout: "ok\n", stderr: "", exitCode: 0 };
+					},
+					stop: () => {
+						stopped = true;
+						resolveExit();
+					},
+					exited,
+				};
+			}),
+		});
+		const res = await executor.exec("echo ok");
+		expect(stopped).toBe(true);
+		expect(res).toEqual({
+			stdout: "ok\n",
+			stderr: "",
+			exitCode: 0,
+			timedOut: false,
+			aborted: false,
+		});
+		expect(await fs.readFile("/home/user/out.txt")).toBe("written");
+	});
+
+	test("surfaces boot failure and exec failure as exit code 126", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const bootFail = createUnkernelExecutor({
+			clusterFs: fs,
+			platform: "linux",
+			arch: "arm64",
+			loadModule: fakeLoader(async () => {
+				throw new Error("boom-boot");
+			}),
+		});
+		const r1 = await bootFail.exec("echo hi");
+		expect(r1).toEqual({
+			stdout: "",
+			stderr: "unkernel: boot failed: boom-boot\n",
+			exitCode: 126,
+			timedOut: false,
+			aborted: false,
+		});
+
+		const execFail = createUnkernelExecutor({
+			clusterFs: fs,
+			platform: "linux",
+			arch: "arm64",
+			loadModule: fakeLoader(async () => ({
+				exec: async () => {
+					throw "boom-exec";
+				},
+				stop: () => {},
+				exited: Promise.resolve(),
+			})),
+		});
+		const r2 = await execFail.exec("echo hi");
+		expect(r2).toEqual({
+			stdout: "",
+			stderr: "unkernel: boom-exec\n",
+			exitCode: 126,
+			timedOut: false,
+			aborted: false,
+		});
+	});
+
+	test("watchdog reclaims a late-booting VM and an active exec", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let lateStopped = false;
+		let resolveBoot!: (vm: FakeKernel) => void;
+		const slowBoot = createUnkernelExecutor({
+			clusterFs: fs,
+			platform: "linux",
+			arch: "arm64",
+			loadModule: fakeLoader(
+				() =>
+					new Promise<FakeKernel>((resolve) => {
+						resolveBoot = resolve;
+					}),
+			),
+		});
+		const rBoot = await slowBoot.exec("echo hi", { timeoutMs: 25 });
+		expect(rBoot.timedOut).toBe(true);
+		expect(rBoot.exitCode).toBe(UNKERNEL_TIMEOUT_EXIT_CODE);
+		resolveBoot({
+			exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+			stop: () => {
+				lateStopped = true;
+			},
+			exited: Promise.resolve(),
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		expect(lateStopped).toBe(true);
+
+		let execStopped = false;
+		const slowExec = createUnkernelExecutor({
+			clusterFs: fs,
+			platform: "linux",
+			arch: "arm64",
+			loadModule: fakeLoader(async () => ({
+				exec: () => new Promise(() => {}),
+				stop: () => {
+					execStopped = true;
+				},
+				exited: Promise.resolve(),
+			})),
+		});
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 20);
+		const rAbort = await slowExec.exec("sleep 30", { signal: controller.signal });
+		expect(execStopped).toBe(true);
+		expect(rAbort.aborted).toBe(true);
+		expect(rAbort.exitCode).toBe(130);
 	});
 });
 

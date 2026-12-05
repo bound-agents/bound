@@ -120,6 +120,8 @@ export interface UnkernelExecutorOptions {
 	arch?: string;
 	/** Kernel image path override (tests); defaults to the embedded `unkernel.wasm`. */
 	kernelPath?: string;
+	/** Module loader override (tests); lets unit tests exercise exec/watchdog/error paths on non-arm64 hosts. */
+	loadModule?: () => Promise<UnkernelModule>;
 }
 
 export interface UnkernelExecOptions {
@@ -213,6 +215,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	);
 	const worker = options.worker ?? true;
 	const fs = options.clusterFs;
+	const getUnkernel = options.loadModule ?? loadUnkernel;
 
 	async function exec(
 		command: string,
@@ -234,7 +237,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			};
 		}
 
-		const uk = await loadUnkernel();
+		const uk = await getUnkernel();
 		const staged: Array<{ root: string; guest: GuestTreeFs; before: TreeManifest }> = [];
 		const mounts: Record<string, { fs: InstanceType<UnkernelModule["MemoryFs"]> }> = {};
 		for (const root of UNKERNEL_SYNCED_ROOTS) {
