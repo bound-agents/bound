@@ -21,21 +21,22 @@
  *
  * This is deliberately a plain `node-gyp-build` invocation (the same command the
  * package's own `install` script would have run), not the release staging logic
- * in `scripts/tree-sitter-native-staging.ts`. Staging is Linux-only and rebuilds
- * against pinned Node headers with `NODE_GYP_NODEDIR` for the compiled binary's
- * ABI; this script just reproduces the ordinary dev/CI-test build so
- * `read-structure.ts` can `require("node-gyp-build")(root)` on macOS, Linux, and
- * Windows. On the Linux release path the staging step still rebuilds kotlin
- * deterministically afterward, overwriting whatever this produced — so this must
- * be idempotent and must not conflict with staging.
+ * in `scripts/tree-sitter-native-staging.ts`, which audits every grammar's addon
+ * (ELF/PE/Mach-O architecture, no libnode on Linux) and rebuilds against pinned
+ * Node headers with `NODE_GYP_NODEDIR` where needed. This script just
+ * reproduces the ordinary dev/CI-test build, then copies the addon to
+ * `prebuilds/<platform>-<arch>/tree-sitter-kotlin.node` — the static path the
+ * patched loader requires under Bun on every platform, and the file
+ * `bun build --compile` embeds. Staging later audits that same path and
+ * overwrites it if needed, so this must be idempotent and must not conflict.
  *
- * Idempotent: if a `build/Release/*.node` already exists for kotlin, skip. A
- * cold install has none, so the build runs exactly once per fresh install.
+ * Idempotent: if a `build/Release/*.node` already exists for kotlin, skip the
+ * build; the prebuild copy is refreshed only when missing.
  *
  * Run: bun run scripts/build-tree-sitter-kotlin.ts
  * Wired into: root `postinstall`.
  */
-import { existsSync, readdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 
@@ -56,14 +57,39 @@ function resolveKotlinPackageRoot(): string | undefined {
 	}
 }
 
-function hasBuiltAddon(packageRoot: string): boolean {
+function builtAddonPath(packageRoot: string): string | undefined {
 	const releaseDir = join(packageRoot, "build", "Release");
-	if (!existsSync(releaseDir)) return false;
+	if (!existsSync(releaseDir)) return undefined;
 	try {
-		return readdirSync(releaseDir).some((name) => name.endsWith(".node"));
+		const name = readdirSync(releaseDir).find((entry) => entry.endsWith(".node"));
+		return name ? join(releaseDir, name) : undefined;
 	} catch {
-		return false;
+		return undefined;
 	}
+}
+
+function hasBuiltAddon(packageRoot: string): boolean {
+	return builtAddonPath(packageRoot) !== undefined;
+}
+
+/** Static addon path the patched kotlin loader requires under Bun (and `bun build --compile` embeds). */
+export function kotlinPrebuildPath(packageRoot: string, platform: string, arch: string): string {
+	return join(packageRoot, "prebuilds", `${platform}-${arch}`, "tree-sitter-kotlin.node");
+}
+
+/** Copy the node-gyp build output to the Bun prebuild path unless one is already staged. */
+export function stageKotlinPrebuild(
+	packageRoot: string,
+	platform: string = process.platform,
+	arch: string = process.arch,
+): string | undefined {
+	const destination = kotlinPrebuildPath(packageRoot, platform, arch);
+	if (existsSync(destination)) return destination;
+	const built = builtAddonPath(packageRoot);
+	if (!built) return undefined;
+	mkdirSync(dirname(destination), { recursive: true });
+	copyFileSync(built, destination);
+	return destination;
 }
 
 async function main(): Promise<void> {
@@ -75,6 +101,7 @@ async function main(): Promise<void> {
 	}
 	if (hasBuiltAddon(packageRoot)) {
 		console.log(`[build-tree-sitter-kotlin] addon already built at ${packageRoot}; skipping`);
+		console.log(`[build-tree-sitter-kotlin] prebuild: ${stageKotlinPrebuild(packageRoot)}`);
 		return;
 	}
 
@@ -103,7 +130,9 @@ async function main(): Promise<void> {
 	if (code !== 0) throw new Error(`[build-tree-sitter-kotlin] node-gyp-build exited ${code}`);
 	if (!hasBuiltAddon(packageRoot))
 		throw new Error("[build-tree-sitter-kotlin] build produced no build/Release/*.node");
-	console.log("[build-tree-sitter-kotlin] native addon built");
+	console.log(
+		`[build-tree-sitter-kotlin] native addon built; prebuild: ${stageKotlinPrebuild(packageRoot)}`,
+	);
 }
 
 interface RetryOptions {

@@ -136,10 +136,12 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      # macOS and Windows use the prebuilds shipped with the tree-sitter
-      # packages; the staging script only runs on Linux.
+      # Every platform audits each grammar's prebuilds/<platform>-<arch> addon
+      # (ELF/PE/Mach-O architecture; no libnode on Linux) before the compile
+      # embeds it. tree-sitter-kotlin publishes no prebuilds, so its addon is
+      # always staged from a node-gyp build: Linux rebuilds against the pinned
+      # headers above; Windows and macOS stage the postinstall build (#429).
       - name: Audit and stage Tree-sitter native addons
-        if: runner.os == 'Linux'
         run: bun run scripts/tree-sitter-native-staging.ts
 
       - name: Assert Apple Silicon runner

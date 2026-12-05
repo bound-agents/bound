@@ -16,7 +16,7 @@
  * native load on every call.
  *
  * `scripts/tree-sitter-native-staging.ts` reads the `require()` specifiers in
- * this file to discover which native packages to stage for Linux releases.
+ * this file to discover which native packages to audit and stage for release builds.
  */
 import type ParserModule from "tree-sitter";
 
