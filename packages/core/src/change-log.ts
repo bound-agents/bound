@@ -38,6 +38,14 @@ export const SYNCED_TABLE_NAMES = Object.keys(TABLE_REDUCER_MAP) as SyncedTableN
  * auto-backfill. Narrower than SYNCED_TABLE_NAMES on purpose: the wire
  * protocol with live peers compares exactly this set in this order, so
  * widening it changes consistency/digest/backfill behaviour cluster-wide.
+ *
+ * Order is append-only. A responder streams tables in this order and reports
+ * `table_index` / `next_table_index` against it, and a requester echoes that
+ * index back as `resume_table_index`, so a table inserted mid-list would shift
+ * every later index for a peer running the previous list. New tables go at the
+ * end. A peer whose list is shorter simply never streams the trailing tables;
+ * the requester skips any table missing from the response and the responder
+ * ignores digests for tables it does not know (#437).
  */
 export const CONSISTENCY_TABLES: readonly SyncedTableName[] = [
 	"users",
@@ -52,6 +60,9 @@ export const CONSISTENCY_TABLES: readonly SyncedTableName[] = [
 	"files",
 	"advisories",
 	"skills",
+	"model_routing_rules",
+	"route_drains",
+	"model_aliases",
 ];
 
 /** Primary key column per synced table. Defaults to "id" for all others. */

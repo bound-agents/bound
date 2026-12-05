@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { computeTableStateDigest } from "@bound/core";
+import { CONSISTENCY_TABLES, computeTableStateDigest } from "@bound/core";
 import type { ConsistencyResponsePayload } from "../ws-frames.js";
 import type { WsTransport } from "../ws-transport.js";
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
@@ -98,7 +98,7 @@ describe("consistency table digest short-circuit (#248)", () => {
 
 	it("a converged cluster exchanges only digest frames and no per-row advertisement", async () => {
 		const { result, frames } = await runBackfill();
-		expect(frames.length).toBe(12);
+		expect(frames.length).toBe(CONSISTENCY_TABLES.length);
 		expect(frames.every((frame) => frame.digest_match === true)).toBe(true);
 		expect(frames.every((frame) => frame.pks.length === 0)).toBe(true);
 		expect(frames.reduce((sum, frame) => sum + (frame.entries?.length ?? 0), 0)).toBe(0);
@@ -113,7 +113,9 @@ describe("consistency table digest short-circuit (#248)", () => {
 		const rowFrames = frames.filter((frame) => frame.digest_match !== true);
 		expect(rowFrames.map((frame) => frame.table)).toEqual(["semantic_memory"]);
 		expect(rowFrames[0].pks.length).toBe(20);
-		expect(frames.filter((frame) => frame.digest_match === true).length).toBe(11);
+		expect(frames.filter((frame) => frame.digest_match === true).length).toBe(
+			CONSISTENCY_TABLES.length - 1,
+		);
 		expect(result).toMatchObject({ backfilled: 0, requested: 1 });
 		await until("hub-newer row applied", () => {
 			const row = cluster.spokes[0].db
