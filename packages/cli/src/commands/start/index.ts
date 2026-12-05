@@ -10,7 +10,12 @@ import { rmSync } from "node:fs";
 import type { MCPServerConfig } from "@bound/agent";
 import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
+import {
+	listModelAliases,
+	setSyncCryptoStatus,
+	startHostHeartbeat,
+	ThreadExecutor,
+} from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
 import { HandshakeCloseCode } from "@bound/sync";
@@ -277,6 +282,13 @@ async function bootNode(
 	// operator configured that fails to load is fatal rather than silently dropped.
 	const dataDir = resolveDataDir(configDir);
 	const loadPsks = () => resolvePeerPsks(appContext, dataDir, hubSiteId);
+	// #427: record the booted suite and PSK-protected peers (membership only, never
+	// key material) in local host_meta so boundctl sync-status and hostinfo can read it.
+	const recordSyncCryptoStatus = () =>
+		setSyncCryptoStatus(
+			appContext.db,
+			keyManager ? { suite: keyManager.suite.id, pskPeers: keyManager.getPskPeerIds() } : null,
+		);
 	if (keyManager) {
 		const psks = loadPsks();
 		keyManager.setPsks(psks);
@@ -288,6 +300,7 @@ async function bootNode(
 			appContext.logger.info("[sync] pre-shared keys loaded", { peers: psks.size });
 		}
 	}
+	recordSyncCryptoStatus();
 
 	// MCP OAuth (slice 3.5): wire the owner-exchange handoff consumer so incoming
 	// mcp_auth_handoff durable_work rows are consumed (R-MO19/R-MO20) — both
@@ -456,6 +469,7 @@ async function bootNode(
 		logger: appContext.logger,
 		loadPsks,
 		onPskChanged: (siteIds) => {
+			recordSyncCryptoStatus();
 			// Sessions keyed under the old PSK must re-handshake under the new one.
 			for (const siteId of siteIds) {
 				if (siteId === hubSiteId && wsClient) wsClient.forceReconnect("pre-shared key rotated");

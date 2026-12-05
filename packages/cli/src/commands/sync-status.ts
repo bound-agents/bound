@@ -1,3 +1,4 @@
+import { getSyncCryptoStatus } from "@bound/core";
 import { openBoundDBWithSite, resolveDataDir } from "../lib/db";
 
 export interface SyncStatusArgs {
@@ -31,6 +32,21 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 	const { db, siteId: localSiteId } = openBoundDBWithSite(dataDir);
 	try {
 		console.log(`Local site_id: ${localSiteId}\n`);
+
+		// #427: the crypto suite and PSK-protected peers the daemon booted with.
+		// Recorded at daemon boot and on SIGHUP; membership only, never key material.
+		const crypto = getSyncCryptoStatus(db);
+		const pskPeers = new Set(crypto?.pskPeers ?? []);
+		if (crypto) {
+			console.log(`Sync crypto suite: ${crypto.suite}`);
+			console.log(
+				`Pre-shared keys: ${pskPeers.size === 0 ? "none configured" : `${pskPeers.size} peer(s)`}\n`,
+			);
+		} else {
+			console.log(
+				"Sync crypto suite: unknown (daemon has not recorded it; start or restart bound)\n",
+			);
+		}
 
 		// Query change_log for total entries
 		const changeLogRow = db
@@ -72,9 +88,9 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 			console.log("No peer sync state found.");
 		} else {
 			console.log("Peer sync status:");
-			console.log("┌────────────┬──────────────────────┬────────────┬─────────────────┐");
-			console.log("│ Site ID    │ Last Sync            │ Pending    │ Errors          │");
-			console.log("├────────────┼──────────────────────┼────────────┼─────────────────┤");
+			console.log("┌────────────┬──────────────────────┬────────────┬─────────────────┬─────────┐");
+			console.log("│ Site ID    │ Last Sync            │ Pending    │ Errors          │ PSK     │");
+			console.log("├────────────┼──────────────────────┼────────────┼─────────────────┼─────────┤");
 
 			for (const state of syncStates) {
 				const siteIdShort = `${state.peer_site_id.substring(0, 8)}..`;
@@ -90,13 +106,14 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 					pending = pendingRow?.count ?? 0;
 				}
 				const errors = state.sync_errors || 0;
+				const psk = crypto ? (pskPeers.has(state.peer_site_id) ? "yes" : "no") : "?";
 
 				console.log(
-					`│ ${siteIdShort.padEnd(10)} │ ${lastSync.padEnd(20)} │ ${String(pending).padEnd(10)} │ ${String(errors).padEnd(15)} │`,
+					`│ ${siteIdShort.padEnd(10)} │ ${lastSync.padEnd(20)} │ ${String(pending).padEnd(10)} │ ${String(errors).padEnd(15)} │ ${psk.padEnd(7)} │`,
 				);
 			}
 
-			console.log("└────────────┴──────────────────────┴────────────┴─────────────────┘");
+			console.log("└────────────┴──────────────────────┴────────────┴─────────────────┴─────────┘");
 			console.log();
 		}
 

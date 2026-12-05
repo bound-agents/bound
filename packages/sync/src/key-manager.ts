@@ -94,6 +94,11 @@ export class KeyManager {
 		return this.psks.get(siteId) ?? null;
 	}
 
+	/** Site ids that have a pre-shared key configured, sorted. Never exposes key material. */
+	getPskPeerIds(): string[] {
+		return [...this.psks.keys()].sort();
+	}
+
 	/**
 	 * Replace the pre-shared key set. Returns the site ids whose key was added,
 	 * removed, or changed, so callers can drop sessions keyed under the old value.
