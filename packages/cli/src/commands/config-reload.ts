@@ -141,16 +141,15 @@ export async function runConfigReload(
 	}
 	log(`Validated: ${validated.join(", ")}`);
 
-	if (platform === "win32") {
-		throw new Error(
-			"Windows has no SIGHUP; restart bound to apply the change (bound service restart)",
-		);
-	}
-
 	const pid = findRunningDaemon(resolveDataDir(configDir), kill);
 	if (pid === null) {
 		log("No running bound daemon found; the configuration applies on the next start.");
 		return;
+	}
+	if (platform === "win32") {
+		throw new Error(
+			"Windows has no SIGHUP; restart bound to apply the change (bound service restart)",
+		);
 	}
 	kill(pid, "SIGHUP");
 	log(

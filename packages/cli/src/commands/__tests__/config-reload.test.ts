@@ -160,12 +160,19 @@ describe("runConfigReload", () => {
 		);
 	});
 
-	it("explains that Windows has no SIGHUP after validating", async () => {
+	it("explains that Windows has no SIGHUP when a daemon is running", async () => {
 		runDaemon(4242);
 		writeMcp([]);
 		await expect(
 			runConfigReload({ target: "mcp", configDir }, deps({ platform: "win32" })),
 		).rejects.toThrow(/Windows has no SIGHUP; restart bound/);
+		expect(signals).toEqual([{ pid: 4242, signal: 0 }]);
+	});
+
+	it("succeeds on Windows after validating when no daemon is running", async () => {
+		writeMcp([]);
+		await runConfigReload({ target: "mcp", configDir }, deps({ platform: "win32" }));
 		expect(signals).toHaveLength(0);
+		expect(logs.join("\n")).toContain("No running bound daemon found");
 	});
 });
