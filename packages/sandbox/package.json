@@ -9,7 +9,8 @@
 		"@bound/core": "workspace:*",
 		"@bound/shared": "workspace:*",
 		"@opentelemetry/api": "^1.10.0",
-		"just-bash": "^3.6.1"
+		"just-bash": "^3.6.1",
+		"unkernel": "0.3.0-261202-b033dc7"
 	},
 	"scripts": {
 		"typecheck": "bun check --no-script -p ."

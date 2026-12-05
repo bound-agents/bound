@@ -28,6 +28,20 @@ This model gives the agent durable working files inside Bound's own storage, wit
 filesystem access left to a connected client. Its contents follow Bound's state model, with
 their own paths independent of any connected computer's directory layout.
 
+### Experimental Linux executor
+
+The agent shell over this filesystem is just-bash, a TypeScript bash interpreter. The sandbox
+package also carries an opt-in experimental executor backed by
+[unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly that
+runs real aarch64 Linux programs. It is off by default and is not wired to any agent tool yet.
+
+When a caller selects it, each command boots a fresh Linux guest, copies the virtual
+`/home/user` and `/tmp` into it, runs the command, and copies the guest's changes back, so they
+persist like any other virtual-file write. The guest has no network access, a fixed memory size
+(256 MiB by default), and a per-command time limit (60 seconds by default) after which the
+whole guest is torn down. It runs on Apple Silicon macOS and arm64 Linux only; on other hosts
+it reports an explicit unsupported error.
+
 ## Connected client filesystem
 
 A connected `boundless` terminal client, the command-line client that connects a local

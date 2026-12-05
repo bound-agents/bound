@@ -17,6 +17,9 @@ import type { BunPlugin } from "bun";
 import { justBashWorkerRewritePlugin } from "./just-bash-worker-rewrite-plugin";
 import { patchMxcBwrapProbePlugin } from "./mxc-bwrap-probe-plugin";
 
+/** Targets the unkernel executor supports (mirrors UNKERNEL_SUPPORTED_TARGETS). */
+const UNKERNEL_PROBE_TARGETS = new Set(["darwin-arm64", "linux-arm64"]);
+
 export function buildLowboxHelperCommand(bunExecutable = process.execPath): {
 	command: string;
 	args: string[];
@@ -412,6 +415,16 @@ async function build() {
 			stubNodePty: true,
 			patchKoffiLoader: true,
 		});
+	}
+
+	// Step 3d: Compile an isolated unkernel executor probe on the targets the
+	// executor supports. It boots the embedded unkernel.wasm (kernel + bundled
+	// base initramfs) through createUnkernelExecutor() and checks the ClusterFs
+	// round trip, default-deny network, and watchdog teardown from a
+	// node_modules-free binary.
+	if (UNKERNEL_PROBE_TARGETS.has(`${process.platform}-${process.arch}`)) {
+		console.log("\n3d. Compiling unkernel executor probe...");
+		await compileBinary("scripts/unkernel-sandbox-probe.ts", "dist/unkernel-sandbox-probe");
 	}
 
 	// Step 4: Compile boundctl (management CLI)

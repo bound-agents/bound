@@ -6,7 +6,19 @@ import {
 	wrapWithMemoryTracking,
 } from "./memory-tracker";
 import { materializeSandboxRuntime } from "./runtime/materialize";
+import {
+	createUnkernelExecutor,
+	type UnkernelExecutor,
+	type UnkernelExecutorOptions,
+} from "./unkernel/executor";
 import { UrlFilter } from "./url-filter";
+
+/**
+ * Which Linux executor accompanies the just-bash shell. `"just-bash"` (the
+ * default) adds none; `"unkernel"` opts in to the experimental unkernel guest
+ * on `Sandbox.linuxExecutor`. just-bash keeps serving `bash` either way.
+ */
+export type SandboxExecutorKind = "just-bash" | "unkernel";
 
 /**
  * The sandbox's only exec seam. just-bash's default script normalization
@@ -63,6 +75,10 @@ export interface SandboxConfig {
 	memoryThresholdBytes?: number;
 	/** Allowed URL prefixes for outbound requests. Empty array allows all. */
 	allowedUrlPrefixes?: string[];
+	/** Opt in to an additional Linux executor. Default `"just-bash"` (none). */
+	executor?: SandboxExecutorKind;
+	/** unkernel executor tuning, used only when `executor` is `"unkernel"`. */
+	unkernel?: Omit<UnkernelExecutorOptions, "clusterFs">;
 }
 
 export interface Sandbox {
@@ -71,6 +87,12 @@ export interface Sandbox {
 	memoryTracker: MemoryTracker;
 	/** Outbound request allowlist; callers must check it before fetching. */
 	urlFilter: UrlFilter;
+	/**
+	 * The opt-in unkernel executor, or `null` under the default `"just-bash"`
+	 * selection. On an unsupported OS/architecture it is still present and its
+	 * `exec()` rejects with `UnkernelUnsupportedError` (see `support`).
+	 */
+	linuxExecutor: UnkernelExecutor | null;
 }
 
 export async function createSandbox(config: SandboxConfig): Promise<Sandbox> {
@@ -95,10 +117,16 @@ export async function createSandbox(config: SandboxConfig): Promise<Sandbox> {
 
 	const bash = new RawScriptBash(bashOptions);
 
+	const linuxExecutor =
+		config.executor === "unkernel"
+			? createUnkernelExecutor({ ...config.unkernel, clusterFs: config.clusterFs })
+			: null;
+
 	return {
 		bash,
 		checkMemoryThreshold: () => memoryTracker.checkMemoryThreshold(),
 		memoryTracker,
 		urlFilter,
+		linuxExecutor,
 	};
 }
