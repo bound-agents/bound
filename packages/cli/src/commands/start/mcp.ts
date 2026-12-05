@@ -5,6 +5,7 @@
 import type { MCPServerConfig, Tool } from "@bound/agent";
 import {
 	AuthChallengeRaisedError,
+	createWorkspoolCommand,
 	generateMCPCommands,
 	generateRemoteMCPProxyCommands,
 	MCPClient,
@@ -16,6 +17,37 @@ import type { AppContext } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import { type CommandContext, type CommandDefinition, createDefineCommands } from "@bound/sandbox";
 import { formatError, type Logger, type McpConfig } from "@bound/shared";
+
+/** The slice of `Sandbox.linuxExecutor` the MCP live-reload paths drive. */
+interface LinuxExecutorCommandSync {
+	syncCommands(definitions: CommandDefinition[], context: CommandContext): Promise<void>;
+}
+
+/**
+ * Replace the unkernel guest's host commands with the live set. `syncCommands`
+ * drops anything not passed, so the built-in `workspool` command and the remote
+ * MCP proxies ride along with this host's MCP commands, matching `initSandbox`.
+ * A warm VM picks the change up at once; a cold one links it at the next boot.
+ */
+async function syncLinuxExecutorCommands(
+	linuxExecutor: LinuxExecutorCommandSync | null | undefined,
+	mcpCommands: CommandDefinition[],
+	remoteMcpCommands: CommandDefinition[],
+	commandContext: CommandContext,
+	logger: Logger,
+): Promise<void> {
+	if (!linuxExecutor) return;
+	try {
+		await linuxExecutor.syncCommands(
+			[createWorkspoolCommand(), ...mcpCommands, ...remoteMcpCommands],
+			commandContext,
+		);
+	} catch (error) {
+		logger.warn("[mcp] Failed to sync MCP commands into the unkernel executor", {
+			error: formatError(error),
+		});
+	}
+}
 
 export interface McpResult {
 	mcpClientsMap: Map<string, MCPClient>;
@@ -455,6 +487,13 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 			appContext.siteId,
 			mcpServerNames,
 		);
+		await syncLinuxExecutorCommands(
+			sandbox?.linuxExecutor,
+			mcpCommands,
+			remoteMcpCommands,
+			commandContext,
+			logger,
+		);
 		const allDefinitions = [...mcpCommands, ...remoteMcpCommands];
 		appContext.commandRegistry = allDefinitions.map((d) => ({
 			name: d.name,
@@ -621,6 +660,24 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 			name: d.name,
 			description: d.description,
 		}));
+	}
+
+	// The unkernel guest's command set is replaced wholesale, so removals land
+	// too — not only the adds/changes Phase 3 re-registers in just-bash.
+	if (sandbox?.linuxExecutor) {
+		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
+		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
+			appContext.db,
+			appContext.siteId,
+			mcpServerNames,
+		);
+		await syncLinuxExecutorCommands(
+			sandbox.linuxExecutor,
+			mcpCommands,
+			remoteMcpCommands,
+			commandContext,
+			logger,
+		);
 	}
 
 	// Phase 4: Update hosts table

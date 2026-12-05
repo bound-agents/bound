@@ -231,9 +231,41 @@ export function createAgentLoopFactory(
 		// Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
 		const builtInTools = clusterFsObj ? createBuiltInTools(clusterFsObj.fs) : undefined;
+		// bms_bash runs in the unkernel Linux guest when initSandbox selected it
+		// (JSPI hosts), else in just-bash. Both run inside the same loop store.
+		const linuxExecutor = sandbox?.linuxExecutor ?? null;
+		const runCommand = (
+			cmd: string,
+			opts?: Record<string, unknown>,
+		): Promise<SandboxExecResult> => {
+			if (!sandbox) throw new Error("sandbox execution not available");
+			if (!linuxExecutor) return sandbox.bash.exec(cmd, opts);
+			const cwd = typeof opts?.cwd === "string" ? opts.cwd : undefined;
+			const signal = opts?.signal instanceof AbortSignal ? opts.signal : undefined;
+			const timeoutMs =
+				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+					? Math.floor(opts.timeout)
+					: undefined;
+			return linuxExecutor
+				.exec(cmd, {
+					...(cwd ? { cwd } : {}),
+					...(signal ? { signal } : {}),
+					...(timeoutMs ? { timeoutMs } : {}),
+				})
+				.then(
+					(r) =>
+						({
+							stdout: r.stdout,
+							stderr: r.stderr,
+							exitCode: r.exitCode,
+							env: {},
+						}) as SandboxExecResult,
+				);
+		};
 		return {
 			// Runs inside loopContextStorage so command handlers see the loop's
-			// threadId/taskId. just-bash normalizes results to
+			// threadId/taskId (the unkernel executor captures the store at exec()
+			// time for its bridged MCP commands). Results are normalized to
 			// {stdout, stderr, exitCode, env}, so a relay request (remote MCP proxy
 			// commands) or an MCP Apps binding rides the store side-channel and is
 			// lifted back onto the result here.
@@ -245,9 +277,7 @@ export function createAgentLoopFactory(
 							relayRequest: undefined as unknown | undefined,
 							mcpApp: undefined as McpAppBinding | undefined,
 						};
-						const result = await loopContextStorage.run(loopStore, () =>
-							sandbox.bash.exec(cmd, opts),
-						);
+						const result = await loopContextStorage.run(loopStore, () => runCommand(cmd, opts));
 						if (loopStore.relayRequest && isRelayRequest(loopStore.relayRequest)) {
 							const req = loopStore.relayRequest;
 							loopStore.relayRequest = undefined;

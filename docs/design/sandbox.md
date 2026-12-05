@@ -315,11 +315,17 @@ const result = await persistWorkspaceChanges(
 );
 ```
 
-### Opt-in unkernel Linux executor
+### unkernel Linux executor
 
-**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `distro.ts`, `workspace-bridge.ts`, `host-commands.ts`, `readonly-fs-mount.ts`, `assets.ts`)
+**Source:** `packages/sandbox/src/unkernel/` (`executor.ts`, `distro.ts`, `workspace-bridge.ts`, `host-commands.ts`, `readonly-fs-mount.ts`, `assets.ts`); selection in `packages/cli/src/commands/start/sandbox.ts`
 
-`createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. just-bash remains the default and keeps serving `bash`, the MCP bridge commands, and the native file tools; nothing routes to the unkernel executor unless a caller invokes `linuxExecutor.exec()`.
+`createSandbox({ executor: "unkernel" })` adds an experimental Linux executor next to the just-bash shell. [unkernel](https://github.com/pithings/unkernel) is the Linux kernel compiled to WebAssembly, running an unmodified aarch64 userland on an emulated CPU. `createSandbox` itself defaults to `"just-bash"`, where `linuxExecutor` is `null`.
+
+The daemon picks the executor with no operator config. `initSandbox()` calls `checkUnkernelSupport()`: when the runtime has WebAssembly JSPI it creates the sandbox with `executor: "unkernel"`, the same command definitions it hands just-bash (`workspool`, local MCP commands, remote MCP proxies) as `commandDefinitions` + `commandContext`, and `unkernel: { readOnlyMounts: { "/mcp": mcpResourceFs } }`. Without JSPI it keeps `executor: "just-bash"`. Startup logs `[sandbox] Sandbox ready (executor: unkernel)` or `(executor: just-bash)`. Under unkernel:
+
+- `bms_bash` runs through `linuxExecutor.exec(cmd, { cwd, signal, timeoutMs })` inside `loopContextStorage.run(...)` (`createLoopSandbox` in `agent-factory.ts`), so bridged MCP commands see the loop's `threadId` / `taskId` and the `relayRequest` / `mcpApp` side channels. With `linuxExecutor` null it runs through `sandbox.bash.exec`. The native file tools always use the ClusterFs directly.
+- MCP hot reload (`reloadMcpServers`) and a resolved OAuth reconnect (`reconnectResolvedMcpServer`) call `linuxExecutor.syncCommands(...)` with `workspool`, the regenerated MCP commands, and the remote proxies, so a warm VM sees added, removed, and reconnected servers without a restart.
+- `NodeHandle.stop()` awaits `linuxExecutor.dispose()` before the DB closes, so the warm VM's worker thread never pins process exit and its last guest writes reach the ClusterFs.
 
 `exec(command, { cwd, env, stdin, timeoutMs, signal })` resolves with `{ stdout, stderr, exitCode, timedOut, aborted }`. The executor keeps one warm VM across calls:
 
