@@ -18,6 +18,10 @@
 		models: string | null;
 		mcp_tools: string | null;
 		modified_at: string;
+		/** #430: booted sync crypto suite; null/absent when the host advertises none. */
+		crypto_suite?: string | null;
+		/** #430: peer site ids this host holds a pre-shared key for; null/absent when unknown. */
+		psk_peers?: string[] | null;
 	}
 
 	interface SyncStateInfo {
@@ -144,6 +148,26 @@
 		}
 	}
 
+	function peerName(siteId: string): string {
+		return networkData?.hosts.find((h) => h.site_id === siteId)?.host_name ?? siteId.slice(0, 10);
+	}
+
+	/** PSK peers a host advertises, as host names; null when it advertises nothing. */
+	function pskPeerNames(host: HostInfo): string[] | null {
+		if (!Array.isArray(host.psk_peers)) return null;
+		return host.psk_peers.map(peerName).sort((a, b) => a.localeCompare(b));
+	}
+
+	/**
+	 * PSK state of the local node's session with a peer, from the local host's
+	 * own advertisement. "unknown" when the local host publishes no status.
+	 */
+	function localPskState(peerSiteId: string): "on" | "off" | "unknown" {
+		const local = networkData?.hosts.find((h) => h.site_id === networkData?.localSiteId);
+		if (!local || !Array.isArray(local.psk_peers)) return "unknown";
+		return local.psk_peers.includes(peerSiteId) ? "on" : "off";
+	}
+
 	const syncHealthMap = $derived.by(() => {
 		const map = new Map<string, "healthy" | "degraded" | "unreachable" | "unknown">();
 		if (!networkData) return map;
@@ -165,6 +189,7 @@
 		received: string;
 		lastSync: string;
 		errors: number;
+		psk: "on" | "off" | "unknown";
 	}
 
 	const syncMeshRows = $derived.by<MeshRow[]>(() => {
@@ -180,6 +205,7 @@
 					received: sync.last_received,
 					lastSync: relativeTime(sync.last_sync_at),
 					errors: sync.sync_errors,
+					psk: localPskState(sync.peer_site_id),
 				};
 			})
 			.sort((a: MeshRow, b: MeshRow) => a.peer.localeCompare(b.peer));
@@ -223,6 +249,7 @@
 					{@const health = isLocal(host) ? "healthy" : computeSyncHealth(syncState, host)}
 					{@const models = parseModels(host.models)}
 					{@const mcpTools = parseMcpTools(host.mcp_tools)}
+					{@const pskNames = pskPeerNames(host)}
 					{@const stateColor = !online
 						? "var(--err)"
 						: health === "healthy"
@@ -277,6 +304,20 @@
 										{syncState?.sync_errors ?? 0}
 									</span>
 								</div>
+								<div class="row">
+									<span class="kicker">Crypto</span>
+									<span class="mono crypto-suite">{host.crypto_suite ?? "unknown"}</span>
+								</div>
+								<div class="row">
+									<span class="kicker">PSK peers</span>
+									<span class="mono psk-peers" title={pskNames?.join(", ") ?? ""}>
+										{pskNames === null
+											? "unknown"
+											: pskNames.length === 0
+												? "none"
+												: pskNames.join(", ")}
+									</span>
+								</div>
 							</div>
 
 							{#if models.length > 0}
@@ -316,6 +357,7 @@
 						<span>Sent</span>
 						<span>Received</span>
 						<span>Last Sync</span>
+						<span>PSK</span>
 						<span class="right">Errors</span>
 					</div>
 					{#each syncMeshRows as row (row.id)}
@@ -324,6 +366,12 @@
 							<span class="mono tnum">{row.sent?.toString().slice(0, 10) ?? "—"}</span>
 							<span class="mono tnum">{row.received?.toString().slice(0, 10) ?? "—"}</span>
 							<span class="mono">{row.lastSync}</span>
+							<span
+								class="mono mesh-psk"
+								style="color: {row.psk === 'on' ? 'var(--ok)' : 'var(--ink-3)'}"
+							>
+								{row.psk.toUpperCase()}
+							</span>
 							<span
 								class="mono tnum right"
 								style="color: {row.errors > 0 ? 'var(--err)' : 'var(--ink-3)'}"
@@ -450,6 +498,14 @@
 		color: var(--ink);
 	}
 
+	.psk-peers {
+		max-width: 60%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		text-align: right;
+	}
+
 	.pill-area {
 		margin-top: 12px;
 	}
@@ -492,7 +548,7 @@
 
 	.mesh-columns,
 	.mesh-row {
-		min-width: 560px;
+		min-width: 640px;
 	}
 
 	.mesh-header {
@@ -519,7 +575,7 @@
 
 	.mesh-columns {
 		display: grid;
-		grid-template-columns: 1fr 120px 120px 120px 90px;
+		grid-template-columns: 1fr 120px 120px 120px 70px 90px;
 		gap: 14px;
 		padding: 10px 0;
 		border-bottom: 1px solid var(--rule-soft);
@@ -537,7 +593,7 @@
 
 	.mesh-row {
 		display: grid;
-		grid-template-columns: 1fr 120px 120px 120px 90px;
+		grid-template-columns: 1fr 120px 120px 120px 70px 90px;
 		gap: 14px;
 		padding: 14px 0;
 		border-bottom: 1px solid var(--rule-faint);

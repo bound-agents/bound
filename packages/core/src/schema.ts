@@ -598,6 +598,7 @@ export function applySchema(db: Database): void {
 			online_at    TEXT,
 			modified_at  TEXT NOT NULL,
 			platforms    TEXT,
+			sync_crypto  TEXT,
 			deleted      INTEGER DEFAULT 0
 		) STRICT
 	`);
@@ -1308,6 +1309,12 @@ export function applySchema(db: Database): void {
 	// R-DW14: synced binary capability, not local spool state. Existing hosts
 	// gain the conservative false value until their next startup registration.
 	ensureColumn(db, "hosts", "work_spool_capable", "INTEGER NOT NULL DEFAULT 0");
+
+	// #430: each host advertises its booted sync crypto status as
+	// `{"suite": string, "pskPeers": string[]}` JSON (peer site ids with a
+	// pre-shared key configured; never key material). NULL when sync is not
+	// configured or the host predates the column.
+	ensureColumn(db, "hosts", "sync_crypto", "TEXT");
 
 	// Add platforms column to hosts
 	try {

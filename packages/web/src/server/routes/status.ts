@@ -19,6 +19,7 @@ import {
 	listHostsOrderedByName,
 	listRemoteHostModelLiveness,
 	listSyncState,
+	parseSyncCryptoStatus,
 } from "@bound/core";
 import {
 	createLogger,
@@ -109,7 +110,17 @@ export function createStatusRoutes(
 
 		.get("/network", (c) => {
 			try {
-				const hosts = listHostsOrderedByName(db);
+				// #430: expand each host's synced sync_crypto advertisement into
+				// flat fields. Null means the host advertised nothing (sync not
+				// configured, or a build that predates the column).
+				const hosts = listHostsOrderedByName(db).map((host) => {
+					const crypto = parseSyncCryptoStatus(host.sync_crypto);
+					return {
+						...host,
+						crypto_suite: crypto?.suite ?? null,
+						psk_peers: crypto?.pskPeers ?? null,
+					};
+				});
 
 				const syncState = listSyncState(db);
 

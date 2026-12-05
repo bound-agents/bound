@@ -134,6 +134,53 @@ describe("status routes", () => {
 			expect(body.hosts).toHaveLength(1);
 		});
 
+		it("expands each host's sync_crypto advertisement into crypto_suite and psk_peers (#430)", async () => {
+			const now = "2026-07-04T00:00:00.000Z";
+			const base = {
+				version: null,
+				commit_hash: null,
+				sync_url: null,
+				mcp_servers: null,
+				mcp_tools: null,
+				mcp_tool_annotations: null,
+				mcp_capabilities: null,
+				work_spool_capable: 1,
+				models: null,
+				online_at: null,
+				modified_at: now,
+				platforms: null,
+				deleted: 0,
+			};
+			insertRow(
+				db,
+				"hosts",
+				{
+					...base,
+					site_id: SITE,
+					host_name: HOST,
+					sync_crypto: '{"suite":"mlkem1024-mldsa87","pskPeers":["remote-site"]}',
+				},
+				SITE,
+			);
+			insertRow(
+				db,
+				"hosts",
+				{ ...base, site_id: "remote-site", host_name: "remote", sync_crypto: null },
+				SITE,
+			);
+			const res = await makeApp(db, bus).request("/network");
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as {
+				hosts: Array<{ site_id: string; crypto_suite: string | null; psk_peers: string[] | null }>;
+			};
+			const local = body.hosts.find((h) => h.site_id === SITE);
+			const remote = body.hosts.find((h) => h.site_id === "remote-site");
+			expect(local?.crypto_suite).toBe("mlkem1024-mldsa87");
+			expect(local?.psk_peers).toEqual(["remote-site"]);
+			expect(remote?.crypto_suite).toBeNull();
+			expect(remote?.psk_peers).toBeNull();
+		});
+
 		it("returns 500 when the hosts query throws", async () => {
 			const app = makeApp(db, bus);
 			db.close();

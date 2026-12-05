@@ -138,7 +138,7 @@ Skill authoring limits:
 | `GET /api/persona` | Read the cluster-wide persona |
 | `POST /api/persona` | Update the cluster-wide persona (up to 64 KB). Optional `expected_modified_at` enables optimistic concurrency: if it does not match the stored `modified_at`, the write is rejected with `409 Conflict` |
 | `GET /api/status` | Read host status |
-| `GET /api/status/network` | Read cluster network and sync status |
+| `GET /api/status/network` | Read cluster network and sync status. Each host carries `crypto_suite` (its booted sync suite) and `psk_peers` (peer site ids it holds a pre-shared key for, never key material); both are `null` when the host advertises no sync crypto status |
 | `GET /api/status/models` | List advertised models across the cluster, one row per logical model, sorted by display name; `drained` is true when every route is disabled |
 | `GET /api/routing/models` | Settings > Models assembly, sorted by display name; drained routes carry `drain_reason` and `drained_at` |
 | `PUT /api/routing/models/:logical/route-order` | Set route order; `[]` resets to the default order; `422` for a RouteId neither advertised nor already listed |

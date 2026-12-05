@@ -232,6 +232,12 @@ export interface Host extends SoftDeletable {
 	modified_at: string;
 	platforms: string | null;
 	commit_hash: string | null;
+	/**
+	 * Booted sync crypto status as `{"suite": string, "pskPeers": string[]}` JSON:
+	 * the active `crypto_suite` and the peer site ids this host holds a
+	 * pre-shared key for. Never key material. NULL when sync is not configured.
+	 */
+	sync_crypto: string | null;
 }
 
 /**

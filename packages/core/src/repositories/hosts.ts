@@ -232,3 +232,14 @@ export function findHostSiteIdByName(db: Database, hostName: string): { site_id:
 			.limit(1),
 	);
 }
+
+/** The raw `hosts.sync_crypto` advertisement for one host row (#430), or null. */
+export function findHostSyncCryptoById(
+	db: Database,
+	siteId: string,
+): { sync_crypto: string | null } | null {
+	return getOne(
+		db,
+		queryBuilder.selectFrom("hosts").select("sync_crypto").where("site_id", "=", siteId),
+	);
+}

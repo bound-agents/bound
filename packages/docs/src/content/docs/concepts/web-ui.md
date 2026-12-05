@@ -115,7 +115,11 @@ the task actions available to the agent.
 **Purpose:** Inspect the multi-host deployment.
 
 **Contains:** Hosts, synchronization state, connectivity, and advertised models: the models
-each host reports it can serve through its configured backends.
+each host reports it can serve through its configured backends. Each host card shows the
+sync crypto suite the host booted with and the peers it holds a pre-shared key for, or
+`unknown` when the host advertises neither. The Sync Mesh table's **PSK** column reads `ON`
+or `OFF` for the local node's session with each peer. Only suite names and peer membership
+are shown, never key material.
 
 **Related documentation:** [State, consistency, and multi-host
 operation](/bound/concepts/sync/) explains replication and relay. [Inference and model

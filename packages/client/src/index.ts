@@ -42,6 +42,7 @@ export type {
 	ModelReferenceReportInfo,
 	ModelRoutingInfo,
 	ModelsResponse,
+	NetworkHost,
 	NetworkStatus,
 	OAuthCaptureHost,
 	OAuthDeviceCodeStart,
