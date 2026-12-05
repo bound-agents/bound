@@ -1,3 +1,4 @@
+import { getSyncCryptoStatus } from "@bound/core";
 import { formatError, HLC_ZERO, parseHlc } from "@bound/shared";
 import { z } from "zod";
 import { getClientSessions } from "../delegation.js";
@@ -102,6 +103,13 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 				}[];
 				const syncByPeer = new Map(syncStates.map((s) => [s.peer_site_id, s]));
 
+				// #427: the local daemon's booted sync crypto (membership only, never
+				// key material). Absent until the daemon records it at boot.
+				const crypto = getSyncCryptoStatus(ctx.db);
+				const pskPeers = new Set(crypto?.pskPeers ?? []);
+				const pskLabel = (peerSiteId: string): string =>
+					crypto ? (pskPeers.has(peerSiteId) ? "psk on" : "psk off") : "psk unknown";
+
 				// Which node carries the hub role. Gated on topologyRole because an
 				// ungated sync_state read makes a hub misidentify one of its spokes
 				// as the hub (see resolveHubSiteId).
@@ -200,6 +208,7 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 					const hubName = hosts.find((h) => h.site_id === hubSiteId)?.host_name;
 					lines.push(`Hub: ${hubName ? `${hubName} (${hubSiteId})` : hubSiteId}`);
 				}
+				lines.push(`Sync crypto: ${crypto?.suite ?? "unknown"}`);
 				lines.push("");
 
 				// Model distribution
@@ -231,7 +240,7 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 						const peerHost = hosts.find((h) => h.site_id === sync.peer_site_id);
 						const peerName = peerHost?.host_name ?? sync.peer_site_id;
 						lines.push(
-							`  ${localName} ↔ ${peerName} (${sync.sync_errors} errors, inbound ${relativeTimeFromHlc(sync.last_received)}, activity ${relativeTime(sync.last_sync_at)})`,
+							`  ${localName} ↔ ${peerName} (${sync.sync_errors} errors, inbound ${relativeTimeFromHlc(sync.last_received)}, activity ${relativeTime(sync.last_sync_at)}, ${pskLabel(sync.peer_site_id)})`,
 						);
 					}
 					lines.push("");
@@ -293,6 +302,7 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 					if (host.commit_hash) lines.push(`  commit:      ${host.commit_hash}`);
 					if (host.version) lines.push(`  version:     ${host.version}`);
 					if (host.sync_url) lines.push(`  sync_url:    ${host.sync_url}`);
+					if (isLocal && crypto) lines.push(`  crypto:      ${crypto.suite}`);
 
 					// Display parsed model IDs instead of raw JSON
 					if (host.models) {
@@ -317,7 +327,7 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 					const sync = syncByPeer.get(host.site_id);
 					if (sync) {
 						lines.push(
-							`  sync:        ${sync.sync_errors} errors, last ${relativeTime(sync.last_sync_at)}`,
+							`  sync:        ${sync.sync_errors} errors, last ${relativeTime(sync.last_sync_at)}, ${pskLabel(host.site_id)}`,
 						);
 					}
 

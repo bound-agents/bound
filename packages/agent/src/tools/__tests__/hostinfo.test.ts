@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
+import { applySchema, setSyncCryptoStatus } from "@bound/core";
 import type { ToolContext } from "../../types.js";
 import { createHostinfoTool } from "../hostinfo.js";
 
@@ -312,5 +312,69 @@ describe("hostinfo tool", () => {
 		expect(result).toContain("Hub: this-hub");
 		expect(result).toMatch(/Host: this-hub \(local, hub\)/);
 		expect(result).not.toMatch(/Host: a-spoke \([^)]*hub/);
+	});
+
+	describe("sync crypto visibility (#427)", () => {
+		function seedMesh(): void {
+			const now = new Date().toISOString();
+			for (const [id, name] of [
+				[siteId, "local-node"],
+				["peer-on", "peer-protected"],
+				["peer-off", "peer-plain"],
+			]) {
+				db.prepare(
+					`INSERT INTO hosts (site_id, host_name, version, modified_at, deleted, mcp_servers, mcp_tools, models, platforms)
+					 VALUES (?, ?, '1.0.0', ?, 0, '[]', '[]', '[]', '{}')`,
+				).run(id, name, now);
+			}
+			for (const peer of ["peer-on", "peer-off"]) {
+				db.prepare(
+					"INSERT INTO sync_state (peer_site_id, last_received, last_sent, sync_errors, last_sync_at) VALUES (?, ?, ?, 0, ?)",
+				).run(peer, now, now, now);
+			}
+		}
+
+		async function run(): Promise<string> {
+			const toolCtx: ToolContext = {
+				db,
+				siteId,
+				eventBus: { emit: () => {} } as any,
+				logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+				topologyRole: "hub",
+			};
+			return (await createHostinfoTool(toolCtx).execute({})) as string;
+		}
+
+		it("shows the booted suite and per-peer PSK status for a mixed mesh", async () => {
+			seedMesh();
+			setSyncCryptoStatus(db, { suite: "mlkem1024-mldsa87", pskPeers: ["peer-on"] });
+			const result = await run();
+
+			expect(result).toContain("Sync crypto: mlkem1024-mldsa87");
+			expect(result).toContain("  crypto:      mlkem1024-mldsa87");
+			expect(result).toMatch(/local-node ↔ peer-protected \([^)]*psk on\)/);
+			expect(result).toMatch(/local-node ↔ peer-plain \([^)]*psk off\)/);
+			expect(result).toMatch(/Host: peer-protected[\s\S]*?sync: .*psk on/);
+			expect(result).toMatch(/Host: peer-plain[\s\S]*?sync: .*psk off/);
+		});
+
+		it("marks every peer psk off when no PSKs are configured", async () => {
+			seedMesh();
+			setSyncCryptoStatus(db, { suite: "mlkem1024-mldsa87", pskPeers: [] });
+			const result = await run();
+
+			expect(result).not.toContain("psk on");
+			expect(result).toMatch(/peer-protected \([^)]*psk off\)/);
+			expect(result).toMatch(/peer-plain \([^)]*psk off\)/);
+		});
+
+		it("reports unknown when the daemon has not recorded its crypto status", async () => {
+			seedMesh();
+			const result = await run();
+
+			expect(result).toContain("Sync crypto: unknown");
+			expect(result).toContain("psk unknown");
+			expect(result).not.toContain("  crypto:      ");
+		});
 	});
 });

@@ -465,6 +465,12 @@ Show peer propagation state:
 boundctl sync-status
 ```
 
+The output opens with the sync crypto suite the running daemon booted with and how many peers have
+a pre-shared key. The peer table's **PSK** column reads `yes` or `no` for each peer. It never shows
+key material. The daemon records this status at boot and again when a `SIGHUP` reload changes the
+pre-shared keys. A node that has not started since upgrading shows the suite as `unknown` and the
+**PSK** column as `?`.
+
 Compare synchronized row sets with a hub:
 
 ```text
