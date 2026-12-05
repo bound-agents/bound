@@ -26,7 +26,6 @@ export {
 export {
 	checkUnkernelSupport,
 	createUnkernelExecutor,
-	UNKERNEL_SUPPORTED_TARGETS,
 	type UnkernelExecOptions,
 	type UnkernelExecResult,
 	type UnkernelExecutor,

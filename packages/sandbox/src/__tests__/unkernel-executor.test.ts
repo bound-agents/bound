@@ -22,37 +22,54 @@ import {
 
 const hostSupported = checkUnkernelSupport().supported;
 
+/** Runs `fn` with WebAssembly JSPI removed, restoring it afterwards. */
+function withoutJspi<T>(fn: () => T): T {
+	const wasm = WebAssembly as unknown as Record<string, unknown>;
+	const origSuspending = wasm.Suspending;
+	try {
+		wasm.Suspending = undefined;
+		return fn();
+	} finally {
+		wasm.Suspending = origSuspending;
+	}
+}
+
 describe("unkernel support gate", () => {
-	test("x64 and win32 targets are reported unsupported", () => {
-		expect(checkUnkernelSupport("linux", "x64")).toMatchObject({
-			supported: false,
-			target: "linux-x64",
-		});
-		expect(checkUnkernelSupport("win32", "arm64")).toMatchObject({
-			supported: false,
-			target: "win32-arm64",
-		});
-		expect(checkUnkernelSupport("darwin", "x64").supported).toBe(false);
+	test.skipIf(!hostSupported)(
+		"every host OS and architecture is supported when JSPI is present",
+		() => {
+			for (const [platform, arch] of [
+				["linux", "x64"],
+				["win32", "x64"],
+				["darwin", "x64"],
+				["darwin", "arm64"],
+				["linux", "arm64"],
+			] as const) {
+				expect(checkUnkernelSupport(platform, arch)).toEqual({
+					supported: true,
+					target: `${platform}-${arch}`,
+				});
+			}
+		},
+	);
+
+	test("target defaults to the current platform and arch", () => {
+		expect(checkUnkernelSupport().target).toBe(`${process.platform}-${process.arch}`);
 	});
 
 	test("reports unsupported when WebAssembly JSPI is missing", () => {
-		const wasm = WebAssembly as unknown as Record<string, unknown>;
-		const origSuspending = wasm.Suspending;
-		try {
-			wasm.Suspending = undefined;
-			expect(checkUnkernelSupport("linux", "arm64")).toEqual({
-				supported: false,
-				target: "linux-arm64",
-				reason: "the runtime lacks WebAssembly JSPI",
-			});
-		} finally {
-			wasm.Suspending = origSuspending;
-		}
+		expect(withoutJspi(() => checkUnkernelSupport("linux", "x64"))).toEqual({
+			supported: false,
+			target: "linux-x64",
+			reason: "the runtime lacks WebAssembly JSPI",
+		});
 	});
 
-	test("exec on an unsupported target rejects with an explicit UnkernelUnsupportedError", async () => {
+	test("exec without JSPI rejects with an explicit UnkernelUnsupportedError", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
-		const executor = createUnkernelExecutor({ clusterFs: fs, platform: "win32", arch: "x64" });
+		const executor = withoutJspi(() =>
+			createUnkernelExecutor({ clusterFs: fs, platform: "win32", arch: "x64" }),
+		);
 		expect(executor.support.supported).toBe(false);
 		const error = await executor.exec("echo hi").then(
 			() => null,
@@ -60,7 +77,9 @@ describe("unkernel support gate", () => {
 		);
 		expect(error).toBeInstanceOf(UnkernelUnsupportedError);
 		expect((error as UnkernelUnsupportedError).code).toBe("UNKERNEL_UNSUPPORTED");
+		expect((error as UnkernelUnsupportedError).target).toBe("win32-x64");
 		expect((error as Error).message).toContain("win32-x64");
+		expect((error as Error).message).toContain("WebAssembly JSPI");
 	});
 
 	test("memory and timeout bounds are validated", () => {

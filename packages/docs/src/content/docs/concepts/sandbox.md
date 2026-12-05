@@ -39,8 +39,9 @@ When a caller selects it, each command boots a fresh Linux guest, copies the vir
 `/home/user` and `/tmp` into it, runs the command, and copies the guest's changes back, so they
 persist like any other virtual-file write. The guest has no network access, a fixed memory size
 (256 MiB by default), and a per-command time limit (60 seconds by default) after which the
-whole guest is torn down. It runs on Apple Silicon macOS and arm64 Linux only; on other hosts
-it reports an explicit unsupported error.
+whole guest is torn down. The guest's CPU is emulated, so it runs on any host operating system
+and architecture whose runtime provides WebAssembly JSPI (the Bun version Bound ships with
+does); without JSPI it reports an explicit unsupported error.
 
 ## Connected client filesystem
 

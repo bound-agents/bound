@@ -160,15 +160,12 @@ jobs:
           set -euo pipefail
           ext=""
           [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
-          expected=(bound boundctl boundless tree-sitter-native-probe)
+          expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe)
           if [ "$RUNNER_OS" = "Windows" ]; then
             expected+=(bound-lowbox)
           else
             expected+=(mxc-sandbox-probe)
           fi
-          case "${{ matrix.target }}" in
-            darwin-arm64|linux-arm64) expected+=(unkernel-sandbox-probe) ;;
-          esac
           for bin in "${expected[@]}"; do
             test -f "dist/$bin$ext" || { echo "::error::missing dist/$bin$ext"; exit 1; }
           done
@@ -193,13 +190,18 @@ jobs:
           env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/mxc-sandbox-probe"
 
       # The opt-in unkernel executor must boot its embedded unkernel.wasm from a
-      # node_modules-free binary on the arm64 targets it supports.
+      # node_modules-free binary on every target: it gates only on WebAssembly
+      # JSPI, and the guest CPU is emulated. Windows needs SYSTEMROOT/WINDIR and
+      # TEMP/TMP, as for the Tree-sitter probe below.
       - name: Smoke-test compiled unkernel executor
-        if: matrix.target == 'darwin-arm64' || matrix.target == 'linux-arm64'
         run: |
           probe_dir="$(mktemp -d)"
           cd "$probe_dir"
-          env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe.exe"
+          else
+            env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe"
+          fi
 
       # Windows needs SYSTEMROOT/WINDIR for Winsock and crypto initialization,
       # and TEMP/TMP so the binary can extract its embedded addons.

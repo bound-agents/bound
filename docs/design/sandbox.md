@@ -329,13 +329,13 @@ Containment:
 
 The worker-thread boot matters for the watchdog: a guest stuck in a kernel livelock ([pithings/unkernel#6](https://github.com/pithings/unkernel/issues/6)) never yields, but the watchdog runs on the host thread and `stop()` kills the worker instead of asking the guest to exit. A timed-out or aborted command's partial writes are still synced back, matching just-bash's behavior for writes made before a failure.
 
-Supported targets are `darwin-arm64` and `linux-arm64` with WebAssembly JSPI (Bun 1.4.5 provides it). On other targets the executor is still created, `support` reports the reason, and `exec()` rejects with `UnkernelUnsupportedError` (`code: "UNKERNEL_UNSUPPORTED"`).
+The executor gates only on WebAssembly JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`; Bun 1.4.5 provides both). The guest's aarch64 CPU is emulated, so there is no OS or architecture allowlist: `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, and `win32-x64` all qualify. Without JSPI the executor is still created, `support` reports the reason, and `exec()` rejects with `UnkernelUnsupportedError` (`code: "UNKERNEL_UNSUPPORTED"`).
 
 #### Compiled-binary embedding
 
 unkernel's default loader reads `unkernel.wasm` from beside its entry module, which inside a `bun build --compile` binary is `/$bunfs/root/`, where the bundler never placed the file (`BootError: cannot read /$bunfs/root/unkernel.wasm: ENOENT`). `assets.ts` imports `unkernel/unkernel.wasm` with `{ type: "file" }`, so the compiler embeds it, and the executor passes the bytes to `createKernel({ kernel })`. The base initramfs lives inside the kernel image, so this one embedded file is the whole guest. Each boot gets its own copy of the bytes, because a worker boot transfers (detaches) the buffer.
 
-`scripts/unkernel-sandbox-probe.ts` is the compiled smoke probe. `scripts/build.ts` compiles it to `dist/unkernel-sandbox-probe` on `darwin-arm64` and `linux-arm64`, and the release workflow runs it from an empty directory with a bare environment. It checks the ClusterFs round trip, loopback-only networking, and watchdog teardown followed by a clean boot.
+`scripts/unkernel-sandbox-probe.ts` is the compiled smoke probe. `scripts/build.ts` compiles it to `dist/unkernel-sandbox-probe` (`.exe` on Windows) on every target. The release workflow runs it on all four release targets, and CI's Windows compiled-binary smoke job runs `unkernel-sandbox-probe.exe`, each from an empty directory with a bare environment. It checks the ClusterFs round trip, loopback-only networking, and watchdog teardown followed by a clean boot.
 
 ---
 

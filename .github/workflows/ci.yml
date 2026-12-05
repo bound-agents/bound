@@ -284,8 +284,13 @@ jobs:
           TEST_TIMEOUT=15000
           if [ "$RUNNER_OS" = "Windows" ]; then TEST_TIMEOUT=30000; fi
           exit_code=0
-          for pkg in shared core sync sandbox llm loop agent platforms web client cli less; do
-            echo "::group::packages/$pkg"
+          for pkg in shared core sync sandbox llm loop agent platforms web client cli less scripts; do
+            # `scripts` is the repo-level scripts/ suite, not a package. bunfig's
+            # [test] root is `packages`, so a bare `scripts` filter only matches
+            # packages/*/scripts; the ./ prefix makes it a path outside the root.
+            test_path="packages/$pkg"
+            if [ "$pkg" = "scripts" ]; then test_path="./scripts"; fi
+            echo "::group::$test_path"
             pkg_code=0
             # --parallel spreads a package's test FILES across worker processes
             # (default: core count). The loop is sequential across 11 packages,
@@ -325,7 +330,7 @@ jobs:
               return "${pipeline_status[1]}"
             }
             set +e
-            run_test_with_log "test-results/$pkg.exit" bun test "packages/$pkg" $PARALLEL_ARG --timeout "$TEST_TIMEOUT" --path-ignore-patterns='**/windows-lowbox-oracle.test.ts' --reporter=junit --reporter-outfile="test-results/$pkg.xml"
+            run_test_with_log "test-results/$pkg.exit" bun test "$test_path" $PARALLEL_ARG --timeout "$TEST_TIMEOUT" --path-ignore-patterns='**/windows-lowbox-oracle.test.ts' --reporter=junit --reporter-outfile="test-results/$pkg.xml"
             pkg_code=$?
             set -e
             if [ "$pkg_code" -ne 0 ]; then exit_code=$pkg_code; fi
@@ -406,6 +411,19 @@ jobs:
           cd "$probe_dir"
           exe="$GITHUB_WORKSPACE/dist/tree-sitter-native-probe.exe"
           test -f "$exe" || { echo "::error::missing dist/tree-sitter-native-probe.exe"; exit 1; }
+          env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$exe"
+
+      # unkernel gates only on WebAssembly JSPI (the guest CPU is emulated), so
+      # the compiled probe must boot its embedded unkernel.wasm on Windows too:
+      # ClusterFs round trip, loopback-only networking, watchdog teardown.
+      - name: Smoke-test compiled unkernel executor
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          exe="$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe.exe"
+          test -f "$exe" || { echo "::error::missing dist/unkernel-sandbox-probe.exe"; exit 1; }
           env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$exe"
 
       - name: Smoke-test --version and --help on compiled binaries
