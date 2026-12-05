@@ -104,19 +104,29 @@ type EventListEntry = {
 	payloadSchema?: Record<string, unknown>;
 };
 
-/** Upper bound on `events/list` pages followed, guarding against a cursor loop. */
+/**
+ * Safety ceiling on `events/list` pages followed. It only stops a server whose
+ * cursors never terminate; hitting it is reported in the tool output.
+ */
 const MAX_EVENT_LIST_PAGES = 50;
+
+type EventListing = {
+	events: EventListEntry[];
+	/** Set when pagination stopped while the server still offered a `nextCursor`. */
+	truncationNotice?: string;
+};
 
 /**
  * Fetches every page of a server's `events/list`, from the local registry
  * when this host runs the connector, else through the relay. Returns an error
  * string when the server is unreachable or does not advertise the Events
- * extension.
+ * extension. A repeated cursor or the page ceiling stops pagination and sets
+ * `truncationNotice`, so a partial event list is never presented as complete.
  */
 async function listEvents(
 	ctx: ConnectorToolContext,
 	serverName: string,
-): Promise<{ events: EventListEntry[] } | string> {
+): Promise<EventListing | string> {
 	const client = ctx.registry.getClient(serverName);
 	let request: (params: Record<string, unknown>) => Promise<unknown>;
 	if (client) {
@@ -138,17 +148,29 @@ async function listEvents(
 	}
 
 	const events: EventListEntry[] = [];
+	const seenCursors = new Set<string>();
 	let cursor: string | undefined;
-	for (let page = 0; page < MAX_EVENT_LIST_PAGES; page++) {
+	for (let page = 1; ; page++) {
 		const result = (await request(cursor === undefined ? {} : { cursor })) as {
 			events?: EventListEntry[];
 			nextCursor?: string;
 		};
 		events.push(...(result.events ?? []));
-		if (!result.nextCursor) break;
-		cursor = result.nextCursor;
+		const next = result.nextCursor;
+		if (!next) return { events };
+		if (seenCursors.has(next)) {
+			const truncationNotice = `[events/list for '${serverName}' truncated: server repeated cursor '${next}' after ${page} page(s); ${events.length} event(s) listed, more may exist]`;
+			ctx.logger?.warn(truncationNotice);
+			return { events, truncationNotice };
+		}
+		if (page >= MAX_EVENT_LIST_PAGES) {
+			const truncationNotice = `[events/list for '${serverName}' truncated: stopped after ${MAX_EVENT_LIST_PAGES} pages with nextCursor still present; ${events.length} event(s) listed, more may exist]`;
+			ctx.logger?.warn(truncationNotice);
+			return { events, truncationNotice };
+		}
+		seenCursors.add(next);
+		cursor = next;
 	}
-	return { events };
 }
 
 async function handleChannels(
@@ -208,7 +230,8 @@ async function handleChannels(
 		bindings: handlesByEvent.get(evt.name) ?? [],
 	}));
 
-	return JSON.stringify(annotated, null, 2);
+	const body = JSON.stringify(annotated, null, 2);
+	return eventsResult.truncationNotice ? `${body}\n${eventsResult.truncationNotice}` : body;
 }
 
 /**
@@ -243,7 +266,8 @@ async function handleAttach(
 	if (typeof listed === "string") return listed;
 	const descriptor = listed.events.find((e) => e.name === eventName);
 	if (!descriptor) {
-		return `Error: server '${serverName}' offers no event named '${eventName}'`;
+		const notice = listed.truncationNotice ? ` ${listed.truncationNotice}` : "";
+		return `Error: server '${serverName}' offers no event named '${eventName}'${notice}`;
 	}
 	const offered = (descriptor.delivery ?? []).filter(
 		(m): m is DeliveryMode => m === "push" || m === "poll",

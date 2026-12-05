@@ -27,9 +27,11 @@ function collectScopedFiles(args: ScopedArgs, effectiveCwd: string): string[] | 
 	if (args.path !== undefined && typeof args.path !== "string") return "path must be a string";
 	if (
 		args.max_results !== undefined &&
-		(typeof args.max_results !== "number" || !Number.isFinite(args.max_results))
+		(typeof args.max_results !== "number" ||
+			!Number.isFinite(args.max_results) ||
+			args.max_results < 1)
 	) {
-		return "max_results must be a number";
+		return "max_results must be a number >= 1";
 	}
 	const rootArgs: string[] = [];
 	if (typeof args.path === "string" && args.path.length > 0) rootArgs.push(args.path);

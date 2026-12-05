@@ -130,6 +130,53 @@ describe("MCPClient list methods", () => {
 		expect(resources[0].uri).toBe("mem://a");
 	});
 
+	it("listResources follows nextCursor across pages and reports a complete listing", async () => {
+		const client = makeClient("stdio", { command: "true" });
+		const pages: Record<string, { resources: Array<{ uri: string }>; nextCursor?: string }> = {
+			"": { resources: [{ uri: "mem://a" }], nextCursor: "p2" },
+			p2: { resources: [{ uri: "mem://b" }] },
+		};
+		patch(client, {
+			listResources: async (params?: { cursor?: string }) => pages[params?.cursor ?? ""],
+		});
+		const listing = await client.listResourcesWithStatus();
+		expect(listing.resources.map((r) => r.uri)).toEqual(["mem://a", "mem://b"]);
+		expect(listing.truncated).toBe(false);
+	});
+
+	it("listResources stops on a repeated nextCursor and flags the listing as truncated", async () => {
+		const client = makeClient("stdio", { command: "true" });
+		let calls = 0;
+		patch(client, {
+			listResources: async () => {
+				calls++;
+				return { resources: [{ uri: `mem://${calls}` }], nextCursor: "same" };
+			},
+		});
+		const listing = await client.listResourcesWithStatus();
+		expect(calls).toBe(2);
+		expect(listing.resources).toHaveLength(2);
+		expect(listing.truncated).toBe(true);
+		expect(listing.reason).toBe("repeated_cursor");
+		// The array-returning API still works for existing callers.
+		expect(await client.listResources()).toHaveLength(2);
+	});
+
+	it("listResources flags the page ceiling when nextCursor never runs out", async () => {
+		const client = makeClient("stdio", { command: "true" });
+		let calls = 0;
+		patch(client, {
+			listResources: async () => {
+				calls++;
+				return { resources: [], nextCursor: `c${calls}` };
+			},
+		});
+		const listing = await client.listResourcesWithStatus();
+		expect(listing.truncated).toBe(true);
+		expect(listing.reason).toBe("page_limit");
+		expect(calls).toBe(200);
+	});
+
 	it("listPrompts returns the SDK prompts array", async () => {
 		const client = makeClient("stdio", { command: "true" });
 		patch(client, { listPrompts: async () => ({ prompts: [{ name: "greet" }] }) });

@@ -61,23 +61,30 @@ function createMockClient(): MockClient {
 	} as unknown as MockClient;
 }
 
-// The POSIX shell drives the echo; skip the actual streaming assertions on
-// Windows (where the shell + echo semantics differ and the sandbox dispatch
-// takes the lowbox path), but still exercise the branch wiring.
-const shell = resolveShell(undefined, { platform: "linux" });
+// Resolve the host's real shell (bash/zsh on POSIX, PowerShell or cmd on
+// Windows) and drive output through `bun -e`, which every shell invokes the
+// same way. The scripts avoid `$`, backticks, and nested double quotes so the
+// command string means the same thing under sh, PowerShell, and cmd.
+const shell = resolveShell(undefined);
+const cwd = tmpdir();
+
+/** A `bun -e` command running `script`; `script` must use single quotes only. */
+function bunEval(script: string): string {
+	return `bun -e "${script}"`;
+}
 
 describe("useToolCalls shell streaming branch", () => {
 	function mountHook(client: MockClient, handlers: Map<string, ToolHandler>) {
 		let latest: ReturnType<typeof useToolCalls> | null = null;
 		function Harness() {
-			latest = useToolCalls(client, handlers, "host", "/tmp", shell, DISABLED_SANDBOX);
+			latest = useToolCalls(client, handlers, "host", cwd, shell, DISABLED_SANDBOX);
 			return React.createElement(Text, null, `n:${latest.inFlightTools.size}`);
 		}
 		const { unmount } = render(React.createElement(Harness));
 		return { result: () => latest as ReturnType<typeof useToolCalls>, unmount };
 	}
 
-	it.skipIf(process.platform === "win32")(
+	it(
 		"streams stdout chunks into the in-flight card and returns the command output",
 		async () => {
 			const client = createMockClient();
@@ -91,7 +98,7 @@ describe("useToolCalls shell streaming branch", () => {
 			const resultPromise = client.fireToolCall({
 				call_id: "bash1",
 				tool_name: shell.toolName,
-				arguments: { command: "echo streaming-marker" },
+				arguments: { command: bunEval("console.log('streaming-marker')") },
 				thread_id: "t1",
 			} as ToolCallRequest);
 
@@ -110,7 +117,7 @@ describe("useToolCalls shell streaming branch", () => {
 		STREAM_TEST_TIMEOUT_MS,
 	);
 
-	it.skipIf(process.platform === "win32")(
+	it(
 		"accumulates streamed output on the card while the command runs",
 		async () => {
 			const client = createMockClient();
@@ -118,7 +125,7 @@ describe("useToolCalls shell streaming branch", () => {
 			const handlers = new Map<string, ToolHandler>([[shell.toolName, noop]]);
 			let seenStdout: string | undefined;
 			function Harness() {
-				const r = useToolCalls(client, handlers, "host", "/tmp", shell, DISABLED_SANDBOX);
+				const r = useToolCalls(client, handlers, "host", cwd, shell, DISABLED_SANDBOX);
 				const card = r.inFlightTools.get("bash2");
 				if (card?.stdout) seenStdout = card.stdout;
 				return React.createElement(Text, null, `n:${r.inFlightTools.size}`);
@@ -129,6 +136,8 @@ describe("useToolCalls shell streaming branch", () => {
 			const dir = mkdtempSync(join(tmpdir(), "bound-stream-"));
 			const gate = join(dir, "release");
 			try {
+				// Forward slashes keep the path literal inside a JS string on Windows.
+				const gatePath = gate.replaceAll("\\", "/");
 				const resultPromise = client.fireToolCall({
 					call_id: "bash2",
 					tool_name: shell.toolName,
@@ -136,7 +145,9 @@ describe("useToolCalls shell streaming branch", () => {
 					// on the card, so the mid-run render cannot lose a race with
 					// `finally` removing the completed entry.
 					arguments: {
-						command: `printf 'chunk-a\\n'; while [ ! -e '${gate}' ]; do sleep 0.02; done; printf 'chunk-b\\n'`,
+						command: bunEval(
+							`const fs = require('fs'); process.stdout.write('chunk-a\\n'); const t = setInterval(() => { if (fs.existsSync('${gatePath}')) { clearInterval(t); process.stdout.write('chunk-b\\n'); } }, 20);`,
+						),
 					},
 					thread_id: "t1",
 				} as ToolCallRequest);

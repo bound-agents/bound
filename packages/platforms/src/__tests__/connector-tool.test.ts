@@ -421,6 +421,92 @@ describe("Connector Tool", () => {
 		});
 	});
 
+	describe("events/list pagination", () => {
+		function remoteContext(
+			pages: (
+				cursor: string | undefined,
+				call: number,
+			) => {
+				events: Array<{ name: string; delivery?: string[] }>;
+				nextCursor?: string;
+			},
+		) {
+			let calls = 0;
+			const remotePlatformRequest = async (
+				_serverName: string,
+				_method: string,
+				params: Record<string, unknown>,
+			) => {
+				calls++;
+				return pages(params.cursor as string | undefined, calls);
+			};
+			return {
+				ctx: { registry, db, siteId, remotePlatformRequest },
+				calls: () => calls,
+			};
+		}
+
+		it("follows nextCursor across pages without a truncation notice", async () => {
+			const { ctx, calls } = remoteContext((cursor) =>
+				cursor === undefined
+					? { events: [{ name: "e.one" }], nextCursor: "p2" }
+					: { events: [{ name: "e.two" }] },
+			);
+			const result = (await createConnectorTool(ctx).execute?.({
+				action: "channels",
+				server_name: "remote-platform",
+			})) as string;
+			expect(calls()).toBe(2);
+			expect(result).not.toContain("truncated");
+			expect(JSON.parse(result).map((e: { name: string }) => e.name)).toEqual(["e.one", "e.two"]);
+		});
+
+		it("stops on a repeated cursor and surfaces a truncation notice", async () => {
+			const { ctx, calls } = remoteContext((_cursor, call) => ({
+				events: [{ name: `e.${call}` }],
+				nextCursor: "same",
+			}));
+			const result = (await createConnectorTool(ctx).execute?.({
+				action: "channels",
+				server_name: "remote-platform",
+			})) as string;
+			expect(calls()).toBe(2);
+			expect(result).toContain('"e.1"');
+			expect(result).toContain('"e.2"');
+			expect(result).toContain(
+				"[events/list for 'remote-platform' truncated: server repeated cursor 'same' after 2 page(s)",
+			);
+		});
+
+		it("surfaces a truncation notice when the page ceiling is hit with nextCursor remaining", async () => {
+			const { ctx, calls } = remoteContext((_cursor, call) => ({
+				events: [{ name: `e.${call}` }],
+				nextCursor: `c${call}`,
+			}));
+			const result = (await createConnectorTool(ctx).execute?.({
+				action: "channels",
+				server_name: "remote-platform",
+			})) as string;
+			expect(calls()).toBe(50);
+			expect(result).toContain("stopped after 50 pages with nextCursor still present");
+		});
+
+		it("names the truncation when attach cannot find an event in a partial listing", async () => {
+			const { ctx } = remoteContext((_cursor, call) => ({
+				events: [{ name: `e.${call}` }],
+				nextCursor: "same",
+			}));
+			const result = (await createConnectorTool(ctx).execute?.({
+				action: "attach",
+				server_name: "remote-platform",
+				event_name: "e.missing",
+				event_args: {},
+			})) as string;
+			expect(result).toContain("offers no event named 'e.missing'");
+			expect(result).toContain("truncated: server repeated cursor");
+		});
+	});
+
 	describe("AC2.4: attach creates handle, task, and thread", () => {
 		it("creates all resources with correct linkage", async () => {
 			await registry.registerServer("test-platform", server);

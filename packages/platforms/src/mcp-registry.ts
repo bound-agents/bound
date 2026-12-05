@@ -78,6 +78,21 @@ const platformTracer = trace.getTracer("bound.platforms");
  */
 const REMOTE_TOOL_REFRESH_INTERVAL_MS = 15 * 60_000;
 
+/**
+ * Safety ceiling on `tools/list` pages followed per remote server. Generous on
+ * purpose: it exists only to stop a server whose cursors never terminate, and
+ * hitting it logs a warning rather than silently truncating.
+ */
+const MAX_REMOTE_TOOL_LIST_PAGES = 1_000;
+
+/** One tool entry as returned by a remote `tools/list` page. */
+type RemoteToolListing = {
+	name: string;
+	description?: string;
+	inputSchema?: Record<string, unknown>;
+	annotations?: PlatformRegisteredTool["annotations"];
+};
+
 type RemoteDiscoveryFailureKind = "timeout" | "transport" | "remote";
 
 /**
@@ -728,35 +743,82 @@ export class PlatformMcpRegistry {
 						// delegation path means a loop on any host may need this definition
 						// before assembly. One immediate retry covers the common transient;
 						// a persistent failure still drops the server (see catch).
-						let result: {
-							tools?: Array<{
-								name: string;
-								description?: string;
-								inputSchema?: Record<string, unknown>;
-								annotations?: PlatformRegisteredTool["annotations"];
-							}>;
+						type ToolsListPage = {
+							tools?: RemoteToolListing[];
+							nextCursor?: string;
 						};
-						try {
-							result = (await remotePlatformRequest(serverName, "tools/list", {})) as typeof result;
-							span.addEvent("platform.mcp.tool-discovery.attempt", {
-								attempt: 1,
-								outcome: "success",
-							});
-						} catch (firstErr) {
-							span.addEvent("platform.mcp.tool-discovery.attempt", {
-								attempt: 1,
-								outcome: "error",
-							});
-							this.deps.logger.warn(
-								`Remote tools/list for platform '${serverName}' failed; retrying once: ${firstErr}`,
-							);
-							result = (await remotePlatformRequest(serverName, "tools/list", {})) as typeof result;
-							span.addEvent("platform.mcp.tool-discovery.attempt", {
-								attempt: 2,
-								outcome: "success",
-							});
+						const requestPage = async (cursor: string | undefined): Promise<ToolsListPage> => {
+							const params = cursor === undefined ? {} : { cursor };
+							// Page 1 keeps the historical attempt-event shape; later pages
+							// tag their events with the page number.
+							const pageAttr: Record<string, number> =
+								cursor === undefined ? {} : { page: pagesFetched + 1 };
+							try {
+								const page = (await remotePlatformRequest(
+									serverName,
+									"tools/list",
+									params,
+								)) as ToolsListPage;
+								span.addEvent("platform.mcp.tool-discovery.attempt", {
+									attempt: 1,
+									outcome: "success",
+									...pageAttr,
+								});
+								return page;
+							} catch (firstErr) {
+								span.addEvent("platform.mcp.tool-discovery.attempt", {
+									attempt: 1,
+									outcome: "error",
+									...pageAttr,
+								});
+								this.deps.logger.warn(
+									`Remote tools/list for platform '${serverName}' failed; retrying once: ${firstErr}`,
+								);
+								const page = (await remotePlatformRequest(
+									serverName,
+									"tools/list",
+									params,
+								)) as ToolsListPage;
+								span.addEvent("platform.mcp.tool-discovery.attempt", {
+									attempt: 2,
+									outcome: "success",
+									...pageAttr,
+								});
+								return page;
+							}
+						};
+						// Follow nextCursor across pages: a connector may split its
+						// catalog, and reading page 1 alone silently hides the rest.
+						const tools: RemoteToolListing[] = [];
+						const seenCursors = new Set<string>();
+						let pagesFetched = 0;
+						let cursor: string | undefined;
+						while (true) {
+							const page = await requestPage(cursor);
+							pagesFetched++;
+							tools.push(...(page?.tools ?? []));
+							const next = page?.nextCursor;
+							if (!next) break;
+							if (seenCursors.has(next)) {
+								this.deps.logger.warn(
+									`Remote tools/list for platform '${serverName}' repeated cursor '${next}' after ${pagesFetched} page(s); stopping pagination with a partial catalog`,
+								);
+								span.setAttribute("platform.mcp.tool-discovery.truncated", "repeated_cursor");
+								break;
+							}
+							if (pagesFetched >= MAX_REMOTE_TOOL_LIST_PAGES) {
+								this.deps.logger.warn(
+									`Remote tools/list for platform '${serverName}' still had nextCursor after ${MAX_REMOTE_TOOL_LIST_PAGES} pages; stopping pagination with a partial catalog`,
+								);
+								span.setAttribute("platform.mcp.tool-discovery.truncated", "page_limit");
+								break;
+							}
+							seenCursors.add(next);
+							cursor = next;
 						}
-						const tools = result?.tools ?? [];
+						if (pagesFetched > 1) {
+							span.setAttribute("platform.mcp.tool-discovery.pages", pagesFetched);
+						}
 						const serverTools = new Map<string, PlatformRegisteredTool>();
 						for (const tool of tools) {
 							serverTools.set(

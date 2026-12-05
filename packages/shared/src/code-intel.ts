@@ -36,9 +36,6 @@ import {
 	treeSitterParserClass,
 } from "./tree-sitter-grammars.js";
 
-/** Hard ceiling on `maxResults`, whatever the caller asks for. */
-export const MAX_CODE_INTEL_RESULTS = 1000;
-
 export type SymbolKind = "definition" | "reference";
 export type SymbolKindFilter = SymbolKind | "all";
 
@@ -175,9 +172,17 @@ function* parsedFiles(
 	}
 }
 
-function clampMaxResults(maxResults: number | undefined): number {
-	if (maxResults === undefined || !Number.isFinite(maxResults)) return DEFAULT_MAX_MATCHES;
-	return Math.min(MAX_CODE_INTEL_RESULTS, Math.max(1, Math.floor(maxResults)));
+/**
+ * Resolve the caller's `maxResults`. There is no upper ceiling: the universal
+ * tool-result byte cap bounds output size, so an explicit request for more hits
+ * is honoured rather than silently clamped.
+ */
+function resolveMaxResults(maxResults: number | undefined): number {
+	if (maxResults === undefined) return DEFAULT_MAX_MATCHES;
+	if (!Number.isFinite(maxResults) || maxResults < 1) {
+		throw new Error("maxResults must be a finite number >= 1");
+	}
+	return Math.floor(maxResults);
 }
 
 function matchAt(file: ParsedFile, node: Parser.SyntaxNode, kind: string): CodeIntelMatch {
@@ -378,7 +383,7 @@ export function findSymbols(
 	const kindFilter = options.kind ?? "all";
 	const matches = symbolMatcher(options);
 	const needle = options.caseInsensitive ? options.symbol.toLowerCase() : options.symbol;
-	const collector = new ResultCollector(clampMaxResults(options.maxResults));
+	const collector = new ResultCollector(resolveMaxResults(options.maxResults));
 
 	const candidates = parsedFiles(files, (file) =>
 		// Cheap substring prefilter before parsing.
@@ -446,7 +451,7 @@ export function queryStructure(
 		);
 	}
 	const compiled = classifyQuery(options.query);
-	const collector = new ResultCollector(clampMaxResults(options.maxResults));
+	const collector = new ResultCollector(resolveMaxResults(options.maxResults));
 
 	const queries = new Map<TreeSitterLanguageName, Parser.Query | Error>();
 	const typeValidity = new Map<TreeSitterLanguageName, boolean>();
