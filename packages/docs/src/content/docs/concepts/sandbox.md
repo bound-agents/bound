@@ -64,6 +64,22 @@ MCP resources can be mounted read-only at `/mcp` in the guest. Programs list and
 like files; any write fails with a read-only filesystem error, and nothing under `/mcp` is
 copied back into the virtual filesystem.
 
+By default the guest boots the small base system built into the executor (busybox and
+unkernel's own tools), which needs no download and works offline. A caller can boot a full
+distribution instead by passing a `distro` option:
+
+- `{ kind: "builtin" }`, the default: the built-in base system.
+- `{ kind: "file", path }`: a local read-only distro image (erofs or ext4). A missing or
+  unreadable path fails the command with a clear error.
+- `{ kind: "named", name: "alpine" }` or `"debian"`: an image published with unkernel's
+  release. It downloads once, is checked against the release's size and SHA-256, and is reused
+  from a local cache after that. With `offlineFallback: true`, a host that is offline and has no
+  cached copy boots the built-in base system instead of failing.
+
+The distro image is never modified. The guest's changes outside `/home/user` and `/tmp` go to
+an in-memory layer over it and disappear when the guest stops, so every boot starts from the
+same image. Commands run as root on every root filesystem.
+
 ## Connected client filesystem
 
 A connected `boundless` terminal client, the command-line client that connects a local

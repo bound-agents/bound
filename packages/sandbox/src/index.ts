@@ -24,6 +24,15 @@ export {
 	type SandboxExecutorKind,
 } from "./sandbox-factory";
 export {
+	type FetchUnkernelDistro,
+	type ResolvedUnkernelDistro,
+	UNKERNEL_DISTRO_NAMES,
+	UnkernelDistroError,
+	type UnkernelDistroFallback,
+	type UnkernelDistroName,
+	type UnkernelDistroSpec,
+} from "./unkernel/distro";
+export {
 	checkUnkernelSupport,
 	createUnkernelExecutor,
 	type UnkernelExecOptions,
