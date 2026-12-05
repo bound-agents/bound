@@ -133,11 +133,12 @@ export function useToolCalls(
 					};
 				}
 
-				// For the shell tool, use streaming with stdout callback. The sandbox
-				// config is resolved HERE, per command, through the per-thread override
-				// resolver (the `/sandbox` command), so an operator's loosen/disable
-				// takes effect on the very next command. No resolver → the configured
-				// `sandbox` verbatim.
+				// The sandbox config is resolved HERE, per call, through the per-thread
+				// override resolver (the `/sandbox` command), so an operator's
+				// loosen/disable takes effect on the very next call — for the shell AND
+				// for the confined file tools (write/edit/copy), which receive it as the
+				// per-call `context.sandbox` instead of their startup policy (#426). No
+				// resolver → the configured `sandbox` verbatim. The shell streams stdout.
 				const effectiveSandbox = sandboxResolver ? sandboxResolver(sandbox) : sandbox;
 				const result =
 					toolName === shell.toolName
@@ -158,7 +159,7 @@ export function useToolCalls(
 								sandbox: effectiveSandbox,
 								logger,
 							})
-						: await handler(args, controller.signal, cwd);
+						: await handler(args, controller.signal, cwd, { sandbox: effectiveSandbox });
 
 				// Return result to client
 				return {

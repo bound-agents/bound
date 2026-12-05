@@ -496,3 +496,52 @@ function msg(id: string, role: Message["role"], content: string): Message {
 		metadata: null,
 	};
 }
+
+describe("BoundAcpAgent model option display names (#423)", () => {
+	it("labels each model with its display name and keeps the id as the value", async () => {
+		const mock = mockBoundClient();
+		mock.models.models.push({
+			id: "copilot-gemini-4-neon",
+			provider: "copilot",
+			host: "local",
+			via: "local",
+			status: "local",
+			display_name: "Gemini 4 Neon",
+		});
+		mock.models.models.push({
+			id: "legacy-model",
+			provider: "ollama",
+			host: "local",
+			via: "local",
+			status: "local",
+		});
+		const { agentProxy } = makeAcpHarness(mock);
+		await agentProxy.initialize({ protocolVersion: PROTOCOL_VERSION });
+		const session = await agentProxy.newSession({ cwd: "/work", mcpServers: [] });
+		const modelOption = session.configOptions?.find((option) => option.id === "model");
+		if (modelOption?.type !== "select") throw new Error("no model option");
+		const options = modelOption.options as Array<{
+			value: string;
+			name: string;
+			description?: string;
+		}>;
+		const byValue = new Map(options.map((option) => [option.value, option]));
+
+		expect(byValue.get("copilot-gemini-4-neon")).toEqual({
+			value: "copilot-gemini-4-neon",
+			name: "Gemini 4 Neon",
+			description: "copilot-gemini-4-neon · copilot via local",
+		});
+		expect(byValue.get("model-alt")?.name).toBe("Model Alt");
+		// An older server without display_name falls back to the id.
+		expect(byValue.get("legacy-model")).toEqual({
+			value: "legacy-model",
+			name: "legacy-model",
+			description: "ollama via local",
+		});
+		// Only the id-only fallback may echo the internal id as its label.
+		for (const option of options) {
+			if (option.value !== "legacy-model") expect(option.name).not.toBe(option.value);
+		}
+	});
+});

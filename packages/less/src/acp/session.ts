@@ -33,8 +33,9 @@ import { parseContentBlocks } from "../session/tool-call-pairing";
 import { withLessTelemetry } from "../telemetry";
 import { BASH_OUTPUT_PATTERN } from "../tools/bash";
 import { BOUNDLESS_PROVENANCE_PREFIX } from "../tools/provenance";
+import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import { isShellToolName, type ResolvedShell } from "../tools/shell";
-import type { ToolHandler } from "../tools/types";
+import type { ToolCallContext, ToolHandler } from "../tools/types";
 import {
 	formatDaemonNotice,
 	PERMISSION_OPTIONS,
@@ -46,7 +47,7 @@ import {
 	toolNameToKind,
 	toolResultToAcpContent,
 } from "./mapping";
-import { DEFAULT_MODE_ID, modePermissionDecision, type SessionModeId } from "./modes";
+import { DEFAULT_MODE_ID, modePermissionDecision, modeSandbox, type SessionModeId } from "./modes";
 
 /** Whether a remembered permission decision allows or rejects a tool. */
 type PermissionDecision = "allow" | "reject";
@@ -122,6 +123,14 @@ export interface AcpSessionDeps {
 	/** Model alias to send with prompts, or null for the cluster default. */
 	modelId: string | null;
 	logger: AppLogger;
+	/**
+	 * The configured filesystem sandbox policy for this session. Each tool call
+	 * resolves the EFFECTIVE policy from it and the session's current mode
+	 * ({@link modeSandbox}: `bypassPermissions` disables it), so a mode switch
+	 * reaches the shell and the confined file tools on the next call. Absent →
+	 * handlers keep the policy they were built with.
+	 */
+	sandbox?: ResolvedSandboxConfig;
 }
 
 function shellDisplayName(toolName: string): string {
@@ -242,6 +251,16 @@ export class AcpSession {
 
 	setMode(mode: SessionModeId): void {
 		this.mode = mode;
+	}
+
+	/**
+	 * The per-call tool context for the session's CURRENT mode. Read at
+	 * execution time, never captured, so switching into or out of
+	 * `bypassPermissions` changes the sandbox the very next tool call sees.
+	 */
+	toolCallContext(): ToolCallContext {
+		if (this.deps.sandbox) return { sandbox: modeSandbox(this.mode, this.deps.sandbox) };
+		return this.mode === "bypassPermissions" ? { sandbox: DISABLED_SANDBOX } : {};
 	}
 
 	/** Marks the current turn cancelled and asks the daemon to abort it. */
@@ -523,7 +542,12 @@ export class AcpSession {
 				{ "tool.name": toolName, "tool.kind": isShellToolName(toolName) ? "shell" : "client" },
 				async (span) => {
 					span.addEvent("boundless.tool.permission.allowed");
-					const value = await handler(args, controller.signal, this.deps.cwd);
+					const value = await handler(
+						args,
+						controller.signal,
+						this.deps.cwd,
+						this.toolCallContext(),
+					);
 					span.addEvent("boundless.tool.completed", { "tool.is_error": value.isError ?? false });
 					return value;
 				},

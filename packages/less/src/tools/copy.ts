@@ -177,12 +177,17 @@ export interface CopyToolDeps {
 }
 
 export function createCopyTool(deps: CopyToolDeps): ToolHandler {
-	return async (args, _signal, cwd) => {
-		return copyToolImpl(deps, args as CopyArgs, cwd);
+	return async (args, _signal, cwd, context) => {
+		return copyToolImpl(deps, args as CopyArgs, cwd, context?.sandbox ?? deps.sandbox);
 	};
 }
 
-async function copyToolImpl(deps: CopyToolDeps, args: CopyArgs, cwd: string): Promise<ToolResult> {
+async function copyToolImpl(
+	deps: CopyToolDeps,
+	args: CopyArgs,
+	cwd: string,
+	sandbox: ResolvedSandboxConfig | undefined,
+): Promise<ToolResult> {
 	const provenance = formatProvenance(deps.hostname, cwd, TOOL_NAMES.copy);
 
 	// Argument validation
@@ -228,7 +233,7 @@ async function copyToolImpl(deps: CopyToolDeps, args: CopyArgs, cwd: string): Pr
 			"boundless_copy",
 			targetPath,
 			cwd,
-			deps.sandbox ?? DISABLED_SANDBOX,
+			sandbox ?? DISABLED_SANDBOX,
 		);
 		if (writeDenied) return errorResult(provenance, writeDenied);
 	}

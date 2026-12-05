@@ -36,6 +36,18 @@ Before connecting an editor, confirm the following are in place:
 
 3. Verify the division of responsibilities: Bound supplies inference, memory, and model routing, while the editor supplies workspace file and shell tools. The editor gates those tools with its own permission prompts.
 
+## Session modes
+
+Each session exposes a **Mode** selector next to the model selector. Bound always shows models by display name, such as `Gemini 4 Neon`; the editor still sends the model ID.
+
+| Mode | Permission prompts | Filesystem sandbox |
+| --- | --- | --- |
+| Ask every time (`default`) | Before every tool call | Configured `sandbox` policy |
+| Accept edits (`acceptEdits`) | Only before shell commands | Configured `sandbox` policy |
+| Bypass permissions (`bypassPermissions`) | None | Off: shell commands run unsandboxed and `boundless_write`, `boundless_edit`, and `boundless_copy` can write outside the working directory |
+
+A mode change applies to the next tool call. Switching out of `bypassPermissions` restores the configured sandbox.
+
 ## Sessions and logs
 
 ACP clients create and resume threads through the editor's session controls rather than the

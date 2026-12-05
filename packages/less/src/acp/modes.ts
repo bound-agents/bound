@@ -10,7 +10,10 @@
  *                          identical when nothing selects another mode).
  * - `acceptEdits`        — auto-approve everything except shell execution; still
  *                          prompt before running commands.
- * - `bypassPermissions`  — auto-approve every tool call without prompting.
+ * - `bypassPermissions`  — auto-approve every tool call without prompting AND
+ *                          run tools outside the filesystem sandbox: shell
+ *                          commands spawn unconfined and boundless_write/edit/
+ *                          copy skip write confinement (see {@link modeSandbox}).
  *
  * There is no server-side mode catalog the way there is for models
  * (`client.listModels()`), so the list is defined here and the "just like
@@ -18,6 +21,7 @@
  */
 
 import type { SessionConfigOption } from "@agentclientprotocol/sdk";
+import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { toolNameToKind } from "./mapping";
 
 /** The `configId` under which the mode selector rides in `configOptions`. */
@@ -48,7 +52,8 @@ const SESSION_MODES: readonly ModeDefinition[] = [
 	{
 		id: "bypassPermissions",
 		name: "Bypass permissions",
-		description: "Auto-approve every tool call without prompting.",
+		description:
+			"Auto-approve every tool call without prompting and run tools outside the filesystem sandbox.",
 	},
 ] as const;
 
@@ -92,4 +97,18 @@ export function modePermissionDecision(
 		default:
 			return null;
 	}
+}
+
+/**
+ * The filesystem sandbox policy a mode dictates for tool execution, given the
+ * session's configured policy. `bypassPermissions` disables the sandbox for
+ * the shell and the confined file tools alike; every other mode keeps the
+ * configured policy. Read per tool call, so a mode switch takes effect on the
+ * next call.
+ */
+export function modeSandbox(
+	mode: SessionModeId,
+	configured: ResolvedSandboxConfig,
+): ResolvedSandboxConfig {
+	return mode === "bypassPermissions" ? DISABLED_SANDBOX : configured;
 }
