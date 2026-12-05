@@ -1,15 +1,14 @@
 import Database from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
-import { type FsStat, type IFileSystem, InMemoryFs } from "just-bash";
 import type { HostCommand, HostCommandContext } from "unkernel";
 import { MemoryFs } from "unkernel";
 import { createClusterFs } from "../cluster-fs";
 import {
 	type CommandContext,
 	type CommandDefinition,
-	createDefineCommands,
 	loopContextStorage,
+	runCommandDefinition,
 } from "../commands";
 import { createSandbox } from "../sandbox-factory";
 import { checkUnkernelSupport, createUnkernelExecutor } from "../unkernel/executor";
@@ -20,6 +19,7 @@ import {
 	isValidHostCommandName,
 } from "../unkernel/host-commands";
 import { createReadOnlyFsMount, ReadOnlyMountError } from "../unkernel/readonly-fs-mount";
+import { type FsStat, type IFileSystem, InMemoryFs } from "../vfs";
 
 const hostSupported = checkUnkernelSupport().supported;
 
@@ -97,7 +97,7 @@ const echoDef: CommandDefinition = {
 };
 
 describe("host-command bridge (adapter)", () => {
-	test("parses flags and repeated flags like just-bash and forwards piped stdin", async () => {
+	test("parses flags and repeated flags like runCommandDefinition and forwards piped stdin", async () => {
 		const handler = bridgeCommandDefinition(echoDef, commandContext());
 		const p = fakeProcess(["search", "--q", "x", "--tag", "a", "--tag", "b", "k=v"], {
 			stdin: [new TextEncoder().encode("hel"), new TextEncoder().encode("lo")],
@@ -107,10 +107,18 @@ describe("host-command bridge (adapter)", () => {
 			`${JSON.stringify({ subcommand: "search", q: "x", tag: '["a","b"]', k: "v" })}|stdin=hello\n`,
 		);
 
-		// The same argv through the just-bash adapter parses identically.
-		const [jb] = createDefineCommands([echoDef], commandContext());
-		const viaJustBash = await jb.handler(["search", "--q", "x", "--tag", "a", "--tag", "b", "k=v"]);
-		expect(viaJustBash.stdout.split("|")[0]).toBe(p.out.stdout.split("|")[0]);
+		// The same argv through runCommandDefinition directly parses identically.
+		const direct = await runCommandDefinition(echoDef, commandContext(), [
+			"search",
+			"--q",
+			"x",
+			"--tag",
+			"a",
+			"--tag",
+			"b",
+			"k=v",
+		]);
+		expect(direct.stdout.split("|")[0]).toBe(p.out.stdout.split("|")[0]);
 	});
 
 	test("--help prints generated usage without running the handler", async () => {
@@ -556,24 +564,19 @@ describe("unkernel executor host commands (host-independent)", () => {
 		expect(await clusterFs.exists("/mcp/srv/doc.txt")).toBe(false);
 	});
 
-	test("createSandbox forwards commandDefinitions to the unkernel executor only", async () => {
+	test("createSandbox forwards commandDefinitions to the executor", async () => {
 		const ctx = commandContext();
 		const clusterFs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const sandbox = await createSandbox({
 			clusterFs,
-			commands: [],
-			executor: "unkernel",
 			commandDefinitions: [echoDef],
 			commandContext: ctx,
 		});
-		expect(sandbox.linuxExecutor?.commandNames).toEqual(["my-mcp-cmd"]);
-		const plain = await createSandbox({
-			clusterFs,
-			commands: [],
-			commandDefinitions: [echoDef],
-			commandContext: ctx,
-		});
-		expect(plain.linuxExecutor).toBeNull();
+		try {
+			expect(sandbox.executor.commandNames).toEqual(["my-mcp-cmd"]);
+		} finally {
+			await sandbox.dispose();
+		}
 	});
 });
 

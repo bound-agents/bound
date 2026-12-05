@@ -94,24 +94,16 @@ describe("unkernel support gate", () => {
 	});
 });
 
-describe("createSandbox executor selection", () => {
-	test("just-bash is the default and adds no Linux executor", async () => {
+describe("createSandbox executor", () => {
+	test("createSandbox builds the unkernel executor with the given tuning", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
-		const sandbox = await createSandbox({ clusterFs: fs, commands: [] });
-		expect(sandbox.linuxExecutor).toBeNull();
-	});
-
-	test('executor: "unkernel" opts in alongside just-bash', async () => {
-		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
-		const sandbox = await createSandbox({
-			clusterFs: fs,
-			commands: [],
-			executor: "unkernel",
-			unkernel: { memoryMiB: 128 },
-		});
-		expect(sandbox.linuxExecutor?.kind).toBe("unkernel");
-		expect(sandbox.linuxExecutor?.memoryMiB).toBe(128);
-		expect((await sandbox.bash.exec("echo still-just-bash")).stdout).toBe("still-just-bash\n");
+		const sandbox = await createSandbox({ clusterFs: fs, unkernel: { memoryMiB: 128 } });
+		try {
+			expect(sandbox.executor.kind).toBe("unkernel");
+			expect(sandbox.executor.memoryMiB).toBe(128);
+		} finally {
+			await sandbox.dispose();
+		}
 	});
 });
 

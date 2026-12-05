@@ -1123,7 +1123,7 @@ MCP resources are files, not commands. `initSandbox` mounts a `McpResourceFs` (`
 
 **Binary resources.** A `blob` resource reads as its exact bytes (`readFileBuffer` / `readFileBytes`, and a latin1 binary string from `readFile`), the same representation as a hydrated binary VFS file. `bms_read` returns PNG/JPEG/GIF/WebP as an image block and rejects other binary types; `bms_search` skips binary resources.
 
-**Read-only.** `McpResourceFs.readOnly === true`. The built-in write guard never treats a read-only mount as a writable root, and `bms_write` / `bms_edit` reject any `/mcp` path before touching the filesystem. Every mutating `IFileSystem` method throws `EROFS`. just-bash only turns `ENOENT` / `ENOTDIR` from a redirect target into a shell error, so the sandbox exec seam converts an escaped `EROFS` / `EACCES` / `EPERM` into a failed result (exit 1, `bash: EROFS: ...` on stderr). ClusterFs snapshots cover only its in-memory base and `/home/user` filesystems, so no `/mcp` path reaches the `files` table.
+**Read-only.** `McpResourceFs.readOnly === true`. The built-in write guard never treats a read-only mount as a writable root, and `bms_write` / `bms_edit` reject any `/mcp` path before touching the filesystem. Every mutating `IFileSystem` method throws `EROFS`. Inside the unkernel guest `/mcp` is a read-only 9p mount, so a write fails in the guest kernel with `Read-only file system`. ClusterFs snapshots cover only its in-memory base and `/home/user` filesystems, so no `/mcp` path reaches the `files` table.
 
 A tool result's `resource_link` renders as a text annotation naming the link's `/mcp/<server>/...` path (`Read with: bms_read /mcp/...`).
 

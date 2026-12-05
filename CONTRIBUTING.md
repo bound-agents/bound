@@ -63,7 +63,7 @@ packages/
   shared/       Types, events, Result<T,E>, Zod config schemas, HLC
   core/         SQLite schema, change-log outbox, relay CRUD
   sync/         ML-KEM/ML-DSA WS sync, XChaCha20 encryption, LWW/append reducers
-  sandbox/      Virtual filesystem (InMemoryFs/ClusterFs), command framework
+  sandbox/      Native VFS (InMemoryFs/MountableFs/ClusterFs), unkernel shell, command bridge
   llm/          Driver shims (Bedrock, OpenAI-compatible) over Vercel AI SDK
   loop/         Reusable loop contracts, stream parsing, retry/timeout utilities
   agent/        Main-agent context pipeline, commands, scheduler, MCP bridge
@@ -166,10 +166,9 @@ Accumulated the hard way — check here before writing a bug report. The list be
 - [Tool-result content items must match ai@7's prompt schema](docs/gotchas.md#tool-result-content-items-must-match-ai7s-prompt-schema)
 - [Bun coverage thresholds are per-file, `--parallel` under-reports, and 1.4.0 over-reports](docs/gotchas.md#bun-coverage-thresholds-are-per-file---parallel-under-reports-and-140-over-reports)
 - [`.svelte` imports under `bun test` need the preloaded svelte plugin](docs/gotchas.md#svelte-imports-under-bun-test-need-the-preloaded-svelte-plugin)
-- [Never construct a just-bash `Bash` outside `createSandbox`](docs/gotchas.md#never-construct-a-just-bash-bash-outside-createsandbox)
 - [`.rejects.toThrow` on a timer-settled promise can pin `bun test` on Windows](docs/gotchas.md#rejectstothrow-on-a-timer-settled-promise-can-pin-bun-test-on-windows)
 - [Bun's `child_process.spawn` never emits `'spawn'` for 4-fd stdio on Windows](docs/gotchas.md#buns-child_processspawn-never-emits-spawn-for-4-fd-stdio-on-windows)
-- [pino 10.4 crashes after any just-bash `exec()` under Bun](docs/gotchas.md#pino-104-crashes-after-any-just-bash-exec-under-bun)
+- [pino 10.4 crashes once `Error.prepareStackTrace` has been deleted under Bun](docs/gotchas.md#pino-104-crashes-once-errorpreparestacktrace-has-been-deleted-under-bun)
 
 ## Recurring Checklists
 

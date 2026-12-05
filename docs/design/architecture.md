@@ -199,7 +199,7 @@ Every write to a synced table also writes to `change_log` via the transactional 
 
 **SQLite over Postgres/distributed DB.** Single-file database simplifies deployment. WAL mode enables concurrent reads. The sync protocol handles distribution.
 
-**Sandbox isolation via just-bash.** The agent executes commands in a virtual filesystem (InMemoryFs), not on the real host. Network access is restricted to allowlisted URLs.
+**Sandbox isolation via unkernel.** The agent executes commands in an unkernel Linux guest over a virtual filesystem (InMemoryFs), not on the real host. Network access is restricted to allowlisted URLs.
 
 **OCC for filesystem persistence.** Pre-execution and post-execution snapshots are compared. If another writer modified a file between snapshot and persist, LWW timestamp resolution applies.
 

@@ -5,10 +5,10 @@
  * unkernel links each registered host command to `/run/kw/bin/<name>` in the
  * guest, first on `PATH`; a guest process that runs it calls the handler here
  * with its arguments, stdin, stdout, stderr and an AbortSignal. The adapter
- * parses arguments through {@link runCommandDefinition}, the same parser the
- * just-bash custom commands use, so `--flag value`, repeated flags
+ * parses arguments through {@link runCommandDefinition}, the parser every
+ * Bound command shares, so `--flag value`, repeated flags
  * (`preserveRepeatedFlags`), `key=value`, positional and JSON arguments and
- * `--help` behave identically under both executors.
+ * `--help` behave the same in the guest as in a direct call.
  *
  * Safety bounds:
  * - piped stdin is read up to `maxStdinBytes` (default 1 MiB); more fails the

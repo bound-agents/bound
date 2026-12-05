@@ -6,15 +6,12 @@
 // because every binary that imports `@opentelemetry/exporter-trace-otlp-http`
 // (transitively via `@bound/shared`'s telemetry init) needs the
 // `otel-esnext-resolver` plugin, and `bun build --compile` does not accept
-// plugin config. The `bound` binary additionally needs the just-bash worker
-// path rewrite — see materializeSandboxRuntime() and
-// scripts/build-sandbox-runtime.ts.
+// plugin config.
 
 import { execFileSync, execSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { BunPlugin } from "bun";
-import { justBashWorkerRewritePlugin } from "./just-bash-worker-rewrite-plugin";
 import { patchMxcBwrapProbePlugin } from "./mxc-bwrap-probe-plugin";
 
 export function buildLowboxHelperCommand(bunExecutable = process.execPath): {
@@ -174,11 +171,6 @@ export default { connectToDevtools, initSocket };
 
 interface CompileBinaryOptions {
 	/**
-	 * Apply the just-bash / sqlite3 worker rewrite plugin. Only `bound`
-	 * spawns these workers; other binaries don't import the sandbox.
-	 */
-	rewriteJustBashWorkers?: boolean;
-	/**
 	 * Stub out `node-pty`. Only `boundless` imports it (transitively via
 	 * `@microsoft/mxc-sdk`), and its native addon can't ride into a
 	 * `bun build --compile` binary — see `stubNodePtyPlugin`.
@@ -216,15 +208,6 @@ async function compileBinary(
 	options: CompileBinaryOptions = {},
 ): Promise<void> {
 	const plugins: BunPlugin[] = [otelEsnextResolverPlugin()];
-	if (options.rewriteJustBashWorkers) {
-		const manifestPath = resolve("packages/sandbox/src/_runtime/manifest.json");
-		if (!existsSync(manifestPath)) {
-			throw new Error(
-				`Sandbox runtime manifest missing at ${manifestPath}. Run scripts/build-sandbox-runtime.ts first.`,
-			);
-		}
-		plugins.push(justBashWorkerRewritePlugin());
-	}
 	if (options.stubNodePty) {
 		plugins.push(stubNodePtyPlugin());
 	}
@@ -359,15 +342,6 @@ async function build() {
 		process.exit(1);
 	}
 
-	// Step 2: Stage sandbox worker runtime for embedding into the bound binary
-	console.log("\n2. Preparing sandbox worker runtime...");
-	try {
-		execSync("bun run scripts/build-sandbox-runtime.ts", { stdio: "inherit" });
-	} catch {
-		console.error("Failed to prepare sandbox runtime (python/js-exec will not work at runtime)");
-		process.exit(1);
-	}
-
 	// Step 2b: The Windows lowbox helper is built before the boundless compile
 	// (step 4b) so `packages/less/src/_lowbox/embedded.ts` exists and the helper
 	// is embedded into the binary; it also lands in dist/ beside boundless.exe.
@@ -381,13 +355,10 @@ async function build() {
 		console.warn("mxc runtime staging failed; mxc filesystem sandbox will be unavailable.");
 	}
 
-	// Step 3: Compile bound (main agent binary) — needs both OTel esnext
-	// resolution and the just-bash worker rewrite.
+	// Step 3: Compile bound (main agent binary).
 	console.log("\n3. Compiling bound binary...");
 	try {
-		await compileBinary("packages/cli/src/bound.ts", "dist/bound", {
-			rewriteJustBashWorkers: true,
-		});
+		await compileBinary("packages/cli/src/bound.ts", "dist/bound");
 	} catch (e) {
 		console.error("bound compilation failed:", formatBuildError(e));
 		if (process.env.CI) process.exit(1);

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import type { MountableFs } from "just-bash";
+import type { MountableFs } from "@bound/sandbox";
 import { createSandboxRoutes } from "../sandbox";
 
-// createSandboxRoutes bridges raw octet-stream bodies to a just-bash
+// createSandboxRoutes bridges raw octet-stream bodies to a sandbox
 // MountableFs (binary-string convention: one char per byte). These tests drive
 // every branch — the null-fs 503, path validation, the binary round-trip, and
 // the ENOENT/EISDIR/generic error mapping — with a minimal fake FS.

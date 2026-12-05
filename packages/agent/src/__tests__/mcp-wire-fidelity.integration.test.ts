@@ -11,8 +11,9 @@
  * tool call takes, end to end, against a real loopback HTTP MCP server:
  *
  *   command string
- *     → just-bash tokenizer            (Bash from just-bash)
- *     → createDefineCommands parser    (--key value → args record)
+ *     → guest shell tokenizer          (busybox sh in the unkernel guest)
+ *     → host-command bridge            (argv + stdin back to the host)
+ *     → runCommandDefinition parser    (--key value → args record)
  *     → generateMCPCommands dispatch   (subcommand routing)
  *     → coerceArgsFromSchema           (string → schema type)
  *     → MCPClient.callTool             (MCP SDK client)
@@ -31,12 +32,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
 	type CommandContext,
-	createDefineCommands,
-	SANDBOX_DEFENSE_IN_DEPTH,
+	checkUnkernelSupport,
+	createClusterFs,
+	createUnkernelExecutor,
+	type UnkernelExecutor,
 } from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
-import { Bash } from "just-bash";
 import { generateMCPCommands } from "../mcp-bridge";
 import { MCPClient } from "../mcp-client";
 import { type EchoMcpServer, startEchoMcpServer } from "./fixtures/echo-mcp-server";
@@ -64,9 +66,11 @@ const silentLogger: Logger = {
 	error: () => {},
 } as unknown as Logger;
 
-describe("MCP write-path byte fidelity (issue #33)", () => {
+const hostSupported = checkUnkernelSupport().supported;
+
+describe.skipIf(!hostSupported)("MCP write-path byte fidelity (issue #33)", () => {
 	let echo: EchoMcpServer;
-	let bash: Bash;
+	let bash: UnkernelExecutor;
 	let client: MCPClient;
 
 	beforeAll(async () => {
@@ -89,11 +93,15 @@ describe("MCP write-path byte fidelity (issue #33)", () => {
 			eventBus: new TypedEventEmitter(),
 			logger: silentLogger,
 		};
-		const registered = createDefineCommands(commands, ctx);
-		bash = new Bash({ customCommands: registered, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
+		bash = createUnkernelExecutor({
+			clusterFs: createClusterFs({ hostName: "test", syncEnabled: false }),
+			commandDefinitions: commands,
+			commandContext: ctx,
+		});
 	});
 
 	afterAll(async () => {
+		await bash?.dispose();
 		await client.disconnect();
 		echo.stop();
 	});

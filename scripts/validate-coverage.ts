@@ -156,7 +156,7 @@ const SOURCE_EXTENSION = /\.(ts|tsx|js|jsx|mts|cts|mjs|cjs|svelte)$/;
  * Production source files of a package in the working tree, by repo-relative
  * path: tracked files still on disk plus untracked, non-ignored ones, so an
  * uncommitted move or delete measures what the tests ran against. Ignored
- * files are excluded: generated artifacts (e.g. packages/sandbox/src/_runtime/)
+ * files are excluded: generated artifacts (e.g. packages/less/src/_mxc/)
  * are not code anyone writes tests for.
  */
 export function packageSourceFiles(root: string, pkg: string): string[] {

@@ -1,8 +1,8 @@
 /**
  * Tests for remote MCP proxy commands via relay.
  *
- * Regression: just-bash normalizes custom command return values to
- * { stdout, stderr, exitCode, env }, stripping extra fields like
+ * Regression: the sandbox reduces command return values to
+ * { stdout, stderr, exitCode }, stripping extra fields like
  * outboxEntryId. This caused isRelayRequest() to always return false,
  * so the agent loop never entered RELAY_WAIT for remote MCP tool calls.
  * The tool result was "Command completed successfully" (empty stdout).
@@ -11,10 +11,9 @@ import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
 import type { CommandContext } from "@bound/sandbox";
-import { createDefineCommands, loopContextStorage, SANDBOX_DEFENSE_IN_DEPTH } from "@bound/sandbox";
+import { loopContextStorage, runCommandDefinition } from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
-import { Bash, InMemoryFs } from "just-bash";
 import {
 	generateRemoteMCPProxyCommands,
 	isRelayRequest,
@@ -152,13 +151,15 @@ describe("Remote MCP proxy commands via relay", () => {
 	it("exec wrapper returns relay request instead of empty result", async () => {
 		// This is the end-to-end test matching the production exec wrapper.
 		// The wrapper should detect store.relayRequest and return it as the result,
-		// overriding the stripped just-bash result.
+		// overriding the stripped command result.
 		const { commands } = generateRemoteMCPProxyCommands(db, "local-hub-site", new Set());
 		const ctx = createTestContext();
-		const customCommands = createDefineCommands(commands, ctx);
-
-		const fs = new InMemoryFs();
-		const bash = new Bash({ fs, customCommands, defenseInDepth: SANDBOX_DEFENSE_IN_DEPTH });
+		const run = (cmd: string) => {
+			const [name, ...argv] = cmd.split(" ");
+			const def = commands.find((c) => c.name === name);
+			if (!def) throw new Error(`no command ${name}`);
+			return runCommandDefinition(def, ctx, argv);
+		};
 
 		// Replicate the production exec wrapper from agent-factory.ts
 		const execWithRelay = async (cmd: string) => {
@@ -167,7 +168,7 @@ describe("Remote MCP proxy commands via relay", () => {
 				taskId: undefined,
 				relayRequest: undefined as unknown,
 			};
-			const result = await loopContextStorage.run(store, () => bash.exec(cmd));
+			const result = await loopContextStorage.run(store, () => run(cmd));
 			// The wrapper should detect and return the relay request
 			if (store.relayRequest && isRelayRequest(store.relayRequest)) {
 				const req = store.relayRequest;

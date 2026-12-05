@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
+import { InMemoryFs, MountableFs } from "@bound/sandbox";
 import { computeLineHash, MAX_SOURCE_STRUCTURE_INPUT_BYTES } from "@bound/shared";
-import { InMemoryFs, MountableFs } from "just-bash";
 import { type BuiltInTool, createBuiltInTools } from "../built-in-tools";
 
 /** Expected hashline read rendering for a given line. */

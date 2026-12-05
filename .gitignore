@@ -173,8 +173,6 @@ packages/shared/src/build-info-generated.ts
 binaries/
 
 .DS_Store
-# Sandbox runtime assets staged from just-bash by scripts/build-sandbox-runtime.ts
-packages/sandbox/src/_runtime/
 
 # mxc sandbox binaries staged from @microsoft/mxc-sdk by scripts/build-mxc-runtime.ts
 packages/less/src/_mxc/

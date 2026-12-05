@@ -40,12 +40,12 @@ import {
 	insertRow,
 } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
+import { InMemoryFs } from "@bound/sandbox";
 import type {
 	Logger,
 	ModelBackendsConfig as RawBackendsConfig,
 	TypedEventEmitter,
 } from "@bound/shared";
-import { InMemoryFs } from "just-bash";
 import { MainAgentLoop } from "../agent-loop";
 import type { AgentLoopConfig } from "../types";
 

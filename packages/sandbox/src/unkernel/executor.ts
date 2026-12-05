@@ -1,10 +1,8 @@
 /**
- * Opt-in Linux executor backed by unkernel (Linux compiled to WebAssembly,
+ * Bound's sandbox shell, backed by unkernel (Linux compiled to WebAssembly,
  * aarch64 userland on an emulated CPU; https://github.com/pithings/unkernel).
- *
- * just-bash stays Bound's default shell. This executor is a separate,
- * explicitly selected backend (`createSandbox({ executor: "unkernel" })`) that
- * runs a command in a real Linux guest.
+ * `createSandbox()` builds one per process; every `bms_bash` command runs in
+ * its real Linux guest.
  *
  * Warm VM lifecycle:
  * - The first `exec()` boots one kernel and stages `/home/user` and `/tmp`
@@ -58,9 +56,9 @@
  *   root already).
  */
 
-import type { IFileSystem } from "just-bash";
 import type { HostCommand } from "unkernel";
 import { type CommandContext, type CommandDefinition, loopContextStorage } from "../commands";
+import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
 import {
 	type FetchUnkernelDistro,
@@ -276,7 +274,7 @@ type KernelHandle = Awaited<ReturnType<UnkernelModule["createKernel"]>>;
 
 let unkernelModule: Promise<UnkernelModule> | null = null;
 
-/** Loaded lazily so just-bash-only processes never evaluate unkernel's ~2 MB of JS. */
+/** Loaded lazily so processes that never run a command never evaluate unkernel's ~2 MB of JS. */
 function loadUnkernel(): Promise<UnkernelModule> {
 	unkernelModule ??= import("unkernel");
 	return unkernelModule;
@@ -472,7 +470,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	 * Stop the warm VM and write its last changes back. Guest writes reach the
 	 * in-memory mounts as they happen, so a timed-out or aborted command's
 	 * partial writes are synced back too: the ClusterFs mirrors what the guest
-	 * did, as it does for just-bash.
+	 * did.
 	 */
 	async function teardown(): Promise<void> {
 		const w = warm;

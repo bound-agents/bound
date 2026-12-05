@@ -24,9 +24,16 @@ import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema } from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import { createClusterFs, createSandbox, loopContextStorage } from "@bound/sandbox";
+import {
+	checkUnkernelSupport,
+	createClusterFs,
+	createSandbox,
+	InMemoryFs,
+	loopContextStorage,
+	MountableFs,
+	type Sandbox,
+} from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
-import { InMemoryFs, MountableFs } from "just-bash";
 import { createAgentLoopFactory } from "../commands/start/agent-factory";
 
 /**
@@ -196,7 +203,7 @@ function seedAuxThread(db: Database, userId: string): { threadId: string; agentI
 
 /**
  * A mock sandbox matching the shape `createAgentLoopFactory` consumes: a
- * `bash.exec(cmd, opts)` and `checkMemoryThreshold()`. The exec records calls
+ * `executor.exec(cmd, opts)` and `checkMemoryThreshold()`. The exec records calls
  * and lets a test optionally publish a relay request or MCP-app binding onto
  * the active `loopContextStorage` store — the two side channels the wrapper
  * lifts off the store after `.run()` returns.
@@ -207,7 +214,7 @@ function makeSandbox(
 	const calls: Array<{ cmd: string; opts?: Record<string, unknown> }> = [];
 	return {
 		calls,
-		bash: {
+		executor: {
 			exec: async (cmd: string, opts?: Record<string, unknown>) => {
 				calls.push({ cmd, opts });
 				return execImpl(cmd, opts);
@@ -218,7 +225,7 @@ function makeSandbox(
 }
 
 describe("createAgentLoopFactory — main loop sandbox exec wrapper", () => {
-	it("returns the plain just-bash result when no side channel is set", async () => {
+	it("returns the plain command result when no side channel is set", async () => {
 		const db = makeDb();
 		const appContext = makeAppContext(db);
 		const backend = new ToolThenTextBackend("echo hi", "done");
@@ -236,7 +243,7 @@ describe("createAgentLoopFactory — main loop sandbox exec wrapper", () => {
 		const loop = factory({ threadId, userId, modelId: "mock-model" } as never);
 		await loop.run();
 
-		// The wrapper actually forwarded the tool call to sandbox.bash.exec.
+		// The wrapper actually forwarded the tool call to sandbox.executor.exec.
 		expect(sandbox.calls.length).toBeGreaterThan(0);
 		expect(sandbox.calls[0]?.cmd).toBe("echo hi");
 		// Two LLM turns: the tool-call turn and the final text turn.
@@ -386,7 +393,7 @@ describe("createAgentLoopFactory — ToolContext accessors via yard dispatch", (
 		await loop.run();
 
 		// The yard guest's tool("bms_bash") reached the loop's executeSandboxTool,
-		// which forwarded to the underlying sandbox.bash.exec.
+		// which forwarded to the underlying sandbox.executor.exec.
 		expect(sandbox.calls.length).toBeGreaterThan(0);
 		expect(sandbox.calls[0]?.cmd).toBe("echo ok");
 		expect(backend.callCount).toBeGreaterThanOrEqual(2);
@@ -694,149 +701,155 @@ describe("createAgentLoopFactory — aux runner sandbox + persist", () => {
 });
 
 /**
- * #308/#319: just-bash normalizes scripts by `trimStart()`-ing every
- * non-heredoc line, including lines that sit inside a quoted multiline
- * argument. `createSandbox` is the exec seam that forces `rawScript: true`, so
- * main, aux, and Yard dispatch must hand the command to the interpreter
- * byte-for-byte. These drive a REAL `createSandbox` sandbox through each path
- * and compare stdout exactly.
+ * #308/#319: main, aux, and Yard dispatch must hand the command to the guest
+ * shell byte-for-byte, with indentation inside quoted multiline arguments
+ * intact. These drive a REAL `createSandbox` sandbox through each path and
+ * compare stdout exactly.
  */
-describe("createAgentLoopFactory — sandbox exec preserves script whitespace (#308)", () => {
-	const SCRIPT = [
-		"printf '%s\\n' 'for x in [1]:",
-		"    print(x)",
-		"\ttabbed'",
-		"printf '%s\\n' \"  two spaces",
-		'\t\ttwo tabs"',
-		"cat <<EOF",
-		"  heredoc indented",
-		"\theredoc tab",
-		"EOF",
-		"X='  lit  '; echo \"[$X]\"",
-		"if true; then",
-		"    echo inside-block",
-		"fi",
-	].join("\n");
-	const EXPECTED = [
-		"for x in [1]:",
-		"    print(x)",
-		"\ttabbed",
-		"  two spaces",
-		"\t\ttwo tabs",
-		"  heredoc indented",
-		"\theredoc tab",
-		"[  lit  ]",
-		"inside-block",
-		"",
-	].join("\n");
-
-	async function makeRealSandbox() {
-		const { bash } = await createSandbox({
-			clusterFs: new MountableFs({ base: new InMemoryFs() }),
-			commands: [],
+describe.skipIf(!checkUnkernelSupport().supported)(
+	"createAgentLoopFactory — sandbox exec preserves script whitespace (#308)",
+	() => {
+		const live: Sandbox[] = [];
+		afterEach(async () => {
+			for (const sb of live.splice(0)) await sb.dispose();
 		});
-		const calls: Array<{
-			cmd: string;
-			opts?: Record<string, unknown>;
-			result: { stdout: string; exitCode: number };
-		}> = [];
-		return {
-			calls,
-			bash: {
-				exec: async (cmd: string, opts?: Record<string, unknown>) => {
-					const result = await bash.exec(cmd, opts as never);
-					calls.push({ cmd, opts, result });
-					return result;
+
+		const SCRIPT = [
+			"printf '%s\\n' 'for x in [1]:",
+			"    print(x)",
+			"\ttabbed'",
+			"printf '%s\\n' \"  two spaces",
+			'\t\ttwo tabs"',
+			"cat <<EOF",
+			"  heredoc indented",
+			"\theredoc tab",
+			"EOF",
+			"X='  lit  '; echo \"[$X]\"",
+			"if true; then",
+			"    echo inside-block",
+			"fi",
+		].join("\n");
+		const EXPECTED = [
+			"for x in [1]:",
+			"    print(x)",
+			"\ttabbed",
+			"  two spaces",
+			"\t\ttwo tabs",
+			"  heredoc indented",
+			"\theredoc tab",
+			"[  lit  ]",
+			"inside-block",
+			"",
+		].join("\n");
+
+		async function makeRealSandbox() {
+			const real = await createSandbox({
+				clusterFs: new MountableFs({ base: new InMemoryFs() }),
+			});
+			live.push(real);
+			const calls: Array<{
+				cmd: string;
+				opts?: Record<string, unknown>;
+				result: { stdout: string; exitCode: number };
+			}> = [];
+			return {
+				calls,
+				executor: {
+					exec: async (cmd: string, opts?: Record<string, unknown>) => {
+						const result = await real.executor.exec(cmd, opts as never);
+						calls.push({ cmd, opts, result });
+						return result;
+					},
 				},
-			},
-			checkMemoryThreshold: () => ({ overThreshold: false }),
-		};
-	}
+				checkMemoryThreshold: () => ({ overThreshold: false }),
+			};
+		}
 
-	type RealSandbox = Awaited<ReturnType<typeof makeRealSandbox>>;
+		type RealSandbox = Awaited<ReturnType<typeof makeRealSandbox>>;
 
-	function expectPreserved(sandbox: RealSandbox) {
-		const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
-		expect(call).toBeDefined();
-		expect(call?.result.exitCode).toBe(0);
-		expect(call?.result.stdout).toBe(EXPECTED);
-	}
+		function expectPreserved(sandbox: RealSandbox) {
+			const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
+			expect(call).toBeDefined();
+			expect(call?.result.exitCode).toBe(0);
+			expect(call?.result.stdout).toBe(EXPECTED);
+		}
 
-	async function runAux(sandbox: RealSandbox, backend: LLMBackend) {
-		const db = makeDb();
-		const clusterFsObj = createClusterFs({ db, siteId: "test-site-id" });
-		const factory = createAgentLoopFactory(
-			makeAppContext(db),
-			makeRouter(backend),
-			sandbox,
-			clusterFsObj,
-		);
-		const userId = seedUser(db);
-		const { threadId, agentId } = seedAuxThread(db, userId);
-		const runner = factory.createAuxLoopRunner({ platform: "web" });
-		return runner({
-			threadId,
-			agentId,
-			persona: "whitespace aux",
-			modelHint: "mock-model",
-			allowlistedTools: null,
-			instructions: "run the script",
-			userId,
-			parentThreadId: randomUUID(),
-		});
-	}
+		async function runAux(sandbox: RealSandbox, backend: LLMBackend) {
+			const db = makeDb();
+			const clusterFsObj = createClusterFs({ db, siteId: "test-site-id" });
+			const factory = createAgentLoopFactory(
+				makeAppContext(db),
+				makeRouter(backend),
+				sandbox,
+				clusterFsObj,
+			);
+			const userId = seedUser(db);
+			const { threadId, agentId } = seedAuxThread(db, userId);
+			const runner = factory.createAuxLoopRunner({ platform: "web" });
+			return runner({
+				threadId,
+				agentId,
+				persona: "whitespace aux",
+				modelHint: "mock-model",
+				allowlistedTools: null,
+				instructions: "run the script",
+				userId,
+				parentThreadId: randomUUID(),
+			});
+		}
 
-	async function runMain(sandbox: RealSandbox, backend: LLMBackend) {
-		const db = makeDb();
-		const clusterFsObj = createClusterFs({ db, siteId: "test-site-id" });
-		const factory = createAgentLoopFactory(
-			makeAppContext(db),
-			makeRouter(backend),
-			sandbox,
-			clusterFsObj,
-		);
-		const userId = seedUser(db);
-		const threadId = seedWebThread(db, userId);
-		await factory({ threadId, userId, modelId: "mock-model" } as never).run();
-	}
+		async function runMain(sandbox: RealSandbox, backend: LLMBackend) {
+			const db = makeDb();
+			const clusterFsObj = createClusterFs({ db, siteId: "test-site-id" });
+			const factory = createAgentLoopFactory(
+				makeAppContext(db),
+				makeRouter(backend),
+				sandbox,
+				clusterFsObj,
+			);
+			const userId = seedUser(db);
+			const threadId = seedWebThread(db, userId);
+			await factory({ threadId, userId, modelId: "mock-model" } as never).run();
+		}
 
-	const yardProgram = `function* main() {
+		const yardProgram = `function* main() {
 		return yield tool("bms_bash", { command: ${JSON.stringify(SCRIPT)}, cwd: "/tmp", timeout: 5000 });
 	}`;
 
-	it("main loop: direct bms_bash keeps quoted indentation, heredocs, and literals", async () => {
-		const sandbox = await makeRealSandbox();
-		await runMain(sandbox, new ToolThenTextBackend(SCRIPT, "done"));
-		expectPreserved(sandbox);
-		// The loop's own signal still reaches the sandbox exec unchanged.
-		const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
-		expect(call?.opts?.signal).toBeInstanceOf(AbortSignal);
-	}, 30_000);
+		it("main loop: direct bms_bash keeps quoted indentation, heredocs, and literals", async () => {
+			const sandbox = await makeRealSandbox();
+			await runMain(sandbox, new ToolThenTextBackend(SCRIPT, "done"));
+			expectPreserved(sandbox);
+			// The loop's own signal still reaches the sandbox exec unchanged.
+			const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
+			expect(call?.opts?.signal).toBeInstanceOf(AbortSignal);
+		}, 30_000);
 
-	it("aux loop: direct bms_bash keeps quoted indentation, heredocs, and literals", async () => {
-		const sandbox = await makeRealSandbox();
-		await runAux(sandbox, new ToolThenTextBackend(SCRIPT, "aux done"));
-		expectPreserved(sandbox);
-	}, 30_000);
+		it("aux loop: direct bms_bash keeps quoted indentation, heredocs, and literals", async () => {
+			const sandbox = await makeRealSandbox();
+			await runAux(sandbox, new ToolThenTextBackend(SCRIPT, "aux done"));
+			expectPreserved(sandbox);
+		}, 30_000);
 
-	it("main loop: Yard bms_bash keeps whitespace and forwards cwd/timeout unchanged", async () => {
-		const sandbox = await makeRealSandbox();
-		await runMain(sandbox, new YardThenTextBackend(yardProgram, "yard done"));
-		expectPreserved(sandbox);
-		const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
-		expect(call?.opts?.cwd).toBe("/tmp");
-		expect(call?.opts?.timeout).toBe(5000);
-	}, 60_000);
+		it("main loop: Yard bms_bash keeps whitespace and forwards cwd/timeout unchanged", async () => {
+			const sandbox = await makeRealSandbox();
+			await runMain(sandbox, new YardThenTextBackend(yardProgram, "yard done"));
+			expectPreserved(sandbox);
+			const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
+			expect(call?.opts?.cwd).toBe("/tmp");
+			expect(call?.opts?.timeoutMs).toBe(5000);
+		}, 60_000);
 
-	it("aux loop: Yard bms_bash keeps whitespace and forwards cwd/timeout unchanged", async () => {
-		const sandbox = await makeRealSandbox();
-		await runAux(sandbox, new YardThenTextBackend(yardProgram, "aux yard done"));
-		expectPreserved(sandbox);
-		const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
-		expect(call?.opts?.cwd).toBe("/tmp");
-		expect(call?.opts?.timeout).toBe(5000);
-	}, 60_000);
-});
+		it("aux loop: Yard bms_bash keeps whitespace and forwards cwd/timeout unchanged", async () => {
+			const sandbox = await makeRealSandbox();
+			await runAux(sandbox, new YardThenTextBackend(yardProgram, "aux yard done"));
+			expectPreserved(sandbox);
+			const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
+			expect(call?.opts?.cwd).toBe("/tmp");
+			expect(call?.opts?.timeoutMs).toBe(5000);
+		}, 60_000);
+	},
+);
 
 describe("createAgentLoopFactory — aux dispatch needs a bindable client session (#295)", () => {
 	function seedAttachedParent(db: Database, userId: string): string {

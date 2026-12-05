@@ -5,9 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSkillTool } from "@bound/agent";
 import { applySchema, createDatabase } from "@bound/core";
-import { hydrateWorkspace } from "@bound/sandbox";
+import { hydrateWorkspace, InMemoryFs, MountableFs } from "@bound/sandbox";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { InMemoryFs, MountableFs } from "just-bash";
 import { skillDelete, skillImport, skillList, skillView } from "../commands/skill.js";
 
 describe("boundctl skill commands", () => {

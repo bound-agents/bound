@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import {
 	type ClusterFsResult,
+	checkUnkernelSupport,
 	createClusterFs,
 	createSandbox,
 	createVfsRehydrator,
@@ -530,57 +531,66 @@ describe("LoopSandbox", () => {
 			expect(await clusterFsResult.fs.readFile("/home/user/upload.txt")).toBe("uploaded");
 		});
 
-		it("sandbox bash file operations bump the version and persist to the files table", async () => {
-			const clusterFsResult = createClusterFs({
-				hostName: "test-host",
-				syncEnabled: false,
-				db,
-				siteId,
-			});
-			const sandbox = await createSandbox({ clusterFs: clusterFsResult.fs, commands: [] });
-			const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
-			const row = (path: string) =>
-				db.query("SELECT content, deleted FROM files WHERE path = ?").get(path) as {
-					content: string;
-					deleted: number;
-				} | null;
-			const turn = async (cmd: string) => {
-				await loopSandbox.capturePreSnapshot();
-				const before = clusterFsResult.getMutationVersion();
-				const out = await sandbox.bash.exec(cmd);
-				expect(out.exitCode).toBe(0);
-				expect(clusterFsResult.getMutationVersion()).toBeGreaterThan(before);
-				return loopSandbox.persistFs();
-			};
+		it.skipIf(!checkUnkernelSupport().supported)(
+			"sandbox shell file operations bump the version and persist to the files table",
+			async () => {
+				const clusterFsResult = createClusterFs({
+					hostName: "test-host",
+					syncEnabled: false,
+					db,
+					siteId,
+				});
+				const sandbox = await createSandbox({ clusterFs: clusterFsResult.fs });
+				try {
+					const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
+					const row = (path: string) =>
+						db.query("SELECT content, deleted FROM files WHERE path = ?").get(path) as {
+							content: string;
+							deleted: number;
+						} | null;
+					const turn = async (cmd: string) => {
+						await loopSandbox.capturePreSnapshot();
+						const before = clusterFsResult.getMutationVersion();
+						const out = await sandbox.executor.exec(cmd);
+						expect(out.exitCode).toBe(0);
+						expect(clusterFsResult.getMutationVersion()).toBeGreaterThan(before);
+						return loopSandbox.persistFs();
+					};
 
-			expect(await turn("echo hello > /home/user/from-bash.txt")).toEqual({
-				changes: 1,
-				changedPaths: ["/home/user/from-bash.txt"],
-			});
-			expect(row("/home/user/from-bash.txt")).toEqual({ content: "hello\n", deleted: 0 });
+					expect(await turn("echo hello > /home/user/from-bash.txt")).toEqual({
+						changes: 1,
+						changedPaths: ["/home/user/from-bash.txt"],
+					});
+					expect(row("/home/user/from-bash.txt")).toEqual({ content: "hello\n", deleted: 0 });
 
-			expect((await turn("echo again >> /home/user/from-bash.txt")).changes).toBe(1);
-			expect(row("/home/user/from-bash.txt")?.content).toBe("hello\nagain\n");
+					expect((await turn("echo again >> /home/user/from-bash.txt")).changes).toBe(1);
+					expect(row("/home/user/from-bash.txt")?.content).toBe("hello\nagain\n");
 
-			expect((await turn("cp /home/user/from-bash.txt /tmp/copy.txt")).changes).toBe(1);
-			expect(row("/tmp/copy.txt")?.content).toBe("hello\nagain\n");
+					expect((await turn("cp /home/user/from-bash.txt /tmp/copy.txt")).changes).toBe(1);
+					expect(row("/tmp/copy.txt")?.content).toBe("hello\nagain\n");
 
-			expect((await turn("mv /tmp/copy.txt /home/user/moved.txt")).changes).toBe(2);
-			expect(row("/tmp/copy.txt")?.deleted).toBe(1);
-			expect(row("/home/user/moved.txt")?.content).toBe("hello\nagain\n");
+					expect((await turn("mv /tmp/copy.txt /home/user/moved.txt")).changes).toBe(2);
+					expect(row("/tmp/copy.txt")?.deleted).toBe(1);
+					expect(row("/home/user/moved.txt")?.content).toBe("hello\nagain\n");
 
-			expect((await turn("rm /home/user/from-bash.txt")).changes).toBe(1);
-			expect(row("/home/user/from-bash.txt")?.deleted).toBe(1);
+					expect((await turn("rm /home/user/from-bash.txt")).changes).toBe(1);
+					expect(row("/home/user/from-bash.txt")?.deleted).toBe(1);
 
-			// Read-only command: version holds, persist takes the fast path.
-			await loopSandbox.capturePreSnapshot();
-			const reads = countReads(clusterFsResult);
-			const v = clusterFsResult.getMutationVersion();
-			expect((await sandbox.bash.exec("cat /home/user/moved.txt")).stdout).toBe("hello\nagain\n");
-			expect(clusterFsResult.getMutationVersion()).toBe(v);
-			const readsBeforePersist = reads.count;
-			expect(await loopSandbox.persistFs()).toEqual({ changes: 0, changedPaths: [] });
-			expect(reads.count).toBe(readsBeforePersist);
-		});
+					// Read-only command: version holds, persist takes the fast path.
+					await loopSandbox.capturePreSnapshot();
+					const reads = countReads(clusterFsResult);
+					const v = clusterFsResult.getMutationVersion();
+					expect((await sandbox.executor.exec("cat /home/user/moved.txt")).stdout).toBe(
+						"hello\nagain\n",
+					);
+					expect(clusterFsResult.getMutationVersion()).toBe(v);
+					const readsBeforePersist = reads.count;
+					expect(await loopSandbox.persistFs()).toEqual({ changes: 0, changedPaths: [] });
+					expect(reads.count).toBe(readsBeforePersist);
+				} finally {
+					await sandbox.dispose();
+				}
+			},
+		);
 	});
 });

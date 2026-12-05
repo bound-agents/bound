@@ -540,9 +540,9 @@ describe("reconnectResolvedMcpServer (R-MO13b + §7 smoke 2026-10-10)", () => {
 		let connectCalls = 0;
 		const registeredCommandNames: string[] = [];
 		const sandbox = {
-			bash: {
-				registerCommand: (cmd: { name: string }) => {
-					registeredCommandNames.push(cmd.name);
+			executor: {
+				syncCommands: async (defs: Array<{ name: string }>) => {
+					registeredCommandNames.push(...defs.map((d) => d.name));
 				},
 			},
 		};
@@ -575,7 +575,7 @@ describe("reconnectResolvedMcpServer (R-MO13b + §7 smoke 2026-10-10)", () => {
 			serverName: "sentry",
 		});
 
-		// Reconnect ran, and the sandbox got a command re-registered for the server.
+		// Reconnect ran, and the executor got the server's command synced.
 		expect(connectCalls).toBe(1);
 		expect(registeredCommandNames).toContain("sentry");
 

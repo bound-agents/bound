@@ -26,13 +26,6 @@
 import type { Database } from "bun:sqlite";
 import { posix } from "node:path";
 import { listHostMcpInfo } from "@bound/core";
-import {
-	formatError,
-	parseJsonSafe,
-	RESOURCE_READ_ENVELOPE_MARKER,
-	resourceReadResultSchema,
-	resultPayloadSchema,
-} from "@bound/shared";
 import type {
 	BufferEncoding,
 	ByteString,
@@ -42,7 +35,14 @@ import type {
 	IFileSystem,
 	MkdirOptions,
 	RmOptions,
-} from "just-bash";
+} from "@bound/sandbox";
+import {
+	formatError,
+	parseJsonSafe,
+	RESOURCE_READ_ENVELOPE_MARKER,
+	resourceReadResultSchema,
+	resultPayloadSchema,
+} from "@bound/shared";
 import type { MCPClient, Resource, ResourceContent } from "./mcp-client";
 import {
 	buildResourcePathIndex,
@@ -581,10 +581,6 @@ export class McpResourceFs implements IFileSystem {
 		_options?: WriteFileOptions | BufferEncoding,
 	): Promise<void> {
 		throw this.readOnlyError("append", path);
-	}
-
-	async createExclusive(path: string): Promise<void> {
-		throw this.readOnlyError("open", path);
 	}
 
 	async mkdir(path: string, _options?: MkdirOptions): Promise<void> {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
+import { InMemoryFs } from "@bound/sandbox";
 import { computeLineHash } from "@bound/shared";
-import { InMemoryFs } from "just-bash";
 import { type BuiltInTool, createBuiltInTools } from "../../built-in-tools";
 
 const SOURCE = [

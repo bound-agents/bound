@@ -380,8 +380,6 @@ describe("unkernel executor distro wiring (host-independent)", () => {
 	test("createSandbox forwards the distro spec to the executor", async () => {
 		const sandbox = await createSandbox({
 			clusterFs: createClusterFs({ hostName: "t", syncEnabled: false }),
-			commands: [],
-			executor: "unkernel",
 			unkernel: { distro: { kind: "file", path: "" } as UnkernelDistroSpec },
 		}).catch((e: unknown) => e);
 		expect(sandbox).toBeInstanceOf(UnkernelDistroError);

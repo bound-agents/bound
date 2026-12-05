@@ -2,7 +2,6 @@ import Database from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { InMemoryFs, MountableFs } from "just-bash";
 import {
 	createClusterFs,
 	createVfsRehydrator,
@@ -14,6 +13,10 @@ import {
 } from "../cluster-fs";
 import { persistWorkspaceChanges } from "../fs-persist";
 import { createSandbox } from "../sandbox-factory";
+import { checkUnkernelSupport } from "../unkernel/executor";
+import { InMemoryFs, MountableFs } from "../vfs";
+
+const hostSupported = checkUnkernelSupport().supported;
 
 describe("ClusterFs", () => {
 	test("allows writing and reading files from /home/user/", async () => {
@@ -506,40 +509,40 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 	}
 
 	test("the instrumented mutator list covers every InMemoryFs prototype method", () => {
-		// If a just-bash upgrade adds a method, classify it here AND (if it can
-		// change stored entries) add it to IN_MEMORY_FS_MUTATORS in cluster-fs.ts.
+		// A new InMemoryFs method must be classified here AND (if it can change
+		// stored entries) added to IN_MEMORY_FS_MUTATORS in cluster-fs.ts.
 		const readOnly = [
-			"ensureParentDirs", // private helper, only reached through wrapped mutators
-			"materializeLazy", // caches bytes a lazy entry already denotes
-			"setEntry", // private helper, only reached through wrapped mutators
-			"deleteEntry", // private helper, only reached through wrapped mutators
-			"assertCanAllocate", // private storage-quota check
-			"contentByteLength", // private storage accounting
-			"storedByteLength", // private storage accounting
-			"wouldReleaseBytes", // private storage accounting
-			"materializedContent", // private read of an entry's bytes
-			"identityFor", // private hard-link identity lookup
-			"readFileBytes",
 			"readFile",
+			"readFileBytes",
 			"readFileBuffer",
 			"exists",
 			"stat",
 			"lstat",
-			"resolveIntermediateSymlinks",
-			"resolvePathWithSymlinks",
 			"readdir",
 			"readdirWithFileTypes",
-			"getAllPaths",
-			"resolvePath",
 			"readlink",
 			"realpath",
+			"getAllPaths",
+			"resolvePath",
+			"resolve", // private symlink resolution
+			"existing", // private lookup
+			"fileNode", // private lookup
+			"listDir", // private directory listing
+			"newDir", // private node constructor
+			"subtree", // private traversal
+			// Private helpers below write the node map, but are only reached
+			// through the wrapped mutators.
+			"ensureParentDirs",
+			"setNode",
+			"unlinkNode",
+			"deleteTree",
+			"clearDestination",
+			"copyTree",
 		];
 		const mutators = [
 			"writeFile",
 			"writeFileSync",
-			"writeFileLazy",
 			"appendFile",
-			"createExclusive",
 			"mkdir",
 			"mkdirSync",
 			"rm",
@@ -557,7 +560,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 
 		// Every mutator is shadowed by an own-property wrapper on both instances.
 		const result = makeResult();
-		const base = (result.fs as unknown as { baseFs: InMemoryFs }).baseFs;
+		const base = (result.fs as unknown as { base: InMemoryFs }).base;
 		for (const fsInstance of [base, homeUserFs(result)]) {
 			for (const name of mutators) {
 				expect(Object.hasOwn(fsInstance, name)).toBe(true);
@@ -653,7 +656,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		}
 	});
 
-	test("synchronous and lazy InMemoryFs mutators advance the version", () => {
+	test("synchronous InMemoryFs mutators advance the version", () => {
 		const result = makeResult();
 		const home = homeUserFs(result);
 		let v = result.getMutationVersion();
@@ -661,9 +664,6 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		expect(result.getMutationVersion()).toBeGreaterThan(v);
 		v = result.getMutationVersion();
 		home.mkdirSync("/sync-dir");
-		expect(result.getMutationVersion()).toBeGreaterThan(v);
-		v = result.getMutationVersion();
-		home.writeFileLazy("/lazy.txt", () => "lazy");
 		expect(result.getMutationVersion()).toBeGreaterThan(v);
 	});
 
@@ -774,7 +774,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 	});
 });
 
-describe("ClusterFsResult mutation version under sandbox bash", () => {
+describe.skipIf(!hostSupported)("ClusterFsResult mutation version under the unkernel shell", () => {
 	let db: Database;
 
 	beforeEach(() => {
@@ -789,13 +789,13 @@ describe("ClusterFsResult mutation version under sandbox bash", () => {
 			db,
 			siteId: "test-site",
 		});
-		const sandbox = await createSandbox({ clusterFs: result.fs, commands: [] });
+		const sandbox = await createSandbox({ clusterFs: result.fs });
 		const eventBus = new TypedEventEmitter();
 
 		let pre = await result.snapshot();
 		const step = async (cmd: string) => {
 			const before = result.getMutationVersion();
-			const out = await sandbox.bash.exec(cmd);
+			const out = await sandbox.executor.exec(cmd);
 			expect({ cmd, exitCode: out.exitCode, stderr: out.stderr }).toEqual({
 				cmd,
 				exitCode: 0,
@@ -851,7 +851,7 @@ describe("ClusterFsResult mutation version under sandbox bash", () => {
 
 		// A read-only command leaves the version (and therefore the cache) alone.
 		const v = result.getMutationVersion();
-		const cat = await sandbox.bash.exec("cat /home/user/moved.txt && ls /home/user");
+		const cat = await sandbox.executor.exec("cat /home/user/moved.txt && ls /home/user");
 		expect(cat.exitCode).toBe(0);
 		expect(result.getMutationVersion()).toBe(v);
 	});

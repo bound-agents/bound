@@ -1,8 +1,6 @@
 import { afterEach } from "bun:test";
 import { readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { justBashWorkerRewritePlugin } from "./just-bash-worker-rewrite-plugin";
 import { svelteTestPlugin } from "./svelte-test-plugin";
 
 declare global {
@@ -26,19 +24,6 @@ Bun.plugin({
 afterEach(() => {
 	globalThis.__boundInkTestingCleanup__?.();
 });
-
-// Register the just-bash worker-path rewrite as a runtime plugin so `bun test`
-// spawns the SHIMMED materialized worker — identical to the compiled `bound`
-// binary, which applies the same plugin at `Bun.build` time. Without this, a
-// js-exec/python3 command run through `createSandbox` resolves `new Worker(new
-// URL("./js-exec-worker.js", import.meta.url))` to the raw node_modules worker,
-// whose top-level `import { stripTypeScriptTypes } from "node:module"` Bun
-// cannot link, so the worker dies and the command hangs to its deadman timer
-// (bound#157). The rewrite redirects the chunk's `new URL(...)` to consult
-// `globalThis.__boundSandboxWorkerPath__`, populated by
-// `materializeSandboxRuntime()` inside `createSandbox()`. The onLoad hook is
-// lazy: it fires only when a test actually imports a just-bash worker chunk.
-Bun.plugin(justBashWorkerRewritePlugin());
 
 // Compile .svelte imports so component tests run real component code and
 // coverage measures it (see svelte-test-plugin.ts).
@@ -68,19 +53,6 @@ if (!process.env.LOG_LEVEL) {
 // suite was launched. Honors an explicit override for local color debugging.
 if (process.env.FORCE_COLOR === undefined) {
 	process.env.FORCE_COLOR = "0";
-}
-
-// createSandbox() materializes the embedded WASM workers to disk, defaulting
-// to ~/.bound/sandbox-runtime/. Under test that pollutes the developer's real
-// bound install, and under the boundless mxc sandbox (seatbelt/bubblewrap)
-// writes outside cwd + the system temp dir are denied — so the whole sandbox
-// suite died with `EPERM: mkdir '~/.bound/...'` when run through boundless.
-// Redirect materialization into $TMPDIR, which the sandbox allows and which is
-// safe to share: the materializer keys each binary's assets under a content
-// hash subdir + .ready marker, so a stable base path caches the ~30MB copy
-// across runs instead of re-copying every time.
-if (!process.env.BOUND_SANDBOX_RUNTIME_ROOT) {
-	process.env.BOUND_SANDBOX_RUNTIME_ROOT = join(tmpdir(), "bound-sandbox-runtime-test");
 }
 
 // Tests run on a single host with no sync, so the cross-host lease-verification

@@ -1,5 +1,6 @@
 import { posix } from "node:path";
 import type { ContentBlock, ToolDefinition } from "@bound/llm";
+import type { IFileSystem } from "@bound/sandbox";
 import {
 	applyHashlineEdits,
 	computeLineHash,
@@ -13,7 +14,6 @@ import {
 	searchFiles,
 	shouldSearchPath,
 } from "@bound/shared";
-import type { IFileSystem } from "just-bash";
 import { z } from "zod";
 import { parseToolInput, zodToToolParams } from "./tools/tool-schema";
 
@@ -364,7 +364,7 @@ const DRIVE_LETTER_PATH_RE = /^\/?[A-Za-z]:([\\/]|$)/;
 
 /**
  * Reject paths shaped like host filesystem paths rather than sandbox VFS
- * paths. just-bash treats backslashes as ordinary filename characters, so a
+ * paths. The VFS treats backslashes as ordinary filename characters, so a
  * Windows-style path "writes successfully" as a single junk filename in the
  * VFS root while the caller believes it wrote to the host — the failure then
  * surfaces turns later as a host-side ENOENT.

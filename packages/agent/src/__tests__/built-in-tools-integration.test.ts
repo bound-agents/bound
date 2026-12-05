@@ -14,9 +14,9 @@ import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
+import { InMemoryFs } from "@bound/sandbox";
 import { computeLineHash } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { InMemoryFs } from "just-bash";
 import { MainAgentLoop } from "../agent-loop";
 import { createBuiltInTools } from "../built-in-tools";
 

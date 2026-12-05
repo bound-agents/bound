@@ -232,12 +232,6 @@ The plugin also compiles runes modules (`.svelte.js` / `.svelte.ts`) with `compi
 
 Bun attributes a compiled component's coverage to its `.svelte` path without applying the inline source map: line numbers in the coverage report are lines of the compiled JS, not the `.svelte` source. Totals and percentages are real. To read an uncovered range, compile the component (`compileSvelteModule`) and look up those lines in the output.
 
-### Never construct a just-bash `Bash` outside `createSandbox`
-
-just-bash 2.14.4 normalizes every script by `trimStart()`-ing each non-heredoc line, without tracking quotes, unless `ExecOptions.rawScript` is `true`. A quoted multiline argument loses its indentation: `python3 -c` bodies fail with `IndentationError`, and whitespace-sensitive literals are rewritten while the command exits 0 (#308).
-
-`createSandbox` in `packages/sandbox/src/sandbox-factory.ts` is the exec seam: it returns a `Bash` subclass that forces `rawScript: true` on every `exec`, including nested `bash -c` and `source`. Get the shell from `createSandbox`, pass options straight through, and never write `new Bash(` or `rawScript` in `packages/*/src`. `scripts/validate-sandbox-exec-seam.ts` fails `bun check` on either. Tests may build a raw `Bash` to probe just-bash itself, but a test that stands in for the production sandbox should build it with `createSandbox`.
-
 ### `.rejects.toThrow` on a timer-settled promise can pin `bun test` on Windows
 
 On Windows (Bun 1.4.5, verified on MSI; also seen on 1.4.0), `await expect(p).rejects.toThrow(...)` pins `bun test` at 100% CPU when a timer or microtask yield sits between creating `p` and calling the matcher, and `p` rejects later from a timer: timers stop firing, `--timeout` never trips, and the run has to be killed (#267). This five-line test reproduces it standalone:
@@ -257,7 +251,7 @@ Await the promise yourself and assert on the caught error: `try { await p } catc
 
 The same hang shows up on macOS when `p` rejects from a `MessageChannel` task instead of a timer. `@agentclientprotocol/sdk` 2.12.0 delivers JSON-RPC responses through `nextTask()` inside `Connection.receive()`, so `await expect(agentProxy.prompt(...)).rejects.toThrow(...)` in the ACP harness tests pinned the file until the run was killed. `packages/less/src/acp/__tests__/agent.test.ts` and `server-round4.test.ts` catch the rejection through a local `rejectionOf(promise)` helper instead; the ACP suite finishes in about 2s.
 
-### pino 10.4 crashes after any just-bash `exec()` under Bun
+### pino 10.4 crashes once `Error.prepareStackTrace` has been deleted under Bun
 
 `@bound/shared` pins `pino` at `10.3.1`. pino 10.4.0's `lib/caller.js` runs `util.getCallSites().slice(2).map(...)` on every `pino(...)` call. Bun 1.4.5's `getCallSites()` returns the formatted stack **string** instead of a `CallSite[]` once `Error.prepareStackTrace` has been deleted, and it keeps returning a string even after the original function is assigned back:
 
@@ -267,7 +261,7 @@ const p = Error.prepareStackTrace; delete (Error as { prepareStackTrace?: unknow
 console.log(Array.isArray(getCallSites())); // false on Bun 1.4.5: a string, so .slice(2).map is undefined
 ```
 
-One `bash.exec()` through just-bash 3.6.1 (with or without `defenseInDepth`, including the `createSandbox` shell) leaves the process in the same state: `Error.prepareStackTrace` still `===` the original native function, `getCallSites()` a string. The damage is process-wide, so the first `createLogger()` call after any sandbox command throws `TypeError: getCallSites().slice(2).map is not a function`. Restoring `Error.prepareStackTrace` does not repair it, so the only in-repo workaround is wrapping `node:util`'s `getCallSites`. Stay on `10.3.1`, which reads callers through `Error.prepareStackTrace` and never calls `getCallSites`, until Bun or pino fixes its side.
+Any code that deletes and restores `Error.prepareStackTrace` (just-bash, the sandbox shell Bound used before unkernel, did on every `exec()`) leaves the process in this state, and the damage is process-wide: the next `createLogger()` call throws `TypeError: getCallSites().slice(2).map is not a function`. Restoring `Error.prepareStackTrace` does not repair it. Stay on `10.3.1`, which reads callers through `Error.prepareStackTrace` and never calls `getCallSites`, until Bun or pino fixes its side.
 
 ## Bun's `child_process.spawn` never emits `'spawn'` for 4-fd stdio on Windows
 

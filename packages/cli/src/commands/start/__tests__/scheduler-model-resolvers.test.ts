@@ -125,13 +125,7 @@ describe("initScheduler — modelRouter-gated resolver closures", () => {
 	/** Boot the real scheduler with a non-null router; the resolver closures are
 	 *  built and handed to the Scheduler. */
 	function boot() {
-		const result = initScheduler(
-			appContext,
-			makeAgentLoopFactory(),
-			router,
-			{ bash: undefined },
-			null,
-		);
+		const result = initScheduler(appContext, makeAgentLoopFactory(), router, null);
 		schedulerHandle = result.schedulerHandle;
 		return result;
 	}
@@ -305,7 +299,7 @@ describe("initScheduler — modelRouter-gated resolver closures", () => {
 		let threw = false;
 		let result: ReturnType<typeof initScheduler> | null = null;
 		try {
-			result = initScheduler(appContext, makeAgentLoopFactory(), router, { bash: undefined }, null);
+			result = initScheduler(appContext, makeAgentLoopFactory(), router, null);
 		} catch {
 			threw = true;
 		} finally {
@@ -356,7 +350,6 @@ describe("initScheduler — platform resolver closures and scheduler-start catch
 			appContext,
 			makeAgentLoopFactory(),
 			null, // platform resolvers are gated on the registry, not the model router
-			{ bash: undefined },
 			registry,
 		);
 		schedulerHandle = result.schedulerHandle;
@@ -398,7 +391,7 @@ describe("initScheduler — platform resolver closures and scheduler-start catch
 		let threw = false;
 		let result: ReturnType<typeof initScheduler> | null = null;
 		try {
-			result = initScheduler(appContext, makeAgentLoopFactory(), null, { bash: undefined }, null);
+			result = initScheduler(appContext, makeAgentLoopFactory(), null, null);
 		} catch {
 			threw = true;
 		} finally {
@@ -503,13 +496,7 @@ describe("initScheduler — hintless tasks follow the configured cluster default
 	/** Run one task through a Scheduler built from the production resolver set. */
 	async function runWithProductionResolvers(): Promise<AgentLoopConfig> {
 		const configs: AgentLoopConfig[] = [];
-		const result = initScheduler(
-			appContext,
-			makeAgentLoopFactory(),
-			router,
-			{ bash: undefined },
-			null,
-		);
+		const result = initScheduler(appContext, makeAgentLoopFactory(), router, null);
 		stops.push(result.schedulerHandle);
 		const scheduler = new Scheduler(
 			appContext,

@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { ModelRouter } from "@bound/llm";
+import type { MountableFs } from "@bound/sandbox";
 import type { McpConfig, StatusForwardPayload, TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
-import type { MountableFs } from "just-bash";
 import type {
 	EmitToolCancel,
 	ForceSyncReconnect,

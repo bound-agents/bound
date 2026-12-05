@@ -15,10 +15,10 @@ import {
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
-import { type CommandContext, type CommandDefinition, createDefineCommands } from "@bound/sandbox";
+import type { CommandContext, CommandDefinition } from "@bound/sandbox";
 import { formatError, type Logger, type McpConfig } from "@bound/shared";
 
-/** The slice of `Sandbox.linuxExecutor` the MCP live-reload paths drive. */
+/** The slice of `Sandbox.executor` the MCP live-reload paths drive. */
 interface LinuxExecutorCommandSync {
 	syncCommands(definitions: CommandDefinition[], context: CommandContext): Promise<void>;
 }
@@ -30,15 +30,15 @@ interface LinuxExecutorCommandSync {
  * A warm VM picks the change up at once; a cold one links it at the next boot.
  */
 async function syncLinuxExecutorCommands(
-	linuxExecutor: LinuxExecutorCommandSync | null | undefined,
+	executor: LinuxExecutorCommandSync | null | undefined,
 	mcpCommands: CommandDefinition[],
 	remoteMcpCommands: CommandDefinition[],
 	commandContext: CommandContext,
 	logger: Logger,
 ): Promise<void> {
-	if (!linuxExecutor) return;
+	if (!executor) return;
 	try {
-		await linuxExecutor.syncCommands(
+		await executor.syncCommands(
 			[createWorkspoolCommand(), ...mcpCommands, ...remoteMcpCommands],
 			commandContext,
 		);
@@ -352,10 +352,10 @@ export interface McpReloadConfig {
 	mcpServerNames: Set<string>;
 	/** Confirm gates map — mutated in place. */
 	confirmGates: Map<string, string[]>;
-	/** The sandbox instance (for bash.registerCommand). */
+	/** The sandbox instance (its executor takes the live command set). */
 	// biome-ignore lint/suspicious/noExplicitAny: sandbox type is opaque from createSandbox
 	sandbox: any;
-	/** Command context for createDefineCommands. */
+	/** Command context the bridged commands run with. */
 	commandContext: CommandContext;
 	/** Previous MCP config for diffing. */
 	oldConfig: McpConfig;
@@ -400,10 +400,10 @@ export interface McpReconnectConfig {
 	mcpServerNames: Set<string>;
 	/** Confirm gates map — read for command regen. */
 	confirmGates: Map<string, string[]>;
-	/** The sandbox instance (for bash.registerCommand). */
+	/** The sandbox instance (its executor takes the live command set). */
 	// biome-ignore lint/suspicious/noExplicitAny: sandbox type is opaque from createSandbox
 	sandbox: any;
-	/** Command context for createDefineCommands. */
+	/** Command context the bridged commands run with. */
 	commandContext: CommandContext;
 	/** The server whose grant just resolved. */
 	serverName: string;
@@ -428,8 +428,8 @@ export interface McpReconnectConfig {
  * same post-connect refresh that {@link reloadMcpServers} Phase 3+4 does:
  *
  * - re-run connect/initialize for the parked client
- * - regenerate this host's MCP commands from the live client map and re-register
- *   them in the sandbox bash dispatch (registerCommand replaces by name)
+ * - regenerate this host's MCP commands from the live client map and sync them
+ *   onto the unkernel executor (syncCommands replaces the whole set)
  * - rebuild `appContext.commandRegistry` (the help system)
  * - rewrite `hosts.mcp_capabilities` / `mcp_tools` via updateHostMCPInfo
  *
@@ -474,21 +474,15 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 			}
 		}
 
-		// Regenerate commands from the full client map and re-register in bash.
+		// Regenerate commands from the full client map and re-sync the guest.
 		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
-		if (sandbox?.bash) {
-			const registeredCommands = createDefineCommands(mcpCommands, commandContext);
-			for (const cmd of registeredCommands) {
-				sandbox.bash.registerCommand(cmd);
-			}
-		}
 		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
 			appContext.db,
 			appContext.siteId,
 			mcpServerNames,
 		);
 		await syncLinuxExecutorCommands(
-			sandbox?.linuxExecutor,
+			sandbox?.executor,
 			mcpCommands,
 			remoteMcpCommands,
 			commandContext,
@@ -524,7 +518,7 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
  * Diffs old vs new config, then:
  * - Disconnects removed and changed servers
  * - Connects new and changed servers
- * - Re-registers bash commands for new/changed servers
+ * - Syncs the executor's host commands with the live MCP command set
  * - Updates setCommandRegistry (help system)
  * - Updates hosts.mcp_tools for relay routing
  *
@@ -636,18 +630,10 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		}
 	}
 
-	// Phase 3: Regenerate commands for new/changed servers and register in bash
+	// Phase 3: Rebuild the command registry for new/changed servers
 	if (result.added.length > 0 || result.changed.length > 0) {
 		// Generate commands from the full client map (includes all servers)
 		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
-
-		// Register each command in bash — registerCommand replaces by name
-		if (sandbox?.bash) {
-			const registeredCommands = createDefineCommands(mcpCommands, commandContext);
-			for (const cmd of registeredCommands) {
-				sandbox.bash.registerCommand(cmd);
-			}
-		}
 
 		// Rebuild command registry — MCP commands only (no built-in commands)
 		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
@@ -663,8 +649,8 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	}
 
 	// The unkernel guest's command set is replaced wholesale, so removals land
-	// too — not only the adds/changes Phase 3 re-registers in just-bash.
-	if (sandbox?.linuxExecutor) {
+	// too, not only the adds/changes Phase 3 records in the registry.
+	if (sandbox?.executor) {
 		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
 		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
 			appContext.db,
@@ -672,7 +658,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 			mcpServerNames,
 		);
 		await syncLinuxExecutorCommands(
-			sandbox.linuxExecutor,
+			sandbox.executor,
 			mcpCommands,
 			remoteMcpCommands,
 			commandContext,

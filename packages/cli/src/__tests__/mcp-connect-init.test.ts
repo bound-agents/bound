@@ -274,14 +274,20 @@ describe("reloadMcpServers — injected-client connect outcomes", () => {
 		} as unknown as AppContext;
 	}
 
-	it("adds a server via an injected succeeding client and registers its bash command", async () => {
+	it("adds a server via an injected succeeding client and syncs its command onto the executor", async () => {
 		const { reloadMcpServers } = await import("../commands/start/mcp");
 		const ctx = makeAppCtx();
 		const mcpClientsMap = new Map<string, MCPClient>();
 		const mcpServerNames = new Set<string>();
 		const confirmGates = new Map<string, string[]>();
 		const registered: string[] = [];
-		const sandbox = { bash: { registerCommand: (c: { name: string }) => registered.push(c.name) } };
+		const sandbox = {
+			executor: {
+				syncCommands: async (defs: Array<{ name: string }>) => {
+					registered.push(...defs.map((d) => d.name));
+				},
+			},
+		};
 
 		const newServer = { name: "added-srv", transport: "stdio", command: "x", confirm: ["danger"] };
 		const result = await reloadMcpServers({
@@ -305,6 +311,7 @@ describe("reloadMcpServers — injected-client connect outcomes", () => {
 		expect(result.added).toContain("added-srv");
 		expect(mcpClientsMap.has("added-srv")).toBe(true);
 		expect(confirmGates.get("added-srv")).toEqual(["danger"]);
+		expect(registered).toContain("added-srv");
 		(ctx.db as unknown as { close: () => void }).close();
 	});
 

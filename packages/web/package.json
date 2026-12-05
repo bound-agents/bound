@@ -16,12 +16,14 @@
 		"@bound/client": "workspace:*",
 		"@bound/core": "workspace:*",
 		"@bound/llm": "workspace:*",
+		"@bound/sandbox": "workspace:*",
 		"@bound/shared": "workspace:*",
 		"@bound/sync": "workspace:*",
 		"@modelcontextprotocol/client": "^2.4.0",
 		"@modelcontextprotocol/ext-apps": "^2.0.4",
 		"@modelcontextprotocol/node": "^2.1.2",
 		"@modelcontextprotocol/server": "^2.4.0",
+		"@opentelemetry/api": "^1.10.0",
 		"d3-scale": "^4.0.3",
 		"dompurify": "^3.5.0",
 		"fflate": "^0.8.3",
@@ -31,8 +33,7 @@
 		"marked-highlight": "^2.2.4",
 		"mermaid": "^12.4.0",
 		"shiki": "^4.6.0",
-		"zod": "^4.6.7",
-		"@opentelemetry/api": "^1.10.0"
+		"zod": "^4.6.7"
 	},
 	"devDependencies": {
 		"@sveltejs/vite-plugin-svelte": "^7.3.2",

@@ -2,8 +2,8 @@ import type Database from "bun:sqlite";
 import { findFileByPath, insertRow, softDelete, updateRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { err, ok, type Result } from "@bound/shared";
-import type { IFileSystem } from "just-bash";
 import { diffWorkspaceAsync } from "./cluster-fs";
+import type { IFileSystem } from "./vfs";
 
 export interface PersistResult {
 	changes: number;

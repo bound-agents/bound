@@ -54,8 +54,6 @@ export function initScheduler(
 	appContext: AppContext,
 	agentLoopFactory: AgentLoopFactory,
 	modelRouter: ModelRouter | null,
-	// biome-ignore lint/suspicious/noExplicitAny: sandbox type is opaque from @bound/sandbox createSandbox
-	sandbox: any,
 	platformMcpRegistry?: PlatformMcpRegistry | null,
 ): SchedulerResult {
 	try {
@@ -132,17 +130,12 @@ export function initScheduler(
 				: undefined,
 		};
 
-		const scheduler = new Scheduler(
-			appContext,
-			agentLoopFactory,
-			{
-				modelValidator: resolvers.modelValidator,
-				generateTitle: resolvers.generateTitle,
-				platformToolResolver: resolvers.platformToolResolver,
-				platformInstructionsResolver: resolvers.platformInstructionsResolver,
-			},
-			sandbox?.bash,
-		);
+		const scheduler = new Scheduler(appContext, agentLoopFactory, {
+			modelValidator: resolvers.modelValidator,
+			generateTitle: resolvers.generateTitle,
+			platformToolResolver: resolvers.platformToolResolver,
+			platformInstructionsResolver: resolvers.platformInstructionsResolver,
+		});
 		schedulerHandle = scheduler.start(30_000);
 		appContext.logger.info("[scheduler] Scheduler started (30s poll interval)");
 
