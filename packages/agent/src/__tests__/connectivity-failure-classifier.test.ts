@@ -15,7 +15,7 @@ describe("isConnectivityFailure (#67)", () => {
 			// relay-router.ts:90 — tool can't resolve to any reachable remote host
 			'Tool "github" not available on any remote host',
 			// relay-stream$.ts:291 — relay inference timed out across all hosts
-			"inference-relay.AC1.5: all 2 eligible host(s) timed out",
+			"Remote inference failed: all 2 eligible host(s) timed out",
 			// raw network failures surfaced by direct cloud (Bedrock/Anthropic) calls
 			"fetch failed",
 			"getaddrinfo ENOTFOUND bedrock-runtime.us-east-1.amazonaws.com",
