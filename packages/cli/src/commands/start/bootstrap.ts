@@ -1,6 +1,6 @@
 /**
  * Bootstrap phase: config loading, PID lockfile, AppContext creation,
- * Ed25519 keypair, user seeding, host registration, and crash recovery.
+ * ML-DSA-87 host keypair, user seeding, host registration, and crash recovery.
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -156,7 +156,7 @@ export async function initBootstrap(
 	});
 
 	// 0. If --reseed is set, back up the local database before wiping it.
-	// The keypair (host.key / host.pub) is preserved — only bound.db goes.
+	// The keypair (host.ml-dsa-87.key / .pub) is preserved — only bound.db goes.
 	if (args.reseed) {
 		const dbPath = join(dataDir, "bound.db");
 		const timestamp = new Date().toISOString().replace(/[:.]/g, "-");

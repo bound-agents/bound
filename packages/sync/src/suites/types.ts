@@ -26,16 +26,15 @@ export interface KemScheme {
 }
 
 /**
- * One sync crypto suite. `kem === null` marks a static-key suite whose session
- * key is derived per peer from the identity keys (ed25519-x25519); a suite with
- * a KEM runs the in-band mutual handshake and mints a fresh key per connection.
+ * One sync crypto suite: identity signatures mutually authenticate an in-band
+ * handshake whose KEM exchange mints a fresh session key per connection.
  * Adding a suite means implementing this interface and adding its id to
  * `CRYPTO_SUITE_IDS`.
  */
 export interface CryptoSuite {
 	readonly id: CryptoSuiteId;
 	readonly signature: SignatureScheme;
-	readonly kem: KemScheme | null;
+	readonly kem: KemScheme;
 	/** 16-hex-char key fingerprint for a host identity SPKI. */
 	fingerprint(spki: Uint8Array): string;
 	/** 32-hex-char site id derived from a freshly generated identity SPKI. */

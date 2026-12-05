@@ -65,7 +65,7 @@ localhost
 
 Any request whose `Host` header resolves to a hostname not in that list is rejected with `400 Bad Request` and the JSON body `{ "error": "Invalid Host header" }`. Requests with no `Host` header pass through unchanged.
 
-The middleware is mounted globally on the web app (`app.use("*", ...)`), so it runs for every route on this (web/API) server. Neither Ed25519-authenticated sync traffic nor webhook ingress is affected: both are served by a separate sync server (`createSyncServer`) on its own port (`/sync/ws` and `/webhook/:name`), which has its own binding and does not share this middleware.
+The middleware is mounted globally on the web app (`app.use("*", ...)`), so it runs for every route on this (web/API) server. Neither handshake-authenticated sync traffic nor webhook ingress is affected: both are served by a separate sync server (`createSyncServer`) on its own port (`/sync/ws` and `/webhook/:name`), which has its own binding and does not share this middleware.
 
 Host header validation is the primary mechanism that prevents the local API from being reachable by remote callers via DNS rebinding or forwarded proxies.
 
@@ -244,7 +244,7 @@ The `MetricsResponse` type is exported from `packages/web/src/server/routes/metr
 
 #### Webhook Ingress — `/webhook/:name`
 
-Webhook ingestion is **not** served by the web/API server (port 3001). External services deliver events to `POST /webhook/:name` on the **sync** server (port 3000, alongside `/sync/ws`); see [Webhook Ingress](#webhook-ingress) below for the full flow. The route lives there because the handler writes a `relay_inbox` row and emits on the same eventBus the scheduler listens to. Peer-to-peer relay traffic (Ed25519-signed sync) also runs on that server at `/sync/ws`.
+Webhook ingestion is **not** served by the web/API server (port 3001). External services deliver events to `POST /webhook/:name` on the **sync** server (port 3000, alongside `/sync/ws`); see [Webhook Ingress](#webhook-ingress) below for the full flow. The route lives there because the handler writes a `relay_inbox` row and emits on the same eventBus the scheduler listens to. Peer-to-peer relay traffic (ML-DSA-87-authenticated sync) also runs on that server at `/sync/ws`.
 
 #### Error Shape
 

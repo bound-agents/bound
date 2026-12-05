@@ -10,7 +10,6 @@ import {
 import type { KeyManager } from "./key-manager.js";
 import { DEFAULT_PARTIAL_WEDGE_THRESHOLD, PartialWedgeDetector } from "./partial-wedge.js";
 import { getPeerCursor, incrementSyncErrors, resetSyncErrors } from "./peer-cursor.js";
-import { signRequest } from "./signing.js";
 import { type HandshakeSpan, startWsHandshake } from "./telemetry.js";
 import type {
 	RelayAckPayload,
@@ -179,13 +178,9 @@ export class WsSyncClient {
 	}
 
 	/**
-	 * Establish WebSocket connection to hub with Ed25519 authentication.
-	 *
-	 * 1. Derive WS URL from hubUrl (https -> wss, http -> ws) + /sync/ws
-	 * 2. Sign upgrade request to get auth headers
-	 * 3. Get symmetric key from keyManager
-	 * 4. Create WebSocket with signed headers
-	 * 5. Set up event handlers (open, message, close, error)
+	 * Establish a WebSocket connection to the hub. The upgrade carries no auth
+	 * headers; once open the client sends HANDSHAKE_INIT and authenticates
+	 * in-band with the booted suite's identity key.
 	 */
 	async connect(): Promise<void> {
 		if (this.stopped) {
@@ -199,46 +194,24 @@ export class WsSyncClient {
 		try {
 			const { wsUrl } = this.deriveWsUrl(this.config.hubUrl);
 			const suite = this.config.keyManager.suite;
-			if (suite.kem) {
-				// Handshake suite: no upgrade headers; authenticate in-band once open.
-				this.symmetricKey = null;
-				this.handshakeBacklog = null;
-				const pending = await createHandshakeInit(
-					suite,
-					this.config.siteId,
-					this.config.hubSiteId,
-					this.config.privateKey,
-				);
-				this.pendingHandshake = pending;
-				const ws = new WebSocket(wsUrl);
-				this.ws = ws;
-				ws.binaryType = "nodebuffer" as BinaryType;
-				ws.onopen = () => {
-					if (this.ws === ws) ws.send(pending.frame);
-				};
-				ws.onmessage = (event) => this.handleMessage(event);
-				ws.onclose = () => this.handleClose();
-				ws.onerror = (event) => this.handleError(event);
-				this.startHandshakeTimer();
-				return;
-			}
-			const signedHeaders = await signRequest(
-				this.config.privateKey,
+			this.symmetricKey = null;
+			this.handshakeBacklog = null;
+			const pending = await createHandshakeInit(
+				suite,
 				this.config.siteId,
-				"GET",
-				"/sync/ws",
-				"",
+				this.config.hubSiteId,
+				this.config.privateKey,
 			);
-			this.symmetricKey = this.config.keyManager.getSymmetricKey(this.config.hubSiteId);
-			if (!this.symmetricKey)
-				throw new Error(`Symmetric key not found for hub ${this.config.hubSiteId}`);
-			// biome-ignore lint/suspicious/noExplicitAny: Bun WebSocket API requires any for non-standard options
-			this.ws = new WebSocket(wsUrl, { headers: signedHeaders } as any);
-			this.ws.binaryType = "nodebuffer" as BinaryType;
-			this.ws.onopen = () => this.handleOpen();
-			this.ws.onmessage = (event) => this.handleMessage(event);
-			this.ws.onclose = () => this.handleClose();
-			this.ws.onerror = (event) => this.handleError(event);
+			this.pendingHandshake = pending;
+			const ws = new WebSocket(wsUrl);
+			this.ws = ws;
+			ws.binaryType = "nodebuffer" as BinaryType;
+			ws.onopen = () => {
+				if (this.ws === ws) ws.send(pending.frame);
+			};
+			ws.onmessage = (event) => this.handleMessage(event);
+			ws.onclose = () => this.handleClose();
+			ws.onerror = (event) => this.handleError(event);
 			this.startHandshakeTimer();
 		} catch (error) {
 			this.config.logger?.error("WsSyncClient: failed to establish connection", {

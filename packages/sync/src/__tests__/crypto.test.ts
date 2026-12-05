@@ -1,16 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import {
-	deriveSiteId,
-	ensureKeypair,
-	exportPublicKey,
-	generateKeypair,
-	importPrivateKey,
-	importPublicKey,
-} from "../crypto";
+import { encodeKeyringPublicKey, ensureKeypair, loadKeypair, loadSuiteKeypair } from "../crypto";
 
 describe("crypto module", () => {
 	let testDataDir: string;
@@ -25,117 +18,73 @@ describe("crypto module", () => {
 		}
 	});
 
-	describe("exportPublicKey and importPublicKey", () => {
-		it("exports public key as base64-encoded SPKI with prefix", async () => {
-			const { publicKey } = await generateKeypair();
-			const encoded = await exportPublicKey(publicKey);
-			expect(encoded).toMatch(/^ed25519:.+$/);
-		});
-
-		it("reimports exported public key", async () => {
-			const { publicKey: original } = await generateKeypair();
-			const encoded = await exportPublicKey(original);
-			const reimported = await importPublicKey(encoded);
-			expect(reimported.type).toBe("public");
-			expect(reimported.algorithm.name).toBe("Ed25519");
-		});
-
-		it("rejects public key without prefix", async () => {
-			await expect(importPublicKey("no-prefix")).rejects.toThrow("Invalid public key format");
-		});
-	});
-
-	describe("importPrivateKey", () => {
-		it("reimports exported private key", async () => {
-			const { privateKey: original } = await generateKeypair();
-			const bytes = new Uint8Array(await crypto.subtle.exportKey("pkcs8", original));
-			const reimported = await importPrivateKey(bytes);
-			expect(reimported.type).toBe("private");
-			expect(reimported.algorithm.name).toBe("Ed25519");
-		});
-	});
-
-	describe("deriveSiteId", () => {
-		it("produces a 32-character hex string (16 bytes)", async () => {
-			const { publicKey } = await generateKeypair();
-			const siteId = await deriveSiteId(publicKey);
-			expect(siteId).toMatch(/^[0-9a-f]{32}$/);
-		});
-
-		it("is deterministic for the same key", async () => {
-			const { publicKey } = await generateKeypair();
-			const siteId1 = await deriveSiteId(publicKey);
-			const siteId2 = await deriveSiteId(publicKey);
-			expect(siteId1).toBe(siteId2);
-		});
-
-		it("differs for different keys", async () => {
-			const { publicKey: key1 } = await generateKeypair();
-			const { publicKey: key2 } = await generateKeypair();
-			const siteId1 = await deriveSiteId(key1);
-			const siteId2 = await deriveSiteId(key2);
-			expect(siteId1).not.toBe(siteId2);
-		});
-	});
-
 	describe("ensureKeypair", () => {
-		it("generates new keypair on first call", async () => {
+		it("generates an ML-DSA-87 keypair on first call", async () => {
 			const result = await ensureKeypair(testDataDir);
-			expect(result.publicKey).toBeDefined();
-			expect(result.privateKey).toBeDefined();
+			expect(result.algorithm).toBe("ml-dsa-87");
+			expect(result.publicKeySpki.length).toBe(2614);
 			expect(result.siteId).toMatch(/^[0-9a-f]{32}$/);
 		});
 
-		it("creates host.key and host.pub files", async () => {
+		it("writes host.ml-dsa-87.key / host.ml-dsa-87.pub and never host.key / host.pub", async () => {
 			await ensureKeypair(testDataDir);
-			const keyPath = join(testDataDir, "host.key");
-			const pubPath = join(testDataDir, "host.pub");
-			expect(existsSync(keyPath)).toBe(true);
-			expect(existsSync(pubPath)).toBe(true);
+			expect(existsSync(join(testDataDir, "host.ml-dsa-87.key"))).toBe(true);
+			expect(existsSync(join(testDataDir, "host.ml-dsa-87.pub"))).toBe(true);
+			expect(existsSync(join(testDataDir, "host.key"))).toBe(false);
+			expect(existsSync(join(testDataDir, "host.pub"))).toBe(false);
 		});
 
 		// Windows uses NTFS ACLs rather than unix mode bits; `statSync.mode` does not
-		// reflect actual access control on Windows and the chmod(0o600) in
-		// ensureKeypair has no real effect there. Skip on win32; the file's
-		// protection on Windows is the operator's responsibility to enforce via NTFS
-		// ACLs at the data directory level.
+		// reflect actual access control there.
 		it.skipIf(process.platform === "win32")(
-			"creates host.key with restrictive permissions (0600)",
+			"creates the private key with restrictive permissions (0600)",
 			async () => {
 				await ensureKeypair(testDataDir);
-				const keyPath = join(testDataDir, "host.key");
-				const stat = require("node:fs").statSync(keyPath);
-				const mode = stat.mode & 0o777;
+				const mode = statSync(join(testDataDir, "host.ml-dsa-87.key")).mode & 0o777;
 				expect(mode).toBe(0o600);
 			},
 		);
 
-		it("reuses existing keypair on second call", async () => {
+		it("reuses the existing keypair on second call", async () => {
 			const result1 = await ensureKeypair(testDataDir);
 			const result2 = await ensureKeypair(testDataDir);
-			expect(result1.siteId).toBe(result2.siteId);
-		});
-
-		it("derives the same site_id from reloaded keypair", async () => {
-			const { siteId: originalSiteId } = await ensureKeypair(testDataDir);
-			const { siteId: reloadedSiteId } = await ensureKeypair(testDataDir);
-			expect(originalSiteId).toBe(reloadedSiteId);
+			expect(result2.siteId).toBe(result1.siteId);
+			expect(encodeKeyringPublicKey(result2)).toBe(encodeKeyringPublicKey(result1));
 		});
 	});
 
-	describe("round-trip export/import", () => {
-		it("preserves keypair through export and reimport", async () => {
-			const { publicKey, privateKey } = await generateKeypair();
-			const originalSiteId = await deriveSiteId(publicKey);
+	describe("legacy host.key / host.pub", () => {
+		function writeLegacyFiles(): { key: Buffer; pub: string } {
+			mkdirSync(testDataDir, { recursive: true });
+			const key = Buffer.from("not-a-real-pkcs8-key");
+			const pub = "ed25519:bm90LWEtcmVhbC1rZXk=";
+			writeFileSync(join(testDataDir, "host.key"), key);
+			writeFileSync(join(testDataDir, "host.pub"), pub);
+			return { key, pub };
+		}
 
-			const pubEncoded = await exportPublicKey(publicKey);
-			const privBytes = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey));
+		it("loadKeypair ignores a legacy pair and reports no key", async () => {
+			writeLegacyFiles();
+			expect(await loadKeypair(testDataDir, "ml-dsa-87")).toBeNull();
+		});
 
-			const reimportedPub = await importPublicKey(pubEncoded);
-			await importPrivateKey(privBytes);
+		it("the boot suite keypair is the same whether host.key / host.pub are absent or present", async () => {
+			const absent = await loadSuiteKeypair(testDataDir, "mlkem1024-mldsa87");
+			const legacy = writeLegacyFiles();
+			const present = await loadSuiteKeypair(testDataDir, "mlkem1024-mldsa87");
+			expect(present.algorithm).toBe("ml-dsa-87");
+			expect(present.siteId).toBe(absent.siteId);
+			expect(encodeKeyringPublicKey(present)).toBe(encodeKeyringPublicKey(absent));
+			// The legacy files are neither read nor rewritten.
+			expect(readFileSync(join(testDataDir, "host.key"))).toEqual(legacy.key);
+			expect(readFileSync(join(testDataDir, "host.pub"), "utf-8")).toBe(legacy.pub);
+		});
 
-			const reimportedSiteId = await deriveSiteId(reimportedPub);
-			expect(originalSiteId).toBe(reimportedSiteId);
+		it("a host with only host.key / host.pub boots on a fresh ML-DSA-87 key", async () => {
+			writeLegacyFiles();
+			const kp = await loadSuiteKeypair(testDataDir, "mlkem1024-mldsa87");
+			expect(kp.algorithm).toBe("ml-dsa-87");
+			expect(existsSync(join(testDataDir, "host.ml-dsa-87.key"))).toBe(true);
 		});
 	});
 });

@@ -254,7 +254,6 @@ describe("hub send throw recovery (#305)", () => {
 		} as any;
 		const handlers = createWsHandlers({
 			connectionManager: new WsConnectionManager(),
-			keyring: { hosts: {} },
 			keyManager: {} as any,
 			wsTransport,
 			sendRetryMs: 5,
@@ -263,7 +262,13 @@ describe("hub send throw recovery (#305)", () => {
 		const delivered: string[] = [];
 		let throwNext = false;
 		const ws = {
-			data: { siteId: PEER, symmetricKey: key, fingerprint: "fp", sendState: "ready" },
+			data: {
+				siteId: PEER,
+				symmetricKey: key,
+				fingerprint: "fp",
+				sendState: "ready",
+				phase: "authenticated",
+			},
 			send: (frame: Uint8Array) => {
 				if (throwNext) {
 					throwNext = false;

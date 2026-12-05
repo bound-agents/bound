@@ -26,7 +26,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { ensureKeypair, exportPublicKey } from "@bound/sync";
+import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -103,8 +103,8 @@ describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () =
 		mkdirSync(spokeData, { recursive: true });
 		const hubKp = await ensureKeypair(hubData);
 		const spokeKp = await ensureKeypair(spokeData);
-		const hubPub = await exportPublicKey(hubKp.publicKey);
-		const spokePub = await exportPublicKey(spokeKp.publicKey);
+		const hubPub = encodeKeyringPublicKey(hubKp);
+		const spokePub = encodeKeyringPublicKey(spokeKp);
 
 		// Hub keyring lists both peers; hub sync.json has no hub URL → it IS the hub.
 		writeFileSync(
@@ -112,8 +112,8 @@ describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () =
 			`${JSON.stringify(
 				{
 					hosts: {
-						[hubKp.siteId]: { public_key: hubPub, url: "http://localhost:0" },
-						[spokeKp.siteId]: { public_key: spokePub, url: "http://localhost:0" },
+						[hubKp.siteId]: { public_keys: { "ml-dsa-87": hubPub }, url: "http://localhost:0" },
+						[spokeKp.siteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
 					},
 				},
 				null,
@@ -136,8 +136,8 @@ describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () =
 			`${JSON.stringify(
 				{
 					hosts: {
-						[hubKp.siteId]: { public_key: hubPub, url: hubSyncUrl },
-						[spokeKp.siteId]: { public_key: spokePub, url: "http://localhost:0" },
+						[hubKp.siteId]: { public_keys: { "ml-dsa-87": hubPub }, url: hubSyncUrl },
+						[spokeKp.siteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
 					},
 				},
 				null,

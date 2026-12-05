@@ -1,16 +1,8 @@
 import type { CryptoSuiteId, KeyringConfig, SignatureAlgorithm } from "@bound/shared";
 import { DEFAULT_CRYPTO_SUITE, resolveKeyringPublicKey } from "@bound/shared";
-import {
-	deriveSharedSecret,
-	ed25519ToX25519Private,
-	ed25519ToX25519Public,
-	extractRawEd25519Keys,
-} from "./encryption.js";
 import { type CryptoSuite, getCryptoSuite } from "./suites/index.js";
 
 interface PeerCrypto {
-	/** Static per-peer key (ed25519-x25519); null on handshake suites, whose keys are per connection. */
-	symmetricKey: Uint8Array | null;
 	fingerprint: string;
 	/** The peer's identity SPKI for the booted suite's signature algorithm. */
 	signingKeySpki: Uint8Array;
@@ -31,7 +23,6 @@ interface LocalKeypair {
  */
 export class KeyManager {
 	private readonly cryptoSuite: CryptoSuite;
-	private localX25519Priv: Uint8Array | null = null;
 	private localFingerprint: string | null = null;
 	private peers: Map<string, PeerCrypto> = new Map();
 	/** Per-peer pre-shared keys mixed into the handshake key schedule (#403). */
@@ -53,8 +44,7 @@ export class KeyManager {
 	/**
 	 * Initialize local key material, then load every keyring peer.
 	 * Throws when the local key or any peer key for the booted suite is missing
-	 * or malformed (caller treats this as FATAL per R-SE19). The handshake suite
-	 * never touches Ed25519 or X25519 material.
+	 * or malformed (caller treats this as FATAL per R-SE19).
 	 */
 	async init(keyring: KeyringConfig): Promise<void> {
 		const suite = this.cryptoSuite;
@@ -68,17 +58,9 @@ export class KeyManager {
 		const localSpki =
 			this.localKeypair.publicKeySpki ??
 			(await suite.signature.exportPublicKey(this.localKeypair.publicKey));
-		if (suite.kem === null) {
-			const { privRaw } = await extractRawEd25519Keys(this.localKeypair);
-			this.localX25519Priv = ed25519ToX25519Private(privRaw);
-		}
 		this.localFingerprint = suite.fingerprint(localSpki);
 
 		this.peers = this.buildPeers(keyring, new Map());
-	}
-
-	getSymmetricKey(siteId: string): Uint8Array | null {
-		return this.peers.get(siteId)?.symmetricKey ?? null;
 	}
 
 	getFingerprint(siteId: string): string | null {
@@ -177,14 +159,7 @@ export class KeyManager {
 				continue;
 			}
 
-			let symmetricKey: Uint8Array | null = null;
-			if (suite.kem === null) {
-				if (!this.localX25519Priv) throw new Error("KeyManager not initialized");
-				// SPKI for Ed25519 is a 12-byte header followed by the 32-byte point.
-				const peerX25519Pub = ed25519ToX25519Public(spki.slice(-32));
-				symmetricKey = deriveSharedSecret(this.localX25519Priv, peerX25519Pub);
-			}
-			peers.set(hostName, { symmetricKey, fingerprint, signingKeySpki: spki });
+			peers.set(hostName, { fingerprint, signingKeySpki: spki });
 		}
 		return peers;
 	}

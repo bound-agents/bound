@@ -1,7 +1,7 @@
 /**
  * Targeted coverage for `initRelay`'s R-SE19 fatal branch (relay.ts 134-141):
  * when a keyring declares peers but KeyManager initialization fails (a
- * malformed peer public key that cannot be mapped onto the X25519 curve), the
+ * peer public key that is not a valid ML-DSA-87 SPKI), the
  * daemon must NOT call process.exit — it rethrows a `FATAL:`-prefixed Error so
  * `startNode`'s top-level catch surfaces it as a catchable failure rather than
  * killing the in-process host. This is the one arm the fully-configured boot
@@ -13,7 +13,7 @@
  * env flag through a real `initRelay` call.
  *
  * Built on a real AppContext (temp config dir + in-process DB) and a real
- * Ed25519 keypair, so the KeyManager runs its genuine derivation path rather
+ * ML-DSA-87 keypair, so the KeyManager runs its genuine key-loading path rather
  * than a stub that merely returns what it was told.
  */
 
@@ -25,7 +25,7 @@ import type { MCPClient } from "@bound/agent";
 import { RelayProcessor, upsertWaiter } from "@bound/agent";
 import { type AppContext, createAppContext, markResolved, raiseChallenge } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { ensureKeypair, exportPublicKey } from "@bound/sync";
+import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
 import { runInit } from "../../init.js";
 import type { Keypair } from "../relay.js";
 import { initRelay } from "../relay.js";
@@ -60,14 +60,13 @@ describe("initRelay — KeyManager fatal branch and fs/plaintext wiring", () => 
 		return createAppContext(configDir, ":memory:");
 	}
 
-	it("rethrows a FATAL error (not process.exit) when a peer key fails X25519 derivation", async () => {
-		// A keyring with ≥1 peer whose public_key has the correct ed25519: prefix
-		// but a garbage 32-byte point. init() derives local keys fine, then throws
-		// in computePeerSecrets when it tries to map the bad point onto X25519.
-		const badPeerKey = `ed25519:${"A".repeat(59)}=`; // 44 decoded bytes, invalid curve point
+	it("rethrows a FATAL error (not process.exit) when a peer key is not an ML-DSA-87 SPKI", async () => {
+		// A keyring with ≥1 peer whose key is valid base64 but 44 bytes long.
+		// init() loads the local key fine, then rejects the peer's SPKI length.
+		const badPeerKey = `${"A".repeat(59)}=`; // 44 decoded bytes, not a 2614-byte SPKI
 		appContext = await buildContext({
 			hosts: {
-				"peer-site-id": { public_key: badPeerKey, url: "http://peer:0" },
+				"peer-site-id": { public_keys: { "ml-dsa-87": badPeerKey }, url: "http://peer:0" },
 			},
 		});
 
@@ -88,15 +87,15 @@ describe("initRelay — KeyManager fatal branch and fs/plaintext wiring", () => 
 	it("initializes a real KeyManager cleanly for a valid self+peer keyring", async () => {
 		// The success arm of the same block (123-133): a well-formed peer key
 		// derives a fingerprint and the relay result carries the live KeyManager.
-		const selfPub = await exportPublicKey(keypair.publicKey);
+		const selfPub = encodeKeyringPublicKey(keypair);
 		// A second real keypair for a genuine peer entry.
 		const peerDataDir = join(tempDir, "peer-data");
 		const peerKp = await ensureKeypair(peerDataDir);
-		const peerPub = await exportPublicKey(peerKp.publicKey);
+		const peerPub = encodeKeyringPublicKey(peerKp);
 		appContext = await buildContext({
 			hosts: {
-				[keypair.siteId]: { public_key: selfPub, url: "http://self:0" },
-				[peerKp.siteId]: { public_key: peerPub, url: "http://peer:0" },
+				[keypair.siteId]: { public_keys: { "ml-dsa-87": selfPub }, url: "http://self:0" },
+				[peerKp.siteId]: { public_keys: { "ml-dsa-87": peerPub }, url: "http://peer:0" },
 			},
 		});
 

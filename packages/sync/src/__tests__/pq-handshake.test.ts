@@ -94,10 +94,9 @@ describe("handshake protocol", () => {
 
 	it("rejects a mismatched suite id before signature work", async () => {
 		const { hosts, managers } = await mesh(2);
-		const ed = getCryptoSuite("ed25519-x25519");
-		// Forge an INIT carrying the wrong suite id by re-labelling a PQ one.
+		// Forge an INIT carrying an unknown suite id by re-labelling a PQ one.
 		const init = await createHandshakeInit(
-			{ ...pq, id: ed.id },
+			{ ...pq, id: "other-suite" as never },
 			hosts[1].siteId,
 			hosts[0].siteId,
 			hosts[1].privateKey,
@@ -331,7 +330,6 @@ async function startHub(opts: { handshakeTimeoutMs?: number; maxPendingHandshake
 	const connectionManager = new WsConnectionManager();
 	const handlers = createWsHandlers({
 		connectionManager,
-		keyring: net.keyring,
 		keyManager: net.managers[0],
 		wsTransport: recorder(hubCalls) as any,
 		handshakeTimeoutMs,

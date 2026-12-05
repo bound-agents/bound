@@ -135,7 +135,7 @@ export interface OAuthCallbackRelayWiring {
  * Spoke-relayed ChatGPT OAuth callback capture (#329). The session owner (the
  * host serving the web UI) asks a peer to bind 127.0.0.1:1455 over
  * `oauth_callback_listen`; the peer relays the caught callback back over
- * `oauth_callback_deliver`. Both kinds ride the Ed25519-authenticated durable
+ * `oauth_callback_deliver`. Both kinds ride the handshake-authenticated durable
  * work spool, so a capture host can only deliver to the owner that asked it
  * and the owner matches the delivering peer, the session, and the state.
  */

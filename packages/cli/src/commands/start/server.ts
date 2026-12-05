@@ -228,7 +228,7 @@ export function createMcpAppProxyRelay(
 /**
  * Build the cross-host route-health snapshot reader for Settings › Models and
  * the model picker. Asks `targetSiteId` for its own RouteHealth snapshot over the
- * `route_health` durable-work kind (Ed25519-authenticated sync transport; no
+ * `route_health` durable-work kind (handshake-authenticated sync transport; no
  * HTTP fetch to a peer URL) and awaits the `response:<requestId>` result within
  * `timeoutMs`. Throws on a routing error (target not `work_spool_capable`),
  * a remote error, a malformed snapshot, or expiry — the caller maps every throw

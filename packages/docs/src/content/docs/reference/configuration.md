@@ -668,7 +668,7 @@ Multi-host sync. Absent means single-host.
 | Field | Type | Meaning |
 |-------|------|---------|
 | `hub` | string (non-empty) | Reachable WebSocket URL of the hub this spoke syncs to. Absent on the hub itself. |
-| `crypto_suite` | `"ed25519-x25519"` \| `"mlkem1024-mldsa87"` | Sync authentication and encryption suite, default `ed25519-x25519`. Every host in the cluster must run the same suite. Read once at startup: a SIGHUP that changes it logs a warning and is ignored until restart. `mlkem1024-mldsa87` authenticates each connection with mutual ML-DSA-87 signatures and derives a per-connection key from an ephemeral ML-KEM-1024 exchange. It refuses to start unless `data/host.ml-dsa-87.key` exists (`boundctl keygen --alg ml-dsa-87`) and every keyring host lists a `public_keys.ml-dsa-87` key. |
+| `crypto_suite` | `"mlkem1024-mldsa87"` | Sync authentication and encryption suite. `mlkem1024-mldsa87` is the default and the only accepted value; any other value fails config validation. Read once at startup: a SIGHUP that changes it logs a warning and is ignored until restart. The suite authenticates each connection with mutual ML-DSA-87 signatures and derives a per-connection key from an ephemeral ML-KEM-1024 exchange. Startup refuses to run unless every keyring host lists a valid `public_keys.ml-dsa-87` key. |
 | `relay` | relay block | Inference-relay tuning (see below). |
 | `ws` | ws block | WebSocket sync tuning (see below). |
 
@@ -703,11 +703,11 @@ Multi-host sync. Absent means single-host.
 ## `keyring.js` / `keyring.json`
 
 Peer public keys and sync URLs for sync trust. The operator writes and maintains every
-entry. `bound start` generates the host's own Ed25519 keypair, `data/host.key` and
-`data/host.pub`, on first boot when either file is absent. Other algorithms are staged with
-`boundctl keygen --alg ml-dsa-87`, which writes `data/host.ml-dsa-87.key` (mode 0600) and
-`data/host.ml-dsa-87.pub` and prints the value for peers' keyrings; `boundctl pubkey --alg
-ml-dsa-87` prints it again. Neither `bound init`, `bound start`, nor the sync
+entry. `bound start` generates the host's own ML-DSA-87 keypair, `data/host.ml-dsa-87.key`
+(mode 0600) and `data/host.ml-dsa-87.pub`, on first boot when either file is absent, and reads
+no other key file: `data/host.key` and `data/host.pub` are ignored and can be deleted.
+`boundctl keygen --alg ml-dsa-87` generates the pair ahead of first boot and prints the value
+for peers' keyrings; `boundctl pubkey` prints it again. Neither `bound init`, `bound start`, nor the sync
 handshake writes `keyring.js` / `keyring.json`, and none of them adds, updates, or removes
 `keyring.json` entries. Before a spoke connects, add the hub's reachable URL and public key
 to the spoke's keyring. Add or repoint entries by hand when a host joins, moves, or rotates
@@ -716,12 +716,11 @@ its key. See the [multi-host guide](/bound/guides/multi-host/) for the setup pro
 | Field | Type | Meaning |
 |-------|------|---------|
 | `hosts` | map&lt;site-id, host&gt; | Each known host, keyed by its site id. |
-| `hosts.*.public_keys` | map&lt;`ed25519` \| `ml-dsa-87`, string&gt; | Base64 SPKI public keys by signature algorithm. At least one key is required. Bound reads only the key for the booted `crypto_suite`, so keys for another suite can be added ahead of a suite change and reloaded with SIGHUP without disturbing live sync. |
-| `hosts.*.public_key` | string | Single-key form `ed25519:<base64 SPKI>`, read as `public_keys.ed25519`. May sit alongside `public_keys` when the two Ed25519 values agree. |
+| `hosts.*.public_keys` | map&lt;`ml-dsa-87`, string&gt; | Base64 SPKI public key under `ml-dsa-87` (an optional `ml-dsa-87:` prefix is stripped). Required. Any other algorithm, including `ed25519`, fails validation, and so does the removed single-key `public_key` field; the error names the offending host. |
 | `hosts.*.url` | url | Sync endpoint. |
 
-A host's site id is fixed the first time it boots and stays the same when it rotates keys or
-switches `crypto_suite`, so its keyring entry keeps its key.
+A host's site id is fixed the first time it boots and stays the same when it rotates its key,
+so its keyring entry stays keyed by it.
 
 ---
 
@@ -755,14 +754,13 @@ rejects the handshake as `psk_mismatch`, closes with code 4009, and counts the f
 delete `data/host.psk`, run `boundctl keygen --psk` again, update `psk.json`, and send
 SIGHUP to both hosts: the hub drops every session whose key changed (code 4010) and the
 spoke reconnects under the new key. Key values never appear in logs, `boundctl
-sync-status`, or `hostinfo`. On `ed25519-x25519` pre-shared keys have no effect; Bound logs
-a warning when they are configured.
+sync-status`, or `hostinfo`.
 
 ```json
 {
   "hosts": {
     "3f9c0d5e8a1b4c7d9e2f6a0b1c3d5e7f": {
-      "public_keys": { "ed25519": "MCowBQYDK2VwAyEA...", "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." },
+      "public_keys": { "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." },
       "url": "https://hub.example.com"
     }
   }

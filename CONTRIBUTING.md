@@ -62,7 +62,7 @@ Top-level:
 packages/
   shared/       Types, events, Result<T,E>, Zod config schemas, HLC
   core/         SQLite schema, change-log outbox, relay CRUD
-  sync/         Ed25519 WS sync, XChaCha20 encryption, LWW/append reducers
+  sync/         ML-KEM/ML-DSA WS sync, XChaCha20 encryption, LWW/append reducers
   sandbox/      Virtual filesystem (InMemoryFs/ClusterFs), command framework
   llm/          Driver shims (Bedrock, OpenAI-compatible) over Vercel AI SDK
   loop/         Reusable loop contracts, stream parsing, retry/timeout utilities
@@ -225,7 +225,7 @@ See the git log for commit message style — concise, conventional-commits-ish (
 - [docs/gotchas.md](docs/gotchas.md) — full writeups of the common gotchas indexed above
 - [docs/design/architecture.md](docs/design/architecture.md) — package dep graph and data flow
 - [docs/design/core-infrastructure.md](docs/design/core-infrastructure.md) — schema, config, outbox internals
-- [docs/design/sync-protocol.md](docs/design/sync-protocol.md) — Ed25519, HLC, reducers, relay
+- [docs/design/sync-protocol.md](docs/design/sync-protocol.md) — ML-KEM/ML-DSA handshake, HLC, reducers, relay
 - [docs/design/agent-system.md](docs/design/agent-system.md) — agent loop, context pipeline, native tools
 - [docs/design/sandbox.md](docs/design/sandbox.md) — VFS, command framework, boundless filesystem sandbox
 - [docs/design/inference-backends.md](docs/design/inference-backends.md) — LLM driver shims, model routing

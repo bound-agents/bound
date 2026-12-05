@@ -54,7 +54,7 @@ restart for the subset of fields that support it.
 
 Two kinds of key material exist, and only one is generated:
 
-- **This host's Ed25519 keypair** (`data/host.key` / `data/host.pub`) — generated
+- **This host's ML-DSA-87 keypair** (`data/host.ml-dsa-87.key` / `data/host.ml-dsa-87.pub`) — generated
   by `bound start` on first boot when absent, and not something you edit.
 - **The peer keyring** (`config/keyring.js` / `config/keyring.json`) — a map of
   other hosts' public keys and sync URLs. The operator writes and maintains it.

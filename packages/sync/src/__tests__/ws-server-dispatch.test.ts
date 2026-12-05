@@ -10,13 +10,9 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import type { KeyringConfig } from "@bound/shared";
-import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto.js";
-import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
-import { signRequest } from "../signing.js";
 import { encodeFrame, WsMessageType } from "../ws-frames.js";
-import { authenticateWsUpgrade, createWsHandlers, WsConnectionManager } from "../ws-server.js";
+import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
@@ -73,101 +69,6 @@ describe("createWsHandlers — full-DB seed on open over a live socket", () => {
 	});
 });
 
-describe("authenticateWsUpgrade — key/fingerprint lookup failures", () => {
-	let spokeKp: Awaited<ReturnType<typeof generateKeypair>>;
-	let spokeSiteId: string;
-	let spokePub: string;
-	let keyManager: KeyManager;
-
-	beforeEach(async () => {
-		spokeKp = await generateKeypair();
-		spokeSiteId = await deriveSiteId(spokeKp.publicKey);
-		spokePub = await exportPublicKey(spokeKp.publicKey);
-		const hubKp = await generateKeypair();
-		const hubSiteId = await deriveSiteId(hubKp.publicKey);
-		keyManager = new KeyManager(hubKp, hubSiteId);
-		await keyManager.init({
-			hosts: { [spokeSiteId]: { public_key: spokePub, url: "http://localhost:3100" } },
-		});
-	});
-
-	async function signedRequest(): Promise<Request> {
-		const headers = await signRequest(spokeKp.privateKey, spokeSiteId, "GET", "/sync/ws", "");
-		return new Request("http://localhost:3000/sync/ws", { method: "GET", headers });
-	}
-
-	it("accepts a validly-signed upgrade and returns populated connection data", async () => {
-		const keyring: KeyringConfig = {
-			hosts: { [spokeSiteId]: { public_key: spokePub, url: "http://localhost:3100" } },
-		};
-		const result = await authenticateWsUpgrade(await signedRequest(), keyring, keyManager);
-		expect(result.ok).toBe(true);
-		if (result.ok) {
-			expect(result.value.siteId).toBe(spokeSiteId);
-			expect(result.value.symmetricKey.length).toBe(32);
-			expect(result.value.fingerprint).toMatch(/^[0-9a-f]{16}$/);
-		}
-	});
-
-	it("rejects (401) when the signature verifies but the symmetric key is absent", async () => {
-		// Keyring knows the spoke (signature verifies) but the KeyManager has no
-		// symmetric key for it — a fresh KeyManager that never ran init for the spoke.
-		const hubKp = await generateKeypair();
-		const emptyKm = new KeyManager(hubKp, await deriveSiteId(hubKp.publicKey));
-		await emptyKm.init({ hosts: {} });
-		const keyring: KeyringConfig = {
-			hosts: { [spokeSiteId]: { public_key: spokePub, url: "http://localhost:3100" } },
-		};
-		const result = await authenticateWsUpgrade(await signedRequest(), keyring, emptyKm);
-		expect(result.ok).toBe(false);
-		if (!result.ok) expect(result.error.status).toBe(401);
-	});
-
-	it("rejects (401) a replayed signature on the second presentation", async () => {
-		const keyring: KeyringConfig = {
-			hosts: { [spokeSiteId]: { public_key: spokePub, url: "http://localhost:3100" } },
-		};
-		const req = await signedRequest();
-		// Clone so both calls read the same signed headers (a Request body/headers are
-		// re-readable here since we only read headers).
-		const headers = new Headers(req.headers);
-		const mk = () => new Request("http://localhost:3000/sync/ws", { method: "GET", headers });
-		const first = await authenticateWsUpgrade(mk(), keyring, keyManager);
-		expect(first.ok).toBe(true);
-		// The replay guard (markUpgradeSignatureSeen) rejects the identical signature.
-		const second = await authenticateWsUpgrade(mk(), keyring, keyManager);
-		expect(second.ok).toBe(false);
-		if (!second.ok) expect(second.error.status).toBe(401);
-	});
-
-	it("rejects (401) when the signature does not verify against the keyring", async () => {
-		// A keyring that does NOT know the spoke: verifyRequest fails, driving the
-		// signature-verification-failure branch (401, non-stale).
-		const keyring: KeyringConfig = { hosts: {} };
-		const result = await authenticateWsUpgrade(await signedRequest(), keyring, keyManager);
-		expect(result.ok).toBe(false);
-		if (!result.ok) expect(result.error.status).toBe(401);
-	});
-
-	it("rejects (401) when the fingerprint is absent despite a present symmetric key", async () => {
-		// A KeyManager whose getFingerprint returns null for the spoke drives the
-		// fingerprint-absent branch (line 126-130) after the symmetric-key lookup passes.
-		const keyring: KeyringConfig = {
-			hosts: { [spokeSiteId]: { public_key: spokePub, url: "http://localhost:3100" } },
-		};
-		const km = keyManager as unknown as { getFingerprint(id: string): string | null };
-		const realFingerprint = km.getFingerprint.bind(km);
-		km.getFingerprint = () => null;
-		try {
-			const result = await authenticateWsUpgrade(await signedRequest(), keyring, keyManager);
-			expect(result.ok).toBe(false);
-			if (!result.ok) expect(result.error.status).toBe(401);
-		} finally {
-			km.getFingerprint = realFingerprint;
-		}
-	});
-});
-
 describe("createWsHandlers — message() dispatch routing for every transport frame type", () => {
 	// Drives each dispatch branch in message() by feeding a validly-encoded frame
 	// of each type through a capturing transport. Covers the RELAY_ACK /
@@ -200,7 +101,6 @@ describe("createWsHandlers — message() dispatch routing for every transport fr
 		} as Any;
 		const handlers = createWsHandlers({
 			connectionManager: manager,
-			keyring: { hosts: {} },
 			keyManager: {} as Any,
 			wsTransport,
 		});
@@ -212,6 +112,7 @@ describe("createWsHandlers — message() dispatch routing for every transport fr
 			siteId: "dispatch-peer",
 			symmetricKey: symKey,
 			sendState: "ready" as "ready" | "pressured",
+			phase: "authenticated" as const,
 		};
 		const closed: Array<{ code: number }> = [];
 		const ws = {

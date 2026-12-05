@@ -1,14 +1,29 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { KeyringConfig, Logger } from "@bound/shared";
-import { deriveSiteId, exportPublicKey, generateKeypair } from "../crypto.js";
+import { encodeKeyringPublicKey, generateHostKeypair, type HostKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
 import { encodeFrame, WsMessageType } from "../ws-frames.js";
+import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
+
+const testKeyDirs: string[] = [];
+/** A fresh ML-DSA-87 host keypair in its own temp data dir. */
+async function testKeypair(): Promise<HostKeypair> {
+	const dir = mkdtempSync(join(tmpdir(), "bound-sync-kp-"));
+	testKeyDirs.push(dir);
+	return generateHostKeypair(dir, "ml-dsa-87");
+}
+afterAll(() => {
+	for (const dir of testKeyDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe("WsSyncClient", () => {
-	let hubKeypair: { publicKey: CryptoKey; privateKey: CryptoKey };
-	let spokeKeypair: { publicKey: CryptoKey; privateKey: CryptoKey };
+	let hubKeypair: HostKeypair;
+	let spokeKeypair: HostKeypair;
 
 	let hubSiteId: string;
 	let spokeSiteId: string;
@@ -25,22 +40,22 @@ describe("WsSyncClient", () => {
 
 	beforeEach(async () => {
 		// Generate keypairs
-		hubKeypair = await generateKeypair();
-		spokeKeypair = await generateKeypair();
+		hubKeypair = await testKeypair();
+		spokeKeypair = await testKeypair();
 
 		// Derive site IDs
-		hubSiteId = await deriveSiteId(hubKeypair.publicKey);
-		spokeSiteId = await deriveSiteId(spokeKeypair.publicKey);
+		hubSiteId = hubKeypair.siteId;
+		spokeSiteId = spokeKeypair.siteId;
 
 		// Export public keys
-		hubPubKey = await exportPublicKey(hubKeypair.publicKey);
-		spokePubKey = await exportPublicKey(spokeKeypair.publicKey);
+		hubPubKey = encodeKeyringPublicKey(hubKeypair);
+		spokePubKey = encodeKeyringPublicKey(spokeKeypair);
 
 		// Create keyring
 		keyring = {
 			hosts: {
-				[hubSiteId]: { public_key: hubPubKey, url: "http://localhost:3000" },
-				[spokeSiteId]: { public_key: spokePubKey, url: "http://localhost:3100" },
+				[hubSiteId]: { public_keys: { "ml-dsa-87": hubPubKey }, url: "http://localhost:3000" },
+				[spokeSiteId]: { public_keys: { "ml-dsa-87": spokePubKey }, url: "http://localhost:3100" },
 			},
 		};
 
@@ -114,16 +129,19 @@ describe("WsSyncClient", () => {
 			expect(client).toBeTruthy();
 		});
 
-		it("does not crash when symmetric key is missing", async () => {
+		it("does not crash when the hub keyring lacks this spoke", async () => {
 			// Create a hub keyring without the spoke
-			const otherKeypair = await generateKeypair();
-			const otherSiteId = await deriveSiteId(otherKeypair.publicKey);
-			const otherPubKey = await exportPublicKey(otherKeypair.publicKey);
+			const otherKeypair = await testKeypair();
+			const otherSiteId = otherKeypair.siteId;
+			const otherPubKey = encodeKeyringPublicKey(otherKeypair);
 
 			const otherKeyManager = new KeyManager(otherKeypair, otherSiteId);
 			const missingKeyring: KeyringConfig = {
 				hosts: {
-					[otherSiteId]: { public_key: otherPubKey, url: "http://localhost:3000" },
+					[otherSiteId]: {
+						public_keys: { "ml-dsa-87": otherPubKey },
+						url: "http://localhost:3000",
+					},
 					// Spoke NOT included
 				},
 			};
@@ -133,7 +151,7 @@ describe("WsSyncClient", () => {
 				hubUrl: "http://localhost:3000",
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
-				keyManager: otherKeyManager, // KeyManager without shared key for hub
+				keyManager: otherKeyManager, // KeyManager that does not know the spoke
 				hubSiteId: otherSiteId,
 				reconnectMaxInterval: 1,
 			});
@@ -1212,11 +1230,11 @@ describe("WsSyncClient", () => {
 		it("records a sync error when connect() throws before a socket exists", async () => {
 			const db = makeSyncStateDb();
 
-			// hubKeyManager has no symmetric key for hubSiteId (self is skipped),
-			// so connect() throws synchronously inside its try block.
+			// A public key cannot sign HANDSHAKE_INIT, so connect() throws inside
+			// its try block before any socket exists.
 			const client = new WsSyncClient({
 				hubUrl: "http://localhost:59997",
-				privateKey: spokeKeypair.privateKey,
+				privateKey: spokeKeypair.publicKey,
 				siteId: spokeSiteId,
 				keyManager: hubKeyManager,
 				hubSiteId,
@@ -1240,13 +1258,17 @@ describe("WsSyncClient", () => {
 			const db = makeSyncStateDb();
 			db.run("INSERT INTO sync_state (peer_site_id, sync_errors) VALUES (?, 7)", [hubSiteId]);
 
+			// A real handshake hub: the client only counts as connected once
+			// HANDSHAKE_RESPONSE verifies.
+			const hubHandlers = createWsHandlers({
+				connectionManager: new WsConnectionManager(),
+				keyManager: hubKeyManager,
+			});
 			const server = Bun.serve({
 				port: 0,
-				fetch(req, srv) {
-					if (srv.upgrade(req)) return undefined;
-					return new Response("expected websocket", { status: 400 });
-				},
-				websocket: { message() {}, open() {}, close() {} },
+				fetch: async (req, srv) =>
+					(await hubHandlers.handleUpgrade(req, srv)) ?? new Response("upgraded"),
+				websocket: hubHandlers.websocket,
 			});
 			servers.push(server);
 

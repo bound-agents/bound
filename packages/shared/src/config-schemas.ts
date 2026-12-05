@@ -651,18 +651,19 @@ export type WsConfig = z.infer<typeof wsSchema>;
 /**
  * Sync crypto suites. The booted suite is latched at startup: every host in a
  * cluster runs the same suite, and changing it requires a restart.
+ * `mlkem1024-mldsa87` is the only suite; any other `crypto_suite` value is
+ * rejected at config load.
  */
-export const CRYPTO_SUITE_IDS = ["ed25519-x25519", "mlkem1024-mldsa87"] as const;
+export const CRYPTO_SUITE_IDS = ["mlkem1024-mldsa87"] as const;
 export type CryptoSuiteId = (typeof CRYPTO_SUITE_IDS)[number];
-export const DEFAULT_CRYPTO_SUITE: CryptoSuiteId = "ed25519-x25519";
+export const DEFAULT_CRYPTO_SUITE: CryptoSuiteId = "mlkem1024-mldsa87";
 
 /** Host identity signature algorithms, the key names of `keyring.hosts.*.public_keys`. */
-export const SIGNATURE_ALGORITHMS = ["ed25519", "ml-dsa-87"] as const;
+export const SIGNATURE_ALGORITHMS = ["ml-dsa-87"] as const;
 export type SignatureAlgorithm = (typeof SIGNATURE_ALGORITHMS)[number];
 
 /** The identity signature algorithm each crypto suite authenticates with. */
 export const SUITE_SIGNATURE_ALGORITHM: Record<CryptoSuiteId, SignatureAlgorithm> = {
-	"ed25519-x25519": "ed25519",
 	"mlkem1024-mldsa87": "ml-dsa-87",
 };
 
@@ -686,75 +687,80 @@ function normalizeKeyValue(alg: string, value: string): string | null {
 	return BASE64_REGEX.test(bare) ? bare : null;
 }
 
-const keyringHostSchema = z
+/**
+ * Raw keyring host shape. `public_keys` is parsed loosely here so the
+ * keyring-level transform can reject unsupported algorithms (and the removed
+ * `public_key` string form) with the offending host named in the message.
+ */
+const rawKeyringHostSchema = z
 	.object({
-		/** Legacy single Ed25519 key, `ed25519:<base64 SPKI>`. Normalized into `public_keys.ed25519`. */
-		public_key: z.string().min(1).optional(),
 		/** Base64 SPKI public keys by signature algorithm. */
-		public_keys: z.partialRecord(z.enum(SIGNATURE_ALGORITHMS), z.string().min(1)).optional(),
+		public_keys: z.record(z.string(), z.string()).optional(),
 		url: z.string().url(),
 	})
-	.strict()
-	.transform((host, ctx) => {
-		const publicKeys: Partial<Record<SignatureAlgorithm, string>> = {};
-		if (host.public_key !== undefined) {
-			if (!host.public_key.startsWith("ed25519:")) {
-				ctx.addIssue({
-					code: "custom",
-					path: ["public_key"],
-					message: "public_key must be 'ed25519:<base64 SPKI>'",
-				});
-				return z.NEVER;
-			}
-			const legacy = normalizeKeyValue("ed25519", host.public_key);
-			if (!legacy) {
-				ctx.addIssue({
-					code: "custom",
-					path: ["public_key"],
-					message: "public_key is not valid base64",
-				});
-				return z.NEVER;
-			}
-			publicKeys.ed25519 = legacy;
-		}
-		for (const [alg, value] of Object.entries(host.public_keys ?? {})) {
-			if (value === undefined) continue;
-			const normalized = normalizeKeyValue(alg, value);
-			if (!normalized) {
-				ctx.addIssue({
-					code: "custom",
-					path: ["public_keys", alg],
-					message: `public_keys.${alg} is not valid base64`,
-				});
-				return z.NEVER;
-			}
-			const existing = publicKeys[alg as SignatureAlgorithm];
-			if (existing !== undefined && existing !== normalized) {
-				ctx.addIssue({
-					code: "custom",
-					path: ["public_keys", alg],
-					message: `public_keys.${alg} conflicts with public_key`,
-				});
-				return z.NEVER;
-			}
-			publicKeys[alg as SignatureAlgorithm] = normalized;
-		}
-		if (Object.keys(publicKeys).length === 0) {
-			ctx.addIssue({
-				code: "custom",
-				path: ["public_keys"],
-				message: "each keyring host needs public_keys (or the legacy public_key)",
-			});
-			return z.NEVER;
-		}
-		return { public_keys: publicKeys, url: host.url };
-	});
+	.catchall(z.unknown());
+
+type KeyringHost = { public_keys: Partial<Record<SignatureAlgorithm, string>>; url: string };
 
 export const keyringSchema = z
 	.object({
-		hosts: z.record(z.string(), keyringHostSchema),
+		hosts: z.record(z.string(), rawKeyringHostSchema),
 	})
-	.strict();
+	.strict()
+	.transform((keyring, ctx) => {
+		const hosts: Record<string, KeyringHost> = {};
+		let failed = false;
+		const fail = (path: (string | number)[], message: string): void => {
+			ctx.addIssue({ code: "custom", path, message });
+			failed = true;
+		};
+		for (const [hostName, host] of Object.entries(keyring.hosts)) {
+			const base = ["hosts", hostName];
+			const { public_keys: rawKeys, url, ...extra } = host;
+			let hostFailed = false;
+			for (const key of Object.keys(extra)) {
+				if (key === "public_key") {
+					fail(
+						[...base, key],
+						`keyring host '${hostName}': the legacy public_key field is no longer supported; list the host's ML-DSA-87 key under public_keys."ml-dsa-87"`,
+					);
+				} else {
+					fail([...base, key], `keyring host '${hostName}': unrecognized key '${key}'`);
+				}
+				hostFailed = true;
+			}
+			const publicKeys: Partial<Record<SignatureAlgorithm, string>> = {};
+			for (const [alg, value] of Object.entries(rawKeys ?? {})) {
+				if (!(SIGNATURE_ALGORITHMS as readonly string[]).includes(alg)) {
+					fail(
+						[...base, "public_keys", alg],
+						`keyring host '${hostName}': unsupported public_keys algorithm '${alg}' (supported: ${SIGNATURE_ALGORITHMS.join(", ")})`,
+					);
+					hostFailed = true;
+					continue;
+				}
+				const normalized = value.length > 0 ? normalizeKeyValue(alg, value) : null;
+				if (!normalized) {
+					fail(
+						[...base, "public_keys", alg],
+						`keyring host '${hostName}': public_keys.${alg} is not valid base64`,
+					);
+					hostFailed = true;
+					continue;
+				}
+				publicKeys[alg as SignatureAlgorithm] = normalized;
+			}
+			if (!hostFailed && Object.keys(publicKeys).length === 0) {
+				fail(
+					[...base, "public_keys"],
+					`keyring host '${hostName}' needs public_keys with an ML-DSA-87 ("ml-dsa-87") key`,
+				);
+			}
+			hosts[hostName] = { public_keys: publicKeys, url };
+		}
+		if (failed) return z.NEVER;
+		return { hosts };
+	});
 
 export type KeyringConfig = z.infer<typeof keyringSchema>;
 
@@ -785,21 +791,13 @@ export const pskSchema = z
 
 export type PskConfig = z.infer<typeof pskSchema>;
 
-/**
- * The base64 SPKI public key a keyring host advertises for `alg`, or null.
- * Accepts both the normalized `public_keys` map and the legacy
- * `public_key: "ed25519:<b64>"` shape (unparsed fixtures and pre-parse callers).
- */
+/** The base64 SPKI public key a keyring host advertises for `alg`, or null. */
 export function resolveKeyringPublicKey(
-	host: { public_key?: string; public_keys?: Partial<Record<string, string>> },
+	host: { public_keys?: Partial<Record<string, string>> },
 	alg: SignatureAlgorithm,
 ): string | null {
 	const fromMap = host.public_keys?.[alg];
-	if (fromMap) return normalizeKeyValue(alg, fromMap);
-	if (alg === "ed25519" && host.public_key?.startsWith("ed25519:")) {
-		return normalizeKeyValue("ed25519", host.public_key);
-	}
-	return null;
+	return fromMap ? normalizeKeyValue(alg, fromMap) : null;
 }
 
 const mcpServerBaseSchema = z.object({

@@ -1,4 +1,9 @@
-import { SIGNATURE_ALGORITHMS, type SignatureAlgorithm } from "@bound/shared";
+import {
+	DEFAULT_CRYPTO_SUITE,
+	SIGNATURE_ALGORITHMS,
+	type SignatureAlgorithm,
+	SUITE_SIGNATURE_ALGORITHM,
+} from "@bound/shared";
 import {
 	encodeKeyringPublicKey,
 	generateHostKeypair,
@@ -9,7 +14,7 @@ import {
 import { resolveDataDir } from "../lib/db";
 
 export interface KeygenArgs {
-	/** Signature algorithm to generate (default ed25519). */
+	/** Signature algorithm to generate (default ml-dsa-87). */
 	alg?: string;
 	/** Generate the spoke's sync pre-shared key (`host.psk`) instead of a keypair. */
 	psk?: boolean;
@@ -17,7 +22,7 @@ export interface KeygenArgs {
 }
 
 function parseAlgorithm(alg: string | undefined): SignatureAlgorithm {
-	const value = alg ?? "ed25519";
+	const value = alg ?? SUITE_SIGNATURE_ALGORITHM[DEFAULT_CRYPTO_SUITE];
 	if (!(SIGNATURE_ALGORITHMS as readonly string[]).includes(value)) {
 		throw new Error(
 			`Unknown --alg '${value}'. Supported algorithms: ${SIGNATURE_ALGORITHMS.join(", ")}`,
@@ -34,10 +39,9 @@ function printKeyringEntry(alg: SignatureAlgorithm, publicKey: string): void {
 /**
  * With `psk`, generate the spoke's 32-byte sync pre-shared key
  * (`<data_dir>/host.psk`, mode 0600) and print it once for the hub's psk.json.
- * Otherwise stage a host identity keypair for `alg` (`host.<alg>.key` / `host.<alg>.pub`,
- * or the legacy `host.key` / `host.pub` for ed25519) without touching the
- * running suite, then print the base64 SPKI for peers' keyrings. Refuses to
- * overwrite an existing keypair.
+ * Otherwise stage a host identity keypair for `alg` (`host.<alg>.key` /
+ * `host.<alg>.pub`) without touching the running process, then print the
+ * base64 SPKI for peers' keyrings. Refuses to overwrite an existing keypair.
  */
 export async function runKeygen(args: KeygenArgs): Promise<void> {
 	const dataDir = resolveDataDir(args.configDir);

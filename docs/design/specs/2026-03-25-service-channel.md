@@ -342,7 +342,7 @@ When the hub receives a relay message — request or response, single or streami
 
 **Decision rule:** The hub attempts eager push for EVERY relay message whose target spoke has `reachable = true` in the hub's per-spoke reachability table. If the push succeeds, the message is still delivered via the RELAY phase on the next sync as a redundant path (inbox dedup handles it). If the push fails, the message is delivered ONLY via sync. Eager push is additive — it never replaces sync delivery, only races it.
 
-**Eager push endpoint:** Each host exposes `POST /api/relay-deliver` — accepts relay messages, inserts them into the local `relay_inbox`. Authenticated with Ed25519 (§8.4). Accepts ONLY messages from the current hub (verified by checking the signer's site_id).
+**Eager push endpoint:** Each host exposes `POST /api/relay-deliver` — accepts relay messages, inserts them into the local `relay_inbox`. Authenticated with the ML-DSA-87 keyring (§8.4). Accepts ONLY messages from the current hub (verified by checking the signer's site_id).
 
 **Streaming delivery:** For active inference streams, the target host flushes buffered chunks every 200ms (or at 4KB) regardless of transport tier. Each flush produces a `stream_chunk` relay message in the target's outbox. The hub eagerly pushes each chunk to the requester if addressable, giving ~200ms delivery granularity. For non-addressable requesters, chunks accumulate in the hub's outbox and are delivered in batch on the requester's next sync pull.
 
@@ -1174,7 +1174,7 @@ query "SELECT peer, kind, SUM(expired) AS expired, COUNT(*) AS total
 | §5.8 `hosts` | Add `platforms TEXT` column (LWW, JSON array of configured platform names). |
 | §5.10 `cluster_config` | Add `platform_leader:{platform}` keys (§3.10). |
 | §7.6 Per-Host Tool Availability | Simplify to two tiers: LOCAL and REMOTE. `help` output shows "(via relay)" for all remote tools. |
-| §7.7 Security | Replace proxy auth language with: "Relay messages are exchanged within Ed25519-authenticated sync connections. The hub validates that `target_site_id` values correspond to keyring-listed hosts. The eager push endpoint accepts messages only from the current hub." |
+| §7.7 Security | Replace proxy auth language with: "Relay messages are exchanged within ML-DSA-87-authenticated sync connections. The hub validates that `target_site_id` values correspond to keyring-listed hosts. The eager push endpoint accepts messages only from the current hub." |
 | §4.3 ClusterFs — Cache warming | Replace "the MCP proxy channel" with "the relay channel." Globs exceeding the payload limit are split per-file by the target. |
 | §8.3 Event Exchange Protocol | Add Phase 4 (RELAY) per §3.4 of this RFC. |
 | §8.5 Hub Migration | `boundctl set-hub` gains a relay drain phase (§6.9 of this RFC). Phase 1 drains the old hub's relay outbox before phase 2 propagates the hub change. The `--wait` flag now covers both drain completion and spoke convergence. The `boundctl drain` command also waits for the relay outbox to empty before declaring safe-to-shutdown. |

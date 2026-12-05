@@ -14,7 +14,7 @@ One host acts as the hub. Each spoke maintains a WebSocket sync connection to th
 spokes do not synchronize directly with one another. The hub forwards replicated changes while
 any host can still run loops, inference, or tools.
 
-Each host has an Ed25519 identity. A signed handshake establishes host identity, and sync
+Each host has an ML-DSA-87 identity. A signed handshake establishes host identity, and sync
 frames use XChaCha20-Poly1305 encryption. These transport protections are one part of the
 cluster boundary. See [Security boundaries](/bound/concepts/security-boundaries/) for the
 broader trust model.

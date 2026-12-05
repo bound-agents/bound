@@ -17,7 +17,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { ensureKeypair, exportPublicKey } from "@bound/sync";
+import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -80,8 +80,8 @@ describe("bound start — hub + spoke in one process", () => {
 		const spokeKp = await ensureKeypair(spokeData);
 		hubSiteId = hubKp.siteId;
 		spokeSiteId = spokeKp.siteId;
-		const hubPub = await exportPublicKey(hubKp.publicKey);
-		const spokePub = await exportPublicKey(spokeKp.publicKey);
+		const hubPub = encodeKeyringPublicKey(hubKp);
+		const spokePub = encodeKeyringPublicKey(spokeKp);
 
 		// Hub model_backends → fake server; spoke has NO local backend so inference
 		// must route to the hub (exercises the relay path).
@@ -116,8 +116,8 @@ describe("bound start — hub + spoke in one process", () => {
 		const hubWsHost = "localhost";
 		const hubKeyring = {
 			hosts: {
-				[hubSiteId]: { public_key: hubPub, url: "http://localhost:0" },
-				[spokeSiteId]: { public_key: spokePub, url: "http://localhost:0" },
+				[hubSiteId]: { public_keys: { "ml-dsa-87": hubPub }, url: "http://localhost:0" },
+				[spokeSiteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
 			},
 		};
 		writeFileSync(join(hubConfigDir, "keyring.json"), `${JSON.stringify(hubKeyring, null, 2)}\n`);
@@ -136,8 +136,8 @@ describe("bound start — hub + spoke in one process", () => {
 		// spoke dials it) and sync.json pointing at the hub.
 		const spokeKeyring = {
 			hosts: {
-				[hubSiteId]: { public_key: hubPub, url: hubSyncUrl },
-				[spokeSiteId]: { public_key: spokePub, url: "http://localhost:0" },
+				[hubSiteId]: { public_keys: { "ml-dsa-87": hubPub }, url: hubSyncUrl },
+				[spokeSiteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
 			},
 		};
 		writeFileSync(

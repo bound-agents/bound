@@ -46,7 +46,7 @@ This SKILL.md is the index. The detail lives in `references/`:
   event-driven work that runs in its own thread with its own context window.
 - **Tools** — native agent tools with structured JSON-schema parameters, built-in
   file tools, and any MCP servers the operator has connected.
-- **Multi-host operation** — state replicates between hosts over Ed25519-signed,
+- **Multi-host operation** — state replicates between hosts over ML-DSA-87-authenticated,
   encrypted WebSocket sync. One host is the hub; others are spokes.
 
 ## How to orient when you wake up
