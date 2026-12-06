@@ -221,10 +221,40 @@ interface FallbackAttribution {
 	}>;
 }
 
-/** A turn counts as substituted when it ran on a model other than requested. */
+/**
+ * A turn counts as substituted when it ran on a model other than requested.
+ * Compares the RAW `model_id`: `substituted_from` is a logical model name and
+ * is only stamped when the served logical model differs, so the raw column
+ * keeps excluding no-op stamps (`substituted_from === model_id`).
+ */
 const SUBSTITUTED_PREDICATE = "substituted_from IS NOT NULL AND substituted_from != model_id";
 const ALL_TOKENS_SQL =
 	"tokens_in + tokens_out + COALESCE(tokens_cache_read, 0) + COALESCE(tokens_cache_write, 0)";
+
+/**
+ * Canonical per-model grouping key (#460): the `backendId` segment of
+ * `route_id` (`${siteId}:${provider}:${backendId}`) when it parses, else the
+ * raw `model_id`. Local turns record the backend id in `model_id` while
+ * relayed turns record the logical model name; both carry the same route, so
+ * keying on the backend id merges them into one bucket that matches
+ * `pricingById` and the client's `routeLabel`. Backend ids may contain `:`, so
+ * only the first two separators delimit — same rule as `providerFromRouteId`.
+ */
+const ROUTE_REST_SQL = "substr(route_id, instr(route_id, ':') + 1)";
+const ROUTE_BACKEND_SQL = `substr(${ROUTE_REST_SQL}, instr(${ROUTE_REST_SQL}, ':') + 1)`;
+const CANONICAL_MODEL_SQL = `CASE
+	WHEN instr(route_id, ':') > 1
+		AND instr(${ROUTE_REST_SQL}, ':') > 1
+		AND length(${ROUTE_BACKEND_SQL}) > 0
+	THEN ${ROUTE_BACKEND_SQL}
+	ELSE model_id
+END`;
+
+/** In-range, non-deleted turns with the canonical model key attached. */
+const canonicalTurnsSql = (extraWhere = "") =>
+	`(SELECT *, ${CANONICAL_MODEL_SQL} AS canonical_model_id
+		FROM turns
+		WHERE created_at BETWEEN ? AND ? AND deleted = 0${extraWhere ? ` AND ${extraWhere}` : ""})`;
 
 export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) {
 	const pricingById = new Map<string, BackendPricing>();
@@ -309,7 +339,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 			const byModelRows = _db
 				.prepare(
 					`SELECT
-					model_id,
+					canonical_model_id as model_id,
 					SUM(tokens_in) as tokens_in,
 					SUM(tokens_out) as tokens_out,
 					SUM(COALESCE(tokens_cache_read, 0)) as cache_read,
@@ -319,9 +349,8 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					SUM(CASE WHEN ${SUBSTITUTED_PREDICATE} THEN 1 ELSE 0 END) as substituted_turns,
 					SUM(CASE WHEN ${SUBSTITUTED_PREDICATE} THEN ${ALL_TOKENS_SQL} ELSE 0 END) as substituted_tokens,
 					SUM(CASE WHEN ${SUBSTITUTED_PREDICATE} THEN COALESCE(cost_usd, 0) ELSE 0 END) as substituted_cost_usd
-				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND deleted = 0
-				GROUP BY model_id
+				FROM ${canonicalTurnsSql()}
+				GROUP BY canonical_model_id
 				ORDER BY (tokens_in + tokens_out) DESC`,
 				)
 				.all(fromISO, toISO) as Array<{
@@ -341,14 +370,13 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				.prepare(
 					`SELECT
 					substituted_from as requested_model,
-					model_id,
+					canonical_model_id as model_id,
 					COUNT(*) as turn_count,
 					SUM(${ALL_TOKENS_SQL}) as tokens,
 					SUM(COALESCE(cost_usd, 0)) as cost_usd
-				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND deleted = 0 AND ${SUBSTITUTED_PREDICATE}
-				GROUP BY substituted_from, model_id
-				ORDER BY turn_count DESC, requested_model ASC, model_id ASC`,
+				FROM ${canonicalTurnsSql(SUBSTITUTED_PREDICATE)}
+				GROUP BY substituted_from, canonical_model_id
+				ORDER BY turn_count DESC, requested_model ASC, canonical_model_id ASC`,
 				)
 				.all(fromISO, toISO) as FallbackAttribution["byRequestedModel"];
 			const fallbackAttribution: FallbackAttribution = {
@@ -376,7 +404,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				.prepare(
 					`SELECT
 					${timelineBucketFormat} as date,
-					model_id,
+					canonical_model_id as model_id,
 					SUM(COALESCE(cost_usd, 0)) as cost_usd,
 					SUM(tokens_in) as tokens_in,
 					SUM(tokens_out) as tokens_out,
@@ -395,10 +423,9 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					SUM(CASE WHEN cost_breakdown IS NULL THEN tokens_out ELSE 0 END) as legacy_tokens_out,
 					SUM(CASE WHEN cost_breakdown IS NULL THEN COALESCE(tokens_cache_read, 0) ELSE 0 END) as legacy_cache_read,
 					SUM(CASE WHEN cost_breakdown IS NULL THEN COALESCE(tokens_cache_write, 0) ELSE 0 END) as legacy_cache_write
-				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND deleted = 0
-				GROUP BY date, model_id
-				ORDER BY date ASC, model_id ASC`,
+				FROM ${canonicalTurnsSql()}
+				GROUP BY date, canonical_model_id
+				ORDER BY date ASC, canonical_model_id ASC`,
 				)
 				.all(fromISO, toISO) as Array<{
 				date: string;
