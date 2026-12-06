@@ -42,7 +42,7 @@ Edit the feed in **Connections > RSS feeds** to configure optional task settings
 - Whether to include or omit prior conversation history
 
 For how scheduled and event-driven tasks move through Bound, read
-[Work lifecycle](/bound/concepts/work-lifecycle/).
+[Agent loop and work lifecycle](/bound/concepts/agent-system/).
 
 ## Edit or delete the feed
 
@@ -55,11 +55,11 @@ To manage feeds programmatically or review feed URL and naming rules, see the
 
 ## Multi-host behavior
 
-In a multi-host cluster, one elected host polls feeds, and another host takes over if it goes offline. For how polling work proceeds, read [Work lifecycle](/bound/concepts/work-lifecycle/). For
+In a multi-host cluster, one elected host polls feeds, and another host takes over if it goes offline. For how polling work proceeds, read [Agent loop and work lifecycle](/bound/concepts/agent-system/). For
 how hosts share feed state, read [Synchronization](/bound/concepts/sync/).
 
 ## Related concepts
 
-- [Work lifecycle](/bound/concepts/work-lifecycle/)
+- [Agent loop and work lifecycle](/bound/concepts/agent-system/)
 - [System model](/bound/concepts/system-model/)
 - [Security boundaries](/bound/concepts/security-boundaries/)

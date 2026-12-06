@@ -77,8 +77,7 @@ parameters.
 The shell sandbox hides the process table, so `ps`, `pgrep`, and `pkill` inside `boundless_bash` find nothing. Use `boundless_processes` instead: it runs in the client outside the sandbox, lists your processes, and can stop one that a command from this session started. It is not available on Windows; use `Get-Process` and `Stop-Process` from the PowerShell tool. See [Agent tools](/bound/reference/agent-tools/#boundless-client-tools) for its parameters.
 
 For details about host-tool trust boundaries and shell write confinement, read
-[Security boundaries](/bound/concepts/security-boundaries/) and
-[Sandbox and filesystems](/bound/concepts/sandbox/).
+[Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/).
 
 ## Override the sandbox for one thread
 
@@ -175,9 +174,8 @@ unprivileged profile creation, or set `sandbox.onUnavailable` to `"passthrough"`
 ## Related concepts
 
 - [System model](/bound/concepts/system-model/)
-- [Work lifecycle](/bound/concepts/work-lifecycle/)
-- [Security boundaries](/bound/concepts/security-boundaries/)
-- [Sandbox and filesystems](/bound/concepts/sandbox/)
+- [Agent loop and work lifecycle](/bound/concepts/agent-system/)
+- [Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/)
 
 For concise option lookup, see the
 [`boundless` client reference](/bound/reference/boundless/) and the

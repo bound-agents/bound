@@ -155,5 +155,5 @@ for server support.
 ## Related concepts
 
 - [System model](/bound/concepts/system-model/)
-- [Work lifecycle](/bound/concepts/work-lifecycle/)
+- [Agent loop and work lifecycle](/bound/concepts/agent-system/)
 - [Security boundaries](/bound/concepts/security-boundaries/)

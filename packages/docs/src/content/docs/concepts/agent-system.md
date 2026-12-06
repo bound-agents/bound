@@ -1,11 +1,12 @@
 ---
-title: Agent system
-description: How Bound turns triggers into model decisions, tool calls, and persisted conversation state.
+title: Agent loop and work lifecycle
+description: How Bound turns triggers into durable work, model decisions, tool calls, and persisted conversation state.
 ---
 
 Bound presents one persistent agent across threads and interfaces. This page explains the
-loop that advances that agent and the kinds of capabilities the loop can use. For the
-larger architectural picture, see the [system model](/bound/concepts/system-model/).
+loop that advances that agent, the tools it can use, and the lifecycle that moves work from
+intake to completion. For the larger architectural picture, see the
+[system model](/bound/concepts/system-model/).
 
 ## The agent loop
 
@@ -57,11 +58,60 @@ contribute scoped tools appropriate to the receiving thread.
 
 A task runs on its own model hint first, then its thread's hint, then the cluster default model.
 
-Task dependencies, scheduling, claiming, interruption, and recovery are lifecycle concerns
-rather than parts of the model's decision cycle. See the [work
-lifecycle](/bound/concepts/work-lifecycle/) for those boundaries and guarantees.
+## Work lifecycle stages
 
-## Persistence and distribution
+Work moves through a subset of these stages depending on its source:
+
+1. **Trigger.** A message, scheduled deadline, external event, invocation, or API request asks
+   Bound to do work.
+2. **Validate and authorize.** The intake path checks the request and applies its authorization
+   rules.
+3. **Deduplicate where supported.** Some intake paths recognize a stable source identifier;
+   others do not provide that boundary.
+4. **Persist or enqueue.** Bound records the message, task, or invocation state and makes the
+   work available to run.
+5. **Claim or route.** The scheduler or intake path selects a host to own the loop (the
+   **loop host**).
+6. **Run the agent loop.** The loop host builds context and runs the model-and-tool cycle.
+   Individual model and tool operations can run locally or relay while the loop stays on the
+   loop host.
+7. **Persist the result.** The loop records its response and relevant task or invocation state.
+8. **Replicate selected state.** In a cluster, selected state follows
+   [State, consistency, and multi-host operation](/bound/concepts/sync/).
+9. **Complete, fail, or retry.** Completion, failure, and retry behavior follow the source that
+   created the work.
+
+The Responses API sits outside these durable stages. It handles a stateless model request, and
+the caller manages conversation state and retries.
+
+## Source comparison
+
+| Source | Durable Bound work? | Ownership | Deduplication | Retry or delivery note |
+| --- | --- | --- | --- | --- |
+| Interactive message | Yes; the message is recorded in its thread. | Receiving host is the loop host. | None. | Runs one turn per recorded message. |
+| Scheduled or deferred task | Yes; the scheduler wakes recorded work. | Task claiming selects the loop host. | Claimed once per due firing. | Controlled by the task schedule and retry policy. |
+| Webhook | Yes; a valid HTTP event wakes linked work. | Selected host is the loop host. | Delivery ID headers when present. | Delivery retries depend on the sending service. See [Webhooks](/bound/integrations/webhooks/). |
+| RSS feed | Yes; polling discovers an item and wakes work. | Selected host is the loop host. | Previously seen items are skipped. | Delivery depends on polling. See [RSS feeds](/bound/integrations/rss-feeds/). |
+| Connector event | Yes; an external event wakes work. | Selected host is the loop host. | Platform-dependent. | Undelivered events are recovered automatically. |
+| Advisory change | Yes; a change to an advisory wakes tasks waiting on it. | The waiting task's home host is the loop host. | A replayed change wakes nothing. | Undelivered events are recovered automatically. See [Advisories](/bound/interfaces/web-ui/#advisories). |
+| Auxiliary invocation | Yes; the main agent starts foreground or background work. | Selected host is the loop host. | None. | Work may restart from its initial input after interruption. See [Auxiliary agents and Yards](/bound/concepts/auxiliary-agents/). |
+| Responses API | No. | Caller owns conversation state; there is no durable loop host. | Caller-managed. | Caller-managed. |
+
+### Operator gates
+
+An advisory can pause work until an operator acts. The agent stages a change, files an advisory
+describing it, and schedules a continuation that waits on the advisory while the thread goes
+idle. When the operator approves, dismisses, defers, or applies the advisory, the continuation
+wakes with the advisory's new status and resolution note.
+
+## Reliability and distribution
+
+Intake deduplication and single-host claiming reduce duplicate execution, but they do not
+guarantee exactly-once external side effects. Retry and delivery semantics vary by source.
+
+Make automation idempotent. Tools that create, send, charge, or update an external resource
+should tolerate a repeated request and use a stable external idempotency key when the target
+supports one.
 
 Conversation and tool results are durable Bound state; host-local capabilities remain tied
 to the host or client that provides them. See [State, consistency, and multi-host

@@ -65,10 +65,8 @@ tools, skills, or client session.
 
 ## Related concepts
 
-- [Agent system](/bound/concepts/agent-system/) explains the agent loop, built-in tools,
-  and task types.
-- [Work lifecycle](/bound/concepts/work-lifecycle/) explains how work enters, runs, and
-  completes.
+- [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains the agent loop,
+  built-in tools, task types, and how work enters, runs, and completes.
 - [Sync and multi-host behavior](/bound/concepts/sync/) explains hub-and-spoke state
   replication and relays.
 - [Security boundaries](/bound/concepts/security-boundaries/) explains capability and

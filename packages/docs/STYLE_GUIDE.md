@@ -39,7 +39,7 @@ Every page has one primary purpose:
 - **Reference:** Precise lookup material such as commands, fields, schemas, endpoints, and
   limits. Organize reference pages around the thing being described.
 
-The sidebar category defines the page type. Use `getting-started/`, `interfaces/`,
+The sidebar category defines the page type. Use `getting-started/`, `workflows/`, `interfaces/`,
 `integrations/`, `operations/`, `concepts/`, and `reference/` for new URLs when practical, but
 preserve an established public URL unless a redirect is part of the same change. The site home page is the only type exception.
 

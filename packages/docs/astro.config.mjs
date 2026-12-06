@@ -22,7 +22,12 @@ export default defineConfig({
 		"/guides/run-as-service": "/bound/operations/run-as-service/",
 		"/guides/multi-host": "/bound/operations/multi-host/",
 		"/guides/cli-operations": "/bound/operations/cli/",
-		"/guides/orchestrate-with-yard": "/bound/concepts/yards/",
+		"/guides/orchestrate-with-yard":
+			"/bound/concepts/auxiliary-agents/#work-orchestration-with-yards",
+		"/concepts/yards": "/bound/concepts/auxiliary-agents/#work-orchestration-with-yards",
+		"/concepts/work-lifecycle": "/bound/concepts/agent-system/",
+		"/concepts/sandbox": "/bound/concepts/security-boundaries/",
+		"/concepts/skills": "/bound/integrations/skills/",
 		"/reference/architecture": "/bound/concepts/system-model/",
 	},
 	integrations: [

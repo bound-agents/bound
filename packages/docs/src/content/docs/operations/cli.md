@@ -35,7 +35,7 @@ server.
 
 For where these processes and their state run, see
 [System model](/bound/concepts/system-model/). For task and agent-turn semantics, see
-[Work lifecycle](/bound/concepts/work-lifecycle/).
+[Agent loop and work lifecycle](/bound/concepts/agent-system/).
 
 ## Release artifacts
 

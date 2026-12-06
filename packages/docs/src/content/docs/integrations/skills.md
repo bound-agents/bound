@@ -3,9 +3,10 @@ title: Manage skills
 description: Import, inspect, activate, deactivate, delete, and restore reusable agent instructions.
 ---
 
-This guide shows how to import a reusable skill into the catalog, inspect it, activate and
-deactivate it for one thread, delete it, and restore it. Activation is per-thread and opt-in;
-importing a skill only stages the artifact in the catalog.
+Skills are reusable instruction sets with optional supporting files. This guide shows how to
+structure a skill, import it into the catalog, inspect it, activate and deactivate it for one
+thread, delete it, and restore it. Activation is per-thread and opt-in; importing a skill only
+stages the artifact in the catalog.
 
 ## Prerequisites
 
@@ -15,15 +16,43 @@ This guide requires:
 - A valid skill directory containing a `SKILL.md` file.
 - `boundctl` on your `PATH` for the command-line steps.
 
+## Skill layout and bundled skills
+
+Each skill directory has one `SKILL.md` entry point containing YAML frontmatter and a Markdown
+instruction body:
+
+```markdown
+---
+name: commit-style
+description: Conventional commit message conventions for this repository
+---
+
+Use conventional commits: `feat(scope):`, `fix(scope):`, `docs:`, `chore:`, and so on.
+Use present tense and imperative mood. Keep the subject line under 72 characters.
+```
+
+The `name` identifies the skill, the `description` tells the agent when it may be useful, and
+the body supplies the instructions used after activation. Supporting files can provide
+additional material without adding all of it to the thread's instructions. See the
+[HTTP API reference](/bound/reference/http-api/#skills) for name, description, and body size
+limits.
+
+Bound ships a small set of bundled (built-in) skills, such as `bound-reference` and
+`skill-authoring`, so deep guidance lives in activatable bodies instead of occupying every
+turn's context. A bundled skill that an operator deletes stays deleted.
+
 ## Import a skill
+
+Importing validates and copies the skill into Bound's replicated files, following
+[State, consistency, and multi-host operation](/bound/concepts/sync/), and records it in the
+catalog without adding its instructions to existing threads. Skills must be explicitly
+imported; files in a connected workspace stay local to that client.
 
 ### Import in the web UI
 
 1. Open **Connections > Skills > Import**.
 2. Select the directory that contains the skill's `SKILL.md` file.
 3. Complete the import.
-
-For details about the skill format, see [Skills](/bound/concepts/skills/).
 
 ### Import with the CLI
 
@@ -60,6 +89,11 @@ Use the displayed name in subsequent activation, deletion, and restore steps.
 Activate the <name> skill for this thread.
 ```
 
+The agent can also activate a skill on its own when the skill's description matches the work.
+Activation is per-thread: after activation, the agent receives the skill's instructions on
+subsequent turns in that thread only. There is no global cap on active skills, though each
+active body consumes context.
+
 For related agent capabilities, see [Agent tools](/bound/reference/agent-tools/).
 
 ## Deactivate a skill for a thread
@@ -71,7 +105,9 @@ For related agent capabilities, see [Agent tools](/bound/reference/agent-tools/)
 Deactivate the <name> skill for this thread.
 ```
 
-Deactivation affects that thread only.
+Deactivation stops providing the skill's instructions to that thread while leaving the imported
+skill available for other or later threads. Removing a skill from the catalog for all future
+activation requires deleting it.
 
 ## Delete a skill
 
@@ -92,7 +128,8 @@ Run the delete command:
 boundctl skill delete <name>
 ```
 
-Deleted skills can be restored by re-importing them with the same name.
+Deleting removes the stored skill from future activation across all threads. Deleted skills can
+be restored by re-importing them with the same name.
 
 ## Restore a skill
 

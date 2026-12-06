@@ -55,7 +55,7 @@ If a reverse proxy fronts the hub, route `/webhook/<name>` to the hub's sync ser
 5. Confirm that the linked event task runs.
 
 An HTTP `202` response means Bound has queued the delivery for asynchronous processing. For how
-event-driven work proceeds after delivery, read [Work lifecycle](/bound/concepts/work-lifecycle/).
+event-driven work proceeds after delivery, read [Agent loop and work lifecycle](/bound/concepts/agent-system/).
 
 ## Manage webhooks
 
@@ -89,5 +89,5 @@ endpoint or enabling unauthenticated delivery.
 ## Related concepts
 
 - [System model](/bound/concepts/system-model/)
-- [Work lifecycle](/bound/concepts/work-lifecycle/)
+- [Agent loop and work lifecycle](/bound/concepts/agent-system/)
 - [Security boundaries](/bound/concepts/security-boundaries/)

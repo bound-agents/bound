@@ -27,7 +27,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `hostinfo` | Displays registered hosts, capabilities, sync crypto status, and whether a pre-shared key protects each sync peer (never key material), flagging host pairs with mismatched sync crypto settings. |
 | `connector` | Lists available platform connectors and channels, and attaches or detaches event bindings when configured platform connectors support it. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
-| `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Work orchestration with Yards](/bound/concepts/yards/). |
+| `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Auxiliary agents and Yards](/bound/concepts/auxiliary-agents/#work-orchestration-with-yards). |
 
 `connector` is conditionally available where configured platform connectors support it.
 Native tools are distinct from the other tool sources described in [Tool sources](#tool-sources).
@@ -51,9 +51,8 @@ behavior.
 ## Skill actions
 
 `skill` controls per-thread use of skills. A skill's body becomes part of that thread's
-stable prompt context while active. See [Skills](/bound/concepts/skills/) for the model
-and [Manage skills](/bound/integrations/skills/) to import, inspect, or delete skills;
-those management operations are not `skill` tool actions.
+stable prompt context while active. See [Manage skills](/bound/integrations/skills/) for skill
+layout, import, inspection, and deletion; those management operations are not `skill` tool actions.
 
 | Action | Effect |
 | --- | --- |
@@ -128,7 +127,7 @@ and the web UI. Any of these stops an execution and delivers a cancellation erro
 - Shutting down the host. On the next start, the host resolves leftover placeholders from
   executions it no longer runs with an interrupted error.
 
-Inside a [Yard](/bound/concepts/yards/) program, `background: true` is rejected
+Inside a [Yard](/bound/concepts/auxiliary-agents/#work-orchestration-with-yards) program, `background: true` is rejected
 for every tool, because a deferred result has no resolution path in a Yard run. Yield several
 effects through `all()` for concurrency instead.
 

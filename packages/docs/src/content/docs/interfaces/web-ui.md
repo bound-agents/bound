@@ -24,9 +24,8 @@ The composer accepts multiple attachments, including images pasted from the clip
 
 Yard runs render as inline stage timelines that update live while the run is in flight. Each timeline shows the trace ID, elapsed time, overall status, and the Yard source program. Steps are grouped by sequential and parallel stages and show their kind (`aux`, `infer`, or `tool`), target, and status. Expand any step to inspect its arguments, prompt, and result, or open an aux step's thread directly.
 
-**Related documentation:** [Agent system](/bound/concepts/agent-system/) explains how a
-thread advances through the agent loop. [Work lifecycle](/bound/concepts/work-lifecycle/)
-explains the states around active and interrupted work.
+**Related documentation:** [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains how a
+thread advances through the agent loop and the states around active and interrupted work.
 
 ## System Map
 
@@ -46,7 +45,7 @@ memory relationships shown here.
 **Contains:** Cron, deferred, event-driven, and heartbeat tasks; status filters; and
 expandable scheduling and execution details.
 
-**Related documentation:** [Work lifecycle](/bound/concepts/work-lifecycle/) explains task
+**Related documentation:** [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains task
 execution and recovery boundaries. [Agent tools](/bound/reference/agent-tools/) documents
 the task actions available to the agent.
 
@@ -96,7 +95,7 @@ A task scheduled with `on_event: advisory:created:friction` triages new entries.
 each entry Bound files and for each reopened one. Entries the agent files with an action already
 written skip triage.
 
-**Related documentation:** [Work lifecycle](/bound/concepts/work-lifecycle/) explains how
+**Related documentation:** [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains how
 operational state relates to ongoing work. [Agent tools](/bound/reference/agent-tools/)
 documents advisory actions available to the agent.
 
@@ -106,7 +105,7 @@ documents advisory actions available to the agent.
 
 **Contains:** A browser and preview for the replicated virtual filesystem.
 
-**Related documentation:** [Sandbox and filesystems](/bound/concepts/sandbox/) explains how
+**Related documentation:** [Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/) explains how
 these files differ from files exposed by a terminal client.
 
 ## Connections
@@ -120,7 +119,7 @@ these files differ from files exposed by a terminal client.
 | **Webhooks** | Controls for creating endpoints, inspecting deliveries, rotating secrets, and changing whether unauthenticated webhooks are permitted cluster-wide | [Manage webhooks](/bound/integrations/webhooks/) and [Security boundaries](/bound/concepts/security-boundaries/) |
 | **RSS feeds** | RSS or Atom subscriptions, polling settings, and task behavior | [Manage RSS feeds](/bound/integrations/rss-feeds/) |
 | **Connector bindings** | Platform event subscriptions, backing tasks, model settings, and detach controls | [Connect Discord](/bound/interfaces/discord/) and [Agent system](/bound/concepts/agent-system/) |
-| **Skills** | Skill import, inspection, and removal | [Manage skills](/bound/integrations/skills/) and [Skills and activation](/bound/concepts/skills/) |
+| **Skills** | Skill import, inspection, and removal | [Manage skills](/bound/integrations/skills/) |
 | **MCP servers** | Connected MCP servers, their tools, and the host that owns each connection | [Agent tools](/bound/reference/agent-tools/) and [System model](/bound/concepts/system-model/) |
 
 Allowing unauthenticated webhooks weakens the default request-authentication boundary. Review

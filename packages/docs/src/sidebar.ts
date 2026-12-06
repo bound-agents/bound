@@ -17,6 +17,22 @@ export const sidebar: SidebarGroup[] = [
 		],
 	},
 	{
+		label: "Workflows",
+		items: [
+			{ label: "Customize persona, memory, and instructions", slug: "workflows/customize-agent" },
+			{ label: "Schedule recurring and event-driven tasks", slug: "workflows/scheduled-tasks" },
+			{ label: "Use auxiliary agents and Yards", slug: "workflows/auxiliary-agents-and-yards" },
+			{
+				label: "Manage models, routing, effort, and budgets",
+				slug: "workflows/models-and-budgets",
+			},
+			{
+				label: "Control approvals, network egress, and access",
+				slug: "workflows/security-and-approvals",
+			},
+		],
+	},
+	{
 		label: "Interfaces",
 		items: [
 			{ label: "Web UI", slug: "interfaces/web-ui" },
@@ -45,16 +61,12 @@ export const sidebar: SidebarGroup[] = [
 	{
 		label: "Concepts",
 		items: [
-			{ label: "Agent loop and tools", slug: "concepts/agent-system" },
-			{ label: "Auxiliary agents", slug: "concepts/auxiliary-agents" },
-			{ label: "Work orchestration with Yards", slug: "concepts/yards" },
-			{ label: "Work lifecycle and reliability", slug: "concepts/work-lifecycle" },
+			{ label: "Agent loop and work lifecycle", slug: "concepts/agent-system" },
+			{ label: "Auxiliary agents and Yards", slug: "concepts/auxiliary-agents" },
 			{ label: "Inference and model routing", slug: "concepts/inference" },
 			{ label: "Memory and knowledge graph", slug: "concepts/memory" },
-			{ label: "Skills and activation", slug: "concepts/skills" },
 			{ label: "State, consistency, and multi-host operation", slug: "concepts/sync" },
-			{ label: "Sandbox and filesystems", slug: "concepts/sandbox" },
-			{ label: "Security and execution boundaries", slug: "concepts/security-boundaries" },
+			{ label: "Security, sandboxes, and filesystems", slug: "concepts/security-boundaries" },
 		],
 	},
 	{

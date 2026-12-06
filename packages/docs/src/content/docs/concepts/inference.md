@@ -42,7 +42,7 @@ replication.
 
 A selected backend or relay can be unavailable, reject the request, or lack a required
 capability. Bound reports a failure when a route cannot complete; retry and recovery behavior
-belongs to the [work lifecycle](/bound/concepts/work-lifecycle/).
+belongs to the [agent loop and work lifecycle](/bound/concepts/agent-system/).
 
 ## Local and hosted backends
 
