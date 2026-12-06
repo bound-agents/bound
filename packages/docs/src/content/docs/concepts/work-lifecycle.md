@@ -46,10 +46,10 @@ request, and the caller manages conversation state and retries.
 | --- | --- | --- | --- | --- |
 | Interactive message | Yes; the message is recorded in its thread. | Receiving host is the loop host. | None. | Runs one turn per recorded message. |
 | Scheduled or deferred task | Yes; the scheduler wakes recorded work. | Task claiming selects the loop host. | Claimed once per due firing. | Controlled by the task schedule and retry policy. |
-| Webhook | Yes; a valid HTTP event wakes linked work. | Selected host is the loop host. | Delivery ID headers when present. | Delivery retries depend on the sending service. See [Webhooks](/bound/guides/webhooks/). |
-| RSS feed | Yes; polling discovers an item and wakes work. | Selected host is the loop host. | Bounded recent-ID cursor (first poll seeds). | Delivery depends on polling. See [RSS feeds](/bound/guides/rss-feeds/). |
+| Webhook | Yes; a valid HTTP event wakes linked work. | Selected host is the loop host. | Delivery ID headers when present. | Delivery retries depend on the sending service. See [Webhooks](/bound/integrations/webhooks/). |
+| RSS feed | Yes; polling discovers an item and wakes work. | Selected host is the loop host. | Bounded recent-ID cursor (first poll seeds). | Delivery depends on polling. See [RSS feeds](/bound/integrations/rss-feeds/). |
 | Connector event | Yes; an external event wakes work. | Selected host is the loop host. | Platform-dependent. | Local durable intake with 15-minute reconciliation. |
-| Advisory change | Yes; a create, status change, or removal wakes tasks waiting on `advisory:*` keys. | The waiting task's home host is the loop host. | Per task, key, transition, and status timestamp; a replayed change wakes nothing. | Local durable intake with 15-minute reconciliation. See [Advisories](/bound/concepts/web-ui/#advisories). |
+| Advisory change | Yes; a create, status change, or removal wakes tasks waiting on `advisory:*` keys. | The waiting task's home host is the loop host. | Per task, key, transition, and status timestamp; a replayed change wakes nothing. | Local durable intake with 15-minute reconciliation. See [Advisories](/bound/interfaces/web-ui/#advisories). |
 | Auxiliary invocation | Yes; the main agent starts foreground or background work. | Selected host is the loop host. | None. | Work may restart from its initial input after interruption. See [Auxiliary agents](/bound/concepts/auxiliary-agents/). |
 | Responses API | No. | Caller owns conversation state; there is no durable loop host. | Caller-managed. | Caller-managed. |
 

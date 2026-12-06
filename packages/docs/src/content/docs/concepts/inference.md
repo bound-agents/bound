@@ -233,7 +233,7 @@ and waits before trying again. The wait starts at 30 seconds and doubles on each
 failure (30 seconds, one minute, two minutes, and so on) up to a ceiling of four hours.
 When a rate-limited provider sends a `Retry-After`, the host waits exactly that long
 instead of the doubling schedule. When a provider reports when a usage limit resets
-(reset headers, a `resets_at` field, or a "will reset at" message, as ChatGPT, z.AI,
+(reset headers, a `resets_at` field, or a `will reset at` message, as ChatGPT, z.AI,
 and OpenCode Go send), the route backs off until that moment and the error text
 carries the reset time.
 

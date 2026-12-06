@@ -65,7 +65,7 @@ works there as well.
 
 Every operator config supports a JavaScript alternative: `allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `psk.js`, `mcp.js`, and `memory.js`. When both forms exist, Bound selects `.js`; it never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
 
-A JavaScript file is an ESM-like module that `export default`s one object. Comments and helper declarations (for example a shared pricing function assigned to a `const`) may precede the export. Bound evaluates it in a bounded QuickJS runtime, expands `${NAME}` and `${NAME:-default}` in the resulting string values, then applies the same strict Zod schema as JSON. Expansion runs on evaluated values, not on the source text, so template literals such as `` `test-${id}` `` evaluate as ordinary JavaScript; write an env reference as a plain quoted string (`"${API_KEY}"`). JavaScript serves as configuration within a constrained surface: `model_backends.js` alone may contain `backend.price(turn)` callbacks; all other config values must be data.
+A JavaScript file is an ESM-like module that `export default`s one object. Comments and helper declarations (for example a shared pricing function assigned to a `const`) may precede the export. Bound evaluates it in a bounded QuickJS runtime, expands `${NAME}` and `${NAME:-default}` in the resulting string values, then applies the same strict Zod schema as JSON. Expansion runs on evaluated values rather than source text, so template literals such as `` `test-${id}` `` evaluate as ordinary JavaScript; write an env reference as a plain quoted string (`"${API_KEY}"`). JavaScript serves as configuration within a constrained surface: `model_backends.js` alone may contain `backend.price(turn)` callbacks; all other config values must be data.
 
 ## `allowlist.js` / `allowlist.json`
 
@@ -109,7 +109,7 @@ An empty `backends` array is valid for a hub-only node that relays all inference
 | `provider_mode` | enum `anthropic`\|`openai_responses` | — | Required for `bedrock-mantle`. Selects the Mantle protocol surface: Anthropic Messages (`/anthropic/v1/messages`) or OpenAI Responses (`/openai/v1/responses`). |
 | `base_url` | url | absent | Required for `ollama` and `openai-compatible`. Optional override for `bedrock-mantle` (default is derived from `region` and `provider_mode`) and `umans` (default `https://api.code.umans.ai`). |
 | `api_key` | string | absent | Required for `cerebras`, `anthropic`, `zai`, `opencode-go`, `umans`. Unused by `bedrock-mantle` (auth is AWS SigV4), `chatgpt-oauth`, and `github-copilot` (subscription OAuth tokens are used instead). |
-| `token_store_path` | string | `<config-dir>/chatgpt-auth.json` (`chatgpt-oauth`), `<config-dir>/copilot-auth.json` (`github-copilot`) | Path to the persisted OAuth token bundle. An absolute path is used as-is; a relative path resolves against the config directory, not the working directory. Create it with `bound login --chatgpt` or `bound login --copilot`, passing `--token-store-path` with the same value for any non-default file. Backends that share a path share one account; give each account its own path to run several on one host. |
+| `token_store_path` | string | `<config-dir>/chatgpt-auth.json` (`chatgpt-oauth`), `<config-dir>/copilot-auth.json` (`github-copilot`) | Path to the persisted OAuth token bundle. An absolute path is used as-is; a relative path resolves against the config directory. Create it with `bound login --chatgpt` or `bound login --copilot`, passing `--token-store-path` with the same value for any non-default file. Backends that share a path share one account; give each account its own path to run several on one host. |
 | `region` | string | absent | AWS region (Bedrock, and required for `bedrock-mantle` — the Mantle endpoint host is region-scoped). |
 | `profile` | string | absent | AWS profile name (Bedrock and `bedrock-mantle`; falls back to the ambient credential chain when absent). |
 | `context_window` | int > 0 | — | Optional override of the model's context-window budget. Resolved automatically from the provider's discovery API, then `models.dev`. Set it to cap the window below what those sources report, or for a model neither source knows. Omitted for `umans` (fetched per-model). A backend whose window resolves from no source stays unready (see below). |
@@ -182,10 +182,9 @@ refresh requested during a fetch joins one follow-up fetch. When a refresh lands
 the host re-resolves its catalog, re-runs the readiness gate, and re-advertises its models without a
 restart, so a backend that started unready for want of a `max_context` becomes routable as soon as
 `models.dev` lists it. `boundctl catalog-refresh` forces a refresh and always re-runs the gate, even
-on a `304`; see [Refresh the model catalog](/bound/guides/cli-operations/#refresh-the-model-catalog).
+on a `304`; see [Refresh the model catalog](/bound/operations/cli/#refresh-the-model-catalog).
 The shared queue, the re-resolution on a changed snapshot, and the `catalog-refresh` route belong to
-the daemon process: a host picks them up when `bound` restarts from a build that has them, not when
-the binaries are installed. After that restart, refreshes and `boundctl catalog-refresh` need no
+the daemon process: a host picks them up when `bound` restarts from a build that has them; installing the binaries alone does not apply them. After that restart, refreshes and `boundctl catalog-refresh` need no
 further restart.
 
 A failed fetch never blocks startup: the host falls back to its cached snapshot,
@@ -246,383 +245,13 @@ The callback may return either a plain number (this turn's total USD) or an obje
       },
 ```
 
-### umans.ai
+### Provider walkthroughs
 
-A minimal `umans` backend entry contains `provider`, `id`, and `api_key`. The top-level
-`default` field is a sibling of `backends` and names the entry's `id`; it is not a backend
-entry field.
-
-```js
-export default {
-  backends: [{ provider: "umans", id: "umans", api_key: "sk-..." }],
-  default: "umans",
-};
-```
-
-Do not set `model`, `context_window`, `capabilities`, or nondefault pricing fields
-on a `umans` entry; they are rejected. Other generic optional backend fields may be
-accepted by the schema. Set up with `bound init --umans` (reads `UMANS_API_KEY`).
-
-### GitHub Copilot
-
-A `github-copilot` backend drives Copilot models through Bound's own GitHub App, authenticated
-by the device-flow token `bound login --copilot` writes to `<config-dir>/copilot-auth.json` (no
-`api_key`). The Copilot API fronts several model families; Bound reads each model's capabilities
-from the live catalog and routes it to the matching wire surface automatically.
-
-An entry takes one of two forms. **Self-configuring** (no `model`): the entry expands at startup
-into one backend per chat-routable model in the account's Copilot catalog, with each model's
-context window, output limit, capabilities, display name, pricing, and reasoning metadata read
-from the catalog. **Single-model** (`model` set): one concrete backend for that Copilot model ID,
-or the literal `auto` to let Copilot pick a model per request.
-
-```js
-export default {
-  backends: [
-    {
-      id: "copilot-claude",
-      provider: "github-copilot",
-      model: "claude-sonnet-4.5",
-      context_window: 200000,
-    },
-    {
-      id: "copilot-auto",
-      provider: "github-copilot",
-      model: "auto",
-      context_window: 128000,
-    },
-  ],
-  default: "copilot-claude",
-};
-```
-
-Plan caveats: on a Free plan only zero-priced models (for example `gpt-4.1`, `gpt-4o`,
-`gpt-5.4-nano`) and the `auto` selector are callable directly; naming a premium model there
-fails with an `unavailable for this plan` error. A paid Copilot plan unlocks the rest.
-The API endpoint is plan-specific and discovered (and host-validated against `githubcopilot.com`)
-from the account lookup — it is never set in config.
-
-`effort` is honored on every route — Anthropic Messages (Claude), OpenAI Responses (GPT-5+, Grok,
-mai-code), and chat completions (Gemini and the rest). The requested value is validated against the
-reasoning levels the model advertises in the live catalog: an advertised value passes through,
-`max` collapses to the highest level the model lists when `max` itself is absent, and a value the
-model does not advertise is dropped rather than sent. A `thinking: { type: "disabled" }` config maps
-to `none` when the model offers it. On the Responses route an active effort also runs the turn under
-`store: false` with encrypted reasoning content so replayed reasoning rides inline.
-
-Pricing is read from Copilot's own catalog: a `github-copilot` turn's cost is computed from the
-resolved model's `billing.token_prices` (for `model: "auto"`, the model Copilot actually selected),
-so the backend entry does not need manual per-token prices. The catalog's `long_context` rates apply
-automatically once a turn's prompt exceeds the model's `max_prompt_tokens`, and a `1h`-TTL
-cache-write price bills the 1h subset of cache writes separately when the catalog carries one.
-
-The Auto pool's discount applies only to `model: "auto"` turns, and a time-boxed promo discount
-applies only before its end date. Setting any `price_per_m_*` field or a `price(turn)` callback on
-the backend overrides the catalog entirely; absent both, a turn with no catalog pricing records `0`.
-
-#### Multiple accounts on one host
-
-Each `chatgpt-oauth` or `github-copilot` entry reads the account in its `token_store_path`. To run
-two accounts of the same provider on one host, sign each in to its own file and point one entry at
-each:
-
-```text
-bound login --copilot
-bound login --copilot --token-store-path copilot-work.json
-```
-
-```js
-export default {
-  backends: [
-    { id: "copilot", provider: "github-copilot" },
-    { id: "copilot-work", provider: "github-copilot", token_store_path: "copilot-work.json" },
-  ],
-  default: "copilot",
-};
-```
-
-The first entry uses the default `<config-dir>/copilot-auth.json`; the second resolves
-`copilot-work.json` against the config directory. Each store gets its own token manager, so a
-refresh-token rotation on one account never touches the other. Expanded models keep the namespace
-id as a prefix (`copilot-claude-opus-5.5`, `copilot-work-claude-opus-5.5`) and pool under one
-logical model (`claude-opus-5-5`), so the router treats the two accounts as two routes for the same
-model. Encrypted reasoning minted by one account is never replayed into the other: each entry stamps
-its backend id into the reasoning origin.
-
-#### Self-configuring form (one entry, whole lineup)
-
-Instead of one entry per model, a single `github-copilot` entry with no `model` expands at
-startup into one backend per chat-routable model in the account's catalog. A model whose
-`supported_endpoints` the driver cannot route (for example, an embeddings-only model) is excluded,
-and the `auto` selector is absent from the `/models` catalog, so it stays a separate single-model
-entry when needed. An expanded backend's ID is `copilot-<provider-model-id>` (the entry ID plus the
-catalog model ID), so the lineup is deterministic across restarts.
-
-Authoritative per-model fields — context window, output limit, capabilities, display name, and
-pricing — come from the catalog and are rejected on the namespace entry itself. A namespace entry
-accepts blanket reasoning and cache controls (`thinking`, `effort`, `cache_ttl`,
-`system_prompt_suffix`), which every expanded backend inherits, and a `model_overrides` map keyed
-by provider model ID to set per-model request controls. `model_overrides` is provider-agnostic and
-also works on the `bedrock` and `bedrock-mantle` namespace entries described below.
-
-Example configuration with a self-configuring `copilot` namespace and a separate `copilot-auto`
-entry:
-
-```js
-export default {
-  backends: [
-    {
-      id: "copilot",
-      provider: "github-copilot",
-      // Blanket reasoning/cache controls inherited by every expanded backend.
-      thinking: { type: "adaptive", display: "summarized" },
-      effort: "medium",
-      cache_ttl: "1h",
-      // Per-model overrides, keyed by provider model ID.
-      model_overrides: {
-        "claude-opus-5.5": { logical_model: "opus-5-5" },
-        "claude-sonnet-5.5": { logical_model: "sonnet-5-5" },
-        "claude-haiku-5.5": { logical_model: "haiku-5-5" },
-        "claude-fable-5.2": { logical_model: "fable-5-2" },
-      },
-    },
-    {
-      // `auto` is a provider-local selector, so it stays a separate single-model entry.
-      id: "copilot-auto",
-      provider: "github-copilot",
-      model: "auto",
-      context_window: 128000,
-      max_output_tokens: 32000,
-    },
-  ],
-  default: "copilot-auto",
-};
-```
-
-**Field sources for expanded Copilot backends:**
-
-| Field | Source |
-|---|---|
-| `context_window`, `max_output_tokens`, capabilities, pricing, display name | Copilot catalog (per model) |
-| `thinking`, `effort`, `cache_ttl`, `system_prompt_suffix` | Namespace-entry settings (inherited by each expanded backend; unsupported `effort` values are dropped) |
-| Default reasoning mode | Catalog reasoning metadata and top-level `defaults` |
-| Per-model `logical_model` or request-control overrides | `model_overrides` |
-| `context_window`, `max_output_tokens` for `auto` | Explicit fields on the `copilot-auto` entry |
-
-#### Expanded ids and existing references
-
-Model hints resolve through logical models in the following order:
-
-1. **Exact id.** A hint that names a registered backend ID or an advertised cluster entry ID
-   (including an `@RouteId` pin) resolves to it directly.
-2. **Role or alias.** A hint that names an entry in [`routing.model_roles`](#routingmodel_roles) —
-   the three reserved roles or an operator-named alias — follows the mapping to its target logical
-   model.
-3. **Logical model.** Otherwise the hint is normalized and matched against the advertised logical
-   models. Structural normalization strips known dashed provider prefixes (such as `copilot-`), so
-   `copilot-gpt-6.2-sol` normalizes to `gpt-6-2-sol`. Matching never crosses to a different logical
-   model.
-
-Catalog IDs that carry a `claude-` segment preserve it during normalization, so an expanded
-`copilot-claude-opus-5.5` normalizes to `claude-opus-5-5` and pools directly with Bedrock and
-Bedrock Mantle Anthropic routes. To map another name such as `copilot-opus-5.5` to that logical
-model across all hosts, add a cluster alias in [`routing.model_roles`](#routingmodel_roles) (for
-example, `{ "copilot-opus-5.5": "claude-opus-5-5" }`). Cluster aliases replicate across hosts,
-whereas `model_overrides.logical_model` is host-local.
-
-#### Bedrock and Bedrock Mantle self-configuring namespaces
-
-A `bedrock` or `bedrock-mantle` entry with no `model` is a self-configuring namespace for its
-`(profile, region)`: at startup it fetches the account's entitled lineup from the control plane and
-expands into one backend per eligible model. One entry per `(AWS profile, region)` permutation; the
-region is part of the entry. An expanded backend's id is `<entry-id>-<provider-model-id>`. The entry
-id is free-form: logical-model grouping and `models.dev` lookup read the raw provider model id, so
-the same model pools across every region entry and with Mantle and Copilot routes regardless of
-what the entry is called.
-
-```js
-export default {
-  backends: [
-    {
-      // One namespace entry per (profile, region); the id is free-form.
-      id: "bedrock-us-east-1",
-      provider: "bedrock",
-      region: "us-east-1",
-      profile: "my-aws-profile",
-      // Preferred cross-region inference-profile scope for INFERENCE_PROFILE-only
-      // models. Default "global"; falls back to the geo profile when no global.
-      cross_region: "global",
-      // Blanket reasoning/cache controls inherited by every expanded backend.
-      thinking: { type: "adaptive", display: "summarized" },
-      cache_ttl: "1h",
-      // Provider-agnostic per-model overrides, keyed by the bare foundation-model id
-      // OR the resolved inference-profile id (either matches the expanded backend).
-      model_overrides: {
-        "anthropic.claude-haiku-5-5": {
-          logical_model: "haiku",
-          effort: "medium",
-          // A per-model `price(turn)` callback is the per-model analogue of the
-          // top-level per-backend `price`: JS-config only, and the same `turn`
-          // shape. Use it for a model whose rate the control plane and `models.dev`
-          // do not publish (e.g. a tiered long-context price step).
-          price(turn) {
-            return turn.inputTokens > 100_000
-              ? (turn.inputTokens * 0.5 + turn.outputTokens * 2.5) / 1_000_000
-              : (turn.inputTokens * 0.1 + turn.outputTokens * 0.5) / 1_000_000;
-          },
-        },
-      },
-    },
-  ],
-  default: "bedrock-us-east-1",
-};
-```
-
-**Lineup filter.** Every inclusion decision comes from published control-plane fields, never a
-model-ID branch: `ListFoundationModels` supplies `TEXT` input + text-only output, `modelLifecycle`
-`ACTIVE`, `inferenceTypesSupported`, the per-model `inferenceAPIsSupported` block (which wire
-protocols the model serves), and `explicitPromptCaching.isSupported`; `ListInferenceProfiles`
-supplies the `SYSTEM_DEFINED` profiles whose covered ARNs make an `INFERENCE_PROFILE`-only model
-callable. A model is callable by its bare id when it is `ON_DEMAND`, else by a `SYSTEM_DEFINED`
-profile covering this region's model ARN (preferring `cross_region`, default `global`, falling back
-to the geo profile, else excluded).
-
-**Protocol per model.** `inferenceAPIsSupported.openAiResponses: true` → OpenAI Responses on
-`bedrock-runtime` (reusing the Mantle Responses request builder; only the base URL differs). Else
-`converse.streaming: true` → Converse. Else the model is excluded. `explicitPromptCaching.isSupported`
-becomes the backend's `prompt_caching` capability (a `model_overrides.prompt_caching` still wins).
-
-**Vision.** A published `inputModalities` list decides image input: a list with `IMAGE` → vision,
-a text-only list such as `amazon.ergo-1.0`'s `["TEXT"]` → no vision. A model whose listing carries
-no modality list keeps vision on until `models.dev` refines it. Set `model_overrides.<id>.vision` to
-pin it either way; an explicit `false` wins over the listing and over `models.dev`.
-
-**Pricing overrides.** `model_overrides.<id>.price_per_m_input`, `price_per_m_output`,
-`price_per_m_cache_read`, `price_per_m_cache_write`, and `price_per_m_cache_write_1h` each set one
-price component. An explicit `0` records the model as free. An omitted component is left to
-`models.dev`; Bound never fills a missing price with `0`, so a model no source prices records no
-cost rather than a false `$0`.
-
-**Catalog lookup by callable id.** An expanded backend keeps the bare foundation-model id as its
-identity: its backend id, `provider_model_id`, logical-model grouping, and `model_overrides` keys
-all stay on `amazon.ergo-1.0` whichever profile it calls. The id it actually calls (the selected
-`cross_region` profile such as `global.amazon.ergo-1.0`, or the bare id for an `ON_DEMAND` model) is
-runtime-only catalog metadata. `models.dev` gaps are filled from that callable id's exact row in the
-`amazon-bedrock` namespace first, so a global profile reads the global row's rate card and name. When
-the namespace has no row for the callable id, the lookup falls back to the bare-id chain. A
-model-bearing `bedrock` entry has no callable id and always uses the bare-id chain.
-
-Per-field precedence after that lookup:
-
-| Field | Precedence (highest first) |
-|-------|----------------------------|
-| Pricing components | `model_overrides.<id>.price_per_m_*` → control-plane listing → `models.dev` row |
-| Display name | `model_overrides` / config `display_name` → `models.dev` row name → control-plane `modelName` → the provider model id |
-
-Each pricing component resolves on its own, so an override that sets only `price_per_m_input`
-keeps the `models.dev` output and cache prices. The display name prefers `models.dev` over the
-provider's listing name so names read the same across providers.
-
-**Summarized reasoning.** A model served over OpenAI Responses on `bedrock-runtime` sends
-`reasoning.summary: "auto"` when its `thinking` sets `display: "summarized"`, so visible reasoning
-text streams back. If that route rejects the field with `400 Unsupported parameter:
-'reasoning.summary'`, Bound retries the turn once without it and stops sending it for that model
-until the host restarts. Models on the Mantle host never send the field.
-
-**Mantle namespace.** A `bedrock-mantle` namespace entry needs no `provider_mode` (the per-model
-protocol is derived from the join). Its lineup comes from the Mantle `GET /v1/models` listing joined
-with `ListFoundationModels` on the exact model id; a Mantle id with no protocol-bearing
-foundation-model join (versioned snapshots, Anthropic Messages ids) is excluded and never guessed.
-Because GPT and Claude are served on `bedrock-runtime` per AWS's recommendation, a `bedrock-mantle`
-namespace is only needed for a model served only on Mantle.
-
-**Explicit (model-bearing) entries still work unchanged.** A `bedrock` or `bedrock-mantle` entry
-with a `model` is a single concrete backend; `provider_mode` is still required on
-a concrete `bedrock-mantle` entry. Display names, limits, and pricing for every form fill from
-`models.dev` where the control plane is silent.
-
-#### OpenCode Go self-configuring namespace
-
-An `opencode-go` entry with no `model` is a self-configuring namespace for its API key: at
-startup it fetches `GET <base_url>/models` (default `https://opencode.ai/zen/go/v1/models`) and
-expands into one backend per routable chat model. An expanded backend's id is
-`<entry-id>-<provider-model-id>`. `default` may name an expanded id. An omitted-model turn that
-starts before the lineup lands waits up to two minutes for it, then runs on the default the lineup
-selects; if the lineup is still pending, the turn reports that model as warming up rather than
-routing elsewhere. If the lineup
-does not carry the named model, the namespace's first model becomes the default and the fallback is
-logged.
-
-```js
-export default {
-  backends: [
-    {
-      id: "opencode-go",
-      provider: "opencode-go",
-      api_key: process.env.OPENCODE_API_KEY,
-      model_overrides: {
-        "deepseek-v4.1-flash": { logical_model: "deepseek-flash" },
-      },
-    },
-  ],
-  default: "opencode-go-deepseek-v4.1-flash",
-};
-```
-
-**Lineup filter.** Only rows with `type: "chat"` (or no `type`) are kept; `decision` and
-`embedding` rows are excluded. Each model is served on its `recommended_api` when Bound speaks it
-(`chat-completions`, `messages`, or `responses`), otherwise on the first of `messages`,
-`responses`, `chat-completions` listed in its `api` block, using that protocol's published
-`base_url`. A model whose `api` block lists only protocols Bound does not speak (for example
-`interactions` / `generate-content`) is excluded. Responses-protocol models run with `store: false`
-and replay encrypted reasoning across turns.
-
-**Metadata.** Display name, context window, output limit, vision (any `image/*` input modality),
-tool use, the reasoning effort ladder, and per-token pricing (including context-threshold price
-tiers from `cost.text.*.overrides`) all come from the listing. `context_window`, `capabilities`, and
-`price_per_m_*` are rejected on the namespace entry; use `model_overrides` instead. An
-`opencode-go` entry with a `model` is a single concrete backend.
-
-#### ChatGPT OAuth, Anthropic, and OpenAI-compatible self-configuring namespaces
-
-Every provider accepts the namespace form. A `chatgpt-oauth`, `anthropic`,
-`openai-compatible`, `cerebras`, or `zai` entry with no `model` fetches its provider's model
-listing at startup with this host's own credentials and expands into one backend per listed model,
-id `<entry-id>-<provider-model-id>`. A failed or empty listing retries in the background with
-backoff; the entry serves no inference until the lineup lands.
-
-| Provider | Listing | Metadata from the listing |
-|---|---|---|
-| `chatgpt-oauth` | `GET https://chatgpt.com/backend-api/codex/models?client_version=1.0.0` | Display name, context window, image input, reasoning effort ladder |
-| `anthropic` | `GET <base_url>/models` (default `https://api.anthropic.com/v1/models`) | Display name, limits, and fallback targets where published |
-| `openai-compatible`, `cerebras`, `zai` | `GET <base_url>/models` | Model ids only |
-
-The Codex listing keeps rows with `visibility: "list"` (or no `visibility`) that are not marked
-`supported_in_api: false`, so hidden internal models such as `codex-auto-review` never expand. Every
-expanded `chatgpt-oauth` backend shares one OAuth token manager per `token_store_path`, so a
-refresh-token rotation is never raced between sibling models. Whatever a listing leaves out —
-windows and pricing for the OpenAI-compatible family, pricing for Codex — fills from `models.dev`.
-
-```js
-export default {
-  backends: [
-    { id: "codex", provider: "chatgpt-oauth" },
-    {
-      id: "cerebras",
-      provider: "cerebras",
-      api_key: process.env.CEREBRAS_API_KEY,
-      model_overrides: {
-        "gpt-oss-120b": { context_window: 131072, logical_model: "gpt-oss-120b" },
-      },
-    },
-  ],
-  default: "codex-gpt-6.2-sol",
-};
-```
-
-As with every namespace entry, `context_window`, `capabilities`, and `price_per_m_*` are rejected at
-the top level; put per-model values in `model_overrides`. An entry with a `model` stays a single
-concrete backend.
+Self-configuring namespace entries, OAuth sign-in, multiple accounts, and per-provider examples for
+Anthropic, AWS Bedrock, Bedrock Mantle, OpenCode Go, umans.ai, Cerebras, z.AI, Ollama, and
+OpenAI-compatible endpoints live in [Model providers](/bound/getting-started/model-providers/).
+For how a model hint resolves to a backend, see
+[Expanded ids and model hints](/bound/getting-started/model-providers/#expanded-ids-and-model-hints).
 
 ---
 
@@ -711,7 +340,7 @@ for peers' keyrings; `boundctl pubkey` prints it again. Neither `bound init`, `b
 handshake writes `keyring.js` / `keyring.json`, and none of them adds, updates, or removes
 `keyring.json` entries. Before a spoke connects, add the hub's reachable URL and public key
 to the spoke's keyring. Add or repoint entries by hand when a host joins, moves, or rotates
-its key. See the [multi-host guide](/bound/guides/multi-host/) for the setup procedure.
+its key. See the [multi-host guide](/bound/operations/multi-host/) for the setup procedure.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -805,7 +434,7 @@ serves as a fallback until a token exists.
 A server that returns `401` or steps up scope with `403 insufficient_scope` raises a
 challenge instead of failing permanently. Resolve it with `bound login --challenge <id>` or
 `bound login --mcp <server>`, or from the web UI consent card. See the
-[MCP servers guide](/bound/guides/mcp-servers/#authenticate-with-oauth) for the procedure.
+[MCP servers guide](/bound/integrations/mcp-servers/#authenticate-with-oauth) for the procedure.
 Bound stores OAuth tokens in a per-host `config/mcp-auth.json` file.
 
 **MCP Apps.** A configured HTTP server that advertises the
@@ -876,7 +505,7 @@ It holds two kinds of name, differing only in intent:
 Example: `{ "default": "opus", "heavy": "opus", "fast": "haiku", "copilot-opus-5.5": "claude-opus-5-5" }`.
 Names must be non-empty and must not contain `@` (reserved for `logical@RouteId` pins). An exact
 backend or advertised-entry id always beats an alias of the same name (see
-[Expanded ids and existing references](#expanded-ids-and-existing-references) for the full resolution
+[Expanded ids and model hints](/bound/getting-started/model-providers/#expanded-ids-and-model-hints) for the full resolution
 order). Because the map is replicated, every host agrees on what each name means.
 
 ### `routing.default_effort` and `routing.model_efforts`
@@ -915,7 +544,7 @@ The rows are edited through `PUT /api/routing/cluster-defaults` (`default_effort
 `null` clears it; `model_efforts`: a patch where a level sets one entry, `null` removes it, and absent
 keys keep their stored value). A new `model_efforts` key must name an advertised logical model, else
 the route answers `422`. `boundctl effort show|set|clear` wraps the route; see
-[CLI & Operations](/bound/guides/cli-operations/#change-reasoning-effort-at-runtime).
+[CLI & Operations](/bound/operations/cli/#change-reasoning-effort-at-runtime).
 
 ### `routing.default_fallback_models`
 

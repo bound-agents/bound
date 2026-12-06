@@ -80,6 +80,6 @@ follow their own permissions.
 - [How Bound fits together](/bound/concepts/system-model/) for host, agent, and interface roles.
 - [State, consistency, and multi-host operation](/bound/concepts/sync/) for replication and
   cluster transport.
-- [Create a webhook](/bound/guides/webhooks/) for webhook setup and signature options.
-- [Connect MCP servers](/bound/guides/mcp-servers/) for tool allowlists and confirmation.
+- [Create a webhook](/bound/integrations/webhooks/) for webhook setup and signature options.
+- [Connect MCP servers](/bound/integrations/mcp-servers/) for tool allowlists and confirmation.
 - [Responses API](/bound/reference/responses-api/) for endpoint behavior and deployment.

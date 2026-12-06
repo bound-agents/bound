@@ -69,4 +69,4 @@ label as a guarantee of instantaneous visibility or uninterrupted execution.
 For how these roles fit into the product, see the [system
 model](/bound/concepts/system-model/). For interruption, claiming, and recovery behavior,
 see the [work lifecycle](/bound/concepts/work-lifecycle/). Follow [Configure a multi-host
-cluster](/bound/guides/multi-host/) for setup steps.
+cluster](/bound/operations/multi-host/) for setup steps.

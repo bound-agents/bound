@@ -96,7 +96,7 @@ against the same cap. The parent thread's own client tool calls skip the queue, 
 operator's loop never waits behind its errands.
 
 A queued call does not spend its wait: the clock starts when the session host sends
-`tool:call` to the client, not when the call is queued. Aborting an errand whose call is still
+`tool:call` to the client rather than when the call is queued. Aborting an errand whose call is still
 queued writes one aborted result for that call and sends neither `tool:call` nor `tool:cancel`
 to the client. If the session drops, every queued call fails with one session-lost result.
 

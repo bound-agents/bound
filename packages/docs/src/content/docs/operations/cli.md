@@ -135,7 +135,7 @@ Run `bound start` as a child process and respawn it when it asks to restart:
 bound supervise [--config-dir DIR]
 ```
 
-Service units run this command; you rarely run it by hand. The supervisor starts
+Service units run this command, and it is rarely run by hand. The supervisor starts
 `<binary> start --config-dir DIR` with the directory above `DIR` as its working directory, and
 layers `<data_dir>/service.env` over its own environment. `<data_dir>` is the `data/` directory
 beside `DIR`.
@@ -160,7 +160,7 @@ that any other user can read; run `chmod 600` on it.
 
 Manage Bound as a per-user service: a launchd LaunchAgent on macOS, a `systemd --user` unit on
 Linux. Windows is not supported yet. For the full procedure, see
-[Run Bound as a service](/bound/guides/run-as-service/).
+[Run Bound as a service](/bound/operations/run-as-service/).
 
 ```text
 bound service install [--config-dir DIR] [--env KEY[=VALUE]]... [--env-file FILE] [--no-linger] [--force]
@@ -278,52 +278,11 @@ the backend's `token_store_path`. When the flag is set, the command prints the
 `token_store_path: "<path>"` line to add to that backend. A backend whose store file holds no tokens
 fails at startup with an error naming the file and the matching `bound login ... --token-store-path`
 command. See
-[multiple accounts on one host](/bound/reference/configuration/#multiple-accounts-on-one-host).
+[multiple accounts on one host](/bound/getting-started/model-providers/#run-multiple-accounts-on-one-host).
 
-#### Sign in from the web UI
-
-**Settings › Models › OAuth providers** lists every `github-copilot` and `chatgpt-oauth`
-backend declared in this host's `model_backends`, with its sign-in state, account, and access-token
-expiry. **Sign in** (or **Re-authenticate**) runs the same flow as `bound login` against that
-backend's resolved `token_store_path`, then hands the new tokens to the running backend through its
-auth-refresh hook. A backend that had no tokens at startup was never constructed; the server
-rebuilds the model router from the current config instead, so no restart is needed.
-
-- **GitHub Copilot** shows the verification URL and a copyable user code, polls in the background,
-  and flips to **Signed in** once the device is approved on github.com.
-- **ChatGPT** opens the authorize URL in a new tab. OpenAI redirects that tab to
-  `http://localhost:1455/auth/callback`, so the callback listener has to run on the machine the
-  browser runs on (the *capture host*):
-  - When the web server is bound to loopback, the serving host binds `127.0.0.1:1455` itself and
-    finishes the login on its own.
-  - When you browse a remote host (a hub's web UI from your laptop), the serving host asks an online
-    peer to listen instead: by default the peer with the freshest heartbeat, or the host you pick
-    under **Catch the ChatGPT localhost:1455 redirect on** (shown when peers are online). The panel
-    reads **Listening via `<host>` (localhost:1455)**. That peer catches the redirect, checks its
-    `state`, shows the tab a confirmation page, and relays the `code` back over the authenticated
-    sync connection. The serving host, which alone holds the PKCE verifier, exchanges the code and
-    writes its own token store. Tokens and the verifier never leave the serving host. The peer
-    releases its listener once it relays the callback, when the attempt is cancelled or
-    superseded, or when it expires.
-
-  When no capture host is available (port 1455 is taken by a `bound login --chatgpt` or Codex
-  login, the peer does not answer, or no peer is online), the panel says why; expand **Paste the redirect URL**, copy the
-  full `http://localhost:1455/auth/callback?code=<code>&state=<state>` address from the browser, and submit
-  it. A URL whose `state` does not match the attempt is rejected and the attempt stays open. An
-  unfinished ChatGPT attempt expires after 10 minutes.
-
-Starting a new sign-in for a backend cancels its previous attempt. Login sessions live in the
-serving host's memory; they run against that host's token stores only. A relayed capture needs the
-peer to run a bound version with the `oauth_callback_listen` / `oauth_callback_deliver` relay kinds;
-an older peer leaves the attempt on the paste fallback. API-key backends do not
-appear in this panel.
-
-**Add another OAuth backend** builds a `model_backends.js` entry with its own
-`token_store_path` for a second account. Add it to the config, reload Bound (`SIGHUP` or restart),
-then sign it in from the panel.
-
-The panel is backed by `GET /api/oauth/providers` and
-`POST /api/oauth/providers/:backendId/{start,complete,cancel}` plus
+To sign in from the web UI instead, see
+[Sign in from the web UI](/bound/getting-started/model-providers/#sign-in-from-the-web-ui).
+Provider setup is covered in [Model providers](/bound/getting-started/model-providers/).
 `GET /api/oauth/providers/:backendId/status?sessionId=<id>` on the web port.
 
 Authorize an OAuth-protected MCP server through a running local daemon:
@@ -337,7 +296,7 @@ bound login --mcp SERVER [--url DAEMON_URL]
 resolves a challenge for a configured server ahead of its first use. Both open your browser for
 consent, serve the loopback callback through the local daemon, and transfer the authorization
 code to the host that owns the server. See
-[Connect MCP servers](/bound/guides/mcp-servers/#authenticate-with-oauth) for the full flow.
+[Connect MCP servers](/bound/integrations/mcp-servers/#authenticate-with-oauth) for the full flow.
 
 ## `boundctl`
 
@@ -502,7 +461,7 @@ boundctl sync-reconnect [--url URL]
 
 Run it on the spoke. It posts to that host's web API (default `http://localhost:3001`), which
 closes the hub WebSocket and dials a new one at once, skipping reconnect backoff. The new session
-re-drains the change log and runs a backfill. Boundless and web sessions on the daemon stay
+re-drains the change log and runs a backfill. `boundless` and web sessions on the daemon stay
 connected. Output names what happened: `cycling` (an open socket is closing and redials),
 `dialing` (no socket was open, so a dial started now), or `in_progress` (a dial was already
 running, so nothing new started). The command exits 1 on the hub, which has no hub connection of
@@ -626,21 +585,20 @@ boundctl rollout resume [--data-dir DIR]
 boundctl rollout clear [--data-dir DIR]
 ```
 
-`set` writes the synced `cluster_config['release.target']` row. Every host runs a rollout
-reconciler that reads it, and hosts upgrade one at a time in canary order: spokes in lexical
-`site_id` order, then the hub. `--hub-first` puts the hub first, for a release whose spokes need
-an endpoint only the new hub serves. A host starts only when every host before it reports the
-target in `hosts.version`, an `online_at` at or after the target's `set_at`, and
-`release.status:<site_id>` = `upgraded` for the target. A host records `upgraded` only after its
-upgrade writes an `ok: true` outcome, which happens after the post-restart stability watch, so a
-rollback inside that window still halts the rollout before the next host starts. Without URL flags,
-the target points at the GitHub release for `<version>` in `--repo` (default
-`bound-agents/bound`). `--sha256sums-sig-url` and `--signing-public-key` make every host verify
-an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest.
+`set` writes the synced `cluster_config['release.target']` row. Hosts upgrade one at a time in
+canary order: spokes in lexical `site_id` order, then the hub.
 
-A host whose upgrade fails (download, signature, digest, preflight, or a rollback after the
-swap) writes `cluster_config['release.halt']` with its site id, host name, version, error, and
-time, and files one `rollout` advisory. No later host starts while the halt is live.
+| Flag | Purpose |
+| --- | --- |
+| `--hub-first` | Upgrade the hub first, for a release whose spokes need an endpoint only the new hub serves |
+| `--repo OWNER/REPO` | GitHub repository for the release (default `bound-agents/bound`) |
+| `--artifact-url-template URL` | Download binaries from this URL instead of the GitHub release |
+| `--sha256sums-url URL` | `SHA256SUMS` location for `--artifact-url-template` |
+| `--sha256sums-sig-url URL`, `--signing-public-key KEY` | Verify an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest |
+| `--data-dir DIR` | Use a data directory other than `data/` |
+
+A host whose upgrade fails writes `cluster_config['release.halt']` and files one `rollout`
+advisory. No later host starts while the halt is live.
 
 | Command | Effect |
 | --- | --- |
@@ -649,11 +607,9 @@ time, and files one `rollout` advisory. No later host starts while the halt is l
 | `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
 | `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |
 
-The reconciler runs every 60 seconds; `BOUND_ROLLOUT_INTERVAL_MS` overrides it. An attempt that
-reports no outcome within 30 minutes counts as failed. The web UI top bar shows the target's
-progress, or the halt, while either is set. See
-[Run Bound as a service](/bound/guides/run-as-service/#roll-out-a-release-across-the-cluster)
-for how each host performs its upgrade.
+For canary ordering, readiness conditions, the reconciler cadence, and how each host performs its
+upgrade, see
+[Roll out a release across the cluster](/bound/operations/run-as-service/#roll-out-a-release-across-the-cluster).
 
 An attached `boundless` notices when its daemon comes back on a different build, waits for the
 current turn to finish, and re-execs itself with `--attach <thread-id>` so its tool schemas
@@ -682,7 +638,7 @@ boundless [--attach thread-id] [--url url] [--acp] [--setup-sandbox] [--uninstal
 | `--setup-sandbox` | Windows, elevated: grant the lowbox `NUL` and `MountPointManager` (`FX`) device access plus non-inheritable traverse on `<SystemDrive>:\` and `<SystemDrive>:\Users`, and register the `BoundLowboxHostSetup` boot task |
 | `--uninstall-sandbox-setup` | Windows, elevated: remove the boot task and the helper copy under `%ProgramFiles%\bound` |
 
-See [Use the `boundless` terminal client](/bound/guides/boundless/) for filesystem access,
+See [Use the `boundless` terminal client](/bound/interfaces/boundless/) for filesystem access,
 status output, and editor configuration.
 
 ## Network environment variables

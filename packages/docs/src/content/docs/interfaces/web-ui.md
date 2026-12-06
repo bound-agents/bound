@@ -20,7 +20,7 @@ Use the pencil beside the header title to rename the thread. Enter or leaving th
 it, Escape cancels, and a blank or unchanged title leaves the thread as it was.
 
 Each user-role message is labelled with its sender: the display name stamped when the message
-was sent, else the thread owner's display name from the allowlist, else **You**. In an
+was sent, else the thread owner's display name from the allowlist, else `You`. In an
 auxiliary child thread, instructions dispatched by the main agent carry the main agent's name
 instead of the operator's: the name recorded when the errand was sent, else the main agent's
 current name, else **agent**.
@@ -35,7 +35,7 @@ Notifications injected into the thread, such as task completions, new advisories
 task summaries, and introspect requests from other threads, render as cards with an ochre left
 rule. The card header shows **Notification** or **Introspect** beside a tag naming the source,
 and the body shows the notification text without its provenance prefix. The agent still
-receives the full text, including the unverified-summary disclaimer. Boundless shows the same
+receives the full text, including the unverified-summary disclaimer. The `boundless` client shows the same
 notifications under a `◆ notification` or `◆ introspect` header. Other injected context
 notes render as muted system rows.
 
@@ -203,10 +203,10 @@ these files differ from files exposed by a terminal client.
 
 | Section | Contains | Related documentation |
 | --- | --- | --- |
-| **Webhooks** | Controls for creating endpoints, inspecting deliveries, rotating secrets, and changing whether unauthenticated webhooks are permitted cluster-wide | [Manage webhooks](/bound/guides/webhooks/) and [Security boundaries](/bound/concepts/security-boundaries/) |
-| **RSS feeds** | RSS or Atom subscriptions, polling settings, and task behavior | [Manage RSS feeds](/bound/guides/rss-feeds/) |
-| **Connector bindings** | Platform event subscriptions, backing tasks, model settings, and detach controls | [Agent system](/bound/concepts/agent-system/) |
-| **Skills** | Skill import, inspection, and removal | [Manage skills](/bound/guides/manage-skills/) and [Skills and activation](/bound/concepts/skills/) |
+| **Webhooks** | Controls for creating endpoints, inspecting deliveries, rotating secrets, and changing whether unauthenticated webhooks are permitted cluster-wide | [Manage webhooks](/bound/integrations/webhooks/) and [Security boundaries](/bound/concepts/security-boundaries/) |
+| **RSS feeds** | RSS or Atom subscriptions, polling settings, and task behavior | [Manage RSS feeds](/bound/integrations/rss-feeds/) |
+| **Connector bindings** | Platform event subscriptions, backing tasks, model settings, and detach controls | [Connect Discord](/bound/interfaces/discord/) and [Agent system](/bound/concepts/agent-system/) |
+| **Skills** | Skill import, inspection, and removal | [Manage skills](/bound/integrations/skills/) and [Skills and activation](/bound/concepts/skills/) |
 | **MCP servers** | Connected MCP servers, their tools, and the host that owns each connection | [Agent tools](/bound/reference/agent-tools/) and [System model](/bound/concepts/system-model/) |
 
 Allowing unauthenticated webhooks weakens the default request-authentication boundary. Review

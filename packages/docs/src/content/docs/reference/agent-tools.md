@@ -15,7 +15,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | --- | --- |
 | `memory` | Stores, retrieves, searches, and removes durable knowledge; it can also maintain relationships between memory entries. |
 | `skill` | Lists, reads, activates, and deactivates reusable instruction sets for the current thread. |
-| `task` | Creates and manages deferred, recurring, and event-driven scheduled work. `workspace` (`name` or `name@host`) binds the task's thread to a headless `boundless --workspace` session; see [Serve unattended threads from a workspace](/bound/guides/boundless/#serve-unattended-threads-from-a-workspace). |
+| `task` | Creates and manages deferred, recurring, and event-driven scheduled work. `workspace` (`name` or `name@host`) binds the task's thread to a headless `boundless --workspace` session; see [Serve unattended threads from a workspace](/bound/interfaces/boundless/#serve-unattended-threads-from-a-workspace). |
 | `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. |
 | `model_hint` | Changes the model selection for the current task. |
 | `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. |
@@ -27,7 +27,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `hostinfo` | Displays registered-host and capability information, including the local node's booted sync crypto suite and, for each sync peer, whether a pre-shared key protects it (`psk on` / `psk off`; never key material). Each node block also shows the suite and PSK peers that host advertises on its synced `hosts` row (`crypto:` / `psk peers:`), and a **Sync crypto mismatches** section flags host pairs whose suites differ or where only one side holds a pre-shared key for the other, which cannot complete a handshake. |
 | `connector` | Manages connector access when platform connectors make it available. `channels` returns each event's `delivery` and `payloadSchema`; `attach` accepts an optional `delivery_mode`. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
-| `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Work orchestration with Yards](/bound/guides/orchestrate-with-yard/). |
+| `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Work orchestration with Yards](/bound/concepts/yards/). |
 
 `connector` is conditionally available where configured platform connectors support it.
 Native tools are distinct from the other tool sources described in [Tool sources](#tool-sources).
@@ -53,7 +53,7 @@ behavior.
 
 `skill` controls per-thread use of skills. A skill's body becomes part of that thread's
 stable prompt context while active. See [Skills](/bound/concepts/skills/) for the model
-and [Manage skills](/bound/guides/manage-skills/) to import, inspect, or delete skills;
+and [Manage skills](/bound/integrations/skills/) to import, inspect, or delete skills;
 those management operations are not `skill` tool actions.
 
 | Action | Effect |
@@ -84,7 +84,7 @@ input. See [Agent system](/bound/concepts/agent-system/) for scheduler behavior.
 
 `on_event` stores the event key as given. An advisory key such as `advisory:approved:<id>` or
 `advisory:resolved:<id>` parks the task behind an operator decision; see
-[Advisories](/bound/concepts/web-ui/#advisories) for the key list.
+[Advisories](/bound/interfaces/web-ui/#advisories) for the key list.
 
 `advisory` state changes follow the same rules as the web UI: `approve` and `dismiss` accept a
 `proposed` or `deferred` advisory, `defer` accepts a `proposed` one, and `apply` accepts an
@@ -94,7 +94,7 @@ input. See [Agent system](/bound/concepts/agent-system/) for scheduler behavior.
 friction entry records something that happened without blocking the work and requires `detail`
 (what happened), `recommended_action` (what removes it), and `impact` (why it was not a
 blocker); `evidence` is optional. Because the action is already written, the entry skips the
-`advisory:created:friction` triage wakeup. See [Friction entries](/bound/concepts/web-ui/#friction-entries).
+`advisory:created:friction` triage wakeup. See [Friction entries](/bound/interfaces/web-ui/#friction-entries).
 
 ## Cross-thread delivery
 
@@ -131,7 +131,7 @@ delivers a cancellation error to the thread:
 - Shutting down the host. On the next start, the host resolves leftover placeholders from
   executions it no longer runs with an interrupted error.
 
-Inside a [Yard](/bound/guides/orchestrate-with-yard/) program, `background: true` is rejected
+Inside a [Yard](/bound/concepts/yards/) program, `background: true` is rejected
 for every tool, because a deferred result has no resolution path in a Yard run. Yield several
 effects through `all()` for concurrency instead.
 
@@ -144,7 +144,7 @@ caller.
 | --- | --- |
 | Native tools | Bound's built-in agent capabilities, indexed on this page. |
 | Platform connector tools | Tools supplied by available platform connectors. Event-bound threads receive scoped tools; ordinary threads receive read-only platform tools. |
-| Configured MCP servers | Commands exposed by each configured Model Context Protocol (MCP) server. See [Connect MCP servers](/bound/guides/mcp-servers/). |
+| Configured MCP servers | Commands exposed by each configured Model Context Protocol (MCP) server. See [Connect MCP servers](/bound/integrations/mcp-servers/). |
 | Live `boundless` client | Host file and shell tools supplied for the duration of a connected terminal-client session. See [`boundless` client tools](#boundless-client-tools). |
 | Responses API caller | Function definitions supplied by the caller. Bound returns function calls, and the caller executes them and sends back the results. See [Responses API](/bound/reference/responses-api/). |
 

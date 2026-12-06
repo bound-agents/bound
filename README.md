@@ -9,43 +9,35 @@ Bound is a personal agent that maintains state across multiple hosts. Messages, 
 
 ## Prerequisites
 
-- An LLM backend (one of):
-  - [Ollama](https://ollama.com) running locally — easiest to start
-  - AWS Bedrock access
-  - Any OpenAI-compatible endpoint (Cerebras, z.AI, OpenCode Go, etc.)
-  - [umans.ai](https://code.umans.ai) — self-configuring; routed through its Anthropic Messages API with prompt caching (`UMANS_API_KEY`)
+- A model backend: a local runtime such as [Ollama](https://ollama.com), a cloud provider such as AWS Bedrock, or any OpenAI-compatible endpoint. See [Model providers](https://bound-agents.github.io/bound/getting-started/model-providers/) for the full list and setup.
 
 ## Quick start
 
-Download the latest binaries from the [releases page](https://github.com/bound-agents/bound/releases). Each release carries `bound`, `boundctl` and `boundless` for four targets: `linux-amd64`, `linux-arm64`, `darwin-arm64` (Apple Silicon only) and `windows-x64` (`.exe`), named `<binary>-<target>`, for example `bound-linux-amd64` or `bound-windows-x64.exe`. Verify the downloads against the release's `SHA256SUMS`, then make the binary executable and put it on your `PATH`:
+Download `bound`, `boundctl`, and `boundless` for your platform (`linux-amd64`, `linux-arm64`, `darwin-arm64`, or `windows-x64`) from the [releases page](https://github.com/bound-agents/bound/releases). Binaries are named `<binary>-<target>`, for example `bound-linux-amd64` or `bound-windows-x64.exe`. Verify downloads against the release's `SHA256SUMS`, then make the binary executable and put it on your `PATH`:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing      # macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
 mv bound-linux-amd64 bound
 chmod +x bound
 sudo mv bound /usr/local/bin/
 bound --version
 ```
 
-The macOS binaries are ad-hoc signed, not notarized; clear the download quarantine with `xattr -d com.apple.quarantine bound` before the first run. See [Release artifacts](https://bound-agents.github.io/bound/guides/cli-operations/#release-artifacts) for the full asset list.
+On macOS, clear the download quarantine with `xattr -d com.apple.quarantine bound` before the first run; on Windows, rename `bound-windows-x64.exe` to `bound.exe` and add its folder to `PATH`. See [Release artifacts](https://bound-agents.github.io/bound/operations/cli/#release-artifacts) for checksum verification and the full asset list.
+
+Then configure a backend and start Bound:
 
 ```bash
-# Pick a backend
-bound init --ollama
-bound init --bedrock --region us-east-1
-bound init --opencode-go
-bound init --umans          # needs UMANS_API_KEY; self-configuring
-
+bound init --ollama     # or --bedrock, --opencode-go, --umans; see Model providers
 bound start
 ```
 
-Open [http://localhost:3001](http://localhost:3001). The sync protocol listens on port 3000 (`PORT`); the web UI on port 3001 (`WEB_PORT`).
+Open [http://localhost:3001](http://localhost:3001). The [Quick start](https://bound-agents.github.io/bound/getting-started/quick-start/) walks through each step.
 
-To start Bound at login or boot and restart it after a crash, run `bound service install` (launchd on macOS, `systemd --user` on Linux). Variables your shell profile sets are not visible to the service; pass them with `--env KEY`. See [Run Bound as a service](https://bound-agents.github.io/bound/guides/run-as-service/).
+To start Bound at login or boot and restart it after a crash, run `bound service install` (launchd on macOS, `systemd --user` on Linux). Variables your shell profile sets are not visible to the service; pass them with `--env KEY`. See [Run Bound as a service](https://bound-agents.github.io/bound/operations/run-as-service/).
 
 ## Boundless — terminal coding agent
 
-`boundless` connects a terminal workspace to a running Bound server and supplies local file and shell tools for that session. The agent can read, edit, and run commands in the working directory while conversations, memory, and tasks remain in Bound. See the [Boundless guide](https://bound-agents.github.io/bound/guides/boundless/) for its tool contract and safety boundaries.
+`boundless` connects a terminal workspace to a running Bound server and supplies local file and shell tools for that session. The agent can read, edit, and run commands in the working directory while conversations, memory, and tasks remain in Bound. See the [Boundless guide](https://bound-agents.github.io/bound/interfaces/boundless/) for its tool contract and safety boundaries.
 
 ```bash
 boundless
@@ -74,7 +66,7 @@ All operator configs support a `.js` alternative that takes precedence over JSON
 
 ## Further reading
 
-- [Docs site — CLI & Operations](https://bound-agents.github.io/bound/guides/cli-operations/) — `bound init/start`, `boundctl`, `boundless`, build pipeline
+- [Docs site — CLI & Operations](https://bound-agents.github.io/bound/operations/cli/) — `bound init/start`, `boundctl`, `boundless`, build pipeline
 - [Docs site — Configuration Reference](https://bound-agents.github.io/bound/reference/configuration/) — per-field reference for every config file
 - [docs/design/architecture.md](docs/design/architecture.md) — package dependency graph and data flow
 - [CONTRIBUTING.md](CONTRIBUTING.md) — testing conventions, critical invariants, contributor checklist

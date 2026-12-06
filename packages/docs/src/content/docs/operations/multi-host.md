@@ -21,7 +21,7 @@ supported backend needed on that host.
 - A supported model backend for each host that provides inference
 
 If Bound is not yet installed, complete the installation step in the
-[quick start](/bound/guides/quick-start/#1-install-bound) on each machine.
+[quick start](/bound/getting-started/quick-start/#1-install-bound) on each machine.
 
 ## 1. Initialize the hub
 
@@ -148,7 +148,7 @@ maintenance window; the commands below do not provide an atomic transition or ro
 5. Run `boundctl sync-status` and inspect **Network** to verify actual connections and expected
    synchronized state before resuming normal work.
 
-See the [CLI and operations reference](/bound/guides/cli-operations/) for `drain`, recovery,
+See the [CLI and operations reference](/bound/operations/cli/) for `drain`, recovery,
 consistency-check, and maintenance commands.
 
 ## Tune a slow inference relay

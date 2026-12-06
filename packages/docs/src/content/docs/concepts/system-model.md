@@ -76,5 +76,3 @@ tools, skills, or client session.
   replication and relays.
 - [Security boundaries](/bound/concepts/security-boundaries/) explains capability and
   trust boundaries.
-- [Architecture reference](/bound/reference/architecture/) maps these concepts to Bound
-  components.

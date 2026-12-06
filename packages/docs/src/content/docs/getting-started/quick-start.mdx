@@ -7,14 +7,14 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 Install Bound, connect a model provider, and send a first message in the web UI. The walkthrough
 below covers ChatGPT, GitHub Copilot, and Ollama; Bound also supports Anthropic, AWS Bedrock,
-OpenAI-compatible endpoints, and other providers listed in the
-[model backend configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
+OpenAI-compatible endpoints, and other providers listed in
+[Model providers](/bound/getting-started/model-providers/).
 
 ## Prerequisites
 
 - macOS (Apple Silicon), Linux (amd64 or arm64), or Windows (x64)
-- A supported model provider from the
-  [configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson)
+- A supported model provider from
+  [Model providers](/bound/getting-started/model-providers/)
 
 ## 1. Install Bound
 
@@ -58,7 +58,7 @@ Add `%LOCALAPPDATA%\bound` to your `PATH`, or invoke `bound.exe` from that direc
 </Tabs>
 
 For checksum verification and the full list of release binaries, see
-[Release artifacts](/bound/guides/cli-operations/#release-artifacts).
+[Release artifacts](/bound/operations/cli/#release-artifacts).
 
 ## 2. Connect a model provider
 
@@ -70,9 +70,10 @@ cd bound
 ```
 
 Choose a provider to configure. For API-key and other providers, run `bound init` with a preset
-from [`bound init`](/bound/guides/cli-operations/#bound-init) or edit `config/model_backends.js`
+from [`bound init`](/bound/operations/cli/#bound-init) or edit `config/model_backends.js`
 using the
-[configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
+[configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson). Each provider's setup is described in
+[Model providers](/bound/getting-started/model-providers/).
 
 <Tabs>
 <TabItem label="ChatGPT">
@@ -142,8 +143,8 @@ message.
 
 ## Next steps
 
-- [Use the `boundless` terminal client](/bound/guides/boundless/) for local repository workflows.
-- [Configure additional model providers](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
-- [Run Bound as a service](/bound/guides/run-as-service/) to keep the server running in the background.
+- [Use the `boundless` terminal client](/bound/interfaces/boundless/) for local repository workflows.
+- [Configure additional model providers](/bound/getting-started/model-providers/).
+- [Run Bound as a service](/bound/operations/run-as-service/) to keep the server running in the background.
 - [How Bound fits together](/bound/concepts/system-model/) for an overview of threads, memory,
   tools, and multi-host operation.

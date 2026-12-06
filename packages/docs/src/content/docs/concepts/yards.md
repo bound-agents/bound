@@ -113,6 +113,6 @@ over, the internal workflow.
 In the web UI and the `boundless` terminal client, an active Yard run renders as an interactive
 execution tree that updates live while the trace is running and rebuilds from the persisted
 program and result after reload. See
-[Web UI reference](/bound/concepts/web-ui/#yard-execution-graphs) and
-[Follow Yard execution](/bound/guides/boundless/#follow-yard-execution) for status states and
+[Web UI reference](/bound/interfaces/web-ui/#yard-execution-graphs) and
+[Follow Yard execution](/bound/interfaces/boundless/#follow-yard-execution) for status states and
 step controls.

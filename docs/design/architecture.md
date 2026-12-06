@@ -225,4 +225,4 @@ Every write to a synced table also writes to `change_log` via the transactional 
 - [Inference Backends](inference-backends.md) -- LLM driver shims, capabilities, model routing
 - [Agent System](agent-system.md) -- agent loop, scheduler, commands, MCP bridge
 - [Web and Discord](web-and-discord.md) -- HTTP API, WebSocket, Svelte UI, Discord bot
-- [CLI and Operations](https://bound-agents.github.io/bound/guides/cli-operations/) -- init, start, management commands, binary build
+- [CLI and Operations](https://bound-agents.github.io/bound/operations/cli/) -- init, start, management commands, binary build

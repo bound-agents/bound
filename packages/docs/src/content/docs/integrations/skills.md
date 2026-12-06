@@ -34,7 +34,7 @@ For details about the skill format, see [Skills](/bound/concepts/skills/).
 boundctl skill import <path>
 ```
 
-For additional command-line guidance, see [CLI operations](/bound/guides/cli-operations/).
+For additional command-line guidance, see [CLI operations](/bound/operations/cli/).
 
 ## Inspect a skill
 

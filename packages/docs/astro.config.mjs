@@ -10,6 +10,21 @@ import { sidebar } from "./src/sidebar";
 export default defineConfig({
 	site: "https://bound-agents.github.io",
 	base: "/bound/",
+	redirects: {
+		"/guides/quick-start": "/bound/getting-started/quick-start/",
+		"/concepts/web-ui": "/bound/interfaces/web-ui/",
+		"/guides/boundless": "/bound/interfaces/boundless/",
+		"/guides/acp-editor": "/bound/interfaces/acp-editor/",
+		"/guides/mcp-servers": "/bound/integrations/mcp-servers/",
+		"/guides/webhooks": "/bound/integrations/webhooks/",
+		"/guides/rss-feeds": "/bound/integrations/rss-feeds/",
+		"/guides/manage-skills": "/bound/integrations/skills/",
+		"/guides/run-as-service": "/bound/operations/run-as-service/",
+		"/guides/multi-host": "/bound/operations/multi-host/",
+		"/guides/cli-operations": "/bound/operations/cli/",
+		"/guides/orchestrate-with-yard": "/bound/concepts/yards/",
+		"/reference/architecture": "/bound/concepts/system-model/",
+	},
 	integrations: [
 		starlight({
 			title: "Bound",
@@ -47,6 +62,9 @@ export default defineConfig({
 				},
 			],
 			sidebar,
+			editLink: {
+				baseUrl: "https://github.com/bound-agents/bound/edit/main/packages/docs/",
+			},
 		}),
 	],
 });

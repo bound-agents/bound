@@ -72,6 +72,6 @@ A skill moves through these lifecycle stages:
 
 Removing a stored skill and deactivating it in a thread are different operations.
 
-Follow [Manage skills](/bound/guides/manage-skills/) for import, inspection, and removal
+Follow [Manage skills](/bound/integrations/skills/) for import, inspection, and removal
 procedures. In the web UI, these controls are in the **Skills** section of
-[Connections](/bound/concepts/web-ui/#connections).
+[Connections](/bound/interfaces/web-ui/#connections).

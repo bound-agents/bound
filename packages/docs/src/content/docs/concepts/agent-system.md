@@ -51,8 +51,8 @@ actions, and parameters.
 Recurring, deferred, and event-driven tasks all trigger the same agent loop. Once triggered,
 they follow the same model-decision, tool-call, and tool-result cycle as a user message.
 
-External events enter through integrations such as [webhooks](/bound/guides/webhooks/),
-[RSS feeds](/bound/guides/rss-feeds/), and platform connectors. Connectors can also
+External events enter through integrations such as [webhooks](/bound/integrations/webhooks/),
+[RSS feeds](/bound/integrations/rss-feeds/), and platform connectors. Connectors can also
 contribute scoped tools appropriate to the receiving thread.
 
 While a connector-bound thread's loop runs, the connector can show that the agent is working.

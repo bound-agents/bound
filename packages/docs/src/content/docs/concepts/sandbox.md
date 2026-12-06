@@ -41,7 +41,7 @@ a running guest without a restart.
 
 The first command boots a Linux guest and copies the virtual
 `/home/user` and `/tmp` into it. Later commands reuse that running guest, which takes a few
-milliseconds instead of a fresh boot. Before each command, only the files you changed in the
+milliseconds instead of a fresh boot. Before each command, only the files changed in the
 virtual filesystem are copied in, and the command always sees those changes. After it, only
 the files the guest changed are copied back, so they persist like any other virtual-file
 write.
@@ -99,7 +99,7 @@ cannot be deleted, moved over, or renamed while a command runs.
 
 ## Next steps
 
-- [Use the `boundless` terminal client](/bound/guides/boundless/) to connect a working
+- [Use the `boundless` terminal client](/bound/interfaces/boundless/) to connect a working
   directory and use its file and shell tools.
 - [Agent tools](/bound/reference/agent-tools/) lists the available file and shell operations.
 - [Security boundaries](/bound/concepts/security-boundaries/) explains the surrounding trust

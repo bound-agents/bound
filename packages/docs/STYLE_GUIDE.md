@@ -25,9 +25,9 @@ Every page has one primary purpose:
 - **Reference:** Precise lookup material such as commands, fields, schemas, endpoints, and
   limits. Organize reference pages around the thing being described.
 
-The sidebar category defines the page type. Use `tutorials/`, `guides/`, `concepts/`, and
-`reference/` for new URLs when practical, but preserve an established public URL unless a
-redirect is part of the same change. The site home page is the only type exception.
+The sidebar category defines the page type. Use `getting-started/`, `interfaces/`,
+`integrations/`, `operations/`, `concepts/`, and `reference/` for new URLs when practical, but
+preserve an established public URL unless a redirect is part of the same change. The site home page is the only type exception.
 
 Do not combine several page types because they concern the same feature. Link between a
 task page, its conceptual explanation, and its reference material.

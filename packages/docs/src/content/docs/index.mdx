@@ -6,7 +6,7 @@ hero:
   tagline: One persistent agent context across hosts, models, and interfaces.
   actions:
     - text: Quick start
-      link: /bound/guides/quick-start/
+      link: /bound/getting-started/quick-start/
       icon: right-arrow
       variant: primary
     - text: View on GitHub
@@ -14,6 +14,8 @@ hero:
       icon: external
       variant: minimal
 ---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 :::caution[Experimental]
 Bound is experimental and does not yet provide production stability guarantees.
@@ -38,12 +40,27 @@ interfaces on different machines available to the same agent.
 - **Choose an interface:** Use the web UI, Discord, or the `boundless` terminal client
   with the same agent state.
 
-## Next steps
+## Where to start
 
-- **Run Bound locally:** [Complete the quick start](/bound/guides/quick-start/).
-- **Understand the system:** Read [How Bound fits together](/bound/concepts/system-model/).
-- **Use Bound for terminal workflows:** [Set up the `boundless` terminal client](/bound/guides/boundless/).
-- **Distribute models or interfaces across machines:** [Configure optional multi-host
-  operation](/bound/guides/multi-host/).
-- **Learn the web UI:** [Review the web UI reference](/bound/concepts/web-ui/).
-- **Look up a setting:** [Use the configuration reference](/bound/reference/configuration/).
+<CardGrid>
+  <LinkCard
+    title="Quick start"
+    description="Install Bound, configure a model backend, and open the web UI."
+    href="/bound/getting-started/quick-start/"
+  />
+  <LinkCard
+    title="Model providers"
+    description="Choose and configure a model backend."
+    href="/bound/getting-started/model-providers/"
+  />
+  <LinkCard
+    title="Terminal client (boundless)"
+    description="Work with the agent from a terminal workspace."
+    href="/bound/interfaces/boundless/"
+  />
+  <LinkCard
+    title="Multi-host cluster"
+    description="Share models, tools, and interfaces across machines."
+    href="/bound/operations/multi-host/"
+  />
+</CardGrid>

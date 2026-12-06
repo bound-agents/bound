@@ -60,4 +60,4 @@ errors to standard error so your editor can display them.
 - **`boundless` cannot reach Bound:** Configure the Bound server URL through the client configuration used by `boundless`.
 - **Workspace actions are unavailable:** Review the editor's tool permissions and approve file or shell access when prompted.
 
-For more detail, see [Use the `boundless` terminal client](/bound/guides/boundless/), [security boundaries](/bound/concepts/security-boundaries/), and [`boundless` CLI options](/bound/guides/cli-operations/#boundless).
+For more detail, see [Use the `boundless` terminal client](/bound/interfaces/boundless/), [security boundaries](/bound/concepts/security-boundaries/), and [`boundless` CLI options](/bound/operations/cli/#boundless).

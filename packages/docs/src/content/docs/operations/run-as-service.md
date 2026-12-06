@@ -126,7 +126,7 @@ because it replaces the file at its own path, and it is not available on Windows
 
 For a mirror, pass `--artifact-url-template` and `--sha256sums-url`; add `--sha256sums-sig-url`
 and `--signing-public-key` to require an ML-DSA-87 signature over `SHA256SUMS`. See
-[`bound service`](/bound/guides/cli-operations/#bound-service) for the flags.
+[`bound service`](/bound/operations/cli/#bound-service) for the flags.
 
 ## Roll out a release across the cluster
 
@@ -134,7 +134,7 @@ and `--signing-public-key` to require an ML-DSA-87 signature over `SHA256SUMS`. 
 `site_id` order, the hub last (or first with `--hub-first`). Each host's daemon runs a reconciler
 that starts its own upgrade once every host before it reports `upgraded` for the target. Watch progress with
 `boundctl rollout status`; the commands are listed under
-[`boundctl rollout`](/bound/guides/cli-operations/#roll-out-a-release-across-the-cluster).
+[`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
 
 When it is a host's turn, its daemon starts `bound service upgrade` as a detached process with the
 target's URLs and `--outcome-file <data_dir>/rollout-outcome.json`. The upgrade runs the steps
@@ -239,4 +239,4 @@ bound service preflight --config-dir ~/bound/config --db-path /tmp/bound-copy.db
 launchd had not
 finished unloading the previous instance. Wait a few seconds and run install again.
 
-For every flag, see [CLI and operations](/bound/guides/cli-operations/#bound-service).
+For every flag, see [CLI and operations](/bound/operations/cli/#bound-service).
