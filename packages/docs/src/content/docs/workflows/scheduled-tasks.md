@@ -12,96 +12,54 @@ Use Bound's scheduler to run one-time follow-ups, recurring cron jobs, and event
 
 ## Schedule a task
 
-Ask the agent to schedule a task in any thread, or invoke the `task` tool with `action: "schedule"`. Every scheduled task takes exactly one trigger (`delay`, `cron`, or `on_event`) and instructions in `task_description` or `payload` (when both are provided, `payload` takes precedence).
+Ask the agent to schedule a task in any thread. Describe when the task should run and what the agent should do when it fires.
 
-### One-time deferred tasks (`delay`)
+### One-time follow-ups
 
-Use `delay` with a positive integer and unit (`s`, `m`, `h`, or `d`), or pass `now`, `immediate`, or `0` to dispatch on the next scheduler poll:
-
-```text
-Schedule a deferred task in 2h to check whether the staging migration finished and summarize any errors.
-```
-
-Underlying `task` parameters:
-
-```json
-{
-  "action": "schedule",
-  "delay": "2h",
-  "task_description": "Check whether the staging migration finished and summarize any errors."
-}
-```
-
-### Recurring cron tasks (`cron`)
-
-Use `cron` with a five-field expression (`minute hour day month weekday`):
+Specify a relative delay (in seconds, minutes, hours, or days) or ask the agent to queue a task to run immediately:
 
 ```text
-Schedule a cron task at "0 9 * * 1-5" to review open pull requests and post a morning summary.
+In 2 hours, check whether the staging migration finished and summarize any errors.
 ```
 
-Underlying `task` parameters:
+### Recurring schedules
 
-```json
-{
-  "action": "schedule",
-  "cron": "0 9 * * 1-5",
-  "task_description": "Review open pull requests and post a morning summary."
-}
+Specify a recurring cadence in plain language or with a five-field cron expression (`minute hour day month weekday`):
+
+```text
+Every weekday at 9:00 AM (0 9 * * 1-5), review open pull requests and post a morning summary.
 ```
 
-### Event-driven tasks (`on_event`)
+### Event-driven tasks
 
-Use `on_event` to wake a task when a matching event fires, such as an advisory transition (`advisory:approved:<id>`, `advisory:created:friction`, or `advisory:resolved:<id>`):
+Ask the agent to wait for an event, such as an advisory approval, before running a follow-up action:
 
-```json
-{
-  "action": "schedule",
-  "on_event": "advisory:approved:advisory-id",
-  "task_description": "Apply the approved configuration change and verify health."
-}
+```text
+Propose the routing update as an advisory, then schedule a task to apply the change and verify health once the advisory is approved.
 ```
 
 See [Scheduled work](/bound/reference/agent-tools/#scheduled-work) and [Agent system](/bound/concepts/agent-system/) for how triggers enter the agent loop.
 
 ## Chain dependent tasks
 
-Build multi-step workflows by linking a downstream task to an upstream task ID:
+Ask the agent to run a follow-up task after an earlier task finishes. Specify whether the follow-up should run only when the earlier task succeeds, and whether the agent should pass the full output, only the completion status, or a file reference for large results:
 
-- **`after`:** Waits until the specified task ID finishes before the downstream task can run.
-- **`require_success`:** Set to `true` so the downstream task stays blocked if the upstream task fails.
-- **`inject_mode`:** Controls how Bound passes upstream outcomes into the downstream task:
-  - `results` (default): Injects the dependency's output into the downstream context.
-  - `status`: Injects completion status without full output text.
-  - `file`: Passes a file reference when upstream output is large.
-
-Example follow-up task that runs only if an earlier audit task succeeds:
-
-```json
-{
-  "action": "schedule",
-  "delay": "now",
-  "after": "<upstream-task-id>",
-  "require_success": true,
-  "inject_mode": "results",
-  "task_description": "Open issues for each high-severity finding from the audit."
-}
+```text
+After the nightly security audit finishes successfully, pass its findings to a follow-up task that opens issues for each high-severity item.
 ```
 
 ## Control context, models, and failure alerts
 
-Tune how a scheduled task loads history, selects models, and reports failures:
+Specify runtime behavior in plain language when scheduling or updating a task:
 
-| Parameter | Default | Purpose |
-| --- | --- | --- |
-| `no_history` | `false` | Set to `true` to skip loading prior thread messages on each run. Useful for stateless cron jobs and event handlers. |
-| `model_hint` | Cluster default | Pin the task to a model ID, logical model, or alias. Validated against available cluster models when scheduled or updated. |
-| `allow_fallback` | `false` | Set to `true` to use the model's fallback chain if `model_hint` is unavailable at fire time while keeping the stored hint unchanged. When `false`, an unavailable literal model parks the task. |
-| `alert_threshold` | `3` | Number of consecutive failures before Bound creates an operational advisory. Must be greater than `0`. |
+- **Stateless runs:** Ask for a task to run without prior thread history so each firing starts from a clean context. This fits recurring checks and event handlers that do not depend on earlier conversation turns.
+- **Model pinning:** Pin a task to a specific model ID, logical model, or cluster role such as `fast`. Bound validates the model against available cluster models when scheduling or updating the task.
+- **Model fallback:** Allow fallback so Bound uses the model's fallback chain if the pinned model is unavailable when the task fires, while keeping the saved preference intact. Without fallback enabled, an unavailable literal model parks the task.
+- **Failure alerts:** Set how many consecutive failures trigger an operational advisory. The default threshold is 3.
 
 ## Bind unattended coding tasks to a workspace
 
-Scheduled tasks have no interactive terminal attached. To give an unattended task access to host file and shell tools (`boundless_*`), run a headless workspace session against the target Git repository:
+Scheduled tasks have no interactive terminal attached. To give an unattended task access to host file and shell tools, run a headless workspace session against the target Git repository:
 
 ```bash
 boundless --workspace ~/src/my-repo
@@ -109,16 +67,10 @@ boundless --workspace ~/src/my-repo
 
 By default, the workspace registers under the directory name (`my-repo`). Override the name with `--workspace-name`.
 
-Pass `workspace` when scheduling the task:
+Ask the agent to schedule the task against that workspace:
 
-```json
-{
-  "action": "schedule",
-  "cron": "0 3 * * *",
-  "workspace": "my-repo",
-  "no_history": true,
-  "task_description": "Run the test suite and report any new failures."
-}
+```text
+Schedule a stateless task every night at 3:00 AM on workspace my-repo to run the test suite and report any new failures.
 ```
 
 Use `name` to target any host serving that workspace, or `name@host` to target a specific host. Bound gives each bound thread an isolated Git worktree and applies the same write-confinement sandbox as an interactive `boundless` session. See [Serve unattended threads from a workspace](/bound/interfaces/boundless/#serve-unattended-threads-from-a-workspace) for worktree cleanup and host options.
@@ -130,47 +82,27 @@ Use `name` to target any host serving that workspace, or `name@host` to target a
 1. Open **Timetable** in the web UI.
 2. Filter tasks by status (`pending`, `running`, `failed`, `cancelled`, or `completed`).
 3. Select a task row to inspect its ID, run count, failure count, schedule, host, and thread.
-4. Select **History** to toggle `no_history` or **Fallback** to toggle `allow_fallback`.
+4. Select **History** to toggle stateless execution or **Fallback** to toggle model fallback.
 5. Select **Cancel** and then **Confirm** to cancel an active or pending task.
 
 See [Timetable](/bound/interfaces/web-ui/#timetable) for an overview of the view.
 
-### Update a task with `task` or `boundctl`
+### Update a task
 
-Change mutable settings on an existing task without rescheduling it. The `task` tool's `update` action accepts `task_id` and any combination of `no_history`, `allow_fallback`, `model_hint`, and `alert_threshold` (omitted fields stay unchanged; pass `model_hint: ""` to return to the cluster default):
-
-```json
-{
-  "action": "update",
-  "task_id": "<task-id>",
-  "model_hint": "fast",
-  "no_history": true,
-  "alert_threshold": 5
-}
-```
-
-A running task cannot update itself through `task`; use `model_hint` to change the active turn's model. Schedule triggers and payloads cannot be edited in place; cancel the task and schedule a replacement.
-
-From the command line, update the same settings with `boundctl`:
+Ask the agent to change a task's history mode, model, fallback setting, or failure alert threshold without rescheduling it, or update the same settings from the command line with `boundctl`:
 
 ```bash
 boundctl task update <task-id> --no-history --model fast --alert-threshold 5
 ```
 
-### Cancel tasks with `cancel`
+Replace `<task-id>` with the task's ID from **Timetable**. To return a task to the cluster default model, ask the agent to clear its pinned model or pass `--model ""` to `boundctl`. Schedule triggers and task instructions cannot be edited in place; cancel the task and schedule a replacement.
 
-Ask the agent to cancel a task by ID or by matching text in its payload:
+### Cancel a task
 
-```json
-{
-  "task_id": "<task-id>"
-}
+Ask the agent to cancel a task by name or ID, or cancel it from **Timetable**:
+
+```text
+Cancel the morning pull request summary task.
 ```
 
-```json
-{
-  "payload_match": "morning summary"
-}
-```
-
-Heartbeat tasks cannot be cancelled. Tasks that back a live webhook or platform connector handle stay protected while the binding exists; delete the webhook or detach the connector handle to retire them.
+Heartbeat tasks cannot be cancelled directly. Tasks that back a live webhook or platform connector handle stay protected while that binding exists; delete the webhook or detach the connector handle to retire them.

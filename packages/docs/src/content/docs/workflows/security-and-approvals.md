@@ -17,26 +17,20 @@ An advisory can pause a workflow until an operator reviews and approves the plan
 
 ### How the approval loop works
 
-1. The agent creates an advisory with the `advisory` tool (`action: "create"`), placing the proposed change in `title`, `detail`, and `recommended_action`.
-2. The agent schedules a continuation task with the `task` tool using `on_event: "advisory:approved:<id>"` and goes idle:
+1. Ask the agent to propose a plan as an advisory and wait for approval before applying it:
 
-   ```json
-   {
-     "action": "schedule",
-     "on_event": "advisory:approved:<advisory-id>",
-     "task_description": "Apply the approved routing change and verify health."
-   }
+   ```text
+   Draft the routing change as an advisory and wait for approval before applying it and verifying health.
    ```
 
-   Replace `<advisory-id>` with the ID returned when the advisory was created.
-3. Open **Advisories** in the web UI and select the proposed entry to review its detail, impact, and recommended action.
-4. Enter a rationale note and choose an outcome:
-   - **Approve** moves a `proposed` or `deferred` advisory to `approved` and wakes any task waiting on `advisory:approved:<id>` or `advisory:resolved:<id>`.
-   - **Defer** moves a `proposed` advisory to `deferred` until a later date and fires `advisory:deferred:<id>`.
-   - **Dismiss** closes a `proposed` or `deferred` advisory as `dismissed` and fires `advisory:dismissed:<id>` (and `advisory:resolved:<id>`).
-5. Once the continuation completes, mark the approved advisory `applied` with a closing note.
+2. Open **Advisories** in the web UI and select the proposed entry to review its detail, impact, and recommended action.
+3. Enter a rationale note and select an outcome:
+   - **Approve** accepts the proposal and runs the agent's waiting continuation task automatically.
+   - **Defer** postpones the proposal until a later date.
+   - **Dismiss** closes the proposal without running the continuation.
+4. Once the continuation completes, mark the approved advisory as applied with a closing note.
 
-Every state transition requires a note so later reviewers can see why the decision was made. To handle both approvals and rejections in one workflow, subscribe a cleanup task to `advisory:resolved:<id>`. See [Advisories](/bound/interfaces/web-ui/#advisories) for the full list of advisory states, friction entries, and event triggers.
+Every state transition requires a note so later reviewers can see why the decision was made. See [Advisories](/bound/interfaces/web-ui/#advisories) for the full list of advisory states and friction entries.
 
 ## Restrict sandbox HTTP egress
 

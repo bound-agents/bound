@@ -37,22 +37,27 @@ Manage scheduled tasks via an `action` parameter.
 runs in its own thread with its own context window, so it does not consume the
 current conversation's budget. Use `delay` for one-shot deferred work, `cron` for
 recurring work, `on_event` for event-driven work. Use `after` / `require_success`
-to chain dependencies and `inject_mode` to feed a dependency's results forward.
+to chain dependencies and `inject_mode` (`results` | `status` | `file`) to feed a
+dependency's results forward. Set `workspace` (`name` or `name@host`) to bind the
+task's thread to a headless `boundless --workspace` session, and `allow_fallback: true`
+to opt into the model's fallback chain if `model_hint` is unavailable at fire time.
 **Always populate `payload`** with the full instructions — the `task_description`
 field is display-only metadata and is not delivered to the waking thread.
 - **`action=update`** — mutate an existing task by `task_id` without recreating it.
-Updatable config fields: `no_history` (false re-enables history), `model_hint`
-(empty string clears back to the system default), `alert_threshold`. Omitted fields
-are left unchanged. Lifecycle/scheduling fields are not updatable here — use
-`cancel` to stop a task. A task cannot update *itself*: when the running task's id
-matches `task_id` the call is refused, so a task loop can't silently rewrite its own
-config (e.g. clearing its own `model_hint` mid-run). To change the running task's
-model, use the `model_hint` tool.
+Updatable config fields: `no_history` (false re-enables history), `allow_fallback`
+(false opts back out), `model_hint` (empty string clears back to the system default),
+`alert_threshold`. Omitted fields are left unchanged. Lifecycle/scheduling fields are
+not updatable here — use `cancel` to stop a task. A task cannot update *itself*: when
+the running task's id matches `task_id` the call is refused, so a task loop can't
+silently rewrite its own config (e.g. clearing its own `model_hint` mid-run). To
+change the running task's model, use the `model_hint` tool.
 
 ### `cancel`
-Cancel a scheduled task. Targets either a specific `task_id` or every task whose
-payload matches a `payload_match` substring. The heartbeat task is uncancellable
-by design.
+Cancel a scheduled task or an in-flight background tool execution. Targets a specific
+`task_id`, every task whose payload matches a `payload_match` substring, or a
+`background_id` reported by a backgrounded shell/MCP command. The heartbeat task is
+uncancellable by design, and tasks backing live webhooks or connector handles stay
+protected while the binding exists.
 
 ### `query`
 Execute one **read-only** statement against the database: `SELECT`,

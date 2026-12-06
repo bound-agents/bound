@@ -25,6 +25,9 @@ Leave these out of user-facing pages:
   names, retry/backoff schedules, polling intervals, staging filenames, and log-field schemas.
 - **Acceptance-criteria edge cases:** Narrow bugfix invariants and internal state-machine
   transitions that do not change how an operator uses or troubleshoots Bound.
+- **Agent tool-call payloads:** Raw JSON tool arguments or parameter schemas for tools only
+  the model invokes (such as `task`, `memory`, `aux`, or `advisory`). Show plain-language
+  prompts, web UI actions, config files, or CLI commands that the operator actually runs.
 
 ## Information architecture
 
