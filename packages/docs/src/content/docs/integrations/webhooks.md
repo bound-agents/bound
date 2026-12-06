@@ -21,13 +21,10 @@ Use this guide to receive a signed event from GitHub and process it with Bound.
 
 Saving creates a delivery thread and a pending event task for the webhook.
 
-Optional task behavior can also be set at create time:
+The form also offers optional task settings: a custom prompt, a model selection for the task and
+its delivery thread, and an option to include or omit prior conversation history.
 
-- `prompt`, mapped to the linked event task's `system_prompt_addition`
-- `model_hint`, applied to the linked event task and its delivery thread
-- `no_history`, applied to the linked event task
-
-The secret is shown only when the webhook is created. Later `GET` requests do not return it.
+Bound displays the signing secret only at creation time. Store it immediately.
 
 ## 2. Copy the delivery URL
 
@@ -38,12 +35,8 @@ which listens on port `3000` by default. A URL has this form:
 http://your-hub-host:3000/webhook/github
 ```
 
-If a reverse proxy fronts the hub, route this path to the hub's sync server on port `3000`,
-which handles webhook delivery. The web API on port `3001` does not.
-
-The create response does not include a delivery URL. API clients can request candidate URLs
-with `GET /api/webhooks/:id/urls`, choose one reachable by the sender, and configure the
-sender to post to `/webhook/<name>` on that sync listener.
+If a reverse proxy fronts the hub, route `/webhook/<name>` to the hub's sync server on port
+`3000`, which exclusively handles webhook deliveries.
 
 ## 3. Configure GitHub
 

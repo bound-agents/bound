@@ -12,11 +12,8 @@ or available only while a client is connected.
 A cluster arranges these parts around a sync link and a relay path:
 
 - **Hub and spokes.** The hub and each spoke host exchange selected durable state over a sync link.
-- **Loop host.** One host receives a trigger and owns the resulting work. On it, a persistent agent holds a thread, a thread carries a task, and a task drives the agent loop. A client session can attach to that thread.
+- **Loop host.** The host (also called the trigger host) that receives a trigger and owns the resulting agent loop. On it, a persistent agent holds a thread where interactive messages and scheduled or event-driven tasks drive the loop. A client session can attach to that thread.
 - **Relay.** From the agent loop, an inference or tool relay reaches a backend or model, a tool server, or a live client to serve the request.
-
-The **loop host** (also called the trigger host) receives a trigger and owns the resulting
-agent loop.
 
 A **cluster** is the set of Bound hosts that share selected state. A **host** is one
 running Bound instance with its own local database, configuration, and capabilities. In

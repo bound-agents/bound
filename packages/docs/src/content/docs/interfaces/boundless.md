@@ -29,8 +29,8 @@ boundless
 
 By default, the client connects to `http://localhost:3001` and creates a thread for the
 current working directory. The client session is the live connection; the thread is the
-conversation that can be resumed later. To use another server, see
-[Connect to another server](/bound/reference/boundless/#connect-to-another-server).
+conversation that can be resumed later. To use another server, pass `--url` as described in
+[Command-line arguments](/bound/reference/boundless/#command-line-arguments).
 
 ## 3. Verify the live session
 
@@ -50,11 +50,10 @@ While connected, `boundless` exposes file, search, and shell tools scoped to you
 directory. See [Agent tools](/bound/reference/agent-tools/#boundless-client-tools) for the tool
 list.
 
-`boundless_find_symbol` and `boundless_ast_query` answer structural questions that a regex search
-answers poorly. `boundless_find_symbol` separates a symbol's definitions from its references.
-`boundless_ast_query` matches presets such as `functions` or `imports`, node types, or tree-sitter
-S-expressions. Both return `path:line:hash:kind:preview` hits whose `line:hash` anchor feeds
-`boundless_edit` directly. See [Code-intelligence tools](/bound/reference/agent-tools/#code-intelligence-tools).
+Alongside text search, the agent has structural code-intelligence tools (`boundless_find_symbol`
+and `boundless_ast_query`) that distinguish symbol definitions from references and query syntax
+trees directly. See [Code-intelligence tools](/bound/reference/agent-tools/#code-intelligence-tools)
+for their full capabilities and parameters.
 
 :::danger[Filesystem access]
 Read access follows the operating-system permissions of the `boundless` process. Writes and shell
@@ -64,18 +63,14 @@ and `.git/hooks` stay read-only, and direct writes to Bound's system database ar
 `boundless` in a directory whose contents are appropriate for the thread to access.
 :::
 
-With the network open, sandboxed commands can resolve hostnames and verify TLS certificates
-against the system trust store, so Go-based CLIs such as `gh` and `kubectl` work on macOS as
-well as tools like `curl` that read a CA bundle file.
+### Long-running commands in the background
 
-### Run a command in the background
-
-Pass `background: true` to `boundless_bash` to start a long command, such as a test suite or a
-build, without blocking the thread. The call returns a placeholder with a background execution
-id, and the command's output replaces it and wakes the thread when the command exits. The
-status row counts the command as background work until then. Cancel it with the `cancel`
-tool's `background_id`, or by cancelling the thread. See
-[Background tool execution](/bound/reference/agent-tools/#background-tool-execution).
+The agent can run long commands, such as test suites or builds, in the background without
+blocking the thread. While a command runs, the status row tracks it as active background work;
+its output wakes the thread when it exits. Cancel a running background command by cancelling
+the thread or asking the agent to stop it. See
+[Background tool execution](/bound/reference/agent-tools/#background-tool-execution) for tool
+parameters.
 
 ### Find and stop processes
 
@@ -98,8 +93,6 @@ The override applies only to the current thread and lasts until a thread switch,
 
 The override is reachable only from `/sandbox` typed in the client. The agent cannot change its own confinement.
 
-On a host where the sandbox cannot run, `/sandbox` reports the passthrough state and `/sandbox allow` explains that an extra writable path has no effect until the sandbox can confine commands.
-
 ## Add attachments
 
 Attach several files to one message before sending it. Paste an image into the composer to stage it as an attachment. On macOS, `boundless` reads images through `pngpaste` or `osascript`; on Linux it uses `wl-paste` or `xclip`; on Windows it uses PowerShell. Install a reader appropriate to your platform when pasting an image.
@@ -108,7 +101,7 @@ Press Escape while the input is empty to clear every staged attachment.
 
 ## Follow replies and auxiliary work
 
-Replies, reasoning, and tool calls stream into the terminal as the model writes them. Foreground and background auxiliary invocations show a live card while the client is connected. A client that connects after an invocation starts sees the completed result once it lands. For the status row and tool output indicators, see [Status and tool output](/bound/reference/boundless/#status-and-tool-output).
+Replies, reasoning, tool calls, and auxiliary agent invocations stream live in the terminal. For status indicators and how large output is handled, see [Status and tool output](/bound/reference/boundless/#status-and-tool-output).
 
 ## Resume an existing thread
 
@@ -123,7 +116,7 @@ session attached to that thread.
 
 ## Follow Yard execution
 
-A running `yard` call shows live progress in the terminal as an inline card: each effect's status, target, and duration, with concurrent effects grouped. When the run finishes, the card moves into scrollback with its program, input, and result. With `--fullscreen`, press `Ctrl+O` or click a card to inspect runs and aux agents; see [Fullscreen layout](/bound/reference/boundless/#fullscreen-layout).
+Running `yard` workflows display live progress in the terminal as effects execute and record their program, input, and result on completion. In `--fullscreen` mode, press `Ctrl+O` to open the inspector and examine runs and auxiliary agents; see [Fullscreen layout](/bound/reference/boundless/#fullscreen-layout).
 
 ## Serve unattended threads from a workspace
 

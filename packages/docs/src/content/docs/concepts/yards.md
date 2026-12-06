@@ -54,9 +54,9 @@ capability boundaries.
 All work inside a Yard runs under the same access controls, sandboxing, and side-effect rules as
 direct agent work.
 
-Each run has bounded time and parallel work. When multiple scopes can change files, the agent should
-assign non-overlapping change scopes. Work intended for release should be reviewed and validated
-before release.
+Each run enforces time and concurrency limits. For file-editing work across multiple areas, the
+plan partitions changes into non-overlapping scopes and runs review and validation stages before
+delivering changes intended for release.
 
 ## Limits
 
@@ -66,17 +66,17 @@ available evidence, and the final response reports what remains. Some failures, 
 lost client session, end the run outright (see
 [Auxiliary agents](/bound/concepts/auxiliary-agents/)).
 
-## What the result should report
+## What the result covers
 
-The final response should identify:
+A completed Yard run summarizes the outcome in the main thread, including:
 
-- completed work and its validation;
+- completed work and how it was validated;
 - incomplete or unexamined scopes;
 - blockers and remaining risks;
 - resulting artifacts, such as changed files, reports, or other deliverables.
 
-This reporting boundary keeps the delivered outcome evaluable without needing access to, or control
-over, the internal workflow.
+Operators can evaluate the delivered outcome from this summary without inspecting the internal
+workflow.
 
 ## Inspecting Yard execution
 

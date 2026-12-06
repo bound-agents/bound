@@ -24,11 +24,14 @@ For stateless OpenAI-compatible inference at `POST /v1/responses`, see the
 | `PATCH /api/threads/:id` | Rename or update a thread |
 | `GET /api/threads/:id/status` | Get live turn status |
 | `GET /api/threads/:id/cost` | Get thread spend summary |
-| `GET /api/threads/:id/children` | List a thread's live child threads (aux invocations), oldest first, as `{ children: [{ id, title, agent_id, agent_name, created_at, last_message_at }] }`; 404 when the thread does not exist |
+| `GET /api/threads/:id/children` | List a thread's live child threads (auxiliary invocations), oldest first |
 | `GET /api/threads/:id/messages` | List messages in a thread |
 | `POST /api/threads/:id/messages` | Send a message to a thread |
 | `POST /api/threads/:id/redact` | Redact messages in a thread |
 | `POST /api/threads/:id/messages/:messageId/redact` | Redact a single message |
+
+`GET /api/threads/:id/children` returns `{ children: [{ id, title, agent_id, agent_name, created_at, last_message_at }] }`,
+or `404` when the thread does not exist.
 
 ## Webhooks
 
@@ -136,18 +139,35 @@ Skill authoring limits:
 | `GET /api/agent-name` | Read the main agent's name as `{ agent_name, modified_at, max_length }`; `agent_name` is `null` when unset |
 | `POST /api/agent-name` | Set the main agent's name with `{ agent_name }`. The name is trimmed and capped at 64 characters without control characters; an invalid name returns `400`. `null` or an empty string clears it |
 | `GET /api/persona` | Read the cluster-wide persona |
-| `POST /api/persona` | Update the cluster-wide persona (up to 64 KB). Optional `expected_modified_at` enables optimistic concurrency: if it does not match the stored `modified_at`, the write is rejected with `409 Conflict` |
+| `POST /api/persona` | Update the cluster-wide persona (up to 64 KB) |
 | `GET /api/status` | Read host status |
-| `GET /api/status/network` | Read cluster network and sync status. Each host carries `crypto_suite` (its booted sync suite) and `psk_peers` (peer site ids it holds a pre-shared key for, never key material); both are `null` when the host advertises no sync crypto status |
-| `GET /api/status/models` | List advertised models across the cluster, one row per logical model, sorted by display name; `drained` is true when every route is disabled |
-| `GET /api/routing/models` | Settings > Models assembly, sorted by display name; drained routes carry `drain_reason` and `drained_at` |
-| `PUT /api/routing/models/:logical/route-order` | Set route order; `[]` resets to the default order; `422` for a RouteId neither advertised nor already listed |
-| `PUT /api/routing/models/:logical/fallback-policy` | Set refusal fallback; `422` for self-fallback or an unadvertised target; an empty custom list is stored as `never` |
-| `GET /api/routing/cluster-defaults` | Cluster defaults: `default_fallback_models` (array), `roles` (role to logical model), `aliases` (array of `{ provider_key, logical_model }` objects), `default_effort` (level or `null`), and `model_efforts` (logical model to level) |
-| `PUT /api/routing/cluster-defaults` | Set roles, aliases, the cluster fallback list, and runtime effort. The body must be a JSON object. `default_effort` is a level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or `null` to clear it. `model_efforts` is a patch map: a level sets that logical model's entry, `null` clears the key, absent keys keep their stored value. `400` for a non-object body, an invalid level, or an invalid shape; `422` when a new target or `model_efforts` key names an unknown model (empty clears; unchanged dangling targets are kept) |
-| `POST /api/routing/routes/:routeId/drain` | Disable a route with an optional `reason`; `422` for an unadvertised route |
+| `GET /api/status/network` | Read cluster network and sync status |
 | `POST /api/status/cancel/:threadId` | Cancel an active turn on a thread |
 | `GET /api/metrics` | Query inference cost, token, cache, latency, and relay metrics, including per-provider usage (`tokens.byProvider`) |
+
+`POST /api/persona` accepts an optional `expected_modified_at` for optimistic concurrency and
+returns `409 Conflict` when it does not match the stored `modified_at`. `GET /api/status/network`
+includes each host's `crypto_suite` and `psk_peers` (peer site IDs protected by a pre-shared key,
+never key material), or `null` when a host advertises no sync crypto status.
+
+## Models and routing
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/status/models` | List advertised logical models across the cluster, sorted by display name |
+| `GET /api/routing/models` | List logical models with their routes, route order, fallback policy, and drain status |
+| `PUT /api/routing/models/:logical/route-order` | Set route order for a logical model (`[]` resets to default) |
+| `PUT /api/routing/models/:logical/fallback-policy` | Set refusal fallback policy for a logical model |
+| `GET /api/routing/cluster-defaults` | Read cluster-wide roles, aliases, fallback models, and runtime effort defaults |
+| `PUT /api/routing/cluster-defaults` | Update cluster-wide roles, aliases, fallback models, and runtime effort defaults |
+| `POST /api/routing/routes/:routeId/drain` | Disable a route with an optional `reason` |
+
+Notes on routing endpoints:
+
+- `GET /api/status/models` sets `drained: true` when every route for a model is disabled; `GET /api/routing/models` includes `drain_reason` and `drained_at` on drained routes.
+- `PUT /api/routing/models/:logical/route-order` returns `422` for a `RouteId` that is neither advertised nor already listed. `PUT /api/routing/models/:logical/fallback-policy` returns `422` for self-fallback or an unadvertised target, and stores an empty custom list as `never`. `POST /api/routing/routes/:routeId/drain` returns `422` for an unadvertised route.
+- `GET /api/routing/cluster-defaults` returns `default_fallback_models`, `roles`, `aliases` (`{ provider_key, logical_model }[]`), `default_effort`, and `model_efforts`.
+- `PUT /api/routing/cluster-defaults` expects a JSON object. Set `default_effort` to a valid level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or `null` to clear it. `model_efforts` is a patch map: a level sets that logical model's entry, `null` removes it, and omitted keys keep their stored value. Returns `400` for an invalid body or level, and `422` when a new target or `model_efforts` key names an unknown model.
 
 ## OAuth providers
 
@@ -155,8 +175,18 @@ These endpoints sign in model backends that use OAuth tokens (`chatgpt-oauth` an
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/oauth/providers` | List OAuth backends as `{ available, providers, captureHosts }` (`captureHosts`: the serving host, then online peers that can catch the ChatGPT `localhost:1455` redirect, each `{ siteId, hostName, remote }`); each provider reports `id`, `provider`, `authenticated`, optional `expiresAt` and `accountLabel`, `loopback`, and the latest sign-in `session` |
-| `POST /api/oauth/providers/:backendId/start` | Start a sign-in. GitHub Copilot returns a device-code flow with `verificationUri` and `userCode`; ChatGPT accepts an optional `{ captureHost }` body (`auto`, `local`, or a peer `siteId`; `400` for a peer that is not online) and returns a PKCE flow with `authorizeUrl`, `callbackListening`, `callbackHost` (`{ siteId, hostName, remote }` while a listener runs), and `callbackError` (why none runs) |
+| `GET /api/oauth/providers` | List OAuth backends, sign-in status, and available redirect capture hosts |
+| `POST /api/oauth/providers/:backendId/start` | Start an OAuth sign-in flow for a backend |
 | `POST /api/oauth/providers/:backendId/complete` | Finish a PKCE sign-in with `{ sessionId, redirectUrl }` pasted from the browser; `409` when the session is no longer pending |
 | `GET /api/oauth/providers/:backendId/status` | Read a sign-in session, selected by the optional `sessionId` query parameter |
 | `POST /api/oauth/providers/:backendId/cancel` | Cancel a sign-in session (the latest one when `sessionId` is omitted) |
+
+`GET /api/oauth/providers` returns `{ available, providers, captureHosts }`. Each provider reports
+`id`, `provider`, `authenticated`, optional `expiresAt` and `accountLabel`, `loopback`, and the
+latest `session`. `captureHosts` lists the serving host followed by online peers that can catch
+the ChatGPT `localhost:1455` redirect (`{ siteId, hostName, remote }`).
+
+`POST /api/oauth/providers/:backendId/start` returns a device-code flow (`verificationUri`,
+`userCode`) for GitHub Copilot, or a PKCE flow (`authorizeUrl`, `callbackListening`,
+`callbackHost`, `callbackError`) for ChatGPT. ChatGPT accepts an optional `{ captureHost }` body
+(`auto`, `local`, or an online peer's `siteId`, returning `400` for an offline peer).

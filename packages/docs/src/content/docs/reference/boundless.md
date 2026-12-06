@@ -23,6 +23,9 @@ that starts with `-` needs the attached form.
 `boundless` has no single-dash short flags. A token such as `-x` fails with
 `Error: Unknown flag: -x` and exits 1, as does an unknown long flag such as `--bogus`.
 
+`--url` overrides the configured server URL for the current run without persisting it. The
+default URL is `http://localhost:3001`.
+
 `--fullscreen` opts into the [fullscreen layout](#fullscreen-layout). Without it, `boundless`
 keeps the default layout.
 
@@ -35,16 +38,6 @@ terminal UI. See
 
 For the same options in the CLI overview, see
 [`boundless` in the CLI reference](/bound/operations/cli/#boundless).
-
-## Connect to another server
-
-Override the configured server URL for the current run:
-
-```bash
-boundless --url http://my-server:3001
-```
-
-The override isn't persisted. The default URL is `http://localhost:3001`.
 
 ## Slash commands and keyboard shortcuts
 
@@ -81,7 +74,7 @@ Plain `↑` / `↓` still recall input history, and printable keys still type in
 
 ### Yard cards and the inspector
 
-Yard cards render in the transcript where their run started, truncated with a `Ctrl+O to inspect` hint when long.
+Yard cards render in the transcript where their run started.
 
 `Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector as a floating pane over the transcript. The list holds every Yard run on the thread with its effects, and every `aux` invocation from this thread, each with status and duration. `Enter` opens the selected entry: a Yard run shows its program, input, effects, and result; an effect shows its status, timing, error, and output; an aux invocation loads the aux thread's messages. Runs that finished before this terminal attached can still be opened from the thread's saved results, though their tool and `infer()` effects aren't recorded.
 
@@ -92,16 +85,16 @@ In the inspector, `↑`/`↓` or `j`/`k` move and scroll, `PgUp`/`PgDn` page, `g
 Dragging across the transcript highlights the span and copies the raw message text on release, without terminal soft-wrap line breaks or card borders. The copy uses an OSC 52 escape (tmux and GNU screen need clipboard passthrough enabled) and the native clipboard command when one is present. The activity line confirms the character count.
 
 `Ctrl+F` opens a search bar above the input. Typing matches case-insensitively and jumps to the
-first match at or below the current view; the bar shows the active match as `N/M`. `Enter` or `↓`
-moves to the next match, `Shift+Enter` or `↑` to the previous one. Matches are highlighted, and
-the active match uses a different color. `Esc` closes the search and returns typing to the input.
+first match at or below the current view. `Enter` or `↓` moves to the next match, and
+`Shift+Enter` or `↑` moves to the previous one. `Esc` closes the search and returns typing to
+the input.
 
 The terminal's own click-and-drag selection still works behind its bypass modifier (`Shift` in most
 terminals, `Option` in iTerm2 and Terminal.app).
 
 ### Images and exit
 
-Images pasted in this session render in place on kitty-protocol terminals (kitty, Ghostty, Konsole). Other terminals show a half-block preview, when one exists, and the `[image …]` caption. On exit, `boundless` restores the primary screen and prints a short summary with the `boundless --attach <thread-id> --fullscreen` command to resume. Use `/inspect`, or reattach, to read the transcript again.
+Images pasted in this session render in place on kitty-protocol terminals (kitty, Ghostty, Konsole). Other terminals show a half-block preview, when one exists, and the `[image ...]` caption. On exit, `boundless` restores the primary screen and prints a short summary with the `boundless --attach <thread-id> --fullscreen` command to resume. Use `/inspect`, or reattach, to read the transcript again.
 
 ## Client configuration files
 
@@ -121,8 +114,7 @@ thread's system prompt. The default set is `README.md`, `CONTRIBUTING.md`, `AGEN
 
 `AGENTS.local.md` and `CLAUDE.local.md` are developer-local companions loaded alongside their
 repository-scoped base file. When `AGENTS.md` is present, `CLAUDE.md` is skipped (and
-`AGENTS.local.md` similarly takes precedence over `CLAUDE.local.md`). Context files are loaded
-once at session start.
+`AGENTS.local.md` similarly takes precedence over `CLAUDE.local.md`).
 
 Context files are read once at session start. Instruction files in subdirectories, such as a nested `AGENTS.md`, are delivered to the agent when it first reads a file in that subtree.
 

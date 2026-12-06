@@ -23,11 +23,11 @@ work, or an external event. The loop then:
 The loop host coordinates this cycle. [Inference routing](/bound/concepts/inference/) and
 tool routing can place individual operations on another host without moving the loop itself.
 
-The main agent's system prompt carries the cluster-wide [persona](/bound/reference/configuration/#persona)
-and, when set, the configured [`agent_name`](/bound/reference/configuration/#agent_name) as
-`Configured display name: <name>`. Auxiliary agents use their own identity in place of the persona
-and name. Platform connector accounts, such as a Discord bot, use the name set in their
-platform configuration.
+Each turn runs with an identity in its system context. For the main agent, that includes the
+cluster-wide [persona](/bound/reference/configuration/#persona) and optional
+[`agent_name`](/bound/reference/configuration/#agent_name). Auxiliary agents substitute their own
+identity, and platform connector accounts, such as a Discord bot, use the name configured in their
+platform settings.
 
 ## Tool categories
 
@@ -56,8 +56,6 @@ External events enter through integrations such as [webhooks](/bound/integration
 contribute scoped tools appropriate to the receiving thread.
 
 A task runs on its own model hint first, then its thread's hint, then the cluster default model.
-Tasks need a live thread: a task whose thread was deleted does not run, and the operator
-replaces it with a new task on a live thread.
 
 Task dependencies, scheduling, claiming, interruption, and recovery are lifecycle concerns
 rather than parts of the model's decision cycle. See the [work

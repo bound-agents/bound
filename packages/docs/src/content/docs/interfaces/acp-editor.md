@@ -1,6 +1,6 @@
 ---
 title: Connect an ACP editor
-description: Optionally connect an ACP-compatible editor to Bound through boundless for agent sessions with editor-managed tools.
+description: Connect an ACP-compatible editor to Bound through boundless for agent sessions with editor-managed tools.
 ---
 
 The `boundless` terminal client can run as an [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent, exposing Bound to any ACP-compatible editor. Bound continues to provide inference, memory, and model routing; the editor remains responsible for workspace tools and their permission prompts.
@@ -38,7 +38,7 @@ Before connecting an editor, confirm the following are in place:
 
 ## Session modes
 
-Each session exposes a **Mode** selector. Models appear by display name, such as `Gemini 4 Neon`.
+Each session exposes a **Mode** selector.
 
 | Mode | Permission prompts | Filesystem sandbox |
 | --- | --- | --- |

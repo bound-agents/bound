@@ -68,13 +68,9 @@ Replay `reasoning` items exactly as an earlier response returned them. For model
 stateless requests; dropping the items degrades multi-step tool use. A reasoning item
 followed by a user or developer message, or by nothing, is dropped.
 
-Encrypted reasoning is bound to the provider that minted it: the `encrypted_content` blob only
-decrypts on the exact provider endpoint that produced it. When one model id is served by more
-than one provider or deployment (for example, the same id reached through Bedrock Mantle on one
-host and the ChatGPT/Codex backend on another), Bound stamps each reasoning item's minting
-provider and drops encrypted content that a different provider cannot decrypt, retrying once with
-it stripped if the endpoint still rejects the replay. See the [encrypted-reasoning provenance
-gotcha](https://github.com/bound-agents/bound/blob/main/docs/gotchas.md#encrypted-reasoning-is-bound-to-the-provider-that-minted-it).
+Encrypted reasoning is bound to the provider that minted it. When a request routes to a different
+provider than the one that produced an `encrypted_content` item, Bound strips the incompatible
+encrypted payload automatically.
 
 Message `content` is either a string or a parts array. The endpoint handles these part types:
 
@@ -162,7 +158,7 @@ The endpoint sends a heartbeat every 5 seconds while it waits for the first mode
 
 ## Model resolution
 
-The endpoint uses the same `resolveModel()` path as the agent loop. It checks local backends
+The endpoint uses the same model-resolution path as the agent loop. It checks local backends
 first. If another host serves the requested model, inference streams over the relay
 transport. Local and relayed inference have the same response shape, so the client cannot
 tell from the response which host served the request.

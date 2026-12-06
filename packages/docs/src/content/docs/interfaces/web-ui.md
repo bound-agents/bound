@@ -16,13 +16,13 @@ The Bound web UI runs on the web server, which defaults to
 **Contains:** The thread's messages, live activity, and interaction surface. Threads opened
 from **System Map** appear here.
 
-Use the pencil beside the header title to rename the thread. Replies, reasoning, and tool calls stream into the conversation as the agent writes them. Notifications injected into the thread, such as task completions, new advisories, and introspect requests from other threads, render as notification cards.
+Threads can be renamed inline from the header. Replies, reasoning, and tool calls stream into the conversation as the agent writes them. Notifications injected into the thread, such as task completions, new advisories, and introspect requests from other threads, render as notification cards.
 
 The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts.
 
 ### Yard execution graphs
 
-Yard runs render as inline stage timelines that update live while the run is in flight. The header shows the trace id, elapsed time, and overall status, and a collapsed **Program** block holds the Yard source. Each step shows its kind (`aux`, `infer`, or `tool`), its target, and its status. Sequential and parallel steps are grouped, and an aux step links to its thread with **open line ↗**. Click a step to expand its arguments, prompt, and result, or use **Expand all** and **Collapse all**.
+Yard runs render as inline stage timelines that update live while the run is in flight. Each timeline shows the trace ID, elapsed time, overall status, and the Yard source program. Steps are grouped by sequential and parallel stages and show their kind (`aux`, `infer`, or `tool`), target, and status. Expand any step to inspect its arguments, prompt, and result, or open an aux step's thread directly.
 
 **Related documentation:** [Agent system](/bound/concepts/agent-system/) explains how a
 thread advances through the agent loop. [Work lifecycle](/bound/concepts/work-lifecycle/)
@@ -33,8 +33,7 @@ explains the states around active and interrupted work.
 **Purpose:** Find and inspect conversations and memory relationships.
 
 **Contains:** Thread search, live activity, thread creation, inline thread renaming, links into
-**Line**, and an interactive memory graph. Use the pencil beside a thread's timestamp to edit its
-title; Enter or leaving the field saves it, while Escape cancels.
+**Line**, and an interactive memory graph.
 
 **Related documentation:** [System model](/bound/concepts/system-model/) explains the place
 of threads in Bound. [Memory and knowledge graph](/bound/concepts/memory/) explains the
@@ -81,27 +80,21 @@ Each state change wakes scheduled work waiting on it, so an advisory can serve a
 
 A friction entry records something that went wrong without blocking the work: what happened,
 why it was not a blocker, and what would remove it. Bound files one automatically for each
-new signature of a thread alert, a task failure, a refused model that was substituted, a sticky
-route that could not be resolved, and a turn that stayed empty after its retries. The agent can
-also file one with the `advisory` tool.
-
-The title is the signature: the message with ids, numbers, and quoted names stripped, prefixed
-with `friction:`. Every occurrence of one defect lands on the same entry, whichever thread or
-task produced it. Bound stores no occurrence count or last-seen time; the occurrences stay in
-the thread messages, turns, and logs.
+distinct thread alert, task failure, substituted model refusal, unresolvable sticky route, or
+empty turn after retries. The agent can also file one with the `advisory` tool. Repeated
+occurrences of the same defect across threads or tasks reuse the existing entry.
 
 | Status | Meaning |
 | --- | --- |
 | `proposed` | Untriaged. An entry Bound filed has an empty action. |
 | `approved` | Triaged: the fix is agreed but not done. |
-| `applied` | The friction is removed. A later occurrence reopens the entry to `proposed`, with a note naming the build that saw it. |
+| `applied` | The friction is removed. A later occurrence reopens the entry to `proposed`. |
 | `dismissed` | Expected, or won't fix. Later occurrences leave it dismissed. |
 | `deferred` | Transient; checked again at the defer date. |
 
 A task scheduled with `on_event: advisory:created:friction` triages new entries. It wakes for
 each entry Bound files and for each reopened one. Entries the agent files with an action already
-written skip triage. While any friction entry is `proposed`, the agent's per-turn context carries
-one line with the count and the newest signatures.
+written skip triage.
 
 **Related documentation:** [Work lifecycle](/bound/concepts/work-lifecycle/) explains how
 operational state relates to ongoing work. [Agent tools](/bound/reference/agent-tools/)
@@ -143,10 +136,8 @@ selected time range.
 - **Cost timeline:** Spending over time by model, split into input, output, cache-read, and
   cache-write components.
 - **Token charts:** Input, output, cache-read, and cache-write tokens.
-- **Providers:** Turns, tokens, cost, and errors per configured provider, with each
-  provider's share of turns and cost. The provider comes from the turn's route
-  (`site:provider:backend`), summed across hosts and backends. Turns recorded without a
-  route are counted under `unattributed`.
+- **Providers:** Turns, tokens, cost, and errors per configured provider, aggregated across
+  hosts and backends, with each provider's share of turns and cost.
 - **Cache hit timeline:** Prompt-cache hit rate over time.
 - **Latency:** Response latency by model.
 - **Relay cycles:** Cross-host relay timing and success rates.
@@ -169,7 +160,7 @@ operation](/bound/concepts/sync/) explains cluster-wide state visibility.
 
 **Purpose:** Manage cluster-wide model routing preferences and inspect per-host route supply.
 
-**Contains:** A searchable list of logical models, each with its route and host counts and a health dot: green when a preferred route is healthy, amber when the model is serving through a fallback, and gray when no route is available or health is unknown.
+**Contains:** A searchable list of logical models, each with its route count, host count, and health status: healthy when a preferred route is active, degraded when serving through a fallback or backing off, and unavailable or unknown when no active route is reporting health.
 
 Selecting a model opens its routes in preference order as `provider:model on host`. Each route shows its automatic health status, controls to reorder it, and an **Enabled** toggle that excludes it. The **Fallback policy** selector sets how the model handles refusals: **Cluster default**, **Custom list**, or **Never fall back**. The **Roles & aliases** section maps the built-in `default`, `heavy`, and `fast` roles and custom alias names to cluster models.
 

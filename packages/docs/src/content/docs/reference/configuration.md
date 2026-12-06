@@ -17,7 +17,7 @@ replicates or belongs to a single request or thread.
 | Scope | Meaning | Entries on this page |
 | --- | --- | --- |
 | **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `psk.js` / `psk.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json` |
-| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name) |
+| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name), [`routing.model_roles`](#routingmodel_roles), [`routing.default_effort` and `routing.model_efforts`](#routingdefault_effort-and-routingmodel_efforts), [`routing.default_fallback_models`](#routingdefault_fallback_models) |
 | **Per-thread or client-local concept** | Selected or derived for a single thread, turn, or client. | Per-thread backend cache windows and per-call model effort |
 
 Unless a field description explicitly says otherwise, a file entry configures the host that
@@ -87,14 +87,14 @@ Maps Bound users to identities on supported platforms.
 
 ## `model_backends.js` / `model_backends.json`
 
-Bound loads `model_backends.js` when it exists; otherwise it loads `model_backends.json`. The JavaScript form is an ESM-like module that `export default`s the LLM backends and routing configuration and runs in Bound's bounded QuickJS evaluator. Only the JavaScript form permits a backend `price(turn)` callback; JSON remains strict static configuration. Both forms reject undeclared fields through the same strict schema.
+Configures the LLM backends a host serves locally, along with routing, pricing, and caching settings. Only `model_backends.js` supports a `price(turn)` callback; see [JavaScript alternatives](#javascript-alternatives) for module rules.
 
 An empty `backends` array is valid for a hub-only node that relays all inference to spokes; in that case `default` must be `""`.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `backends` | array&lt;backend&gt; | — | The backends this host can serve locally. May be empty (hub-only). |
-| `default` | string | `""` | Backend `id` used when a turn names no model. Must reference a real backend, or be `""` when `backends` is empty. May also name a self-configuring namespace's expanded id (`<entry-id>-<provider-model-id>`); it resolves when that namespace's lineup lands (see below). |
+| `default` | string | `""` | Backend `id` used when a turn names no model. Must reference a configured backend, a self-configuring namespace's expanded id (`<entry-id>-<provider-model-id>`), or `""` when `backends` is empty. See [Model providers](/bound/getting-started/model-providers/). |
 | `daily_budget_usd` | number ≥ 0 | absent | Optional soft daily spend ceiling. |
 | `models_dev` | models.dev block | absent | `models.dev` fallback-registry settings (see below). Absent means fetch the public catalog every 24h. |
 | `defaults` | defaults block | absent | Top-level operator-preference defaults applied to every backend that does not set the same field (see below). |
@@ -105,30 +105,37 @@ An empty `backends` array is valid for a hub-only node that relays all inference
 |-------|------|---------|---------|
 | `id` | string (non-empty) | — | Host-local backend identifier (for example, `"opus"` or `"copilot"`). Distinct from `model` and `logical_model`. |
 | `provider` | enum | — | One of `ollama`, `bedrock`, `bedrock-mantle`, `anthropic`, `openai-compatible`, `cerebras`, `zai`, `opencode-go`, `umans`, `chatgpt-oauth`, `github-copilot`. |
-| `model` | string (non-empty) | — | Provider-specific identifier (model name or Bedrock ARN). For `bedrock-mantle`, the Mantle model ID for the selected `provider_mode` (for example, `openai.gpt-5.4` or `anthropic.claude-sonnet-5`). Omitted for `umans` (the model lineup is fetched at runtime — see below). |
+| `model` | string (non-empty) | — | Provider-specific model identifier or Bedrock ARN. Omitted for self-configuring namespaces such as `umans`; see [Model providers](/bound/getting-started/model-providers/). |
 | `provider_mode` | enum `anthropic`\|`openai_responses` | — | Required for `bedrock-mantle`. Selects the Mantle protocol surface: Anthropic Messages (`/anthropic/v1/messages`) or OpenAI Responses (`/openai/v1/responses`). |
 | `base_url` | url | absent | Required for `ollama` and `openai-compatible`. Optional override for `bedrock-mantle` (default is derived from `region` and `provider_mode`) and `umans` (default `https://api.code.umans.ai`). |
 | `api_key` | string | absent | Required for `cerebras`, `anthropic`, `zai`, `opencode-go`, `umans`. Unused by `bedrock-mantle` (auth is AWS SigV4), `chatgpt-oauth`, and `github-copilot` (subscription OAuth tokens are used instead). |
-| `token_store_path` | string | `<config-dir>/chatgpt-auth.json` (`chatgpt-oauth`), `<config-dir>/copilot-auth.json` (`github-copilot`) | Path to the persisted OAuth token bundle. An absolute path is used as-is; a relative path resolves against the config directory. Create it with `bound login --chatgpt` or `bound login --copilot`, passing `--token-store-path` with the same value for any non-default file. Backends that share a path share one account; give each account its own path to run several on one host. |
+| `token_store_path` | string | `<config-dir>/chatgpt-auth.json` (`chatgpt-oauth`), `<config-dir>/copilot-auth.json` (`github-copilot`) | Path to the persisted OAuth token bundle. Relative paths resolve against the config directory. |
 | `region` | string | absent | AWS region (Bedrock, and required for `bedrock-mantle` — the Mantle endpoint host is region-scoped). |
 | `profile` | string | absent | AWS profile name (Bedrock and `bedrock-mantle`; falls back to the ambient credential chain when absent). |
-| `context_window` | int > 0 | — | Optional override of the model's context-window budget. Resolved automatically from the provider's discovery API, then `models.dev`. Set it to cap the window below what those sources report, or for a model neither source knows. Omitted for `umans` (fetched per-model). A backend whose window resolves from no source stays unready (see below). |
-| `logical_model` | string | absent | Operator-declared logical model this backend joins. Takes precedence over structural normalization but is overridden by a synced `model_aliases` entry. Absent → the logical model is resolved by normalization, or left unassigned when confidence is low. |
-| `price_per_m_input` | number ≥ 0 | derived | USD per million non-cached input tokens. Optional override. Normally resolved from the provider's pricing API, then `models.dev` — including context-tiered rates. Set it only to override those sources; a deliberate `0` (free local model) overrides them, while omitting it falls through to the derived price. |
-| `price_per_m_output` | number ≥ 0 | derived | USD per million output tokens. Optional override, same precedence as `price_per_m_input`. |
-| `price_per_m_cache_write` | number ≥ 0 | derived | USD per million cache-write tokens at the protocol's default cache lifetime (5m for Anthropic Messages and Bedrock Converse, 30m for OpenAI Responses). It is also the fallback rate for write tokens whose lifetime has no published price. Optional override; resolved from provider pricing or `models.dev` when unset. |
-| `price_per_m_cache_write_1h` | number ≥ 0 | derived | USD per million 1h-lifetime cache-write tokens. Optional override. When set, the 1h portion of a turn's reported write split bills at this rate and the rest at `price_per_m_cache_write`; when unset, 1h writes fall back to `price_per_m_cache_write`. The provider must report a per-lifetime write split for a lifetime-matched price to apply. When it does not, the whole cache-write total bills at the default-lifetime rate and the turn's pricing source is recorded as `estimate`. |
+| `context_window` | int > 0 | — | Optional override of the model's context-window budget. Resolved from provider discovery and `models.dev` when omitted; omitted for `umans`. |
+| `logical_model` | string | absent | Operator-declared logical model this backend joins. Takes precedence over structural normalization but is overridden by a synced `model_aliases` entry. |
+| `price_per_m_input` | number ≥ 0 | derived | USD per million non-cached input tokens. Overrides provider pricing and `models.dev` when set, including an explicit `0`. |
+| `price_per_m_output` | number ≥ 0 | derived | USD per million output tokens. Optional override with the same precedence as `price_per_m_input`. |
+| `price_per_m_cache_write` | number ≥ 0 | derived | USD per million default-lifetime cache-write tokens (5m for Anthropic Messages and Bedrock Converse, 30m for OpenAI Responses). |
+| `price_per_m_cache_write_1h` | number ≥ 0 | derived | USD per million 1h-lifetime cache-write tokens. Falls back to `price_per_m_cache_write` when unset or when the provider reports no per-lifetime split. |
 | `price_per_m_cache_read` | number ≥ 0 | derived | USD per million cache-read tokens. Optional override; resolved from provider pricing or `models.dev` when unset. |
-| `price` | function | absent | Optional `price(turn)` callback returning this turn's USD cost. Highest-precedence pricing source: it overrides the static `price_per_m_*` fields, provider pricing, and `models.dev`. It runs in the bounded evaluator and receives the turn's usage and static prices. Candidate evaluation and validation errors reject startup or reload; an error in a runtime-only branch falls back to the static/derived pricing. |
+| `price` | function | absent | Optional `price(turn)` callback in `model_backends.js` returning the turn's USD cost. Highest-precedence pricing source; see [Price callback](#price-callback). |
 | `capabilities` | capabilities override | absent | Force capability flags (see below). |
 | `thinking` | thinking config | absent | Extended-thinking / reasoning config (see below). |
-| `effort` | string (non-empty) | absent | Provider-validated reasoning depth. Common Anthropic and Bedrock Converse values are `low`, `medium`, `high`, `xhigh`, and `max`; other providers may support different values. An `effort` a model does not list is clamped to the nearest value it does, using the resolved reasoning ladder; with no resolved ladder the value is forwarded for the driver to accept or drop. Inherited from the top-level `defaults.effort` when unset here. At runtime the [`routing.model_efforts` and `routing.default_effort`](#routingdefault_effort-and-routingmodel_efforts) rows take precedence over this value, and an explicit per-invocation effort takes precedence over both; the winning value still passes the reasoning gates and ladder clamp. |
-| `max_output_tokens` | int > 0 | absent | Optional override of the per-backend output-token cap, applied as the lower of this value and the default limit. Normally resolved automatically from the provider's discovery API, then `models.dev`; set it to cap output below what those sources report, or for a model neither source knows. A resolved (non-override) value larger than 25% of the resolved context window is capped at 25%, because context management reserves the output limit out of the window; an explicit override here is always respected. |
+| `effort` | string (non-empty) | absent | Reasoning depth (for example, `low`, `medium`, `high`, `xhigh`, or `max`). Inherits `defaults.effort` when unset and is overridden by runtime effort settings. |
+| `max_output_tokens` | int > 0 | absent | Optional override of the per-backend output-token cap. Resolved from provider discovery and `models.dev` when omitted. |
 | `system_prompt_suffix` | string | absent | Text appended to the system prompt only when this backend serves the turn. |
 | `cache_ttl` | enum `5m`\|`1h` | absent (`5m`) | Prompt-cache TTL hint. Unsupported `1h` hints fall back to `5m`. |
 | `cache_warming` | cache-warming block | absent | Per-backend cache warming (see below). Absent disables warming for this backend. |
 | `connect_timeout_ms` | int > 0 | absent (off) | Deadline for receiving response headers. It applies on the host making the request and is not forwarded over the relay; streaming after headers uses separate timeout handling. |
 | `additional_headers` | map (string→string) | absent | Extra upstream HTTP headers for `openai-compatible`, `cerebras`, and `zai`. They apply on the host making the request and may override a same-named provider header, including `Authorization`. |
+
+Notes on backend fields:
+
+- Create an OAuth token bundle with `bound login --chatgpt` or `bound login --copilot`, passing `--token-store-path` for any non-default file. Backends that share a `token_store_path` share one account; assign separate paths to run multiple accounts on one host.
+- When `price_per_m_cache_write_1h` is set and the provider reports a per-lifetime split, the 1h portion bills at `price_per_m_cache_write_1h` and the remainder at `price_per_m_cache_write`. When a provider reports no split, the full cache-write total bills at the default-lifetime rate as an estimate.
+- An `effort` value unlisted for a model clamps to the nearest supported value on that model's reasoning ladder; without a resolved ladder, the value passes through to the driver. Runtime [`routing.model_efforts` and `routing.default_effort`](#routingdefault_effort-and-routingmodel_efforts) take precedence over static `effort`, and an explicit per-invocation effort takes precedence over both.
+- A resolved (non-override) `max_output_tokens` larger than 25% of the resolved context window is capped at 25% so context management preserves input headroom; an explicit override is always respected.
 
 **Capabilities override** (`capabilities`) — all fields optional booleans except
 `max_context`; set only to override what the catalog resolves from provider
@@ -145,11 +152,11 @@ object:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `type` | `enabled`\|`adaptive`\|`tool` | `enabled` + `budget_tokens` is the legacy fixed-budget shape (removed on Opus 4.7); `adaptive` lets the model decide, with depth set by the backend's `effort`. `tool` disables the provider's native reasoning and exposes Bound's optional `think({ thought })` scratchpad tool instead. When `thinking` is absent entirely, Bound derives the reasoning request from the model's resolved reasoning metadata: no reasoning support → none; a toggle or effort ladder → enabled; a provider-advertised adaptive capability → adaptive. |
+| `type` | `enabled`\|`adaptive`\|`tool` | `enabled` sets a fixed budget with `budget_tokens`; `adaptive` lets the model choose depth using `effort`; `tool` disables native reasoning and exposes Bound's `think({ thought })` scratchpad tool. |
 | `budget_tokens` | int > 0 | Legacy fixed thinking budget. Rejected (400) on Opus 4.7; incompatible with `adaptive` and `tool`. |
 | `display` | `omitted`\|`summarized` | Opt into visible reasoning text on Opus 4.7 (default `omitted`); incompatible with `enabled` and `tool`. |
 
-`tool` mode cannot set `effort`. It emits `Thinking complete - please continue your work.` after a `think` call and does not require the model to invoke that tool.
+When `thinking` is omitted, Bound derives the reasoning mode from the model's resolved capabilities: none for non-reasoning models, `enabled` for toggle or effort-ladder models, and `adaptive` when the provider advertises adaptive reasoning. `tool` mode cannot set `effort` and does not require the model to call `think`.
 
 **Cache-warming block** (`cache_warming`) — opt-in periodic poke that
 keeps the prompt cache hot on active threads so the next real message lands on a
@@ -177,11 +184,9 @@ catalog every 24 hours.
 | `url` | url | `https://models.dev/api.json` | Catalog endpoint. Point at a private mirror when the public host is unreachable. |
 | `refresh_interval_ms` | duration | `24h` | Background refresh cadence. Refreshes send `If-None-Match` with the cached `ETag`; a `304` keeps the existing snapshot. |
 
-Startup, periodic, and operator refreshes share one queue, so only one fetch runs at a time. When
-a refresh lands a changed snapshot, the host re-resolves its catalog, re-runs the readiness gate,
-and re-advertises its models without a restart, so a backend that started unready for want of a
-`max_context` becomes routable as soon as `models.dev` lists it. `boundctl catalog-refresh` forces
-a refresh; see [Refresh the model catalog](/bound/operations/cli/#refresh-the-model-catalog).
+When a refresh fetches an updated snapshot, the host updates its catalog and advertises newly
+ready models without a restart. Run `boundctl catalog-refresh` to trigger a refresh on demand;
+see [Refresh the model catalog](/bound/operations/cli/#refresh-the-model-catalog).
 
 A failed fetch never blocks startup: the host falls back to its cached snapshot,
 or to local config and provider APIs alone when no cache exists. A backend whose
@@ -202,7 +207,7 @@ entry.
 provider-specific (adaptive reasoning is Anthropic-only; a generic `enabled` would be wrong
 for a model that only offers an effort ladder or a toggle), so a single cluster-wide
 `thinking` default is not meaningfully generic. A backend that sets no `thinking` instead
-has one derived per-model from the resolved reasoning metadata (see below).
+has one derived per-model from the resolved reasoning metadata (see **Thinking config** above).
 
 ### Price callback
 
@@ -226,7 +231,7 @@ export default {
 };
 ```
 
-The `turn` argument carries `turn.usage` (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, and `cacheWrite1hTokens` — the 1h-TTL subset of `cacheWriteTokens`, `0` when the provider did not report a split) and `turn.pricesPerM` (the static `input` / `output` / `cacheRead` / `cacheWrite` rates, plus `cacheWrite1h`, which falls back to `cacheWrite` when `price_per_m_cache_write_1h` is unset). A callback that ignores the 1h fields computes exactly what it did before they existed.
+The `turn` argument carries `turn.usage` (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, and `cacheWrite1hTokens`, the 1h-TTL subset of `cacheWriteTokens` or `0` when unreported) and `turn.pricesPerM` (the static `input`, `output`, `cacheRead`, `cacheWrite`, and `cacheWrite1h` rates, with `cacheWrite1h` falling back to `cacheWrite` when `price_per_m_cache_write_1h` is unset). Callbacks may ignore the 1h fields when separate 1h billing is not needed.
 
 The callback may return either a plain number (this turn's total USD) or an object `{ input, output, cacheRead, cacheWrite }` carrying the four per-component costs in USD — the total is their sum. Each part must be a finite non-negative number; a missing or invalid part rejects at startup/reload. Returning the object form makes the web UI's per-model cost chart show exact per-component costs for the turn instead of a token-weighted estimate; returning a plain number leaves that turn without a component split (the chart estimates it). Fold any 1h cache-write cost into `cacheWrite`.
 
@@ -293,9 +298,14 @@ Multi-host sync. Absent means single-host.
 | Field | Type | Meaning |
 |-------|------|---------|
 | `hub` | string (non-empty) | Reachable WebSocket URL of the hub this spoke syncs to. Absent on the hub itself. |
-| `crypto_suite` | `"mlkem1024-mldsa87"` | Sync authentication and encryption suite. `mlkem1024-mldsa87` is the default and the only accepted value; any other value fails config validation. Read once at startup: a SIGHUP that changes it logs a warning and is ignored until restart. The suite authenticates each connection with mutual ML-DSA-87 signatures and derives a per-connection key from an ephemeral ML-KEM-1024 exchange. Startup refuses to run unless every keyring host lists a valid `public_keys.ml-dsa-87` key. |
+| `crypto_suite` | `"mlkem1024-mldsa87"` | Sync authentication and encryption suite. Defaults to `mlkem1024-mldsa87`, the only accepted value; requires a restart to change. |
 | `relay` | relay block | Inference-relay tuning (see below). |
 | `ws` | ws block | WebSocket sync tuning (see below). |
+
+`mlkem1024-mldsa87` authenticates each connection with mutual ML-DSA-87 signatures and derives a
+per-connection key from an ephemeral ML-KEM-1024 exchange. Startup requires every keyring host to
+list a valid `public_keys.ml-dsa-87` key. A SIGHUP reload that changes `crypto_suite` logs a
+warning and keeps the booted suite until restart.
 
 **`relay` block:**
 
@@ -319,9 +329,12 @@ Multi-host sync. Absent means single-host.
 | `idle_timeout` | int > 0 | `120` | Seconds before an idle WS connection is closed. |
 | `reconnect_max_interval` | int > 0 | `10` | Max seconds between reconnect attempts (backoff ceiling). |
 | `receive_timeout_ms` | int ≥ 0 | `300000` (5m) | Receive-side liveness timeout. A spoke that gets no frame from the hub inside this window tears the connection down and reconnects — the changelog drain can stall while pings keep the socket alive. `0` disables. |
-| `handshake_timeout_ms` | int ≥ 0 | `20000` (20s) | Handshake deadline. A socket that reaches neither `open` nor `close` inside this window is torn down and retried. A stalled upgrade fires no close event, so without this deadline the sync client stops attempting reconnects entirely and every remote host ages into `STALE` while the daemon keeps running. On `mlkem1024-mldsa87` the deadline also covers the in-band handshake: the spoke redials when no valid `HANDSHAKE_RESPONSE` arrives, and the hub closes an unauthenticated socket with code `4008`. `0` disables. |
+| `handshake_timeout_ms` | int ≥ 0 | `20000` (20s) | Deadline for establishing and authenticating a sync connection. `0` disables. |
 | `partial_wedge_threshold` | int ≥ 0 | absent (`3`) | Spoke-side detection of a hub session that stays open but stops pushing changes. After this many consecutive periodic backfill passes that find rows to pull without the hub's change-log cursor advancing, the spoke closes and redials its hub connection. Ignored on the hub. `0` disables. |
 | `max_inflight_client_tools_per_session` | int > 0 | `8` | Most inherited client tool calls from auxiliary threads that one client connection runs at once. Calls over the cap wait in a first-in, first-out queue on the session host, and their wait starts when they are sent to the client. The parent thread's own client tool calls bypass the cap. |
+
+If a sync socket fails to open or complete authentication before `handshake_timeout_ms` elapses,
+the spoke tears down the connection and retries while the hub drops the unauthenticated socket.
 
 ---
 
@@ -329,8 +342,7 @@ Multi-host sync. Absent means single-host.
 
 Peer public keys and sync URLs for sync trust. The operator writes and maintains every
 entry. `bound start` generates the host's own ML-DSA-87 keypair, `data/host.ml-dsa-87.key`
-(mode 0600) and `data/host.ml-dsa-87.pub`, on first boot when either file is absent, and reads
-no other key file: `data/host.key` and `data/host.pub` are ignored and can be deleted.
+(mode 0600) and `data/host.ml-dsa-87.pub`, on first boot when either file is absent.
 `boundctl keygen --alg ml-dsa-87` generates the pair ahead of first boot and prints the value
 for peers' keyrings; `boundctl pubkey` prints it again. Neither `bound init`, `bound start`, nor the sync
 handshake writes `keyring.js` / `keyring.json`, and none of them adds, updates, or removes
@@ -341,11 +353,22 @@ its key. See the [multi-host guide](/bound/operations/multi-host/) for the setup
 | Field | Type | Meaning |
 |-------|------|---------|
 | `hosts` | map&lt;site-id, host&gt; | Each known host, keyed by its site id. |
-| `hosts.*.public_keys` | map&lt;`ml-dsa-87`, string&gt; | Base64 SPKI public key under `ml-dsa-87` (an optional `ml-dsa-87:` prefix is stripped). Required. Any other algorithm, including `ed25519`, fails validation, and so does the removed single-key `public_key` field; the error names the offending host. |
+| `hosts.*.public_keys` | map&lt;`ml-dsa-87`, string&gt; | Required base64 SPKI public key under `ml-dsa-87` (an optional `ml-dsa-87:` prefix is stripped). Other algorithms fail validation. |
 | `hosts.*.url` | url | Sync endpoint. |
 
 A host's site id is fixed the first time it boots and stays the same when it rotates its key,
 so its keyring entry stays keyed by it.
+
+```json
+{
+  "hosts": {
+    "3f9c0d5e8a1b4c7d9e2f6a0b1c3d5e7f": {
+      "public_keys": { "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." },
+      "url": "https://hub.example.com"
+    }
+  }
+}
+```
 
 ---
 
@@ -373,24 +396,11 @@ id:
 }
 ```
 
-The two sides must agree. When only one side has a key, or the keys differ, the spoke
-rejects the handshake as `psk_mismatch`, closes with code 4009, and counts the failure in
-`sync_state.sync_errors`; it never falls back to a session without the key. To rotate,
-delete `data/host.psk`, run `boundctl keygen --psk` again, update `psk.json`, and send
-SIGHUP to both hosts: the hub drops every session whose key changed (code 4010) and the
-spoke reconnects under the new key. Key values never appear in logs, `boundctl
-sync-status`, or `hostinfo`.
-
-```json
-{
-  "hosts": {
-    "3f9c0d5e8a1b4c7d9e2f6a0b1c3d5e7f": {
-      "public_keys": { "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." },
-      "url": "https://hub.example.com"
-    }
-  }
-}
-```
+Both sides must configure the same key. When only one side has a key, or the keys differ, the
+handshake fails and never falls back to an unkeyed session. To rotate, delete `data/host.psk`,
+run `boundctl keygen --psk` again, update `psk.json`, and send SIGHUP to both hosts: the hub
+drops every session whose key changed and the spoke reconnects under the new key. Key values
+never appear in logs, `boundctl sync-status`, or `hostinfo`.
 
 ---
 
@@ -424,7 +434,7 @@ serves as a fallback until a token exists.
 |-------|------|---------|
 | `type` | `"oauth"` | Selects the OAuth path. |
 | `scopes` | optional array&lt;string&gt; | Requested scope set. The authorization server is authoritative on the granted scope. |
-| `client_id` | optional string | A pre-registered client id, or a Client-ID-Metadata-Document https URL. Non-secret; it may appear in synced challenge rows. Omit it to register a public client dynamically at resolution time. |
+| `client_id` | optional string | A pre-registered client id, or a Client-ID-Metadata-Document HTTPS URL. Non-secret; omit it to register a public client dynamically. |
 | `client_secret` | optional string | A confidential-client secret. Declare it only in the owning host's config. It never syncs and never crosses the relay. |
 
 A server that returns `401` or steps up scope with `403 insufficient_scope` raises a
@@ -443,8 +453,7 @@ MCP Apps configuration. SSE may carry a streamed HTTP response, but it is not a
 
 ## `memory.js` / `memory.json`
 
-Pinned-memory caps — a context-management control. Absent means the defaults below apply
-(the enforcement code falls back to the same numbers).
+Pinned-memory caps for context management. When this file is absent, the defaults below apply.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
@@ -527,9 +536,7 @@ The winning value then passes the same per-backend gates a static `effort` does:
 "tool" }` suppresses it, a model the catalog marks non-reasoning drops it unless the backend sets
 `thinking`, and an unlisted level clamps to the nearest value on the model's reasoning ladder. A
 remote route forwards only an explicit invocation effort; the executing host resolves the other
-levels from its own replica, and each destination host applies its own gates. A stored value
-outside the vocabulary, malformed JSON, or a non-object map contributes nothing, so resolution
-falls through to the next level instead of failing the turn.
+levels from its own replica, and each destination host applies its own gates.
 
 The rows are edited through `PUT /api/routing/cluster-defaults` (`default_effort`: a level sets it,
 `null` clears it; `model_efforts`: a patch where a level sets one entry, `null` removes it, and absent

@@ -124,9 +124,9 @@ and `--signing-public-key` to require an ML-DSA-87 signature over `SHA256SUMS`. 
 ## Roll out a release across the cluster
 
 `boundctl rollout set v0.0.280` upgrades every host in the cluster, one at a time: spokes first in
-`site_id` order, the hub last (or first with `--hub-first`). Each host's daemon runs a reconciler
-that starts its own upgrade once every host before it reports `upgraded` for the target. Watch progress with
-`boundctl rollout status`; the commands are listed under
+lexical host-ID order, the hub last (or first with `--hub-first`). Each host's daemon runs a
+reconciler that starts its own upgrade once every host before it reports `upgraded` for the target.
+Watch progress with `boundctl rollout status`; the commands are listed under
 [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
 
 When it is a host's turn, its daemon starts `bound service upgrade` in the background, so the
@@ -151,26 +151,31 @@ instead of `bound service upgrade`. The hook receives the target in its environm
 | `BOUND_ROLLOUT_SIGNING_PUBLIC_KEY` | The ML-DSA-87 key, or empty |
 | `BOUND_ROLLOUT_OUTCOME_FILE` | Where the hook must write its outcome for the next daemon |
 
-A non-zero exit halts the rollout with the hook's last output lines as the error. A zero exit
-records nothing: the hook must write `{"version": "0.0.280", "ok": true}` (or `"ok": false` with an
-`"error"`) to `BOUND_ROLLOUT_OUTCOME_FILE` once the new daemon has proven stable, or once the
-upgrade failed. Until that file appears the host stays `upgrading` and no later host starts; an
-attempt with no outcome after 30 minutes halts the rollout. A hook that recreates the container
-ends the daemon that ran it, so it has to hand the work to something that outlives the container
-and keep the outcome file on a volume the new container mounts at the same path. For example, with
-the host's Docker socket and `/srv/bound` mounted into the container:
+Hook exit and outcome rules:
+
+- A non-zero exit halts the rollout with the hook's last output lines as the error.
+- A zero exit records nothing on its own. Once the new daemon proves stable (or the upgrade fails),
+  the hook must write `{"version": "0.0.280", "ok": true}` (or `"ok": false` with an `"error"`
+  field) to `BOUND_ROLLOUT_OUTCOME_FILE`.
+- Until that file appears, the host stays `upgrading` and later hosts wait. An attempt with no
+  outcome after 30 minutes halts the rollout.
+
+A hook that recreates the container ends the daemon that ran it. Hand the upgrade work to a process
+that outlives the container, and store the outcome file on a volume mounted at the same path in the
+new container. For example, with the host's Docker socket and `/srv/bound` mounted into the
+container:
 
 ```bash
 BOUND_ROLLOUT_HOOK='docker run -d --rm -v /var/run/docker.sock:/var/run/docker.sock -v /srv/bound:/srv/bound -e BOUND_ROLLOUT_TAG -e BOUND_ROLLOUT_VERSION -e BOUND_ROLLOUT_OUTCOME_FILE docker:cli sh /srv/bound/upgrade.sh'
 ```
 
-where `upgrade.sh` pulls `ghcr.io/example/bound:$BOUND_ROLLOUT_TAG`, runs
+In this example, `upgrade.sh` pulls `ghcr.io/example/bound:$BOUND_ROLLOUT_TAG`, runs
 `docker compose -f /srv/bound/compose.yml up -d --no-deps bound`, waits for the new container to
-stay healthy, and writes the outcome (rolling back to the previous image and writing `"ok": false`
-if it does not).
+stay healthy, and writes the outcome (or rolls back to the previous image and writes `"ok": false`
+if it fails).
 
-The image must stamp the release version into the build, because the gate compares
-`hosts.version`; a source-built `dev` image never matches a target.
+The image must stamp the release version into the build, because the rollout gate checks each
+host's reported release version; a source-built `dev` image never matches a target.
 
 ## Read the logs
 
@@ -203,22 +208,20 @@ service does not read `.zshrc`, `.bashrc`, or `.profile`. Add the variable with
 
 ### Supervisor exits with a `chmod 600` message
 
-`service.env` is readable by
-other users. Run the `chmod 600` command from the message; the supervisor refuses the file
-until then.
+The supervisor refuses to start because `service.env` is readable by other users. Run the
+`chmod 600` command printed in the error message, then start the service again.
 
 ### Supervisor exits with `invalid environment variable name`
 
-Each `service.env` line must
-be `KEY=VALUE` with no leading whitespace and no `export` prefix. Values are taken literally:
-quotes and `$` are not processed.
+The supervisor rejects `service.env` because a line has invalid syntax. Format each line as
+`KEY=VALUE` with no leading whitespace and no `export` prefix. Values are taken literally, without
+quote or `$` expansion.
 
 ### Upgrade fails with `preflight of the new binary exited 1`
 
-The new release could not load
-the configuration or migrate a copy of the database. The output names the failing file or
-migration; the running service is unchanged. Run the same check by hand against a copy of the
-database:
+An upgrade stops before replacing the binary because the new release could not load the
+configuration or migrate a copy of the database. The output names the failing file or migration,
+and the running service stays unchanged. Run the same check by hand against a copy of the database:
 
 ```bash
 bound service preflight --config-dir ~/bound/config --db-path /tmp/bound-copy.db
@@ -226,7 +229,7 @@ bound service preflight --config-dir ~/bound/config --db-path /tmp/bound-copy.db
 
 ### macOS: install fails with `Bootstrap failed: 5: Input/output error`
 
-launchd had not
-finished unloading the previous instance. Wait a few seconds and run install again.
+Installing or reinstalling on macOS fails because launchd has not finished unloading the previous
+instance. Wait a few seconds and run `bound service install` again.
 
 For every flag, see [CLI and operations](/bound/operations/cli/#bound-service).

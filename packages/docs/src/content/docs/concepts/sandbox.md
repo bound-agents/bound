@@ -13,7 +13,7 @@ separate from a project on the operator's computer.
 | --- | --- | --- |
 | Read a file | Reads database-backed virtual content | Reads through tools supplied by a connected terminal client, subject to that client process's OS permissions |
 | Write or edit a file | Changes virtual content persisted by Bound | Changes host content within the client's write boundary |
-| Run a shell command | Not part of this filesystem model | Runs through the client under OS-level write confinement |
+| Run a shell command | Runs `bms_bash` inside an isolated Linux guest over the virtual filesystem, with no host disk or network access | Runs through the client under OS-level write confinement |
 | Continue on another turn | Persisted virtual files remain available | Requires an applicable client session and its tools |
 | Appear on another Bound host | Selected virtual file state can synchronize | Client files do not synchronize through Bound's file state |
 
@@ -53,9 +53,9 @@ root.
 
 ## Connected client filesystem
 
-A connected `boundless` terminal client, the command-line client that connects a local
-working directory to Bound, can provide file and shell tools. These tools operate on the
-connected client's filesystem, so their availability and effects are tied to that session.
+The `boundless` terminal client connects a local working directory to Bound and provides file and
+shell tools. These tools operate on the connected client's filesystem, so their availability and
+effects are tied to that session.
 
 Reads can reach files that the client process's operating-system permissions allow. Writes
 and shell commands run under OS-level write confinement: writes are restricted to the working

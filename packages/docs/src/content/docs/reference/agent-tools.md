@@ -24,8 +24,8 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `advisory` | Creates and manages operational advisories. |
 | `notify` | Sends a user-facing notification through an available interface. |
 | `archive` | Archives a thread to long-term storage. |
-| `hostinfo` | Displays registered-host and capability information, including the local node's booted sync crypto suite and, for each sync peer, whether a pre-shared key protects it (`psk on` / `psk off`; never key material). Each node block also shows the suite and PSK peers that host advertises on its synced `hosts` row (`crypto:` / `psk peers:`), and a **Sync crypto mismatches** section flags host pairs whose suites differ or where only one side holds a pre-shared key for the other, which cannot complete a handshake. |
-| `connector` | Manages connector access when platform connectors make it available. `channels` returns each event's `delivery` and `payloadSchema`; `attach` accepts an optional `delivery_mode`. |
+| `hostinfo` | Displays registered hosts, capabilities, sync crypto status, and whether a pre-shared key protects each sync peer (never key material), flagging host pairs with mismatched sync crypto settings. |
+| `connector` | Lists available platform connectors and channels, and attaches or detaches event bindings when configured platform connectors support it. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
 | `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Work orchestration with Yards](/bound/concepts/yards/). |
 
@@ -41,13 +41,12 @@ behavior.
 | Action | Effect |
 | --- | --- |
 | `store` | Saves a durable fact, finding, preference, or correction. |
-| `get` | Retrieves a memory entry. |
-| `forget` | Removes a memory entry. |
-| `batch_forget` | Removes a group of matching memory entries. |
+| `forget` | Removes a memory entry by key or a group of entries by prefix. |
 | `search` | Finds memory entries by key or prefix. |
 | `connect` | Creates a typed relationship between two memory entries. |
 | `disconnect` | Removes a relationship between memory entries. |
 | `traverse` | Walks relationships outward from a memory entry. |
+| `neighbors` | Lists entries directly connected to a memory entry. |
 
 ## Skill actions
 
@@ -82,19 +81,21 @@ Use `task` for one-time deferred work, recurring cron work, and work woken by co
 webhook, RSS, or advisory events. Tasks can depend on earlier tasks and use their results as
 input. See [Agent system](/bound/concepts/agent-system/) for scheduler behavior.
 
-`on_event` stores the event key as given. An advisory key such as `advisory:approved:<id>` or
-`advisory:resolved:<id>` parks the task behind an operator decision; see
-[Advisories](/bound/interfaces/web-ui/#advisories) for the key list.
+Tasks triggered by advisory events wait for an operator decision; see
+[Advisories](/bound/interfaces/web-ui/#advisories) for available triggers.
 
-`advisory` state changes follow the same rules as the web UI: `approve` and `dismiss` accept a
-`proposed` or `deferred` advisory, `defer` accepts a `proposed` one, and `apply` accepts an
-`approved` one. Each change requires a note and wakes tasks waiting on that advisory.
+## Advisory actions
 
-`advisory` `create` takes an optional `type`: `general` (the default) or `friction`. A
-friction entry records something that happened without blocking the work and requires `detail`
-(what happened), `recommended_action` (what removes it), and `impact` (why it was not a
-blocker); `evidence` is optional. Because the action is already written, the entry skips the
-`advisory:created:friction` triage wakeup. See [Friction entries](/bound/interfaces/web-ui/#friction-entries).
+`advisory` creates and updates operational advisories, following the same state transitions as the
+web UI: `approve` and `dismiss` accept a `proposed` or `deferred` advisory, `defer` accepts a
+`proposed` one, and `apply` accepts an `approved` one. Each state change requires a note and wakes
+tasks waiting on that advisory.
+
+`advisory` `create` takes an optional `type`: `general` (the default) or `friction`. A friction
+entry records a non-blocking issue with a known fix and requires `detail` (what happened),
+`recommended_action` (what removes it), and `impact` (why it did not block work); `evidence` is
+optional. Friction entries skip triage because the fix is already written. See
+[Friction entries](/bound/interfaces/web-ui/#friction-entries).
 
 ## Cross-thread delivery
 
@@ -105,10 +106,8 @@ unowned and remain reachable, so single-user deployments are unaffected. This pr
 user's thread from injecting content or triggering inference in another user's thread on
 multi-user deployments.
 
-`notify` to an aux thread reaches only an aux loop that is running on the host where `notify`
-runs. That loop injects the notification as a developer message before its next model call,
-including after an answer it was about to finish with. When no aux loop is running for the
-target there, `notify` returns an error and queues nothing.
+`notify` to an auxiliary thread reaches only an active auxiliary run on the same host. When no run
+is active for that target on the current host, `notify` returns an error and queues nothing.
 
 ## Background tool execution
 
@@ -122,8 +121,7 @@ replaces the placeholder and wakes the thread, the same way a background `aux` i
 delivers. Failures and timeouts arrive as error results.
 
 Active background executions count toward the background badge in the `boundless` status row
-and the web UI, next to background auxiliary agents. Any of these stops an execution and
-delivers a cancellation error to the thread:
+and the web UI. Any of these stops an execution and delivers a cancellation error to the thread:
 
 - `cancel` with `background_id` set to the execution id.
 - Cancelling the thread.
@@ -170,6 +168,9 @@ paths resolve against, such as a worktree or subdirectory. Write confinement and
 database guard stay anchored to the session working directory whatever `cwd` names.
 `boundless_read_structure` only reads files inside its effective `cwd`.
 
+Write tools refuse paths targeting Bound's system database (`bound.db` and its WAL/SHM siblings).
+Shell output over 256 KiB is offloaded before reaching the transcript.
+
 ### Code-intelligence tools
 
 `boundless_find_symbol` and `boundless_ast_query` parse source files with tree-sitter. The sandbox
@@ -187,7 +188,3 @@ without a separate read.
 | `language` | ast_query | Restricts the scan to one language, such as `typescript` or `python`. |
 | `path`, `paths`, `cwd` | both | Scope the scan to directories or files, as in `boundless_search`. |
 | `max_results` | both | Result cap: 200 by default, 1000 at most. |
-
-Write tools refuse paths targeting Bound's system database (`bound.db` and its WAL/SHM siblings).
-Shell output longer than 32 visual rows is elided in the middle, and output over 256 KiB is
-offloaded before reaching the transcript.

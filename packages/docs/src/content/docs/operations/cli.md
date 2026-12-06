@@ -25,7 +25,6 @@ Run any binary with `--version` (or `-V`) to print one line naming the binary, i
 version, commit, and build time, then exit 0:
 
 ```text
-$ bound --version
 bound 0.0.274 (fabbff8e, built 2026-11-29T06:00:00.000Z)
 ```
 
@@ -50,9 +49,7 @@ and one `SHA256SUMS` file. Binaries are named `<binary>-<target>`:
 | `darwin-arm64` | macOS on Apple Silicon | `bound-darwin-arm64`, `boundctl-darwin-arm64`, `boundless-darwin-arm64` |
 | `windows-x64` | Windows Server 2022 x64 | `bound-windows-x64.exe`, `boundctl-windows-x64.exe`, `boundless-windows-x64.exe`, `bound-lowbox-windows-x64.exe` |
 
-There is no Intel macOS or Windows arm64 build. Before publishing, every target runs its
-compiled native-addon probes from an empty directory with a bare environment, and checks
-that each binary's `--version` line names the release version.
+There is no Intel macOS or Windows arm64 build.
 
 Verify downloads against `SHA256SUMS` from the directory that holds them;
 `--ignore-missing` skips assets that were not downloaded:
@@ -68,10 +65,6 @@ attribute before the first run, for example `xattr -d com.apple.quarantine bound
 `boundless-windows-x64.exe` embeds the AppContainer lowbox helper, so
 `bound-lowbox-windows-x64.exe` is optional. Download it only to point `BOUND_LOWBOX_HELPER`
 at a specific helper, or to place it beside `boundless.exe` as `bound-lowbox.exe`.
-
-A maintainer cuts a release by pushing a `vX.Y.Z` tag or by running the Release workflow
-manually with a `version` input. The manual run refuses a version whose tag already exists,
-and creates the tag on the dispatched commit only after every target builds.
 
 ## `bound`
 
@@ -164,9 +157,9 @@ bound service preflight [--config-dir DIR] --db-path FILE
 | --- | --- |
 | `install` | Merges `--env-file`, then each `--env`, over the existing `service.env` and writes it at mode `0600`. Writes the unit, which runs `bound supervise` with only `HOME` and `PATH` set, and starts it. |
 | `uninstall` | Stops and removes the unit. Keeps `service.env` unless `--purge-env` is set. |
-| `status` | Prints the manager state, `supervisor.json`, and whether the PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
+| `status` | Prints the manager state, supervisor record, and whether the daemon PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
 | `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux). |
-| `restart` | Sends `SIGUSR2` to a supervised daemon, which stops gracefully and exits `75` for the supervisor to respawn. Waits for the respawn unless `--no-wait` is set. |
+| `restart` | Signals a supervised daemon to stop gracefully so the supervisor respawns it. Waits for the respawn unless `--no-wait` is set. |
 | `upgrade` | Downloads a release, verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
 | `preflight` | Loads the configuration and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
 
@@ -192,17 +185,17 @@ Notes on `upgrade`:
 | `--signing-public-key KEY` | none | Base64 SPKI ML-DSA-87 public key. A signature that does not verify fails the upgrade before any digest is trusted. |
 | `--outcome-file PATH` | none | Write `{ version, ok, error, finished_at }` as JSON when the upgrade ends. The staged rollout uses it. |
 
-- It requires the compiled `bound` binary and a running service whose `supervisor.json` names
-  that binary. It supports `darwin-arm64`, `linux-amd64`, and `linux-arm64`.
+- It requires the compiled `bound` binary and a running supervised service for that binary. It
+  supports `darwin-arm64`, `linux-amd64`, and `linux-arm64`.
 - It upgrades `boundctl` and `boundless` too when they sit in the same directory as `bound`.
-- It stages new binaries as `<binary>.next` and replaces each installed binary by renaming over
-  it, so a running process keeps its original file. The previous binaries stay as `<binary>.prev`.
-- Before the swap, the staged binary runs `bound service preflight` against a `VACUUM INTO`
-  copy of `<data_dir>/bound.db` in a temporary directory. A failed preflight removes the staged
-  files and exits `1` without restarting.
-- After the restart, the new daemon must stay up for 10 seconds. A `crash`, `stop`, or
-  `restart-storm` event, a timeout, or a daemon exit restores the `.prev` binaries, restarts the
-  daemon on them, and exits `1`.
+- It replaces each installed binary atomically so a running process keeps its original file, and
+  retains the previous binaries as `<binary>.prev`.
+- Before the swap, the new binary runs `bound service preflight` against a temporary copy of
+  `<data_dir>/bound.db`. A failed preflight cleans up the staged files and exits `1` without
+  restarting.
+- After the restart, the new daemon must stay up for 10 seconds. If it crashes, stops, times out,
+  or hits a restart loop, `upgrade` restores the `.prev` binaries, restarts the daemon on them, and
+  exits `1`.
 
 `preflight` writes to the database it opens. Point `--db-path` at a copy, never the live
 `bound.db`.
@@ -271,7 +264,6 @@ command. See
 To sign in from the web UI instead, see
 [Sign in from the web UI](/bound/getting-started/model-providers/#sign-in-from-the-web-ui).
 Provider setup is covered in [Model providers](/bound/getting-started/model-providers/).
-`GET /api/oauth/providers/:backendId/status?sessionId=<id>` on the web port.
 
 Authorize an OAuth-protected MCP server through a running local daemon:
 
@@ -294,24 +286,11 @@ is the host that coordinates replication, and other synchronized hosts are **spo
 Cluster-wide commands take effect through synchronized state as noted; consult
 [System model](/bound/concepts/system-model/) for the underlying host and state boundaries.
 
-A command family run without a subcommand, such as `boundctl skill` or
-`boundctl skill --verbose`, prints that family's usage line and exits 1.
-`boundctl <family> --help` prints the generated help for every subcommand in the family.
+A command family run without a subcommand, such as `boundctl skill`, prints that family's usage
+line and exits 1. Run `boundctl <family> --help` for every subcommand in the family.
 
-A flag value that starts with `-` must be attached with `=`. In the separate form, the parser
-reads a token such as `-terse` as a short flag and fails with `No alias registered for -t`:
-
-```bash
-boundctl webhook update --name deploys --prompt=-terse    # accepted
-boundctl webhook update --name deploys --prompt -terse    # rejected
-```
-
-Values that start with `-` but contain anything other than letters, such as `-5` or
-`"-be terse"`, parse in either form.
-
-A command that opens `bound.db` and can't open it, for example because `--data-dir` names a
-missing directory, prints one line and exits 1. The line names the failing command, for example
-`skill command failed: <message>`, or `VACUUM failed: <message>` for `boundctl db vacuum`.
+Attach any flag value that starts with `-` using `=` (for example `--prompt=-terse`) so the CLI
+does not parse it as a separate flag.
 
 ### `boundctl set-hub`
 
@@ -358,8 +337,7 @@ boundctl set-agent-name --clear
 
 The name is cluster-wide and reaches other hosts on the next sync. It is trimmed, must be 1 to
 64 characters, and must not contain newlines or other control characters; an invalid name exits
-with an error and changes nothing. Each errand the main agent sends to an auxiliary agent records
-the name current at send time, so a rename leaves earlier errands labelled with the old name.
+with an error and changes nothing.
 [`agent_name`](/bound/reference/configuration/#agent_name) describes the stored value.
 
 ### `boundctl stop` and `boundctl resume`
@@ -432,8 +410,7 @@ boundctl sync-status
 The output opens with the sync crypto suite the running daemon booted with and how many peers have
 a pre-shared key. The peer table's **PSK** column reads `yes` or `no` for each peer. It never shows
 key material. The daemon records this status at boot and again when a `SIGHUP` reload changes the
-pre-shared keys. A node that has not started since upgrading shows the suite as `unknown` and the
-**PSK** column as `?`.
+pre-shared keys.
 
 Compare synchronized row sets with a hub:
 
@@ -452,27 +429,18 @@ backoff. `boundless` and web sessions on the daemon stay connected. The command 
 and on a host with no sync client. Confirm recovery with `boundctl sync-status`: the hub's
 `last_received` should advance.
 
-`sync-reconnect` and `catalog-refresh` call routes that only exist in a daemon started from a build
-that includes them. Installing new binaries replaces `boundctl` at once, but the daemon already
-running keeps serving the old build's routes, so both commands fail with `HTTP 404` until
-`bound` is restarted from the new build once (`bound service upgrade` does this for a service install).
-After that one restart, both commands run against the live daemon and need no further restart.
-
 ### Refresh the model catalog
 
 ```text
 boundctl catalog-refresh [--url URL]
 ```
 
-Forces a conditional `models.dev` refresh on the running host, then re-resolves the catalog,
-re-runs the readiness gate, and re-advertises models. The gate re-runs even when the registry
-answers `304`, so a `context_window` added to the live config takes effect here too. The command
-waits for that resolve, gate, apply, and advertise pass to finish. Output prints the refresh status
-(`updated` or `not-modified`), the snapshot time, and any backends still unready. It exits 1 when
-the pass failed (the daemon answers `HTTP 500` with the error, and the unready list may be stale),
-when the fetch failed (the gate still re-ran against the cached snapshot), when the host is
-shutting down, or when `models_dev.enabled` is `false`. A later run after the cause is fixed
-succeeds normally.
+Forces a `models.dev` catalog refresh on the running host, then re-evaluates backend readiness and
+re-advertises available models. Backend readiness re-runs even when the catalog has not changed, so
+a newly configured `context_window` takes effect immediately. Output prints the refresh status
+(`updated` or `not-modified`), the snapshot time, and any backends still unready. The command
+exits 1 if the refresh or fetch fails, the host is shutting down, or `models_dev.enabled` is
+`false`.
 
 ### Change reasoning effort at runtime
 
@@ -482,10 +450,10 @@ boundctl effort set <level> [--model <logical-model>] [--url URL]
 boundctl effort clear [--model <logical-model>] [--url URL]
 ```
 
-Reads or edits the synced [`routing.default_effort` and
-`routing.model_efforts`](/bound/reference/configuration/#routingdefault_effort-and-routingmodel_efforts)
-rows through the running daemon's `/api/routing/cluster-defaults` route. Every executing host reads
-the rows on its next inference, so no restart and no `model_backends` edit is needed.
+Reads or edits cluster-wide and per-model reasoning effort settings on the running daemon (see
+[cluster reasoning effort configuration](/bound/reference/configuration/#routingdefault_effort-and-routingmodel_efforts)
+for the stored config keys). Every executing host applies updates on its next inference without a
+restart or `model_backends` edit.
 
 - `show` prints the cluster default (or `(unset)`), each per-model entry sorted by model, and the
   precedence line.
@@ -495,10 +463,9 @@ the rows on its next inference, so no restart and no `model_backends` edit is ne
 - `clear` removes the cluster default; with `--model` it removes that model's entry.
 
 Precedence on the executing host is explicit invocation effort (aux `invoke`, Yard `infer()`) >
-per-model entry > cluster default > the static `model_backends` `effort`. The model's reasoning gates
-and ladder clamp still apply to the winner. A `--model` that names no advertised logical model and
-has no stored entry exits 1 with the daemon's `HTTP 422` error. `show` against a daemon built
-before the effort fields exits 1 and asks for a restart from the new build.
+per-model entry > cluster default > the static `model_backends` `effort`. Model capability limits
+still apply to the effective level. Passing a `--model` that matches no advertised logical model
+and has no stored entry exits 1 with an error.
 
 ```bash
 boundctl effort set low --model ergo-1-0
@@ -569,8 +536,8 @@ boundctl rollout resume [--data-dir DIR]
 boundctl rollout clear [--data-dir DIR]
 ```
 
-`set` writes the synced `cluster_config['release.target']` row. Hosts upgrade one at a time in
-canary order: spokes in lexical `site_id` order, then the hub.
+`set` records the target release version across the cluster. Hosts upgrade one at a time in canary
+order: spokes in lexical host-ID order, then the hub.
 
 | Flag | Purpose |
 | --- | --- |
@@ -581,8 +548,8 @@ canary order: spokes in lexical `site_id` order, then the hub.
 | `--sha256sums-sig-url URL`, `--signing-public-key KEY` | Verify an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest |
 | `--data-dir DIR` | Use a data directory other than `data/` |
 
-A host whose upgrade fails writes `cluster_config['release.halt']` and files one `rollout`
-advisory. No later host starts while the halt is live.
+A host whose upgrade fails halts the rollout cluster-wide and files a `rollout` advisory. No later
+host starts while the halt is live.
 
 | Command | Effect |
 | --- | --- |
@@ -591,8 +558,7 @@ advisory. No later host starts while the halt is live.
 | `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
 | `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |
 
-For canary ordering, readiness conditions, the reconciler cadence, and how each host performs its
-upgrade, see
+For canary ordering, readiness conditions, and how each host performs its upgrade, see
 [Roll out a release across the cluster](/bound/operations/run-as-service/#roll-out-a-release-across-the-cluster).
 
 An attached `boundless` notices when its daemon comes back on a different build, waits for the
@@ -619,7 +585,7 @@ boundless [--attach thread-id] [--url url] [--acp] [--setup-sandbox] [--uninstal
 | `--attach thread-id` | Attach to an existing thread |
 | `--url url` | Override the configured web API and UI server URL for this run |
 | `--acp` | Run as an ACP server over standard input and output |
-| `--setup-sandbox` | Windows, elevated: grant the lowbox `NUL` and `MountPointManager` (`FX`) device access plus non-inheritable traverse on `<SystemDrive>:\` and `<SystemDrive>:\Users`, and register the `BoundLowboxHostSetup` boot task |
+| `--setup-sandbox` | Windows, elevated: configure one-time host permissions for the AppContainer sandbox and register the `BoundLowboxHostSetup` boot task |
 | `--uninstall-sandbox-setup` | Windows, elevated: remove the boot task and the helper copy under `%ProgramFiles%\bound` |
 
 See [Use the `boundless` terminal client](/bound/interfaces/boundless/) for filesystem access,

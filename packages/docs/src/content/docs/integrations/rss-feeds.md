@@ -22,18 +22,7 @@ Saving creates a delivery thread and a pending event task for the feed.
 
 The minimum polling interval is 60 seconds. The default is 900 seconds.
 
-## 2. Configure the linked event task
-
-Edit the feed to set any optional task behavior:
-
-- `prompt`, mapped to the linked event task's `system_prompt_addition`
-- `model_hint`, applied to the linked event task and its delivery thread
-- `no_history`, applied to the linked event task
-
-For how scheduled and event-driven tasks move through Bound, read
-[Work lifecycle](/bound/concepts/work-lifecycle/).
-
-## 3. Verify a new item
+## 2. Verify a new item
 
 The first poll initializes the feed cursor without delivering existing items.
 
@@ -41,6 +30,17 @@ The first poll initializes the feed cursor without delivering existing items.
 2. Publish or wait for a new feed item.
 3. Open **Timetable**.
 4. Confirm that the linked event task runs for the new item.
+
+## Optional: Customize the linked event task
+
+Edit the feed in **Connections > RSS feeds** to configure optional task settings:
+
+- A custom prompt for the linked event task
+- A model selection for the task and its delivery thread
+- Whether to include or omit prior conversation history
+
+For how scheduled and event-driven tasks move through Bound, read
+[Work lifecycle](/bound/concepts/work-lifecycle/).
 
 ## Edit or delete the feed
 

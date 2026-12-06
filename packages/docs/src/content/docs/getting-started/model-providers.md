@@ -9,18 +9,18 @@ This guide shows how to connect Bound to a model provider: the two forms a backe
 
 Each entry in `backends` takes one of two forms.
 
-- **Self-configuring namespace:** an entry with no `model`. At startup Bound fetches the provider's model listing with this host's own credentials and expands the entry into one backend per listed model. An expanded backend's id is `<entry-id>-<provider-model-id>`, so the lineup is the same after every restart. Context windows, output limits, capabilities, display names, and pricing come from the listing, with `models.dev` filling any gaps.
+- **Self-configuring namespace:** an entry with no `model`. At startup Bound fetches the provider's model listing with this host's own credentials and expands the entry into one backend per listed model. An expanded backend's ID is `<entry-id>-<provider-model-id>`, so the lineup is the same after every restart. Context windows, output limits, capabilities, display names, and pricing come from the listing, with `models.dev` filling any gaps.
 - **Single-model entry:** an entry with a `model`. It defines one concrete backend for that model ID.
 
 Every provider accepts the namespace form. A namespace entry takes blanket reasoning and cache controls (`thinking`, `effort`, `cache_ttl`, `system_prompt_suffix`) that every expanded backend inherits, and a `model_overrides` map keyed by provider model ID for per-model settings such as `logical_model`, `context_window`, or pricing. Set model-level values through `model_overrides` instead of the top-level `context_window`, `capabilities`, or `price_per_m_*` fields.
 
-`default` names the backend used when a turn names no model. It can name an expanded id such as `opencode-go-deepseek-v4.1-flash`. A failed or empty listing retries in the background, and the entry serves no inference until the lineup arrives.
+`default` names the backend used when a turn names no model. It can name an expanded ID such as `opencode-go-deepseek-v4.1-flash`. A failed or empty listing retries in the background, and the entry serves no inference until the lineup arrives.
 
-### Expanded ids and model hints
+### Expanded IDs and model hints
 
 Model hints resolve in this order:
 
-1. **Exact id.** A hint that names a registered backend ID or an advertised cluster entry ID, including an `@RouteId` pin, resolves to it directly.
+1. **Exact ID.** A hint that names a registered backend ID, an advertised cluster entry ID, or a [hard route pin](/bound/concepts/inference/#hard-route-pins) (`@RouteId`) resolves to it directly.
 2. **Role or alias.** A hint that names an entry in [`routing.model_roles`](/bound/reference/configuration/#routingmodel_roles) follows the mapping to its target logical model.
 3. **Logical model.** Otherwise the hint is normalized and matched against the advertised logical models. Normalization strips known provider prefixes such as `copilot-`, so `copilot-gpt-6.2-sol` matches `gpt-6-2-sol`. A hint never matches a different logical model.
 
@@ -113,7 +113,7 @@ When no listener is available, because another login holds port 1455 or no peer 
 
 **Add another OAuth backend** builds a `model_backends.js` entry with its own `token_store_path` for a second account. Add it to the config, reload Bound (`SIGHUP` or a restart), then sign it in from the panel.
 
-API-key backends do not appear in this panel. For the underlying endpoints, see the [HTTP API reference](/bound/reference/http-api/).
+For the underlying endpoints, see the [HTTP API reference](/bound/reference/http-api/).
 
 ### Run multiple accounts on one host
 
@@ -138,7 +138,7 @@ export default {
 
 The first entry uses the default `<config-dir>/copilot-auth.json`. The second resolves `copilot-work.json` against the config directory. Backends that share a path share one account.
 
-Expanded models keep the namespace id as a prefix (`copilot-claude-opus-5.5`, `copilot-work-claude-opus-5.5`) and pool under one logical model (`claude-opus-5-5`), so the router treats the two accounts as two routes for the same model.
+Expanded models keep the namespace ID as a prefix (`copilot-claude-opus-5.5`, `copilot-work-claude-opus-5.5`) and pool under one logical model (`claude-opus-5-5`), so the router treats the two accounts as two routes for the same model.
 
 ## Use a cloud or hosted provider
 
@@ -155,7 +155,7 @@ export default {
 
 ### AWS Bedrock
 
-A `bedrock` entry with no `model` is a self-configuring namespace for its `(profile, region)`. At startup it expands into one backend per model the account is entitled to call in that region. Create one entry per AWS profile and region combination. The entry id is free-form, and the same model pools across every region entry and with Mantle and Copilot routes.
+A `bedrock` entry with no `model` is a self-configuring namespace for its `(profile, region)`. At startup it expands into one backend per model the account is entitled to call in that region. Create one entry per AWS profile and region combination. The entry ID is free-form, and the same model pools across every region entry and with Mantle and Copilot routes.
 
 To generate a starting config from the AWS credential chain, run `bound init --bedrock --region us-east-1`.
 
@@ -163,7 +163,7 @@ To generate a starting config from the AWS credential chain, run `bound init --b
 export default {
   backends: [
     {
-      // One namespace entry per (profile, region); the id is free-form.
+      // One namespace entry per (profile, region); the ID is free-form.
       id: "bedrock-us-east-1",
       provider: "bedrock",
       region: "us-east-1",
@@ -174,7 +174,7 @@ export default {
       // Blanket reasoning and cache controls inherited by every expanded backend.
       thinking: { type: "adaptive", display: "summarized" },
       cache_ttl: "1h",
-      // Per-model overrides, keyed by the bare foundation-model id.
+      // Per-model overrides, keyed by the bare foundation-model ID.
       model_overrides: {
         "anthropic.claude-haiku-5-5": {
           logical_model: "haiku",
@@ -250,11 +250,11 @@ export default {
 
 To generate a starting config, run `bound init --opencode-go`.
 
-A turn that starts before the lineup loads waits briefly for it. If the lineup does not carry the named default, the namespace's first model becomes the default and Bound logs the fallback. An `opencode-go` entry with a `model` is a single concrete backend.
+An `opencode-go` entry with a `model` is a single concrete backend.
 
 ### umans.ai
 
-A `umans` backend is always a namespace entry with `provider`, `id`, and `api_key`. Bound fetches the lineup from `https://api.code.umans.ai` (override with `base_url`). The top-level `default` field is a sibling of `backends` and names the entry's `id`.
+A `umans` backend is always a namespace entry with `provider`, `id`, and `api_key`. Bound fetches the lineup from `https://api.code.umans.ai` (override with `base_url`).
 
 ```js
 export default {
@@ -267,7 +267,7 @@ A `umans` entry rejects `model`, `context_window`, `capabilities`, and nondefaul
 
 ### Cerebras and z.AI
 
-`cerebras` and `zai` entries take an `api_key` and expand from the provider's model listing. The listing carries model ids only, so windows and pricing fill from `models.dev`; supply a `context_window` through `model_overrides` for a model `models.dev` does not know. `additional_headers` adds upstream HTTP headers for both providers.
+`cerebras` and `zai` entries take an `api_key` and expand from the provider's model listing. The listing carries model IDs only, so context windows and pricing fill from `models.dev`; supply a `context_window` through `model_overrides` for a model `models.dev` does not know. `additional_headers` adds upstream HTTP headers for both providers.
 
 ```js
 export default {
@@ -300,7 +300,7 @@ bound init --ollama
 
 ### OpenAI-compatible endpoints
 
-An `openai-compatible` entry needs a `base_url` and, if the endpoint requires one, an `api_key`. With no `model`, it expands into one backend per model the endpoint lists. The listing carries model ids only, so set `context_window` in `model_overrides` for any model that `models.dev` does not know. Use `additional_headers` for extra upstream headers; they can override a same-named provider header, including `Authorization`.
+An `openai-compatible` entry needs a `base_url` and, if the endpoint requires one, an `api_key`. With no `model`, it expands into one backend per model the endpoint lists. The listing carries model IDs only, so set `context_window` in `model_overrides` for any model that `models.dev` does not know. Use `additional_headers` for extra upstream headers; they can override a same-named provider header, including `Authorization`.
 
 ```js
 export default {
@@ -319,7 +319,7 @@ export default {
 };
 ```
 
-To price a model that no source prices, add a [`price(turn)` callback](/bound/reference/configuration/#price-callback) to a single-model entry.
+To price a model that no source prices, add a [`price(turn)` callback](/bound/reference/configuration/#price-callback) to a single-model entry or per model inside `model_overrides` on a namespace entry.
 
 ## Next steps
 

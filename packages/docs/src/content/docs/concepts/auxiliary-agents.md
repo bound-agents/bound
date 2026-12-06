@@ -55,7 +55,7 @@ and the main agent remains the scheduler. A tool allowlist can narrow the remain
 capabilities for an identity.
 
 An invocation inherits the dispatching thread's surface context as well as its eligible
-client tools. A `boundless` invocation therefore receives the same working directory, Git
+client tools. An invocation from the `boundless` terminal client therefore receives the same working directory, Git
 context, and injected context files as its parent; connector and web invocations preserve
 their corresponding platform context. The auxiliary persona replaces the main agent's
 persona in the child thread's system prompt, so the identity speaks as itself. Orchestration
@@ -66,13 +66,13 @@ capability limits in the broader trust model.
 
 Client tools reach an auxiliary agent even when its loop runs on a different host from the
 parent's client session. Auxiliary agents share the parent session's client, so their client
-tool calls queue behind a per-session concurrency cap
-([`max_inflight_client_tools_per_session`](/bound/reference/configuration/#syncjs--syncjson)),
-and the parent thread's own client tool calls never wait behind its errands.
+tool calls share the per-session concurrency cap
+([`max_inflight_client_tools_per_session`](/bound/reference/configuration/#syncjs--syncjson)).
 
 If the parent's client session disappears or the parent turn is cancelled, errands that need
-client tools stop with an error instead of running without them. Inside a Yard run, that
-failure ends the run.
+client tools stop with an error instead of running without them. Inside a
+[Yard](/bound/concepts/yards/), Bound's multi-stage orchestration workflow, that failure ends
+the run.
 
 ## Child threads and focused results
 

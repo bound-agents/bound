@@ -27,8 +27,7 @@ For details about the skill format, see [Skills](/bound/concepts/skills/).
 
 ### Import with the CLI
 
-1. Open a terminal.
-2. Import the skill directory:
+Run the import command against the skill directory:
 
 ```bash
 boundctl skill import <path>
@@ -61,8 +60,6 @@ Use the displayed name in subsequent activation, deletion, and restore steps.
 Activate the <name> skill for this thread.
 ```
 
-Activation is per-thread and opt-in. Importing a skill stages it for activation; a separate activation step enables it in a given thread.
-
 For related agent capabilities, see [Agent tools](/bound/reference/agent-tools/).
 
 ## Deactivate a skill for a thread
@@ -84,12 +81,12 @@ Deactivation affects that thread only.
 2. Select the skill to remove.
 3. Choose **Delete** and confirm the action.
 
-Remove bundled (built-in) skills with the CLI or the API, described below.
+Remove bundled (built-in) skills with the CLI below or the
+[HTTP API](/bound/reference/http-api/#skills).
 
 ### Delete with the CLI
 
-1. Open a terminal.
-2. Delete the skill:
+Run the delete command:
 
 ```bash
 boundctl skill delete <name>

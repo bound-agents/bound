@@ -55,12 +55,11 @@ spoke can use to reach the hub. For example:
 }
 ```
 
-Use `wss://` when the sync endpoint is configured for TLS. In the spoke's `keyring.json`, add
-a matching entry for that exact hub URL and the hub's public key. Neither `bound init`,
-`bound start`, nor the connection handshake writes `keyring.json` or discovers, adds, or
-repoints this entry. Follow the instructions printed
-by `bound init` and the [`sync.json` configuration reference](/bound/reference/configuration/#syncjs--syncjson)
-for the keyring and URL fields.
+Use `wss://` when the sync endpoint is configured for TLS. In the spoke's `keyring.json`, add a
+matching entry for that exact hub URL and the hub's public key. Operators manage `keyring.json`
+entries directly. Follow the instructions printed by `bound init` and the
+[`sync.json` configuration reference](/bound/reference/configuration/#syncjs--syncjson) for the
+keyring and URL fields.
 
 ## 3. Start the hub, then the spoke
 
@@ -115,9 +114,6 @@ Use `--wait` to wait for registered peers' sync timestamps to advance past the w
 boundctl set-hub hub-host --wait
 ```
 
-`--wait` checks local sync timestamps only. With zero registered peers it returns immediately;
-if it times out, the command warns and leaves the new designation in place.
-
 ## 6. Add more spokes
 
 For each additional spoke, repeat steps 2 through 4 with a unique host name. Configure its
@@ -131,7 +127,8 @@ maintenance window; the commands below do not provide an atomic transition or ro
 
 1. Prepare a replacement hub that is reachable from every affected spoke, including the
    required keys and state.
-2. Pause or coordinate work so that tasks and writes are not assumed to move automatically.
+2. Pause or coordinate active work before starting the switch, since tasks and writes do not move
+   automatically to the new hub.
 3. From the old/current hub's data and configuration context, run:
 
    ```bash

@@ -61,9 +61,8 @@ resolves from none of the three sources stays unready and unroutable. A reported
 that approaches the whole context window is capped to leave room for the prompt, and an
 explicit `max_output_tokens` override is always honored.
 
-The same precedence resolves each model's display name in the model picker, the **Models**
-view, and the thread chip: a provider-published name first, then the `models.dev` name, then
-the raw provider model ID.
+The same precedence resolves each model's display name across Bound's interfaces: a
+provider-published name first, then the `models.dev` name, then the raw provider model ID.
 
 ## Provider-specific request handling
 
@@ -77,16 +76,13 @@ reference](/bound/reference/configuration/) for cache support and settings.
 
 Providers differ in cache behavior, so Bound adapts per route:
 
-- **Request.** When a provider's protocol has a cache-lifetime field, Bound sends the
-  configured `cache_ttl` in it. If the provider rejects the field, Bound retries once without
-  it and remembers the outcome for that route. The rejection does not count against route
-  health.
-- **Observe.** Bound reads back cache-read and cache-write token counts, and a per-lifetime
+- **Request.** When a provider supports a cache-lifetime setting, Bound sends the configured
+  `cache_ttl` value and omits it if the provider does not accept it.
+- **Observe.** Bound records cache-read and cache-write token counts, including a per-lifetime
   write split when the provider reports one.
 - **Price.** Bound prices cache writes from a provider-reported charge when one exists, then
-  from published per-lifetime prices. When the provider reports no lifetime breakdown, Bound
-  prices the writes at the default lifetime's rate and records the pricing source as
-  `estimate`.
+  from published per-lifetime prices, falling back to the default lifetime's rate when no
+  breakdown is reported.
 
 ### Reasoning controls
 
@@ -129,9 +125,6 @@ change it:
 - When no fallback model serves the turn, an operator alert reports the refusal with the
   provider's category and explanation when the provider supplies them.
 
-An HTTP 400 that carries a recognized safety signal is a refusal. Any other HTTP 400 is a
-route failure.
-
 ### Refusal fallback
 
 When a refusal can be substituted, Bound can answer the turn on a different model instead
@@ -162,44 +155,25 @@ incurred it.
 
 ## Route health and recovery
 
-Each host tracks route health locally without replicating it across the cluster. A route is
-in one of three states:
+Each host tracks route health locally without replicating it across the cluster. When a route
+fails with a rate limit, quota exhaustion, authentication error, server error, malformed request,
+or transport fault, the host moves the turn to the next ranked route for the same model and backs
+off the failed route. The wait grows after repeated failures, or honors the provider's
+`Retry-After` or usage-limit reset time when reported. Once the backoff expires, the host tries
+the route again and returns it to normal rotation if it succeeds. When every route fails, the
+surfaced error lists each route and its cause.
 
-- **Healthy.** The route is a full candidate for any turn.
-- **Backing off.** After a failure, the host stops routing new turns to the route and waits
-  before trying again. The wait grows with each further failure up to a ceiling of hours.
-  When a provider reports a `Retry-After` or a usage-limit reset time, the route backs off
-  until then and the error text carries the reset time.
-- **Half-open.** When the wait expires, the route becomes a candidate again for a single real
-  trial turn per host. If the trial succeeds, the route returns to healthy. If it fails, the
-  wait grows and that turn fails over immediately to the next ranked route for the same
-  model, so the trial never costs the thread its turn.
+When a usage or rate limit hits the only route left for a model and the provider reports a reset
+time, the turn parks until the reset and then resumes. Sending a message, switching models, or
+cancelling the thread drops the pending resume.
 
-Rate limits, quota exhaustion, authentication failures, server errors, malformed requests
-that are not refusals, and transport errors all back off the failed route and move the turn
-to the next ranked route within that turn. Server and transport errors first retry the same
-route briefly so a short blip keeps the thread's prompt cache. When every route fails, the
-surfaced error lists each route and its own cause.
+If every route for a known model is in backoff, drained, or on an offline host, the turn reports
+each route's state. Interactive threads keep retrying until a route recovers, the operator
+cancels, or the thread's model changes; scheduled tasks end as failed and wait for their next
+scheduled run.
 
-When a usage or rate limit hits the only route left for the model and the provider reported
-a reset time a few hours away, the turn parks instead of failing. The thread shows "Waiting
-for <model> quota reset at <time>" and resumes after the reset. Sending a message, switching
-models, or cancelling the thread drops the pending resume.
-
-**No route available right now.** A model the cluster still knows about can have every route
-in backoff, drained, or on an offline host. A turn that hits this waits a short time for a
-route to become eligible, then posts one notice that names each route's state. What happens
-next depends on who started the turn:
-
-- An interactive thread keeps retrying until a route recovers, the operator cancels, or the
-  thread's model changes.
-- A scheduled task run ends as failed, and the notice says when it runs next.
-- A cache-warm poke ends quietly.
-
-Some failures raise an operator alert because they need a human. An expired authentication
-token first tries a refresh, and the route backs off and alerts only if the refresh fails.
-A provider that keeps returning malformed-request errors raises a single alert while
-automatic recovery continues.
+Failures that need operator action, such as unrecoverable authentication errors or repeated
+malformed-request errors, raise an operator alert while automatic recovery continues.
 
 Cluster-wide routing preferences replicate to every host, so a thread sees the same routing
 decision wherever its next turn runs.
@@ -246,9 +220,9 @@ lineup. Bound keeps operator preferences through temporary outages.
 
 **Removing one route of several.** When a host drops a route, threads sticky to it move to
 the next ranked route for the same model. Any route order, drain, alias, or fallback-list
-entry that named the route stays in place as a dormant entry, and the **Models** view marks
-it **Unavailable** with a **Remove** button. A provider that comes back restores those
-entries without reconfiguration. A hard pin on the removed route fails with an error.
+entry that named the route stays in place as a dormant entry that the operator can delete if
+the route is gone permanently. A provider that comes back restores those entries without
+reconfiguration. A hard pin on the removed route fails with an error.
 
 **Removing the last route for a model.** A model is decommissioned once no host in the
 cluster advertises it. It leaves the picker for new threads and tasks, and existing threads
@@ -260,8 +234,7 @@ and route that originally served each turn.
 
 **When the model comes back.** Once any host advertises a ready route again, the model
 reappears in the picker and existing threads resume on their next turn. Parked tasks stay
-parked so the operator resumes them deliberately, and the **Models** view lists them under
-**Needs attention**.
+parked until the operator resumes them deliberately.
 
 See the [configuration reference](/bound/reference/configuration/#replicated-control-state)
 for the cluster-wide default-model role and fallback-list keys.
