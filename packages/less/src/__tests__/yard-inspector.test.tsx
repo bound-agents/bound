@@ -10,7 +10,11 @@ import {
 	reduceYardExecution,
 	type YardTreeSnapshot,
 } from "../tui/hooks/useYardExecutions";
-import { isFullscreenReservedInput, isInspectorKey } from "../tui/util/fullscreen";
+import {
+	emitFullscreenMouse,
+	isFullscreenReservedInput,
+	isInspectorKey,
+} from "../tui/util/fullscreen";
 import { buildTranscriptLines, createTranscriptLineCache } from "../tui/util/transcript-lines";
 import {
 	attachHistoricalChildThreads,
@@ -316,6 +320,61 @@ describe("YardInspectorOverlay (#406)", () => {
 		await tick();
 		expect(lastFrame()).toContain("(3/4)");
 		expect(lastFrame()).toContain("exit 2: boom");
+		unmount();
+	});
+
+	// #444: the 90×16 overlay's pane spans cols 6..85, rows 2..15 (1-based).
+	const click = (x: number, y: number) =>
+		emitFullscreenMouse([
+			{ kind: "button", button: 0, x, y, release: false },
+			{ kind: "button", button: 0, x, y, release: true },
+		]);
+
+	it("stays open on a click inside the floating pane (#444)", async () => {
+		const { lastFrame, onClose, unmount } = renderOverlay();
+		await tick();
+		click(40, 8);
+		await tick();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(lastFrame()).toContain("Yard & aux inspector — 4 entries");
+		unmount();
+	});
+
+	it("closes on a plain click outside the floating pane, even from the detail (#444)", async () => {
+		const onClose = vi.fn();
+		const entries = buildYardInspectorEntries([{ tree, running: false }], auxRuns, NOW);
+		const { lastFrame, unmount } = render(
+			React.createElement(YardInspectorOverlay, {
+				entries,
+				client: { listMessages: vi.fn(async () => auxMessages) } as never,
+				width: 90,
+				height: 16,
+				onClose,
+				initialKey: entries[0]?.key ?? null,
+				now: () => NOW,
+			}),
+		);
+		await tick();
+		expect(lastFrame()).toContain("Esc back");
+		click(1, 1);
+		await tick();
+		expect(onClose).toHaveBeenCalledTimes(1);
+		unmount();
+	});
+
+	it("ignores a drag that ends outside the pane and clicks in the chrome below close it (#444)", async () => {
+		const { onClose, unmount } = renderOverlay();
+		await tick();
+		emitFullscreenMouse([
+			{ kind: "button", button: 0, x: 40, y: 8, release: false },
+			{ kind: "drag", button: 0, x: 2, y: 1 },
+			{ kind: "button", button: 0, x: 2, y: 1, release: true },
+		]);
+		await tick();
+		expect(onClose).not.toHaveBeenCalled();
+		click(40, 20);
+		await tick();
+		expect(onClose).toHaveBeenCalledTimes(1);
 		unmount();
 	});
 });

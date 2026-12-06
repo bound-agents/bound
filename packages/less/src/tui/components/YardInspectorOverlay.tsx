@@ -4,10 +4,16 @@ import { Box, Text, useInput } from "ink";
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
-import { onFullscreenMouse, renderScrollbar, wheelScrollDelta } from "../util/fullscreen";
+import {
+	isPlainClick,
+	onFullscreenMouse,
+	renderScrollbar,
+	wheelScrollDelta,
+} from "../util/fullscreen";
 import {
 	compositeFloatingPane,
 	type FocusStack,
+	floatingPaneContainsCell,
 	floatingPaneRect,
 	focusOwner,
 	paint,
@@ -199,20 +205,44 @@ export function YardInspectorOverlay({
 	const scrollTop = Math.min(scroll, maxScroll);
 
 	// The pane owns the wheel while it is open: ChatView unsubscribes its own
-	// handler, and this one routes to whichever level holds focus.
-	const stateRef = useRef({ detailOpen, maxScroll, count: entries.length });
-	stateRef.current = { detailOpen, maxScroll, count: entries.length };
-	useEffect(
-		() =>
-			onFullscreenMouse((events) => {
-				const delta = wheelScrollDelta(events);
-				if (delta === 0) return;
-				const s = stateRef.current;
-				if (s.detailOpen) setScroll((v) => Math.max(0, Math.min(s.maxScroll, v + delta)));
-				else setSelected((v) => Math.max(0, Math.min(s.count - 1, v + Math.sign(delta))));
-			}),
-		[],
-	);
+	// handler, and this one routes to whichever level holds focus. A plain
+	// left-click outside the pane closes it outright, whatever level is
+	// focused, mirroring the click that opened it (#444).
+	const stateRef = useRef({ detailOpen, maxScroll, count: entries.length, rect, onClose });
+	stateRef.current = { detailOpen, maxScroll, count: entries.length, rect, onClose };
+	useEffect(() => {
+		let press: { x: number; y: number } | null = null;
+		let moved = false;
+		let closed = false;
+		return onFullscreenMouse((events) => {
+			const s = stateRef.current;
+			for (const event of events) {
+				if (event.kind === "wheel" || event.button !== 0) continue;
+				if (event.kind === "button" && !event.release) {
+					press = { x: event.x, y: event.y };
+					moved = false;
+				} else if (event.kind === "drag") {
+					if (press && (press.x !== event.x || press.y !== event.y)) moved = true;
+				} else {
+					const start = press;
+					press = null;
+					if (
+						!closed &&
+						isPlainClick(start, event, moved) &&
+						!floatingPaneContainsCell(s.rect, event.x, event.y)
+					) {
+						closed = true;
+						s.onClose();
+						return;
+					}
+				}
+			}
+			const delta = wheelScrollDelta(events);
+			if (delta === 0) return;
+			if (s.detailOpen) setScroll((v) => Math.max(0, Math.min(s.maxScroll, v + delta)));
+			else setSelected((v) => Math.max(0, Math.min(s.count - 1, v + Math.sign(delta))));
+		});
+	}, []);
 
 	const step = (direction: 1 | -1): void => {
 		setSelected((v) => Math.max(0, Math.min(entries.length - 1, v + direction)));

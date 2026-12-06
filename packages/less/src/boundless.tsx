@@ -33,7 +33,7 @@ import { acquireLock, releaseLock } from "./lockfile";
 import { AppLogger } from "./logging";
 import { McpServerManager } from "./mcp/manager";
 import { performAttach } from "./session/attach";
-import { buildReexecArgv } from "./session/upgrade-reexec";
+import { buildReexecArgv, ReexecSession } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
 import { buildToolSet } from "./tools/registry";
@@ -62,7 +62,7 @@ export type FatalKind = "uncaughtException" | "unhandledRejection";
 
 export interface FatalProcessHandlerDeps {
 	logger: Pick<AppLogger, "error">;
-	threadId: string;
+	threadId: string | (() => string);
 	configDir: string;
 	terminalTitle: { restore(): void };
 	releaseLock?: (configDir: string, threadId: string) => void;
@@ -98,7 +98,7 @@ export function installFatalProcessHandlers(
 ): () => void {
 	const {
 		logger,
-		threadId,
+		threadId: threadIdSource,
 		configDir,
 		terminalTitle,
 		releaseLock: release = releaseLock,
@@ -106,6 +106,9 @@ export function installFatalProcessHandlers(
 		writeStderr = (text) => process.stderr.write(text),
 	} = deps;
 	let shuttingDown = false;
+	// The active thread can change after install (/clear, thread switch: #438).
+	const currentThreadId = () =>
+		typeof threadIdSource === "function" ? threadIdSource() : threadIdSource;
 	const attempt = (step: () => void) => {
 		try {
 			step();
@@ -117,10 +120,10 @@ export function installFatalProcessHandlers(
 		const event =
 			kind === "uncaughtException" ? "fatal_uncaught_exception" : "fatal_unhandled_rejection";
 		const details = describeFatal(error);
-		attempt(() => logger.error(event, { threadId, ...details }));
+		attempt(() => logger.error(event, { threadId: currentThreadId(), ...details }));
 		if (shuttingDown) return;
 		shuttingDown = true;
-		attempt(() => release(configDir, threadId));
+		attempt(() => release(configDir, currentThreadId()));
 		attempt(() => terminalTitle.restore());
 		attempt(() => writeStderr(`Fatal error (${kind}): ${details.error}\n`));
 		void fatalExit();
@@ -605,12 +608,17 @@ async function main(): Promise<void> {
 		const fullscreenStdin = parsed.fullscreen ? createFullscreenStdin(process.stdin) : null;
 
 		// #344: App calls this between turns once the daemon reconnects on a new
-		// build; we unmount, clean up, and re-exec with --attach <threadId>.
-		let reexecRequested = false;
+		// build; we unmount, clean up, and re-exec with --attach <threadId>. The
+		// session follows /clear and thread switches so the restart and the lock
+		// release land on the thread in use, not the launch thread (#438).
+		const session = new ReexecSession(threadId);
 		let unmountApp: (() => void) | null = null;
-		const onDaemonUpgraded = () => {
-			reexecRequested = true;
+		const onDaemonUpgraded = (currentThreadId: string) => {
+			session.requestReexec(currentThreadId);
 			unmountApp?.();
+		};
+		const onActiveThreadChange = (currentThreadId: string) => {
+			session.setActiveThread(currentThreadId);
 		};
 
 		const { waitUntilExit, unmount } = render(
@@ -635,6 +643,7 @@ async function main(): Promise<void> {
 				sandboxOverrides={sandboxOverrides}
 				fullscreen={parsed.fullscreen}
 				onDaemonUpgraded={onDaemonUpgraded}
+				onActiveThreadChange={onActiveThreadChange}
 			/>,
 			fullscreenStdin ? { exitOnCtrlC: false, stdin: fullscreenStdin } : { exitOnCtrlC: false },
 		);
@@ -644,7 +653,7 @@ async function main(): Promise<void> {
 		// exception/rejection through a logged, lock-releasing shutdown (#366).
 		const uninstallFatalHandlers = installFatalProcessHandlers({
 			logger,
-			threadId,
+			threadId: () => session.activeThreadId,
 			configDir,
 			terminalTitle,
 		});
@@ -652,7 +661,7 @@ async function main(): Promise<void> {
 		// SIGTERM handler for graceful shutdown
 		process.on("SIGTERM", async () => {
 			await mcpManager.terminateAll();
-			releaseLock(configDir, threadId);
+			releaseLock(configDir, session.activeThreadId);
 			client.disconnect();
 			logger.close();
 			await shutdownTelemetry();
@@ -673,14 +682,20 @@ async function main(): Promise<void> {
 
 		// Clean up on normal exit
 		await mcpManager.terminateAll();
-		releaseLock(configDir, threadId);
+		releaseLock(configDir, session.activeThreadId);
 		client.disconnect();
 		uninstallFatalHandlers();
 		logger.close();
 		await shutdownTelemetry();
 		terminalTitle.restore();
-		if (reexecRequested) {
-			const argv = buildReexecArgv(process.execPath, Bun.main, process.argv.slice(2), threadId);
+		const reexecThreadId = session.reexecThreadId;
+		if (reexecThreadId !== null) {
+			const argv = buildReexecArgv(
+				process.execPath,
+				Bun.main,
+				process.argv.slice(2),
+				reexecThreadId,
+			);
 			process.stderr.write("Daemon upgraded; restarting boundless on the same thread.\n");
 			const child = Bun.spawn({ cmd: argv, stdio: ["inherit", "inherit", "inherit"] });
 			process.exit(await child.exited);

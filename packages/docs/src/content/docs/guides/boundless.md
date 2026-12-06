@@ -219,7 +219,8 @@ marks each cut.
 
 `Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector as a floating pane over the
 transcript. The transcript stays visible, dimmed, around the pane's border, and the pane takes
-keyboard and mouse-wheel input until it closes.
+keyboard and mouse-wheel input until it closes. Esc steps back one level (detail, then list,
+then closed); a plain click anywhere outside the pane closes it in one step, from any level.
 The list holds every Yard run on the thread, each run's effects indented beneath it, and every
 `aux` invocation from this thread. Each row shows status, duration, and the aux thread ID.
 Runs that finished before this terminal attached come from the thread's saved tool calls and

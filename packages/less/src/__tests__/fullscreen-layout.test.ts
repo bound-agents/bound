@@ -5,6 +5,7 @@ import {
 	cellWidth,
 	compositeFloatingPane,
 	fitCells,
+	floatingPaneContainsCell,
 	floatingPaneRect,
 	focusOwner,
 	paint,
@@ -148,5 +149,17 @@ describe("focus stack (#417)", () => {
 		stack = popFocus(stack);
 		expect(focusOwner(stack)).toBeNull();
 		expect(popFocus(stack)).toBe(stack);
+	});
+});
+
+describe("floatingPaneContainsCell (#444)", () => {
+	it("covers the pane and its border in 1-based cells, nothing outside", () => {
+		const rect = floatingPaneRect(40, 10); // top 1, left 1, 38x8
+		expect(floatingPaneContainsCell(rect, 2, 2)).toBe(true);
+		expect(floatingPaneContainsCell(rect, 39, 9)).toBe(true);
+		expect(floatingPaneContainsCell(rect, 1, 5)).toBe(false);
+		expect(floatingPaneContainsCell(rect, 40, 5)).toBe(false);
+		expect(floatingPaneContainsCell(rect, 10, 1)).toBe(false);
+		expect(floatingPaneContainsCell(rect, 10, 10)).toBe(false);
 	});
 });

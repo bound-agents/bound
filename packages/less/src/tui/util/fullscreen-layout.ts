@@ -55,10 +55,21 @@ export function floatingPaneRect(columns: number, rows: number): FloatingPaneRec
 		innerHeight: Math.max(1, height - 2),
 	};
 }
-
 /** Cells available to pane content: the inner width minus the scrollbar rail. */
 export function paneBodyWidth(rect: FloatingPaneRect): number {
 	return Math.max(1, rect.innerWidth - 1);
+}
+
+/** Whether 1-based terminal cell (x, y) falls on the pane, border included (#444). */
+export function floatingPaneContainsCell(rect: FloatingPaneRect, x: number, y: number): boolean {
+	const col = x - 1;
+	const row = y - 1;
+	return (
+		col >= rect.left &&
+		col < rect.left + rect.width &&
+		row >= rect.top &&
+		row < rect.top + rect.height
+	);
 }
 
 // ── ANSI-safe cell primitives ───────────────────────────────────────────

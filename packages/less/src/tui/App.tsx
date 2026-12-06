@@ -126,9 +126,12 @@ export interface AppProps {
 	fullscreen?: boolean;
 	/**
 	 * Called once, between turns, after the daemon reconnects on a different
-	 * build (#344). boundless.tsx unmounts and re-execs itself with `--attach`.
+	 * build (#344), with the thread the TUI is on at that moment (#438).
+	 * boundless.tsx unmounts and re-execs itself with `--attach <threadId>`.
 	 */
-	onDaemonUpgraded?: () => void;
+	onDaemonUpgraded?: (threadId: string) => void;
+	/** Called whenever /clear or a thread switch changes the viewed thread (#438). */
+	onActiveThreadChange?: (threadId: string) => void;
 }
 
 /**
@@ -158,6 +161,7 @@ export function App({
 	sandboxOverrides: providedSandboxOverrides,
 	fullscreen = false,
 	onDaemonUpgraded,
+	onActiveThreadChange,
 }: AppProps): React.ReactElement {
 	// Callers that don't wire the store (tests, embedded renders) get a private
 	// session-scoped one, so `/sandbox` still works and the tool path still reads
@@ -336,11 +340,19 @@ export function App({
 	}, [client, state.threadId]);
 
 	// #344: the daemon came back on a different build. Re-exec between turns so
-	// this client's tool schemas match the upgraded daemon.
+	// this client's tool schemas match the upgraded daemon. The gate fires onto
+	// the thread viewed at fire time, never the launch thread (#438).
+	const onDaemonUpgradedRef = useRef(onDaemonUpgraded);
+	onDaemonUpgradedRef.current = onDaemonUpgraded;
 	const upgradeGateRef = useRef<UpgradeReexecGate | null>(null);
 	if (upgradeGateRef.current === null && onDaemonUpgraded) {
-		upgradeGateRef.current = new UpgradeReexecGate(onDaemonUpgraded);
+		upgradeGateRef.current = new UpgradeReexecGate(() =>
+			onDaemonUpgradedRef.current?.(viewedThreadRef.current),
+		);
 	}
+	useEffect(() => {
+		onActiveThreadChange?.(state.threadId);
+	}, [onActiveThreadChange, state.threadId]);
 	useEffect(() => {
 		if (!client) return;
 		const handler = (data: unknown) => {

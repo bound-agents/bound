@@ -34,6 +34,39 @@ export class UpgradeReexecGate {
 }
 
 /**
+ * The thread a TUI session is on, and the one to restart onto (#438). `/clear`
+ * and thread switches move the session (and its lock) off the launch thread,
+ * so the re-exec and the exit-time lock release must follow the active thread.
+ */
+export class ReexecSession {
+	private active: string;
+	private target: string | null = null;
+
+	constructor(initialThreadId: string) {
+		this.active = initialThreadId;
+	}
+
+	get activeThreadId(): string {
+		return this.active;
+	}
+
+	setActiveThread(threadId: string): void {
+		this.active = threadId;
+	}
+
+	/** Mark a restart onto `threadId`, the thread the TUI is viewing now. */
+	requestReexec(threadId: string): void {
+		this.active = threadId;
+		this.target = threadId;
+	}
+
+	/** The thread to re-exec with `--attach`, or null when no restart was requested. */
+	get reexecThreadId(): string | null {
+		return this.target;
+	}
+}
+
+/**
  * The argv to re-exec this boundless with: the same flags, with `--attach`
  * pointing at `threadId` (replacing any earlier `--attach`). In source mode
  * (`bun boundless.tsx`) the entry script is kept in front of the flags.

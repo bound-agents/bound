@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { buildReexecArgv, UpgradeReexecGate } from "../upgrade-reexec";
+import { buildReexecArgv, ReexecSession, UpgradeReexecGate } from "../upgrade-reexec";
 
 describe("UpgradeReexecGate", () => {
 	it("fires immediately when idle", () => {
@@ -61,5 +61,38 @@ describe("buildReexecArgv", () => {
 		expect(
 			buildReexecArgv("/usr/bin/bun", "/repo/packages/less/src/boundless.tsx", [], "t"),
 		).toEqual(["/usr/bin/bun", "/repo/packages/less/src/boundless.tsx", "--attach", "t"]);
+	});
+});
+
+describe("ReexecSession (#438)", () => {
+	it("restarts onto the thread active at fire time after /clear, not the launch thread", () => {
+		const session = new ReexecSession("t-launch");
+		// App's gate reads the viewed thread when it fires, not when it was built.
+		let viewed = "t-launch";
+		const gate = new UpgradeReexecGate(() => session.requestReexec(viewed));
+		// /clear transitions to a fresh thread (lock moves with it).
+		viewed = "t-cleared";
+		session.setActiveThread(viewed);
+		gate.setTurnActive(true);
+		gate.noteDaemonUpgraded();
+		expect(session.reexecThreadId).toBeNull();
+		gate.setTurnActive(false);
+		expect(session.reexecThreadId).toBe("t-cleared");
+		expect(session.activeThreadId).toBe("t-cleared");
+		const argv = buildReexecArgv(
+			"/usr/local/bin/boundless",
+			"/$bunfs/root/boundless",
+			["--attach", "t-launch", "--fullscreen"],
+			session.reexecThreadId as string,
+		);
+		expect(argv).toEqual(["/usr/local/bin/boundless", "--fullscreen", "--attach", "t-cleared"]);
+	});
+
+	it("tracks thread switches and stays unrequested without an upgrade", () => {
+		const session = new ReexecSession("a");
+		expect(session.activeThreadId).toBe("a");
+		session.setActiveThread("b");
+		expect(session.activeThreadId).toBe("b");
+		expect(session.reexecThreadId).toBeNull();
 	});
 });
