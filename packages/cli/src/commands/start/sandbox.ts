@@ -22,6 +22,7 @@ import {
 	hydrateWorkspace,
 } from "@bound/sandbox";
 import { formatError } from "@bound/shared";
+import { timeStepAsync } from "./phase-timing.js";
 
 export interface SandboxResult {
 	sandbox: Awaited<ReturnType<typeof createSandbox>> | null;
@@ -89,7 +90,9 @@ export async function initSandbox(
 		// Restore previously persisted VFS state from the files table BEFORE
 		// creating the sandbox, so that hydrated files are not counted against
 		// the memory threshold (which only limits new agent-written content).
-		await hydrateWorkspace(clusterFs, appContext.db);
+		await timeStepAsync(appContext.logger, "VFS hydration", () =>
+			hydrateWorkspace(clusterFs, appContext.db),
+		);
 
 		// MCP resources: a read-only filesystem at /mcp, mounted after hydration so
 		// no `files` row can ever be written into it. Local servers are read live;

@@ -175,6 +175,18 @@ function ensureColumn(db: Database, table: string, column: string, type = "TEXT"
 }
 
 /**
+ * Drop `index` only when it exists without `column`, so a pre-#201 single-tenant
+ * index is rebuilt once while an already-migrated index survives every later
+ * boot untouched (#442). A missing index needs no drop: the caller's
+ * `CREATE ... IF NOT EXISTS` builds it.
+ */
+function dropIndexMissingColumn(db: Database, index: string, column: string): void {
+	const cols = db.query(`PRAGMA index_info(${index})`).all() as Array<{ name: string | null }>;
+	if (cols.length === 0 || cols.some((c) => c.name === column)) return;
+	db.run(`DROP INDEX IF EXISTS ${index}`);
+}
+
+/**
  * Drain the retired local `dispatch_queue` table into `durable_work` and drop it.
  *
  * Idempotent: a database without the table is a no-op. Every unconsumed row
@@ -499,7 +511,7 @@ export function applySchema(db: Database): void {
 
 	// #201: uniqueness moves from `key` alone to `(agent_id, key)` so two
 	// namespaces can reuse the same key. Drop the old single-column index on
-	// existing installations, then create the composite.
+	// installations that still carry it, then create the composite.
 	//
 	// ensureColumn FIRST: on an upgrade the CREATE above was a no-op, so the
 	// inline agent_id never materialized and the composite index below would
@@ -509,7 +521,7 @@ export function applySchema(db: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_semantic_memory_consistency
 		ON semantic_memory(id, modified_at)
 	`);
-	db.run("DROP INDEX IF EXISTS idx_memory_key");
+	dropIndexMissingColumn(db, "idx_memory_key", "agent_id");
 	db.run(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_key
 		ON semantic_memory(agent_id, key) WHERE deleted = 0
@@ -700,13 +712,13 @@ export function applySchema(db: Database): void {
 
 	// #201: uniqueness moves from (source, target, relation) to
 	// (source, target, relation, agent_id) so two namespaces can have the
-	// same edge triple. Drop the old index on existing installs.
+	// same edge triple. Drop the old index only where it still lacks agent_id.
 	//
 	// ensureColumn FIRST for the same reason as semantic_memory above: the
 	// CREATE is a no-op on an upgrade, so the inline agent_id never lands and
 	// the composite index below fails with "no such column: agent_id".
 	ensureColumn(db, "memory_edges", "agent_id");
-	db.run("DROP INDEX IF EXISTS idx_edges_triple");
+	dropIndexMissingColumn(db, "idx_edges_triple", "agent_id");
 	db.run(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_triple
 		ON memory_edges(source_key, target_key, relation, agent_id) WHERE deleted = 0

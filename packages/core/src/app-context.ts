@@ -58,11 +58,22 @@ export async function createAppContext(
 		throw new Error(`Failed to load configuration: ${errors}`);
 	}
 
+	const logger = createLogger("@bound/core", "app-context");
+	// #440: log BEFORE opening the DB so a slow open or migration is attributed
+	// to the database, not to whichever phase logged last.
+	logger.info("Initializing database", { dbPath });
+	const dbStartedAt = performance.now();
 	const db = createDatabase(dbPath);
+	const schemaStartedAt = performance.now();
 	applySchema(db);
 	applyMetricsSchema(db);
+	const readyAt = performance.now();
+	logger.info("Database ready", {
+		open_ms: Math.round(schemaStartedAt - dbStartedAt),
+		schema_ms: Math.round(readyAt - schemaStartedAt),
+		duration_ms: Math.round(readyAt - dbStartedAt),
+	});
 
-	const logger = createLogger("@bound/core", "app-context");
 	const { siteId, created } = ensureHostMetaSiteId(db, randomUUID);
 	if (created) logger.info("Generated new site_id", { siteId });
 

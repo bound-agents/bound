@@ -619,17 +619,41 @@ function deadLetterDurableWorkRows(
 	).changes;
 }
 
-/** Expiry and terminal failure are preserved as seven-day dead-letter rows, never silently discarded. */
+/**
+ * Expiry and terminal failure are preserved as seven-day dead-letter rows, never silently discarded.
+ *
+ * `consumed` rows are excluded: they already completed, and their 5-minute TTL
+ * is irrelevant to the hourly retention {@link pruneConsumedDurableWork} owns.
+ * Dead-lettering them would bury real failures under a week of successes (#453).
+ */
 export function deadLetterExpiredDurableWork(db: Database, now = new Date().toISOString()): number {
 	return instrument("expiry", "any", () =>
 		deadLetterDurableWorkRows(
 			db,
 			now,
 			null,
-			"claim_state != 'dead_letter' AND expires_at IS NOT NULL AND expires_at <= ?",
+			"claim_state NOT IN ('dead_letter', 'consumed') AND expires_at IS NOT NULL AND expires_at <= ?",
 			true,
 			now,
 		),
+	);
+}
+
+/**
+ * Delete dead letters that were really consumed rows mis-filed by the pre-#453
+ * expiry sweep: `last_error = 'expired'` with a non-null `consumed_at`. A row
+ * that genuinely expired never reached `consumed`, so `consumed_at` is NULL and
+ * it is left for inspection/redrive. Runs from the pruning loop so an upgraded
+ * host sheds the seven-day backlog on its first cycle instead of waiting it out.
+ */
+export function pruneMisfiledConsumedDeadLetters(db: Database): number {
+	return instrument(
+		"misfiled-consumed-prune",
+		"any",
+		() =>
+			db.run(
+				"DELETE FROM durable_work WHERE claim_state = 'dead_letter' AND consumed_at IS NOT NULL AND last_error = 'expired'",
+			).changes,
 	);
 }
 

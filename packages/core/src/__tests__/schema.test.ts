@@ -296,6 +296,44 @@ describe("Database Schema", () => {
 		db.close();
 	});
 
+	it("re-running applySchema on a migrated DB does not drop the agent_id indexes (#442)", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+
+		const statements: string[] = [];
+		const run = db.run.bind(db);
+		db.run = ((sql: string, ...rest: unknown[]) => {
+			statements.push(sql);
+			return (run as (...a: unknown[]) => ReturnType<typeof run>)(sql, ...rest);
+		}) as typeof db.run;
+		applySchema(db);
+
+		const drops = statements.filter((s) =>
+			/DROP INDEX[^;]*idx_(memory_key|edges_triple)\b/.test(s),
+		);
+		expect(drops).toEqual([]);
+		db.close();
+	});
+
+	it("rebuilds a legacy idx_memory_key / idx_edges_triple that lacks agent_id (#442)", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		db.run("DROP INDEX idx_memory_key");
+		db.run("CREATE UNIQUE INDEX idx_memory_key ON semantic_memory(key) WHERE deleted = 0");
+		db.run("DROP INDEX idx_edges_triple");
+		db.run(
+			"CREATE UNIQUE INDEX idx_edges_triple ON memory_edges(source_key, target_key, relation) WHERE deleted = 0",
+		);
+
+		applySchema(db);
+
+		const cols = (index: string) =>
+			(db.query(`PRAGMA index_info(${index})`).all() as Array<{ name: string }>).map((c) => c.name);
+		expect(cols("idx_memory_key")).toEqual(["agent_id", "key"]);
+		expect(cols("idx_edges_triple")).toEqual(["source_key", "target_key", "relation", "agent_id"]);
+		db.close();
+	});
+
 	it("boot never creates the retired relay tables (release N+1)", () => {
 		const db = createDatabase(dbPath);
 		applySchema(db);

@@ -7,6 +7,7 @@ import type { AppContext } from "@bound/core";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import { formatError, wsSchema } from "@bound/shared";
 import type { KeyManager, WsTransport as WsTransportType } from "@bound/sync";
+import { timeStep } from "./phase-timing.js";
 import { findKeyringHubSiteId } from "./relay.js";
 
 export interface SyncResult {
@@ -115,7 +116,9 @@ export async function initSync(
 	let pruningHandle: { stop: () => void } | null = null;
 	try {
 		const { startPruningLoop, drainFreelistOnStartup } = await import("@bound/sync");
-		drainFreelistOnStartup(appContext.db, appContext.logger);
+		timeStep(appContext.logger, "freelist drain", () =>
+			drainFreelistOnStartup(appContext.db, appContext.logger),
+		);
 		pruningHandle = startPruningLoop(appContext.db, 300_000, appContext.logger);
 		appContext.logger.info("[sync] Change-log pruning started (5m interval)");
 	} catch (error) {

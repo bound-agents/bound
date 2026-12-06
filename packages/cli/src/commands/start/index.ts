@@ -12,7 +12,7 @@ import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
-import { initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
+import { createLogger, initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
 import { HandshakeCloseCode } from "@bound/sync";
 import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler } from "../../sighup.js";
@@ -31,6 +31,7 @@ import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js"
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { createOAuthCallbackRelayWiring, createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
+import { timePhase, timeStep } from "./phase-timing.js";
 import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
 import { initSandbox } from "./sandbox.js";
@@ -142,7 +143,9 @@ async function bootNode(
 	// Phase 1: Bootstrap (config, DB, keypair, users, host, crash recovery)
 	let bootstrap: Awaited<ReturnType<typeof initBootstrap>>;
 	try {
-		bootstrap = await initBootstrap(args, { installSignalHandlers });
+		bootstrap = await timePhase(createLogger("@bound/cli", "start"), "bootstrap", () =>
+			initBootstrap(args, { installSignalHandlers }),
+		);
 	} catch (error) {
 		await shutdownTelemetry();
 		throw error;
@@ -192,9 +195,10 @@ async function bootNode(
 				authProvider: mcpOAuth.providerFor(server) ?? undefined,
 			})
 		: undefined;
-	const { mcpClientsMap, mcpCommands, mcpServerNames, confirmGates } = await initMcp(
-		appContext,
-		provideMcpAuth,
+	const { mcpClientsMap, mcpCommands, mcpServerNames, confirmGates } = await timePhase(
+		appContext.logger,
+		"mcp",
+		() => initMcp(appContext, provideMcpAuth),
 	);
 	// Reads the live map at teardown, so clients added by a SIGHUP reload or a
 	// resolved OAuth grant are disconnected too.
@@ -216,11 +220,10 @@ async function bootNode(
 	// relay-processor wires the handoff consumer in Phase 5, after this is set).
 
 	// Phase 3: Sandbox, command registry, VFS hydration
-	const { sandbox, clusterFsObj, commandContext } = await initSandbox(
-		appContext,
-		mcpClientsMap,
-		mcpCommands,
-		mcpServerNames,
+	const { sandbox, clusterFsObj, commandContext } = await timePhase(
+		appContext.logger,
+		"sandbox",
+		() => initSandbox(appContext, mcpClientsMap, mcpCommands, mcpServerNames),
 	);
 	// A warm unkernel VM runs on a worker thread that pins process exit; stop it
 	// (flushing its last guest writes to the ClusterFs) before the DB closes.
@@ -255,10 +258,10 @@ async function bootNode(
 		});
 
 	// Phase 4: Model router and inference setup
-	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await initInference(
-		appContext,
-		commandContext,
-		{ configDir },
+	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await timePhase(
+		appContext.logger,
+		"inference",
+		() => initInference(appContext, commandContext, { configDir }),
 	);
 	// Stop the models.dev cache (periodic timer, queued run, in-flight fetch, and
 	// a result hook already re-advertising) BEFORE the DB it writes closes, then
@@ -271,13 +274,10 @@ async function bootNode(
 	});
 
 	// Phase 5: Relay processor, KeyManager
-	const { relayProcessor, relayProcessorHandle, keyManager, hubSiteId, keyring } = await initRelay(
-		appContext,
-		keypair,
-		mcpClientsMap,
-		modelRouter,
-		clusterFsObj,
-		confirmGates,
+	const { relayProcessor, relayProcessorHandle, keyManager, hubSiteId, keyring } = await timePhase(
+		appContext.logger,
+		"relay",
+		() => initRelay(appContext, keypair, mcpClientsMap, modelRouter, clusterFsObj, confirmGates),
 	);
 	stack.defer(() => relayProcessorHandle?.stop());
 
@@ -405,33 +405,35 @@ async function bootNode(
 	// Phase 7: Web server, message handler, platform connectors
 	const serverResult =
 		agentLoopFactory && modelRouter
-			? await initServer({
-					appContext,
-					modelRouter,
-					agentLoopFactory,
-					keyManager,
-					keyring,
-					hubSiteId,
-					clusterFsObj,
-					relayProcessor,
-					oauthMcpBridge: mcpOAuth?.bridge ?? null,
-					forceSyncReconnect,
-					...(refreshModelsDev && { refreshModelsDev }),
-					oauthProviders: createOAuthProvidersWiring({
-						getModelBackends: () => appContext.config.modelBackends,
+			? await timePhase(appContext.logger, "server", () =>
+					initServer({
+						appContext,
 						modelRouter,
-						configDir,
-						reloadModelBackends: () => applyModelBackends(appContext.config.modelBackends),
-						callbackRelay: oauthCallback.relay,
-						localHost: { siteId: appContext.siteId, hostName: appContext.hostName },
+						agentLoopFactory,
+						keyManager,
+						keyring,
+						hubSiteId,
+						clusterFsObj,
+						relayProcessor,
+						oauthMcpBridge: mcpOAuth?.bridge ?? null,
+						forceSyncReconnect,
+						...(refreshModelsDev && { refreshModelsDev }),
+						oauthProviders: createOAuthProvidersWiring({
+							getModelBackends: () => appContext.config.modelBackends,
+							modelRouter,
+							configDir,
+							reloadModelBackends: () => applyModelBackends(appContext.config.modelBackends),
+							callbackRelay: oauthCallback.relay,
+							localHost: { siteId: appContext.siteId, hostName: appContext.hostName },
+						}),
+						ports: {
+							syncPort: options.syncPort,
+							webPort: options.webPort,
+							syncHost: options.syncHost,
+							webHost: options.webHost,
+						},
 					}),
-					ports: {
-						syncPort: options.syncPort,
-						webPort: options.webPort,
-						syncHost: options.syncHost,
-						webHost: options.webHost,
-					},
-				})
+				)
 			: {
 					webServer: null,
 					syncServer: null,
@@ -535,7 +537,9 @@ async function bootNode(
 	stack.defer(unregisterSighup);
 
 	// Phase 8: Sync loop, pruning
-	const syncResult = await initSync(appContext, keypair, keyManager, args.reseed);
+	const syncResult = await timePhase(appContext.logger, "sync", () =>
+		initSync(appContext, keypair, keyManager, args.reseed),
+	);
 	wsClient = syncResult.wsClient;
 	const { pruningHandle, wsTransport } = syncResult;
 	stack.defer(() => pruningHandle?.stop());
@@ -595,7 +599,9 @@ async function bootNode(
 		stack.defer(() => rolloutHandle.stop());
 	}
 	const { schedulerHandle } = agentLoopFactory
-		? initScheduler(appContext, agentLoopFactory, modelRouter, serverResult.platformMcpRegistry)
+		? timeStep(appContext.logger, "scheduler", () =>
+				initScheduler(appContext, agentLoopFactory, modelRouter, serverResult.platformMcpRegistry),
+			)
 		: { schedulerHandle: null };
 	stack.defer(() => schedulerHandle?.stop());
 	// Registered a second time (process.off is idempotent) so normal stop()

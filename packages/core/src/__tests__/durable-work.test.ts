@@ -14,6 +14,7 @@ import {
 	insertDurableWork,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
+	pruneMisfiledConsumedDeadLetters,
 	purgeDurableWork,
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
@@ -125,6 +126,42 @@ describe("durable_work", () => {
 		).toEqual({ claim_state: "dead_letter", last_error: "expired" });
 		expect(pruneExpiredDeadLetters(db, "2026-01-07T00:00:00.000Z")).toBe(0);
 		expect(pruneExpiredDeadLetters(db, "2026-01-08T00:00:00.001Z")).toBe(1);
+	});
+
+	it("leaves consumed rows past expires_at alone so the consumed prune reaps them (#453)", () => {
+		const expired = "2026-01-01T00:00:00.000Z";
+		insertDurableWork(db, row("done", "local", expired));
+		const claim = claimLocalDurableWork(db, "local");
+		if (!claim?.claim_token) throw new Error("expected claim token");
+		expect(acknowledgeDurableWork(db, "done", claim.claim_token)).toBe(true);
+
+		expect(deadLetterExpiredDurableWork(db, "2026-01-02T00:00:00.000Z")).toBe(0);
+		expect(
+			db.query("SELECT claim_state, last_error FROM durable_work WHERE id = 'done'").get(),
+		).toEqual({ claim_state: "consumed", last_error: null });
+		expect(pruneConsumedDurableWork(db, "9999-01-01T00:00:00.000Z")).toBe(1);
+		expect(rowState(db, "done")).toBeNull();
+	});
+
+	it("prunes dead letters mis-filed from consumed rows and keeps genuine expiries (#453)", () => {
+		const expired = "2026-01-01T00:00:00.000Z";
+		insertDurableWork(db, row("misfiled", "local", expired));
+		insertDurableWork(db, row("genuine", "local", expired));
+		insertDurableWork(db, row("failed", "local"));
+		// Pre-#453 shape: a consumed row the expiry sweep flipped into a dead letter.
+		db.run(
+			"UPDATE durable_work SET claim_state = 'dead_letter', consumed_at = ?, last_error = 'expired', dead_lettered_at = ?, expires_at = ? WHERE id = 'misfiled'",
+			[expired, expired, "2026-01-08T00:00:00.000Z"],
+		);
+		expect(deadLetterExpiredDurableWork(db, expired)).toBe(1);
+		expect(deadLetterDurableWork(db, "failed", "boom", expired)).toBe(true);
+		db.run("UPDATE durable_work SET consumed_at = ? WHERE id = 'failed'", [expired]);
+
+		expect(pruneMisfiledConsumedDeadLetters(db)).toBe(1);
+		expect(rowState(db, "misfiled")).toBeNull();
+		expect(rowState(db, "genuine")?.claim_state).toBe("dead_letter");
+		expect(rowState(db, "failed")?.claim_state).toBe("dead_letter");
+		expect(pruneMisfiledConsumedDeadLetters(db)).toBe(0);
 	});
 
 	it("preserves each terminal dead-letter fence while retaining terminal rows for seven days", () => {

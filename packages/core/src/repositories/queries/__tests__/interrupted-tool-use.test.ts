@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Message, Thread } from "@bound/shared";
 import { createCoreTestDb } from "../../../__tests__/test-database";
 import { insertRow } from "../../../index";
-import { listInterruptedToolUseThreadIds } from "../interrupted-tool-use";
+import {
+	INTERRUPTED_TOOL_USE_SCAN_SQL,
+	listInterruptedToolUseThreadIds,
+} from "../interrupted-tool-use";
 
 const SITE_ID = "site-local";
 const OTHER_SITE = "site-remote";
@@ -223,5 +226,84 @@ describe("listInterruptedToolUseThreadIds", () => {
 			created_at: "2026-01-01T00:00:02.000Z",
 		});
 		expect(listInterruptedToolUseThreadIds(db, SITE_ID)).toEqual([]);
+	});
+
+	it("ignores user messages and peer tool turns after the local tool message", () => {
+		seedThread(db, { id: "t9" });
+		seedMessage(db, {
+			id: "m1",
+			thread_id: "t9",
+			role: "tool_result",
+			host_origin: SITE_ID,
+			created_at: "2026-01-01T00:00:02.000Z",
+		});
+		seedMessage(db, {
+			id: "m2",
+			thread_id: "t9",
+			role: "tool_call",
+			host_origin: OTHER_SITE,
+			created_at: "2026-01-01T00:00:03.000Z",
+		});
+		seedMessage(db, {
+			id: "m3",
+			thread_id: "t9",
+			role: "user",
+			created_at: "2026-01-01T00:00:04.000Z",
+		});
+		seedMessage(db, {
+			id: "m4",
+			thread_id: "t9",
+			role: "developer",
+			content: "unrelated context",
+			created_at: "2026-01-01T00:00:05.000Z",
+		});
+		expect(listInterruptedToolUseThreadIds(db, SITE_ID)).toEqual([{ thread_id: "t9" }]);
+	});
+
+	it("does NOT flag a thread whose assistant reply shares the tool message's timestamp", () => {
+		seedThread(db, { id: "t10" });
+		for (const [id, role] of [
+			["m1", "assistant"],
+			["m2", "tool_call"],
+		] as const) {
+			seedMessage(db, {
+				id,
+				thread_id: "t10",
+				role,
+				host_origin: SITE_ID,
+				created_at: "2026-01-01T00:00:02.000Z",
+			});
+		}
+		expect(listInterruptedToolUseThreadIds(db, SITE_ID)).toEqual([]);
+	});
+
+	it("ignores soft-deleted trailing messages", () => {
+		seedThread(db, { id: "t11" });
+		seedMessage(db, {
+			id: "m1",
+			thread_id: "t11",
+			role: "tool_call",
+			host_origin: SITE_ID,
+			created_at: "2026-01-01T00:00:02.000Z",
+		});
+		seedMessage(db, {
+			id: "m2",
+			thread_id: "t11",
+			role: "assistant",
+			deleted: 1,
+			created_at: "2026-01-01T00:00:03.000Z",
+		});
+		expect(listInterruptedToolUseThreadIds(db, SITE_ID)).toEqual([{ thread_id: "t11" }]);
+	});
+
+	it("drives from threads and never full-scans messages (#441)", () => {
+		const plan = db
+			.query(`EXPLAIN QUERY PLAN ${INTERRUPTED_TOOL_USE_SCAN_SQL}`)
+			.all(SITE_ID) as Array<{ detail: string }>;
+		const details = plan.map((p) => p.detail);
+		expect(details.some((d) => /^SCAN (m|messages)\b/.test(d))).toBe(false);
+		expect(
+			details.some((d) => /^SEARCH m USING INDEX idx_messages_live_thread_created\b/.test(d)),
+		).toBe(true);
 	});
 });

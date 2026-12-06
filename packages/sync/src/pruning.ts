@@ -5,6 +5,7 @@ import {
 	getChangeLogHlcAtOffset,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
+	pruneMisfiledConsumedDeadLetters,
 	pruneRelayCycles,
 } from "@bound/core";
 import type { Logger } from "@bound/shared";
@@ -116,6 +117,13 @@ export function startPruningLoop(
 			const durableDispatchPruned = pruneConsumedDurableWork(db, dispatchCutoff);
 			if (durableDispatchPruned > 0) {
 				logger?.debug("Pruned consumed durable_work", { count: durableDispatchPruned });
+			}
+			// #453: shed consumed rows the pre-fix expiry sweep mis-filed as 7-day dead letters.
+			const misfiledPruned = pruneMisfiledConsumedDeadLetters(db);
+			if (misfiledPruned > 0) {
+				logger?.info("Pruned consumed durable_work rows mis-filed as dead letters", {
+					count: misfiledPruned,
+				});
 			}
 			// Dead-letter writers stamp expires_at = dead_lettered_at + 7d and nothing else
 			// deletes past it. durable_work is local-only (invariant #3), so a hard DELETE

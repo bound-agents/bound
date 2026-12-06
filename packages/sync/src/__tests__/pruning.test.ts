@@ -336,5 +336,28 @@ describe("pruning", () => {
 			).map((r) => r.id);
 			expect(survivors).toEqual(["dl-live", "pending-null-ttl"]);
 		});
+
+		it("sheds consumed rows the pre-#453 expiry sweep mis-filed as dead letters", async () => {
+			const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+			seedDeadLetter("dl-misfiled", future);
+			seedDeadLetter("dl-genuine", future);
+			db.run(
+				"UPDATE durable_work SET consumed_at = ?, last_error = 'expired' WHERE id = 'dl-misfiled'",
+				[new Date().toISOString()],
+			);
+			db.run("UPDATE durable_work SET last_error = 'expired' WHERE id = 'dl-genuine'");
+
+			const handle = startPruningLoop(db, 20);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 80));
+			} finally {
+				handle.stop();
+			}
+
+			const survivors = (
+				db.query("SELECT id FROM durable_work ORDER BY id").all() as Array<{ id: string }>
+			).map((r) => r.id);
+			expect(survivors).toEqual(["dl-genuine"]);
+		});
 	});
 });

@@ -43,6 +43,7 @@ import {
 } from "@bound/shared";
 import { clearColumnCache, type HostKeypair, loadSuiteKeypair } from "@bound/sync";
 import { resolveDataDir } from "../../lib/db";
+import { timeStep, timeStepAsync } from "./phase-timing.js";
 
 // Build metadata (generated at compile time, gitignored). The shared loader
 // idempotently dynamically-imports the generated file with a "dev"/"unknown"
@@ -278,12 +279,13 @@ export async function initBootstrap(
 
 	// 2. Load the host keypair for the boot-time crypto suite via @bound/sync.
 	// The suite is latched here: SIGHUP never changes it (see sighup.ts).
-	appContext.logger.info("Initializing cryptography...");
 	const syncConfigResult = appContext.optionalConfig.sync;
 	const cryptoSuite = syncConfigResult?.ok
 		? syncConfigResult.value.crypto_suite
 		: DEFAULT_CRYPTO_SUITE;
-	const keypair = await loadSuiteKeypair(dataDir, cryptoSuite);
+	const keypair = await timeStepAsync(appContext.logger, "host keypair load", () =>
+		loadSuiteKeypair(dataDir, cryptoSuite),
+	);
 	const siteId = resolveBootSiteId(
 		appContext.siteId,
 		appContext.siteIdMinted === true,
@@ -298,9 +300,9 @@ export async function initBootstrap(
 		});
 	}
 
-	// 3-4. Database (initialized by createAppContext above)
-	appContext.logger.info("Initializing database...");
-	appContext.logger.info("Setting up services...");
+	// 3-4. Database: createAppContext above opened it and ran the schema
+	// migrations, logging "Initializing database" before the open and
+	// "Database ready" with open_ms / schema_ms after.
 
 	// 5. User seeding
 	appContext.logger.info("Seeding users from allowlist...");
@@ -420,6 +422,7 @@ export async function initBootstrap(
 
 	// 7. Crash recovery scan
 	appContext.logger.info("Scanning for crash recovery...");
+	const recoveryStartedAt = performance.now();
 	{
 		// On boot, this host's scheduler is not yet running, so any row still marked
 		// status='running' AND claimed_by=self is necessarily a crashed prior
@@ -492,7 +495,9 @@ export async function initBootstrap(
 		// Scan for interrupted tool-use per R-E13. SQL is exported as
 		// INTERRUPTED_TOOL_USE_SCAN_SQL so the regression tests can pin the same
 		// query the daemon actually runs.
-		const interruptedThreads = listInterruptedToolUseThreadIds(appContext.db, appContext.siteId);
+		const interruptedThreads = timeStep(appContext.logger, "interrupted tool-use scan", () =>
+			listInterruptedToolUseThreadIds(appContext.db, appContext.siteId),
+		);
 
 		if (interruptedThreads.length > 0) {
 			const now = new Date().toISOString();
@@ -529,6 +534,10 @@ export async function initBootstrap(
 			);
 		}
 	}
+	appContext.logger.info("[startup] crash-recovery scan", {
+		step: "crash-recovery scan",
+		duration_ms: Math.round(performance.now() - recoveryStartedAt),
+	});
 
 	return { appContext, keypair, configDir, removePidFile };
 }

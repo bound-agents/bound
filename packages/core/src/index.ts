@@ -118,6 +118,7 @@ export {
 	type PurgeSelector,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
+	pruneMisfiledConsumedDeadLetters,
 	purgeDurableWork,
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
