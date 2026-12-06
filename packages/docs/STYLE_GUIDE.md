@@ -12,6 +12,20 @@ can use a terminal and edit JSON, but do not assume they know Bound's architectu
 Explain required domain terms at first use. Link to concepts instead of repeating internal
 implementation detail in task-focused pages.
 
+## What stays out of user docs
+
+Keep `packages/docs` focused on what an operator configures, invokes, troubleshoots, or decides.
+Internal architecture and implementation mechanics belong in `docs/design/`, code, or tests.
+
+Leave these out of user-facing pages:
+
+- **UI micro-chrome:** Visual details a reader already sees on screen, such as border colors,
+  spinner layouts, line-truncation counts, or widget hit-testing.
+- **Internal runtime mechanics:** Database column names, internal event-key strings, wire-field
+  names, retry/backoff schedules, polling intervals, staging filenames, and log-field schemas.
+- **Acceptance-criteria edge cases:** Narrow bugfix invariants and internal state-machine
+  transitions that do not change how an operator uses or troubleshoots Bound.
+
 ## Information architecture
 
 Every page has one primary purpose:
