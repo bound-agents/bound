@@ -19,9 +19,7 @@ Use this guide to receive a signed event from GitHub and process it with Bound.
 4. Save the webhook.
 5. Save the generated secret in the sending service's configuration.
 
-A successful create automatically creates a system-owned delivery thread and a pending
-linked event task. Bound stores those links as `thread_id` and `task_id` on the webhook
-source.
+Saving creates a delivery thread and a pending event task for the webhook.
 
 Optional task behavior can also be set at create time:
 
@@ -72,9 +70,8 @@ Use **Connections > Webhooks** to edit settings, rotate a secret, inspect delive
 delete a webhook. A webhook's name is immutable. After rotating a secret, update the sending
 service with the new value.
 
-Deleting a webhook soft-deletes the binding and cancels its linked event task while keeping its
-delivery thread. Recreating a webhook with the same name creates a new linked event task and
-delivery thread.
+Deleting a webhook cancels its event task and keeps its delivery thread. Recreating a webhook
+with the same name starts a new event task and delivery thread.
 
 To create or manage webhooks programmatically, or to look up signature formats and deduplication
 headers, see the [HTTP API reference](/bound/reference/http-api/#webhooks).

@@ -38,7 +38,7 @@ Before connecting an editor, confirm the following are in place:
 
 ## Session modes
 
-Each session exposes a **Mode** selector next to the model selector. Bound always shows models by display name, such as `Gemini 4 Neon`; the editor still sends the model ID.
+Each session exposes a **Mode** selector. Models appear by display name, such as `Gemini 4 Neon`.
 
 | Mode | Permission prompts | Filesystem sandbox |
 | --- | --- | --- |

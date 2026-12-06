@@ -177,15 +177,11 @@ catalog every 24 hours.
 | `url` | url | `https://models.dev/api.json` | Catalog endpoint. Point at a private mirror when the public host is unreachable. |
 | `refresh_interval_ms` | duration | `24h` | Background refresh cadence. Refreshes send `If-None-Match` with the cached `ETag`; a `304` keeps the existing snapshot. |
 
-Startup, periodic, and operator refreshes share one queue, so only one fetch runs at a time and a
-refresh requested during a fetch joins one follow-up fetch. When a refresh lands a changed snapshot,
-the host re-resolves its catalog, re-runs the readiness gate, and re-advertises its models without a
-restart, so a backend that started unready for want of a `max_context` becomes routable as soon as
-`models.dev` lists it. `boundctl catalog-refresh` forces a refresh and always re-runs the gate, even
-on a `304`; see [Refresh the model catalog](/bound/operations/cli/#refresh-the-model-catalog).
-The shared queue, the re-resolution on a changed snapshot, and the `catalog-refresh` route belong to
-the daemon process: a host picks them up when `bound` restarts from a build that has them; installing the binaries alone does not apply them. After that restart, refreshes and `boundctl catalog-refresh` need no
-further restart.
+Startup, periodic, and operator refreshes share one queue, so only one fetch runs at a time. When
+a refresh lands a changed snapshot, the host re-resolves its catalog, re-runs the readiness gate,
+and re-advertises its models without a restart, so a backend that started unready for want of a
+`max_context` becomes routable as soon as `models.dev` lists it. `boundctl catalog-refresh` forces
+a refresh; see [Refresh the model catalog](/bound/operations/cli/#refresh-the-model-catalog).
 
 A failed fetch never blocks startup: the host falls back to its cached snapshot,
 or to local config and provider APIs alone when no cache exists. A backend whose
@@ -324,7 +320,7 @@ Multi-host sync. Absent means single-host.
 | `reconnect_max_interval` | int > 0 | `10` | Max seconds between reconnect attempts (backoff ceiling). |
 | `receive_timeout_ms` | int ≥ 0 | `300000` (5m) | Receive-side liveness timeout. A spoke that gets no frame from the hub inside this window tears the connection down and reconnects — the changelog drain can stall while pings keep the socket alive. `0` disables. |
 | `handshake_timeout_ms` | int ≥ 0 | `20000` (20s) | Handshake deadline. A socket that reaches neither `open` nor `close` inside this window is torn down and retried. A stalled upgrade fires no close event, so without this deadline the sync client stops attempting reconnects entirely and every remote host ages into `STALE` while the daemon keeps running. On `mlkem1024-mldsa87` the deadline also covers the in-band handshake: the spoke redials when no valid `HANDSHAKE_RESPONSE` arrives, and the hub closes an unauthenticated socket with code `4008`. `0` disables. |
-| `partial_wedge_threshold` | int ≥ 0 | absent (`3`) | Spoke-side partial-wedge detection. Counts consecutive periodic backfill passes that find rows to pull from the hub while the hub's change-log cursor (`sync_state.last_received`) has not moved since the previous pass, or, for the first pass on a connection, since that connection opened. The spoke closes and redials its hub connection on the pass that reaches the threshold (the third with the default), which re-drains the change log and runs a backfill. A pass that sees the cursor move or finds nothing to pull restarts the count; a skipped pass neither counts nor restarts it; every new connection restarts it. Detection takes about this many `backfill_interval` periods. Requires a daemon started from a build that has it; installing the binaries alone changes nothing. Ignored on the hub. `0` disables. |
+| `partial_wedge_threshold` | int ≥ 0 | absent (`3`) | Spoke-side detection of a hub session that stays open but stops pushing changes. After this many consecutive periodic backfill passes that find rows to pull without the hub's change-log cursor advancing, the spoke closes and redials its hub connection. Ignored on the hub. `0` disables. |
 | `max_inflight_client_tools_per_session` | int > 0 | `8` | Most inherited client tool calls from auxiliary threads that one client connection runs at once. Calls over the cap wait in a first-in, first-out queue on the session host, and their wait starts when they are sent to the client. The parent thread's own client tool calls bypass the cap. |
 
 ---
@@ -529,16 +525,11 @@ requested effort:
 
 The winning value then passes the same per-backend gates a static `effort` does: `thinking: { type:
 "tool" }` suppresses it, a model the catalog marks non-reasoning drops it unless the backend sets
-`thinking`, and an unlisted level clamps to the nearest value on the model's resolved ladder. A
-remote route forwards only an explicit invocation effort; the executing host resolves levels 2–4
-from its own replica. Before sending, the requester applies the same gates against each
-destination host's own advertisement (`thinking_mode` and `reasoning` in `hosts.models`), separately
-for every attempt: it omits the effort field when that host's route uses `thinking: { type: "tool" }`
-or does not advertise reasoning support, and clamps it to that host's advertised ladder otherwise.
-On failover (for example after a first-token timeout) the next host is gated from the original
-requested effort, never from the value clamped for the previous host. The executing host still
-applies its own gates on receipt. A stored value outside the vocabulary, malformed JSON, or a non-object map
-contributes nothing, so resolution falls through to the next level instead of failing the turn.
+`thinking`, and an unlisted level clamps to the nearest value on the model's reasoning ladder. A
+remote route forwards only an explicit invocation effort; the executing host resolves the other
+levels from its own replica, and each destination host applies its own gates. A stored value
+outside the vocabulary, malformed JSON, or a non-object map contributes nothing, so resolution
+falls through to the next level instead of failing the turn.
 
 The rows are edited through `PUT /api/routing/cluster-defaults` (`default_effort`: a level sets it,
 `null` clears it; `model_efforts`: a patch where a level sets one entry, `null` removes it, and absent

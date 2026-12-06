@@ -125,31 +125,10 @@ Each option opens your browser for consent through a running local daemon and st
 resulting token on the host that owns the server. Once authorized, the waiting thread resumes so
 the model can retry the call.
 
-If the authorization server rejects a stored grant (`invalid_grant`, `invalid_client`, or
-`unauthorized_client`, for example after access is revoked), Bound deletes the rejected tokens and
-raises a new challenge for the server instead of retrying them. This applies at startup as well:
-the server waits for authorization rather than dropping out of the server list, and resolving the
-challenge reconnects it without a restart. Network failures, rate limits, and server errors leave
-the stored tokens in place.
-
-### Read OAuth failure logs
-
-When an MCP connect, reload, or reconnect fails because of an OAuth error, the log record carries
-these fields next to `error`:
-
-| Field | Value |
-| --- | --- |
-| `oauthError` | The OAuth error code, such as `invalid_grant` or `temporarily_unavailable`. `error` holds only the server's description, such as `Grant not found`. |
-| `tokenEndpoint` | The token endpoint that returned the error, without its query string. |
-| `status` | The HTTP status of the failed token request, when Bound observed it. |
-
-Bound logs one WARN, `[mcp-oauth] invalidating <scope> credentials for <server>`, each time it
-deletes a rejected grant. The WARN carries `server`, `scope`, and the fields above. When the
-rejection raises a challenge, the `needs authorization` line carries the same fields. If clearing
-the grant itself fails, Bound logs `[mcp] grant-loss recovery failed for <server>` before the
-ordinary `Failed to connect` WARN. Failures that aren't OAuth errors, such as a refused
-connection, log `error` only. No record includes an access token, refresh token, client secret,
-authorization code, or PKCE verifier.
+If the authorization server rejects a stored grant, for example after access is revoked, Bound
+discards the rejected tokens and raises a new challenge for the server. Run
+`bound login --mcp <server>` to authorize it again; the server reconnects without a restart.
+Temporary failures such as network errors or rate limits keep the stored tokens.
 
 ## Read MCP resources
 

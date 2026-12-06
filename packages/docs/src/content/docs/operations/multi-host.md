@@ -186,13 +186,10 @@ catch-up.
 
 ### A host shows offline while sync looks healthy
 
-A spoke's hub session can wedge partway: consistency checks and acknowledgements keep flowing, so
-the receive timeout never fires, while the hub has stopped pushing change-log entries. Other hosts'
-heartbeats stop arriving, so they age into offline on the wedged spoke. The spoke detects this on
-its own when periodic backfills keep finding rows to pull while the hub's `last_received` in
-`boundctl sync-status` stays fixed, and redials on the `ws.partial_wedge_threshold`-th such pass
-(default 3). To recover at once, run `boundctl sync-reconnect` on the spoke; it cycles the hub connection
-without restarting the daemon.
+A spoke's hub session can wedge partway: the connection stays open but the hub stops pushing
+changes, so other hosts' heartbeats stop arriving and they age into offline on that spoke. The
+spoke redials on its own after a few stalled backfills. To recover at once, run
+`boundctl sync-reconnect` on the spoke; it cycles the hub connection without restarting the daemon.
 
 ### A model doesn't appear under a host
 

@@ -30,59 +30,26 @@ their own paths independent of any connected computer's directory layout.
 
 ### Linux executor
 
-The agent shell over this filesystem runs real aarch64 Linux programs through
+The agent shell over this filesystem runs real Linux programs through
 [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
-Every `bms_bash` command runs in the Linux guest; it needs no configuration. The guest needs
-WebAssembly JSPI, which the Bun version Bound ships with provides. Startup logs
-`[sandbox] Sandbox ready (executor: unkernel)`; on a runtime without JSPI it logs a warning,
-the file tools keep working, and `bms_bash` commands fail. MCP server commands and the
-read-only `/mcp` resource mount are available in the guest, and an MCP config reload reaches
-a running guest without a restart.
+Every `bms_bash` command runs in this isolated guest, and no configuration is needed. The
+guest has no network access, and its CPU is emulated, so it runs on any host operating
+system and architecture.
 
-The first command boots a Linux guest and copies the virtual
-`/home/user` and `/tmp` into it. Later commands reuse that running guest, which takes a few
-milliseconds instead of a fresh boot. Before each command, only the files changed in the
-virtual filesystem are copied in, and the command always sees those changes. After it, only
-the files the guest changed are copied back, so they persist like any other virtual-file
-write.
+The guest keeps the virtual `/home/user` and `/tmp` in sync with the agent virtual
+filesystem: files the agent wrote are visible to each command, and files a command changes
+persist like any other virtual-file write. The guest stops after a period of inactivity or
+when a command times out, is cancelled, or crashes, and the next command boots a fresh one.
 
-The guest is stopped after five minutes without a command (`idleTimeoutMs`; `0` stops it after
-every command), when its owner calls `dispose()`, or when a command times out, is cancelled, or
-the guest crashes. The next command then boots a fresh guest. While the guest runs, background
-processes and files outside `/home/user` and `/tmp` carry over between commands.
+Bound's MCP server commands (such as `github-bound` or `tavily`) appear as programs on the
+guest's `PATH`, so they can sit in an ordinary pipeline
+(`echo hello | tavily search --query - | tr a-z A-Z`). MCP resources are mounted read-only at
+`/mcp`. Programs list and read them like files, and writes fail.
 
-The guest has no network access, a fixed memory size
-(256 MiB by default), and a per-command time limit (60 seconds by default) after which the
-whole guest is torn down. The guest's CPU is emulated, so it runs on any host operating system
-and architecture whose runtime provides WebAssembly JSPI (the Bun version Bound ships with
-does); without JSPI it reports an explicit unsupported error.
-
-Inside the guest, Bound's MCP server commands (such as `github-bound` or `tavily`) can be
-registered as host commands. Each one appears as a program on the guest's `PATH`, so it can
-sit in an ordinary pipeline (`echo hello | tavily search --query - | tr a-z A-Z`). Its
-arguments, `--help`, and repeated flags behave exactly as in the default shell. Piped input
-is capped at 1 MiB and each output stream at 8 MiB. Commands can be added or removed while
-the guest runs, and a fresh guest gets the current set.
-
-MCP resources can be mounted read-only at `/mcp` in the guest. Programs list and read them
-like files; any write fails with a read-only filesystem error, and nothing under `/mcp` is
-copied back into the virtual filesystem.
-
-By default the guest boots the small base system built into the executor (busybox and
-unkernel's own tools), which needs no download and works offline. A caller can boot a full
-distribution instead by passing a `distro` option:
-
-- `{ kind: "builtin" }`, the default: the built-in base system.
-- `{ kind: "file", path }`: a local read-only distro image (erofs or ext4). A missing or
-  unreadable path fails the command with a clear error.
-- `{ kind: "named", name: "alpine" }` or `"debian"`: an image published with unkernel's
-  release. It downloads once, is checked against the release's size and SHA-256, and is reused
-  from a local cache after that. With `offlineFallback: true`, a host that is offline and has no
-  cached copy boots the built-in base system instead of failing.
-
-The distro image is never modified. The guest's changes outside `/home/user` and `/tmp` go to
-an in-memory layer over it and disappear when the guest stops, so every boot starts from the
-same image. Commands run as root on every root filesystem.
+By default the guest boots a small built-in base system that needs no download and works
+offline. The executor can boot a full distribution image such as Alpine or Debian instead.
+The image is never modified, so every boot starts from the same state, and commands run as
+root.
 
 ## Connected client filesystem
 
@@ -94,8 +61,7 @@ Reads can reach files that the client process's operating-system permissions all
 and shell commands run under OS-level write confinement: writes are restricted to the working
 directory and temporary directories allowed by the platform sandbox (seatbelt on macOS,
 bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks`
-stay read-only on every platform while ordinary Git state remains writable. On Windows they also
-cannot be deleted, moved over, or renamed while a command runs.
+stay read-only on every platform while ordinary Git state remains writable.
 
 ## Next steps
 

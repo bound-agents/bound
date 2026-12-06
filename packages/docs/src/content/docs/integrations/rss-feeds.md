@@ -18,8 +18,7 @@ Use this guide to make Bound poll an RSS or Atom feed and process each new item.
 4. Set the polling interval.
 5. Save the feed.
 
-A successful create automatically creates a system-owned delivery thread and a pending
-linked event task. Bound stores those links as `thread_id` and `task_id` on the feed source.
+Saving creates a delivery thread and a pending event task for the feed.
 
 The minimum polling interval is 60 seconds. The default is 900 seconds.
 
@@ -73,9 +72,7 @@ Use a publicly routable `http` or `https` URL. See
 
 ## Multi-host behavior
 
-In a multi-host cluster, only the elected RSS leader polls feeds. Bound replicates up to 500 seen
-item identifiers on the feed record so a replacement leader can continue without replaying recent
-items. For how polling work proceeds, read [Work lifecycle](/bound/concepts/work-lifecycle/). For
+In a multi-host cluster, one elected host polls feeds, and another host takes over if it goes offline. For how polling work proceeds, read [Work lifecycle](/bound/concepts/work-lifecycle/). For
 how hosts share feed state, read [Synchronization](/bound/concepts/sync/).
 
 ## Related concepts

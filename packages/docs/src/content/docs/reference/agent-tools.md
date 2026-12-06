@@ -119,8 +119,7 @@ once and the thread keeps working. The placeholder names a background execution 
 
 The host that received the call runs the command out of band. When it finishes, its output
 replaces the placeholder and wakes the thread, the same way a background `aux` invocation
-delivers. Failures and timeouts arrive the same way, as error results. Output gets the usual
-treatment: results over 50,000 characters are offloaded to a file, and the 256 KiB cap applies.
+delivers. Failures and timeouts arrive as error results.
 
 Active background executions count toward the background badge in the `boundless` status row
 and the web UI, next to background auxiliary agents. Any of these stops an execution and
@@ -174,14 +173,11 @@ database guard stay anchored to the session working directory whatever `cwd` nam
 ### Code-intelligence tools
 
 `boundless_find_symbol` and `boundless_ast_query` parse source files with tree-sitter. The sandbox
-tools `bms_find_symbol` and `bms_ast_query` take the same parameters and return the same output
-over Bound's virtual filesystem. Supported languages: TypeScript, TSX, JavaScript, Python, Go,
-Rust, Ruby, Java, Kotlin, C, C++, Swift, and shell. Files in other languages are skipped and not
-counted as searched. Both tools skip the same vendor and VCS directories and binary files as
-`boundless_search`.
-
-Each hit renders as `path:line:hash:kind:preview`. `line:hash` is a hashline anchor that feeds
-`boundless_edit` or `bms_edit` without a separate read.
+tools `bms_find_symbol` and `bms_ast_query` take the same parameters over Bound's virtual
+filesystem. Supported languages: TypeScript, TSX, JavaScript, Python, Go, Rust, Ruby, Java,
+Kotlin, C, C++, Swift, and shell. `boundless_read_structure` lists a file's top-level
+declarations. Each hit from the search tools carries a line anchor that feeds `boundless_edit`
+without a separate read.
 
 | Parameter | Tool | Meaning |
 | --- | --- | --- |
@@ -190,18 +186,8 @@ Each hit renders as `path:line:hash:kind:preview`. `line:hash` is a hashline anc
 | `query` | ast_query | A preset (`imports`, `exports`, `functions`, `classes`, `calls`), one or more node types such as `call_expression`, or an S-expression with at least one `@capture`. |
 | `language` | ast_query | Restricts the scan to one language, such as `typescript` or `python`. |
 | `path`, `paths`, `cwd` | both | Scope the scan to directories or files, as in `boundless_search`. |
-| `max_results` | both | Result cap: 200 by default, 1000 at most. Output notes when it truncated. |
-
-A definition is the name a declaration introduces: a function, class, type, or variable
-declarator, a parameter, or a Python or Ruby assignment target. Every other identifier use is a
-reference. Comments and strings never match. For `boundless_ast_query`, `kind` is the matched node
-type or the capture name. An S-expression that does not compile for some scanned languages skips
-them and names them in the summary. One that compiles for none returns an `Error: Invalid query`
-result.
+| `max_results` | both | Result cap: 200 by default, 1000 at most. |
 
 Write tools refuse paths targeting Bound's system database (`bound.db` and its WAL/SHM siblings).
-When a shell command slices or patches files with `sed`, `perl -i`, `python`, or `cat >`,
-`boundless_bash` prefixes its output with a `[tool-hint]` line pointing to the file tools. The
-command still runs.
 Shell output longer than 32 visual rows is elided in the middle, and output over 256 KiB is
 offloaded before reaching the transcript.

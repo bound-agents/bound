@@ -44,21 +44,10 @@ context.
 
 ## Context model
 
-The selected memory view appears through four context sections. Some content is kept steady
-across turns so the agent retains its working knowledge; other content varies with recent
-changes and the current turn:
-
-- **Working Knowledge** contains pinned bodies and selected summaries that usually stay the
-  same across turns.
-- **Working Knowledge updates** contains entries that changed since that steady context was
-  prepared.
-- **Discoverable Archive** contains compressed titles that tell the agent what it can
-  retrieve.
-- **Relevant memory** contains titles selected for the current turn through keyword and
-  graph matching.
-
-When a turn needs the full body behind a title or pointer, the agent retrieves it on demand,
-keeping the default prompt smaller while retaining access to the archive.
+Bound pins high-priority rules and a set of summaries so they stay in context across turns,
+surfaces the entries relevant to the current turn, and keeps deeper details searchable by
+title. When a turn needs the full body behind a title, the agent retrieves it on demand,
+which keeps the default prompt small while the archive stays reachable.
 
 ## Live state
 

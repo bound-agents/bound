@@ -98,25 +98,18 @@ The upgrade runs these steps in order and stops at the first failure:
 
 1. Resolve the release through the GitHub API and pick the asset for this host: `darwin-arm64`,
    `linux-amd64`, or `linux-arm64`.
-2. Download `SHA256SUMS`, `bound-<target>`, and `boundctl-<target>` / `boundless-<target>` for
-   whichever of those is installed beside `bound`. Every digest must match `SHA256SUMS` before
-   anything is written to disk.
-3. Write the verified binaries beside the installed ones as `<binary>.next`, at mode `0755`.
-4. Copy the live database with SQLite `VACUUM INTO` to a temporary directory, and run
-   `bound service preflight` from the staged binary against the copy. Preflight loads the
-   configuration and applies the new schema and startup migrations, so a release that cannot
-   start on this database fails here.
-5. Copy each installed binary to `<binary>.prev`, then rename each `<binary>.next` over the
-   installed path.
-6. Restart the daemon under the supervisor and watch `<data_dir>/supervisor.json` until the new
-   daemon has stayed up for 10 seconds.
+2. Download the binaries and verify every digest against `SHA256SUMS` before anything is written.
+3. Check the new binary against a copy of the live database, so a release that cannot start on
+   this database fails before the service is touched.
+4. Replace the installed binaries, keeping each previous binary as `<binary>.prev`.
+5. Restart the daemon under the supervisor and wait until the new daemon has stayed up for 10
+   seconds.
 
-A failure in steps 1 through 4 removes the staged files and leaves the installed binaries and the
-running service untouched. A failure in step 6 restores every `<binary>.prev` copy, restarts the
-daemon on it, and exits `1` with both the upgrade error and the rollback result. Step 6 fails when
-the restart reports `crash`, `stop`, or `restart-storm`, when no new daemon appears within
-`--readiness-timeout` milliseconds (default `30000`), or when the new daemon exits or respawns
-during the stability window.
+A failure before the replacement leaves the installed binaries and the running service untouched.
+A failure after it restores the previous binaries automatically, restarts the daemon on them, and
+exits `1` with both the upgrade error and the rollback result. The restart step fails when the
+new daemon crashes, or when it doesn't appear within `--readiness-timeout` milliseconds (default
+`30000`).
 
 The `.prev` copies stay after a successful upgrade. To return to the previous release by hand,
 move each `.prev` file over its binary and run `bound service restart`.
@@ -136,14 +129,11 @@ that starts its own upgrade once every host before it reports `upgraded` for the
 `boundctl rollout status`; the commands are listed under
 [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
 
-When it is a host's turn, its daemon starts `bound service upgrade` as a detached process with the
-target's URLs and `--outcome-file <data_dir>/rollout-outcome.json`. The upgrade runs the steps
-above, so the host needs the compiled binary under `bound service install`. Its output goes to
-`<data_dir>/rollout-upgrade.log`. The new daemon boots before the upgrade finishes its stability
-watch, so the host stays `upgrading` and the next host keeps waiting until the outcome file lands.
-The daemon running at that point reads it: the new daemon records `upgraded` on an `ok: true`
-outcome for the target, and the old daemon after a rollback writes the halt and files the
-advisory. A host that runs `bound` from source halts the rollout with that reason instead.
+When it is a host's turn, its daemon starts `bound service upgrade` in the background, so the
+host needs the compiled binary under `bound service install`. Its output goes to
+`<data_dir>/rollout-upgrade.log`. The host stays `upgrading`, and the next host keeps waiting,
+until the upgrade finishes. A rollback halts the rollout and files an advisory. A host that runs
+`bound` from source halts the rollout with that reason instead.
 
 ### Hosts that cannot replace their own binary
 

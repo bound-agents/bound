@@ -43,34 +43,11 @@ A substantial request can therefore take a recognizable shape:
 A request may need only one specialist, or stop after investigation when the evidence does not
 support a change.
 
-### An illustrative internal plan
-
-The agent writes and runs a Yard program on its own. This example shows the recognizable
-shape of a request to compare two options: two auxiliary agents investigate in parallel, then the
-main agent synthesizes their findings.
-
-```js
-function* main(input) {
-  const findings = yield all([
-    aux("researcher-a", "Investigate option A and report evidence."),
-    aux("researcher-b", "Investigate option B and report evidence."),
-  ]);
-
-  return yield infer(input.model, {
-    prompt: "Compare the evidence and recommend the better option.",
-    input: findings,
-  });
-}
-```
-
-The internal program (its JavaScript, tool calls, models, and worker identities) stays inside the
-agent. The visible work shape is focused investigation, a synthesis step, and a final answer from
-the main agent.
-
-Progress may be grouped by scope or stage rather than reported as a stream of every internal step.
-This keeps the conversation focused on decisions, results, and exceptions. See
-[Auxiliary agents](/bound/concepts/auxiliary-agents/) for their identity, isolation, and capability
-boundaries.
+The agent writes and runs the Yard plan itself. The visible work is focused investigation, a
+synthesis step, and a final answer from the main agent. Progress may be grouped by scope or
+stage rather than reported step by step. See
+[Auxiliary agents](/bound/concepts/auxiliary-agents/) for worker identity, isolation, and
+capability boundaries.
 
 ## Safeguards
 
@@ -83,18 +60,11 @@ before release.
 
 ## Limits
 
-Time limits, unavailable tools, failed work, missing evidence, or external blockers can leave
+Time limits, unavailable tools, failed steps, missing evidence, or external blockers can leave
 part of a request incomplete. Review catches gaps and triggers targeted correction against the
-available evidence. One failure ends the run outright instead: an auxiliary agent that cannot
-start because the parent's client session is unavailable. No later effect in that run could
-succeed, so the program cannot catch it and continue (see
+available evidence, and the final response reports what remains. Some failures, such as a
+lost client session, end the run outright (see
 [Auxiliary agents](/bound/concepts/auxiliary-agents/)).
-
-A synthesis step that asks a model for structured output re-asks once by default when the reply
-is not valid JSON or does not match the requested shape. The re-ask carries the error and an
-excerpt of the bad reply. Each miss is recorded in the run's trace, and the extra tokens count
-toward the run's usage. If the repaired reply still misses, that step fails with the error and
-the excerpt.
 
 ## What the result should report
 
@@ -110,9 +80,6 @@ over, the internal workflow.
 
 ## Inspecting Yard execution
 
-In the web UI and the `boundless` terminal client, an active Yard run renders as an interactive
-execution tree that updates live while the trace is running and rebuilds from the persisted
-program and result after reload. See
-[Web UI reference](/bound/interfaces/web-ui/#yard-execution-graphs) and
-[Follow Yard execution](/bound/interfaces/boundless/#follow-yard-execution) for status states and
-step controls.
+In the web UI and the `boundless` terminal client, an active Yard run renders as a live
+execution tree. See the [Web UI reference](/bound/interfaces/web-ui/#yard-execution-graphs) and
+[Follow Yard execution](/bound/interfaces/boundless/#follow-yard-execution).

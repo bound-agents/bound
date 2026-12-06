@@ -136,25 +136,13 @@ bound supervise [--config-dir DIR]
 ```
 
 Service units run this command, and it is rarely run by hand. The supervisor starts
-`<binary> start --config-dir DIR` with the directory above `DIR` as its working directory, and
-layers `<data_dir>/service.env` over its own environment. `<data_dir>` is the `data/` directory
-beside `DIR`.
+`<binary> start --config-dir DIR`, layers `<data_dir>/service.env` over its own environment, and
+respawns the daemon when it asks to restart. A daemon that restarts more than 5 times within 60
+seconds makes the supervisor exit. `SIGTERM` and `SIGINT` stop the daemon gracefully, and `SIGHUP`
+reloads its configuration. `<data_dir>` is the `data/` directory beside `DIR`.
 
-| Child exit | Supervisor action |
-| --- | --- |
-| `75` (restart requested) | Starts a new daemon. More than 5 restarts within 60 seconds exits `1`. |
-| `0` | Exits `0`. |
-| Other code, or a signal | Exits with that code (`128 + signal number` for a signal). |
-
-`SIGTERM` and `SIGINT` forward `SIGTERM` to the daemon, wait up to 30 seconds, then send
-`SIGKILL`, and exit `0`. `SIGHUP` is forwarded so the daemon reloads its configuration. The
-supervisor records its state in `<data_dir>/supervisor.json`.
-
-`service.env` holds one `KEY=VALUE` per line. Blank lines and lines starting with `#` are
-skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`, and a line with leading whitespace fails
-validation. The value is everything after the first `=`, taken literally: quotes, `$`, and an
-`export` prefix are not processed. On macOS and Linux, the supervisor refuses a `service.env`
-that any other user can read; run `chmod 600` on it.
+`service.env` holds one `KEY=VALUE` per line. On macOS and Linux, the supervisor refuses a
+`service.env` that other users can read; run `chmod 600` on it.
 
 ### `bound service`
 
@@ -459,13 +447,9 @@ Cycle a spoke's hub connection without restarting the daemon:
 boundctl sync-reconnect [--url URL]
 ```
 
-Run it on the spoke. It posts to that host's web API (default `http://localhost:3001`), which
-closes the hub WebSocket and dials a new one at once, skipping reconnect backoff. The new session
-re-drains the change log and runs a backfill. `boundless` and web sessions on the daemon stay
-connected. Output names what happened: `cycling` (an open socket is closing and redials),
-`dialing` (no socket was open, so a dial started now), or `in_progress` (a dial was already
-running, so nothing new started). The command exits 1 on the hub, which has no hub connection of
-its own, and on a host with no sync client. Confirm recovery with `boundctl sync-status`: the hub's
+Run it on the spoke. It closes the hub WebSocket and dials a new one at once, skipping reconnect
+backoff. `boundless` and web sessions on the daemon stay connected. The command exits 1 on the hub
+and on a host with no sync client. Confirm recovery with `boundctl sync-status`: the hub's
 `last_received` should advance.
 
 `sync-reconnect` and `catalog-refresh` call routes that only exist in a daemon started from a build

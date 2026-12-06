@@ -65,51 +65,22 @@ host access still follows the [sandbox and filesystem model](/bound/concepts/san
 capability limits in the broader trust model.
 
 Client tools reach an auxiliary agent even when its loop runs on a different host from the
-parent's client session: each call relays to the session host. When the parent thread is
-attached to a client session, the errand needs client tools, and every live session that could
-serve them is gone, the invocation fails before the errand starts with `client session
-unavailable for aux dispatch`. An errand needs client tools when its identity has no allowlist
-or its allowlist names a tool available only from a client. In a Yard program, that failure
-ends the whole run: in-flight effects are cancelled, unstarted `all()` and `sequence()` children
-stay undispatched (including under `errors: "settled"`), the failure propagates past any
-`try`/`catch` in the program, and the `yard` call fails with `client session unavailable for
-aux dispatch`. A nested Yard that hits it ends its parent run too. If the parent loop is aborted
-while an aux errand runs, for example because the parent turn was cancelled, the errand returns
-as aborted and ends the enclosing Yard run the same way, before the program can dispatch another
-wave of errands that would abort too. Other aux failures, such as an errand that completes with
-an error, stay visible to the program, which decides whether to retry or rework.
+parent's client session. Auxiliary agents share the parent session's client, so their client
+tool calls queue behind a per-session concurrency cap
+([`max_inflight_client_tools_per_session`](/bound/reference/configuration/#syncjs--syncjson)),
+and the parent thread's own client tool calls never wait behind its errands.
 
-An auxiliary agent waits on each inherited client tool for the call's own `timeout` plus 30
-seconds, and never less than 300 seconds. A relayed call gets the same wait on the session
-host, which owns that call's expiry; the session host's five-minute sweep of stale client
-calls skips calls from auxiliary threads whose parent session is still connected. If the wait
-runs out or the invocation is aborted, the agent records one error result, sends `tool:cancel`
-to the client, and discards any later result for that call. The error states the cause: an exceeded timeout while the session was
-still connected, a dropped client session, or an aborted invocation.
-
-Auxiliary agents that share one parent session also share its client. The session host caps
-how many of their inherited client tool calls run on one client connection at once
-([`max_inflight_client_tools_per_session`](/bound/reference/configuration/#syncjs--syncjson), default 8).
-Calls over the cap wait in a first-in, first-out queue on the session host, and each
-completion, expiry, or cancel admits the next one. Local and relayed auxiliary calls count
-against the same cap. The parent thread's own client tool calls skip the queue, so the
-operator's loop never waits behind its errands.
-
-A queued call does not spend its wait: the clock starts when the session host sends
-`tool:call` to the client rather than when the call is queued. Aborting an errand whose call is still
-queued writes one aborted result for that call and sends neither `tool:call` nor `tool:cancel`
-to the client. If the session drops, every queued call fails with one session-lost result.
+If the parent's client session disappears or the parent turn is cancelled, errands that need
+client tools stop with an error instead of running without them. Inside a Yard run, that
+failure ends the run.
 
 ## Child threads and focused results
 
 Each invocation creates a child thread associated with the parent and the auxiliary
-identity. Its instructions are marked as work dispatched by the main agent rather than as a
-human message: the auxiliary agent receives them as `<user-message role="main" ...>`. When the
-main agent has a configured [`agent_name`](/bound/reference/configuration/#agent_name), the
-instructions also carry `from="<name>"`, recorded when the errand is sent. The web UI and
-boundless label them **agent** in the child transcript. Auxiliary child threads stay out of the web UI thread directory because they
-are internal errands rather than operator conversations; the invoking chat turn carries the
-result and the navigable link into the child transcript.
+identity. The auxiliary agent receives its instructions as work dispatched by the main agent
+rather than as a human message. Child threads stay out of the web UI thread directory because
+they are internal errands; the invoking chat turn carries the result and a link into the child
+transcript.
 
 This structure keeps exploratory steps out of the main conversation's immediate context.
 The parent receives the answer it needs rather than every intermediate search, tool result,

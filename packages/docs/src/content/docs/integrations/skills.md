@@ -95,8 +95,7 @@ Remove bundled (built-in) skills with the CLI or the API, described below.
 boundctl skill delete <name>
 ```
 
-Deletion soft-deletes the catalog artifact and its files. Any turn already in progress keeps
-the context assembled before deletion.
+Deleted skills can be restored by re-importing them with the same name.
 
 ## Restore a skill
 

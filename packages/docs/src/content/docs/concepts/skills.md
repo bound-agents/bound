@@ -30,10 +30,9 @@ limits.
 
 ## Bundled skills
 
-Bound ships a small set of built-in skills seeded on startup (such as `bound-reference` and
-`skill-authoring`) so deep guidance lives in activatable bodies instead of occupying every
-turn's context. Seeding respects operator retirement: once deleted through the CLI or HTTP API,
-a bundled skill stays deleted.
+Bound ships a small set of built-in skills (such as `bound-reference` and `skill-authoring`)
+so deep guidance lives in activatable bodies instead of occupying every turn's context. A
+bundled skill that an operator deletes stays deleted.
 
 ## Import and storage
 
