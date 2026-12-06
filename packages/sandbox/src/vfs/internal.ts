@@ -11,8 +11,9 @@ const ERRNO: Record<string, number> = {
 	EISDIR: 21,
 	EINVAL: 22,
 	EROFS: 30,
-	ELOOP: 40,
+	ENOSYS: 38,
 	ENOTEMPTY: 39,
+	ELOOP: 40,
 };
 
 /** Node-style errno error: `"<CODE>: <description>, <syscall> '<path>'"` with `.code`. */

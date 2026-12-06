@@ -353,6 +353,99 @@ describe("MountableFs", () => {
 		expect(() => fs.mkdirSync("/p/x")).toThrow("ENOSYS");
 	});
 
+	test("ENOSYS errors carry a real errno", () => {
+		const fs = new MountableFs();
+		fs.mount("/p", { ...new InMemoryFs(), writeFileSync: undefined } as never);
+		let caught: NodeJS.ErrnoException | undefined;
+		try {
+			fs.writeFileSync("/p/x", "x");
+		} catch (error) {
+			caught = error as NodeJS.ErrnoException;
+		}
+		expect(caught?.code).toBe("ENOSYS");
+		expect(caught?.errno).toBe(-38);
+	});
+
+	test("writeFileSync forwards the encoding to the routed filesystem", async () => {
+		const { fs, base } = setup();
+		fs.writeFileSync("/home/user/h.bin", "00ff7f", "hex");
+		fs.writeFileSync("/home/user/l.bin", "\x89\xff", { encoding: "binary" });
+		fs.writeFileSync("/base.bin", "AAE=", { encoding: "base64" });
+		expect([...(await fs.readFileBuffer("/home/user/h.bin"))]).toEqual([0x00, 0xff, 0x7f]);
+		expect([...(await fs.readFileBuffer("/home/user/l.bin"))]).toEqual([0x89, 0xff]);
+		expect([...(await base.readFileBuffer("/base.bin"))]).toEqual([0x00, 0x01]);
+	});
+
+	test("non-recursive mkdir succeeds beneath a synthesized mount ancestor", async () => {
+		const fs = new MountableFs({ mounts: [{ mountPoint: "/a/b", filesystem: new InMemoryFs() }] });
+		expect((await fs.stat("/a")).isDirectory).toBe(true);
+		await fs.mkdir("/a/c");
+		expect((await fs.stat("/a/c")).isDirectory).toBe(true);
+		expect(await fs.readdir("/a")).toEqual(["b", "c"]);
+		expect(await codeOf(fs.mkdir("/a/c"))).toBe("EEXIST");
+		expect(await codeOf(fs.mkdir("/a"))).toBe("EEXIST");
+		await fs.mkdir("/a", { recursive: true });
+		fs.mkdirSync("/a/d");
+		expect(await fs.readdir("/a")).toEqual(["b", "c", "d"]);
+		expect(() => fs.mkdirSync("/a")).toThrow("EEXIST");
+		// A genuinely missing parent still fails.
+		expect(await codeOf(fs.mkdir("/a/missing/x"))).toBe("ENOENT");
+		expect(await codeOf(fs.mkdir("/nope/x"))).toBe("ENOENT");
+	});
+
+	test("absolute symlink targets inside a mount resolve in the global namespace", async () => {
+		const { fs, home } = setup();
+		await fs.writeFile("/tmp/target.txt", "T");
+		await fs.writeFile("/home/user/real.txt", "R");
+		await fs.symlink("/tmp/target.txt", "/home/user/out");
+		await fs.symlink("/home/user/real.txt", "/home/user/self");
+		await fs.symlink("../../tmp/target.txt", "/home/user/rel");
+		expect(await fs.readFile("/home/user/out")).toBe("T");
+		expect(await fs.readFile("/home/user/self")).toBe("R");
+		expect(await fs.readFile("/home/user/rel")).toBe("T");
+		expect(await fs.realpath("/home/user/out")).toBe("/tmp/target.txt");
+		expect(await fs.realpath("/home/user/self")).toBe("/home/user/real.txt");
+		expect((await fs.stat("/home/user/out")).isFile).toBe(true);
+		expect((await fs.lstat("/home/user/out")).isSymbolicLink).toBe(true);
+		expect(await fs.readlink("/home/user/out")).toBe("/tmp/target.txt");
+		expect(await fs.exists("/home/user/out")).toBe(true);
+		await fs.writeFile("/home/user/out", "T2");
+		expect(await fs.readFile("/tmp/target.txt")).toBe("T2");
+		// The link itself stays in the mount; removing it leaves the target.
+		await fs.rm("/home/user/out");
+		expect(await home.exists("/out")).toBe(false);
+		expect(await fs.readFile("/tmp/target.txt")).toBe("T2");
+	});
+
+	test("base symlinks into a mount cross the mount boundary", async () => {
+		const { fs, home } = setup();
+		await fs.writeFile("/home/user/dir/f", "F");
+		await fs.symlink("/home/user/dir", "/ln");
+		await fs.symlink("/home/user", "/hu");
+		expect(await fs.realpath("/ln")).toBe("/home/user/dir");
+		expect(await fs.realpath("/ln/f")).toBe("/home/user/dir/f");
+		expect(await fs.realpath("/hu")).toBe("/home/user");
+		expect(await fs.readFile("/ln/f")).toBe("F");
+		expect(await fs.readFile("/hu/dir/f")).toBe("F");
+		expect(await fs.readdir("/ln")).toEqual(["f"]);
+		expect((await fs.stat("/ln")).isDirectory).toBe(true);
+		expect((await fs.lstat("/ln")).isSymbolicLink).toBe(true);
+		await fs.writeFile("/ln/g", "G");
+		expect(await home.readFile("/dir/g")).toBe("G");
+		await fs.mkdir("/ln/sub");
+		expect((await home.stat("/dir/sub")).isDirectory).toBe(true);
+		expect(await codeOf(fs.realpath("/ln/missing"))).toBe("ENOENT");
+	});
+
+	test("cross-mount symlink loops fail with ELOOP", async () => {
+		const { fs } = setup();
+		await fs.symlink("/home/user/b", "/a");
+		await fs.symlink("/a", "/home/user/b");
+		expect(await codeOf(fs.readFile("/a"))).toBe("ELOOP");
+		expect(await codeOf(fs.realpath("/home/user/b"))).toBe("ELOOP");
+		expect(await fs.exists("/a")).toBe(false);
+	});
+
 	test("non-ENOENT readdir errors propagate; null bytes are rejected", async () => {
 		const fs = new MountableFs();
 		await fs.writeFile("/f", "f");

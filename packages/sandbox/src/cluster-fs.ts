@@ -232,17 +232,18 @@ export async function diffWorkspaceAsync(
  * Decode a `files` row's stored content into the VFS representation.
  *
  * `is_binary = 1` rows store base64 in `files.content` (the web upload path does
- * `Buffer.from(data).toString("base64")`); the VFS holds binary as a latin1
- * "binary string" (1 char = 1 byte), which the read tool re-encodes via
- * `Buffer.from(raw, "binary").toString("base64")`. So binary rows are decoded
- * base64 -> binary string here, the symmetric inverse. Text rows pass through.
+ * `Buffer.from(data).toString("base64")`); they decode to the exact raw bytes,
+ * so `readFileBuffer` (what workspace-bridge hands the unkernel guest) and
+ * `readFileBytes` reproduce the upload byte-for-byte. Writing them as a latin1
+ * string under the default UTF-8 encoding would re-encode every byte >= 0x80
+ * as two. Text rows pass through as UTF-8 strings.
  *
  * Shared by both hydration paths so boot-time and per-turn re-hydration cannot
  * drift on binary handling.
  */
-function decodeFileContent(content: string | null, isBinary: number): string {
+function decodeFileContent(content: string | null, isBinary: number): string | Uint8Array {
 	const raw = content ?? "";
-	return isBinary === 1 ? Buffer.from(raw, "base64").toString("binary") : raw;
+	return isBinary === 1 ? new Uint8Array(Buffer.from(raw, "base64")) : raw;
 }
 
 export async function hydrateWorkspace(fs: MountableFs, db: Database): Promise<void> {

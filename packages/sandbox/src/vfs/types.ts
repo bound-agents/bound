@@ -3,9 +3,9 @@
  *
  * Paths are POSIX and absolute; implementations normalize them (`.`/`..`
  * collapse, duplicate and trailing slashes drop). Text is UTF-8 by default.
- * Binary files hydrated from the `files` table travel as latin1 "binary
- * strings" (one char per byte): callers convert with
- * `Buffer.from(content, "binary")` and `buffer.toString("binary")`.
+ * Binary files hydrated from the `files` table are stored as their raw bytes;
+ * read them with `readFileBuffer` / `readFileBytes`, not a default-encoding
+ * `readFile`, which decodes as UTF-8.
  *
  * Failures throw Node-style errors: `message` starts with the errno code
  * (`"ENOENT: no such file or directory, open '/x'"`) and `code` carries it.

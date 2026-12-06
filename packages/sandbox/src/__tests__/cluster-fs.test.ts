@@ -273,9 +273,11 @@ describe("hydrateWorkspace", () => {
 		}
 	});
 
-	test("decodes is_binary=1 content from base64 into a VFS binary string at boot", async () => {
-		// A PNG magic-byte header: bytes that are NOT valid UTF-8 text.
-		const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]);
+	test("decodes is_binary=1 content from base64 into exact VFS bytes at boot", async () => {
+		// A PNG magic-byte header plus high bytes: NOT valid UTF-8 text.
+		const bytes = Buffer.from([
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x80,
+		]);
 		const base64 = bytes.toString("base64");
 		const now = new Date().toISOString();
 		insertRow(
@@ -296,11 +298,22 @@ describe("hydrateWorkspace", () => {
 
 		await hydrateWorkspace(fs, db);
 
-		// The VFS holds the raw bytes as a latin1 binary string — round-tripping
-		// it back through Buffer must reproduce the original bytes, NOT the base64.
-		const raw = await fs.readFile("/home/user/uploads/img.png");
-		expect(Buffer.from(raw, "binary").equals(bytes)).toBe(true);
-		expect(raw).not.toBe(base64);
+		// readFileBuffer (what workspace-bridge hands the unkernel guest) must be
+		// byte-identical to the original upload, not a UTF-8 re-encoding of it.
+		const buffer = await fs.readFileBuffer("/home/user/uploads/img.png");
+		expect(Buffer.from(buffer).equals(bytes)).toBe(true);
+		expect(buffer.byteLength).toBe(bytes.byteLength);
+		expect(await fs.readFileBytes("/home/user/uploads/img.png")).toBe(bytes.toString("latin1"));
+		expect((await fs.stat("/home/user/uploads/img.png")).size).toBe(bytes.byteLength);
+	});
+
+	test("text rows still hydrate as UTF-8", async () => {
+		insertFile(db, "/home/user/utf8.txt", "héllo ✓");
+		await hydrateWorkspace(fs, db);
+		expect(await fs.readFile("/home/user/utf8.txt")).toBe("héllo ✓");
+		expect(
+			Buffer.from(await fs.readFileBuffer("/home/user/utf8.txt")).equals(Buffer.from("héllo ✓")),
+		).toBe(true);
 	});
 });
 
@@ -367,7 +380,7 @@ describe("rehydrateWorkspaceIncremental", () => {
 		}
 	});
 
-	test("decodes is_binary=1 content from base64 into a VFS binary string", async () => {
+	test("decodes is_binary=1 content from base64 into exact VFS bytes", async () => {
 		const cursor = "2026-06-14T00:00:00.000Z";
 		// A PNG magic-byte header: bytes that are NOT valid UTF-8 text.
 		const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]);
@@ -380,9 +393,9 @@ describe("rehydrateWorkspaceIncremental", () => {
 
 		// The VFS holds the raw bytes as a latin1 binary string — round-tripping
 		// it back through Buffer must reproduce the original bytes, NOT the base64.
-		const raw = await fs.readFile("/home/user/uploads/img.png");
-		expect(Buffer.from(raw, "binary").equals(bytes)).toBe(true);
-		expect(raw).not.toBe(base64);
+		const buffer = await fs.readFileBuffer("/home/user/uploads/img.png");
+		expect(Buffer.from(buffer).equals(bytes)).toBe(true);
+		expect(await fs.readFileBytes("/home/user/uploads/img.png")).toBe(bytes.toString("latin1"));
 	});
 
 	test("excludes /mnt/ overlay paths and soft-deleted rows", async () => {

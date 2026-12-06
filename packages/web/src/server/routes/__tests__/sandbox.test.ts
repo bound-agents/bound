@@ -3,21 +3,21 @@ import type { MountableFs } from "@bound/sandbox";
 import { createSandboxRoutes } from "../sandbox";
 
 // createSandboxRoutes bridges raw octet-stream bodies to a sandbox
-// MountableFs (binary-string convention: one char per byte). These tests drive
+// MountableFs, storing and returning exact bytes. These tests drive
 // every branch — the null-fs 503, path validation, the binary round-trip, and
 // the ENOENT/EISDIR/generic error mapping — with a minimal fake FS.
 
 type FsError = Error & { code?: string };
 
-/** A MountableFs stub whose readFile/writeFile are caller-controlled. */
+/** A MountableFs stub whose readFileBuffer/writeFile are caller-controlled. */
 function fakeFs(
 	impl: Partial<{
-		readFile: (path: string) => Promise<string>;
-		writeFile: (path: string, content: string) => Promise<void>;
+		readFileBuffer: (path: string) => Promise<Uint8Array>;
+		writeFile: (path: string, content: Uint8Array) => Promise<void>;
 	}> = {},
 ): MountableFs {
 	return {
-		readFile: impl.readFile ?? (async () => ""),
+		readFileBuffer: impl.readFileBuffer ?? (async () => new Uint8Array()),
 		writeFile: impl.writeFile ?? (async () => {}),
 	} as unknown as MountableFs;
 }
@@ -52,10 +52,9 @@ describe("sandbox routes — GET /file", () => {
 	});
 
 	it("returns the file bytes as octet-stream on success", async () => {
-		// "binary" convention: byte 0xFF is char 0xFF. Confirm the round-trip
-		// restores raw octets on the wire.
-		const stored = String.fromCharCode(0x00, 0xff, 0x41);
-		const app = createSandboxRoutes(fakeFs({ readFile: async () => stored }));
+		// High bytes must reach the wire unchanged, not as UTF-8 sequences.
+		const stored = new Uint8Array([0x00, 0xff, 0x41]);
+		const app = createSandboxRoutes(fakeFs({ readFileBuffer: async () => stored }));
 		const res = await app.request("/file?path=/bin.dat");
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Content-Type")).toBe("application/octet-stream");
@@ -68,7 +67,7 @@ describe("sandbox routes — GET /file", () => {
 		const err: FsError = Object.assign(new Error("ENOENT: no such file"), { code: "ENOENT" });
 		const app = createSandboxRoutes(
 			fakeFs({
-				readFile: async () => {
+				readFileBuffer: async () => {
 					throw err;
 				},
 			}),
@@ -81,7 +80,7 @@ describe("sandbox routes — GET /file", () => {
 	it("maps an EISDIR read (via message prefix) to 400", async () => {
 		const app = createSandboxRoutes(
 			fakeFs({
-				readFile: async () => {
+				readFileBuffer: async () => {
 					throw new Error("EISDIR: illegal operation on a directory");
 				},
 			}),
@@ -94,7 +93,7 @@ describe("sandbox routes — GET /file", () => {
 	it("maps an unexpected read error to 500 with details", async () => {
 		const app = createSandboxRoutes(
 			fakeFs({
-				readFile: async () => {
+				readFileBuffer: async () => {
 					throw new Error("disk melted");
 				},
 			}),
@@ -134,9 +133,9 @@ describe("sandbox routes — PUT /file", () => {
 		expect((await res.json()).error).toBe("Path must be normalized");
 	});
 
-	it("writes raw octets through the binary-string convention and reports the byte count", async () => {
+	it("writes the raw octets unchanged and reports the byte count", async () => {
 		let writtenPath = "";
-		let written = "";
+		let written = new Uint8Array();
 		const app = createSandboxRoutes(
 			fakeFs({
 				writeFile: async (path, content) => {
@@ -150,8 +149,7 @@ describe("sandbox routes — PUT /file", () => {
 		expect(res.status).toBe(200);
 		expect(await res.json()).toEqual({ bytes: 3 });
 		expect(writtenPath).toBe("/out.dat");
-		// Each byte survives as a one-char code unit.
-		expect([...written].map((c) => c.charCodeAt(0))).toEqual([0x00, 0xff, 0x7f]);
+		expect([...written]).toEqual([0x00, 0xff, 0x7f]);
 	});
 
 	it("maps an EISDIR write to 400", async () => {

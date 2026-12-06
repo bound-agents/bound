@@ -27,6 +27,8 @@ export interface MountableFsOptions {
 	mounts?: Array<{ mountPoint: string; filesystem: IFileSystem }>;
 }
 
+const MAX_SYMLINK_DEPTH = 40;
+
 interface Route {
 	fs: IFileSystem;
 	/** Path inside `fs`; a mount point itself routes to `/`. */
@@ -52,6 +54,14 @@ function directoryStat(): FsStat {
  * (or the base). Mount points may not nest, sit at `/`, or be removed or
  * renamed through the filesystem API; their ancestors read as directories.
  * Copies and moves across filesystems fall back to read-then-write.
+ *
+ * Symlinks resolve in the global namespace: every async operation walks the
+ * path component by component and follows links itself before routing, so a
+ * link inside a mount whose absolute target names another filesystem (or a
+ * base link pointing into a mount) lands where the target says. The routed
+ * filesystem only ever sees symlink-free paths, except for a final component
+ * the operation deliberately does not follow (lstat, readlink, rm, ...). The
+ * sync methods route without resolving links.
  */
 export class MountableFs implements IFileSystem {
 	private readonly base: IFileSystem;
@@ -97,35 +107,40 @@ export class MountableFs implements IFileSystem {
 	// ─── Reads ───────────────────────────────────────────────────────
 
 	async readFile(path: string, options?: ReadFileOptions | BufferEncoding): Promise<string> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "open");
 		return r.fs.readFile(r.path, options);
 	}
 
 	async readFileBytes(path: string): Promise<ByteString> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "open");
 		if (r.fs.readFileBytes) return r.fs.readFileBytes(r.path);
 		return Buffer.from(await r.fs.readFileBuffer(r.path)).toString("latin1") as ByteString;
 	}
 
 	async readFileBuffer(path: string): Promise<Uint8Array> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "open");
 		return r.fs.readFileBuffer(r.path);
 	}
 
 	async exists(path: string): Promise<boolean> {
 		if (path.includes("\0")) return false;
-		const p = normalizePath(path);
+		let p: string;
+		try {
+			p = await this.resolve(path, true, "access");
+		} catch {
+			return false;
+		}
 		if (this.mounts.has(p) || this.childMountNames(p).length > 0) return true;
 		const r = this.route(p);
 		return r.fs.exists(r.path);
 	}
 
 	async stat(path: string): Promise<FsStat> {
-		return this.statVia(path, (fs, p) => fs.stat(p));
+		return this.statVia(await this.resolve(path, true, "stat"), (fs, p) => fs.stat(p));
 	}
 
 	async lstat(path: string): Promise<FsStat> {
-		return this.statVia(path, (fs, p) => fs.lstat(p));
+		return this.statVia(await this.resolve(path, false, "lstat"), (fs, p) => fs.lstat(p));
 	}
 
 	async readdir(path: string): Promise<string[]> {
@@ -133,7 +148,7 @@ export class MountableFs implements IFileSystem {
 	}
 
 	async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
-		const p = normalizePath(path);
+		const p = await this.resolve(path, true, "scandir");
 		const r = this.route(p);
 		const entries = new Map<string, DirentEntry>();
 		let missing: unknown = null;
@@ -163,13 +178,13 @@ export class MountableFs implements IFileSystem {
 	}
 
 	async readlink(path: string): Promise<string> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, false, "readlink");
 		return r.fs.readlink(r.path);
 	}
 
 	async realpath(path: string): Promise<string> {
-		const p = normalizePath(path);
-		if (this.mounts.has(p)) return p;
+		const p = await this.resolve(path, true, "realpath");
+		if (this.mounts.has(p) || this.childMountNames(p).length > 0) return p;
 		const r = this.route(p);
 		const real = await r.fs.realpath(r.path);
 		if (r.mountPoint === null) return real;
@@ -200,16 +215,25 @@ export class MountableFs implements IFileSystem {
 		content: FileContent,
 		options?: WriteFileOptions | BufferEncoding,
 	): Promise<void> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "open");
 		return r.fs.writeFile(r.path, content, options);
 	}
 
-	/** Synchronous write, available when the routed filesystem supports it. */
-	writeFileSync(path: string, content: FileContent): void {
+	/**
+	 * Synchronous write, available when the routed filesystem supports it.
+	 * `options` (the encoding) is forwarded unchanged.
+	 */
+	writeFileSync(
+		path: string,
+		content: FileContent,
+		options?: WriteFileOptions | BufferEncoding,
+	): void {
 		const r = this.route(path);
-		const target = r.fs as { writeFileSync?: (p: string, c: FileContent) => void };
+		const target = r.fs as {
+			writeFileSync?: (p: string, c: FileContent, o?: WriteFileOptions | BufferEncoding) => void;
+		};
 		if (!target.writeFileSync) throw fsError("ENOSYS", "function not implemented", "write", path);
-		target.writeFileSync(r.path, content);
+		target.writeFileSync(r.path, content, options);
 	}
 
 	async appendFile(
@@ -217,31 +241,41 @@ export class MountableFs implements IFileSystem {
 		content: FileContent,
 		options?: WriteFileOptions | BufferEncoding,
 	): Promise<void> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "open");
 		return r.fs.appendFile(r.path, content, options);
 	}
 
 	async mkdir(path: string, options?: MkdirOptions): Promise<void> {
-		const p = normalizePath(path);
-		if (this.mounts.has(p)) {
-			if (options?.recursive) return;
-			throw fsError("EEXIST", "file already exists", "mkdir", path);
-		}
-		if (options?.recursive && this.childMountNames(p).length > 0) return;
+		const p = await this.resolve(path, true, "mkdir");
+		if (this.isSynthesizedDir(p, path, options)) return;
 		const r = this.route(p);
-		return r.fs.mkdir(r.path, options);
+		try {
+			await r.fs.mkdir(r.path, options);
+		} catch (error) {
+			if (!this.missingSynthesizedParent(error, p, r, options)) throw error;
+			// The parent reads as a directory only because a mount lies beneath it;
+			// materialize it in the base so the non-recursive mkdir can succeed.
+			await r.fs.mkdir(r.path, { recursive: true });
+		}
 	}
 
 	/** Synchronous mkdir, available when the routed filesystem supports it. */
 	mkdirSync(path: string, options?: MkdirOptions): void {
-		const r = this.route(path);
+		const p = normalizePath(path);
+		if (this.isSynthesizedDir(p, path, options)) return;
+		const r = this.route(p);
 		const target = r.fs as { mkdirSync?: (p: string, o?: MkdirOptions) => void };
 		if (!target.mkdirSync) throw fsError("ENOSYS", "function not implemented", "mkdir", path);
-		target.mkdirSync(r.path, options);
+		try {
+			target.mkdirSync(r.path, options);
+		} catch (error) {
+			if (!this.missingSynthesizedParent(error, p, r, options)) throw error;
+			target.mkdirSync(r.path, { recursive: true });
+		}
 	}
 
 	async rm(path: string, options?: RmOptions): Promise<void> {
-		const p = normalizePath(path);
+		const p = await this.resolve(path, false, "rm");
 		if (this.mounts.has(p)) throw fsError("EBUSY", "mount point", "rm", path);
 		if (this.childMountNames(p).length > 0) {
 			throw fsError("EBUSY", "contains mount points", "rm", path);
@@ -251,40 +285,43 @@ export class MountableFs implements IFileSystem {
 	}
 
 	async cp(src: string, dest: string, options?: CpOptions): Promise<void> {
-		const from = this.route(src);
-		const to = this.route(dest);
+		const s = await this.resolve(src, false, "cp");
+		const d = await this.resolve(dest, false, "cp");
+		const from = this.route(s);
+		const to = this.route(d);
 		if (from.fs === to.fs) return from.fs.cp(from.path, to.path, options);
-		if ((await this.lstat(src)).isDirectory && isSameOrDescendant(src, dest)) {
+		if ((await this.lstat(s)).isDirectory && isSameOrDescendant(s, d)) {
 			throw fsError("EINVAL", `cannot copy into itself, '${dest}'`, "cp", src);
 		}
-		await this.crossCopy(normalizePath(src), normalizePath(dest), options);
+		await this.crossCopy(s, d, options);
 	}
 
 	async mv(src: string, dest: string): Promise<void> {
-		const p = normalizePath(src);
+		const p = await this.resolve(src, false, "rename");
 		if (this.mounts.has(p) || this.childMountNames(p).length > 0) {
 			throw fsError("EBUSY", "mount point", "rename", src);
 		}
+		const d = await this.resolve(dest, false, "rename");
 		const from = this.route(p);
-		const to = this.route(dest);
+		const to = this.route(d);
 		if (from.fs === to.fs) return from.fs.mv(from.path, to.path);
-		await this.cp(src, dest, { recursive: true });
-		await this.rm(src, { recursive: true });
+		await this.cp(p, d, { recursive: true });
+		await this.rm(p, { recursive: true });
 	}
 
 	async chmod(path: string, mode: number): Promise<void> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "chmod");
 		return r.fs.chmod(r.path, mode);
 	}
 
 	async symlink(target: string, linkPath: string): Promise<void> {
-		const r = this.route(linkPath);
+		const r = await this.resolveRoute(linkPath, false, "symlink");
 		return r.fs.symlink(target, r.path);
 	}
 
 	async link(existingPath: string, newPath: string): Promise<void> {
-		const from = this.route(existingPath);
-		const to = this.route(newPath);
+		const from = await this.resolveRoute(existingPath, false, "link");
+		const to = await this.resolveRoute(newPath, false, "link");
 		if (from.fs !== to.fs) {
 			throw fsError("EXDEV", `cross-device link not permitted, '${newPath}'`, "link", existingPath);
 		}
@@ -292,11 +329,102 @@ export class MountableFs implements IFileSystem {
 	}
 
 	async utimes(path: string, atime: Date, mtime: Date): Promise<void> {
-		const r = this.route(path);
+		const r = await this.resolveRoute(path, true, "utimes");
 		return r.fs.utimes(r.path, atime, mtime);
 	}
 
 	// ─── Internals ───────────────────────────────────────────────────
+
+	/**
+	 * Resolve symlinks across the whole mount namespace: each component is
+	 * lstat'ed through whichever filesystem serves it, and a link's target is
+	 * resolved against the global path of the directory holding it (absolute
+	 * targets from the global root). The final component is followed only when
+	 * `followLast`. Missing components are kept verbatim, so the result names
+	 * where a new entry would be created.
+	 */
+	private async resolve(path: string, followLast: boolean, syscall: string): Promise<string> {
+		if (path.includes("\0")) throw fsError("EINVAL", "path contains a null byte", syscall, path);
+		let pending = normalizePath(path).split("/").filter(Boolean);
+		let resolved = "";
+		let hops = 0;
+		let probing = true;
+		while (pending.length > 0) {
+			const segment = pending.shift() as string;
+			const candidate = `${resolved}/${segment}`;
+			if (probing && (pending.length > 0 || followLast) && !this.isMountOrAncestor(candidate)) {
+				const target = await this.symlinkTarget(candidate);
+				if (target === undefined) {
+					probing = false;
+				} else if (target !== null) {
+					if (++hops > MAX_SYMLINK_DEPTH) {
+						throw fsError("ELOOP", "too many levels of symbolic links", syscall, path);
+					}
+					pending = [
+						...resolvePath(resolved || "/", target)
+							.split("/")
+							.filter(Boolean),
+						...pending,
+					];
+					resolved = "";
+					continue;
+				}
+			}
+			resolved = candidate;
+		}
+		return resolved || "/";
+	}
+
+	private async resolveRoute(path: string, followLast: boolean, syscall: string): Promise<Route> {
+		return this.route(await this.resolve(path, followLast, syscall));
+	}
+
+	/**
+	 * The link target when the symlink-free global path `path` is a symlink,
+	 * `null` when it is something else, `undefined` when it does not exist.
+	 */
+	private async symlinkTarget(path: string): Promise<string | null | undefined> {
+		const r = this.route(path);
+		let st: FsStat;
+		try {
+			st = await r.fs.lstat(r.path);
+		} catch (error) {
+			const code = (error as { code?: string }).code;
+			if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+			throw error;
+		}
+		return st.isSymbolicLink ? r.fs.readlink(r.path) : null;
+	}
+
+	private isMountOrAncestor(path: string): boolean {
+		return this.mounts.has(path) || this.childMountNames(path).length > 0;
+	}
+
+	/**
+	 * mkdir on a mount point or synthesized ancestor: a no-op with `recursive`,
+	 * EEXIST otherwise (stat already reports it as a directory).
+	 */
+	private isSynthesizedDir(p: string, path: string, options?: MkdirOptions): boolean {
+		if (!this.isMountOrAncestor(p)) return false;
+		if (options?.recursive) return true;
+		throw fsError("EEXIST", "file already exists", "mkdir", path);
+	}
+
+	/**
+	 * Whether a non-recursive base mkdir failed only because its parent exists
+	 * solely as a synthesized mount ancestor (it reads as a directory, but the
+	 * base filesystem has no entry for it).
+	 */
+	private missingSynthesizedParent(
+		error: unknown,
+		p: string,
+		r: Route,
+		options?: MkdirOptions,
+	): boolean {
+		if (options?.recursive || r.mountPoint !== null) return false;
+		if ((error as { code?: string }).code !== "ENOENT") return false;
+		return this.childMountNames(dirname(p)).length > 0;
+	}
 
 	private route(path: string): Route {
 		if (path.includes("\0")) throw fsError("EINVAL", "path contains a null byte", "access", path);
@@ -320,11 +448,11 @@ export class MountableFs implements IFileSystem {
 		return [...names];
 	}
 
+	/** Stat the already-resolved global path `p`. */
 	private async statVia(
-		path: string,
+		p: string,
 		read: (fs: IFileSystem, path: string) => Promise<FsStat>,
 	): Promise<FsStat> {
-		const p = normalizePath(path);
 		const mounted = this.mounts.get(p);
 		if (mounted) return read(mounted, "/").catch(directoryStat);
 		if (this.childMountNames(p).length > 0) return read(this.base, p).catch(directoryStat);

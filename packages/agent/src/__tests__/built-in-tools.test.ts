@@ -682,6 +682,27 @@ describe("built-in-tools", () => {
 			});
 		});
 
+		it("base64s the exact stored bytes for a PNG written as raw bytes", async () => {
+			// Hydrated uploads and guest writes store true bytes; a UTF-8 decode of
+			// them is lossy, so the image block must come from the raw bytes.
+			const pngBuffer = Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+				"base64",
+			);
+			await fs.writeFile("/raw.png", new Uint8Array(pngBuffer));
+
+			const result = await tool("bms_read").execute({ path: "/raw.png" });
+
+			expect(Array.isArray(result)).toBe(true);
+			const blocks = result as Array<{
+				type: string;
+				source?: { media_type: string; data: string };
+			}>;
+			const imageBlock = blocks.find((b) => b.type === "image");
+			expect(imageBlock?.source?.media_type).toBe("image/png");
+			expect(imageBlock?.source?.data).toBe(pngBuffer.toString("base64"));
+		});
+
 		it("returns ContentBlock[] with image block for JPEG files", async () => {
 			const jpegBuffer = Buffer.from([
 				0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,

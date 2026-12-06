@@ -11,8 +11,8 @@ import { Hono } from "hono";
  * The cluster FS is the sandbox's virtual `MountableFs`, distinct from
  * the synced `files` table that `/api/files` exposes — those are an
  * end-of-loop snapshot of selected paths, while these endpoints hit the
- * live sandbox. Bytes are passed as raw octet-stream bodies and converted
- * to/from the VFS binary-string convention (each char = 1 byte).
+ * live sandbox. Bytes are passed as raw octet-stream bodies and stored in
+ * the VFS as the exact same bytes (no string re-encoding in either direction).
  *
  * Security: relies on the same Host-header DNS-rebinding protection as
  * the rest of `/api/*`. No additional auth — the boundless TUI is the
@@ -47,11 +47,8 @@ export function createSandboxRoutes(clusterFs: MountableFs | null) {
 			}
 
 			try {
-				// IFileSystem.readFile returns string; binary content uses
-				// "binary" encoding (each char = 1 byte). Round-trip through Buffer
-				// to produce raw octets for the wire.
-				const content = await clusterFs.readFile(path);
-				const buf = Buffer.from(content, "binary");
+				// Raw stored bytes: a text decode would mangle binary content.
+				const buf = Buffer.from(await clusterFs.readFileBuffer(path));
 				return new Response(buf, {
 					status: 200,
 					headers: {
@@ -87,9 +84,7 @@ export function createSandboxRoutes(clusterFs: MountableFs | null) {
 
 			try {
 				const arrayBuffer = await c.req.arrayBuffer();
-				// Convert raw octets to the VFS binary-string convention.
-				const content = Buffer.from(arrayBuffer).toString("binary");
-				await clusterFs.writeFile(path, content);
+				await clusterFs.writeFile(path, new Uint8Array(arrayBuffer));
 				return c.json({ bytes: arrayBuffer.byteLength });
 			} catch (err) {
 				const e = err as Error & { code?: string };

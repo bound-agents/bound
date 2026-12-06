@@ -355,6 +355,30 @@ function detectImageMagicBytes(raw: string): string | undefined {
 	return undefined;
 }
 
+/**
+ * Recognize an image among NUL-bearing VFS content and base64 its exact bytes.
+ * The VFS stores raw bytes (hydrated uploads, guest writes, sandbox PUTs), so
+ * the bytes are checked first; a default UTF-8 decode of a real image turns
+ * its high bytes into U+FFFD. Content that decodes cleanly as UTF-8 was
+ * written as a latin1 binary string under the default encoding, so its
+ * one-char-per-byte decoded form carries the image bytes instead.
+ */
+async function readVfsImage(
+	fs: IFileSystem,
+	path: string,
+	raw: string,
+): Promise<{ imageType: string; base64Data: string } | undefined> {
+	if (raw.includes("\uFFFD")) {
+		const bytes = Buffer.from(await fs.readFileBuffer(path));
+		const imageType = detectImageMagicBytes(bytes.subarray(0, 12).toString("latin1"));
+		return imageType ? { imageType, base64Data: bytes.toString("base64") } : undefined;
+	}
+	const imageType = detectImageMagicBytes(raw);
+	return imageType
+		? { imageType, base64Data: Buffer.from(raw, "binary").toString("base64") }
+		: undefined;
+}
+
 // ─── Tool implementations ───────────────────────────────────────────
 
 // ─── Host-path guard ────────────────────────────────────────────────
@@ -493,9 +517,9 @@ async function readVfsFile(
 	const checkSlice = raw.slice(0, BINARY_CHECK_BYTES);
 	if (checkSlice.includes("\0")) {
 		// Check if this is an image file before rejecting as binary
-		const imageType = detectImageMagicBytes(raw);
-		if (imageType) {
-			const base64Data = Buffer.from(raw, "binary").toString("base64");
+		const image = await readVfsImage(fs, path, raw);
+		if (image) {
+			const { imageType, base64Data } = image;
 			return [
 				{ type: "text" as const, text: `Image file: ${path}` },
 				{
