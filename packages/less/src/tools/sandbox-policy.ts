@@ -21,6 +21,7 @@ import {
 	mkdirSync,
 	readdirSync,
 	realpathSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -208,7 +209,7 @@ export function nonInteractiveEnv(
 	};
 	if (opts.confineInstallCaches) {
 		if (!process.env.BUN_INSTALL_CACHE_DIR) {
-			env.BUN_INSTALL_CACHE_DIR = join(tmpdir(), "bound-bun-install-cache");
+			env.BUN_INSTALL_CACHE_DIR = confinedBunInstallCacheDir();
 		}
 		// npm-style config env is case-insensitive; either spelling means the
 		// operator already chose a devdir.
@@ -217,6 +218,112 @@ export function nonInteractiveEnv(
 		}
 	}
 	return env;
+}
+
+/** The tmpdir-local bun install cache the sandboxed spawn paths own. */
+function confinedBunInstallCacheDir(): string {
+	return join(tmpdir(), "bound-bun-install-cache");
+}
+
+/** True when `dir` holds at least one non-directory entry anywhere beneath it. */
+function containsAnyFile(dir: string): boolean {
+	let entries: import("node:fs").Dirent[];
+	try {
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		// Unreadable: treat as populated so we never delete what we can't inspect.
+		return true;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) return true;
+		if (containsAnyFile(join(dir, entry.name))) return true;
+	}
+	return false;
+}
+
+/**
+ * Remove patched-package entries (`<name>@<version>@@@1_patch_hash=<hash>`) that
+ * are directory skeletons with zero files from a bun install cache, and return
+ * the removed paths.
+ *
+ * An install interrupted between bun creating the patched entry's directory
+ * tree and copying the patched files into it (a sandbox-killed command, a
+ * timeout) leaves such a skeleton. bun treats the directory's existence as a
+ * cache hit and never re-validates it, so every later install links the
+ * patched dependency as empty directories with no `package.json`. A fresh
+ * cache populates patched entries cleanly under seatbelt, so deleting the
+ * skeleton is enough: the next install re-extracts and re-patches it.
+ * Scoped packages (`@scope/<entry>`) are covered; unpatched entries and any
+ * entry that holds even one file are left alone. Entries modified within
+ * `minAgeMs` are skipped too: a concurrent install in another worktree may be
+ * between creating the tree and copying files into it right now.
+ */
+export function pruneSkeletonPatchedCacheEntries(
+	cacheDir: string,
+	minAgeMs = SKELETON_MIN_AGE_MS,
+	nowMs = Date.now(),
+): string[] {
+	const removed: string[] = [];
+	const visit = (dir: string, allowScopes: boolean): void => {
+		let entries: import("node:fs").Dirent[];
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const path = join(dir, entry.name);
+			if (allowScopes && entry.name.startsWith("@")) {
+				visit(path, false);
+				continue;
+			}
+			if (!entry.name.includes("_patch_hash=")) continue;
+			if (containsAnyFile(path)) continue;
+			if (minAgeMs > 0 && nowMs - newestMtimeMs(path) < minAgeMs) continue;
+			try {
+				rmSync(path, { recursive: true, force: true });
+				removed.push(path);
+			} catch {
+				// Leave it; the postinstall skeleton check names it if it bites.
+			}
+		}
+	};
+	visit(cacheDir, true);
+	return removed;
+}
+
+/** A skeleton younger than this may still be mid-population by a concurrent install. */
+const SKELETON_MIN_AGE_MS = 10 * 60_000;
+
+/** Newest mtime across `dir` and its subdirectories (directories only). */
+function newestMtimeMs(dir: string): number {
+	let newest = 0;
+	try {
+		newest = statSync(dir).mtimeMs;
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			if (entry.isDirectory()) newest = Math.max(newest, newestMtimeMs(join(dir, entry.name)));
+		}
+	} catch {
+		// Unreadable: report "now" so the caller treats it as too fresh to prune.
+		return Number.POSITIVE_INFINITY;
+	}
+	return newest;
+}
+
+/**
+ * Prune skeleton patched entries from the confined bun cache before a
+ * sandboxed command runs, so an earlier interrupted install cannot poison
+ * later installs. Runs only when the effective cache is the confined default;
+ * an operator-chosen `BUN_INSTALL_CACHE_DIR` elsewhere is never touched.
+ */
+export function prepareConfinedInstallCaches(
+	env: Record<string, string | undefined> = nonInteractiveEnv({ confineInstallCaches: true }),
+): string[] {
+	const confined = confinedBunInstallCacheDir();
+	const effective = env.BUN_INSTALL_CACHE_DIR;
+	if (!effective || resolve(effective) !== resolve(confined)) return [];
+	return pruneSkeletonPatchedCacheEntries(confined);
 }
 
 /**

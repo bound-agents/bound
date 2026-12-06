@@ -23,6 +23,7 @@ import {
 import { buildLowboxEnv } from "./git-credential-env";
 import {
 	computeGitProtectedPaths,
+	prepareConfinedInstallCaches,
 	type ResolvedSandboxConfig,
 	type SandboxSpawnResult,
 } from "./sandbox-policy";
@@ -498,6 +499,9 @@ export async function spawnLowbox(
 	// Git runs the credential-helper client (this helper exe) inside the lowbox.
 	args.push("--readonly", dirname(helper));
 	let child: ReturnType<typeof spawn>;
+	// #447: drop zero-file patched entries an interrupted install left in the
+	// confined bun cache before this command can link from them.
+	prepareConfinedInstallCaches();
 	try {
 		child = (options.spawn ?? spawn)(helper, args, {
 			cwd,

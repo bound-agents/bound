@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -23,6 +24,8 @@ import {
 	formatWriteDenied,
 	IDENTITY_MACH_LOOKUPS,
 	nonInteractiveEnv,
+	prepareConfinedInstallCaches,
+	pruneSkeletonPatchedCacheEntries,
 	type ResolvedSandboxConfig,
 	readableRoots,
 	resolveSandboxConfig,
@@ -806,5 +809,80 @@ describe("seatbeltMachLookups (Mach-lookup escape hatch)", () => {
 			.filesystem.readwritePaths;
 		expect(openRw.filter((p) => !blockedRw.includes(p))).toEqual(dnsSocketPaths("darwin", "open"));
 		for (const p of openRw) expect(p).not.toMatch(/trustd|Keychains|\/var\/db\/mds/);
+	});
+});
+
+describe("pruneSkeletonPatchedCacheEntries (#447)", () => {
+	let cache: string;
+
+	beforeEach(() => {
+		cache = mkdtempSync(join(tmpdir(), "bun-cache-skeleton-"));
+	});
+
+	afterEach(() => {
+		rmSync(cache, { recursive: true, force: true });
+	});
+
+	const populated = (path: string): void => {
+		mkdirSync(join(path, "src"), { recursive: true });
+		writeFileSync(join(path, "package.json"), "{}");
+	};
+
+	it("removes zero-file patched skeletons, top-level and scoped, and keeps everything else", () => {
+		const skeleton = join(cache, "tree-sitter-swift@0.7.1@@@1_patch_hash=c9532b391eb09a9f");
+		mkdirSync(join(skeleton, "src", "tree_sitter"), { recursive: true });
+		mkdirSync(join(skeleton, "bindings", "node"), { recursive: true });
+		const scopedSkeleton = join(
+			cache,
+			"@microsoft",
+			"mxc-sdk@1.1.0@@@1_patch_hash=d20cd4f2bdf9bc24",
+		);
+		mkdirSync(join(scopedSkeleton, "dist", "v1"), { recursive: true });
+		const goodPatched = join(cache, "tree-sitter-swift@0.7.1@@@1_patch_hash=8daf93c3ddbde751");
+		populated(goodPatched);
+		// A single file anywhere below means the entry is not a skeleton.
+		const deepFile = join(cache, "tree-sitter-kotlin@0.3.8@@@1_patch_hash=687d799ee25bff44");
+		mkdirSync(join(deepFile, "a", "b"), { recursive: true });
+		writeFileSync(join(deepFile, "a", "b", "grammar.js"), "");
+		// Unpatched empty dirs are not ours to judge.
+		const unpatchedEmpty = join(cache, "@microsoft", "mxc-sdk");
+		mkdirSync(unpatchedEmpty, { recursive: true });
+		const unpatched = join(cache, "@microsoft", "mxc-sdk@1.1.0@@@1");
+		populated(unpatched);
+
+		const removed = pruneSkeletonPatchedCacheEntries(cache, 0).sort();
+
+		expect(removed).toEqual([scopedSkeleton, skeleton].sort());
+		expect(existsSync(skeleton)).toBe(false);
+		expect(existsSync(scopedSkeleton)).toBe(false);
+		for (const kept of [goodPatched, deepFile, unpatchedEmpty, unpatched]) {
+			expect(existsSync(kept)).toBe(true);
+		}
+		// Idempotent.
+		expect(pruneSkeletonPatchedCacheEntries(cache, 0)).toEqual([]);
+	});
+
+	it("skips a fresh skeleton a concurrent install may still be populating", () => {
+		const fresh = join(cache, "tree-sitter-kotlin@0.3.8@@@1_patch_hash=61e3b9a7ac6e14ba");
+		mkdirSync(join(fresh, "src"), { recursive: true });
+		expect(pruneSkeletonPatchedCacheEntries(cache)).toEqual([]);
+		expect(existsSync(fresh)).toBe(true);
+		// Eleven minutes later it is a stale skeleton and goes.
+		expect(pruneSkeletonPatchedCacheEntries(cache, 10 * 60_000, Date.now() + 11 * 60_000)).toEqual([
+			fresh,
+		]);
+		expect(existsSync(fresh)).toBe(false);
+	});
+
+	it("tolerates a missing cache directory", () => {
+		expect(pruneSkeletonPatchedCacheEntries(join(cache, "absent"), 0)).toEqual([]);
+	});
+
+	it("prepareConfinedInstallCaches leaves an operator-chosen cache untouched", () => {
+		const skeleton = join(cache, "just-bash@2.14.4@@@1_patch_hash=bb3d460913d6428c");
+		mkdirSync(join(skeleton, "dist"), { recursive: true });
+		expect(prepareConfinedInstallCaches({ BUN_INSTALL_CACHE_DIR: cache })).toEqual([]);
+		expect(prepareConfinedInstallCaches({})).toEqual([]);
+		expect(existsSync(skeleton)).toBe(true);
 	});
 });

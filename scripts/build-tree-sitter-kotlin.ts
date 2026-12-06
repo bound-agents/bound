@@ -39,6 +39,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
+import { describeSkeletonPackage } from "./package-skeleton";
 
 const workspaceRoot = resolve(import.meta.dir, "..");
 
@@ -95,6 +96,13 @@ export function stageKotlinPrebuild(
 async function main(): Promise<void> {
 	const packageRoot = resolveKotlinPackageRoot();
 	if (!packageRoot) {
+		// A linked-but-empty skeleton (#447) also fails resolution; name the
+		// poisoned cache entry instead of silently skipping the build.
+		const skeleton = describeSkeletonPackage("tree-sitter-kotlin", [
+			join(workspaceRoot, "packages/shared/node_modules/tree-sitter-kotlin"),
+			join(workspaceRoot, "node_modules/tree-sitter-kotlin"),
+		]);
+		if (skeleton) throw new Error(`[build-tree-sitter-kotlin] ${skeleton}`);
 		// Not installed (e.g. --omit=optional in some context): nothing to build.
 		console.log("[build-tree-sitter-kotlin] tree-sitter-kotlin not resolvable; skipping");
 		return;

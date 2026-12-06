@@ -28,7 +28,12 @@ import { installBwrapVersionRunner } from "./bwrap-version";
 import { ensureMxcRuntime } from "./mxc-runtime";
 import { createTreeKiller } from "./process-tree";
 import type { ResolvedSandboxConfig, SandboxSpawnResult } from "./sandbox-policy";
-import { buildPolicy, nonInteractiveEnv, seatbeltMachLookups } from "./sandbox-policy";
+import {
+	buildPolicy,
+	nonInteractiveEnv,
+	prepareConfinedInstallCaches,
+	seatbeltMachLookups,
+} from "./sandbox-policy";
 
 /** Lazily-loaded `@microsoft/mxc-sdk/v1`, memoized after the first import. */
 type MxcSdk = typeof import("@microsoft/mxc-sdk/v1");
@@ -243,6 +248,9 @@ export async function spawnSandboxed(
 					}
 				: { type: "process" },
 	};
+	// #447: drop zero-file patched entries an interrupted install left in the
+	// confined bun cache before this command can link from them.
+	prepareConfinedInstallCaches(request.environment);
 	const proc = await spawn(request);
 	return adaptChildProcess(proc);
 }

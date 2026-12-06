@@ -29,6 +29,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { describeSkeletonPackage } from "./package-skeleton";
 
 const ROOT = join(import.meta.dir, "..");
 const SDK_PKG = "@microsoft/mxc-sdk";
@@ -88,6 +89,15 @@ function findSdkDir(): string {
 				if (existsSync(join(candidate, "package.json"))) return candidate;
 			}
 		}
+		const skeletonCandidates = [join(ROOT, "packages", "less", "node_modules", SDK_PKG), direct];
+		if (existsSync(bunCache)) {
+			const slug = `${SDK_PKG.replace("/", "+")}@`;
+			for (const entry of readdirSync(bunCache).filter((n) => n.startsWith(slug))) {
+				skeletonCandidates.push(join(bunCache, entry, "node_modules", SDK_PKG));
+			}
+		}
+		const skeleton = describeSkeletonPackage(SDK_PKG, skeletonCandidates);
+		if (skeleton) throw new Error(`[build-mxc-runtime] ${skeleton}`);
 		throw new Error(`Could not locate ${SDK_PKG} in node_modules. Run \`bun install\` first.`);
 	}
 }
