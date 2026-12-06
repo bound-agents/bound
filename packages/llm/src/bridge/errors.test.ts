@@ -443,6 +443,50 @@ describe("mapError usage-limit reset times (#265)", () => {
 		expect(mapped.resetsAt).toBe(NOW + FOUR_H_21M);
 	});
 
+	const OPENCODE_GO_WEEKLY_SAMPLE =
+		"OpenCode Go usage limit reached (weekly, resets in 1d 1h). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KQ5ECSXE0944B5GMB9ERNDD7/go.";
+	const ONE_D_1H = 25 * 3_600_000;
+
+	it("parses OpenCode Go's weekly 'resets in 1d 1h' through the RetryError lastError (#454)", () => {
+		const inner = apiCallError({ message: OPENCODE_GO_WEEKLY_SAMPLE, statusCode: 429 });
+		const retryError = new Error(
+			`Failed after 3 attempts. Last error: AI_APICallError: ${OPENCODE_GO_WEEKLY_SAMPLE}`,
+		);
+		Object.assign(retryError, { lastError: inner });
+		const mapped = withNow(() => mapError(retryError, "ai-sdk"));
+		expect(mapped.statusCode).toBe(429);
+		expect(mapped.resetsAt).toBe(NOW + ONE_D_1H);
+		expect(mapped.retryAfterMs).toBe(ONE_D_1H);
+		expect(mapped.message).toContain(
+			`usage limit resets at ${new Date(NOW + ONE_D_1H).toISOString()}`,
+		);
+	});
+
+	it("parses OpenCode Go's weekly reset from a bare RetryError message (#454)", () => {
+		const retryError = new Error(
+			`Failed after 3 attempts. Last error: AI_APICallError: ${OPENCODE_GO_WEEKLY_SAMPLE}`,
+		);
+		const mapped = withNow(() => mapError(retryError, "ai-sdk"));
+		expect(mapped.resetsAt).toBe(NOW + ONE_D_1H);
+	});
+
+	it("parses OpenCode Go's weekly reset from the response body (#454)", () => {
+		const mapped = withNow(() =>
+			mapError(
+				apiCallError({
+					message: "Too Many Requests",
+					statusCode: 429,
+					responseBody: JSON.stringify({
+						type: "error",
+						error: { type: "usage_limit", message: OPENCODE_GO_WEEKLY_SAMPLE },
+					}),
+				}),
+				"ai-sdk",
+			),
+		);
+		expect(mapped.resetsAt).toBe(NOW + ONE_D_1H);
+	});
+
 	it.each([
 		["resets in 21m", 21 * 60_000],
 		["resets in 2d 3h", (2 * 24 + 3) * 3_600_000],
@@ -451,6 +495,14 @@ describe("mapError usage-limit reset times (#265)", () => {
 		["resets in 1h30m", 90 * 60_000],
 		["will reset in 2 hours 5 minutes", 125 * 60_000],
 		["Resets in 3 days", 3 * 24 * 3_600_000],
+		// Day units (#454): OpenCode Go's weekly cap phrases its reset in days.
+		["resets in 3d", 3 * 24 * 3_600_000],
+		["resets in 1d 1h", 25 * 3_600_000],
+		["resets in 2d 5h 30m", ((2 * 24 + 5) * 60 + 30) * 60_000],
+		["resets in 1d 15m", (24 * 60 + 15) * 60_000],
+		["resets in 1d 2h 3m 4s", (((24 + 2) * 60 + 3) * 60 + 4) * 1000],
+		["resets in 1d1h", 25 * 3_600_000],
+		["resets in 1 day 2 hours", 26 * 3_600_000],
 	])("parses relative reset phrasing %p", (phrase, expectedMs) => {
 		const mapped = withNow(() =>
 			mapError(

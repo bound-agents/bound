@@ -323,7 +323,8 @@ const RELATIVE_PART = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${RELATIVE_UNIT})`, "gi
 
 /**
  * Relative reset phrasing: "resets in 4h 21m", "resets in 21m", "resets in
- * 2d 3h", "will reset in 2 hours 5 minutes" → ms; undefined without a duration.
+ * 2d 3h", OpenCode Go's weekly "resets in 1d 1h", "will reset in 2 hours 5
+ * minutes" → ms; undefined without a duration.
  */
 function parseRelativeReset(text: string): number | undefined {
 	const phrase = RELATIVE_RESET.exec(text)?.[1];
