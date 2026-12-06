@@ -73,7 +73,8 @@ headers, see the [HTTP API reference](/bound/reference/http-api/#webhooks).
 
 Choose `github`, `stripe`, `slack`, `raw`, or `none` when creating a webhook. Bound generates the
 signing secret on creation, so use `stripe` and `slack` only with senders that accept a
-Bound-generated secret.
+Bound-generated secret. For `stripe`, `slack`, and `raw` signatures, the receiving host's clock
+must be within five minutes of the event timestamp.
 
 :::danger[Unauthenticated deliveries]
 The `none` format accepts requests without signature validation. Bound rejects creation and
@@ -84,25 +85,6 @@ behind a network boundary that prevents untrusted requests.
 
 Read [Security boundaries](/bound/concepts/security-boundaries/) before exposing an ingress
 endpoint or enabling unauthenticated delivery.
-
-## Troubleshoot delivery
-
-### The sender can't reach Bound
-
-Confirm that the delivery URL uses the reachable sync server on port `3000`. Behind a
-reverse proxy, confirm that the webhook path routes to the sync server rather than the web
-API on port `3001`.
-
-### Signature validation fails
-
-Confirm that the sender and Bound use the same secret and signature format. For Stripe,
-Slack, and raw signatures, confirm that the receiving host's clock is within five minutes of
-the event timestamp.
-
-### The `none` format is rejected
-
-Bound rejects unauthenticated webhook creation and delivery until the cluster-wide switch is
-enabled. Enable it only when a network boundary prevents untrusted requests.
 
 ## Related concepts
 

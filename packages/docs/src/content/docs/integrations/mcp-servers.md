@@ -152,25 +152,6 @@ required; if an OAuth-protected app server has no grant yet, run `bound login --
 reload the app. See the [MCP Apps documentation](https://modelcontextprotocol.io/extensions/apps)
 for server support.
 
-## Troubleshoot the connection
-
-### Configuration doesn't load
-
-Check the JSON syntax and remove fields that don't belong to the selected transport. The
-transport schemas reject unknown fields. Compare the file with the
-[`mcp.json` reference](/bound/reference/configuration/#mcpjs--mcpjson).
-
-### The server or its tools don't appear
-
-Run `boundctl config reload mcp` after saving `mcp.json`, then check **Connections > MCP
-Servers** again. If the server appears but a tool doesn't, confirm that `allow_tools`
-contains that tool's name.
-
-### A remote server can't authenticate
-
-Confirm that the required value is present in `headers`. For a local `stdio` server, confirm
-that its required credential is present in `env`.
-
 ## Related concepts
 
 - [System model](/bound/concepts/system-model/)

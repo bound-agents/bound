@@ -20,7 +20,9 @@ Use this guide to make Bound poll an RSS or Atom feed and process each new item.
 
 Saving creates a delivery thread and a pending event task for the feed.
 
-The minimum polling interval is 60 seconds. The default is 900 seconds.
+The minimum polling interval is 60 seconds. The default is 900 seconds. Feed URLs and redirects
+must resolve to publicly routable addresses; see
+[Feed URL restrictions](/bound/reference/http-api/#feed-url-restrictions).
 
 ## 2. Verify a new item
 
@@ -50,25 +52,6 @@ Deleting a feed cancels its linked event task while keeping its delivery thread.
 
 To manage feeds programmatically or review feed URL and naming rules, see the
 [HTTP API reference](/bound/reference/http-api/#rss-feeds).
-
-## Troubleshoot delivery
-
-### Existing items aren't delivered
-
-Bound seeds the seen cursor without delivering the existing backlog on the first poll after
-creating a feed or changing its URL. Wait for that poll to complete, then verify with an item
-published afterward.
-
-### Items aren't checked as often as configured
-
-Confirm that the interval is at least 60 seconds. Open **Connections > RSS feeds** and check
-the saved interval and URL.
-
-### Feed fails with `not publicly routable`
-
-Bound blocks feed URLs and redirects that resolve to loopback, private, or link-local addresses.
-Use a publicly routable `http` or `https` URL. See
-[Feed URL restrictions](/bound/reference/http-api/#feed-url-restrictions) for the full list.
 
 ## Multi-host behavior
 

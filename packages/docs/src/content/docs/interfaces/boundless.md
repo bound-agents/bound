@@ -145,17 +145,7 @@ Worktrees are removed when the thread is deleted or its binding goes away, and a
 To use `boundless` from an Agent Client Protocol (ACP) editor instead of the terminal UI,
 follow [Connect an ACP editor](/bound/interfaces/acp-editor/).
 
-## Troubleshoot the client
-
-### The client doesn't connect
-
-Confirm that the Bound server is running. If it isn't at `http://localhost:3001`, pass its
-web-server URL with `--url` or set the server URL in `~/.bound/less/config.json`. See the
-[client reference](/bound/reference/boundless/) for both options.
-
-### An attached thread isn't the expected thread
-
-Copy the full thread ID from the status area and pass that value to `--attach`.
+## Windows sandbox troubleshooting
 
 ### Git fails inside the Windows sandbox
 

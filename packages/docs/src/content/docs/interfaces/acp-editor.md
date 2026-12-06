@@ -54,10 +54,4 @@ ACP clients create and resume threads through the editor's session controls rath
 `--attach` flag. `boundless` writes logs to `~/.bound/less/logs` and reports fatal startup
 errors to standard error so your editor can display them.
 
-## Troubleshoot connection problems
-
-- **The agent does not start:** Check the editor's reported startup error and the logs in `~/.bound/less/logs`.
-- **`boundless` cannot reach Bound:** Configure the Bound server URL through the client configuration used by `boundless`.
-- **Workspace actions are unavailable:** Review the editor's tool permissions and approve file or shell access when prompted.
-
 For more detail, see [Use the `boundless` terminal client](/bound/interfaces/boundless/), [security boundaries](/bound/concepts/security-boundaries/), and [`boundless` CLI options](/bound/operations/cli/#boundless).

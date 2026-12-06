@@ -68,22 +68,10 @@ To copy a user ID, enable **Developer Mode** in Discord settings, then right-cli
    bound service restart
    ```
 
-   If Bound isn't running as a service, stop it and run `bound start` again.
+   If Bound isn't running as a service, stop it and run `bound start` again. An invalid or reset bot token logs `Failed to setup Discord server` at startup and prevents the connector from registering.
 
 2. In any web UI thread, ask the agent to list Discord channels. The agent calls `discord_list_channels`, which returns DM channels and the visible text channels of each server the bot has joined.
 3. Ask the agent to attach a channel or DM using the `connector` tool (`attach` action). Attaching creates a connector binding and a task that handles incoming messages.
 4. Send a message in the bound channel or DM. The agent replies there.
 
 To inspect or detach bindings, open **Connections > Connector bindings** in the [web UI](/bound/interfaces/web-ui/#connections). The [agent system](/bound/concepts/agent-system/) page explains how bound tasks handle events.
-
-## Troubleshoot
-
-**The bot is online but never responds.** Confirm **Message Content Intent** is enabled in the Developer Portal, then restart Bound. Without it, message events arrive empty or not at all.
-
-**DMs are ignored.** The sender's ID is missing from `allowed_users`. Add the ID explicitly: the filter applies to every DM author.
-
-**Guild messages never arrive.** Confirm the bot can view the channel, and that the channel is attached. Run `discord_list_channels` through the agent: a channel the bot can't view is omitted.
-
-**Nothing happens on a multi-host cluster.** Only the leader host connects to Discord. Check that the token is configured on a host whose `leadership` allows it to lead, and that the host's `platforms.json` isn't set to `standby` everywhere. A standby takes over after `failover_threshold_ms` of leader silence.
-
-**Login fails at startup.** An invalid or reset token prevents the connector from registering. Check the Bound log for `Failed to setup Discord server`, then replace the token.

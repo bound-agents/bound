@@ -168,13 +168,6 @@ WebSocket fields. A larger timeout extends how long the relay waits for a respon
 
 ## Troubleshoot the cluster
 
-### A spoke doesn't appear
-
-Confirm that the hub process is running and that the configured sync port is reachable from
-the spoke. Check that each host has a unique name, the spoke's `sync.json` contains the hub's
-reachable full URL, and `keyring.json` has a matching URL/public-key entry. Then run
-`boundctl sync-status` again.
-
 ### A host is missing synchronized data
 
 Run `boundctl sync-status`, then `boundctl consistency-check`. Use `bound start --reseed`
@@ -187,11 +180,6 @@ A spoke's hub session can wedge partway: the connection stays open but the hub s
 changes, so other hosts' heartbeats stop arriving and they age into offline on that spoke. The
 spoke redials on its own after a few stalled backfills. To recover at once, run
 `boundctl sync-reconnect` on the spoke; it cycles the hub connection without restarting the daemon.
-
-### A model doesn't appear under a host
-
-Confirm that the host was initialized with the intended backend and that the host appears
-online in **Network**.
 
 ## Related concepts
 
