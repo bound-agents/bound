@@ -72,6 +72,7 @@ import {
 	catchError,
 	EMPTY,
 	exhaustMap,
+	filter,
 	from,
 	interval,
 	merge,
@@ -134,6 +135,29 @@ import { reconcileStaleWebhookIntake } from "./webhook-intake-reconciler.js";
 const DEFAULT_POLL_INTERVAL_MS = 500;
 const IDEMPOTENCY_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DURABLE_RELAY_MAX_ATTEMPTS = DURABLE_WORK_MAX_ATTEMPTS;
+
+/**
+ * Cheap control/status kinds served by their own durable lane (#455). The main
+ * lane awaits each handler in turn, so a slow synchronous handler (`tool_call`,
+ * `platform_request`, `resource_read`, `mcp_app_proxy`) would otherwise hold a
+ * `route_health` probe or a `cancel` behind it until the requester's wait
+ * expires. The two lanes claim disjoint kinds, so the per-kind token-fenced
+ * claim → dispatch → ack sequence is unchanged.
+ */
+const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
+	"route_health",
+	"cancel",
+	"oauth_callback_listen",
+]);
+
+const isControlLaneKind = (kind: string): boolean => CONTROL_LANE_KINDS.has(kind);
+const isMainLaneKind = (kind: string): boolean => !CONTROL_LANE_KINDS.has(kind);
+
+/** Whether a `relay:inbox` wakeup names a request the relay consumer could claim. */
+function isRelayRequestWake(kind: string): boolean {
+	const meta = RELAY_KIND_REGISTRY[kind as keyof typeof RELAY_KIND_REGISTRY];
+	return meta?.dispatch !== "response";
+}
 
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider.js";
 /** Allow event handlers to claim pre-existing durable intake after daemon startup. */
@@ -462,26 +486,36 @@ export class RelayProcessor {
 	): { stop: () => void } {
 		const sub = new Subscription();
 
-		// Main processing tick: interval + event-driven wakeup
+		// Durable lanes: interval + event-driven wakeup. `relay:inbox` fires when
+		// the transport lands a row for this host, so incoming work is claimed
+		// without waiting out the poll interval. Response kinds (stream chunks,
+		// results) wake their awaiters, not this consumer, so they are filtered out.
 		const tick$ = scheduler ? interval(pollIntervalMs, scheduler) : interval(pollIntervalMs);
-
-		const wakeup$ = fromEventBus(this.eventBus, "relay:outbox-written");
-
-		const process$ = merge(tick$, wakeup$).pipe(
-			exhaustMap(() =>
-				from(
-					(async () => {
-						await this.processPendingDurableWork();
-						this.pruneIdempotencyCache();
-					})(),
-				).pipe(
-					catchError((error) => {
-						this.logger.error("Relay processor tick failed", { error });
-						return EMPTY;
-					}),
-				),
-			),
+		const inbox$ = fromEventBus(this.eventBus, "relay:inbox").pipe(
+			filter((event) => isRelayRequestWake(event.kind)),
 		);
+
+		// Each lane is serial within itself (exhaustMap) but independent of the
+		// other, so a slow main-lane handler cannot stall a control-lane kind.
+		const lane$ = (name: string, includeKind: (kind: string) => boolean, afterPass?: () => void) =>
+			merge(tick$, inbox$.pipe(filter((event) => includeKind(event.kind)))).pipe(
+				exhaustMap(() =>
+					from(
+						(async () => {
+							await this.processPendingDurableWork(includeKind);
+							afterPass?.();
+						})(),
+					).pipe(
+						catchError((error) => {
+							this.logger.error("Relay processor tick failed", { error, lane: name });
+							return EMPTY;
+						}),
+					),
+				),
+			);
+
+		const process$ = lane$("main", isMainLaneKind, () => this.pruneIdempotencyCache());
+		const control$ = lane$("control", isControlLaneKind);
 
 		// Separate prune interval (~every 60s)
 		const pruneInterval$ = scheduler ? interval(60_000, scheduler) : interval(60_000);
@@ -548,6 +582,7 @@ export class RelayProcessor {
 		);
 
 		sub.add(process$.subscribe());
+		sub.add(control$.subscribe());
 		sub.add(prune$.subscribe());
 
 		return {
@@ -568,11 +603,15 @@ export class RelayProcessor {
 
 	/**
 	 * Durable-work relay consumer lane. The registry supplies the eligible relay
-	 * kinds; rows remain local workspool entries until their handler outcome is
-	 * durably acknowledged.
+	 * kinds; `includeKind` narrows them to one lane's share (see
+	 * {@link CONTROL_LANE_KINDS}). Rows remain local workspool entries until their
+	 * handler outcome is durably acknowledged.
 	 */
-	private async processPendingDurableWork(): Promise<void> {
+	private async processPendingDurableWork(
+		includeKind: (kind: string) => boolean = () => true,
+	): Promise<void> {
 		for (const registration of DURABLE_WORK_REGISTRY) {
+			if (!includeKind(registration.kind)) continue;
 			const relayKind = RELAY_KIND_REGISTRY[registration.kind as keyof typeof RELAY_KIND_REGISTRY];
 			if (registration.consumer !== "relay" || !relayKind || relayKind.dispatch === "response")
 				continue;

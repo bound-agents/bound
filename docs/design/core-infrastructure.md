@@ -207,12 +207,12 @@ interface EventMap {
     reason: string;
   };
   "changelog:written":     { hlc: string; tableName: string; siteId: string };
-  "relay:outbox-written":  { id: string; target_site_id: string };
+  "durable_work:written":  { id: string; target_site_id: string };
   "relay:inbox":           { ref_id?: string; stream_id?: string; kind: RelayKind };
 }
 ```
 
-`"message:broadcast"` is emitted after a local agent loop run to push the new assistant message to WebSocket clients without re-triggering the agent loop handler. `"status:forward"` carries delegated loop state from remote hosts. `"connector:event"` wakes the scheduler's bound event task when a platform connector delivers a buffered event batch or a webhook arrives (the `/webhook/:name` handler emits it after writing the `webhook_intake` inbox row). `"changelog:written"`, `"relay:outbox-written"`, and `"relay:inbox"` wake the sync and relay subsystems when new work is appended.
+`"message:broadcast"` is emitted after a local agent loop run to push the new assistant message to WebSocket clients without re-triggering the agent loop handler. `"status:forward"` carries delegated loop state from remote hosts. `"connector:event"` wakes the scheduler's bound event task when a platform connector delivers a buffered event batch or a webhook arrives (the `/webhook/:name` handler emits it after writing the `webhook_intake` inbox row). `"changelog:written"` and `"durable_work:written"` wake the sync transport when new work is appended; `"relay:inbox"` wakes the relay processor's durable consumer lanes when the transport lands a request row for this host.
 
 To add a new event to the system, add an entry to this interface. The `TypedEventEmitter` class (below) enforces the payload type at every call site.
 

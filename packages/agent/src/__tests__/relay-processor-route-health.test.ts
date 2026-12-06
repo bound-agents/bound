@@ -201,6 +201,97 @@ describe("RelayProcessor route_health (peer snapshot)", () => {
 	});
 });
 
+describe("RelayProcessor durable lanes (#455)", () => {
+	function responseKind(id: string): string | undefined {
+		return readDurableResponseByRefId(db, id, SITE)?.kind;
+	}
+
+	it("relay:inbox wakes the processor without waiting for the poll interval", async () => {
+		const bus = eventBus();
+		const processor = new RelayProcessor(db, SITE, new Map(), null, logger, bus);
+		// A poll interval far beyond the test window: only the wakeup can drive a pass.
+		const handle = processor.start(60_000);
+		try {
+			const id = insertWork("route_health", {});
+			await Bun.sleep(50);
+			expect(responseKind(id)).toBeUndefined();
+			const wokenAt = Date.now();
+			bus.emit("relay:inbox", { ref_id: id, kind: "route_health" });
+			await waitFor(() => responseKind(id) === "result", {
+				timeoutMs: 400,
+				message: "relay:inbox did not wake the processor",
+			});
+			expect(Date.now() - wokenAt).toBeLessThan(400);
+		} finally {
+			handle.stop();
+		}
+	});
+
+	it("a response-kind relay:inbox event does not drive a consumer pass", async () => {
+		const bus = eventBus();
+		const processor = new RelayProcessor(db, SITE, new Map(), null, logger, bus);
+		const handle = processor.start(60_000);
+		try {
+			const id = insertWork("route_health", {});
+			bus.emit("relay:inbox", { stream_id: "s-1", kind: "stream_chunk" });
+			await Bun.sleep(100);
+			expect(responseKind(id)).toBeUndefined();
+		} finally {
+			handle.stop();
+		}
+	});
+
+	it("route_health completes while a slow platform_request handler is in flight", async () => {
+		const bus = eventBus();
+		const processor = new RelayProcessor(db, SITE, new Map(), null, logger, bus);
+		let releaseSlow: () => void = () => {};
+		let slowStarted = false;
+		const slowClient = {
+			request: () => {
+				slowStarted = true;
+				return new Promise((resolve) => {
+					releaseSlow = () => resolve({ ok: true });
+				});
+			},
+		};
+		processor.setPlatformMcpRegistry({ getClient: () => slowClient } as never);
+		const slowId = insertWork("platform_request", {
+			server_name: "discord",
+			method: "tools/call",
+			params: {},
+		});
+		const handle = processor.start(10);
+		try {
+			await waitFor(() => slowStarted, { message: "slow platform_request never started" });
+			const healthId = insertWork("route_health", {});
+			bus.emit("relay:inbox", { ref_id: healthId, kind: "route_health" });
+			await waitFor(() => responseKind(healthId) === "result", {
+				timeoutMs: 500,
+				message: "route_health stalled behind the slow platform_request",
+			});
+			expect(responseKind(slowId)).toBeUndefined();
+			releaseSlow();
+			await waitFor(() => responseKind(slowId) === "result", {
+				message: "slow platform_request never completed after release",
+			});
+		} finally {
+			releaseSlow();
+			handle.stop();
+		}
+	});
+
+	it("stop() unsubscribes both lanes from relay:inbox", async () => {
+		const bus = eventBus();
+		const processor = new RelayProcessor(db, SITE, new Map(), null, logger, bus);
+		const handle = processor.start(60_000);
+		handle.stop();
+		const id = insertWork("route_health", {});
+		bus.emit("relay:inbox", { ref_id: id, kind: "route_health" });
+		await Bun.sleep(100);
+		expect(responseKind(id)).toBeUndefined();
+	});
+});
+
 describe("RelayProcessor relayed inference records executor route health", () => {
 	it("a completed relayed stream restores a backed-off route to healthy", async () => {
 		const router = routerWith(new ScriptedBackend("ok"));
