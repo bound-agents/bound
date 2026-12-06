@@ -87,6 +87,9 @@ jobs:
       - name: Validate outbox invariants
         run: bun run scripts/validate-outbox-invariant.ts
 
+      - name: Validate no local home paths
+        run: bun run scripts/validate-no-local-paths.ts
+
       - name: Knip dead-code gate
         run: bun run knip
 
