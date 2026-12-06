@@ -89,11 +89,7 @@ After the browser sign-in completes, replace `config/model_backends.js` with:
 ```js
 export default {
   backends: [
-    {
-      id: "chatgpt",
-      provider: "chatgpt-oauth",
-      model: "gpt-5.4",
-    },
+    { id: "chatgpt", provider: "chatgpt-oauth" },
   ],
   default: "chatgpt",
 };
@@ -114,12 +110,7 @@ Approve the device code in the browser, then replace `config/model_backends.js` 
 ```js
 export default {
   backends: [
-    {
-      id: "copilot",
-      provider: "github-copilot",
-      model: "auto",
-      context_window: 128000,
-    },
+    { id: "copilot", provider: "github-copilot" },
   ],
   default: "copilot",
 };
