@@ -27,7 +27,27 @@ export interface RouteSupply {
 	health_source: "local" | "remote" | null;
 	/** Epoch-ms (this host's clock) when the health observation was taken, or null. */
 	health_observed_at: number | null;
+	/** Why `health` is `unknown`; null whenever health is known. */
+	health_unknown_reason: RouteHealthUnknownReason | null;
 }
+
+/**
+ * Why a route's health reads `unknown`:
+ * - `no_local_backend`: a local route this host's router does not serve.
+ * - `peer_health_unavailable`: this host cannot ask peers for health.
+ * - `heartbeat_stale`: the serving peer's heartbeat is stale; its snapshot was dropped.
+ * - `no_snapshot_yet`: no snapshot from the serving peer has arrived yet.
+ * - `fetch_failed` / `fetch_timed_out`: the last request to the peer failed or timed out.
+ * - `route_not_in_snapshot`: the peer answered but did not report this route.
+ */
+export type RouteHealthUnknownReason =
+	| "no_local_backend"
+	| "peer_health_unavailable"
+	| "heartbeat_stale"
+	| "no_snapshot_yet"
+	| "fetch_failed"
+	| "fetch_timed_out"
+	| "route_not_in_snapshot";
 
 /**
  * The precedence tier a route's advertised display name came from. A route that
@@ -151,6 +171,7 @@ export function collectSupply(db: Database): Map<string, RouteSupply[]> {
 				next_trial_at: null,
 				health_source: null,
 				health_observed_at: null,
+				health_unknown_reason: null,
 			});
 			byModel.set(logical, list);
 		}

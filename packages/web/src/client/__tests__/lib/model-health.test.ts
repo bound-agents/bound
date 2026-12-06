@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { HEALTH_STATE_LABELS, modelHealthState, routeHealthLabel } from "../../lib/model-health";
+import {
+	HEALTH_STATE_LABELS,
+	modelHealthState,
+	routeHealthDetail,
+	routeHealthLabel,
+} from "../../lib/model-health";
 
 describe("model-health", () => {
 	it("classifies model state", () => {
@@ -16,5 +21,34 @@ describe("model-health", () => {
 		expect(routeHealthLabel({ drained: false, health: "backoff", next_trial_at: 120_000 }, 0)).toBe(
 			"Backing off, retrying in 2m",
 		);
+	});
+});
+
+describe("routeHealthDetail", () => {
+	it("appends the unknown reason, or the age of a peer report", () => {
+		expect(
+			routeHealthDetail(
+				{ drained: false, health: "unknown", health_unknown_reason: "heartbeat_stale" },
+				0,
+			),
+		).toBe("Unknown (host heartbeat is stale)");
+		expect(
+			routeHealthDetail(
+				{
+					drained: false,
+					health: "healthy",
+					health_source: "remote",
+					health_observed_at: 0,
+				},
+				120_000,
+			),
+		).toBe("Healthy (reported 2m ago)");
+		expect(routeHealthDetail({ drained: false, health: "unknown" }, 0)).toBe("Unknown");
+		expect(
+			routeHealthDetail(
+				{ drained: false, health: "healthy", health_source: "local", health_observed_at: 0 },
+				120_000,
+			),
+		).toBe("Healthy");
 	});
 });

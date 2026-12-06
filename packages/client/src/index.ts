@@ -56,6 +56,7 @@ export type {
 	OAuthSessionStatus,
 	RedactMessageResult,
 	RedactThreadResult,
+	RouteHealthUnknownReason,
 	RouteSupplyInfo,
 	RoutingModelsResponse,
 	RssFeedListEntry,

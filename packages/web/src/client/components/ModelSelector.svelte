@@ -3,7 +3,7 @@
 	import { Cpu } from "lucide-svelte";
 	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
-	import { type ModelHealthState, modelHealthState, routeHealthLabel } from "../lib/model-health";
+	import { type ModelHealthState, modelHealthState, routeHealthDetail } from "../lib/model-health";
 	import {
 		buildModelOptions,
 		logicalModelFor,
@@ -163,7 +163,7 @@
 	}
 
 	function healthText(r: RouteSupplyInfo): string {
-		return routeHealthLabel(r);
+		return routeHealthDetail(r, Date.now());
 	}
 
 	function routeLine(r: RouteSupplyInfo): string {

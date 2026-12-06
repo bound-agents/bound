@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { ModelRouter } from "@bound/llm";
 import type { MountableFs } from "@bound/sandbox";
-import type { McpConfig, StatusForwardPayload, TypedEventEmitter } from "@bound/shared";
+import type { Logger, McpConfig, StatusForwardPayload, TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
 import type {
 	EmitToolCancel,
@@ -37,6 +37,8 @@ import { createWebhooksRoutes } from "./webhooks";
 export type { ModelsConfig };
 
 export interface RoutesConfig {
+	/** Route-level warnings (peer route_health fetch failures). Absent → silent. */
+	logger?: Logger;
 	modelsConfig?: ModelsConfig | (() => ModelsConfig | undefined);
 	/**
 	 * Per-backend pricing snapshot. Forwarded to the metrics route to
@@ -229,6 +231,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		),
 		routing: createRoutingRoutes(db, siteId, modelRouter ?? null, {
 			relayRouteHealth: config.relayRouteHealth,
+			logger: config.logger,
 		}),
 		oauthProviders: createOAuthProvidersRoutes(
 			config.oauthProviders

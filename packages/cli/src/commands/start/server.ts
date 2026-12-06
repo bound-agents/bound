@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentLoopConfig, ClientToolResolver } from "@bound/agent";
 import {
 	awaitPlatformRequestResponse,
+	createLateResponseTracker,
 	extractInboundTurnContext,
 	generateThreadTitle,
 	getClientSessions,
@@ -225,6 +226,9 @@ export function createMcpAppProxyRelay(
 	};
 }
 
+/** How long a `route_health` request stays answerable after its foreground wait. */
+const ROUTE_HEALTH_LATE_REPLY_WINDOW_MS = 60_000;
+
 /**
  * Build the cross-host route-health snapshot reader for Settings › Models and
  * the model picker. Asks `targetSiteId` for its own RouteHealth snapshot over the
@@ -233,25 +237,60 @@ export function createMcpAppProxyRelay(
  * `timeoutMs`. Throws on a routing error (target not `work_spool_capable`),
  * a remote error, a malformed snapshot, or expiry — the caller maps every throw
  * to `unknown`, never to a provider failure.
+ *
+ * A reply that lands after `timeoutMs` is still claimed: the request id stays
+ * tracked for `lateReplyWindowMs` from dispatch (the request's TTL), and a late
+ * reply is consumed, validated, and handed to `onLateReply`. Without this, the
+ * reply would sit pending in durable_work until it expired.
  */
 export function createRouteHealthRelay(
 	deps: Pick<AppContext, "db" | "siteId" | "optionalConfig">,
-): (targetSiteId: string, timeoutMs: number) => Promise<RouteHealthSnapshot> {
-	return async (targetSiteId, timeoutMs) => {
+	options: { lateReplyWindowMs?: number; latePollIntervalMs?: number } = {},
+): (
+	targetSiteId: string,
+	timeoutMs: number,
+	requestOptions?: { onLateReply?: (snapshot: RouteHealthSnapshot) => void },
+) => Promise<RouteHealthSnapshot> {
+	const lateReplyWindowMs = options.lateReplyWindowMs ?? ROUTE_HEALTH_LATE_REPLY_WINDOW_MS;
+	const lateReplies = createLateResponseTracker(
+		{ db: deps.db, siteId: deps.siteId },
+		{ pollIntervalMs: options.latePollIntervalMs },
+	);
+	return async (targetSiteId, timeoutMs, requestOptions) => {
+		const dispatchedAt = Date.now();
+		const onLateReply = requestOptions?.onLateReply;
 		const routed = routeRelayRequest(deps.db, {
 			targetSiteId,
 			sourceSiteId: deps.siteId,
 			kind: "route_health",
 			payload: JSON.stringify({}),
-			timeoutMs,
+			// The request stays answerable for the late-reply window when a late
+			// reply has a consumer; otherwise it lives only as long as the wait.
+			timeoutMs: onLateReply ? Math.max(timeoutMs, lateReplyWindowMs) : timeoutMs,
 			topologyRole: resolveTopologyRole(deps.optionalConfig),
 		});
 		if (routed.path === "error") throw new Error(routed.reason);
-		const raw = await awaitPlatformRequestResponse(
-			{ db: deps.db, siteId: deps.siteId },
-			routed.id,
-			{ deadline: Date.now() + timeoutMs, targetSiteId, pollIntervalMs: 50 },
-		);
+		let raw: unknown;
+		try {
+			raw = await awaitPlatformRequestResponse({ db: deps.db, siteId: deps.siteId }, routed.id, {
+				deadline: dispatchedAt + timeoutMs,
+				targetSiteId,
+				pollIntervalMs: 50,
+			});
+		} catch (error) {
+			const timedOut = error instanceof Error && error.message.startsWith("Timeout waiting");
+			if (timedOut && onLateReply) {
+				lateReplies.track(routed.id, {
+					deadline: dispatchedAt + Math.max(timeoutMs, lateReplyWindowMs),
+					onSettled: (outcome) => {
+						if (!outcome.ok) return;
+						const parsed = routeHealthSnapshotSchema.safeParse(outcome.value);
+						if (parsed.success) onLateReply(parsed.data);
+					},
+				});
+			}
+			throw error;
+		}
 		const parsed = routeHealthSnapshotSchema.safeParse(raw);
 		if (!parsed.success) {
 			throw new Error(
@@ -569,6 +608,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			relayMcpAppProxy: createMcpAppProxyRelay(appContext),
 			// Settings › Models / model picker: read peers' own route-health snapshots.
 			relayRouteHealth: createRouteHealthRelay(appContext),
+			logger: appContext.logger,
 			// Relayed /v1/responses inference honors sync.relay.inference_timeout_ms.
 			inferenceTimeoutMs: resolveRelayConfig(readSyncConfig(appContext.optionalConfig))
 				.inference_timeout_ms,

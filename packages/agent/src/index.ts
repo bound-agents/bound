@@ -83,7 +83,12 @@ export {
 	scheduleRateLimitResume,
 } from "./rate-limit-park";
 export { redactMessage, redactThread } from "./redaction";
-export { awaitPlatformRequestResponse } from "./relay-await-helpers.js";
+export {
+	awaitPlatformRequestResponse,
+	createLateResponseTracker,
+	type LateResponseTracker,
+	type ScalarResponseOutcome,
+} from "./relay-await-helpers.js";
 export { createRelayInferenceStream } from "./relay-inference-stream.js";
 export type { ClientToolResolver, OAuthCallbackConsumer } from "./relay-processor";
 export { RelayProcessor } from "./relay-processor";

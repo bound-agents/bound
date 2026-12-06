@@ -12,10 +12,14 @@
  * the authenticated `route_health` durable-work kind ({@link RelayRouteHealth}).
  * Remote snapshots are observational only: they are cached in memory here for
  * display, never written to the circuit breaker, routing preferences, or
- * `hosts.models`. A route reports `"unknown"` when no fresh observation exists —
- * the peer is not live, did not answer in time, does not report that route, or
- * its last answer is older than the snapshot age limit. A fresh heartbeat never
- * stands in for an observation.
+ * `hosts.models`. Pages are served stale-while-revalidate: a cached peer
+ * snapshot is returned immediately and refreshed in the background, and only a
+ * cold peer (no snapshot yet) holds the response for a bounded wait. A snapshot
+ * stays on display, with its `health_observed_at` age, for as long as the
+ * peer's heartbeat is fresh; a stale heartbeat drops it. A late `route_health`
+ * reply is still consumed and cached. Every `"unknown"` route carries a
+ * `health_unknown_reason` saying why. A fresh heartbeat never stands in for an
+ * observation.
  *
  * All preference writes go through the change-log outbox (invariant #1): the
  * three tables are synced LWW, so an edit on any host propagates cluster-wide.
@@ -46,6 +50,7 @@ import { type ModelRouter, normalizeModelKey } from "@bound/llm";
 import {
 	isReasoningEffortLevel,
 	isValidModelRoleName,
+	type Logger,
 	type ModelFallbackPolicy,
 	parseClusterEffortConfig,
 	REASONING_EFFORT_LEVELS,
@@ -59,6 +64,7 @@ import { Hono } from "hono";
 import {
 	collectSupply,
 	disambiguateDisplayNames,
+	type RouteHealthUnknownReason,
 	type RouteSupply,
 	resolveModelDisplayName,
 } from "../lib/model-supply";
@@ -198,10 +204,13 @@ function localHealth(
  * Ask `targetSiteId` for its own route-health snapshot, bounded by `timeoutMs`.
  * Wired from the CLI start path over the `route_health` durable-work kind.
  * Throws on any failure; the caller reports the peer's routes as `unknown`.
+ * When the foreground wait expires, a reply that still lands within the
+ * request's TTL is handed to `onLateReply` instead of being left pending.
  */
 export type RelayRouteHealth = (
 	targetSiteId: string,
 	timeoutMs: number,
+	options?: { onLateReply?: (snapshot: RouteHealthSnapshot) => void },
 ) => Promise<RouteHealthSnapshot>;
 
 export interface RoutingRoutesOptions {
@@ -211,22 +220,25 @@ export interface RoutingRoutesOptions {
 	clock?: () => number;
 	/** Per-peer request bound. */
 	remoteTimeoutMs?: number;
-	/** A snapshot younger than this is reused instead of asking the peer again. */
+	/** A peer is asked again at most once per this window, measured from the last attempt. */
 	snapshotReuseMs?: number;
-	/** A snapshot older than this is discarded; its routes report `unknown`. */
-	snapshotMaxAgeMs?: number;
-	/** Peers whose heartbeat is older than this are not asked (they cannot answer). */
+	/**
+	 * Peers whose heartbeat is older than this are not asked (they cannot
+	 * answer), and their cached snapshot is dropped.
+	 */
 	hostLivenessMs?: number;
+	/** Peer fetch failures are logged here (once per retry window per peer). */
+	logger?: Logger;
 }
 
 /** Default per-peer request bound for a routing snapshot. */
 const REMOTE_HEALTH_TIMEOUT_MS = 4_000;
-/** Default reuse window for a peer snapshot. */
+/** Default retry window for a peer snapshot. */
 const REMOTE_HEALTH_REUSE_MS = 15_000;
-/** Default maximum age of a peer snapshot before its routes read `unknown`. */
-const REMOTE_HEALTH_MAX_AGE_MS = 60_000;
 /** Matches the relay router's liveness threshold (spec R-RT8). */
 const REMOTE_HEALTH_HOST_LIVENESS_MS = 5 * 60_000;
+/** Slack on top of the relay's own bound before the cache stops waiting. */
+const REMOTE_HEALTH_WAIT_SLACK_MS = 250;
 
 interface ObservedRouteHealth {
 	health: "healthy" | "backoff" | "half_open";
@@ -236,19 +248,50 @@ interface ObservedRouteHealth {
 interface PeerObservation {
 	/** Receipt time on THIS host's clock. */
 	observedAt: number;
+	/** When the request that produced this observation was sent (this host's clock). */
+	requestedAt: number;
 	routes: Map<string, ObservedRouteHealth>;
+}
+
+interface PeerFailure {
+	reason: "fetch_failed" | "fetch_timed_out";
+	error: string;
+}
+
+/** What the cache knows about one live peer. */
+interface PeerView {
+	observation: PeerObservation | null;
+	/** The last attempt's failure, cleared by the next successful observation. */
+	failure: PeerFailure | null;
+}
+
+const WAIT_TIMEOUT_MESSAGE = "route_health timeout";
+
+function classifyFailure(error: unknown): PeerFailure {
+	const message = error instanceof Error ? error.message : String(error);
+	return {
+		reason: /timeout/i.test(message) ? "fetch_timed_out" : "fetch_failed",
+		error: message,
+	};
 }
 
 /**
  * In-memory, display-only cache of peer route-health snapshots. One request per
  * peer is in flight at a time; concurrent page loads share it. A peer is asked
  * at most once per `reuseMs`, measured from the last attempt whether it
- * succeeded, failed, or timed out, so an unreachable peer costs one relay per
- * window rather than one per page load. Failures keep the previous observation,
- * which still ages out at `maxAgeMs`.
+ * succeeded, failed, or timed out, so an unreachable peer costs one relay (and
+ * one log line) per window rather than one per page load.
+ *
+ * Reads are stale-while-revalidate: a peer with a cached snapshot is served from
+ * it at once while a refresh runs in the background; only a peer with no
+ * snapshot holds the read, bounded by the request timeout. A failed refresh
+ * keeps the previous snapshot. Snapshots do not age out here — the caller drops
+ * a peer whose heartbeat went stale via {@link forget}. A reply that arrives
+ * after the wait is recorded unless a newer request already produced one.
  */
 class PeerHealthCache {
 	private observations = new Map<string, PeerObservation>();
+	private failures = new Map<string, PeerFailure>();
 	private lastAttemptAt = new Map<string, number>();
 	private inflight = new Map<string, Promise<void>>();
 
@@ -257,62 +300,93 @@ class PeerHealthCache {
 		private clock: () => number,
 		private timeoutMs: number,
 		private reuseMs: number,
-		private maxAgeMs: number,
+		private logger?: Logger,
 	) {}
 
-	async collect(siteIds: Iterable<string>): Promise<Map<string, PeerObservation>> {
+	async collect(siteIds: Iterable<string>): Promise<Map<string, PeerView>> {
 		const ids = [...siteIds];
 		const pending: Promise<void>[] = [];
 		for (const id of ids) {
+			const cached = this.observations.has(id);
 			const existing = this.inflight.get(id);
 			if (existing) {
-				pending.push(existing);
+				if (!cached) pending.push(existing);
 				continue;
 			}
 			const attemptedAt = this.lastAttemptAt.get(id);
 			if (attemptedAt !== undefined && this.clock() - attemptedAt < this.reuseMs) continue;
-			pending.push(this.refresh(id));
+			const run = this.refresh(id);
+			// Cached → revalidate in the background; cold → bounded wait.
+			if (!cached) pending.push(run);
 		}
 		await Promise.all(pending);
-		const now = this.clock();
-		const out = new Map<string, PeerObservation>();
+		const out = new Map<string, PeerView>();
 		for (const id of ids) {
-			const obs = this.observations.get(id);
-			if (obs && now - obs.observedAt <= this.maxAgeMs) out.set(id, obs);
+			out.set(id, {
+				observation: this.observations.get(id) ?? null,
+				failure: this.failures.get(id) ?? null,
+			});
 		}
 		return out;
+	}
+
+	/** Drop everything known about a peer (its heartbeat went stale). */
+	forget(siteId: string): void {
+		this.observations.delete(siteId);
+		this.failures.delete(siteId);
+		this.lastAttemptAt.delete(siteId);
+	}
+
+	/** Store a snapshot unless a newer request already produced an observation. */
+	private record(siteId: string, requestedAt: number, snapshot: RouteHealthSnapshot): void {
+		const existing = this.observations.get(siteId);
+		if (existing && existing.requestedAt > requestedAt) return;
+		const observedAt = this.clock();
+		const routes = new Map<string, ObservedRouteHealth>();
+		for (const r of snapshot.routes) {
+			routes.set(r.route_id, {
+				health: r.status,
+				next_trial_at:
+					r.status === "backoff" && r.next_trial_in_ms !== null
+						? observedAt + r.next_trial_in_ms
+						: null,
+			});
+		}
+		this.observations.set(siteId, { observedAt, requestedAt, routes });
+		this.failures.delete(siteId);
 	}
 
 	private refresh(siteId: string): Promise<void> {
 		const existing = this.inflight.get(siteId);
 		if (existing) return existing;
-		this.lastAttemptAt.set(siteId, this.clock());
+		const requestedAt = this.clock();
+		this.lastAttemptAt.set(siteId, requestedAt);
 		const run = (async () => {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			try {
 				const snapshot = await Promise.race([
-					this.relay(siteId, this.timeoutMs),
+					this.relay(siteId, this.timeoutMs, {
+						onLateReply: (late) => this.record(siteId, requestedAt, late),
+					}),
 					new Promise<never>((_, reject) => {
 						timer = setTimeout(
-							() => reject(new Error("route_health timeout")),
-							this.timeoutMs + 250,
+							() => reject(new Error(WAIT_TIMEOUT_MESSAGE)),
+							this.timeoutMs + REMOTE_HEALTH_WAIT_SLACK_MS,
 						);
 					}),
 				]);
-				const observedAt = this.clock();
-				const routes = new Map<string, ObservedRouteHealth>();
-				for (const r of snapshot.routes) {
-					routes.set(r.route_id, {
-						health: r.status,
-						next_trial_at:
-							r.status === "backoff" && r.next_trial_in_ms !== null
-								? observedAt + r.next_trial_in_ms
-								: null,
-					});
-				}
-				this.observations.set(siteId, { observedAt, routes });
-			} catch {
-				// Unavailable peer: keep the previous observation; it ages out on its own.
+				this.record(siteId, requestedAt, snapshot);
+			} catch (error) {
+				// Unavailable peer: keep the previous observation and say why.
+				const failure = classifyFailure(error);
+				this.failures.set(siteId, failure);
+				this.logger?.warn("[routing] peer route_health fetch failed", {
+					peerSiteId: siteId,
+					timeoutMs: this.timeoutMs,
+					reason: failure.reason,
+					error: failure.error,
+					servingCachedSnapshot: this.observations.has(siteId),
+				});
 			} finally {
 				if (timer) clearTimeout(timer);
 				this.inflight.delete(siteId);
@@ -337,25 +411,69 @@ export function createRoutingRoutes(
 				clock,
 				options.remoteTimeoutMs ?? REMOTE_HEALTH_TIMEOUT_MS,
 				options.snapshotReuseMs ?? REMOTE_HEALTH_REUSE_MS,
-				options.snapshotMaxAgeMs ?? REMOTE_HEALTH_MAX_AGE_MS,
+				options.logger,
 			)
 		: null;
 
-	/** Fresh peer observations for every live remote host that advertises routes. */
+	/**
+	 * Peer views for every live remote host that advertises routes, plus the set
+	 * of advertising peers whose heartbeat is stale (their snapshots are dropped).
+	 */
 	async function collectPeerHealth(
 		supply: Map<string, RouteSupply[]>,
-	): Promise<Map<string, PeerObservation>> {
-		if (!peerHealth) return new Map();
+	): Promise<{ views: Map<string, PeerView>; stale: Set<string> }> {
+		const stale = new Set<string>();
+		if (!peerHealth) return { views: new Map(), stale };
 		const localSite = resolveSiteId();
 		const advertising = new Set<string>();
 		for (const routes of supply.values()) {
 			for (const r of routes) if (r.site_id !== localSite) advertising.add(r.site_id);
 		}
 		const now = clock();
-		const live = listHostsWithLiveness(db)
-			.filter((h) => advertising.has(h.site_id) && isHostFresh(h, now, hostLivenessMs))
-			.map((h) => h.site_id);
-		return peerHealth.collect(live);
+		const live: string[] = [];
+		for (const h of listHostsWithLiveness(db)) {
+			if (!advertising.has(h.site_id)) continue;
+			if (isHostFresh(h, now, hostLivenessMs)) live.push(h.site_id);
+			else stale.add(h.site_id);
+		}
+		for (const id of advertising) {
+			if (!live.includes(id)) stale.add(id);
+		}
+		for (const id of stale) peerHealth.forget(id);
+		return { views: await peerHealth.collect(live), stale };
+	}
+
+	/** Health fields for a remote route from the peer's cached view. */
+	function remoteHealth(
+		r: RouteSupply,
+		peers: { views: Map<string, PeerView>; stale: Set<string> },
+	): Pick<
+		RouteSupply,
+		"health" | "next_trial_at" | "health_source" | "health_observed_at" | "health_unknown_reason"
+	> {
+		const unknown = (reason: RouteHealthUnknownReason) => ({
+			health: "unknown" as const,
+			next_trial_at: null,
+			health_source: null,
+			health_observed_at: null,
+			health_unknown_reason: reason,
+		});
+		if (!peerHealth) return unknown("peer_health_unavailable");
+		if (peers.stale.has(r.site_id)) return unknown("heartbeat_stale");
+		const view = peers.views.get(r.site_id);
+		const observation = view?.observation;
+		if (observation) {
+			const observed = observation.routes.get(r.route_id);
+			if (!observed) return unknown("route_not_in_snapshot");
+			return {
+				health: observed.health,
+				next_trial_at: observed.next_trial_at,
+				health_source: "remote",
+				health_observed_at: observation.observedAt,
+				health_unknown_reason: null,
+			};
+		}
+		return unknown(view?.failure?.reason ?? "no_snapshot_yet");
 	}
 
 	function resolveSiteId(): string {
@@ -443,24 +561,17 @@ export function createRoutingRoutes(
 						};
 						if (r.site_id === localSite) {
 							const health = localHealth(modelRouter, r.route_id);
+							const isUnknown = health.health === "unknown";
 							return {
 								...base,
 								health: health.health,
 								next_trial_at: health.next_trial_at,
-								health_source: health.health === "unknown" ? null : "local",
-								health_observed_at: health.health === "unknown" ? null : clock(),
+								health_source: isUnknown ? null : "local",
+								health_observed_at: isUnknown ? null : clock(),
+								health_unknown_reason: isUnknown ? "no_local_backend" : null,
 							};
 						}
-						const peer = peers.get(r.site_id);
-						const observed = peer?.routes.get(r.route_id);
-						if (!peer || !observed) return base;
-						return {
-							...base,
-							health: observed.health,
-							next_trial_at: observed.next_trial_at,
-							health_source: "remote",
-							health_observed_at: peer.observedAt,
-						};
+						return { ...base, ...remoteHealth(r, peers) };
 					});
 					// Order routes by the model's declared route_order; unordered routes
 					// fall to the end, local-before-remote then lexicographical by RouteId

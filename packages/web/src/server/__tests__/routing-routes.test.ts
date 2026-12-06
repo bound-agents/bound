@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
 import type { BackendCapabilities } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import { createRoutingRoutes } from "../routes/routing";
+import { createRoutingRoutes, type RelayRouteHealth } from "../routes/routing";
 
 // Exercises the Settings › Models server surface (2026-11-21-model-routing.md
 // §9.3, 2026-11-21-model-catalog.md §9). The route assembles synced routing
@@ -615,7 +615,7 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		expect(route?.health_source).toBeNull();
 	});
 
-	it("reuses a fresh snapshot, then ages a failed peer out to unknown", async () => {
+	it("reuses a fresh snapshot, then keeps serving it past 60s while the heartbeat is fresh", async () => {
 		seedMsi();
 		let now = 0;
 		let calls = 0;
@@ -623,7 +623,6 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		const app = createRoutingRoutes(db, siteId, null, {
 			clock: () => now,
 			snapshotReuseMs: 15_000,
-			snapshotMaxAgeMs: 60_000,
 			hostLivenessMs: Number.POSITIVE_INFINITY,
 			relayRouteHealth: async () => {
 				calls++;
@@ -637,11 +636,15 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		expect(calls).toBe(1);
 		fail = true;
 		now = 30_000;
-		// Refresh fails; the 30s-old observation is still within the age limit.
+		// Refresh fails in the background; the cached observation keeps serving.
 		expect((await msiRoute(app))?.health).toBe("healthy");
 		expect(calls).toBe(2);
 		now = 61_000;
-		expect((await msiRoute(app))?.health).toBe("unknown");
+		const route = await msiRoute(app);
+		expect(route?.health).toBe("healthy");
+		// The observation's age stays visible to the UI.
+		expect(route?.health_observed_at).toBe(0);
+		expect(route?.health_unknown_reason).toBeNull();
 	});
 
 	it("asks a failing peer once per retry window, starting at clock zero", async () => {
@@ -695,7 +698,7 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		expect(calls).toBe(2);
 	});
 
-	it("keeps an expired observation unknown while retries stay gated", async () => {
+	it("keeps serving a cached observation while retries stay gated", async () => {
 		seedMsi();
 		let now = 0;
 		let calls = 0;
@@ -703,7 +706,6 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		const app = createRoutingRoutes(db, siteId, null, {
 			clock: () => now,
 			snapshotReuseMs: 15_000,
-			snapshotMaxAgeMs: 60_000,
 			hostLivenessMs: Number.POSITIVE_INFINITY,
 			relayRouteHealth: async () => {
 				calls++;
@@ -714,13 +716,241 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		expect((await msiRoute(app))?.health).toBe("healthy");
 		fail = true;
 		now = 61_000;
-		expect((await msiRoute(app))?.health).toBe("unknown");
+		expect((await msiRoute(app))?.health).toBe("healthy");
 		expect(calls).toBe(2);
 		now = 70_000;
 		const route = await msiRoute(app);
-		expect(route?.health).toBe("unknown");
-		expect(route?.health_source).toBeNull();
+		expect(route?.health).toBe("healthy");
+		expect(route?.health_source).toBe("remote");
+		expect(route?.health_observed_at).toBe(0);
 		expect(calls).toBe(2);
+	});
+
+	it("serves the cached snapshot without waiting on a slow refresh", async () => {
+		seedMsi();
+		let now = 0;
+		let calls = 0;
+		const app = createRoutingRoutes(db, siteId, null, {
+			clock: () => now,
+			snapshotReuseMs: 15_000,
+			hostLivenessMs: Number.POSITIVE_INFINITY,
+			relayRouteHealth: () => {
+				calls++;
+				if (calls === 1) {
+					return Promise.resolve({
+						routes: [{ route_id: MSI_ROUTE, status: "healthy" as const, next_trial_in_ms: null }],
+					});
+				}
+				// The revalidation never answers.
+				return new Promise(() => {});
+			},
+		});
+		expect((await msiRoute(app))?.health).toBe("healthy");
+		now = 20_000;
+		const started = Date.now();
+		const route = await msiRoute(app);
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(calls).toBe(2);
+		expect(route?.health).toBe("healthy");
+		expect(route?.health_observed_at).toBe(0);
+	});
+
+	it("drops a cached snapshot once the peer's heartbeat goes stale", async () => {
+		seedMsi();
+		let calls = 0;
+		const app = createRoutingRoutes(db, siteId, null, {
+			relayRouteHealth: async () => {
+				calls++;
+				return { routes: [{ route_id: MSI_ROUTE, status: "healthy", next_trial_in_ms: null }] };
+			},
+		});
+		expect((await msiRoute(app))?.health).toBe("healthy");
+		const stale = new Date(Date.now() - 10 * 60_000).toISOString();
+		db.prepare("UPDATE hosts SET online_at = ?, modified_at = ? WHERE site_id = 'site-msi'").run(
+			stale,
+			stale,
+		);
+		const route = await msiRoute(app);
+		expect(route?.health).toBe("unknown");
+		expect(route?.health_unknown_reason).toBe("heartbeat_stale");
+		expect(calls).toBe(1);
+		// Fresh again: the dropped snapshot is not resurrected; the peer is asked anew.
+		const fresh = new Date().toISOString();
+		db.prepare("UPDATE hosts SET online_at = ?, modified_at = ? WHERE site_id = 'site-msi'").run(
+			fresh,
+			fresh,
+		);
+		expect((await msiRoute(app))?.health).toBe("healthy");
+		expect(calls).toBe(2);
+	});
+
+	it("reports a structured reason for every unknown route", async () => {
+		seedMsi();
+		const reasonFor = async (
+			relay: RelayRouteHealth | undefined,
+			extra: Record<string, unknown> = {},
+		) => {
+			const app = createRoutingRoutes(db, siteId, null, { relayRouteHealth: relay, ...extra });
+			const route = await msiRoute(app);
+			expect(route?.health).toBe("unknown");
+			expect(route?.health_source).toBeNull();
+			return route?.health_unknown_reason;
+		};
+		expect(await reasonFor(undefined)).toBe("peer_health_unavailable");
+		expect(
+			await reasonFor(async () => {
+				throw new Error("no handler for route_health");
+			}),
+		).toBe("fetch_failed");
+		expect(
+			await reasonFor(async () => {
+				throw new Error("Timeout waiting for platform_request response from site-msi");
+			}),
+		).toBe("fetch_timed_out");
+		expect(await reasonFor(() => new Promise(() => {}), { remoteTimeoutMs: 0 })).toBe(
+			"fetch_timed_out",
+		);
+		expect(await reasonFor(async () => ({ routes: [] }))).toBe("route_not_in_snapshot");
+	});
+
+	it("keeps reporting the last failure reason while retries are gated", async () => {
+		seedMsi();
+		let now = 0;
+		const app = createRoutingRoutes(db, siteId, null, {
+			clock: () => now,
+			hostLivenessMs: Number.POSITIVE_INFINITY,
+			remoteTimeoutMs: 0,
+			snapshotReuseMs: 15_000,
+			relayRouteHealth: () => new Promise(() => {}),
+		});
+		// First read times out its bounded wait; the second read is gated and
+		// keeps reporting why the route is unknown.
+		expect((await msiRoute(app))?.health_unknown_reason).toBe("fetch_timed_out");
+		now = 1_000;
+		expect((await msiRoute(app))?.health_unknown_reason).toBe("fetch_timed_out");
+	});
+
+	it("marks an unserved local route with no_local_backend", async () => {
+		seedHost(siteId, "hub", [
+			{ id: "opus", route_id: `${siteId}:anthropic:opus`, logical_model: "opus" },
+		]);
+		const route = await msiRoute(createRoutingRoutes(db, siteId, null));
+		expect(route?.health).toBe("unknown");
+		expect(route?.health_unknown_reason).toBe("no_local_backend");
+	});
+
+	it("records a late route_health reply and serves it without another round-trip", async () => {
+		seedMsi();
+		let now = 0;
+		let calls = 0;
+		let late:
+			| ((s: {
+					routes: Array<{ route_id: string; status: "healthy"; next_trial_in_ms: null }>;
+			  }) => void)
+			| undefined;
+		const app = createRoutingRoutes(db, siteId, null, {
+			clock: () => now,
+			hostLivenessMs: Number.POSITIVE_INFINITY,
+			snapshotReuseMs: 15_000,
+			relayRouteHealth: async (_site, _timeout, opts) => {
+				calls++;
+				late = opts?.onLateReply;
+				throw new Error("Timeout waiting for platform_request response from site-msi");
+			},
+		});
+		expect((await msiRoute(app))?.health_unknown_reason).toBe("fetch_timed_out");
+		expect(late).toBeDefined();
+		now = 5_000;
+		late?.({ routes: [{ route_id: MSI_ROUTE, status: "healthy", next_trial_in_ms: null }] });
+		now = 6_000;
+		const route = await msiRoute(app);
+		expect(route?.health).toBe("healthy");
+		expect(route?.health_source).toBe("remote");
+		expect(route?.health_observed_at).toBe(5_000);
+		expect(route?.health_unknown_reason).toBeNull();
+		expect(calls).toBe(1);
+	});
+
+	it("ignores a late reply when a newer request already produced an observation", async () => {
+		seedMsi();
+		let now = 0;
+		let calls = 0;
+		const lates: Array<
+			| ((s: {
+					routes: Array<{
+						route_id: string;
+						status: "healthy" | "backoff";
+						next_trial_in_ms: number | null;
+					}>;
+			  }) => void)
+			| undefined
+		> = [];
+		const app = createRoutingRoutes(db, siteId, null, {
+			clock: () => now,
+			hostLivenessMs: Number.POSITIVE_INFINITY,
+			snapshotReuseMs: 15_000,
+			relayRouteHealth: async (_site, _timeout, opts) => {
+				calls++;
+				lates.push(opts?.onLateReply);
+				if (calls === 1) throw new Error("Timeout waiting for platform_request response");
+				return { routes: [{ route_id: MSI_ROUTE, status: "healthy", next_trial_in_ms: null }] };
+			},
+		});
+		await msiRoute(app);
+		now = 15_000;
+		expect((await msiRoute(app))?.health).toBe("healthy");
+		now = 16_000;
+		// The first (older) request's reply lands after the newer one: discarded.
+		lates[0]?.({ routes: [{ route_id: MSI_ROUTE, status: "backoff", next_trial_in_ms: 1_000 }] });
+		const route = await msiRoute(app);
+		expect(route?.health).toBe("healthy");
+		expect(route?.health_observed_at).toBe(15_000);
+	});
+
+	it("logs a peer fetch failure with peer identity and reason, once per retry window", async () => {
+		seedMsi();
+		let now = 0;
+		let mode: "timeout" | "error" = "timeout";
+		const warnings: Array<{ message: string; context?: Record<string, unknown> }> = [];
+		const logger = {
+			debug() {},
+			info() {},
+			warn(message: string, context?: Record<string, unknown>) {
+				warnings.push({ message, context });
+			},
+			error() {},
+			isLevelEnabled: () => true,
+		};
+		const app = createRoutingRoutes(db, siteId, null, {
+			clock: () => now,
+			hostLivenessMs: Number.POSITIVE_INFINITY,
+			remoteTimeoutMs: 0,
+			snapshotReuseMs: 15_000,
+			logger,
+			relayRouteHealth: () =>
+				mode === "timeout"
+					? new Promise(() => {})
+					: Promise.reject(new Error("no handler for route_health")),
+		});
+		await msiRoute(app);
+		await msiRoute(app);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.context).toMatchObject({
+			peerSiteId: "site-msi",
+			timeoutMs: 0,
+			reason: "fetch_timed_out",
+			servingCachedSnapshot: false,
+		});
+		expect(String(warnings[0]?.context?.error)).toMatch(/timeout/i);
+		mode = "error";
+		now = 15_000;
+		await msiRoute(app);
+		expect(warnings).toHaveLength(2);
+		expect(warnings[1]?.context).toMatchObject({
+			peerSiteId: "site-msi",
+			reason: "fetch_failed",
+			error: "no handler for route_health",
+		});
 	});
 
 	it("tracks a peer's recovery across reads (backoff, then healthy)", async () => {
@@ -743,6 +973,10 @@ describe("GET /models — cluster-wide route health from peer snapshots", () => 
 		expect((await msiRoute(app))?.health).toBe("backoff");
 		status = "healthy";
 		now = 20_000;
+		// Stale-while-revalidate: this read serves the cached backoff and
+		// refreshes in the background; the next read sees the recovery.
+		expect((await msiRoute(app))?.health).toBe("backoff");
+		await new Promise((r) => setTimeout(r, 0));
 		const route = await msiRoute(app);
 		expect(route?.health).toBe("healthy");
 		expect(route?.next_trial_at).toBeNull();

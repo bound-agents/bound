@@ -286,10 +286,16 @@ alias names to available cluster models.
 Route health belongs to the host that serves the route. That host records the outcome of every
 call it makes to the provider, including calls it runs for other hosts, and the page shows that
 host's view. For a route on another host, the host serving the page asks it over the cluster's
-authenticated sync connection, with a 4-second limit per host. It reuses an answer for 15 seconds
-and discards it after 60 seconds. A route reads `Health not reported` when its host has not sent a
-heartbeat in 5 minutes, did not answer in time, does not list the route, or last answered more
-than 60 seconds ago. A recent heartbeat on its own never marks a route healthy, and a missing
+authenticated sync connection, with a 4-second limit per host, and asks again at most every 15
+seconds. Once a host has answered, the page shows that answer at once and refreshes it in the
+background; only the first request to a host waits, up to the 4-second limit. An answer that
+arrives after the limit is still picked up and shown on the next read. A peer's report stays on
+screen, with its age (`Healthy (reported 2m ago)`), for as long as that host's heartbeat is less
+than 5 minutes old, and is dropped when the heartbeat goes stale. A route reads `Unknown` with the
+reason in parentheses: the host's heartbeat is stale, no report has arrived yet, the last request
+failed or timed out, the host did not list the route, or no local backend serves a local route.
+Failed requests to a host are logged as warnings, at most once per 15-second retry window. A
+recent heartbeat on its own never marks a route healthy, and a missing
 answer never marks it failed. The page re-reads health every 30 seconds while open, and the model
 picker re-reads it each time it opens and every minute. These reports only drive the display:
 they never change how this host routes requests, and they are not synced. Route order, enabled

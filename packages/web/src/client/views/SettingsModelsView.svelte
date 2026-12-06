@@ -17,7 +17,7 @@
 		HEALTH_STATE_LABELS,
 		type ModelHealthState,
 		modelHealthState,
-		routeHealthLabel,
+		routeHealthDetail,
 	} from "../lib/model-health";
 	import { buildModelLabels, compareLabels } from "../lib/model-labels";
 
@@ -154,7 +154,7 @@
 
 	/** Read-only automatic health text, e.g. "Backing off, retrying in 4m". */
 	function healthText(r: RouteSupplyInfo, at: number): string {
-		return routeHealthLabel({ ...r, drained: false }, at);
+		return routeHealthDetail({ ...r, drained: false }, at);
 	}
 
 	async function run(key: string, fn: () => Promise<unknown>, failure: string): Promise<void> {

@@ -81,23 +81,118 @@ export async function awaitPlatformRequestResponse(
 	while (Date.now() < options.deadline) {
 		const entry = readDurableResponseEntry(deps.db, refId, deps.siteId);
 		if (entry) {
-			// Deliver BEFORE ack: extract the resolution/rejection, then settle().
-			// A throw path still settles first so the consumed row is retired
-			// exactly once regardless of how we exit.
-			if (entry.kind === "error") {
-				entry.settle();
-				const errPayload = JSON.parse(entry.payload) as { error?: string };
-				throw new Error(errPayload.error ?? entry.payload);
-			}
-			const parsed = parseJsonSafe(resultPayloadSchema, entry.payload, "platform_request result");
-			if (!parsed.ok) {
-				entry.settle();
-				throw new Error(`Invalid platform_request response: ${parsed.error}`);
-			}
-			entry.settle();
-			return JSON.parse(parsed.value.stdout);
+			const outcome = settleScalarResponse(entry);
+			if (!outcome.ok) throw outcome.error;
+			return outcome.value;
 		}
 		await new Promise((r) => setTimeout(r, pollIntervalMs));
 	}
 	throw new Error(`Timeout waiting for platform_request response from ${options.targetSiteId}`);
+}
+
+/** The outcome of consuming one scalar `platform_request`-shaped response. */
+export type ScalarResponseOutcome = { ok: true; value: unknown } | { ok: false; error: Error };
+
+/**
+ * Deliver then retire one claimed scalar response: extract the resolution or
+ * rejection, then `settle()` exactly once regardless of the outcome.
+ */
+function settleScalarResponse(entry: DurableResponseEntry): ScalarResponseOutcome {
+	if (entry.kind === "error") {
+		entry.settle();
+		let message = entry.payload;
+		try {
+			message = (JSON.parse(entry.payload) as { error?: string }).error ?? entry.payload;
+		} catch {
+			// Keep the raw payload as the message.
+		}
+		return { ok: false, error: new Error(message) };
+	}
+	const parsed = parseJsonSafe(resultPayloadSchema, entry.payload, "platform_request result");
+	entry.settle();
+	if (!parsed.ok) {
+		return { ok: false, error: new Error(`Invalid platform_request response: ${parsed.error}`) };
+	}
+	try {
+		return { ok: true, value: JSON.parse(parsed.value.stdout) };
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+	}
+}
+
+/**
+ * Keeps claiming scalar responses for requests whose foreground await already
+ * gave up. A tracked request is polled until its response lands (claimed, acked
+ * to `consumed`, and handed to `onSettled`) or its `deadline` passes, after
+ * which the id is forgotten; nothing outlives its deadline. One shared timer
+ * serves every tracked id and stops while the set is empty.
+ */
+export interface LateResponseTracker {
+	track(
+		refId: string,
+		options: { deadline: number; onSettled: (outcome: ScalarResponseOutcome) => void },
+	): void;
+	/** Number of ids still tracked. */
+	size(): number;
+	/** Run one poll pass now (tests and the shared timer). */
+	poll(): void;
+	stop(): void;
+}
+
+export function createLateResponseTracker(
+	deps: PlatformResponseAwaitDeps,
+	options: { pollIntervalMs?: number; now?: () => number } = {},
+): LateResponseTracker {
+	const pollIntervalMs = options.pollIntervalMs ?? 250;
+	const now = options.now ?? Date.now;
+	const tracked = new Map<
+		string,
+		{ deadline: number; onSettled: (outcome: ScalarResponseOutcome) => void }
+	>();
+	let timer: ReturnType<typeof setInterval> | undefined;
+
+	const stopTimer = () => {
+		if (timer) clearInterval(timer);
+		timer = undefined;
+	};
+
+	const poll = () => {
+		const at = now();
+		for (const [refId, entry] of tracked) {
+			let response: DurableResponseEntry | null = null;
+			try {
+				response = readDurableResponseEntry(deps.db, refId, deps.siteId);
+			} catch {
+				// A transient read failure retries on the next pass until the deadline.
+			}
+			if (response) {
+				tracked.delete(refId);
+				const outcome = settleScalarResponse(response);
+				try {
+					entry.onSettled(outcome);
+				} catch {
+					// A throwing consumer must not stall the other tracked ids.
+				}
+				continue;
+			}
+			if (at >= entry.deadline) tracked.delete(refId);
+		}
+		if (tracked.size === 0) stopTimer();
+	};
+
+	return {
+		track(refId, opts) {
+			tracked.set(refId, opts);
+			if (!timer) {
+				timer = setInterval(poll, pollIntervalMs);
+				(timer as { unref?: () => void }).unref?.();
+			}
+		},
+		size: () => tracked.size,
+		poll,
+		stop() {
+			tracked.clear();
+			stopTimer();
+		},
+	};
 }

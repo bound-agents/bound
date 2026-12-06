@@ -44,6 +44,7 @@ import {
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
 	hasPending,
+	insertDurableWork,
 	insertRow,
 	readMessageMetadata,
 } from "@bound/core";
@@ -2154,6 +2155,52 @@ describe("createRouteHealthRelay", () => {
 			.query("SELECT kind, target_site_id FROM durable_work WHERE kind = 'route_health'")
 			.get() as { kind: string; target_site_id: string } | null;
 		expect(row?.target_site_id).toBe(peer);
+	});
+
+	it("consumes a reply that lands after the foreground wait and hands it to onLateReply", async () => {
+		const peer = randomUUID();
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, online_at, modified_at, deleted, work_spool_capable) VALUES (?, 'peer', ?, ?, 0, 1)",
+			[peer, now, now],
+		);
+		const fn = createRouteHealthRelay({ db, siteId, optionalConfig: {} } as any, {
+			lateReplyWindowMs: 5_000,
+			latePollIntervalMs: 10,
+		});
+		const late: unknown[] = [];
+		await expect(fn(peer, 100, { onLateReply: (s) => late.push(s) })).rejects.toThrow(/Timeout/);
+		const req = db
+			.query("SELECT id, expires_at, created_at FROM durable_work WHERE kind = 'route_health'")
+			.get() as { id: string; expires_at: string; created_at: string };
+		// The request stays answerable for the late-reply window, not just the wait.
+		expect(Date.parse(req.expires_at) - Date.parse(req.created_at)).toBeGreaterThanOrEqual(4_900);
+		const snapshot = {
+			routes: [{ route_id: `${peer}:p:m`, status: "healthy", next_trial_in_ms: null }],
+		};
+		const responseId = `result-${req.id}`;
+		insertDurableWork(db, {
+			id: responseId,
+			target_site_id: siteId,
+			kind: "result",
+			payload: JSON.stringify({
+				stdout: JSON.stringify(snapshot),
+				stderr: "",
+				exit_code: 0,
+				execution_ms: 1,
+			}),
+			idempotency_key: `response:${req.id}`,
+			ref_id: req.id,
+			source_site: peer,
+			expires_at: new Date(Date.now() + 60_000).toISOString(),
+		});
+		const deadline = Date.now() + 2_000;
+		while (late.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+		expect(late).toEqual([snapshot]);
+		const row = db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(responseId) as {
+			claim_state: string;
+		} | null;
+		expect(row?.claim_state).toBe("consumed");
 	});
 });
 

@@ -226,8 +226,7 @@ export interface RouteSupplyInfo {
 	drained_at?: string | null;
 	/**
 	 * `healthy` | `backoff` | `half_open` as observed by the host that serves the
-	 * route, else `unknown` (no fresh observation: the host is not live, did not
-	 * answer in time, or its last snapshot aged out).
+	 * route, else `unknown` (no observation: see `health_unknown_reason`).
 	 */
 	health: "healthy" | "backoff" | "half_open" | "unknown";
 	/** Epoch-ms of the next half-open trial when `health === "backoff"`, else null. */
@@ -236,7 +235,19 @@ export interface RouteSupplyInfo {
 	health_source?: "local" | "remote" | null;
 	/** Epoch-ms when the observation was taken, on the answering server's clock. Absent on older servers. */
 	health_observed_at?: number | null;
+	/** Why `health` is `unknown`; null when known. Absent on older servers. */
+	health_unknown_reason?: RouteHealthUnknownReason | null;
 }
+
+/** Why a route's health reads `unknown` (see GET /api/routing/models). */
+export type RouteHealthUnknownReason =
+	| "no_local_backend"
+	| "peer_health_unavailable"
+	| "heartbeat_stale"
+	| "no_snapshot_yet"
+	| "fetch_failed"
+	| "fetch_timed_out"
+	| "route_not_in_snapshot";
 
 /** A dormant `route_order` entry whose RouteId is advertised nowhere. */
 export interface StaleRouteInfo {
