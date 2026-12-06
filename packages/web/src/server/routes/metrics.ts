@@ -111,15 +111,28 @@ export interface MetricsResponse {
 		};
 	};
 	relay: {
+		/**
+		 * Per-peer cycle counts and latency. Latency covers RPC/control kinds
+		 * only; streaming flushes (`STREAMING_RELAY_KINDS`) are excluded, same
+		 * as the headline in `totals`.
+		 */
 		byHost: Array<{
 			peer_site_id: string;
-			/** `null` when the peer has no latency samples in the range. */
+			/** `null` when the peer has no RPC latency samples in the range. */
 			avg_latency_ms: number | null;
 			p95_latency_ms: number | null;
 			success_count: number;
 			failure_count: number;
 			expired_count: number;
 		}>;
+		/**
+		 * Per-`kind` breakdown (#457). RPC/control kinds come first, then the
+		 * streaming kinds, each group sorted by cycle count descending (ties by
+		 * kind). Streaming rows (`streaming: true`) stamp cumulative remote LLM
+		 * generation time on every flush, so their latency is inference
+		 * duration, not relay transport latency.
+		 */
+		byKind: RelayKindMetrics[];
 		recentCycles: Array<{
 			direction: string;
 			peer_site_id: string;
@@ -130,9 +143,16 @@ export interface MetricsResponse {
 			created_at: string;
 		}>;
 		totals: {
+			/** Every cycle in range, streaming flushes included. */
 			total_cycles: number;
 			success_rate: number;
+			/**
+			 * Mean latency over non-streaming samples (relay dispatch/RPC);
+			 * `0` when there are none. Streaming flushes are in `byKind`.
+			 */
 			avg_latency_ms: number;
+			/** Nearest-rank P95 over the same samples; `null` when there are none. */
+			p95_latency_ms: number | null;
 			expired_count: number;
 		};
 	};
@@ -165,6 +185,28 @@ export interface MetricsResponse {
 		}>;
 	};
 }
+
+interface RelayKindMetrics {
+	kind: string;
+	/** True for cumulative streaming-flush kinds (`stream_chunk`, `stream_end`). */
+	streaming: boolean;
+	/** All cycles of this kind in range. */
+	cycles: number;
+	/** Cycles carrying a non-NULL `latency_ms`. */
+	samples: number;
+	/** `null` when the kind has no latency samples. */
+	avg_latency_ms: number | null;
+	p95_latency_ms: number | null;
+	failure_count: number;
+	expired_count: number;
+}
+
+/**
+ * Relay kinds whose `latency_ms` is cumulative remote LLM generation time,
+ * re-stamped on every flush (relay-processor stream writer). They are kept out
+ * of the relay latency headline and per-host latency.
+ */
+const STREAMING_RELAY_KINDS: ReadonlySet<string> = new Set(["stream_chunk", "stream_end"]);
 
 interface FallbackAttribution {
 	substituted_turns: number;
@@ -457,7 +499,6 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				.prepare(
 					`SELECT
 					peer_site_id,
-					AVG(latency_ms) as avg_latency_ms,
 					SUM(success) as success_count,
 					COUNT(*) - SUM(success) as failure_count,
 					SUM(expired) as expired_count,
@@ -468,51 +509,105 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				)
 				.all(fromISO, toISO) as Array<{
 				peer_site_id: string;
-				avg_latency_ms: number | null;
 				success_count: number | null;
 				failure_count: number | null;
 				expired_count: number | null;
 				total_cycles: number | null;
 			}>;
 
-			// Get all latency values per host for P95 calculation (only those with non-NULL latency)
-			const latenciesPerHost = _db
+			const relayKindAggregatesRows = _db
 				.prepare(
-					`SELECT peer_site_id, latency_ms
+					`SELECT
+					kind,
+					COUNT(*) as cycles,
+					COUNT(*) - SUM(success) as failure_count,
+					SUM(expired) as expired_count
+				FROM relay_cycles
+				WHERE created_at BETWEEN ? AND ?
+				GROUP BY kind`,
+				)
+				.all(fromISO, toISO) as Array<{
+				kind: string;
+				cycles: number;
+				failure_count: number | null;
+				expired_count: number | null;
+			}>;
+
+			// Every non-NULL latency sample, sorted ascending so each bucket below
+			// stays sorted for the P95 calculation.
+			const latencySamples = _db
+				.prepare(
+					`SELECT peer_site_id, kind, latency_ms
 				FROM relay_cycles
 				WHERE created_at BETWEEN ? AND ? AND latency_ms IS NOT NULL
-				ORDER BY peer_site_id, latency_ms ASC`,
+				ORDER BY latency_ms ASC`,
 				)
 				.all(fromISO, toISO) as Array<{
 				peer_site_id: string;
+				kind: string;
 				latency_ms: number;
 			}>;
 
-			// Group latencies by host and compute P95
-			const latenciesByHostMap = new Map<string, number[]>();
-			for (const row of latenciesPerHost) {
-				if (!latenciesByHostMap.has(row.peer_site_id)) {
-					latenciesByHostMap.set(row.peer_site_id, []);
-				}
-				latenciesByHostMap.get(row.peer_site_id)?.push(row.latency_ms);
+			const push = (map: Map<string, number[]>, key: string, value: number): void => {
+				const bucket = map.get(key);
+				if (bucket) bucket.push(value);
+				else map.set(key, [value]);
+			};
+			const rpcLatenciesByHost = new Map<string, number[]>();
+			const latenciesByKind = new Map<string, number[]>();
+			const rpcLatencies: number[] = [];
+			for (const row of latencySamples) {
+				push(latenciesByKind, row.kind, row.latency_ms);
+				if (STREAMING_RELAY_KINDS.has(row.kind)) continue;
+				push(rpcLatenciesByHost, row.peer_site_id, row.latency_ms);
+				rpcLatencies.push(row.latency_ms);
 			}
 
-			// Values arrive sorted ascending (ORDER BY latency_ms ASC). Nearest-rank P95.
+			// Callers pass ascending-sorted values. Nearest-rank P95.
 			const computeP95 = (sorted: number[]): number | null => {
 				const n = sorted.length;
 				if (n === 0) return null;
 				return sorted[Math.min(n - 1, Math.max(0, Math.ceil(0.95 * n) - 1))] ?? null;
 			};
+			const computeAvg = (values: number[]): number | null => {
+				if (values.length === 0) return null;
+				let sum = 0;
+				for (const v of values) sum += v;
+				return sum / values.length;
+			};
 
-			// Build byHost with P95 values
-			const relayByHost = relayHostAggregatesRows.map((row) => ({
-				peer_site_id: row.peer_site_id,
-				avg_latency_ms: row.avg_latency_ms ?? null,
-				p95_latency_ms: computeP95(latenciesByHostMap.get(row.peer_site_id) ?? []),
-				success_count: row.success_count ?? 0,
-				failure_count: row.failure_count ?? 0,
-				expired_count: row.expired_count ?? 0,
-			}));
+			const relayByHost = relayHostAggregatesRows.map((row) => {
+				const latencies = rpcLatenciesByHost.get(row.peer_site_id) ?? [];
+				return {
+					peer_site_id: row.peer_site_id,
+					avg_latency_ms: computeAvg(latencies),
+					p95_latency_ms: computeP95(latencies),
+					success_count: row.success_count ?? 0,
+					failure_count: row.failure_count ?? 0,
+					expired_count: row.expired_count ?? 0,
+				};
+			});
+
+			const relayByKind: RelayKindMetrics[] = relayKindAggregatesRows
+				.map((row) => {
+					const latencies = latenciesByKind.get(row.kind) ?? [];
+					return {
+						kind: row.kind,
+						streaming: STREAMING_RELAY_KINDS.has(row.kind),
+						cycles: row.cycles,
+						samples: latencies.length,
+						avg_latency_ms: computeAvg(latencies),
+						p95_latency_ms: computeP95(latencies),
+						failure_count: row.failure_count ?? 0,
+						expired_count: row.expired_count ?? 0,
+					};
+				})
+				.sort(
+					(a, b) =>
+						Number(a.streaming) - Number(b.streaming) ||
+						b.cycles - a.cycles ||
+						a.kind.localeCompare(b.kind),
+				);
 
 			// Get recent relay cycles
 			const recentCyclesRows = _db
@@ -533,30 +628,21 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				created_at: string;
 			}>;
 
-			// Compute relay totals from aggregates and latency map
 			let totalRelayCycles = 0;
 			let totalRelaySuccess = 0;
 			let totalRelayExpired = 0;
-			let totalRelayLatency = 0;
-			let latencyCount = 0;
-
 			for (const row of relayHostAggregatesRows) {
 				totalRelayCycles += row.total_cycles ?? 0;
 				totalRelaySuccess += row.success_count ?? 0;
 				totalRelayExpired += row.expired_count ?? 0;
 			}
 
-			for (const latencies of latenciesByHostMap.values()) {
-				for (const lat of latencies) {
-					totalRelayLatency += lat;
-					latencyCount++;
-				}
-			}
-
+			rpcLatencies.sort((a, b) => a - b);
 			const relayTotals = {
 				total_cycles: totalRelayCycles,
 				success_rate: totalRelayCycles > 0 ? totalRelaySuccess / totalRelayCycles : 0,
-				avg_latency_ms: latencyCount > 0 ? totalRelayLatency / latencyCount : 0,
+				avg_latency_ms: computeAvg(rpcLatencies) ?? 0,
+				p95_latency_ms: computeP95(rpcLatencies),
 				expired_count: totalRelayExpired,
 			};
 
@@ -727,6 +813,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				},
 				relay: {
 					byHost: relayByHost,
+					byKind: relayByKind,
 					recentCycles: recentCyclesRows.map((row) => ({
 						direction: row.direction,
 						peer_site_id: row.peer_site_id,

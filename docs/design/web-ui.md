@@ -277,7 +277,7 @@ Observability dashboard. Single-scroll layout with three metric sections (Tokens
 
 **Token usage section:** `MetroCard` row showing total tokens, total cost, turn count for selected range. Horizontal stacked bar chart (in/out per model, sorted descending by total). Cost timeline (area/line chart of cost over time, hourly buckets ≤48h, daily otherwise).
 
-**Relay performance section:** `MetroCard` row showing success rate (color-coded), avg latency, expired count. Latency bar chart (avg + P95 per host, color-coded by health threshold). `DataTable` (50 most recent cycles, sortable columns, failure row accents).
+**Relay performance section:** `MetroCard` row showing success rate (color-coded), relay RPC latency (avg + P95 over non-streaming kinds, excluding `stream_chunk`/`stream_end` flushes), expired count. Latency bar chart (avg + P95 per host over the same non-streaming samples, color-coded by health threshold). A per-kind `DataTable` (`relay.byKind`) lists cycles, samples, avg, P95, and failures for each `kind`, labelling streaming kinds as cumulative LLM generation time rather than relay latency. `DataTable` (50 most recent cycles, sortable columns, failure row accents).
 
 **Context assembly section:** `MetroCard` row showing cache hit rate, budget pressure count, avg truncation. Cache hit timeline (line chart of cache hit % over time). Compact sparklines (pressure frequency, context utilization trends).
 

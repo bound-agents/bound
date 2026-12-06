@@ -106,10 +106,43 @@ function sampleMetrics() {
 					created_at: "2026-11-18T12:01:00.000Z",
 				},
 			],
+			byKind: [
+				{
+					kind: "tool_call",
+					streaming: false,
+					cycles: 4,
+					samples: 3,
+					avg_latency_ms: 1382.4,
+					p95_latency_ms: 2842,
+					failure_count: 1,
+					expired_count: 1,
+				},
+				{
+					kind: "route_health",
+					streaming: false,
+					cycles: 1,
+					samples: 0,
+					avg_latency_ms: null,
+					p95_latency_ms: null,
+					failure_count: 0,
+					expired_count: 0,
+				},
+				{
+					kind: "stream_chunk",
+					streaming: true,
+					cycles: 5,
+					samples: 5,
+					avg_latency_ms: 6568,
+					p95_latency_ms: 13432,
+					failure_count: 0,
+					expired_count: 0,
+				},
+			] as Array<Record<string, unknown>>,
 			totals: {
 				total_cycles: 10,
 				success_rate: 0.9,
 				avg_latency_ms: 118.6,
+				p95_latency_ms: 300 as number | null,
 				expired_count: 1,
 			},
 		},
@@ -235,12 +268,66 @@ describe("MetricsView", () => {
 
 	it("renders the relay performance section with success rate and latency", async () => {
 		const { target } = await mountMetrics(() => sampleMetrics());
-		expect(target.textContent?.replace(/\s+/g, " ")).toContain("Relay Performance");
+		const text = target.textContent?.replace(/\s+/g, " ") ?? "";
+		expect(text).toContain("Relay Performance");
 		// success_rate 0.9 → "90.0%".
-		expect(target.textContent?.replace(/\s+/g, " ")).toContain("90.0%");
+		expect(text).toContain("90.0%");
 		// avg_latency_ms rounds to 119ms.
-		expect(target.textContent?.replace(/\s+/g, " ")).toContain("119ms");
-		expect(target.textContent?.replace(/\s+/g, " ")).toContain("Expired Count");
+		expect(text).toContain("119ms");
+		expect(text).toContain("Expired Count");
+	});
+
+	it("labels the latency headline as RPC latency excluding stream flushes, with its P95 (#457)", async () => {
+		const { target } = await mountMetrics(() => sampleMetrics());
+		const card = target.querySelector(".relay-latency-card")?.textContent?.replace(/\s+/g, " ");
+		expect(card).toContain("Relay RPC Latency");
+		expect(card).toContain("119ms");
+		expect(card).toContain("P95 300ms");
+		expect(card).toContain("excludes streaming inference");
+	});
+
+	it("omits the P95 line when the server sends none", async () => {
+		const { target } = await mountMetrics(() => {
+			const m = sampleMetrics();
+			m.relay.totals.p95_latency_ms = null;
+			return m;
+		});
+		const card = target.querySelector(".relay-latency-card")?.textContent ?? "";
+		expect(card).not.toContain("P95");
+	});
+
+	it("renders the per-kind table separating RPC kinds from streaming inference duration (#457)", async () => {
+		const { target } = await mountMetrics(() => sampleMetrics());
+		const caption = target.querySelector(".relay-kind-caption")?.textContent ?? "";
+		expect(caption.replace(/\s+/g, " ")).toContain("cumulative LLM generation time");
+		const rows = Array.from(target.querySelectorAll(".relay-kind-table .data-row"))
+			.map((r) => r.textContent?.replace(/\s+/g, " ").trim() ?? "")
+			.filter((t) => t.length > 0);
+		const table =
+			target.querySelector(".relay-kind-table")?.textContent?.replace(/\s+/g, " ") ?? "";
+		expect(table).toContain("tool_call");
+		expect(table).toContain("RPC");
+		expect(table).toContain("1,382ms");
+		expect(table).toContain("2,842ms");
+		expect(table).toContain("stream_chunk");
+		expect(table).toContain("Streaming");
+		expect(table).toContain("6,568ms");
+		expect(table).toContain("13,432ms");
+		// A kind with no latency samples renders a dash, not 0ms.
+		const routeHealth = rows.find((r) => r.includes("route_health"));
+		expect(routeHealth).toBeDefined();
+		expect(routeHealth).toContain("—");
+		expect(routeHealth).not.toContain("0ms");
+	});
+
+	it("omits the per-kind table when the server sends no byKind", async () => {
+		const { target } = await mountMetrics(() => {
+			const m = sampleMetrics();
+			const { byKind: _omitted, ...relay } = m.relay;
+			return { ...m, relay };
+		});
+		expect(target.querySelector(".relay-kind-table")).toBeNull();
+		expect(target.textContent).toContain("Relay RPC Latency");
 	});
 
 	it("renders the relay cycles table with formatted status and latency", async () => {

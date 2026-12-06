@@ -175,6 +175,56 @@
 		(data?.relay.recentCycles ?? []) as unknown as Record<string, unknown>[],
 	);
 
+	// Per-kind relay breakdown (#457). Streaming kinds carry cumulative LLM
+	// generation time, so they are labelled apart from RPC/control kinds.
+	// Older servers omit `byKind`; the table hides.
+	const latencyMs = (v: unknown): string =>
+		v !== null && v !== undefined ? `${Math.round(Number(v)).toLocaleString()}ms` : "—";
+	const relayKindColumns = [
+		{ key: "kind", label: "Kind", width: "1fr", mono: true, sortable: true },
+		{
+			key: "streaming",
+			label: "Measures",
+			width: "110px",
+			sortable: true,
+			format: (v: unknown) => (v ? "Streaming" : "RPC"),
+		},
+		{
+			key: "cycles",
+			label: "Cycles",
+			width: "80px",
+			mono: true,
+			sortable: true,
+			format: (v: unknown) => Number(v).toLocaleString(),
+		},
+		{ key: "samples", label: "Samples", width: "80px", mono: true, sortable: true },
+		{
+			key: "avg_latency_ms",
+			label: "Avg",
+			width: "100px",
+			mono: true,
+			sortable: true,
+			format: latencyMs,
+		},
+		{
+			key: "p95_latency_ms",
+			label: "P95",
+			width: "100px",
+			mono: true,
+			sortable: true,
+			format: latencyMs,
+		},
+		{ key: "failure_count", label: "Failed", width: "70px", mono: true, sortable: true },
+	];
+	const relayKindRows = $derived(
+		(data?.relay.byKind ?? []) as unknown as Record<string, unknown>[],
+	);
+	function relayKindRowAccent(row: Record<string, unknown>): string | null {
+		if (Number(row.failure_count) > 0) return "var(--warn)";
+		return row.streaming ? "var(--line-5)" : null;
+	}
+	const relayP95 = $derived(data?.relay.totals.p95_latency_ms ?? null);
+
 	// Fallback attribution (#394). Older servers omit it; the section hides.
 	const fallback = $derived(data?.tokens.fallbackAttribution ?? null);
 	const fallbackByModel = $derived.by(() => {
@@ -373,8 +423,20 @@
 
 						<MetroCard accentColor="var(--line-3)">
 							{#snippet children()}
-								<span class="metric-label">Avg Latency</span>
-								<span class="metric-value">{Math.round(data.relay.totals.avg_latency_ms)}ms</span>
+								<div class="relay-latency-card">
+									<span class="metric-label">Relay RPC Latency</span>
+									<span class="metric-value"
+										>{Math.round(data.relay.totals.avg_latency_ms).toLocaleString()}ms</span
+									>
+									{#if relayP95 !== null}
+										<span class="metric-sub mono tnum"
+											>P95 {Math.round(relayP95).toLocaleString()}ms</span
+										>
+									{/if}
+									<span class="metric-sub"
+										>Avg dispatch/RPC latency · excludes streaming inference (stream flushes)</span
+									>
+								</div>
 							{/snippet}
 						</MetroCard>
 
@@ -389,6 +451,21 @@
 					</div>
 
 					<LatencyBarChart data={data.relay.byHost} />
+
+					{#if relayKindRows.length > 0}
+						<div class="table-caption relay-kind-caption">
+							By kind · Streaming rows (stream_chunk, stream_end) record cumulative LLM generation
+							time per flush, not relay transport latency
+						</div>
+						<div class="relay-kind-table">
+							<DataTable
+								columns={relayKindColumns}
+								rows={relayKindRows}
+								sortable={true}
+								rowAccent={relayKindRowAccent}
+							/>
+						</div>
+					{/if}
 
 					<!-- The server returns at most the latest 50 cycles; label the
 					     window so the table isn't mistaken for the full range. -->
@@ -555,6 +632,13 @@
 		color: var(--ink);
 	}
 
+	.metric-sub {
+		display: block;
+		font-size: 11px;
+		color: var(--ink-3);
+		margin-top: 4px;
+	}
+
 	.metric-unit {
 		display: block;
 		font-size: 11px;
@@ -630,6 +714,7 @@
 	}
 
 	.provider-table,
+	.relay-kind-table,
 	.relay-table-scroll {
 		max-height: 400px;
 		overflow-y: auto;

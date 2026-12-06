@@ -751,17 +751,17 @@ describe("metrics routes", () => {
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-b", "stream_chunk", "push", 50, 1, 0, "2026-05-18T12:00:00Z");
+			).run("outbound", "site-b", "tool_call", "push", 50, 1, 0, "2026-05-18T12:00:00Z");
 
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-b", "stream_chunk", "push", 75, 1, 0, "2026-05-18T13:00:00Z");
+			).run("outbound", "site-b", "tool_call", "push", 75, 1, 0, "2026-05-18T13:00:00Z");
 
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-b", "stream_chunk", "push", 100, 0, 0, "2026-05-18T14:00:00Z");
+			).run("outbound", "site-b", "tool_call", "push", 100, 0, 0, "2026-05-18T14:00:00Z");
 
 			const response = await app.fetch(
 				new Request(`http://localhost/?from=${from}&to=${to}`, { method: "GET" }),
@@ -794,7 +794,7 @@ describe("metrics routes", () => {
 				).run(
 					"outbound",
 					"site-c",
-					"stream_chunk",
+					"tool_call",
 					"push",
 					latencies[i],
 					1,
@@ -826,12 +826,12 @@ describe("metrics routes", () => {
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-d", "stream_chunk", "push", 50, 1, 0, "2026-05-18T12:00:00Z");
+			).run("outbound", "site-d", "tool_call", "push", 50, 1, 0, "2026-05-18T12:00:00Z");
 
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-d", "stream_chunk", "push", null, 0, 1, "2026-05-18T13:00:00Z");
+			).run("outbound", "site-d", "tool_call", "push", null, 0, 1, "2026-05-18T13:00:00Z");
 
 			const response = await app.fetch(
 				new Request(`http://localhost/?from=${from}&to=${to}`, { method: "GET" }),
@@ -860,17 +860,17 @@ describe("metrics routes", () => {
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-e", "stream_chunk", "push", 100, 1, 0, "2026-05-18T12:00:00Z");
+			).run("outbound", "site-e", "tool_call", "push", 100, 1, 0, "2026-05-18T12:00:00Z");
 
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-e", "stream_chunk", "push", 200, 1, 0, "2026-05-18T13:00:00Z");
+			).run("outbound", "site-e", "tool_call", "push", 200, 1, 0, "2026-05-18T13:00:00Z");
 
 			db.prepare(
 				`INSERT INTO relay_cycles (direction, peer_site_id, kind, delivery_method, latency_ms, success, expired, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			).run("outbound", "site-e", "stream_chunk", "push", null, 0, 1, "2026-05-18T14:00:00Z");
+			).run("outbound", "site-e", "tool_call", "push", null, 0, 1, "2026-05-18T14:00:00Z");
 
 			const response = await app.fetch(
 				new Request(`http://localhost/?from=${from}&to=${to}`, { method: "GET" }),
