@@ -1,98 +1,90 @@
 ---
 title: Quick start
-description: Install Bound, connect a ChatGPT or GitHub Copilot subscription, and send a first message.
+description: Install Bound, connect a model provider, and send a first message in the web UI.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-This tutorial installs Bound, connects a model provider, and sends a first message in the
-web UI. The default path uses a ChatGPT subscription. GitHub Copilot and local Ollama setup
-are available in the provider tabs.
+Install Bound, connect a model provider, and send a first message in the web UI. The walkthrough
+below covers ChatGPT, GitHub Copilot, and Ollama; Bound also supports Anthropic, AWS Bedrock,
+OpenAI-compatible endpoints, and other providers listed in the
+[model backend configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
 
 ## Prerequisites
 
-- macOS (Apple Silicon) or Linux for the shell commands below
-- A browser on the machine running Bound for subscription sign-in
-- A ChatGPT plan with Codex access, a GitHub Copilot plan, or Ollama with enough local resources
-  to run a model
-
-Windows x64 binaries (`bound-windows-x64.exe` and its siblings) are on the same
-[GitHub releases page](https://github.com/bound-agents/bound/releases).
+- macOS (Apple Silicon), Linux (amd64 or arm64), or Windows (x64)
+- A supported model provider from the
+  [configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson)
 
 ## 1. Install Bound
 
-Download the `bound` binary for the target platform and the `SHA256SUMS` file from the
-[GitHub releases page](https://github.com/bound-agents/bound/releases). Binaries are named
-`bound-<target>`, where the target is `linux-amd64`, `linux-arm64`, or `darwin-arm64`.
-There is no Intel macOS build.
+Download the `bound` binary for your platform from the
+[GitHub releases page](https://github.com/bound-agents/bound/releases), then put it on your `PATH`:
 
-Verify the download, then rename it to `bound`:
+<Tabs>
+<TabItem label="macOS">
 
-```bash
-sha256sum -c SHA256SUMS --ignore-missing   # on macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-mv bound-linux-amd64 bound                 # use the file name you downloaded
-```
-
-The macOS binaries are ad-hoc signed but not notarized. Clear the download quarantine before
-the first run:
+Clear the download quarantine, make the binary executable, and move it onto `PATH`:
 
 ```bash
-xattr -d com.apple.quarantine bound
+xattr -d com.apple.quarantine bound-darwin-arm64
+chmod +x bound-darwin-arm64
+sudo mv bound-darwin-arm64 /usr/local/bin/bound
 ```
 
-Make the binary executable and move it to a system directory on your `PATH`:
+</TabItem>
+<TabItem label="Linux">
+
+Make the binary executable and move it onto `PATH` (substitute `bound-linux-arm64` on arm64):
 
 ```bash
-chmod +x bound
-sudo mv bound /usr/local/bin/
+chmod +x bound-linux-amd64
+sudo mv bound-linux-amd64 /usr/local/bin/bound
 ```
 
-Alternatively, install it without elevated privileges by moving it to a user-owned
-directory:
+</TabItem>
+<TabItem label="Windows">
 
-```bash
-chmod +x bound
-mkdir -p ~/.local/bin
-mv bound ~/.local/bin/
+Move `bound-windows-x64.exe` into a directory on `PATH` and rename it to `bound.exe`:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\bound" | Out-Null
+Move-Item .\bound-windows-x64.exe "$env:LOCALAPPDATA\bound\bound.exe"
 ```
 
-Ensure that `~/.local/bin` is on the `PATH` for the non-privileged installation.
+Add `%LOCALAPPDATA%\bound` to your `PATH`, or invoke `bound.exe` from that directory.
 
-Confirm that the shell can run the binary:
+</TabItem>
+</Tabs>
 
-```bash
-bound --version
-bound --help
-```
-
-The first command should print the release version, and the second the command-line help.
+For checksum verification and the full list of release binaries, see
+[Release artifacts](/bound/guides/cli-operations/#release-artifacts).
 
 ## 2. Connect a model provider
 
-Create a directory for this installation and keep using it for the remaining commands:
+Create a working directory for this installation:
 
 ```bash
-mkdir -p ~/bound
-cd ~/bound
+mkdir bound
+cd bound
 ```
 
-Choose one provider tab and complete its setup before continuing to step 3.
+Choose a provider to configure. For API-key and other providers, run `bound init` with a preset
+from [`bound init`](/bound/guides/cli-operations/#bound-init) or edit `config/model_backends.js`
+using the
+[configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
 
 <Tabs>
-<TabItem label="ChatGPT subscription">
+<TabItem label="ChatGPT">
 
-Use a ChatGPT plan that includes Codex access.
-
-Create the base configuration and sign in:
+Initialize the directory and sign in with a ChatGPT account that includes Codex access:
 
 ```bash
 bound init --hub
 bound login --chatgpt
 ```
 
-Follow the browser sign-in flow and wait for the terminal to report `Signed in.`
-The `--hub` preset creates an empty backend list; replace `config/model_backends.js`
-with the following configuration to run this installation with ChatGPT:
+After the browser sign-in completes, replace `config/model_backends.js` with:
 
 ```js
 export default {
@@ -101,31 +93,23 @@ export default {
       id: "chatgpt",
       provider: "chatgpt-oauth",
       model: "gpt-5.4",
-      context_window: 200000,
     },
   ],
   default: "chatgpt",
 };
 ```
 
-Bound uses the saved sign-in credentials for this backend. Requests consume the account's
-subscription allowance.
-
 </TabItem>
 <TabItem label="GitHub Copilot">
 
-Use a GitHub account with Copilot access.
-
-Create the base configuration and sign in:
+Initialize the directory and sign in with a GitHub account that has Copilot access:
 
 ```bash
 bound init --hub
 bound login --copilot
 ```
 
-Enter the code displayed in the terminal on GitHub's verification page and approve access.
-Wait for the terminal to confirm sign-in. The `--hub` preset creates an empty backend list;
-replace `config/model_backends.js` with this configuration:
+Approve the device code in the browser, then replace `config/model_backends.js` with:
 
 ```js
 export default {
@@ -141,48 +125,34 @@ export default {
 };
 ```
 
-The `auto` selector lets Copilot choose a model available to the account. Usage is subject
-to the account's Copilot plan limits.
-
 </TabItem>
-<TabItem label="Ollama (local)">
+<TabItem label="Ollama">
 
-Install [Ollama](https://ollama.com) and keep it running. Download the model used by
-Bound's Ollama preset, then create the configuration:
+With [Ollama](https://ollama.com) running locally, pull `llama3` and generate the config:
 
 ```bash
 ollama pull llama3
 bound init --ollama
 ```
 
-This path runs inference on the local machine and needs enough memory and compute for
-`llama3` alongside other workloads.
-
 </TabItem>
 </Tabs>
 
 ## 3. Start Bound
 
-Start the server:
+Start the server from the same directory:
 
 ```bash
 bound start
 ```
 
-Keep this process running. By default, Bound serves the web UI on port `3001` and the sync
-protocol on port `3000`.
-
-## 4. Send a message
-
-1. Open [the local web UI](http://localhost:3001).
-2. Create a thread.
-3. Ask the agent to remember a short note, such as `Remember that my preferred build tool is Bun.`
-
-A response confirms that the web UI, Bound server, and selected model backend are working together.
+Open [the local web UI](http://localhost:3001) (`http://localhost:3001`), create a thread, and send a
+message.
 
 ## Next steps
 
 - [Use the `boundless` terminal client](/bound/guides/boundless/) for local repository workflows.
-- [Look up model backend settings](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
-- [How Bound fits together](/bound/concepts/system-model/) to learn how threads, memory, tools,
-  and hosts relate.
+- [Configure additional model providers](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
+- [Run Bound as a service](/bound/guides/run-as-service/) to keep the server running in the background.
+- [How Bound fits together](/bound/concepts/system-model/) for an overview of threads, memory,
+  tools, and multi-host operation.
