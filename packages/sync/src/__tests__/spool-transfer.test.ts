@@ -8,7 +8,7 @@ import { type DurableWorkRow, insertDurableWork, setDurableWorkEventBus } from "
 import { TypedEventEmitter } from "@bound/shared";
 import type { SpoolTransferAckPayload, SpoolTransferPayload } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
-import { WsTransport } from "../ws-transport.js";
+import { WsTransport, type WsTransportConfig } from "../ws-transport.js";
 
 const KEY = new Uint8Array(32).fill(7);
 
@@ -104,7 +104,11 @@ interface Node {
 	stop: () => void;
 }
 
-function createNode(siteId: string, isHub = false): Node {
+function createNode(
+	siteId: string,
+	isHub = false,
+	extra: Pick<WsTransportConfig, "spoolBackoffInitialMs" | "spoolBackoffMaxMs"> = {},
+): Node {
 	const db = createDb();
 	const bus = new TypedEventEmitter();
 	const sent: Uint8Array[] = [];
@@ -119,7 +123,7 @@ function createNode(siteId: string, isHub = false): Node {
 		error: record("error"),
 		isLevelEnabled: () => true,
 	};
-	const transport = new WsTransport({ db, siteId, eventBus: bus, isHub, logger });
+	const transport = new WsTransport({ db, siteId, eventBus: bus, isHub, logger, ...extra });
 	// The durable_work:written push path is driven per-insert via seedPendingRow,
 	// which points the module-level bus at the target node just for that insert.
 	transport.start();
@@ -1497,6 +1501,170 @@ describe("spool transfer (4D-B)", () => {
 			expect(() =>
 				act(receiver, () => receiver.transport.handleSpoolTransfer("sender", payload)),
 			).toThrow();
+		});
+	});
+
+	describe("(n) backoff retry after a backpressured send (#456)", () => {
+		let sender: Node;
+		let receiver: Node;
+		/** Whether the sender's socket currently accepts frames. */
+		let accepting: boolean;
+		/** Every sendFrame call the sender made, accepted or refused. */
+		let attempts: number;
+
+		const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+		/** A live peer whose socket refuses frames until `accepting` flips true. */
+		function connectToggling(node: Node, peerSiteId: string): void {
+			node.transport.addPeer(
+				peerSiteId,
+				(frame) => {
+					attempts++;
+					if (!accepting) return false;
+					node.sent.push(frame);
+					return true;
+				},
+				KEY,
+			);
+		}
+
+		beforeEach(() => {
+			sender = createNode("sender", false, { spoolBackoffInitialMs: 10, spoolBackoffMaxMs: 40 });
+			receiver = createNode("receiver");
+			accepting = false;
+			attempts = 0;
+			setPeerCapability(sender.db, "receiver", true);
+		});
+		afterEach(() => {
+			sender.stop();
+			receiver.stop();
+		});
+
+		it("retries a push-path row rolled back under backpressure and delivers it once the socket accepts", async () => {
+			connectToggling(sender, "receiver");
+			connect(receiver, "sender");
+			seedPendingRow(sender, { id: "bp-push", target_site_id: "receiver", source_site: "sender" });
+
+			expect(rowState(sender.db, "bp-push")?.claim_state).toBe("pending");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(1);
+
+			// The channel recovers; no reconnect, no stale transferring row, no sweep.
+			accepting = true;
+			await sleep(60);
+
+			expect(rowState(sender.db, "bp-push")?.claim_state).toBe("transferring");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+			const transfer = decodeSpoolFrames(sender).find(
+				(f) => f.type === WsMessageType.SPOOL_TRANSFER,
+			);
+			const payload = payloadOf(transfer) as SpoolTransferPayload;
+			expect(payload.entries.map((e) => e.id)).toEqual(["bp-push"]);
+
+			// Delivered end to end: receiver inserts and acks, sender retires.
+			act(receiver, () => receiver.transport.handleSpoolTransfer("sender", payload));
+			const ack = decodeSpoolFrames(receiver).find(
+				(f) => f.type === WsMessageType.SPOOL_TRANSFER_ACK,
+			);
+			sender.transport.handleSpoolTransferAck(
+				"receiver",
+				payloadOf(ack) as SpoolTransferAckPayload,
+			);
+			expect(rowState(receiver.db, "bp-push")?.claim_state).toBe("pending");
+			expect(rowState(sender.db, "bp-push")).toBeNull();
+		});
+
+		it("keeps retrying a refused drain with backoff until the socket accepts", async () => {
+			connectToggling(sender, "receiver");
+			seedPendingRow(
+				sender,
+				{ id: "bp-drain", target_site_id: "receiver", source_site: "sender" },
+				false,
+			);
+			sender.transport.drainDurableWorkSpool("receiver");
+			expect(attempts).toBe(1);
+			expect(rowState(sender.db, "bp-drain")?.claim_state).toBe("pending");
+
+			// Still refusing: retries keep firing (10ms, 20ms, 40ms cap...).
+			await sleep(100);
+			expect(attempts).toBeGreaterThanOrEqual(3);
+			expect(rowState(sender.db, "bp-drain")?.claim_state).toBe("pending");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(1);
+
+			accepting = true;
+			await sleep(80);
+			expect(rowState(sender.db, "bp-drain")?.claim_state).toBe("transferring");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+			const settled = attempts;
+			await sleep(80);
+			expect(attempts).toBe(settled);
+		});
+
+		it("cancels the backoff timer when the peer disconnects", async () => {
+			connectToggling(sender, "receiver");
+			seedPendingRow(sender, { id: "bp-gone", target_site_id: "receiver", source_site: "sender" });
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(1);
+
+			sender.transport.removePeer("receiver");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+			const before = attempts;
+			await sleep(60);
+			expect(attempts).toBe(before);
+			expect(rowState(sender.db, "bp-gone")?.claim_state).toBe("pending");
+		});
+
+		it("cancels the backoff timer on stop()", async () => {
+			connectToggling(sender, "receiver");
+			seedPendingRow(sender, { id: "bp-stop", target_site_id: "receiver", source_site: "sender" });
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(1);
+
+			sender.transport.stop();
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+			const before = attempts;
+			accepting = true;
+			await sleep(60);
+			expect(attempts).toBe(before);
+			// A refusal after stop() never arms a new timer.
+			accepting = false;
+			sender.transport.drainDurableWorkSpool("receiver");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+		});
+
+		it("restarts the backoff ladder on a genuine reconnect", () => {
+			connectToggling(sender, "receiver");
+			seedPendingRow(sender, { id: "bp-rc", target_site_id: "receiver", source_site: "sender" });
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(1);
+
+			accepting = true;
+			sender.transport.drainDurableWorkSpool("receiver", "reconnect");
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+			expect(rowState(sender.db, "bp-rc")?.claim_state).toBe("transferring");
+		});
+
+		it("the periodic sweep drains pending rows with nothing reclaimed, without re-sending fresh transferring rows", () => {
+			accepting = true;
+			connectToggling(sender, "receiver");
+			// A fresh in-flight row: its frame already went out.
+			seedPendingRow(sender, {
+				id: "in-flight",
+				target_site_id: "receiver",
+				source_site: "sender",
+			});
+			expect(rowState(sender.db, "in-flight")?.claim_state).toBe("transferring");
+			// A pending row nothing has driven yet (e.g. rolled back, backoff lost).
+			seedPendingRow(
+				sender,
+				{ id: "stuck-pending", target_site_id: "receiver", source_site: "sender" },
+				false,
+			);
+			const framesBefore = decodeSpoolFrames(sender).length;
+
+			sender.transport.sweepAndRedriveStaleDurableWork();
+
+			expect(rowState(sender.db, "stuck-pending")?.claim_state).toBe("transferring");
+			const newFrames = decodeSpoolFrames(sender).slice(framesBefore);
+			expect(newFrames).toHaveLength(1);
+			const ids = (newFrames[0]?.payload as SpoolTransferPayload).entries.map((e) => e.id);
+			expect(ids).toEqual(["stuck-pending"]);
 		});
 	});
 });

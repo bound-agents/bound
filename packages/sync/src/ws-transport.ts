@@ -168,6 +168,17 @@ export interface WsTransportConfig {
 	eventBus: TypedEventEmitter;
 	logger?: Logger;
 	isHub?: boolean;
+	/** First backoff delay after a refused spool send (#456). Default 200ms. */
+	spoolBackoffInitialMs?: number;
+	/** Cap on the doubling spool backoff delay (#456). Default 5s. */
+	spoolBackoffMaxMs?: number;
+}
+
+interface SpoolBackoffState {
+	timer: ReturnType<typeof setTimeout> | null;
+	delayMs: number;
+	/** The retry must re-send transferring rows a refused drain was carrying. */
+	resendTransferring: boolean;
 }
 
 interface PeerConnection {
@@ -383,6 +394,12 @@ export class WsTransport {
 	 * delivery path's idempotency key is the durable backstop.
 	 */
 	private emittedAdvisoryChanges = new Set<string>();
+	/** Per-peer backoff retry after a refused (backpressured) spool send (#456). */
+	private spoolBackoff = new Map<string, SpoolBackoffState>();
+	/** True between {@link start} and {@link stop}; backoff retries arm only while running. */
+	private running = false;
+	private static readonly SPOOL_BACKOFF_INITIAL_MS = 200;
+	private static readonly SPOOL_BACKOFF_MAX_MS = 5_000;
 
 	constructor(private config: WsTransportConfig) {
 		this.changelogCoalescer = new MicrotaskCoalescer((entries) => {
@@ -441,6 +458,8 @@ export class WsTransport {
 		this.snapshotStates.delete(peerSiteId);
 		// A reconnect re-drains from last_sent, which never advanced past the gap.
 		this.changelogResendNeeded.delete(peerSiteId);
+		// A backoff retry for a dead channel has nothing to drain into (#456).
+		this.clearSpoolBackoff(peerSiteId);
 
 		const consistencyState = this.pendingConsistencyStream.get(peerSiteId);
 		if (consistencyState) {
@@ -528,6 +547,7 @@ export class WsTransport {
 		// recovery is covered by the drain call in the ws-client/ws-server open
 		// handlers; this timer covers the no-reconnect window. 30s matches the
 		// transfer window without hammering the DB.
+		this.running = true;
 		this.staleDurableWorkSweepTimer = setInterval(() => {
 			try {
 				this.sweepAndRedriveStaleDurableWork();
@@ -558,6 +578,8 @@ export class WsTransport {
 			clearInterval(this.staleDurableWorkSweepTimer);
 			this.staleDurableWorkSweepTimer = null;
 		}
+		this.running = false;
+		for (const peerSiteId of [...this.spoolBackoff.keys()]) this.clearSpoolBackoff(peerSiteId);
 		this.config.logger?.debug("WsTransport stopped");
 	}
 
@@ -1116,7 +1138,80 @@ export class WsTransport {
 		const sent = this.sendSpoolTransfer(nextHop, [
 			{ ...row, claim_state: "transferring", claim_token: token },
 		]);
-		if (!sent) rollbackUnsentDurableWorkTransfer(this.config.db, row.id, token);
+		if (!sent) {
+			rollbackUnsentDurableWorkTransfer(this.config.db, row.id, token);
+			// #456: nothing else re-drives a pending row on a live, persistently
+			// connected channel, so schedule a backoff drain to retry it.
+			this.scheduleSpoolBackoffRetry(nextHop, false);
+		}
+	}
+
+	/**
+	 * Schedule (or keep) a per-peer backoff retry of {@link drainDurableWorkSpool}
+	 * after a SPOOL_TRANSFER send was refused under backpressure (#456). The first
+	 * retry fires after the initial delay; each consecutive refusal doubles it up
+	 * to the cap. An already-armed timer is kept, not pushed back. A successful
+	 * drain, a genuine reconnect, peer removal, and {@link stop} clear the state.
+	 */
+	private scheduleSpoolBackoffRetry(peerSiteId: string, resendTransferring: boolean): void {
+		if (!this.running) return;
+		if (!this.peerConnections.has(peerSiteId)) return;
+		const initial = this.config.spoolBackoffInitialMs ?? WsTransport.SPOOL_BACKOFF_INITIAL_MS;
+		const max = this.config.spoolBackoffMaxMs ?? WsTransport.SPOOL_BACKOFF_MAX_MS;
+		const existing = this.spoolBackoff.get(peerSiteId);
+		if (existing?.timer) {
+			existing.resendTransferring ||= resendTransferring;
+			return;
+		}
+		const delayMs = existing ? Math.min(existing.delayMs * 2, max) : Math.min(initial, max);
+		const state: SpoolBackoffState = {
+			timer: null,
+			delayMs,
+			resendTransferring: (existing?.resendTransferring ?? false) || resendTransferring,
+		};
+		state.timer = setTimeout(() => {
+			state.timer = null;
+			if (this.spoolBackoff.get(peerSiteId) !== state) return;
+			try {
+				this.drainDurableWorkSpool(peerSiteId, "backoff", {
+					resendTransferring: state.resendTransferring,
+				});
+			} catch (error) {
+				this.config.logger?.warn("WsTransport spool backoff retry failed", {
+					peerSiteId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}, delayMs);
+		(state.timer as { unref?: () => void }).unref?.();
+		this.spoolBackoff.set(peerSiteId, state);
+		this.config.logger?.debug("WsTransport spool backoff retry scheduled", {
+			peerSiteId,
+			delayMs,
+		});
+	}
+
+	/**
+	 * A drain completed without a refusal. Clear the peer's backoff unless that
+	 * drain skipped transferring resends the pending retry still owes.
+	 */
+	private settleSpoolBackoff(peerSiteId: string, resentTransferring: boolean): void {
+		const state = this.spoolBackoff.get(peerSiteId);
+		if (!state) return;
+		if (state.resendTransferring && !resentTransferring) return;
+		this.clearSpoolBackoff(peerSiteId);
+	}
+
+	private clearSpoolBackoff(peerSiteId: string): void {
+		const state = this.spoolBackoff.get(peerSiteId);
+		if (!state) return;
+		if (state.timer) clearTimeout(state.timer);
+		this.spoolBackoff.delete(peerSiteId);
+	}
+
+	/** Number of peers with spool backoff state (armed or between retries). Test seam. */
+	pendingSpoolBackoffCount(): number {
+		return this.spoolBackoff.size;
 	}
 
 	/**
@@ -1184,7 +1279,16 @@ export class WsTransport {
 	 * final destination equals the peer route to it. Batched 100/frame. Runs on
 	 * both spokes and hubs.
 	 */
-	drainDurableWorkSpool(peerSiteId: string, reason: "reconnect" | "sweep" = "sweep"): void {
+	drainDurableWorkSpool(
+		peerSiteId: string,
+		reason: "reconnect" | "sweep" | "backoff" = "sweep",
+		options: { resendTransferring?: boolean } = {},
+	): void {
+		const resendTransferring = options.resendTransferring ?? true;
+		// A genuine reconnect is a fresh channel: restart the backoff ladder so a
+		// refusal on it retries promptly rather than at the old channel's delay.
+		if (reason === "reconnect") this.clearSpoolBackoff(peerSiteId);
+
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) return;
 
@@ -1230,9 +1334,11 @@ export class WsTransport {
 		// re-run), and the receiver's fence makes the redelivery idempotent. Boot
 		// recovery (resetProcessingDurableWork) only touches `processing`, never
 		// `transferring`, so a crashed sender resumes rather than double-inserting.
-		const transferring = readTransferringDurableWork(this.config.db).filter(
-			(row) => this.resolveSpoolNextHop(row.target_site_id) === peerSiteId,
-		);
+		const transferring = resendTransferring
+			? readTransferringDurableWork(this.config.db).filter(
+					(row) => this.resolveSpoolNextHop(row.target_site_id) === peerSiteId,
+				)
+			: [];
 
 		// Then begin transfers for pending rows whose next hop is this peer.
 		const pending = readPendingPeerTargetedDurableWork(this.config.db, this.config.siteId).filter(
@@ -1245,10 +1351,14 @@ export class WsTransport {
 		}
 
 		const all = [...transferring, ...begun];
-		if (all.length === 0) return;
+		if (all.length === 0) {
+			this.settleSpoolBackoff(peerSiteId, resendTransferring);
+			return;
+		}
 
 		let sentCount = 0;
 		let rolledBack = 0;
+		let refused = false;
 
 		const batchSize = 100;
 		for (let i = 0; i < all.length; i += batchSize) {
@@ -1272,9 +1382,20 @@ export class WsTransport {
 						rolledBack++;
 					}
 				}
+				refused = true;
 				break;
 			}
 			sentCount += batch.length;
+		}
+
+		// #456: a refused batch left rows unsent on a live channel. Retry on a
+		// bounded per-peer backoff instead of waiting for a reconnect or the next
+		// stale-transfer sweep. The retry re-sends transferring rows only when this
+		// refused pass was carrying them (their frame never left either).
+		if (refused) {
+			this.scheduleSpoolBackoffRetry(peerSiteId, transferring.length > 0);
+		} else {
+			this.settleSpoolBackoff(peerSiteId, resendTransferring);
 		}
 
 		// #253 send-path observability: one debug line per completed drain that shipped work.
@@ -1340,14 +1461,21 @@ export class WsTransport {
 			DURABLE_WORK_MAX_ATTEMPTS,
 			now,
 		);
-		if (reclaimed === 0) return;
 		// Each reclaimed transferring row is now pending. The drain re-begins + ships
 		// pending peer-targeted rows, so one drain per live peer re-sends everything
 		// the sweep freed (a row dead-lettered at the cap is not pending, so the drain
 		// correctly leaves it alone).
+		//
+		// With nothing reclaimed, still drain PENDING rows for every live peer (#456):
+		// a row rolled back under backpressure is pending with no frame on the wire,
+		// and this tick is the safety net behind the per-peer backoff retry. Fresh
+		// transferring rows are NOT re-sent in that case — their frame is in flight
+		// and the transfer-stale reclaim above owns their recovery. A drain over an
+		// empty spool is a cheap no-op.
+		const resendTransferring = reclaimed > 0;
 		for (const [peerSiteId] of this.peerConnections) {
 			if (peerSiteId === this.config.siteId) continue;
-			this.drainDurableWorkSpool(peerSiteId);
+			this.drainDurableWorkSpool(peerSiteId, "sweep", { resendTransferring });
 		}
 	}
 
