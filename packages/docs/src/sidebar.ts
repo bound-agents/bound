@@ -39,6 +39,7 @@ export const sidebar: SidebarGroup[] = [
 			{ label: "Terminal client (boundless)", slug: "interfaces/boundless" },
 			{ label: "Connect an ACP editor", slug: "interfaces/acp-editor" },
 			{ label: "Connect Discord", slug: "interfaces/discord" },
+			{ label: "Connect Telegram", slug: "interfaces/telegram" },
 		],
 	},
 	{

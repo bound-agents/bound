@@ -52,7 +52,7 @@ works there as well.
 | [`allowlist.js` / `allowlist.json`](#allowlistjs--allowlistjson) | Yes | Who may talk to the agent |
 | [`model_backends.js` / `model_backends.json`](#model_backendsjs--model_backendsjson) | Yes | LLM backends, routing, pricing, caching |
 | [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and outbound HTTP policy |
-| [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, etc.) |
+| [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, Telegram) |
 | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
 | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
 | [`psk.js` / `psk.json`](#pskjs--pskjson) | No | Hub-side sync pre-shared keys per spoke (secret) |
@@ -81,7 +81,7 @@ Maps Bound users to identities on supported platforms.
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `display_name` | string (non-empty) | — | Human-readable name. |
-| `platforms` | map&lt;string, string&gt; | absent | Identifies this Bound user on each platform, e.g. `{ "discord": "<discord-user-id>" }`. This is independent of connector-local `platforms.json` filtering. |
+| `platforms` | map&lt;string, string&gt; | absent | Identifies this Bound user on each platform, for example `{ "discord": "<discord-user-id>", "telegram": "<numeric-user-id>" }`. `telegram` values must be numeric user IDs and also admit the user through the Telegram connector's sender gate. |
 
 ---
 
@@ -287,10 +287,10 @@ subscriptions, with failover to standbys.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `platform` | string (non-empty) | — | Platform name, e.g. `discord`. |
-| `token` | string | absent | Bot token / credential. |
-| `signing_secret` | string | absent | Webhook signing secret. |
-| `allowed_users` | array&lt;string&gt; | `[]` | Connector-local platform user filter, independent of `allowlist.json` identity mapping. For Discord, this filters DMs and interactions. |
+| `platform` | string (non-empty) | — | Platform name: `discord` or `telegram`. |
+| `token` | string | absent | Bot token / credential. Required when `platform` is `telegram`. |
+| `signing_secret` | string | absent | Webhook signing secret. Rejected when `platform` is `telegram`. |
+| `allowed_users` | array&lt;string&gt; | `[]` | Connector-local platform user filter. For Discord, this filters DMs and interactions. For Telegram, entries must be numeric user IDs and combine with `allowlist.json` `platforms.telegram` mappings to gate both private chats and groups. |
 | `leadership` | enum | `auto` | `auto`, `leader`, `standby`, or `all` — this host's role in leader election. |
 | `failover_threshold_ms` | int > 0 | `30000` | How long a leader may be silent before a standby takes over. |
 
