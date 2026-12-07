@@ -19,6 +19,16 @@ export const userEntrySchema = z
 			}),
 	})
 	.strict()
+	.superRefine((entry, ctx) => {
+		const telegramId = entry.platforms?.telegram;
+		if (telegramId !== undefined && !/^\d+$/.test(telegramId)) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["platforms", "telegram"],
+				message: "platforms.telegram must be a numeric Telegram user ID (not an @username)",
+			});
+		}
+	})
 	.transform(({ discord_id: _legacy, ...rest }) => rest);
 
 export const allowlistSchema = z
@@ -577,7 +587,33 @@ const connectorConfigSchema = z
 		leadership: z.enum(["auto", "leader", "standby", "all"]).default("auto"),
 		failover_threshold_ms: durationMsSchema().default(30_000),
 	})
-	.strict();
+	.strict()
+	.superRefine((connector, ctx) => {
+		if (connector.platform !== "telegram") return;
+		if (!connector.token) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["token"],
+				message: "telegram connector requires a bot token from @BotFather",
+			});
+		}
+		if (connector.signing_secret !== undefined) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["signing_secret"],
+				message: "signing_secret is not used by the telegram connector",
+			});
+		}
+		connector.allowed_users.forEach((userId, index) => {
+			if (!/^\d+$/.test(userId)) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["allowed_users", index],
+					message: "telegram allowed_users entries must be numeric Telegram user IDs",
+				});
+			}
+		});
+	});
 
 export const platformsSchema = z
 	.object({

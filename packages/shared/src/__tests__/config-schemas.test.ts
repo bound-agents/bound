@@ -27,6 +27,23 @@ describe("Config schemas", () => {
 			expect(result.success).toBe(true);
 		});
 
+		it("accepts a numeric platforms.telegram user ID", () => {
+			const result = allowlistSchema.safeParse({
+				default_web_user: "alice",
+				users: { alice: { display_name: "Alice", platforms: { telegram: "123456789" } } },
+			});
+			expect(result.success).toBe(true);
+		});
+
+		it("rejects an @username in platforms.telegram", () => {
+			const result = allowlistSchema.safeParse({
+				default_web_user: "alice",
+				users: { alice: { display_name: "Alice", platforms: { telegram: "@alice" } } },
+			});
+			expect(result.success).toBe(false);
+			expect(result.error?.issues[0].path).toEqual(["users", "alice", "platforms", "telegram"]);
+		});
+
 		it("rejects empty users object", () => {
 			const config = {
 				default_web_user: "alice",
@@ -1304,6 +1321,52 @@ describe("Config schemas", () => {
 			};
 			const result = platformsSchema.safeParse(config);
 			expect(result.success).toBe(true);
+		});
+
+		it("accepts a telegram connector with a token and numeric allowed_users", () => {
+			const result = platformsSchema.safeParse({
+				connectors: [{ platform: "telegram", token: "123:abc", allowed_users: ["111", "222"] }],
+			});
+			expect(result.success).toBe(true);
+		});
+
+		it("rejects a telegram connector without a token", () => {
+			const result = platformsSchema.safeParse({
+				connectors: [{ platform: "telegram", allowed_users: ["111"] }],
+			});
+			expect(result.success).toBe(false);
+			expect(result.error?.issues[0].path).toEqual(["connectors", 0, "token"]);
+		});
+
+		it("rejects non-numeric telegram allowed_users and signing_secret", () => {
+			const result = platformsSchema.safeParse({
+				connectors: [
+					{
+						platform: "telegram",
+						token: "123:abc",
+						signing_secret: "x",
+						allowed_users: ["111", "@alice"],
+					},
+				],
+			});
+			expect(result.success).toBe(false);
+			const paths = result.error?.issues.map((i) => i.path.join("."));
+			expect(paths).toContain("connectors.0.signing_secret");
+			expect(paths).toContain("connectors.0.allowed_users.1");
+		});
+
+		it("does not apply telegram rules to other platforms", () => {
+			const result = platformsSchema.safeParse({
+				connectors: [{ platform: "discord", allowed_users: ["@not-numeric"] }],
+			});
+			expect(result.success).toBe(true);
+		});
+
+		it("rejects unknown keys on a telegram connector", () => {
+			const result = platformsSchema.safeParse({
+				connectors: [{ platform: "telegram", token: "123:abc", webhook_url: "https://x" }],
+			});
+			expect(result.success).toBe(false);
 		});
 
 		it("accepts empty connectors array for spoke nodes without platforms", () => {

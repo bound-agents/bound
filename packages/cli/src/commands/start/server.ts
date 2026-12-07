@@ -1527,12 +1527,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			delivery: "broadcast" as const,
 			async connect() {
 				appContext.logger.info(
-					"[platforms-mcp] Leader election: connect() — creating Discord servers",
+					"[platforms-mcp] Leader election: connect() — creating platform servers",
 				);
 
-				// Create Discord.js clients and register MCP servers for each connector
+				// Create platform clients (Discord, Telegram) and register MCP servers for each connector
 				if (platformMcpRegistry) {
-					const { setupDiscordServers } = await import("@bound/platforms");
+					const { setupDiscordServers, setupTelegramServers } = await import("@bound/platforms");
 					const { createModelCommandSpec } = await import("@bound/agent");
 					// Platform-native commands, handled deterministically on the
 					// leader (no inference): /model must work precisely when the
@@ -1552,6 +1552,13 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								platformMcpRegistry,
 								appContext.logger,
 								platformCommands,
+							);
+							await setupTelegramServers(
+								connectorConfig,
+								platformMcpRegistry,
+								appContext.logger,
+								platformCommands,
+								{ allowlist: appContext.config.allowlist },
 							);
 						} catch (err) {
 							appContext.logger.warn(

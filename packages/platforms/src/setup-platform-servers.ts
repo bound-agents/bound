@@ -1,5 +1,11 @@
-import type { Logger, PlatformConnectorConfig } from "@bound/shared";
+import type { AllowlistConfig, Logger, PlatformConnectorConfig } from "@bound/shared";
 import { createDiscordServer } from "./connectors/discord-server.js";
+import {
+	createTelegramApi,
+	type TelegramApi,
+	type TelegramUser,
+} from "./connectors/telegram-api.js";
+import { createTelegramServer, type TelegramServerOptions } from "./connectors/telegram-server.js";
 import type { PlatformMcpRegistry } from "./mcp-registry.js";
 import type { PlatformCommandSpec } from "./platform-commands.js";
 
@@ -267,6 +273,81 @@ export async function setupDiscordServers(
 		logger.info(`[platforms-mcp] Discord server registered for '${config.platform}'`);
 	} catch (err) {
 		logger.error("[platforms-mcp] Failed to setup Discord server", {
+			platform: config.platform,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		throw err;
+	}
+}
+
+/**
+ * Maps Telegram user IDs to allowlist usernames from `allowlist.json`
+ * `users.<name>.platforms.telegram`, so a Telegram author resolves to the
+ * same Bound user as the web UI and Discord, and is admitted by the
+ * connector's sender gate.
+ */
+export function telegramIdentitiesFromAllowlist(
+	allowlist: AllowlistConfig | undefined,
+): Record<string, string> {
+	const identities: Record<string, string> = {};
+	for (const [username, entry] of Object.entries(allowlist?.users ?? {})) {
+		const telegramId = entry.platforms?.telegram;
+		if (telegramId) identities[telegramId] = username;
+	}
+	return identities;
+}
+
+export interface TelegramSetupOptions {
+	/** Allowlist used to resolve `platforms.telegram` identities. */
+	allowlist?: AllowlistConfig;
+	/** Bot API client factory for tests; production builds a fetch-backed client. */
+	apiFactory?: (token: string) => TelegramApi;
+	/** Extra server tunables (poll timeout, retry delays) for tests. */
+	serverOptions?: Omit<TelegramServerOptions, "identities" | "commands" | "botUser">;
+}
+
+/**
+ * Sets up the Telegram MCP server for a `platform: "telegram"` connector.
+ *
+ * Only runs inside the leader's `connect()`, so exactly one host in the
+ * cluster long-polls `getUpdates` for the bot token (Telegram itself rejects
+ * concurrent pollers with HTTP 409). `getMe` validates the token before
+ * registration — a bad token fails fast instead of registering tools over a
+ * dead client, mirroring the Discord login-before-register ordering.
+ */
+export async function setupTelegramServers(
+	config: PlatformConnectorConfig,
+	registry: PlatformMcpRegistry,
+	logger: Logger,
+	commands?: PlatformCommandSpec[],
+	options: TelegramSetupOptions = {},
+): Promise<void> {
+	if (config.platform !== "telegram") return;
+	if (!config.token) {
+		throw new Error("telegram connector requires a bot token");
+	}
+
+	const api = (options.apiFactory ?? ((token: string) => createTelegramApi(token)))(config.token);
+	let server: ReturnType<typeof createTelegramServer> | null = null;
+	try {
+		const botUser = await api.call<TelegramUser>("getMe");
+		logger.info("[telegram] Bot authenticated", {
+			username: botUser.username ?? "unknown",
+			userId: String(botUser.id),
+		});
+		server = createTelegramServer(config, api, logger, {
+			...options.serverOptions,
+			identities: telegramIdentitiesFromAllowlist(options.allowlist),
+			commands,
+			botUser,
+		});
+		await registry.registerServer(config.platform, server);
+		logger.info(`[platforms-mcp] Telegram server registered for '${config.platform}'`);
+	} catch (err) {
+		// A server created before a registration failure is already polling;
+		// close it so a failed setup leaves no orphan poller behind.
+		await server?.close().catch(() => {});
+		logger.error("[platforms-mcp] Failed to setup Telegram server", {
 			platform: config.platform,
 			error: err instanceof Error ? err.message : String(err),
 		});

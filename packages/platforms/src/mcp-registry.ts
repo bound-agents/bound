@@ -137,7 +137,12 @@ export function setPlatformTelemetry(overrides?: Partial<PlatformTelemetry>): vo
 }
 
 function platformMetricName(name: string): string {
-	return name === "discord" || name === "discord-interaction" || name === "rss" ? name : "other";
+	return name === "discord" ||
+		name === "discord-interaction" ||
+		name === "rss" ||
+		name === "telegram"
+		? name
+		: "other";
 }
 
 export interface PlatformServerEntry {
