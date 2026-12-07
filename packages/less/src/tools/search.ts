@@ -8,6 +8,7 @@ import {
 	shouldSearchPath,
 } from "@bound/shared";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
+import { isReadDenied, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler } from "./types";
 
 /** Skip individual files larger than this to avoid pulling huge blobs into memory. */
@@ -24,10 +25,13 @@ function toRel(cwd: string, abs: string): string {
  * returned relative to `cwd` for readable output. Enumeration is cheap — it does
  * not read file content; that happens lazily in the search generator. A `root`
  * that names a single file yields just that file (when it passes the exclude
- * filter), so callers can search specific files.
+ * filter), so callers can search specific files. Under a deny-read sandbox
+ * (strict profile) a denied root, directory, or file is skipped silently, so a
+ * walk never enumerates or reads a credential store.
  */
-export function collectPaths(root: string, cwd: string): string[] {
+export function collectPaths(root: string, cwd: string, sandbox?: ResolvedSandboxConfig): string[] {
 	const out: string[] = [];
+	if (isReadDenied(root, sandbox)) return out;
 	try {
 		if (statSync(root).isFile()) {
 			const rel = toRel(cwd, root);
@@ -49,6 +53,7 @@ export function collectPaths(root: string, cwd: string): string[] {
 		}
 		for (const entry of entries) {
 			const abs = join(dir, entry.name);
+			if (isReadDenied(abs, sandbox)) continue;
 			// shouldSearchPath normalizes internally, so exclusion matching is unaffected.
 			const rel = toRel(cwd, abs);
 			if (entry.isDirectory()) {
@@ -84,7 +89,8 @@ export function* readLazily(paths: string[], cwd: string): Generator<SearchFileI
 }
 
 export function createSearchTool(hostname: string): ToolHandler {
-	return async (args, _signal, cwd) => {
+	return async (args, _signal, cwd, context) => {
+		const sandbox = context?.sandbox;
 		const effectiveCwd = resolveEffectiveCwd(cwd, args.cwd);
 		const provenance = formatProvenance(hostname, effectiveCwd, TOOL_NAMES.search);
 		const {
@@ -139,7 +145,7 @@ export function createSearchTool(hostname: string): ToolHandler {
 			const seen = new Set<string>();
 			const paths: string[] = [];
 			for (const root of roots) {
-				for (const rel of collectPaths(root, effectiveCwd)) {
+				for (const rel of collectPaths(root, effectiveCwd, sandbox)) {
 					if (seen.has(rel)) continue;
 					seen.add(rel);
 					paths.push(rel);

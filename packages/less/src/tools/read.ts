@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { formatWithHashes, isLikelyBinary } from "@bound/shared";
 import { checkDbRead } from "./db-guard";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
+import { DISABLED_SANDBOX, guardReadTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { createSubtreeGuidanceTracker, type SubtreeGuidanceTracker } from "./subtree-context";
 import { type ImageMediaType, TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
@@ -49,8 +50,8 @@ function detectImageType(buffer: Buffer): ImageMediaType | undefined {
  */
 export function createReadTool(hostname: string): ToolHandler {
 	const tracker = createSubtreeGuidanceTracker();
-	return async (args, _signal, cwd) => {
-		return readToolImpl(hostname, args, cwd, tracker);
+	return async (args, _signal, cwd, context) => {
+		return readToolImpl(hostname, args, cwd, tracker, context?.sandbox ?? DISABLED_SANDBOX);
 	};
 }
 
@@ -67,6 +68,7 @@ function readOne(
 	cwd: string,
 	offset: number | undefined,
 	limit: number | undefined,
+	sandbox: ResolvedSandboxConfig = DISABLED_SANDBOX,
 ): ReadOneOutcome {
 	const resolvedPath = isAbsolute(displayPath) ? displayPath : resolve(cwd, displayPath);
 	const ok = (blocks: ToolResult["content"]): ReadOneOutcome => ({
@@ -74,6 +76,12 @@ function readOne(
 		isError: false,
 		readPaths: [resolvedPath],
 	});
+
+	// Strict profile (#470): credential stores stay unreadable to file tools too.
+	const readDenied = guardReadTarget(TOOL_NAMES.read, displayPath, cwd, sandbox);
+	if (readDenied) {
+		return { blocks: [{ type: "text", text: readDenied }], isError: true, readPaths: [] };
+	}
 
 	// System-DB guard (#207): reading the raw SQLite file works but races the
 	// WAL and returns bytes, not rows — advise toward `query` without blocking.
@@ -138,6 +146,7 @@ function readMany(
 	cwd: string,
 	offset: number | undefined,
 	limit: number | undefined,
+	sandbox: ResolvedSandboxConfig = DISABLED_SANDBOX,
 ): ReadOneOutcome {
 	const blocks: ToolResult["content"] = [];
 	let pending: string[] = [];
@@ -150,7 +159,7 @@ function readMany(
 	let failures = 0;
 	const readPaths: string[] = [];
 	for (const p of paths) {
-		const outcome = readOne(p, cwd, offset, limit);
+		const outcome = readOne(p, cwd, offset, limit, sandbox);
 		if (outcome.isError) failures++;
 		readPaths.push(...outcome.readPaths);
 		const header = `=== ${p} ===`;
@@ -193,6 +202,7 @@ async function readToolImpl(
 	args: Record<string, unknown>,
 	cwd: string,
 	tracker: SubtreeGuidanceTracker,
+	sandbox: ResolvedSandboxConfig = DISABLED_SANDBOX,
 ): Promise<ToolResult> {
 	const { file_path, paths, offset, limit } = args as {
 		file_path?: string;
@@ -218,7 +228,7 @@ async function readToolImpl(
 		}
 		const list =
 			typeof file_path === "string" && file_path.length > 0 ? [file_path, ...paths] : paths;
-		const outcome = readMany(list as string[], effectiveCwd, offset, limit);
+		const outcome = readMany(list as string[], effectiveCwd, offset, limit, sandbox);
 		const result: ToolResult = { content: [provenance, ...outcome.blocks] };
 		if (outcome.isError) result.isError = true;
 		return withSubtreeGuidance(result, outcome, cwd, tracker);
@@ -228,7 +238,7 @@ async function readToolImpl(
 		return fail("Error: file_path is required and must be a string");
 	}
 
-	const outcome = readOne(file_path, effectiveCwd, offset, limit);
+	const outcome = readOne(file_path, effectiveCwd, offset, limit, sandbox);
 	const result: ToolResult = { content: [provenance, ...outcome.blocks] };
 	if (outcome.isError) result.isError = true;
 	return withSubtreeGuidance(result, outcome, cwd, tracker);

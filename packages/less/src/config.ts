@@ -74,6 +74,10 @@ const sandboxConfigSchema = z
 		writablePaths: z.array(z.string()).default([]),
 		network: z.enum(["open", "blocked"]).default("open"),
 		onUnavailable: z.enum(["passthrough", "error"]).default("error"),
+		// `strict` hides host credential stores (~/.ssh, ~/.aws, …) from sandboxed
+		// commands and file tools; `denyRead` adds operator paths on top.
+		profile: z.enum(["default", "strict"]).default("default"),
+		denyRead: z.array(z.string().min(1)).default([]),
 	})
 	.strict();
 

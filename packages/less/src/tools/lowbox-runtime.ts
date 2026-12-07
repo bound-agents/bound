@@ -183,7 +183,10 @@ export function buildLowboxArgs(
 ): string[] {
 	// Test namespaces mint a fresh capability SID per run, so walking the host's
 	// PATH toolchains there would restamp tens of thousands of files per test.
-	const roots = readonlyRoots ?? (testNamespace ? [] : defaultUserPathReadonlyRoots());
+	const roots = filterDeniedReadonlyRoots(
+		readonlyRoots ?? (testNamespace ? [] : defaultUserPathReadonlyRoots()),
+		cfg.denyRead ?? [],
+	);
 	return [
 		"spawn",
 		"--control-handle",
@@ -227,6 +230,48 @@ export function buildLowboxArgs(
 
 function isPowerShell(shell: ResolvedShell): boolean {
 	return /(^|[\\/])(powershell|pwsh)(\.exe)?$/i.test(shell.command);
+}
+
+/** True when `key` equals `root` or sits beneath it (both {@link normalizeKey}ed). */
+function keyWithin(key: string, root: string): boolean {
+	return key === root || key.startsWith(`${root}\\`);
+}
+
+/**
+ * Strict profile on Windows. An AppContainer reads nothing in the user profile
+ * unless the helper stamps an ACE for it, so hiding a credential store means
+ * never granting it: a readonly root that is, contains, or sits inside a
+ * deny-read path is dropped from the grant list (the tool it carried stops
+ * resolving rather than the credential leaking). Comparison is
+ * case-insensitive and separator-agnostic, against both the lexical and the
+ * resolved spelling of each side.
+ */
+export function filterDeniedReadonlyRoots(roots: string[], denyRead: readonly string[]): string[] {
+	if (denyRead.length === 0) return roots;
+	const denied = denyRead.flatMap((path) => [normalizeKey(path), normalizeKey(realOrSelf(path))]);
+	return roots.filter((root) => {
+		const keys = [normalizeKey(root), normalizeKey(realOrSelf(root))];
+		return !keys.some((key) => denied.some((d) => keyWithin(key, d) || keyWithin(d, key)));
+	});
+}
+
+/**
+ * Writable roots (policy cwd, spawn cwd, temp root, worktree gitdirs, operator
+ * extras) that equal or contain a deny-read path. The helper grants a writable
+ * root with inheritance, so such a root would expose the credential store and
+ * the lowbox has no deny-ACE path to subtract it; {@link spawnLowbox} refuses to
+ * run instead of silently weakening `strict`.
+ */
+export function lowboxDenyReadConflicts(
+	writableRoots: string[],
+	denyRead: readonly string[],
+): string[] {
+	if (denyRead.length === 0) return [];
+	const denied = denyRead.flatMap((path) => [normalizeKey(path), normalizeKey(realOrSelf(path))]);
+	return writableRoots.filter((root) => {
+		const keys = [normalizeKey(root), normalizeKey(realOrSelf(root))];
+		return keys.some((key) => denied.some((d) => keyWithin(d, key)));
+	});
 }
 
 const BROAD_PROFILE_CHILDREN = [
@@ -460,6 +505,23 @@ export async function spawnLowbox(
 	testNamespace?: string,
 	options: SpawnLowboxOptions = {},
 ): Promise<SandboxSpawnResult> {
+	const conflicts = lowboxDenyReadConflicts(
+		[
+			policyCwd,
+			cwd,
+			process.env.TEMP ?? cwd,
+			...(cfg.gitWorktreeMetadata
+				? [cfg.gitWorktreeMetadata.gitdir, cfg.gitWorktreeMetadata.commondir]
+				: []),
+			...cfg.writablePaths,
+		],
+		cfg.denyRead ?? [],
+	);
+	if (conflicts.length > 0) {
+		throw new Error(
+			`Filesystem sandbox refused: writable root(s) ${conflicts.join(", ")} contain a deny-read path (strict profile / sandbox.denyRead). The AppContainer lowbox cannot hide a credential store inside a granted root; move the workspace or remove the overlapping sandbox.writablePaths entry.`,
+		);
+	}
 	const helper = resolveLowboxHelperPath();
 	const controlFd = 3;
 	// #414: git inside the lowbox gets credentials only through the get-only host broker,

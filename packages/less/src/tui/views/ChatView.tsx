@@ -304,7 +304,13 @@ function describeSandboxStatus(
 	}
 	const roots = computeWritableRoots(cwd, effective);
 	const rootList = roots.map((r) => `  - ${r}`).join("\n");
-	return `/sandbox: ON (${overrideLabel}) — writes confined to:\n${rootList}`;
+	const profile = effective.profile ?? "default";
+	const denied = effective.denyRead ?? [];
+	const readLine =
+		denied.length > 0
+			? `\nprofile: ${profile} — reads denied for ${denied.length} credential path${denied.length === 1 ? "" : "s"}:\n${denied.map((p) => `  - ${p}`).join("\n")}`
+			: `\nprofile: ${profile} — the whole filesystem is readable.`;
+	return `/sandbox: ON (${overrideLabel}) — writes confined to:\n${rootList}${readLine}`;
 }
 
 export interface ChatViewProps {

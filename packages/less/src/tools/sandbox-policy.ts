@@ -25,7 +25,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 /**
@@ -117,6 +117,50 @@ export type SandboxNetwork = "open" | "blocked";
 type SandboxOnUnavailable = "passthrough" | "error";
 
 /**
+ * Read posture of the sandbox. `default` keeps the whole filesystem readable
+ * (deny-writes-only). `strict` additionally hides the host credential stores in
+ * {@link STRICT_DENY_READ_PATHS} from sandboxed commands and the file tools.
+ */
+export type SandboxProfile = "default" | "strict";
+
+/**
+ * Home-relative credential locations the `strict` profile hides. Each entry is
+ * denied (read, metadata, and write) at the OS sandbox boundary and refused by
+ * the in-process file-tool read guard. Entries that do not exist when a command
+ * spawns are skipped: there is nothing to read, and bubblewrap refuses to start
+ * with a missing deny target.
+ */
+export const STRICT_DENY_READ_PATHS: readonly string[] = [
+	".ssh",
+	".aws",
+	".azure",
+	".gnupg",
+	".kube",
+	".docker/config.json",
+	".config/gh",
+	".config/hub",
+	".config/gcloud",
+	".config/op",
+	".config/doctl",
+	".netrc",
+	".npmrc",
+	".yarnrc.yml",
+	".pypirc",
+	".git-credentials",
+	".cargo/credentials",
+	".cargo/credentials.toml",
+	".terraform.d/credentials.tfrc.json",
+	".vault-token",
+	".password-store",
+	".bash_history",
+	".zsh_history",
+	".python_history",
+	".psql_history",
+	".mysql_history",
+	".node_repl_history",
+];
+
+/**
  * Git worktree metadata captured while Boundless initializes the session, before
  * the model receives a filesystem-writing tool. It is deliberately not derived
  * from `.git` at tool-execution time: that file is workspace-controlled.
@@ -144,6 +188,13 @@ export interface ResolvedSandboxConfig {
 	 * exact set). Not part of the config schema; operators never set it.
 	 */
 	lowboxReadonlyRoots?: string[];
+	/** Read posture; absent means `default`. */
+	profile?: SandboxProfile;
+	/**
+	 * Absolute (lexical) paths hidden from sandboxed reads: the `strict` profile's
+	 * {@link STRICT_DENY_READ_PATHS} plus any operator `denyRead` entries.
+	 */
+	denyRead?: string[];
 }
 
 /**
@@ -157,7 +208,34 @@ export type SandboxSetting =
 			writablePaths?: string[];
 			network?: SandboxNetwork;
 			onUnavailable?: SandboxOnUnavailable;
+			profile?: SandboxProfile;
+			denyRead?: string[];
 	  };
+
+/**
+ * Expand one `denyRead` entry to an absolute path: `~` and `~/…` are relative to
+ * the home directory, absolute paths pass through, and any other relative entry
+ * is taken as home-relative (the shape of {@link STRICT_DENY_READ_PATHS}).
+ */
+export function expandDenyReadEntry(entry: string, home: string = homedir()): string {
+	if (entry === "~") return home;
+	if (entry.startsWith("~/") || entry.startsWith("~\\")) return join(home, entry.slice(2));
+	if (isAbsolute(entry)) return entry;
+	return join(home, entry);
+}
+
+/**
+ * The effective lexical deny-read list for a profile plus operator extras,
+ * de-duplicated in first-seen order.
+ */
+export function resolveDenyRead(
+	profile: SandboxProfile,
+	extras: readonly string[] = [],
+	home: string = homedir(),
+): string[] {
+	const entries = [...(profile === "strict" ? STRICT_DENY_READ_PATHS : []), ...extras];
+	return [...new Set(entries.map((entry) => expandDenyReadEntry(entry, home)))];
+}
 
 /** A disabled sandbox — the explicit "run commands unsandboxed" posture. */
 export const DISABLED_SANDBOX: ResolvedSandboxConfig = {
@@ -345,8 +423,11 @@ export interface SandboxSpawnResult {
 export function resolveSandboxConfig(
 	setting: SandboxSetting | undefined,
 	cwd: string = process.cwd(),
+	home: string = homedir(),
 ): ResolvedSandboxConfig {
 	const options = typeof setting === "object" ? setting : {};
+	const profile = options.profile ?? "default";
+	const denyRead = resolveDenyRead(profile, options.denyRead ?? [], home);
 	const base: ResolvedSandboxConfig =
 		setting === false
 			? DISABLED_SANDBOX
@@ -355,12 +436,40 @@ export function resolveSandboxConfig(
 					writablePaths: options.writablePaths ?? [],
 					network: options.network ?? "open",
 					onUnavailable: options.onUnavailable ?? "error",
+					profile,
+					...(denyRead.length > 0 ? { denyRead } : {}),
 				};
 	// This runs while Boundless creates its tool session, before the model can
 	// create or rewrite cwd/.git. Failure is intentionally fail-closed: linked
 	// worktree git writes lose their external grants rather than widening them.
 	const gitWorktreeMetadata = captureGitWorktreeMetadata(cwd);
 	return gitWorktreeMetadata ? { ...base, gitWorktreeMetadata } : base;
+}
+
+/**
+ * The OS-level deny targets for {@link ResolvedSandboxConfig.denyRead}: every
+ * entry that exists right now, canonicalized. Missing entries are dropped —
+ * bubblewrap aborts on a missing deny target, and an absent file holds nothing
+ * to read. Seatbelt and the Windows guard also receive the lexical spelling when
+ * it differs (a symlinked home), so either name is denied; bubblewrap gets only
+ * the canonical target because it refuses a deny entry that aliases another.
+ */
+export function computeDeniedReadPaths(
+	cfg: ResolvedSandboxConfig,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const out = new Set<string>();
+	for (const entry of cfg.denyRead ?? []) {
+		let canonical: string;
+		try {
+			canonical = realpathSync(entry);
+		} catch {
+			continue;
+		}
+		out.add(canonical);
+		if (platform !== "linux" && canonical !== entry) out.add(entry);
+	}
+	return [...out];
 }
 
 /**
@@ -416,6 +525,12 @@ export function buildPolicy(
 	// mxc resolves a path listed as both readonly and readwrite to readonly, so a
 	// top-level root that is itself writable (Linux /tmp) stays out of the read set.
 	const writable = new Set(readwritePaths);
+	// Strict profile: credential stores are carved out of the read-everywhere
+	// grant. mxc applies deniedPaths over broader allows on both backends
+	// (seatbelt emits `deny file-read* file-read-metadata file-write*`, bubblewrap
+	// masks the mount), resolving any overlap with a readonly/readwrite grant to
+	// the most restrictive intent.
+	const deniedPaths = computeDeniedReadPaths(cfg, platform);
 	return {
 		filesystem: {
 			readwritePaths,
@@ -437,6 +552,7 @@ export function buildPolicy(
 				...readableRoots(platform).filter((root) => !writable.has(root)),
 				...computeGitProtectedPaths(cwd, undefined, cfg.gitWorktreeMetadata),
 			],
+			...(deniedPaths.length > 0 ? { deniedPaths } : {}),
 		},
 		// v1 directional network. All egress/ingress defaults are 'deny' when
 		// omitted, so "blocked" is the empty object (a full block). "open" must be
@@ -837,6 +953,8 @@ export interface WritePathCheck {
 	 * "outside the writable set" denial, so {@link formatWriteDenied} can explain it.
 	 */
 	gitProtected?: boolean;
+	/** True when the target falls under a deny-read path (strict profile / `denyRead`). */
+	readDenied?: boolean;
 }
 
 /**
@@ -861,7 +979,98 @@ export function checkWritePath(
 	// read-only (see computeGitProtectedPaths), so the protected check must win
 	// over the writable check.
 	const gitProtected = protectedRoots.some((root) => isWithin(resolvedTarget, root));
-	return { allowed: withinWritable && !gitProtected, resolvedTarget, writableRoots, gitProtected };
+	// A deny-read path is also unwritable: mxc's deniedPaths blocks writes too, so
+	// the in-process guard matches it even where an extra writable root covers it.
+	const readDenied = deniedReadRootFor(absTarget, resolvedTarget, cfg) !== undefined;
+	return {
+		allowed: withinWritable && !gitProtected && !readDenied,
+		resolvedTarget,
+		writableRoots,
+		gitProtected,
+		...(readDenied ? { readDenied } : {}),
+	};
+}
+
+/**
+ * The deny-read root covering a path, checked against both the lexical target
+ * and its symlink-resolved form, and against both spellings of each root.
+ */
+function deniedReadRootFor(
+	absTarget: string,
+	resolvedTarget: string,
+	cfg: ResolvedSandboxConfig,
+): string | undefined {
+	for (const entry of cfg.denyRead ?? []) {
+		const roots = [entry];
+		try {
+			const canonical = realpathSync(entry);
+			if (canonical !== entry) roots.push(canonical);
+		} catch {
+			// Missing root: the lexical spelling still guards a later creation.
+		}
+		if (roots.some((root) => isWithin(absTarget, root) || isWithin(resolvedTarget, root))) {
+			return entry;
+		}
+	}
+	return undefined;
+}
+
+/** Result of a {@link checkReadPath} validation against the deny-read list. */
+export interface ReadPathCheck {
+	allowed: boolean;
+	resolvedTarget: string;
+	/** The configured deny-read entry that covers the target, when denied. */
+	deniedRoot?: string;
+}
+
+/**
+ * In-process mirror of the sandbox's deny-read carve-out for the TS file tools
+ * (read, search, read_structure, find_symbol, ast_query, copy), which read with
+ * `fs` directly and never pass through the OS sandbox. Symlinks are resolved
+ * through the deepest existing ancestor, so a workspace link into `~/.ssh` is
+ * refused like the direct path. Callers enforce only when `cfg.enabled`.
+ */
+export function checkReadPath(
+	targetPath: string,
+	cwd: string,
+	cfg: ResolvedSandboxConfig,
+): ReadPathCheck {
+	const absTarget = isAbsolute(targetPath) ? targetPath : resolve(cwd, targetPath);
+	const resolvedTarget = resolveThroughExisting(absTarget);
+	const deniedRoot = deniedReadRootFor(absTarget, resolvedTarget, cfg);
+	return deniedRoot === undefined
+		? { allowed: true, resolvedTarget }
+		: { allowed: false, resolvedTarget, deniedRoot };
+}
+
+/**
+ * In-process read guard for the TS file tools. Returns the denial text, or null
+ * when the read is allowed, nothing is denied, or the sandbox is disabled.
+ */
+export function guardReadTarget(
+	toolName: string,
+	targetPath: string,
+	cwd: string,
+	cfg: ResolvedSandboxConfig,
+): string | null {
+	if (!cfg.enabled || !cfg.denyRead || cfg.denyRead.length === 0) return null;
+	const check = checkReadPath(targetPath, cwd, cfg);
+	if (check.allowed) return null;
+	return [
+		`Error: ${toolName} refused — "${targetPath}" resolves to ${check.resolvedTarget}, which is under the sandbox deny-read path ${check.deniedRoot}.`,
+		"",
+		`The ${cfg.profile === "strict" ? "strict sandbox profile" : "sandbox.denyRead setting"} hides host credential stores from sandboxed commands and file tools. Only the operator can change this, in the boundless config or with /sandbox.`,
+	].join("\n");
+}
+
+/**
+ * Predicate form of {@link checkReadPath} for directory walks (search, code
+ * intel): true when `absPath` must be skipped. Always false when the sandbox is
+ * disabled or nothing is denied, so the walk costs nothing in the default profile.
+ */
+export function isReadDenied(absPath: string, cfg: ResolvedSandboxConfig | undefined): boolean {
+	if (!cfg?.enabled || !cfg.denyRead || cfg.denyRead.length === 0) return false;
+	return deniedReadRootFor(absPath, resolveThroughExisting(absPath), cfg) !== undefined;
 }
 
 /**
@@ -890,6 +1099,9 @@ export function formatWriteDenied(
 	targetPath: string,
 	check: WritePathCheck,
 ): string {
+	if (check.readDenied) {
+		return `Error: ${toolName} refused — "${targetPath}" resolves to ${check.resolvedTarget}, which is under a sandbox deny-read path (strict profile / sandbox.denyRead); it is neither readable nor writable inside the sandbox.`;
+	}
 	if (check.gitProtected) {
 		return [
 			`Error: ${toolName} refused — "${targetPath}" resolves to ${check.resolvedTarget}, a Git exec-surface path (.git/hooks or .git/config) the sandbox keeps read-only.`,

@@ -7,6 +7,7 @@ import {
 	type SymbolKindFilter,
 } from "@bound/shared";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
+import type { ResolvedSandboxConfig } from "./sandbox-policy";
 import { collectPaths, readLazily } from "./search";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
@@ -17,7 +18,11 @@ function errorResult(provenance: ToolResult["content"][number], message: string)
 }
 
 /** Resolve path/paths scopes to relative candidate files, or an error message. */
-function collectScopedFiles(args: ScopedArgs, effectiveCwd: string): string[] | string {
+function collectScopedFiles(
+	args: ScopedArgs,
+	effectiveCwd: string,
+	sandbox?: ResolvedSandboxConfig,
+): string[] | string {
 	if (
 		args.paths !== undefined &&
 		(!Array.isArray(args.paths) || !args.paths.every((p) => typeof p === "string" && p.length > 0))
@@ -44,7 +49,7 @@ function collectScopedFiles(args: ScopedArgs, effectiveCwd: string): string[] | 
 	const paths: string[] = [];
 	for (const root of roots) {
 		// Sorted so hits come back in a stable order across platforms and runs.
-		for (const rel of collectPaths(root, effectiveCwd).sort()) {
+		for (const rel of collectPaths(root, effectiveCwd, sandbox).sort()) {
 			if (seen.has(rel)) continue;
 			seen.add(rel);
 			paths.push(rel);
@@ -61,10 +66,10 @@ function createCodeIntelTool(
 		files: ReturnType<typeof readLazily>,
 	) => CodeIntelResult | string,
 ): ToolHandler {
-	return async (args, _signal, cwd) => {
+	return async (args, _signal, cwd, context) => {
 		const effectiveCwd = resolveEffectiveCwd(cwd, args.cwd);
 		const provenance = formatProvenance(hostname, effectiveCwd, toolName);
-		const paths = collectScopedFiles(args, effectiveCwd);
+		const paths = collectScopedFiles(args, effectiveCwd, context?.sandbox);
 		if (typeof paths === "string") return errorResult(provenance, paths);
 		try {
 			const result = run(args, readLazily(paths, effectiveCwd));

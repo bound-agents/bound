@@ -2,7 +2,12 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { checkDbRead, checkDbWrite } from "./db-guard";
 import { formatProvenance } from "./provenance";
-import { DISABLED_SANDBOX, guardWriteTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
+import {
+	DISABLED_SANDBOX,
+	guardReadTarget,
+	guardWriteTarget,
+	type ResolvedSandboxConfig,
+} from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
 // "satellite" is the Boundless Satellite Station -- the host disk where
@@ -220,6 +225,18 @@ async function copyToolImpl(
 		}
 	}
 	const dbNote = source === "satellite" ? checkDbRead(sourcePath, cwd) : null;
+
+	// Strict profile (#470): a satellite-source copy is a host read; refuse a
+	// credential store before its bytes leave the host.
+	if (source === "satellite") {
+		const readDenied = guardReadTarget(
+			"boundless_copy",
+			sourcePath,
+			cwd,
+			sandbox ?? DISABLED_SANDBOX,
+		);
+		if (readDenied) return errorResult(provenance, readDenied);
+	}
 
 	const readResult = await readSource(source, sourcePath, cwd, deps.boundUrl);
 	if ("error" in readResult) {
