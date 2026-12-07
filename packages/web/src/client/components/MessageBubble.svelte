@@ -2,10 +2,12 @@
 	import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { renderMarkdown } from "../lib/markdown";
+	import { groupMedia, type MediaItem, mediaItemFromBlock } from "../lib/media-gallery";
 	import { mermaid } from "../lib/mermaid";
 	import { isUnreadableBlockArray, UNREADABLE_CONTENT_PLACEHOLDER } from "../lib/message-grouping";
 	import { getLineColor } from "../lib/metro-lines";
 	import { parseToolResultContent } from "../lib/tool-result-content";
+	import MediaGallery from "./MediaGallery.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 
 	interface Props {
@@ -46,8 +48,10 @@
 	const isError = $derived(role === "tool_result" && exitCode !== null && exitCode !== 0);
 
 	// Standalone tool results: project a serialized ContentBlock[] into text,
-	// images, and attachment labels instead of dumping the JSON array.
+	// media, and attachment labels instead of dumping the JSON array. Runs of
+	// media collapse into one gallery (#475).
 	const toolResult = $derived(role === "tool_result" ? parseToolResultContent(content) : null);
+	const toolResultParts = $derived(toolResult ? groupMedia(toolResult.parts) : []);
 
 	// Developer rows carry injected context (#323). Notification rows parse into a
 	// labelled card with the provenance tag stripped; the agent still reads the
@@ -91,22 +95,17 @@
 	});
 
 	// Parse content: if the DB row is a JSON-serialized ContentBlock[],
-	// split into typed display blocks (text, image, or fallback text).
+	// split into typed display blocks (text, media, or fallback text).
 	interface TextBlock {
 		kind: "text";
 		text: string;
-	}
-	interface ImageBlock {
-		kind: "image";
-		src: string;
-		alt: string;
 	}
 	interface ThinkingBlock {
 		kind: "thinking";
 		text: string;
 		redacted?: boolean;
 	}
-	type DisplayBlock = TextBlock | ImageBlock | ThinkingBlock;
+	type DisplayBlock = TextBlock | MediaItem | ThinkingBlock;
 
 	const displayBlocks = $derived.by((): DisplayBlock[] => {
 		if (role !== "user" && role !== "assistant") return [{ kind: "text", text: content }];
@@ -125,22 +124,8 @@
 					if (b.type === "text" && typeof b.text === "string" && b.text) {
 						return { kind: "text", text: b.text };
 					}
-					if (b.type === "image") {
-						const source = b.source as Record<string, unknown> | undefined;
-						if (!source) return null;
-						const alt = typeof b.description === "string" ? b.description : "image";
-						if (source.type === "base64" && typeof source.data === "string") {
-							const media = (source.media_type as string) || "image/png";
-							return { kind: "image", src: `data:${media};base64,${source.data}`, alt };
-						}
-						if (source.type === "file_ref" && typeof source.file_id === "string") {
-							return {
-								kind: "image",
-								src: `/api/files/download?id=${encodeURIComponent(source.file_id)}`,
-								alt,
-							};
-						}
-					}
+					const media = mediaItemFromBlock(b);
+					if (media) return media;
 					return null;
 				})
 				.filter((b): b is DisplayBlock => b !== null);
@@ -153,6 +138,12 @@
 		}
 		return [{ kind: "text", text: content }];
 	});
+
+	// Media runs render as one gallery; text blocks keep their displayBlocks
+	// index so the markdown map below still lines up.
+	const renderBlocks = $derived(
+		groupMedia(displayBlocks.map((block, index) => ({ ...block, index }))),
+	);
 
 	// Rendered HTML keyed by displayBlocks index (text blocks only).
 	let renderedMap = $state<Record<number, string>>({});
@@ -186,11 +177,11 @@
 				{roleLabel}
 			</span>
 		</div>
-		{#each toolResult?.parts ?? [] as part, partIdx (partIdx)}
+		{#each toolResultParts as part, partIdx (partIdx)}
 			{#if part.kind === "text"}
 				<pre class="tool-output" class:tool-output-error={isError}>{part.text}</pre>
-			{:else if part.kind === "image"}
-				<div class="content-image"><img src={part.src} alt={part.alt} loading="lazy" /></div>
+			{:else if part.kind === "gallery"}
+				<div class="content-image"><MediaGallery items={part.items} /></div>
 			{:else}
 				<div class="tool-attachment mono">{part.label}</div>
 			{/if}
@@ -237,18 +228,15 @@
 				{/if}
 			{/if}
 		</div>
-		{#each displayBlocks as block, i}
+		{#each renderBlocks as block, i (i)}
 			{#if block.kind === "thinking"}
 				<ReasoningBlock text={block.text} redacted={block.redacted} {lineColor} />
-			{:else if block.kind === "image"}
-				<div class="content-image">
-					<img src={block.src} alt={block.alt} loading="lazy" />
-					{#if block.alt && block.alt !== "image"}
-						<span class="image-caption">{block.alt}</span>
-					{/if}
+			{:else if block.kind === "gallery"}
+				<div class="content-image"><MediaGallery items={block.items} /></div>
+			{:else if renderedMap[block.index]}
+				<div class="content md-content" use:mermaid={renderedMap[block.index]}>
+					{@html renderedMap[block.index]}
 				</div>
-			{:else if renderedMap[i]}
-				<div class="content md-content" use:mermaid={renderedMap[i]}>{@html renderedMap[i]}</div>
 			{:else}
 				<div class="content">{block.text}</div>
 			{/if}
@@ -314,23 +302,6 @@
 
 	.content-image {
 		margin: 6px 0;
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.content-image img {
-		max-width: 100%;
-		max-height: 480px;
-		object-fit: contain;
-		border: 1px solid var(--rule-faint);
-		border-radius: 4px;
-	}
-
-	.image-caption {
-		font-size: 12px;
-		color: var(--ink-3);
-		font-family: var(--font-mono);
 	}
 
 	.system {

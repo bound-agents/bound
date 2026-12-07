@@ -3,12 +3,16 @@
 	import { Check, ChevronDown, ChevronUp, Cog, Wrench } from "lucide-svelte";
 	import { untrack } from "svelte";
 	import { renderMarkdown } from "../lib/markdown";
+	import { groupMedia, type MediaItem } from "../lib/media-gallery";
 	import { mermaid } from "../lib/mermaid";
 	import { extractScheduledTaskRefs } from "../lib/scheduled-task-cards";
-	import { parseToolCallContent, type ToolUseBlock } from "../lib/tool-call-content";
-	import { parseToolResultContent } from "../lib/tool-result-content";
+	import { parseToolCallContent } from "../lib/tool-call-content";
+	import { previewToolInput } from "../lib/tool-input-format";
+	import { parseToolResultContent, type ToolResultDisplay } from "../lib/tool-result-content";
+	import MediaGallery from "./MediaGallery.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 	import TaskCard from "./TaskCard.svelte";
+	import ToolInputView from "./ToolInputView.svelte";
 
 	// Renders a run of consecutive tool_call messages as a single Agent turn.
 	// Each message's `content` is a JSON-stringified ContentBlock[] (see
@@ -80,6 +84,27 @@
 	const totalCount = $derived(allToolUses.length);
 	const scheduledTaskRefs = $derived(extractScheduledTaskRefs(allToolUses, resultsByToolUseId));
 
+	// Parse each result once: the expanded body renders it, and the collapsed
+	// row header peeks at its images (#459) so an image read is visible without
+	// opening the row.
+	const parsedResults = $derived.by(() => {
+		const out: Record<string, ToolResultDisplay> = {};
+		for (const tu of allToolUses) {
+			const result = resultsByToolUseId[tu.id];
+			if (result) out[tu.id] = parseToolResultContent(result.content);
+		}
+		return out;
+	});
+
+	const PEEK_MAX = 3;
+
+	function peekImages(display: ToolResultDisplay | undefined): MediaItem[] {
+		if (!display) return [];
+		return display.parts
+			.filter((p): p is MediaItem => p.kind === "image" || p.kind === "video")
+			.slice(0, PEEK_MAX);
+	}
+
 	const summaryNames = $derived.by(() => {
 		const names = allToolUses.map((t) => t.name);
 		const uniq: string[] = [];
@@ -148,18 +173,6 @@
 		if (next.has(id)) next.delete(id);
 		else next.add(id);
 		expandedTools = next;
-	}
-
-	function formatInput(input: unknown): string {
-		if (input === null || input === undefined) return "";
-		if (typeof input === "string") return input;
-		return JSON.stringify(input, null, 2);
-	}
-
-	function previewInput(input: unknown): string {
-		const str = formatInput(input).replace(/\s+/g, " ").trim();
-		if (str.length <= 80) return str;
-		return `${str.slice(0, 77)}…`;
 	}
 </script>
 
@@ -236,6 +249,8 @@
 						{/if}
 						{#each p.toolUses as tu (tu.id)}
 							{@const result = resultsByToolUseId[tu.id]}
+							{@const display = parsedResults[tu.id]}
+							{@const peek = peekImages(display)}
 							{@const isErr = result && result.exit_code != null && result.exit_code !== 0}
 							{@const isOpen = expandedTools.has(tu.id)}
 							<div class="tool-row" class:tool-row-expanded={isOpen}>
@@ -243,7 +258,19 @@
 									<span class="tr-icon"><Wrench size={12} /></span>
 									<span class="tr-name">{tu.name}</span>
 									{#if !isOpen}
-										<span class="tr-preview">{previewInput(tu.input)}</span>
+										<span class="tr-preview">{previewToolInput(tu.name, tu.input)}</span>
+										{#if peek.length > 0}
+											<span class="tr-peek" aria-label="Result media preview">
+												{#each peek as item, peekIdx (peekIdx)}
+													{#if item.kind === "video"}
+														<!-- svelte-ignore a11y_media_has_caption -->
+														<video src={item.src} preload="metadata" muted></video>
+													{:else}
+														<img src={item.src} alt={item.alt} loading="lazy" />
+													{/if}
+												{/each}
+											</span>
+										{/if}
 									{/if}
 									{#if result}
 										<span class="tr-done" class:tr-error={isErr}><Check size={11} /></span>
@@ -254,17 +281,16 @@
 								</button>
 
 								{#if isOpen}
-									<pre class="tr-input">{formatInput(tu.input)}</pre>
-									{#if result}
-										{@const display = parseToolResultContent(result.content)}
+									<ToolInputView name={tu.name} input={tu.input} />
+									{#if result && display}
 										<div class="tr-divider"></div>
 										<div class="tr-result">
-											{#each display.parts as part, partIdx (partIdx)}
+											{#each groupMedia(display.parts) as part, partIdx (partIdx)}
 												{#if part.kind === "text"}
 													<pre class="tr-output" class:tr-output-error={isErr}>{part.text}</pre>
-												{:else if part.kind === "image"}
+												{:else if part.kind === "gallery"}
 													<div class="tr-image">
-														<img src={part.src} alt={part.alt} loading="lazy" />
+														<MediaGallery items={part.items} />
 													</div>
 												{:else}
 													<div class="tr-attachment">{part.label}</div>
@@ -473,18 +499,19 @@
 		align-items: center;
 	}
 
-	.tr-input {
-		margin: 0;
-		padding: 8px 11px;
-		background: var(--paper);
-		border-top: 1px solid var(--rule-faint);
-		font-family: var(--font-mono);
-		font-size: 11px;
-		color: var(--ink-2);
-		white-space: pre-wrap;
-		word-break: break-all;
-		overflow-x: auto;
-		line-height: 1.5;
+	.tr-peek {
+		display: flex;
+		gap: 3px;
+		flex-shrink: 0;
+	}
+
+	.tr-peek img,
+	.tr-peek video {
+		width: 28px;
+		height: 28px;
+		object-fit: cover;
+		border: 1px solid var(--rule-faint);
+		border-radius: 3px;
 	}
 
 	.tr-divider {
@@ -513,14 +540,6 @@
 	.tr-image {
 		padding: 8px 11px;
 		background: var(--paper);
-	}
-
-	.tr-image img {
-		max-width: 100%;
-		max-height: 480px;
-		object-fit: contain;
-		border: 1px solid var(--rule-faint);
-		border-radius: 4px;
 	}
 
 	.tr-attachment,

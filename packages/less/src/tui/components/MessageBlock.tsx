@@ -29,6 +29,7 @@ import {
 import {
 	analyzeToolCallContent,
 	exitCodeHint,
+	flattenSql,
 	formatDuration,
 	parseQuerySummary,
 	parseSearchSummary,
@@ -400,7 +401,10 @@ function ToolCallRow({
 			</Box>
 		);
 	}
-
+	const sqlArg =
+		classifyTool(block.name) === "query" && typeof block.input.sql === "string"
+			? flattenSql(block.input.sql)
+			: null;
 	// Generic single-line rendering for everything else.
 	const argSummary = summarizeToolArgs(block.name, block.input);
 	return (
@@ -410,7 +414,11 @@ function ToolCallRow({
 			<Text color={tokens.toolRequestMarker} bold>
 				{name}
 			</Text>
-			{argSummary ? <Text dimColor> {argSummary}</Text> : null}
+			{sqlArg ? (
+				<HighlightedWrappedLine line={sqlArg} lang="sql" firstPrefix=" " />
+			) : argSummary ? (
+				<Text dimColor> {argSummary}</Text>
+			) : null}
 		</Text>
 	);
 }
@@ -881,7 +889,7 @@ export function MessageBlock({
 					: tildifyText(allLines[0] ?? "")
 				: isQuery
 					? typeof toolInput?.sql === "string"
-						? toolInput.sql
+						? flattenSql(toolInput.sql)
 						: "query"
 					: filePath
 						? tildifyPath(filePath)
@@ -911,7 +919,12 @@ export function MessageBlock({
 								{" "}
 								{toolName}
 							</Text>
-							<Text> {linkedTarget}</Text>
+							{isQuery && typeof toolInput?.sql === "string" ? (
+								// #463: the query tool's argument is always SQL — highlight it.
+								<HighlightedWrappedLine line={target} lang="sql" firstPrefix=" " />
+							) : (
+								<Text> {linkedTarget}</Text>
+							)}
 							<Text dimColor> · {summary}</Text>
 							{slow ? <DurationFragment ms={durationMs} /> : null}
 						</Text>

@@ -163,6 +163,11 @@ export function exitCodeHint(code: number): string | null {
 	}
 }
 
+/** Collapse a SQL statement onto one line for single-row display (#463). */
+export function flattenSql(sql: string): string {
+	return sql.replace(/\s+/g, " ").trim();
+}
+
 /** Summarize tool arguments for display, showing the most relevant arg value IN FULL.
  * Rendered args are never character-capped: the ⏵ row's Text wraps inside the stripe,
  * so a long command renders complete across rows instead of vanishing behind `...` —
@@ -172,6 +177,7 @@ export function exitCodeHint(code: number): string | null {
 export function summarizeToolArgs(toolName: string, input: Record<string, unknown>): string {
 	const kind = classifyTool(toolName);
 	if (kind === "shell" && typeof input.command === "string") return expandTabs(input.command);
+	if (kind === "query" && typeof input.sql === "string") return flattenSql(input.sql);
 	if (kind === "read" || kind === "write" || kind === "edit") {
 		const target = toolTargetPath(input);
 		if (target !== undefined) return tildifyPath(target);

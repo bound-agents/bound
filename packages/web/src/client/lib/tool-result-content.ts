@@ -24,10 +24,10 @@
  * unchanged as a single text part.
  */
 
+import { type MediaItem, mediaItemFromBlock } from "./media-gallery";
+
 type ToolResultPart =
-	| { kind: "text"; text: string }
-	| { kind: "image"; src: string; alt: string }
-	| { kind: "attachment"; label: string };
+	{ kind: "text"; text: string } | MediaItem | { kind: "attachment"; label: string };
 
 export interface ToolResultDisplay {
 	parts: ToolResultPart[];
@@ -69,24 +69,12 @@ function isMetadataBlock(block: Block): boolean {
 }
 
 function imagePart(block: Block): ToolResultPart {
-	const alt =
-		typeof block.description === "string" && block.description ? block.description : "image";
-	const source = block.source as Record<string, unknown> | undefined;
-	if (source?.type === "base64" && typeof source.data === "string") {
-		const media = typeof source.media_type === "string" ? source.media_type : "image/png";
-		return { kind: "image", src: `data:${media};base64,${source.data}`, alt };
-	}
-	if (source?.type === "file_ref" && typeof source.file_id === "string") {
-		return {
-			kind: "image",
-			src: `/api/files/download?id=${encodeURIComponent(source.file_id)}`,
-			alt,
-		};
-	}
-	return { kind: "attachment", label: "[image]" };
+	return mediaItemFromBlock(block) ?? { kind: "attachment", label: "[image]" };
 }
 
 function documentPart(block: Block): ToolResultPart {
+	const video = mediaItemFromBlock(block);
+	if (video) return video;
 	const source = block.source as Record<string, unknown> | undefined;
 	const name =
 		(typeof block.title === "string" && block.title) ||

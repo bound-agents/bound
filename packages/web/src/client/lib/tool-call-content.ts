@@ -1,6 +1,6 @@
 import { splitOnThinkingBlocks } from "./markdown";
 
-export interface ToolUseBlock {
+interface ToolUseBlock {
 	type: "tool_use";
 	id: string;
 	name: string;

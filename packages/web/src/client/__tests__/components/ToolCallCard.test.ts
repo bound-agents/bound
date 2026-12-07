@@ -124,7 +124,7 @@ describe("ToolCallCard", () => {
 		// A completed result shows the done check.
 		expect(target.querySelector(".tr-done")).not.toBeNull();
 		await dom.fire(target.querySelector(".tool-row-header") as HTMLButtonElement, "click");
-		expect(target.querySelector(".tr-input")?.textContent).toContain("echo hi");
+		expect(target.querySelector(".tool-input")?.textContent).toContain("echo hi");
 		expect(target.querySelector(".tr-output")?.textContent).toContain("hi");
 	});
 
@@ -172,11 +172,71 @@ describe("ToolCallCard", () => {
 				{ type: "document", source: { type: "base64", media_type: "text/csv", data: "CSVDATA" } },
 			]),
 		);
-		expect(target.querySelector(".tr-image img")?.getAttribute("src")).toBe(
+		expect(target.querySelector(".tr-image .media-gallery img")?.getAttribute("src")).toBe(
 			"/api/files/download?id=img%201",
 		);
 		expect(target.querySelector(".tr-attachment")?.textContent).toBe("[document: text/csv]");
 		expect(target.textContent).not.toContain("CSVDATA");
+	});
+
+	it("#464: renders tool parameters as labelled fields, not a JSON blob", async () => {
+		const messages = [
+			toolCallMsg([
+				{
+					type: "tool_use",
+					id: "t1",
+					name: "memory",
+					input: { action: "store", weight: 2, tags: ["a"] },
+				},
+			]),
+		];
+		const { target } = await mountCard({ messages });
+		await dom.fire(target.querySelector(".tg-header") as HTMLButtonElement, "click");
+		await dom.fire(target.querySelector(".tool-row-header") as HTMLButtonElement, "click");
+		const keys = [...target.querySelectorAll(".ti-key")].map((el) => el.textContent);
+		expect(keys).toEqual(["action", "weight", "tags"]);
+		expect(target.querySelector(".ti-string")?.textContent).toBe("store");
+		expect(target.querySelector(".ti-number")?.textContent).toBe("2");
+		expect(target.querySelector('.ti-value [aria-label="json code"]')).not.toBeNull();
+		expect(target.textContent).not.toContain('"action"');
+	});
+
+	it("#463: renders query SQL in a highlighted sql code block", async () => {
+		const messages = [
+			toolCallMsg([
+				{ type: "tool_use", id: "t1", name: "query", input: { sql: "SELECT id FROM tasks" } },
+			]),
+		];
+		const { target } = await mountCard({ messages });
+		await dom.fire(target.querySelector(".tg-header") as HTMLButtonElement, "click");
+		expect(target.querySelector(".tr-preview")?.textContent).toBe("SELECT id FROM tasks");
+		await dom.fire(target.querySelector(".tool-row-header") as HTMLButtonElement, "click");
+		const block = target.querySelector('[aria-label="sql code"]');
+		expect(block?.textContent).toContain("SELECT id FROM tasks");
+	});
+
+	it("#459: peeks at a result image on the collapsed row and shows it when opened", async () => {
+		const messages = [
+			toolCallMsg([
+				{ type: "tool_use", id: "t1", name: "boundless_read", input: { file_path: "a.png" } },
+			]),
+		];
+		const content = JSON.stringify([
+			{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } },
+		]);
+		const { target } = await mountCard({
+			messages,
+			resultsByToolUseId: { t1: { content, exit_code: 0 } },
+		});
+		await dom.fire(target.querySelector(".tg-header") as HTMLButtonElement, "click");
+		expect(target.querySelector(".tr-peek img")?.getAttribute("src")).toBe(
+			"data:image/png;base64,AAAA",
+		);
+		await dom.fire(target.querySelector(".tool-row-header") as HTMLButtonElement, "click");
+		expect(target.querySelector(".tr-peek")).toBeNull();
+		expect(target.querySelector(".tr-image .media-tile img")?.getAttribute("src")).toBe(
+			"data:image/png;base64,AAAA",
+		);
 	});
 
 	it("marks a non-zero exit code as an error and shows pending when no result yet", async () => {

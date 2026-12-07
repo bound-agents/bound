@@ -170,7 +170,7 @@ describe("MessageBubble", () => {
 		expect(img).not.toBeNull();
 		expect(img.getAttribute("src")).toBe("data:image/png;base64,AAAA");
 		expect(img.getAttribute("alt")).toBe("a diagram");
-		expect(target.querySelector(".image-caption")?.textContent).toContain("a diagram");
+		expect(target.querySelector(".media-caption")?.textContent).toContain("a diagram");
 	});
 
 	it("renders a file_ref image block as a download URL and no caption for the default alt", async () => {
@@ -181,7 +181,7 @@ describe("MessageBubble", () => {
 		const img = target.querySelector(".content-image img") as HTMLImageElement;
 		expect(img.getAttribute("src")).toBe("/api/files/download?id=f%201");
 		// alt defaults to "image" → no caption shown.
-		expect(target.querySelector(".image-caption")).toBeNull();
+		expect(target.querySelector(".media-caption")).toBeNull();
 	});
 
 	it("#382: renders a user row's file_ref image block from a file_ids attachment", async () => {
@@ -197,9 +197,40 @@ describe("MessageBubble", () => {
 		const img = target.querySelector(".content-image img") as HTMLImageElement;
 		expect(img).not.toBeNull();
 		expect(img.getAttribute("src")).toBe("/api/files/download?id=file-png");
-		expect(target.querySelector(".image-caption")?.textContent).toContain("shot.png");
+		expect(target.querySelector(".media-caption")?.textContent).toContain("shot.png");
 		expect(target.textContent).toContain("look at this");
 		expect(target.textContent).not.toContain('"file_ref"');
+	});
+
+	it("#475: renders several attachments as one gallery of thumbnails", async () => {
+		const content = JSON.stringify([
+			{ type: "text", text: "three shots" },
+			...[1, 2, 3, 4, 5].map((n) => ({
+				type: "image",
+				source: { type: "file_ref", media_type: "image/png", file_id: `f${n}` },
+			})),
+		]);
+		const { target } = await mountBubble({ role: "user", content });
+		const galleries = target.querySelectorAll(".media-gallery");
+		expect(galleries.length).toBe(1);
+		expect(galleries[0].querySelectorAll(".media-tile").length).toBe(4);
+		expect(target.querySelector(".media-overflow")?.textContent).toBe("+1");
+		expect(target.textContent).toContain("three shots");
+	});
+
+	it("#475: renders a video file_ref as a video tile", async () => {
+		const content = JSON.stringify([
+			{
+				type: "document",
+				source: { type: "file_ref", media_type: "video/mp4", file_id: "v1" },
+				text_representation: "clip",
+				title: "clip.mp4",
+			},
+		]);
+		const { target } = await mountBubble({ role: "user", content });
+		expect(target.querySelector(".media-tile video")?.getAttribute("src")).toBe(
+			"/api/files/download?id=v1",
+		);
 	});
 
 	it("renders only the role header when the JSON array parses to no renderable blocks", async () => {
