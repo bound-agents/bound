@@ -33,7 +33,7 @@ import type { McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { createAgentLoopFactory } from "../agent-factory.js";
 import { reconnectResolvedMcpServer, reloadMcpServers } from "../mcp.js";
-import { initSandbox } from "../sandbox.js";
+import { applySandboxNetworkPolicy, initSandbox } from "../sandbox.js";
 
 const openDbs: Database[] = [];
 const executors: UnkernelExecutor[] = [];
@@ -380,5 +380,57 @@ describe("MCP live reload syncs the unkernel executor (#431)", () => {
 		});
 		expect(recorder.syncs).toHaveLength(1);
 		expect(recorder.syncs[0]).toEqual(expect.arrayContaining(["workspool", "sentry"]));
+	});
+});
+
+describe("initSandbox network policy (#465)", () => {
+	function withNetwork(appContext: AppContext, value: unknown): AppContext {
+		(appContext.optionalConfig as Record<string, unknown>).network =
+			value === undefined ? undefined : { ok: true, value };
+		return appContext;
+	}
+
+	async function boot(appContext: AppContext): Promise<UnkernelExecutor> {
+		const { sandbox } = await initSandbox(appContext, new Map(), [], new Set());
+		const executor = sandbox?.executor;
+		if (!executor) throw new Error("initSandbox returned no executor");
+		executors.push(executor);
+		return executor;
+	}
+
+	it("passes the resolved network.json policy into createSandbox", async () => {
+		expect((await boot(withNetwork(makeAppContext(makeDb()), undefined))).network).toBe("allow");
+		expect((await boot(withNetwork(makeAppContext(makeDb()), { jail: false }))).network).toBe(
+			"allow",
+		);
+		expect((await boot(withNetwork(makeAppContext(makeDb()), { jail: true }))).network).toBe(
+			"deny",
+		);
+		const invalid = makeAppContext(makeDb());
+		(invalid.optionalConfig as Record<string, unknown>).network = {
+			ok: false,
+			error: { message: "bad", filename: "network.json" },
+		};
+		expect((await boot(invalid)).network).toBe("deny");
+	});
+
+	it("applySandboxNetworkPolicy re-applies a reloaded jail to the live executor", async () => {
+		const infos: string[] = [];
+		const appContext = withNetwork(makeAppContext(makeDb(), infos), { jail: false });
+		const { sandbox } = await initSandbox(appContext, new Map(), [], new Set());
+		if (sandbox) executors.push(sandbox.executor);
+		expect(sandbox?.executor.network).toBe("allow");
+
+		withNetwork(appContext, { jail: true });
+		await applySandboxNetworkPolicy(appContext, sandbox);
+		expect(sandbox?.executor.network).toBe("deny");
+		expect(infos).toContain("[sandbox] Network policy changed on reload");
+
+		withNetwork(appContext, undefined);
+		await applySandboxNetworkPolicy(appContext, sandbox);
+		expect(sandbox?.executor.network).toBe("allow");
+
+		// No sandbox (init failed): a no-op.
+		await applySandboxNetworkPolicy(appContext, null);
 	});
 });

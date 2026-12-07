@@ -340,7 +340,7 @@ Containment:
 
 | Gate | Behavior |
 |---|---|
-| Network | `network` option: `"deny"` (executor default) never passes `net`, so the guest has only `lo`; `"allow"` boots an `eth0` over the host sockets (`{ kind: "net", backend: { kind: "direct" } }`). `bound start` passes `"allow"` unless `network.json` sets `jail: true` (an invalid `network.json` fails closed to `"deny"`) |
+| Network | `network` option: `"deny"` (executor default) never passes `net`, so the guest has only `lo`; `"allow"` boots an `eth0` over the host sockets (`{ kind: "net", backend: { kind: "direct" } }`). `bound start` passes `"allow"` unless `network.json` sets `jail: true` (an invalid `network.json` fails closed to `"deny"`). `setNetwork(policy)` changes the policy for later boots and stops a warm VM booted under the old one (after its running command, with write-back), so the next `exec()` boots under the new policy; `exec()` also refuses to reuse a warm VM whose boot policy no longer matches. A SIGHUP reload that changes `network.json` calls `setNetwork` through `applySandboxNetworkPolicy`; a reloaded file that fails to load keeps the previous policy |
 | Memory | Fixed per boot: `memoryMiB` default 256, bounded to [64, 4096]; one CPU, no memory fallback |
 | Wall clock | Per-command watchdog (`timeoutMs`, default 60 s) covering boot, the host sync, and the command; on expiry `stop()` terminates the kernel's worker thread and the result has `timedOut: true`, exit code 124 |
 | Cancellation | An aborted `signal` tears the VM down the same way; exit code 130 |

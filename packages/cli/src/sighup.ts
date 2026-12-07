@@ -29,6 +29,13 @@ interface SighupHandlerConfig {
 	 */
 	onWsConfigChanged?: (newWsConfig: WsConfig | undefined) => Promise<void>;
 	/**
+	 * Callback invoked when network.json changes during a reload, after
+	 * appContext.optionalConfig.network holds the new value. The composition
+	 * root re-applies the bms_bash guest's network jail policy from it. A file
+	 * that fails to load keeps its previous value and does not fire this.
+	 */
+	onNetworkConfigChanged?: () => Promise<void>;
+	/**
 	 * Callback invoked when the selected model backends config changes during a reload.
 	 * Allows the caller to rebuild the ModelRouter in place (see
 	 * ModelRouter.reload) and refresh anything that captured derived state
@@ -87,6 +94,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		keyManager,
 		onMcpConfigChanged,
 		onWsConfigChanged,
+		onNetworkConfigChanged,
 		onModelBackendsChanged,
 		onKeyringChanged,
 		loadPsks,
@@ -246,6 +254,17 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			} catch (err) {
 				errors.push("model_backends");
 				logger.error("Failed to reload model_backends config", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+
+		// Handle network config changes — re-apply the sandbox network jail
+		if (onNetworkConfigChanged && changes.includes("network")) {
+			try {
+				await onNetworkConfigChanged();
+			} catch (err) {
+				logger.error("Network config reload failed", {
 					error: err instanceof Error ? err.message : String(err),
 				});
 			}

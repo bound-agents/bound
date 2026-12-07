@@ -365,6 +365,46 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		).toThrow(TypeError);
 	});
 
+	test("setNetwork stops a warm VM booted under the old policy; the next exec boots under the new one", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const bootNets: unknown[] = [];
+		const stopped: number[] = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			network: "allow",
+			loadModule: fakeLoader(async (opts) => {
+				bootNets.push((opts as unknown as { net?: unknown }).net);
+				const index = bootNets.length;
+				const fake = fakeVm(ok);
+				const stop = fake.vm.stop.bind(fake.vm);
+				fake.vm.stop = (() => {
+					stopped.push(index);
+					return stop();
+				}) as typeof fake.vm.stop;
+				return fake.vm;
+			}),
+		});
+		await executor.exec("true");
+		expect(executor.warm).toBe(true);
+
+		// Same policy: the warm VM stays up.
+		await executor.setNetwork("allow");
+		expect(executor.warm).toBe(true);
+		expect(stopped).toEqual([]);
+
+		await executor.setNetwork("deny");
+		expect(executor.network).toBe("deny");
+		expect(executor.warm).toBe(false);
+		expect(stopped).toEqual([1]);
+
+		await executor.exec("true");
+		expect(executor.bootCount).toBe(2);
+		expect(bootNets).toEqual([{ kind: "net", backend: { kind: "direct" } }, undefined]);
+		expect(() => executor.setNetwork("open" as unknown as "allow")).toThrow(TypeError);
+		await executor.dispose();
+	});
+
 	test("boots once and reuses the warm VM across commands, syncing both ways", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		await fs.writeFile("/home/user/in.txt", "hi");

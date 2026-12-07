@@ -246,6 +246,13 @@ export interface UnkernelExecutor {
 	readonly support: UnkernelSupport;
 	/** `"deny"`: the guest has no network device. `"allow"`: it reaches the network through the host. */
 	readonly network: UnkernelNetworkPolicy;
+	/**
+	 * Change the network policy for every later boot. A warm VM booted under
+	 * the old policy is stopped once the running command (if any) finishes,
+	 * writing its last changes back, so the next `exec()` boots under the new
+	 * policy. Setting the current policy is a no-op.
+	 */
+	setNetwork(policy: UnkernelNetworkPolicy): Promise<void>;
 	readonly memoryMiB: number;
 	readonly timeoutMs: number;
 	readonly idleTimeoutMs: number;
@@ -341,6 +348,8 @@ interface WarmVm {
 	mounts: WarmMount[];
 	/** The distro image this VM booted, or `null` for the base system. */
 	distro: ResolvedUnkernelDistro | null;
+	/** The network policy this VM booted with. */
+	network: UnkernelNetworkPolicy;
 	/** Settles with an error outcome if the VM exits while not being stopped. */
 	died: Promise<Outcome>;
 	dead: boolean;
@@ -383,7 +392,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		256 * 1024 * 1024,
 	);
 	const worker = options.worker ?? true;
-	const network = validateNetworkPolicy(options.network);
+	let network = validateNetworkPolicy(options.network);
 	const fs = options.clusterFs;
 	const getUnkernel = options.loadModule ?? loadUnkernel;
 	const commandLimits = options.hostCommandLimits ?? {};
@@ -529,10 +538,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		vm: KernelHandle,
 		mounts: WarmMount[],
 		distro: ResolvedUnkernelDistro | null,
+		bootNetwork: UnkernelNetworkPolicy,
 	): WarmVm {
 		const w: WarmVm = {
 			vm,
 			mounts,
+			network: bootNetwork,
 			distro,
 			died: Promise.resolve({ kind: "error", message: "" }),
 			dead: false,
@@ -558,7 +569,9 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		clearIdleTimer();
 		// A VM that died while idle is reclaimed (and its last writes kept)
 		// before a fresh one boots.
-		if (warm?.dead) await teardown();
+		// before a fresh one boots. So is one booted under a network policy
+		// that has since changed.
+		if (warm?.dead || (warm && warm.network !== network)) await teardown();
 
 		// The image is resolved outside the watchdog: a first download of a
 		// named distro can outlast any one command's limit.
@@ -611,6 +624,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					};
 				}
 				const bootCommands = new Map(registered);
+				const bootNetwork = network;
 				bootCount++;
 				activeDistro = distro;
 				const bootPromise = uk.createKernel({
@@ -621,7 +635,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					cpus: 1,
 					jit: false,
 					worker,
-					...(network === "allow" ? { net: UNKERNEL_DIRECT_NET } : {}),
+					...(bootNetwork === "allow" ? { net: UNKERNEL_DIRECT_NET } : {}),
 					mounts: mountOption,
 					...(bootCommands.size > 0 ? { commands: Object.fromEntries(bootCommands) } : {}),
 					log: () => {},
@@ -643,7 +657,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					for (const mount of mounts) mount.unsubscribe();
 					return result(booted, limitMs);
 				}
-				warm = adopt(booted.handle, mounts, distro);
+				warm = adopt(booted.handle, mounts, distro, bootNetwork);
 				// Commands added or removed while the VM booted.
 				await reconcileCommands(warm, bootCommands);
 			}
@@ -770,6 +784,15 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		return applyToWarm((vm) => vm.removeCommand(name));
 	}
 
+	function setNetwork(policy: UnkernelNetworkPolicy): Promise<void> {
+		if (policy !== "allow" && policy !== "deny") {
+			throw new TypeError(`unkernel network must be "allow" or "deny", got ${String(policy)}`);
+		}
+		if (policy === network) return Promise.resolve();
+		network = policy;
+		return serialize(() => (warm && warm.network !== network ? teardown() : Promise.resolve()));
+	}
+
 	async function syncCommands(
 		definitions: CommandDefinition[],
 		context: CommandContext,
@@ -787,7 +810,10 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	return {
 		kind: "unkernel",
 		support,
-		network,
+		get network() {
+			return network;
+		},
+		setNetwork,
 		memoryMiB,
 		timeoutMs,
 		idleTimeoutMs,

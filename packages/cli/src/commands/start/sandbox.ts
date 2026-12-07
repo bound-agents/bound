@@ -143,6 +143,22 @@ export async function initSandbox(
 }
 
 /**
+ * Re-apply the bms_bash guest's network policy from the current
+ * `appContext.optionalConfig.network` (after a SIGHUP reload). A warm VM booted
+ * under the old policy is stopped so the next command boots under the new one.
+ */
+export async function applySandboxNetworkPolicy(
+	appContext: AppContext,
+	sandbox: SandboxResult["sandbox"],
+): Promise<void> {
+	if (!sandbox) return;
+	const network = resolveSandboxNetworkPolicy(appContext.optionalConfig.network);
+	if (sandbox.executor.network === network) return;
+	await sandbox.executor.setNetwork(network);
+	appContext.logger.info("[sandbox] Network policy changed on reload", { network });
+}
+
+/**
  * The bms_bash guest's network policy from `network.json`. The jail is
  * opt-in: no file, or `jail` unset/false, gives the guest network access.
  * A present-but-invalid file fails closed to `"deny"`, since the operator

@@ -133,6 +133,50 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 		expect(received?.idle_timeout).toBe(5000);
 	});
 
+	it("invokes onNetworkConfigChanged only when network.json changes, and logs a throw", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const appContext: TestAppContext = {
+			logger,
+			optionalConfig: {
+				network: { ok: true, value: { allowedUrlPrefixes: [], allowedMethods: [] } },
+			},
+		};
+		writeFileSync(join(tempDir, "network.json"), JSON.stringify({ jail: true }));
+
+		const seen: unknown[] = [];
+		const onNetworkConfigChanged = async () => {
+			seen.push(appContext.optionalConfig.network?.value);
+		};
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			onNetworkConfigChanged,
+		});
+		expect(seen).toHaveLength(1);
+		expect((seen[0] as { jail?: boolean }).jail).toBe(true);
+
+		// Unchanged file: no callback.
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			onNetworkConfigChanged,
+		});
+		expect(seen).toHaveLength(1);
+
+		writeFileSync(join(tempDir, "network.json"), JSON.stringify({ jail: false }));
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			onNetworkConfigChanged: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(logger.getMessages("error")).toContain("Network config reload failed");
+	});
+
 	it("logs 'WS config reload failed' when onWsConfigChanged throws", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 		const appContext: TestAppContext = {

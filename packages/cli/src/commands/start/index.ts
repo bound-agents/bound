@@ -34,7 +34,7 @@ import { createSyncReconnectAction } from "./operator-actions.js";
 import { timePhase, timeStep } from "./phase-timing.js";
 import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
-import { initSandbox } from "./sandbox.js";
+import { applySandboxNetworkPolicy, initSandbox } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
 import { initServer } from "./server.js";
 import { initSync } from "./sync.js";
@@ -515,6 +515,7 @@ async function bootNode(
 			}
 			await applyModelBackends(newConfig);
 		},
+		onNetworkConfigChanged: () => applySandboxNetworkPolicy(appContext, sandbox),
 		onWsConfigChanged: async (newWsConfig) => {
 			// Update WS client config. Changes take effect on next reconnection/connection.
 			// - reconnect_max_interval: takes effect on next reconnection
