@@ -152,8 +152,9 @@ required; if an OAuth-protected app server has no grant yet, run `bound login --
 reload the app. See the [MCP Apps documentation](https://modelcontextprotocol.io/extensions/apps)
 for server support.
 
-## Related concepts
+## Related documentation
 
+- [MCP feature support](/bound/reference/mcp-support/)
 - [System model](/bound/concepts/system-model/)
 - [Agent loop and work lifecycle](/bound/concepts/agent-system/)
 - [Security boundaries](/bound/concepts/security-boundaries/)

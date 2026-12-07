@@ -454,6 +454,8 @@ capability can render UI-bearing tool results inline in the web UI. There is no 
 MCP Apps configuration. SSE may carry a streamed HTTP response, but it is not a
 `transport` value in `mcp.json`.
 
+See [MCP feature support](/bound/reference/mcp-support/) for the full per-feature MCP compatibility matrix.
+
 ---
 
 ## `memory.js` / `memory.json`

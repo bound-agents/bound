@@ -175,7 +175,9 @@ stay healthy, and writes the outcome (or rolls back to the previous image and wr
 if it fails).
 
 The image must stamp the release version into the build, because the rollout gate checks each
-host's reported release version; a source-built `dev` image never matches a target.
+host's reported release version; a source-built `dev` image never matches a target. For a complete
+container deployment and `upgrade.sh` setup using the official GHCR image, see
+[Run Bound in a container](/bound/operations/run-in-container/).
 
 ## Read the logs
 

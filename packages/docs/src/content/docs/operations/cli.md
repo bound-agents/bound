@@ -66,6 +66,10 @@ attribute before the first run, for example `xattr -d com.apple.quarantine bound
 `bound-lowbox-windows-x64.exe` is optional. Download it only to point `BOUND_LOWBOX_HELPER`
 at a specific helper, or to place it beside `boundless.exe` as `bound-lowbox.exe`.
 
+Releases also publish multi-architecture Linux container images (`linux/amd64` and `linux/arm64`)
+at `ghcr.io/bound-agents/bound:<version>` and `ghcr.io/bound-agents/bound:latest`. See
+[Run Bound in a container](/bound/operations/run-in-container/) for Docker Compose deployment.
+
 ## `bound`
 
 ### `bound init`

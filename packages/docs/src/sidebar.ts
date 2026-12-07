@@ -54,6 +54,7 @@ export const sidebar: SidebarGroup[] = [
 		label: "Operations",
 		items: [
 			{ label: "Run Bound as a service", slug: "operations/run-as-service" },
+			{ label: "Run Bound in a container", slug: "operations/run-in-container" },
 			{ label: "Configure a multi-host cluster", slug: "operations/multi-host" },
 			{ label: "CLI and operations", slug: "operations/cli" },
 		],
@@ -75,6 +76,7 @@ export const sidebar: SidebarGroup[] = [
 			{ label: "Configuration", slug: "reference/configuration" },
 			{ label: "boundless client", slug: "reference/boundless" },
 			{ label: "Agent tools", slug: "reference/agent-tools" },
+			{ label: "MCP feature support", slug: "reference/mcp-support" },
 			{ label: "HTTP API", slug: "reference/http-api" },
 			{ label: "Responses API", slug: "reference/responses-api" },
 		],
