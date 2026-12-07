@@ -10,7 +10,7 @@ files, and status indicators. For the getting-started workflow and troubleshooti
 ## Command-line arguments
 
 ```text
-boundless [--attach thread-id] [--url url] [--acp] [--fullscreen]
+boundless [--attach thread-id] [--url url] [--acp]
 boundless --workspace repo-path [--workspace-name name] [--idle-ttl duration] [--worktree-dir path] [--url url]
 ```
 
@@ -25,9 +25,6 @@ that starts with `-` needs the attached form.
 
 `--url` overrides the configured server URL for the current run without persisting it. The
 default URL is `http://localhost:3001`.
-
-`--fullscreen` opts into the [fullscreen layout](#fullscreen-layout). Without it, `boundless`
-keeps the default layout.
 
 `--workspace` runs `boundless` headless as a named workspace session instead of opening the
 terminal UI. See
@@ -54,7 +51,7 @@ Pressing Ctrl-C twice within two seconds exits.
 
 ## Fullscreen layout
 
-`boundless --fullscreen` switches the terminal to its alternate screen and scrolls the transcript inside `boundless` instead of in the terminal's own scrollback. The input, status row, and an activity line stay pinned below the transcript.
+`boundless` runs in fullscreen mode on the terminal's alternate screen and scrolls the transcript inside the client using the mouse wheel or keyboard shortcuts. The input, status row, and an activity line stay pinned below the transcript.
 
 | Action | Keys |
 |--------|------|
@@ -94,7 +91,7 @@ terminals, `Option` in iTerm2 and Terminal.app).
 
 ### Images and exit
 
-Images pasted in this session render in place on kitty-protocol terminals (kitty, Ghostty, Konsole). Other terminals show a half-block preview, when one exists, and the `[image ...]` caption. On exit, `boundless` restores the primary screen and prints a short summary with the `boundless --attach <thread-id> --fullscreen` command to resume. Use `/inspect`, or reattach, to read the transcript again.
+Images pasted in this session render inline on kitty-protocol terminals (kitty, Ghostty, Konsole) and iTerm2-protocol terminals (iTerm2, WezTerm). Other terminals show a half-block preview when available alongside the `[image ...]` caption. Set `BOUND_TERM_GRAPHICS` to `kitty`, `iterm2`, `none`, or `auto` to override graphics protocol detection. On exit, `boundless` restores the primary screen and prints a short summary with the `boundless --attach <thread-id>` command to resume. Use `/inspect`, or reattach, to read the transcript again.
 
 ## Client configuration files
 

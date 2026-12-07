@@ -67,7 +67,7 @@ Run change-reviewer in the background with high effort to audit the diff in pack
 Child threads stay out of the main thread directory so internal errands do not clutter conversation history. Inspect a child thread directly when reviewing intermediate tool calls or verifying evidence:
 
 - **Web UI:** In **Line**, select **Open line** on the auxiliary invocation card to open the child thread while it runs or after it completes.
-- **`boundless` terminal client:** Start `boundless --fullscreen` and press `Ctrl+O` to open the inspector and browse auxiliary invocations from the current thread.
+- **`boundless` terminal client:** Press `Ctrl+O` to open the inspector and browse auxiliary invocations from the current thread.
 
 ## Coordinate multi-stage work with Yards
 
@@ -88,7 +88,7 @@ Inside a Yard, individual tools and auxiliary invocations run synchronously with
 ### Inspect active and completed Yard runs
 
 - **Web UI:** Watch the live stage timeline directly in **Line**. Expand any `aux`, `infer`, or `tool` step to inspect its arguments, prompt, and result, or open an auxiliary step's child thread. See [Yard execution graphs](/bound/interfaces/web-ui/#yard-execution-graphs).
-- **`boundless` terminal client:** Follow live stage progress in the terminal, or press `Ctrl+O` (or click a Yard card) in `--fullscreen` mode to open the Yard and auxiliary inspector. See [Follow Yard execution](/bound/interfaces/boundless/#follow-yard-execution).
+- **`boundless` terminal client:** Follow live stage progress in the terminal, or press `Ctrl+O` (or click a Yard card) to open the Yard and auxiliary inspector. See [Follow Yard execution](/bound/interfaces/boundless/#follow-yard-execution).
 
 ## Maintain the auxiliary roster
 

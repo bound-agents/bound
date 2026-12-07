@@ -28,8 +28,11 @@ boundless
 ```
 
 By default, the client connects to `http://localhost:3001` and creates a thread for the
-current working directory. The client session is the live connection; the thread is the
-conversation that can be resumed later. To use another server, pass `--url` as described in
+current working directory. It opens in fullscreen mode on the terminal's alternate screen with
+mouse-wheel scrolling and inline image rendering; see
+[Fullscreen layout](/bound/reference/boundless/#fullscreen-layout) for navigation keys and
+inspector shortcuts. The client session is the live connection; the thread is the conversation
+that can be resumed later. To use another server, pass `--url` as described in
 [Command-line arguments](/bound/reference/boundless/#command-line-arguments).
 
 ## 3. Verify the live session
@@ -126,7 +129,7 @@ session attached to that thread.
 
 ## Follow Yard execution
 
-Running `yard` workflows display live progress in the terminal as effects execute and record their program, input, and result on completion. In `--fullscreen` mode, press `Ctrl+O` to open the inspector and examine runs and auxiliary agents; see [Fullscreen layout](/bound/reference/boundless/#fullscreen-layout).
+Running `yard` workflows display live progress in the terminal as effects execute and record their program, input, and result on completion. Press `Ctrl+O` (or click a Yard card) to open the inspector and examine runs and auxiliary agents; see [Fullscreen layout](/bound/reference/boundless/#fullscreen-layout).
 
 ## Serve unattended threads from a workspace
 
