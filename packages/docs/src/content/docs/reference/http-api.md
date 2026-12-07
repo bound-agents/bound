@@ -212,22 +212,32 @@ Notes on routing endpoints:
 
 ## OAuth providers
 
-These endpoints sign in model backends that use OAuth tokens (`chatgpt-oauth` and `github-copilot`).
+These endpoints sign in model backends that use OAuth tokens (`chatgpt-oauth` and `github-copilot`),
+either on the serving host or relayed to an online peer that declares the backend.
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/oauth/providers` | List OAuth backends, sign-in status, and available redirect capture hosts |
+| `GET /api/oauth/providers` | List OAuth backends across the serving host and online peers, sign-in status, and available redirect capture hosts |
 | `POST /api/oauth/providers/:backendId/start` | Start an OAuth sign-in flow for a backend |
 | `POST /api/oauth/providers/:backendId/complete` | Finish a PKCE sign-in with `{ sessionId, redirectUrl }` pasted from the browser; `409` when the session is no longer pending |
-| `GET /api/oauth/providers/:backendId/status` | Read a sign-in session, selected by the optional `sessionId` query parameter |
+| `GET /api/oauth/providers/:backendId/status` | Read a sign-in session, selected by the `sessionId` query parameter |
 | `POST /api/oauth/providers/:backendId/cancel` | Cancel a sign-in session (the latest one when `sessionId` is omitted) |
 
-`GET /api/oauth/providers` returns `{ available, providers, captureHosts }`. Each provider reports
-`id`, `provider`, `authenticated`, optional `expiresAt` and `accountLabel`, `loopback`, and the
-latest `session`. `captureHosts` lists the serving host followed by online peers that can catch
-the ChatGPT `localhost:1455` redirect (`{ siteId, hostName, remote }`).
+`GET /api/oauth/providers` returns `{ available, providers, captureHosts }` and an optional
+`unreachableHosts` array (`[{ siteId, hostName, error }]`) when one or more online peers fail to
+report their backends. Each provider entry reports `id`, `provider`, `authenticated`, optional
+`expiresAt` and `accountLabel`, `loopback`, the latest `session`, and `host`
+(`{ siteId, hostName, remote }`). `captureHosts` lists the serving host followed by online peers
+that can catch the ChatGPT `localhost:1455` redirect (`{ siteId, hostName, remote }`).
+
+The `start`, `complete`, `status`, and `cancel` endpoints accept an optional `?host=<siteId>` query
+parameter to target the host that declares the backend. Omitting `host`, passing `local`, or passing
+the serving host's own site ID runs locally. Targeting an offline host returns `404`, a relay
+timeout or unanswered request returns `502`, and responses from the owning host (including its error
+status codes and bodies) pass through unchanged.
 
 `POST /api/oauth/providers/:backendId/start` returns a device-code flow (`verificationUri`,
 `userCode`) for GitHub Copilot, or a PKCE flow (`authorizeUrl`, `callbackListening`,
 `callbackHost`, `callbackError`) for ChatGPT. ChatGPT accepts an optional `{ captureHost }` body
-(`auto`, `local`, or an online peer's `siteId`, returning `400` for an offline peer).
+(`auto`, `local`, an online peer's `siteId`, or `none` for paste-only callback handling; returns
+`400` for an offline peer).

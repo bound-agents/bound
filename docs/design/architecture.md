@@ -145,7 +145,7 @@ Every peer hop must advertise `hosts.work_spool_capable`. Self-targeted work use
 
 Relay kinds (`RELAY_KIND_REGISTRY` in `@bound/shared`):
 - Sync request kinds: `tool_call`, `resource_read`, `prompt_invoke`, `cache_warm`, `platform_request`
-- Async request kinds: `client_tool`, `cancel`, `inference`, `inference_part`, `intake`, `notify_wakeup`, `mcp_auth_handoff`, `mcp_app_proxy`, `route_health`, `oauth_callback_listen`, `oauth_callback_deliver`
+- Async request kinds: `client_tool`, `cancel`, `inference`, `inference_part`, `intake`, `notify_wakeup`, `mcp_auth_handoff`, `mcp_app_proxy`, `route_health`, `oauth_callback_listen`, `oauth_callback_deliver`, `oauth_provider_request`
 - Passive kinds (scheduler-owned mailboxes): `webhook_intake`, `connector_intake`, `rss_intake`, `advisory_event`
 - Response kinds: `result`, `error`, `client_result`, `stream_chunk`, `stream_end`, `status_forward`, `trace_data`
 
