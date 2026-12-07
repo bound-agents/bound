@@ -38,7 +38,16 @@ import type {
 	FallbackPolicyInfo,
 	FileListEntry,
 	HostStatus,
+	MemoryConnectRequest,
+	MemoryCurationMeta,
+	MemoryDisconnectRequest,
+	MemoryEntryDetail,
+	MemoryForgetResult,
 	MemoryGraphResponse,
+	MemoryListFilter,
+	MemoryListResponse,
+	MemorySetRequest,
+	MemorySetResult,
 	MetricsTokenTotals,
 	ModelReferenceReportInfo,
 	ModelsResponse,
@@ -1262,6 +1271,50 @@ export class BoundClient {
 		return this.fetchJson("/api/memory/graph");
 	}
 
+	/** Picker metadata for memory curation: tiers, relations, namespaces, pinned budget. */
+	async getMemoryMeta(agent?: string): Promise<MemoryCurationMeta> {
+		return this.fetchJson(`/api/memory/meta${memoryQuery({ agent })}`);
+	}
+
+	/** List live memory entries filtered by tier / prefix / substring / namespace. */
+	async listMemory(filter: MemoryListFilter = {}): Promise<MemoryListResponse> {
+		return this.fetchJson(`/api/memory/entries${memoryQuery({ ...filter })}`);
+	}
+
+	/** One entry with its connected edges. A missing key rejects with a 404 {@link BoundApiError}. */
+	async getMemoryEntry(key: string, agent?: string): Promise<MemoryEntryDetail> {
+		return this.fetchJson(`/api/memory/entry${memoryQuery({ key, agent })}`);
+	}
+
+	/** Create or edit an entry's value and/or tier. Pinned-cap violations reject with 409. */
+	async setMemoryEntry(request: MemorySetRequest): Promise<MemorySetResult> {
+		return this.json("/api/memory/entry", "PUT", request);
+	}
+
+	/** Soft-delete one entry and its edges. */
+	async forgetMemoryEntry(key: string, agent?: string): Promise<MemoryForgetResult> {
+		return this.fetchJson(`/api/memory/entry${memoryQuery({ key, agent })}`, {
+			method: "DELETE",
+		});
+	}
+
+	/** Soft-delete every entry whose key starts with `prefix`. */
+	async forgetMemoryPrefix(prefix: string, agent?: string): Promise<MemoryForgetResult> {
+		return this.json("/api/memory/forget", "POST", { prefix, ...(agent && { agent }) });
+	}
+
+	/** Connect two entries with a canonical relation. */
+	async connectMemory(request: MemoryConnectRequest): Promise<{ id: string }> {
+		return this.json("/api/memory/edges", "POST", request);
+	}
+
+	/** Remove edges source → target (one relation, or all when omitted). */
+	async disconnectMemory(request: MemoryDisconnectRequest): Promise<{ removed: number }> {
+		return this.fetchJson(`/api/memory/edges${memoryQuery({ ...request })}`, {
+			method: "DELETE",
+		});
+	}
+
 	async listSkills(): Promise<SkillResponse[]> {
 		return this.fetchJson("/api/skills");
 	}
@@ -1307,4 +1360,14 @@ export class BoundClient {
 	async deleteSkill(id: string): Promise<void> {
 		await this.fetchOk(`/api/skills/${id}`, { method: "DELETE" });
 	}
+}
+
+/** Query string for memory routes; empty and undefined values are omitted. */
+function memoryQuery(params: Record<string, string | number | undefined>): string {
+	const search = new URLSearchParams();
+	for (const [name, value] of Object.entries(params)) {
+		if (value !== undefined && value !== "") search.set(name, String(value));
+	}
+	const text = search.toString();
+	return text ? `?${text}` : "";
 }

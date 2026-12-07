@@ -83,3 +83,69 @@ export function listSummarizesParentsByChildKeys(
 	}
 	return rows;
 }
+
+/** Full live edge rows touching a key (either endpoint) in one namespace. */
+export function listActiveEdgesForKey(
+	db: Database,
+	memoryKey: string,
+	agentId: string | null = null,
+): Array<{
+	id: string;
+	source_key: string;
+	target_key: string;
+	relation: string;
+	weight: number | null;
+	context: string | null;
+	modified_at: string;
+}> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("memory_edges")
+			.select(["id", "source_key", "target_key", "relation", "weight", "context", "modified_at"])
+			.where((eb) => eb.or([eb("source_key", "=", memoryKey), eb("target_key", "=", memoryKey)]))
+			.where("deleted", "=", 0)
+			.where("agent_id", agentId === null ? "is" : "=", agentId)
+			.orderBy("relation", "asc")
+			.orderBy("source_key", "asc")
+			.orderBy("target_key", "asc"),
+	);
+}
+
+/** Live `summarizes` children (target keys) of a summary key in one namespace. */
+export function listSummarizesChildKeys(
+	db: Database,
+	sourceKey: string,
+	agentId: string | null = null,
+): Array<{ target_key: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("memory_edges")
+			.select("target_key")
+			.where("source_key", "=", sourceKey)
+			.where("relation", "=", "summarizes")
+			.where("deleted", "=", 0)
+			.where("agent_id", agentId === null ? "is" : "=", agentId),
+	);
+}
+
+/** Count of live incoming `summarizes` edges to a key in one namespace. */
+export function countIncomingSummarizesEdges(
+	db: Database,
+	targetKey: string,
+	agentId: string | null = null,
+): number {
+	return (
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("memory_edges")
+				.select((eb) => eb.fn.countAll<number>().as("n"))
+				.where("target_key", "=", targetKey)
+				.where("relation", "=", "summarizes")
+				.where("deleted", "=", 0)
+				.where("agent_id", agentId === null ? "is" : "=", agentId),
+		)?.n ?? 0
+	);
+}

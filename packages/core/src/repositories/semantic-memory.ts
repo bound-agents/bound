@@ -106,3 +106,153 @@ export function listActiveMemoryIdsByKeyPrefix(
 			.limit(limit),
 	);
 }
+
+/** Full row shape returned by the operator curation finders. */
+export interface MemoryEntryRow {
+	id: string;
+	key: string;
+	value: string;
+	tier: string | null;
+	source: string | null;
+	agent_id: string | null;
+	created_at: string;
+	modified_at: string;
+	last_accessed_at: string | null;
+	deleted: number | null;
+}
+
+const memoryEntryColumns = [
+	"id",
+	"key",
+	"value",
+	"tier",
+	"source",
+	"agent_id",
+	"created_at",
+	"modified_at",
+	"last_accessed_at",
+	"deleted",
+] as const;
+
+/** Filter for {@link listMemoryEntries}. `agentId` null = main namespace. */
+export interface MemoryEntryFilter {
+	agentId: string | null;
+	tier?: string;
+	/** Exact key prefix (literal, not a LIKE pattern). */
+	prefix?: string;
+	/** Case-insensitive substring matched against key and value. */
+	query?: string;
+	limit: number;
+	offset: number;
+}
+
+function filteredMemory(filter: Omit<MemoryEntryFilter, "limit" | "offset">) {
+	let q = queryBuilder
+		.selectFrom("semantic_memory")
+		.where("deleted", "=", 0)
+		.where("agent_id", filter.agentId === null ? "is" : "=", filter.agentId);
+	if (filter.tier) q = q.where("tier", "=", filter.tier);
+	if (filter.prefix) {
+		const prefix = filter.prefix;
+		const upper =
+			prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+		q = q.where("key", ">=", prefix).where("key", "<", upper);
+	}
+	if (filter.query) {
+		const needle = filter.query.toLowerCase();
+		q = q.where((eb) =>
+			eb.or([
+				eb(eb.fn("instr", [eb.fn("lower", ["key"]), eb.val(needle)]), ">", 0),
+				eb(eb.fn("instr", [eb.fn("lower", ["value"]), eb.val(needle)]), ">", 0),
+			]),
+		);
+	}
+	return q;
+}
+
+/**
+ * Operator curation listing (#469): live entries in one namespace, filtered by
+ * tier / literal key prefix / substring, newest-modified first, with the total
+ * match count for pagination.
+ */
+export function listMemoryEntries(
+	db: Database,
+	filter: MemoryEntryFilter,
+): { rows: MemoryEntryRow[]; total: number } {
+	const rows = getAll(
+		db,
+		filteredMemory(filter)
+			.select([...memoryEntryColumns])
+			.orderBy("modified_at", "desc")
+			.orderBy("key", "asc")
+			.limit(filter.limit)
+			.offset(filter.offset),
+	) as MemoryEntryRow[];
+	const count = getOne(
+		db,
+		filteredMemory(filter).select((eb) => eb.fn.countAll<number>().as("n")),
+	);
+	return { rows, total: count?.n ?? 0 };
+}
+
+/** Entry for a key in one namespace, including a soft-deleted tombstone. */
+export function findMemoryEntryByKeyIncludingDeleted(
+	db: Database,
+	key: string,
+	agentId: string | null,
+): MemoryEntryRow | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("semantic_memory")
+			.select([...memoryEntryColumns])
+			.where("key", "=", key)
+			.where("agent_id", agentId === null ? "is" : "=", agentId),
+	) as MemoryEntryRow | null;
+}
+
+/** Live entry for a key in one namespace. */
+export function findActiveMemoryEntryByKey(
+	db: Database,
+	key: string,
+	agentId: string | null,
+): MemoryEntryRow | null {
+	const row = findMemoryEntryByKeyIncludingDeleted(db, key, agentId);
+	return row && row.deleted === 0 ? row : null;
+}
+
+/** Live pinned entries in one namespace, excluding `excludeKeys` (system keys). */
+export function countPinnedMemoryInNamespace(
+	db: Database,
+	agentId: string | null,
+	excludeKeys: readonly string[] = [],
+): number {
+	let q = queryBuilder
+		.selectFrom("semantic_memory")
+		.select((eb) => eb.fn.countAll<number>().as("n"))
+		.where("tier", "=", "pinned")
+		.where("deleted", "=", 0)
+		.where("agent_id", agentId === null ? "is" : "=", agentId);
+	if (excludeKeys.length > 0) q = q.where("key", "not in", [...excludeKeys]);
+	return getOne(db, q)?.n ?? 0;
+}
+
+/** Live entries in one namespace whose key starts with the literal `prefix`. */
+export function listActiveMemoryByKeyPrefixInNamespace(
+	db: Database,
+	prefix: string,
+	agentId: string | null,
+): Array<{ id: string; key: string; tier: string | null }> {
+	if (prefix.length === 0) return [];
+	const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("semantic_memory")
+			.select(["id", "key", "tier"])
+			.where("key", ">=", prefix)
+			.where("key", "<", upper)
+			.where("deleted", "=", 0)
+			.where("agent_id", agentId === null ? "is" : "=", agentId),
+	);
+}

@@ -359,6 +359,93 @@ export interface MemoryGraphResponse {
 	edges: MemoryGraphEdge[];
 }
 
+/** One curated memory entry (#469). `agent` is the aux namespace name, null = main. */
+export interface MemoryEntry {
+	key: string;
+	value: string;
+	tier: MemoryTier;
+	source: string | null;
+	agent: string | null;
+	created_at: string;
+	modified_at: string;
+	last_accessed_at: string | null;
+}
+
+export interface MemoryEntryEdge {
+	source_key: string;
+	target_key: string;
+	relation: string;
+	weight: number;
+	context: string | null;
+	direction: "out" | "in";
+	modified_at: string;
+}
+
+export interface MemoryListFilter {
+	tier?: MemoryTier;
+	/** Literal key prefix. */
+	prefix?: string;
+	/** Case-insensitive substring over key and value. */
+	q?: string;
+	/** Aux-agent namespace name; omitted = main agent. */
+	agent?: string;
+	limit?: number;
+	offset?: number;
+}
+
+export interface MemoryListResponse {
+	entries: MemoryEntry[];
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+export interface MemoryEntryDetail {
+	entry: MemoryEntry;
+	edges: MemoryEntryEdge[];
+}
+
+export interface MemorySetRequest {
+	key: string;
+	value?: string;
+	tier?: MemoryTier;
+	agent?: string;
+}
+
+export interface MemorySetResult {
+	entry: MemoryEntry;
+	created: boolean;
+}
+
+export interface MemoryForgetResult {
+	deleted: number;
+	edges_removed: number;
+	keys: string[];
+}
+
+export interface MemoryConnectRequest {
+	source_key: string;
+	target_key: string;
+	relation: string;
+	weight?: number;
+	context?: string;
+	agent?: string;
+}
+
+export interface MemoryDisconnectRequest {
+	source_key: string;
+	target_key: string;
+	relation?: string;
+	agent?: string;
+}
+
+export interface MemoryCurationMeta {
+	tiers: MemoryTier[];
+	relations: string[];
+	agents: string[];
+	pinned: { count: number; count_cap: number; size_cap: number };
+}
+
 export type {
 	CacheMarker,
 	ContextDebugInfo,

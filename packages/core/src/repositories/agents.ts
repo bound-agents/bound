@@ -79,3 +79,16 @@ export function listAgentsForToolView(db: Database): Array<{
 			.orderBy("name", "asc"),
 	);
 }
+
+/** Active identities as (id, name) pairs, ordered by name — namespace pickers. */
+export function listActiveAgentIdentities(db: Database): Array<{ id: string; name: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("agents")
+			.select(["id", "name"])
+			.where("retired_at", "is", null)
+			.where("deleted", "=", 0)
+			.orderBy("name", "asc"),
+	);
+}

@@ -20,6 +20,7 @@
 		{ hash: "#/metrics", route: "07", label: "Metrics" },
 		{ hash: "#/persona", route: "08", label: "Persona" },
 		{ hash: "#/settings/models", route: "09", label: "Models" },
+		{ hash: "#/memory", route: "10", label: "Memory" },
 	];
 
 	let advisoryCount = $state({ red: 0, yellow: 0 });

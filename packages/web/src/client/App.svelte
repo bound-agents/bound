@@ -7,6 +7,7 @@
 	import ConnectionsView from "./views/ConnectionsView.svelte";
 	import FilesView from "./views/FilesView.svelte";
 	import LineView from "./views/LineView.svelte";
+	import MemoryView from "./views/MemoryView.svelte";
 	import MetricsView from "./views/MetricsView.svelte";
 	import NetworkStatus from "./views/NetworkStatus.svelte";
 	import PersonaView from "./views/PersonaView.svelte";
@@ -54,6 +55,7 @@
 		if (r === "/metrics") return "08 Metrics";
 		if (r === "/persona") return "08 Persona";
 		if (r === "/settings/models") return "10 Settings · Models";
+		if (r === "/memory") return "11 Memory";
 		return "00 Unknown";
 	}
 </script>
@@ -99,6 +101,8 @@
 				<PersonaView />
 			{:else if route === "/settings/models"}
 				<SettingsModelsView />
+			{:else if route === "/memory"}
+				<MemoryView />
 			{:else}
 				<SystemMap />
 			{/if}

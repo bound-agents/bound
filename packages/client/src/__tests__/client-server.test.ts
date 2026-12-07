@@ -1146,3 +1146,65 @@ describe("BoundClient HTTP — model routing & provenance", () => {
 		expect(await client.listMcpServers<{ name: string }>()).toEqual({ servers: [{ name: "gh" }] });
 	});
 });
+
+describe("BoundClient HTTP — memory curation (#469)", () => {
+	it("listMemory / getMemoryMeta / getMemoryEntry encode filters as query params", async () => {
+		fake.route("GET /api/memory/entries", () =>
+			json({ entries: [], total: 0, limit: 100, offset: 0 }),
+		);
+		fake.route("GET /api/memory/meta", () =>
+			json({ tiers: [], relations: [], agents: [], pinned: {} }),
+		);
+		fake.route("GET /api/memory/entry", () => json({ entry: { key: "a:b" }, edges: [] }));
+		await client.listMemory({ tier: "pinned", prefix: "a:", q: "", agent: "scout", limit: 5 });
+		const list = fake.requests.at(-1);
+		expect(list?.query.get("tier")).toBe("pinned");
+		expect(list?.query.get("prefix")).toBe("a:");
+		expect(list?.query.has("q")).toBe(false);
+		expect(list?.query.get("agent")).toBe("scout");
+		expect(list?.query.get("limit")).toBe("5");
+		await client.getMemoryMeta();
+		expect(fake.requests.at(-1)?.query.toString()).toBe("");
+		expect((await client.getMemoryEntry("a:b/c")).entry).toEqual({ key: "a:b" } as never);
+		expect(fake.requests.at(-1)?.query.get("key")).toBe("a:b/c");
+	});
+
+	it("setMemoryEntry PUTs, forget DELETEs/POSTs, connect POSTs, disconnect DELETEs", async () => {
+		fake.route("PUT /api/memory/entry", () => json({ entry: { key: "k" }, created: true }));
+		fake.route("DELETE /api/memory/entry", () =>
+			json({ deleted: 1, edges_removed: 0, keys: ["k"] }),
+		);
+		fake.route("POST /api/memory/forget", () => json({ deleted: 2, edges_removed: 0, keys: [] }));
+		fake.route("POST /api/memory/edges", () => json({ id: "e" }));
+		fake.route("DELETE /api/memory/edges", () => json({ removed: 1 }));
+
+		await client.setMemoryEntry({ key: "k", tier: "pinned" });
+		expect(fake.requests.at(-1)?.body).toEqual({ key: "k", tier: "pinned" });
+		await client.forgetMemoryEntry("k", "scout");
+		expect(fake.requests.at(-1)?.query.get("agent")).toBe("scout");
+		expect((await client.forgetMemoryPrefix("tmp:")).deleted).toBe(2);
+		expect(fake.requests.at(-1)?.body).toEqual({ prefix: "tmp:" });
+		await client.connectMemory({ source_key: "a", target_key: "b", relation: "cites" });
+		expect(fake.requests.at(-1)?.body).toEqual({
+			source_key: "a",
+			target_key: "b",
+			relation: "cites",
+		});
+		await client.disconnectMemory({ source_key: "a", target_key: "b" });
+		const req = fake.requests.at(-1);
+		expect(req?.method).toBe("DELETE");
+		expect(req?.query.get("source_key")).toBe("a");
+		expect(req?.query.has("relation")).toBe(false);
+	});
+
+	it("surfaces a 409 pinned-cap rejection as BoundApiError", async () => {
+		fake.route("PUT /api/memory/entry", () =>
+			json({ error: "pinned-memory count cap reached" }, { status: 409 }),
+		);
+		const err = await client
+			.setMemoryEntry({ key: "k", value: "v", tier: "pinned" })
+			.catch((e) => e);
+		expect(err).toBeInstanceOf(BoundApiError);
+		expect((err as BoundApiError).status).toBe(409);
+	});
+});

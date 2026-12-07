@@ -236,6 +236,11 @@ describe("App hash router", () => {
 		expect(label(target)).toBe("08 Persona");
 	});
 
+	it("routes /memory to the Memory view", async () => {
+		const { target } = await mountApp("#/memory");
+		expect(label(target)).toBe("11 Memory");
+	});
+
 	it("falls back to the System Map for an unknown hash", async () => {
 		const { target } = await mountApp("#/does-not-exist");
 		// Unknown routes label as such but still render the SystemMap fallback.

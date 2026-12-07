@@ -591,6 +591,16 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				const cfg = appContext.optionalConfig.mcp;
 				return cfg?.ok ? cfg.value : null;
 			})(),
+			// Live pinned-memory caps for operator curation (#469): read per write so
+			// a SIGHUP memory reload applies without restarting the web server.
+			memoryLimits: () => {
+				const memory = appContext.optionalConfig.memory;
+				if (!memory?.ok || !memory.value) return undefined;
+				return {
+					pinnedCountCap: memory.value.pinned_count_cap,
+					pinnedSizeCap: memory.value.pinned_size_cap,
+				};
+			},
 			statusForwardCache,
 			activeLoops: threadExecutor.activeThreads as Set<string>,
 			requestConsistency: (tables: string[]) => wsTransportHolder.requestConsistency(tables),

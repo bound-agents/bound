@@ -12,6 +12,13 @@ import { runConsistencyCheck } from "./commands/consistency-check.js";
 import { runDrain } from "./commands/drain.js";
 import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
 import { runKeygen, runPubkey } from "./commands/keygen.js";
+import {
+	runMemoryForget,
+	runMemoryGet,
+	runMemoryList,
+	runMemorySet,
+	runMemoryTier,
+} from "./commands/memory.js";
 import { runCatalogRefresh, runSyncReconnect } from "./commands/operator-actions.js";
 import { runRestore } from "./commands/restore.js";
 import { runSetAgentName } from "./commands/set-agent-name.js";
@@ -77,6 +84,12 @@ COMMANDS:
   skill view <name>          View SKILL.md and file listing for a skill
   skill delete <name>        Delete a skill; use --reason "..." to explain
   skill import <path>        Import a skill from a local directory
+  memory list                List memory entries (--tier, --prefix, --search, --agent)
+  memory search <text>       Search memory keys and values
+  memory get <key>           Show an entry's value, metadata, and edges
+  memory set <key>           Create or edit an entry (--file or stdin, --tier)
+  memory tier <key> <tier>   Promote or demote an entry
+  memory forget <key>        Soft-delete an entry (--prefix to prune a key prefix)
   webhook list               List all webhooks
   webhook create             Create a new webhook
   webhook delete <name>      Delete a webhook
@@ -149,6 +162,16 @@ OPTIONS:
 
   boundctl pubkey [--alg ml-dsa-87]
     Print the base64 SPKI public key of a staged keypair.
+
+  boundctl memory list [--tier <tier>] [--prefix <prefix>] [--search <text>] [--agent <name>]
+  boundctl memory get <key> [--agent <name>]
+  boundctl memory set <key> [--tier <tier>] [--file <path>] [--agent <name>]
+  boundctl memory tier <key> <tier> [--agent <name>]
+  boundctl memory forget <key | --prefix <prefix>> [--agent <name>]
+    Curate semantic memory through the running daemon's /api/memory routes
+    (--url, default http://localhost:3001). Writes enforce the pinned-memory
+    caps and replicate to every host on the next sync. --agent targets an
+    auxiliary agent's namespace.
 
   boundctl db vacuum
     Run a full VACUUM to reclaim disk space immediately
@@ -252,6 +275,7 @@ function unknownSubcommand(
 const FAMILY_USAGE = {
 	config: "Usage: boundctl config reload <target>",
 	skill: "Usage: boundctl skill {list|view|delete|import}",
+	memory: "Usage: boundctl memory {list|search|get|set|tier|forget}",
 	webhook:
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
 	task: "Usage: boundctl task update <id> [--no-history|--history] [--model <id>] [--alert-threshold <n>]",
@@ -660,6 +684,152 @@ const skillRoutes = buildRouteMap({
 });
 
 // ---------------------------------------------------------------------------
+// memory (#469)
+// ---------------------------------------------------------------------------
+
+const memoryUrlFlag = stringFlag("Local bound web URL (default http://localhost:3001)", "url");
+const memoryAgentFlag = stringFlag("Auxiliary-agent namespace (omit for the main agent)", "name");
+
+function memoryListCommand(brief: string, withSearchPositional: boolean) {
+	return buildCommand({
+		docs: { brief },
+		parameters: {
+			flags: {
+				tier: stringFlag("Only this tier (pinned|summary|default|detail)", "tier"),
+				prefix: stringFlag("Only keys starting with this literal prefix", "prefix"),
+				search: stringFlag("Case-insensitive substring over key and value", "text"),
+				limit: stringFlag("Maximum entries to show (default 100, max 500)", "n"),
+				agent: memoryAgentFlag,
+				url: memoryUrlFlag,
+			},
+			positional: restPositionals("query", "Search text (search only)"),
+		},
+		async func(
+			this: CliContext,
+			flags: {
+				tier?: string;
+				prefix?: string;
+				search?: string;
+				limit?: string;
+				agent?: string;
+				url?: string;
+			},
+			...words: string[]
+		) {
+			const label = withSearchPositional ? "memory search" : "memory list";
+			const query = words.join(" ").trim();
+			if (withSearchPositional && !query) {
+				this.io.error("Error: search text is required. Usage: boundctl memory search <text>");
+				return exitWith(this, 1);
+			}
+			if (!withSearchPositional && query) {
+				this.io.error(`Error: unexpected argument '${words[0]}'. Use --search <text>.`);
+				return exitWith(this, 1);
+			}
+			const opts = withSearchPositional ? { ...flags, search: query } : flags;
+			const out = (line: string) => this.io.log(line);
+			exitWith(this, await guarded(this.io, label, () => runMemoryList(opts, out)));
+		},
+	});
+}
+
+const memoryRoutes = buildRouteMap({
+	docs: {
+		brief: "Curate agent memory (list, search, get, set, tier, forget)",
+		hideRoute: HIDE_UNKNOWN,
+	},
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		list: memoryListCommand("List memory entries", false),
+		search: memoryListCommand("Search memory keys and values", true),
+		get: buildCommand({
+			docs: { brief: "Show one entry's value, metadata, and edges" },
+			parameters: {
+				flags: { agent: memoryAgentFlag, url: memoryUrlFlag },
+				positional: optionalPositional("key", "Memory key"),
+			},
+			async func(this: CliContext, flags: { agent?: string; url?: string }, key?: string) {
+				if (!key) {
+					this.io.error("Error: key is required. Usage: boundctl memory get <key>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "memory get", () => runMemoryGet(key, flags, out)));
+			},
+		}),
+		set: buildCommand({
+			docs: { brief: "Create or edit an entry (value from --file or stdin)" },
+			parameters: {
+				flags: {
+					tier: stringFlag("Tier to store at (pinned|summary|default|detail)", "tier"),
+					file: stringFlag("Read the value from this file", "path"),
+					agent: memoryAgentFlag,
+					url: memoryUrlFlag,
+				},
+				positional: optionalPositional("key", "Memory key"),
+			},
+			async func(
+				this: CliContext,
+				flags: { tier?: string; file?: string; agent?: string; url?: string },
+				key?: string,
+			) {
+				if (!key) {
+					this.io.error("Error: key is required. Usage: boundctl memory set <key> [--file <path>]");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "memory set", () => runMemorySet(key, flags, out)));
+			},
+		}),
+		tier: buildCommand({
+			docs: { brief: "Promote or demote an entry to another tier" },
+			parameters: {
+				flags: { agent: memoryAgentFlag, url: memoryUrlFlag },
+				positional: restPositionals("key tier", "Memory key, then pinned|summary|default|detail"),
+			},
+			async func(this: CliContext, flags: { agent?: string; url?: string }, ...words: string[]) {
+				const [key, tier] = words;
+				if (!key || !tier || words.length > 2) {
+					this.io.error("Error: Usage: boundctl memory tier <key> <pinned|summary|default|detail>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "memory tier", () => runMemoryTier(key, tier, flags, out)),
+				);
+			},
+		}),
+		forget: buildCommand({
+			docs: { brief: "Soft-delete an entry, or every entry under --prefix" },
+			parameters: {
+				flags: {
+					prefix: stringFlag("Delete every entry whose key starts with this prefix", "prefix"),
+					agent: memoryAgentFlag,
+					url: memoryUrlFlag,
+				},
+				positional: optionalPositional("key", "Memory key"),
+			},
+			async func(
+				this: CliContext,
+				flags: { prefix?: string; agent?: string; url?: string },
+				key?: string,
+			) {
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "memory forget", () => runMemoryForget(key, flags, out)),
+				);
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({}, (io, input) => {
+			io.error(`Error: unknown memory subcommand '${input}'.`);
+			io.error(FAMILY_USAGE.memory);
+		}),
+	},
+});
+
+// ---------------------------------------------------------------------------
 // webhook
 // ---------------------------------------------------------------------------
 
@@ -989,6 +1159,7 @@ const app = buildApplication<CliContext>(
 			keygen: keygenCommand,
 			pubkey: pubkeyCommand,
 			skill: skillRoutes,
+			memory: memoryRoutes,
 			webhook: webhookRoutes,
 			task: taskRoutes,
 			db: dbRoutes,

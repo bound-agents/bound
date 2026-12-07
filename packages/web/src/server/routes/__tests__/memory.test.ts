@@ -179,3 +179,152 @@ describe("memory routes — GET /graph", () => {
 		expect((await res.json()).error).toBe("Failed to get memory graph");
 	});
 });
+
+describe("memory routes — operator curation (#469)", () => {
+	let db: Database;
+	let app: ReturnType<typeof createMemoryRoutes>;
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		app = createMemoryRoutes(db, {
+			siteId: SITE,
+			memoryLimits: () => ({ pinnedCountCap: 1, pinnedSizeCap: 50 }),
+		});
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	const put = (body: unknown) =>
+		app.request("/entry", {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		});
+
+	it("creates (201) then updates (200) an entry and reads it back with edges", async () => {
+		const created = await put({ key: "ops:a", value: "hello", tier: "summary" });
+		expect(created.status).toBe(201);
+		expect((await created.json()).entry).toMatchObject({ key: "ops:a", tier: "summary" });
+
+		const updated = await put({ key: "ops:a", value: "hello again" });
+		expect(updated.status).toBe(200);
+
+		seedMemory(db, { key: "ops:b", value: "other" });
+		const edge = await app.request("/edges", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ source_key: "ops:a", target_key: "ops:b", relation: "informs" }),
+		});
+		expect(edge.status).toBe(201);
+
+		const got = await app.request(`/entry?key=${encodeURIComponent("ops:a")}`);
+		expect(got.status).toBe(200);
+		const body = (await got.json()) as {
+			entry: { value: string; source: string };
+			edges: Array<{ target_key: string; direction: string }>;
+		};
+		expect(body.entry).toMatchObject({ value: "hello again", source: "operator" });
+		expect(body.edges).toEqual([
+			expect.objectContaining({ target_key: "ops:b", direction: "out" }),
+		]);
+	});
+
+	it("lists with filters and paginates", async () => {
+		seedMemory(db, { key: "x:1", value: "needle", tier: "pinned" });
+		seedMemory(db, { key: "x:2", value: "hay" });
+		seedMemory(db, { key: "y:1", value: "hay" });
+		const byPrefix = (await (await app.request("/entries?prefix=x:")).json()) as {
+			entries: Array<{ key: string }>;
+			total: number;
+		};
+		expect(byPrefix.total).toBe(2);
+		const bySearch = (await (await app.request("/entries?q=NEEDLE")).json()) as {
+			entries: Array<{ key: string }>;
+		};
+		expect(bySearch.entries.map((e) => e.key)).toEqual(["x:1"]);
+		const page = (await (await app.request("/entries?limit=1&offset=1")).json()) as {
+			entries: unknown[];
+			total: number;
+			offset: number;
+		};
+		expect(page).toMatchObject({ total: 3, offset: 1 });
+		expect(page.entries).toHaveLength(1);
+		expect((await app.request("/entries?tier=bogus")).status).toBe(400);
+		expect((await app.request("/entries?agent=ghost")).status).toBe(404);
+	});
+
+	it("enforces the configured pinned caps with 409", async () => {
+		expect((await put({ key: "p1", value: "v", tier: "pinned" })).status).toBe(201);
+		const second = await put({ key: "p2", value: "v", tier: "pinned" });
+		expect(second.status).toBe(409);
+		expect((await second.json()).error).toContain("count cap reached (1/1)");
+		const meta = (await (await app.request("/meta")).json()) as {
+			pinned: { count: number; count_cap: number; size_cap: number };
+			relations: string[];
+		};
+		expect(meta.pinned).toEqual({ count: 1, count_cap: 1, size_cap: 50 });
+		expect(meta.relations).toContain("related_to");
+	});
+
+	it("validates request bodies", async () => {
+		expect((await put({ key: "k", tier: "bogus", value: "v" })).status).toBe(400);
+		expect((await put({ key: "k", value: 3 })).status).toBe(400);
+		expect((await put({ key: "missing", tier: "pinned" })).status).toBe(404);
+		const bad = await app.request("/entry", { method: "PUT", body: "not json" });
+		expect(bad.status).toBe(400);
+		const badRel = await app.request("/edges", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ source_key: "a", target_key: "b", relation: "loves" }),
+		});
+		expect(badRel.status).toBe(400);
+	});
+
+	it("soft-deletes one entry and prunes a prefix through the outbox", async () => {
+		seedMemory(db, { key: "t:1", value: "a" });
+		seedMemory(db, { key: "t:2", value: "b" });
+		seedMemory(db, { key: "keep", value: "c" });
+		seedEdge(db, { source: "keep", target: "t:1", relation: "related_to" });
+
+		const del = await app.request("/entry?key=keep", { method: "DELETE" });
+		expect(del.status).toBe(200);
+		expect(await del.json()).toEqual({ deleted: 1, edges_removed: 1, keys: ["keep"] });
+		expect((await app.request("/entry?key=keep", { method: "DELETE" })).status).toBe(404);
+
+		const prune = await app.request("/forget", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ prefix: "t:" }),
+		});
+		expect((await prune.json()).deleted).toBe(2);
+		const rows = db.query("SELECT key, deleted FROM semantic_memory ORDER BY key").all();
+		expect(rows).toEqual([
+			{ key: "keep", deleted: 1 },
+			{ key: "t:1", deleted: 1 },
+			{ key: "t:2", deleted: 1 },
+		]);
+		const logged = db
+			.query("SELECT COUNT(*) AS n FROM change_log WHERE table_name = 'semantic_memory'")
+			.get() as { n: number };
+		expect(logged.n).toBeGreaterThanOrEqual(6);
+	});
+
+	it("disconnects an edge", async () => {
+		seedMemory(db, { key: "a", value: "a" });
+		seedMemory(db, { key: "b", value: "b" });
+		await app.request("/edges", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ source_key: "a", target_key: "b", relation: "cites" }),
+		});
+		const res = await app.request("/edges?source_key=a&target_key=b&relation=cites", {
+			method: "DELETE",
+		});
+		expect(await res.json()).toEqual({ removed: 1 });
+		const again = await app.request("/edges?source_key=a&target_key=b", { method: "DELETE" });
+		expect(again.status).toBe(404);
+	});
+});

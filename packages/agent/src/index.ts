@@ -69,6 +69,27 @@ export type { MCPServerConfig, Prompt, Tool } from "./mcp-client";
 export { MCPClient } from "./mcp-client";
 export { createRelayResourceReader, McpResourceFs } from "./mcp-resource-fs";
 export { MCP_RESOURCE_MOUNT } from "./mcp-resource-paths";
+export {
+	type CuratedMemoryEdge,
+	type CuratedMemoryEntry,
+	type CurationError,
+	checkPinnedCaps,
+	connectCuratedMemory,
+	disconnectCuratedMemory,
+	forgetCuratedMemory,
+	forgetCuratedMemoryByPrefix,
+	getCuratedMemory,
+	getMemoryCurationMeta,
+	isMemoryTier,
+	listCuratedMemory,
+	MEMORY_LIST_MAX_LIMIT,
+	MEMORY_TIERS,
+	type MemoryEdgeInput,
+	type MemoryListQuery,
+	type MemorySetInput,
+	type PinnedMemoryLimits,
+	setCuratedMemory,
+} from "./memory-curation";
 export { loadModelBackendsConfig } from "./model-backends-config";
 export { resolveDefaultModelId, resolveModel, withRouteTrialSettlement } from "./model-resolution";
 export { formatNotification, injectNotificationMessage } from "./notification-injection";

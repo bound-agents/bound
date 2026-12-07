@@ -138,6 +138,11 @@ export interface RoutesConfig {
 	 * Absent → the list is empty and every action is a 503.
 	 */
 	oauthProviders?: Omit<OAuthProvidersDeps, "loopback"> & { loopback?: boolean };
+	/**
+	 * Live pinned-memory caps from `memory.json` (#469). The curation routes
+	 * enforce them on operator writes; absent → the shared defaults.
+	 */
+	memoryLimits?: import("./memory").MemoryLimitsGetter;
 }
 
 export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config: RoutesConfig) {
@@ -180,7 +185,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		mcpChallenges: createMcpChallengesRoutes(db, webBindHost, config.oauthMcpBridge ?? null),
 		connectors: createConnectorsRoutes(db),
 		files: createFilesRoutes(db, operatorUserId),
-		memory: createMemoryRoutes(db),
+		memory: createMemoryRoutes(db, { siteId, memoryLimits: config.memoryLimits }),
 		status: createStatusRoutes(
 			db,
 			eventBus,
