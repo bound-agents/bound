@@ -1,7 +1,21 @@
-import { findTaskInfraBinding, updateRow } from "@bound/core";
+import { findTaskInfraBinding, type TaskInfraBinding, updateRow } from "@bound/core";
 import { z } from "zod";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
+
+/** How the operator retires the binding that owns a protected task. */
+function bindingReleaseHint(binding: TaskInfraBinding): string {
+	switch (binding.kind) {
+		case "webhook":
+			return "delete the webhook to retire its task";
+		case "check":
+			return "delete the pre-check to retire its task";
+		case "connector":
+			return "detach the connector handle to retire its task";
+	}
+}
+
+const SKIPPED_REASON = "bound to a live webhook, pre-check, or connector handle";
 
 const cancelSchema = z.object({
 	task_id: z.string().optional().describe("Task ID to cancel"),
@@ -58,24 +72,21 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 						return `No tasks found matching payload: ${payloadMatch}`;
 					}
 
-					// Skip tasks a live webhook / connector binding still points at — same
+					// Skip tasks a live webhook / pre-check / connector binding still points at — same
 					// foreign-key guard as the single-task path, applied silently here the
 					// way heartbeats are excluded above.
 					const cancellable = tasks.filter((t) => !findTaskInfraBinding(ctx.db, t.id));
 					const skipped = tasks.length - cancellable.length;
 
 					if (cancellable.length === 0) {
-						return `No cancellable tasks matching payload: ${payloadMatch} (${skipped} skipped — bound to a live webhook or connector handle)`;
+						return `No cancellable tasks matching payload: ${payloadMatch} (${skipped} skipped — ${SKIPPED_REASON})`;
 					}
 
 					for (const task of cancellable) {
 						updateRow(ctx.db, "tasks", task.id, { status: "cancelled" }, ctx.siteId);
 					}
 
-					const suffix =
-						skipped > 0
-							? ` (${skipped} skipped — bound to a live webhook or connector handle)`
-							: "";
+					const suffix = skipped > 0 ? ` (${skipped} skipped — ${SKIPPED_REASON})` : "";
 					return `Cancelled ${cancellable.length} tasks matching payload: ${payloadMatch}${suffix}`;
 				}
 
@@ -99,21 +110,19 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 					return "Error: Cannot cancel heartbeat tasks (uncancellable by design)";
 				}
 
-				// Webhook handlers and connector subscriptions own a backing event
-				// task (webhooks.task_id / connector_handles.task_id). Those tasks
+				// Webhook handlers, scheduled pre-checks, and connector subscriptions
+				// own a backing event task (webhooks.task_id / checks.task_id /
+				// connector_handles.task_id). Those tasks
 				// share type "event" with ordinary --on tasks, so the guard keys off
 				// the live binding rather than the type — the application-level
 				// equivalent of a foreign-key constraint (#20: synced tables carry no
 				// FK clauses). Cancelling the task out from under a live binding
 				// orphans it and silently darks the event stream; the sanctioned
-				// teardown (webhook deregister / connector detach) soft-deletes the
+				// teardown (webhook deregister / check delete / connector detach) soft-deletes the
 				// binding first, which releases the task for normal cancellation.
 				const binding = findTaskInfraBinding(ctx.db, taskId);
 				if (binding) {
-					const release =
-						binding.kind === "webhook"
-							? "delete the webhook to retire its task"
-							: "detach the connector handle to retire its task";
+					const release = bindingReleaseHint(binding);
 					return `Error: Cannot cancel task ${taskId}: it backs ${binding.kind} '${binding.label}' (${release}; uncancellable while the binding is live)`;
 				}
 

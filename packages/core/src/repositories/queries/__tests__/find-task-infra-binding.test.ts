@@ -1,6 +1,6 @@
 import type Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { ConnectorHandleRow, Webhook } from "@bound/shared";
+import type { Check, ConnectorHandleRow, Webhook } from "@bound/shared";
 import { createCoreTestDb } from "../../../__tests__/test-database";
 import { insertRow, softDelete } from "../../../index";
 import { findTaskInfraBinding } from "../find-task-infra-binding";
@@ -42,6 +42,30 @@ function seedHandle(db: Database, overrides: Partial<ConnectorHandleRow> & { id:
 		modified_at: TS,
 	};
 	insertRow(db, "connector_handles", row, SITE_ID);
+}
+
+function seedCheck(
+	db: Database,
+	overrides: Partial<Check> & { id: string; name: string; task_id: string },
+): void {
+	const row: Check = {
+		description: null,
+		command: "true",
+		interval_seconds: 300,
+		timeout_seconds: 60,
+		trigger_mode: "on_nonzero",
+		last_output_hash: null,
+		last_run_at: null,
+		last_exit_code: null,
+		last_error: null,
+		last_fired_at: null,
+		thread_id: "thread-check",
+		created_at: TS,
+		deleted: 0,
+		modified_at: TS,
+		...overrides,
+	};
+	insertRow(db, "checks", row, SITE_ID);
 }
 
 describe("findTaskInfraBinding", () => {
@@ -110,5 +134,15 @@ describe("findTaskInfraBinding", () => {
 			kind: "connector",
 			label: "slack:msg",
 		});
+	});
+	it("returns a check binding with the check name as label", () => {
+		seedCheck(db, { id: "chk-1", name: "disk-usage", task_id: "task-7" });
+		expect(findTaskInfraBinding(db, "task-7")).toEqual({ kind: "check", label: "disk-usage" });
+	});
+
+	it("ignores a soft-deleted check binding (deleted=0 filter)", () => {
+		seedCheck(db, { id: "chk-dead", name: "retired-check", task_id: "task-8" });
+		softDelete(db, "checks", "chk-dead", SITE_ID);
+		expect(findTaskInfraBinding(db, "task-8")).toBeNull();
 	});
 });

@@ -197,4 +197,69 @@ describe("Cancel tool — infrastructure-binding guard", () => {
 		expect(status(db, freeTask)).toBe("cancelled");
 		expect(result).toContain("1");
 	});
+
+	function insertCheck(taskId: string, name: string): string {
+		const id = randomUUID();
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"checks",
+			{
+				id,
+				name,
+				description: null,
+				command: "true",
+				interval_seconds: 300,
+				timeout_seconds: 60,
+				trigger_mode: "on_nonzero",
+				last_output_hash: null,
+				last_run_at: null,
+				last_exit_code: null,
+				last_error: null,
+				last_fired_at: null,
+				task_id: taskId,
+				thread_id: randomUUID(),
+				created_at: now,
+				deleted: 0,
+				modified_at: now,
+			},
+			siteId,
+		);
+		return id;
+	}
+
+	it("refuses to cancel a task a live scheduled pre-check still points at", async () => {
+		const taskId = insertEventTask(db, siteId, "check:disk-usage");
+		insertCheck(taskId, "disk-usage");
+
+		const result = await getExecute(createCancelTool(toolContext))({ task_id: taskId });
+
+		expect(result).toMatch(/^Error/);
+		expect(result).toContain("check 'disk-usage'");
+		expect(result).toContain("delete the pre-check");
+		expect(status(db, taskId)).toBe("pending");
+	});
+
+	it("skips a pre-check task in a payload_match bulk cancel", async () => {
+		const checkTask = insertEventTask(db, siteId, "check:bulk");
+		insertCheck(checkTask, "bulk");
+
+		const result = await getExecute(createCancelTool(toolContext))({
+			payload_match: "infra-bound",
+		});
+
+		expect(status(db, checkTask)).toBe("pending");
+		expect(result).toContain("pre-check");
+	});
+
+	it("allows cancelling once the pre-check is soft-deleted", async () => {
+		const taskId = insertEventTask(db, siteId, "check:gone");
+		const checkId = insertCheck(taskId, "gone");
+		softDelete(db, "checks", checkId, siteId);
+
+		const result = await getExecute(createCancelTool(toolContext))({ task_id: taskId });
+
+		expect(result).not.toMatch(/^Error/);
+		expect(status(db, taskId)).toBe("cancelled");
+	});
 });
