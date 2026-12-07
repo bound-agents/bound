@@ -11,7 +11,10 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { buildAnthropicReasoningOptions } from "../drivers/anthropic";
+import {
+	buildAnthropicReasoningOptions,
+	requiresAdaptiveClaudeThinking,
+} from "../drivers/anthropic";
 import {
 	buildCachedSystemMessage,
 	hasMessageCacheMarker,
@@ -60,6 +63,123 @@ describe("buildAnthropicReasoningOptions", () => {
 		});
 		expect(opts).toEqual({ thinking: { type: "adaptive" }, effort: "high" });
 	});
+
+	it("leaves enabled thinking untouched when no model id is given", () => {
+		const opts = buildAnthropicReasoningOptions({
+			messages: [],
+			thinking: { type: "enabled", budget_tokens: 8192 },
+		});
+		expect(opts).toEqual({ thinking: { type: "enabled", budgetTokens: 8192 } });
+	});
+
+	const adaptiveOnly = [
+		"claude-sonnet-5-5",
+		"anthropic.claude-sonnet-5-5",
+		"us.anthropic.claude-sonnet-5-5",
+		"anthropic.claude-opus-4-7",
+		"anthropic.claude-opus-5-5",
+		"anthropic.claude-haiku-5-5",
+		"anthropic.claude-sonnet-5",
+	];
+	for (const modelId of adaptiveOnly) {
+		it(`upgrades enabled to adaptive (summarized, no budget) for ${modelId}`, () => {
+			const opts = buildAnthropicReasoningOptions(
+				{ messages: [], thinking: { type: "enabled", budget_tokens: 10_000 } },
+				modelId,
+			);
+			expect(opts).toEqual({ thinking: { type: "adaptive", display: "summarized" } });
+		});
+	}
+
+	const enabledOk = [
+		"claude-sonnet-4-6",
+		"anthropic.claude-sonnet-4-6",
+		"anthropic.claude-opus-4-6-v1",
+		"anthropic.claude-haiku-4-5-20251001-v1:0",
+	];
+	for (const modelId of enabledOk) {
+		it(`preserves enabled + budgetTokens for ${modelId}`, () => {
+			const opts = buildAnthropicReasoningOptions(
+				{ messages: [], thinking: { type: "enabled", budget_tokens: 10_000 } },
+				modelId,
+			);
+			expect(opts).toEqual({ thinking: { type: "enabled", budgetTokens: 10_000 } });
+		});
+	}
+
+	it("keeps effort alongside the upgraded adaptive thinking", () => {
+		const opts = buildAnthropicReasoningOptions(
+			{ messages: [], thinking: { type: "enabled", budget_tokens: 10_000 }, effort: "high" },
+			"claude-sonnet-5-5",
+		);
+		expect(opts).toEqual({ thinking: { type: "adaptive", display: "summarized" }, effort: "high" });
+	});
+
+	it("emits no thinking for disabled on Claude 5.5", () => {
+		const opts = buildAnthropicReasoningOptions(
+			{ messages: [], thinking: { type: "disabled" } },
+			"claude-sonnet-5-5",
+		);
+		expect(opts).toBeUndefined();
+	});
+
+	it("preserves an explicit adaptive display: omitted on Claude 5.5", () => {
+		const opts = buildAnthropicReasoningOptions(
+			{ messages: [], thinking: { type: "adaptive", display: "omitted" } },
+			"claude-sonnet-5-5",
+		);
+		expect(opts).toEqual({ thinking: { type: "adaptive", display: "omitted" } });
+	});
+});
+
+describe("requiresAdaptiveClaudeThinking", () => {
+	const positives = [
+		"claude-opus-4-7",
+		"claude-opus-4-8",
+		"claude-opus-4-9",
+		"claude-opus-4.7",
+		"claude-sonnet-5",
+		"claude-sonnet-5-5",
+		"claude-sonnet-5.5",
+		"claude-opus-5",
+		"claude-opus-5-5",
+		"claude-haiku-5-5",
+		"claude-fable-5",
+		"claude-fable-5-2",
+		"claude-opus-6",
+		"claude-sonnet-5-20260101",
+		"anthropic.claude-sonnet-5-5",
+		"us.anthropic.claude-sonnet-5-5",
+		"global.anthropic.claude-opus-4-7",
+		"arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-7",
+	];
+	for (const id of positives) {
+		it(`is true for ${id}`, () => {
+			expect(requiresAdaptiveClaudeThinking(id)).toBe(true);
+		});
+	}
+
+	const negatives = [
+		"claude-opus-4-5",
+		"claude-haiku-4-5",
+		"claude-sonnet-4-5",
+		"claude-opus-4-6",
+		"claude-sonnet-4-6",
+		"claude-sonnet-4.6",
+		"claude-opus-4-20250514",
+		"anthropic.claude-opus-4-6-v1",
+		"anthropic.claude-haiku-4-5-20251001-v1:0",
+		"anthropic.claude-3-7-sonnet-20250219-v1:0",
+		"claude-3-5-sonnet-20241022",
+		"moonshotai.kimi-k2.5",
+		"openai.gpt-5.5",
+		"",
+	];
+	for (const id of negatives) {
+		it(`is false for ${JSON.stringify(id)}`, () => {
+			expect(requiresAdaptiveClaudeThinking(id)).toBe(false);
+		});
+	}
 });
 
 describe("buildCachedSystemMessage (anthropic)", () => {

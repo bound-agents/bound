@@ -15,7 +15,6 @@
  *   - Stream chunk shape translation back to our StreamChunk type
  *   - Reasoning config construction from ChatParams.thinking + ChatParams.effort
  */
-
 import type { AmazonBedrockProvider } from "@ai-sdk/amazon-bedrock";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import type { Logger } from "@bound/shared";
@@ -41,7 +40,7 @@ import type {
 	LLMBackend,
 	StreamChunk,
 } from "../types";
-import { buildAnthropicReasoningOptions } from "./anthropic";
+import { buildAnthropicReasoningOptions, requiresAdaptiveClaudeThinking } from "./anthropic";
 import { resolveAwsCredentials } from "./aws-credential-cache";
 import { deriveMantleBaseUrlForMode, MANTLE_SIGV4_SERVICE } from "./bedrock-mantle";
 import {
@@ -381,7 +380,7 @@ export class BedrockDriver implements LLMBackend {
 				midConversationSystem: true,
 			});
 			const tools = toToolSet(params.tools);
-			const reasoning = buildAnthropicReasoningOptions(params);
+			const reasoning = buildAnthropicReasoningOptions(params, modelId);
 			const fetchImpl =
 				this.discoveryFetch ??
 				(bearerToken
@@ -572,7 +571,12 @@ export function buildReasoningConfig(
 	}
 	const config: BedrockReasoningConfig = {};
 	if (isAnthropicModel) {
-		if (params.thinking?.type === "enabled") {
+		if (params.thinking?.type === "enabled" && requiresAdaptiveClaudeThinking(modelId)) {
+			// Claude 4.7+ rejects `thinking.type: "enabled"`; upgrade to adaptive
+			// and drop the budget (depth rides on maxReasoningEffort instead).
+			config.type = "adaptive";
+			config.display = "summarized";
+		} else if (params.thinking?.type === "enabled") {
 			config.type = "enabled";
 			config.budgetTokens = params.thinking.budget_tokens;
 		} else if (params.thinking?.type === "adaptive") {

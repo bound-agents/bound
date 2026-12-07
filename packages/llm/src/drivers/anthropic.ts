@@ -87,6 +87,33 @@ interface AnthropicReasoningOptions {
 }
 
 /**
+ * Matches `claude-<family>-<major>[-.<minor>]` anywhere in a model id, so plain
+ * ids (`claude-sonnet-5-5`), Bedrock ids (`anthropic.claude-opus-4-6-v1`),
+ * cross-region profiles (`us.anthropic.claude-sonnet-5-5`), dotted ids
+ * (`claude-sonnet-4.6`), and inference-profile ARNs all resolve. The minor is
+ * one or two digits not followed by another digit, so a date stamp
+ * (`claude-opus-4-20250514`) is never read as a minor version.
+ */
+const CLAUDE_VERSION_RE = /claude-[a-z]+-(\d+)(?:[-.](\d{1,2})(?!\d))?/;
+
+/**
+ * Protocol rule: Claude 4.7 and later (4.x with minor >= 7, and every 5.x and
+ * up) reject `thinking.type: "enabled"` with HTTP 400 and accept only
+ * `thinking.type: "adaptive"` plus `output_config.effort`. Catalog metadata
+ * (models.dev) publishes only `reasoning: true` for these models outside
+ * Copilot, so routing derives `enabled`; drivers apply this rule to upgrade it.
+ * Ids outside the `claude-<family>-<major>` scheme (Claude 3.x's
+ * `claude-3-5-sonnet`, non-Claude models) return false.
+ */
+export function requiresAdaptiveClaudeThinking(modelId: string): boolean {
+	const match = CLAUDE_VERSION_RE.exec(modelId.toLowerCase());
+	if (!match) return false;
+	const major = Number(match[1]);
+	const minor = match[2] === undefined ? 0 : Number(match[2]);
+	return major >= 5 || (major === 4 && minor >= 7);
+}
+
+/**
  * Build the `providerOptions.anthropic` reasoning payload from ChatParams.
  *
  * Unlike Bedrock (which folds everything into `reasoningConfig`), the direct
@@ -94,14 +121,26 @@ interface AnthropicReasoningOptions {
  * `thinking` (a discriminated union), and depth goes under the top-level
  * `effort` knob. Returns undefined when neither `thinking` nor `effort` is set.
  *
+ * When `modelId` names a Claude 4.7+ model (`requiresAdaptiveClaudeThinking`),
+ * a requested `enabled` thinking is upgraded to
+ * `{ type: "adaptive", display: "summarized" }` and the budget is dropped —
+ * those models 400 on `thinking.type: "enabled"`.
+ *
  * Exported so the gating can be unit-tested without the AI SDK streaming stack.
  */
 export function buildAnthropicReasoningOptions(
 	params: ChatParams,
+	modelId?: string,
 ): AnthropicReasoningOptions | undefined {
 	if (!params.thinking && !params.effort) return undefined;
 	const opts: AnthropicReasoningOptions = {};
-	if (params.thinking?.type === "enabled") {
+	if (
+		params.thinking?.type === "enabled" &&
+		modelId !== undefined &&
+		requiresAdaptiveClaudeThinking(modelId)
+	) {
+		opts.thinking = { type: "adaptive", display: "summarized" };
+	} else if (params.thinking?.type === "enabled") {
 		opts.thinking = { type: "enabled", budgetTokens: params.thinking.budget_tokens };
 	} else if (params.thinking?.type === "adaptive") {
 		opts.thinking = {
@@ -315,7 +354,7 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		try {
 			const modelId = params.model || this.model;
 			const tools = toToolSet(params.tools);
-			const reasoning = buildAnthropicReasoningOptions(params);
+			const reasoning = buildAnthropicReasoningOptions(params, modelId);
 			const messages = this.buildRequestMessages(params, undefined);
 			const captured = await captureProviderRequest(
 				async (captureFetch) => {
@@ -384,7 +423,7 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		// providerOptions.anthropic, and cache breakpoints route through
 		// providerOptions.anthropic.cacheControl. All three are bridge defaults.
 		const tools = toToolSet(params.tools);
-		const reasoning = buildAnthropicReasoningOptions(params);
+		const reasoning = buildAnthropicReasoningOptions(params, modelId);
 
 		// Build the messages + system anchor for ONE attempt, applying any
 		// cache-field recovery decision for this route (see buildRequestMessages).

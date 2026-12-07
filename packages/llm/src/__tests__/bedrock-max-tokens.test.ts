@@ -114,6 +114,9 @@ describe("BedrockDriver Converse wire maxTokens", () => {
 	}
 
 	const sonnet = "us.anthropic.claude-sonnet-5-5";
+	// Claude 4.7+ rejects `enabled` thinking (the driver upgrades it to adaptive),
+	// so the budget_tokens clamping math is exercised on a 4.6 model.
+	const sonnet46 = "us.anthropic.claude-sonnet-4-6";
 
 	it("sends 127999, not 128000, for adaptive thinking at the advertised limit", async () => {
 		const wire = await captureInferenceConfig(sonnet, {
@@ -134,7 +137,7 @@ describe("BedrockDriver Converse wire maxTokens", () => {
 	});
 
 	it("keeps maxTokens under the ceiling after the SDK adds budget_tokens", async () => {
-		const wire = await captureInferenceConfig(sonnet, {
+		const wire = await captureInferenceConfig(sonnet46, {
 			max_tokens: 128_000,
 			thinking: { type: "enabled", budget_tokens: 16_000 },
 		});
@@ -143,10 +146,20 @@ describe("BedrockDriver Converse wire maxTokens", () => {
 	});
 
 	it("leaves enabled thinking with room to spare at max_tokens + budget", async () => {
-		const wire = await captureInferenceConfig(sonnet, {
+		const wire = await captureInferenceConfig(sonnet46, {
 			max_tokens: 32_000,
 			thinking: { type: "enabled", budget_tokens: 16_000 },
 		});
 		expect(wire.maxTokens).toBe(48_000);
+	});
+
+	it("sends adaptive thinking (no budget) when enabled is requested on Claude 5.5", async () => {
+		const wire = await captureInferenceConfig(sonnet, {
+			max_tokens: 128_000,
+			thinking: { type: "enabled", budget_tokens: 16_000 },
+		});
+		expect(wire.thinking).toMatchObject({ type: "adaptive" });
+		expect(wire.thinking).not.toHaveProperty("budget_tokens");
+		expect(wire.maxTokens).toBe(127_999);
 	});
 });

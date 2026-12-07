@@ -27,13 +27,13 @@ import { describe, expect, it } from "bun:test";
 import { buildReasoningConfig } from "../drivers/bedrock";
 
 describe("buildReasoningConfig — Anthropic models", () => {
-	it("keeps budgetTokens for enabled thinking on Anthropic", () => {
+	it("keeps budgetTokens for enabled thinking on pre-4.7 Anthropic", () => {
 		const cfg = buildReasoningConfig(
 			{
 				messages: [],
 				thinking: { type: "enabled", budget_tokens: 8192 },
 			},
-			"anthropic.claude-opus-4-7",
+			"anthropic.claude-sonnet-4-6",
 		);
 		expect(cfg).toEqual({ type: "enabled", budgetTokens: 8192 });
 	});
@@ -78,9 +78,84 @@ describe("buildReasoningConfig — Anthropic models", () => {
 				messages: [],
 				thinking: { type: "enabled", budget_tokens: 4096 },
 			},
-			"arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-7",
+			"arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-6-v1",
 		);
 		expect(cfg).toEqual({ type: "enabled", budgetTokens: 4096 });
+	});
+
+	it("upgrades enabled to adaptive on a Claude 4.7+ inference-profile ARN", () => {
+		const cfg = buildReasoningConfig(
+			{
+				messages: [],
+				thinking: { type: "enabled", budget_tokens: 4096 },
+			},
+			"arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-7",
+		);
+		expect(cfg).toEqual({ type: "adaptive", display: "summarized" });
+	});
+});
+
+describe("buildReasoningConfig — Claude 4.7+ adaptive-only models", () => {
+	const adaptiveOnly = [
+		"anthropic.claude-sonnet-5-5",
+		"us.anthropic.claude-sonnet-5-5",
+		"global.anthropic.claude-sonnet-5-5",
+		"anthropic.claude-opus-4-7",
+		"anthropic.claude-opus-4-8",
+		"anthropic.claude-opus-5-5",
+		"anthropic.claude-haiku-5-5",
+		"anthropic.claude-sonnet-5",
+	];
+	for (const modelId of adaptiveOnly) {
+		it(`upgrades enabled to adaptive (summarized, no budget) for ${modelId}`, () => {
+			const cfg = buildReasoningConfig(
+				{ messages: [], thinking: { type: "enabled", budget_tokens: 10_000 } },
+				modelId,
+			);
+			expect(cfg).toEqual({ type: "adaptive", display: "summarized" });
+			expect(cfg).not.toHaveProperty("budgetTokens");
+		});
+	}
+
+	it("keeps effort alongside the upgraded adaptive thinking", () => {
+		const cfg = buildReasoningConfig(
+			{ messages: [], thinking: { type: "enabled", budget_tokens: 10_000 }, effort: "high" },
+			"anthropic.claude-sonnet-5-5",
+		);
+		expect(cfg).toEqual({ type: "adaptive", display: "summarized", maxReasoningEffort: "high" });
+	});
+
+	const enabledOk = [
+		"anthropic.claude-sonnet-4-6",
+		"anthropic.claude-opus-4-6-v1",
+		"anthropic.claude-haiku-4-5-20251001-v1:0",
+		"anthropic.claude-opus-4-5-20251101-v1:0",
+		"anthropic.claude-3-7-sonnet-20250219-v1:0",
+	];
+	for (const modelId of enabledOk) {
+		it(`preserves enabled + budgetTokens for ${modelId}`, () => {
+			const cfg = buildReasoningConfig(
+				{ messages: [], thinking: { type: "enabled", budget_tokens: 10_000 } },
+				modelId,
+			);
+			expect(cfg).toEqual({ type: "enabled", budgetTokens: 10_000 });
+		});
+	}
+
+	it("keeps disabled thinking disabled on Claude 5.5", () => {
+		const cfg = buildReasoningConfig(
+			{ messages: [], thinking: { type: "disabled" } },
+			"anthropic.claude-sonnet-5-5",
+		);
+		expect(cfg).toEqual({ type: "disabled" });
+	});
+
+	it("preserves an explicit adaptive display: omitted on Claude 5.5", () => {
+		const cfg = buildReasoningConfig(
+			{ messages: [], thinking: { type: "adaptive", display: "omitted" } },
+			"anthropic.claude-sonnet-5-5",
+		);
+		expect(cfg).toEqual({ type: "adaptive", display: "omitted" });
 	});
 });
 
