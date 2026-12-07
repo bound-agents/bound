@@ -168,6 +168,9 @@ WebSocket fields. A larger timeout extends how long the relay waits for a respon
 
 ## Troubleshoot the cluster
 
+Run [`bound doctor`](/bound/operations/cli/#bound-doctor) on a host to verify its `sync` and
+`keyring` configs, pre-shared key, booted crypto suite, and peer sync freshness in one pass.
+
 ### A host is missing synchronized data
 
 Run `boundctl sync-status`, then `boundctl consistency-check`. Use `bound start --reseed`

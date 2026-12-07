@@ -10,7 +10,7 @@ review command-specific safety notes and use preview modes where provided.
 
 | Binary | Scope |
 | --- | --- |
-| `bound` | Initialize configuration and run one Bound server |
+| `bound` | Initialize configuration, run one Bound server, and run health checks |
 | `boundctl` | Perform cluster and data operations |
 | `boundless` | Connect a terminal or Agent Client Protocol (ACP) editor to a running server |
 
@@ -281,6 +281,72 @@ resolves a challenge for a configured server ahead of its first use. Both open y
 consent, serve the loopback callback through the local daemon, and transfer the authorization
 code to the host that owns the server. See
 [Connect MCP servers](/bound/integrations/mcp-servers/#authenticate-with-oauth) for the full flow.
+
+### `bound doctor`
+
+Run read-only health and configuration checks across a Bound installation:
+
+```text
+bound doctor [--config-dir DIR] [--url URL] [--json]
+```
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--config-dir DIR` | `config` | Configuration directory to inspect (resolves `data/` beside it) |
+| `--url URL` | `http://localhost:$WEB_PORT` (or `3001`) | Local daemon web API base URL to probe |
+| `--json` | off | Print the report as structured JSON |
+
+Checks run in seven groups:
+
+| Group | What it checks |
+| --- | --- |
+| `config` | Config directory presence and schema validation for `allowlist`, `model_backends`, and each present optional config (`sync`, `keyring`, `psk`, `mcp`, `platforms`, `network`, `memory`) |
+| `database` | Read-only open of `bound.db`, SQLite `quick_check`, WAL journal mode, oversized WAL file warning, and `0600` permissions on `service.env` on macOS and Linux |
+| `daemon` | Liveness of the PID in `bound.pid`, reachability of `<url>/api/status`, launchd or `systemd --user` service status, and version match between the installed binary and the running daemon |
+| `models` | OAuth token stores (`chatgpt-oauth`, `github-copilot`), non-empty API keys, reachability of local backend URLs such as Ollama, and local model readiness reported by the running daemon |
+| `sync` | Hub or spoke role, ML-DSA-87 keys in `keyring`, matching hub entry, `host.psk` or `psk.json`, configured vs. booted crypto suite, and peer sync freshness and errors |
+| `mcp` | Configured MCP servers vs. connected servers on a running daemon, pending MCP OAuth challenges, and configured platform connectors |
+| `sandbox` | WebAssembly JSPI (`unkernel`) support for `bms_bash` and host write-confinement readiness for `boundless` (`sandbox-exec` on macOS, `bwrap` and user namespaces on Linux, `bound-lowbox.exe check-host` on Windows) |
+
+Each check reports `pass`, `warn`, `fail`, or `skip`, and non-passing checks include a suggested
+follow-up command. Output is redacted before printing: API keys, OAuth tokens, pre-shared keys,
+`service.env` values, secret environment variables, and credential-shaped strings are replaced with
+`[redacted]` in both text and JSON output.
+
+Exit codes:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | No check failed (`warn` and `skip` results still exit `0`) |
+| `1` | One or more checks failed, or the report could not be collected |
+
+With `--json`, the command prints a single JSON object containing overall status, per-status counts,
+and the ordered check list:
+
+```json
+{
+  "ok": true,
+  "counts": { "pass": 14, "warn": 1, "fail": 0, "skip": 3 },
+  "checks": [
+    {
+      "group": "config",
+      "id": "config.allowlist",
+      "status": "pass",
+      "summary": "allowlist loads and validates"
+    },
+    {
+      "group": "daemon",
+      "id": "daemon.pid",
+      "status": "warn",
+      "summary": "no daemon PID in /var/lib/bound/data/bound.pid",
+      "remediation": "bound start (or bound service install)"
+    }
+  ]
+}
+```
+
+Each entry in `checks` includes `group`, a stable `id`, `status`, `summary`, and an optional
+`remediation` string when a follow-up action applies.
 
 ## `boundctl`
 

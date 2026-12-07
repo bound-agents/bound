@@ -71,7 +71,9 @@ LSB convention:
 | `3` | Installed but not running |
 | `1` | Not installed |
 
-Open [http://localhost:3001](http://localhost:3001) to confirm the web UI is up.
+Open [http://localhost:3001](http://localhost:3001) to confirm the web UI is up. To verify
+configuration, `service.env` permissions, model backends, sync, MCP servers, and sandbox readiness in
+one pass, run [`bound doctor`](/bound/operations/cli/#bound-doctor).
 
 ## 3. Restart, stop, and remove
 
