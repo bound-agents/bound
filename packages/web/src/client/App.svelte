@@ -356,7 +356,7 @@
 		background: var(--paper);
 		z-index: 1000;
 		color: var(--ink-3);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 12px;
 		letter-spacing: 0.2em;
 		text-transform: uppercase;

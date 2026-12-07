@@ -220,6 +220,62 @@ describe("NetworkStatus", () => {
 		});
 	});
 
+	describe("capabilities (#466)", () => {
+		function manyModels(n: number): string {
+			return JSON.stringify(
+				Array.from({ length: n }, (_, i) => ({
+					route_id: `${LOCAL_SITE}:${i % 2 === 0 ? "bedrock" : "copilot"}:m${i}`,
+					provider_model_id: `model-${String(i).padStart(2, "0")}`,
+				})),
+			);
+		}
+
+		it("summarizes each capability kind with a count", async () => {
+			const { target } = await mountNetwork(sampleNetwork());
+			const card = target.querySelector(".host-card");
+			expect(card?.querySelector(".cap-models .cap-count")?.textContent?.trim()).toBe("2");
+			expect(card?.querySelector(".cap-mcp .cap-count")?.textContent?.trim()).toBe("2");
+		});
+
+		it("keeps short capability lists expanded", async () => {
+			const { target } = await mountNetwork(sampleNetwork());
+			const models = target.querySelector<HTMLDetailsElement>(".cap-models");
+			expect(models?.open).toBe(true);
+		});
+
+		it("collapses a long model list and groups it by provider", async () => {
+			const payload = sampleNetwork();
+			payload.hosts[0].models = manyModels(30);
+			const { target } = await mountNetwork(payload);
+			const models = target.querySelector<HTMLDetailsElement>(".cap-models");
+			expect(models?.open).toBe(false);
+			expect(models?.querySelector(".cap-count")?.textContent?.trim()).toBe("30");
+			const providers = Array.from(models?.querySelectorAll(".cap-provider") ?? []).map((el) =>
+				el.textContent?.replace(/\s+/g, " ").trim(),
+			);
+			expect(providers).toEqual(["bedrock 15", "copilot 15"]);
+			// Pills drop the provider prefix but keep it in the tooltip.
+			const pill = models?.querySelector(".pill");
+			expect(pill?.textContent).toBe("model-00");
+			expect(pill?.getAttribute("title")).toBe("bedrock:model-00");
+		});
+
+		it("does not render a capabilities block for a host with none", async () => {
+			const { target } = await mountNetwork(sampleNetwork());
+			const cards = Array.from(target.querySelectorAll(".host-card"));
+			expect(cards[1].querySelector(".capabilities")).toBeNull();
+		});
+	});
+
+	it("renders status words and relative times in body type, identifiers in mono (#462)", async () => {
+		const { target } = await mountNetwork(sampleNetwork());
+		const card = target.querySelector(".host-card");
+		expect(card?.querySelector(".sync-health")?.classList.contains("mono")).toBe(false);
+		expect(card?.querySelector(".psk-peers")?.classList.contains("mono")).toBe(false);
+		expect(card?.querySelector(".crypto-suite")?.classList.contains("mono")).toBe(true);
+		expect(card?.querySelector(".site-id")?.classList.contains("mono")).toBe(true);
+	});
+
 	it("shows the error state when the network request fails", async () => {
 		dom.route("GET", "/api/status/network", () => new Response("nope", { status: 500 }));
 		const NetworkStatus = (await import("../../views/NetworkStatus.svelte")).default;

@@ -8,6 +8,7 @@
 	import TopologyDiagram from "../components/TopologyDiagram.svelte";
 	import { client } from "../lib/bound";
 	import { buildModelLabels, compareLabels, parseRouteId } from "../lib/model-labels";
+	import { groupByProvider, startsExpanded } from "../lib/network-capabilities";
 
 	interface HostInfo {
 		site_id: string;
@@ -285,18 +286,18 @@
 								{/if}
 								<div class="row">
 									<span class="kicker">Last seen</span>
-									<span class="mono">{relativeTime(host.modified_at)}</span>
+									<span class="val tnum">{relativeTime(host.modified_at)}</span>
 								</div>
 								<div class="row">
 									<span class="kicker">Sync</span>
-									<span class="mono" style="color: {stateColor}">
+									<span class="val sync-health" style="color: {stateColor}">
 										{health.toUpperCase()}
 									</span>
 								</div>
 								<div class="row">
 									<span class="kicker">Errors (24h)</span>
 									<span
-										class="mono"
+										class="val tnum"
 										style="color: {syncState && syncState.sync_errors > 0
 											? 'var(--err)'
 											: 'var(--ink-2)'}"
@@ -310,7 +311,7 @@
 								</div>
 								<div class="row">
 									<span class="kicker">PSK peers</span>
-									<span class="mono psk-peers" title={pskNames?.join(", ") ?? ""}>
+									<span class="val psk-peers" title={pskNames?.join(", ") ?? ""}>
 										{pskNames === null
 											? "unknown"
 											: pskNames.length === 0
@@ -320,25 +321,50 @@
 								</div>
 							</div>
 
-							{#if models.length > 0}
-								<div class="pill-area">
-									<div class="kicker pill-label">Models</div>
-									<div class="pills">
-										{#each models as m}
-											<span class="pill">{m}</span>
-										{/each}
-									</div>
-								</div>
-							{/if}
-
-							{#if mcpTools.length > 0}
-								<div class="pill-area">
-									<div class="kicker pill-label">MCP Tools</div>
-									<div class="pills">
-										{#each mcpTools as t}
-											<span class="pill pill-outline">{t}</span>
-										{/each}
-									</div>
+							{#if models.length > 0 || mcpTools.length > 0}
+								<div class="capabilities">
+									{#if models.length > 0}
+										<details class="cap cap-models" open={startsExpanded(models.length)}>
+											<summary>
+												<span class="cap-caret" aria-hidden="true">▸</span>
+												<span class="kicker">Models</span>
+												<span class="cap-count tnum">{models.length}</span>
+											</summary>
+											{#each groupByProvider(models) as group (group.name)}
+												<div class="cap-group">
+													{#if group.name}
+														<div class="cap-provider">
+															<span class="mono">{group.name}</span>
+															<span class="cap-provider-count tnum">{group.items.length}</span>
+														</div>
+													{/if}
+													<div class="pills">
+														{#each group.items as m}
+															<span class="pill" title={group.name ? `${group.name}:${m}` : m}
+																>{m}</span
+															>
+														{/each}
+													</div>
+												</div>
+											{/each}
+										</details>
+									{/if}
+									{#if mcpTools.length > 0}
+										<details class="cap cap-mcp" open={startsExpanded(mcpTools.length)}>
+											<summary>
+												<span class="cap-caret" aria-hidden="true">▸</span>
+												<span class="kicker">MCP servers</span>
+												<span class="cap-count tnum">{mcpTools.length}</span>
+											</summary>
+											<div class="cap-group">
+												<div class="pills">
+													{#each [...mcpTools].sort((a, b) => a.localeCompare(b)) as t}
+														<span class="pill pill-outline" title={t}>{t}</span>
+													{/each}
+												</div>
+											</div>
+										</details>
+									{/if}
 								</div>
 							{/if}
 						</div>
@@ -365,15 +391,15 @@
 							<span class="peer">{row.peer}</span>
 							<span class="mono tnum">{row.sent?.toString().slice(0, 10) ?? "—"}</span>
 							<span class="mono tnum">{row.received?.toString().slice(0, 10) ?? "—"}</span>
-							<span class="mono">{row.lastSync}</span>
+							<span class="tnum">{row.lastSync}</span>
 							<span
-								class="mono mesh-psk"
+								class="mesh-psk"
 								style="color: {row.psk === 'on' ? 'var(--ok)' : 'var(--ink-3)'}"
 							>
 								{row.psk.toUpperCase()}
 							</span>
 							<span
-								class="mono tnum right"
+								class="tnum right"
 								style="color: {row.errors > 0 ? 'var(--err)' : 'var(--ink-3)'}"
 							>
 								{row.errors}
@@ -460,7 +486,7 @@
 	}
 
 	.hub-badge {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 9.5px;
 		font-weight: 600;
 		letter-spacing: 0.22em;
@@ -498,6 +524,17 @@
 		color: var(--ink);
 	}
 
+	.val {
+		font-size: 13px;
+		color: var(--ink);
+	}
+
+	.sync-health {
+		font-size: 12px;
+		font-weight: 600;
+		letter-spacing: 0.08em;
+	}
+
 	.psk-peers {
 		max-width: 60%;
 		overflow: hidden;
@@ -506,12 +543,64 @@
 		text-align: right;
 	}
 
-	.pill-area {
+	.capabilities {
 		margin-top: 12px;
+		border-top: 1px solid var(--rule-faint);
 	}
 
-	.pill-label {
-		margin-bottom: 6px;
+	.cap {
+		border-bottom: 1px solid var(--rule-faint);
+	}
+
+	.cap summary {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 8px 0;
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.cap summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.cap-caret {
+		font-size: 10px;
+		color: var(--ink-3);
+		transition: transform 0.15s ease;
+	}
+
+	.cap[open] .cap-caret {
+		transform: rotate(90deg);
+	}
+
+	.cap-count {
+		margin-left: auto;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--ink-2);
+	}
+
+	.cap-group {
+		padding: 0 0 10px;
+	}
+
+	.cap-provider {
+		display: flex;
+		align-items: baseline;
+		gap: 6px;
+		margin-bottom: 4px;
+	}
+
+	.cap-provider .mono {
+		font-size: 11px;
+		color: var(--ink-2);
+	}
+
+	.cap-provider-count {
+		font-size: 11px;
+		color: var(--ink-4);
 	}
 
 	.pills {
@@ -579,8 +668,7 @@
 		gap: 14px;
 		padding: 10px 0;
 		border-bottom: 1px solid var(--rule-soft);
-		font-family: var(--font-mono);
-		font-size: 10.5px;
+		font-size: 11px;
 		font-weight: 600;
 		letter-spacing: 0.14em;
 		text-transform: uppercase;

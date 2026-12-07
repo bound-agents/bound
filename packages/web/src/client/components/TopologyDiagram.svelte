@@ -238,7 +238,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		color: var(--ink-3);
 		letter-spacing: 0.14em;

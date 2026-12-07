@@ -268,7 +268,7 @@
 					</span>
 					{#if capabilityOff}
 						<span class="cache-group">
-							<span class="cache-state cache-disabled mono">disabled</span>
+							<span class="cache-state cache-disabled">disabled</span>
 							<span class="cache-detail">prompt caching unsupported</span>
 						</span>
 					{:else}
@@ -562,7 +562,7 @@
 	}
 
 	.latest-badge {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 9.5px;
 		padding: 2px 6px;
 		background: var(--accent);
@@ -615,7 +615,7 @@
 	   uppercase labels read as identical type (same size/weight/tracking) —
 	   the earlier mismatch was weight+size, not font family. */
 	.cache-kicker {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.14em;
@@ -653,7 +653,7 @@
 	}
 
 	.cache-state {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11.5px;
 		text-transform: uppercase;
 		letter-spacing: 0.08em;
@@ -686,7 +686,7 @@
 	}
 
 	.estimate-kicker {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.14em;

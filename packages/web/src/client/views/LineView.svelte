@@ -1336,7 +1336,7 @@
 		color: var(--ink-4);
 		border: none;
 		padding: 0 24px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		font-weight: 600;
 		letter-spacing: 0.2em;

@@ -75,9 +75,30 @@ The Bound web UI follows a Tokyo Metro-inspired design language with a consisten
 
 ### Typography and Spacing
 
-**Fonts:**
-- **Body text:** Nunito Sans (web font)
-- **Monospace/data:** IBM Plex Mono (web font)
+**Fonts:** declared once as tokens in `App.svelte`; components reference the token, never a font name.
+
+| Token | Face | Role |
+|-------|------|------|
+| `--font-body` | Space Grotesk | Default for all UI text: prose, labels, kickers, buttons, chips, status words, counts, relative times |
+| `--font-display` | Space Grotesk | Titles and card/section headings (same face as body; weight and size carry the hierarchy) |
+| `--font-header` | Helvetica Neue | TopBar and graph wordmark headings |
+| `--font-mono` | JetBrains Mono | Literal machine text only (see below) |
+| `--font-serif` | Fraunces | Long-form reading content and editorial accents (message prose, empty-state flourishes) |
+
+**Monospace rule.** Use `--font-mono` (or the global `.mono` helper) only when the reader may need to copy, compare character-by-character, or align the text as a literal:
+
+- code, shell commands, program text, tool input/output, file contents
+- identifiers: site/thread/task/advisory ids, route ids, model and provider ids, MCP server and tool names, file paths, crypto suite names, versions
+- opaque machine values: hashes, HLC timestamps, raw JSON
+
+Everything else stays in `--font-body`, including:
+
+- uppercase tracked labels (`.kicker`, table column headers, legend items, badges like HUB/Latest, button and chip text)
+- status words (ONLINE, HEALTHY, DEGRADED, warm/cold, disabled)
+- human names (host names, thread titles, display names)
+- numbers, counts, durations, and relative times. When digits need to line up, add `font-variant-numeric: tabular-nums` (the global `.tnum` helper) instead of switching to mono.
+
+A label whose value is an identifier keeps the label in body type and only the value in mono (`Crypto` / `mlkem1024-mldsa87`). Don't reach for mono to make chrome look "technical"; uppercase, weight, and letter-spacing already mark it as chrome.
 
 **Type Scale:**
 
@@ -201,11 +222,11 @@ Distributed cluster health view. Topology diagram at top (~150px tall), followed
 
 **Topology diagram (signature element):** Compact transit-line schematic. Hub node rendered as large "interchange" station (double circle) in center, spoke nodes on branches with their `LineBadge`. Connection lines colored by sync health: green (healthy), orange (degraded), red (unreachable), grey (no sync data). Static layout.
 
-**Host cards:** Each host as a `MetroCard` with header (`LineBadge` + host name + `StatusChip`), key-value rows (Site ID with copy-on-click, Last Seen, Sync Status, Last Sync, Models as small pills, MCP Tools as small pills), border color matching host's `LineBadge` color. Red border ONLY for genuinely unreachable hosts.
+**Host cards:** One card per host: header (`LineBadge` + host name + site id + HUB badge + `StatusChip`), key-value rows (Version, Last seen, Sync, Errors, Crypto, PSK peers), then a Capabilities block. Each capability kind (Models, MCP servers) is a `<details>` disclosure whose summary shows the entry count; lists with more than `CAPABILITY_EXPAND_LIMIT` (6) entries start collapsed so hosts with dozens of models don't stretch the grid. Model labels are grouped under their provider prefix (`groupByProvider` in `lib/network-capabilities.ts`) with a per-provider count. Red band ONLY for genuinely unreachable hosts.
 
 **Status semantics:** "Online" = last seen within reachability threshold. "Offline" = beyond threshold. Sync health is a separate field, not conflated with online status.
 
-**Sync Mesh table (`DataTable`):** Columns: Peer (host name), Sent (HLC timestamp), Received (HLC timestamp), Last Sync (relative time), Errors (count with color coding: 0 = green, >0 = orange/red).
+**Sync Mesh table (`DataTable`):** Columns: Peer (host name), Sent (HLC timestamp), Received (HLC timestamp), Last Sync (relative time), PSK (on/off/unknown), Errors (count with color coding: 0 = green, >0 = orange/red).
 
 **Data source:** `GET /api/status/network` polled every 10s, returns `{ hosts: Array<{ site_id, host_name, online_at, version, models, mcp_tools, ... }>, sync_state: Array<{ peer, sent_at, received_at, last_sync, errors }>, hub, local_site_id }`.
 

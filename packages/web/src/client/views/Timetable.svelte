@@ -410,7 +410,7 @@
 				{/each}
 			</div>
 
-			<div class="footer mono">
+			<div class="footer tnum">
 				<span>{filteredTasks.length} of {allTasks.length} tasks</span>
 				<span>Refresh · 5s</span>
 			</div>
@@ -431,7 +431,7 @@
 		color: var(--ink-2);
 		border: 1px solid var(--rule-soft);
 		cursor: pointer;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		font-weight: 500;
 		letter-spacing: 0.14em;
@@ -485,7 +485,7 @@
 		padding: 12px 18px;
 		background: var(--paper-3);
 		border-bottom: 1px solid var(--ink);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.16em;
@@ -583,7 +583,7 @@
 		color: var(--err);
 		border-radius: 0;
 		cursor: pointer;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.14em;
@@ -727,7 +727,7 @@
 		display: flex;
 		justify-content: space-between;
 		padding: 14px 4px 0;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10.5px;
 		color: var(--ink-4);
 		letter-spacing: 0.14em;

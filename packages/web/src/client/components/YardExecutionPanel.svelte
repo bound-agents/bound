@@ -320,7 +320,7 @@
 		border-radius: 99px;
 		background: color-mix(in srgb, var(--state) 10%, var(--paper));
 		color: var(--state);
-		font: 700 10px var(--font-mono);
+		font: 700 10px var(--font-body);
 		letter-spacing: 0.04em;
 		text-transform: uppercase;
 	}

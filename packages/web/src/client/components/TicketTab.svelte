@@ -27,7 +27,7 @@
 		align-items: center;
 		gap: 8px;
 		padding: 4px 10px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.18em;

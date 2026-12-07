@@ -382,7 +382,7 @@
 					<button class="resolved-toggle" onclick={() => (resolvedExpanded = !resolvedExpanded)}>
 						<span>Resolved · {resolved.length}</span>
 						<div class="spacer"></div>
-						<span class="resolved-caret mono">
+						<span class="resolved-caret">
 							{resolvedExpanded ? "Hide" : "Show"} ▼
 						</span>
 					</button>
@@ -728,7 +728,7 @@
 	}
 
 	.resolved-caret {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--ink-3);
 		letter-spacing: 0.14em;
