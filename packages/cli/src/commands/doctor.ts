@@ -33,7 +33,6 @@ import { type CliIO, defaultCliIO, errorMessage } from "../lib/cli-app.js";
 import { resolveDataDir } from "../lib/db.js";
 import { parseServiceEnv } from "./service/env-file.js";
 import { bunCommandRunner, type CommandRunner, type ServiceStatus } from "./service/manager.js";
-import { resolveServicePaths } from "./service/paths.js";
 
 type DoctorStatus = "pass" | "warn" | "fail" | "skip";
 
@@ -489,8 +488,7 @@ function checkDatabase(state: DoctorState): void {
 
 async function checkDaemon(state: DoctorState): Promise<void> {
 	const { deps } = state;
-	const paths = resolveServicePaths(state.configDir, deps.execPath, undefined, deps.platform);
-	const pidFile = paths.pidFile;
+	const pidFile = join(state.dataDir, "bound.pid");
 	let pid: number | null = null;
 	if (existsSync(pidFile)) {
 		const parsed = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);

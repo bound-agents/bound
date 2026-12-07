@@ -79,7 +79,7 @@ test.describe("Network status view", () => {
 	test("colors sync error counts red only when nonzero", async ({ page }) => {
 		await open(page, 3);
 		const spoke = page.locator(".host-card", { hasText: "spoke-a" });
-		const errors = spoke.locator(".row", { hasText: "Errors (24h)" }).locator(".mono");
+		const errors = spoke.locator(".row", { hasText: "Errors (24h)" }).locator(".val.tnum");
 		await expect(errors).toHaveText("3");
 		await expect(errors).toHaveAttribute("style", /var\(--err\)/);
 	});
@@ -87,7 +87,7 @@ test.describe("Network status view", () => {
 	test("zero sync errors stay neutral", async ({ page }) => {
 		await open(page, 0);
 		const spoke = page.locator(".host-card", { hasText: "spoke-a" });
-		const errors = spoke.locator(".row", { hasText: "Errors (24h)" }).locator(".mono");
+		const errors = spoke.locator(".row", { hasText: "Errors (24h)" }).locator(".val.tnum");
 		await expect(errors).toHaveText("0");
 		await expect(errors).not.toHaveAttribute("style", /var\(--err\)/);
 	});
