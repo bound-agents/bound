@@ -15,7 +15,7 @@ Status values in the tables below:
 
 | Feature | Bound server | Web UI (MCP Apps) | `boundless` client | Notes |
 | --- | --- | --- | --- | --- |
-| stdio transport (`stdio`) | Supported | Not supported | Supported | Configured with `command` and `args` (`boundless` also forwards `env`). |
+| stdio transport (`stdio`) | Supported | Not supported | Supported | Configured with `command`, `args`, and optional `env`. |
 | Streamable HTTP transport (`http`) | Supported | Supported | Supported | Supports custom static `headers`. The web UI connects through Bound's same-origin proxy so upstream URLs and credentials stay server-side. |
 | Legacy HTTP+SSE transport (`sse`) | Not supported | Not supported | Not supported | Streamed SSE responses inside Streamable HTTP work; standalone `sse` is rejected in `mcp.json` and skipped with a warning when supplied by an ACP editor. |
 | Server info and instructions | Supported | Not supported | Not supported | Bound captures `name`, `title`, `version`, `description`, and `instructions` at `initialize` for command summaries and **Connections > MCP Servers**. |
