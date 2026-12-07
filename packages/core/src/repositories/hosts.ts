@@ -243,3 +243,23 @@ export function findHostSyncCryptoById(
 		queryBuilder.selectFrom("hosts").select("sync_crypto").where("site_id", "=", siteId),
 	);
 }
+
+/** Version, commit, heartbeat, and advertised MCP servers of a live host row (`bound doctor`). */
+export function findHostDoctorRowById(
+	db: Database,
+	siteId: string,
+): {
+	version: string | null;
+	commit_hash: string | null;
+	online_at: string | null;
+	mcp_servers: string | null;
+} | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["version", "commit_hash", "online_at", "mcp_servers"])
+			.where("site_id", "=", siteId)
+			.where("deleted", "=", 0),
+	);
+}

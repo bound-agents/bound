@@ -24,6 +24,7 @@ export * from "./client-sessions";
 export * from "./cluster-config";
 export * from "./connector-handles";
 export * from "./create-webhook-binding";
+export * from "./database-health";
 export * from "./durable-work";
 export * from "./effective-model-hint";
 export * from "./files";

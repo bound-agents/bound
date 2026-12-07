@@ -47,6 +47,7 @@ COMMANDS:
   start       Start the Bound orchestrator
   supervise   Run the daemon under the restart supervisor (used by service units)
   service     Manage the per-user Bound service (install, uninstall, status, stop, restart, upgrade)
+  doctor      Run read-only health and configuration checks
   --help      Show this help message
   --version   Print the release version, commit, and build time (-V)
 
@@ -89,6 +90,10 @@ OPTIONS:
   bound service upgrade --version v0.0.277 --repo owner/repo --readiness-timeout 60000
   bound service preflight --db-path FILE
                                     Load the config and open FILE at the current schema, then exit
+
+  bound doctor                      Check config, database, daemon, backends, sync, MCP, and sandbox
+  bound doctor --json               Same checks as structured JSON (exit 1 when any check fails)
+  bound doctor --url http://localhost:3001
 
 EXAMPLES:
   bound init --ollama
@@ -488,6 +493,42 @@ const serviceRoutes = buildRouteMap({
 	docs: { brief: "Manage the per-user Bound service" },
 });
 
+/** Parsed `bound doctor` flags. */
+export interface DoctorFlags {
+	readonly configDir: string;
+	readonly url?: string;
+	readonly json: boolean;
+}
+
+/** `bound doctor`, with the action injectable so the flag mapping is testable. */
+function buildDoctorCommand(action: (ctx: CliContext, args: DoctorFlags) => Promise<number>) {
+	return buildCommand({
+		docs: { brief: "Run read-only health and configuration checks" },
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				url: stringFlag("Local daemon web URL (default http://localhost:$WEB_PORT or 3001)", "url"),
+				json: booleanFlag("Print the report as JSON"),
+			},
+		},
+		async func(this: CliContext, flags: { configDir: string; url?: string; json: boolean }) {
+			exitWith(
+				this,
+				await action(this, {
+					configDir: resolve(flags.configDir),
+					url: flags.url,
+					json: flags.json,
+				}),
+			);
+		},
+	});
+}
+
+const doctorCommand = buildDoctorCommand(async (ctx, args) => {
+	const { runDoctor } = await import("./commands/doctor.js");
+	return runDoctor(args, { io: ctx.io });
+});
+
 const APP_CONFIG = {
 	name: "bound",
 	scanner: { caseStyle: "allow-kebab-for-camel" },
@@ -503,6 +544,7 @@ const app = buildApplication<CliContext>(
 			start: startCommand,
 			supervise: superviseCommand,
 			service: serviceRoutes,
+			doctor: doctorCommand,
 		},
 		docs: { brief: "Bound agent system CLI" },
 	}),
@@ -531,6 +573,30 @@ export async function parseLoginArgs(args: string[]): Promise<LoginArgs> {
 	);
 	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
 	if (!parsed) throw new Error(errors.join("\n") || "login arguments did not parse");
+	return parsed;
+}
+
+/**
+ * Parses `bound doctor ...` argv (command word included) with the real command
+ * definition and returns the mapped {@link DoctorFlags} without running checks.
+ */
+export async function parseDoctorArgs(args: string[]): Promise<DoctorFlags> {
+	let parsed: DoctorFlags | undefined;
+	const errors: string[] = [];
+	const probe = buildApplication<CliContext>(
+		buildRouteMap({
+			routes: {
+				doctor: buildDoctorCommand(async (_ctx, doctorArgs) => {
+					parsed = doctorArgs;
+					return 0;
+				}),
+			},
+			docs: { brief: "bound doctor parser" },
+		}),
+		APP_CONFIG,
+	);
+	await runCliApp(probe, args, { log: () => {}, error: (m) => errors.push(m) });
+	if (!parsed) throw new Error(errors.join("\n") || "doctor arguments did not parse");
 	return parsed;
 }
 

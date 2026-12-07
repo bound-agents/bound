@@ -15,8 +15,10 @@ const RAW_READ = /\.(query|prepare)\s*[<(]/;
  * Raw reads that stay raw, with the reason. `INTERRUPTED_TOOL_USE_SCAN_SQL` is
  * exported, re-exported from `cli/bootstrap.ts`, and pinned verbatim by
  * `cli/startup-wiring.test.ts`, so compiling it would change a public string.
+ * `database-health.ts` issues `PRAGMA quick_check` / `PRAGMA journal_mode`,
+ * which have no table and no Kysely builder form.
  */
-const ALLOWED_RAW_READS = new Set(["queries/interrupted-tool-use.ts"]);
+const ALLOWED_RAW_READS = new Set(["queries/interrupted-tool-use.ts", "database-health.ts"]);
 
 function repositorySources(dir: string): string[] {
 	const out: string[] = [];
