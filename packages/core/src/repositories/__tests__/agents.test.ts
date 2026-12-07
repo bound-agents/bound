@@ -7,6 +7,7 @@ import {
 	findActiveAgentByName,
 	findAgentById,
 	findAgentByNameIncludingRetired,
+	listActiveAgentIdentities,
 	listAgentsForToolView,
 } from "../agents";
 
@@ -219,6 +220,23 @@ describe("agents repository finders", () => {
 
 		it("returns [] over an empty table", () => {
 			expect(listAgentsForToolView(db)).toEqual([]);
+		});
+	});
+
+	describe("listActiveAgentIdentities", () => {
+		it("returns active (id, name) pairs ordered by name", () => {
+			insertRow(db, "agents", makeAgent({ id: "a2", name: "zeta" }), SITE_ID);
+			insertRow(db, "agents", makeAgent({ id: "a1", name: "alpha" }), SITE_ID);
+			insertRow(
+				db,
+				"agents",
+				makeAgent({ id: "a3", name: "retired", retired_at: "2026-02-02T00:00:00.000Z" }),
+				SITE_ID,
+			);
+			expect(listActiveAgentIdentities(db)).toEqual([
+				{ id: "a1", name: "alpha" },
+				{ id: "a2", name: "zeta" },
+			]);
 		});
 	});
 });

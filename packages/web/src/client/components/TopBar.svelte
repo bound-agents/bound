@@ -348,14 +348,22 @@
 		}
 	}
 
-	/* Narrow desktop: the clock yields so the nine tabs keep one row. */
-	@media (max-width: 1120px) and (min-width: 641px) {
+	/* Narrow desktop: the clock yields so the ten tabs keep one row. */
+	@media (max-width: 1180px) and (min-width: 641px) {
 		.clock {
 			display: none;
 		}
+		.brand {
+			padding: 14px 12px;
+			gap: 8px;
+			font-size: 16px;
+		}
 		.nav-btn {
-			padding: 14px 8px;
-			gap: 6px;
+			padding: 14px 7px;
+			gap: 5px;
+		}
+		.route {
+			display: none;
 		}
 		.label {
 			font-size: 13px;

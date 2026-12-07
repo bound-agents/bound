@@ -6,10 +6,16 @@ import { insertRow, softDelete } from "../../index";
 import {
 	countActiveMemory,
 	countMemoryByKeyPrefix,
+	countPinnedMemoryInNamespace,
+	findActiveMemoryEntryByKey,
+	findMemoryEntryByKeyIncludingDeleted,
 	findMemoryIdByKeyIncludingDeleted,
 	findMemoryValueByKey,
+	listActiveMemoryByKeyPrefixInNamespace,
+	listActiveMemoryIdsByKeyPrefix,
 	listDetailMemoryAccessOrder,
 	listMemoryDeltaKeysSince,
+	listMemoryEntries,
 	listMemoryValues,
 } from "../semantic-memory";
 
@@ -275,6 +281,155 @@ describe("semantic-memory repository finders", () => {
 				SITE_ID,
 			);
 			expect(listDetailMemoryAccessOrder(db)).toEqual([]);
+		});
+	});
+
+	describe("listActiveMemoryIdsByKeyPrefix", () => {
+		it("returns live entries matching a literal prefix up to limit", () => {
+			insertRow(db, "semantic_memory", makeMemory({ id: "m1", key: "ns:a", value: "1" }), SITE_ID);
+			insertRow(db, "semantic_memory", makeMemory({ id: "m2", key: "ns:b", value: "2" }), SITE_ID);
+			insertRow(db, "semantic_memory", makeMemory({ id: "m3", key: "ns_x", value: "3" }), SITE_ID);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "m4", key: "ns:dead", value: "4" }),
+				SITE_ID,
+			);
+			softDelete(db, "semantic_memory", "m4", SITE_ID);
+
+			expect(listActiveMemoryIdsByKeyPrefix(db, "", 10)).toEqual([]);
+			const rows = listActiveMemoryIdsByKeyPrefix(db, "ns:", 10);
+			expect(rows.map((r) => r.key).sort()).toEqual(["ns:a", "ns:b"]);
+			expect(listActiveMemoryIdsByKeyPrefix(db, "ns:", 1)).toHaveLength(1);
+		});
+	});
+
+	describe("operator curation finders (#469)", () => {
+		it("lists, filters, and paginates memory entries by namespace, tier, prefix, and query", () => {
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({
+					id: "m1",
+					key: "app:alpha",
+					value: "Needle in alpha",
+					tier: "pinned",
+					modified_at: "2026-02-01T00:00:00.000Z",
+				}),
+				SITE_ID,
+			);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({
+					id: "m2",
+					key: "app:beta",
+					value: "Other body",
+					tier: "summary",
+					modified_at: "2026-03-01T00:00:00.000Z",
+				}),
+				SITE_ID,
+			);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({
+					id: "m3",
+					key: "app:aux",
+					value: "Needle in aux",
+					tier: "pinned",
+					agent_id: "aux-1",
+					modified_at: "2026-04-01T00:00:00.000Z",
+				}),
+				SITE_ID,
+			);
+
+			const mainAll = listMemoryEntries(db, { agentId: null, limit: 10, offset: 0 });
+			expect(mainAll.total).toBe(2);
+			expect(mainAll.rows.map((r) => r.key)).toEqual(["app:beta", "app:alpha"]);
+
+			const filtered = listMemoryEntries(db, {
+				agentId: null,
+				tier: "pinned",
+				prefix: "app:",
+				query: "needle",
+				limit: 10,
+				offset: 0,
+			});
+			expect(filtered.total).toBe(1);
+			expect(filtered.rows[0]?.key).toBe("app:alpha");
+
+			const auxOnly = listMemoryEntries(db, { agentId: "aux-1", limit: 10, offset: 0 });
+			expect(auxOnly.total).toBe(1);
+			expect(auxOnly.rows[0]?.key).toBe("app:aux");
+		});
+
+		it("finds active and tombstoned entries by key and namespace", () => {
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "m1", key: "k", value: "live", agent_id: null }),
+				SITE_ID,
+			);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "m2", key: "k", value: "aux", agent_id: "aux-1" }),
+				SITE_ID,
+			);
+			softDelete(db, "semantic_memory", "m1", SITE_ID);
+
+			expect(findActiveMemoryEntryByKey(db, "k", null)).toBeNull();
+			expect(findMemoryEntryByKeyIncludingDeleted(db, "k", null)?.id).toBe("m1");
+			expect(findActiveMemoryEntryByKey(db, "k", "aux-1")?.id).toBe("m2");
+		});
+
+		it("counts pinned entries in a namespace with optional excludeKeys", () => {
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "p1", key: "sys:pin", value: "v", tier: "pinned" }),
+				SITE_ID,
+			);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "p2", key: "user:pin", value: "v", tier: "pinned" }),
+				SITE_ID,
+			);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "p3", key: "aux:pin", value: "v", tier: "pinned", agent_id: "aux-1" }),
+				SITE_ID,
+			);
+
+			expect(countPinnedMemoryInNamespace(db, null)).toBe(2);
+			expect(countPinnedMemoryInNamespace(db, null, ["sys:pin"])).toBe(1);
+			expect(countPinnedMemoryInNamespace(db, "aux-1")).toBe(1);
+		});
+
+		it("lists active memory by literal prefix within a namespace", () => {
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "m1", key: "pref:1", value: "v", tier: "detail" }),
+				SITE_ID,
+			);
+			insertRow(
+				db,
+				"semantic_memory",
+				makeMemory({ id: "m2", key: "pref:2", value: "v", tier: "default", agent_id: "aux-1" }),
+				SITE_ID,
+			);
+
+			expect(listActiveMemoryByKeyPrefixInNamespace(db, "", null)).toEqual([]);
+			expect(listActiveMemoryByKeyPrefixInNamespace(db, "pref:", null).map((r) => r.key)).toEqual([
+				"pref:1",
+			]);
+			expect(
+				listActiveMemoryByKeyPrefixInNamespace(db, "pref:", "aux-1").map((r) => r.key),
+			).toEqual(["pref:2"]);
 		});
 	});
 });

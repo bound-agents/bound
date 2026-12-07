@@ -4,10 +4,13 @@ import type { MemoryEdge } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
+	countIncomingSummarizesEdges,
 	findActiveEdgeIdById,
 	findEdgeDeletedStateById,
 	listActiveEdgeIdsBySourceAndTarget,
 	listActiveEdgeIdsReferencingKey,
+	listActiveEdgesForKey,
+	listSummarizesChildKeys,
 	listSummarizesParentsByChildKeys,
 } from "../memory-edges";
 
@@ -175,5 +178,37 @@ describe("listSummarizesParentsByChildKeys (chunked IN)", () => {
 		const rows = listSummarizesParentsByChildKeys(db, keys);
 		expect(rows).toHaveLength(1100);
 		expect(new Map(rows.map((r) => [r.child, r.parent])).get("child-1099")).toBe("parent-1099");
+	});
+});
+
+describe("curation edge finders (#469)", () => {
+	it("lists active edges for a key, summarizes children, and incoming summarizes count", () => {
+		seedEdge(db, {
+			id: "e1",
+			source_key: "sum",
+			target_key: "det",
+			relation: "summarizes",
+			context: "main",
+		});
+		seedEdge(db, {
+			id: "e2",
+			source_key: "other",
+			target_key: "sum",
+			relation: "related_to",
+		});
+		seedEdge(db, {
+			id: "e3",
+			source_key: "sum",
+			target_key: "det",
+			relation: "summarizes",
+			agent_id: "aux-1",
+		});
+
+		const mainEdges = listActiveEdgesForKey(db, "sum", null);
+		expect(mainEdges.map((e) => e.id)).toEqual(["e2", "e1"]);
+		expect(listSummarizesChildKeys(db, "sum", null)).toEqual([{ target_key: "det" }]);
+		expect(countIncomingSummarizesEdges(db, "det", null)).toBe(1);
+		expect(countIncomingSummarizesEdges(db, "det", "aux-1")).toBe(1);
+		expect(countIncomingSummarizesEdges(db, "missing", null)).toBe(0);
 	});
 });
