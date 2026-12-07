@@ -138,6 +138,7 @@ const FULL_SCHEMA = `
 		summary_through TEXT,
 		summary_model_id TEXT,
 		extracted_through TEXT,
+		summary_coverage TEXT,
 		created_at TEXT NOT NULL,
 		modified_at TEXT NOT NULL,
 		last_message_at TEXT NOT NULL,

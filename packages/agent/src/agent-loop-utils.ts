@@ -10,6 +10,7 @@ import {
 } from "@bound/core";
 import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/llm";
 import type { ModelResolution } from "./model-resolution";
+import { recordMessageSourceId } from "./source-locator";
 import type { RegisteredTool } from "./types";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
 
@@ -399,6 +400,8 @@ export function convertDeltaMessages(rows: DbMessageRow[]): LLMMessage[] {
 		if (isYardClientBookkeepingRow(row)) continue;
 		const msg = convertDbRowToLLMMessage(row, lastRole, toolCallSeen);
 		if (msg) {
+			// #482: keep the exact source row id for warm stubs/locators.
+			recordMessageSourceId(msg, row.id);
 			messages.push(msg);
 			lastRole = msg.role;
 			if (msg.role === "tool_call") {

@@ -449,6 +449,7 @@ export function applySchema(db: Database): void {
 			summary_through  TEXT,
 			summary_model_id TEXT,
 			extracted_through TEXT,
+			summary_coverage TEXT, -- #480: JSON SummaryCoverage record (cursor + input accounting + retry state)
 			created_at       TEXT NOT NULL,
 			last_message_at  TEXT NOT NULL,
 			modified_at      TEXT NOT NULL,
@@ -1518,6 +1519,14 @@ export function applySchema(db: Database): void {
 	// Replaces the heuristic of scanning messages.model_id for thread model resolution.
 	try {
 		db.run("ALTER TABLE threads ADD COLUMN model_hint TEXT");
+	} catch {
+		/* already exists */
+	}
+
+	// #480: input-derived summary cursor/coverage record (JSON). Nullable; the
+	// sync reducer drops unknown columns, so older peers ignore it.
+	try {
+		db.run("ALTER TABLE threads ADD COLUMN summary_coverage TEXT");
 	} catch {
 		/* already exists */
 	}

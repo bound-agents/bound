@@ -7,8 +7,12 @@
  * semantic signal for the agent to recall what happened without needing
  * full-resolution tool_result blobs.
  *
- * Property contracts (tested in __tests__/tool-cycle-fold.property.test.ts):
- *   F1: Coverage — every message in range produces at least one FoldedLine
+ * Property contracts (tested in __tests__/tool-cycle-fold.test.ts and
+ * __tests__/tier-allocation.property.test.ts):
+ *   F1: Source accounting — every message in range is either covered by
+ *       exactly one visible line group's `[sourceStart, sourceEnd)` or is a
+ *       skipped role (developer/system/cache) reported by `listSkippedIndices`.
+ *       Visible ranges never overlap and advance monotonically.
  *   F2: Tool-pair grouping — adjacent tool_call + tool_results fold together
  *   F3: User message preservation — user message text appears verbatim
  *   F4: Line length bound — no FoldedLine.text exceeds MAX_FOLDED_LINE_CHARS
@@ -26,8 +30,27 @@ export interface FoldedLine {
 	text: string;
 	/** Approximate token count (chars / 4 heuristic for short strings). */
 	tokens: number;
-	/** Number of source messages consumed to produce this line. */
+	/**
+	 * Number of source messages attributed to this line. The first line of a
+	 * tool-cycle group carries the whole group's count; continuation lines carry
+	 * 0. Equals `sourceEnd - sourceStart` on group-start lines.
+	 */
 	sourceCount: number;
+	/** Inclusive index (into the folded input array) of the first source message of this line's group. */
+	sourceStart: number;
+	/** Exclusive index of the end of this line's source group. */
+	sourceEnd: number;
+	/**
+	 * True on the first line of a source group. Budget trimming may only cut at
+	 * a group start, otherwise the kept suffix would claim a group whose earlier
+	 * lines were rejected.
+	 */
+	groupStart: boolean;
+}
+
+/** Roles folding omits from the visible digest (internal plumbing / synthetic context). */
+function isSkippedFoldRole(role: string): boolean {
+	return role !== "tool_call" && role !== "user" && role !== "assistant" && role !== "tool_result";
 }
 
 /**
@@ -49,6 +72,21 @@ export function foldMessages(
 	const results: FoldedLine[] = [];
 	let i = startIndex;
 
+	// Push the lines of one source group [groupStart, groupEnd). The first line
+	// carries the group's source count and range; later lines are continuations.
+	const pushGroup = (texts: string[], groupStart: number, groupEnd: number) => {
+		texts.forEach((text, idx) => {
+			results.push({
+				text,
+				tokens: estimateTokens(text),
+				sourceCount: idx === 0 ? groupEnd - groupStart : 0,
+				sourceStart: groupStart,
+				sourceEnd: groupEnd,
+				groupStart: idx === 0,
+			});
+		});
+	};
+
 	while (i < effectiveEnd) {
 		const msg = messages[i];
 
@@ -63,22 +101,20 @@ export function foldMessages(
 			) {
 				resultCount++;
 			}
+			const groupEnd = resultStartIdx + resultCount;
+			const texts: string[] = [];
 
 			if (toolUses.length === 0) {
 				// Malformed tool_call with no parseable tool_use blocks.
-				const line = clamp("[tool] (unparseable tool call)");
-				results.push({ text: line, tokens: estimateTokens(line), sourceCount: 1 + resultCount });
+				texts.push(clamp("[tool] (unparseable tool call)"));
 			} else if (resultCount === 0) {
 				// Orphan tool_call — no result followed.
 				for (const tu of toolUses) {
-					const line = isReadClassTool(tu.name)
-						? buildReadActionLine(tu.input, "(no result)")
-						: clamp(`[tool] ${tu.name}(${tu.hint}) → (no result)`);
-					results.push({ text: line, tokens: estimateTokens(line), sourceCount: 0 });
-				}
-				// Attribute sourceCount to the first line only.
-				if (results.length > 0) {
-					results[results.length - toolUses.length].sourceCount = 1;
+					texts.push(
+						isReadClassTool(tu.name)
+							? buildReadActionLine(tu.input, "(no result)")
+							: clamp(`[tool] ${tu.name}(${tu.hint}) → (no result)`),
+					);
 				}
 			} else {
 				// Pair tool_use blocks with tool_results. When counts mismatch,
@@ -87,39 +123,33 @@ export function foldMessages(
 				for (let p = 0; p < pairCount; p++) {
 					const tu = toolUses[p];
 					const resultMsg = messages[resultStartIdx + p];
-					const line = isReadClassTool(tu.name)
-						? buildReadActionLine(tu.input, detectResultError(resultMsg.content))
-						: clamp(`[tool] ${tu.name}(${tu.hint}) → ${extractResultSummary(resultMsg.content)}`);
-					results.push({ text: line, tokens: estimateTokens(line), sourceCount: 0 });
+					texts.push(
+						isReadClassTool(tu.name)
+							? buildReadActionLine(tu.input, detectResultError(resultMsg.content))
+							: clamp(`[tool] ${tu.name}(${tu.hint}) → ${extractResultSummary(resultMsg.content)}`),
+					);
 				}
 				// Extra tool_uses without results.
 				for (let p = pairCount; p < toolUses.length; p++) {
 					const tu = toolUses[p];
-					const line = isReadClassTool(tu.name)
-						? buildReadActionLine(tu.input, "(no result)")
-						: clamp(`[tool] ${tu.name}(${tu.hint}) → (no result)`);
-					results.push({ text: line, tokens: estimateTokens(line), sourceCount: 0 });
+					texts.push(
+						isReadClassTool(tu.name)
+							? buildReadActionLine(tu.input, "(no result)")
+							: clamp(`[tool] ${tu.name}(${tu.hint}) → (no result)`),
+					);
 				}
 				// Extra tool_results without tool_uses.
 				for (let p = pairCount; p < resultCount; p++) {
 					const resultMsg = messages[resultStartIdx + p];
-					const resultSummary = extractResultSummary(resultMsg.content);
-					const line = clamp(`[tool] ?(…) → ${resultSummary}`);
-					results.push({ text: line, tokens: estimateTokens(line), sourceCount: 0 });
-				}
-				// Attribute source count to the first folded line of this group.
-				const groupLineCount = Math.max(toolUses.length, resultCount);
-				const firstGroupIdx = results.length - groupLineCount;
-				if (firstGroupIdx >= 0) {
-					results[firstGroupIdx].sourceCount = 1 + resultCount;
+					texts.push(clamp(`[tool] ?(…) → ${extractResultSummary(resultMsg.content)}`));
 				}
 			}
 
-			i = resultStartIdx + resultCount;
+			pushGroup(texts, i, groupEnd);
+			i = groupEnd;
 		} else if (msg.role === "user") {
 			const text = extractTextContent(msg.content);
-			const line = clamp(`[user] ${text}`);
-			results.push({ text: line, tokens: estimateTokens(line), sourceCount: 1 });
+			pushGroup([clamp(`[user] ${text}`)], i, i + 1);
 			i++;
 		} else if (msg.role === "assistant") {
 			const text = extractTextContent(msg.content);
@@ -127,30 +157,41 @@ export function foldMessages(
 				text.length > ASSISTANT_PREVIEW_CHARS
 					? `${text.slice(0, ASSISTANT_PREVIEW_CHARS)}...`
 					: text;
-			const line = clamp(`[assistant] ${preview}`);
-			results.push({ text: line, tokens: estimateTokens(line), sourceCount: 1 });
+			pushGroup([clamp(`[assistant] ${preview}`)], i, i + 1);
 			i++;
 		} else if (msg.role === "tool_result") {
 			// Orphan tool_result (no preceding tool_call in this range).
 			const summary = extractResultSummary(msg.content);
-			const line = clamp(`[tool result] ${summary}`);
-			results.push({ text: line, tokens: estimateTokens(line), sourceCount: 1 });
+			pushGroup([clamp(`[tool result] ${summary}`)], i, i + 1);
 			i++;
 		} else {
-			// developer, system, cache — skip silently.
-			// Still count as consumed for F1 coverage.
-			results.push({ text: "", tokens: 0, sourceCount: 1 });
+			// developer, system, cache — skipped from the visible digest. They
+			// produce no line; `listSkippedIndices` reports them explicitly so
+			// callers can account for them instead of inferring positions from
+			// summed counts (#481).
 			i++;
 		}
 	}
 
-	// Remove empty placeholder lines (from skipped developer/system messages)
-	// but only AFTER ensuring F1 coverage accounting is correct.
-	// Actually, F1 says "every message produces at least one FoldedLine" —
-	// but the plan says developer/system messages are skipped. Reconcile:
-	// F1 should mean "every message is accounted for in sourceCount sums"
-	// rather than "every message produces a visible line." Filter empties.
-	return results.filter((line) => line.text.length > 0);
+	return results;
+}
+
+/**
+ * Indices in `[startIndex, endIndex)` whose roles folding omits from the
+ * visible digest. Together with the visible lines' source ranges this
+ * partitions the folded input exactly.
+ */
+export function listSkippedIndices(
+	messages: ReadonlyArray<LLMMessage>,
+	startIndex: number,
+	endIndex: number,
+): number[] {
+	const out: number[] = [];
+	const end = Math.min(endIndex, messages.length);
+	for (let i = Math.max(0, startIndex); i < end; i++) {
+		if (isSkippedFoldRole(messages[i].role)) out.push(i);
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -446,9 +487,9 @@ function estimateTokens(text: string): number {
  * needs to see — a tight loop, not scattered coincidences.
  *
  * Accounting: the collapsed line sums `sourceCount` across the run (coverage
- * invariant) but keeps a single line's `tokens` (the rendered cost). Pure and
- * deterministic: same input -> byte-identical output, so the digest stays
- * cache-stable.
+ * invariant), spans the run's merged source range, but keeps a single line's
+ * `tokens` (the rendered cost). Pure and deterministic: same input ->
+ * byte-identical output, so the digest stays cache-stable.
  */
 export function dedupeFoldedLines(lines: FoldedLine[]): FoldedLine[] {
 	if (lines.length === 0) return [];
@@ -458,12 +499,22 @@ export function dedupeFoldedLines(lines: FoldedLine[]): FoldedLine[] {
 		let runEnd = i + 1;
 		while (runEnd < lines.length && lines[runEnd].text === lines[i].text) runEnd++;
 		const runLength = runEnd - i;
-		const summedSource = lines.slice(i, runEnd).reduce((sum, l) => sum + l.sourceCount, 0);
+		const run = lines.slice(i, runEnd);
+		const summedSource = run.reduce((sum, l) => sum + l.sourceCount, 0);
+		const sourceStart = Math.min(...run.map((l) => l.sourceStart));
+		const sourceEnd = Math.max(...run.map((l) => l.sourceEnd));
 		if (runLength === 1) {
 			out.push({ ...lines[i], sourceCount: summedSource });
 		} else {
 			const text = clamp(`${lines[i].text} ×${runLength}`);
-			out.push({ text, tokens: estimateTokens(text), sourceCount: summedSource });
+			out.push({
+				text,
+				tokens: estimateTokens(text),
+				sourceCount: summedSource,
+				sourceStart,
+				sourceEnd,
+				groupStart: lines[i].groupStart,
+			});
 		}
 		i = runEnd;
 	}

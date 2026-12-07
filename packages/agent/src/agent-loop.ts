@@ -39,6 +39,7 @@ import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import { extractAssistantSeedText, extractSummaryAndMemories } from "./summary-extraction";
 import { compactStoredMessagesInPlace, computeRecentWindow } from "./warm-compaction";
+import { buildWarmReductionReport, substituteWarmDelta } from "./warm-reduction";
 
 const FAST_TOKEN_APPROX_THRESHOLD = 32_000;
 
@@ -265,12 +266,24 @@ export class MainAgentLoop extends BoundAgentLoop {
 				this.config.threadId,
 				extractionBackend,
 				this.ctx.siteId,
-			).catch((err) => {
-				this.ctx.logger.warn("Summary/memory extraction failed", {
-					threadId: this.config.threadId,
-					error: formatError(err),
+			)
+				.then((result) => {
+					// #480: extraction reports ordinary failures as `{ok:false}`
+					// (recorded as a retryable failure in summary_coverage); a
+					// bare `.catch` never saw them.
+					if (!result.ok) {
+						this.ctx.logger.warn("Summary/memory extraction failed", {
+							threadId: this.config.threadId,
+							error: formatError(result.error),
+						});
+					}
+				})
+				.catch((err) => {
+					this.ctx.logger.warn("Summary/memory extraction failed", {
+						threadId: this.config.threadId,
+						error: formatError(err),
+					});
 				});
-			});
 		} else {
 			this.ctx.logger.info("Skipping summary extraction \u2014 model unresolvable cluster-wide", {
 				threadId: this.config.threadId,
@@ -373,7 +386,18 @@ export class MainAgentLoop extends BoundAgentLoop {
 					cached.lastMessageCreatedAt,
 				);
 				const deltaRequiresCold = deltaRequiresColdReassembly(deltaRows);
-				const deltaMessages = convertDeltaMessages(deltaRows);
+				// #484: warm deltas get the same capability policy cold Stage 5b
+				// applies (image→text without vision, file_ref hydration, the
+				// per-image and request-wide image caps). Only the DELTA is
+				// substituted — carried messages were already projected on an
+				// earlier turn and are never re-substituted.
+				const rawDelta = convertDeltaMessages(deltaRows);
+				const { messages: deltaMessages, substituted: deltaSubstituted } = substituteWarmDelta({
+					delta: rawDelta,
+					carried: cachedForWarm.messages,
+					targetCapabilities: resolvedCaps ?? undefined,
+					db: this.ctx.db,
+				});
 				const storedMessages: import("@bound/llm").LLMMessage[] = [];
 				for (let i = 0; i < cached.messages.length; i++) {
 					const message = cached.messages[i];
@@ -430,16 +454,21 @@ export class MainAgentLoop extends BoundAgentLoop {
 					let estimatedTotal = storedTokens + systemTokens + toolTokenEstimate;
 					const warmEffectiveBudget = truncationTargetTokens;
 					let warmCompactionTokensSaved = 0;
+					let warmStubbed = 0;
+					let warmThinkingStripped = 0;
 					if (estimatedTotal > warmEffectiveBudget) {
 						const compactionResult = compactStoredMessagesInPlace(storedMessages, {
 							recentWindow: computeRecentWindow(contextWindow),
 							contextWindow,
 							truncationTargetTokens,
 							precomputedEstimate: storedTokens,
+							threadId: this.config.threadId,
 						});
 						if (compactionResult.compacted) {
 							estimatedTotal -= compactionResult.tokensSaved;
 							warmCompactionTokensSaved = compactionResult.tokensSaved;
+							warmStubbed = compactionResult.stubbedToolResults;
+							warmThinkingStripped = compactionResult.thinkingStripped;
 						}
 					}
 
@@ -483,6 +512,20 @@ export class MainAgentLoop extends BoundAgentLoop {
 							measuredInflation,
 							warmCompactionTokensSaved,
 							relevantMemory: volatileContext.relevantMemory,
+							// #483: same reduction vocabulary as cold. Warm never
+							// re-tiers; it carries the cold projection (whose tier
+							// partition is in `cached.reduction`) plus deltas and
+							// any stubs/strips applied this turn.
+							reduction: buildWarmReductionReport({
+								cachedReduction: cached.reduction,
+								storedMessageCount: storedMessages.length,
+								deltaMessages: deltaMessages.length,
+								deltaSubstituted,
+								stubbedToolResults: warmStubbed,
+								thinkingStripped: warmThinkingStripped,
+								effectiveTarget: warmEffectiveBudget,
+								fixedCostTokens: systemTokens + toolTokenEstimate,
+							}),
 							cacheMarkers: buildCacheMarkers({
 								sections: warmSections,
 								messagePlacement: rollingPlacement,
@@ -639,6 +682,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			modelId: resolvedModelForDebug,
 			vision: currentVision,
 			debugSections: contextDebug.sections,
+			reduction: contextDebug.reduction,
 			assemblyNowMs,
 		});
 		this.lastContextDebug = contextDebug;

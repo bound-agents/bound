@@ -85,6 +85,8 @@ export interface Thread extends SoftDeletable {
 	summary_through: string | null;
 	summary_model_id: string | null;
 	extracted_through: string | null;
+	/** #480: JSON summary coverage record (cursor, input accounting, retry state). */
+	summary_coverage?: string | null;
 	created_at: string;
 	last_message_at: string;
 	modified_at: string;
@@ -1081,6 +1083,43 @@ export interface RelevantMemoryDebugEntry {
 	deleted?: number;
 }
 
+/**
+ * #483: one reduction contract across warm and cold assembly. Warm and cold
+ * may differ in bytes and marker placement; what each path dropped, folded,
+ * stubbed or substituted is reported here in the same vocabulary.
+ */
+export interface ContextReductionReport {
+	path: "warm" | "cold";
+	/** Why the history looks the way it does this turn. */
+	reason: "no-history" | "under-target" | "tiered" | "warm-under-target" | "warm-compacted";
+	/** Live rows loaded by Stage 1 (cold) or carried + delta rows (warm). */
+	retrievedRows: number;
+	/** Rows older than the history load cap that never reached accounting. */
+	retrievalCapOmitted: number;
+	/** Tier partition of the Stage 7 input (cold `tiered` only). */
+	tiers?: {
+		ancientDropped: number;
+		middleFolded: number;
+		middleSkipped: number;
+		recentKept: number;
+	};
+	/** Summary coverage state rendered alongside the ancient marker. */
+	summaryState?: string;
+	/** Warm-path reductions applied to carried messages this turn. */
+	warm?: {
+		stubbedToolResults: number;
+		thinkingStripped: number;
+		deltaMessages: number;
+		deltaSubstituted: number;
+	};
+	/** Fixed (non-history) token costs the history budget was sized against. */
+	fixedCostTokens?: number;
+	/** The soft target the reduction aimed for. */
+	effectiveTarget: number;
+	/** Permitted budget/shape exceptions; empty when every limit held. */
+	exceptions: string[];
+}
+
 export interface ContextDebugInfo {
 	contextWindow: number;
 	/**
@@ -1255,6 +1294,12 @@ export interface ContextDebugInfo {
 	 * indistinguishable from "warm path stayed comfortably under budget".
 	 */
 	warmCompactionTokensSaved?: number;
+	/**
+	 * #483: shared warm/cold reduction and coverage report, present on every
+	 * assembled turn (not only when the middle tier fires). Content-safe:
+	 * counts, ranges and reasons only, never payload copies.
+	 */
+	reduction?: ContextReductionReport;
 	/**
 	 * Progressive fidelity tier breakdown. Present on cold-path turns
 	 * where tiered truncation fired (totalTokens > effectiveBudget and

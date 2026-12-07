@@ -174,20 +174,56 @@ export function findFirstMessageContentByThreadAndRole(
 	);
 }
 
-export function listMessageRoleContentByThreadSince(
+/**
+ * #480: summary-extraction delta. Live rows strictly after the composite
+ * `(created_at, id)` cursor, in that deterministic order. The `id` tiebreak
+ * keeps equal-timestamp rows distinguishable: a row sharing the cursor's
+ * timestamp but sorting after its id is still delivered. A null cursor reads
+ * the whole live thread. Deleted rows never enter summary input.
+ */
+export function listSummaryDeltaByThread(
 	db: Database,
 	threadId: string,
-	since: string,
-): Array<{ role: string; content: string }> {
-	return getAll(
-		db,
-		queryBuilder
-			.selectFrom("messages")
-			.select(["role", "content"])
-			.where("thread_id", "=", threadId)
-			.where("created_at", ">", since)
-			.orderBy("created_at"),
-	);
+	cursor: { createdAt: string; id: string } | null,
+): Array<{ id: string; role: string; content: string; created_at: string }> {
+	let q = queryBuilder
+		.selectFrom("messages")
+		.select(["id", "role", "content", "created_at"])
+		.where("thread_id", "=", threadId)
+		.where("deleted", "=", 0);
+	if (cursor) {
+		const { createdAt, id } = cursor;
+		q = q.where((eb) =>
+			eb.or([
+				eb("created_at", ">", createdAt),
+				eb.and([eb("created_at", "=", createdAt), eb("id", ">", id)]),
+			]),
+		);
+	}
+	return getAll(db, q.orderBy("created_at", "asc").orderBy("id", "asc"));
+}
+
+/** #480: count of live rows after the summary cursor (same predicate as {@link listSummaryDeltaByThread}). */
+export function countSummaryDeltaByThread(
+	db: Database,
+	threadId: string,
+	cursor: { createdAt: string; id: string } | null,
+): number {
+	let q = queryBuilder
+		.selectFrom("messages")
+		.select((eb) => eb.fn.countAll<number>().as("count"))
+		.where("thread_id", "=", threadId)
+		.where("deleted", "=", 0);
+	if (cursor) {
+		const { createdAt, id } = cursor;
+		q = q.where((eb) =>
+			eb.or([
+				eb("created_at", ">", createdAt),
+				eb.and([eb("created_at", "=", createdAt), eb("id", ">", id)]),
+			]),
+		);
+	}
+	return getOne(db, q)?.count ?? 0;
 }
 
 export function findLatestLiveUserMessageCreatedAtByThread(

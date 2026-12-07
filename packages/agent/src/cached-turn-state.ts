@@ -1,5 +1,5 @@
 import type { LLMMessage, ToolDefinition } from "@bound/llm";
-import type { ContextSection } from "@bound/shared";
+import type { ContextReductionReport, ContextSection } from "@bound/shared";
 import { compareBytewise } from "@bound/shared";
 
 export interface CachedTurnState {
@@ -47,6 +47,11 @@ export interface CachedTurnState {
 	 * from the current turn's volatile context and stored messages.
 	 */
 	debugSections?: ContextSection[];
+	/**
+	 * #483: the cold build's reduction report. Warm turns carry its tier
+	 * partition forward (warm never re-tiers) and add their own deltas/stubs.
+	 */
+	reduction?: ContextReductionReport;
 }
 
 /**

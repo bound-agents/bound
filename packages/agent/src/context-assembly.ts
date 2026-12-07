@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
 	type CrossThreadSummaryRow,
 	countActiveMemory,
+	countLiveMessagesByThread,
 	findActiveSkillIdAndRootByName,
 	findActiveTaskPayloadById,
 	findClusterConfigValueByKey,
@@ -19,6 +20,7 @@ import type { BackendCapabilities, LLMMessage } from "@bound/llm";
 import type {
 	CommandRegistryEntry,
 	ContextDebugInfo,
+	ContextReductionReport,
 	ContextSection,
 	CrossThreadSource,
 	Message,
@@ -43,6 +45,7 @@ import {
 	tieredHistoryTruncation,
 } from "./progressive-fidelity";
 import { substitutePurgedMessages } from "./purge-substitution";
+import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
 import {
 	type ClusterModelView,
 	composeStableVolatileSubsection,
@@ -53,6 +56,7 @@ import {
 	STABLE_PREFIX_DRIFT_VERSION,
 	type StableSubsectionCache,
 } from "./stable-prefix";
+import { describeSummaryState } from "./summary-extraction";
 import {
 	buildCrossThreadDigest,
 	buildParentSummaryMap,
@@ -368,6 +372,12 @@ export interface ContextParams {
 	 * measurement or the estimator over-counts (inflation < 1).
 	 */
 	recentHardCeilingDeflator?: number;
+	/**
+	 * #483: Stage 1 load ceiling (newest live rows). Defaults to
+	 * MESSAGE_LOAD_HARD_CEILING; injectable so the omission path is testable.
+	 * Rows beyond it are counted and surfaced in the prompt and debug.
+	 */
+	historyLoadCap?: number;
 	/**
 	 * Per-process cache for the rendered R-VC25 stable volatile subsection.
 	 * When supplied, the cold-path stable bytes pushed onto `systemParts`
@@ -1469,6 +1479,7 @@ function assembleContextInner(
 	const sections: ContextSection[] = [];
 	let budgetPressure = false;
 	let truncatedCount = 0;
+	let summaryStateLabel: string | undefined;
 
 	// Enrichment state — shared between Stage 6 volatile context and Stage 7 budget check
 	let enrichmentBaseline: string | undefined;
@@ -1504,13 +1515,18 @@ function assembleContextInner(
 	const stage1 = startContextStage(historySpan, "context.stage-1-message-retrieval");
 	eventOwner.stage = stage1;
 	const MESSAGE_LOAD_HARD_CEILING = 100_000;
+	const historyLoadCap = Math.max(1, params.historyLoadCap ?? MESSAGE_LOAD_HARD_CEILING);
 	const messages: Message[] = [];
+	// #483: rows beyond the load cap never reach tier accounting. Count them so
+	// the omission is visible in the prompt and debug instead of silent.
+	let retrievalCapOmitted = 0;
+	let retrievedRows = 0;
 	if (!noHistory) {
-		const rows = listLiveMessageProjectionByThreadNewestFirst(
-			db,
-			threadId,
-			MESSAGE_LOAD_HARD_CEILING,
-		);
+		const rows = listLiveMessageProjectionByThreadNewestFirst(db, threadId, historyLoadCap);
+		if (rows.length >= historyLoadCap) {
+			retrievalCapOmitted = Math.max(0, countLiveMessagesByThread(db, threadId) - rows.length);
+		}
+		retrievedRows = rows.length;
 		rows.reverse();
 		// Yard client-dispatch bookkeeping rows (tool_name `yard-client-<uuid>`)
 		// have no declaring tool_call and their content already rides inside the
@@ -1524,6 +1540,7 @@ function assembleContextInner(
 		const task = findTaskClaimedAtById(db, params.taskId);
 		if (task?.claimed_at) {
 			const rows = listLiveMessageProjectionByThreadSince(db, threadId, task.claimed_at);
+			retrievedRows = rows.length;
 			messages.push(...rows.filter((row) => !isYardClientBookkeepingRow(row)));
 		}
 	}
@@ -1633,7 +1650,11 @@ Original output was too large for the context window. If you need the full conte
 	// keyed by each row's stable identity) so Stage 6/7 reuse it instead of
 	// re-tokenizing the full history 2-3x per cold rebuild — the fix for the
 	// ~100s cold-assembly CPU peg on large threads.
-	const { messages: annotated, perMessageTokens: annotatedTokens } = withChildSpan(
+	const {
+		messages: annotated,
+		perMessageTokens: annotatedTokens,
+		sourceIds: annotatedSourceIds,
+	} = withChildSpan(
 		"context.helper.annotate-with-tokens",
 		() =>
 			annotateMessagesWithTokens({
@@ -1689,6 +1710,13 @@ Original output was too large for the context window. If you need the full conte
 	const historyTokenByMessage = new WeakMap<LLMMessage, number>();
 	for (let i = 0; i < finalAnnotated.length; i++) {
 		historyTokenByMessage.set(finalAnnotated[i], finalTokens[i]);
+	}
+	// #482: source locator per history message, keyed by identity so it
+	// survives Stage 6 reordering/injection. Injected messages map to nothing.
+	// Recorded in the shared registry so warm turns that reuse these message
+	// objects can still stub/locate by exact row id.
+	for (let i = 0; i < finalAnnotated.length; i++) {
+		recordMessageSourceId(finalAnnotated[i], annotatedSourceIds[i]);
 	}
 	const tokensForMessage = (msg: LLMMessage): number => {
 		const cached = historyTokenByMessage.get(msg);
@@ -2526,6 +2554,7 @@ Original output was too large for the context window. If you need the full conte
 			// and chronological ordering — see
 			// `progressive-fidelity/__tests__/tier-allocation.property.test.ts`.
 			const threadRow = findThreadSummaryById(params.db, params.threadId);
+			summaryStateLabel = describeSummaryState(params.db, params.threadId).label;
 
 			const tieredResult = withChildSpan(
 				"context.helper.tiered-history-truncation",
@@ -2537,6 +2566,9 @@ Original output was too large for the context window. If you need the full conte
 						threadId: params.threadId,
 						threadSummary: threadRow?.summary ?? undefined,
 						recentHardCeiling,
+						historySourceIds: historyMessages.map((m) => getMessageSourceId(m) ?? null),
+						summaryState: summaryStateLabel,
+						olderOmittedCount: retrievalCapOmitted,
 					}),
 				{ history_message_count: historyMessages.length },
 			);
@@ -2637,6 +2669,23 @@ Original output was too large for the context window. If you need the full conte
 						}
 					: undefined;
 
+			const reduction: ContextReductionReport = {
+				path: "cold",
+				reason: "tiered",
+				retrievedRows,
+				retrievalCapOmitted,
+				tiers: {
+					ancientDropped: tieredResult.ancientDropped,
+					middleFolded: tieredResult.middleFolded,
+					middleSkipped: tieredResult.middleSkipped,
+					recentKept: tieredResult.recentKept,
+				},
+				summaryState: summaryStateLabel,
+				fixedCostTokens: totalTokens - historyTokensBeforeReduction(bodyMessages, tokensForMessage),
+				effectiveTarget: truncationTarget,
+				exceptions: [...tieredResult.exceptions],
+			};
+
 			// #97: tools ride in the cached prefix — render the slice after system.
 			placeToolsAfterSystem(sections);
 			budgetSpan.end();
@@ -2660,6 +2709,7 @@ Original output was too large for the context window. If you need the full conte
 					...driftDebug,
 					...(progressiveFidelity ? { progressiveFidelity } : {}),
 					...(relevantMemoryDebug ? { relevantMemory: relevantMemoryDebug } : {}),
+					reduction,
 				},
 			};
 		}
@@ -2683,8 +2733,29 @@ Original output was too large for the context window. If you need the full conte
 	// #97: tools ride in the cached prefix — render the slice after system.
 	placeToolsAfterSystem(sections);
 
+	// #483: a load-cap omission must be visible even when Stage 7 did not
+	// need to reduce anything. Prepend a content-safe note ahead of history.
+	let outMessages = assembled;
+	if (retrievalCapOmitted > 0) {
+		const firstNonSystem = assembled.findIndex((m) => m.role !== "system");
+		const at = firstNonSystem < 0 ? assembled.length : firstNonSystem;
+		outMessages = [
+			...assembled.slice(0, at),
+			{ role: "developer", content: buildLoadCapNote(retrievalCapOmitted, threadId) },
+			...assembled.slice(at),
+		];
+	}
+	const reduction: ContextReductionReport = {
+		path: "cold",
+		reason: noHistory ? "no-history" : "under-target",
+		retrievedRows,
+		retrievalCapOmitted,
+		effectiveTarget: Math.min(truncationTargetTokens, effectiveBudget),
+		exceptions: [],
+	};
+
 	return {
-		messages: assembled,
+		messages: outMessages,
 		systemPrompt,
 		...(suffixContent !== undefined ? { volatileTokenEstimate: countTokens(suffixContent) } : {}),
 		debug: {
@@ -2699,8 +2770,24 @@ Original output was too large for the context window. If you need the full conte
 			...(crossThreadSources ? { crossThreadSources } : {}),
 			...driftDebug,
 			...(relevantMemoryDebug ? { relevantMemory: relevantMemoryDebug } : {}),
+			reduction,
 		},
 	};
+}
+
+/** Prompt-visible note for rows beyond the Stage 1 load cap (#483). */
+function buildLoadCapNote(omitted: number, threadId: string): string {
+	return `[Context note: ${omitted} older messages in this conversation exceeded the history load cap and were not loaded. List them page by page with: query "SELECT id, role, created_at, length(content) AS chars FROM messages WHERE thread_id = '${threadId}' AND deleted = 0 ORDER BY created_at, id LIMIT 100 OFFSET 0"]`;
+}
+
+/** History-only token sum of the Stage 7 input (fixed costs = total − this). */
+function historyTokensBeforeReduction(
+	messages: ReadonlyArray<LLMMessage>,
+	tokensForMessage: (m: LLMMessage) => number,
+): number {
+	let sum = 0;
+	for (const m of messages) if (m.role !== "system") sum += tokensForMessage(m);
+	return sum;
 }
 
 /**

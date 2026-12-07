@@ -11,9 +11,17 @@
  * between recent and ancient, or budget too tight for the digest header).
  *
  * Property contracts (tested in __tests__/tier-allocation.property.test.ts):
- *   P1: Budget compliance — tierTokens sum ≤ historyBudget
- *   P2: Coverage — ancientDropped + middleFolded + recentKept == input length
- *   P3: Wire-legal opener — recentMessages[0].role !== "tool_result"
+ *   P1: Budget compliance — ancient + middle tokens fit `historyBudget` minus
+ *       the recent tier. The recent tier itself may exceed `historyBudget`
+ *       only through the reported exceptions (`recent-floor`,
+ *       `recent-anchor-over-soft-budget`, `nonpositive-hard-ceiling`).
+ *   P2: Exact coverage — ancientDropped + middleFolded + recentKept == input
+ *       length, and the middle range [ancientDropped, ancientDropped +
+ *       middleFolded) is exactly the source range of the rendered digest lines
+ *       plus the skipped roles inside it (`middleSkipped`).
+ *   P3: Wire-legal opener — preferred; when the hard ceiling forbids backing
+ *       off a leading tool_result, `wireLegalOpener` is false and the
+ *       `non-wire-legal-opener` exception is reported.
  *   P4: Recency — last input message always survives in recentMessages
  *   P5: Monotonicity — larger historyBudget never decreases recentKept
  *   P6: Determinism — same input → byte-identical output
@@ -24,7 +32,12 @@
 import type { LLMMessage } from "@bound/llm";
 import { countContentTokens } from "@bound/shared";
 import { findHistoryBoundary, isWireLegalHistoryOpener } from "../history-boundary";
-import { dedupeFoldedLines, type FoldedLine, foldMessages } from "./tool-cycle-fold";
+import {
+	dedupeFoldedLines,
+	type FoldedLine,
+	foldMessages,
+	listSkippedIndices,
+} from "./tool-cycle-fold";
 
 // Budget allocation ratios.
 export const RECENT_RATIO = 0.65;
@@ -75,7 +88,36 @@ export interface TieredHistoryParams {
 	 * entirely (legacy behavior).
 	 */
 	recentHardCeiling?: number;
+	/**
+	 * Source locators aligned 1:1 with `historyMessages`: the persisted
+	 * `messages.id` of each entry, or null for injected entries with no row
+	 * (model-switch markers). Synthetic sanitizer/purge entries keep their
+	 * synthetic ids and are labelled as such. When supplied, every middle digest
+	 * line and the ancient marker carry locators that resolve to the exact
+	 * retained source row (#482).
+	 */
+	historySourceIds?: ReadonlyArray<string | null>;
+	/**
+	 * Prompt-visible description of the thread summary's coverage state (#480):
+	 * absent / stale / partial / failed / current. Rendered next to the summary
+	 * so the ancient marker never presents a rolling synthesis as complete.
+	 */
+	summaryState?: string;
+	/**
+	 * Rows older than the retrieval load cap that never reached tier accounting
+	 * (#483). Rendered in the ancient marker and counted in `olderOmitted`.
+	 */
+	olderOmittedCount?: number;
 }
+
+/** A budget/shape exception the tier allocator permitted instead of failing silently. */
+type TierException =
+	| "recent-floor"
+	| "recent-anchor-over-soft-budget"
+	| "nonpositive-hard-ceiling"
+	| "non-wire-legal-opener"
+	| "middle-below-min-lines"
+	| "ancient-over-allocation";
 
 export interface TieredHistoryResult {
 	/** Developer-role message for the ancient tier (summary + retrieval hint). */
@@ -94,7 +136,26 @@ export interface TieredHistoryResult {
 	tierTokens: { ancient: number; middle: number; recent: number };
 	/** Whether recentMessages opens with a wire-legal message. */
 	wireLegalOpener: boolean;
+	/** Skipped-role entries (developer/system/cache) inside the middle range, not rendered in the digest. */
+	middleSkipped: number;
+	/** Rows older than the load cap, passed through from params (never reached accounting). */
+	olderOmitted: number;
+	/** Exceptions the allocator permitted; empty when every tier honoured its budget. */
+	exceptions: TierException[];
 }
+
+const SYNTHETIC_ID_PREFIXES = ["synthetic-", "purge-summary-"];
+
+/** Short, thread-scoped locator for one source entry. */
+export function formatSourceLocator(id: string | null | undefined): string {
+	if (!id) return "{injected}";
+	if (SYNTHETIC_ID_PREFIXES.some((p) => id.startsWith(p)) || id.includes("-orphan-")) {
+		return "{synthetic}";
+	}
+	return `{m:${id.slice(0, 8)}}`;
+}
+
+const LOCATOR_TOKENS = Math.ceil(" {m:12345678}".length / 4);
 
 /**
  * Compute tiered history truncation. Pure function — no I/O, no LLM calls.
@@ -107,7 +168,14 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 		threadId,
 		threadSummary,
 		recentHardCeiling,
+		historySourceIds,
+		summaryState,
 	} = params;
+	const olderOmitted = Math.max(0, params.olderOmittedCount ?? 0);
+	const sourceIds =
+		historySourceIds && historySourceIds.length === historyMessages.length
+			? historySourceIds
+			: undefined;
 
 	if (historyMessages.length === 0) {
 		return {
@@ -119,8 +187,12 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 			recentKept: 0,
 			tierTokens: { ancient: 0, middle: 0, recent: 0 },
 			wireLegalOpener: true,
+			middleSkipped: 0,
+			olderOmitted,
+			exceptions: [],
 		};
 	}
+	const exceptions: TierException[] = [];
 
 	// Compute per-tier budgets.
 	// The ratios are applied to historyBudget directly. The ancient marker's
@@ -213,6 +285,11 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	// physical-ceiling trigger preserves the cache-warm semantic anchor in the
 	// normal regime; the soft-budget target preserves recall in the overflow
 	// regime.
+	if (recentHardCeiling !== undefined && recentHardCeiling <= 0) {
+		// Degenerate: fixed costs alone exceed the window. The clamp is disabled
+		// (see above) and the recent tier keeps its semantic anchor + floor.
+		exceptions.push("nonpositive-hard-ceiling");
+	}
 	if (recentHardCeiling !== undefined && recentHardCeiling > 0) {
 		const minFloor = Math.min(2, n);
 		// Absolute floor: recentSliceStart may never advance past `maxStart`, so
@@ -257,11 +334,21 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	const recentMessages = historyMessages.slice(recentSliceStart) as LLMMessage[];
 	const recentKept = recentMessages.length;
 	const recentTokens = suffixTokens[recentSliceStart];
+	if (recentTokens > historyBudget) {
+		// The recent tier is allowed past the SOFT budget in two documented
+		// cases; report which one instead of claiming a budget fit.
+		exceptions.push(recentKept <= 2 ? "recent-floor" : "recent-anchor-over-soft-budget");
+	}
 
 	// --- MIDDLE TIER ---
-	// Fold messages in [0, recentSliceStart) from the END backward
-	// (most-recent-first within the middle zone), accumulating folded lines
-	// until middleBudget is exhausted.
+	// Fold messages in [0, recentSliceStart) and select the most recent suffix
+	// of folded lines that fits the middle budget. The selected suffix defines
+	// the middle source range EXACTLY: the boundary is the first kept line's
+	// `sourceStart`, never a reconstruction from summed counts (#481 — skipped
+	// developer/system/cache roles used to shift that reconstruction earlier
+	// than the selected lines, re-folding rejected lines into the digest and
+	// undercounting the ancient range). The digest renders the selected lines
+	// themselves; nothing is re-folded.
 	//
 	// The effective middle budget is reduced when the floor branch forced the
 	// recent tier to exceed its nominal 65% allocation (e.g., 2 messages each
@@ -271,57 +358,67 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	const middleZoneEnd = recentSliceStart;
 	let middleFolded = 0;
 	let middleTokens = 0;
+	let middleSkipped = 0;
 	let middleSliceStart = 0; // boundary between ancient and middle
+	let middleDigestContent: string | null = null;
 	const remainingBudgetForMiddle = Math.min(
 		middleBudget,
 		Math.max(0, historyBudget - recentTokens),
 	);
+	const locatorTokens = sourceIds ? LOCATOR_TOKENS : 0;
 
 	if (middleZoneEnd > 0 && remainingBudgetForMiddle > 0) {
-		// Fold the entire middle zone first, then budget-trim.
 		const allFolded = foldMessages(historyMessages, 0, middleZoneEnd);
 
 		if (allFolded.length >= MIN_MIDDLE_LINES) {
-			// Build the digest header (fixed cost).
-			const headerText = buildMiddleHeader(middleZoneEnd, threadId);
-			const headerTokens = Math.ceil(headerText.length / 4);
-
 			// Walk folded lines from the END (most recent within middle zone)
 			// backward, accumulating until budget minus header is exhausted.
-			// This preserves the most-recent middle-tier context when budget
-			// is tight — matching the recency-favoring philosophy of the
-			// recent tier's backward-fill.
+			const headerTokens = Math.ceil(
+				buildMiddleHeader(middleZoneEnd, 0, threadId, sourceIds !== undefined).length / 4,
+			);
 			let accumulatedFoldedTokens = headerTokens;
 			let keepFromIdx = allFolded.length;
-
 			for (let fi = allFolded.length - 1; fi >= 0; fi--) {
-				const lineTokens = allFolded[fi].tokens;
+				const lineTokens = allFolded[fi].tokens + locatorTokens;
 				if (accumulatedFoldedTokens + lineTokens > remainingBudgetForMiddle) break;
 				accumulatedFoldedTokens += lineTokens;
 				keepFromIdx = fi;
 			}
-
-			const keptFolded = allFolded.slice(keepFromIdx);
-
-			if (keptFolded.length >= MIN_MIDDLE_LINES) {
-				middleTokens = accumulatedFoldedTokens;
-
-				// Compute how many source messages the kept folded lines cover.
-				// Since we fold forward but keep from the end, the kept lines
-				// correspond to messages near the end of the [0, middleZoneEnd) range.
-				// Count source messages consumed by dropped lines to find the boundary.
-				let droppedSourceCount = 0;
-				for (let fi = 0; fi < keepFromIdx; fi++) {
-					droppedSourceCount += allFolded[fi].sourceCount;
-				}
-				middleSliceStart = droppedSourceCount;
-
-				// The middle zone covers [middleSliceStart, middleZoneEnd).
-				middleFolded = middleZoneEnd - middleSliceStart;
+			// Only cut at a group start: a suffix opening on a continuation line
+			// would claim a tool-cycle group whose earlier lines were rejected.
+			while (keepFromIdx < allFolded.length && !allFolded[keepFromIdx].groupStart) {
+				keepFromIdx++;
 			}
-			// else: not enough lines after budget trim — fall through to no-middle-tier.
+
+			// Render, then verify the RENDERED digest still fits; drop the oldest
+			// group and retry otherwise. Bounded by the number of groups.
+			while (allFolded.length - keepFromIdx >= MIN_MIDDLE_LINES) {
+				const kept = allFolded.slice(keepFromIdx);
+				const start = kept[0].sourceStart;
+				const skipped = listSkippedIndices(historyMessages, start, middleZoneEnd).length;
+				const content = buildMiddleDigest(
+					kept,
+					middleZoneEnd - start,
+					skipped,
+					threadId,
+					sourceIds,
+				);
+				const tokens = countContentTokens(content);
+				if (tokens <= remainingBudgetForMiddle) {
+					middleSliceStart = start;
+					middleFolded = middleZoneEnd - start;
+					middleSkipped = skipped;
+					middleTokens = tokens;
+					middleDigestContent = content;
+					break;
+				}
+				keepFromIdx++;
+				while (keepFromIdx < allFolded.length && !allFolded[keepFromIdx].groupStart) {
+					keepFromIdx++;
+				}
+			}
 		}
-		// else: fewer than MIN_MIDDLE_LINES in the entire zone — skip middle tier.
+		if (middleFolded === 0) exceptions.push("middle-below-min-lines");
 	}
 
 	// When the middle tier doesn't fire, ALL messages before recentSliceStart
@@ -332,24 +429,32 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	// --- ANCIENT MARKER ---
 	let ancientMarker: LLMMessage | null = null;
 	let ancientTokens = 0;
-	if (ancientDropped > 0 || middleFolded > 0) {
-		const ancientContent = buildAncientMarker(ancientDropped, threadId, threadSummary);
+	if (ancientDropped > 0 || middleFolded > 0 || olderOmitted > 0) {
+		const ancientContent = buildAncientMarker({
+			droppedCount: ancientDropped,
+			threadId,
+			threadSummary,
+			summaryState,
+			olderOmitted,
+			firstId: ancientDropped > 0 ? sourceIds?.[0] : undefined,
+			lastId: ancientDropped > 0 ? sourceIds?.[ancientDropped - 1] : undefined,
+		});
 		ancientMarker = { role: "developer", content: ancientContent };
 		ancientTokens = countContentTokens(ancientContent);
+		// The 5% ancient allocation is a sizing ratio, not a clamp: the marker
+		// is fixed text plus the summary. Report an overrun instead of hiding it.
+		if (ancientTokens > Math.floor(historyBudget * ANCIENT_RATIO)) {
+			exceptions.push("ancient-over-allocation");
+		}
 	}
 
 	// --- MIDDLE DIGEST MESSAGE ---
-	let middleDigestMsg: LLMMessage | null = null;
-	if (middleFolded > 0) {
-		const allFolded = foldMessages(historyMessages, middleSliceStart, middleZoneEnd);
-		const digestContent = buildMiddleDigest(allFolded, middleFolded, threadId);
-		middleDigestMsg = { role: "developer", content: digestContent };
-		// Recompute tokens from actual content for accuracy.
-		middleTokens = countContentTokens(digestContent);
-	}
+	const middleDigestMsg: LLMMessage | null =
+		middleDigestContent !== null ? { role: "developer", content: middleDigestContent } : null;
 
 	// Wire-legal opener check.
 	const wireLegalOpener = isWireLegalHistoryOpener(historyMessages, recentSliceStart);
+	if (!wireLegalOpener) exceptions.push("non-wire-legal-opener");
 
 	return {
 		ancientMarker,
@@ -360,6 +465,9 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 		recentKept,
 		tierTokens: { ancient: ancientTokens, middle: middleTokens, recent: recentTokens },
 		wireLegalOpener,
+		middleSkipped,
+		olderOmitted,
+		exceptions,
 	};
 }
 
@@ -367,42 +475,101 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 // Message formatting
 // ---------------------------------------------------------------------------
 
-function buildMiddleHeader(messageCount: number, threadId: string): string {
+/**
+ * Bounded, paged recovery route over the thread's persisted rows. `{m:<prefix>}`
+ * locators resolve with an `id LIKE '<prefix>%'` lookup scoped to the thread;
+ * bodies page through `substr` so payloads beyond the query tool's size cap
+ * stay recoverable chunk by chunk.
+ */
+function recoveryHint(threadId: string): string {
+	return `Recover a {m:<prefix>} source with: query "SELECT id, role, created_at, length(content) AS chars, substr(content, 1, 4000) AS body FROM messages WHERE thread_id = '${threadId}' AND id LIKE '<prefix>%'" (advance substr's start by 4000 to page longer bodies; a body that is itself an offload pointer names where the full payload was stored).`;
+}
+
+function buildMiddleHeader(
+	messageCount: number,
+	skippedCount: number,
+	threadId: string,
+	withLocators: boolean,
+): string {
 	// `[read] <path> lines A-B` action lines below are a MAP of what was already
 	// examined, not the file contents — the bodies were dropped (they go stale as
-	// files are edited). To recover a specific region, re-read it directly
-	// (read(<path>, offset, limit)); for any other folded message, query the row.
-	return `[Compressed history: ${messageCount} messages folded into action summaries. [read] lines are a map of prior reads, not file contents — re-read a region with read(<path>, offset, limit). For other full content: query "SELECT role, substr(content, 1, 200), created_at FROM messages WHERE thread_id = '${threadId}' ORDER BY created_at"]`;
+	// files are edited). A re-read returns the CURRENT file; the historical read
+	// output is the stored row the line's locator points at.
+	const skipped =
+		skippedCount > 0
+			? ` ${skippedCount} developer/system entries in this range are not shown.`
+			: "";
+	const recovery = withLocators
+		? recoveryHint(threadId)
+		: `For full content: query "SELECT id, role, created_at, substr(content, 1, 4000) FROM messages WHERE thread_id = '${threadId}' AND deleted = 0 ORDER BY created_at, id LIMIT 50 OFFSET 0" (page with OFFSET).`;
+	return `[Compressed history: ${messageCount} messages folded into lossy action summaries.${skipped} [read] lines are a map of prior reads, not file contents — read(<path>, offset, limit) shows the file as it is NOW, which may differ from the historical output. ${recovery}]`;
 }
 
 function buildMiddleDigest(
 	foldedLines: FoldedLine[],
 	messageCount: number,
+	skippedCount: number,
 	threadId: string,
+	sourceIds: ReadonlyArray<string | null> | undefined,
 ): string {
-	const header = buildMiddleHeader(messageCount, threadId);
+	const header = buildMiddleHeader(messageCount, skippedCount, threadId, sourceIds !== undefined);
 	// Collapse consecutive identical action lines (e.g. a tight re-read loop)
 	// into one `… ×N` line before rendering. Pure + deterministic, so the digest
-	// stays byte-stable across cold rebuilds.
+	// stays byte-stable across cold rebuilds. Each line carries the locator of
+	// its group's first source row (a collapsed run carries its first and last).
 	const body = dedupeFoldedLines(foldedLines.filter((line) => line.text.length > 0))
-		.map((line) => line.text)
+		.map((line) => {
+			if (!sourceIds) return line.text;
+			const first = formatSourceLocator(sourceIds[line.sourceStart]);
+			const lastStartIdx = findLastGroupStart(foldedLines, line);
+			const last =
+				lastStartIdx !== line.sourceStart ? formatSourceLocator(sourceIds[lastStartIdx]) : null;
+			return last && last !== first ? `${line.text} ${first}..${last}` : `${line.text} ${first}`;
+		})
 		.join("\n");
 	return `${header}\n\n${body}`;
 }
 
-function buildAncientMarker(
-	droppedCount: number,
-	threadId: string,
-	threadSummary?: string,
-): string {
+/** Source start of the LAST group merged into a (possibly collapsed) line. */
+function findLastGroupStart(all: FoldedLine[], merged: FoldedLine): number {
+	let last = merged.sourceStart;
+	for (const l of all) {
+		if (l.sourceStart >= merged.sourceStart && l.sourceEnd <= merged.sourceEnd) {
+			last = Math.max(last, l.sourceStart);
+		}
+	}
+	return last;
+}
+
+function buildAncientMarker(args: {
+	droppedCount: number;
+	threadId: string;
+	threadSummary?: string;
+	summaryState?: string;
+	olderOmitted: number;
+	firstId?: string | null;
+	lastId?: string | null;
+}): string {
+	const { droppedCount, threadId, threadSummary, summaryState, olderOmitted, firstId, lastId } =
+		args;
+	const stateNote = summaryState ? ` (${summaryState})` : "";
 	const summarySection = threadSummary
-		? `\n\nSummary of earlier conversation:\n${threadSummary}`
-		: "";
+		? `\n\nRolling summary (lossy, not a complete record${stateNote}):\n${threadSummary}`
+		: summaryState
+			? `\n\nNo thread summary is available${stateNote}.`
+			: "";
+	const omitted =
+		olderOmitted > 0
+			? ` ${olderOmitted} older messages exceeded the history load cap and were not loaded.`
+			: "";
+	const range =
+		firstId && lastId ? ` (${formatSourceLocator(firstId)}..${formatSourceLocator(lastId)})` : "";
+	const recovery = `Page it: query "SELECT id, role, created_at, length(content) FROM messages WHERE thread_id='${threadId}' AND deleted=0 ORDER BY created_at, id LIMIT 100 OFFSET 0"; read one: query "SELECT substr(content, 1, 4000) FROM messages WHERE thread_id='${threadId}' AND id LIKE '<prefix>%'" (advance substr to page).`;
 
 	if (droppedCount === 0) {
 		// No ancient messages — the marker just introduces the middle tier.
-		return `[Context note: Earlier messages in this conversation were compressed to fit the context window. A folded summary of recent actions follows below. For full content, use: query "SELECT role, substr(content, 1, 200), created_at FROM messages WHERE thread_id = '${threadId}' ORDER BY created_at DESC LIMIT 50"]${summarySection}`;
+		return `[Context note: Earlier messages were compressed to fit the context window; folded recent actions follow.${omitted} ${recovery}]${summarySection}`;
 	}
 
-	return `[Context note: ${droppedCount} earlier messages in this conversation were truncated to fit the context window. A folded summary of more recent actions follows below. For full content, use: query "SELECT role, substr(content, 1, 200), created_at FROM messages WHERE thread_id = '${threadId}' ORDER BY created_at DESC LIMIT 50"]${summarySection}`;
+	return `[Context note: ${droppedCount} earlier messages were truncated to fit the context window${range}; folded recent actions follow.${omitted} ${recovery}]${summarySection}`;
 }

@@ -44,6 +44,7 @@ export function createWebhookBinding(
 			summary_through: null,
 			summary_model_id: null,
 			extracted_through: null,
+			summary_coverage: null,
 			model_hint: modelHint,
 			created_at: now,
 			last_message_at: now,

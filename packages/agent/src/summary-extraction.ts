@@ -5,6 +5,7 @@ import {
 	countLiveAssistantMessagesByThread,
 	countLiveMessagesByThread,
 	countMemoryByKeyPrefix,
+	countSummaryDeltaByThread,
 	dangerouslyExecuteRawWrite,
 	findLatestLiveUserMessageCreatedAtByThread,
 	findMemoryIdByKeyIncludingDeleted,
@@ -18,7 +19,6 @@ import {
 	listDetailMemoryAccessOrder,
 	listFileModificationNotices,
 	listMemorySourceInfoByKeys,
-	listMessageRoleContentByThreadSince,
 	listPinnedMemoryWithSource,
 	listProposedFrictionSignatures,
 	listRecencyMemoryWithSource,
@@ -27,6 +27,7 @@ import {
 	listSummarizesParentsByChildKeys,
 	listSummaryChildrenByParentsWithSource,
 	listSummaryChildrenForStaleness,
+	listSummaryDeltaByThread,
 	listSummaryMemoryWithSource,
 	type SummaryChildRow,
 	updateRow,
@@ -130,22 +131,114 @@ const DELTA_MESSAGE_CAP = 15_000;
 const TOOL_RESULT_TRUNCATE = 200;
 
 /**
+ * Consecutive failed extractions that may retry WITHOUT a new user/developer
+ * boundary. Past this, a failed thread waits for the next input boundary so a
+ * permanently failing backend cannot drive a no-op extraction loop.
+ */
+export const MAX_SUMMARY_RETRIES = 3;
+
+/**
+ * #480: input-derived summary coverage record, persisted as JSON in
+ * `threads.summary_coverage`.
+ *
+ * The cursor `(throughCreatedAt, throughId)` is the last live input row the
+ * summary consumed — derived from the input, never from wall-clock time, so a
+ * row persisted while inference runs stays after the cursor and remains
+ * eligible. Rows are ordered by `(created_at, id)`, so equal-timestamp rows are
+ * distinguished by id. A row that syncs in LATER with a `(created_at, id)`
+ * below the cursor (cross-host late arrival) is outside this record's input:
+ * the cursor never rewinds to re-cover it.
+ *
+ * The counts describe what the INPUT contained and what reached the prompt.
+ * They do not certify semantic coverage: the summary is a lossy rolling
+ * synthesis, and no watermark can prove the model retained a given fact.
+ */
+export interface SummaryCoverage {
+	v: 1;
+	status: "ok" | "failed";
+	throughCreatedAt: string | null;
+	throughId: string | null;
+	/** Live rows read as input by the last successful extraction. */
+	inputRows: number;
+	/** Rows whose content (possibly a tool preview) reached the prompt. */
+	includedRows: number;
+	/** Rows excluded by role (developer/system/other plumbing). */
+	filteredRows: number;
+	/** Rows dropped by the DELTA_MESSAGE_CAP front-truncation. */
+	cappedRows: number;
+	/** Tool results reduced to a TOOL_RESULT_TRUNCATE-char preview. */
+	toolPreviewRows: number;
+	/** Consecutive failed attempts since the last success. */
+	failures: number;
+	lastError?: string;
+}
+
+export function parseSummaryCoverage(raw: string | null | undefined): SummaryCoverage | null {
+	if (!raw) return null;
+	try {
+		const parsed = JSON.parse(raw) as Partial<SummaryCoverage>;
+		if (parsed?.v !== 1 || (parsed.status !== "ok" && parsed.status !== "failed")) return null;
+		return parsed as SummaryCoverage;
+	} catch {
+		return null;
+	}
+}
+
+type SummaryCursor = { createdAt: string; id: string };
+
+function cursorOf(
+	coverage: SummaryCoverage | null,
+	summaryThrough: string | null,
+): SummaryCursor | null {
+	if (coverage?.throughCreatedAt) {
+		return { createdAt: coverage.throughCreatedAt, id: coverage.throughId ?? "" };
+	}
+	// Legacy rows (pre-#480) carry only a timestamp watermark. An empty id
+	// tiebreak admits rows sharing that timestamp rather than silently skipping
+	// them.
+	return summaryThrough ? { createdAt: summaryThrough, id: "" } : null;
+}
+
+function compareCursor(a: SummaryCursor | null, b: SummaryCursor | null): number {
+	if (!a && !b) return 0;
+	if (!a) return -1;
+	if (!b) return 1;
+	if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+	if (a.id === b.id) return 0;
+	return a.id < b.id ? -1 : 1;
+}
+
+interface FormattedDelta {
+	text: string;
+	includedRows: number;
+	filteredRows: number;
+	cappedRows: number;
+	toolPreviewRows: number;
+}
+
+/**
  * Formats delta messages for the summarization prompt. Compresses tool
  * interactions and filters out internal plumbing (system/developer messages)
- * to give the summarization LLM a concise view of what happened.
+ * to give the summarization LLM a concise view of what happened. Reports what
+ * filtering and the length cap removed so coverage can record partial input.
  */
-function formatDeltaMessages(messages: Array<{ role: string; content: string }>): string {
-	const lines: string[] = [];
+export function formatDeltaMessages(
+	messages: Array<{ role: string; content: string }>,
+): FormattedDelta {
+	const blocks: string[] = [];
+	let filteredRows = 0;
+	let toolPreviewRows = 0;
 
 	for (const msg of messages) {
 		switch (msg.role) {
 			case "user":
 			case "assistant":
 				// Include full content — these carry intent and reasoning
-				lines.push(`[${msg.role}] ${msg.content}`);
+				blocks.push(`[${msg.role}] ${msg.content}`);
 				break;
 			case "tool_call": {
 				// Compress to one-liner with tool name
+				const lines: string[] = [];
 				try {
 					const parsed = JSON.parse(msg.content);
 					const calls = Array.isArray(parsed) ? parsed : [parsed];
@@ -156,37 +249,126 @@ function formatDeltaMessages(messages: Array<{ role: string; content: string }>)
 				} catch {
 					lines.push("[tool_call]");
 				}
+				blocks.push(lines.join("\n"));
 				break;
 			}
 			case "tool_result": {
 				// Truncate aggressively — full content is in the DB
-				const preview =
-					msg.content.length > TOOL_RESULT_TRUNCATE
-						? `${msg.content.slice(0, TOOL_RESULT_TRUNCATE)}...`
-						: msg.content;
-				lines.push(`[Tool result: ${preview}]`);
+				const truncated = msg.content.length > TOOL_RESULT_TRUNCATE;
+				if (truncated) toolPreviewRows++;
+				const preview = truncated
+					? `${msg.content.slice(0, TOOL_RESULT_TRUNCATE)}...`
+					: msg.content;
+				blocks.push(`[Tool result: ${preview}]`);
 				break;
 			}
 			// system, developer — skip (internal plumbing)
 			default:
+				filteredRows++;
 				break;
 		}
 	}
 
-	let result = lines.join("\n");
-
-	// Cap total length, truncating from the front (oldest messages) since
+	// Cap total length, dropping whole messages from the front (oldest) since
 	// recency matters more for the progress section of the summary.
-	if (result.length > DELTA_MESSAGE_CAP) {
-		const truncated = result.slice(result.length - DELTA_MESSAGE_CAP);
-		// Find a clean line break to avoid cutting mid-message
-		const firstNewline = truncated.indexOf("\n");
-		const cleanStart = firstNewline >= 0 ? firstNewline + 1 : 0;
-		const omittedApprox = messages.length - truncated.split("\n").length;
-		result = `[${omittedApprox} earlier messages omitted]\n${truncated.slice(cleanStart)}`;
+	let total = 0;
+	let keepFrom = blocks.length;
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const cost = blocks[i].length + (keepFrom < blocks.length ? 1 : 0);
+		if (total + cost > DELTA_MESSAGE_CAP && keepFrom < blocks.length) break;
+		total += cost;
+		keepFrom = i;
 	}
+	const cappedRows = keepFrom;
+	let kept = blocks.slice(keepFrom);
+	// A single newest block longer than the cap keeps its most recent tail.
+	if (kept.length === 1 && kept[0].length > DELTA_MESSAGE_CAP) {
+		kept = [kept[0].slice(kept[0].length - DELTA_MESSAGE_CAP)];
+	}
+	let text = kept.join("\n");
+	if (cappedRows > 0) text = `[${cappedRows} earlier messages omitted]\n${text}`;
+	return { text, includedRows: kept.length, filteredRows, cappedRows, toolPreviewRows };
+}
 
-	return result;
+/** Coverage state of a thread's summary as seen by assembly consumers (#480). */
+export type SummaryState = "absent" | "current" | "stale" | "partial" | "failed";
+
+/**
+ * Describe a thread's summary coverage for prompt/debug consumers. Never
+ * claims complete semantic coverage: "current" only means no live row sorts
+ * after the summary's input cursor.
+ */
+export function describeSummaryState(
+	db: Database,
+	threadId: string,
+): { state: SummaryState; label: string; coverage: SummaryCoverage | null } {
+	const thread = findThreadSummaryStateById(db, threadId);
+	const coverage = parseSummaryCoverage(thread?.summary_coverage);
+	if (!thread?.summary) {
+		const failed = coverage?.status === "failed";
+		return {
+			state: failed ? "failed" : "absent",
+			label: failed
+				? `failed: summary extraction failed ${coverage.failures}x; no summary yet`
+				: "absent: no summary has been generated yet",
+			coverage,
+		};
+	}
+	const cursor = cursorOf(coverage, thread.summary_through);
+	const newer = countSummaryDeltaByThread(db, threadId, cursor);
+	const parts: string[] = [];
+	let state: SummaryState = "current";
+	if (coverage?.status === "failed") {
+		state = "failed";
+		parts.push(`the latest update failed ${coverage.failures}x; showing the previous summary`);
+	} else if (newer > 0) {
+		state = "stale";
+		parts.push("newer messages are not yet summarized");
+	}
+	if (coverage && (coverage.filteredRows > 0 || coverage.cappedRows > 0)) {
+		if (state === "current") state = "partial";
+		const omitted: string[] = [];
+		if (coverage.cappedRows > 0)
+			omitted.push(`${coverage.cappedRows} rows dropped by the input cap`);
+		if (coverage.filteredRows > 0)
+			omitted.push(`${coverage.filteredRows} developer/system rows excluded`);
+		parts.push(`partial input: ${omitted.join(", ")}`);
+	}
+	if (!coverage) parts.push("input coverage unrecorded (legacy summary)");
+	const through = coverage?.throughCreatedAt ?? thread.summary_through;
+	if (through) parts.push(`input through ${through}`);
+	return { state, label: `${state}: ${parts.join("; ")}`, coverage };
+}
+
+function recordSummaryFailure(
+	db: Database,
+	threadId: string,
+	siteId: string,
+	prior: SummaryCoverage | null,
+	startCursor: SummaryCursor | null,
+	error: string,
+): void {
+	// An older failing run must not clobber a newer success: only record the
+	// failure while the stored cursor is still the one this run started from.
+	const fresh = findThreadSummaryStateById(db, threadId);
+	const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
+	if (compareCursor(cursorOf(freshCoverage, fresh?.summary_through ?? null), startCursor) > 0)
+		return;
+	const base = freshCoverage ?? prior;
+	const failed: SummaryCoverage = {
+		v: 1,
+		status: "failed",
+		throughCreatedAt: base?.throughCreatedAt ?? startCursor?.createdAt ?? null,
+		throughId: base?.throughId ?? (startCursor?.id || null),
+		inputRows: base?.inputRows ?? 0,
+		includedRows: base?.includedRows ?? 0,
+		filteredRows: base?.filteredRows ?? 0,
+		cappedRows: base?.cappedRows ?? 0,
+		toolPreviewRows: base?.toolPreviewRows ?? 0,
+		failures: (base?.status === "failed" ? base.failures : 0) + 1,
+		lastError: error.slice(0, 500),
+	};
+	updateRow(db, "threads", threadId, { summary_coverage: JSON.stringify(failed) }, siteId);
 }
 
 export async function extractSummaryAndMemories(
@@ -195,6 +377,7 @@ export async function extractSummaryAndMemories(
 	llmBackend: LLMBackend,
 	siteId: string,
 ): Promise<Result<ExtractionResult, Error>> {
+	let failureContext: { prior: SummaryCoverage | null; cursor: SummaryCursor | null } | null = null;
 	try {
 		// Get thread state — read existing summary for rolling synthesis
 		const thread = findThreadSummaryStateById(db, threadId);
@@ -206,10 +389,11 @@ export async function extractSummaryAndMemories(
 			};
 		}
 
-		const summaryThrough = thread.summary_through || "1970-01-01T00:00:00Z";
+		const priorCoverage = parseSummaryCoverage(thread.summary_coverage);
+		const startCursor = cursorOf(priorCoverage, thread.summary_through);
 
-		// Get messages after summary_through with role for delta formatting
-		const messages = listMessageRoleContentByThreadSince(db, threadId, summaryThrough);
+		// Live rows after the composite (created_at, id) cursor.
+		const messages = listSummaryDeltaByThread(db, threadId, startCursor);
 
 		if (messages.length === 0) {
 			return {
@@ -220,10 +404,15 @@ export async function extractSummaryAndMemories(
 
 		// Boundary-aware throttle. A new user message advances an ordinary
 		// conversation; a developer wakeup advances an event-task thread, whose
-		// inputs are persisted as developer messages plus tool results. Assistant
-		// and tool-only churn must not regenerate the summary mid-turn.
+		// inputs are persisted as developer messages plus tool results (the
+		// developer CONTENT is still filtered from the prompt and recorded as
+		// partial input). Assistant and tool-only churn must not regenerate the
+		// summary mid-turn — unless the previous attempt FAILED, in which case a
+		// bounded number of retries run on whatever delta exists.
 		const previousSummary = thread.summary;
-		if (previousSummary) {
+		const retrying =
+			priorCoverage?.status === "failed" && priorCoverage.failures < MAX_SUMMARY_RETRIES;
+		if (previousSummary && !retrying) {
 			const hasNewInputBoundary = messages.some((m) => m.role === "user" || m.role === "developer");
 			if (!hasNewInputBoundary) {
 				return {
@@ -233,11 +422,16 @@ export async function extractSummaryAndMemories(
 			}
 		}
 
+		failureContext = { prior: priorCoverage, cursor: startCursor };
+		const last = messages[messages.length - 1];
+		const endCursor: SummaryCursor = { createdAt: last.created_at, id: last.id };
+
 		// Format delta messages for the summarization prompt.
 		// User and assistant messages carry semantic intent and are included in full.
 		// Tool calls are compressed to one-liners. Tool results are truncated.
 		// System and developer messages are internal plumbing and are skipped.
-		const deltaText = formatDeltaMessages(messages);
+		const delta = formatDeltaMessages(messages);
+		const deltaText = delta.text;
 
 		// Resolve the user's display name so the summary references them by name
 		// instead of "you" (which is meaningless in cross-thread digests or when
@@ -300,20 +494,56 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 		const summary = chunks.join("").trim();
 		const now = new Date().toISOString();
 
-		// Update thread with summary (via outbox for sync)
-		if (summary) {
-			updateRow(
+		if (!summary) {
+			// An empty response must not advance the cursor or erase the prior
+			// summary. Record it as a retryable failure and surface it.
+			recordSummaryFailure(
 				db,
-				"threads",
 				threadId,
-				{
-					summary,
-					summary_through: now,
-					summary_model_id: "default",
-				},
 				siteId,
+				priorCoverage,
+				startCursor,
+				"empty summary response",
 			);
+			return { ok: false, error: new Error("Summary extraction returned an empty response") };
 		}
+
+		// Concurrent-result ordering: an extraction that started from an older
+		// cursor must not overwrite coverage a newer extraction already wrote.
+		const fresh = findThreadSummaryStateById(db, threadId);
+		const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
+		const freshCursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
+		if (freshCoverage?.status === "ok" && compareCursor(freshCursor, endCursor) >= 0) {
+			return { ok: true, value: { summaryGenerated: false, memoriesExtracted: 0 } };
+		}
+
+		const coverage: SummaryCoverage = {
+			v: 1,
+			status: "ok",
+			throughCreatedAt: endCursor.createdAt,
+			throughId: endCursor.id,
+			inputRows: messages.length,
+			includedRows: delta.includedRows,
+			filteredRows: delta.filteredRows,
+			cappedRows: delta.cappedRows,
+			toolPreviewRows: delta.toolPreviewRows,
+			failures: 0,
+		};
+		// Update thread with summary (via outbox for sync). `summary_through` is
+		// the input-derived cursor timestamp, never the wall clock.
+		updateRow(
+			db,
+			"threads",
+			threadId,
+			{
+				summary,
+				summary_through: endCursor.createdAt,
+				summary_model_id: "default",
+				summary_coverage: JSON.stringify(coverage),
+			},
+			siteId,
+		);
+		failureContext = null;
 
 		// Extract key facts as memories by asking the LLM for a bullet-point list.
 		// Skip if seed facts already exist — regenerating them wastes LLM calls and
@@ -411,10 +641,22 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 			value: { summaryGenerated: summary.length > 0, memoriesExtracted: factLines.length },
 		};
 	} catch (error) {
-		return {
-			ok: false,
-			error: error instanceof Error ? error : new Error("Unknown error"),
-		};
+		const err = error instanceof Error ? error : new Error("Unknown error");
+		if (failureContext) {
+			try {
+				recordSummaryFailure(
+					db,
+					threadId,
+					siteId,
+					failureContext.prior,
+					failureContext.cursor,
+					err.message,
+				);
+			} catch {
+				// Recording is best-effort; the returned error still surfaces.
+			}
+		}
+		return { ok: false, error: err };
 	}
 }
 

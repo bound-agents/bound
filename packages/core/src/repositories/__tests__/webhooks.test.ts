@@ -368,6 +368,7 @@ describe("createWebhookBinding", () => {
 			summary_through: null,
 			summary_model_id: null,
 			extracted_through: null,
+			summary_coverage: null,
 			model_hint: "model",
 			created_at: thread.created_at,
 			last_message_at: thread.created_at,

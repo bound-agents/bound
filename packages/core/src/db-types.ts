@@ -360,6 +360,7 @@ export const BOUND_TABLE_COLUMNS = {
 		summary_through: "text?",
 		summary_model_id: "text?",
 		extracted_through: "text?",
+		summary_coverage: "text?",
 		created_at: "text",
 		last_message_at: "text",
 		modified_at: "text",

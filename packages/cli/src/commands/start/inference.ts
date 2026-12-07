@@ -1065,9 +1065,19 @@ export async function initInference(
 	if (modelRouter && modelRouter.listBackends().length > 0) {
 		const threadsNeedingSummary = appContext.db
 			.query(
+				// #480: recover absent, failed AND stale summaries — a non-null
+				// summary whose input cursor trails the thread's newest live row
+				// (or whose last attempt failed) is retried too. Absent first.
 				`SELECT t.id FROM threads t
-				 WHERE t.deleted = 0 AND t.summary IS NULL
+				 WHERE t.deleted = 0
 				 AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.deleted = 0 AND m.role = 'assistant')
+				 AND (
+				   t.summary IS NULL
+				   OR json_extract(t.summary_coverage, '$.status') = 'failed'
+				   OR t.summary_through IS NULL
+				   OR EXISTS (SELECT 1 FROM messages m2 WHERE m2.thread_id = t.id AND m2.deleted = 0 AND m2.created_at > t.summary_through)
+				 )
+				 ORDER BY (t.summary IS NULL) DESC, t.last_message_at DESC
 				 LIMIT 10`,
 			)
 			.all() as Array<{ id: string }>;
@@ -1080,8 +1090,17 @@ export async function initInference(
 			// concurrent requests that trigger rate-limiting at startup.
 			void runStartupSummaryRecovery(
 				threadsNeedingSummary.map(({ id }) => id),
-				(id) =>
-					extractSummaryAndMemories(appContext.db, id, modelRouter.getDefault(), appContext.siteId),
+				async (id) => {
+					// #480: surface returned failures so recovery counts them.
+					const result = await extractSummaryAndMemories(
+						appContext.db,
+						id,
+						modelRouter.getDefault(),
+						appContext.siteId,
+					);
+					if (!result.ok) throw result.error;
+					return result;
+				},
 				appContext.logger,
 			);
 		}

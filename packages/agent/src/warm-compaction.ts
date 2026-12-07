@@ -17,6 +17,7 @@
 
 import type { LLMMessage } from "@bound/llm";
 import { countContentTokens } from "@bound/shared";
+import { getMessageSourceId } from "./source-locator";
 
 /**
  * Strip thinking/redacted_thinking blocks from a tool_call message's content.
@@ -73,6 +74,8 @@ export function hasStrippableThinking(content: string): boolean {
  */
 const COLD_COMPACTION_THRESHOLD = 500;
 
+const WARM_STUB_PREFIX = "[Tool result truncated for inline display";
+
 /**
  * Default recent-window size for compaction, scaled to the backend's context
  * window. Roughly one preserved message per 2.5K tokens of window, clamped to
@@ -116,6 +119,11 @@ export interface CompactStoredMessagesOptions {
 	 * to gate Step 2 (thinking-strip).
 	 */
 	precomputedEstimate?: number;
+	/**
+	 * #482: thread scope for stub recovery queries. A stub always names the
+	 * thread; when the exact source row id is known it names that row too.
+	 */
+	threadId?: string;
 }
 
 export interface CompactStoredMessagesResult {
@@ -127,6 +135,10 @@ export interface CompactStoredMessagesResult {
 	 * budget without re-summing the whole array.
 	 */
 	tokensSaved: number;
+	/** #483: tool_results replaced by recovery stubs this pass. */
+	stubbedToolResults: number;
+	/** #483: tool_calls whose thinking blocks were stripped this pass. */
+	thinkingStripped: number;
 }
 
 /**
@@ -156,6 +168,8 @@ export function compactStoredMessagesInPlace(
 ): CompactStoredMessagesResult {
 	let compacted = false;
 	let tokensSaved = 0;
+	let stubbedToolResults = 0;
+	let thinkingStripped = 0;
 
 	// Anchor the compaction boundary to the index of the LAST user message.
 	// This is critical for prefix-cache stability: without it, the boundary
@@ -190,13 +204,22 @@ export function compactStoredMessagesInPlace(
 		if (msg.role !== "tool_result") continue;
 		if (typeof msg.content !== "string") continue;
 		if (msg.content.length <= COLD_COMPACTION_THRESHOLD) continue;
+		// Already a stub: never re-stub (idempotence keeps cached bytes stable).
+		if (msg.content.startsWith(WARM_STUB_PREFIX)) continue;
 		// Recovery requires tool_use_id. Without it the stub is a dead end.
 		if (!msg.tool_use_id) continue;
 
 		const beforeTokens = countContentTokens(msg.content);
 		const originalLength = msg.content.length;
-		msg.content = warmToolResultStub(msg.tool_use_id, originalLength, msg.content);
+		msg.content = warmToolResultStub(
+			msg.tool_use_id,
+			originalLength,
+			msg.content,
+			opts.threadId,
+			getMessageSourceId(msg),
+		);
 		tokensSaved += beforeTokens - countContentTokens(msg.content);
+		stubbedToolResults++;
 		compacted = true;
 	}
 
@@ -229,29 +252,43 @@ export function compactStoredMessagesInPlace(
 			const after = countContentTokens(msg.content);
 			estimate -= before - after;
 			tokensSaved += before - after;
+			thinkingStripped++;
 			compacted = true;
 		}
 	}
 
-	return { compacted, tokensSaved };
+	return { compacted, tokensSaved, stubbedToolResults, thinkingStripped };
 }
 
 /**
- * Stub format for compacted tool_results on the warm path. Mirrors the
- * cold-path stub but references `tool_use_id` instead of `messages.id`
- * because warm-path storage is `LLMMessage[]` which has no DB id. The agent
- * can recover full content with:
+ * Stub format for compacted tool_results on the warm path. Warm storage is
+ * `LLMMessage[]` (no DB id field), so the exact source row id comes from the
+ * source-locator registry when the message was projected from a row (#482).
+ * A `call_id` (persisted in `tool_name`) can repeat across turns, so:
  *
- *   query SELECT content FROM messages WHERE tool_name = '<tool_use_id>'
+ *   - known row id → `WHERE id = '<row id>'` (exact historical result);
+ *   - otherwise    → thread-scoped `tool_name` lookup listing every match by
+ *                    `created_at`, so the agent picks the historical row
+ *                    rather than silently getting the newest reuse.
  *
- * (`tool_name` is the column where tool_use_id is persisted for tool_result
- * rows — see context-assembly.ts comments around tool_use_id propagation.)
+ * Bodies page through `substr` (4,000 chars per page) so payloads beyond the
+ * query tool's output cap remain recoverable.
  *
- * Format is stable: same `(toolUseId, originalLength)` always produces the
- * same string. Includes a short preview of the original content to give
- * the model an at-a-glance reminder without paying for the full payload.
+ * Format is stable: same inputs always produce the same string, so repeated
+ * warm compaction never drifts the cached prefix. Includes a short preview of
+ * the original content as an at-a-glance reminder.
  */
-function warmToolResultStub(toolUseId: string, originalLength: number, original: string): string {
+function warmToolResultStub(
+	toolUseId: string,
+	originalLength: number,
+	original: string,
+	threadId: string | undefined,
+	sourceId: string | undefined,
+): string {
 	const preview = original.slice(0, 200).trimEnd();
-	return `[Tool result truncated for inline display — ${originalLength} chars stored. Full content: query SELECT content FROM messages WHERE tool_name='${toolUseId}']\n${preview}`;
+	const scope = threadId ? `thread_id = '${threadId}' AND ` : "";
+	const recovery = sourceId
+		? `query "SELECT substr(content, 1, 4000) FROM messages WHERE ${scope}id = '${sourceId}'"`
+		: `query "SELECT id, created_at, substr(content, 1, 4000) FROM messages WHERE ${scope}role = 'tool_result' AND tool_name = '${toolUseId}' ORDER BY created_at" (call ids can repeat across turns — pick the row matching this point in history)`;
+	return `${WARM_STUB_PREFIX} — ${originalLength} chars stored. Full content (page by advancing substr's start by 4000): ${recovery}]\n${preview}`;
 }

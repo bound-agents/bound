@@ -39,4 +39,8 @@
  * newest image is always admitted). Excess images degrade to a placeholder.
  */
 
-export { createInlineImageBudget, substituteUnsupportedBlocks } from "./substitute";
+export {
+	createInlineImageBudget,
+	type InlineImageBudget,
+	substituteUnsupportedBlocks,
+} from "./substitute";

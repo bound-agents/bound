@@ -64,13 +64,14 @@ export function findThreadSummaryStateById(
 ): {
 	summary: string | null;
 	summary_through: string | null;
+	summary_coverage: string | null;
 	last_message_at: string | null;
 } | null {
 	return getOne(
 		db,
 		queryBuilder
 			.selectFrom("threads")
-			.select(["summary", "summary_through", "last_message_at"])
+			.select(["summary", "summary_through", "summary_coverage", "last_message_at"])
 			.where("id", "=", id),
 	);
 }

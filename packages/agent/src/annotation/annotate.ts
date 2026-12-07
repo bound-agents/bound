@@ -176,6 +176,12 @@ export interface AnnotateMessagesParams {
 export interface AnnotatedMessagesWithTokens {
 	messages: LLMMessage[];
 	perMessageTokens: number[];
+	/**
+	 * Source locator per output message (same length/order as `messages`): the
+	 * input row's `id`, or null for injected markers with no source row. Lets
+	 * downstream reducers point each reduced line back at its retained row.
+	 */
+	sourceIds: Array<string | null>;
 }
 
 export function annotateMessages(params: AnnotateMessagesParams): LLMMessage[] {
@@ -187,6 +193,7 @@ export function annotateMessagesWithTokens(
 ): AnnotatedMessagesWithTokens {
 	const { messages, nowMs } = params;
 	const perMessageTokens: number[] = [];
+	const sourceIds: Array<string | null> = [];
 
 	// Build a map from tool_call message ID to its first tool_use_id,
 	// plus a set of all known tool_use_ids for tool_result resolution.
@@ -229,6 +236,7 @@ export function annotateMessagesWithTokens(
 					annotated.push({ role: "developer", content: switchContent });
 					// Injected marker — no source row identity; tiny, count live.
 					perMessageTokens.push(countContentTokens(switchContent));
+					sourceIds.push(null);
 					modelSwitchCount++;
 				}
 			}
@@ -317,7 +325,8 @@ export function annotateMessagesWithTokens(
 		// sees). Keyed by the source row's (id, modified_at) so it survives
 		// cross-thread content-cache churn and is computed once ever per message.
 		perMessageTokens.push(countContentTokensById(m.id, m.modified_at ?? "", annotatedContent));
+		sourceIds.push(m.id);
 	}
 
-	return { messages: annotated, perMessageTokens };
+	return { messages: annotated, perMessageTokens, sourceIds };
 }

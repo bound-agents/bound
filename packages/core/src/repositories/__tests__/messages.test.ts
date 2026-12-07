@@ -8,6 +8,7 @@ import {
 	countBackgroundToolCallsByThread,
 	countLiveAssistantMessagesByThread,
 	countLiveMessagesByThread,
+	countSummaryDeltaByThread,
 	findBackgroundAuxSeed,
 	findFirstLiveUserMessageByThreadSince,
 	findFirstMessageContentByThreadAndRole,
@@ -23,9 +24,9 @@ import {
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessageProjectionByThreadSince,
 	listLiveMessagesByThreadNewestFirst,
-	listMessageRoleContentByThreadSince,
 	listMessagesByThread,
 	listRecentLiveMessageContentByThread,
+	listSummaryDeltaByThread,
 } from "../messages";
 
 const SITE = "site-A";
@@ -243,20 +244,13 @@ describe("messages repository finders", () => {
 		});
 	});
 
-	describe("listMessageRoleContentByThreadSince (created_at > since; ignores deleted)", () => {
-		it("returns role+content strictly after the cutoff, including deleted rows", () => {
-			seed(db, {
-				id: "before",
-				role: "user",
-				content: "old",
-				created_at: "2026-01-01T00:00:01.000Z",
-			});
-			seed(db, {
-				id: "at",
-				role: "user",
-				content: "boundary",
-				created_at: "2026-01-01T00:00:02.000Z",
-			});
+	describe("listSummaryDeltaByThread / countSummaryDeltaByThread (#480 composite cursor)", () => {
+		const T = "2026-01-01T00:00:02.000Z";
+		beforeEach(() => {
+			seed(db, { id: "before", content: "old", created_at: "2026-01-01T00:00:01.000Z" });
+			seed(db, { id: "b-at", content: "boundary", created_at: T });
+			seed(db, { id: "a-at", content: "same-ts-earlier-id", created_at: T });
+			seed(db, { id: "c-at", content: "same-ts-later-id", created_at: T });
 			seed(db, {
 				id: "after",
 				role: "assistant",
@@ -264,19 +258,36 @@ describe("messages repository finders", () => {
 				created_at: "2026-01-01T00:00:03.000Z",
 			});
 			seed(db, {
-				id: "dead-after",
+				id: "dead",
 				role: "tool_call",
-				content: "deadnew",
+				content: "x",
 				created_at: "2026-01-01T00:00:04.000Z",
 			});
-			softDelete(db, "messages", "dead-after", SITE);
+			softDelete(db, "messages", "dead", SITE);
+			seed(db, { id: "other", thread_id: OTHER_THREAD, created_at: "2026-01-01T00:00:05.000Z" });
+		});
 
-			// strict > cutoff "...02" → excludes "at", includes after + dead-after
-			const rows = listMessageRoleContentByThreadSince(db, THREAD, "2026-01-01T00:00:02.000Z");
-			expect(rows).toEqual([
-				{ role: "assistant", content: "new" },
-				{ role: "tool_call", content: "deadnew" },
-			]);
+		it("null cursor reads the whole live thread ordered by (created_at, id)", () => {
+			const ids = listSummaryDeltaByThread(db, THREAD, null).map((r) => r.id);
+			expect(ids).toEqual(["before", "a-at", "b-at", "c-at", "after"]);
+			expect(countSummaryDeltaByThread(db, THREAD, null)).toBe(5);
+		});
+
+		it("equal-timestamp rows sorting after the cursor id are still delivered; deleted rows never are", () => {
+			const rows = listSummaryDeltaByThread(db, THREAD, { createdAt: T, id: "b-at" });
+			expect(rows.map((r) => r.id)).toEqual(["c-at", "after"]);
+			expect(rows[0]).toEqual({
+				id: "c-at",
+				role: "user",
+				content: "same-ts-later-id",
+				created_at: T,
+			});
+			expect(countSummaryDeltaByThread(db, THREAD, { createdAt: T, id: "b-at" })).toBe(2);
+		});
+
+		it("an empty-id legacy cursor admits every row sharing the watermark timestamp", () => {
+			const ids = listSummaryDeltaByThread(db, THREAD, { createdAt: T, id: "" }).map((r) => r.id);
+			expect(ids).toEqual(["a-at", "b-at", "c-at", "after"]);
 		});
 	});
 
