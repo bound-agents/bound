@@ -24,7 +24,7 @@ import { findFileIdContentDeletedByPath } from "@bound/core";
 import { OFFLOAD_UNAVAILABLE_PREFIX, parseOffloadPointer } from "@bound/shared";
 import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
 
-export type OffloadStatus = "available" | "deleted" | "missing";
+type OffloadStatus = "available" | "deleted" | "missing";
 
 export interface ResolvedOffload {
 	content: string;
@@ -32,7 +32,7 @@ export interface ResolvedOffload {
 }
 
 /** SQL route that pages an offloaded payload out of the synced file store. */
-export function offloadRecoveryQuery(filePath: string): string {
+function offloadRecoveryQuery(filePath: string): string {
 	return `query "SELECT length(content) AS chars, json_quote(substr(content, 1, 4000)) AS body_json FROM files WHERE path = '${filePath.replace(/'/g, "''")}' AND deleted = 0"`;
 }
 
