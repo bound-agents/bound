@@ -571,6 +571,41 @@ boundctl skill delete NAME [--reason TEXT]
 Import expects a directory containing `SKILL.md`. Delete removes the replicated skill and
 files and creates advisories for tasks that still reference it.
 
+### Manage memory
+
+```text
+boundctl memory list [--tier TIER] [--prefix PREFIX] [--search TEXT] [--limit N] [--agent NAME] [--url URL]
+boundctl memory search TEXT [--tier TIER] [--prefix PREFIX] [--limit N] [--agent NAME] [--url URL]
+boundctl memory get KEY [--agent NAME] [--url URL]
+boundctl memory set KEY [--tier TIER] [--file PATH] [--agent NAME] [--url URL]
+boundctl memory tier KEY TIER [--agent NAME] [--url URL]
+boundctl memory forget KEY [--agent NAME] [--url URL]
+boundctl memory forget --prefix PREFIX [--agent NAME] [--url URL]
+```
+
+These commands curate durable memory through the running daemon's web API (`--url`, default
+`http://localhost:3001`), and every change replicates across the cluster. Pass `--agent NAME` to
+target an active auxiliary agent's namespace; omit it for the main agent.
+
+| Command | Effect |
+| --- | --- |
+| `list` | List entries, filtered by `--tier` (`pinned`, `summary`, `default`, `detail`), literal key `--prefix`, or case-insensitive `--search` over key and value. `--limit` defaults to `100` (max `500`). |
+| `search` | Search keys and values for `TEXT`; accepts the same `--tier`, `--prefix`, `--limit`, and `--agent` filters as `list`. |
+| `get` | Print one entry's metadata, connected edges, and full value. |
+| `set` | Create or update an entry from `--file` or standard input (empty values are rejected). Without `--tier`, a new entry uses `default` and an existing entry keeps its current tier. |
+| `tier` | Promote or demote an existing entry without changing its value. |
+| `forget` | Soft-delete one entry by `KEY`, or every entry starting with `--prefix`, along with connected edges. Forgetting a `summary` entry returns its `detail` children to `default`. |
+
+Writes enforce the configured pinned count and size caps; demoting an existing pinned entry is
+always allowed.
+
+```bash
+boundctl memory list --tier pinned
+boundctl memory set rule:deploy --tier pinned --file rule.md
+boundctl memory tier rule:deploy default
+boundctl memory forget --prefix scratch:
+```
+
 ### Manage webhooks
 
 ```text

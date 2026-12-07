@@ -4,9 +4,9 @@ description: Look up the purpose, contents, and related documentation for each B
 ---
 
 The Bound web UI runs on the web server, which defaults to
-`http://localhost:3001`. Its top navigation has nine views: **System Map**, **Timetable**,
-**Network**, **Advisories**, **Files**, **Connections**, **Metrics**, **Persona**, and
-**Models**.
+`http://localhost:3001`. Its top navigation has ten views: **System Map**, **Timetable**,
+**Network**, **Advisories**, **Files**, **Connections**, **Metrics**, **Persona**, **Models**,
+and **Memory**.
 **Line** is the separate conversation view that opens on entering an individual thread.
 
 ## Line
@@ -168,3 +168,21 @@ Route health is reported by the host that serves each route and is display-only:
 **Related documentation:** [Inference and model routing](/bound/concepts/inference/) explains
 route ranking, health recovery, drains, stickiness, and refusal fallback. [State, consistency,
 and multi-host operation](/bound/concepts/sync/) explains cluster-wide state visibility.
+
+## Memory
+
+**Purpose:** Browse, search, edit, and organize durable memory entries and knowledge graph edges.
+
+**Contains:** A pinned-entry budget indicator, filter controls (text search, key prefix, tier,
+and namespace selector for the main agent or any active auxiliary agent), **New entry** creation,
+**Forget prefix** bulk deletion, and an entry detail pane.
+
+Selecting an entry shows its metadata, rendered Markdown value, and connected edges. Operators
+can edit the Markdown value, change the tier or use **Pin** and **Unpin**, delete the entry,
+follow connected entries, and add or remove typed edges. Writes enforce the configured pinned
+caps and synchronize across the cluster.
+
+**Related documentation:** [Memory and knowledge graph](/bound/concepts/memory/) explains tiers,
+budgets, and graph edges. [CLI and operations](/bound/operations/cli/#manage-memory) documents
+`boundctl memory`, and [HTTP API reference](/bound/reference/http-api/#memory) lists the memory
+endpoints.

@@ -123,7 +123,28 @@ Skill authoring limits:
 | `PATCH /api/connectors/bindings/:id` | Update a connector binding |
 | `DELETE /api/connectors/bindings/:id` | Detach a connector binding |
 
-## MCP, files, memory, persona, and status
+## Memory
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/memory/meta` | Read valid tiers, canonical edge relations, active auxiliary agent namespaces, and pinned-memory budget (`count`, `count_cap`, `size_cap`) |
+| `GET /api/memory/entries` | List memory entries; supports `tier`, `prefix`, `q`, `agent`, `limit` (default `100`, max `500`), and `offset` |
+| `GET /api/memory/entry` | Get one entry's body, metadata, and connected edges (`key` required; optional `agent`) |
+| `PUT /api/memory/entry` | Create or update an entry (`{ key, value?, tier?, agent? }`); returns `201` on creation and `200` on update |
+| `DELETE /api/memory/entry` | Soft-delete one entry and its connected edges (`key` required; optional `agent`) |
+| `POST /api/memory/forget` | Soft-delete every entry whose key starts with `prefix` (`{ prefix, agent? }`) |
+| `POST /api/memory/edges` | Connect two live entries (`{ source_key, target_key, relation, weight?, context?, agent? }`); returns `201` |
+| `DELETE /api/memory/edges` | Remove edges between `source_key` and `target_key` (optional `relation` and `agent`) |
+| `GET /api/memory/graph` | Read the main agent's memory knowledge graph |
+
+Notes on memory endpoints:
+
+- `GET` and `DELETE` endpoints pass keys as query parameters (`key`, `source_key`, `target_key`) because memory keys commonly contain `:` and `/`.
+- Pass `agent` (as a query parameter or JSON field) to target an active auxiliary agent's namespace; omit it for the main agent. An unknown agent returns `404`.
+- `PUT /api/memory/entry` requires a non-empty `value` when creating an entry and accepts `tier` alone to promote or demote an existing entry. Writes that exceed the configured pinned count or size cap return `409 Conflict`; demoting a pinned entry is always allowed.
+- `POST /api/memory/edges` requires a canonical relation and a `weight` between `0` and `10` (default `1`). Connecting a `summarizes` edge moves a `default` target to `detail`; removing the last incoming `summarizes` edge or forgetting the summary returns a `detail` target to `default`.
+
+## MCP, files, persona, and status
 
 | Method and path | Purpose |
 | --- | --- |
@@ -135,7 +156,6 @@ Skill authoring limits:
 | `GET /api/files` | List virtual filesystem entries |
 | `GET /api/files/download` | Download a virtual file |
 | `POST /api/files/upload` | Upload a virtual file |
-| `GET /api/memory/graph` | Read the memory knowledge graph |
 | `GET /api/agent-name` | Read the main agent's name as `{ agent_name, modified_at, max_length }`; `agent_name` is `null` when unset |
 | `POST /api/agent-name` | Set the main agent's name with `{ agent_name }`. The name is trimmed and capped at 64 characters without control characters; an invalid name returns `400`. `null` or an empty string clears it |
 | `GET /api/persona` | Read the cluster-wide persona |
