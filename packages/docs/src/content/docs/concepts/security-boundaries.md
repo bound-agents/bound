@@ -70,7 +70,7 @@ connected client filesystem supplied by a live terminal session.
 | --- | --- | --- |
 | Read a file | Reads database-backed virtual content | Reads through tools supplied by a connected terminal client, subject to that client process's OS permissions |
 | Write or edit a file | Changes virtual content persisted by Bound | Changes host content within the client's write boundary |
-| Run a shell command | Runs `bms_bash` inside an isolated Linux guest over the virtual filesystem, with no host disk or network access | Runs through the client under OS-level write confinement |
+| Run a shell command | Runs `bms_bash` inside an isolated Linux guest over the virtual filesystem, with no host disk access and direct network access unless jailed in `network.json` | Runs through the client under OS-level write confinement |
 | Continue on another turn | Persisted virtual files remain available | Requires an applicable client session and its tools |
 | Appear on another Bound host | Selected virtual file state can synchronize | Client files do not synchronize through Bound's file state |
 
@@ -84,9 +84,11 @@ directory layout, and its contents follow Bound's state model.
 
 The agent shell over this filesystem runs real Linux programs through
 [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
-Every `bms_bash` command runs in this isolated guest with no configuration required. The guest
-has no network access, and its CPU is emulated, so it runs on any host operating system and
-architecture.
+Every `bms_bash` command runs in this isolated guest with no configuration required. By
+default, the guest has direct network access through the host's sockets. Set `"jail": true` in
+[`network.json`](/bound/reference/configuration/#networkjs--networkjson) to boot the guest
+without a network device (loopback only). Its CPU is emulated, so it runs on any host
+operating system and architecture.
 
 The guest keeps the virtual `/home/user` and `/tmp` in sync with the agent virtual filesystem:
 files the agent wrote are visible to each command, and files a command changes persist like any

@@ -51,7 +51,7 @@ works there as well.
 |------|----------|---------|
 | [`allowlist.js` / `allowlist.json`](#allowlistjs--allowlistjson) | Yes | Who may talk to the agent |
 | [`model_backends.js` / `model_backends.json`](#model_backendsjs--model_backendsjson) | Yes | LLM backends, routing, pricing, caching |
-| [`network.js` / `network.json`](#networkjs--networkjson) | No | Outbound HTTP policy for sandbox execution |
+| [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and outbound HTTP policy |
 | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, etc.) |
 | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
 | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
@@ -258,14 +258,19 @@ For how a model hint resolves to a backend, see
 
 ## `network.js` / `network.json`
 
-Outbound HTTP policy for sandbox egress only. Bound's own provider, sync,
+Sandbox network jail and outbound HTTP policy. Bound's own provider, sync,
 platform, and MCP clients are unaffected.
 
-| Field | Type | Meaning |
-|-------|------|---------|
-| `allowedUrlPrefixes` | array&lt;string&gt; | URL prefixes the sandbox may fetch. |
-| `allowedMethods` | array&lt;string&gt; | HTTP methods permitted. |
-| `transform` | array&lt;{ url, headers }&gt; | Optional per-URL header injection (e.g. auth headers). `headers` is a string→string map. |
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `jail` | bool | `false` | When `true`, boots the `bms_bash` guest without a network device (loopback only). When `false` or omitted, the guest has direct network access through the host's sockets. |
+| `allowedUrlPrefixes` | array&lt;string&gt; | `[]` | URL prefixes the sandbox HTTP filter allows. Does not filter an unjailed `bms_bash` guest using direct network access. |
+| `allowedMethods` | array&lt;string&gt; | `[]` | HTTP methods permitted by the sandbox HTTP filter. Does not filter an unjailed `bms_bash` guest using direct network access. |
+| `transform` | array&lt;{ url, headers }&gt; | absent | Optional per-URL header injection (for example auth headers). `headers` is a string-to-string map. |
+
+Because `allowedUrlPrefixes` and `allowedMethods` default to `[]`, `{ "jail": true }` is a
+complete `network.json` file. If `network.json` is present at startup but fails validation,
+Bound fails closed and boots the `bms_bash` guest without network access.
 
 ---
 

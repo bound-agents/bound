@@ -34,12 +34,15 @@ Every state transition requires a note so later reviewers can see why the decisi
 
 ## Restrict sandbox HTTP egress
 
-`network.json` (or `network.js`) sets the outbound HTTP policy for sandbox execution only. Bound's own model provider, sync, platform connector, and MCP clients remain unaffected.
+`network.json` (or `network.js`) controls the `bms_bash` guest's network jail and outbound HTTP policy for sandbox execution only. Bound's own model provider, sync, platform connector, and MCP clients remain unaffected.
+
+By default, the `bms_bash` Linux guest has direct network access through the host's sockets. Allowlist rules (`allowedUrlPrefixes`, `allowedMethods`, and `transform`) do not filter an unjailed `bms_bash` guest using direct network access. To cut the guest off from the network (loopback only), set `"jail": true`.
 
 1. Create or edit `network.json` in your Bound configuration directory:
 
    ```json
    {
+     "jail": true,
      "allowedUrlPrefixes": [
        "https://api.github.com/",
        "https://status.example.com/"
@@ -56,17 +59,20 @@ Every state transition requires a note so later reviewers can see why the decisi
    }
    ```
 
-   - `allowedUrlPrefixes` lists the URL prefixes the sandbox may fetch. Requests to any other URL are blocked.
-   - `allowedMethods` lists the HTTP methods permitted for matching requests.
+   - `jail` (optional, default `false`) boots the `bms_bash` guest without a network device when set to `true`. Because `allowedUrlPrefixes` and `allowedMethods` are optional and default to `[]`, `{ "jail": true }` is a complete configuration file on its own.
+   - `allowedUrlPrefixes` (optional, default `[]`) lists the URL prefixes the sandbox HTTP filter allows.
+   - `allowedMethods` (optional, default `[]`) lists the HTTP methods permitted for matching requests.
    - `transform` injects headers for matching URL prefixes so credentials stay in host environment variables rather than agent prompts or tool arguments.
 
    To share constants or build rules programmatically, write `network.js` instead; Bound selects `.js` over `.json` when both exist and expands `${ENV_VAR}` references in string values.
 
-2. Reload the network policy without restarting Bound:
+2. Reload the network policy without restarting Bound (macOS and Linux):
 
    ```bash
    boundctl config reload network
    ```
+
+   `boundctl config reload network` validates the file and sends `SIGHUP` to the running daemon, which reloads all hot-reloadable configs. When `jail` changes, Bound stops any warm `bms_bash` guest booted under the previous policy after its running command finishes so the next command boots under the new policy. A file that fails to load keeps the previous active policy on reload (at startup, an invalid `network.json` fails closed with the guest jailed). On Windows, `SIGHUP` is unavailable; run `bound service restart` instead.
 
 See the [`network.js` / `network.json` reference](/bound/reference/configuration/#networkjs--networkjson) for field details.
 
