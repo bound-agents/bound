@@ -1274,15 +1274,20 @@ describe("image content blocks", () => {
 		expect(lastFrame() ?? "").toContain("[image]");
 	});
 
-	it("prefers the graphics escape over half-blocks when a payload is cached", async () => {
+	it("renders half-blocks, never a graphics escape, without inline image markers", async () => {
 		const { storeImagePreview, storeImageGraphics, clearImagePreviews } =
 			await import("../tui/util/image-preview");
 		clearImagePreviews();
-		// Both representations cached for the same hash: half-block lines AND a
-		// graphics escape. Graphics must win.
+		// Embedded renders (inspector panes) never place images out of band, so
+		// a cached graphics payload must not leak into the rendered text.
 		storeImagePreview("beef1234", ["HALFBLOCK-ROW"]);
-		const sentinel = "<<KITTY-ESCAPE-SENTINEL>>";
-		storeImageGraphics("beef1234", { escape: sentinel, rows: 4, cols: 20 });
+		storeImageGraphics("beef1234", {
+			protocol: "kitty",
+			pngBase64: "<<PNG-SENTINEL>>",
+			byteLength: 16,
+			rows: 4,
+			cols: 20,
+		});
 		const message = messageFixture({
 			id: "msg-img",
 			role: "user",
@@ -1298,10 +1303,8 @@ describe("image content blocks", () => {
 			React.createElement(MessageBlock, { message, terminalColumns: 80 }),
 		);
 		const frame = lastFrame() ?? "";
-		// Graphics escape present; half-block row suppressed.
-		expect(frame).toContain(sentinel);
-		expect(frame).not.toContain("HALFBLOCK-ROW");
-		// Caption still rides underneath.
+		expect(frame).not.toContain("<<PNG-SENTINEL>>");
+		expect(frame).toContain("HALFBLOCK-ROW");
 		expect(frame).toContain("[pasted image 800×600]");
 		clearImagePreviews();
 	});

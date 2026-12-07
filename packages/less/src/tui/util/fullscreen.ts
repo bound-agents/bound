@@ -1,10 +1,9 @@
 /**
- * Opt-in fullscreen mode (`boundless --fullscreen`, #322): terminal-mode
- * control, SGR mouse parsing, scroll keybinds, and the exit summary.
+ * Fullscreen TUI (#322): terminal-mode control, SGR mouse parsing, scroll
+ * keybinds, and the exit summary.
  *
- * The default TUI writes committed history into the terminal's native
- * scrollback through Ink's `<Static>`. Fullscreen instead switches to the
- * alternate screen and owns scrolling itself: the transcript renders into an
+ * boundless switches to the alternate screen and owns scrolling itself: the
+ * transcript renders into an
  * app-managed viewport (see viewport.ts) that the mouse wheel and a small set
  * of keybinds move. Everything here is pure or takes an injected writer so it
  * unit-tests without a terminal.
@@ -238,7 +237,7 @@ export function formatFullscreenExitSummary(
 	const agentLine = lastAssistant ? firstLine(extractFullText(lastAssistant)) : "";
 	if (userLine) lines.push(`  last you:   ${userLine}`);
 	if (agentLine) lines.push(`  last agent: ${agentLine}`);
-	lines.push(`  resume: boundless --attach ${threadId} --fullscreen`);
+	lines.push(`  resume: boundless --attach ${threadId}`);
 	return `${lines.join("\n")}\n`;
 }
 

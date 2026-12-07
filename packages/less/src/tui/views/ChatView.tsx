@@ -2,16 +2,7 @@ import type { BoundClient, ChildThreadSummary, ConnectionState } from "@bound/cl
 import type { ContentBlock } from "@bound/llm";
 import { type Message, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
-import {
-	Box,
-	type DOMElement,
-	type Key,
-	Static,
-	Text,
-	useBoxMetrics,
-	useInput,
-	useStdout,
-} from "ink";
+import { Box, type DOMElement, type Key, Text, useBoxMetrics, useInput, useStdout } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -29,9 +20,7 @@ import {
 	ActionBar,
 	Banner,
 	computeStdoutRowBudget,
-	computeYardRegionBudget,
 	MessageBlock,
-	partitionLiveYards,
 	SessionHeader,
 	Spinner,
 	StatusBar,
@@ -71,6 +60,7 @@ import {
 import {
 	createFullscreenImageManager,
 	type FullscreenImageManager,
+	itermFrameOverlay,
 	lookupFullscreenImage,
 	prepareViewportLines,
 	visibleImagePlacements,
@@ -101,6 +91,7 @@ import {
 	selectionRangeOnLine,
 	viewportCellToPoint,
 } from "../util/fullscreen-selection";
+import { setFullscreenFrameOverlay } from "../util/fullscreen-stdout";
 import { buildFullscreenTranscriptItems } from "../util/fullscreen-transcript";
 import { renderHalfBlocks } from "../util/half-blocks";
 import {
@@ -110,15 +101,8 @@ import {
 	storeImagePreview,
 } from "../util/image-preview";
 import { extractFullText } from "../util/message-text";
-import { decodePng } from "../util/png";
-import { createResizeRedrawHandler } from "../util/resizeRedraw";
-import {
-	detectGraphicsProtocol,
-	encodeItermImage,
-	encodeKittyImage,
-	fitCellBox,
-	graphicsCursorMode,
-} from "../util/terminal-graphics";
+import { decodePng, fitPngToByteBudget } from "../util/png";
+import { detectGraphicsProtocol, fitCellBox } from "../util/terminal-graphics";
 import {
 	buildToolResultMetaMap,
 	buildTranscriptMargins,
@@ -224,42 +208,20 @@ export function suggestSlashCommand(command: string): string | null {
 }
 
 /**
- * Discriminated-union item for the session-log Static.
- *
- * Ink's <Static> officially supports only one instance per render tree, so we
- * can't render the splash header in a separate Static above the message log.
- * Instead, we prepend a stable splash sentinel to the messages array; the
- * children renderer discriminates on `kind` and dispatches to the right
- * component. Static tracks its high-water mark internally and only renders
- * items at indices >= that mark, so the sentinel commits exactly once at
- * session start and the messages append in order behind it.
+ * Stable cache identity for the session header's transcript source: the
+ * line cache reuses an item's wrapped lines while its reference holds.
  */
-type SplashItem = { kind: "splash" };
-type MessageItem = { kind: "message"; msg: Message };
-type YardItem = { kind: "yard"; msgId: string; snapshot: YardTreeSnapshot };
-type StaticItem = SplashItem | MessageItem | YardItem;
+const SPLASH_ITEM = { kind: "splash" } as const;
 
 /**
- * Module-scoped sentinel so its identity is stable across renders. The Static
- * high-water-mark contract doesn't actually require this (items < mark aren't
- * re-rendered regardless of identity), but a stable reference is the cheapest
- * way to make the invariant obvious to anyone reading the file.
- */
-const SPLASH_ITEM: SplashItem = { kind: "splash" };
-
-/**
- * Split the message list into the committed history (everything Ink's <Static>
- * may safely render once and forget) and the single optimistic "sending…"
- * placeholder, if present.
+ * Split the message list into the committed history and the single
+ * optimistic "sending…" placeholder, if present.
  *
- * #134: the placeholder MUST NOT enter the <Static> stream. <Static> commits
- * each index exactly once and never repaints it, so the in-place reconciliation
- * in useMessages (placeholder → real message at the same array slot) updates the
- * data model but leaves the grey line frozen in the terminal's scrollback. By
- * keeping the placeholder out of `committed` and rendering it in the redrawn
- * dynamic area instead, the reconciliation removes it cleanly and the real user
- * message lands at a fresh Static index that renders correctly. Only one send is
- * ever in flight in boundless, so there is at most one placeholder.
+ * #134: the placeholder renders as the trailing `live:pending` viewport item,
+ * not inside the committed history, so the in-place reconciliation in
+ * useMessages (placeholder → real message at the same array slot) replaces it
+ * instead of leaving a stale grey copy behind. Only one send is ever in
+ * flight in boundless, so there is at most one placeholder.
  */
 export function partitionPendingMessage(messages: Message[]): {
 	committed: Message[];
@@ -326,10 +288,8 @@ export interface ChatViewProps {
 	connectionState: ConnectionState;
 	cwd: string;
 	/**
-	 * Short git SHA of the running build, surfaced in the session-log splash
-	 * header. Plumbed from boundless.tsx → App → here so the header renders
-	 * once at the top of <Static> and scrolls into the terminal's native
-	 * scrollback alongside the rest of the session log.
+	 * Short git SHA of the running build, shown in the session header at the
+	 * top of the transcript. Plumbed from boundless.tsx → App → here.
 	 */
 	commitHash: string;
 	messages: Message[];
@@ -368,11 +328,9 @@ export interface ChatViewProps {
 	onBannerDismiss: () => void;
 	onSendMessage: (message: string | ContentBlock[]) => void;
 	/**
-	 * When false, the dynamic interactive area (input, status bar, action bar,
-	 * banners) is suppressed while `<Static>` remains mounted. This preserves
-	 * the Static high-water mark across view transitions (e.g. opening the
-	 * model/thread picker) so the splash header does not re-render on return.
-	 * Defaults to true.
+	 * When false, ChatView yields the screen to the picker / MCP / inspector
+	 * view App renders below it, keeping its viewport state mounted for the
+	 * return. Defaults to true.
 	 */
 	active?: boolean;
 	/**
@@ -395,13 +353,6 @@ export interface ChatViewProps {
 	 */
 	sandboxAvailable?: boolean | null;
 	/**
-	 * Opt-in fullscreen mode (`boundless --fullscreen`, #322). Replaces
-	 * `<Static>` scrollback with an app-owned viewport scrolled by mouse wheel
-	 * and keybinds, and renders live Yard cards inline at their run-start
-	 * position (#314). Defaults to false: the normal transcript is untouched.
-	 */
-	fullscreen?: boolean;
-	/**
 	 * Clipboard writer for fullscreen drag-to-copy and Alt+y (#395). Defaults
 	 * to OSC 52 plus the native clipboard command; tests inject a fake.
 	 */
@@ -421,10 +372,11 @@ const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
 /** How long a fullscreen copy confirmation stays in the activity row. */
 const COPY_NOTICE_MS = 2_500;
 /**
- * Rows the default layout keeps free below the live streaming output (#409):
- * input box, status bar, action bar, spinner, and margins.
+ * Raw byte budget for an iTerm2 image payload. iTerm2 has no upload-by-id,
+ * so a visible image is re-sent with every frame (see fullscreen-stdout.ts);
+ * larger pastes are downscaled to keep a spinner tick cheap.
  */
-const STREAMING_OUTPUT_CHROME_ROWS = 12;
+const ITERM_FRAME_IMAGE_BYTES = 96 * 1024;
 
 /** Focus-stack id of the Yard/aux inspector pane (#417). */
 const INSPECTOR_LAYER = "inspector";
@@ -443,12 +395,9 @@ function lastAssistantText(messages: readonly Message[]): string {
 type SearchState = { query: string; active: number };
 
 /**
- * ChatView: Main conversation view with message history, text input, and status bar.
- *
- * Uses Ink's <Static> component to render messages into the terminal's native
- * scrollback buffer. Messages are written once and never redrawn, so native
- * terminal scroll and text selection work naturally. The dynamic area below
- * (input, status, tool cards) is redrawn by Ink as needed.
+ * ChatView: the conversation screen (#322). The transcript renders into an
+ * app-owned viewport on the alternate screen, scrolled by the mouse wheel and
+ * keybinds; banners, input, and status sit in the chrome below it.
  */
 export function ChatView({
 	client,
@@ -482,7 +431,6 @@ export function ChatView({
 	sandbox = DISABLED_SANDBOX,
 	sandboxOverrides: providedSandboxOverrides,
 	sandboxAvailable = null,
-	fullscreen = false,
 	clipboard = copyToClipboard,
 }: ChatViewProps): React.ReactElement {
 	// Renders that don't wire the store (tests, embedded views) get a private one.
@@ -558,27 +506,6 @@ export function ChatView({
 	// (spoke-local /api/metrics over the synced turns table).
 	const hud = useSessionHud(client, threadId);
 	const { stdout } = useStdout();
-	// Repaint nonce: bumped on a width change to force <Static> to remount and
-	// re-emit every committed item at the new width. See resizeRedraw.ts for the
-	// full rationale (log-update erases the stale frame by logical line count, so
-	// a narrower terminal strands the top of the old input box as junk).
-	const [redrawNonce, setRedrawNonce] = useState(0);
-	useEffect(() => {
-		// Fullscreen owns its own viewport: no scrollback to wipe, no <Static> to
-		// remount. The viewport re-wraps from React state on resize instead.
-		if (!stdout || fullscreen) return;
-		const handler = createResizeRedrawHandler({
-			initialColumns: (stdout as { columns?: number }).columns ?? 80,
-			write: (data) => stdout.write(data),
-			redraw: () => setRedrawNonce((n) => n + 1),
-		});
-		const onResize = () => handler.onResize((stdout as { columns?: number }).columns ?? 80);
-		stdout.on("resize", onResize);
-		return () => {
-			stdout.off("resize", onResize);
-			handler.dispose();
-		};
-	}, [stdout, fullscreen]);
 	// Per-tool_result metadata (file_path for syntax highlighting +
 	// isLastInGroup for parallel-call group margin collapsing). Memoized
 	// over the messages array so we walk it only when new messages arrive,
@@ -589,8 +516,8 @@ export function ChatView({
 	// dim after the `agent` header. Same memoization rationale as the meta map.
 	const turnActivity = useMemo(() => buildTurnActivityMap(messages), [messages]);
 
-	// Split off the optimistic "sending…" placeholder: it renders in the
-	// dynamic area below, NOT in <Static>. See partitionPendingMessage / #134.
+	// Split off the optimistic "sending…" placeholder: it renders as the live
+	// tail item. See partitionPendingMessage / #134.
 	const { committed, pending } = useMemo(() => partitionPendingMessage(messages), [messages]);
 
 	// Prior user submissions for ↑/↓ recall, oldest → newest. Includes the
@@ -617,36 +544,8 @@ export function ChatView({
 		[committed, toolResultMeta],
 	);
 
-	// Static items: discriminated union of [splash header sentinel, ...committed].
-	// Ink's <Static> tracks rendered indices internally and only renders items at
-	// indices >= its high-water mark on each update. Putting the splash sentinel
-	// at index 0 lets it commit once at session start and scroll into the
-	// terminal's native scrollback alongside the message log, exactly matching
-	// the desired behavior. Committed messages always append at the tail, so the
-	// appended-only invariant holds. The pending placeholder is deliberately
-	// excluded — Static can never repaint an in-place reconciliation (#134).
-	const staticItems = useMemo<StaticItem[]>(() => {
-		const completedByCall = new Map(
-			yardExecutions.completed
-				.filter((tree): tree is YardTreeSnapshot & { toolCallId: string } =>
-					Boolean(tree.toolCallId),
-				)
-				.map((tree) => [tree.toolCallId, tree]),
-		);
-		return [
-			SPLASH_ITEM,
-			...committed.map((msg): StaticItem => {
-				const snapshot =
-					msg.role === "tool_result" && msg.tool_name
-						? completedByCall.get(msg.tool_name)
-						: undefined;
-				return snapshot ? { kind: "yard", msgId: msg.id, snapshot } : { kind: "message", msg };
-			}),
-		];
-	}, [committed, yardExecutions.completed]);
-
-	// Fullscreen renders in-flight tool cards and streaming tool inputs inside
-	// the viewport (#396) through renderToString, which snapshots their elapsed
+	// In-flight tool cards and streaming tool inputs render inside the
+	// viewport (#396) through renderToString, which snapshots their elapsed
 	// counters and spinner frames. An 80ms tick (matching Spinner's
 	// FRAME_INTERVAL_MS) keeps their braille spinners animating at the same
 	// cadence as the bottom activity spinner, and a ref tracks each streaming
@@ -662,25 +561,23 @@ export function ChatView({
 		if (!activeInputIds.has(id)) streamingStartTimesRef.current.delete(id);
 	}
 	const [liveTick, setLiveTick] = useState(0);
-	const hasLiveTools =
-		fullscreen && (visibleInFlight.length > 0 || visibleStreamingInputs.length > 0);
+	const hasLiveTools = visibleInFlight.length > 0 || visibleStreamingInputs.length > 0;
 	useEffect(() => {
 		if (!hasLiveTools) return;
 		const timer = setInterval(() => setLiveTick((n) => n + 1), 80);
 		return () => clearInterval(timer);
 	}, [hasLiveTools]);
 
-	// ── Fullscreen (#322) ────────────────────────────────────────────────
+	// ── Viewport transcript (#322) ─────────────────────────────────────────
 	// Ordered transcript with live AND completed Yard cards interleaved at
 	// their run-start position (#314), flattened to wrapped lines for the
-	// app-owned viewport. Empty (and free) in the default mode.
+	// app-owned viewport.
 	// The 1-column scrollbar (#398) narrows the transcript by one column while
 	// it shows. It shows once the transcript (rendered at the current width)
 	// outgrows the viewport; the flip is stable because narrowing only adds lines.
 	const [scrollbarShown, setScrollbarShown] = useState(false);
-	const transcriptColumns = Math.max(1, termColumns - (fullscreen && scrollbarShown ? 1 : 0));
+	const transcriptColumns = Math.max(1, termColumns - (scrollbarShown ? 1 : 0));
 	const fullscreenSources = useMemo<TranscriptLineSource[]>(() => {
-		if (!fullscreen) return [];
 		const items = buildFullscreenTranscriptItems(
 			committed,
 			yardExecutions.live,
@@ -836,7 +733,6 @@ export function ChatView({
 		}
 		return sources;
 	}, [
-		fullscreen,
 		committed,
 		pending,
 		visibleStreamingInputs,
@@ -863,7 +759,6 @@ export function ChatView({
 	// crashes when called from inside this root's render or commit. Deferring
 	// to a macrotask runs it outside both; the cache keeps it to changed items.
 	useEffect(() => {
-		if (!fullscreen) return;
 		const timer = setTimeout(() => {
 			const lines = buildTranscriptLines(
 				fullscreenSources,
@@ -875,7 +770,7 @@ export function ChatView({
 			setFullscreenLines(prepareViewportLines(lines));
 		}, 0);
 		return () => clearTimeout(timer);
-	}, [fullscreen, fullscreenSources, transcriptColumns]);
+	}, [fullscreenSources, transcriptColumns]);
 	const [viewport, setViewport] = useState<ViewportState>(PINNED_VIEWPORT);
 	const chromeRef = useRef<DOMElement>(null);
 	const chromeMetrics = useBoxMetrics(chromeRef);
@@ -886,47 +781,9 @@ export function ChatView({
 	const viewportHeight = Math.max(1, frameRows - chromeRows);
 	const fullscreenLineCount = fullscreenLines.length;
 	useEffect(() => {
-		if (!fullscreen) return;
 		setScrollbarShown(fullscreenLineCount > viewportHeight);
-	}, [fullscreen, fullscreenLineCount, viewportHeight]);
-	const viewportTop = fullscreen
-		? resolveViewportTop(viewport, fullscreenLines, viewportHeight)
-		: 0;
-	// Inline kitty images (#400): placed out of band at their line's current
-	// viewport row, re-placed on scroll/re-wrap, deleted when they leave the
-	// window or the viewport is hidden. ChatView remounts per thread (and
-	// `/clear` starts a new thread), so the unmount reset also covers thread
-	// switches and fullscreen exit.
-	const imageManagerRef = useRef<FullscreenImageManager | null>(null);
-	useEffect(() => {
-		if (!fullscreen || !stdout) return;
-		imageManagerRef.current ??= createFullscreenImageManager();
-		const manager = imageManagerRef.current;
-		const ops = active
-			? manager.sync(
-					visibleImagePlacements(
-						fullscreenLines,
-						viewportTop,
-						viewportHeight,
-						lookupFullscreenImage,
-					),
-					lookupFullscreenImage,
-				)
-			: manager.hide();
-		writeSynchronized(stdout, ops);
-	}, [fullscreen, stdout, active, fullscreenLines, viewportTop, viewportHeight]);
-	useEffect(() => {
-		if (!fullscreen || !stdout) return;
-		return () => {
-			const manager = imageManagerRef.current;
-			if (!manager) return;
-			try {
-				writeSynchronized(stdout, manager.reset());
-			} catch {
-				// Stream already closed during shutdown.
-			}
-		};
-	}, [fullscreen, stdout]);
+	}, [fullscreenLineCount, viewportHeight]);
+	const viewportTop = resolveViewportTop(viewport, fullscreenLines, viewportHeight);
 	const fullscreenLinesRef = useRef(fullscreenLines);
 	fullscreenLinesRef.current = fullscreenLines;
 	const viewportHeightRef = useRef(viewportHeight);
@@ -935,7 +792,6 @@ export function ChatView({
 	viewportRef.current = viewport;
 	const rawTextByItem = useMemo(() => {
 		const map = new Map<string, string>();
-		if (!fullscreen) return map;
 		for (const msg of committed) {
 			if (msg.role === "user" || msg.role === "assistant" || msg.role === "alert") {
 				const raw = extractFullText(msg);
@@ -947,7 +803,7 @@ export function ChatView({
 			if (raw.length > 0) map.set("live:pending", raw);
 		}
 		return map;
-	}, [fullscreen, committed, pending]);
+	}, [committed, pending]);
 	const rawTextByItemRef = useRef(rawTextByItem);
 	rawTextByItemRef.current = rawTextByItem;
 	const committedRef = useRef(committed);
@@ -999,8 +855,8 @@ export function ChatView({
 	}, []);
 	const searchQuery = search?.query ?? "";
 	const searchMatches = useMemo(
-		() => (fullscreen && searchQuery ? findSearchMatches(fullscreenLines, searchQuery) : []),
-		[fullscreen, fullscreenLines, searchQuery],
+		() => (searchQuery ? findSearchMatches(fullscreenLines, searchQuery) : []),
+		[fullscreenLines, searchQuery],
 	);
 	const matchesByLine = useMemo(() => groupMatchesByLine(searchMatches), [searchMatches]);
 	const activeMatch =
@@ -1015,7 +871,52 @@ export function ChatView({
 	// handlers below stand down.
 	const [focusStack, setFocusStack] = useState<FocusStack>(BASE_FOCUS);
 	const [inspectorKey, setInspectorKey] = useState<string | null>(null);
-	const inspectorOpen = fullscreen && focusOwner(focusStack) === INSPECTOR_LAYER;
+	const inspectorOpen = focusOwner(focusStack) === INSPECTOR_LAYER;
+	// Inline images (#400): kitty images are placed out of band by id; iTerm2
+	// images are re-drawn inside every Ink frame through the stdout proxy's
+	// frame overlay (fullscreen-stdout.ts). Both draw only while the transcript
+	// is on screen: behind a picker or the inspector pane the kitty placements
+	// are deleted and the overlay goes empty. ChatView remounts per thread (and
+	// `/clear` starts a new thread), so the unmount reset also covers thread
+	// switches and exit.
+	const imagePlacements = useMemo(
+		() =>
+			active && !inspectorOpen
+				? visibleImagePlacements(
+						fullscreenLines,
+						viewportTop,
+						viewportHeight,
+						lookupFullscreenImage,
+					)
+				: [],
+		[active, inspectorOpen, fullscreenLines, viewportTop, viewportHeight],
+	);
+	const imagePlacementsRef = useRef(imagePlacements);
+	imagePlacementsRef.current = imagePlacements;
+	const imageManagerRef = useRef<FullscreenImageManager | null>(null);
+	useEffect(() => {
+		if (!stdout) return;
+		imageManagerRef.current ??= createFullscreenImageManager();
+		writeSynchronized(stdout, imageManagerRef.current.sync(imagePlacements, lookupFullscreenImage));
+	}, [stdout, imagePlacements]);
+	useEffect(() => {
+		setFullscreenFrameOverlay(() =>
+			itermFrameOverlay(imagePlacementsRef.current, lookupFullscreenImage),
+		);
+		return () => setFullscreenFrameOverlay(null);
+	}, []);
+	useEffect(() => {
+		if (!stdout) return;
+		return () => {
+			const manager = imageManagerRef.current;
+			if (!manager) return;
+			try {
+				writeSynchronized(stdout, manager.reset());
+			} catch {
+				// Stream already closed during shutdown.
+			}
+		};
+	}, [stdout]);
 	const openInspector = useCallback((initialKey: string | null) => {
 		setInspectorKey(initialKey);
 		setFocusStack((stack) => pushFocus(stack, INSPECTOR_LAYER));
@@ -1206,9 +1107,9 @@ export function ChatView({
 	// Mouse (primary scroll + drag-to-select): reports arrive from the
 	// fullscreen stdin proxy, never through useInput (Ink drops key-less CSI).
 	useEffect(() => {
-		if (!fullscreen || !active || inspectorOpen) return;
+		if (!active || inspectorOpen) return;
 		return onFullscreenMouse(handleMouseEvents);
-	}, [fullscreen, active, inspectorOpen, handleMouseEvents]);
+	}, [active, inspectorOpen, handleMouseEvents]);
 	useInput(
 		(input, key) => {
 			const lines = fullscreenLinesRef.current;
@@ -1238,7 +1139,7 @@ export function ChatView({
 			const action = classifyScrollKey(input, key);
 			if (action) setViewport((v) => applyScrollAction(v, action, lines, height));
 		},
-		{ isActive: fullscreen && active && !inspectorOpen },
+		{ isActive: active && !inspectorOpen },
 	);
 	// Account for the rounded input frame: 2 cols of border + 2 cols of
 	// paddingX={1} + 2 cols of "❯ " prompt = 6 cols of chrome around the
@@ -1359,10 +1260,8 @@ export function ChatView({
 		setShowHelp(false);
 		setSandboxNotice(null);
 		// Sending re-follows the bottom so the reply streams into view.
-		if (fullscreen) {
-			setViewport(PINNED_VIEWPORT);
-			setSelection(null);
-		}
+		setViewport(PINNED_VIEWPORT);
+		setSelection(null);
 
 		if (input.startsWith("/")) {
 			const parts = input.slice(1).split(" ");
@@ -1449,9 +1348,9 @@ export function ChatView({
 	/**
 	 * Ctrl+V: read an image off the OS clipboard and stage it. Everything the
 	 * committed render needs is prepared HERE, while the bytes are in hand —
-	 * the half-block preview parks in the session cache under the content
-	 * hash stamped into the block's description (which survives the server's
-	 * base64→file_ref rewrite), so no async work ever runs against <Static>.
+	 * the previews park in the session cache under the content hash stamped
+	 * into the block's description (which survives the server's base64→file_ref
+	 * rewrite), so rendering never waits on a fetch.
 	 */
 	const handlePasteImage = useCallback(() => {
 		void (async () => {
@@ -1476,27 +1375,26 @@ export function ChatView({
 			const height = decoded?.height ?? 0;
 			const base64 = Buffer.from(img.bytes).toString("base64");
 			// Progressive enhancement: if the terminal speaks a graphics protocol,
-			// encode the real image ONCE, here, and park it beside the half-block
-			// preview. The committed render prefers it; terminals without a
-			// protocol never get a payload and fall back to half-blocks. Graphics
-			// live ONLY in the <Static> transcript (see terminal-graphics.ts).
+			// park the real image beside the half-block preview. The viewport
+			// prefers it; terminals without a protocol fall back to half-blocks.
+			// kitty uploads the bytes once by id; iTerm2 re-draws them with every
+			// frame, so its payload is fitted under a byte budget first.
 			const protocol = decoded ? detectGraphicsProtocol() : null;
 			if (decoded && protocol) {
 				const box = fitCellBox(width, height, Math.min(80, Math.max(20, termColumns - 4)), 24);
-				const mode = graphicsCursorMode(protocol);
-				const graphicsEscape =
-					protocol === "kitty"
-						? encodeKittyImage(base64, box, mode)
-						: encodeItermImage(base64, box, img.bytes.byteLength, mode);
-				storeImageGraphics(hash, {
-					escape: graphicsEscape,
-					rows: box.rows,
-					cols: box.cols,
-					mode,
-					protocol,
-					// Fullscreen (#400) re-places kitty images by id, so it needs the bytes.
-					...(protocol === "kitty" ? { pngBase64: base64 } : {}),
-				});
+				const payload =
+					protocol === "iterm2"
+						? (fitPngToByteBudget(img.bytes, ITERM_FRAME_IMAGE_BYTES)?.bytes ?? null)
+						: img.bytes;
+				if (payload) {
+					storeImageGraphics(hash, {
+						protocol,
+						pngBase64: payload === img.bytes ? base64 : Buffer.from(payload).toString("base64"),
+						byteLength: payload.byteLength,
+						rows: box.rows,
+						cols: box.cols,
+					});
+				}
 			}
 			const block: ContentBlock = {
 				type: "image",
@@ -1518,51 +1416,10 @@ export function ChatView({
 		})();
 	}, [termColumns]);
 
-	// The dynamic area: live Yard cards (default mode only), banners, in-flight
-	// tools, spinner, input, status. Shared by both layouts.
+	// Chrome under the viewport: banners, help, notices, staged images,
+	// input, status.
 	const dynamicArea = (
 		<>
-			{/* A compact read/search run carries no bottom margin (its rows
-					    stack); supply the turn-separating gap before the dynamic area. */}
-			{!fullscreen && layout.endsInCompactRun && <Box height={1} />}
-			{/* Fullscreen renders live Yard cards inline in the transcript (#314). */}
-			{!fullscreen &&
-				(() => {
-					// #263: N concurrent live Yard cards, each clamped only
-					// individually, jointly exceeded termRows and Ink reflowed
-					// the dynamic region every frame. Compute one shared row
-					// budget for the whole dynamic Yard region (cards + the
-					// thinking/aux indicator line that shares it) and collapse
-					// the overflow: render the newest cards fully while they fit
-					// (each still individually clamped by maxGraphRows) and fold
-					// the remainder into one "+N more running" line. A single live
-					// Yard is unchanged — it always fits and keeps its budget.
-					const indicatorRows = liveYard && visibleInFlight.length === 0 ? 1 : 0;
-					const { visible, collapsedCount, maxGraphRows } = partitionLiveYards(
-						yardExecutions.live,
-						indicatorRows,
-						computeYardRegionBudget(termRows),
-					);
-					return (
-						<>
-							{visible.map((tree) => (
-								<Box key={`yard-live:${tree.traceId}:${tree.runId}`} marginBottom={1}>
-									<YardExecutionCard
-										tree={tree}
-										running
-										terminalColumns={termColumns}
-										maxGraphRows={maxGraphRows}
-									/>
-								</Box>
-							))}
-							{collapsedCount > 0 && (
-								<Box marginBottom={1}>
-									<Text dimColor>… +{collapsedCount} more running</Text>
-								</Box>
-							)}
-						</>
-					);
-				})()}
 			{/* Banners */}
 			{bannerMessage && bannerType && (
 				<Box marginBottom={1}>
@@ -1588,98 +1445,14 @@ export function ChatView({
 				</Box>
 			)}
 
-			{/* Transient `/sandbox` confirmation (dynamic area, not <Static>, not
-					    the messages table). Clears on the next submit, a thread switch,
-					    or after SANDBOX_NOTICE_MS. */}
+			{/* Transient `/sandbox` confirmation (chrome, not the messages
+				    table). Clears on the next submit, a thread switch, or after
+				    SANDBOX_NOTICE_MS. */}
 			{sandboxNotice && (
 				<Box marginBottom={1}>
 					<Text color={tokens.systemStripe}>{sandboxNotice}</Text>
 				</Box>
 			)}
-
-			{/* Optimistic "sending…" placeholder. Rendered here in the redrawn
-					    dynamic area — NOT in <Static> — so the reconciliation that
-					    removes it once the real user message:created arrives actually
-					    repaints. See partitionPendingMessage / #134. */}
-			{/* Fullscreen flows the live turn through the viewport instead (#396). */}
-			{!fullscreen && pending && (
-				<Box marginBottom={1}>
-					<MessageBlock
-						message={pending}
-						terminalColumns={termColumns}
-						cwd={cwd}
-						userDisplayName={userDisplayName}
-						agentName={agentName}
-						auxAgentName={auxAgentName}
-					/>
-				</Box>
-			)}
-
-			{/* Live streaming reasoning + assistant text (#409). Bounded to the
-				    terminal height minus the chrome so a long answer never pushes the
-				    dynamic area past the viewport and strands its top in scrollback.
-				    Cleared when the persisted assistant row lands or the thread idles. */}
-			{!fullscreen && (streamingOutput.text.length > 0 || streamingOutput.reasoning.length > 0) && (
-				<Box marginBottom={1}>
-					<StreamingOutputBlock
-						output={streamingOutput}
-						threadId={threadId}
-						terminalColumns={termColumns}
-						cwd={cwd}
-						agentName={agentName}
-						auxAgentName={auxAgentName}
-						maxRows={Math.max(3, termRows - STREAMING_OUTPUT_CHROME_ROWS)}
-					/>
-				</Box>
-			)}
-
-			{/* Tool calls whose arguments are still streaming from the model.
-					    Each row hands off to its in-flight card as soon as `tool:call`
-					    dispatches the same id, and the hook clears the list when the
-					    persisted tool_call row lands or the thread goes idle. */}
-			{!fullscreen &&
-				visibleStreamingInputs.map((input) => (
-					<Box key={`streaming-${input.id}`} marginBottom={1}>
-						<StreamingToolInputCard input={input} terminalColumns={termColumns} />
-					</Box>
-				))}
-
-			{/* In-flight tool calls. The per-card stdout budget is derived from
-					    the live terminal height and the number of concurrent tools so
-					    the whole dynamic region stays under the viewport — otherwise
-					    Ink's `outputHeight >= rows` branch strands the spinner card in
-					    scrollback (see computeStdoutRowBudget). */}
-			{!fullscreen &&
-				visibleInFlight.map(([callId, { toolName, startTime, stdout, args }]) => (
-					<Box key={callId} marginBottom={1}>
-						<ToolCallCard
-							toolName={toolName}
-							startTime={startTime}
-							stdout={stdout}
-							argsSummary={args ? summarizeToolArgs(toolName, args) : undefined}
-							terminalColumns={termColumns}
-							maxStdoutRows={computeStdoutRowBudget(termRows, visibleInFlight.length)}
-						/>
-					</Box>
-				))}
-
-			{/* Processing indicator. Gated on DISPLAYED cards, not the raw
-					    in-flight map — during a Yard run every in-flight tool is
-					    filtered (yard-client / aux-thread), and gating on raw size
-					    left no liveness signal at all. A live Yard run labels the
-					    spinner with whole-invocation progress and anchors elapsed
-					    at the run's start. */}
-			{!fullscreen &&
-				(isProcessing || liveYard) &&
-				visibleInFlight.length === 0 &&
-				visibleStreamingInputs.length === 0 && (
-					<Box>
-						<Spinner
-							label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
-							startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
-						/>
-					</Box>
-				)}
 
 			{/* Ctrl-C hint */}
 			{ctrlCHint && (
@@ -1689,13 +1462,9 @@ export function ChatView({
 			)}
 
 			{/* Staged image chip (Ctrl+V): the half-block preview plus a
-					    caption line. Every preview line is one real text row (pure
-					    SGR half-block art), so the dynamic region's height stays
-					    fully counted by Ink and log-update can repaint it cleanly on
-					    every keystroke. Real graphics escapes CANNOT live here — see
-					    GraphicsImage's doc: the whole dynamic frame re-emits per
-					    keystroke, so each redraw blits a fresh image and stacks. Real
-					    pixels stay in the committed card (<Static>, emit-once). */}
+				    caption line. Every preview line is one real text row (pure
+				    SGR half-block art), so the chrome height stays fully counted
+				    by Ink and the viewport above it never shifts. */}
 			{stagedImages.length > 0 && (
 				<Box flexDirection="column" marginBottom={0}>
 					{stagedImages.map((image, imageIndex) => (
@@ -1737,12 +1506,12 @@ export function ChatView({
 							return handleSubmit(value);
 						}}
 						columns={inputColumns}
-						hasFocus={!overlayCapturingInput && !(fullscreen && search !== null) && !inspectorOpen}
+						hasFocus={!overlayCapturingInput && search === null && !inspectorOpen}
 						history={inputHistory}
 						completions={CHAT_SLASH_COMPLETIONS}
 						onPasteImage={handlePasteImage}
 						onEscapeEmpty={() => setStagedImages([])}
-						shouldIgnoreInput={fullscreen ? fullscreenIgnoreInput : undefined}
+						shouldIgnoreInput={fullscreenIgnoreInput}
 					/>
 				</Box>
 			</Box>
@@ -1761,14 +1530,10 @@ export function ChatView({
 			<ActionBar
 				actions={[
 					{ keys: "/help", label: "more" },
-					{ keys: "/model", label: "switch model" },
-					{ keys: "/attach", label: "switch thread" },
-					...(fullscreen
-						? [
-								{ keys: "Ctrl-F", label: "find" },
-								{ keys: "Ctrl-O", label: "inspect yard/aux" },
-							]
-						: []),
+					{ keys: "/model", label: "model" },
+					{ keys: "/attach", label: "thread" },
+					{ keys: "Ctrl-F", label: "find" },
+					{ keys: "Ctrl-O", label: "inspect" },
 					{ keys: "Esc", label: "clear input" },
 					{ keys: "Ctrl-C", label: "exit" },
 				]}
@@ -1776,158 +1541,96 @@ export function ChatView({
 		</>
 	);
 
-	if (fullscreen) {
-		// Picker/MCP/inspector views render below ChatView in App; yield the
-		// whole screen to them. The viewport state stays mounted for the return.
-		if (!active) return <Box />;
-		const win = viewportWindow(viewport, fullscreenLines, viewportHeight);
-		const scrollbar = renderScrollbar(fullscreenLines.length, viewportHeight, win.top);
-		const paint = (line: TranscriptLine, index: number): string => {
-			const selected = selection ? selectionRangeOnLine(selection, index) : null;
-			if (selected) return applyHighlights(line.text, [{ ...selected, style: "selection" }]);
-			const lineMatches = matchesByLine.get(index);
-			if (lineMatches) {
-				return applyHighlights(line.text, searchHighlightRanges(lineMatches, activeMatch));
-			}
-			return line.text;
-		};
-		return (
-			<Box flexDirection="column" height={frameRows} overflow="hidden">
-				<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
-					{inspectorOpen ? (
-						// The transcript stays on screen behind the floating pane,
-						// dimmed around its border (#417).
-						<YardInspectorOverlay
-							key={inspectorKey ?? "inspector"}
-							entries={inspectorEntries}
-							client={client}
-							width={termColumns}
-							height={viewportHeight}
-							initialKey={inspectorKey}
-							onClose={closeInspector}
-							baseLines={win.visible.map((line) => line.text)}
-							cwd={cwd}
-							userDisplayName={userDisplayName ?? undefined}
-						/>
-					) : null}
-					{!inspectorOpen &&
-						win.visible.map((line, i) => {
-							const text = paint(line, win.top + i);
-							if (!scrollbar) {
-								return (
-									// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-									<Text key={win.top + i} wrap="truncate">
-										{text.length > 0 ? text : " "}
-									</Text>
-								);
-							}
+	// Picker/MCP/inspector views render below ChatView in App; yield the
+	// whole screen to them. The viewport state stays mounted for the return.
+	if (!active) return <Box />;
+	const win = viewportWindow(viewport, fullscreenLines, viewportHeight);
+	const scrollbar = renderScrollbar(fullscreenLines.length, viewportHeight, win.top);
+	const paint = (line: TranscriptLine, index: number): string => {
+		const selected = selection ? selectionRangeOnLine(selection, index) : null;
+		if (selected) return applyHighlights(line.text, [{ ...selected, style: "selection" }]);
+		const lineMatches = matchesByLine.get(index);
+		if (lineMatches) {
+			return applyHighlights(line.text, searchHighlightRanges(lineMatches, activeMatch));
+		}
+		return line.text;
+	};
+	return (
+		<Box flexDirection="column" height={frameRows} overflow="hidden">
+			<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
+				{inspectorOpen ? (
+					// The transcript stays on screen behind the floating pane,
+					// dimmed around its border (#417).
+					<YardInspectorOverlay
+						key={inspectorKey ?? "inspector"}
+						entries={inspectorEntries}
+						client={client}
+						width={termColumns}
+						height={viewportHeight}
+						initialKey={inspectorKey}
+						onClose={closeInspector}
+						baseLines={win.visible.map((line) => line.text)}
+						cwd={cwd}
+						userDisplayName={userDisplayName ?? undefined}
+					/>
+				) : null}
+				{!inspectorOpen &&
+					win.visible.map((line, i) => {
+						const text = paint(line, win.top + i);
+						if (!scrollbar) {
 							return (
 								// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-								<Box key={win.top + i} flexDirection="row">
-									<Box width={transcriptColumns} flexShrink={0}>
-										<Text wrap="truncate">{text.length > 0 ? text : " "}</Text>
-									</Box>
-									<Text dimColor>{scrollbar[i]}</Text>
-								</Box>
-							);
-						})}
-				</Box>
-				<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
-					{!win.pinned && (
-						<Text dimColor>
-							↓ {win.linesBelow} more line{win.linesBelow === 1 ? "" : "s"} · Ctrl+G or End to
-							follow
-						</Text>
-					)}
-					{search && (
-						<Box>
-							<Text color={tokens.commandHighlight}>Find: </Text>
-							<Text>{search.query}</Text>
-							<Text inverse> </Text>
-							<Text dimColor>
-								{"  "}
-								{formatMatchCount(activeMatch, searchMatches.length)} · Enter next · Shift+Enter
-								prev · Esc close
-							</Text>
-						</Box>
-					)}
-					{/* Fixed one-row activity slot: a copy confirmation, else the
-					    processing spinner, else blank. Always one row, so the
-					    viewport height never changes as a turn starts or ends. */}
-					<Box height={1}>
-						{copyNotice ? (
-							<Text color={tokens.systemStripe}>{copyNotice}</Text>
-						) : isProcessing || liveYard ? (
-							<Spinner
-								label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
-								startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
-							/>
-						) : (
-							<Text> </Text>
-						)}
-					</Box>
-					{dynamicArea}
-				</Box>
-			</Box>
-		);
-	}
-
-	return (
-		<Box flexDirection="column">
-			{/* Wrap <Static> in a zero-height Box to prevent Ink's Yoga layout
-			    bug where the absolute-positioned Static node's height leaks
-			    into the root output grid, creating a blank gap between the
-			    scrollback messages and the dynamic input area. */}
-			<Box height={0}>
-				<Static key={redrawNonce} items={staticItems}>
-					{(item) => {
-						if (item.kind === "splash") {
-							return (
-								<Box key="splash" marginBottom={1}>
-									<SessionHeader commitHash={commitHash} cwd={cwd} />
-								</Box>
+								<Text key={win.top + i} wrap="truncate">
+									{text.length > 0 ? text : " "}
+								</Text>
 							);
 						}
-						if (item.kind === "yard") {
-							return (
-								<Box key={`yard:${item.msgId}`} marginBottom={1}>
-									<YardExecutionCard tree={item.snapshot} terminalColumns={termColumns} />
-								</Box>
-							);
-						}
-						const msg = item.msg;
-						const meta = toolResultMeta.get(msg.id);
-						// Margins come from buildTranscriptMargins: tool groups render
-						// as one continuous cyan card, and compact read/search
-						// invocations stack one line each with no gap between them
-						// (see that function's contract for the Static-safety rationale).
-						const m = layout.margins.get(msg.id) ?? { top: 0, bottom: 1 };
 						return (
-							<Box key={msg.id} marginTop={m.top} marginBottom={m.bottom}>
-								<MessageBlock
-									message={msg}
-									filePath={meta?.filePath}
-									toolName={meta?.toolName}
-									toolInput={meta?.input}
-									showRequest={meta?.total != null && meta.total > 1}
-									callCreatedAt={meta?.callCreatedAt}
-									activitySummary={turnActivity.get(msg.id)}
-									terminalColumns={termColumns}
-									cwd={cwd}
-									userDisplayName={userDisplayName}
-									agentName={agentName}
-									auxAgentName={auxAgentName}
-								/>
+							// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
+							<Box key={win.top + i} flexDirection="row">
+								<Box width={transcriptColumns} flexShrink={0}>
+									<Text wrap="truncate">{text.length > 0 ? text : " "}</Text>
+								</Box>
+								<Text dimColor>{scrollbar[i]}</Text>
 							</Box>
 						);
-					}}
-				</Static>
+					})}
 			</Box>
-
-			{/* Dynamic area — suppressed when active is false so <Static> stays mounted
-			    and its high-water mark is preserved across picker/mcp view transitions,
-			    preventing the splash header from re-rendering on return to ChatView. */}
-			{active && dynamicArea}
+			<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
+				{!win.pinned && (
+					<Text dimColor>
+						↓ {win.linesBelow} more line{win.linesBelow === 1 ? "" : "s"} · Ctrl+G or End to follow
+					</Text>
+				)}
+				{search && (
+					<Box>
+						<Text color={tokens.commandHighlight}>Find: </Text>
+						<Text>{search.query}</Text>
+						<Text inverse> </Text>
+						<Text dimColor>
+							{"  "}
+							{formatMatchCount(activeMatch, searchMatches.length)} · Enter next · Shift+Enter prev
+							· Esc close
+						</Text>
+					</Box>
+				)}
+				{/* Fixed one-row activity slot: a copy confirmation, else the
+					    processing spinner, else blank. Always one row, so the
+					    viewport height never changes as a turn starts or ends. */}
+				<Box height={1}>
+					{copyNotice ? (
+						<Text color={tokens.systemStripe}>{copyNotice}</Text>
+					) : isProcessing || liveYard ? (
+						<Spinner
+							label={liveYard ? yardSpinnerLabel(liveYard) : "Thinking"}
+							startTime={liveYard?.startedAt ? Date.parse(liveYard.startedAt) : undefined}
+						/>
+					) : (
+						<Text> </Text>
+					)}
+				</Box>
+				{dynamicArea}
+			</Box>
 		</Box>
 	);
 }

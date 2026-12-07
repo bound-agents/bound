@@ -7,6 +7,7 @@ import {
 	extractImageMarkers,
 	type FullscreenImageLookup,
 	imageMarker,
+	itermFrameOverlay,
 	kittyDeletePlacement,
 	kittyFreeImage,
 	kittyImageId,
@@ -29,7 +30,9 @@ const HASH = "0000abcd";
 const ID = kittyImageId(HASH);
 
 const lookup: FullscreenImageLookup = (hash) =>
-	hash === HASH ? { pngBase64: "PNGDATA", rows: 3, cols: 6 } : undefined;
+	hash === HASH
+		? { protocol: "kitty", pngBase64: "PNGDATA", byteLength: 5, rows: 3, cols: 6 }
+		: undefined;
 
 /** 20 filler lines with a 3-row image starting on line `at`, column 2. */
 function linesWithImage(at: number, total = 20): TranscriptLine[] {
@@ -75,11 +78,11 @@ describe("image markers (#400)", () => {
 
 	it("MessageBlock reserves kitty rows behind a marker instead of the escape", () => {
 		storeImageGraphics(HASH, {
-			escape: "\u001B_Ga=T,f=100;PNGDATA\u001B\\",
 			rows: 3,
 			cols: 6,
 			protocol: "kitty",
 			pngBase64: "PNGDATA",
+			byteLength: 5,
 		});
 		const message = msg({
 			role: "user",
@@ -109,13 +112,13 @@ describe("image markers (#400)", () => {
 		);
 	});
 
-	it("MessageBlock falls back to half-blocks + caption for iTerm2 previews", () => {
+	it("MessageBlock reserves iTerm2 rows behind a marker too (#322)", () => {
 		storeImageGraphics(HASH, {
-			escape: "\u001B]1337;File=inline=1:PNGDATA\u0007",
 			rows: 3,
 			cols: 6,
-			mode: "advance",
 			protocol: "iterm2",
+			pngBase64: "PNGDATA",
+			byteLength: 5,
 		});
 		storeImagePreview(HASH, ["HALFBLOCK"]);
 		const message = msg({
@@ -128,12 +131,40 @@ describe("image markers (#400)", () => {
 				},
 			]),
 		});
-		const lines = renderElementLines(
+		const lines = prepareViewportLines(
+			renderElementLines(
+				React.createElement(MessageBlock, {
+					message,
+					terminalColumns: 40,
+					inlineImageMarkers: true,
+				}),
+				40,
+			).map((text) => ({ itemKey: "u", text })),
+		);
+		const joined = lines.map((l) => l.text).join("\n");
+		expect(joined).not.toContain("1337");
+		expect(joined).not.toContain("HALFBLOCK");
+		expect(joined).toContain("[pasted image 4×4]");
+		expect(lines.some((l) => l.images?.[0]?.hash === HASH)).toBe(true);
+		expect(lookupFullscreenImage(HASH)?.protocol).toBe("iterm2");
+	});
+
+	it("MessageBlock falls back to half-blocks + caption without a graphics payload", () => {
+		storeImagePreview(HASH, ["HALFBLOCK"]);
+		const message = msg({
+			role: "user",
+			content: JSON.stringify([
+				{
+					type: "image",
+					source: { type: "file_ref", file_id: "f" },
+					description: `pasted image 4×4 · pv:${HASH}`,
+				},
+			]),
+		});
+		const joined = renderElementLines(
 			React.createElement(MessageBlock, { message, terminalColumns: 40, inlineImageMarkers: true }),
 			40,
-		);
-		const joined = lines.join("\n");
-		expect(joined).not.toContain("1337");
+		).join("\n");
 		expect(joined).not.toContain("bound-image");
 		expect(joined).toContain("HALFBLOCK");
 		expect(joined).toContain("[pasted image 4×4]");
@@ -220,5 +251,49 @@ describe("kitty placement manager (#400)", () => {
 		expect(transmit.endsWith(`\u001B_Gm=0;${"A".repeat(808)}\u001B\\`)).toBe(true);
 		expect(kittyImageId("00000000")).toBe(1);
 		expect(kittyImageId("ffffffff")).toBe(4294967295);
+	});
+});
+
+describe("iTerm2 frame overlay (#322)", () => {
+	const itermLookup: FullscreenImageLookup = (hash) =>
+		hash === HASH
+			? { protocol: "iterm2", pngBase64: "PNGDATA", byteLength: 5, rows: 3, cols: 6 }
+			: undefined;
+
+	it("draws every visible image at its viewport cell, cursor saved and restored", () => {
+		const placements = visibleImagePlacements(linesWithImage(5), 3, 10, itermLookup);
+		expect(itermFrameOverlay(placements, itermLookup)).toBe(
+			"\u001B7\u001B[3;3H\u001B]1337;File=inline=1;width=6;height=3;preserveAspectRatio=0;doNotMoveCursor=1;size=5:PNGDATA\u0007\u001B8",
+		);
+	});
+
+	it("offsets by the origin row and draws a repeated hash once", () => {
+		const placements = [
+			{ hash: HASH, row: 0, col: 0, rows: 3, cols: 6 },
+			{ hash: HASH, row: 5, col: 0, rows: 3, cols: 6 },
+		];
+		const out = itermFrameOverlay(placements, itermLookup, 4);
+		expect(out.split("1337;File=")).toHaveLength(2);
+		expect(out).toContain("\u001B[4;1H");
+	});
+
+	it("is empty for kitty sources and off-window images", () => {
+		expect(
+			itermFrameOverlay(visibleImagePlacements(linesWithImage(5), 3, 10, lookup), lookup),
+		).toBe("");
+		expect(
+			itermFrameOverlay(
+				visibleImagePlacements(linesWithImage(15), 0, 10, itermLookup),
+				itermLookup,
+			),
+		).toBe("");
+	});
+
+	it("never reaches the kitty manager", () => {
+		const manager = createFullscreenImageManager();
+		const placements = visibleImagePlacements(linesWithImage(5), 3, 10, itermLookup);
+		expect(placements).toHaveLength(1);
+		expect(manager.sync(placements, itermLookup)).toBe("");
+		expect(manager.uploaded.size).toBe(0);
 	});
 });

@@ -8,7 +8,7 @@ import {
 } from "../util/fullscreen";
 
 /**
- * Fullscreen terminal modes (#322): enter the alternate screen and SGR mouse
+ * Terminal modes for the TUI (#322): enter the alternate screen and SGR mouse
  * tracking on mount, restore both on unmount. A process `exit` listener
  * restores too, so SIGTERM / fatal paths that skip React teardown never
  * leave the shell in the alternate screen with mouse reporting on. The
@@ -17,15 +17,11 @@ import {
  * Also keeps the exit summary current; boundless.tsx prints it once Ink has
  * unmounted and the primary screen is back.
  */
-export function useFullscreenTerminal(
-	enabled: boolean,
-	threadId: string,
-	messages: readonly Message[],
-): void {
+export function useFullscreenTerminal(threadId: string, messages: readonly Message[]): void {
 	const { stdout } = useStdout();
 
 	useEffect(() => {
-		if (!enabled || !stdout) return;
+		if (!stdout) return;
 		const controller = createFullscreenTerminalController((data) => stdout.write(data));
 		controller.enter();
 		const onExit = () => controller.restore();
@@ -34,10 +30,9 @@ export function useFullscreenTerminal(
 			process.off("exit", onExit);
 			controller.restore();
 		};
-	}, [enabled, stdout]);
+	}, [stdout]);
 
 	useEffect(() => {
-		if (!enabled) return;
 		setFullscreenExitSummary(formatFullscreenExitSummary(threadId, messages));
-	}, [enabled, threadId, messages]);
+	}, [threadId, messages]);
 }

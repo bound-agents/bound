@@ -39,7 +39,6 @@ import {
 	withoutBoundlessProvenance,
 } from "../util/transcript";
 import { expandTabs, wrapLinesAtWidth } from "../util/wrap";
-import { GraphicsImage } from "./GraphicsImage";
 import { HighlightedWrappedLine, langFromPath } from "./HighlightedCode";
 import { Markdown } from "./Markdown";
 
@@ -541,10 +540,11 @@ export interface MessageBlockProps {
 	/** In an aux thread, the aux identity's name; labels that thread's assistant headers. */
 	auxAgentName?: string | null;
 	/**
-	 * Fullscreen viewport rendering (#400). Images never embed a graphics
-	 * escape here: a kitty preview reserves its rows behind a zero-width marker
-	 * that fullscreen-images.ts lifts off the line and places out of band; any
-	 * other preview falls back to half-block art, then the caption.
+	 * Viewport rendering (#400). Images never embed a graphics escape here: a
+	 * graphics preview (kitty or iTerm2) reserves its rows behind a zero-width
+	 * marker that fullscreen-images.ts lifts off the line and draws out of
+	 * band; any other preview falls back to half-block art, then the caption.
+	 * Off for embedded renders (inspector panes) that never place images.
 	 */
 	inlineImageMarkers?: boolean;
 }
@@ -615,30 +615,13 @@ export function MessageBlock({
 				);
 				const graphics = hash ? getImageGraphics(hash) : undefined;
 				const preview = hash ? getImagePreview(hash) : undefined;
-				if (inlineImageMarkers) {
-					const kitty =
-						hash && graphics?.protocol === "kitty" && graphics.pngBase64 ? graphics : undefined;
-					parts.push(
-						<Box key={`i-${key++}`} flexDirection="column">
-							{kitty && hash ? (
-								<Box flexDirection="column" height={kitty.rows}>
-									<Text>{imageMarker(hash)}</Text>
-								</Box>
-							) : (
-								preview?.map((line, i) => (
-									// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable per render
-									<Text key={i}>{line}</Text>
-								))
-							)}
-							<Text dimColor>[{label}]</Text>
-						</Box>,
-					);
-					continue;
-				}
+				const placed = inlineImageMarkers && hash && graphics ? graphics : undefined;
 				parts.push(
 					<Box key={`i-${key++}`} flexDirection="column">
-						{graphics ? (
-							<GraphicsImage escape={graphics.escape} rows={graphics.rows} mode={graphics.mode} />
+						{placed && hash ? (
+							<Box flexDirection="column" height={placed.rows}>
+								<Text>{imageMarker(hash)}</Text>
+							</Box>
 						) : (
 							preview?.map((line, i) => (
 								// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable per render

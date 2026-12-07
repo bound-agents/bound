@@ -421,7 +421,6 @@ describe("ChatView --fullscreen inspector (#406)", () => {
 			onClear: vi.fn(),
 			onBannerDismiss: vi.fn(),
 			onSendMessage: vi.fn(),
-			fullscreen: true,
 		};
 		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
 		await tick();
@@ -552,7 +551,6 @@ describe("ChatView --fullscreen inspector (#406)", () => {
 			onClear: vi.fn(),
 			onBannerDismiss: vi.fn(),
 			onSendMessage: vi.fn(),
-			fullscreen: true,
 		};
 		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
 		await tick();
@@ -1063,7 +1061,6 @@ describe("Yard → aux thread linkage (#418)", () => {
 			onClear: vi.fn(),
 			onBannerDismiss: vi.fn(),
 			onSendMessage: vi.fn(),
-			fullscreen: true,
 		};
 		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
 		await tick();
@@ -1118,7 +1115,6 @@ describe("Yard → aux thread linkage (#418)", () => {
 				onClear: vi.fn(),
 				onBannerDismiss: vi.fn(),
 				onSendMessage: vi.fn(),
-				fullscreen: true,
 			} satisfies ChatViewProps),
 		);
 		await tick();

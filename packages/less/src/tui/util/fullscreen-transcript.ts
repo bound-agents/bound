@@ -1,9 +1,7 @@
 /**
- * Ordered transcript items for fullscreen mode (#322 + the #314 TUI slice).
+ * Ordered transcript items for the viewport (#322 + the #314 TUI slice).
  *
- * The default TUI pins live Yard cards at the bottom of the dynamic area and
- * commits completed cards into `<Static>` where their tool_result would land.
- * Fullscreen owns the whole transcript, so BOTH live and completed Yard
+ * The viewport owns the whole transcript, so BOTH live and completed Yard
  * snapshots render in place, at the position their run started:
  *
  * 1. Replacing the yard call's tool_result row (`tool_name` holds the call id).

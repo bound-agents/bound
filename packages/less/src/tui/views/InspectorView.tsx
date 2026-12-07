@@ -38,11 +38,6 @@ import { expandTabs } from "../util/wrap";
 export interface InspectorViewProps {
 	messages: Message[];
 	onClose: () => void;
-	/**
-	 * Fullscreen mode (#399): clip to the terminal height, and route the mouse
-	 * wheel to the list selection (list) or the body scroll (detail).
-	 */
-	fullscreen?: boolean;
 }
 
 /**
@@ -194,11 +189,7 @@ export function buildInspectorDetail(
 	};
 }
 
-export function InspectorView({
-	messages,
-	onClose,
-	fullscreen = false,
-}: InspectorViewProps): React.ReactElement {
+export function InspectorView({ messages, onClose }: InspectorViewProps): React.ReactElement {
 	const { columns, rows } = useTerminalSize();
 	const meta = useMemo(() => buildToolResultMetaMap(messages), [messages]);
 	const items = useMemo(() => buildInspectorItems(messages, meta), [messages, meta]);
@@ -236,13 +227,13 @@ export function InspectorView({
 	maxScrollRef.current = maxScroll;
 	const detailOpen = selected !== null;
 	useEffect(() => {
-		if (!fullscreen || !detailOpen) return;
+		if (!detailOpen) return;
 		return onFullscreenMouse((events) => {
 			const delta = wheelScrollDelta(events);
 			if (delta === 0) return;
 			setScroll((s) => Math.max(0, Math.min(maxScrollRef.current, s + delta)));
 		});
-	}, [fullscreen, detailOpen]);
+	}, [detailOpen]);
 
 	useInput(
 		(input, key) => {
@@ -278,7 +269,8 @@ export function InspectorView({
 			borderStyle="round"
 			borderColor={tokens.yardStripe}
 			paddingX={1}
-			{...(fullscreen ? { height: Math.max(4, rows - 1), overflow: "hidden" as const } : {})}
+			height={Math.max(4, rows - 1)}
+			overflow="hidden"
 		>
 			<Text bold color={tokens.yardStripe}>
 				Inspector{selected ? "" : ` — ${items.length} messages`}
@@ -293,7 +285,7 @@ export function InspectorView({
 						}}
 						onCancel={onClose}
 						reservedRows={6}
-						wheel={fullscreen}
+						wheel
 						renderItem={(it, sel) => (
 							<Text color={sel ? tokens.selectedRow : undefined} wrap="truncate-end">
 								{sel ? "❯ " : "  "}

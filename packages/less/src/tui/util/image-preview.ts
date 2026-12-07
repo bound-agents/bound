@@ -1,47 +1,39 @@
 /**
  * Session-local preview cache for pasted images.
  *
- * The transcript is `<Static>` — committed once, never repainted — so a
- * committed user message can't asynchronously fetch its image bytes back
- * from the files table to draw a preview. But a PASTED image's bytes are in
- * hand before send. So: at paste time we render the half-block preview and
- * park it here under a content hash; the hash is stamped into the image
- * block's `description`, which the server PRESERVES when it rewrites inline
- * base64 to a file_ref. When the committed message arrives back over the WS
- * and renders, MessageBlock parses the hash out of the description and finds
- * the preview synchronously. Messages from other sessions (history, other
- * hosts) miss the cache and degrade to a text placeholder — correct: their
- * bytes were never on this terminal's clipboard.
+ * A committed user message can't synchronously fetch its image bytes back
+ * from the files table while the viewport renders. But a PASTED image's bytes
+ * are in hand before send. So: at paste time we render the half-block preview
+ * (and, on a graphics-capable terminal, the graphics payload) and park it here
+ * under a content hash; the hash is stamped into the image block's
+ * `description`, which the server PRESERVES when it rewrites inline base64 to
+ * a file_ref. When the committed message arrives back over the WS and
+ * renders, MessageBlock parses the hash out of the description and finds the
+ * preview synchronously. Messages from other sessions (history, other hosts)
+ * miss the cache and degrade to a text placeholder — correct: their bytes
+ * were never on this terminal's clipboard.
  */
-import type { GraphicsCursorMode, GraphicsProtocol } from "./terminal-graphics";
+import type { GraphicsProtocol } from "./terminal-graphics";
 
 const cache = new Map<string, string[]>();
-/** Parallel cache: the graphics-protocol escape for a hash, when the terminal
- *  supports one. Populated at paste time only if detectGraphicsProtocol() hit;
- *  the committed render prefers it over half-blocks. Same bound + eviction. */
+/** Parallel cache: the graphics payload for a hash, when the terminal speaks
+ *  a protocol. Populated at paste time only if detectGraphicsProtocol() hit;
+ *  the viewport prefers it over half-blocks. Same bound + eviction. */
 const graphicsCache = new Map<string, GraphicsPreview>();
 /** Bounded: a session pastes a handful of screenshots, not thousands. */
 const CACHE_CAP = 32;
 
 export interface GraphicsPreview {
-	/** The full protocol escape (kitty or iTerm2) — emitted verbatim into a
-	 *  <Static>-committed row. */
-	escape: string;
-	/** Terminal rows the image occupies — the layout engine must reserve
-	 *  exactly this many (explicit-height Box) so pixels and accounting agree
-	 *  (under `reserve` mode). */
+	/** Protocol the payload is drawn with (see fullscreen-images.ts). */
+	protocol: GraphicsProtocol;
+	/** PNG bytes, base64. kitty uploads it once by id; iTerm2 re-draws it per frame. */
+	pngBase64: string;
+	/** Decoded byte length of `pngBase64`. */
+	byteLength: number;
+	/** Terminal rows the image occupies; the viewport reserves exactly this many. */
 	rows: number;
 	/** Terminal columns the image occupies. */
 	cols: number;
-	/** Cursor-footprint strategy the escape was encoded for; GraphicsImage must
-	 *  render to match. Absent → `reserve` (the historical default). */
-	mode?: GraphicsCursorMode;
-	/** Protocol the escape was encoded for. Fullscreen (#400) places kitty
-	 *  images out of band and needs to know which escapes it may re-issue. */
-	protocol?: GraphicsProtocol;
-	/** Raw PNG base64, kept for kitty only: fullscreen uploads it once by id
-	 *  and re-places it as the viewport scrolls instead of re-emitting `escape`. */
-	pngBase64?: string;
 }
 
 /** FNV-1a 32-bit over the raw bytes, hex-encoded. Identity, not security. */

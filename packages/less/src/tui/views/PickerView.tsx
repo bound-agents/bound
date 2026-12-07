@@ -27,11 +27,6 @@ export interface PickerViewProps {
 	 *  mode === "model", the matching list item is annotated with "(active)"
 	 *  so the user can see which model is currently in use at a glance. */
 	currentValue?: string;
-	/**
-	 * Fullscreen mode (#399): bound the modal to the terminal height and let the
-	 * mouse wheel move the selection.
-	 */
-	fullscreen?: boolean;
 }
 
 const ACTIVE_SUFFIX = " (active)";
@@ -99,7 +94,6 @@ export function PickerView({
 	onSelect,
 	onCancel,
 	currentValue,
-	fullscreen = false,
 }: PickerViewProps): React.ReactElement {
 	const [items, setItems] = useState<PickerItem[]>([]);
 	const [activeId, setActiveId] = useState<string | undefined>(currentValue);
@@ -184,7 +178,7 @@ export function PickerView({
 							onCancel={onCancel}
 							handleCancelKeys={false}
 							reservedRows={MODAL_LIST_RESERVED_ROWS}
-							wheel={fullscreen}
+							wheel
 							renderItem={(item, selected) => {
 								const active = mode === "model" && item.id === activeId;
 								const status = item.availability ? availabilityLabel(item.availability) : null;
@@ -228,9 +222,9 @@ export function PickerView({
 		</ModalOverlay>
 	);
 
-	if (!fullscreen) return body;
-	// Fullscreen owns the whole screen: clip the modal to the terminal height so
-	// it never pushes the frame past stdout.rows.
+	// The TUI owns the whole screen: clip the modal to the terminal height so
+	// it never pushes the frame past stdout.rows. The mouse wheel moves the
+	// selection (#399).
 	return (
 		<Box flexDirection="column" height={Math.max(1, termRows - 1)} overflow="hidden">
 			{body}

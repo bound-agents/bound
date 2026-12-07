@@ -1,34 +1,38 @@
 /**
- * Viewport-aware inline images for fullscreen mode (#400).
+ * Viewport-aware inline images (#400, #322).
  *
- * The default TUI writes a graphics escape into `<Static>` once. Fullscreen
- * repaints the viewport on every scroll and keystroke, so an escape embedded
- * in a viewport line would re-transmit and stack the image on each frame.
+ * The viewport repaints on every scroll and keystroke, so an escape embedded
+ * in a viewport line would re-transmit and stack the image on each frame
+ * (and Ink 8 strips unknown OSC/APC strings out of rendered text anyway).
  * Instead:
  *
- * 1. MessageBlock (with `inlineImageMarkers`) renders a marker (an OSC 8
- *    link with a private scheme around one space) on the image's first
- *    reserved row, in place of the escape.
+ * 1. MessageBlock renders a marker (an OSC 8 link with a private scheme
+ *    around one space) on the image's first reserved row.
  * 2. {@link prepareViewportLines} lifts each marker off its line into
  *    `TranscriptLine.images`, recording the cell column it sat at. The text
  *    keeps the blank reserved rows and the `[image …]` caption.
- * 3. A {@link FullscreenImageManager} uploads each kitty image once under a
- *    stable id, places it at the cursor position its line currently occupies
- *    in the viewport, re-places it when the viewport scrolls or the terminal
- *    re-wraps, and deletes the placement when its rows leave the window.
+ * 3. {@link visibleImagePlacements} maps every fully visible image to a
+ *    viewport cell box, and the protocol decides how it is drawn:
+ *    - kitty: a {@link FullscreenImageManager} uploads each image once under
+ *      a stable id, places it by cursor position, re-places it when the
+ *      viewport scrolls or re-wraps, and deletes the placement when its rows
+ *      leave the window. kitty placements survive text erasure.
+ *    - iTerm2 (iTerm2, WezTerm): the protocol has no upload-by-id, place, or
+ *      delete; an image lives in the cells it was drawn into, and Ink erases
+ *      every line of the previous frame before writing the next one. So
+ *      {@link itermFrameOverlay} re-draws each visible image after every Ink
+ *      frame, inside that frame's synchronized update (see
+ *      fullscreen-stdout.ts). Ink's erase removes an image that scrolled
+ *      away; the overlay never names it again.
  *
- * Only kitty-protocol terminals take this path: the placement model (upload
- * by id, place by cursor position, delete by id) is kitty's. iTerm2 has no
- * place-by-id or delete, so fullscreen renders the half-block preview (or
- * just the caption) there and never emits an iTerm2 escape.
- *
- * Partially visible images are not drawn: a kitty placement covers its full
- * cell box, and drawing one that straddles the viewport edge would paint
- * over the chrome. The reserved rows and the caption stay visible.
+ * Partially visible images are not drawn: a placement covers its full cell
+ * box, and drawing one that straddles the viewport edge would paint over the
+ * chrome. The reserved rows and the caption stay visible.
  */
 
 import { plainCellWidth, stripAnsi } from "./fullscreen-selection";
 import { getImageGraphics } from "./image-preview";
+import type { GraphicsProtocol } from "./terminal-graphics";
 import { stripGraphicsEscapes } from "./transcript-lines";
 import type { TranscriptLine, TranscriptLineImage } from "./viewport";
 
@@ -92,8 +96,11 @@ export function prepareViewportLines(lines: readonly TranscriptLine[]): Transcri
 }
 
 interface FullscreenImageSource {
+	protocol: GraphicsProtocol;
 	/** PNG bytes, base64. */
 	pngBase64: string;
+	/** Decoded byte length of `pngBase64` (iTerm2's `size=` argument). */
+	byteLength: number;
 	/** Cell box the image is scaled into. */
 	rows: number;
 	cols: number;
@@ -101,12 +108,8 @@ interface FullscreenImageSource {
 
 export type FullscreenImageLookup = (hash: string) => FullscreenImageSource | undefined;
 
-/** The paste-time kitty preview for `hash`, when this terminal speaks kitty. */
-export const lookupFullscreenImage: FullscreenImageLookup = (hash) => {
-	const graphics = getImageGraphics(hash);
-	if (graphics?.protocol !== "kitty" || !graphics.pngBase64) return undefined;
-	return { pngBase64: graphics.pngBase64, rows: graphics.rows, cols: graphics.cols };
-};
+/** The paste-time graphics payload for `hash`, when this terminal speaks a graphics protocol. */
+export const lookupFullscreenImage: FullscreenImageLookup = (hash) => getImageGraphics(hash);
 
 export interface ImagePlacement {
 	hash: string;
@@ -198,6 +201,46 @@ export function kittyFreeImage(id: number): string {
 /** DECSC / DECRC: out-of-frame writes must leave Ink's cursor where Ink left it. */
 const SAVE_CURSOR = `${ESC}7`;
 const RESTORE_CURSOR = `${ESC}8`;
+const BEL = "\u0007";
+
+/**
+ * Move to the placement's cell and draw an iTerm2 inline image scaled to
+ * exactly its cell box. `doNotMoveCursor=1` (iTerm2 3.5+, WezTerm) keeps
+ * the cursor in place; the DECSC/DECRC bracket restores it on terminals that
+ * ignore the argument, which is safe here because a fully visible placement
+ * never scrolls the screen. `preserveAspectRatio=0` pins the paint to the
+ * box, which is already fitted to the image's aspect.
+ */
+function itermPlace(
+	source: FullscreenImageSource,
+	placement: ImagePlacement,
+	originRow = 1,
+): string {
+	const cup = `${ESC}[${originRow + placement.row};${placement.col + 1}H`;
+	const args = `inline=1;width=${placement.cols};height=${placement.rows};preserveAspectRatio=0;doNotMoveCursor=1;size=${source.byteLength}`;
+	return `${SAVE_CURSOR}${cup}${ESC}]1337;File=${args}:${source.pngBase64}${BEL}${RESTORE_CURSOR}`;
+}
+
+/**
+ * Escapes that re-draw every iTerm2 placement in `placements`, for appending
+ * to an Ink frame. kitty placements are skipped: the manager owns those.
+ */
+export function itermFrameOverlay(
+	placements: readonly ImagePlacement[],
+	lookup: FullscreenImageLookup,
+	originRow = 1,
+): string {
+	let out = "";
+	const drawn = new Set<string>();
+	for (const p of placements) {
+		if (drawn.has(p.hash)) continue;
+		const source = lookup(p.hash);
+		if (source?.protocol !== "iterm2") continue;
+		drawn.add(p.hash);
+		out += itermPlace(source, p, originRow);
+	}
+	return out;
+}
 
 function placementKey(p: ImagePlacement): string {
 	return `${p.row}:${p.col}:${p.rows}:${p.cols}`;
@@ -220,6 +263,10 @@ export interface FullscreenImageManager {
 	readonly uploaded: ReadonlySet<string>;
 }
 
+/**
+ * kitty placement manager. Sources of any other protocol are ignored, so the
+ * full placement list can be passed straight through.
+ */
 export function createFullscreenImageManager(originRow = 1): FullscreenImageManager {
 	const uploaded = new Set<string>();
 	const placed = new Map<string, ImagePlacement>();
@@ -230,7 +277,10 @@ export function createFullscreenImageManager(originRow = 1): FullscreenImageMana
 			let ops = "";
 			const want = new Map<string, ImagePlacement>();
 			// One placement per image id: a hash shown twice keeps its first slot.
-			for (const p of desired) if (!want.has(p.hash)) want.set(p.hash, p);
+			for (const p of desired) {
+				if (want.has(p.hash) || lookup(p.hash)?.protocol !== "kitty") continue;
+				want.set(p.hash, p);
+			}
 			for (const [hash] of placed) {
 				if (!want.has(hash)) {
 					ops += kittyDeletePlacement(kittyImageId(hash));

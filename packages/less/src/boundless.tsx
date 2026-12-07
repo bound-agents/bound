@@ -43,6 +43,7 @@ import { type ResolvedShell, resolveShell } from "./tools/shell";
 import { App } from "./tui/App";
 import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
 import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
+import { createFullscreenStdout } from "./tui/util/fullscreen-stdout";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 import { resolveWorkspaceArgs, runWorkspaceWorker } from "./workspace/run";
 
@@ -147,8 +148,6 @@ export interface ParsedArgs {
 	setupSandbox: boolean;
 	/** Windows: remove the boot task and helper copy installed by --setup-sandbox. */
 	uninstallSandboxSetup: boolean;
-	/** Opt-in fullscreen TUI (#322): alternate screen, app-owned scrolling, mouse wheel. */
-	fullscreen: boolean;
 	/** Headless workspace mode (#342): repo path served to bound threads, or null. */
 	workspace: string | null;
 	/** Workspace name threads bind to (default: basename of the repo path). */
@@ -195,12 +194,6 @@ const parseArgsCommand = buildCommand({
 				default: false,
 				withNegated: false,
 			},
-			fullscreen: {
-				kind: "boolean",
-				brief: "Use the alternate screen with app-owned, mouse-wheel scrolling",
-				default: false,
-				withNegated: false,
-			},
 			workspace: {
 				kind: "parsed",
 				parse: String,
@@ -240,7 +233,6 @@ const parseArgsCommand = buildCommand({
 			acp: boolean;
 			setupSandbox: boolean;
 			uninstallSandboxSetup: boolean;
-			fullscreen: boolean;
 			workspace?: string;
 			workspaceName?: string;
 			idleTtl?: string;
@@ -254,7 +246,6 @@ const parseArgsCommand = buildCommand({
 			acp: flags.acp,
 			setupSandbox: flags.setupSandbox,
 			uninstallSandboxSetup: flags.uninstallSandboxSetup,
-			fullscreen: flags.fullscreen,
 			workspace: flags.workspace ?? null,
 			workspaceName: flags.workspaceName ?? null,
 			idleTtl: flags.idleTtl ?? null,
@@ -489,14 +480,13 @@ async function main(): Promise<void> {
 		// Oniguruma WASM and tokyo-night grammars takes ~hundreds of ms;
 		// firing it here lets it overlap with the WebSocket connect and
 		// attach I/O below. We await before render() so message history
-		// rendered into Ink's <Static> always gets highlighted (Static
-		// commits its items to stdout permanently and cannot reflow).
+		// rendered into the viewport is highlighted on its first wrap.
 		const highlighterReady = prewarmHighlighter();
 
 		// Load build metadata (commit hash, build time) used by the session
 		// splash header. Same fire-now/await-before-render pattern: cheap to
 		// kick off in parallel, must be settled before <App> mounts so the
-		// SessionHeader rendered into <Static> shows the right commit hash.
+		// SessionHeader shows the right commit hash.
 		const buildInfoReady = loadBuildInfo();
 
 		const configDir = join(homedir(), ".bound", "less");
@@ -584,7 +574,7 @@ async function main(): Promise<void> {
 		const toolSet = buildToolSet({ hostname, mcpTools, boundUrl: config.url, shell, sandbox });
 
 		// Block on the shiki highlighter before render so initial message
-		// history (committed to Ink's <Static>) is fully syntax-highlighted.
+		// history is fully syntax-highlighted.
 		// In practice this finishes during attach, so the await is usually
 		// a no-op; on a cold start it adds a few hundred ms.
 		await highlighterReady;
@@ -603,9 +593,11 @@ async function main(): Promise<void> {
 
 		terminalTitle.set(formatThreadTitleForTerminal(initialThread.title));
 
-		// Fullscreen peels SGR mouse reports off stdin before Ink sees them
-		// (Ink 8 drops key-less CSI sequences ahead of useInput).
-		const fullscreenStdin = parsed.fullscreen ? createFullscreenStdin(process.stdin) : null;
+		// Peel SGR mouse reports off stdin before Ink sees them (Ink 8 drops
+		// key-less CSI sequences ahead of useInput), and route stdout through the
+		// frame-overlay proxy so iTerm2 images ride inside Ink's frames (#322).
+		const fullscreenStdin = createFullscreenStdin(process.stdin);
+		const fullscreenStdout = createFullscreenStdout(process.stdout);
 
 		// #344: App calls this between turns once the daemon reconnects on a new
 		// build; we unmount, clean up, and re-exec with --attach <threadId>. The
@@ -641,11 +633,10 @@ async function main(): Promise<void> {
 				shell={shell}
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
-				fullscreen={parsed.fullscreen}
 				onDaemonUpgraded={onDaemonUpgraded}
 				onActiveThreadChange={onActiveThreadChange}
 			/>,
-			fullscreenStdin ? { exitOnCtrlC: false, stdin: fullscreenStdin } : { exitOnCtrlC: false },
+			{ exitOnCtrlC: false, stdin: fullscreenStdin, stdout: fullscreenStdout },
 		);
 		unmountApp = unmount;
 
@@ -671,14 +662,12 @@ async function main(): Promise<void> {
 
 		await waitUntilExit();
 
-		// Fullscreen took the transcript with the alternate screen; leave a
-		// short summary on the primary screen (Ink has unmounted, so the
-		// alternate screen is already restored).
-		if (parsed.fullscreen) {
-			fullscreenStdin?.dispose();
-			const summary = takeFullscreenExitSummary();
-			if (summary) process.stdout.write(summary);
-		}
+		// The alternate screen took the transcript with it; leave a short
+		// summary on the primary screen (Ink has unmounted, so the alternate
+		// screen is already restored).
+		fullscreenStdin.dispose();
+		const summary = takeFullscreenExitSummary();
+		if (summary) process.stdout.write(summary);
 
 		// Clean up on normal exit
 		await mcpManager.terminateAll();

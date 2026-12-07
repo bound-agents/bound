@@ -66,7 +66,6 @@ describe("YardExecutionCard", () => {
 				tree: live,
 				running: true,
 				terminalColumns: 100,
-				maxGraphRows: 12,
 			}),
 		);
 		const frame = lastFrame() ?? "";
@@ -386,63 +385,6 @@ describe("YardExecutionCard", () => {
 		// Header counts every member and tallies their status.
 		expect(frame).toContain("7 effects");
 		expect(frame).toContain("✓3 ✗1 ◌3");
-	});
-
-	// Live-card height guard (thread febfe45e): enough aux nodes made the
-	// dynamic region exceed terminal height and Ink flickered on every
-	// repaint. Past maxGraphRows the graph collapses into "… +N more".
-	// Committed cards ignore the budget (Static scrollback).
-	it("caps live graph rows at maxGraphRows with an overflow line", () => {
-		const many: YardTreeSnapshot = {
-			traceId: "trace",
-			runId: "root",
-			phase: "started",
-			nodes: [
-				{
-					id: "root",
-					parentId: null,
-					node: { kind: "run", depth: 0 },
-					phase: "started",
-					seq: 1,
-					startSeq: 1,
-				},
-				// Distinct labels so grouping cannot absorb them.
-				...Array.from({ length: 12 }, (_, i) => ({
-					id: `eff-${i}`,
-					parentId: "root",
-					node: { kind: "tool", name: `tool-${i}` } as const,
-					phase: "started" as const,
-					seq: 2 + i,
-					startSeq: 2 + i,
-				})),
-			],
-		};
-		const live = render(
-			React.createElement(YardExecutionCard, {
-				tree: many,
-				running: true,
-				terminalColumns: 100,
-				maxGraphRows: 5,
-			}),
-		);
-		const liveFrame = live.lastFrame() ?? "";
-		// Wave header + 3 kept rows + 1 overflow line.
-		expect(liveFrame).toContain("∥ parallel ×12");
-		expect(liveFrame).toContain("tool-2");
-		expect(liveFrame).not.toContain("tool-3");
-		expect(liveFrame).toContain("+9 more effects");
-
-		// Committed card ignores the budget entirely.
-		const committed = render(
-			React.createElement(YardExecutionCard, {
-				tree: { ...many, phase: "completed" },
-				terminalColumns: 100,
-				maxGraphRows: 5,
-			}),
-		);
-		const committedFrame = committed.lastFrame() ?? "";
-		expect(committedFrame).toContain("tool-11");
-		expect(committedFrame).not.toContain("more effects");
 	});
 });
 

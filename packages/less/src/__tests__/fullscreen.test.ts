@@ -165,7 +165,7 @@ describe("formatFullscreenExitSummary", () => {
 		expect(summary).toContain("thread thread-9 · 1 user · 1 agent · 1 tool calls");
 		expect(summary).toContain("last you:   fix the bug");
 		expect(summary).toContain("last agent: Fixed it.");
-		expect(summary).toContain("boundless --attach thread-9 --fullscreen");
+		expect(summary).toContain("resume: boundless --attach thread-9\n");
 		expect(summary.endsWith("\n")).toBe(true);
 	});
 

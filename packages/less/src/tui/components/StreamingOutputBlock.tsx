@@ -9,9 +9,7 @@ import { MessageBlock } from "./MessageBlock";
 /**
  * Keep the tail of `text` that fits in `maxRows` visual rows at `width`
  * columns. Returns the kept text and how many source lines were dropped, so
- * the default (`<Static>`) layout can bound the dynamic area while a long
- * answer streams — an unbounded dynamic region taller than the terminal
- * strands its top in scrollback.
+ * a caller can bound the block while a long answer streams.
  */
 export function clampStreamingTail(
 	text: string,

@@ -31,7 +31,7 @@ describe("TUI Views", () => {
 	});
 
 	describe("ChatView", () => {
-		it("should render message history", () => {
+		it("should render message history", async () => {
 			const { lastFrame } = render(
 				React.createElement(ChatView, {
 					client: mockClient,
@@ -67,6 +67,8 @@ describe("TUI Views", () => {
 				}),
 			);
 
+			// The viewport builds its lines on a macrotask after mount.
+			await new Promise((resolve) => setTimeout(resolve, 150));
 			const output = lastFrame();
 			expect(output).toContain("you");
 			expect(output).toContain("Hello");
@@ -99,7 +101,7 @@ describe("TUI Views", () => {
 			expect(output).toContain("MCP server failed");
 		});
 
-		it("should render with in-flight tools", () => {
+		it("should render with in-flight tools", async () => {
 			const { lastFrame } = render(
 				React.createElement(ChatView, {
 					client: mockClient,
@@ -129,6 +131,8 @@ describe("TUI Views", () => {
 				}),
 			);
 
+			// The viewport builds its lines on a macrotask after mount.
+			await new Promise((resolve) => setTimeout(resolve, 150));
 			const output = lastFrame();
 			// Check that tool card is rendered with stripped prefix
 			expect(output).toContain("bash");

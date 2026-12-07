@@ -65,7 +65,7 @@ const manyMessages = Array.from({ length: 30 }, (_, i) =>
 describe("ChatView --fullscreen", () => {
 	it("follows the bottom of a long transcript inside the viewport", async () => {
 		const { lastFrame, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
 		await tick();
 		const frame = lastFrame() ?? "";
@@ -77,7 +77,7 @@ describe("ChatView --fullscreen", () => {
 
 	it("scrolls up on a wheel tick without leaking the report into the input", async () => {
 		const { lastFrame, stdin, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
 		await tick();
 		// Wheel reports reach ChatView through the stdin proxy's emitter; a raw
@@ -103,7 +103,7 @@ describe("ChatView --fullscreen", () => {
 
 	it("PgUp scrolls and plain typing still edits the draft", async () => {
 		const { lastFrame, stdin, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
 		await tick();
 		stdin.write("\u001B[5~");
@@ -131,7 +131,7 @@ describe("ChatView --fullscreen", () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(
 				ChatView,
-				makeProps({ fullscreen: true, client, messages: [call, later], isProcessing: true }),
+				makeProps({ client, messages: [call, later], isProcessing: true }),
 			),
 		);
 		await tick();
@@ -156,24 +156,11 @@ describe("ChatView --fullscreen", () => {
 		unmount();
 	});
 
-	it("leaves the default transcript on <Static> with no viewport chrome", async () => {
-		const { lastFrame, stdin, unmount } = render(
-			React.createElement(ChatView, makeProps({ messages: manyMessages })),
-		);
-		await tick();
-		stdin.write("\u001B[5~");
-		await tick();
-		const frame = lastFrame() ?? "";
-		expect(frame).toContain("message number 0");
-		expect(frame).not.toMatch(/more lines? · Ctrl\+G/);
-		unmount();
-	});
-
 	it("drag-to-select copies the covered text on release and confirms in the chrome", async () => {
 		const clipboard = vi.fn(async () => ({ osc52: true, native: null }));
 		const messages = manyMessages.slice(0, 4);
 		const { lastFrame, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages, clipboard })),
+			React.createElement(ChatView, makeProps({ messages, clipboard })),
 		);
 		await tick();
 		const rows = (lastFrame() ?? "").split("\n");
@@ -195,10 +182,7 @@ describe("ChatView --fullscreen", () => {
 	it("a plain click copies nothing", async () => {
 		const clipboard = vi.fn(async () => ({ osc52: true, native: null }));
 		const { unmount } = render(
-			React.createElement(
-				ChatView,
-				makeProps({ fullscreen: true, messages: manyMessages.slice(0, 4), clipboard }),
-			),
+			React.createElement(ChatView, makeProps({ messages: manyMessages.slice(0, 4), clipboard })),
 		);
 		await tick();
 		emitFullscreenMouse(parseSgrMouse("\u001B[<0;3;3M\u001B[<0;3;3m") ?? []);
@@ -209,18 +193,13 @@ describe("ChatView --fullscreen", () => {
 
 	it("draws a right-edge scrollbar only once the transcript outgrows the viewport", async () => {
 		const short = render(
-			React.createElement(
-				ChatView,
-				makeProps({ fullscreen: true, messages: manyMessages.slice(0, 2) }),
-			),
+			React.createElement(ChatView, makeProps({ messages: manyMessages.slice(0, 2) })),
 		);
 		await tick();
 		expect(stripAnsi(short.lastFrame() ?? "")).not.toContain("┃");
 		short.unmount();
 
-		const long = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
-		);
+		const long = render(React.createElement(ChatView, makeProps({ messages: manyMessages })));
 		await tick(160);
 		const rows = stripAnsi(long.lastFrame() ?? "").split("\n");
 		// Pinned to the bottom: the thumb sits on the viewport's last rows.
@@ -234,7 +213,7 @@ describe("ChatView --fullscreen", () => {
 
 	it("clicking the ↓ more lines row jumps back to the bottom", async () => {
 		const { lastFrame, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
 		await tick(160);
 		emitFullscreenMouse(parseSgrMouse("\u001B[<64;5;5M") ?? []);
@@ -257,7 +236,7 @@ describe("ChatView --fullscreen", () => {
 			msg({ id: "a1", role: "assistant", content: "see https://example.com/docs now" }),
 		];
 		const { lastFrame, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages, clipboard })),
+			React.createElement(ChatView, makeProps({ messages, clipboard })),
 		);
 		await tick();
 		const rows = stripAnsi(lastFrame() ?? "").split("\n");
@@ -285,10 +264,7 @@ describe("ChatView --fullscreen", () => {
 	it("Alt+y yanks the last assistant message without touching the draft", async () => {
 		const clipboard = vi.fn(async () => ({ osc52: false, native: "pbcopy" }));
 		const { lastFrame, stdin, unmount } = render(
-			React.createElement(
-				ChatView,
-				makeProps({ fullscreen: true, messages: manyMessages.slice(0, 4), clipboard }),
-			),
+			React.createElement(ChatView, makeProps({ messages: manyMessages.slice(0, 4), clipboard })),
 		);
 		await tick();
 		stdin.write("\u001By");
@@ -302,7 +278,7 @@ describe("ChatView --fullscreen", () => {
 	});
 
 	it("flows an in-flight tool through the viewport while pinned, keeping the chrome fixed", async () => {
-		const props = makeProps({ fullscreen: true, messages: manyMessages, isProcessing: true });
+		const props = makeProps({ messages: manyMessages, isProcessing: true });
 		const { lastFrame, rerender, unmount } = render(React.createElement(ChatView, props));
 		await tick();
 		const promptRow = (frame: string) => frame.split("\n").findIndex((row) => row.includes("❯"));
@@ -324,7 +300,7 @@ describe("ChatView --fullscreen", () => {
 	});
 
 	it("keeps a detached reader's place while live output streams below", async () => {
-		const props = makeProps({ fullscreen: true, messages: manyMessages, isProcessing: true });
+		const props = makeProps({ messages: manyMessages, isProcessing: true });
 		const { lastFrame, rerender, unmount } = render(React.createElement(ChatView, props));
 		await tick();
 		for (let i = 0; i < 4; i++) {
@@ -357,7 +333,7 @@ describe("ChatView --fullscreen", () => {
 
 	it("Ctrl+F searches the transcript, jumps to the match, and Esc returns to the input", async () => {
 		const { lastFrame, stdin, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
 		await tick();
 		stdin.write("\u0006");
@@ -385,7 +361,7 @@ describe("ChatView --fullscreen", () => {
 
 	it("Enter cycles through several matches", async () => {
 		const { lastFrame, stdin, unmount } = render(
-			React.createElement(ChatView, makeProps({ fullscreen: true, messages: manyMessages })),
+			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
 		await tick();
 		stdin.write("\u0006");
@@ -412,7 +388,6 @@ describe("ChatView --fullscreen", () => {
 			React.createElement(
 				ChatView,
 				makeProps({
-					fullscreen: true,
 					messages: manyMessages.slice(0, 4),
 					isProcessing: true,
 					inFlightTools,

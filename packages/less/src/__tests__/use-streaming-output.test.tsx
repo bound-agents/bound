@@ -202,19 +202,4 @@ describe("ChatView live streaming output (#409)", () => {
 		expect(lastFrame()).not.toContain("IDLE-CHECK");
 		unmount();
 	});
-
-	it("bounds a long answer in the default layout to the newest rows", async () => {
-		const client = createMockClient();
-		const { lastFrame, unmount } = render(React.createElement(ChatView, props(client, false)));
-		await tick();
-		const long = Array.from({ length: 200 }, (_, i) => `row-${i + 1}`).join("\n\n");
-		chunk(client, "thread-1", { type: "text", content: long });
-		await tick();
-		const frame = lastFrame() ?? "";
-		expect(frame).toContain("row-200");
-		expect(frame).not.toContain("row-1\n");
-		expect(frame).toMatch(/… \d+ earlier lines streaming/);
-		expect(frame.split("\n").length).toBeLessThan(80);
-		unmount();
-	});
 });

@@ -214,7 +214,6 @@ describe("PickerView model mode", () => {
 				client: client(),
 				onSelect,
 				onCancel: vi.fn(),
-				fullscreen: true,
 			}),
 		);
 		await tick();
@@ -225,24 +224,6 @@ describe("PickerView model mode", () => {
 		// One wheel tick moves at least one row past the first item.
 		expect(onSelect).toHaveBeenCalled();
 		expect(onSelect.mock.calls[0][0]).not.toBe("claude-opus-5-5");
-	});
-
-	it("ignores the wheel outside fullscreen", async () => {
-		const onSelect = vi.fn();
-		const { stdin } = render(
-			React.createElement(PickerView, {
-				mode: "model",
-				client: client(),
-				onSelect,
-				onCancel: vi.fn(),
-			}),
-		);
-		await tick();
-		wheel(WHEEL_DOWN);
-		await tick();
-		stdin.write("\r");
-		await tick();
-		expect(onSelect).toHaveBeenCalledWith("claude-opus-5-5");
 	});
 });
 
@@ -261,7 +242,6 @@ describe("McpView fullscreen wheel (#399)", () => {
 				mcpConfigs: configs,
 				onConfigChange: vi.fn(),
 				onCancel: vi.fn(),
-				fullscreen: true,
 			}),
 		);
 		await tick();
@@ -282,7 +262,7 @@ describe("InspectorView fullscreen wheel (#399)", () => {
 			msg({ id: "b", role: "assistant", content: long, created_at: "2026-12-03T00:00:11Z" }),
 		];
 		const { stdin, lastFrame } = render(
-			React.createElement(InspectorView, { messages, onClose: vi.fn(), fullscreen: true }),
+			React.createElement(InspectorView, { messages, onClose: vi.fn() }),
 		);
 		await tick();
 		// Newest first: the long assistant row is selected; open it.

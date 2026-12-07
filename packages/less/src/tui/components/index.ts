@@ -10,9 +10,5 @@ export { StatusBar } from "./StatusBar.js";
 export { StreamingToolInputCard } from "./StreamingToolInputCard.js";
 export { TextInput } from "./TextInput.js";
 export { computeStdoutRowBudget, ToolCallCard } from "./ToolCallCard.js";
-export {
-	computeYardRegionBudget,
-	partitionLiveYards,
-	YardExecutionCard,
-} from "./YardExecutionCard.js";
+export { YardExecutionCard } from "./YardExecutionCard.js";
 export { YardInspectorOverlay } from "./YardInspectorOverlay.js";

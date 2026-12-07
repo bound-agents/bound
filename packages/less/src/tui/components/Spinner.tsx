@@ -15,7 +15,7 @@ export interface SpinnerProps {
 	startTime?: number;
 	/**
 	 * Explicit animation frame index for stateless snapshot renders
-	 * (`renderToString` in `--fullscreen` mode, where `useEffect` timers never
+	 * (`renderToString` viewport snapshots, where `useEffect` timers never
 	 * fire). When omitted, the internal 80ms interval drives the frame.
 	 */
 	frame?: number;

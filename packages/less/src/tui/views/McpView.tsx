@@ -11,8 +11,6 @@ export interface McpViewProps {
 	mcpConfigs: McpServerConfig[];
 	onConfigChange: (configs: McpServerConfig[]) => void;
 	onCancel: () => void;
-	/** Fullscreen mode (#399): clip to the terminal height; the wheel moves the selection. */
-	fullscreen?: boolean;
 }
 
 /**
@@ -25,7 +23,6 @@ export function McpView({
 	mcpConfigs,
 	onConfigChange: _onConfigChange,
 	onCancel,
-	fullscreen = false,
 }: McpViewProps): React.ReactElement {
 	const serverStates = mcpManager.getServerStates();
 	const { rows: termRows } = useTerminalSize();
@@ -48,7 +45,7 @@ export function McpView({
 							}}
 							onCancel={onCancel}
 							handleCancelKeys={false}
-							wheel={fullscreen}
+							wheel
 							renderItem={(item) => (
 								<Box>
 									<Text>{item.config.name}</Text>
@@ -79,7 +76,7 @@ export function McpView({
 		</ModalOverlay>
 	);
 
-	if (!fullscreen) return body;
+	// Clip to the terminal height; the wheel moves the selection (#399).
 	return (
 		<Box flexDirection="column" height={Math.max(1, termRows - 1)} overflow="hidden">
 			{body}

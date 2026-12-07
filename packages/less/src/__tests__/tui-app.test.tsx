@@ -61,7 +61,7 @@ describe("App Component", () => {
 		expect(output).toBeDefined();
 	});
 
-	it("should render ChatView by default", () => {
+	it("should render ChatView by default", async () => {
 		const { lastFrame } = render(
 			React.createElement(App, {
 				client: mockClient,
@@ -78,6 +78,8 @@ describe("App Component", () => {
 			}),
 		);
 
+		// The viewport builds its lines on a macrotask after mount.
+		await new Promise((resolve) => setTimeout(resolve, 150));
 		const output = lastFrame();
 		// ChatView should be rendered (contains status bar with thread/model info)
 		expect(output).toContain("thread-123");
@@ -108,7 +110,7 @@ describe("App Component", () => {
 		expect(output).toBeDefined();
 	});
 
-	it("should render with initial messages", () => {
+	it("should render with initial messages", async () => {
 		const { lastFrame } = render(
 			React.createElement(App, {
 				client: mockClient,
@@ -140,6 +142,8 @@ describe("App Component", () => {
 			}),
 		);
 
+		// The viewport builds its lines on a macrotask after mount.
+		await new Promise((resolve) => setTimeout(resolve, 150));
 		const output = lastFrame();
 		expect(output).toContain("you");
 		expect(output).toContain("Hello");
@@ -293,7 +297,7 @@ describe("App Component", () => {
 		});
 	});
 
-	it("should render with model and thread info", () => {
+	it("should render with model and thread info", async () => {
 		const { lastFrame } = render(
 			React.createElement(App, {
 				client: mockClient,
@@ -310,6 +314,8 @@ describe("App Component", () => {
 			}),
 		);
 
+		// The viewport builds its lines on a macrotask after mount.
+		await new Promise((resolve) => setTimeout(resolve, 150));
 		const output = lastFrame();
 		// Status bar should show model and thread
 		expect(output).toContain("claude-opus");

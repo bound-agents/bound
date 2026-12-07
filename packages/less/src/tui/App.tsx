@@ -38,7 +38,6 @@ import {
 	modelAvailability,
 	toLogicalModel,
 } from "./util/model-provenance";
-import { CLEAR_TERMINAL } from "./util/resizeRedraw";
 import { type ModelCandidate, resolveModelName } from "./util/resolve-model";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./util/terminal-title";
 import { ChatView } from "./views/ChatView";
@@ -122,8 +121,6 @@ export interface AppProps {
 	 * read-only resolver; the `/sandbox` dispatch in ChatView mutates it.
 	 */
 	sandboxOverrides?: SandboxOverrideStore;
-	/** Opt-in fullscreen mode (`--fullscreen`, #322): alternate screen + app-owned viewport. */
-	fullscreen?: boolean;
 	/**
 	 * Called once, between turns, after the daemon reconnects on a different
 	 * build (#344), with the thread the TUI is on at that moment (#438).
@@ -159,7 +156,6 @@ export function App({
 	shell,
 	sandbox,
 	sandboxOverrides: providedSandboxOverrides,
-	fullscreen = false,
 	onDaemonUpgraded,
 	onActiveThreadChange,
 }: AppProps): React.ReactElement {
@@ -191,8 +187,8 @@ export function App({
 		appendPendingUserMessage,
 		clearPendingUserMessage,
 	} = useMessages(client, initialMessages, viewedThreadRef);
-	// Fullscreen terminal modes + exit summary (#322); a no-op by default.
-	useFullscreenTerminal(fullscreen, state.threadId, messages);
+	// Alternate screen + mouse tracking + exit summary (#322).
+	useFullscreenTerminal(state.threadId, messages);
 	const { inFlightTools, abortAll } = useToolCalls(
 		client,
 		toolHandlers,
@@ -644,12 +640,6 @@ export function App({
 				return;
 			}
 
-			// Clear scrollback so the prior thread's <Static> output doesn't
-			// linger above the new thread.
-			if (process.stdout.isTTY) {
-				process.stdout.write(CLEAR_TERMINAL);
-			}
-
 			// performAttach already fetched the canonical message list
 			// (bounded by the same 200-msg cap used at startup).
 			replaceMessages(result.attachResult.messages);
@@ -817,12 +807,6 @@ export function App({
 		}
 
 		clearMessages();
-		// Clear terminal scrollback so the prior thread's <Static> output
-		// doesn't linger above the fresh thread. Same rationale as
-		// handleSetThread.
-		if (process.stdout.isTTY) {
-			process.stdout.write(CLEAR_TERMINAL);
-		}
 		dispatch({ type: "SET_THREAD", threadId: result.threadId });
 	}, [
 		client,
@@ -907,7 +891,6 @@ export function App({
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
 				sandboxAvailable={sandboxAvailable}
-				fullscreen={fullscreen}
 			/>
 			{state.view === "mcp" && (
 				<McpView
@@ -917,21 +900,15 @@ export function App({
 						/* hot-reload handled inside McpView */
 					}}
 					onCancel={() => handleSetView("chat")}
-					fullscreen={fullscreen}
 				/>
 			)}
 			{state.view === "inspector" && (
-				<InspectorView
-					messages={messages}
-					onClose={() => handleSetView("chat")}
-					fullscreen={fullscreen}
-				/>
+				<InspectorView messages={messages} onClose={() => handleSetView("chat")} />
 			)}
 			{state.view === "picker" && state.pickerMode && (
 				<PickerView
 					mode={state.pickerMode}
 					client={client}
-					fullscreen={fullscreen}
 					currentValue={state.pickerMode === "model" ? (state.model ?? undefined) : undefined}
 					onSelect={(value) => {
 						if (state.pickerMode === "thread") {
