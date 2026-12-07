@@ -32,6 +32,18 @@ export function findLiveThreadIdById(db: Database, id: string): { id: string } |
 	);
 }
 
+/** Live thread IDs whose `last_message_at` precedes `cutoffIso`. */
+export function listLiveThreadIdsOlderThan(db: Database, cutoffIso: string): Array<{ id: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("threads")
+			.select("id")
+			.where("last_message_at", "<", cutoffIso)
+			.where("deleted", "=", 0),
+	);
+}
+
 export function findThreadUserAndInterfaceById(
 	db: Database,
 	id: string,

@@ -91,7 +91,9 @@ or the timeout elapses.
 
 ### `archive`
 Archive a thread to long-term storage, by `thread_id` or by an `older_than`
-age cutoff.
+age cutoff. Threads owned by a live connector handle, webhook, RSS feed, or
+active scheduled task are skipped on `older_than` sweeps and refused on
+explicit `thread_id` (detach/delete the binding or cancel the task first).
 
 ### `model_hint`
 Set or clear the model hint for the current task — switch to a different model

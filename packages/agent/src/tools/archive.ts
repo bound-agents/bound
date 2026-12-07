@@ -1,4 +1,10 @@
-import { softDelete } from "@bound/core";
+import {
+	findLiveThreadIdById,
+	findThreadArchiveBlocker,
+	listLiveThreadIdsOlderThan,
+	softDelete,
+	type ThreadArchiveBlocker,
+} from "@bound/core";
 import { z } from "zod";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
@@ -39,6 +45,19 @@ const archiveSchema = z.object({
 		.describe("Archive threads older than this (e.g., '30d', '2w', '3m')"),
 });
 
+function formatArchiveBlockerError(threadId: string, blocker: ThreadArchiveBlocker): string {
+	switch (blocker.kind) {
+		case "webhook":
+			return `Error: Cannot archive thread ${threadId}: it backs webhook '${blocker.label}' (delete the webhook to retire its thread)`;
+		case "rss":
+			return `Error: Cannot archive thread ${threadId}: it backs RSS feed '${blocker.label}' (delete the RSS feed to retire its thread)`;
+		case "connector":
+			return `Error: Cannot archive thread ${threadId}: it backs connector '${blocker.label}' (detach the connector handle to retire its thread)`;
+		case "task":
+			return `Error: Cannot archive thread ${threadId}: it is bound to active task '${blocker.label}' (cancel the task first)`;
+	}
+}
+
 export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
 		"archive",
@@ -62,12 +81,15 @@ export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 
 				// Archive a specific thread
 				if (threadId) {
-					const existing = ctx.db
-						.prepare("SELECT id FROM threads WHERE id = ? AND deleted = 0")
-						.get(threadId) as { id: string } | null;
+					const existing = findLiveThreadIdById(ctx.db, threadId);
 
 					if (!existing) {
 						return `Error: Thread not found: ${threadId}`;
+					}
+
+					const blocker = findThreadArchiveBlocker(ctx.db, threadId);
+					if (blocker) {
+						return formatArchiveBlockerError(threadId, blocker);
 					}
 
 					// Soft-delete the thread
@@ -82,20 +104,30 @@ export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 					const cutoffTime = cutoffDate.toISOString();
 
 					// Find threads not modified since cutoff
-					const threads = ctx.db
-						.prepare("SELECT id FROM threads WHERE last_message_at < ? AND deleted = 0")
-						.all(cutoffTime) as Array<{ id: string }>;
+					const threads = listLiveThreadIdsOlderThan(ctx.db, cutoffTime);
 
 					if (threads.length === 0) {
 						return "No threads matched the criteria";
 					}
 
+					// Skip threads owned by live infrastructure bindings or active tasks.
+					const archivable = threads.filter((t) => !findThreadArchiveBlocker(ctx.db, t.id));
+					const skipped = threads.length - archivable.length;
+
+					if (archivable.length === 0) {
+						return `No archivable threads matched the criteria (${skipped} skipped — bound to a live connector, webhook, RSS feed, or active task)`;
+					}
+
 					// Archive matching threads
-					for (const thread of threads) {
+					for (const thread of archivable) {
 						softDelete(ctx.db, "threads", thread.id, ctx.siteId);
 					}
 
-					return `Archived ${threads.length} thread(s)`;
+					const suffix =
+						skipped > 0
+							? ` (${skipped} skipped — bound to a live connector, webhook, RSS feed, or active task)`
+							: "";
+					return `Archived ${archivable.length} thread(s)${suffix}`;
 				}
 
 				return "Error: must specify thread_id or older_than";

@@ -39,6 +39,7 @@ export * from "./queries/cross-thread-summaries";
 export * from "./queries/file-modification-notices";
 export * from "./queries/find-dark-connector-handles";
 export * from "./queries/find-task-infra-binding";
+export * from "./queries/find-thread-archive-blocker";
 export * from "./queries/get-rss-feed-with-task";
 export * from "./queries/get-webhook-with-task";
 export * from "./queries/interrupted-tool-use";
