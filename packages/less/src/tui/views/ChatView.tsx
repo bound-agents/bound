@@ -141,6 +141,7 @@ import {
 import {
 	attachHistoricalChildThreads,
 	buildYardInspectorEntries,
+	isYardStructure,
 	mergeAuxRuns,
 	mergeInspectableYards,
 	reconstructPersistedAuxRuns,
@@ -275,7 +276,7 @@ export function partitionPendingMessage(messages: Message[]): {
  * loop turns and reads as a stall during minutes-long runs.
  */
 function yardSpinnerLabel(tree: YardTreeSnapshot): string {
-	const leaves = tree.nodes.filter((node) => node.node.kind !== "run");
+	const leaves = tree.nodes.filter((node) => !isYardStructure(node));
 	const done = leaves.filter((node) => node.phase !== "started").length;
 	return `Yard · ${done}/${leaves.length} effects`;
 }

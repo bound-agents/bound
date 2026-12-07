@@ -76,6 +76,15 @@ function auxNameOf(node: YardNodeSnapshot): string | null {
 	return node.node.name.startsWith("aux:") ? node.node.name.slice(4) : null;
 }
 
+/**
+ * Structure nodes — the tree root and nested `run`s plus `all()` /
+ * `sequence()` containers — group effects; they are never counted as effects.
+ */
+export function isYardStructure(node: Pick<YardNodeSnapshot, "node">): boolean {
+	const kind = node.node.kind;
+	return kind === "run" || kind === "all" || kind === "sequence";
+}
+
 /** Human label for an effect node: `aux · name`, `infer · model`, tool name, `run · depth N`. */
 export function effectLabel(node: YardNodeSnapshot): string {
 	switch (node.node.kind) {
@@ -83,6 +92,10 @@ export function effectLabel(node: YardNodeSnapshot): string {
 			return `run · depth ${node.node.depth}`;
 		case "inference":
 			return `infer · ${node.node.model}`;
+		case "all":
+			return "all · parallel";
+		case "sequence":
+			return "sequence · in order";
 		case "tool": {
 			const aux = auxNameOf(node);
 			return aux !== null ? `aux · ${aux}` : node.node.name;
@@ -428,7 +441,7 @@ function plural(count: number, noun: string): string {
  * infer`); null when neither exists, so no misleading `0/0` is shown.
  */
 function yardEffectsSummary(tree: YardTreeSnapshot): string | null {
-	const effects = tree.nodes.filter((node) => node.node.kind !== "run");
+	const effects = tree.nodes.filter((node) => !isYardStructure(node));
 	if (effects.length > 0 || !tree.persistedUsage) {
 		const done = effects.filter((node) => node.phase !== "started").length;
 		return `${done}/${effects.length} effects`;
@@ -857,7 +870,7 @@ function nodeRows(
 	if (node.inputPreview) {
 		rows.push(...heading(auxNameOf(node) !== null ? "instructions / args" : "args", width));
 		rows.push(...valueRows(node.inputPreview, width));
-	} else if (node.node.kind !== "run") {
+	} else if (!isYardStructure(node)) {
 		rows.push(...heading("args", width));
 		rows.push(
 			...plainRows(

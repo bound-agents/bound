@@ -504,6 +504,7 @@ async function withEffectSpan<T>(
 	const nodeId = randomUUID();
 	const parentId = yardNodeStorage.getStore() ?? null;
 	const runId = scope.runId ?? scope.traceId;
+	const startedAt = new Date().toISOString();
 	const report: EffectReport = {
 		announceAuxThread(threadId) {
 			if (!threadId || report.auxThreadId === threadId) return;
@@ -519,7 +520,6 @@ async function withEffectSpan<T>(
 			});
 		},
 	};
-	const startedAt = new Date().toISOString();
 	const recordAuxThread = (phase: "completed" | "failed", finishedAt: string): void => {
 		if (!report.auxThreadId || node.kind !== "tool") return;
 		scope.auxThreads.push({
@@ -974,13 +974,7 @@ function createYardHost(
 			// Container lifecycle span (#476): leaves dispatched inside bind under it
 			// through yardNodeStorage, so the UI can attach dynamic children to the
 			// static `all()` / `sequence()` region instead of the run root.
-			return withEffectSpan(
-				ctx,
-				scope,
-				{ kind: "tool", name: kind },
-				{ "yard.effect.kind": kind },
-				() => run(),
-			);
+			return withEffectSpan(ctx, scope, { kind }, { "yard.effect.kind": kind }, () => run());
 		},
 	};
 }

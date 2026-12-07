@@ -174,7 +174,7 @@ describe("YardExecutionPanel", () => {
 						id: "grp0",
 						parentId: "run0",
 						runtimeId: "grp0",
-						node: { kind: "tool", name: "all" },
+						node: { kind: "all" },
 						phase: "started",
 						startSeq: 1,
 					}),

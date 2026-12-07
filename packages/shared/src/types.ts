@@ -1435,7 +1435,10 @@ export const YARD_CLIENT_CALL_ID_PREFIX = "yard-client-";
 export type YardExecutionNode =
 	| { kind: "run"; depth: number }
 	| { kind: "tool"; name: string }
-	| { kind: "inference"; model: string };
+	| { kind: "inference"; model: string }
+	/** `all()` / `sequence()` container span: structure that groups its leaves, never a counted effect. */
+	| { kind: "all" }
+	| { kind: "sequence" };
 
 export type YardExecutionEvent = {
 	thread_id: string;

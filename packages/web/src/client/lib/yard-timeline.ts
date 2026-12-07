@@ -57,9 +57,11 @@ function kindOf(node: YardNodeState): YardTimelineKind {
 			return "run";
 		case "inference":
 			return "infer";
+		case "all":
+		case "sequence":
+			return node.node.kind;
 		case "tool": {
 			const name = node.node.name;
-			if (name === "all" || name === "sequence") return name;
 			if (DYNAMIC.test(name)) return "dynamic";
 			return /^aux:/.test(name) ? "aux" : "tool";
 		}

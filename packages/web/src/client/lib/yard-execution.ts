@@ -108,6 +108,9 @@ function effectKeyFor(node: YardExecutionNode): string {
 			return `inference:${node.model}`;
 		case "run":
 			return `run:${node.depth}`;
+		case "all":
+		case "sequence":
+			return node.kind;
 	}
 }
 
@@ -120,7 +123,7 @@ export function effectMatches(
 	const runtimeKey = effectKeyFor(event.node);
 	return (
 		(staticKey === runtimeKey || staticKey === "inference:infer (dynamic)") &&
-		(node.construct === undefined || runtimeKey === `tool:${node.construct}`)
+		(node.construct === undefined || runtimeKey === node.construct)
 	);
 }
 
@@ -440,7 +443,7 @@ export function extractYardProgramTopology(
 						? ({ kind: "tool", name: literal ? `aux: ${literal}` : "aux (dynamic)" } as const)
 						: kind === "yard"
 							? ({ kind: "run", depth: 1 } as const)
-							: ({ kind: "tool", name: kind } as const);
+							: ({ kind: kind as "all" | "sequence" } as const);
 		calls.push({
 			kind,
 			start: i,

@@ -573,4 +573,55 @@ describe("YardExecutionCard — inspectable (fullscreen, #406)", () => {
 		expect(rows.find((r) => r.includes("aux · x"))).toContain("├─");
 		expect(rows.find((r) => r.includes("aux · y"))).toContain("└─");
 	});
+
+	// all(items.map(aux)): the all() container span is structure, not an
+	// effect — five running scouts read as 5 running effects, not 6, and the
+	// container renders under its own label instead of as a tool row.
+	it("treats the all() container as structure for all(items.map(aux))", () => {
+		const scouts = Array.from({ length: 5 }, (_, i) => ({
+			id: `scout-${i}`,
+			parentId: "all",
+			node: { kind: "tool" as const, name: "aux:scout" },
+			phase: "started" as const,
+			seq: i + 3,
+			startSeq: i + 3,
+			startedAt: "2026-12-07T07:00:01.000Z",
+		}));
+		const fanout: YardTreeSnapshot = {
+			traceId: "trace",
+			runId: "run",
+			phase: "started",
+			nodes: [
+				{
+					id: "run",
+					parentId: null,
+					node: { kind: "run", depth: 0 },
+					phase: "started",
+					seq: 1,
+					startSeq: 1,
+				},
+				{
+					id: "all",
+					parentId: "run",
+					node: { kind: "all" },
+					phase: "started",
+					seq: 2,
+					startSeq: 2,
+					startedAt: "2026-12-07T07:00:00.000Z",
+				},
+				...scouts,
+			],
+		};
+		const frame =
+			render(React.createElement(YardExecutionCard, { tree: fanout, running: true })).lastFrame() ??
+			"";
+		expect(frame).toContain("5 effects");
+		expect(frame).not.toContain("6 effects");
+		expect(frame).toContain("◌5");
+		expect(frame).not.toContain("◌6");
+		expect(frame).toContain("all · parallel");
+		expect(frame).toContain("aux · scout");
+		expect(frame).toContain("└─ ◌ all · parallel");
+		expect(frame).toContain("aux · scout ×5 ◌◌◌◌◌");
+	});
 });

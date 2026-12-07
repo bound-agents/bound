@@ -161,7 +161,7 @@ describe("Yard timeline from runtime lifecycle", () => {
 				seq: 4,
 				node_id: "rt-all",
 				parent_id: "run-live",
-				node: { kind: "tool", name: "all" },
+				node: { kind: "all" },
 				started_at: "2026-12-03T10:00:02.000Z",
 			}),
 		);

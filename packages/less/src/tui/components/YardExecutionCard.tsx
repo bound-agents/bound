@@ -4,7 +4,14 @@ import type React from "react";
 import type { YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { formatDuration } from "../util/transcript";
-import { effectLabel, elapsedMs, oneLine, phaseColor, phaseGlyph } from "../util/yard-inspector";
+import {
+	effectLabel,
+	elapsedMs,
+	isYardStructure,
+	oneLine,
+	phaseColor,
+	phaseGlyph,
+} from "../util/yard-inspector";
 import { HighlightedCodeBlock } from "./HighlightedCode";
 import { StripeBox } from "./MessageBlock";
 
@@ -165,6 +172,8 @@ type NodeState = YardTreeSnapshot["nodes"][number];
 function kindColor(node: NodeState): string | undefined {
 	switch (node.node.kind) {
 		case "run":
+		case "all":
+		case "sequence":
 			return tokens.nodeRun;
 		case "tool":
 			return tokens.nodeTool;
@@ -188,10 +197,10 @@ function DurationFragment({ ms }: { ms: number }): React.ReactElement {
 	);
 }
 
-/** `✓3 ✗1 ◌2` status tally; zero buckets are omitted. */
+/** `✓3 ✗1 ◌2` status tally over effects (structure nodes excluded); zero buckets are omitted. */
 function StatusTally({ nodes }: { nodes: readonly NodeState[] }): React.ReactElement | null {
 	const counts = { completed: 0, failed: 0, started: 0 };
-	for (const node of nodes) counts[node.phase]++;
+	for (const node of nodes) if (!isYardStructure(node)) counts[node.phase]++;
 	const parts = (["completed", "failed", "started"] as const).filter((p) => counts[p] > 0);
 	if (parts.length === 0) return null;
 	return (
@@ -461,7 +470,7 @@ export function YardExecutionCard({
 					},
 				]
 			: graphRows;
-	const effects = tree.nodes.filter((node) => node.node.kind !== "run");
+	const effects = tree.nodes.filter((node) => !isYardStructure(node));
 	const effectCount = effects.length;
 	// Mirrors MessageBlock's stripeWidth computation so Yard turns align
 	// with every other turn in the transcript.

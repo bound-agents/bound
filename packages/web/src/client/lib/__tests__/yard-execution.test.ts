@@ -698,7 +698,7 @@ describe("static Yard topology lifecycle matching", () => {
 				seq: 4,
 				node_id: "runtime-all",
 				parent_id: "root-live",
-				node: { kind: "tool", name: "all" },
+				node: { kind: "all" },
 			}),
 			event({
 				seq: 5,
@@ -723,7 +723,7 @@ describe("static Yard topology lifecycle matching", () => {
 				seq: 8,
 				node_id: "runtime-sequence",
 				parent_id: "root-live",
-				node: { kind: "tool", name: "sequence" },
+				node: { kind: "sequence" },
 			}),
 			event({
 				seq: 9,
@@ -765,7 +765,7 @@ describe("static Yard topology lifecycle matching", () => {
 				seq: 2,
 				node_id: "runtime-all",
 				parent_id: "root",
-				node: { kind: "tool", name: "all" },
+				node: { kind: "all" },
 			}),
 		);
 		for (const [seq, node_id] of [
@@ -805,7 +805,7 @@ describe("static Yard topology lifecycle matching", () => {
 				seq: 2,
 				node_id: "runtime-sequence",
 				parent_id: "root",
-				node: { kind: "tool", name: "sequence" },
+				node: { kind: "sequence" },
 			}),
 		);
 		state = reduceYardExecution(
@@ -814,7 +814,7 @@ describe("static Yard topology lifecycle matching", () => {
 				seq: 3,
 				node_id: "runtime-all-1",
 				parent_id: "runtime-sequence",
-				node: { kind: "tool", name: "all" },
+				node: { kind: "all" },
 			}),
 		);
 		state = reduceYardExecution(
@@ -823,7 +823,7 @@ describe("static Yard topology lifecycle matching", () => {
 				seq: 4,
 				node_id: "runtime-all-2",
 				parent_id: "runtime-sequence",
-				node: { kind: "tool", name: "all" },
+				node: { kind: "all" },
 			}),
 		);
 		state = reduceYardExecution(
@@ -872,7 +872,7 @@ describe("variable-composed static topology lifecycle matching", () => {
 				seq: 2,
 				node_id: "runtime-all",
 				parent_id: "root",
-				node: { kind: "tool", name: "all" },
+				node: { kind: "all" },
 			}),
 		);
 		for (const [seq, node_id] of [

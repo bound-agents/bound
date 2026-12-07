@@ -138,8 +138,8 @@ describe("yard lifecycle events", () => {
 		await invoke(
 			'function* main() { yield all([1, 2].map(() => tool("plain", {}))); return yield sequence([tool("plain", {})]); }',
 		);
-		const allStart = events.find((e) => e.node.kind === "tool" && e.node.name === "all");
-		const seqStart = events.find((e) => e.node.kind === "tool" && e.node.name === "sequence");
+		const allStart = events.find((e) => e.node.kind === "all");
+		const seqStart = events.find((e) => e.node.kind === "sequence");
 		expect(allStart?.phase).toBe("started");
 		expect(seqStart?.phase).toBe("started");
 		const leaves = events.filter(
