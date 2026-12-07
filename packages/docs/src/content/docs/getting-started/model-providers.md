@@ -104,16 +104,26 @@ Pricing comes from Copilot's own catalog, so the entry needs no manual per-token
 
 ### Sign in from the web UI
 
-**Settings > Models > OAuth providers** lists every `github-copilot` and `chatgpt-oauth` backend declared in this host's `model_backends`, with its sign-in state, account, and access-token expiry. **Sign in** (or **Re-authenticate**) runs the same flow as `bound login` and applies the new tokens without a restart.
+**Settings > Models > OAuth providers** lists every `github-copilot` and `chatgpt-oauth` backend declared on this host or any online peer in the cluster, with its host label (for peer backends), sign-in state, account, and access-token expiry. **Sign in** (or **Re-authenticate**) runs the login on the declaring host, writes tokens to that host's token store, and applies them without a restart.
 
 - **GitHub Copilot** shows the verification URL and a copyable user code, then flips to **Signed in** once the device is approved on github.com.
-- **ChatGPT** opens the authorize URL in a new tab. OpenAI redirects that tab to `http://localhost:1455/auth/callback`, so a listener has to run on the machine the browser runs on. When the browser connects to a remote host, such as a hub's web UI from a laptop, an online peer can catch the redirect and relay it back. Use **Catch the ChatGPT localhost:1455 redirect on** to choose the peer.
+- **ChatGPT** opens the authorize URL in a new tab. OpenAI redirects that tab to `http://localhost:1455/auth/callback`, so a listener has to run on the machine the browser runs on. When the browser runs on a different host from the backend, use **Catch the ChatGPT localhost:1455 redirect on** to pick the host running the browser; that peer catches the redirect and relays it to the declaring host.
 
 When no listener is available, because another login holds port 1455 or no peer is online, the panel says why. Expand **Paste the redirect URL**, copy the full `http://localhost:1455/auth/callback?code=<code>&state=<state>` address from the browser, and submit it. An unfinished ChatGPT attempt expires after 10 minutes.
 
 **Add another OAuth backend** builds a `model_backends.js` entry with its own `token_store_path` for a second account. Add it to the config, reload Bound (`SIGHUP` or a restart), then sign it in from the panel.
 
 For the underlying endpoints, see the [HTTP API reference](/bound/reference/http-api/).
+
+### Sign in to a remote host from the CLI
+
+To sign in a declared `github-copilot` or `chatgpt-oauth` backend on this host or any online peer through a running local daemon, pass `--backend`:
+
+```bash
+bound login --backend copilot --host hub-host
+```
+
+Omit `--host` when the backend ID is declared locally or on only one online peer. `--host` accepts a host name or site ID. The declaring host runs the flow against its own token store and keeps the tokens; for ChatGPT, the local daemon catches the `localhost:1455` redirect and relays it to the declaring host, falling back to pasting the redirect URL if port `1455` is unavailable.
 
 ### Run multiple accounts on one host
 

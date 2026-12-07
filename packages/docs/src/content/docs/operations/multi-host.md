@@ -148,6 +148,22 @@ maintenance window; the commands below do not provide an atomic transition or ro
 See the [CLI and operations reference](/bound/operations/cli/) for `drain`, recovery,
 consistency-check, and maintenance commands.
 
+## Sign in to a remote host's OAuth provider
+
+A `chatgpt-oauth` or `github-copilot` backend declared on a headless hub or remote spoke can be
+signed in from any online node in the cluster. Tokens stay on the host that declares the backend
+and take effect without a restart.
+
+- **Web UI:** Open **Settings > Models > OAuth providers** on any online host. Backends declared
+  on peers appear with an `on <host>` label. Select **Sign in** (or **Re-authenticate**). For
+  ChatGPT, set **Catch the ChatGPT localhost:1455 redirect on** to the host running your browser
+  so it relays the callback to the declaring host.
+- **CLI:** Run `bound login --backend <id> --host <host>` on a machine with a running daemon and
+  browser. Omit `--host` when `<id>` is declared on only one online peer.
+
+See [Sign in with a subscription](/bound/getting-started/model-providers/#sign-in-with-a-subscription)
+for provider-specific steps and the redirect-URL paste fallback.
+
 ## Tune a slow inference relay
 
 Keep the default relay timeouts unless a slow inference backend needs more time. To set an

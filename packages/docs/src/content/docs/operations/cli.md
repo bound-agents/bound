@@ -265,6 +265,20 @@ fails at startup with an error naming the file and the matching `bound login ...
 command. See
 [multiple accounts on one host](/bound/getting-started/model-providers/#run-multiple-accounts-on-one-host).
 
+Sign in a declared `chatgpt-oauth` or `github-copilot` backend on this host or any online peer
+through a running local daemon:
+
+```text
+bound login --backend ID [--host HOST] [--url DAEMON_URL]
+```
+
+`--backend` targets a backend declared in `model_backends` on the local daemon or an online
+cluster peer. When `--host` is omitted, a matching local backend takes precedence; otherwise the
+backend ID must be unique across online peers. Pass `--host` with a host name or site ID to
+select a specific peer. The declaring host runs the flow and writes tokens to its own token
+store. For `chatgpt-oauth`, the local daemon catches the `localhost:1455` callback and relays it
+to the declaring host, or prompts for the pasted redirect URL if no listener binds.
+
 To sign in from the web UI instead, see
 [Sign in from the web UI](/bound/getting-started/model-providers/#sign-in-from-the-web-ui).
 Provider setup is covered in [Model providers](/bound/getting-started/model-providers/).
