@@ -73,7 +73,7 @@ Creating a check provisions a delivery thread and a pending event task. Choose a
 
 Commands run inside Bound's sandbox with a 60-second default timeout (configurable up to 600 seconds) and a 60-second minimum interval. Captured output is capped at 16 KB per stream. In a multi-host cluster, one elected host executes scheduled checks, and another host takes over if it goes offline.
 
-Update settings with `boundctl check update --name <name>` (changing `--command` or `--trigger` resets the `on_change` baseline), or retire a check with `boundctl check delete <name>`. Deleting a check cancels its linked event task while keeping the delivery thread. See [Manage scheduled pre-checks](/bound/operations/cli/#manage-scheduled-pre-checks) and [Scheduled pre-checks](/bound/reference/http-api/#scheduled-pre-checks) for all flags and endpoints.
+Update settings with `boundctl check update --name <name>` (changing `--command` or `--trigger` resets the `on_change` baseline), or retire a check with `boundctl check delete <name>`. Deleting a check cancels its linked event task while keeping the delivery thread. See [Create a scheduled pre-check](/bound/integrations/scheduled-checks/) for the full setup guide, [Manage scheduled pre-checks](/bound/operations/cli/#manage-scheduled-pre-checks) for CLI flags, and [Scheduled pre-checks](/bound/reference/http-api/#scheduled-pre-checks) for HTTP endpoints.
 
 ## Chain dependent tasks
 

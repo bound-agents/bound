@@ -48,6 +48,7 @@ export const sidebar: SidebarGroup[] = [
 			{ label: "Connect MCP servers", slug: "integrations/mcp-servers" },
 			{ label: "Create a webhook", slug: "integrations/webhooks" },
 			{ label: "Add an RSS feed", slug: "integrations/rss-feeds" },
+			{ label: "Create a scheduled pre-check", slug: "integrations/scheduled-checks" },
 			{ label: "Manage skills", slug: "integrations/skills" },
 		],
 	},
