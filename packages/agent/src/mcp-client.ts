@@ -18,6 +18,13 @@ export interface MCPServerConfig {
 	name: string;
 	command?: string;
 	args?: string[];
+	/**
+	 * Extra environment variables for a stdio server. The SDK transport layers
+	 * these over its safe inherited default set (PATH, HOME, USER, …), so a
+	 * config entry adds or overrides variables without leaking the full host
+	 * environment into the child process.
+	 */
+	env?: Record<string, string>;
 	url?: string;
 	transport: "stdio" | "http";
 	headers?: Record<string, string>;
@@ -299,6 +306,7 @@ export class MCPClient {
 			const transport = new StdioClientTransport({
 				command: this.serverConfig.command,
 				args: this.serverConfig.args,
+				env: this.serverConfig.env,
 			});
 			await this.client.connect(transport);
 		} else {

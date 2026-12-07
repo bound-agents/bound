@@ -59,6 +59,45 @@ describe("MCPClient.connect transport validation", () => {
 		expect(connectArg).toBeDefined();
 	});
 
+	it("forwards the stdio env map to the transport", async () => {
+		const client = makeClient("stdio", {
+			command: "true",
+			env: { MCP_TOKEN: "secret", PATH: "/custom/bin" },
+		});
+		let connectArg: unknown;
+		patch(
+			client,
+			{
+				connect: async (t: unknown) => {
+					connectArg = t;
+				},
+			},
+			false,
+		);
+		await client.connect();
+		const params = (connectArg as { _serverParams: { env?: Record<string, string> } })
+			._serverParams;
+		expect(params.env).toEqual({ MCP_TOKEN: "secret", PATH: "/custom/bin" });
+	});
+
+	it("leaves the stdio env unset when the config has none", async () => {
+		const client = makeClient("stdio", { command: "true" });
+		let connectArg: unknown;
+		patch(
+			client,
+			{
+				connect: async (t: unknown) => {
+					connectArg = t;
+				},
+			},
+			false,
+		);
+		await client.connect();
+		const params = (connectArg as { _serverParams: { env?: Record<string, string> } })
+			._serverParams;
+		expect(params.env).toBeUndefined();
+	});
+
 	it("connects over http via the stubbed SDK client", async () => {
 		const client = makeClient("http", {
 			url: "https://example.test/mcp",
