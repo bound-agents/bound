@@ -102,7 +102,7 @@ Client configuration lives in `~/.bound/less/`:
 
 | File | Purpose |
 | --- | --- |
-| `config.js` / `config.json` | Server URL, default model, context files, and shell override. The optional JS base is overlaid by writable JSON preferences. |
+| `config.js` / `config.json` | Server URL, default model, context files, sandbox policy, and shell override. The optional JS base is overlaid by writable JSON preferences. |
 | `mcp.js` / `mcp.json` | Local MCP servers, separate from the server's `mcp.json`. The optional JS base is overlaid by writable JSON preferences. |
 
 ### Context files
@@ -117,6 +117,29 @@ repository-scoped base file. When `AGENTS.md` is present, `CLAUDE.md` is skipped
 `AGENTS.local.md` similarly takes precedence over `CLAUDE.local.md`).
 
 Context files are read once at session start. Instruction files in subdirectories, such as a nested `AGENTS.md`, are delivered to the agent when it first reads a file in that subtree.
+
+### Sandbox configuration
+
+The `sandbox` key in `~/.bound/less/config.json` (or `config.js`) accepts a boolean (default `true`) or an object:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Enables OS-level write confinement and in-process path guards. |
+| `profile` | `"default"` or `"strict"` | `"default"` | Read posture. `"default"` leaves the filesystem readable; `"strict"` hides host credential stores and history files from commands and file tools. |
+| `denyRead` | string array | `[]` | Extra paths to block from reads and writes, added on top of `profile`. Accepts absolute paths, `~/...`, or home-relative paths. |
+| `writablePaths` | string array | `[]` | Extra directories commands and file tools may write to beyond the working directory and temporary directories. |
+| `network` | `"open"` or `"blocked"` | `"open"` | Controls outbound network access for sandboxed shell commands. |
+| `onUnavailable` | `"error"` or `"passthrough"` | `"error"` | Behavior when the platform sandbox cannot start: refuse the command or run unsandboxed. |
+
+When `profile` is `"strict"`, `boundless` blocks reads and writes to these home-relative paths:
+
+- **Cloud, SSH, and secret stores:** `.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.docker/config.json`, `.config/gh`, `.config/hub`, `.config/gcloud`, `.config/op`, `.config/doctl`, `.terraform.d/credentials.tfrc.json`, `.vault-token`, `.password-store`
+- **Package and Git credentials:** `.netrc`, `.npmrc`, `.yarnrc.yml`, `.pypirc`, `.git-credentials`, `.cargo/credentials`, `.cargo/credentials.toml`
+- **Shell and REPL history:** `.bash_history`, `.zsh_history`, `.python_history`, `.psql_history`, `.mysql_history`, `.node_repl_history`
+
+Denied paths are enforced by both the OS sandbox and the `boundless` file, search, copy, and code-intelligence tools. Symlinks are resolved before access checks, so a link inside the working directory that targets a denied path is refused. Directory-walking tools (`boundless_search`, `boundless_find_symbol`, `boundless_ast_query`) skip denied paths.
+
+On Windows, the AppContainer lowbox drops read-only `PATH` roots that overlap a denied path and refuses to start a command if a writable root (the working directory, temporary directory, Git worktree metadata, or an entry in `writablePaths`) contains a denied path.
 
 ## Status and tool output
 

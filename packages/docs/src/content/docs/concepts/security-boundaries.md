@@ -68,9 +68,9 @@ connected client filesystem supplied by a live terminal session.
 
 | Operation | Agent virtual filesystem | Connected client filesystem |
 | --- | --- | --- |
-| Read a file | Reads database-backed virtual content | Reads through tools supplied by a connected terminal client, subject to that client process's OS permissions |
+| Read a file | Reads database-backed virtual content | Reads through tools supplied by a connected terminal client, subject to that client process's OS permissions and any configured deny-read rules |
 | Write or edit a file | Changes virtual content persisted by Bound | Changes host content within the client's write boundary |
-| Run a shell command | Runs `bms_bash` inside an isolated Linux guest over the virtual filesystem, with no host disk access and direct network access unless jailed in `network.json` | Runs through the client under OS-level write confinement |
+| Run a shell command | Runs `bms_bash` inside an isolated Linux guest over the virtual filesystem, with no host disk access and direct network access unless jailed in `network.json` | Runs through the client under OS-level write confinement and optional credential read-denial |
 | Continue on another turn | Persisted virtual files remain available | Requires an applicable client session and its tools |
 | Appear on another Bound host | Selected virtual file state can synchronize | Client files do not synchronize through Bound's file state |
 
@@ -110,11 +110,9 @@ The `boundless` terminal client connects a local working directory to Bound and 
 and shell tools. These tools operate on the connected client's filesystem, so their
 availability and effects are tied to that session.
 
-Reads can reach files that the client process's operating-system permissions allow. Writes and
-shell commands run under OS-level write confinement: writes are restricted to the working
-directory and temporary directories allowed by the platform sandbox (seatbelt on macOS,
-bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks`
-stay read-only on every platform while ordinary Git state remains writable.
+By default, reads can reach files that the client process's operating-system permissions allow. Writes and shell commands run under OS-level write confinement: writes are restricted to the working directory and temporary directories allowed by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only on every platform while ordinary Git state remains writable.
+
+Setting `sandbox.profile` to `"strict"` adds read and write denial for common host credential stores and shell history files, and `sandbox.denyRead` extends that list with extra paths. Both the OS sandbox and the client's file, search, copy, and code-intelligence tools enforce these rules and resolve symlinks before granting access. See [Sandbox configuration](/bound/reference/boundless/#sandbox-configuration) for the protected path list and options.
 
 ## Limits of these controls
 
@@ -123,8 +121,7 @@ deployment boundary. Application-level authentication for the web server belongs
 external proxy, because the Responses API ignores bearer tokens. Transport encryption
 protects traffic in transit. Keys and allowlists govern party authorization. Tool
 confirmation gates operator approval for a call. The host OS provides process isolation.
-Write confinement restricts where host writes can land. Read access and outbound tools
-follow their own permissions.
+Write confinement restricts where host writes can land, and the `strict` sandbox profile hides listed host credential stores from client commands and file tools. Other readable files and outbound tools follow their own permissions.
 
 ## Related documentation
 

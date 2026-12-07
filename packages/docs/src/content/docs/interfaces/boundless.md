@@ -56,11 +56,7 @@ trees directly. See [Code-intelligence tools](/bound/reference/agent-tools/#code
 for their full capabilities and parameters.
 
 :::danger[Filesystem access]
-Read access follows the operating-system permissions of the `boundless` process. Writes and shell
-commands are confined to the working directory and temporary directories by the platform sandbox
-(seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config`
-and `.git/hooks` stay read-only, and direct writes to Bound's system database are blocked. Start
-`boundless` in a directory whose contents are appropriate for the thread to access.
+By default, read access follows the operating-system permissions of the `boundless` process; set `sandbox.profile` to `"strict"` to hide host credential stores and shell history. Writes and shell commands are confined to the working directory and temporary directories by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only, and direct writes to Bound's system database are blocked. Start `boundless` in a directory whose contents are appropriate for the thread to access.
 :::
 
 ### Long-running commands in the background
@@ -79,12 +75,27 @@ The shell sandbox hides the process table, so `ps`, `pgrep`, and `pkill` inside 
 For details about host-tool trust boundaries and shell write confinement, read
 [Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/).
 
+## Hide host credentials with the strict profile
+
+Set `sandbox.profile` to `"strict"` in `~/.bound/less/config.json` to block sandboxed shell commands and `boundless` file, search, copy, and code-intelligence tools from reading or writing common host credential stores and shell history files. Add `denyRead` to hide extra paths alongside the active profile:
+
+```json
+{
+  "sandbox": {
+    "profile": "strict",
+    "denyRead": ["~/.config/my-cli"]
+  }
+}
+```
+
+Run `/sandbox` in a session to confirm the active profile and denied path list. See [Sandbox configuration](/bound/reference/boundless/#sandbox-configuration) for the full list of protected paths and options.
+
 ## Override the sandbox for one thread
 
 The sandbox default comes from the `sandbox` key in `~/.bound/less/config.json`. Use the `/sandbox` command to change it for the current thread when a task needs looser confinement, for example when working on the sandbox code itself.
 
-- `/sandbox` reports the thread's effective mode and writable paths.
-- `/sandbox off` runs this thread's commands unsandboxed and lets `boundless_write`, `boundless_edit`, and `boundless_copy` write outside the working directory. This removes write confinement entirely, including the read-only protection on `.git/config` and `.git/hooks`.
+- `/sandbox` reports the thread's effective mode, writable paths, active profile, and any denied read paths.
+- `/sandbox off` runs this thread's commands unsandboxed and lets `boundless_write`, `boundless_edit`, and `boundless_copy` write outside the working directory. This removes write confinement, read-only protection on `.git/config` and `.git/hooks`, and any `strict` or `denyRead` read restrictions.
 - `/sandbox allow <path>` keeps the sandbox on and grants one more writable path for this thread, for shell commands and the file tools alike. Repeat to add several. The path must exist.
 - `/sandbox on` clears the override and returns to the configured default.
 
