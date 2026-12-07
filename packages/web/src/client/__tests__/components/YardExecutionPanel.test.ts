@@ -73,8 +73,9 @@ describe("YardExecutionPanel", () => {
 				"Execution status: Running",
 			);
 			const progress = target.querySelector(".progress")?.textContent ?? "";
-			expect(progress).toContain("1/2 nodes settled");
-			expect(progress).toContain("1 running");
+			// The root run node is structure, not a step (#477).
+			expect(progress).toContain("1/1 nodes settled");
+			expect(progress).not.toContain("running");
 		},
 		TIMEOUT,
 	);
@@ -298,12 +299,23 @@ describe("YardExecutionPanel", () => {
 	it(
 		"announces progress to the live region after the debounce",
 		async () => {
-			const { target } = await mountPanel(tree());
+			const running = tree();
+			running.nodes.push(
+				node({
+					id: "inf0",
+					parentId: "run0",
+					runtimeId: "inf0",
+					node: { kind: "inference", model: "opus" },
+					phase: "started",
+					startSeq: 2,
+				}),
+			);
+			const { target } = await mountPanel(running);
 			const live = target.querySelector(".sr-only") as HTMLElement;
 			expect(live.getAttribute("aria-live")).toBe("polite");
 			await new Promise((resolve) => setTimeout(resolve, 260));
 			await dom.settle(4);
-			expect(live.textContent).toContain("nodes settled");
+			expect(live.textContent).toContain("1 of 2 nodes settled");
 			expect(live.textContent).toContain("1 running");
 		},
 		TIMEOUT,

@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { formatYardInspectorValue, formatYardValue } from "@bound/shared/yard-format";
-	import { type YardTreeSnapshot, yardProgress } from "../lib/yard-execution";
+	import type { YardTreeSnapshot } from "../lib/yard-execution";
 	import {
 		buildYardTimeline,
 		formatDuration,
 		type YardTimelineNode,
 		type YardTimelineStatus,
+		yardProgress,
 	} from "../lib/yard-timeline";
 	import YardCodeBlock from "./YardCodeBlock.svelte";
 
@@ -25,7 +26,7 @@
 
 	const timeline = $derived(buildYardTimeline(tree, nowMs));
 	const heading = $derived(tree.phase === "started" ? "Yard execution" : `Yard ${tree.phase}`);
-	const counts = $derived(yardProgress(tree));
+	const counts = $derived(yardProgress(timeline));
 	const statusText = $derived(
 		tree.phase === "started" ? "Running" : tree.phase === "failed" ? "Failed" : "Complete",
 	);

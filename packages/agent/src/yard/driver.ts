@@ -71,6 +71,12 @@ const MAX_SCHEMA_RETRIES = 2;
 export interface YardHost {
 	dispatchTool(name: string, args: JsonValue): Promise<unknown>;
 	dispatchInference(model: string, request: YardInferenceRequest): Promise<unknown>;
+	/**
+	 * Optional observation seam around an `all()` / `sequence()` compound. The
+	 * host must call `run` exactly once and return its outcome; it may wrap it
+	 * (e.g. in a lifecycle span) so the compound's leaves bind under it.
+	 */
+	dispatchCompound?(kind: "all" | "sequence", run: () => Promise<unknown>): Promise<unknown>;
 }
 
 /**
@@ -617,7 +623,7 @@ async function mapWithConcurrency(
 	return results;
 }
 
-/** Dispatch a validated effect. Only leaf effects touch the host seam. */
+/** Dispatch a validated effect. Leaf effects touch the host seam; compounds may be observed by it. */
 async function dispatchEffect(
 	payload: YardEffectPayload,
 	host: YardHost,
@@ -633,19 +639,24 @@ async function dispatchEffect(
 		case "all": {
 			const settled = payload.options?.errors === "settled";
 			const limit = payload.options?.concurrency ?? payload.children.length;
-			return mapWithConcurrency(
-				payload.children,
-				limit,
-				(child) => dispatchEffect(child, host, usage),
-				settled,
-			);
+			const run = () =>
+				mapWithConcurrency(
+					payload.children,
+					limit,
+					(child) => dispatchEffect(child, host, usage),
+					settled,
+				);
+			return host.dispatchCompound ? host.dispatchCompound("all", run) : run();
 		}
 		case "sequence": {
-			const out: unknown[] = [];
-			for (const child of payload.children) {
-				out.push(await dispatchEffect(child, host, usage));
-			}
-			return out;
+			const run = async () => {
+				const out: unknown[] = [];
+				for (const child of payload.children) {
+					out.push(await dispatchEffect(child, host, usage));
+				}
+				return out;
+			};
+			return host.dispatchCompound ? host.dispatchCompound("sequence", run) : run();
 		}
 	}
 }

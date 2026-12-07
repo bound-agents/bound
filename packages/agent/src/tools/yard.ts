@@ -25,6 +25,7 @@ import {
 	AUX_LOOP_ABORTED_KEY,
 	type AuxFatalKey,
 } from "./aux-dispatch-rejection";
+import { runWithAuxThreadHook } from "./aux-thread-hook";
 import { defineToolSchema } from "./tool-schema";
 
 /**
@@ -482,10 +483,15 @@ function* main(input) {
  * (design plan, "Trace": each yielded tool or inference call and its
  * timing/status).
  */
-/** Facts an effect body learns while running, carried on its terminal lifecycle event. */
+/** Facts an effect body learns while running, carried on its lifecycle events. */
 interface EffectReport {
 	/** Child thread an `aux` effect ran on, so the UI can link straight to it. */
 	auxThreadId?: string;
+	/**
+	 * Announce the child thread at dispatch time (#479): records it and emits a
+	 * `started` update carrying `aux_thread_id` while the effect is still running.
+	 */
+	announceAuxThread(threadId: string): void;
 }
 
 async function withEffectSpan<T>(
@@ -498,7 +504,21 @@ async function withEffectSpan<T>(
 	const nodeId = randomUUID();
 	const parentId = yardNodeStorage.getStore() ?? null;
 	const runId = scope.runId ?? scope.traceId;
-	const report: EffectReport = {};
+	const report: EffectReport = {
+		announceAuxThread(threadId) {
+			if (!threadId || report.auxThreadId === threadId) return;
+			report.auxThreadId = threadId;
+			emitLifecycle(ctx, scope, {
+				run_id: runId,
+				node_id: nodeId,
+				parent_id: parentId,
+				phase: "started",
+				node,
+				started_at: startedAt,
+				aux_thread_id: threadId,
+			});
+		},
+	};
 	const startedAt = new Date().toISOString();
 	const recordAuxThread = (phase: "completed" | "failed", finishedAt: string): void => {
 		if (!report.auxThreadId || node.kind !== "tool") return;
@@ -721,7 +741,10 @@ function createYardHost(
 								`tool "${name}" has no direct execute path and cannot be used from yard`,
 							);
 						}
-						return tool.execute(args as Record<string, unknown>);
+						return runWithAuxThreadHook(
+							(threadId) => report.announceAuxThread(threadId),
+							() => tool.execute?.(args as Record<string, unknown>),
+						);
 					};
 
 					// Nested yard is orchestration, not leaf work — no permit, so a
@@ -944,6 +967,19 @@ function createYardHost(
 						if (semaphoreHeld) scope.semaphore.release();
 					}
 				},
+			);
+		},
+
+		dispatchCompound(kind: "all" | "sequence", run: () => Promise<unknown>): Promise<unknown> {
+			// Container lifecycle span (#476): leaves dispatched inside bind under it
+			// through yardNodeStorage, so the UI can attach dynamic children to the
+			// static `all()` / `sequence()` region instead of the run root.
+			return withEffectSpan(
+				ctx,
+				scope,
+				{ kind: "tool", name: kind },
+				{ "yard.effect.kind": kind },
+				() => run(),
 			);
 		},
 	};

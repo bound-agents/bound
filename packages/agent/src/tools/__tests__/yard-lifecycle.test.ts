@@ -126,6 +126,63 @@ describe("yard lifecycle events", () => {
 		expect(terminal.map((event) => event.aux_thread_id)).toEqual(["child-1", "child-2"]);
 	});
 
+	it("wraps all()/sequence() in container lifecycle events that parent their leaves (#476)", async () => {
+		registry.set("plain", {
+			kind: "builtin",
+			toolDefinition: {
+				type: "function",
+				function: { name: "plain", description: "x", parameters: {} },
+			},
+			execute: async () => "ok",
+		});
+		await invoke(
+			'function* main() { yield all([1, 2].map(() => tool("plain", {}))); return yield sequence([tool("plain", {})]); }',
+		);
+		const allStart = events.find((e) => e.node.kind === "tool" && e.node.name === "all");
+		const seqStart = events.find((e) => e.node.kind === "tool" && e.node.name === "sequence");
+		expect(allStart?.phase).toBe("started");
+		expect(seqStart?.phase).toBe("started");
+		const leaves = events.filter(
+			(e) => e.node.kind === "tool" && e.node.name === "plain" && e.phase === "started",
+		);
+		expect(leaves.map((e) => e.parent_id)).toEqual([
+			allStart?.node_id,
+			allStart?.node_id,
+			seqStart?.node_id,
+		]);
+		const allDone = events.find((e) => e.node_id === allStart?.node_id && e.phase === "completed");
+		expect(allDone?.seq).toBeGreaterThan(Math.max(...leaves.slice(0, 2).map((e) => e.seq)));
+	});
+
+	it("surfaces the aux child thread on a started update before the aux finishes (#479)", async () => {
+		const { notifyAuxThreadCreated } = await import("../aux-thread-hook.js");
+		let seenWhileRunning: YardExecutionEvent | undefined;
+		registry.set("aux", {
+			kind: "builtin",
+			toolDefinition: {
+				type: "function",
+				function: { name: "aux", description: "x", parameters: {} },
+			},
+			execute: async () => {
+				notifyAuxThreadCreated("child-early");
+				// A second announcement from a nested dispatch is ignored.
+				notifyAuxThreadCreated("child-other");
+				seenWhileRunning = events.find((e) => e.aux_thread_id === "child-early");
+				return { content: "done", metadata: { aux_thread: "child-early" } };
+			},
+		});
+		await invoke('function* main() { return yield aux("scout", "survey"); }');
+		expect(seenWhileRunning?.phase).toBe("started");
+		expect(seenWhileRunning?.node).toEqual({ kind: "tool", name: "aux:scout" });
+		const effect = events.filter((e) => e.node_id === seenWhileRunning?.node_id);
+		expect(effect.map((e) => [e.phase, e.aux_thread_id])).toEqual([
+			["started", undefined],
+			["started", "child-early"],
+			["completed", "child-early"],
+		]);
+		expect(events.some((e) => e.aux_thread_id === "child-other")).toBe(false);
+	});
+
 	it("returns bare JSON content when no aux thread ran", async () => {
 		const out = await invoke("function* main() { return 1; }");
 		expect(typeof out).toBe("string");

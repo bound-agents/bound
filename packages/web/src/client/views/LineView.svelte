@@ -50,6 +50,7 @@
 		attachedSessionLabel,
 		attachedSessionTitle,
 	} from "../lib/session-badge";
+	import { handOffStreamingToolInput } from "../lib/streaming-handoff";
 	import { MAX_THREAD_TITLE_LENGTH, resolveTitleEdit } from "../lib/thread-title";
 	import {
 		EMPTY_YARD_STATE,
@@ -121,7 +122,13 @@
 	let yardState = $state<YardExecutionState>(EMPTY_YARD_STATE);
 	const yardTrees = $derived([...yardState.live.values(), ...yardState.completed]);
 	const onYardExecution = (event: YardExecutionEvent): void => {
-		if (event.thread_id === threadId) yardState = reduceYardExecution(yardState, event);
+		if (event.thread_id !== threadId) return;
+		yardState = reduceYardExecution(yardState, event);
+		// The live Yard panel now owns this call's preview (#478).
+		streamingToolInputs = handOffStreamingToolInput(streamingToolInputs, threadId, {
+			type: "yard:execution",
+			event,
+		});
 	};
 
 	// Per-turn routing provenance (2026-11-21-model-routing.md §9.1), fetched on
@@ -243,6 +250,14 @@
 				agent_name?: string;
 				call_id?: string;
 			};
+			if (last.type === "aux:started") {
+				// The live aux card now owns this call's preview (#478).
+				streamingToolInputs = handOffStreamingToolInput(streamingToolInputs, threadId, {
+					type: "aux:started",
+					parentThreadId: aux.parent_thread_id,
+					callId: aux.call_id,
+				});
+			}
 			if (aux.parent_thread_id === threadId && aux.thread_id) {
 				pendingAuxInvokes = reducePendingAuxInvokes(pendingAuxInvokes, {
 					type: last.type,

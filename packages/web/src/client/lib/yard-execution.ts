@@ -70,26 +70,28 @@ export const EMPTY_YARD_STATE: YardExecutionState = {
 	pending: new Map(),
 };
 
-export interface YardProgress {
-	total: number;
-	settled: number;
-	failed: number;
-	running: number;
-}
-
-/** Counts terminal presentation states without treating them as individual successes. */
-export function yardProgress(tree: YardTreeSnapshot): YardProgress {
-	return {
-		total: tree.nodes.length,
-		settled: tree.nodes.filter((node) => ["completed", "failed", "settled"].includes(node.phase))
-			.length,
-		failed: tree.nodes.filter((node) => node.phase === "failed").length,
-		running: tree.nodes.filter((node) => node.phase === "started").length,
-	};
-}
-
 function snapshotNodes(nodes: Map<string, YardNodeState>): YardNodeState[] {
 	return [...nodes.values()].sort((a, b) => a.startSeq - b.startSeq).map((node) => ({ ...node }));
+}
+
+function isTreeRoot(node: YardNodeState): boolean {
+	return node.node.kind === "run" && node.parentId === null;
+}
+
+/**
+ * Static topology numbers its nodes 1..N in program order while runtime events
+ * carry the run-wide `event.seq`, so the two numberings collide (#476). A
+ * runtime-only effect in a tree that has a static plan is anchored just after
+ * the latest static node already bound to a runtime event, inside the open
+ * interval to the next static position: unbound later steps stay after it.
+ */
+function runtimeStartSeq(ordered: YardNodeState[], seq: number): number {
+	const staticNodes = ordered.filter((node) => node.effectKey !== undefined && !isTreeRoot(node));
+	if (staticNodes.length === 0) return seq;
+	const anchor = staticNodes
+		.filter((node) => node.runtimeId !== undefined)
+		.reduce((max, node) => Math.max(max, node.startSeq), 0);
+	return anchor + 1 - 1 / (seq + 1);
 }
 
 function isRootEvent(event: YardExecutionEvent): boolean {
@@ -171,7 +173,7 @@ function fold(
 			node: existing?.node ?? event.node,
 			phase: event.phase,
 			seq: event.seq,
-			startSeq: existing?.startSeq ?? event.seq,
+			startSeq: existing?.startSeq ?? runtimeStartSeq(ordered, event.seq),
 			summary: event.summary ?? existing?.summary,
 			startedAt: existing?.startedAt ?? event.started_at,
 			finishedAt: event.finished_at ?? existing?.finishedAt,
@@ -185,7 +187,10 @@ function fold(
 	} else if (event.seq < existing.seq) {
 		nodes.set(targetId, {
 			...existing,
-			startSeq: Math.min(existing.startSeq, event.seq),
+			startSeq:
+				existing.effectKey === undefined
+					? Math.min(existing.startSeq, runtimeStartSeq(ordered, event.seq))
+					: existing.startSeq,
 			startedAt: existing.startedAt ?? event.started_at,
 			...runtimeFacts(event, existing),
 		});

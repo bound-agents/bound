@@ -7,9 +7,8 @@ import {
 	extractYardProgramTopology,
 	reconcileYardExecutions,
 	reduceYardExecution,
-	yardProgress,
 } from "../yard-execution";
-import { buildYardTimeline } from "../yard-timeline";
+import { buildYardTimeline, yardProgress } from "../yard-timeline";
 
 function event(overrides: Partial<YardExecutionEvent> = {}): YardExecutionEvent {
 	return {
@@ -333,7 +332,13 @@ describe("persisted Yard message reconstruction", () => {
 		const [historical] = completed;
 		if (!historical) throw new Error("missing reconstructed Yard execution");
 		expect(historical.nodes.every((node) => node.phase === "settled")).toBe(true);
-		expect(yardProgress(historical)).toEqual({ total: 6, settled: 6, failed: 0, running: 0 });
+		// Steps only: read, infer, aux — not the root run, sequence, or all (#477).
+		expect(yardProgress(buildYardTimeline(historical))).toEqual({
+			total: 3,
+			settled: 3,
+			failed: 0,
+			running: 0,
+		});
 	});
 
 	it("preserves a long persisted Yard program verbatim for the run inspector", async () => {

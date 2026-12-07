@@ -280,3 +280,32 @@ export function buildYardTimeline(tree: YardTreeSnapshot, nowMs?: number): YardT
 	);
 	return { root: { ...root, durationMs }, reconstructed, durationMs, ids };
 }
+
+export interface YardProgress {
+	total: number;
+	settled: number;
+	failed: number;
+	running: number;
+}
+
+const STEP_KINDS: ReadonlySet<YardTimelineKind> = new Set(["aux", "infer", "tool"]);
+
+/**
+ * Counts the execution steps the timeline renders (#477): the root run,
+ * `all()` / `sequence()` containers, nested runs, and dynamic placeholders are
+ * structure, not steps, and hidden placeholders are absent from the timeline.
+ */
+export function yardProgress(timeline: YardTimeline): YardProgress {
+	const progress: YardProgress = { total: 0, settled: 0, failed: 0, running: 0 };
+	const visit = (node: YardTimelineNode) => {
+		if (STEP_KINDS.has(node.kind)) {
+			progress.total += 1;
+			if (node.status === "running") progress.running += 1;
+			else if (node.status !== "pending") progress.settled += 1;
+			if (node.status === "error" || node.status === "cancelled") progress.failed += 1;
+		}
+		for (const child of node.children) visit(child);
+	};
+	visit(timeline.root);
+	return progress;
+}

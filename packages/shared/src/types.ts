@@ -1457,7 +1457,7 @@ export type YardExecutionEvent = {
 	 */
 	program_preview?: string;
 	result_preview?: string;
-	/** Child thread an `aux` effect ran on (terminal events only). */
+	/** Child thread an `aux` effect ran on: set on a dispatch-time `started` update once the thread exists, and on the terminal event. */
 	aux_thread_id?: string;
 	summary?: string;
 	tool_call_id?: string;

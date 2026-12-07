@@ -23,6 +23,7 @@ import {
 	AUX_DISPATCH_REJECTED_KEY,
 	AUX_LOOP_ABORTED_KEY,
 } from "./aux-dispatch-rejection";
+import { notifyAuxThreadCreated } from "./aux-thread-hook";
 import { defineToolSchema } from "./tool-schema";
 
 /**
@@ -407,6 +408,9 @@ async function handleInvoke(
 		...(callId ? { call_id: callId } : {}),
 		...(input.background ? { background: true } : {}),
 	});
+	// A synchronous caller awaiting this invoke (Yard) learns the child thread
+	// now rather than from the resolved result, so it can link the live run (#479).
+	if (!input.background) notifyAuxThreadCreated(threadId);
 
 	insertRow(
 		ctx.db,
