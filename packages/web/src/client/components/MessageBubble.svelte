@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isInlineMediaReplyMarker, parseInlineMedia } from "@bound/shared/inline-media";
 	import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { renderMarkdown } from "../lib/markdown";
@@ -115,6 +116,11 @@
 
 	const displayBlocks = $derived.by((): DisplayBlock[] => {
 		if (role !== "user" && role !== "assistant") return [{ kind: "text", text: content }];
+		// A media-only reply stores a `[showed: …]` marker for replay (#458);
+		// the gallery below already shows those items, so the marker is dropped.
+		const shownItems = role === "assistant" ? parseInlineMedia(metadata) : [];
+		const isMarker = (text: string) => isInlineMediaReplyMarker(text, shownItems);
+		if (isMarker(content)) return [];
 		if (!content.startsWith("[")) return [{ kind: "text", text: content }];
 		try {
 			const parsed = JSON.parse(content);
@@ -128,6 +134,7 @@
 						return { kind: "thinking", text, redacted };
 					}
 					if (b.type === "text" && typeof b.text === "string" && b.text) {
+						if (isMarker(b.text)) return null;
 						return { kind: "text", text: b.text };
 					}
 					const media = mediaItemFromBlock(b);

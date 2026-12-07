@@ -168,3 +168,30 @@ export function inlineMediaLabel(item: InlineMediaItem): string {
 	const detail = item.caption ? `${item.name} · ${item.caption}` : item.name;
 	return `[${item.kind}: ${detail}]`;
 }
+
+/** Marker content for a reply with no text when the items carry no names. */
+export const INLINE_MEDIA_FALLBACK_MARKER = "[showed inline media]";
+
+/**
+ * Content persisted for a reply that is only shown media: `[showed: chart.png, clip.mp3]`.
+ * Replay needs non-empty assistant text (Anthropic and Bedrock reject an
+ * empty text part), and the marker tells the model on later turns what it
+ * showed.
+ */
+export function inlineMediaReplyMarker(items: readonly Pick<InlineMediaItem, "name">[]): string {
+	const names = items.map((item) => item.name.trim()).filter((name) => name.length > 0);
+	return names.length > 0 ? `[showed: ${names.join(", ")}]` : INLINE_MEDIA_FALLBACK_MARKER;
+}
+
+/**
+ * True when `content` is the marker {@link inlineMediaReplyMarker} writes for
+ * `items`, so clients rendering those items can drop the redundant text.
+ */
+export function isInlineMediaReplyMarker(
+	content: string,
+	items: readonly Pick<InlineMediaItem, "name">[],
+): boolean {
+	if (items.length === 0) return false;
+	const trimmed = content.trim();
+	return trimmed === "" || trimmed === inlineMediaReplyMarker(items);
+}

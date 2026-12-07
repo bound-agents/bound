@@ -61,6 +61,7 @@ import {
 	HLC_ZERO,
 	INLINE_MEDIA_METADATA_KEY,
 	injectTraceContext,
+	inlineMediaReplyMarker,
 	parseJsonSafe,
 } from "@bound/shared";
 import { getConfirmedSyncWatermark } from "@bound/sync";
@@ -2394,7 +2395,28 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		}
 		// Media the `show` tool staged this run rides on the reply row's metadata
 		// (#458); a reply that is only media still persists so the user sees it.
+		// Its content is a non-empty marker naming the shown items: an empty
+		// string replays as an empty text part, which Anthropic and Bedrock reject.
 		const inlineMedia = takeStagedInlineMedia(this.config.threadId);
+		if (inlineMedia.length > 0 && !parsed.textContent?.trim()) {
+			const marker = inlineMediaReplyMarker(inlineMedia);
+			assistantContent =
+				parsed.thinking || parsed.thinkingRedactedData || parsed.thinkingEncryptedContent
+					? JSON.stringify(
+							this.buildAssistantToolCallBlocks(
+								marker,
+								{
+									thinking: parsed.thinking,
+									signature: parsed.thinkingSignature,
+									redactedData: parsed.thinkingRedactedData,
+									encryptedContent: parsed.thinkingEncryptedContent,
+									reasoningOrigin: parsed.thinkingReasoningOrigin,
+								},
+								[],
+							),
+						)
+					: serializeAssistantText(marker);
+		}
 		if (assistantContent || inlineMedia.length > 0) {
 			const assistantMsgId = insertThreadMessage(
 				this.ctx.db,

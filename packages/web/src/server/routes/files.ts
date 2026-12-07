@@ -78,8 +78,9 @@ export function detectMimeType(path: string): string {
 /**
  * Parse a single-range `Range: bytes=…` header against a body of `size`
  * bytes. Returns the inclusive byte span, `"unsatisfiable"` for a range
- * outside the body, or null when the header is absent or not a single
- * byte range (the caller then serves the whole body).
+ * outside the body, or null when the header is absent, malformed (including a
+ * reversed `bytes=5-3`), or not a single byte range — the caller then serves
+ * the whole body (RFC 9110 §14.2).
  */
 export function parseByteRange(
 	header: string | undefined,
@@ -100,6 +101,7 @@ export function parseByteRange(
 		end = size - 1;
 	} else {
 		start = Number(rawStart);
+		if (rawEnd !== "" && Number(rawEnd) < start) return null;
 		end = rawEnd === "" ? size - 1 : Math.min(Number(rawEnd), size - 1);
 	}
 	if (start >= size || start > end) return "unsatisfiable";

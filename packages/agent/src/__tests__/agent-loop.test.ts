@@ -25,6 +25,7 @@ import type { EventMap } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { z } from "zod";
 import { MainAgentLoop } from "../agent-loop";
+import { assembleContext } from "../context-assembly";
 import { stageInlineMedia, takeStagedInlineMedia } from "../inline-media-staging";
 import { zodToToolParams } from "../tools/tool-schema";
 import type { RegisteredTool } from "../types";
@@ -1640,8 +1641,23 @@ describe("MainAgentLoop", () => {
 			.query("SELECT content, metadata FROM messages WHERE thread_id = ? AND role = 'assistant'")
 			.all(threadId) as Array<{ content: string; metadata: string | null }>;
 		expect(msgs).toHaveLength(1);
-		expect(msgs[0].content).toBe("");
+		// Persisted as a non-empty marker; serializeAssistantText wraps text that
+		// starts with `[` in a single text block.
+		expect(JSON.parse(msgs[0].content)).toEqual([{ type: "text", text: "[showed: clip.mp3]" }]);
 		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({ inline_media: [shown] });
+
+		// History assembly replays the reply with non-empty text; an empty
+		// string becomes an empty text part that Anthropic/Bedrock reject. The
+		// bridge half of this round-trip is pinned in llm's ai-sdk-bridge tests.
+		const assembled = assembleContext({ db, threadId, userId: "test-user" });
+		const replayed = assembled.messages.filter((m) => m.role === "assistant");
+		expect(replayed).toHaveLength(1);
+		const content = replayed[0].content;
+		const texts =
+			typeof content === "string"
+				? [content]
+				: content.flatMap((b) => (b.type === "text" ? [b.text] : []));
+		expect(texts).toEqual(["[showed: clip.mp3]"]);
 	});
 
 	it("should pass tool_call content as ContentBlock array to LLM on retry", async () => {

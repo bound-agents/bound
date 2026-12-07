@@ -57,6 +57,25 @@ describe("toModelMessages — basic role mapping", () => {
 		]);
 	});
 
+	it("replays a media-only reply marker as non-empty assistant text (#458)", () => {
+		// The agent loop persists `[showed: …]` for a reply that is only shown
+		// media; an empty string here would become an empty text part, which
+		// Anthropic and Bedrock reject on the next turn.
+		const out = toModelMessages([
+			{ role: "user", content: "show me the clip" },
+			{ role: "assistant", content: "[showed: clip.mp3]" },
+			{ role: "user", content: "thanks" },
+		]);
+		const texts = out.flatMap((m) =>
+			typeof m.content === "string"
+				? [m.content]
+				: m.content.flatMap((p) => (p.type === "text" ? [p.text] : [])),
+		);
+		expect(texts.every((t) => t.trim().length > 0)).toBe(true);
+		expect(out[1]).toEqual({ role: "assistant", content: "[showed: clip.mp3]" });
+		expect(modelMessageSchema.array().safeParse(out).success).toBe(true);
+	});
+
 	it("keeps adjacent persisted tool calls in one parallel batch", () => {
 		const out = toModelMessages([
 			{ role: "user", content: "go" },

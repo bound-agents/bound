@@ -305,9 +305,13 @@ describe("parseByteRange", () => {
 		expect(parseByteRange("bytes=-", 10)).toBeNull();
 	});
 
+	it("ignores reversed ranges so the caller serves 200 (RFC 9110)", () => {
+		expect(parseByteRange("bytes=5-3", 10)).toBeNull();
+		expect(parseByteRange("bytes=5-2", 10)).toBeNull();
+	});
+
 	it("flags ranges outside the body", () => {
 		expect(parseByteRange("bytes=10-", 10)).toBe("unsatisfiable");
-		expect(parseByteRange("bytes=5-2", 10)).toBe("unsatisfiable");
 		expect(parseByteRange("bytes=-0", 10)).toBe("unsatisfiable");
 	});
 });

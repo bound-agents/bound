@@ -5,7 +5,9 @@ import {
 	inlineMediaHref,
 	inlineMediaKind,
 	inlineMediaLabel,
+	inlineMediaReplyMarker,
 	isHttpUrl,
+	isInlineMediaReplyMarker,
 	isInlineSafeMediaType,
 	MAX_INLINE_MEDIA_CAPTION_LENGTH,
 	MAX_INLINE_MEDIA_ITEMS,
@@ -161,5 +163,22 @@ describe("parseInlineMedia", () => {
 		expect(parseInlineMedia({ [INLINE_MEDIA_METADATA_KEY]: list })).toHaveLength(
 			MAX_INLINE_MEDIA_ITEMS,
 		);
+	});
+});
+
+describe("inlineMediaReplyMarker", () => {
+	const chart = { kind: "image" as const, media_type: "image/png", name: "chart.png" };
+	const clip = { kind: "audio" as const, media_type: "audio/mpeg", name: "clip.mp3" };
+
+	it("names the shown items, falling back when none have names", () => {
+		expect(inlineMediaReplyMarker([chart, clip])).toBe("[showed: chart.png, clip.mp3]");
+		expect(inlineMediaReplyMarker([{ ...chart, name: " " }])).toBe("[showed inline media]");
+	});
+
+	it("recognizes the marker only alongside its media", () => {
+		expect(isInlineMediaReplyMarker("[showed: chart.png, clip.mp3]", [chart, clip])).toBe(true);
+		expect(isInlineMediaReplyMarker("", [chart])).toBe(true);
+		expect(isInlineMediaReplyMarker("[showed: chart.png]", [])).toBe(false);
+		expect(isInlineMediaReplyMarker("Here is the chart.", [chart])).toBe(false);
 	});
 });

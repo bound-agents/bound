@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { ContentBlock } from "@bound/llm";
 import { applyHashlineEdits, type Message } from "@bound/shared";
-import { inlineMediaLabel } from "@bound/shared/inline-media";
+import { inlineMediaLabel, isInlineMediaReplyMarker } from "@bound/shared/inline-media";
 import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 import { parseNotificationMessage } from "@bound/shared/notification-format";
 import { Box, Text } from "ink";
@@ -685,6 +685,21 @@ export function MessageBlock({
 		}
 		return <Box flexDirection="column">{parts}</Box>;
 	};
+	// A media-only reply stores a `[showed: …]` marker for replay (#458);
+	// renderShownMedia already shows those items, so the marker text is dropped.
+	const renderAssistantBody = (
+		content: string | ContentBlock[],
+		shown: ReturnType<typeof inlineMediaForMessage>,
+	): React.ReactElement | null => {
+		if (shown.length === 0) return renderContent(content);
+		if (typeof content === "string") {
+			return isInlineMediaReplyMarker(content, shown) ? null : renderContent(content);
+		}
+		const visible = content.filter(
+			(block) => !(block.type === "text" && isInlineMediaReplyMarker(block.text, shown)),
+		);
+		return visible.length === 0 ? null : renderContent(visible);
+	};
 
 	const parsedContent =
 		message.role === "assistant" || message.role === "user"
@@ -750,11 +765,7 @@ export function MessageBlock({
 						↻ {provenanceText}
 					</Text>
 				) : null}
-				{typeof parsedContent === "string" &&
-				parsedContent === "" &&
-				inlineMediaForMessage(message).length > 0
-					? null
-					: renderContent(parsedContent)}
+				{renderAssistantBody(parsedContent, inlineMediaForMessage(message))}
 				{renderShownMedia()}
 			</StripeBox>
 		);
