@@ -379,7 +379,7 @@ describe("YardInspectorOverlay (#406)", () => {
 	});
 });
 
-describe("ChatView --fullscreen inspector (#406)", () => {
+describe("ChatView inspector (#406)", () => {
 	it("Ctrl+O is reserved from the input", () => {
 		expect(isInspectorKey("o", { ctrl: true })).toBe(true);
 		expect(isFullscreenReservedInput("o", { ctrl: true })).toBe(true);

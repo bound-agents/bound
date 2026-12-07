@@ -70,6 +70,9 @@ export class ReexecSession {
  * The argv to re-exec this boundless with: the same flags, with `--attach`
  * pointing at `threadId` (replacing any earlier `--attach`). In source mode
  * (`bun boundless.tsx`) the entry script is kept in front of the flags.
+ * The retired `--fullscreen` flag is dropped: sessions started before
+ * fullscreen became the only mode still carry it, and the upgraded binary
+ * rejects it as an unknown flag.
  */
 export function buildReexecArgv(
 	execPath: string,
@@ -85,6 +88,7 @@ export function buildReexecArgv(
 			continue;
 		}
 		if (arg.startsWith("--attach=")) continue;
+		if (arg === "--fullscreen") continue;
 		kept.push(arg);
 	}
 	const compiled = main.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(main);

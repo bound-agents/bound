@@ -148,15 +148,13 @@ describe("ChatView active prop", () => {
 		expect(output).toContain("thread-123");
 	});
 
-	it("suppresses dynamic content when active=false, keeping Static mounted", async () => {
+	it("suppresses dynamic content when active=false", async () => {
 		const props = makeProps({ active: false });
 		const { lastFrame } = render(React.createElement(ChatView, props));
 		await tick();
 
 		const output = lastFrame() ?? "";
 		// Dynamic area (input prompt, status bar thread ID) should be absent.
-		// The <Static> splash may still appear in lastFrame() — that's expected
-		// and is the whole point: Static stays mounted across view transitions.
 		expect(output).not.toContain("❯");
 		expect(output).not.toContain("thread-123");
 	});
@@ -295,7 +293,7 @@ describe("buildToolResultMetaMap", () => {
 		expect(m.get("r2")?.isLastInGroup).toBe(true);
 	});
 
-	it("Static-friendliness: an early result classifies correctly before siblings arrive", () => {
+	it("stable grouping: an early result classifies correctly before siblings arrive", () => {
 		// At the moment result-1 first renders, result-2 may not yet exist.
 		// The call's tool_use count is the source of truth for group size, so
 		// result-1 still resolves as mid-group.
@@ -363,13 +361,12 @@ describe("buildToolResultMetaMap", () => {
 });
 
 /**
- * #134: the optimistic "sending…" placeholder must NOT live in the <Static>
- * stream. Ink's <Static> commits each index exactly once and never repaints it,
- * so reconciling the placeholder in place (the #88 data-layer behavior, which
- * its own unit tests cover and still pass) leaves the grey line frozen in
- * scrollback while assistant replies append fresh at higher indices. The fix
- * renders the placeholder in the redrawn dynamic area and keeps it out of the
- * committed (Static) list. partitionPendingMessage is the pure seam that
+ * #134: the optimistic "sending…" placeholder must stay out of the committed
+ * transcript list. Reconciling the placeholder in place (the #88 data-layer
+ * behavior, which its own unit tests cover and still pass) left the grey line
+ * stranded in the transcript while assistant replies appended at higher
+ * indices. The placeholder renders in the dynamic area below the transcript
+ * instead and stays out of the committed list. partitionPendingMessage is the pure seam that
  * enforces that split.
  */
 describe("partitionPendingMessage (#134)", () => {
@@ -380,7 +377,7 @@ describe("partitionPendingMessage (#134)", () => {
 		return msg({ id: PENDING_USER_MESSAGE_ID, role: "user", content });
 	}
 
-	it("excludes the pending placeholder from the committed (Static) list", () => {
+	it("excludes the pending placeholder from the committed list", () => {
 		const real = userMsg("real-1", "world");
 		const pending = pendingMsg("hello");
 		const { committed, pending: p } = partitionPendingMessage([real, pending]);
@@ -441,8 +438,7 @@ describe("MessageBlock tool_result header", () => {
 
 /**
  * Compact read/search/query grouping: consecutive compact invocations collapse
- * to one line each with no blank lines between them. Because Ink's <Static>
- * commits each row once and never repaints, all margins here are derived
+ * to one line each with no blank lines between them. All margins here are derived
  * only from PRECEDING messages (marginTop on the follower, never a
  * retroactive marginBottom on the last row of a run).
  */
@@ -841,7 +837,7 @@ describe("buildToolResultMetaMap path-param extraction", () => {
 /**
  * Turn-activity summaries: each assistant message that concludes a run of
  * tool activity gets a one-line journey summary (`14 tools · 1m 40s`),
- * rendered dim after the `agent` header. Static-safe: depends only on
+ * rendered dim after the `agent` header. Stable: depends only on
  * messages preceding the assistant row.
  */
 describe("buildTurnActivityMap", () => {

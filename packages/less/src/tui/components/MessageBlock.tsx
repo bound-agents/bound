@@ -495,15 +495,15 @@ export interface MessageBlockProps {
 	 * Render a ⏵ request row above this result, reconstructed from
 	 * `toolName` + `toolInput`. Set by ChatView for results whose originating
 	 * call was a PARALLEL group: the call's own ⏵ rows are suppressed there
-	 * (<Static> commits them before any result exists, so pairing request with
-	 * result is only possible by re-rendering the request on the result).
+	 * (they render before any result exists, so pairing request with result
+	 * means re-rendering the request on the result).
 	 */
 	showRequest?: boolean;
 	/**
 	 * `created_at` of the originating tool_call message, resolved by ChatView
 	 * through the correlation map. Paired with this result's own `created_at`
 	 * it yields the call's wall-clock duration — both timestamps are frozen by
-	 * the time the row commits, so the rendered fragment is Static-safe.
+	 * the time the row commits, so the rendered fragment is stable.
 	 */
 	callCreatedAt?: string;
 	/**
@@ -845,7 +845,7 @@ export function MessageBlock({
 
 		// Wall-clock duration: result commit-time minus call commit-time. Both
 		// ISO timestamps are frozen by the time this row renders, so the
-		// fragment is Static-safe. Only slow calls render it — the spinner
+		// fragment is stable. Only slow calls render it — the spinner
 		// covers live elapsed; this carries "where the turn's time went" into
 		// scrollback without annotating every fast call.
 		const durationMs = callCreatedAt
@@ -1131,8 +1131,8 @@ export function MessageBlock({
 			<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 				{/* Parallel-group results re-render their ⏵ request row here so
 				    each result immediately follows its request — the call row's
-				    own listing is suppressed because <Static> commits it before
-				    any result exists and can never reorder it afterward. */}
+				    own listing is suppressed because it renders before any
+				    result exists. */}
 				{showRequest && resolvedToolName && (
 					<ToolCallRow
 						block={{ name: resolvedToolName, input: toolInput ?? {} }}

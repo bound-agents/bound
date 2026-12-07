@@ -217,8 +217,8 @@ describe("YardExecutionCard", () => {
 	// 4,000 chars INCLUDING newlines in input_preview/result_preview. Rendering
 	// them raw made the LIVE card taller than the terminal and corrupted the
 	// Ink repaint. The live (running) card must clamp every preview to one
-	// bounded line — the committed card is exempt (it renders once into
-	// <Static> scrollback, where height is harmless).
+	// bounded line — the committed card is exempt (it scrolls in the
+	// transcript viewport, where height is harmless).
 	it("clamps previews to a single bounded line while running", () => {
 		const noisy: YardTreeSnapshot = {
 			...tree,
@@ -259,7 +259,7 @@ describe("YardExecutionCard", () => {
 	});
 
 	// Complaint (thread f1373e45, 2026-08-16): "it heavily truncates things".
-	// The committed card renders ONCE into <Static> scrollback — tall content
+	// The committed card scrolls in the transcript viewport — tall content
 	// there is harmless (message blocks are tall all the time), so the full
 	// input and result previews must survive, wrapped, not elided to 160
 	// chars. Leaf summaries stay clamped (the full content lives in the
@@ -390,9 +390,9 @@ describe("YardExecutionCard", () => {
 
 // #406: in fullscreen the Inspector overlay holds the untruncated text, so
 // the card previews long sections with a Ctrl+O pointer instead of a dead-end
-// elide, shows each effect's concise outcome, and still renders whole in the
-// default <Static> mode (no inspector there).
-describe("YardExecutionCard — inspectable (fullscreen, #406)", () => {
+// elide, shows each effect's concise outcome, and still renders whole when
+// the card is not inspectable.
+describe("YardExecutionCard — inspectable (#406)", () => {
 	const longProgram = `function* main(input) {\n${Array.from({ length: 20 }, (_, i) => `  // step ${i + 1}`).join("\n")}\n}`;
 	const inspectableTree: YardTreeSnapshot = {
 		...tree,
@@ -424,7 +424,7 @@ describe("YardExecutionCard — inspectable (fullscreen, #406)", () => {
 		expect(frame).toContain("+14 more lines · Ctrl+O to inspect");
 	});
 
-	it("keeps rendering the whole program when not inspectable (<Static> mode)", () => {
+	it("keeps rendering the whole program when not inspectable", () => {
 		const { lastFrame } = render(
 			React.createElement(YardExecutionCard, { tree: inspectableTree, terminalColumns: 100 }),
 		);

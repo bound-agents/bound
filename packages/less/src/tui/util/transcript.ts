@@ -55,9 +55,9 @@ export function textContentLines(content: MessageContent): string[] {
  * - every use is a compact read/search (each invocation renders as one line
  *   on its result instead), or
  * - the call is a PARALLEL group (2+ uses): its ⏵ request rows render atop
- *   each result so request/result pairs read adjacently — <Static> commits
- *   the call row before any result exists, so pairing can only be achieved
- *   by moving the request line onto the result message.
+ *   each result so request/result pairs read adjacently — the call row
+ *   renders before any result exists, so pairing is achieved by moving the
+ *   request line onto the result message.
  * Either way inline text still renders. Shared between MessageBlock
  * (rendering) and ChatView (margin layout) — the two must agree on
  * suppression or a zero-height row would still carry a 1-row margin.
@@ -222,7 +222,7 @@ export type ToolResultMeta = {
 	/**
 	 * `created_at` of the owning tool_call message. Paired with the result's
 	 * own `created_at` it yields wall-clock duration for the completed call —
-	 * both frozen by the time the result row commits (Static-safe).
+	 * both frozen by the time the result row commits.
 	 */
 	callCreatedAt?: string;
 };
@@ -241,8 +241,8 @@ export type ToolResultMeta = {
  * over results seen so far. Crucially, the denominator is known the
  * moment the call lands — so even before sibling results arrive, an
  * early result can correctly classify itself as `isLastInGroup=false`.
- * That's what makes the visual grouping Static-friendly: each result
- * gets the right margin on first render and never needs to re-render.
+ * That keeps the visual grouping stable: each result gets the right
+ * margin on first render and keeps it as sibling results arrive.
  */
 export function buildToolResultMetaMap(messages: Message[]): Map<string, ToolResultMeta> {
 	// Pass 1: index every tool_use block from every tool_call message.
@@ -313,15 +313,14 @@ export function buildToolResultMetaMap(messages: Message[]): Map<string, ToolRes
 }
 
 /**
- * Per-message layout margins for the session-log Static, plus whether the
+ * Per-message layout margins for the transcript, plus whether the
  * transcript currently ends inside a compact read/search/query run (the dynamic
  * area below adds its own top gap in that case, since the run's rows carry no
  * bottom margin).
  *
  * Compact tools collapse to one line per invocation and consecutive calls stack
  * with no blank line between them — they dominate coding sessions, so the
- * transcript stays scannable. Because Ink's <Static> commits each row exactly
- * once and never repaints it, a row's margins may depend only on messages that
+ * transcript stays scannable. A row's margins depend only on messages that
  * precede it (its own suppressed call, the prior compact run) — never on what
  * arrives later. That is why grouping is expressed as marginTop on the
  * FOLLOWING row ("am I continuing a run?") rather than marginBottom on the last
@@ -398,7 +397,7 @@ const ACTIVITY_MIN_MS = 10_000;
  * tool activity, produce a one-line summary of that run (`14 tools · 1m 40s`).
  * Rendered dim after the `agent` header by MessageBlock.
  *
- * Static-safe by the same argument as the margin map: a summary depends only
+ * Stable by the same argument as the margin map: a summary depends only
  * on messages that PRECEDE the assistant message it annotates, so the row
  * renders correctly the first time and never needs a repaint. Duration is
  * wall-clock from the run's first tool_call commit to the assistant commit —

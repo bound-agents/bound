@@ -241,8 +241,8 @@ describe("MessageBlock", () => {
 		});
 
 		it("suppresses parallel multi-tool_use call rows — requests render on their results", async () => {
-			// <Static> commits the call row before any result exists, so pairing
-			// request with result is only possible by re-rendering the ⏵ row on
+			// The call row renders before any result exists, so pairing
+			// request with result means re-rendering the ⏵ row on
 			// each result (MessageBlock's showRequest prop). The call itself
 			// commits nothing.
 			const content = JSON.stringify([

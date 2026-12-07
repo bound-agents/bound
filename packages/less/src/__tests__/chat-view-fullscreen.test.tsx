@@ -62,7 +62,7 @@ const manyMessages = Array.from({ length: 30 }, (_, i) =>
 	}),
 );
 
-describe("ChatView --fullscreen", () => {
+describe("ChatView fullscreen", () => {
 	it("follows the bottom of a long transcript inside the viewport", async () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),

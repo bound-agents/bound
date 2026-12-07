@@ -41,20 +41,35 @@ describe("buildReexecArgv", () => {
 			buildReexecArgv(
 				"/usr/local/bin/boundless",
 				"/$bunfs/root/boundless",
-				["--fullscreen", "--attach", "old-thread", "--url", "http://h:3001"],
+				["--attach", "old-thread", "--url", "http://h:3001"],
 				"thread-1",
 			),
-		).toEqual([
-			"/usr/local/bin/boundless",
-			"--fullscreen",
-			"--url",
-			"http://h:3001",
-			"--attach",
-			"thread-1",
-		]);
+		).toEqual(["/usr/local/bin/boundless", "--url", "http://h:3001", "--attach", "thread-1"]);
 		expect(
 			buildReexecArgv("C:\\bin\\boundless.exe", "B:/~BUN/root/boundless.exe", ["--attach=x"], "t"),
 		).toEqual(["C:\\bin\\boundless.exe", "--attach", "t"]);
+	});
+
+	// Sessions launched before fullscreen became the only mode may carry the
+	// retired --fullscreen flag; forwarding it would make the upgraded binary
+	// exit with "Unknown flag: --fullscreen" instead of reattaching.
+	it("drops the retired --fullscreen flag so an upgraded binary accepts the argv", () => {
+		expect(
+			buildReexecArgv(
+				"/usr/local/bin/boundless",
+				"/$bunfs/root/boundless",
+				["--fullscreen", "--attach", "old-thread", "--url", "http://h:3001", "--fullscreen"],
+				"thread-1",
+			),
+		).toEqual(["/usr/local/bin/boundless", "--url", "http://h:3001", "--attach", "thread-1"]);
+		expect(
+			buildReexecArgv(
+				"/usr/bin/bun",
+				"/repo/packages/less/src/boundless.tsx",
+				["--fullscreen"],
+				"t",
+			),
+		).toEqual(["/usr/bin/bun", "/repo/packages/less/src/boundless.tsx", "--attach", "t"]);
 	});
 
 	it("keeps the entry script in source mode", () => {
@@ -85,7 +100,7 @@ describe("ReexecSession (#438)", () => {
 			["--attach", "t-launch", "--fullscreen"],
 			session.reexecThreadId as string,
 		);
-		expect(argv).toEqual(["/usr/local/bin/boundless", "--fullscreen", "--attach", "t-cleared"]);
+		expect(argv).toEqual(["/usr/local/bin/boundless", "--attach", "t-cleared"]);
 	});
 
 	it("tracks thread switches and stays unrequested without an upgrade", () => {
