@@ -90,6 +90,27 @@ routable — including loopback, link-local (`169.254.0.0/16`), private (`10/8`,
 `not publicly routable` error. Each poll shares a 30-second deadline across DNS resolution and
 redirects, and caps the streamed response body size.
 
+## Scheduled pre-checks
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/checks` | List configured scheduled pre-checks |
+| `POST /api/checks` | Create a scheduled pre-check and linked event task |
+| `GET /api/checks/:id` | Get check details |
+| `PATCH /api/checks/:id` | Update check settings (changing `command` or `trigger_mode` resets the `on_change` cursor) |
+| `DELETE /api/checks/:id` | Delete a check and cancel its linked event task |
+| `POST /api/checks/:id/run` | Run a check on the serving host (dry run by default; pass `{ "fire": true }` to advance state and wake the task) |
+
+`POST /api/checks` accepts `name` (immutable, matching `^[a-z0-9][a-z0-9_-]{0,63}$`), `command`
+(up to 8,192 characters), optional `trigger_mode` (`on_nonzero` default, `on_change`, or
+`on_nonempty`), `interval_seconds` (minimum `60`, default `300`), `timeout_seconds` (`1`-`600`,
+default `60`), `description`, `prompt`, `model_hint`, and `no_history`.
+
+`POST /api/checks/:id/run` executes the command in the serving host's sandbox and returns the
+exit code, timeout flag, captured `stdout` and `stderr` (up to 16 KB per stream), and trigger
+outcome (`fired`, `delivered`, `seeded`). It returns `503` when the check runner is unavailable
+on that host.
+
 ## Skills
 
 | Method and path | Purpose |

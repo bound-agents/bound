@@ -1,6 +1,6 @@
 ---
 title: Schedule recurring and event-driven tasks
-description: Schedule deferred, cron, and event-driven tasks, chain dependencies, bind headless workspaces, and manage tasks in Timetable.
+description: Schedule deferred, cron, event-driven, and pre-check tasks, chain dependencies, bind headless workspaces, and manage tasks.
 ---
 
 Use Bound's scheduler to run one-time follow-ups, recurring cron jobs, and event-driven workflows. Scheduled tasks execute through the same agent loop as interactive threads and replicate across hosts so each firing runs on one host.
@@ -39,6 +39,41 @@ Propose the routing update as an advisory, then schedule a task to apply the cha
 ```
 
 See [Scheduled work](/bound/reference/agent-tools/#scheduled-work) and [Agent system](/bound/concepts/agent-system/) for how triggers enter the agent loop.
+
+## Gate recurring work with a pre-check
+
+Use a scheduled pre-check when a recurring monitor usually has nothing to report. Bound runs a shell command inside its sandbox on a fixed interval and wakes the linked event task only when the trigger condition fires, so quiet intervals use no model inference.
+
+1. Create the check with `boundctl`:
+
+   ```bash
+   boundctl check create \
+     --name deploy-alerts \
+     --command "cat /home/user/alerts.txt" \
+     --trigger on_nonempty \
+     --interval 300 \
+     --prompt "Review the new alerts and open an advisory if operator action is needed."
+   ```
+
+2. Run a dry run against the running daemon to verify the command and trigger without advancing state or waking the task:
+
+   ```bash
+   boundctl check run deploy-alerts
+   ```
+
+   Pass `--fire` to run the check for real and wake the linked task when the trigger matches.
+
+Creating a check provisions a delivery thread and a pending event task. Choose a trigger mode that matches the command's output:
+
+| Trigger mode | Fires when |
+| --- | --- |
+| `on_nonzero` (default) | The command exits non-zero or times out |
+| `on_change` | Standard output differs from the previous run (the first run records the baseline without waking the task) |
+| `on_nonempty` | Standard output contains non-whitespace characters |
+
+Commands run inside Bound's sandbox with a 60-second default timeout (configurable up to 600 seconds) and a 60-second minimum interval. Captured output is capped at 16 KB per stream. In a multi-host cluster, one elected host executes scheduled checks, and another host takes over if it goes offline.
+
+Update settings with `boundctl check update --name <name>` (changing `--command` or `--trigger` resets the `on_change` baseline), or retire a check with `boundctl check delete <name>`. Deleting a check cancels its linked event task while keeping the delivery thread. See [Manage scheduled pre-checks](/bound/operations/cli/#manage-scheduled-pre-checks) and [Scheduled pre-checks](/bound/reference/http-api/#scheduled-pre-checks) for all flags and endpoints.
 
 ## Chain dependent tasks
 
@@ -105,4 +140,4 @@ Ask the agent to cancel a task by name or ID, or cancel it from **Timetable**:
 Cancel the morning pull request summary task.
 ```
 
-Heartbeat tasks cannot be cancelled directly. Tasks that back a live webhook or platform connector handle stay protected while that binding exists; delete the webhook or detach the connector handle to retire them.
+Heartbeat tasks cannot be cancelled directly. Tasks that back a live webhook, scheduled pre-check, or platform connector handle stay protected while that binding exists; delete the webhook or pre-check, or detach the connector handle, to retire them.

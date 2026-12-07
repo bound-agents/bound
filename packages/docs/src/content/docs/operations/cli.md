@@ -622,6 +622,30 @@ Create and update options include `--format`, `--description`, `--prompt`, `--mo
 `--no-history`, and `--history` where applicable. The `none` signature format is rejected
 unless unauthenticated webhooks are enabled cluster-wide.
 
+### Manage scheduled pre-checks
+
+```text
+boundctl check list
+boundctl check create --name NAME --command CMD [OPTIONS]
+boundctl check show NAME
+boundctl check update --name NAME [OPTIONS]
+boundctl check delete NAME
+boundctl check run NAME [--fire] [--url URL]
+```
+
+Create and update options include `--trigger` (`on_nonzero` default, `on_change`, or
+`on_nonempty`), `--interval` (seconds, minimum `60`, default `300`), `--timeout` (seconds,
+`1`-`600`, default `60`), `--description`, `--prompt`, `--model`, `--no-history`, and
+`--history` (on `update`). Pass `--description ""` to clear a description or `--model ""` to
+restore the cluster default. Changing `--command` or `--trigger` resets the `on_change`
+baseline so the next run seeds without waking the task.
+
+`boundctl check run` sends a manual run request to the running daemon (`--url`, default
+`http://localhost:3001`) so the command executes in the daemon's sandbox. By default it runs a
+dry run without advancing the cursor or waking the task; pass `--fire` to run for real. See
+[Gate recurring work with a pre-check](/bound/workflows/scheduled-tasks/#gate-recurring-work-with-a-pre-check)
+for workflow guidance.
+
 ### Update a task
 
 ```text
