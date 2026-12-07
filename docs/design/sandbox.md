@@ -250,6 +250,7 @@ interface SandboxConfig {
     idleTimeoutMs?: number; // default 300000; 0 = stop after every command
     maxOutputBytes?: number;
     worker?: boolean;
+    network?: "allow" | "deny"; // default "deny"; bound start resolves it from network.json `jail`
     commands?: Record<string, HostCommand>;     // raw unkernel host commands
     hostCommandLimits?: { maxStdinBytes?: number; maxOutputBytes?: number };
     readOnlyMounts?: Record<string, IFileSystem>; // e.g. { "/mcp": mcpResourceFs }
@@ -339,7 +340,7 @@ Containment:
 
 | Gate | Behavior |
 |---|---|
-| Network | Default deny: `net` is never passed, so the guest has only `lo` |
+| Network | `network` option: `"deny"` (executor default) never passes `net`, so the guest has only `lo`; `"allow"` boots an `eth0` over the host sockets (`{ kind: "net", backend: { kind: "direct" } }`). `bound start` passes `"allow"` unless `network.json` sets `jail: true` (an invalid `network.json` fails closed to `"deny"`) |
 | Memory | Fixed per boot: `memoryMiB` default 256, bounded to [64, 4096]; one CPU, no memory fallback |
 | Wall clock | Per-command watchdog (`timeoutMs`, default 60 s) covering boot, the host sync, and the command; on expiry `stop()` terminates the kernel's worker thread and the result has `timedOut: true`, exit code 124 |
 | Cancellation | An aborted `signal` tears the VM down the same way; exit code 130 |

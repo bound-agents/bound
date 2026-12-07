@@ -1279,6 +1279,16 @@ describe("Config schemas", () => {
 			const result = networkSchema.safeParse(config);
 			expect(result.success).toBe(true);
 		});
+
+		it("leaves the sandbox network jail off unless jail: true is set (#465)", () => {
+			const empty = networkSchema.parse({});
+			expect(empty.jail).toBe(false);
+			expect(empty.allowedUrlPrefixes).toEqual([]);
+			expect(empty.allowedMethods).toEqual([]);
+			expect(networkSchema.parse({ jail: true }).jail).toBe(true);
+			expect(networkSchema.safeParse({ jail: "yes" }).success).toBe(false);
+			expect(networkSchema.safeParse({ jail: true, jailed: true }).success).toBe(false);
+		});
 	});
 
 	describe("platformsSchema", () => {

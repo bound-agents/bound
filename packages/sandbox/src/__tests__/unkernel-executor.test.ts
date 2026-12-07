@@ -338,6 +338,33 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		await executor.dispose();
 	});
 
+	test("network defaults to deny and boots with no net device; allow passes the direct net spec", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const bootNets: unknown[] = [];
+		const boot = (network?: "allow" | "deny") =>
+			createUnkernelExecutor({
+				clusterFs: fs,
+				...base,
+				...(network ? { network } : {}),
+				loadModule: fakeLoader(async (opts) => {
+					bootNets.push((opts as unknown as { net?: unknown }).net);
+					return fakeVm(ok).vm;
+				}),
+			});
+		const jailed = boot();
+		expect(jailed.network).toBe("deny");
+		await jailed.exec("true");
+		await jailed.dispose();
+		const open = boot("allow");
+		expect(open.network).toBe("allow");
+		await open.exec("true");
+		await open.dispose();
+		expect(bootNets).toEqual([undefined, { kind: "net", backend: { kind: "direct" } }]);
+		expect(() =>
+			createUnkernelExecutor({ clusterFs: fs, network: "open" as unknown as "allow" }),
+		).toThrow(TypeError);
+	});
+
 	test("boots once and reuses the warm VM across commands, syncing both ways", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		await fs.writeFile("/home/user/in.txt", "hi");

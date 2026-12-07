@@ -545,8 +545,14 @@ export type ModelBackendsConfig = z.infer<typeof modelBackendsSchema>;
 // Optional Configs
 export const networkSchema = z
 	.object({
-		allowedUrlPrefixes: z.array(z.string()),
-		allowedMethods: z.array(z.string()),
+		allowedUrlPrefixes: z.array(z.string()).default([]),
+		allowedMethods: z.array(z.string()).default([]),
+		/**
+		 * Network jail for the bms_bash sandbox guest. Opt-in: when `true` the
+		 * guest boots with no network device (loopback only); when omitted or
+		 * `false` it reaches the network through the host's sockets.
+		 */
+		jail: z.boolean().default(false),
 		transform: z
 			.array(
 				z

@@ -22,7 +22,9 @@
  *   exits on its own, tears the VM down; the next `exec()` boots fresh.
  *
  * Containment:
- * - No network device: `net` is never passed, so the guest has only `lo`.
+ * - Network follows `network`: `"deny"` (the default) never passes `net`, so
+ *   the guest has only `lo`; `"allow"` gives it an `eth0` over the host's
+ *   sockets (unkernel's `direct` backend).
  * - A fixed guest memory size (`memoryMiB`, bounded), one CPU, no JIT, no
  *   disks, no display/sound/USB/serial devices.
  * - Host commands are only the ones the owner registers (`commands`,
@@ -130,6 +132,12 @@ const TEARDOWN_WAIT_MS = 5_000;
 export type UnkernelSupport =
 	{ supported: true; target: string } | { supported: false; target: string; reason: string };
 
+/** Guest networking: `"deny"` boots with no network device, `"allow"` with one over the host's sockets. */
+export type UnkernelNetworkPolicy = "allow" | "deny";
+
+/** The `net` spec an `"allow"` guest boots with; worker mode takes a spec only. */
+const UNKERNEL_DIRECT_NET = { kind: "net", backend: { kind: "direct" } } as const;
+
 export class UnkernelUnsupportedError extends Error {
 	readonly code = "UNKERNEL_UNSUPPORTED";
 	readonly target: string;
@@ -175,12 +183,17 @@ export interface UnkernelExecutorOptions {
 	maxOutputBytes?: number;
 	/** Run the kernel on a worker thread (default true; the watchdog relies on it to kill a livelocked guest). */
 	worker?: boolean;
+	/**
+	 * Guest networking. `"deny"` (default): no network device, only loopback.
+	 * `"allow"`: an `eth0` over the host's sockets (unkernel `direct` backend).
+	 */
+	network?: UnkernelNetworkPolicy;
 	/** Override the platform/arch reported in `support.target` (tests). */
 	platform?: string;
 	arch?: string;
 	/** Kernel image path override (tests); defaults to the embedded `unkernel.wasm`. */
 	kernelPath?: string;
-	/** Root filesystem. Default `{ kind: "builtin" }`: the embedded base system, no network. */
+	/** Root filesystem. Default `{ kind: "builtin" }`: the embedded base system. */
 	distro?: UnkernelDistroSpec;
 	/** `fetchDistro` override for `named` distros (tests); defaults to unkernel's. */
 	fetchDistro?: FetchUnkernelDistro;
@@ -231,8 +244,8 @@ export interface UnkernelExecResult {
 export interface UnkernelExecutor {
 	readonly kind: "unkernel";
 	readonly support: UnkernelSupport;
-	/** Always `"deny"`: the guest has no network device. */
-	readonly network: "deny";
+	/** `"deny"`: the guest has no network device. `"allow"`: it reaches the network through the host. */
+	readonly network: UnkernelNetworkPolicy;
 	readonly memoryMiB: number;
 	readonly timeoutMs: number;
 	readonly idleTimeoutMs: number;
@@ -285,6 +298,12 @@ function validatePositiveInt(name: string, value: number, min: number, max: numb
 		throw new RangeError(`unkernel ${name} must be an integer in [${min}, ${max}], got ${value}`);
 	}
 	return value;
+}
+
+function validateNetworkPolicy(value: unknown): UnkernelNetworkPolicy {
+	if (value === undefined) return "deny";
+	if (value === "allow" || value === "deny") return value;
+	throw new TypeError(`unkernel network must be "allow" or "deny", got ${String(value)}`);
 }
 
 function delay<T>(ms: number, value: T): { promise: Promise<T>; cancel: () => void } {
@@ -364,6 +383,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		256 * 1024 * 1024,
 	);
 	const worker = options.worker ?? true;
+	const network = validateNetworkPolicy(options.network);
 	const fs = options.clusterFs;
 	const getUnkernel = options.loadModule ?? loadUnkernel;
 	const commandLimits = options.hostCommandLimits ?? {};
@@ -601,6 +621,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					cpus: 1,
 					jit: false,
 					worker,
+					...(network === "allow" ? { net: UNKERNEL_DIRECT_NET } : {}),
 					mounts: mountOption,
 					...(bootCommands.size > 0 ? { commands: Object.fromEntries(bootCommands) } : {}),
 					log: () => {},
@@ -766,7 +787,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	return {
 		kind: "unkernel",
 		support,
-		network: "deny",
+		network,
 		memoryMiB,
 		timeoutMs,
 		idleTimeoutMs,

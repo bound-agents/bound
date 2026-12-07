@@ -377,7 +377,7 @@ Three cross-field constraints are enforced: `default` must reference a `backend.
 
 | Export | File | Type |
 |---|---|---|
-| `networkSchema` | `network.json` | Outbound HTTP allowlist with optional header injection |
+| `networkSchema` | `network.json` | Outbound HTTP allowlist with optional header injection; `jail: true` opts the bms_bash guest into a no-network jail |
 | `platformsSchema` | `platforms.json` | Platform connector configs (Discord, etc.) with leader election settings |
 | `syncSchema` | `sync.json` | Optional hub URL, nested `relay` (payload/timeout/prune/drain/inference limits), and `ws` (backpressure, idle timeout, reconnect) configs |
 | `keyringSchema` | `keyring.json` | Per-host public key and URL map |
@@ -387,8 +387,9 @@ Three cross-field constraints are enforced: `default` must reference a `backend.
 
 ```typescript
 type NetworkConfig = {
-  allowedUrlPrefixes: string[];
-  allowedMethods: string[];
+  allowedUrlPrefixes: string[]; // default []
+  allowedMethods: string[]; // default []
+  jail: boolean; // default false: the bms_bash guest has network access
   transform?: Array<{
     url: string;
     headers: Record<string, string>;

@@ -13,7 +13,7 @@ import {
 	updateHostMCPInfo,
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import type { CommandDefinition } from "@bound/sandbox";
+import type { CommandDefinition, UnkernelNetworkPolicy } from "@bound/sandbox";
 import {
 	type ClusterFsResult,
 	checkUnkernelSupport,
@@ -119,15 +119,16 @@ export async function initSandbox(
 		// JSPI; without it the sandbox still comes up (VFS tools keep working) and
 		// every bms_bash call fails with UnkernelUnsupportedError.
 		const support = checkUnkernelSupport();
+		const network = resolveSandboxNetworkPolicy(appContext.optionalConfig.network);
 		sandbox = await createSandbox({
 			clusterFs,
 			commandDefinitions: allDefinitions,
 			commandContext,
-			unkernel: { readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs } },
+			unkernel: { network, readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs } },
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
 		if (support.supported) {
-			appContext.logger.info("[sandbox] Sandbox ready (executor: unkernel)");
+			appContext.logger.info("[sandbox] Sandbox ready (executor: unkernel)", { network });
 		} else {
 			appContext.logger.warn(
 				"[sandbox] WebAssembly JSPI unavailable: bms_bash commands will fail until Bound runs on a JSPI-capable runtime",
@@ -139,4 +140,18 @@ export async function initSandbox(
 	}
 
 	return { sandbox, clusterFsObj, commandContext };
+}
+
+/**
+ * The bms_bash guest's network policy from `network.json`. The jail is
+ * opt-in: no file, or `jail` unset/false, gives the guest network access.
+ * A present-but-invalid file fails closed to `"deny"`, since the operator
+ * may have meant to turn the jail on.
+ */
+export function resolveSandboxNetworkPolicy(
+	result: AppContext["optionalConfig"]["network"],
+): UnkernelNetworkPolicy {
+	if (!result) return "allow";
+	if (!result.ok) return "deny";
+	return result.value.jail ? "deny" : "allow";
 }

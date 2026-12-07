@@ -55,7 +55,7 @@ After `bound init`, `config/` contains:
 |------|----------|-------------|
 | `allowlist.js` / `allowlist.json` | Yes | Users permitted to interact; `default_web_user` + user map with display names and platform handles |
 | `model_backends.js` / `model_backends.json` | Yes | JS takes precedence when present; otherwise JSON static backend configuration is loaded. Only JS supports `backend.price(turn)` callbacks. |
-| `network.js` / `network.json` | No | Outbound HTTP allowlist for the sandbox, with per-URL header injection |
+| `network.js` / `network.json` | No | Outbound HTTP allowlist for the sandbox, with per-URL header injection; `jail: true` cuts the `bms_bash` guest off from the network (off by default) |
 | `platforms.js` / `platforms.json` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
 | `sync.js` / `sync.json` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
 | `keyring.js` / `keyring.json` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys and sync URLs; `bound init` and the sync handshake never write it |
