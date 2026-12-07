@@ -8,6 +8,7 @@ import type { Database } from "bun:sqlite";
 import {
 	awaitPlatformRequestResponse,
 	type OAuthCallbackConsumer,
+	type OAuthProviderRequestConsumer,
 	resolveTopologyRole,
 	routeRelayRequest,
 } from "@bound/agent";
@@ -23,13 +24,17 @@ import {
 	type OAuthCallbackDeliverPayload,
 	type OAuthCallbackListenPayload,
 	type OAuthCallbackListenResult,
+	type OAuthProviderRequestPayload,
+	type OAuthProviderRequestResult,
 	oauthCallbackListenResultSchema,
+	oauthProviderRequestResultSchema,
 } from "@bound/shared";
 import {
 	type CaptureHostInfo,
 	createOAuthCallbackCaptureHost,
 	type OAuthCallbackCaptureHost,
 	type OAuthCallbackRelay,
+	type OAuthProviderRelay,
 } from "@bound/web";
 
 export interface OAuthProvidersWiringOptions {
@@ -44,6 +49,8 @@ export interface OAuthProvidersWiringOptions {
 	 */
 	reloadModelBackends?: () => Promise<void>;
 	callbackRelay?: OAuthCallbackRelay;
+	/** Cross-host login (#448); see {@link createOAuthCallbackRelayWiring}. */
+	providerRelay?: OAuthProviderRelay;
 	localHost?: CaptureHostInfo;
 }
 
@@ -52,6 +59,8 @@ export interface OAuthProvidersWiring {
 	onTokensSaved: (backendId: string) => Promise<boolean>;
 	/** Spoke-relayed callback capture; see {@link createOAuthCallbackRelayWiring}. */
 	callbackRelay?: OAuthCallbackRelay;
+	/** Cross-host login against peers' declared backends (#448). */
+	providerRelay?: OAuthProviderRelay;
 	localHost?: CaptureHostInfo;
 }
 
@@ -78,6 +87,7 @@ export function createOAuthProvidersWiring(
 ): OAuthProvidersWiring {
 	return {
 		...(opts.callbackRelay && { callbackRelay: opts.callbackRelay }),
+		...(opts.providerRelay && { providerRelay: opts.providerRelay }),
 		...(opts.localHost && { localHost: opts.localHost }),
 		listBackends: () =>
 			opts.getModelBackends().backends.map((b) => ({
@@ -105,6 +115,13 @@ export function createOAuthProvidersWiring(
 
 /** Bound on one `oauth_callback_listen` round trip. */
 const CALLBACK_LISTEN_TIMEOUT_MS = 15_000;
+/**
+ * Bound on one `oauth_provider_request` round trip. A `start` can include the
+ * owner's own `oauth_callback_listen` hop and a device-code request to GitHub.
+ */
+const PROVIDER_REQUEST_TIMEOUT_MS = 30_000;
+/** A `list` fans out to every peer on each panel load, so it fails faster. */
+const PROVIDER_LIST_TIMEOUT_MS = 10_000;
 /** Matches the relay router's liveness threshold (spec R-RT8). */
 const CAPTURE_HOST_LIVENESS_MS = 5 * 60_000;
 
@@ -127,6 +144,10 @@ export interface OAuthCallbackRelayWiring {
 	relay: OAuthCallbackRelay;
 	/** Both relay kinds' consumer, handed to `relayProcessor.setOAuthCallbackConsumer`. */
 	consumer: OAuthCallbackConsumer;
+	/** The requester side of cross-host model provider login (#448). */
+	providerRelay: OAuthProviderRelay;
+	/** The owner side, handed to `relayProcessor.setOAuthProviderRequestConsumer`. */
+	providerConsumer: OAuthProviderRequestConsumer;
 	/** Release this host's capture listener (shutdown). */
 	stop: () => void;
 }
@@ -147,18 +168,21 @@ export function createOAuthCallbackRelayWiring(
 	const awaitResponse = opts.awaitResponse ?? awaitPlatformRequestResponse;
 	let deliverHandler:
 		((payload: OAuthCallbackDeliverPayload, sourceSiteId: string) => Promise<void>) | null = null;
+	let providerHandler:
+		((payload: OAuthProviderRequestPayload) => Promise<OAuthProviderRequestResult>) | null = null;
 
 	const sendRequest = (
 		targetSiteId: string,
-		kind: "oauth_callback_listen" | "oauth_callback_deliver",
-		payload: OAuthCallbackListenPayload | OAuthCallbackDeliverPayload,
+		kind: "oauth_callback_listen" | "oauth_callback_deliver" | "oauth_provider_request",
+		payload: OAuthCallbackListenPayload | OAuthCallbackDeliverPayload | OAuthProviderRequestPayload,
+		timeoutMs: number = CALLBACK_LISTEN_TIMEOUT_MS,
 	): string => {
 		const routed = route(opts.db, {
 			targetSiteId,
 			sourceSiteId: opts.siteId,
 			kind,
 			payload: JSON.stringify(payload),
-			timeoutMs: CALLBACK_LISTEN_TIMEOUT_MS,
+			timeoutMs,
 			topologyRole: resolveTopologyRole(opts.optionalConfig),
 		});
 		if (routed.path === "error") throw new Error(routed.reason);
@@ -182,6 +206,34 @@ export function createOAuthCallbackRelayWiring(
 		return parsed.data;
 	};
 
+	const providerRequest = async (
+		targetSiteId: string,
+		payload: OAuthProviderRequestPayload,
+	): Promise<OAuthProviderRequestResult> => {
+		const timeoutMs =
+			payload.action === "list" ? PROVIDER_LIST_TIMEOUT_MS : PROVIDER_REQUEST_TIMEOUT_MS;
+		const id = sendRequest(targetSiteId, "oauth_provider_request", payload, timeoutMs);
+		const raw = await awaitResponse({ db: opts.db, siteId: opts.siteId }, id, {
+			deadline: Date.now() + timeoutMs,
+			targetSiteId,
+			pollIntervalMs: 50,
+		});
+		const parsed = oauthProviderRequestResultSchema.safeParse(raw);
+		if (!parsed.success) {
+			throw new Error(`Invalid oauth_provider_request answer from ${targetSiteId}`);
+		}
+		return parsed.data;
+	};
+
+	const listPeers = (): CaptureHostInfo[] => {
+		const cutoff = now() - CAPTURE_HOST_LIVENESS_MS;
+		return listWorkSpoolPeersWithLiveness(opts.db, opts.siteId)
+			.map((h) => ({ ...h, at: h.online_at ? Date.parse(h.online_at) : Number.NaN }))
+			.filter((h) => Number.isFinite(h.at) && h.at >= cutoff)
+			.sort((a, b) => b.at - a.at || a.host_name.localeCompare(b.host_name))
+			.map((h) => ({ siteId: h.site_id, hostName: h.host_name }));
+	};
+
 	const hostName = (siteId: string) =>
 		listHostSiteIdAndName(opts.db).find((h) => h.site_id === siteId)?.host_name;
 
@@ -196,14 +248,7 @@ export function createOAuthCallbackRelayWiring(
 
 	return {
 		relay: {
-			listHosts: () => {
-				const cutoff = now() - CAPTURE_HOST_LIVENESS_MS;
-				return listWorkSpoolPeersWithLiveness(opts.db, opts.siteId)
-					.map((h) => ({ ...h, at: h.online_at ? Date.parse(h.online_at) : Number.NaN }))
-					.filter((h) => Number.isFinite(h.at) && h.at >= cutoff)
-					.sort((a, b) => b.at - a.at || a.host_name.localeCompare(b.host_name))
-					.map((h) => ({ siteId: h.site_id, hostName: h.host_name }));
-			},
+			listHosts: listPeers,
 			listen: (siteId, payload) => listen(siteId, { action: "start", ...payload }),
 			stop: async (siteId, sessionId) => {
 				await listen(siteId, { action: "stop", session_id: sessionId });
@@ -219,6 +264,25 @@ export function createOAuthCallbackRelayWiring(
 					throw new Error("no OAuth login session consumer is wired on this host");
 				}
 				await deliverHandler(payload, sourceSiteId);
+			},
+		},
+		providerRelay: {
+			listHosts: listPeers,
+			request: providerRequest,
+			onRequest: (handler) => {
+				providerHandler = handler;
+			},
+		},
+		providerConsumer: {
+			request: async (payload) => {
+				// No web server on this host: nothing declares the login routes.
+				if (!providerHandler) {
+					return {
+						status: 503,
+						body: { error: "OAuth provider login is not available on this host" },
+					};
+				}
+				return providerHandler(payload);
 			},
 		},
 		stop: () => captureHost.stopAll(),

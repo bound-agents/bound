@@ -196,6 +196,12 @@ describe("parseLoginArgs", () => {
 		expect((await parseLoginArgs(["login", "--copilot"])).tokenStorePath).toBeUndefined();
 	});
 
+	it("maps --backend and --host for a daemon-driven login (#448)", async () => {
+		const parsed = await parseLoginArgs(["login", "--backend", "codex", "--host", "hub"]);
+		expect(parsed.backend).toBe("codex");
+		expect(parsed.host).toBe("hub");
+	});
+
 	it("rejects an unregistered login flag with Stricli's diagnostic", async () => {
 		await expect(parseLoginArgs(["login", "--bogus"])).rejects.toThrow("--bogus");
 	});

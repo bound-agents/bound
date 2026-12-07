@@ -202,3 +202,112 @@ describe("createOAuthCallbackRelayWiring (#329 spoke-relayed callback capture)",
 		).toEqual({ listening: true });
 	});
 });
+
+describe("createOAuthCallbackRelayWiring provider relay (#448)", () => {
+	const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+	const { applySchema } = require("@bound/core") as typeof import("@bound/core");
+	const { createOAuthCallbackRelayWiring } =
+		require("../commands/start/oauth-providers") as typeof import("../commands/start/oauth-providers");
+	const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+
+	function wiring(
+		answer: unknown,
+		routed: { path: string; id?: string; reason?: string } = {
+			path: "spool",
+			id: "req-1",
+		},
+	) {
+		const d = new Database(":memory:");
+		applySchema(d);
+		d.run(
+			"INSERT INTO hosts (site_id, host_name, version, online_at, work_spool_capable, modified_at, deleted) VALUES ('hub', 'polaris', '1', ?, 1, ?, 0), ('laptop', 'kara-mbp', '1', ?, 1, ?, 0)",
+			[
+				new Date(NOW).toISOString(),
+				new Date(NOW).toISOString(),
+				new Date(NOW).toISOString(),
+				new Date(NOW).toISOString(),
+			],
+		);
+		const sent: Array<{ target: string; kind: string; payload: unknown; timeoutMs: number }> = [];
+		const w = createOAuthCallbackRelayWiring({
+			db: d,
+			siteId: "hub",
+			optionalConfig: {} as never,
+			now: () => NOW,
+			routeRequest: ((
+				_db: unknown,
+				p: { targetSiteId: string; kind: string; payload: string; timeoutMs: number },
+			) => {
+				sent.push({
+					target: p.targetSiteId,
+					kind: p.kind,
+					payload: JSON.parse(p.payload),
+					timeoutMs: p.timeoutMs,
+				});
+				return routed;
+			}) as never,
+			awaitResponse: (async () => answer) as never,
+			captureHost: { listen: () => ({ listening: false }), stopAll: () => {} },
+		});
+		return { w, sent };
+	}
+
+	it("sends an oauth_provider_request and validates the owner's answer", async () => {
+		const { w, sent } = wiring({ status: 200, body: { providers: [] } });
+		expect(w.providerRelay.listHosts()).toEqual([{ siteId: "laptop", hostName: "kara-mbp" }]);
+		expect(await w.providerRelay.request("laptop", { action: "list" })).toEqual({
+			status: 200,
+			body: { providers: [] },
+		});
+		await w.providerRelay.request("laptop", { action: "start", backend_id: "copilot" });
+		expect(sent).toEqual([
+			{
+				target: "laptop",
+				kind: "oauth_provider_request",
+				payload: { action: "list" },
+				timeoutMs: 10_000,
+			},
+			{
+				target: "laptop",
+				kind: "oauth_provider_request",
+				payload: { action: "start", backend_id: "copilot" },
+				timeoutMs: 30_000,
+			},
+		]);
+	});
+
+	it("rejects a malformed answer and a routing error", async () => {
+		await expect(
+			wiring({ status: "ok" }).w.providerRelay.request("laptop", { action: "list" }),
+		).rejects.toThrow("Invalid oauth_provider_request answer");
+		await expect(
+			wiring({}, { path: "error", reason: "no route to laptop" }).w.providerRelay.request(
+				"laptop",
+				{
+					action: "list",
+				},
+			),
+		).rejects.toThrow("no route to laptop");
+	});
+
+	it("answers 503 until the web route registers, then runs its handler", async () => {
+		const { w } = wiring({});
+		expect((await w.providerConsumer.request({ action: "list" }, "laptop")).status).toBe(503);
+		w.providerRelay.onRequest(async (payload) => ({ status: 200, body: { echoed: payload } }));
+		expect(await w.providerConsumer.request({ action: "list" }, "laptop")).toEqual({
+			status: 200,
+			body: { echoed: { action: "list" } },
+		});
+	});
+
+	it("passes the provider relay through the providers wiring", () => {
+		const { w } = wiring({});
+		const providers = createOAuthProvidersWiring({
+			getModelBackends: () => CONFIG,
+			modelRouter: router({}),
+			configDir: "/cfg",
+			providerRelay: w.providerRelay,
+		});
+		expect(providers.providerRelay).toBe(w.providerRelay);
+	});
+});

@@ -56,8 +56,11 @@ import {
 	type OAuthCallbackDeliverPayload,
 	type OAuthCallbackListenPayload,
 	type OAuthCallbackListenResult,
+	type OAuthProviderRequestPayload,
+	type OAuthProviderRequestResult,
 	oauthCallbackDeliverPayloadSchema,
 	oauthCallbackListenPayloadSchema,
+	oauthProviderRequestPayloadSchema,
 	type PASSIVE_INTAKE_KINDS,
 	parseJsonSafe,
 	parseJsonUntyped,
@@ -148,6 +151,7 @@ const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
 	"route_health",
 	"cancel",
 	"oauth_callback_listen",
+	"oauth_provider_request",
 ]);
 
 const isControlLaneKind = (kind: string): boolean => CONTROL_LANE_KINDS.has(kind);
@@ -282,6 +286,19 @@ export interface OAuthCallbackConsumer {
 	deliver(payload: OAuthCallbackDeliverPayload, sourceSiteId: string): void | Promise<void>;
 }
 
+/**
+ * Model provider OAuth login consumer (#448), wired by the start path. Runs on
+ * the host that declares the backend: it executes the relayed login action
+ * against this host's own `/api/oauth/providers` sessions and answers the HTTP
+ * status + JSON body. `sourceSiteId` is the authenticated sync peer.
+ */
+export interface OAuthProviderRequestConsumer {
+	request(
+		payload: OAuthProviderRequestPayload,
+		sourceSiteId: string,
+	): OAuthProviderRequestResult | Promise<OAuthProviderRequestResult>;
+}
+
 export interface ClientToolResolver {
 	getClientToolsForThread(threadId: string): AgentLoopConfig["clientTools"];
 	/**
@@ -360,6 +377,12 @@ export class RelayProcessor {
 	private oauthCallbackConsumer: OAuthCallbackConsumer | null = null;
 
 	/**
+	 * Model provider OAuth login consumer (#448): runs a peer's relayed login
+	 * action against this host's declared backends. Unset hosts answer 503.
+	 */
+	private oauthProviderRequestConsumer: OAuthProviderRequestConsumer | null = null;
+
+	/**
 	 * Typed handler map — every HandledRequestKind MUST have an entry.
 	 * Adding a new kind to RELAY_KIND_REGISTRY with dispatch "sync" or "async"
 	 * without adding a handler here is a compile error.
@@ -392,6 +415,7 @@ export class RelayProcessor {
 		route_health: (entry) => this.handleRouteHealth(entry),
 		oauth_callback_listen: (entry) => this.handleOAuthCallbackListen(entry),
 		oauth_callback_deliver: (entry) => this.handleOAuthCallbackDeliver(entry),
+		oauth_provider_request: (entry) => this.handleOAuthProviderRequest(entry),
 	};
 
 	constructor(
@@ -478,6 +502,11 @@ export class RelayProcessor {
 	/** Inject the ChatGPT OAuth callback capture consumer (#329). */
 	setOAuthCallbackConsumer(consumer: OAuthCallbackConsumer): void {
 		this.oauthCallbackConsumer = consumer;
+	}
+
+	/** Inject the model provider OAuth login consumer (#448). */
+	setOAuthProviderRequestConsumer(consumer: OAuthProviderRequestConsumer): void {
+		this.oauthProviderRequestConsumer = consumer;
 	}
 
 	start(
@@ -1370,6 +1399,58 @@ export class RelayProcessor {
 				answer = await this.oauthCallbackConsumer.listen(payloadResult.value, entry.source_site_id);
 			} catch (err) {
 				answer = { listening: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		const result: ResultPayload = {
+			stdout: JSON.stringify(answer),
+			stderr: "",
+			exit_code: 0,
+			execution_ms: Date.now() - started,
+		};
+		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
+	}
+
+	/**
+	 * Run a peer's relayed model provider OAuth login action against this host's
+	 * declared backends (#448). The answer rides the `platform_request` result
+	 * envelope (JSON `{status, body}` in `stdout`). A host with no consumer wired
+	 * answers 503 so the requester reports the host as unable to sign in; a
+	 * consumer throw answers 502. Nothing here logs the payload (a `complete`
+	 * carries a one-time authorization code).
+	 */
+	private async handleOAuthProviderRequest(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const payloadResult = parseJsonSafe(
+			oauthProviderRequestPayloadSchema,
+			entry.payload,
+			entry.kind,
+		);
+		if (!payloadResult.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${payloadResult.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		let answer: OAuthProviderRequestResult;
+		if (!this.oauthProviderRequestConsumer) {
+			answer = {
+				status: 503,
+				body: { error: `OAuth provider login is not available on ${this.siteId}` },
+			};
+		} else {
+			try {
+				answer = await this.oauthProviderRequestConsumer.request(
+					payloadResult.value,
+					entry.source_site_id,
+				);
+			} catch (err) {
+				answer = {
+					status: 502,
+					body: { error: err instanceof Error ? err.message : String(err) },
+				};
 			}
 		}
 		const result: ResultPayload = {

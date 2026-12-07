@@ -40,8 +40,14 @@ import {
 	pollDeviceToken,
 	startDeviceFlow,
 } from "@bound/llm";
-import type { OAuthCallbackDeliverPayload, OAuthCallbackListenResult } from "@bound/shared";
-import { Hono } from "hono";
+import type {
+	OAuthCallbackDeliverPayload,
+	OAuthCallbackListenResult,
+	OAuthProviderRequestPayload,
+	OAuthProviderRequestResult,
+} from "@bound/shared";
+import { type Context, Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 export type OAuthProviderKind = "github-copilot" | "chatgpt-oauth";
 
@@ -117,6 +123,9 @@ export type StartCallbackListener = (
 const CHATGPT_CALLBACK_PORT = 1455;
 export const CHATGPT_CALLBACK_PATH = "/auth/callback";
 
+/** `captureHost` value that skips the callback listener: paste the redirect URL. */
+const CAPTURE_NONE = "none";
+
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
 /** The small HTML page a callback listener serves to the browser tab. */
@@ -189,6 +198,26 @@ export interface OAuthCallbackRelay {
 	): void;
 }
 
+/**
+ * Relays model provider OAuth login actions to the host that declares the
+ * backend (#448). The owner runs each action against its own sessions, token
+ * store, and backend, so verifiers, device codes, and tokens never leave it.
+ * Wired by the start path over the `oauth_provider_request` durable-work kind.
+ */
+export interface OAuthProviderRelay {
+	/** Online peers whose declared OAuth backends this host can sign in. Excludes this host. */
+	listHosts(): CaptureHostInfo[];
+	/** Run `payload` on `siteId`. Throws on a routing error or timeout. */
+	request(
+		siteId: string,
+		payload: OAuthProviderRequestPayload,
+	): Promise<OAuthProviderRequestResult>;
+	/** Register the consumer of login actions relayed in by peers. */
+	onRequest(
+		handler: (payload: OAuthProviderRequestPayload) => Promise<OAuthProviderRequestResult>,
+	): void;
+}
+
 export interface OAuthProvidersDeps {
 	/** Every backend declared on this host (OAuth or not), read live per request. */
 	listBackends: () => DeclaredBackend[];
@@ -214,6 +243,8 @@ export interface OAuthProvidersDeps {
 	callbackRelay?: OAuthCallbackRelay;
 	/** This host's identity, shown as the local capture host. */
 	localHost?: CaptureHostInfo;
+	/** Cross-host login (#448). Absent: only this host's declared backends. */
+	providerRelay?: OAuthProviderRelay;
 }
 
 /** Where a ChatGPT login's localhost:1455 callback is being caught. */
@@ -489,6 +520,7 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 		requested: string | undefined,
 	): { ok: true; host: CaptureHostInfo | null; remote: boolean } | { ok: false; error: string } {
 		const peers = relay?.listHosts() ?? [];
+		if (requested === CAPTURE_NONE) return { ok: true, host: null, remote: false };
 		if (requested === "local" || requested === localHost.siteId) {
 			return { ok: true, host: localHost, remote: false };
 		}
@@ -526,7 +558,7 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 		if (payload.code) await completePkce(session, payload.code);
 	});
 
-	return new Hono()
+	const local = new Hono()
 		.get("/", (c) => {
 			const backends = deps?.listBackends() ?? [];
 			const providers = backends
@@ -737,4 +769,183 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 			finish(found.session, "cancelled");
 			return c.json(found.session.view);
 		});
+
+	const providerRelay = deps ? deps.providerRelay : undefined;
+	if (!providerRelay) return local;
+
+	// A peer relays one login action for a backend declared HERE. Run it
+	// against the same routes (and so the same sessions) the local UI uses.
+	providerRelay.onRequest(async (payload) => {
+		const res = await local.request(...localRequestFor(payload));
+		const body: unknown = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+		return { status: res.status, body };
+	});
+
+	const peerById = (siteId: string) => providerRelay.listHosts().find((h) => h.siteId === siteId);
+	const isRemote = (host: string | undefined): host is string =>
+		!!host && host !== "local" && host !== localHost.siteId;
+
+	/** Rewrite a relayed session view's capture host into this host's perspective. */
+	function localizeView(view: unknown): unknown {
+		if (!view || typeof view !== "object") return view;
+		const v = view as { callbackHost?: OAuthCallbackHostView; session?: unknown };
+		const out: Record<string, unknown> = { ...(view as Record<string, unknown>) };
+		if (v.callbackHost) {
+			out.callbackHost = { ...v.callbackHost, remote: v.callbackHost.siteId !== localHost.siteId };
+		}
+		if (v.session) out.session = localizeView(v.session);
+		return out;
+	}
+
+	/**
+	 * Where a relayed ChatGPT login catches its callback, named as a site id the
+	 * owner understands: this host (the operator's browser is here) or a peer,
+	 * resolved with the same rule a local login uses; `none` means paste.
+	 */
+	function relayedCaptureHost(requested: string | undefined, ownerSiteId: string) {
+		// The owner itself is always a valid choice: it binds its own listener.
+		if (requested === ownerSiteId) return { ok: true as const, captureHost: ownerSiteId };
+		const capture = resolveCaptureHost(requested);
+		if (!capture.ok) return capture;
+		return { ok: true as const, captureHost: capture.host?.siteId ?? CAPTURE_NONE };
+	}
+
+	async function proxy(
+		c: Context,
+		siteId: string,
+		payload: OAuthProviderRequestPayload,
+	): Promise<Response> {
+		const peer = peerById(siteId);
+		if (!peer) return c.json({ error: `Host "${siteId}" is not online` }, 404);
+		let answer: OAuthProviderRequestResult;
+		try {
+			answer = (await providerRelay?.request(siteId, payload)) as OAuthProviderRequestResult;
+		} catch (e) {
+			return c.json({ error: `${peer.hostName} did not answer: ${errorMessage(e)}` }, 502);
+		}
+		return c.json(localizeView(answer.body) as object, answer.status as ContentfulStatusCode);
+	}
+
+	return new Hono()
+		.get("/", async (c) => {
+			const res = await local.request("/");
+			const body = (await res.json()) as {
+				available: boolean;
+				providers: Array<Record<string, unknown>>;
+				captureHosts?: unknown[];
+			};
+			const here: OAuthCallbackHostView = { ...localHost, remote: false };
+			const providers = body.providers.map((p) => ({ ...p, host: here }));
+			const unreachableHosts: Array<CaptureHostInfo & { error: string }> = [];
+			const remote = await Promise.all(
+				providerRelay.listHosts().map(async (peer) => {
+					try {
+						const answer = await providerRelay.request(peer.siteId, { action: "list" });
+						// 503: the peer runs no OAuth login support (no web server). Not an error.
+						if (answer.status === 503) return [];
+						const list = answer.body as { providers?: Array<Record<string, unknown>> } | null;
+						if (answer.status !== 200 || !Array.isArray(list?.providers)) {
+							throw new Error(`HTTP ${answer.status}`);
+						}
+						const there: OAuthCallbackHostView = { ...peer, remote: true };
+						return list.providers.map((p) => ({
+							...(localizeView(p) as Record<string, unknown>),
+							host: there,
+							// Capture is decided here, where the operator's browser session is.
+							loopback: deps?.loopback ?? false,
+						}));
+					} catch (e) {
+						unreachableHosts.push({ ...peer, error: errorMessage(e) });
+						return [];
+					}
+				}),
+			);
+			return c.json({
+				...body,
+				providers: [...providers, ...remote.flat()],
+				...(unreachableHosts.length > 0 && { unreachableHosts }),
+			});
+		})
+		.post("/:backendId/start", async (c, next) => {
+			const host = c.req.query("host");
+			if (!isRemote(host)) return next();
+			const body = (await c.req.json().catch(() => null)) as { captureHost?: unknown } | null;
+			const capture = relayedCaptureHost(
+				typeof body?.captureHost === "string" ? body.captureHost : undefined,
+				host,
+			);
+			if (!capture.ok) return c.json({ error: capture.error }, 400);
+			return proxy(c, host, {
+				action: "start",
+				backend_id: c.req.param("backendId"),
+				capture_host: capture.captureHost,
+			});
+		})
+		.post("/:backendId/complete", async (c, next) => {
+			const host = c.req.query("host");
+			if (!isRemote(host)) return next();
+			const body = (await c.req.json().catch(() => null)) as {
+				sessionId?: unknown;
+				redirectUrl?: unknown;
+			} | null;
+			if (typeof body?.sessionId !== "string" || !body.sessionId) {
+				return c.json({ error: "sessionId is required" }, 400);
+			}
+			return proxy(c, host, {
+				action: "complete",
+				backend_id: c.req.param("backendId"),
+				session_id: body.sessionId,
+				redirect_url: typeof body.redirectUrl === "string" ? body.redirectUrl : "",
+			});
+		})
+		.get("/:backendId/status", async (c, next) => {
+			const host = c.req.query("host");
+			if (!isRemote(host)) return next();
+			const sessionId = c.req.query("sessionId");
+			if (!sessionId) return c.json({ error: "sessionId is required" }, 400);
+			return proxy(c, host, {
+				action: "status",
+				backend_id: c.req.param("backendId"),
+				session_id: sessionId,
+			});
+		})
+		.post("/:backendId/cancel", async (c, next) => {
+			const host = c.req.query("host");
+			if (!isRemote(host)) return next();
+			const body = (await c.req.json().catch(() => null)) as { sessionId?: unknown } | null;
+			return proxy(c, host, {
+				action: "cancel",
+				backend_id: c.req.param("backendId"),
+				...(typeof body?.sessionId === "string" &&
+					body.sessionId && { session_id: body.sessionId }),
+			});
+		})
+		.route("/", local);
+}
+
+/** The local route request that runs one relayed login action. */
+function localRequestFor(payload: OAuthProviderRequestPayload): [string, RequestInit?] {
+	const json = (body: unknown): RequestInit => ({
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+	if (payload.action === "list") return ["/"];
+	const base = `/${encodeURIComponent(payload.backend_id)}`;
+	switch (payload.action) {
+		case "start":
+			return [
+				`${base}/start`,
+				json(payload.capture_host ? { captureHost: payload.capture_host } : {}),
+			];
+		case "complete":
+			return [
+				`${base}/complete`,
+				json({ sessionId: payload.session_id, redirectUrl: payload.redirect_url }),
+			];
+		case "status":
+			return [`${base}/status?sessionId=${encodeURIComponent(payload.session_id)}`];
+		case "cancel":
+			return [`${base}/cancel`, json(payload.session_id ? { sessionId: payload.session_id } : {})];
+	}
 }

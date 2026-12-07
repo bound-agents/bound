@@ -2,8 +2,11 @@ import { describe, expect, it } from "bun:test";
 import type { ChatGptTokens, CopilotTokens } from "@bound/llm";
 import {
 	type CallbackListener,
+	type CaptureHostInfo,
 	createOAuthProvidersRoutes,
 	type DeclaredBackend,
+	type OAuthCallbackRelay,
+	type OAuthProviderRelay,
 	type OAuthProvidersCore,
 	type OAuthProvidersDeps,
 	startLoopbackCallbackListener,
@@ -68,6 +71,10 @@ function setup(
 		withDeps?: boolean;
 		/** Bind the real Bun.serve callback listener on an ephemeral port. */
 		realListener?: boolean;
+		providerRelay?: OAuthProviderRelay;
+		callbackRelay?: OAuthCallbackRelay;
+		localHost?: CaptureHostInfo;
+		backends?: DeclaredBackend[];
 	} = {},
 ): Harness {
 	const copilotStores = new Map<string, MemStore<CopilotTokens>>();
@@ -131,7 +138,10 @@ function setup(
 		createChatGptStore: (path) => store(chatgptStores, path),
 	};
 	const deps: OAuthProvidersDeps = {
-		listBackends: () => BACKENDS,
+		listBackends: () => opts.backends ?? BACKENDS,
+		...(opts.providerRelay && { providerRelay: opts.providerRelay }),
+		...(opts.callbackRelay && { callbackRelay: opts.callbackRelay }),
+		...(opts.localHost && { localHost: opts.localHost }),
 		onTokensSaved: async (id) => {
 			h.saved.push(id);
 			return true;
@@ -763,5 +773,234 @@ describe("chatgpt-oauth spoke-relayed callback capture (#329)", () => {
 		);
 		expect(res?.headers.get("content-type")).toContain("text/html");
 		expect(await res?.text()).toContain("Signed in to ChatGPT for bound");
+	});
+});
+
+/**
+ * Cross-host model provider login (#448). Two route instances — the requester
+ * the operator browses and the owner that declares the backend — wired through
+ * an in-memory stand-in for the `oauth_provider_request` relay (payloads pass
+ * through JSON, as they do over the durable-work spool).
+ */
+describe("relayed login across hosts", () => {
+	const A: CaptureHostInfo = { siteId: "site-a", hostName: "laptop" };
+	const B: CaptureHostInfo = { siteId: "site-b", hostName: "hub" };
+
+	function cluster(
+		opts: {
+			ownerLoopback?: boolean;
+			requesterLoopback?: boolean;
+			bOffline?: boolean;
+			bThrows?: boolean;
+			bAnswer503?: boolean;
+		} = {},
+	) {
+		const handlers = new Map<string, Parameters<OAuthProviderRelay["onRequest"]>[0]>();
+		const requests: Array<{ from: string; to: string; payload: unknown }> = [];
+		const relayFor = (
+			self: CaptureHostInfo,
+			peers: () => CaptureHostInfo[],
+		): OAuthProviderRelay => ({
+			listHosts: peers,
+			request: async (siteId, payload) => {
+				requests.push({ from: self.siteId, to: siteId, payload });
+				if (opts.bThrows && siteId === B.siteId) throw new Error("Timeout waiting for response");
+				if (opts.bAnswer503 && siteId === B.siteId) {
+					return { status: 503, body: { error: "not available" } };
+				}
+				const handler = handlers.get(siteId);
+				if (!handler) throw new Error(`no route to ${siteId}`);
+				const answer = await handler(JSON.parse(JSON.stringify(payload)));
+				return JSON.parse(JSON.stringify(answer));
+			},
+			onRequest: (handler) => handlers.set(self.siteId, handler),
+		});
+		const listens: Array<{ to: string; payload: unknown }> = [];
+		let deliver: Parameters<OAuthCallbackRelay["onDeliver"]>[0] | null = null;
+		const callbackRelay: OAuthCallbackRelay = {
+			listHosts: () => [A],
+			listen: async (siteId, payload) => {
+				listens.push({ to: siteId, payload });
+				return { listening: true };
+			},
+			stop: async () => {},
+			onDeliver: (h) => {
+				deliver = h;
+			},
+		};
+		const owner = setup({
+			loopback: opts.ownerLoopback ?? true,
+			localHost: B,
+			providerRelay: relayFor(B, () => [A]),
+			callbackRelay,
+		});
+		const requester = setup({
+			loopback: opts.requesterLoopback ?? true,
+			localHost: A,
+			backends: [{ id: "local-copilot", provider: "github-copilot", tokenStorePath: "/a/c.json" }],
+			providerRelay: relayFor(A, () => (opts.bOffline ? [] : [B])),
+		});
+		return { owner, requester, requests, listens, deliver: () => deliver };
+	}
+
+	it("lists the requester's own backends and every online peer's, tagged by host", async () => {
+		const { requester, owner } = cluster();
+		owner.copilotStores.set("/cfg/copilot-auth.json", new MemStore(COPILOT_TOKENS));
+		const body = (await (await requester.app.request("/")).json()) as {
+			providers: Array<{ id: string; authenticated: boolean; host: unknown }>;
+			unreachableHosts?: unknown;
+		};
+		expect(body.providers.map((p) => [p.id, p.host])).toEqual([
+			["local-copilot", { ...A, remote: false }],
+			["copilot", { ...B, remote: true }],
+			["codex", { ...B, remote: true }],
+		]);
+		expect(body.providers[1]?.authenticated).toBe(true);
+		expect(body.unreachableHosts).toBeUndefined();
+	});
+
+	it("reports a peer that does not answer, and skips one with no login support", async () => {
+		const failing = cluster({ bThrows: true });
+		const body = (await (await failing.requester.app.request("/")).json()) as {
+			providers: Array<{ id: string }>;
+			unreachableHosts: Array<{ siteId: string; error: string }>;
+		};
+		expect(body.providers.map((p) => p.id)).toEqual(["local-copilot"]);
+		expect(body.unreachableHosts).toEqual([{ ...B, error: "Timeout waiting for response" }]);
+
+		const bare = cluster({ bAnswer503: true });
+		const quiet = (await (await bare.requester.app.request("/")).json()) as Record<string, unknown>;
+		expect(quiet.unreachableHosts).toBeUndefined();
+	});
+
+	it("runs a Copilot device login on the owner and saves tokens only there", async () => {
+		const { requester, owner, requests } = cluster();
+		const res = await post(requester.app, "/copilot/start?host=site-b");
+		expect(res.status).toBe(200);
+		const start = (await res.json()) as { flow: string; sessionId: string; userCode: string };
+		expect(start).toMatchObject({ flow: "device_code", userCode: "ABCD-1234" });
+		expect(requests.at(-1)).toEqual({
+			from: "site-a",
+			to: "site-b",
+			payload: { action: "start", backend_id: "copilot", capture_host: "site-a" },
+		});
+
+		await tick();
+		owner.release();
+		await tick();
+		const status = (await (
+			await requester.app.request(`/copilot/status?host=site-b&sessionId=${start.sessionId}`)
+		).json()) as { status: string; accountLabel?: string };
+		expect(status).toMatchObject({ status: "completed", accountLabel: "Copilot individual" });
+		expect(owner.copilotStores.get("/cfg/copilot-auth.json")?.value).toEqual(COPILOT_TOKENS);
+		expect(owner.saved).toEqual(["copilot"]);
+		expect(requester.copilotStores.size).toBe(0);
+		expect(requester.saved).toEqual([]);
+	});
+
+	it("asks the owner to catch a ChatGPT callback on the requester and finishes on delivery", async () => {
+		const c = cluster();
+		const res = await post(c.requester.app, "/codex/start?host=site-b", { captureHost: "auto" });
+		const start = (await res.json()) as {
+			flow: string;
+			sessionId: string;
+			callbackListening: boolean;
+			callbackHost: unknown;
+		};
+		expect(start).toMatchObject({ flow: "pkce", callbackListening: true });
+		// The owner sees site-a as a peer; the requester renders it as itself.
+		expect(start.callbackHost).toEqual({ ...A, remote: false });
+		expect(c.listens).toEqual([
+			{
+				to: "site-a",
+				payload: { session_id: start.sessionId, state: "state-1", ttl_ms: 600_000 },
+			},
+		]);
+		await c.deliver()?.(
+			{ session_id: start.sessionId, state: "state-1", code: "the-code" },
+			"site-a",
+		);
+		expect(c.owner.exchanged).toEqual([{ code: "the-code", codeVerifier: "verifier-1" }]);
+		expect(c.owner.chatgptStores.get("/cfg/chatgpt-auth.json")?.value).toEqual(CHATGPT_TOKENS);
+		const status = (await (
+			await c.requester.app.request(`/codex/status?host=site-b&sessionId=${start.sessionId}`)
+		).json()) as { status: string };
+		expect(status.status).toBe("completed");
+	});
+
+	it("passes an explicit capture choice and the paste-only path to the owner", async () => {
+		const c = cluster({ requesterLoopback: false });
+		await post(c.requester.app, "/codex/start?host=site-b", { captureHost: "site-b" });
+		expect(c.requests.at(-1)?.payload).toMatchObject({ capture_host: "site-b" });
+		expect(c.listens).toEqual([]);
+		expect(c.owner.listener.handler).not.toBeNull();
+
+		const none = cluster({ requesterLoopback: false });
+		// Not loopback and no capture peer here: the owner runs the paste-only path.
+		const pasteOnly = (await (
+			await post(none.requester.app, "/codex/start?host=site-b")
+		).json()) as {
+			callbackListening: boolean;
+		};
+		expect(none.requests.at(-1)?.payload).toMatchObject({ capture_host: "none" });
+		expect(pasteOnly.callbackListening).toBe(false);
+		expect(none.owner.listener.handler).toBeNull();
+
+		const bad = await post(c.requester.app, "/codex/start?host=site-b", { captureHost: "site-z" });
+		expect(bad.status).toBe(400);
+	});
+
+	it("completes a pasted redirect and cancels through the owner", async () => {
+		const c = cluster();
+		const start = (await (await post(c.requester.app, "/codex/start?host=site-b")).json()) as {
+			sessionId: string;
+		};
+		const done = await post(c.requester.app, "/codex/complete?host=site-b", {
+			sessionId: start.sessionId,
+			redirectUrl: "http://localhost:1455/auth/callback?code=pasted&state=state-1",
+		});
+		expect(done.status).toBe(200);
+		expect(c.owner.exchanged).toEqual([{ code: "pasted", codeVerifier: "verifier-1" }]);
+
+		const second = (await (await post(c.requester.app, "/copilot/start?host=site-b")).json()) as {
+			sessionId: string;
+		};
+		const cancelled = await post(c.requester.app, "/copilot/cancel?host=site-b", {
+			sessionId: second.sessionId,
+		});
+		expect(((await cancelled.json()) as { status: string }).status).toBe("cancelled");
+	});
+
+	it("relays the owner's error statuses unchanged", async () => {
+		const c = cluster();
+		const missing = await post(c.requester.app, "/nope/start?host=site-b");
+		expect(missing.status).toBe(404);
+		const notOAuth = await post(c.requester.app, "/opus/start?host=site-b");
+		expect(notOAuth.status).toBe(400);
+		const unknownSession = await c.requester.app.request("/codex/status?host=site-b&sessionId=x");
+		expect(unknownSession.status).toBe(404);
+		const noSession = await c.requester.app.request("/codex/status?host=site-b");
+		expect(noSession.status).toBe(400);
+		const noSessionComplete = await post(c.requester.app, "/codex/complete?host=site-b", {});
+		expect(noSessionComplete.status).toBe(400);
+	});
+
+	it("rejects an offline host and reports a relay failure as 502", async () => {
+		const offline = cluster({ bOffline: true });
+		const res = await post(offline.requester.app, "/copilot/start?host=site-b");
+		expect(res.status).toBe(404);
+		expect(((await res.json()) as { error: string }).error).toContain("not online");
+
+		const failing = cluster({ bThrows: true });
+		const err = await post(failing.requester.app, "/copilot/start?host=site-b");
+		expect(err.status).toBe(502);
+		expect(((await err.json()) as { error: string }).error).toContain("hub did not answer");
+	});
+
+	it("serves `host=local` and this host's site id from the local routes", async () => {
+		const { requester, requests } = cluster();
+		expect((await post(requester.app, "/local-copilot/start?host=local")).status).toBe(200);
+		expect((await post(requester.app, "/local-copilot/start?host=site-a")).status).toBe(200);
+		expect(requests).toEqual([]);
 	});
 });

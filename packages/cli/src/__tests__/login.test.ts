@@ -3,7 +3,13 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { openInBrowser, runLogin, runMcpLogin } from "../commands/login";
+import {
+	openInBrowser,
+	runBackendLogin,
+	runLogin,
+	runMcpLogin,
+	selectOAuthBackend,
+} from "../commands/login";
 
 // These tests drive the impure edges of `bound login` through the injection
 // seams the command exposes for exactly this purpose:
@@ -404,5 +410,191 @@ describe("openInBrowser", () => {
 		} finally {
 			process.env.BOUND_NO_BROWSER = saved;
 		}
+	});
+});
+
+describe("selectOAuthBackend (#448)", () => {
+	const here = { siteId: "a", hostName: "laptop", remote: false };
+	const hub = { siteId: "b", hostName: "hub", remote: true };
+	const desk = { siteId: "c", hostName: "desk", remote: true };
+	const rows = [
+		{ id: "copilot", provider: "github-copilot" as const, host: here },
+		{ id: "copilot", provider: "github-copilot" as const, host: hub },
+		{ id: "codex", provider: "chatgpt-oauth" as const, host: hub },
+		{ id: "codex", provider: "chatgpt-oauth" as const, host: desk },
+	];
+
+	it("prefers the serving host, then a unique peer match", () => {
+		expect(selectOAuthBackend(rows, "copilot").host).toEqual(here);
+		expect(selectOAuthBackend(rows.slice(0, 3), "codex").host).toEqual(hub);
+	});
+
+	it("matches --host by name or site id", () => {
+		expect(selectOAuthBackend(rows, "copilot", "hub").host).toEqual(hub);
+		expect(selectOAuthBackend(rows, "codex", "c").host).toEqual(desk);
+	});
+
+	it("errors on an unknown backend, an unknown host, and an ambiguous peer match", () => {
+		expect(() => selectOAuthBackend(rows, "nope")).toThrow("no OAuth backend");
+		expect(() => selectOAuthBackend(rows, "copilot", "desk")).toThrow('on host "desk"');
+		expect(() => selectOAuthBackend(rows, "codex")).toThrow("pass --host");
+	});
+});
+
+describe("runBackendLogin (#448)", () => {
+	type Route = (url: URL, init?: RequestInit) => unknown;
+	function daemon(routes: Record<string, Route>) {
+		const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = new URL(typeof input === "string" ? input : input.toString());
+			const method = init?.method ?? "GET";
+			calls.push({
+				method,
+				path: `${url.pathname}${url.search}`,
+				...(init?.body && { body: JSON.parse(String(init.body)) }),
+			});
+			const route = routes[`${method} ${url.pathname}`];
+			if (!route) return new Response(JSON.stringify({ error: "no route" }), { status: 404 });
+			const out = route(url, init);
+			if (out instanceof Response) return out;
+			return new Response(JSON.stringify(out), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		return { calls, fetchImpl };
+	}
+	const LIST = {
+		available: true,
+		providers: [
+			{
+				id: "copilot",
+				provider: "github-copilot",
+				host: { siteId: "site-b", hostName: "hub", remote: true },
+			},
+			{
+				id: "codex",
+				provider: "chatgpt-oauth",
+				host: { siteId: "site-b", hostName: "hub", remote: true },
+			},
+		],
+	};
+
+	it("runs a peer's Copilot device login through the daemon, scoped by host", async () => {
+		let polls = 0;
+		const d = daemon({
+			"GET /api/oauth/providers": () => LIST,
+			"POST /api/oauth/providers/copilot/start": () => ({
+				flow: "device_code",
+				sessionId: "s1",
+				verificationUri: "https://github.com/login/device",
+				userCode: "ABCD-1234",
+			}),
+			"GET /api/oauth/providers/copilot/status": () =>
+				++polls < 2
+					? { sessionId: "s1", status: "pending" }
+					: { sessionId: "s1", status: "completed", accountLabel: "Copilot individual" },
+		});
+		const browser = recordingBrowser();
+		await runBackendLogin({
+			backend: "copilot",
+			daemonUrl: "http://daemon.test",
+			fetchImpl: d.fetchImpl,
+			openBrowser: browser.open,
+			pollIntervalMs: 1,
+		});
+		expect(browser.urls).toEqual(["https://github.com/login/device"]);
+		expect(d.calls[1]).toEqual({
+			method: "POST",
+			path: "/api/oauth/providers/copilot/start?host=site-b",
+			body: {},
+		});
+		expect(d.calls.at(-1)?.path).toBe(
+			"/api/oauth/providers/copilot/status?host=site-b&sessionId=s1",
+		);
+	});
+
+	it("catches a ChatGPT callback on this machine and falls back to a pasted URL", async () => {
+		const d = daemon({
+			"GET /api/oauth/providers": () => LIST,
+			"POST /api/oauth/providers/codex/start": () => ({
+				flow: "pkce",
+				sessionId: "s2",
+				authorizeUrl: "https://auth.openai.com/authorize?state=x",
+				callbackListening: false,
+				callbackError: "localhost:1455 is busy on laptop",
+			}),
+			"POST /api/oauth/providers/codex/complete": () => ({
+				sessionId: "s2",
+				status: "completed",
+				accountLabel: "kara@example.com",
+			}),
+		});
+		const prompts: string[] = [];
+		await runBackendLogin({
+			backend: "codex",
+			host: "hub",
+			daemonUrl: "http://daemon.test",
+			fetchImpl: d.fetchImpl,
+			openBrowser: recordingBrowser().open,
+			readLine: async (prompt) => {
+				prompts.push(prompt);
+				return " http://localhost:1455/auth/callback?code=c&state=x ";
+			},
+		});
+		expect(prompts).toEqual(["Redirect URL: "]);
+		expect(d.calls[1]?.body).toEqual({ captureHost: "local" });
+		expect(d.calls[2]).toEqual({
+			method: "POST",
+			path: "/api/oauth/providers/codex/complete?host=site-b",
+			body: { sessionId: "s2", redirectUrl: "http://localhost:1455/auth/callback?code=c&state=x" },
+		});
+	});
+
+	it("surfaces a failed session, a start error, and a missing daemon", async () => {
+		const failed = daemon({
+			"GET /api/oauth/providers": () => LIST,
+			"POST /api/oauth/providers/copilot/start": () => ({
+				flow: "device_code",
+				sessionId: "s1",
+				verificationUri: "https://github.com/login/device",
+				userCode: "X",
+			}),
+			"GET /api/oauth/providers/copilot/status": () => ({
+				sessionId: "s1",
+				status: "error",
+				error: "The device code expired before authorization. Sign in again.",
+			}),
+		});
+		await expect(
+			runBackendLogin({
+				backend: "copilot",
+				daemonUrl: "http://daemon.test",
+				fetchImpl: failed.fetchImpl,
+				openBrowser: recordingBrowser().open,
+				pollIntervalMs: 1,
+			}),
+		).rejects.toThrow("device code expired");
+
+		const refused = daemon({
+			"GET /api/oauth/providers": () => LIST,
+			"POST /api/oauth/providers/copilot/start": () =>
+				new Response(JSON.stringify({ error: "hub did not answer: Timeout" }), { status: 502 }),
+		});
+		await expect(
+			runBackendLogin({
+				backend: "copilot",
+				daemonUrl: "http://daemon.test",
+				fetchImpl: refused.fetchImpl,
+				openBrowser: recordingBrowser().open,
+			}),
+		).rejects.toThrow("hub did not answer");
+
+		const probe = Bun.serve({ port: 0, hostname: "localhost", fetch: () => new Response("ok") });
+		const deadUrl = `http://localhost:${probe.port}`;
+		probe.stop(true);
+		await expect(runBackendLogin({ backend: "copilot", daemonUrl: deadUrl })).rejects.toThrow(
+			"requires a running local daemon",
+		);
 	});
 });

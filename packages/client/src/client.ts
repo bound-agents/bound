@@ -1092,12 +1092,15 @@ export class BoundClient {
 		return this.fetchJson("/api/oauth/providers");
 	}
 
-	/** Start a login: a device-code grant (github-copilot) or a PKCE authorize URL (chatgpt-oauth). */
+	/**
+	 * Start a login: a device-code grant (github-copilot) or a PKCE authorize URL
+	 * (chatgpt-oauth). `options.host` names the peer that declares the backend (#448).
+	 */
 	async startOAuthLogin(
 		backendId: string,
 		options: OAuthLoginStartOptions = {},
 	): Promise<OAuthLoginStart> {
-		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/start`, "POST", {
+		return this.json(oauthProviderPath(backendId, "start", options.host), "POST", {
 			...(options.captureHost && { captureHost: options.captureHost }),
 		});
 	}
@@ -1107,23 +1110,30 @@ export class BoundClient {
 		backendId: string,
 		sessionId: string,
 		redirectUrl: string,
+		host?: string,
 	): Promise<OAuthLoginSession> {
-		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/complete`, "POST", {
+		return this.json(oauthProviderPath(backendId, "complete", host), "POST", {
 			sessionId,
 			redirectUrl,
 		});
 	}
 
-	async getOAuthLoginStatus(backendId: string, sessionId: string): Promise<OAuthLoginSession> {
-		return this.fetchJson(
-			`/api/oauth/providers/${encodeURIComponent(backendId)}/status?sessionId=${encodeURIComponent(sessionId)}`,
-		);
+	async getOAuthLoginStatus(
+		backendId: string,
+		sessionId: string,
+		host?: string,
+	): Promise<OAuthLoginSession> {
+		const path = oauthProviderPath(backendId, "status", host);
+		const sep = path.includes("?") ? "&" : "?";
+		return this.fetchJson(`${path}${sep}sessionId=${encodeURIComponent(sessionId)}`);
 	}
 
-	async cancelOAuthLogin(backendId: string, sessionId: string): Promise<OAuthLoginSession> {
-		return this.json(`/api/oauth/providers/${encodeURIComponent(backendId)}/cancel`, "POST", {
-			sessionId,
-		});
+	async cancelOAuthLogin(
+		backendId: string,
+		sessionId: string,
+		host?: string,
+	): Promise<OAuthLoginSession> {
+		return this.json(oauthProviderPath(backendId, "cancel", host), "POST", { sessionId });
 	}
 
 	async getModelReferences(): Promise<ModelReferenceReportInfo> {
@@ -1385,4 +1395,10 @@ function memoryQuery(params: Record<string, string | number | undefined>): strin
 	}
 	const text = search.toString();
 	return text ? `?${text}` : "";
+}
+
+/** `/api/oauth/providers/:id/:action`, scoped to the declaring host when it is a peer (#448). */
+function oauthProviderPath(backendId: string, action: string, host?: string): string {
+	const path = `/api/oauth/providers/${encodeURIComponent(backendId)}/${action}`;
+	return host ? `${path}?host=${encodeURIComponent(host)}` : path;
 }

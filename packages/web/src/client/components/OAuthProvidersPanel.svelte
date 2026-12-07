@@ -15,8 +15,17 @@
 	// store in place. Copilot runs the device-code grant; ChatGPT runs PKCE with
 	// a localhost:1455 callback listener — on this host, or on the online peer the
 	// browser runs on, which relays the callback back — and a paste fallback.
+	// Backends declared on an online peer are listed too (#448): the peer runs
+	// the login against its own token store, relayed from this server.
 
 	const POLL_MS = 2_000;
+
+	/** Per-row key: a backend id is unique per host, not across the cluster. */
+	const keyOf = (p: OAuthProviderInfo): string =>
+		p.host?.remote ? `${p.host.siteId}:${p.id}` : p.id;
+	/** The `host` scope for a peer-declared backend; undefined for this server. */
+	const hostOf = (p: OAuthProviderInfo): string | undefined =>
+		p.host?.remote ? p.host.siteId : undefined;
 	const PROVIDER_LABEL: Record<OAuthProviderKind, string> = {
 		"github-copilot": "GitHub Copilot",
 		"chatgpt-oauth": "ChatGPT",
@@ -34,6 +43,9 @@
 	let pasteValue = $state<Record<string, string>>({});
 	let pasteError = $state<Record<string, string | null>>({});
 	let copied = $state<string | null>(null);
+	/** Session key → declaring peer site id, so polling reaches the right host. */
+	let sessionHost = $state<Record<string, string | undefined>>({});
+	let unreachable = $state<Array<{ siteId: string; hostName: string; error: string }>>([]);
 	/** Where a ChatGPT callback can be caught; more than one means peers are online. */
 	let captureHosts = $state<OAuthCaptureHost[]>([]);
 	/** `auto`, `local`, or a peer site id. */
@@ -68,6 +80,7 @@
 			available = res.available;
 			providers = res.providers;
 			captureHosts = res.captureHosts ?? [];
+			unreachable = res.unreachableHosts ?? [];
 			if (
 				captureChoice !== "auto" &&
 				captureChoice !== "local" &&
@@ -76,7 +89,11 @@
 				captureChoice = "auto";
 			}
 			for (const p of res.providers) {
-				if (p.session && !sessions[p.id]) sessions[p.id] = p.session;
+				const k = keyOf(p);
+				if (p.session && !sessions[k]) {
+					sessions[k] = p.session;
+					sessionHost[k] = hostOf(p);
+				}
 			}
 			error = null;
 		} catch (e) {
@@ -91,13 +108,13 @@
 	}
 
 	async function pollPending(): Promise<void> {
-		const pending = Object.values(sessions).filter((s) => s.status === "pending");
+		const pending = Object.entries(sessions).filter(([, s]) => s.status === "pending");
 		if (pending.length === 0) return;
 		let finished = false;
-		for (const s of pending) {
+		for (const [k, s] of pending) {
 			try {
-				const next = await client.getOAuthLoginStatus(s.backendId, s.sessionId);
-				sessions[s.backendId] = next;
+				const next = await client.getOAuthLoginStatus(s.backendId, s.sessionId, sessionHost[k]);
+				sessions[k] = next;
 				if (next.status !== "pending") finished = true;
 			} catch {
 				/* keep the last state; retry on the next tick */
@@ -107,18 +124,21 @@
 	}
 
 	async function start(p: OAuthProviderInfo): Promise<void> {
-		busy = p.id;
+		const k = keyOf(p);
+		const host = hostOf(p);
+		busy = k;
 		error = null;
-		pasteError[p.id] = null;
+		pasteError[k] = null;
 		try {
-			const res = await client.startOAuthLogin(
-				p.id,
-				p.provider === "chatgpt-oauth" ? { captureHost: captureChoice } : {},
-			);
-			starts[p.id] = res;
-			sessions[p.id] = await client.getOAuthLoginStatus(p.id, res.sessionId);
+			const res = await client.startOAuthLogin(p.id, {
+				...(p.provider === "chatgpt-oauth" && { captureHost: captureChoice }),
+				...(host && { host }),
+			});
+			starts[k] = res;
+			sessionHost[k] = host;
+			sessions[k] = await client.getOAuthLoginStatus(p.id, res.sessionId, host);
 			if (res.flow === "pkce") {
-				pasteOpen[p.id] = !res.callbackListening;
+				pasteOpen[k] = !res.callbackListening;
 				window.open(res.authorizeUrl, "_blank", "noopener");
 			}
 		} catch (e) {
@@ -129,27 +149,29 @@
 	}
 
 	async function cancel(p: OAuthProviderInfo): Promise<void> {
-		const s = sessions[p.id];
+		const k = keyOf(p);
+		const s = sessions[k];
 		if (!s) return;
 		try {
-			sessions[p.id] = await client.cancelOAuthLogin(p.id, s.sessionId);
+			sessions[k] = await client.cancelOAuthLogin(p.id, s.sessionId, hostOf(p));
 		} catch (e) {
 			error = e instanceof Error ? e.message : "Could not cancel";
 		}
 	}
 
 	async function submitPaste(p: OAuthProviderInfo): Promise<void> {
-		const s = sessions[p.id];
-		const url = (pasteValue[p.id] ?? "").trim();
+		const k = keyOf(p);
+		const s = sessions[k];
+		const url = (pasteValue[k] ?? "").trim();
 		if (!s || !url) return;
-		busy = p.id;
-		pasteError[p.id] = null;
+		busy = k;
+		pasteError[k] = null;
 		try {
-			sessions[p.id] = await client.completeOAuthLogin(p.id, s.sessionId, url);
-			pasteValue[p.id] = "";
+			sessions[k] = await client.completeOAuthLogin(p.id, s.sessionId, url, hostOf(p));
+			pasteValue[k] = "";
 			await load();
 		} catch (e) {
-			pasteError[p.id] = e instanceof Error ? e.message : "Could not complete sign-in";
+			pasteError[k] = e instanceof Error ? e.message : "Could not complete sign-in";
 		} finally {
 			busy = null;
 		}
@@ -178,8 +200,8 @@
 	<section class="oauth" aria-label="OAuth providers">
 		<h2 class="heading">OAuth providers</h2>
 		<p class="muted">
-			Sign in the OAuth backends declared in this host's model_backends config. Tokens are written
-			to each backend's token store on this host.
+			Sign in the OAuth backends declared in the model_backends config of this host or any online
+			peer. Tokens are written to the backend's token store on the host that declares it.
 		</p>
 		{#if error}
 			<p class="error" role="alert">{error}</p>
@@ -200,18 +222,27 @@
 				Pick the host your browser runs on; it relays the sign-in back to this server.
 			</p>
 		{/if}
+		{#each unreachable as h (h.siteId)}
+			<p class="muted small unreachable">
+				Could not list OAuth backends on {h.hostName}: {h.error}
+			</p>
+		{/each}
 		{#if providers.length === 0}
 			<p class="muted empty">
-				No github-copilot or chatgpt-oauth backends are declared on this host.
+				No github-copilot or chatgpt-oauth backends are declared on this host or its online peers.
 			</p>
 		{/if}
 		<ul class="providers">
-			{#each providers as p (p.id)}
-				{@const s = sessions[p.id]}
-				{@const st = starts[p.id]}
-				<li class="provider" data-backend={p.id}>
+			{#each providers as p (keyOf(p))}
+				{@const k = keyOf(p)}
+				{@const s = sessions[k]}
+				{@const st = starts[k]}
+				<li class="provider" data-backend={p.id} data-host={p.host?.siteId}>
 					<div class="row">
 						<span class="id">{p.id}</span>
+						{#if p.host?.remote}
+							<span class="host" title="Declared on {p.host.hostName}">on {p.host.hostName}</span>
+						{/if}
 						<span class="kind">{PROVIDER_LABEL[p.provider]}</span>
 						<span class="auth" class:ok={p.authenticated}>
 							{p.authenticated ? "Signed in" : "Not signed in"}
@@ -226,7 +257,7 @@
 								<Btn
 									size="sm"
 									variant={p.authenticated ? "default" : "primary"}
-									disabled={busy === p.id}
+									disabled={busy === k}
 									onclick={() => start(p)}
 								>
 									{p.authenticated ? "Re-authenticate" : "Sign in"}
@@ -251,8 +282,8 @@
 							<p>
 								2. Enter the code
 								<code class="user-code">{st.userCode}</code>
-								<Btn size="sm" variant="ghost" onclick={() => copy(st.userCode, `code-${p.id}`)}>
-									{copied === `code-${p.id}` ? "Copied" : "Copy"}
+								<Btn size="sm" variant="ghost" onclick={() => copy(st.userCode, `code-${k}`)}>
+									{copied === `code-${k}` ? "Copied" : "Copy"}
 								</Btn>
 							</p>
 							<p class="muted small status">Waiting for authorization…</p>
@@ -267,7 +298,7 @@
 							{#if st.callbackListening && st.callbackHost?.remote}
 								<p class="muted small status relay">
 									Listening via {st.callbackHost.hostName} (localhost:1455). Finish signing in in the
-									browser on that machine; it relays the sign-in back here.
+									browser on that machine; it relays the sign-in back to bound.
 								</p>
 							{:else if st.callbackListening}
 								<p class="muted small status">
@@ -282,8 +313,8 @@
 							{/if}
 							<details
 								class="paste"
-								open={pasteOpen[p.id] ?? false}
-								ontoggle={(e) => (pasteOpen[p.id] = (e.currentTarget as HTMLDetailsElement).open)}
+								open={pasteOpen[k] ?? false}
+								ontoggle={(e) => (pasteOpen[k] = (e.currentTarget as HTMLDetailsElement).open)}
 							>
 								<summary>Paste the redirect URL</summary>
 								<p class="muted small">
@@ -296,19 +327,18 @@
 										type="url"
 										placeholder="http://localhost:1455/auth/callback?code=…&state=…"
 										aria-label="Redirect URL"
-										value={pasteValue[p.id] ?? ""}
-										oninput={(e) =>
-											(pasteValue[p.id] = (e.currentTarget as HTMLInputElement).value)}
+										value={pasteValue[k] ?? ""}
+										oninput={(e) => (pasteValue[k] = (e.currentTarget as HTMLInputElement).value)}
 									/>
 									<Btn
 										size="sm"
 										variant="primary"
-										disabled={busy === p.id || !(pasteValue[p.id] ?? "").trim()}
+										disabled={busy === k || !(pasteValue[k] ?? "").trim()}
 										onclick={() => submitPaste(p)}>Complete</Btn
 									>
 								</div>
-								{#if pasteError[p.id]}
-									<p class="error small" role="alert">{pasteError[p.id]}</p>
+								{#if pasteError[k]}
+									<p class="error small" role="alert">{pasteError[k]}</p>
 								{/if}
 							</details>
 						</div>
@@ -387,6 +417,7 @@
 		font-weight: 600;
 	}
 	.kind,
+	.host,
 	.account {
 		color: var(--ink-2);
 		font-size: var(--text-sm);

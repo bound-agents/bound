@@ -329,6 +329,9 @@ async function bootNode(
 		optionalConfig: appContext.optionalConfig,
 	});
 	relayProcessor.setOAuthCallbackConsumer(oauthCallback.consumer);
+	// #448: run peers' relayed model provider OAuth logins against this host's
+	// declared backends (the web route registers the handler when it mounts).
+	relayProcessor.setOAuthProviderRequestConsumer(oauthCallback.providerConsumer);
 	stack.defer(() => oauthCallback.stop());
 
 	// Initialize wsClient reference for SIGHUP callback
@@ -425,6 +428,7 @@ async function bootNode(
 							configDir,
 							reloadModelBackends: () => applyModelBackends(appContext.config.modelBackends),
 							callbackRelay: oauthCallback.relay,
+							providerRelay: oauthCallback.providerRelay,
 							localHost: { siteId: appContext.siteId, hostName: appContext.hostName },
 						}),
 						ports: {

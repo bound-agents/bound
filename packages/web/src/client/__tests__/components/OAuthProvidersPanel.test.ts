@@ -200,4 +200,55 @@ describe("OAuthProvidersPanel", () => {
 		expect(code).toContain('provider: "chatgpt-oauth"');
 		expect(code).toContain('token_store_path: "codex-work-auth.json"');
 	});
+
+	it("signs in a peer-declared backend through the host-scoped routes (#448)", async () => {
+		const hub = { siteId: "site-b", hostName: "hub", remote: true };
+		const { target } = await mount({
+			available: true,
+			providers: [
+				{
+					id: "copilot",
+					provider: "github-copilot",
+					authenticated: false,
+					loopback: true,
+					session: null,
+					host: { siteId: "site-a", hostName: "laptop", remote: false },
+				},
+				{
+					id: "copilot",
+					provider: "github-copilot",
+					authenticated: false,
+					loopback: true,
+					session: null,
+					host: hub,
+				},
+			],
+			unreachableHosts: [{ siteId: "site-c", hostName: "desk", error: "Timeout" }],
+		});
+		expect(target.textContent).toContain("Could not list OAuth backends on desk: Timeout");
+		const seen: string[] = [];
+		dom?.route("POST", "/api/oauth/providers/copilot/start", (req) => {
+			seen.push(new URL(req.url).search);
+			return {
+				flow: "device_code",
+				sessionId: "s-hub",
+				verificationUri: "https://github.com/login/device",
+				userCode: "HUB-0001",
+				expiresIn: 900,
+			};
+		});
+		dom?.route("GET", "/api/oauth/providers/copilot/status", (req) => {
+			seen.push(new URL(req.url).search);
+			return pending("copilot", "device_code");
+		});
+		const row = target.querySelector('[data-host="site-b"]') as Element;
+		expect(row.textContent).toContain("on hub");
+		await click(buttonByText(row, "Sign in"));
+		await dom?.settle();
+		expect(seen[0]).toBe("?host=site-b");
+		expect(seen[1]).toBe("?host=site-b&sessionId=s-hub");
+		expect(row.querySelector(".user-code")?.textContent).toBe("HUB-0001");
+		const localRow = target.querySelector('[data-host="site-a"]') as Element;
+		expect(localRow.querySelector(".user-code")).toBeNull();
+	});
 });

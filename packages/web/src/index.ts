@@ -15,7 +15,11 @@ export {
 	type OAuthCallbackCaptureHost,
 } from "./server/routes/oauth-callback-capture";
 export { OAUTH_MCP_CALLBACK_PATH, type OauthMcpResolverBridge } from "./server/routes/oauth-mcp";
-export type { CaptureHostInfo, OAuthCallbackRelay } from "./server/routes/oauth-providers";
+export type {
+	CaptureHostInfo,
+	OAuthCallbackRelay,
+	OAuthProviderRelay,
+} from "./server/routes/oauth-providers";
 export {
 	createSyncServer,
 	createWebServer,

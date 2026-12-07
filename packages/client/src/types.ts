@@ -849,6 +849,12 @@ export interface OAuthProviderInfo {
 	loopback: boolean;
 	/** The latest login session for this backend, if any. */
 	session: OAuthLoginSession | null;
+	/**
+	 * The host that declares the backend (#448): the serving host
+	 * (`remote: false`) or an online peer that runs the login on the serving
+	 * host's behalf. Absent from daemons that predate cross-host login.
+	 */
+	host?: OAuthCaptureHost;
 }
 
 export interface OAuthProvidersResponse {
@@ -857,6 +863,8 @@ export interface OAuthProvidersResponse {
 	providers: OAuthProviderInfo[];
 	/** Where a ChatGPT callback can be caught: the serving host first, then online peers. */
 	captureHosts?: OAuthCaptureHost[];
+	/** Online peers whose OAuth backends could not be listed (#448). */
+	unreachableHosts?: Array<{ siteId: string; hostName: string; error: string }>;
 }
 
 /** `POST /api/oauth/providers/:id/start` for a github-copilot backend. */
@@ -887,6 +895,8 @@ export interface OAuthPkceStart {
 export interface OAuthLoginStartOptions {
 	/** `local`, a peer site id, or `auto` (default): where to catch the ChatGPT callback. */
 	captureHost?: string;
+	/** Site id of the host that declares the backend (#448). Omit for the serving host. */
+	host?: string;
 }
 
 export type OAuthLoginStart = OAuthDeviceCodeStart | OAuthPkceStart;

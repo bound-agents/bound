@@ -4,7 +4,11 @@ import { randomUUID } from "node:crypto";
 import { applySchema, readDurableResponseByRefId } from "@bound/core";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import type { MCPClient } from "../mcp-client";
-import { type OAuthCallbackConsumer, RelayProcessor } from "../relay-processor";
+import {
+	type OAuthCallbackConsumer,
+	type OAuthProviderRequestConsumer,
+	RelayProcessor,
+} from "../relay-processor";
 
 // Spoke-relayed ChatGPT OAuth callback capture (#329): `oauth_callback_listen`
 // answers {listening, error?} over the response awaiter; `oauth_callback_deliver`
@@ -147,6 +151,76 @@ describe("RelayProcessor oauth_callback_listen / oauth_callback_deliver", () => 
 				},
 			}),
 		);
+		expect(seen).toEqual([]);
+	});
+});
+
+describe("RelayProcessor oauth_provider_request (#448)", () => {
+	const providerProcessor = (consumer?: OAuthProviderRequestConsumer) => {
+		const p = new RelayProcessor(db, SITE, new Map<string, MCPClient>(), null, logger, eventBus());
+		if (consumer) p.setOAuthProviderRequestConsumer(consumer);
+		return p;
+	};
+
+	it("runs the action through the consumer and answers its status and body", async () => {
+		const seen: unknown[] = [];
+		const id = insertWork("oauth_provider_request", {
+			action: "start",
+			backend_id: "copilot",
+			capture_host: "site-a",
+		});
+		await run(
+			providerProcessor({
+				request: (payload, source) => {
+					seen.push({ payload, source });
+					return { status: 200, body: { flow: "device_code", sessionId: "s1" } };
+				},
+			}),
+		);
+		expect(seen).toEqual([
+			{
+				payload: { action: "start", backend_id: "copilot", capture_host: "site-a" },
+				source: SITE,
+			},
+		]);
+		expect(answerOf(id)).toEqual({ status: 200, body: { flow: "device_code", sessionId: "s1" } });
+	});
+
+	it("answers 503 without a consumer and 502 when the consumer throws", async () => {
+		const a = insertWork("oauth_provider_request", { action: "list" });
+		await run(providerProcessor());
+		expect(answerOf(a).status).toBe(503);
+		expect(answerOf(a).body.error).toContain("not available");
+
+		const b = insertWork("oauth_provider_request", {
+			action: "status",
+			backend_id: "codex",
+			session_id: "s1",
+		});
+		await run(
+			providerProcessor({
+				request: () => {
+					throw new Error("boom");
+				},
+			}),
+		);
+		expect(answerOf(b)).toEqual({ status: 502, body: { error: "boom" } });
+	});
+
+	it("rejects a payload with unknown fields or a missing backend id", async () => {
+		const extra = insertWork("oauth_provider_request", { action: "list", token: "leak" });
+		const missing = insertWork("oauth_provider_request", { action: "start" });
+		const seen: unknown[] = [];
+		await run(
+			providerProcessor({
+				request: (payload) => {
+					seen.push(payload);
+					return { status: 200, body: {} };
+				},
+			}),
+		);
+		expect(readDurableResponseByRefId(db, extra, SITE)?.kind).toBe("error");
+		expect(readDurableResponseByRefId(db, missing, SITE)?.kind).toBe("error");
 		expect(seen).toEqual([]);
 	});
 });

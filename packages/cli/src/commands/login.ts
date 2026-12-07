@@ -37,6 +37,14 @@ export interface LoginArgs {
 	challenge?: string;
 	/** `bound login --mcp <server>`: raise-and-resolve an MCP server's challenge for warm-up (R-MO27e). */
 	mcp?: string;
+	/**
+	 * `bound login --backend <id> [--host <host>]` (#448): sign in a declared
+	 * OAuth backend THROUGH the running local daemon, on this host or on the
+	 * cluster peer that declares it. The owner keeps its tokens.
+	 */
+	backend?: string;
+	/** `--host`: name or site id of the host that declares `--backend`. */
+	host?: string;
 	configDir?: string;
 	/**
 	 * `bound login --token-store-path <path>`: write the tokens to this file
@@ -63,6 +71,10 @@ export interface LoginArgs {
 	 * server's bind. Production leaves this unset.
 	 */
 	onCallbackListening?: (port: number) => void;
+	/** Injectable for tests — reads one pasted line (the redirect URL) from the terminal. */
+	readLine?: (prompt: string) => Promise<string>;
+	/** Injectable for tests — delay between `--backend` status polls (default 2s). */
+	pollIntervalMs?: number;
 }
 
 /** The loopback callback binds this host:port; must match the registered redirect_uri. */
@@ -187,6 +199,10 @@ export async function runLogin(args: LoginArgs): Promise<void> {
 		await runMcpLogin(args);
 		return;
 	}
+	if (args.backend) {
+		await runBackendLogin(args);
+		return;
+	}
 	if (args.copilot) {
 		await runCopilotLogin(args);
 		return;
@@ -197,7 +213,8 @@ export async function runLogin(args: LoginArgs): Promise<void> {
 				"  bound login --chatgpt [--token-store-path <path>] [--config-dir <dir>]\n" +
 				"  bound login --copilot [--token-store-path <path>] [--config-dir <dir>]\n" +
 				"  bound login --challenge <id> [--url <daemon>]\n" +
-				"  bound login --mcp <server> [--url <daemon>]",
+				"  bound login --mcp <server> [--url <daemon>]\n" +
+				"  bound login --backend <id> [--host <host>] [--url <daemon>]",
 		);
 		process.exit(1);
 	}
@@ -328,6 +345,190 @@ export async function runMcpLogin(args: LoginArgs): Promise<void> {
 		"After you consent, the daemon catches the callback and hands the code to the owning host. Watch the thread that raised the challenge — it is woken on resolution.",
 	);
 	(args.openBrowser ?? openInBrowser)(claim.authorize_url);
+}
+
+/** The slice of `GET /api/oauth/providers` the `--backend` login reads. */
+interface DaemonOAuthProvider {
+	id: string;
+	provider: "github-copilot" | "chatgpt-oauth";
+	host?: { siteId: string; hostName: string; remote: boolean };
+}
+
+interface DaemonOAuthSession {
+	sessionId: string;
+	status: "pending" | "completed" | "error" | "cancelled";
+	error?: string;
+	warning?: string;
+	accountLabel?: string;
+}
+
+type DaemonOAuthStart =
+	| { flow: "device_code"; sessionId: string; verificationUri: string; userCode: string }
+	| {
+			flow: "pkce";
+			sessionId: string;
+			authorizeUrl: string;
+			callbackListening: boolean;
+			callbackError?: string;
+	  };
+
+/** Read one line from stdin after printing `prompt`. */
+async function readStdinLine(prompt: string): Promise<string> {
+	const { createInterface } = await import("node:readline/promises");
+	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	try {
+		return await rl.question(prompt);
+	} finally {
+		rl.close();
+	}
+}
+
+/**
+ * Pick the provider row `--backend` / `--host` name. Without `--host`, the
+ * serving host's backend wins; a backend id declared only on peers must be
+ * unique across them.
+ */
+export function selectOAuthBackend(
+	providers: DaemonOAuthProvider[],
+	backend: string,
+	host?: string,
+): DaemonOAuthProvider {
+	const matches = providers.filter((p) => p.id === backend);
+	if (host) {
+		const onHost = matches.find(
+			(p) => p.host?.siteId === host || p.host?.hostName === host || (!p.host && host === "local"),
+		);
+		if (!onHost) {
+			throw new Error(
+				`no OAuth backend "${backend}" is declared on host "${host}" (or the host is offline)`,
+			);
+		}
+		return onHost;
+	}
+	const local = matches.find((p) => !p.host?.remote);
+	if (local) return local;
+	if (matches.length === 1) return matches[0] as DaemonOAuthProvider;
+	if (matches.length === 0) {
+		throw new Error(`no OAuth backend "${backend}" is declared on this host or any online peer`);
+	}
+	throw new Error(
+		`OAuth backend "${backend}" is declared on several hosts (${matches
+			.map((p) => p.host?.hostName ?? "?")
+			.join(", ")}); pass --host`,
+	);
+}
+
+/** A daemon JSON response, or its `{ error }` message as a thrown Error. */
+async function daemonJson<T>(res: Response, what: string): Promise<T> {
+	const raw = await res.text().catch(() => "");
+	let body: unknown = null;
+	try {
+		body = JSON.parse(raw);
+	} catch {
+		/* non-JSON body: fall through to the status */
+	}
+	if (!res.ok) {
+		const detail =
+			(body as { error?: string } | null)?.error ?? (raw.trim() || `HTTP ${res.status}`);
+		throw new Error(`${what}: ${detail}`);
+	}
+	return body as T;
+}
+
+/**
+ * `bound login --backend <id> [--host <host>]` (#448). Drives the running local
+ * daemon's `/api/oauth/providers` routes, which run the login on the host that
+ * declares the backend — this one, or a peer over the `oauth_provider_request`
+ * relay. A ChatGPT callback is caught on this machine (where the browser runs)
+ * and relayed to the owner; when no listener binds, the redirect URL is pasted.
+ */
+export async function runBackendLogin(args: LoginArgs): Promise<void> {
+	const daemonUrl = args.daemonUrl ?? DEFAULT_DAEMON_URL;
+	const fetchImpl = args.fetchImpl ?? globalThis.fetch;
+	const backend = args.backend ?? "";
+	const pollMs = args.pollIntervalMs ?? 2_000;
+
+	let list: { available?: boolean; providers?: DaemonOAuthProvider[] };
+	try {
+		list = await daemonJson(
+			await fetchImpl(`${daemonUrl}/api/oauth/providers`, { method: "GET" }),
+			"daemon could not list OAuth backends",
+		);
+	} catch (e) {
+		throw new Error(
+			`bound login --backend requires a running local daemon at ${daemonUrl} (${e instanceof Error ? e.message : String(e)}). Start it with \`bound start\` and retry.`,
+		);
+	}
+	if (list.available === false) {
+		throw new Error(`daemon at ${daemonUrl} runs no OAuth provider login support`);
+	}
+	const target = selectOAuthBackend(list.providers ?? [], backend, args.host);
+	const hostScope = target.host?.remote ? target.host.siteId : undefined;
+	const where = target.host?.remote ? ` on ${target.host.hostName}` : "";
+	const path = (action: string) => {
+		const base = `${daemonUrl}/api/oauth/providers/${encodeURIComponent(target.id)}/${action}`;
+		return hostScope ? `${base}?host=${encodeURIComponent(hostScope)}` : base;
+	};
+	const post = (action: string, body: unknown) =>
+		fetchImpl(path(action), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+
+	const start = await daemonJson<DaemonOAuthStart>(
+		// The browser runs where this CLI runs, so catch a ChatGPT callback here.
+		await post("start", target.provider === "chatgpt-oauth" ? { captureHost: "local" } : {}),
+		`could not start the sign-in for ${target.id}${where}`,
+	);
+
+	let final: DaemonOAuthSession | null = null;
+	if (start.flow === "device_code") {
+		console.log(`To sign in ${target.id}${where} to GitHub Copilot:\n`);
+		console.log(`  1. Open ${start.verificationUri}`);
+		console.log(`  2. Enter the code: ${start.userCode}\n`);
+		(args.openBrowser ?? openInBrowser)(start.verificationUri);
+	} else {
+		console.log(`Opening your browser to sign ${target.id}${where} in with ChatGPT…`);
+		console.log(`If it doesn't open, visit this URL:\n\n  ${start.authorizeUrl}\n`);
+		(args.openBrowser ?? openInBrowser)(start.authorizeUrl);
+		if (!start.callbackListening) {
+			console.log(
+				`${start.callbackError ?? "No callback listener is running"}. After signing in, copy the full localhost:1455 URL from the browser address bar.`,
+			);
+			const pasted = (await (args.readLine ?? readStdinLine)("Redirect URL: ")).trim();
+			final = await daemonJson<DaemonOAuthSession>(
+				await post("complete", { sessionId: start.sessionId, redirectUrl: pasted }),
+				"sign-in failed",
+			);
+		}
+	}
+	if (!final) {
+		console.log("Waiting for authorization…");
+		const statusUrl = `${path("status")}${hostScope ? "&" : "?"}sessionId=${encodeURIComponent(start.sessionId)}`;
+		for (;;) {
+			const view = await daemonJson<DaemonOAuthSession>(
+				await fetchImpl(statusUrl, { method: "GET" }),
+				"could not read the sign-in status",
+			);
+			if (view.status !== "pending") {
+				final = view;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, pollMs));
+		}
+	}
+	if (final.status !== "completed") {
+		throw new Error(
+			final.status === "cancelled"
+				? "the sign-in was cancelled"
+				: (final.error ?? "sign-in failed"),
+		);
+	}
+	console.log(
+		`\nSigned in ${target.id}${where}${final.accountLabel ? ` as ${final.accountLabel}` : ""}.`,
+	);
+	if (final.warning) console.log(final.warning);
 }
 
 /**

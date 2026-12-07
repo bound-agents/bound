@@ -894,6 +894,13 @@ export const RELAY_KIND_REGISTRY = {
 	// fire-and-forget; the owner flips its session out-of-band.
 	oauth_callback_deliver: { dispatch: "async" },
 
+	// `oauth_provider_request` relays one web-UI model provider OAuth login
+	// action (list / start / complete / status / cancel) to the host that
+	// declares the backend (#448). The owner runs the login against its own
+	// token store; the verifier, device code, and tokens never leave it. async:
+	// the owner answers `{status, body}` over the `response:<requestId>` awaiter.
+	oauth_provider_request: { dispatch: "async" },
+
 	// Passive kinds — durable mailbox rows owned by a non-relay-processor
 	// consumer. The relay-processor must NOT markProcessed these.
 	//

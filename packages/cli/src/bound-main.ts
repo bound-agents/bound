@@ -70,6 +70,8 @@ OPTIONS:
                                    Sign in a second account into its own token store
   bound login --challenge <id>     Resolve a raised MCP OAuth challenge (needs a running local daemon)
   bound login --mcp <server>       Warm up an MCP server: raise-and-resolve its OAuth challenge now
+  bound login --backend <id> [--host <host>]
+                                   Sign in a declared OAuth backend on any cluster host (needs a running local daemon)
 
   bound start                       Start the orchestrator
   bound start --reseed              Wipe local DB, request full hub snapshot, then catch up via changelog
@@ -154,6 +156,8 @@ interface LoginFlags {
 	readonly copilot: boolean;
 	readonly challenge?: string;
 	readonly mcp?: string;
+	readonly backend?: string;
+	readonly host?: string;
 	readonly configDir: string;
 	readonly tokenStorePath?: string;
 	readonly url?: string;
@@ -166,6 +170,8 @@ function toLoginArgs(flags: LoginFlags): LoginArgs {
 		copilot: flags.copilot,
 		challenge: flags.challenge,
 		mcp: flags.mcp,
+		backend: flags.backend,
+		host: flags.host,
 		configDir: flags.configDir,
 		tokenStorePath: flags.tokenStorePath,
 		daemonUrl: flags.url,
@@ -188,6 +194,11 @@ function buildLoginCommand(action: (ctx: CliContext, args: LoginArgs) => Promise
 					"Warm up an MCP server: raise-and-resolve its OAuth challenge now",
 					"server",
 				),
+				backend: stringFlag(
+					"Sign in a declared OAuth backend through the running daemon, on any cluster host",
+					"id",
+				),
+				host: stringFlag("Host (name or site id) that declares --backend", "host"),
 				configDir: configDirFlag,
 				tokenStorePath: stringFlag(
 					"OAuth token store file for --chatgpt/--copilot (relative paths resolve against --config-dir)",

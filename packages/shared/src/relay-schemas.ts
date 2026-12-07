@@ -214,6 +214,57 @@ export const oauthCallbackDeliverPayloadSchema = z
 export type OAuthCallbackDeliverPayload = z.infer<typeof oauthCallbackDeliverPayloadSchema>;
 
 /**
+ * `oauth_provider_request` payload (#448). Relays one web-UI model provider
+ * OAuth login action (list / start / complete / status / cancel) to the host
+ * that declares the backend. The owner runs the login against its OWN token
+ * store and backend, so the PKCE verifier, the device code, and every token
+ * stay on the owner — the same split MCP OAuth uses (tokens never move). The
+ * pasted redirect URL (`complete`) carries a one-time code, never a token.
+ *
+ * `capture_host` names where a ChatGPT localhost:1455 callback is caught: the
+ * owner's own site id, a peer's site id (normally the requester, where the
+ * operator's browser runs), or `none` for the paste-only path.
+ */
+export const oauthProviderRequestPayloadSchema = z.discriminatedUnion("action", [
+	z.strictObject({ action: z.literal("list") }),
+	z.strictObject({
+		action: z.literal("start"),
+		backend_id: z.string().min(1),
+		capture_host: z.string().min(1).optional(),
+	}),
+	z.strictObject({
+		action: z.literal("complete"),
+		backend_id: z.string().min(1),
+		session_id: z.string().min(1),
+		redirect_url: z.string(),
+	}),
+	z.strictObject({
+		action: z.literal("status"),
+		backend_id: z.string().min(1),
+		session_id: z.string().min(1),
+	}),
+	z.strictObject({
+		action: z.literal("cancel"),
+		backend_id: z.string().min(1),
+		session_id: z.string().min(1).optional(),
+	}),
+]);
+
+export type OAuthProviderRequestPayload = z.infer<typeof oauthProviderRequestPayloadSchema>;
+
+/**
+ * `oauth_provider_request` answer, carried as the JSON `stdout` of a `result`
+ * response: the HTTP status and JSON body the owner's own
+ * `/api/oauth/providers` route produced for the action.
+ */
+export const oauthProviderRequestResultSchema = z.strictObject({
+	status: z.number().int().min(100).max(599),
+	body: z.unknown(),
+});
+
+export type OAuthProviderRequestResult = z.infer<typeof oauthProviderRequestResultSchema>;
+
+/**
  * One route in a `route_health` snapshot. `next_trial_in_ms` is RELATIVE to the
  * moment the owner built the snapshot, so the requester converts it against its
  * own receipt clock instead of trusting a peer's wall clock (clock skew between
