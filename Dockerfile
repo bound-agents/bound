@@ -27,11 +27,11 @@ USER bound
 # config/ — required configs: allowlist.json, model_backends.js
 #           optional: network.json, platforms.json, sync.json, mcp.json, etc.
 #           persona.md for a custom agent system prompt
-# data/   — SQLite database (bound.db) and Ed25519 keypair (host.key / host.pub)
+# data/   — SQLite database (bound.db) and ML-DSA-87 keypair (host.ml-dsa-87.key / host.ml-dsa-87.pub)
 VOLUME ["/app/config", "/app/data"]
 
 # Two listeners: sync (PORT, default 3000) and web UI (WEB_PORT, default 3001).
-# Sync port handles hub-spoke replication (Ed25519 authenticated).
+# Sync port handles hub-spoke replication (ML-DSA-87 authenticated).
 # Web port serves the UI and API (DNS-rebinding protected, bind to localhost).
 # In production, expose only the sync port externally.
 EXPOSE 3000 3001

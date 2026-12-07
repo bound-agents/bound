@@ -72,8 +72,8 @@ services:
       # Omit or set to localhost on a standalone node that does not accept inbound sync.
       BIND_HOST: "0.0.0.0"
       PORT: "3000"
-      # Web UI and API: keep loopback-only inside the container unless published
-      # strictly to 127.0.0.1 on the host or behind an authenticating proxy.
+      # Web UI and API: bind all interfaces inside the container so Docker can forward
+      # traffic, while pinning the published host port to 127.0.0.1:3001 below.
       WEB_BIND_HOST: "0.0.0.0"
       WEB_PORT: "3001"
       BOUND_ALLOW_UNSAFE_WEB_BIND: "1"
@@ -176,7 +176,17 @@ bound.example.com {
 
 A containerized node cannot replace its own binary during a `boundctl rollout set <version>` upgrade. Instead, set `BOUND_ROLLOUT_HOOK` so Bound delegates container recreation to a helper process that outlives the container. See [Hosts that cannot replace their own binary](/bound/operations/run-as-service/#hosts-that-cannot-replace-their-own-binary) for the full environment-variable and outcome-file contract.
 
-1. Create `/srv/bound/upgrade.sh` on the host and make it executable (`chmod +x /srv/bound/upgrade.sh`):
+The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependencies (`ca-certificates` and `libstdc++6`) to keep image size and attack surface small. Because `BOUND_ROLLOUT_HOOK` invokes `docker run` from inside the container, build a derived image that adds the `docker` CLI binary.
+
+1. Save `/srv/bound/Dockerfile.rollout` alongside `compose.yml`:
+
+   ```dockerfile
+   ARG BOUND_VERSION=latest
+   FROM ghcr.io/bound-agents/bound:${BOUND_VERSION}
+   COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
+   ```
+
+2. Create `/srv/bound/upgrade.sh` on the host and make it executable (`chmod +x /srv/bound/upgrade.sh`):
 
    ```bash
    #!/bin/sh
@@ -203,7 +213,7 @@ A containerized node cannot replace its own binary during a `boundctl rollout se
      exit 0
    fi
 
-   if ! BOUND_VERSION="$BOUND_ROLLOUT_VERSION" docker compose -f "$COMPOSE_FILE" up -d --no-deps bound; then
+   if ! BOUND_VERSION="$BOUND_ROLLOUT_VERSION" docker compose -f "$COMPOSE_FILE" up -d --build --no-deps bound; then
      write_outcome false "docker compose up failed"
      exit 0
    fi
@@ -223,14 +233,22 @@ A containerized node cannot replace its own binary during a `boundctl rollout se
    # Roll back to the previous image if the new container never became healthy.
    if [ -n "$PREV_IMAGE" ]; then
      PREV_TAG="${PREV_IMAGE##*:}"
-     BOUND_VERSION="$PREV_TAG" docker compose -f "$COMPOSE_FILE" up -d --no-deps bound || true
+     BOUND_VERSION="$PREV_TAG" docker compose -f "$COMPOSE_FILE" up -d --build --no-deps bound || true
    fi
    write_outcome false "new container failed healthcheck"
    ```
 
-2. Mount the Docker socket and `/srv/bound` into the `bound` service in `compose.yml` (so the hook can launch a detached `docker:cli` helper container that shares the same `/app/data` outcome path) and set `BOUND_ROLLOUT_HOOK`:
+3. Update the `bound` service in `/srv/bound/compose.yml` to build `Dockerfile.rollout`, mount the Docker socket, and set `BOUND_ROLLOUT_HOOK`:
 
    ```yaml
+   services:
+     bound:
+       build:
+         context: .
+         dockerfile: Dockerfile.rollout
+         args:
+           BOUND_VERSION: ${BOUND_VERSION:-latest}
+       image: bound-rollout:${BOUND_VERSION:-latest}
        environment:
          BOUND_ROLLOUT_HOOK: >-
            docker run -d --rm
