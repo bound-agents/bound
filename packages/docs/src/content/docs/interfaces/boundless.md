@@ -116,6 +116,8 @@ Press Escape while the input is empty to clear every staged attachment.
 
 Replies, reasoning, tool calls, and auxiliary agent invocations stream live in the terminal. For status indicators and how large output is handled, see [Status and tool output](/bound/reference/boundless/#status-and-tool-output).
 
+When the agent shows inline media with a reply, `boundless` draws stored PNG images in the terminal and renders other image formats, remote URLs, video, and audio as clickable terminal links.
+
 ## Resume an existing thread
 
 Pass the full thread ID shown in the status area:

@@ -18,7 +18,7 @@ from **System Map** appear here.
 
 Threads can be renamed inline from the header. Replies, reasoning, and tool calls stream into the conversation as the agent writes them. Notifications injected into the thread, such as task completions, new advisories, and introspect requests from other threads, render as notification cards.
 
-The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts.
+The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts. Assistant replies can also display inline media shown by the agent: images and video appear in a gallery with a lightbox viewer, and audio clips render with inline playback controls and a direct link.
 
 ### Yard execution graphs
 

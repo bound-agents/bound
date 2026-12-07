@@ -23,6 +23,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `purge` | Marks distracting or unnecessary messages for context substitution. |
 | `advisory` | Creates and manages operational advisories. |
 | `notify` | Sends a user-facing notification through an available interface. |
+| `show` | Presents up to 20 images, videos, or audio clips inline after a reply from sandbox files or `http(s)` URLs, snapshotting sandbox files so later edits leave earlier replies unchanged. |
 | `archive` | Archives a thread to long-term storage; skips or refuses threads owned by live connectors, webhooks, RSS feeds, or active tasks. |
 | `hostinfo` | Displays registered hosts, capabilities, sync crypto status, and whether a pre-shared key protects each sync peer (never key material), flagging host pairs with mismatched sync crypto settings. |
 | `connector` | Lists available platform connectors and channels, and attaches or detaches event bindings when configured platform connectors support it. |
