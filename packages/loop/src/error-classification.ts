@@ -212,6 +212,10 @@ export function isRateLimitStatus(statusCode: number | undefined, message: strin
  *   generic server fault.
  * - `auth`       — 401 / 403. The loop attempts a token refresh before backing
  *   off and only advises the operator when refresh fails (R-RT13).
+ * - `payload_too_large` — 413 (or, with no status, a "request entity too large" /
+ *   "payload too large" message). REQUEST-scoped, like a refusal: the route is
+ *   healthy and every other route for the model receives the same oversized
+ *   body, so it never backs a route off, never advises, and never fails over.
  * - `driver_bug` — any other 400. A refusal 400 is classified upstream as a model
  *   refusal (R-RT15) and never reaches route health, so a 400 arriving here is a
  *   malformed-request/driver bug: back off and raise a single advisory while
@@ -224,7 +228,24 @@ export function isRateLimitStatus(statusCode: number | undefined, message: strin
  * terminal error lands in one of the concrete kinds above.
  */
 export type RouteErrorClassification =
-	"rate_limit" | "auth" | "driver_bug" | "server" | "transport" | "unknown";
+	"rate_limit" | "auth" | "payload_too_large" | "driver_bug" | "server" | "transport" | "unknown";
+
+/** Gateway/provider wording for an oversized request body (no status attached). */
+const PAYLOAD_TOO_LARGE_PATTERN =
+	/\b(?:request entity too large|payload too large|request body too large|body too large)\b/i;
+
+/**
+ * Whether an error is an HTTP 413 / oversized-request-body rejection. A status
+ * code decides when present; the message decides only when no status is
+ * attached (a gateway that surfaces 413 as plain text).
+ */
+export function isPayloadTooLargeError(error: unknown): boolean {
+	const statusCode = getLlmStatusCode(error);
+	if (statusCode === 413) return true;
+	if (statusCode !== undefined) return false;
+	const { messages } = collectErrorSignals(error);
+	return messages.some((message) => PAYLOAD_TOO_LARGE_PATTERN.test(message));
+}
 
 export function classifyRouteError(error: unknown): RouteErrorClassification {
 	const message = error instanceof Error ? error.message : String(error);
@@ -232,6 +253,7 @@ export function classifyRouteError(error: unknown): RouteErrorClassification {
 
 	if (isRateLimitStatus(statusCode, message)) return "rate_limit";
 	if (statusCode === 401 || statusCode === 403) return "auth";
+	if (isPayloadTooLargeError(error)) return "payload_too_large";
 	if (statusCode === 400) return "driver_bug";
 	if (statusCode !== undefined && statusCode >= 500) return "server";
 	// No HTTP status: a known transport signature is a transport fault; anything
@@ -291,11 +313,14 @@ function isStreamTerminationError(error: unknown): boolean {
 
 /**
  * Whether an error is a route failure that warrants same-model failover
- * (spec §7.1): every classified kind — rate limit, 402/quota, auth, 5xx,
- * driver-bug 400, transport. A model refusal (R-RT15) is NOT a route failure:
- * the request reached the model and a safety classifier declined it, so it
- * never backs a route off or fails over.
+ * (spec §7.1): rate limit, 402/quota, auth, 5xx, driver-bug 400, transport.
+ * Two request-scoped outcomes are NOT route failures and never back a route
+ * off or fail over: a model refusal (R-RT15 — the model answered and a safety
+ * classifier declined), and a 413 payload-too-large (every route for the model
+ * receives the identical oversized body, so failover only converts a crisp
+ * 413 into a slower timeout elsewhere).
  */
 export function isRouteFailure(error: unknown): boolean {
-	return !(error instanceof LLMRefusalError);
+	if (error instanceof LLMRefusalError) return false;
+	return !isPayloadTooLargeError(error);
 }

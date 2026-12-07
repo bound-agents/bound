@@ -15,6 +15,15 @@ export const PROVIDER_IMAGE_BASE64_MAX_BYTES = 5 * 1024 * 1024;
 export const PROVIDER_IMAGE_RAW_MAX_BYTES = (PROVIDER_IMAGE_BASE64_MAX_BYTES / 4) * 3;
 
 /**
+ * Aggregate base64 budget for ALL images hydrated inline into one request.
+ * The per-image cap alone lets several individually valid images sum past a
+ * gateway's request-body limit: four ~1.2 MiB PNGs (~5.8 MiB base64) drew an
+ * HTTP 413 from GitHub Copilot. 4 MiB keeps one to three typical screenshots
+ * inline; the newest image is always admitted when it fits the per-image cap.
+ */
+export const PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
  * Sniff the actual image format from magic bytes.
  *
  * Upstream sources (Discord, MCP servers) sometimes declare a MIME type that

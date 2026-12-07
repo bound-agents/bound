@@ -180,6 +180,22 @@ const THINK_TOOL_RESULT = "Thinking complete - please continue your work.";
 const MAX_DEGENERATE_RETRIES = 2;
 
 /**
+ * Appended to a terminal 413: the provider rejected the request body as too
+ * large. Request-scoped, so no other route was tried.
+ */
+const PAYLOAD_TOO_LARGE_NOTE =
+	"The request payload exceeded the provider's size limit (HTTP 413), usually from large or multiple image/document attachments. Other routes for this model receive the same payload, so none was tried. Remove or shrink attachments (or start a new thread) and retry.";
+
+/**
+ * Status wording for the driver-bug advisory: the real 4xx when the error
+ * carries one, a generic "4xx" otherwise.
+ */
+function describeClientErrorStatus(error: unknown): string {
+	const statusCode = getLlmStatusCode(error);
+	return statusCode !== undefined ? `non-refusal ${statusCode} errors` : "non-refusal 4xx errors";
+}
+
+/**
  * Model-visible result for a tool call whose arguments never parsed. A
  * max_tokens diagnosis is made only when the response ended on a length stop;
  * otherwise the arguments are reported as malformed JSON. Never echoes the
@@ -1156,6 +1172,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		error: unknown,
 		frame: BoundPreparedFrame,
 	): Promise<LoopTurnDecision | null> {
+		// A 413 is request-scoped: every route for this model gets the same
+		// oversized body. The base loop already skips this hook for it
+		// (isRouteFailure); guard anyway so no override path can fail it over.
+		if (classifyRouteError(error) === "payload_too_large") return null;
 		const resolution = this.lastModelResolution;
 		if (resolution?.kind === "remote") {
 			// A remote attempt is the end of this loop's failover chain (the relay
@@ -1523,7 +1543,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 *   route stays healthy so the turn's transport retry re-sends with the rotated
 	 *   token. Only a failed or unsupported refresh backs the route off and raises
 	 *   a re-login advisory, because re-login needs a human.
-	 * - `driver_bug` (sustained non-refusal 400s): back off and raise a single
+	 * - `payload_too_large` (413): request-scoped — no backoff, no advisory.
+	 * - `driver_bug` (sustained non-refusal 4xx): back off and raise a single
 	 *   advisory while half-open recovery keeps running.
 	 * - everything else: back off on the exponential schedule (or the exact
 	 *   Retry-After for a rate limit).
@@ -1539,6 +1560,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			return false;
 		}
 		const errorKind = classifyRouteError(error);
+		// A 413 is request-scoped like a refusal: the route answered and is
+		// healthy. No backoff and no driver-bug advisory; an unsettled half-open
+		// trial is released by the loop-end backstop.
+		if (errorKind === "payload_too_large") {
+			return false;
+		}
 		const retryAfterMs = getLlmRetryAfterMs(error);
 
 		if (errorKind === "auth") {
@@ -1583,7 +1610,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * Raise a route-health operator advisory at most once per backend+kind per loop
 	 * (R-RT13 — "a single advisory"). `auth` means a token refresh failed and
 	 * re-login is required; `driver_bug` means the provider keeps returning
-	 * malformed-request 400s that are not refusals.
+	 * malformed-request 4xx errors that are not refusals.
 	 */
 	private raiseRouteAdvisoryOnce(
 		backendId: string,
@@ -1619,7 +1646,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						type: "route_driver_bug",
 						status: "proposed",
 						title: `Route ${routeId} returning malformed-request errors`,
-						detail: `Route ${routeId} keeps returning non-refusal 400 errors (a driver/provider bug, not a safety refusal). The route backs off and keeps auto-recovering via half-open trials, so a deployed fix is picked up without operator action. Underlying error: ${detail}`,
+						detail: `Route ${routeId} keeps returning ${describeClientErrorStatus(error)} (a driver/provider bug, not a safety refusal). The route backs off and keeps auto-recovering via half-open trials, so a deployed fix is picked up without operator action. Underlying error: ${detail}`,
 						action: null,
 						impact:
 							"Turns fail over to other routes for the same model while this route recovers automatically.",
@@ -1759,7 +1786,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			model: getResolvedModelId(this.lastModelResolution, this.config.modelId || "unknown"),
 		});
 		const chainError = formatRouteFailureChain(formatError(error), failureChain);
-		const finalError = rateLimitNote ? `${chainError}\n${rateLimitNote}` : chainError;
+		const payloadNote =
+			classifyRouteError(error) === "payload_too_large" ? PAYLOAD_TOO_LARGE_NOTE : null;
+		const notes = [payloadNote, rateLimitNote].filter((n): n is string => n !== null);
+		const finalError = notes.length > 0 ? `${chainError}\n${notes.join("\n")}` : chainError;
 		this.emitAlert(`Error: ${finalError}`);
 		return { action: "error", error: finalError };
 	}

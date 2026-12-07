@@ -32,6 +32,15 @@
  *      same output across calls.
  *   S7 The function is total over arbitrary block types — unknown
  *      block types pass through unchanged.
+ *
+ * Request-wide image budget: callers pass one `InlineImageBudget` across the
+ * whole assembled history, walking newest-to-oldest, so the sum of inline
+ * image base64 stays under `PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES` (the
+ * newest image is always admitted). Excess images degrade to a placeholder.
  */
 
-export { substituteUnsupportedBlocks } from "./substitute";
+export {
+	createInlineImageBudget,
+	type InlineImageBudget,
+	substituteUnsupportedBlocks,
+} from "./substitute";

@@ -41,7 +41,8 @@ export const BACKOFF_CAP_MS = 4 * 60 * 60 * 1000;
 export type RouteErrorKind =
 	| "rate_limit" // 429 / 529 — backoff, or exact Retry-After when supplied
 	| "auth" // 401 / 403 — token refresh attempted before backoff
-	| "driver_bug" // sustained non-refusal 400s — single advisory, keep recovering
+	| "payload_too_large" // 413 — request-scoped; callers never record it against health
+	| "driver_bug" // sustained non-refusal 4xx — single advisory, keep recovering
 	| "server" // 5xx / 402
 	| "transport" // network / TLS / DNS / relay timeout
 	| "unknown";

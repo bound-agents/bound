@@ -56,6 +56,7 @@ export { createLoggingFetch } from "./fetch-logger";
 export {
 	PROVIDER_IMAGE_BASE64_MAX_BYTES,
 	PROVIDER_IMAGE_RAW_MAX_BYTES,
+	PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES,
 	sniffImageMediaType,
 } from "./image-utils";
 

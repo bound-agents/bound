@@ -1235,10 +1235,94 @@ describe("MainAgentLoop", () => {
 		}
 		const advisories = db
 			.query(
-				"SELECT type FROM advisories WHERE thread_id = ? AND type = 'route_driver_bug' AND deleted = 0",
+				"SELECT type, detail FROM advisories WHERE thread_id = ? AND type = 'route_driver_bug' AND deleted = 0",
 			)
-			.all(threadId) as Array<{ type: string }>;
+			.all(threadId) as Array<{ type: string; detail: string }>;
 		expect(advisories.length).toBe(1);
+		expect(advisories[0].detail).toContain("non-refusal 400 errors");
+	});
+
+	it("R-RT13: a driver-bug advisory reports the actual 4xx status, not a hardcoded 400", async () => {
+		const { LLMError } = await import("@bound/llm");
+		const backend: LLMBackend = {
+			// biome-ignore lint/correctness/useYield: throws before first yield
+			async *chat() {
+				throw new LLMError("unprocessable", "test-provider", 422);
+			},
+			capabilities: () => ({
+				streaming: true,
+				tool_use: true,
+				system_prompt: true,
+				prompt_caching: false,
+				vision: false,
+				max_context: 8000,
+			}),
+		};
+		const router = new ModelRouter(new Map([["claude-opus", backend]]), "claude-opus");
+		await new MainAgentLoop(makeCtx(), createMockSandbox(), router, {
+			threadId,
+			userId: "test-user",
+		}).run();
+		const advisories = db
+			.query(
+				"SELECT detail FROM advisories WHERE thread_id = ? AND type = 'route_driver_bug' AND deleted = 0",
+			)
+			.all(threadId) as Array<{ detail: string }>;
+		expect(advisories.length).toBe(1);
+		expect(advisories[0].detail).toContain("non-refusal 422 errors");
+		expect(advisories[0].detail).not.toContain("400");
+	});
+
+	it("a 413 payload-too-large is request-scoped: no backoff, no advisory, no failover, actionable error", async () => {
+		const { LLMError } = await import("@bound/llm");
+		let chatCalls = 0;
+		const backend: LLMBackend = {
+			// biome-ignore lint/correctness/useYield: throws before first yield
+			async *chat() {
+				chatCalls++;
+				throw new LLMError("Request Entity Too Large", "github-copilot", 413);
+			},
+			capabilities: () => ({
+				streaming: true,
+				tool_use: true,
+				system_prompt: true,
+				prompt_caching: false,
+				vision: false,
+				max_context: 8000,
+			}),
+		};
+		let fallbackCalls = 0;
+		const fallback: LLMBackend = {
+			// biome-ignore lint/correctness/useYield: must never be dispatched
+			async *chat() {
+				fallbackCalls++;
+				throw new Error("413 must not fail over to another route");
+			},
+			capabilities: backend.capabilities,
+		};
+		const router = new ModelRouter(
+			new Map([
+				["claude-opus", backend],
+				["claude-opus-alt", fallback],
+			]),
+			"claude-opus",
+		);
+
+		const result = await new MainAgentLoop(makeCtx(), createMockSandbox(), router, {
+			threadId,
+			userId: "test-user",
+			modelId: "claude-opus",
+		}).run();
+
+		expect(chatCalls).toBe(1); // no transient retry, no same-route resend
+		expect(fallbackCalls).toBe(0); // no failover
+		expect(router.getRouteHealthState("claude-opus").status).toBe("healthy");
+		const advisories = db
+			.query("SELECT type FROM advisories WHERE thread_id = ? AND deleted = 0")
+			.all(threadId) as Array<{ type: string }>;
+		expect(advisories.find((a) => a.type === "route_driver_bug")).toBeUndefined();
+		expect(result.error).toBeDefined();
+		expect(result.error).toContain("exceeded the provider's size limit (HTTP 413)");
 	});
 
 	it("should handle multiple tool calls in sequence", async () => {

@@ -23,8 +23,10 @@ import fc from "fast-check";
 import {
 	classifyRouteError,
 	isConnectionLevelError,
+	isPayloadTooLargeError,
 	isQuotaCapMessage,
 	isRateLimitStatus,
+	isRouteFailure,
 	isTransientLLMError,
 } from "./error-classification";
 
@@ -186,6 +188,32 @@ describe("classifyRouteError (#285, R-RT11/R-RT13 partition)", () => {
 
 	it("maps a status-less non-transport error to server (still backs the route off)", () => {
 		expect(classifyRouteError(new Error("something unexpected"))).toBe("server");
+	});
+
+	it("maps HTTP 413 to payload_too_large (status, wrapped LLMError, and status-less text)", () => {
+		expect(classifyRouteError(err(413))).toBe("payload_too_large");
+		expect(
+			classifyRouteError(new LLMError("Request Entity Too Large", "github-copilot", 413)),
+		).toBe("payload_too_large");
+		const wrapped = new LLMError(
+			"ai-sdk request failed",
+			"github-copilot",
+			undefined,
+			new Error("Request Entity Too Large"),
+		);
+		expect(classifyRouteError(wrapped)).toBe("payload_too_large");
+		expect(classifyRouteError(new Error("413 Payload Too Large"))).toBe("payload_too_large");
+	});
+
+	it("does not read 413 wording on an error with a different status", () => {
+		expect(classifyRouteError(err(400, "payload too large"))).toBe("driver_bug");
+		expect(isPayloadTooLargeError(err(500, "request entity too large"))).toBe(false);
+	});
+
+	it("treats a 413 as request-scoped, not a route failure (no failover)", () => {
+		expect(isRouteFailure(err(413))).toBe(false);
+		expect(isRouteFailure(err(400))).toBe(true);
+		expect(isRouteFailure(err(429))).toBe(true);
 	});
 
 	it("maps an uncommon hard 4xx (404/422) to driver_bug", () => {

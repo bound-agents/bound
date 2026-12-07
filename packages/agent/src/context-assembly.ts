@@ -34,7 +34,7 @@ import { context, createContextKey, type Span, SpanStatusCode, trace } from "@op
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
 import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
-import { substituteUnsupportedBlocks } from "./content-substitution";
+import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
 import {
 	ANCIENT_RATIO,
@@ -1655,14 +1655,28 @@ Original output was too large for the context window. If you need the full conte
 	// rewrites content (image→text, file_ref→base64 hydration). Recount ONLY the
 	// rewritten messages so the token array stays exact without re-encoding the
 	// untouched history.
+	//
+	// One request-wide image budget spans the whole history, walked
+	// newest-to-oldest: the newest images stay inline and older ones degrade
+	// to placeholders once the aggregate cap is spent, so several individually
+	// valid images cannot sum past a provider's request-body limit (HTTP 413).
 	const finalTokens = annotatedTokens.slice();
-	const finalAnnotated = targetCapabilities
-		? annotated.map((msg, i) => {
-				const substituted = substituteUnsupportedBlocks({ msg, targetCapabilities, db });
-				if (substituted !== msg) finalTokens[i] = countContentTokens(substituted.content);
-				return substituted;
-			})
-		: annotated;
+	let finalAnnotated = annotated;
+	if (targetCapabilities) {
+		const imageBudget = createInlineImageBudget();
+		finalAnnotated = annotated.slice();
+		for (let i = annotated.length - 1; i >= 0; i--) {
+			const msg = annotated[i];
+			const substituted = substituteUnsupportedBlocks({
+				msg,
+				targetCapabilities,
+				db,
+				imageBudget,
+			});
+			if (substituted !== msg) finalTokens[i] = countContentTokens(substituted.content);
+			finalAnnotated[i] = substituted;
+		}
+	}
 	stage5b.finish();
 	eventOwner.stage = undefined;
 

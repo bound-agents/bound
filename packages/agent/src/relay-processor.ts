@@ -1415,7 +1415,8 @@ export class RelayProcessor {
 	 *
 	 * Recorded: a completed stream (success) and classified provider failures
 	 * (rate limit, auth, driver bug, server). NOT recorded: a requester
-	 * cancellation, a model refusal (R-RT15 — the provider answered), and a
+	 * cancellation, a model refusal (R-RT15 — the provider answered), a 413
+	 * payload-too-large (request-scoped; the route is healthy), and a
 	 * transport-class error (no provider status; the fault may sit anywhere on the
 	 * path and is not evidence about the provider route). A 401/403 first tries
 	 * the backend's token refresh; a successful refresh leaves the route healthy.
@@ -1434,7 +1435,9 @@ export class RelayProcessor {
 			const error = outcome.error;
 			if (error instanceof LLMRefusalError) return;
 			const errorKind = classifyRouteError(error);
-			if (errorKind === "transport") return;
+			// Transport faults are not evidence about the provider route; a 413 is
+			// request-scoped (the route answered and is healthy).
+			if (errorKind === "transport" || errorKind === "payload_too_large") return;
 			if (errorKind === "auth") {
 				const backend = router.tryGetBackend(backendId);
 				if (backend?.refreshAuth) {

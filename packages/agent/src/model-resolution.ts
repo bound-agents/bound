@@ -223,9 +223,12 @@ export async function* withRouteTrialSettlement(
 	} catch (err) {
 		const aborted =
 			opts?.signal?.aborted === true || (err instanceof Error && err.name === "AbortError");
-		if (!aborted && !(err instanceof LLMRefusalError)) {
+		const errorKind = classifyRouteError(err);
+		// A refusal or a 413 is request-scoped: the route answered, so neither
+		// touches route health; the unsettled trial is released in `finally`.
+		if (!aborted && !(err instanceof LLMRefusalError) && errorKind !== "payload_too_large") {
 			modelRouter.recordRouteFailure(modelId, {
-				errorKind: classifyRouteError(err),
+				errorKind,
 				retryAfterMs: getLlmRetryAfterMs(err),
 			});
 			settled = true;

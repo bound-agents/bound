@@ -5,17 +5,71 @@
 
 import type { Database } from "bun:sqlite";
 import type { BackendCapabilities, LLMMessage } from "@bound/llm";
-import { PROVIDER_IMAGE_BASE64_MAX_BYTES } from "@bound/llm";
+import {
+	PROVIDER_IMAGE_BASE64_MAX_BYTES,
+	PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES,
+} from "@bound/llm";
+
+/**
+ * Aggregate inline-image budget shared across every message of ONE request.
+ * Callers walk the assembled history newest-to-oldest and pass the same
+ * object to each call, so the most recent images stay inline and older ones
+ * degrade to placeholders once the budget is spent. Mutated in place.
+ */
+export interface InlineImageBudget {
+	/** Base64 bytes still available for inline images in this request. */
+	remainingBytes: number;
+	/** Images admitted so far. The first (newest) one is always admitted. */
+	admitted: number;
+}
+
+export function createInlineImageBudget(
+	maxTotalImageBase64Bytes: number = PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES,
+): InlineImageBudget {
+	return { remainingBytes: maxTotalImageBase64Bytes, admitted: 0 };
+}
+
+/**
+ * Charge one image against the budget. The newest image is admitted even when
+ * it alone exceeds the aggregate cap (the per-image cap already bounds it), so
+ * a single large screenshot keeps its existing behavior.
+ */
+function admitImage(budget: InlineImageBudget | undefined, base64Bytes: number): boolean {
+	if (!budget) return true;
+	if (budget.admitted > 0 && base64Bytes > budget.remainingBytes) return false;
+	budget.admitted++;
+	budget.remainingBytes -= base64Bytes;
+	return true;
+}
+
+function budgetPlaceholder(
+	description: string,
+	base64Bytes: number,
+): {
+	type: "text";
+	text: string;
+} {
+	return {
+		type: "text",
+		text: `[Image omitted to stay within request size limit: ${description} (${base64Bytes} bytes base64)]`,
+	};
+}
 
 export interface SubstituteUnsupportedBlocksParams {
 	msg: LLMMessage;
 	targetCapabilities: BackendCapabilities;
 	/** DB handle for resolving `file_ref` source blocks. */
 	db: Database;
+	/**
+	 * Request-wide inline-image budget. Omitted → only the per-image cap
+	 * applies. Images within a message are charged last-to-first, matching the
+	 * caller's newest-first walk across messages.
+	 */
+	imageBudget?: InlineImageBudget;
 }
 
 export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksParams): LLMMessage {
-	const { msg, targetCapabilities, db } = params;
+	const { msg, targetCapabilities, db, imageBudget } = params;
 
 	// Try to parse content as ContentBlock[] (may be a JSON string or already an array).
 	let blocks: Array<{ type: string; [key: string]: unknown }> | null = null;
@@ -36,7 +90,7 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 	const hasDocument = blocks.some((b) => b.type === "document");
 	if (!hasImage && !hasDocument) return msg;
 
-	const substituted = blocks.map((block) => {
+	const substituteBlock = (block: { type: string; [key: string]: unknown }) => {
 		if (block.type === "image" && !targetCapabilities.vision) {
 			const description = typeof block.description === "string" ? block.description : "image";
 			return { type: "text" as const, text: `[Image: ${description}]` };
@@ -101,6 +155,13 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 					text: `[Image omitted: ${description} — ${source.data.length} bytes base64 exceeds the provider 5 MB image limit]`,
 				};
 			}
+			if (source?.type === "base64" && typeof source.data === "string") {
+				if (!admitImage(imageBudget, source.data.length)) {
+					const description = typeof block.description === "string" ? block.description : "image";
+					return budgetPlaceholder(description, source.data.length);
+				}
+				return block;
+			}
 			if (source?.type === "file_ref" && source.file_id) {
 				const fileRow = db
 					.query("SELECT content, is_binary FROM files WHERE id = ? AND deleted = 0")
@@ -126,6 +187,10 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 						text: `[Image omitted: ${description} — ${fileRow.content.length} bytes base64 exceeds the provider 5 MB image limit]`,
 					};
 				}
+				if (!admitImage(imageBudget, fileRow.content.length)) {
+					const description = typeof block.description === "string" ? block.description : "image";
+					return budgetPlaceholder(description, fileRow.content.length);
+				}
 				const mediaType = (source.media_type ?? "image/jpeg") as
 					"image/jpeg" | "image/png" | "image/gif" | "image/webp";
 				return {
@@ -141,7 +206,11 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 		}
 
 		return block;
-	});
+	};
+
+	// Last-to-first so the request-wide image budget favors the newest images.
+	const substituted = new Array<unknown>(blocks.length);
+	for (let i = blocks.length - 1; i >= 0; i--) substituted[i] = substituteBlock(blocks[i]);
 
 	return { ...msg, content: substituted as LLMMessage["content"] };
 }
