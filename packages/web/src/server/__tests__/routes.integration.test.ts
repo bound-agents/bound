@@ -507,7 +507,9 @@ describe("API Routes", () => {
 
 			expect(response.status).toBe(200);
 			expect(response.headers.get("Content-Type")).toBe("image/png");
-			expect(response.headers.get("Content-Disposition")).toContain("attachment");
+			// Raster images render in place (#458); nosniff pins the declared type.
+			expect(response.headers.get("Content-Disposition")).toStartWith("inline;");
+			expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
 			expect(response.headers.get("Content-Disposition")).toMatch(/image\.[a-f0-9]{12}\.png/);
 
 			const arrayBuffer = await response.arrayBuffer();

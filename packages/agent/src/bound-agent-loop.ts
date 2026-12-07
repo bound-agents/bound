@@ -59,6 +59,7 @@ import {
 	errorPayloadSchema,
 	formatError,
 	HLC_ZERO,
+	INLINE_MEDIA_METADATA_KEY,
 	injectTraceContext,
 	parseJsonSafe,
 } from "@bound/shared";
@@ -99,6 +100,7 @@ import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delega
 import { segmentAssembledMessages } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
+import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import {
 	MAX_MODEL_RECONNECT_WAIT_MS,
@@ -2381,6 +2383,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// partial as a complete reply it wrote. Surface an operator alert instead
 		// and end the turn without retrying.
 		if (parsed.finishReason === "content-filter" || parsed.declined !== null) {
+			clearStagedInlineMedia(this.config.threadId);
 			this.emitAlert(
 				`${this.describeRefusal(parsed.declined, "content-filter", {
 					lead: "Model safety filter stopped generation",
@@ -2389,7 +2392,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			);
 			return;
 		}
-		if (assistantContent) {
+		// Media the `show` tool staged this run rides on the reply row's metadata
+		// (#458); a reply that is only media still persists so the user sees it.
+		const inlineMedia = takeStagedInlineMedia(this.config.threadId);
+		if (assistantContent || inlineMedia.length > 0) {
 			const assistantMsgId = insertThreadMessage(
 				this.ctx.db,
 				{
@@ -2398,6 +2404,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					content: assistantContent,
 					hostOrigin: this.ctx.siteId,
 					modelId: frame.resolution.modelId,
+					...(inlineMedia.length > 0
+						? { metadata: { [INLINE_MEDIA_METADATA_KEY]: inlineMedia } }
+						: {}),
 				},
 				this.ctx.siteId,
 			);
@@ -3071,6 +3080,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	async run(): Promise<AgentLoopResult> {
 		this.supersedeRateLimitPark();
+		// Media staged by an earlier run that never reached a final reply
+		// (abort, error) must not attach to this run's reply (#458).
+		clearStagedInlineMedia(this.config.threadId);
 		return super.run();
 	}
 

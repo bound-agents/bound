@@ -1,13 +1,13 @@
 <script lang="ts">
 	import { ChevronLeft, ChevronRight, Play, X } from "lucide-svelte";
-	import { GALLERY_MAX_VISIBLE, galleryLayout, type MediaItem } from "../lib/media-gallery";
+	import { GALLERY_MAX_VISIBLE, galleryLayout, type VisualMediaItem } from "../lib/media-gallery";
 
 	// Thumbnail grid for one or more media attachments (#475). Each tile opens a
 	// lightbox with the full-size item; arrow keys and the side buttons page
 	// through the whole set, including items hidden behind the `+N` tile.
 
 	interface Props {
-		items: MediaItem[];
+		items: VisualMediaItem[];
 		maxVisible?: number;
 	}
 
@@ -50,7 +50,7 @@
 		if (event.target === event.currentTarget) close();
 	}
 
-	function caption(item: MediaItem): string | null {
+	function caption(item: VisualMediaItem): string | null {
 		return item.alt && item.alt !== item.kind ? item.alt : null;
 	}
 </script>

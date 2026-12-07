@@ -26,7 +26,7 @@ adds the conceptual layer the schema can't carry: what each tool is *for* and
 
 ## Native agent tools
 
-These fourteen are registered in `createAgentTools()`
+These fifteen are registered in `createAgentTools()`
 (`packages/agent/src/tools/index.ts`). The set is the source of truth; this
 catalog is kept in sync with it by a test.
 
@@ -103,6 +103,16 @@ ID, logical model, or alias, or `reset` to clear the hint.
 Display registered host information and cluster topology: which hosts are online,
 their roles (hub/spoke), models, and MCP servers. Use to reason about where
 inference and tools live before delegating or diagnosing.
+
+### `show`
+Show images, video, or audio to the user inline with your reply. Each item is a
+sandbox file `path` or an http(s) `url`, with an optional `caption` and an
+optional `media_type` when the extension does not identify the format. File
+bytes are snapshotted into the files table, so a later edit of the source never
+changes what an old reply shows. The media renders after the reply text, in
+order, in the web UI and boundless (boundless draws PNG images and links
+everything else); it never replays into your context, so describe what you
+showed in the reply itself. Up to 20 items per reply.
 
 ### `memory`
 Semantic memory operations: `store`, `forget`, `search`, `connect`, `disconnect`,

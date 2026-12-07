@@ -11,6 +11,7 @@ export * from "./event-emitter.js";
 export * from "./events.js";
 export * from "./hashline.js";
 export * from "./hlc.js";
+export * from "./inline-media.js";
 export * from "./interface-tags.js";
 export * from "./logger.js";
 export * from "./model-hint-match.js";

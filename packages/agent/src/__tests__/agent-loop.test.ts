@@ -25,6 +25,7 @@ import type { EventMap } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { z } from "zod";
 import { MainAgentLoop } from "../agent-loop";
+import { stageInlineMedia, takeStagedInlineMedia } from "../inline-media-staging";
 import { zodToToolParams } from "../tools/tool-schema";
 import type { RegisteredTool } from "../types";
 import { VALID_TRANSITIONS } from "../types";
@@ -1553,6 +1554,94 @@ describe("MainAgentLoop", () => {
 
 		expect(msgs.length).toBe(1);
 		expect(msgs[0].content).toBe("Chunk 1 Chunk 2 Chunk 3");
+	});
+
+	it("attaches media staged during the run to the final reply's metadata (#458)", async () => {
+		const mockBackend = new MockLLMBackend();
+		const shown = {
+			kind: "image" as const,
+			media_type: "image/png",
+			name: "chart.png",
+			file_id: "file-chart",
+		};
+		// Media staged before the run belongs to an earlier, aborted run.
+		stageInlineMedia(threadId, [{ ...shown, name: "stale.png", file_id: "file-stale" }]);
+		mockBackend.pushResponse(async function* () {
+			// Stands in for the `show` tool staging media mid-run.
+			stageInlineMedia(threadId, [shown]);
+			yield { type: "text" as const, content: "Here is the chart." };
+			yield {
+				type: "done" as const,
+				usage: {
+					input_tokens: 10,
+					output_tokens: 5,
+					cache_write_tokens: null,
+					cache_read_tokens: null,
+					estimated: false,
+				},
+			};
+		});
+
+		const agentLoop = new MainAgentLoop(
+			makeCtx(),
+			createMockSandbox(),
+			createMockRouter(mockBackend),
+			{
+				threadId,
+				userId: "test-user",
+			},
+		);
+		const result = await agentLoop.run();
+		expect(result.error).toBeUndefined();
+
+		const msgs = db
+			.query("SELECT content, metadata FROM messages WHERE thread_id = ? AND role = 'assistant'")
+			.all(threadId) as Array<{ content: string; metadata: string | null }>;
+		expect(msgs).toHaveLength(1);
+		expect(msgs[0].content).toBe("Here is the chart.");
+		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({ inline_media: [shown] });
+		expect(takeStagedInlineMedia(threadId)).toEqual([]);
+	});
+
+	it("persists a media-only reply when the model writes no text (#458)", async () => {
+		const mockBackend = new MockLLMBackend();
+		const shown = {
+			kind: "audio" as const,
+			media_type: "audio/mpeg",
+			name: "clip.mp3",
+			url: "https://example.com/clip.mp3",
+		};
+		mockBackend.pushResponse(async function* () {
+			stageInlineMedia(threadId, [shown]);
+			yield {
+				type: "done" as const,
+				usage: {
+					input_tokens: 10,
+					output_tokens: 0,
+					cache_write_tokens: null,
+					cache_read_tokens: null,
+					estimated: false,
+				},
+			};
+		});
+
+		const agentLoop = new MainAgentLoop(
+			makeCtx(),
+			createMockSandbox(),
+			createMockRouter(mockBackend),
+			{
+				threadId,
+				userId: "test-user",
+			},
+		);
+		await agentLoop.run();
+
+		const msgs = db
+			.query("SELECT content, metadata FROM messages WHERE thread_id = ? AND role = 'assistant'")
+			.all(threadId) as Array<{ content: string; metadata: string | null }>;
+		expect(msgs).toHaveLength(1);
+		expect(msgs[0].content).toBe("");
+		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({ inline_media: [shown] });
 	});
 
 	it("should pass tool_call content as ContentBlock array to LLM on retry", async () => {

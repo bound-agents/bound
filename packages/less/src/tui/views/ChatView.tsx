@@ -93,16 +93,15 @@ import {
 } from "../util/fullscreen-selection";
 import { setFullscreenFrameOverlay } from "../util/fullscreen-stdout";
 import { buildFullscreenTranscriptItems } from "../util/fullscreen-transcript";
-import { renderHalfBlocks } from "../util/half-blocks";
+import { getImagePreview, stampImageDescription } from "../util/image-preview";
 import {
-	hashImageBytes,
-	stampImageDescription,
-	storeImageGraphics,
-	storeImagePreview,
-} from "../util/image-preview";
+	cacheImagePreview,
+	inlineMediaSignature,
+	loadInlineMediaImage,
+	pendingInlineMediaImageIds,
+} from "../util/inline-media";
 import { extractFullText } from "../util/message-text";
-import { decodePng, fitPngToByteBudget } from "../util/png";
-import { detectGraphicsProtocol, fitCellBox } from "../util/terminal-graphics";
+import { detectGraphicsProtocol } from "../util/terminal-graphics";
 import {
 	buildToolResultMetaMap,
 	buildTranscriptMargins,
@@ -371,13 +370,6 @@ const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
 
 /** How long a fullscreen copy confirmation stays in the activity row. */
 const COPY_NOTICE_MS = 2_500;
-/**
- * Raw byte budget for an iTerm2 image payload. iTerm2 has no upload-by-id,
- * so a visible image is re-sent with every frame (see fullscreen-stdout.ts);
- * larger pastes are downscaled to keep a spinner tick cheap.
- */
-const ITERM_FRAME_IMAGE_BYTES = 96 * 1024;
-
 /** Focus-stack id of the Yard/aux inspector pane (#417). */
 const INSPECTOR_LAYER = "inspector";
 
@@ -577,7 +569,30 @@ export function ChatView({
 	// outgrows the viewport; the flip is stable because narrowing only adds lines.
 	const [scrollbarShown, setScrollbarShown] = useState(false);
 	const transcriptColumns = Math.max(1, termColumns - (scrollbarShown ? 1 : 0));
+	// Media the agent showed with a reply (#458): fetch each shown image once,
+	// park its preview in the session caches, and bump `mediaVersion` so the
+	// transcript re-renders the rows whose load state changed.
+	// Partial clients (tests, embedded views) may not expose the base URL.
+	const mediaBaseUrl =
+		(typeof client?.getBaseUrl === "function" ? client.getBaseUrl() : "") || undefined;
+	const [mediaVersion, setMediaVersion] = useState(0);
+	useEffect(() => {
+		if (typeof client?.downloadFileById !== "function") return;
+		const ids = pendingInlineMediaImageIds(committed);
+		if (ids.length === 0) return;
+		const protocol = detectGraphicsProtocol();
+		for (const id of ids) {
+			void loadInlineMediaImage(id, (fileId) => client.downloadFileById(fileId), {
+				columns: termColumns,
+				protocol,
+			}).then(() => setMediaVersion((v) => v + 1));
+		}
+		setMediaVersion((v) => v + 1);
+	}, [client, committed, termColumns]);
 	const fullscreenSources = useMemo<TranscriptLineSource[]>(() => {
+		// Shown-media loads finish out of band; each bump re-derives the rows so
+		// their signatures (which read the load state) pick up the change.
+		void mediaVersion;
 		const items = buildFullscreenTranscriptItems(
 			committed,
 			yardExecutions.live,
@@ -627,6 +642,7 @@ export function ChatView({
 					userDisplayName,
 					agentName,
 					auxAgentName,
+					inlineMediaSignature(msg),
 				]),
 				marginTop: m.top,
 				marginBottom: m.bottom,
@@ -645,6 +661,7 @@ export function ChatView({
 						agentName={agentName}
 						auxAgentName={auxAgentName}
 						inlineImageMarkers
+						mediaBaseUrl={mediaBaseUrl}
 					/>
 				),
 			};
@@ -733,6 +750,8 @@ export function ChatView({
 		}
 		return sources;
 	}, [
+		mediaVersion,
+		mediaBaseUrl,
 		committed,
 		pending,
 		visibleStreamingInputs,
@@ -1359,43 +1378,17 @@ export function ChatView({
 				setCommandError("No image on the clipboard");
 				return;
 			}
-			const decoded = decodePng(img.bytes);
-			const hash = hashImageBytes(img.bytes);
-			// Preview sized for the chip + committed card: readable but never
-			// viewport-dominating. Every line is one real text row (half-block
-			// art is pure SGR), so the dynamic region's height stays counted.
-			const preview = decoded
-				? renderHalfBlocks(decoded, {
-						maxCols: Math.min(64, Math.max(20, termColumns - 8)),
-						maxRows: 9,
-					})
-				: [];
-			storeImagePreview(hash, preview);
-			const width = decoded?.width ?? 0;
-			const height = decoded?.height ?? 0;
+			// Preview + graphics payload park under the content hash (shared with
+			// shown media, #458): the viewport prefers the graphics payload on a
+			// kitty/iTerm2 terminal and falls back to half-block art elsewhere.
+			const cached = cacheImagePreview(img.bytes, {
+				columns: termColumns,
+				protocol: detectGraphicsProtocol(),
+			});
+			const { hash, width, height } = cached;
+			const decoded = cached.decoded;
+			const preview = getImagePreview(hash) ?? [];
 			const base64 = Buffer.from(img.bytes).toString("base64");
-			// Progressive enhancement: if the terminal speaks a graphics protocol,
-			// park the real image beside the half-block preview. The viewport
-			// prefers it; terminals without a protocol fall back to half-blocks.
-			// kitty uploads the bytes once by id; iTerm2 re-draws them with every
-			// frame, so its payload is fitted under a byte budget first.
-			const protocol = decoded ? detectGraphicsProtocol() : null;
-			if (decoded && protocol) {
-				const box = fitCellBox(width, height, Math.min(80, Math.max(20, termColumns - 4)), 24);
-				const payload =
-					protocol === "iterm2"
-						? (fitPngToByteBudget(img.bytes, ITERM_FRAME_IMAGE_BYTES)?.bytes ?? null)
-						: img.bytes;
-				if (payload) {
-					storeImageGraphics(hash, {
-						protocol,
-						pngBase64: payload === img.bytes ? base64 : Buffer.from(payload).toString("base64"),
-						byteLength: payload.byteLength,
-						rows: box.rows,
-						cols: box.cols,
-					});
-				}
-			}
 			const block: ContentBlock = {
 				type: "image",
 				source: {

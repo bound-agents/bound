@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
-import { createFilesRoutes, storeFile } from "../files";
+import { createFilesRoutes, detectMimeType, parseByteRange, storeFile } from "../files";
 
 function buf(s: string): ArrayBuffer {
 	return new TextEncoder().encode(s).buffer as ArrayBuffer;
@@ -126,6 +126,69 @@ describe("files routes", () => {
 			expect([...out]).toEqual([0, 255, 65]);
 		});
 
+		async function storeMedia(name: string, mimeType: string, bytes: Uint8Array): Promise<string> {
+			return storeFile(db, siteId, {
+				name,
+				mimeType,
+				data: bytes.buffer as ArrayBuffer,
+				createdBy: "u",
+				hostOrigin: "h",
+			});
+		}
+
+		it.each([
+			["clip.mp4", "video/mp4"],
+			["song.mp3", "audio/mpeg"],
+			["photo.webp", "image/webp"],
+			["chart.png", "image/png"],
+		])("serves %s inline as %s with nosniff (#458)", async (name, type) => {
+			const id = await storeMedia(name, "application/octet-stream", new Uint8Array([1, 2, 3]));
+			const res = await app.request(`/download?id=${id}`);
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe(type);
+			expect(res.headers.get("Content-Disposition")).toStartWith("inline;");
+			expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+			expect(res.headers.get("Accept-Ranges")).toBe("bytes");
+		});
+
+		it.each([["vector.svg"], ["page.html"]])(
+			"keeps %s an attachment so it cannot run script on this origin",
+			async (name) => {
+				const id = await storeMedia(name, "text/plain", new TextEncoder().encode("<x/>"));
+				const res = await app.request(`/download?id=${id}`);
+				expect(res.headers.get("Content-Disposition")).toStartWith("attachment;");
+				expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+			},
+		);
+
+		it("answers a byte range with 206 and the requested slice", async () => {
+			const id = await storeMedia(
+				"clip.mp4",
+				"video/mp4",
+				new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]),
+			);
+			const res = await app.request(`/download?id=${id}`, { headers: { Range: "bytes=2-4" } });
+			expect(res.status).toBe(206);
+			expect(res.headers.get("Content-Range")).toBe("bytes 2-4/8");
+			expect(res.headers.get("Content-Length")).toBe("3");
+			expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([2, 3, 4]);
+		});
+
+		it("answers an open-ended and a suffix range", async () => {
+			const id = await storeMedia("song.mp3", "audio/mpeg", new Uint8Array([0, 1, 2, 3, 4, 5]));
+			const open = await app.request(`/download?id=${id}`, { headers: { Range: "bytes=4-" } });
+			expect([...new Uint8Array(await open.arrayBuffer())]).toEqual([4, 5]);
+			const suffix = await app.request(`/download?id=${id}`, { headers: { Range: "bytes=-2" } });
+			expect(suffix.headers.get("Content-Range")).toBe("bytes 4-5/6");
+		});
+
+		it("416s an unsatisfiable range", async () => {
+			const id = await storeMedia("song.mp3", "audio/mpeg", new Uint8Array([0, 1, 2]));
+			const res = await app.request(`/download?id=${id}`, { headers: { Range: "bytes=10-20" } });
+			expect(res.status).toBe(416);
+			expect(res.headers.get("Content-Range")).toBe("bytes */3");
+		});
+
 		it("404s an unknown file", async () => {
 			const res = await app.request("/download?id=nope");
 			expect(res.status).toBe(404);
@@ -215,5 +278,36 @@ describe("files routes", () => {
 				expect((await res.json()).error).toBe("Failed to upload file");
 			});
 		});
+	});
+});
+
+describe("detectMimeType (#458)", () => {
+	it("keeps the explicit map and falls back to the shared media map", () => {
+		expect(detectMimeType("a/b.json")).toBe("application/json");
+		expect(detectMimeType("shown-media/x/clip.webm")).toBe("video/webm");
+		expect(detectMimeType("shown-media/x/voice.flac")).toBe("audio/flac");
+		expect(detectMimeType("mcp-resource/abc")).toBe("application/octet-stream");
+	});
+});
+
+describe("parseByteRange", () => {
+	it("parses single ranges and clamps the end", () => {
+		expect(parseByteRange("bytes=0-0", 10)).toEqual({ start: 0, end: 0 });
+		expect(parseByteRange("bytes=5-99", 10)).toEqual({ start: 5, end: 9 });
+		expect(parseByteRange("bytes=-3", 10)).toEqual({ start: 7, end: 9 });
+		expect(parseByteRange("bytes=-30", 10)).toEqual({ start: 0, end: 9 });
+	});
+
+	it("ignores absent, multi-range, and non-byte headers", () => {
+		expect(parseByteRange(undefined, 10)).toBeNull();
+		expect(parseByteRange("bytes=0-1,4-5", 10)).toBeNull();
+		expect(parseByteRange("items=0-1", 10)).toBeNull();
+		expect(parseByteRange("bytes=-", 10)).toBeNull();
+	});
+
+	it("flags ranges outside the body", () => {
+		expect(parseByteRange("bytes=10-", 10)).toBe("unsatisfiable");
+		expect(parseByteRange("bytes=5-2", 10)).toBe("unsatisfiable");
+		expect(parseByteRange("bytes=-0", 10)).toBe("unsatisfiable");
 	});
 });

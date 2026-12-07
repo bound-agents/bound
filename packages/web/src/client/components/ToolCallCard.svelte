@@ -3,7 +3,7 @@
 	import { Check, ChevronDown, ChevronUp, Cog, Wrench } from "lucide-svelte";
 	import { untrack } from "svelte";
 	import { renderMarkdown } from "../lib/markdown";
-	import { groupMedia, type MediaItem } from "../lib/media-gallery";
+	import { groupMedia, type VisualMediaItem } from "../lib/media-gallery";
 	import { mermaid } from "../lib/mermaid";
 	import { extractScheduledTaskRefs } from "../lib/scheduled-task-cards";
 	import { parseToolCallContent } from "../lib/tool-call-content";
@@ -98,10 +98,10 @@
 
 	const PEEK_MAX = 3;
 
-	function peekImages(display: ToolResultDisplay | undefined): MediaItem[] {
+	function peekImages(display: ToolResultDisplay | undefined): VisualMediaItem[] {
 		if (!display) return [];
 		return display.parts
-			.filter((p): p is MediaItem => p.kind === "image" || p.kind === "video")
+			.filter((p): p is VisualMediaItem => p.kind === "image" || p.kind === "video")
 			.slice(0, PEEK_MAX);
 	}
 

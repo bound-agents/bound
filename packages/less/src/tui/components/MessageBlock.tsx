@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { ContentBlock } from "@bound/llm";
 import { applyHashlineEdits, type Message } from "@bound/shared";
+import { inlineMediaLabel } from "@bound/shared/inline-media";
 import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 import { parseNotificationMessage } from "@bound/shared/notification-format";
 import { Box, Text } from "ink";
@@ -11,13 +12,14 @@ import { tokens } from "../theme";
 import { parseAuthChallengeNotice } from "../util/auth-challenge";
 import { imageMarker } from "../util/fullscreen-images";
 import { getImageGraphics, getImagePreview, parseImageDescription } from "../util/image-preview";
+import { getInlineMediaLoad, inlineMediaForMessage, inlineMediaUrl } from "../util/inline-media";
 import { parseConversationContent, parseMessageContent } from "../util/message-text";
 import {
 	classifyAlert,
 	formatMessageProvenance,
 	readMessageProvenance,
 } from "../util/model-provenance";
-import { linkifyPath } from "../util/osc8";
+import { linkifyPath, osc8Link } from "../util/osc8";
 import { tildifyPath, tildifyText } from "../util/path";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import {
@@ -547,6 +549,12 @@ export interface MessageBlockProps {
 	 * Off for embedded renders (inspector panes) that never place images.
 	 */
 	inlineImageMarkers?: boolean;
+	/**
+	 * Bound server base URL (#458). Shown media that cannot draw in the
+	 * terminal (video, audio, non-PNG images) links to its download URL under
+	 * this base; without it the label renders without a link.
+	 */
+	mediaBaseUrl?: string;
 }
 
 /**
@@ -574,6 +582,7 @@ export function MessageBlock({
 	agentName,
 	auxAgentName,
 	inlineImageMarkers = false,
+	mediaBaseUrl,
 }: MessageBlockProps): React.ReactElement {
 	const assistantLabel = resolveAssistantLabel({ auxAgentName, agentName }) ?? "agent";
 	// Stripe width budget: leave 1 col of right-side gutter for terminals
@@ -583,6 +592,60 @@ export function MessageBlock({
 	// 1 col paddingLeft) — that's the effective wrap column.
 	const stripeWidth = Math.max(20, terminalColumns - 1);
 	const contentWidth = Math.max(10, stripeWidth - 2);
+	// One image's rows: a graphics marker when the terminal draws images in
+	// the viewport, else half-block art, then the caption. Pasted images and
+	// shown media share it.
+	const renderImage = (
+		hash: string | null,
+		label: React.ReactNode,
+		key: string,
+	): React.ReactElement => {
+		const graphics = hash ? getImageGraphics(hash) : undefined;
+		const preview = hash ? getImagePreview(hash) : undefined;
+		const placed = inlineImageMarkers && hash && graphics ? graphics : undefined;
+		return (
+			<Box key={key} flexDirection="column">
+				{placed && hash ? (
+					<Box flexDirection="column" height={placed.rows}>
+						<Text>{imageMarker(hash)}</Text>
+					</Box>
+				) : (
+					preview?.map((line, i) => (
+						// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable per render
+						<Text key={i}>{line}</Text>
+					))
+				)}
+				<Text dimColor>{label}</Text>
+			</Box>
+		);
+	};
+	// Media the agent showed with this reply (#458), after the reply text.
+	// Images draw once ChatView has fetched them; everything else (and an image
+	// still loading or not a PNG) is a label linked to its URL.
+	const renderShownMedia = (): React.ReactElement | null => {
+		const items = inlineMediaForMessage(message);
+		if (items.length === 0) return null;
+		return (
+			<Box flexDirection="column">
+				{items.map((item, index) => {
+					const load = item.file_id ? getInlineMediaLoad(item.file_id) : undefined;
+					const href = inlineMediaUrl(item, mediaBaseUrl);
+					const base = inlineMediaLabel(item);
+					const suffix = item.kind === "image" && load?.status === "loading" ? " loading…" : "";
+					const label = href ? osc8Link(href, base) : base;
+					const hash = item.kind === "image" && load?.status === "ready" ? load.hash : null;
+					return renderImage(
+						hash,
+						<>
+							{label}
+							{suffix}
+						</>,
+						`m-${index}`,
+					);
+				})}
+			</Box>
+		);
+	};
 	// Helper to render content with markdown support
 	const renderContent = (content: string | ContentBlock[]): React.ReactElement => {
 		if (typeof content === "string") {
@@ -613,24 +676,7 @@ export function MessageBlock({
 				const { label, hash } = parseImageDescription(
 					(block as { type: "image"; description?: string }).description,
 				);
-				const graphics = hash ? getImageGraphics(hash) : undefined;
-				const preview = hash ? getImagePreview(hash) : undefined;
-				const placed = inlineImageMarkers && hash && graphics ? graphics : undefined;
-				parts.push(
-					<Box key={`i-${key++}`} flexDirection="column">
-						{placed && hash ? (
-							<Box flexDirection="column" height={placed.rows}>
-								<Text>{imageMarker(hash)}</Text>
-							</Box>
-						) : (
-							preview?.map((line, i) => (
-								// biome-ignore lint/suspicious/noArrayIndexKey: preview lines are immutable per render
-								<Text key={i}>{line}</Text>
-							))
-						)}
-						<Text dimColor>[{label}]</Text>
-					</Box>,
-				);
+				parts.push(renderImage(hash, `[${label}]`, `i-${key++}`));
 			}
 		}
 		flushText();
@@ -704,7 +750,12 @@ export function MessageBlock({
 						↻ {provenanceText}
 					</Text>
 				) : null}
-				{renderContent(parsedContent)}
+				{typeof parsedContent === "string" &&
+				parsedContent === "" &&
+				inlineMediaForMessage(message).length > 0
+					? null
+					: renderContent(parsedContent)}
+				{renderShownMedia()}
 			</StripeBox>
 		);
 	}

@@ -898,6 +898,21 @@ export class BoundClient {
 		return res;
 	}
 
+	/** Raw bytes of a `files` row by id (inline media, #458). */
+	async downloadFileById(id: string): Promise<Uint8Array> {
+		const res = await fetch(`${this.baseUrl}/api/files/download?id=${encodeURIComponent(id)}`);
+		if (!res.ok) {
+			let body: ApiErrorBody | undefined;
+			try {
+				body = (await res.json()) as ApiErrorBody;
+			} catch {
+				// noop
+			}
+			throw new BoundApiError(body?.error ?? `HTTP ${res.status}`, res.status, body?.details);
+		}
+		return new Uint8Array(await res.arrayBuffer());
+	}
+
 	async uploadFile(file: Blob, filename: string): Promise<AgentFile> {
 		const formData = new FormData();
 		formData.append("file", file, filename);

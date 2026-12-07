@@ -2,11 +2,17 @@
 	import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
 	import { renderMarkdown } from "../lib/markdown";
-	import { groupMedia, type MediaItem, mediaItemFromBlock } from "../lib/media-gallery";
+	import {
+		groupMedia,
+		type MediaItem,
+		mediaItemFromBlock,
+		mediaItemsFromMetadata,
+	} from "../lib/media-gallery";
 	import { mermaid } from "../lib/mermaid";
 	import { isUnreadableBlockArray, UNREADABLE_CONTENT_PLACEHOLDER } from "../lib/message-grouping";
 	import { getLineColor } from "../lib/metro-lines";
 	import { parseToolResultContent } from "../lib/tool-result-content";
+	import MediaAudio from "./MediaAudio.svelte";
 	import MediaGallery from "./MediaGallery.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 
@@ -145,6 +151,12 @@
 		groupMedia(displayBlocks.map((block, index) => ({ ...block, index }))),
 	);
 
+	// Media the agent showed with this reply via the `show` tool (#458). It
+	// rides on the row's metadata, not content, and renders after the text.
+	const shownMedia = $derived(
+		role === "assistant" ? groupMedia(mediaItemsFromMetadata(metadata)) : [],
+	);
+
 	// Rendered HTML keyed by displayBlocks index (text blocks only).
 	let renderedMap = $state<Record<number, string>>({});
 
@@ -182,6 +194,8 @@
 				<pre class="tool-output" class:tool-output-error={isError}>{part.text}</pre>
 			{:else if part.kind === "gallery"}
 				<div class="content-image"><MediaGallery items={part.items} /></div>
+			{:else if part.kind === "audio"}
+				<MediaAudio item={part} />
 			{:else}
 				<div class="tool-attachment mono">{part.label}</div>
 			{/if}
@@ -233,12 +247,21 @@
 				<ReasoningBlock text={block.text} redacted={block.redacted} {lineColor} />
 			{:else if block.kind === "gallery"}
 				<div class="content-image"><MediaGallery items={block.items} /></div>
+			{:else if block.kind === "audio"}
+				<MediaAudio item={block} />
 			{:else if renderedMap[block.index]}
 				<div class="content md-content" use:mermaid={renderedMap[block.index]}>
 					{@html renderedMap[block.index]}
 				</div>
 			{:else}
 				<div class="content">{block.text}</div>
+			{/if}
+		{/each}
+		{#each shownMedia as part, i (i)}
+			{#if part.kind === "gallery"}
+				<div class="content-image shown-media"><MediaGallery items={part.items} /></div>
+			{:else}
+				<MediaAudio item={part} />
 			{/if}
 		{/each}
 	</div>

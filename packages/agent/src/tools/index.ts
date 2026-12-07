@@ -10,6 +10,7 @@ import { createModelHintTool } from "./model-hint.js";
 import { createNotifyTool } from "./notify.js";
 import { createPurgeTool } from "./purge.js";
 import { createQueryTool } from "./query.js";
+import { createShowTool } from "./show.js";
 import { createSkillTool } from "./skill.js";
 import { createTaskTool } from "./task.js";
 import { createYardTool } from "./yard.js";
@@ -27,6 +28,7 @@ export function createAgentTools(ctx: ToolContext): RegisteredTool[] {
 		createArchiveTool(ctx),
 		createModelHintTool(ctx),
 		createHostinfoTool(ctx),
+		createShowTool(ctx),
 		// Grouped (Phase 3)
 		createMemoryTool(ctx),
 		createSkillTool(ctx),

@@ -10,7 +10,12 @@ import {
 	insertRow,
 	listFilesActiveByCreatedDesc,
 } from "@bound/core";
-import { type AgentFile, MAX_FILE_STORAGE_BYTES } from "@bound/shared";
+import {
+	type AgentFile,
+	isInlineSafeMediaType,
+	MAX_FILE_STORAGE_BYTES,
+	mediaTypeFromPath,
+} from "@bound/shared";
 import { Hono } from "hono";
 
 /** MIME type prefixes and exact types considered text (not binary). */
@@ -65,9 +70,40 @@ function isTextMime(mimeType: string): boolean {
  * Detect MIME type from file extension.
  * Returns the mapped MIME type or "application/octet-stream" as default.
  */
-function detectMimeType(path: string): string {
+export function detectMimeType(path: string): string {
 	const ext = path.substring(path.lastIndexOf(".")).toLowerCase();
-	return EXTENSION_MIME_MAP[ext] || "application/octet-stream";
+	return EXTENSION_MIME_MAP[ext] || mediaTypeFromPath(path) || "application/octet-stream";
+}
+
+/**
+ * Parse a single-range `Range: bytes=…` header against a body of `size`
+ * bytes. Returns the inclusive byte span, `"unsatisfiable"` for a range
+ * outside the body, or null when the header is absent or not a single
+ * byte range (the caller then serves the whole body).
+ */
+export function parseByteRange(
+	header: string | undefined,
+	size: number,
+): { start: number; end: number } | "unsatisfiable" | null {
+	if (!header) return null;
+	const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+	if (!match) return null;
+	const [, rawStart, rawEnd] = match;
+	if (rawStart === "" && rawEnd === "") return null;
+	let start: number;
+	let end: number;
+	if (rawStart === "") {
+		// Suffix range: the last N bytes.
+		const suffix = Number(rawEnd);
+		if (suffix === 0) return "unsatisfiable";
+		start = Math.max(0, size - suffix);
+		end = size - 1;
+	} else {
+		start = Number(rawStart);
+		end = rawEnd === "" ? size - 1 : Math.min(Number(rawEnd), size - 1);
+	}
+	if (start >= size || start > end) return "unsatisfiable";
+	return { start, end };
 }
 
 /**
@@ -200,22 +236,46 @@ export function createFilesRoutes(db: Database, operatorUserId = "default_web_us
 				const mimeType = detectMimeType(file.path);
 				const filename = getFilename(file.path);
 
-				let responseBody: string | Blob;
-				if (file.is_binary === 1) {
-					responseBody = new Blob([Buffer.from(file.content, "base64")]);
-				} else {
-					responseBody = file.content;
-				}
+				const bytes =
+					file.is_binary === 1
+						? Buffer.from(file.content, "base64")
+						: Buffer.from(file.content, "utf8");
 
 				// Sanitize filename for Content-Disposition header to prevent injection
 				const safeFilename = filename.replace(/["\\\r\n]/g, "_");
+				// Images (not SVG), audio, and video render in place (#458); every
+				// other type, SVG and HTML included, downloads, so a stored file can
+				// never run script on this origin.
+				const disposition = isInlineSafeMediaType(mimeType) ? "inline" : "attachment";
+				const headers: Record<string, string> = {
+					"Content-Type": mimeType,
+					"Content-Disposition": `${disposition}; filename="${safeFilename}"`,
+					"X-Content-Type-Options": "nosniff",
+					"Accept-Ranges": "bytes",
+				};
 
-				return new Response(responseBody, {
-					headers: {
-						"Content-Type": mimeType,
-						"Content-Disposition": `attachment; filename="${safeFilename}"`,
-					},
-				});
+				// Media elements seek (and Safari plays video at all) through
+				// byte-range requests.
+				const range = parseByteRange(c.req.header("range"), bytes.byteLength);
+				if (range === "unsatisfiable") {
+					return new Response(null, {
+						status: 416,
+						headers: { ...headers, "Content-Range": `bytes */${bytes.byteLength}` },
+					});
+				}
+				if (range) {
+					const slice = bytes.subarray(range.start, range.end + 1);
+					return new Response(new Blob([slice]), {
+						status: 206,
+						headers: {
+							...headers,
+							"Content-Range": `bytes ${range.start}-${range.end}/${bytes.byteLength}`,
+							"Content-Length": String(slice.byteLength),
+						},
+					});
+				}
+
+				return new Response(new Blob([bytes]), { headers });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json(
