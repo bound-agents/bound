@@ -28,3 +28,33 @@ Use bash to read or filter it, e.g.:
   cat ${filePath} | grep "pattern"
   wc -l ${filePath}`;
 }
+
+/** Leading marker of every pointer produced by {@link buildOffloadMessage}. */
+export const OFFLOAD_POINTER_PREFIX = "[Tool result offloaded: ";
+
+/** Leading marker of a pointer whose offloaded file is no longer available. */
+export const OFFLOAD_UNAVAILABLE_PREFIX = "[Tool result offload unavailable: ";
+
+export interface ParsedOffloadPointer {
+	filePath: string;
+	originalLength: number;
+	toolName: string;
+}
+
+const OFFLOAD_POINTER_RE =
+	/^\[Tool result offloaded: (\d+) characters from "([^"]*)"\]\nThe full output was too large for the context window and has been saved to: (\S+)/;
+
+/** Parse a pointer produced by {@link buildOffloadMessage}; null for anything else. */
+export function parseOffloadPointer(content: string): ParsedOffloadPointer | null {
+	if (!content.startsWith(OFFLOAD_POINTER_PREFIX)) return null;
+	const m = content.match(OFFLOAD_POINTER_RE);
+	if (!m) return null;
+	return { originalLength: Number(m[1]), toolName: m[2], filePath: m[3] };
+}
+
+/** True for an offload pointer in either its live or unavailable form. */
+export function isOffloadPointer(content: string): boolean {
+	return (
+		content.startsWith(OFFLOAD_POINTER_PREFIX) || content.startsWith(OFFLOAD_UNAVAILABLE_PREFIX)
+	);
+}

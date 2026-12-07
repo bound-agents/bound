@@ -482,8 +482,17 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
  * stay recoverable chunk by chunk.
  */
 function recoveryHint(threadId: string): string {
-	return `Recover a {m:<prefix>} source with: query "SELECT id, role, created_at, length(content) AS chars, substr(content, 1, 4000) AS body FROM messages WHERE thread_id = '${threadId}' AND id LIKE '<prefix>%'" (advance substr's start by 4000 to page longer bodies; a body that is itself an offload pointer names where the full payload was stored).`;
+	return `Recover a {m:<prefix>} source with: query "SELECT id, role, created_at, length(content) AS chars, json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE thread_id = '${threadId}' AND id LIKE '<prefix>%'" (${EXACT_BODY_NOTE}; a body that is itself an offload pointer names where the full payload was stored).`;
 }
+
+/**
+ * #482: recovery bodies are read through `json_quote(...)` so the query tool's
+ * TSV framing (tab/newline separators) cannot collide with tabs or newlines in
+ * the stored content. Each page decodes as one JSON string literal; pages
+ * concatenate to the exact stored text.
+ */
+export const EXACT_BODY_NOTE =
+	"the body is a JSON string literal: JSON-decode it for the exact stored text; advance substr's start by 4000 to page longer bodies";
 
 function buildMiddleHeader(
 	messageCount: number,
@@ -501,7 +510,7 @@ function buildMiddleHeader(
 			: "";
 	const recovery = withLocators
 		? recoveryHint(threadId)
-		: `For full content: query "SELECT id, role, created_at, substr(content, 1, 4000) FROM messages WHERE thread_id = '${threadId}' AND deleted = 0 ORDER BY created_at, id LIMIT 50 OFFSET 0" (page with OFFSET).`;
+		: `For full content: query "SELECT id, role, created_at, json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE thread_id = '${threadId}' AND deleted = 0 ORDER BY created_at, id LIMIT 50 OFFSET 0" (page with OFFSET; ${EXACT_BODY_NOTE}).`;
 	return `[Compressed history: ${messageCount} messages folded into lossy action summaries.${skipped} [read] lines are a map of prior reads, not file contents — read(<path>, offset, limit) shows the file as it is NOW, which may differ from the historical output. ${recovery}]`;
 }
 
@@ -564,7 +573,7 @@ function buildAncientMarker(args: {
 			: "";
 	const range =
 		firstId && lastId ? ` (${formatSourceLocator(firstId)}..${formatSourceLocator(lastId)})` : "";
-	const recovery = `Page it: query "SELECT id, role, created_at, length(content) FROM messages WHERE thread_id='${threadId}' AND deleted=0 ORDER BY created_at, id LIMIT 100 OFFSET 0"; read one: query "SELECT substr(content, 1, 4000) FROM messages WHERE thread_id='${threadId}' AND id LIKE '<prefix>%'" (advance substr to page).`;
+	const recovery = `Page it: query "SELECT id, role, created_at, length(content) FROM messages WHERE thread_id='${threadId}' AND deleted=0 ORDER BY created_at, id LIMIT 100 OFFSET 0"; read one: query "SELECT json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE thread_id='${threadId}' AND id LIKE '<prefix>%'" (${EXACT_BODY_NOTE}).`;
 
 	if (droppedCount === 0) {
 		// No ancient messages — the marker just introduces the middle tier.

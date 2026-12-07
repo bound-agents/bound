@@ -38,12 +38,14 @@ import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
 import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
+import { resolveOffloadPointer } from "./offload-recovery";
 import {
 	ANCIENT_RATIO,
 	MIDDLE_RATIO,
 	RECENT_RATIO,
 	tieredHistoryTruncation,
 } from "./progressive-fidelity";
+import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
 import { substitutePurgedMessages } from "./purge-substitution";
 import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
 import {
@@ -1547,21 +1549,29 @@ function assembleContextInner(
 	stage1.finish(undefined, { message_count: messages.length });
 	eventOwner.stage = undefined;
 
-	// Stage 1.5: RETROACTIVE_RESULT_TRUNCATION
+	// Stage 1.5: RETROACTIVE_RESULT_TRUNCATION + OFFLOAD_POINTER_RESOLUTION
 	// Truncate oversized tool_result content in-memory (does not modify DB).
 	// This is a second guard behind the agent-loop offloading: historical results
 	// persisted before offloading was introduced still get capped here.
+	// #482: offload pointers are resolved against the synced `files` table — a
+	// live payload gains an exact SQL recovery route that works without the
+	// sandbox (e.g. after a restart); a deleted or never-persisted payload is
+	// rewritten to an explicit "unavailable" note instead of a dead path.
 	const stage1_5 = startContextStage(
 		historySpan,
 		"context.stage-1.5-retroactive-result-truncation",
 	);
 	eventOwner.stage = stage1_5;
 	for (const msg of messages) {
-		if (msg.role === "tool_result" && msg.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
+		if (msg.role !== "tool_result") continue;
+		if (msg.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
 			const originalLength = msg.content.length;
 			msg.content = `[Tool result truncated: ${originalLength} characters exceeded the ${TOOL_RESULT_OFFLOAD_THRESHOLD} char limit]
-Original output was too large for the context window. If you need the full content, use: query "SELECT substr(content, 1, 2000) FROM messages WHERE id = '${msg.id}'"`;
+Original output was too large for the context window. If you need the full content, use: query "SELECT json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE id = '${msg.id}'" (${EXACT_BODY_NOTE})`;
+			continue;
 		}
+		const resolved = resolveOffloadPointer(db, msg.content);
+		if (resolved) msg.content = resolved.content;
 	}
 	stage1_5.finish();
 	eventOwner.stage = undefined;

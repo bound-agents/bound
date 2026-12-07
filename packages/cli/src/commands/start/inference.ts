@@ -113,6 +113,50 @@ export interface InitInferenceOptions {
 	configDir?: string;
 }
 
+/**
+ * Select the bounded post-restart summary backlog (#480).
+ *
+ * Eligible: live threads with at least one live assistant row whose summary is
+ * absent, whose last attempt failed, or whose cursor trails a live user/assistant
+ * row (the only roles extraction summarizes). Tool-only or developer-only deltas
+ * past the cursor do not make a thread stale, so they cannot crowd failed
+ * threads out of the limit. Ordering: absent, then failed, then stale; ties by
+ * most-recent activity.
+ */
+export function selectThreadsNeedingSummary(
+	db: Pick<AppContext["db"], "query">,
+	limit = 10,
+): Array<{ id: string }> {
+	return db
+		.query(
+			`SELECT c.id FROM (
+			   SELECT t.id, t.last_message_at,
+			     CASE
+			       WHEN t.summary IS NULL THEN 0
+			       WHEN json_extract(t.summary_coverage, '$.status') = 'failed' THEN 1
+			       ELSE 2
+			     END AS priority
+			   FROM threads t
+			   WHERE t.deleted = 0
+			   AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.deleted = 0 AND m.role = 'assistant')
+			   AND (
+			     t.summary IS NULL
+			     OR json_extract(t.summary_coverage, '$.status') = 'failed'
+			     OR t.summary_through IS NULL
+			     OR EXISTS (
+			       SELECT 1 FROM messages m2
+			       WHERE m2.thread_id = t.id AND m2.deleted = 0
+			       AND m2.role IN ('user', 'assistant')
+			       AND m2.created_at > t.summary_through
+			     )
+			   )
+			 ) c
+			 ORDER BY c.priority ASC, c.last_message_at DESC
+			 LIMIT ?`,
+		)
+		.all(limit) as Array<{ id: string }>;
+}
+
 /** Run the bounded, post-restart summary backlog under one startup lifecycle. */
 export async function runStartupSummaryRecovery(
 	threadIds: readonly string[],
@@ -1063,24 +1107,7 @@ export async function initInference(
 
 	// Post-restart summary extraction
 	if (modelRouter && modelRouter.listBackends().length > 0) {
-		const threadsNeedingSummary = appContext.db
-			.query(
-				// #480: recover absent, failed AND stale summaries — a non-null
-				// summary whose input cursor trails the thread's newest live row
-				// (or whose last attempt failed) is retried too. Absent first.
-				`SELECT t.id FROM threads t
-				 WHERE t.deleted = 0
-				 AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.deleted = 0 AND m.role = 'assistant')
-				 AND (
-				   t.summary IS NULL
-				   OR json_extract(t.summary_coverage, '$.status') = 'failed'
-				   OR t.summary_through IS NULL
-				   OR EXISTS (SELECT 1 FROM messages m2 WHERE m2.thread_id = t.id AND m2.deleted = 0 AND m2.created_at > t.summary_through)
-				 )
-				 ORDER BY (t.summary IS NULL) DESC, t.last_message_at DESC
-				 LIMIT 10`,
-			)
-			.all() as Array<{ id: string }>;
+		const threadsNeedingSummary = selectThreadsNeedingSummary(appContext.db);
 
 		if (threadsNeedingSummary.length > 0) {
 			appContext.logger.info(

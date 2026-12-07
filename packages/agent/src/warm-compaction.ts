@@ -16,7 +16,8 @@
  */
 
 import type { LLMMessage } from "@bound/llm";
-import { countContentTokens } from "@bound/shared";
+import { countContentTokens, isOffloadPointer } from "@bound/shared";
+import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
 import { getMessageSourceId } from "./source-locator";
 
 /**
@@ -206,6 +207,9 @@ export function compactStoredMessagesInPlace(
 		if (msg.content.length <= COLD_COMPACTION_THRESHOLD) continue;
 		// Already a stub: never re-stub (idempotence keeps cached bytes stable).
 		if (msg.content.startsWith(WARM_STUB_PREFIX)) continue;
+		// #482: an offload pointer (or its resolved form) IS the recovery path —
+		// stubbing it would point at a row that holds only the pointer.
+		if (isOffloadPointer(msg.content)) continue;
 		// Recovery requires tool_use_id. Without it the stub is a dead end.
 		if (!msg.tool_use_id) continue;
 
@@ -272,7 +276,8 @@ export function compactStoredMessagesInPlace(
  *                    rather than silently getting the newest reuse.
  *
  * Bodies page through `substr` (4,000 chars per page) so payloads beyond the
- * query tool's output cap remain recoverable.
+ * query tool's output cap remain recoverable, and are wrapped in `json_quote`
+ * so tabs/newlines in the body cannot collide with the query tool's TSV framing.
  *
  * Format is stable: same inputs always produce the same string, so repeated
  * warm compaction never drifts the cached prefix. Includes a short preview of
@@ -288,7 +293,7 @@ function warmToolResultStub(
 	const preview = original.slice(0, 200).trimEnd();
 	const scope = threadId ? `thread_id = '${threadId}' AND ` : "";
 	const recovery = sourceId
-		? `query "SELECT substr(content, 1, 4000) FROM messages WHERE ${scope}id = '${sourceId}'"`
-		: `query "SELECT id, created_at, substr(content, 1, 4000) FROM messages WHERE ${scope}role = 'tool_result' AND tool_name = '${toolUseId}' ORDER BY created_at" (call ids can repeat across turns — pick the row matching this point in history)`;
-	return `${WARM_STUB_PREFIX} — ${originalLength} chars stored. Full content (page by advancing substr's start by 4000): ${recovery}]\n${preview}`;
+		? `query "SELECT json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE ${scope}id = '${sourceId}'"`
+		: `query "SELECT id, created_at, json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE ${scope}role = 'tool_result' AND tool_name = '${toolUseId}' ORDER BY created_at" (call ids can repeat across turns — pick the row matching this point in history)`;
+	return `${WARM_STUB_PREFIX} — ${originalLength} chars stored. Full content (${EXACT_BODY_NOTE}): ${recovery}]\n${preview}`;
 }

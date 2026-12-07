@@ -253,7 +253,9 @@ describe("#482 warm stubs resolve the exact historical row", () => {
 		const sql = String(msgs[0].content).match(/query "([^"]+)"/)?.[1];
 		expect(sql).toBeDefined();
 		const got = db.query(sql as string).get() as Record<string, string>;
-		expect(Object.values(got)[0]).toBe(big);
+		// #482: the body comes back as a JSON string literal (json_quote) so it
+		// survives the query tool's TSV framing; decoding yields the exact bytes.
+		expect(JSON.parse(got.body_json)).toBe(big);
 	});
 });
 

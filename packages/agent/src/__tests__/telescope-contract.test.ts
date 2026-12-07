@@ -12,6 +12,8 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
 import { assembleContext } from "../context-assembly";
+import { createQueryTool } from "../tools/query";
+import type { ToolContext } from "../types";
 
 const THREAD = "thread-telescope";
 let db: Database;
@@ -119,7 +121,7 @@ describe("#483 reduction report is present on every cold turn", () => {
 });
 
 describe("#482 a discovery hundreds of messages back is recoverable from the prompt's locators", () => {
-	it("tiered cold assembly partitions exactly and the locator resolves to the exact retained bytes", () => {
+	it("tiered cold assembly partitions exactly and the locator resolves to the exact retained bytes", async () => {
 		const discoveryId = seedLongRun(300);
 		const r = assembleContext({
 			db,
@@ -153,24 +155,71 @@ describe("#482 a discovery hundreds of messages back is recoverable from the pro
 
 		let resolvedId = direct ? null : discoveryId;
 		if (!direct && pageQuery) {
-			// Page through the listing until the discovery row appears.
+			// Page through the listing (through the real query tool) until the
+			// discovery row appears.
+			resolvedId = null;
 			for (let offset = 0; offset < 2_000 && !resolvedId; offset += 100) {
-				const page = db.query(pageQuery.replace("OFFSET 0", `OFFSET ${offset}`)).all() as Array<{
-					id: string;
-				}>;
-				if (page.length === 0) break;
-				resolvedId = page.find((p) => p.id === discoveryId)?.id ?? null;
+				const tsv = await runQueryTool(pageQuery.replace("OFFSET 0", `OFFSET ${offset}`));
+				const ids = tsv
+					.split("\n")
+					.slice(1)
+					.filter((l) => l.length > 0)
+					.map((l) => l.split("\t")[0]);
+				if (ids.length === 0) break;
+				resolvedId = ids.find((id) => id === discoveryId) ?? null;
 			}
+			expect(resolvedId).toBe(discoveryId);
 		}
-		const readQuery = text.match(/query "(SELECT substr\(content, 1, 4000\)[^"]+)"/)?.[1];
+		const readQuery = text.match(
+			/query "(SELECT json_quote\(substr\(content, 1, 4000\)\) AS body_json[^"]+)"/,
+		)?.[1];
 		expect(readQuery).toBeDefined();
-		const got = db
-			.query(
-				(readQuery as string).replace("<prefix>", resolvedId ? resolvedId.slice(0, 8) : prefix),
-			)
-			.get() as Record<string, string>;
-		expect(Object.values(got)[0]).toBe(
-			"Exit code: 0\nROOT CAUSE: the hub's DNS record expired\tsee runbook\n",
+		const sql = (readQuery as string).replace(
+			"<prefix>",
+			resolvedId ? resolvedId.slice(0, 8) : prefix,
 		);
+		const body = await readExactBody(sql);
+		expect(body).toBe("Exit code: 0\nROOT CAUSE: the hub's DNS record expired\tsee runbook\n");
 	}, 60_000);
+
+	it("the recovery query is byte-exact through the query tool for tabs, newlines and multi-page bodies", async () => {
+		const tricky = `a\tb\nc\r\nd\\t"quoted"\t\t\n\n${"é☃\t".repeat(3_000)}end\n`;
+		insert("exact-row-0001", "tool_result", tricky, 1, "call-x");
+		// Raw TSV of the bare column collides with the framing: proves the hazard.
+		const raw = await runQueryTool(`SELECT content FROM messages WHERE id = 'exact-row-0001'`);
+		const rawLines = raw.split("\n");
+		expect(rawLines.length).toBeGreaterThan(3);
+		expect(rawLines[1].split("\t")[0]).not.toBe(tricky);
+
+		// Page through with the hinted json_quote(substr(...)) form.
+		let out = "";
+		for (let start = 1; start <= tricky.length; start += 4000) {
+			out += await readExactBody(
+				`SELECT json_quote(substr(content, ${start}, 4000)) AS body_json FROM messages WHERE thread_id = '${THREAD}' AND id LIKE 'exact-ro%'`,
+			);
+		}
+		expect(out).toBe(tricky);
+	});
 });
+
+/** Run SQL through the real `query` tool handler and return its TSV text. */
+async function runQueryTool(sql: string): Promise<string> {
+	const tool = createQueryTool({ db } as unknown as ToolContext);
+	const out = await tool.execute({ sql });
+	const text = typeof out === "string" ? out : String((out as { content?: unknown }).content);
+	if (text.startsWith("Error:")) throw new Error(text);
+	return text;
+}
+
+/** Decode a single-row `body_json` result produced through the query tool. */
+async function readExactBody(sql: string): Promise<string> {
+	const tsv = await runQueryTool(sql);
+	const lines = tsv.split("\n");
+	const header = lines[0].split("\t");
+	const col = header.indexOf("body_json");
+	expect(col).toBeGreaterThanOrEqual(0);
+	// Exactly one header + one data line + trailing newline: json_quote keeps
+	// the body on a single line with no raw tabs.
+	expect(lines.length).toBe(3);
+	return JSON.parse(lines[1].split("\t")[col]) as string;
+}
