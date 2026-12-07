@@ -637,7 +637,7 @@ function resetEventTask(
 		// replays the actual payload.
 		//
 		// Kinds match buildEventWakeupContent's readers exactly: webhook_intake,
-		// connector_intake, and rss_intake. connector_intake rows are the only
+		// connector_intake, rss_intake, and check_intake. connector_intake rows are the only
 		// leader-local record of a platform event, so missing them here loses
 		// events outright. The completion path runs this check too: completing the
 		// current wakeup says nothing about rows that arrived after its fold.

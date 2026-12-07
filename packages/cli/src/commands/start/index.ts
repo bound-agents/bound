@@ -416,6 +416,7 @@ async function bootNode(
 						clusterFsObj,
 						relayProcessor,
 						oauthMcpBridge: mcpOAuth?.bridge ?? null,
+						sandboxExecutor: sandbox?.executor ?? null,
 						forceSyncReconnect,
 						...(refreshModelsDev && { refreshModelsDev }),
 						oauthProviders: createOAuthProvidersWiring({

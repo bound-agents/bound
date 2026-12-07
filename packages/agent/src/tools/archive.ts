@@ -51,6 +51,8 @@ function formatArchiveBlockerError(threadId: string, blocker: ThreadArchiveBlock
 			return `Error: Cannot archive thread ${threadId}: it backs webhook '${blocker.label}' (delete the webhook to retire its thread)`;
 		case "rss":
 			return `Error: Cannot archive thread ${threadId}: it backs RSS feed '${blocker.label}' (delete the RSS feed to retire its thread)`;
+		case "check":
+			return `Error: Cannot archive thread ${threadId}: it backs scheduled check '${blocker.label}' (delete the check to retire its thread)`;
 		case "connector":
 			return `Error: Cannot archive thread ${threadId}: it backs connector '${blocker.label}' (detach the connector handle to retire its thread)`;
 		case "task":

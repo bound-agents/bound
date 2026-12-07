@@ -3,7 +3,7 @@
  * (scripts/validate-read-centralization.ts) ratchets inline reads outside this
  * directory down against a baseline. Writes go through
  * insertRow/updateRow/softDelete in ../change-log.ts (invariant #1); the
- * exceptions here are create-webhook-binding.ts and the owner-only status
+ * exceptions here are create-webhook-binding.ts, check-bindings.ts, and the owner-only status
  * transitions in mcp-auth-challenges.ts, which call those same helpers.
  *
  * Conventions for every module here:
@@ -20,6 +20,8 @@
 export * from "./advisories";
 export * from "./agents";
 export * from "./change-log";
+export * from "./check-bindings";
+export * from "./checks";
 export * from "./client-sessions";
 export * from "./cluster-config";
 export * from "./connector-handles";
@@ -41,6 +43,7 @@ export * from "./queries/file-modification-notices";
 export * from "./queries/find-dark-connector-handles";
 export * from "./queries/find-task-infra-binding";
 export * from "./queries/find-thread-archive-blocker";
+export * from "./queries/get-check-with-task";
 export * from "./queries/get-rss-feed-with-task";
 export * from "./queries/get-webhook-with-task";
 export * from "./queries/interrupted-tool-use";

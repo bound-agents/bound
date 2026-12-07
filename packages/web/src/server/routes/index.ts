@@ -12,6 +12,7 @@ import type {
 import { isLoopbackHost } from "../lib/loopback";
 import { createAdvisoriesRoutes } from "./advisories";
 import { createAgentNameRoutes } from "./agent-name";
+import { createChecksRoutes, type RunCheck } from "./checks";
 import { createConnectorsRoutes } from "./connectors";
 import { createFilesRoutes } from "./files";
 import { createMcpRoutes } from "./mcp";
@@ -143,6 +144,11 @@ export interface RoutesConfig {
 	 * enforce them on operator writes; absent → the shared defaults.
 	 */
 	memoryLimits?: import("./memory").MemoryLimitsGetter;
+	/**
+	 * Scheduled pre-check test run (#473), backing `POST /api/checks/:id/run`.
+	 * Absent → that endpoint is a 503; CRUD still works.
+	 */
+	runCheck?: RunCheck;
 }
 
 export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config: RoutesConfig) {
@@ -219,6 +225,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			siteId,
 		}),
 		rssFeeds: createRssFeedsRoutes(db),
+		checks: createChecksRoutes(db, config.runCheck),
 		skills: createSkillsRoutes(db),
 		metrics: createMetricsRoutes(db, backendPricing),
 		sandbox: createSandboxRoutes(clusterFs ?? null),
@@ -270,6 +277,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/connectors", routes.connectors)
 		.route("/api/webhooks", routes.webhooks)
 		.route("/api/rss-feeds", routes.rssFeeds)
+		.route("/api/checks", routes.checks)
 		.route("/api/skills", routes.skills)
 		.route("/api/metrics", routes.metrics)
 		.route("/api/sandbox", routes.sandbox)

@@ -7,6 +7,16 @@ import type { Database } from "bun:sqlite";
 import { getSiteId } from "@bound/core";
 import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
+import {
+	type CheckCreateOptions,
+	type CheckUpdateOptions,
+	checkCreate,
+	checkDelete,
+	checkList,
+	checkRun,
+	checkShow,
+	checkUpdate,
+} from "./commands/check.js";
 import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
 import { runDrain } from "./commands/drain.js";
@@ -95,6 +105,12 @@ COMMANDS:
   webhook delete <name>      Delete a webhook
   webhook update             Update a webhook (--name, --prompt, --description, --format)
   webhook rotate-secret <name>  Rotate webhook secret
+  check list                 List scheduled pre-checks
+  check create               Create a check (--name, --command, --trigger, --interval)
+  check show <name>          Show a check's definition and last run
+  check update               Update a check (--name plus fields to change)
+  check delete <name>        Delete a check
+  check run <name>           Test-run a check on the running daemon (--fire to deliver)
   task update <id>           Update a task's history, model, or alert threshold
   db vacuum                  Run VACUUM to reclaim disk space
   rollout status|set|clear|resume  Staged cluster rollout of daemon upgrades
@@ -278,6 +294,7 @@ const FAMILY_USAGE = {
 	memory: "Usage: boundctl memory {list|search|get|set|tier|forget}",
 	webhook:
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
+	check: "Usage: boundctl check {create|list|show|update|delete|run}",
 	task: "Usage: boundctl task update <id> [--no-history|--history] [--model <id>] [--alert-threshold <n>]",
 	db: "Usage: boundctl db vacuum",
 	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
@@ -952,6 +969,143 @@ const webhookRoutes = buildRouteMap({
 });
 
 // ---------------------------------------------------------------------------
+// check
+// ---------------------------------------------------------------------------
+
+const checkModelFlag = stringFlag(
+	'Model for the check task; --model "" restores the default',
+	"id",
+);
+
+/** A check subcommand addressed by a positional `<name>`. */
+function checkNamedCommand(
+	brief: string,
+	usage: string,
+	body: (db: Database, siteId: string, name: string) => void,
+) {
+	return buildCommand({
+		docs: { brief },
+		parameters: {
+			flags: { dataDir: dataDirFlag },
+			positional: optionalPositional("name", "Check name"),
+		},
+		async func(this: CliContext, flags: DataDirFlags, name?: string) {
+			if (!name) {
+				this.io.error(usage);
+				return exitWith(this, 1);
+			}
+			const code = await withDb(this.io, flags.dataDir, "check command", (db) => {
+				body(db, getSiteId(db), name);
+				return 0;
+			});
+			exitWith(this, code);
+		},
+	});
+}
+
+const checkRoutes = buildRouteMap({
+	docs: { brief: "Manage zero-LLM scheduled pre-checks", hideRoute: HIDE_UNKNOWN },
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		create: buildCommand({
+			docs: { brief: "Create a scheduled pre-check" },
+			parameters: {
+				flags: {
+					name: stringFlag("Check name (lowercase, digits, _ and -)", "name"),
+					command: stringFlag("Shell command run in the sandbox", "cmd"),
+					trigger: stringFlag("Trigger mode: on_nonzero|on_change|on_nonempty", "mode"),
+					interval: stringFlag("Run cadence in seconds (>= 60, default 300)", "seconds"),
+					timeout: stringFlag("Per-run timeout in seconds (default 60)", "seconds"),
+					description: stringFlag("Description", "text"),
+					prompt: stringFlag("System prompt addition for the check task", "text"),
+					model: checkModelFlag,
+					noHistory: optionalBooleanFlag("Run each wakeup with a clean context window"),
+					dataDir: dataDirFlag,
+				},
+			},
+			async func(this: CliContext, { dataDir, ...options }: CheckCreateOptions & DataDirFlags) {
+				const code = await withDb(this.io, dataDir, "check command", (db) => {
+					checkCreate(db, getSiteId(db), options);
+					return 0;
+				});
+				exitWith(this, code);
+			},
+		}),
+		list: buildCommand({
+			docs: { brief: "List scheduled pre-checks" },
+			parameters: { flags: { dataDir: dataDirFlag } },
+			async func(this: CliContext, flags: DataDirFlags) {
+				const code = await withDb(this.io, flags.dataDir, "check command", (db) => {
+					checkList(db);
+					return 0;
+				});
+				exitWith(this, code);
+			},
+		}),
+		show: checkNamedCommand("Show a check", "Usage: boundctl check show <name>", (db, _s, name) =>
+			checkShow(db, name),
+		),
+		delete: checkNamedCommand("Delete a check", "Usage: boundctl check delete <name>", checkDelete),
+		update: buildCommand({
+			docs: { brief: "Update a check" },
+			parameters: {
+				flags: {
+					name: stringFlag("Check to update", "name"),
+					command: stringFlag("New command", "cmd"),
+					trigger: stringFlag("New trigger mode", "mode"),
+					interval: stringFlag("New cadence in seconds", "seconds"),
+					timeout: stringFlag("New per-run timeout in seconds", "seconds"),
+					description: stringFlag('New description; --description "" clears it', "text"),
+					prompt: stringFlag("New system prompt addition", "text"),
+					model: checkModelFlag,
+					noHistory: optionalBooleanFlag("Disable history for future wakeups"),
+					history: optionalBooleanFlag("Re-enable history for future wakeups"),
+					dataDir: dataDirFlag,
+				},
+			},
+			async func(this: CliContext, { dataDir, ...options }: CheckUpdateOptions & DataDirFlags) {
+				const code = await withDb(this.io, dataDir, "check command", (db) => {
+					checkUpdate(db, getSiteId(db), options);
+					return 0;
+				});
+				exitWith(this, code);
+			},
+		}),
+		run: buildCommand({
+			docs: { brief: "Test-run a check on the running daemon" },
+			parameters: {
+				flags: {
+					fire: optionalBooleanFlag(
+						"Run for real: advance the cursor and wake the task if it fires",
+					),
+					url: stringFlag("Local bound web URL (default http://localhost:3001)", "url"),
+					dataDir: dataDirFlag,
+				},
+				positional: optionalPositional("name", "Check name"),
+			},
+			async func(
+				this: CliContext,
+				{ dataDir, fire, url }: { fire?: boolean; url?: string } & DataDirFlags,
+				name?: string,
+			) {
+				if (!name) {
+					this.io.error("Usage: boundctl check run <name> [--fire] [--url <url>]");
+					return exitWith(this, 1);
+				}
+				const code = await withDb(this.io, dataDir, "check command", async (db) => {
+					await checkRun(db, name, { fire, url });
+					return 0;
+				});
+				exitWith(this, code);
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({ dataDir: dataDirFlag }, (io) => {
+			io.error(FAMILY_USAGE.check);
+		}),
+	},
+});
+
+// ---------------------------------------------------------------------------
 // task
 // ---------------------------------------------------------------------------
 
@@ -1161,6 +1315,7 @@ const app = buildApplication<CliContext>(
 			skill: skillRoutes,
 			memory: memoryRoutes,
 			webhook: webhookRoutes,
+			check: checkRoutes,
 			task: taskRoutes,
 			db: dbRoutes,
 			rollout: rolloutRoutes,

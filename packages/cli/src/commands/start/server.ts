@@ -37,6 +37,7 @@ import {
 	findAgentById,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
+	findCheckById,
 	findFreshPlatformHost,
 	findLatestTaskSettingsForThread,
 	findThreadAgentIdById,
@@ -56,6 +57,8 @@ import {
 import type { ModelRouter } from "@bound/llm";
 import type { PlatformMcpRegistry, PlatformRegisteredTool } from "@bound/platforms";
 import {
+	type CheckExec,
+	CheckRunner,
 	type ConnectorToolContext,
 	getConnectorHandle,
 	isSubscriptionRejected,
@@ -63,7 +66,7 @@ import {
 	PlatformMcpRegistry as PlatformMcpRegistryClass,
 	RssPoller,
 } from "@bound/platforms";
-import type { ClusterFsResult } from "@bound/sandbox";
+import { type ClusterFsResult, loopContextStorage, type UnkernelExecutor } from "@bound/sandbox";
 import type {
 	KeyringConfig,
 	Logger,
@@ -462,6 +465,12 @@ export interface ServerDeps {
 		/** Period of the cache-warming poke driver. Default WARM_POKE_SCAN_INTERVAL_MS. */
 		warmPokeScanIntervalMs?: number;
 	};
+	/**
+	 * The unkernel sandbox executor scheduled pre-checks (#473) run in. Null or
+	 * absent on a host without a sandbox: checks still register, and each run
+	 * records an infrastructure error instead of executing.
+	 */
+	sandboxExecutor?: UnkernelExecutor | null;
 }
 
 export async function initServer(deps: ServerDeps): Promise<ServerResult> {
@@ -489,7 +498,18 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		forceSyncReconnect,
 		refreshModelsDev,
 		oauthProviders,
+		sandboxExecutor,
 	} = deps;
+
+	// Scheduled pre-check runner (#473). Constructed up front so the web API's
+	// manual test-run shares the leader loop's per-check overlap guard.
+	const checkRunner = new CheckRunner({
+		db: appContext.db,
+		siteId: appContext.siteId,
+		exec: sandboxExecutor ? createCheckExec(sandboxExecutor) : null,
+		eventBus: appContext.eventBus,
+		logger: appContext.logger,
+	});
 
 	// Wire the factory into the relay processor so process relays run with full sandbox + tools.
 	relayProcessor.setAgentLoopFactory(agentLoopFactory);
@@ -607,6 +627,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			...(forceSyncReconnect && { forceSyncReconnect }),
 			...(refreshModelsDev && { refreshModelsDev }),
 			...(oauthProviders && { oauthProviders }),
+			runCheck: async (id: string, options: { dryRun: boolean }) => {
+				const check = findCheckById(appContext.db, id);
+				return check ? checkRunner.runCheck(check, options) : null;
+			},
 			handleMessageTracker,
 			clusterFs: clusterFsObj?.fs ?? null,
 			modelRouter,
@@ -1752,6 +1776,38 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		process.on("SIGTERM", stopRss);
 	}
 
+	// Scheduled pre-check runner (#473) — zero-LLM probes on a cadence. Own
+	// leader election (platform_leader:check) so each check runs once per slot
+	// cluster-wide; cadence anchor and on_change cursor live on the synced
+	// checks row. A fired check lands as a passive `check_intake` durable work
+	// row and rides connector:event → scheduler → buildEventWakeupContent.
+	{
+		const checkLeaderElection = new PlatformLeaderElection(
+			{
+				platform: "check",
+				connect: () => checkRunner.connect(),
+				disconnect: () => checkRunner.disconnect(),
+			},
+			{
+				platform: "check",
+				allowed_users: [],
+				leadership: "auto",
+				failover_threshold_ms: 30_000,
+			},
+			appContext.db,
+			appContext.siteId,
+			undefined,
+			appContext.logger,
+		);
+		await checkLeaderElection.start();
+		appContext.logger.info("[check] Runner leader election started");
+		const stopChecks = () => checkLeaderElection.stop();
+		leaderElectionStops.push(stopChecks);
+		process.on("exit", stopChecks);
+		process.on("SIGINT", stopChecks);
+		process.on("SIGTERM", stopChecks);
+	}
+
 	return {
 		webServer,
 		syncServer,
@@ -1762,5 +1818,23 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		stopLeaderElections,
 		stopScanIntervals,
 		wsTransportHolder,
+	};
+}
+
+/**
+ * Adapts the unkernel executor to the check runner's exec contract. Runs inside
+ * loopContextStorage so bridged MCP commands see the check's delivery thread.
+ */
+function createCheckExec(executor: UnkernelExecutor): CheckExec {
+	return async (command, { timeoutMs, threadId }) => {
+		const result = await loopContextStorage.run({ threadId }, () =>
+			executor.exec(command, { timeoutMs }),
+		);
+		return {
+			stdout: result.stdout,
+			stderr: result.stderr,
+			exitCode: result.exitCode,
+			timedOut: result.timedOut,
+		};
 	};
 }

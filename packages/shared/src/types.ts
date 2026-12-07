@@ -47,6 +47,7 @@ export type SyncedTableName =
 	| "connector_handles"
 	| "webhooks"
 	| "rss_feeds"
+	| "checks"
 	| "client_sessions"
 	| "mcp_auth_challenges"
 	| "model_routing_rules"
@@ -204,6 +205,65 @@ export interface RssFeed extends SoftDeletable {
 
 /** Cap on the seen_guids dedup window persisted per feed. */
 export const RSS_SEEN_GUIDS_CAP = 500;
+
+/**
+ * When a scheduled pre-check wakes its event task:
+ * - `on_nonzero`: the command exited non-zero (or timed out).
+ * - `on_change`: stdout's hash differs from the stored cursor. The first run
+ *   seeds the cursor without waking.
+ * - `on_nonempty`: stdout is non-empty after trimming whitespace.
+ */
+export type CheckTriggerMode = "on_nonzero" | "on_change" | "on_nonempty";
+
+export const CHECK_TRIGGER_MODES: readonly CheckTriggerMode[] = [
+	"on_nonzero",
+	"on_change",
+	"on_nonempty",
+];
+
+/** Floor on per-check cadence — a check is a sandbox boot, not a busy-loop. */
+export const MIN_CHECK_INTERVAL_SECONDS = 60;
+export const DEFAULT_CHECK_INTERVAL_SECONDS = 300;
+export const DEFAULT_CHECK_TIMEOUT_SECONDS = 60;
+export const MAX_CHECK_TIMEOUT_SECONDS = 600;
+
+/**
+ * A zero-LLM scheduled pre-check bound to a thread + event task, mirroring the
+ * RSS feed three-row pattern (check row + delivery thread + `event` task with
+ * `trigger_spec: check:<name>`). The leader-gated check runner executes
+ * `command` in the unkernel sandbox on its cadence and only writes a passive
+ * `check_intake` durable-work row (and emits `connector:event`) when the
+ * trigger mode fires, so a quiet check costs no inference.
+ */
+export interface Check extends SoftDeletable {
+	id: string;
+	name: string;
+	description: string | null;
+	/** Shell command run in the unkernel sandbox guest. */
+	command: string;
+	/** Run cadence in seconds (runner enforces MIN_CHECK_INTERVAL_SECONDS). */
+	interval_seconds: number;
+	/** Per-run wall-clock limit in seconds. */
+	timeout_seconds: number;
+	trigger_mode: CheckTriggerMode;
+	/**
+	 * sha256 of the last observed stdout. The durable `on_change` cursor: it
+	 * lives on the synced row so a failed-over leader compares against the same
+	 * baseline instead of re-seeding or re-firing. Null means "never ran".
+	 */
+	last_output_hash: string | null;
+	/** ISO time of the last completed run; also the cluster-wide cadence anchor. */
+	last_run_at: string | null;
+	last_exit_code: number | null;
+	/** Sandbox/infrastructure failure from the last run (not a command failure). */
+	last_error: string | null;
+	/** ISO time the check last woke its task. */
+	last_fired_at: string | null;
+	task_id: string;
+	thread_id: string;
+	created_at: string;
+	modified_at: string;
+}
 
 export type SignatureFormat = "github" | "stripe" | "slack" | "raw" | "none";
 
@@ -573,6 +633,7 @@ export interface SyncedTableRowMap {
 	connector_handles: ConnectorHandleRow;
 	webhooks: Webhook;
 	rss_feeds: RssFeed;
+	checks: Check;
 	client_sessions: ClientSession;
 	mcp_auth_challenges: McpAuthChallenge;
 	model_routing_rules: ModelRoutingRuleRow;
@@ -697,6 +758,7 @@ export const TABLE_REDUCER_MAP: Record<SyncedTableName, ReducerType> = {
 	connector_handles: "lww",
 	webhooks: "lww",
 	rss_feeds: "lww",
+	checks: "lww",
 	client_sessions: "lww",
 	mcp_auth_challenges: "lww",
 	model_routing_rules: "lww",
@@ -860,6 +922,13 @@ export const RELAY_KIND_REGISTRY = {
 	// both the webhook HTTP envelope and the platform-MCP `intake` schema.
 	rss_intake: { dispatch: "passive" },
 
+	// `check_intake` carries one fired scheduled pre-check result written by
+	// the leader-gated check runner (@bound/platforms check-runner.ts). Same
+	// passive ownership contract as `rss_intake`: the scheduler's event-task
+	// wakeup path folds + drains it. Payload is the runner's result envelope
+	// {check, command, trigger_mode, exit_code, timed_out, stdout, stderr, ...}.
+	check_intake: { dispatch: "passive" },
+
 	// `advisory_event` carries one advisory transition (#343) delivered to a
 	// waiting `advisory:*` event task on its home host. Same passive ownership
 	// contract as the other intake kinds: the scheduler's event-task wakeup
@@ -931,6 +1000,7 @@ export const PASSIVE_INTAKE_KINDS = [
 	"webhook_intake",
 	"connector_intake",
 	"rss_intake",
+	"check_intake",
 	"advisory_event",
 ] as const satisfies readonly RelayPassiveKind[];
 

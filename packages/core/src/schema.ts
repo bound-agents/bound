@@ -795,6 +795,41 @@ export function applySchema(db: Database): void {
 		ON rss_feeds(name) WHERE deleted = 0
 	`);
 
+	// checks (synced) — zero-LLM scheduled pre-checks that trigger agent tasks.
+	// Same three-row pattern as rss_feeds (check row + delivery thread + event
+	// task with trigger_spec `check:<name>`). The leader-gated check runner in
+	// @bound/platforms runs `command` in the unkernel sandbox on its cadence and
+	// writes a passive `check_intake` durable-work row only when `trigger_mode`
+	// fires. `last_run_at` is the cluster-wide cadence anchor and
+	// `last_output_hash` the on_change cursor; both live on the synced row so a
+	// failed-over leader neither double-runs a slot nor re-seeds.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS checks (
+			id               TEXT PRIMARY KEY,
+			name             TEXT NOT NULL,
+			description      TEXT,
+			command          TEXT NOT NULL,
+			interval_seconds INTEGER NOT NULL DEFAULT 300,
+			timeout_seconds  INTEGER NOT NULL DEFAULT 60,
+			trigger_mode     TEXT NOT NULL DEFAULT 'on_nonzero',
+			last_output_hash TEXT,
+			last_run_at      TEXT,
+			last_exit_code   INTEGER,
+			last_error       TEXT,
+			last_fired_at    TEXT,
+			task_id          TEXT NOT NULL,
+			thread_id        TEXT NOT NULL,
+			created_at       TEXT NOT NULL,
+			deleted          INTEGER NOT NULL DEFAULT 0,
+			modified_at      TEXT NOT NULL
+		) STRICT
+	`);
+
+	db.run(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_checks_name
+		ON checks(name) WHERE deleted = 0
+	`);
+
 	// client_sessions (synced) — tracks which host holds the live WS
 	// connection (boundless / external BoundClient) subscribed to a thread, so
 	// notify/introspect wakeups can be routed to the host that can actually

@@ -130,7 +130,7 @@ function renderAdvisoryEventBody(rawPayload: string): string {
  * happen to share a thread_id.
  *
  * The read is scoped to the passive intake kinds (webhook_intake,
- * connector_intake, rss_intake, advisory_event) owned by this consumer. Rows of other
+ * connector_intake, rss_intake, check_intake, advisory_event) owned by this consumer. Rows of other
  * intake-shaped kinds sharing a `ref_id` have non-interchangeable payload
  * schemas and must not be folded in as event envelopes.
  *

@@ -1,5 +1,12 @@
 // MCP-based platform connector exports
 
+export type {
+	CheckExec,
+	CheckExecResult,
+	CheckRunnerDeps,
+	CheckRunResult,
+} from "./check-runner.js";
+export { CheckRunner } from "./check-runner.js";
 export type { ConnectorHandleCreateParams, ConnectorHandleRecord } from "./connector-handle.js";
 export {
 	createConnectorHandle,

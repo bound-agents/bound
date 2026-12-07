@@ -276,6 +276,7 @@ const SNAPSHOT_TABLE_ORDER = [
 	"connector_handles",
 	"webhooks",
 	"rss_feeds",
+	"checks",
 	"client_sessions",
 	"mcp_auth_challenges",
 	"model_routing_rules",

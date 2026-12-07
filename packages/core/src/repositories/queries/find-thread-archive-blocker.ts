@@ -5,12 +5,14 @@ import { getOne, queryBuilder } from "../../query-builder";
  * A live owner that prevents a thread from being archived:
  * - `webhook`: a live `webhooks` row whose `thread_id` points at the thread
  * - `rss`: a live `rss_feeds` row whose `thread_id` points at the thread
+ * - `check`: a live `checks` row whose `thread_id` points at the thread
  * - `connector`: a live `connector_handles` row whose backing task points at the thread
  * - `task`: a live non-terminal `tasks` row (`pending` | `claimed` | `running`) bound to the thread
  */
 export type ThreadArchiveBlocker =
 	| { kind: "webhook"; label: string }
 	| { kind: "rss"; label: string }
+	| { kind: "check"; label: string }
 	| { kind: "connector"; label: string }
 	| { kind: "task"; label: string };
 
@@ -55,6 +57,16 @@ export function findThreadArchiveBlocker(
 			.where("deleted", "=", 0),
 	);
 	if (rssFeed) return { kind: "rss", label: rssFeed.name };
+
+	const check = getOne(
+		db,
+		queryBuilder
+			.selectFrom("checks")
+			.select("name")
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", 0),
+	);
+	if (check) return { kind: "check", label: check.name };
 
 	const connector = getOne(
 		db,

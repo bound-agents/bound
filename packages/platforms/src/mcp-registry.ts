@@ -140,7 +140,8 @@ function platformMetricName(name: string): string {
 	return name === "discord" ||
 		name === "discord-interaction" ||
 		name === "rss" ||
-		name === "telegram"
+		name === "telegram" ||
+		name === "check"
 		? name
 		: "other";
 }

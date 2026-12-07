@@ -12,7 +12,7 @@ const leadershipConnectDuration = histogram("bound.platform.leadership.connect.d
 	unit: "ms",
 });
 
-const KNOWN_PLATFORM_METRIC_NAMES = new Set(["discord", "discord-interaction", "rss"]);
+const KNOWN_PLATFORM_METRIC_NAMES = new Set(["discord", "discord-interaction", "rss", "check"]);
 
 export function platformMetricName(platform: string): string {
 	return KNOWN_PLATFORM_METRIC_NAMES.has(platform) ? platform : "other";
