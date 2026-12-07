@@ -208,12 +208,13 @@ The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependenci
      mv "$tmp" "$BOUND_ROLLOUT_OUTCOME_FILE"
    }
 
-   if ! docker pull "$IMAGE"; then
-     write_outcome false "docker pull failed for $IMAGE"
+   # Build the derived rollout image (pulling the new base tag) and recreate the container.
+   if ! BOUND_VERSION="$BOUND_ROLLOUT_VERSION" docker compose -f "$COMPOSE_FILE" build --pull bound; then
+     write_outcome false "docker compose build failed for $IMAGE"
      exit 0
    fi
 
-   if ! BOUND_VERSION="$BOUND_ROLLOUT_VERSION" docker compose -f "$COMPOSE_FILE" up -d --build --no-deps bound; then
+   if ! BOUND_VERSION="$BOUND_ROLLOUT_VERSION" docker compose -f "$COMPOSE_FILE" up -d --no-deps bound; then
      write_outcome false "docker compose up failed"
      exit 0
    fi
@@ -238,7 +239,7 @@ The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependenci
    write_outcome false "new container failed healthcheck"
    ```
 
-3. Update the `bound` service in `/srv/bound/compose.yml` to build `Dockerfile.rollout`, mount the Docker socket, and set `BOUND_ROLLOUT_HOOK`:
+3. Find the host's Docker socket GID (`stat -c '%g' /var/run/docker.sock`) and update the `bound` service in `/srv/bound/compose.yml` to build `Dockerfile.rollout`, add that GID via `group_add` so the non-root `bound` user (UID `1001`) can talk to `/var/run/docker.sock`, mount the socket, and set `BOUND_ROLLOUT_HOOK`:
 
    ```yaml
    services:
@@ -249,6 +250,9 @@ The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependenci
          args:
            BOUND_VERSION: ${BOUND_VERSION:-latest}
        image: bound-rollout:${BOUND_VERSION:-latest}
+       group_add:
+         # Replace with the GID from: stat -c '%g' /var/run/docker.sock
+         - "${DOCKER_GID:?Set DOCKER_GID to the docker socket GID}"
        environment:
          BOUND_ROLLOUT_HOOK: >-
            docker run -d --rm
