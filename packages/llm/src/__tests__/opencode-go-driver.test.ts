@@ -197,3 +197,52 @@ describe("OpenCodeGoDriver tool-result media", () => {
 		expect(JSON.stringify(body)).not.toContain(imageData);
 	});
 });
+
+describe("OpenCodeGoDriver usage-limit retries", () => {
+	// Bound's own retry/failover/parking owns retries; the AI SDK must not burn
+	// extra attempts on a non-transient weekly cap ("Failed after 3 attempts").
+	const surfaces = [
+		{ model: "glm-test", protocol: undefined },
+		{ model: "qwen-test", protocol: undefined },
+		{ model: "gpt-test", protocol: "responses" as const },
+	];
+	for (const { model, protocol } of surfaces) {
+		it(`issues exactly one HTTP attempt on a 429 weekly usage limit (${model}${protocol ? `, ${protocol}` : ""})`, async () => {
+			let attempts = 0;
+			const driver = new OpenCodeGoDriver({
+				apiKey: "test-key",
+				model,
+				...(protocol && { protocol }),
+				contextWindow: 128_000,
+				baseUrl: "https://example.test/v1",
+				fetch: async () => {
+					attempts++;
+					return new Response(
+						JSON.stringify({
+							error: {
+								type: "rate_limit_error",
+								message: "OpenCode Go usage limit reached (weekly, resets in 1d 1h).",
+							},
+						}),
+						{ status: 429, headers: { "content-type": "application/json" } },
+					);
+				},
+			});
+
+			let thrown: unknown;
+			try {
+				await drain(
+					driver.chat({
+						threadId: "thread-429",
+						messages: [{ role: "user", content: "hello" }],
+					}),
+				);
+			} catch (err) {
+				thrown = err;
+			}
+			expect(thrown).toBeDefined();
+			expect(String(thrown)).not.toContain("Failed after");
+			expect(attempts).toBe(1);
+		});
+	}
+});

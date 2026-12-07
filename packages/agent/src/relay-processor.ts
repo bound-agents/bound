@@ -2741,7 +2741,11 @@ export class RelayProcessor {
 				error: err instanceof Error ? err.message : String(err),
 				statusCode: err instanceof LLMError ? err.statusCode : undefined,
 			});
-			this.writeResponse(entry, "error", JSON.stringify({ error: String(err), retriable: true }));
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: String(err), retriable: true, ...llmErrorRelayMetadata(err) }),
+			);
 			try {
 				recordRelayCycle(this.db, {
 					direction: "inbound",
@@ -3006,4 +3010,36 @@ export class RelayProcessor {
 			messagesCreated: result.messagesCreated,
 		};
 	}
+}
+
+/**
+ * Typed LLMError metadata carried on a relayed inference error so the
+ * requester can rebuild an LLMError: without it, rate-limit classification
+ * and auto-parking on the requesting host lose `statusCode` / `resetsAt`.
+ * Only finite numbers and non-empty strings are copied.
+ */
+export function llmErrorRelayMetadata(err: unknown): {
+	provider?: string;
+	status_code?: number;
+	retry_after_ms?: number;
+	resets_at?: number;
+} {
+	if (typeof err !== "object" || err === null) return {};
+	const source = err as {
+		provider?: unknown;
+		statusCode?: unknown;
+		retryAfterMs?: unknown;
+		resetsAt?: unknown;
+	};
+	const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+	const meta: ReturnType<typeof llmErrorRelayMetadata> = {};
+	if (typeof source.provider === "string" && source.provider.length > 0) {
+		meta.provider = source.provider;
+	}
+	if (finite(source.statusCode) && Number.isInteger(source.statusCode)) {
+		meta.status_code = source.statusCode;
+	}
+	if (finite(source.retryAfterMs)) meta.retry_after_ms = source.retryAfterMs;
+	if (finite(source.resetsAt)) meta.resets_at = source.resetsAt;
+	return meta;
 }

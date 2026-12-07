@@ -5,7 +5,12 @@ import {
 	claimDurableWorkByIds,
 	readDurableResponsesByStreamId,
 } from "@bound/core";
-import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@bound/llm";
+import {
+	type InferenceRequestPayload,
+	LLMError,
+	type StreamChunk,
+	type StreamChunkPayload,
+} from "@bound/llm";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import {
 	errorPayloadSchema,
@@ -107,7 +112,7 @@ interface ScanOutput {
 	activity: boolean;
 	traceConsumed: boolean;
 	done: boolean;
-	error: string | null;
+	error: Error | null;
 }
 
 /**
@@ -117,11 +122,42 @@ interface ScanOutput {
  * consumer has already gone away this inner observable is never subscribed, so
  * an undelivered error is never acknowledged.
  */
-function errorThenSettle(message: string, settles: Array<() => void>): Observable<never> {
+function errorThenSettle(error: Error, settles: Array<() => void>): Observable<never> {
 	return new Observable<never>((subscriber) => {
-		subscriber.error(new Error(message));
+		subscriber.error(error);
 		for (const settle of settles) settle();
 	});
+}
+
+/**
+ * Rebuild the executor's error from a relayed error payload. When the executor
+ * attached typed provider metadata, reconstruct an LLMError so rate-limit
+ * classification and auto-parking see the original `statusCode` / `resetsAt`
+ * (absolute epoch-ms, used as-is). Peers that send no metadata yield a plain
+ * Error, as before.
+ */
+export function remoteInferenceError(payload: {
+	error?: string;
+	provider?: string;
+	status_code?: number;
+	retry_after_ms?: number;
+	resets_at?: number;
+}): Error {
+	const message = payload.error || "Remote inference error";
+	const hasMetadata =
+		payload.provider !== undefined ||
+		payload.status_code !== undefined ||
+		payload.retry_after_ms !== undefined ||
+		payload.resets_at !== undefined;
+	if (!hasMetadata) return new Error(message);
+	return new LLMError(
+		message,
+		payload.provider ?? "remote",
+		payload.status_code,
+		undefined,
+		payload.retry_after_ms,
+		payload.resets_at,
+	);
 }
 
 /** Re-export a claimed trace_data payload; unparseable payloads are retired unexported. */
@@ -248,8 +284,8 @@ function createStreamReducer(
 			// only after that emission (queued into settlesToRun, run post-emission).
 			next.settlesToRun.push(errorEntry.settle);
 			next.error = !errResult.ok
-				? `Remote inference error: ${errorEntry.payload}`
-				: (errResult.value.error ?? "Remote inference error");
+				? new Error(`Remote inference error: ${errorEntry.payload}`)
+				: remoteInferenceError(errResult.value);
 			return next;
 		}
 

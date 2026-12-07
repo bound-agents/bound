@@ -274,6 +274,9 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 								...(params.temperature !== undefined && { temperature: params.temperature }),
 								headers,
 								abortSignal: params.signal,
+								// Bound owns retry/failover/parking; SDK retries would burn attempts
+								// on non-transient usage caps ("Failed after 3 attempts" on a weekly cap).
+								maxRetries: 0,
 							}).fullStream,
 						map: { estimateInputFromMessages: params.messages },
 					}),
@@ -315,6 +318,9 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 										}),
 										headers,
 										abortSignal: params.signal,
+										// Bound owns retry/failover/parking; SDK retries would burn attempts
+										// on non-transient usage caps ("Failed after 3 attempts" on a weekly cap).
+										maxRetries: 0,
 										providerOptions: {
 											openai: {
 												store: false,
@@ -373,6 +379,9 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 							...(params.temperature !== undefined && { temperature: params.temperature }),
 							headers,
 							abortSignal: params.signal,
+							// Bound owns retry/failover/parking; SDK retries would burn attempts
+							// on non-transient usage caps ("Failed after 3 attempts" on a weekly cap).
+							maxRetries: 0,
 						}).fullStream,
 					map: { estimateInputFromMessages: params.messages, vendor: "openai" },
 				}),

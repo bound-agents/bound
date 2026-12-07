@@ -369,6 +369,15 @@ export const errorPayloadSchema = z.object({
 	// Defaults to undefined/false — full timeouts and target-side errors leave
 	// it unset because the target may have started executing before the failure.
 	definitely_not_executed: z.boolean().optional(),
+	// Typed provider-error metadata for relayed inference failures, mirrored
+	// from the executor's LLMError so the requester can classify and park on
+	// it. `resets_at` is the absolute epoch-ms the executor already resolved;
+	// it is never re-derived from a relative duration after transit. All
+	// optional: peers that omit them yield a plain Error on the requester.
+	provider: z.string().optional(),
+	status_code: z.number().int().optional(),
+	retry_after_ms: z.number().optional(),
+	resets_at: z.number().optional(),
 });
 
 export const streamChunkPayloadSchema = z.object({
