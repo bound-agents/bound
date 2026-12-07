@@ -139,17 +139,12 @@ describe("warm-compaction", () => {
 		});
 	});
 
-	// Warm-path in-place equivalent of cold-path Stage 1.7 compaction. When
-	// the warm-path budget gate fires, we compact the cached storedMessages
-	// instead of clearing the cache and cold-rebuilding from scratch. This
-	// preserves the byte-prefix the provider has cached, so the next turn
-	// can hit cache_read at the LLM layer instead of paying for a fresh
-	// cache_write.
-	//
-	// Cold-path Stage 1.7 operates on Message[] (DB rows with .id); the
-	// warm path stores LLMMessage[] which has no .id. The stub references
-	// the tool_use_id (which IS on LLMMessage) so the agent can still
-	// retrieve full content via `query` against the messages table.
+	// Warm-path in-place history compaction. When the warm-path budget gate fires,
+	// we compact the cached storedMessages before clearing the cache and
+	// cold-rebuilding from scratch. Warm storage is LLMMessage[] (no .id field);
+	// stubs reference the exact source row id from source-locator.ts (or fall
+	// back to a thread-scoped tool_name listing) so the agent can recover full
+	// content via `query`.
 	describe("compactStoredMessagesInPlace", () => {
 		const COLD_COMPACTION_THRESHOLD = 500;
 
@@ -274,9 +269,8 @@ describe("warm-compaction", () => {
 		}, 15000);
 
 		it("strips thinking from tool_call only when the post-compaction estimate exceeds the threshold", () => {
-			// Same budget-driven gating as cold-path Stage 1.7. Below
-			// threshold, thinking blocks are preserved (model reasoning
-			// chain is informative to the agent).
+			// Budget-driven gating: below threshold, thinking blocks are preserved
+			// (model reasoning chain is informative to the agent).
 			const thinkingContent = JSON.stringify([
 				{ type: "thinking", thinking: "deep reasoning" },
 				{ type: "tool_use", id: "call_x", name: "bash", input: {} },

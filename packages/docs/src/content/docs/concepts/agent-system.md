@@ -47,6 +47,35 @@ Which tools a turn receives depends on its interface, thread context, connected 
 and capability boundaries. See [Agent tools](/bound/reference/agent-tools/) for tool names,
 actions, and parameters.
 
+## Context assembly and history telescoping
+
+Every turn prepares a prompt that fits the selected model's context window while keeping full
+conversation history stored in Bound's database.
+
+When a thread fits within its token target, Bound sends the stored conversation intact. When a
+long thread exceeds that target, Bound telescopes history across three levels of detail:
+
+- **Recent turns** stay at full resolution so the active task keeps its exact context.
+- **Middle history** folds older tool activity into compact action summaries that carry short
+  locators back to the stored records.
+- **Ancient history** replaces the oldest turns with a dropped-range marker and an asynchronously
+  updated rolling summary labeled with its coverage state (absent, current, stale, partial, or
+  failed).
+
+Rolling summaries and folded lines are lossy orientation aids. When the agent needs exact wording
+or output from earlier in a thread, it recovers the retained record page by page through the
+read-only `query` tool using the routes embedded in markers and stubs. Large tool outputs stored
+outside the main message log remain recoverable while their backing file exists; if that file
+was deleted or never persisted, the prompt marks the output unavailable so the agent knows to
+re-run the tool.
+
+Between consecutive turns in the same main-agent thread, Bound can reuse in-process assembled
+context and append only new messages when the active tools, identity, and model capabilities stay
+unchanged. Under budget pressure on a warm turn, Bound may replace older inline tool results with
+recovery stubs before falling back to a full rebuild. Upstream provider prompt caching operates
+separately from this in-process reuse; Bound keeps stable prompt prefixes intact to support cache
+hits, while retention and eviction depend on the model provider.
+
 ## Scheduled and event-driven turns
 
 Recurring, deferred, and event-driven tasks all trigger the same agent loop. Once triggered,

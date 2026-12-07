@@ -8,7 +8,7 @@ This document describes the `@bound/agent` package — the runtime core of Bound
 
 1. [Agent Loop State Machine](#agent-loop-state-machine)
 2. [Context Assembly Pipeline](#context-assembly-pipeline)
-3. [Prompt Cache Path (warm / cold)](#prompt-cache-path-warm--cold)
+3. [In-Process Turn State and Provider Prompt Caching (warm / cold)](#in-process-turn-state-and-provider-prompt-caching-warm--cold)
 4. [Built-in Commands](#built-in-commands)
 5. [Scheduler](#scheduler)
 6. [MCP Bridge](#mcp-bridge)
@@ -170,173 +170,248 @@ First consumer: the `aux` tool's `invoke` action (`packages/agent/src/tools/auxi
 
 ## Context Assembly Pipeline
 
-`assembleContext(params: ContextParams): ContextAssemblyResult` is a synchronous function that builds the full message array to be sent to the LLM, returning `{ messages, debug, systemSuffix? }`. It runs in 8 stages described in spec §13.1.
+`assembleContext(params: ContextParams): ContextAssemblyResult` is a synchronous, pure function of `(DB, AssemblyContext)` (invariant #24) that builds the cold-path payload sent to the LLM, returning `{ messages, systemPrompt, debug, volatileTokenEstimate? }`.
+
+### The Context Telescope Model
+
+Bound separates four distinct concepts that a long conversation cannot safely conflate:
+
+1. **Stored sources** — persisted rows in `messages` (soft-deleted rows excluded) and offloaded tool payloads in `files` (`/home/user/.tool-results/...`). Context assembly never mutates persisted rows.
+2. **Currently presented detail** — the assembled `systemPrompt` and `messages` actually sent to the model on this turn.
+3. **Lossy representations** — mechanical middle-tier action folds (`tool-cycle-fold.ts`), warm-path in-place tool-result stubs (`warm-compaction.ts`), purge stubs, capability substitutions (`[Image: ...]`), and the asynchronously generated rolling thread summary (`threads.summary`).
+4. **Supported recovery** — explicit, bounded, read-only SQL routes (`query` with `json_quote(substr(content, 1, 4000))`) embedded in markers, digest headers, and warm stubs so the agent can recover exact retained bytes page by page — or receive an explicit unavailable notice when an offloaded file was deleted or never persisted.
 
 ```typescript
 interface ContextParams {
-  db:              Database;
-  threadId:        string;
-  taskId?:         string;
-  userId:          string;
-  currentModel?:   string;
-  contextWindow?:  number;                    // token budget (default: 8000)
-  noHistory?:      boolean;                   // skip message retrieval (default: false)
-  hostName?:       string;
-  siteId?:         string;
-  relayInfo?: {                               // injected when inference relays to a remote host
+  db:                         Database;
+  threadId:                   string;
+  taskId?:                    string;
+  taskType?:                  string;
+  userId:                     string;
+  currentModel?:              string;
+  contextWindow?:             number;                // default: 8000 (loop overrides from backend max_context)
+  noHistory?:                 boolean;               // skip full history load (default: false)
+  hostName?:                  string;
+  siteId?:                    string;
+  topologyRole?:              "hub" | "spoke";
+  relayInfo?: {
     remoteHost: string;
     localHost:  string;
     model:      string;
     provider:   string;
   };
-  platformContext?: {                         // suppresses auto-deliver for platform relay loops
-    platform:   string;
-    toolNames?: string[];                     // tools the agent should call to send messages
-  };
-  targetCapabilities?: BackendCapabilities;   // enables in-place content block substitution
+  targetCapabilities?:        BackendCapabilities;   // enables Stage 5b content substitution
+  toolTokenEstimate?:         number;
+  systemPromptSuffix?:        string;
+  systemPromptAddition?:      string;
+  frozenSessionPrompt?:       string;                // client-declared frozen blocks (<git-context>, <context-files>)
+  personaOverride?:           string;                // aux loop replaces main persona slot
+  platformInstructions?:      string;
+  commandRegistry?:           readonly CommandRegistryEntry[];
+  truncationTargetTokens?:    number;                // per-thread adaptive soft target
+  maxOutputTokens?:           number;                // used to derive default base target when truncationTargetTokens omitted
+  recentHardCeilingDeflator?: number;                // min(1, 1 / inflationEMA) scaling for physical recent ceiling
+  historyLoadCap?:            number;                // Stage 1 ceiling (default: MESSAGE_LOAD_HARD_CEILING = 100_000)
+  stableSubsectionCache?:     StableSubsectionCache;
+  clock?:                     AssemblyClock;         // sole "now" source (realTimeClock() or frozenClock(ms))
 }
 ```
 
-### Stage 1 — MESSAGE_RETRIEVAL
+### Pipeline Stages
 
-Fetches all messages for `threadId` from the `messages` table ordered by `created_at ASC`. If `noHistory` is `true`, this stage is skipped and the message list starts empty.
+Cold assembly executes these stages in fixed order:
 
-### Stage 2 — PURGE_SUBSTITUTION
+#### Stage 1 — MESSAGE_RETRIEVAL
 
-Scans the retrieved messages for rows whose `role` is `"purge"`. Each purge message's `content` is parsed as:
+Loads the newest live (`deleted = 0`) rows for `threadId` up to `historyLoadCap` (default `MESSAGE_LOAD_HARD_CEILING = 100_000`) via `listLiveMessageProjectionByThreadNewestFirst`, reverses them into chronological order, and filters out Yard client-dispatch bookkeeping rows (`isYardClientBookkeepingRow`).
 
-```json
-{ "target_ids": ["msg-id-1", "msg-id-2"], "summary": "..." }
+- **Load-cap omission accounting:** If the query hits `historyLoadCap`, `retrievalCapOmitted = max(0, countLiveMessagesByThread - rows.length)` is recorded in `debug.reduction.retrievalCapOmitted`. When `retrievalCapOmitted > 0`, a prompt-visible omission note with a paged `query` route is emitted even if Stage 7 does not tier history (and is folded into the ancient marker when Stage 7 does tier).
+- **`noHistory` mode:** Skips full history retrieval. When `taskId` is present, loads only live rows created at or after `task.claimed_at` (the current run's wakeup and synthetic tool pairs). `debug.reduction.reason` is `"no-history"`.
+
+#### Stage 1.5 — RETROACTIVE_RESULT_TRUNCATION and OFFLOAD_POINTER_RESOLUTION
+
+Scans loaded `tool_result` rows in memory (never modifying the DB):
+
+- Any `tool_result` exceeding `TOOL_RESULT_OFFLOAD_THRESHOLD` (50,000 chars) is replaced with a truncation notice carrying a paged exact-body SQL query (`SELECT json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE id = '<id>'`).
+- Any `tool_result` containing an offload pointer (`buildOffloadMessage`) is resolved against the synced `files` table via `resolveOffloadPointer(db, content)` (`packages/agent/src/offload-recovery.ts`):
+  - **Live `files` row (`deleted = 0`):** Keeps the pointer and appends a paged SQL recovery route over `files.content` (`SELECT length(content) AS chars, json_quote(substr(content, 1, 4000)) AS body_json FROM files WHERE path = '...' AND deleted = 0`) that works without sandbox hydration (e.g. after a restart).
+  - **Soft-deleted or missing `files` row:** Replaces the pointer with an explicit `[Tool result unavailable: ...]` notice stating whether the file was deleted or never persisted, so the model does not chase a dead sandbox path.
+
+*(Cold assembly performs no in-place Stage 1.7 tool-result stubbing; all cold history compression is owned by the Stage 7 telescope.)*
+
+#### Stage 2 — PURGE_SUBSTITUTION
+
+`substitutePurgedMessages` (`packages/agent/src/purge-substitution/`) scans for `role = "purge"` rows, expands targeted IDs symmetrically across tool-call/tool-result pairs so no orphan wire pairs are created, and replaces each purged group with a single provenance-prefixed `developer` summary stub. Malformed purge payloads are skipped gracefully.
+
+#### Stage 2.5 — NON-LLM ROLE HANDLING
+
+- Drops `purge` rows (already consumed by Stage 2) and any legacy/corrupt `system` rows (forbidden in `messages` per invariant #19).
+- Projects `alert` rows in place as `developer`-role messages prefixed with `[system alert] ` so errors rendered to humans are equally visible to the agent on the next turn.
+
+#### Stage 3 — TOOL_PAIR_SANITIZATION
+
+`sanitizeToolPairs` (`packages/agent/src/tool-pair-sanitize/`) runs two passes:
+
+1. **Reorder:** Hoists non-tool messages out from between a `tool_call` and its `tool_result`s so every tool pair is wire-adjacent.
+2. **Structural repair:** Synthesizes stub `tool_call`s for orphaned `tool_result`s and stub `tool_result`s for unclosed `tool_call`s.
+
+#### Stage 4 — MESSAGE_QUEUEING
+
+An implicit no-op telemetry marker (`stage.implicit: true`); messages persisted during an active tool-use window are handled by Stage 3 Pass 1 reordering.
+
+#### Stage 5 — ANNOTATION
+
+`annotateMessagesWithTokens` (`packages/agent/src/annotation/annotate.ts`) maps each sanitized row to an `LLMMessage` and returns aligned per-message token counts (`perMessageTokens`, avoiding redundant full-history re-tokenization) and `sourceIds`:
+
+- Wraps user messages in an immutable `<user-message [from="..."] [role="..."] [sent="..."]>` envelope derived solely from once-written row columns (`created_at`, `metadata.tz_offset`, `metadata.user_name`, `metadata.sender_role`) and `AssemblyClock`.
+- Injects up to `MODEL_SWITCH_CAP` (3) `developer` markers when `model_id` changes across turns.
+- Propagates `tool_use_id` from `tool_name` and parses JSON `ContentBlock[]` payloads.
+- Records each projected `LLMMessage` → `messages.id` mapping in the identity-keyed WeakMap registry (`packages/agent/src/source-locator.ts`) so downstream reducers (Stage 7 middle/ancient locators and warm compaction stubs) point to the exact persisted row.
+
+#### Stage 5b — CONTENT_SUBSTITUTION
+
+When `targetCapabilities` is set, `substituteUnsupportedBlocks` (`packages/agent/src/content-substitution/`) walks `annotated` **newest-to-oldest** with a single request-wide `InlineImageBudget`:
+
+- On backends without `vision`, replaces `image` blocks with `[Image: <description>]` text placeholders.
+- On `vision` backends, hydrates `file_ref` image sources from `files` into inline base64 up to the per-image and aggregate request-wide byte budget (newest images stay inline; older images degrade to placeholders once the budget is spent).
+- Always replaces `document` blocks with their `text_representation`.
+- Re-counts tokens only for rewritten messages and preserves source locators. Persisted `messages.content` rows are never altered.
+
+#### Stage 6 — ASSEMBLY and Stage 5.5 VOLATILE_ENRICHMENT
+
+Partitions assembled context into a **stable** `systemPrompt` string (passed via the provider `system` parameter) and a `messages` array containing no `system`-role entries:
+
+- **`systemPrompt` (`systemParts.join("\n\n")`):**
+  1. Static parts (`buildStaticSystemParts`): `ENVIRONMENT_PARAGRAPH`, `CONCURRENCY_PARAGRAPH`, persona (`cluster_config['persona']`, or `personaOverride` for aux loops), configured display name (`cluster_config['agent_name']`, main agent only), `## Orientation` (MCP bridge commands, Host Identity, Host Capabilities), and live `## Database Schema`.
+  2. Skill bodies: task-referenced active skill body (outside `noHistory` guard) and thread-pinned skill bodies (when `!noHistory`).
+  3. R-VC25 stable volatile subsection (`composeStableVolatileSubsection`, optionally served from `StableSubsectionCache`): `<working-knowledge>` (pinned + summary bodies), `<discoverable-archive>` (`detail`-tier titles), `<available_skills>`, and `<stable-context>` cluster model topology.
+  4. Optional `frozenSessionPrompt` (client-declared `<git-context>` and `<context-files>` blocks).
+  5. Optional model-resolved `systemPromptSuffix`.
+- **`messages`:**
+  1. Annotated history messages from Stage 5b.
+  2. One trailing `developer`-role message carrying the **varying** volatile half: `<identity>`, `Current Model`, `<working-knowledge-updates>`, `<live-state>` (cross-thread activity, task runs, file modifications, applied advisories, friction), R-VC27 turn-relevant memory titles, `platformInstructions`, and `systemPromptAddition`.
+
+```
+systemPrompt (provider `system` param):
+  [ static parts: env + concurrency + persona + display name + orientation + schema ]
+  [ skill bodies: task-referenced / thread-pinned ]
+  [ volatile stable subsection: working-knowledge + discoverable-archive + skills + models ]
+  [ session-frozen prompt ]      <- boundless git-context + context-files
+  [ systemPromptSuffix ]         <- model-resolved suffix
+
+messages (no `system`-role entries):
+  [ ... Stage 5b history messages (or Stage 7 ancient + middle + recent) ... ]
+  [ developer: varying volatile tail ]
 ```
 
-All IDs found in `target_ids` are collected into a `replacedIds` set. In stage 5, any message whose `id` is in this set is dropped from the assembled output. The purge message itself is also naturally excluded because its role is filtered during annotation.
+#### Stage 7 — BUDGET_VALIDATION and Tiered History Truncation
 
-The `purge` command (see [Built-in Commands](#built-in-commands)) is the mechanism for creating these purge rows.
+1. **Enrichment budget pressure:** If `contextWindow - nonHistoryTokens < 2000`, volatile enrichment is rebuilt with reduced caps (`budgetPressure: true`) before history sizing.
+2. **Budget gate:** Computes `totalTokens = history + volatileTail + systemPrompt + toolTokenEstimate`. Compares against `truncationTarget = min(truncationTargetTokens, effectiveBudget)`, where:
+   - `effectiveBudget = max(0, contextWindow - safetyMargin)` (`safetyMargin = max(512, floor(contextWindow * 0.02))`).
+   - `truncationTargetTokens` defaults to `computeBaseTruncationTarget(contextWindow, maxOutputTokens) = max(0, contextWindow - maxOutputTokens)` and is tightened per-thread by `resolveAdaptiveTruncationTarget` (dividing by the EMA of `actualTotalTokens / totalEstimated` over the last 10 valid turns, clamped so inflation < 1.0 never loosens the target).
+3. **Under target (`totalTokens <= truncationTarget`):** History is kept intact. If `retrievalCapOmitted > 0`, a `developer` load-cap note is prepended ahead of history. `debug.reduction` reports `reason: noHistory ? "no-history" : "under-target"`.
+4. **Over target (`totalTokens > truncationTarget`):** Detaches the trailing varying `developer` tail (re-appended after tiering so it always survives, while its tokens remain subtracted from `historyBudget`) and invokes `tieredHistoryTruncation` (`packages/agent/src/progressive-fidelity/tier-allocation.ts`) with ratios **RECENT 65% / MIDDLE 30% / ANCIENT 5%**:
+   - **RECENT (≈65%):** Backward-filled from the tail and anchored to the **latest user message** so inner-loop tool turns do not shift the ancient/middle boundary. Re-asserts a ≥ 2-message floor after wire-legal boundary adjustment. May exceed the soft `historyBudget` to preserve the user-turn anchor, but is clamped against the physical `recentHardCeiling = max(0, floor(physicalHistoryHeadroom * recentHardCeilingDeflator))` (targeting the soft 65% `recentBudget` when triggered so the shed tail can fold into MIDDLE). Prefers a wire-legal opener by backing off a leading `tool_result` while it still fits `recentHardCeiling`; otherwise keeps the opener and records `non-wire-legal-opener`.
+   - **MIDDLE (≈30%):** Deterministically folds `[0, recentSliceStart)` via `foldMessages` (`tool-cycle-fold.ts`) into compact action one-liners (`[tool] name(arg-hint) → <result summary>`, `[read] <path> lines A-B`, etc.) without LLM calls. Each `FoldedLine` tracks exact `sourceStart`, `sourceEnd`, and `groupStart`. Skipped roles (`developer`/`system`/`cache`) emit no placeholder and are counted in `middleSkipped`. Selection walks backward from the newest folded line within `remainingBudgetForMiddle = min(middleBudget, max(0, historyBudget - recentTokens))`, trims only at `groupStart` boundaries, renders the selected lines directly (no re-folding), and re-checks the rendered digest token count against `remainingBudgetForMiddle`. Requires at least `MIN_MIDDLE_LINES` (3) lines; otherwise degrades cleanly to ancient-only (`middle-below-min-lines`). Each rendered line carries `{m:<prefix>}` (or `{m:<first>}..{m:<last>}` for collapsed runs, `{synthetic}`, or `{injected}`). `[read]` lines explicitly note that re-reading returns the *current* file while the `{m:<prefix>}` locator retrieves the *historical* tool output.
+   - **ANCIENT (≈5%):** Emits a `developer` marker when `ancientDropped > 0 || middleFolded > 0 || olderOmitted > 0`. Reports the exact dropped count, `{m:<first>}..{m:<last>}` range, any `olderOmitted` load-cap rows, paged listing + exact-body `query` routes, and the thread's rolling summary labeled with `describeSummaryState(db, threadId).label`. Because the ancient marker is fixed text plus the summary (not clamped), exceeding 5% records `ancient-over-allocation`.
+   - **Permitted exceptions:** Every budget or wire-shape relaxation is reported explicitly in `debug.reduction.exceptions` (`recent-floor`, `recent-anchor-over-soft-budget`, `nonpositive-hard-ceiling`, `non-wire-legal-opener`, `middle-below-min-lines`, `ancient-over-allocation`).
+   - **Exact partition:** `ancientDropped + middleFolded + recentKept === historyMessages.length`, with `middleSkipped` accounting for skipped non-digest roles inside `[middleSliceStart, recentSliceStart)`.
 
-### Stage 3 — TOOL_PAIR_SANITIZATION
+#### Stage 8 — METRIC_RECORDING
 
-Ensures that every `tool_call` message has a corresponding `tool_result` and vice versa. The sanitizer walks messages sequentially using a state machine:
+No-op placeholder in assembly; actual token usage and inflation ratios are recorded by the agent loop after the LLM call completes.
 
-- A `tool_call` sets `inActiveTool = true`.
-- The next `tool_result` closes the pair and resets the flag.
-- If a `tool_result` arrives with `inActiveTool = false` (orphaned result), a synthetic `tool_call` is injected immediately before it.
-- If a non-tool message arrives while `inActiveTool` is true, a synthetic `tool_result` with the text `"Tool execution was interrupted"` is injected to close the open pair.
-- If the message list ends with an open pair, a synthetic `tool_result` with `"Tool execution completed"` is appended.
+### Rolling Summary Production and Coverage
 
-This ensures the LLM always receives valid, properly interleaved tool-use sequences regardless of how the database was written.
+Ancient-tier consumption depends on `threads.summary`, which is produced asynchronously by `extractSummaryAndMemories` (`packages/agent/src/summary-extraction.ts`) after `MainAgentLoop.afterRun()` completes and during bounded post-restart recovery (`selectThreadsNeedingSummary` / `runStartupSummaryRecovery` in `packages/cli/src/commands/start/inference.ts`):
 
-### Stage 4 — MESSAGE_QUEUEING
+- **Input-derived composite cursor:** Each successful run records `threads.summary_coverage` (JSON v1 `SummaryCoverage`) containing `throughCreatedAt` and `throughId` of the last live input row consumed, and mirrors `throughCreatedAt` into `threads.summary_through`. Because the cursor comes from the input rows rather than wall-clock time, rows persisted while summarization inference is in flight sort after `(throughCreatedAt, throughId)` and remain eligible for the next run. Deleted rows (`deleted = 1`) are excluded. Late-arriving synced rows whose `(created_at, id)` sorts below the cursor are not retroactively re-covered.
+- **Boundary-aware throttle and retries:** When a summary already exists, extraction skips assistant/tool-only deltas unless a new `user` or `developer` input boundary arrived — or the previous attempt failed (`status === "failed"` and `failures < MAX_SUMMARY_RETRIES`, default `3`).
+- **Filtering and input cap (`formatDeltaMessages`):** `user` and `assistant` rows are included in full; `tool_call` rows compress to `[tool_call: <name>]`; `tool_result` rows truncate to `TOOL_RESULT_TRUNCATE` (200 chars, counted in `toolPreviewRows`); `developer`/`system`/other plumbing rows are excluded (counted in `filteredRows`). Total formatted delta text is capped at `DELTA_MESSAGE_CAP` (15,000 chars) by dropping oldest whole messages from the front (counted in `cappedRows`).
+- **Model budgets and seed facts:** Rolling summary generation uses `max_tokens: 800` (targeting ~500-token first-person orientation notes). One-time seed fact extraction runs only when no `thread_<threadId>_fact_%` rows exist and `countLiveAssistantMessagesByThread > 0` (confabulation guard), using `max_tokens: 200` to store up to 3 `default`-tier `semantic_memory` rows.
+- **Failure preservation and concurrency ordering:** Empty responses or thrown errors preserve the existing `threads.summary` and cursor, increment `failures` in `summary_coverage` with `status: "failed"`, and return `{ ok: false, error }` (logged by `afterRun` and startup recovery). An older concurrent extraction whose `endCursor` is `<=` the currently stored successful cursor will not overwrite newer coverage.
+- **Startup recovery:** `selectThreadsNeedingSummary(db, limit = 10)` selects live threads with at least one live `assistant` row whose summary is absent, failed, or stale (a live `user` or `assistant` row has `created_at > summary_through`), ordered by priority `absent → failed → stale` and most recent activity.
+- **Coverage state surfaced to assembly:** `describeSummaryState(db, threadId)` classifies the summary as `absent`, `current`, `stale`, `partial`, or `failed` and renders a human-readable label next to the ancient marker. `"current"` means only that no live row sorts after the input cursor; it never certifies complete semantic retention.
 
-Messages that were persisted during an active tool-use window (and therefore would create structural violations) are excluded. In practice this is handled by the sanitizer in stage 3; stage 4 is a logical marker for the pipeline rather than a separate code step.
+### Shared Reduction Contract and Path Comparison
 
-### Stage 5 — ANNOTATION
+Every turn — cold or warm — emits a `ContextReductionReport` (`packages/shared/src/types.ts`) on `debug.reduction`:
 
-Each sanitized `Message` is mapped to an `LLMMessage`, dropping messages whose `id` is in `replacedIds` (from stage 2). The mapping copies `role`, `content`, `model_id`, and `host_origin` into the LLM message shape.
+| Execution path | Assembly path | `debug.reduction.reason` | History reduction | Capability substitution |
+| --- | --- | --- | --- | --- |
+| **Main cold** (`MainAgentLoop`) | `assembleContext()` | `"under-target"` or `"tiered"` | Stage 7 telescope when over `truncationTarget`; Stage 1.5 offload resolution | Stage 5b newest-first over full history |
+| **Main warm** (`MainAgentLoop`) | Reuse `CachedTurnState` + delta | `"warm-under-target"` or `"warm-compacted"` | Carries prior cold tier partition; `compactStoredMessagesInPlace` only if over target | `substituteWarmDelta` on delta only (charges carried images against request-wide budget) |
+| **Aux cold** (`AuxAgentLoop`) | `assembleContext()` with `personaOverride` | `"under-target"`, `"tiered"`, or `"no-history"` | Stage 7 telescope (base target, `recentHardCeilingDeflator = 1`, no warm state) | Stage 5b newest-first over full history |
+| **`noHistory`** (scheduled tasks) | `assembleContext({ noHistory: true })` | `"no-history"` | Current run rows since `task.claimed_at` only; never warm | Stage 5b over loaded rows |
 
-**Stage 5b — CONTENT_SUBSTITUTION:** When `targetCapabilities` is set on `ContextParams`, a post-annotation pass substitutes content blocks that the target backend does not support. Image blocks (`type: "image"`) in messages are replaced with `[Image: description]` text annotations when the backend lacks `vision` support. Document blocks (`type: "document"`) are always replaced with their `text_representation`. `file_ref` image sources are resolved to inline base64 from the `files` table when vision is available. The substitution modifies only the assembled `LLMMessage[]` — persisted `messages.content` rows are never altered.
+### Walkthrough: Tracing a Discovery 500 Messages Back
 
-### Stage 6 — ASSEMBLY
+Backed by the executable contract and integration fixtures (`packages/agent/src/__tests__/telescope-contract.test.ts`, `telescope-loop-integration.test.ts`, `offload-recovery.test.ts`, `summary-coverage.test.ts`, `warm-reduction.test.ts`, and `progressive-fidelity/__tests__/tier-source-accounting.test.ts`):
 
-The final message array is composed in this order:
-
-1. **Base system prompt** — a hardcoded instruction establishing the assistant identity and tool-use posture.
-2. **Persona** (optional) — the value of the synced `cluster_config['persona']` row, injected as a second `system` message. It is read live from the local SQLite on every cold assembly (no cache), so an edit on any host — via `boundctl set-persona` or `POST /api/persona` — propagates to every host and takes effect on the next turn. If the row is unset, this message is omitted.
-   - **Configured display name** (optional, #349) — when the synced `cluster_config['agent_name']` row is non-blank, `buildStaticSystemParts` pushes `Configured display name: <name>` directly after the persona. Main-agent assembly only: when `personaOverride` is set (aux loops) the line is never rendered. It is a static part, outside `stable-prefix/`, so `stableSubsectionHash` and `stablePrefixInputFingerprint` are unaffected (R-VC25). `CachedTurnState.agentName` records the name the cached system prompt was built with; `MainAgentLoop.prepareFrame` re-reads the row each turn and a mismatch disqualifies the warm path, so a rename forces a cold rebuild.
-3. **Orientation** — a stable `system` message listing available commands, current model, and host identity.
-4. **Skill body** (optional) — if the task's `payload` JSON contains `"skill": "<name>"` and that skill is active in the `skills` table, its SKILL.md content is injected as an additional `system` message. This injection happens outside the `noHistory` guard so it applies even when history is suppressed. If the referenced skill is not active, a note is deferred to the volatile context instead.
-5. **Message history** — all annotated messages from stage 5b.
-6. **Volatile context** — a trailing `system` message appended when `noHistory` is false. Contains:
-   - `User ID` and `Thread ID`
-   - Relay info: when `relayInfo` is set, injects a line identifying the remote model, provider, and host (plus the originating local host).
-   - Platform silence semantics: when `platformContext` is set, explains that the platform user sees nothing unless the agent explicitly calls a platform send tool (e.g., `discord_send_message`). The specific tool name(s) are listed if `toolNames` is provided.
-   - Semantic memory entries (up to 10, most-recently-modified first).
-   - Cross-thread digest.
-   - Cross-thread file modification notifications.
-   - Active skill index: `<available_skills>` followed by name and description for each active skill, ordered by `last_activated_at DESC`.
-   - Operator retirement notifications: skills retired by `"operator"` within the last 24 hours are listed with their reason.
-   - Inactive skill reference note: if the task payload referenced a skill that is not currently active, a warning is appended here.
-
-```
-[ system: base prompt ]
-[ system: persona ]        <- only if the cluster_config['persona'] row is set
-[ system: display name ]   <- main agent only, if cluster_config['agent_name'] is set
-[ system: orientation ]    <- available commands, model, host identity
-[ system: skill body ]     <- only if task payload contains an active skill ref
-[ ... history messages ]
-[ system: volatile ctx ]   <- only when noHistory is false
-```
-
-### Stage 7 — BUDGET_VALIDATION
-
-Counts tokens using `countContentTokens()` (tiktoken `cl100k_base`) across all assembled messages. The context window is resolved from the backend's advertised `max_context` (defaults to 200,000 when unavailable; the `contextWindow` parameter defaults to 8,000 but is typically overridden by the agent loop). If the estimated total exceeds the window:
-
-1. System messages are separated from history messages.
-2. History is truncated via the **progressive-fidelity "telescope" model** (`tieredHistoryTruncation` in `progressive-fidelity/tier-allocation.ts`), which replaces the binary truncation cliff with a three-tier gradient sized against a soft target of `contextWindow - maxOutputTokens` (cache-friendly headroom — the exact room the model's own response needs, computed by `computeBaseTruncationTarget` in `context-assembly.ts`):
-   - **RECENT** (≈65%): full-resolution messages, backward-filled from the tail.
-   - **MIDDLE** (≈30%): older messages mechanically folded into compact one-liner action summaries (`tool-cycle-fold.ts`) — deterministic projection, never LLM summarization. Each tool cycle folds to `[tool] name(arg-hint) → <result summary>`, where the summary captures the first substantive output line (e.g. `exit 0, On branch main`) rather than a bare `exit 0`, so the digest records what each command *found*, not just that it ran. `extractTextContent` unwraps tool results persisted as a JSON-serialized `ContentBlock[]` string (the boundless/MCP shape) before summarizing, so raw block JSON never leaks into the digest. The fold reads only the frozen, persisted message content — a tool's output is an immutable snapshot, so volatile-looking data (timestamps, PIDs) in a result is still byte-stable across cold rebuilds. The digest rides msg[0]'s cached prefix; a byte-stability guard in `tier-allocation.property.test.ts` pins that folded lines for the same middle-zone messages are identical as later messages append.
-   - **ANCIENT** (≈5%): a fixed-size marker with the dropped-message count plus the thread summary.
-3. **Recent-tier anchoring.** The recent tier is anchored to the **latest user message** — the same semantic boundary the cache-point placer (`cache-marker.ts`), `computeCompactionBoundary`, and the summary throttle all use. Within a single user turn the anchor does not move as inner-loop tool messages append, so the ancient drop count stays byte-stable and the message-level prefix cache reads back. The anchor advances by exactly one user turn when a new user message arrives — the natural cache-invalidation cadence.
-4. **Soft budget vs. physical ceiling.** The recent tier may exceed the soft `historyBudget` to preserve the cache-warm anchor (an inner-loop run overshooting the soft target still fits the window). It may not exceed `recentHardCeiling` — the physical-window headroom (`effectiveBudget` minus fixed costs: system prompt + volatile tail + tools), scaled by `recentHardCeilingDeflator` so the ceiling is expressed in the same tiktoken-estimate units the tier function compares against. That deflator equals `min(1, 1 / inflationEMA)`, computed by the agent loop and passed into `assembleContext`, so on thinking-heavy threads where the estimator under-counts the real wire prompt by 1.5–2×, "recent fits the ceiling (estimated)" still implies "recent fits the window (real)"; the factor is clamped to ≤ 1 so an over-counting estimator never loosens the ceiling. The clamp **triggers** on the physical ceiling but **targets** the soft 65% `recentBudget`, freeing the remaining ≈35% for the middle tier to fold the shed within-turn tail (recall preserved as a compressed action log rather than dropped to ancient). It steps the slice start forward only up to `n − 2` (the recent tier never drops below the 2-message floor), then backs off to a wire-legal opener while that back-off still fits the ceiling — a residual leading `tool_result` opener is accepted (the driver's conversation-start invariant prepends a synthetic user message). When the ceiling is non-positive (fixed costs alone exceed the window), the clamp is disabled and the anchor + floor win. Two failure modes this guards against, both observed live on the same thread: (a) without the ceiling, a long autonomous tool-only run within one user turn re-anchored to a distant user message and pulled the entire tail into the recent tier, growing context unbounded (~280k against a 200k window); (b) without the floor guard, the clamp's tool_result-strip ran the slice start off the end on a trailing-`tool_result` tail, collapsing the recent tier to 0–1 messages and starving the agent of its own recent work (a re-derivation loop).
-5. Ancient-marker and middle-digest `developer` messages are prepended ahead of the kept recent slice, and the result is returned. Property contracts (budget compliance, coverage, wire-legal opener, recency, monotonicity, determinism, graceful degradation, chronological ordering) are pinned in `progressive-fidelity/__tests__/tier-allocation.property.test.ts`.
-
-Budget pressure also triggers tier-aware reductions to the volatile enrichment (memory/digest sections) before truncation.
-
-### Stage 8 — METRIC_RECORDING
-
-Reserved for token usage recording when the metrics subsystem is available. Currently a no-op placeholder.
+1. **What is stored:** Every non-deleted message row remains in `messages` (indexed by `id`, `thread_id`, `created_at`). Any tool result above 50,000 characters was persisted in `messages` as an offload pointer and written to `files` at `/home/user/.tool-results/<callId>.txt` during `FS_PERSIST`.
+2. **What is visible in the prompt:** On a cold tiered turn over a 300-cycle (~600-message) run, the discovery sits in either:
+   - **MIDDLE:** a folded one-liner carrying its exact row prefix `{m:<8-char-prefix>}`, or
+   - **ANCIENT:** omitted from inline messages, covered by the dropped-count range `({m:<first>}..{m:<last>})` and the lossy rolling summary (labeled with its `absent` / `current` / `stale` / `partial` / `failed` state).
+   On a subsequent **warm** turn under budget pressure, a large older `tool_result` in the carried/delta prefix is stubbed in place by `compactStoredMessagesInPlace` with a 200-char preview and a thread-scoped SQL query targeting its exact `messages.id` (from `source-locator.ts`, falling back to a thread-scoped `tool_name` listing ordered by `created_at` if the row ID is unavailable).
+3. **What the summary covers:** Only live rows up to `(throughCreatedAt, throughId)`, excluding `developer`/`system` rows, truncating tool results to 200 chars, and front-truncating deltas above 15,000 chars. The summary is a lossy orientation anchor, not a complete record.
+4. **How retained detail is recovered (or reported unavailable):**
+   - From **MIDDLE** or a **warm stub**: run the hinted `query "SELECT ... json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE thread_id = '...' AND id LIKE '<prefix>%'"` (or `id = '<exact-id>'`), JSON-decoding `body_json` so tabs and newlines do not collide with the `query` tool's TSV framing, and advancing the `substr` offset by 4,000 for multi-page bodies.
+   - From **ANCIENT** (or beyond the 100,000-row load cap): page the thread index with the hinted `LIMIT 100 OFFSET N` query to find the row ID, then fetch exact bytes with the `json_quote(substr(...))` query.
+   - From an **offloaded tool result**: if the `files` row is live, Stage 1.5 appends a paged `json_quote(substr(content, 1, 4000))` query against `files` (working even without sandbox hydration); if the `files` row was deleted or never persisted before a crash, Stage 1.5 replaces the pointer with `[Tool result unavailable: ...]` so the agent knows recovery is impossible and must re-run the tool.
 
 ### Persona Injection
 
-The persona is a single cluster-wide value stored in the synced `cluster_config['persona']` row, injected as a `system` message after the base prompt. It is set after initialization with `boundctl set-persona` (file or stdin) or `POST /api/persona` — a fresh install starts with no persona and uses the model's default behavior until one is set. The value is capped at 64 KB and read live at assembly time (no cache), so an edit propagates to every host and applies on the next turn cluster-wide.
+The persona is a single cluster-wide value stored in the synced `cluster_config['persona']` row, injected into `systemPrompt` after the base paragraphs (or replaced by `personaOverride` on aux loops). It is set with `boundctl set-persona` (file or stdin) or `POST /api/persona` — a fresh install starts with no persona until one is set. The value is capped at 64 KB and read live on cold assembly.
 
 ```
-cluster_config['persona']   <- injected as a system message after the base prompt
-                               (set via `boundctl set-persona` / the web UI)
-cluster_config['agent_name'] <- `Configured display name: <name>` after the persona,
-                               main agent only (set via `boundctl set-agent-name`)
+cluster_config['persona']    <- injected into systemPrompt after base paragraphs
+                                (set via `boundctl set-persona` / web UI)
+cluster_config['agent_name'] <- `Configured display name: <name>` after persona,
+                                main agent only (set via `boundctl set-agent-name`)
 ```
 
-`agent_name` names the main agent inside Bound: errand sender labels, web UI turn labels, and the line above. It is deliberately decoupled from platform connector accounts — the Discord bot's username and nickname come from the bot's Discord configuration, not from this row.
+`agent_name` names the main agent inside Bound: errand sender labels, web UI turn labels, and the line above. Platform connector accounts (such as a Discord bot's username) come from platform configuration rather than this row.
 
 ---
 
-## Prompt Cache Path (warm / cold)
+## In-Process Turn State and Provider Prompt Caching (warm / cold)
 
-The agent loop uses `CachedTurnState` to reuse assembled messages across turns. `InMemoryTurnStateStore` is constructed with `ttlMs = 55 * 60 * 1000` in `createAppContext()` (matching the 1h upstream prompt-cache tier). The class default constructor argument remains `4 * 60 * 1000`, but production never uses it.
+Reusable **in-process turn state** (`CachedTurnState` in `InMemoryTurnStateStore`) and **upstream provider prompt caching** (`cachePoint` / `cache_control`) are separate mechanisms. In-process state avoids re-reading and re-assembling the full thread on consecutive main-agent turns and aims to keep prefix bytes stable so providers can serve cache hits — but provider cache hits, retention, and eviction are controlled by the upstream backend and are not guaranteed by Bound.
 
-- **Cold**: runs full `assembleContext()` (all 8 stages, including Stage 3 tool-pair sanitization), places a fixed `cache` marker, stores the result. Stage 1.7 unconditionally rewrites old `tool_result` content to retrieval-pointer stubs; thinking-block stripping inside Stage 1.7 is **budget-driven** — it only fires when the post-tool_result-compaction estimate exceeds the effective truncation target (per-thread adaptive, base `contextWindow - maxOutputTokens`) tokens.
-- **Warm**: reuses stored messages WITHOUT mutating them on the happy path, fetches only delta messages, appends a rolling `cache` marker at `messages[length-2]`, injects a freshly-built **varying** volatile tail as a `developer`-role tail (R-VC24). The stable half (Working Knowledge bodies + Discoverable Archive titles + skill index) is already inside the cached `systemPrompt` from the cold build and is reused untouched. Stable warm-path messages are required for prefix caching: any mutation invalidates the provider's byte-exact prefix-cache lookup.
+`InMemoryTurnStateStore` is constructed with `ttlMs = 55 * 60 * 1000` in `createAppContext()` (matching the 1h upstream cache tier; the class default of 4 minutes is unused in production).
 
-  **Exception:** when the high-water budget gate fails, `compactStoredMessagesInPlace` (from `packages/agent/src/warm-compaction.ts`) applies cold-Stage-1.7-equivalent compaction (tool_result → retrieval-pointer stub keyed by `tool_use_id`, plus thinking-block strip) to `LLMMessage[]` in place; if the post-compaction estimate fits, the warm path proceeds with the byte-stable prefix the provider has already cached. The fallback to cold reassembly only fires when in-place compaction is insufficient.
+- **Cold (`assembleContext()`):** Runs the full pipeline (Stages 1–8), places a fixed `cache` marker (`coldPathPlaceCacheMarker`), and stores `CachedTurnState` (messages, `systemPrompt`, `fixedCacheIdx`, `lastMessageCreatedAt`, `toolFingerprint`, `frozenSessionPrompt`, `agentName`, `modelId`, `vision`, `debugSections`, `assemblyNowMs`, and `reduction`).
+- **Warm (`MainAgentLoop.prepareFrame`):** Eligible when `!noHistory`, `CachedTurnState` is present, and `toolFingerprint`, `agentName`, `frozenSessionPrompt`, `modelId`, and `vision` capability all match the current turn. Warm eligibility does **not** consult `predictCacheState()` (idle eviction is handled by the 55m `InMemoryTurnStateStore` TTL; `predictCacheState()` is used only for cache-warm pokes).
+  1. Fetches live delta rows since `lastMessageCreatedAt` (`listLiveMessageDeltaByThreadSince`).
+  2. Runs `substituteWarmDelta` (`packages/agent/src/warm-reduction.ts`) on the **delta only**, charging carried inline images against the request-wide `InlineImageBudget` so warm deltas follow the same capability policy as cold Stage 5b without re-substituting carried messages.
+  3. Strips prior rolling cache markers and the old trailing varying `developer` message, then appends the delta.
+  4. Bails to cold (clearing `CachedTurnState`) if `deltaRequiresColdReassembly` detects a purge (`"purge-message"`) or `hasOrphanedToolCall` detects an unclosed tool call (`"orphaned-tool-call"`).
+  5. Places a rolling cache marker and appends a freshly built varying volatile tail (`buildVolatileContext`).
+  6. **High-water budget gate:** Computes `estimatedTotal = storedTokens + systemTokens + toolTokenEstimate`. If `estimatedTotal > truncationTargetTokens`, runs `compactStoredMessagesInPlace` (`packages/agent/src/warm-compaction.ts`):
+     - Anchors its compaction boundary at `lastUserIdx` (fallback `max(0, messages.length - computeRecentWindow(contextWindow))` when no user message exists) so repeated inner-loop rounds do not drift the boundary.
+     - **Step 1:** Replaces `tool_result` messages before the boundary that exceed 500 chars (`COLD_COMPACTION_THRESHOLD`) with an idempotent recovery stub carrying a 200-char preview and a thread-scoped exact `id = '<sourceId>'` SQL query (or a thread-scoped `tool_name` fallback listing). Never stubs offload pointers or messages without `tool_use_id`.
+     - **Step 2:** If the post-Step-1 estimate still exceeds `truncationTargetTokens`, strips `thinking`/`redacted_thinking` blocks from older `tool_call` messages until the estimate fits.
+     - If `estimatedTotal` still exceeds `truncationTargetTokens` after compaction, clears `CachedTurnState` and bails to cold (`"budget-exceeded"`).
+  7. Records `buildWarmReductionReport` on `debug.reduction`, preserving the carried cold tier partition and summary state while reporting `deltaMessages`, `deltaSubstituted`, `stubbedToolResults`, and `thinkingStripped`.
 
-Warm-path bails to cold reassembly when any of the following hold (each clears `CachedTurnState` first, forcing full re-assembly next turn):
-
-- **High-water gate**: merged token estimate exceeds `truncationTargetTokens`. `truncationTargetTokens` is the per-thread adaptive target from `resolveAdaptiveTruncationTarget(db, threadId, baseTarget)`, where `baseTarget = computeBaseTruncationTarget(contextWindow, maxOutputTokens) = contextWindow - maxOutputTokens` — the exact room the upcoming model call needs to reserve for its own response. The base target is then divided by the EMA of `actualTotalTokens / totalEstimated` over the last 10 valid turns (clamped so inflation < 1.0 does not loosen the gate). `actualTotalTokens` is computed at the per-turn `applyActualUsageToContextDebug` call site as `parsed.usage.inputTokens + parsed.usage.cacheReadTokens + parsed.usage.cacheWriteTokens` — the full on-wire prompt size. `inputTokens` here is the **non-cached portion only** (see `extractUsage` in `packages/llm/src/ai-sdk-bridge.ts`, which reads `u.inputTokenDetails.noCacheTokens` and falls back to `u.inputTokens` only when details are absent), matching what AWS bills at the full input rate. The cache fields are summed back in for inflation-EMA purposes because cache reads + writes occupy wire bytes; they're discounted in pricing, not absent from the prompt. When the gate fires, the agent loop first calls `compactStoredMessagesInPlace`; only if the post-compaction estimate is still over budget does it clear `CachedTurnState` and bail to cold reassembly. The adaptive layer addresses thinking-heavy threads where `cl100k_base` under-counts by 2x+ and the raw `contextWindow - maxOutputTokens` subtraction leaves the configured forcing budget exposed. Replaces the pre-2026-07-04 ratio scheme (`TRUNCATION_TARGET_RATIO = 0.85`), which reserved an arbitrary fixed fraction of the window regardless of how large the model's actual output budget was. `COLD_COMPACTION_THRESHOLD = 500` and `computeRecentWindow(contextWindow)` are exported from `warm-compaction.ts` and shared between the cold-path Stage 1.7 entry gate (in `context-assembly.ts`) and the warm-path in-place compactor.
-- **Orphan tool_call**: `hasOrphanedToolCall(messages)` finds a `tool_call` whose `tool_use` ids are not answered by matching `tool_result`s before the next non-tool turn. Symptom pre-fix was AI SDK `MissingToolResultsError` when a client tool had not returned before the user sent a follow-up. The warm path cannot self-heal this because it skips Stage 3 sanitization; only the cold path synthesizes the missing `tool_result`.
-- **Session-prompt change**: the loop's `frozenSessionPrompt` differs from `CachedTurnState.frozenSessionPrompt` (changed, newly present, or cleared; an empty string counts as absent). `cachePathReason` is `"session-prompt-change"`.
-
-`computeToolFingerprint()` detects tool-set changes that invalidate the cache. `predictCacheState()` / `selectCacheTtl()` pick warm vs. cold based on time since last turn. `hasOrphanedToolCall()` is exported from `packages/agent/src/agent-loop-utils.ts`.
+Other cold-path reasons recorded on `debug.cachePathReason`: `"no-history"`, `"no-stored-state"`, `"tool-change"`, `"session-prompt-change"`. A model or `vision` capability change (even on the same model ID) also disqualifies warm so carried images are re-projected on cold assembly.
 
 ### Per-inner-loop volatile-tail refresh
 
-The cold/warm path injection above happens once per `AgentLoop.run()` invocation (entry). Within the inner `while (continueLoop)` tool-roundtrip loop, `refreshVolatileTailForNextTurn` rebuilds the volatile-tail `developer` message in `llmMessages` before each LLM call after the first (`turnCount > 1`) and refreshes `lastContextDebug.{totalEstimated, sections}` so the per-turn record reflects the wire payload that will actually be sent. Without this, the dev tail's snapshot ages relative to mid-run state mutations (memorize, file writes, applied advisories), and the agent has been observed re-stating already-resolved facts. The refresh calls `buildVolatileContext` directly (not `composeVolatileSections`); `computeVolatileTailSection(volatileCtx)` exported from `context-assembly.ts` is the shared helper that produces the `volatile-tail` `ContextSection` for cold-path `assembleContext`, `rebuildWarmSections`, and the inner-loop refresh — so the section breakdown stays consistent across all three sites. The fast path uses `fastApproxContentTokens()` (char/4 fallback above `FAST_TOKEN_APPROX_THRESHOLD = 32_000`) to avoid tiktoken's pathological behavior on highly-repetitive content near the 50k tool-result offload boundary.
+Within the inner `while (continueLoop)` tool-roundtrip loop (`turnCount > 1`), `refreshVolatileTailForNextTurn` replaces only the **last** `developer`-role message in `llmMessages` (leaving any head ancient/middle/purge `developer` messages byte-stable) using `buildVolatileContext` and `computeVolatileTailSection`, and updates `lastContextDebug.{totalEstimated, sections}` using `fastApproxContentTokens()`.
 
 ### Session-frozen prompt
 
-A client session can declare prompt bytes it holds frozen for its lifetime. boundless sends the exact `<git-context>` and `<context-files>` blocks it read at attach as `session:configure.frozenSessionPrompt`; everything else it contributes (surface line, host, working directory, a `Git context: (...)` warning outside a repository, the provenance note) stays in `systemPromptAddition`, which rides the varying tail. The daemon never parses frozen blocks out of free-form prompt text: the producer declares them.
-
-`ConnectionRegistry.getFrozenSessionPromptForThread` hands the bytes to the loop as `AgentLoopConfig.frozenSessionPrompt`; an aux loop inherits its parent's value. `assembleContext` appends them verbatim, once, as their own `systemParts` entry after every cross-thread-stable part (static prefix, pinned skills, R-VC25 stable volatile subsection) and before the model-resolved suffix. The shared prefix therefore stays byte-identical across sessions, while the per-session block still sits inside the system cache breakpoint. The debug breakdown reports it as a pre-history `session-frozen` section, and the budget counts it exactly once. A reconfigure that omits the field clears it, and the warm-path check above forces a cold rebuild.
-
-The split field depends on a capability negotiated per connection. See [web-and-discord.md](web-and-discord.md) for the `session:capabilities` frame and the legacy fallback.
+A client session can declare prompt bytes held frozen for its lifetime (`session:configure.frozenSessionPrompt` — for `boundless`, the `<git-context>` and `<context-files>` blocks read at attach). Non-frozen session metadata stays in `systemPromptAddition` on the varying tail. `assembleContext` appends `frozenSessionPrompt` verbatim into `systemPrompt` after the R-VC25 stable volatile subsection and before `systemPromptSuffix`; an aux loop inherits its parent's value. Changing or clearing `frozenSessionPrompt` invalidates warm state (`"session-prompt-change"`).
 
 ### Cache markers
 
-`maybePlaceCacheMarker()` (in `packages/agent/src/cache-marker.ts`) returns a `CacheMarkerPlacement { placed; variant: "fixed" | "rolling"; index; reason?: "capability-disabled" | "too-short" }`. Three call sites in `agent-loop.ts` produce placements: the warm-path entry (rolling at `messages[length-2]`), the cold-path entry (fixed marker), and `refreshInnerLoopRollingMarker` (also in `cache-marker.ts`) which appends a second message-level cachePoint inside the cold-path inner tool-roundtrip loop so iter K reads back iter K-1's `tool_call + tool_result` pair from cache. The warm-path and cold-path placements feed the exported `buildCacheMarkers({ sections, messagePlacement, ttl })` helper, which synthesizes a 2-entry `CacheMarker[]` (system + message) from the section token totals and attaches it to `contextDebug.cacheMarkers` so the breakpoint descriptors flow through `applyActualUsageToContextDebug` and persist via `recordContextDebug`. The system marker rides the `system` provider-param boundary (R-VC24 stable prefix); the message marker sits at `messages[length - 2]`. When `messagePlacement.reason === "capability-disabled"` (e.g. MiniMax on Bedrock) `buildCacheMarkers` returns `[]` so the wire and the debug record agree; the `"too-short"` branch (messages.length < 2) still emits descriptors with `capabilityEnabled: true` so the UI can render the intended position. `ContextDebugInfo.cacheMarkers?: CacheMarker[]` is optional — old `context_debug` rows parse without it. The mirror type plus `tokens_cache_read` / `tokens_cache_write` columns are surfaced on `ContextDebugTurn` from `@bound/client` and on `GET /api/threads/:id/context-debug`. Per-marker cache attribution is heuristic: the AI SDK aggregates `cache_read` / `cache_write` totals at request level, so the UI splits the totals across markers by convention rather than by exact byte accounting.
+`maybePlaceCacheMarker()` (`packages/agent/src/cache-marker.ts`) places message-level markers at three sites: warm-path entry (rolling at `messages[length - 2]`), cold-path entry (fixed marker via `coldPathPlaceCacheMarker`), and `refreshInnerLoopRollingMarker` inside the cold inner loop. `buildCacheMarkers({ sections, messagePlacement, ttl })` attaches descriptor metadata to `contextDebug.cacheMarkers` (returning `[]` when `capability-disabled`). Per-marker cache read/write attribution in the UI is heuristic because providers report aggregate totals per request.
 
 ### Per-backend cache TTL
 
-`model_backends.json` accepts an optional per-backend `cache_ttl: "5m" | "1h"` field. It propagates through the standard per-backend hand-off chain (per critical invariant #17): `modelBackendSchema` → `toRouterConfig()` (camelCase `cacheTtl`) → `BackendConfig.cacheTtl` → `ModelRouter.getCacheTtl()` → `ModelResolution.local.cacheTtl` → agent-loop attaches it to `ChatParams.cache_ttl` → driver folds it into `cachePoint.ttl` (Bedrock) or `cache_control.ttl` (Anthropic). `inferenceRequestPayloadSchema` includes `cache_ttl` for completeness, but `relay-processor` deliberately reads the TTL from the **local** backend config rather than the payload — spokes apply their own TTL preference rather than honoring a hub-set TTL for a model the spoke may not support. Bedrock `"1h"` is supported only on Claude Opus 4.5+, Sonnet 4.5+, and Haiku 4.5+; setting `"1h"` on an unsupported model falls back to default.
-
+`model_backends.json` accepts an optional `cache_ttl: "5m" | "1h"` field propagated through `toRouterConfig()` → `ModelRouter` → `ChatParams.cache_ttl` → driver (`cachePoint.ttl` on Bedrock, `cache_control.ttl` on Anthropic). Relay targets read `cache_ttl` from their local backend config rather than trusting the requester's payload. Bedrock `"1h"` applies only to supported Claude 4.5+ models and falls back to default otherwise.
 ---
 
 ## Native Agent Tools
@@ -1270,37 +1345,22 @@ After the LLM responds, the output is sanitized (newlines collapsed, leading mar
 
 ### Summary Extraction
 
-`extractSummaryAndMemories` summarises recent unsummarised messages and extracts key facts into `semantic_memory`.
+Thread summary production, composite `(created_at, id)` cursor tracking, `threads.summary_coverage` metadata, filtering/cap rules (`DELTA_MESSAGE_CAP = 15_000`, `TOOL_RESULT_TRUNCATE = 200`), token budgets (`800` for rolling summary, `200` for one-time seed fact extraction), retry bounds (`MAX_SUMMARY_RETRIES = 3`), and startup recovery (`selectThreadsNeedingSummary` / `runStartupSummaryRecovery`) are documented alongside ancient-tier consumption in [Rolling Summary Production and Coverage](#rolling-summary-production-and-coverage).
 
 ```typescript
 import { extractSummaryAndMemories } from "@bound/agent/summary-extraction";
 
 const result = await extractSummaryAndMemories(db, threadId, llmBackend, siteId);
-// result.value = { summaryGenerated: boolean, memoriesExtracted: number }
+// result = Result<{ summaryGenerated: boolean; memoriesExtracted: number }, Error>
 ```
-
-**Behaviour:**
-
-- Reads `threads.summary_through` to find the high-water mark of the last summarisation.
-- Fetches all messages created after that timestamp.
-- If no new messages exist, returns `{ summaryGenerated: false, memoriesExtracted: 0 }` immediately.
-- Calls the LLM with `max_tokens: 200` to produce a 2–3 sentence summary.
-- Stores the summary in `threads.summary` and updates `summary_through` to the current time.
-- Creates up to 3 `semantic_memory` rows for extracted facts (keyed as `thread_{threadId}_fact_{n}`).
 
 **Relay-backed extraction:**
 
-Summary extraction works on hosts with no local LLM backends by routing the summarization inference through the relay. At loop end, the agent loop acquires a summary backend through `resolveModel` (cluster-wide resolution) instead of `tryGetBackend` (local-only lookup). When the summary model resolves `kind: "local"`, extraction runs in-process exactly as before — the LLM is called directly via the local backend's `chat()` method. When the summary model resolves `kind: "remote"`, a relay-backed `LLMBackend` (from `packages/agent/src/relay-backend.ts`) wraps `createRelayStream$` so that `extractSummaryAndMemories` consumes the remote inference through the identical `chat()` interface. The relay-backed backend issues one relay inference per `chat()` call, writing an `InferenceRequestPayload` to the relay outbox and streaming the resulting `StreamChunk`s from the inbox. The signature of `extractSummaryAndMemories` is unchanged; existing callers and tests are unaffected.
-
-The summary model selection prefers the router's configured default (a cheap summary model on hosts with local backends) and falls back to the model the loop used in the current turn when no default resolves — the backendless case, where `getDefaultId()` returns an empty string. On hosts with local backends, the default resolves to a registered model (e.g., a haiku-tier model optimized for summarization cost), and extraction runs entirely in-process. On backendless hosts (hub-only spokes running boundless loops), the fallback selects the thread's own model, and extraction transparently delegates over the relay to a host with that model.
-
-**Self-healing on relay failure:**
-
-When a relay-backed extraction errors or times out, `summary_through` is NOT advanced. The next loop end re-attempts the summarization in full, retrying from the same high-water mark. This is the recovery property the local fire-and-forget path already relies on — no durable queue is needed. The extraction remains fire-and-forget off the loop's return; relay delegation does not block loop completion.
+At loop end (`MainAgentLoop.afterRun()`), the loop acquires a summary backend through cluster-wide `resolveModel` (`acquireSummaryBackendWithFallback`), preferring the router's configured default and falling back to the turn's model or other registered backends. When resolution returns `kind: "remote"`, a relay-backed `LLMBackend` (`packages/agent/src/relay-backend.ts`) wraps `createRelayStream$` so `extractSummaryAndMemories` consumes remote inference through the same `chat()` interface without blocking loop completion. Failures (including `{ ok: false }` results and empty responses) leave the existing summary and cursor intact, record a retryable failure in `summary_coverage`, and log a warning.
 
 **Cross-thread digest:**
 
-`buildCrossThreadDigest(db, userId)` produces a plain-text summary of the user's 5 most recently active threads, suitable for injecting into a new session's context:
+`buildCrossThreadDigest(db, userId)` produces a plain-text summary of the user's 5 most recently active threads for injection into Live State:
 
 ```
 Recent Activity Digest:
@@ -1308,7 +1368,6 @@ Recent Activity Digest:
 - Refactoring the agent loop: 47 messages (last updated 2026-03-22T18:00:00Z)
 - API design discussion: 12 messages (last updated 2026-03-21T09:15:00Z)
 ```
-
 ---
 
 ### File-Thread Tracking

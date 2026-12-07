@@ -1,18 +1,11 @@
 /**
  * Shared utility for stripping thinking/redacted_thinking blocks from tool_call
- * message content, and the warm-path equivalent of cold-path Stage 1.7
- * history compaction.
+ * message content, and warm-path in-place history compaction.
  *
- * The cold path (context-assembly.ts Stage 1.7) operates on the DB Message[]
- * shape (with .id) and rewrites the entire context from scratch on each
- * cold rebuild. The warm path (agent-loop.ts) operates on the cached
- * LLMMessage[] (no .id) and is incremental: each warm turn appends a few
- * delta messages on top of the previous turn's stored array.
- *
- * Keeping the compaction logic in one place ensures warm and cold paths
- * produce byte-identical compacted content for the same input, eliminating
- * the cliff where cold reassembly invalidates the provider's prefix cache
- * after the warm path has been running for a while.
+ * Cold assembly relies exclusively on the Stage 7 telescope (`tieredHistoryTruncation`).
+ * The warm path (`agent-loop.ts`) operates on cached `LLMMessage[]` and is incremental:
+ * when appending delta messages pushes the warm frame past `truncationTargetTokens`,
+ * this module compacts older messages in place before bailing to a cold rebuild.
  */
 
 import type { LLMMessage } from "@bound/llm";
@@ -68,23 +61,18 @@ export function hasStrippableThinking(content: string): boolean {
 }
 
 /**
- * Threshold above which a tool_result message is replaced by a stub. Below
+ * Threshold above which a tool_result message is replaced by a warm stub. Below
  * this size the tool_result is kept intact — the savings would not justify
- * losing the model's direct view of the result. Used by both cold-path
- * Stage 1.7 in context-assembly.ts and warm-path compactStoredMessagesInPlace.
+ * losing the model's direct view of the result.
  */
 const COLD_COMPACTION_THRESHOLD = 500;
 
 const WARM_STUB_PREFIX = "[Tool result truncated for inline display";
 
 /**
- * Default recent-window size for compaction, scaled to the backend's context
- * window. Roughly one preserved message per 2.5K tokens of window, clamped to
- * [4, 20]. Examples: 16K → 6, 32K → 12, 49K → 19, 200K → 20.
- *
- * Used by both cold-path Stage 1.7 and warm-path compactStoredMessagesInPlace
- * — the formula is part of the warm/cold parity contract, so keep it in one
- * place to prevent silent divergence.
+ * Fallback recent-window size for warm compaction when no user message exists
+ * to anchor the boundary. Roughly one preserved message per 2.5K tokens of
+ * window, clamped to [4, 20]. Examples: 16K → 6, 32K → 12, 49K → 19, 200K → 20.
  */
 export function computeRecentWindow(contextWindow: number): number {
 	return Math.max(4, Math.min(20, Math.floor(contextWindow / 2500)));
@@ -143,25 +131,22 @@ export interface CompactStoredMessagesResult {
 }
 
 /**
- * Mutate `messages` in place to apply warm-path equivalent of cold-path
- * Stage 1.7 history compaction. Returns whether any content changed and an
- * approximate token-savings estimate for the caller's budget re-check.
+ * Mutate `messages` in place to apply warm-path history compaction. Returns
+ * whether any content changed and an approximate token-savings estimate for the
+ * caller's budget re-check.
  *
  * Two operations, in fixed order:
- *  1. Replace `tool_result` content older than the recent window and longer
- *     than COLD_COMPACTION_THRESHOLD with a fixed-format stub. Stub references
- *     `tool_use_id` so the agent can recover full content via `query` against
- *     the messages table. tool_results without a tool_use_id are left alone
- *     (no recovery path → stub would be a dead end).
- *  2. If the post-step-1 token estimate still exceeds
- *     `truncationTargetTokens`, walk older `tool_call` messages and strip
- *     thinking blocks. Stops as soon as the estimate falls below the
- *     threshold.
+ *  1. Replace `tool_result` content older than the boundary and longer than
+ *     COLD_COMPACTION_THRESHOLD with a fixed-format stub. Stub references the
+ *     exact row id from `source-locator.ts` (falling back to a thread-scoped
+ *     `tool_name` listing) so the agent can recover full content via `query`.
+ *     Offload pointers and tool_results without a tool_use_id are left alone.
+ *  2. If the post-step-1 token estimate still exceeds `truncationTargetTokens`,
+ *     walk older `tool_call` messages and strip thinking blocks. Stops as soon
+ *     as the estimate falls below the threshold.
  *
  * Idempotent: a second call on already-compacted content produces no further
- * changes. This is critical — the warm path may compact the same array
- * across multiple turns, and any byte drift would invalidate the provider's
- * cached prefix.
+ * changes.
  */
 export function compactStoredMessagesInPlace(
 	messages: LLMMessage[],

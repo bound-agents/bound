@@ -25,10 +25,11 @@ export const ENVIRONMENT_PARAGRAPH =
 	"present when the current thread is a boundless thread. Which surface originated the " +
 	"current turn is noted in the context that follows this prompt. If you ever need to know " +
 	"more about the system and its capabilities — _your_ capabilities — check the `bound-reference` " +
-	"skill for more information. Your context is never summarized, at least not in any way that matters — bound's " +
-	"context-management algorithm *compresses* history while avoiding ever *evicting* it, so you never need " +
-	"to worry about losing it. Use the read-only `query` tool to retrieve full-fidelity history when you need " +
-	"it; otherwise, let the system do its work.";
+	"skill for more information. Full history is persisted in SQLite (`messages`, and `files` for offloaded " +
+	"outputs), while active context is telescoped to fit the model window: recent turns stay in full, older " +
+	"activity may be folded or stubbed with locators, and earlier history uses a lossy rolling summary and " +
+	"range marker. Treat summaries and folds as pointers, not a complete record — use `query` with the " +
+	"hinted `json_quote(substr(...))` routes to recover exact stored text (missing offloads are marked unavailable).";
 
 export const CONCURRENCY_PARAGRAPH =
 	"**Concurrency model.** Within a turn, you can call multiple tools in a single response: " +

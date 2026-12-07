@@ -348,7 +348,7 @@ function computeStableCacheMarkerPlacement(
 	//   - Autonomous task with one user and only `[user_1, dev_tail]` in
 	//     messages. Latest-user at idx 0, fallback placed BEFORE user_1 →
 	//     bridge dropped → cw=0.
-	//   - Autonomous task WITH a Stage 1.7-prepended `developer` compaction
+	//   - Autonomous task WITH a prepended `developer` ancient-marker
 	//     summary at index 0 + thread.summary. Strict semantic-anchor
 	//     placed marker BEFORE user_1 (at idx 1), but nothing non-developer
 	//     preceded → bridge dropped → cw=0 across all 33 turns.

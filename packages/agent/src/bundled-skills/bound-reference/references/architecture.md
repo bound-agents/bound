@@ -34,13 +34,31 @@ segment.
 
 ## Context assembly
 
-Your context is rebuilt each turn from the database, partitioned into a **stable**
-half (folded into the system prompt for cross-thread cache reuse) and a
-**varying** half (a tail message). The stable half carries your environment,
-persona, the live database schema, and Working Knowledge bodies + Discoverable
-Archive titles. The varying half carries Live State (threads, files, tasks) and
-per-turn updates. This is why summaries are pointers, not ground truth — verify
-load-bearing claims against the database.
+Context is partitioned into a **stable** half (folded into the system prompt for
+cross-thread cache reuse) and a **varying** half (a trailing `developer` message).
+The stable half carries your environment, persona, the live database schema,
+Working Knowledge bodies, Discoverable Archive titles, and active skill index.
+The varying half carries Live State (threads, files, tasks, advisories),
+turn-relevant memory titles, and per-turn updates.
+
+Main-agent turns use two paths:
+- **Cold assembly** rebuilds from SQLite and, when history exceeds the adaptive
+  token target, telescopes it into **recent** (full detail), **middle** (lossy
+  folded action lines with `{m:<prefix>}` locators), and **ancient** (dropped-range
+  marker plus an asynchronously updated, lossy rolling summary labeled with its
+  coverage state). Offloaded tool results are checked against `files` and gain a
+  paged SQL recovery route or an explicit unavailable notice.
+- **Warm turns** reuse the in-process cached frame across consecutive turns when
+  tools, identity, and model capabilities stay unchanged, appending delta rows
+  with capability substitution and refreshing the varying tail. Under budget
+  pressure, warm turns may stub older `tool_result`s in place (and strip old
+  thinking blocks) before bailing to a cold rebuild. Auxiliary agents and
+  `noHistory` tasks always assemble cold.
+
+Stored rows in `messages` and `files` are never mutated by reduction. Treat
+rolling summaries, folded lines, and warm stubs as pointers, not ground truth —
+use the read-only `query` tool with the paged `json_quote(substr(...))` routes
+shown in markers and stubs when you need exact historical content.
 
 ## The scheduler
 

@@ -329,7 +329,7 @@ function extractToolUsesFromString(content: string): ToolUseInfo[] {
 	}
 
 	// Heuristic: look for tool name in common formats.
-	// Stage 1.7 stub format: "[Tool result truncated..." — not a tool_call.
+	// Warm-compaction stub format: "[Tool result truncated..." — not a tool_call.
 	// Synthetic tool_call content sometimes looks like: "tool_use: name(args)"
 	const nameMatch = content.match(/tool_use[^a-z]*([a-z_]+)/i);
 	if (nameMatch) {
@@ -366,7 +366,7 @@ function extractInputHint(input: unknown): string {
 function extractResultSummary(content: string | unknown[]): string {
 	const text = extractTextContent(content);
 
-	// Stage 1.7 stub format detection.
+	// Warm-compaction stub format detection.
 	if (text.startsWith("[Tool result truncated for inline display")) {
 		// Extract the preview portion after the stub header.
 		const newlineIdx = text.indexOf("\n");

@@ -1899,13 +1899,10 @@ describe("Context Assembly Pipeline", () => {
 			db.run("DELETE FROM users WHERE id = ?", [localUserId]);
 		});
 
-		it("engages the telescope in the soft-target band (above 85% target, below effective budget)", () => {
-			// Consolidation: the telescope is the single history compressor and must
-			// engage at the soft truncation target (~85% of the window), not only at
-			// the near-100% effectiveBudget. This is the band where the removed
-			// Stage 1.7 compactor used to act — but Stage 1.7 mutated cached prefix
-			// bytes in place (cache bust); the telescope folds cache-stably. The gate
-			// firing here is what lets the telescope own that band.
+		it("engages the telescope in the soft-target band (above soft target, below effective budget)", () => {
+			// The telescope is the sole cold-path history compressor and must
+			// engage at the soft truncation target (contextWindow - maxOutputTokens,
+			// tightened by per-thread inflation), not only at effectiveBudget.
 			const localThreadId = randomUUID();
 			const localUserId = randomUUID();
 			const nowBase = new Date("2026-01-01T00:00:00Z");
@@ -5282,7 +5279,7 @@ This skill reviews pull requests.`;
 				// headroom above the bare prefix so the assertion tests the
 				// token-aware keep count, not the exact byte-width of the
 				// schema block (which grows as synced tables are added).
-				contextWindow: 3500,
+				contextWindow: 4000,
 				// A realistic small-context model reserves a fraction of its
 				// window for output, not the 8000-token DEFAULT_OUTPUT_TOKEN_RESERVE
 				// (which would swamp a 3000-token window and collapse the base
@@ -6169,12 +6166,10 @@ This skill reviews pull requests.`;
 			db.run("DELETE FROM users WHERE id = ?", [localUserId]);
 		});
 
-		// NOTE: history compaction is now owned entirely by the Stage 7 telescope
-		// (Stage 1.7 and its history-compaction module were removed). Recent-tier
-		// sizing — the equivalent of the old recentWindow scaling — is covered by
-		// the telescope's P5 monotonicity property
-		// (progressive-fidelity/__tests__/tier-allocation.property.test.ts). The
-		// soft-target-band gate test above pins that the telescope engages at 85%.
+		// NOTE: cold-path history compaction is owned entirely by the Stage 7
+		// telescope. Recent-tier sizing is covered by the telescope's P5
+		// monotonicity property (progressive-fidelity/__tests__/tier-allocation.property.test.ts).
+		// The soft-target-band gate test above pins that the telescope engages at the soft target.
 
 		it("loads the entire thread when budget allows; Stage 7 truncates if needed", () => {
 			// Stage 1's MESSAGE_LOAD_LIMIT (formerly 100, originally 500) was

@@ -512,7 +512,7 @@ describe("foldMessages — Edge Cases", () => {
 		expect(result[0].text).toBe("[assistant] Here is my answer");
 	});
 
-	it("handles tool result starting with Stage 1.7 stub marker", () => {
+	it("handles tool result starting with warm-compaction stub marker", () => {
 		const messages: LLMMessage[] = [
 			{
 				role: "tool_call",

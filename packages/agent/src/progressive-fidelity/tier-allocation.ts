@@ -124,7 +124,7 @@ export interface TieredHistoryResult {
 	ancientMarker: LLMMessage | null;
 	/** Developer-role message for the middle tier (folded digest). */
 	middleDigestMsg: LLMMessage | null;
-	/** Full-resolution messages for the recent tier. Wire-legal opener guaranteed. */
+	/** Full-resolution messages for the recent tier. Wire-legal opener preferred; see `wireLegalOpener`. */
 	recentMessages: LLMMessage[];
 	/** Messages completely dropped (ancient tier). */
 	ancientDropped: number;

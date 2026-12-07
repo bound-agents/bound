@@ -1200,9 +1200,8 @@ describe("warm-cold-path", () => {
 			// caused a 4.7x cache_write/cache_read imbalance on the live
 			// thread.
 			//
-			// Fix: before clearing state and bailing, run the same
-			// Stage 1.7 compaction the cold path runs (tool_result →
-			// retrieval-pointer stub). Re-check budget. Only fall through
+			// Before clearing state and bailing, run warm in-place compaction
+			// (tool_result → recovery stub). Re-check budget; only fall through
 			// to cold if compaction wasn't enough.
 			globalDb.run(
 				"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, summary_through, summary_model_id, extracted_through, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1272,9 +1271,8 @@ describe("warm-cold-path", () => {
 				return chunks.join("").slice(0, size);
 			};
 			const inflatedToolResultContent = buildVariedContent(1_000_000);
-			// At 200k contextWindow the cold-path Stage 1.7 default
-			// recent-window is 20 messages. Seed enough recent-window
-			// padding that the oversized tool_result lands well outside
+			// At 200k contextWindow the fallback recent-window is 20 messages.
+			// Seed enough padding that the oversized tool_result lands well outside
 			// it, otherwise compaction has no eligible messages and bails.
 			const recentWindowPadding: LLMMessage[] = [];
 			for (let i = 0; i < 25; i++) {

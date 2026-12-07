@@ -15,8 +15,9 @@ truth for how an entry is treated:
 - **`summary`** — a parent that summarizes child detail entries. Connecting a
   `summarizes` edge auto-demotes the child.
 - **`default`** — ordinary entries; surfaced by recency and graph proximity.
-- **`detail`** — low-priority detail; titles appear in the Discoverable Archive
-  and bodies are fetched on demand via `memory search`.
+- **`detail`** — low-priority detail; titles appear in the Discoverable Archive.
+  `memory search` returns 100-character snippets; use `query` against
+  `semantic_memory` to read a full entry body.
 
 The historical `_standing:` / `_feedback:` / `_policy:` key shorthand no longer
 auto-pins anything — pass `tier: "pinned"` explicitly.
@@ -65,8 +66,9 @@ Context assembly renders memory in tiered fidelity:
 
 - **Working Knowledge** — pinned entries (full bodies) plus summary entries, on
   the stable (cached) side of the prompt.
-- **Discoverable Archive** — `detail`-tier titles only; search the key to pull a
-  body.
+- **Discoverable Archive** — `detail`-tier titles only; `memory search` returns
+  100-character snippets, and `query` against `semantic_memory` retrieves full
+  entry bodies.
 - **Recent memory** — `default`-tier entries surfaced by graph-seed and recency
   on the varying side.
 

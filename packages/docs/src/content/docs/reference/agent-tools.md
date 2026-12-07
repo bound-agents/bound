@@ -42,7 +42,7 @@ behavior.
 | --- | --- |
 | `store` | Saves a durable fact, finding, preference, or correction. |
 | `forget` | Removes a memory entry by key or a group of entries by prefix. |
-| `search` | Finds memory entries by key or prefix. |
+| `search` | Finds memory entries by full-text query and returns short snippets; use `query` to read a full entry body. |
 | `connect` | Creates a typed relationship between two memory entries. |
 | `disconnect` | Removes a relationship between memory entries. |
 | `traverse` | Walks relationships outward from a memory entry. |

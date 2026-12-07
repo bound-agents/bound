@@ -188,10 +188,9 @@ describe("Summary regeneration throttle — boundary-aware byte stability", () =
 		insertMessage(threadId, "assistant", "Now let me apply the fix.", new Date().toISOString());
 		insertMessage(threadId, "tool_result", "Fix applied successfully.", new Date().toISOString());
 
-		// Second call: SHOULD be a no-op because the boundary hasn't
-		// advanced past summary_through. Today FAILS — the call regenerates
-		// the summary via the LLM (which returns different bytes per the
-		// NondeterministicMockLLM), and `thread.summary` mutates.
+		// Second call: must be a no-op because no new user/developer input
+		// boundary arrived since the last successful summary, keeping
+		// `thread.summary` byte-stable across inner-loop tool churn.
 		const r2 = await extractSummaryAndMemories(db, threadId, mock, "test-site-id");
 		expect(r2.ok).toBe(true);
 		const after2 = getSummary(threadId);

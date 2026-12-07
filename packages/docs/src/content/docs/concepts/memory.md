@@ -46,8 +46,9 @@ context.
 
 Bound pins high-priority rules and a set of summaries so they stay in context across turns,
 surfaces the entries relevant to the current turn, and keeps deeper details searchable by
-title. When a turn needs the full body behind a title, the agent retrieves it on demand,
-which keeps the default prompt small while the archive stays reachable.
+title. Searching memory returns short snippets for matching entries. When a turn needs the full
+body behind a title or search hit, the agent reads it on demand through the read-only `query`
+tool, which keeps the default prompt small while the archive stays reachable.
 
 ## Live state
 
