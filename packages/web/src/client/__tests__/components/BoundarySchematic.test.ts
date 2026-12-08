@@ -175,12 +175,13 @@ describe("BoundarySchematic in InterchangesShell", () => {
 		await dom.settle();
 		expect(window.location.hash).toBe("#/interchanges");
 
-		// Narrow-viewport tab strip routes through the same selection handler.
-		(target.querySelector('.boundary-tab[data-tab="credentials"]') as HTMLElement).dispatchEvent(
-			new window.MouseEvent("click", { bubbles: true, cancelable: true }),
-		);
-		await dom.settle();
-		expect(window.location.hash).toBe("#/interchanges/credentials");
+		// SubNavStrip routes through the same sections.
+		const subLinks = Array.from(target.querySelectorAll(".sub-link"));
+		expect(subLinks.map((a) => a.getAttribute("href"))).toEqual([
+			"#/interchanges",
+			"#/interchanges/connectors",
+			"#/interchanges/credentials",
+		]);
 	});
 
 	it("highlights only the MCP landmarks when MCP is active, never Execution Zones", async () => {
@@ -194,7 +195,7 @@ describe("BoundarySchematic in InterchangesShell", () => {
 		const execution = target.querySelector('[data-zone="execution"]');
 		expect(execution?.classList.contains("informational")).toBe(true);
 		expect(execution?.classList.contains("active")).toBe(false);
-		for (const id of ["boundless-sandboxes", "bms-jails"]) {
+		for (const id of ["boundless-sandboxes", "bms-jails", "bms-mcp"]) {
 			expect(target.querySelector(`[data-landmark="${id}"]`)?.classList.contains("active")).toBe(
 				false,
 			);
@@ -210,12 +211,21 @@ describe("BoundarySchematic in InterchangesShell", () => {
 				l.getAttribute("data-landmark"),
 			),
 		).toEqual(["platform-connectors"]);
-		expect(
-			target.querySelector('.boundary-tab[data-tab="connectors"] .tab-count')?.textContent,
-		).toBe("1");
-		expect(target.querySelector('.boundary-tab[data-tab="mcp"] .tab-count')?.textContent).toBe("2");
+		const activeTab = target.querySelector(".sub-link.active");
+		expect(activeTab?.querySelector(".sub-label")?.textContent).toBe("Platform connectors");
 	});
 
+	it("renders the schematic header bar, vault cipher pill, and conduit labels", async () => {
+		routeLive();
+		const { target } = await mountShell("mcp");
+		expect(target.querySelector(".schematic-bar .vault-pill")?.textContent).toBe(
+			"XChaCha20-Poly1305",
+		);
+		const labels = Array.from(target.querySelectorAll(".conduit-label")).map((el) =>
+			el.textContent?.trim(),
+		);
+		expect(labels).toEqual(["AUTH / TOKENS", "SCOPED INJECT", "DIRECT MCP TOOL CALLS"]);
+	});
 	it("exposes navigable zones and landmarks as buttons and Execution Zones as read-only", async () => {
 		routeLive();
 		const { target } = await mountShell("mcp");

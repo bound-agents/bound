@@ -17,6 +17,7 @@ const FULL: BoundaryInputs = {
 		{ name: "github", source: "cluster", tools: tools(40) },
 		{ name: "sentry", source: "cluster", tools: tools(12) },
 		{ name: "docs", source: "local", tools: tools(3) },
+		{ name: "local-jail", source: "bms", tools: tools(5) },
 	],
 	bindings: [
 		{ server_name: "discord", event_name: "message.received" },
@@ -71,6 +72,25 @@ describe("buildBoundaryZones", () => {
 		});
 		expect(landmark(FULL, "vault-key")).toMatchObject({ count: 1, status: "ok" });
 		expect(landmark(FULL, "bms-jails")).toMatchObject({ count: 2, detail: "1 online" });
+		expect(landmark(FULL, "bms-mcp")).toMatchObject({ count: 1, detail: "5 tools", status: "ok" });
+
+		// Divergent MCP servers surface as warn status with count in detail.
+		const diverged: BoundaryInputs = {
+			...FULL,
+			mcpServers: [
+				{
+					name: "github",
+					source: "cluster",
+					tools: tools(10),
+					divergence: [{ field: "tools", message: "mismatch" }],
+				},
+			],
+		};
+		expect(landmark(diverged, "remote-mcp")).toMatchObject({
+			count: 1,
+			status: "warn",
+			detail: "10 tools · 1 divergent",
+		});
 
 		// A thousand tools still yields the same landmark count.
 		const huge = {
@@ -149,6 +169,11 @@ describe("layoutBoundary", () => {
 			"gateways-execution",
 			"gateways-vault",
 			"vault-execution",
+		]);
+		expect(l.conduits.map((c) => c.label)).toEqual([
+			"AUTH / TOKENS",
+			"SCOPED INJECT",
+			"DIRECT MCP TOOL CALLS",
 		]);
 	});
 

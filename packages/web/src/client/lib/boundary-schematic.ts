@@ -20,9 +20,10 @@ type LandmarkStatus = "ok" | "warn" | "idle" | "unknown";
 
 interface BoundaryMcpServer {
 	name: string;
-	source?: "cluster" | "local";
+	source?: "cluster" | "bms" | "local";
 	tools?: unknown[];
 	hosts?: unknown[];
+	divergence?: unknown[];
 }
 
 interface BoundaryBinding {
@@ -87,9 +88,24 @@ function gatewayLandmarks(inputs: BoundaryInputs): Landmark[] {
 	const { bindings, mcpServers } = inputs;
 	const connectors = bindings ? new Set(bindings.map((b) => b.server_name)) : null;
 	const remote = mcpServers ? mcpServers.filter((s) => s.source === "cluster") : null;
-	const local = mcpServers ? mcpServers.filter((s) => s.source !== "cluster") : null;
+	const local = mcpServers
+		? mcpServers.filter((s) => s.source !== "cluster" && s.source !== "bms")
+		: null;
 	const tools = (list: BoundaryMcpServer[]) =>
 		list.reduce((sum, s) => sum + (Array.isArray(s.tools) ? s.tools.length : 0), 0);
+	const divergent = (list: BoundaryMcpServer[]) =>
+		list.filter((s) => Array.isArray(s.divergence) && s.divergence.length > 0).length;
+	const mcpStatus = (list: BoundaryMcpServer[] | null): LandmarkStatus => {
+		if (!list) return "unknown";
+		if (divergent(list) > 0) return "warn";
+		return list.length > 0 ? "ok" : "idle";
+	};
+	const mcpDetail = (list: BoundaryMcpServer[] | null): string => {
+		if (!list) return "unavailable";
+		const d = divergent(list);
+		const base = plural(tools(list), "tool");
+		return d > 0 ? `${base} · ${d} divergent` : base;
+	};
 	return [
 		{
 			id: "platform-connectors",
@@ -105,8 +121,8 @@ function gatewayLandmarks(inputs: BoundaryInputs): Landmark[] {
 			zone: "gateways",
 			label: "Remote MCP servers",
 			count: remote ? remote.length : null,
-			detail: remote ? plural(tools(remote), "tool") : "unavailable",
-			status: !remote ? "unknown" : remote.length > 0 ? "ok" : "idle",
+			detail: mcpDetail(remote),
+			status: mcpStatus(remote),
 			section: "mcp",
 		},
 		{
@@ -114,8 +130,8 @@ function gatewayLandmarks(inputs: BoundaryInputs): Landmark[] {
 			zone: "gateways",
 			label: "Host MCP servers",
 			count: local ? local.length : null,
-			detail: local ? plural(tools(local), "tool") : "unavailable",
-			status: !local ? "unknown" : local.length > 0 ? "ok" : "idle",
+			detail: mcpDetail(local),
+			status: mcpStatus(local),
 			section: "mcp",
 		},
 	];
@@ -165,8 +181,15 @@ function vaultLandmarks(vault: BoundaryVault | null): Landmark[] {
 	];
 }
 
-function executionLandmarks(hosts: BoundaryHost[] | null): Landmark[] {
+function executionLandmarks(
+	hosts: BoundaryHost[] | null,
+	mcpServers: BoundaryMcpServer[] | null,
+): Landmark[] {
 	const online = hosts ? hosts.filter((h) => h.online_at != null).length : 0;
+	const bmsMcp = mcpServers ? mcpServers.filter((s) => s.source === "bms") : null;
+	const bmsTools = bmsMcp
+		? bmsMcp.reduce((sum, s) => sum + (Array.isArray(s.tools) ? s.tools.length : 0), 0)
+		: 0;
 	return [
 		{
 			id: "boundless-sandboxes",
@@ -184,6 +207,19 @@ function executionLandmarks(hosts: BoundaryHost[] | null): Landmark[] {
 			count: hosts ? hosts.length : null,
 			detail: hosts ? `${online} online` : "unavailable",
 			status: !hosts ? "unknown" : hosts.length > 0 ? "ok" : "idle",
+			section: "mcp",
+		},
+		{
+			id: "bms-mcp",
+			zone: "execution",
+			label: "Jailed MCP servers",
+			count: bmsMcp ? bmsMcp.length : null,
+			detail: bmsMcp
+				? bmsMcp.length > 0
+					? plural(bmsTools, "tool")
+					: "none installed"
+				: "unavailable",
+			status: !bmsMcp ? "unknown" : bmsMcp.length > 0 ? "ok" : "idle",
 			section: "mcp",
 		},
 	];
@@ -208,7 +244,7 @@ export function buildBoundaryZones(inputs: BoundaryInputs): Zone[] {
 			id: "execution",
 			label: "Execution Zones",
 			section: "mcp",
-			landmarks: executionLandmarks(inputs.hosts),
+			landmarks: executionLandmarks(inputs.hosts, inputs.mcpServers),
 		},
 	];
 }
@@ -220,19 +256,28 @@ interface Box {
 	h: number;
 }
 
+interface BoundaryConduit {
+	id: ConduitId;
+	d: string;
+	label: string;
+	labelX: number;
+	labelY: number;
+}
+
 export interface BoundaryLayout {
 	width: number;
 	height: number;
 	zones: Map<ZoneId, Box>;
 	landmarks: Map<string, Box>;
-	conduits: Array<{ id: ConduitId; d: string }>;
+	conduits: BoundaryConduit[];
 }
 
 /** Landmark height in viewBox units; the narrow layout renders 1:1, so >= 44px taps. */
 export const LANDMARK_H = 52;
-const HEADER_H = 40;
+const HEADER_H = 42;
 const GAP = 10;
 const PAD = 12;
+const WIDE_TOP = 44;
 
 /**
  * Wide: three columns joined by horizontal conduits. Narrow (< 640px): the
@@ -263,15 +308,23 @@ export function layoutBoundary(zones: Zone[], narrow: boolean): BoundaryLayout {
 			});
 			y += h + stride;
 		}
-		const conduits: BoundaryLayout["conduits"] = [];
-		const pairs: Array<[ConduitId, ZoneId, ZoneId, number]> = [
-			["gateways-vault", "gateways", "vault", width / 2],
-			["vault-execution", "vault", "execution", width / 2],
+		const conduits: BoundaryConduit[] = [];
+		const pairs: Array<[ConduitId, ZoneId, ZoneId, number, string]> = [
+			["gateways-vault", "gateways", "vault", width / 2, "AUTH / TOKENS"],
+			["vault-execution", "vault", "execution", width / 2, "SCOPED INJECT"],
 		];
-		for (const [id, a, b, x] of pairs) {
+		for (const [id, a, b, x, label] of pairs) {
 			const ba = zoneBoxes.get(a);
 			const bb = zoneBoxes.get(b);
-			if (ba && bb) conduits.push({ id, d: `M ${f(x)} ${f(ba.y + ba.h)} L ${f(x)} ${f(bb.y)}` });
+			if (ba && bb) {
+				conduits.push({
+					id,
+					d: `M ${f(x)} ${f(ba.y + ba.h)} L ${f(x)} ${f(bb.y)}`,
+					label,
+					labelX: f(x),
+					labelY: f((ba.y + ba.h + bb.y) / 2),
+				});
+			}
 		}
 		const ga = zoneBoxes.get("gateways");
 		const ex = zoneBoxes.get("execution");
@@ -281,6 +334,9 @@ export function layoutBoundary(zones: Zone[], narrow: boolean): BoundaryLayout {
 			conduits.push({
 				id: "gateways-execution",
 				d: `M ${f(ga.x + ga.w)} ${f(ga.y + ga.h / 2)} L ${f(rx)} ${f(ga.y + ga.h / 2)} L ${f(rx)} ${f(ex.y + ex.h / 2)} L ${f(ex.x + ex.w)} ${f(ex.y + ex.h / 2)}`,
+				label: "DIRECT MCP",
+				labelX: f(rx),
+				labelY: f((ga.y + ga.h / 2 + ex.y + ex.h / 2) / 2),
 			});
 		}
 		return {
@@ -292,46 +348,67 @@ export function layoutBoundary(zones: Zone[], narrow: boolean): BoundaryLayout {
 		};
 	}
 
-	const width = 960;
-	const colGap = 60;
+	const width = 1040;
+	const colGap = 108;
 	const zoneW = (width - 2 * PAD - colGap * (zones.length - 1)) / Math.max(1, zones.length);
 	const h = zoneH(tallest);
 	zones.forEach((z, i) => {
 		const x = PAD + i * (zoneW + colGap);
-		zoneBoxes.set(z.id, { x, y: PAD, w: zoneW, h });
+		zoneBoxes.set(z.id, { x, y: WIDE_TOP, w: zoneW, h });
 		z.landmarks.forEach((l, j) => {
 			landmarkBoxes.set(l.id, {
 				x: x + PAD,
-				y: PAD + HEADER_H + j * (LANDMARK_H + GAP),
+				y: WIDE_TOP + HEADER_H + j * (LANDMARK_H + GAP),
 				w: zoneW - PAD * 2,
 				h: LANDMARK_H,
 			});
 		});
 	});
-	const conduits: BoundaryLayout["conduits"] = [];
-	const midY = PAD + h / 2;
+	const conduits: BoundaryConduit[] = [];
+	const midY = WIDE_TOP + h / 2;
 	const ga = zoneBoxes.get("gateways");
 	const va = zoneBoxes.get("vault");
 	const ex = zoneBoxes.get("execution");
-	if (ga && va)
+	if (ga && va) {
+		const x1 = ga.x + ga.w;
+		const x2 = va.x;
 		conduits.push({
 			id: "gateways-vault",
-			d: `M ${f(ga.x + ga.w)} ${f(midY)} L ${f(va.x)} ${f(midY)}`,
-		});
-	if (va && ex)
-		conduits.push({
-			id: "vault-execution",
-			d: `M ${f(va.x + va.w)} ${f(midY)} L ${f(ex.x)} ${f(midY)}`,
-		});
-	if (ga && ex) {
-		// The MCP call lane arcs over the vault: tool calls do not pass the gate.
-		const top = PAD + 2;
-		conduits.push({
-			id: "gateways-execution",
-			d: `M ${f(ga.x + ga.w / 2)} ${f(top)} Q ${f(width / 2)} ${f(-PAD * 2)} ${f(ex.x + ex.w / 2)} ${f(top)}`,
+			d: `M ${f(x1)} ${f(midY)} L ${f(x2)} ${f(midY)}`,
+			label: "AUTH / TOKENS",
+			labelX: f((x1 + x2) / 2),
+			labelY: f(midY - 12),
 		});
 	}
-	return { width, height: h + PAD * 2, zones: zoneBoxes, landmarks: landmarkBoxes, conduits };
+	if (va && ex) {
+		const x1 = va.x + va.w;
+		const x2 = ex.x;
+		conduits.push({
+			id: "vault-execution",
+			d: `M ${f(x1)} ${f(midY)} L ${f(x2)} ${f(midY)}`,
+			label: "SCOPED INJECT",
+			labelX: f((x1 + x2) / 2),
+			labelY: f(midY - 12),
+		});
+	}
+	if (ga && ex) {
+		// The MCP call lane arcs cleanly over the vault inside the viewBox headroom.
+		const top = WIDE_TOP;
+		conduits.push({
+			id: "gateways-execution",
+			d: `M ${f(ga.x + ga.w / 2)} ${f(top)} Q ${f(width / 2)} ${f(-8)} ${f(ex.x + ex.w / 2)} ${f(top)}`,
+			label: "DIRECT MCP TOOL CALLS",
+			labelX: f(width / 2),
+			labelY: 16,
+		});
+	}
+	return {
+		width,
+		height: WIDE_TOP + h + PAD,
+		zones: zoneBoxes,
+		landmarks: landmarkBoxes,
+		conduits,
+	};
 }
 
 export type PulseKind = "mcp-call" | "oauth";

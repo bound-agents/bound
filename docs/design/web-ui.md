@@ -244,7 +244,7 @@ Grouped under `NetworkShell` (`#/network` → `NetworkStatus`, `#/network/models
 
 ### Interchanges
 
-Grouped under `InterchangesShell` (`#/interchanges` → `McpServersView`, `#/interchanges/connectors` → `ConnectorBindingsView`, `#/interchanges/credentials` → `CredentialsView`) with a three-zone **Boundary & Vault** schematic (`BoundarySchematic.svelte`) that switches sections on click. Covers host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers (with per-tool switches and OAuth consent), platform connector bindings, and write-only replicated credential vault controls.
+Grouped under `InterchangesShell` (`#/interchanges` → `McpServersView`, `#/interchanges/connectors` → `ConnectorBindingsView`, `#/interchanges/credentials` → `CredentialsView`) with a standard `SubNavStrip` above the three-zone **Boundary & Vault** schematic (`BoundarySchematic.svelte`). The schematic pairs a compact header bar (zone/landmark counts, `XChaCha20-Poly1305` / `Vault locked` pill, status legend) with labeled directional conduits (`AUTH / TOKENS`, `SCOPED INJECT`, and the arcing `DIRECT MCP TOOL CALLS` bypass), semantic status dots (green active, amber attention/divergence, muted idle), and a third Execution Zones landmark for BMS-jailed MCP servers. Covers host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers (with per-tool switches and OAuth consent), platform connector bindings, and write-only replicated credential vault controls.
 
 ### Advisories
 

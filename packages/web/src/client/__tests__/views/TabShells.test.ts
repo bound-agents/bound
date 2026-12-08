@@ -2,11 +2,11 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { installDom } from "../harness/dom";
 
 // The four consolidated tabs that group several panels each render one
-// navigator plus exactly one embedded child view per `section` prop. Network
-// and Depot use a SubNavStrip; Timetable and Interchanges use their schematic
-// (SignalFlow / BoundarySchematic) as the only navigator. Embedded children
-// render a compact panel toolbar, never a Nº kicker or page-size h1. Child
-// views fetch on mount, so every endpoint they call is routed to empty data.
+// navigator plus exactly one embedded child view per `section` prop. Network,
+// Interchanges, and Depot use a SubNavStrip (Interchanges pairs it with the
+// BoundarySchematic below); Timetable uses SignalFlow as its navigator. Embedded
+// children render a compact panel toolbar, never a Nº kicker or page-size h1.
+// Child views fetch on mount, so every endpoint they call is routed to empty data.
 
 const dom = installDom();
 afterAll(() => dom.teardown());
@@ -104,23 +104,17 @@ describe("consolidated tab shells", () => {
 		expect(active?.querySelector(".sub-label")?.textContent).toBe("Model routing");
 	});
 
-	it("Interchanges uses the boundary schematic as its only navigator", async () => {
+	it("Interchanges pairs a SubNavStrip with the boundary schematic", async () => {
 		const { target } = await mountShell("InterchangesShell", "mcp");
-		expect(target.querySelector(".sub-nav")).toBeNull();
-		const tabs = Array.from(target.querySelectorAll(".boundary-tab"));
-		expect(tabs.map((t) => t.querySelector(".tab-label")?.textContent)).toEqual([
-			"MCP Servers",
-			"Platform connectors",
-			"Credential vault",
-		]);
-		expect(tabs.map((t) => t.getAttribute("href"))).toEqual([
+		expect(stripLabels(target)).toEqual(["MCP Servers", "Platform connectors", "Credential vault"]);
+		expect(stripHrefs(target)).toEqual([
 			"#/interchanges",
 			"#/interchanges/connectors",
 			"#/interchanges/credentials",
 		]);
-		expect(
-			target.querySelector('.boundary-tab[aria-current="page"]')?.getAttribute("data-tab"),
-		).toBe("mcp");
+		const active = target.querySelector(".sub-link.active");
+		expect(active?.querySelector(".sub-label")?.textContent).toBe("MCP Servers");
+		expect(target.querySelector(".boundary-svg")).not.toBeNull();
 		expect(target.textContent?.toLowerCase()).toContain("mcp");
 	});
 
