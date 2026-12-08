@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -85,30 +86,20 @@ describe("bound start — hub + spoke in one process", () => {
 
 		// Hub model_backends → fake server; spoke has NO local backend so inference
 		// must route to the hub (exercises the relay path).
-		writeFileSync(
-			join(hubConfigDir, "model_backends.js"),
-			`export default ${JSON.stringify(
+		writeConfigSection(hubConfigDir, "models", {
+			backends: [
 				{
-					backends: [
-						{
-							id: "fake",
-							provider: "openai-compatible",
-							model: "fake-model",
-							context_window: 8192,
-							base_url: fake.baseUrl,
-							api_key: "test-key",
-						},
-					],
-					default: "fake",
+					id: "fake",
+					provider: "openai-compatible",
+					model: "fake-model",
+					context_window: 8192,
+					base_url: fake.baseUrl,
+					api_key: "test-key",
 				},
-				null,
-				2,
-			)};\n`,
-		);
-		writeFileSync(
-			join(spokeConfigDir, "model_backends.js"),
-			`export default ${JSON.stringify({ backends: [], default: "" }, null, 2)};\n`,
-		);
+			],
+			default: "fake",
+		});
+		writeConfigSection(spokeConfigDir, "models", { backends: [], default: "" });
 
 		// Boot the hub first on ephemeral ports so we know its real sync port
 		// before writing the spoke's sync config. The hub has no hub URL (it IS

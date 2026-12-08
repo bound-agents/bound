@@ -66,8 +66,8 @@
 		resources?: McpResource[];
 		resourceTemplates?: McpResourceTemplate[];
 		divergence: McpDivergence[];
-		/** `cluster` when registered in cluster_config (#492), else `local`. */
-		source?: "cluster" | "local";
+		/** `cluster` for a remote registration (#492), `bms` for a BMS-jailed server (#467), else `local`. */
+		source?: "cluster" | "bms" | "local";
 	}
 
 	/** A cluster-registered remote MCP server (#492). Secrets surface as booleans only. */
@@ -119,6 +119,59 @@
 	});
 
 	let remoteServers = $state<RemoteServer[]>([]);
+
+	/** A BMS-jailed local MCP server (#467): runs in the unkernel guest on each host. */
+	interface BmsServer {
+		name: string;
+		command: string;
+		args: string[];
+		cwd: string;
+		network: "deny" | "allow";
+		env_keys: string[];
+		connection: "connected" | "idle" | "disconnected" | "unknown";
+		modified_at?: string;
+	}
+
+	let bmsServers = $state<BmsServer[]>([]);
+	const bmsByName = $derived(new Map(bmsServers.map((b) => [b.name, b])));
+
+	async function loadBms(): Promise<void> {
+		try {
+			bmsServers = (await client.listBmsMcpServers()).servers;
+		} catch {
+			// Transient fetch failure — keep the last good snapshot.
+		}
+	}
+
+	async function removeBms(name: string): Promise<void> {
+		if (
+			!window.confirm(
+				`Remove the BMS MCP server "${name}"? Its files under the workspace stay in place.`,
+			)
+		) {
+			return;
+		}
+		actionError = null;
+		try {
+			await client.deleteBmsMcpServer(name);
+			await Promise.all([loadBms(), loadServers()]);
+		} catch (e) {
+			actionError = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	function bmsConnectionLabel(bms: BmsServer): string {
+		switch (bms.connection) {
+			case "connected":
+				return "running";
+			case "idle":
+				return "idle (starts on next use)";
+			case "disconnected":
+				return "not running";
+			default:
+				return "status unknown";
+		}
+	}
 	let formOpen = $state(false);
 	let editing = $state<RemoteServer | null>(null);
 	let form = $state<RemoteForm>(emptyForm());
@@ -324,7 +377,17 @@
 				divergence: [],
 				source: "cluster",
 			}));
-		return [...servers, ...pending].sort((a, b) => a.name.localeCompare(b.name));
+		for (const r of pending) seen.add(r.name);
+		const pendingBms = bmsServers
+			.filter((b) => !seen.has(b.name))
+			.map<McpServer>((b) => ({
+				name: b.name,
+				hosts: [],
+				tools: [],
+				divergence: [],
+				source: "bms",
+			}));
+		return [...servers, ...pending, ...pendingBms].sort((a, b) => a.name.localeCompare(b.name));
 	});
 
 	// Per-server MCP OAuth authorization state (MCP OAuth RFC §11, R-MO27c). A
@@ -514,6 +577,7 @@
 		const fastPoll = setInterval(() => {
 			loadServers();
 			loadRemote();
+			loadBms();
 			loadChallenges();
 		}, FAST_POLL_MS);
 		return () => {
@@ -530,12 +594,14 @@
 	onMount(() => {
 		loadServers();
 		loadRemote();
+		loadBms();
 		loadChallenges();
 		loadCallCounts();
 		client.on("mcp_challenges:updated", handleChallengesUpdated);
 		pollInterval = setInterval(() => {
 			loadServers();
 			loadRemote();
+			loadBms();
 			loadChallenges();
 			loadCallCounts();
 		}, 30000);
@@ -664,6 +730,7 @@
 				{#each allServers as server (server.name)}
 					{@const expanded = expandedName === server.name}
 					{@const remote = remoteByName.get(server.name)}
+					{@const bms = !remote ? bmsByName.get(server.name) : undefined}
 					{@const propagating = propagatingNames.has(server.name)}
 					<div class="server" class:expanded>
 						<button class="server-row" onclick={() => toggleExpanded(server.name)}>
@@ -672,6 +739,13 @@
 								{#if remote || server.source === "cluster"}
 									<span class="badge cluster-badge" title="Registered for the whole cluster"
 										>cluster</span
+									>
+								{/if}
+								{#if bms || (!remote && server.source === "bms")}
+									<span
+										class="badge bms-badge"
+										title="Runs jailed inside the BMS guest on each host; installed with bms-mcp"
+										>BMS</span
 									>
 								{/if}
 								{#if server.serverInfo?.version}
@@ -728,6 +802,26 @@
 												{#snippet children()}Edit{/snippet}
 											</Btn>
 											<Btn size="sm" variant="danger" onclick={() => removeRemote(remote.name)}>
+												{#snippet children()}Remove{/snippet}
+											</Btn>
+										</div>
+									</div>
+								{/if}
+								{#if bms}
+									<div class="cluster-bar bms-bar" data-testid="bms-bar">
+										<div class="cluster-facts">
+											<span class="cluster-url bms-command"
+												>{[bms.command, ...bms.args].join(" ")}</span
+											>
+											<span class="cluster-auth"
+												>{bms.cwd} · network {bms.network} · {bmsConnectionLabel(bms)}{bms.env_keys
+													.length > 0
+													? ` · env ${bms.env_keys.join(", ")}`
+													: ""}</span
+											>
+										</div>
+										<div class="cluster-actions">
+											<Btn size="sm" variant="danger" onclick={() => removeBms(bms.name)}>
 												{#snippet children()}Remove{/snippet}
 											</Btn>
 										</div>
@@ -1210,6 +1304,16 @@
 		padding: 2px 6px;
 		border: 1px solid var(--rule-soft);
 		color: var(--ink-2);
+	}
+
+	.bms-badge {
+		border-color: var(--ink-3);
+		color: var(--ink-2);
+		font-family: var(--font-mono, monospace);
+	}
+
+	.bms-command {
+		font-family: var(--font-mono, monospace);
 	}
 
 	.cluster-badge {

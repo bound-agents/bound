@@ -1008,7 +1008,7 @@ async function checkSync(state: DoctorState): Promise<void> {
 				"sync.psk",
 				"fail",
 				`host.psk is malformed: ${errorMessage(error)}`,
-				`regenerate the pre-shared key and replace ${pskPath} (and the hub's psk.json entry)`,
+				`regenerate the pre-shared key and replace ${pskPath} (and the hub's psk.peers entry in config.{js,json})`,
 			);
 		}
 	} else if (optional?.psk?.ok) {

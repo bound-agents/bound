@@ -1,9 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { runInit } from "../commands/init.js";
+
+function readUnified(dir: string): any {
+	const src = readFileSync(join(dir, "config.js"), "utf-8");
+	expect(src).toStartWith("export default ");
+	return JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+}
+
+const LEGACY_FILES = [
+	"allowlist.json",
+	"allowlist.js",
+	"model_backends.json",
+	"model_backends.js",
+	"sync.json",
+	"mcp.json",
+	"config.json",
+];
 
 describe("bound init", () => {
 	let tempDir: string;
@@ -23,40 +39,49 @@ describe("bound init", () => {
 		await cleanupTmpDir(tempDir);
 	});
 
-	it("creates allowlist.json and model_backends.js with an export default config for the --ollama preset", async () => {
+	it("creates a single config.js with allowlist and models sections for the --ollama preset", async () => {
 		await runInit({
 			ollama: true,
 			configDir: tempDir,
 		});
 
-		const allowlistPath = join(tempDir, "allowlist.json");
-		const modelBackendsPath = join(tempDir, "model_backends.js");
+		const config = readUnified(tempDir);
+		for (const legacy of LEGACY_FILES) {
+			expect(existsSync(join(tempDir, legacy))).toBe(false);
+		}
+		expect(Object.keys(config).sort()).toEqual(["allowlist", "models"]);
 
-		// Verify files exist
-		expect(readFileSync(allowlistPath, "utf-8")).toBeTruthy();
-		expect(readFileSync(modelBackendsPath, "utf-8")).toBeTruthy();
-
-		// Verify content
-		const allowlist = JSON.parse(readFileSync(allowlistPath, "utf-8"));
-		const modelBackendsSource = readFileSync(modelBackendsPath, "utf-8");
-		const modelBackends = JSON.parse(
-			modelBackendsSource.replace(/^export default /, "").replace(/;\n?$/, ""),
-		);
-		expect(modelBackendsSource).toStartWith("export default ");
-		expect(existsSync(join(tempDir, "model_backends.json"))).toBe(false);
-
-		// Check allowlist structure
+		const allowlist = config.allowlist;
 		expect(allowlist).toHaveProperty("default_web_user");
 		expect(allowlist).toHaveProperty("users");
 		expect(Object.keys(allowlist.users).length).toBeGreaterThan(0);
 
-		// Check model_backends structure
+		const modelBackends = config.models;
 		expect(modelBackends).toHaveProperty("backends");
 		expect(modelBackends).toHaveProperty("default");
 		expect(modelBackends.backends.length).toBe(1);
 		expect(modelBackends.backends[0].provider).toBe("openai-compatible");
 		expect(modelBackends.backends[0].base_url).toBe("http://localhost:11434/v1");
 		expect(modelBackends.backends[0].api_key).toBe("ollama");
+	});
+
+	it("writes a config.js the unified loader accepts without deprecation warnings", async () => {
+		await runInit({ ollama: true, withSync: true, withMcp: true, configDir: tempDir });
+		const { collectConfigWarnings, loadRequiredConfigs, loadOptionalConfigs } =
+			await import("@bound/core");
+		const { allowlistSchema, modelBackendsSchema } = await import("@bound/shared");
+		const result = await loadRequiredConfigs(tempDir, allowlistSchema, modelBackendsSchema);
+		expect(result.ok).toBe(true);
+		const optional = await loadOptionalConfigs(tempDir);
+		expect(optional.sync?.ok).toBe(true);
+		expect(optional.mcp?.ok).toBe(true);
+		expect(await collectConfigWarnings(tempDir)).toEqual([]);
+	});
+
+	it("does not overwrite a legacy allowlist.json without --force", async () => {
+		writeFileSync(join(tempDir, "allowlist.json"), "{}\n");
+		await runInit({ ollama: true, configDir: tempDir });
+		expect(existsSync(join(tempDir, "config.js"))).toBe(false);
 	});
 
 	it("does not overwrite existing config without --force flag", async () => {
@@ -66,8 +91,8 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const allowlistPath = join(tempDir, "allowlist.json");
-		const originalContent = readFileSync(allowlistPath, "utf-8");
+		const configPath = join(tempDir, "config.js");
+		const originalContent = readFileSync(configPath, "utf-8");
 
 		// Second init should not overwrite
 		await runInit({
@@ -75,7 +100,7 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const finalContent = readFileSync(allowlistPath, "utf-8");
+		const finalContent = readFileSync(configPath, "utf-8");
 		expect(finalContent).toBe(originalContent);
 	});
 
@@ -95,37 +120,34 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const allowlistPath = join(tempDir, "allowlist.json");
-		const allowlist = JSON.parse(readFileSync(allowlistPath, "utf-8"));
+		const allowlist = readUnified(tempDir).allowlist;
 
 		// The operator name should be updated
 		expect(allowlist.default_web_user).toBe("user2");
 	});
 
-	it("creates optional config files with --with-sync", async () => {
+	it("adds a sync section to config.js with --with-sync", async () => {
 		await runInit({
 			ollama: true,
 			withSync: true,
 			configDir: tempDir,
 		});
 
-		const syncPath = join(tempDir, "sync.json");
-		const syncContent = readFileSync(syncPath, "utf-8");
-		const sync = JSON.parse(syncContent);
+		expect(existsSync(join(tempDir, "sync.json"))).toBe(false);
+		const sync = readUnified(tempDir).sync;
 
 		expect(sync).toHaveProperty("hub");
 	});
 
-	it("creates mcp.json template with --with-mcp", async () => {
+	it("adds an mcp section to config.js with --with-mcp", async () => {
 		await runInit({
 			ollama: true,
 			withMcp: true,
 			configDir: tempDir,
 		});
 
-		const mcpPath = join(tempDir, "mcp.json");
-		const mcpContent = readFileSync(mcpPath, "utf-8");
-		const mcp = JSON.parse(mcpContent);
+		expect(existsSync(join(tempDir, "mcp.json"))).toBe(false);
+		const mcp = readUnified(tempDir).mcp;
 
 		expect(mcp).toHaveProperty("servers");
 		expect(Array.isArray(mcp.servers)).toBe(true);
@@ -138,8 +160,7 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const allowlistPath = join(tempDir, "allowlist.json");
-		const allowlist = JSON.parse(readFileSync(allowlistPath, "utf-8"));
+		const allowlist = readUnified(tempDir).allowlist;
 
 		expect(allowlist.default_web_user).toBe("custom-operator");
 		expect(allowlist.users).toHaveProperty("custom-operator");
@@ -153,12 +174,7 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const modelBackendsPath = join(tempDir, "model_backends.js");
-		const modelBackends = JSON.parse(
-			readFileSync(modelBackendsPath, "utf-8")
-				.replace(/^export default /, "")
-				.replace(/;\n?$/, ""),
-		);
+		const modelBackends = readUnified(tempDir).models;
 
 		expect(modelBackends.backends[0].provider).toBe("opencode-go");
 		expect(modelBackends.backends[0].model).toBe("glm-5.1");
@@ -174,12 +190,7 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const modelBackendsPath = join(tempDir, "model_backends.js");
-		const modelBackends = JSON.parse(
-			readFileSync(modelBackendsPath, "utf-8")
-				.replace(/^export default /, "")
-				.replace(/;\n?$/, ""),
-		);
+		const modelBackends = readUnified(tempDir).models;
 
 		expect(modelBackends.backends[0].provider).toBe("anthropic");
 		expect(modelBackends.backends[0].model).toBe("claude-sonnet-4-5");
@@ -198,12 +209,7 @@ describe("bound init", () => {
 			configDir: tempDir,
 		});
 
-		const modelBackendsPath = join(tempDir, "model_backends.js");
-		const modelBackends = JSON.parse(
-			readFileSync(modelBackendsPath, "utf-8")
-				.replace(/^export default /, "")
-				.replace(/;\n?$/, ""),
-		);
+		const modelBackends = readUnified(tempDir).models;
 
 		const b = modelBackends.backends[0];
 		expect(b.provider).toBe("umans");
@@ -221,8 +227,7 @@ describe("bound init", () => {
 
 	it("creates the Bedrock preset with --bedrock (region set, no base_url/api_key)", async () => {
 		await runInit({ bedrock: true, region: "eu-west-1", configDir: tempDir });
-		const src = readFileSync(join(tempDir, "model_backends.js"), "utf-8");
-		const mb = JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+		const mb = readUnified(tempDir).models;
 		const b = mb.backends[0];
 		expect(b.provider).toBe("bedrock");
 		expect(b.region).toBe("eu-west-1");
@@ -235,8 +240,7 @@ describe("bound init", () => {
 
 	it("defaults the Bedrock region to us-east-1 when --region is omitted", async () => {
 		await runInit({ bedrock: true, configDir: tempDir });
-		const src = readFileSync(join(tempDir, "model_backends.js"), "utf-8");
-		const mb = JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+		const mb = readUnified(tempDir).models;
 		expect(mb.backends[0].region).toBe("us-east-1");
 	});
 
@@ -244,8 +248,7 @@ describe("bound init", () => {
 		process.env.CEREBRAS_API_KEY = "cb-key";
 		try {
 			await runInit({ cerebras: true, configDir: tempDir });
-			const src = readFileSync(join(tempDir, "model_backends.js"), "utf-8");
-			const mb = JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+			const mb = readUnified(tempDir).models;
 			const b = mb.backends[0];
 			expect(b.provider).toBe("cerebras");
 			expect(b.base_url).toBe("https://api.cerebras.ai/v1");
@@ -259,8 +262,7 @@ describe("bound init", () => {
 		process.env.ZAI_API_KEY = "zai-key";
 		try {
 			await runInit({ zai: true, configDir: tempDir });
-			const src = readFileSync(join(tempDir, "model_backends.js"), "utf-8");
-			const mb = JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+			const mb = readUnified(tempDir).models;
 			const b = mb.backends[0];
 			expect(b.provider).toBe("zai");
 			expect(b.base_url).toBe("https://api.z.ai/api/coding/paas/v4");
@@ -290,7 +292,7 @@ describe("bound init", () => {
 		}
 		expect(warnLines.join("\n")).toContain("CEREBRAS_API_KEY not found");
 		// Config is still written despite the missing key.
-		expect(existsSync(join(tempDir, "model_backends.js"))).toBe(true);
+		expect(readUnified(tempDir).models.backends.length).toBe(1);
 	});
 
 	it("creates a hub-only config with --hub (empty backends, hub banner)", async () => {
@@ -299,8 +301,7 @@ describe("bound init", () => {
 			banner.push(String(msg ?? ""));
 		});
 		await runInit({ hub: true, configDir: tempDir });
-		const src = readFileSync(join(tempDir, "model_backends.js"), "utf-8");
-		const mb = JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+		const mb = readUnified(tempDir).models;
 		expect(mb.backends).toEqual([]);
 		expect(mb.default).toBe("");
 		expect(banner.join("\n")).toContain("Hub initialized successfully!");
@@ -345,6 +346,8 @@ describe("bound init sync PSK policy (#427)", () => {
 		expect(Buffer.from(value, "base64").length).toBe(32);
 		const out = lines.join("\n");
 		expect(out).toContain("PSK policy: enabled");
+		expect(out).toContain("psk.peers.<this host's site_id> in the hub's config.{js,json}");
+		expect(out).not.toContain("psk.json");
 		expect(out.split(value).length - 1).toBe(1);
 	});
 

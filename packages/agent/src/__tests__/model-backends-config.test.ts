@@ -185,4 +185,63 @@ export default { backends: [test("a")], default: "test-a" };`,
 			"only backend.price or a model_overrides[*].price may be a function",
 		);
 	});
+	it("compiles models.backends[].price callbacks from a unified config.js", async () => {
+		writeFileSync(
+			join(configDir, "model_backends.json"),
+			JSON.stringify({ backends: [], default: "" }),
+		);
+		writeFileSync(
+			join(configDir, "config.js"),
+			`const rate = 2;
+export default {
+	models: {
+		backends: [{ id: "unified", provider: "openai-compatible", model: "x", context_window: 8192, base_url: "http://localhost:11434/v1", price(turn) { return turn.inputTokens * rate; }, model_overrides: { m1: { price: () => 7 } } }],
+		default: "unified",
+	},
+};`,
+		);
+		const config = await loadModelBackendsConfig(configDir);
+		expect(config.default).toBe("unified");
+		const turn = {
+			inputTokens: 100,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			pricesPerM: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		};
+		expect(calculateDynamicPrice("unified", { modelId: "unified", ...turn })).toEqual({
+			value: 200,
+			error: null,
+		});
+		expect(calculateDynamicPrice("unified-m1", { modelId: "m1", ...turn })).toEqual({
+			value: 7,
+			error: null,
+		});
+	});
+
+	it("reads a JSON models section from config.json without price callbacks", async () => {
+		writeFileSync(
+			join(configDir, "config.json"),
+			JSON.stringify({
+				models: {
+					backends: [
+						{
+							id: "uj",
+							provider: "openai-compatible",
+							model: "x",
+							context_window: 8192,
+							base_url: "http://localhost:11434/v1",
+						},
+					],
+					default: "uj",
+				},
+			}),
+		);
+		expect((await loadModelBackendsConfig(configDir)).default).toBe("uj");
+	});
+
+	it("reports an invalid unified models section against config.js", async () => {
+		writeFileSync(join(configDir, "config.js"), `export default { models: { backends: "nope" } };`);
+		await expect(loadModelBackendsConfig(configDir)).rejects.toThrow("config.js (models)");
+	});
 });

@@ -4,6 +4,7 @@
 
 import type { MCPClient } from "@bound/agent";
 import {
+	createBmsMcpCommand,
 	createRelayResourceReader,
 	createWorkspoolCommand,
 	generateRemoteMCPProxyCommands,
@@ -82,7 +83,12 @@ export async function initSandbox(
 		}
 
 		// Only MCP commands (local + remote) go through the bash dispatch path now
-		const allDefinitions = [createWorkspoolCommand(), ...mcpCommands, ...remoteMcpCommands];
+		const allDefinitions = [
+			createWorkspoolCommand(),
+			createBmsMcpCommand(),
+			...mcpCommands,
+			...remoteMcpCommands,
+		];
 		appContext.commandRegistry = allDefinitions.map((d) => ({
 			name: d.name,
 			description: d.description,

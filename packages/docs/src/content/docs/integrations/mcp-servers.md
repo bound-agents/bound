@@ -63,7 +63,9 @@ and provide its URL. Add headers when the endpoint requires them:
 Use `stdio` with `command` and optional `args` and `env` for a process on the Bound host. Use
 `http` with `url` and optional `headers` for a remote endpoint. To share a remote HTTP endpoint
 across every host in a cluster without editing `mcp.json` on each host, see
-[Register a remote server cluster-wide](#register-a-remote-server-cluster-wide).
+[Register a remote server cluster-wide](#register-a-remote-server-cluster-wide). To run a server
+inside Bound's sandbox guest instead of on the host, see
+[Run a server jailed in the BMS guest](#run-a-server-jailed-in-the-bms-guest).
 
 :::caution[Tool access]
 An MCP tool runs with the access granted to its server process or remote endpoint. Expose
@@ -111,6 +113,44 @@ task flags in the sandbox:
 Task records replicate across the cluster, but resume and cancel run only on the host that owns
 the server connection. In `boundless`, the `boundless_mcp_tasks` tool does the same for local
 servers; see [Agent tools](/bound/reference/agent-tools/#boundless-client-tools).
+
+## Run a server jailed in the BMS guest
+
+A BMS-jailed server is a stdio MCP server that runs inside the same Linux guest `bms_bash`
+uses, instead of on the Bound host. Its files live in the agent workspace under
+`/home/user/mcp-servers/<name>/`, and its registration replicates cluster-wide, so every host can
+run it without host config, host packages, or host filesystem access.
+
+Install one from `bms_bash`:
+
+```bash
+bms-mcp install notes --command node --args '["server.js"]'
+bms-mcp install fetcher --command python3 --args server.py --network allow --env LOG=info
+bms-mcp list
+bms-mcp inspect notes
+bms-mcp remove notes
+```
+
+`install` creates `/home/user/mcp-servers/<name>/` when you omit `--cwd`; an explicit `--cwd`
+must already exist. Repeat `--args` and `--env` for multiple values, or pass a JSON array.
+`--network` defaults to `deny`, which gives the server's guest loopback only. `allow_tools`,
+`confirm`, and `log_level` work as in `mcp.json`. `remove` deletes the registration and leaves
+the server's files in the workspace.
+
+Bound starts each BMS-jailed server on demand in its own guest VM. The session stays warm while the
+agent uses it and closes after 10 minutes without requests; the next tool call, resource read, or
+listing restarts it. A server that exits on its own also restarts on its next use. Files the server
+writes under `/home/user` sync back to the workspace while it runs and when it exits. The server
+sees `/home/user` as its MCP root.
+
+In **Connections > MCP Servers**, a BMS-jailed server carries a **BMS** badge. Expand it to see
+its command, working directory, network policy, environment variable names, and whether it is
+running on this host, or to **Remove** it. The same data is available from `GET /api/mcp/bms` and
+`GET /api/mcp/bms/:name`. A local `mcp.json` server or a cluster-registered remote server with the
+same name takes precedence.
+
+You can also declare a BMS-jailed server in `mcp.json` with `transport: "bms"`, `command`, and
+optional `args`, `cwd`, `env`, and `network`; that entry applies to its host only.
 
 ## Register a remote server cluster-wide
 

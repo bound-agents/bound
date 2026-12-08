@@ -34,16 +34,24 @@ export async function runInit(args: InitArgs): Promise<void> {
 	}
 	if (args.withPsk && args.hub) {
 		throw new Error(
-			"--with-psk is spoke-only: the hub lists each spoke's key in psk.json instead of holding host.psk",
+			"--with-psk is spoke-only: the hub lists each spoke's key under psk.peers in config.{js,json} instead of holding host.psk",
 		);
 	}
 	const configDir = args.configDir || "config";
 
-	// Check if config already exists
-	const allowlistPath = resolve(configDir, "allowlist.json");
-	const modelBackendsPath = resolve(configDir, "model_backends.js");
+	// Check if config already exists — the unified config.{js,json} or any legacy
+	// standalone file for the required sections.
+	const configPath = resolve(configDir, "config.js");
+	const existingConfigFiles = [
+		"config.js",
+		"config.json",
+		"allowlist.js",
+		"allowlist.json",
+		"model_backends.js",
+		"model_backends.json",
+	];
 
-	if (!args.force && (existsSync(allowlistPath) || existsSync(modelBackendsPath))) {
+	if (!args.force && existingConfigFiles.some((f) => existsSync(resolve(configDir, f)))) {
 		console.log("Config already exists. Use --force to overwrite.");
 		// Return rather than process.exit so that callers (CLI entrypoint and tests)
 		// continue normally. The CLI's bound.ts already exits 0 after this function
@@ -148,7 +156,7 @@ export async function runInit(args: InitArgs): Promise<void> {
 	// Generate deterministic UUID for operator
 	deterministicUUID(BOUND_NAMESPACE, operatorName);
 
-	// Create allowlist.json
+	// `allowlist` section
 	const allowlistConfig = {
 		default_web_user: operatorName,
 		users: {
@@ -158,7 +166,7 @@ export async function runInit(args: InitArgs): Promise<void> {
 		},
 	};
 
-	// Create model_backends.js
+	// `models` section
 	let modelBackendsConfig: { backends: unknown[]; default: string };
 	if (args.hub) {
 		// Hub-only: no inference backends. Inference is relayed to spokes.
@@ -199,63 +207,69 @@ export async function runInit(args: InitArgs): Promise<void> {
 		};
 	}
 
-	// Write config files
-	writeFileSync(allowlistPath, `${JSON.stringify(allowlistConfig, null, 2)}\n`);
-	writeFileSync(
-		modelBackendsPath,
-		`export default ${JSON.stringify(modelBackendsConfig, null, 2)};\n`,
-	);
+	// Write the unified config.js: allowlist + models, plus the optional sync / mcp
+	// sections when requested. JS (not JSON) so operators can add a
+	// `models.backends[].price(turn)` callback later without renaming the file.
+	const unifiedConfig: Record<string, unknown> = {
+		allowlist: allowlistConfig,
+		models: modelBackendsConfig,
+	};
+	if (args.withSync) {
+		unifiedConfig.sync = { hub: "primary-host" };
+	}
+	if (args.withMcp) {
+		unifiedConfig.mcp = { servers: [] };
+	}
+	writeFileSync(configPath, `export default ${JSON.stringify(unifiedConfig, null, 2)};\n`);
+
+	const sectionNote = [
+		"allowlist",
+		args.hub ? "models (empty — hub relays inference to spokes)" : "models",
+		...(args.withSync ? ["sync (template)"] : []),
+		...(args.withMcp ? ["mcp (template)"] : []),
+	].join(", ");
 
 	if (args.hub) {
 		console.log(`
 Hub initialized successfully!
 
 Created:
-  - ${configDir}/allowlist.json
-  - ${configDir}/model_backends.js (empty — hub relays inference to spokes)
+  - ${configDir}/config.js (sections: ${sectionNote})
 
 Operator: ${operatorName}
 
 Next steps:
-  1. Configure keyring.json with spoke public keys
-  2. Configure sync.json with this hub's URL (or leave blank - hub doesn't point to another hub)
+  1. Add a keyring section to config.js with spoke public keys
+  2. Add a sync section to config.js if needed (a hub doesn't point to another hub)
   3. Set BIND_HOST=0.0.0.0 so spokes can reach this host
   4. Run: bound start
-  5. On each spoke: set sync.hub to this host's URL and add this hub to keyring.json
+  5. On each spoke: set sync.hub to this host's URL and add this hub to its keyring section
 `);
 	} else {
 		console.log(`
 Config initialized successfully!
 
 Created:
-  - ${configDir}/allowlist.json
-  - ${configDir}/model_backends.js
+  - ${configDir}/config.js (sections: ${sectionNote})
 
 Operator: ${operatorName}
 Provider: ${provider}
 ${isUmans ? "Model: (self-configuring — lineup fetched at runtime)" : `Model: ${model}`}
 
 Next steps:
-  1. Review the config files
+  1. Review config.js
   2. Run: bound start
   3. Open http://localhost:3000 in your browser
 `);
 	}
 
-	// Create optional config templates if requested
 	if (args.withSync) {
-		const syncPath = resolve(configDir, "sync.json");
-		const syncConfig = {
-			hub: "primary-host",
-		};
-		writeFileSync(syncPath, `${JSON.stringify(syncConfig, null, 2)}\n`);
-		console.log(`  - ${configDir}/sync.json (template)`);
 		console.log(`\nSync crypto suite: ${DEFAULT_CRYPTO_SUITE} (sync.crypto_suite; the only suite)`);
 		if (args.withPsk) {
 			const dataDir = resolveDataDir(configDir);
 			const encoded = generateLocalPsk(dataDir);
 			console.log(`PSK policy: enabled. Generated ${dataDir}/${LOCAL_PSK_FILE} (mode 0600).`);
-			console.log("Add this under psk.json peers.<this host's site_id> on the hub:");
+			console.log("Add this under psk.peers.<this host's site_id> in the hub's config.{js,json}:");
 			console.log(encoded);
 			console.log(
 				"Both ends must hold the same key; handshakes with the hub fail until it lists this value.",
@@ -265,14 +279,5 @@ Next steps:
 				`PSK policy: disabled (optional). To enable: ${PSK_ENABLE_HINT} (or rerun init with --with-psk on a spoke).`,
 			);
 		}
-	}
-
-	if (args.withMcp) {
-		const mcpPath = resolve(configDir, "mcp.json");
-		const mcpConfig = {
-			servers: [],
-		};
-		writeFileSync(mcpPath, `${JSON.stringify(mcpConfig, null, 2)}\n`);
-		console.log(`  - ${configDir}/mcp.json (template)`);
 	}
 }

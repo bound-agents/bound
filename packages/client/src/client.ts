@@ -3,6 +3,8 @@ import type {
 	Advisory,
 	AdvisoryStatus,
 	AgentFile,
+	ClusterBmsMcpServerMetadata,
+	ClusterBmsMcpServerStatus,
 	ClusterRemoteMcpServerInput,
 	ClusterRemoteMcpServerMetadata,
 	CredentialKind,
@@ -1163,6 +1165,25 @@ export class BoundClient {
 	/** Remove a cluster remote MCP server and its credentials. */
 	async deleteRemoteMcpServer(name: string): Promise<{ deleted: true; name: string }> {
 		return this.fetchJson(`/api/mcp/remote/${encodeURIComponent(name)}`, { method: "DELETE" });
+	}
+
+	/** BMS-jailed local MCP servers (#467), with this host's connection state. */
+	async listBmsMcpServers(): Promise<{
+		servers: Array<
+			ClusterBmsMcpServerMetadata & { connection: ClusterBmsMcpServerStatus["connection"] }
+		>;
+	}> {
+		return this.fetchJson("/api/mcp/bms");
+	}
+
+	/** One BMS-jailed MCP server's config, directory, and connection/tool status. */
+	async getBmsMcpServer(name: string): Promise<{ server: ClusterBmsMcpServerStatus }> {
+		return this.fetchJson(`/api/mcp/bms/${encodeURIComponent(name)}`);
+	}
+
+	/** Remove a BMS-jailed MCP server's registration; its files stay in the workspace. */
+	async deleteBmsMcpServer(name: string): Promise<{ deleted: true; name: string }> {
+		return this.fetchJson(`/api/mcp/bms/${encodeURIComponent(name)}`, { method: "DELETE" });
 	}
 
 	async listConnectorBindings(): Promise<ConnectorBindingsResponse> {

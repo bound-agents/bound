@@ -70,8 +70,8 @@ cd bound
 ```
 
 Choose a provider to configure. For API-key and other providers, run `bound init` with a preset
-from [`bound init`](/bound/operations/cli/#bound-init) or edit `config/model_backends.js`
-using the
+from [`bound init`](/bound/operations/cli/#bound-init) or edit the `models` section of
+`config/config.js` using the
 [configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson). Each provider's setup is described in
 [Model providers](/bound/getting-started/model-providers/).
 
@@ -85,15 +85,15 @@ bound init --hub
 bound login --chatgpt
 ```
 
-After the browser sign-in completes, replace `config/model_backends.js` with:
+After the browser sign-in completes, replace the `models` section of `config/config.js` with:
 
 ```js
-export default {
-  backends: [
-    { id: "chatgpt", provider: "chatgpt-oauth" },
-  ],
-  default: "chatgpt",
-};
+  models: {
+    backends: [
+      { id: "chatgpt", provider: "chatgpt-oauth" },
+    ],
+    default: "chatgpt",
+  },
 ```
 
 </TabItem>
@@ -106,15 +106,15 @@ bound init --hub
 bound login --copilot
 ```
 
-Approve the device code in the browser, then replace `config/model_backends.js` with:
+Approve the device code in the browser, then replace the `models` section of `config/config.js` with:
 
 ```js
-export default {
-  backends: [
-    { id: "copilot", provider: "github-copilot" },
-  ],
-  default: "copilot",
-};
+  models: {
+    backends: [
+      { id: "copilot", provider: "github-copilot" },
+    ],
+    default: "copilot",
+  },
 ```
 
 </TabItem>

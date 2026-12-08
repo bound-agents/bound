@@ -164,6 +164,8 @@ export interface RoutesConfig {
 	 * local replica with `vault_ready: false`; every write is a 503.
 	 */
 	credentialService?: CredentialRouteService | null;
+	/** Live connection state of a BMS-jailed MCP server on this host (#467). */
+	mcpBmsConnection?: import("./mcp-bms").McpBmsConnectionProbe;
 	/** Active vault sealing key for webhook secrets (R-CS25); see `WebhooksRoutesConfig`. */
 	webhookSealingKey?: () => SealingKey | null;
 	/**
@@ -236,10 +238,19 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		),
 		tasks: createTasksRoutes(db),
 		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),
-		mcp: createMcpRoutes(db, {
-			siteId,
-			credentialService: config.credentialService ?? null,
-		}),
+		mcp: createMcpRoutes(
+			db,
+			{
+				siteId,
+				credentialService: config.credentialService ?? null,
+			},
+			{
+				...(config.mcpBmsConnection && { connectionOf: config.mcpBmsConnection }),
+				...(clusterFs && {
+					directoryExists: async (path: string) => (await clusterFs.stat(path)).isDirectory,
+				}),
+			},
+		),
 		mcpApps: createMcpAppsRoutes(
 			db,
 			mcpConfig ?? null,

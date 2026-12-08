@@ -47,25 +47,63 @@ works there as well.
 
 ## Configuration files
 
-| File | Required | Purpose |
-|------|----------|---------|
-| [`allowlist.js` / `allowlist.json`](#allowlistjs--allowlistjson) | Yes | Who may talk to the agent |
-| [`model_backends.js` / `model_backends.json`](#model_backendsjs--model_backendsjson) | Yes | LLM backends, routing, pricing, caching |
-| [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and outbound HTTP policy |
-| [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, Telegram) |
-| [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
-| [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
-| [`psk.js` / `psk.json`](#pskjs--pskjson) | No | Hub-side sync pre-shared keys per spoke (secret) |
-| [`mcp.js` / `mcp.json`](#mcpjs--mcpjson) | No | MCP server connections |
-| [`memory.js` / `memory.json`](#memoryjs--memoryjson) | No | Pinned-memory caps |
+All configuration lives in one file, `config.js` or `config.json`, with one top-level key per section. Every section is optional in the file itself, but `allowlist` and `models` must come from somewhere: either the unified file or a legacy standalone file.
+
+| Section | Legacy standalone file | Required | Purpose |
+|---------|------------------------|----------|---------|
+| `allowlist` | [`allowlist.js` / `allowlist.json`](#allowlistjs--allowlistjson) | Yes | Who may talk to the agent |
+| `models` | [`model_backends.js` / `model_backends.json`](#model_backendsjs--model_backendsjson) | Yes | LLM backends, routing, pricing, caching |
+| `network` | [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and outbound HTTP policy |
+| `platforms` | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, Telegram) |
+| `sync` | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
+| `keyring` | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
+| `psk` | [`psk.js` / `psk.json`](#pskjs--pskjson) | No | Hub-side sync pre-shared keys per spoke (secret) |
+| `mcp` | [`mcp.js` / `mcp.json`](#mcpjs--mcpjson) | No | MCP server connections |
+| `memory` | [`memory.js` / `memory.json`](#memoryjs--memoryjson) | No | Pinned-memory caps |
+
+Each section's body uses the same fields as its legacy file, documented below. A minimal `config.json`:
+
+```json
+{
+  "allowlist": {
+    "default_web_user": "alice",
+    "users": { "alice": { "display_name": "Alice" } }
+  },
+  "models": {
+    "backends": [
+      {
+        "id": "ollama",
+        "provider": "openai-compatible",
+        "model": "llama3",
+        "context_window": 8192,
+        "base_url": "http://localhost:11434/v1",
+        "api_key": "ollama"
+      }
+    ],
+    "default": "ollama"
+  },
+  "psk": { "peers": {} }
+}
+```
+
+An unknown top-level key fails the whole file, as does a `config.js` that does not evaluate. Bound never falls back to `config.json` or to legacy files when the selected unified file is broken.
+
+### Migrating from standalone files
+
+The standalone per-section files are deprecated. Bound resolves each section on its own:
+
+- When `config.js` or `config.json` defines a section, that value is used. A legacy file for the same section is ignored, and Bound logs a warning naming it.
+- When the unified file omits a section, or no unified file exists, Bound loads the legacy file and logs a deprecation warning for it.
+
+So a migration can move one section at a time. `boundctl config consolidate` prints a consolidated file built from the legacy files in the config directory; `--write` writes it, and `--remove-legacy` (with `--write`) deletes the folded-in files. The output is `config.json` unless any legacy input is JavaScript, in which case it is `config.js` and each JavaScript section keeps its original module body, comments and helpers included. Before writing, the command checks that every section loads to the same value from the new file. It refuses to edit an existing `config.js`. Startup, `SIGHUP`, and `boundctl config reload` all apply the same precedence; `boundctl doctor` reads it too.
 
 ---
 
 ## JavaScript alternatives
 
-Every operator config supports a JavaScript alternative: `allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `psk.js`, `mcp.js`, and `memory.js`. When both forms exist, Bound selects `.js`; it never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
+`config.js` takes precedence over `config.json`. Each legacy file likewise has a JavaScript form (`allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `psk.js`, `mcp.js`, `memory.js`) that wins over its JSON twin. Bound never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
 
-A JavaScript file is an ESM-like module that `export default`s one object. Comments and helper declarations (for example a shared pricing function assigned to a `const`) may precede the export. Bound evaluates it in a bounded QuickJS runtime, expands `${NAME}` and `${NAME:-default}` in the resulting string values, then applies the same strict Zod schema as JSON. Expansion runs on evaluated values rather than source text, so template literals such as `` `test-${id}` `` evaluate as ordinary JavaScript; write an env reference as a plain quoted string (`"${API_KEY}"`). JavaScript serves as configuration within a constrained surface: `model_backends.js` alone may contain `backend.price(turn)` callbacks; all other config values must be data.
+A JavaScript file is an ESM-like module that `export default`s one object. Comments and helper declarations (for example a shared pricing function assigned to a `const`) may precede the export. Bound evaluates it in a bounded QuickJS runtime, expands `${NAME}` and `${NAME:-default}` in the resulting string values, then applies the same strict Zod schema as JSON. Expansion runs on evaluated values rather than source text, so template literals such as `` `test-${id}` `` evaluate as ordinary JavaScript; write an env reference as a plain quoted string (`"${API_KEY}"`). JavaScript serves as configuration within a constrained surface: only `price(turn)` callbacks may be functions, at `models.backends[].price` and `models.backends[].model_overrides[*].price` in `config.js`, or the same positions in a legacy `model_backends.js`. A function anywhere else is rejected; all other config values must be data.
 
 ## `allowlist.js` / `allowlist.json`
 
@@ -87,7 +125,7 @@ Maps Bound users to identities on supported platforms.
 
 ## `model_backends.js` / `model_backends.json`
 
-Configures the LLM backends a host serves locally, along with routing, pricing, and caching settings. Only `model_backends.js` supports a `price(turn)` callback; see [JavaScript alternatives](#javascript-alternatives) for module rules.
+Configures the LLM backends a host serves locally, along with routing, pricing, and caching settings. In the unified file this is the `models` section. Only JavaScript (`config.js` or `model_backends.js`) supports a `price(turn)` callback; see [JavaScript alternatives](#javascript-alternatives) for module rules.
 
 An empty `backends` array is valid for a hub-only node that relays all inference to spokes; in that case `default` must be `""`.
 

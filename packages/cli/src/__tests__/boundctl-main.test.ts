@@ -73,7 +73,10 @@ describe("boundctl main() — parsing and routing", () => {
 
 	it("prints the family usage for a missing subcommand (exit 1)", async () => {
 		for (const [family, usage] of [
-			["config", "Usage: boundctl config reload <target>"],
+			[
+				"config",
+				"Usage: boundctl config {reload <target>|consolidate [--write] [--remove-legacy]}",
+			],
 			["skill", "Usage: boundctl skill {list|view|delete|import}"],
 			["webhook", "Usage: boundctl webhook {create|list|delete|update|rotate-secret|"],
 			["task", "Usage: boundctl task update <id>"],

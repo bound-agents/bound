@@ -17,6 +17,7 @@ import {
 	checkShow,
 	checkUpdate,
 } from "./commands/check.js";
+import { runConfigConsolidate } from "./commands/config-consolidate.js";
 import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
 import {
@@ -166,6 +167,11 @@ OPTIONS:
     keyring, psk, sync, platforms, network, memory. allowlist needs a restart.
     Not available on Windows (no SIGHUP); restart instead.
 
+  boundctl config consolidate [--write] [--remove-legacy]
+    Fold legacy per-section files (allowlist, model_backends, network, ...)
+    into config.json, or config.js when any input is JavaScript. Prints the
+    result unless --write; --remove-legacy deletes the folded-in files.
+
   boundctl sync-status
     Display write propagation status for all peers
 
@@ -308,7 +314,7 @@ function unknownSubcommand(
  * by {@link main}, for a missing one.
  */
 const FAMILY_USAGE = {
-	config: "Usage: boundctl config reload <target>",
+	config: "Usage: boundctl config {reload <target>|consolidate [--write] [--remove-legacy]}",
 	skill: "Usage: boundctl skill {list|view|delete|import}",
 	credential: "Usage: boundctl credential {list|set|delete|set-owner|rotate-key|prune-keys}",
 	mcp: "Usage: boundctl mcp {list|add|update|remove}",
@@ -466,7 +472,7 @@ const restoreCommand = buildCommand({
 });
 
 const configRoutes = buildRouteMap({
-	docs: { brief: "Hot-reload configuration", hideRoute: HIDE_UNKNOWN },
+	docs: { brief: "Hot-reload or consolidate configuration", hideRoute: HIDE_UNKNOWN },
 	defaultCommand: UNKNOWN_ROUTE,
 	routes: {
 		reload: buildCommand({
@@ -490,8 +496,39 @@ const configRoutes = buildRouteMap({
 				exitWith(this, await guarded(this.io, "config reload", () => runConfigReload(args)));
 			},
 		}),
+		consolidate: buildCommand({
+			docs: {
+				brief:
+					"Fold legacy per-section config files into config.json (or config.js when any input is JavaScript)",
+			},
+			parameters: {
+				flags: {
+					configDir: configDirFlag,
+					write: booleanFlag("Write the consolidated file instead of printing it"),
+					removeLegacy: booleanFlag("With --write: delete the legacy files that were folded in"),
+				},
+			},
+			async func(
+				this: CliContext,
+				flags: { configDir: string; write: boolean; removeLegacy: boolean },
+			) {
+				const args = {
+					configDir: flags.configDir,
+					write: flags.write,
+					removeLegacy: flags.removeLegacy,
+				};
+				exitWith(
+					this,
+					await guarded(this.io, "config consolidate", async () => {
+						await runConfigConsolidate(args, { log: (line) => this.io.log(line) });
+					}),
+				);
+			},
+		}),
 		[UNKNOWN_ROUTE]: unknownSubcommand({ configDir: configDirFlag }, (io) => {
-			io.error("Error: unknown config subcommand. Use 'config reload <target>'");
+			io.error(
+				"Error: unknown config subcommand. Use 'config reload <target>' or 'config consolidate'",
+			);
 		}),
 	},
 });

@@ -2,9 +2,10 @@
  * MCP subsystem: client connections, command generation, and tool definitions.
  */
 
-import type { MCPServerConfig, Tool } from "@bound/agent";
+import type { BmsSubprocess, MCPServerConfig, Tool } from "@bound/agent";
 import {
 	AuthChallengeRaisedError,
+	createBmsMcpCommand,
 	createClusterConfigMcpTaskRefStore,
 	createWorkspoolCommand,
 	generateMCPCommands,
@@ -40,7 +41,7 @@ async function syncLinuxExecutorCommands(
 	if (!executor) return;
 	try {
 		await executor.syncCommands(
-			[createWorkspoolCommand(), ...mcpCommands, ...remoteMcpCommands],
+			[createWorkspoolCommand(), createBmsMcpCommand(), ...mcpCommands, ...remoteMcpCommands],
 			commandContext,
 		);
 	} catch (error) {
@@ -90,10 +91,43 @@ export function buildMcpToolDefinitions(serverNames: Set<string>): ToolDefinitio
 
 type McpClientFactory = (serverCfg: MCPServerConfig) => MCPClient;
 
+/** The slice of the BMS MCP host (#467) client construction needs. */
+interface BmsMcpSpawnerSource {
+	spawnerFor(config: MCPServerConfig): () => Promise<BmsSubprocess>;
+	release(name: string): Promise<void>;
+}
+
+/**
+ * Late-bound BMS MCP host (#467). The host needs the ClusterFs, which Phase 3
+ * builds after Phase 2 connects MCP servers, so a `bms` server connected
+ * before it is set fails once and the post-startup reload retries it.
+ */
+let bmsMcpHost: BmsMcpSpawnerSource | null = null;
+
+export function setBmsMcpHost(host: BmsMcpSpawnerSource | null): void {
+	bmsMcpHost = host;
+}
+
+/** The lazy spawner a `bms` server's client connects through. */
+function bmsSpawnFor(serverCfg: MCPServerConfig): (() => Promise<BmsSubprocess>) | undefined {
+	if (serverCfg.transport !== "bms") return undefined;
+	return () => {
+		if (!bmsMcpHost) {
+			return Promise.reject(
+				new Error(`BMS executor not ready yet for MCP server "${serverCfg.name}"`),
+			);
+		}
+		return bmsMcpHost.spawnerFor(serverCfg)();
+	};
+}
+
 /** Production client factory: task references persist in the synced cluster_config (#516). */
 function defaultMcpClientFactory(appContext: AppContext): McpClientFactory {
 	const taskRefStore = createClusterConfigMcpTaskRefStore(appContext.db, appContext.siteId);
-	return (serverCfg) => new MCPClient(serverCfg, { taskRefStore });
+	return (serverCfg) => {
+		const bmsSpawn = bmsSpawnFor(serverCfg);
+		return new MCPClient(serverCfg, { taskRefStore, ...(bmsSpawn && { bmsSpawn }) });
+	};
 }
 
 interface ConnectedMcpServer {
@@ -687,6 +721,14 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		}
 		if (diff.removed.includes(serverCfg)) {
 			result.removed.push(serverCfg.name);
+			// A removed BMS-jailed server's VM stops with it (#467).
+			if (serverCfg.transport === "bms") {
+				await bmsMcpHost?.release(serverCfg.name).catch((error: unknown) =>
+					logger.warn(`[mcp-reload] Error stopping BMS VM for ${serverCfg.name}`, {
+						error: formatError(error),
+					}),
+				);
+			}
 		}
 	}
 

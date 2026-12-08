@@ -19,13 +19,19 @@ export {
 } from "./change-log";
 export {
 	type ConfigError,
+	type ConfigSectionLoad,
+	type ConfigSectionSource,
+	collectConfigWarnings,
+	loadConfigSection,
 	loadConfigWithPrecedence,
 	loadModelBackendsConfig,
 	loadOptionalConfigs,
 	loadRequiredConfigs,
 	type OptionalConfigMap,
 	type RequiredConfig,
+	resolveConfigSectionSource,
 	resolveRelayConfig,
+	UNIFIED_CONFIG_BASENAME,
 } from "./config-loader";
 export {
 	BUCKET_DIGEST_MAX_AGE_MS,

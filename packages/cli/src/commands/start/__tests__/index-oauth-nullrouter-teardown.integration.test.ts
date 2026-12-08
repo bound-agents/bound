@@ -32,6 +32,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { installShutdownSignals } from "../../service/shutdown-signal.js";
 import { type NodeHandle, runStart, startNode } from "../index.js";
@@ -86,26 +87,19 @@ describe("bound start — MCP OAuth wiring arm", () => {
 		fakeMcp = startFakeMcpServer();
 
 		await runInit({ ollama: true, name: "oauth-operator", configDir });
-		writeFileSync(
-			join(configDir, "model_backends.js"),
-			`export default ${JSON.stringify(
+		writeConfigSection(configDir, "models", {
+			backends: [
 				{
-					backends: [
-						{
-							id: "fake",
-							provider: "openai-compatible",
-							model: "fake-model",
-							context_window: 8192,
-							base_url: fakeLlm.baseUrl,
-							api_key: "test-key",
-						},
-					],
-					default: "fake",
+					id: "fake",
+					provider: "openai-compatible",
+					model: "fake-model",
+					context_window: 8192,
+					base_url: fakeLlm.baseUrl,
+					api_key: "test-key",
 				},
-				null,
-				2,
-			)};\n`,
-		);
+			],
+			default: "fake",
+		});
 		// An oauth-configured HTTP MCP server is the sole condition under which
 		// createMcpOAuthWiring returns a non-null wiring.
 		writeFileSync(
@@ -180,24 +174,17 @@ describe("bound start — null model router SIGHUP arm", () => {
 		// schema-valid construction that nulls the router. A missing-`default`
 		// config can't be used: the schema's `.refine` rejects it at load time
 		// (config-schemas.ts), at both boot AND SIGHUP reload.
-		writeFileSync(
-			join(configDir, "model_backends.js"),
-			`export default ${JSON.stringify(
+		writeConfigSection(configDir, "models", {
+			backends: [
 				{
-					backends: [
-						{
-							id: "bedrocknoregion",
-							provider: "bedrock",
-							model: "anthropic.claude-dummy",
-							context_window: 8192,
-						},
-					],
-					default: "bedrocknoregion",
+					id: "bedrocknoregion",
+					provider: "bedrock",
+					model: "anthropic.claude-dummy",
+					context_window: 8192,
 				},
-				null,
-				2,
-			)};\n`,
-		);
+			],
+			default: "bedrocknoregion",
+		});
 
 		node = await startNode(
 			{ configDir },
@@ -236,24 +223,17 @@ describe("bound start — null model router SIGHUP arm", () => {
 			// throw before onModelBackendsChanged fires). The callback checks the
 			// closure-captured `modelRouter` (null), not the new config, so any valid
 			// change reaches the `!modelRouter` arm.
-			writeFileSync(
-				join(configDir, "model_backends.js"),
-				`export default ${JSON.stringify(
+			writeConfigSection(configDir, "models", {
+				backends: [
 					{
-						backends: [
-							{
-								id: "bedrocknoregion2",
-								provider: "bedrock",
-								model: "anthropic.claude-dummy-2",
-								context_window: 8192,
-							},
-						],
-						default: "bedrocknoregion2",
+						id: "bedrocknoregion2",
+						provider: "bedrock",
+						model: "anthropic.claude-dummy-2",
+						context_window: 8192,
 					},
-					null,
-					2,
-				)};\n`,
-			);
+				],
+				default: "bedrocknoregion2",
+			});
 			process.emit("SIGHUP");
 			// The SIGHUP handler reloads asynchronously; poll briefly for the warn.
 			const deadline = Date.now() + 5_000;

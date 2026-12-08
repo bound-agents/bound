@@ -94,6 +94,33 @@ describe("SIGHUP handler", () => {
 		expect(mockAppContext.optionalConfig.keyring?.ok).toBe(true);
 	});
 
+	it("reloads sections from config.json and warns about shadowed legacy files", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		writeFileSync(
+			join(tempDir, "config.json"),
+			JSON.stringify({ sync: { hub: "http://unified" }, memory: { pinned_count_cap: 4 } }),
+		);
+		writeFileSync(join(tempDir, "sync.json"), JSON.stringify({ hub: "http://legacy" }));
+		writeFileSync(join(tempDir, "keyring.json"), JSON.stringify({ hosts: {} }));
+		const mockAppContext: TestAppContext = { logger: testLogger, optionalConfig: {} };
+
+		await reloadConfigs({ appContext: mockAppContext, configDir: tempDir, logger: testLogger });
+
+		expect(mockAppContext.optionalConfig.sync?.value).toMatchObject({ hub: "http://unified" });
+		expect(mockAppContext.optionalConfig.memory?.value).toMatchObject({ pinned_count_cap: 4 });
+		expect(mockAppContext.optionalConfig.keyring?.ok).toBe(true);
+		const warnings = testLogger.getMessages("warn").join("\n");
+		expect(warnings).toContain('config.json defines "sync"; ignoring legacy sync.json');
+		expect(warnings).toContain("keyring.json is deprecated");
+
+		writeFileSync(
+			join(tempDir, "config.json"),
+			JSON.stringify({ sync: { hub: "http://unified-2" } }),
+		);
+		await reloadConfigs({ appContext: mockAppContext, configDir: tempDir, logger: testLogger });
+		expect(mockAppContext.optionalConfig.sync?.value).toMatchObject({ hub: "http://unified-2" });
+	});
+
 	it("warns and ignores a crypto_suite change on reload (suite is latched at boot)", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 		writeFileSync(

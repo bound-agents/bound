@@ -88,7 +88,7 @@ describe("bound main()", () => {
 			expect(code).toBe(0);
 			// The config file the preset writes must now exist.
 			const { existsSync } = await import("node:fs");
-			expect(existsSync(join(configDir, "model_backends.js"))).toBe(true);
+			expect(existsSync(join(configDir, "config.js"))).toBe(true);
 		});
 
 		it("returns 1 when init fails (bad region with no preset)", async () => {

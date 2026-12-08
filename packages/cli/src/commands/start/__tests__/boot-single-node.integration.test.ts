@@ -21,6 +21,7 @@ import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoundClient } from "@bound/client";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -78,28 +79,19 @@ describe("bound start — single-node in-process boot", () => {
 		// single backend's base_url at the fake server. init writes an
 		// ollama-preset openai-compatible backend, so only the base_url changes.
 		await runInit({ ollama: true, name: "boot-operator", configDir });
-		const modelBackendsPath = join(configDir, "model_backends.js");
-		const { writeFileSync } = await import("node:fs");
-		writeFileSync(
-			modelBackendsPath,
-			`export default ${JSON.stringify(
+		writeConfigSection(configDir, "models", {
+			backends: [
 				{
-					backends: [
-						{
-							id: "fake",
-							provider: "openai-compatible",
-							model: "fake-model",
-							context_window: 8192,
-							base_url: fake.baseUrl,
-							api_key: "test-key",
-						},
-					],
-					default: "fake",
+					id: "fake",
+					provider: "openai-compatible",
+					model: "fake-model",
+					context_window: 8192,
+					base_url: fake.baseUrl,
+					api_key: "test-key",
 				},
-				null,
-				2,
-			)};\n`,
-		);
+			],
+			default: "fake",
+		});
 
 		// Boot the real node on ephemeral ports. No signal handlers so the test
 		// process keeps its own SIGINT/SIGTERM behavior and nothing leaks.
@@ -211,28 +203,19 @@ describe("bound start — NodeHandle.stop() closes the owned DB before teardown"
 		fake = startFakeOpenAiServer("unused");
 
 		await runInit({ ollama: true, name: "dbclose-operator", configDir });
-		const modelBackendsPath = join(configDir, "model_backends.js");
-		const { writeFileSync } = await import("node:fs");
-		writeFileSync(
-			modelBackendsPath,
-			`export default ${JSON.stringify(
+		writeConfigSection(configDir, "models", {
+			backends: [
 				{
-					backends: [
-						{
-							id: "fake",
-							provider: "openai-compatible",
-							model: "fake-model",
-							context_window: 8192,
-							base_url: fake.baseUrl,
-							api_key: "test-key",
-						},
-					],
-					default: "fake",
+					id: "fake",
+					provider: "openai-compatible",
+					model: "fake-model",
+					context_window: 8192,
+					base_url: fake.baseUrl,
+					api_key: "test-key",
 				},
-				null,
-				2,
-			)};\n`,
-		);
+			],
+			default: "fake",
+		});
 
 		const node = await startNode(
 			{ configDir },

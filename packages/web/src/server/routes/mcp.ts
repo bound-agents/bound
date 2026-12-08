@@ -2,11 +2,13 @@ import type { Database } from "bun:sqlite";
 import {
 	countMcpToolCalls,
 	getMcpDisabledTools,
+	listClusterBmsMcpServers,
 	listClusterRemoteMcpServers,
 	listHostMcpInfo,
 	setMcpToolEnabled,
 } from "@bound/core";
 import { Hono } from "hono";
+import { createMcpBmsRoutes, type McpBmsRoutesDeps } from "./mcp-bms";
 import { createMcpRemoteRoutes, type McpRemoteRoutesDeps } from "./mcp-remote";
 
 /** Every server name any live host advertises, plus every cluster registration. */
@@ -23,16 +25,20 @@ function listKnownMcpServerNames(db: Database): string[] {
 		}
 	}
 	for (const entry of listClusterRemoteMcpServers(db)) names.add(entry.server.name);
+	for (const entry of listClusterBmsMcpServers(db)) names.add(entry.server.name);
 	return [...names].sort();
 }
 
 export function createMcpRoutes(
 	db: Database,
 	remote: McpRemoteRoutesDeps = { siteId: "", credentialService: null },
+	bms: Omit<McpBmsRoutesDeps, "siteId"> = {},
 ) {
 	const app = new Hono()
 		// Cluster-registered remote MCP servers (#492), web router only.
 		.route("/remote", createMcpRemoteRoutes(db, remote))
+		// BMS-jailed local MCP servers (#467).
+		.route("/bms", createMcpBmsRoutes(db, { ...bms, siteId: remote.siteId }))
 
 		/**
 		 * Per-tool call counts (#512) for every known server, aggregated from
@@ -364,11 +370,16 @@ export function createMcpRoutes(
 				const clusterNames = new Set(
 					listClusterRemoteMcpServers(db).map((entry) => entry.server.name),
 				);
+				const bmsNames = new Set(listClusterBmsMcpServers(db).map((entry) => entry.server.name));
 				const listed = new Set(servers.map((server) => server.name));
 				const annotated = [
 					...servers.map((server) => ({
 						...server,
-						source: clusterNames.has(server.name) ? ("cluster" as const) : ("local" as const),
+						source: clusterNames.has(server.name)
+							? ("cluster" as const)
+							: bmsNames.has(server.name)
+								? ("bms" as const)
+								: ("local" as const),
 					})),
 					...[...clusterNames]
 						.filter((name) => !listed.has(name))
@@ -378,6 +389,16 @@ export function createMcpRoutes(
 							tools: [],
 							divergence: [],
 							source: "cluster" as const,
+						})),
+					// BMS-jailed servers connect on demand; list them before first use.
+					...[...bmsNames]
+						.filter((name) => !listed.has(name) && !clusterNames.has(name))
+						.map((name) => ({
+							name,
+							hosts: [],
+							tools: [],
+							divergence: [],
+							source: "bms" as const,
 						})),
 				].sort((a, b) => a.name.localeCompare(b.name));
 

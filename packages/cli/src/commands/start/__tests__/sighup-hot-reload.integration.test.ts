@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -53,34 +54,27 @@ function dataDirFor(configDir: string): string {
 
 /** Write a model_backends.js with the given default id (both backends point at the fake). */
 function writeModelBackends(configDir: string, baseUrl: string, defaultId: string): void {
-	writeFileSync(
-		join(configDir, "model_backends.js"),
-		`export default ${JSON.stringify(
+	writeConfigSection(configDir, "models", {
+		backends: [
 			{
-				backends: [
-					{
-						id: "fake",
-						provider: "openai-compatible",
-						model: "fake-model",
-						context_window: 8192,
-						base_url: baseUrl,
-						api_key: "test-key",
-					},
-					{
-						id: "fake2",
-						provider: "openai-compatible",
-						model: "fake-model-2",
-						context_window: 8192,
-						base_url: baseUrl,
-						api_key: "test-key",
-					},
-				],
-				default: defaultId,
+				id: "fake",
+				provider: "openai-compatible",
+				model: "fake-model",
+				context_window: 8192,
+				base_url: baseUrl,
+				api_key: "test-key",
 			},
-			null,
-			2,
-		)};\n`,
-	);
+			{
+				id: "fake2",
+				provider: "openai-compatible",
+				model: "fake-model-2",
+				context_window: 8192,
+				base_url: baseUrl,
+				api_key: "test-key",
+			},
+		],
+		default: defaultId,
+	});
 }
 
 describe("startNode — SIGHUP config hot-reload callbacks", () => {

@@ -34,6 +34,7 @@ import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler } from "../../sighup.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
+import { createBmsMcpHost } from "./bms-mcp-host.js";
 import type { StartArgs } from "./bootstrap.js";
 import { initBootstrap } from "./bootstrap.js";
 import {
@@ -56,7 +57,7 @@ import {
 	toRouterConfig,
 	wireBackendReadiness,
 } from "./inference.js";
-import { initMcp, reconnectResolvedMcpServer, reloadMcpServers } from "./mcp.js";
+import { initMcp, reconnectResolvedMcpServer, reloadMcpServers, setBmsMcpHost } from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { createOAuthCallbackRelayWiring, createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
@@ -314,6 +315,17 @@ async function bootNode(
 	stack.defer(async () => {
 		await sandbox?.executor?.dispose();
 	});
+	// #467: BMS-jailed MCP servers run in dedicated unkernel VMs over this
+	// host's ClusterFs. Bound after Phase 3; the post-startup reload connects
+	// any `bms` server Phase 2 could not spawn yet.
+	if (clusterFsObj) {
+		const bmsMcpHost = createBmsMcpHost({ clusterFs: clusterFsObj.fs, logger: appContext.logger });
+		setBmsMcpHost(bmsMcpHost);
+		stack.defer(async () => {
+			setBmsMcpHost(null);
+			await bmsMcpHost.dispose();
+		});
+	}
 	const mcpCommandContext = commandContext ?? {
 		db: appContext.db,
 		siteId: appContext.siteId,

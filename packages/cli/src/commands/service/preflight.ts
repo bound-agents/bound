@@ -13,6 +13,11 @@ const REQUIRED_CONFIGS = ["allowlist", "model_backends"] as const;
 
 /** Required config basenames with neither a `.js` nor a `.json` file. Never loads them. */
 export function missingConfigs(configDir: string): string[] {
+	// A unified config.{js,json} may supply either section; the full load in
+	// openContext reports a section missing from both sources.
+	if (existsSync(join(configDir, "config.js")) || existsSync(join(configDir, "config.json"))) {
+		return [];
+	}
 	return REQUIRED_CONFIGS.filter(
 		(name) =>
 			!existsSync(join(configDir, `${name}.js`)) && !existsSync(join(configDir, `${name}.json`)),

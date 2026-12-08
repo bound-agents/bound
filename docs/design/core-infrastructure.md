@@ -777,6 +777,18 @@ Sets `deleted = 1` and `modified_at = now` on the row, then logs the full tombst
 
 `config-loader.ts` handles reading, parsing, environment variable expansion, and Zod validation of all configuration files. Every function returns a `Result` rather than throwing.
 
+#### Unified config and per-section precedence
+
+Configuration lives in one `config.js` (preferred) or `config.json` validated against `unifiedConfigSchema` (`@bound/shared`): a strict object whose nine optional sections are listed in `UNIFIED_CONFIG_SECTIONS` together with the legacy basename each replaces (`allowlist`→`allowlist`, `models`→`model_backends`, `network`, `platforms`, `sync`, `keyring`, `psk`, `mcp`, `memory`).
+
+`loadConfigSection(configDir, basename, schema)` resolves one section and returns `{ result, source?, warning? }`:
+
+- The unified file is read once per call without validating section bodies. An unknown top-level key, invalid JSON, a non-object, or a failed `config.js` evaluation is an error for every section; nothing falls back to `config.json` or legacy files.
+- When the unified file defines the section, its value is env-expanded and validated per section (errors are labelled `config.json (sync)`). Any `<basename>.js` / `<basename>.json` on disk is reported in `warning` as shadowed.
+- Otherwise the legacy `<basename>.js` (preferred) or `<basename>.json` loads as before, and `warning` marks it deprecated. A basename with no unified section stays on the legacy path with no warning.
+
+`loadConfigWithPrecedence` is the `result`-only wrapper every caller uses (required configs, `loadOptionalConfigs`, `set-hub`, `doctor`, `config reload`). `resolveConfigSectionSource` reports the source file without validating; `loadModelBackendsConfig` in `@bound/agent` uses it to compile `price(turn)` callbacks from `config.models.backends` in `config.js` or from `config.backends` in a legacy `model_backends.js`. `config.js` evaluation additionally rejects any function outside `models.backends[i].price` and `models.backends[i].model_overrides[k].price`. `collectConfigWarnings(configDir)` gathers every shadow and deprecation warning; `createAppContext` logs them at boot and `reloadConfigs` logs them on each `SIGHUP`.
+
 #### `expandEnvVars`
 
 ```typescript
@@ -832,7 +844,7 @@ type RequiredConfig = {
 };
 ```
 
-Loads `allowlist.json` and `model_backends.json` in parallel, collects all errors, and returns either the combined `RequiredConfig` or the full list of `ConfigError` objects. A missing required config is a fatal startup error.
+Loads the `allowlist` and `models` sections (unified file first, then `allowlist.*` / `model_backends.*`), collects all errors, and returns either the combined `RequiredConfig` or the full list of `ConfigError` objects. A section missing from both sources is a fatal startup error.
 
 #### `loadOptionalConfigs`
 
@@ -842,7 +854,7 @@ function loadOptionalConfigs(configDir: string): OptionalConfigs
 type OptionalConfigs = Record<string, Result<Record<string, unknown>, ConfigError>>
 ```
 
-Attempts to load all six optional config files. Files that are absent (ENOENT) are silently omitted from the returned map. Files that are present but fail validation are included as `err(ConfigError)` entries so the caller can surface them. The keys in the returned map are the logical config names (`"network"`, `"platforms"`, `"sync"`, `"keyring"`, `"mcp"`, `"cronSchedules"`).
+Loads every optional section (`network`, `platforms`, `sync`, `keyring`, `psk`, `mcp`, `memory`) through `loadConfigSection`. Sections absent from both the unified file and their legacy file are omitted from the returned map. Sections that are present but fail validation are included as `err(ConfigError)` entries so the caller can surface them. Keys are the legacy basenames.
 
 ```typescript
 const optionals = loadOptionalConfigs("/etc/bound/config");

@@ -27,6 +27,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -47,26 +48,19 @@ function dataDirFor(configDir: string): string {
 }
 
 function writeHubBackend(configDir: string, baseUrl: string): void {
-	writeFileSync(
-		join(configDir, "model_backends.js"),
-		`export default ${JSON.stringify(
+	writeConfigSection(configDir, "models", {
+		backends: [
 			{
-				backends: [
-					{
-						id: "fake",
-						provider: "openai-compatible",
-						model: "fake-model",
-						context_window: 8192,
-						base_url: baseUrl,
-						api_key: "test-key",
-					},
-				],
-				default: "fake",
+				id: "fake",
+				provider: "openai-compatible",
+				model: "fake-model",
+				context_window: 8192,
+				base_url: baseUrl,
+				api_key: "test-key",
 			},
-			null,
-			2,
-		)};\n`,
-	);
+		],
+		default: "fake",
+	});
 }
 
 describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () => {
@@ -91,10 +85,7 @@ describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () =
 		writeHubBackend(hubConfigDir, fake.baseUrl);
 		// Spoke has NO local backend: it relays inference to the hub. Empty
 		// backends is valid hub-only/spoke mode (default must be "").
-		writeFileSync(
-			join(spokeConfigDir, "model_backends.js"),
-			`export default ${JSON.stringify({ backends: [], default: "" }, null, 2)};\n`,
-		);
+		writeConfigSection(spokeConfigDir, "models", { backends: [], default: "" });
 
 		// Keypairs so both sides have real identities for the keyring.
 		const hubData = dataDirFor(hubConfigDir);

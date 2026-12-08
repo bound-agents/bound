@@ -11,7 +11,7 @@ import {
 	TypedEventEmitter,
 } from "@bound/shared";
 import type { OptionalConfigMap, RequiredConfig } from "./config-loader";
-import { loadOptionalConfigs, loadRequiredConfigs } from "./config-loader";
+import { collectConfigWarnings, loadOptionalConfigs, loadRequiredConfigs } from "./config-loader";
 import { createDatabase } from "./database";
 import { applyMetricsSchema } from "./metrics-schema";
 import { ensureHostMetaSiteId } from "./repositories/host-meta";
@@ -59,6 +59,11 @@ export async function createAppContext(
 	}
 
 	const logger = createLogger("@bound/core", "app-context");
+	// Per-section migration to config.{js,json}: name every shadowed or
+	// deprecated legacy file once at boot.
+	for (const warning of await collectConfigWarnings(configDir)) {
+		logger.warn(warning);
+	}
 	// #440: log BEFORE opening the DB so a slow open or migration is attributed
 	// to the database, not to whichever phase logged last.
 	logger.info("Initializing database", { dbPath });

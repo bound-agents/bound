@@ -1,0 +1,204 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+	type AppContext,
+	applySchema,
+	upsertClusterBmsMcpServer,
+	upsertClusterRemoteMcpServer,
+} from "@bound/core";
+import type { McpConfig } from "@bound/shared";
+import { createBmsMcpHost } from "../bms-mcp-host";
+import { materializeClusterBmsMcpServer, resolveEffectiveMcpConfig } from "../effective-mcp-config";
+
+const SITE = "site-a";
+let db: Database;
+let logs: Array<{ level: string; msg: string }>;
+
+function ctx(
+	local: McpConfig["servers"] | null,
+): Pick<AppContext, "db" | "optionalConfig" | "logger"> {
+	const mk = (level: string) => (msg: string) => {
+		logs.push({ level, msg });
+	};
+	return {
+		db,
+		optionalConfig: (local ? { mcp: { ok: true, value: { servers: local } } } : {}) as never,
+		logger: { info: mk("info"), warn: mk("warn"), error: mk("error"), debug: mk("debug") } as never,
+	};
+}
+
+beforeEach(() => {
+	db = new Database(":memory:");
+	applySchema(db);
+	logs = [];
+});
+afterEach(() => db.close());
+
+describe("effective MCP config: BMS-jailed servers (#467)", () => {
+	it("merges mcp.bms:* with defaults, even before the credential store exists", () => {
+		upsertClusterBmsMcpServer(
+			db,
+			{ name: "files", transport: "bms", command: "node", args: ["s.js"], env: { A: "1" } },
+			SITE,
+		);
+		const config = resolveEffectiveMcpConfig(ctx(null), null);
+		expect(config.servers).toEqual([
+			{
+				name: "files",
+				transport: "bms",
+				command: "node",
+				args: ["s.js"],
+				cwd: "/home/user/mcp-servers/files",
+				env: { A: "1" },
+				network: "deny",
+			},
+		]);
+	});
+
+	it("lets local and remote servers shadow a BMS server of the same name, logging once", () => {
+		upsertClusterBmsMcpServer(db, { name: "dup", transport: "bms", command: "a" }, SITE);
+		upsertClusterBmsMcpServer(db, { name: "rem", transport: "bms", command: "b" }, SITE);
+		upsertClusterBmsMcpServer(db, { name: "solo", transport: "bms", command: "c" }, SITE);
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "rem", transport: "http", url: "https://r.test" },
+			SITE,
+		);
+		const seen = new Set<string>();
+		const local: McpConfig["servers"] = [{ name: "dup", transport: "stdio", command: "x" }];
+		const config = resolveEffectiveMcpConfig(ctx(local), null, { logOnce: seen });
+		expect(config.servers.map((s) => `${s.name}:${s.transport}`)).toEqual([
+			"dup:stdio",
+			"solo:bms",
+		]);
+		resolveEffectiveMcpConfig(ctx(local), null, { logOnce: seen });
+		expect(logs.filter((l) => l.msg.includes("shadows the BMS-jailed")).length).toBe(2);
+	});
+
+	it("materializes optional fields only when set", () => {
+		expect(
+			materializeClusterBmsMcpServer({
+				name: "x",
+				transport: "bms",
+				command: "c",
+				cwd: "/home/user/x",
+				network: "allow",
+				allow_tools: ["a"],
+				confirm: ["b"],
+				log_level: "debug",
+			}),
+		).toEqual({
+			name: "x",
+			transport: "bms",
+			command: "c",
+			cwd: "/home/user/x",
+			network: "allow",
+			allow_tools: ["a"],
+			confirm: ["b"],
+			log_level: "debug",
+		});
+	});
+
+	it("survives a failing BMS read", () => {
+		const broken = ctx(null);
+		const throwing = {
+			...broken,
+			db: {
+				query: () => {
+					throw new Error("boom");
+				},
+				prepare: () => {
+					throw new Error("boom");
+				},
+			} as never,
+		};
+		const config = resolveEffectiveMcpConfig(throwing, null);
+		expect(config.servers).toEqual([]);
+		expect(logs.some((l) => l.msg.includes("failed to read BMS-jailed"))).toBe(true);
+	});
+});
+
+describe("BMS MCP host (#467)", () => {
+	function fakeExecutor() {
+		const calls: Array<{ file: string; args: readonly string[]; opts: unknown }> = [];
+		const state = {
+			network: "deny" as "deny" | "allow",
+			disposed: 0,
+			synced: 0,
+			subprocessCount: 0,
+		};
+		const executor = {
+			get network() {
+				return state.network;
+			},
+			async setNetwork(policy: "deny" | "allow") {
+				state.network = policy;
+			},
+			warm: true,
+			get subprocessCount() {
+				return state.subprocessCount;
+			},
+			async syncWorkspace() {
+				state.synced++;
+			},
+			async spawn(file: string, args: readonly string[], opts: unknown) {
+				calls.push({ file, args, opts });
+				return { pid: 1 } as never;
+			},
+			async dispose() {
+				state.disposed++;
+			},
+		};
+		return { executor, calls, state };
+	}
+
+	it("creates one executor per server, follows its network policy, and releases it", async () => {
+		const made: Array<{ options: { network?: string }; fake: ReturnType<typeof fakeExecutor> }> =
+			[];
+		const host = createBmsMcpHost({
+			clusterFs: {} as never,
+			logger: { warn() {}, info() {}, debug() {} },
+			syncIntervalMs: 10,
+			createExecutor: (options) => {
+				const fake = fakeExecutor();
+				fake.state.network = (options.network ?? "deny") as "deny" | "allow";
+				made.push({ options, fake });
+				return fake.executor as never;
+			},
+		});
+		await host.spawnerFor({
+			name: "a",
+			transport: "bms",
+			command: "node",
+			args: ["s.js"],
+			cwd: "/home/user/a",
+			env: { K: "v" },
+		})();
+		expect(made.length).toBe(1);
+		expect(made[0]?.options.network).toBe("deny");
+		expect(made[0]?.fake.calls[0]).toEqual({
+			file: "node",
+			args: ["s.js"],
+			opts: { cwd: "/home/user/a", env: { K: "v" }, timeoutMs: 120_000 },
+		});
+		await host.spawnerFor({ name: "a", transport: "bms", command: "node", network: "allow" })();
+		expect(made.length).toBe(1);
+		expect(made[0]?.fake.state.network).toBe("allow");
+		expect(host.isWarm("a")).toBe(true);
+		expect(host.isWarm("b")).toBe(false);
+
+		const first = made[0];
+		if (!first) throw new Error("no executor");
+		first.fake.state.subprocessCount = 1;
+		await Bun.sleep(30);
+		expect(made[0]?.fake.state.synced).toBeGreaterThan(0);
+
+		await expect(host.spawnerFor({ name: "c", transport: "bms" })()).rejects.toThrow("no command");
+		await host.release("a");
+		await host.release("a");
+		expect(made[0]?.fake.state.disposed).toBe(1);
+		await host.spawnerFor({ name: "b", transport: "bms", command: "x" })();
+		await host.dispose();
+		expect(made[1]?.fake.state.disposed).toBe(1);
+	});
+});

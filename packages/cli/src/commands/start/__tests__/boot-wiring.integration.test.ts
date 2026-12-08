@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { createWebhookBinding } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { type NodeHandle, startNode } from "../index.js";
 
@@ -68,26 +69,19 @@ describe("bound start — fully configured boot wiring", () => {
 		fake = startFakeOpenAiServer("configured pong");
 
 		await runInit({ ollama: true, name: "wiring-operator", configDir });
-		writeFileSync(
-			join(configDir, "model_backends.js"),
-			`export default ${JSON.stringify(
+		writeConfigSection(configDir, "models", {
+			backends: [
 				{
-					backends: [
-						{
-							id: "fake",
-							provider: "openai-compatible",
-							model: "fake-model",
-							context_window: 8192,
-							base_url: fake.baseUrl,
-							api_key: "test-key",
-						},
-					],
-					default: "fake",
+					id: "fake",
+					provider: "openai-compatible",
+					model: "fake-model",
+					context_window: 8192,
+					base_url: fake.baseUrl,
+					api_key: "test-key",
 				},
-				null,
-				2,
-			)};\n`,
-		);
+			],
+			default: "fake",
+		});
 
 		// Pre-generate the keypair so we can write a self-referential keyring
 		// (the single peer is this host). A keyring with ≥1 peer is what makes

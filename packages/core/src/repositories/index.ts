@@ -25,6 +25,7 @@ export * from "./checks";
 export * from "./client-sessions";
 export * from "./cluster-config";
 export * from "./cluster-mcp";
+export * from "./cluster-mcp-bms";
 export * from "./connector-handles";
 export * from "./create-webhook-binding";
 export * from "./credentials";

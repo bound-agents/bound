@@ -9,6 +9,7 @@ import type {
 	NetworkConfig,
 	PlatformsConfig,
 	PskConfig,
+	UnifiedConfigSection,
 } from "@bound/shared";
 import {
 	err,
@@ -24,11 +25,46 @@ import {
 	relaySchema,
 	type SyncConfig,
 	syncSchema,
+	UNIFIED_CONFIG_SECTIONS,
 } from "@bound/shared";
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
 import type { QuickJSWASMModule } from "quickjs-emscripten-core";
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
 import { setInterruptBudget } from "./quickjs-interrupt-budget";
+
+/** Basename of the unified config file (`config.js` / `config.json`). */
+export const UNIFIED_CONFIG_BASENAME = "config";
+
+/** Unified section that replaces each legacy standalone basename. */
+const SECTION_BY_LEGACY_BASENAME = new Map<string, UnifiedConfigSection>(
+	(Object.entries(UNIFIED_CONFIG_SECTIONS) as Array<[UnifiedConfigSection, string]>).map(
+		([section, basename]) => [basename, section],
+	),
+);
+
+/**
+ * In-VM walk run on `config.js` only: the evaluated object may carry functions
+ * solely at `models.backends[i].price` and
+ * `models.backends[i].model_overrides[key].price`. Anything else would be
+ * silently dropped by serialization, so it is rejected instead.
+ */
+const UNIFIED_FUNCTION_POLICY = `
+	const allowedFn = (p) =>
+		(p.length === 4 && p[0] === "models" && p[1] === "backends" && p[3] === "price") ||
+		(p.length === 6 && p[0] === "models" && p[1] === "backends" && p[3] === "model_overrides" && p[5] === "price");
+	const walk = (value, path) => {
+		if (typeof value === "function") {
+			if (!allowedFn(path)) {
+				throw new Error("only models.backends[].price or models.backends[].model_overrides[*].price may be a function (found at " + path.join(".") + ")");
+			}
+			return;
+		}
+		if (value !== null && typeof value === "object" && path.length < 64) {
+			for (const [key, child] of Object.entries(value)) walk(child, [...path, key]);
+		}
+	};
+	walk(config, []);
+`;
 
 const JS_CONFIG_MEMORY_LIMIT_BYTES = 8 * 1024 * 1024;
 const JS_CONFIG_STACK_LIMIT_BYTES = 256 * 1024;
@@ -46,7 +82,11 @@ function errorMessage(value: unknown): string {
 	return String(value);
 }
 
-async function evaluateJavaScriptConfig(source: string, filename: string): Promise<unknown> {
+async function evaluateJavaScriptConfig(
+	source: string,
+	filename: string,
+	enforceUnifiedFunctionPolicy = false,
+): Promise<unknown> {
 	const runtime = (await getQuickJS()).newRuntime();
 	runtime.setMemoryLimit(JS_CONFIG_MEMORY_LIMIT_BYTES);
 	runtime.setMaxStackSize(JS_CONFIG_STACK_LIMIT_BYTES);
@@ -54,8 +94,9 @@ async function evaluateJavaScriptConfig(source: string, filename: string): Promi
 	const vm = runtime.newContext();
 	try {
 		const body = source.replace(/\bexport\s+default\s+/, "return (").replace(/;?\s*$/, ");");
+		const policy = enforceUnifiedFunctionPolicy ? UNIFIED_FUNCTION_POLICY : "";
 		const result = vm.evalCode(
-			`(() => { "use strict"; const config = (() => { ${body} })(); if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("${filename} must export an object"); return config; })()`,
+			`(() => { "use strict"; const config = (() => { ${body} })(); if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("${filename} must export an object"); ${policy} return config; })()`,
 			filename,
 		);
 		if (result.error) {
@@ -182,7 +223,221 @@ function validateConfig<T>(
 	return err({ filename, message: "Validation failed: unknown error", fieldErrors });
 }
 
+/** Where a config section was resolved from. */
+export interface ConfigSectionSource {
+	/** File the section is read from (`config.js`, `sync.json`, ...). */
+	filename: string;
+	/** True when the section comes from the unified `config.{js,json}`. */
+	unified: boolean;
+}
+
+/** A loaded config section plus its provenance and any migration warning. */
+export interface ConfigSectionLoad<T> {
+	result: Result<T, ConfigError>;
+	/** Absent when no file defines the section. */
+	source?: ConfigSectionSource;
+	/** Shadowed-legacy-file or legacy-deprecation warning, when one applies. */
+	warning?: string;
+}
+
+type UnifiedConfigRead =
+	| { kind: "absent" }
+	| { kind: "loaded"; filename: string; sections: Record<string, unknown> }
+	| { kind: "error"; error: ConfigError };
+
+/**
+ * Read the unified `config.js` (preferred) or `config.json` without validating
+ * section bodies. An unknown top-level key, a syntax error, or a failed
+ * evaluation is an error for every section: there is no fallback to
+ * `config.json` or to legacy files when the selected unified file is broken.
+ */
+async function readUnifiedConfig(configDir: string): Promise<UnifiedConfigRead> {
+	const jsFilename = `${UNIFIED_CONFIG_BASENAME}.js`;
+	const jsonFilename = `${UNIFIED_CONFIG_BASENAME}.json`;
+	let filename: string;
+	let raw: unknown;
+	try {
+		if (existsSync(join(configDir, jsFilename))) {
+			filename = jsFilename;
+			const source = readFileSync(join(configDir, jsFilename), "utf-8");
+			raw = await evaluateJavaScriptConfig(source, jsFilename, true);
+		} else if (existsSync(join(configDir, jsonFilename))) {
+			filename = jsonFilename;
+			raw = JSON.parse(readFileSync(join(configDir, jsonFilename), "utf-8"));
+		} else {
+			return { kind: "absent" };
+		}
+	} catch (error) {
+		const selected = existsSync(join(configDir, jsFilename)) ? jsFilename : jsonFilename;
+		return {
+			kind: "error",
+			error: {
+				filename: selected,
+				message:
+					error instanceof SyntaxError && selected === jsonFilename
+						? `Invalid JSON: ${error.message}`
+						: error instanceof Error
+							? error.message
+							: "Unknown error loading unified config file",
+				fieldErrors: {},
+			},
+		};
+	}
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		return {
+			kind: "error",
+			error: { filename, message: `${filename} must contain an object`, fieldErrors: {} },
+		};
+	}
+	const sections = raw as Record<string, unknown>;
+	const unknownKeys = Object.keys(sections).filter((key) => !(key in UNIFIED_CONFIG_SECTIONS));
+	if (unknownKeys.length > 0) {
+		const fieldErrors: Record<string, string[]> = {};
+		for (const key of unknownKeys) fieldErrors[key] = ["Unrecognized config section"];
+		return {
+			kind: "error",
+			error: {
+				filename,
+				message: `Validation failed: unrecognized top-level section(s) ${unknownKeys
+					.map((key) => `"${key}"`)
+					.join(", ")} (supported: ${Object.keys(UNIFIED_CONFIG_SECTIONS).join(", ")})`,
+				fieldErrors,
+			},
+		};
+	}
+	return { kind: "loaded", filename, sections };
+}
+
+function existingLegacyFiles(configDir: string, basename: string): string[] {
+	return [`${basename}.js`, `${basename}.json`].filter((name) => existsSync(join(configDir, name)));
+}
+
+function shadowWarning(unifiedFile: string, section: string, shadowed: string[]): string {
+	return `${unifiedFile} defines "${section}"; ignoring legacy ${shadowed.join(" and ")} (delete the legacy file once the migration is verified)`;
+}
+
+function deprecationWarning(legacyFile: string, section: string): string {
+	return `${legacyFile} is deprecated; move it under "${section}" in config.js or config.json (boundctl config consolidate)`;
+}
+
+/**
+ * Resolve which file supplies `basename`'s section without validating it.
+ * Returns null when neither the unified file nor a legacy file defines it.
+ */
+export async function resolveConfigSectionSource(
+	configDir: string,
+	basename: string,
+): Promise<(ConfigSectionSource & { warning?: string }) | null> {
+	const section = SECTION_BY_LEGACY_BASENAME.get(basename);
+	if (section) {
+		const unified = await readUnifiedConfig(configDir);
+		if (unified.kind === "error") return { filename: unified.error.filename, unified: true };
+		if (unified.kind === "loaded" && unified.sections[section] !== undefined) {
+			const shadowed = existingLegacyFiles(configDir, basename);
+			return {
+				filename: unified.filename,
+				unified: true,
+				warning:
+					shadowed.length > 0 ? shadowWarning(unified.filename, section, shadowed) : undefined,
+			};
+		}
+	}
+	const [legacy] = existingLegacyFiles(configDir, basename);
+	if (!legacy) return null;
+	return {
+		filename: legacy,
+		unified: false,
+		warning: section ? deprecationWarning(legacy, section) : undefined,
+	};
+}
+
+/**
+ * Load one config section with per-section migration precedence: a section
+ * present in `config.{js,json}` wins over its legacy standalone file (which is
+ * reported as shadowed); an absent section falls back to the legacy
+ * `<basename>.js` / `<basename>.json` (reported as deprecated).
+ */
+export async function loadConfigSection<T>(
+	configDir: string,
+	basename: string,
+	schema: ZodSchema<T>,
+): Promise<ConfigSectionLoad<T>> {
+	const section = SECTION_BY_LEGACY_BASENAME.get(basename);
+	if (section) {
+		const unified = await readUnifiedConfig(configDir);
+		if (unified.kind === "error") {
+			return {
+				result: err(unified.error),
+				source: { filename: unified.error.filename, unified: true },
+			};
+		}
+		if (unified.kind === "loaded" && unified.sections[section] !== undefined) {
+			const label = `${unified.filename} (${section})`;
+			let result: Result<T, ConfigError>;
+			try {
+				// Expand per section so an undefined env ref in one section cannot
+				// break the others.
+				result = validateConfig(label, schema, expandEnvVarsInObject(unified.sections[section]));
+			} catch (error) {
+				result = err({
+					filename: label,
+					message: error instanceof Error ? error.message : String(error),
+					fieldErrors: {},
+				});
+			}
+			const shadowed = existingLegacyFiles(configDir, basename);
+			return {
+				result,
+				source: { filename: unified.filename, unified: true },
+				warning:
+					shadowed.length > 0 ? shadowWarning(unified.filename, section, shadowed) : undefined,
+			};
+		}
+	}
+
+	const result = await loadLegacyConfig(configDir, basename, schema);
+	const [legacy] = existingLegacyFiles(configDir, basename);
+	if (!legacy) {
+		if (section && !result.ok && result.error.notFound) {
+			result.error.message = `${result.error.message} (and no "${section}" section in config.js or config.json)`;
+		}
+		return { result };
+	}
+	return {
+		result,
+		source: { filename: legacy, unified: false },
+		warning: section ? deprecationWarning(legacy, section) : undefined,
+	};
+}
+
+/**
+ * Load `basename`'s config: the unified `config.{js,json}` section when it is
+ * defined there, else the legacy `<basename>.js` (preferred) or
+ * `<basename>.json`. A legacy `.js` that fails to evaluate is reported against
+ * itself; it never falls back to the JSON file.
+ */
 export async function loadConfigWithPrecedence<T>(
+	configDir: string,
+	basename: string,
+	schema: ZodSchema<T>,
+): Promise<Result<T, ConfigError>> {
+	return (await loadConfigSection(configDir, basename, schema)).result;
+}
+
+/**
+ * Every migration warning for `configDir`: shadowed legacy files (the unified
+ * file defines the section) and deprecated legacy files still in use.
+ */
+export async function collectConfigWarnings(configDir: string): Promise<string[]> {
+	const warnings: string[] = [];
+	for (const basename of Object.values(UNIFIED_CONFIG_SECTIONS)) {
+		const source = await resolveConfigSectionSource(configDir, basename);
+		if (source?.warning) warnings.push(source.warning);
+	}
+	return warnings;
+}
+
+async function loadLegacyConfig<T>(
 	configDir: string,
 	basename: string,
 	schema: ZodSchema<T>,
@@ -291,6 +546,11 @@ async function loadOptionalConfig<K extends OptionalConfigKey>(
 	}
 }
 
+/**
+ * Load every optional section. Each one resolves independently through
+ * {@link loadConfigSection}: from `config.{js,json}` when defined there, else
+ * from its legacy standalone file.
+ */
 export async function loadOptionalConfigs(configDir: string): Promise<OptionalConfigMap> {
 	const configs: OptionalConfigMap = {};
 	// config-keys.test.ts scans this file for `key: "..."` literals.

@@ -1,0 +1,371 @@
+import { describe, expect, it } from "bun:test";
+import { BmsClientTransport, type BmsSubprocess } from "../mcp-bms-transport";
+import { MCPClient, toGuestMcpRoots } from "../mcp-client";
+
+interface FakeProc extends BmsSubprocess {
+	/** JSON-RPC messages the client wrote to stdin. */
+	received: unknown[];
+	/** Push raw bytes onto stdout. */
+	emitStdout(text: string): void;
+	emitStderr(text: string): void;
+	/** End the program as if it exited. */
+	exit(code: number): void;
+	closed: boolean;
+	killed: string[];
+}
+
+/**
+ * A fake guest program. With `serve`, it answers JSON-RPC requests like a tiny
+ * MCP server (initialize, tools/list, tools/call, roots via a server request).
+ */
+function fakeProc(serve?: (msg: Record<string, unknown>, proc: FakeProc) => void): FakeProc {
+	let out!: ReadableStreamDefaultController<Uint8Array>;
+	let err!: ReadableStreamDefaultController<Uint8Array>;
+	let resolveEnded!: (end: { kind: string; exitCode: number | null }) => void;
+	const enc = new TextEncoder();
+	const dec = new TextDecoder();
+	let pending = "";
+	const ended = new Promise<{ kind: string; exitCode: number | null }>((r) => {
+		resolveEnded = r;
+	});
+	let done = false;
+	const finish = (end: { kind: string; exitCode: number | null }) => {
+		if (done) return;
+		done = true;
+		try {
+			out.close();
+		} catch {}
+		try {
+			err.close();
+		} catch {}
+		resolveEnded(end);
+	};
+	const proc: FakeProc = {
+		pid: 42,
+		received: [],
+		closed: false,
+		killed: [],
+		stdin: new WritableStream<Uint8Array | string>({
+			write(chunk) {
+				pending += typeof chunk === "string" ? chunk : dec.decode(chunk);
+				const lines = pending.split("\n");
+				pending = lines.pop() ?? "";
+				for (const line of lines) {
+					if (!line.trim()) continue;
+					const msg = JSON.parse(line) as Record<string, unknown>;
+					proc.received.push(msg);
+					serve?.(msg, proc);
+				}
+			},
+		}),
+		stdout: new ReadableStream<Uint8Array>({
+			start(c) {
+				out = c;
+			},
+		}),
+		stderr: new ReadableStream<Uint8Array>({
+			start(c) {
+				err = c;
+			},
+		}),
+		emitStdout: (text) => out.enqueue(enc.encode(text)),
+		emitStderr: (text) => err.enqueue(enc.encode(text)),
+		exit: (code) => finish({ kind: "exit", exitCode: code }),
+		kill: (sig) => {
+			proc.killed.push(sig ?? "SIGTERM");
+			finish({ kind: "signal", exitCode: null });
+		},
+		close: async () => {
+			proc.closed = true;
+			finish({ kind: "closed", exitCode: null });
+		},
+		ended,
+	};
+	return proc;
+}
+
+const reply = (proc: FakeProc, id: unknown, result: unknown) =>
+	proc.emitStdout(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+
+/** A minimal MCP server: initialize + one `echo` tool. */
+function miniServer(msg: Record<string, unknown>, proc: FakeProc): void {
+	const id = msg.id;
+	switch (msg.method) {
+		case "initialize":
+			reply(proc, id, {
+				protocolVersion: (msg.params as { protocolVersion: string }).protocolVersion,
+				capabilities: { tools: {} },
+				serverInfo: { name: "fake-bms", version: "1.0.0" },
+			});
+			break;
+		case "tools/list":
+			reply(proc, id, {
+				tools: [{ name: "echo", inputSchema: { type: "object" } }],
+			});
+			break;
+		case "tools/call":
+			reply(proc, id, {
+				content: [
+					{
+						type: "text",
+						text: `echo:${JSON.stringify((msg.params as { arguments: unknown }).arguments)}`,
+					},
+				],
+			});
+			break;
+		default:
+			if (id !== undefined) reply(proc, id, {});
+	}
+}
+
+const quietLogger = () => {
+	const lines: Array<{ msg: string; fields?: unknown }> = [];
+	const log = (msg: string, fields?: unknown) => lines.push({ msg, fields });
+	return {
+		lines,
+		logger: {
+			debug: log,
+			info: log,
+			warn: log,
+			error: log,
+			child: () => undefined,
+		} as never,
+	};
+};
+
+describe("BmsClientTransport (#467)", () => {
+	it("frames newline-delimited JSON-RPC both ways, across split chunks", async () => {
+		const proc = fakeProc();
+		const transport = new BmsClientTransport(async () => proc, { serverName: "t" });
+		const got: unknown[] = [];
+		transport.onmessage = (m) => got.push(m);
+		await transport.start();
+		expect(transport.pid).toBe(42);
+
+		await transport.send({ jsonrpc: "2.0", id: 1, method: "ping" });
+		expect(proc.received).toEqual([{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+
+		const a = JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} });
+		const b = JSON.stringify({ jsonrpc: "2.0", method: "notifications/x" });
+		proc.emitStdout(a.slice(0, 5));
+		proc.emitStdout(`${a.slice(5)}\n${b}`);
+		proc.emitStdout("\n");
+		await Bun.sleep(5);
+		expect(got).toEqual([JSON.parse(a), JSON.parse(b)]);
+		await transport.close();
+	});
+
+	it("survives malformed stdout lines and keeps reading", async () => {
+		const proc = fakeProc();
+		const transport = new BmsClientTransport(async () => proc, { serverName: "t" });
+		const errors: Error[] = [];
+		const got: unknown[] = [];
+		transport.onerror = (e) => errors.push(e);
+		transport.onmessage = (m) => got.push(m);
+		await transport.start();
+		proc.emitStdout("not json\n");
+		proc.emitStdout(`${JSON.stringify({ jsonrpc: "2.0", id: 2, result: {} })}\n`);
+		await Bun.sleep(5);
+		// The SDK's ReadBuffer may skip or throw on a non-JSON line; either way
+		// the next valid message still arrives.
+		expect(errors.length).toBeLessThanOrEqual(1);
+		expect(got.length).toBe(1);
+		await transport.close();
+	});
+
+	it("forwards stderr lines to the logger", async () => {
+		const proc = fakeProc();
+		const { lines, logger } = quietLogger();
+		const transport = new BmsClientTransport(async () => proc, { serverName: "srv", logger });
+		await transport.start();
+		proc.emitStderr("hello\r\nwor");
+		proc.emitStderr("ld\n\n");
+		await Bun.sleep(5);
+		proc.emitStderr("tail");
+		proc.exit(0);
+		await Bun.sleep(5);
+		const stderr = lines.filter((l) => l.msg === "[mcp-bms] server stderr");
+		expect(stderr.map((l) => (l.fields as { line: string }).line)).toEqual([
+			"hello",
+			"world",
+			"tail",
+		]);
+	});
+
+	it("fires onclose once when the program exits, and refuses sends after", async () => {
+		const proc = fakeProc();
+		const { lines, logger } = quietLogger();
+		const transport = new BmsClientTransport(async () => proc, { serverName: "srv", logger });
+		let closes = 0;
+		transport.onclose = () => closes++;
+		await transport.start();
+		proc.exit(3);
+		await Bun.sleep(5);
+		expect(closes).toBe(1);
+		expect(lines.some((l) => l.msg === "[mcp-bms] server process ended")).toBe(true);
+		await expect(transport.send({ jsonrpc: "2.0", id: 1, method: "x" })).rejects.toThrow();
+		await transport.close();
+		expect(closes).toBe(1);
+	});
+
+	it("close() sends EOF, hangs up, and reports onclose", async () => {
+		const proc = fakeProc();
+		const transport = new BmsClientTransport(async () => proc, { serverName: "t" });
+		let closes = 0;
+		transport.onclose = () => closes++;
+		await transport.start();
+		await transport.close();
+		expect(proc.closed).toBe(true);
+		expect(closes).toBe(1);
+		await transport.close();
+		expect(closes).toBe(1);
+	});
+
+	it("rejects a double start, a start after close, and closes a late spawn", async () => {
+		const proc = fakeProc();
+		const transport = new BmsClientTransport(async () => proc, { serverName: "t" });
+		await transport.start();
+		await expect(transport.start()).rejects.toThrow("already started");
+		await transport.close();
+		await expect(transport.start()).rejects.toThrow();
+
+		let release!: () => void;
+		const gate = new Promise<void>((r) => {
+			release = r;
+		});
+		const late = fakeProc();
+		const t2 = new BmsClientTransport(
+			async () => {
+				await gate;
+				return late;
+			},
+			{ serverName: "t" },
+		);
+		const starting = t2.start();
+		await t2.close();
+		release();
+		await expect(starting).rejects.toThrow("closed while starting");
+		expect(late.closed).toBe(true);
+	});
+});
+
+describe("MCPClient over transport: bms (#467)", () => {
+	it("needs a spawner and a command", async () => {
+		await expect(
+			new MCPClient({ name: "x", transport: "bms", command: "c" }).connect(),
+		).rejects.toThrow("no BMS executor");
+		await expect(
+			new MCPClient(
+				{ name: "x", transport: "bms" },
+				{ bmsSpawn: async () => fakeProc(miniServer) },
+			).connect(),
+		).rejects.toThrow("requires a command");
+	});
+
+	it("connects, lists and calls tools, advertises /home/user as root", async () => {
+		const procs: FakeProc[] = [];
+		const client = new MCPClient(
+			{ name: "fake", transport: "bms", command: "node" },
+			{
+				bmsSpawn: async () => {
+					const p = fakeProc(miniServer);
+					procs.push(p);
+					return p;
+				},
+				idleTimeoutMs: 0,
+			},
+		);
+		await client.connect();
+		expect(client.isBms()).toBe(true);
+		expect(client.advertisesRoots()).toBe(true);
+		const init = procs[0]?.received[0] as { params: { capabilities: { roots?: unknown } } };
+		expect(init.params.capabilities.roots).toBeDefined();
+		expect((await client.listTools()).map((t) => t.name)).toEqual(["echo"]);
+		const result = await client.callTool("echo", { a: 1 });
+		expect(JSON.stringify(result)).toContain('echo:{\\"a\\":1}');
+		await client.disconnect();
+		expect(client.isConnected()).toBe(false);
+	});
+
+	it("parks after idling and respawns on the next request", async () => {
+		const procs: FakeProc[] = [];
+		const client = new MCPClient(
+			{ name: "fake", transport: "bms", command: "node" },
+			{
+				bmsSpawn: async () => {
+					const p = fakeProc(miniServer);
+					procs.push(p);
+					return p;
+				},
+				idleTimeoutMs: 20,
+			},
+		);
+		await client.connect();
+		await Bun.sleep(80);
+		expect(client.isParked()).toBe(true);
+		expect(client.isConnected()).toBe(true);
+		expect(procs[0]?.closed).toBe(true);
+		expect((await client.listTools()).length).toBe(1);
+		expect(procs.length).toBe(2);
+		expect(client.isParked()).toBe(false);
+		await client.disconnect();
+		expect(client.isParked()).toBe(false);
+	});
+
+	it("parks when the program exits on its own and respawns on use", async () => {
+		const procs: FakeProc[] = [];
+		const client = new MCPClient(
+			{ name: "fake", transport: "bms", command: "node" },
+			{
+				bmsSpawn: async () => {
+					const p = fakeProc(miniServer);
+					procs.push(p);
+					return p;
+				},
+				idleTimeoutMs: 0,
+			},
+		);
+		await client.connect();
+		procs[0]?.exit(1);
+		await Bun.sleep(10);
+		expect(client.isParked()).toBe(true);
+		const result = await client.callToolRaw("echo", {});
+		expect(JSON.stringify(result)).toContain("echo:");
+		expect(procs.length).toBe(2);
+		await client.disconnect();
+	});
+
+	it("answers roots/list with guest roots", async () => {
+		let proc!: FakeProc;
+		const client = new MCPClient(
+			{ name: "fake", transport: "bms", command: "node" },
+			{
+				bmsSpawn: async () => {
+					proc = fakeProc(miniServer);
+					return proc;
+				},
+				idleTimeoutMs: 0,
+			},
+		);
+		await client.connect();
+		proc.emitStdout(`${JSON.stringify({ jsonrpc: "2.0", id: "r1", method: "roots/list" })}\n`);
+		await Bun.sleep(20);
+		const response = proc.received.find((m) => (m as { id?: unknown }).id === "r1") as {
+			result: { roots: unknown[] };
+		};
+		expect(response.result.roots).toEqual([{ uri: "file:///home/user", name: "user" }]);
+		expect(await client.setRoots(["/home/user/data"])).toBe(true);
+		expect(await client.setRoots(["/home/user/data"])).toBe(false);
+		await client.disconnect();
+	});
+});
+
+describe("toGuestMcpRoots", () => {
+	it("encodes POSIX guest paths and dedupes", () => {
+		expect(toGuestMcpRoots(["/home/user", "home/user", "/a b/c", "/"])).toEqual([
+			{ uri: "file:///home/user", name: "user" },
+			{ uri: "file:///a%20b/c", name: "c" },
+			{ uri: "file:///" },
+		]);
+	});
+});

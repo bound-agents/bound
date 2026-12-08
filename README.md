@@ -49,20 +49,21 @@ Shell commands run in a write-confinement sandbox (seatbelt on macOS, bubblewrap
 
 ## Config files
 
-After `bound init`, `config/` contains:
+After `bound init`, `config/` holds the configuration. Bound reads one unified `config.js` (preferred) or `config.json` with one top-level key per section:
 
-| File | Required | Description |
-|------|----------|-------------|
-| `allowlist.js` / `allowlist.json` | Yes | Users permitted to interact; `default_web_user` + user map with display names and platform handles |
-| `model_backends.js` / `model_backends.json` | Yes | JS takes precedence when present; otherwise JSON static backend configuration is loaded. Only JS supports `backend.price(turn)` callbacks. |
-| `network.js` / `network.json` | No | Outbound HTTP allowlist for the sandbox, with per-URL header injection; `jail: true` cuts the `bms_bash` guest off from the network (off by default) |
-| `platforms.js` / `platforms.json` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
-| `sync.js` / `sync.json` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
-| `keyring.js` / `keyring.json` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys and sync URLs; `bound init` and the sync handshake never write it |
-| `mcp.js` / `mcp.json` | No | MCP server connections (`stdio` or `http`; `io.modelcontextprotocol/ui` tools render inline in the web UI) |
-| `memory.js` / `memory.json` | No | Pinned-memory caps (`pinned_count_cap` default 10, `pinned_size_cap` default 2000 chars) |
+| Section | Required | Description |
+|---------|----------|-------------|
+| `allowlist` | Yes | Users permitted to interact; `default_web_user` + user map with display names and platform handles |
+| `models` | Yes | Model backends. Only JS (`config.js`) supports `backends[].price(turn)` callbacks. |
+| `network` | No | Outbound HTTP allowlist for the sandbox, with per-URL header injection; `jail: true` cuts the `bms_bash` guest off from the network (off by default) |
+| `platforms` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
+| `sync` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
+| `keyring` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys and sync URLs; `bound init` and the sync handshake never write it |
+| `psk` | No | Hub-side sync pre-shared keys per spoke (secret) |
+| `mcp` | No | MCP server connections (`stdio` or `http`; `io.modelcontextprotocol/ui` tools render inline in the web UI) |
+| `memory` | No | Pinned-memory caps (`pinned_count_cap` default 10, `pinned_size_cap` default 2000 chars) |
 
-All operator configs support a `.js` alternative that takes precedence over JSON; each default-exports one object and uses the same strict schema. `model_backends.js` is the only JavaScript config permitted to define `backend.price(turn)` callbacks. All schemas are strict — unknown keys fail loudly. See the [Configuration Reference](https://bound-agents.github.io/bound/reference/configuration/) for the per-field reference.
+The standalone per-section files (`allowlist.{js,json}`, `model_backends.{js,json}`, `network.*`, `platforms.*`, `sync.*`, `keyring.*`, `psk.*`, `mcp.*`, `memory.*`) are deprecated but still load. Precedence is per section: a section defined in `config.{js,json}` wins and Bound warns about the shadowed legacy file; a section the unified file omits falls back to its legacy file with a deprecation warning. `boundctl config consolidate [--write] [--remove-legacy]` folds the legacy files into one config file. Every schema is strict — unknown keys, including unknown top-level sections, fail loudly. See the [Configuration Reference](https://bound-agents.github.io/bound/reference/configuration/) for the per-field reference.
 
 ## Further reading
 

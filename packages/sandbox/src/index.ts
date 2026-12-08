@@ -35,6 +35,9 @@ export {
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
 	type UnkernelNetworkPolicy,
+	type UnkernelSpawnOptions,
+	type UnkernelSubprocess,
+	type UnkernelSubprocessEnd,
 	UnkernelUnsupportedError,
 } from "./unkernel/executor";
 export {

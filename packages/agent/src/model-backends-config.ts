@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfigWithPrecedence, setInterruptBudget } from "@bound/core";
+import {
+	loadConfigWithPrecedence,
+	resolveConfigSectionSource,
+	setInterruptBudget,
+} from "@bound/core";
 import type { ModelBackendsConfig } from "@bound/shared";
 import { modelBackendsSchema } from "@bound/shared";
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
@@ -47,7 +51,11 @@ function errorMessage(value: unknown): string {
 	return String(value);
 }
 
-async function loadDynamicPriceFunctions(source: string): Promise<CompiledPriceFunction[]> {
+async function loadDynamicPriceFunctions(
+	source: string,
+	root: "config" | "config.models" = "config",
+	filename = "model_backends.js",
+): Promise<CompiledPriceFunction[]> {
 	const runtime = (await getQuickJS()).newRuntime();
 	runtime.setMemoryLimit(MEMORY_LIMIT_BYTES);
 	runtime.setMaxStackSize(STACK_LIMIT_BYTES);
@@ -65,10 +73,11 @@ async function loadDynamicPriceFunctions(source: string): Promise<CompiledPriceF
 			`(() => {
 				"use strict";
 				${body}
-				if (!config || typeof config !== "object" || !Array.isArray(config.backends)) {
-					throw new Error("model_backends.js export must contain a backends array");
+				const models = ${root};
+				if (!models || typeof models !== "object" || !Array.isArray(models.backends)) {
+					throw new Error("${filename} export must contain a ${root === "config" ? "" : "models."}backends array");
 				}
-				return config.backends.map((backend, index) => {
+				return models.backends.map((backend, index) => {
 					if (!backend || typeof backend !== "object") return { hasPrice: false, overridePriceKeys: [] };
 					for (const [key, value] of Object.entries(backend)) {
 						if (typeof value === "function" && key !== "price") {
@@ -102,7 +111,7 @@ async function loadDynamicPriceFunctions(source: string): Promise<CompiledPriceF
 					return { hasPrice: backend.price !== undefined, overridePriceKeys };
 				});
 			})()`,
-			"model_backends.js",
+			filename,
 		);
 		if (result.error) {
 			const error = vm.dump(result.error);
@@ -117,14 +126,14 @@ async function loadDynamicPriceFunctions(source: string): Promise<CompiledPriceF
 				compiled.push({
 					index,
 					overrideKey: undefined,
-					source: `(() => { "use strict"; ${body}\nreturn config.backends[${index}].price; })()`,
+					source: `(() => { "use strict"; ${body}\nreturn ${root}.backends[${index}].price; })()`,
 				});
 			}
 			for (const overrideKey of entry.overridePriceKeys) {
 				compiled.push({
 					index,
 					overrideKey,
-					source: `(() => { "use strict"; ${body}\nreturn config.backends[${index}].model_overrides[${JSON.stringify(overrideKey)}].price; })()`,
+					source: `(() => { "use strict"; ${body}\nreturn ${root}.backends[${index}].model_overrides[${JSON.stringify(overrideKey)}].price; })()`,
 				});
 			}
 		});
@@ -135,20 +144,40 @@ async function loadDynamicPriceFunctions(source: string): Promise<CompiledPriceF
 	}
 }
 
+/**
+ * Load the model backends section with the core per-section precedence
+ * (`models` in `config.{js,json}`, else legacy `model_backends.{js,json}`),
+ * then compile any JS `price(turn)` callbacks from whichever JS file supplied
+ * the section. JSON sources carry no callbacks.
+ */
 export async function loadModelBackendsConfig(
 	configDir: string,
 ): Promise<LoadedModelBackendsConfig> {
-	const jsPath = join(configDir, "model_backends.js");
+	const source = await resolveConfigSectionSource(configDir, "model_backends");
+	const jsSource =
+		source && source.filename.endsWith(".js")
+			? {
+					path: join(configDir, source.filename),
+					root: source.unified ? ("config.models" as const) : ("config" as const),
+					filename: source.filename,
+				}
+			: undefined;
+	const readPrices = () =>
+		jsSource
+			? loadDynamicPriceFunctions(
+					readFileSync(jsSource.path, "utf8"),
+					jsSource.root,
+					jsSource.filename,
+				)
+			: Promise.resolve([]);
 	const result = await loadConfigWithPrecedence(configDir, "model_backends", modelBackendsSchema);
 	if (!result.ok) {
 		// Preserve source-level policy errors (functions other than backend.price)
 		// which QuickJS serialization would otherwise erase before schema validation.
-		if (existsSync(jsPath)) await loadDynamicPriceFunctions(readFileSync(jsPath, "utf8"));
+		if (jsSource && existsSync(jsSource.path) && !source?.unified) await readPrices();
 		throw new Error(`${result.error.filename}: ${result.error.message}`);
 	}
-	const priceFunctions = existsSync(jsPath)
-		? await loadDynamicPriceFunctions(readFileSync(jsPath, "utf8"))
-		: [];
+	const priceFunctions = await readPrices();
 	// Key each compiled price source by the pricing-registry id it must resolve
 	// under on the hot path: the backend id for a top-level per-backend `price`,
 	// the expanded `${backend.id}-${overrideKey}` for a `model_overrides[*].price`

@@ -9,19 +9,28 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { type AppContext, findCredentialById, listClusterRemoteMcpServers } from "@bound/core";
 import {
+	type AppContext,
+	findCredentialById,
+	listClusterBmsMcpServers,
+	listClusterRemoteMcpServers,
+} from "@bound/core";
+import {
+	type ClusterBmsMcpServer,
 	type ClusterRemoteMcpServer,
 	type CredentialPayload,
 	clusterRemoteMcpOAuthCredentialId,
 	type Logger,
 	type McpConfig,
 	type Result,
+	resolveBmsMcpCwd,
+	resolveBmsMcpNetwork,
 	type TypedEventEmitter,
 } from "@bound/shared";
 
 type McpServerEntry = McpConfig["servers"][number];
 type HttpMcpServerEntry = Extract<McpServerEntry, { transport: "http" }>;
+type BmsMcpServerEntry = Extract<McpServerEntry, { transport: "bms" }>;
 
 /** The credential-store read the merge needs (zero network hops, R-CS23). */
 export interface EffectiveMcpCredentialReader {
@@ -193,7 +202,48 @@ export function resolveEffectiveMcpConfig(
 		if (entry) merged.push(entry);
 		else options.skipped?.add(server.name);
 	}
+
+	// BMS-jailed servers (#467) need no credentials; they run in the local
+	// unkernel guest, so every host materializes them. A local or remote entry
+	// of the same name wins.
+	let bms: ReturnType<typeof listClusterBmsMcpServers> = [];
+	try {
+		bms = listClusterBmsMcpServers(appContext.db);
+	} catch (error) {
+		appContext.logger.warn("[mcp] failed to read BMS-jailed MCP servers", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	const taken = new Set([...localNames, ...cluster.map((entry) => entry.server.name)]);
+	for (const { server } of bms) {
+		if (taken.has(server.name)) {
+			logOnce(options.logOnce, `${server.name}:bms-collision`, () =>
+				appContext.logger.info(
+					"[mcp] a local or remote MCP server shadows the BMS-jailed server of the same name",
+					{ server: server.name },
+				),
+			);
+			continue;
+		}
+		merged.push(materializeClusterBmsMcpServer(server));
+	}
 	return { servers: merged };
+}
+
+/** The in-memory `bms` server entry for one stored `mcp.bms:<name>` row. */
+export function materializeClusterBmsMcpServer(server: ClusterBmsMcpServer): BmsMcpServerEntry {
+	return {
+		name: server.name,
+		transport: "bms",
+		command: server.command,
+		...(server.args && { args: server.args }),
+		cwd: resolveBmsMcpCwd(server),
+		...(server.env && { env: server.env }),
+		network: resolveBmsMcpNetwork(server),
+		...(server.allow_tools && { allow_tools: server.allow_tools }),
+		...(server.confirm && { confirm: server.confirm }),
+		...(server.log_level && { log_level: server.log_level }),
+	};
 }
 
 /**

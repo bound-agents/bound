@@ -33,7 +33,7 @@ interface HostRow {
 
 /** One-line hint for turning on a PSK between a spoke and the hub (#427). */
 export const PSK_ENABLE_HINT =
-	"on the spoke run `boundctl keygen --psk`, add the printed value to the hub's psk.json under peers.<spoke site_id>, then run `boundctl config reload psk` on both hosts";
+	"on the spoke run `boundctl keygen --psk`, add the printed value under psk.peers.<spoke site_id> in the hub's config.{js,json}, then run `boundctl config reload psk` on both hosts";
 
 /**
  * The explicit PSK policy line plus actionable diagnostics comparing this

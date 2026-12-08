@@ -700,6 +700,14 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			relayMcpAppProxy: createMcpAppProxyRelay(appContext),
 			// #508: answer browser MCP-App requests for local stdio servers in-process.
 			...(serveStdioMcpApp && { serveStdioMcpApp }),
+			// #467: live connection state of BMS-jailed MCP servers for /api/mcp/bms.
+			mcpBmsConnection: (name: string) => {
+				const client = deps.mcpClients?.get(name);
+				if (!deps.mcpClients) return "unknown";
+				if (!client) return "disconnected";
+				if (client.isParked()) return "idle";
+				return client.isConnected() ? "connected" : "disconnected";
+			},
 			// Settings › Models / model picker: read peers' own route-health snapshots.
 			relayRouteHealth: createRouteHealthRelay(appContext),
 			logger: appContext.logger,

@@ -27,7 +27,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { calculateTurnCost } from "@bound/agent";
@@ -39,6 +39,7 @@ import {
 	STALE_TASK_RESET_SQL,
 } from "../commands/start/bootstrap.js";
 import { type NodeHandle, startNode } from "../commands/start/index.js";
+import { writeConfigSection } from "./helpers/unified-config.js";
 
 /** Minimal OpenAI-compatible server on port 0 — never actually driven here. */
 function startFakeOpenAiServer() {
@@ -55,26 +56,19 @@ function startFakeOpenAiServer() {
 /** Lay down a real config dir pointing its single backend at `baseUrl`. */
 async function writeConfig(configDir: string, baseUrl: string, operator: string): Promise<void> {
 	await runInit({ ollama: true, name: operator, configDir });
-	writeFileSync(
-		join(configDir, "model_backends.js"),
-		`export default ${JSON.stringify(
+	writeConfigSection(configDir, "models", {
+		backends: [
 			{
-				backends: [
-					{
-						id: "fake",
-						provider: "openai-compatible",
-						model: "fake-model",
-						context_window: 8192,
-						base_url: baseUrl,
-						api_key: "test-key",
-					},
-				],
-				default: "fake",
+				id: "fake",
+				provider: "openai-compatible",
+				model: "fake-model",
+				context_window: 8192,
+				base_url: baseUrl,
+				api_key: "test-key",
 			},
-			null,
-			2,
-		)};\n`,
-	);
+		],
+		default: "fake",
+	});
 }
 
 describe("Startup Wiring — real boot", () => {

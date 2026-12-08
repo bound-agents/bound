@@ -13,12 +13,13 @@
 
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "@bound/core";
 import * as shared from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import { runInit } from "../../init.js";
 import { startNode } from "../index.js";
 
@@ -59,22 +60,19 @@ describe("startNode lifecycle teardown", () => {
 		fakeLlm = startFakeOpenAiServer();
 		await runInit({ ollama: true, name: "lifecycle-operator", configDir });
 		// A live router is what makes initServer bind the web + sync servers.
-		writeFileSync(
-			join(configDir, "model_backends.js"),
-			`export default ${JSON.stringify({
-				backends: [
-					{
-						id: "fake",
-						provider: "openai-compatible",
-						model: "fake-model",
-						context_window: 8192,
-						base_url: fakeLlm.baseUrl,
-						api_key: "test-key",
-					},
-				],
-				default: "fake",
-			})};\n`,
-		);
+		writeConfigSection(configDir, "models", {
+			backends: [
+				{
+					id: "fake",
+					provider: "openai-compatible",
+					model: "fake-model",
+					context_window: 8192,
+					base_url: fakeLlm.baseUrl,
+					api_key: "test-key",
+				},
+			],
+			default: "fake",
+		});
 	});
 
 	afterEach(() => {

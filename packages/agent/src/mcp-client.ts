@@ -31,6 +31,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { z } from "zod";
 import { McpOAuthProvider } from "./mcp-auth/oauth-provider";
+import { BmsClientTransport, type BmsSubprocessSpawner } from "./mcp-bms-transport";
 import type { McpElicitationHandler } from "./mcp-elicitation";
 import {
 	createInMemoryMcpTaskRefStore,
@@ -98,7 +99,11 @@ export interface MCPServerConfig {
 	 */
 	env?: Record<string, string>;
 	url?: string;
-	transport: "stdio" | "http";
+	transport: "stdio" | "http" | "bms";
+	/** Guest working directory of a `bms` server (#467). */
+	cwd?: string;
+	/** Guest networking of a `bms` server's VM (#467); default `deny`. */
+	network?: "deny" | "allow";
 	headers?: Record<string, string>;
 	allow_tools?: string[];
 	confirm?: string[];
@@ -171,6 +176,31 @@ export function toMcpRoots(paths: readonly string[]): Root[] {
 	}
 	return roots;
 }
+
+/** The guest directory every BMS-jailed server sees as its default MCP root (#467). */
+const BMS_MCP_DEFAULT_ROOT = "/home/user";
+
+/**
+ * MCP `Root` entries for guest (POSIX) paths of a BMS-jailed server. Unlike
+ * {@link toMcpRoots} these never pass through the host's path rules, so a
+ * Windows host still advertises `file:///home/user`.
+ */
+export function toGuestMcpRoots(paths: readonly string[]): Root[] {
+	const seen = new Set<string>();
+	const roots: Root[] = [];
+	for (const path of paths) {
+		const absolute = path.startsWith("/") ? path : `/${path}`;
+		const uri = `file://${absolute.split("/").map(encodeURIComponent).join("/")}`;
+		if (seen.has(uri)) continue;
+		seen.add(uri);
+		const name = absolute.split("/").filter(Boolean).at(-1);
+		roots.push(name ? { uri, name } : { uri });
+	}
+	return roots;
+}
+
+/** Default idle period after which a BMS-jailed server's session (and VM) is parked. */
+const BMS_MCP_DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 
 export type { Prompt, Resource, ResourceTemplateType as ResourceTemplate, Tool };
 
@@ -528,17 +558,114 @@ export class MCPClient {
 	private readonly taskRefStore: McpTaskRefStore;
 	/** Threads of in-flight `callTool`s, newest last, for elicitation attribution. */
 	private readonly activeCallThreads: string[] = [];
+	/** Starts the guest program for a `bms` server (#467). */
+	private readonly bmsSpawn: BmsSubprocessSpawner | undefined;
+	/** Idle period before a `bms` session is parked; 0 disables parking. */
+	private readonly idleTimeoutMs: number;
+	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * A `bms` session closed while idle (or its program exited): the client
+	 * still counts as connected and the next request respawns the server.
+	 */
+	private parked = false;
+	private waking: Promise<void> | null = null;
+	private inflight = 0;
+	private closingIntentionally = false;
 
 	private readonly log: Logger;
 
 	constructor(
 		serverConfig: MCPServerConfig,
-		options: { logger?: Logger; taskRefStore?: McpTaskRefStore } = {},
+		options: {
+			logger?: Logger;
+			taskRefStore?: McpTaskRefStore;
+			/** Guest program spawner for `transport: "bms"` (#467). */
+			bmsSpawn?: BmsSubprocessSpawner;
+			/** Idle period before a `bms` session is parked (default 10 min; 0 = never). */
+			idleTimeoutMs?: number;
+		} = {},
 	) {
 		this.serverConfig = serverConfig;
 		this.log = options.logger ?? logger;
 		this.taskRefStore = options.taskRefStore ?? createInMemoryMcpTaskRefStore();
+		this.bmsSpawn = options.bmsSpawn;
+		this.idleTimeoutMs = options.idleTimeoutMs ?? BMS_MCP_DEFAULT_IDLE_TIMEOUT_MS;
 		this.client = this.createSdkClient();
+	}
+
+	/** True for a BMS-jailed server (#467). */
+	isBms(): boolean {
+		return this.serverConfig.transport === "bms";
+	}
+
+	/** True while a `bms` session is parked after idling; the next request respawns it. */
+	isParked(): boolean {
+		return this.parked && !this.connected;
+	}
+
+	private clearIdleTimer(): void {
+		if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+		this.idleTimer = undefined;
+	}
+
+	private armIdleTimer(): void {
+		if (!this.isBms() || this.idleTimeoutMs <= 0) return;
+		this.clearIdleTimer();
+		this.idleTimer = setTimeout(() => {
+			this.idleTimer = undefined;
+			void this.parkIdle();
+		}, this.idleTimeoutMs);
+		(this.idleTimer as { unref?: () => void }).unref?.();
+	}
+
+	/** Close an idle `bms` session so its VM can stop; busy sessions are re-armed. */
+	private async parkIdle(): Promise<void> {
+		if (!this.connected) return;
+		if (this.inflight > 0 || this.subscriptions.size > 0 || this.waking) {
+			this.armIdleTimer();
+			return;
+		}
+		try {
+			await this.disconnect();
+		} catch (error) {
+			this.log.warn("[mcp-bms] idle disconnect failed", {
+				server: this.serverConfig.name,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		this.parked = true;
+		this.log.info("[mcp-bms] parked idle server", { server: this.serverConfig.name });
+	}
+
+	/**
+	 * Respawn a parked `bms` session before a request (on-demand lifecycle) and
+	 * restart its idle timer. A no-op for every other transport.
+	 */
+	private async wake(): Promise<void> {
+		if (!this.isBms()) return;
+		if (this.parked && !this.connected) {
+			this.waking ??= (async () => {
+				try {
+					this.client = this.createSdkClient();
+					await this.connect();
+				} finally {
+					this.waking = null;
+				}
+			})();
+			await this.waking;
+		}
+		this.armIdleTimer();
+	}
+
+	/** Run `fn` as an in-flight request: an idle `bms` session is never parked under it. */
+	private async track<T>(fn: () => Promise<T>): Promise<T> {
+		this.inflight++;
+		try {
+			return await fn();
+		} finally {
+			this.inflight--;
+			if (this.connected) this.armIdleTimer();
+		}
 	}
 
 	/**
@@ -547,7 +674,7 @@ export class MCPClient {
 	 * swapping the underlying SDK client.
 	 */
 	private createSdkClient(): Client {
-		const advertiseRoots = this.serverConfig.roots !== undefined;
+		const advertiseRoots = this.advertisesRoots();
 		const elicitationHandler = this.serverConfig.elicitationHandler;
 		// Declare the Events extension (SEP-3415) so a server that offers
 		// `events/list` / `events/stream` / `events/poll` knows this client
@@ -564,7 +691,9 @@ export class MCPClient {
 		);
 		if (advertiseRoots) {
 			client.setRequestHandler("roots/list", () => ({
-				roots: toMcpRoots(this.serverConfig.roots ?? []),
+				roots: this.isBms()
+					? toGuestMcpRoots(this.serverConfig.roots ?? [BMS_MCP_DEFAULT_ROOT])
+					: toMcpRoots(this.serverConfig.roots ?? []),
 			}));
 		}
 		if (elicitationHandler) {
@@ -706,6 +835,7 @@ export class MCPClient {
 
 	/** Every valid `skills/list` entry (invalid entries are skipped, not thrown). */
 	async listSkills(): Promise<McpSkill[]> {
+		await this.wake();
 		if (!this.supportsSkills()) return [];
 		return (await this.getSkillsClient().list()).skills;
 	}
@@ -725,7 +855,36 @@ export class MCPClient {
 	}
 
 	async connect(): Promise<void> {
-		if (this.serverConfig.transport === "stdio") {
+		if (this.serverConfig.transport === "bms") {
+			const spawn = this.bmsSpawn;
+			if (!spawn) {
+				throw new Error(
+					`Server "${this.serverConfig.name}" uses the bms transport, but no BMS executor is available on this host`,
+				);
+			}
+			if (!this.serverConfig.command) {
+				throw new Error(`Server "${this.serverConfig.name}" requires a command for bms transport`);
+			}
+			const transport = new BmsClientTransport(spawn, {
+				serverName: this.serverConfig.name,
+				logger: this.log,
+			});
+			const sdk = this.client;
+			await sdk.connect(transport);
+			// The guest program exiting on its own (crash, OOM, VM teardown) parks
+			// the session; the next request respawns it.
+			sdk.onclose = () => {
+				if (this.closingIntentionally || this.client !== sdk) return;
+				this.connected = false;
+				this.taskRunner = undefined;
+				this.subscriptions.clear();
+				this.parked = true;
+				this.clearIdleTimer();
+				this.log.warn("[mcp-bms] server session closed; will respawn on next use", {
+					server: this.serverConfig.name,
+				});
+			};
+		} else if (this.serverConfig.transport === "stdio") {
 			if (!this.serverConfig.command) {
 				throw new Error(
 					`Server "${this.serverConfig.name}" requires a command for stdio transport`,
@@ -760,7 +919,9 @@ export class MCPClient {
 			await this.client.connect(transport);
 		}
 		this.connected = true;
+		this.parked = false;
 		this.connectionGeneration++;
+		this.armIdleTimer();
 		await this.applyLogLevel();
 		this.taskRunner = await McpTaskRunner.open(this.client, {
 			server: this.serverConfig.name,
@@ -813,14 +974,21 @@ export class MCPClient {
 	}
 
 	async disconnect(): Promise<void> {
+		this.clearIdleTimer();
+		this.parked = false;
 		if (this.connected) {
-			// Detach in-flight tasks first so their references survive for resume.
-			const runner = this.taskRunner;
-			this.taskRunner = undefined;
-			await runner?.close();
-			await this.releaseSubscriptions();
-			await this.client.close();
-			this.connected = false;
+			this.closingIntentionally = true;
+			try {
+				// Detach in-flight tasks first so their references survive for resume.
+				const runner = this.taskRunner;
+				this.taskRunner = undefined;
+				await runner?.close();
+				await this.releaseSubscriptions();
+				await this.client.close();
+			} finally {
+				this.closingIntentionally = false;
+				this.connected = false;
+			}
 		}
 	}
 
@@ -903,6 +1071,7 @@ export class MCPClient {
 
 	/** Walk every `tools/list` page (see {@link walkPaginatedList}). */
 	async listToolsWithStatus(): Promise<PaginatedListing<Tool>> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -931,6 +1100,7 @@ export class MCPClient {
 	 * inventory is never mistaken for the whole one.
 	 */
 	async listResourcesWithStatus(): Promise<ResourceListing> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -956,6 +1126,7 @@ export class MCPClient {
 	 * are readable without appearing in `resources/list`.
 	 */
 	async listResourceTemplatesWithStatus(): Promise<PaginatedListing<ResourceTemplateType>> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -975,6 +1146,7 @@ export class MCPClient {
 
 	/** Walk every `prompts/list` page (see {@link walkPaginatedList}). */
 	async listPromptsWithStatus(): Promise<PaginatedListing<Prompt>> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -991,6 +1163,7 @@ export class MCPClient {
 	 * Bound's text projection.
 	 */
 	async callToolRaw(name: string, args: Record<string, unknown>): Promise<unknown> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -998,11 +1171,12 @@ export class MCPClient {
 		const toolDefinition: Tool = tool
 			? (({ outputSchema: _omit, ...rest }) => rest)(tool)
 			: { name, inputSchema: { type: "object" } };
-		return this.client.callTool({ name, arguments: args }, { toolDefinition });
+		return this.track(() => this.client.callTool({ name, arguments: args }, { toolDefinition }));
 	}
 
 	/** Read a resource and return the SDK's raw `ReadResourceResult` (all contents). */
 	async readResourceRaw(uri: string): Promise<unknown> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1014,6 +1188,7 @@ export class MCPClient {
 		args: Record<string, unknown>,
 		options: McpRequestOptions = {},
 	): Promise<ToolResult> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1028,6 +1203,7 @@ export class MCPClient {
 		const runner = this.taskRunner;
 		if (options.threadId) this.activeCallThreads.push(options.threadId);
 		let result: SdkCallToolResult;
+		this.inflight++;
 		try {
 			result = runner?.handles(tool)
 				? ((await runner.call(tool, args, {
@@ -1040,6 +1216,8 @@ export class MCPClient {
 						{ toolDefinition, ...toSdkRequestOptions(options) },
 					);
 		} finally {
+			this.inflight--;
+			if (this.connected) this.armIdleTimer();
 			if (options.threadId) {
 				const at = this.activeCallThreads.lastIndexOf(options.threadId);
 				if (at !== -1) this.activeCallThreads.splice(at, 1);
@@ -1112,6 +1290,7 @@ export class MCPClient {
 	}
 
 	async readResource(uri: string, options: McpRequestOptions = {}): Promise<ResourceContent> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1136,6 +1315,7 @@ export class MCPClient {
 	 * a server that advertises `capabilities.resources.subscribe`.
 	 */
 	async subscribeResource(uri: string): Promise<void> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1145,6 +1325,7 @@ export class MCPClient {
 
 	/** Send `resources/unsubscribe` for one URI previously passed to {@link subscribeResource}. */
 	async unsubscribeResource(uri: string): Promise<void> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1162,6 +1343,7 @@ export class MCPClient {
 		argument: { name: string; value: string },
 		context?: Record<string, string>,
 	): Promise<CompletionResult> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1192,6 +1374,7 @@ export class MCPClient {
 		args: Record<string, string>,
 		options: McpRequestOptions = {},
 	): Promise<PromptResult> {
+		await this.wake();
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -1244,7 +1427,7 @@ export class MCPClient {
 
 	/** True when this client advertises the MCP Roots capability (config defines `roots`). */
 	advertisesRoots(): boolean {
-		return this.serverConfig.roots !== undefined;
+		return this.serverConfig.roots !== undefined || this.serverConfig.transport === "bms";
 	}
 
 	/**
@@ -1260,9 +1443,11 @@ export class MCPClient {
 				`MCP server "${this.serverConfig.name}" was connected without the roots capability`,
 			);
 		}
-		const before = canonicalJson(toMcpRoots(this.serverConfig.roots ?? []));
+		const project = (paths: readonly string[]) =>
+			this.isBms() ? toGuestMcpRoots(paths) : toMcpRoots(paths);
+		const before = canonicalJson(project(this.serverConfig.roots ?? []));
 		this.serverConfig = { ...this.serverConfig, roots: [...roots] };
-		if (before === canonicalJson(toMcpRoots(roots)) || !this.connected) return false;
+		if (before === canonicalJson(project(roots)) || !this.connected) return false;
 		try {
 			await this.client.sendRootsListChanged();
 			return true;
@@ -1276,7 +1461,7 @@ export class MCPClient {
 	}
 
 	isConnected(): boolean {
-		return this.connected;
+		return this.connected || this.isParked();
 	}
 
 	/**

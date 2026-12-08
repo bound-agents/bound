@@ -287,6 +287,96 @@ export interface UnkernelExecutor {
 	removeCommand(name: string): Promise<void>;
 	/** Replace every registered command with `definitions` (e.g. after an MCP hot reload). */
 	syncCommands(definitions: CommandDefinition[], context: CommandContext): Promise<void>;
+	/**
+	 * Run `file` with `args` in the guest on stdin/stdout/stderr pipes, booting
+	 * the VM (with `/home/user` and `/tmp` staged) when none is warm. The VM
+	 * stays up while any spawned program runs; when one ends, the guest's
+	 * writes are synced back to the ClusterFs and the idle timer restarts once
+	 * none is left. Rejects when the VM cannot boot, `cwd` does not exist, or
+	 * the program cannot start.
+	 */
+	spawn(
+		file: string,
+		args?: readonly string[],
+		options?: UnkernelSpawnOptions,
+	): Promise<UnkernelSubprocess>;
+	/** Spawned guest programs still running. */
+	readonly subprocessCount: number;
+	/** Write the warm guest's changes back to the ClusterFs now. */
+	syncWorkspace(): Promise<void>;
+}
+
+export interface UnkernelSpawnOptions {
+	/** Working directory in the guest. Default `/home/user`. */
+	cwd?: string;
+	/** Extra environment variables for the program. */
+	env?: Record<string, string>;
+	/** Limit on boot + spawn in ms; overrides the executor default. Not a limit on the program's run. */
+	timeoutMs?: number;
+	/** Cancels a spawn that has not started yet. */
+	signal?: AbortSignal;
+}
+
+/** How a spawned guest program ended. */
+export type UnkernelSubprocessEnd =
+	| { kind: "exit"; exitCode: number }
+	| { kind: "signal"; exitCode: null; signal: number }
+	| { kind: "closed"; exitCode: null }
+	| { kind: "lost"; exitCode: null; message?: string };
+
+/** A guest program on pipes started by {@link UnkernelExecutor.spawn}. */
+export interface UnkernelSubprocess {
+	readonly pid: number;
+	/** The program's stdin; close() sends EOF. */
+	readonly stdin: WritableStream<Uint8Array | string>;
+	/** stdout and stderr share one connection: read both (or cancel one). */
+	readonly stdout: ReadableStream<Uint8Array>;
+	readonly stderr: ReadableStream<Uint8Array>;
+	/** Send a signal (default SIGTERM). */
+	kill(signal?: string): void;
+	/** Hang up: the program's process group gets SIGHUP. */
+	close(): Promise<void>;
+	readonly ended: Promise<UnkernelSubprocessEnd>;
+}
+
+/** The slice of unkernel's `Subprocess` the executor drives. */
+interface GuestSubprocess {
+	readonly pid: number;
+	readonly stdin: WritableStream<Uint8Array | string>;
+	readonly stdout: ReadableStream<Uint8Array>;
+	readonly stderr: ReadableStream<Uint8Array>;
+	kill(signal?: string): void;
+	close(): Promise<void>;
+	readonly ended: Promise<{ type: string; code?: number; signal?: number }>;
+}
+
+/** `KernelHandle.spawn` with `pty: false`. */
+interface GuestSpawner {
+	spawn(
+		file: string,
+		args: readonly string[],
+		opts: {
+			pty: false;
+			cwd?: string;
+			env?: Record<string, string>;
+			signal?: AbortSignal;
+			user?: string;
+		},
+	): Promise<GuestSubprocess>;
+}
+
+function toSubprocessEnd(end: {
+	type: string;
+	code?: number;
+	signal?: number;
+}): UnkernelSubprocessEnd {
+	if (end.type === "exit" && typeof end.code === "number")
+		return { kind: "exit", exitCode: end.code };
+	if (end.type === "signal" && typeof end.signal === "number") {
+		return { kind: "signal", exitCode: null, signal: end.signal };
+	}
+	if (end.type === "closed") return { kind: "closed", exitCode: null };
+	return { kind: "lost", exitCode: null };
 }
 
 type UnkernelModule = typeof import("unkernel");
@@ -475,7 +565,11 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		clearIdleTimer();
 		idleTimer = setTimeout(() => {
 			idleTimer = undefined;
-			void serialize(() => (warm && idleTimer === undefined ? teardown() : Promise.resolve()));
+			void serialize(() =>
+				warm && idleTimer === undefined && liveSubprocesses.size === 0
+					? teardown()
+					: Promise.resolve(),
+			);
 		}, idleTimeoutMs);
 		idleTimer.unref?.();
 	}
@@ -563,106 +657,144 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		return w;
 	}
 
-	async function run(command: string, execOptions: UnkernelExecOptions, limitMs: number) {
-		const signal = execOptions.signal;
-		if (signal?.aborted) return abortedBeforeStart();
-		clearIdleTimer();
+	/**
+	 * Get a warm VM ready for the next guest program: reclaim a dead or
+	 * stale-policy VM, resolve the root image, then boot (staging the synced
+	 * mounts) or apply the host's changes to the warm mounts. Settles with the
+	 * losing outcome when the watchdog, the signal, or a failed boot wins.
+	 */
+	async function prepareVm(
+		signal: AbortSignal | undefined,
+		watchdog: Promise<Outcome>,
+		aborted: Promise<Outcome>,
+		distro: ResolvedUnkernelDistro | null,
+	): Promise<{ kind: "ready"; vm: WarmVm; hostChanged: boolean } | Outcome> {
+		if (warm) {
+			let hostChanged = false;
+			for (const mount of warm.mounts) {
+				const sync = await syncHostTreeIntoGuest(fs, mount.root, mount.guest, mount.synced);
+				mount.synced = sync.synced;
+				if (sync.applied > 0) hostChanged = true;
+			}
+			return { kind: "ready", vm: warm, hostChanged };
+		}
+		const uk = await getUnkernel();
+		const mounts = await stageMounts(uk);
+		const mountOption: Record<string, { fs: unknown; readOnly?: boolean }> = {};
+		for (const mount of mounts) {
+			mountOption[guestMountPoint(mount.root as (typeof UNKERNEL_SYNCED_ROOTS)[number])] = {
+				fs: mount.guest,
+			};
+		}
+		// Read-only mounts are served live from their source and never
+		// joined to `mounts`, so teardown never writes them back.
+		for (const [guestPath, source] of readOnlyMounts) {
+			mountOption[guestPath] = {
+				fs: createReadOnlyFsMount(source, {
+					makeError: (code, message) => new uk.FsError(code, message),
+				}),
+				readOnly: true,
+			};
+		}
+		const bootCommands = new Map(registered);
+		const bootNetwork = network;
+		bootCount++;
+		activeDistro = distro;
+		const bootPromise = uk.createKernel({
+			kernel: loadUnkernelKernel(options.kernelPath),
+			...(distro ? { distro: distro.path } : {}),
+			memoryMiB,
+			memoryFallbackMiB: [],
+			cpus: 1,
+			jit: false,
+			worker,
+			...(bootNetwork === "allow" ? { net: UNKERNEL_DIRECT_NET } : {}),
+			mounts: mountOption,
+			...(bootCommands.size > 0 ? { commands: Object.fromEntries(bootCommands) } : {}),
+			log: () => {},
+		} as Parameters<UnkernelModule["createKernel"]>[0]) as Promise<KernelHandle>;
+		const booted = await Promise.race([
+			bootPromise.then(
+				(handle) => ({ kind: "booted" as const, handle }),
+				(error: unknown): Outcome => ({
+					kind: "error",
+					message: `boot failed: ${errorMessage(error)}`,
+				}),
+			),
+			watchdog,
+			aborted,
+		]);
+		if (booted.kind !== "booted") {
+			// The boot lost the race; reclaim the VM whenever it does come up.
+			void bootPromise.then(stopQuietly, () => {});
+			for (const mount of mounts) mount.unsubscribe();
+			return booted;
+		}
+		if (signal?.aborted) {
+			stopQuietly(booted.handle);
+			for (const mount of mounts) mount.unsubscribe();
+			return { kind: "aborted" };
+		}
+		warm = adopt(booted.handle, mounts, distro, bootNetwork);
+		// Commands added or removed while the VM booted.
+		await reconcileCommands(warm, bootCommands);
+		return { kind: "ready", vm: warm, hostChanged: false };
+	}
+
+	/** Reclaim a dead or stale-policy VM and resolve the next boot's image. */
+	async function reclaimAndResolve(
+		signal: AbortSignal | undefined,
+	): Promise<{ kind: "resolved"; distro: ResolvedUnkernelDistro | null } | Outcome> {
 		// A VM that died while idle is reclaimed (and its last writes kept)
-		// before a fresh one boots.
 		// before a fresh one boots. So is one booted under a network policy
 		// that has since changed.
 		if (warm?.dead || (warm && warm.network !== network)) await teardown();
-
 		// The image is resolved outside the watchdog: a first download of a
 		// named distro can outlast any one command's limit.
-		let distro: ResolvedUnkernelDistro | null = null;
-		if (!warm) {
-			try {
-				distro = await resolveDistro(signal);
-			} catch (error) {
-				if (signal?.aborted) return result({ kind: "aborted" }, limitMs);
-				throw error;
-			}
-			if (signal?.aborted) return result({ kind: "aborted" }, limitMs);
+		if (warm) return { kind: "resolved", distro: null };
+		try {
+			const distro = await resolveDistro(signal);
+			if (signal?.aborted) return { kind: "aborted" };
+			return { kind: "resolved", distro };
+		} catch (error) {
+			if (signal?.aborted) return { kind: "aborted" };
+			throw error;
 		}
+	}
 
-		// One watchdog covers boot, sync and the command: a kernel that wedges
-		// while booting is reclaimed the same way as one that wedges mid-command.
+	/** A watchdog for `limitMs` plus a promise that settles when `signal` aborts. */
+	function guards(signal: AbortSignal | undefined, limitMs: number) {
 		const watchdog = delay<Outcome>(limitMs, { kind: "timeout" });
 		let onAbort: (() => void) | undefined;
 		const aborted = new Promise<Outcome>((resolve) => {
 			onAbort = () => resolve({ kind: "aborted" });
 			signal?.addEventListener("abort", onAbort, { once: true });
 		});
+		return {
+			watchdog: watchdog.promise,
+			aborted,
+			dispose: () => {
+				watchdog.cancel();
+				if (onAbort) signal?.removeEventListener("abort", onAbort);
+			},
+		};
+	}
 
+	async function run(command: string, execOptions: UnkernelExecOptions, limitMs: number) {
+		const signal = execOptions.signal;
+		if (signal?.aborted) return abortedBeforeStart();
+		clearIdleTimer();
+		const resolved = await reclaimAndResolve(signal);
+		if (resolved.kind !== "resolved") return result(resolved, limitMs);
+
+		// One watchdog covers boot, sync and the command: a kernel that wedges
+		// while booting is reclaimed the same way as one that wedges mid-command.
+		const guard = guards(signal, limitMs);
 		let outcome: Outcome;
 		try {
-			let hostChanged = false;
-			if (warm) {
-				for (const mount of warm.mounts) {
-					const sync = await syncHostTreeIntoGuest(fs, mount.root, mount.guest, mount.synced);
-					mount.synced = sync.synced;
-					if (sync.applied > 0) hostChanged = true;
-				}
-			} else {
-				const uk = await getUnkernel();
-				const mounts = await stageMounts(uk);
-				const mountOption: Record<string, { fs: unknown; readOnly?: boolean }> = {};
-				for (const mount of mounts) {
-					mountOption[guestMountPoint(mount.root as (typeof UNKERNEL_SYNCED_ROOTS)[number])] = {
-						fs: mount.guest,
-					};
-				}
-				// Read-only mounts are served live from their source and never
-				// joined to `mounts`, so teardown never writes them back.
-				for (const [guestPath, source] of readOnlyMounts) {
-					mountOption[guestPath] = {
-						fs: createReadOnlyFsMount(source, {
-							makeError: (code, message) => new uk.FsError(code, message),
-						}),
-						readOnly: true,
-					};
-				}
-				const bootCommands = new Map(registered);
-				const bootNetwork = network;
-				bootCount++;
-				activeDistro = distro;
-				const bootPromise = uk.createKernel({
-					kernel: loadUnkernelKernel(options.kernelPath),
-					...(distro ? { distro: distro.path } : {}),
-					memoryMiB,
-					memoryFallbackMiB: [],
-					cpus: 1,
-					jit: false,
-					worker,
-					...(bootNetwork === "allow" ? { net: UNKERNEL_DIRECT_NET } : {}),
-					mounts: mountOption,
-					...(bootCommands.size > 0 ? { commands: Object.fromEntries(bootCommands) } : {}),
-					log: () => {},
-				} as Parameters<UnkernelModule["createKernel"]>[0]) as Promise<KernelHandle>;
-				const booted = await Promise.race([
-					bootPromise.then(
-						(handle) => ({ kind: "booted" as const, handle }),
-						(error: unknown): Outcome => ({
-							kind: "error",
-							message: `boot failed: ${errorMessage(error)}`,
-						}),
-					),
-					watchdog.promise,
-					aborted,
-				]);
-				if (booted.kind !== "booted") {
-					// The boot lost the race; reclaim the VM whenever it does come up.
-					void bootPromise.then(stopQuietly, () => {});
-					for (const mount of mounts) mount.unsubscribe();
-					return result(booted, limitMs);
-				}
-				warm = adopt(booted.handle, mounts, distro, bootNetwork);
-				// Commands added or removed while the VM booted.
-				await reconcileCommands(warm, bootCommands);
-			}
-
-			const current = warm;
+			const prepared = await prepareVm(signal, guard.watchdog, guard.aborted, resolved.distro);
+			if (prepared.kind !== "ready") return result(prepared, limitMs);
+			const current = prepared.vm;
 			const exec = current.vm
 				.exec(
 					"sh",
@@ -672,7 +804,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 						"sh",
 						command,
 						execOptions.cwd ?? "/home/user",
-						hostChanged ? "1" : "0",
+						prepared.hostChanged ? "1" : "0",
 					],
 					{
 						cwd: "/",
@@ -692,15 +824,14 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					}),
 					(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
 				);
-			outcome = await Promise.race([exec, watchdog.promise, aborted, current.died]);
+			outcome = await Promise.race([exec, guard.watchdog, guard.aborted, current.died]);
 		} catch (error) {
 			outcome = { kind: "error", message: errorMessage(error) };
 		} finally {
-			watchdog.cancel();
-			if (onAbort) signal?.removeEventListener("abort", onAbort);
+			guard.dispose();
 		}
 
-		if (outcome.kind !== "done" || idleTimeoutMs === 0) {
+		if (outcome.kind !== "done" || (idleTimeoutMs === 0 && liveSubprocesses.size === 0)) {
 			// A timed-out, aborted, failed or dead VM is never reused.
 			await teardown();
 		} else if (warm) {
@@ -708,6 +839,179 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			armIdleTimer();
 		}
 		return result(outcome, limitMs);
+	}
+
+	/** Guest programs on pipes started by `spawn()` that have not ended yet. */
+	const liveSubprocesses = new Set<UnkernelSubprocess>();
+
+	function outcomeMessage(outcome: Outcome, limitMs: number): string {
+		switch (outcome.kind) {
+			case "timeout":
+				return `spawn exceeded the ${limitMs} ms boot limit`;
+			case "aborted":
+				return "spawn aborted";
+			case "error":
+				return outcome.message;
+			default:
+				return "spawn failed";
+		}
+	}
+
+	async function startSubprocess(
+		file: string,
+		args: readonly string[],
+		spawnOptions: UnkernelSpawnOptions,
+		limitMs: number,
+	): Promise<UnkernelSubprocess> {
+		const signal = spawnOptions.signal;
+		if (signal?.aborted) throw new Error("unkernel: spawn aborted before start");
+		clearIdleTimer();
+		const resolved = await reclaimAndResolve(signal);
+		if (resolved.kind !== "resolved") {
+			throw new Error(`unkernel: ${outcomeMessage(resolved, limitMs)}`);
+		}
+		const guard = guards(signal, limitMs);
+		let failure: Outcome | null = null;
+		let proc: GuestSubprocess | null = null;
+		let current: WarmVm | null = null;
+		try {
+			const prepared = await prepareVm(signal, guard.watchdog, guard.aborted, resolved.distro);
+			if (prepared.kind !== "ready") {
+				failure = prepared;
+			} else {
+				current = prepared.vm;
+				const cwd = spawnOptions.cwd ?? "/home/user";
+				const asRoot = current.distro ? { user: "root" } : {};
+				// The same prelude bms_bash runs: bind the synced /tmp, drop caches the
+				// host invalidated, and fail early on a missing working directory.
+				const prelude = current.vm
+					.exec("sh", ["-c", GUEST_PRELUDE, "sh", ":", cwd, prepared.hostChanged ? "1" : "0"], {
+						cwd: "/",
+						maxBuffer: maxOutputBytes,
+						...asRoot,
+					})
+					.then(
+						(r): Outcome => ({
+							kind: "done",
+							stdout: String(r.stdout),
+							stderr: String(r.stderr),
+							exitCode: r.exitCode ?? 128,
+						}),
+						(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
+					);
+				const ready = await Promise.race([prelude, guard.watchdog, guard.aborted, current.died]);
+				if (ready.kind !== "done") {
+					failure = ready;
+				} else if (ready.exitCode !== 0) {
+					failure = {
+						kind: "error",
+						message: `cannot enter ${cwd} (exit ${ready.exitCode})${ready.stderr ? `: ${ready.stderr.trim()}` : ""}`,
+					};
+				} else {
+					const spawned = (current.vm as unknown as GuestSpawner)
+						.spawn(file, args, {
+							pty: false,
+							cwd,
+							...(spawnOptions.env && { env: spawnOptions.env }),
+							...(signal && { signal }),
+							...asRoot,
+						})
+						.then(
+							(p) => ({ kind: "spawned" as const, p }),
+							(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
+						);
+					const started = await Promise.race([
+						spawned,
+						guard.watchdog,
+						guard.aborted,
+						current.died,
+					]);
+					if (started.kind === "spawned") proc = started.p;
+					else {
+						failure = started;
+						// A spawn that lost the race is hung up whenever it lands.
+						void spawned.then((s) => {
+							if (s.kind === "spawned") void s.p.close().catch(() => {});
+						});
+					}
+				}
+			}
+		} catch (error) {
+			failure = { kind: "error", message: errorMessage(error) };
+		} finally {
+			guard.dispose();
+		}
+
+		if (!proc || !current) {
+			const outcome = failure ?? { kind: "error", message: "spawn failed" };
+			// A timed-out or dead VM is never reused; a failed exec/chdir is the
+			// program's problem, not the VM's, so a healthy VM stays warm.
+			if (outcome.kind === "timeout" || outcome.kind === "aborted" || warm?.dead) {
+				if (liveSubprocesses.size === 0) await teardown();
+			} else if (warm && liveSubprocesses.size === 0) {
+				armIdleTimer();
+			}
+			throw new Error(`unkernel: ${outcomeMessage(outcome, limitMs)}`);
+		}
+
+		const vmAtSpawn = current;
+		const raw = proc;
+		const ended = raw.ended.then(toSubprocessEnd, (error: unknown) => ({
+			kind: "lost" as const,
+			exitCode: null,
+			message: errorMessage(error),
+		}));
+		const handle: UnkernelSubprocess = {
+			pid: raw.pid,
+			stdin: raw.stdin,
+			stdout: raw.stdout,
+			stderr: raw.stderr,
+			kill: (sig?: string) => raw.kill(sig),
+			close: () => raw.close(),
+			ended,
+		};
+		liveSubprocesses.add(handle);
+		void ended.then(() => {
+			liveSubprocesses.delete(handle);
+			// The program's writes land on the guest mounts as they happen; sync
+			// them back now, and let the VM idle out once nothing runs on it.
+			void serialize(async () => {
+				if (warm !== vmAtSpawn || vmAtSpawn.dead) return;
+				await flushGuestChanges(vmAtSpawn);
+				if (liveSubprocesses.size === 0) armIdleTimer();
+			});
+		});
+		return handle;
+	}
+
+	function spawn(
+		file: string,
+		args: readonly string[] = [],
+		spawnOptions: UnkernelSpawnOptions = {},
+	): Promise<UnkernelSubprocess> {
+		if (!support.supported) {
+			return Promise.reject(new UnkernelUnsupportedError(support.target, support.reason));
+		}
+		if (typeof file !== "string" || file.length === 0) {
+			return Promise.reject(new TypeError("unkernel spawn needs a program"));
+		}
+		let limitMs: number;
+		try {
+			limitMs =
+				spawnOptions.timeoutMs === undefined
+					? timeoutMs
+					: validatePositiveInt("timeoutMs", spawnOptions.timeoutMs, 1, ONE_DAY_MS);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return serialize(() => startSubprocess(file, args, spawnOptions, limitMs));
+	}
+
+	/** Write the guest's changes back now (a long-running program's writes). */
+	function syncWorkspace(): Promise<void> {
+		return serialize(async () => {
+			if (warm && !warm.dead) await flushGuestChanges(warm);
+		});
 	}
 
 	async function exec(
@@ -837,6 +1141,11 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		addCommand: addCommand as UnkernelExecutor["addCommand"],
 		removeCommand,
 		syncCommands,
+		spawn,
+		get subprocessCount() {
+			return liveSubprocesses.size;
+		},
+		syncWorkspace,
 	};
 }
 

@@ -39,7 +39,7 @@ function printKeyringEntry(alg: SignatureAlgorithm, publicKey: string): void {
 
 /**
  * With `psk`, generate the spoke's 32-byte sync pre-shared key
- * (`<data_dir>/host.psk`, mode 0600) and print it once for the hub's psk.json.
+ * (`<data_dir>/host.psk`, mode 0600) and print it once for the hub's config.{js,json} psk section.
  * Otherwise stage a host identity keypair for `alg` (`host.<alg>.key` /
  * `host.<alg>.pub`) without touching the running process, then print the
  * base64 SPKI for peers' keyrings. Refuses to overwrite an existing keypair.
@@ -50,7 +50,7 @@ export async function runKeygen(args: KeygenArgs): Promise<void> {
 		if (args.alg !== undefined) throw new Error("--psk and --alg are mutually exclusive");
 		const encoded = generateLocalPsk(dataDir);
 		console.log(`Generated ${LOCAL_PSK_FILE} (mode 0600) in ${dataDir}`);
-		console.log("Add this under psk.json peers.<this host's site_id> on the hub:");
+		console.log("Add this under psk.peers.<this host's site_id> in the hub's config.{js,json}:");
 		console.log(encoded);
 		console.log(
 			"PSK policy: both ends must hold the same key. Until the hub lists it, handshakes with the hub fail (no unkeyed fallback).",

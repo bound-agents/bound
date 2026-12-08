@@ -907,9 +907,23 @@ const mcpServerHttpSchema = mcpServerBaseSchema
 	})
 	.strict();
 
+// A BMS-jailed server (#467) runs its program inside the unkernel BMS guest;
+// registered cluster-wide as `cluster_config['mcp.bms:<name>']` or locally here.
+const mcpServerBmsSchema = mcpServerBaseSchema
+	.extend({
+		transport: z.literal("bms"),
+		command: z.string().min(1),
+		args: z.array(z.string()).optional(),
+		cwd: z.string().min(1).optional(),
+		env: z.record(z.string(), z.string()).optional(),
+		network: z.enum(["deny", "allow"]).optional(),
+	})
+	.strict();
+
 const mcpServerSchema = z.discriminatedUnion("transport", [
 	mcpServerStdioSchema,
 	mcpServerHttpSchema,
+	mcpServerBmsSchema,
 ]);
 
 export const mcpSchema = z
@@ -956,3 +970,44 @@ export const configSchemaMap = {
 	"mcp.json": mcpSchema,
 	"memory.json": memoryConfigSchema,
 } as const;
+
+/**
+ * Sections of the unified `config.js` / `config.json`, each mapped to the
+ * basename of the standalone legacy file it replaces. A section present in the
+ * unified file wins over its legacy file; an absent section falls back to it.
+ */
+export const UNIFIED_CONFIG_SECTIONS = {
+	allowlist: "allowlist",
+	models: "model_backends",
+	network: "network",
+	platforms: "platforms",
+	sync: "sync",
+	keyring: "keyring",
+	psk: "psk",
+	mcp: "mcp",
+	memory: "memory",
+} as const;
+
+export type UnifiedConfigSection = keyof typeof UNIFIED_CONFIG_SECTIONS;
+export type LegacyConfigBasename = (typeof UNIFIED_CONFIG_SECTIONS)[UnifiedConfigSection];
+
+/**
+ * The unified config file. Every section is optional here because a section
+ * may still come from its legacy standalone file; `allowlist` and `models` are
+ * required once both sources are merged.
+ */
+export const unifiedConfigSchema = z
+	.object({
+		allowlist: allowlistSchema.optional(),
+		models: modelBackendsSchema.optional(),
+		network: networkSchema.optional(),
+		platforms: platformsSchema.optional(),
+		sync: syncSchema.optional(),
+		keyring: keyringSchema.optional(),
+		psk: pskSchema.optional(),
+		mcp: mcpSchema.optional(),
+		memory: memoryConfigSchema.optional(),
+	})
+	.strict();
+
+export type UnifiedConfig = z.infer<typeof unifiedConfigSchema>;

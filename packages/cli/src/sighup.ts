@@ -1,6 +1,6 @@
 import { loadModelBackendsConfig } from "@bound/agent";
 import type { AppContext, OptionalConfigMap } from "@bound/core";
-import { loadOptionalConfigs } from "@bound/core";
+import { collectConfigWarnings, loadOptionalConfigs } from "@bound/core";
 import {
 	DEFAULT_CRYPTO_SUITE,
 	type KeyringConfig,
@@ -137,6 +137,11 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		}
 
 		const newOptionalConfigs = await loadOptionalConfigs(configDir);
+		// Sections resolve per file: config.{js,json} first, legacy files as a
+		// deprecated fallback. Re-announce shadowed/deprecated files on reload.
+		for (const warning of await collectConfigWarnings(configDir)) {
+			logger.warn(warning);
+		}
 
 		// Capture old MCP and sync configs before they get overwritten
 		const oldMcpResult = appContext.optionalConfig.mcp;

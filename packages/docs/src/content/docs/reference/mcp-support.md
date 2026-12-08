@@ -16,6 +16,7 @@ Status values in the tables below:
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
 | stdio transport (`stdio`) | Supported | Supported | Configured with `command`, `args`, and optional `env` in host-local config. |
+| BMS-jailed stdio (`bms`) | Supported | Not supported | Runs a stdio server inside the unkernel BMS guest from `/home/user/mcp-servers/<name>/`. Installed with `bms-mcp` in `bms_bash` and replicated as `cluster_config['mcp.bms:<name>']`, or declared in host-local config. Starts on demand, parks after 10 idle minutes, restarts on next use, advertises `/home/user` as its root, and defaults to no guest network. |
 | Streamable HTTP transport (`http`) | Supported | Supported | Supports custom static `headers`. Available in host-local config and as cluster-registered remote servers on Bound. |
 | Legacy HTTP+SSE transport (`sse`) | Not supported | Not supported | Streamed SSE responses inside Streamable HTTP work; standalone `sse` is rejected in `mcp.json` and skipped with a warning when supplied by an ACP editor. |
 | Server info and instructions | Supported | Supported | Captures `name`, `title`, `version`, `description`, and `instructions` at `initialize` for command summaries, **Interchanges > MCP Servers** on Bound, and `/mcp` plus session context in `boundless`. |
@@ -92,7 +93,7 @@ Bound supports MCP Roots and Elicitation on both Bound server and `boundless`. S
 
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
-| MCP Apps (`io.modelcontextprotocol/ui`) | Supported | Not supported | Bound records tool UI bindings and renders interactive app UIs in the web UI over Bound's same-origin proxy in a sandboxed iframe (inline and fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`) for both `http` and `stdio` servers. |
+| MCP Apps (`io.modelcontextprotocol/ui`) | Supported | Not supported | Bound records tool UI bindings and renders interactive app UIs in the web UI over Bound's same-origin proxy in a sandboxed iframe (inline and fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`) for `http`, `stdio`, and `bms` servers. |
 | Events (`io.modelcontextprotocol/events`) | Supported | Not supported | Implemented for both built-in platform connectors and external `mcp.json` / cluster-registered servers via `events/list`, push `events/stream`, and cursor-backed `events/poll`, wired through `connector` and `connector_handles` with leader-elected activation. |
 | Logging (`logging/setLevel`, `notifications/message`) | Supported | Supported | Forwards server log notifications into Bound's structured logger and configures per-server `log_level` when advertised. |
 | Argument completions (`completion/complete`) | Supported | Not supported | Run `complete <server> --prompt <name> --argument <arg> [--value <prefix>]` or `complete <server> --template <uriTemplate> --argument <variable>` in the sandbox. Extra `--<name> <value>` flags pass already-filled arguments as context. Requires a server that advertises `capabilities.completions`; local to the host that owns the server. |

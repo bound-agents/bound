@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import type { CliIO } from "../../../lib/cli-app";
 import { runInit } from "../../init";
 import type { CommandResult } from "../manager";
@@ -188,12 +189,9 @@ function args(overrides: Partial<ServiceUpgradeArgs> = {}): ServiceUpgradeArgs {
 
 const read = (path: string) => readFileSync(path, "utf-8");
 
-/** `bound init` writes model_backends.js, which wins over JSON; replace it with one that fails the schema. */
+/** `bound init` writes config.js; replace its models section with one that fails the schema. */
 function breakModelBackends(): void {
-	writeFileSync(
-		join(configDir, "model_backends.js"),
-		'export default { backends: "not-a-list" };\n',
-	);
+	writeConfigSection(configDir, "models", { backends: "not-a-list" });
 }
 const stagedFiles = () => readdirSync(binDir).filter((f) => f.endsWith(".next"));
 
@@ -280,7 +278,7 @@ describe("runServicePreflight", () => {
 
 		breakModelBackends();
 		expect(await runServicePreflight({ configDir, dbPath }, { io })).toBe(1);
-		expect(errors.pop()).toContain("preflight failed: model_backends");
+		expect(errors.pop()).toContain("preflight failed: config.js (models)");
 	});
 
 	it("reports a context whose database fails to close", async () => {
