@@ -1,3 +1,5 @@
+import type { CredentialRow } from "./credentials.js";
+
 export type MessageRole =
 	"user" | "assistant" | "system" | "developer" | "alert" | "tool_call" | "tool_result" | "purge";
 
@@ -53,8 +55,13 @@ export type SyncedTableName =
 	| "model_routing_rules"
 	| "route_drains"
 	| "model_aliases"
-	| "turns";
-export type ReducerType = "lww" | "append-only";
+	| "turns"
+	| "credentials";
+/**
+ * Reducer modes. `credential-generation` (R-CS27) orders rows by
+ * `(generation, modified_at, updated_by)` instead of `modified_at` alone.
+ */
+export type ReducerType = "lww" | "append-only" | "credential-generation";
 
 /**
  * Base shape for every synced-table row. All synced tables soft-delete:
@@ -289,6 +296,8 @@ export interface Host extends SoftDeletable {
 	mcp_tool_annotations: string | null;
 	mcp_capabilities: string | null;
 	work_spool_capable: number;
+	/** 1 when the host runs the replicated credential store (R-CS14). */
+	credentials_capable?: number;
 	models: string | null;
 	online_at: string | null;
 	modified_at: string;
@@ -640,6 +649,7 @@ export interface SyncedTableRowMap {
 	route_drains: RouteDrainRow;
 	model_aliases: ModelAliasRow;
 	turns: Turn;
+	credentials: CredentialRow;
 }
 
 /** Maximum file size (in bytes) for storage in the synced files table. */
@@ -768,6 +778,8 @@ export const TABLE_REDUCER_MAP: Record<SyncedTableName, ReducerType> = {
 	// Post-insert writes (recordContextDebug, recordTurnRelayMetrics) bump
 	// modified_at, and every column replicates.
 	turns: "append-only",
+	// Generation-monotonic ordering across every sync ingress path (R-CS27).
+	credentials: "credential-generation",
 };
 
 /**
@@ -900,6 +912,16 @@ export const RELAY_KIND_REGISTRY = {
 	// token store; the verifier, device code, and tokens never leave it. async:
 	// the owner answers `{status, body}` over the `response:<requestId>` awaiter.
 	oauth_provider_request: { dispatch: "async" },
+
+	// `credential_refresh` asks a credential's `refresh_owner` (or the hub for
+	// stale-spoke adoption) to refresh an `oauth_bundle` (R-CS16/R-CS17). The
+	// owner answers with the full sealed row over the `response:<requestId>`
+	// awaiter; no plaintext ever rides the payload.
+	credential_refresh: { dispatch: "async" },
+
+	// `credential_mutate` serializes re-seal / set-owner / delete /
+	// update_bundle through the owner's single-flight gate (R-CS11–R-CS14).
+	credential_mutate: { dispatch: "async" },
 
 	// Passive kinds — durable mailbox rows owned by a non-relay-processor
 	// consumer. The relay-processor must NOT markProcessed these.

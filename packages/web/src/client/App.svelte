@@ -93,7 +93,9 @@
 								? "connectors"
 								: route === "/connections/rss"
 									? "rss"
-									: "webhooks"}
+									: route === "/connections/credentials"
+										? "credentials"
+										: "webhooks"}
 				/>
 			{:else if route === "/metrics"}
 				<MetricsView />

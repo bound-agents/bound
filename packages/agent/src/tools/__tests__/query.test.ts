@@ -303,3 +303,78 @@ describe.each(variants)("Query Tool on %s", (_label, getDb) => {
 		);
 	});
 });
+
+describe("query tool R-CS4 secret-read guard", () => {
+	let db: Database;
+	const run = async (sql: string) => createQueryTool(makeCtx(db)).execute({ sql });
+	const META =
+		"id, kind, scope_type, scope_id, key_id, generation, updated_by, refresh_owner, expires_at, status, last_refreshed_at, last_error, created_at, modified_at, deleted";
+
+	beforeAll(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		const now = new Date().toISOString();
+		db.run(
+			`INSERT INTO credentials (id, kind, scope_type, scope_id, ciphertext, nonce, key_id, generation, updated_by, status, created_at, modified_at, deleted)
+			 VALUES ('c1', 'secret', 'custom', 'x', 'CIPHERTEXT', 'NONCE', 'vk_00000000000000000000000000000000', 1, 'site', 'active', ?, ?, 0)`,
+			[now, now],
+		);
+		db.run(
+			`INSERT INTO webhooks (id, name, secret, signature_format, task_id, thread_id, created_at, deleted, modified_at)
+			 VALUES ('w1', 'gh', 'WEBHOOK-SECRET', 'github', 't', 'th', ?, 0, ?)`,
+			[now, now],
+		);
+	});
+
+	afterAll(() => db.close());
+
+	it.each([
+		"SELECT * FROM credentials",
+		"SELECT ciphertext FROM credentials",
+		"SELECT c.nonce AS n FROM credentials c",
+		"SELECT id FROM credentials WHERE ciphertext LIKE 'C%'",
+		"SELECT length(ciphertext) FROM credentials",
+		"WITH x AS (SELECT * FROM credentials) SELECT * FROM x",
+		"SELECT id FROM threads WHERE id IN (SELECT nonce FROM credentials)",
+		"SELECT * FROM webhooks",
+		"SELECT secret FROM webhooks",
+		"SELECT (SELECT w.secret FROM webhooks w LIMIT 1)",
+		"SELECT * FROM change_log",
+		"SELECT count(*) FROM change_log",
+		"SELECT * FROM durable_work",
+		"SELECT id FROM durable_work",
+		"SELECT * FROM sqlite_dbpage",
+		"SELECT * FROM dbstat",
+	])("rejects %s with a permission error", async (sql) => {
+		const result = (await run(sql)) as string;
+		expect(result).toStartWith("Error: permission denied");
+		expect(result).not.toContain("CIPHERTEXT");
+		expect(result).not.toContain("WEBHOOK-SECRET");
+	});
+
+	it("allows explicit non-secret credential metadata columns", async () => {
+		const out = lines(await run(`SELECT ${META} FROM credentials`));
+		expect(out[0]).toBe(META.split(", ").join("\t"));
+		expect(out[1]).toStartWith("c1\tsecret\tcustom\tx\t");
+		expect(out.join("\n")).not.toContain("CIPHERTEXT");
+	});
+
+	it("allows aggregates and non-secret webhook columns", async () => {
+		expect(lines(await run("SELECT count(*) AS n FROM credentials"))).toEqual(["n", "1"]);
+		expect(
+			lines(
+				await run(
+					"SELECT id, name, signature_format, description, task_id, thread_id, created_at, deleted, modified_at FROM webhooks",
+				),
+			)[1],
+		).toStartWith("w1\tgh\tgithub");
+	});
+
+	it("still allows schema inspection and EXPLAIN of guarded tables", async () => {
+		expect(await run("PRAGMA table_info(credentials)")).toContain("ciphertext");
+		expect(await run("EXPLAIN SELECT * FROM credentials")).toContain("OpenRead");
+		expect(await run("SELECT name FROM sqlite_master WHERE name = 'change_log'")).toContain(
+			"change_log",
+		);
+	});
+});

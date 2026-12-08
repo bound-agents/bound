@@ -19,6 +19,14 @@ import {
 } from "./commands/check.js";
 import { runConfigReload } from "./commands/config-reload.js";
 import { runConsistencyCheck } from "./commands/consistency-check.js";
+import {
+	credentialDelete,
+	credentialList,
+	credentialPruneKeys,
+	credentialRotateKey,
+	credentialSet,
+	credentialSetOwner,
+} from "./commands/credential.js";
 import { runDrain } from "./commands/drain.js";
 import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
 import { runKeygen, runPubkey } from "./commands/keygen.js";
@@ -94,6 +102,12 @@ COMMANDS:
   skill view <name>          View SKILL.md and file listing for a skill
   skill delete <name>        Delete a skill; use --reason "..." to explain
   skill import <path>        Import a skill from a local directory
+  credential list            List credential metadata (--scope <type>; never secrets)
+  credential set <id>        Create or update a credential (--kind, --scope <type>:<id>, --stdin)
+  credential delete <id>     Delete a credential
+  credential set-owner <id> <host>  Reassign an oauth_bundle's refresh owner
+  credential rotate-key      Mint a new vault key and re-seal every credential
+  credential prune-keys      Prune retired vault keys (--key-id <id>)
   memory list                List memory entries (--tier, --prefix, --search, --agent)
   memory search <text>       Search memory keys and values
   memory get <key>           Show an entry's value, metadata, and edges
@@ -291,6 +305,7 @@ function unknownSubcommand(
 const FAMILY_USAGE = {
 	config: "Usage: boundctl config reload <target>",
 	skill: "Usage: boundctl skill {list|view|delete|import}",
+	credential: "Usage: boundctl credential {list|set|delete|set-owner|rotate-key|prune-keys}",
 	memory: "Usage: boundctl memory {list|search|get|set|tier|forget}",
 	webhook:
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
@@ -1293,6 +1308,140 @@ const rolloutRoutes = buildRouteMap({
 	},
 });
 
+const credentialUrlFlag = stringFlag("Local bound web URL (default http://localhost:3001)", "url");
+
+const credentialRoutes = buildRouteMap({
+	docs: { brief: "Manage replicated credentials (write-only)", hideRoute: HIDE_UNKNOWN },
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		list: buildCommand({
+			docs: { brief: "List credential metadata (never secret values)" },
+			parameters: {
+				flags: {
+					scope: stringFlag(
+						"Only this scope type (mcp|platform|webhook|web_auth|provider|custom)",
+						"type",
+					),
+					url: credentialUrlFlag,
+				},
+			},
+			async func(this: CliContext, flags: { scope?: string; url?: string }) {
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "credential list", () => credentialList(flags, out)));
+			},
+		}),
+		set: buildCommand({
+			docs: { brief: "Create or update a credential (payload via --stdin or a hidden prompt)" },
+			parameters: {
+				flags: {
+					kind: stringFlag("secret | header_map | oauth_client | oauth_bundle", "kind"),
+					scope: stringFlag("Owning scope as <type>:<id>, e.g. mcp:sentry", "type:id"),
+					stdin: booleanFlag("Read the payload JSON object from stdin"),
+					refreshOwner: stringFlag("refresh_owner site id for a new oauth_bundle", "site-id"),
+					url: credentialUrlFlag,
+				},
+				positional: optionalPositional("id", "Credential id"),
+			},
+			async func(
+				this: CliContext,
+				flags: {
+					kind?: string;
+					scope?: string;
+					stdin: boolean;
+					refreshOwner?: string;
+					url?: string;
+				},
+				id?: string,
+			) {
+				if (!id) {
+					this.io.error(
+						"Error: credential id is required. Usage: boundctl credential set <id> --kind <kind> --scope <type>:<id> [--stdin]",
+					);
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "credential set", () => credentialSet(id, flags, {}, out)),
+				);
+			},
+		}),
+		delete: buildCommand({
+			docs: { brief: "Delete a credential" },
+			parameters: {
+				flags: { url: credentialUrlFlag },
+				positional: optionalPositional("id", "Credential id"),
+			},
+			async func(this: CliContext, flags: { url?: string }, id?: string) {
+				if (!id) {
+					this.io.error("Error: credential id is required. Usage: boundctl credential delete <id>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "credential delete", () => credentialDelete(id, flags, out)),
+				);
+			},
+		}),
+		"set-owner": buildCommand({
+			docs: { brief: "Reassign an oauth_bundle's refresh owner" },
+			parameters: {
+				flags: { url: credentialUrlFlag },
+				positional: {
+					kind: "array",
+					parameter: { brief: "<id> <host-name-or-site-id>", parse: String },
+				},
+			},
+			async func(this: CliContext, flags: { url?: string }, ...input: string[]) {
+				const [id, target] = input;
+				if (!id || !target || input.length > 2) {
+					this.io.error("Error: Usage: boundctl credential set-owner <id> <host-name-or-site-id>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "credential set-owner", () =>
+						credentialSetOwner(id, target, flags, out),
+					),
+				);
+			},
+		}),
+		"rotate-key": buildCommand({
+			docs: { brief: "Mint a new vault key on the running daemon and re-seal credentials" },
+			parameters: { flags: { url: credentialUrlFlag } },
+			async func(this: CliContext, flags: { url?: string }) {
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "credential rotate-key", () => credentialRotateKey(flags, out)),
+				);
+			},
+		}),
+		"prune-keys": buildCommand({
+			docs: { brief: "Prune retired vault keys no live credential references" },
+			parameters: {
+				flags: {
+					keyId: stringFlag("Prune only this key id (vk_...)", "key-id"),
+					url: credentialUrlFlag,
+				},
+			},
+			async func(this: CliContext, flags: { keyId?: string; url?: string }) {
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "credential prune-keys", () => credentialPruneKeys(flags, out)),
+				);
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({}, (io, input) => {
+			io.error(`Error: unknown credential subcommand '${input}'.`);
+			io.error(FAMILY_USAGE.credential);
+		}),
+	},
+});
+
 const app = buildApplication<CliContext>(
 	buildRouteMap({
 		docs: { brief: "Bound orchestrator management CLI" },
@@ -1313,6 +1462,7 @@ const app = buildApplication<CliContext>(
 			keygen: keygenCommand,
 			pubkey: pubkeyCommand,
 			skill: skillRoutes,
+			credential: credentialRoutes,
 			memory: memoryRoutes,
 			webhook: webhookRoutes,
 			check: checkRoutes,

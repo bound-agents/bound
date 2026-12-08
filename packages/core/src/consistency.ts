@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { SyncedTableName } from "@bound/shared";
+import { type SyncedTableName, TABLE_REDUCER_MAP } from "@bound/shared";
 import { CryptoHasher } from "bun";
 import { CONSISTENCY_TABLES, getPkColumn, validateColumnName } from "./change-log.js";
 import { bucketSqlExpression, TABLE_DIGEST_BUCKET_COUNT } from "./row-buckets.js";
@@ -158,6 +158,22 @@ export function compareAllTables(
  * bidirectional last-writer-wins resolution on mismatched hashes without
  * blindly clobbering newer local state.
  */
+/**
+ * SELECT fragment producing the per-row ordering key the consistency protocol
+ * carries in `ConsistencyEntry.modified_at`. Every table uses `modified_at`
+ * except `credentials`, whose key is the fixed-width
+ * `(generation, modified_at, updated_by)` string so digest-merge push/pull
+ * decisions follow generation order (R-CS27). Both peers derive the key the
+ * same way, and older peers never advertise `credentials` (it sits past the end
+ * of their CONSISTENCY_TABLES).
+ */
+export function consistencyOrderingSelect(table: SyncedTableName): string {
+	if (TABLE_REDUCER_MAP[table] === "credential-generation") {
+		return "printf('%020d|%s|%s', generation, modified_at, updated_by) AS modified_at";
+	}
+	return "modified_at";
+}
+
 export interface ConsistencyEntry {
 	pk: string;
 	hash: string;
@@ -182,7 +198,7 @@ export function getBackfillableEntriesSorted(
 	const conditions = [syncableRowPredicate(table)];
 	if (buckets !== undefined) conditions.push(bucketScopeCondition(pkCol, buckets));
 	const where = conditions.filter((condition): condition is string => condition !== null);
-	const query = `SELECT ${pkCol}, modified_at FROM ${table}${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${pkCol} ASC`;
+	const query = `SELECT ${pkCol}, ${consistencyOrderingSelect(table)} FROM ${table}${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${pkCol} ASC`;
 	const rows = db.query(query).all() as Array<Record<string, unknown>>;
 	const cached = getCachedRowStateHashes(
 		db,
@@ -541,7 +557,7 @@ export function getBucketScopePage(
 	if (offsetClause) params.push(position.offset ?? 0);
 	const rows = db
 		.query(
-			`SELECT ${pkCol} AS pk, modified_at, ${bucketExpr} AS bucket FROM ${table} WHERE ${conditions.join(" AND ")} ORDER BY ${bucketExpr} ASC, ${pkCol} ASC LIMIT ?${offsetClause}`,
+			`SELECT ${pkCol} AS pk, ${consistencyOrderingSelect(table)}, ${bucketExpr} AS bucket FROM ${table} WHERE ${conditions.join(" AND ")} ORDER BY ${bucketExpr} ASC, ${pkCol} ASC LIMIT ?${offsetClause}`,
 		)
 		.all(...params) as Array<{ pk: unknown; modified_at: unknown; bucket: number }>;
 	return rows.map((row) => ({

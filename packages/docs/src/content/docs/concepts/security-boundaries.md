@@ -52,6 +52,34 @@ Hosts use signed identities and encrypted sync traffic. This protects cluster tr
 it is distinct from user authorization and from the decision to send model context to a
 remote inference host.
 
+## Replicated credential store
+
+Bound replicates shared application credentials across cluster hosts as XChaCha20-Poly1305
+ciphertext stored in the synchronized database. Plaintext secrets stay out of SQLite, sync logs,
+snapshots, and diagnostic output.
+
+- **Vault key custody.** The cluster vault key ring lives outside the database in
+  `<data_dir>/vault.key` (mode `0600`, written atomically by the daemon). Authenticated cluster
+  peers synchronize the key ring over the encrypted sync session so every host can decrypt static
+  secrets and unexpired access tokens locally. Any host can rotate the sealing key or prune
+  retired keys with [`boundctl credential`](/bound/operations/cli/#manage-credentials); pruning
+  removes retired key bytes across peers once no live credential references them.
+- **Write-only operator surfaces and agent isolation.** The web UI, `/api/credentials`,
+  `boundctl credential`, and `bound doctor` expose credential metadata and vault status only. The
+  agent's read-only `query` tool blocks access to encrypted credential payloads and internal sync
+  tables.
+- **Single-owner OAuth refresh.** Rotating OAuth credentials (`oauth_bundle`) designate one
+  `refresh_owner` host (defaulting to the hub) that serializes token refreshes and mutations so
+  two hosts never race on a single-use refresh token. Non-owner hosts read unexpired access tokens
+  locally and relay refresh requests to the owner. When a spoke owner goes offline, the hub adopts
+  ownership; while the hub is offline, spokes keep using unexpired tokens locally and wait for the
+  hub to return before refreshing.
+- **Host key-file protection.** Rotating or pruning vault keys prevents a removed peer from
+  decrypting future credentials, while any secret already held before compromise must still be
+  rotated upstream. Under the `boundless` `strict` sandbox profile, both client file tools and OS
+  command sandboxes deny reads of `<data_dir>/vault.key`, host identity private keys, and host
+  pre-shared keys.
+
 ## Tool and filesystem boundaries
 
 A tool's **provider** is the component that makes the tool available, such as Bound, an MCP
@@ -112,7 +140,7 @@ availability and effects are tied to that session.
 
 By default, reads can reach files that the client process's operating-system permissions allow. Writes and shell commands run under OS-level write confinement: writes are restricted to the working directory and temporary directories allowed by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only on every platform while ordinary Git state remains writable.
 
-Setting `sandbox.profile` to `"strict"` adds read and write denial for common host credential stores and shell history files, and `sandbox.denyRead` extends that list with extra paths. Both the OS sandbox and the client's file, search, copy, and code-intelligence tools enforce these rules and resolve symlinks before granting access. See [Sandbox configuration](/bound/reference/boundless/#sandbox-configuration) for the protected path list and options.
+Setting `sandbox.profile` to `"strict"` adds read and write denial for common host credential stores, shell history files, and Bound's own key files (`vault.key`, host identity private keys, and pre-shared keys), and `sandbox.denyRead` extends that list with extra paths. Both the OS sandbox and the client's file, search, copy, and code-intelligence tools enforce these rules and resolve symlinks before granting access. See [Sandbox configuration](/bound/reference/boundless/#sandbox-configuration) for the protected path list and options.
 
 ## Limits of these controls
 

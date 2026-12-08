@@ -90,6 +90,114 @@ function validateStatement(stmt: Statement, sql: string): Validation {
 	return { ok: true };
 }
 
+// ── R-CS4 secret-read guard ─────────────────────────────────────────────────
+
+/** Tables the agent may not read at all (R-CS4). */
+const FORBIDDEN_TABLES: ReadonlySet<string> = new Set(["change_log", "durable_work"]);
+
+/** Secret columns the agent may not read (R-CS4). Other columns stay readable. */
+const SECRET_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	["credentials", new Set(["ciphertext", "nonce"])],
+	["webhooks", new Set(["secret"])],
+]);
+
+/**
+ * Virtual tables that expose raw database pages or page-level storage, which
+ * would read secret bytes around the column checks below (R-CS4).
+ */
+const FORBIDDEN_VIRTUAL_TABLES = /\b(?:sqlite_dbpage|dbstat)\b/i;
+const RAW_PAGE_DENIED =
+	"permission denied: raw page virtual tables (sqlite_dbpage, dbstat) are not readable";
+
+interface RootPageObject {
+	/** The table the b-tree belongs to (an index maps to its table). */
+	table: string;
+	/** Column name at each storage position of the b-tree (null = rowid/expr). */
+	columns: Array<string | null>;
+}
+
+interface ExplainRow {
+	opcode: string;
+	p1: number;
+	p2: number;
+	p3: number;
+}
+
+/**
+ * Map every `main` b-tree root page to its owning table and the column at each
+ * storage position, so `OpenRead`/`Column` opcodes can be resolved to
+ * `table.column` reads.
+ */
+function loadRootPageMap(roDb: Database): Map<number, RootPageObject> {
+	const map = new Map<number, RootPageObject>();
+	const objects = roDb
+		.query(
+			"SELECT type, name, tbl_name, rootpage FROM main.sqlite_schema WHERE type IN ('table', 'index') AND rootpage > 0",
+		)
+		.all() as Array<{ type: string; name: string; tbl_name: string; rootpage: number }>;
+	for (const object of objects) {
+		const pragma = object.type === "table" ? "table_xinfo" : "index_xinfo";
+		const rows = roDb.query(`SELECT * FROM pragma_${pragma}(?)`).all(object.name) as Array<{
+			name: string | null;
+			cid?: number;
+			seqno?: number;
+		}>;
+		const columns = rows.map((row) => row.name ?? null);
+		map.set(Number(object.rootpage), { table: object.tbl_name.toLowerCase(), columns });
+	}
+	return map;
+}
+
+/**
+ * Reject a statement whose compiled program reads a forbidden table or a secret
+ * column (R-CS4). Resolution runs on the VDBE program (`EXPLAIN`), so aliases,
+ * `SELECT *`, views, CTEs, and subqueries are all covered: every row read is an
+ * `OpenRead` on a b-tree root page plus `Column` on that cursor.
+ */
+function validateSecretReads(roDb: Database, sql: string, compiled: string): Validation {
+	if (FORBIDDEN_VIRTUAL_TABLES.test(sql)) return { ok: false, message: RAW_PAGE_DENIED };
+	// PRAGMAs and the caller's own EXPLAIN never read row data.
+	if (/^(?:PRAGMA|EXPLAIN)\b/i.test(compiled)) return { ok: true };
+
+	const rootPages = loadRootPageMap(roDb);
+	let program: ExplainRow[];
+	const explain = roDb.prepare(`EXPLAIN ${compiled}`);
+	try {
+		program = explain.all() as ExplainRow[];
+	} finally {
+		explain.finalize();
+	}
+
+	const cursors = new Map<number, RootPageObject>();
+	for (const op of program) {
+		if (op.opcode !== "OpenRead" && op.opcode !== "ReopenIdx") continue;
+		// p3 is the database index: 0 = main. Only `main` holds synced tables.
+		if (Number(op.p3) !== 0) continue;
+		const object = rootPages.get(Number(op.p2));
+		if (!object) continue;
+		if (FORBIDDEN_TABLES.has(object.table)) {
+			return { ok: false, message: `permission denied: table ${object.table} is not readable` };
+		}
+		if (SECRET_COLUMNS.has(object.table)) cursors.set(Number(op.p1), object);
+	}
+	if (cursors.size === 0) return { ok: true };
+
+	for (const op of program) {
+		if (op.opcode !== "Column") continue;
+		const object = cursors.get(Number(op.p1));
+		if (!object) continue;
+		const column = object.columns[Number(op.p2)];
+		const secrets = SECRET_COLUMNS.get(object.table);
+		if (column && secrets?.has(column.toLowerCase())) {
+			return {
+				ok: false,
+				message: `permission denied: column ${object.table}.${column} is not readable; select non-secret columns explicitly`,
+			};
+		}
+	}
+	return { ok: true };
+}
+
 /**
  * Open a short-lived read-only handle onto the same database. File-backed
  * databases open with SQLITE_OPEN_READONLY (sees committed WAL state); an
@@ -158,6 +266,7 @@ export function createQueryTool(ctx: ToolContext): RegisteredTool {
 
 			const pragmaCheck = validatePragmaSyntax(sql);
 			if (!pragmaCheck.ok) return `Error: ${pragmaCheck.message}`;
+			if (FORBIDDEN_VIRTUAL_TABLES.test(sql)) return `Error: ${RAW_PAGE_DENIED}`;
 
 			let roDb: Database | undefined;
 			let stmt: Statement | undefined;
@@ -166,6 +275,8 @@ export function createQueryTool(ctx: ToolContext): RegisteredTool {
 				stmt = roDb.prepare(sql);
 				const statementCheck = validateStatement(stmt, sql);
 				if (!statementCheck.ok) return `Error: ${statementCheck.message}`;
+				const secretCheck = validateSecretReads(roDb, sql, stmt.toString());
+				if (!secretCheck.ok) return `Error: ${secretCheck.message}`;
 
 				const results: Array<Record<string, unknown>> = [];
 				for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {

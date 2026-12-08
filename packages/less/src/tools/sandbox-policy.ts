@@ -124,6 +124,18 @@ type SandboxOnUnavailable = "passthrough" | "error";
 export type SandboxProfile = "default" | "strict";
 
 /**
+ * Bound's sensitive per-host key files, by basename, inside `<data_dir>`.
+ */
+export const BOUND_KEY_FILES: readonly string[] = ["vault.key", "host.ml-dsa-87.key", "host.psk"];
+
+/** Home-relative Bound data dirs the `strict` profile treats as conventional. */
+export const BOUND_DATA_DIRS: readonly string[] = ["bound/data", ".bound/data"];
+
+function boundKeyFilePaths(): string[] {
+	return BOUND_DATA_DIRS.flatMap((dir) => BOUND_KEY_FILES.map((file) => `${dir}/${file}`));
+}
+
+/**
  * Home-relative credential locations the `strict` profile hides. Each entry is
  * denied (read, metadata, and write) at the OS sandbox boundary and refused by
  * the in-process file-tool read guard. Entries that do not exist when a command
@@ -158,6 +170,13 @@ export const STRICT_DENY_READ_PATHS: readonly string[] = [
 	".psql_history",
 	".mysql_history",
 	".node_repl_history",
+	// Bound's own key material (R-CS5): the vault key that seals replicated
+	// credentials, the ML-DSA-87 sync identity key, and the sync pre-shared key.
+	// Each file is denied individually so the rest of the data dir (logs,
+	// service.env, bound.db) keeps the default read posture. Covers the
+	// conventional init roots `~/bound` and `~/.bound`; a data dir elsewhere
+	// (`--data-dir`) needs an operator `denyRead` entry.
+	...boundKeyFilePaths(),
 ];
 
 /**

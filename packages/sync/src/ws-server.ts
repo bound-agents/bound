@@ -17,6 +17,7 @@ import type {
 	SnapshotAckPayload,
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
+	VaultKeySyncPayload,
 } from "./ws-frames.js";
 import { decodeFrame, isSpoolFrameByte, WsMessageType } from "./ws-frames.js";
 
@@ -131,6 +132,8 @@ export interface WsServerConfig {
 		handleRowPullAck: (peerSiteId: string, payload: RowPullAckPayload) => void;
 		continueRowPull: (peerSiteId: string) => void;
 		continueConsistencyStream: (peerSiteId: string) => void;
+		/** Merge a peer's vault key ring (R-CS10). Optional for transports without a vault. */
+		handleVaultKeySync?: (peerSiteId: string, payload: VaultKeySyncPayload) => void;
 	};
 	/**
 	 * Delay before the hub retries a connection left in "pressured": either
@@ -522,6 +525,9 @@ export function createWsHandlers(config: WsServerConfig): {
 							ws.data.siteId,
 							decodedFrame.payload as SpoolTransferAckPayload,
 						);
+					} else if (decodedFrame.type === WsMessageType.VAULT_KEY_SYNC) {
+						// R-CS29: decodable only under this authenticated session key.
+						config.wsTransport.handleVaultKeySync?.(ws.data.siteId, decodedFrame.payload);
 					} else if (isSpoolFrameByte(frame[0])) {
 						// #253 spool-wedge canary #2: a spool-family raw frame whose decoded
 						// type matched NO branch above. Narrowly scoped to spool bytes so the

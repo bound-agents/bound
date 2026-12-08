@@ -3,6 +3,10 @@ import type {
 	Advisory,
 	AdvisoryStatus,
 	AgentFile,
+	CredentialKind,
+	CredentialMetadata,
+	CredentialPayload,
+	CredentialScopeType,
 	Message,
 	RolloutView,
 	SessionWelcome,
@@ -176,6 +180,32 @@ export interface AgentNameResponse {
 export interface AgentNameSaveResult {
 	ok: true;
 	agent_name: string | null;
+}
+
+/** `GET /api/credentials` — metadata only, never secret material (R-CS6). */
+export interface CredentialListResponse {
+	credentials: CredentialMetadata[];
+	vault_ready: boolean;
+	active_key_id: string | null;
+}
+
+/** Body of `PUT /api/credentials/:id` (write-only; the response is metadata). */
+export interface PutCredentialOptions {
+	kind: CredentialKind;
+	scope_type: CredentialScopeType;
+	scope_id: string;
+	payload: CredentialPayload;
+	refresh_owner?: string;
+}
+
+export interface CredentialRotateKeyResponse {
+	key_id: string;
+	re_sealed: string[];
+	failed: Array<{ id: string; error: string }>;
+}
+
+export interface CredentialPruneKeysResponse {
+	pruned_key_ids: string[];
 }
 
 /** Per-session prompt context for {@link BoundClient.configureTools}. */
@@ -1043,6 +1073,44 @@ export class BoundClient {
 
 	async deleteRssFeed(id: string): Promise<void> {
 		await this.fetchOk(`/api/rss-feeds/${id}`, { method: "DELETE" });
+	}
+
+	/** Live credential metadata (R-CS6: never secret material). */
+	async listCredentials(options?: {
+		scopeType?: CredentialScopeType;
+	}): Promise<CredentialListResponse> {
+		const query = options?.scopeType ? `?scope_type=${encodeURIComponent(options.scopeType)}` : "";
+		return this.fetchJson(`/api/credentials${query}`);
+	}
+
+	/** Create or update a credential; the daemon seals it and answers metadata only. */
+	async putCredential(id: string, options: PutCredentialOptions): Promise<CredentialMetadata> {
+		return this.json(`/api/credentials/${encodeURIComponent(id)}`, "PUT", options);
+	}
+
+	async deleteCredential(id: string): Promise<{ deleted: true; credential: CredentialMetadata }> {
+		return this.fetchJson(`/api/credentials/${encodeURIComponent(id)}`, { method: "DELETE" });
+	}
+
+	/** Reassign an `oauth_bundle`'s `refresh_owner` (R-CS14). */
+	async setCredentialOwner(id: string, targetSiteId: string): Promise<CredentialMetadata> {
+		return this.json(`/api/credentials/${encodeURIComponent(id)}/owner`, "POST", {
+			target_site_id: targetSiteId,
+		});
+	}
+
+	/** Mint a new vault sealing key and re-seal live credentials (R-CS13). */
+	async rotateCredentialKey(): Promise<CredentialRotateKeyResponse> {
+		return this.json("/api/credentials/rotate-key", "POST");
+	}
+
+	/** Prune retired vault keys no live credential references (R-CS13b). */
+	async pruneCredentialKeys(keyId?: string): Promise<CredentialPruneKeysResponse> {
+		return this.json(
+			"/api/credentials/prune-keys",
+			"POST",
+			keyId === undefined ? {} : { key_id: keyId },
+		);
 	}
 
 	async listConnectorBindings(): Promise<ConnectorBindingsResponse> {

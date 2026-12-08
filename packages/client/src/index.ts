@@ -1,3 +1,9 @@
+export type {
+	CredentialListResponse,
+	CredentialPruneKeysResponse,
+	CredentialRotateKeyResponse,
+	PutCredentialOptions,
+} from "./client.js";
 export { BoundApiError, BoundClient, BoundNotRunningError } from "./client.js";
 export { sortClusterModelsById } from "./model-sort.js";
 

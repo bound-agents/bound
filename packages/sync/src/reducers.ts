@@ -1,5 +1,6 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import {
+	compareCredentialVersion,
 	createChangeLogEntry,
 	getPkColumn as getCorePkColumn,
 	normalizeRelationValue,
@@ -296,6 +297,77 @@ export function applyLWWReducer(
 	return { applied: changes.count > 0, previousRow: existing };
 }
 
+function credentialVersionOf(row: Record<string, unknown>): {
+	generation: number;
+	modified_at: string;
+	updated_by: string;
+} | null {
+	const generation = Number(row.generation);
+	if (!Number.isSafeInteger(generation) || generation < 1) return null;
+	if (typeof row.modified_at !== "string" || typeof row.updated_by !== "string") return null;
+	return { generation, modified_at: row.modified_at, updated_by: row.updated_by };
+}
+
+/**
+ * Generation-monotonic reducer for `credentials` (R-CS27): the incoming row
+ * overwrites the local row iff `(generation, modified_at, updated_by)` is
+ * strictly greater. Any lower generation is discarded regardless of
+ * `modified_at`, and a row missing an ordering column is rejected outright.
+ */
+function applyCredentialGenerationReducer(
+	db: Database,
+	event: ChangeLogEntry,
+	options?: ReducerOptions,
+): { applied: boolean; previousRow?: Record<string, unknown> } {
+	const rowData = parseReducerRowData(event);
+	if (!rowData) return { applied: false };
+	const incoming = credentialVersionOf(rowData);
+	if (!incoming) {
+		warnSkippedApply(options?.logger, options?.diagnosticSamples, event.table_name, "constraint");
+		return { applied: false };
+	}
+
+	const schemaColumns = getTableColumns(db, event.table_name);
+	const pkColumn = getPkColumn(event.table_name);
+	const pkValue = rowData[pkColumn] ?? event.row_id;
+	const existing = db
+		.query(`SELECT * FROM ${event.table_name} WHERE ${pkColumn} = ?`)
+		.get(pkValue) as Record<string, unknown> | null;
+
+	if (existing) {
+		const local = credentialVersionOf(existing);
+		if (local && compareCredentialVersion(incoming, local) <= 0) return { applied: false };
+	}
+
+	const columns = Object.keys(rowData).filter(
+		(col) => validateColumnName(col) && schemaColumns.includes(col),
+	);
+	if (!columns.includes(pkColumn)) {
+		columns.push(pkColumn);
+		rowData[pkColumn] = pkValue;
+	}
+	const updateColumns = columns.filter((col) => col !== pkColumn);
+	try {
+		db.run(
+			`INSERT INTO ${event.table_name} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})
+			ON CONFLICT(${pkColumn}) DO UPDATE SET ${updateColumns.map((col) => `${col} = excluded.${col}`).join(", ")}`,
+			columns.map((col) => rowData[col]),
+		);
+	} catch (error) {
+		warnSkippedApply(
+			options?.logger,
+			options?.diagnosticSamples,
+			event.table_name,
+			classifySqliteError(error),
+		);
+		return { applied: false };
+	}
+	const changes = db.query("SELECT changes() as count").get() as Record<string, number>;
+	return existing
+		? { applied: changes.count > 0, previousRow: existing }
+		: { applied: changes.count > 0 };
+}
+
 export function applyEvent(
 	db: Database,
 	event: ChangeLogEntry,
@@ -305,6 +377,10 @@ export function applyEvent(
 
 	if (reducerType === "append-only") {
 		return applyAppendOnlyReducer(db, event, options);
+	}
+
+	if (reducerType === "credential-generation") {
+		return applyCredentialGenerationReducer(db, event, options);
 	}
 
 	return applyLWWReducer(db, event, options);
@@ -555,9 +631,22 @@ export function applySnapshotRows(
 	// backfill pull of a diverged table never converged and re-fired forever.
 	// A NULL remote `modified_at` against a non-NULL local compares NULL and
 	// is skipped, so a strictly newer local row is never clobbered.
-	const lwwWhere = columns.includes("modified_at")
-		? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
-		: "";
+	// `credentials` orders on (generation, modified_at, updated_by) instead
+	// (R-CS27): an older-generation image never overwrites, whatever its
+	// modified_at, and an identical version is a no-op.
+	const isCredentialGeneration = TABLE_REDUCER_MAP[tableName] === "credential-generation";
+	if (
+		isCredentialGeneration &&
+		!["generation", "modified_at", "updated_by"].every((col) => columns.includes(col))
+	) {
+		logger?.warn("[snapshot] credentials rows missing ordering columns", { tableName });
+		return 0;
+	}
+	const lwwWhere = isCredentialGeneration
+		? ` WHERE (excluded.generation, excluded.modified_at, excluded.updated_by) > (${tableName}.generation, ${tableName}.modified_at, ${tableName}.updated_by)`
+		: columns.includes("modified_at")
+			? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
+			: "";
 	const conflictClause =
 		updateColumns.length > 0
 			? `ON CONFLICT(${pkColumn}) DO UPDATE SET ${updateColumns

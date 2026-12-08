@@ -29,7 +29,7 @@ terminal client, that attaches ephemerally to a thread.
 
 | Scope | Examples | What it means |
 | --- | --- | --- |
-| Replicated durable state | Selected thread records and messages, tasks, memories, skills | Hosts exchange selected state so it can be used across the cluster. |
+| Replicated durable state | Selected thread records and messages, tasks, memories, skills, encrypted credentials | Hosts exchange selected state so it can be used across the cluster. |
 | Host-local configuration and capabilities | Backend credentials, configured model backends, MCP servers, host workspace access | Owned by the host that configures or provides them. Other hosts can see them in the cluster inventory while execution stays on the owning host. |
 | Thread-scoped state | Conversation history, active skills, task context | Scoped to one conversation and its work. |
 | Live or ephemeral capabilities | Connected client sessions and tools, streamed inference, active connector subscriptions | Available while their owning process or client is live and removed when it disconnects. |

@@ -30,6 +30,8 @@ import { createReadStructureTool } from "../tools/read-structure";
 import { checkSandboxAvailable, spawnSandboxed } from "../tools/sandbox";
 import { applySandboxOverride } from "../tools/sandbox-override";
 import {
+	BOUND_DATA_DIRS,
+	BOUND_KEY_FILES,
 	buildPolicy,
 	checkReadPath,
 	checkWritePath,
@@ -74,6 +76,16 @@ afterEach(() => {
 
 function strict(extra: Partial<ResolvedSandboxConfig> = {}): ResolvedSandboxConfig {
 	return { ...resolveSandboxConfig({ profile: "strict" }, work, home), ...extra };
+}
+
+/** Seed Bound key files (and a non-key neighbour) in both conventional data dirs. */
+function seedBoundKeys(): void {
+	for (const dir of ["bound", ".bound"]) {
+		const data = join(home, dir, "data");
+		mkdirSync(data, { recursive: true });
+		for (const file of BOUND_KEY_FILES) writeFileSync(join(data, file), `BOUND-SECRET ${file}`);
+		writeFileSync(join(data, "bound.db"), "db");
+	}
 }
 
 describe("config parsing", () => {
@@ -127,6 +139,20 @@ describe("profile resolution", () => {
 		expect(cfg.denyRead).toContain(join(home, ".docker/config.json"));
 	});
 
+	it("strict denies Bound's key files in both conventional data dirs (R-CS5)", () => {
+		const cfg = strict();
+		for (const dir of BOUND_DATA_DIRS) {
+			for (const file of BOUND_KEY_FILES) {
+				expect(cfg.denyRead).toContain(join(home, dir, file));
+			}
+		}
+		expect(BOUND_KEY_FILES).toEqual(["vault.key", "host.ml-dsa-87.key", "host.psk"]);
+		// Only the key files are denied, never the data dir itself.
+		expect(cfg.denyRead).not.toContain(join(home, "bound/data"));
+		expect(cfg.denyRead).not.toContain(join(home, ".bound/data"));
+		expect(resolveSandboxConfig({}, work, home).denyRead).toBeUndefined();
+	});
+
 	it("denyRead extras apply under either profile and de-duplicate", () => {
 		expect(resolveDenyRead("default", ["~/.secrets", "/opt/keys"], home)).toEqual([
 			join(home, ".secrets"),
@@ -178,6 +204,20 @@ describe("mxc policy", () => {
 		const policy = buildPolicy(work, resolveSandboxConfig({}, work, home), "darwin");
 		expect("deniedPaths" in policy.filesystem).toBe(false);
 	});
+
+	it("denies existing Bound key files on seatbelt and bubblewrap (R-CS5)", () => {
+		seedBoundKeys();
+		for (const platform of ["darwin", "linux"] as const) {
+			const denied = buildPolicy(work, strict(), platform).filesystem.deniedPaths ?? [];
+			for (const file of BOUND_KEY_FILES) {
+				expect(denied).toContain(join(home, "bound", "data", file));
+			}
+			expect(denied).not.toContain(join(home, "bound", "data", "bound.db"));
+			expect(denied).not.toContain(join(home, "bound", "data"));
+		}
+		const defaults = buildPolicy(work, resolveSandboxConfig({}, work, home), "linux");
+		expect("deniedPaths" in defaults.filesystem).toBe(false);
+	});
 });
 
 describe("in-process read guard", () => {
@@ -206,6 +246,31 @@ describe("in-process read guard", () => {
 		expect(check.allowed).toBe(false);
 		expect(check.readDenied).toBe(true);
 		expect(checkWritePath(join(work, "out.txt"), work, cfg).allowed).toBe(true);
+	});
+
+	it("denies Bound key files under both data dirs but leaves the rest readable (R-CS5)", () => {
+		seedBoundKeys();
+		const cfg = strict();
+		for (const dir of ["bound/data", ".bound/data"]) {
+			for (const file of ["vault.key", "host.ml-dsa-87.key", "host.psk"]) {
+				const check = checkReadPath(join(home, dir, file), work, cfg);
+				expect(check.allowed).toBe(false);
+				expect(check.deniedRoot).toBe(join(home, dir, file));
+			}
+		}
+		expect(checkReadPath(join(home, "bound", "data", "bound.db"), work, cfg).allowed).toBe(true);
+		// A workspace symlink into the data dir does not launder the key file.
+		symlinkSync(join(home, "bound", "data"), join(work, "bound-data"));
+		expect(checkReadPath("bound-data/vault.key", work, cfg).allowed).toBe(false);
+		// Repo files that merely share a basename stay readable.
+		writeFileSync(join(work, "vault.key"), "fixture");
+		expect(checkReadPath("vault.key", work, cfg).allowed).toBe(true);
+		// Default profile: nothing denied.
+		const defaults = resolveSandboxConfig({}, work, home);
+		expect(
+			guardReadTarget("t", join(home, "bound", "data", "vault.key"), work, defaults),
+		).toBeNull();
+		expect(isReadDenied(join(home, ".bound", "data", "host.psk"), defaults)).toBe(false);
 	});
 });
 
@@ -236,6 +301,29 @@ describe("file tools honor strict", () => {
 			sandbox: resolveSandboxConfig({}, work, home),
 		});
 		expect(text(result)).toContain("hunter2");
+	});
+
+	it("boundless_read refuses Bound key files under strict only (R-CS5)", async () => {
+		seedBoundKeys();
+		const read = createReadTool("h");
+		for (const file of BOUND_KEY_FILES) {
+			const target = join(home, "bound", "data", file);
+			const denied = await read({ file_path: target }, signal, work, { sandbox: strict() });
+			expect(denied.isError).toBe(true);
+			expect(text(denied)).not.toContain("BOUND-SECRET");
+			const open = await read({ file_path: target }, signal, work, {
+				sandbox: resolveSandboxConfig({}, work, home),
+			});
+			expect(text(open)).toContain("BOUND-SECRET");
+		}
+		const search = createSearchTool("h");
+		const found = await search(
+			{ pattern: "BOUND-SECRET", paths: [join(home, "bound")] },
+			signal,
+			work,
+			{ sandbox: strict() },
+		);
+		for (const file of BOUND_KEY_FILES) expect(text(found)).not.toContain(file);
 	});
 
 	it("boundless_search skips denied roots and symlinked credential dirs", async () => {
@@ -336,6 +424,23 @@ describe("Windows lowbox strict grants", () => {
 			lowboxDenyReadConflicts(["C:\\work", "C:\\Users\\alice", "C:\\Users\\alice\\.ssh\\x"], deny),
 		).toEqual(["C:\\Users\\alice"]);
 		expect(lowboxDenyReadConflicts(["C:\\Users\\alice"], [])).toEqual([]);
+	});
+
+	it("keeps Bound key files out of granted roots (R-CS5)", () => {
+		const keys = [
+			"C:\\Users\\alice\\bound\\data\\vault.key",
+			"C:\\Users\\alice\\bound\\data\\host.ml-dsa-87.key",
+			"C:\\Users\\alice\\bound\\data\\host.psk",
+		];
+		expect(
+			filterDeniedReadonlyRoots(
+				["C:\\Users\\alice\\bound\\data", "C:\\Users\\alice\\.bun\\bin"],
+				keys,
+			),
+		).toEqual(["C:\\Users\\alice\\.bun\\bin"]);
+		expect(
+			lowboxDenyReadConflicts(["C:\\Users\\alice\\bound", "C:\\Users\\alice\\repo"], keys),
+		).toEqual(["C:\\Users\\alice\\bound"]);
 	});
 });
 

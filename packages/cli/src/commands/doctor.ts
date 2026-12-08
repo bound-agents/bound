@@ -9,13 +9,16 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
 	type ConfigError,
+	countLiveCredentials,
 	findActionableChallenges,
 	findHostDoctorRowById,
 	getSiteId,
 	getSyncCryptoStatus,
 	listSyncState,
+	loadVaultKeyRingFile,
 	type OptionalConfigMap,
 	readDatabaseHealth,
+	selectActiveSealingKey,
 } from "@bound/core";
 import { resolveTokenStorePath } from "@bound/llm";
 import { checkUnkernelSupport } from "@bound/sandbox";
@@ -485,6 +488,110 @@ function checkDatabase(state: DoctorState): void {
 }
 
 // 3. Daemon & service liveness ----------------------------------------------
+
+/**
+ * Vault readiness (#493, R-CS3/R-CS8/R-CS31): `<data_dir>/vault.key` exists,
+ * parses, is owner-only, and holds an active sealing key when live credentials
+ * exist. Reports key ids and counts only, never key material.
+ */
+function checkVault(state: DoctorState): void {
+	const path = join(state.dataDir, "vault.key");
+	let liveCredentials: number | null = null;
+	if (state.db) {
+		try {
+			liveCredentials = countLiveCredentials(state.db);
+		} catch {
+			// A pre-#493 database has no credentials table yet.
+			liveCredentials = 0;
+		}
+	}
+	const sync = state.configs?.optional.sync;
+	const isSpoke = Boolean(sync?.ok && (sync.value as { hub?: string }).hub);
+	const credentialsText =
+		liveCredentials === null ? "credential count unknown" : `${liveCredentials} live credential(s)`;
+
+	if (!existsSync(path)) {
+		if (liveCredentials !== null && liveCredentials > 0) {
+			add(
+				state,
+				"database",
+				"database.vault_key",
+				isSpoke ? "warn" : "fail",
+				isSpoke
+					? `${path} is absent with ${credentialsText}; this spoke cannot decrypt them until it syncs a key from the hub`
+					: `${path} is absent but ${credentialsText} exist; bound start fails closed`,
+				isSpoke
+					? "start bound and let it connect to the hub (VAULT_KEY_SYNC supplies the key)"
+					: "restore vault.key from a backup of this data dir",
+			);
+			return;
+		}
+		add(
+			state,
+			"database",
+			"database.vault_key",
+			"skip",
+			isSpoke
+				? `${path} not present yet (a spoke receives its key from the hub)`
+				: `${path} not present yet (bound start creates it)`,
+		);
+		return;
+	}
+
+	let ring: ReturnType<typeof loadVaultKeyRingFile>;
+	try {
+		ring = loadVaultKeyRingFile(path);
+	} catch (error) {
+		// VaultKeyRingError messages name the failing field, never key bytes.
+		add(
+			state,
+			"database",
+			"database.vault_key",
+			"fail",
+			`${path} is unreadable or malformed: ${errorMessage(error)}`,
+			"restore vault.key from a backup; bound start refuses to run with a corrupted ring",
+		);
+		return;
+	}
+	if (!ring) return;
+	const entries = Object.values(ring.keys);
+	const active = entries.filter((e) => e.status === "active").length;
+	const pruned = entries.length - active;
+	const sealing = selectActiveSealingKey(ring);
+	if (!sealing && liveCredentials !== null && liveCredentials > 0) {
+		add(
+			state,
+			"database",
+			"database.vault_key",
+			isSpoke ? "warn" : "fail",
+			`${path} has no active sealing key but ${credentialsText} exist`,
+			isSpoke
+				? "start bound and let it sync the vault key from the hub"
+				: "restore vault.key from a backup",
+		);
+	} else {
+		add(
+			state,
+			"database",
+			"database.vault_key",
+			"pass",
+			`${path} valid: ${active} active, ${pruned} pruned key(s); sealing key ${sealing?.keyId ?? "none"}; ${credentialsText}`,
+		);
+	}
+
+	if (state.deps.platform === "win32") return;
+	const mode = statSync(path).mode & 0o777;
+	if (mode !== 0o600) {
+		add(
+			state,
+			"database",
+			"database.vault_key_mode",
+			"warn",
+			`${path} is mode ${mode.toString(8).padStart(4, "0")}, expected 0600`,
+			`chmod 600 ${path}`,
+		);
+	}
+}
 
 async function checkDaemon(state: DoctorState): Promise<void> {
 	const { deps } = state;
@@ -1262,6 +1369,7 @@ export async function collectDoctorReport(
 	try {
 		await checkConfig(state);
 		checkDatabase(state);
+		checkVault(state);
 		await checkDaemon(state);
 		await checkModels(state);
 		await checkSync(state);

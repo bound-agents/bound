@@ -171,6 +171,7 @@ cross-host correctness invariant.
 | `packages/core/src/relay-metrics.ts` (`recordTurnRelayMetrics`, no-siteId branch) | turns.relay_target, turns.relay_latency_ms | Local-only instrumentation columns on a synced table; per-host relay metrics are not synced. |
 | `packages/core/src/metrics-schema.ts` (`recordTurn` and `recordContextDebug`, no-siteId branches) | turns (insert), turns.context_debug | Local-only fallback for tests and utility scripts that call without a `siteId`; production callers pass one and write through the outbox. |
 | `packages/agent/src/task-resolution.ts` (heartbeat migration) | tasks.no_history | One-time, idempotent, self-converging startup migration of a per-host semantic flag. |
+| `packages/core/src/credentials/store.ts` (`applyCredentialRowGenerationMonotonic`) | credentials (upsert of a full sealed row) | Requester-side apply of the sealed row returned by `credential_refresh` / `credential_mutate` (R-CS11, R-CS19). The owner already wrote that generation through its own outbox; re-originating a `change_log` entry here would duplicate it under a second `site_id`. The upsert runs only when `(generation, modified_at, updated_by)` strictly advances the local row, matching the sync reducer (R-CS27), so the later replicated entry is a no-op. The caller emits local `changelog:written` for `credentials` when the row advanced. |
 
 Scheduler CAS task transitions, host registration, and cluster_config CLI commands are NOT in this
 table: they DO sync, via raw SQL paired with an explicit `createChangeLogEntry` in the same

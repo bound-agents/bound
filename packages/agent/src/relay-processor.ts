@@ -26,6 +26,10 @@ import type { PlatformMcpRegistry } from "@bound/platforms";
 import type {
 	ClientResultPayload,
 	ClientToolPayload,
+	CredentialMutatePayload,
+	CredentialMutateResponse,
+	CredentialRefreshPayload,
+	CredentialRefreshResponse,
 	ErrorPayload,
 	Logger,
 	PlatformRequestPayload,
@@ -43,6 +47,8 @@ import type {
 import {
 	clientToolPayloadSchema,
 	createScopedTraceCollector,
+	credentialMutatePayloadSchema,
+	credentialRefreshPayloadSchema,
 	extractTraceContext,
 	hostMcpToolsSchema,
 	hostModelsSchema,
@@ -152,6 +158,8 @@ const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
 	"cancel",
 	"oauth_callback_listen",
 	"oauth_provider_request",
+	"credential_refresh",
+	"credential_mutate",
 ]);
 
 const isControlLaneKind = (kind: string): boolean => CONTROL_LANE_KINDS.has(kind);
@@ -299,6 +307,24 @@ export interface OAuthProviderRequestConsumer {
 	): OAuthProviderRequestResult | Promise<OAuthProviderRequestResult>;
 }
 
+/**
+ * Owner-side `credential_refresh` consumer (replicated credential store
+ * R-CS17–R-CS20), wired by the start path to `CredentialService`. Unset hosts
+ * answer `transient_error: credentials_unavailable`.
+ */
+export interface CredentialRefreshConsumer {
+	handleCredentialRefresh(
+		payload: CredentialRefreshPayload,
+	): CredentialRefreshResponse | Promise<CredentialRefreshResponse>;
+}
+
+/** Owner-side `credential_mutate` consumer (R-CS11–R-CS14, R-CS22). */
+export interface CredentialMutateConsumer {
+	handleCredentialMutate(
+		payload: CredentialMutatePayload,
+	): CredentialMutateResponse | Promise<CredentialMutateResponse>;
+}
+
 export interface ClientToolResolver {
 	getClientToolsForThread(threadId: string): AgentLoopConfig["clientTools"];
 	/**
@@ -382,6 +408,10 @@ export class RelayProcessor {
 	 */
 	private oauthProviderRequestConsumer: OAuthProviderRequestConsumer | null = null;
 
+	/** Replicated credential store owner-side consumers (R-CS17, R-CS11). */
+	private credentialRefreshConsumer: CredentialRefreshConsumer | null = null;
+	private credentialMutateConsumer: CredentialMutateConsumer | null = null;
+
 	/**
 	 * Typed handler map — every HandledRequestKind MUST have an entry.
 	 * Adding a new kind to RELAY_KIND_REGISTRY with dispatch "sync" or "async"
@@ -416,6 +446,8 @@ export class RelayProcessor {
 		oauth_callback_listen: (entry) => this.handleOAuthCallbackListen(entry),
 		oauth_callback_deliver: (entry) => this.handleOAuthCallbackDeliver(entry),
 		oauth_provider_request: (entry) => this.handleOAuthProviderRequest(entry),
+		credential_refresh: (entry) => this.handleCredentialRefresh(entry),
+		credential_mutate: (entry) => this.handleCredentialMutate(entry),
 	};
 
 	constructor(
@@ -507,6 +539,16 @@ export class RelayProcessor {
 	/** Inject the model provider OAuth login consumer (#448). */
 	setOAuthProviderRequestConsumer(consumer: OAuthProviderRequestConsumer): void {
 		this.oauthProviderRequestConsumer = consumer;
+	}
+
+	/** Inject the owner-side `credential_refresh` consumer (R-CS17). */
+	setCredentialRefreshConsumer(consumer: CredentialRefreshConsumer): void {
+		this.credentialRefreshConsumer = consumer;
+	}
+
+	/** Inject the owner-side `credential_mutate` consumer (R-CS11). */
+	setCredentialMutateConsumer(consumer: CredentialMutateConsumer): void {
+		this.credentialMutateConsumer = consumer;
 	}
 
 	start(
@@ -1461,6 +1503,85 @@ export class RelayProcessor {
 		};
 		this.writeResponse(entry, "result", JSON.stringify(result));
 		return null;
+	}
+
+	/**
+	 * Answer a peer's `credential_refresh` (R-CS17–R-CS20) over
+	 * `response:<requestId>`. The answer rides the `platform_request` result
+	 * envelope (JSON in `stdout`) and carries only the sealed row, never
+	 * plaintext (R-CS1, R-CS19). Nothing here logs the payload.
+	 */
+	private async handleCredentialRefresh(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const payloadResult = parseJsonSafe(credentialRefreshPayloadSchema, entry.payload, entry.kind);
+		if (!payloadResult.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${payloadResult.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		let answer: CredentialRefreshResponse;
+		if (!this.credentialRefreshConsumer) {
+			answer = { status: "transient_error", error: "credentials_unavailable" };
+		} else {
+			try {
+				answer = await this.credentialRefreshConsumer.handleCredentialRefresh(payloadResult.value);
+			} catch (err) {
+				this.logger.warn("credential_refresh consumer threw", {
+					entryId: entry.id,
+					error: err instanceof Error ? err.message : String(err),
+				});
+				answer = { status: "transient_error", error: "internal_error" };
+			}
+		}
+		this.writeCredentialAnswer(entry, answer, started);
+		return null;
+	}
+
+	/** Answer a peer's `credential_mutate` (R-CS11–R-CS14) over `response:<requestId>`. */
+	private async handleCredentialMutate(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const payloadResult = parseJsonSafe(credentialMutatePayloadSchema, entry.payload, entry.kind);
+		if (!payloadResult.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${payloadResult.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		let answer: CredentialMutateResponse;
+		if (!this.credentialMutateConsumer) {
+			answer = { status: "transient_error", error: "credentials_unavailable" };
+		} else {
+			try {
+				answer = await this.credentialMutateConsumer.handleCredentialMutate(payloadResult.value);
+			} catch (err) {
+				this.logger.warn("credential_mutate consumer threw", {
+					entryId: entry.id,
+					error: err instanceof Error ? err.message : String(err),
+				});
+				answer = { status: "transient_error", error: "internal_error" };
+			}
+		}
+		this.writeCredentialAnswer(entry, answer, started);
+		return null;
+	}
+
+	private writeCredentialAnswer(
+		entry: RelayInboxEntry,
+		answer: CredentialRefreshResponse | CredentialMutateResponse,
+		started: number,
+	): void {
+		const result: ResultPayload = {
+			stdout: JSON.stringify(answer),
+			stderr: "",
+			exit_code: 0,
+			execution_ms: Date.now() - started,
+		};
+		this.writeResponse(entry, "result", JSON.stringify(result));
 	}
 
 	/**

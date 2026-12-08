@@ -1,11 +1,13 @@
 <script lang="ts">
 	import ConnectorBindingsView from "./ConnectorBindingsView.svelte";
+	import CredentialsView from "./CredentialsView.svelte";
 	import McpServersView from "./McpServersView.svelte";
 	import RssFeedsView from "./RssFeedsView.svelte";
 	import SkillsView from "./SkillsView.svelte";
 	import WebhookView from "./WebhookView.svelte";
 
-	export type ConnectionsSection = "webhooks" | "rss" | "connectors" | "skills" | "mcp";
+	export type ConnectionsSection =
+		"webhooks" | "rss" | "connectors" | "skills" | "mcp" | "credentials";
 
 	interface Props {
 		section: ConnectionsSection;
@@ -46,6 +48,12 @@
 			desc: "Cluster tool inventory",
 			hash: "#/connections/mcp",
 		},
+		{
+			id: "credentials",
+			label: "Credentials",
+			desc: "Encrypted cluster secrets",
+			hash: "#/connections/credentials",
+		},
 	];
 </script>
 
@@ -64,7 +72,9 @@
 	</aside>
 
 	<div class="content">
-		{#if section === "skills"}
+		{#if section === "credentials"}
+			<CredentialsView />
+		{:else if section === "skills"}
 			<SkillsView />
 		{:else if section === "mcp"}
 			<McpServersView />

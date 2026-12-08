@@ -63,7 +63,13 @@ export interface WsClientConfig {
 		| "handleConsistencyResponse"
 		| "handleConsistencyError"
 		| "handleRowPullResponse"
-	>;
+	> &
+		Partial<
+			Pick<
+				WsTransport,
+				"handleVaultKeySync" | "markCredentialsSnapshotStarted" | "markCredentialsSnapshotAcked"
+			>
+		>;
 	logger?: Logger;
 	reconnectMaxInterval?: number; // seconds, default 10
 	/** Internal/test override; reconnect backfill waits 15s by default. */
@@ -759,6 +765,10 @@ export class WsSyncClient {
 						this.config.hubSiteId,
 						decodedFrame.payload as SpoolTransferAckPayload,
 					);
+				} else if (decodedFrame.type === WsMessageType.VAULT_KEY_SYNC) {
+					// R-CS29: reachable only after decodeFrame succeeded under the
+					// post-handshake session key.
+					this.config.wsTransport.handleVaultKeySync?.(this.config.hubSiteId, decodedFrame.payload);
 				}
 			}
 
@@ -766,6 +776,7 @@ export class WsSyncClient {
 			// Applied immediately per-chunk; SNAPSHOT_ACK sent after SNAPSHOT_END.
 			if (decodedFrame.type === WsMessageType.SNAPSHOT_BEGIN) {
 				try {
+					this.config.wsTransport?.markCredentialsSnapshotStarted?.(this.config.hubSiteId);
 					this.handleSnapshotBegin(decodedFrame.payload as SnapshotBeginPayload);
 				} catch (err) {
 					this.config.logger?.error("[snapshot] Error handling SNAPSHOT_BEGIN", {
@@ -938,7 +949,9 @@ export class WsSyncClient {
 		if (this.snapshotHlc && this.symmetricKey) {
 			const ackPayload: SnapshotAckPayload = { snapshot_hlc: this.snapshotHlc };
 			const frame = encodeFrame(WsMessageType.SNAPSHOT_ACK, ackPayload, this.symmetricKey);
-			this.send(frame);
+			if (this.send(frame)) {
+				this.config.wsTransport?.markCredentialsSnapshotAcked?.(this.config.hubSiteId);
+			}
 		}
 
 		this.snapshotHlc = null;

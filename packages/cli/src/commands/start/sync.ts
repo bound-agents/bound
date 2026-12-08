@@ -3,7 +3,7 @@
  * WsSyncClient (spoke to hub connection), and pruning loop.
  */
 
-import type { AppContext } from "@bound/core";
+import type { AppContext, VaultKeyRingManager } from "@bound/core";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import { formatError, wsSchema } from "@bound/shared";
 import type { KeyManager, WsTransport as WsTransportType } from "@bound/sync";
@@ -22,11 +22,20 @@ export interface SyncResult {
 	} | null;
 }
 
+/** Replicated credential store hooks threaded into WsTransport (#493). */
+export interface SyncCredentialOptions {
+	/** Local vault key ring; every authenticated peer link exchanges VAULT_KEY_SYNC (R-CS9). */
+	vaultKeyRing?: VaultKeyRingManager | null;
+	/** One call per newly observed conflicting `key_id` (R-CS10). */
+	onVaultKeyConflict?: (keyId: string, peerSiteId: string) => void;
+}
+
 export async function initSync(
 	appContext: AppContext,
 	keypair: { privateKey: CryptoKey; siteId: string },
 	keyManager: KeyManager | undefined,
 	reseed?: boolean,
+	credentials: SyncCredentialOptions = {},
 ): Promise<SyncResult> {
 	let wsTransport: WsTransportType | undefined;
 	let wsClient: { close: () => void } | null = null;
@@ -49,6 +58,10 @@ export async function initSync(
 					eventBus: appContext.eventBus,
 					logger: appContext.logger,
 					isHub: !syncConfig.hub, // Hub if no hub URL configured, spoke if hub URL configured
+					...(credentials.vaultKeyRing && { vaultKeyRing: credentials.vaultKeyRing }),
+					...(credentials.onVaultKeyConflict && {
+						onVaultKeyConflict: credentials.onVaultKeyConflict,
+					}),
 				});
 				// Enable push-on-write for the changelog and the durable-work spool.
 				setChangelogEventBus(appContext.eventBus);

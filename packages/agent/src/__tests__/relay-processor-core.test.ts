@@ -1666,3 +1666,102 @@ describe("durable active relay lane", () => {
 		});
 	});
 });
+
+describe("credential_refresh / credential_mutate handlers", () => {
+	const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+	const bus = () => new (require("@bound/shared").TypedEventEmitter)();
+
+	async function runOnce(processor: RelayProcessor): Promise<void> {
+		const handle = processor.start(10);
+		await Bun.sleep(150);
+		handle.stop();
+	}
+
+	function answerOf(id: string): unknown {
+		const response = readDurableResponse(db, id, "result");
+		expect(response).not.toBeNull();
+		return JSON.parse((JSON.parse(response?.payload ?? "{}") as { stdout: string }).stdout);
+	}
+
+	it("answers credential_refresh through the wired consumer", async () => {
+		const seen: unknown[] = [];
+		const processor = new RelayProcessor(db, TARGET_SITE, new Map(), null, logger, bus());
+		processor.setCredentialRefreshConsumer({
+			handleCredentialRefresh: (payload) => {
+				seen.push(payload);
+				return { status: "needs_reauth", error: "invalid_grant", generation: 3 };
+			},
+		});
+		const payload = { credential_id: "c1", observed_generation: 2, reason: "expired" };
+		insertDurableRequest(db, {
+			id: "cr-1",
+			kind: "credential_refresh",
+			payload: JSON.stringify(payload),
+		});
+		await runOnce(processor);
+		expect(seen).toEqual([payload]);
+		expect(answerOf("cr-1")).toEqual({
+			status: "needs_reauth",
+			error: "invalid_grant",
+			generation: 3,
+		});
+	});
+
+	it("answers credential_mutate through the wired consumer", async () => {
+		const processor = new RelayProcessor(db, TARGET_SITE, new Map(), null, logger, bus());
+		processor.setCredentialMutateConsumer({
+			handleCredentialMutate: async () => ({ status: "not_owner", current_owner: "hub" }),
+		});
+		insertDurableRequest(db, {
+			id: "cm-1",
+			kind: "credential_mutate",
+			payload: JSON.stringify({ action: "delete", credential_id: "c1" }),
+		});
+		await runOnce(processor);
+		expect(answerOf("cm-1")).toEqual({ status: "not_owner", current_owner: "hub" });
+	});
+
+	it("answers transient_error when no consumer is wired or it throws", async () => {
+		const processor = new RelayProcessor(db, TARGET_SITE, new Map(), null, logger, bus());
+		insertDurableRequest(db, {
+			id: "cr-2",
+			kind: "credential_refresh",
+			payload: JSON.stringify({ credential_id: "c1", observed_generation: 1, reason: "expired" }),
+		});
+		await runOnce(processor);
+		expect(answerOf("cr-2")).toEqual({
+			status: "transient_error",
+			error: "credentials_unavailable",
+		});
+
+		processor.setCredentialMutateConsumer({
+			handleCredentialMutate: () => {
+				throw new Error("boom");
+			},
+		});
+		insertDurableRequest(db, {
+			id: "cm-2",
+			kind: "credential_mutate",
+			payload: JSON.stringify({ action: "delete", credential_id: "c1" }),
+		});
+		await runOnce(processor);
+		expect(answerOf("cm-2")).toEqual({ status: "transient_error", error: "internal_error" });
+	});
+
+	it("rejects malformed credential payloads with an error response", async () => {
+		const processor = new RelayProcessor(db, TARGET_SITE, new Map(), null, logger, bus());
+		insertDurableRequest(db, {
+			id: "cr-3",
+			kind: "credential_refresh",
+			payload: JSON.stringify({ credential_id: "c1", observed_generation: 0, reason: "nope" }),
+		});
+		insertDurableRequest(db, {
+			id: "cm-3",
+			kind: "credential_mutate",
+			payload: JSON.stringify({ action: "explode", credential_id: "c1" }),
+		});
+		await runOnce(processor);
+		expect(readDurableResponse(db, "cr-3", "error")).not.toBeNull();
+		expect(readDurableResponse(db, "cm-3", "error")).not.toBeNull();
+	});
+});

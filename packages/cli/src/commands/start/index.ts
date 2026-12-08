@@ -21,6 +21,12 @@ import { createAgentLoopFactory } from "./agent-factory.js";
 import type { StartArgs } from "./bootstrap.js";
 import { initBootstrap } from "./bootstrap.js";
 import {
+	type CredentialTransport,
+	createCredentialService,
+	createVaultKeyConflictHandler,
+	openVaultKeyRing,
+} from "./credentials.js";
+import {
 	initInference,
 	resolveGateApplyAdvertise,
 	settleExpandedBackendPasses,
@@ -180,6 +186,12 @@ async function bootNode(
 	// before the site ID existed, so its span processor started empty.
 	setTelemetrySiteId(appContext.siteId);
 
+	// Phase 1b: Vault key ring (#493, R-CS8/R-CS9/R-CS31) — before any sync or web
+	// listener opens. Throws (startup fails closed) on a corrupted vault.key, or
+	// on a missing one while live credentials exist on a hub/standalone host.
+	const dataDir = resolveDataDir(configDir);
+	const vaultKeyRing = openVaultKeyRing(appContext, dataDir);
+
 	// Phase 2: MCP connections and command generation. MCP OAuth wiring (slice
 	// 3.5) is constructed first so oauth-configured servers get their provider
 	// (R-MO2) at connect time; a `reconnect` deferral lets the owner-exchange
@@ -283,7 +295,6 @@ async function bootNode(
 
 	// #403: optional pre-shared keys join the handshake key schedule. A PSK the
 	// operator configured that fails to load is fatal rather than silently dropped.
-	const dataDir = resolveDataDir(configDir);
 	const loadPsks = () => resolvePeerPsks(appContext, dataDir, hubSiteId);
 	// #427/#430: record the booted suite and PSK-protected peers (membership only,
 	// never key material) in local host_meta for boundctl sync-status, and advertise
@@ -333,6 +344,20 @@ async function bootNode(
 	// declared backends (the web route registers the handler when it mounts).
 	relayProcessor.setOAuthProviderRequestConsumer(oauthCallback.providerConsumer);
 	stack.defer(() => oauthCallback.stop());
+
+	// #493: replicated credential store. The WsTransport is created in Phase 8,
+	// so the service reads it late-bound; until then a spoke stays fail-closed.
+	let credentialTransport: CredentialTransport | undefined;
+	const credentialService = createCredentialService(
+		appContext,
+		vaultKeyRing,
+		() => credentialTransport,
+		hubSiteId,
+	);
+	relayProcessor.setCredentialRefreshConsumer(credentialService);
+	relayProcessor.setCredentialMutateConsumer(credentialService);
+	credentialService.startProactiveRefreshSweep();
+	stack.defer(() => credentialService.stopProactiveRefreshSweep());
 
 	// Initialize wsClient reference for SIGHUP callback
 	let wsClient: {
@@ -421,6 +446,7 @@ async function bootNode(
 						oauthMcpBridge: mcpOAuth?.bridge ?? null,
 						sandboxExecutor: sandbox?.executor ?? null,
 						forceSyncReconnect,
+						credentialService,
 						...(refreshModelsDev && { refreshModelsDev }),
 						oauthProviders: createOAuthProvidersWiring({
 							getModelBackends: () => appContext.config.modelBackends,
@@ -544,10 +570,14 @@ async function bootNode(
 
 	// Phase 8: Sync loop, pruning
 	const syncResult = await timePhase(appContext.logger, "sync", () =>
-		initSync(appContext, keypair, keyManager, args.reseed),
+		initSync(appContext, keypair, keyManager, args.reseed, {
+			vaultKeyRing,
+			onVaultKeyConflict: createVaultKeyConflictHandler(appContext),
+		}),
 	);
 	wsClient = syncResult.wsClient;
 	const { pruningHandle, wsTransport } = syncResult;
+	credentialTransport = wsTransport;
 	stack.defer(() => pruningHandle?.stop());
 	if (wsTransport) {
 		stack.defer(async () => {

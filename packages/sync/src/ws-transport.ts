@@ -7,6 +7,7 @@ import {
 	type ConsistencyEntry,
 	computeTableBucketDigests,
 	computeTableStateDigest,
+	consistencyOrderingSelect,
 	createChangeLogEntry,
 	DURABLE_WORK_MAX_ATTEMPTS,
 	type DurableWorkRow,
@@ -39,6 +40,7 @@ import {
 	summarizeBucketDigests,
 	sweepStaleTransferringDurableWork,
 	syncableWhereClause,
+	type VaultKeyRingManager,
 	validateColumnName,
 } from "@bound/core";
 import type {
@@ -59,6 +61,8 @@ import {
 	HLC_ZERO,
 	isAdvisoryReopen,
 	reExportSpans,
+	VAULT_KEY_SYNC_TIMEOUT_MS,
+	type VaultKeyRing,
 } from "@bound/shared";
 import { getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
 import {
@@ -94,6 +98,7 @@ import type {
 	SnapshotEndPayload,
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
+	VaultKeySyncPayload,
 } from "./ws-frames.js";
 import { encodeFrame, WsMessageType } from "./ws-frames.js";
 
@@ -172,6 +177,21 @@ export interface WsTransportConfig {
 	spoolBackoffInitialMs?: number;
 	/** Cap on the doubling spool backoff delay (#456). Default 5s. */
 	spoolBackoffMaxMs?: number;
+	/**
+	 * Local vault key ring (replicated credential store, R-CS9/R-CS10). When set,
+	 * every authenticated peer link exchanges `VAULT_KEY_SYNC` right after
+	 * `addPeer`; when absent the frame is ignored.
+	 */
+	vaultKeyRing?: VaultKeyRingManager;
+	/** Spoke-side wait for the peer's `VAULT_KEY_SYNC` (R-CS9). Default 10s. */
+	vaultKeySyncTimeoutMs?: number;
+	/**
+	 * Called once per newly observed conflicting `key_id` (differing active key
+	 * bytes, R-CS10) so the host can raise one deduplicated operator advisory.
+	 */
+	onVaultKeyConflict?: (keyId: string, peerSiteId: string) => void;
+	/** Called when a connection's `credentials` catch-up flag flips (R-CS9). */
+	onCredentialsCatchUpChange?: (peerSiteId: string, complete: boolean) => void;
 }
 
 interface SpoolBackoffState {
@@ -195,6 +215,26 @@ interface PeerConnection {
 	 * bound to a dead/stale socket object. Optional: legacy addPeer call sites and
 	 * tests that omit it read undefined. */
 	ownerId?: string;
+	/** Per-connection credentials catch-up state (R-CS9); reset with the connection. */
+	credentials: CredentialsCatchUpState;
+}
+
+interface CredentialsCatchUpState {
+	vaultKeySyncApplied: boolean;
+	dataCaughtUp: boolean;
+	snapshotPending: boolean;
+	complete: boolean;
+	vaultKeySyncTimer: ReturnType<typeof setTimeout> | null;
+}
+
+function freshCredentialsCatchUpState(): CredentialsCatchUpState {
+	return {
+		vaultKeySyncApplied: false,
+		dataCaughtUp: false,
+		snapshotPending: false,
+		complete: false,
+		vaultKeySyncTimer: null,
+	};
 }
 
 /**
@@ -286,6 +326,7 @@ const SNAPSHOT_TABLE_ORDER = [
 	"advisories",
 	"skills",
 	"agents",
+	"credentials",
 ] as const satisfies readonly SyncedTableName[];
 SNAPSHOT_TABLE_ORDER satisfies CoversEverySyncedTable<typeof SNAPSHOT_TABLE_ORDER>;
 
@@ -427,11 +468,18 @@ export class WsTransport {
 			ping: ping ?? (() => {}),
 			symmetricKey,
 			ownerId,
+			credentials: freshCredentialsCatchUpState(),
 		});
 		if (!replacesExistingPeer) recordActiveConnection("server", 1);
 		// The replaced socket will never answer requests sent on it (#306).
-		if (replacedPeer) this.abandonConsistencyRequests(replacedPeer);
+		if (replacedPeer) {
+			this.abandonConsistencyRequests(replacedPeer);
+			this.resetCredentialsCatchUp(replacedPeer);
+		}
 		this.config.logger?.debug("WsTransport peer added", { peerSiteId, ownerId });
+		// R-CS9: both peers send their ring immediately after the authenticated
+		// handshake (addPeer is only ever called post-handshake).
+		this.startVaultKeySync(peerSiteId);
 	}
 
 	/**
@@ -443,6 +491,8 @@ export class WsTransport {
 		const peer = this.peerConnections.get(peerSiteId);
 		const removedPeer = this.peerConnections.delete(peerSiteId);
 		if (removedPeer) recordActiveConnection("server", -1);
+		// R-CS9: a disconnect resets credentials catch-up for this link.
+		if (peer) this.resetCredentialsCatchUp(peer);
 		// Settle consistency requests sent on this connection now, not at their
 		// five-minute deadline, so reconnect backfill is not blocked (#306).
 		if (peer) this.abandonConsistencyRequests(peer);
@@ -480,6 +530,227 @@ export class WsTransport {
 		}
 
 		this.config.logger?.debug("WsTransport peer removed", { peerSiteId });
+	}
+
+	// ── Vault key sync + credentials catch-up (R-CS9, R-CS10) ─────────────
+
+	private reportedVaultKeyConflicts = new Set<string>();
+
+	private sendVaultKeySyncTo(peer: PeerConnection, ring: VaultKeyRing): boolean {
+		const payload: VaultKeySyncPayload = { keys: ring.keys };
+		try {
+			return peer.sendFrame(encodeFrame(WsMessageType.VAULT_KEY_SYNC, payload, peer.symmetricKey));
+		} catch (error) {
+			this.config.logger?.warn("[vault] VAULT_KEY_SYNC send failed", {
+				peerSiteId: peer.peerSiteId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
+		}
+	}
+
+	/**
+	 * Send the current vault key ring to every connected peer (R-CS13,
+	 * R-CS13b): called after a local `rotate-key` / `prune-keys` mutates the
+	 * ring. Returns the number of peers the frame was sent to; a no-op without
+	 * a configured vault key ring.
+	 */
+	broadcastVaultKeySync(): number {
+		const manager = this.config.vaultKeyRing;
+		if (!manager) return 0;
+		const ring = manager.ring;
+		let sent = 0;
+		for (const peer of this.peerConnections.values()) {
+			if (this.sendVaultKeySyncTo(peer, ring)) sent++;
+		}
+		return sent;
+	}
+
+	private startVaultKeySync(peerSiteId: string): void {
+		const manager = this.config.vaultKeyRing;
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!manager || !peer) return;
+		this.sendVaultKeySyncTo(peer, manager.ring);
+		if (this.config.isHub) return;
+		// Spoke: warn if the peer never answers (older build drops 0x50) and
+		// retry on the next reconnect; the session stays open (R-CS9).
+		const timeoutMs = this.config.vaultKeySyncTimeoutMs ?? VAULT_KEY_SYNC_TIMEOUT_MS;
+		peer.credentials.vaultKeySyncTimer = setTimeout(() => {
+			peer.credentials.vaultKeySyncTimer = null;
+			if (this.peerConnections.get(peerSiteId) !== peer) return;
+			if (peer.credentials.vaultKeySyncApplied) return;
+			this.config.logger?.warn("[vault] No VAULT_KEY_SYNC from peer; retrying on next reconnect", {
+				peerSiteId,
+				timeoutMs,
+			});
+		}, timeoutMs);
+	}
+
+	private resetCredentialsCatchUp(peer: PeerConnection): void {
+		const state = peer.credentials;
+		if (state.vaultKeySyncTimer) clearTimeout(state.vaultKeySyncTimer);
+		const wasComplete = state.complete;
+		peer.credentials = freshCredentialsCatchUpState();
+		if (wasComplete) this.config.onCredentialsCatchUpChange?.(peer.peerSiteId, false);
+	}
+
+	private evaluateCredentialsCatchUp(peer: PeerConnection): void {
+		const state = peer.credentials;
+		if (state.complete) return;
+		if (!state.vaultKeySyncApplied || !state.dataCaughtUp) return;
+		state.complete = true;
+		this.config.logger?.info("[vault] credentials catch-up complete", {
+			peerSiteId: peer.peerSiteId,
+		});
+		this.config.onCredentialsCatchUpChange?.(peer.peerSiteId, true);
+	}
+
+	/**
+	 * Merge a peer's ring (R-CS10): persist + fan out on mutation (echo-
+	 * suppressing the sender), reply once when the sender is behind, and never
+	 * reply about conflicted ids. Accepted only on authenticated links — the
+	 * frame decodes only under the post-handshake session key (R-CS29).
+	 */
+	handleVaultKeySync(peerSiteId: string, payload: VaultKeySyncPayload): void {
+		const manager = this.config.vaultKeyRing;
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!peer) return;
+		if (!manager) {
+			this.config.logger?.debug("[vault] VAULT_KEY_SYNC ignored: no local vault", { peerSiteId });
+			return;
+		}
+		const keys =
+			payload &&
+			typeof payload.keys === "object" &&
+			payload.keys !== null &&
+			!Array.isArray(payload.keys)
+				? (payload.keys as VaultKeyRing["keys"])
+				: {};
+		let result: ReturnType<VaultKeyRingManager["merge"]>;
+		try {
+			result = manager.merge({ keys });
+		} catch (error) {
+			this.config.logger?.error("[vault] Failed to persist merged vault key ring", {
+				peerSiteId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return;
+		}
+		if (result.rejected.length > 0) {
+			this.config.logger?.warn("[vault] Dropped invalid incoming vault key entries", {
+				peerSiteId,
+				count: result.rejected.length,
+			});
+		}
+		for (const keyId of result.conflicts) {
+			this.config.logger?.error("[vault] Conflicting active key bytes for key_id", {
+				peerSiteId,
+				keyId,
+			});
+			if (!this.reportedVaultKeyConflicts.has(keyId)) {
+				this.reportedVaultKeyConflicts.add(keyId);
+				try {
+					this.config.onVaultKeyConflict?.(keyId, peerSiteId);
+				} catch {}
+			}
+		}
+		if (result.mutated) {
+			for (const [otherSiteId, other] of this.peerConnections) {
+				if (otherSiteId === peerSiteId) continue;
+				this.sendVaultKeySyncTo(other, result.merged);
+			}
+		}
+		if (result.needsReply) this.sendVaultKeySyncTo(peer, result.merged);
+
+		const state = peer.credentials;
+		if (state.vaultKeySyncTimer) {
+			clearTimeout(state.vaultKeySyncTimer);
+			state.vaultKeySyncTimer = null;
+		}
+		const firstApply = !state.vaultKeySyncApplied;
+		state.vaultKeySyncApplied = true;
+		if (this.config.isHub) {
+			// The hub is the cluster's credentials authority; it has nothing to
+			// catch up from a spoke.
+			state.dataCaughtUp = true;
+		} else if (firstApply && !state.dataCaughtUp && !state.snapshotPending) {
+			this.runCredentialsCatchUp(peerSiteId).catch((error: Error) => {
+				this.config.logger?.warn("[vault] credentials catch-up failed", {
+					peerSiteId,
+					error: error.message,
+				});
+			});
+		}
+		this.evaluateCredentialsCatchUp(peer);
+	}
+
+	/** Spoke-side: initial snapshot seeding began on this connection (R-CS9). */
+	markCredentialsSnapshotStarted(peerSiteId: string): void {
+		const peer = this.peerConnections.get(peerSiteId);
+		if (peer) peer.credentials.snapshotPending = true;
+	}
+
+	/** Spoke-side: SNAPSHOT_ACK sent, so `credentials` is seeded (R-CS9). */
+	markCredentialsSnapshotAcked(peerSiteId: string): void {
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!peer) return;
+		peer.credentials.snapshotPending = false;
+		peer.credentials.dataCaughtUp = true;
+		this.evaluateCredentialsCatchUp(peer);
+	}
+
+	/**
+	 * True once this host may run credential refreshes: always on a hub;
+	 * on a spoke only after the current connection's catch-up (R-CS9).
+	 */
+	isCredentialsCatchUpComplete(peerSiteId?: string): boolean {
+		if (this.config.isHub) return true;
+		if (peerSiteId !== undefined) {
+			return this.peerConnections.get(peerSiteId)?.credentials.complete ?? false;
+		}
+		for (const peer of this.peerConnections.values()) {
+			if (peer.credentials.complete) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * `CONSISTENCY_REQUEST { tables: ["credentials"] }` plus any row pulls on
+	 * the current connection (R-CS9). Runs under the backfill guard; when a
+	 * full backfill is already in flight, its completion marks catch-up instead.
+	 */
+	async runCredentialsCatchUp(peerSiteId: string): Promise<boolean> {
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!peer) return false;
+		if (this.backfillRunning || this.consistencyResumeState !== null) {
+			this.config.logger?.debug("[vault] credentials catch-up deferred to running backfill", {
+				peerSiteId,
+			});
+			return false;
+		}
+		this.backfillRunning = true;
+		try {
+			const result = await this.executeBackfill(false, undefined, ["credentials"]);
+			if (this.peerConnections.get(peerSiteId) !== peer) return false;
+			if (!result.coveredTables.has("credentials")) return false;
+			peer.credentials.dataCaughtUp = true;
+			this.evaluateCredentialsCatchUp(peer);
+			return true;
+		} catch (error) {
+			// A credentials-only exchange must never leave resume state that a
+			// later full backfill would misapply to its table list.
+			this.consistencyResumeState = null;
+			throw error;
+		} finally {
+			this.backfillRunning = false;
+		}
+	}
+
+	private markCredentialsCaughtUpByBackfill(peer: PeerConnection | undefined): void {
+		if (!peer || this.config.isHub) return;
+		if (this.peerConnections.get(peer.peerSiteId) !== peer) return;
+		peer.credentials.dataCaughtUp = true;
+		this.evaluateCredentialsCatchUp(peer);
 	}
 
 	/**
@@ -2475,12 +2746,12 @@ export class WsTransport {
 				cursor === undefined && offset > 0
 					? (this.config.db
 							.query(
-								`SELECT ${pkCol}, modified_at FROM ${table}${whereClause} ORDER BY ${pkCol} ASC LIMIT ? OFFSET ?`,
+								`SELECT ${pkCol}, ${consistencyOrderingSelect(table)} FROM ${table}${whereClause} ORDER BY ${pkCol} ASC LIMIT ? OFFSET ?`,
 							)
 							.all(pageSize + 1, offset) as Array<Record<string, unknown>>)
 					: (this.config.db
 							.query(
-								`SELECT ${pkCol}, modified_at FROM ${table}${cursor === undefined ? whereClause : `${whereClause ? `${whereClause} AND` : " WHERE"} ${pkCol} > ?`} ORDER BY ${pkCol} ASC LIMIT ?`,
+								`SELECT ${pkCol}, ${consistencyOrderingSelect(table)} FROM ${table}${cursor === undefined ? whereClause : `${whereClause ? `${whereClause} AND` : " WHERE"} ${pkCol} > ?`} ORDER BY ${pkCol} ASC LIMIT ?`,
 							)
 							.all(...(cursor === undefined ? [pageSize + 1] : [cursor, pageSize + 1])) as Array<
 							Record<string, unknown>
@@ -3004,10 +3275,13 @@ export class WsTransport {
 		req.resolve(req.data);
 	}
 
-	private async requestConsistencyWithTimeout(observer?: ConsistencyObserver): Promise<{
+	private async requestConsistencyWithTimeout(
+		observer?: ConsistencyObserver,
+		onlyTables?: string[],
+	): Promise<{
 		tables: Map<string, ConsistencyTableData>;
 	}> {
-		const tables = await this.requestConsistency([], observer);
+		const tables = await this.requestConsistency(onlyTables ?? [], observer);
 		return { tables };
 	}
 
@@ -3070,10 +3344,12 @@ export class WsTransport {
 		}
 		this.backfillRunning = true;
 		const operation = startBackfill(trigger);
+		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		try {
-			const result = await operation.run(() =>
+			const { coveredTables, ...result } = await operation.run(() =>
 				this.executeBackfill(opts?.isFirstConnect, operation),
 			);
+			if (coveredTables.has("credentials")) this.markCredentialsCaughtUpByBackfill(hubPeer);
 			this.lastBackfillAt = Date.now();
 			operation.complete({
 				localPushCount: result.backfilled,
@@ -3093,7 +3369,15 @@ export class WsTransport {
 	private async executeBackfill(
 		isFirstConnect?: boolean,
 		operation?: BackfillSpan,
-	): Promise<{ backfilled: number; tables: number; pulled: number; requested: number }> {
+		onlyTables?: string[],
+	): Promise<{
+		backfilled: number;
+		tables: number;
+		pulled: number;
+		requested: number;
+		/** Tables the responder advertised (diffed or digest-matched). */
+		coveredTables: Set<string>;
+	}> {
 		const consistency = operation?.consistency();
 		let frameCount = 0;
 		let tableCount = 0;
@@ -3194,8 +3478,8 @@ export class WsTransport {
 		let consistencyResult: Awaited<ReturnType<WsTransport["requestConsistencyWithTimeout"]>>;
 		try {
 			consistencyResult = await (consistency?.run(() =>
-				this.requestConsistencyWithTimeout(diagnostics),
-			) ?? this.requestConsistencyWithTimeout(diagnostics));
+				this.requestConsistencyWithTimeout(diagnostics, onlyTables),
+			) ?? this.requestConsistencyWithTimeout(diagnostics, onlyTables));
 			consistency?.complete({
 				...attributes(),
 				"consistency.received_table_count": consistencyResult.tables.size,
@@ -3207,6 +3491,10 @@ export class WsTransport {
 			throw error;
 		}
 		const remoteTables = consistencyResult.tables;
+		const coveredTables = new Set<string>();
+		for (const [table, data] of remoteTables) {
+			if (!data.digestRejected) coveredTables.add(table);
+		}
 
 		let backfilled = 0;
 		let tablesWithDrift = 0;
@@ -3362,7 +3650,7 @@ export class WsTransport {
 			});
 		}
 
-		return { backfilled, tables: tablesWithDrift, pulled, requested };
+		return { backfilled, tables: tablesWithDrift, pulled, requested, coveredTables };
 	}
 
 	// ── Hub-side: row pull ───────────────────────────────────────────────

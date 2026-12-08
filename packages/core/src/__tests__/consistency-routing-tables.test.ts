@@ -94,6 +94,7 @@ describe("routing tables in CONSISTENCY_TABLES (#437)", () => {
 			"model_routing_rules",
 			"route_drains",
 			"model_aliases",
+			"credentials",
 		]);
 	});
 

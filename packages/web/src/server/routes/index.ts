@@ -14,6 +14,7 @@ import { createAdvisoriesRoutes } from "./advisories";
 import { createAgentNameRoutes } from "./agent-name";
 import { createChecksRoutes, type RunCheck } from "./checks";
 import { createConnectorsRoutes } from "./connectors";
+import { type CredentialRouteService, createCredentialsRoutes } from "./credentials";
 import { createFilesRoutes } from "./files";
 import { createMcpRoutes } from "./mcp";
 import { createMcpAppsRoutes } from "./mcp-apps";
@@ -149,6 +150,12 @@ export interface RoutesConfig {
 	 * Absent → that endpoint is a 503; CRUD still works.
 	 */
 	runCheck?: RunCheck;
+	/**
+	 * Replicated credential store service (#493). Backs `/api/credentials`
+	 * (web router only, R-CS6). Absent or null → listing reads metadata from the
+	 * local replica with `vault_ready: false`; every write is a 503.
+	 */
+	credentialService?: CredentialRouteService | null;
 }
 
 export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config: RoutesConfig) {
@@ -190,6 +197,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		oauthMcp: createOauthMcpRoutes(config.oauthMcpBridge ?? null),
 		mcpChallenges: createMcpChallengesRoutes(db, webBindHost, config.oauthMcpBridge ?? null),
 		connectors: createConnectorsRoutes(db),
+		credentials: createCredentialsRoutes(db, config.credentialService ?? null),
 		files: createFilesRoutes(db, operatorUserId),
 		memory: createMemoryRoutes(db, { siteId, memoryLimits: config.memoryLimits }),
 		status: createStatusRoutes(
@@ -275,6 +283,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/mcp", routes.mcp)
 		.route("/api/mcp-apps", routes.mcpApps)
 		.route("/api/connectors", routes.connectors)
+		.route("/api/credentials", routes.credentials)
 		.route("/api/webhooks", routes.webhooks)
 		.route("/api/rss-feeds", routes.rssFeeds)
 		.route("/api/checks", routes.checks)

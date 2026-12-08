@@ -10,7 +10,7 @@ import { encodeKeyringPublicKey, ensureKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
-import { WsTransport } from "../ws-transport.js";
+import { WsTransport, type WsTransportConfig } from "../ws-transport.js";
 
 interface TestInstance {
 	db: Database;
@@ -440,6 +440,26 @@ const FULL_SCHEMA = `
 		deleted       INTEGER NOT NULL DEFAULT 0,
 		modified_at   TEXT NOT NULL
 	) STRICT;
+
+	CREATE TABLE credentials (
+		id                 TEXT PRIMARY KEY,
+		kind               TEXT NOT NULL,
+		scope_type         TEXT NOT NULL,
+		scope_id           TEXT NOT NULL,
+		ciphertext         TEXT NOT NULL,
+		nonce              TEXT NOT NULL,
+		key_id             TEXT NOT NULL,
+		generation         INTEGER NOT NULL DEFAULT 1,
+		updated_by         TEXT NOT NULL,
+		refresh_owner      TEXT,
+		expires_at         TEXT,
+		status             TEXT NOT NULL DEFAULT 'active',
+		last_refreshed_at  TEXT,
+		last_error         TEXT,
+		created_at         TEXT NOT NULL,
+		modified_at        TEXT NOT NULL,
+		deleted            INTEGER NOT NULL DEFAULT 0
+	) STRICT;
 `;
 
 export interface WsTestCluster {
@@ -481,6 +501,8 @@ export async function createWsTestCluster(config: {
 	spokeCount: number;
 	basePort: number;
 	testRunId: string;
+	/** Optional per-node transport overrides (index 0 = hub, 1..N = spokes). */
+	transportOverrides?: Array<Partial<WsTransportConfig> | undefined>;
 }): Promise<WsTestCluster> {
 	const { spokeCount, basePort, testRunId } = config;
 	const totalNodes = 1 + spokeCount; // hub + spokes
@@ -554,6 +576,7 @@ export async function createWsTestCluster(config: {
 		siteId: hubSiteId,
 		eventBus: sharedBus,
 		isHub: true,
+		...config.transportOverrides?.[0],
 	});
 	hubTransport.start();
 
@@ -608,6 +631,7 @@ export async function createWsTestCluster(config: {
 			siteId: spokeSiteId,
 			eventBus: sharedBus,
 			isHub: false,
+			...config.transportOverrides?.[1 + i],
 		});
 		spokeTransport.start();
 

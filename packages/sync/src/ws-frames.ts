@@ -26,6 +26,8 @@ export enum WsMessageType {
 	ROW_PULL_ACK = 0x32,
 	SPOOL_TRANSFER = 0x40,
 	SPOOL_TRANSFER_ACK = 0x41,
+	/** Symmetric vault key ring exchange (R-CS9/R-CS10); post-handshake encrypted sessions only. */
+	VAULT_KEY_SYNC = 0x50,
 	ERROR = 0xff,
 }
 
@@ -130,6 +132,15 @@ export type SpoolTransferPayload = {
  */
 export type SpoolTransferAckPayload = {
 	entries: Array<{ id: string; token: string }>;
+};
+
+/**
+ * Carries the sender's full vault key ring (R-CS10). Travels only inside the
+ * post-handshake XChaCha20-Poly1305 session (R-CS29); the receiver validates
+ * every entry before merging.
+ */
+export type VaultKeySyncPayload = {
+	keys: Record<string, unknown>;
 };
 
 export type DrainRequestPayload = {
@@ -373,6 +384,10 @@ export type WsFrame =
 	| {
 			type: WsMessageType.SPOOL_TRANSFER_ACK;
 			payload: SpoolTransferAckPayload;
+	  }
+	| {
+			type: WsMessageType.VAULT_KEY_SYNC;
+			payload: VaultKeySyncPayload;
 	  };
 
 export type WsFrameError =
@@ -535,6 +550,9 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 		case WsMessageType.SPOOL_TRANSFER_ACK:
 			// Required: entries array (each { id, token }).
 			return Array.isArray(p.entries);
+		case WsMessageType.VAULT_KEY_SYNC:
+			// Required: keys object (entries are validated during the merge).
+			return typeof p.keys === "object" && p.keys !== null && !Array.isArray(p.keys);
 		default:
 			return false;
 	}

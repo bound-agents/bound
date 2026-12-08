@@ -35,6 +35,7 @@ export {
 	compareAllTables,
 	computeTableBucketDigests,
 	computeTableStateDigest,
+	consistencyOrderingSelect,
 	countUnsyncableLocalOnly,
 	getBackfillableEntriesSorted,
 	getBackfillablePksSorted,
@@ -54,6 +55,9 @@ export {
 	type TableDiff,
 	type TableStateDigest,
 } from "./consistency";
+export * from "./credentials/envelope";
+export * from "./credentials/store";
+export * from "./credentials/vault-key-ring";
 export { createDatabase, getSiteId } from "./database";
 export {
 	acknowledgeBatch,

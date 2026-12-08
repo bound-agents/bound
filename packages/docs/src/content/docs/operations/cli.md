@@ -315,7 +315,7 @@ Checks run in seven groups:
 | Group | What it checks |
 | --- | --- |
 | `config` | Config directory presence and schema validation for `allowlist`, `model_backends`, and each present optional config (`sync`, `keyring`, `psk`, `mcp`, `platforms`, `network`, `memory`) |
-| `database` | Read-only open of `bound.db`, SQLite `quick_check`, WAL journal mode, oversized WAL file warning, and `0600` permissions on `service.env` on macOS and Linux |
+| `database` | Read-only open of `bound.db`, SQLite `quick_check`, WAL journal mode, oversized WAL file warning, `0600` permissions on `service.env` and `vault.key` (macOS and Linux), and vault readiness (presence, validity, and an active sealing key in `<data_dir>/vault.key` when live credentials exist) |
 | `daemon` | Liveness of the PID in `bound.pid`, reachability of `<url>/api/status`, launchd or `systemd --user` service status, and version match between the installed binary and the running daemon |
 | `models` | OAuth token stores (`chatgpt-oauth`, `github-copilot`), non-empty API keys, reachability of local backend URLs such as Ollama, and local model readiness reported by the running daemon |
 | `sync` | Hub or spoke role, ML-DSA-87 keys in `keyring`, matching hub entry, `host.psk` or `psk.json`, configured vs. booted crypto suite, and peer sync freshness and errors |
@@ -584,6 +584,41 @@ boundctl skill delete NAME [--reason TEXT]
 
 Import expects a directory containing `SKILL.md`. Delete removes the replicated skill and
 files and creates advisories for tasks that still reference it.
+
+### Manage credentials
+
+```text
+boundctl credential list [--scope TYPE] [--url URL]
+boundctl credential set ID --kind KIND --scope TYPE:ID [--stdin] [--refresh-owner SITE_ID] [--url URL]
+boundctl credential delete ID [--url URL]
+boundctl credential set-owner ID HOST [--url URL]
+boundctl credential rotate-key [--url URL]
+boundctl credential prune-keys [--key-id KEY_ID] [--url URL]
+```
+
+These commands manage encrypted cluster credentials through the running daemon's web API (`--url`,
+default `http://localhost:3001`), and every change replicates across the cluster. All subcommands
+are write-only with respect to secret values: responses contain metadata and vault status only.
+The daemon owns `<data_dir>/vault.key`, so rotation and pruning run through the daemon's web API.
+
+| Command | Effect |
+| --- | --- |
+| `list` | Print vault readiness, the active sealing key ID, and metadata for each live credential. Filter by `--scope` (`mcp`, `platform`, `webhook`, `web_auth`, `provider`, or `custom`). |
+| `set` | Create or update credential `ID` with `--kind` (`secret`, `header_map`, `oauth_client`, or `oauth_bundle`) and `--scope TYPE:ID`. Pass `--stdin` to read a JSON payload from standard input; without `--stdin`, `secret` prompts with echo disabled, while other kinds require `--stdin`. Pass `--refresh-owner` to set an explicit site ID for a new `oauth_bundle`. |
+| `delete` | Delete credential `ID` and clear its encrypted payload across the cluster. |
+| `set-owner` | Reassign the OAuth refresh owner for `ID` to `HOST` (a host name from the cluster network view or a site ID). |
+| `rotate-key` | Mint a new active vault key, synchronize it to connected peers, and re-seal every live credential under it. Exits non-zero if any credential fails to re-seal. |
+| `prune-keys` | Retire unused non-active vault keys from `<data_dir>/vault.key` and propagate the prune across peers. Pass `--key-id` to target one key. Rejects any key still referenced by a live credential. |
+
+```bash
+boundctl credential list --scope mcp
+boundctl credential set mcp:sentry:token --kind secret --scope mcp:sentry
+boundctl credential rotate-key
+boundctl credential prune-keys
+```
+
+See [Replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store)
+for how encryption, key custody, and OAuth refresh ownership work across hosts.
 
 ### Manage memory
 

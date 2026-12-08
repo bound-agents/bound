@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, createDatabase, setSyncCryptoStatus } from "@bound/core";
+import {
+	applySchema,
+	createDatabase,
+	emptyVaultKeyRing,
+	mintVaultKey,
+	setSyncCryptoStatus,
+	writeVaultKeyRingFile,
+} from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { parseDoctorArgs } from "../bound-main.js";
 import {
@@ -456,6 +463,61 @@ describe("bound doctor", () => {
 		const text = renderHuman(report);
 		expect(text).not.toContain(secret);
 		expect(text).toContain("[redacted]");
+	});
+
+	describe("vault readiness (#493)", () => {
+		function seedCredential(db: ReturnType<typeof createDatabase>): void {
+			db.run(
+				`INSERT INTO credentials (id, kind, scope_type, scope_id, ciphertext, nonce, key_id, generation, updated_by, status, created_at, modified_at, deleted)
+				 VALUES ('custom:a', 'secret', 'custom', 'a', 'Y2lwaGVy', 'bm9uY2U=', 'vk_00000000000000000000000000000001', 1, ?, 'active', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z', 0)`,
+				[SITE],
+			);
+		}
+
+		it("skips when vault.key is absent and no credentials exist", async () => {
+			writeBaseConfigs();
+			setupDb();
+			const report = await collectDoctorReport({ configDir, json: true }, deps());
+			expect(byId(report, "database.vault_key")?.status).toBe("skip");
+		});
+
+		it("fails when vault.key is absent but live credentials exist", async () => {
+			writeBaseConfigs();
+			setupDb(seedCredential);
+			const report = await collectDoctorReport({ configDir, json: true }, deps());
+			const check = byId(report, "database.vault_key");
+			expect(check?.status).toBe("fail");
+			expect(check?.summary).toContain("1 live credential(s)");
+		});
+
+		it("passes a valid 0600 ring and never prints key material", async () => {
+			writeBaseConfigs();
+			setupDb(seedCredential);
+			const { ring, keyId } = mintVaultKey(emptyVaultKeyRing());
+			const path = join(dataDir, "vault.key");
+			writeVaultKeyRingFile(path, ring);
+			const report = await collectDoctorReport({ configDir, json: true }, deps());
+			const check = byId(report, "database.vault_key");
+			expect(check?.status).toBe("pass");
+			expect(check?.summary).toContain(keyId);
+			expect(byId(report, "database.vault_key_mode")).toBeUndefined();
+			const keyBytes = (ring.keys[keyId] as { key: string }).key;
+			expect(JSON.stringify(report)).not.toContain(keyBytes);
+
+			chmodSync(path, 0o644);
+			const loose = await collectDoctorReport({ configDir, json: true }, deps());
+			expect(byId(loose, "database.vault_key_mode")?.status).toBe("warn");
+		});
+
+		it("fails a corrupted vault.key", async () => {
+			writeBaseConfigs();
+			setupDb();
+			writeFileSync(join(dataDir, "vault.key"), "{not json", { mode: 0o600 });
+			const report = await collectDoctorReport({ configDir, json: true }, deps());
+			const check = byId(report, "database.vault_key");
+			expect(check?.status).toBe("fail");
+			expect(check?.summary).toContain("malformed");
+		});
 	});
 });
 

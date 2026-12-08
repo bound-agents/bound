@@ -938,6 +938,44 @@ export function applySchema(db: Database): void {
 		) STRICT
 	`);
 
+	// credentials (synced, credential-generation reducer) — envelope-encrypted
+	// replicated credentials (docs/design/specs/2026-12-07-replicated-credential-store.md
+	// §4.1). Only XChaCha20-Poly1305 ciphertext is stored (R-CS1); tombstones carry
+	// empty ciphertext/nonce/key_id (R-CS12). Conflicts resolve on
+	// (generation, modified_at, updated_by), never modified_at alone (R-CS27).
+	db.run(`
+		CREATE TABLE IF NOT EXISTS credentials (
+			id                 TEXT PRIMARY KEY,
+			kind               TEXT NOT NULL,
+			scope_type         TEXT NOT NULL,
+			scope_id           TEXT NOT NULL,
+			ciphertext         TEXT NOT NULL,
+			nonce              TEXT NOT NULL,
+			key_id             TEXT NOT NULL,
+			generation         INTEGER NOT NULL DEFAULT 1,
+			updated_by         TEXT NOT NULL,
+			refresh_owner      TEXT,
+			expires_at         TEXT,
+			status             TEXT NOT NULL DEFAULT 'active',
+			last_refreshed_at  TEXT,
+			last_error         TEXT,
+			created_at         TEXT NOT NULL,
+			modified_at        TEXT NOT NULL,
+			deleted            INTEGER NOT NULL DEFAULT 0
+		) STRICT
+	`);
+
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_credentials_scope
+		ON credentials(scope_type, scope_id) WHERE deleted = 0
+	`);
+
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_credentials_refresh
+		ON credentials(refresh_owner, status, expires_at)
+		WHERE deleted = 0 AND kind = 'oauth_bundle'
+	`);
+
 	// Migration: if old seq-based table exists, migrate to HLC-based table
 	migrateChangeLogToHlc(db);
 
@@ -1357,6 +1395,10 @@ export function applySchema(db: Database): void {
 	// R-DW14: synced binary capability, not local spool state. Existing hosts
 	// gain the conservative false value until their next startup registration.
 	ensureColumn(db, "hosts", "work_spool_capable", "INTEGER NOT NULL DEFAULT 0");
+
+	// R-CS14: synced credential-store capability flag; hosts predating the
+	// credential store read the conservative 0 until their next registration.
+	ensureColumn(db, "hosts", "credentials_capable", "INTEGER NOT NULL DEFAULT 0");
 
 	// #430: each host advertises its booted sync crypto status as
 	// `{"suite": string, "pskPeers": string[]}` JSON (peer site ids with a

@@ -30,6 +30,11 @@ function routeChildEndpoints() {
 		loopback: false,
 		canResolve: false,
 	}));
+	dom.route("GET", "/api/credentials", () => ({
+		credentials: [],
+		vault_ready: true,
+		active_key_id: "vk_00000000000000000000000000000001",
+	}));
 }
 
 async function mountView(section: string) {
@@ -45,10 +50,10 @@ describe("ConnectionsView", () => {
 		routeChildEndpoints();
 	});
 
-	it("renders all five sub-nav sections with labels, descriptions, and hrefs", async () => {
+	it("renders all six sub-nav sections with labels, descriptions, and hrefs", async () => {
 		const { target } = await mountView("webhooks");
 		const links = target.querySelectorAll(".sub-link");
-		expect(links.length).toBe(5);
+		expect(links.length).toBe(6);
 		const labels = Array.from(target.querySelectorAll(".sub-label")).map((n) => n.textContent);
 		expect(labels).toEqual([
 			"Webhooks",
@@ -56,12 +61,14 @@ describe("ConnectionsView", () => {
 			"Connector bindings",
 			"Skills",
 			"MCP Servers",
+			"Credentials",
 		]);
 		expect(target.querySelector(".sub-desc")?.textContent).toBe("Automated messaging endpoints");
 		// Hrefs drive the hash router.
 		const hrefs = Array.from(links).map((a) => a.getAttribute("href"));
 		expect(hrefs).toContain("#/connections/rss");
 		expect(hrefs).toContain("#/connections/mcp");
+		expect(hrefs).toContain("#/connections/credentials");
 	});
 
 	it("marks the active section with the active class and aria-current", async () => {
@@ -103,5 +110,11 @@ describe("ConnectionsView", () => {
 		const { target } = await mountView("mcp");
 		const text = target.textContent?.toLowerCase() ?? "";
 		expect(text).toContain("mcp");
+	});
+
+	it("switches the content pane to the Credentials child view", async () => {
+		const { target } = await mountView("credentials");
+		const text = target.textContent?.toLowerCase() ?? "";
+		expect(text).toContain("credential");
 	});
 });

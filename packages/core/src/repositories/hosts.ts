@@ -263,3 +263,22 @@ export function findHostDoctorRowById(
 			.where("deleted", "=", 0),
 	);
 }
+
+/**
+ * Liveness + credential-store capability of a live host row, for
+ * `refresh_owner` routing and `set-owner` validation (R-CS14, R-CS22).
+ */
+export function findHostCredentialsCapabilityById(
+	db: Database,
+	siteId: string,
+): { site_id: string; modified_at: string; credentials_capable: number } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "modified_at", "credentials_capable"])
+			.where("site_id", "=", siteId)
+			.where("deleted", "=", 0)
+			.$castTo<{ site_id: string; modified_at: string; credentials_capable: number }>(),
+	);
+}

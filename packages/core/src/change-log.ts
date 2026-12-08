@@ -63,6 +63,8 @@ export const CONSISTENCY_TABLES: readonly SyncedTableName[] = [
 	"model_routing_rules",
 	"route_drains",
 	"model_aliases",
+	// R-CS28: appended last so every earlier table index stays invariant.
+	"credentials",
 ];
 
 /** Primary key column per synced table. Defaults to "id" for all others. */
