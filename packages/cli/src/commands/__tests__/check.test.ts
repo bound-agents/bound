@@ -100,4 +100,11 @@ describe("check commands", () => {
 		await expect(checkRun(db, "disk", {})).rejects.toThrow("HTTP 503");
 		await expect(checkRun(db, "nope", {})).rejects.toThrow("not found");
 	});
+
+	it("run tolerates a non-JSON daemon error body", async () => {
+		checkCreate(db, SITE_ID, { name: "disk", command: "df" });
+		globalThis.fetch = (async () =>
+			new Response("<html>bad gateway</html>", { status: 502 })) as unknown as typeof fetch;
+		await expect(checkRun(db, "disk", {})).rejects.toThrow("HTTP 502): Unknown error");
+	});
 });

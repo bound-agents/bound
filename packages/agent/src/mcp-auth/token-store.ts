@@ -131,6 +131,11 @@ export interface McpTokenCustody {
 	getValidAccessToken(
 		server: string,
 		refresh: RefreshFn,
+		/**
+		 * `reason: "unauthorized"` forces a refresh after an upstream 401 even when
+		 * the held token has not reached its recorded expiry (central custody only).
+		 */
+		opts?: { reason?: "expired" | "unauthorized" },
 	): Promise<Result<string, RefreshError | { kind: "no_bundle" }>>;
 	/**
 	 * True when the server's refreshes are owned centrally (replicated

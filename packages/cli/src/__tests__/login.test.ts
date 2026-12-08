@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
@@ -596,5 +596,57 @@ describe("runBackendLogin (#448)", () => {
 		await expect(runBackendLogin({ backend: "copilot", daemonUrl: deadUrl })).rejects.toThrow(
 			"requires a running local daemon",
 		);
+	});
+});
+
+describe("runLogin --copilot (device flow)", () => {
+	let configDir: string;
+
+	beforeEach(() => {
+		configDir = mkdtempSync(join(tmpdir(), "bound-login-copilot-"));
+	});
+
+	afterEach(() => {
+		cleanupTmpDirSync(configDir);
+	});
+
+	it("polls through slow_down and pending, saves tokens, and validates the account", async () => {
+		const polls = [
+			{ error: "slow_down", interval: 0 },
+			{ error: "authorization_pending" },
+			{ access_token: "ghu_test", refresh_token: "ghr_test", expires_in: 28800 },
+		];
+		const urls: string[] = [];
+		const fetchImpl = (async (input: RequestInfo | URL) => {
+			const url = typeof input === "string" ? input : input.toString();
+			urls.push(url);
+			const body = url.includes("/login/device/code")
+				? {
+						device_code: "dev",
+						user_code: "ABCD-1234",
+						verification_uri: "https://github.com/login/device",
+						interval: 0,
+						expires_in: 900,
+					}
+				: url.includes("/login/oauth/access_token")
+					? polls.shift()
+					: {
+							endpoints: { api: "https://api.individual.githubcopilot.com" },
+							copilot_plan: "individual",
+						};
+			return new Response(JSON.stringify(body), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		const browser = recordingBrowser();
+
+		await runLogin({ copilot: true, configDir, fetchImpl, openBrowser: browser.open });
+
+		expect(browser.urls).toEqual(["https://github.com/login/device"]);
+		expect(polls).toHaveLength(0);
+		expect(urls.filter((u) => u.includes("access_token"))).toHaveLength(3);
+		const stored = readFileSync(join(configDir, "copilot-auth.json"), "utf8");
+		expect(stored).toContain("ghu_test");
 	});
 });

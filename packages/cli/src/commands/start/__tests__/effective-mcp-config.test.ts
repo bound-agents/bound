@@ -132,6 +132,50 @@ describe("resolveEffectiveMcpConfig (#492)", () => {
 		expect(resolveEffectiveMcpConfig(ctx(null), null).servers).toEqual([]);
 	});
 
+	it("skips servers whose credential has the wrong kind, logging once per credential", () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{
+				name: "h",
+				transport: "http",
+				url: "https://h.test",
+				headers_credential_id: "mcp:h:headers",
+			},
+			SITE,
+		);
+		upsertClusterRemoteMcpServer(
+			db,
+			{
+				name: "c",
+				transport: "http",
+				url: "https://c.test",
+				auth: { type: "oauth", client_secret_credential_id: "mcp:c:client" },
+			},
+			SITE,
+		);
+		const skipped = new Set<string>();
+		const logOnce = new Set<string>();
+		const read = reader({
+			"mcp:h:headers": { ok: true, value: { kind: "secret", value: "x" } },
+			"mcp:c:client": { ok: true, value: { kind: "header_map", headers: { A: "b" } } },
+		});
+		expect(resolveEffectiveMcpConfig(ctx(null), read, { skipped, logOnce }).servers).toEqual([]);
+		resolveEffectiveMcpConfig(ctx(null), read, { logOnce });
+		expect(skipped).toEqual(new Set(["h", "c"]));
+		expect(logs.filter((l) => l.msg.includes("not a header_map"))).toHaveLength(1);
+		expect(logs.filter((l) => l.msg.includes("not an oauth_client"))).toHaveLength(1);
+	});
+
+	it("keeps local servers when the cluster registry read fails", () => {
+		db.run("DROP TABLE cluster_config");
+		const cfg = resolveEffectiveMcpConfig(
+			ctx([{ name: "pdf", transport: "stdio", command: "pdf-mcp" }]),
+			reader({}),
+		);
+		expect(cfg.servers.map((s) => s.name)).toEqual(["pdf"]);
+		expect(logs.some((l) => l.msg.includes("failed to read cluster MCP servers"))).toBe(true);
+	});
+
 	it("reflects deletes on the next resolution", () => {
 		upsertClusterRemoteMcpServer(db, { name: "r", transport: "http", url: "https://r.test" }, SITE);
 		expect(resolveEffectiveMcpConfig(ctx(null), reader({})).servers).toHaveLength(1);

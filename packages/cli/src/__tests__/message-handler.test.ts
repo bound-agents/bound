@@ -103,6 +103,39 @@ describe("runLocalAgentLoop — agent:cancel propagation", () => {
 		expect(controllers.has(threadId)).toBe(false);
 	});
 
+	it("aborts immediately when the parent signal is already aborted", async () => {
+		const eventBus = makeEventBus();
+		const threadId = randomUUID();
+		const parentController = new AbortController();
+		const reason = new Error("cancelled before start");
+		parentController.abort(reason);
+		let capturedSignal: AbortSignal | undefined;
+		const agentLoopFactory = (config: AgentLoopConfig): MainAgentLoop => {
+			capturedSignal = config.abortSignal;
+			return {
+				run: async (): Promise<AgentLoopResult> => ({
+					messagesCreated: 0,
+					toolCallsMade: 0,
+					filesChanged: 0,
+				}),
+			} as MainAgentLoop;
+		};
+
+		await runLocalAgentLoop({
+			eventBus,
+			threadId,
+			userId: "u1",
+			modelId: "mock",
+			activeLoopAbortControllers: controllers,
+			abortSignal: parentController.signal,
+			agentLoopFactory,
+		}).catch(() => {});
+
+		expect(capturedSignal?.aborted).toBe(true);
+		expect(capturedSignal?.reason).toBe(reason);
+		expect(controllers.has(threadId)).toBe(false);
+	});
+
 	it("aborts the running loop when agent:cancel fires for the thread", async () => {
 		const eventBus = makeEventBus();
 		const threadId = randomUUID();

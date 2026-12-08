@@ -163,6 +163,22 @@ describe("bound doctor", () => {
 		expect(text).not.toContain(API_KEY);
 	});
 
+	it("falls back to the built-in service-status, build-info, fetch, and unkernel probes", async () => {
+		writeBaseConfigs();
+		setupDb();
+		const base = deps();
+		delete base.serviceStatus;
+		delete base.buildInfo;
+		delete base.fetch;
+		delete base.unkernelSupport;
+		const report = await collectDoctorReport(
+			{ configDir, url: "http://127.0.0.1:9", json: true },
+			base,
+		);
+		expect(report.checks.length).toBeGreaterThan(0);
+		expect(byId(report, "config.allowlist")?.status).toBe("pass");
+	});
+
 	it("fails with exit 1 on an invalid required config and reports it in JSON", async () => {
 		writeConfig("allowlist.json", { default_web_user: "nobody", users: {} });
 		writeConfig("model_backends.json", { backends: [] });
@@ -500,13 +516,17 @@ describe("bound doctor", () => {
 			const check = byId(report, "database.vault_key");
 			expect(check?.status).toBe("pass");
 			expect(check?.summary).toContain(keyId);
-			expect(byId(report, "database.vault_key_mode")).toBeUndefined();
+			if (process.platform !== "win32") {
+				expect(byId(report, "database.vault_key_mode")).toBeUndefined();
+			}
 			const keyBytes = (ring.keys[keyId] as { key: string }).key;
 			expect(JSON.stringify(report)).not.toContain(keyBytes);
 
-			chmodSync(path, 0o644);
-			const loose = await collectDoctorReport({ configDir, json: true }, deps());
-			expect(byId(loose, "database.vault_key_mode")?.status).toBe("warn");
+			if (process.platform !== "win32") {
+				chmodSync(path, 0o644);
+				const loose = await collectDoctorReport({ configDir, json: true }, deps());
+				expect(byId(loose, "database.vault_key_mode")?.status).toBe("warn");
+			}
 		});
 
 		it("fails a corrupted vault.key", async () => {

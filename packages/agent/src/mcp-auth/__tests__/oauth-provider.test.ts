@@ -20,7 +20,7 @@ import {
 	oauthLogFields,
 } from "../oauth-provider";
 import { RaiseDebouncer } from "../raise";
-import { McpTokenStore } from "../token-store";
+import { type McpTokenCustody, McpTokenStore } from "../token-store";
 
 const SITE = "site-owner";
 let dir: string;
@@ -420,5 +420,141 @@ describe("McpOAuthProvider OAuth failure log fields (#318)", () => {
 				},
 			},
 		]);
+	});
+});
+
+describe("McpOAuthProvider central 401 refresh (R-CS16)", () => {
+	type Live = Awaited<ReturnType<McpTokenCustody["getValidAccessToken"]>>;
+
+	function centralProvider(result: Live): {
+		p: McpOAuthProvider;
+		reasons: Array<string | undefined>;
+	} {
+		const reasons: Array<string | undefined> = [];
+		const custody: McpTokenCustody = {
+			getBundle: () => null,
+			saveBundle: async () => {},
+			getRegistration: () => null,
+			saveRegistration: async () => {},
+			saveCodeVerifier: async () => {},
+			saveDiscoveryState: async () => {},
+			invalidate: async () => {},
+			getValidAccessToken: async (_server, _refresh, opts) => {
+				reasons.push(opts?.reason);
+				return result;
+			},
+			refreshesCentrally: () => true,
+		};
+		const p = new McpOAuthProvider(
+			db,
+			custody,
+			{ name: "srv", url: "https://mcp.example/mcp" },
+			SITE,
+			new RaiseDebouncer(),
+		);
+		return { p, reasons };
+	}
+
+	function scripted(statuses: number[]): {
+		base: typeof fetch;
+		auths: Array<string | null>;
+		accepts: Array<string | null>;
+	} {
+		const auths: Array<string | null> = [];
+		const accepts: Array<string | null> = [];
+		let i = 0;
+		const base = (async (input: string | URL | Request, init?: RequestInit) => {
+			const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+			auths.push(headers.get("authorization"));
+			accepts.push(headers.get("accept"));
+			const status = statuses[i++] ?? 500;
+			return new Response(status === 401 ? "" : "{}", {
+				status,
+				headers:
+					status === 401 ? { "www-authenticate": 'Bearer error="invalid_token"' } : undefined,
+			});
+		}) as unknown as typeof fetch;
+		return { base, auths, accepts };
+	}
+
+	it("forces an unauthorized refresh and retries once with the new bearer token", async () => {
+		const { p, reasons } = centralProvider({ ok: true, value: "at-fresh" });
+		const { base, auths, accepts } = scripted([401, 200]);
+		const response = await p.observeFetch(base)("https://mcp.example/mcp", {
+			method: "POST",
+			headers: [
+				["authorization", "Bearer at-stale"],
+				["accept", "application/json"],
+			],
+			body: "{}",
+		});
+		expect(response.status).toBe(200);
+		expect(reasons).toEqual(["unauthorized"]);
+		expect(auths).toEqual(["Bearer at-stale", "Bearer at-fresh"]);
+		expect(accepts).toEqual(["application/json", "application/json"]);
+	});
+
+	it("rebuilds a Request input with the refreshed token", async () => {
+		const { p } = centralProvider({ ok: true, value: "at-fresh" });
+		const { base, auths } = scripted([401, 200]);
+		const request = new Request("https://mcp.example/mcp", {
+			method: "POST",
+			headers: { authorization: "Bearer at-stale" },
+			body: "{}",
+		});
+		const response = await p.observeFetch(base)(request);
+		expect(response.status).toBe(200);
+		expect(auths).toEqual(["Bearer at-stale", "Bearer at-fresh"]);
+	});
+
+	it("does not loop when the retried request is also 401", async () => {
+		const { p, reasons } = centralProvider({ ok: true, value: "at-fresh" });
+		const { base, auths } = scripted([401, 401, 200]);
+		const response = await p.observeFetch(base)("https://mcp.example/mcp", { body: "{}" });
+		expect(response.status).toBe(401);
+		expect(reasons).toEqual(["unauthorized"]);
+		expect(auths).toHaveLength(2);
+	});
+
+	it("throws a transient error instead of returning the 401 when the refresh is transient", async () => {
+		const { p } = centralProvider({
+			ok: false,
+			error: { kind: "transient", detail: "refresh_owner_unreachable" },
+		});
+		const { base, auths } = scripted([401]);
+		await expect(p.observeFetch(base)("https://mcp.example/mcp", { body: "{}" })).rejects.toThrow(
+			'transient OAuth token error for "srv": refresh_owner_unreachable',
+		);
+		expect(auths).toHaveLength(1);
+		expect(findChallengeById(db, challengeId(SITE, "srv"))).toBeNull();
+	});
+
+	it("returns the original 401 when the grant is lost", async () => {
+		const { p } = centralProvider({
+			ok: false,
+			error: { kind: "lost_grant", error: "invalid_grant" },
+		});
+		const { base, auths } = scripted([401]);
+		const response = await p.observeFetch(base)("https://mcp.example/mcp", { body: "{}" });
+		expect(response.status).toBe(401);
+		expect(auths).toHaveLength(1);
+	});
+
+	it("leaves token-endpoint requests and file-store servers alone", async () => {
+		const { p, reasons } = centralProvider({ ok: true, value: "at-fresh" });
+		const { base } = scripted([401]);
+		const response = await p.observeFetch(base)("https://as.example/token", {
+			method: "POST",
+			body: new URLSearchParams({ grant_type: "refresh_token" }),
+		});
+		expect(response.status).toBe(401);
+		expect(reasons).toEqual([]);
+
+		const fileBacked = scripted([401]);
+		const r2 = await provider().observeFetch(fileBacked.base)("https://mcp.example/mcp", {
+			body: "{}",
+		});
+		expect(r2.status).toBe(401);
+		expect(fileBacked.auths).toHaveLength(1);
 	});
 });

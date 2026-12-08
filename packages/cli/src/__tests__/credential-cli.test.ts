@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type CliIO, main } from "../boundctl-main";
-import { parseScope, readCredentialPayload } from "../commands/credential";
+import { credentialSet, parseScope, readCredentialPayload } from "../commands/credential";
 
 /**
  * `boundctl credential` (#493) is a thin BoundClient over `/api/credentials`.
@@ -216,5 +216,86 @@ describe("credential payload input", () => {
 		});
 		await expect(failure).rejects.toThrow("invalid secret payload");
 		await failure.catch((error: Error) => expect(error.message).not.toContain(SECRET));
+	});
+
+	it("reads a secret from the hidden TTY prompt when no prompt is injected", async () => {
+		const stdin = process.stdin as unknown as Record<string, unknown>;
+		const saved = {
+			isTTY: Object.getOwnPropertyDescriptor(stdin, "isTTY"),
+			setRawMode: stdin.setRawMode,
+			resume: stdin.resume,
+			pause: stdin.pause,
+			setEncoding: stdin.setEncoding,
+		};
+		const writeSpy = process.stdout.write;
+		const raw: boolean[] = [];
+		const written: string[] = [];
+		Object.defineProperty(stdin, "isTTY", { value: true, configurable: true });
+		stdin.setRawMode = (on: boolean) => {
+			raw.push(on);
+			return process.stdin;
+		};
+		stdin.resume = () => process.stdin;
+		stdin.pause = () => process.stdin;
+		stdin.setEncoding = () => process.stdin;
+		process.stdout.write = ((chunk: string) => {
+			written.push(String(chunk));
+			return true;
+		}) as typeof process.stdout.write;
+		try {
+			const pending = readCredentialPayload("secret", false);
+			await Promise.resolve();
+			process.stdin.emit("data", "abx\u007fc\r");
+			expect(await pending).toEqual({ kind: "secret", value: "abc" });
+
+			const aborted = readCredentialPayload("secret", false);
+			await Promise.resolve();
+			process.stdin.emit("data", "a\u0003");
+			await expect(aborted).rejects.toThrow("aborted");
+		} finally {
+			process.stdout.write = writeSpy;
+			if (saved.isTTY) Object.defineProperty(stdin, "isTTY", saved.isTTY);
+			else delete stdin.isTTY;
+			stdin.setRawMode = saved.setRawMode;
+			stdin.resume = saved.resume;
+			stdin.pause = saved.pause;
+			stdin.setEncoding = saved.setEncoding;
+		}
+		expect(raw).toEqual([true, false, true, false]);
+		expect(written[0]).toBe("Secret value: ");
+		expect(written.join("")).not.toContain("abc");
+		expect(process.stdin.listenerCount("data")).toBe(0);
+	});
+
+	it("refuses the hidden prompt without a TTY", async () => {
+		const stdin = process.stdin as unknown as Record<string, unknown>;
+		const saved = Object.getOwnPropertyDescriptor(stdin, "isTTY");
+		Object.defineProperty(stdin, "isTTY", { value: false, configurable: true });
+		try {
+			await expect(readCredentialPayload("secret", false)).rejects.toThrow("no TTY");
+		} finally {
+			if (saved) Object.defineProperty(stdin, "isTTY", saved);
+			else delete stdin.isTTY;
+		}
+	});
+	it("set stores a prompted secret and prints metadata only", async () => {
+		handlers.set("PUT /api/credentials/custom%3Aa", () => json(META));
+		const out: string[] = [];
+		await credentialSet(
+			"custom:a",
+			{ url, kind: "secret", scope: "custom:a", refreshOwner: "site-b" },
+			{ promptSecret: async () => SECRET },
+			(m) => out.push(m),
+		);
+		expect(requests[0]?.method).toBe("PUT");
+		expect(requests[0]?.body).toMatchObject({
+			kind: "secret",
+			scope_type: "custom",
+			scope_id: "a",
+			payload: { kind: "secret", value: SECRET },
+			refresh_owner: "site-b",
+		});
+		expect(out.join("\n")).toContain("Stored custom:a");
+		expect(out.join("\n")).not.toContain(SECRET);
 	});
 });

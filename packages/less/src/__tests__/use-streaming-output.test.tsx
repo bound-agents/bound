@@ -14,6 +14,25 @@ import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
 
 const tick = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Polls until the frame satisfies `predicate`. ChatView rebuilds transcript
+ * lines in a `setTimeout(0)` effect, which parallel CI load can push past a
+ * fixed tick.
+ */
+async function waitForFrame(
+	lastFrame: () => string | undefined,
+	predicate: (frame: string) => boolean,
+	timeoutMs = 3000,
+): Promise<string> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const frame = lastFrame() ?? "";
+		if (predicate(frame)) return frame;
+		await tick(40);
+	}
+	return lastFrame() ?? "";
+}
+
 type EventHandler = (...args: unknown[]) => void;
 
 function createMockClient() {
@@ -166,13 +185,15 @@ describe("ChatView live streaming output (#409)", () => {
 				type: "thinking",
 				content: "weighing OPTION-A against OPTION-B",
 			});
-			await tick();
-			expect(lastFrame()).toContain("thinking");
-			expect(lastFrame()).toContain("OPTION-A");
+			const thinkingFrame = await waitForFrame(
+				lastFrame,
+				(f) => f.includes("thinking") && f.includes("OPTION-A"),
+			);
+			expect(thinkingFrame).toContain("thinking");
+			expect(thinkingFrame).toContain("OPTION-A");
 			chunk(client, "thread-1", { type: "text", content: "The **STREAMED-ANSWER** is" });
 			chunk(client, "thread-1", { type: "text", content: " ready." });
-			await tick();
-			const frame = lastFrame() ?? "";
+			const frame = await waitForFrame(lastFrame, (f) => f.includes("STREAMED-ANSWER is ready."));
 			expect(frame).toContain("polaris");
 			expect(frame).toContain("STREAMED-ANSWER is ready.");
 			// Markdown renders: the bold markers are gone.
@@ -183,9 +204,12 @@ describe("ChatView live streaming output (#409)", () => {
 				role: "assistant",
 				content: "",
 			});
-			await tick();
-			expect(lastFrame()).not.toContain("STREAMED-ANSWER");
-			expect(lastFrame()).not.toContain("OPTION-A");
+			const clearedFrame = await waitForFrame(
+				lastFrame,
+				(f) => !f.includes("STREAMED-ANSWER") && !f.includes("OPTION-A"),
+			);
+			expect(clearedFrame).not.toContain("STREAMED-ANSWER");
+			expect(clearedFrame).not.toContain("OPTION-A");
 			unmount();
 		});
 	}
@@ -195,11 +219,11 @@ describe("ChatView live streaming output (#409)", () => {
 		const { lastFrame, unmount } = render(React.createElement(ChatView, props(client, false)));
 		await tick();
 		chunk(client, "thread-1", { type: "text", content: "IDLE-CHECK" });
-		await tick();
-		expect(lastFrame()).toContain("IDLE-CHECK");
+		expect(await waitForFrame(lastFrame, (f) => f.includes("IDLE-CHECK"))).toContain("IDLE-CHECK");
 		client.emit("thread:status", { thread_id: "thread-1", active: false });
-		await tick();
-		expect(lastFrame()).not.toContain("IDLE-CHECK");
+		expect(await waitForFrame(lastFrame, (f) => !f.includes("IDLE-CHECK"))).not.toContain(
+			"IDLE-CHECK",
+		);
 		unmount();
 	});
 });

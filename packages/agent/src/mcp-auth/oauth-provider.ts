@@ -122,6 +122,32 @@ function requestUrl(input: string | URL | Request): string {
 	return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 }
 
+/**
+ * Rebuild a fetch call with `Authorization: Bearer <token>`, keeping every
+ * other header and init field. A `Request` input is reconstructed (init headers
+ * layered over its own); plain inputs get the header merged into `init.headers`
+ * whether those are a `Headers`, a record, or a tuple array.
+ */
+function withBearer(
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+	token: string,
+): [string | URL | Request, RequestInit | undefined] {
+	if (input instanceof Request) {
+		const headers = new Headers(input.headers);
+		if (init?.headers) {
+			new Headers(init.headers).forEach((value, key) => {
+				headers.set(key, value);
+			});
+		}
+		headers.set("authorization", `Bearer ${token}`);
+		return [new Request(input, { ...init, headers }), undefined];
+	}
+	const headers = new Headers(init?.headers);
+	headers.set("authorization", `Bearer ${token}`);
+	return [input, { ...init, headers }];
+}
+
 /** The first OAuthError on an error's cause chain (the transport may wrap it). */
 function findOAuthError(error: unknown): OAuthError | null {
 	let current: unknown = error;
@@ -186,6 +212,13 @@ export class McpOAuthProvider {
 	 * where it can see it. A token request is a form POST carrying `grant_type`.
 	 * Only the status, the `error` code, and the query-stripped URL are kept;
 	 * request bodies (refresh tokens, codes, verifiers, secrets) are never read.
+	 *
+	 * Centrally-refreshed servers (R-CS16) also get one forced refresh on an
+	 * upstream 401: `tokens()` hands the SDK no refresh token, so without this
+	 * the SDK would go straight to {@link redirectToAuthorization} even though
+	 * the owner could still refresh the grant. A refreshed token retries the
+	 * request once; a transient refresh failure throws into the retryable path;
+	 * a lost grant returns the 401 so the SDK raises the shared challenge.
 	 */
 	observeFetch(base?: typeof fetch): typeof fetch {
 		const observed = async (
@@ -194,7 +227,14 @@ export class McpOAuthProvider {
 		): Promise<Response> => {
 			const isTokenRequest = init?.body instanceof URLSearchParams && init.body.has("grant_type");
 			if (isTokenRequest) this.tokenFailure = null;
-			const response = await (base ?? globalThis.fetch)(input, init);
+			const send = base ?? globalThis.fetch;
+			const central = !isTokenRequest && this.store.refreshesCentrally(this.server.name);
+			// Keep an unread copy of a Request so a retry can resend its body.
+			const retryInput = central && input instanceof Request ? input.clone() : input;
+			const response = await send(input, init);
+			if (central && response.status === 401) {
+				return this.retryAfterCentralRefresh(send, retryInput, init, response);
+			}
 			if (isTokenRequest && !response.ok) {
 				let oauthError: string | undefined;
 				try {
@@ -212,6 +252,31 @@ export class McpOAuthProvider {
 			return response;
 		};
 		return observed as typeof fetch;
+	}
+
+	/** One `reason: "unauthorized"` central refresh, then at most one retry (never a loop). */
+	private async retryAfterCentralRefresh(
+		send: typeof fetch,
+		input: string | URL | Request,
+		init: RequestInit | undefined,
+		unauthorized: Response,
+	): Promise<Response> {
+		const live = await this.store.getValidAccessToken(
+			this.server.name,
+			async () => ({ ok: false, error: { kind: "transient", detail: "central refresh" } }),
+			{ reason: "unauthorized" },
+		);
+		if (live.ok) {
+			const [retryInput, retryInit] = withBearer(input, init, live.value);
+			return send(retryInput, retryInit);
+		}
+		if (live.error.kind === "transient") {
+			throw new Error(
+				`transient OAuth token error for "${this.server.name}": ${live.error.detail}`,
+			);
+		}
+		// lost_grant / no_bundle: let the SDK see the 401 and raise the challenge.
+		return unauthorized;
 	}
 
 	/** The last failed token-endpoint response the observed fetch saw, if any. */

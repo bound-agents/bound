@@ -22,6 +22,7 @@ import {
 	listCredentialsMetadata,
 	listDueOAuthBundles,
 	listPruneCandidates,
+	markResolved,
 	openCredentialPayload,
 	openMutateTransitPayload,
 	projectExpiresAt,
@@ -190,6 +191,15 @@ function toMetadata(row: CredentialRow): CredentialMetadata {
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The MCP server name a `scope_type = 'mcp'` credential belongs to. Cluster
+ * credentials carry `scope_id = "mcp:<name>"` (`clusterRemoteMcpCredentialScope`);
+ * the challenge id is keyed by the bare name, as `McpOAuthProvider` raises it.
+ */
+function mcpServerNameForScope(scopeId: string): string {
+	return scopeId.startsWith("mcp:") ? scopeId.slice("mcp:".length) : scopeId;
 }
 
 export class CredentialService {
@@ -751,7 +761,33 @@ export class CredentialService {
 		});
 		if (!resealed.ok) return { status: "transient_error", error: resealed.error };
 		this.backoff.delete(local.id);
+		if (local.scope_type === "mcp") this.resolveSatisfiedChallenge(local, next.scopes);
 		return { status: "refreshed", row: resealed.row };
+	}
+
+	/**
+	 * A successful refresh proves the grant is live: clear a stale `pending`
+	 * challenge for the server when its demand is empty or covered by the
+	 * refreshed scopes. Never fails the refresh.
+	 */
+	private resolveSatisfiedChallenge(local: CredentialRow, refreshedScopes: string): void {
+		try {
+			const id = challengeId(this.siteId, mcpServerNameForScope(local.scope_id));
+			const existing = findChallengeById(this.db, id);
+			if (existing?.status !== "pending") return;
+			const granted = new Set(refreshedScopes.split(/\s+/).filter((s) => s.length > 0));
+			const covered = existing.scope_demand
+				.split(/\s+/)
+				.filter((s) => s.length > 0)
+				.every((s) => granted.has(s));
+			if (!covered) return;
+			markResolved(this.db, existing.id, this.siteId, { grantedScopes: refreshedScopes });
+		} catch (error) {
+			this.logger.error("[credentials] failed to resolve MCP challenge after refresh", {
+				credentialId: local.id,
+				error: errorMessage(error),
+			});
+		}
 	}
 
 	private resealLocal(
@@ -823,11 +859,12 @@ export class CredentialService {
 	private surfaceDemand(row: CredentialRow, lastError: string): void {
 		try {
 			if (row.scope_type === "mcp" && lastError !== "missing_oauth_client") {
-				const existing = findChallengeById(this.db, challengeId(this.siteId, row.scope_id));
+				const serverName = mcpServerNameForScope(row.scope_id);
+				const existing = findChallengeById(this.db, challengeId(this.siteId, serverName));
 				raiseChallenge(
 					this.db,
 					{
-						serverName: row.scope_id,
+						serverName,
 						owningSiteId: this.siteId,
 						serverUrl: existing?.server_url ?? "",
 						scopeDemand: existing?.scope_demand ?? "",

@@ -225,11 +225,15 @@ export class ClusterAwareMcpTokenStore implements McpTokenCustody {
 	async getValidAccessToken(
 		server: string,
 		refresh: RefreshFn,
+		opts?: { reason?: "expired" | "unauthorized" },
 	): Promise<Result<string, RefreshError | { kind: "no_bundle" }>> {
 		if (!this.isClusterServer(server)) return this.local.getValidAccessToken(server, refresh);
 		const service = this.options.getCredentialService();
 		if (!service) return err({ kind: "transient", detail: "credential store unavailable" });
-		const result = await service.getValidOAuthToken(clusterRemoteMcpOAuthCredentialId(server));
+		const result = await service.getValidOAuthToken(
+			clusterRemoteMcpOAuthCredentialId(server),
+			opts,
+		);
 		if (result.ok) {
 			return result.value === "" ? err({ kind: "no_bundle" }) : ok(result.value);
 		}

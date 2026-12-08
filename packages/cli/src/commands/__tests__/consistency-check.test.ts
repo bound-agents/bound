@@ -190,4 +190,14 @@ describe("runConsistencyCheck", () => {
 			spoke.stop();
 		}
 	});
+	it("falls back to Unknown error when a non-ok response is not JSON", async () => {
+		const spoke = fakeSpoke(() => new Response("<html>oops</html>", { status: 502 }));
+		try {
+			await expect(runConsistencyCheck({ spokeUrl: spoke.url })).rejects.toThrow(
+				/Consistency check failed: Unknown error/,
+			);
+		} finally {
+			spoke.stop();
+		}
+	});
 });

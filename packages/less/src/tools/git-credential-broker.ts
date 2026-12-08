@@ -1,4 +1,3 @@
-import { spawn as nodeSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -162,30 +161,58 @@ export function hostGitCwd(): string {
 	return tmpdir();
 }
 
+const STDOUT_CAP = 64 * 1024;
+
+/**
+ * Runs host git via `Bun.spawn`. stdin is `ignore` unless the caller supplies
+ * input, so `git config` probes never hold an unused pipe open. The promise
+ * settles exactly once: on exit, on spawn failure, or at `FORWARD_TIMEOUT_MS`,
+ * where the child is SIGKILLed and the call resolves `-1` without waiting for
+ * an exit that may never be reported.
+ */
 export const defaultRunGit: RunGit = (args, options) =>
 	new Promise((resolvePromise) => {
-		const child = nodeSpawn("git", args, {
-			cwd: options.cwd,
-			env: options.env,
-			stdio: ["pipe", "pipe", "ignore"],
-			windowsHide: true,
-		});
-		let stdout = "";
-		const timer = setTimeout(() => child.kill(), FORWARD_TIMEOUT_MS);
-		child.stdout?.setEncoding("utf8");
-		child.stdout?.on("data", (chunk: string) => {
-			if (stdout.length < 64 * 1024) stdout += chunk;
-		});
-		child.on("error", () => {
-			clearTimeout(timer);
-			resolvePromise({ code: -1, stdout: "" });
-		});
-		child.on("close", (code) => {
-			clearTimeout(timer);
-			resolvePromise({ code: code ?? -1, stdout });
-		});
-		child.stdin?.on("error", () => {});
-		child.stdin?.end(options.stdin ?? "");
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const settle = (result: { code: number; stdout: string }) => {
+			if (settled) return;
+			settled = true;
+			if (timer !== undefined) clearTimeout(timer);
+			resolvePromise(result);
+		};
+		let proc: ReturnType<typeof Bun.spawn<"ignore" | Blob, "pipe", "ignore">>;
+		try {
+			proc = Bun.spawn(["git", ...args], {
+				cwd: options.cwd,
+				env: options.env,
+				stdin: options.stdin === undefined ? "ignore" : new Blob([options.stdin]),
+				stdout: "pipe",
+				stderr: "ignore",
+				windowsHide: true,
+			});
+		} catch {
+			settle({ code: -1, stdout: "" });
+			return;
+		}
+		timer = setTimeout(() => {
+			try {
+				proc.kill("SIGKILL");
+			} catch {}
+			settle({ code: -1, stdout: "" });
+		}, FORWARD_TIMEOUT_MS);
+		const readStdout = async (): Promise<string> => {
+			const decoder = new TextDecoder();
+			let stdout = "";
+			for await (const chunk of proc.stdout) {
+				if (stdout.length < STDOUT_CAP) stdout += decoder.decode(chunk, { stream: true });
+			}
+			if (stdout.length < STDOUT_CAP) stdout += decoder.decode();
+			return stdout;
+		};
+		Promise.all([readStdout(), proc.exited]).then(
+			([stdout, code]) => settle({ code: code ?? -1, stdout }),
+			() => settle({ code: -1, stdout: "" }),
+		);
 	});
 
 /**

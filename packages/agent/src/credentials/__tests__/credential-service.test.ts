@@ -7,10 +7,12 @@ import { join } from "node:path";
 import {
 	applyCredentialRowGenerationMonotonic,
 	applySchema,
+	challengeId,
 	emptyVaultKeyRing,
 	findChallengeById,
 	findCredentialById,
 	mintVaultKey,
+	raiseChallenge,
 	VaultKeyRingManager,
 } from "@bound/core";
 import type {
@@ -851,5 +853,70 @@ describe("CredentialService proactive sweep (R-CS21)", () => {
 		await Bun.sleep(60);
 		handle.stop();
 		expect(calls.length).toBeGreaterThanOrEqual(1);
+	});
+});
+
+describe("CredentialService MCP challenge naming and resolution", () => {
+	it("strips the mcp: scope prefix when raising the challenge on invalid_grant", async () => {
+		const db = newDb();
+		const svc = service(db, {
+			fetchFn: mockFetch(() => errorResponse(400, "invalid_grant")).fetchFn,
+		});
+		await putBundle(svc, "mcp:linear:oauth", HUB, bundle(), {
+			scope_type: "mcp",
+			scope_id: "mcp:linear",
+		});
+		await svc.getValidOAuthToken("mcp:linear:oauth");
+		const row = findChallengeById(db, challengeId(HUB, "linear"));
+		expect(row?.status).toBe("pending");
+		expect(row?.server_name).toBe("linear");
+		expect(findChallengeById(db, challengeId(HUB, "mcp:linear"))).toBeNull();
+	});
+
+	it("resolves a satisfied pending challenge after a successful refresh", async () => {
+		const db = newDb();
+		const svc = service(db, { fetchFn: mockFetch(() => tokenResponse("at-2")).fetchFn });
+		await putBundle(svc, "mcp:linear:oauth", HUB, bundle({ scopes: "read write" }), {
+			scope_type: "mcp",
+			scope_id: "mcp:linear",
+		});
+		raiseChallenge(
+			db,
+			{
+				serverName: "linear",
+				owningSiteId: HUB,
+				serverUrl: "https://mcp.linear.example/mcp",
+				scopeDemand: "read",
+				grantedScopes: "",
+			},
+			HUB,
+		);
+		const result = await svc.getValidOAuthToken("mcp:linear:oauth", { reason: "unauthorized" });
+		expect(result).toEqual({ ok: true, value: "at-2" });
+		const row = findChallengeById(db, challengeId(HUB, "linear"));
+		expect(row?.status).toBe("resolved");
+		expect(row?.granted_scopes).toBe("read write");
+	});
+
+	it("leaves a pending challenge whose demand the refreshed scopes do not cover", async () => {
+		const db = newDb();
+		const svc = service(db, { fetchFn: mockFetch(() => tokenResponse("at-2")).fetchFn });
+		await putBundle(svc, "mcp:linear:oauth", HUB, bundle({ scopes: "read" }), {
+			scope_type: "mcp",
+			scope_id: "mcp:linear",
+		});
+		raiseChallenge(
+			db,
+			{
+				serverName: "linear",
+				owningSiteId: HUB,
+				serverUrl: "https://mcp.linear.example/mcp",
+				scopeDemand: "read admin",
+				grantedScopes: "read",
+			},
+			HUB,
+		);
+		await svc.getValidOAuthToken("mcp:linear:oauth");
+		expect(findChallengeById(db, challengeId(HUB, "linear"))?.status).toBe("pending");
 	});
 });
