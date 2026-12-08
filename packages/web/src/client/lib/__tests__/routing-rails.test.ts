@@ -97,8 +97,24 @@ describe("layoutRoutingRails", () => {
 		);
 		expect(layout.models[0]?.chosenIndex).toBeNull();
 		expect(layout.models[0]?.failover).toBe(false);
+		expect(layout.models[0]?.blade).toBeNull();
+		expect(layout.models[1]?.blade).toBeNull();
 		expect(layout.models[1]?.routes).toEqual([]);
 		expect(layout.models[1]?.h).toBe(44);
+	});
+
+	it("draws a curved switch blade along the chosen branch, clear of the junction circle", () => {
+		const layout = layoutRoutingRails([model("a", [route("hub:p:a"), route("msi:p:a")])], {
+			narrow: false,
+		});
+		const m = layout.models[0];
+		expect(m?.blade).toMatch(/^M[\d.]+ [\d.]+ C/);
+		const match = m?.blade?.match(/^M([\d.]+) ([\d.]+)/);
+		const startX = Number(match?.[1]);
+		const startY = Number(match?.[2]);
+		const dist = Math.hypot(startX - (m?.junction.x ?? 0), startY - (m?.junction.y ?? 0));
+		// Junction circle outer edge is 5.75px + half blade stroke (1.75px) = 7.5px.
+		expect(dist).toBeGreaterThan(8);
 	});
 
 	it("clips long labels with an ellipsis and uses the supplied route label", () => {

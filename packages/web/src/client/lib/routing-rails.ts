@@ -42,8 +42,9 @@ interface RailModel {
 	junction: { x: number; y: number };
 	/** Rail from the model node to its junction. */
 	feed: string;
+	/** Curved switch-blade segment along the serving branch, clear of the junction circle. */
+	blade: string | null;
 	routes: RailRoute[];
-	/** Index into `routes` of the serving route, or null when nothing can serve. */
 	chosenIndex: number | null;
 	/** True when the chosen route is not the first-priority route. */
 	failover: boolean;
@@ -96,6 +97,38 @@ function routeState(
 	return "unknown";
 }
 
+/** Subdivide a cubic Bézier `(p0, p1, p2, p3)` onto `[t0, t1]` via de Casteljau. */
+function cubicSubsegment(
+	p0: [number, number],
+	p1: [number, number],
+	p2: [number, number],
+	p3: [number, number],
+	t0: number,
+	t1: number,
+): string {
+	const lerp = (a: [number, number], b: [number, number], t: number): [number, number] => [
+		a[0] + (b[0] - a[0]) * t,
+		a[1] + (b[1] - a[1]) * t,
+	];
+	// Split at t1 → left segment [0, t1].
+	const q0 = lerp(p0, p1, t1);
+	const q1 = lerp(p1, p2, t1);
+	const q2 = lerp(p2, p3, t1);
+	const r0 = lerp(q0, q1, t1);
+	const r1 = lerp(q1, q2, t1);
+	const s0 = lerp(r0, r1, t1);
+	// Split [0, t1] at u = t0 / t1 → right segment [t0, t1].
+	const u = t0 / t1;
+	const a0 = lerp(p0, q0, u);
+	const a1 = lerp(q0, r0, u);
+	const a2 = lerp(r0, s0, u);
+	const b0 = lerp(a0, a1, u);
+	const b1 = lerp(a1, a2, u);
+	const c0 = lerp(b0, b1, u);
+	const f = (n: number) => Number(n.toFixed(2));
+	return `M${f(c0[0])} ${f(c0[1])} C${f(b1[0])} ${f(b1[1])} ${f(a2[0])} ${f(a2[1])} ${f(s0[0])} ${f(s0[1])}`;
+}
+
 /** First serving route by preference rank, then priority; null when none can serve. */
 function chooseRoute(states: readonly RailState[]): number | null {
 	for (const want of ["healthy", "degraded", "unknown"] as const) {
@@ -138,6 +171,10 @@ export function layoutRoutingRails(
 				};
 			});
 			const rows = Math.max(routes.length, 1);
+			const chosenRoute = chosenIndex === null ? undefined : routes[chosenIndex];
+			const blade = chosenRoute
+				? `M${junction.x} ${junction.y + 10} L${junction.x} ${Math.min(chosenRoute.y + NODE_H / 2 - 8, junction.y + 24)}`
+				: null;
 			out.push({
 				model,
 				label: clip(model.display_name, CHARS.narrowModel),
@@ -147,6 +184,7 @@ export function layoutRoutingRails(
 				h: NODE_H,
 				junction,
 				feed: `M${junction.x} ${mY + NODE_H / 2} L${junction.x} ${junction.y}`,
+				blade,
 				routes,
 				chosenIndex,
 				failover: chosenIndex !== null && chosenIndex > 0,
@@ -176,6 +214,18 @@ export function layoutRoutingRails(
 				bypassed: chosenIndex !== null && i < chosenIndex,
 			};
 		});
+		const chosenRoute = chosenIndex === null ? undefined : routes[chosenIndex];
+		const bend = (WIDE.routeX - WIDE.junctionX) / 2;
+		const blade = chosenRoute
+			? cubicSubsegment(
+					[junction.x, cy],
+					[junction.x + bend, cy],
+					[WIDE.routeX - bend, chosenRoute.y + NODE_H / 2],
+					[WIDE.routeX, chosenRoute.y + NODE_H / 2],
+					0.04,
+					0.25,
+				)
+			: null;
 		out.push({
 			model,
 			label: clip(model.display_name, CHARS.wideModel),
@@ -185,6 +235,7 @@ export function layoutRoutingRails(
 			h: NODE_H,
 			junction,
 			feed: `M${WIDE.modelX + WIDE.modelW} ${cy} L${junction.x} ${cy}`,
+			blade,
 			routes,
 			chosenIndex,
 			failover: chosenIndex !== null && chosenIndex > 0,

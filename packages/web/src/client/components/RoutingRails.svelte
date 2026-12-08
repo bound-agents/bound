@@ -75,14 +75,6 @@
 		return "var(--rule)";
 	}
 
-	/** Angle of the switch blade at a junction pointing toward `r`. */
-	function bladeAngle(jx: number, jy: number, r: RailRoute | undefined): number {
-		if (!r) return 0;
-		const dx = Math.max(1, r.x - jx);
-		const dy = r.y + r.h / 2 - jy;
-		return (Math.atan2(dy, dx) * 180) / Math.PI;
-	}
-
 	function activate(e: KeyboardEvent, fn: () => void): void {
 		if (e.key === "Enter" || e.key === " ") {
 			e.preventDefault();
@@ -145,28 +137,27 @@
 						/>
 					{/each}
 
-					<!-- Junction + switch blade, thrown toward the serving route on failover -->
-					<g transform="translate({m.junction.x} {m.junction.y})">
-						<circle r="5" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.5" />
-						{#if chosen}
-							<line
-								class="blade"
-								class:throw={m.failover && !reducedMotion}
-								x1="0"
-								y1="0"
-								x2="20"
-								y2="0"
-								stroke="var(--ink)"
-								stroke-width="3"
-								stroke-linecap="round"
-								style="--from: {bladeAngle(
-									m.junction.x,
-									m.junction.y,
-									m.routes[0],
-								)}deg; --to: {bladeAngle(m.junction.x, m.junction.y, chosen)}deg"
-							/>
-						{/if}
-					</g>
+					<!-- Junction ring + curved switch blade along the serving rail -->
+					<circle
+						cx={m.junction.x}
+						cy={m.junction.y}
+						r="5"
+						fill="var(--paper)"
+						stroke="var(--ink)"
+						stroke-width="1.5"
+					/>
+					{#if chosen && m.blade}
+						<path
+							class="blade"
+							class:throw={m.failover && !reducedMotion}
+							d={m.blade}
+							pathLength="1"
+							fill="none"
+							stroke="var(--ink)"
+							stroke-width="3.5"
+							stroke-linecap="round"
+						/>
+					{/if}
 
 					<!-- Active-route pulse along feed + chosen branch -->
 					{#if chosen && !reducedMotion}
@@ -426,27 +417,25 @@
 		font-size: 12px;
 	}
 
-	.blade {
-		transform-origin: 0 0;
-		transform: rotate(var(--to));
-	}
-
 	.blade.throw {
-		animation: switch-throw 0.7s ease-out 0.2s both;
+		stroke-dasharray: 1;
+		animation: switch-throw 0.55s ease-out 0.15s both;
 	}
 
 	@keyframes switch-throw {
 		from {
-			transform: rotate(var(--from));
+			stroke-dashoffset: 1;
 		}
 		to {
-			transform: rotate(var(--to));
+			stroke-dashoffset: 0;
 		}
 	}
 
 	@media (prefers-reduced-motion: reduce) {
 		.blade.throw {
 			animation: none;
+			stroke-dasharray: none;
+			stroke-dashoffset: 0;
 		}
 		.pulse {
 			display: none;
