@@ -10,6 +10,7 @@ import {
 	getCoLocationAccessToken,
 	handleOwnerMcpAppProxy,
 } from "../co-location";
+import { MCP_OAUTH_CLIENT_METADATA_URL } from "../oauth-provider";
 import { type McpTokenBundle, McpTokenStore } from "../token-store";
 
 /**
@@ -220,6 +221,67 @@ describe("buildOwnerRefreshFn", () => {
 		});
 		expect(result.ok).toBe(true);
 		if (result.ok) expect(result.value.accessToken).toBe("rotated-at");
+	});
+
+	it("refreshes with the CIMD URL when the registration cache is empty and the AS supports CIMD", async () => {
+		let tokenClientId: string | null = null;
+		const base = makeFetchStub();
+		const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (
+				url.includes("/.well-known/oauth-authorization-server") ||
+				url.includes("/.well-known/openid-configuration")
+			) {
+				const meta = (await (await base(input, init)).json()) as Record<string, unknown>;
+				return Response.json({ ...meta, client_id_metadata_document_supported: true });
+			}
+			if (url.includes("/token") && init?.body) {
+				tokenClientId = new URLSearchParams(String(init.body)).get("client_id");
+			}
+			return base(input, init);
+		}) as typeof globalThis.fetch;
+		const refresh = buildOwnerRefreshFn(
+			"srv",
+			() => ownerConfig({ clientId: undefined, clientSecret: undefined }),
+			fetchFn,
+			() => null,
+		);
+		const result = await refresh({
+			accessToken: "stale",
+			refreshToken: "rt-123",
+			scopes: "read",
+			accessTokenExpiresAt: 0,
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) expect(result.value.accessToken).toBe("rotated-at");
+		expect(tokenClientId).toBe(MCP_OAUTH_CLIENT_METADATA_URL);
+	});
+
+	it("refreshes with a CIMD client_id carried on the bundle when the cache is empty", async () => {
+		let tokenClientId: string | null = null;
+		const base = makeFetchStub();
+		const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url.includes("/token") && init?.body) {
+				tokenClientId = new URLSearchParams(String(init.body)).get("client_id");
+			}
+			return base(input, init);
+		}) as typeof globalThis.fetch;
+		const refresh = buildOwnerRefreshFn(
+			"srv",
+			() => ownerConfig({ clientId: undefined, clientSecret: undefined }),
+			fetchFn,
+			() => null,
+		);
+		const result = await refresh({
+			accessToken: "stale",
+			refreshToken: "rt-123",
+			scopes: "read",
+			accessTokenExpiresAt: 0,
+			clientId: MCP_OAUTH_CLIENT_METADATA_URL,
+		});
+		expect(result.ok).toBe(true);
+		expect(tokenClientId).toBe(MCP_OAUTH_CLIENT_METADATA_URL);
 	});
 
 	it("classifies a terminal token-endpoint error as lost_grant", async () => {

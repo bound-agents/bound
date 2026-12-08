@@ -43,6 +43,15 @@ export const MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback";
 const MCP_OAUTH_CALLBACK_URL = `http://localhost:3001${MCP_OAUTH_CALLBACK_PATH}`;
 
 /**
+ * Bound's public Client ID Metadata Document (CIMD / SEP-991), hosted on the
+ * docs site from `packages/docs/public/oauth/client-metadata.json`. Used as the
+ * OAuth client_id against authorization servers that advertise
+ * `client_id_metadata_document_supported: true`.
+ */
+export const MCP_OAUTH_CLIENT_METADATA_URL =
+	"https://bound-agents.github.io/bound/oauth/client-metadata.json";
+
+/**
  * Thrown from `redirectToAuthorization` (R-MO10): the owner does not open a
  * browser, it raises a challenge and fails the call fast. The callTool wrapper
  * catches this and produces the `auth_challenge_raised` tool result.
@@ -292,6 +301,15 @@ export class McpOAuthProvider {
 
 	get redirectUrl(): string {
 		return MCP_OAUTH_CALLBACK_URL;
+	}
+
+	/**
+	 * The hosted Client ID Metadata Document (CIMD / SEP-991). The SDK's built-in
+	 * `auth()` flow uses this URL as the client_id when the AS advertises
+	 * `client_id_metadata_document_supported: true`, ahead of DCR.
+	 */
+	get clientMetadataUrl(): string {
+		return MCP_OAUTH_CLIENT_METADATA_URL;
 	}
 
 	get clientMetadata(): OAuthClientMetadata {

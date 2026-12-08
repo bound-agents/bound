@@ -15,6 +15,7 @@ import { auth, OAuthError, OAuthErrorCode } from "@modelcontextprotocol/client";
 import {
 	AuthChallengeRaisedError,
 	endpointForLog,
+	MCP_OAUTH_CLIENT_METADATA_URL,
 	McpOAuthProvider,
 	oauthLogFields,
 } from "../oauth-provider";
@@ -143,6 +144,26 @@ describe("McpOAuthProvider client identity (R-MO25)", () => {
 		const md = provider().clientMetadata;
 		expect(md.token_endpoint_auth_method).toBe("none");
 		expect(md.redirect_uris[0]).toContain("/oauth/mcp/callback");
+	});
+
+	it("exposes the hosted CIMD URL as clientMetadataUrl (SEP-991)", () => {
+		expect(provider().clientMetadataUrl).toBe(MCP_OAUTH_CLIENT_METADATA_URL);
+		expect(MCP_OAUTH_CLIENT_METADATA_URL.startsWith("https://")).toBe(true);
+	});
+
+	it("the hosted CIMD document self-identifies and matches the provider's client shape", async () => {
+		const docPath = join(import.meta.dir, "../../../../docs/public/oauth/client-metadata.json");
+		const doc = (await Bun.file(docPath).json()) as Record<string, unknown>;
+		expect(doc.client_id).toBe(MCP_OAUTH_CLIENT_METADATA_URL);
+		expect(doc.client_name).toBe("Bound");
+		expect(doc.token_endpoint_auth_method).toBe("none");
+		const redirects = doc.redirect_uris as string[];
+		expect(redirects).toContain("http://localhost:3001/oauth/mcp/callback");
+		expect(redirects).toContain("http://127.0.0.1:3001/oauth/mcp/callback");
+		// Every redirect the provider sends must be one the document registers.
+		for (const uri of provider().clientMetadata.redirect_uris) {
+			expect(redirects).toContain(String(uri));
+		}
 	});
 });
 

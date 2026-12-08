@@ -94,8 +94,10 @@ For multi-host installations, see the [System model](/bound/concepts/system-mode
 Register a remote HTTP MCP server in cluster state to connect it on every host automatically,
 without editing `mcp.json` or reloading each host. Providing a name and URL works for both
 unauthenticated endpoints and standard OAuth 2.1 servers: when a server responds with HTTP `401`,
-Bound discovers OAuth automatically and raises the shared authorization prompt. Static headers and
-OAuth credentials are sealed in the
+Bound discovers OAuth automatically and raises the shared authorization prompt. Automatic
+registration supports OAuth Client ID Metadata Documents (CIMD) and Dynamic Client Registration
+(DCR), so servers that advertise CIMD instead of DCR work with only a name and URL. Static headers
+and OAuth credentials are sealed in the
 [replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store) and
 never returned in API responses or listings.
 
@@ -167,9 +169,9 @@ automatically from a name and URL):
 }
 ```
 
-Omit `client_id` to register a public client dynamically at consent time. Set `client_secret` on
-the owning host's config for a confidential client. See the
-[`auth` block reference](/bound/reference/configuration/#mcpjs--mcpjson) for every field.
+Omit `client_id` to register a public client automatically at consent time using CIMD (when
+advertised) or DCR. Set `client_secret` on the owning host's config for a confidential client. See
+the [`auth` block reference](/bound/reference/configuration/#mcpjs--mcpjson) for every field.
 
 When a tool call reaches an unauthorized OAuth server, Bound raises a challenge and keeps the
 thread usable. Resolve a challenge in any of three ways:

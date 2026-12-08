@@ -1,0 +1,12 @@
+{
+	"client_id": "https://bound-agents.github.io/bound/oauth/client-metadata.json",
+	"client_name": "Bound",
+	"client_uri": "https://bound-agents.github.io/bound/",
+	"redirect_uris": [
+		"http://localhost:3001/oauth/mcp/callback",
+		"http://127.0.0.1:3001/oauth/mcp/callback"
+	],
+	"grant_types": ["authorization_code", "refresh_token"],
+	"response_types": ["code"],
+	"token_endpoint_auth_method": "none"
+}

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, findChallengeById, raiseChallenge } from "@bound/core";
+import { MCP_OAUTH_CLIENT_METADATA_URL } from "../oauth-provider";
 import { McpChallengeResolver, type ResolverServerConfig, unionAttemptScopes } from "../resolver";
 
 /**
@@ -30,7 +31,14 @@ const SERVER_URL = "https://mcp.example.com";
  * Returns 404 for the PRM well-known when `advertisePrm` is false so the
  * resolver falls back to the server URL as the AS seed + resource.
  */
-function makeFetchStub(opts: { advertisePrm?: boolean; registrationEndpoint?: boolean } = {}) {
+function makeFetchStub(
+	opts: {
+		advertisePrm?: boolean;
+		registrationEndpoint?: boolean;
+		cimdSupported?: boolean;
+		onRegister?: () => void;
+	} = {},
+) {
 	const advertisePrm = opts.advertisePrm ?? true;
 	return async (input: string | URL | Request): Promise<Response> => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -53,9 +61,13 @@ function makeFetchStub(opts: { advertisePrm?: boolean; registrationEndpoint?: bo
 				code_challenge_methods_supported: ["S256"],
 			};
 			if (opts.registrationEndpoint) meta.registration_endpoint = `${AS_ORIGIN}/register`;
+			if (opts.cimdSupported !== undefined) {
+				meta.client_id_metadata_document_supported = opts.cimdSupported;
+			}
 			return Response.json(meta);
 		}
 		if (url.includes("/register")) {
+			opts.onRegister?.();
 			return Response.json(
 				{
 					client_id: "dcr-generated-client",
@@ -142,6 +154,87 @@ describe("McpChallengeResolver.claim (R-MO17)", () => {
 			db,
 			() => config,
 			makeFetchStub({ registrationEndpoint: false }),
+		);
+		const result = await resolver.claim(id);
+		expect(result.ok).toBe(false);
+		if (result.ok) return;
+		expect(result.error.kind).toBe("no_registration");
+		expect(result.error.detail).toContain("neither Client ID Metadata Documents nor DCR");
+	});
+
+	it("registration ladder: CIMD URL outranks DCR when the AS supports CIMD", async () => {
+		const id = seedPendingChallenge("srv");
+		const config: ResolverServerConfig = { name: "srv", url: SERVER_URL, scopes: ["read"] };
+		let registerCalls = 0;
+		const resolver = new McpChallengeResolver(
+			db,
+			() => config,
+			makeFetchStub({
+				registrationEndpoint: true,
+				cimdSupported: true,
+				onRegister: () => {
+					registerCalls++;
+				},
+			}),
+		);
+		const result = await resolver.claim(id);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.value.clientId).toBe(MCP_OAUTH_CLIENT_METADATA_URL);
+		expect(new URL(result.value.authorizationUrl).searchParams.get("client_id")).toBe(
+			MCP_OAUTH_CLIENT_METADATA_URL,
+		);
+		expect(registerCalls).toBe(0);
+	});
+
+	it("registration ladder: config client_id outranks CIMD", async () => {
+		const id = seedPendingChallenge("srv");
+		const config: ResolverServerConfig = {
+			name: "srv",
+			url: SERVER_URL,
+			scopes: ["read"],
+			clientId: "config-client",
+		};
+		const resolver = new McpChallengeResolver(
+			db,
+			() => config,
+			makeFetchStub({ registrationEndpoint: true, cimdSupported: true }),
+		);
+		const result = await resolver.claim(id);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.value.clientId).toBe("config-client");
+	});
+
+	it("registration ladder: falls back to DCR when the AS advertises CIMD as false", async () => {
+		const id = seedPendingChallenge("srv");
+		const config: ResolverServerConfig = { name: "srv", url: SERVER_URL, scopes: ["read"] };
+		let registerCalls = 0;
+		const resolver = new McpChallengeResolver(
+			db,
+			() => config,
+			makeFetchStub({
+				registrationEndpoint: true,
+				cimdSupported: false,
+				onRegister: () => {
+					registerCalls++;
+				},
+			}),
+		);
+		const result = await resolver.claim(id);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.value.clientId).toBe("dcr-generated-client");
+		expect(registerCalls).toBe(1);
+	});
+
+	it("terminal registration error when CIMD is false and there is no DCR endpoint", async () => {
+		const id = seedPendingChallenge("srv");
+		const config: ResolverServerConfig = { name: "srv", url: SERVER_URL, scopes: ["read"] };
+		const resolver = new McpChallengeResolver(
+			db,
+			() => config,
+			makeFetchStub({ registrationEndpoint: false, cimdSupported: false }),
 		);
 		const result = await resolver.claim(id);
 		expect(result.ok).toBe(false);

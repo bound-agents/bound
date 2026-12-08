@@ -7,6 +7,7 @@ import {
 	type OAuthClientInformationMixed,
 	refreshAuthorization,
 } from "@modelcontextprotocol/client";
+import { MCP_OAUTH_CLIENT_METADATA_URL } from "./oauth-provider";
 import { extractOAuthErrorCode } from "./owner-exchange";
 import { canonicalResource } from "./resolver";
 import {
@@ -96,11 +97,20 @@ export function buildOwnerRefreshFn(
 			});
 		}
 		const cachedClientId = getRegistration?.(asMetadata.issuer)?.clientId;
+		// No config client_id: a cached CIMD/DCR registration, else the bundle's own
+		// client_id, else Bound's CIMD URL when the AS accepts it — so a
+		// CIMD-authorized server still refreshes after the registration cache clears.
+		const fallbackClientId =
+			cachedClientId ??
+			bundle.clientId ??
+			(asMetadata.client_id_metadata_document_supported === true
+				? MCP_OAUTH_CLIENT_METADATA_URL
+				: "");
 		const clientInformation: OAuthClientInformationMixed = config.clientId
 			? config.clientSecret
 				? { client_id: config.clientId, client_secret: config.clientSecret }
 				: { client_id: config.clientId }
-			: { client_id: cachedClientId ?? "" };
+			: { client_id: fallbackClientId };
 		if (!clientInformation.client_id) {
 			return err({ kind: "transient", detail: `no client_id configured for ${serverName}` });
 		}

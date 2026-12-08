@@ -48,6 +48,7 @@ export {
 export { writeHandoff } from "./mcp-auth/handoff";
 export {
 	AuthChallengeRaisedError,
+	MCP_OAUTH_CLIENT_METADATA_URL,
 	McpOAuthProvider,
 	oauthLogFields,
 } from "./mcp-auth/oauth-provider";

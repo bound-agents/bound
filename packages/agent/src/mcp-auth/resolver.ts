@@ -10,7 +10,7 @@ import {
 	registerClient,
 	startAuthorization,
 } from "@modelcontextprotocol/client";
-import { MCP_OAUTH_CALLBACK_PATH } from "./oauth-provider";
+import { MCP_OAUTH_CALLBACK_PATH, MCP_OAUTH_CLIENT_METADATA_URL } from "./oauth-provider";
 
 /**
  * Resolver-side attempt flow for an MCP OAuth challenge.
@@ -21,7 +21,8 @@ import { MCP_OAUTH_CALLBACK_PATH } from "./oauth-provider";
  * A resolver claims a `pending` challenge and, at RESOLUTION TIME (never on a
  * snapshot the row carried), performs live RFC 9728 protected-resource-metadata
  * discovery and RFC 8414 authorization-server-metadata discovery, walks the
- * registration ladder (config client_id → public-client DCR → terminal error),
+ * registration ladder (config client_id → Client ID Metadata Document → public-
+ * client DCR → terminal error),
  * mints FRESH PKCE + `state` (R-MO32), and builds the authorize URL whose
  * `redirect_uri` names the daemon web router's canonical callback (R-MO27) and
  * whose scope is the union of config ∪ row.granted ∪ demand (R-MO12b).
@@ -61,7 +62,7 @@ export interface ResolverAttempt {
 	resource: string;
 	/** The discovered authorization-server issuer (owner re-validates independently, R-MO20). */
 	issuer: string;
-	/** The registration client_id used (config or DCR result); NEVER a secret (R-MO19). */
+	/** The registration client_id used (config, CIMD URL, or DCR result); NEVER a secret (R-MO19). */
 	clientId: string;
 	/** The built authorize URL for the surface to open. */
 	authorizationUrl: string;
@@ -246,7 +247,7 @@ export class McpChallengeResolver {
 		const resource = canonicalResource(server.url, prm);
 		const scope = unionAttemptScopes(server.scopes, row.granted_scopes, row.scope_demand);
 
-		// Registration ladder (R-MO25): config client_id first, else public DCR.
+		// Registration ladder (R-MO25): config client_id, then CIMD, then public DCR.
 		const clientInformation = await this.resolveRegistration(
 			server,
 			asMetadata,
@@ -258,7 +259,7 @@ export class McpChallengeResolver {
 				ok: false,
 				error: {
 					kind: "no_registration",
-					detail: `server ${server.name} has no client_id and its AS advertises no registration_endpoint for DCR`,
+					detail: `server ${server.name} has no client_id and its AS supports neither Client ID Metadata Documents nor DCR (no registration_endpoint)`,
 				},
 			};
 		}
@@ -293,12 +294,14 @@ export class McpChallengeResolver {
 	}
 
 	/**
-	 * Registration ladder (R-MO25): a config-declared client_id wins; otherwise
-	 * register a PUBLIC client via DCR against the AS `registration_endpoint`. The
-	 * DCR result is a non-secret client_id carried in the handoff and cached by
+	 * Registration ladder (R-MO25, MCP 2026-07-28 priority order):
+	 * 1. a config-declared (pre-registered) client_id;
+	 * 2. Bound's hosted Client ID Metadata Document URL when the AS advertises
+	 *    `client_id_metadata_document_supported: true` (CIMD outranks DCR);
+	 * 3. a PUBLIC client registered via DCR against the AS `registration_endpoint`.
+	 * A CIMD or DCR client_id is non-secret, carried in the handoff, and cached by
 	 * the OWNER (R-MO19/R-MO25) — the resolver keeps no durable registration.
-	 * Returns null when neither rung applies (no config id AND no DCR endpoint):
-	 * a terminal, actionable registration gap.
+	 * Returns null when no rung applies: a terminal, actionable registration gap.
 	 */
 	private async resolveRegistration(
 		server: ResolverServerConfig,
@@ -308,6 +311,9 @@ export class McpChallengeResolver {
 	): Promise<OAuthClientInformationMixed | null> {
 		if (server.clientId) {
 			return { client_id: server.clientId };
+		}
+		if (asMetadata.client_id_metadata_document_supported === true) {
+			return { client_id: MCP_OAUTH_CLIENT_METADATA_URL };
 		}
 		if (!asMetadata.registration_endpoint) {
 			return null;

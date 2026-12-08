@@ -5,6 +5,7 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, findChallengeById, markResolved, raiseChallenge } from "@bound/core";
+import { MCP_OAUTH_CLIENT_METADATA_URL } from "../oauth-provider";
 import {
 	classifyAuthorizeError,
 	consumeHandoff,
@@ -165,6 +166,33 @@ describe("consumeHandoff exchange success (R-MO20)", () => {
 		});
 		expect(outcome.kind).toBe("resolved");
 		expect(store.getRegistration(AS_ORIGIN)).toEqual({ clientId: "dcr-client-99" });
+	});
+
+	it("exchanges a CIMD URL client_id and caches it under the validated issuer", async () => {
+		const id = seedPending("srv");
+		let tokenClientId: string | null = null;
+		const base = makeFetchStub();
+		const fetchFn = async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url.includes("/token") && init?.body) {
+				tokenClientId = new URLSearchParams(String(init.body)).get("client_id");
+			}
+			return base(input);
+		};
+		const outcome = await consumeHandoff(
+			db,
+			codeHandoff(id, { client_id: MCP_OAUTH_CLIENT_METADATA_URL }),
+			{
+				siteId: SITE,
+				store,
+				resolveConfig: () => ownerConfig({ clientId: undefined, clientSecret: undefined }),
+				fetchFn,
+			},
+		);
+		expect(outcome.kind).toBe("resolved");
+		expect(tokenClientId).toBe(MCP_OAUTH_CLIENT_METADATA_URL);
+		expect(store.getRegistration(AS_ORIGIN)).toEqual({ clientId: MCP_OAUTH_CLIENT_METADATA_URL });
+		expect(store.getBundle("srv")?.accessToken).toBe("at-123");
 	});
 });
 
