@@ -772,16 +772,22 @@ export class CredentialService {
 	 */
 	private resolveSatisfiedChallenge(local: CredentialRow, refreshedScopes: string): void {
 		try {
-			const id = challengeId(this.siteId, mcpServerNameForScope(local.scope_id));
-			const existing = findChallengeById(this.db, id);
-			if (existing?.status !== "pending") return;
+			const serverName = mcpServerNameForScope(local.scope_id);
 			const granted = new Set(refreshedScopes.split(/\s+/).filter((s) => s.length > 0));
-			const covered = existing.scope_demand
-				.split(/\s+/)
-				.filter((s) => s.length > 0)
-				.every((s) => granted.has(s));
-			if (!covered) return;
-			markResolved(this.db, existing.id, this.siteId, { grantedScopes: refreshedScopes });
+			const candidateIds = new Set([
+				challengeId(this.siteId, serverName),
+				challengeId(this.siteId, local.scope_id),
+			]);
+			for (const id of candidateIds) {
+				const existing = findChallengeById(this.db, id);
+				if (existing?.status !== "pending") continue;
+				const covered = existing.scope_demand
+					.split(/\s+/)
+					.filter((s) => s.length > 0)
+					.every((s) => granted.has(s));
+				if (!covered) continue;
+				markResolved(this.db, existing.id, this.siteId, { grantedScopes: refreshedScopes });
+			}
 		} catch (error) {
 			this.logger.error("[credentials] failed to resolve MCP challenge after refresh", {
 				credentialId: local.id,

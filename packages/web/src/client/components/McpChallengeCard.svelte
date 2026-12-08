@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { LockKeyhole } from "lucide-svelte";
 	import { client } from "../lib/bound";
+	import Btn from "./Btn.svelte";
 
 	// The web-chat consent card for pending MCP OAuth challenges (R-MO27c).
 	//
@@ -90,13 +91,16 @@
 				{/if}
 				<div class="actions">
 					{#if loopback && canResolve}
-						<button
-							type="button"
+						<Btn
+							size="sm"
+							variant="accent"
 							onclick={() => authorize(ch.challengeId)}
 							disabled={claimState[ch.challengeId] === "claiming"}
 						>
-							{claimState[ch.challengeId] === "claiming" ? "Opening…" : "Authorize"}
-						</button>
+							{#snippet children()}
+								{claimState[ch.challengeId] === "claiming" ? "Opening…" : "Authorize"}
+							{/snippet}
+						</Btn>
 					{:else}
 						<div class="cli-instruction">
 							Resolve from a local session:
@@ -121,48 +125,84 @@
 	.challenge-list {
 		display: flex;
 		flex-direction: column;
-		gap: 0.5rem;
+		gap: 8px;
+		margin-top: 12px;
 	}
 	.challenge {
-		border: 1px solid var(--line-T, #888);
-		border-radius: 6px;
-		padding: 0.75rem;
-		background: var(--surface-1, transparent);
+		border: 1px solid var(--rule-soft);
+		border-left: 3px solid var(--accent);
+		border-radius: var(--r-sm);
+		padding: 10px 12px;
+		background: var(--paper-2);
+		color: var(--ink);
+		font-family: var(--font-body);
 	}
 	header {
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
+		gap: 8px;
+		font-family: var(--font-display);
+		font-size: var(--text-sm);
 		font-weight: 600;
+		color: var(--ink);
+	}
+	.lock {
+		display: inline-flex;
+		align-items: center;
+		color: var(--accent);
 	}
 	.server {
-		font-family: var(--mono, monospace);
-		color: var(--ink-2, inherit);
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		font-weight: 500;
+		color: var(--ink-2);
+		background: var(--paper-3);
+		border: 1px solid var(--rule-soft);
+		border-radius: var(--r-sm);
+		padding: 1px 6px;
 	}
-	.scope,
+	.scope {
+		margin: 6px 0 0;
+		font-size: var(--text-sm);
+		color: var(--ink-2);
+	}
 	.failure,
 	.claim-error {
-		margin: 0.4rem 0 0;
-		font-size: 0.9em;
-	}
-	.failure,
-	.claim-error {
-		color: var(--err, #c00);
+		margin: 6px 0 0;
+		font-size: var(--text-xs);
+		color: var(--err);
 	}
 	.actions {
-		margin-top: 0.6rem;
+		margin-top: 8px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
 	}
 	.cli-instruction {
-		font-size: 0.9em;
-		color: var(--ink-3, inherit);
+		font-size: var(--text-xs);
+		color: var(--ink-3);
 	}
 	code {
-		font-family: var(--mono, monospace);
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		background: var(--paper-3);
+		color: var(--ink);
+		padding: 1px 5px;
+		border-radius: var(--r-sm);
 	}
 	.challenge-id {
-		margin-top: 0.5rem;
-		font-size: 0.8em;
-		color: var(--ink-3, #999);
-		font-family: var(--mono, monospace);
+		margin-top: 8px;
+		font-size: 11px;
+		color: var(--ink-4);
+		font-family: var(--font-mono);
+	}
+	.challenge-error {
+		margin: 8px 0 0;
+		padding: 6px 10px;
+		border-left: 3px solid var(--err);
+		border-radius: var(--r-sm);
+		background: var(--accent-wash);
+		color: var(--err);
+		font-size: var(--text-xs);
 	}
 </style>

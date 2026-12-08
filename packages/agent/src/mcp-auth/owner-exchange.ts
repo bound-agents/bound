@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { findChallengeById, markFailed, markResolved } from "@bound/core";
+import { challengeId, findChallengeById, markFailed, markResolved } from "@bound/core";
 import type { mcpAuthHandoffPayloadSchema } from "@bound/shared";
 import {
 	type AuthorizationServerMetadata,
@@ -257,6 +257,15 @@ export async function consumeHandoff(
 		const persisted = deps.store.getBundle(payload.server_name);
 		const grantedScopes = persisted?.scopes ?? scopes;
 		markResolved(db, payload.challenge_id, deps.siteId, { grantedScopes });
+		// Clean up any legacy `mcp:<serverName>` duplicate challenge row left by
+		// pre-fix `CredentialService.surfaceDemand()` before `mcp:` was stripped.
+		const legacyPrefixedId = challengeId(deps.siteId, `mcp:${payload.server_name}`);
+		if (legacyPrefixedId !== payload.challenge_id) {
+			const legacyRow = findChallengeById(db, legacyPrefixedId);
+			if (legacyRow?.status === "pending") {
+				markResolved(db, legacyRow.id, deps.siteId, { grantedScopes });
+			}
+		}
 
 		// R-MO13b: re-run connect for a server that failed connect-time auth, so
 		// the next call rides an authenticated session.

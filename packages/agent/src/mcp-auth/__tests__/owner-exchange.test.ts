@@ -194,6 +194,20 @@ describe("consumeHandoff exchange success (R-MO20)", () => {
 		expect(store.getRegistration(AS_ORIGIN)).toEqual({ clientId: MCP_OAUTH_CLIENT_METADATA_URL });
 		expect(store.getBundle("srv")?.accessToken).toBe("at-123");
 	});
+
+	it("also resolves a legacy mcp:<serverName> duplicate pending challenge on exchange", async () => {
+		const id = seedPending("srv");
+		const legacyId = seedPending("mcp:srv");
+		const outcome = await consumeHandoff(db, codeHandoff(id), {
+			siteId: SITE,
+			store,
+			resolveConfig: () => ownerConfig(),
+			fetchFn: makeFetchStub(),
+		});
+		expect(outcome.kind).toBe("resolved");
+		expect(findChallengeById(db, id)?.status).toBe("resolved");
+		expect(findChallengeById(db, legacyId)?.status).toBe("resolved");
+	});
 });
 
 describe("consumeHandoff idempotency + validation (R-MO20)", () => {
