@@ -301,7 +301,7 @@
 							{/if}
 							{#if group.members.length > 1}
 								<span class="count-pill" title={group.members.map((m) => m.id).join(", ")}
-									>{group.members.length} backends</span
+									>{group.members.length} routes</span
 								>
 							{:else}
 								<span class="id">{p.id}</span>
