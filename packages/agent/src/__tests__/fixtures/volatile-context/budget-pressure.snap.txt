@@ -65,9 +65,9 @@
 <memory key="_summary:topic-4" tier="summary" changed="true"/>
 </working-knowledge-updates>
 <live-state sources="Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.">
-<thread id="3f5e1184-c60c-54e5-9764-39efbe973c0a" title="sibling-4" messages="2" updated="2026-05-21T23:59:59.000Z" local="false"/>
 <thread id="c294e4c1-3c15-5896-9d61-d31fe3ce2b01" title="sibling-3" messages="4" updated="2026-05-21T23:59:59.000Z" local="false"/>
 <thread id="50777cb5-6d75-5280-9d9a-b8c803869883" title="sibling-2" messages="1" updated="2026-05-21T23:59:59.000Z" local="false"/>
+<thread id="45926555-c65d-55a4-b439-09c3167e4000" title="sibling-1" messages="3" updated="2026-05-21T23:59:59.000Z" local="false"/>
 <task id="a56f31a5-3fa2-5c84-8474-674377678c76" type="deploy" runs="1" last-run="2026-05-21T23:54:00.000Z" status="ran"/>
 <task id="cf187721-8d56-5a24-9658-593c95ea62e0" type="analyze" runs="1" last-run="2026-05-21T23:30:00.000Z" status="ran"/>
 <task id="690e8dbc-5fc2-5494-a117-763231b71469" type="debug" runs="1" last-run="2026-05-21T23:00:00.000Z" status="ran"/>

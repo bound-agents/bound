@@ -8,7 +8,7 @@
 	import SkillCreateModal from "../components/SkillCreateModal.svelte";
 	import SkillEditModal from "../components/SkillEditModal.svelte";
 	import { client } from "../lib/bound";
-	import { formatBytes } from "../lib/format-time";
+	import { formatBytes, formatRelativeTime } from "../lib/format-time";
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
 	import { deleteControlsFor } from "./skills-view-logic";
@@ -33,11 +33,32 @@
 
 	let actionInProgress = $state<string | null>(null);
 	let showDeleteConfirm = $state<Record<string, boolean>>({});
+	let mcpServerFilter = $state<string>("all");
+
+	const mcpServers = $derived(
+		Array.from(new Set(mcpSkills.map((s) => s.server))).sort((a, b) => a.localeCompare(b)),
+	);
+
+	const filteredMcpSkills = $derived(
+		mcpServerFilter === "all" ? mcpSkills : mcpSkills.filter((s) => s.server === mcpServerFilter),
+	);
+
+	function formatActivated(value: unknown): string {
+		if (typeof value !== "string" || !value) return "Never";
+		return formatRelativeTime(value);
+	}
 
 	const columns = [
-		{ key: "name", label: "Name", width: "200px", sortable: true },
+		{ key: "name", label: "Name", width: "240px", mono: true, sortable: true },
 		{ key: "description", label: "Description", width: "1fr" },
-		{ key: "last_activated_at", label: "Last Activated", width: "180px", sortable: true },
+		{
+			key: "last_activated_at",
+			label: "Last Activated",
+			width: "140px",
+			mono: true,
+			sortable: true,
+			format: formatActivated,
+		},
 	];
 
 	async function loadSkills(): Promise<void> {
@@ -141,7 +162,11 @@
 
 <Page {embedded}>
 	{#snippet children()}
-		<SectionHeader compact={embedded} title="Skills">
+		<SectionHeader
+			compact={embedded}
+			title="Skills"
+			subtitle={loading ? undefined : `${skills.length} local`}
+		>
 			{#snippet actions()}
 				<Btn
 					variant="primary"
@@ -182,32 +207,91 @@
 				/>
 			{/if}
 
-			<SectionHeader compact={embedded} title="MCP Skills" />
-			{#if mcpSkills.length === 0}
-				<div class="state">
-					<p>No connected MCP server serves skills.</p>
-				</div>
-			{:else}
-				<ul class="mcp-skills">
-					{#each mcpSkills as mcpSkill (mcpSkill.key)}
-						<li class:disabled={mcpSkill.disabled}>
-							<div class="mcp-skill-main">
-								<code>{mcpSkill.key}</code>
-								<span class="mode">{mcpSkill.mode}</span>
-								{#if mcpSkill.activated}<span class="mode">activated</span>{/if}
-								<span class="mcp-skill-desc">{mcpSkill.description}</span>
+			<div class="mcp-section">
+				<SectionHeader
+					compact={embedded}
+					title="MCP Skills"
+					subtitle={mcpSkills.length > 0
+						? `${filteredMcpSkills.length} of ${mcpSkills.length} from ${mcpServers.length} ${mcpServers.length === 1 ? "server" : "servers"}`
+						: undefined}
+				>
+					{#snippet actions()}
+						{#if mcpServers.length > 1}
+							<div class="server-filters" role="group" aria-label="Filter MCP skills by server">
+								<button
+									type="button"
+									class="filter-chip"
+									class:active={mcpServerFilter === "all"}
+									onclick={() => {
+										mcpServerFilter = "all";
+									}}
+								>
+									All
+								</button>
+								{#each mcpServers as server (server)}
+									<button
+										type="button"
+										class="filter-chip"
+										class:active={mcpServerFilter === server}
+										onclick={() => {
+											mcpServerFilter = server;
+										}}
+									>
+										{server}
+									</button>
+								{/each}
 							</div>
-							<Btn
-								size="sm"
-								disabled={actionInProgress === `${mcpSkill.key}:toggle`}
-								onclick={() => toggleSkill(mcpSkill.key, mcpSkill.disabled)}
-							>
-								{mcpSkill.disabled ? "Show to agent" : "Hide from agent"}
-							</Btn>
-						</li>
-					{/each}
-				</ul>
-			{/if}
+						{/if}
+					{/snippet}
+				</SectionHeader>
+				{#if mcpSkills.length === 0}
+					<div class="state">
+						<p>No connected MCP server serves skills.</p>
+					</div>
+				{:else}
+					<div class="mcp-table" role="table" aria-label="MCP skills">
+						<div class="mcp-header" role="row">
+							<span role="columnheader">Skill</span>
+							<span role="columnheader">Status</span>
+							<span role="columnheader">Description</span>
+							<span role="columnheader" class="col-action">Visibility</span>
+						</div>
+						<ul class="mcp-skills">
+							{#each filteredMcpSkills as mcpSkill (mcpSkill.key)}
+								{@const slashIdx = mcpSkill.key.indexOf("/")}
+								<li class:disabled={mcpSkill.disabled}>
+									<div class="mcp-skill-key">
+										<code
+											>{#if slashIdx > 0}<span class="mcp-server-prefix"
+													>{mcpSkill.key.slice(0, slashIdx + 1)}</span
+												>{mcpSkill.key.slice(slashIdx + 1)}{:else}{mcpSkill.key}{/if}</code
+										>
+									</div>
+									<div class="mcp-skill-badges">
+										<span class="mode-badge">{mcpSkill.mode}</span>
+										{#if mcpSkill.activated}
+											<span class="mode-badge activated">activated</span>
+										{/if}
+									</div>
+									<p class="mcp-skill-desc" title={mcpSkill.description}>
+										{mcpSkill.description}
+									</p>
+									<div class="mcp-skill-action">
+										<Btn
+											size="sm"
+											variant={mcpSkill.disabled ? "primary" : "ghost"}
+											disabled={actionInProgress === `${mcpSkill.key}:toggle`}
+											onclick={() => toggleSkill(mcpSkill.key, mcpSkill.disabled)}
+										>
+											{mcpSkill.disabled ? "Show to agent" : "Hide from agent"}
+										</Btn>
+									</div>
+								</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
+			</div>
 		{/if}
 	{/snippet}
 </Page>
@@ -402,6 +486,63 @@
 		font-size: 0.9em;
 	}
 
+	.mcp-section {
+		margin-top: 32px;
+	}
+
+	.server-filters {
+		display: inline-flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		align-items: center;
+	}
+
+	.filter-chip {
+		padding: 3px 9px;
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--ink-2);
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		cursor: pointer;
+		transition:
+			background 0.12s ease,
+			border-color 0.12s ease,
+			color 0.12s ease;
+	}
+
+	.filter-chip:hover {
+		border-color: var(--ink);
+		color: var(--ink);
+	}
+
+	.filter-chip.active {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--paper);
+	}
+
+	.mcp-table {
+		width: 100%;
+	}
+
+	.mcp-header {
+		display: grid;
+		grid-template-columns: minmax(220px, 280px) 104px minmax(0, 1fr) 136px;
+		gap: 0 16px;
+		padding: 10px 12px;
+		border-bottom: 1px solid var(--bg-surface);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+		color: var(--text-muted);
+	}
+
+	.mcp-header .col-action {
+		text-align: right;
+	}
+
 	.mcp-skills {
 		list-style: none;
 		padding: 0;
@@ -409,36 +550,104 @@
 	}
 
 	.mcp-skills li {
-		display: flex;
+		display: grid;
+		grid-template-columns: minmax(220px, 280px) 104px minmax(0, 1fr) 136px;
+		gap: 0 16px;
 		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		padding: 8px 16px;
+		padding: 11px 12px;
 		border-bottom: 1px solid var(--rule-soft);
+		transition: background 0.15s ease;
+	}
+
+	.mcp-skills li:hover {
+		background: rgba(42, 48, 68, 0.06);
 	}
 
 	.mcp-skills li.disabled {
-		color: var(--text-dim);
+		opacity: 0.62;
 	}
 
-	.mcp-skill-main {
-		display: flex;
-		align-items: baseline;
-		gap: 8px;
+	.mcp-skill-key {
 		min-width: 0;
 	}
 
-	.mcp-skill-desc {
-		overflow: hidden;
-		text-overflow: ellipsis;
+	.mcp-skill-key code {
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		line-height: 1.35;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+
+	.mcp-server-prefix {
+		color: var(--ink-3);
+	}
+
+	.mcp-skill-badges {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		align-items: center;
+	}
+
+	.mode-badge {
+		display: inline-block;
+		padding: 2px 6px;
+		font-family: var(--font-mono);
+		font-size: 10px;
+		font-weight: 600;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--ink-3);
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
 		white-space: nowrap;
 	}
 
-	.mode {
-		font-size: 11px;
-		letter-spacing: 0.08em;
-		text-transform: uppercase;
-		color: var(--text-dim);
+	.mode-badge.activated {
+		color: var(--accent);
+		border-color: var(--accent);
+		background: transparent;
+	}
+
+	.mcp-skill-desc {
+		margin: 0;
+		min-width: 0;
+		font-size: var(--text-sm);
+		line-height: 1.45;
+		color: var(--ink-2);
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
+	}
+
+	.mcp-skill-action {
+		display: flex;
+		justify-content: flex-end;
+	}
+
+	@media (max-width: 820px) {
+		.mcp-header {
+			display: none;
+		}
+		.mcp-skills li {
+			grid-template-columns: minmax(0, 1fr) auto;
+			gap: 6px 12px;
+		}
+		.mcp-skill-badges {
+			grid-column: 2;
+			grid-row: 1;
+			justify-content: flex-end;
+		}
+		.mcp-skill-desc {
+			grid-column: 1 / -1;
+		}
+		.mcp-skill-action {
+			grid-column: 1 / -1;
+			justify-content: flex-start;
+		}
 	}
 
 	.size {

@@ -155,7 +155,7 @@
 	}
 
 	.header-cell {
-		padding: 12px 8px;
+		padding: 10px 12px;
 		font-size: var(--text-xs);
 		color: var(--text-muted);
 		text-transform: uppercase;
@@ -219,18 +219,20 @@
 	}
 
 	.data-cell {
-		padding: 12px 8px;
+		padding: 11px 12px;
 		font-size: var(--text-sm);
 		color: var(--text-primary);
 		display: flex;
 		align-items: center;
 		min-height: 40px;
+		line-height: 1.45;
 		word-break: break-word;
 	}
 
 	.data-cell.mono {
 		font-family: var(--font-mono);
 		font-size: 0.85em;
+		font-variant-numeric: tabular-nums;
 	}
 
 	.expanded-row {

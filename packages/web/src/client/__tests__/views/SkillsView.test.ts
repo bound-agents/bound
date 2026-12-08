@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it } from "bun:test";
-import type { SkillResponse } from "@bound/shared";
+import type { McpSkillResponse, SkillResponse } from "@bound/shared";
 import { installDom } from "../harness/dom";
 
 // SkillsView loads skills via the BoundClient (GET /api/skills), renders them
@@ -39,8 +39,9 @@ let skills: SkillResponse[];
 beforeEach(() => {
 	skills = [
 		skill({ id: "s1", name: "alpha-skill" }),
-		skill({ id: "s2", name: "builtin-skill", is_builtin: true }),
+		skill({ id: "s2", name: "builtin-skill", is_builtin: true, last_activated_at: null }),
 	];
+	dom.route("GET", "/api/skills/mcp", () => []);
 });
 
 describe("SkillsView", () => {
@@ -222,6 +223,72 @@ describe("SkillsView", () => {
 		const body = target.querySelector("#edit-body") as HTMLTextAreaElement | null;
 		expect(body).not.toBeNull();
 		expect(body?.value).toContain("Alpha body");
+		unmount();
+	});
+
+	it("renders MCP skills in the structured grid, filters by server, and toggles visibility", async () => {
+		let mcpSkills: McpSkillResponse[] = [
+			{
+				key: "github/codebase-exploration",
+				server: "github",
+				name: "codebase-exploration",
+				description: "USE FOR: understanding an unfamiliar repository.",
+				mode: "verified",
+				activated: false,
+				disabled: false,
+			},
+			{
+				key: "github-bound/issue-authoring",
+				server: "github-bound",
+				name: "issue-authoring",
+				description: "USE FOR: filing one clear bug report or feature request.",
+				mode: "verified",
+				activated: true,
+				disabled: false,
+			},
+		];
+		dom.route("GET", "/api/skills", () => skills);
+		dom.route("GET", "/api/skills/mcp", () => mcpSkills);
+		dom.route("PUT", "/api/skills/enabled", (req) => {
+			const body = req.body as { key?: string; enabled?: boolean };
+			const enabled = body?.enabled ?? true;
+			mcpSkills = mcpSkills.map((s) => (s.key === body?.key ? { ...s, disabled: !enabled } : s));
+			return { ok: true };
+		});
+
+		const { target, unmount } = await mountView();
+		await dom.settle();
+
+		// Local table renders "Never" for skills without last_activated_at.
+		expect(target.textContent).toContain("Never");
+		// MCP skills section renders both servers and filter chips.
+		expect(target.textContent).toContain("2 of 2 from 2 servers");
+		expect(target.querySelectorAll(".mcp-skills li").length).toBe(2);
+
+		// Filter to github-bound only.
+		const ghBoundChip = Array.from(target.querySelectorAll("button.filter-chip")).find(
+			(b) => b.textContent?.trim() === "github-bound",
+		);
+		expect(ghBoundChip).not.toBeUndefined();
+		await dom.fire(ghBoundChip as Element, "click");
+		await dom.settle();
+		expect(target.querySelectorAll(".mcp-skills li").length).toBe(1);
+		expect(target.textContent).toContain("1 of 2 from 2 servers");
+
+		// Reset filter to All and hide github/codebase-exploration.
+		const allChip = Array.from(target.querySelectorAll("button.filter-chip")).find(
+			(b) => b.textContent?.trim() === "All",
+		);
+		await dom.fire(allChip as Element, "click");
+		await dom.settle();
+		const hideBtn = Array.from(target.querySelectorAll(".mcp-skill-action button")).find(
+			(b) => b.textContent?.trim() === "Hide from agent",
+		);
+		expect(hideBtn).not.toBeUndefined();
+		await dom.fire(hideBtn as Element, "click");
+		await dom.settle();
+		expect(target.textContent).toContain("Show to agent");
+
 		unmount();
 	});
 });

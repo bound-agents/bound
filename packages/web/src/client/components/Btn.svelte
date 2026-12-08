@@ -64,7 +64,10 @@
 	.btn {
 		display: inline-flex;
 		align-items: center;
+		justify-content: center;
 		gap: 6px;
+		white-space: nowrap;
+		flex-shrink: 0;
 		font-family: var(--font-display);
 		font-weight: 600;
 		letter-spacing: 0.02em;

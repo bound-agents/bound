@@ -35,6 +35,7 @@ export function listRecentThreadsWithMessages(
 				),
 			)
 			.orderBy("last_message_at", "desc")
+			.orderBy("id", "desc")
 			.limit(5)
 			.$narrowType<{ color: number }>(),
 	);
