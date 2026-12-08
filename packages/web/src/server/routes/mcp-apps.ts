@@ -255,22 +255,27 @@ function resolveAppServers(
  */
 export function createMcpAppsRoutes(
 	db: Database,
-	mcpConfig: McpConfig | null,
+	mcpConfig: McpConfig | (() => McpConfig | null) | null,
 	localSiteId: string,
 	fetchImpl: FetchImpl = fetch,
 	getAccessTokenForServer?: GetAccessTokenForServer,
 	relayMcpAppProxy?: RelayMcpAppProxy,
 ) {
 	// Only http servers are proxyable from a browser; index this host's own by name.
-	const httpServersByName = new Map(
-		(mcpConfig?.servers ?? [])
-			.filter((s): s is Extract<typeof s, { transport: "http" }> => s.transport === "http")
-			.map((s) => [s.name, s]),
-	);
+	// A getter is read per request so cluster-registered servers (#492) added after
+	// boot proxy immediately, without a restart.
+	const httpServersByName = () => {
+		const cfg = typeof mcpConfig === "function" ? mcpConfig() : mcpConfig;
+		return new Map(
+			(cfg?.servers ?? [])
+				.filter((s): s is Extract<typeof s, { transport: "http" }> => s.transport === "http")
+				.map((s) => [s.name, s]),
+		);
+	};
 	const app = new Hono()
 
 		.get("/", (c) => {
-			const servers = resolveAppServers(db, localSiteId, new Set(httpServersByName.keys())).map(
+			const servers = resolveAppServers(db, localSiteId, new Set(httpServersByName().keys())).map(
 				(s) => ({
 					name: s.name,
 					transport: "http" as const,
@@ -296,7 +301,7 @@ export function createMcpAppsRoutes(
 				// credential at this edge. Only a server in THIS host's local config is
 				// directly fetchable — a browser-supplied `(site, name)` naming a server
 				// this host does not configure is rejected before any fetch.
-				const server = httpServersByName.get(name);
+				const server = httpServersByName().get(name);
 				if (!server) {
 					return c.json({ error: `Unknown MCP App server: ${site}/${name}` }, 404);
 				}

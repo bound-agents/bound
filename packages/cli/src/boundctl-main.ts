@@ -30,6 +30,7 @@ import {
 import { runDrain } from "./commands/drain.js";
 import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
 import { runKeygen, runPubkey } from "./commands/keygen.js";
+import { mcpAdd, mcpList, mcpRemove, mcpUpdate } from "./commands/mcp.js";
 import {
 	runMemoryForget,
 	runMemoryGet,
@@ -108,6 +109,10 @@ COMMANDS:
   credential set-owner <id> <host>  Reassign an oauth_bundle's refresh owner
   credential rotate-key      Mint a new vault key and re-seal every credential
   credential prune-keys      Prune retired vault keys (--key-id <id>)
+  mcp list                   List cluster-registered remote MCP servers (never secrets)
+  mcp add <name>             Register a remote MCP server (--url, --headers-stdin, --oauth, ...)
+  mcp update <name>          Update a cluster-registered remote MCP server
+  mcp remove <name>          Remove a cluster-registered remote MCP server and its credentials
   memory list                List memory entries (--tier, --prefix, --search, --agent)
   memory search <text>       Search memory keys and values
   memory get <key>           Show an entry's value, metadata, and edges
@@ -306,6 +311,7 @@ const FAMILY_USAGE = {
 	config: "Usage: boundctl config reload <target>",
 	skill: "Usage: boundctl skill {list|view|delete|import}",
 	credential: "Usage: boundctl credential {list|set|delete|set-owner|rotate-key|prune-keys}",
+	mcp: "Usage: boundctl mcp {list|add|update|remove}",
 	memory: "Usage: boundctl memory {list|search|get|set|tier|forget}",
 	webhook:
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
@@ -1442,6 +1448,94 @@ const credentialRoutes = buildRouteMap({
 	},
 });
 
+const mcpWriteFlags = {
+	serverUrl: stringFlag("Remote MCP server URL (http transport)", "url"),
+	allowTools: stringFlag("Comma-separated tools to expose", "tools"),
+	confirm: stringFlag("Comma-separated tools that need confirmation", "tools"),
+	headersStdin: booleanFlag("Read a JSON object of static headers from stdin (sealed)"),
+	oauth: booleanFlag("Authorize with OAuth 2.1"),
+	scopes: stringFlag("OAuth scopes (comma- or space-separated)", "scopes"),
+	clientId: stringFlag("Pre-registered OAuth client id", "id"),
+	clientSecretStdin: booleanFlag("Read the OAuth client secret from stdin (sealed)"),
+	url: stringFlag("Local bound web URL (default http://localhost:3001)", "daemon-url"),
+} as const;
+
+interface McpWriteFlags {
+	serverUrl?: string;
+	allowTools?: string;
+	confirm?: string;
+	headersStdin: boolean;
+	oauth: boolean;
+	scopes?: string;
+	clientId?: string;
+	clientSecretStdin: boolean;
+	url?: string;
+}
+
+const mcpRoutes = buildRouteMap({
+	docs: { brief: "Manage cluster-registered remote MCP servers", hideRoute: HIDE_UNKNOWN },
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		list: buildCommand({
+			docs: { brief: "List cluster-registered remote MCP servers (never secret values)" },
+			parameters: { flags: { url: credentialUrlFlag } },
+			async func(this: CliContext, flags: { url?: string }) {
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "mcp list", () => mcpList(flags, out)));
+			},
+		}),
+		add: buildCommand({
+			docs: { brief: "Register a remote MCP server for the whole cluster" },
+			parameters: {
+				flags: mcpWriteFlags,
+				positional: optionalPositional("name", "Server name"),
+			},
+			async func(this: CliContext, flags: McpWriteFlags, name?: string) {
+				if (!name) {
+					this.io.error("Error: Usage: boundctl mcp add <name> --server-url <url> [flags]");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "mcp add", () => mcpAdd(name, flags, {}, out)));
+			},
+		}),
+		update: buildCommand({
+			docs: { brief: "Update a cluster-registered remote MCP server" },
+			parameters: {
+				flags: mcpWriteFlags,
+				positional: optionalPositional("name", "Server name"),
+			},
+			async func(this: CliContext, flags: McpWriteFlags, name?: string) {
+				if (!name) {
+					this.io.error("Error: Usage: boundctl mcp update <name> [flags]");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "mcp update", () => mcpUpdate(name, flags, {}, out)));
+			},
+		}),
+		remove: buildCommand({
+			docs: { brief: "Remove a cluster-registered remote MCP server and its credentials" },
+			parameters: {
+				flags: { url: credentialUrlFlag },
+				positional: optionalPositional("name", "Server name"),
+			},
+			async func(this: CliContext, flags: { url?: string }, name?: string) {
+				if (!name) {
+					this.io.error("Error: Usage: boundctl mcp remove <name>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(this, await guarded(this.io, "mcp remove", () => mcpRemove(name, flags, out)));
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({}, (io, input) => {
+			io.error(`Error: unknown mcp subcommand '${input}'.`);
+			io.error(FAMILY_USAGE.mcp);
+		}),
+	},
+});
+
 const app = buildApplication<CliContext>(
 	buildRouteMap({
 		docs: { brief: "Bound orchestrator management CLI" },
@@ -1463,6 +1557,7 @@ const app = buildApplication<CliContext>(
 			pubkey: pubkeyCommand,
 			skill: skillRoutes,
 			credential: credentialRoutes,
+			mcp: mcpRoutes,
 			memory: memoryRoutes,
 			webhook: webhookRoutes,
 			check: checkRoutes,

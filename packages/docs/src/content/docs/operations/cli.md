@@ -319,7 +319,7 @@ Checks run in seven groups:
 | `daemon` | Liveness of the PID in `bound.pid`, reachability of `<url>/api/status`, launchd or `systemd --user` service status, and version match between the installed binary and the running daemon |
 | `models` | OAuth token stores (`chatgpt-oauth`, `github-copilot`), non-empty API keys, reachability of local backend URLs such as Ollama, and local model readiness reported by the running daemon |
 | `sync` | Hub or spoke role, ML-DSA-87 keys in `keyring`, matching hub entry, `host.psk` or `psk.json`, configured vs. booted crypto suite, and peer sync freshness and errors |
-| `mcp` | Configured MCP servers vs. connected servers on a running daemon, pending MCP OAuth challenges, and configured platform connectors |
+| `mcp` | Host-local and cluster-registered MCP servers vs. connected servers on a running daemon, malformed cluster remote MCP registrations, pending MCP OAuth challenges, and configured platform connectors |
 | `sandbox` | WebAssembly JSPI (`unkernel`) support for `bms_bash` and host write-confinement readiness for `boundless` (`sandbox-exec` on macOS, `bwrap` and user namespaces on Linux, `bound-lowbox.exe check-host` on Windows) |
 
 Each check reports `pass`, `warn`, `fail`, or `skip`, and non-passing checks include a suggested
@@ -619,6 +619,50 @@ boundctl credential prune-keys
 
 See [Replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store)
 for how encryption, key custody, and OAuth refresh ownership work across hosts.
+
+### Manage remote MCP servers
+
+```text
+boundctl mcp list [--url URL]
+boundctl mcp add NAME --server-url SERVER_URL [OPTIONS] [--url URL]
+boundctl mcp update NAME [OPTIONS] [--url URL]
+boundctl mcp remove NAME [--url URL]
+```
+
+These commands manage cluster-registered remote HTTP MCP servers through the running daemon's web
+API (`--url`, default `http://localhost:3001`), replicating changes to every host. Static headers
+and OAuth client secrets are write-only and sealed in the replicated credential store.
+
+| Command | Effect |
+| --- | --- |
+| `list` | Print each cluster-registered remote MCP server's name, authentication mode, URL, tool filters, and OAuth scopes. Secret values are never printed. |
+| `add` | Register a new remote HTTP MCP server across the cluster. Requires `--server-url`. |
+| `update` | Update an existing cluster-registered server, preserving omitted fields and existing sealed credentials. |
+| `remove` | Remove the server registration and delete its stored credentials across the cluster. |
+
+Options for `add` and `update`:
+
+| Flag | Purpose |
+| --- | --- |
+| `--server-url URL` | Remote MCP endpoint URL (`http` transport; required for `add`) |
+| `--allow-tools TOOLS` | Comma-separated tools to expose |
+| `--confirm TOOLS` | Comma-separated tools that require confirmation |
+| `--headers-stdin` | Read a JSON object of static headers from standard input and seal it |
+| `--oauth` | Authorize with OAuth 2.1 |
+| `--scopes SCOPES` | Comma- or space-separated OAuth scopes |
+| `--client-id ID` | Pre-registered OAuth client ID |
+| `--client-secret-stdin` | Read the OAuth client secret from standard input and seal it (requires `--client-id`; cannot be combined with `--headers-stdin`) |
+
+```bash
+boundctl mcp add docs --server-url https://mcp.example.com/mcp
+printf '{"Authorization":"Bearer example-token"}' | boundctl mcp add api --server-url https://api.example.com/mcp --headers-stdin
+boundctl mcp add acme --server-url https://mcp.acme.com/mcp --oauth --scopes "read write"
+boundctl mcp list
+boundctl mcp remove docs
+```
+
+See [Register a remote server cluster-wide](/bound/integrations/mcp-servers/#register-a-remote-server-cluster-wide)
+for web UI steps, OAuth sharing, and host-local precedence.
 
 ### Manage memory
 

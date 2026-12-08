@@ -17,6 +17,8 @@
  */
 
 import {
+	ClusterAwareMcpTokenStore,
+	type ClusterMcpCredentialCustody,
 	type CoLocationServerConfig,
 	type CoLocationTokenResult,
 	consumeHandoff,
@@ -27,6 +29,7 @@ import {
 	type MCPServerConfig,
 	McpChallengeResolver,
 	McpOAuthProvider,
+	type McpTokenCustody,
 	McpTokenStore,
 	type OwnerServerConfig,
 	RaiseDebouncer,
@@ -40,7 +43,9 @@ import {
 	type ChallengeDemand,
 	findChallengeById,
 	findChallengesByServerName,
+	getClusterRemoteMcpServer,
 } from "@bound/core";
+import type { McpConfig } from "@bound/shared";
 import type { OauthMcpResolverBridge } from "@bound/web";
 
 /** The oauth-relevant slice of an http MCP server, extracted from `MCPServerConfig`. */
@@ -59,8 +64,12 @@ interface OauthServerEntry {
  * consumer, R-MO19/R-MO20). Null when no http server declares an `auth` block.
  */
 export interface McpOAuthWiring {
-	/** Shared per-host token store (single serialized writer, R-MO22). */
-	store: McpTokenStore;
+	/**
+	 * Shared token custody. Local `mcp.json` servers use the per-host file
+	 * (single serialized writer, R-MO22); cluster-registered servers dispatch to
+	 * the replicated credential store (`mcp:<name>:oauth`, R-CS15/R-CS24).
+	 */
+	store: McpTokenCustody;
 	/**
 	 * Build the v2 `OAuthClientProvider` for one oauth-configured server (R-MO2).
 	 * The connect site assigns the returned provider to `serverConfig.authProvider`.
@@ -100,19 +109,28 @@ export interface McpOAuthWiring {
 	): Promise<{ status: number; headers: Record<string, string>; body_base64: string }>;
 }
 
-/** Read the oauth-configured http servers out of the live MCP config. */
-function oauthServers(appContext: AppContext): Map<string, OauthServerEntry> {
-	const out = new Map<string, OauthServerEntry>();
-	const mcpResult = appContext.optionalConfig.mcp;
-	if (!mcpResult?.ok) return out;
-	const cfg = mcpResult.value as {
-		servers: Array<{
-			name: string;
-			transport: string;
-			url?: string;
-			auth?: { type: "oauth"; scopes?: string[]; client_id?: string; client_secret?: string };
-		}>;
+/** The live MCP config source: the merged effective config (local `mcp.json` + cluster). */
+export type McpConfigSource = () => McpConfig | null;
+
+/** Default source: this host's local `mcp.json` only. */
+function localMcpConfigSource(appContext: AppContext): McpConfigSource {
+	return () => {
+		const mcpResult = appContext.optionalConfig.mcp;
+		return mcpResult?.ok ? (mcpResult.value as McpConfig) : null;
 	};
+}
+
+/** Names this host declares in its own `mcp.json` (they shadow cluster registrations). */
+function localMcpServerNames(appContext: AppContext): Set<string> {
+	const cfg = localMcpConfigSource(appContext)();
+	return new Set(cfg?.servers.map((s) => s.name) ?? []);
+}
+
+/** Read the oauth-configured http servers out of the live MCP config. */
+function oauthServers(getMcpConfig: McpConfigSource): Map<string, OauthServerEntry> {
+	const out = new Map<string, OauthServerEntry>();
+	const cfg = getMcpConfig();
+	if (!cfg) return out;
 	for (const s of cfg.servers) {
 		if (s.transport !== "http" || !s.auth || s.auth.type !== "oauth" || !s.url) continue;
 		out.set(s.name, {
@@ -127,8 +145,10 @@ function oauthServers(appContext: AppContext): Map<string, OauthServerEntry> {
 }
 
 /**
- * Construct the MCP OAuth runtime wiring, or null when no oauth-configured http
- * server exists (so the whole feature stays inert on hosts that don't use it).
+ * Construct the MCP OAuth runtime wiring. Always on: cluster-registered remote
+ * MCP servers (#492) can declare OAuth after boot, so the wiring cannot be
+ * skipped when the boot-time config has no oauth server. Every lookup reads the
+ * live config through `getMcpConfig`.
  *
  * `configDir` locates `config/mcp-auth.json` beside `mcp.json` (R-MO5).
  * `reconnect` re-runs MCP connect for a server that resolved connect-time auth
@@ -136,6 +156,10 @@ function oauthServers(appContext: AppContext): Map<string, OauthServerEntry> {
  * `webPort` is the daemon's loopback callback port (R-MO27); injected for tests.
  * `fetchFn` is the HTTP client the resolver uses for live discovery/DCR at claim
  * time; defaults to `globalThis.fetch` and is injected for tests.
+ * `getMcpConfig` is the live effective MCP config; defaults to local `mcp.json`.
+ * `getCredentialService` is the replicated credential store (#493), read per
+ * call because it is constructed after MCP wiring at startup; cluster-registered
+ * OAuth servers keep their token bundle there instead of `mcp-auth.json`.
  */
 export function createMcpOAuthWiring(
 	appContext: AppContext,
@@ -143,11 +167,23 @@ export function createMcpOAuthWiring(
 	reconnect: (serverName: string) => Promise<void> | void,
 	webPort = 3001,
 	fetchFn: typeof fetch = globalThis.fetch,
-): McpOAuthWiring | null {
-	if (oauthServers(appContext).size === 0) return null;
-
+	getMcpConfig: McpConfigSource = localMcpConfigSource(appContext),
+	getCredentialService: () => ClusterMcpCredentialCustody | null = () => null,
+): McpOAuthWiring {
 	const { db, siteId, logger } = appContext;
-	const store = new McpTokenStore(defaultMcpAuthPath(configDir));
+	// A server is cluster-custodied when it is registered in cluster_config and
+	// not shadowed by this host's own mcp.json entry of the same name.
+	const isClusterServer = (name: string): boolean =>
+		!localMcpServerNames(appContext).has(name) && getClusterRemoteMcpServer(db, name) !== null;
+	const store = new ClusterAwareMcpTokenStore({
+		db,
+		siteId,
+		local: new McpTokenStore(defaultMcpAuthPath(configDir)),
+		getCredentialService,
+		isClusterServer,
+		clientSecretRef: (name) =>
+			getClusterRemoteMcpServer(db, name)?.server.auth?.client_secret_credential_id,
+	});
 	const debouncer = new RaiseDebouncer();
 
 	const providerFor = (server: MCPServerConfig): McpOAuthProvider | null => {
@@ -169,21 +205,22 @@ export function createMcpOAuthWiring(
 				clientId: server.auth.client_id,
 				clientSecret: server.auth.client_secret,
 			},
-			// The owning site of a locally-configured server is THIS host (R-MO6):
-			// the config lives here, so this host is the challenge's owner.
-			siteId,
+			// The owning site of a locally-configured server is THIS host (R-MO6);
+			// a cluster-registered server is owned by its bundle's refresh_owner
+			// (default hub, R-CS15) so the cluster raises one shared challenge.
+			() => store.owningSiteFor(server.name),
 			debouncer,
 			// Invalidation WARNs name the server, scope, and OAuth cause (#318).
 			logger,
 		);
 	};
 
-	// Read live OAuth server config from `appContext.optionalConfig.mcp` on every
-	// lookup rather than capturing the startup snapshot, so servers added or
-	// edited via SIGHUP hot-reload are immediately claimable and exchangeable
-	// without a daemon restart.
+	// Read live OAuth server config on every lookup rather than capturing the
+	// startup snapshot, so servers added or edited via SIGHUP hot-reload or a
+	// cluster registration are immediately claimable and exchangeable without a
+	// daemon restart.
 	const resolveResolverConfig = (serverName: string): ResolverServerConfig | null => {
-		const s = oauthServers(appContext).get(serverName);
+		const s = oauthServers(getMcpConfig).get(serverName);
 		if (!s) return null;
 		return { name: s.name, url: s.url, scopes: s.scopes, clientId: s.clientId };
 	};
@@ -192,7 +229,7 @@ export function createMcpOAuthWiring(
 	// The owner reads its own live config (url + client credentials it holds, R-MO4)
 	// to perform the code-for-token exchange (R-MO20).
 	const resolveOwnerConfig = (serverName: string): OwnerServerConfig | null => {
-		const s = oauthServers(appContext).get(serverName);
+		const s = oauthServers(getMcpConfig).get(serverName);
 		if (!s) return null;
 		return {
 			name: s.name,
@@ -305,7 +342,7 @@ export function createMcpOAuthWiring(
 
 		// No existing challenge. Raise one if this host locally oauth-configures the
 		// server (pre-authorization), else send the operator to the config.
-		const entry = oauthServers(appContext).get(serverName);
+		const entry = oauthServers(getMcpConfig).get(serverName);
 		if (!entry) {
 			return {
 				ok: false,
@@ -314,7 +351,7 @@ export function createMcpOAuthWiring(
 		}
 		const demand: ChallengeDemand = {
 			serverName: entry.name,
-			owningSiteId: siteId,
+			owningSiteId: store.owningSiteFor(entry.name),
 			serverUrl: entry.url,
 			scopeDemand: entry.scopes?.join(" ") ?? "",
 			grantedScopes: "",

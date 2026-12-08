@@ -1,8 +1,15 @@
 import type { Database } from "bun:sqlite";
+import { listClusterRemoteMcpServers } from "@bound/core";
 import { Hono } from "hono";
+import { createMcpRemoteRoutes, type McpRemoteRoutesDeps } from "./mcp-remote";
 
-export function createMcpRoutes(db: Database) {
+export function createMcpRoutes(
+	db: Database,
+	remote: McpRemoteRoutesDeps = { siteId: "", credentialService: null },
+) {
 	const app = new Hono()
+		// Cluster-registered remote MCP servers (#492), web router only.
+		.route("/remote", createMcpRemoteRoutes(db, remote))
 
 		/**
 		 * Cluster-wide MCP capability inventory, read from the synced `hosts`
@@ -260,7 +267,29 @@ export function createMcpRoutes(db: Database) {
 						};
 					});
 
-				return c.json({ servers });
+				// Cluster-registered servers appear even before any host connects
+				// them; every entry names its source (#492).
+				const clusterNames = new Set(
+					listClusterRemoteMcpServers(db).map((entry) => entry.server.name),
+				);
+				const listed = new Set(servers.map((server) => server.name));
+				const annotated = [
+					...servers.map((server) => ({
+						...server,
+						source: clusterNames.has(server.name) ? ("cluster" as const) : ("local" as const),
+					})),
+					...[...clusterNames]
+						.filter((name) => !listed.has(name))
+						.map((name) => ({
+							name,
+							hosts: [],
+							tools: [],
+							divergence: [],
+							source: "cluster" as const,
+						})),
+				].sort((a, b) => a.name.localeCompare(b.name));
+
+				return c.json({ servers: annotated });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json({ error: "Failed to list MCP servers", details: message }, 500);

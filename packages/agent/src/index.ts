@@ -35,6 +35,11 @@ export * from "./credentials/index.js";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
 export { extractInboundTurnContext, HandleMessageTracker } from "./handle-message-tracker";
 export {
+	ClusterAwareMcpTokenStore,
+	type ClusterAwareMcpTokenStoreOptions,
+	type ClusterMcpCredentialCustody,
+} from "./mcp-auth/cluster-token-store";
+export {
 	type CoLocationServerConfig,
 	type CoLocationTokenResult,
 	getCoLocationAccessToken,
@@ -57,7 +62,7 @@ export {
 	type ResolverAttempt,
 	type ResolverServerConfig,
 } from "./mcp-auth/resolver";
-export { defaultMcpAuthPath, McpTokenStore } from "./mcp-auth/token-store";
+export { defaultMcpAuthPath, type McpTokenCustody, McpTokenStore } from "./mcp-auth/token-store";
 export { upsertWaiter } from "./mcp-auth/waiters";
 export { reconcileWaitersOnBoot, wakeWaitersForChallenge } from "./mcp-auth/wake";
 export {

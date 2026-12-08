@@ -67,10 +67,12 @@ async function mountView(
 		>;
 		loopback?: boolean;
 		canResolve?: boolean;
+		remote?: unknown[];
 	} = {},
 ) {
 	dom = installDom();
 	dom.route("GET", "/api/mcp/servers", () => ({ servers }));
+	dom.route("GET", "/api/mcp/remote", () => ({ servers: challenges.remote ?? [] }));
 	dom.route("GET", "/api/mcp-challenges/by-server", () => ({
 		servers: challenges.servers ?? {},
 		loopback: challenges.loopback ?? false,
@@ -442,5 +444,92 @@ describe("McpServersView", () => {
 		await dom?.fire(target.querySelector("button.server-row") as Element, "click");
 		expect(target.textContent).toContain("The last authorization attempt failed");
 		expect(target.textContent).toContain("token exchange rejected");
+	});
+});
+
+describe("McpServersView cluster registrations (#492)", () => {
+	it("shows a cluster badge and lists registrations without plaintext secrets", async () => {
+		const { target } = await mountView(
+			[server({ name: "linear", source: "cluster" } as McpServer)],
+			{
+				remote: [
+					{
+						name: "linear",
+						transport: "http",
+						url: "https://mcp.linear.app/mcp",
+						has_headers: true,
+						has_client_secret: false,
+						modified_at: "2026-12-08T00:00:00.000Z",
+					},
+				],
+			},
+		);
+		expect(target.querySelector(".cluster-badge")?.textContent).toContain("cluster");
+		expect(target.textContent).toContain("https://mcp.linear.app/mcp");
+		expect(target.textContent).toContain("static headers");
+	});
+
+	it("registers a server with sealed static headers through PUT /api/mcp/remote/:name", async () => {
+		dom = installDom();
+		dom.route("GET", "/api/mcp/servers", () => ({ servers: [] }));
+		dom.route("GET", "/api/mcp/remote", () => ({ servers: [] }));
+		dom.route("GET", "/api/mcp-challenges/by-server", () => ({
+			servers: {},
+			loopback: false,
+			canResolve: false,
+		}));
+		dom.route("PUT", "/api/mcp/remote/sentry", () => ({
+			server: {
+				name: "sentry",
+				transport: "http",
+				url: "https://mcp.sentry.dev/mcp",
+				has_headers: true,
+				has_client_secret: false,
+				modified_at: "2026-12-08T00:00:00.000Z",
+			},
+		}));
+		const Component = (await import("../../views/McpServersView.svelte")).default;
+		const { target } = await dom.mount(Component, {});
+		await dom.settle();
+
+		const add = [...target.querySelectorAll("button")].find((b) =>
+			b.textContent?.includes("Add server"),
+		);
+		await dom.fire(add as Element, "click");
+		await dom.type(target.querySelector('input[name="name"]') as Element, "sentry");
+		await dom.type(
+			target.querySelector('input[name="url"]') as Element,
+			"https://mcp.sentry.dev/mcp",
+		);
+		await dom.type(target.querySelector('select[name="authMode"]') as Element, "headers");
+		await dom.type(
+			target.querySelector('textarea[name="headers"]') as Element,
+			'{"Authorization":"Bearer t0k"}',
+		);
+		await dom.fire(target.querySelector("form.remote-form") as Element, "submit");
+
+		const put = dom.requests.find((r) => r.method === "PUT");
+		expect(put?.path).toBe("/api/mcp/remote/sentry");
+		expect(put?.body).toEqual({
+			transport: "http",
+			url: "https://mcp.sentry.dev/mcp",
+			headers: { Authorization: "Bearer t0k" },
+		});
+		expect(target.textContent).not.toContain("t0k");
+	});
+
+	it("rejects malformed header JSON before sending anything", async () => {
+		const { target } = await mountView([]);
+		const add = [...target.querySelectorAll("button")].find((b) =>
+			b.textContent?.includes("Add server"),
+		);
+		await dom?.fire(add as Element, "click");
+		await dom?.type(target.querySelector('input[name="name"]') as Element, "x");
+		await dom?.type(target.querySelector('input[name="url"]') as Element, "https://x.test/mcp");
+		await dom?.type(target.querySelector('select[name="authMode"]') as Element, "headers");
+		await dom?.type(target.querySelector('textarea[name="headers"]') as Element, "not json");
+		await dom?.fire(target.querySelector("form.remote-form") as Element, "submit");
+		expect(target.textContent).toContain("Headers must be a JSON object");
+		expect(dom?.requests.some((r) => r.method === "PUT")).toBe(false);
 	});
 });

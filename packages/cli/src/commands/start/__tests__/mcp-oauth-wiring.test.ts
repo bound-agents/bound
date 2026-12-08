@@ -1,13 +1,23 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CredentialService } from "@bound/agent";
 import {
 	type AppContext,
 	applySchema,
+	emptyVaultKeyRing,
 	findChallengeByServer,
+	findCredentialById,
 	type McpAuthChallenge,
+	mintVaultKey,
 	raiseChallenge,
+	upsertClusterRemoteMcpServer,
+	VaultKeyRingManager,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { createMcpOAuthWiring } from "../mcp-oauth-wiring";
 
 /**
@@ -317,15 +327,35 @@ describe("createMcpOAuthWiring — provider, co-location, and forwardOutcome", (
 		return wiring;
 	}
 
-	it("returns null wiring when no http server declares an oauth auth block", () => {
+	it("stays wired when no http server declares an oauth auth block, reading the live source", () => {
+		let servers: unknown[] = [];
 		const wiring = createMcpOAuthWiring(
 			appContextWith([{ name: "plain", transport: "stdio", command: "x" }]),
 			"config",
 			() => {},
 			3001,
 			makeFetchStub(),
+			() => ({ servers }) as never,
 		);
-		expect(wiring).toBeNull();
+		expect(wiring).not.toBeNull();
+		expect(wiring.bridge.attemptForState("missing")).toBeNull();
+		// A cluster-registered oauth server appearing after boot is resolvable at once.
+		servers = [oauthServer("late")];
+		const before = findChallengeByServer(db, SITE, "late");
+		expect(before).toBeNull();
+	});
+
+	it("claims a server that only exists in the dynamic config source", async () => {
+		const wiring = createMcpOAuthWiring(
+			appContextWith([]),
+			"config",
+			() => {},
+			3001,
+			makeFetchStub(),
+			() => ({ servers: [oauthServer("cluster-oauth")] }) as never,
+		);
+		const result = await wiring.bridge.claimForLogin({ serverName: "cluster-oauth" });
+		expect(result.ok).toBe(true);
 	});
 
 	it("providerFor builds a provider for an oauth http server and null otherwise", () => {
@@ -406,5 +436,123 @@ describe("createMcpOAuthWiring — provider, co-location, and forwardOutcome", (
 
 		// The attempt was discarded — a second lookup for the same state returns null.
 		expect(wiring.bridge.attemptForState(state as string)).toBeNull();
+	});
+});
+
+describe("createMcpOAuthWiring — cluster-registered token custody (#492, R-CS15/R-CS24)", () => {
+	let tmp: string;
+	beforeEach(() => {
+		tmp = mkdtempSync(join(tmpdir(), "mcp-oauth-wiring-cluster-"));
+	});
+	afterEach(() => {
+		cleanupTmpDirSync(tmp);
+	});
+
+	function service(): CredentialService {
+		return new CredentialService({
+			db,
+			siteId: SITE,
+			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+			vaultKeyRing: new VaultKeyRingManager(
+				join(tmp, "vault.key"),
+				mintVaultKey(emptyVaultKeyRing()).ring,
+			),
+			isHub: false,
+			hubSiteId: () => OTHER_SITE,
+			isCatchUpComplete: () => true,
+		});
+	}
+
+	const tokenBundle = (accessToken: string) => ({
+		accessToken,
+		refreshToken: "rt",
+		scopes: "read",
+		accessTokenExpiresAt: Date.now() + 3_600_000,
+		tokenEndpoint: `${AS_ORIGIN}/token`,
+		clientId: "cfg-client",
+	});
+
+	it("routes a cluster server's bundle to mcp:<name>:oauth and a local server's to mcp-auth.json", async () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{
+				name: "linear",
+				transport: "http",
+				url: SERVER_URL,
+				auth: { type: "oauth", client_id: "cfg-client" },
+			},
+			SITE,
+		);
+		const svc = service();
+		const wiring = createMcpOAuthWiring(
+			appContextWith([oauthServer("sentry")]),
+			tmp,
+			() => {},
+			3001,
+			makeFetchStub(),
+			() => ({ servers: [oauthServer("sentry"), oauthServer("linear")] }) as never,
+			() => svc,
+		);
+
+		await wiring.store.saveBundle("linear", tokenBundle("at-cluster"));
+		await wiring.store.saveBundle("sentry", tokenBundle("at-local"));
+
+		const authFile = readFileSync(join(tmp, "mcp-auth.json"), "utf8");
+		expect(authFile).toContain("at-local");
+		expect(authFile).not.toContain("at-cluster");
+		const opened = svc.getDecryptedCredential("mcp:linear:oauth");
+		expect(opened.ok && opened.value.kind === "oauth_bundle" && opened.value.access_token).toBe(
+			"at-cluster",
+		);
+		expect(findCredentialById(db, "mcp:sentry:oauth")).toBeNull();
+		expect((await wiring.getAccessTokenForServer("linear")).ok).toBe(true);
+	});
+
+	it("raises a cluster server's pre-auth challenge under the shared owner, not this host", async () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{
+				name: "linear",
+				transport: "http",
+				url: SERVER_URL,
+				auth: { type: "oauth", client_id: "cfg-client" },
+			},
+			SITE,
+		);
+		const svc = service();
+		const wiring = createMcpOAuthWiring(
+			appContextWith([]),
+			tmp,
+			() => {},
+			3001,
+			makeFetchStub(),
+			() => ({ servers: [oauthServer("linear")] }) as never,
+			() => svc,
+		);
+		const result = await wiring.bridge.claimForLogin({ serverName: "linear" });
+		expect(result.ok).toBe(true);
+		expect(findChallengeByServer(db, OTHER_SITE, "linear")).not.toBeNull();
+		expect(findChallengeByServer(db, SITE, "linear")).toBeNull();
+	});
+
+	it("keeps a local mcp.json entry that shadows a cluster registration on the file store", async () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "sentry", transport: "http", url: SERVER_URL, auth: { type: "oauth" } },
+			SITE,
+		);
+		const svc = service();
+		const wiring = createMcpOAuthWiring(
+			appContextWith([oauthServer("sentry")]),
+			tmp,
+			() => {},
+			3001,
+			makeFetchStub(),
+			() => ({ servers: [oauthServer("sentry")] }) as never,
+			() => svc,
+		);
+		await wiring.store.saveBundle("sentry", tokenBundle("at-shadow"));
+		expect(readFileSync(join(tmp, "mcp-auth.json"), "utf8")).toContain("at-shadow");
+		expect(findCredentialById(db, "mcp:sentry:oauth")).toBeNull();
 	});
 });

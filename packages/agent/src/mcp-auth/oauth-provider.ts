@@ -14,7 +14,7 @@ import {
 	type RaiseOutcome,
 	raiseAuthChallenge,
 } from "./raise";
-import type { McpTokenBundle, McpTokenStore } from "./token-store";
+import type { McpTokenBundle, McpTokenCustody } from "./token-store";
 
 /**
  * Owner-side v2 `OAuthClientProvider` for an http MCP server.
@@ -154,12 +154,21 @@ export class McpOAuthProvider {
 
 	constructor(
 		private readonly db: Database,
-		private readonly store: McpTokenStore,
+		private readonly store: McpTokenCustody,
 		private readonly server: McpOAuthServerConfig,
-		private readonly owningSiteId: string,
+		/**
+		 * The challenge owner (R-MO6). A local server is owned by this host; a
+		 * cluster-registered server resolves its bundle's `refresh_owner` (or the
+		 * hub) at raise time so the cluster shares one challenge (R-CS15).
+		 */
+		private readonly owningSiteId: string | (() => string),
 		private readonly debouncer: RaiseDebouncer,
 		private readonly logger?: McpOAuthLogger,
 	) {}
+
+	private resolveOwningSiteId(): string {
+		return typeof this.owningSiteId === "function" ? this.owningSiteId() : this.owningSiteId;
+	}
 
 	/**
 	 * Wrap the transport fetch so a failed token-endpoint request is recorded
@@ -272,7 +281,7 @@ export class McpOAuthProvider {
 		const observedScope = this.observed?.scopeDemand ?? "";
 		return {
 			serverName: this.server.name,
-			owningSiteId: this.owningSiteId,
+			owningSiteId: this.resolveOwningSiteId(),
 			serverUrl: this.server.url,
 			scopeDemand: observedScope.length > 0 ? observedScope : this.scopesString(),
 			grantedScopes: this.currentGrantedScopes(),
@@ -322,7 +331,10 @@ export class McpOAuthProvider {
 		await this.store.saveRegistration(issuer, { clientId: info.client_id });
 	}
 
-	tokens(_ctx?: { issuer: string }): StoredOAuthTokens | undefined {
+	tokens(_ctx?: {
+		issuer: string;
+	}): StoredOAuthTokens | undefined | Promise<StoredOAuthTokens | undefined> {
+		if (this.store.refreshesCentrally(this.server.name)) return this.centralTokens();
 		const bundle = this.store.getBundle(this.server.name);
 		if (!bundle || bundle.accessToken === "") return undefined;
 		return {
@@ -334,8 +346,29 @@ export class McpOAuthProvider {
 		};
 	}
 
+	/**
+	 * Centrally-refreshed custody (cluster-registered server, R-CS16): hand the
+	 * SDK an owner-refreshed access token and NO refresh token, so the SDK never
+	 * rotates the shared grant itself; a lost grant falls through to
+	 * {@link redirectToAuthorization} and raises the shared challenge.
+	 */
+	private async centralTokens(): Promise<StoredOAuthTokens | undefined> {
+		const live = await this.store.getValidAccessToken(this.server.name, async () => ({
+			ok: false,
+			error: { kind: "transient", detail: "central refresh" },
+		}));
+		if (!live.ok) return undefined;
+		const bundle = this.store.getBundle(this.server.name);
+		return {
+			access_token: live.value,
+			token_type: "Bearer",
+			scope: bundle?.scopes || undefined,
+			issuer: bundle?.issuer,
+		};
+	}
+
 	/** R-MO23: propagate a persistence failure — never leave an in-memory token the disk lacks. */
-	async saveTokens(tokens: StoredOAuthTokens, _ctx?: { issuer: string }): Promise<void> {
+	async saveTokens(tokens: StoredOAuthTokens, ctx?: { issuer: string }): Promise<void> {
 		const bundle: McpTokenBundle = {
 			accessToken: tokens.access_token,
 			refreshToken: tokens.refresh_token,
@@ -343,6 +376,12 @@ export class McpOAuthProvider {
 			accessTokenExpiresAt:
 				Date.now() + (typeof tokens.expires_in === "number" ? tokens.expires_in * 1000 : 3600_000),
 			issuer: tokens.issuer,
+			// Replicated custody needs the token endpoint and client identity so any
+			// refresh owner can refresh without the SDK (R-CS16).
+			tokenEndpoint: this.discoveryState()?.authorizationServerMetadata?.token_endpoint,
+			clientId: this.clientInformation(
+				ctx ?? (tokens.issuer ? { issuer: tokens.issuer } : undefined),
+			)?.client_id,
 		};
 		// saveBundle rejects on a persistence failure; the throw propagates to
 		// the SDK caller, which is the contract R-MO23 requires.
@@ -409,7 +448,7 @@ export class McpOAuthProvider {
 		const outcome = raiseAuthChallenge(
 			this.db,
 			this.buildDemand(),
-			this.owningSiteId,
+			this.resolveOwningSiteId(),
 			this.debouncer,
 		);
 		this.lastRaise = outcome;

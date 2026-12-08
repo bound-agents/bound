@@ -7,12 +7,18 @@ export type { StartArgs } from "./bootstrap.js";
 export { buildMcpToolDefinitions } from "./mcp.js";
 
 import { rmSync } from "node:fs";
-import type { MCPServerConfig } from "@bound/agent";
+import type { CredentialService, MCPServerConfig } from "@bound/agent";
 import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
-import { createLogger, initTelemetry, setTelemetrySiteId, shutdownTelemetry } from "@bound/shared";
+import {
+	createLogger,
+	initTelemetry,
+	type McpConfig,
+	setTelemetrySiteId,
+	shutdownTelemetry,
+} from "@bound/shared";
 import { HandshakeCloseCode } from "@bound/sync";
 import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler } from "../../sighup.js";
@@ -26,6 +32,11 @@ import {
 	createVaultKeyConflictHandler,
 	openVaultKeyRing,
 } from "./credentials.js";
+import {
+	createSerializedReloadQueue,
+	resolveEffectiveMcpConfig,
+	subscribeMcpConfigSources,
+} from "./effective-mcp-config.js";
 import {
 	initInference,
 	resolveGateApplyAdvertise,
@@ -46,6 +57,9 @@ import { initServer } from "./server.js";
 import { initSync } from "./sync.js";
 import { publishSyncCryptoStatus } from "./sync-crypto-status.js";
 import { createWsTransportHolderStubs, wireWsTransportHolder } from "./wire-ws-transport-holder.js";
+
+/** Retry cadence for cluster MCP servers skipped on an unreadable credential (#492). */
+const MCP_CREDENTIAL_RETRY_MS = 30_000;
 
 /**
  * Explicit network binding options for an in-process boot. Each defaults to the
@@ -192,25 +206,42 @@ async function bootNode(
 	const dataDir = resolveDataDir(configDir);
 	const vaultKeyRing = openVaultKeyRing(appContext, dataDir);
 
-	// Phase 2: MCP connections and command generation. MCP OAuth wiring (slice
-	// 3.5) is constructed first so oauth-configured servers get their provider
-	// (R-MO2) at connect time; a `reconnect` deferral lets the owner-exchange
-	// consumer re-run connect after a resolved grant (R-MO13b) once the client
-	// map exists. Null when no http server declares an `auth` block.
+	// Phase 2: MCP connections and command generation. The effective MCP config
+	// merges local `mcp.json` with cluster-registered remote servers (#492); a
+	// cluster server whose credentials need the credential store is skipped until
+	// the service exists (Phase 5) and the reload queue picks it up. MCP OAuth
+	// wiring (slice 3.5) is always on and reads the live effective config, so a
+	// cluster-registered oauth server gets its provider (R-MO2) at connect time.
+	let credentialServiceRef: CredentialService | null = null;
+	const mcpLogOnce = new Set<string>();
+	const mcpSkippedForCredentials = new Set<string>();
+	const computeEffectiveMcpConfig = (): McpConfig => {
+		mcpSkippedForCredentials.clear();
+		return resolveEffectiveMcpConfig(appContext, credentialServiceRef, {
+			logOnce: mcpLogOnce,
+			skipped: mcpSkippedForCredentials,
+		});
+	};
+	let currentMcpConfig: McpConfig = computeEffectiveMcpConfig();
 	let reloadMcpForReconnect: ((serverName: string) => Promise<void>) | null = null;
-	const mcpOAuth = createMcpOAuthWiring(appContext, configDir, (serverName) =>
-		reloadMcpForReconnect?.(serverName),
+	const mcpOAuth = createMcpOAuthWiring(
+		appContext,
+		configDir,
+		(serverName) => reloadMcpForReconnect?.(serverName),
+		undefined,
+		undefined,
+		() => currentMcpConfig,
+		// Read lazily: the credential service is constructed in Phase 5.
+		() => credentialServiceRef,
 	);
-	const provideMcpAuth = mcpOAuth
-		? (server: MCPServerConfig): MCPServerConfig => ({
-				...server,
-				authProvider: mcpOAuth.providerFor(server) ?? undefined,
-			})
-		: undefined;
+	const provideMcpAuth = (server: MCPServerConfig): MCPServerConfig => ({
+		...server,
+		authProvider: mcpOAuth.providerFor(server) ?? undefined,
+	});
 	const { mcpClientsMap, mcpCommands, mcpServerNames, confirmGates } = await timePhase(
 		appContext.logger,
 		"mcp",
-		() => initMcp(appContext, provideMcpAuth),
+		() => initMcp(appContext, provideMcpAuth, currentMcpConfig),
 	);
 	// Reads the live map at teardown, so clients added by a SIGHUP reload or a
 	// resolved OAuth grant are disconnected too.
@@ -260,14 +291,42 @@ async function bootNode(
 			serverName,
 			// A server whose startup connect failed outright has no parked client;
 			// rebuild it from live config so the resolution still lands (#299).
-			serverConfigFor: (name) => {
-				const mcp = appContext.optionalConfig.mcp;
-				if (!mcp?.ok) return null;
-				const servers = (mcp.value as { servers: MCPServerConfig[] }).servers;
-				return servers.find((s) => s.name === name) ?? null;
-			},
+			serverConfigFor: (name) =>
+				(currentMcpConfig.servers as unknown as MCPServerConfig[]).find((s) => s.name === name) ??
+				null,
 			provideAuth: provideMcpAuth,
 		});
+
+	// #492: live reload of the effective MCP config. Every trigger (SIGHUP local
+	// `mcp.json` change, a cluster_config / credentials changelog write, the
+	// credential service becoming available) recomputes the merge and applies
+	// the diff through one serialized queue, so overlapping triggers never race
+	// two reloads over the shared client map.
+	const applyEffectiveMcpConfig = async (): Promise<void> => {
+		const next = computeEffectiveMcpConfig();
+		if (JSON.stringify(next) === JSON.stringify(currentMcpConfig)) return;
+		const previous = currentMcpConfig;
+		currentMcpConfig = next;
+		await reloadMcpServers({
+			appContext,
+			mcpClientsMap,
+			mcpServerNames,
+			confirmGates,
+			sandbox,
+			commandContext: mcpCommandContext,
+			oldConfig: previous,
+			newConfig: next,
+			// R-MO2/R-MO13: the SAME oauth provider wiring the startup path uses
+			// (shared store + raise debouncer, R-MO22).
+			provideAuth: provideMcpAuth,
+		});
+	};
+	const mcpReloadQueue = createSerializedReloadQueue(applyEffectiveMcpConfig, (error) => {
+		appContext.logger.error("[mcp-reload] effective MCP config reload failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	});
+	stack.defer(() => mcpReloadQueue.idle());
 
 	// Phase 4: Model router and inference setup
 	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await timePhase(
@@ -359,6 +418,24 @@ async function bootNode(
 	credentialService.startProactiveRefreshSweep();
 	stack.defer(() => credentialService.stopProactiveRefreshSweep());
 
+	// #492: cluster MCP servers whose credentials were unreadable at boot connect
+	// now that the service exists; later cluster_config / credentials writes
+	// (local or replicated) re-run the merge. A vault key that arrives over
+	// VAULT_KEY_SYNC writes no changelog row, so skipped servers retry on a timer.
+	credentialServiceRef = credentialService;
+	void mcpReloadQueue.request();
+	const unsubscribeMcpConfigSources = subscribeMcpConfigSources(appContext.eventBus, () => {
+		void mcpReloadQueue.request();
+	});
+	const mcpCredentialRetry = setInterval(() => {
+		if (mcpSkippedForCredentials.size > 0) void mcpReloadQueue.request();
+	}, MCP_CREDENTIAL_RETRY_MS);
+	mcpCredentialRetry.unref?.();
+	stack.defer(() => {
+		clearInterval(mcpCredentialRetry);
+		unsubscribeMcpConfigSources();
+	});
+
 	// Initialize wsClient reference for SIGHUP callback
 	let wsClient: {
 		close: () => void;
@@ -443,7 +520,8 @@ async function bootNode(
 						hubSiteId,
 						clusterFsObj,
 						relayProcessor,
-						oauthMcpBridge: mcpOAuth?.bridge ?? null,
+						oauthMcpBridge: mcpOAuth.bridge,
+						getMcpConfig: () => currentMcpConfig,
 						sandboxExecutor: sandbox?.executor ?? null,
 						forceSyncReconnect,
 						credentialService,
@@ -520,22 +598,10 @@ async function bootNode(
 		// edited ~/.aws profile (or a newly-added one) is picked up on SIGHUP
 		// instead of staying invisible until a full process restart.
 		onReloadStart: () => markAwsCredentialCacheStale(),
-		onMcpConfigChanged: async (oldConfig, newConfig) => {
-			await reloadMcpServers({
-				appContext,
-				mcpClientsMap,
-				mcpServerNames,
-				confirmGates,
-				sandbox,
-				commandContext: mcpCommandContext,
-				oldConfig,
-				newConfig,
-				// R-MO2/R-MO13: thread the SAME oauth provider wiring the startup path uses
-				// (shared store + raise debouncer, R-MO22) so an oauth server added or
-				// changed via SIGHUP raises a challenge on a connect-time 401 instead of
-				// dead-failing. Undefined when no oauth-configured server exists.
-				provideAuth: provideMcpAuth,
-			});
+		// #492: a local `mcp.json` change re-runs the merged effective config through
+		// the same serialized queue the cluster_config / credentials triggers use.
+		onMcpConfigChanged: async () => {
+			await mcpReloadQueue.request();
 		},
 		onModelBackendsChanged: async (_oldConfig, newConfig) => {
 			if (!modelRouter) {

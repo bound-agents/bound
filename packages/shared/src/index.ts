@@ -3,6 +3,7 @@ export * from "./advisory-severity.js";
 export * from "./assert.js";
 export * from "./bash-analysis.js";
 export * from "./build-info.js";
+export * from "./cluster-mcp.js";
 export * from "./code-intel.js";
 export * from "./config-schemas.js";
 export * from "./credentials.js";

@@ -421,6 +421,12 @@ export interface ServerDeps {
 	 * host with no oauth-configured MCP server.
 	 */
 	oauthMcpBridge?: OauthMcpResolverBridge | null;
+	/**
+	 * Live effective MCP config (local `mcp.json` merged with cluster-registered
+	 * remote servers, #492). Read per request so the MCP-Apps proxy sees servers
+	 * registered after boot. Absent → the local `mcp.json` snapshot.
+	 */
+	getMcpConfig?: () => McpConfig | null;
 	/** #377 operator sync reconnect, forwarded to `POST /api/status/sync-reconnect`. */
 	forceSyncReconnect?: ForceSyncReconnect;
 	/** Replicated credential store (#493), forwarded to `/api/credentials` (web router only). */
@@ -502,6 +508,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		oauthProviders,
 		sandboxExecutor,
 		credentialService,
+		getMcpConfig,
 	} = deps;
 
 	// Scheduled pre-check runner (#473). Constructed up front so the web API's
@@ -610,10 +617,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// Agent-side MCP servers (mcp.json) — forwarded to the web app so the
 			// MCP-Apps route can source app-bearing http servers and proxy the
 			// browser to them. Web-router only; never the sync router.
-			mcpConfig: ((): McpConfig | null => {
-				const cfg = appContext.optionalConfig.mcp;
-				return cfg?.ok ? cfg.value : null;
-			})(),
+			mcpConfig:
+				getMcpConfig ??
+				((): McpConfig | null => {
+					const cfg = appContext.optionalConfig.mcp;
+					return cfg?.ok ? cfg.value : null;
+				})(),
 			// Live pinned-memory caps for operator curation (#469): read per write so
 			// a SIGHUP memory reload applies without restarting the web server.
 			memoryLimits: () => {

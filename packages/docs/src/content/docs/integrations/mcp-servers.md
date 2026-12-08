@@ -61,7 +61,9 @@ and provide its URL. Add headers when the endpoint requires them:
 ```
 
 Use `stdio` with `command` and optional `args` and `env` for a process on the Bound host. Use
-`http` with `url` and optional `headers` for a remote endpoint.
+`http` with `url` and optional `headers` for a remote endpoint. To share a remote HTTP endpoint
+across every host in a cluster without editing `mcp.json` on each host, see
+[Register a remote server cluster-wide](#register-a-remote-server-cluster-wide).
 
 :::caution[Tool access]
 An MCP tool runs with the access granted to its server process or remote endpoint. Expose
@@ -86,6 +88,58 @@ Restarting Bound applies the change too.
 3. Confirm that it shows a connected status and the expected tools.
 
 For multi-host installations, see the [System model](/bound/concepts/system-model/).
+
+## Register a remote server cluster-wide
+
+Register a remote HTTP MCP server in cluster state to connect it on every host automatically,
+without editing `mcp.json` or reloading each host. Static headers and OAuth credentials are sealed
+in the [replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store)
+and never returned in API responses or listings.
+
+If a host also defines a server with the same name in its local `mcp.json` or `mcp.js`, the
+host-local configuration takes precedence on that host.
+
+### From the web UI
+
+1. Open **Connections > MCP Servers**.
+2. Under **Cluster-registered servers**, select **Add server**.
+3. Enter **Name** and **URL**, then choose **Authentication**:
+   - **None** for an unauthenticated endpoint.
+   - **Static headers** to paste a JSON object of header names to string values into
+     **Headers (JSON, write-only)**.
+   - **OAuth** to configure OAuth 2.1 with optional **Scopes**, **Client ID**, and write-only
+     **Client secret** (requires **Client ID**).
+4. Optionally limit exposure with **Allowed tools** or require approval with **Tools needing
+   confirmation**.
+5. Select **Register**.
+
+Select **Edit** on a registered server to update its URL, tool filters, or authentication. Leave
+write-only secret fields blank to keep the stored credential. Select **Remove** to delete the
+registration and its stored credentials across the cluster.
+
+### From the CLI
+
+Use [`boundctl mcp`](/bound/operations/cli/#manage-remote-mcp-servers) against a running daemon:
+
+```bash
+# Unauthenticated remote server
+boundctl mcp add docs --server-url https://mcp.example.com/mcp
+
+# Static headers (read from standard input and sealed in the credential store)
+printf '{"Authorization":"Bearer example-token"}' | \
+  boundctl mcp add tavily --server-url https://mcp.tavily.com/mcp --headers-stdin
+
+# OAuth 2.1 (shared grant stored in the credential store)
+boundctl mcp add acme --server-url https://mcp.acme.com/mcp --oauth --scopes "read write"
+
+# Inspect, update, or remove registrations
+boundctl mcp list
+boundctl mcp update acme --allow-tools "search,fetch"
+boundctl mcp remove docs
+```
+
+For a confidential OAuth client, pass `--client-id` with `--client-secret-stdin` to seal the
+client secret from standard input.
 
 ## Authenticate with OAuth
 
@@ -121,9 +175,11 @@ thread usable. Resolve a challenge in any of three ways:
 - Click **Authorize** on the web UI consent card or under **Connections > MCP Servers** (when the
   web server is bound to loopback).
 
-Each option opens your browser for consent through a running local daemon and stores the
-resulting token on the host that owns the server. Once authorized, the waiting thread resumes so
-the model can retry the call.
+Each option opens your browser for consent through a running local daemon. For a host-local server
+in `mcp.json`, Bound stores the resulting token on the host that owns the server. For a
+cluster-registered server, Bound seals the OAuth token bundle in the replicated credential store so
+every host shares the grant and refreshes coordinate across the cluster. Once authorized, the
+waiting thread resumes so the model can retry the call.
 
 If the authorization server rejects a stored grant, for example after access is revoked, Bound
 discards the rejected tokens and raises a new challenge for the server. Run

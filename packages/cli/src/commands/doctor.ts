@@ -14,6 +14,8 @@ import {
 	findHostDoctorRowById,
 	getSiteId,
 	getSyncCryptoStatus,
+	listClusterRemoteMcpServers,
+	listMalformedClusterRemoteMcpKeys,
 	listSyncState,
 	loadVaultKeyRingFile,
 	type OptionalConfigMap,
@@ -1112,11 +1114,38 @@ function parseServerNames(raw: string | null | undefined): string[] | null {
 async function checkMcp(state: DoctorState): Promise<void> {
 	const optional = state.configs?.optional;
 	const mcp = optional?.mcp;
-	if (!mcp) {
+	const localNames = mcp?.ok ? mcp.value.servers.map((s) => s.name) : [];
+	// Cluster-registered remote MCP servers (#492) connect on every host too.
+	let clusterNames: string[] = [];
+	if (state.db) {
+		try {
+			clusterNames = listClusterRemoteMcpServers(state.db)
+				.map((entry) => entry.server.name)
+				.filter((name) => !localNames.includes(name));
+			const malformed = listMalformedClusterRemoteMcpKeys(state.db);
+			if (malformed.length > 0) {
+				add(
+					state,
+					"mcp",
+					"mcp.cluster",
+					"warn",
+					`malformed cluster MCP registration(s): ${malformed.join(", ")}`,
+					"re-register with boundctl mcp update <name>, or remove with boundctl mcp remove <name>",
+				);
+			}
+		} catch {
+			// Pre-#492 schema or unreadable DB: treat as no cluster servers.
+		}
+	}
+	if (!mcp && clusterNames.length === 0) {
 		add(state, "mcp", "mcp.config", "skip", "no mcp.json");
-	} else if (mcp.ok) {
-		const names = mcp.value.servers.map((s) => s.name);
-		add(state, "mcp", "mcp.config", "pass", `${names.length} MCP server(s) configured`);
+	} else if (!mcp || mcp.ok) {
+		const names = [...localNames, ...clusterNames];
+		const detail =
+			clusterNames.length > 0
+				? `${names.length} MCP server(s) configured (${localNames.length} local, ${clusterNames.length} cluster)`
+				: `${names.length} MCP server(s) configured`;
+		add(state, "mcp", "mcp.config", "pass", detail);
 		const running = state.daemonPidAlive || state.webReachable;
 		if (running && state.db && state.siteId) {
 			const host = findHostRow(state.db, state.siteId);

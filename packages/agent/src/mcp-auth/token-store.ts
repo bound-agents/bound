@@ -56,6 +56,16 @@ export interface McpTokenBundle {
 	codeVerifier?: string;
 	/** RFC 9728/8414 discovery state persisted across the redirect round-trip. */
 	discoveryState?: unknown;
+	/**
+	 * Token endpoint the grant was minted against. Required by the replicated
+	 * credential store (`oauth_bundle.token_endpoint`) so any refresh owner can
+	 * refresh without re-running discovery; ignored by the per-host file store.
+	 */
+	tokenEndpoint?: string;
+	/** Client id that minted the grant (config or DCR); used by the credential store refresh. */
+	clientId?: string;
+	/** RFC 8707 resource the grant is audienced to; replayed on refresh. */
+	resource?: string;
 }
 
 /**
@@ -99,6 +109,37 @@ export type RefreshError = LostGrant | RefreshTransient;
  * unit-testable with a stub.
  */
 export type RefreshFn = (bundle: McpTokenBundle) => Promise<Result<McpTokenBundle, RefreshError>>;
+
+/**
+ * The token-custody surface the owner-side OAuth code reads and writes. The
+ * per-host file store ({@link McpTokenStore}) implements it for local
+ * `mcp.json` servers; cluster-registered servers dispatch to the replicated
+ * credential store instead (`ClusterAwareMcpTokenStore`).
+ */
+export interface McpTokenCustody {
+	getBundle(server: string): McpTokenBundle | null;
+	saveBundle(server: string, bundle: McpTokenBundle): Promise<void>;
+	getRegistration(issuer: string): McpClientRegistration | null;
+	saveRegistration(issuer: string, reg: McpClientRegistration): Promise<void>;
+	saveCodeVerifier(server: string, verifier: string): Promise<void>;
+	saveDiscoveryState(server: string, state: unknown): Promise<void>;
+	invalidate(
+		server: string,
+		scope: "all" | "client" | "tokens" | "verifier" | "discovery",
+		issuer?: string,
+	): Promise<void>;
+	getValidAccessToken(
+		server: string,
+		refresh: RefreshFn,
+	): Promise<Result<string, RefreshError | { kind: "no_bundle" }>>;
+	/**
+	 * True when the server's refreshes are owned centrally (replicated
+	 * credential store, single-writer `refresh_owner`): the SDK must not refresh
+	 * on its own, so `tokens()` returns an owner-refreshed access token with no
+	 * refresh token attached.
+	 */
+	refreshesCentrally(server: string): boolean;
+}
 
 /** Refresh this many ms before `exp` so an in-flight request never races the boundary. */
 const MCP_TOKEN_REFRESH_SKEW_MS = 60_000;
@@ -160,7 +201,7 @@ export function defaultMcpAuthPath(configDir = "config"): string {
  * A `saveTokens` persistence failure propagates to the caller and the in-memory
  * cache is NOT advanced (R-MO23) — never leave an in-memory token the disk lacks.
  */
-export class McpTokenStore {
+export class McpTokenStore implements McpTokenCustody {
 	private writeChain: Promise<void> = Promise.resolve();
 	private readonly refreshInFlight = new Map<
 		string,
@@ -202,6 +243,11 @@ export class McpTokenStore {
 			() => undefined,
 		);
 		return run;
+	}
+
+	/** The file store never delegates refresh: the SDK and `getValidAccessToken` refresh here. */
+	refreshesCentrally(_server: string): boolean {
+		return false;
 	}
 
 	/** The current bundle for a server, or null. Plain read, no refresh. */

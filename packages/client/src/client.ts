@@ -3,6 +3,8 @@ import type {
 	Advisory,
 	AdvisoryStatus,
 	AgentFile,
+	ClusterRemoteMcpServerInput,
+	ClusterRemoteMcpServerMetadata,
 	CredentialKind,
 	CredentialMetadata,
 	CredentialPayload,
@@ -1111,6 +1113,24 @@ export class BoundClient {
 			"POST",
 			keyId === undefined ? {} : { key_id: keyId },
 		);
+	}
+
+	/** Cluster-registered remote MCP servers (#492); secrets surface as booleans only. */
+	async listRemoteMcpServers(): Promise<{ servers: ClusterRemoteMcpServerMetadata[] }> {
+		return this.fetchJson("/api/mcp/remote");
+	}
+
+	/** Register or replace a cluster remote MCP server; headers/client_secret are sealed daemon-side. */
+	async putRemoteMcpServer(
+		name: string,
+		input: ClusterRemoteMcpServerInput,
+	): Promise<{ server: ClusterRemoteMcpServerMetadata }> {
+		return this.json(`/api/mcp/remote/${encodeURIComponent(name)}`, "PUT", input);
+	}
+
+	/** Remove a cluster remote MCP server and its credentials. */
+	async deleteRemoteMcpServer(name: string): Promise<{ deleted: true; name: string }> {
+		return this.fetchJson(`/api/mcp/remote/${encodeURIComponent(name)}`, { method: "DELETE" });
 	}
 
 	async listConnectorBindings(): Promise<ConnectorBindingsResponse> {

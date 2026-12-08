@@ -14,7 +14,7 @@ import {
 	classifyTokenEndpointError,
 	type McpClientRegistration,
 	type McpTokenBundle,
-	type McpTokenStore,
+	type McpTokenCustody,
 	type RefreshError,
 	type RefreshFn,
 } from "./token-store";
@@ -148,7 +148,7 @@ export type CoLocationTokenResult =
  * static-header / no-auth path). Otherwise runs the store's refresh path.
  */
 export async function getCoLocationAccessToken(
-	store: McpTokenStore,
+	store: McpTokenCustody,
 	serverName: string,
 	resolveConfig: (name: string) => CoLocationServerConfig | null,
 	fetchFn: typeof globalThis.fetch = globalThis.fetch,
@@ -174,7 +174,7 @@ export async function getCoLocationAccessToken(
  * yields a 401 so the serving host surfaces the pending challenge.
  */
 export async function handleOwnerMcpAppProxy(
-	store: McpTokenStore,
+	store: McpTokenCustody,
 	resolveConfig: (name: string) => CoLocationServerConfig | null,
 	payload: {
 		server_name: string;

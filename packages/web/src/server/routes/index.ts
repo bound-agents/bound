@@ -91,7 +91,7 @@ export interface RoutesConfig {
 	 * inventory) and to back the same-origin `GET /api/mcp-apps/proxy/:name`.
 	 * Web-router only; never touches the sync router.
 	 */
-	mcpConfig?: McpConfig | null;
+	mcpConfig?: McpConfig | (() => McpConfig | null) | null;
 	/**
 	 * In-process model router. When provided, exposes `POST /api/inference`
 	 * for direct LLM inference over HTTP (no agent loop, no context assembly).
@@ -216,7 +216,10 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		),
 		tasks: createTasksRoutes(db),
 		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),
-		mcp: createMcpRoutes(db),
+		mcp: createMcpRoutes(db, {
+			siteId,
+			credentialService: config.credentialService ?? null,
+		}),
 		mcpApps: createMcpAppsRoutes(
 			db,
 			mcpConfig ?? null,

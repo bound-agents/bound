@@ -239,44 +239,37 @@ export async function connectConfiguredMcpServers(
 export async function initMcp(
 	appContext: AppContext,
 	provideAuth?: (server: MCPServerConfig) => MCPServerConfig,
+	/** Effective config (local `mcp.json` + cluster servers, #492); defaults to `mcp.json`. */
+	effectiveConfig?: McpConfig | null,
 ): Promise<McpResult> {
 	// Build a named Map so the agent loop can look up clients by server name
 	appContext.logger.info("Initializing MCP servers...");
+	const localResult = appContext.optionalConfig.mcp;
+	const mcpConfig: McpConfig | null =
+		effectiveConfig !== undefined
+			? effectiveConfig
+			: localResult?.ok
+				? (localResult.value as McpConfig)
+				: null;
 	let mcpClientsMap = new Map<string, MCPClient>();
-	{
-		const mcpResult = appContext.optionalConfig.mcp;
-		if (mcpResult?.ok) {
-			const mcpConfig = mcpResult.value as McpConfig;
+	if (mcpConfig && mcpConfig.servers.length > 0) {
+		appContext.logger.info(`[mcp] Found ${mcpConfig.servers.length} server(s) in config`);
 
-			appContext.logger.info(`[mcp] Found ${mcpConfig.servers.length} server(s) in config`);
-
-			mcpClientsMap = await connectConfiguredMcpServers(
-				mcpConfig.servers as unknown as MCPServerConfig[],
-				appContext.logger,
-				undefined,
-				provideAuth,
-			);
-		} else {
-			appContext.logger.info("[mcp] No MCP servers configured");
-		}
+		mcpClientsMap = await connectConfiguredMcpServers(
+			mcpConfig.servers as unknown as MCPServerConfig[],
+			appContext.logger,
+			undefined,
+			provideAuth,
+		);
+	} else {
+		appContext.logger.info("[mcp] No MCP servers configured");
 	}
 
 	// Build confirm gates map from MCP config (R-U32)
 	const confirmGates = new Map<string, string[]>();
-	{
-		const mcpResult = appContext.optionalConfig.mcp;
-		if (mcpResult?.ok) {
-			const mcpConfig = mcpResult.value as {
-				servers: Array<{
-					name: string;
-					confirm?: string[];
-				}>;
-			};
-			for (const serverCfg of mcpConfig.servers) {
-				if (serverCfg.confirm && serverCfg.confirm.length > 0) {
-					confirmGates.set(serverCfg.name, serverCfg.confirm);
-				}
-			}
+	for (const serverCfg of mcpConfig?.servers ?? []) {
+		if (serverCfg.confirm && serverCfg.confirm.length > 0) {
+			confirmGates.set(serverCfg.name, serverCfg.confirm);
 		}
 	}
 

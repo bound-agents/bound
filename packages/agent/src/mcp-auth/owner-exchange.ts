@@ -12,7 +12,11 @@ import {
 } from "@modelcontextprotocol/client";
 import type { z } from "zod";
 import { canonicalResource } from "./resolver";
-import { classifyTokenEndpointError, type McpTokenBundle, type McpTokenStore } from "./token-store";
+import {
+	classifyTokenEndpointError,
+	type McpTokenBundle,
+	type McpTokenCustody,
+} from "./token-store";
 
 /**
  * Owner-side consumption of a resolver → owner handoff (§8, R-MO20/R-MO21).
@@ -86,7 +90,7 @@ export async function consumeHandoff(
 	payload: McpAuthHandoffPayload,
 	deps: {
 		siteId: string;
-		store: McpTokenStore;
+		store: McpTokenCustody;
 		resolveConfig: (serverName: string) => OwnerServerConfig | null;
 		reconnect?: (serverName: string) => Promise<void> | void;
 		fetchFn?: typeof fetch;
@@ -232,6 +236,11 @@ export async function consumeHandoff(
 			// exchangeAuthorization returns OAuthTokens without an issuer stamp; the
 			// issuer is the AS metadata's issuer the owner independently validated.
 			issuer: asMetadata.issuer,
+			// Replicated custody (cluster servers, R-CS16) refreshes against these
+			// without re-running discovery; the file store ignores them.
+			tokenEndpoint: asMetadata.token_endpoint,
+			clientId: clientInformation.client_id,
+			...(payload.resource !== undefined && { resource: payload.resource }),
 		};
 		// saveBundle unions scopes on write, so a resolution never narrows a
 		// previously-held grant (R-MO20 custody clause).

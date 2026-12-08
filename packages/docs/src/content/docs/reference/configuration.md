@@ -411,8 +411,11 @@ never appear in logs, `boundctl sync-status`, or `hostinfo`.
 
 ## `mcp.js` / `mcp.json`
 
-MCP server connections. Tools from connected servers are auto-registered as agent
-commands.
+Host-local MCP server connections. Tools from connected servers are auto-registered as agent
+commands. To register a remote HTTP MCP server once for every host in a cluster, see
+[Register a remote server cluster-wide](/bound/integrations/mcp-servers/#register-a-remote-server-cluster-wide).
+When a host-local entry and a cluster-registered server share a name, the host-local entry takes
+precedence.
 
 | Field | Type | Meaning |
 |-------|------|---------|

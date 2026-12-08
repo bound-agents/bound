@@ -1,0 +1,234 @@
+/**
+ * Effective MCP config (#492): this host's local `mcp.json` merged with the
+ * cluster-registered remote MCP servers in `cluster_config['mcp.remote:*']`.
+ *
+ * Local entries win on a name collision. A cluster server's static headers and
+ * OAuth client secret are decrypted from the replicated credential store
+ * (#493) into the in-memory config only; a server whose credential cannot be
+ * opened yet (vault key not synced) is skipped until a later reload.
+ */
+
+import { type AppContext, listClusterRemoteMcpServers } from "@bound/core";
+import type {
+	ClusterRemoteMcpServer,
+	CredentialPayload,
+	Logger,
+	McpConfig,
+	Result,
+	TypedEventEmitter,
+} from "@bound/shared";
+
+type McpServerEntry = McpConfig["servers"][number];
+type HttpMcpServerEntry = Extract<McpServerEntry, { transport: "http" }>;
+
+/** The credential-store read the merge needs (zero network hops, R-CS23). */
+export interface EffectiveMcpCredentialReader {
+	getDecryptedCredential(id: string): Result<CredentialPayload, string>;
+}
+
+export interface EffectiveMcpConfigOptions {
+	/** Names already logged for a skip/collision, so repeated reloads log once per cause. */
+	logOnce?: Set<string>;
+	/** Filled with cluster servers skipped because a credential was unreadable. */
+	skipped?: Set<string>;
+}
+
+function logOnce(seen: Set<string> | undefined, key: string, emit: () => void): void {
+	if (seen) {
+		if (seen.has(key)) return;
+		seen.add(key);
+	}
+	emit();
+}
+
+/**
+ * Build the in-memory http server entry for one cluster server, or null when a
+ * referenced credential is not readable on this host yet.
+ */
+function materializeClusterRemoteMcpServer(
+	server: ClusterRemoteMcpServer,
+	credentials: EffectiveMcpCredentialReader | null,
+	logger: Pick<Logger, "warn">,
+	seen?: Set<string>,
+): HttpMcpServerEntry | null {
+	const entry: HttpMcpServerEntry = {
+		name: server.name,
+		transport: "http",
+		url: server.url,
+		...(server.allow_tools && { allow_tools: server.allow_tools }),
+		...(server.confirm && { confirm: server.confirm }),
+	};
+
+	const open = (credentialId: string, purpose: string): CredentialPayload | null => {
+		if (!credentials) {
+			logOnce(seen, `${server.name}:${credentialId}:unavailable`, () =>
+				logger.warn("[mcp] skipping cluster MCP server until the credential store is ready", {
+					server: server.name,
+					credential: credentialId,
+					purpose,
+				}),
+			);
+			return null;
+		}
+		const opened = credentials.getDecryptedCredential(credentialId);
+		if (!opened.ok) {
+			const reason = opened.error;
+			logOnce(seen, `${server.name}:${credentialId}:${reason}`, () =>
+				logger.warn(
+					reason === "vault_key_unavailable"
+						? "[mcp] skipping cluster MCP server until the vault key arrives"
+						: "[mcp] skipping cluster MCP server: credential unreadable",
+					{ server: server.name, credential: credentialId, purpose, reason },
+				),
+			);
+			return null;
+		}
+		return opened.value;
+	};
+
+	if (server.headers_credential_id) {
+		const payload = open(server.headers_credential_id, "headers");
+		if (!payload) return null;
+		if (payload.kind !== "header_map") {
+			logOnce(seen, `${server.name}:${server.headers_credential_id}:kind`, () =>
+				logger.warn("[mcp] skipping cluster MCP server: headers credential is not a header_map", {
+					server: server.name,
+					credential: server.headers_credential_id,
+					kind: payload.kind,
+				}),
+			);
+			return null;
+		}
+		entry.headers = { ...payload.headers };
+	}
+
+	if (server.auth?.type === "oauth") {
+		const auth: NonNullable<HttpMcpServerEntry["auth"]> = {
+			type: "oauth",
+			...(server.auth.scopes && { scopes: server.auth.scopes }),
+			...(server.auth.client_id && { client_id: server.auth.client_id }),
+		};
+		if (server.auth.client_secret_credential_id) {
+			const payload = open(server.auth.client_secret_credential_id, "oauth_client");
+			if (!payload) return null;
+			if (payload.kind !== "oauth_client") {
+				logOnce(seen, `${server.name}:${server.auth.client_secret_credential_id}:kind`, () =>
+					logger.warn(
+						"[mcp] skipping cluster MCP server: client credential is not an oauth_client",
+						{
+							server: server.name,
+							credential: server.auth?.client_secret_credential_id,
+							kind: payload.kind,
+						},
+					),
+				);
+				return null;
+			}
+			if (!auth.client_id) auth.client_id = payload.client_id;
+			if (payload.client_secret) auth.client_secret = payload.client_secret;
+		}
+		entry.auth = auth;
+	}
+
+	return entry;
+}
+
+/**
+ * Merge local `mcp.json` with live cluster-registered remote MCP servers.
+ * Returns null only when neither source declares a server and `mcp.json` is
+ * absent, matching the shape callers already treat as "no MCP config".
+ */
+export function resolveEffectiveMcpConfig(
+	appContext: Pick<AppContext, "db" | "optionalConfig" | "logger">,
+	credentials: EffectiveMcpCredentialReader | null,
+	options: EffectiveMcpConfigOptions = {},
+): McpConfig {
+	const local = appContext.optionalConfig.mcp;
+	const localServers: McpServerEntry[] = local?.ok ? [...(local.value as McpConfig).servers] : [];
+	const localNames = new Set(localServers.map((s) => s.name));
+
+	let cluster: ReturnType<typeof listClusterRemoteMcpServers> = [];
+	try {
+		cluster = listClusterRemoteMcpServers(appContext.db);
+	} catch (error) {
+		appContext.logger.warn("[mcp] failed to read cluster MCP servers", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+
+	const merged: McpServerEntry[] = [...localServers];
+	for (const { server } of cluster) {
+		if (localNames.has(server.name)) {
+			logOnce(options.logOnce, `${server.name}:collision`, () =>
+				appContext.logger.info(
+					"[mcp] local mcp.json server shadows the cluster-registered server of the same name",
+					{ server: server.name },
+				),
+			);
+			continue;
+		}
+		const entry = materializeClusterRemoteMcpServer(
+			server,
+			credentials,
+			appContext.logger,
+			options.logOnce,
+		);
+		if (entry) merged.push(entry);
+		else options.skipped?.add(server.name);
+	}
+	return { servers: merged };
+}
+
+/** Tables whose writes can change the effective MCP config. */
+const MCP_CONFIG_SOURCE_TABLES = new Set(["cluster_config", "credentials"]);
+
+/**
+ * Subscribe `request` to `changelog:written` for the tables that feed the
+ * effective MCP config (local and replicated writes both emit it). Returns the
+ * unsubscribe for shutdown.
+ */
+export function subscribeMcpConfigSources(
+	eventBus: Pick<TypedEventEmitter, "on" | "off">,
+	request: () => void,
+): () => void {
+	const listener = (event: { tableName: string }): void => {
+		if (MCP_CONFIG_SOURCE_TABLES.has(event.tableName)) request();
+	};
+	eventBus.on("changelog:written", listener);
+	return () => eventBus.off("changelog:written", listener);
+}
+
+/**
+ * Serialized reload queue: each `request()` runs `task` after the in-flight run
+ * settles, coalescing bursts into at most one pending run.
+ */
+export function createSerializedReloadQueue(
+	task: () => Promise<void>,
+	onError: (error: unknown) => void,
+): { request(): Promise<void>; idle(): Promise<void> } {
+	let running: Promise<void> | null = null;
+	let pending = false;
+
+	const drain = async (): Promise<void> => {
+		while (pending) {
+			pending = false;
+			try {
+				await task();
+			} catch (error) {
+				onError(error);
+			}
+		}
+		running = null;
+	};
+
+	return {
+		request(): Promise<void> {
+			pending = true;
+			if (!running) running = drain();
+			return running;
+		},
+		idle(): Promise<void> {
+			return running ?? Promise.resolve();
+		},
+	};
+}
