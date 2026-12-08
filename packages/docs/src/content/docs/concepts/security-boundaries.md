@@ -76,9 +76,12 @@ snapshots, and diagnostic output.
   hub to return before refreshing.
 - **Host key-file protection.** Rotating or pruning vault keys prevents a removed peer from
   decrypting future credentials, while any secret already held before compromise must still be
-  rotated upstream. Under the `boundless` `strict` sandbox profile, both client file tools and OS
-  command sandboxes deny reads of `<data_dir>/vault.key`, host identity private keys, and host
-  pre-shared keys.
+  rotated upstream. Under the `boundless` `"default"` sandbox profile, reads follow the client
+  process's OS permissions, so a session running on a Bound host can read both `<data_dir>/bound.db`
+  and `<data_dir>/vault.key` and decrypt replicated credentials locally. Under the `strict` sandbox
+  profile, both client file tools and OS command sandboxes deny reads of `vault.key`, host identity
+  private keys (`host.ml-dsa-87.key`), and host pre-shared keys (`host.psk`) under the conventional
+  `~/bound/data` and `~/.bound/data` roots (add custom `--data-dir` key paths via `sandbox.denyRead`).
 
 ## Tool and filesystem boundaries
 

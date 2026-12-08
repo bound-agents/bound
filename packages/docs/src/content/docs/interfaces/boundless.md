@@ -59,7 +59,7 @@ trees directly. See [Code-intelligence tools](/bound/reference/agent-tools/#code
 for their full capabilities and parameters.
 
 :::danger[Filesystem access]
-By default, read access follows the operating-system permissions of the `boundless` process; set `sandbox.profile` to `"strict"` to hide host credential stores and shell history. Writes and shell commands are confined to the working directory and temporary directories by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only, and direct writes to Bound's system database are blocked. Start `boundless` in a directory whose contents are appropriate for the thread to access.
+By default, read access follows the operating-system permissions of the `boundless` process — including Bound's own data directory (`bound.db`, `vault.key`, and sync keys), which means a session running on a Bound host without `sandbox.profile: "strict"` can read and decrypt replicated cluster credentials locally. Set `sandbox.profile` to `"strict"` to hide Bound's key files, host credential stores, and shell history. Writes and shell commands are confined to the working directory and temporary directories by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only, and direct writes to Bound's system database are blocked. Start `boundless` in a directory whose contents are appropriate for the thread to access.
 :::
 
 ### Long-running commands in the background
@@ -80,7 +80,7 @@ For details about host-tool trust boundaries and shell write confinement, read
 
 ## Hide host credentials with the strict profile
 
-Set `sandbox.profile` to `"strict"` in `~/.bound/less/config.json` to block sandboxed shell commands and `boundless` file, search, copy, and code-intelligence tools from reading or writing common host credential stores and shell history files. Add `denyRead` to hide extra paths alongside the active profile:
+Set `sandbox.profile` to `"strict"` in `~/.bound/less/config.json` to block sandboxed shell commands and `boundless` file, search, copy, and code-intelligence tools from reading or writing Bound's key files (`vault.key`, `host.ml-dsa-87.key`, and `host.psk` under `~/bound/data` and `~/.bound/data`), common host credential stores, and shell history files. If your daemon uses a custom `--data-dir`, add its key files to `denyRead` as well:
 
 ```json
 {

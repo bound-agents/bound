@@ -122,7 +122,7 @@ The `sandbox` key in `~/.bound/less/config.json` (or `config.js`) accepts a bool
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | Enables OS-level write confinement and in-process path guards. |
-| `profile` | `"default"` or `"strict"` | `"default"` | Read posture. `"default"` leaves the filesystem readable; `"strict"` hides host credential stores and history files from commands and file tools. |
+| `profile` | `"default"` or `"strict"` | `"default"` | Read posture. `"default"` leaves the filesystem readable (including Bound's `bound.db` and `vault.key` on the host); `"strict"` hides Bound's key files, host credential stores, and history files from commands and file tools. |
 | `denyRead` | string array | `[]` | Extra paths to block from reads and writes, added on top of `profile`. Accepts absolute paths, `~/...`, or home-relative paths. |
 | `writablePaths` | string array | `[]` | Extra directories commands and file tools may write to beyond the working directory and temporary directories. |
 | `network` | `"open"` or `"blocked"` | `"open"` | Controls outbound network access for sandboxed shell commands. |
@@ -133,6 +133,7 @@ When `profile` is `"strict"`, `boundless` blocks reads and writes to these home-
 - **Cloud, SSH, and secret stores:** `.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.docker/config.json`, `.config/gh`, `.config/hub`, `.config/gcloud`, `.config/op`, `.config/doctl`, `.terraform.d/credentials.tfrc.json`, `.vault-token`, `.password-store`
 - **Package and Git credentials:** `.netrc`, `.npmrc`, `.yarnrc.yml`, `.pypirc`, `.git-credentials`, `.cargo/credentials`, `.cargo/credentials.toml`
 - **Shell and REPL history:** `.bash_history`, `.zsh_history`, `.python_history`, `.psql_history`, `.mysql_history`, `.node_repl_history`
+- **Bound key files:** `bound/data/vault.key`, `bound/data/host.ml-dsa-87.key`, `bound/data/host.psk`, `.bound/data/vault.key`, `.bound/data/host.ml-dsa-87.key`, `.bound/data/host.psk` (if your daemon uses a custom `--data-dir`, add those paths to `denyRead`)
 
 Denied paths are enforced by both the OS sandbox and the `boundless` file, search, copy, and code-intelligence tools. Symlinks are resolved before access checks, so a link inside the working directory that targets a denied path is refused. Directory-walking tools (`boundless_search`, `boundless_find_symbol`, `boundless_ast_query`) skip denied paths.
 
