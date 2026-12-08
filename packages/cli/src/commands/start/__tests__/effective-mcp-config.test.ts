@@ -138,6 +138,49 @@ describe("resolveEffectiveMcpConfig (#492)", () => {
 		deleteClusterRemoteMcpServer(db, "r", SITE);
 		expect(resolveEffectiveMcpConfig(ctx(null), null).servers).toHaveLength(0);
 	});
+
+	it("defers cluster OAuth servers (explicit or auto-discovered with a live grant) until credentials exist", () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "openrouter", transport: "http", url: "https://o.test", auth: { type: "oauth" } },
+			SITE,
+		);
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "sentry", transport: "http", url: "https://sentry.test" },
+			SITE,
+		);
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "plain", transport: "http", url: "https://plain.test" },
+			SITE,
+		);
+		insertOAuthGrant("sentry", "active");
+
+		const skipped = new Set<string>();
+		const logOnce = new Set<string>();
+		const booting = resolveEffectiveMcpConfig(ctx(null), null, { skipped, logOnce });
+		expect(booting.servers.map((s) => s.name)).toEqual(["plain"]);
+		expect([...skipped].sort()).toEqual(["openrouter", "sentry"]);
+		resolveEffectiveMcpConfig(ctx(null), null, { logOnce });
+		expect(logs.filter((l) => l.msg.includes("deferring cluster OAuth")).length).toBe(2);
+
+		const ready = resolveEffectiveMcpConfig(ctx(null), reader({}));
+		expect(ready.servers.map((s) => s.name).sort()).toEqual(["openrouter", "plain", "sentry"]);
+	});
+
+	it("still connects an unauthenticated cluster server with no oauth grant before credentials exist", () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "plain", transport: "http", url: "https://plain.test" },
+			SITE,
+		);
+		insertOAuthGrant("plain", "revoked");
+		const skipped = new Set<string>();
+		const cfg = resolveEffectiveMcpConfig(ctx(null), null, { skipped });
+		expect(cfg.servers.map((s) => s.name)).toEqual(["plain"]);
+		expect(skipped.size).toBe(0);
+	});
 });
 
 describe("createSerializedReloadQueue", () => {

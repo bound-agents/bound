@@ -184,4 +184,50 @@ describe("ClusterAwareMcpTokenStore (#492, R-CS15/R-CS24)", () => {
 		});
 		expect(live).toEqual({ ok: false, error: { kind: "no_bundle" } });
 	});
+
+	it("throws from provider.tokens() on a transient store outage instead of returning undefined", async () => {
+		const hub = hostStore(HUB, credentialService(HUB, true));
+		await hub.store.saveBundle(CLUSTER, bundle("at-live"));
+		// Boot window: the credential service does not exist yet.
+		const booting = new ClusterAwareMcpTokenStore({
+			db,
+			siteId: SPOKE,
+			local: new McpTokenStore(join(tmp, SPOKE, "mcp-auth.json")),
+			getCredentialService: () => null,
+			isClusterServer: (name) => name === CLUSTER,
+		});
+		const live = await booting.getValidAccessToken(CLUSTER, async () => {
+			throw new Error("unused");
+		});
+		expect(live.ok).toBe(false);
+		expect(!live.ok && live.error.kind).toBe("transient");
+
+		const provider = new McpOAuthProvider(
+			db,
+			booting,
+			{ name: CLUSTER, url: "https://mcp.linear.app/mcp" },
+			HUB,
+			new RaiseDebouncer(),
+		);
+		await expect(Promise.resolve().then(() => provider.tokens())).rejects.toThrow(
+			/transient OAuth token error for "linear": credential store unavailable/,
+		);
+		// No challenge was raised for the outage.
+		const challenges = db
+			.query("SELECT COUNT(*) AS n FROM mcp_auth_challenges WHERE server_name = ?")
+			.get(CLUSTER) as { n: number };
+		expect(challenges.n).toBe(0);
+	});
+
+	it("still returns undefined from provider.tokens() when there is no bundle", async () => {
+		const hub = hostStore(HUB, credentialService(HUB, true));
+		const provider = new McpOAuthProvider(
+			db,
+			hub.store,
+			{ name: CLUSTER, url: "https://mcp.linear.app/mcp" },
+			HUB,
+			new RaiseDebouncer(),
+		);
+		expect(await provider.tokens()).toBeUndefined();
+	});
 });

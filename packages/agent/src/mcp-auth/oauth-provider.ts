@@ -351,13 +351,25 @@ export class McpOAuthProvider {
 	 * SDK an owner-refreshed access token and NO refresh token, so the SDK never
 	 * rotates the shared grant itself; a lost grant falls through to
 	 * {@link redirectToAuthorization} and raises the shared challenge.
+	 *
+	 * A transient failure (credential store not ready, vault key missing, owner
+	 * unreachable) throws instead: returning undefined would let the SDK treat a
+	 * temporary outage as "no tokens", hit 401, and flip the shared challenge
+	 * back to pending. The throw fails the connect into the retryable path.
 	 */
 	private async centralTokens(): Promise<StoredOAuthTokens | undefined> {
 		const live = await this.store.getValidAccessToken(this.server.name, async () => ({
 			ok: false,
 			error: { kind: "transient", detail: "central refresh" },
 		}));
-		if (!live.ok) return undefined;
+		if (!live.ok) {
+			if (live.error.kind === "transient") {
+				throw new Error(
+					`transient OAuth token error for "${this.server.name}": ${live.error.detail}`,
+				);
+			}
+			return undefined;
+		}
 		const bundle = this.store.getBundle(this.server.name);
 		return {
 			access_token: live.value,
