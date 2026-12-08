@@ -627,4 +627,61 @@ describe("McpServersView cluster registrations (#492)", () => {
 		const del = dom?.requests.find((r) => r.method === "DELETE");
 		expect(del?.path).toBe("/api/mcp/remote/linear");
 	});
+
+	it("shows syncing instead of divergent for a freshly updated registration", async () => {
+		const { target } = await mountView(
+			[
+				server({
+					name: "linear",
+					source: "cluster",
+					divergence: [{ field: "tools", message: "alpha has 3, beta has 2" }],
+				} as McpServer),
+			],
+			{ remote: [{ ...linearRemote, modified_at: new Date().toISOString() }] },
+		);
+		const badge = target.querySelector(".syncing-badge");
+		expect(badge?.textContent).toContain("syncing");
+		expect(badge?.getAttribute("title")).toBe(
+			"Configuration updated recently; hosts are still reconnecting.",
+		);
+		expect(target.querySelector(".divergence-badge")).toBeNull();
+		expect(target.textContent).not.toContain("⚠ divergent");
+		await dom?.fire(target.querySelector("button.server-row") as Element, "click");
+		const note = target.querySelector('[data-testid="syncing-note"]');
+		expect(note?.textContent).toContain("Propagating updated configuration across cluster hosts");
+	});
+
+	it("keeps the divergent badge once the propagation window has passed", async () => {
+		const { target } = await mountView(
+			[
+				server({
+					name: "linear",
+					source: "cluster",
+					divergence: [{ field: "tools", message: "alpha has 3, beta has 2" }],
+				} as McpServer),
+			],
+			{ remote: [{ ...linearRemote, modified_at: new Date(Date.now() - 120_000).toISOString() }] },
+		);
+		expect(target.querySelector(".syncing-badge")).toBeNull();
+		expect(target.textContent).toContain("⚠ divergent");
+		await dom?.fire(target.querySelector("button.server-row") as Element, "click");
+		expect(target.querySelector('[data-testid="syncing-note"]')).toBeNull();
+		expect(target.textContent).toContain("Divergence warnings");
+	});
+
+	it("marks a server as propagating immediately after saving an edit", async () => {
+		const { target } = await mountWithRoutes(
+			[server({ name: "linear", source: "cluster" } as McpServer)],
+			[linearRemote],
+			(d) => d.route("PUT", "/api/mcp/remote/linear", () => ({ server: linearRemote })),
+		);
+		expect(target.querySelector(".syncing-badge")).toBeNull();
+		await dom?.fire(target.querySelector("button.server-row") as Element, "click");
+		await dom?.fire(buttonByText(target, "Edit"), "click");
+		const modal = document.querySelector(".modal") as Element;
+		await dom?.fire(modal.querySelector("form.remote-form") as Element, "submit");
+		await dom?.settle();
+		expect(target.querySelector(".syncing-badge")?.textContent).toContain("syncing");
+		expect(target.querySelector('[data-testid="syncing-note"]')).toBeTruthy();
+	});
 });

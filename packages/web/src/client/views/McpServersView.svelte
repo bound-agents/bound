@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { LockKeyhole, ShieldAlert } from "lucide-svelte";
+	import { LockKeyhole, RefreshCw, ShieldAlert } from "lucide-svelte";
 	import { onDestroy, onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import Page from "../components/Page.svelte";
@@ -67,6 +67,8 @@
 		auth?: { type: "oauth"; scopes?: string[]; client_id?: string };
 		has_headers: boolean;
 		has_client_secret: boolean;
+		/** Last write to the cluster_config registration row (ISO 8601). */
+		modified_at?: string;
 	}
 
 	/**
@@ -114,12 +116,28 @@
 
 	const remoteByName = $derived(new Map(remoteServers.map((r) => [r.name, r])));
 
+	/**
+	 * A registration change takes a while to reach every host: each one reloads
+	 * its MCP config, reconnects, and republishes its capability snapshot. Inside
+	 * this window, zero hosts or host disagreement reads as propagation, not drift.
+	 */
+	const PROPAGATION_WINDOW_MS = 45_000;
+	/** A local save always shows propagation feedback for at least this long. */
+	const INITIAL_SAVE_FEEDBACK_MS = 10_000;
+	const FAST_POLL_MS = 3000;
+
+	/** Server name → epoch ms of the last successful save from this view. */
+	let recentlySaved = $state<Record<string, number>>({});
+	/** Clock for the propagation window; ticks only while something propagates. */
+	let nowMs = $state(Date.now());
+
 	async function loadRemote(): Promise<void> {
 		try {
 			remoteServers = (await client.listRemoteMcpServers()).servers;
 		} catch {
 			// Transient fetch failure — keep the last good snapshot.
 		}
+		nowMs = Date.now();
 	}
 
 	function openAdd(): void {
@@ -235,6 +253,8 @@
 		saving = true;
 		try {
 			await client.putRemoteMcpServer(name, input as never);
+			nowMs = Date.now();
+			recentlySaved = { ...recentlySaved, [name]: nowMs };
 			closeForm();
 			await Promise.all([loadRemote(), loadServers()]);
 		} catch (e) {
@@ -339,7 +359,72 @@
 			// Transient fetch failure — keep the last good snapshot.
 		}
 		loading = false;
+		nowMs = Date.now();
 	}
+
+	function isPropagating(server: McpServer, now: number): boolean {
+		const remote = remoteByName.get(server.name);
+		if (!remote && server.source !== "cluster") return false;
+		const savedAt = recentlySaved[server.name];
+		const savedRecently = savedAt !== undefined && now - savedAt < PROPAGATION_WINDOW_MS;
+		const modifiedMs = remote?.modified_at ? Date.parse(remote.modified_at) : Number.NaN;
+		const modifiedRecently = !Number.isNaN(modifiedMs) && now - modifiedMs < PROPAGATION_WINDOW_MS;
+		if (!savedRecently && !modifiedRecently) return false;
+		return (
+			server.hosts.length === 0 ||
+			server.divergence.length > 0 ||
+			(savedAt !== undefined && now - savedAt < INITIAL_SAVE_FEEDBACK_MS)
+		);
+	}
+
+	const propagatingNames = $derived(
+		new Set(allServers.filter((s) => isPropagating(s, nowMs)).map((s) => s.name)),
+	);
+	const anyPropagating = $derived(propagatingNames.size > 0);
+
+	/**
+	 * Drop save markers once the window lapses, or early once hosts converge
+	 * (connected everywhere, no divergence) after the initial feedback period.
+	 */
+	$effect(() => {
+		const now = nowMs;
+		const byName = new Map(allServers.map((s) => [s.name, s]));
+		let changed = false;
+		const next: Record<string, number> = {};
+		for (const [name, savedAt] of Object.entries(recentlySaved)) {
+			const server = byName.get(name);
+			const expired = now - savedAt >= PROPAGATION_WINDOW_MS;
+			const converged =
+				server !== undefined &&
+				server.hosts.length > 0 &&
+				server.divergence.length === 0 &&
+				now - savedAt >= INITIAL_SAVE_FEEDBACK_MS;
+			if (expired || converged) {
+				changed = true;
+			} else {
+				next[name] = savedAt;
+			}
+		}
+		if (changed) recentlySaved = next;
+	});
+
+	// While anything propagates: tick the clock each second and poll fast.
+	// Both intervals stop as soon as nothing is in flight, and on destroy.
+	$effect(() => {
+		if (!anyPropagating) return;
+		const tick = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		const fastPoll = setInterval(() => {
+			loadServers();
+			loadRemote();
+			loadChallenges();
+		}, FAST_POLL_MS);
+		return () => {
+			clearInterval(tick);
+			clearInterval(fastPoll);
+		};
+	});
 
 	const handleChallengesUpdated = () => {
 		void loadChallenges();
@@ -387,10 +472,10 @@
 		);
 	}
 
-	function serverSummary(server: McpServer): string {
+	function serverSummary(server: McpServer, propagating: boolean): string {
 		const parts: string[] = [];
 		const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
-		if (server.hosts.length === 0) return "not connected yet";
+		if (server.hosts.length === 0) return propagating ? "connecting…" : "not connected yet";
 		if (hasCapabilityData(server)) {
 			parts.push(plural(server.tools.length, "tool"));
 			if (server.prompts !== undefined) parts.push(plural(server.prompts.length, "prompt"));
@@ -473,6 +558,7 @@
 				{#each allServers as server (server.name)}
 					{@const expanded = expandedName === server.name}
 					{@const remote = remoteByName.get(server.name)}
+					{@const propagating = propagatingNames.has(server.name)}
 					<div class="server" class:expanded>
 						<button class="server-row" onclick={() => toggleExpanded(server.name)}>
 							<span class="server-title">
@@ -485,7 +571,15 @@
 								{#if server.serverInfo?.version}
 									<span class="server-version">{server.serverInfo.version}</span>
 								{/if}
-								{#if server.divergence.length > 0}
+								{#if propagating}
+									<span
+										class="badge syncing-badge"
+										title="Configuration updated recently; hosts are still reconnecting."
+									>
+										<span class="spin-icon" aria-hidden="true"><RefreshCw size={11} /></span>
+										syncing
+									</span>
+								{:else if server.divergence.length > 0}
 									<span
 										class="badge divergence-badge"
 										title="Hosts disagree about this server's capabilities"
@@ -510,7 +604,7 @@
 								{/if}
 							</span>
 							<span class="server-meta">
-								{serverSummary(server)}
+								{serverSummary(server, propagating)}
 								<span class="chevron">{expanded ? "▾" : "▸"}</span>
 							</span>
 						</button>
@@ -532,6 +626,15 @@
 											</Btn>
 										</div>
 									</div>
+								{/if}
+								{#if propagating}
+									<p class="syncing-note" data-testid="syncing-note" role="status">
+										<span class="spin-icon" aria-hidden="true"><RefreshCw size={12} /></span>
+										<span>
+											Propagating updated configuration across cluster hosts — tool lists will
+											converge as each host reconnects.
+										</span>
+									</p>
 								{/if}
 								{#if challengesByServer[server.name]}
 									{@const ch = challengesByServer[server.name]}
@@ -570,10 +673,12 @@
 									</div>
 								{/if}
 								{#if server.hosts.length === 0}
-									<p class="status-note" data-testid="no-hosts-note">
-										Registered for the cluster; no host has connected to it yet. Hosts pick it up on
-										their next MCP reload.
-									</p>
+									{#if !propagating}
+										<p class="status-note" data-testid="no-hosts-note">
+											Registered for the cluster; no host has connected to it yet. Hosts pick it up
+											on their next MCP reload.
+										</p>
+									{/if}
 								{:else}
 									<h3 class="subsection">Available on</h3>
 									<div class="host-chips">
@@ -599,7 +704,9 @@
 								{/if}
 
 								{#if server.divergence.length > 0}
-									<h3 class="subsection">Divergence warnings</h3>
+									<h3 class="subsection">
+										{propagating ? "Hosts still converging" : "Divergence warnings"}
+									</h3>
 									{#each server.divergence as warning (warning.field)}
 										<div class="warning">
 											<span class="warning-field">{warning.field}</span>
@@ -961,6 +1068,46 @@
 	.auth-badge.pending {
 		color: var(--accent-2);
 		border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+	}
+
+	.syncing-badge {
+		color: var(--accent-2);
+		border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+	}
+
+	.syncing-note {
+		display: flex;
+		align-items: flex-start;
+		gap: 8px;
+		margin: 0;
+		padding: 6px 10px;
+		font-size: 12px;
+		color: var(--ink-2);
+		background: var(--paper-2);
+		border: 1px solid var(--rule-soft);
+		border-left: 2px solid var(--accent);
+	}
+
+	.syncing-note .spin-icon {
+		color: var(--accent);
+		margin-top: 2px;
+	}
+
+	.spin-icon {
+		display: inline-flex;
+		animation: mcp-spin 1.2s linear infinite;
+	}
+
+	@keyframes mcp-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.spin-icon {
+			animation: none;
+		}
 	}
 
 	.cluster-bar {
