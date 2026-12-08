@@ -1,5 +1,6 @@
-import { createLogger } from "@bound/shared";
+import { createLogger, type Logger } from "@bound/shared";
 import type {
+	LoggingLevel,
 	OAuthClientProvider,
 	Prompt,
 	Resource,
@@ -57,6 +58,14 @@ export interface MCPServerConfig {
 	 * is a bound `McpOAuthProvider` it is wrapped by `observeFetch` (#318).
 	 */
 	fetch?: typeof fetch;
+	/**
+	 * Minimum severity to request from the server via `logging/setLevel` after
+	 * every (re)connect. Sent only when the server advertises
+	 * `capabilities.logging`; unset leaves the server's own default in place.
+	 * Server log entries (`notifications/message`) are forwarded to Bound's
+	 * structured logger regardless of this setting.
+	 */
+	log_level?: LoggingLevel;
 }
 
 export type { Prompt, Resource, Tool };
@@ -103,6 +112,8 @@ const IMAGE_MIME_PREFIX = "image/";
 
 const logger = createLogger("@bound/agent", "mcp-client");
 
+/** Why a paginated `<x>/list` walk stopped before the server ran out of pages. */
+type ListTruncationReason = "repeated_cursor" | "page_limit" | "item_limit";
 /** Why a `resources/list` walk stopped before the server ran out of pages. */
 type ResourceListTruncationReason = "repeated_cursor" | "page_limit" | "resource_limit";
 
@@ -113,10 +124,101 @@ export interface ResourceListing {
 	reason?: ResourceListTruncationReason;
 }
 
-/** Ceiling on resources collected across all `resources/list` pages. */
-const MAX_RESOURCE_INVENTORY = 10_000;
-/** Ceiling on `resources/list` pages walked for one inventory. */
-const MAX_RESOURCE_PAGES = 200;
+/** Any paginated `<x>/list` result: items plus whether pagination stopped early. */
+export interface PaginatedListing<T> {
+	items: T[];
+	truncated: boolean;
+	reason?: ListTruncationReason;
+}
+
+/** Ceiling on items collected across all pages of one `<x>/list` walk. */
+export const MAX_LIST_ITEMS = 10_000;
+/** Ceiling on pages walked for one `<x>/list` inventory. */
+export const MAX_LIST_PAGES = 200;
+
+/**
+ * Walk every page of a cursor-paginated MCP `<x>/list` method. A repeated
+ * cursor (a server looping), the page ceiling, or the item ceiling stops the
+ * walk; each early stop is logged and reported through `truncated`/`reason`
+ * so a partial inventory is never mistaken for the whole one.
+ */
+export async function walkPaginatedList<T>(
+	method: string,
+	server: string,
+	fetchPage: (cursor: string | undefined) => Promise<{ items: T[]; nextCursor?: string }>,
+	log: Pick<Logger, "warn"> = logger,
+): Promise<PaginatedListing<T>> {
+	const items: T[] = [];
+	const seenCursors = new Set<string>();
+	let cursor: string | undefined;
+	for (let page = 0; page < MAX_LIST_PAGES; page++) {
+		const result = await fetchPage(cursor);
+		items.push(...result.items);
+		const next = result.nextCursor;
+		if (items.length >= MAX_LIST_ITEMS) {
+			const overflow = items.length > MAX_LIST_ITEMS || Boolean(next);
+			if (!overflow) return { items, truncated: false };
+			log.warn(`${method} stopped at the item ceiling with more pages remaining`, {
+				server,
+				limit: MAX_LIST_ITEMS,
+				pages: page + 1,
+			});
+			return { items: items.slice(0, MAX_LIST_ITEMS), truncated: true, reason: "item_limit" };
+		}
+		if (!next) return { items, truncated: false };
+		if (seenCursors.has(next)) {
+			log.warn(`${method} returned a repeated nextCursor; stopping pagination`, {
+				server,
+				cursor: next,
+				pages: page + 1,
+			});
+			return { items, truncated: true, reason: "repeated_cursor" };
+		}
+		seenCursors.add(next);
+		cursor = next;
+	}
+	log.warn(`${method} stopped at the page ceiling with nextCursor still present`, {
+		server,
+		limit: MAX_LIST_PAGES,
+		items: items.length,
+	});
+	return { items, truncated: true, reason: "page_limit" };
+}
+
+/**
+ * Forward one MCP `notifications/message` log entry into a structured logger,
+ * tagged with the producing server. MCP's eight syslog severities collapse
+ * onto the logger's four levels.
+ */
+export function forwardMcpLogMessage(
+	log: Pick<Logger, "debug" | "info" | "warn" | "error">,
+	server: string,
+	params: unknown,
+): void {
+	const p = (params ?? {}) as { level?: unknown; logger?: unknown; data?: unknown };
+	const level = typeof p.level === "string" ? p.level : "info";
+	const fields = {
+		server,
+		level,
+		...(typeof p.logger === "string" && { logger: p.logger }),
+		data: p.data,
+	};
+	const message = "[mcp] server log";
+	switch (level) {
+		case "debug":
+			log.debug(message, fields);
+			return;
+		case "info":
+		case "notice":
+			log.info(message, fields);
+			return;
+		case "warning":
+			log.warn(message, fields);
+			return;
+		default:
+			log.error(message, fields);
+	}
+}
 
 function isImageMime(mime: string | undefined): boolean {
 	return typeof mime === "string" && mime.startsWith(IMAGE_MIME_PREFIX);
@@ -133,7 +235,7 @@ function isImageMime(mime: string | undefined): boolean {
  *   - resource (blob, image mime): treated as image → `images`
  *   - resource (blob, other mime): bytes → `documents` for file-table persist
  *   - resource_link: structured pointer → `resourceLinks` for passthrough
- *   - audio: stringified placeholder (out of scope; tracked separately)
+ *   - audio: base64 + mime → `documents` for file-table persist
  *
  * No silent drops — every recognized MCP content variant lands in some
  * output channel so the call site can decide how to surface it to the model.
@@ -155,10 +257,12 @@ export function extractMCPToolResult(
 				data: item.data as string,
 			});
 		} else if (item.type === "audio") {
-			// TODO: route to documents/files once we support audio-capable
-			// backends. For now, keep the legacy text placeholder so behavior
-			// doesn't change for audio-only MCP servers.
-			parts.push(`[audio: ${item.mimeType}]`);
+			// Audio rides the binary-resource path: the call site persists the
+			// bytes to the files table and emits a file_ref document block.
+			if (typeof item.data === "string") {
+				const mime = typeof item.mimeType === "string" ? item.mimeType : "audio/octet-stream";
+				documents.push({ media_type: mime, data: item.data });
+			}
 		} else if (item.type === "resource") {
 			const r = item.resource as Record<string, unknown>;
 			if ("text" in r && typeof r.text === "string") {
@@ -234,8 +338,11 @@ export class MCPClient {
 	private readonly resourceUpdatedListeners = new Set<ResourceUpdatedListener>();
 	private readonly toolListListeners = new Set<() => void>();
 
-	constructor(serverConfig: MCPServerConfig) {
+	private readonly log: Logger;
+
+	constructor(serverConfig: MCPServerConfig, options: { logger?: Logger } = {}) {
 		this.serverConfig = serverConfig;
+		this.log = options.logger ?? logger;
 		this.client = this.createSdkClient();
 	}
 
@@ -246,6 +353,9 @@ export class MCPClient {
 	 */
 	private createSdkClient(): Client {
 		const client = new Client({ name: "bound", version: "0.0.1" });
+		client.setNotificationHandler("notifications/message", (notification) => {
+			forwardMcpLogMessage(this.log, this.serverConfig.name, notification.params);
+		});
 		client.setNotificationHandler("notifications/resources/list_changed", () => {
 			for (const listener of this.resourceListListeners) {
 				try {
@@ -333,6 +443,34 @@ export class MCPClient {
 		}
 		this.connected = true;
 		this.connectionGeneration++;
+		await this.applyLogLevel();
+	}
+
+	/**
+	 * Send `logging/setLevel` when a level is configured and the server
+	 * advertises `capabilities.logging`. Runs after every connect, so
+	 * {@link reconnect} and a reload that builds a fresh client re-apply it. A
+	 * server rejecting the request is logged, never fatal to the connection.
+	 */
+	private async applyLogLevel(): Promise<void> {
+		const level = this.serverConfig.log_level;
+		if (!level) return;
+		if (!this.client.getServerCapabilities()?.logging) {
+			this.log.debug("[mcp] log_level configured but server does not advertise logging", {
+				server: this.serverConfig.name,
+				level,
+			});
+			return;
+		}
+		try {
+			await this.client.setLoggingLevel(level);
+		} catch (error) {
+			this.log.warn("[mcp] logging/setLevel failed", {
+				server: this.serverConfig.name,
+				level,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	/**
@@ -365,11 +503,18 @@ export class MCPClient {
 	}
 
 	async listTools(): Promise<Tool[]> {
+		return (await this.listToolsWithStatus()).items;
+	}
+
+	/** Walk every `tools/list` page (see {@link walkPaginatedList}). */
+	async listToolsWithStatus(): Promise<PaginatedListing<Tool>> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
-		const result = await this.client.listTools();
-		return result.tools;
+		return walkPaginatedList("tools/list", this.serverConfig.name, async (cursor) => {
+			const result = await this.client.listTools(cursor ? { cursor } : undefined);
+			return { items: result.tools, nextCursor: result.nextCursor };
+		});
 	}
 
 	async listResources(): Promise<Resource[]> {
@@ -388,54 +533,35 @@ export class MCPClient {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
-		const server = this.serverConfig.name;
-		const resources: Resource[] = [];
-		const seenCursors = new Set<string>();
-		let cursor: string | undefined;
-		for (let page = 0; page < MAX_RESOURCE_PAGES; page++) {
-			const result = await this.client.listResources(cursor ? { cursor } : undefined);
-			resources.push(...result.resources);
-			const next = result.nextCursor;
-			if (resources.length >= MAX_RESOURCE_INVENTORY) {
-				const overflow = resources.length > MAX_RESOURCE_INVENTORY || Boolean(next);
-				if (!overflow) return { resources, truncated: false };
-				logger.warn("resources/list stopped at the resource ceiling with more pages remaining", {
-					server,
-					limit: MAX_RESOURCE_INVENTORY,
-					pages: page + 1,
-				});
-				return {
-					resources: resources.slice(0, MAX_RESOURCE_INVENTORY),
-					truncated: true,
-					reason: "resource_limit",
-				};
-			}
-			if (!next) return { resources, truncated: false };
-			if (seenCursors.has(next)) {
-				logger.warn("resources/list returned a repeated nextCursor; stopping pagination", {
-					server,
-					cursor: next,
-					pages: page + 1,
-				});
-				return { resources, truncated: true, reason: "repeated_cursor" };
-			}
-			seenCursors.add(next);
-			cursor = next;
-		}
-		logger.warn("resources/list stopped at the page ceiling with nextCursor still present", {
-			server,
-			limit: MAX_RESOURCE_PAGES,
-			resources: resources.length,
-		});
-		return { resources, truncated: true, reason: "page_limit" };
+		const listing = await walkPaginatedList(
+			"resources/list",
+			this.serverConfig.name,
+			async (cursor) => {
+				const result = await this.client.listResources(cursor ? { cursor } : undefined);
+				return { items: result.resources, nextCursor: result.nextCursor };
+			},
+		);
+		if (!listing.truncated) return { resources: listing.items, truncated: false };
+		return {
+			resources: listing.items,
+			truncated: true,
+			reason: listing.reason === "item_limit" ? "resource_limit" : listing.reason,
+		};
 	}
 
 	async listPrompts(): Promise<Prompt[]> {
+		return (await this.listPromptsWithStatus()).items;
+	}
+
+	/** Walk every `prompts/list` page (see {@link walkPaginatedList}). */
+	async listPromptsWithStatus(): Promise<PaginatedListing<Prompt>> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
-		const result = await this.client.listPrompts();
-		return result.prompts;
+		return walkPaginatedList("prompts/list", this.serverConfig.name, async (cursor) => {
+			const result = await this.client.listPrompts(cursor ? { cursor } : undefined);
+			return { items: result.prompts, nextCursor: result.nextCursor };
+		});
 	}
 
 	async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {

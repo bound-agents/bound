@@ -145,6 +145,20 @@ export class ModelRouter {
 	 * (its expansion is complete) and on reload.
 	 */
 	private pendingDefault: { id: string; namespaceId: string } | null;
+	/**
+	 * Dynamic backends registered through `addDynamicBackend` with an owning
+	 * namespace, keyed by backend id. `reload()` uses this to carry a namespace's
+	 * previously-registered lineup across the reload until the fresh placeholder's
+	 * lineup lands, so a SIGHUP / OAuth reload never opens a routing blackout
+	 * window where every expanded id reports "Model not available" (#511).
+	 */
+	private dynamicOwners: Map<string, string> = new Map();
+	/**
+	 * Dynamic ids carried over by the last `reload()` and not yet re-registered by
+	 * their namespace's new lineup. Dropped when that namespace's placeholder is
+	 * removed (its replacement lineup is complete).
+	 */
+	private carriedDynamic: Set<string> = new Set();
 
 	constructor(
 		backends: Map<string, LLMBackend>,
@@ -208,19 +222,59 @@ export class ModelRouter {
 		for (const backend of prior.values()) {
 			backend.readiness?.dispose();
 		}
+
+		// Carry each namespace's previously-registered dynamic lineup into the new
+		// state while that namespace's fresh placeholder is still awaiting its
+		// lineup (#511). The swap is then atomic from a router reader's view: the
+		// old expanded ids stay resolvable until the replacement registers (which
+		// overwrites them) and the placeholder's removal drops any the new lineup
+		// no longer contains. A static row with the same id takes precedence, and
+		// a namespace dropped from config takes its lineup with it.
+		const carried = new Map<string, string>();
+		const carriedNotReady: string[] = [];
+		for (const [id, owner] of this.dynamicOwners) {
+			if (next.backends.has(id)) continue;
+			const placeholder = next.backends.get(owner);
+			if (!placeholder?.readiness || placeholder.readiness.isReady()) continue;
+			const backend = prior.get(id);
+			if (!backend) continue;
+			next.backends.set(id, backend);
+			const caps = this.effectiveCaps.get(id);
+			if (caps) next.effectiveCaps.set(id, caps);
+			const routeIdentity = this.routeIdentities.get(id);
+			if (routeIdentity) next.routeIdentities.set(id, routeIdentity);
+			const backendConfig = this.backendConfigs.get(id);
+			if (backendConfig) next.backendConfigs.set(id, backendConfig);
+			if (this.notReady.has(id)) carriedNotReady.push(id);
+			carried.set(id, owner);
+		}
+
 		this.backends = next.backends;
 		this.defaultId = next.defaultId;
 		this.pendingDefault = next.pendingDefault;
 		this.effectiveCaps = next.effectiveCaps;
 		this.routeIdentities = next.routeIdentities;
 		this.backendConfigs = next.backendConfigs;
+		this.dynamicOwners = new Map(carried);
+		this.carriedDynamic = new Set(carried.keys());
 		this.routeHealth.reset();
-		// Re-seed not-ready from the freshly-constructed readiness backends.
-		this.notReady = new Set(
-			Array.from(next.backends.entries())
+		// Re-seed not-ready from the freshly-constructed readiness backends, plus
+		// any carried id the catalog gate had excluded before the reload.
+		this.notReady = new Set([
+			...Array.from(next.backends.entries())
 				.filter(([, b]) => b.readiness && !b.readiness.isReady())
 				.map(([id]) => id),
-		);
+			...carriedNotReady,
+		]);
+	}
+
+	/**
+	 * Dynamic backend ids `reload()` carried over from the prior lineup that their
+	 * namespace has not re-registered yet. The CLI reload path uses this to keep
+	 * the matching shared-config (pricing/context) rows alive alongside them.
+	 */
+	listCarriedDynamicBackendIds(): string[] {
+		return Array.from(this.carriedDynamic);
 	}
 
 	getBackend(modelId?: string): LLMBackend {
@@ -536,7 +590,9 @@ export class ModelRouter {
 	 * Add (or replace) a concrete model backend at runtime — e.g. when a
 	 * dynamic provider's lineup fetch resolves and materializes one backend per
 	 * model id. Sets the backend, its effective caps, and (optionally) its route
-	 * not-ready flag for the id.
+	 * not-ready flag for the id. `ownerNamespaceId` names the self-configuring
+	 * namespace whose lineup produced the backend, so a later `reload()` can keep
+	 * it resolvable until that namespace's replacement lineup registers (#511).
 	 */
 	addDynamicBackend(
 		id: string,
@@ -545,6 +601,7 @@ export class ModelRouter {
 		maxOutputTokens?: number,
 		routeIdentity?: { routeId: RouteId; reasoningOrigin: string },
 		config?: BackendConfig,
+		ownerNamespaceId?: string,
 	): void {
 		// A `default` naming this expanded id was recorded at construction; the
 		// lineup has now produced it, so the placeholder can stop standing in.
@@ -552,6 +609,10 @@ export class ModelRouter {
 			this.defaultId = id;
 			this.pendingDefault = null;
 		}
+		// A re-registration replaces any carried-over copy from a prior reload.
+		this.carriedDynamic.delete(id);
+		if (ownerNamespaceId !== undefined) this.dynamicOwners.set(id, ownerNamespaceId);
+		else this.dynamicOwners.delete(id);
 		this.backends.set(id, backend);
 		this.effectiveCaps.set(id, caps);
 		if (routeIdentity) this.routeIdentities.set(id, routeIdentity);
@@ -587,16 +648,32 @@ export class ModelRouter {
 
 	/** Remove a backend (e.g. the namespace placeholder after expansion). */
 	removeBackend(id: string): void {
-		this.backends.delete(id);
-		this.effectiveCaps.delete(id);
-		this.routeIdentities.delete(id);
-		this.notReady.delete(id);
-		this.routeHealth.clear(id);
+		this.dropBackendState(id);
+		this.dynamicOwners.delete(id);
+		this.carriedDynamic.delete(id);
+		// The namespace's replacement lineup is complete once its placeholder is
+		// removed: any id carried across the last reload that the new lineup did
+		// not re-register is gone from the provider, so drop it now.
+		for (const carriedId of [...this.carriedDynamic]) {
+			if (this.dynamicOwners.get(carriedId) !== id) continue;
+			this.dropBackendState(carriedId);
+			this.backendConfigs.delete(carriedId);
+			this.dynamicOwners.delete(carriedId);
+			this.carriedDynamic.delete(carriedId);
+		}
 		// The owning namespace's expansion is complete once its placeholder is
 		// removed; a requested expanded default that never registered is
 		// abandoned. The CLI registrar redirects the default to the lineup's
 		// preferred id and reconciles the live shared config.
 		if (this.pendingDefault?.namespaceId === id) this.pendingDefault = null;
+	}
+
+	private dropBackendState(id: string): void {
+		this.backends.delete(id);
+		this.effectiveCaps.delete(id);
+		this.routeIdentities.delete(id);
+		this.notReady.delete(id);
+		this.routeHealth.clear(id);
 	}
 
 	/** Clear the not-ready flag for an id (it has become selectable). */

@@ -508,7 +508,20 @@ async function bootNode(
 		// sample-validated, and atomically published the candidate pricing
 		// callbacks. Schema rows no longer contain those functions, so compiling
 		// oldConfig here would clear the live registry rather than restore it.
+		const priorShared = appContext.config.modelBackends;
+		// reload() swaps atomically: a namespace's previously-registered expanded
+		// backends stay resolvable until its replacement lineup registers (#511).
 		modelRouter.reload(toRouterConfig(newConfig, configDir));
+		// Keep the shared pricing/context rows for those carried-over backends so
+		// turns they serve during the swap still price correctly. The registrar
+		// replaces (or drops) them when the new lineup lands.
+		const carried = new Set(modelRouter.listCarriedDynamicBackendIds());
+		if (carried.size > 0 && priorShared !== newConfig) {
+			const present = new Set(newConfig.backends.map((b) => b.id));
+			newConfig.backends.push(
+				...priorShared.backends.filter((b) => carried.has(b.id) && !present.has(b.id)),
+			);
+		}
 		appContext.config.modelBackends = newConfig;
 		// Re-resolve the catalog and re-apply resolved metadata to the local
 		// routing path: `reload()` rebuilt the router from static config, dropping

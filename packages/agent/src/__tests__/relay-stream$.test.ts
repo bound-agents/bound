@@ -3,8 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertDurableWork } from "@bound/core";
 import type { StreamChunk } from "@bound/llm";
 import { setTraceExporter, TypedEventEmitter } from "@bound/shared";
-import { lastValueFrom, Subject } from "rxjs";
-import { tap } from "rxjs/operators";
+import { lastValueFrom, Subject, tap } from "rxjs";
 import { createRelayStream$ } from "../relay-stream$";
 
 const mockLogger = {
@@ -853,6 +852,140 @@ describe("createRelayStream$", () => {
 		expect(new Set(rows.map((row) => row.stream_id)).size).toBe(1);
 	});
 });
+describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => {
+	let db: Database;
+	afterEach(() => cleanup(db));
+
+	async function secondStreamIdAfter(database: Database, firstStreamId: string): Promise<string> {
+		await pollUntil(
+			() =>
+				(
+					database
+						.prepare("SELECT COUNT(*) as cnt FROM durable_work WHERE kind = 'inference'")
+						.get() as { cnt: number }
+				).cnt >= 2,
+			{ timeoutMs: 5000, intervalMs: 25 },
+		);
+		const row = database
+			.prepare(
+				"SELECT stream_id FROM durable_work WHERE kind = 'inference' AND stream_id != ? ORDER BY rowid DESC LIMIT 1",
+			)
+			.get(firstStreamId) as { stream_id: string } | null;
+		if (!row) throw new Error("second inference row not found");
+		return row.stream_id;
+	}
+
+	async function runFailover(
+		errorPayload: Record<string, unknown>,
+		opts: { chunkBeforeError?: boolean; hosts?: number; expectFailover?: boolean } = {},
+	): Promise<{ chunks: StreamChunk[]; error: Error | null; inferenceRows: number }> {
+		({ db } = createTestDb());
+		const eventBus = new TypedEventEmitter();
+		const hostIds = ["spoke-1", "spoke-2"].slice(0, opts.hosts ?? 2);
+		const chunks: StreamChunk[] = [];
+		const stream$ = createRelayStream$(
+			{ db, eventBus, siteId: "hub", logger: mockLogger },
+			payloadFixture as any,
+			hostIds.map((id) => eligibleHostFixture(id, `${id}.local`)) as any,
+			new Subject<void>(),
+			undefined,
+			{ perHostTimeoutMs: 10_000, firstTokenTimeoutMs: 10_000, pollIntervalMs: 25 },
+		);
+		let error: Error | null = null;
+		const done = lastValueFrom(stream$.pipe(tap((chunk) => chunks.push(chunk))), {
+			defaultValue: undefined,
+		}).catch((err) => {
+			error = err;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const firstStreamId = getStreamIdFromOutbox(db);
+		if (opts.chunkBeforeError) {
+			insertRelayInboxEntry(db, {
+				id: "first-chunk",
+				sourceSiteId: hostIds[0],
+				kind: "stream_chunk",
+				streamId: firstStreamId,
+				payload: JSON.stringify({ seq: 0, chunks: [{ type: "text", content: "partial" }] }),
+			});
+			eventBus.emit("relay:inbox", { stream_id: firstStreamId, kind: "stream_chunk" as const });
+			await pollUntil(() => chunks.length > 0, { timeoutMs: 5000, intervalMs: 10 });
+		}
+		insertRelayInboxEntry(db, {
+			id: "first-error",
+			sourceSiteId: hostIds[0],
+			kind: "error",
+			streamId: firstStreamId,
+			payload: JSON.stringify(errorPayload),
+		});
+		eventBus.emit("relay:inbox", { stream_id: firstStreamId, kind: "error" as const });
+
+		if (hostIds.length > 1 && !opts.chunkBeforeError && opts.expectFailover !== false) {
+			const secondStreamId = await secondStreamIdAfter(db, firstStreamId);
+			insertRelayInboxEntry(db, {
+				id: "second-end",
+				sourceSiteId: hostIds[1],
+				kind: "stream_end",
+				streamId: secondStreamId,
+				payload: JSON.stringify({ seq: 0, chunks: [{ type: "text", content: "from spoke-2" }] }),
+			});
+			eventBus.emit("relay:inbox", { stream_id: secondStreamId, kind: "stream_end" as const });
+		}
+		await done;
+		const inferenceRows = (
+			db.prepare("SELECT COUNT(*) as cnt FROM durable_work WHERE kind = 'inference'").get() as {
+				cnt: number;
+			}
+		).cnt;
+		return { chunks, error, inferenceRows };
+	}
+
+	it("fails over to the next host on a retriable executor-shutdown error", async () => {
+		const result = await runFailover({ error: "executor shutting down", retriable: true });
+		expect(result.error).toBeNull();
+		expect(result.inferenceRows).toBe(2);
+		expect(result.chunks).toEqual([{ type: "text", content: "from spoke-2" }]);
+	});
+
+	it("fails over to the next host on 'Model not available on this host' (host-scoped miss)", async () => {
+		const result = await runFailover({
+			error: "Model not available on this host: test-model",
+			retriable: false,
+		});
+		expect(result.error).toBeNull();
+		expect(result.inferenceRows).toBe(2);
+		expect(result.chunks).toEqual([{ type: "text", content: "from spoke-2" }]);
+	});
+
+	it("surfaces the host-scoped error itself when no further host remains", async () => {
+		const result = await runFailover(
+			{ error: "Model not available on this host: test-model", retriable: false },
+			{ hosts: 1 },
+		);
+		expect(result.error?.message).toBe("Model not available on this host: test-model");
+		expect(result.inferenceRows).toBe(1);
+	});
+
+	it("does not fail over once a chunk from the failing host reached downstream", async () => {
+		const result = await runFailover(
+			{ error: "executor shutting down", retriable: true },
+			{ chunkBeforeError: true },
+		);
+		expect(result.error?.message).toBe("executor shutting down");
+		expect(result.inferenceRows).toBe(1);
+		expect(result.chunks).toEqual([{ type: "text", content: "partial" }]);
+	});
+
+	it("does not fail over on a provider error carrying typed metadata", async () => {
+		const result = await runFailover(
+			{ error: "rate limited", retriable: true, provider: "bedrock", status_code: 429 },
+			{ expectFailover: false },
+		);
+		// The provider error ends the turn on host 0; host 1 is never contacted.
+		expect(result.error?.message).toBe("rate limited");
+		expect(result.inferenceRows).toBe(1);
+	});
+});
+
 describe("createRelayStream$ — 4D-D durable chunk union", () => {
 	let db: Database;
 

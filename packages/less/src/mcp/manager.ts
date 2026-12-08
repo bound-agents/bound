@@ -27,6 +27,7 @@ function configsEqual(a: McpServerConfig, b: McpServerConfig): boolean {
 	if (a.name !== b.name || a.transport !== b.transport || a.enabled !== b.enabled) return false;
 	if (!sameJson(a.allowTools ?? null, b.allowTools ?? null)) return false;
 	if (!sameJson(a.confirm ?? [], b.confirm ?? [])) return false;
+	if ((a.logLevel ?? null) !== (b.logLevel ?? null)) return false;
 	if (a.transport === "stdio" && b.transport === "stdio") {
 		return (
 			a.command === b.command &&
@@ -53,6 +54,43 @@ function disabledState(config: McpServerConfig): McpServerState {
  * non-fatal `failed` server.
  */
 const DEFAULT_MCP_CONNECT_TIMEOUT_MS = 10_000;
+
+/** Ceiling on tools collected across all `tools/list` pages for one server. */
+export const MAX_MCP_LIST_ITEMS = 10_000;
+/** Ceiling on `tools/list` pages walked for one server. */
+export const MAX_MCP_LIST_PAGES = 200;
+
+type McpLogFields = Record<string, unknown>;
+
+/**
+ * Forward one MCP `notifications/message` entry into the app log, tagged with
+ * the server name. MCP's eight syslog severities collapse onto the logger's
+ * four levels (`debug` lands in the per-connection log only).
+ */
+export function forwardMcpServerLog(logger: AppLogger, serverName: string, params: unknown): void {
+	const p = (params ?? {}) as { level?: unknown; logger?: unknown; data?: unknown };
+	const level = typeof p.level === "string" ? p.level : "info";
+	const fields: McpLogFields = {
+		serverName,
+		level,
+		...(typeof p.logger === "string" && { logger: p.logger }),
+		data: p.data,
+	};
+	switch (level) {
+		case "debug":
+			logger.debug("mcp_server_log", fields);
+			return;
+		case "info":
+		case "notice":
+			logger.info("mcp_server_log", fields);
+			return;
+		case "warning":
+			logger.warn("mcp_server_log", fields);
+			return;
+		default:
+			logger.error("mcp_server_log", fields);
+	}
+}
 
 export interface McpServerManagerOptions {
 	/** Per-request timeout for the connect handshake and tool listing. */
@@ -95,6 +133,9 @@ export class McpServerManager {
 			name: "boundless",
 			version: "0.0.1",
 		});
+		client.setNotificationHandler("notifications/message", (notification) => {
+			forwardMcpServerLog(this.logger, config.name, notification.params);
+		});
 
 		let transport: StdioClientTransport | StreamableHTTPClientTransport;
 
@@ -117,9 +158,9 @@ export class McpServerManager {
 			// Both calls are bounded: see DEFAULT_MCP_CONNECT_TIMEOUT_MS.
 			const requestOptions = { timeout: this.connectTimeoutMs };
 			await client.connect(transport, requestOptions);
+			await this.applyLogLevel(client, config, requestOptions);
 
-			const toolsResult = await client.listTools(undefined, requestOptions);
-			const tools = toolsResult.tools || [];
+			const tools = await this.listAllTools(client, config.name, requestOptions);
 
 			this.servers.set(config.name, {
 				config,
@@ -145,6 +186,79 @@ export class McpServerManager {
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			throw new Error(`Failed to connect to MCP server ${config.name}: ${errorMessage}`);
 		}
+	}
+
+	/**
+	 * Send `logging/setLevel` when the entry configures `logLevel` and the
+	 * server advertises `capabilities.logging`. Runs on every connect, so a
+	 * reload that changes `logLevel` (a config change → reconnect) re-applies
+	 * it. A rejection is logged and never fails the connection.
+	 */
+	private async applyLogLevel(
+		client: Client,
+		config: McpServerConfig,
+		requestOptions: { timeout: number },
+	): Promise<void> {
+		if (!config.logLevel || !client.getServerCapabilities()?.logging) return;
+		try {
+			await client.setLoggingLevel(config.logLevel, requestOptions);
+		} catch (error) {
+			this.logger.warn("mcp_server_set_log_level_failed", {
+				serverName: config.name,
+				level: config.logLevel,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * Walk every `tools/list` page. A repeated cursor, the page ceiling, or the
+	 * tool ceiling stops the walk with a warning so a partial tool set is
+	 * visible in the log rather than silently mistaken for the whole one.
+	 */
+	private async listAllTools(
+		client: Client,
+		serverName: string,
+		requestOptions: { timeout: number },
+	): Promise<Tool[]> {
+		const tools: Tool[] = [];
+		const seenCursors = new Set<string>();
+		let cursor: string | undefined;
+		for (let page = 0; page < MAX_MCP_LIST_PAGES; page++) {
+			const result = await client.listTools(cursor ? { cursor } : undefined, requestOptions);
+			tools.push(...(result.tools ?? []));
+			const next = result.nextCursor;
+			if (tools.length >= MAX_MCP_LIST_ITEMS) {
+				if (tools.length > MAX_MCP_LIST_ITEMS || next) {
+					this.logger.warn("mcp_tools_list_truncated", {
+						serverName,
+						reason: "item_limit",
+						limit: MAX_MCP_LIST_ITEMS,
+						pages: page + 1,
+					});
+				}
+				return tools.slice(0, MAX_MCP_LIST_ITEMS);
+			}
+			if (!next) return tools;
+			if (seenCursors.has(next)) {
+				this.logger.warn("mcp_tools_list_truncated", {
+					serverName,
+					reason: "repeated_cursor",
+					cursor: next,
+					pages: page + 1,
+				});
+				return tools;
+			}
+			seenCursors.add(next);
+			cursor = next;
+		}
+		this.logger.warn("mcp_tools_list_truncated", {
+			serverName,
+			reason: "page_limit",
+			limit: MAX_MCP_LIST_PAGES,
+			tools: tools.length,
+		});
+		return tools;
 	}
 
 	/**

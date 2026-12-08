@@ -15,6 +15,7 @@
 		"./syntax": "./src/syntax.ts",
 		"./message-sender": "./src/message-sender.ts",
 		"./inline-media": "./src/inline-media.ts",
+		"./attachment-media": "./src/attachment-media.ts",
 		"./agent-name": "./src/agent-name.ts",
 		"./notification-format": "./src/notification-format.ts",
 		"./streaming-tool-input": "./src/streaming-tool-input.ts",

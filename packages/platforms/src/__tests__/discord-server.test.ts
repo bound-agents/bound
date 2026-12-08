@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { PROVIDER_IMAGE_BASE64_MAX_BYTES } from "@bound/llm";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
@@ -59,6 +60,11 @@ function createMockDiscordClient() {
 	const sendCalls: Array<{ channelId: string; content: string }> = [];
 	const editReplyCalls: string[] = [];
 	const commandSetCalls: unknown[][] = [];
+	// Global application commands already registered with Discord. A test can
+	// seed this before createDiscordServer runs to model out-of-band commands.
+	const existingCommands: Array<{ id: string; name: string; type: number }> = [];
+	const commandCreateCalls: Array<{ name: string }> = [];
+	const commandEditCalls: Array<{ id: string; data: { name: string } }> = [];
 	const interactionStore = new Map<string, MockDiscordInteraction>();
 	const createDMCalls: string[] = [];
 	const dmOverrides = new Map<string, { id?: string; error?: Error }>();
@@ -188,13 +194,29 @@ function createMockDiscordClient() {
 		isReady: () => true,
 		application: {
 			commands: {
+				// Bulk overwrite — must never be called (#505); tracked so tests can
+				// assert it stays untouched.
 				set: async (cmds: unknown[]) => {
 					commandSetCalls.push(cmds);
 					return cmds;
 				},
+				fetch: async () => new Map(existingCommands.map((c) => [c.id, c])),
+				create: async (data: { name: string }) => {
+					commandCreateCalls.push(data);
+					const created = { id: `cmd-${existingCommands.length + 1}`, type: 1, ...data };
+					existingCommands.push(created);
+					return created;
+				},
+				edit: async (id: string, data: { name: string }) => {
+					commandEditCalls.push({ id, data });
+					return { id, ...data };
+				},
 			},
 		},
 		_getCommandSetCalls: () => commandSetCalls,
+		_getCommandCreateCalls: () => commandCreateCalls,
+		_getCommandEditCalls: () => commandEditCalls,
+		_getExistingCommands: () => existingCommands,
 	};
 }
 
@@ -601,6 +623,87 @@ describe("Discord MCP Server", () => {
 			expect(attachment.size).toBe(2 * 1024 * 1024);
 		} finally {
 			// Restore original fetch
+			global.fetch = originalFetch;
+		}
+	});
+
+	it("AC1.8: Images whose base64 exceeds the provider cap surface as metadata-only file_ref", async () => {
+		const config: PlatformConnectorConfig = { allowed_users: [] };
+		const { server: discordServer, client: mcpClient } = await setupMCPConnection(config);
+		server = discordServer;
+		client = mcpClient;
+
+		const originalFetch = global.fetch;
+
+		try {
+			// PNG signature + payload sized so base64 exceeds PROVIDER_IMAGE_BASE64_MAX_BYTES (5 MB).
+			const rawSize = Math.ceil((PROVIDER_IMAGE_BASE64_MAX_BYTES / 4) * 3) + 3;
+			const largePng = Buffer.alloc(rawSize);
+			largePng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+
+			global.fetch = async () =>
+				({
+					ok: true,
+					bytes: async () => largePng,
+				}) as any;
+
+			await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
+
+			const messageWithAttachment: MockDiscordMessage = {
+				id: "msg-with-huge-image",
+				author: { id: "user-1", username: "testuser", displayName: null, bot: false },
+				content: "Message with huge image",
+				channelId: "ch-1",
+				channel: {
+					type: ChannelType.DM,
+					isDMBased: () => true,
+					sendTyping: async () => {},
+					send: async () => ({}),
+				},
+				attachments: new Map([
+					[
+						"att-huge",
+						{
+							id: "att-huge",
+							name: "huge.png",
+							size: rawSize,
+							url: "https://example.com/huge.png",
+						},
+					],
+				]),
+			};
+
+			await mockDiscordClient._triggerMessageCreate(messageWithAttachment);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+
+			const pollSchema = z.object({
+				events: z.array(z.unknown()),
+				cursor: z.string(),
+				nextPollMs: z.number(),
+			});
+			const pollResult = await mcpClient.request(
+				{
+					method: "events/poll",
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
+				},
+				pollSchema,
+			);
+
+			expect(pollResult.events.length).toBeGreaterThan(0);
+			const eventData = (pollResult.events[0] as Record<string, unknown>).data as Record<
+				string,
+				unknown
+			>;
+			const attachments = eventData.attachments as Array<Record<string, unknown>>;
+			expect(attachments).toHaveLength(1);
+			const attachment = attachments[0];
+			expect(attachment.type).toBe("file_ref");
+			expect(attachment.file_id).toBe("att-huge");
+			expect(attachment.filename).toBe("huge.png");
+			expect(attachment.size).toBe(rawSize);
+			expect(attachment.source).toBeUndefined();
+			expect(JSON.stringify(eventData).length).toBeLessThan(10_000);
+		} finally {
 			global.fetch = originalFetch;
 		}
 	});
@@ -1773,13 +1876,65 @@ describe("Discord MCP Server", () => {
 			const { server: discordServer, client: mcpClient } = await setupMCPConnection(config, [spec]);
 			server = discordServer;
 			client = mcpClient;
+			await new Promise((resolve) => setTimeout(resolve, 10));
 
-			const setCalls = mockDiscordClient._getCommandSetCalls();
-			expect(setCalls.length).toBe(1);
-			const registered = setCalls[0] as Array<{ name: string; description: string }>;
-			expect(registered.length).toBe(1);
-			expect(registered[0].name).toBe("model");
-			expect(registered[0].description).toContain("model");
+			expect(mockDiscordClient._getCommandSetCalls().length).toBe(0);
+			const created = mockDiscordClient._getCommandCreateCalls() as Array<{
+				name: string;
+				description: string;
+			}>;
+			expect(created.length).toBe(1);
+			expect(created[0].name).toBe("model");
+			expect(created[0].description).toContain("model");
+		});
+
+		it("#505: preserves out-of-band global commands (including context-menu) when registering", async () => {
+			const existing = mockDiscordClient._getExistingCommands();
+			existing.push(
+				{ id: "oob-ctx", name: "File for Later", type: 3 },
+				{ id: "oob-slash", name: "ping", type: 1 },
+			);
+			const config: PlatformConnectorConfig = { allowed_users: [] };
+			const { server: discordServer, client: mcpClient } = await setupMCPConnection(config, [
+				makeSpec(),
+			]);
+			server = discordServer;
+			client = mcpClient;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+
+			// No bulk overwrite, no edits of unmanaged commands — only /model created.
+			expect(mockDiscordClient._getCommandSetCalls().length).toBe(0);
+			expect(mockDiscordClient._getCommandEditCalls().length).toBe(0);
+			expect(mockDiscordClient._getCommandCreateCalls().map((c) => c.name)).toEqual(["model"]);
+			const names = mockDiscordClient._getExistingCommands().map((c) => c.name);
+			expect(names).toContain("File for Later");
+			expect(names).toContain("ping");
+			expect(names).toContain("model");
+		});
+
+		it("#505: edits an existing managed slash command in place instead of duplicating it", async () => {
+			const existing = mockDiscordClient._getExistingCommands();
+			existing.push(
+				{ id: "old-model", name: "model", type: 1 },
+				// A message context-menu command sharing the managed name is NOT a
+				// slash command and must not be edited.
+				{ id: "ctx-model", name: "model", type: 3 },
+				{ id: "oob-ctx", name: "File for Later", type: 3 },
+			);
+			const config: PlatformConnectorConfig = { allowed_users: [] };
+			const { server: discordServer, client: mcpClient } = await setupMCPConnection(config, [
+				makeSpec(),
+			]);
+			server = discordServer;
+			client = mcpClient;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+
+			expect(mockDiscordClient._getCommandSetCalls().length).toBe(0);
+			expect(mockDiscordClient._getCommandCreateCalls().length).toBe(0);
+			const edits = mockDiscordClient._getCommandEditCalls();
+			expect(edits.length).toBe(1);
+			expect(edits[0].id).toBe("old-model");
+			expect(edits[0].data.name).toBe("model");
 		});
 
 		it("routes a matching slash command to the handler deterministically (no event emitted)", async () => {

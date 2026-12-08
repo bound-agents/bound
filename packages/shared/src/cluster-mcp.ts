@@ -8,6 +8,7 @@
  * `cluster_config`.
  */
 import { z } from "zod";
+import { mcpLogLevelSchema } from "./config-schemas.js";
 
 export const CLUSTER_REMOTE_MCP_KEY_PREFIX = "mcp.remote:";
 
@@ -61,6 +62,7 @@ export const clusterRemoteMcpServerSchema = z.strictObject({
 	url: z.string().url(),
 	allow_tools: z.array(z.string()).optional(),
 	confirm: z.array(z.string()).optional(),
+	log_level: mcpLogLevelSchema.optional(),
 	headers_credential_id: z.string().min(1).optional(),
 	auth: clusterRemoteMcpAuthSchema.optional(),
 });

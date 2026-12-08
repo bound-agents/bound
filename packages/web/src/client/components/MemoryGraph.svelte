@@ -1,20 +1,40 @@
 <script lang="ts">
-	import type { MemoryGraphNode, MemoryGraphResponse, ThreadListEntry } from "@bound/client";
+	import type {
+		MemoryCurationMeta,
+		MemoryGraphNode,
+		MemoryGraphResponse,
+		ThreadListEntry,
+	} from "@bound/client";
 	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
-	import { renderMarkdown } from "../lib/markdown";
-	import { mermaid } from "../lib/mermaid";
+	import {
+		buildEgoGraph,
+		buildSchematic,
+		clusterCenter,
+		type EgoNode,
+		interchangePath,
+		layoutMacro,
+		searchNodes,
+		shortLabel,
+		type Tier,
+		tierOf,
+	} from "../lib/memory-schematic";
 	import { getLineCssVar } from "../lib/metro-lines";
+	import MemoryCurator from "./MemoryCurator.svelte";
 
+	// Memory Graph (#498): a bounded two-level schematic instead of a pannable
+	// canvas. Macro = pinned trunk + namespace cluster stations joined by
+	// bundled interchange lines. Micro = a 1–2 hop ego-graph around one entry
+	// with the #469 curator (Markdown viewer + edit/pin/tier/edges/prune) below.
 	interface Props {
-		/** When set, dim nodes that don't belong to this thread id. */
+		/** Thread hovered on the System Map; its pinned rules and clusters light up. */
 		selectedThreadId?: string | null;
-		/** When set, show a small "Memories from ..." chip with the thread title. */
+		/** Title of the hovered thread, for the "Memories from ..." callout. */
 		hoveredThreadTitle?: string | null;
 		hoveredThreadColor?: number | null;
-		/** Threads, used to resolve `source` -> line color for a node. */
+		/** Threads, used to resolve `source` -> line color. */
 		threads?: ThreadListEntry[];
-		/** Navigate helper (clicking a source-thread chip). */
+		/** Navigate helper (source-thread button). */
 		onNavigate?: (route: string) => void;
 	}
 
@@ -26,98 +46,36 @@
 		onNavigate,
 	}: Props = $props();
 
-	type Tier = "pinned" | "summary" | "default" | "detail";
-
-	const TIER_ORDER: Tier[] = ["pinned", "summary", "default", "detail"];
 	const TIER_LABEL: Record<Tier, string> = {
 		pinned: "PINNED",
 		summary: "SUMMARY",
 		default: "DEFAULT",
 		detail: "DETAIL",
 	};
-	const TIER_RADIUS: Record<Tier, number> = {
-		pinned: 9.5,
-		summary: 7,
-		default: 5.5,
-		detail: 4.5,
-	};
-	const TIER_STROKE: Record<Tier, { color: string; width: number }> = {
-		pinned: { color: "var(--accent)", width: 1.6 },
-		summary: { color: "var(--ink)", width: 1.2 },
-		default: { color: "var(--paper-2)", width: 0.6 },
-		detail: { color: "var(--rule-soft)", width: 0.4 },
-	};
-	const TIER_TEXT: Record<Tier, string> = {
-		pinned: "var(--accent)",
-		summary: "var(--ink)",
-		default: "var(--ink-2)",
-		detail: "var(--ink-4)",
-	};
+	const TIER_R: Record<Tier, number> = { pinned: 10, summary: 8.5, default: 7, detail: 5.5 };
+	const MIX_W = 96;
+	const NARROW_QUERY = "(max-width: 640px)";
 
-	const PREVIEW_SNIPPET_MAX = 160;
-	const VB_W = 1100;
-	const VB_H = 640;
-	const CX = VB_W / 2;
-	const TIER_Y: Record<Tier, number> = {
-		pinned: VB_H * 0.16,
-		summary: VB_H * 0.39,
-		default: VB_H * 0.62,
-		detail: VB_H * 0.84,
-	};
-	const TIER_SPAN: Record<Tier, number> = {
-		pinned: Math.PI * 0.3,
-		summary: Math.PI * 0.46,
-		default: Math.PI * 0.62,
-		detail: Math.PI * 0.72,
-	};
-	const TIER_RAD: Record<Tier, number> = {
-		pinned: 230,
-		summary: 330,
-		default: 430,
-		detail: 510,
-	};
-
-	interface PlacedNode extends MemoryGraphNode {
-		id: string;
-		x: number;
-		y: number;
-		radius: number;
-		lineColor: string;
-	}
+	type Focus = { kind: "cluster"; id: string } | { kind: "node"; key: string } | null;
 
 	let graph = $state<MemoryGraphResponse | null>(null);
+	let meta = $state<MemoryCurationMeta | null>(null);
 	let loading = $state(true);
 	let error = $state<string | null>(null);
+	let narrow = $state(false);
+	let focus = $state<Focus>(null);
+	/** Cluster the Micro view was entered from (kept while walking its ego-graph). */
+	let contextClusterId = $state<string | null>(null);
+	let hoveredHub = $state<string | null>(null);
+	let query = $state("");
+	let notice = $state<string | null>(null);
+	let pruneError = $state<string | null>(null);
+	let prunePrefix = $state("");
+	let pruning = $state(false);
 
-	let tierFilter = $state<Tier | null>(null);
-	let selectedNodeId = $state<string | null>(null);
-
-	let zoom = $state(1);
-	let pan = $state({ x: 0, y: 0 });
-	let svgEl = $state<SVGSVGElement | null>(null);
-	let dragState = $state<{ startX: number; startY: number; panX: number; panY: number } | null>(
-		null,
-	);
-
-	// Hover preview popover (#102a). Pixel position is relative to `.svg-wrap`
-	// and computed once at pointerenter; hovering again recomputes it.
-	const PREVIEW_W = 260;
-	const PREVIEW_H = 76;
-	const PREVIEW_GAP = 12;
-	const PREVIEW_MARGIN = 8;
-	let wrapEl = $state<HTMLDivElement | null>(null);
-	let hoveredNodeId = $state<string | null>(null);
-	let hoverPos = $state<{ left: number; top: number }>({
-		left: PREVIEW_MARGIN,
-		top: PREVIEW_MARGIN,
-	});
-
-	// Thread id -> color index lookup (for source coloring).
-	const threadColorMap = $derived(new Map(threads.map((t) => [t.id, t.color] as const)));
-
-	async function load(): Promise<void> {
+	async function load(silent = false): Promise<void> {
 		try {
-			loading = true;
+			if (!silent) loading = true;
 			error = null;
 			graph = await client.getMemoryGraph();
 		} catch (e) {
@@ -128,658 +86,571 @@
 		}
 	}
 
+	async function loadMeta(): Promise<void> {
+		try {
+			meta = await client.getMemoryMeta();
+		} catch {
+			meta = null;
+		}
+	}
+
+	async function refresh(): Promise<void> {
+		await Promise.all([load(true), loadMeta()]);
+	}
+
 	onMount(() => {
-		load();
-	});
-
-	// Deterministic placement along each tier's arc. Nodes from the same source
-	// thread sort together, so same-color "bouquets" form along the arc.
-	const placed = $derived.by<PlacedNode[]>(() => {
-		if (!graph || graph.nodes.length === 0) return [];
-
-		const byTier: Record<Tier, MemoryGraphNode[]> = {
-			pinned: [],
-			summary: [],
-			default: [],
-			detail: [],
+		void load();
+		void loadMeta();
+		const mq = typeof window.matchMedia === "function" ? window.matchMedia(NARROW_QUERY) : null;
+		if (!mq) return;
+		narrow = mq.matches;
+		const onChange = (e: MediaQueryListEvent) => {
+			narrow = e.matches;
 		};
-		for (const n of graph.nodes) {
-			const t = (TIER_ORDER.includes(n.tier as Tier) ? n.tier : "default") as Tier;
-			byTier[t].push(n);
-		}
-
-		const out: PlacedNode[] = [];
-		let i = 0;
-
-		for (const tier of TIER_ORDER) {
-			const nodes = byTier[tier];
-			nodes.sort((a, b) => {
-				const sa = a.source ?? "";
-				const sb = b.source ?? "";
-				if (sa !== sb) return sa.localeCompare(sb);
-				return (a.lineIndex ?? 0) - (b.lineIndex ?? 0);
-			});
-			const span = TIER_SPAN[tier];
-			const radius = TIER_RAD[tier];
-			const baseY = TIER_Y[tier];
-			nodes.forEach((n, idx) => {
-				const t = nodes.length === 1 ? 0.5 : idx / (nodes.length - 1);
-				const angle = Math.PI / 2 + span / 2 - t * span;
-				// Jitter is seeded from the key so it remains stable across renders.
-				let s = 0;
-				for (let c = 0; c < n.key.length; c++) s = (s * 31 + n.key.charCodeAt(c)) >>> 0;
-				const jx = ((s % 1000) / 1000 - 0.5) * 6;
-				const jy = (((s >> 10) % 1000) / 1000 - 0.5) * 4;
-				const x = CX + radius * Math.cos(angle) + jx;
-				const y = baseY + radius * Math.sin(angle) - radius + jy;
-				const color =
-					n.source && threadColorMap.has(n.source)
-						? getLineCssVar(threadColorMap.get(n.source) ?? 0)
-						: "var(--ink-2)";
-				out.push({
-					...n,
-					id: `n${i++}`,
-					x,
-					y,
-					radius: TIER_RADIUS[tier],
-					lineColor: color,
-				});
-			});
-		}
-		return out;
+		mq.addEventListener?.("change", onChange);
+		return () => mq.removeEventListener?.("change", onChange);
 	});
 
-	const placedById = $derived(new Map(placed.map((p) => [p.id, p] as const)));
-	const placedByKey = $derived(new Map(placed.map((p) => [p.key, p] as const)));
+	const threadColorMap = $derived(new Map(threads.map((t) => [t.id, t.color] as const)));
+	const nodes = $derived(graph?.nodes ?? []);
+	const edges = $derived(graph?.edges ?? []);
+	const nodeByKey = $derived(new Map(nodes.map((n) => [n.key, n] as const)));
+	const schematic = $derived(buildSchematic(nodes, edges));
+	const clusterById = $derived(new Map(schematic.clusters.map((c) => [c.id, c] as const)));
+	const macro = $derived(layoutMacro(schematic.clusters, narrow));
+	const maxWeight = $derived(Math.max(1, ...schematic.interchanges.map((i) => i.weight)));
 
-	const selectedNode = $derived(selectedNodeId ? (placedById.get(selectedNodeId) ?? null) : null);
-
-	// Render the selected memory's value as markdown, mirroring how prose is
-	// rendered everywhere else in the UI (MessageBubble / ReasoningBlock).
-	let renderedValue = $state("");
-	$effect(() => {
-		const value = selectedNode?.value;
-		if (!value) {
-			renderedValue = "";
-			return;
-		}
-		renderMarkdown(value)
-			.then((html) => {
-				renderedValue = html;
-			})
-			.catch((err: unknown) => {
-				console.error("[markdown] renderMarkdown failed:", err);
-				renderedValue = "";
-			});
-	});
-
-	const neighbors = $derived.by(() => {
-		if (!selectedNode || !graph) return [] as Array<PlacedNode & { _relation: string }>;
-		const seen = new Map<string, PlacedNode & { _relation: string }>();
-		for (const e of graph.edges) {
-			let other: PlacedNode | undefined;
-			if (e.sourceKey === selectedNode.key) other = placedByKey.get(e.targetKey);
-			else if (e.targetKey === selectedNode.key) other = placedByKey.get(e.sourceKey);
-			if (other && !seen.has(other.id)) {
-				seen.set(other.id, { ...other, _relation: e.relation });
-			}
-		}
-		return [...seen.values()].slice(0, 8);
-	});
-
-	// View computed from pan + zoom
-	const view = $derived.by(() => {
-		const w = VB_W / zoom;
-		const h = VB_H / zoom;
-		const maxX = VB_W - w;
-		const maxY = VB_H - h;
-		const x = zoom === 1 ? 0 : Math.max(0, Math.min(pan.x, maxX));
-		const y = zoom === 1 ? 0 : Math.max(0, Math.min(pan.y, maxY));
-		return { x, y, w, h };
-	});
-
-	function resetView(): void {
-		zoom = 1;
-		pan = { x: 0, y: 0 };
+	function lineColor(n: MemoryGraphNode | undefined): string {
+		if (!n?.source) return "var(--ink-2)";
+		const c = threadColorMap.get(n.source);
+		return c != null ? getLineCssVar(c) : "var(--ink-2)";
 	}
 
-	function focusOn(node: PlacedNode, z?: number): void {
-		const targetZoom = z ?? Math.max(zoom, 2);
-		const viewW = VB_W / targetZoom;
-		const viewH = VB_H / targetZoom;
-		zoom = targetZoom;
-		pan = { x: node.x - viewW / 2, y: node.y - viewH / 2 };
-	}
-
-	function handleMouseDown(e: MouseEvent): void {
-		if (zoom <= 1) return;
-		hoveredNodeId = null;
-		dragState = {
-			startX: e.clientX,
-			startY: e.clientY,
-			panX: pan.x,
-			panY: pan.y,
-		};
-	}
-
-	function handleMouseMove(e: MouseEvent): void {
-		if (!dragState || !svgEl) return;
-		const rect = svgEl.getBoundingClientRect();
-		const dx = ((e.clientX - dragState.startX) * (VB_W / zoom)) / rect.width;
-		const dy = ((e.clientY - dragState.startY) * (VB_H / zoom)) / rect.height;
-		pan = { x: dragState.panX - dx, y: dragState.panY - dy };
-	}
-
-	function handleMouseUp(): void {
-		dragState = null;
-	}
-
-	function handleWheel(e: WheelEvent): void {
-		e.preventDefault();
-		if (!svgEl) return;
-		const rect = svgEl.getBoundingClientRect();
-		const mx = (e.clientX - rect.left) / rect.width;
-		const my = (e.clientY - rect.top) / rect.height;
-		const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-		const newZoom = Math.max(1, Math.min(5, zoom * factor));
-		const w0 = VB_W / zoom;
-		const h0 = VB_H / zoom;
-		const w1 = VB_W / newZoom;
-		const h1 = VB_H / newZoom;
-		const cx = view.x + mx * w0;
-		const cy = view.y + my * h0;
-		pan = { x: cx - mx * w1, y: cy - my * h1 };
-		zoom = newZoom;
-	}
-
-	function zoomIn(): void {
-		const nz = Math.min(5, zoom * 1.3);
-		const cx = view.x + view.w / 2;
-		const cy = view.y + view.h / 2;
-		const w1 = VB_W / nz;
-		const h1 = VB_H / nz;
-		pan = { x: cx - w1 / 2, y: cy - h1 / 2 };
-		zoom = nz;
-	}
-
-	function zoomOut(): void {
-		const nz = Math.max(1, zoom / 1.3);
-		const cx = view.x + view.w / 2;
-		const cy = view.y + view.h / 2;
-		const w1 = VB_W / nz;
-		const h1 = VB_H / nz;
-		pan = { x: cx - w1 / 2, y: cy - h1 / 2 };
-		zoom = nz;
-	}
-
-	function nodeOpacity(n: PlacedNode): number {
-		if (tierFilter && n.tier !== tierFilter) return 0.1;
-		if (selectedThreadId && n.source !== selectedThreadId) return 0.18;
-		return 1;
-	}
-
-	function previewSnippet(value: string, max = PREVIEW_SNIPPET_MAX): string {
-		const flat = value.replace(/\s+/g, " ").trim();
-		return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
-	}
-
-	/** Map a node's viewBox coordinates to `.svg-wrap` pixels (xMidYMid meet). */
-	function nodeToWrapPx(n: PlacedNode, w: number, h: number): { x: number; y: number } {
-		const scale = Math.min(w / view.w, h / view.h);
-		const offX = (w - view.w * scale) / 2;
-		const offY = (h - view.h * scale) / 2;
-		return { x: offX + (n.x - view.x) * scale, y: offY + (n.y - view.y) * scale };
-	}
-
-	function onNodePointerEnter(n: PlacedNode): void {
-		if (dragState) return;
-		const w = wrapEl?.clientWidth ?? 0;
-		const h = wrapEl?.clientHeight ?? 0;
-		const maxLeft = Math.max(PREVIEW_MARGIN, w - PREVIEW_W - PREVIEW_MARGIN);
-		const maxTop = Math.max(PREVIEW_MARGIN, h - PREVIEW_H - PREVIEW_MARGIN);
-		const clamp = (v: number, hi: number) => Math.min(Math.max(v, PREVIEW_MARGIN), hi);
-		if (w > 0 && h > 0) {
-			const p = nodeToWrapPx(n, w, h);
-			// Prefer the right side of the node; flip left when it would overflow.
-			let left = p.x + PREVIEW_GAP;
-			if (left + PREVIEW_W > w - PREVIEW_MARGIN) left = p.x - PREVIEW_GAP - PREVIEW_W;
-			hoverPos = { left: clamp(left, maxLeft), top: clamp(p.y - PREVIEW_H / 2, maxTop) };
-		} else {
-			hoverPos = { left: PREVIEW_MARGIN, top: PREVIEW_MARGIN };
-		}
-		hoveredNodeId = n.id;
-	}
-
-	function onNodePointerLeave(n: PlacedNode): void {
-		if (hoveredNodeId === n.id) hoveredNodeId = null;
-	}
-
-	const hoveredNode = $derived(
-		hoveredNodeId && hoveredNodeId !== selectedNodeId
-			? (placedById.get(hoveredNodeId) ?? null)
-			: null,
+	// Thread hover filtering (#257): pinned rules and clusters the thread wrote.
+	const threadActive = $derived(Boolean(selectedThreadId));
+	const touchedPinned = $derived(
+		new Set(
+			selectedThreadId
+				? schematic.pinned.filter((n) => n.source === selectedThreadId).map((n) => n.key)
+				: [],
+		),
 	);
-
-	function onNodeClick(n: PlacedNode, e: MouseEvent): void {
-		e.stopPropagation();
-		hoveredNodeId = null;
-		if (selectedNodeId === n.id) {
-			selectedNodeId = null;
-		} else {
-			selectedNodeId = n.id;
-			focusOn(n, Math.max(zoom, 1.8));
-		}
-	}
-
-	function sqrtZ(): number {
-		return Math.sqrt(zoom);
-	}
-
-	function relTime(iso: string): string {
-		const d = new Date(iso).getTime();
-		const sec = Math.round((Date.now() - d) / 1000);
-		if (sec < 60) return `${sec}s ago`;
-		if (sec < 3600) return `${Math.round(sec / 60)}m ago`;
-		if (sec < 86400) return `${Math.round(sec / 3600)}h ago`;
-		if (sec < 30 * 86400) return `${Math.round(sec / 86400)}d ago`;
-		return new Date(iso).toISOString().slice(0, 10);
-	}
-
-	function tierCount(t: Tier): number {
-		if (!graph) return 0;
-		return graph.nodes.filter((n) => n.tier === t).length;
-	}
-
-	const tierBands: Array<{ tier: Tier; y: number; label: string }> = [
-		{ tier: "pinned", y: VB_H * 0.16, label: TIER_LABEL.pinned },
-		{ tier: "summary", y: VB_H * 0.39, label: TIER_LABEL.summary },
-		{ tier: "default", y: VB_H * 0.62, label: TIER_LABEL.default },
-		{ tier: "detail", y: VB_H * 0.84, label: TIER_LABEL.detail },
-	];
-
+	const touchedClusters = $derived(
+		new Map(
+			selectedThreadId
+				? schematic.clusters
+						.filter((c) => c.sources.has(selectedThreadId))
+						.map(
+							(c) =>
+								[
+									c.id,
+									c.keys.filter((k) => nodeByKey.get(k)?.source === selectedThreadId).length,
+								] as const,
+						)
+				: [],
+		),
+	);
+	const hoveredCount = $derived(
+		selectedThreadId ? nodes.filter((n) => n.source === selectedThreadId).length : 0,
+	);
 	const hoveredThreadColorCss = $derived(
 		hoveredThreadColor != null ? getLineCssVar(hoveredThreadColor) : null,
 	);
-	const hoveredCount = $derived(
-		selectedThreadId && graph ? graph.nodes.filter((n) => n.source === selectedThreadId).length : 0,
+
+	// Pinned budget strip, in ContextBar's bar grammar: one segment per entry
+	// against the count cap, the remainder as free space.
+	const pinnedCap = $derived(Math.max(meta?.pinned.count_cap ?? 0, schematic.pinned.length, 1));
+	const pinnedFreePct = $derived(Math.max(0, 100 - (schematic.pinned.length / pinnedCap) * 100));
+
+	const searchHits = $derived(searchNodes(nodes, query));
+
+	// Micro level.
+	const focusKey = $derived.by<string | null>(() => {
+		if (!focus) return null;
+		if (focus.kind === "node") return nodeByKey.has(focus.key) ? focus.key : null;
+		const c = clusterById.get(focus.id);
+		return c ? clusterCenter(c, nodes, edges) : null;
+	});
+	const focusCluster = $derived.by(() => {
+		if (focus?.kind === "cluster") return clusterById.get(focus.id) ?? null;
+		if (contextClusterId) return clusterById.get(contextClusterId) ?? null;
+		const id = focusKey ? schematic.clusterOf.get(focusKey) : undefined;
+		return id ? (clusterById.get(id) ?? null) : null;
+	});
+	const ego = $derived(
+		focusKey
+			? buildEgoGraph(
+					focusKey,
+					nodes,
+					edges,
+					narrow,
+					focus?.kind === "cluster" ? (focusCluster?.keys ?? []) : [],
+				)
+			: null,
 	);
+	const egoPos = $derived(new Map((ego?.nodes ?? []).map((n) => [n.key, n] as const)));
+	const focusNode = $derived(focusKey ? (nodeByKey.get(focusKey) ?? null) : null);
+
+	$effect(() => {
+		prunePrefix = focusCluster?.prefix ?? "";
+	});
+
+	function openCluster(id: string): void {
+		notice = null;
+		pruneError = null;
+		contextClusterId = id;
+		focus = { kind: "cluster", id };
+	}
+
+	function openNode(key: string): void {
+		notice = null;
+		pruneError = null;
+		if (focus === null) contextClusterId = schematic.clusterOf.get(key) ?? null;
+		focus = { kind: "node", key };
+		query = "";
+	}
+
+	function backToOverview(): void {
+		focus = null;
+		contextClusterId = null;
+		pruneError = null;
+	}
+
+	function activateKey(e: KeyboardEvent, fn: () => void): void {
+		if (e.key === "Enter" || e.key === " ") {
+			e.preventDefault();
+			fn();
+		}
+	}
+
+	function onSearchKeydown(e: KeyboardEvent): void {
+		if (e.key === "Enter" && searchHits.length > 0) {
+			e.preventDefault();
+			openNode(searchHits[0].key);
+		} else if (e.key === "Escape") {
+			query = "";
+		}
+	}
+
+	function onDeleted(note: string): void {
+		notice = note;
+		if (contextClusterId) focus = { kind: "cluster", id: contextClusterId };
+		else backToOverview();
+	}
+
+	async function prune(): Promise<void> {
+		const prefix = prunePrefix.trim();
+		if (!prefix) return;
+		if (!confirm(`Delete every memory whose key starts with "${prefix}"?`)) return;
+		pruning = true;
+		pruneError = null;
+		try {
+			const result = await client.forgetMemoryPrefix(prefix);
+			notice = `Deleted ${result.deleted} entr${result.deleted === 1 ? "y" : "ies"} under "${prefix}".`;
+			backToOverview();
+			await refresh();
+		} catch (err) {
+			pruneError = err instanceof Error ? err.message : "Failed to prune prefix.";
+		} finally {
+			pruning = false;
+		}
+	}
+
+	function mixWidths(c: {
+		tierMix: { summary: number; default: number; detail: number };
+		count: number;
+	}) {
+		const total = Math.max(1, c.count);
+		const s = (c.tierMix.summary / total) * MIX_W;
+		const d = (c.tierMix.default / total) * MIX_W;
+		const x = (c.tierMix.detail / total) * MIX_W;
+		return { s, d, x };
+	}
+
+	function egoLabel(n: EgoNode): string {
+		return shortLabel(n.key, narrow ? 22 : 26);
+	}
 </script>
 
-<div class="memory-graph">
+<div class="memory-graph" class:narrow>
 	<div class="header">
 		<div class="titles">
 			<div class="kicker">Memory Graph</div>
 			<h2 class="title">Memory</h2>
 		</div>
 		<div class="spacer"></div>
-		<div class="filters">
-			<button
-				class="tier-pill"
-				class:active={tierFilter === null}
-				onclick={() => (tierFilter = null)}
-			>
-				All tiers
-			</button>
-			{#each TIER_ORDER as t}
-				<button
-					class="tier-pill tier-{t}"
-					class:active={tierFilter === t}
-					onclick={() => (tierFilter = tierFilter === t ? null : t)}
-				>
-					<span class="tier-glyph tier-{t}"></span>
-					{TIER_LABEL[t]}
-					{#if graph}
-						<span class="tier-count mono tnum">{tierCount(t)}</span>
-					{/if}
-				</button>
-			{/each}
+		<div class="search-wrap">
+			<input
+				class="search mono"
+				type="search"
+				placeholder="Find a memory"
+				aria-label="Search memory graph"
+				bind:value={query}
+				onkeydown={onSearchKeydown}
+			/>
+			{#if searchHits.length > 0}
+				<ul class="search-hits" role="listbox" aria-label="Search results">
+					{#each searchHits as hit (hit.key)}
+						<li>
+							<button
+								type="button"
+								class="search-hit"
+								data-key={hit.key}
+								onclick={() => openNode(hit.key)}
+							>
+								<span class="hit-tier tier-{tierOf(hit)}">{TIER_LABEL[tierOf(hit)]}</span>
+								<span class="hit-key mono">{hit.key}</span>
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
 		</div>
 	</div>
 
-	<div class="canvas" class:with-panel={selectedNode}>
-		<div class="svg-wrap" bind:this={wrapEl}>
-			{#if loading}
-				<div class="center-state">
-					<div class="splash-dots">
-						<span></span><span></span><span></span>
-					</div>
-					<p>Loading memory graph…</p>
-				</div>
-			{:else if error}
-				<div class="center-state">
-					<p>{error}</p>
-					<button onclick={load}>Retry</button>
-				</div>
-			{:else if !graph || graph.nodes.length === 0}
-				<div class="center-state">
-					<p>No memories yet.</p>
-				</div>
+	{#if hoveredThreadTitle && selectedThreadId && hoveredThreadColorCss}
+		<div class="hover-callout">
+			<span class="hover-dot" style="background: {hoveredThreadColorCss}"></span>
+			<span class="kicker">Memories from</span>
+			<span class="hover-title">{hoveredThreadTitle}</span>
+			<span class="mono tnum">{hoveredCount}</span>
+		</div>
+	{/if}
+
+	{#if notice}
+		<div class="ok" role="status">{notice}</div>
+	{/if}
+
+	{#if loading}
+		<div class="center-state">
+			<div class="splash-dots"><span></span><span></span><span></span></div>
+			<p>Loading memory graph…</p>
+		</div>
+	{:else if error}
+		<div class="center-state">
+			<p>{error}</p>
+			<button onclick={() => load()}>Retry</button>
+		</div>
+	{:else if nodes.length === 0}
+		<div class="center-state"><p>No memories yet.</p></div>
+	{:else if !focus || !ego}
+		<!-- Macro level -->
+		<section class="trunk" aria-label="Pinned trunk">
+			<div class="trunk-head">
+				<span class="kicker">Pinned trunk</span>
+				<span class="budget-label mono tnum" class:over={schematic.pinned.length >= pinnedCap}>
+					pinned {schematic.pinned.length}/{pinnedCap}
+				</span>
+			</div>
+			<div class="budget-strip" title="Pinned entries / count cap">
+				{#each schematic.pinned as p (p.key)}
+					<div
+						class="bar-segment"
+						style="flex-basis: {100 / pinnedCap}%; background: {lineColor(p)};"
+						title={p.key}
+					></div>
+				{/each}
+				{#if pinnedFreePct > 0}
+					<div class="bar-segment free" style="flex-basis: {pinnedFreePct}%;"></div>
+				{/if}
+			</div>
+			{#if schematic.pinned.length === 0}
+				<p class="state">No pinned entries.</p>
 			{:else}
-				<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-				<svg
-					bind:this={svgEl}
-					viewBox="{view.x} {view.y} {view.w} {view.h}"
-					preserveAspectRatio="xMidYMid meet"
-					role="application"
-					onmousedown={handleMouseDown}
-					onmousemove={handleMouseMove}
-					onmouseup={handleMouseUp}
-					onmouseleave={handleMouseUp}
-					onwheel={handleWheel}
-					style="cursor: {zoom > 1 ? (dragState ? 'grabbing' : 'grab') : 'default'}"
-					aria-label="Memory graph by tier"
-				>
-					<defs>
-						<pattern id="gridpat" width="40" height="40" patternUnits="userSpaceOnUse">
-							<path
-								d="M 40 0 L 0 0 0 40"
-								fill="none"
-								stroke="rgba(26,24,20,0.035)"
-								stroke-width="1"
-							/>
-						</pattern>
-					</defs>
-					<rect x={view.x} y={view.y} width={view.w} height={view.h} fill="url(#gridpat)" />
-
-					<!-- Tier bands -->
-					{#each tierBands as b}
-						{@const dim = tierFilter && tierFilter !== b.tier}
-						<g opacity={dim ? 0.04 : 0.1}>
-							<line
-								x1={20}
-								y1={b.y}
-								x2={VB_W - 20}
-								y2={b.y}
-								stroke="var(--ink)"
-								stroke-width={0.5 / sqrtZ()}
-								stroke-dasharray="{4 / sqrtZ()} {6 / sqrtZ()}"
-							/>
-						</g>
-						<text
-							x={28}
-							y={b.y - 6}
-							fill="var(--ink-3)"
-							opacity={dim ? 0.25 : 0.6}
-							font-family="var(--font-mono)"
-							font-size={10 / sqrtZ()}
-							letter-spacing="0.14em"
-							font-weight="600"
+				<div class="pin-chips">
+					{#each schematic.pinned as p (p.key)}
+						<button
+							type="button"
+							class="pin-chip"
+							class:touched={threadActive && touchedPinned.has(p.key)}
+							class:dimmed={threadActive && !touchedPinned.has(p.key)}
+							data-key={p.key}
+							title={p.key}
+							onclick={() => openNode(p.key)}
 						>
-							{b.label}
-						</text>
+							<span class="pin-dot" style="background: {lineColor(p)}"></span>
+							<span class="mono">{p.key}</span>
+						</button>
 					{/each}
+				</div>
+			{/if}
+		</section>
 
-					<!-- Edges -->
-					<g stroke="var(--ink)" stroke-width={0.5 / sqrtZ()} opacity="0.18">
-						{#each graph.edges as e, i}
-							{@const a = placedByKey.get(e.sourceKey)}
-							{@const b = placedByKey.get(e.targetKey)}
+		<section class="stations" aria-label="Cluster stations">
+			<div class="trunk-head">
+				<span class="kicker">Cluster stations</span>
+				<span class="mono tnum hint">{schematic.clusters.length} hubs</span>
+			</div>
+			{#if schematic.clusters.length === 0}
+				<p class="state">Every memory is pinned.</p>
+			{:else}
+				<svg
+					class="cluster-map"
+					viewBox="0 0 {macro.width} {macro.height}"
+					width="100%"
+					preserveAspectRatio="xMidYMin meet"
+					role="group"
+					aria-label="Memory clusters"
+				>
+					<g class="interchanges" fill="none">
+						{#each schematic.interchanges as line (`${line.a}|${line.b}`)}
+							{@const a = macro.hubs.get(line.a)}
+							{@const b = macro.hubs.get(line.b)}
 							{#if a && b}
-								{@const dimmed =
-									(tierFilter && (a.tier !== tierFilter || b.tier !== tierFilter)) ||
-									(selectedThreadId &&
-										(a.source !== selectedThreadId || b.source !== selectedThreadId))}
-								{@const touchesSel =
-									selectedNodeId && (a.id === selectedNodeId || b.id === selectedNodeId)}
-								<line
-									x1={a.x}
-									y1={a.y}
-									x2={b.x}
-									y2={b.y}
-									opacity={touchesSel ? 1 : dimmed ? 0.12 : 1}
-									stroke={touchesSel ? "var(--ink)" : undefined}
-									stroke-width={touchesSel ? 1.2 / sqrtZ() : undefined}
-									stroke-dasharray={e.relation === "summarizes"
-										? `${3 / sqrtZ()} ${3 / sqrtZ()}`
-										: undefined}
-								/>
+								{@const lit =
+									hoveredHub === line.a ||
+									hoveredHub === line.b ||
+									(threadActive && touchedClusters.has(line.a) && touchedClusters.has(line.b))}
+								<path
+									class="interchange"
+									class:lit
+									data-a={line.a}
+									data-b={line.b}
+									data-weight={line.weight}
+									d={interchangePath(a, b)}
+									stroke="var(--ink)"
+									stroke-width={1 + 5 * (line.weight / maxWeight)}
+									stroke-linecap="round"
+								>
+									<title>{line.weight} edge(s) · mostly {line.relation}</title>
+								</path>
 							{/if}
 						{/each}
 					</g>
-
-					<!-- Nodes -->
-					{#each placed as n (n.id)}
-						{@const isSelected = n.id === selectedNodeId}
-						{@const r = n.radius * (isSelected ? 1.5 : 1)}
-						{@const stroke = TIER_STROKE[n.tier as Tier]}
-						<g
-							style="opacity: {nodeOpacity(n)}; transition: opacity 0.18s ease; cursor: pointer;"
-							onclick={(e) => onNodeClick(n, e)}
-							onpointerenter={() => onNodePointerEnter(n)}
-							onpointerleave={() => onNodePointerLeave(n)}
-							data-key={n.key}
-							onkeydown={(e) => {
-								if (e.key === "Enter" || e.key === " ") {
-									e.preventDefault();
-									hoveredNodeId = null;
-									selectedNodeId = selectedNodeId === n.id ? null : n.id;
-									if (selectedNodeId === n.id) focusOn(n);
-								}
-							}}
-							role="button"
-							tabindex="-1"
-						>
-							{#if isSelected}
-								<circle
-									cx={n.x}
-									cy={n.y}
-									r={r + 6}
-									fill="none"
-									stroke="var(--ink)"
-									stroke-width={1.6 / sqrtZ()}
+					{#each schematic.clusters as c (c.id)}
+						{@const h = macro.hubs.get(c.id)}
+						{#if h}
+							{@const mix = mixWidths(c)}
+							{@const touched = touchedClusters.get(c.id)}
+							<g
+								class="hub"
+								class:touched={threadActive && touched != null}
+								class:dimmed={threadActive && touched == null}
+								role="button"
+								tabindex="0"
+								aria-label="{c.label}: {c.count} memories"
+								data-cluster={c.id}
+								onclick={() => openCluster(c.id)}
+								onkeydown={(e) => activateKey(e, () => openCluster(c.id))}
+								onpointerenter={() => (hoveredHub = c.id)}
+								onpointerleave={() => {
+									if (hoveredHub === c.id) hoveredHub = null;
+								}}
+							>
+								<rect
+									class="hit"
+									x={h.x - macro.cellW / 2 + 6}
+									y={h.y - 38}
+									width={macro.cellW - 12}
+									height={macro.cellH - 12}
+									rx="4"
 								/>
-							{/if}
-							<circle
-								cx={n.x}
-								cy={n.y}
-								{r}
-								fill={n.lineColor}
-								stroke={isSelected ? "var(--ink)" : (stroke?.color ?? "var(--paper-2)")}
-								stroke-width={(isSelected ? 1.4 : (stroke?.width ?? 0.5)) / sqrtZ()}
-							/>
-							{#if n.tier === "summary"}
-								<circle cx={n.x} cy={n.y} r={Math.max(1, r * 0.35)} fill="var(--paper-2)" />
-							{/if}
-							{#if n.tier === "pinned"}
-								<circle
-									cx={n.x}
-									cy={n.y}
-									r={r + 2.5 / sqrtZ()}
-									fill="none"
-									stroke="var(--accent)"
-									stroke-width={0.8 / sqrtZ()}
-									opacity="0.7"
-								/>
-							{/if}
-							{#if isSelected || zoom >= 2.2}
-								<text
-									x={n.x}
-									y={n.y - r - 3}
-									text-anchor="middle"
-									fill="var(--ink)"
-									font-family="var(--font-mono)"
-									font-size={(9 / sqrtZ()) * 1.4}
-									font-weight={isSelected ? 600 : 400}
-									paint-order="stroke"
-									stroke="var(--paper-2)"
-									stroke-width={3 / sqrtZ()}
-									pointer-events="none"
-								>
-									{n.key.length > 28 ? n.key.slice(0, 27) + "…" : n.key}
+								<circle class="station" cx={h.x} cy={h.y} r={h.r} />
+								<circle class="station-core" cx={h.x} cy={h.y} r={Math.max(3, h.r * 0.38)} />
+								<text class="hub-label" x={h.x} y={h.y + h.r + 16} text-anchor="middle">
+									{shortLabel(c.label, narrow ? 20 : 24)}
 								</text>
-							{/if}
-						</g>
+								<text class="hub-count tnum" x={h.x} y={h.y + h.r + 30} text-anchor="middle">
+									{c.count}{touched != null ? ` · ${touched} from thread` : ""}
+								</text>
+								<g transform="translate({h.x - MIX_W / 2} {h.y + h.r + 36})">
+									<rect class="mix-summary" x="0" y="0" width={mix.s} height="5" />
+									<rect class="mix-default" x={mix.s} y="0" width={mix.d} height="5" />
+									<rect class="mix-detail" x={mix.s + mix.d} y="0" width={mix.x} height="5" />
+								</g>
+								<title
+									>{c.label}: {c.tierMix.summary} summary · {c.tierMix.default} default · {c.tierMix
+										.detail} detail</title
+								>
+							</g>
+						{/if}
 					{/each}
 				</svg>
 			{/if}
+		</section>
 
-			<!-- Zoom controls -->
-			<div class="zoom-controls">
-				<button class="zoom-btn" onclick={zoomIn} title="Zoom in">+</button>
-				<button class="zoom-btn" onclick={zoomOut} title="Zoom out">−</button>
-				<button class="zoom-btn" onclick={resetView} title="Fit">⤢</button>
+		<div class="stats-strip">
+			<div class="stat-bit">
+				<span class="kicker">Memories</span>
+				<span class="mono tnum">{nodes.length}</span>
 			</div>
-
-			<!-- Stats strip -->
-			<div class="stats-strip">
-				<div class="stat-bit">
-					<span class="kicker">Nodes</span>
-					<span class="mono tnum">{graph?.nodes.length ?? 0}</span>
-				</div>
-				<div class="stat-bit">
-					<span class="kicker">Edges</span>
-					<span class="mono tnum">{graph?.edges.length ?? 0}</span>
-				</div>
-				<div class="stat-bit">
-					<span class="kicker">Zoom</span>
-					<span class="mono tnum">{zoom.toFixed(1)}×</span>
-				</div>
+			<div class="stat-bit">
+				<span class="kicker">Edges</span>
+				<span class="mono tnum">{edges.length}</span>
 			</div>
-
-			<!-- Hovered-thread callout -->
-			{#if hoveredThreadTitle && selectedThreadId && hoveredThreadColorCss}
-				<div class="hover-callout">
-					<span class="hover-dot" style="background: {hoveredThreadColorCss}"></span>
-					<span class="kicker">Memories from</span>
-					<span class="hover-title">{hoveredThreadTitle}</span>
-					<span class="mono tnum">{hoveredCount}</span>
-				</div>
-			{/if}
-
-			<!-- Hover preview popover (#102a) -->
-			{#if hoveredNode}
-				<div
-					class="node-preview"
-					role="tooltip"
-					style="left: {hoverPos.left}px; top: {hoverPos.top}px; width: {PREVIEW_W}px;"
-				>
-					<div class="preview-head">
-						<span class="preview-dot" style="background: {hoveredNode.lineColor}"></span>
-						<span class="preview-key mono">{hoveredNode.key}</span>
-						<span
-							class="preview-tier tier-{hoveredNode.tier}"
-							style="color: {TIER_TEXT[hoveredNode.tier as Tier] ?? 'var(--ink-2)'}"
-							>{TIER_LABEL[hoveredNode.tier as Tier] ?? hoveredNode.tier}</span
-						>
-					</div>
-					<div class="preview-snippet">{previewSnippet(hoveredNode.value)}</div>
-				</div>
-			{/if}
+			<div class="stat-bit">
+				<span class="kicker">Clusters</span>
+				<span class="mono tnum">{schematic.clusters.length}</span>
+			</div>
+			<div class="stat-bit">
+				<span class="kicker">Interchanges</span>
+				<span class="mono tnum">{schematic.interchanges.length}</span>
+			</div>
 		</div>
+		<div class="legend">
+			<span><i class="sw mix-summary"></i>summary</span>
+			<span><i class="sw mix-default"></i>default</span>
+			<span><i class="sw mix-detail"></i>detail</span>
+			<span>Line weight = bundled edges between clusters · click a hub to open it.</span>
+		</div>
+	{:else}
+		<!-- Micro level -->
+		<nav class="crumbs" aria-label="Memory graph level">
+			<button type="button" class="back" onclick={backToOverview}>← Overview</button>
+			{#if focusCluster}
+				<span class="crumb-sep">/</span>
+				<button
+					type="button"
+					class="crumb"
+					class:current={focus.kind === "cluster"}
+					onclick={() => focusCluster && openCluster(focusCluster.id)}
+				>
+					{focusCluster.label}
+					<span class="mono tnum">{focusCluster.count}</span>
+				</button>
+			{/if}
+			{#if focus.kind === "node"}
+				<span class="crumb-sep">/</span>
+				<span class="crumb current mono">{focus.key}</span>
+			{/if}
+		</nav>
 
-		{#if selectedNode}
-			<aside class="detail-panel">
-				<div class="detail-head">
-					<span class="detail-dot" style="background: {selectedNode.lineColor}"></span>
-					<span class="kicker" style="color: {TIER_TEXT[selectedNode.tier as Tier]}">
-						{TIER_LABEL[selectedNode.tier as Tier]} TIER
-					</span>
-					<div class="spacer"></div>
-					<button class="detail-close" onclick={() => (selectedNodeId = null)} title="Close"
-						>✕</button
-					>
-				</div>
-
-				<div>
-					<div class="detail-key mono">{selectedNode.key}</div>
-					{#if renderedValue}
-						<div class="detail-value md-content" use:mermaid={renderedValue}>
-							{@html renderedValue}
-						</div>
-					{:else}
-						<div class="detail-value">{selectedNode.value}</div>
-					{/if}
-				</div>
-
-				<div class="stats-grid">
-					<div class="stat">
-						<span class="kicker">Tier</span>
-						<span class="mono tnum" style="color: {TIER_TEXT[selectedNode.tier as Tier]}">
-							{selectedNode.tier}
-						</span>
-					</div>
-					<div class="stat">
-						<span class="kicker">Modified</span>
-						<span class="mono tnum">{relTime(selectedNode.modifiedAt)}</span>
-					</div>
-					{#if selectedNode.lineIndex != null}
-						<div class="stat">
-							<span class="kicker">Line</span>
-							<span class="mono tnum">{selectedNode.lineIndex}</span>
-						</div>
-					{/if}
-				</div>
-
-				{#if selectedNode.source}
-					<button class="source-btn" onclick={() => onNavigate?.(`/line/${selectedNode?.source}`)}>
-						<div class="kicker">Source ↗</div>
-						<div class="source-title">{selectedNode.sourceThreadTitle ?? selectedNode.source}</div>
-						<div class="source-meta mono">
-							{selectedNode.source}{selectedNode.lineIndex != null
-								? ` · line ${selectedNode.lineIndex}`
-								: ""}
-						</div>
-					</button>
-				{/if}
-
-				{#if neighbors.length > 0}
-					<div>
-						<div class="kicker neighbors-label">Linked · {neighbors.length}</div>
-						<div class="neighbors">
-							{#each neighbors as nb}
-								<button
-									class="neighbor"
-									onclick={() => {
-										selectedNodeId = nb.id;
-										focusOn(nb);
-									}}
-								>
-									<span class="neighbor-dot" style="background: {nb.lineColor}"></span>
-									<span class="neighbor-key mono">{nb.key}</span>
-									<span class="neighbor-rel mono">{nb._relation}</span>
-								</button>
-							{/each}
-						</div>
-					</div>
-				{/if}
-			</aside>
-		{/if}
-	</div>
-
-	<div class="footnote">
-		<span>Scroll to zoom · drag to pan · click a node to inspect.</span>
-		<span
-			>Showing {placed.filter((n) => !tierFilter || n.tier === tierFilter).length} of {placed.length}
-			nodes</span
+		<svg
+			class="ego-map"
+			viewBox="0 0 {ego.width} {ego.height}"
+			width="100%"
+			preserveAspectRatio="xMidYMin meet"
+			role="group"
+			aria-label="Local interchange around {ego.center}"
 		>
-	</div>
+			<g class="ego-edges">
+				{#each ego.edges as e (`${e.source}|${e.target}|${e.relation}`)}
+					{@const a = egoPos.get(e.source)}
+					{@const b = egoPos.get(e.target)}
+					{#if a && b}
+						<line class="ego-edge" class:extra={!e.labeled} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />
+						{#if e.labeled}
+							<text
+								class="rel-label"
+								x={(a.x + b.x) / 2}
+								y={(a.y + b.y) / 2 - 3}
+								text-anchor="middle"
+							>
+								{e.relation}
+							</text>
+						{/if}
+					{/if}
+				{/each}
+			</g>
+			{#each ego.nodes as n (n.key)}
+				{@const isCenter = n.key === ego.center}
+				<g
+					class="ego-node tier-{n.tier}"
+					class:center={isCenter}
+					class:touched={threadActive && nodeByKey.get(n.key)?.source === selectedThreadId}
+					role="button"
+					tabindex="0"
+					aria-label="{n.key} ({n.tier})"
+					data-key={n.key}
+					data-hop={n.hop}
+					onclick={() => openNode(n.key)}
+					onkeydown={(e) => activateKey(e, () => openNode(n.key))}
+				>
+					<!-- 52 units tall: >= 44px even when the 360-unit stack renders at 320px wide. -->
+					<rect class="hit" x={n.x - 80} y={n.y - 26} width="160" height="52" rx="4" />
+					<circle
+						cx={n.x}
+						cy={n.y}
+						r={TIER_R[n.tier] * (isCenter ? 1.5 : 1)}
+						fill={lineColor(nodeByKey.get(n.key))}
+					/>
+					<text
+						class="node-label"
+						x={n.x}
+						y={n.y + TIER_R[n.tier] * (isCenter ? 1.5 : 1) + 13}
+						text-anchor="middle"
+					>
+						{egoLabel(n)}
+					</text>
+					<title>{n.key}</title>
+				</g>
+			{/each}
+		</svg>
+		<div class="legend">
+			<span
+				>{ego.nodes.length} shown{ego.hidden > 0
+					? ` · ${ego.hidden} more within two hops`
+					: ""}</span
+			>
+			<span>Click a station to re-center.</span>
+		</div>
+		<section class="curation" aria-label="Memory curation">
+			{#if focusNode?.source}
+				<button
+					type="button"
+					class="source-btn"
+					onclick={() => onNavigate?.(`/line/${focusNode?.source}`)}
+				>
+					<span class="kicker">Source ↗</span>
+					<span class="source-title">{focusNode.sourceThreadTitle ?? focusNode.source}</span>
+				</button>
+			{/if}
+			{#if focusKey}
+				<MemoryCurator
+					entryKey={focusKey}
+					{meta}
+					onChanged={refresh}
+					onSelect={openNode}
+					{onDeleted}
+				/>
+			{/if}
+			<div class="prune">
+				<span class="kicker">Prefix prune</span>
+				<input
+					class="mono"
+					type="text"
+					placeholder="Key prefix"
+					aria-label="Prune prefix"
+					bind:value={prunePrefix}
+				/>
+				<button
+					type="button"
+					class="danger"
+					disabled={!prunePrefix.trim() || pruning}
+					onclick={prune}
+				>
+					Forget prefix
+				</button>
+				{#if pruneError}<span class="err" role="alert">{pruneError}</span>{/if}
+			</div>
+		</section>
+	{/if}
 </div>
 
 <style>
 	.memory-graph {
 		display: flex;
 		flex-direction: column;
+		gap: 12px;
 		height: 100%;
 		padding: 18px 22px;
 		background: var(--paper);
-		overflow: hidden;
+		overflow-y: auto;
+		overflow-x: hidden;
 	}
-
 	.header {
 		display: flex;
 		align-items: flex-end;
+		flex-wrap: wrap;
 		gap: 14px;
-		margin-bottom: 10px;
 	}
-
-	.titles .kicker {
+	.kicker {
 		font-size: 11px;
 		font-weight: 600;
 		letter-spacing: 0.16em;
 		text-transform: uppercase;
 		color: var(--ink-3);
 	}
-
 	.title {
 		margin: 2px 0 0;
 		font-family: var(--font-header);
@@ -788,476 +659,451 @@
 		letter-spacing: -0.02em;
 		color: var(--ink);
 	}
-
 	.spacer {
 		flex: 1;
 	}
-
-	.filters {
-		display: flex;
-		gap: 6px;
-		flex-wrap: wrap;
+	.search-wrap {
+		position: relative;
+		min-width: 220px;
 	}
-
-	.tier-pill {
-		padding: 5px 10px;
-		background: transparent;
-		color: var(--ink-2);
+	.search {
+		width: 100%;
+		font-size: 13px;
+		padding: 6px 8px;
 		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
+		color: var(--ink);
+	}
+	.search-hits {
+		position: absolute;
+		z-index: 5;
+		top: 100%;
+		right: 0;
+		left: 0;
+		margin: 2px 0 0;
+		padding: 0;
+		list-style: none;
+		background: var(--paper);
+		border: 1px solid var(--rule-soft);
+		box-shadow: 0 6px 18px rgba(26, 24, 20, 0.12);
+	}
+	.search-hit {
+		display: flex;
+		gap: 8px;
+		align-items: center;
+		width: 100%;
+		padding: 6px 8px;
+		background: transparent;
+		border: none;
+		border-bottom: 1px solid var(--rule-faint);
+		color: var(--ink);
+		text-align: left;
 		cursor: pointer;
-		font-family: var(--font-display);
 		font-size: 12px;
-		font-weight: 500;
+	}
+	.search-hit:hover,
+	.search-hit:focus-visible {
+		background: var(--accent-wash);
+	}
+	.hit-key {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.hit-tier {
+		font-size: 10px;
+		color: var(--ink-3);
+		flex-shrink: 0;
+	}
+	.hit-tier.tier-pinned {
+		color: var(--accent);
+	}
+	.hover-callout {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 10px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
+		font-size: 12px;
+		align-self: flex-start;
+	}
+	.hover-dot {
+		width: 10px;
+		height: 10px;
+		border-radius: 50%;
+	}
+	.hover-title {
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.trunk,
+	.stations,
+	.curation {
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
+		padding: 12px 14px;
+	}
+	.trunk-head {
+		display: flex;
+		justify-content: space-between;
+		align-items: baseline;
+		margin-bottom: 8px;
+	}
+	.budget-label,
+	.hint {
+		font-size: 12px;
+		color: var(--ink-3);
+	}
+	.over {
+		color: var(--accent);
+	}
+	/* Same bar grammar as ContextBar: segments over a paper-3 free remainder. */
+	.budget-strip {
+		display: flex;
+		height: 14px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-3);
+		margin-bottom: 10px;
+	}
+	.bar-segment {
+		min-width: 2px;
+		opacity: 0.85;
+		border-right: 1px solid rgba(255, 255, 255, 0.15);
+		transition: flex-basis 0.3s ease;
+	}
+	.bar-segment.free {
+		opacity: 1;
+		border-right: none;
+		background: var(--paper-3);
+	}
+	.pin-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+	.pin-chip {
 		display: inline-flex;
 		align-items: center;
-		gap: 7px;
+		gap: 6px;
+		max-width: 100%;
+		padding: 4px 10px;
+		border: 1px solid var(--accent);
+		background: var(--paper);
+		color: var(--ink);
+		font-size: 12px;
+		cursor: pointer;
+		transition: opacity 0.18s ease;
 	}
-
-	.tier-pill.active {
-		background: var(--ink);
-		color: var(--paper);
-		border-color: var(--ink);
+	.pin-chip .mono {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
-
-	.tier-glyph {
-		display: inline-block;
+	.pin-chip.touched {
+		background: var(--accent-wash);
+		box-shadow: 0 0 0 2px var(--accent);
+	}
+	.pin-chip.dimmed,
+	.hub.dimmed {
+		opacity: 0.25;
+	}
+	.pin-dot {
 		width: 9px;
 		height: 9px;
 		border-radius: 50%;
 		flex-shrink: 0;
 	}
-
-	.tier-pill.tier-pinned .tier-glyph {
-		border: 1.5px solid var(--ink-2);
-		box-shadow: 0 0 0 1.5px var(--accent);
+	.cluster-map,
+	.ego-map {
+		display: block;
+		height: auto;
+		overflow: visible;
 	}
-	.tier-pill.tier-pinned.active .tier-glyph {
-		border-color: var(--paper);
-		box-shadow: 0 0 0 1.5px var(--paper);
+	.interchange {
+		opacity: 0.22;
+		transition: opacity 0.18s ease;
 	}
-	.tier-pill.tier-summary .tier-glyph {
+	.interchange.lit {
+		opacity: 0.7;
+	}
+	.hub,
+	.ego-node {
+		cursor: pointer;
+		outline: none;
+		transition: opacity 0.18s ease;
+	}
+	.hit {
+		fill: transparent;
+	}
+	.hub:hover .hit,
+	.hub:focus-visible .hit,
+	.ego-node:hover .hit,
+	.ego-node:focus-visible .hit {
+		fill: var(--accent-wash);
+	}
+	.station {
+		fill: var(--paper);
+		stroke: var(--ink);
+		stroke-width: 2.5;
+	}
+	.station-core {
+		fill: var(--ink);
+	}
+	.hub.touched .station {
+		stroke: var(--accent);
+		stroke-width: 4;
+	}
+	.hub-label,
+	.node-label {
+		font-family: var(--font-mono);
+		font-size: 11px;
+		fill: var(--ink);
+		pointer-events: none;
+	}
+	.hub-count {
+		font-family: var(--font-mono);
+		font-size: 10px;
+		fill: var(--ink-3);
+		pointer-events: none;
+	}
+	.mix-summary {
+		fill: var(--ink);
 		background: var(--ink);
 	}
-	.tier-pill.tier-summary.active .tier-glyph {
-		background: var(--paper);
+	.mix-default {
+		fill: var(--ink-3);
+		background: var(--ink-3);
 	}
-	.tier-pill.tier-default .tier-glyph {
-		border: 1.5px solid var(--ink-2);
+	.mix-detail {
+		fill: var(--rule-soft);
+		background: var(--rule-soft);
 	}
-	.tier-pill.tier-default.active .tier-glyph {
-		border-color: var(--paper);
+	.stats-strip {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 18px;
 	}
-	.tier-pill.tier-detail .tier-glyph {
-		border: 1.5px solid var(--ink-2);
+	.stat-bit {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
 	}
-	.tier-pill.tier-detail.active .tier-glyph {
-		border-color: var(--paper);
+	.stat-bit .mono {
+		font-size: 15px;
+		color: var(--ink);
 	}
-
-	.tier-count {
-		font-size: 10.5px;
+	.legend {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 12px;
+		font-size: 11.5px;
 		color: var(--ink-3);
 	}
-
-	.tier-pill.active .tier-count {
-		color: rgba(239, 234, 224, 0.6);
+	.sw {
+		display: inline-block;
+		width: 10px;
+		height: 6px;
+		margin-right: 4px;
+		vertical-align: middle;
 	}
-
-	.canvas {
-		flex: 1;
-		min-height: 0;
-		position: relative;
+	.crumbs {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		font-size: 13px;
+	}
+	.back,
+	.crumb {
+		padding: 4px 10px;
 		border: 1px solid var(--rule-soft);
 		background: var(--paper-2);
-		display: grid;
-		grid-template-columns: 1fr;
-		overflow: hidden;
-		transition: grid-template-columns 0.2s ease;
+		color: var(--ink);
+		cursor: pointer;
+		font-size: 12px;
 	}
-
-	.canvas.with-panel {
-		grid-template-columns: 1fr 300px;
+	.crumb.current {
+		border-color: var(--ink);
 	}
-
-	/* Phone: a 300px detail panel beside the graph leaves almost nothing for the
-	   canvas at ~390px. Stack the panel below the graph instead. */
-	@media (max-width: 640px) {
-		.canvas.with-panel {
-			grid-template-columns: 1fr;
-			grid-template-rows: 1fr auto;
-		}
-		.detail-panel {
-			border-left: none;
-			border-top: 1px solid var(--rule-soft);
-			max-height: 45%;
-		}
+	span.crumb {
+		cursor: default;
+		overflow-wrap: anywhere;
 	}
-
-	.svg-wrap {
-		position: relative;
-		min-width: 0;
+	.crumb-sep {
+		color: var(--ink-4);
 	}
-
-	svg {
-		position: absolute;
-		inset: 0;
+	.ego-edge {
+		stroke: var(--ink);
+		stroke-width: 1.2;
+		opacity: 0.45;
+	}
+	.ego-edge.extra {
+		stroke-dasharray: 3 4;
+		opacity: 0.25;
+	}
+	.rel-label {
+		font-family: var(--font-mono);
+		font-size: 9.5px;
+		fill: var(--ink-3);
+		paint-order: stroke;
+		stroke: var(--paper);
+		stroke-width: 3;
+		pointer-events: none;
+	}
+	.ego-node circle {
+		stroke: var(--paper);
+		stroke-width: 1.5;
+	}
+	.ego-node.tier-pinned circle {
+		stroke: var(--accent);
+		stroke-width: 2.5;
+	}
+	.ego-node.center circle {
+		stroke: var(--ink);
+		stroke-width: 3;
+	}
+	.ego-node.center .node-label {
+		font-weight: 700;
+	}
+	.ego-node.touched circle {
+		stroke: var(--accent);
+		stroke-width: 3;
+	}
+	.source-btn {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
 		width: 100%;
-		height: 100%;
-		user-select: none;
+		margin-bottom: 12px;
+		padding: 8px 10px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper);
+		color: var(--ink);
+		text-align: left;
+		cursor: pointer;
 	}
-
-	.center-state {
-		position: absolute;
-		inset: 0;
-		display: grid;
-		place-items: center;
-		color: var(--ink-3);
-		gap: 16px;
-		text-align: center;
-		padding: 24px;
-	}
-
-	.center-state p {
+	.source-title {
 		font-size: 13px;
-		font-style: italic;
+		font-weight: 600;
 	}
-
+	.prune {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		padding-top: 10px;
+		border-top: 1px solid var(--rule-soft);
+	}
+	.prune input {
+		font-size: 13px;
+		padding: 5px 8px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper);
+		color: var(--ink);
+	}
+	.danger {
+		padding: 5px 10px;
+		border: 1px solid var(--accent);
+		background: transparent;
+		color: var(--accent);
+		cursor: pointer;
+		font-size: 12px;
+	}
+	.danger:disabled {
+		opacity: 0.4;
+		cursor: default;
+	}
+	.ok {
+		color: var(--ink-2);
+		font-size: 13px;
+	}
+	.err {
+		color: var(--accent);
+		font-size: 13px;
+	}
+	.state {
+		color: var(--ink-3);
+		font-size: 13px;
+		margin: 0;
+	}
+	.center-state {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 10px;
+		min-height: 240px;
+		color: var(--ink-3);
+		font-size: 13px;
+	}
+	.center-state p {
+		margin: 0;
+	}
 	.splash-dots {
 		display: flex;
-		gap: 8px;
+		gap: 6px;
 	}
-
 	.splash-dots span {
-		width: 7px;
-		height: 7px;
-		background: var(--ink-4);
+		width: 8px;
+		height: 8px;
 		border-radius: 50%;
-		animation: pulse 1.4s ease-in-out infinite;
+		background: var(--ink-3);
+		animation: pulse 1.2s ease-in-out infinite;
 	}
-
 	.splash-dots span:nth-child(2) {
 		animation-delay: 0.2s;
 	}
 	.splash-dots span:nth-child(3) {
 		animation-delay: 0.4s;
 	}
-
-	.zoom-controls {
-		position: absolute;
-		top: 12px;
-		right: 12px;
-		display: flex;
-		flex-direction: column;
-		border: 1px solid var(--ink);
-		background: var(--paper);
-		box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+	@keyframes pulse {
+		0%,
+		100% {
+			opacity: 0.25;
+		}
+		50% {
+			opacity: 1;
+		}
 	}
 
-	.zoom-btn {
-		width: 30px;
-		height: 30px;
-		background: transparent;
-		border: none;
-		border-bottom: 1px solid var(--rule-soft);
-		cursor: pointer;
-		font-family: var(--font-mono);
-		font-size: 14px;
-		font-weight: 600;
-		color: var(--ink);
-		padding: 0;
-	}
-
-	.zoom-btn:last-child {
-		border-bottom: none;
-	}
-
-	.zoom-btn:hover {
-		background: var(--paper-2);
-	}
-
-	.stats-strip {
-		position: absolute;
-		left: 12px;
-		bottom: 12px;
-		display: flex;
-		gap: 20px;
-		padding: 6px 12px;
-		background: rgba(239, 234, 224, 0.9);
-		border: 1px solid var(--rule-soft);
-		backdrop-filter: blur(4px);
-	}
-
-	.stat-bit {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-	}
-
-	.stat-bit .kicker {
-		font-size: 9.5px;
-	}
-
-	.stat-bit .mono {
-		font-size: 14px;
-		font-weight: 500;
-		color: var(--ink);
-	}
-
-	.hover-callout {
-		position: absolute;
-		right: 12px;
-		bottom: 12px;
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		padding: 6px 12px;
-		background: rgba(239, 234, 224, 0.92);
-		border: 1px solid var(--ink);
-		backdrop-filter: blur(4px);
-	}
-
-	.hover-dot {
-		width: 10px;
-		height: 10px;
-		border-radius: 50%;
-		flex-shrink: 0;
-	}
-
-	.hover-title {
-		font-size: 12px;
-		color: var(--ink);
-		font-weight: 500;
-	}
-
-	.hover-callout .mono {
-		font-size: 12px;
-		color: var(--ink-3);
-	}
-
-	.node-preview {
-		position: absolute;
-		z-index: 3;
-		pointer-events: none;
-		box-sizing: border-box;
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		padding: 7px 10px;
-		background: rgba(239, 234, 224, 0.96);
-		border: 1px solid var(--rule-soft);
-		box-shadow: 0 4px 14px rgba(26, 24, 20, 0.12);
-	}
-
-	.preview-head {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-	}
-
-	.preview-dot {
-		flex: none;
-		width: 8px;
-		height: 8px;
-		border-radius: 50%;
-	}
-
-	.preview-key {
-		flex: 1;
-		min-width: 0;
-		font-size: 11.5px;
-		color: var(--ink);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.preview-tier {
-		flex: none;
-		font-family: var(--font-mono);
-		font-size: 9.5px;
-		font-weight: 600;
-		letter-spacing: 0.12em;
-		padding: 1px 5px;
-		border: 1px solid currentColor;
-	}
-
-	.preview-snippet {
-		font-size: 12px;
-		line-height: 1.35;
-		color: var(--ink-2);
-		overflow: hidden;
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow-wrap: anywhere;
-	}
-
-	.detail-panel {
-		border-left: 1px solid var(--rule-soft);
-		background: var(--paper);
-		padding: 16px 18px;
-		overflow-y: auto;
-		display: flex;
-		flex-direction: column;
-		gap: 14px;
-	}
-
-	.detail-head {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-
-	.detail-dot {
-		width: 10px;
-		height: 10px;
-		border-radius: 50%;
-	}
-
-	.detail-close {
-		background: transparent;
-		border: 1px solid var(--rule-soft);
-		cursor: pointer;
-		padding: 2px 7px;
-		font-family: var(--font-mono);
-		font-size: 12px;
-		color: var(--ink-2);
-	}
-
-	.detail-key {
-		font-size: 11px;
-		color: var(--ink-3);
-		letter-spacing: 0.02em;
-		margin-bottom: 6px;
-		word-break: break-all;
-	}
-
-	.detail-value {
-		margin: 0;
-		font-family: var(--font-display);
-		font-size: 15px;
-		font-weight: 500;
-		line-height: 1.4;
-		color: var(--ink);
-		letter-spacing: -0.005em;
-	}
-
-	.stats-grid {
-		display: flex;
-		gap: 16px;
-		flex-wrap: wrap;
-	}
-
-	.stat {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-
-	.stat .kicker {
-		font-size: 9.5px;
-	}
-
-	.stat .mono {
-		font-size: 13px;
-		font-weight: 500;
-	}
-
-	.source-btn {
-		text-align: left;
-		padding: 10px 12px;
-		background: var(--paper-2);
-		border: 1px solid var(--rule-soft);
-		cursor: pointer;
-		font: inherit;
-		color: inherit;
-		display: block;
-		width: 100%;
-	}
-
-	.source-btn:hover {
-		background: var(--paper-3);
-	}
-
-	.source-title {
-		font-size: 12px;
-		color: var(--ink);
-		margin-bottom: 2px;
-		margin-top: 4px;
-	}
-
-	.source-meta {
-		font-size: 10.5px;
-		color: var(--ink-3);
-	}
-
-	.neighbors-label {
-		margin-bottom: 8px;
-	}
-
-	.neighbors {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-
-	.neighbor {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		padding: 6px 8px;
-		background: transparent;
-		border: none;
-		border-bottom: 1px solid var(--rule-faint);
-		cursor: pointer;
-		text-align: left;
-	}
-
-	.neighbor:hover {
-		background: var(--paper-2);
-	}
-
-	.neighbor-dot {
-		width: 7px;
-		height: 7px;
-		border-radius: 50%;
-		flex-shrink: 0;
-	}
-
-	.neighbor-key {
-		flex: 1;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		font-size: 12px;
-		color: var(--ink);
-	}
-
-	.neighbor-rel {
-		font-size: 9.5px;
-		color: var(--ink-4);
-		letter-spacing: 0.04em;
-	}
-
-	.footnote {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		margin-top: 10px;
-		font-size: 12px;
-		color: var(--ink-3);
-	}
-
-	.footnote span:first-child {
-		font-style: italic;
+	/* Phone: everything stacks; every control is at least a 44px tap target. */
+	@media (max-width: 640px) {
+		.memory-graph {
+			padding: 12px;
+		}
+		.search-wrap {
+			min-width: 0;
+			width: 100%;
+		}
+		.search,
+		.search-hit,
+		.pin-chip,
+		.back,
+		.crumb,
+		.prune input,
+		.danger,
+		.center-state button {
+			min-height: 44px;
+		}
+		.pin-chip {
+			width: 100%;
+		}
+		.prune input {
+			flex: 1;
+		}
 	}
 
 	@media (prefers-reduced-motion: reduce) {
 		.splash-dots span {
 			animation: none;
+		}
+		.bar-segment,
+		.pin-chip,
+		.interchange,
+		.hub,
+		.ego-node {
+			transition: none;
 		}
 	}
 </style>

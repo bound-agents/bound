@@ -1,5 +1,7 @@
 export type SidebarItem =
-	{ label: string; slug: string } | { label: string; autogenerate: { directory: string } };
+	| { label: string; slug: string }
+	| { label: string; link: string }
+	| { label: string; autogenerate: { directory: string } };
 
 export interface SidebarGroup {
 	label: string;
@@ -10,7 +12,7 @@ export const sidebar: SidebarGroup[] = [
 	{
 		label: "Get started",
 		items: [
-			{ label: "Introduction", slug: "index" },
+			{ label: "Home", link: "/" },
 			{ label: "Quick start", slug: "getting-started/quick-start" },
 			{ label: "Model providers", slug: "getting-started/model-providers" },
 			{ label: "How Bound fits together", slug: "concepts/system-model" },

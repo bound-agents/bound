@@ -2026,6 +2026,101 @@ describe("ModelRouter generic readiness (AC.20)", () => {
 	});
 });
 
+describe("ModelRouter.reload keeps dynamic lineups resolvable until replaced (#511)", () => {
+	const namespaceConfig = {
+		backends: [
+			{
+				id: "umans",
+				provider: "umans",
+				model: "",
+				apiKey: "sk-test",
+			} as unknown as ModelBackendsConfig["backends"][number],
+			{
+				id: "static",
+				provider: "openai-compatible",
+				apiKey: "test",
+				model: "llama3",
+				baseUrl: "http://localhost:11434",
+				contextWindow: 8192,
+			},
+		],
+		default: "static",
+	} as ModelBackendsConfig;
+
+	function expandedRouter(): ModelRouter {
+		const router = createModelRouter(namespaceConfig);
+		// The registrar path: register the lineup under its namespace, then drop
+		// the placeholder (expansion complete).
+		router.addDynamicBackend(
+			"umans-m-a",
+			new MockBackend("umans-m-a"),
+			READY_CAPS,
+			8192,
+			undefined,
+			undefined,
+			"umans",
+		);
+		router.removeBackend("umans");
+		return router;
+	}
+
+	it("keeps a dynamically-registered model resolvable while the reload's lineup is in flight", () => {
+		const router = expandedRouter();
+		const before = router.tryGetBackend("umans-m-a");
+		expect(before).not.toBeNull();
+
+		router.reload(namespaceConfig);
+
+		// The fresh namespace placeholder is awaiting its lineup...
+		expect(router.isNotReady("umans")).toBe(true);
+		// ...yet the previously-registered expanded id still routes: no blackout.
+		expect(router.tryGetBackend("umans-m-a")).toBe(before);
+		expect(router.resolveLocalBackendIdForHint("umans-m-a")).toBe("umans-m-a");
+		expect(router.listBackends().map((b) => b.id)).toContain("umans-m-a");
+		expect(router.getMaxOutputTokens("umans-m-a")).toBe(8192);
+		expect(router.listCarriedDynamicBackendIds()).toEqual(["umans-m-a"]);
+	});
+
+	it("swaps to the replacement lineup and drops carried ids it no longer contains", () => {
+		const router = expandedRouter();
+		router.reload(namespaceConfig);
+
+		const replacement = new MockBackend("umans-m-b");
+		router.addDynamicBackend(
+			"umans-m-b",
+			replacement,
+			READY_CAPS,
+			8192,
+			undefined,
+			undefined,
+			"umans",
+		);
+		// Mid-registration both stay resolvable.
+		expect(router.tryGetBackend("umans-m-a")).not.toBeNull();
+		router.removeBackend("umans");
+
+		expect(router.tryGetBackend("umans-m-a")).toBeNull();
+		expect(router.tryGetBackend("umans-m-b")).toBe(replacement);
+		expect(router.listCarriedDynamicBackendIds()).toEqual([]);
+	});
+
+	it("a re-registered id replaces its carried copy and survives the placeholder removal", () => {
+		const router = expandedRouter();
+		router.reload(namespaceConfig);
+		const fresh = new MockBackend("umans-m-a");
+		router.addDynamicBackend("umans-m-a", fresh, READY_CAPS, 8192, undefined, undefined, "umans");
+		router.removeBackend("umans");
+		expect(router.tryGetBackend("umans-m-a")).toBe(fresh);
+	});
+
+	it("drops the lineup when its namespace leaves the config", () => {
+		const router = expandedRouter();
+		router.reload({ backends: [namespaceConfig.backends[1]], default: "static" });
+		expect(router.tryGetBackend("umans-m-a")).toBeNull();
+		expect(router.listCarriedDynamicBackendIds()).toEqual([]);
+	});
+});
+
 describe("ModelRouter umans factory case (AC.1)", () => {
 	it("builds a not-ready umans namespace backend with readiness from a config-light entry", () => {
 		const router = createModelRouter({

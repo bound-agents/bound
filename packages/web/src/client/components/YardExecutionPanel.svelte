@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { formatYardInspectorValue, formatYardValue } from "@bound/shared/yard-format";
+	import { tick } from "svelte";
 	import type { YardTreeSnapshot } from "../lib/yard-execution";
+	import { layoutYardSchematic, type YardSchematicBox } from "../lib/yard-schematic";
 	import {
 		buildYardTimeline,
 		formatDuration,
@@ -104,6 +106,50 @@
 		}
 		return { done, total };
 	}
+
+	// Schematic (#499): a series-parallel projection of the same runtime tree.
+	// Below 640px parallel branches reflow vertically under their junction.
+	let narrow = $state(false);
+	$effect(() => {
+		if (typeof matchMedia !== "function") return;
+		const query = matchMedia("(max-width: 640px)");
+		narrow = query.matches;
+		const onChange = (event: { matches: boolean }) => {
+			narrow = event.matches;
+		};
+		query.addEventListener?.("change", onChange);
+		return () => query.removeEventListener?.("change", onChange);
+	});
+	const schematic = $derived(layoutYardSchematic(timeline.root, narrow ? "stacked" : "wide"));
+	let selectedId = $state<string | null>(null);
+	let panelEl = $state<HTMLElement | null>(null);
+
+	function boxLabel(box: YardSchematicBox): string {
+		const node = box.node;
+		const name = node.detailLabel ? `${node.label} ${node.detailLabel}` : node.label;
+		const branches = node.kind === "all" ? `, ${node.children.length} parallel branches` : "";
+		const duration = node.durationMs !== undefined ? `, ${formatDuration(node.durationMs)}` : "";
+		return `${name}${branches}: ${STATUS_LABEL[node.status]}${duration}. Show in inspector`;
+	}
+	function boxStyle(box: YardSchematicBox): string {
+		const width = box.w === null ? `calc(100% - ${box.x}px)` : `${box.w}px`;
+		return `left:${box.x}px;top:${box.y}px;width:${width};height:${box.h}px`;
+	}
+	async function focusStep(id: string) {
+		selectedId = id;
+		if (!expanded.has(id)) {
+			const next = new Set(expanded);
+			next.add(id);
+			expanded = next;
+		}
+		await tick();
+		const toggleEl = panelEl?.querySelector<HTMLElement>(
+			`.yard-timeline .yard-step[data-node-id="${CSS.escape(id)}"] > .step-row > .step-toggle`,
+		);
+		if (!toggleEl) return;
+		toggleEl.focus();
+		toggleEl.scrollIntoView?.({ block: "nearest" });
+	}
 </script>
 
 {#snippet step(node: YardTimelineNode)}
@@ -191,6 +237,7 @@
 	class="yard-execution-panel {tree.phase}"
 	aria-labelledby={`yard-title-${tree.traceId}`}
 	data-trace-id={tree.traceId}
+	bind:this={panelEl}
 >
 	<header>
 		<div class="title-group">
@@ -219,6 +266,87 @@
 		>
 	</div>
 	<p class="sr-only" aria-live="polite" aria-atomic="true">{announcedStatus}</p>
+	{#if schematic.boxes.length}
+		<div class="yard-schematic-scroll">
+			<div
+				class="yard-schematic mode-{schematic.mode}"
+				role="group"
+				aria-label="Yard execution schematic"
+				data-mode={schematic.mode}
+				style={`height:${schematic.height}px;${schematic.width === null ? "" : `width:${schematic.width}px`}`}
+			>
+				<svg
+					class="schematic-wires"
+					width={schematic.width ?? "100%"}
+					height={schematic.height}
+					aria-hidden="true"
+					focusable="false"
+				>
+					{#each schematic.edges as edge (edge.id)}
+						<path
+							class="wire role-{edge.role} status-{edge.status}"
+							class:live={edge.live}
+							d={edge.d}
+							data-edge-id={edge.id}
+						/>
+					{/each}
+					{#each schematic.markers as marker (marker.id)}
+						<g class="settled-mark status-{marker.status}" data-marker-id={marker.id}>
+							<path class="tick" d={marker.tick} />
+							{#if marker.label}<text class="duration-mark" x={marker.x} y={marker.y}
+									>{marker.label}</text
+								>{/if}
+						</g>
+					{/each}
+				</svg>
+				{#each schematic.boxes as box (box.id)}
+					<button
+						type="button"
+						class="schematic-node role-{box.role} kind-{box.node.kind} status-{box.node.status}"
+						class:selected={selectedId === box.id}
+						style={boxStyle(box)}
+						data-schematic-id={box.id}
+						data-status={box.node.status}
+						aria-label={boxLabel(box)}
+						aria-controls={detailId(box.id)}
+						title={box.node.detailLabel ?? box.node.label}
+						onclick={() => focusStep(box.id)}
+					>
+						<span class="status-dot" aria-hidden="true"></span>
+						<span class="kind-icon" aria-hidden="true">{KIND_ICON[box.node.kind]}</span>
+						{#if box.role === "step"}
+							<span class="node-text" aria-hidden="true">
+								<span class="node-name">{box.node.detailLabel || box.node.label}</span>
+								<span class="node-meta mono"
+									>{box.node.label} · {STATUS_LABEL[
+										box.node.status
+									]}{#if box.node.durationMs !== undefined}
+										· {formatDuration(box.node.durationMs)}{/if}</span
+								>
+							</span>
+						{:else if schematic.mode === "stacked"}
+							<span class="node-meta mono" aria-hidden="true"
+								>{box.node.label}{box.node.kind === "all" ? ` ×${box.node.children.length}` : ""} · {STATUS_LABEL[
+									box.node.status
+								]}</span
+							>
+						{/if}
+					</button>
+					{#if box.node.threadId}
+						<a
+							class="schematic-line-link mono"
+							href={`#/line/${box.node.threadId}`}
+							title="Open the aux line"
+							aria-label={`Open line for ${box.node.detailLabel ?? box.node.label}`}
+							style={box.w === null
+								? `right:4px;top:${box.y + 4}px`
+								: `left:${box.x + box.w - 46}px;top:${box.y + 4}px`}>open ↗</a
+						>
+					{/if}
+				{/each}
+			</div>
+		</div>
+	{/if}
 	{#if program}
 		<details class="yard-program">
 			<summary
@@ -623,6 +751,185 @@
 			opacity: 0.35;
 		}
 	}
+	.yard-schematic-scroll {
+		max-height: 360px;
+		overflow: auto;
+		padding: 12px;
+		border-bottom: 1px solid var(--rule-soft);
+		background: var(--paper);
+	}
+	.yard-schematic {
+		position: relative;
+		min-width: 0;
+	}
+	.schematic-wires {
+		position: absolute;
+		inset: 0 auto auto 0;
+		overflow: visible;
+		pointer-events: none;
+	}
+	.wire {
+		--wire: var(--rule);
+		fill: none;
+		stroke: var(--wire);
+		stroke-width: 1.5;
+		stroke-linecap: round;
+	}
+	.wire.status-ok,
+	.wire.status-settled {
+		--wire: color-mix(in srgb, var(--ok) 55%, var(--rule));
+	}
+	.wire.status-error {
+		--wire: var(--err);
+	}
+	.wire.status-cancelled {
+		--wire: var(--ink-3);
+	}
+	.wire.status-pending,
+	.wire.status-skipped {
+		stroke-dasharray: 3 4;
+	}
+	.wire.role-branch {
+		stroke-width: 2;
+	}
+	.wire.live {
+		--wire: var(--warn);
+		stroke-dasharray: 6 8;
+		animation: flow 1.1s linear infinite;
+	}
+	.settled-mark .tick {
+		stroke: var(--ok);
+		stroke-width: 2;
+	}
+	.settled-mark.status-error .tick {
+		stroke: var(--err);
+	}
+	.settled-mark.status-cancelled .tick {
+		stroke: var(--ink-3);
+	}
+	.duration-mark {
+		fill: var(--ink-2);
+		font: 9px var(--font-mono);
+	}
+	.schematic-node {
+		--step: var(--idle);
+		position: absolute;
+		display: flex;
+		box-sizing: border-box;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		padding: 4px 8px;
+		overflow: hidden;
+		border: 1px solid color-mix(in srgb, var(--step) 45%, var(--rule-soft));
+		border-radius: 4px;
+		background: var(--paper-2);
+		color: var(--ink);
+		cursor: pointer;
+		font: 11px/1.25 var(--font-mono);
+		text-align: left;
+	}
+	.schematic-node.status-running {
+		--step: var(--warn);
+	}
+	.schematic-node.status-ok {
+		--step: var(--ok);
+	}
+	.schematic-node.status-error {
+		--step: var(--err);
+	}
+	.schematic-node.status-cancelled {
+		--step: var(--ink-2);
+	}
+	.schematic-node.status-pending,
+	.schematic-node.status-skipped {
+		border-style: dashed;
+		opacity: 0.62;
+	}
+	.schematic-node.role-junction {
+		justify-content: center;
+		gap: 4px;
+		padding: 0;
+		border-radius: 50%;
+		background: var(--paper);
+	}
+	.schematic-node.role-junction .status-dot {
+		display: none;
+	}
+	.mode-stacked .schematic-node.role-junction {
+		justify-content: flex-start;
+		padding: 0 8px;
+		border-radius: 99px;
+	}
+	.mode-stacked .schematic-node.role-junction .status-dot {
+		display: inline-block;
+	}
+	.schematic-node:hover {
+		background: color-mix(in srgb, var(--step) 10%, var(--paper-2));
+	}
+	.schematic-node.selected {
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
+	}
+	.schematic-node:focus-visible,
+	.schematic-line-link:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 1px;
+	}
+	.schematic-node.kind-aux .kind-icon {
+		color: var(--line-7);
+	}
+	.schematic-node.kind-infer .kind-icon {
+		color: var(--line-9);
+	}
+	.schematic-node.kind-tool .kind-icon {
+		color: var(--line-3);
+	}
+	.schematic-node.kind-all .kind-icon {
+		color: var(--line-4);
+	}
+	.node-text {
+		display: flex;
+		flex: 1 1 auto;
+		flex-direction: column;
+		min-width: 0;
+	}
+	.node-name,
+	.node-meta {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.node-name {
+		font-weight: 700;
+	}
+	.node-meta {
+		color: var(--ink-2);
+		font-size: 9px;
+	}
+	.kind-aux .node-text {
+		padding-right: 40px;
+	}
+	.schematic-line-link {
+		position: absolute;
+		padding: 0 4px;
+		border: 1px solid color-mix(in srgb, var(--line-7) 50%, var(--rule-soft));
+		border-radius: 3px;
+		background: var(--paper);
+		color: var(--line-7);
+		font-size: 9px;
+		line-height: 14px;
+		text-decoration: none;
+	}
+	@keyframes pulse {
+		50% {
+			opacity: 0.35;
+		}
+	}
+	@keyframes flow {
+		to {
+			stroke-dashoffset: -14;
+		}
+	}
 	@media (max-width: 640px) {
 		.trace {
 			max-width: 86px;
@@ -630,13 +937,17 @@
 		.step-children.parallel {
 			grid-template-columns: 1fr;
 		}
+		.yard-schematic-scroll {
+			padding: 10px 8px;
+		}
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.disclosure-caret {
 			transition: none;
 		}
 		.status-running .status-dot,
-		.started .phase-chip span {
+		.started .phase-chip span,
+		.wire.live {
 			animation: none;
 		}
 	}

@@ -26,7 +26,10 @@ const CACHE_CAP = 32;
 export interface GraphicsPreview {
 	/** Protocol the payload is drawn with (see fullscreen-images.ts). */
 	protocol: GraphicsProtocol;
-	/** PNG bytes, base64. kitty uploads it once by id; iTerm2 re-draws it per frame. */
+	/**
+	 * Image bytes, base64. kitty uploads a PNG once by id; iTerm2 re-draws its
+	 * payload per frame and also takes JPEG, GIF, and WebP as-is (#490).
+	 */
 	pngBase64: string;
 	/** Decoded byte length of `pngBase64`. */
 	byteLength: number;
@@ -34,6 +37,11 @@ export interface GraphicsPreview {
 	rows: number;
 	/** Terminal columns the image occupies. */
 	cols: number;
+	/** Pixel size of the kitty PNG, for the source rectangle of a cropped placement (#509). */
+	pixelWidth?: number;
+	pixelHeight?: number;
+	/** PNG the iTerm2 overlay crops a partly visible image from (#509). */
+	cropSource?: Uint8Array;
 }
 
 /** FNV-1a 32-bit over the raw bytes, hex-encoded. Identity, not security. */

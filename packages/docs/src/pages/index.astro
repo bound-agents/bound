@@ -1,0 +1,828 @@
+---
+import "../styles/theme.css";
+import ContextExhibit from "../components/ContextExhibit.astro";
+import MeshExhibit from "../components/MeshExhibit.astro";
+import SurfacesExhibit from "../components/SurfacesExhibit.astro";
+import { INSTALL_TABS } from "../fixtures/landing";
+
+const pageTitle = "Bound — Your agent, already there.";
+const pageDescription =
+	"A self-contained personal cloud for your agent: replicated memory, encrypted secrets, routed models, and isolated compute across your machines.";
+---
+
+<!doctype html>
+<html lang="en" data-theme="light">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>{pageTitle}</title>
+		<meta name="description" content={pageDescription} />
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		<link
+			rel="stylesheet"
+			href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+		/>
+	</head>
+	<body class="landing-body">
+		<header class="top-nav">
+			<div class="shell nav-inner">
+				<a class="brand" href="/bound/">
+					<span class="brand-mark" aria-hidden="true"></span>
+					Bound
+				</a>
+				<nav class="nav-links" aria-label="Primary">
+					<a href="/bound/getting-started/quick-start/">Quick start</a>
+					<a href="/bound/concepts/system-model/">System model</a>
+					<a href="/bound/reference/configuration/">Reference</a>
+					<a
+						href="https://github.com/bound-agents/bound"
+						rel="noopener noreferrer"
+					>
+						GitHub
+					</a>
+				</nav>
+			</div>
+		</header>
+
+		<main class="landing-main">
+			<section class="hero-band">
+				<div class="shell hero-inner">
+					<div class="status-note" role="note">
+						<span class="status-dot" aria-hidden="true"></span>
+						Experimental software — APIs and storage formats still change.
+					</div>
+
+					<h1 class="hero-headline">Your agent, already there.</h1>
+					<p class="hero-subhead">
+						Bound pools your machines into a self-contained personal cloud for one persistent
+						agent: replicated memory, encrypted secrets, routed models, and isolated compute
+						across every host in the cluster.
+					</p>
+
+					<div class="hero-actions">
+						<a class="btn btn-primary" href="/bound/getting-started/quick-start/">
+							Quick start
+							<span aria-hidden="true">&rarr;</span>
+						</a>
+						<a
+							class="btn btn-secondary"
+							href="https://github.com/bound-agents/bound"
+							rel="noopener noreferrer"
+						>
+							View on GitHub
+						</a>
+					</div>
+
+					<div class="install-box" data-install-widget>
+						<div class="install-tabs" role="tablist" aria-label="Install target">
+							{INSTALL_TABS.map((tab, idx) => (
+								<button
+									type="button"
+									role="tab"
+									class={`install-tab ${idx === 0 ? "is-active" : ""}`}
+									aria-selected={idx === 0 ? "true" : "false"}
+									aria-controls={`install-panel-${tab.id}`}
+									id={`install-tab-${tab.id}`}
+									data-tab-id={tab.id}
+								>
+									{tab.label}
+								</button>
+							))}
+						</div>
+
+						{INSTALL_TABS.map((tab, idx) => (
+							<div
+								id={`install-panel-${tab.id}`}
+								role="tabpanel"
+								aria-labelledby={`install-tab-${tab.id}`}
+								class="install-panel"
+								hidden={idx !== 0}
+								data-panel-id={tab.id}
+							>
+								<div class="install-cmd-row">
+									<pre class="install-pre"><code data-copy-source>{tab.command}</code></pre>
+									<button
+										type="button"
+										class="copy-btn"
+										data-copy-btn
+										aria-label={`Copy ${tab.label} install command`}
+									>
+										Copy
+									</button>
+								</div>
+								<p class="install-note">{tab.note}</p>
+							</div>
+						))}
+					</div>
+				</div>
+			</section>
+
+			<section class="pillars-band" aria-label="Core capabilities">
+				<div class="shell pillars-grid">
+					<a class="pillar" href="/bound/concepts/memory/">
+						<span class="pillar-kicker">01</span>
+						<h2>Replicated memory</h2>
+						<p>
+							Conversations, files, tasks, and a typed knowledge graph sync across hosts over
+							local SQLite replicas.
+						</p>
+					</a>
+					<a class="pillar" href="/bound/concepts/security-boundaries/">
+						<span class="pillar-kicker">02</span>
+						<h2>Encrypted secrets</h2>
+						<p>
+							Cluster credentials replicate encrypted at rest while host-local keys stay confined
+							to the machine that owns them.
+						</p>
+					</a>
+					<a class="pillar" href="/bound/concepts/inference/">
+						<span class="pillar-kicker">03</span>
+						<h2>Routed models</h2>
+						<p>
+							Local runtimes and cloud providers pool into one cluster catalog with health-aware
+							failover across machines.
+						</p>
+					</a>
+					<a class="pillar" href="/bound/concepts/security-boundaries/">
+						<span class="pillar-kicker">04</span>
+						<h2>Isolated compute</h2>
+						<p>
+							Shell commands and file edits run inside OS write confinement on the host that holds
+							your workspace.
+						</p>
+					</a>
+				</div>
+			</section>
+
+			<section class="exhibits-band">
+				<div class="shell exhibits-stack">
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">01 / The Mesh</span>
+								<h2>One agent across your machines</h2>
+								<p>
+									Start on a single laptop or link spokes through a hub over post-quantum
+									authenticated WebSockets. State replicates to every host while inference and
+									tool calls relay to the machine that holds the GPU, credential, or workspace.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/operations/multi-host/">
+								Configure a cluster &rarr;
+							</a>
+						</div>
+						<MeshExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">02 / Continuous Context</span>
+								<h2>Telescoped history and durable memory</h2>
+								<p>
+									Bound keeps a stable, prompt-cached prefix of pinned rules, summaries, and
+									archive titles while folding older tool cycles and injecting live state at the
+									tail. Inspect exact token budgets and cache breakpoints on every turn.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/concepts/memory/">
+								Read memory model &rarr;
+							</a>
+						</div>
+						<ContextExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">03 / Every Surface</span>
+								<h2>Terminal, web UI, and chat on one thread</h2>
+								<p>
+									Start a refactor in the <code>boundless</code> terminal client, inspect Yard runs
+									and context budgets in the web UI, and approve the rollout from Discord or
+									Telegram. Every surface attaches to the same thread state.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/interfaces/boundless/">
+								Explore boundless &rarr;
+							</a>
+						</div>
+						<SurfacesExhibit />
+					</article>
+				</div>
+			</section>
+
+			<section class="start-band" aria-labelledby="where-to-start">
+				<div class="shell">
+					<h2 id="where-to-start" class="start-heading">Where to start</h2>
+					<div class="start-grid">
+						<a class="start-card" href="/bound/getting-started/quick-start/">
+							<h3>Quick start</h3>
+							<p>Install Bound, connect a model provider, and send a first message.</p>
+						</a>
+						<a class="start-card" href="/bound/getting-started/model-providers/">
+							<h3>Model providers</h3>
+							<p>Configure Ollama, AWS Bedrock, Anthropic, ChatGPT, Copilot, or OpenAI-compatible endpoints.</p>
+						</a>
+						<a class="start-card" href="/bound/concepts/system-model/">
+							<h3>How Bound fits together</h3>
+							<p>See how hubs, spokes, threads, memory, and relayed tools fit into one system.</p>
+						</a>
+						<a class="start-card" href="/bound/reference/configuration/">
+							<h3>Configuration reference</h3>
+							<p>Look up every field for allowlists, backends, sync, MCP servers, and sandboxes.</p>
+						</a>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer class="site-footer">
+			<div class="shell footer-inner">
+				<span>Bound documentation</span>
+				<div class="footer-links">
+					<a href="/bound/operations/cli/">CLI reference</a>
+					<a href="/bound/interfaces/web-ui/">Web UI</a>
+					<a href="/bound/concepts/sync/">Sync protocol</a>
+					<a
+						href="https://github.com/bound-agents/bound"
+						rel="noopener noreferrer"
+					>
+						GitHub
+					</a>
+				</div>
+			</div>
+		</footer>
+
+		<script is:inline>
+			(() => {
+				const widget = document.querySelector("[data-install-widget]");
+				if (!widget) return;
+
+				const tabs = Array.from(widget.querySelectorAll("[role='tab']"));
+				const panels = Array.from(widget.querySelectorAll("[role='tabpanel']"));
+
+				function activateTab(tabId) {
+					for (const tab of tabs) {
+						const active = tab.getAttribute("data-tab-id") === tabId;
+						tab.classList.toggle("is-active", active);
+						tab.setAttribute("aria-selected", active ? "true" : "false");
+					}
+					for (const panel of panels) {
+						const active = panel.getAttribute("data-panel-id") === tabId;
+						panel.hidden = !active;
+					}
+				}
+
+				for (const tab of tabs) {
+					tab.addEventListener("click", () => {
+						const id = tab.getAttribute("data-tab-id");
+						if (id) activateTab(id);
+					});
+				}
+
+				const copyButtons = Array.from(widget.querySelectorAll("[data-copy-btn]"));
+				for (const btn of copyButtons) {
+					btn.addEventListener("click", async () => {
+						const panel = btn.closest("[role='tabpanel']");
+						const code = panel?.querySelector("[data-copy-source]");
+						const text = code?.textContent?.trim();
+						if (!text) return;
+
+						try {
+							await navigator.clipboard.writeText(text);
+							btn.textContent = "Copied";
+							setTimeout(() => {
+								btn.textContent = "Copy";
+							}, 1800);
+						} catch {
+							btn.textContent = "Select text";
+							setTimeout(() => {
+								btn.textContent = "Copy";
+							}, 1800);
+						}
+					});
+				}
+			})();
+		</script>
+	</body>
+</html>
+
+<style>
+	* {
+		box-sizing: border-box;
+	}
+
+	html,
+	body {
+		margin: 0;
+		padding: 0;
+		background: var(--bound-paper);
+		color: var(--bound-ink-2);
+		font-family: var(--sl-font);
+		overflow-x: clip;
+	}
+
+	.landing-body {
+		position: relative;
+		min-height: 100vh;
+		display: flex;
+		flex-direction: column;
+	}
+
+	.shell {
+		width: 100%;
+		max-width: 1040px;
+		margin: 0 auto;
+		padding-inline: 1.5rem;
+		position: relative;
+		z-index: 1;
+	}
+
+	/* Top navigation */
+	.top-nav {
+		background: var(--bound-paper-2);
+		border-bottom: 1px solid var(--bound-rule);
+		position: sticky;
+		top: 0;
+		z-index: 20;
+	}
+
+	.nav-inner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		min-height: 3.5rem;
+	}
+
+	.brand {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.55rem;
+		font-weight: 700;
+		font-size: 1.0625rem;
+		letter-spacing: -0.02em;
+		color: var(--bound-ink);
+		text-decoration: none;
+	}
+
+	.brand-mark {
+		width: 10px;
+		height: 10px;
+		background: var(--bound-accent);
+		border-radius: 999px;
+		display: inline-block;
+	}
+
+	.nav-links {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.25rem 1.25rem;
+	}
+
+	.nav-links a {
+		font-size: 0.875rem;
+		font-weight: 500;
+		color: var(--bound-ink-2);
+		text-decoration: none;
+	}
+
+	.nav-links a:hover {
+		color: var(--bound-accent);
+	}
+
+	.landing-main {
+		flex: 1;
+		background: transparent !important;
+	}
+
+	/* Hero */
+	.hero-band {
+		background: linear-gradient(180deg, var(--bound-paper-2) 0%, var(--bound-paper) 100%);
+		border-bottom: 1px solid var(--bound-rule-faint);
+		padding: 4rem 0 3.25rem;
+	}
+
+	.hero-inner {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 1.25rem;
+	}
+
+	.status-note {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.5rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		color: var(--bound-ink-3);
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 3px;
+		padding: 0.3rem 0.65rem;
+	}
+
+	.status-dot {
+		width: 7px;
+		height: 7px;
+		background: var(--bound-warn);
+		border-radius: 999px;
+		flex-shrink: 0;
+	}
+
+	.hero-headline {
+		margin: 0;
+		font-size: clamp(2.25rem, 5.4vw, 3.75rem);
+		line-height: 1.04;
+		letter-spacing: -0.035em;
+		font-weight: 700;
+		color: var(--bound-ink);
+		max-width: 16ch;
+	}
+
+	.hero-subhead {
+		margin: 0;
+		font-size: clamp(1.05rem, 1.8vw, 1.25rem);
+		line-height: 1.55;
+		color: var(--bound-ink-2);
+		max-width: 60ch;
+	}
+
+	.hero-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem;
+		margin-top: 0.25rem;
+	}
+
+	.btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-family: var(--sl-font);
+		font-size: 0.9375rem;
+		font-weight: 600;
+		padding: 0.65rem 1.25rem;
+		border-radius: 4px;
+		text-decoration: none;
+		transition:
+			background 0.12s ease,
+			border-color 0.12s ease,
+			color 0.12s ease;
+	}
+
+	.btn-primary {
+		background: var(--bound-accent);
+		color: var(--bound-paper);
+		border: 1px solid var(--bound-accent);
+	}
+
+	.btn-primary:hover {
+		background: var(--bound-accent-2);
+		border-color: var(--bound-accent-2);
+	}
+
+	.btn-secondary {
+		background: transparent;
+		color: var(--bound-ink-2);
+		border: 1px solid var(--bound-rule);
+	}
+
+	.btn-secondary:hover {
+		color: var(--bound-ink);
+		border-color: var(--bound-ink-3);
+	}
+
+	/* Copyable install widget */
+	.install-box {
+		width: 100%;
+		max-width: 780px;
+		margin-top: 0.5rem;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		overflow: hidden;
+	}
+
+	.install-tabs {
+		display: flex;
+		border-bottom: 1px solid var(--bound-rule-faint);
+		background: var(--bound-paper-2);
+	}
+
+	.install-tab {
+		appearance: none;
+		border: none;
+		background: transparent;
+		padding: 0.5rem 0.95rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		font-weight: 500;
+		color: var(--bound-ink-3);
+		cursor: pointer;
+		border-bottom: 2px solid transparent;
+	}
+
+	.install-tab.is-active {
+		color: var(--bound-ink);
+		background: var(--bound-paper);
+		border-bottom-color: var(--bound-accent);
+	}
+
+	.install-panel {
+		padding: 0.85rem 1rem;
+	}
+
+	.install-cmd-row {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+	}
+
+	.install-pre {
+		margin: 0;
+		flex: 1;
+		min-width: 0;
+		overflow-x: auto;
+		padding: 0.65rem 0.85rem;
+		background: var(--bound-ink) !important;
+		color: var(--bound-paper);
+		border-radius: 3px;
+	}
+
+	.install-pre code {
+		background: transparent !important;
+		border: none !important;
+		padding: 0 !important;
+		color: var(--bound-paper) !important;
+		white-space: pre;
+	}
+
+	.copy-btn {
+		appearance: none;
+		flex-shrink: 0;
+		background: var(--bound-paper-2);
+		color: var(--bound-ink);
+		border: 1px solid var(--bound-rule);
+		border-radius: 3px;
+		padding: 0.5rem 0.85rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.copy-btn:hover {
+		border-color: var(--bound-accent);
+		color: var(--bound-accent);
+	}
+
+	.install-note {
+		margin: 0.55rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--bound-ink-3) !important;
+	}
+
+	/* Pillars */
+	.pillars-band {
+		padding: 2.25rem 0;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.pillars-grid {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 1rem;
+	}
+
+	.pillar {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		padding: 1rem;
+		background: var(--bound-paper-2);
+		border: 1px solid var(--bound-rule-faint);
+		border-radius: 4px;
+		text-decoration: none;
+		transition:
+			border-color 0.12s ease,
+			background 0.12s ease;
+	}
+
+	.pillar:hover {
+		border-color: var(--bound-accent);
+		background: var(--bound-paper);
+	}
+
+	.pillar-kicker {
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		color: var(--bound-accent);
+		font-weight: 600;
+	}
+
+	.pillar h2 {
+		margin: 0;
+		padding: 0 !important;
+		border: none !important;
+		font-size: 1rem;
+		font-weight: 700;
+		color: var(--bound-ink);
+	}
+
+	.pillar p {
+		margin: 0;
+		font-size: 0.875rem;
+		line-height: 1.5 !important;
+		color: var(--bound-ink-3) !important;
+	}
+
+	/* Exhibits */
+	.exhibits-band {
+		padding: 3.25rem 0;
+	}
+
+	.exhibits-stack {
+		display: flex;
+		flex-direction: column;
+		gap: 3.5rem;
+	}
+
+	.exhibit-section {
+		display: flex;
+		flex-direction: column;
+		gap: 1.25rem;
+	}
+
+	.exhibit-header {
+		display: flex;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 1rem 2rem;
+		flex-wrap: wrap;
+	}
+
+	.section-index {
+		display: block;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		font-weight: 600;
+		letter-spacing: 0.1em;
+		text-transform: uppercase;
+		color: var(--bound-accent);
+		margin-bottom: 0.35rem;
+	}
+
+	.exhibit-header h2 {
+		margin: 0 0 0.45rem;
+		padding: 0 !important;
+		border: none !important;
+		font-size: clamp(1.375rem, 2.6vw, 1.75rem);
+		line-height: 1.2;
+		color: var(--bound-ink);
+	}
+
+	.exhibit-header p {
+		margin: 0;
+		max-width: 66ch;
+		font-size: 0.96875rem;
+	}
+
+	.section-link {
+		font-family: var(--sl-font-mono);
+		font-size: 0.8125rem;
+		font-weight: 600;
+		color: var(--bound-accent);
+		text-decoration: none;
+		white-space: nowrap;
+	}
+
+	.section-link:hover {
+		color: var(--bound-accent-2);
+		text-decoration: underline;
+	}
+
+	/* Where to start */
+	.start-band {
+		padding: 2.75rem 0 3.5rem;
+		border-top: 1px solid var(--bound-rule-faint);
+	}
+
+	.start-heading {
+		margin: 0 0 1.25rem;
+		padding: 0 !important;
+		border: none !important;
+		font-size: 1.375rem;
+	}
+
+	.start-grid {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 1rem;
+	}
+
+	.start-card {
+		display: block;
+		padding: 1.1rem 1.25rem;
+		background: var(--bound-paper-2);
+		border: 1px solid var(--bound-rule-faint);
+		border-radius: 4px;
+		text-decoration: none;
+		transition:
+			border-color 0.12s ease,
+			background 0.12s ease;
+	}
+
+	.start-card:hover {
+		border-color: var(--bound-accent);
+		background: var(--bound-paper);
+	}
+
+	.start-card h3 {
+		margin: 0 0 0.3rem;
+		font-size: 1rem;
+		font-weight: 700;
+		color: var(--bound-ink);
+	}
+
+	.start-card p {
+		margin: 0;
+		font-size: 0.875rem;
+		color: var(--bound-ink-3) !important;
+	}
+
+	/* Footer */
+	.site-footer {
+		border-top: 1px solid var(--bound-rule);
+		background: var(--bound-paper-2);
+		padding: 1.25rem 0;
+		font-size: 0.8125rem;
+		color: var(--bound-ink-3);
+	}
+
+	.footer-inner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.75rem 1.5rem;
+	}
+
+	.footer-links {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 1.25rem;
+	}
+
+	.footer-links a {
+		color: var(--bound-ink-2);
+		text-decoration: none;
+	}
+
+	.footer-links a:hover {
+		color: var(--bound-accent);
+		text-decoration: underline;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.btn,
+		.pillar,
+		.start-card {
+			transition: none;
+		}
+	}
+
+	@media (max-width: 900px) {
+		.pillars-grid {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+
+	@media (max-width: 640px) {
+		.shell {
+			padding-inline: 1rem;
+		}
+
+		.hero-band {
+			padding: 2.5rem 0 2.25rem;
+		}
+
+		.install-cmd-row {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.copy-btn {
+			align-self: flex-start;
+		}
+
+		.pillars-grid,
+		.start-grid {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

@@ -16,9 +16,19 @@ import {
 	YARD_CLIENT_CALL_ID_PREFIX,
 } from "@bound/shared";
 import { context } from "@opentelemetry/api";
+import {
+	catchError,
+	filter,
+	firstValueFrom,
+	type Observable,
+	of,
+	TimeoutError,
+	throwError,
+} from "rxjs";
 import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { routeRelayRequest, type TopologyRole } from "./relay-router";
+import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
 
 const POLL_MS = 100;
 
@@ -88,35 +98,13 @@ function waitForLocalResult(
 	const existing = read();
 	if (existing) return Promise.resolve(existing);
 
-	return new Promise((resolve) => {
-		let settled = false;
-		const finish = (value: AwaitableClientToolResult | null): void => {
-			if (settled) return;
-			settled = true;
-			deps.eventBus.off("message:created", onMessage);
-			deps.signal?.removeEventListener("abort", onAbort);
-			clearInterval(poll);
-			clearTimeout(timer);
-			resolve(value);
-		};
-		const check = (): void => {
-			if (deps.signal?.aborted) {
-				finish(null);
-				return;
-			}
-			const found = read();
-			if (found) finish(found);
-		};
-		const onMessage = (event: { thread_id: string }): void => {
-			if (event.thread_id === deps.threadId) check();
-		};
-		const onAbort = (): void => finish(null);
-		deps.eventBus.on("message:created", onMessage);
-		deps.signal?.addEventListener("abort", onAbort, { once: true });
-		const poll = setInterval(check, POLL_MS);
-		const timer = setTimeout(() => finish(null), deps.timeoutMs);
-		check();
-	});
+	return awaitPolled(
+		deps,
+		read,
+		fromEventBus(deps.eventBus, "message:created").pipe(
+			filter((event) => event.thread_id === deps.threadId),
+		),
+	);
 }
 
 function waitForRemoteResult(
@@ -160,35 +148,36 @@ function waitForRemoteResult(
 		return { content: `Error: unexpected relay response kind "${entry.kind}"`, isError: true };
 	};
 
-	return new Promise((resolve) => {
-		let settled = false;
-		const finish = (value: AwaitableClientToolResult | null): void => {
-			if (settled) return;
-			settled = true;
-			deps.eventBus.off("relay:inbox", onInbox);
-			deps.signal?.removeEventListener("abort", onAbort);
-			clearInterval(poll);
-			clearTimeout(timer);
-			resolve(value);
-		};
-		const check = (): void => {
-			if (deps.signal?.aborted) {
-				finish(null);
-				return;
-			}
-			const found = read();
-			if (found !== undefined) finish(found);
-		};
-		const onInbox = (event: { ref_id?: string }): void => {
-			if (event.ref_id === outboxId) check();
-		};
-		const onAbort = (): void => finish(null);
-		deps.eventBus.on("relay:inbox", onInbox);
-		deps.signal?.addEventListener("abort", onAbort, { once: true });
-		const poll = setInterval(check, POLL_MS);
-		const timer = setTimeout(() => finish(null), deps.timeoutMs);
-		check();
-	});
+	return awaitPolled(
+		deps,
+		read,
+		fromEventBus(deps.eventBus, "relay:inbox").pipe(filter((event) => event.ref_id === outboxId)),
+	);
+}
+
+/**
+ * Poll `read` every POLL_MS (plus `wake$` triggers) until it yields a result.
+ * Resolves null on the deadline or on abort.
+ */
+function awaitPolled(
+	deps: AwaitableClientToolDeps,
+	read: () => AwaitableClientToolResult | null | undefined,
+	wake$: Observable<unknown>,
+): Promise<AwaitableClientToolResult | null> {
+	return firstValueFrom(
+		pollUntil$(read, {
+			pollIntervalMs: POLL_MS,
+			timeoutMs: deps.timeoutMs,
+			wake$,
+			aborted$: fromAbortSignal(deps.signal),
+		}).pipe(
+			catchError((err) => {
+				if (err instanceof TimeoutError) return of(null);
+				return throwError(() => err);
+			}),
+		),
+		{ defaultValue: null },
+	);
 }
 
 /**

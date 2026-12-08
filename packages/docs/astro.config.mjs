@@ -33,7 +33,8 @@ export default defineConfig({
 	integrations: [
 		starlight({
 			title: "Bound",
-			description: "A personal agent that maintains state across multiple hosts.",
+			description:
+				"A self-contained personal cloud for your agent: replicated memory, encrypted secrets, routed models, and isolated compute across your machines.",
 			customCss: ["./src/styles/theme.css"],
 			head: [
 				{

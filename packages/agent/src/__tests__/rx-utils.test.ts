@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
-import { fromEventBus } from "../rx-utils.js";
+import { firstValueFrom, Subject, TimeoutError, toArray } from "rxjs";
+import { fromAbortSignal, fromEventBus, pollUntil$ } from "../rx-utils.js";
 
 describe("rx-utils", () => {
 	describe("fromEventBus", () => {
@@ -99,6 +100,137 @@ describe("rx-utils", () => {
 				sub2.unsubscribe();
 				done();
 			}, 10);
+		});
+	});
+
+	describe("fromAbortSignal", () => {
+		it("never emits when the signal is omitted", async () => {
+			let emitted = false;
+			const sub = fromAbortSignal().subscribe(() => {
+				emitted = true;
+			});
+			await new Promise((r) => setTimeout(r, 10));
+			expect(emitted).toBe(false);
+			sub.unsubscribe();
+		});
+
+		it("emits once and completes immediately for an already-aborted signal", async () => {
+			const controller = new AbortController();
+			controller.abort();
+			const values = await firstValueFrom(fromAbortSignal(controller.signal).pipe(toArray()));
+			expect(values).toEqual([undefined]);
+		});
+
+		it("emits once and completes when the signal aborts later", async () => {
+			const controller = new AbortController();
+			const done = firstValueFrom(fromAbortSignal(controller.signal).pipe(toArray()));
+			controller.abort();
+			controller.abort();
+			expect(await done).toEqual([undefined]);
+		});
+
+		it("removes its abort listener on unsubscribe", () => {
+			const controller = new AbortController();
+			let emitted = false;
+			const sub = fromAbortSignal(controller.signal).subscribe(() => {
+				emitted = true;
+			});
+			sub.unsubscribe();
+			controller.abort();
+			expect(emitted).toBe(false);
+		});
+	});
+
+	describe("pollUntil$", () => {
+		it("reads on the first tick without waiting a full poll interval", async () => {
+			const start = Date.now();
+			const value = await firstValueFrom(
+				pollUntil$(() => "ready", { pollIntervalMs: 10_000, timeoutMs: 5_000 }),
+			);
+			expect(value).toBe("ready");
+			expect(Date.now() - start).toBeLessThan(1_000);
+		});
+
+		it("keeps polling past null/undefined reads and emits the first value once", async () => {
+			let reads = 0;
+			const values = await firstValueFrom(
+				pollUntil$(
+					() => {
+						reads++;
+						if (reads === 1) return null;
+						if (reads === 2) return undefined;
+						return reads;
+					},
+					{ pollIntervalMs: 5, timeoutMs: 1_000 },
+				).pipe(toArray()),
+			);
+			expect(values).toEqual([3]);
+			expect(reads).toBe(3);
+		});
+
+		it("re-reads on wake$ emissions between poll ticks", async () => {
+			const wake$ = new Subject<void>();
+			let ready = false;
+			const done = firstValueFrom(
+				pollUntil$(() => (ready ? "woken" : null), {
+					pollIntervalMs: 60_000,
+					timeoutMs: 5_000,
+					wake$,
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 5));
+			ready = true;
+			wake$.next();
+			expect(await done).toBe("woken");
+		});
+
+		it("errors with TimeoutError when no value lands in time", async () => {
+			await expect(
+				firstValueFrom(pollUntil$(() => null, { pollIntervalMs: 5, timeoutMs: 20 })),
+			).rejects.toBeInstanceOf(TimeoutError);
+		});
+
+		it("completes empty when aborted$ emits", async () => {
+			const controller = new AbortController();
+			const done = firstValueFrom(
+				pollUntil$(() => null, {
+					pollIntervalMs: 5,
+					timeoutMs: 5_000,
+					aborted$: fromAbortSignal(controller.signal),
+				}).pipe(toArray()),
+			);
+			setTimeout(() => controller.abort(), 10);
+			expect(await done).toEqual([]);
+		});
+
+		it("does not read at all when already aborted at subscribe", async () => {
+			const controller = new AbortController();
+			controller.abort();
+			let reads = 0;
+			const values = await firstValueFrom(
+				pollUntil$(
+					() => {
+						reads++;
+						return "x";
+					},
+					{ pollIntervalMs: 5, timeoutMs: 5_000, aborted$: fromAbortSignal(controller.signal) },
+				).pipe(toArray()),
+			);
+			expect(values).toEqual([]);
+			expect(reads).toBe(0);
+		});
+
+		it("propagates an error thrown by read", async () => {
+			await expect(
+				firstValueFrom(
+					pollUntil$(
+						() => {
+							throw new Error("boom");
+						},
+						{ pollIntervalMs: 5, timeoutMs: 5_000 },
+					),
+				),
+			).rejects.toThrow("boom");
 		});
 	});
 });

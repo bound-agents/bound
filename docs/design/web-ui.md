@@ -138,19 +138,32 @@ A label whose value is an identifier keeps the label in body type and only the v
 
 Hash-based routing in `App.svelte`. The `route` variable is initialized from `window.location.hash` and updated on every `hashchange` event. The `navigateTo(route)` helper in `lib/router.ts` sets `window.location.hash` to trigger navigation.
 
-| Hash | View |
-|------|------|
-| `#/` or empty | `SystemMap` |
-| `#/line/<thread-id>` | `LineView` |
-| `#/timetable` | `Timetable` |
-| `#/network` | `NetworkStatus` |
-| `#/advisories` | `AdvisoryView` |
-| `#/files` | `FilesView` |
-| `#/skills` | `SkillsView` |
-| `#/metrics` | `MetricsView` |
-| Any other value | `SystemMap` (fallback) |
+The TopBar carries seven transit-themed tabs. Tabs that group several panels (Timetable, Network, Interchanges, Depot) render a `SubNavStrip` below the TopBar; each strip link is its own hash, and `routeSection()` in `lib/route-utils.ts` maps the sub-path onto the shell's `section` prop (a bare tab hash or unknown segment selects the first section).
 
-**TopBar** navigation dots use consistent per-nav color assignment: System Map (Ginza orange), Timetable (Marunouchi red), Network (Chiyoda green), Files (Tozai blue), Skills (Yurakucho gold), Advisories (Oedo ruby), Metrics (Fukutoshin brown).
+| Tab | Hash | View |
+|-----|------|------|
+| 01 System Map | `#/` or empty | `SystemMap` (thread directory, memory overview, active lines) |
+| 01 System Map | `#/line/<thread-id>` | `LineView` (conversation, Context Debugger, Yard) |
+| 02 Timetable | `#/timetable` | `TimetableShell` → `Timetable` (scheduled tasks) |
+| 02 Timetable | `#/timetable/webhooks` | `TimetableShell` → `WebhookView` |
+| 02 Timetable | `#/timetable/rss` | `TimetableShell` → `RssFeedsView` |
+| 02 Timetable | `#/timetable/prechecks` | `TimetableShell` → placeholder for scheduled pre-checks (#491) |
+| 03 Network | `#/network` | `NetworkShell` → `NetworkStatus` (topology, host cards, sync mesh) |
+| 03 Network | `#/network/models` | `NetworkShell` → `SettingsModelsView` (model routing) |
+| 04 Interchanges | `#/interchanges` | `InterchangesShell` → `McpServersView` |
+| 04 Interchanges | `#/interchanges/connectors` | `InterchangesShell` → `ConnectorBindingsView` |
+| 04 Interchanges | `#/interchanges/credentials` | `InterchangesShell` → `CredentialsView` |
+| 05 Advisories | `#/advisories` | `AdvisoryView` |
+| 06 Operations | `#/operations` | `MetricsView` |
+| 07 Depot | `#/depot` | `DepotShell` → `PersonaView` |
+| 07 Depot | `#/depot/skills` | `DepotShell` → `SkillsView` |
+| 07 Depot | `#/depot/memory` | `DepotShell` → `MemoryView` |
+| 07 Depot | `#/depot/files` | `DepotShell` → `FilesView` |
+| — | Any other value | `SystemMap` (fallback) |
+
+**Legacy redirects.** `ROUTE_REDIRECTS` in `App.svelte` rewrites old hashes with `location.replace`, so the address bar, TopBar highlight, and history land on the canonical hash: `/files` → `/depot/files`, `/persona` → `/depot`, `/memory` → `/depot/memory`, `/skills` and `/connections/skills` → `/depot/skills`, `/metrics` → `/operations`, `/settings/models` → `/network/models`, `/webhooks` and `/connections/webhooks` → `/timetable/webhooks`, `/connections/rss` → `/timetable/rss`, `/connections` and `/connections/mcp` → `/interchanges`, `/connections/connectors` → `/interchanges/connectors`, `/connections/credentials` → `/interchanges/credentials`.
+
+**TopBar** highlights a tab when the current path equals its hash or sits beneath it; System Map also stays active on `#/line/*`. The Advisories tab carries red (needs operator) and yellow (untriaged friction) count badges. At 1180px and wider the bar keeps the brand, all seven tabs with route numbers, and the clock on one row; between 641px and 1179px the clock and route numbers drop; at 640px and below the tabs move to their own horizontally scrolling row.
 
 ---
 

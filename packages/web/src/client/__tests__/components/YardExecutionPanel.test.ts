@@ -320,4 +320,128 @@ describe("YardExecutionPanel", () => {
 		},
 		TIMEOUT,
 	);
+
+	const parallelTree = () =>
+		tree({
+			nodes: [
+				node({ id: "run0", runtimeId: "run0" }),
+				node({
+					id: "grp0",
+					parentId: "run0",
+					runtimeId: "grp0",
+					node: { kind: "all" },
+					phase: "started",
+					startSeq: 1,
+				}),
+				node({
+					id: "aux0",
+					parentId: "grp0",
+					runtimeId: "aux0",
+					node: { kind: "tool", name: "aux:reviewer" },
+					phase: "completed",
+					startSeq: 2,
+					startedAt: "2026-12-08T10:00:00.000Z",
+					finishedAt: "2026-12-08T10:00:02.000Z",
+					threadId: "child-thread-1",
+					inputPreview: '{"instructions":"review the diff"}',
+					resultPreview: "LGTM",
+				}),
+				node({
+					id: "inf0",
+					parentId: "grp0",
+					runtimeId: "inf0",
+					node: { kind: "inference", model: "opus" },
+					phase: "started",
+					startSeq: 3,
+				}),
+			],
+		});
+
+	it(
+		"draws a series-parallel schematic with pulsing live branches and settled ticks",
+		async () => {
+			const { target } = await mountPanel(parallelTree());
+			const schematic = target.querySelector(".yard-schematic");
+			expect(schematic?.getAttribute("data-mode")).toBe("wide");
+			expect(schematic?.querySelector("svg.schematic-wires")).not.toBeNull();
+			const buttons = [...(schematic?.querySelectorAll("button.schematic-node") ?? [])];
+			expect(buttons.map((b) => b.getAttribute("data-schematic-id"))).toEqual([
+				"grp0",
+				"aux0",
+				"inf0",
+			]);
+			expect(buttons.every((b) => b.getAttribute("type") === "button")).toBe(true);
+			expect(buttons[0]?.getAttribute("aria-label")).toContain("2 parallel branches");
+			const live = schematic?.querySelector('path.wire.live[data-edge-id="grp0<inf0"]');
+			expect(live).not.toBeNull();
+			expect(schematic?.querySelector('path.wire.live[data-edge-id="grp0<aux0"]')).toBeNull();
+			const mark = schematic?.querySelector('[data-marker-id="grp0|aux0"]');
+			expect(mark?.querySelector(".tick")).not.toBeNull();
+			expect(mark?.querySelector(".duration-mark")?.textContent).toBe("2.0s");
+			const link = schematic?.querySelector("a.schematic-line-link");
+			expect(link?.getAttribute("href")).toBe("#/line/child-thread-1");
+			expect(link?.closest("button")).toBeNull();
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"focuses and expands the matching inspector step when a schematic node is clicked",
+		async () => {
+			const { target } = await mountPanel(parallelTree());
+			const schematicNode = target.querySelector('button.schematic-node[data-schematic-id="aux0"]');
+			click(schematicNode);
+			await dom.settle(6);
+			const step = stepOf(target, "aux0");
+			const toggle = step?.querySelector("button.step-toggle");
+			expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+			expect(step?.querySelector('[data-section="result"]')?.textContent).toContain("LGTM");
+			expect(target.ownerDocument.activeElement).toBe(toggle ?? null);
+			expect(schematicNode?.classList.contains("selected")).toBe(true);
+			// Clicking again keeps the step open rather than toggling it shut.
+			click(schematicNode);
+			await dom.settle(6);
+			expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"reflows the schematic vertically below 640px",
+		async () => {
+			const original = globalThis.matchMedia;
+			const narrow = (query: string) =>
+				({
+					...original(query),
+					matches: query.includes("max-width: 640px"),
+				}) as MediaQueryList;
+			globalThis.matchMedia = narrow;
+			try {
+				const { target } = await mountPanel(parallelTree());
+				await dom.settle(4);
+				const schematic = target.querySelector(".yard-schematic");
+				expect(schematic?.getAttribute("data-mode")).toBe("stacked");
+				const style = (id: string) =>
+					(schematic?.querySelector(`[data-schematic-id="${id}"]`) as HTMLElement | null)?.style;
+				expect(style("aux0")?.left).toBe(style("inf0")?.left);
+				expect(Number.parseFloat(style("inf0")?.top ?? "0")).toBeGreaterThan(
+					Number.parseFloat(style("aux0")?.top ?? "0"),
+				);
+			} finally {
+				globalThis.matchMedia = original;
+			}
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"omits the schematic when no effects were recorded",
+		async () => {
+			const { target } = await mountPanel(
+				tree({ nodes: [node({ id: "run0", runtimeId: "run0" })] }),
+			);
+			expect(target.querySelector(".yard-schematic")).toBeNull();
+		},
+		TIMEOUT,
+	);
 });

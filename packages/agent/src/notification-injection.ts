@@ -1,16 +1,27 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { type DispatchEntry, insertRow, writeMessageMetadata } from "@bound/core";
+import { type DispatchEntry, findMessageById, insertRow, writeMessageMetadata } from "@bound/core";
+import type { EventMap, TypedEventEmitter } from "@bound/shared";
 import {
 	buildIntrospectNotificationPrefix,
+	MCP_AUTH_RESOLUTION_EVENT,
 	NOTIFICATION_TAG_PREFIX,
 	PROACTIVE_NOTIFICATION_PREFIX,
 } from "@bound/shared/notification-format";
 import { WARM_POKE_MARKER } from "./cache-warm-poke";
 
+/**
+ * The payload's notification kind. Most producers set `type`; wake payloads
+ * routed through `routeNotificationWakeup` (MCP OAuth settlement) set
+ * `event_type` instead.
+ */
+function notificationKind(payload: Record<string, unknown>): unknown {
+	return payload.type ?? payload.event_type;
+}
+
 /** Render a notification payload as the developer-message text the agent reads. */
 export function formatNotification(payload: Record<string, unknown>): string {
-	switch (payload.type) {
+	switch (notificationKind(payload)) {
 		case "task_complete":
 			return `${NOTIFICATION_TAG_PREFIX} Task "${payload.task_name}" completed. Result: ${payload.result ?? "success"}`;
 		case "advisory_created":
@@ -19,6 +30,12 @@ export function formatNotification(payload: Record<string, unknown>): string {
 			return `${PROACTIVE_NOTIFICATION_PREFIX} ${payload.content ?? ""}`.trim();
 		case "introspect":
 			return `${buildIntrospectNotificationPrefix(String(payload.source_thread ?? "unknown"))} ${payload.content ?? ""}`.trim();
+		case MCP_AUTH_RESOLUTION_EVENT:
+			// `text` is `formatWakeText`'s output, already written for the model.
+			if (typeof payload.text === "string" && payload.text.trim().length > 0) {
+				return `${NOTIFICATION_TAG_PREFIX} ${payload.text.trim()}`;
+			}
+			return `${NOTIFICATION_TAG_PREFIX} ${JSON.stringify(payload)}`;
 		case "cache_warm_poke":
 			// Warm-poke wakeup (issue #10). Runs tool-less with clamped output — it
 			// exists only to re-read the cached prefix. The marker prefix lets the
@@ -35,6 +52,10 @@ export function formatNotification(payload: Record<string, unknown>): string {
  * message id, or null when the entry is not a notification or its payload is
  * unreadable. A fresh UUID is used because the dispatch entry id may already
  * exist in `messages` from a prior yield → reclaim cycle.
+ *
+ * When `eventBus` is given, the persisted row is emitted as `message:broadcast`
+ * so live WS clients render the notification card immediately. Cache-warm
+ * pokes are skipped: they are not user-visible notifications.
  */
 export function injectNotificationMessage(
 	db: Database,
@@ -42,6 +63,7 @@ export function injectNotificationMessage(
 	hostName: string,
 	threadId: string,
 	entry: DispatchEntry,
+	eventBus?: TypedEventEmitter,
 ): string | null {
 	if (entry.event_type !== "notification" || !entry.event_payload) return null;
 	const payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
@@ -68,6 +90,15 @@ export function injectNotificationMessage(
 	);
 	if (payload.type === "introspect" && typeof payload.correlation_id === "string") {
 		writeMessageMetadata(db, messageId, { introspect_id: payload.correlation_id }, siteId);
+	}
+	if (eventBus && notificationKind(payload) !== "cache_warm_poke") {
+		const message = findMessageById(db, messageId);
+		if (message) {
+			eventBus.emit("message:broadcast", {
+				message: message as EventMap["message:broadcast"]["message"],
+				thread_id: threadId,
+			});
+		}
 	}
 	return messageId;
 }

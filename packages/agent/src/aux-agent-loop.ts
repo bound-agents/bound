@@ -141,6 +141,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 						this.ctx.hostName,
 						threadId,
 						entry,
+						this.ctx.eventBus,
 					)
 				) {
 					delivered++;

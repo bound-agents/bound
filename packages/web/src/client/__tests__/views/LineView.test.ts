@@ -354,10 +354,10 @@ describe("LineView", () => {
 	});
 
 	it("navigates back using the `from` prop", async () => {
-		const { target } = await mountView({ thread: thread(), from: "/files" });
+		const { target } = await mountView({ thread: thread(), from: "/depot/files" });
 		const back = target.querySelector("button.back-btn") as HTMLButtonElement;
 		await dom?.fire(back, "click");
-		expect(dom?.window.location.hash).toBe("#/files");
+		expect(dom?.window.location.hash).toBe("#/depot/files");
 	});
 
 	it("navigates back to root when `from` is absent", async () => {

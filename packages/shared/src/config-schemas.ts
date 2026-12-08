@@ -842,10 +842,30 @@ export function resolveKeyringPublicKey(
 	return fromMap ? normalizeKeyValue(alg, fromMap) : null;
 }
 
+/**
+ * MCP logging severities (RFC 5424 syslog levels), the value set of
+ * `logging/setLevel` and `notifications/message`.
+ */
+export const mcpLogLevelSchema = z.enum([
+	"debug",
+	"info",
+	"notice",
+	"warning",
+	"error",
+	"critical",
+	"alert",
+	"emergency",
+]);
+
+export type McpLogLevel = z.infer<typeof mcpLogLevelSchema>;
+
 const mcpServerBaseSchema = z.object({
 	name: z.string().min(1),
 	allow_tools: z.array(z.string()).optional(),
 	confirm: z.array(z.string()).optional(),
+	// Minimum severity requested via `logging/setLevel` after each connect when
+	// the server advertises `capabilities.logging`; unset keeps the server default.
+	log_level: mcpLogLevelSchema.optional(),
 });
 
 // Variants of the discriminated union call `.strict()` individually so

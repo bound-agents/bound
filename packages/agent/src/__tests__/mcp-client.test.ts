@@ -80,15 +80,20 @@ describe("extractMCPToolResult", () => {
 		expect(result.images).toHaveLength(1);
 	});
 
-	it("handles audio and text-resource blocks as text content", () => {
+	it("routes audio blocks into documents and inlines text resources", () => {
 		const result = extractMCPToolResult([
-			{ type: "audio", mimeType: "audio/wav", data: "..." },
+			{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
 			{ type: "resource", resource: { text: "file contents", uri: "file:///a.txt" } },
 		]);
-		expect(result.content).toBe("[audio: audio/wav]\nfile contents");
+		expect(result.content).toBe("file contents");
 		expect(result.images).toBeUndefined();
-		expect(result.documents).toBeUndefined();
+		expect(result.documents).toEqual([{ media_type: "audio/wav", data: "UklGRg==" }]);
 		expect(result.resourceLinks).toBeUndefined();
+	});
+
+	it("skips audio blocks that carry no base64 data", () => {
+		const result = extractMCPToolResult([{ type: "audio", mimeType: "audio/wav" }]);
+		expect(result.documents).toBeUndefined();
 	});
 
 	it("routes binary image-mime resource blobs into images, not documents", () => {

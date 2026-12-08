@@ -1,9 +1,9 @@
 ---
 title: MCP feature support
-description: Reference matrix of Model Context Protocol features supported by Bound, the web UI, and the boundless terminal client.
+description: Reference matrix of Model Context Protocol features supported by the Bound server and the boundless terminal client.
 ---
 
-This reference lists Model Context Protocol (MCP) feature support across Bound's three MCP client surfaces: the Bound server (`mcp.json`), the web UI MCP Apps renderer, and the `boundless` terminal client (`~/.bound/less/mcp.json` and ACP-supplied servers). For setup instructions, see [Connect MCP servers](/bound/integrations/mcp-servers/) and the [`mcp.json` configuration reference](/bound/reference/configuration/#mcpjs--mcpjson).
+This reference lists Model Context Protocol (MCP) feature support across Bound's two MCP client surfaces: the Bound server (host-local `mcp.json` and cluster-registered remote `http` servers) and the `boundless` terminal client (`~/.bound/less/mcp.json` and ACP-supplied servers). For setup instructions, see [Connect MCP servers](/bound/integrations/mcp-servers/) and the [`mcp.json` configuration reference](/bound/reference/configuration/#mcpjs--mcpjson).
 
 Status values in the tables below:
 
@@ -13,27 +13,27 @@ Status values in the tables below:
 
 ## Transports and lifecycle
 
-| Feature | Bound server | Web UI (MCP Apps) | `boundless` client | Notes |
-| --- | --- | --- | --- | --- |
-| stdio transport (`stdio`) | Supported | Not supported | Supported | Configured with `command`, `args`, and optional `env`. |
-| Streamable HTTP transport (`http`) | Supported | Supported | Supported | Supports custom static `headers`. The web UI connects through Bound's same-origin proxy so upstream URLs and credentials stay server-side. |
-| Legacy HTTP+SSE transport (`sse`) | Not supported | Not supported | Not supported | Streamed SSE responses inside Streamable HTTP work; standalone `sse` is rejected in `mcp.json` and skipped with a warning when supplied by an ACP editor. |
-| Server info and instructions | Supported | Not supported | Not supported | Bound captures `name`, `title`, `version`, `description`, and `instructions` at `initialize` for command summaries and **Connections > MCP Servers**. |
-| Configuration hot-reload | Supported | Supported | Supported | Apply server changes with `boundctl config reload mcp` on Bound or by reloading local config in `boundless`. |
-| Cross-host cluster relay | Supported | Supported | Not supported | Tools, `/mcp` resources, and MCP Apps proxy calls relay transparently to the host that owns the server. |
+| Feature | Bound server | `boundless` client | Notes |
+| --- | --- | --- | --- |
+| stdio transport (`stdio`) | Supported | Supported | Configured with `command`, `args`, and optional `env` in host-local config. |
+| Streamable HTTP transport (`http`) | Supported | Supported | Supports custom static `headers`. Available in host-local config and as cluster-registered remote servers on Bound. |
+| Legacy HTTP+SSE transport (`sse`) | Not supported | Not supported | Streamed SSE responses inside Streamable HTTP work; standalone `sse` is rejected in `mcp.json` and skipped with a warning when supplied by an ACP editor. |
+| Server info and instructions | Supported | Not supported | Bound captures `name`, `title`, `version`, `description`, and `instructions` at `initialize` for command summaries and **Connections > MCP Servers**. |
+| Configuration hot-reload | Supported | Supported | Cluster-registered remote servers reload automatically across hosts via sync. Local `mcp.json` changes apply via `boundctl config reload mcp` on Bound, or by reloading local config in `boundless`. |
+| Cross-host cluster relay | Supported | Not supported | Tools, `/mcp` resources, and MCP Apps proxy calls relay transparently to the host that owns the server. |
 
 ## Authorization
 
-| Feature | Bound server | Web UI (MCP Apps) | `boundless` client | Notes |
-| --- | --- | --- | --- | --- |
-| Static HTTP headers | Supported | Supported | Supported | Configured via `headers` on `http` servers. |
-| OAuth 2.1 Authorization Code + PKCE | Supported | Supported | Not supported | Enabled with `auth: { "type": "oauth" }` on `http` servers. Tokens stay on the owning host in `config/mcp-auth.json`. |
-| Metadata discovery (RFC 9728 and RFC 8414) | Supported | Supported | Not supported | Protected resource metadata and authorization server metadata are discovered live at authorization time. |
-| Resource Indicators (RFC 8707) | Supported | Supported | Not supported | Canonical resource URI is included in authorization and token requests. |
-| Client registration | Supported | Supported | Not supported | Supports pre-registered `client_id` (public or confidential with host-local `client_secret`), Client-ID Metadata Document HTTPS URLs, and Dynamic Client Registration (public clients only). |
-| Automatic token refresh and revocation recovery | Supported | Supported | Not supported | Expired tokens refresh automatically. Terminal rejections (`invalid_grant`, `invalid_client`, `unauthorized_client`) discard the stored grant and raise a new challenge; transient failures preserve stored tokens. |
-| Incremental scope step-up (`403 insufficient_scope`) | Supported | Supported | Not supported | Widens the requested scope union while preserving previously granted scopes. |
-| Cross-host consent handoff | Supported | Supported | Not supported | Resolve pending challenges from any host via `bound login --challenge <id>`, `bound login --mcp <server>`, or the web UI consent card. |
+| Feature | Bound server | `boundless` client | Notes |
+| --- | --- | --- | --- |
+| Static HTTP headers | Supported | Supported | Configured via `headers` on `http` servers. Local `mcp.json` headers stay host-local; cluster-registered servers store static headers in the [replicated encrypted credential store](/bound/concepts/security-boundaries/#replicated-credential-store). |
+| OAuth 2.1 Authorization Code + PKCE | Supported | Not supported | Enabled with `auth: { "type": "oauth" }` in `mcp.json` or discovered automatically for cluster-registered `http` servers. Local `mcp.json` tokens stay host-local in `config/mcp-auth.json`; cluster-registered servers store OAuth tokens in the replicated encrypted credential store. |
+| Metadata discovery (RFC 9728 and RFC 8414) | Supported | Not supported | Protected resource metadata and authorization server metadata are discovered live at authorization time. |
+| Resource Indicators (RFC 8707) | Supported | Not supported | Canonical resource URI is included in authorization and token requests. |
+| Client registration | Supported | Not supported | Supports pre-registered `client_id` (public or confidential), Client-ID Metadata Document HTTPS URLs, and Dynamic Client Registration (public clients only). Confidential `client_secret` values stay host-local for `mcp.json` servers and are stored in the replicated encrypted credential store for cluster-registered servers. |
+| Automatic token refresh and revocation recovery | Supported | Not supported | Expired tokens refresh automatically. Terminal rejections (`invalid_grant`, `invalid_client`, `unauthorized_client`) discard the stored grant and raise a new challenge; transient failures preserve stored tokens. |
+| Incremental scope step-up (`403 insufficient_scope`) | Supported | Not supported | Widens the requested scope union while preserving previously granted scopes. |
+| Cross-host consent handoff | Supported | Not supported | Resolve pending challenges from any host via `bound login --challenge <id>`, `bound login --mcp <server>`, or the web UI consent card. |
 
 ## Tools
 
@@ -43,7 +43,7 @@ Status values in the tables below:
 | Tool allowlists and confirmation gates | Supported | Supported | Controlled per server with `allow_tools` (`allowTools` in `boundless`) and `confirm`. |
 | Tool list change notifications (`notifications/tools/list_changed`) | Supported | Not supported | Bound refreshes its cached tool dispatch registry when a connected server notifies of changes. |
 | Tool annotations | Partial | Not supported | Bound captures and replicates `readOnlyHint`, `idempotentHint`, and `destructiveHint`. `openWorldHint` and `title` are unused. |
-| Pagination (`tools/list` `nextCursor`) | Not supported | Not supported | Only the first page of tools is read. |
+| Pagination (`tools/list` `nextCursor`) | Supported | Supported | Follows `nextCursor` across pages up to safety limits. |
 | Output schemas (`outputSchema`) | Not supported | Not supported | Advertised output schemas are neither validated nor surfaced to the model. |
 
 ### Tool result content types
@@ -56,7 +56,7 @@ Status values in the tables below:
 | `resource` (embedded binary) | Supported | Partial | Image blobs return as images on both surfaces. Other binary blobs persist as document attachments on Bound and flatten to a text summary in `boundless`. |
 | `resource_link` | Supported | Not supported | Bound formats each link with its `/mcp/<server>/...` path for on-demand reads. `boundless` renders an unsupported-type placeholder. |
 | `structuredContent` | Partial | Not supported | Bound serializes `structuredContent` as JSON text only when `content` contains no text or media blocks. |
-| `audio` | Not supported | Not supported | Flattened to a text placeholder naming the media type. |
+| `audio` | Supported | Supported | Persists base64 audio blobs as file attachments so the model receives a usable attachment reference or path. |
 
 ## Resources
 
@@ -76,7 +76,7 @@ Status values in the tables below:
 | List and invoke prompts (`prompts/list`, `prompts/get`) | Supported | Not supported | Exposed in the sandbox via `prompts` and `prompt <server>/<name>` and listed under **Connections > MCP Servers**. Local to the host that owns the server. |
 | Prompt content types | Partial | Not supported | Text blocks and embedded text resources pass through; binary resources, images, and other content types flatten to placeholders. |
 | Prompt list change notifications (`notifications/prompts/list_changed`) | Not supported | Not supported | Prompt inventories refresh on reconnect or config reload. |
-| Pagination (`prompts/list` `nextCursor`) | Not supported | Not supported | Only the first page of prompts is read. |
+| Pagination (`prompts/list` `nextCursor`) | Supported | Not supported | Follows `nextCursor` across pages up to safety limits. |
 
 ## Client features (server-initiated requests)
 
@@ -90,14 +90,15 @@ Bound does not currently implement server-initiated MCP client capabilities on a
 
 ## Extensions and utilities
 
-| Feature | Bound server | Web UI (MCP Apps) | `boundless` client | Notes |
-| --- | --- | --- | --- | --- |
-| MCP Apps (`io.modelcontextprotocol/ui`) | Partial | Supported | Not supported | Bound records tool UI bindings; the web UI renders interactive app HTML in a sandboxed iframe with inline/fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`. Available for `http` servers only. |
-| Logging (`logging/setLevel`, `notifications/message`) | Not supported | Not supported | Not supported | Server log levels are not configured and server log notifications are ignored. |
-| Argument completions (`completion/complete`) | Not supported | Not supported | Not supported | Autocomplete suggestions for prompt arguments and resource template variables are unused. |
-| Progress notifications (`notifications/progress`) | Not supported | Not supported | Not supported | Progress tokens are not requested and progress notifications are ignored. |
-| Request cancellation (`notifications/cancelled`) | Not supported | Not supported | Not supported | In-flight external MCP requests are not cancelled via protocol notifications. |
-| Tasks (`tasks/*`) | Not supported | Not supported | Not supported | Protocol-level asynchronous MCP tasks are unused. |
+| Feature | Bound server | `boundless` client | Notes |
+| --- | --- | --- | --- |
+| MCP Apps (`io.modelcontextprotocol/ui`) | Partial | Not supported | Bound records tool UI bindings and renders interactive app UIs in the web UI over Bound's same-origin proxy in a sandboxed iframe (inline and fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`). Supported for `http` servers only; `stdio` servers are excluded. |
+| Events (`io.modelcontextprotocol/events`) | Partial | Not supported | Implemented for platform connectors via `events/list`, push `events/stream`, and `events/poll`. General `mcp.json` and cluster-registered servers do not support event subscriptions yet. |
+| Logging (`logging/setLevel`, `notifications/message`) | Supported | Supported | Forwards server log notifications into Bound's structured logger and configures per-server `log_level` when advertised. |
+| Argument completions (`completion/complete`) | Not supported | Not supported | Autocomplete suggestions for prompt arguments and resource template variables are unused. |
+| Progress notifications (`notifications/progress`) | Not supported | Not supported | Progress tokens are not requested and progress notifications are ignored. |
+| Request cancellation (`notifications/cancelled`) | Not supported | Not supported | In-flight external MCP requests are not cancelled via protocol notifications. |
+| Tasks (`tasks/*`) | Not supported | Not supported | Protocol-level asynchronous MCP tasks are unused. |
 
 ## Related pages
 

@@ -230,6 +230,45 @@ describe("files routes", () => {
 			expect(body.path).toContain("up.");
 		});
 
+		it("accepts a supported video upload and stores it as binary (#486)", async () => {
+			const form = new FormData();
+			const mp4 = new Uint8Array([0, 0, 0, 0x20, ...new TextEncoder().encode("ftypisom"), 0, 0]);
+			form.set("file", new File([mp4], "clip.mp4", { type: "video/mp4" }));
+			const res = await app.request("/upload", { method: "POST", body: form });
+			expect(res.status).toBe(201);
+			const body = (await res.json()) as { id: string; path: string; is_binary: number };
+			expect(body.path).toMatch(/clip\.[0-9a-f]+\.mp4$/);
+			expect(body.is_binary).toBe(1);
+			const dl = await app.request(`/download?id=${body.id}`);
+			expect(dl.headers.get("Content-Type")).toBe("video/mp4");
+			expect(dl.headers.get("Content-Disposition")).toStartWith("inline");
+		});
+
+		it("415s an unsupported video type (#486)", async () => {
+			const form = new FormData();
+			form.set("file", new File(["x"], "clip.mkv", { type: "video/x-matroska" }));
+			const res = await app.request("/upload", { method: "POST", body: form });
+			expect(res.status).toBe(415);
+			const body = (await res.json()) as { error: string; details: string };
+			expect(body.error).toBe("Unsupported media type");
+			expect(body.details).toContain("unsupported video type");
+			expect(db.query("SELECT id FROM files").all()).toHaveLength(0);
+		});
+
+		it("accepts a .ts source file upload (#486 regression)", async () => {
+			// Bun re-infers a multipart part's type from its filename (`foo.ts` →
+			// text/javascript), so the video/mp2t browser label is covered in the
+			// shared validateAttachment tests rather than here.
+			for (const type of ["", "text/typescript", "video/mp2t"]) {
+				const form = new FormData();
+				form.set("file", new File(["export const x = 1;\n"], "foo.ts", { type }));
+				const res = await app.request("/upload", { method: "POST", body: form });
+				expect(res.status).toBe(201);
+				const body = (await res.json()) as { path: string };
+				expect(body.path).toMatch(/foo\.[0-9a-f]+\.ts$/);
+			}
+		});
+
 		it("400s a request with no file field", async () => {
 			const res = await app.request("/upload", { method: "POST", body: new FormData() });
 			expect(res.status).toBe(400);

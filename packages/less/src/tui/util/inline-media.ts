@@ -9,8 +9,10 @@
  * session caches pasted images use, keyed by content hash. MessageBlock then
  * finds the preview through {@link getInlineMediaLoad}.
  *
- * Only PNG decodes here, so other image formats, video, and audio render as a
- * text label plus an OSC 8 link the terminal can open.
+ * PNG decodes in-process; JPEG, GIF, and WebP are probed from their headers
+ * and transcoded to PNG through Bun.Image (image-probe.ts, #490). Other
+ * formats, video, and audio render as a text label plus an OSC 8 link the
+ * terminal can open.
  */
 import type { Message } from "@bound/shared";
 import {
@@ -20,7 +22,8 @@ import {
 } from "@bound/shared/inline-media";
 import { renderHalfBlocks } from "./half-blocks";
 import { hashImageBytes, storeImageGraphics, storeImagePreview } from "./image-preview";
-import { decodePng, fitPngToByteBudget } from "./png";
+import { probeImage, transcodeToPng } from "./image-probe";
+import { type DecodedImage, decodePng, fitPngToByteBudget, isPng } from "./png";
 import { fitCellBox, type GraphicsProtocol } from "./terminal-graphics";
 
 /**
@@ -33,28 +36,40 @@ const ITERM_FRAME_IMAGE_BYTES = 96 * 1024;
 export interface CachedImagePreview {
 	/** Preview-cache key (FNV-1a of the bytes). */
 	hash: string;
-	/** Decoded pixel size; 0×0 when the bytes are not a decodable PNG. */
+	/** Decoded pixel size; 0×0 when the bytes did not decode. */
 	width: number;
 	height: number;
 	/** True when the bytes decoded and a preview was cached. */
 	decoded: boolean;
+	/** True when a graphics payload was cached (it can exist without a decode on iTerm2). */
+	graphics: boolean;
+}
+
+interface PreviewOptions {
+	columns: number;
+	protocol: GraphicsProtocol | null;
+}
+
+function cellBox(width: number, height: number, columns: number) {
+	return fitCellBox(width, height, Math.min(80, Math.max(20, columns - 4)), 24);
 }
 
 /**
- * Decode PNG bytes and park the half-block preview (and, when `protocol` is
- * set, the graphics payload) under the bytes' hash. Shared by Ctrl+V paste
- * and shown media, so both render through the same caches.
+ * Park the half-block preview and (when `opts.protocol` is set) the graphics
+ * payload for one image under `hash`.
+ *
+ * `png` is the PNG `decoded` came from: kitty uploads it, and iTerm2 fits it
+ * under {@link ITERM_FRAME_IMAGE_BYTES} for its payload and crop source.
+ * `raw`, when given, is a JPEG/GIF/WebP iTerm2 can draw as-is; it is sent
+ * instead of the PNG while it fits the frame budget.
  */
-export function cacheImagePreview(
-	bytes: Uint8Array,
-	opts: { columns: number; protocol: GraphicsProtocol | null },
-): CachedImagePreview {
-	const hash = hashImageBytes(bytes);
-	const decoded = decodePng(bytes);
-	if (!decoded) {
-		storeImagePreview(hash, []);
-		return { hash, width: 0, height: 0, decoded: false };
-	}
+function storePreviews(
+	hash: string,
+	decoded: DecodedImage,
+	png: Uint8Array,
+	opts: PreviewOptions,
+	raw?: Uint8Array,
+): boolean {
 	// Readable but never viewport-dominating. Every line is one real text row
 	// (half-block art is pure SGR), so the transcript height stays counted.
 	storeImagePreview(
@@ -64,37 +79,102 @@ export function cacheImagePreview(
 			maxRows: 9,
 		}),
 	);
-	if (opts.protocol) {
-		const box = fitCellBox(
-			decoded.width,
-			decoded.height,
-			Math.min(80, Math.max(20, opts.columns - 4)),
-			24,
-		);
-		// kitty uploads the bytes once by id; iTerm2 re-draws them with every
-		// frame, so its payload is fitted under a byte budget first.
-		const payload =
-			opts.protocol === "iterm2"
-				? (fitPngToByteBudget(bytes, ITERM_FRAME_IMAGE_BYTES)?.bytes ?? null)
-				: bytes;
-		if (payload) {
-			storeImageGraphics(hash, {
-				protocol: opts.protocol,
-				pngBase64: Buffer.from(payload).toString("base64"),
-				byteLength: payload.byteLength,
-				rows: box.rows,
-				cols: box.cols,
-			});
-		}
+	if (!opts.protocol) return false;
+	const box = cellBox(decoded.width, decoded.height, opts.columns);
+	if (opts.protocol === "kitty") {
+		storeImageGraphics(hash, {
+			protocol: "kitty",
+			pngBase64: Buffer.from(png).toString("base64"),
+			byteLength: png.byteLength,
+			rows: box.rows,
+			cols: box.cols,
+			pixelWidth: decoded.width,
+			pixelHeight: decoded.height,
+		});
+		return true;
 	}
-	return { hash, width: decoded.width, height: decoded.height, decoded: true };
+	// iTerm2 re-draws its payload with every frame, so it is fitted under a
+	// byte budget first. The fitted PNG doubles as the crop source (#509).
+	const fitted = fitPngToByteBudget(png, ITERM_FRAME_IMAGE_BYTES)?.bytes ?? null;
+	const payload = raw && raw.byteLength <= ITERM_FRAME_IMAGE_BYTES ? raw : fitted;
+	if (!payload) return false;
+	storeImageGraphics(hash, {
+		protocol: "iterm2",
+		pngBase64: Buffer.from(payload).toString("base64"),
+		byteLength: payload.byteLength,
+		rows: box.rows,
+		cols: box.cols,
+		...(fitted ? { cropSource: fitted } : {}),
+	});
+	return true;
+}
+
+/**
+ * Decode PNG bytes and park the half-block preview (and, when `protocol` is
+ * set, the graphics payload) under the bytes' hash. Synchronous and PNG-only:
+ * Ctrl+V paste uses it directly; shown media goes through
+ * {@link cacheShownImage}, which adds the other formats.
+ */
+export function cacheImagePreview(bytes: Uint8Array, opts: PreviewOptions): CachedImagePreview {
+	const hash = hashImageBytes(bytes);
+	const decoded = decodePng(bytes);
+	if (!decoded) {
+		storeImagePreview(hash, []);
+		return { hash, width: 0, height: 0, decoded: false, graphics: false };
+	}
+	const graphics = storePreviews(hash, decoded, bytes, opts);
+	return { hash, width: decoded.width, height: decoded.height, decoded: true, graphics };
+}
+
+/**
+ * Cache a shown image of any probed format (#490). A PNG our decoder reads
+ * takes the synchronous path. JPEG, GIF, WebP, and PNG variants it skips are
+ * transcoded to PNG for kitty and half-blocks; iTerm2 still receives the
+ * original JPEG/GIF/WebP bytes. When the transcode fails, iTerm2 draws the raw
+ * bytes at their probed size and the other renderers fall back to the label.
+ */
+export async function cacheShownImage(
+	bytes: Uint8Array,
+	opts: PreviewOptions,
+): Promise<CachedImagePreview> {
+	const probed = probeImage(bytes);
+	if (probed?.format === "png" || (!probed && isPng(bytes))) {
+		const direct = cacheImagePreview(bytes, opts);
+		if (direct.decoded || !probed) return direct;
+	}
+	const hash = hashImageBytes(bytes);
+	const none = { hash, width: 0, height: 0, decoded: false, graphics: false };
+	if (!probed) {
+		storeImagePreview(hash, []);
+		return none;
+	}
+	const raw = probed.format === "png" ? undefined : bytes;
+	const png = await transcodeToPng(bytes);
+	const decoded = png ? decodePng(png) : null;
+	if (png && decoded) {
+		const graphics = storePreviews(hash, decoded, png, opts, raw);
+		return { hash, width: probed.width, height: probed.height, decoded: true, graphics };
+	}
+	storeImagePreview(hash, []);
+	if (opts.protocol === "iterm2" && raw && raw.byteLength <= ITERM_FRAME_IMAGE_BYTES) {
+		const box = cellBox(probed.width, probed.height, opts.columns);
+		storeImageGraphics(hash, {
+			protocol: "iterm2",
+			pngBase64: Buffer.from(raw).toString("base64"),
+			byteLength: raw.byteLength,
+			rows: box.rows,
+			cols: box.cols,
+		});
+		return { ...none, width: probed.width, height: probed.height, graphics: true };
+	}
+	return none;
 }
 
 export type InlineMediaLoad =
 	| { status: "loading" }
 	/** Preview cached under `hash`. */
 	| { status: "ready"; hash: string }
-	/** Fetched, but not a PNG this terminal can draw. */
+	/** Fetched, but not an image this terminal can draw. */
 	| { status: "unrenderable" }
 	| { status: "failed" };
 
@@ -146,20 +226,23 @@ export function pendingInlineMediaImageIds(
 
 /**
  * Fetch one shown image and cache its preview. Never throws: a fetch error
- * records `failed`, bytes that are not a PNG record `unrenderable`, and both
- * fall back to the label + link. Returns the final state.
+ * records `failed`, bytes no renderer can draw record `unrenderable`, and
+ * both fall back to the label + link. Returns the final state.
  */
 export async function loadInlineMediaImage(
 	fileId: string,
 	fetchBytes: (fileId: string) => Promise<Uint8Array>,
-	opts: { columns: number; protocol: GraphicsProtocol | null },
+	opts: PreviewOptions,
 ): Promise<InlineMediaLoad> {
 	setLoad(fileId, { status: "loading" });
 	let load: InlineMediaLoad;
 	try {
 		const bytes = await fetchBytes(fileId);
-		const cached = cacheImagePreview(bytes, opts);
-		load = cached.decoded ? { status: "ready", hash: cached.hash } : { status: "unrenderable" };
+		const cached = await cacheShownImage(bytes, opts);
+		load =
+			cached.decoded || cached.graphics
+				? { status: "ready", hash: cached.hash }
+				: { status: "unrenderable" };
 	} catch {
 		load = { status: "failed" };
 	}

@@ -69,20 +69,18 @@ import type { Context, Span } from "@opentelemetry/api";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
 	catchError,
+	defaultIfEmpty,
 	defer,
+	EMPTY,
 	filter,
 	firstValueFrom,
-	map,
 	merge,
-	mergeMap,
-	Observable,
+	type Observable,
 	of,
-	race,
-	Subject,
+	ReplaySubject,
 	TimeoutError,
 	take,
 	throwError,
-	timeout,
 } from "rxjs";
 import { createAdvisory } from "./advisories";
 import {
@@ -147,7 +145,7 @@ import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
-import { fromEventBus } from "./rx-utils";
+import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
 import {
 	resolveThinkToolChoice,
 	THINK_FORCE_SCAN_LIMIT,
@@ -316,6 +314,8 @@ const RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS = 30_000;
  * client's verdict; without a `timeout` arg it waits the default below.
  */
 const BACKGROUND_CLIENT_TOOL_SLACK_MS = 60_000;
+/** Fallback poll cadence for a relayed client_result; relay:inbox wakes it sooner. */
+const CLIENT_RESULT_POLL_MS = 250;
 const DEFAULT_BACKGROUND_CLIENT_TOOL_TIMEOUT_MS = 360_000;
 
 /**
@@ -371,6 +371,20 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 	/** Aborts an in-flight model-resolution wait; set only while one runs. */
 	private resolutionWaitAbort: AbortController | null = null;
+	/** Fired by cancel(); replays so a late subscriber still sees the cancel. */
+	private readonly cancelled$ = new ReplaySubject<void>(1);
+	/**
+	 * Emits once (then completes) when this loop is cancelled or its parent
+	 * abort signal fires — immediately on subscribe when already aborted. Every
+	 * relay wait and relay stream tears down through this one observable.
+	 */
+	protected get aborted$(): Observable<void> {
+		return merge(
+			defer(() => (this.aborted ? of(undefined) : EMPTY)),
+			this.cancelled$,
+			fromAbortSignal(this.config.abortSignal),
+		).pipe(take(1));
+	}
 	protected lastContextDebug?: ContextDebugInfo;
 	private loopStartTime = 0;
 	private prevCacheReadTokens = 0;
@@ -939,29 +953,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				"wait.first_token_timeout_ms": this.firstTokenTimeoutMs,
 				"relay.eligible_hosts": resolution.hosts.length,
 			});
-			const aborted$ = new Observable<void>((subscriber) => {
-				if (this.aborted) {
-					subscriber.next();
-					subscriber.complete();
-					return;
-				}
-				const onAbort = () => {
-					subscriber.next();
-					subscriber.complete();
-				};
-				const checkAbortInterval = setInterval(() => {
-					if (this.aborted) {
-						clearInterval(checkAbortInterval);
-						subscriber.next();
-						subscriber.complete();
-					}
-				}, 100);
-				this.config.abortSignal?.addEventListener("abort", onAbort);
-				return () => {
-					clearInterval(checkAbortInterval);
-					this.config.abortSignal?.removeEventListener("abort", onAbort);
-				};
-			});
 			const relayStream = createRelayStream$(
 				{
 					db: this.ctx.db,
@@ -973,7 +964,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				},
 				inferencePayload,
 				resolution.hosts,
-				aborted$,
+				this.aborted$,
 				this.relayMetadataRef,
 				{
 					perHostTimeoutMs: this.inferenceTimeoutMs,
@@ -2531,13 +2522,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						if ("outboxEntryId" in dispatchResult) {
 							const relayRequest = dispatchResult;
 							const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-							const aborted$ = new Subject<void>();
-							const abortCheck = setInterval(() => {
-								if (this.aborted) {
-									aborted$.next();
-									aborted$.complete();
-								}
-							}, 100);
 							let waitResult: RelayWaitResult;
 							try {
 								waitResult = await traceLoopWait(
@@ -2562,7 +2546,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 													currentTurnId: this.currentTurnId,
 													threadId: this.config.threadId,
 												},
-												aborted$,
+												this.aborted$,
 											),
 											{ defaultValue: RELAY_WAIT_CANCELLED },
 										),
@@ -2579,7 +2563,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 									},
 								);
 							} finally {
-								clearInterval(abortCheck);
 								this.restorePhase(previousRelayState);
 							}
 							if (
@@ -2950,20 +2933,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		});
 
 		const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-		const aborted$ = new Subject<void>();
-		const abortCheck = setInterval(() => {
-			if (this.aborted) {
-				aborted$.next();
-				aborted$.complete();
-			}
-		}, 100);
 		let resolved: { content: string; isError: boolean } | null;
 		try {
 			resolved = await traceLoopWait(
 				"loop.client_tool_wait",
 				timeoutMs,
 				() =>
-					firstValueFrom(this.createClientResultWait$(awaitId, timeoutMs, aborted$), {
+					firstValueFrom(this.createClientResultWait$(awaitId, timeoutMs, this.aborted$), {
 						defaultValue: null,
 					}),
 				(value) => (value !== null ? "resolved" : this.aborted ? "aborted" : "timeout"),
@@ -2977,7 +2953,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				},
 			);
 		} finally {
-			clearInterval(abortCheck);
 			this.restorePhase(previousRelayState);
 		}
 
@@ -3018,56 +2993,46 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// readDurableResponseEntry claims the row under a fresh token and defers its
 		// ack to settle(); we settle() only AFTER taking delivery (parse) below,
 		// matching the claim → deliver → ack ordering awaitPlatformRequestResponse uses.
-		const unionRead = () => readDurableResponseEntry(db, outboxEntryId, this.ctx.siteId);
-		const response$ = merge(
-			defer(() => of(unionRead())),
-			fromEventBus(eventBus, "relay:inbox").pipe(
-				filter((event) => event.ref_id === outboxEntryId),
-				map(() => unionRead()),
-			),
-		).pipe(
-			filter((entry): entry is NonNullable<typeof entry> => entry !== null && entry !== undefined),
-			// Parse + settle BEFORE take(1). Deliver BEFORE ack: settle() the row,
+		const read = (): { content: string; isError: boolean } | null => {
+			const entry = readDurableResponseEntry(db, outboxEntryId, this.ctx.siteId);
+			if (!entry) return null;
+			// Parse + settle inside the read. Deliver BEFORE ack: settle() the row,
 			// then emit its outcome. A deterministically-unparseable client_result is
 			// POISON, not a transient fault: leaving it claimed would let a boot-reset
 			// return it to pending and re-emit the same garbage forever until TTL.
 			// Match the reference (awaitPlatformRequestResponse settle()s then throws
 			// on a parse failure): settle() to consume it — it was delivered to its
 			// only consumer — then emit a parse-error outcome through the same channel
-			// an error-kind row uses, rather than EMPTY-and-keep-waiting.
-			mergeMap((entry) => {
-				if (entry.kind === "client_result") {
-					const parsed = parseJsonSafe(clientResultPayloadSchema, entry.payload, entry.kind);
-					entry.settle();
-					if (!parsed.ok) {
-						return of({ content: "Error: malformed client_result payload", isError: true });
-					}
-					return of({ content: parsed.value.content, isError: parsed.value.is_error });
-				}
-				if (entry.kind === "error") {
-					const parsed = parseJsonSafe(errorPayloadSchema, entry.payload, entry.kind);
-					entry.settle();
-					const message = parsed.ok ? parsed.value.error : entry.payload;
-					return of({ content: `Error: ${message}`, isError: true });
-				}
+			// an error-kind row uses, rather than keep waiting.
+			if (entry.kind === "client_result") {
+				const parsed = parseJsonSafe(clientResultPayloadSchema, entry.payload, entry.kind);
 				entry.settle();
-				return of({
-					content: `Error: unexpected relay response kind "${entry.kind}"`,
-					isError: true,
-				});
-			}),
-			take(1),
-			timeout(timeoutMs),
+				if (!parsed.ok) return { content: "Error: malformed client_result payload", isError: true };
+				return { content: parsed.value.content, isError: parsed.value.is_error };
+			}
+			if (entry.kind === "error") {
+				const parsed = parseJsonSafe(errorPayloadSchema, entry.payload, entry.kind);
+				entry.settle();
+				const message = parsed.ok ? parsed.value.error : entry.payload;
+				return { content: `Error: ${message}`, isError: true };
+			}
+			entry.settle();
+			return { content: `Error: unexpected relay response kind "${entry.kind}"`, isError: true };
+		};
+		return pollUntil$(read, {
+			pollIntervalMs: CLIENT_RESULT_POLL_MS,
+			timeoutMs,
+			wake$: fromEventBus(eventBus, "relay:inbox").pipe(
+				filter((event) => event.ref_id === outboxEntryId),
+			),
+			aborted$,
+		}).pipe(
 			catchError((err) => {
 				if (err instanceof TimeoutError) return of(null);
 				return throwError(() => err);
 			}),
+			defaultIfEmpty(null),
 		);
-		const abort$ = aborted$.pipe(
-			take(1),
-			map(() => null),
-		);
-		return race(response$, abort$);
 	}
 
 	/**
@@ -3508,41 +3473,30 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		toolCall: ParsedToolCall,
 		signal: AbortSignal,
 	): Promise<{ content: string; exitCode: number }> {
-		const aborted$ = new Subject<void>();
-		const onAbort = (): void => {
-			aborted$.next();
-			aborted$.complete();
-		};
-		if (signal.aborted) onAbort();
-		else signal.addEventListener("abort", onAbort, { once: true });
-		try {
-			const waitResult = await firstValueFrom(
-				createRelayWait$(
-					{
-						db: this.ctx.db,
-						eventBus: this.ctx.eventBus,
-						siteId: this.ctx.siteId,
-						logger: this.ctx.logger,
-						topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-					},
-					{
-						outboxEntryId: relayRequest.outboxEntryId,
-						toolName: relayRequest.toolName,
-						toolInput: toolCall.input,
-						eligibleHosts: relayRequest.eligibleHosts,
-						currentHostIndex: relayRequest.currentHostIndex,
-						currentTurnId: this.currentTurnId,
-						threadId: this.config.threadId,
-					},
-					aborted$,
-				),
-				{ defaultValue: RELAY_WAIT_CANCELLED },
-			);
-			const content = waitResult.content;
-			return { content, exitCode: content.startsWith("Error:") ? 1 : 0 };
-		} finally {
-			signal.removeEventListener("abort", onAbort);
-		}
+		const waitResult = await firstValueFrom(
+			createRelayWait$(
+				{
+					db: this.ctx.db,
+					eventBus: this.ctx.eventBus,
+					siteId: this.ctx.siteId,
+					logger: this.ctx.logger,
+					topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+				},
+				{
+					outboxEntryId: relayRequest.outboxEntryId,
+					toolName: relayRequest.toolName,
+					toolInput: toolCall.input,
+					eligibleHosts: relayRequest.eligibleHosts,
+					currentHostIndex: relayRequest.currentHostIndex,
+					currentTurnId: this.currentTurnId,
+					threadId: this.config.threadId,
+				},
+				fromAbortSignal(signal),
+			),
+			{ defaultValue: RELAY_WAIT_CANCELLED },
+		);
+		const content = waitResult.content;
+		return { content, exitCode: content.startsWith("Error:") ? 1 : 0 };
 	}
 
 	/** Execute a tool call via platform tools or sandbox. Returns relay request for remote MCP tools or client tool call request. */
@@ -3879,6 +3833,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	cancel(): void {
 		this.aborted = true;
+		this.cancelled$.next();
 		this.resolutionWaitAbort?.abort();
 		this.ctx.logger.info("Agent loop cancelled");
 	}

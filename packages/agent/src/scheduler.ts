@@ -24,6 +24,7 @@ import {
 	updateRowIf,
 	withTx,
 } from "@bound/core";
+import type { ContentBlock } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import type { Task } from "@bound/shared";
 import {
@@ -1992,6 +1993,7 @@ export class Scheduler {
 					return;
 				}
 				let taskContent: string;
+				let taskImages: ContentBlock[] = [];
 				let durableClaimsToAck: { id: string; token: string }[] = [];
 				if (task.type === "heartbeat") {
 					taskContent = buildHeartbeatContext(this.ctx.db, task.last_run_at, {
@@ -2024,6 +2026,7 @@ export class Scheduler {
 						return;
 					}
 					taskContent = eventResult.content;
+					taskImages = eventResult.images;
 					durableClaimsToAck = eventResult.durableClaims;
 				} else {
 					taskContent = task.payload ?? "Execute scheduled task.";
@@ -2098,7 +2101,16 @@ export class Scheduler {
 						id: toolResultMessageId,
 						thread_id: threadId,
 						role: "tool_result",
-						content: systemInjectedBanner + taskContent,
+						// #506: connector image attachments ride as file_ref image
+						// blocks next to the text (Stage 5b hydrates them); plain text
+						// otherwise, so imageless wakeups keep their exact shape.
+						content:
+							taskImages.length > 0
+								? JSON.stringify([
+										{ type: "text", text: systemInjectedBanner + taskContent },
+										...taskImages,
+									])
+								: systemInjectedBanner + taskContent,
 						model_id: null,
 						tool_name: toolCallId,
 						created_at: taskNow,

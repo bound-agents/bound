@@ -179,20 +179,43 @@ describe("App hash router", () => {
 			created_at: new Date().toISOString(),
 		}));
 		const { target } = await mountApp("#/line/abc123");
-		expect(label(target)).toBe("02 Line");
+		expect(label(target)).toBe("01 System Map · Line");
 		// A thread fetch for the routed id proves the /line/ branch mounted LineView
 		// keyed to that id (App.svelte {#key lineRoute.threadId}).
 		expect(dom.requests.some((r) => r.path.includes("/api/threads/abc123"))).toBe(true);
 	});
 
-	it("routes /timetable to the Timetable view", async () => {
-		const { target } = await mountApp("#/timetable");
-		expect(label(target)).toBe("03 Timetable");
+	it("routes /timetable and its sections to the Timetable tab", async () => {
+		for (const hash of [
+			"#/timetable",
+			"#/timetable/webhooks",
+			"#/timetable/rss",
+			"#/timetable/prechecks",
+		]) {
+			const { target } = await mountApp(hash);
+			expect(label(target)).toBe("02 Timetable");
+			expect(target.querySelector('nav[aria-label="Timetable sections"]')).not.toBeNull();
+		}
 	});
 
-	it("routes /network to the Network view", async () => {
-		const { target } = await mountApp("#/network");
-		expect(label(target)).toBe("04 Network");
+	it("routes /network and /network/models to the Network tab", async () => {
+		for (const hash of ["#/network", "#/network/models"]) {
+			const { target } = await mountApp(hash);
+			expect(label(target)).toBe("03 Network");
+		}
+		const { target } = await mountApp("#/network/models");
+		expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe("#/network/models");
+	});
+
+	it("routes /interchanges and its sections to the Interchanges tab", async () => {
+		for (const hash of [
+			"#/interchanges",
+			"#/interchanges/connectors",
+			"#/interchanges/credentials",
+		]) {
+			const { target } = await mountApp(hash);
+			expect(label(target)).toBe("04 Interchanges");
+		}
 	});
 
 	it("routes /advisories to the Advisory view", async () => {
@@ -200,45 +223,16 @@ describe("App hash router", () => {
 		expect(label(target)).toBe("05 Advisories");
 	});
 
-	it("routes /files to the Files view", async () => {
-		const { target } = await mountApp("#/files");
-		expect(label(target)).toBe("06 Files");
+	it("routes /operations to the metrics view", async () => {
+		const { target } = await mountApp("#/operations");
+		expect(label(target)).toBe("06 Operations");
 	});
 
-	it("routes a bare /connections hash to the Connections view (webhooks default)", async () => {
-		const { target } = await mountApp("#/connections");
-		expect(label(target)).toBe("07 Connections");
-	});
-
-	it("routes each /connections subsection hash to the Connections view", async () => {
-		// App.svelte maps the sub-path onto ConnectionsView's `section` prop; the
-		// screen label stays "07 Connections" for every subsection. Exercising all
-		// five walks the nested ternary that picks the section.
-		for (const sub of [
-			"/connections/skills",
-			"/connections/mcp",
-			"/connections/connectors",
-			"/connections/rss",
-			"/connections/webhooks",
-		]) {
-			const { target } = await mountApp(`#${sub}`);
-			expect(label(target)).toBe("07 Connections");
+	it("routes /depot and its sections to the Depot tab", async () => {
+		for (const hash of ["#/depot", "#/depot/skills", "#/depot/memory", "#/depot/files"]) {
+			const { target } = await mountApp(hash);
+			expect(label(target)).toBe("07 Depot");
 		}
-	});
-
-	it("routes /metrics to the Metrics view", async () => {
-		const { target } = await mountApp("#/metrics");
-		expect(label(target)).toBe("08 Metrics");
-	});
-
-	it("routes /persona to the Persona view", async () => {
-		const { target } = await mountApp("#/persona");
-		expect(label(target)).toBe("08 Persona");
-	});
-
-	it("routes /memory to the Memory view", async () => {
-		const { target } = await mountApp("#/memory");
-		expect(label(target)).toBe("11 Memory");
 	});
 
 	it("falls back to the System Map for an unknown hash", async () => {
@@ -248,23 +242,39 @@ describe("App hash router", () => {
 		expect(target.textContent).toContain("Directory");
 	});
 
-	it("redirects the legacy /webhooks hash onto the Connections view", async () => {
-		// currentRoute() redirects /webhooks -> /connections/webhooks and returns
-		// the target, so the resolved screen label is Connections, not Unknown.
-		const { target } = await mountApp("#/webhooks");
-		expect(label(target)).toBe("07 Connections");
-	});
-
-	it("redirects the legacy /skills hash onto the Connections view", async () => {
-		const { target } = await mountApp("#/skills");
-		expect(label(target)).toBe("07 Connections");
-	});
+	// Every pre-#497 hash lands on its new canonical home via location.replace.
+	const LEGACY: [string, string, string][] = [
+		["/files", "/depot/files", "07 Depot"],
+		["/persona", "/depot", "07 Depot"],
+		["/memory", "/depot/memory", "07 Depot"],
+		["/skills", "/depot/skills", "07 Depot"],
+		["/metrics", "/operations", "06 Operations"],
+		["/settings/models", "/network/models", "03 Network"],
+		["/webhooks", "/timetable/webhooks", "02 Timetable"],
+		["/connections", "/interchanges", "04 Interchanges"],
+		["/connections/webhooks", "/timetable/webhooks", "02 Timetable"],
+		["/connections/rss", "/timetable/rss", "02 Timetable"],
+		["/connections/connectors", "/interchanges/connectors", "04 Interchanges"],
+		["/connections/mcp", "/interchanges", "04 Interchanges"],
+		["/connections/credentials", "/interchanges/credentials", "04 Interchanges"],
+		["/connections/skills", "/depot/skills", "07 Depot"],
+	];
+	for (const [legacy, canonical, screen] of LEGACY) {
+		it(`redirects legacy #${legacy} to #${canonical}`, async () => {
+			const { target } = await mountApp(`#${legacy}`);
+			expect(label(target)).toBe(screen);
+			expect(dom.window.location.hash).toBe(`#${canonical}`);
+		});
+	}
 
 	it("swaps the mounted view when the hash changes after mount", async () => {
 		const { target } = await mountApp("#/");
 		expect(label(target)).toBe("01 System Map");
-		await dom.navigate("#/metrics");
-		expect(label(target)).toBe("08 Metrics");
+		await dom.navigate("#/operations");
+		expect(label(target)).toBe("06 Operations");
+		// A legacy hash navigated after mount is redirected too.
+		await dom.navigate("#/persona");
+		expect(label(target)).toBe("07 Depot");
 		// And back to the map.
 		await dom.navigate("#/");
 		expect(label(target)).toBe("01 System Map");

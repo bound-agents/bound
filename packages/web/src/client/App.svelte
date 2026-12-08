@@ -2,26 +2,40 @@
 	import { onMount } from "svelte";
 	import TopBar from "./components/TopBar.svelte";
 	import { initMcpApps } from "./lib/mcp-apps-bootstrap";
-	import { parseLineRoute } from "./lib/route-utils";
+	import { isUnderRoute, parseLineRoute, routeSection } from "./lib/route-utils";
 	import AdvisoryView from "./views/AdvisoryView.svelte";
-	import ConnectionsView from "./views/ConnectionsView.svelte";
-	import FilesView from "./views/FilesView.svelte";
+	import DepotShell from "./views/DepotShell.svelte";
+	import InterchangesShell from "./views/InterchangesShell.svelte";
 	import LineView from "./views/LineView.svelte";
-	import MemoryView from "./views/MemoryView.svelte";
 	import MetricsView from "./views/MetricsView.svelte";
-	import NetworkStatus from "./views/NetworkStatus.svelte";
-	import PersonaView from "./views/PersonaView.svelte";
-	import SettingsModelsView from "./views/SettingsModelsView.svelte";
+	import NetworkShell from "./views/NetworkShell.svelte";
 	import SystemMap from "./views/SystemMap.svelte";
-	import Timetable from "./views/Timetable.svelte";
+	import TimetableShell from "./views/TimetableShell.svelte";
 
-	// Legacy routes that moved under the consolidated Connections tab. Normalized
+	// Legacy routes from before the seven-tab consolidation (#497). Normalized
 	// via location.replace so the address bar, TopBar highlight, and history all
 	// land on the canonical hash.
 	const ROUTE_REDIRECTS: Record<string, string> = {
-		"/webhooks": "/connections/webhooks",
-		"/skills": "/connections/skills",
+		"/files": "/depot/files",
+		"/persona": "/depot",
+		"/memory": "/depot/memory",
+		"/skills": "/depot/skills",
+		"/metrics": "/operations",
+		"/settings/models": "/network/models",
+		"/webhooks": "/timetable/webhooks",
+		"/connections": "/interchanges",
+		"/connections/webhooks": "/timetable/webhooks",
+		"/connections/rss": "/timetable/rss",
+		"/connections/connectors": "/interchanges/connectors",
+		"/connections/mcp": "/interchanges",
+		"/connections/credentials": "/interchanges/credentials",
+		"/connections/skills": "/depot/skills",
 	};
+
+	const TIMETABLE_SECTIONS = ["tasks", "webhooks", "rss", "prechecks"] as const;
+	const NETWORK_SECTIONS = ["topology", "models"] as const;
+	const INTERCHANGES_SECTIONS = ["mcp", "connectors", "credentials"] as const;
+	const DEPOT_SECTIONS = ["persona", "skills", "memory", "files"] as const;
 
 	function currentRoute(): string {
 		const r = window.location.hash.slice(1) || "/";
@@ -46,16 +60,13 @@
 
 	function screenLabel(r: string): string {
 		if (r === "/" || r === "") return "01 System Map";
-		if (r.startsWith("/line/")) return "02 Line";
-		if (r === "/timetable") return "03 Timetable";
-		if (r === "/network") return "04 Network";
-		if (r === "/advisories") return "05 Advisories";
-		if (r === "/files") return "06 Files";
-		if (r.startsWith("/connections")) return "07 Connections";
-		if (r === "/metrics") return "08 Metrics";
-		if (r === "/persona") return "08 Persona";
-		if (r === "/settings/models") return "10 Settings · Models";
-		if (r === "/memory") return "11 Memory";
+		if (r.startsWith("/line/")) return "01 System Map · Line";
+		if (isUnderRoute(r, "/timetable")) return "02 Timetable";
+		if (isUnderRoute(r, "/network")) return "03 Network";
+		if (isUnderRoute(r, "/interchanges")) return "04 Interchanges";
+		if (isUnderRoute(r, "/advisories")) return "05 Advisories";
+		if (isUnderRoute(r, "/operations")) return "06 Operations";
+		if (isUnderRoute(r, "/depot")) return "07 Depot";
 		return "00 Unknown";
 	}
 </script>
@@ -75,36 +86,18 @@
 				{#key lineRoute.threadId}
 					<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
 				{/key}
-			{:else if route === "/timetable"}
-				<Timetable />
-			{:else if route === "/network"}
-				<NetworkStatus />
-			{:else if route === "/advisories"}
+			{:else if isUnderRoute(route, "/timetable")}
+				<TimetableShell section={routeSection(route, "/timetable", TIMETABLE_SECTIONS)} />
+			{:else if isUnderRoute(route, "/network")}
+				<NetworkShell section={routeSection(route, "/network", NETWORK_SECTIONS)} />
+			{:else if isUnderRoute(route, "/interchanges")}
+				<InterchangesShell section={routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)} />
+			{:else if isUnderRoute(route, "/advisories")}
 				<AdvisoryView />
-			{:else if route === "/files"}
-				<FilesView />
-			{:else if route.startsWith("/connections")}
-				<ConnectionsView
-					section={route === "/connections/skills"
-						? "skills"
-						: route === "/connections/mcp"
-							? "mcp"
-							: route === "/connections/connectors"
-								? "connectors"
-								: route === "/connections/rss"
-									? "rss"
-									: route === "/connections/credentials"
-										? "credentials"
-										: "webhooks"}
-				/>
-			{:else if route === "/metrics"}
+			{:else if isUnderRoute(route, "/operations")}
 				<MetricsView />
-			{:else if route === "/persona"}
-				<PersonaView />
-			{:else if route === "/settings/models"}
-				<SettingsModelsView />
-			{:else if route === "/memory"}
-				<MemoryView />
+			{:else if isUnderRoute(route, "/depot")}
+				<DepotShell section={routeSection(route, "/depot", DEPOT_SECTIONS)} />
 			{:else}
 				<SystemMap />
 			{/if}

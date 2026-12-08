@@ -5,22 +5,21 @@
 	let currentHash = $state(window.location.hash);
 
 	function isActive(hash: string): boolean {
-		const current = currentHash.slice(1) || "/";
-		if (hash === "#/") return current === "/" || current === "";
-		return current.startsWith(hash.slice(1));
+		const current = (currentHash.slice(1) || "/").split("?")[0];
+		// System Map owns the root and every line it opens.
+		if (hash === "#/") return current === "/" || current.startsWith("/line/");
+		const base = hash.slice(1);
+		return current === base || current.startsWith(`${base}/`);
 	}
 
 	const NAV = [
 		{ hash: "#/", route: "01", label: "System Map" },
 		{ hash: "#/timetable", route: "02", label: "Timetable" },
 		{ hash: "#/network", route: "03", label: "Network" },
-		{ hash: "#/advisories", route: "04", label: "Advisories" },
-		{ hash: "#/files", route: "05", label: "Files" },
-		{ hash: "#/connections", route: "06", label: "Connections" },
-		{ hash: "#/metrics", route: "07", label: "Metrics" },
-		{ hash: "#/persona", route: "08", label: "Persona" },
-		{ hash: "#/settings/models", route: "09", label: "Models" },
-		{ hash: "#/memory", route: "10", label: "Memory" },
+		{ hash: "#/interchanges", route: "04", label: "Interchanges" },
+		{ hash: "#/advisories", route: "05", label: "Advisories" },
+		{ hash: "#/operations", route: "06", label: "Operations" },
+		{ hash: "#/depot", route: "07", label: "Depot" },
 	];
 
 	let advisoryCount = $state({ red: 0, yellow: 0 });
@@ -331,25 +330,26 @@
 		text-align: right;
 	}
 
-	/* Below ~1400px the brand + nav + full clock overflow the row; drop the kicker. */
+	/* Narrow desktop: tighten padding so seven tabs, route numbers, and the
+	   clock still share one row down to 1180px. */
 	@media (max-width: 1400px) {
 		.clock-kicker {
 			display: none;
 		}
 		.clock {
-			padding: 0 10px;
+			padding: 0 14px;
 		}
 		.brand {
 			padding: 14px 16px;
 		}
 		.nav-btn {
-			padding: 14px 11px;
+			padding: 14px 12px;
 			gap: 8px;
 		}
 	}
 
-	/* Narrow desktop: the clock yields so the ten tabs keep one row. */
-	@media (max-width: 1180px) and (min-width: 641px) {
+	/* Below 1180px the clock yields and route numbers drop so the tabs keep one row. */
+	@media (max-width: 1179px) and (min-width: 641px) {
 		.clock {
 			display: none;
 		}
@@ -370,7 +370,7 @@
 		}
 	}
 
-	/* Phone: the brand + 8 nav tabs + clock can't share one row at ~390px without
+	/* Phone: the brand + 7 nav tabs + clock can't share one row at ~390px without
 	   overflowing the viewport. Wrap the bar, drop the nav to its own full-width
 	   row as a horizontally-scrollable strip (a platform departure ticker), and
 	   shed the clock to give the tabs the width. */
@@ -387,7 +387,10 @@
 		.nav-links {
 			order: 3;
 			flex-basis: 100%;
+			min-width: 0;
 			overflow-x: auto;
+			overflow-y: hidden;
+			scroll-snap-type: x proximity;
 			border-top: 1px solid var(--rule-faint);
 			-webkit-overflow-scrolling: touch;
 			scrollbar-width: none;
@@ -400,6 +403,8 @@
 		.nav-btn {
 			flex: 0 0 auto;
 			padding: 12px 14px;
+			white-space: nowrap;
+			scroll-snap-align: start;
 		}
 
 		.clock {

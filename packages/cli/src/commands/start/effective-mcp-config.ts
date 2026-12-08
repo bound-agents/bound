@@ -59,6 +59,7 @@ function materializeClusterRemoteMcpServer(
 		url: server.url,
 		...(server.allow_tools && { allow_tools: server.allow_tools }),
 		...(server.confirm && { confirm: server.confirm }),
+		...(server.log_level && { log_level: server.log_level }),
 	};
 
 	const open = (credentialId: string, purpose: string): CredentialPayload | null => {

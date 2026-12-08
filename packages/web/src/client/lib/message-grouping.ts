@@ -105,10 +105,17 @@ export function contentPreviewText(content: string | null | undefined): string {
 	}
 	if (!Array.isArray(blocks) || blocks.length === 0) return content;
 	const parts: string[] = [];
-	for (const block of blocks as Array<{ type?: unknown; text?: unknown }>) {
+	for (const block of blocks as Array<{ type?: unknown; text?: unknown; source?: unknown }>) {
 		if (!block || typeof block !== "object") continue;
+		const mediaType =
+			block.source && typeof block.source === "object"
+				? (block.source as { media_type?: unknown }).media_type
+				: undefined;
 		if (block.type === "text" && typeof block.text === "string") {
 			if (block.text.trim()) parts.push(block.text);
+		} else if (typeof mediaType === "string" && mediaType.startsWith("video/")) {
+			// Video attachments persist as document blocks (#486).
+			parts.push("[video]");
 		} else if (typeof block.type === "string") {
 			parts.push(`[${block.type}]`);
 		}

@@ -391,6 +391,25 @@ describe("MessageBubble notifications (#323)", () => {
 		}
 	});
 
+	it("renders an MCP authorization wake as a readable card (#528)", async () => {
+		const text =
+			'Authorization for MCP server "gh" resolved (challenge c1).\nYou may re-issue it now.';
+		for (const content of [
+			`[notification] ${text}`,
+			`[notification] ${JSON.stringify({ event_type: "mcp_auth_resolution", text })}`,
+		]) {
+			const { target } = await mountBubble({ role: "developer", content });
+			const card = target.querySelector(".notification");
+			expect(card?.getAttribute("data-notification-variant")).toBe("mcp_auth_resolution");
+			expect(target.querySelector(".notification-subtitle")?.textContent).toContain(
+				"MCP authorization resolved",
+			);
+			expect(target.textContent).toContain('Authorization for MCP server "gh" resolved.');
+			expect(target.textContent).not.toContain("event_type");
+			expect(target.textContent).not.toContain("re-issue");
+		}
+	});
+
 	it("omits the body for an empty notification", async () => {
 		const { target } = await mountBubble({ role: "developer", content: PROACTIVE });
 		expect(target.querySelector(".notification")).not.toBeNull();

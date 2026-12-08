@@ -16,6 +16,7 @@ import {
 	MAX_FILE_STORAGE_BYTES,
 	mediaTypeFromPath,
 } from "@bound/shared";
+import { validateAttachment } from "@bound/shared/attachment-media";
 import { Hono } from "hono";
 
 /** MIME type prefixes and exact types considered text (not binary). */
@@ -343,10 +344,31 @@ export function createFilesRoutes(db: Database, operatorUserId = "default_web_us
 					);
 				}
 
+				// #486: video uploads must use a container the web UI can play and
+				// stay under the video cap; other files only face the storage cap.
+				const attachment = validateAttachment({
+					name: file.name,
+					type: file.type,
+					size: file.size,
+				});
+				if (!attachment.ok) {
+					const tooLarge = attachment.reason.includes("larger than");
+					return c.json(
+						{
+							error: tooLarge ? "File too large" : "Unsupported media type",
+							details: attachment.reason,
+						},
+						tooLarge ? 413 : 415,
+					);
+				}
+
 				const siteId = getSiteId(db);
 				const fileId = await storeFile(db, siteId, {
 					name: file.name,
-					mimeType: file.type || "application/octet-stream",
+					mimeType:
+						attachment.kind === "video"
+							? attachment.mediaType
+							: file.type || "application/octet-stream",
 					data: await file.arrayBuffer(),
 					createdBy: operatorUserId,
 					hostOrigin: getHostMetaHostName(db) ?? siteId,

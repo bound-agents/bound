@@ -18,7 +18,7 @@ from **System Map** appear here.
 
 Threads can be renamed inline from the header. Replies, reasoning, and tool calls stream into the conversation as the agent writes them. Notifications injected into the thread, such as task completions, new advisories, and introspect requests from other threads, render as notification cards.
 
-The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts. Assistant replies can also display inline media shown by the agent: images and video appear in a gallery with a lightbox viewer, and audio clips render with inline playback controls and a direct link.
+The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. Video attachments in MP4, WebM, QuickTime, or Ogg format are accepted up to 50 MB each and render in the message's media gallery; the composer rejects other video formats, and larger videos, before upload. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts. Assistant replies can also display inline media shown by the agent: images and video appear in a gallery with a lightbox viewer, and audio clips render with inline playback controls and a direct link.
 
 ### Yard execution graphs
 
@@ -32,7 +32,11 @@ thread advances through the agent loop and the states around active and interrup
 **Purpose:** Find and inspect conversations and memory relationships.
 
 **Contains:** Thread search, live activity, thread creation, inline thread renaming, links into
-**Line**, and an interactive memory graph.
+**Line**, and a memory schematic. The overview shows pinned entries as a labeled trunk with the
+pinned budget, and groups every other memory into namespace clusters joined by weighted lines.
+Hovering a thread highlights the pinned entries and clusters it wrote. Open a cluster or search
+for an entry to see its neighbors within two hops, then view, edit, pin, retier, connect, or
+prune it in the editor below.
 
 **Related documentation:** [System model](/bound/concepts/system-model/) explains the place
 of threads in Bound. [Memory and knowledge graph](/bound/concepts/memory/) explains the

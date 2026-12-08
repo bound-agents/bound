@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sniffImageMediaType } from "@bound/llm";
+import { PROVIDER_IMAGE_BASE64_MAX_BYTES, sniffImageMediaType } from "@bound/llm";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { McpServer } from "@modelcontextprotocol/server";
 import { ChannelType, PermissionFlagsBits } from "discord.js";
@@ -33,11 +33,115 @@ type DiscordInteraction = import("discord.js").Interaction;
 
 /** Local type for event data attachments (supports file_ref not in @bound/llm ContentBlock) */
 type EventAttachment =
-	| { type: "image"; source: { type: "base64"; media_type: string; data: string } }
+	| {
+			type: "image";
+			filename?: string;
+			source: { type: "base64"; media_type: string; data: string };
+	  }
 	| { type: "file_ref"; file_id: string; filename: string; size: number };
 
-/** Attachment threshold: >= 1 MB is file_ref, < 1 MB is base64 */
+/** Non-image attachments at or above this size are surfaced as metadata only. */
 const ATTACHMENT_FILE_REF_THRESHOLD = 1024 * 1024;
+
+/** Exact base64-encoded length of `rawBytes` bytes (with padding). */
+function base64EncodedLength(rawBytes: number): number {
+	return Math.ceil(rawBytes / 3) * 4;
+}
+
+/**
+ * Map one downloaded Discord attachment to its event-data block. A sniffable
+ * image whose base64 encoding fits `PROVIDER_IMAGE_BASE64_MAX_BYTES` becomes
+ * an inline-base64 image block; the platform registry rewrites it to a
+ * persisted `files` row + `file_ref` before the event is stored (#506).
+ * Larger images are never persisted — Stage 5b would drop them at inference
+ * time anyway, and a multi-MB `files` row risks oversized sync frames — so
+ * they surface as metadata-only `file_ref` blocks, like large non-image
+ * files. Small non-image files are dropped.
+ */
+function toEventAttachment(
+	attachment: { id: string; name: string; size: number },
+	bytes: Uint8Array,
+): EventAttachment | null {
+	const mediaType = sniffImageMediaType(bytes);
+	if (mediaType && base64EncodedLength(bytes.byteLength) <= PROVIDER_IMAGE_BASE64_MAX_BYTES) {
+		return {
+			type: "image",
+			filename: attachment.name,
+			source: {
+				type: "base64",
+				media_type: mediaType,
+				data: Buffer.from(bytes).toString("base64"),
+			},
+		};
+	}
+	if (mediaType) {
+		return {
+			type: "file_ref",
+			file_id: attachment.id,
+			filename: attachment.name,
+			size: bytes.byteLength,
+		};
+	}
+	if (attachment.size >= ATTACHMENT_FILE_REF_THRESHOLD) {
+		return {
+			type: "file_ref",
+			file_id: attachment.id,
+			filename: attachment.name,
+			size: attachment.size,
+		};
+	}
+	return null;
+}
+
+/** Discord application command type for slash (CHAT_INPUT) commands. */
+const CHAT_INPUT_COMMAND_TYPE = 1;
+
+interface ManagedAppCommand {
+	name: string;
+	description: string;
+	options: Array<{ name: string; description: string; required: boolean; type: number }>;
+}
+
+/**
+ * Minimal structural view of discord.js's `ApplicationCommandManager` — only
+ * the per-command endpoints. The bulk-overwrite `set()` is deliberately not
+ * used: it maps to `PUT /applications/{id}/commands`, which deletes every
+ * global command missing from the list, including ones registered out of
+ * band (e.g. the "File for Later" message context-menu command).
+ */
+interface CommandManagerLike {
+	fetch(): Promise<{ values(): Iterable<{ id: string; name: string; type?: number }> }>;
+	create(data: ManagedAppCommand): Promise<unknown>;
+	edit(id: string, data: ManagedAppCommand): Promise<unknown>;
+}
+
+/**
+ * Non-destructive registration (#505): fetch the existing global commands,
+ * edit a managed slash command in place when one with the same name exists,
+ * create it otherwise. Commands this connector does not manage — other slash
+ * commands, user/message context-menu commands — are never touched.
+ */
+async function upsertManagedCommands(
+	client: DiscordClient,
+	managed: ManagedAppCommand[],
+): Promise<void> {
+	const manager = client.application?.commands as unknown as CommandManagerLike | undefined;
+	if (!manager) return;
+	const existing = await manager.fetch();
+	const slashByName = new Map<string, string>();
+	for (const cmd of existing.values()) {
+		// Names are unique per command TYPE; a context-menu command may share a
+		// slash command's name, so only CHAT_INPUT entries are edit targets.
+		if ((cmd.type ?? CHAT_INPUT_COMMAND_TYPE) === CHAT_INPUT_COMMAND_TYPE) {
+			slashByName.set(cmd.name, cmd.id);
+		}
+	}
+	for (const cmd of managed) {
+		const id = slashByName.get(cmd.name);
+		if (id) await manager.edit(id, cmd);
+		else await manager.create(cmd);
+	}
+}
 
 /**
  * Throws `Forbidden` if the bot definitively cannot view the target channel of
@@ -128,7 +232,8 @@ const EVENT_DESCRIPTORS: EventDescriptor[] = [
 				content: { type: "string" },
 				attachments: {
 					type: "array",
-					description: "Images < 1 MB inline as base64; larger files as file_ref",
+					description:
+						"Images as image blocks (persisted to Bound files and delivered as file_ref); large non-image files as file_ref metadata",
 					items: { type: "object" },
 				},
 				message_id: { type: "string" },
@@ -222,7 +327,7 @@ interface StoredInteraction {
  * - Lists event types via `events/list`, offering push (`events/stream`) and poll (`events/poll`)
  * - Exposes discord_send_message and discord_respond_interaction tools
  * - Filters by allowlist
- * - Handles attachments inline (base64 < 1MB, file_ref >= 1MB)
+ * - Handles attachments (images persisted as Bound files by the registry; large non-images as file_ref metadata)
  */
 export function createDiscordServer(
 	config: PlatformConnectorConfig,
@@ -784,7 +889,7 @@ export function createDiscordServer(
 		}));
 		const registerCommands = async () => {
 			try {
-				await client.application?.commands?.set(appCommands);
+				await upsertManagedCommands(client, appCommands);
 				logger.info("[discord-server] Registered application commands", {
 					names: commands.map((c) => c.name),
 				});
@@ -890,29 +995,8 @@ function setupDiscordListeners(
 						}
 
 						const bytes = await response.bytes();
-						if (attachment.size >= ATTACHMENT_FILE_REF_THRESHOLD) {
-							// File ref for large files
-							attachments.push({
-								type: "file_ref",
-								file_id: attachment.id,
-								filename: attachment.name,
-								size: attachment.size,
-							});
-						} else {
-							// Base64 for small files (images)
-							const mediaType = sniffImageMediaType(bytes);
-							if (mediaType) {
-								attachments.push({
-									type: "image",
-									source: {
-										type: "base64",
-										media_type: mediaType as
-											"image/jpeg" | "image/png" | "image/gif" | "image/webp",
-										data: Buffer.from(bytes).toString("base64"),
-									},
-								});
-							}
-						}
+						const attachmentBlock = toEventAttachment(attachment, bytes);
+						if (attachmentBlock) attachments.push(attachmentBlock);
 					} catch (err) {
 						logger.warn("[discord-server] Error processing attachment", {
 							attachmentId: attachment.id,
@@ -1057,27 +1141,8 @@ function setupDiscordListeners(
 								if (!response.ok) continue;
 
 								const bytes = await response.bytes();
-								if (attachment.size >= ATTACHMENT_FILE_REF_THRESHOLD) {
-									targetAttachments.push({
-										type: "file_ref",
-										file_id: attachment.id,
-										filename: attachment.name,
-										size: attachment.size,
-									});
-								} else {
-									const mediaType = sniffImageMediaType(bytes);
-									if (mediaType) {
-										targetAttachments.push({
-											type: "image",
-											source: {
-												type: "base64",
-												media_type: mediaType as
-													"image/jpeg" | "image/png" | "image/gif" | "image/webp",
-												data: Buffer.from(bytes).toString("base64"),
-											},
-										});
-									}
-								}
+								const attachmentBlock = toEventAttachment(attachment, bytes);
+								if (attachmentBlock) targetAttachments.push(attachmentBlock);
 							} catch (err) {
 								logger.warn("[discord-server] Error processing interaction attachment", {
 									error: String(err),

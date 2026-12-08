@@ -8,6 +8,7 @@
 		TurnProvenanceInfo,
 	} from "@bound/client";
 	import type { YardExecutionEvent } from "@bound/shared";
+	import { validateAttachment } from "@bound/shared/attachment-media";
 	import {
 		reduceStreamingToolInputs,
 		type StreamingToolChunk,
@@ -564,12 +565,29 @@
 
 	let fileInputEl: HTMLInputElement | null = null;
 
+	/**
+	 * Stage picked/pasted files after the #486 attachment check: unsupported
+	 * video containers and oversized videos are refused here with a status
+	 * line instead of failing later at upload.
+	 */
+	function stageFiles(files: File[]): void {
+		const accepted: File[] = [];
+		const rejected: string[] = [];
+		for (const file of files) {
+			const check = validateAttachment(file);
+			if (check.ok) accepted.push(file);
+			else rejected.push(check.reason);
+		}
+		pendingFiles = [...pendingFiles, ...accepted];
+		const staged = `${pendingFiles.length} attachment${pendingFiles.length === 1 ? "" : "s"} staged`;
+		uploadStatus = rejected.length > 0 ? `${rejected.join("; ")} — ${staged}` : staged;
+	}
+
 	function handleFileChange(e: Event): void {
 		const input = e.target as HTMLInputElement;
 		if (!input.files || input.files.length === 0) return;
 		// #158: hold files, don't upload yet — upload happens atomically on send.
-		pendingFiles = [...pendingFiles, ...Array.from(input.files)];
-		uploadStatus = `${pendingFiles.length} attachment${pendingFiles.length === 1 ? "" : "s"} staged`;
+		stageFiles(Array.from(input.files));
 		input.value = "";
 	}
 
@@ -578,15 +596,14 @@
 	}
 
 	function handlePaste(e: ClipboardEvent): void {
-		const imageFiles = Array.from(e.clipboardData?.files ?? []).filter((file) =>
-			file.type.startsWith("image/"),
+		const mediaFiles = Array.from(e.clipboardData?.files ?? []).filter(
+			(file) => file.type.startsWith("image/") || file.type.startsWith("video/"),
 		);
-		if (imageFiles.length === 0) return;
-		// Let text paste retain the browser default; image clipboard items become
-		// ordinary staged attachments and travel through the same upload path.
+		if (mediaFiles.length === 0) return;
+		// Let text paste retain the browser default; image/video clipboard items
+		// become ordinary staged attachments and travel through the same upload path.
 		e.preventDefault();
-		pendingFiles = [...pendingFiles, ...imageFiles];
-		uploadStatus = `${pendingFiles.length} attachment${pendingFiles.length === 1 ? "" : "s"} staged`;
+		stageFiles(mediaFiles);
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {

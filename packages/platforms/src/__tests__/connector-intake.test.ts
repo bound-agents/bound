@@ -196,6 +196,59 @@ describe("connector intake producer flip (deliverBatch, leader-local)", () => {
 			expect(rows.length).toBe(1);
 			expect(rows[0].idempotency_key).toBe(`connector_intake:${sub.handleId}:evt-dup`);
 		});
+
+		it("#506: persists inline-base64 image attachments to files and stores only file_refs", () => {
+			const sub = seedSubscription();
+			const deliver = registry as unknown as {
+				deliverBatch: (s: ActiveSubscription, events: McpEvent[]) => void;
+			};
+			const b64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]).toString(
+				"base64",
+			);
+			const event: McpEvent = {
+				...makeEvent("evt-img", 1),
+				data: {
+					content: "pic",
+					attachments: [
+						{
+							type: "image",
+							filename: "cat.png",
+							source: { type: "base64", media_type: "image/png", data: b64 },
+						},
+					],
+				},
+			};
+
+			deliver.deliverBatch(sub, [event]);
+
+			const rows = durableRows();
+			expect(rows.length).toBe(1);
+			expect(rows[0].payload).not.toContain(b64);
+			const [data] = JSON.parse(rows[0].payload) as Array<{
+				attachments: Array<{
+					type: string;
+					filename: string;
+					source: { type: string; file_id: string; media_type: string };
+				}>;
+			}>;
+			const att = data.attachments[0];
+			expect(att.type).toBe("image");
+			expect(att.filename).toBe("cat.png");
+			expect(att.source.type).toBe("file_ref");
+			expect(att.source.media_type).toBe("image/png");
+			const file = db
+				.query("SELECT content, is_binary FROM files WHERE id = ?")
+				.get(att.source.file_id) as { content: string; is_binary: number } | null;
+			expect(file?.content).toBe(b64);
+			expect(file?.is_binary).toBe(1);
+
+			// A crash-replayed event (dedup set lost) maps onto the same file id:
+			// no duplicate or orphan files row.
+			sub.deduplicationSet.clear();
+			deliver.deliverBatch(sub, [event]);
+			const count = db.query("SELECT COUNT(*) AS n FROM files").get() as { n: number };
+			expect(count.n).toBe(1);
+		});
 	});
 });
 

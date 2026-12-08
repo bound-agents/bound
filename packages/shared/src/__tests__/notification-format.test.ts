@@ -81,6 +81,55 @@ describe("parseNotificationMessage", () => {
 		});
 	});
 
+	it("parses MCP authorization wakes into a labelled card", () => {
+		const resolved =
+			'[notification] Authorization for MCP server "gh" resolved (challenge c1).\nIf the call still serves this thread, re-issue it.\nIf not, no action is needed.';
+		expect(parseNotificationMessage(resolved)).toEqual({
+			variant: "mcp_auth_resolution",
+			title: "Notification",
+			subtitle: "MCP authorization resolved",
+			body: 'Authorization for MCP server "gh" resolved.',
+		});
+		const failed =
+			'[notification] Authorization for MCP server "gh" failed (challenge c1): invalid_grant.\nThe server remains unauthenticated — no grant was obtained.\nThe demand cannot be met as raised.';
+		expect(parseNotificationMessage(failed)).toEqual({
+			variant: "mcp_auth_resolution",
+			title: "Notification",
+			subtitle: "MCP authorization failed",
+			body: 'Authorization for MCP server "gh" failed: invalid_grant.\nThe server remains unauthenticated — no grant was obtained.',
+		});
+	});
+
+	it("unwraps legacy JSON-formatted MCP authorization rows", () => {
+		const legacy = `[notification] ${JSON.stringify({
+			notification_id: "challenge-wake:c1:t",
+			role: "developer",
+			event_type: "mcp_auth_resolution",
+			text: 'Authorization for MCP server "gh" resolved (challenge c1).\nYou may re-issue it now.',
+			idempotency_key: "challenge-wake:c1:t",
+		})}`;
+		expect(parseNotificationMessage(legacy)).toEqual({
+			variant: "mcp_auth_resolution",
+			title: "Notification",
+			subtitle: "MCP authorization resolved",
+			body: 'Authorization for MCP server "gh" resolved.',
+		});
+		// Unrecognized wake text still gets the MCP card, with the text as body.
+		expect(
+			parseNotificationMessage(
+				`[notification] ${JSON.stringify({ event_type: "mcp_auth_resolution", text: "Other." })}`,
+			),
+		).toEqual({
+			variant: "mcp_auth_resolution",
+			title: "Notification",
+			subtitle: "MCP authorization",
+			body: "Other.",
+		});
+		// Other JSON payloads and malformed JSON stay generic.
+		expect(parseNotificationMessage('[notification] {"event_type":"x"}')?.variant).toBe("generic");
+		expect(parseNotificationMessage("[notification] {not json")?.variant).toBe("generic");
+	});
+
 	it("returns null for developer text that is not a notification", () => {
 		for (const text of [
 			"[cache-warm-poke] This is an automated cache-warming turn.",

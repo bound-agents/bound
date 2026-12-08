@@ -91,6 +91,22 @@ const configSchema = z
 	})
 	.passthrough();
 
+/**
+ * MCP logging severities. `logLevel` on a server entry is sent as
+ * `logging/setLevel` after each connect when the server advertises
+ * `capabilities.logging`; unset keeps the server's own default.
+ */
+const mcpLogLevelSchema = z.enum([
+	"debug",
+	"info",
+	"notice",
+	"warning",
+	"error",
+	"critical",
+	"alert",
+	"emergency",
+]);
+
 const mcpServerStdioSchema = z.object({
 	transport: z.literal("stdio"),
 	name: z.string(),
@@ -100,6 +116,7 @@ const mcpServerStdioSchema = z.object({
 	enabled: z.boolean().default(true),
 	allowTools: z.array(z.string()).optional(),
 	confirm: z.array(z.string()).optional(),
+	logLevel: mcpLogLevelSchema.optional(),
 });
 
 const mcpServerHttpSchema = z.object({
@@ -110,6 +127,7 @@ const mcpServerHttpSchema = z.object({
 	enabled: z.boolean().default(true),
 	allowTools: z.array(z.string()).optional(),
 	confirm: z.array(z.string()).optional(),
+	logLevel: mcpLogLevelSchema.optional(),
 });
 
 const mcpServerSchema = z.discriminatedUnion("transport", [

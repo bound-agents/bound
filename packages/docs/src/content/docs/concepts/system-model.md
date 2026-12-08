@@ -1,11 +1,13 @@
 ---
 title: How Bound fits together
-description: How Bound places durable state, agent work, models, tools, and live clients across a cluster.
+description: How Bound pools your machines into a personal cloud with replicated state, encrypted secrets, routed models, and isolated compute.
 ---
 
-Bound coordinates one persistent agent across one or more hosts. This page names the
-parts of that system and explains which state is shared, local, scoped to a conversation,
-or available only while a client is connected.
+Bound pools one or more of your machines into a self-contained personal cloud for one
+persistent agent. Replicated memory, encrypted secrets, routed models, and isolated compute
+span the cluster while each machine keeps ownership of its local credentials and workspaces.
+This page names the parts of that system and explains which state is shared, local, scoped
+to a conversation, or available only while a client is connected.
 
 ## Relationship model
 

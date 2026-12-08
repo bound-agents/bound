@@ -616,6 +616,7 @@ export function wireBackendReadiness(
 							reasoningOrigin: `${appContext.siteId}:${providerId}`,
 						},
 						routerRows[i],
+						namespaceId,
 					);
 					modelRouter.clearNotReady(descriptor.id);
 				});

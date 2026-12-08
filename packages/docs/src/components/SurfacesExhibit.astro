@@ -1,0 +1,290 @@
+---
+import { SURFACES_FIXTURE } from "../fixtures/landing";
+
+const { threadId, threadTitle, surfaces } = SURFACES_FIXTURE;
+---
+
+<figure class="exhibit-frame" aria-labelledby="surfaces-exhibit-title">
+	<div class="exhibit-bar">
+		<span id="surfaces-exhibit-title" class="exhibit-kicker">
+			Shared Thread Continuity · {threadTitle}
+		</span>
+		<span class="exhibit-thread-id">{threadId}</span>
+	</div>
+
+	<!-- Desktop continuity rail SVG connecting the 3 surface stations -->
+	<svg
+		class="continuity-rail"
+		viewBox="0 0 880 48"
+		role="img"
+		aria-label="Single thread line connecting boundless terminal client, Web UI Line view, and Discord or Telegram chat."
+		shape-rendering="geometricPrecision"
+	>
+		<line
+			x1="146"
+			y1="24"
+			x2="734"
+			y2="24"
+			stroke="var(--bound-accent)"
+			stroke-width="3"
+			stroke-linecap="round"
+		/>
+		<line
+			class="rail-pulse"
+			x1="146"
+			y1="24"
+			x2="734"
+			y2="24"
+			stroke="var(--bound-paper)"
+			stroke-width="1.5"
+			stroke-dasharray="4 18"
+		/>
+		{[146, 440, 734].map((cx, i) => (
+			<g transform={`translate(${cx} 24)`}>
+				<circle r="9" fill="var(--bound-paper)" stroke="var(--bound-accent)" stroke-width="2.5" />
+				<text
+					text-anchor="middle"
+					y="3.5"
+					fill="var(--bound-ink)"
+					font-family="var(--sl-font-mono)"
+					font-size="9"
+					font-weight="700"
+				>
+					{i + 1}
+				</text>
+			</g>
+		))}
+	</svg>
+
+	<!-- Three surface panes -->
+	<div class="surfaces-grid">
+		{surfaces.map((surface, index) => (
+			<section class="surface-card" aria-label={`${surface.kicker}: ${surface.title}`}>
+				<div class="surface-head">
+					<div>
+						<div class="surface-kicker">
+							<span class="station-num">{index + 1}</span>
+							{surface.kicker}
+						</div>
+						<div class="surface-title">{surface.title}</div>
+					</div>
+					<span class="surface-status">{surface.status}</span>
+				</div>
+				<div class="surface-host">{surface.host}</div>
+				<div class="surface-log">
+					{surface.lines.map((line) => (
+						<div class="log-row">
+							{line.prefix && <span class="log-prefix">{line.prefix}</span>}
+							<span class={`log-text tone-${line.tone ?? "ink"}`}>{line.text}</span>
+						</div>
+					))}
+				</div>
+			</section>
+		))}
+	</div>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.5rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-thread-id {
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		color: var(--bound-accent-2);
+		background: var(--bound-accent-wash);
+		padding: 0.125rem 0.5rem;
+		border-radius: 2px;
+	}
+
+	.continuity-rail {
+		display: block;
+		width: 100%;
+		height: auto;
+		margin-bottom: 0.5rem;
+	}
+
+	.rail-pulse {
+		animation: bound-rail-flow 2.4s linear infinite;
+	}
+
+	@keyframes bound-rail-flow {
+		from {
+			stroke-dashoffset: 44;
+		}
+		to {
+			stroke-dashoffset: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.rail-pulse {
+			animation: none;
+		}
+	}
+
+	.surfaces-grid {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 0.875rem;
+	}
+
+	.surface-card {
+		background: var(--bound-paper-2);
+		border: 1px solid var(--bound-rule);
+		border-radius: 3px;
+		padding: 0.875rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		min-width: 0;
+	}
+
+	.surface-head {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 0.5rem;
+	}
+
+	.surface-kicker {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		text-transform: uppercase;
+		letter-spacing: 0.08em;
+		color: var(--bound-ink-3);
+	}
+
+	.station-num {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 16px;
+		height: 16px;
+		border-radius: 999px;
+		border: 1.5px solid var(--bound-accent);
+		color: var(--bound-ink);
+		font-size: 0.625rem;
+		font-weight: 700;
+	}
+
+	.surface-title {
+		font-family: var(--sl-font);
+		font-size: 0.9375rem;
+		font-weight: 700;
+		color: var(--bound-ink);
+		margin-top: 0.125rem;
+	}
+
+	.surface-status {
+		font-family: var(--sl-font-mono);
+		font-size: 0.625rem;
+		letter-spacing: 0.08em;
+		color: var(--bound-ink-3);
+		border: 1px solid var(--bound-rule);
+		background: var(--bound-paper);
+		padding: 0.125rem 0.375rem;
+		border-radius: 2px;
+		white-space: nowrap;
+	}
+
+	.surface-host {
+		font-family: var(--sl-font-mono);
+		font-size: 0.725rem;
+		color: var(--bound-ink-3);
+		padding-bottom: 0.5rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.surface-log {
+		display: flex;
+		flex-direction: column;
+		gap: 0.375rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		line-height: 1.45;
+	}
+
+	.log-row {
+		display: flex;
+		align-items: baseline;
+		gap: 0.45rem;
+		min-width: 0;
+	}
+
+	.log-prefix {
+		color: var(--bound-ink-4);
+		font-size: 0.6875rem;
+		min-width: 2.6rem;
+		flex-shrink: 0;
+	}
+
+	.log-text {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+
+	.tone-ink {
+		color: var(--bound-ink);
+	}
+
+	.tone-muted {
+		color: var(--bound-ink-3);
+	}
+
+	.tone-accent {
+		color: var(--bound-accent-2);
+	}
+
+	.tone-ok {
+		color: var(--bound-ok);
+	}
+
+	@media (max-width: 820px) {
+		.continuity-rail {
+			display: none;
+		}
+
+		.surfaces-grid {
+			grid-template-columns: 1fr;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+	}
+</style>

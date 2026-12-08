@@ -423,7 +423,11 @@ precedence.
 
 **Common to every server:** `name` (non-empty string), `allow_tools` (optional
 array&lt;string&gt; allowlist), `confirm` (optional array&lt;string&gt; of tools that require
-confirmation).
+confirmation), `log_level` (optional; one of `debug`, `info`, `notice`, `warning`, `error`,
+`critical`, `alert`, `emergency`). When `log_level` is set and the server advertises logging
+support, Bound sends it as `logging/setLevel` after every connect and reload. Unset leaves the
+server's default. Server log messages are written to Bound's log, tagged with the server name,
+regardless of this setting.
 
 **`transport: "stdio"`:** `command` (non-empty string), `args` (optional array&lt;string&gt;),
 `env` (optional string→string map).

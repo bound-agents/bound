@@ -1,0 +1,494 @@
+---
+import { MESH_FIXTURE } from "../fixtures/landing";
+
+const { hub, spokes } = MESH_FIXTURE;
+
+const desktopNodes = [
+	{ spoke: spokes[0], x: 175, y: 108, align: "center" as const, chipMode: "stack" as const },
+	{ spoke: spokes[1], x: 705, y: 108, align: "center" as const, chipMode: "stack" as const },
+	{ spoke: spokes[2], x: 440, y: 274, align: "center" as const, chipMode: "row" as const },
+];
+
+const HUB_X = 440;
+const HUB_Y = 148;
+
+const MOBILE_SPOKE_START_Y = 104;
+const MOBILE_SPOKE_GAP = 16;
+const MOBILE_CAP_START_Y = 66;
+const MOBILE_CAP_LINE_H = 16;
+const MOBILE_CARD_PAD_BOTTOM = 14;
+
+let mobileCursorY = MOBILE_SPOKE_START_Y;
+const mobileSpokes = spokes.map((spoke) => {
+	const capCount = Math.max(1, spoke.capabilities.length);
+	const height =
+		MOBILE_CAP_START_Y + (capCount - 1) * MOBILE_CAP_LINE_H + MOBILE_CARD_PAD_BOTTOM;
+	const y = mobileCursorY;
+	mobileCursorY += height + MOBILE_SPOKE_GAP;
+	return { spoke, y, height };
+});
+
+const mobileSvgHeight = mobileCursorY - MOBILE_SPOKE_GAP + 14;
+const lastMobileSpoke = mobileSpokes[mobileSpokes.length - 1];
+const mobileSpineEndY = lastMobileSpoke ? lastMobileSpoke.y + 38 : MOBILE_SPOKE_START_Y + 38;
+---
+
+<figure class="exhibit-frame" aria-labelledby="mesh-exhibit-title">
+	<div class="exhibit-bar">
+		<span id="mesh-exhibit-title" class="exhibit-kicker">Cluster Topology</span>
+		<div class="exhibit-meta">
+			<span class="exhibit-badge">
+				<span class="status-sq status-ok" aria-hidden="true"></span>
+				Healthy · 3/3 spokes
+			</span>
+			<span class="exhibit-cipher">{hub.identity} · {hub.cipher}</span>
+		</div>
+	</div>
+
+	<!-- Desktop / tablet SVG -->
+	<svg
+		class="mesh-svg mesh-svg-desktop"
+		viewBox="0 0 880 388"
+		role="img"
+		aria-label="Bound hub-and-spoke cluster diagram showing cloud-hub connected over encrypted post-quantum sync links to laptop, gpu-box, and home-box spokes."
+		shape-rendering="geometricPrecision"
+	>
+		<!-- Background compass rings -->
+		<g opacity="0.22">
+			<circle
+				cx={HUB_X}
+				cy={HUB_Y}
+				r="74"
+				fill="none"
+				stroke="var(--bound-ink)"
+				stroke-width="0.75"
+				stroke-dasharray="2 5"
+			/>
+			<circle
+				cx={HUB_X}
+				cy={HUB_Y}
+				r="138"
+				fill="none"
+				stroke="var(--bound-ink)"
+				stroke-width="0.75"
+				stroke-dasharray="2 5"
+			/>
+			<circle
+				cx={HUB_X}
+				cy={HUB_Y}
+				r="204"
+				fill="none"
+				stroke="var(--bound-ink)"
+				stroke-width="0.75"
+				stroke-dasharray="2 5"
+			/>
+		</g>
+
+		<!-- Sync links -->
+		{desktopNodes.map(({ spoke, x, y }) => (
+			<g>
+				<line
+					x1={HUB_X}
+					y1={HUB_Y}
+					x2={x}
+					y2={y}
+					stroke="var(--bound-ok)"
+					stroke-width="2.5"
+					stroke-linecap="round"
+					opacity="0.35"
+				/>
+				<line
+					class="sync-flow"
+					x1={HUB_X}
+					y1={HUB_Y}
+					x2={x}
+					y2={y}
+					stroke="var(--bound-ok)"
+					stroke-width="2.5"
+					stroke-linecap="round"
+					stroke-dasharray="5 14"
+				/>
+				<title>{`${hub.name} <-> ${spoke.name}: ${hub.cipher} (${spoke.health})`}</title>
+			</g>
+		))}
+
+		<!-- Protocol callout pills on links -->
+		<g class="link-tag" transform="translate(308 118)">
+			<rect x="-46" y="-10" width="92" height="20" rx="2" fill="var(--bound-paper)" stroke="var(--bound-rule)" stroke-width="1" />
+			<text text-anchor="middle" y="3.5" fill="var(--bound-ink-3)" font-family="var(--sl-font-mono)" font-size="9">
+				PQ SYNC · WSS
+			</text>
+		</g>
+		<g class="link-tag" transform="translate(572 118)">
+			<rect x="-48" y="-10" width="96" height="20" rx="2" fill="var(--bound-paper)" stroke="var(--bound-rule)" stroke-width="1" />
+			<text text-anchor="middle" y="3.5" fill="var(--bound-ink-3)" font-family="var(--sl-font-mono)" font-size="9">
+				INFERENCE RELAY
+			</text>
+		</g>
+		<g class="link-tag" transform="translate(440 218)">
+			<rect x="-44" y="-10" width="88" height="20" rx="2" fill="var(--bound-paper)" stroke="var(--bound-rule)" stroke-width="1" />
+			<text text-anchor="middle" y="3.5" fill="var(--bound-ink-3)" font-family="var(--sl-font-mono)" font-size="9">
+				EVENT + STATE
+			</text>
+		</g>
+
+		<!-- Hub node -->
+		<g transform={`translate(${HUB_X} ${HUB_Y})`}>
+			<circle r="46" fill="var(--bound-paper-2)" stroke="var(--bound-ink)" stroke-width="2" />
+			<circle r="38" fill="var(--bound-ink)" />
+			<text
+				text-anchor="middle"
+				y="-10"
+				fill="var(--bound-paper)"
+				font-family="var(--sl-font-mono)"
+				font-size="9"
+				letter-spacing="0.22em"
+			>
+				HUB
+			</text>
+			<text
+				text-anchor="middle"
+				y="7"
+				fill="var(--bound-paper)"
+				font-family="var(--sl-font)"
+				font-size="13"
+				font-weight="700"
+			>
+				{hub.name}
+			</text>
+			<text
+				text-anchor="middle"
+				y="22"
+				fill="var(--bound-paper-3)"
+				font-family="var(--sl-font-mono)"
+				font-size="9"
+			>
+				{hub.version}
+			</text>
+		</g>
+
+		<!-- Spoke nodes -->
+		{desktopNodes.map(({ spoke, x, y, chipMode }) => (
+			<g transform={`translate(${x} ${y})`}>
+				<circle r="27" fill="var(--bound-paper)" stroke="var(--bound-ok)" stroke-width="2" />
+				<circle r="9" fill="var(--bound-ok)" />
+				<text
+					text-anchor="middle"
+					y="45"
+					fill="var(--bound-ink)"
+					font-family="var(--sl-font)"
+					font-size="13"
+					font-weight="700"
+				>
+					{spoke.name}
+				</text>
+				<text
+					text-anchor="middle"
+					y="60"
+					fill="var(--bound-ink-3)"
+					font-family="var(--sl-font-mono)"
+					font-size="9.5"
+					letter-spacing="0.1em"
+				>
+					{`ONLINE · ${spoke.role.toUpperCase()}`}
+				</text>
+
+				{chipMode === "stack" &&
+					spoke.capabilities.map((cap, idx) => (
+						<g transform={`translate(0 ${74 + idx * 24})`}>
+							<rect
+								x="-72"
+								y="0"
+								width="144"
+								height="20"
+								rx="2"
+								fill="var(--bound-paper-2)"
+								stroke="var(--bound-rule)"
+								stroke-width="1"
+							/>
+							<text
+								text-anchor="middle"
+								y="13.5"
+								fill="var(--bound-ink-2)"
+								font-family="var(--sl-font-mono)"
+								font-size="10"
+							>
+								{cap}
+							</text>
+						</g>
+					))}
+
+				{chipMode === "row" &&
+					spoke.capabilities.map((cap, idx) => {
+						const chipW = 142;
+						const gap = 10;
+						const totalW = spoke.capabilities.length * chipW + (spoke.capabilities.length - 1) * gap;
+						const startX = -totalW / 2 + idx * (chipW + gap);
+						return (
+							<g transform={`translate(${startX} 74)`}>
+								<rect
+									x="0"
+									y="0"
+									width={chipW}
+									height="20"
+									rx="2"
+									fill="var(--bound-paper-2)"
+									stroke="var(--bound-rule)"
+									stroke-width="1"
+								/>
+								<text
+									x={chipW / 2}
+									y="13.5"
+									text-anchor="middle"
+									fill="var(--bound-ink-2)"
+									font-family="var(--sl-font-mono)"
+									font-size="10"
+								>
+									{cap}
+								</text>
+							</g>
+						);
+					})}
+			</g>
+		))}
+	</svg>
+
+	<!-- Mobile vertical SVG (<= 640px) -->
+	<svg
+		class="mesh-svg mesh-svg-mobile"
+		viewBox={`0 0 340 ${mobileSvgHeight}`}
+		role="img"
+		aria-label="Bound hub-and-spoke cluster diagram in vertical layout showing cloud-hub connected to laptop, gpu-box, and home-box."
+		shape-rendering="geometricPrecision"
+	>
+		<!-- Vertical sync spine -->
+		<line
+			x1="44"
+			y1="66"
+			x2="44"
+			y2={mobileSpineEndY}
+			stroke="var(--bound-ok)"
+			stroke-width="2.5"
+			opacity="0.35"
+		/>
+		<line
+			class="sync-flow"
+			x1="44"
+			y1="66"
+			x2="44"
+			y2={mobileSpineEndY}
+			stroke="var(--bound-ok)"
+			stroke-width="2.5"
+			stroke-dasharray="5 12"
+		/>
+
+		<!-- Hub row -->
+		<g transform="translate(16 14)">
+			<rect
+				x="0"
+				y="0"
+				width="308"
+				height="68"
+				rx="3"
+				fill="var(--bound-ink)"
+			/>
+			<text
+				x="16"
+				y="23"
+				fill="var(--bound-paper-3)"
+				font-family="var(--sl-font-mono)"
+				font-size="9"
+				letter-spacing="0.18em"
+			>
+				HUB · {hub.version}
+			</text>
+			<text
+				x="16"
+				y="44"
+				fill="var(--bound-paper)"
+				font-family="var(--sl-font)"
+				font-size="15"
+				font-weight="700"
+			>
+				{hub.name}
+			</text>
+			<text
+				x="16"
+				y="59"
+				fill="var(--bound-paper-3)"
+				font-family="var(--sl-font-mono)"
+				font-size="9"
+			>
+				{hub.identity} · {hub.cipher}
+			</text>
+		</g>
+
+		<!-- Spoke rows -->
+		{mobileSpokes.map(({ spoke, y, height }) => (
+			<g transform={`translate(0 ${y})`}>
+				<line
+					x1="44"
+					y1="38"
+					x2="72"
+					y2="38"
+					stroke="var(--bound-ok)"
+					stroke-width="2.5"
+				/>
+				<circle cx="44" cy="38" r="5" fill="var(--bound-ok)" />
+				<rect
+					x="72"
+					y="0"
+					width="252"
+					height={height}
+					rx="3"
+					fill="var(--bound-paper-2)"
+					stroke="var(--bound-rule)"
+					stroke-width="1"
+				/>
+				<circle cx="92" cy="24" r="6" fill="var(--bound-ok)" />
+				<text
+					x="106"
+					y="28"
+					fill="var(--bound-ink)"
+					font-family="var(--sl-font)"
+					font-size="14"
+					font-weight="700"
+				>
+					{spoke.name}
+				</text>
+				<text
+					x="310"
+					y="27"
+					text-anchor="end"
+					fill="var(--bound-ok)"
+					font-family="var(--sl-font-mono)"
+					font-size="9"
+					letter-spacing="0.12em"
+				>
+					ONLINE
+				</text>
+				<text
+					x="86"
+					y="46"
+					fill="var(--bound-ink-3)"
+					font-family="var(--sl-font-mono)"
+					font-size="9.5"
+				>
+					{spoke.role}
+				</text>
+				{spoke.capabilities.map((cap, capIdx) => (
+					<text
+						x="86"
+						y={MOBILE_CAP_START_Y + capIdx * MOBILE_CAP_LINE_H}
+						fill="var(--bound-ink-2)"
+						font-family="var(--sl-font-mono)"
+						font-size="9.5"
+					>
+						· {cap}
+					</text>
+				))}
+			</g>
+		))}
+	</svg>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.75rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		color: var(--bound-ink-2);
+	}
+
+	.status-sq {
+		width: 8px;
+		height: 8px;
+		display: inline-block;
+	}
+
+	.status-ok {
+		background: var(--bound-ok);
+	}
+
+	.mesh-svg {
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+
+	.mesh-svg-mobile {
+		display: none;
+	}
+
+	.sync-flow {
+		animation: bound-sync-flow 1.8s linear infinite;
+	}
+
+	@keyframes bound-sync-flow {
+		from {
+			stroke-dashoffset: 38;
+		}
+		to {
+			stroke-dashoffset: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.sync-flow {
+			animation: none;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+
+		.mesh-svg-desktop {
+			display: none;
+		}
+
+		.mesh-svg-mobile {
+			display: block;
+		}
+	}
+</style>

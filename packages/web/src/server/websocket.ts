@@ -63,6 +63,14 @@ import {
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
 	SESSION_WELCOME_FRAME,
 } from "@bound/shared";
+import {
+	isSupportedVideoMediaType,
+	isVideoMediaType,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_VIDEO_ATTACHMENT_BYTES,
+	normalizeMediaType,
+	sniffVideoMediaType,
+} from "@bound/shared/attachment-media";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import type { ServerWebSocket } from "bun";
 import { z } from "zod";
@@ -104,8 +112,9 @@ export function parseClientTools(raw: string): SyncedClientTool[] {
 const MAX_CONTENT_LENGTH = 512 * 1024;
 // Per-attachment decoded byte cap for inline image/document prompts.
 // Generous enough for editor screenshots; bounds a single malicious
-// or accidental megablob before it hits the files table.
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+// or accidental megablob before it hits the files table. Video attachments
+// get their own, larger cap (MAX_VIDEO_ATTACHMENT_BYTES).
+const MAX_ATTACHMENT_BYTES = MAX_IMAGE_ATTACHMENT_BYTES;
 const MAX_FILE_IDS = 20;
 /**
  * How long a workspace thread attached on demand from a relayed call (#421)
@@ -117,11 +126,15 @@ const WORKSPACE_ON_DEMAND_GRACE_MS = 5 * 60_000;
  * Turn `message:send` file_ids into prompt blocks, preserving file_ids order.
  * A stored file whose bytes sniff as jpeg/png/gif/webp becomes a `file_ref`
  * image block (the description names the file and its path, so the Stage 5b
- * `[Image: …]` substitution still tells a non-vision model what was attached);
- * every other file (text, SVG, other binaries) stays a formatted text
- * attachment line. Unresolvable ids are skipped.
+ * `[Image: …]` substitution still tells a non-vision model what was attached).
+ * A file whose bytes sniff as a supported video container (MP4, WebM,
+ * QuickTime, Ogg/Theora) becomes a `file_ref` document block with the video
+ * media type — the web media gallery renders it as a player, and its
+ * `text_representation` is the attachment line the model sees (#486). Every
+ * other file (text, SVG, other binaries) stays a formatted text attachment
+ * line. Unresolvable ids are skipped.
  */
-function resolveFileAttachmentBlocks(
+export function resolveFileAttachmentBlocks(
 	db: Database,
 	fileIds: readonly string[],
 ): Array<Record<string, unknown>> {
@@ -130,11 +143,19 @@ function resolveFileAttachmentBlocks(
 		const file = findFileByIdActive(db, fileId);
 		if (!file) continue;
 		const name = file.path.split("/").pop() ?? file.path;
-		// Binary rows store base64; 16 base64 chars decode to the 12 bytes the
-		// magic-number sniff needs. Text rows are never images.
-		const mediaType =
+		const attachmentLine = formatFileAttachment(name, file.path, file.size_bytes);
+		// Binary rows store base64. 16 base64 chars decode to the 12 bytes the
+		// image magic-number sniff needs; the video sniff looks further in (WebM
+		// doctype, Ogg Theora header), so it gets the first 192 decoded bytes.
+		// Text rows are never media.
+		const head =
 			file.is_binary === 1 && typeof file.content === "string"
-				? sniffImageMediaType(Buffer.from(file.content.slice(0, 16), "base64"))
+				? Buffer.from(file.content.slice(0, 256), "base64")
+				: null;
+		const mediaType = head ? sniffImageMediaType(head.subarray(0, 12)) : null;
+		const videoType =
+			head && !mediaType && file.size_bytes <= MAX_VIDEO_ATTACHMENT_BYTES
+				? sniffVideoMediaType(head)
 				: null;
 		if (mediaType) {
 			blocks.push({
@@ -142,8 +163,16 @@ function resolveFileAttachmentBlocks(
 				source: { type: "file_ref", media_type: mediaType, file_id: file.id },
 				description: `${name} (attached file saved to ${file.path})`,
 			});
+		} else if (videoType) {
+			blocks.push({
+				type: "document",
+				source: { type: "file_ref", media_type: videoType, file_id: file.id },
+				text_representation: attachmentLine,
+				title: name,
+				filename: name,
+			});
 		} else {
-			blocks.push({ type: "text", text: formatFileAttachment(name, file.path, file.size_bytes) });
+			blocks.push({ type: "text", text: attachmentLine });
 		}
 	}
 	return blocks;
@@ -1089,17 +1118,30 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						block.source.data
 					) {
 						const bytes = Buffer.from(block.source.data, "base64");
-						if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+						const mimeType =
+							normalizeMediaType(block.source.media_type) || "application/octet-stream";
+						const isVideo = isVideoMediaType(mimeType);
+						if (isVideo && !isSupportedVideoMediaType(mimeType)) {
 							conn.ws.send(
 								JSON.stringify({
 									type: "error",
-									code: "content_too_large",
-									message: `Maximum attachment size is ${MAX_ATTACHMENT_BYTES / (1024 * 1024)}MB`,
+									code: "unsupported_media_type",
+									message: `Unsupported video type ${mimeType} (supported: MP4, WebM, QuickTime, Ogg)`,
 								}),
 							);
 							return;
 						}
-						const mimeType = block.source.media_type ?? "application/octet-stream";
+						const maxBytes = isVideo ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_ATTACHMENT_BYTES;
+						if (bytes.byteLength > maxBytes) {
+							conn.ws.send(
+								JSON.stringify({
+									type: "error",
+									code: "content_too_large",
+									message: `Maximum ${isVideo ? "video " : ""}attachment size is ${maxBytes / (1024 * 1024)}MB`,
+								}),
+							);
+							return;
+						}
 						const subtype = mimeType.split("/")[1]?.replace(/[^a-zA-Z0-9]/g, "") || "bin";
 						const fileId = await storeFile(db, siteId, {
 							name: `prompt-attachment.${subtype}`,
@@ -1111,6 +1153,19 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 							createdBy: defaultUserId,
 							hostOrigin,
 						});
+						if (isVideo && block.type === "image") {
+							// The LLM image block only admits the four image media types;
+							// a video sent as an image block persists as a document block
+							// (the gallery renders either by media type).
+							const label = block.description || `video attachment (${mimeType})`;
+							blocks.push({
+								type: "document",
+								source: { type: "file_ref", media_type: mimeType, file_id: fileId },
+								text_representation: `[Video attachment: ${label}]`,
+								title: label,
+							});
+							continue;
+						}
 						blocks.push({
 							...block,
 							source: { type: "file_ref", media_type: mimeType, file_id: fileId },

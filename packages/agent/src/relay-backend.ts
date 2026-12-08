@@ -7,30 +7,12 @@ import {
 	type LLMBackend,
 	type StreamChunk,
 } from "@bound/llm";
-import { NEVER, Observable } from "rxjs";
 import type { EligibleHost } from "./relay-router";
 import { createRelayStream$, type RelayStreamDeps } from "./relay-stream$";
 import { observableToAsyncIterable } from "./rx-async-iterable";
+import { fromAbortSignal } from "./rx-utils";
 
 export type RelayBackendDeps = RelayStreamDeps;
-
-/**
- * Wraps an abort signal as an Observable that emits once when the signal
- * fires (or immediately, if already aborted). `createRelayStream$` consumes
- * this via `takeUntil` to tear the stream down and write a relay `cancel`.
- */
-function abortSignalToObservable(signal?: AbortSignal): Observable<unknown> {
-	if (!signal) return NEVER;
-	return new Observable((subscriber) => {
-		if (signal.aborted) {
-			subscriber.next(undefined);
-			return;
-		}
-		const onAbort = () => subscriber.next(undefined);
-		signal.addEventListener("abort", onAbort, { once: true });
-		return () => signal.removeEventListener("abort", onAbort);
-	});
-}
 
 /**
  * An {@link LLMBackend} that satisfies a single `chat()` call by delegating
@@ -89,7 +71,7 @@ export function createRelayBackend(
 				deps,
 				payload,
 				hosts,
-				abortSignalToObservable(params.signal),
+				fromAbortSignal(params.signal),
 				undefined,
 				{ perHostTimeoutMs: timeoutMs },
 			);

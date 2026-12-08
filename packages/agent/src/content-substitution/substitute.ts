@@ -100,6 +100,22 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 			const source = block.source as
 				{ type?: string; file_id?: string; data?: string; media_type?: string } | undefined;
 
+			// Video/audio attachments (#486) persist as document blocks so the web
+			// gallery can play them. No configured backend accepts them as file
+			// parts, and one rejected part would fail every later turn that
+			// replays the row, so the model always sees the text representation.
+			const mediaType = (source?.media_type ?? "").toLowerCase();
+			if (mediaType.startsWith("video/") || mediaType.startsWith("audio/")) {
+				const label = typeof block.title === "string" && block.title ? block.title : mediaType;
+				return {
+					type: "text" as const,
+					text:
+						typeof block.text_representation === "string" && block.text_representation
+							? block.text_representation
+							: `[${mediaType.startsWith("video/") ? "Video" : "Audio"} attachment: ${label}]`,
+				};
+			}
+
 			// base64 documents pass through as-is.
 			if (source?.type === "base64") {
 				return block;

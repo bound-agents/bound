@@ -44,6 +44,7 @@ import {
 	STREAM_REQUEST_TIMEOUT_MS,
 	serverAdvertisesEvents,
 } from "./events-protocol.js";
+import { persistEventImageAttachments } from "./persist-event-attachments.js";
 import { isSubscriptionRejected } from "./subscription-errors.js";
 
 /** How long an opened `events/stream` may take to confirm with `notifications/events/active`. */
@@ -990,12 +991,20 @@ export class PlatformMcpRegistry {
 			for (const event of newEvents) {
 				const messageId = randomUUID();
 				const idempotencyKey = `intake:${subscription.serverName}:${event.eventId}`;
+				// #506: inline-base64 images go to `files` (synced, so the hub can
+				// hydrate the file_ref) before the developer message is written.
+				const eventData = persistEventImageAttachments(
+					this.deps.db,
+					this.deps.siteId,
+					event.data,
+					idempotencyKey,
+				);
 				const payload = JSON.stringify({
 					platform: subscription.serverName,
 					platform_event_id: event.eventId,
 					thread_id: subscription.threadId,
 					message_id: messageId,
-					content: JSON.stringify([event.data]),
+					content: JSON.stringify([eventData]),
 					attachments: [],
 				});
 				// Agent wiring supplies the capability-gated durable router. Standalone
@@ -1039,7 +1048,7 @@ export class PlatformMcpRegistry {
 						id: messageId,
 						thread_id: subscription.threadId,
 						role: "developer",
-						content: JSON.stringify([event.data]),
+						content: JSON.stringify([eventData]),
 						model_id: null,
 						tool_name: null,
 						created_at: now,
@@ -1066,7 +1075,16 @@ export class PlatformMcpRegistry {
 			for (const event of newEvents) {
 				const id = randomUUID();
 				const idempotencyKey = `connector_intake:${subscription.handleId}:${event.eventId}`;
-				const payload = JSON.stringify([event.data]);
+				// #506: never store inline base64 in durable_work; image bytes go to
+				// `files` and the payload carries file_ref image blocks that
+				// buildEventWakeupContent lifts into ContentBlocks.
+				const eventData = persistEventImageAttachments(
+					this.deps.db,
+					this.deps.siteId,
+					event.data,
+					idempotencyKey,
+				);
+				const payload = JSON.stringify([eventData]);
 				const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 				insertDurableWork(this.deps.db, {
 					id,

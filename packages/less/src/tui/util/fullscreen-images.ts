@@ -11,9 +11,8 @@
  * 2. {@link prepareViewportLines} lifts each marker off its line into
  *    `TranscriptLine.images`, recording the cell column it sat at. The text
  *    keeps the blank reserved rows and the `[image …]` caption.
- * 3. {@link visibleImagePlacements} maps every fully visible image to a
- *    viewport cell box, and the protocol decides how it is drawn:
- *    - kitty: a {@link FullscreenImageManager} uploads each image once under
+ * 3. {@link visibleImagePlacements} maps every visible image to a viewport
+ *    cell box, and the protocol decides how it is drawn:
  *      a stable id, places it by cursor position, re-places it when the
  *      viewport scrolls or re-wraps, and deletes the placement when its rows
  *      leave the window. kitty placements survive text erasure.
@@ -25,12 +24,16 @@
  *      fullscreen-stdout.ts). Ink's erase removes an image that scrolled
  *      away; the overlay never names it again.
  *
- * Partially visible images are not drawn: a placement covers its full cell
- * box, and drawing one that straddles the viewport edge would paint over the
- * chrome. The reserved rows and the caption stay visible.
+ * An image partly scrolled out of the window is cropped to its visible rows
+ * (#509), so a placement never paints over the chrome above or below the
+ * viewport: kitty places a source rectangle of the uploaded image; iTerm2
+ * draws a PNG re-encoded from the visible pixel rows (image-crop.ts). Without
+ * a crop source (an iTerm2 raw payload Bun could not decode) the clipped
+ * image is left undrawn and only its reserved rows and caption show.
  */
 
 import { plainCellWidth, stripAnsi } from "./fullscreen-selection";
+import { cropPixelRows, croppedPngBase64, type ImageCrop } from "./image-crop";
 import { getImageGraphics } from "./image-preview";
 import type { GraphicsProtocol } from "./terminal-graphics";
 import { stripGraphicsEscapes } from "./transcript-lines";
@@ -97,13 +100,18 @@ export function prepareViewportLines(lines: readonly TranscriptLine[]): Transcri
 
 interface FullscreenImageSource {
 	protocol: GraphicsProtocol;
-	/** PNG bytes, base64. */
+	/** Image bytes, base64 (PNG for kitty; PNG, JPEG, GIF, or WebP for iTerm2). */
 	pngBase64: string;
 	/** Decoded byte length of `pngBase64` (iTerm2's `size=` argument). */
 	byteLength: number;
 	/** Cell box the image is scaled into. */
 	rows: number;
 	cols: number;
+	/** Pixel size of the kitty PNG; a cropped kitty placement needs it. */
+	pixelWidth?: number;
+	pixelHeight?: number;
+	/** PNG a cropped iTerm2 placement is cut from. */
+	cropSource?: Uint8Array;
 }
 
 export type FullscreenImageLookup = (hash: string) => FullscreenImageSource | undefined;
@@ -113,17 +121,27 @@ export const lookupFullscreenImage: FullscreenImageLookup = (hash) => getImageGr
 
 export interface ImagePlacement {
 	hash: string;
-	/** Viewport row (0-based) of the image's top edge. */
+	/** Viewport row (0-based) of the drawn top edge. */
 	row: number;
 	/** Cell column (0-based) of the image's left edge. */
 	col: number;
+	/** Rows drawn: the full height, or the visible slice when cropped. */
 	rows: number;
 	cols: number;
+	/** Present only when the image straddles a viewport edge (#509). */
+	crop?: ImageCrop;
 }
 
 /**
- * Placements for every image whose whole cell box lies inside the window
- * `[top, top + height)`. An image partly scrolled out is left undrawn.
+ * How far above the window to look for an image whose top is scrolled off.
+ * Cell boxes are at most 24 rows tall (inline-media.ts), so this is generous.
+ */
+const IMAGE_LOOKBACK_ROWS = 64;
+
+/**
+ * Placements for every image with at least one row inside the window
+ * `[top, top + height)`. An image straddling an edge is cropped to the rows
+ * that fall inside, with `crop` recording the hidden top rows.
  */
 export function visibleImagePlacements(
 	lines: readonly TranscriptLine[],
@@ -132,21 +150,28 @@ export function visibleImagePlacements(
 	lookup: FullscreenImageLookup,
 ): ImagePlacement[] {
 	const placements: ImagePlacement[] = [];
-	const end = Math.min(lines.length, top + Math.max(0, height));
-	for (let index = Math.max(0, top); index < end; index++) {
+	const windowEnd = top + Math.max(0, height);
+	const end = Math.min(lines.length, windowEnd);
+	for (let index = Math.max(0, top - IMAGE_LOOKBACK_ROWS); index < end; index++) {
 		const images = lines[index]?.images;
 		if (!images) continue;
 		for (const image of images) {
 			const source = lookup(image.hash);
 			if (!source) continue;
-			if (index + source.rows > top + height) continue;
-			placements.push({
+			const visibleTop = Math.max(index, top);
+			const visibleEnd = Math.min(index + source.rows, windowEnd);
+			if (visibleEnd <= visibleTop) continue;
+			const placement: ImagePlacement = {
 				hash: image.hash,
-				row: index - top,
+				row: visibleTop - top,
 				col: image.col,
-				rows: source.rows,
+				rows: visibleEnd - visibleTop,
 				cols: source.cols,
-			});
+			};
+			if (placement.rows < source.rows) {
+				placement.crop = { top: visibleTop - index, fullRows: source.rows };
+			}
+			placements.push(placement);
 		}
 	}
 	return placements;
@@ -181,11 +206,30 @@ export function kittyTransmit(id: number, pngBase64: string): string {
  * Move to the placement's cell and display image `id` there as placement 1,
  * scaled to its cell box, without moving the cursor (C=1). Re-placing the
  * same id/placement pair replaces the old one, so a scroll never stacks.
- * `originRow` is the terminal row (1-based) of viewport row 0.
+ * `originRow` is the terminal row (1-based) of viewport row 0. A cropped
+ * placement shows only the source rectangle (x, y, w, h in image pixels)
+ * covering its visible rows; `pixels` is the uploaded image's size.
  */
-export function kittyPlace(id: number, placement: ImagePlacement, originRow = 1): string {
+export function kittyPlace(
+	id: number,
+	placement: ImagePlacement,
+	originRow = 1,
+	pixels?: { width: number; height: number },
+): string {
 	const cup = `${ESC}[${originRow + placement.row};${placement.col + 1}H`;
-	return `${cup}${ESC}_Ga=p,i=${id},p=1,c=${placement.cols},r=${placement.rows},C=1,q=2${ST}`;
+	let rect = "";
+	if (placement.crop && pixels) {
+		const { y, height } = cropPixelRows(placement.crop, placement.rows, pixels.height);
+		rect = `,x=0,y=${y},w=${pixels.width},h=${height}`;
+	}
+	return `${cup}${ESC}_Ga=p,i=${id},p=1${rect},c=${placement.cols},r=${placement.rows},C=1,q=2${ST}`;
+}
+
+/** Pixel size a cropped kitty placement needs, or null when the source lacks it. */
+function kittyPixels(source: FullscreenImageSource): { width: number; height: number } | null {
+	return source.pixelWidth && source.pixelHeight
+		? { width: source.pixelWidth, height: source.pixelHeight }
+		: null;
 }
 
 /** Delete image `id`'s placement, keeping the uploaded data for a later re-place. */
@@ -207,18 +251,30 @@ const BEL = "\u0007";
  * Move to the placement's cell and draw an iTerm2 inline image scaled to
  * exactly its cell box. `doNotMoveCursor=1` (iTerm2 3.5+, WezTerm) keeps
  * the cursor in place; the DECSC/DECRC bracket restores it on terminals that
- * ignore the argument, which is safe here because a fully visible placement
- * never scrolls the screen. `preserveAspectRatio=0` pins the paint to the
- * box, which is already fitted to the image's aspect.
+ * ignore the argument, which is safe here because a placement lies inside
+ * the viewport and never scrolls the screen. `preserveAspectRatio=0` pins the
+ * paint to the box, which is already fitted to the image's aspect. A cropped
+ * placement draws the visible pixel rows re-encoded as PNG; null when the
+ * source has nothing to crop from.
  */
 function itermPlace(
+	hash: string,
 	source: FullscreenImageSource,
 	placement: ImagePlacement,
 	originRow = 1,
-): string {
+): string | null {
+	let payload = source.pngBase64;
+	let size = source.byteLength;
+	if (placement.crop) {
+		if (!source.cropSource) return null;
+		const slice = croppedPngBase64(hash, source.cropSource, placement.crop, placement.rows);
+		if (!slice) return null;
+		payload = slice.base64;
+		size = slice.byteLength;
+	}
 	const cup = `${ESC}[${originRow + placement.row};${placement.col + 1}H`;
-	const args = `inline=1;width=${placement.cols};height=${placement.rows};preserveAspectRatio=0;doNotMoveCursor=1;size=${source.byteLength}`;
-	return `${SAVE_CURSOR}${cup}${ESC}]1337;File=${args}:${source.pngBase64}${BEL}${RESTORE_CURSOR}`;
+	const args = `inline=1;width=${placement.cols};height=${placement.rows};preserveAspectRatio=0;doNotMoveCursor=1;size=${size}`;
+	return `${SAVE_CURSOR}${cup}${ESC}]1337;File=${args}:${payload}${BEL}${RESTORE_CURSOR}`;
 }
 
 /**
@@ -236,14 +292,16 @@ export function itermFrameOverlay(
 		if (drawn.has(p.hash)) continue;
 		const source = lookup(p.hash);
 		if (source?.protocol !== "iterm2") continue;
+		const drawImage = itermPlace(p.hash, source, p, originRow);
+		if (drawImage === null) continue;
 		drawn.add(p.hash);
-		out += itermPlace(source, p, originRow);
+		out += drawImage;
 	}
 	return out;
 }
 
 function placementKey(p: ImagePlacement): string {
-	return `${p.row}:${p.col}:${p.rows}:${p.cols}`;
+	return `${p.row}:${p.col}:${p.rows}:${p.cols}:${p.crop?.top ?? 0}`;
 }
 
 export interface FullscreenImageManager {
@@ -278,7 +336,11 @@ export function createFullscreenImageManager(originRow = 1): FullscreenImageMana
 			const want = new Map<string, ImagePlacement>();
 			// One placement per image id: a hash shown twice keeps its first slot.
 			for (const p of desired) {
-				if (want.has(p.hash) || lookup(p.hash)?.protocol !== "kitty") continue;
+				if (want.has(p.hash)) continue;
+				const source = lookup(p.hash);
+				if (source?.protocol !== "kitty") continue;
+				// A crop needs the uploaded image's pixel size for its source rectangle.
+				if (p.crop && !kittyPixels(source)) continue;
 				want.set(p.hash, p);
 			}
 			for (const [hash] of placed) {
@@ -291,13 +353,13 @@ export function createFullscreenImageManager(originRow = 1): FullscreenImageMana
 				const current = placed.get(hash);
 				if (current && placementKey(current) === placementKey(p)) continue;
 				const id = kittyImageId(hash);
+				const source = lookup(hash);
+				if (!source) continue;
 				if (!uploaded.has(hash)) {
-					const source = lookup(hash);
-					if (!source) continue;
 					ops += kittyTransmit(id, source.pngBase64);
 					uploaded.add(hash);
 				}
-				ops += kittyPlace(id, p, originRow);
+				ops += kittyPlace(id, p, originRow, kittyPixels(source) ?? undefined);
 				placed.set(hash, p);
 			}
 			return bracket(ops);

@@ -159,6 +159,41 @@ export function remoteInferenceError(payload: {
 	);
 }
 
+/** Executor-side message for an inference stream stopped by executor shutdown (#510). */
+const EXECUTOR_SHUTDOWN_ERROR = "executor shutting down";
+/** Executor-side prefix when the target host has no local backend for the model (#511). */
+const MODEL_NOT_AVAILABLE_PREFIX = "Model not available on this host";
+
+/**
+ * Remote errors that say nothing about the request itself, only about the host
+ * that received it, so another eligible host may serve the same request:
+ *   - the executor shut down mid-stream (`executor shutting down`, #510);
+ *   - the host has no local backend for the model right now (#511), e.g. a
+ *     reload window; older executors flag this `retriable: false`, so it is
+ *     matched by message;
+ *   - any other executor-retriable error carrying no provider metadata
+ *     (transport-level failures such as unresolved context segments).
+ * Provider errors (typed status/provider metadata) stay terminal so rate-limit
+ * classification and auto-parking see them on the error channel unchanged.
+ */
+const hostFailoverErrors = new WeakSet<Error>();
+
+function isHostScopedRemoteError(payload: {
+	error: string;
+	retriable: boolean;
+	provider?: string;
+	status_code?: number;
+}): boolean {
+	if (payload.error === EXECUTOR_SHUTDOWN_ERROR) return true;
+	if (payload.error.startsWith(MODEL_NOT_AVAILABLE_PREFIX)) return true;
+	return payload.retriable && payload.provider === undefined && payload.status_code === undefined;
+}
+
+/** True when a host attempt's error may advance failover to the next host. */
+function isRelayHostFailoverError(err: unknown): boolean {
+	return err instanceof Error && hostFailoverErrors.has(err);
+}
+
 /** Re-export a claimed trace_data payload; unparseable payloads are retired unexported. */
 function reExportTracePayload(deps: RelayStreamDeps, payload: string, kind: string): void {
 	const spanResult = parseJsonUntyped(payload, kind);
@@ -282,9 +317,12 @@ function createStreamReducer(
 			// The error is delivered downstream as a thrown Error in mergeMap; settle
 			// only after that emission (queued into settlesToRun, run post-emission).
 			next.settlesToRun.push(errorEntry.settle);
-			next.error = !errResult.ok
-				? new Error(`Remote inference error: ${errorEntry.payload}`)
-				: remoteInferenceError(errResult.value);
+			if (!errResult.ok) {
+				next.error = new Error(`Remote inference error: ${errorEntry.payload}`);
+			} else {
+				next.error = remoteInferenceError(errResult.value);
+				if (isHostScopedRemoteError(errResult.value)) hostFailoverErrors.add(next.error);
+			}
 			return next;
 		}
 
@@ -437,10 +475,15 @@ export function createRelayStream$(
 	/**
 	 * One attempt against one host. Dispatch happens on subscribe (the caller
 	 * wraps this in defer()), so a host is only contacted once every earlier host
-	 * has timed out. A TimeoutError stays on the error channel: it is the only
-	 * signal that advances failover. Completion means the host succeeded.
+	 * has failed over. A TimeoutError — or a host-scoped remote error before any
+	 * chunk reached downstream — stays on the error channel and advances failover.
+	 * Completion means the host succeeded. `attempt.delivered` records whether
+	 * this host already emitted a model chunk downstream (no safe retry after).
 	 */
-	const attemptHost = (host: EligibleHost): Observable<StreamChunk> => {
+	const attemptHost = (
+		host: EligibleHost,
+		attempt: { delivered: boolean },
+	): Observable<StreamChunk> => {
 		const streamId = randomUUID();
 		const serializedPayload = JSON.stringify(payloadForHost(payload, host));
 		const traceContext = injectTraceContext();
@@ -522,7 +565,7 @@ export function createRelayStream$(
 			error: null,
 		};
 
-		const pollInterval$ = interval(pollIntervalMs, options?.scheduler);
+		const pollInterval$ = timer(0, pollIntervalMs, options?.scheduler);
 		const inboxEvents$ = fromEventBus(deps.eventBus, "relay:inbox").pipe(
 			filter((event) => (event as Record<string, unknown>).stream_id === streamId),
 		);
@@ -582,6 +625,9 @@ export function createRelayStream$(
 			// by the first real model chunk; on expiry the TimeoutError fails this
 			// host over to the next eligible one (#223).
 			filter((value): value is StreamChunk => value !== RELAY_ACTIVITY),
+			tap(() => {
+				attempt.delivered = true;
+			}),
 			timeout({ first: firstTokenTimeoutMs }),
 			finalize(() => {
 				if (!hostSucceeded) {
@@ -611,26 +657,43 @@ export function createRelayStream$(
 	};
 
 	// Fold the hosts right-to-left into one lazy chain: each host's attempt falls
-	// through to `next$` only on TimeoutError. Completion short-circuits every
-	// later host (its defer() is never subscribed) and any other error propagates
-	// untouched (#494). The seed is the all-hosts-timed-out error, so an empty
-	// host list fails immediately.
+	// through to `next$` on TimeoutError, or on a host-scoped remote error
+	// (executor shutdown, model not available on that host, transport-retriable)
+	// raised before any chunk reached downstream (#510/#511). Completion
+	// short-circuits every later host (its defer() is never subscribed) and any
+	// other error propagates untouched (#494). A host-scoped error on the LAST
+	// host surfaces as itself rather than as a timeout. The seed is the
+	// all-hosts-timed-out error, so an empty host list fails immediately.
 	const exhausted$ = throwError(
 		() =>
 			new Error(`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`),
 	);
 	const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
 		(next$, host, hostIndex) =>
-			defer(() => attemptHost(host)).pipe(
-				catchError((err) => {
-					if (!(err instanceof TimeoutError)) throw err;
-					deps.logger.warn("RELAY_STREAM: timeout, failing over", {
-						host: host.host_name,
-						nextHostAvailable: hostIndex + 1 < eligibleHosts.length,
-					});
-					return next$;
-				}),
-			),
+			defer(() => {
+				const attempt = { delivered: false };
+				return attemptHost(host, attempt).pipe(
+					catchError((err) => {
+						const nextHostAvailable = hostIndex + 1 < eligibleHosts.length;
+						if (err instanceof TimeoutError) {
+							deps.logger.warn("RELAY_STREAM: timeout, failing over", {
+								host: host.host_name,
+								nextHostAvailable,
+							});
+							return next$;
+						}
+						if (!isRelayHostFailoverError(err) || attempt.delivered || !nextHostAvailable) {
+							throw err;
+						}
+						deps.logger.warn("RELAY_STREAM: host-scoped error, failing over", {
+							host: host.host_name,
+							error: err instanceof Error ? err.message : String(err),
+							nextHostAvailable,
+						});
+						return next$;
+					}),
+				);
+			}),
 		exhausted$,
 	);
 

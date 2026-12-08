@@ -44,10 +44,38 @@ describe("TopBar", () => {
 	it("omits the advisory badge when the count is zero", async () => {
 		const { target } = await mountTopBar("#/", 0);
 		expect(target.querySelector(".count")).toBeNull();
-		// All eight nav labels still render.
-		expect(target.textContent).toContain("System Map");
-		expect(target.textContent).toContain("Metrics");
-		expect(target.textContent).toContain("Persona");
+	});
+
+	it("renders exactly the seven consolidated tabs in route order", async () => {
+		const { target } = await mountTopBar("#/", 0);
+		const links = Array.from(target.querySelectorAll("a.nav-btn"));
+		expect(links.map((a) => a.getAttribute("href"))).toEqual([
+			"#/",
+			"#/timetable",
+			"#/network",
+			"#/interchanges",
+			"#/advisories",
+			"#/operations",
+			"#/depot",
+		]);
+		expect(links.map((a) => a.querySelector(".route")?.textContent)).toEqual([
+			"01",
+			"02",
+			"03",
+			"04",
+			"05",
+			"06",
+			"07",
+		]);
+		expect(links.map((a) => a.querySelector(".label")?.textContent)).toEqual([
+			"System Map",
+			"Timetable",
+			"Network",
+			"Interchanges",
+			"Advisories",
+			"Operations",
+			"Depot",
+		]);
 	});
 
 	it("marks the home tab active at the root hash", async () => {
@@ -56,8 +84,20 @@ describe("TopBar", () => {
 		const home = links.find((a) => a.getAttribute("href") === "#/");
 		expect(home?.classList.contains("active")).toBe(true);
 		// A non-root tab is not active.
-		const metrics = links.find((a) => a.getAttribute("href") === "#/metrics");
-		expect(metrics?.classList.contains("active")).toBe(false);
+		const ops = links.find((a) => a.getAttribute("href") === "#/operations");
+		expect(ops?.classList.contains("active")).toBe(false);
+	});
+
+	it("keeps System Map active while a line is open", async () => {
+		const { target } = await mountTopBar("#/line/abc?from=/timetable", 0);
+		const active = Array.from(target.querySelectorAll("a.nav-btn.active"));
+		expect(active.map((a) => a.getAttribute("href"))).toEqual(["#/"]);
+	});
+
+	it("marks a sub-section route active on its parent tab", async () => {
+		const { target } = await mountTopBar("#/depot/skills", 0);
+		const active = Array.from(target.querySelectorAll("a.nav-btn.active"));
+		expect(active.map((a) => a.getAttribute("href"))).toEqual(["#/depot"]);
 	});
 
 	it("marks a nested route active via prefix match", async () => {

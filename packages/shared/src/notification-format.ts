@@ -30,9 +30,23 @@ const INTROSPECT_PATTERN =
 const TASK_COMPLETE_PATTERN = /^\[notification\] Task ".*" completed\./s;
 const ADVISORY_PATTERN = /^\[notification\] New advisory:/;
 const GENERIC_PATTERN = /^\[notification\](?:\s+|$)/;
+/**
+ * Opening line of an MCP OAuth wake (`formatWakeText` in `@bound/agent`):
+ * `Authorization for MCP server "<name>" resolved|failed (challenge <id>)[: <reason>].`
+ */
+const MCP_AUTH_PATTERN =
+	/^Authorization for MCP server "(.*?)" (resolved|failed) \(challenge [^)]*\)(?::\s*(.*?))?\.?$/;
+
+/** Wake event type for MCP OAuth challenge settlement (see `wakeWaitersForChallenge`). */
+export const MCP_AUTH_RESOLUTION_EVENT = "mcp_auth_resolution";
 
 export type NotificationVariant =
-	"proactive" | "introspect" | "task_complete" | "advisory_created" | "generic";
+	| "proactive"
+	| "introspect"
+	| "task_complete"
+	| "advisory_created"
+	| "mcp_auth_resolution"
+	| "generic";
 
 export interface ParsedNotification {
 	variant: NotificationVariant;
@@ -79,5 +93,56 @@ export function parseNotificationMessage(content: string): ParsedNotification | 
 	if (ADVISORY_PATTERN.test(content)) {
 		return { variant: "advisory_created", title: "Notification", subtitle: "advisory", body };
 	}
+	const mcpAuth = parseMcpAuthBody(body);
+	if (mcpAuth) return mcpAuth;
 	return { variant: "generic", title: "Notification", body };
+}
+
+/**
+ * Recognize an MCP OAuth wake body — either the readable wake text, or a
+ * legacy row whose body is the raw JSON wake payload (`{"event_type":
+ * "mcp_auth_resolution","text":…}`) persisted before the formatter knew the
+ * shape. The card keeps only the operator-facing lines: the outcome line and,
+ * on failure, the grant-state line. The rest of the wake text is guidance for
+ * the model.
+ */
+function parseMcpAuthBody(body: string): ParsedNotification | null {
+	let text = body;
+	if (body.startsWith("{")) {
+		let payload: unknown;
+		try {
+			payload = JSON.parse(body);
+		} catch {
+			return null;
+		}
+		if (typeof payload !== "object" || payload === null) return null;
+		const record = payload as Record<string, unknown>;
+		if ((record.type ?? record.event_type) !== MCP_AUTH_RESOLUTION_EVENT) return null;
+		text = typeof record.text === "string" ? record.text.trim() : "";
+		if (!MCP_AUTH_PATTERN.test(text.split("\n")[0] ?? "")) {
+			return {
+				variant: "mcp_auth_resolution",
+				title: "Notification",
+				subtitle: "MCP authorization",
+				body: text,
+			};
+		}
+	}
+	const lines = text.split("\n");
+	const match = MCP_AUTH_PATTERN.exec(lines[0] ?? "");
+	if (!match) return null;
+	const [, server, status, reason] = match;
+	const readable =
+		status === "resolved"
+			? `Authorization for MCP server "${server}" resolved.`
+			: [
+					`Authorization for MCP server "${server}" failed${reason ? `: ${reason}` : ""}.`,
+					...(lines[1] ? [lines[1].trim()] : []),
+				].join("\n");
+	return {
+		variant: "mcp_auth_resolution",
+		title: "Notification",
+		subtitle: `MCP authorization ${status}`,
+		body: readable,
+	};
 }

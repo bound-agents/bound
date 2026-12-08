@@ -780,6 +780,23 @@ describe("MessageBlock", () => {
 			expect(generic).not.toContain("[notification]");
 		});
 
+		it("renders MCP authorization wakes, including legacy JSON rows, readably (#528)", async () => {
+			const text =
+				'Authorization for MCP server "gh" failed (challenge c1): invalid_grant.\nThe server remains unauthenticated — no grant was obtained.\nThe demand cannot be met as raised.';
+			for (const content of [
+				`[notification] ${text}`,
+				`[notification] ${JSON.stringify({ event_type: "mcp_auth_resolution", text })}`,
+			]) {
+				const frame = await renderDev(content);
+				expect(frame).toContain("◆ notification");
+				expect(frame).toContain("MCP authorization failed");
+				expect(frame).toContain("invalid_grant");
+				expect(frame).toContain("no grant was obtained");
+				expect(frame).not.toContain("event_type");
+				expect(frame).not.toContain("demand cannot be met");
+			}
+		});
+
 		it("keeps notification rows inside the stripe width", async () => {
 			const frame = await renderDev(`${PROACTIVE} ${"word ".repeat(60)}`, 40);
 			const lines = frame.split("\n").filter((l) => l.trim().length > 0);

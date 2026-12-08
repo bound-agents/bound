@@ -35,6 +35,13 @@
 	--bound-warn: #c37a0f;
 	--bound-ok: #2e7d47;
 	--bound-err: #b82817;
+
+	/* Line identity palette (mirrors the web UI signage tokens) */
+	--bound-line-m: #c8331c;
+	--bound-line-t: #1e7fa8;
+	--bound-line-c: #2e7d47;
+	--bound-line-y: #a8885a;
+	--bound-line-n: #0e8e83;
 }
 
 /* ── Starlight variable overrides (light mode = the only mode) ── */

@@ -74,6 +74,7 @@ import type {
 	RouteHealthSnapshot,
 	StatusForwardPayload,
 	SyncConfig,
+	TypedEventEmitter,
 } from "@bound/shared";
 import {
 	BOUND_NAMESPACE,
@@ -311,6 +312,8 @@ export interface ResolveDelegationMessageIdParams {
 	threadId: string;
 	claimed: DispatchEntry[];
 	logger?: Logger;
+	/** When given, each injected notification row is broadcast to live WS clients. */
+	eventBus?: TypedEventEmitter;
 }
 
 export interface ResolveDelegationMessageIdResult {
@@ -344,7 +347,7 @@ export interface ResolveDelegationMessageIdResult {
 export function resolveDelegationMessageId(
 	params: ResolveDelegationMessageIdParams,
 ): ResolveDelegationMessageIdResult {
-	const { db, siteId, hostName, threadId, claimed, logger } = params;
+	const { db, siteId, hostName, threadId, claimed, logger, eventBus } = params;
 	const insertedMessageIds: string[] = [];
 	let firstRealMessageId: string | undefined;
 
@@ -352,7 +355,14 @@ export function resolveDelegationMessageId(
 		if (entry.event_type === "notification" && entry.event_payload) {
 			try {
 				// Invariant #19: injected system-generated context uses role='developer'.
-				const messageId = injectNotificationMessage(db, siteId, hostName, threadId, entry);
+				const messageId = injectNotificationMessage(
+					db,
+					siteId,
+					hostName,
+					threadId,
+					entry,
+					eventBus,
+				);
 				if (messageId) insertedMessageIds.push(messageId);
 			} catch (err) {
 				logger?.error("[notify] Failed to inject notification message", {
@@ -1021,6 +1031,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							threadId: thread_id,
 							claimed,
 							logger: appContext.logger,
+							eventBus: appContext.eventBus,
 						});
 
 						const taskBinding = findLatestTaskSettingsForThread(appContext.db, thread_id);

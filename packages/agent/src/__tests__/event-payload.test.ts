@@ -497,4 +497,98 @@ describe("buildEventWakeupContent", () => {
 			result.content.indexOf("durable-late"),
 		);
 	});
+
+	describe("#506 connector image attachments", () => {
+		const PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]).toString(
+			"base64",
+		);
+
+		function connectorTask(): Task {
+			return makeTask({ trigger_spec: "connector:discord:message.received" });
+		}
+
+		test("lifts file_ref image attachments into ContentBlocks and keeps text light", () => {
+			const task = connectorTask();
+			const fileId = randomUUID();
+			insertDurableIntake(
+				task.thread_id as string,
+				JSON.stringify([
+					{
+						content: "look at this",
+						attachments: [
+							{
+								type: "image",
+								filename: "cat.png",
+								source: { type: "file_ref", file_id: fileId, media_type: "image/png" },
+							},
+						],
+					},
+				]),
+				"2026-01-01T00:00:00.000Z",
+				"connector_intake",
+			);
+
+			const result = buildEventWakeupContent(db, task, siteId);
+			expect(result.images).toEqual([
+				{
+					type: "image",
+					source: { type: "file_ref", file_id: fileId, media_type: "image/png" },
+					description: "cat.png",
+				},
+			]);
+			expect(result.content).toContain(fileId);
+			expect(result.content).toContain("look at this");
+			expect(result.content).not.toContain('"source"');
+		});
+
+		test("persists legacy inline base64 images to files and strips base64 from the text", () => {
+			const task = connectorTask();
+			insertDurableIntake(
+				task.thread_id as string,
+				JSON.stringify([
+					{
+						content: "legacy",
+						target_message: {
+							attachments: [
+								{
+									type: "image",
+									source: { type: "base64", media_type: "image/png", data: PNG_B64 },
+								},
+							],
+						},
+					},
+				]),
+				"2026-01-01T00:00:00.000Z",
+				"connector_intake",
+			);
+
+			const result = buildEventWakeupContent(db, task, siteId);
+			expect(result.content).not.toContain(PNG_B64);
+			expect(result.images.length).toBe(1);
+			const block = result.images[0] as {
+				type: string;
+				source: { type: string; file_id: string; media_type: string };
+			};
+			expect(block.source.type).toBe("file_ref");
+			expect(block.source.media_type).toBe("image/png");
+			const row = db
+				.query("SELECT content, is_binary FROM files WHERE id = ?")
+				.get(block.source.file_id) as { content: string; is_binary: number } | null;
+			expect(row?.content).toBe(PNG_B64);
+			expect(row?.is_binary).toBe(1);
+		});
+
+		test("imageless connector events and webhooks report no images", () => {
+			const task = connectorTask();
+			insertDurableIntake(
+				task.thread_id as string,
+				JSON.stringify([{ content: "hi", attachments: [] }]),
+				"2026-01-01T00:00:00.000Z",
+				"connector_intake",
+			);
+			const result = buildEventWakeupContent(db, task, siteId);
+			expect(result.images).toEqual([]);
+			expect(result.content).toContain('"content":"hi"');
+		});
+	});
 });

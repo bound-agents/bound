@@ -110,6 +110,28 @@ import {
 } from "./relay-router.js";
 import { resolveTurnCost } from "./turn-pricing.js";
 
+/**
+ * Abort reason `RelayProcessor.stop()` hands each in-flight inference stream.
+ * It separates executor shutdown from a requester cancel row (#510): shutdown
+ * says nothing about the request, so the requester may fail it over.
+ */
+class ExecutorShutdownError extends Error {
+	constructor() {
+		super("executor shutting down");
+		this.name = "ExecutorShutdownError";
+	}
+}
+
+/** Relay error message for an inference stream stopped by executor shutdown. */
+const EXECUTOR_SHUTDOWN_ERROR = "executor shutting down";
+
+/** The relay error payload for an aborted inference stream, keyed on why it aborted. */
+function abortedStreamError(controller: AbortController): { error: string; retriable: boolean } {
+	return controller.signal.reason instanceof ExecutorShutdownError
+		? { error: EXECUTOR_SHUTDOWN_ERROR, retriable: true }
+		: { error: "cancelled by requester", retriable: false };
+}
+
 /** Parse a serialized relay carrier without trusting its shape. */
 function parseTraceCarrier(raw: string | null | undefined): Record<string, string> | null {
 	if (!raw) return null;
@@ -665,8 +687,11 @@ export class RelayProcessor {
 				// stream_chunk rows after the caller tears the processor down. A
 				// never-completing stream (e.g. a backend that blocks until cancelled)
 				// would otherwise keep writing to a DB the owner is about to close.
+				// The abort reason marks this as executor shutdown, not a requester
+				// cancel: the stream reports a retriable `executor shutting down`
+				// error so the requester fails over instead of ending the turn (#510).
 				for (const controller of this.activeInferenceStreams.values()) {
-					controller.abort();
+					controller.abort(new ExecutorShutdownError());
 				}
 			},
 		};
@@ -2876,12 +2901,9 @@ export class RelayProcessor {
 			}
 
 			if (abortController.signal.aborted) {
-				// AC3.4: Write error response indicating cancellation
-				this.writeResponse(
-					entry,
-					"error",
-					JSON.stringify({ error: "cancelled by requester", retriable: false }),
-				);
+				// AC3.4: Write error response indicating cancellation — or, when the
+				// executor itself is stopping, a retriable shutdown error (#510).
+				this.writeResponse(entry, "error", JSON.stringify(abortedStreamError(abortController)));
 			} else {
 				// Normal completion — final flush as stream_end (AC3.3)
 				flush(true);
@@ -2943,10 +2965,17 @@ export class RelayProcessor {
 				error: err instanceof Error ? err.message : String(err),
 				statusCode: err instanceof LLMError ? err.statusCode : undefined,
 			});
+			// A backend that honours the abort signal throws instead of returning;
+			// executor shutdown still reports the retriable shutdown error (#510).
+			const isShutdown = abortController.signal.reason instanceof ExecutorShutdownError;
 			this.writeResponse(
 				entry,
 				"error",
-				JSON.stringify({ error: String(err), retriable: true, ...llmErrorRelayMetadata(err) }),
+				JSON.stringify(
+					isShutdown
+						? abortedStreamError(abortController)
+						: { error: String(err), retriable: true, ...llmErrorRelayMetadata(err) },
+				),
 			);
 			try {
 				recordRelayCycle(this.db, {

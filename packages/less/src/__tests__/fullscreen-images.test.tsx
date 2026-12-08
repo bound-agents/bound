@@ -179,12 +179,38 @@ describe("visible placements (#400)", () => {
 		]);
 	});
 
-	it("skips images scrolled above, below, or straddling the edge", () => {
-		expect(visibleImagePlacements(linesWithImage(5), 6, 10, lookup)).toEqual([]);
+	it("skips images scrolled fully above or below the window", () => {
+		// Lines 5..7 end before the window starts at 8.
+		expect(visibleImagePlacements(linesWithImage(5), 8, 10, lookup)).toEqual([]);
 		expect(visibleImagePlacements(linesWithImage(15), 0, 10, lookup)).toEqual([]);
-		// Starts on the last-but-one row: 3 rows don't fit.
-		expect(visibleImagePlacements(linesWithImage(8), 0, 10, lookup)).toEqual([]);
-		expect(visibleImagePlacements(linesWithImage(7), 0, 10, lookup)).toHaveLength(1);
+		expect(visibleImagePlacements(linesWithImage(7), 0, 10, lookup)).toEqual([
+			{ hash: HASH, row: 7, col: 2, rows: 3, cols: 6 },
+		]);
+	});
+
+	it("crops an image clipped by the bottom edge to its visible rows (#509)", () => {
+		// Starts on row 8 of a 10-row window: rows 8 and 9 show.
+		expect(visibleImagePlacements(linesWithImage(8), 0, 10, lookup)).toEqual([
+			{ hash: HASH, row: 8, col: 2, rows: 2, cols: 6, crop: { top: 0, fullRows: 3 } },
+		]);
+	});
+
+	it("crops an image clipped by the top edge, even though its first line is above (#509)", () => {
+		// Image on lines 5..7; the window starts at 6, so its top row is hidden.
+		expect(visibleImagePlacements(linesWithImage(5), 6, 10, lookup)).toEqual([
+			{ hash: HASH, row: 0, col: 2, rows: 2, cols: 6, crop: { top: 1, fullRows: 3 } },
+		]);
+	});
+
+	it("crops an image clipped by both edges to the middle slice (#509)", () => {
+		const tall: FullscreenImageLookup = (hash) =>
+			hash === HASH
+				? { protocol: "kitty", pngBase64: "PNGDATA", byteLength: 5, rows: 10, cols: 6 }
+				: undefined;
+		// Image on lines 2..11; window rows 5..8.
+		expect(visibleImagePlacements(linesWithImage(2), 5, 4, tall)).toEqual([
+			{ hash: HASH, row: 0, col: 2, rows: 4, cols: 6, crop: { top: 3, fullRows: 10 } },
+		]);
 	});
 
 	it("skips hashes the lookup cannot serve", () => {

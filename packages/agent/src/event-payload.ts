@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { claimDurableWorkByIds, listPendingIntakeDurableWorkForRef } from "@bound/core";
+import type { ContentBlock } from "@bound/llm";
 import type { Task } from "@bound/shared";
 import { escapeXmlAttr } from "@bound/shared";
+import { persistBinaryResource } from "./tool-result-images";
 
 interface DurableWakeupClaim {
 	/** The durable_work row id that was claimed for this wakeup. */
@@ -24,6 +26,15 @@ export interface EventWakeupContent {
 	 * back to the task's static payload (or a generic default).
 	 */
 	content: string;
+	/**
+	 * #506: image attachments carried by folded connector events, as
+	 * `file_ref` image ContentBlocks (bytes live in the `files` table). The
+	 * caller persists them alongside the text so Stage 5b substitution can
+	 * hydrate them for vision-capable models. `content` never carries their
+	 * base64 — each image is referenced there by `file_id` only. Empty when no
+	 * folded event carried an image.
+	 */
+	images: ContentBlock[];
 	/**
 	 * durable_work rows claimed (pending -> processing) for this wakeup, each
 	 * with its own fence token. The caller acknowledges these (-> consumed)
@@ -120,6 +131,70 @@ function renderAdvisoryEventBody(rawPayload: string): string {
 }
 
 /**
+ * #506: lift image attachments out of a `connector_intake` payload into
+ * `file_ref` image ContentBlocks (appended to `images`), replacing each image
+ * block in the JSON text with a light `{ type: "image", file_id, media_type,
+ * attachment_index }` reference. The registry already persists connector
+ * images to `files` before intake; a legacy row that still carries inline
+ * base64 is persisted here so no base64 survives into `messages.content`.
+ * A payload that is not JSON, or carries no images, is returned verbatim.
+ */
+function extractConnectorImages(
+	db: Database,
+	siteId: string,
+	rawPayload: string,
+	images: ContentBlock[],
+): string {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawPayload);
+	} catch {
+		return rawPayload;
+	}
+	let changed = false;
+	const walk = (value: unknown): unknown => {
+		if (Array.isArray(value)) return value.map(walk);
+		if (value === null || typeof value !== "object") return value;
+		const obj = value as Record<string, unknown>;
+		const source = obj.source as
+			{ type?: unknown; file_id?: unknown; data?: unknown; media_type?: unknown } | undefined;
+		if (obj.type === "image" && source && typeof source === "object") {
+			let fileId: string | null = null;
+			if (source.type === "file_ref" && typeof source.file_id === "string") {
+				fileId = source.file_id;
+			} else if (source.type === "base64" && typeof source.data === "string" && source.data) {
+				fileId = persistBinaryResource(db, siteId, source.data);
+			}
+			if (fileId) {
+				changed = true;
+				const mediaType =
+					typeof source.media_type === "string"
+						? (source.media_type as "image/jpeg" | "image/png" | "image/gif" | "image/webp")
+						: undefined;
+				const filename = typeof obj.filename === "string" ? obj.filename : undefined;
+				images.push({
+					type: "image",
+					source: { type: "file_ref", file_id: fileId, media_type: mediaType },
+					...(filename ? { description: filename } : {}),
+				} as ContentBlock);
+				return {
+					type: "image",
+					file_id: fileId,
+					media_type: mediaType,
+					...(filename ? { filename } : {}),
+					attachment_index: images.length,
+				};
+			}
+		}
+		const out: Record<string, unknown> = {};
+		for (const [key, child] of Object.entries(obj)) out[key] = walk(child);
+		return out;
+	};
+	const rewritten = walk(parsed);
+	return changed ? JSON.stringify(rewritten) : rawPayload;
+}
+
+/**
  * Builds wakeup content for an event task, folding in the pending passive-intake
  * durable_work rows for the task's thread. Producers (the webhook handler and
  * the connector/RSS pollers) write intake rows keyed by `ref_id = thread_id`
@@ -147,7 +222,7 @@ export function buildEventWakeupContent(
 	const fallback = task.payload ?? DEFAULT_FALLBACK;
 
 	if (task.type !== "event" || !task.thread_id) {
-		return { content: fallback, durableClaims: [] };
+		return { content: fallback, durableClaims: [], images: [] };
 	}
 	const threadId = task.thread_id;
 
@@ -167,7 +242,7 @@ export function buildEventWakeupContent(
 	}
 
 	if (merged.length === 0) {
-		return { content: fallback, durableClaims: [] };
+		return { content: fallback, durableClaims: [], images: [] };
 	}
 
 	// Oldest-first by received time.
@@ -189,7 +264,7 @@ export function buildEventWakeupContent(
 	const folded = merged.filter((entry) => claimTokenById.has(entry.durableId));
 
 	if (folded.length === 0) {
-		return { content: fallback, durableClaims: [] };
+		return { content: fallback, durableClaims: [], images: [] };
 	}
 
 	const triggerSpec = task.trigger_spec || "(unspecified)";
@@ -208,6 +283,7 @@ export function buildEventWakeupContent(
 	// it's the #177-inlined webhook payload (typically JSON), meant to read
 	// directly, and escaping it would resurrect the double-escape noise #177
 	// removed. The body is a function of the row, so the wakeup stays stable.
+	const images: ContentBlock[] = [];
 	const eventNodes = folded
 		.map((entry, i) => {
 			const attrs = [
@@ -219,7 +295,9 @@ export function buildEventWakeupContent(
 			const body =
 				entry.kind === "advisory_event"
 					? renderAdvisoryEventBody(entry.payload)
-					: inlineWebhookEnvelopeBody(entry.payload);
+					: entry.kind === "connector_intake"
+						? extractConnectorImages(db, targetSiteId, entry.payload, images)
+						: inlineWebhookEnvelopeBody(entry.payload);
 			return `<event ${attrs}>\n${body}\n</event>`;
 		})
 		.join("\n");
@@ -236,5 +314,6 @@ export function buildEventWakeupContent(
 	return {
 		content: `${envelope}${standing}`,
 		durableClaims,
+		images,
 	};
 }

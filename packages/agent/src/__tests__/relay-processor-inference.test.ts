@@ -2082,6 +2082,134 @@ describe("RelayProcessor - executeInference", () => {
 		expect(streamEnds.n).toBe(0);
 	});
 
+	it("#510: stop() aborts an in-flight stream with a retriable executor-shutdown error, not a requester cancel", async () => {
+		// A backend that honours the abort signal: it yields one chunk, then parks
+		// until aborted and throws the signal's reason (as real drivers do).
+		const backend: LLMBackend = {
+			async *chat(params: ChatParams) {
+				yield { type: "text" as const, content: "chunk1" };
+				await new Promise<never>((_, reject) => {
+					const signal = params.signal;
+					if (signal?.aborted) reject(signal.reason);
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			},
+			capabilities: () => new MockBackend().capabilities(),
+		};
+		const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
+		const processor = new RelayProcessor(
+			db,
+			"target-site",
+			new Map(),
+			router,
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const streamId = randomUUID();
+		const inferenceId = randomUUID();
+		insertDurableInference({
+			id: inferenceId,
+			streamId,
+			payload: JSON.stringify({
+				threadId: "thread-510",
+				model: "test-model",
+				segments: [{ kind: "inline" as const, message: { role: "user", content: "Hi" } }],
+				nowMs: 0,
+				timeout_ms: 5000,
+			}),
+		});
+
+		const handle = processor.start(10);
+		await waitFor(() => getDurableWork(db, inferenceId)?.claim_state === "consumed", {
+			message: "#510: inference entry not dispatched",
+		});
+		// Give the stream a moment to register its AbortController and park.
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		handle.stop();
+
+		await waitFor(
+			() =>
+				(
+					db
+						.query("SELECT COUNT(*) as n FROM durable_work WHERE kind = 'error' AND ref_id = ?")
+						.get(inferenceId) as { n: number } | null
+				)?.n > 0,
+			{ message: "#510: shutdown error not written after stop()" },
+		);
+		const errors = db
+			.query("SELECT * FROM durable_work WHERE kind = 'error' AND ref_id = ?")
+			.all(inferenceId) as DurableRow[];
+		expect(errors.length).toBe(1);
+		const payload = JSON.parse(errors[0].payload);
+		expect(payload.error).toBe("executor shutting down");
+		expect(payload.retriable).toBe(true);
+		expect(payload.error).not.toContain("cancelled by requester");
+	});
+
+	it("#510: a requester cancel row still writes a non-retriable 'cancelled by requester' error", async () => {
+		const mockBackend = new MockBackend();
+		mockBackend.pushResponse(async function* () {
+			yield { type: "text" as const, content: "chunk1" };
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			yield { type: "text" as const, content: "chunk2" };
+		});
+		const router = new ModelRouter(new Map([["test-model", mockBackend]]), "test-model");
+		const processor = new RelayProcessor(
+			db,
+			"target-site",
+			new Map(),
+			router,
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const streamId = randomUUID();
+		const inferenceId = randomUUID();
+		insertDurableInference({
+			id: inferenceId,
+			streamId,
+			payload: JSON.stringify({
+				threadId: "thread-510b",
+				model: "test-model",
+				segments: [{ kind: "inline" as const, message: { role: "user", content: "Hi" } }],
+				nowMs: 0,
+				timeout_ms: 5000,
+			}),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => getDurableWork(db, inferenceId)?.claim_state === "consumed", {
+			message: "#510: inference entry not dispatched",
+		});
+		const now = new Date();
+		const cancelRowId = randomUUID();
+		insertDurableWork(db, {
+			id: cancelRowId,
+			target_site_id: "target-site",
+			kind: "cancel",
+			payload: JSON.stringify({}),
+			idempotency_key: `cancel:${cancelRowId}`,
+			ref_id: inferenceId,
+			source_site: "requester-site",
+			expires_at: new Date(now.getTime() + 60000).toISOString(),
+			received_at: now.toISOString(),
+		});
+		await waitFor(
+			() =>
+				(
+					db
+						.query("SELECT COUNT(*) as n FROM durable_work WHERE kind = 'error' AND ref_id = ?")
+						.get(inferenceId) as { n: number } | null
+				)?.n > 0,
+			{ message: "#510: cancel error not written" },
+		);
+		handle.stop();
+		const errors = db
+			.query("SELECT * FROM durable_work WHERE kind = 'error' AND ref_id = ?")
+			.all(inferenceId) as DurableRow[];
+		const payload = JSON.parse(errors[0].payload);
+		expect(payload.error).toBe("cancelled by requester");
+		expect(payload.retriable).toBe(false);
+	});
+
 	it("resolves a relayed logical-model hint to a local expanded backend id and applies its router config", async () => {
 		const mockBackend = new MockBackend();
 		mockBackend.setTextResponse("expanded-ok");

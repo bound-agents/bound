@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { lineRoute, parseLineRoute } from "../lib/route-utils";
+import { isUnderRoute, lineRoute, parseLineRoute, routeSection } from "../lib/route-utils";
 
 describe("lineRoute", () => {
 	it("returns the correct route for a thread id", () => {
@@ -29,5 +29,31 @@ describe("parseLineRoute", () => {
 		const result = parseLineRoute("/line/abc123?from=");
 		expect(result.threadId).toBe("abc123");
 		expect(result.from).toBeUndefined();
+	});
+});
+
+describe("routeSection", () => {
+	const SECTIONS = ["persona", "skills", "files"] as const;
+
+	it("returns the default section for the bare base route", () => {
+		expect(routeSection("/depot", "/depot", SECTIONS)).toBe("persona");
+	});
+
+	it("returns the matching sub-section", () => {
+		expect(routeSection("/depot/files", "/depot", SECTIONS)).toBe("files");
+		expect(routeSection("/depot/skills?x=1", "/depot", SECTIONS)).toBe("skills");
+	});
+
+	it("falls back to the default for an unknown segment", () => {
+		expect(routeSection("/depot/nope", "/depot", SECTIONS)).toBe("persona");
+	});
+});
+
+describe("isUnderRoute", () => {
+	it("matches the base and nested paths but not sibling prefixes", () => {
+		expect(isUnderRoute("/network", "/network")).toBe(true);
+		expect(isUnderRoute("/network/models", "/network")).toBe(true);
+		expect(isUnderRoute("/network?x=1", "/network")).toBe(true);
+		expect(isUnderRoute("/networking", "/network")).toBe(false);
 	});
 });

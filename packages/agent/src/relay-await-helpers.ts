@@ -5,6 +5,8 @@ import {
 	readDurableResponseByRefId,
 } from "@bound/core";
 import { parseJsonSafe, resultPayloadSchema } from "@bound/shared";
+import { firstValueFrom, TimeoutError } from "rxjs";
+import { pollUntil$ } from "./rx-utils";
 
 /**
  * The winning scalar response for one awaiting request, adapted to a common
@@ -78,16 +80,23 @@ export async function awaitPlatformRequestResponse(
 	options: { deadline: number; targetSiteId: string; pollIntervalMs?: number },
 ): Promise<unknown> {
 	const pollIntervalMs = options.pollIntervalMs ?? 200;
-	while (Date.now() < options.deadline) {
+	const timeoutError = () =>
+		new Error(`Timeout waiting for platform_request response from ${options.targetSiteId}`);
+	const timeoutMs = options.deadline - Date.now();
+	if (timeoutMs <= 0) throw timeoutError();
+	const read = (): ScalarResponseOutcome | null => {
 		const entry = readDurableResponseEntry(deps.db, refId, deps.siteId);
-		if (entry) {
-			const outcome = settleScalarResponse(entry);
-			if (!outcome.ok) throw outcome.error;
-			return outcome.value;
-		}
-		await new Promise((r) => setTimeout(r, pollIntervalMs));
+		return entry ? settleScalarResponse(entry) : null;
+	};
+	let outcome: ScalarResponseOutcome;
+	try {
+		outcome = await firstValueFrom(pollUntil$(read, { pollIntervalMs, timeoutMs }));
+	} catch (error) {
+		if (error instanceof TimeoutError) throw timeoutError();
+		throw error;
 	}
-	throw new Error(`Timeout waiting for platform_request response from ${options.targetSiteId}`);
+	if (!outcome.ok) throw outcome.error;
+	return outcome.value;
 }
 
 /** The outcome of consuming one scalar `platform_request`-shaped response. */
