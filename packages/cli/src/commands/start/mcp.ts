@@ -122,11 +122,49 @@ type McpConnectionAttempt =
 	| ({ ok: false; pendingAuth: true } & PendingAuthMcpServer)
 	| ({ ok: false; pendingAuth?: false } & FailedMcpServer);
 
+/** Default bound on a reload-path `connect()` + `listTools()` (#492). */
+const MCP_CONNECT_TIMEOUT_MS = 30_000;
+/** Default bound on a reload-path `disconnect()` (#492). */
+const MCP_DISCONNECT_TIMEOUT_MS = 10_000;
+
+class McpOperationTimeoutError extends Error {
+	constructor(operation: string, serverName: string, ms: number) {
+		super(`MCP ${operation} for ${serverName} timed out after ${ms}ms`);
+		this.name = "McpOperationTimeoutError";
+	}
+}
+
+/**
+ * Race `promise` against a timer. `ms` undefined means unbounded. The timer is
+ * unref'd so a pending bound never pins process exit, and cleared on settle.
+ */
+function withTimeout<T>(
+	promise: Promise<T>,
+	ms: number | undefined,
+	operation: string,
+	serverName: string,
+): Promise<T> {
+	if (ms === undefined) return promise;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new McpOperationTimeoutError(operation, serverName, ms)), ms);
+		(timer as { unref?: () => void }).unref?.();
+	});
+	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Per-operation bounds for a connect attempt; omitted fields stay unbounded. */
+interface McpConnectTimeouts {
+	connectMs?: number;
+	disconnectMs?: number;
+}
+
 async function connectMcpServer(
 	serverCfg: MCPServerConfig,
 	createClient: McpClientFactory,
 	logger: Logger,
 	provideAuth?: (server: MCPServerConfig) => MCPServerConfig,
+	timeouts: McpConnectTimeouts = {},
 ): Promise<McpConnectionAttempt> {
 	let client: MCPClient | null = null;
 	let effectiveCfg: MCPServerConfig = serverCfg;
@@ -135,9 +173,17 @@ async function connectMcpServer(
 		// server with auth:{type:"oauth"} rides the provider-driven path (R-MO2).
 		// Servers without an auth block pass through unchanged (byte-identical).
 		effectiveCfg = provideAuth ? provideAuth(serverCfg) : serverCfg;
-		client = createClient(effectiveCfg);
-		await client.connect();
-		const tools = await client.listTools();
+		const built = createClient(effectiveCfg);
+		client = built;
+		const tools = await withTimeout(
+			(async () => {
+				await built.connect();
+				return built.listTools();
+			})(),
+			timeouts.connectMs,
+			"connect",
+			serverCfg.name,
+		);
 		return { ok: true, serverCfg: effectiveCfg, client, tools };
 	} catch (error) {
 		// R-MO13: a connect-time 401/403 from an oauth-configured server makes the
@@ -183,9 +229,18 @@ async function connectMcpServer(
 				};
 			}
 		}
-		if (client?.isConnected()) {
+		if (error instanceof McpOperationTimeoutError && client) {
+			// The hung connect may still settle later; tear its transport down in
+			// the background (bounded) so a late session does not leak.
+			void withTimeout(
+				client.disconnect(),
+				timeouts.disconnectMs,
+				"disconnect",
+				serverCfg.name,
+			).catch(() => {});
+		} else if (client?.isConnected()) {
 			try {
-				await client.disconnect();
+				await withTimeout(client.disconnect(), timeouts.disconnectMs, "disconnect", serverCfg.name);
 			} catch {
 				// Best-effort cleanup after a partial startup failure.
 			}
@@ -364,6 +419,14 @@ export interface McpReloadConfig {
 	provideAuth?: (server: MCPServerConfig) => MCPServerConfig;
 	/** Client factory override for tests; defaults to `new MCPClient(cfg)`. */
 	createClient?: McpClientFactory;
+	/**
+	 * Bound on each server's `connect()` + `listTools()`. A hung connect would
+	 * otherwise stall the serialized reload queue forever; on timeout the server
+	 * lands in `failed` so the next reload retries it. Default 30s.
+	 */
+	connectTimeoutMs?: number;
+	/** Bound on each `disconnect()`; on timeout the client is dropped anyway. Default 10s. */
+	disconnectTimeoutMs?: number;
 }
 
 /**
@@ -410,6 +473,10 @@ export interface McpReconnectConfig {
 	provideAuth?: (server: MCPServerConfig) => MCPServerConfig;
 	/** Client factory override for tests; defaults to `new MCPClient(cfg)`. */
 	createClient?: McpClientFactory;
+	/** Bound on the reconnect's `connect()`. Default 30s. */
+	connectTimeoutMs?: number;
+	/** Bound on the pre-reconnect `disconnect()`. Default 10s. */
+	disconnectTimeoutMs?: number;
 }
 
 /**
@@ -436,6 +503,8 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 	const { appContext, mcpClientsMap, mcpServerNames, confirmGates, sandbox, commandContext } =
 		config;
 	const { serverName } = config;
+	const connectMs = config.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
+	const disconnectMs = config.disconnectTimeoutMs ?? MCP_DISCONNECT_TIMEOUT_MS;
 	const logger = appContext.logger;
 	let existing = mcpClientsMap.get(serverName);
 	let fresh = false;
@@ -451,13 +520,13 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 	try {
 		if (!fresh) {
 			try {
-				await existing.disconnect();
+				await withTimeout(existing.disconnect(), disconnectMs, "disconnect", serverName);
 			} catch {
 				// Best-effort teardown before reconnect.
 			}
 		}
 		try {
-			await existing.connect();
+			await withTimeout(existing.connect(), connectMs, "connect", serverName);
 		} finally {
 			// A fresh client joins the map even when its connect raises a new
 			// challenge, so the next resolution finds it parked (R-MO13b).
@@ -530,6 +599,8 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		newConfig,
 	} = config;
 	const logger = appContext.logger;
+	const connectMs = config.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
+	const disconnectMs = config.disconnectTimeoutMs ?? MCP_DISCONNECT_TIMEOUT_MS;
 
 	const diff = diffMcpConfigs(oldConfig, newConfig);
 	const result: McpReloadResult = {
@@ -556,10 +627,13 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		const client = mcpClientsMap.get(serverCfg.name);
 		if (client) {
 			try {
-				await client.disconnect();
+				await withTimeout(client.disconnect(), disconnectMs, "disconnect", serverCfg.name);
 			} catch (error) {
+				// A hung disconnect must not wedge the serialized reload queue: log and
+				// drop the client from the map regardless.
 				logger.warn(`[mcp-reload] Error disconnecting ${serverCfg.name}`, {
 					error: formatError(error),
+					timedOut: error instanceof McpOperationTimeoutError,
 				});
 			}
 			mcpClientsMap.delete(serverCfg.name);
@@ -577,7 +651,10 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	const reloadCreateClient = config.createClient ?? ((cfg) => new MCPClient(cfg));
 	const connectionAttempts = await Promise.all(
 		serversToConnect.map((serverCfg) =>
-			connectMcpServer(serverCfg, reloadCreateClient, logger, config.provideAuth),
+			connectMcpServer(serverCfg, reloadCreateClient, logger, config.provideAuth, {
+				connectMs,
+				disconnectMs,
+			}),
 		),
 	);
 	for (const attempt of connectionAttempts) {

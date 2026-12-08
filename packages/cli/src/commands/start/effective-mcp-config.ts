@@ -8,14 +8,16 @@
  * opened yet (vault key not synced) is skipped until a later reload.
  */
 
-import { type AppContext, listClusterRemoteMcpServers } from "@bound/core";
-import type {
-	ClusterRemoteMcpServer,
-	CredentialPayload,
-	Logger,
-	McpConfig,
-	Result,
-	TypedEventEmitter,
+import type { Database } from "bun:sqlite";
+import { type AppContext, findCredentialById, listClusterRemoteMcpServers } from "@bound/core";
+import {
+	type ClusterRemoteMcpServer,
+	type CredentialPayload,
+	clusterRemoteMcpOAuthCredentialId,
+	type Logger,
+	type McpConfig,
+	type Result,
+	type TypedEventEmitter,
 } from "@bound/shared";
 
 type McpServerEntry = McpConfig["servers"][number];
@@ -177,6 +179,38 @@ export function resolveEffectiveMcpConfig(
 		else options.skipped?.add(server.name);
 	}
 	return { servers: merged };
+}
+
+/**
+ * Cluster OAuth servers whose client is parked (not connected) while their
+ * shared `mcp:<name>:oauth` grant is live in the credential store. A grant
+ * authorized on another host replicates as a `credentials` write that leaves
+ * the effective config byte-identical (the oauth bundle is not part of the
+ * merge), so the config diff alone never reconnects these; the caller does.
+ * Local `mcp.json` shadows are excluded: they use the host-local token store.
+ */
+export function findParkedClusterOAuthServers(
+	appContext: Pick<AppContext, "optionalConfig"> & { db: Database },
+	config: McpConfig,
+	clients: ReadonlyMap<string, { isConnected(): boolean }>,
+): string[] {
+	const local = appContext.optionalConfig.mcp;
+	const localNames = new Set(
+		local?.ok ? (local.value as McpConfig).servers.map((s) => s.name) : [],
+	);
+	const parked: string[] = [];
+	for (const entry of config.servers) {
+		if (entry.transport !== "http") continue;
+		if (localNames.has(entry.name)) continue;
+		// Explicit OAuth OR auto-discovered cluster OAuth (no static headers, matching mcp-oauth-wiring).
+		const usesOAuth = entry.auth?.type === "oauth" || !entry.headers;
+		if (!usesOAuth) continue;
+		const client = clients.get(entry.name);
+		if (!client || client.isConnected()) continue;
+		const grant = findCredentialById(appContext.db, clusterRemoteMcpOAuthCredentialId(entry.name));
+		if (grant && grant.deleted === 0 && grant.status === "active") parked.push(entry.name);
+	}
+	return parked;
 }
 
 /** Tables whose writes can change the effective MCP config. */

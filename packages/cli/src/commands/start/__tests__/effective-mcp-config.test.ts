@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import type { MCPClient, MCPServerConfig } from "@bound/agent";
 import {
 	type AppContext,
 	applySchema,
@@ -16,9 +17,11 @@ import {
 import {
 	createSerializedReloadQueue,
 	type EffectiveMcpCredentialReader,
+	findParkedClusterOAuthServers,
 	resolveEffectiveMcpConfig,
 	subscribeMcpConfigSources,
 } from "../effective-mcp-config";
+import { reloadMcpServers } from "../mcp";
 
 const SITE = "site-a";
 let db: Database;
@@ -236,5 +239,194 @@ describe("subscribeMcpConfigSources (live reload trigger)", () => {
 		} finally {
 			setChangelogEventBus(null);
 		}
+	});
+});
+
+function insertOAuthGrant(name: string, status: string, deleted = 0): void {
+	const now = new Date().toISOString();
+	db.run(
+		`INSERT INTO credentials (id, kind, scope_type, scope_id, ciphertext, nonce, key_id, generation,
+			updated_by, refresh_owner, expires_at, status, last_refreshed_at, last_error, created_at,
+			modified_at, deleted)
+		 VALUES (?, 'oauth_bundle', 'mcp', ?, 'c', 'n', 'vk_test', 1, ?, NULL, NULL, ?, NULL, NULL, ?, ?, ?)`,
+		[`mcp:${name}:oauth`, `mcp:${name}`, SITE, status, now, now, deleted],
+	);
+}
+
+describe("findParkedClusterOAuthServers (#492 replicated grant reconnect)", () => {
+	const oauthServer = (name: string) => ({
+		name,
+		transport: "http" as const,
+		url: `https://${name}.test`,
+		auth: { type: "oauth" as const },
+	});
+	const client = (connected: boolean) => ({ isConnected: () => connected });
+
+	it("returns a parked cluster OAuth server (explicit or auto-discovered) once its grant is active", () => {
+		const autoServer = { name: "sentry", transport: "http" as const, url: "https://sentry.test" };
+		const config: McpConfig = { servers: [oauthServer("openrouter"), autoServer] };
+		const clients = new Map([
+			["openrouter", client(false)],
+			["sentry", client(false)],
+		]);
+		// No grant yet: stays parked, nothing to reconnect.
+		expect(findParkedClusterOAuthServers(ctx(null), config, clients)).toEqual([]);
+		insertOAuthGrant("openrouter", "active");
+		insertOAuthGrant("sentry", "active");
+		expect(findParkedClusterOAuthServers(ctx(null), config, clients)).toEqual([
+			"openrouter",
+			"sentry",
+		]);
+	});
+
+	it("skips connected clients, inactive or deleted grants, static-header servers, and local shadows", () => {
+		insertOAuthGrant("connected", "active");
+		insertOAuthGrant("revoked", "revoked");
+		insertOAuthGrant("gone", "active", 1);
+		insertOAuthGrant("local", "active");
+		insertOAuthGrant("static", "active");
+		const config: McpConfig = {
+			servers: [
+				oauthServer("connected"),
+				oauthServer("revoked"),
+				oauthServer("gone"),
+				oauthServer("local"),
+				{
+					name: "static",
+					transport: "http",
+					url: "https://static.test",
+					headers: { Authorization: "Bearer x" },
+				},
+			],
+		};
+		const clients = new Map([
+			["connected", client(true)],
+			["revoked", client(false)],
+			["gone", client(false)],
+			["local", client(false)],
+			["static", client(false)],
+		]);
+		const local = ctx([oauthServer("local")]);
+		expect(findParkedClusterOAuthServers(local, config, clients)).toEqual([]);
+	});
+
+	it("drives a reconnect through the reload queue when an identical-config credentials write lands", async () => {
+		const config: McpConfig = { servers: [oauthServer("openrouter")] };
+		const clients = new Map([["openrouter", client(false)]]);
+		const reconnected: string[] = [];
+		const current = config;
+		const queue = createSerializedReloadQueue(
+			async () => {
+				const next: McpConfig = { servers: [oauthServer("openrouter")] };
+				if (JSON.stringify(next) !== JSON.stringify(current)) throw new Error("unexpected diff");
+				for (const name of findParkedClusterOAuthServers(ctx(null), current, clients)) {
+					reconnected.push(name);
+				}
+			},
+			() => {},
+		);
+		await queue.request();
+		expect(reconnected).toEqual([]);
+		insertOAuthGrant("openrouter", "active");
+		await queue.request();
+		expect(reconnected).toEqual(["openrouter"]);
+	});
+});
+
+describe("reloadMcpServers timeouts (#492 reload queue wedge)", () => {
+	const never = () => new Promise<never>(() => {});
+
+	function mockClient(
+		cfg: MCPServerConfig,
+		overrides: Partial<Record<"connect" | "disconnect", () => Promise<void>>> = {},
+	): MCPClient {
+		return {
+			getConfig: () => cfg,
+			isConnected: () => true,
+			listTools: async () => [],
+			listResources: async () => [],
+			listPrompts: async () => [],
+			getServerDescription: () => undefined,
+			getServerInstructions: () => undefined,
+			connect: overrides.connect ?? (async () => {}),
+			disconnect: overrides.disconnect ?? (async () => {}),
+		} as unknown as MCPClient;
+	}
+
+	function reloadArgs(
+		clients: Map<string, MCPClient>,
+		oldConfig: McpConfig,
+		newConfig: McpConfig,
+		createClient: (cfg: MCPServerConfig) => MCPClient,
+	) {
+		const logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+		const appContext = {
+			db,
+			siteId: SITE,
+			logger,
+			eventBus: new TypedEventEmitter(),
+			optionalConfig: {},
+		} as unknown as AppContext;
+		return {
+			appContext,
+			mcpClientsMap: clients,
+			mcpServerNames: new Set(clients.keys()),
+			confirmGates: new Map<string, string[]>(),
+			sandbox: null,
+			commandContext: {
+				db,
+				siteId: SITE,
+				eventBus: appContext.eventBus,
+				logger,
+				mcpClients: clients,
+			} as never,
+			oldConfig,
+			newConfig,
+			createClient,
+			connectTimeoutMs: 20,
+			disconnectTimeoutMs: 20,
+		};
+	}
+
+	it("drops a client whose disconnect() hangs and still connects the replacement", async () => {
+		const oldCfg = { name: "s", transport: "http" as const, url: "https://old.test" };
+		const newCfg = { name: "s", transport: "http" as const, url: "https://new.test" };
+		const clients = new Map([["s", mockClient(oldCfg, { disconnect: never })]]);
+		const result = await reloadMcpServers(
+			reloadArgs(clients, { servers: [oldCfg] }, { servers: [newCfg] }, (cfg) => mockClient(cfg)),
+		);
+		expect(result.changed).toEqual(["s"]);
+		expect(clients.get("s")?.getConfig()).toMatchObject({ url: "https://new.test" });
+	});
+
+	it("reports a server whose connect() hangs as failed instead of stalling the reload", async () => {
+		const cfg = { name: "slow", transport: "http" as const, url: "https://slow.test" };
+		const clients = new Map<string, MCPClient>();
+		const result = await reloadMcpServers(
+			reloadArgs(clients, { servers: [] }, { servers: [cfg] }, (c) =>
+				mockClient(c, { connect: never, disconnect: never }),
+			),
+		);
+		expect(result.failed).toEqual(["slow"]);
+		expect(clients.has("slow")).toBe(false);
+	});
+
+	it("a stalled reload no longer wedges the serialized queue", async () => {
+		const cfg = { name: "slow", transport: "http" as const, url: "https://slow.test" };
+		let runs = 0;
+		const queue = createSerializedReloadQueue(
+			async () => {
+				runs++;
+				await reloadMcpServers(
+					reloadArgs(new Map(), { servers: [] }, { servers: [cfg] }, (c) =>
+						mockClient(c, { connect: never }),
+					),
+				);
+			},
+			() => {},
+		);
+		await queue.request();
+		await queue.request();
+		expect(runs).toBe(2);
 	});
 });

@@ -45,6 +45,23 @@
 
 	const credentials = $derived<CredentialMetadata[]>(listing?.credentials ?? []);
 
+	/** Short display form of a vault key id; the full id rides on `title`. */
+	function shortKey(keyId: string | null | undefined): string {
+		return keyId ? `${keyId.slice(0, 11)}…` : "—";
+	}
+
+	/** Host name for a site id when the network listing knows it, else a short id. */
+	function hostNameFor(siteId: string): string {
+		const host = hosts.find((h) => h.site_id === siteId);
+		if (host && host.host_name !== siteId) return host.host_name;
+		return `${siteId.slice(0, 8)}…`;
+	}
+
+	/** `scope_type:scope_id`, without doubling a prefix the id already carries. */
+	function formatScope(c: CredentialMetadata): string {
+		return c.scope_id.startsWith(`${c.scope_type}:`) ? c.scope_id : `${c.scope_type}:${c.scope_id}`;
+	}
+
 	onMount(() => {
 		load();
 		loadHosts();
@@ -255,7 +272,7 @@
 		<div class="vault" data-testid="vault-status">
 			<div>
 				<span class="kicker">Vault</span>
-				<span class="mono">
+				<span class="mono vault-key">
 					{#if listing?.vault_ready}
 						ready · active key {listing.active_key_id}
 					{:else}
@@ -291,98 +308,104 @@
 		{:else if credentials.length === 0}
 			<div class="state"><p>No credentials stored.</p></div>
 		{:else}
-			<table class="creds">
-				<thead>
-					<tr>
-						<th>Id</th>
-						<th>Kind</th>
-						<th>Scope</th>
-						<th>Status</th>
-						<th>Key</th>
-						<th>Gen</th>
-						<th>Refresh owner</th>
-						<th>Expires</th>
-						<th></th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each credentials as c (c.id)}
+			<div class="table-wrap">
+				<table class="creds">
+					<thead>
 						<tr>
-							<td class="mono">{c.id}</td>
-							<td>{c.kind}</td>
-							<td class="mono">{c.scope_type}:{c.scope_id}</td>
-							<td>
-								<span class="status" class:warn={c.status !== "active"}>{c.status}</span>
-								{#if c.last_error}<div class="sub">{c.last_error}</div>{/if}
-							</td>
-							<td class="mono">{c.key_id || "-"}</td>
-							<td class="mono">{c.generation}</td>
-							<td class="mono">{c.refresh_owner ?? "-"}</td>
-							<td>{c.expires_at ? formatDate(c.expires_at) : "-"}</td>
-							<td class="row-actions">
-								<Btn
-									size="sm"
-									variant="ghost"
-									onclick={() => openUpdate(c)}
-									disabled={!listing?.vault_ready}
-								>
-									{#snippet children()}Update{/snippet}
-								</Btn>
-								{#if c.kind === "oauth_bundle"}
-									<Btn
-										size="sm"
-										variant="ghost"
-										onclick={() => {
-											ownerFor = ownerFor === c.id ? null : c.id;
-											ownerTarget = "";
-										}}
-									>
-										{#snippet children()}Owner{/snippet}
-									</Btn>
-								{/if}
-								<Btn
-									size="sm"
-									variant="danger"
-									onclick={() => remove(c)}
-									disabled={busy === `delete:${c.id}`}
-								>
-									{#snippet children()}Delete{/snippet}
-								</Btn>
-							</td>
+							<th>Id</th>
+							<th>Kind</th>
+							<th>Scope</th>
+							<th class="nowrap">Status</th>
+							<th class="nowrap">Key</th>
+							<th class="nowrap">Gen</th>
+							<th class="nowrap">Refresh owner</th>
+							<th class="nowrap">Expires</th>
+							<th class="actions-cell"><span class="sr-only">Actions</span></th>
 						</tr>
-						{#if ownerFor === c.id}
-							<tr class="owner-row">
-								<td colspan="9">
-									{#if hosts.length > 0}
-										<select class="field mono" aria-label="Target host" bind:value={ownerTarget}>
-											<option value="" disabled>Choose a host…</option>
-											{#each hosts as h (h.site_id)}
-												<option value={h.site_id} disabled={h.site_id === c.refresh_owner}>
-													{h.host_name} ({h.site_id.slice(0, 8)})
-												</option>
-											{/each}
-										</select>
-									{:else}
-										<input
-											class="field mono"
-											placeholder="target site id"
-											aria-label="Target site id"
-											bind:value={ownerTarget}
-										/>
-									{/if}
-									<Btn
-										size="sm"
-										onclick={() => setOwner(c.id)}
-										disabled={busy !== null || !ownerTarget.trim()}
-									>
-										{#snippet children()}Reassign{/snippet}
-									</Btn>
+					</thead>
+					<tbody>
+						{#each credentials as c (c.id)}
+							<tr>
+								<td class="mono">{c.id}</td>
+								<td>{c.kind}</td>
+								<td class="mono">{formatScope(c)}</td>
+								<td class="nowrap">
+									<span class="status" class:warn={c.status !== "active"}>{c.status}</span>
+									{#if c.last_error}<div class="sub wrap">{c.last_error}</div>{/if}
+								</td>
+								<td class="mono nowrap" title={c.key_id || undefined}>{shortKey(c.key_id)}</td>
+								<td class="mono nowrap">{c.generation}</td>
+								<td class="mono nowrap" title={c.refresh_owner ?? undefined}>
+									{c.refresh_owner ? hostNameFor(c.refresh_owner) : "—"}
+								</td>
+								<td class="nowrap">{c.expires_at ? formatDate(c.expires_at) : "—"}</td>
+								<td class="actions-cell">
+									<div class="row-actions">
+										<Btn
+											size="sm"
+											variant="ghost"
+											onclick={() => openUpdate(c)}
+											disabled={!listing?.vault_ready}
+										>
+											{#snippet children()}Update{/snippet}
+										</Btn>
+										{#if c.kind === "oauth_bundle"}
+											<Btn
+												size="sm"
+												variant="ghost"
+												onclick={() => {
+													ownerFor = ownerFor === c.id ? null : c.id;
+													ownerTarget = "";
+												}}
+											>
+												{#snippet children()}Owner{/snippet}
+											</Btn>
+										{/if}
+										<Btn
+											size="sm"
+											variant="danger"
+											onclick={() => remove(c)}
+											disabled={busy === `delete:${c.id}`}
+										>
+											{#snippet children()}Delete{/snippet}
+										</Btn>
+									</div>
 								</td>
 							</tr>
-						{/if}
-					{/each}
-				</tbody>
-			</table>
+							{#if ownerFor === c.id}
+								<tr class="owner-row">
+									<td colspan="9">
+										{#if hosts.length > 0}
+											<select class="field mono" aria-label="Target host" bind:value={ownerTarget}>
+												<option value="" disabled>Choose a host…</option>
+												{#each hosts as h (h.site_id)}
+													<option value={h.site_id} disabled={h.site_id === c.refresh_owner}>
+														{h.host_name} ({h.site_id.slice(0, 8)})
+													</option>
+												{/each}
+											</select>
+										{:else}
+											<input
+												class="field mono"
+												placeholder="target site id"
+												aria-label="Target site id"
+												bind:value={ownerTarget}
+											/>
+										{/if}
+										<Btn
+											size="sm"
+											onclick={() => setOwner(c.id)}
+											disabled={busy !== null || !ownerTarget.trim()}
+										>
+											{#snippet children()}Reassign{/snippet}
+										</Btn>
+									</td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			</div>
 		{/if}
 	{/snippet}
 </Page>
@@ -457,11 +480,19 @@
 	.vault .kicker {
 		margin-right: 8px;
 	}
-	.vault-actions,
-	.row-actions {
+	.vault-key {
+		overflow-wrap: anywhere;
+	}
+	.vault-actions {
 		display: flex;
 		gap: 6px;
 		align-items: center;
+	}
+	.row-actions {
+		display: inline-flex;
+		gap: 8px;
+		align-items: center;
+		justify-content: flex-end;
 	}
 	.mono {
 		font-family: var(--font-mono);
@@ -473,6 +504,9 @@
 		background: var(--paper);
 		color: var(--ink);
 	}
+	.table-wrap {
+		overflow-x: auto;
+	}
 	.creds {
 		width: 100%;
 		border-collapse: collapse;
@@ -482,13 +516,35 @@
 		text-align: left;
 		font-size: 11px;
 		color: var(--ink-3);
-		padding: 6px 8px;
+		padding: 6px 10px;
 		border-bottom: 1px solid var(--rule-soft);
+		vertical-align: bottom;
 	}
 	.creds td {
-		padding: 8px;
+		padding: 10px 10px;
 		border-bottom: 1px solid var(--rule-soft);
-		vertical-align: top;
+		vertical-align: middle;
+	}
+	.creds .nowrap {
+		white-space: nowrap;
+	}
+	.creds .actions-cell {
+		white-space: nowrap;
+		text-align: right;
+	}
+	.creds .sub.wrap {
+		white-space: normal;
+	}
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
 	}
 	.status.warn {
 		color: var(--accent-2);

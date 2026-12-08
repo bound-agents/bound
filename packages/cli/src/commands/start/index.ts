@@ -34,6 +34,7 @@ import {
 } from "./credentials.js";
 import {
 	createSerializedReloadQueue,
+	findParkedClusterOAuthServers,
 	resolveEffectiveMcpConfig,
 	subscribeMcpConfigSources,
 } from "./effective-mcp-config.js";
@@ -304,7 +305,18 @@ async function bootNode(
 	// two reloads over the shared client map.
 	const applyEffectiveMcpConfig = async (): Promise<void> => {
 		const next = computeEffectiveMcpConfig();
-		if (JSON.stringify(next) === JSON.stringify(currentMcpConfig)) return;
+		if (JSON.stringify(next) !== JSON.stringify(currentMcpConfig)) {
+			await applyMcpConfigDiff(next);
+		}
+		// A cluster OAuth grant authorized on another host replicates as a
+		// `credentials` write that leaves the merged config unchanged, so the diff
+		// above is a no-op; reconnect any parked cluster OAuth client whose shared
+		// `mcp:<name>:oauth` bundle is now live so it advertises its tools.
+		for (const name of findParkedClusterOAuthServers(appContext, currentMcpConfig, mcpClientsMap)) {
+			await reloadMcpForReconnect?.(name);
+		}
+	};
+	const applyMcpConfigDiff = async (next: McpConfig): Promise<void> => {
 		const previous = currentMcpConfig;
 		currentMcpConfig = next;
 		const reloadResult = await reloadMcpServers({
