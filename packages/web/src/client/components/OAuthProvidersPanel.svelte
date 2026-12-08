@@ -9,6 +9,8 @@
 	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
 	import Btn from "./Btn.svelte";
+	import Select from "./Select.svelte";
+	import TextInput from "./TextInput.svelte";
 
 	// Settings › Models › OAuth providers (#329). Signs a declared
 	// github-copilot / chatgpt-oauth backend in on THIS host, writing its token
@@ -30,6 +32,50 @@
 		"github-copilot": "GitHub Copilot",
 		"chatgpt-oauth": "ChatGPT",
 	};
+
+	interface ProviderGroup {
+		groupKey: string;
+		provider: OAuthProviderKind;
+		host?: OAuthCaptureHost;
+		representative: OAuthProviderInfo;
+		members: OAuthProviderInfo[];
+		authenticatedCount: number;
+	}
+
+	/**
+	 * Collapse per-model backends into one row per (provider, host) so hosts with
+	 * dozens of Copilot or ChatGPT models don't flood the panel with duplicate
+	 * sign-in rows that share one token store.
+	 */
+	const groupedProviders = $derived.by((): ProviderGroup[] => {
+		const map = new Map<string, OAuthProviderInfo[]>();
+		for (const p of providers) {
+			const hostPart = p.host?.remote ? p.host.siteId : "local";
+			const gKey = `${hostPart}:${p.provider}`;
+			const list = map.get(gKey) ?? [];
+			list.push(p);
+			map.set(gKey, list);
+		}
+		const groups: ProviderGroup[] = [];
+		for (const [groupKey, members] of map) {
+			// Pick the member with an active session first, then an unauthenticated
+			// one if any, otherwise the first declared backend for this provider.
+			const rep =
+				members.find((m) => sessions[keyOf(m)]?.status === "pending") ??
+				members.find((m) => sessions[keyOf(m)]) ??
+				members.find((m) => !m.authenticated) ??
+				(members[0] as OAuthProviderInfo);
+			groups.push({
+				groupKey,
+				provider: rep.provider,
+				host: rep.host,
+				representative: rep,
+				members,
+				authenticatedCount: members.filter((m) => m.authenticated).length,
+			});
+		}
+		return groups;
+	});
 
 	let providers = $state<OAuthProviderInfo[]>([]);
 	let available = $state(false);
@@ -59,7 +105,7 @@
 	function buildSnippet(provider: OAuthProviderKind, id: string): string {
 		const file = `${id}-auth.json`;
 		return [
-			"// config/model_backends.js — add to the existing `backends` array",
+			"// config/config.js — add to `models.backends`",
 			"{",
 			`\tid: ${JSON.stringify(id)},`,
 			`\tprovider: ${JSON.stringify(provider)},`,
@@ -198,78 +244,100 @@
 
 {#if loaded && available}
 	<section class="oauth" aria-label="OAuth providers">
-		<h2 class="heading">OAuth providers</h2>
-		<p class="muted">
-			Sign in the OAuth backends declared in the model_backends config of this host or any online
-			peer. Tokens are written to the backend's token store on the host that declares it.
-		</p>
+		<div class="oauth-head">
+			<h3 class="heading">OAuth providers</h3>
+			<p class="muted">
+				Sign in OAuth providers declared on this host or online peers. Tokens are stored on the
+				declaring host.
+			</p>
+		</div>
 		{#if error}
 			<p class="error" role="alert">{error}</p>
 		{/if}
 		{#if captureHosts.length > 1 && providers.some((p) => p.provider === "chatgpt-oauth")}
-			<label class="capture small">
-				Catch the ChatGPT localhost:1455 redirect on
-				<select bind:value={captureChoice} aria-label="Callback capture host">
+			<div class="capture small">
+				<span class="capture-label">ChatGPT callback host</span>
+				<Select size="sm" bind:value={captureChoice} ariaLabel="Callback capture host">
 					<option value="auto">Automatic</option>
 					{#each captureHosts as h (h.siteId)}
 						<option value={h.remote ? h.siteId : "local"}
 							>{h.hostName}{h.remote ? "" : " (this server)"}</option
 						>
 					{/each}
-				</select>
-			</label>
-			<p class="muted small">
-				Pick the host your browser runs on; it relays the sign-in back to this server.
-			</p>
+				</Select>
+			</div>
 		{/if}
 		{#each unreachable as h (h.siteId)}
 			<p class="muted small unreachable">
 				Could not list OAuth backends on {h.hostName}: {h.error}
 			</p>
 		{/each}
-		{#if providers.length === 0}
+		{#if groupedProviders.length === 0}
 			<p class="muted empty">
 				No github-copilot or chatgpt-oauth backends are declared on this host or its online peers.
 			</p>
 		{/if}
 		<ul class="providers">
-			{#each providers as p (keyOf(p))}
+			{#each groupedProviders as group (group.groupKey)}
+				{@const p = group.representative}
 				{@const k = keyOf(p)}
 				{@const s = sessions[k]}
 				{@const st = starts[k]}
-				<li class="provider" data-backend={p.id} data-host={p.host?.siteId}>
+				{@const allSignedIn = group.authenticatedCount === group.members.length}
+				{@const expiry = formatExpiry(p.expiresAt)}
+				<li
+					class="provider"
+					data-provider={group.provider}
+					data-backend={p.id}
+					data-host={p.host?.siteId}
+				>
 					<div class="row">
-						<span class="id">{p.id}</span>
-						{#if p.host?.remote}
-							<span class="host" title="Declared on {p.host.hostName}">on {p.host.hostName}</span>
-						{/if}
-						<span class="kind">{PROVIDER_LABEL[p.provider]}</span>
-						<span class="auth" class:ok={p.authenticated}>
-							{p.authenticated ? "Signed in" : "Not signed in"}
-						</span>
-						{#if p.accountLabel}
-							<span class="account">{p.accountLabel}</span>
-						{/if}
+						<div class="provider-meta">
+							<span class="kind">{PROVIDER_LABEL[group.provider]}</span>
+							{#if group.host?.remote}
+								<span class="host-pill" title="Declared on {group.host.hostName}"
+									>on {group.host.hostName}</span
+								>
+							{/if}
+							{#if group.members.length > 1}
+								<span class="count-pill" title={group.members.map((m) => m.id).join(", ")}
+									>{group.members.length} backends</span
+								>
+							{:else}
+								<span class="id">{p.id}</span>
+							{/if}
+						</div>
+						<div class="provider-status">
+							<span
+								class="auth"
+								class:ok={allSignedIn}
+								title={expiry ? `Token expires ${expiry}; refreshes automatically.` : undefined}
+							>
+								{allSignedIn
+									? "Signed in"
+									: group.authenticatedCount > 0
+										? `${group.authenticatedCount}/${group.members.length} signed in`
+										: "Not signed in"}
+							</span>
+							{#if p.accountLabel}
+								<span class="account">{p.accountLabel}</span>
+							{/if}
+						</div>
 						<span class="actions">
 							{#if s?.status === "pending"}
 								<Btn size="sm" variant="ghost" onclick={() => cancel(p)}>Cancel</Btn>
 							{:else}
 								<Btn
 									size="sm"
-									variant={p.authenticated ? "default" : "primary"}
+									variant={allSignedIn ? "default" : "primary"}
 									disabled={busy === k}
 									onclick={() => start(p)}
 								>
-									{p.authenticated ? "Re-authenticate" : "Sign in"}
+									{allSignedIn ? "Re-authenticate" : "Sign in"}
 								</Btn>
 							{/if}
 						</span>
 					</div>
-					{#if p.authenticated && formatExpiry(p.expiresAt)}
-						<p class="muted small">
-							Access token expires {formatExpiry(p.expiresAt)}; it refreshes automatically.
-						</p>
-					{/if}
 
 					{#if s?.status === "pending" && st?.flow === "device_code"}
 						<div class="flow device">
@@ -322,13 +390,16 @@
 									Copy the full URL from its address bar and paste it here.
 								</p>
 								<div class="paste-row">
-									<input
-										class="paste-input"
+									<TextInput
 										type="url"
+										size="sm"
+										mono
+										fullWidth
+										inputClass="paste-input"
 										placeholder="http://localhost:1455/auth/callback?code=…&state=…"
-										aria-label="Redirect URL"
+										ariaLabel="Redirect URL"
 										value={pasteValue[k] ?? ""}
-										oninput={(e) => (pasteValue[k] = (e.currentTarget as HTMLInputElement).value)}
+										onchange={(v) => (pasteValue[k] = v)}
 									/>
 									<Btn
 										size="sm"
@@ -367,17 +438,23 @@
 				sign it in here.
 			</p>
 			<div class="snippet-controls">
-				<label>
-					Provider
-					<select bind:value={snippetProvider} aria-label="Snippet provider">
+				<div class="snippet-field">
+					<span class="field-label">Provider</span>
+					<Select size="sm" bind:value={snippetProvider} ariaLabel="Snippet provider">
 						<option value="github-copilot">GitHub Copilot</option>
 						<option value="chatgpt-oauth">ChatGPT</option>
-					</select>
-				</label>
-				<label>
-					Backend id
-					<input class="snippet-id" type="text" bind:value={snippetId} aria-label="Backend id" />
-				</label>
+					</Select>
+				</div>
+				<div class="snippet-field">
+					<span class="field-label">Backend id</span>
+					<TextInput
+						size="sm"
+						mono
+						inputClass="snippet-id"
+						bind:value={snippetId}
+						ariaLabel="Backend id"
+					/>
+				</div>
 			</div>
 			<pre class="snippet-code">{snippet}</pre>
 			<Btn size="sm" variant="ghost" onclick={() => copy(snippet, "snippet")}>
@@ -389,18 +466,22 @@
 
 <style>
 	.oauth {
-		margin: 16px 0;
-		padding: 12px 0;
-		border-top: 1px solid var(--rule-soft);
+		margin: 0;
+		padding: 0;
+	}
+	.oauth-head .muted {
+		margin: 0 0 8px;
 	}
 	.heading {
 		margin: 0 0 4px;
-		font-size: var(--text-md, 15px);
+		font-family: var(--font-display);
+		font-size: 15px;
 	}
 	.providers {
 		list-style: none;
 		margin: 8px 0;
 		padding: 0;
+		border-top: 1px solid var(--rule-soft);
 	}
 	.provider {
 		padding: 8px 0;
@@ -409,21 +490,47 @@
 	.row {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 8px 12px;
 		flex-wrap: wrap;
+	}
+	.provider-meta {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.provider-status {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.kind {
+		font-family: var(--font-display);
+		font-weight: 600;
+		font-size: var(--text-sm);
+		color: var(--ink);
 	}
 	.id {
 		font-family: var(--font-mono, monospace);
-		font-weight: 600;
+		font-size: 12px;
+		color: var(--ink-3);
 	}
-	.kind,
-	.host,
+	.host-pill,
+	.count-pill {
+		padding: 1px 6px;
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--ink-3);
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
+	}
 	.account {
 		color: var(--ink-2);
-		font-size: var(--text-sm);
+		font-size: 12px;
 	}
 	.auth {
-		font-size: var(--text-sm);
+		font-size: 12px;
 		color: var(--ink-3);
 	}
 	.auth.ok {
@@ -449,39 +556,57 @@
 	}
 	.paste-row {
 		display: flex;
+		align-items: center;
 		gap: 6px;
-	}
-	.paste-input,
-	.snippet-id {
-		flex: 1;
-		min-width: 0;
-		font-family: var(--font-mono, monospace);
-		font-size: var(--text-sm);
 	}
 	.capture {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 8px;
-		margin: 8px 0 2px;
+		margin: 8px 0;
+	}
+	.capture-label,
+	.field-label {
+		font-size: 12px;
+		color: var(--ink-3);
+	}
+	.snippet {
+		margin-top: 8px;
+		font-size: var(--text-sm);
+	}
+	.snippet summary {
+		cursor: pointer;
+		color: var(--ink-3);
+		font-size: 12px;
 	}
 	.snippet-controls {
 		display: flex;
+		flex-wrap: wrap;
 		gap: 12px;
 		margin: 6px 0;
 		font-size: var(--text-sm);
 	}
+	.snippet-field {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+	}
 	.snippet-code {
 		padding: 8px;
 		border: 1px solid var(--rule-soft);
-		font-size: var(--text-sm);
+		background: var(--paper-2);
+		font-family: var(--font-mono);
+		font-size: 12px;
 		overflow-x: auto;
 		user-select: all;
 	}
 	.small {
-		font-size: var(--text-sm);
+		font-size: 12px;
 	}
 	.muted {
 		color: var(--ink-3);
+		font-size: var(--text-sm);
 	}
 	.error {
 		color: var(--err);

@@ -201,6 +201,59 @@ describe("OAuthProvidersPanel", () => {
 		expect(code).toContain('token_store_path: "codex-work-auth.json"');
 	});
 
+	it("collapses multiple backends for the same provider on one host into a single row", async () => {
+		const { target } = await mount({
+			available: true,
+			providers: [
+				{
+					id: "copilot-gpt-5",
+					provider: "github-copilot",
+					authenticated: true,
+					loopback: true,
+					session: null,
+				},
+				{
+					id: "copilot-claude-sonnet",
+					provider: "github-copilot",
+					authenticated: true,
+					loopback: true,
+					session: null,
+				},
+				{
+					id: "copilot-gemini",
+					provider: "github-copilot",
+					authenticated: true,
+					loopback: true,
+					session: null,
+				},
+				{
+					id: "codex-a",
+					provider: "chatgpt-oauth",
+					authenticated: false,
+					loopback: true,
+					session: null,
+				},
+				{
+					id: "codex-b",
+					provider: "chatgpt-oauth",
+					authenticated: true,
+					loopback: true,
+					session: null,
+				},
+			],
+		});
+		const rows = [...target.querySelectorAll(".provider")];
+		expect(rows).toHaveLength(2);
+		expect(rows[0]?.textContent).toContain("GitHub Copilot");
+		expect(rows[0]?.textContent).toContain("3 backends");
+		expect(rows[0]?.textContent).toContain("Signed in");
+		expect(rows[1]?.textContent).toContain("ChatGPT");
+		expect(rows[1]?.textContent).toContain("2 backends");
+		expect(rows[1]?.textContent).toContain("1/2 signed in");
+		// Unauthenticated member is chosen as representative so clicking Sign in targets it.
+		expect(rows[1]?.getAttribute("data-backend")).toBe("codex-a");
+	});
+
 	it("signs in a peer-declared backend through the host-scoped routes (#448)", async () => {
 		const hub = { siteId: "site-b", hostName: "hub", remote: true };
 		const { target } = await mount({

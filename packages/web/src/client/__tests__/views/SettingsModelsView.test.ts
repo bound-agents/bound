@@ -167,11 +167,19 @@ describe("SettingsModelsView", () => {
 		]);
 	});
 
-	it("round-trips roles and custom aliases through PUT /cluster-defaults", async () => {
+	it("round-trips roles and custom aliases through PUT /cluster-defaults under the Roles filter", async () => {
 		const { target } = await mount(MODELS, {
 			...DEFAULTS,
 			roles: { default: "gpt-5.6-sol", coder: "gpt-5.6-sol" },
 		});
+		// Roles & aliases editor lives under the Roles filter, not below the workspace.
+		expect(target.querySelector(".roles")).toBeNull();
+		const rolesChip = [...target.querySelectorAll(".filter-chip")].find((b) =>
+			b.textContent?.startsWith("Roles"),
+		);
+		click(rolesChip);
+		await dom?.settle();
+
 		const rows = [...target.querySelectorAll(".role-row")];
 		expect(
 			rows.map((r) => r.querySelector(".role-name, .role-name-input")?.textContent ?? ""),
@@ -192,6 +200,12 @@ describe("SettingsModelsView", () => {
 
 	it("marks a dangling role unavailable with a Clear action, and saves after clearing", async () => {
 		const { target } = await mount(MODELS, { ...DEFAULTS, roles: { ghost: "nope" } });
+		const rolesChip = [...target.querySelectorAll(".filter-chip")].find((b) =>
+			b.textContent?.startsWith("Roles"),
+		);
+		click(rolesChip);
+		await dom?.settle();
+
 		let putBody: unknown = null;
 		dom?.route("PUT", "/api/routing/cluster-defaults", (req) => {
 			putBody = req.body;

@@ -84,10 +84,11 @@ when no active route reports health.
 Selecting a model opens its **Routing Rails** schematic alongside its routes in preference order as
 `provider:model on host`, with automatic health status, reorder controls, and an **Enabled** toggle
 to drain a route. The **Fallback policy** selector sets how the model handles refusals: **Cluster
-default**, **Custom list**, or **Never fall back**. **Roles & aliases** and the **Cluster fallback
-list** map the built-in `default`, `heavy`, and `fast` roles, custom alias names, and default
-fallbacks to cluster models. **OAuth providers** lists every declared `github-copilot` and
-`chatgpt-oauth` backend across the cluster with sign-in and re-authentication controls.
+default**, **Custom list**, or **Never fall back**. Filtering by **Roles** opens the **Roles &
+aliases** editor inline to map the built-in `default`, `heavy`, and `fast` roles and custom alias
+names. Below the routing workspace, the **Cluster fallback list** sets default fallbacks and
+**OAuth providers** groups declared `github-copilot` and `chatgpt-oauth` backends into one row per
+provider and host with sign-in and re-authentication controls.
 
 Route health is reported by the host that serves each route and is display-only. Route order,
 enabled routes, fallback policies, and alias mappings synchronize across the cluster.
