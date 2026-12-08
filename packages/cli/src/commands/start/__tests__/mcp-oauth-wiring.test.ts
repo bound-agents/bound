@@ -654,4 +654,52 @@ describe("createMcpOAuthWiring — cluster-registered token custody (#492, R-CS1
 		const token = await wiring.getAccessTokenForServer("local-plain");
 		expect(!token.ok && token.error.kind).toBe("not_oauth");
 	});
+
+	it("resolves a cluster OAuth server's config after a failed connect drops it from the effective config", async () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{
+				name: "linear",
+				transport: "http",
+				url: SERVER_URL,
+				auth: { type: "oauth", client_id: "cfg-client" },
+			},
+			SITE,
+		);
+		upsertClusterRemoteMcpServer(db, { name: "notion", transport: "http", url: SERVER_URL }, SITE);
+		const log: LogCall[] = [];
+		const wiring = createMcpOAuthWiring(
+			appContextWith([], log),
+			tmp,
+			() => {},
+			3001,
+			makeDcrFetchStub(),
+			// Both servers failed their last connect, so applyMcpConfigDiff dropped them.
+			() => ({ servers: [] }) as never,
+			() => service(),
+		);
+
+		// claimForLogin raises and claims for both explicit and auto-discovered OAuth.
+		const explicit = await wiring.bridge.claimForLogin({ serverName: "linear" });
+		expect(explicit.ok).toBe(true);
+		const auto = await wiring.bridge.claimForLogin({ serverName: "notion" });
+		expect(auto.ok).toBe(true);
+
+		// The owner still resolves config for an incoming handoff: an authorize-leg
+		// error lands a terminal `failed`, not "owner has no config" dead-letter.
+		const challenge = findChallengeByServer(db, OTHER_SITE, "linear");
+		if (!challenge) throw new Error("expected a raised challenge");
+		await wiring.consumeHandoffPayload({
+			challenge_id: challenge.id,
+			server_name: "linear",
+			state: "state-1",
+			redirect_uri: "http://localhost:3001/oauth/mcp/callback",
+			resource: SERVER_URL,
+			issuer: AS_ORIGIN,
+			client_id: "cfg-client",
+			error: "access_denied",
+		});
+		expect(log.some((l) => l.msg.includes("dead-lettered"))).toBe(false);
+		expect(log.find((l) => l.msg.includes("handoff failed"))?.fields.reason).toBe("access_denied");
+	});
 });

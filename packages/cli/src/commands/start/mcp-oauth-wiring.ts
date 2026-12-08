@@ -45,6 +45,7 @@ import {
 	findChallengeById,
 	findChallengesByServerName,
 	getClusterRemoteMcpServer,
+	listClusterRemoteMcpServers,
 } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
 import type { OauthMcpResolverBridge } from "@bound/web";
@@ -134,15 +135,21 @@ function localMcpServerNames(appContext: AppContext): Set<string> {
  * `headers` — those servers auto-discover OAuth from the upstream's 401 so an
  * operator can register a remote server with just a name and URL. Local
  * `mcp.json` servers without `auth` stay unauthenticated (R-MO2).
+ *
+ * Cluster registrations are also read straight from `cluster_config`: a server
+ * whose last connect attempt failed is dropped from the effective config so
+ * the next reload retries it, yet the owner must still resolve its config to
+ * exchange an incoming `mcp_auth_handoff` instead of dead-lettering it.
  */
 function oauthServers(
+	db: AppContext["db"],
 	getMcpConfig: McpConfigSource,
+	localNames: Set<string>,
 	isClusterServer: (name: string) => boolean,
 ): Map<string, OauthServerEntry> {
 	const out = new Map<string, OauthServerEntry>();
 	const cfg = getMcpConfig();
-	if (!cfg) return out;
-	for (const s of cfg.servers) {
+	for (const s of cfg?.servers ?? []) {
 		if (s.transport !== "http" || !s.url) continue;
 		if (s.auth?.type === "oauth") {
 			out.set(s.name, {
@@ -155,6 +162,18 @@ function oauthServers(
 		} else if (!s.auth && !s.headers && isClusterServer(s.name)) {
 			out.set(s.name, { name: s.name, url: s.url });
 		}
+	}
+	for (const { server } of listClusterRemoteMcpServers(db)) {
+		if (out.has(server.name) || localNames.has(server.name)) continue;
+		// Static-header registrations never use OAuth; everything else is either
+		// explicit OAuth or auto-discovered OAuth.
+		if (server.headers_credential_id) continue;
+		out.set(server.name, {
+			name: server.name,
+			url: server.url,
+			scopes: server.auth?.scopes,
+			clientId: server.auth?.client_id,
+		});
 	}
 	return out;
 }
@@ -200,6 +219,8 @@ export function createMcpOAuthWiring(
 			getClusterRemoteMcpServer(db, name)?.server.auth?.client_secret_credential_id,
 	});
 	const debouncer = new RaiseDebouncer();
+	const liveOauthServers = (): Map<string, OauthServerEntry> =>
+		oauthServers(db, getMcpConfig, localMcpServerNames(appContext), isClusterServer);
 
 	const providerFor = (server: MCPServerConfig): McpOAuthProvider | null => {
 		if (server.transport !== "http" || !server.url) return null;
@@ -236,7 +257,7 @@ export function createMcpOAuthWiring(
 	// cluster registration are immediately claimable and exchangeable without a
 	// daemon restart.
 	const resolveResolverConfig = (serverName: string): ResolverServerConfig | null => {
-		const s = oauthServers(getMcpConfig, isClusterServer).get(serverName);
+		const s = liveOauthServers().get(serverName);
 		if (!s) return null;
 		return { name: s.name, url: s.url, scopes: s.scopes, clientId: s.clientId };
 	};
@@ -245,7 +266,7 @@ export function createMcpOAuthWiring(
 	// The owner reads its own live config (url + client credentials it holds, R-MO4)
 	// to perform the code-for-token exchange (R-MO20).
 	const resolveOwnerConfig = (serverName: string): OwnerServerConfig | null => {
-		const s = oauthServers(getMcpConfig, isClusterServer).get(serverName);
+		const s = liveOauthServers().get(serverName);
 		if (!s) return null;
 		return {
 			name: s.name,
@@ -358,7 +379,7 @@ export function createMcpOAuthWiring(
 
 		// No existing challenge. Raise one if this host locally oauth-configures the
 		// server (pre-authorization), else send the operator to the config.
-		const entry = oauthServers(getMcpConfig, isClusterServer).get(serverName);
+		const entry = liveOauthServers().get(serverName);
 		if (!entry) {
 			return {
 				ok: false,

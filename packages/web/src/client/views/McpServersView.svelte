@@ -128,6 +128,12 @@
 
 	/** Server name → epoch ms of the last successful save from this view. */
 	let recentlySaved = $state<Record<string, number>>({});
+	/**
+	 * Server name → epoch ms at which this view saw its pending OAuth challenge
+	 * resolve. Owner and peers still have to reconnect and republish capabilities,
+	 * so the row reads as propagating until they converge or the window lapses.
+	 */
+	let recentlyAuthorized = $state<Record<string, number>>({});
 	/** Clock for the propagation window; ticks only while something propagates. */
 	let nowMs = $state(Date.now());
 
@@ -328,6 +334,16 @@
 	async function loadChallenges(): Promise<void> {
 		try {
 			const body = await client.listMcpChallengesByServer();
+			const resolvedAt = Date.now();
+			const resolved = Object.values(challengesByServer)
+				.filter((ch) => ch.status === "pending" && !(ch.serverName in body.servers))
+				.map((ch) => ch.serverName);
+			if (resolved.length > 0) {
+				const next = { ...recentlyAuthorized };
+				for (const name of resolved) next[name] = resolvedAt;
+				recentlyAuthorized = next;
+				nowMs = resolvedAt;
+			}
 			challengesByServer = body.servers;
 			challengeLoopback = body.loopback;
 			challengeCanResolve = body.canResolve;
@@ -363,6 +379,16 @@
 	}
 
 	function isPropagating(server: McpServer, now: number): boolean {
+		const authAt = recentlyAuthorized[server.name];
+		if (
+			authAt !== undefined &&
+			now - authAt < PROPAGATION_WINDOW_MS &&
+			(server.hosts.length === 0 ||
+				server.divergence.length > 0 ||
+				now - authAt < INITIAL_SAVE_FEEDBACK_MS)
+		) {
+			return true;
+		}
 		const remote = remoteByName.get(server.name);
 		if (!remote && server.source !== "cluster") return false;
 		const savedAt = recentlySaved[server.name];
@@ -383,29 +409,41 @@
 	const anyPropagating = $derived(propagatingNames.size > 0);
 
 	/**
-	 * Drop save markers once the window lapses, or early once hosts converge
-	 * (connected everywhere, no divergence) after the initial feedback period.
+	 * Drop save/authorization markers once the window lapses, or early once
+	 * hosts converge (connected everywhere, no divergence) after the initial
+	 * feedback period. Returns null when nothing was dropped.
 	 */
-	$effect(() => {
-		const now = nowMs;
-		const byName = new Map(allServers.map((s) => [s.name, s]));
+	function pruneMarkers(
+		markers: Record<string, number>,
+		byName: Map<string, McpServer>,
+		now: number,
+	): Record<string, number> | null {
 		let changed = false;
 		const next: Record<string, number> = {};
-		for (const [name, savedAt] of Object.entries(recentlySaved)) {
+		for (const [name, markedAt] of Object.entries(markers)) {
 			const server = byName.get(name);
-			const expired = now - savedAt >= PROPAGATION_WINDOW_MS;
+			const expired = now - markedAt >= PROPAGATION_WINDOW_MS;
 			const converged =
 				server !== undefined &&
 				server.hosts.length > 0 &&
 				server.divergence.length === 0 &&
-				now - savedAt >= INITIAL_SAVE_FEEDBACK_MS;
+				now - markedAt >= INITIAL_SAVE_FEEDBACK_MS;
 			if (expired || converged) {
 				changed = true;
 			} else {
-				next[name] = savedAt;
+				next[name] = markedAt;
 			}
 		}
-		if (changed) recentlySaved = next;
+		return changed ? next : null;
+	}
+
+	$effect(() => {
+		const now = nowMs;
+		const byName = new Map(allServers.map((s) => [s.name, s]));
+		const saved = pruneMarkers(recentlySaved, byName, now);
+		if (saved) recentlySaved = saved;
+		const authorized = pruneMarkers(recentlyAuthorized, byName, now);
+		if (authorized) recentlyAuthorized = authorized;
 	});
 
 	// While anything propagates: tick the clock each second and poll fast.

@@ -684,4 +684,47 @@ describe("McpServersView cluster registrations (#492)", () => {
 		expect(target.querySelector(".syncing-badge")?.textContent).toContain("syncing");
 		expect(target.querySelector('[data-testid="syncing-note"]')).toBeTruthy();
 	});
+
+	it("shows syncing and connecting… after a pending OAuth challenge resolves while no host has connected", async () => {
+		dom = installDom();
+		let challengeServers: Record<string, unknown> = {
+			linear: {
+				challengeId: "chal-1",
+				serverName: "linear",
+				scopeDemand: "",
+				failureReason: null,
+				status: "pending",
+			},
+		};
+		const staleRemote = {
+			...linearRemote,
+			has_headers: false,
+			modified_at: new Date(Date.now() - 120_000).toISOString(),
+		};
+		dom.route("GET", "/api/mcp/servers", () => ({ servers: [] }));
+		dom.route("GET", "/api/mcp/remote", () => ({ servers: [staleRemote] }));
+		dom.route("GET", "/api/mcp-challenges/by-server", () => ({
+			servers: challengeServers,
+			loopback: false,
+			canResolve: false,
+		}));
+		const { client } = await import("../../lib/bound");
+		const Component = (await import("../../views/McpServersView.svelte")).default;
+		const { target } = await dom.mount(Component, {});
+		await dom.settle();
+		expect(target.textContent).toContain("needs authorization");
+		expect(target.textContent).toContain("not connected yet");
+		expect(target.querySelector(".syncing-badge")).toBeNull();
+
+		challengeServers = {};
+		(client as unknown as { emit: (event: string, data: unknown) => void }).emit(
+			"mcp_challenges:updated",
+			{},
+		);
+		await dom.settle();
+		expect(target.textContent).not.toContain("needs authorization");
+		expect(target.querySelector(".syncing-badge")?.textContent).toContain("syncing");
+		expect(target.textContent).toContain("connecting…");
+		expect(target.textContent).not.toContain("not connected yet");
+	});
 });
