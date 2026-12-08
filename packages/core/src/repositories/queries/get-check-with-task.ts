@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { CheckTriggerMode } from "@bound/shared";
 import { getAll, getOne, queryBuilder } from "../../query-builder";
+import { findTaskWorkspaceBinding, formatWorkspaceRef } from "../workspace-bindings";
 
 /**
  * Cross-table reads joining `checks` to the linked event `tasks` row, mirroring
@@ -29,6 +30,10 @@ export interface CheckWithTaskRow {
 	model_hint: string | null;
 	/** 1 when the linked task has no_history = 1, else 0. */
 	no_history: number;
+	/** 1 when the check is operator-paused (#491). */
+	paused: number;
+	/** The event task's workspace binding (`name` / `name@host`), or null. */
+	workspace: string | null;
 }
 
 /**
@@ -55,19 +60,29 @@ function selectCheckWithTask() {
 			"c.thread_id",
 			"c.created_at",
 			"c.modified_at",
+			"c.paused",
 			"t.system_prompt_addition as prompt",
 			"t.model_hint as model_hint",
 			eb.case().when("t.no_history", "=", 1).then(1).else(0).end().as("no_history"),
 		])
-		.$castTo<CheckWithTaskRow>();
+		.$castTo<Omit<CheckWithTaskRow, "workspace">>();
+}
+
+/** Attach the task's workspace binding (lives in cluster_config, see workspace-bindings). */
+function withWorkspace(db: Database, row: Omit<CheckWithTaskRow, "workspace">): CheckWithTaskRow {
+	const ref = row.task_id ? findTaskWorkspaceBinding(db, row.task_id) : null;
+	return { ...row, workspace: ref ? formatWorkspaceRef(ref) : null };
 }
 
 /** List all live checks with their linked task fields, ordered by name. */
 export function listChecksWithTask(db: Database): CheckWithTaskRow[] {
-	return getAll(db, selectCheckWithTask().where("c.deleted", "=", 0).orderBy("c.name", "asc"));
+	return getAll(db, selectCheckWithTask().where("c.deleted", "=", 0).orderBy("c.name", "asc")).map(
+		(row) => withWorkspace(db, row),
+	);
 }
 
 /** Fetch a single live check by id with its linked task fields, or null. */
 export function getCheckWithTaskById(db: Database, id: string): CheckWithTaskRow | null {
-	return getOne(db, selectCheckWithTask().where("c.id", "=", id).where("c.deleted", "=", 0));
+	const row = getOne(db, selectCheckWithTask().where("c.id", "=", id).where("c.deleted", "=", 0));
+	return row ? withWorkspace(db, row) : null;
 }

@@ -1,7 +1,30 @@
 import type { Database } from "bun:sqlite";
-import { listClusterRemoteMcpServers } from "@bound/core";
+import {
+	countMcpToolCalls,
+	getMcpDisabledTools,
+	listClusterRemoteMcpServers,
+	listHostMcpInfo,
+	setMcpToolEnabled,
+} from "@bound/core";
 import { Hono } from "hono";
 import { createMcpRemoteRoutes, type McpRemoteRoutesDeps } from "./mcp-remote";
+
+/** Every server name any live host advertises, plus every cluster registration. */
+function listKnownMcpServerNames(db: Database): string[] {
+	const names = new Set<string>();
+	for (const row of listHostMcpInfo(db)) {
+		try {
+			const parsed: unknown = JSON.parse(row.mcp_servers ?? "[]");
+			if (Array.isArray(parsed)) {
+				for (const name of parsed) if (typeof name === "string") names.add(name);
+			}
+		} catch {
+			// Malformed column — the host contributes no names.
+		}
+	}
+	for (const entry of listClusterRemoteMcpServers(db)) names.add(entry.server.name);
+	return [...names].sort();
+}
 
 export function createMcpRoutes(
 	db: Database,
@@ -10,6 +33,53 @@ export function createMcpRoutes(
 	const app = new Hono()
 		// Cluster-registered remote MCP servers (#492), web router only.
 		.route("/remote", createMcpRemoteRoutes(db, remote))
+
+		/**
+		 * Per-tool call counts (#512) for every known server, aggregated from
+		 * persisted `tool_call` messages. Separate from `/servers` so the fast
+		 * propagation poll never pays for the message scan.
+		 */
+		.get("/tool-calls", (c) => {
+			try {
+				return c.json({ counts: countMcpToolCalls(db, listKnownMcpServerNames(db)) });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to count MCP tool calls", details: message }, 500);
+			}
+		})
+
+		/**
+		 * Enable or disable one tool (#513). Body: `{ enabled: boolean }`. The
+		 * toggle lives in cluster_config, so it replicates and every host's
+		 * dispatch honors it without a reconnect.
+		 */
+		.put("/servers/:server/tools/:tool", async (c) => {
+			const server = c.req.param("server");
+			const tool = c.req.param("tool");
+			let body: unknown;
+			try {
+				body = await c.req.json();
+			} catch {
+				return c.json({ error: "Request body must be JSON" }, 400);
+			}
+			const enabled =
+				body !== null && typeof body === "object"
+					? (body as { enabled?: unknown }).enabled
+					: undefined;
+			if (typeof enabled !== "boolean") {
+				return c.json({ error: "`enabled` must be a boolean" }, 400);
+			}
+			if (server.trim() === "" || tool.trim() === "") {
+				return c.json({ error: "Server and tool names are required" }, 400);
+			}
+			try {
+				const disabled = setMcpToolEnabled(db, server, tool, enabled, remote.siteId);
+				return c.json({ server, tool, enabled, disabled_tools: disabled });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to update MCP tool", details: message }, 500);
+			}
+		})
 
 		/**
 		 * Cluster-wide MCP capability inventory, read from the synced `hosts`
@@ -44,11 +114,25 @@ export function createMcpRoutes(
 
 				interface ServerCapability {
 					serverInfo?: Record<string, string>;
-					tools?: Array<{ name: string; description?: string; uiResourceUri?: string }>;
+					tools?: Array<{
+						name: string;
+						title?: string;
+						description?: string;
+						uiResourceUri?: string;
+						outputSchema?: unknown;
+						outputSchemaTruncated?: boolean;
+					}>;
 					prompts?: Array<{ name: string; description?: string }>;
 					resources?: Array<{
 						uri: string;
 						name?: string;
+						description?: string;
+						mimeType?: string;
+					}>;
+					resourceTemplates?: Array<{
+						uriTemplate: string;
+						name?: string;
+						title?: string;
 						description?: string;
 						mimeType?: string;
 					}>;
@@ -163,29 +247,34 @@ export function createMcpRoutes(
 						const reference = capable[0] ?? [...entries].sort(byRecency)[0];
 						const capability = reference?.capability;
 						const referenceAnnotations = reference?.annotations ?? {};
+						const disabledTools = getMcpDisabledTools(db, name);
 
 						const tools = Array.isArray(capability?.tools)
 							? capability.tools
-									.filter(
-										(t): t is { name: string; description?: string; uiResourceUri?: string } => {
-											return t !== null && typeof t === "object" && typeof t.name === "string";
-										},
-									)
+									.filter((t): t is NonNullable<ServerCapability["tools"]>[number] => {
+										return t !== null && typeof t === "object" && typeof t.name === "string";
+									})
 									.map((tool) => ({
 										name: tool.name,
+										...(typeof tool.title === "string" ? { title: tool.title } : {}),
 										...(typeof tool.description === "string"
 											? { description: tool.description }
 											: {}),
 										...(typeof tool.uiResourceUri === "string"
 											? { uiResourceUri: tool.uiResourceUri }
 											: {}),
+										...(tool.outputSchema !== undefined || tool.outputSchemaTruncated === true
+											? { hasOutputSchema: true }
+											: {}),
 										annotations: referenceAnnotations[tool.name] ?? {},
+										disabled: disabledTools.has(tool.name),
 									}))
 									.sort((a, b) => a.name.localeCompare(b.name))
 							: Object.entries(referenceAnnotations)
 									.map(([toolName, toolAnnotations]) => ({
 										name: toolName,
 										annotations: toolAnnotations,
+										disabled: disabledTools.has(toolName),
 									}))
 									.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -263,6 +352,9 @@ export function createMcpRoutes(
 							tools,
 							...(Array.isArray(capability?.prompts) ? { prompts: capability.prompts } : {}),
 							...(Array.isArray(capability?.resources) ? { resources: capability.resources } : {}),
+							...(Array.isArray(capability?.resourceTemplates)
+								? { resourceTemplates: capability.resourceTemplates }
+								: {}),
 							divergence,
 						};
 					});

@@ -29,6 +29,7 @@ import {
 	vaultKeyEntrySchema,
 	vaultKeyRingSchema,
 } from "@bound/shared";
+import { enforceOwnerOnlyAcl, type OwnerOnlyAclDeps } from "./owner-only-acl";
 
 /** File name of the vault key ring inside the data directory. */
 export const VAULT_KEY_FILE_NAME = "vault.key";
@@ -110,14 +111,23 @@ export function loadVaultKeyRingFile(path: string): VaultKeyRing | null {
 	return parseVaultKeyRing(text);
 }
 
-/** Atomically persist the ring via write-to-temp + rename with mode 0600 (R-CS3). */
-export function writeVaultKeyRingFile(path: string, ring: VaultKeyRing): void {
+/**
+ * Atomically persist the ring via write-to-temp + rename with mode 0600 and,
+ * on Windows, an owner-only DACL (R-CS3). The ACL is applied to the temp file
+ * before the rename, so the key bytes never sit at `path` under inherited ACEs.
+ */
+export function writeVaultKeyRingFile(
+	path: string,
+	ring: VaultKeyRing,
+	aclDeps?: OwnerOnlyAclDeps,
+): void {
 	const validated = validateVaultKeyRing(ring);
 	const tmp = join(dirname(path), `.${VAULT_KEY_FILE_NAME}.${randomBytes(6).toString("hex")}.tmp`);
 	try {
 		writeFileSync(tmp, serializeVaultKeyRing(validated), { mode: 0o600 });
 		// writeFileSync's mode is masked by umask; force owner-only explicitly.
 		chmodSync(tmp, 0o600);
+		enforceOwnerOnlyAcl(tmp, aclDeps);
 		renameSync(tmp, path);
 	} catch (error) {
 		try {

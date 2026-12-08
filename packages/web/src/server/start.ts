@@ -258,6 +258,7 @@ export async function createSyncServer(
 							db,
 							siteId: config.siteId,
 							eventBus,
+							resolveVaultKey: config.resolveVaultKey ?? null,
 						});
 					}
 

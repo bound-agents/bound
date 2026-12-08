@@ -135,6 +135,16 @@ export function findTaskWorkspaceBinding(db: Database, taskId: string): Workspac
 	return readBinding(db, `${TASK_WORKSPACE_KEY_PREFIX}${taskId}`);
 }
 
+/** Clear a task's workspace binding. Returns true when one was live. */
+export function clearTaskWorkspaceBinding(db: Database, taskId: string, siteId: string): boolean {
+	return clearBinding(db, `${TASK_WORKSPACE_KEY_PREFIX}${taskId}`, siteId);
+}
+
+/** Render a workspace reference back to its `name` / `name@host` form. */
+export function formatWorkspaceRef(ref: WorkspaceRef): string {
+	return formatRef(ref);
+}
+
 /**
  * Live thread→workspace bindings whose thread still exists and is not
  * soft-deleted. A deleted (archived) thread drops out, which is what lets the

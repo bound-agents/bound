@@ -52,6 +52,7 @@ import {
 	softDelete,
 	ThreadExecutor,
 	updateRow,
+	type VaultKeyRingManager,
 	writeMessageMetadata,
 } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
@@ -441,6 +442,8 @@ export interface ServerDeps {
 	forceSyncReconnect?: ForceSyncReconnect;
 	/** Replicated credential store (#493), forwarded to `/api/credentials` (web router only). */
 	credentialService?: import("@bound/web").WebServerConfig["credentialService"];
+	/** Vault key ring: seals and opens webhook HMAC secrets (R-CS25). */
+	vaultKeyRing?: VaultKeyRingManager | null;
 	/** #372 operator models.dev refresh, forwarded to `POST /api/status/catalog-refresh`. */
 	refreshModelsDev?: RefreshModelsDev;
 	/**
@@ -519,6 +522,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		sandboxExecutor,
 		credentialService,
 		getMcpConfig,
+		vaultKeyRing,
 	} = deps;
 
 	// Scheduled pre-check runner (#473). Constructed up front so the web API's
@@ -650,6 +654,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			...(refreshModelsDev && { refreshModelsDev }),
 			...(oauthProviders && { oauthProviders }),
 			credentialService: credentialService ?? null,
+			...(vaultKeyRing && { webhookSealingKey: () => vaultKeyRing.activeSealingKey() }),
 			runCheck: async (id: string, options: { dryRun: boolean }) => {
 				const check = findCheckById(appContext.db, id);
 				return check ? checkRunner.runCheck(check, options) : null;
@@ -691,6 +696,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				keyring,
 				logger: appContext.logger,
 				hubSiteId,
+				...(vaultKeyRing && { resolveVaultKey: (keyId: string) => vaultKeyRing.getKey(keyId) }),
 				keyManager,
 				wsConfig: {
 					idleTimeout: wsConfig.idle_timeout,

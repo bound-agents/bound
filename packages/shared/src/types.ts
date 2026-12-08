@@ -270,6 +270,8 @@ export interface Check extends SoftDeletable {
 	thread_id: string;
 	created_at: string;
 	modified_at: string;
+	/** 1 when an operator paused the check: the runner skips it (#491). */
+	paused: number;
 }
 
 export type SignatureFormat = "github" | "stripe" | "slack" | "raw" | "none";

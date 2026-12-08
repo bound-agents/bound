@@ -12,6 +12,7 @@ import {
 	loadKeypair,
 } from "@bound/sync";
 import { resolveDataDir } from "../lib/db";
+import { PSK_ENABLE_HINT } from "./sync-status";
 
 export interface KeygenArgs {
 	/** Signature algorithm to generate (default ml-dsa-87). */
@@ -51,12 +52,21 @@ export async function runKeygen(args: KeygenArgs): Promise<void> {
 		console.log(`Generated ${LOCAL_PSK_FILE} (mode 0600) in ${dataDir}`);
 		console.log("Add this under psk.json peers.<this host's site_id> on the hub:");
 		console.log(encoded);
+		console.log(
+			"PSK policy: both ends must hold the same key. Until the hub lists it, handshakes with the hub fail (no unkeyed fallback).",
+		);
+		console.log(
+			"Next: run `boundctl config reload psk` on both hosts, then confirm the PSK column reads `yes` in `boundctl sync-status`.",
+		);
 		return;
 	}
 	const alg = parseAlgorithm(args.alg);
 	const keypair = await generateHostKeypair(dataDir, alg);
 	console.log(`Generated ${alg} host keypair in ${dataDir}`);
 	printKeyringEntry(alg, encodeKeyringPublicKey(keypair));
+	console.log(
+		`Sync crypto suite: ${DEFAULT_CRYPTO_SUITE}. Pre-shared key: optional, off unless configured. To enable: ${PSK_ENABLE_HINT}.`,
+	);
 }
 
 /** Print the base64 SPKI public key of the staged `alg` keypair. */

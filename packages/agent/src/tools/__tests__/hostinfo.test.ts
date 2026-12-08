@@ -389,6 +389,7 @@ describe("hostinfo tool", () => {
 			const plainBlock = (result.split("Host: peer-plain")[1] ?? "").split("Host: ")[0];
 			expect(plainBlock).not.toContain("crypto:");
 			expect(result).not.toContain("mismatches");
+			expect(result).not.toContain("fix:");
 		});
 
 		it("falls back to the local hosts-row advertisement when host_meta has none", async () => {
@@ -409,6 +410,10 @@ describe("hostinfo tool", () => {
 
 			expect(result).toContain("⚠ Sync crypto mismatches:");
 			expect(result).toContain("psk: local-node has a PSK for peer-protected, but not the reverse");
+			expect(result).toContain(
+				"fix: a PSK pair fails its handshake until both ends hold the same key",
+			);
+			expect(result).toContain("boundctl config reload psk");
 		});
 
 		it("never renders key material from the advertisement", async () => {

@@ -168,4 +168,34 @@ describe("checks routes", () => {
 		expect((await app.fetch(new Request("http://localhost/"))).status).toBe(500);
 		expect((await post(app, { name: "ok", command: "true" })).status).toBe(500);
 	});
+
+	it("POST/PATCH carry workspace and paused (#491)", async () => {
+		const app = createChecksRoutes(db);
+		const res = await post(app, {
+			name: "ws",
+			command: "true",
+			workspace: "bound@laptop",
+			paused: true,
+		});
+		expect(res.status).toBe(201);
+		const created = (await res.json()) as Record<string, unknown>;
+		expect(created.workspace).toBe("bound@laptop");
+		expect(created.paused).toBe(true);
+
+		const patch = (body: Record<string, unknown>) =>
+			app.fetch(
+				new Request(`http://localhost/${created.id}`, {
+					method: "PATCH",
+					body: JSON.stringify(body),
+				}),
+			);
+		const resumed = (await (await patch({ paused: false, workspace: null })).json()) as Record<
+			string,
+			unknown
+		>;
+		expect(resumed.paused).toBe(false);
+		expect(resumed.workspace).toBeNull();
+		expect((await patch({ workspace: "bad ref" })).status).toBe(400);
+		expect((await patch({ paused: "no" })).status).toBe(400);
+	});
 });

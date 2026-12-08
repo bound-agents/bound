@@ -233,6 +233,23 @@ export function findHostSiteIdByName(db: Database, hostName: string): { site_id:
 	);
 }
 
+/**
+ * Every live host's raw `hosts.sync_crypto` advertisement (#430, #427), for
+ * `boundctl sync-status` PSK/suite diagnostics. Membership only, never keys.
+ */
+export function listHostSyncCryptoAdvertisements(
+	db: Database,
+): { site_id: string; host_name: string; sync_crypto: string | null }[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "host_name", "sync_crypto"])
+			.where("deleted", "=", 0)
+			.orderBy("host_name", "asc"),
+	);
+}
+
 /** The raw `hosts.sync_crypto` advertisement for one host row (#430), or null. */
 export function findHostSyncCryptoById(
 	db: Database,

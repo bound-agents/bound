@@ -73,6 +73,26 @@ describe("check commands", () => {
 		expect(() => checkShow(db, "disk")).toThrow("not found");
 	});
 
+	it("create/update/show handle --workspace and --pause/--resume (#491)", () => {
+		checkCreate(db, SITE_ID, { name: "ws", command: "true", workspace: "bound", paused: true });
+		expect(output).toContain("Workspace: bound");
+		expect(findCheckByName(db, "ws")?.paused).toBe(1);
+		checkShow(db, "ws");
+		expect(output).toContain("State:       paused");
+		expect(output).toContain("Workspace:   bound");
+
+		checkUpdate(db, SITE_ID, { name: "ws", resume: true, workspace: "" });
+		expect(findCheckByName(db, "ws")?.paused).toBe(0);
+		checkList(db);
+		expect(output.some((l) => l.startsWith("ws") && l.endsWith("active"))).toBe(true);
+		output.length = 0;
+		checkShow(db, "ws");
+		expect(output).toContain("Workspace:   -");
+		expect(() => checkUpdate(db, SITE_ID, { name: "ws", pause: true, resume: true })).toThrow(
+			"mutually exclusive",
+		);
+	});
+
 	it("run posts to the daemon's run endpoint and prints the result", async () => {
 		checkCreate(db, SITE_ID, { name: "disk", command: "df" });
 		const id = findCheckByName(db, "disk")?.id;

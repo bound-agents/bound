@@ -183,7 +183,9 @@ export class CheckRunner {
 		try {
 			const nowMs = (this.deps.now ?? Date.now)();
 			for (const check of listActiveChecks(this.deps.db)) {
-				if (!isCheckDue(check, nowMs)) continue;
+				// Paused checks (#491) stay defined but never run on cadence; a
+				// manual test run (runCheck) still works.
+				if (check.paused === 1 || !isCheckDue(check, nowMs)) continue;
 				try {
 					await this.runCheck(check);
 				} catch (error) {

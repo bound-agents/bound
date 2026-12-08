@@ -43,13 +43,16 @@ import {
 	resourceReadResultSchema,
 	resultPayloadSchema,
 } from "@bound/shared";
-import type { MCPClient, Resource, ResourceContent } from "./mcp-client";
+import { UriTemplate } from "@modelcontextprotocol/client";
+import type { MCPClient, Resource, ResourceContent, ResourceTemplate } from "./mcp-client";
 import {
 	buildResourcePathIndex,
+	encodeResourcePathSegment,
 	MCP_RESOURCE_MOUNT,
 	type ResourcePathEntry,
 	type ResourcePathIndex,
 	resourceIndexKey,
+	resourceUriToRelativePath,
 } from "./mcp-resource-paths";
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { findEligibleHosts, routeRelayRequest, type TopologyRole } from "./relay-router";
@@ -89,6 +92,12 @@ interface InventoryResource {
 	size?: number;
 }
 
+/** One `resources/templates/list` entry, reduced to what template reads need. */
+interface InventoryTemplate {
+	uriTemplate: string;
+	mimeType?: string;
+}
+
 interface CachedContent {
 	at: number;
 	content: ResourceContent;
@@ -116,9 +125,23 @@ function toInventory(resources: Resource[]): InventoryResource[] {
 	}));
 }
 
-/** Parse one host row's `mcp_capabilities` into per-server resource inventories. */
-function parseCapabilityResources(raw: string | null): Map<string, InventoryResource[]> {
-	const out = new Map<string, InventoryResource[]>();
+function toTemplateInventory(templates: ResourceTemplate[]): InventoryTemplate[] {
+	return templates
+		.filter((t) => typeof t.uriTemplate === "string" && t.uriTemplate.length > 0)
+		.map((t) => ({
+			uriTemplate: t.uriTemplate,
+			...(typeof t.mimeType === "string" ? { mimeType: t.mimeType } : {}),
+		}));
+}
+
+interface ParsedCapabilities {
+	resources: Map<string, InventoryResource[]>;
+	templates: Map<string, InventoryTemplate[]>;
+}
+
+/** Parse one host row's `mcp_capabilities` into per-server resource and template inventories. */
+function parseCapabilityResources(raw: string | null): ParsedCapabilities {
+	const out: ParsedCapabilities = { resources: new Map(), templates: new Map() };
 	if (!raw) return out;
 	let parsed: unknown;
 	try {
@@ -128,7 +151,21 @@ function parseCapabilityResources(raw: string | null): Map<string, InventoryReso
 	}
 	if (!parsed || typeof parsed !== "object") return out;
 	for (const [server, capability] of Object.entries(parsed as Record<string, unknown>)) {
-		const resources = (capability as { resources?: unknown } | null)?.resources;
+		const cap = capability as { resources?: unknown; resourceTemplates?: unknown } | null;
+		const templates = cap?.resourceTemplates;
+		if (Array.isArray(templates)) {
+			const list: InventoryTemplate[] = [];
+			for (const t of templates) {
+				const entry = (t ?? {}) as Record<string, unknown>;
+				if (typeof entry.uriTemplate !== "string" || entry.uriTemplate.length === 0) continue;
+				list.push({
+					uriTemplate: entry.uriTemplate,
+					...(typeof entry.mimeType === "string" ? { mimeType: entry.mimeType } : {}),
+				});
+			}
+			out.templates.set(server, list);
+		}
+		const resources = cap?.resources;
 		if (!Array.isArray(resources)) continue;
 		const list: InventoryResource[] = [];
 		for (const r of resources) {
@@ -142,9 +179,75 @@ function parseCapabilityResources(raw: string | null): Map<string, InventoryReso
 				...(typeof entry.size === "number" ? { size: entry.size } : {}),
 			});
 		}
-		out.set(server, list);
+		out.resources.set(server, list);
 	}
 	return out;
+}
+
+function safeDecodeSegment(segment: string): string {
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return segment;
+	}
+}
+
+/** Decode one VFS path segment back into URI path text, keeping URI delimiters escaped. */
+function segmentToUriText(segment: string): string {
+	return safeDecodeSegment(segment).replace(/[/?#%]/g, (ch) =>
+		ch === "%" ? "%25" : `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+	);
+}
+
+/**
+ * Candidate resource URIs whose `/mcp` path could be `segments`
+ * (`[scheme, authority-or-_, ...path]`). The path encoding is not injective
+ * (an empty authority and an opaque URI both use `_`; a query rides inside the
+ * leaf before its extension), so this returns every plausible inverse; the
+ * caller keeps only candidates that round-trip to the same path.
+ */
+export function candidateUrisForSegments(segments: string[]): string[] {
+	const [schemeSeg, authSeg, ...pathSegs] = segments;
+	if (!schemeSeg || authSeg === undefined || pathSegs.length === 0) return [];
+	const scheme = safeDecodeSegment(schemeSeg);
+	const head = pathSegs.slice(0, -1).map(segmentToUriText);
+	const leaf = pathSegs[pathSegs.length - 1] as string;
+
+	// Leaf variants: plain, empty (`_` is the empty-leaf marker), and with an
+	// encoded `?query`/`#fragment` suffix moved back after the extension.
+	const leaves = new Set<string>([segmentToUriText(leaf)]);
+	if (leaf === "_") leaves.add("");
+	const suffixAt = leaf.search(/%3F|%23/);
+	if (suffixAt >= 0) {
+		const stem = leaf.slice(0, suffixAt);
+		const rest = leaf.slice(suffixAt);
+		const ext = /\.[A-Za-z0-9]{1,10}$/.exec(rest)?.[0] ?? "";
+		const suffix = ext ? rest.slice(0, -ext.length) : rest;
+		const stemText = stem === "_" ? "" : segmentToUriText(stem);
+		const decodedSuffix = suffix.replace(/%3F|%23/g, (m) => (m === "%3F" ? "\u0000?" : "\u0000#"));
+		const parts = decodedSuffix
+			.split("\u0000")
+			.filter(Boolean)
+			.map((p) => `${p[0]}${safeDecodeSegment(p.slice(1))}`)
+			.join("");
+		leaves.add(`${stemText}${ext}${parts}`);
+	}
+
+	const out = new Set<string>();
+	for (const leafText of leaves) {
+		const path = [...head, leafText].join("/");
+		if (authSeg === "_") {
+			out.add(`${scheme}:///${path}`);
+			out.add(`${scheme}:${path}`);
+			out.add(`${scheme}:/${path}`);
+			out.add(`${scheme}://_/${path}`);
+		} else {
+			const authority = safeDecodeSegment(authSeg);
+			out.add(`${scheme}://${authority}/${path}`);
+			if (path === "") out.add(`${scheme}://${authority}`);
+		}
+	}
+	return [...out];
 }
 
 /**
@@ -177,19 +280,30 @@ export class McpResourceFs implements IFileSystem {
 	/** Live local inventories, keyed by server, with the client they came from. */
 	private readonly localInventory = new Map<
 		string,
-		{ client: MCPClient; generation: number; resources: InventoryResource[] }
+		{
+			client: MCPClient;
+			generation: number;
+			resources: InventoryResource[];
+			templates: InventoryTemplate[];
+		}
 	>();
 	private readonly pendingRefresh = new Map<string, Promise<void>>();
 	private readonly attached = new WeakSet<MCPClient>();
-	private readonly subscribed = new WeakMap<MCPClient, Set<string>>();
+	/** URIs subscribed per client, scoped to the session generation they were made on. */
+	private readonly subscribed = new WeakMap<MCPClient, { generation: number; uris: Set<string> }>();
+	private readonly compiledTemplates = new Map<string, UriTemplate | null>();
 	private readonly contentCache = new Map<string, CachedContent>();
 	private readonly inflight = new Map<string, Promise<ResourceContent>>();
 
 	private localVersion = 0;
 	private remoteSignature = "";
 	private remoteCache = new Map<string, InventoryResource[]>();
+	private remoteTemplates = new Map<string, InventoryTemplate[]>();
 	private remoteOwners = new Map<string, string>();
 	private ownRowCache = new Map<string, InventoryResource[]>();
+	private ownRowTemplates = new Map<string, InventoryTemplate[]>();
+	/** Resource templates per served server, rebuilt with the index. */
+	private templates = new Map<string, InventoryTemplate[]>();
 	private indexSignature = "";
 	private index: ResourcePathIndex = buildResourcePathIndex([]);
 	private resourceMeta = new Map<string, InventoryResource>();
@@ -241,22 +355,30 @@ export class McpResourceFs implements IFileSystem {
 	private attach(serverName: string, client: MCPClient): void {
 		if (this.attached.has(client)) return;
 		this.attached.add(client);
+		const republish = (reason: string): void => {
+			void Promise.resolve()
+				.then(() => this.onLocalInventoryChanged?.(serverName))
+				.catch((error) => {
+					this.logger?.warn("[mcp-resources] inventory republish failed", {
+						server: serverName,
+						reason,
+						error: formatError(error),
+					});
+				});
+		};
 		client.onResourcesListChanged?.(() => {
 			if (this.clients.get(serverName) !== client) return;
 			this.invalidateServer(serverName);
-			void this.refreshServer(serverName).then(async () => {
-				try {
-					await this.onLocalInventoryChanged?.(serverName);
-				} catch (error) {
-					this.logger?.warn("[mcp-resources] inventory republish failed", {
-						server: serverName,
-						error: formatError(error),
-					});
-				}
-			});
+			void this.refreshServer(serverName).then(() => republish("resources/list_changed"));
 		});
 		client.onResourceUpdated?.((uri) => {
 			this.contentCache.delete(resourceIndexKey(serverName, uri));
+		});
+		// Prompt inventories live in the same replicated capability row; a
+		// `prompts/list_changed` republishes it without a restart (#522).
+		client.onPromptsListChanged?.(() => {
+			if (this.clients.get(serverName) !== client) return;
+			republish("prompts/list_changed");
 		});
 	}
 
@@ -269,41 +391,75 @@ export class McpResourceFs implements IFileSystem {
 			if (!client?.isConnected()) return;
 			const caps = client.getServerCapabilities?.();
 			let resources: InventoryResource[] = [];
+			let templates: InventoryTemplate[] = [];
 			if (!caps || caps.resources) {
-				try {
-					resources = toInventory(await client.listResources());
-				} catch (error) {
-					this.logger?.warn("[mcp-resources] listResources failed", {
-						server: serverName,
-						error: formatError(error),
-					});
-				}
+				const [listed, listedTemplates] = await Promise.all([
+					client.listResources().then(toInventory, (error) => {
+						this.logger?.warn("[mcp-resources] listResources failed", {
+							server: serverName,
+							error: formatError(error),
+						});
+						return [] as InventoryResource[];
+					}),
+					caps && typeof client.listResourceTemplates === "function"
+						? client.listResourceTemplates().then(toTemplateInventory, (error) => {
+								this.logger?.warn("[mcp-resources] listResourceTemplates failed", {
+									server: serverName,
+									error: formatError(error),
+								});
+								return [] as InventoryTemplate[];
+							})
+						: Promise.resolve([] as InventoryTemplate[]),
+				]);
+				resources = listed;
+				templates = listedTemplates;
 			}
 			this.localInventory.set(serverName, {
 				client,
 				generation: connectionGeneration(client),
 				resources,
+				templates,
 			});
 			this.localVersion++;
 			if ((caps?.resources as { subscribe?: boolean } | undefined)?.subscribe) {
-				await this.subscribeAll(client, resources);
+				await this.syncSubscriptions(client, resources);
 			}
 		})().finally(() => this.pendingRefresh.delete(serverName));
 		this.pendingRefresh.set(serverName, run);
 		return run;
 	}
 
-	private async subscribeAll(client: MCPClient, resources: InventoryResource[]): Promise<void> {
-		let set = this.subscribed.get(client);
-		if (!set) {
-			set = new Set();
-			this.subscribed.set(client, set);
+	/**
+	 * Subscribe to every listed resource not yet subscribed on this session, and
+	 * `resources/unsubscribe` every previously subscribed URI the new listing no
+	 * longer contains. A reconnect starts a new session, so subscriptions made
+	 * on an older generation are forgotten (the server dropped them) and redone.
+	 */
+	private async syncSubscriptions(
+		client: MCPClient,
+		resources: InventoryResource[],
+	): Promise<void> {
+		const generation = connectionGeneration(client);
+		let state = this.subscribed.get(client);
+		if (!state || state.generation !== generation) {
+			state = { generation, uris: new Set() };
+			this.subscribed.set(client, state);
 		}
-		for (const r of resources) {
-			if (set.has(r.uri)) continue;
-			set.add(r.uri);
+		const listed = new Set(resources.map((r) => r.uri));
+		for (const uri of [...state.uris]) {
+			if (listed.has(uri)) continue;
+			state.uris.delete(uri);
 			try {
-				await client.subscribeResource(r.uri);
+				await client.unsubscribeResource?.(uri);
+			} catch {
+				// Best-effort: a stale subscription only costs a spurious `updated` notification.
+			}
+		}
+		for (const uri of listed) {
+			if (state.uris.has(uri)) continue;
+			state.uris.add(uri);
+			try {
+				await client.subscribeResource(uri);
 			} catch {
 				// Best-effort: an unsubscribed resource still reads live after the cache TTL.
 			}
@@ -332,23 +488,30 @@ export class McpResourceFs implements IFileSystem {
 		if (signature === this.remoteSignature) return signature;
 		this.remoteSignature = signature;
 		const remote = new Map<string, InventoryResource[]>();
+		const remoteTemplates = new Map<string, InventoryTemplate[]>();
 		const owners = new Map<string, string>();
 		const own = new Map<string, InventoryResource[]>();
+		const ownTemplates = new Map<string, InventoryTemplate[]>();
 		for (const row of rows) {
 			const parsed = parseCapabilityResources(row.mcp_capabilities);
 			if (row.site_id === this.siteId) {
-				for (const [server, list] of parsed) own.set(server, list);
+				for (const [server, list] of parsed.resources) own.set(server, list);
+				for (const [server, list] of parsed.templates) ownTemplates.set(server, list);
 				continue;
 			}
-			for (const [server, list] of parsed) {
-				if (remote.has(server)) continue;
-				remote.set(server, list);
+			const servers = new Set([...parsed.resources.keys(), ...parsed.templates.keys()]);
+			for (const server of servers) {
+				if (owners.has(server)) continue;
+				remote.set(server, parsed.resources.get(server) ?? []);
+				remoteTemplates.set(server, parsed.templates.get(server) ?? []);
 				owners.set(server, row.site_id);
 			}
 		}
 		this.remoteCache = remote;
+		this.remoteTemplates = remoteTemplates;
 		this.remoteOwners = owners;
 		this.ownRowCache = own;
+		this.ownRowTemplates = ownTemplates;
 		return signature;
 	}
 
@@ -367,8 +530,14 @@ export class McpResourceFs implements IFileSystem {
 		const entries: ResourcePathEntry[] = [];
 		const meta = new Map<string, InventoryResource>();
 		const servers = new Set<string>();
-		const add = (serverName: string, list: InventoryResource[]): void => {
+		const templates = new Map<string, InventoryTemplate[]>();
+		const add = (
+			serverName: string,
+			list: InventoryResource[],
+			templateList: InventoryTemplate[],
+		): void => {
 			servers.add(serverName);
+			if (templateList.length > 0) templates.set(serverName, templateList);
 			for (const r of list) {
 				entries.push({ serverName, uri: r.uri });
 				meta.set(resourceIndexKey(serverName, r.uri), r);
@@ -378,18 +547,61 @@ export class McpResourceFs implements IFileSystem {
 		for (const serverName of localNames) {
 			// Not yet listed live (fresh client): fall back to this host's own synced row.
 			const live = this.localInventory.get(serverName);
-			add(serverName, live?.resources ?? this.ownRowCache.get(serverName) ?? []);
+			add(
+				serverName,
+				live?.resources ?? this.ownRowCache.get(serverName) ?? [],
+				live?.templates ?? this.ownRowTemplates.get(serverName) ?? [],
+			);
 		}
 		for (const [serverName, list] of this.remoteCache) {
 			if (local.has(serverName)) continue;
-			add(serverName, list);
+			add(serverName, list, this.remoteTemplates.get(serverName) ?? []);
 		}
 
 		this.index = buildResourcePathIndex(entries, servers);
 		this.resourceMeta = meta;
+		this.templates = templates;
 		this.indexSignature = signature;
 		this.builtAt = new Date();
 		return this.index;
+	}
+
+	private compileTemplate(uriTemplate: string): UriTemplate | null {
+		if (this.compiledTemplates.has(uriTemplate)) {
+			return this.compiledTemplates.get(uriTemplate) ?? null;
+		}
+		let compiled: UriTemplate | null = null;
+		try {
+			compiled = new UriTemplate(uriTemplate);
+		} catch {
+			// A malformed template never matches.
+		}
+		this.compiledTemplates.set(uriTemplate, compiled);
+		return compiled;
+	}
+
+	/**
+	 * Resolve a path absent from the static index against the owning server's
+	 * resource templates: the path is inverted into candidate URIs, and the
+	 * first candidate that both round-trips to the same path and matches an
+	 * advertised RFC 6570 template is read on demand (#519).
+	 */
+	private resolveTemplatePath(p: string): ResourcePathEntry | undefined {
+		const parts = p.split("/").filter(Boolean);
+		if (parts.length < 4) return undefined;
+		const serverSeg = parts[0] as string;
+		for (const [serverName, templates] of this.templates) {
+			if (encodeResourcePathSegment(serverName) !== serverSeg) continue;
+			for (const uri of candidateUrisForSegments(parts.slice(1))) {
+				if (resourceUriToRelativePath(serverName, uri) !== p) continue;
+				for (const template of templates) {
+					if (this.compileTemplate(template.uriTemplate)?.match(uri)) {
+						return { serverName, uri };
+					}
+				}
+			}
+		}
+		return undefined;
 	}
 
 	// ─── Path helpers ────────────────────────────────────────────────
@@ -411,6 +623,8 @@ export class McpResourceFs implements IFileSystem {
 		if (index.dirs.has(p)) {
 			throw fsError("EISDIR", `illegal operation on a directory, read '${this.display(p)}'`);
 		}
+		const templated = this.resolveTemplatePath(p);
+		if (templated) return templated;
 		throw fsError("ENOENT", `no such file or directory, open '${this.display(p)}'`);
 	}
 
@@ -483,13 +697,14 @@ export class McpResourceFs implements IFileSystem {
 	async exists(path: string): Promise<boolean> {
 		const p = this.normalize(path);
 		const index = this.getIndex();
-		return index.byPath.has(p) || index.dirs.has(p);
+		return index.byPath.has(p) || index.dirs.has(p) || this.resolveTemplatePath(p) !== undefined;
 	}
 
 	async stat(path: string): Promise<FsStat> {
 		const p = this.normalize(path);
 		const index = this.getIndex();
-		const entry = index.byPath.get(p);
+		const entry =
+			index.byPath.get(p) ?? (index.dirs.has(p) ? undefined : this.resolveTemplatePath(p));
 		if (entry) {
 			const meta = this.resourceMeta.get(resourceIndexKey(entry.serverName, entry.uri));
 			return {

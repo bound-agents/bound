@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
 import { BOUND_NAMESPACE, deterministicUUID, type SignatureFormat } from "@bound/shared";
-import { insertRow, updateRow } from "../change-log";
+import { insertRow, updateRow, withTx } from "../change-log";
+import type { SealingKey } from "../credentials/envelope";
+import { sealWebhookSecret } from "../credentials/webhook-secrets";
 import { findWebhookDeletedFlagById } from "./webhooks";
 
 export interface CreateWebhookBindingInput {
@@ -11,6 +13,13 @@ export interface CreateWebhookBindingInput {
 	prompt: string | null;
 	modelHint: string | null;
 	noHistory: 0 | 1;
+	/**
+	 * Active vault sealing key (R-CS25). When present the secret is sealed into
+	 * `credentials` and `webhooks.secret` stays `""`; when absent (e.g.
+	 * `boundctl`, which never opens `vault.key`) it is written in plaintext for
+	 * the daemon's migration sweep to seal.
+	 */
+	sealingKey?: SealingKey | null;
 }
 
 export interface CreatedWebhookBinding {
@@ -97,7 +106,7 @@ export function createWebhookBinding(
 	const webhookId = deterministicUUID(BOUND_NAMESPACE, `webhook:${name}`);
 	const row = {
 		name,
-		secret,
+		secret: input.sealingKey ? "" : secret,
 		signature_format: signatureFormat,
 		description,
 		task_id: taskId,
@@ -106,7 +115,22 @@ export function createWebhookBinding(
 		deleted: 0,
 		modified_at: now,
 	};
-	if (findWebhookDeletedFlagById(db, webhookId)) updateRow(db, "webhooks", webhookId, row, siteId);
-	else insertRow(db, "webhooks", { id: webhookId, ...row }, siteId);
+	const { sealingKey } = input;
+	if (!sealingKey) {
+		if (findWebhookDeletedFlagById(db, webhookId))
+			updateRow(db, "webhooks", webhookId, row, siteId);
+		else insertRow(db, "webhooks", { id: webhookId, ...row }, siteId);
+	} else {
+		// The `secret = ""` webhook row and its sealed credential commit together,
+		// so a failed seal never leaves a binding with no readable secret.
+		withTx(db, () => {
+			if (findWebhookDeletedFlagById(db, webhookId)) {
+				updateRow(db, "webhooks", webhookId, row, siteId);
+			} else {
+				insertRow(db, "webhooks", { id: webhookId, ...row }, siteId);
+			}
+			sealWebhookSecret(db, siteId, webhookId, secret, sealingKey, { clearPlaintext: false });
+		});
+	}
 	return { webhookId, taskId, threadId, secret };
 }

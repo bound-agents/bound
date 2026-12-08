@@ -13,6 +13,8 @@ import {
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
 	getClientToolCallStatus,
+	getMcpDisabledTools,
+	isMcpToolDisabled,
 	LOCAL_WORK_TARGET,
 	readDurablePartsByStreamId,
 	recordRelayCycle,
@@ -2099,7 +2101,14 @@ export class RelayProcessor {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			const help = formatMcpHelp(serverName, tools, helpTarget);
+			// Operator-disabled tools (#513) stay out of relayed help, matching the
+			// local dispatch path; an unreadable toggle row fails open.
+			let disabledTools = new Set<string>();
+			try {
+				disabledTools = getMcpDisabledTools(this.db, serverName);
+			} catch {}
+			const visibleTools = tools.filter((t) => !disabledTools.has(t.name));
+			const help = formatMcpHelp(serverName, visibleTools, helpTarget);
 			const helpResult: ResultPayload = {
 				stdout: help.stdout,
 				stderr: help.stderr,
@@ -2138,6 +2147,12 @@ export class RelayProcessor {
 			"relay.tool_call.registry",
 			{ "mcp.server": serverName, "mcp.subcommand": subcommand },
 			async (span) => {
+				// Operator toggle (#513): the replicated cluster_config row is the
+				// authority on every host, so a relayed call cannot bypass it.
+				if (isMcpToolDisabled(this.db, serverName, subcommand)) {
+					span.setAttribute("mcp.registry.outcome", "disabled");
+					throw new Error(`Subcommand ${subcommand} is disabled by the operator`);
+				}
 				const found = dispatchTable.get(subcommand);
 				if (!found) {
 					span.setAttribute("mcp.registry.outcome", "unknown_subcommand");

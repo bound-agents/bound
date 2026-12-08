@@ -3,6 +3,7 @@ import {
 	createCheckBinding,
 	deleteCheckBinding,
 	findCheckByName,
+	getCheckWithTaskById,
 	listChecksWithTask,
 	updateCheckBinding,
 } from "@bound/core";
@@ -34,6 +35,10 @@ export interface CheckCreateOptions {
 	readonly prompt?: string;
 	readonly model?: string;
 	readonly noHistory?: boolean;
+	/** Headless `boundless --workspace` target: `name` or `name@host`. */
+	readonly workspace?: string;
+	/** Create the check paused. */
+	readonly paused?: boolean;
 }
 
 export function checkCreate(db: Database, siteId: string, options: CheckCreateOptions): void {
@@ -49,12 +54,16 @@ export function checkCreate(db: Database, siteId: string, options: CheckCreateOp
 		prompt: options.prompt || null,
 		model_hint: options.model,
 		no_history: options.noHistory === true,
+		workspace: options.workspace,
+		paused: options.paused === true,
 	});
 	const check = findCheckByName(db, options.name);
 	console.log(`Check created: ${options.name}`);
 	console.log(`Trigger: ${check?.trigger_mode}`);
 	console.log(`Interval: ${check?.interval_seconds}s  Timeout: ${check?.timeout_seconds}s`);
 	console.log(`Event key: check:${options.name}`);
+	if (options.workspace) console.log(`Workspace: ${options.workspace}`);
+	if (options.paused) console.log("Paused: the runner skips it until resumed.");
 	if (check?.trigger_mode === "on_change") {
 		console.log("The first run seeds the output cursor and wakes nothing.");
 	}
@@ -66,8 +75,10 @@ export function checkList(db: Database): void {
 		console.log("No checks found.");
 		return;
 	}
-	console.log("NAME              TRIGGER      EVERY   LAST RUN             EXIT  LAST FIRED");
-	console.log("-".repeat(92));
+	console.log(
+		"NAME              TRIGGER      EVERY   LAST RUN             EXIT  LAST FIRED           STATE",
+	);
+	console.log("-".repeat(100));
 	for (const row of rows) {
 		const name = row.name.padEnd(17);
 		const trigger = row.trigger_mode.padEnd(12);
@@ -78,13 +89,15 @@ export function checkList(db: Database): void {
 			: row.last_exit_code === null
 				? "-"
 				: `${row.last_exit_code}`;
-		const fired = (row.last_fired_at ?? "never").slice(0, 19);
-		console.log(`${name} ${trigger} ${every} ${lastRun} ${exit.padEnd(5)} ${fired}`);
+		const fired = (row.last_fired_at ?? "never").slice(0, 19).padEnd(20);
+		const state = row.paused === 1 ? "paused" : "active";
+		console.log(`${name} ${trigger} ${every} ${lastRun} ${exit.padEnd(5)} ${fired} ${state}`);
 	}
 }
 
 export function checkShow(db: Database, name: string): void {
-	const check = findCheckByName(db, name);
+	const found = findCheckByName(db, name);
+	const check = found ? getCheckWithTaskById(db, found.id) : null;
 	if (!check) throw new Error(`Check '${name}' not found.`);
 	console.log(`Name:        ${check.name}`);
 	console.log(`Command:     ${check.command}`);
@@ -92,6 +105,8 @@ export function checkShow(db: Database, name: string): void {
 	console.log(`Interval:    ${check.interval_seconds}s`);
 	console.log(`Timeout:     ${check.timeout_seconds}s`);
 	console.log(`Description: ${check.description ?? ""}`);
+	console.log(`State:       ${check.paused === 1 ? "paused" : "active"}`);
+	console.log(`Workspace:   ${check.workspace ?? "-"}`);
 	console.log(`Last run:    ${check.last_run_at ?? "never"}`);
 	console.log(`Last exit:   ${check.last_exit_code ?? "-"}`);
 	if (check.last_error) console.log(`Last error:  ${check.last_error}`);
@@ -122,12 +137,19 @@ export interface CheckUpdateOptions {
 	readonly model?: string;
 	readonly noHistory?: boolean;
 	readonly history?: boolean;
+	/** `""` clears the workspace binding. */
+	readonly workspace?: string;
+	readonly pause?: boolean;
+	readonly resume?: boolean;
 }
 
 export function checkUpdate(db: Database, siteId: string, options: CheckUpdateOptions): void {
 	if (!options.name) throw new Error("--name is required");
 	if (options.noHistory && options.history) {
 		throw new Error("--no-history and --history are mutually exclusive");
+	}
+	if (options.pause && options.resume) {
+		throw new Error("--pause and --resume are mutually exclusive");
 	}
 	const check = findCheckByName(db, options.name);
 	if (!check) throw new Error(`Check '${options.name}' not found.`);
@@ -143,6 +165,9 @@ export function checkUpdate(db: Database, siteId: string, options: CheckUpdateOp
 		...(options.model !== undefined && { model_hint: options.model }),
 		...(options.noHistory && { no_history: true }),
 		...(options.history && { no_history: false }),
+		...(options.workspace !== undefined && { workspace: options.workspace }),
+		...(options.pause && { paused: true }),
+		...(options.resume && { paused: false }),
 	});
 	console.log(`Check '${options.name}' updated.`);
 }

@@ -355,6 +355,42 @@ describe("relayed tool_call registry cache and phase spans (#411)", () => {
 		expect(call?.attributes["mcp.outcome"]).toBe("exception");
 		expect(call?.status.code).toBe(2); // SpanStatusCode.ERROR
 	});
+
+	it("refuses an operator-disabled tool (#513) and admits it again once re-enabled", async () => {
+		const { setMcpToolEnabled } = await import("@bound/core");
+		const client = new FakeMcpClient(["alpha"]);
+		startProcessor(client);
+		setMcpToolEnabled(db, "srv", "alpha", false, SITE);
+		const refused = await relay({ subcommand: "alpha" });
+		expect(refused.kind).toBe("error");
+		expect(String(refused.payload.error)).toContain("disabled by the operator");
+		expect(
+			phaseSpan(refused.id, "relay.tool_call.registry")?.attributes["mcp.registry.outcome"],
+		).toBe("disabled");
+		expect(client.calls).toEqual([]);
+
+		setMcpToolEnabled(db, "srv", "alpha", true, SITE);
+		const admitted = await relay({ subcommand: "alpha" });
+		expect(admitted.kind).toBe("result");
+		expect(client.calls).toEqual(["alpha"]);
+	});
+
+	it("omits an operator-disabled tool (#513) from relayed help stdout", async () => {
+		const { setMcpToolEnabled } = await import("@bound/core");
+		const client = new FakeMcpClient(["alpha", "beta"]);
+		startProcessor(client);
+		setMcpToolEnabled(db, "srv", "beta", false, SITE);
+		const help = await relay({ subcommand: "help" });
+		expect(help.kind).toBe("result");
+		const stdout = String(help.payload.stdout);
+		expect(stdout).toContain("alpha");
+		expect(stdout).not.toContain("beta");
+		expect(client.calls).toEqual([]);
+
+		setMcpToolEnabled(db, "srv", "beta", true, SITE);
+		const restored = await relay({ subcommand: "help" });
+		expect(String(restored.payload.stdout)).toContain("beta");
+	});
 });
 
 describe("MCPClient tools/list_changed wiring (#411)", () => {

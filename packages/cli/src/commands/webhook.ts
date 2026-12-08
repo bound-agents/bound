@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
 	createWebhookBinding,
+	deleteWebhookSecret,
 	findClusterConfigValueByKey,
 	findWebhookIdAndTaskIdByName,
 	findWebhookIdByName,
@@ -9,6 +10,7 @@ import {
 	listWebhooksForCli,
 	softDelete,
 	updateRow,
+	withTx,
 } from "@bound/core";
 import type { SignatureFormat } from "@bound/shared";
 import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
@@ -162,7 +164,10 @@ export function webhookDelete(db: Database, siteId: string, name: string): void 
 	}
 
 	// Soft-delete webhook
-	softDelete(db, "webhooks", webhook.id, siteId);
+	withTx(db, () => {
+		softDelete(db, "webhooks", webhook.id, siteId);
+		deleteWebhookSecret(db, siteId, webhook.id);
+	});
 
 	// Cancel associated task
 	updateRow(

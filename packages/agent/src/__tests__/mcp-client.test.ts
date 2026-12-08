@@ -212,13 +212,23 @@ describe("MCPClient.callTool structuredContent fallback (#165)", () => {
 		expect(result.content).toBe(JSON.stringify({ rows: [1, 2, 3] }));
 	});
 
-	it("prefers the text mirror over structuredContent when both are present", async () => {
+	it("surfaces structuredContent alongside a non-JSON text mirror (#520)", async () => {
 		const client = stubbedClient({
 			content: [{ type: "text", text: "21C" }],
 			structuredContent: { temperature: 21 },
 		});
 		const result = await client.callTool("weather", {});
-		expect(result.content).toBe("21C");
+		expect(result.content).toBe('21C\n\nStructured content:\n{"temperature":21}');
+		expect(result.structuredContent).toEqual({ temperature: 21 });
+	});
+
+	it("does not duplicate structuredContent when a text block is its JSON serialization", async () => {
+		const client = stubbedClient({
+			content: [{ type: "text", text: '{ "unit": "C", "temperature": 21 }' }],
+			structuredContent: { temperature: 21, unit: "C" },
+		});
+		const result = await client.callTool("weather", {});
+		expect(result.content).toBe('{ "unit": "C", "temperature": 21 }');
 	});
 
 	it("leaves content empty when neither a text block nor structuredContent exists", async () => {

@@ -56,8 +56,10 @@ export {
 	type TableStateDigest,
 } from "./consistency";
 export * from "./credentials/envelope";
+export * from "./credentials/owner-only-acl";
 export * from "./credentials/store";
 export * from "./credentials/vault-key-ring";
+export * from "./credentials/webhook-secrets";
 export { createDatabase, getSiteId } from "./database";
 export {
 	acknowledgeBatch,

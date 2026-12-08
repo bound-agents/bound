@@ -29,8 +29,8 @@ export type RunCheck = (id: string, options: { dryRun: boolean }) => Promise<obj
 export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 	function shapeCheck(row: Record<string, unknown> | null): Record<string, unknown> | null {
 		if (!row) return null;
-		const { no_history, ...rest } = row;
-		return { ...rest, no_history: no_history === 1 };
+		const { no_history, paused, ...rest } = row;
+		return { ...rest, no_history: no_history === 1, paused: paused === 1 };
 	}
 
 	function badRequestOr500(error: unknown, fallback: string) {
@@ -76,6 +76,8 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 					prompt: typeof body.prompt === "string" ? body.prompt : null,
 					model_hint: body.model_hint,
 					no_history: body.no_history === true,
+					workspace: body.workspace,
+					paused: body.paused,
 				});
 				const row = getCheckWithTaskById(db, checkId) as Record<string, unknown> | null;
 				return c.json(shapeCheck(row) ?? {}, 201);
@@ -98,6 +100,8 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 					...(typeof body.prompt === "string" && { prompt: body.prompt }),
 					...("model_hint" in body && { model_hint: body.model_hint }),
 					...("no_history" in body && { no_history: body.no_history }),
+					...("workspace" in body && { workspace: body.workspace }),
+					...("paused" in body && { paused: body.paused }),
 				});
 				if (!found) return c.json({ error: "Check not found" }, 404);
 				const row = getCheckWithTaskById(db, id) as Record<string, unknown> | null;

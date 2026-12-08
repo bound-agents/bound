@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Webhook } from "@bound/shared";
-import { getOne, queryBuilder } from "../query-builder";
+import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /** Live (`deleted = 0`) webhook rows. */
 function liveWebhooks() {
@@ -76,4 +76,9 @@ export function findActiveWebhookByThreadId(
  */
 export function findWebhookDeletedFlagById(db: Database, id: string): { deleted: number } | null {
 	return getOne(db, queryBuilder.selectFrom("webhooks").select("deleted").where("id", "=", id));
+}
+
+/** Live webhooks whose HMAC secret still sits in plaintext `webhooks.secret` (R-CS25 migration input). */
+export function listWebhooksWithPlaintextSecret(db: Database): { id: string; secret: string }[] {
+	return getAll(db, liveWebhooks().select(["id", "secret"]).where("secret", "!=", ""));
 }

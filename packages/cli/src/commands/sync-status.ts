@@ -1,4 +1,10 @@
-import { getSyncCryptoStatus } from "@bound/core";
+import {
+	getSyncCryptoStatus,
+	listHostSyncCryptoAdvertisements,
+	listSyncState,
+	parseSyncCryptoStatus,
+	type SyncCryptoStatus,
+} from "@bound/core";
 import { openBoundDBWithSite, resolveDataDir } from "../lib/db";
 
 export interface SyncStatusArgs {
@@ -25,6 +31,65 @@ interface HostRow {
 	modified_at: string | null;
 }
 
+/** One-line hint for turning on a PSK between a spoke and the hub (#427). */
+export const PSK_ENABLE_HINT =
+	"on the spoke run `boundctl keygen --psk`, add the printed value to the hub's psk.json under peers.<spoke site_id>, then run `boundctl config reload psk` on both hosts";
+
+/**
+ * The explicit PSK policy line plus actionable diagnostics comparing this
+ * host's booted crypto status with each peer's advertised `hosts.sync_crypto`.
+ * Works on site-id membership only; key material never reaches this function.
+ */
+function describeSyncCrypto(
+	localSiteId: string,
+	crypto: SyncCryptoStatus,
+	peerSiteIds: string[],
+	advertised: { site_id: string; host_name: string; sync_crypto: string | null }[],
+): { policy: string; warnings: string[] } {
+	const pskPeers = new Set(crypto.pskPeers);
+	const protectedPeers = peerSiteIds.filter((p) => pskPeers.has(p));
+	const unprotected = peerSiteIds.filter((p) => !pskPeers.has(p));
+	const nameOf = (id: string): string => {
+		const name = advertised.find((h) => h.site_id === id)?.host_name;
+		return name ? `${name} (${id.substring(0, 8)})` : id.substring(0, 8);
+	};
+
+	let policy: string;
+	if (pskPeers.size === 0) {
+		policy = `PSK policy: disabled (optional). Sessions rely on ${crypto.suite} alone. To enable: ${PSK_ENABLE_HINT}.`;
+	} else if (peerSiteIds.length > 0 && unprotected.length === 0) {
+		policy = `PSK policy: enabled for all ${peerSiteIds.length} peer(s).`;
+	} else if (peerSiteIds.length === 0) {
+		policy = `PSK policy: enabled for ${pskPeers.size} configured peer(s); no peer has synced yet.`;
+	} else {
+		policy = `PSK policy: enabled for ${protectedPeers.length} of ${peerSiteIds.length} peer(s); without a PSK: ${unprotected.map(nameOf).join(", ")}.`;
+	}
+
+	const warnings: string[] = [];
+	for (const peer of peerSiteIds) {
+		const row = advertised.find((h) => h.site_id === peer);
+		const peerStatus = parseSyncCryptoStatus(row?.sync_crypto);
+		if (!peerStatus) continue;
+		if (peerStatus.suite !== crypto.suite) {
+			warnings.push(
+				`suite: ${nameOf(peer)} booted ${peerStatus.suite}, this host booted ${crypto.suite}; set the same sync.crypto_suite on both and restart`,
+			);
+		}
+		const localHas = pskPeers.has(peer);
+		const peerHas = peerStatus.pskPeers.includes(localSiteId);
+		if (localHas && !peerHas) {
+			warnings.push(
+				`psk: this host has a PSK for ${nameOf(peer)}, but the peer has none for this host; handshakes fail until both sides hold the same key (add it on the peer, or remove it here), then run \`boundctl config reload psk\``,
+			);
+		} else if (!localHas && peerHas) {
+			warnings.push(
+				`psk: ${nameOf(peer)} has a PSK for this host, but this host has none for it; handshakes fail until both sides hold the same key (add it here, or remove it on the peer), then run \`boundctl config reload psk\``,
+			);
+		}
+	}
+	return { policy, warnings };
+}
+
 export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 	const dataDir = resolveDataDir(args.configDir);
 	console.log("Checking sync status...\n");
@@ -40,8 +105,21 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 		if (crypto) {
 			console.log(`Sync crypto suite: ${crypto.suite}`);
 			console.log(
-				`Pre-shared keys: ${pskPeers.size === 0 ? "none configured" : `${pskPeers.size} peer(s)`}\n`,
+				`Pre-shared keys: ${pskPeers.size === 0 ? "none configured" : `${pskPeers.size} peer(s)`}`,
 			);
+			const peerSiteIds = listSyncState(db).map((r) => r.peer_site_id);
+			const { policy, warnings } = describeSyncCrypto(
+				localSiteId,
+				crypto,
+				peerSiteIds,
+				listHostSyncCryptoAdvertisements(db),
+			);
+			console.log(`${policy}\n`);
+			if (warnings.length > 0) {
+				console.log("⚠ Sync crypto mismatches:");
+				for (const w of warnings) console.log(`  ${w}`);
+				console.log();
+			}
 		} else {
 			console.log(
 				"Sync crypto suite: unknown (daemon has not recorded it; start or restart bound)\n",

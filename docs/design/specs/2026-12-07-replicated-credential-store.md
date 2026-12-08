@@ -167,7 +167,7 @@ If the merge mutates the local ring, the host shall persist `<data_dir>/vault.ke
 
 ### 3.4 Optional / Deferred
 
-**R-CS25.** Migrating `webhooks.secret` into `credentials` and clearing the plaintext `webhooks.secret` column is deferred to a future RFC.
+**R-CS25.** The system shall store each webhook's HMAC secret as the `credentials` row `webhook:<webhook id>:secret` (`kind = secret`, `scope_type = webhook`, `scope_id = <webhook id>`) and hold `""` in `webhooks.secret` once that row is sealed; sealing the row and clearing the column shall commit in one outbox transaction. A process without an active sealing key (including `boundctl`, which never opens `vault.key`) shall write a new or rotated secret to `webhooks.secret` in plaintext, and the daemon shall seal every live non-empty `webhooks.secret` into its credential row at startup and every `60000` ms thereafter while it holds an active sealing key. Signature verification shall use a non-empty `webhooks.secret` when present (it is newer than any sealed row by construction), else the decrypted credential, and shall reject the delivery with the uniform `404` when neither is readable. Deleting a webhook shall tombstone its credential row (R-CS12).
 
 **R-CS26.** Referencing `credentials` entries from `network.json` header transforms (amending `2026-03-20-base.md` R-S1) is deferred to a future RFC.
 

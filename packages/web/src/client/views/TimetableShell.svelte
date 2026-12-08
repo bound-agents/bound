@@ -1,5 +1,8 @@
 <script lang="ts">
+	import SignalFlow from "../components/SignalFlow.svelte";
 	import SubNavStrip from "../components/SubNavStrip.svelte";
+	import type { SignalNodeId } from "../lib/signal-flow";
+	import ChecksView from "./ChecksView.svelte";
 	import RssFeedsView from "./RssFeedsView.svelte";
 	import Timetable from "./Timetable.svelte";
 	import WebhookView from "./WebhookView.svelte";
@@ -12,8 +15,9 @@
 
 	let { section }: Props = $props();
 
-	// Scheduled work and the event drivers that wake it. "prechecks" is the
-	// slot #491 (scheduled pre-checks) fills; until then it renders a notice.
+	// Scheduled work and the event drivers that wake it. The Signal Flow
+	// schematic above the content (#503) summarizes every driver category;
+	// clicking a node switches to its table.
 	const SECTIONS = [
 		{ id: "tasks", label: "Tasks", desc: "Scheduled and event-driven runs", hash: "#/timetable" },
 		{
@@ -30,20 +34,25 @@
 			hash: "#/timetable/prechecks",
 		},
 	] as const;
+
+	const FLOW_NODE: Record<TimetableSection, SignalNodeId> = {
+		tasks: "cron",
+		webhooks: "webhooks",
+		rss: "rss",
+		prechecks: "prechecks",
+	};
 </script>
 
 <div class="tab-shell">
 	<SubNavStrip label="Timetable sections" items={SECTIONS} active={section} />
+	<SignalFlow active={FLOW_NODE[section]} />
 	<div class="tab-content">
 		{#if section === "webhooks"}
 			<WebhookView />
 		{:else if section === "rss"}
 			<RssFeedsView />
 		{:else if section === "prechecks"}
-			<div class="placeholder">
-				<div class="kicker">Pre-checks</div>
-				<p>Scheduled pre-checks are not available yet.</p>
-			</div>
+			<ChecksView />
 		{:else}
 			<Timetable />
 		{/if}
@@ -64,10 +73,5 @@
 		flex-direction: column;
 		min-height: 0;
 		min-width: 0;
-	}
-
-	.placeholder {
-		padding: 28px 36px;
-		color: var(--ink-3);
 	}
 </style>

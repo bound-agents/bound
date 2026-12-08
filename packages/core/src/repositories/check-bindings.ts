@@ -12,6 +12,11 @@ import {
 } from "@bound/shared";
 import { insertRow, softDelete, updateRow } from "../change-log";
 import { findCheckById, findCheckByName, findCheckDeletedFlagById } from "./checks";
+import {
+	clearTaskWorkspaceBinding,
+	parseWorkspaceRef,
+	setTaskWorkspaceBinding,
+} from "./workspace-bindings";
 
 /**
  * Write-side helpers for scheduled pre-check bindings. Both the HTTP API
@@ -82,6 +87,31 @@ function normalizeModelHint(value: unknown): string | null {
 	return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/**
+ * Workspace targeting (#491): `name` or `name@host` of a headless
+ * `boundless --workspace` session. Null/empty means "no workspace". Stored as
+ * the event task's workspace binding, exactly like the task tool's
+ * `workspace` param, so the scheduler binds the check's delivery thread to the
+ * workspace on every firing.
+ */
+function normalizeWorkspace(value: unknown): string | null {
+	if (value === null || value === undefined) return null;
+	if (typeof value !== "string") throw new CheckValidationError("workspace must be a string");
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return null;
+	if (!parseWorkspaceRef(trimmed)) {
+		throw new CheckValidationError(
+			`Invalid workspace '${trimmed}' (expected 'name' or 'name@host'; names use letters, digits, '.', '_', '-')`,
+		);
+	}
+	return trimmed;
+}
+
+function validatePaused(value: unknown): boolean {
+	if (typeof value !== "boolean") throw new CheckValidationError("paused must be a boolean");
+	return value;
+}
+
 export interface CreateCheckBindingInput {
 	name: unknown;
 	command: unknown;
@@ -92,6 +122,10 @@ export interface CreateCheckBindingInput {
 	prompt?: string | null;
 	model_hint?: unknown;
 	no_history?: boolean;
+	/** Headless workspace reference (`name` / `name@host`); absent or empty = none. */
+	workspace?: unknown;
+	/** Create the check already paused. */
+	paused?: unknown;
 }
 
 export interface CreatedCheckBinding {
@@ -124,6 +158,8 @@ export function createCheckBinding(
 			? DEFAULT_CHECK_TIMEOUT_SECONDS
 			: validateTimeout(input.timeout_seconds);
 	const modelHint = normalizeModelHint(input.model_hint);
+	const workspace = normalizeWorkspace(input.workspace);
+	const paused = input.paused === undefined ? false : validatePaused(input.paused);
 
 	if (findCheckByName(db, name)) {
 		throw new CheckValidationError(`Check '${name}' already exists`);
@@ -215,9 +251,11 @@ export function createCheckBinding(
 		created_at: now,
 		deleted: 0,
 		modified_at: now,
+		paused: paused ? 1 : 0,
 	};
 	if (findCheckDeletedFlagById(db, checkId)) updateRow(db, "checks", checkId, row, siteId);
 	else insertRow(db, "checks", { id: checkId, ...row }, siteId);
+	if (workspace !== null) setTaskWorkspaceBinding(db, taskId, workspace, siteId);
 	return { checkId, taskId, threadId };
 }
 
@@ -236,6 +274,9 @@ export interface UpdateCheckBindingInput {
 	/** Present (even as null) means set/clear. */
 	model_hint?: unknown;
 	no_history?: unknown;
+	/** Present means set; null or `""` clears the workspace binding. */
+	workspace?: unknown;
+	paused?: unknown;
 }
 
 export function updateCheckBinding(
@@ -261,6 +302,8 @@ export function updateCheckBinding(
 	if (input.no_history !== undefined && typeof input.no_history !== "boolean") {
 		throw new CheckValidationError("no_history must be a boolean");
 	}
+	if (input.paused !== undefined) update.paused = validatePaused(input.paused) ? 1 : 0;
+	const workspace = "workspace" in input ? normalizeWorkspace(input.workspace) : undefined;
 	const probeChanged =
 		(update.command !== undefined && update.command !== check.command) ||
 		(update.trigger_mode !== undefined && update.trigger_mode !== check.trigger_mode);
@@ -277,6 +320,10 @@ export function updateCheckBinding(
 	if (typeof input.no_history === "boolean") {
 		updateRow(db, "tasks", check.task_id, { no_history: input.no_history ? 1 : 0 }, siteId);
 	}
+	if (workspace !== undefined) {
+		if (workspace === null) clearTaskWorkspaceBinding(db, check.task_id, siteId);
+		else setTaskWorkspaceBinding(db, check.task_id, workspace, siteId);
+	}
 	if (Object.keys(update).length > 0) updateRow(db, "checks", id, update, siteId);
 	return true;
 }
@@ -287,5 +334,6 @@ export function deleteCheckBinding(db: Database, siteId: string, id: string): bo
 	if (!check) return false;
 	softDelete(db, "checks", id, siteId);
 	updateRow(db, "tasks", check.task_id, { status: "cancelled" }, siteId);
+	clearTaskWorkspaceBinding(db, check.task_id, siteId);
 	return true;
 }

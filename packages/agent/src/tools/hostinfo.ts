@@ -250,6 +250,11 @@ export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
 					lines.push("⚠ Sync crypto mismatches:");
 					for (const m of suiteMismatches) lines.push(`  suite: ${m}`);
 					for (const m of pskMismatches) lines.push(`  psk: ${m}`);
+					if (pskMismatches.length > 0) {
+						lines.push(
+							"  fix: a PSK pair fails its handshake until both ends hold the same key; add the missing side (spoke data/host.psk + hub psk.json peers.<spoke site_id>) or remove the extra one, then `boundctl config reload psk` on both hosts",
+						);
+					}
 					lines.push("");
 				}
 

@@ -10,6 +10,7 @@ import {
 	findLiveAdvisoryByTitle,
 	insertRow,
 	mintVaultKey,
+	resolveWebhookSecret,
 	VaultKeyRingManager,
 	writeVaultKeyRingFile,
 } from "@bound/core";
@@ -20,6 +21,7 @@ import {
 	createCredentialService,
 	createVaultKeyConflictHandler,
 	openVaultKeyRing,
+	startWebhookSecretMigrationSweep,
 } from "../credentials";
 
 const SITE = "site-this-host";
@@ -236,5 +238,88 @@ describe("createCredentialService", () => {
 	it("leaves the spoke hub unresolved when no hub site id is known", () => {
 		const service = createCredentialService(ctx("spoke"), ring(), () => undefined);
 		expect(service.hubSiteId()).not.toBe(HUB_SITE);
+	});
+});
+
+describe("startWebhookSecretMigrationSweep (R-CS25)", () => {
+	function insertPlaintextWebhook(id: string, secret: string): void {
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"webhooks",
+			{
+				id,
+				name: `hook-${id}`,
+				secret,
+				signature_format: "github",
+				description: null,
+				task_id: `task-${id}`,
+				thread_id: `thread-${id}`,
+				created_at: now,
+				modified_at: now,
+				deleted: 0,
+			},
+			SITE,
+		);
+	}
+
+	it("seals plaintext secrets at startup and on later passes", () => {
+		insertPlaintextWebhook("w1", "s1");
+		const ring = new VaultKeyRingManager(
+			join(dataDir, "vault.key"),
+			mintVaultKey(emptyVaultKeyRing()).ring,
+		);
+		const appContext = { db, siteId: SITE, logger: makeLogger(logs) };
+		const sweep = startWebhookSecretMigrationSweep(appContext, ring, 60_000);
+		try {
+			expect(resolveWebhookSecret(db, { id: "w1", secret: "" }, (k) => ring.getKey(k))).toBe("s1");
+			expect(logs.some((l) => l.message.includes("sealed plaintext webhook secrets"))).toBe(true);
+			insertPlaintextWebhook("w2", "s2");
+			expect(sweep.runOnce()).toBe(1);
+			expect(sweep.runOnce()).toBe(0);
+		} finally {
+			sweep.stop();
+		}
+	});
+
+	it("skips passes while no sealing key is available", () => {
+		insertPlaintextWebhook("w1", "s1");
+		let active: ReturnType<VaultKeyRingManager["activeSealingKey"]> = null;
+		const appContext = { db, siteId: SITE, logger: makeLogger(logs) };
+		const sweep = startWebhookSecretMigrationSweep(
+			appContext,
+			{ activeSealingKey: () => active },
+			60_000,
+		);
+		try {
+			expect(sweep.runOnce()).toBe(0);
+			active = {
+				keyId: `vk_${"e".repeat(32)}`,
+				key: new Uint8Array(32).fill(7),
+				createdAt: new Date().toISOString(),
+			};
+			expect(sweep.runOnce()).toBe(1);
+		} finally {
+			sweep.stop();
+		}
+	});
+
+	it("logs and survives a failing pass", () => {
+		const appContext = { db, siteId: SITE, logger: makeLogger(logs) };
+		const sweep = startWebhookSecretMigrationSweep(
+			appContext,
+			{
+				activeSealingKey: () => {
+					throw new Error("boom");
+				},
+			},
+			60_000,
+		);
+		try {
+			expect(sweep.runOnce()).toBe(0);
+			expect(logs.some((l) => l.level === "warn" && l.meta?.error === "boom")).toBe(true);
+		} finally {
+			sweep.stop();
+		}
 	});
 });

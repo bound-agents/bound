@@ -107,13 +107,15 @@ describe("MCP Bridge", () => {
 
 		// 1 server command plus the prompts/prompt access commands. MCP resources
 		// are files under the read-only /mcp mount, not commands.
-		expect(commands.length).toBe(3);
+		expect(commands.length).toBe(5);
 		expect(commands.map((c) => c.name)).toContain("test-server");
 		expect(serverNames).toEqual(new Set(["test-server"]));
 		expect(commands.map((c) => c.name)).not.toContain("resources");
 		expect(commands.map((c) => c.name)).not.toContain("resource");
 		expect(commands.map((c) => c.name)).toContain("prompts");
 		expect(commands.map((c) => c.name)).toContain("prompt");
+		expect(commands.map((c) => c.name)).toContain("resource-templates");
+		expect(commands.map((c) => c.name)).toContain("complete");
 	});
 
 	it("applies allow_tools filter", async () => {
@@ -238,7 +240,7 @@ describe("MCP Bridge", () => {
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
 		// 1 server command + prompts/prompt
-		expect(commands.length).toBe(3);
+		expect(commands.length).toBe(5);
 		expect(serverNames.size).toBe(1);
 		expect(serverNames).toEqual(new Set(["single-server"]));
 		expect(commands.map((c) => c.name)).toContain("single-server");
@@ -273,7 +275,7 @@ describe("MCP Bridge", () => {
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
 		// 3 server commands + prompts/prompt
-		expect(commands.length).toBe(5);
+		expect(commands.length).toBe(7);
 		expect(serverNames.size).toBe(3);
 		expect(serverNames).toEqual(new Set(["server-1", "server-2", "server-3"]));
 	});
@@ -410,7 +412,7 @@ describe("MCP Bridge", () => {
 		const { commands, serverNames } = await generateMCPCommands(clients);
 
 		// Only prompts/prompt, no server command
-		expect(commands.length).toBe(2);
+		expect(commands.length).toBe(4);
 		expect(serverNames.size).toBe(0);
 		expect(commands.map((c) => c.name)).not.toContain("disconnected");
 	});
@@ -1601,5 +1603,50 @@ describe("MCP Bridge — coerceArgsFromSchema extended types", () => {
 		expect(result.exitCode).toBe(0);
 		const calledArgs = extractArgs(result.stdout);
 		expect(calledArgs.count).toBe(10);
+	});
+});
+
+describe("MCP Bridge — operator tool toggles (#513)", () => {
+	async function setup() {
+		const { setMcpToolEnabled } = await import("@bound/core");
+		const db = await createHostDatabase("site-a");
+		const client = makeMockClient(
+			{ name: "toggle-server", transport: "stdio", command: "test" },
+			[
+				{ name: "search", description: "Search", inputSchema: {} },
+				{ name: "write", description: "Write", inputSchema: {} },
+			],
+			[],
+			[],
+		);
+		const { commands } = await generateMCPCommands(new Map([["toggle-server", client]]));
+		const cmd = commands.find((c) => c.name === "toggle-server");
+		if (!cmd) throw new Error("command missing");
+		const ctx = createMockCommandContext({ db, siteId: "site-a" });
+		return { db, cmd, ctx, setMcpToolEnabled };
+	}
+
+	it("blocks a disabled tool and restores it on re-enable without regenerating commands", async () => {
+		const { db, cmd, ctx, setMcpToolEnabled } = await setup();
+		expect((await cmd.handler({ subcommand: "write" }, ctx)).exitCode).toBe(0);
+
+		setMcpToolEnabled(db, "toggle-server", "write", false, "site-a");
+		const blocked = await cmd.handler({ subcommand: "write" }, ctx);
+		expect(blocked.exitCode).toBe(1);
+		expect(blocked.stderr).toContain("disabled by the operator");
+		expect((await cmd.handler({ subcommand: "search" }, ctx)).exitCode).toBe(0);
+
+		setMcpToolEnabled(db, "toggle-server", "write", true, "site-a");
+		expect((await cmd.handler({ subcommand: "write" }, ctx)).exitCode).toBe(0);
+	});
+
+	it("hides disabled tools from help and unknown-subcommand listings", async () => {
+		const { db, cmd, ctx, setMcpToolEnabled } = await setup();
+		setMcpToolEnabled(db, "toggle-server", "write", false, "site-a");
+		const help = await cmd.handler({}, ctx);
+		expect(help.stdout).toContain("search");
+		expect(help.stdout).not.toContain("write");
+		const unknown = await cmd.handler({ subcommand: "nope" }, ctx);
+		expect(unknown.stderr).toContain("Available subcommands: search\n");
 	});
 });

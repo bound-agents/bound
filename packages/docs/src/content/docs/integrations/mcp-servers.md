@@ -87,6 +87,12 @@ Restarting Bound applies the change too.
 2. Find the configured server.
 3. Confirm that it shows a connected status and the expected tools.
 
+Expand a server to see each tool's call count across the cluster's history. Each tool row also
+has an on/off switch: turning a tool off hides it from the agent's listing and refuses calls to it
+on every host, for both `mcp.json` servers and cluster-registered servers. Turning it back on
+restores it on the next call. The switch works inside `allow_tools`: it can turn off an
+allowed tool, but it cannot expose a tool that `allow_tools` excludes.
+
 For multi-host installations, see the [System model](/bound/concepts/system-model/).
 
 ## Register a remote server cluster-wide

@@ -9,8 +9,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-
-import { updateRow } from "@bound/core";
+import { getMcpDisabledTools, updateRow } from "@bound/core";
 import type { CommandContext, CommandDefinition, CommandResult } from "@bound/sandbox";
 import { loopContextStorage } from "@bound/sandbox";
 import { createLogger, formatError } from "@bound/shared";
@@ -31,6 +30,9 @@ function capDescription(s: string, maxLen = 80): string {
 }
 
 const logger = createLogger("@bound/agent", "mcp-bridge");
+
+/** Cap on a non-object outputSchema rendered inline in subcommand help. */
+const MAX_HELP_SCHEMA_CHARS = 1000;
 
 /**
  * Project the MCP Apps tool binding used by both command dispatch and the
@@ -199,7 +201,12 @@ export function getRemoteMcpToolAnnotations(
 	siteId: string,
 	serverName: string,
 	toolName: string,
-): { idempotentHint?: boolean; readOnlyHint?: boolean; destructiveHint?: boolean } {
+): {
+	idempotentHint?: boolean;
+	readOnlyHint?: boolean;
+	destructiveHint?: boolean;
+	openWorldHint?: boolean;
+} {
 	let row: { mcp_tool_annotations: string | null } | null;
 	try {
 		row = db
@@ -219,7 +226,26 @@ export function getRemoteMcpToolAnnotations(
 	if (!serverMap || typeof serverMap !== "object") return {};
 	const toolMap = serverMap[toolName];
 	if (!toolMap || typeof toolMap !== "object") return {};
-	return toolMap as { idempotentHint?: boolean; readOnlyHint?: boolean; destructiveHint?: boolean };
+	return toolMap as {
+		idempotentHint?: boolean;
+		readOnlyHint?: boolean;
+		destructiveHint?: boolean;
+		openWorldHint?: boolean;
+	};
+}
+
+/** The four MCP boolean tool hints, in display order. */
+const TOOL_HINT_KEYS = [
+	"readOnlyHint",
+	"destructiveHint",
+	"idempotentHint",
+	"openWorldHint",
+] as const;
+
+/** Human title for a tool: `title`, else `annotations.title`. */
+function getToolTitle(tool: Tool): string | undefined {
+	const title = tool.title ?? tool.annotations?.title;
+	return typeof title === "string" && title.length > 0 ? title : undefined;
 }
 
 /**
@@ -305,10 +331,25 @@ export function formatMcpHelp(
 			};
 		}
 		let out = `${subcommand}`;
+		const title = getToolTitle(tool);
+		if (title && title !== subcommand) out += ` [${title}]`;
 		if (tool.description) out += ` — ${tool.description}`;
+		const annotations = tool.annotations as Record<string, unknown> | undefined;
+		const hints = TOOL_HINT_KEYS.filter((key) => typeof annotations?.[key] === "boolean").map(
+			(key) => `${key}=${String(annotations?.[key])}`,
+		);
+		if (hints.length > 0) out += `\n\nHints: ${hints.join(", ")}`;
 		out += "\n\nParameters:\n";
 		const paramLines = formatToolParamLines(tool.inputSchema);
 		out += paramLines.length > 0 ? `${paramLines.join("\n")}\n` : "  (no parameters)\n";
+		if (tool.outputSchema) {
+			const outputLines = formatToolParamLines(tool.outputSchema);
+			out += "\nOutput schema (structuredContent):\n";
+			out +=
+				outputLines.length > 0
+					? `${outputLines.join("\n")}\n`
+					: `  ${capDescription(JSON.stringify(tool.outputSchema), MAX_HELP_SCHEMA_CHARS)}\n`;
+		}
 		return { stdout: out, stderr: "", exitCode: 0 };
 	}
 
@@ -328,6 +369,19 @@ export function formatMcpHelp(
 	out += `\nUsage: ${serverName} <subcommand> [--key value ...]\n`;
 	out += `Run '${serverName} <subcommand> --help' for parameter details.\n`;
 	return { stdout: out, stderr: "", exitCode: 0 };
+}
+
+/**
+ * Operator-disabled tools for `serverName` (#513). The toggle is an operator
+ * convenience layered over the `allow_tools` policy, so an unreadable
+ * cluster_config fails open rather than taking every MCP tool down with it.
+ */
+function readDisabledTools(db: Database, serverName: string): Set<string> {
+	try {
+		return getMcpDisabledTools(db, serverName);
+	} catch {
+		return new Set();
+	}
 }
 
 /** A tool admitted by the MCP server's operator policy. */
@@ -458,16 +512,33 @@ export async function generateMCPCommands(
 				// model to send subcommand="help" for discovery), never dispatched to
 				// the tool table. Rendered via the shared formatMcpHelp so this output
 				// is byte-identical to the relay path's help (host-parity).
+				// Operator toggles (#513) are read at dispatch time from the synced
+				// cluster_config row, so a disable or re-enable takes effect on the
+				// next call without regenerating commands or reconnecting.
+				const disabledTools = readDisabledTools(ctx.db, serverName);
+
 				if ((hasHelp && subcommand) || !subcommand || subcommand === "help") {
-					const tools = Array.from(dispatchTable.values()).map((e) => e.tool);
+					const tools = Array.from(dispatchTable.values())
+						.map((e) => e.tool)
+						.filter((tool) => !disabledTools.has(tool.name));
 					const helpTarget = hasHelp && subcommand ? subcommand : undefined;
 					return formatMcpHelp(serverName, tools, helpTarget);
+				}
+
+				if (disabledTools.has(subcommand)) {
+					return {
+						stdout: "",
+						stderr: `Subcommand ${subcommand} is disabled by the operator on server "${serverName}"\n`,
+						exitCode: 1,
+					};
 				}
 
 				// Dispatch: subcommand provided, no help flag
 				const entry = dispatchTable.get(subcommand);
 				if (!entry) {
-					const available = Array.from(dispatchTable.keys()).join(", ");
+					const available = Array.from(dispatchTable.keys())
+						.filter((name) => !disabledTools.has(name))
+						.join(", ");
 					return {
 						stdout: "",
 						stderr: `Unknown subcommand: ${subcommand}\nAvailable subcommands: ${available}\n`,
@@ -585,9 +656,12 @@ export async function generateMCPCommands(
 		serverNames.add(serverName);
 	}
 
-	// Prompt meta-commands. Resources are served by the /mcp VFS mount instead.
+	// Prompt, template, and completion meta-commands. Resources are served by
+	// the /mcp VFS mount instead.
 	commands.push(createPromptsCommand(clients));
 	commands.push(createPromptCommand(clients));
+	commands.push(createResourceTemplatesCommand(clients));
+	commands.push(createCompleteCommand(clients));
 
 	return { commands, serverNames };
 }
@@ -639,8 +713,82 @@ function createPromptsCommand(clients: Map<string, MCPClient>): CommandDefinitio
 		"prompts",
 		clients,
 		(client) => client.listPrompts(),
-		(serverName, prompt) => `${serverName}: ${prompt.name} (${prompt.description ?? ""})`,
+		(serverName, prompt) => {
+			const args = (prompt.arguments ?? []).map((a) => (a.required ? `${a.name}*` : a.name));
+			const argText = args.length > 0 ? ` [args: ${args.join(", ")}]` : "";
+			return `${serverName}: ${prompt.name} (${prompt.description ?? ""})${argText}`;
+		},
 	);
+}
+
+/**
+ * Create the 'resource-templates' command listing every local server's
+ * `resources/templates/list` inventory. An RFC 6570-expanded template URI is
+ * readable under `/mcp/<server>/...` even though it is not in `resources/list`.
+ */
+function createResourceTemplatesCommand(clients: Map<string, MCPClient>): CommandDefinition {
+	return createInventoryCommand(
+		"resource-templates",
+		`List MCP resource URI templates; read an expanded URI under ${MCP_RESOURCE_MOUNT}/<server>/`,
+		"resource templates",
+		clients,
+		async (client) =>
+			client.getServerCapabilities?.()?.resources &&
+			typeof client.listResourceTemplates === "function"
+				? client.listResourceTemplates()
+				: [],
+		(serverName, template) =>
+			`${serverName}: ${template.uriTemplate} (${template.name}${
+				template.description ? `: ${template.description}` : ""
+			})${template.mimeType ? ` ${template.mimeType}` : ""}`,
+	);
+}
+
+const COMPLETE_USAGE =
+	"Usage: complete <server> (--prompt <name> | --template <uriTemplate>) --argument <name> [--value <prefix>] [--<other-argument> <value> ...]\n";
+
+/**
+ * Create the 'complete' command: `completion/complete` suggestions for a
+ * prompt argument or a resource-template variable. Extra flags become the
+ * request's `context.arguments` (values of already-filled arguments).
+ */
+function createCompleteCommand(clients: Map<string, MCPClient>): CommandDefinition {
+	return {
+		name: "complete",
+		description: "Autocomplete an MCP prompt argument or resource template variable",
+		args: [{ name: "server", required: false, description: "MCP server name" }],
+		handler: async (args: Record<string, string>, _ctx: CommandContext): Promise<CommandResult> => {
+			const { server, prompt, template, argument, value, help, ...context } = args;
+			if (help !== undefined || !server || !argument || (!prompt && !template)) {
+				return {
+					stdout: help !== undefined ? COMPLETE_USAGE : "",
+					stderr: help !== undefined ? "" : COMPLETE_USAGE,
+					exitCode: help !== undefined ? 0 : 1,
+				};
+			}
+			const client = clients.get(server);
+			if (!client?.isConnected()) {
+				return { stdout: "", stderr: `Server not connected: ${server}\n`, exitCode: 1 };
+			}
+			try {
+				const result = await client.complete(
+					prompt
+						? { type: "ref/prompt", name: prompt }
+						: { type: "ref/resource", uri: template as string },
+					{ name: argument, value: value ?? "" },
+					context,
+				);
+				let out = result.values.length > 0 ? `${result.values.join("\n")}\n` : "(no suggestions)\n";
+				if (result.hasMore || (result.total !== undefined && result.total > result.values.length)) {
+					const total = result.total !== undefined ? `${result.total} total` : "more available";
+					out += `(${result.values.length} shown, ${total})\n`;
+				}
+				return { stdout: out, stderr: "", exitCode: 0 };
+			} catch (error) {
+				return { stdout: "", stderr: `Failed to complete: ${formatError(error)}\n`, exitCode: 1 };
+			}
+		},
+	};
 }
 
 /**
@@ -651,7 +799,7 @@ function createPromptCommand(clients: Map<string, MCPClient>): CommandDefinition
 		name: "prompt",
 		description: "Invoke a specific prompt by name",
 		args: [{ name: "name", required: true, description: "Prompt name (format: server/name)" }],
-		handler: async (args: Record<string, string>, _ctx: CommandContext): Promise<CommandResult> => {
+		handler: async (args: Record<string, string>, ctx: CommandContext): Promise<CommandResult> => {
 			try {
 				const nameArg = args.name;
 				const [serverName, promptName] = nameArg.includes("/")
@@ -685,6 +833,23 @@ function createPromptCommand(clients: Map<string, MCPClient>): CommandDefinition
 
 				const result = await client.invokePrompt(promptName, promptArgs);
 				const output = result.messages.map((m) => m.content).join("\n");
+
+				// Media blocks ride the same attachment pipeline as tool results:
+				// images inline, audio/binary resources persisted as file_ref documents.
+				if (result.images || result.documents || result.resourceLinks) {
+					const blocks = buildToolResultContentBlocks(
+						{
+							text: output,
+							images: result.images,
+							documents: result.documents,
+							resourceLinks: result.resourceLinks,
+							serverName,
+						},
+						ctx.db,
+						ctx.siteId,
+					);
+					return { stdout: JSON.stringify(blocks), stderr: "", exitCode: 0 };
+				}
 
 				return {
 					stdout: `${output}\n`,
@@ -792,6 +957,15 @@ export function generateRemoteMCPProxyCommands(
 				// no host is reachable do we fall back to a static blurb so help is
 				// still informative offline.
 				const isHelpRequest = !subcommand || subcommand === "help" || args.help !== undefined;
+				// The toggle row replicates, so the caller rejects a disabled tool
+				// without a relay round-trip; the owning host enforces it too (#513).
+				if (!isHelpRequest && readDisabledTools(ctx.db, serverName).has(subcommand)) {
+					return {
+						stdout: "",
+						stderr: `Subcommand ${subcommand} is disabled by the operator on server "${serverName}"\n`,
+						exitCode: 1,
+					};
+				}
 				const routing = findEligibleHosts(ctx.db, serverName, ctx.siteId);
 				if (!routing.ok) {
 					if (isHelpRequest) {
@@ -906,21 +1080,28 @@ export async function updateHostMCPInfo(
 			string,
 			Record<
 				string,
-				{ idempotentHint?: boolean; readOnlyHint?: boolean; destructiveHint?: boolean }
+				{
+					idempotentHint?: boolean;
+					readOnlyHint?: boolean;
+					destructiveHint?: boolean;
+					openWorldHint?: boolean;
+				}
 			>
 		> = {};
 
 		// Full per-server capability inventory — the complete surface a server
 		// exposes to agents (serverInfo from the initialize handshake, tools,
-		// prompts, resources). Rendered by the web UI's Connections → MCP view.
-		// Bounded so a single chatty server can't bloat the hosts row. Resources
-		// get a much larger cap: the /mcp VFS mount on every other host lists a
-		// server's resources from this inventory, so it must carry every URI.
+		// prompts, resources, resource templates). Rendered by the web UI's
+		// Connections → MCP view. Bounded so a single chatty server can't bloat
+		// the hosts row. Resources get a much larger cap: the /mcp VFS mount on
+		// every other host lists a server's resources from this inventory, so it
+		// must carry every URI; templates likewise drive remote template reads.
 		// Descriptions are kept only for the first MAX_CAPABILITY_LIST entries.
 		const MAX_CAPABILITY_LIST = 200;
 		const MAX_RESOURCE_INVENTORY = 10_000;
 		const MAX_DESCRIPTION_CHARS = 500;
 		const MAX_INSTRUCTIONS_CHARS = 2000;
+		const MAX_OUTPUT_SCHEMA_CHARS = 4000;
 		const truncate = (s: string, max: number): string => (s.length > max ? s.slice(0, max) : s);
 		const mcp_capabilities: Record<
 			string,
@@ -932,14 +1113,31 @@ export async function updateHostMCPInfo(
 					description?: string;
 					instructions?: string;
 				};
-				tools?: Array<{ name: string; description?: string }>;
-				prompts?: Array<{ name: string; description?: string }>;
+				tools?: Array<{
+					name: string;
+					title?: string;
+					description?: string;
+					outputSchema?: unknown;
+					outputSchemaTruncated?: true;
+				}>;
+				prompts?: Array<{
+					name: string;
+					description?: string;
+					arguments?: Array<{ name: string; description?: string; required?: boolean }>;
+				}>;
 				resources?: Array<{
 					uri: string;
 					name?: string;
 					description?: string;
 					mimeType?: string;
 					size?: number;
+				}>;
+				resourceTemplates?: Array<{
+					uriTemplate: string;
+					name?: string;
+					title?: string;
+					description?: string;
+					mimeType?: string;
 				}>;
 			}
 		> = {};
@@ -981,7 +1179,7 @@ export async function updateHostMCPInfo(
 					const caps = client.getServerCapabilities?.();
 					const advertisesPrompts = Boolean(caps?.prompts);
 					const advertisesResources = Boolean(caps?.resources);
-					const [toolsResult, promptsResult, resourcesResult] = await Promise.all([
+					const [toolsResult, promptsResult, resourcesResult, templatesResult] = await Promise.all([
 						client.listTools().then(
 							(tools) => ({ ok: true as const, tools }),
 							() => ({ ok: false as const }),
@@ -995,6 +1193,12 @@ export async function updateHostMCPInfo(
 						advertisesResources
 							? client.listResources().then(
 									(resources) => ({ ok: true as const, resources }),
+									() => ({ ok: false as const }),
+								)
+							: Promise.resolve({ ok: false as const }),
+						advertisesResources && typeof client.listResourceTemplates === "function"
+							? client.listResourceTemplates().then(
+									(templates) => ({ ok: true as const, templates }),
 									() => ({ ok: false as const }),
 								)
 							: Promise.resolve({ ok: false as const }),
@@ -1012,28 +1216,38 @@ export async function updateHostMCPInfo(
 							// Connections page can show which tools render MCP Apps — name +
 							// description alone would silently drop the binding.
 							const uiResourceUri = getToolUiResourceUri(tool);
+							const title = getToolTitle(tool);
+							// outputSchema is replicated so remote hosts and the UI can show
+							// what structuredContent a tool returns; an oversized schema is
+							// flagged rather than stored.
+							const outputSchemaJson = tool.outputSchema
+								? JSON.stringify(tool.outputSchema)
+								: undefined;
+							const outputSchemaFields =
+								outputSchemaJson === undefined
+									? {}
+									: outputSchemaJson.length <= MAX_OUTPUT_SCHEMA_CHARS
+										? { outputSchema: tool.outputSchema }
+										: { outputSchemaTruncated: true as const };
 							return {
 								name: tool.name,
+								...(title ? { title: truncate(title, MAX_DESCRIPTION_CHARS) } : {}),
 								...(tool.description
 									? { description: truncate(tool.description, MAX_DESCRIPTION_CHARS) }
 									: {}),
 								...(typeof uiResourceUri === "string" ? { uiResourceUri } : {}),
+								...outputSchemaFields,
 							};
 						});
 						const annotations: Record<string, Record<string, boolean | undefined>> = {};
 						for (const tool of tools) {
-							const ann = tool.annotations as
-								| {
-										idempotentHint?: boolean;
-										readOnlyHint?: boolean;
-										destructiveHint?: boolean;
-								  }
-								| undefined;
+							const ann = tool.annotations as Record<string, unknown> | undefined;
 							if (!ann) continue;
 							const compact: Record<string, boolean | undefined> = {};
-							if (ann.idempotentHint !== undefined) compact.idempotentHint = ann.idempotentHint;
-							if (ann.readOnlyHint !== undefined) compact.readOnlyHint = ann.readOnlyHint;
-							if (ann.destructiveHint !== undefined) compact.destructiveHint = ann.destructiveHint;
+							for (const key of TOOL_HINT_KEYS) {
+								const hint = ann[key];
+								if (typeof hint === "boolean") compact[key] = hint;
+							}
 							if (Object.keys(compact).length > 0) {
 								annotations[tool.name] = compact;
 							}
@@ -1053,6 +1267,17 @@ export async function updateHostMCPInfo(
 							...(p.description
 								? { description: truncate(p.description, MAX_DESCRIPTION_CHARS) }
 								: {}),
+							...(Array.isArray(p.arguments) && p.arguments.length > 0
+								? {
+										arguments: p.arguments.map((a) => ({
+											name: a.name,
+											...(a.description
+												? { description: truncate(a.description, MAX_DESCRIPTION_CHARS) }
+												: {}),
+											...(a.required === true ? { required: true } : {}),
+										})),
+									}
+								: {}),
 						}));
 					}
 					if (resourcesResult.ok) {
@@ -1066,6 +1291,19 @@ export async function updateHostMCPInfo(
 							...(r.mimeType ? { mimeType: r.mimeType } : {}),
 							...(typeof r.size === "number" ? { size: r.size } : {}),
 						}));
+					}
+					if (templatesResult.ok) {
+						capability.resourceTemplates = templatesResult.templates
+							.slice(0, MAX_CAPABILITY_LIST)
+							.map((t) => ({
+								uriTemplate: t.uriTemplate,
+								...(t.name ? { name: t.name } : {}),
+								...(t.title ? { title: t.title } : {}),
+								...(t.description
+									? { description: truncate(t.description, MAX_DESCRIPTION_CHARS) }
+									: {}),
+								...(t.mimeType ? { mimeType: t.mimeType } : {}),
+							}));
 					}
 
 					return { serverName, capability, serverAnnotations };

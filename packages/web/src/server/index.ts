@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { VaultKeyResolver } from "@bound/core";
 import type { KeyringConfig, Logger, TypedEventEmitter } from "@bound/shared";
 import type {
 	ChangelogAckPayload,
@@ -42,6 +43,8 @@ export type WebAppConfig = RoutesConfig & {
 
 export interface SyncAppConfig {
 	siteId: string;
+	/** Vault key lookup for sealed webhook HMAC secrets (R-CS25). */
+	resolveVaultKey?: VaultKeyResolver | null;
 	keyring: KeyringConfig;
 	logger: Logger;
 	hubSiteId?: string;

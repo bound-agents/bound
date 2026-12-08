@@ -299,6 +299,7 @@ export const BOUND_TABLE_COLUMNS = {
 		created_at: "text",
 		deleted: "integer",
 		modified_at: "text",
+		paused: "integer",
 	},
 	snapshot_applied_rows: {
 		table_name: "text",

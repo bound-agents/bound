@@ -21,6 +21,7 @@ function routeChildEndpoints() {
 	dom.route("GET", "/api/webhooks", () => []);
 	dom.route("GET", "/api/webhooks/unauthenticated-switch", () => ({ enabled: false }));
 	dom.route("GET", "/api/rss-feeds", () => []);
+	dom.route("GET", "/api/checks", () => []);
 	dom.route("GET", "/api/connectors/bindings", () => ({ bindings: [] }));
 	dom.route("GET", /\/api\/status\/models/, () => ({ models: [], default: "" }));
 	dom.route("GET", "/api/status/network", () => ({
@@ -82,7 +83,11 @@ describe("consolidated tab shells", () => {
 		({ target } = await mountShell("TimetableShell", "rss"));
 		expect(target.textContent?.toLowerCase()).toContain("rss");
 		({ target } = await mountShell("TimetableShell", "prechecks"));
-		expect(target.querySelector(".placeholder")?.textContent).toContain("not available yet");
+		expect(target.textContent).toContain("No pre-checks configured yet.");
+		// The signal-flow schematic marks the pre-checks node current.
+		expect(target.querySelector('[data-node="prechecks"]')?.classList.contains("current")).toBe(
+			true,
+		);
 	});
 
 	it("Network strip pairs topology with model routing", async () => {

@@ -31,6 +31,7 @@ import {
 	createCredentialService,
 	createVaultKeyConflictHandler,
 	openVaultKeyRing,
+	startWebhookSecretMigrationSweep,
 } from "./credentials.js";
 import {
 	createSerializedReloadQueue,
@@ -443,6 +444,12 @@ async function bootNode(
 	credentialService.startProactiveRefreshSweep();
 	stack.defer(() => credentialService.stopProactiveRefreshSweep());
 
+	// R-CS25: seal plaintext webhooks.secret rows (pre-R-CS25 rows, and rows
+	// boundctl wrote without the vault key) now, then on a timer so a spoke
+	// that receives its key over VAULT_KEY_SYNC migrates without a restart.
+	const webhookSecretSweep = startWebhookSecretMigrationSweep(appContext, vaultKeyRing);
+	stack.defer(() => webhookSecretSweep.stop());
+
 	// #492: cluster MCP servers whose credentials were unreadable at boot connect
 	// now that the service exists; later cluster_config / credentials writes
 	// (local or replicated) re-run the merge. A vault key that arrives over
@@ -563,6 +570,7 @@ async function bootNode(
 						sandboxExecutor: sandbox?.executor ?? null,
 						forceSyncReconnect,
 						credentialService,
+						vaultKeyRing,
 						...(refreshModelsDev && { refreshModelsDev }),
 						oauthProviders: createOAuthProvidersWiring({
 							getModelBackends: () => appContext.config.modelBackends,

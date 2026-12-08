@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -304,5 +304,56 @@ describe("bound init", () => {
 		expect(mb.backends).toEqual([]);
 		expect(mb.default).toBe("");
 		expect(banner.join("\n")).toContain("Hub initialized successfully!");
+	});
+});
+
+describe("bound init sync PSK policy (#427)", () => {
+	let root: string;
+	let configDir: string;
+	let lines: string[];
+	let logSpy: ReturnType<typeof spyOn<Console, "log">>;
+
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "bound-init-psk-"));
+		configDir = join(root, "config");
+		lines = [];
+		logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+			lines.push(args.map(String).join(" "));
+		});
+	});
+
+	afterEach(async () => {
+		logSpy.mockRestore();
+		await cleanupTmpDir(root);
+	});
+
+	it("states the suite and that PSK is disabled by default with --with-sync", async () => {
+		await runInit({ ollama: true, withSync: true, configDir });
+		const out = lines.join("\n");
+		expect(out).toContain("Sync crypto suite: mlkem1024-mldsa87");
+		expect(out).toContain("PSK policy: disabled (optional)");
+		expect(out).toContain("boundctl keygen --psk");
+		expect(existsSync(join(root, "data", "host.psk"))).toBe(false);
+	});
+
+	it("generates a 0600 host.psk with --with-psk and prints it exactly once", async () => {
+		await runInit({ ollama: true, withSync: true, withPsk: true, configDir });
+		const pskPath = join(root, "data", "host.psk");
+		expect(existsSync(pskPath)).toBe(true);
+		if (process.platform !== "win32") expect(statSync(pskPath).mode & 0o777).toBe(0o600);
+		const value = readFileSync(pskPath, "utf-8").trim();
+		expect(Buffer.from(value, "base64").length).toBe(32);
+		const out = lines.join("\n");
+		expect(out).toContain("PSK policy: enabled");
+		expect(out.split(value).length - 1).toBe(1);
+	});
+
+	it("rejects --with-psk without --with-sync or on a hub", async () => {
+		await expect(runInit({ ollama: true, withPsk: true, configDir })).rejects.toThrow(
+			"--with-psk requires --with-sync",
+		);
+		await expect(
+			runInit({ hub: true, withSync: true, withPsk: true, configDir, force: true }),
+		).rejects.toThrow("spoke-only");
 	});
 });

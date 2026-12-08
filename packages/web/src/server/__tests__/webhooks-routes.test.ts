@@ -2,7 +2,12 @@ import type { Database } from "bun:sqlite";
 import { Database as BunDatabase } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { applySchema } from "@bound/core";
+import {
+	applySchema,
+	findCredentialById,
+	resolveWebhookSecret,
+	webhookSecretCredentialId,
+} from "@bound/core";
 import { createWebhooksRoutes } from "../routes/webhooks";
 
 let db: Database;
@@ -654,5 +659,43 @@ describe("webhooks routes", () => {
 			);
 			expect(res.status).toBe(403);
 		});
+	});
+});
+
+describe("sealed webhook secrets (R-CS25)", () => {
+	const key = { keyId: `vk_${"d".repeat(32)}`, key: new Uint8Array(randomBytes(32)) };
+	const resolve = (id: string) => (id === key.keyId ? key.key : null);
+
+	function secretColumn(id: string): string {
+		return (db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(id) as { secret: string })
+			.secret;
+	}
+
+	it("create, rotate, and delete go through the credential store when a key is available", async () => {
+		const app = createWebhooksRoutes(db, { sealingKey: () => key });
+		const created = await createWebhook(app, { name: "sealed-route" });
+		const id = created.id as string;
+		const secret = created.secret as string;
+		expect(secretColumn(id)).toBe("");
+		expect(resolveWebhookSecret(db, { id, secret: "" }, resolve)).toBe(secret);
+
+		const rotated = await request(app, "POST", `/${id}/rotate`);
+		expect(rotated.status).toBe(200);
+		const { secret: newSecret } = (await rotated.json()) as { secret: string };
+		expect(newSecret).not.toBe(secret);
+		expect(secretColumn(id)).toBe("");
+		expect(resolveWebhookSecret(db, { id, secret: "" }, resolve)).toBe(newSecret);
+		expect(findCredentialById(db, webhookSecretCredentialId(id))?.generation).toBe(2);
+
+		const deleted = await request(app, "DELETE", `/${id}`);
+		expect(deleted.status).toBe(204);
+		expect(findCredentialById(db, webhookSecretCredentialId(id))?.deleted).toBe(1);
+	});
+
+	it("falls back to plaintext when no sealing key is available", async () => {
+		const app = createWebhooksRoutes(db, { sealingKey: () => null });
+		const created = await createWebhook(app, { name: "plain-route" });
+		expect(secretColumn(created.id as string)).toBe(created.secret as string);
+		expect(findCredentialById(db, webhookSecretCredentialId(created.id as string))).toBeNull();
 	});
 });

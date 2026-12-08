@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
 	createWebhookBinding,
+	deleteWebhookSecret,
 	findClusterConfigKeyByKeyIncludingDeleted,
 	findClusterConfigValueByKey,
 	findWebhookIdById,
@@ -15,8 +16,11 @@ import {
 	insertRow,
 	listHostSyncTargets,
 	listWebhooksWithTask,
+	type SealingKey,
 	softDelete,
+	storeWebhookSecret,
 	updateRow,
+	withTx,
 } from "@bound/core";
 import type { SignatureFormat } from "@bound/shared";
 import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
@@ -45,6 +49,12 @@ export interface WebhooksRoutesConfig {
 	hostName?: string;
 	/** Local host site_id; used to skip self when joining cluster rows. */
 	siteId?: string;
+	/**
+	 * Active vault sealing key (R-CS25). Create and rotate seal new secrets into
+	 * `credentials`; absent or null writes plaintext for the daemon's migration
+	 * sweep to seal.
+	 */
+	sealingKey?: () => SealingKey | null;
 }
 
 export function createWebhooksRoutes(db: Database, config: WebhooksRoutesConfig = {}) {
@@ -261,6 +271,7 @@ export function createWebhooksRoutes(db: Database, config: WebhooksRoutesConfig 
 					prompt: prompt || null,
 					modelHint,
 					noHistory,
+					sealingKey: config.sealingKey?.() ?? null,
 				});
 
 				// Return full webhook object INCLUDING secret. Re-SELECT through
@@ -418,8 +429,11 @@ export function createWebhooksRoutes(db: Database, config: WebhooksRoutesConfig 
 					return c.json({ error: "Webhook not found" }, 404);
 				}
 
-				// Soft-delete webhook
-				softDelete(db, "webhooks", id, siteId);
+				// Soft-delete webhook and tombstone its sealed secret (R-CS25)
+				withTx(db, () => {
+					softDelete(db, "webhooks", id, siteId);
+					deleteWebhookSecret(db, siteId, id);
+				});
 
 				// Cancel associated task
 				updateRow(db, "tasks", webhook.task_id, { status: "cancelled" }, siteId);
@@ -451,7 +465,7 @@ export function createWebhooksRoutes(db: Database, config: WebhooksRoutesConfig 
 
 				const newSecret = randomBytes(32).toString("hex");
 
-				updateRow(db, "webhooks", id, { secret: newSecret }, siteId);
+				storeWebhookSecret(db, siteId, id, newSecret, config.sealingKey?.() ?? null);
 
 				return c.json({ secret: newSecret });
 			} catch (error) {

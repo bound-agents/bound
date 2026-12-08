@@ -32,12 +32,15 @@ import type {
 	ApiErrorBody,
 	BoundClientEvents,
 	CancelResult,
+	CheckListEntry,
+	CheckRunResult,
 	ChildThreadSummary,
 	ClusterDefaultsResponse,
 	ConnectionState,
 	ConnectorBindingEntry,
 	ConnectorBindingsResponse,
 	ContextDebugTurn,
+	CreateCheckOptions,
 	CreateRssFeedOptions,
 	CreateThreadOptions,
 	CreateWebhookOptions,
@@ -75,6 +78,7 @@ import type {
 	ToolCallRequest,
 	ToolCallResult,
 	ToolDefinition,
+	UpdateCheckOptions,
 	UpdateConnectorBindingOptions,
 	UpdateRssFeedOptions,
 	UpdateWebhookOptions,
@@ -1077,6 +1081,27 @@ export class BoundClient {
 		await this.fetchOk(`/api/rss-feeds/${id}`, { method: "DELETE" });
 	}
 
+	async listChecks(): Promise<CheckListEntry[]> {
+		return this.fetchJson("/api/checks");
+	}
+
+	async createCheck(options: CreateCheckOptions): Promise<CheckListEntry> {
+		return this.json("/api/checks", "POST", options);
+	}
+
+	async updateCheck(id: string, options: UpdateCheckOptions): Promise<CheckListEntry> {
+		return this.json(`/api/checks/${id}`, "PATCH", options);
+	}
+
+	async deleteCheck(id: string): Promise<void> {
+		await this.fetchOk(`/api/checks/${id}`, { method: "DELETE" });
+	}
+
+	/** Test-run a check on the server host; `fire` runs for real. */
+	async runCheck(id: string, options: { fire?: boolean } = {}): Promise<CheckRunResult> {
+		return this.json(`/api/checks/${id}/run`, "POST", { fire: options.fire === true });
+	}
+
 	/** Live credential metadata (R-CS6: never secret material). */
 	async listCredentials(options?: {
 		scopeType?: CredentialScopeType;
@@ -1374,6 +1399,24 @@ export class BoundClient {
 
 	async listMcpServers<TServer = unknown>(): Promise<{ servers: TServer[] }> {
 		return this.fetchJson("/api/mcp/servers");
+	}
+
+	/** Per-tool MCP call counts, keyed `server → tool → calls` (#512). */
+	async getMcpToolCallCounts(): Promise<{ counts: Record<string, Record<string, number>> }> {
+		return this.fetchJson("/api/mcp/tool-calls");
+	}
+
+	/** Enable or disable one MCP tool cluster-wide (#513). */
+	async setMcpToolEnabled(
+		server: string,
+		tool: string,
+		enabled: boolean,
+	): Promise<{ server: string; tool: string; enabled: boolean; disabled_tools: string[] }> {
+		return this.json(
+			`/api/mcp/servers/${encodeURIComponent(server)}/tools/${encodeURIComponent(tool)}`,
+			"PUT",
+			{ enabled },
+		);
 	}
 
 	async cancelThread(threadId: string): Promise<CancelResult> {

@@ -59,11 +59,15 @@ ciphertext stored in the synchronized database. Plaintext secrets stay out of SQ
 snapshots, and diagnostic output.
 
 - **Vault key custody.** The cluster vault key ring lives outside the database in
-  `<data_dir>/vault.key` (mode `0600`, written atomically by the daemon). Authenticated cluster
+  `<data_dir>/vault.key` (mode `0600` on macOS and Linux, an owner-only ACL on Windows, written
+  atomically by the daemon). Authenticated cluster
   peers synchronize the key ring over the encrypted sync session so every host can decrypt static
   secrets and unexpired access tokens locally. Any host can rotate the sealing key or prune
   retired keys with [`boundctl credential`](/bound/operations/cli/#manage-credentials); pruning
   removes retired key bytes across peers once no live credential references them.
+- **Webhook secrets.** Webhook HMAC secrets are stored as sealed credentials. A secret created or
+  rotated with `boundctl webhook` is held in plaintext until the running daemon seals it, at
+  startup and then once a minute.
 - **Write-only operator surfaces and agent isolation.** The web UI, `/api/credentials`,
   `boundctl credential`, and `bound doctor` expose credential metadata and vault status only. The
   agent's read-only `query` tool blocks access to encrypted credential payloads and internal sync

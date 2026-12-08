@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { findClusterConfigValueByKey, findWebhookByName, insertDurableWork } from "@bound/core";
+import {
+	findClusterConfigValueByKey,
+	findWebhookByName,
+	insertDurableWork,
+	resolveWebhookSecret,
+	type VaultKeyResolver,
+} from "@bound/core";
 import type { TypedEventEmitter, Webhook } from "@bound/shared";
 import { counter, histogram, WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
@@ -20,6 +26,11 @@ export interface WebhookHandlerDeps {
 	db: Database;
 	siteId: string;
 	eventBus: TypedEventEmitter;
+	/**
+	 * Vault key lookup for sealed webhook secrets (R-CS25). Absent → only a
+	 * not-yet-migrated plaintext `webhooks.secret` can verify a delivery.
+	 */
+	resolveVaultKey?: VaultKeyResolver | null;
 }
 
 function extractDeliveryId(headers: Headers): string | null {
@@ -150,9 +161,13 @@ async function handleWebhookRequestInner(
 			return new Response("", { status: 404 });
 		}
 	} else {
+		const secret = resolveWebhookSecret(deps.db, webhook, deps.resolveVaultKey ?? null);
+		if (secret === null) {
+			return new Response("", { status: 404 });
+		}
 		const validationResult = validateWebhookSignature(
 			webhook.signature_format,
-			webhook.secret,
+			secret,
 			request.headers,
 			rawBody,
 		);

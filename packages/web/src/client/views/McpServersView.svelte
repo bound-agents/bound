@@ -20,6 +20,10 @@
 		description?: string;
 		annotations: Record<string, boolean>;
 		uiResourceUri?: string;
+		/** Operator disabled this tool cluster-wide (#513). */
+		disabled?: boolean;
+		title?: string;
+		hasOutputSchema?: boolean;
 	}
 
 	interface McpPrompt {
@@ -29,6 +33,13 @@
 
 	interface McpResource {
 		uri: string;
+		name?: string;
+		description?: string;
+		mimeType?: string;
+	}
+
+	interface McpResourceTemplate {
+		uriTemplate: string;
 		name?: string;
 		description?: string;
 		mimeType?: string;
@@ -53,6 +64,7 @@
 		tools: McpTool[];
 		prompts?: McpPrompt[];
 		resources?: McpResource[];
+		resourceTemplates?: McpResourceTemplate[];
 		divergence: McpDivergence[];
 		/** `cluster` when registered in cluster_config (#492), else `local`. */
 		source?: "cluster" | "local";
@@ -378,6 +390,52 @@
 		nowMs = Date.now();
 	}
 
+	/** `server → tool → calls` (#512); absent entries mean zero calls. */
+	let callCounts = $state<Record<string, Record<string, number>>>({});
+	/** `server/tool` keys with a toggle request in flight. */
+	let togglePending = $state<Record<string, boolean>>({});
+	let toggleError = $state<string | null>(null);
+
+	async function loadCallCounts(): Promise<void> {
+		try {
+			callCounts = (await client.getMcpToolCallCounts()).counts;
+		} catch {
+			// Transient fetch failure — keep the last good snapshot.
+		}
+	}
+
+	function callCount(server: string, tool: string): number {
+		return callCounts[server]?.[tool] ?? 0;
+	}
+
+	function formatCalls(n: number): string {
+		return `${n.toLocaleString()} call${n === 1 ? "" : "s"}`;
+	}
+
+	async function toggleTool(server: string, tool: McpTool): Promise<void> {
+		const key = `${server}/${tool.name}`;
+		if (togglePending[key]) return;
+		const enabled = tool.disabled === true;
+		toggleError = null;
+		togglePending = { ...togglePending, [key]: true };
+		try {
+			const body = await client.setMcpToolEnabled(server, tool.name, enabled);
+			const disabled = new Set(body.disabled_tools);
+			servers = servers.map((s) =>
+				s.name === server
+					? { ...s, tools: s.tools.map((t) => ({ ...t, disabled: disabled.has(t.name) })) }
+					: s,
+			);
+		} catch (e) {
+			toggleError = `Could not ${enabled ? "enable" : "disable"} ${tool.name}: ${
+				e instanceof Error ? e.message : String(e)
+			}`;
+		} finally {
+			const { [key]: _done, ...rest } = togglePending;
+			togglePending = rest;
+		}
+	}
+
 	function isPropagating(server: McpServer, now: number): boolean {
 		const authAt = recentlyAuthorized[server.name];
 		if (
@@ -473,11 +531,13 @@
 		loadServers();
 		loadRemote();
 		loadChallenges();
+		loadCallCounts();
 		client.on("mcp_challenges:updated", handleChallengesUpdated);
 		pollInterval = setInterval(() => {
 			loadServers();
 			loadRemote();
 			loadChallenges();
+			loadCallCounts();
 		}, 30000);
 	});
 
@@ -488,6 +548,7 @@
 
 	function toggleExpanded(name: string): void {
 		expandedName = expandedName === name ? null : name;
+		if (expandedName !== null) void loadCallCounts();
 	}
 
 	function formatLastSeen(onlineAt: string | null): string {
@@ -556,6 +617,13 @@
 				annotations.idempotentHint
 					? { text: "idempotent", tone: "safe" }
 					: { text: "non-idempotent", tone: "neutral" },
+			);
+		}
+		if (annotations.openWorldHint !== undefined) {
+			chips.push(
+				annotations.openWorldHint
+					? { text: "open-world", tone: "neutral" }
+					: { text: "closed-world", tone: "neutral" },
 			);
 		}
 		return chips;
@@ -790,21 +858,53 @@
 											</p>
 										{/if}
 									{:else}
+										{#if toggleError}
+											<p class="form-error" role="alert">{toggleError}</p>
+										{/if}
 										{#each server.tools as tool (tool.name)}
-											<div class="tool">
+											{@const calls = callCount(server.name, tool.name)}
+											{@const pending = togglePending[`${server.name}/${tool.name}`] === true}
+											<div class="tool" class:tool-disabled={tool.disabled}>
 												<div class="tool-main">
 													<span class="tool-name">{tool.name}</span>
+													{#if tool.title}
+														<span class="item-desc">{tool.title}</span>
+													{/if}
 													{#if tool.description}
 														<span class="item-desc">{tool.description}</span>
 													{/if}
+													<span class="tool-calls tnum" data-testid="tool-calls"
+														>{formatCalls(calls)}</span
+													>
 												</div>
 												<span class="chips">
+													{#if tool.disabled}
+														<span class="chip caution">disabled</span>
+													{/if}
 													{#if tool.uiResourceUri}
 														<span class="chip app" title={tool.uiResourceUri}>MCP App</span>
+													{/if}
+													{#if tool.hasOutputSchema}
+														<span class="chip neutral">structured output</span>
 													{/if}
 													{#each annotationChips(tool.annotations) as chip}
 														<span class="chip {chip.tone}">{chip.text}</span>
 													{/each}
+													<label class="tool-toggle">
+														<input
+															type="checkbox"
+															role="switch"
+															checked={!tool.disabled}
+															disabled={pending}
+															aria-label={`${tool.disabled ? "Enable" : "Disable"} ${tool.name}`}
+															onchange={(e) => {
+																// The server response, not the checkbox, owns the state.
+																e.currentTarget.checked = !tool.disabled;
+																void toggleTool(server.name, tool);
+															}}
+														/>
+														<span>{tool.disabled ? "off" : "on"}</span>
+													</label>
 												</span>
 											</div>
 										{/each}
@@ -827,6 +927,26 @@
 											</div>
 										{/each}
 									{/if}
+								{/if}
+
+								{#if server.resourceTemplates !== undefined && server.resourceTemplates.length > 0}
+									<h3 class="subsection">Resource templates</h3>
+									{#each server.resourceTemplates as template (template.uriTemplate)}
+										<div class="tool">
+											<div class="tool-main">
+												<span class="tool-name">{template.name ?? template.uriTemplate}</span>
+												<span class="resource-uri">{template.uriTemplate}</span>
+												{#if template.description}
+													<span class="item-desc">{template.description}</span>
+												{/if}
+											</div>
+											{#if template.mimeType}
+												<span class="chips">
+													<span class="chip neutral">{template.mimeType}</span>
+												</span>
+											{/if}
+										</div>
+									{/each}
 								{/if}
 
 								{#if server.resources !== undefined}
@@ -1410,6 +1530,38 @@
 		font-size: 12px;
 		color: var(--ink-2);
 		overflow-wrap: anywhere;
+	}
+
+	.tool-calls {
+		font-size: 11px;
+		color: var(--ink-3);
+	}
+
+	.tool-disabled .tool-name,
+	.tool-disabled .item-desc {
+		text-decoration: line-through;
+		color: var(--ink-3);
+	}
+
+	.tool-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		font-size: 10px;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+
+	.tool-toggle input {
+		margin: 0;
+		accent-color: var(--accent);
+		cursor: pointer;
+	}
+
+	.tool-toggle input:disabled {
+		cursor: progress;
 	}
 
 	.resource-uri {

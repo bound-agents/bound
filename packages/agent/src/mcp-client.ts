@@ -4,6 +4,7 @@ import type {
 	OAuthClientProvider,
 	Prompt,
 	Resource,
+	ResourceTemplateType,
 	ServerCapabilities,
 	Tool,
 } from "@modelcontextprotocol/client";
@@ -13,6 +14,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
  * Implements lifecycle management per spec §7.2.
  */
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { McpOAuthProvider } from "./mcp-auth/oauth-provider";
 
 export interface MCPServerConfig {
@@ -68,7 +70,7 @@ export interface MCPServerConfig {
 	log_level?: LoggingLevel;
 }
 
-export type { Prompt, Resource, Tool };
+export type { Prompt, Resource, ResourceTemplateType as ResourceTemplate, Tool };
 
 interface ToolResultImage {
 	media_type: string;
@@ -105,6 +107,13 @@ export interface ToolResult {
 	images?: ToolResultImage[];
 	documents?: ToolResultDocument[];
 	resourceLinks?: ToolResultResourceLink[];
+	/** The raw `structuredContent` payload, when the server returned one. */
+	structuredContent?: unknown;
+	/**
+	 * Why `structuredContent` failed the tool's advertised `outputSchema`. The
+	 * payload is still delivered; the mismatch is annotated in `content`.
+	 */
+	outputSchemaError?: string;
 	isError?: boolean;
 }
 
@@ -319,6 +328,63 @@ export interface ResourceContent {
 
 export interface PromptResult {
 	messages: Array<{ role: string; content: string }>;
+	/** Image blocks across every prompt message, in message order. */
+	images?: ToolResultImage[];
+	/** Audio and binary resource blocks, persisted like tool-result documents. */
+	documents?: ToolResultDocument[];
+	resourceLinks?: ToolResultResourceLink[];
+}
+
+/** Target of a `completion/complete` request. */
+export type CompletionReference =
+	{ type: "ref/prompt"; name: string } | { type: "ref/resource"; uri: string };
+
+export interface CompletionResult {
+	values: string[];
+	total?: number;
+	hasMore?: boolean;
+}
+
+/** Bound on best-effort `resources/unsubscribe` calls during a graceful disconnect. */
+const UNSUBSCRIBE_ON_DISCONNECT_TIMEOUT_MS = 2000;
+
+const outputSchemaValidator = new AjvJsonSchemaValidator();
+type OutputSchema = Parameters<AjvJsonSchemaValidator["getValidator"]>[0];
+
+/**
+ * Validate `structuredContent` against a tool's `outputSchema`. Returns the
+ * mismatch (or compile failure) message, or `undefined` when it conforms.
+ */
+function validateStructuredContent(schema: unknown, value: unknown): string | undefined {
+	try {
+		const result = outputSchemaValidator.getValidator(schema as OutputSchema)(value);
+		return result.valid ? undefined : result.errorMessage;
+	} catch (error) {
+		return `outputSchema could not be compiled: ${error instanceof Error ? error.message : String(error)}`;
+	}
+}
+
+/** JSON serialization with sorted object keys, for order-insensitive equality. */
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value !== null && typeof value === "object") {
+		const entries = Object.entries(value as Record<string, unknown>)
+			.filter(([, v]) => v !== undefined)
+			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+	}
+	return JSON.stringify(value) ?? "null";
+}
+
+/** True when `text` is exactly a JSON serialization of `value`. */
+function isSerializationOf(text: string, value: unknown): boolean {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return false;
+	}
+	return canonicalJson(parsed) === canonicalJson(value);
 }
 
 /** Listener for `notifications/resources/list_changed`. */
@@ -337,6 +403,11 @@ export class MCPClient {
 	private readonly resourceListListeners = new Set<ResourceListChangedListener>();
 	private readonly resourceUpdatedListeners = new Set<ResourceUpdatedListener>();
 	private readonly toolListListeners = new Set<() => void>();
+	private readonly promptListListeners = new Set<() => void>();
+	/** URIs subscribed on the current session; released on graceful disconnect. */
+	private readonly subscriptions = new Set<string>();
+	/** Last `tools/list` inventory, for client-side `outputSchema` validation. */
+	private toolsByName = new Map<string, Tool>();
 
 	private readonly log: Logger;
 
@@ -385,6 +456,15 @@ export class MCPClient {
 				}
 			}
 		});
+		client.setNotificationHandler("notifications/prompts/list_changed", () => {
+			for (const listener of this.promptListListeners) {
+				try {
+					listener();
+				} catch {
+					// See above.
+				}
+			}
+		});
 		return client;
 	}
 
@@ -404,6 +484,12 @@ export class MCPClient {
 	onToolsListChanged(listener: () => void): () => void {
 		this.toolListListeners.add(listener);
 		return () => this.toolListListeners.delete(listener);
+	}
+
+	/** Register a `notifications/prompts/list_changed` listener. Returns an unsubscribe. */
+	onPromptsListChanged(listener: () => void): () => void {
+		this.promptListListeners.add(listener);
+		return () => this.promptListListeners.delete(listener);
 	}
 
 	async connect(): Promise<void> {
@@ -484,8 +570,33 @@ export class MCPClient {
 
 	async disconnect(): Promise<void> {
 		if (this.connected) {
+			await this.releaseSubscriptions();
 			await this.client.close();
 			this.connected = false;
+		}
+	}
+
+	/**
+	 * Send `resources/unsubscribe` for every URI this session subscribed to,
+	 * bounded by {@link UNSUBSCRIBE_ON_DISCONNECT_TIMEOUT_MS} so a dead transport
+	 * never stalls shutdown or reconnect. Failures are ignored: the server drops
+	 * the session's subscriptions when the connection closes anyway.
+	 */
+	private async releaseSubscriptions(): Promise<void> {
+		if (this.subscriptions.size === 0) return;
+		const uris = [...this.subscriptions];
+		this.subscriptions.clear();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, UNSUBSCRIBE_ON_DISCONNECT_TIMEOUT_MS);
+		});
+		try {
+			await Promise.race([
+				Promise.allSettled(uris.map((uri) => this.client.unsubscribeResource({ uri }))),
+				timeout,
+			]);
+		} finally {
+			clearTimeout(timer);
 		}
 	}
 
@@ -511,10 +622,16 @@ export class MCPClient {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
-		return walkPaginatedList("tools/list", this.serverConfig.name, async (cursor) => {
-			const result = await this.client.listTools(cursor ? { cursor } : undefined);
-			return { items: result.tools, nextCursor: result.nextCursor };
-		});
+		const listing = await walkPaginatedList(
+			"tools/list",
+			this.serverConfig.name,
+			async (cursor) => {
+				const result = await this.client.listTools(cursor ? { cursor } : undefined);
+				return { items: result.tools, nextCursor: result.nextCursor };
+			},
+		);
+		this.toolsByName = new Map(listing.items.map((tool) => [tool.name, tool]));
+		return listing;
 	}
 
 	async listResources(): Promise<Resource[]> {
@@ -549,6 +666,25 @@ export class MCPClient {
 		};
 	}
 
+	/**
+	 * Walk every `resources/templates/list` page (see {@link walkPaginatedList}).
+	 * Templates describe parameterized resources whose RFC 6570-expanded URIs
+	 * are readable without appearing in `resources/list`.
+	 */
+	async listResourceTemplatesWithStatus(): Promise<PaginatedListing<ResourceTemplateType>> {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		return walkPaginatedList("resources/templates/list", this.serverConfig.name, async (cursor) => {
+			const result = await this.client.listResourceTemplates(cursor ? { cursor } : undefined);
+			return { items: result.resourceTemplates, nextCursor: result.nextCursor };
+		});
+	}
+
+	async listResourceTemplates(): Promise<ResourceTemplateType[]> {
+		return (await this.listResourceTemplatesWithStatus()).items;
+	}
+
 	async listPrompts(): Promise<Prompt[]> {
 		return (await this.listPromptsWithStatus()).items;
 	}
@@ -569,30 +705,71 @@ export class MCPClient {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
 
-		const result = await this.client.callTool({ name, arguments: args });
+		// Hand the SDK a tool definition WITHOUT `outputSchema`: the SDK's own
+		// validation throws on a mismatch and drops the whole result. Bound
+		// validates below instead and annotates the mismatch, keeping the data.
+		const tool = this.toolsByName.get(name);
+		const outputSchema = tool?.outputSchema;
+		const toolDefinition: Tool = tool
+			? (({ outputSchema: _omit, ...rest }) => rest)(tool)
+			: { name, inputSchema: { type: "object" } };
+		const result = await this.client.callTool({ name, arguments: args }, { toolDefinition });
 
-		const extracted = Array.isArray(result.content)
-			? extractMCPToolResult(result.content as Array<Record<string, unknown>>)
+		const blocks = Array.isArray(result.content)
+			? (result.content as Array<Record<string, unknown>>)
+			: undefined;
+		const extracted = blocks
+			? extractMCPToolResult(blocks)
 			: { content: "", images: undefined, documents: undefined, resourceLinks: undefined };
 
-		// The MCP convention is that a server returning `structuredContent` SHOULD
-		// also mirror a human/model-readable representation into `content`. A
-		// server that returns structured-only (empty `content[]`, payload solely
-		// in `structuredContent`) would otherwise hand the model an empty string
-		// (bound-agents/bound#165). Project the structured payload as stringified
-		// JSON when nothing else carried a readable block.
-		if (
-			!extracted.content &&
-			!extracted.images &&
-			!extracted.documents &&
-			!extracted.resourceLinks &&
-			result.structuredContent != null
-		) {
-			extracted.content = JSON.stringify(result.structuredContent);
+		const structured = result.structuredContent;
+		const hasStructured = structured !== undefined && structured !== null;
+
+		let outputSchemaError: string | undefined;
+		if (outputSchema && result.isError !== true) {
+			outputSchemaError =
+				structured === undefined
+					? "tool declares an outputSchema but returned no structuredContent"
+					: validateStructuredContent(outputSchema, structured);
+			if (outputSchemaError) {
+				this.log.warn("[mcp] tool structuredContent does not match its outputSchema", {
+					server: this.serverConfig.name,
+					tool: name,
+					error: outputSchemaError,
+				});
+			}
+		}
+
+		// Surface `structuredContent` alongside `content`. A structured-only
+		// result (#165) projects the payload as the whole text; otherwise it is
+		// appended unless a text block already IS its JSON serialization (the
+		// MCP backwards-compatibility convention), which would duplicate it.
+		let content = extracted.content;
+		if (hasStructured) {
+			const serialized = JSON.stringify(structured);
+			const hasReadable =
+				content.length > 0 ||
+				Boolean(extracted.images) ||
+				Boolean(extracted.documents) ||
+				Boolean(extracted.resourceLinks);
+			const textBlocks = (blocks ?? [])
+				.filter((b) => b.type === "text" && typeof b.text === "string")
+				.map((b) => b.text as string);
+			if (!hasReadable) {
+				content = serialized;
+			} else if (!textBlocks.some((text) => isSerializationOf(text, structured))) {
+				content = `${content}${content ? "\n\n" : ""}Structured content:\n${serialized}`;
+			}
+		}
+		if (outputSchemaError) {
+			content = `${content}${content ? "\n\n" : ""}[structuredContent does not match the tool's outputSchema: ${outputSchemaError}]`;
 		}
 
 		return {
 			...extracted,
+			content,
+			...(structured !== undefined && { structuredContent: structured }),
+			...(outputSchemaError && { outputSchemaError }),
 			isError: result.isError === true,
 		};
 	}
@@ -626,8 +803,53 @@ export class MCPClient {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
 		await this.client.subscribeResource({ uri });
+		this.subscriptions.add(uri);
 	}
 
+	/** Send `resources/unsubscribe` for one URI previously passed to {@link subscribeResource}. */
+	async unsubscribeResource(uri: string): Promise<void> {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		this.subscriptions.delete(uri);
+		await this.client.unsubscribeResource({ uri });
+	}
+
+	/**
+	 * Ask the server for `completion/complete` suggestions for one prompt
+	 * argument or resource-template variable. `context` carries the values of
+	 * already-filled arguments. Requires `capabilities.completions`.
+	 */
+	async complete(
+		ref: CompletionReference,
+		argument: { name: string; value: string },
+		context?: Record<string, string>,
+	): Promise<CompletionResult> {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		if (!this.client.getServerCapabilities()?.completions) {
+			throw new Error(`MCP server "${this.serverConfig.name}" does not advertise completions`);
+		}
+		const result = await this.client.complete({
+			ref,
+			argument,
+			...(context && Object.keys(context).length > 0 ? { context: { arguments: context } } : {}),
+		});
+		const completion = result.completion;
+		return {
+			values: completion.values,
+			...(typeof completion.total === "number" && { total: completion.total }),
+			...(typeof completion.hasMore === "boolean" && { hasMore: completion.hasMore }),
+		};
+	}
+
+	/**
+	 * Run `prompts/get`. Text and embedded text resources become message text;
+	 * image, audio, binary-resource, and resource-link blocks route through the
+	 * same extraction as tool results ({@link extractMCPToolResult}) so callers
+	 * persist them as attachments, and the message text names what was attached.
+	 */
 	async invokePrompt(name: string, args: Record<string, string>): Promise<PromptResult> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
@@ -635,19 +857,40 @@ export class MCPClient {
 
 		const result = await this.client.getPrompt({ name, arguments: args });
 
-		return {
-			messages: result.messages.map((m) => {
-				let content: string;
-				if (m.content.type === "text") {
-					content = m.content.text;
-				} else if (m.content.type === "resource") {
-					const r = m.content.resource;
-					content = "text" in r ? r.text : `[blob: ${r.mimeType ?? "unknown"}]`;
+		const images: ToolResultImage[] = [];
+		const documents: ToolResultDocument[] = [];
+		const resourceLinks: ToolResultResourceLink[] = [];
+		const messages = result.messages.map((m) => {
+			const block = m.content as unknown as Record<string, unknown>;
+			const extracted = extractMCPToolResult([block]);
+			// A media block without its base64 payload carries nothing to attach.
+			const blockImages = (extracted.images ?? []).filter((i) => typeof i.data === "string");
+			const blockDocuments = extracted.documents ?? [];
+			const blockLinks = extracted.resourceLinks ?? [];
+			images.push(...blockImages);
+			documents.push(...blockDocuments);
+			resourceLinks.push(...blockLinks);
+			let content = extracted.content;
+			if (!content) {
+				const inner = (block.resource ?? block) as Record<string, unknown>;
+				const mimeType = typeof inner.mimeType === "string" ? inner.mimeType : undefined;
+				const attached = blockImages.length + blockDocuments.length + blockLinks.length > 0;
+				if (attached) {
+					content = `[${String(block.type)} attached${mimeType ? `: ${mimeType}` : ""}]`;
+				} else if (block.type === "resource") {
+					content = `[blob: ${mimeType ?? "unknown"}]`;
 				} else {
-					content = `[${m.content.type}]`;
+					content = `[${String(block.type)}]`;
 				}
-				return { role: m.role, content };
-			}),
+			}
+			return { role: m.role, content };
+		});
+
+		return {
+			messages,
+			...(images.length > 0 && { images }),
+			...(documents.length > 0 && { documents }),
+			...(resourceLinks.length > 0 && { resourceLinks }),
 		};
 	}
 

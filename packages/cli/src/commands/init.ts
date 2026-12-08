@@ -3,7 +3,10 @@
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
+import { BOUND_NAMESPACE, DEFAULT_CRYPTO_SUITE, deterministicUUID } from "@bound/shared";
+import { generateLocalPsk, LOCAL_PSK_FILE } from "@bound/sync";
+import { resolveDataDir } from "../lib/db";
+import { PSK_ENABLE_HINT } from "./sync-status";
 
 export interface InitArgs {
 	ollama?: boolean;
@@ -18,12 +21,22 @@ export interface InitArgs {
 	region?: string;
 	name?: string;
 	withSync?: boolean;
+	/** With `withSync` on a spoke: also generate `data/host.psk` (optional sync pre-shared key). */
+	withPsk?: boolean;
 	withMcp?: boolean;
 	force?: boolean;
 	configDir?: string;
 }
 
 export async function runInit(args: InitArgs): Promise<void> {
+	if (args.withPsk && !args.withSync) {
+		throw new Error("--with-psk requires --with-sync");
+	}
+	if (args.withPsk && args.hub) {
+		throw new Error(
+			"--with-psk is spoke-only: the hub lists each spoke's key in psk.json instead of holding host.psk",
+		);
+	}
 	const configDir = args.configDir || "config";
 
 	// Check if config already exists
@@ -237,6 +250,21 @@ Next steps:
 		};
 		writeFileSync(syncPath, `${JSON.stringify(syncConfig, null, 2)}\n`);
 		console.log(`  - ${configDir}/sync.json (template)`);
+		console.log(`\nSync crypto suite: ${DEFAULT_CRYPTO_SUITE} (sync.crypto_suite; the only suite)`);
+		if (args.withPsk) {
+			const dataDir = resolveDataDir(configDir);
+			const encoded = generateLocalPsk(dataDir);
+			console.log(`PSK policy: enabled. Generated ${dataDir}/${LOCAL_PSK_FILE} (mode 0600).`);
+			console.log("Add this under psk.json peers.<this host's site_id> on the hub:");
+			console.log(encoded);
+			console.log(
+				"Both ends must hold the same key; handshakes with the hub fail until it lists this value.",
+			);
+		} else {
+			console.log(
+				`PSK policy: disabled (optional). To enable: ${PSK_ENABLE_HINT} (or rerun init with --with-psk on a spoke).`,
+			);
+		}
 	}
 
 	if (args.withMcp) {

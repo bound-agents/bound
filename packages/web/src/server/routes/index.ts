@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { SealingKey } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
 import type { MountableFs } from "@bound/sandbox";
 import type { Logger, McpConfig, StatusForwardPayload, TypedEventEmitter } from "@bound/shared";
@@ -156,6 +157,8 @@ export interface RoutesConfig {
 	 * local replica with `vault_ready: false`; every write is a 503.
 	 */
 	credentialService?: CredentialRouteService | null;
+	/** Active vault sealing key for webhook secrets (R-CS25); see `WebhooksRoutesConfig`. */
+	webhookSealingKey?: () => SealingKey | null;
 }
 
 export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config: RoutesConfig) {
@@ -234,6 +237,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			hubUrl,
 			hostName,
 			siteId,
+			...(config.webhookSealingKey && { sealingKey: config.webhookSealingKey }),
 		}),
 		rssFeeds: createRssFeedsRoutes(db),
 		checks: createChecksRoutes(db, config.runCheck),

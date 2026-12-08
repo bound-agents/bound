@@ -61,6 +61,8 @@ OPTIONS:
   bound init --hub                 Initialize as relay hub (no local inference; proxies to spokes)
   bound init --name <name>         Set operator name
   bound init --with-sync           Also create sync.json template
+  bound init --with-sync --with-psk
+                                   Also generate data/host.psk (spoke; optional sync pre-shared key)
   bound init --with-mcp            Also create mcp.json template
   bound init --force               Overwrite existing config
 
@@ -135,6 +137,7 @@ const initCommand = buildCommand({
 			region: stringFlag("AWS region for --bedrock", "region"),
 			name: stringFlag("Operator name", "name"),
 			withSync: booleanFlag("Also create sync.json template"),
+			withPsk: booleanFlag("With --with-sync on a spoke: also generate data/host.psk"),
 			withMcp: booleanFlag("Also create mcp.json template"),
 			force: booleanFlag("Overwrite existing config"),
 			configDir: configDirFlag,

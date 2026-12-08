@@ -387,3 +387,63 @@ describe("SettingsModelsView fallback lists", () => {
 		]);
 	});
 });
+
+describe("SettingsModelsView routing rails", () => {
+	it("renders the schematic above the controls with drained routes marked", async () => {
+		const { target } = await mount();
+		const rails = target.querySelector(".rails");
+		expect(rails).not.toBeNull();
+		const layout = target.querySelector(".layout");
+		expect(
+			rails && layout ? rails.compareDocumentPosition(layout) & 4 /* FOLLOWING */ : 0,
+		).toBeTruthy();
+		expect(
+			target
+				.querySelector("[data-route='site-msi:codex:sol']")
+				?.classList.contains("state-drained"),
+		).toBe(true);
+	});
+
+	it("focuses a route's drain control when its stop is clicked", async () => {
+		const { target } = await mount();
+		click(target.querySelector(".rails [data-route='site-msi:codex:sol']"));
+		await dom?.settle();
+		const row = target.querySelector(".route-row.focused");
+		expect(row?.getAttribute("data-route-id")).toBe("site-msi:codex:sol");
+		expect(document.activeElement).toBe(row?.querySelector('input[role="switch"]') ?? null);
+	});
+
+	it("focuses the model detail when a model station is clicked", async () => {
+		const b = structuredClone(MODELS.models[0]) as RoutingModelsResponse["models"][number];
+		b.logical_model = "beta";
+		b.display_name = "Beta";
+		const { target } = await mount({ models: [...MODELS.models, b] });
+		expect(target.querySelector(".detail-head h3")?.textContent).toBe("Beta");
+		click(target.querySelector(".rails .model-block[data-model='gpt-5.6-sol'] .model-node"));
+		await dom?.settle();
+		const heading = target.querySelector(".detail-head h3");
+		expect(heading?.textContent).toBe("GPT-5.6 Sol");
+		expect(document.activeElement).toBe(heading);
+		expect(target.querySelector(".route-row.focused")).toBeNull();
+	});
+
+	it("marks routes on offline hosts from network state", async () => {
+		dom = installDom();
+		dom.route("GET", "/api/routing/models", () => MODELS);
+		dom.route("GET", "/api/routing/cluster-defaults", () => DEFAULTS);
+		dom.route("GET", "/api/status/network", () => ({
+			hosts: [{ site_id: "site-hub", host_name: "hub", modified_at: new Date(0).toISOString() }],
+			hub: null,
+			syncState: [],
+			localSiteId: "site-local",
+		}));
+		const SettingsModelsView = (await import("../../views/SettingsModelsView.svelte")).default;
+		const { target } = await dom.mount(SettingsModelsView, {});
+		await dom.settle();
+		expect(
+			target
+				.querySelector("[data-route='site-hub:codex:sol']")
+				?.classList.contains("state-offline"),
+		).toBe(true);
+	});
+});

@@ -728,3 +728,100 @@ describe("McpServersView cluster registrations (#492)", () => {
 		expect(target.textContent).not.toContain("not connected yet");
 	});
 });
+
+describe("McpServersView tool call counts and toggles (#512, #513)", () => {
+	async function mountTools(
+		tools: McpServer["tools"],
+		counts: Record<string, Record<string, number>>,
+		putHandler?: (body: unknown) => unknown,
+	) {
+		dom = installDom();
+		dom.route("GET", "/api/mcp/servers", () => ({ servers: [server({ tools })] }));
+		dom.route("GET", "/api/mcp/remote", () => ({ servers: [] }));
+		dom.route("GET", "/api/mcp/tool-calls", () => ({ counts }));
+		dom.route("GET", "/api/mcp-challenges/by-server", () => ({
+			servers: {},
+			loopback: false,
+			canResolve: false,
+		}));
+		if (putHandler) {
+			dom.route("PUT", /^\/api\/mcp\/servers\/github\/tools\//, ({ body }: { body: unknown }) =>
+				putHandler(body),
+			);
+		}
+		const Component = (await import("../../views/McpServersView.svelte")).default;
+		const mounted = await dom.mount(Component, {});
+		await dom.settle();
+		await dom.fire(mounted.target.querySelector("button.server-row") as Element, "click");
+		await dom.settle();
+		return mounted;
+	}
+
+	it("shows a tabular call count under each tool, zero when never called", async () => {
+		const { target } = await mountTools(
+			[
+				{ name: "create_issue", annotations: {} },
+				{ name: "search", annotations: {} },
+			],
+			{ github: { search: 1234 } },
+		);
+		const counts = [...target.querySelectorAll('[data-testid="tool-calls"]')];
+		expect(counts.map((el) => el.textContent?.trim())).toEqual([
+			"0 calls",
+			`${(1234).toLocaleString()} calls`,
+		]);
+		expect(counts.every((el) => el.classList.contains("tnum"))).toBe(true);
+	});
+
+	it("disables a tool through the API and renders the returned state", async () => {
+		const { target } = await mountTools(
+			[
+				{ name: "search", annotations: {} },
+				{ name: "write", annotations: {} },
+			],
+			{},
+			() => ({ server: "github", tool: "write", enabled: false, disabled_tools: ["write"] }),
+		);
+		const toggle = target.querySelector('input[aria-label="Disable write"]') as HTMLInputElement;
+		expect(toggle.checked).toBe(true);
+		await dom?.fire(toggle, "change");
+		await dom?.settle();
+
+		const put = dom?.requests.find((r) => r.method === "PUT");
+		expect(put?.path).toBe("/api/mcp/servers/github/tools/write");
+		expect(put?.body).toEqual({ enabled: false });
+		const reEnable = target.querySelector('input[aria-label="Enable write"]') as HTMLInputElement;
+		expect(reEnable.checked).toBe(false);
+		expect(reEnable.closest(".tool")?.classList.contains("tool-disabled")).toBe(true);
+		expect(reEnable.closest(".tool")?.textContent).toContain("disabled");
+		expect(
+			(target.querySelector('input[aria-label="Disable search"]') as HTMLInputElement).checked,
+		).toBe(true);
+	});
+
+	it("re-enables a disabled tool", async () => {
+		const { target } = await mountTools(
+			[{ name: "write", annotations: {}, disabled: true } as McpServer["tools"][number]],
+			{},
+			() => ({ server: "github", tool: "write", enabled: true, disabled_tools: [] }),
+		);
+		await dom?.fire(target.querySelector('input[aria-label="Enable write"]') as Element, "change");
+		await dom?.settle();
+		expect(dom?.requests.find((r) => r.method === "PUT")?.body).toEqual({ enabled: true });
+		expect(
+			(target.querySelector('input[aria-label="Disable write"]') as HTMLInputElement).checked,
+		).toBe(true);
+	});
+
+	it("surfaces a toggle failure and keeps the prior state", async () => {
+		const { target } = await mountTools([{ name: "write", annotations: {} }], {});
+		await dom?.fire(target.querySelector('input[aria-label="Disable write"]') as Element, "change");
+		await dom?.settle();
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain(
+			"Could not disable write",
+		);
+		expect(
+			(target.querySelector('input[aria-label="Disable write"]') as HTMLInputElement).checked,
+		).toBe(true);
+	});
+});

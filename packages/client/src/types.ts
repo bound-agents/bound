@@ -694,6 +694,82 @@ export interface UpdateRssFeedOptions {
 	no_history?: boolean;
 }
 
+export type CheckTriggerModeName = "on_nonzero" | "on_change" | "on_nonempty";
+
+/** A scheduled pre-check (#473) as served by `/api/checks`. */
+export interface CheckListEntry {
+	id: string;
+	name: string;
+	description: string | null;
+	command: string;
+	interval_seconds: number;
+	timeout_seconds: number;
+	trigger_mode: CheckTriggerModeName;
+	last_run_at: string | null;
+	last_exit_code: number | null;
+	last_error: string | null;
+	last_fired_at: string | null;
+	task_id: string | null;
+	thread_id: string | null;
+	created_at: string;
+	modified_at: string;
+	prompt: string | null;
+	model_hint: string | null;
+	no_history: boolean;
+	/** Operator-paused: the runner skips it on cadence (#491). */
+	paused: boolean;
+	/** Headless `boundless --workspace` target (`name` / `name@host`), or null (#491). */
+	workspace: string | null;
+}
+
+export interface CreateCheckOptions {
+	name: string;
+	command: string;
+	trigger_mode?: CheckTriggerModeName;
+	/** Cadence in seconds; server default 300, floor 60. */
+	interval_seconds?: number;
+	timeout_seconds?: number;
+	description?: string;
+	prompt?: string;
+	model_hint?: string | null;
+	no_history?: boolean;
+	/** `name` or `name@host`; omit or empty for no workspace. */
+	workspace?: string | null;
+	paused?: boolean;
+}
+
+export interface UpdateCheckOptions {
+	command?: string;
+	trigger_mode?: CheckTriggerModeName;
+	interval_seconds?: number;
+	timeout_seconds?: number;
+	description?: string;
+	prompt?: string;
+	/** Three-state semantics — see UpdateWebhookOptions.model_hint. */
+	model_hint?: string | null;
+	no_history?: boolean;
+	/** Present sets the workspace; null or `""` clears it. */
+	workspace?: string | null;
+	paused?: boolean;
+}
+
+/** Result of `POST /api/checks/:id/run` (the runner's CheckRunResult). */
+export interface CheckRunResult {
+	check: string;
+	ran_at: string;
+	exit_code: number | null;
+	timed_out: boolean;
+	stdout: string;
+	stderr: string;
+	stdout_truncated: boolean;
+	stderr_truncated: boolean;
+	output_hash: string | null;
+	fired: boolean;
+	delivered: boolean;
+	seeded: boolean;
+	error: string | null;
+}
+
 export interface ApiErrorBody {
 	error: string;
 	details?: unknown;

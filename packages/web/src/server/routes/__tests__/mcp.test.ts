@@ -261,7 +261,9 @@ describe("createMcpRoutes GET /servers", () => {
 		expect(pdf.serverInfo).toBeUndefined();
 		expect(pdf.prompts).toBeUndefined();
 		expect(pdf.resources).toBeUndefined();
-		expect(pdf.tools).toEqual([{ name: "extract", annotations: { readOnlyHint: true } }]);
+		expect(pdf.tools).toEqual([
+			{ name: "extract", annotations: { readOnlyHint: true }, disabled: false },
+		]);
 		expect(pdf.divergence).toEqual([]);
 	});
 

@@ -104,7 +104,10 @@ redirects, and caps the streamed response body size.
 `POST /api/checks` accepts `name` (immutable, matching `^[a-z0-9][a-z0-9_-]{0,63}$`), `command`
 (up to 8,192 characters), optional `trigger_mode` (`on_nonzero` default, `on_change`, or
 `on_nonempty`), `interval_seconds` (minimum `60`, default `300`), `timeout_seconds` (`1`-`600`,
-default `60`), `description`, `prompt`, `model_hint`, and `no_history`.
+default `60`), `description`, `prompt`, `model_hint`, `no_history`, `workspace` (`name` or
+`name@host` of a headless `boundless --workspace` session), and `paused` (boolean). `PATCH`
+accepts the same fields except `name`; `workspace: null` or `""` clears the workspace. List and
+detail responses include `paused` and `workspace`.
 
 `POST /api/checks/:id/run` executes the command in the serving host's sandbox and returns the
 exit code, timeout flag, captured `stdout` and `stderr` (up to 16 KB per stream), and trigger

@@ -258,6 +258,16 @@ describe("CheckRunner", () => {
 		]);
 	});
 
+	it("tick skips paused checks; a manual run still executes", async () => {
+		const check = makeCheck(h, { paused: true });
+		expect(check.paused).toBe(1);
+		await h.runner.tick();
+		expect(h.calls.length).toBe(0);
+		const r = await h.runner.runCheck(check, { dryRun: true });
+		expect(r.error).toBeNull();
+		expect(h.calls.length).toBe(1);
+	});
+
 	it("a slot already delivered (racing leader) is fenced by the idempotency key", async () => {
 		const check = makeCheck(h);
 		h.setNext(result({ exitCode: 1 }));

@@ -821,9 +821,15 @@ export function applySchema(db: Database): void {
 			thread_id        TEXT NOT NULL,
 			created_at       TEXT NOT NULL,
 			deleted          INTEGER NOT NULL DEFAULT 0,
-			modified_at      TEXT NOT NULL
+			modified_at      TEXT NOT NULL,
+			paused           INTEGER NOT NULL DEFAULT 0
 		) STRICT
 	`);
+
+	// paused (#491): an operator-paused check stays defined but the runner skips
+	// it. ensureColumn so existing installs gain it; peers on an older schema
+	// drop the unknown column on apply (reducers keep only known columns).
+	ensureColumn(db, "checks", "paused", "INTEGER NOT NULL DEFAULT 0");
 
 	db.run(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_checks_name

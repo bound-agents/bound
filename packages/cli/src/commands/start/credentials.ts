@@ -12,6 +12,7 @@ import {
 	type AppContext,
 	countLiveCredentials,
 	findLiveAdvisoryByTitle,
+	migrateWebhookSecrets,
 	VaultKeyRingManager,
 	type VaultKeyRingRole,
 } from "@bound/core";
@@ -94,6 +95,44 @@ export function createVaultKeyConflictHandler(
 			});
 		}
 	};
+}
+
+/** Cadence of the plaintext `webhooks.secret` migration sweep (R-CS25). */
+const WEBHOOK_SECRET_SWEEP_MS = 60_000;
+
+/**
+ * Seal plaintext `webhooks.secret` rows into `credentials` (R-CS25) once at
+ * startup and then every {@link WEBHOOK_SECRET_SWEEP_MS}. A host without an
+ * active sealing key (a spoke awaiting `VAULT_KEY_SYNC`) skips each pass; a
+ * failing pass logs and retries on the next tick.
+ */
+export function startWebhookSecretMigrationSweep(
+	appContext: Pick<AppContext, "db" | "siteId" | "logger">,
+	vaultKeyRing: Pick<VaultKeyRingManager, "activeSealingKey">,
+	intervalMs: number = WEBHOOK_SECRET_SWEEP_MS,
+): { runOnce: () => number; stop: () => void } {
+	const runOnce = (): number => {
+		try {
+			const migrated = migrateWebhookSecrets(
+				appContext.db,
+				appContext.siteId,
+				vaultKeyRing.activeSealingKey(),
+			);
+			if (migrated > 0) {
+				appContext.logger.info("[credentials] sealed plaintext webhook secrets", { migrated });
+			}
+			return migrated;
+		} catch (error) {
+			appContext.logger.warn("[credentials] webhook secret migration failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return 0;
+		}
+	};
+	runOnce();
+	const timer = setInterval(runOnce, intervalMs);
+	timer.unref?.();
+	return { runOnce, stop: () => clearInterval(timer) };
 }
 
 /** The parts of WsTransport the credential service reads late-bound. */

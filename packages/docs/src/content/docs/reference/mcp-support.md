@@ -42,9 +42,9 @@ Status values in the tables below:
 | List and call tools (`tools/list`, `tools/call`) | Supported | Supported | Bound exposes each server as a sandbox command (`<server> <subcommand>`); `boundless` exposes tools directly to the session. |
 | Tool allowlists and confirmation gates | Supported | Supported | Controlled per server with `allow_tools` (`allowTools` in `boundless`) and `confirm`. |
 | Tool list change notifications (`notifications/tools/list_changed`) | Supported | Not supported | Bound refreshes its cached tool dispatch registry when a connected server notifies of changes. |
-| Tool annotations | Partial | Not supported | Bound captures and replicates `readOnlyHint`, `idempotentHint`, and `destructiveHint`. `openWorldHint` and `title` are unused. |
+| Tool annotations | Supported | Not supported | Bound captures and replicates `readOnlyHint`, `idempotentHint`, `destructiveHint`, `openWorldHint`, and `title`. Hints appear in `<server> <tool> --help` and as chips under **Connections > MCP Servers**. |
 | Pagination (`tools/list` `nextCursor`) | Supported | Supported | Follows `nextCursor` across pages up to safety limits. |
-| Output schemas (`outputSchema`) | Not supported | Not supported | Advertised output schemas are neither validated nor surfaced to the model. |
+| Output schemas (`outputSchema`) | Supported | Not supported | Bound shows the schema in `<server> <tool> --help`, replicates it in cluster capabilities, and validates `structuredContent` against it. A mismatch is logged and annotated in the tool result; the payload is still delivered. |
 
 ### Tool result content types
 
@@ -55,7 +55,7 @@ Status values in the tables below:
 | `resource` (embedded text) | Supported | Supported | Inlined as text content. |
 | `resource` (embedded binary) | Supported | Partial | Image blobs return as images on both surfaces. Other binary blobs persist as document attachments on Bound and flatten to a text summary in `boundless`. |
 | `resource_link` | Supported | Not supported | Bound formats each link with its `/mcp/<server>/...` path for on-demand reads. `boundless` renders an unsupported-type placeholder. |
-| `structuredContent` | Partial | Not supported | Bound serializes `structuredContent` as JSON text only when `content` contains no text or media blocks. |
+| `structuredContent` | Supported | Not supported | Bound returns `structuredContent` as JSON text alongside `content`. When a text block is already the payload's JSON serialization, Bound does not repeat it. |
 | `audio` | Supported | Supported | Persists base64 audio blobs as file attachments so the model receives a usable attachment reference or path. |
 
 ## Resources
@@ -66,16 +66,16 @@ Status values in the tables below:
 | Pagination (`resources/list` `nextCursor`) | Supported | Not supported | Bound follows `nextCursor` across pages up to safety limits. |
 | Binary resources | Supported | Not supported | PNG, JPEG, GIF, and WebP return as images from `bms_read`; raw bytes are readable through VFS and shell commands. |
 | Resource list change notifications (`notifications/resources/list_changed`) | Supported | Not supported | Refreshes the `/mcp` inventory and republishes cluster capabilities without a restart. |
-| Resource subscriptions (`resources/subscribe`, `notifications/resources/updated`) | Partial | Not supported | Bound subscribes automatically when a server advertises `capabilities.resources.subscribe` and invalidates its read cache on update notifications. `resources/unsubscribe` is unused. |
-| Resource templates (`resources/templates/list`) | Not supported | Not supported | Parameterized URI templates are neither listed nor expanded. |
+| Resource subscriptions (`resources/subscribe`, `resources/unsubscribe`, `notifications/resources/updated`) | Supported | Not supported | Bound subscribes automatically when a server advertises `capabilities.resources.subscribe` and invalidates its read cache on update notifications. It unsubscribes resources dropped from a refreshed listing and releases remaining subscriptions before a graceful disconnect. |
+| Resource templates (`resources/templates/list`) | Supported | Not supported | Bound lists templates (following `nextCursor`), replicates them in cluster capabilities, and shows them in **Connections > MCP Servers** and via the `resource-templates` sandbox command. Expand a template's RFC 6570 variables and read the URI's `/mcp/<server>/...` path; the URI does not need to appear in `resources/list`. |
 
 ## Prompts
 
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
 | List and invoke prompts (`prompts/list`, `prompts/get`) | Supported | Not supported | Exposed in the sandbox via `prompts` and `prompt <server>/<name>` and listed under **Connections > MCP Servers**. Local to the host that owns the server. |
-| Prompt content types | Partial | Not supported | Text blocks and embedded text resources pass through; binary resources, images, and other content types flatten to placeholders. |
-| Prompt list change notifications (`notifications/prompts/list_changed`) | Not supported | Not supported | Prompt inventories refresh on reconnect or config reload. |
+| Prompt content types | Supported | Not supported | Text blocks and embedded text resources pass through as text. Images, audio, and binary resources attach through the same pipeline as tool results. |
+| Prompt list change notifications (`notifications/prompts/list_changed`) | Supported | Not supported | Republishes the server's prompt inventory to cluster capabilities without a restart. |
 | Pagination (`prompts/list` `nextCursor`) | Supported | Not supported | Follows `nextCursor` across pages up to safety limits. |
 
 ## Client features (server-initiated requests)
@@ -95,7 +95,7 @@ Bound does not currently implement server-initiated MCP client capabilities on a
 | MCP Apps (`io.modelcontextprotocol/ui`) | Partial | Not supported | Bound records tool UI bindings and renders interactive app UIs in the web UI over Bound's same-origin proxy in a sandboxed iframe (inline and fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`). Supported for `http` servers only; `stdio` servers are excluded. |
 | Events (`io.modelcontextprotocol/events`) | Partial | Not supported | Implemented for platform connectors via `events/list`, push `events/stream`, and `events/poll`. General `mcp.json` and cluster-registered servers do not support event subscriptions yet. |
 | Logging (`logging/setLevel`, `notifications/message`) | Supported | Supported | Forwards server log notifications into Bound's structured logger and configures per-server `log_level` when advertised. |
-| Argument completions (`completion/complete`) | Not supported | Not supported | Autocomplete suggestions for prompt arguments and resource template variables are unused. |
+| Argument completions (`completion/complete`) | Supported | Not supported | Run `complete <server> --prompt <name> --argument <arg> [--value <prefix>]` or `complete <server> --template <uriTemplate> --argument <variable>` in the sandbox. Extra `--<name> <value>` flags pass already-filled arguments as context. Requires a server that advertises `capabilities.completions`; local to the host that owns the server. |
 | Progress notifications (`notifications/progress`) | Not supported | Not supported | Progress tokens are not requested and progress notifications are ignored. |
 | Request cancellation (`notifications/cancelled`) | Not supported | Not supported | In-flight external MCP requests are not cancelled via protocol notifications. |
 | Tasks (`tasks/*`) | Not supported | Not supported | Protocol-level asynchronous MCP tasks are unused. |

@@ -64,14 +64,33 @@ Scheduled pre-check commands run inside Bound's isolated Linux guest over the ag
 
 Each run enforces a 60-second default timeout (up to 600 seconds) and caps captured `stdout` and `stderr` at 16 KB per stream. Read [Agent virtual filesystem and Linux executor](/bound/concepts/security-boundaries/#agent-virtual-filesystem-and-linux-executor) for details on the guest environment.
 
+## Manage checks in the web UI
+
+Open **Timetable → Pre-checks** to create, inspect, test-run, pause, resume, or delete checks. **Test run** performs a dry run and shows the exit code, captured output, and whether the check would fire. A paused check keeps its schedule and baseline but does not run until you resume it; a test run still works while it is paused.
+
+The **Signal Flow** schematic above every Timetable section counts active and paused event drivers (cron tasks, webhooks, RSS feeds, connectors, and pre-checks) and marks recent triggers. Select a node to open its table.
+
+## Run wakeups in a boundless workspace
+
+Set `workspace` to run the check's wakeups in a headless `boundless --workspace` session, so the task gets file and shell tools in that repository with no terminal attached. Use `name` to match any host serving that workspace, or `name@host` to require one host:
+
+```bash
+boundctl check create --name ci-red --command "cat /home/user/ci-status" \
+  --trigger on_change --workspace bound@laptop
+```
+
+This works like the `workspace` parameter on scheduled tasks. Clear it with `--workspace ""`.
+
 ## Manage checks via CLI and HTTP
 
-Inspect, update, or delete checks with `boundctl`:
+Inspect, update, pause, or delete checks with `boundctl`:
 
 ```bash
 boundctl check list
 boundctl check show deploy-alerts
 boundctl check update --name deploy-alerts --interval 600 --no-history
+boundctl check update --name deploy-alerts --pause
+boundctl check update --name deploy-alerts --resume
 boundctl check delete deploy-alerts
 ```
 

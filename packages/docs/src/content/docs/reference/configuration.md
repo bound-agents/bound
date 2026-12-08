@@ -385,7 +385,8 @@ confidential even against an adversary who later breaks ML-KEM. The keyring neve
 these values: they are secrets, and this file holds them on the hub only.
 
 On the spoke, `boundctl keygen --psk` writes `data/host.psk` (base64 of 32 random bytes,
-mode 0600) and prints the value once. Bound refuses to start when `host.psk` is malformed or
+mode 0600) and prints the value once; `bound init --with-sync --with-psk` does the same when
+setting up a new spoke. Bound refuses to start when `host.psk` is malformed or
 readable by group or others. Copy the value into the hub's `psk.json` under the spoke's site
 id:
 

@@ -16,6 +16,7 @@ import {
 } from "../checks";
 import { findThreadArchiveBlocker } from "../queries/find-thread-archive-blocker";
 import { getCheckWithTaskById, listChecksWithTask } from "../queries/get-check-with-task";
+import { findTaskWorkspaceBinding } from "../workspace-bindings";
 
 const SITE_ID = "site-test";
 
@@ -149,5 +150,54 @@ describe("check bindings", () => {
 		deleteCheckBinding(db, SITE_ID, checkId);
 		expect(findActiveCheckByThreadId(db, threadId)).toBeNull();
 		expect(getCheckWithTaskById(db, checkId)).toBeNull();
+	});
+
+	it("binds a workspace on the event task and surfaces it on reads (#491)", () => {
+		const { checkId, taskId } = createCheckBinding(db, SITE_ID, {
+			name: "ws",
+			command: "true",
+			workspace: " bound@laptop ",
+		});
+		expect(findTaskWorkspaceBinding(db, taskId)).toEqual({ name: "bound", host: "laptop" });
+		expect(getCheckWithTaskById(db, checkId)?.workspace).toBe("bound@laptop");
+		expect(listChecksWithTask(db)[0]?.workspace).toBe("bound@laptop");
+
+		updateCheckBinding(db, SITE_ID, checkId, { workspace: "other" });
+		expect(findTaskWorkspaceBinding(db, taskId)).toEqual({ name: "other", host: null });
+		updateCheckBinding(db, SITE_ID, checkId, { workspace: "" });
+		expect(findTaskWorkspaceBinding(db, taskId)).toBeNull();
+		expect(getCheckWithTaskById(db, checkId)?.workspace).toBeNull();
+
+		updateCheckBinding(db, SITE_ID, checkId, { workspace: "again" });
+		deleteCheckBinding(db, SITE_ID, checkId);
+		expect(findTaskWorkspaceBinding(db, taskId)).toBeNull();
+	});
+
+	it("rejects malformed workspace references", () => {
+		expect(() =>
+			createCheckBinding(db, SITE_ID, { name: "bad", command: "true", workspace: "a b" }),
+		).toThrow(CheckValidationError);
+		expect(() =>
+			createCheckBinding(db, SITE_ID, { name: "bad", command: "true", workspace: 7 }),
+		).toThrow("workspace must be a string");
+		const { checkId } = createCheckBinding(db, SITE_ID, { name: "ok", command: "true" });
+		expect(() => updateCheckBinding(db, SITE_ID, checkId, { workspace: "x@" })).toThrow(
+			"Invalid workspace",
+		);
+		expect(getCheckWithTaskById(db, checkId)?.workspace).toBeNull();
+	});
+
+	it("pauses and resumes through the synced paused column", () => {
+		const { checkId } = createCheckBinding(db, SITE_ID, { name: "p", command: "true" });
+		expect(findCheckById(db, checkId)?.paused).toBe(0);
+		updateCheckBinding(db, SITE_ID, checkId, { paused: true });
+		expect(getCheckWithTaskById(db, checkId)?.paused).toBe(1);
+		updateCheckBinding(db, SITE_ID, checkId, { paused: false });
+		expect(findCheckById(db, checkId)?.paused).toBe(0);
+		expect(() => updateCheckBinding(db, SITE_ID, checkId, { paused: "yes" })).toThrow(
+			"paused must be a boolean",
+		);
+		const created = createCheckBinding(db, SITE_ID, { name: "p2", command: "true", paused: true });
+		expect(findCheckById(db, created.checkId)?.paused).toBe(1);
 	});
 });

@@ -70,6 +70,8 @@ function installRoutes() {
 	// RSS, connectors, skills, mcp sub-views under Connections.
 	// listRssFeeds hits /api/rss-feeds and returns a bare array.
 	dom.route("GET", /\/api\/rss-feeds/, () => []);
+	// ChecksView + SignalFlow: listChecks returns a bare array.
+	dom.route("GET", /\/api\/checks/, () => []);
 	// listConnectorBindings reads response.bindings; the view also calls
 	// listModels (/api/status/models, faked above).
 	dom.route("GET", /\/api\/connectors/, () => ({ bindings: [] }));

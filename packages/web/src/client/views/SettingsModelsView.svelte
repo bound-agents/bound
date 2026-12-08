@@ -4,13 +4,15 @@
 		FallbackPolicyInfo,
 		ModelReferenceReportInfo,
 		ModelRoutingInfo,
+		NetworkStatus,
 		RouteSupplyInfo,
 	} from "@bound/client";
-	import { onMount } from "svelte";
+	import { onMount, tick } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ModelHealthDot from "../components/ModelHealthDot.svelte";
 	import OAuthProvidersPanel from "../components/OAuthProvidersPanel.svelte";
 	import Page from "../components/Page.svelte";
+	import RoutingRails from "../components/RoutingRails.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
 	import {
@@ -35,6 +37,49 @@
 	let busy = $state<string | null>(null);
 	let query = $state("");
 	let selected = $state<string | null>(null);
+	// The route focused from the Routing Rails schematic, if any.
+	let selectedRoute = $state<string | null>(null);
+	let network = $state<NetworkStatus | null>(null);
+	let detailHeading = $state<HTMLElement | null>(null);
+	let routeList = $state<HTMLElement | null>(null);
+
+	/** A host reads offline once its heartbeat is older than this. */
+	const HOST_STALE_MS = 5 * 60_000;
+	/** Host liveness from network state; undefined when the host is not listed. */
+	const hostOnline = $derived.by(() => {
+		const net = network;
+		if (!net) return undefined;
+		const at = now;
+		return (siteId: string): boolean | undefined => {
+			if (siteId === net.localSiteId) return true;
+			const host = net.hosts.find((h) => h.site_id === siteId);
+			if (!host) return undefined;
+			const ts = (host.modified_at ?? host.online_at) as string | null | undefined;
+			if (!ts) return false;
+			return at - new Date(ts).getTime() < HOST_STALE_MS;
+		};
+	});
+
+	async function selectModel(logical: string): Promise<void> {
+		selected = logical;
+		selectedRoute = null;
+		query = "";
+		await tick();
+		detailHeading?.scrollIntoView?.({ block: "nearest" });
+		detailHeading?.focus();
+	}
+
+	async function selectRoute(logical: string, routeId: string): Promise<void> {
+		selected = logical;
+		selectedRoute = routeId;
+		query = "";
+		await tick();
+		const row = [...(routeList?.querySelectorAll<HTMLElement>("[data-route-id]") ?? [])].find(
+			(el) => el.dataset.routeId === routeId,
+		);
+		row?.scrollIntoView?.({ block: "nearest" });
+		row?.querySelector<HTMLInputElement>('input[role="switch"]')?.focus();
+	}
 	type RoleRow = { key: number; name: string; model: string };
 	let roles = $state<RoleRow[]>([]);
 	let roleKey = 0;
@@ -95,9 +140,13 @@
 	async function refreshHealth(): Promise<void> {
 		if (busy !== null || loading) return;
 		try {
-			const m = await client.getRoutingModels();
+			const [m, net] = await Promise.all([
+				client.getRoutingModels(),
+				client.getNetwork().catch(() => network),
+			]);
 			if (busy !== null) return;
 			models = m.models;
+			network = net;
 		} catch {
 			// Keep the last view; the next tick tries again.
 		}
@@ -110,6 +159,7 @@
 			models = m.models;
 			defaults = d;
 			refs = await client.getModelReferences().catch(() => null);
+			network = await client.getNetwork().catch(() => network);
 			const dirty = loadedRoles !== "" && roleSnapshot(roles) !== loadedRoles;
 			if (!dirty) {
 				roles = rolesFrom(d.roles);
@@ -379,6 +429,15 @@
 		{#if error}
 			<p class="error" role="alert">{error}</p>
 		{/if}
+		<RoutingRails
+			{models}
+			routeLabel={(id) => labels.routeLabel(id)}
+			{hostOnline}
+			selectedModel={selected}
+			{selectedRoute}
+			onSelectModel={(id) => void selectModel(id)}
+			onSelectRoute={(id, route) => void selectRoute(id, route)}
+		/>
 		<div class="layout">
 			<aside class="list">
 				<input
@@ -396,7 +455,10 @@
 								class="model-item"
 								aria-current={m.logical_model === selected ? "true" : undefined}
 								class:active={m.logical_model === selected}
-								onclick={() => (selected = m.logical_model)}
+								onclick={() => {
+									selected = m.logical_model;
+									selectedRoute = null;
+								}}
 							>
 								<ModelHealthDot state={modelHealth(m)} />
 								<span class="name">{m.display_name}</span>
@@ -421,7 +483,7 @@
 					{@const m = current}
 					<header class="detail-head">
 						<ModelHealthDot state={modelHealth(m)} />
-						<h3>{m.display_name}</h3>
+						<h3 tabindex="-1" bind:this={detailHeading}>{m.display_name}</h3>
 					</header>
 
 					<div class="kicker">
@@ -438,9 +500,14 @@
 							>
 						{/if}
 					</div>
-					<ol class="routes">
+					<ol class="routes" bind:this={routeList}>
 						{#each m.routes as r, i (r.route_id)}
-							<li class="route-row" class:drained={r.drained}>
+							<li
+								class="route-row"
+								class:drained={r.drained}
+								class:focused={r.route_id === selectedRoute}
+								data-route-id={r.route_id}
+							>
 								<span class="r-order">
 									<button
 										type="button"
@@ -798,6 +865,16 @@
 	.route-row.drained {
 		opacity: 0.6;
 	}
+	.route-row.focused {
+		border-color: var(--accent);
+		box-shadow: inset 3px 0 0 var(--accent);
+	}
+	.detail-head h3:focus {
+		outline: none;
+	}
+	.detail-head h3:focus-visible {
+		outline: 2px solid var(--accent);
+	}
 	.route-row.stale {
 		grid-template-columns: 1fr auto auto;
 		border-style: dashed;
@@ -909,6 +986,17 @@
 		outline-offset: 1px;
 	}
 
+	@media (max-width: 640px) {
+		.r-order button,
+		.toggle,
+		.model-item,
+		.fallback select {
+			min-height: 44px;
+		}
+		.r-order button {
+			min-width: 44px;
+		}
+	}
 	@media (max-width: 760px) {
 		.layout {
 			grid-template-columns: 1fr;

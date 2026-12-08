@@ -98,6 +98,7 @@ Common options:
 | --- | --- |
 | `--name NAME` | Set the operator or host name |
 | `--with-sync` | Create a spoke-oriented `sync.json` template |
+| `--with-psk` | With `--with-sync` on a spoke, also generate the optional sync pre-shared key `data/host.psk` and print it once for the hub's `psk.json` |
 | `--with-mcp` | Create an `mcp.json` template |
 | `--force` | Replace existing generated config files |
 | `--config-dir DIR` | Use a config directory other than `config/` |
@@ -496,6 +497,12 @@ a pre-shared key. The peer table's **PSK** column reads `yes` or `no` for each p
 key material. The daemon records this status at boot and again when a `SIGHUP` reload changes the
 pre-shared keys.
 
+A **PSK policy** line follows: `disabled (optional)` with the steps to enable a key, `enabled for
+all N peer(s)`, or `enabled for X of N peer(s)` with the peers that lack one. When a peer's advertised
+status disagrees with this host, a **Sync crypto mismatches** block names the peer and the fix: a
+pre-shared key held on only one side of a pair, or a different booted suite. A one-sided key blocks
+that pair's handshake until both sides hold the same key.
+
 Compare synchronized row sets with a hub:
 
 ```text
@@ -729,7 +736,10 @@ boundctl check run NAME [--fire] [--url URL]
 Create and update options include `--trigger` (`on_nonzero` default, `on_change`, or
 `on_nonempty`), `--interval` (seconds, minimum `60`, default `300`), `--timeout` (seconds,
 `1`-`600`, default `60`), `--description`, `--prompt`, `--model`, `--no-history`, and
-`--history` (on `update`). Pass `--description ""` to clear a description or `--model ""` to
+`--history` (on `update`), and `--workspace` (`name` or `name@host` of a headless
+`boundless --workspace` session that runs wakeups). `create` accepts `--paused`; `update`
+accepts `--pause` and `--resume`, and a paused check is skipped until resumed. Pass
+`--workspace ""` to clear the workspace. Pass `--description ""` to clear a description or `--model ""` to
 restore the cluster default. Changing `--command` or `--trigger` resets the `on_change`
 baseline so the next run seeds without waking the task.
 
