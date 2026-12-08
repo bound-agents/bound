@@ -92,9 +92,12 @@ For multi-host installations, see the [System model](/bound/concepts/system-mode
 ## Register a remote server cluster-wide
 
 Register a remote HTTP MCP server in cluster state to connect it on every host automatically,
-without editing `mcp.json` or reloading each host. Static headers and OAuth credentials are sealed
-in the [replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store)
-and never returned in API responses or listings.
+without editing `mcp.json` or reloading each host. Providing a name and URL works for both
+unauthenticated endpoints and standard OAuth 2.1 servers: when a server responds with HTTP `401`,
+Bound discovers OAuth automatically and raises the shared authorization prompt. Static headers and
+OAuth credentials are sealed in the
+[replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store) and
+never returned in API responses or listings.
 
 If a host also defines a server with the same name in its local `mcp.json` or `mcp.js`, the
 host-local configuration takes precedence on that host.
@@ -102,14 +105,14 @@ host-local configuration takes precedence on that host.
 ### From the web UI
 
 1. Open **Connections > MCP Servers**.
-2. Under **Cluster-registered servers**, select **Add server**.
+2. Select **Add server**.
 3. Enter **Name** and **URL**, then choose **Authentication**:
-   - **None** for an unauthenticated endpoint.
-   - **Static headers** to paste a JSON object of header names to string values into
-     **Headers (JSON, write-only)**.
-   - **OAuth** to configure OAuth 2.1 with optional **Scopes**, **Client ID**, and write-only
-     **Client secret** (requires **Client ID**).
-4. Optionally limit exposure with **Allowed tools** or require approval with **Tools needing
+   - **Automatic (no auth or OAuth discovery)** for unauthenticated endpoints and standard OAuth
+     2.1 servers.
+   - **Static headers** to add write-only header name and value pairs.
+   - **Custom OAuth client** for pre-registered or confidential OAuth clients that require
+     explicit **Scopes**, **Client ID**, or write-only **Client secret**.
+4. Optionally expand **Advanced tool controls** to set **Allowed tools** or **Tools needing
    confirmation**.
 5. Select **Register**.
 
@@ -122,14 +125,14 @@ registration and its stored credentials across the cluster.
 Use [`boundctl mcp`](/bound/operations/cli/#manage-remote-mcp-servers) against a running daemon:
 
 ```bash
-# Unauthenticated remote server
+# Unauthenticated or standard OAuth 2.1 server (OAuth discovered automatically on 401)
 boundctl mcp add docs --server-url https://mcp.example.com/mcp
 
 # Static headers (read from standard input and sealed in the credential store)
 printf '{"Authorization":"Bearer example-token"}' | \
   boundctl mcp add tavily --server-url https://mcp.tavily.com/mcp --headers-stdin
 
-# OAuth 2.1 (shared grant stored in the credential store)
+# Pre-registered or custom-scope OAuth 2.1 client
 boundctl mcp add acme --server-url https://mcp.acme.com/mcp --oauth --scopes "read write"
 
 # Inspect, update, or remove registrations
@@ -138,13 +141,14 @@ boundctl mcp update acme --allow-tools "search,fetch"
 boundctl mcp remove docs
 ```
 
-For a confidential OAuth client, pass `--client-id` with `--client-secret-stdin` to seal the
-client secret from standard input.
+Pass `--oauth`, `--scopes`, `--client-id`, or `--client-secret-stdin` only when a server requires
+custom scopes or a pre-registered or confidential OAuth client.
 
 ## Authenticate with OAuth
 
-For an `http` server that requires OAuth 2.1, add an `auth` block of `type: "oauth"` instead of
-static `headers`:
+For a host-local `http` server in `mcp.json` that requires OAuth 2.1, add an `auth` block of
+`type: "oauth"` instead of static `headers` (cluster-registered servers discover standard OAuth
+automatically from a name and URL):
 
 ```json
 {

@@ -40,12 +40,37 @@
 	let ownerFor = $state<string | null>(null);
 	let ownerTarget = $state("");
 	let pruneKeyId = $state("");
+	/** Known cluster hosts for the owner picker; empty falls back to free-text input. */
+	let hosts = $state<Array<{ site_id: string; host_name: string }>>([]);
 
 	const credentials = $derived<CredentialMetadata[]>(listing?.credentials ?? []);
 
 	onMount(() => {
 		load();
+		loadHosts();
 	});
+
+	async function loadHosts(): Promise<void> {
+		try {
+			const network = await client.getNetwork();
+			hosts = network.hosts
+				.filter((h) => typeof h.site_id === "string" && h.site_id.length > 0)
+				.map((h) => ({ site_id: h.site_id, host_name: h.host_name || h.site_id }));
+		} catch {
+			// Network listing is a convenience; the owner field stays free-text.
+			hosts = [];
+		}
+	}
+
+	function setNotice(text: string): void {
+		notice = text;
+		error = null;
+	}
+
+	function setError(text: string): void {
+		error = text;
+		notice = null;
+	}
 
 	function message(err: unknown, fallback: string): string {
 		return err instanceof Error ? err.message : fallback;
@@ -57,7 +82,7 @@
 			error = null;
 			listing = await client.listCredentials();
 		} catch (err: unknown) {
-			error = message(err, "Failed to load credentials.");
+			setError(message(err, "Failed to load credentials."));
 		} finally {
 			loading = false;
 		}
@@ -133,7 +158,7 @@
 				scope_id: formScopeId.trim(),
 				payload: payload as never,
 			});
-			notice = `Stored ${saved.id} at generation ${saved.generation}.`;
+			setNotice(`Stored ${saved.id} at generation ${saved.generation}.`);
 			closeForm();
 			await load();
 		} catch (err: unknown) {
@@ -154,10 +179,10 @@
 		busy = `delete:${c.id}`;
 		try {
 			await client.deleteCredential(c.id);
-			notice = `Deleted ${c.id}.`;
+			setNotice(`Deleted ${c.id}.`);
 			await load();
 		} catch (err: unknown) {
-			error = message(err, "Failed to delete credential.");
+			setError(message(err, "Failed to delete credential."));
 		} finally {
 			busy = null;
 		}
@@ -168,12 +193,12 @@
 		busy = `owner:${id}`;
 		try {
 			const updated = await client.setCredentialOwner(id, ownerTarget.trim());
-			notice = `${id} is now refreshed by ${updated.refresh_owner}.`;
+			setNotice(`${id} is now refreshed by ${updated.refresh_owner}.`);
 			ownerFor = null;
 			ownerTarget = "";
 			await load();
 		} catch (err: unknown) {
-			error = message(err, "Failed to reassign refresh owner.");
+			setError(message(err, "Failed to reassign refresh owner."));
 		} finally {
 			busy = null;
 		}
@@ -184,12 +209,14 @@
 		busy = "rotate";
 		try {
 			const result = await client.rotateCredentialKey();
-			notice = `Active key is now ${result.key_id}; re-sealed ${result.re_sealed.length}${
-				result.failed.length > 0 ? `, ${result.failed.length} failed (retry rotate)` : ""
-			}.`;
+			setNotice(
+				`Active key is now ${result.key_id}; re-sealed ${result.re_sealed.length}${
+					result.failed.length > 0 ? `, ${result.failed.length} failed (retry rotate)` : ""
+				}.`,
+			);
 			await load();
 		} catch (err: unknown) {
-			error = message(err, "Failed to rotate the vault key.");
+			setError(message(err, "Failed to rotate the vault key."));
 		} finally {
 			busy = null;
 		}
@@ -200,14 +227,15 @@
 		try {
 			const keyId = pruneKeyId.trim() || undefined;
 			const result = await client.pruneCredentialKeys(keyId);
-			notice =
+			setNotice(
 				result.pruned_key_ids.length === 0
 					? "No retired keys to prune."
-					: `Pruned ${result.pruned_key_ids.join(", ")}.`;
+					: `Pruned ${result.pruned_key_ids.join(", ")}.`,
+			);
 			pruneKeyId = "";
 			await load();
 		} catch (err: unknown) {
-			error = message(err, "Failed to prune vault keys.");
+			setError(message(err, "Failed to prune vault keys."));
 		} finally {
 			busy = null;
 		}
@@ -292,7 +320,12 @@
 							<td class="mono">{c.refresh_owner ?? "-"}</td>
 							<td>{c.expires_at ? formatDate(c.expires_at) : "-"}</td>
 							<td class="row-actions">
-								<Btn size="sm" variant="ghost" onclick={() => openUpdate(c)}>
+								<Btn
+									size="sm"
+									variant="ghost"
+									onclick={() => openUpdate(c)}
+									disabled={!listing?.vault_ready}
+								>
 									{#snippet children()}Update{/snippet}
 								</Btn>
 								{#if c.kind === "oauth_bundle"}
@@ -320,13 +353,28 @@
 						{#if ownerFor === c.id}
 							<tr class="owner-row">
 								<td colspan="9">
-									<input
-										class="field mono"
-										placeholder="target site id"
-										aria-label="Target site id"
-										bind:value={ownerTarget}
-									/>
-									<Btn size="sm" onclick={() => setOwner(c.id)} disabled={busy !== null}>
+									{#if hosts.length > 0}
+										<select class="field mono" aria-label="Target host" bind:value={ownerTarget}>
+											<option value="" disabled>Choose a host…</option>
+											{#each hosts as h (h.site_id)}
+												<option value={h.site_id} disabled={h.site_id === c.refresh_owner}>
+													{h.host_name} ({h.site_id.slice(0, 8)})
+												</option>
+											{/each}
+										</select>
+									{:else}
+										<input
+											class="field mono"
+											placeholder="target site id"
+											aria-label="Target site id"
+											bind:value={ownerTarget}
+										/>
+									{/if}
+									<Btn
+										size="sm"
+										onclick={() => setOwner(c.id)}
+										disabled={busy !== null || !ownerTarget.trim()}
+									>
 										{#snippet children()}Reassign{/snippet}
 									</Btn>
 								</td>

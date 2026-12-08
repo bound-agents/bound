@@ -448,88 +448,183 @@ describe("McpServersView", () => {
 });
 
 describe("McpServersView cluster registrations (#492)", () => {
-	it("shows a cluster badge and lists registrations without plaintext secrets", async () => {
-		const { target } = await mountView(
-			[server({ name: "linear", source: "cluster" } as McpServer)],
-			{
-				remote: [
-					{
-						name: "linear",
-						transport: "http",
-						url: "https://mcp.linear.app/mcp",
-						has_headers: true,
-						has_client_secret: false,
-						modified_at: "2026-12-08T00:00:00.000Z",
-					},
-				],
-			},
-		);
-		expect(target.querySelector(".cluster-badge")?.textContent).toContain("cluster");
-		expect(target.textContent).toContain("https://mcp.linear.app/mcp");
-		expect(target.textContent).toContain("static headers");
-	});
+	const linearRemote = {
+		name: "linear",
+		transport: "http",
+		url: "https://mcp.linear.app/mcp",
+		has_headers: true,
+		has_client_secret: false,
+		modified_at: "2026-12-08T00:00:00.000Z",
+	};
 
-	it("registers a server with sealed static headers through PUT /api/mcp/remote/:name", async () => {
+	function mountWithRoutes(
+		servers: McpServer[],
+		remote: unknown[],
+		extra: (d: ReturnType<typeof installDom>) => void = () => {},
+	) {
 		dom = installDom();
-		dom.route("GET", "/api/mcp/servers", () => ({ servers: [] }));
-		dom.route("GET", "/api/mcp/remote", () => ({ servers: [] }));
+		dom.route("GET", "/api/mcp/servers", () => ({ servers }));
+		dom.route("GET", "/api/mcp/remote", () => ({ servers: remote }));
 		dom.route("GET", "/api/mcp-challenges/by-server", () => ({
 			servers: {},
 			loopback: false,
 			canResolve: false,
 		}));
-		dom.route("PUT", "/api/mcp/remote/sentry", () => ({
-			server: {
-				name: "sentry",
-				transport: "http",
-				url: "https://mcp.sentry.dev/mcp",
-				has_headers: true,
-				has_client_secret: false,
-				modified_at: "2026-12-08T00:00:00.000Z",
-			},
-		}));
-		const Component = (await import("../../views/McpServersView.svelte")).default;
-		const { target } = await dom.mount(Component, {});
-		await dom.settle();
+		extra(dom);
+		return (async () => {
+			const Component = (await import("../../views/McpServersView.svelte")).default;
+			const mounted = await (dom as ReturnType<typeof installDom>).mount(Component, {});
+			await dom?.settle();
+			return mounted;
+		})();
+	}
 
-		const add = [...target.querySelectorAll("button")].find((b) =>
-			b.textContent?.includes("Add server"),
+	const buttonByText = (root: Element, text: string) =>
+		[...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === text) as Element;
+
+	it("lists every server once in the unified accordion with a cluster badge", async () => {
+		const { target } = await mountView(
+			[server({ name: "linear", source: "cluster" } as McpServer), server({ name: "local-one" })],
+			{ remote: [linearRemote] },
 		);
-		await dom.fire(add as Element, "click");
-		await dom.type(target.querySelector('input[name="name"]') as Element, "sentry");
-		await dom.type(
-			target.querySelector('input[name="url"]') as Element,
+		// No separate registration box; one row per server.
+		expect(target.querySelector("section.remote")).toBeNull();
+		const rows = [...target.querySelectorAll("button.server-row")];
+		expect(rows).toHaveLength(2);
+		expect(target.querySelectorAll(".cluster-badge")).toHaveLength(1);
+		expect(target.querySelector(".ticket-tab")?.textContent).toContain("2");
+
+		// The cluster bar lives inside the expanded detail.
+		expect(target.textContent).not.toContain("https://mcp.linear.app/mcp");
+		await dom?.fire(rows[0], "click");
+		const bar = target.querySelector('[data-testid="cluster-bar"]');
+		expect(bar?.textContent).toContain("https://mcp.linear.app/mcp");
+		expect(bar?.textContent).toContain("static headers");
+		expect(bar?.textContent).toContain("Edit");
+		expect(bar?.textContent).toContain("Remove");
+	});
+
+	it("shows a registered server that no host has connected yet", async () => {
+		const { target } = await mountView([], {
+			remote: [{ ...linearRemote, has_headers: false }],
+		});
+		const rows = target.querySelectorAll("button.server-row");
+		expect(rows).toHaveLength(1);
+		expect(target.textContent).toContain("not connected yet");
+		await dom?.fire(rows[0] as Element, "click");
+		expect(target.querySelector('[data-testid="no-hosts-note"]')).toBeTruthy();
+		expect(target.textContent).toContain("automatic (OAuth discovered on demand)");
+	});
+
+	it("registers a server with only Name + URL in Automatic mode", async () => {
+		const { target } = await mountWithRoutes([], [], (d) =>
+			d.route("PUT", "/api/mcp/remote/notion", () => ({
+				server: { ...linearRemote, name: "notion", has_headers: false },
+			})),
+		);
+		await dom?.fire(buttonByText(target, "Add server"), "click");
+		const modal = document.querySelector(".modal") as Element;
+		expect(modal).toBeTruthy();
+		expect(modal.textContent).toContain("Bound discovers it automatically");
+		expect((modal.querySelector('select[name="authMode"]') as HTMLSelectElement).value).toBe(
+			"auto",
+		);
+		// Advanced tool controls are collapsed by default.
+		expect((modal.querySelector("details.advanced") as HTMLDetailsElement).open).toBe(false);
+		await dom?.type(modal.querySelector('input[name="name"]') as Element, "notion");
+		await dom?.type(
+			modal.querySelector('input[name="url"]') as Element,
+			"https://mcp.notion.com/mcp",
+		);
+		await dom?.fire(modal.querySelector("form.remote-form") as Element, "submit");
+
+		const put = dom?.requests.find((r) => r.method === "PUT");
+		expect(put?.path).toBe("/api/mcp/remote/notion");
+		expect(put?.body).toEqual({ transport: "http", url: "https://mcp.notion.com/mcp" });
+		expect(document.querySelector(".modal")).toBeNull();
+	});
+
+	it("registers sealed static headers from structured key-value rows", async () => {
+		const { target } = await mountWithRoutes([], [], (d) =>
+			d.route("PUT", "/api/mcp/remote/sentry", () => ({
+				server: { ...linearRemote, name: "sentry" },
+			})),
+		);
+		await dom?.fire(buttonByText(target, "Add server"), "click");
+		const modal = document.querySelector(".modal") as Element;
+		await dom?.type(modal.querySelector('input[name="name"]') as Element, "sentry");
+		await dom?.type(
+			modal.querySelector('input[name="url"]') as Element,
 			"https://mcp.sentry.dev/mcp",
 		);
-		await dom.type(target.querySelector('select[name="authMode"]') as Element, "headers");
-		await dom.type(
-			target.querySelector('textarea[name="headers"]') as Element,
-			'{"Authorization":"Bearer t0k"}',
-		);
-		await dom.fire(target.querySelector("form.remote-form") as Element, "submit");
+		await dom?.type(modal.querySelector('select[name="authMode"]') as Element, "headers");
+		await dom?.type(modal.querySelector('input[name="headerKey"]') as Element, "Authorization");
+		await dom?.type(modal.querySelector('input[name="headerValue"]') as Element, "Bearer t0k");
+		await dom?.fire(buttonByText(modal, "Add header"), "click");
+		const keys = modal.querySelectorAll('input[name="headerKey"]');
+		const values = modal.querySelectorAll('input[name="headerValue"]');
+		expect(keys).toHaveLength(2);
+		await dom?.type(keys[1] as Element, "X-Team");
+		await dom?.type(values[1] as Element, "core");
+		await dom?.fire(modal.querySelector("form.remote-form") as Element, "submit");
 
-		const put = dom.requests.find((r) => r.method === "PUT");
-		expect(put?.path).toBe("/api/mcp/remote/sentry");
+		const put = dom?.requests.find((r) => r.method === "PUT");
 		expect(put?.body).toEqual({
 			transport: "http",
 			url: "https://mcp.sentry.dev/mcp",
-			headers: { Authorization: "Bearer t0k" },
+			headers: { Authorization: "Bearer t0k", "X-Team": "core" },
 		});
 		expect(target.textContent).not.toContain("t0k");
 	});
 
-	it("rejects malformed header JSON before sending anything", async () => {
+	it("rejects a header row missing its value before sending anything", async () => {
 		const { target } = await mountView([]);
-		const add = [...target.querySelectorAll("button")].find((b) =>
-			b.textContent?.includes("Add server"),
-		);
-		await dom?.fire(add as Element, "click");
-		await dom?.type(target.querySelector('input[name="name"]') as Element, "x");
-		await dom?.type(target.querySelector('input[name="url"]') as Element, "https://x.test/mcp");
-		await dom?.type(target.querySelector('select[name="authMode"]') as Element, "headers");
-		await dom?.type(target.querySelector('textarea[name="headers"]') as Element, "not json");
-		await dom?.fire(target.querySelector("form.remote-form") as Element, "submit");
-		expect(target.textContent).toContain("Headers must be a JSON object");
+		await dom?.fire(buttonByText(target, "Add server"), "click");
+		const modal = document.querySelector(".modal") as Element;
+		await dom?.type(modal.querySelector('input[name="name"]') as Element, "x");
+		await dom?.type(modal.querySelector('input[name="url"]') as Element, "https://x.test/mcp");
+		await dom?.type(modal.querySelector('select[name="authMode"]') as Element, "headers");
+		await dom?.type(modal.querySelector('input[name="headerKey"]') as Element, "Authorization");
+		await dom?.fire(modal.querySelector("form.remote-form") as Element, "submit");
+		expect(modal.textContent).toContain("Each header needs both a name and a value");
 		expect(dom?.requests.some((r) => r.method === "PUT")).toBe(false);
+	});
+
+	it("edits a registration, keeping stored headers when rows stay blank", async () => {
+		const { target } = await mountWithRoutes(
+			[server({ name: "linear", source: "cluster" } as McpServer)],
+			[{ ...linearRemote, allow_tools: ["search"] }],
+			(d) => d.route("PUT", "/api/mcp/remote/linear", () => ({ server: linearRemote })),
+		);
+		await dom?.fire(target.querySelector("button.server-row") as Element, "click");
+		await dom?.fire(buttonByText(target, "Edit"), "click");
+		const modal = document.querySelector(".modal") as Element;
+		expect((modal.querySelector('input[name="name"]') as HTMLInputElement).disabled).toBe(true);
+		expect((modal.querySelector('select[name="authMode"]') as HTMLSelectElement).value).toBe(
+			"headers",
+		);
+		expect(
+			(modal.querySelector('input[name="headerValue"]') as HTMLInputElement).placeholder,
+		).toContain("Stored");
+		await dom?.fire(modal.querySelector("form.remote-form") as Element, "submit");
+		const put = dom?.requests.find((r) => r.method === "PUT");
+		expect(put?.body).toEqual({
+			transport: "http",
+			url: "https://mcp.linear.app/mcp",
+			allow_tools: ["search"],
+		});
+	});
+
+	it("removes a registration through DELETE /api/mcp/remote/:name", async () => {
+		const { target } = await mountWithRoutes(
+			[server({ name: "linear", source: "cluster" } as McpServer)],
+			[linearRemote],
+			(d) => d.route("DELETE", "/api/mcp/remote/linear", () => ({ deleted: true, name: "linear" })),
+		);
+		(dom as ReturnType<typeof installDom>).window.confirm = () => true;
+		await dom?.fire(target.querySelector("button.server-row") as Element, "click");
+		await dom?.fire(buttonByText(target, "Remove"), "click");
+		const del = dom?.requests.find((r) => r.method === "DELETE");
+		expect(del?.path).toBe("/api/mcp/remote/linear");
 	});
 });

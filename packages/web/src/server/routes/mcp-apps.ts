@@ -340,6 +340,29 @@ export function createMcpAppsRoutes(
 						);
 					}
 					forwardHeaders.set("authorization", `Bearer ${tokenResult.value}`);
+				} else if (!server.auth && !server.headers && getAccessTokenForServer) {
+					// Auto-discovered OAuth (#492 cluster servers registered with just a name
+					// and URL): attach a token when this host holds one. No bundle / not an
+					// oauth server means the upstream is unauthenticated (e.g. excalidraw) —
+					// proxy without credentials. A lost grant or other failure still 401s so
+					// the browser surfaces the pending challenge.
+					const tokenResult = await getAccessTokenForServer(name);
+					if (tokenResult.ok) {
+						forwardHeaders.set("authorization", `Bearer ${tokenResult.value}`);
+					} else if (
+						tokenResult.error.kind !== "no_bundle" &&
+						tokenResult.error.kind !== "not_oauth"
+					) {
+						const challenge = findChallengeByServer(db, localSiteId, name);
+						return c.json(
+							{
+								error: `MCP App server "${name}" has no live OAuth grant (${tokenResult.error.kind}). Resolve it (bound login --mcp ${name}) before the app can load.`,
+								challenge_id: challenge?.id,
+								pending: challenge?.status === "pending",
+							},
+							401,
+						);
+					}
 				} else {
 					// Static-headers and no-auth servers keep byte-identical behavior:
 					// configured headers are injected here so they never reach the browser.

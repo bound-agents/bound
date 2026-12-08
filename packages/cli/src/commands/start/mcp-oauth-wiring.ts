@@ -12,8 +12,9 @@
  * ONE token store per host (the `config/mcp-auth.json` file has a single
  * serialized writer, R-MO22) and ONE raise debouncer, both shared across every
  * oauth-configured server's provider. The resolver and owner-exchange consumer
- * read the same store. Servers without an `auth` block get no provider and keep
- * byte-identical behavior (R-MO2).
+ * read the same store. Local servers without an `auth` block get no provider and
+ * keep byte-identical behavior (R-MO2); cluster-registered servers with neither
+ * `auth` nor static `headers` get an auto-discovering provider.
  */
 
 import {
@@ -126,20 +127,34 @@ function localMcpServerNames(appContext: AppContext): Set<string> {
 	return new Set(cfg?.servers.map((s) => s.name) ?? []);
 }
 
-/** Read the oauth-configured http servers out of the live MCP config. */
-function oauthServers(getMcpConfig: McpConfigSource): Map<string, OauthServerEntry> {
+/**
+ * Read the oauth-capable http servers out of the live MCP config. A server is
+ * oauth-capable when it declares `auth: { type: "oauth" }`, OR when it is a
+ * cluster-registered server (#492) with neither an `auth` block nor static
+ * `headers` — those servers auto-discover OAuth from the upstream's 401 so an
+ * operator can register a remote server with just a name and URL. Local
+ * `mcp.json` servers without `auth` stay unauthenticated (R-MO2).
+ */
+function oauthServers(
+	getMcpConfig: McpConfigSource,
+	isClusterServer: (name: string) => boolean,
+): Map<string, OauthServerEntry> {
 	const out = new Map<string, OauthServerEntry>();
 	const cfg = getMcpConfig();
 	if (!cfg) return out;
 	for (const s of cfg.servers) {
-		if (s.transport !== "http" || !s.auth || s.auth.type !== "oauth" || !s.url) continue;
-		out.set(s.name, {
-			name: s.name,
-			url: s.url,
-			scopes: s.auth.scopes,
-			clientId: s.auth.client_id,
-			clientSecret: s.auth.client_secret,
-		});
+		if (s.transport !== "http" || !s.url) continue;
+		if (s.auth?.type === "oauth") {
+			out.set(s.name, {
+				name: s.name,
+				url: s.url,
+				scopes: s.auth.scopes,
+				clientId: s.auth.client_id,
+				clientSecret: s.auth.client_secret,
+			});
+		} else if (!s.auth && !s.headers && isClusterServer(s.name)) {
+			out.set(s.name, { name: s.name, url: s.url });
+		}
 	}
 	return out;
 }
@@ -187,23 +202,24 @@ export function createMcpOAuthWiring(
 	const debouncer = new RaiseDebouncer();
 
 	const providerFor = (server: MCPServerConfig): McpOAuthProvider | null => {
-		if (
-			server.transport !== "http" ||
-			!server.auth ||
-			server.auth.type !== "oauth" ||
-			!server.url
-		) {
-			return null;
-		}
+		if (server.transport !== "http" || !server.url) return null;
+		const explicitOauth = server.auth?.type === "oauth" ? server.auth : null;
+		// Cluster-registered servers with no auth block and no static headers
+		// auto-discover OAuth: a no-auth upstream never 401s, so the provider is
+		// inert; an OAuth upstream's 401 drives discovery and raises the shared
+		// challenge. Local mcp.json servers without `auth` keep R-MO2 behavior.
+		const autoDiscover =
+			!explicitOauth && !server.auth && !server.headers && isClusterServer(server.name);
+		if (!explicitOauth && !autoDiscover) return null;
 		return new McpOAuthProvider(
 			db,
 			store,
 			{
 				name: server.name,
 				url: server.url,
-				scopes: server.auth.scopes,
-				clientId: server.auth.client_id,
-				clientSecret: server.auth.client_secret,
+				scopes: explicitOauth?.scopes,
+				clientId: explicitOauth?.client_id,
+				clientSecret: explicitOauth?.client_secret,
 			},
 			// The owning site of a locally-configured server is THIS host (R-MO6);
 			// a cluster-registered server is owned by its bundle's refresh_owner
@@ -220,7 +236,7 @@ export function createMcpOAuthWiring(
 	// cluster registration are immediately claimable and exchangeable without a
 	// daemon restart.
 	const resolveResolverConfig = (serverName: string): ResolverServerConfig | null => {
-		const s = oauthServers(getMcpConfig).get(serverName);
+		const s = oauthServers(getMcpConfig, isClusterServer).get(serverName);
 		if (!s) return null;
 		return { name: s.name, url: s.url, scopes: s.scopes, clientId: s.clientId };
 	};
@@ -229,7 +245,7 @@ export function createMcpOAuthWiring(
 	// The owner reads its own live config (url + client credentials it holds, R-MO4)
 	// to perform the code-for-token exchange (R-MO20).
 	const resolveOwnerConfig = (serverName: string): OwnerServerConfig | null => {
-		const s = oauthServers(getMcpConfig).get(serverName);
+		const s = oauthServers(getMcpConfig, isClusterServer).get(serverName);
 		if (!s) return null;
 		return {
 			name: s.name,
@@ -342,7 +358,7 @@ export function createMcpOAuthWiring(
 
 		// No existing challenge. Raise one if this host locally oauth-configures the
 		// server (pre-authorization), else send the operator to the config.
-		const entry = oauthServers(getMcpConfig).get(serverName);
+		const entry = oauthServers(getMcpConfig, isClusterServer).get(serverName);
 		if (!entry) {
 			return {
 				ok: false,

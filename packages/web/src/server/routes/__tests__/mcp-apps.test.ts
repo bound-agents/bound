@@ -376,4 +376,67 @@ describe("createMcpAppsRoutes ALL /proxy/:site/:name (local owner, LEG A)", () =
 		expect(res.status).toBe(200);
 		expect(seenAuth).toBe("Bearer owner-token");
 	});
+
+	it("proxies an auto-discovery server (no auth, no headers) unauthenticated when no bundle exists", async () => {
+		let seenAuth: string | null = "unset";
+		const cfg: McpConfig = {
+			servers: [{ name: "linear", transport: "http", url: "https://mcp.excalidraw.example/mcp" }],
+		};
+		for (const kind of ["no_bundle", "not_oauth"]) {
+			const getToken: GetAccessTokenForServer = async () => ({ ok: false, error: { kind } });
+			const app = createMcpAppsRoutes(
+				db,
+				cfg,
+				LOCAL_SITE,
+				async (_url, init) => {
+					seenAuth = new Headers(init?.headers).get("authorization");
+					return new Response("ok", { status: 200 });
+				},
+				getToken,
+			);
+			const res = await app.request(`/proxy/${LOCAL_SITE}/linear`, { method: "POST" });
+			expect(res.status).toBe(200);
+			expect(seenAuth).toBeNull();
+		}
+	});
+
+	it("attaches a discovered token for an auto-discovery server that holds a grant", async () => {
+		let seenAuth: string | null = null;
+		const cfg: McpConfig = {
+			servers: [{ name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" }],
+		};
+		const app = createMcpAppsRoutes(
+			db,
+			cfg,
+			LOCAL_SITE,
+			async (_url, init) => {
+				seenAuth = new Headers(init?.headers).get("authorization");
+				return new Response("ok", { status: 200 });
+			},
+			async () => ({ ok: true, value: "discovered-token" }),
+		);
+		const res = await app.request(`/proxy/${LOCAL_SITE}/linear`, { method: "POST" });
+		expect(res.status).toBe(200);
+		expect(seenAuth).toBe("Bearer discovered-token");
+	});
+
+	it("401s an auto-discovery server whose grant was lost, never fetching", async () => {
+		let fetched = false;
+		const cfg: McpConfig = {
+			servers: [{ name: "linear", transport: "http", url: "https://mcp.linear.app/mcp" }],
+		};
+		const app = createMcpAppsRoutes(
+			db,
+			cfg,
+			LOCAL_SITE,
+			async () => {
+				fetched = true;
+				return new Response("ok", { status: 200 });
+			},
+			async () => ({ ok: false, error: { kind: "lost_grant" } }),
+		);
+		const res = await app.request(`/proxy/${LOCAL_SITE}/linear`, { method: "POST" });
+		expect(res.status).toBe(401);
+		expect(fetched).toBe(false);
+	});
 });

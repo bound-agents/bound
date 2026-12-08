@@ -307,7 +307,7 @@ async function bootNode(
 		if (JSON.stringify(next) === JSON.stringify(currentMcpConfig)) return;
 		const previous = currentMcpConfig;
 		currentMcpConfig = next;
-		await reloadMcpServers({
+		const reloadResult = await reloadMcpServers({
 			appContext,
 			mcpClientsMap,
 			mcpServerNames,
@@ -320,6 +320,14 @@ async function bootNode(
 			// (shared store + raise debouncer, R-MO22).
 			provideAuth: provideMcpAuth,
 		});
+		// Drop servers that failed to connect from `currentMcpConfig` so the next
+		// reload retries them instead of treating them as already applied.
+		if (reloadResult.failed.length > 0) {
+			const failedNames = new Set(reloadResult.failed);
+			currentMcpConfig = {
+				servers: currentMcpConfig.servers.filter((s) => !failedNames.has(s.name)),
+			};
+		}
 	};
 	const mcpReloadQueue = createSerializedReloadQueue(applyEffectiveMcpConfig, (error) => {
 		appContext.logger.error("[mcp-reload] effective MCP config reload failed", {

@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { LockKeyhole, ShieldAlert } from "lucide-svelte";
 	import { onDestroy, onMount } from "svelte";
+	import Btn from "../components/Btn.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
+	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
 
 	interface McpServerInfo {
@@ -67,13 +69,22 @@
 		has_client_secret: boolean;
 	}
 
-	type AuthMode = "none" | "headers" | "oauth";
+	/**
+	 * `auto` registers name + URL only: a no-auth upstream connects directly and
+	 * an OAuth upstream's 401 drives discovery plus an authorization prompt.
+	 */
+	type AuthMode = "auto" | "headers" | "oauth";
+
+	interface HeaderRow {
+		key: string;
+		value: string;
+	}
 
 	interface RemoteForm {
 		name: string;
 		url: string;
 		authMode: AuthMode;
-		headersJson: string;
+		headers: HeaderRow[];
 		scopes: string;
 		clientId: string;
 		clientSecret: string;
@@ -84,8 +95,8 @@
 	const emptyForm = (): RemoteForm => ({
 		name: "",
 		url: "",
-		authMode: "none",
-		headersJson: "",
+		authMode: "auto",
+		headers: [{ key: "", value: "" }],
 		scopes: "",
 		clientId: "",
 		clientSecret: "",
@@ -98,7 +109,10 @@
 	let editing = $state<RemoteServer | null>(null);
 	let form = $state<RemoteForm>(emptyForm());
 	let formError = $state<string | null>(null);
+	let actionError = $state<string | null>(null);
 	let saving = $state(false);
+
+	const remoteByName = $derived(new Map(remoteServers.map((r) => [r.name, r])));
 
 	async function loadRemote(): Promise<void> {
 		try {
@@ -121,7 +135,7 @@
 			...emptyForm(),
 			name: remote.name,
 			url: remote.url,
-			authMode: remote.auth ? "oauth" : remote.has_headers ? "headers" : "none",
+			authMode: remote.auth ? "oauth" : remote.has_headers ? "headers" : "auto",
 			scopes: remote.auth?.scopes?.join(" ") ?? "",
 			clientId: remote.auth?.client_id ?? "",
 			allowTools: remote.allow_tools?.join(", ") ?? "",
@@ -138,12 +152,35 @@
 		formError = null;
 	}
 
+	function addHeaderRow(): void {
+		form.headers = [...form.headers, { key: "", value: "" }];
+	}
+
+	function removeHeaderRow(index: number): void {
+		const next = form.headers.filter((_, i) => i !== index);
+		form.headers = next.length > 0 ? next : [{ key: "", value: "" }];
+	}
+
 	function splitList(raw: string): string[] | undefined {
 		const items = raw
 			.split(/[\s,]+/)
 			.map((item) => item.trim())
 			.filter((item) => item.length > 0);
 		return items.length > 0 ? items : undefined;
+	}
+
+	/** Collect the structured header rows; blank rows are ignored. */
+	function collectHeaders(): Record<string, string> {
+		const out: Record<string, string> = {};
+		for (const row of form.headers) {
+			const key = row.key.trim();
+			if (key === "" && row.value === "") continue;
+			if (key === "" || row.value === "") {
+				throw new Error("Each header needs both a name and a value.");
+			}
+			out[key] = row.value;
+		}
+		return out;
 	}
 
 	/** Build the write-only PUT body. Blank secret fields keep the stored credential. */
@@ -154,24 +191,11 @@
 		const confirm = splitList(form.confirm);
 		if (confirm) input.confirm = confirm;
 		if (form.authMode === "headers") {
-			if (form.headersJson.trim() !== "") {
-				let parsed: unknown;
-				try {
-					parsed = JSON.parse(form.headersJson);
-				} catch {
-					throw new Error("Headers must be a JSON object of header names to string values.");
-				}
-				if (
-					!parsed ||
-					typeof parsed !== "object" ||
-					Array.isArray(parsed) ||
-					Object.values(parsed).some((v) => typeof v !== "string")
-				) {
-					throw new Error("Headers must be a JSON object of header names to string values.");
-				}
-				input.headers = parsed;
+			const headers = collectHeaders();
+			if (Object.keys(headers).length > 0) {
+				input.headers = headers;
 			} else if (!editing?.has_headers) {
-				throw new Error("Enter the static headers as a JSON object.");
+				throw new Error("Add at least one header.");
 			}
 		} else if (editing?.has_headers) {
 			input.headers = {};
@@ -217,6 +241,7 @@
 			formError = e instanceof Error ? e.message : String(e);
 		} finally {
 			saving = false;
+			form.clientSecret = "";
 		}
 	}
 
@@ -224,24 +249,45 @@
 		if (!window.confirm(`Remove the cluster MCP server "${name}" and its stored credentials?`)) {
 			return;
 		}
+		actionError = null;
 		try {
 			await client.deleteRemoteMcpServer(name);
 			if (editing?.name === name) closeForm();
 			await Promise.all([loadRemote(), loadServers()]);
 		} catch (e) {
-			formError = e instanceof Error ? e.message : String(e);
+			actionError = e instanceof Error ? e.message : String(e);
 		}
 	}
 
 	function remoteAuthLabel(remote: RemoteServer): string {
-		if (remote.auth) return remote.has_client_secret ? "OAuth (client secret set)" : "OAuth";
-		return remote.has_headers ? "static headers" : "no auth";
+		if (remote.auth) {
+			return remote.has_client_secret ? "custom OAuth client (secret set)" : "custom OAuth client";
+		}
+		return remote.has_headers ? "static headers" : "automatic (OAuth discovered on demand)";
 	}
 
 	let servers: McpServer[] = $state([]);
 	let loading = $state(true);
 	let expandedName = $state<string | null>(null);
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
+
+	/**
+	 * Every server appears once: connected servers from the inventory, plus any
+	 * cluster registration no host has connected yet (zero hosts).
+	 */
+	const allServers = $derived.by<McpServer[]>(() => {
+		const seen = new Set(servers.map((s) => s.name));
+		const pending = remoteServers
+			.filter((r) => !seen.has(r.name))
+			.map<McpServer>((r) => ({
+				name: r.name,
+				hosts: [],
+				tools: [],
+				divergence: [],
+				source: "cluster",
+			}));
+		return [...servers, ...pending].sort((a, b) => a.name.localeCompare(b.name));
+	});
 
 	// Per-server MCP OAuth authorization state (MCP OAuth RFC §11, R-MO27c). A
 	// pending challenge is an unmet demand the row surfaces as an Authorize
@@ -307,6 +353,7 @@
 		client.on("mcp_challenges:updated", handleChallengesUpdated);
 		pollInterval = setInterval(() => {
 			loadServers();
+			loadRemote();
 			loadChallenges();
 		}, 30000);
 	});
@@ -343,6 +390,7 @@
 	function serverSummary(server: McpServer): string {
 		const parts: string[] = [];
 		const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+		if (server.hosts.length === 0) return "not connected yet";
 		if (hasCapabilityData(server)) {
 			parts.push(plural(server.tools.length, "tool"));
 			if (server.prompts !== undefined) parts.push(plural(server.prompts.length, "prompt"));
@@ -393,135 +441,45 @@
 
 <Page>
 	{#snippet children()}
-		<SectionHeader number={6} title="MCP Servers" subtitle="Cluster tool inventory" />
+		<SectionHeader number={6} title="MCP Servers" subtitle="Cluster tool inventory">
+			{#snippet actions()}
+				<TicketTab>
+					{#snippet children()}
+						<span class="tnum">{allServers.length}</span>
+						{allServers.length === 1 ? "server" : "servers"}
+					{/snippet}
+				</TicketTab>
+				<Btn variant="primary" size="sm" onclick={openAdd}>
+					{#snippet children()}Add server{/snippet}
+				</Btn>
+			{/snippet}
+		</SectionHeader>
 
-		<section class="remote" aria-label="Cluster-registered MCP servers">
-			<div class="remote-head">
-				<h3 class="subsection">Cluster-registered servers</h3>
-				{#if !formOpen}
-					<button type="button" class="add-button" onclick={openAdd}>Add server</button>
-				{/if}
-			</div>
-			{#if remoteServers.length === 0 && !formOpen}
-				<p class="detail-note">
-					No cluster-registered servers. Servers added here connect on every host.
-				</p>
-			{/if}
-			{#each remoteServers as remote (remote.name)}
-				<div class="remote-row">
-					<span class="server-name">{remote.name}</span>
-					<span class="remote-url">{remote.url}</span>
-					<span class="remote-auth">{remoteAuthLabel(remote)}</span>
-					<button type="button" class="link-button" onclick={() => openEdit(remote)}>Edit</button>
-					<button
-						type="button"
-						class="link-button danger"
-						onclick={() => removeRemote(remote.name)}
-					>
-						Remove
-					</button>
-				</div>
-			{/each}
-
-			{#if formOpen}
-				<form
-					class="remote-form"
-					onsubmit={(e) => {
-						e.preventDefault();
-						void saveRemote();
-					}}
-				>
-					<label>
-						Name
-						<input
-							name="name"
-							bind:value={form.name}
-							disabled={editing !== null}
-							autocomplete="off"
-							required
-						/>
-					</label>
-					<label>
-						URL
-						<input name="url" type="url" bind:value={form.url} autocomplete="off" required />
-					</label>
-					<label>
-						Authentication
-						<select name="authMode" bind:value={form.authMode}>
-							<option value="none">None</option>
-							<option value="headers">Static headers</option>
-							<option value="oauth">OAuth</option>
-						</select>
-					</label>
-					{#if form.authMode === "headers"}
-						<label>
-							Headers (JSON, write-only)
-							<textarea
-								name="headers"
-								bind:value={form.headersJson}
-								placeholder={editing?.has_headers
-									? "Stored — leave blank to keep"
-									: '{"Authorization": "Bearer …"}'}></textarea>
-						</label>
-					{:else if form.authMode === "oauth"}
-						<label>
-							Scopes
-							<input name="scopes" bind:value={form.scopes} autocomplete="off" />
-						</label>
-						<label>
-							Client ID
-							<input name="clientId" bind:value={form.clientId} autocomplete="off" />
-						</label>
-						<label>
-							Client secret (write-only)
-							<input
-								name="clientSecret"
-								type="password"
-								bind:value={form.clientSecret}
-								autocomplete="new-password"
-								placeholder={editing?.has_client_secret ? "Stored — leave blank to keep" : ""}
-							/>
-						</label>
-					{/if}
-					<label>
-						Allowed tools (comma-separated, optional)
-						<input name="allowTools" bind:value={form.allowTools} autocomplete="off" />
-					</label>
-					<label>
-						Tools needing confirmation (comma-separated, optional)
-						<input name="confirm" bind:value={form.confirm} autocomplete="off" />
-					</label>
-					{#if formError}
-						<p class="auth-error" role="alert">{formError}</p>
-					{/if}
-					<div class="form-actions">
-						<button type="submit" class="add-button" disabled={saving}>
-							{saving ? "Saving…" : editing ? "Save changes" : "Register"}
-						</button>
-						<button type="button" class="link-button" onclick={closeForm}>Cancel</button>
-					</div>
-				</form>
-			{/if}
-		</section>
+		{#if actionError}
+			<p class="form-error" role="alert">{actionError}</p>
+		{/if}
 
 		{#if loading}
 			<div class="state">
 				<p>Loading MCP servers…</p>
 			</div>
-		{:else if servers.length === 0}
+		{:else if allServers.length === 0}
 			<div class="state">
 				<p>No MCP servers connected anywhere in the cluster.</p>
+				<p class="state-hint">Add a server to connect it on every host.</p>
 			</div>
 		{:else}
 			<div class="server-list">
-				{#each servers as server (server.name)}
+				{#each allServers as server (server.name)}
 					{@const expanded = expandedName === server.name}
+					{@const remote = remoteByName.get(server.name)}
 					<div class="server" class:expanded>
 						<button class="server-row" onclick={() => toggleExpanded(server.name)}>
 							<span class="server-title">
 								<span class="server-name">{server.name}</span>
-								{#if server.source === "cluster"}
-									<span class="cluster-badge" title="Registered for the whole cluster">cluster</span
+								{#if remote || server.source === "cluster"}
+									<span class="badge cluster-badge" title="Registered for the whole cluster"
+										>cluster</span
 									>
 								{/if}
 								{#if server.serverInfo?.version}
@@ -529,19 +487,22 @@
 								{/if}
 								{#if server.divergence.length > 0}
 									<span
-										class="divergence-badge"
+										class="badge divergence-badge"
 										title="Hosts disagree about this server's capabilities"
 									>
 										⚠ divergent
 									</span>
 								{/if}
 								{#if challengesByServer[server.name]?.status === "pending"}
-									<span class="auth-badge pending" title="This server needs OAuth authorization">
+									<span
+										class="badge auth-badge pending"
+										title="This server needs OAuth authorization"
+									>
 										<LockKeyhole size={12} aria-hidden="true" /> needs authorization
 									</span>
 								{:else if challengesByServer[server.name]?.status === "failed"}
 									<span
-										class="auth-badge failed"
+										class="badge auth-badge failed"
 										title="The last OAuth authorization attempt failed"
 									>
 										<ShieldAlert size={12} aria-hidden="true" /> authorization failed
@@ -556,6 +517,22 @@
 
 						{#if expanded}
 							<div class="server-detail">
+								{#if remote}
+									<div class="cluster-bar" data-testid="cluster-bar">
+										<div class="cluster-facts">
+											<span class="cluster-url">{remote.url}</span>
+											<span class="cluster-auth">{remoteAuthLabel(remote)}</span>
+										</div>
+										<div class="cluster-actions">
+											<Btn size="sm" variant="ghost" onclick={() => openEdit(remote)}>
+												{#snippet children()}Edit{/snippet}
+											</Btn>
+											<Btn size="sm" variant="danger" onclick={() => removeRemote(remote.name)}>
+												{#snippet children()}Remove{/snippet}
+											</Btn>
+										</div>
+									</div>
+								{/if}
 								{#if challengesByServer[server.name]}
 									{@const ch = challengesByServer[server.name]}
 									<div class="auth-affordance" class:failed={ch.status === "failed"}>
@@ -592,26 +569,33 @@
 										{/if}
 									</div>
 								{/if}
-								<h3 class="subsection">Available on</h3>
-								<div class="host-chips">
-									{#each server.hosts as host (host.site_id)}
-										<span
-											class="host-chip"
-											class:partial={!host.has_capability_data}
-											title={formatLastSeen(host.online_at)}
-										>
-											{host.host_name}
-											{#if !host.has_capability_data}
-												<span class="partial-tag">partial inventory</span>
-											{/if}
-										</span>
-									{/each}
-								</div>
-								{#if server.hosts.some((h) => !h.has_capability_data)}
-									<p class="detail-note">
-										Hosts with partial inventory run an older build and are excluded from divergence
-										checks.
+								{#if server.hosts.length === 0}
+									<p class="status-note" data-testid="no-hosts-note">
+										Registered for the cluster; no host has connected to it yet. Hosts pick it up on
+										their next MCP reload.
 									</p>
+								{:else}
+									<h3 class="subsection">Available on</h3>
+									<div class="host-chips">
+										{#each server.hosts as host (host.site_id)}
+											<span
+												class="host-chip"
+												class:partial={!host.has_capability_data}
+												title={formatLastSeen(host.online_at)}
+											>
+												{host.host_name}
+												{#if !host.has_capability_data}
+													<span class="partial-tag">partial inventory</span>
+												{/if}
+											</span>
+										{/each}
+									</div>
+									{#if server.hosts.some((h) => !h.has_capability_data)}
+										<p class="detail-note">
+											Hosts with partial inventory run an older build and are excluded from
+											divergence checks.
+										</p>
+									{/if}
 								{/if}
 
 								{#if server.divergence.length > 0}
@@ -650,34 +634,36 @@
 									</div>
 								{/if}
 
-								<h3 class="subsection">Tools</h3>
-								{#if server.tools.length === 0}
-									{#if hasCapabilityData(server)}
-										<p class="detail-empty">This server exposes no tools.</p>
+								{#if server.hosts.length > 0}
+									<h3 class="subsection">Tools</h3>
+									{#if server.tools.length === 0}
+										{#if hasCapabilityData(server)}
+											<p class="detail-empty">This server exposes no tools.</p>
+										{:else}
+											<p class="detail-empty">
+												No capability data available (hosts may be on an older build).
+											</p>
+										{/if}
 									{:else}
-										<p class="detail-empty">
-											No capability data available (hosts may be on an older build).
-										</p>
-									{/if}
-								{:else}
-									{#each server.tools as tool (tool.name)}
-										<div class="tool">
-											<div class="tool-main">
-												<span class="tool-name">{tool.name}</span>
-												{#if tool.description}
-													<span class="item-desc">{tool.description}</span>
-												{/if}
+										{#each server.tools as tool (tool.name)}
+											<div class="tool">
+												<div class="tool-main">
+													<span class="tool-name">{tool.name}</span>
+													{#if tool.description}
+														<span class="item-desc">{tool.description}</span>
+													{/if}
+												</div>
+												<span class="chips">
+													{#if tool.uiResourceUri}
+														<span class="chip app" title={tool.uiResourceUri}>MCP App</span>
+													{/if}
+													{#each annotationChips(tool.annotations) as chip}
+														<span class="chip {chip.tone}">{chip.text}</span>
+													{/each}
+												</span>
 											</div>
-											<span class="chips">
-												{#if tool.uiResourceUri}
-													<span class="chip app" title={tool.uiResourceUri}>MCP App</span>
-												{/if}
-												{#each annotationChips(tool.annotations) as chip}
-													<span class="chip {chip.tone}">{chip.text}</span>
-												{/each}
-											</span>
-										</div>
-									{/each}
+										{/each}
+									{/if}
 								{/if}
 
 								{#if server.prompts !== undefined}
@@ -732,112 +718,174 @@
 	{/snippet}
 </Page>
 
+{#if formOpen}
+	<div class="backdrop" role="presentation" onclick={closeForm}></div>
+	<div
+		class="modal"
+		role="dialog"
+		aria-modal="true"
+		aria-label={editing ? `Edit ${editing.name}` : "Add MCP server"}
+	>
+		<form
+			class="remote-form"
+			autocomplete="off"
+			onsubmit={(e) => {
+				e.preventDefault();
+				void saveRemote();
+			}}
+		>
+			<h3>{editing ? `Edit ${editing.name}` : "Add MCP server"}</h3>
+			<p class="sub">Registered servers connect on every host in the cluster.</p>
+			<label>
+				Name
+				<input
+					class="field mono"
+					name="name"
+					bind:value={form.name}
+					disabled={editing !== null}
+					autocomplete="off"
+					required
+				/>
+			</label>
+			<label>
+				URL
+				<input
+					class="field mono"
+					name="url"
+					type="url"
+					bind:value={form.url}
+					placeholder="https://example.com/mcp"
+					autocomplete="off"
+					required
+				/>
+			</label>
+			<label>
+				Authentication
+				<select class="field" name="authMode" bind:value={form.authMode}>
+					<option value="auto">Automatic (no auth or OAuth discovery)</option>
+					<option value="headers">Static headers</option>
+					<option value="oauth">Custom OAuth client</option>
+				</select>
+			</label>
+			{#if form.authMode === "auto"}
+				<p class="helper">
+					Connects directly; if the server requires OAuth, Bound discovers it automatically and
+					raises an authorization prompt.
+				</p>
+			{:else if form.authMode === "headers"}
+				<fieldset class="headers">
+					<legend>Headers (write-only)</legend>
+					{#if editing?.has_headers}
+						<p class="helper">Stored headers are kept unless you enter new ones.</p>
+					{/if}
+					{#each form.headers as row, i (i)}
+						<div class="header-row">
+							<input
+								class="field mono"
+								name="headerKey"
+								aria-label="Header name"
+								placeholder="Authorization"
+								bind:value={row.key}
+							/>
+							<input
+								class="field mono"
+								name="headerValue"
+								type="password"
+								aria-label="Header value"
+								placeholder={editing?.has_headers ? "Stored — leave blank to keep" : "Bearer …"}
+								autocomplete="new-password"
+								bind:value={row.value}
+							/>
+							<Btn
+								size="sm"
+								variant="ghost"
+								title="Remove header"
+								onclick={() => removeHeaderRow(i)}
+							>
+								{#snippet children()}Remove{/snippet}
+							</Btn>
+						</div>
+					{/each}
+					<div>
+						<Btn size="sm" variant="ghost" onclick={addHeaderRow}>
+							{#snippet children()}Add header{/snippet}
+						</Btn>
+					</div>
+				</fieldset>
+			{:else}
+				<p class="helper">
+					For servers that do not support dynamic client registration. Leave fields blank to let
+					Bound discover them.
+				</p>
+				<label>
+					Scopes
+					<input class="field mono" name="scopes" bind:value={form.scopes} autocomplete="off" />
+				</label>
+				<div class="pair">
+					<label>
+						Client ID
+						<input
+							class="field mono"
+							name="clientId"
+							bind:value={form.clientId}
+							autocomplete="off"
+						/>
+					</label>
+					<label>
+						Client secret (write-only)
+						<input
+							class="field mono"
+							name="clientSecret"
+							type="password"
+							bind:value={form.clientSecret}
+							autocomplete="new-password"
+							placeholder={editing?.has_client_secret ? "Stored — leave blank to keep" : ""}
+						/>
+					</label>
+				</div>
+			{/if}
+			<details class="advanced">
+				<summary>Advanced tool controls</summary>
+				<label>
+					Allowed tools (comma-separated)
+					<input
+						class="field mono"
+						name="allowTools"
+						bind:value={form.allowTools}
+						autocomplete="off"
+					/>
+				</label>
+				<label>
+					Tools needing confirmation (comma-separated)
+					<input class="field mono" name="confirm" bind:value={form.confirm} autocomplete="off" />
+				</label>
+			</details>
+			{#if formError}
+				<p class="form-error" role="alert">{formError}</p>
+			{/if}
+			<div class="modal-actions">
+				<Btn onclick={closeForm}>{#snippet children()}Cancel{/snippet}</Btn>
+				<Btn type="submit" variant="primary" disabled={saving}>
+					{#snippet children()}{saving
+							? "Saving…"
+							: editing
+								? "Save changes"
+								: "Register"}{/snippet}
+				</Btn>
+			</div>
+		</form>
+	</div>
+{/if}
+
 <style>
-	.remote {
-		margin-bottom: 1.5rem;
-		display: flex;
-		flex-direction: column;
-		gap: 0.5rem;
-	}
-
-	.remote-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 1rem;
-	}
-
-	.remote-row {
-		display: flex;
-		align-items: center;
-		gap: 0.75rem;
-		flex-wrap: wrap;
-		padding: 0.5rem 0.75rem;
-		border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-		border-radius: 4px;
-	}
-
-	.remote-url {
-		flex: 1;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		opacity: 0.75;
-		font-family: var(--font-mono, monospace);
-		font-size: 0.85em;
-	}
-
-	.remote-auth {
-		font-size: 0.85em;
-		opacity: 0.75;
-	}
-
-	.remote-form {
-		display: grid;
-		gap: 0.6rem;
-		max-width: 36rem;
-	}
-
-	.remote-form label {
-		display: grid;
-		gap: 0.25rem;
-		font-size: 0.85em;
-	}
-
-	.remote-form input,
-	.remote-form select,
-	.remote-form textarea {
-		font: inherit;
-		padding: 0.35rem 0.5rem;
-	}
-
-	.remote-form textarea {
-		min-height: 4.5rem;
-		font-family: var(--font-mono, monospace);
-	}
-
-	.form-actions {
-		display: flex;
-		gap: 0.75rem;
-		align-items: center;
-	}
-
-	.add-button {
-		font: inherit;
-		font-size: 0.85em;
-		padding: 0.3rem 0.75rem;
-		cursor: pointer;
-	}
-
-	.link-button {
-		background: none;
-		border: none;
-		padding: 0;
-		cursor: pointer;
-		color: inherit;
-		text-decoration: underline;
-		font: inherit;
-		font-size: 0.85em;
-	}
-
-	.link-button.danger {
-		color: var(--danger, #e06c75);
-	}
-
-	.cluster-badge {
-		font-size: 0.7em;
-		padding: 0.05rem 0.4rem;
-		border-radius: 999px;
-		border: 1px solid currentColor;
-		opacity: 0.8;
-		text-transform: lowercase;
-	}
-
 	.state {
 		padding: 48px 0;
 		text-align: center;
 		color: var(--ink-3);
+	}
+
+	.state-hint {
+		font-size: 12px;
 	}
 
 	.server-list {
@@ -873,6 +921,7 @@
 		display: flex;
 		align-items: baseline;
 		gap: 8px;
+		flex-wrap: wrap;
 	}
 
 	.server-name {
@@ -886,31 +935,76 @@
 		color: var(--ink-3);
 	}
 
-	.divergence-badge {
+	.badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
 		font-size: 10px;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 		padding: 2px 6px;
-		border: 1px solid color-mix(in srgb, #b3261e 40%, transparent);
-		color: #b3261e;
+		border: 1px solid var(--rule-soft);
+		color: var(--ink-2);
 	}
 
-	.auth-badge {
-		font-size: 10px;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-		padding: 2px 6px;
-		border: 1px solid currentColor;
+	.cluster-badge {
+		border-color: var(--ink-3);
+		color: var(--ink-2);
+	}
+
+	.divergence-badge,
+	.auth-badge.failed {
+		border-color: color-mix(in srgb, var(--err) 40%, transparent);
+		color: var(--err);
 	}
 
 	.auth-badge.pending {
-		color: var(--accent-2, #b26a00);
-		border-color: color-mix(in srgb, var(--accent, #b26a00) 50%, transparent);
+		color: var(--accent-2);
+		border-color: color-mix(in srgb, var(--accent) 50%, transparent);
 	}
 
-	.auth-badge.failed {
-		color: #b3261e;
-		border-color: color-mix(in srgb, #b3261e 40%, transparent);
+	.cluster-bar {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 12px;
+		flex-wrap: wrap;
+		padding: 8px 10px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper);
+	}
+
+	.cluster-facts {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+	}
+
+	.cluster-url {
+		font-family: var(--font-mono);
+		font-size: 12px;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+
+	.cluster-auth {
+		font-size: 11px;
+		color: var(--ink-3);
+	}
+
+	.cluster-actions {
+		display: flex;
+		gap: 6px;
+	}
+
+	.status-note {
+		margin: 0;
+		font-size: 12px;
+		color: var(--ink-2);
+		padding: 6px 10px;
+		border-left: 2px solid var(--accent);
+		background: var(--accent-wash);
 	}
 
 	.auth-affordance {
@@ -919,13 +1013,13 @@
 		gap: 6px;
 		padding: 8px 10px;
 		margin-bottom: 4px;
-		border: 1px solid color-mix(in srgb, var(--accent, #b26a00) 40%, transparent);
-		background: color-mix(in srgb, var(--accent, #b26a00) 6%, transparent);
+		border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+		background: color-mix(in srgb, var(--accent) 6%, transparent);
 	}
 
 	.auth-affordance.failed {
-		border-color: color-mix(in srgb, #b3261e 40%, transparent);
-		background: color-mix(in srgb, #b3261e 6%, transparent);
+		border-color: color-mix(in srgb, var(--err) 40%, transparent);
+		background: color-mix(in srgb, var(--err) 6%, transparent);
 	}
 
 	.auth-line {
@@ -936,13 +1030,14 @@
 
 	.auth-button {
 		align-self: flex-start;
-		font: inherit;
+		font-family: var(--font-display);
+		font-weight: 600;
 		font-size: 12px;
 		padding: 4px 12px;
 		cursor: pointer;
-		border: 1px solid var(--accent, #b26a00);
+		border: 1px solid var(--accent);
 		background: none;
-		color: var(--accent-2, #b26a00);
+		color: var(--accent-2);
 	}
 
 	.auth-button:disabled {
@@ -957,13 +1052,14 @@
 
 	.auth-cli code,
 	.auth-line code {
-		font-family: var(--font-mono, monospace);
+		font-family: var(--font-mono);
 	}
 
-	.auth-error {
+	.auth-error,
+	.form-error {
 		margin: 0;
 		font-size: 12px;
-		color: #b3261e;
+		color: var(--err);
 	}
 
 	.server-meta {
@@ -972,6 +1068,7 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
+		flex-shrink: 0;
 	}
 
 	.chevron {
@@ -1024,15 +1121,15 @@
 		align-items: baseline;
 		gap: 8px;
 		padding: 6px 10px;
-		border: 1px solid color-mix(in srgb, #b3261e 40%, transparent);
-		background: color-mix(in srgb, #b3261e 6%, transparent);
+		border: 1px solid color-mix(in srgb, var(--err) 40%, transparent);
+		background: color-mix(in srgb, var(--err) 6%, transparent);
 	}
 
 	.warning-field {
 		font-size: 10px;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		color: #b3261e;
+		color: var(--err);
 		flex-shrink: 0;
 	}
 
@@ -1079,7 +1176,8 @@
 		color: var(--ink-2);
 	}
 
-	.info-instructions summary {
+	.info-instructions summary,
+	.advanced summary {
 		cursor: pointer;
 		font-size: 11px;
 		color: var(--ink-3);
@@ -1123,14 +1221,14 @@
 	}
 
 	.tool-name {
-		font-family: var(--font-mono, monospace);
+		font-family: var(--font-mono);
 		font-size: 12px;
 		color: var(--ink-2);
 		overflow-wrap: anywhere;
 	}
 
 	.resource-uri {
-		font-family: var(--font-mono, monospace);
+		font-family: var(--font-mono);
 		font-size: 11px;
 		color: var(--ink-3);
 		overflow-wrap: anywhere;
@@ -1163,7 +1261,125 @@
 	}
 
 	.chip.caution {
-		border-color: color-mix(in srgb, #b3261e 40%, transparent);
-		color: #b3261e;
+		border-color: color-mix(in srgb, var(--err) 40%, transparent);
+		color: var(--err);
+	}
+
+	.backdrop {
+		position: fixed;
+		inset: 0;
+		background: rgba(26, 24, 20, 0.35);
+		z-index: 40;
+	}
+
+	.modal {
+		position: fixed;
+		top: 50%;
+		left: 50%;
+		transform: translate(-50%, -50%);
+		width: min(560px, 92vw);
+		max-height: 90vh;
+		overflow-y: auto;
+		background: var(--paper);
+		border: 1px solid var(--ink);
+		padding: 20px 24px;
+		z-index: 41;
+	}
+
+	.modal form {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
+	.modal h3 {
+		font-family: var(--font-display);
+		margin: 0;
+	}
+
+	.modal label {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 12px;
+		color: var(--ink-2);
+	}
+
+	.sub,
+	.helper {
+		margin: 0;
+		font-size: 11px;
+		color: var(--ink-3);
+	}
+
+	.field {
+		font: inherit;
+		font-size: 13px;
+		padding: 5px 8px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper);
+		color: var(--ink);
+		min-width: 0;
+	}
+
+	.field:focus {
+		outline: none;
+		border-color: var(--ink);
+	}
+
+	.mono {
+		font-family: var(--font-mono);
+		font-size: 12px;
+	}
+
+	.headers {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		margin: 0;
+		padding: 8px 10px;
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
+	}
+
+	.headers legend {
+		font-size: 12px;
+		color: var(--ink-2);
+		padding: 0 4px;
+	}
+
+	.header-row {
+		display: grid;
+		grid-template-columns: 1fr 1.4fr auto;
+		gap: 6px;
+		align-items: center;
+	}
+
+	.pair {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 10px;
+	}
+
+	.advanced {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		border-top: 1px solid var(--rule-soft);
+		padding-top: 8px;
+	}
+
+	.advanced[open] summary {
+		margin-bottom: 8px;
+	}
+
+	.advanced label + label {
+		margin-top: 8px;
+	}
+
+	.modal-actions {
+		display: flex;
+		justify-content: flex-end;
+		gap: 8px;
 	}
 </style>

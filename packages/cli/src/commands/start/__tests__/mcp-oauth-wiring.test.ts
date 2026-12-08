@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CredentialService } from "@bound/agent";
+import { CredentialService, type MCPServerConfig } from "@bound/agent";
 import {
 	type AppContext,
 	applySchema,
@@ -554,5 +554,104 @@ describe("createMcpOAuthWiring — cluster-registered token custody (#492, R-CS1
 		await wiring.store.saveBundle("sentry", tokenBundle("at-shadow"));
 		expect(readFileSync(join(tmp, "mcp-auth.json"), "utf8")).toContain("at-shadow");
 		expect(findCredentialById(db, "mcp:sentry:oauth")).toBeNull();
+	});
+
+	/** PRM + AS metadata with a DCR endpoint: auto-discovered servers carry no client_id. */
+	function makeDcrFetchStub(): typeof fetch {
+		const base = makeFetchStub();
+		return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === `${AS_ORIGIN}/register`) {
+				return Response.json(
+					{
+						client_id: "dcr-client",
+						redirect_uris: ["http://localhost:3001/oauth/mcp/callback"],
+						token_endpoint_auth_method: "none",
+					},
+					{ status: 201 },
+				);
+			}
+			if (
+				url.includes("/.well-known/oauth-authorization-server") ||
+				url.includes("/.well-known/openid-configuration")
+			) {
+				return Response.json({
+					issuer: AS_ORIGIN,
+					authorization_endpoint: `${AS_ORIGIN}/authorize`,
+					token_endpoint: `${AS_ORIGIN}/token`,
+					registration_endpoint: `${AS_ORIGIN}/register`,
+					response_types_supported: ["code"],
+					code_challenge_methods_supported: ["S256"],
+				});
+			}
+			return base(input, init);
+		}) as typeof fetch;
+	}
+
+	const bareServer = (name: string) => ({ name, transport: "http", url: SERVER_URL });
+
+	it("auto-discovers OAuth for a cluster server registered with only name + url", async () => {
+		upsertClusterRemoteMcpServer(db, { name: "notion", transport: "http", url: SERVER_URL }, SITE);
+		const svc = service();
+		const wiring = createMcpOAuthWiring(
+			appContextWith([]),
+			tmp,
+			() => {},
+			3001,
+			makeDcrFetchStub(),
+			() => ({ servers: [bareServer("notion")] }) as never,
+			() => svc,
+		);
+
+		// The connect site gets a provider even though no auth block is declared.
+		expect(wiring.providerFor(bareServer("notion") as unknown as MCPServerConfig)).not.toBeNull();
+
+		// `bound login --mcp notion` raises under the shared owner and claims via DCR.
+		const result = await wiring.bridge.claimForLogin({ serverName: "notion" });
+		expect(result.ok).toBe(true);
+		if (result.ok) expect(result.authorizeUrl).toContain(`${AS_ORIGIN}/authorize`);
+		expect(findChallengeByServer(db, OTHER_SITE, "notion")?.status).toBe("pending");
+		expect(findChallengeByServer(db, SITE, "notion")).toBeNull();
+
+		// The granted bundle lands in the replicated credential store.
+		await wiring.store.saveBundle("notion", tokenBundle("at-auto"));
+		const opened = svc.getDecryptedCredential("mcp:notion:oauth");
+		expect(opened.ok && opened.value.kind === "oauth_bundle" && opened.value.access_token).toBe(
+			"at-auto",
+		);
+		const token = await wiring.getAccessTokenForServer("notion");
+		expect(token.ok && token.value).toBe("at-auto");
+	});
+
+	it("keeps a cluster server with static headers on its headers (no auto-discovery)", async () => {
+		const headered = { ...bareServer("static"), headers: { Authorization: "Bearer k" } };
+		upsertClusterRemoteMcpServer(db, headered as never, SITE);
+		const wiring = createMcpOAuthWiring(
+			appContextWith([]),
+			tmp,
+			() => {},
+			3001,
+			makeDcrFetchStub(),
+			() => ({ servers: [headered] }) as never,
+			() => service(),
+		);
+		expect(wiring.providerFor(headered as unknown as MCPServerConfig)).toBeNull();
+		const result = await wiring.bridge.claimForLogin({ serverName: "static" });
+		expect(result.ok).toBe(false);
+	});
+
+	it("leaves a local mcp.json http server without auth unauthenticated (R-MO2)", async () => {
+		const wiring = createMcpOAuthWiring(
+			appContextWith([bareServer("local-plain")]),
+			tmp,
+			() => {},
+			3001,
+			makeDcrFetchStub(),
+		);
+		expect(wiring.providerFor(bareServer("local-plain") as unknown as MCPServerConfig)).toBeNull();
+		const result = await wiring.bridge.claimForLogin({ serverName: "local-plain" });
+		expect(result.ok).toBe(false);
+		const token = await wiring.getAccessTokenForServer("local-plain");
+		expect(!token.ok && token.error.kind).toBe("not_oauth");
 	});
 });
