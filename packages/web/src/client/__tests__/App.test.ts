@@ -219,7 +219,7 @@ describe("App hash router", () => {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("04 Interchanges");
 			expect(target.querySelector('nav[aria-label="Interchanges sections"]')).not.toBeNull();
-			expect(target.querySelector(".sub-nav")).toBeNull();
+			expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe(hash);
 		}
 	});
 

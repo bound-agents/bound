@@ -2,6 +2,7 @@
 	import { LockKeyhole, RefreshCw, ShieldAlert } from "lucide-svelte";
 	import { onDestroy, onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import TicketTab from "../components/TicketTab.svelte";
@@ -705,8 +706,12 @@
 			{#snippet actions()}
 				<TicketTab>
 					{#snippet children()}
-						<span class="tnum">{allServers.length}</span>
-						{allServers.length === 1 ? "server" : "servers"}
+						{#if loading}
+							<span class="tnum">—</span>
+						{:else}
+							<span class="tnum">{allServers.length}</span>
+							{allServers.length === 1 ? "server" : "servers"}
+						{/if}
 					{/snippet}
 				</TicketTab>
 				<Btn variant="primary" size="sm" onclick={openAdd}>
@@ -720,9 +725,7 @@
 		{/if}
 
 		{#if loading}
-			<div class="state">
-				<p>Loading MCP servers…</p>
-			</div>
+			<LoadingState label="Loading MCP servers…" variant="rows" rows={5} />
 		{:else if allServers.length === 0}
 			<div class="state">
 				<p>No MCP servers connected anywhere in the cluster.</p>

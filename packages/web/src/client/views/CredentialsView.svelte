@@ -3,6 +3,7 @@
 	import type { CredentialKind, CredentialMetadata, CredentialScopeType } from "@bound/shared";
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
@@ -98,7 +99,7 @@
 
 	async function load(): Promise<void> {
 		try {
-			loading = true;
+			if (!listing) loading = true;
 			error = null;
 			listing = await client.listCredentials();
 		} catch (err: unknown) {
@@ -280,7 +281,9 @@
 			<div>
 				<span class="kicker">Vault</span>
 				<span class="mono vault-key">
-					{#if listing?.vault_ready}
+					{#if loading && !listing}
+						checking vault…
+					{:else if listing?.vault_ready}
 						ready · active key {listing.active_key_id}
 					{:else}
 						not ready
@@ -310,8 +313,8 @@
 			<p class="error" role="alert">{error}</p>
 		{/if}
 
-		{#if loading}
-			<div class="state"><p>Loading credentials…</p></div>
+		{#if loading && !listing}
+			<LoadingState label="Loading credentials…" variant="table" rows={4} />
 		{:else if credentials.length === 0}
 			<div class="state"><p>No credentials stored.</p></div>
 		{:else}

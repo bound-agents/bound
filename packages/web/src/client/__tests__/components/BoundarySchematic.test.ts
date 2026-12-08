@@ -223,10 +223,42 @@ describe("BoundarySchematic in InterchangesShell", () => {
 		expect(activeTab?.querySelector(".sub-label")?.textContent).toBe("Platform connectors");
 	});
 
+	it("renders skeleton placeholders and pending vault pill while loading, then settles", async () => {
+		let release: (() => void) | null = null;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		routeLive();
+		dom.route("GET", "/api/credentials", async () => {
+			await gate;
+			return {
+				credentials: [],
+				vault_ready: true,
+				active_key_id: "vk_00000000000000000000000000000001",
+			};
+		});
+		const Shell = (await import("../../views/InterchangesShell.svelte")).default;
+		const handle = await dom.mount(Shell, { section: "mcp" });
+		unmounts.push(handle.unmount);
+
+		const section = handle.target.querySelector("section.boundary");
+		expect(section?.getAttribute("aria-busy")).toBe("true");
+		expect(handle.target.querySelector(".vault-pill")?.textContent?.trim()).toBe("Checking vault…");
+		expect(handle.target.querySelectorAll(".lm-skeleton").length).toBeGreaterThan(0);
+
+		release?.();
+		await dom.settle();
+		expect(section?.getAttribute("aria-busy")).toBe("false");
+		expect(handle.target.querySelector(".vault-pill")?.textContent?.trim()).toBe(
+			"XChaCha20-Poly1305",
+		);
+		expect(handle.target.querySelectorAll(".lm-skeleton").length).toBe(0);
+	});
+
 	it("renders the schematic header bar, vault cipher pill, and conduit labels", async () => {
 		routeLive();
 		const { target } = await mountShell("mcp");
-		expect(target.querySelector(".schematic-bar .vault-pill")?.textContent).toBe(
+		expect(target.querySelector(".schematic-bar .vault-pill")?.textContent?.trim()).toBe(
 			"XChaCha20-Poly1305",
 		);
 		const labels = Array.from(target.querySelectorAll(".conduit-label")).map((el) =>

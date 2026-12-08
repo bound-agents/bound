@@ -150,21 +150,31 @@
 	const conduitPath = (id: ConduitId) => layout.conduits.find((c) => c.id === id)?.d ?? "";
 
 	const vaultPillText = $derived.by(() => {
-		if (!inputs.vault) return "Vault status pending";
+		if (!loaded) return "Checking vault…";
+		if (!inputs.vault) return "Vault unavailable";
 		if (!inputs.vault.vault_ready) return "Vault locked";
 		return "XChaCha20-Poly1305";
 	});
 
-	const vaultPillWarn = $derived(inputs.vault !== null && !inputs.vault.vault_ready);
+	const vaultPillWarn = $derived(loaded && inputs.vault !== null && !inputs.vault.vault_ready);
+	const vaultPillLoading = $derived(!loaded);
 </script>
 
-<section class="boundary" aria-label="Boundary and Vault schematic" data-loaded={loaded}>
+<section
+	class="boundary"
+	class:loading={!loaded}
+	aria-label="Boundary and Vault schematic"
+	aria-busy={!loaded}
+	data-loaded={loaded}
+>
 	<div class="boundary-inner">
 		<div class="schematic-bar">
 			<div class="bar-left">
 				<span class="kicker">Boundary &amp; Vault</span>
 				<span class="bar-meta tnum">{zones.length} zones · {totalLandmarks} landmarks</span>
-				<span class="vault-pill" class:warn={vaultPillWarn}>{vaultPillText}</span>
+				<span class="vault-pill" class:warn={vaultPillWarn} class:pending={vaultPillLoading}>
+					{vaultPillText}
+				</span>
 			</div>
 			<div class="legend" aria-hidden="true">
 				<span class="leg-item"><span class="leg-dot ok"></span>Active</span>
@@ -264,12 +274,14 @@
 							{#if interactive}
 								{@const isActive = lm.section === active}
 								<g
-									class="landmark status-{lm.status}"
+									class="landmark status-{loaded ? lm.status : 'loading'}"
 									class:active={isActive}
 									data-landmark={lm.id}
 									role="button"
 									tabindex="0"
-									aria-label="{lm.label}: {countText(lm.count)}, {lm.detail}"
+									aria-label={loaded
+										? `${lm.label}: ${countText(lm.count)}, ${lm.detail}`
+										: `${lm.label}: loading`}
 									aria-current={isActive ? "true" : undefined}
 									onclick={(e) => {
 										e.stopPropagation();
@@ -277,33 +289,81 @@
 									}}
 									onkeydown={(e) => keyActivate(e, lm.section)}
 								>
-									<title>Open {lm.label} ({countText(lm.count)} · {lm.detail})</title>
+									<title>
+										{loaded
+											? `Open ${lm.label} (${countText(lm.count)} · ${lm.detail})`
+											: `Loading ${lm.label}…`}
+									</title>
 									<rect class="lm-box" x={lb.x} y={lb.y} width={lb.w} height={LANDMARK_H} rx="4" />
 									<circle class="lm-dot" cx={lb.x + 14} cy={lb.y + LANDMARK_H / 2} r="4" />
 									<text class="lm-label" x={lb.x + 26} y={lb.y + 21}>{lm.label}</text>
-									<text class="lm-detail" x={lb.x + 26} y={lb.y + 39}>{lm.detail}</text>
-									<text class="lm-count" x={lb.x + lb.w - 22} y={lb.y + 33} text-anchor="end">
-										{countText(lm.count)}
-									</text>
+									{#if loaded}
+										<text class="lm-detail" x={lb.x + 26} y={lb.y + 39}>{lm.detail}</text>
+										<text class="lm-count" x={lb.x + lb.w - 22} y={lb.y + 33} text-anchor="end">
+											{countText(lm.count)}
+										</text>
+									{:else}
+										<rect
+											class="lm-skeleton"
+											x={lb.x + 26}
+											y={lb.y + 31}
+											width="86"
+											height="8"
+											rx="2"
+										/>
+										<rect
+											class="lm-skeleton"
+											x={lb.x + lb.w - 42}
+											y={lb.y + 20}
+											width="20"
+											height="14"
+											rx="2"
+										/>
+									{/if}
 									<text class="lm-arrow" x={lb.x + lb.w - 10} y={lb.y + 31} text-anchor="end"
 										>›</text
 									>
 								</g>
 							{:else}
 								<g
-									class="landmark informational status-{lm.status}"
+									class="landmark informational status-{loaded ? lm.status : 'loading'}"
 									data-landmark={lm.id}
 									role="img"
-									aria-label="{lm.label}: {countText(lm.count)}, {lm.detail}"
+									aria-label={loaded
+										? `${lm.label}: ${countText(lm.count)}, ${lm.detail}`
+										: `${lm.label}: loading`}
 								>
-									<title>{lm.label}: {countText(lm.count)} ({lm.detail})</title>
+									<title>
+										{loaded
+											? `${lm.label}: ${countText(lm.count)} (${lm.detail})`
+											: `Loading ${lm.label}…`}
+									</title>
 									<rect class="lm-box" x={lb.x} y={lb.y} width={lb.w} height={LANDMARK_H} rx="4" />
 									<circle class="lm-dot" cx={lb.x + 14} cy={lb.y + LANDMARK_H / 2} r="4" />
 									<text class="lm-label" x={lb.x + 26} y={lb.y + 21}>{lm.label}</text>
-									<text class="lm-detail" x={lb.x + 26} y={lb.y + 39}>{lm.detail}</text>
-									<text class="lm-count" x={lb.x + lb.w - 12} y={lb.y + 33} text-anchor="end">
-										{countText(lm.count)}
-									</text>
+									{#if loaded}
+										<text class="lm-detail" x={lb.x + 26} y={lb.y + 39}>{lm.detail}</text>
+										<text class="lm-count" x={lb.x + lb.w - 12} y={lb.y + 33} text-anchor="end">
+											{countText(lm.count)}
+										</text>
+									{:else}
+										<rect
+											class="lm-skeleton"
+											x={lb.x + 26}
+											y={lb.y + 31}
+											width="86"
+											height="8"
+											rx="2"
+										/>
+										<rect
+											class="lm-skeleton"
+											x={lb.x + lb.w - 32}
+											y={lb.y + 20}
+											width="20"
+											height="14"
+											rx="2"
+										/>
+									{/if}
 								</g>
 							{/if}
 						{/if}
@@ -373,6 +433,13 @@
 		color: var(--warn);
 		background: color-mix(in srgb, var(--warn) 10%, transparent);
 		border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+	}
+
+	.vault-pill.pending {
+		color: var(--ink-3);
+		background: var(--paper-3);
+		border-color: var(--rule-soft);
+		animation: lm-pulse 1.4s ease-in-out infinite;
 	}
 
 	.legend {
@@ -603,6 +670,27 @@
 		stroke: var(--ink-4);
 	}
 
+	.status-loading .lm-dot {
+		fill: var(--paper-3);
+		stroke: var(--ink-4);
+		animation: lm-pulse 1.4s ease-in-out infinite;
+	}
+
+	.lm-skeleton {
+		fill: var(--paper-3);
+		animation: lm-pulse 1.4s ease-in-out infinite;
+	}
+
+	@keyframes lm-pulse {
+		0%,
+		100% {
+			opacity: 0.45;
+		}
+		50% {
+			opacity: 1;
+		}
+	}
+
 	@keyframes boundary-flow {
 		from {
 			stroke-dashoffset: 38;
@@ -619,7 +707,10 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.conduit-flow {
+		.conduit-flow,
+		.vault-pill.pending,
+		.status-loading .lm-dot,
+		.lm-skeleton {
 			animation: none;
 		}
 		.pulse {

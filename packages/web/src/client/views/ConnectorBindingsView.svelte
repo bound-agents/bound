@@ -3,6 +3,7 @@
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import DataTable from "../components/DataTable.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import TaskCard from "../components/TaskCard.svelte";
@@ -15,6 +16,7 @@
 
 	let bindings: ConnectorBindingEntry[] = $state([]);
 	let loading = $state(true);
+	let refreshing = $state(false);
 	let error = $state<string | null>(null);
 	let view = $state<"list" | "detail">("list");
 	let selectedBinding = $state<ConnectorBindingEntry | null>(null);
@@ -53,8 +55,9 @@
 	}
 
 	async function loadBindings(): Promise<void> {
+		const isInitial = loading;
 		try {
-			loading = true;
+			if (!isInitial) refreshing = true;
 			error = null;
 			const response = await client.listConnectorBindings();
 			bindings = response.bindings;
@@ -72,6 +75,7 @@
 			error = err instanceof Error ? err.message : "Failed to load connector bindings.";
 		} finally {
 			loading = false;
+			refreshing = false;
 		}
 	}
 
@@ -151,11 +155,11 @@
 		>
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
-					{#snippet children()}{bindings.length} active{/snippet}
+					{#snippet children()}{loading ? "—" : `${bindings.length} active`}{/snippet}
 				</TicketTab>
 				{#if view === "list"}
-					<Btn variant="default" size="sm" onclick={loadBindings}>
-						{#snippet children()}Refresh{/snippet}
+					<Btn variant="default" size="sm" disabled={loading || refreshing} onclick={loadBindings}>
+						{#snippet children()}{refreshing ? "Refreshing…" : "Refresh"}{/snippet}
 					</Btn>
 				{/if}
 			{/snippet}
@@ -169,9 +173,7 @@
 		{/if}
 
 		{#if loading}
-			<div class="state">
-				<p>Loading connector bindings…</p>
-			</div>
+			<LoadingState label="Loading connector bindings…" variant="table" rows={3} />
 		{:else if view === "list"}
 			<div class="list-view">
 				{#if bindings.length === 0}

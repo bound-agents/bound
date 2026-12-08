@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Component } from "svelte";
 	import { onMount } from "svelte";
+	import LoadingState from "./components/LoadingState.svelte";
 	import TopBar from "./components/TopBar.svelte";
 	import { isUnderRoute, parseLineRoute, routeSection } from "./lib/route-utils";
 	import SystemMap from "./views/SystemMap.svelte";
@@ -96,41 +97,55 @@
 				     graph) tears down and remounts: onMount-driven state (thread
 				     fetch, WS subscription, panel reconstruction guard) is all
 				     keyed to one threadId. -->
-				{#await loadLineView() then mod}
+				{#await loadLineView()}
+					<LoadingState label="Loading thread…" variant="bar" />
+				{:then mod}
 					{@const LineView = mod.default}
 					{#key lineRoute.threadId}
 						<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
 					{/key}
 				{/await}
 			{:else if isUnderRoute(route, "/timetable")}
-				{#await loadTimetableShell() then mod}
+				{#await loadTimetableShell()}
+					<LoadingState label="Loading timetable…" variant="bar" />
+				{:then mod}
 					{@const TimetableShell = mod.default}
 					<TimetableShell section={routeSection(route, "/timetable", TIMETABLE_SECTIONS)} />
 				{/await}
 			{:else if isUnderRoute(route, "/network")}
-				{#await loadNetworkShell() then mod}
+				{#await loadNetworkShell()}
+					<LoadingState label="Loading network…" variant="bar" />
+				{:then mod}
 					{@const NetworkShell = mod.default}
 					<NetworkShell section={routeSection(route, "/network", NETWORK_SECTIONS)} />
 				{/await}
 			{:else if isUnderRoute(route, "/interchanges")}
-				{#await loadInterchangesShell() then mod}
+				{#await loadInterchangesShell()}
+					<LoadingState label="Loading interchanges…" variant="bar" />
+				{:then mod}
 					{@const InterchangesShell = mod.default}
 					<InterchangesShell
 						section={routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)}
 					/>
 				{/await}
 			{:else if isUnderRoute(route, "/advisories")}
-				{#await loadAdvisoryView() then mod}
+				{#await loadAdvisoryView()}
+					<LoadingState label="Loading advisories…" variant="bar" />
+				{:then mod}
 					{@const AdvisoryView = mod.default}
 					<AdvisoryView />
 				{/await}
 			{:else if isUnderRoute(route, "/operations")}
-				{#await loadMetricsView() then mod}
+				{#await loadMetricsView()}
+					<LoadingState label="Loading operations…" variant="bar" />
+				{:then mod}
 					{@const MetricsView = mod.default}
 					<MetricsView />
 				{/await}
 			{:else if isUnderRoute(route, "/depot")}
-				{#await loadDepotShell() then mod}
+				{#await loadDepotShell()}
+					<LoadingState label="Loading depot…" variant="bar" />
+				{:then mod}
 					{@const DepotShell = mod.default}
 					<DepotShell section={routeSection(route, "/depot", DEPOT_SECTIONS)} />
 				{/await}
