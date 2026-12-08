@@ -49,8 +49,7 @@ See `references/format-reference.md` for the full schema.
 
 - `name` in frontmatter must match the directory name exactly
 - `description` is required
-- SKILL.md body must be ≤ 500 lines
-- File size limit: 64 KB per skill file
+- At most 512 files and 16 MiB per skill (binary assets allowed)
 - Maximum 20 active skills at once
 
 ## Reactivating a retired skill

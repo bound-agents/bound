@@ -426,6 +426,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	sweepUnresponsiveConnections: (staleMs: number, nowMs?: number) => number;
 	registry: ConnectionRegistry;
 	emitToolCancel: EmitToolCancel;
+	hasThreadSubscribers: (threadId?: string) => boolean;
 } {
 	const { eventBus, db, siteId, defaultUserId, logger, handleMessageTracker } = config;
 	const hostOrigin = config.hostOrigin ?? "localhost:3000";
@@ -607,6 +608,24 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	/** Forward live MCP `notifications/progress` updates (#521) to thread subscribers. */
 	const handleMcpProgress = (data: EventMap["mcp:progress"]): void => {
 		broadcastToThread(data.thread_id, { type: "mcp:progress", ...data });
+	};
+
+	/** Tell every client a pending MCP elicitation (#525) appeared or settled. */
+	const handleMcpElicitation = (data: EventMap["mcp:elicitation"]): void => {
+		broadcastAll({ type: "mcp_elicitations:updated", data });
+	};
+
+	/**
+	 * Whether a live client can answer an MCP elicitation (#525): an open
+	 * connection subscribed to `threadId`, or any open connection when the
+	 * request carries no thread.
+	 */
+	const hasThreadSubscribers = (threadId?: string): boolean => {
+		for (const [ws, conn] of clients) {
+			if (ws.readyState !== 1) continue;
+			if (threadId === undefined || conn.subscriptions.has(threadId)) return true;
+		}
+		return false;
 	};
 
 	/**
@@ -2136,6 +2155,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("yard:execution", handleYardExecution);
 	eventBus.on("background:count", handleBackgroundCount);
 	eventBus.on("mcp:progress", handleMcpProgress);
+	eventBus.on("mcp:elicitation", handleMcpElicitation);
 	eventBus.on("llm:refusal", handleLlmRefusal);
 	eventBus.on("llm:fallback", handleLlmFallback);
 	eventBus.on("llm:rate_limit_parked", handleRateLimitParked);
@@ -2330,6 +2350,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("yard:execution", handleYardExecution);
 			eventBus.off("background:count", handleBackgroundCount);
 			eventBus.off("mcp:progress", handleMcpProgress);
+			eventBus.off("mcp:elicitation", handleMcpElicitation);
 			eventBus.off("llm:refusal", handleLlmRefusal);
 			eventBus.off("llm:fallback", handleLlmFallback);
 			eventBus.off("llm:rate_limit_parked", handleRateLimitParked);
@@ -2401,5 +2422,6 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		registry,
 		emitToolCancel,
+		hasThreadSubscribers,
 	};
 }

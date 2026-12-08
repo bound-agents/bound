@@ -4,6 +4,7 @@ import type {
 	ContextDebugInfo,
 	MemoryTier,
 	Message,
+	PendingMcpElicitation,
 	SessionWelcome,
 	Task,
 	Thread,
@@ -822,6 +823,11 @@ export interface BoundClientEvents {
 	"task:updated": (data: { taskId: string; status: string }) => void;
 	"file:updated": (data: { path: string; operation: string }) => void;
 	"mcp_challenges:updated": (data: Record<string, never>) => void;
+	"mcp_elicitations:updated": (
+		data:
+			| { kind: "created"; elicitation: PendingMcpElicitation }
+			| { kind: "resolved"; id: string; action: "accept" | "decline" | "cancel" },
+	) => void;
 	"context:debug": (data: ContextDebugEvent) => void;
 	"thread:status": (data: {
 		thread_id: string;

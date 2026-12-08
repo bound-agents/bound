@@ -15,6 +15,7 @@
 		"@bound/sync": "workspace:*",
 		"@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
 		"@modelcontextprotocol/client": "^2.4.0",
+		"@modelcontextprotocol/ext-tasks": "^0.2.3",
 		"@modelcontextprotocol/server": "^2.4.0",
 		"@opentelemetry/api": "^1.10.0",
 		"quickjs-emscripten-core": "0.32.0",

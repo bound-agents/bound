@@ -86,6 +86,8 @@ export async function createWebServer(
 		handleMessageTracker: config.handleMessageTracker,
 		maxInflightClientToolsPerSession: config.maxInflightClientToolsPerSession,
 	});
+	// Elicitations (#525) queue only while a WS client can answer them.
+	config.mcpElicitations?.setInteractiveSurfaceProbe(wsHandler.hasThreadSubscribers);
 
 	const {
 		port: _port,

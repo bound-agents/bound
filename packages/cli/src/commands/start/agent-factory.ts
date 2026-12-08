@@ -3,7 +3,13 @@
  * isolated snapshot state and full sandbox/tool wiring.
  */
 
-import type { AgentLoopConfig, BuiltInTool, RegisteredTool, ToolContext } from "@bound/agent";
+import type {
+	AgentLoopConfig,
+	BuiltInTool,
+	MCPClient,
+	RegisteredTool,
+	ToolContext,
+} from "@bound/agent";
 import {
 	AuxAgentLoop,
 	BackgroundToolManager,
@@ -207,6 +213,7 @@ export function createAgentLoopFactory(
 	modelRouter: ModelRouter,
 	sandbox: SandboxResult["sandbox"],
 	clusterFsObj: ClusterFsResult | null,
+	mcpClients?: Map<string, MCPClient>,
 ): AgentLoopFactory {
 	// #384: one dispatcher-owned background tool runner per process, shared by
 	// every loop this factory produces (main and aux).
@@ -373,6 +380,7 @@ export function createAgentLoopFactory(
 				threadId: params.threadId,
 				modelRouter,
 				fs: clusterFsObj?.fs,
+				mcpClients,
 				memoryLimits,
 				topologyRole,
 				agentId: params.agentId,
@@ -584,6 +592,7 @@ export function createAgentLoopFactory(
 			taskId: config.taskId,
 			modelRouter,
 			fs: clusterFsObj?.fs,
+			mcpClients,
 			memoryLimits,
 			topologyRole,
 			auxLoopRunner,

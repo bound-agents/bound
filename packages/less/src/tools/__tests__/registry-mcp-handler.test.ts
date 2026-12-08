@@ -35,6 +35,8 @@ describe("buildToolSet MCP handler", () => {
 			},
 		};
 		const manager = {
+			getTaskRunner: () => undefined,
+			getServerStates: () => new Map(),
 			getClient: () => mockClient,
 		} as unknown as McpServerManager;
 

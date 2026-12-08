@@ -1,4 +1,5 @@
 import type { AdvisoryChangedEvent } from "./advisory-events.js";
+import type { ElicitationAction, PendingMcpElicitation } from "./mcp-elicitation.js";
 import type { WsStreamChunk } from "./relay-schemas.js";
 import type {
 	ContextDebugInfo,
@@ -185,4 +186,12 @@ export interface EventMap {
 		total?: number;
 		message?: string;
 	};
+	/**
+	 * An MCP server's `elicitation/create` request was queued for the operator,
+	 * or a queued one settled (#525). Ephemeral: the broker holds pending
+	 * elicitations in memory only.
+	 */
+	"mcp:elicitation":
+		| { kind: "created"; elicitation: PendingMcpElicitation }
+		| { kind: "resolved"; id: string; action: ElicitationAction };
 }

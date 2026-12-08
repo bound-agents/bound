@@ -3,9 +3,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContentBlock } from "@bound/llm";
+import { fromJsonSchema, type JsonSchemaType } from "@modelcontextprotocol/client";
 import { formatMcpProvenance } from "../tools/provenance";
 import { isImageMediaType, type ToolResult } from "../tools/types";
 import type { McpServerManager } from "./manager";
+import { formatMcpTaskStatus } from "./tasks";
 
 export interface ToolNameMapping {
 	serverName: string;
@@ -91,7 +93,7 @@ function mapAudioItem(item: Record<string, unknown>, mediaDir: string): ContentB
 	}
 }
 
-function mapMcpContentItem(item: Record<string, unknown>, mediaDir: string): ContentBlock {
+export function mapMcpContentItem(item: Record<string, unknown>, mediaDir: string): ContentBlock {
 	if (item.type === "text" && typeof item.text === "string") {
 		return { type: "text", text: item.text };
 	}
@@ -129,7 +131,100 @@ function mapMcpContentItem(item: Record<string, unknown>, mediaDir: string): Con
 			text: `[embedded resource: ${uri || "(no uri)"}${mimeSuffix}, ${typeof resource.blob === "string" ? "binary" : "no"} content]`,
 		};
 	}
+	if (item.type === "resource_link" && typeof item.uri === "string") {
+		return { type: "text", text: formatResourceLink(item) };
+	}
 	return { type: "text", text: `[unsupported MCP content type: ${String(item.type)}]` };
+}
+
+/**
+ * Render a `resource_link` block as one readable line: the link's name/title,
+ * URI, and whatever metadata the server attached, plus a hint that the body
+ * is reachable through `resources/read`.
+ */
+export function formatResourceLink(item: Record<string, unknown>): string {
+	const uri = String(item.uri);
+	const label =
+		(typeof item.title === "string" && item.title) ||
+		(typeof item.name === "string" && item.name) ||
+		uri;
+	const details: string[] = [];
+	if (typeof item.mimeType === "string") details.push(item.mimeType);
+	if (typeof item.size === "number") details.push(`${item.size} bytes`);
+	const detailSuffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+	const description = typeof item.description === "string" ? ` — ${item.description}` : "";
+	return `[resource link: ${label} <${uri}>${detailSuffix}${description}; read it with resources/read]`;
+}
+
+/**
+ * Blocks that carry a tool's `structuredContent` and its `outputSchema`
+ * verdict. The JSON is appended only when no text block already holds it
+ * (servers SHOULD mirror structured output as serialized text), and a schema
+ * mismatch is annotated rather than failing the call.
+ */
+export function structuredContentBlocks(
+	result: { content?: unknown; structuredContent?: unknown; isError?: boolean },
+	outputSchema: Record<string, unknown> | undefined,
+): ContentBlock[] {
+	const blocks: ContentBlock[] = [];
+	const structured = result.structuredContent;
+	if (structured !== undefined) {
+		const texts = Array.isArray(result.content)
+			? result.content
+					.filter(
+						(item): item is { type: "text"; text: string } =>
+							typeof item === "object" &&
+							item !== null &&
+							(item as { type?: unknown }).type === "text" &&
+							typeof (item as { text?: unknown }).text === "string",
+					)
+					.map((item) => item.text)
+			: [];
+		if (!texts.some((text) => sameStructuredText(text, structured))) {
+			blocks.push({
+				type: "text",
+				text: `Structured content:\n${JSON.stringify(structured, null, 2)}`,
+			});
+		}
+	}
+	if (outputSchema && !result.isError) {
+		if (structured === undefined) {
+			blocks.push({
+				type: "text",
+				text: "[warning: the tool declares an outputSchema but returned no structuredContent]",
+			});
+		} else {
+			const issues = validateAgainstSchema(outputSchema, structured);
+			if (issues) {
+				blocks.push({
+					type: "text",
+					text: `[warning: structuredContent does not match the tool's outputSchema: ${issues}]`,
+				});
+			}
+		}
+	}
+	return blocks;
+}
+
+function sameStructuredText(text: string, structured: unknown): boolean {
+	if (text === JSON.stringify(structured)) return true;
+	try {
+		return JSON.stringify(JSON.parse(text)) === JSON.stringify(structured);
+	} catch {
+		return false;
+	}
+}
+
+/** Validate a value against a JSON Schema; returns the issue summary, or null when valid. */
+function validateAgainstSchema(schema: Record<string, unknown>, value: unknown): string | null {
+	try {
+		const outcome = fromJsonSchema(schema as JsonSchemaType)["~standard"].validate(value);
+		if (outcome instanceof Promise) return null;
+		if (!outcome.issues || outcome.issues.length === 0) return null;
+		return outcome.issues.map((issue) => issue.message).join("; ");
+	} catch (error) {
+		return `schema could not be compiled (${error instanceof Error ? error.message : String(error)})`;
+	}
 }
 
 /**
@@ -153,35 +248,107 @@ export async function proxyToolCall(
 	}
 
 	const provenance = formatMcpProvenance(hostname, serverName, toolName);
+	// Output-schema validation runs here, not in the SDK: the SDK throws on a
+	// mismatch and discards the result, while boundless keeps the payload and
+	// annotates the mismatch. Handing the SDK the definition without
+	// `outputSchema` disables its validator for this call.
+	const tool =
+		typeof manager.getTool === "function" ? manager.getTool(serverName, toolName) : undefined;
+	const outputSchema = tool?.outputSchema as Record<string, unknown> | undefined;
 	try {
 		const { signal, onProgress } = options;
-		const result = await client.callTool(
-			{ name: toolName, arguments: args },
-			{
-				...(signal && { signal }),
-				...(onProgress && {
-					onprogress: (update: { progress: number; total?: number; message?: string }) =>
-						onProgress(formatMcpProgress(update)),
-					resetTimeoutOnProgress: true,
-				}),
-			},
-		);
-		const blocks: ContentBlock[] = [provenance];
-		const mediaDir = options.mediaDir ?? defaultMcpMediaDir();
-		if (Array.isArray(result.content)) {
-			for (const item of result.content) {
-				blocks.push(mapMcpContentItem(item as Record<string, unknown>, mediaDir));
-			}
+		const runner =
+			typeof manager.getTaskRunner === "function" ? manager.getTaskRunner(serverName) : undefined;
+		const result = runner?.handles(tool)
+			? ((await runner.call(tool, args, {
+					...(signal && { signal }),
+					...(onProgress && {
+						onTaskStatus: (update) => onProgress(formatMcpTaskStatus(update)),
+					}),
+				})) as RawCallToolResult)
+			: await client.callTool(
+					{ name: toolName, arguments: args },
+					{
+						...(signal && { signal }),
+						...(onProgress && {
+							onprogress: (update: { progress: number; total?: number; message?: string }) =>
+								onProgress(formatMcpProgress(update)),
+							resetTimeoutOnProgress: true,
+						}),
+						...(tool && { toolDefinition: { ...tool, outputSchema: undefined } }),
+					},
+				);
+		return renderProxyResult(result, provenance, options, outputSchema);
+	} catch (error) {
+		const errorMessage = error instanceof Error ? error.message : String(error);
+		// A step-up or failed refresh parks the server for re-authorization.
+		const reauth =
+			typeof manager.getServerStatus === "function" &&
+			manager.getServerStatus(serverName) === "auth-required"
+				? ` (MCP server '${serverName}' needs re-authorization; open the URL shown in /mcp, then retry)`
+				: "";
+		return {
+			content: [
+				provenance,
+				{ type: "text", text: `Error calling MCP tool: ${errorMessage}${reauth}` },
+			],
+			isError: true,
+		};
+	}
+}
+
+interface RawCallToolResult {
+	content?: unknown;
+	structuredContent?: unknown;
+	isError?: boolean;
+}
+
+function renderProxyResult(
+	result: RawCallToolResult,
+	provenance: ContentBlock,
+	options: ProxyToolCallOptions,
+	outputSchema?: Record<string, unknown>,
+): ToolResult {
+	const blocks: ContentBlock[] = [provenance];
+	const mediaDir = options.mediaDir ?? defaultMcpMediaDir();
+	if (Array.isArray(result.content)) {
+		for (const item of result.content) {
+			blocks.push(mapMcpContentItem(item as Record<string, unknown>, mediaDir));
 		}
-		if (result.isError) {
-			if (blocks.length === 1) blocks.push({ type: "text", text: "MCP tool returned an error" });
-			return { content: blocks, isError: true };
-		}
-		return { content: blocks };
+	}
+	blocks.push(...structuredContentBlocks(result, outputSchema));
+	if (result.isError) {
+		if (blocks.length === 1) blocks.push({ type: "text", text: "MCP tool returned an error" });
+		return { content: blocks, isError: true };
+	}
+	return { content: blocks };
+}
+
+/**
+ * Re-attach to a persisted MCP task (#516) and render its result like a
+ * proxied tool call. Aborting `options.signal` sends `tasks/cancel`.
+ */
+export async function proxyResumeTask(
+	manager: McpServerManager,
+	serverName: string,
+	taskId: string,
+	hostname: string,
+	options: ProxyToolCallOptions = {},
+): Promise<ToolResult> {
+	const toolName =
+		manager.listTaskRefs(serverName).find((ref) => ref.taskId === taskId)?.tool ?? "(task)";
+	const provenance = formatMcpProvenance(hostname, serverName, toolName);
+	try {
+		const { signal, onProgress } = options;
+		const result = (await manager.resumeTask(serverName, taskId, {
+			...(signal && { signal }),
+			...(onProgress && { onTaskStatus: (update) => onProgress(formatMcpTaskStatus(update)) }),
+		})) as RawCallToolResult;
+		return renderProxyResult(result, provenance, options);
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error);
 		return {
-			content: [provenance, { type: "text", text: `Error calling MCP tool: ${errorMessage}` }],
+			content: [provenance, { type: "text", text: `Error resuming MCP task: ${errorMessage}` }],
 			isError: true,
 		};
 	}

@@ -62,6 +62,7 @@ export * from "./queries/thread-user-display-name";
 export * from "./queries/threads-directory-listing";
 export * from "./rss-feeds";
 export * from "./semantic-memory";
+export * from "./skill-toggles";
 export * from "./skills";
 export * from "./sync-state";
 export * from "./tasks";

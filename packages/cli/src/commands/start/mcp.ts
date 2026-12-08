@@ -5,6 +5,7 @@
 import type { MCPServerConfig, Tool } from "@bound/agent";
 import {
 	AuthChallengeRaisedError,
+	createClusterConfigMcpTaskRefStore,
 	createWorkspoolCommand,
 	generateMCPCommands,
 	generateRemoteMCPProxyCommands,
@@ -88,6 +89,12 @@ export function buildMcpToolDefinitions(serverNames: Set<string>): ToolDefinitio
 }
 
 type McpClientFactory = (serverCfg: MCPServerConfig) => MCPClient;
+
+/** Production client factory: task references persist in the synced cluster_config (#516). */
+function defaultMcpClientFactory(appContext: AppContext): McpClientFactory {
+	const taskRefStore = createClusterConfigMcpTaskRefStore(appContext.db, appContext.siteId);
+	return (serverCfg) => new MCPClient(serverCfg, { taskRefStore });
+}
 
 interface ConnectedMcpServer {
 	serverCfg: MCPServerConfig;
@@ -313,7 +320,7 @@ export async function initMcp(
 		mcpClientsMap = await connectConfiguredMcpServers(
 			mcpConfig.servers as unknown as MCPServerConfig[],
 			appContext.logger,
-			undefined,
+			defaultMcpClientFactory(appContext),
 			provideAuth,
 		);
 	} else {
@@ -514,7 +521,7 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 		const cfg = config.serverConfigFor?.(serverName) ?? null;
 		if (!cfg) return;
 		const effective = config.provideAuth ? config.provideAuth(cfg) : cfg;
-		existing = (config.createClient ?? ((c) => new MCPClient(c)))(effective);
+		existing = (config.createClient ?? defaultMcpClientFactory(appContext))(effective);
 		fresh = true;
 	}
 	try {
@@ -686,7 +693,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	// Phase 2: Connect new and changed servers concurrently
 	const serversToConnect = [...diff.added, ...diff.changed];
 	const addedNames = new Set(diff.added.map((serverCfg) => serverCfg.name));
-	const reloadCreateClient = config.createClient ?? ((cfg) => new MCPClient(cfg));
+	const reloadCreateClient = config.createClient ?? defaultMcpClientFactory(appContext);
 	const connectionAttempts = await Promise.all(
 		serversToConnect.map((serverCfg) =>
 			connectMcpServer(serverCfg, reloadCreateClient, logger, config.provideAuth, {

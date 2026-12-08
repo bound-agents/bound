@@ -12,6 +12,7 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
+import type { ElicitationQueue } from "../mcp/elicitation";
 import type { McpServerManager } from "../mcp/manager";
 import { transitionThread } from "../session/transition";
 import { UpgradeReexecGate } from "../session/upgrade-reexec";
@@ -21,6 +22,7 @@ import { SandboxOverrideStore } from "../tools/sandbox-override";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import type { ToolHandler } from "../tools/types";
+import { ElicitationPrompt, useElicitationCurrent } from "./components/ElicitationPrompt";
 import { useCancelHandler } from "./hooks/useCancelHandler";
 import { useConnectionState } from "./hooks/useConnectionState";
 import { useFullscreenTerminal } from "./hooks/useFullscreenTerminal";
@@ -100,6 +102,8 @@ export interface AppProps {
 	commitHash: string;
 	hostname: string;
 	mcpManager: McpServerManager;
+	/** Queue of server-initiated MCP elicitations (#525) the TUI prompts for. */
+	elicitations?: ElicitationQueue;
 	mcpConfigs: McpServerConfig[];
 	logger: AppLogger;
 	initialMessages: Message[];
@@ -145,6 +149,7 @@ export function App({
 	commitHash,
 	hostname,
 	mcpManager,
+	elicitations,
 	mcpConfigs,
 	logger,
 	initialMessages,
@@ -851,9 +856,14 @@ export function App({
 		}
 	};
 
+	// An open elicitation prompt owns the keyboard: ChatView must not also
+	// receive the answer keystrokes (Enter would send a chat message).
+	const elicitationOpen = useElicitationCurrent(elicitations) !== null;
+
 	// View routing
 	return (
 		<Box flexDirection="column">
+			{elicitations && <ElicitationPrompt queue={elicitations} />}
 			<ChatView
 				key={state.threadId}
 				client={client}
@@ -888,6 +898,7 @@ export function App({
 				onBannerDismiss={handleDismissBanner}
 				onSendMessage={handleSendMessage}
 				active={state.view === "chat"}
+				inputCaptured={elicitationOpen}
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
 				sandboxAvailable={sandboxAvailable}

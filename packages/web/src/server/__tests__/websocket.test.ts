@@ -1477,6 +1477,39 @@ describe("ClientConnection type and WS message schemas", () => {
 		});
 	});
 
+	describe("MCP elicitations (#525)", () => {
+		it("broadcasts mcp_elicitations:updated and probes thread subscribers", () => {
+			const eventBus = new TypedEventEmitter();
+			const handler = createWebSocketHandler({ eventBus });
+			expect(handler.hasThreadSubscribers()).toBe(false);
+			const mockWs = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(mockWs);
+			expect(handler.hasThreadSubscribers()).toBe(true);
+			expect(handler.hasThreadSubscribers("thread-e")).toBe(false);
+			handler.message(mockWs, JSON.stringify({ type: "thread:subscribe", thread_id: "thread-e" }));
+			expect(handler.hasThreadSubscribers("thread-e")).toBe(true);
+
+			(mockWs as unknown as MockWebSocket).messages = [];
+			eventBus.emit("mcp:elicitation", { kind: "resolved", id: "e1", action: "decline" });
+			const messages = (mockWs as unknown as MockWebSocket).messages as Array<
+				Record<string, unknown>
+			>;
+			expect(messages).toEqual([
+				{
+					type: "mcp_elicitations:updated",
+					data: { kind: "resolved", id: "e1", action: "decline" },
+				},
+			]);
+
+			(mockWs as unknown as MockWebSocket).readyState = 3;
+			expect(handler.hasThreadSubscribers("thread-e")).toBe(false);
+			handler.cleanup();
+			(mockWs as unknown as MockWebSocket).messages = [];
+			eventBus.emit("mcp:elicitation", { kind: "resolved", id: "e2", action: "cancel" });
+			expect((mockWs as unknown as MockWebSocket).messages).toHaveLength(0);
+		});
+	});
+
 	describe("Task 1: Connection registry with client tool lookup", () => {
 		it("should return client tools for subscribed connections", () => {
 			const eventBus = new TypedEventEmitter();

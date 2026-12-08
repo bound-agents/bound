@@ -9,7 +9,10 @@ import type {
 	CredentialMetadata,
 	CredentialPayload,
 	CredentialScopeType,
+	ElicitationResponse,
+	McpSkillResponse,
 	Message,
+	PendingMcpElicitation,
 	RolloutView,
 	SessionWelcome,
 	Skill,
@@ -158,6 +161,10 @@ export interface McpChallengesByServerResponse {
 	servers: Record<string, McpChallengeView & { status: string }>;
 	loopback: boolean;
 	canResolve: boolean;
+}
+
+export interface McpElicitationsResponse {
+	elicitations: PendingMcpElicitation[];
 }
 
 export interface McpChallengeClaim {
@@ -1333,6 +1340,16 @@ export class BoundClient {
 		return this.json(`/api/mcp-challenges/${encodeURIComponent(challengeId)}/claim`, "POST", {});
 	}
 
+	/** Pending MCP elicitations (#525) awaiting an operator answer on this host. */
+	async listMcpElicitations(): Promise<McpElicitationsResponse> {
+		return this.fetchJson("/api/mcp/elicitations");
+	}
+
+	/** Answer a pending MCP elicitation with `accept` (plus form content), `decline`, or `cancel`. */
+	async respondToMcpElicitation(id: string, response: ElicitationResponse): Promise<{ ok: true }> {
+		return this.json(`/api/mcp/elicitations/${encodeURIComponent(id)}/respond`, "POST", response);
+	}
+
 	async getPersona(): Promise<PersonaResponse> {
 		return this.fetchJson("/api/persona");
 	}
@@ -1511,6 +1528,19 @@ export class BoundClient {
 		},
 	): Promise<{ skill: Skill }> {
 		return this.json(`/api/skills/${id}`, "PATCH", data);
+	}
+
+	/** Skills served by connected MCP servers across the cluster (SEP-2640). */
+	async listMcpSkills(): Promise<McpSkillResponse[]> {
+		return this.fetchJson("/api/skills/mcp");
+	}
+
+	/** Include (`enabled: true`) or exclude a skill key from the agent's skill index. */
+	async setSkillEnabled(
+		key: string,
+		enabled: boolean,
+	): Promise<{ key: string; enabled: boolean; disabled_skills: string[] }> {
+		return this.json("/api/skills/enabled", "PUT", { key, enabled });
 	}
 
 	async deleteSkill(id: string): Promise<void> {

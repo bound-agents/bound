@@ -17,6 +17,12 @@ import type {
 	Tool,
 } from "@modelcontextprotocol/client";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import {
+	type Skill as McpSkill,
+	type SkillFile as McpSkillFile,
+	SKILLS_EXTENSION_ID,
+	SkillsClient,
+} from "@modelcontextprotocol/client/ext/skills";
 /**
  * MCP Client for connecting to and managing external MCP servers.
  * Implements lifecycle management per spec §7.2.
@@ -25,6 +31,14 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { z } from "zod";
 import { McpOAuthProvider } from "./mcp-auth/oauth-provider";
+import type { McpElicitationHandler } from "./mcp-elicitation";
+import {
+	createInMemoryMcpTaskRefStore,
+	type McpTaskRef,
+	type McpTaskRefStore,
+	McpTaskRunner,
+	type McpTaskStatusUpdate,
+} from "./mcp-tasks";
 
 /** One `notifications/progress` update for an in-flight MCP request. */
 export interface McpProgressUpdate {
@@ -42,6 +56,13 @@ export interface McpProgressUpdate {
 export interface McpRequestOptions {
 	signal?: AbortSignal;
 	onProgress?: (update: McpProgressUpdate) => void;
+	/** Receives MCP Tasks state transitions for a task-backed tool call (#516). */
+	onTaskStatus?: (update: McpTaskStatusUpdate) => void;
+	/**
+	 * Thread the call runs for — recorded on persisted task references (#516)
+	 * and used to attribute server-initiated `elicitation/create` requests (#525).
+	 */
+	threadId?: string;
 }
 
 function toSdkRequestOptions(options: McpRequestOptions): {
@@ -124,6 +145,12 @@ export interface MCPServerConfig {
 	 * them. Unset leaves the roots capability unadvertised.
 	 */
 	roots?: string[];
+	/**
+	 * Answers server-initiated `elicitation/create` requests (#525). When set,
+	 * the client advertises `capabilities.elicitation` (form and url modes).
+	 * Not a config-file field: injected programmatically by the connect site.
+	 */
+	elicitationHandler?: McpElicitationHandler;
 }
 
 /**
@@ -475,6 +502,8 @@ export type EventsNotificationListener = (method: string, params: unknown) => vo
 /** Permissive params schema: the events consumer validates per method. */
 const passthroughParams = z.object({}).passthrough();
 
+type SdkCallToolResult = Awaited<ReturnType<Client["callTool"]>>;
+
 /**
  * MCPClient manages connections to external MCP servers using the real MCP SDK.
  */
@@ -492,12 +521,23 @@ export class MCPClient {
 	private readonly subscriptions = new Set<string>();
 	/** Last `tools/list` inventory, for client-side `outputSchema` validation. */
 	private toolsByName = new Map<string, Tool>();
+	/** SEP-2640 skills client bound to {@link client}; rebuilt when reconnect swaps the SDK client. */
+	private skillsClient: { sdk: Client; skills: SkillsClient } | null = null;
+	/** MCP Tasks session for the live connection (#516); rebuilt on every connect. */
+	private taskRunner: McpTaskRunner | undefined;
+	private readonly taskRefStore: McpTaskRefStore;
+	/** Threads of in-flight `callTool`s, newest last, for elicitation attribution. */
+	private readonly activeCallThreads: string[] = [];
 
 	private readonly log: Logger;
 
-	constructor(serverConfig: MCPServerConfig, options: { logger?: Logger } = {}) {
+	constructor(
+		serverConfig: MCPServerConfig,
+		options: { logger?: Logger; taskRefStore?: McpTaskRefStore } = {},
+	) {
 		this.serverConfig = serverConfig;
 		this.log = options.logger ?? logger;
+		this.taskRefStore = options.taskRefStore ?? createInMemoryMcpTaskRefStore();
 		this.client = this.createSdkClient();
 	}
 
@@ -508,6 +548,7 @@ export class MCPClient {
 	 */
 	private createSdkClient(): Client {
 		const advertiseRoots = this.serverConfig.roots !== undefined;
+		const elicitationHandler = this.serverConfig.elicitationHandler;
 		// Declare the Events extension (SEP-3415) so a server that offers
 		// `events/list` / `events/stream` / `events/poll` knows this client
 		// consumes them; `supportsEvents()` reads the server's side.
@@ -516,7 +557,8 @@ export class MCPClient {
 			{
 				capabilities: {
 					...(advertiseRoots ? { roots: { listChanged: true } } : {}),
-					extensions: { [EVENTS_EXTENSION_ID]: {} },
+					...(elicitationHandler ? { elicitation: { form: {}, url: {} } } : {}),
+					extensions: { [EVENTS_EXTENSION_ID]: {}, [SKILLS_EXTENSION_ID]: {} },
 				},
 			},
 		);
@@ -524,6 +566,16 @@ export class MCPClient {
 			client.setRequestHandler("roots/list", () => ({
 				roots: toMcpRoots(this.serverConfig.roots ?? []),
 			}));
+		}
+		if (elicitationHandler) {
+			client.setRequestHandler("elicitation/create", (request, ctx) =>
+				elicitationHandler({
+					serverName: this.serverConfig.name,
+					threadId: this.activeCallThreads.at(-1),
+					params: request.params,
+					signal: ctx.mcpReq.signal,
+				}),
+			);
 		}
 		for (const method of EVENTS_NOTIFICATION_METHODS) {
 			client.setNotificationHandler(method, { params: passthroughParams }, (params) => {
@@ -631,6 +683,47 @@ export class MCPClient {
 		return this.connected ? this.client : undefined;
 	}
 
+	private getSkillsClient(): SkillsClient {
+		if (this.skillsClient?.sdk !== this.client) {
+			this.skillsClient = {
+				sdk: this.client,
+				skills: new SkillsClient(this.client, { skipInvalid: true }),
+			};
+		}
+		return this.skillsClient.skills;
+	}
+
+	/**
+	 * True when the connected server declares `io.modelcontextprotocol/skills`
+	 * (SEP-2640) in its capabilities.
+	 */
+	supportsSkills(): boolean {
+		if (!this.connected) return false;
+		const caps = this.client.getServerCapabilities() as
+			(ServerCapabilities & { extensions?: Record<string, unknown> }) | undefined;
+		return caps?.extensions?.[SKILLS_EXTENSION_ID] !== undefined;
+	}
+
+	/** Every valid `skills/list` entry (invalid entries are skipped, not thrown). */
+	async listSkills(): Promise<McpSkill[]> {
+		if (!this.supportsSkills()) return [];
+		return (await this.getSkillsClient().list()).skills;
+	}
+
+	/** One skill entry by its `SKILL.md` URI (`skills/get`). */
+	async getSkill(uri: string): Promise<McpSkill> {
+		return (await this.getSkillsClient().get(uri)).skill;
+	}
+
+	/**
+	 * Read and verify one file of `skill` (default: its `SKILL.md`). Throws
+	 * `SkillVerificationError` when size, digest, or frontmatter checks fail;
+	 * `"dynamic"` skills come back with `verified: false`.
+	 */
+	async readSkillFile(skill: McpSkill, ref?: string): Promise<McpSkillFile> {
+		return this.getSkillsClient().read(skill, ref);
+	}
+
 	async connect(): Promise<void> {
 		if (this.serverConfig.transport === "stdio") {
 			if (!this.serverConfig.command) {
@@ -669,6 +762,18 @@ export class MCPClient {
 		this.connected = true;
 		this.connectionGeneration++;
 		await this.applyLogLevel();
+		this.taskRunner = await McpTaskRunner.open(this.client, {
+			server: this.serverConfig.name,
+			endpoint: {
+				name: this.serverConfig.name,
+				transport: this.serverConfig.transport,
+				...(this.serverConfig.command !== undefined && { command: this.serverConfig.command }),
+				...(this.serverConfig.args !== undefined && { args: this.serverConfig.args }),
+				...(this.serverConfig.url !== undefined && { url: this.serverConfig.url }),
+			},
+			store: this.taskRefStore,
+			logger: this.log,
+		});
 	}
 
 	/**
@@ -709,10 +814,50 @@ export class MCPClient {
 
 	async disconnect(): Promise<void> {
 		if (this.connected) {
+			// Detach in-flight tasks first so their references survive for resume.
+			const runner = this.taskRunner;
+			this.taskRunner = undefined;
+			await runner?.close();
 			await this.releaseSubscriptions();
 			await this.client.close();
 			this.connected = false;
 		}
+	}
+
+	/** True when the live connection runs task-backed tool calls (MCP Tasks). */
+	supportsTasks(): boolean {
+		return this.taskRunner !== undefined;
+	}
+
+	/** Persisted MCP task references for this server (active and detached). */
+	listTaskRefs(): McpTaskRef[] {
+		return this.taskRefStore.list(this.serverConfig.name);
+	}
+
+	private requireTaskRunner(): McpTaskRunner {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		if (!this.taskRunner) {
+			throw new Error(`MCP server ${this.serverConfig.name} does not support tasks`);
+		}
+		return this.taskRunner;
+	}
+
+	/** Re-attach to a persisted task and wait for its tool result. */
+	async resumeTask(taskId: string, options: McpRequestOptions = {}): Promise<ToolResult> {
+		const runner = this.requireTaskRunner();
+		const toolName = this.taskRefStore.get(this.serverConfig.name, taskId)?.tool ?? "";
+		const result = await runner.resume(taskId, {
+			...(options.signal && { signal: options.signal }),
+			...(options.onTaskStatus && { onTaskStatus: options.onTaskStatus }),
+		});
+		return this.projectToolResult(toolName, result as SdkCallToolResult);
+	}
+
+	/** Send `tasks/cancel` for a persisted task and drop its reference. */
+	async cancelTask(taskId: string): Promise<void> {
+		await this.requireTaskRunner().cancel(taskId);
 	}
 
 	/**
@@ -877,14 +1022,35 @@ export class MCPClient {
 		// validation throws on a mismatch and drops the whole result. Bound
 		// validates below instead and annotates the mismatch, keeping the data.
 		const tool = this.toolsByName.get(name);
-		const outputSchema = tool?.outputSchema;
 		const toolDefinition: Tool = tool
 			? (({ outputSchema: _omit, ...rest }) => rest)(tool)
 			: { name, inputSchema: { type: "object" } };
-		const result = await this.client.callTool(
-			{ name, arguments: args },
-			{ toolDefinition, ...toSdkRequestOptions(options) },
-		);
+		const runner = this.taskRunner;
+		if (options.threadId) this.activeCallThreads.push(options.threadId);
+		let result: SdkCallToolResult;
+		try {
+			result = runner?.handles(tool)
+				? ((await runner.call(tool, args, {
+						...(options.signal && { signal: options.signal }),
+						...(options.onTaskStatus && { onTaskStatus: options.onTaskStatus }),
+						...(options.threadId && { threadId: options.threadId }),
+					})) as SdkCallToolResult)
+				: await this.client.callTool(
+						{ name, arguments: args },
+						{ toolDefinition, ...toSdkRequestOptions(options) },
+					);
+		} finally {
+			if (options.threadId) {
+				const at = this.activeCallThreads.lastIndexOf(options.threadId);
+				if (at !== -1) this.activeCallThreads.splice(at, 1);
+			}
+		}
+		return this.projectToolResult(name, result);
+	}
+
+	/** Project a raw `CallToolResult` into Bound's text/media tool result. */
+	private projectToolResult(name: string, result: SdkCallToolResult): ToolResult {
+		const outputSchema = this.toolsByName.get(name)?.outputSchema;
 
 		const blocks = Array.isArray(result.content)
 			? (result.content as Array<Record<string, unknown>>)

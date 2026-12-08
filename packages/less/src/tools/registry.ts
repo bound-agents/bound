@@ -4,11 +4,13 @@ import type { Tool } from "@modelcontextprotocol/server";
 import { DEFAULT_BOUND_URL, type McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
 import { proxyToolCall, type ToolNameMapping } from "../mcp/proxy";
+import { buildMcpHelperTools, describeMcpToolMetadata } from "../mcp/session-tools";
 import { type BashEventLogger, createBashTool } from "./bash";
 import { createAstQueryTool, createFindSymbolTool } from "./code-intel";
 import { CONTEXT_FILE_CANDIDATES, collectContextFiles } from "./context-files";
 import { createCopyTool } from "./copy";
 import { createEditTool } from "./edit";
+import { createMcpTasksTool, MCP_TASKS_TOOL_DEFINITION } from "./mcp-tasks";
 import { readDetailedProcessTable, SessionProcessTracker } from "./process-tree";
 import { createProcessesTool } from "./processes";
 import { createReadTool } from "./read";
@@ -468,6 +470,11 @@ export function buildToolSet({
 			sandbox: sandbox,
 		}),
 	);
+	// MCP Tasks management (#516) is only reachable with a live server manager.
+	if (mcpManager) {
+		toolDefinitions.push(MCP_TASKS_TOOL_DEFINITION);
+		handlers.set(TOOL_NAMES.mcpTasks, createMcpTasksTool(mcpManager, hostname));
+	}
 
 	// Detect potential namespace collisions from underscore ambiguity
 	// Example: server "a_b" with tool "c" -> "boundless_mcp_a_b_c"
@@ -535,7 +542,8 @@ export function buildToolSet({
 				// note that the tool executes on the Boundless Satellite Station
 				// (the host where boundless runs), not the Bound Main Station VFS,
 				// so the agent does not conflate it with bound-side native tools.
-				const baseDescription = tool.description ?? tool.name;
+				const metadata = describeMcpToolMetadata(tool);
+				const baseDescription = `${metadata ? `${metadata} ` : ""}${tool.description ?? tool.name}`;
 				const mcpToolDef: ToolDefinition = {
 					type: "function",
 					function: {
@@ -608,11 +616,50 @@ export function buildToolSet({
 		}
 	}
 
+	// Resource/prompt helpers, offered while a running server advertises them.
+	if (mcpManager && typeof mcpManager.getServerStates === "function") {
+		for (const { definition, handler } of buildMcpHelperTools(mcpManager, hostname)) {
+			toolDefinitions.push(definition);
+			handlers.set(definition.function.name, handler);
+		}
+	}
+
 	return {
 		tools: toolDefinitions,
 		handlers,
 		toolNameMapping,
 	};
+}
+
+/**
+ * Keep a built tool set current as MCP servers change (`list_changed`, an
+ * OAuth grant completing): on every catalog/status event the set is rebuilt
+ * from `options` and copied into `toolSet` in place, so dispatchers holding
+ * its `handlers` map see the new tools. `onRebuilt` runs after each sync
+ * (e.g. to re-send `session:configure`). Returns the unsubscribe function.
+ */
+export function keepToolSetInSync(
+	manager: McpServerManager,
+	toolSet: BuildToolSetResult,
+	options: Omit<BuildToolSetOptions, "mcpTools" | "mcpManager">,
+	onRebuilt?: (toolSet: BuildToolSetResult) => void,
+): () => void {
+	// A stub manager (tests, definition-only tool sets) has no change feed.
+	if (typeof manager.onChange !== "function") return () => {};
+	return manager.onChange((event) => {
+		if (event.kind === "resource-updated") return;
+		const next = buildToolSet({
+			...options,
+			mcpManager: manager,
+			mcpTools: manager.getRunningTools(),
+		});
+		toolSet.tools.splice(0, toolSet.tools.length, ...next.tools);
+		toolSet.handlers.clear();
+		for (const [name, handler] of next.handlers) toolSet.handlers.set(name, handler);
+		toolSet.toolNameMapping.clear();
+		for (const [name, mapping] of next.toolNameMapping) toolSet.toolNameMapping.set(name, mapping);
+		onRebuilt?.(toolSet);
+	});
 }
 
 /**
@@ -695,6 +742,25 @@ export async function collectGitContext(cwd: string): Promise<string> {
 interface SessionPromptOptions {
 	injectContextFiles?: string[];
 	surface?: { type: "terminal" } | { type: "acp"; clientInfo: Implementation };
+	/** `instructions` from running MCP servers' `initialize` results. */
+	mcpInstructions?: Array<{ serverName: string; title?: string; instructions: string }>;
+}
+
+/**
+ * Render MCP server instructions as one block per server. They describe how
+ * to use that server's tools, so they ride the varying half alongside the
+ * session's other live state.
+ */
+export function formatMcpInstructions(
+	entries: ReadonlyArray<{ serverName: string; title?: string; instructions: string }> = [],
+): string {
+	return entries
+		.filter((entry) => entry.instructions.trim().length > 0)
+		.map((entry) => {
+			const title = entry.title ? ` title=${JSON.stringify(entry.title)}` : "";
+			return `<mcp-server-instructions server=${JSON.stringify(entry.serverName)}${title} note="Instructions from the boundless-local MCP server; its tools are named boundless_mcp_${entry.serverName}_*.">\n${entry.instructions.trim()}\n</mcp-server-instructions>`;
+		})
+		.join("\n");
 }
 
 /**
@@ -747,17 +813,20 @@ export async function buildSessionPrompt(
 			? `You are connected to a boundless session driving an ACP-compatible editor (${options.surface.clientInfo.title ?? options.surface.clientInfo.name} ${options.surface.clientInfo.version}). The editor renders your file reads and edits inline as diffs and follows its cursor to the locations you touch, so you do not need to echo file contents back to describe a change. When you cite a file location, write it as a bare workspace-relative \`path:line\` (optionally \`path:line:col\`) so the editor turns it into a clickable jump target — do NOT wrap it in brackets or use a line range like \`path:120-135\`, which suppresses the link. Tool calls may be gated through the editor's permission modes (ask before each call, auto-accept edits, or bypass).`
 			: "You are connected to a boundless terminal client.";
 
+	const mcpInstructions = formatMcpInstructions(options?.mcpInstructions);
+	const mcpInstructionsBlock = mcpInstructions ? `\n${mcpInstructions}` : "";
+
 	const systemPromptAddition = `${surfaceLine}
 Host: ${hostname}
 Working directory: ${cwd}
-${gitWarningLine}Tool results include provenance metadata showing which host and directory produced them.`;
+${gitWarningLine}Tool results include provenance metadata showing which host and directory produced them.${mcpInstructionsBlock}`;
 
 	const contextFilesBlock = contextFilesSection ? `${contextFilesSection}\n` : "";
 	const legacySystemPromptAddition = `${surfaceLine}
 Host: ${hostname}
 Working directory: ${cwd}
 ${gitContext}
-${contextFilesBlock}Tool results include provenance metadata showing which host and directory produced them.`;
+${contextFilesBlock}Tool results include provenance metadata showing which host and directory produced them.${mcpInstructionsBlock}`;
 
 	return frozenParts.length > 0
 		? {

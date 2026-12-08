@@ -9,7 +9,7 @@ import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
 import { withLessTelemetry } from "../telemetry";
-import { buildSessionPrompt, buildToolSet } from "../tools/registry";
+import { buildSessionPrompt, buildToolSet, keepToolSetInSync } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import {
@@ -21,6 +21,9 @@ import { collectToolCallPairing } from "./tool-call-pairing";
 
 /** Recent-message window fetched on attach/replay; bounds memory on very long threads. */
 export const HISTORY_WINDOW_MESSAGES = 200;
+
+/** The live re-configure subscription per manager; a re-attach replaces it. */
+const liveConfigureSubscriptions = new WeakMap<McpServerManager, () => void>();
 
 export interface AttachParams {
 	client: BoundClient;
@@ -240,10 +243,14 @@ async function performAttachInner(
 
 	// Configure tools on client
 	logger.info("attach_flow_configure", { threadId });
+	const sessionPromptOptions = {
+		injectContextFiles: params.injectContextFiles,
+		surface: params.surface,
+	};
 	const { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition } =
 		await buildSessionPrompt(cwd, hostname, {
-			injectContextFiles: params.injectContextFiles,
-			surface: params.surface,
+			...sessionPromptOptions,
+			mcpInstructions: mcpManager.getServerInstructions?.() ?? [],
 		});
 
 	span.addEvent("boundless.attach.tools.configured", { tool_count: toolSet.tools.length });
@@ -252,6 +259,53 @@ async function performAttachInner(
 		frozenSessionPrompt,
 		legacySystemPromptAddition,
 	});
+
+	// Re-send session:configure when the MCP catalog changes (list_changed, an
+	// OAuth grant completing). One subscription per manager: a re-attach
+	// (thread switch, ACP session) replaces the previous one, matching the
+	// client's single configured tool set.
+	if (typeof mcpManager.onChange === "function") {
+		liveConfigureSubscriptions.get(mcpManager)?.();
+		liveConfigureSubscriptions.set(
+			mcpManager,
+			keepToolSetInSync(
+				mcpManager,
+				toolSet,
+				{
+					hostname,
+					confirmFn,
+					boundUrl: client.getBaseUrl(),
+					shell,
+					sandbox,
+					logger,
+					contextFiles: injectContextFiles,
+				},
+				(current) => {
+					void buildSessionPrompt(cwd, hostname, {
+						...sessionPromptOptions,
+						mcpInstructions: mcpManager.getServerInstructions(),
+					})
+						.then((prompt) => {
+							client.configureTools(current.tools, {
+								systemPromptAddition: prompt.systemPromptAddition,
+								frozenSessionPrompt: prompt.frozenSessionPrompt,
+								legacySystemPromptAddition: prompt.legacySystemPromptAddition,
+							});
+							logger.info("attach_flow_tools_reconfigured", {
+								threadId,
+								toolCount: current.tools.length,
+							});
+						})
+						.catch((error: unknown) => {
+							logger.warn("attach_flow_tools_reconfigure_failed", {
+								threadId,
+								error: error instanceof Error ? error.message : String(error),
+							});
+						});
+				},
+			),
+		);
+	}
 
 	logger.info("attach_flow_complete", {
 		threadId,

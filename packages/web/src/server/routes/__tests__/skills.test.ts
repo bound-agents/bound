@@ -106,6 +106,102 @@ describe("skills routes", () => {
 		});
 	});
 
+	describe("MCP skills and toggles (#514)", () => {
+		function seedHostSkills(): void {
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, modified_at, deleted, work_spool_capable, credentials_capable, mcp_capabilities) VALUES (?, ?, ?, 0, 1, 0, ?)",
+				[
+					SITE,
+					"local",
+					"2026-01-01T00:00:00.000Z",
+					JSON.stringify({
+						github: {
+							skills: [
+								{
+									uri: "skill://github/triage/SKILL.md",
+									name: "triage",
+									description: "Triage issues",
+									mode: "dynamic",
+								},
+							],
+						},
+					}),
+				],
+			);
+		}
+
+		it("lists catalog skills with qualified keys and disabled flags", async () => {
+			seedHostSkills();
+			await app.request("/enabled", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ key: "github/triage", enabled: false }),
+			});
+			const res = await app.request("/mcp");
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as Array<Record<string, unknown>>;
+			expect(body).toEqual([
+				{
+					key: "github/triage",
+					server: "github",
+					name: "triage",
+					description: "Triage issues",
+					uri: "skill://github/triage/SKILL.md",
+					mode: "dynamic",
+					hosts: [SITE],
+					activated: false,
+					disabled: true,
+				},
+			]);
+		});
+
+		it("marks a disabled local skill in GET / and re-enables it", async () => {
+			seedSkill(db, "skill-a", "alpha");
+			const off = await app.request("/enabled", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ key: "alpha", enabled: false }),
+			});
+			expect(await off.json()).toEqual({
+				key: "alpha",
+				enabled: false,
+				disabled_skills: ["alpha"],
+			});
+			let list = (await (await app.request("/")).json()) as { disabled: boolean }[];
+			expect(list[0].disabled).toBe(true);
+			await app.request("/enabled", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ key: "alpha", enabled: true }),
+			});
+			list = (await (await app.request("/")).json()) as { disabled: boolean }[];
+			expect(list[0].disabled).toBe(false);
+		});
+
+		it("validates the toggle body", async () => {
+			const put = (body: string) =>
+				app.request("/enabled", {
+					method: "PUT",
+					headers: { "Content-Type": "application/json" },
+					body,
+				});
+			expect((await put("not json")).status).toBe(400);
+			expect((await put(JSON.stringify({ key: "", enabled: true }))).status).toBe(400);
+			expect((await put(JSON.stringify({ key: "a", enabled: "yes" }))).status).toBe(400);
+		});
+
+		it("500s when the datastore throws", async () => {
+			db.close();
+			expect((await app.request("/mcp")).status).toBe(500);
+			const res = await app.request("/enabled", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ key: "a", enabled: false }),
+			});
+			expect(res.status).toBe(500);
+		});
+	});
+
 	describe("GET /:id", () => {
 		it("returns the skill detail with SKILL.md content and relative file paths", async () => {
 			seedSkill(db, "skill-a", "alpha");
@@ -222,8 +318,8 @@ describe("skills routes", () => {
 			expect((await res.json()).error).toContain("must contain SKILL.md");
 		});
 
-		it("400s a zip whose contents exceed the 64KB limit", async () => {
-			const big = new Uint8Array(65 * 1024).fill(97);
+		it("400s a zip whose contents exceed the 16 MiB SKILL_LIMITS budget", async () => {
+			const big = new Uint8Array(16 * 1024 * 1024 + 1).fill(97);
 			const zipped = zipSync({
 				"SKILL.md": new TextEncoder().encode(skillMd("huge", "x")),
 				"big.txt": big,
@@ -231,7 +327,38 @@ describe("skills routes", () => {
 			const file = new File([zipped], "skill.zip", { type: "application/zip" });
 			const res = await multipart(app, file);
 			expect(res.status).toBe(400);
-			expect((await res.json()).error).toContain("exceed 64KB");
+			expect((await res.json()).error).toContain("exceed 16 MiB");
+		});
+
+		it("accepts a zip above the old 64 KB cap and keeps binary assets as base64", async () => {
+			const binary = new Uint8Array([0xff, 0xfe, 0x00, 0x81]);
+			const zipped = zipSync({
+				"SKILL.md": new TextEncoder().encode(skillMd("roomy", "big but fine")),
+				"notes.txt": new Uint8Array(100 * 1024).fill(97),
+				"assets/logo.bin": binary,
+			});
+			const file = new File([zipped], "skill.zip", { type: "application/zip" });
+			const res = await multipart(app, file);
+			expect(res.status).toBe(201);
+			const row = db
+				.query(
+					"SELECT content, is_binary, size_bytes FROM files WHERE path LIKE '%/roomy/assets/logo.bin'",
+				)
+				.get() as { content: string; is_binary: number; size_bytes: number };
+			expect(row.is_binary).toBe(1);
+			expect(row.size_bytes).toBe(4);
+			expect(Buffer.from(row.content, "base64")).toEqual(Buffer.from(binary));
+		});
+
+		it("400s a zip with more than 512 files", async () => {
+			const entries: Record<string, Uint8Array> = {
+				"SKILL.md": new TextEncoder().encode(skillMd("many", "x")),
+			};
+			for (let i = 0; i < 512; i++) entries[`f/${i}.txt`] = new TextEncoder().encode("x");
+			const file = new File([zipSync(entries)], "skill.zip", { type: "application/zip" });
+			const res = await multipart(app, file);
+			expect(res.status).toBe(400);
+			expect((await res.json()).error).toContain("more than 512 files");
 		});
 
 		it("400s a non-.md/.zip upload", async () => {

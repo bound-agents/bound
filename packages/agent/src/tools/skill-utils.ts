@@ -4,6 +4,7 @@ import {
 	findFileById,
 	findSkillByIdIncludingDeleted,
 	findSkillByName,
+	getDisabledSkillKeys,
 	insertRow,
 	listActiveTasksWithPayload,
 	listFileIdPathSizeByPrefixActive,
@@ -12,6 +13,7 @@ import {
 } from "@bound/core";
 import type { ImportSkillOptions, ImportSkillResult, SkillFileEntry } from "@bound/shared";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
+import { SKILL_LIMITS } from "@modelcontextprotocol/client/ext/skills";
 import { createAdvisory } from "../advisories.js";
 
 /**
@@ -133,7 +135,11 @@ export function collectThreadPinnedSkills(
 	threadId: string,
 	excludeName?: string,
 ): ThreadPinnedSkills {
-	const names = observeThreadActivatedSkills(db, threadId).filter((n) => n !== excludeName);
+	// Operator-disabled skills (#514) are dropped from the pinned block too.
+	const disabled = getDisabledSkillKeys(db);
+	const names = observeThreadActivatedSkills(db, threadId).filter(
+		(n) => n !== excludeName && !disabled.has(n),
+	);
 	const resolved: PinnedSkill[] = [];
 	const determinantParts: string[] = [];
 
@@ -210,16 +216,46 @@ function unquoteScalar(raw: string): string {
 	return raw;
 }
 
-// Validation constants
-export const MAX_SKILL_BODY_LINES = 500;
-export const MAX_FILE_SIZE_BYTES = 64 * 1024;
+// Validation constants. File-count and byte budgets follow SEP-2640's
+// SKILL_LIMITS so any skill an MCP server may serve also fits in the local
+// store; SKILL.md bodies carry no line cap.
+export const MAX_SKILL_FILES = SKILL_LIMITS.files;
+export const MAX_FILE_SIZE_BYTES = SKILL_LIMITS.bytes;
 export const MAX_DESCRIPTION_LENGTH = 1024;
 export const SKILL_NAME_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export const MAX_SKILL_NAME_LENGTH = 64;
+/**
+ * A source-qualified MCP skill name, `<server>/<name>` (#514). The `/` keeps
+ * upstream skills from ever colliding with (shadowing) a local skill name. The
+ * server segment may not be `.` or `..`: it becomes a path segment of the
+ * snapshot root.
+ */
+export const QUALIFIED_SKILL_NAME_REGEX = /^(?!\.{1,2}\/)[A-Za-z0-9._-]+\/[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/**
+ * Root of an activated MCP skill snapshot. It lives under `.mcp/`, which no
+ * local skill name can match (`SKILL_NAME_REGEX` forbids the leading dot), so a
+ * local skill named `<server>` never overlaps `<server>/<name>` snapshots.
+ */
+export function mcpSkillRoot(qualifiedName: string): string {
+	return `/home/user/skills/.mcp/${qualifiedName}`;
+}
+
+/** True for a name a skill row may carry: local (`name`) or MCP-qualified (`server/name`). */
+export function isValidStoredSkillName(name: string): boolean {
+	return SKILL_NAME_REGEX.test(name) || QUALIFIED_SKILL_NAME_REGEX.test(name);
+}
+
+/** Byte length of a file entry's decoded body (base64 decoded for binary entries). */
+function entryByteLength(entry: SkillFileEntry): number {
+	return entry.isBinary
+		? Buffer.from(entry.content, "base64").byteLength
+		: Buffer.byteLength(entry.content, "utf8");
+}
 
 /**
  * Import and persist a skill from a file entry list.
- * Validates name, description, body, and file sizes.
+ * Validates name, description, file count, and total size.
  * Handles both new skill creation and re-activation of retired skills.
  */
 export async function importSkillFromFiles(
@@ -229,9 +265,9 @@ export async function importSkillFromFiles(
 	options: ImportSkillOptions,
 ): Promise<ImportSkillResult> {
 	try {
-		// Step 1: Locate SKILL.md
+		// Step 1: Locate SKILL.md (always text)
 		const skillMdEntry = files.find((f) => f.path === "SKILL.md");
-		if (!skillMdEntry) {
+		if (!skillMdEntry || skillMdEntry.isBinary) {
 			return { ok: false, error: "SKILL.md not found in file list" };
 		}
 
@@ -241,20 +277,26 @@ export async function importSkillFromFiles(
 			return { ok: false, error: "Invalid frontmatter in SKILL.md" };
 		}
 
-		const { data, body } = parsed;
+		const { data } = parsed;
 
-		// Step 3: Validate name
-		const name = data.name?.trim();
-		if (!name) {
+		// Step 3: Validate name. An override stores the skill under a
+		// source-qualified name (MCP snapshots); the frontmatter name must still
+		// be present.
+		const frontmatterName = data.name?.trim();
+		if (!frontmatterName) {
 			return { ok: false, error: "Skill name is required" };
 		}
-		if (!SKILL_NAME_REGEX.test(name)) {
+		const name = options.name ?? frontmatterName;
+		const nameOk = options.name
+			? QUALIFIED_SKILL_NAME_REGEX.test(name)
+			: SKILL_NAME_REGEX.test(name);
+		if (!nameOk) {
 			return {
 				ok: false,
-				error: `Invalid skill name format. Must match pattern ${SKILL_NAME_REGEX.source}`,
+				error: `Invalid skill name format. Must match pattern ${(options.name ? QUALIFIED_SKILL_NAME_REGEX : SKILL_NAME_REGEX).source}`,
 			};
 		}
-		if (name.length > MAX_SKILL_NAME_LENGTH) {
+		if (!options.name && name.length > MAX_SKILL_NAME_LENGTH) {
 			return {
 				ok: false,
 				error: `Skill name must be ≤ ${MAX_SKILL_NAME_LENGTH} characters`,
@@ -273,23 +315,18 @@ export async function importSkillFromFiles(
 			};
 		}
 
-		// Step 5: Validate body
-		const bodyLines = body.split(/\r?\n/).length;
-		if (bodyLines > MAX_SKILL_BODY_LINES) {
-			return {
-				ok: false,
-				error: `Skill body must be ≤ ${MAX_SKILL_BODY_LINES} lines`,
-			};
+		// Step 5: Validate file count and total size (SEP-2640 SKILL_LIMITS)
+		if (files.length > MAX_SKILL_FILES) {
+			return { ok: false, error: `A skill may contain at most ${MAX_SKILL_FILES} files` };
 		}
-
-		// Step 6: Validate total size
-		const totalSize = files.reduce((sum, f) => sum + Buffer.byteLength(f.content, "utf8"), 0);
+		const totalSize = files.reduce((sum, f) => sum + entryByteLength(f), 0);
 		if (totalSize > MAX_FILE_SIZE_BYTES) {
 			return {
 				ok: false,
 				error: `Total file size must be ≤ ${MAX_FILE_SIZE_BYTES} bytes`,
 			};
 		}
+		const metadataJson = JSON.stringify(options.metadata ? { ...data, ...options.metadata } : data);
 
 		const skillId = deterministicUUID(BOUND_NAMESPACE, name);
 		// Look up including tombstoned rows: skills are keyed by a deterministic UUID
@@ -313,7 +350,9 @@ export async function importSkillFromFiles(
 		// (what fresh native-tool imports have historically written). New skills
 		// default to the latter, matching where handleActivate collects VFS files.
 		const skillRoot =
-			(existingSkill?.skill_root as string | null | undefined) ?? `/home/user/skills/${name}`;
+			(existingSkill?.skill_root as string | null | undefined) ??
+			options.skillRoot ??
+			`/home/user/skills/${name}`;
 
 		if (existingSkill) {
 			const existingAsSkill = existingSkill as Record<string, unknown> & {
@@ -337,7 +376,7 @@ export async function importSkillFromFiles(
 						description,
 						allowed_tools: data.allowed_tools ?? null,
 						compatibility: data.compatibility ?? null,
-						metadata_json: JSON.stringify(data),
+						metadata_json: metadataJson,
 					},
 					siteId,
 				);
@@ -354,7 +393,7 @@ export async function importSkillFromFiles(
 						description,
 						allowed_tools: data.allowed_tools ?? null,
 						compatibility: data.compatibility ?? null,
-						metadata_json: JSON.stringify(data),
+						metadata_json: metadataJson,
 						activation_count: existingAsSkill.activation_count + 1,
 						last_activated_at: now,
 					},
@@ -374,7 +413,7 @@ export async function importSkillFromFiles(
 					content_hash: contentHash,
 					allowed_tools: data.allowed_tools ?? null,
 					compatibility: data.compatibility ?? null,
-					metadata_json: JSON.stringify(data),
+					metadata_json: metadataJson,
 					activated_at: now,
 					created_by_thread: options.threadId ?? null,
 					activation_count: 1,
@@ -390,7 +429,8 @@ export async function importSkillFromFiles(
 		for (const entry of files) {
 			const filePath = `${skillRoot}/${entry.path}`;
 			const fileId = filePath;
-			const sizeBytes = Buffer.byteLength(entry.content, "utf8");
+			const sizeBytes = entryByteLength(entry);
+			const isBinary = entry.isBinary ? 1 : 0;
 
 			// Look up including tombstoned rows (same PK-collision reasoning as the
 			// skill row above): a soft-deleted file keeps its path-keyed PK, so a
@@ -405,6 +445,7 @@ export async function importSkillFromFiles(
 					fileId,
 					{
 						content: entry.content,
+						is_binary: isBinary,
 						size_bytes: sizeBytes,
 						deleted: 0,
 						modified_at: now,
@@ -419,7 +460,7 @@ export async function importSkillFromFiles(
 						id: fileId,
 						path: filePath,
 						content: entry.content,
-						is_binary: 0,
+						is_binary: isBinary,
 						size_bytes: sizeBytes,
 						created_at: now,
 						modified_at: now,
@@ -488,7 +529,10 @@ export function deleteSkill(
 
 	// Soft-delete every file under the skill's root.
 	const skillRoot = skill.skill_root ?? `skills/${name}`;
-	const files = listFileIdPathSizeByPrefixActive(db, `${skillRoot}/%`);
+	// LIKE treats `_` as a wildcard, so confirm the literal prefix too.
+	const files = listFileIdPathSizeByPrefixActive(db, `${skillRoot}/%`).filter((f) =>
+		f.path.startsWith(`${skillRoot}/`),
+	);
 	for (const file of files) {
 		softDelete(db, "files", file.id, siteId);
 	}

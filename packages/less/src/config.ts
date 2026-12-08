@@ -118,6 +118,19 @@ const mcpServerStdioSchema = z.object({
 	confirm: z.array(z.string()).optional(),
 	logLevel: mcpLogLevelSchema.optional(),
 });
+/**
+ * OAuth 2.1 settings for an http server. Authorization runs automatically when
+ * the server answers 401 and no static `Authorization` header is configured;
+ * `enabled: false` turns it off.
+ */
+const mcpServerOAuthSchema = z
+	.object({
+		enabled: z.boolean().default(true),
+		scope: z.string().optional(),
+		clientMetadataUrl: z.string().url().optional(),
+		callbackPort: z.number().int().min(1).max(65535).optional(),
+	})
+	.strict();
 
 const mcpServerHttpSchema = z.object({
 	transport: z.literal("http"),
@@ -128,8 +141,8 @@ const mcpServerHttpSchema = z.object({
 	allowTools: z.array(z.string()).optional(),
 	confirm: z.array(z.string()).optional(),
 	logLevel: mcpLogLevelSchema.optional(),
+	oauth: mcpServerOAuthSchema.optional(),
 });
-
 const mcpServerSchema = z.discriminatedUnion("transport", [
 	mcpServerStdioSchema,
 	mcpServerHttpSchema,

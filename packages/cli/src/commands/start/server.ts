@@ -4,7 +4,12 @@
  */
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { AgentLoopConfig, ClientToolResolver, MCPClient } from "@bound/agent";
+import type {
+	AgentLoopConfig,
+	ClientToolResolver,
+	MCPClient,
+	McpElicitationBroker,
+} from "@bound/agent";
 import {
 	awaitPlatformRequestResponse,
 	createLateResponseTracker,
@@ -443,6 +448,8 @@ export interface ServerDeps {
 	 * host with no oauth-configured MCP server.
 	 */
 	oauthMcpBridge?: OauthMcpResolverBridge | null;
+	/** In-process MCP elicitation broker (#525), served at `/api/mcp/elicitations`. */
+	mcpElicitations?: McpElicitationBroker | null;
 	/**
 	 * Live effective MCP config (local `mcp.json` merged with cluster-registered
 	 * remote servers, #492). Read per request so the MCP-Apps proxy sees servers
@@ -532,6 +539,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		clusterFsObj,
 		relayProcessor,
 		oauthMcpBridge,
+		mcpElicitations,
 		getMcpAppAccessToken,
 		serveStdioMcpApp,
 		ports,
@@ -685,6 +693,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			modelRouter,
 			topologyRole: resolveTopologyRole(appContext.optionalConfig),
 			oauthMcpBridge: oauthMcpBridge ?? null,
+			mcpElicitations: mcpElicitations ?? null,
 			// R-MO27b LEG A: attach the owner's OAuth token at this host's fetch edge.
 			getMcpAppAccessToken: getMcpAppAccessToken ?? undefined,
 			// R-MO27b LEG B: relay a browser MCP-App proxy request to the owning host.

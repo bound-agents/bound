@@ -8,7 +8,12 @@ export { buildMcpToolDefinitions } from "./mcp.js";
 
 import { rmSync } from "node:fs";
 import type { CredentialService, MCPServerConfig } from "@bound/agent";
-import { createStdioMcpAppProxy, HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
+import {
+	createStdioMcpAppProxy,
+	HandleMessageTracker,
+	McpElicitationBroker,
+	resolveTopologyRole,
+} from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import {
 	getMcpDisabledTools,
@@ -244,9 +249,16 @@ async function bootNode(
 		// Read lazily: the credential service is constructed in Phase 5.
 		() => credentialServiceRef,
 	);
+	// Server-initiated `elicitation/create` (#525): queued for an attached web
+	// client, declined when none can answer. The web server installs its probe.
+	const mcpElicitations = new McpElicitationBroker({
+		eventBus: appContext.eventBus,
+		logger: appContext.logger,
+	});
 	const provideMcpAuth = (server: MCPServerConfig): MCPServerConfig => ({
 		...server,
 		authProvider: mcpOAuth.providerFor(server) ?? undefined,
+		elicitationHandler: mcpElicitations.handle,
 	});
 	const { mcpClientsMap, mcpCommands, mcpServerNames, confirmGates } = await timePhase(
 		appContext.logger,
@@ -529,7 +541,7 @@ async function bootNode(
 		appContext.logger.warn("[agent] No model router — agent loops will not be available");
 	}
 	const agentLoopFactory = modelRouter
-		? createAgentLoopFactory(appContext, modelRouter, sandbox, clusterFsObj)
+		? createAgentLoopFactory(appContext, modelRouter, sandbox, clusterFsObj, mcpClientsMap)
 		: null;
 	if (agentLoopFactory) {
 		// #384: background tool executions die with this process. Resolve the
@@ -607,6 +619,7 @@ async function bootNode(
 						clusterFsObj,
 						relayProcessor,
 						oauthMcpBridge: mcpOAuth.bridge,
+						mcpElicitations,
 						getMcpConfig: () => currentMcpConfig,
 						serveStdioMcpApp,
 						mcpClients: mcpClientsMap,
@@ -660,6 +673,7 @@ async function bootNode(
 		if (serverResult.syncServer) await serverResult.syncServer.stop();
 	});
 	stack.defer(async () => {
+		mcpElicitations.cancelAll();
 		if (serverResult.webServer) await serverResult.webServer.stop();
 	});
 	// Leader-election and scan intervals query the DB.

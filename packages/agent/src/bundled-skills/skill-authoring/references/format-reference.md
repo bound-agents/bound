@@ -18,7 +18,7 @@
 
 - `name` must match the directory name (case-sensitive, lowercase alphanumeric + hyphens)
 - `description` is required and must be non-empty
-- SKILL.md body ≤ 500 lines; file size ≤ 64 KB per file
+- At most 512 files and 16 MiB per skill; SKILL.md has no line cap
 - Maximum 20 active skills simultaneously
 
 ## Example SKILL.md

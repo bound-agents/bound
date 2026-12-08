@@ -95,6 +95,23 @@ allowed tool, but it cannot expose a tool that `allow_tools` excludes.
 
 For multi-host installations, see the [System model](/bound/concepts/system-model/).
 
+## Manage long-running MCP tasks
+
+When a server advertises MCP task execution, tools that declare task support run as tasks. The
+agent sees task status changes while it waits, and a task still running when the connection
+closes is kept as detached instead of being cancelled. Each server command accepts three
+task flags in the sandbox:
+
+```bash
+<server> --tasks                 # list recorded tasks: task_id, tool, status, created_at
+<server> --task-resume <task-id> # wait for a recorded task and print its result
+<server> --task-cancel <task-id> # send tasks/cancel and drop the record
+```
+
+Task records replicate across the cluster, but resume and cancel run only on the host that owns
+the server connection. In `boundless`, the `boundless_mcp_tasks` tool does the same for local
+servers; see [Agent tools](/bound/reference/agent-tools/#boundless-client-tools).
+
 ## Register a remote server cluster-wide
 
 Register a remote HTTP MCP server in cluster state to connect it on every host automatically,

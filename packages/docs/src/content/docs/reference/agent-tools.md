@@ -162,6 +162,7 @@ client's working directory:
 | `boundless_bash` | Executes a shell command under platform write confinement. |
 | `boundless_copy` | Copies a file between the host and Bound's virtual filesystem. |
 | `boundless_processes` | Lists the current user's host processes and kills processes descended from this session's shell commands. Not available on Windows. |
+| `boundless_mcp_tasks` | Lists, resumes, or cancels MCP tasks started by task-backed `boundless` MCP tool calls. `action` is `list` (default; optional `server` filter), `resume`, or `cancel`; `resume` and `cancel` take `server` and `task_id` and need the server to be running. Registered when `boundless` manages MCP servers. |
 
 The file tools and `boundless_bash` accept an optional `cwd` that sets the directory relative
 paths resolve against, such as a worktree or subdirectory. Write confinement and the system

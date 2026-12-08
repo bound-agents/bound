@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { SkillResponse } from "@bound/shared";
+	import type { McpSkillResponse, SkillResponse } from "@bound/shared";
 	import { onDestroy, onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import DataTable from "../components/DataTable.svelte";
@@ -14,6 +14,7 @@
 	import { deleteControlsFor } from "./skills-view-logic";
 
 	let skills: SkillResponse[] = $state([]);
+	let mcpSkills: McpSkillResponse[] = $state([]);
 	let loading = $state(true);
 	let expandedId = $state<string | null>(null);
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
@@ -41,6 +42,11 @@
 			skills = await client.listSkills();
 		} catch (error) {
 			console.error("Failed to load skills:", error);
+		}
+		try {
+			mcpSkills = await client.listMcpSkills();
+		} catch (error) {
+			console.error("Failed to load MCP skills:", error);
 		}
 		loading = false;
 	}
@@ -72,6 +78,18 @@
 			await loadSkills();
 		} catch (error) {
 			console.error("Failed to delete skill:", error);
+		}
+		actionInProgress = null;
+	}
+
+	/** Include or exclude one skill key (local name or <server>/<name>) from the agent's skill index. */
+	async function toggleSkill(key: string, enabled: boolean): Promise<void> {
+		actionInProgress = `${key}:toggle`;
+		try {
+			await client.setSkillEnabled(key, enabled);
+			await loadSkills();
+		} catch (error) {
+			console.error("Failed to toggle skill:", error);
 		}
 		actionInProgress = null;
 	}
@@ -160,6 +178,33 @@
 					expandedContent={snippet_content}
 				/>
 			{/if}
+
+			<SectionHeader number={7} title="MCP Skills" />
+			{#if mcpSkills.length === 0}
+				<div class="state">
+					<p>No connected MCP server serves skills.</p>
+				</div>
+			{:else}
+				<ul class="mcp-skills">
+					{#each mcpSkills as mcpSkill (mcpSkill.key)}
+						<li class:disabled={mcpSkill.disabled}>
+							<div class="mcp-skill-main">
+								<code>{mcpSkill.key}</code>
+								<span class="mode">{mcpSkill.mode}</span>
+								{#if mcpSkill.activated}<span class="mode">activated</span>{/if}
+								<span class="mcp-skill-desc">{mcpSkill.description}</span>
+							</div>
+							<Btn
+								size="sm"
+								disabled={actionInProgress === `${mcpSkill.key}:toggle`}
+								onclick={() => toggleSkill(mcpSkill.key, mcpSkill.disabled)}
+							>
+								{mcpSkill.disabled ? "Show to agent" : "Hide from agent"}
+							</Btn>
+						</li>
+					{/each}
+				</ul>
+			{/if}
 		{/if}
 	{/snippet}
 </Page>
@@ -198,6 +243,8 @@
 	{@const isLoading = contentLoading === (skill.id as string)}
 	<div class="skill-detail">
 		<div class="skill-meta">
+			<dt>Agent index</dt>
+			<dd>{skill.disabled ? "Hidden by operator" : "Visible"}</dd>
 			<dt>Tools</dt>
 			<dd class="mono">{skill.allowed_tools || "—"}</dd>
 			<dt>Compatibility</dt>
@@ -232,6 +279,13 @@
 
 		<div class="action-bar">
 			<Btn size="sm" onclick={() => openEditModal(skill.id as string)}>Edit</Btn>
+			<Btn
+				size="sm"
+				disabled={actionInProgress === `${skill.name}:toggle`}
+				onclick={() => toggleSkill(skill.name as string, Boolean(skill.disabled))}
+			>
+				{skill.disabled ? "Show to agent" : "Hide from agent"}
+			</Btn>
 			{#if deleteControlsFor(skill, showDeleteConfirm[skill.id as string] ?? false).showDeleteBranch}
 				{#if deleteControlsFor(skill, showDeleteConfirm[skill.id as string] ?? false).controls === "confirm-cancel"}
 					<Btn
@@ -343,6 +397,45 @@
 		padding: 2px 4px;
 		border-radius: 2px;
 		font-size: 0.9em;
+	}
+
+	.mcp-skills {
+		list-style: none;
+		padding: 0;
+		margin: 0;
+	}
+
+	.mcp-skills li {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 8px 16px;
+		border-bottom: 1px solid var(--rule-soft);
+	}
+
+	.mcp-skills li.disabled {
+		color: var(--text-dim);
+	}
+
+	.mcp-skill-main {
+		display: flex;
+		align-items: baseline;
+		gap: 8px;
+		min-width: 0;
+	}
+
+	.mcp-skill-desc {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mode {
+		font-size: 11px;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--text-dim);
 	}
 
 	.size {

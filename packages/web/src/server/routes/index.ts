@@ -20,6 +20,7 @@ import { createFilesRoutes } from "./files";
 import { createMcpRoutes } from "./mcp";
 import { createMcpAppsRoutes } from "./mcp-apps";
 import { createMcpChallengesRoutes } from "./mcp-challenges";
+import { createMcpElicitationsRoutes, type McpElicitationRouteBroker } from "./mcp-elicitations";
 import { createMemoryRoutes } from "./memory";
 import { createMessagesRoutes } from "./messages";
 import { type BackendPricing, createMetricsRoutes } from "./metrics.js";
@@ -165,6 +166,15 @@ export interface RoutesConfig {
 	credentialService?: CredentialRouteService | null;
 	/** Active vault sealing key for webhook secrets (R-CS25); see `WebhooksRoutesConfig`. */
 	webhookSealingKey?: () => SealingKey | null;
+	/**
+	 * In-process MCP elicitation broker (#525). Backs `/api/mcp/elicitations`;
+	 * the web server also installs its WebSocket subscriber probe on it.
+	 */
+	mcpElicitations?:
+		| (McpElicitationRouteBroker & {
+				setInteractiveSurfaceProbe(probe: (threadId?: string) => boolean): void;
+		  })
+		| null;
 }
 
 export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config: RoutesConfig) {
@@ -205,6 +215,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		messages: createMessagesRoutes(db),
 		oauthMcp: createOauthMcpRoutes(config.oauthMcpBridge ?? null),
 		mcpChallenges: createMcpChallengesRoutes(db, webBindHost, config.oauthMcpBridge ?? null),
+		mcpElicitations: createMcpElicitationsRoutes(config.mcpElicitations ?? null),
 		connectors: createConnectorsRoutes(db),
 		credentials: createCredentialsRoutes(db, config.credentialService ?? null),
 		files: createFilesRoutes(db, operatorUserId),
@@ -311,7 +322,8 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/oauth/providers", routes.oauthProviders)
 		.route("/v1/responses", routes.responses)
 		.route("/oauth/mcp", routes.oauthMcp)
-		.route("/api/mcp-challenges", routes.mcpChallenges);
+		.route("/api/mcp-challenges", routes.mcpChallenges)
+		.route("/api/mcp/elicitations", routes.mcpElicitations);
 }
 
 /** Every web-router route: path, method, input, and JSON output. */

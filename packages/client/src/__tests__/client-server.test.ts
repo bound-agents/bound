@@ -523,6 +523,18 @@ describe("BoundClient HTTP — status, memory, skills", () => {
 		expect(fake.requests.at(-1)?.method).toBe("DELETE");
 	});
 
+	it("listMcpSkills GETs the MCP catalog; setSkillEnabled PUTs the toggle", async () => {
+		fake.route("GET /api/skills/mcp", () => json([{ key: "github/triage" }]));
+		fake.route("PUT /api/skills/enabled", () =>
+			json({ key: "github/triage", enabled: false, disabled_skills: ["github/triage"] }),
+		);
+		expect(await client.listMcpSkills()).toEqual([{ key: "github/triage" }] as never);
+		const res = await client.setSkillEnabled("github/triage", false);
+		expect(res.disabled_skills).toEqual(["github/triage"]);
+		expect(fake.requests.at(-1)?.method).toBe("PUT");
+		expect(fake.requests.at(-1)?.body).toEqual({ key: "github/triage", enabled: false });
+	});
+
 	it("createSkill with a plain object POSTs JSON", async () => {
 		fake.route("POST /api/skills", () => json({ skill: { id: "s-1" } }));
 		await client.createSkill({ name: "n", description: "d", body: "b" });
@@ -1077,6 +1089,19 @@ describe("BoundClient HTTP — model routing & provenance", () => {
 		const req = fake.requests.at(-1);
 		expect(req?.method).toBe("GET");
 		expect(req?.path).toBe("/api/threads/thread%2F1/provenance");
+	});
+
+	it("listMcpElicitations GETs and respondToMcpElicitation POSTs the elicitation routes", async () => {
+		fake.route("GET /api/mcp/elicitations", () => json({ elicitations: [] }));
+		fake.route("POST /api/mcp/elicitations/el%2F1/respond", () => json({ ok: true }));
+		expect(await client.listMcpElicitations()).toEqual({ elicitations: [] });
+		expect(
+			await client.respondToMcpElicitation("el/1", { action: "accept", content: { name: "Ada" } }),
+		).toEqual({ ok: true });
+		const req = fake.requests.at(-1);
+		expect(req?.method).toBe("POST");
+		expect(req?.path).toBe("/api/mcp/elicitations/el%2F1/respond");
+		expect(req?.body).toEqual({ action: "accept", content: { name: "Ada" } });
 	});
 
 	it("listMcpChallenges and listMcpChallengesByServer GET the challenge routes", async () => {

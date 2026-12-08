@@ -1,23 +1,72 @@
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Root, Tool } from "@modelcontextprotocol/client";
+import type {
+	GetPromptResult,
+	Prompt,
+	ReadResourceResult,
+	Resource,
+	ResourceTemplateType,
+	Root,
+	Tool,
+} from "@modelcontextprotocol/client";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
+import { declineElicitation, type ElicitationHandler } from "./elicitation";
+import { LessOAuthProvider, McpAuthStore } from "./oauth";
+import {
+	createFileMcpTaskRefStore,
+	type McpTaskRef,
+	type McpTaskRefStore,
+	McpTaskRunner,
+} from "./tasks";
+
+type McpServerStatus = "not-spawned" | "running" | "failed" | "disabled" | "auth-required";
+
+/** `serverInfo` from the `initialize` result. */
+interface McpServerInfo {
+	name: string;
+	title?: string;
+	version: string;
+}
 
 export interface McpServerState {
 	config: McpServerConfig;
-	status: "not-spawned" | "running" | "failed" | "disabled";
+	status: McpServerStatus;
 	client: Client | null;
 	tools: Tool[];
 	error: string | null;
 	transport: StdioClientTransport | StreamableHTTPClientTransport | null;
+	/** MCP Tasks session for the live connection (#516), when the server offers one. */
+	tasks?: McpTaskRunner;
+	serverInfo: McpServerInfo | null;
+	/** `instructions` from the `initialize` result. */
+	instructions: string | null;
+	resources: Resource[];
+	resourceTemplates: ResourceTemplateType[];
+	prompts: Prompt[];
+	/** Resource URIs this session subscribed to via `resources/subscribe`. */
+	subscriptions: string[];
+	/** Authorization URL the operator must open while status is `auth-required`. */
+	authUrl: string | null;
 }
 
-function isStdioTransport(
-	transport: StdioClientTransport | StreamableHTTPClientTransport | null,
-): transport is StdioClientTransport {
+/** Which slice of a server's state changed. */
+type McpChangeKind = "tools" | "resources" | "prompts" | "resource-updated" | "status";
+
+export interface McpChangeEvent {
+	serverName: string;
+	kind: McpChangeKind;
+	/** The updated resource, for `resource-updated`. */
+	uri?: string;
+}
+
+type McpChangeListener = (event: McpChangeEvent) => void;
+
+type McpTransport = StdioClientTransport | StreamableHTTPClientTransport;
+
+function isStdioTransport(transport: McpTransport | null): transport is StdioClientTransport {
 	return transport instanceof StdioClientTransport;
 }
 
@@ -38,13 +87,39 @@ function configsEqual(a: McpServerConfig, b: McpServerConfig): boolean {
 		);
 	}
 	if (a.transport === "http" && b.transport === "http") {
-		return a.url === b.url && sameJson(a.headers ?? {}, b.headers ?? {});
+		return (
+			a.url === b.url &&
+			sameJson(a.headers ?? {}, b.headers ?? {}) &&
+			sameJson(a.oauth ?? null, b.oauth ?? null)
+		);
 	}
 	return true;
 }
 
-function disabledState(config: McpServerConfig): McpServerState {
-	return { config, status: "disabled", client: null, tools: [], error: null, transport: null };
+function emptyState(
+	config: McpServerConfig,
+	status: McpServerStatus,
+	error: string | null = null,
+): McpServerState {
+	return {
+		config,
+		status,
+		client: null,
+		tools: [],
+		error,
+		transport: null,
+		serverInfo: null,
+		instructions: null,
+		resources: [],
+		resourceTemplates: [],
+		prompts: [],
+		subscriptions: [],
+		authUrl: null,
+	};
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -57,9 +132,12 @@ function disabledState(config: McpServerConfig): McpServerState {
  */
 const DEFAULT_MCP_CONNECT_TIMEOUT_MS = 10_000;
 
-/** Ceiling on tools collected across all `tools/list` pages for one server. */
+/** How long an interactive OAuth grant waits for the browser callback. */
+const DEFAULT_MCP_AUTH_TIMEOUT_MS = 10 * 60_000;
+
+/** Ceiling on items collected across all pages of one `*\/list` walk. */
 export const MAX_MCP_LIST_ITEMS = 10_000;
-/** Ceiling on `tools/list` pages walked for one server. */
+/** Ceiling on pages walked for one `*\/list` request. */
 export const MAX_MCP_LIST_PAGES = 200;
 
 type McpLogFields = Record<string, unknown>;
@@ -99,6 +177,22 @@ export interface McpServerManagerOptions {
 	connectTimeoutMs?: number;
 	/** Initial workspace directories served on `roots/list`. */
 	roots?: string[];
+	/** Where MCP task references persist; defaults to `~/.bound/less/mcp-tasks.json`. */
+	taskRefStore?: McpTaskRefStore;
+	/**
+	 * Answers server-initiated `elicitation/create` requests (#525). Defaults
+	 * to a clean decline, so headless sessions (ACP) never leave a server hanging.
+	 */
+	elicitationHandler?: ElicitationHandler;
+	/**
+	 * Local OAuth credential store (`~/.bound/less/mcp-auth.json`). When unset,
+	 * http servers never run the OAuth flow.
+	 */
+	authStorePath?: string;
+	/** Receives the URL an operator must open to authorize an http server. */
+	onAuthorizationUrl?: (serverName: string, url: string) => void;
+	/** How long an interactive grant waits for the browser callback. */
+	authTimeoutMs?: number;
 }
 
 /**
@@ -119,6 +213,11 @@ export function toMcpRoots(paths: readonly string[]): Root[] {
 	return roots;
 }
 
+/** True when the entry already carries a static `Authorization` header. */
+function hasStaticAuthorization(headers: Record<string, string> | undefined): boolean {
+	return Object.keys(headers ?? {}).some((name) => name.toLowerCase() === "authorization");
+}
+
 export interface ReloadResult {
 	added: string[];
 	removed: string[];
@@ -126,16 +225,63 @@ export interface ReloadResult {
 	failed: string[];
 }
 
+type ListKind = "tools" | "resources" | "resource_templates" | "prompts";
+
+interface Page<T> {
+	items: T[];
+	nextCursor?: string;
+}
+
 export class McpServerManager {
 	private logger: AppLogger;
 	private servers: Map<string, McpServerState> = new Map();
 	private readonly connectTimeoutMs: number;
+	private readonly authTimeoutMs: number;
 	private roots: Root[];
+	private readonly taskRefStore: McpTaskRefStore;
+	private readonly elicitationHandler: ElicitationHandler;
+	private readonly authStore: McpAuthStore | null;
+	private readonly onAuthorizationUrl?: (serverName: string, url: string) => void;
+	private readonly oauthProviders = new Map<string, LessOAuthProvider>();
+	/** Bumped per server whenever a pending grant is superseded or cancelled. */
+	private readonly authGeneration = new Map<string, number>();
+	private readonly listeners = new Set<McpChangeListener>();
 
 	constructor(logger: AppLogger, options: McpServerManagerOptions = {}) {
 		this.logger = logger;
 		this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_MCP_CONNECT_TIMEOUT_MS;
+		this.authTimeoutMs = options.authTimeoutMs ?? DEFAULT_MCP_AUTH_TIMEOUT_MS;
 		this.roots = toMcpRoots(options.roots ?? []);
+		this.taskRefStore = options.taskRefStore ?? createFileMcpTaskRefStore();
+		this.elicitationHandler = options.elicitationHandler ?? declineElicitation;
+		this.authStore = options.authStorePath ? new McpAuthStore(options.authStorePath) : null;
+		this.onAuthorizationUrl = options.onAuthorizationUrl;
+	}
+
+	/**
+	 * Subscribe to server state changes: list_changed refreshes, resource
+	 * updates, and status transitions (an OAuth grant completing). Returns the
+	 * unsubscribe function.
+	 */
+	onChange(listener: McpChangeListener): () => void {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+
+	private emit(event: McpChangeEvent): void {
+		for (const listener of this.listeners) {
+			try {
+				listener(event);
+			} catch (error) {
+				this.logger.warn("mcp_change_listener_failed", {
+					serverName: event.serverName,
+					kind: event.kind,
+					error: errorMessage(error),
+				});
+			}
+		}
 	}
 
 	/** The roots every server receives on `roots/list`. */
@@ -163,7 +309,7 @@ export class McpServerManager {
 			} catch (error) {
 				this.logger.warn("mcp_roots_list_changed_failed", {
 					serverName,
-					error: error instanceof Error ? error.message : String(error),
+					error: errorMessage(error),
 				});
 			}
 		}
@@ -173,53 +319,171 @@ export class McpServerManager {
 	/**
 	 * Ensures all enabled servers are connected and their tools enumerated.
 	 * Failures are non-fatal: the server is marked failed and others proceed.
+	 * A server already waiting on an OAuth grant for the same config keeps
+	 * waiting instead of opening a second authorization.
 	 */
 	async ensureAllEnabled(configs: McpServerConfig[]): Promise<void> {
 		for (const config of configs) {
+			const existing = this.servers.get(config.name);
 			if (config.enabled) {
+				if (existing?.status === "auth-required" && configsEqual(existing.config, config)) continue;
 				await this.tryConnectOrFail(config);
-			} else if (!this.servers.has(config.name)) {
-				this.servers.set(config.name, disabledState(config));
+			} else if (!existing) {
+				this.servers.set(config.name, emptyState(config, "disabled"));
 			}
 		}
 	}
 
 	/**
-	 * Build the SDK client for one server: advertises `roots.listChanged`,
-	 * answers `roots/list` from the live workspace roots, and forwards server logs.
+	 * Build the SDK client for one server: advertises `roots.listChanged` and
+	 * `elicitation` (form + url), answers `roots/list` from the live workspace
+	 * roots, routes `elicitation/create` to the injected handler, forwards
+	 * server logs, and refreshes cached tools/resources/prompts on `list_changed`.
 	 */
 	private createClient(config: McpServerConfig): Client {
 		const client = new Client(
 			{ name: "boundless", version: "0.0.1" },
-			{ capabilities: { roots: { listChanged: true } } },
+			{ capabilities: { roots: { listChanged: true }, elicitation: { form: {}, url: {} } } },
 		);
+		const serverName = config.name;
 		client.setRequestHandler("roots/list", () => ({ roots: this.getRoots() }));
+		client.setRequestHandler("elicitation/create", (request, ctx) =>
+			this.elicitationHandler({
+				serverName: config.name,
+				params: request.params,
+				signal: ctx.mcpReq.signal,
+			}),
+		);
 		client.setNotificationHandler("notifications/message", (notification) => {
-			forwardMcpServerLog(this.logger, config.name, notification.params);
+			forwardMcpServerLog(this.logger, serverName, notification.params);
+		});
+		client.setNotificationHandler("notifications/tools/list_changed", () =>
+			this.refreshFromNotification(serverName, client, "tools"),
+		);
+		client.setNotificationHandler("notifications/resources/list_changed", () =>
+			this.refreshFromNotification(serverName, client, "resources"),
+		);
+		client.setNotificationHandler("notifications/prompts/list_changed", () =>
+			this.refreshFromNotification(serverName, client, "prompts"),
+		);
+		client.setNotificationHandler("notifications/resources/updated", (notification) => {
+			const uri = (notification.params as { uri?: unknown } | undefined)?.uri;
+			this.emit({
+				serverName,
+				kind: "resource-updated",
+				...(typeof uri === "string" && { uri }),
+			});
 		});
 		return client;
+	}
+
+	private async refreshFromNotification(
+		serverName: string,
+		client: Client,
+		kind: "tools" | "resources" | "prompts",
+	): Promise<void> {
+		// A notification from a client this server no longer runs is stale.
+		if (this.servers.get(serverName)?.client !== client) return;
+		try {
+			await this.refresh(serverName, kind);
+		} catch (error) {
+			this.logger.warn("mcp_list_changed_refresh_failed", {
+				serverName,
+				kind,
+				error: errorMessage(error),
+			});
+		}
+	}
+
+	/**
+	 * Re-list one slice of a running server's catalog. `resources` re-lists
+	 * both resources and resource templates. Listeners hear about it only when
+	 * the catalog actually changed, so a helper tool that refreshes before
+	 * every listing does not reconfigure the session each time.
+	 */
+	async refresh(serverName: string, kind: "tools" | "resources" | "prompts"): Promise<void> {
+		const client = this.requireClient(serverName);
+		const state = this.servers.get(serverName) as McpServerState;
+		const requestOptions = { timeout: this.connectTimeoutMs };
+		let changed: boolean;
+		if (kind === "tools") {
+			const tools = await this.listAllTools(client, serverName, requestOptions);
+			changed = !sameJson(tools, state.tools);
+			state.tools = tools;
+		} else if (kind === "resources") {
+			const resources = await this.listAllResources(client, serverName, requestOptions);
+			const resourceTemplates = await this.listAllResourceTemplates(
+				client,
+				serverName,
+				requestOptions,
+			);
+			changed =
+				!sameJson(resources, state.resources) ||
+				!sameJson(resourceTemplates, state.resourceTemplates);
+			state.resources = resources;
+			state.resourceTemplates = resourceTemplates;
+		} else {
+			const prompts = await this.listAllPrompts(client, serverName, requestOptions);
+			changed = !sameJson(prompts, state.prompts);
+			state.prompts = prompts;
+		}
+		this.logger.info("mcp_list_refreshed", { serverName, kind, changed });
+		if (changed) this.emit({ serverName, kind });
+	}
+
+	private oauthProviderFor(
+		config: Extract<McpServerConfig, { transport: "http" }>,
+	): LessOAuthProvider | null {
+		if (!this.authStore || config.oauth?.enabled === false) return null;
+		if (hasStaticAuthorization(config.headers)) return null;
+		const existing = this.oauthProviders.get(config.name);
+		if (existing) return existing;
+		const provider = new LessOAuthProvider({
+			serverName: config.name,
+			serverUrl: config.url,
+			store: this.authStore,
+			...(config.oauth?.scope && { scope: config.oauth.scope }),
+			...(config.oauth?.clientMetadataUrl && { clientMetadataUrl: config.oauth.clientMetadataUrl }),
+			...(config.oauth?.callbackPort && { callbackPort: config.oauth.callbackPort }),
+			onAuthorizationUrl: (serverName, url) => {
+				this.logger.info("mcp_oauth_authorization_required", { serverName, url: url.href });
+				this.onAuthorizationUrl?.(serverName, url.href);
+				this.parkForReauthorization(serverName, url.href);
+			},
+		});
+		this.oauthProviders.set(config.name, provider);
+		return provider;
+	}
+
+	/** Build the SDK transport for one server entry. */
+	private createTransport(
+		config: McpServerConfig,
+		provider: LessOAuthProvider | null,
+	): McpTransport {
+		if (config.transport === "stdio") {
+			return new StdioClientTransport({
+				command: config.command,
+				args: config.args,
+				env: config.env,
+			});
+		}
+		if (config.transport === "http") {
+			return new StreamableHTTPClientTransport(new URL(config.url), {
+				...(config.headers && { requestInit: { headers: config.headers } }),
+				...(provider && { authProvider: provider }),
+			});
+		}
+		throw new Error(`Unknown transport type: ${(config as { transport: string }).transport}`);
 	}
 
 	private async connectServer(config: McpServerConfig): Promise<void> {
 		const client = this.createClient(config);
 
-		let transport: StdioClientTransport | StreamableHTTPClientTransport;
+		const provider = config.transport === "http" ? this.oauthProviderFor(config) : null;
+		let transport: McpTransport | null = null;
 
 		try {
-			if (config.transport === "stdio") {
-				transport = new StdioClientTransport({
-					command: config.command,
-					args: config.args,
-					env: config.env,
-				});
-			} else if (config.transport === "http") {
-				transport = new StreamableHTTPClientTransport(
-					new URL(config.url),
-					config.headers ? { requestInit: { headers: config.headers } } : undefined,
-				);
-			} else {
-				throw new Error(`Unknown transport type: ${(config as { transport: string }).transport}`);
-			}
+			transport = this.createTransport(config, provider);
 
 			// Both calls are bounded: see DEFAULT_MCP_CONNECT_TIMEOUT_MS.
 			const requestOptions = { timeout: this.connectTimeoutMs };
@@ -227,20 +491,63 @@ export class McpServerManager {
 			await this.applyLogLevel(client, config, requestOptions);
 
 			const tools = await this.listAllTools(client, config.name, requestOptions);
+			const tasks = await McpTaskRunner.open(client, {
+				server: config.name,
+				endpoint: {
+					name: config.name,
+					transport: config.transport,
+					...(config.transport === "stdio"
+						? { command: config.command, ...(config.args && { args: config.args }) }
+						: { url: config.url }),
+				},
+				store: this.taskRefStore,
+				logger: this.logger,
+			});
+			const capabilities = client.getServerCapabilities();
+			const resources = capabilities?.resources
+				? await this.listOptional(config.name, "resources", () =>
+						this.listAllResources(client, config.name, requestOptions),
+					)
+				: [];
+			const resourceTemplates = capabilities?.resources
+				? await this.listOptional(config.name, "resource_templates", () =>
+						this.listAllResourceTemplates(client, config.name, requestOptions),
+					)
+				: [];
+			const prompts = capabilities?.prompts
+				? await this.listOptional(config.name, "prompts", () =>
+						this.listAllPrompts(client, config.name, requestOptions),
+					)
+				: [];
+			const version = client.getServerVersion();
+			const serverInfo: McpServerInfo | null = version
+				? {
+						name: version.name,
+						version: version.version,
+						...(version.title && { title: version.title }),
+					}
+				: null;
 
 			this.servers.set(config.name, {
-				config,
-				status: "running",
+				...emptyState(config, "running"),
 				client,
 				tools,
-				error: null,
 				transport,
+				...(tasks && { tasks }),
+				serverInfo,
+				instructions: client.getInstructions() ?? null,
+				resources,
+				resourceTemplates,
+				prompts,
 			});
 
 			this.logger.info("mcp_server_connected", {
 				serverName: config.name,
 				transport: config.transport,
 				toolCount: tools.length,
+				resourceCount: resources.length,
+				promptCount: prompts.length,
+				...(serverInfo && { serverInfo }),
 			});
 		} catch (error) {
 			try {
@@ -249,9 +556,90 @@ export class McpServerManager {
 				// Ignore close errors
 			}
 
-			const errorMessage = error instanceof Error ? error.message : String(error);
-			throw new Error(`Failed to connect to MCP server ${config.name}: ${errorMessage}`);
+			const authUrl = provider?.pendingAuthorizationUrl;
+			if (provider && authUrl && transport instanceof StreamableHTTPClientTransport) {
+				this.servers.set(config.name, {
+					...emptyState(config, "auth-required", "Authorization required"),
+					authUrl,
+				});
+				void this.awaitAuthorization(config, provider, transport);
+				return;
+			}
+
+			throw new Error(`Failed to connect to MCP server ${config.name}: ${errorMessage(error)}`);
 		}
+	}
+
+	/**
+	 * A running http server asked for a new grant mid-session: a 403
+	 * `insufficient_scope` step-up, or a 401 whose refresh failed. Park it as
+	 * `auth-required` with the URL so /mcp shows it, and run the same
+	 * wait → finishAuth → reconnect path as an initial connect. The callback
+	 * fires for initial connects too; those servers are not yet `running`, and
+	 * `connectServer` parks them itself.
+	 */
+	private parkForReauthorization(serverName: string, authUrl: string): void {
+		const state = this.servers.get(serverName);
+		if (state?.status !== "running") return;
+		const { config, transport, client } = state;
+		const provider = this.oauthProviders.get(serverName);
+		if (!provider || !(transport instanceof StreamableHTTPClientTransport)) return;
+		this.servers.set(serverName, {
+			...emptyState(config, "auth-required", "Re-authorization required"),
+			authUrl,
+		});
+		this.logger.info("mcp_oauth_reauthorization_required", { serverName });
+		this.emit({ serverName, kind: "status" });
+		void this.awaitAuthorization(config, provider, transport, client);
+	}
+
+	/**
+	 * Wait for the browser callback, redeem the code, and reconnect. Runs in
+	 * the background so an unauthorized server never blocks attach; listeners
+	 * get a `status` event when the server comes up (or fails). `previous` is
+	 * the client of a session parked mid-flight; it is closed once the grant
+	 * settles, before the reconnect.
+	 */
+	private async awaitAuthorization(
+		config: McpServerConfig,
+		provider: LessOAuthProvider,
+		transport: StreamableHTTPClientTransport,
+		previous: Client | null = null,
+	): Promise<void> {
+		const generation = (this.authGeneration.get(config.name) ?? 0) + 1;
+		this.authGeneration.set(config.name, generation);
+		const current = () => this.authGeneration.get(config.name) === generation;
+		const closePrevious = async () => {
+			try {
+				await previous?.close();
+			} catch {
+				// Ignore close errors
+			}
+		};
+		try {
+			const params = await provider.waitForAuthorization(this.authTimeoutMs);
+			if (!current()) return;
+			await transport.finishAuth(params);
+			await closePrevious();
+			if (!current()) return;
+			this.logger.info("mcp_oauth_authorized", { serverName: config.name });
+			await this.tryConnectOrFail(config);
+		} catch (error) {
+			if (!current()) return;
+			const message = `Authorization failed: ${errorMessage(error)}`;
+			this.logger.error("mcp_oauth_failed", { serverName: config.name, error: message });
+			this.servers.set(config.name, emptyState(config, "failed", message));
+		} finally {
+			await closePrevious();
+		}
+		if (current()) this.emit({ serverName: config.name, kind: "status" });
+	}
+
+	/** Cancel a pending OAuth grant for one server. */
+	private cancelAuthorization(serverName: string): void {
+		this.authGeneration.set(serverName, (this.authGeneration.get(serverName) ?? 0) + 1);
+		this.oauthProviders.get(serverName)?.dispose();
+		this.oauthProviders.delete(serverName);
 	}
 
 	/**
@@ -272,63 +660,195 @@ export class McpServerManager {
 			this.logger.warn("mcp_server_set_log_level_failed", {
 				serverName: config.name,
 				level: config.logLevel,
-				error: error instanceof Error ? error.message : String(error),
+				error: errorMessage(error),
 			});
 		}
 	}
 
-	/**
-	 * Walk every `tools/list` page. A repeated cursor, the page ceiling, or the
-	 * tool ceiling stops the walk with a warning so a partial tool set is
-	 * visible in the log rather than silently mistaken for the whole one.
-	 */
-	private async listAllTools(
-		client: Client,
+	/** A failed optional catalog listing is logged and leaves that catalog empty. */
+	private async listOptional<T>(
 		serverName: string,
-		requestOptions: { timeout: number },
-	): Promise<Tool[]> {
-		const tools: Tool[] = [];
+		kind: ListKind,
+		list: () => Promise<T[]>,
+	): Promise<T[]> {
+		try {
+			return await list();
+		} catch (error) {
+			this.logger.warn("mcp_list_failed", { serverName, kind, error: errorMessage(error) });
+			return [];
+		}
+	}
+
+	/**
+	 * Walk every page of one `*\/list` request. A repeated cursor, the page
+	 * ceiling, or the item ceiling stops the walk with a warning so a partial
+	 * catalog is visible in the log rather than silently mistaken for the
+	 * whole one.
+	 */
+	private async listAllPages<T>(
+		serverName: string,
+		kind: ListKind,
+		fetchPage: (cursor: string | undefined) => Promise<Page<T>>,
+	): Promise<T[]> {
+		const event = `mcp_${kind}_list_truncated`;
+		const items: T[] = [];
 		const seenCursors = new Set<string>();
 		let cursor: string | undefined;
 		for (let page = 0; page < MAX_MCP_LIST_PAGES; page++) {
-			const result = await client.listTools(cursor ? { cursor } : undefined, requestOptions);
-			tools.push(...(result.tools ?? []));
+			const result = await fetchPage(cursor);
+			items.push(...result.items);
 			const next = result.nextCursor;
-			if (tools.length >= MAX_MCP_LIST_ITEMS) {
-				if (tools.length > MAX_MCP_LIST_ITEMS || next) {
-					this.logger.warn("mcp_tools_list_truncated", {
+			if (items.length >= MAX_MCP_LIST_ITEMS) {
+				if (items.length > MAX_MCP_LIST_ITEMS || next) {
+					this.logger.warn(event, {
 						serverName,
 						reason: "item_limit",
 						limit: MAX_MCP_LIST_ITEMS,
 						pages: page + 1,
 					});
 				}
-				return tools.slice(0, MAX_MCP_LIST_ITEMS);
+				return items.slice(0, MAX_MCP_LIST_ITEMS);
 			}
-			if (!next) return tools;
+			if (!next) return items;
 			if (seenCursors.has(next)) {
-				this.logger.warn("mcp_tools_list_truncated", {
+				this.logger.warn(event, {
 					serverName,
 					reason: "repeated_cursor",
 					cursor: next,
 					pages: page + 1,
 				});
-				return tools;
+				return items;
 			}
 			seenCursors.add(next);
 			cursor = next;
 		}
-		this.logger.warn("mcp_tools_list_truncated", {
+		this.logger.warn(event, {
 			serverName,
 			reason: "page_limit",
 			limit: MAX_MCP_LIST_PAGES,
-			tools: tools.length,
+			[kind]: items.length,
 		});
-		return tools;
+		return items;
+	}
+
+	private listAllTools(
+		client: Client,
+		serverName: string,
+		requestOptions: { timeout: number },
+	): Promise<Tool[]> {
+		return this.listAllPages(serverName, "tools", async (cursor) => {
+			const result = await client.listTools(cursor ? { cursor } : undefined, requestOptions);
+			return { items: result.tools ?? [], nextCursor: result.nextCursor };
+		});
+	}
+
+	private listAllResources(
+		client: Client,
+		serverName: string,
+		requestOptions: { timeout: number },
+	): Promise<Resource[]> {
+		return this.listAllPages(serverName, "resources", async (cursor) => {
+			const result = await client.listResources(cursor ? { cursor } : undefined, requestOptions);
+			return { items: result.resources ?? [], nextCursor: result.nextCursor };
+		});
+	}
+
+	private listAllResourceTemplates(
+		client: Client,
+		serverName: string,
+		requestOptions: { timeout: number },
+	): Promise<ResourceTemplateType[]> {
+		return this.listAllPages(serverName, "resource_templates", async (cursor) => {
+			const result = await client.listResourceTemplates(
+				cursor ? { cursor } : undefined,
+				requestOptions,
+			);
+			return { items: result.resourceTemplates ?? [], nextCursor: result.nextCursor };
+		});
+	}
+
+	private listAllPrompts(
+		client: Client,
+		serverName: string,
+		requestOptions: { timeout: number },
+	): Promise<Prompt[]> {
+		return this.listAllPages(serverName, "prompts", async (cursor) => {
+			const result = await client.listPrompts(cursor ? { cursor } : undefined, requestOptions);
+			return { items: result.prompts ?? [], nextCursor: result.nextCursor };
+		});
+	}
+
+	private requireClient(serverName: string): Client {
+		const client = this.getClient(serverName);
+		if (!client) throw new Error(`MCP server '${serverName}' is not running`);
+		return client;
+	}
+
+	/** `resources/read` against a running server. */
+	async readResource(serverName: string, uri: string): Promise<ReadResourceResult> {
+		return this.requireClient(serverName).readResource(
+			{ uri },
+			{ timeout: this.connectTimeoutMs, cacheMode: "bypass" },
+		);
+	}
+
+	/** `resources/subscribe`; updates arrive as `resource-updated` change events. */
+	async subscribeResource(serverName: string, uri: string): Promise<void> {
+		const client = this.requireClient(serverName);
+		if (!client.getServerCapabilities()?.resources?.subscribe) {
+			throw new Error(`MCP server '${serverName}' does not support resource subscriptions`);
+		}
+		await client.subscribeResource({ uri }, { timeout: this.connectTimeoutMs });
+		const state = this.servers.get(serverName);
+		if (state && !state.subscriptions.includes(uri)) state.subscriptions.push(uri);
+	}
+
+	/** `resources/unsubscribe`. */
+	async unsubscribeResource(serverName: string, uri: string): Promise<void> {
+		const client = this.requireClient(serverName);
+		await client.unsubscribeResource({ uri }, { timeout: this.connectTimeoutMs });
+		const state = this.servers.get(serverName);
+		if (state) state.subscriptions = state.subscriptions.filter((entry) => entry !== uri);
+	}
+
+	/** `prompts/get` against a running server. */
+	async getPrompt(
+		serverName: string,
+		name: string,
+		args?: Record<string, string>,
+	): Promise<GetPromptResult> {
+		return this.requireClient(serverName).getPrompt(
+			{ name, ...(args && { arguments: args }) },
+			{ timeout: this.connectTimeoutMs },
+		);
+	}
+
+	/** Lifecycle status of one configured server, or undefined when unknown. */
+	getServerStatus(serverName: string): McpServerStatus | undefined {
+		return this.servers.get(serverName)?.status;
+	}
+
+	/** The cached `tools/list` entry for one tool of a running server. */
+	getTool(serverName: string, toolName: string): Tool | undefined {
+		const state = this.servers.get(serverName);
+		if (state?.status !== "running") return undefined;
+		return state.tools.find((tool) => tool.name === toolName);
+	}
+
+	/** `instructions` from every running server that sent them, in config order. */
+	getServerInstructions(): Array<{ serverName: string; title?: string; instructions: string }> {
+		const result: Array<{ serverName: string; title?: string; instructions: string }> = [];
+		for (const [serverName, state] of this.servers.entries()) {
+			if (state.status !== "running" || !state.instructions) continue;
+			const title = state.serverInfo?.title ?? state.serverInfo?.name;
+			result.push({ serverName, ...(title && { title }), instructions: state.instructions });
+		}
+		return result;
 	}
 
 	/**
 	 * Terminates all running servers; stdio subprocesses get SIGTERM, then SIGKILL after 2s.
+	 * Pending OAuth grants are cancelled.
 	 */
 	async terminateAll(): Promise<void> {
 		const promises: Promise<void>[] = [];
@@ -338,12 +858,20 @@ export class McpServerManager {
 				promises.push(this.terminateServer(serverName, state));
 			}
 		}
+		for (const serverName of Array.from(this.oauthProviders.keys())) {
+			this.cancelAuthorization(serverName);
+		}
 
 		await Promise.all(promises);
 	}
 
 	private async terminateServer(serverName: string, state: McpServerState): Promise<void> {
+		this.cancelAuthorization(serverName);
 		try {
+			// Detach in-flight tasks first so their references survive for resume.
+			const tasks = state.tasks;
+			state.tasks = undefined;
+			await tasks?.close();
 			// Closing a stdio client sends SIGTERM; SIGKILL follows after a 2s grace.
 			await state.client?.close();
 
@@ -379,15 +907,12 @@ export class McpServerManager {
 		} catch (error) {
 			this.logger.warn("mcp_server_terminate_error", {
 				serverName,
-				error: error instanceof Error ? error.message : String(error),
+				error: errorMessage(error),
 			});
 		} finally {
 			const currentState = this.servers.get(serverName);
 			if (currentState) {
-				currentState.status = "not-spawned";
-				currentState.client = null;
-				currentState.tools = [];
-				currentState.transport = null;
+				Object.assign(currentState, emptyState(currentState.config, "not-spawned"));
 			}
 		}
 	}
@@ -416,24 +941,49 @@ export class McpServerManager {
 		return null;
 	}
 
+	/** The MCP Tasks runner of a running server, if the server supports tasks. */
+	getTaskRunner(serverName: string): McpTaskRunner | undefined {
+		const state = this.servers.get(serverName);
+		return state?.status === "running" ? state.tasks : undefined;
+	}
+
+	/** Persisted MCP task references (active and detached), optionally for one server. */
+	listTaskRefs(serverName?: string): McpTaskRef[] {
+		return this.taskRefStore.list(serverName);
+	}
+
+	private requireTaskRunner(serverName: string): McpTaskRunner {
+		const runner = this.getTaskRunner(serverName);
+		if (!runner)
+			throw new Error(`MCP server '${serverName}' is not running or does not support tasks`);
+		return runner;
+	}
+
+	/** Re-attach to a persisted task and wait for its raw `CallToolResult`. */
+	async resumeTask(
+		serverName: string,
+		taskId: string,
+		options: Parameters<McpTaskRunner["resume"]>[1] = {},
+	): Promise<unknown> {
+		return this.requireTaskRunner(serverName).resume(taskId, options);
+	}
+
+	/** Send `tasks/cancel` for a persisted task and drop its reference. */
+	async cancelTask(serverName: string, taskId: string): Promise<void> {
+		await this.requireTaskRunner(serverName).cancel(taskId);
+	}
+
 	private async tryConnectOrFail(config: McpServerConfig, result?: ReloadResult): Promise<void> {
 		try {
 			await this.connectServer(config);
 		} catch (error) {
-			const errorMessage = error instanceof Error ? error.message : String(error);
+			const message = errorMessage(error);
 			this.logger.error("mcp_server_failed", {
 				serverName: config.name,
-				error: errorMessage,
+				error: message,
 			});
 
-			this.servers.set(config.name, {
-				config,
-				status: "failed",
-				client: null,
-				tools: [],
-				error: errorMessage,
-				transport: null,
-			});
+			this.servers.set(config.name, emptyState(config, "failed", message));
 
 			result?.failed.push(config.name);
 		}
@@ -479,7 +1029,7 @@ export class McpServerManager {
 				if (newConfig.enabled) {
 					await this.tryConnectOrFail(newConfig, result);
 				} else {
-					this.servers.set(newConfig.name, disabledState(newConfig));
+					this.servers.set(newConfig.name, emptyState(newConfig, "disabled"));
 				}
 			}
 		}
@@ -491,7 +1041,7 @@ export class McpServerManager {
 				if (newConfig.enabled) {
 					await this.tryConnectOrFail(newConfig, result);
 				} else {
-					this.servers.set(newConfig.name, disabledState(newConfig));
+					this.servers.set(newConfig.name, emptyState(newConfig, "disabled"));
 				}
 			} else {
 				// Unchanged config: reconnect a server that was disabled and is now enabled.

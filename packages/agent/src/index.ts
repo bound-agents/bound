@@ -75,8 +75,11 @@ export {
 } from "./mcp-bridge";
 export type { MCPServerConfig, Prompt, Tool } from "./mcp-client";
 export { MCPClient } from "./mcp-client";
+export { McpElicitationBroker, type McpElicitationHandler } from "./mcp-elicitation";
 export { createRelayResourceReader, McpResourceFs } from "./mcp-resource-fs";
 export { MCP_RESOURCE_MOUNT } from "./mcp-resource-paths";
+export { listMcpSkillCatalog } from "./mcp-skills";
+export { createClusterConfigMcpTaskRefStore } from "./mcp-tasks";
 export {
 	type CuratedMemoryEdge,
 	type CuratedMemoryEntry,
@@ -140,7 +143,7 @@ export {
 	importSkillFromFiles,
 	MAX_DESCRIPTION_LENGTH,
 	MAX_FILE_SIZE_BYTES,
-	MAX_SKILL_BODY_LINES,
+	MAX_SKILL_FILES,
 	MAX_SKILL_NAME_LENGTH,
 	parseFrontmatter,
 	SKILL_NAME_REGEX,

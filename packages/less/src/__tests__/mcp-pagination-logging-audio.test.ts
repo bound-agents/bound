@@ -172,6 +172,8 @@ describe("boundless MCP pagination, logging, and audio (#518/#523/#524)", () => 
 		it("persists audio to the media dir and returns its path", async () => {
 			const mediaDir = join(testDir, "media");
 			const manager = {
+				getTaskRunner: () => undefined,
+				getServerStates: () => new Map(),
 				getClient: () => ({
 					callTool: async () => ({
 						content: [{ type: "audio", mimeType: "audio/wav", data: wavBase64 }],
@@ -207,6 +209,8 @@ describe("boundless MCP pagination, logging, and audio (#518/#523/#524)", () => 
 
 		it("reports audio without data instead of writing a file", async () => {
 			const manager = {
+				getTaskRunner: () => undefined,
+				getServerStates: () => new Map(),
 				getClient: () => ({
 					callTool: async () => ({ content: [{ type: "audio", mimeType: "audio/ogg" }] }),
 				}),

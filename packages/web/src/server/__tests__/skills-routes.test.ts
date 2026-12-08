@@ -46,6 +46,13 @@ function createTestDb(): Database {
 	)`);
 	db.run(`INSERT INTO host_meta VALUES ('site_id', 'test-site')`);
 
+	db.run(`CREATE TABLE cluster_config (
+		key TEXT PRIMARY KEY NOT NULL,
+		value TEXT NOT NULL,
+		modified_at TEXT NOT NULL,
+		deleted INTEGER DEFAULT 0
+	)`);
+
 	return db;
 }
 

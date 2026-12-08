@@ -123,6 +123,8 @@ on that host.
 | `GET /api/skills/:id` | Inspect a skill and its files |
 | `PATCH /api/skills/:id` | Update a skill |
 | `DELETE /api/skills/:id` | Soft-delete a skill (including bundled skills) |
+| `GET /api/skills/mcp` | List skills served by connected MCP servers, keyed `<server>/<name>` |
+| `PUT /api/skills/enabled` | Body `{ key, enabled }`: include or exclude a local or MCP skill from the agent's skill index |
 
 Skill authoring limits:
 
@@ -130,7 +132,7 @@ Skill authoring limits:
 | --- | --- |
 | `name` | 1–64 characters, kebab-case matching `^[a-z0-9]+(-[a-z0-9]+)*$` |
 | `description` | Up to 1,024 characters |
-| `SKILL.md` body | Up to 500 lines and 64 KB |
+| Skill files | Up to 512 files and 16 MiB in total (SEP-2640 `SKILL_LIMITS`); `SKILL.md` has no line cap and binary assets are allowed |
 
 ## Tasks, advisories, and connectors
 

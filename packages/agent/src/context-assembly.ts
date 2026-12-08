@@ -10,7 +10,6 @@ import {
 	findTaskClaimedAtById,
 	findThreadSummaryById,
 	findThreadSummaryStateById,
-	listActiveSkillNameDescriptions,
 	listCrossThreadSummaries,
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessageProjectionByThreadSince,
@@ -37,6 +36,7 @@ import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
 import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
 import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
+import { listAgentSkillIndex } from "./mcp-skills";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
 import { resolveOffloadPointer } from "./offload-recovery";
 import {
@@ -1139,7 +1139,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	);
 	let activeSkills: Array<{ name: string; description: string }> = [];
 	try {
-		activeSkills = listActiveSkillNameDescriptions(params.db);
+		activeSkills = listAgentSkillIndex(params.db);
 	} catch (error) {
 		logger.debug("Active skill index query failed; rendering no skill index", {
 			error: error instanceof Error ? error.message : String(error),

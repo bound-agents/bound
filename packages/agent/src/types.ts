@@ -57,6 +57,12 @@ export interface ToolContext {
 	modelRouter?: import("@bound/llm").ModelRouter;
 	fs?: import("@bound/sandbox").IFileSystem;
 	/**
+	 * Live local MCP clients (#514): lets `skill read` / `activate` fetch an
+	 * MCP-served skill from a server connected on this host. Servers owned by a
+	 * peer are reached over the `resource_read` relay instead.
+	 */
+	mcpClients?: Map<string, import("./mcp-client").MCPClient>;
+	/**
 	 * Caps on pinned-memory creation/promotion (issue #101). When absent the
 	 * enforcement code falls back to DEFAULT_PINNED_COUNT_CAP /
 	 * DEFAULT_PINNED_SIZE_CAP, so the feature is enabled by default even on

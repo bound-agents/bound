@@ -101,6 +101,7 @@ Client configuration lives in `~/.bound/less/`:
 | --- | --- |
 | `config.js` / `config.json` | Server URL, default model, context files, sandbox policy, and shell override. The optional JS base is overlaid by writable JSON preferences. |
 | `mcp.js` / `mcp.json` | Local MCP servers, separate from the server's `mcp.json`. The optional JS base is overlaid by writable JSON preferences. |
+| `mcp-tasks.json` | State file written by `boundless`, not edited by hand. Records MCP tasks started by task-backed tool calls, including tasks detached when a server connection or `boundless` closed, so `boundless_mcp_tasks` can resume or cancel them later. |
 
 ### Context files
 

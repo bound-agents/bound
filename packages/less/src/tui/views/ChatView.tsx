@@ -333,6 +333,12 @@ export interface ChatViewProps {
 	 */
 	active?: boolean;
 	/**
+	 * True while an App-level prompt rendered above ChatView (the MCP
+	 * elicitation prompt, #525) owns the keyboard. ChatView stays visible but
+	 * its input, scroll, and search handlers ignore keystrokes. Defaults to false.
+	 */
+	inputCaptured?: boolean;
+	/**
 	 * Base resolved filesystem sandbox config (from `config.sandbox`), before any
 	 * per-thread `/sandbox` override. The status readout and the effective-config
 	 * computation start from this.
@@ -420,6 +426,7 @@ export function ChatView({
 	onBannerDismiss,
 	onSendMessage,
 	active = true,
+	inputCaptured = false,
 	sandbox = DISABLED_SANDBOX,
 	sandboxOverrides: providedSandboxOverrides,
 	sandboxAvailable = null,
@@ -1158,7 +1165,7 @@ export function ChatView({
 			const action = classifyScrollKey(input, key);
 			if (action) setViewport((v) => applyScrollAction(v, action, lines, height));
 		},
-		{ isActive: active && !inspectorOpen },
+		{ isActive: active && !inspectorOpen && !inputCaptured },
 	);
 	// Account for the rounded input frame: 2 cols of border + 2 cols of
 	// paddingX={1} + 2 cols of "❯ " prompt = 6 cols of chrome around the
@@ -1179,9 +1186,10 @@ export function ChatView({
 	// mounted it must steal focus from the chat input — ink broadcasts every
 	// keypress to all active handlers, so without this the dismiss 'x' lands in
 	// the banner AND as a literal character in the input. Both the connection/
-	// info/error banner and the slash-command error banner are dismissable.
+	// info/error banner and the slash-command error banner are dismissable. An
+	// App-level prompt (MCP elicitation) captures input the same way.
 	const overlayCapturingInput =
-		(bannerMessage != null && bannerType != null) || commandError != null;
+		inputCaptured || (bannerMessage != null && bannerType != null) || commandError != null;
 
 	/**
 	 * `/sandbox` dispatch (operator-only; reachable only from this TUI input).

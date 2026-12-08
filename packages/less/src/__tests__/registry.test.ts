@@ -568,6 +568,8 @@ describe("buildToolSet", () => {
 		};
 
 		const mockManager = {
+			getTaskRunner: () => undefined,
+			getServerStates: () => new Map(),
 			getClient: () => ({
 				callTool: async () => ({ isError: false, content: [{ type: "text", text: "ok" }] }),
 			}),
@@ -624,6 +626,8 @@ describe("buildToolSet", () => {
 	it("handles missing confirmFn gracefully for confirm-marked tools", async () => {
 		// When confirmFn is not provided, confirm-marked tools should still work
 		const mockManager = {
+			getTaskRunner: () => undefined,
+			getServerStates: () => new Map(),
 			getClient: () => ({
 				callTool: async () => ({ isError: false, content: [{ type: "text", text: "ok" }] }),
 			}),

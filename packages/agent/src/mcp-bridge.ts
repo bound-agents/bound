@@ -19,6 +19,8 @@ import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider";
 import { upsertWaiter } from "./mcp-auth/waiters";
 import type { MCPClient, McpRequestOptions } from "./mcp-client";
 import { MCP_RESOURCE_MOUNT, mcpResourcePath } from "./mcp-resource-paths";
+import { MAX_PUBLISHED_SKILLS, type PublishedSkill, toPublishedSkill } from "./mcp-skills";
+import { formatMcpTaskStatus, type McpTaskRef } from "./mcp-tasks";
 import { type EligibleHost, findEligibleHosts, routeRelayRequest } from "./relay-router";
 import { persistBinaryResource } from "./tool-result-images";
 
@@ -38,11 +40,69 @@ function mcpRequestOptionsFor(
 	return {
 		...(ctx.signal && { signal: ctx.signal }),
 		...(threadId && {
+			threadId,
 			onProgress: (update) => {
 				ctx.eventBus.emit("mcp:progress", { thread_id: threadId, server, tool, ...update });
 			},
+			// MCP Tasks state transitions (#516) ride the same live status channel.
+			onTaskStatus: (update) => {
+				ctx.eventBus.emit("mcp:progress", {
+					thread_id: threadId,
+					server,
+					tool,
+					progress: 0,
+					message: formatMcpTaskStatus(update),
+				});
+			},
 		}),
 	};
+}
+
+/** Render persisted MCP task references as one tab-separated line each. */
+export function formatMcpTaskRefs(serverName: string, refs: McpTaskRef[]): string {
+	if (refs.length === 0) return `No MCP tasks recorded for ${serverName}\n`;
+	const lines = refs.map((ref) => `${ref.taskId}\t${ref.tool}\t${ref.status}\t${ref.createdAt}`);
+	return `${["task_id\ttool\tstatus\tcreated_at", ...lines].join("\n")}\n`;
+}
+
+/**
+ * Reserved task-management flags on an MCP server command (#516):
+ * `--tasks` lists persisted references, `--task-resume <id>` waits for a
+ * task's result, `--task-cancel <id>` sends `tasks/cancel`.
+ */
+async function runMcpTaskFlag(
+	client: MCPClient,
+	serverName: string,
+	args: Record<string, string>,
+	ctx: CommandContext,
+): Promise<CommandResult | undefined> {
+	try {
+		if (args.tasks !== undefined) {
+			return {
+				stdout: formatMcpTaskRefs(serverName, client.listTaskRefs()),
+				stderr: "",
+				exitCode: 0,
+			};
+		}
+		const cancelId = args["task-cancel"];
+		if (cancelId !== undefined) {
+			await client.cancelTask(cancelId);
+			return { stdout: `Cancelled MCP task ${cancelId}\n`, stderr: "", exitCode: 0 };
+		}
+		const resumeId = args["task-resume"];
+		if (resumeId !== undefined) {
+			const tool = client.listTaskRefs().find((ref) => ref.taskId === resumeId)?.tool ?? "";
+			const result = await client.resumeTask(resumeId, mcpRequestOptionsFor(ctx, serverName, tool));
+			return {
+				stdout: result.content,
+				stderr: result.isError ? result.content : "",
+				exitCode: result.isError ? 1 : 0,
+			};
+		}
+	} catch (error) {
+		return { stdout: "", stderr: `${formatError(error)}\n`, exitCode: 1 };
+	}
+	return undefined;
 }
 
 /**
@@ -528,6 +588,9 @@ export async function generateMCPCommands(
 
 				const subcommand = args.subcommand;
 				const hasHelp = args.help !== undefined;
+
+				const taskFlagResult = await runMcpTaskFlag(currentClient, serverName, args, ctx);
+				if (taskFlagResult) return taskFlagResult;
 
 				// Help requests — both subcommand-level (subcommand + --help) and
 				// server-level (no subcommand, --help only, or subcommand="help").
@@ -1170,6 +1233,8 @@ export async function updateHostMCPInfo(
 				}>;
 				/** Server advertises `io.modelcontextprotocol/events` (SEP-3415). */
 				events?: true;
+				/** SEP-2640 skill catalog (`io.modelcontextprotocol/skills`), #514. */
+				skills?: PublishedSkill[];
 			}
 		> = {};
 
@@ -1338,6 +1403,17 @@ export async function updateHostMCPInfo(
 									: {}),
 								...(t.mimeType ? { mimeType: t.mimeType } : {}),
 							}));
+					}
+
+					// SEP-2640 skill catalog. Listing failure omits the field (like
+					// prompts/resources) rather than publishing an empty catalog.
+					if (client.supportsSkills?.()) {
+						try {
+							const skills = await client.listSkills();
+							capability.skills = skills.slice(0, MAX_PUBLISHED_SKILLS).map(toPublishedSkill);
+						} catch {
+							// leave skills unset for this server
+						}
 					}
 
 					return { serverName, capability, serverAnnotations };

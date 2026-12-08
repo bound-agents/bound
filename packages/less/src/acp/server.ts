@@ -48,9 +48,10 @@ import type { McpServerConfig } from "../config";
 import { acquireLock, releaseLock } from "../lockfile";
 import type { AppLogger } from "../logging";
 import { McpServerManager } from "../mcp/manager";
+import { defaultLessMcpAuthPath } from "../mcp/oauth";
 import { HISTORY_WINDOW_MESSAGES, performAttach } from "../session/attach";
 import { collectToolCallPairing } from "../session/tool-call-pairing";
-import { buildToolSet } from "../tools/registry";
+import { buildToolSet, keepToolSetInSync } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import { messageToSessionUpdate, promptToContent } from "./mapping";
@@ -89,6 +90,8 @@ interface SessionEntry {
 	clientToolNames: Set<string>;
 	modelId: string | null;
 	modeId: SessionModeId;
+	/** Stops keeping this session's tool handlers in sync with the MCP catalog. */
+	stopToolSync?: () => void;
 }
 
 const MODEL_CONFIG_ID = "model";
@@ -380,6 +383,22 @@ export class BoundAcpAgent {
 			contextFiles: this.opts.contextFiles,
 		});
 		const clientToolNames = new Set(toolSet.tools.map((t) => t.function.name));
+		const stopToolSync = keepToolSetInSync(
+			this.opts.mcpManager,
+			toolSet,
+			{
+				hostname: this.opts.hostname,
+				boundUrl: this.opts.client.getBaseUrl(),
+				shell: this.opts.shell,
+				sandbox: this.opts.sandbox,
+				logger: this.opts.logger,
+				contextFiles: this.opts.contextFiles,
+			},
+			(current) => {
+				clientToolNames.clear();
+				for (const tool of current.tools) clientToolNames.add(tool.function.name);
+			},
+		);
 
 		try {
 			acquireLock(this.opts.configDir, threadId, cwd);
@@ -412,6 +431,7 @@ export class BoundAcpAgent {
 			clientToolNames,
 			modelId,
 			modeId: DEFAULT_MODE_ID,
+			stopToolSync,
 		};
 		this.sessions.set(threadId, entry);
 		return entry;
@@ -490,6 +510,7 @@ export class BoundAcpAgent {
 	private async closeAndReleaseSession(threadId: string): Promise<void> {
 		const entry = this.sessions.get(threadId);
 		if (entry) {
+			entry.stopToolSync?.();
 			await entry.session.close();
 			this.sessions.delete(threadId);
 		}
@@ -618,7 +639,16 @@ export async function runAcpServer(opts: RunAcpServerOptions): Promise<void> {
 	const client = new BoundClient(opts.url);
 	client.connect();
 
-	const mcpManager = new McpServerManager(opts.logger);
+	// stdout is the JSON-RPC channel, so authorization URLs go to the log and
+	// stderr (editors surface agent stderr in their logs).
+	const mcpManager = new McpServerManager(opts.logger, {
+		authStorePath: defaultLessMcpAuthPath(opts.configDir),
+		onAuthorizationUrl: (serverName, url) => {
+			process.stderr.write(
+				`MCP server '${serverName}' needs authorization. Open this URL to continue:\n  ${url}\n`,
+			);
+		},
+	});
 
 	// Node stdio → Web Streams → ndJSON ACP stream. Per the SDK, ndJsonStream
 	// takes (output, input): writable stdout first, readable stdin second.

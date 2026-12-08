@@ -440,6 +440,28 @@ export interface Skill extends SoftDeletable {
  */
 export interface SkillResponse extends Skill {
 	is_builtin: boolean;
+	/** Operator excluded this skill from the agent's skill index (#514). */
+	disabled?: boolean;
+}
+
+/**
+ * A skill served by a connected MCP server (SEP-2640), as returned by
+ * `GET /api/skills/mcp`. `key` is the source-qualified `<server>/<name>` the
+ * agent sees and the operator toggles.
+ */
+export interface McpSkillResponse {
+	key: string;
+	server: string;
+	name: string;
+	description: string;
+	uri: string;
+	/** `verified`: files carry size + digest; `dynamic`: unlisted, unverified. */
+	mode: "verified" | "dynamic";
+	/** Site ids of the hosts connected to the serving MCP server. */
+	hosts: string[];
+	/** A snapshot was activated into the local skill store. */
+	activated: boolean;
+	disabled: boolean;
 }
 
 /**
@@ -467,11 +489,23 @@ export interface Agent extends SoftDeletable {
 
 export interface SkillFileEntry {
 	path: string;
+	/** UTF-8 text, or base64-encoded bytes when `isBinary` is true. */
 	content: string;
+	/** True for binary assets; `content` is then base64 and persists with `files.is_binary = 1`. */
+	isBinary?: boolean;
 }
 
 export interface ImportSkillOptions {
 	threadId?: string;
+	/**
+	 * Store the skill under this name instead of the frontmatter `name` — used for
+	 * source-qualified MCP skill snapshots (`<server>/<name>`, #514).
+	 */
+	name?: string;
+	/** Storage root for a new skill's files (default `/home/user/skills/<name>`). */
+	skillRoot?: string;
+	/** Extra metadata merged into `metadata_json` (e.g. upstream MCP provenance). */
+	metadata?: Record<string, unknown>;
 }
 
 export type ImportSkillResult =

@@ -4,6 +4,9 @@ import {
 	deleteSkill,
 	importSkillFromFiles,
 	isBuiltinSkillId,
+	listMcpSkillCatalog,
+	MAX_FILE_SIZE_BYTES,
+	MAX_SKILL_FILES,
 	parseFrontmatter,
 } from "@bound/agent";
 import {
@@ -11,9 +14,11 @@ import {
 	findFileIdContentByPathActive,
 	findSkillById,
 	findSkillByIdIncludingDeleted,
+	getDisabledSkillKeys,
 	getHostMetaSiteId,
 	listFileIdPathSizeByPrefixActive,
 	listSkills,
+	setSkillEnabled,
 	updateRow,
 } from "@bound/core";
 import type { Skill, SkillFileEntry } from "@bound/shared";
@@ -49,6 +54,15 @@ function descriptionTooLong(description: unknown): boolean {
 	return typeof description === "string" && description.length > MAX_SKILL_DESCRIPTION_LENGTH;
 }
 
+/** Decode a zip entry as UTF-8 text, or base64 when it is not valid UTF-8 (binary asset). */
+function toSkillFileEntry(path: string, data: Uint8Array): SkillFileEntry {
+	try {
+		return { path, content: new TextDecoder("utf-8", { fatal: true }).decode(data) };
+	} catch {
+		return { path, content: Buffer.from(data).toString("base64"), isBinary: true };
+	}
+}
+
 const DESCRIPTION_TOO_LONG_ERROR = `description must be at most ${MAX_SKILL_DESCRIPTION_LENGTH} characters`;
 
 export function createSkillsRoutes(db: Database) {
@@ -60,9 +74,11 @@ export function createSkillsRoutes(db: Database) {
 		// GET / - List all skills
 		.get("/", (c) => {
 			try {
+				const disabled = getDisabledSkillKeys(db);
 				const skills = listSkills(db).map((skill) => ({
 					...skill,
 					is_builtin: isBuiltinSkillId(skill.id),
+					disabled: disabled.has(skill.name),
 				}));
 				return c.json(skills);
 			} catch (error) {
@@ -74,6 +90,52 @@ export function createSkillsRoutes(db: Database) {
 					},
 					500,
 				);
+			}
+		})
+
+		// GET /mcp - Skills served by connected MCP servers (SEP-2640), cluster-wide
+		.get("/mcp", (c) => {
+			try {
+				const disabled = getDisabledSkillKeys(db);
+				const localNames = new Set(listSkills(db).map((s) => s.name));
+				const skills = listMcpSkillCatalog(db, getSiteId()).map((ref) => ({
+					key: ref.key,
+					server: ref.serverName,
+					name: ref.skill.name,
+					description: ref.skill.description,
+					uri: ref.skill.uri,
+					mode: ref.skill.mode,
+					hosts: ref.ownerSiteIds,
+					activated: localNames.has(ref.key),
+					disabled: disabled.has(ref.key),
+				}));
+				return c.json(skills);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to list MCP skills", details: message }, 500);
+			}
+		})
+
+		// PUT /enabled - Toggle one skill key (local name or <server>/<name>) in the agent's index
+		.put("/enabled", async (c) => {
+			let body: { key?: unknown; enabled?: unknown };
+			try {
+				body = (await c.req.json()) as { key?: unknown; enabled?: unknown };
+			} catch {
+				return c.json({ error: "Body must be JSON" }, 400);
+			}
+			if (typeof body.key !== "string" || body.key.length === 0) {
+				return c.json({ error: "key must be a non-empty string" }, 400);
+			}
+			if (typeof body.enabled !== "boolean") {
+				return c.json({ error: "enabled must be a boolean" }, 400);
+			}
+			try {
+				const disabled = setSkillEnabled(db, body.key, body.enabled, getSiteId());
+				return c.json({ key: body.key, enabled: body.enabled, disabled_skills: disabled });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to toggle skill", details: message }, 500);
 			}
 		})
 
@@ -202,25 +264,26 @@ export function createSkillsRoutes(db: Database) {
 								);
 							}
 
-							// Size validation
+							// Size validation (SEP-2640 SKILL_LIMITS); directory entries are skipped
+							const entries = Object.entries(extracted).filter(([path]) => !path.endsWith("/"));
+							if (entries.length > MAX_SKILL_FILES) {
+								return c.json({ error: `Zip contains more than ${MAX_SKILL_FILES} files` }, 400);
+							}
 							let totalSize = 0;
-							for (const data of Object.values(extracted)) {
+							for (const [, data] of entries) {
 								totalSize += data.length;
 							}
-							if (totalSize > 64 * 1024) {
+							if (totalSize > MAX_FILE_SIZE_BYTES) {
 								return c.json(
 									{
-										error: "Zip contents exceed 64KB limit",
+										error: `Zip contents exceed ${MAX_FILE_SIZE_BYTES / (1024 * 1024)} MiB limit`,
 									},
 									400,
 								);
 							}
 
-							// Convert to SkillFileEntry[]
-							files = Object.entries(extracted).map(([path, data]) => ({
-								path,
-								content: new TextDecoder().decode(data),
-							}));
+							// Convert to SkillFileEntry[]; non-UTF-8 entries are binary assets
+							files = entries.map(([path, data]) => toSkillFileEntry(path, data));
 						} catch (error) {
 							const message = error instanceof Error ? error.message : "Unknown error";
 							return c.json(

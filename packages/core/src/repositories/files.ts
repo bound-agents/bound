@@ -147,6 +147,22 @@ export function listFilePathContentByPrefixActive(
 	);
 }
 
+/** Like {@link listFilePathContentByPrefixActive} plus `is_binary`, so callers can round-trip base64 binary bodies (skill snapshots). */
+export function listFilePathContentBinaryByPrefixActive(
+	db: Database,
+	pathPattern: string,
+): Array<Pick<AgentFile, "path" | "content" | "is_binary">> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("files")
+			.select(["path", "content", "is_binary"])
+			.where("path", "like", pathPattern)
+			.where("deleted", "=", 0)
+			.$narrowType<{ is_binary: NotNull }>(),
+	);
+}
+
 /** Like {@link listFilePathContentByPrefixActive} but returns id + size instead of content — for a directory listing that shouldn't pull full file bodies. */
 export function listFileIdPathSizeByPrefixActive(
 	db: Database,

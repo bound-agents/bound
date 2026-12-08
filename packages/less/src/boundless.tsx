@@ -31,12 +31,14 @@ import { rememberLocalSession } from "./acp/session-registry";
 import { loadConfig, loadMcpConfig } from "./config";
 import { acquireLock, releaseLock } from "./lockfile";
 import { AppLogger } from "./logging";
+import { ElicitationQueue } from "./mcp/elicitation";
 import { McpServerManager } from "./mcp/manager";
+import { defaultLessMcpAuthPath } from "./mcp/oauth";
 import { performAttach } from "./session/attach";
 import { buildReexecArgv, ReexecSession } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
-import { buildToolSet } from "./tools/registry";
+import { buildToolSet, keepToolSetInSync } from "./tools/registry";
 import { SandboxOverrideStore } from "./tools/sandbox-override";
 import { resolveSandboxConfig } from "./tools/sandbox-policy";
 import { type ResolvedShell, resolveShell } from "./tools/shell";
@@ -554,7 +556,17 @@ async function main(): Promise<void> {
 		rememberLocalSession(configDir, threadId, process.cwd());
 
 		const logger = new AppLogger(configDir);
-		const mcpManager = new McpServerManager(logger);
+		// Server-initiated MCP elicitations (#525) prompt in the TUI.
+		const elicitations = new ElicitationQueue();
+		const mcpManager = new McpServerManager(logger, {
+			elicitationHandler: elicitations.handle,
+			authStorePath: defaultLessMcpAuthPath(configDir),
+			onAuthorizationUrl: (serverName, url) => {
+				process.stderr.write(
+					`MCP server '${serverName}' needs authorization. Open this URL to continue:\n  ${url}\n`,
+				);
+			},
+		});
 		const hostname = getHostname();
 
 		const attachResult = await performAttach({
@@ -571,7 +583,17 @@ async function main(): Promise<void> {
 		});
 
 		const mcpTools = mcpManager.getRunningTools();
-		const toolSet = buildToolSet({ hostname, mcpTools, boundUrl: config.url, shell, sandbox });
+		const toolSet = buildToolSet({
+			hostname,
+			mcpTools,
+			mcpManager,
+			boundUrl: config.url,
+			shell,
+			sandbox,
+		});
+		// MCP tools can change mid-session (list_changed, a completed OAuth grant);
+		// keep the dispatcher's handler map current.
+		keepToolSetInSync(mcpManager, toolSet, { hostname, boundUrl: config.url, shell, sandbox });
 
 		// Block on the shiki highlighter before render so initial message
 		// history is fully syntax-highlighted.
@@ -622,6 +644,7 @@ async function main(): Promise<void> {
 				commitHash={commitHash}
 				hostname={hostname}
 				mcpManager={mcpManager}
+				elicitations={elicitations}
 				mcpConfigs={mcpConfig.servers}
 				logger={logger}
 				initialMessages={attachResult.messages}
@@ -651,6 +674,7 @@ async function main(): Promise<void> {
 
 		// SIGTERM handler for graceful shutdown
 		process.on("SIGTERM", async () => {
+			elicitations.cancelAll();
 			await mcpManager.terminateAll();
 			releaseLock(configDir, session.activeThreadId);
 			client.disconnect();

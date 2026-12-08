@@ -46,13 +46,14 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { findClusterConfigValueByKey, listActiveSkillNameDescriptions } from "@bound/core";
+import { findClusterConfigValueByKey } from "@bound/core";
 import {
 	type ClusterModelRoles,
 	compareBytewise,
 	createLogger,
 	ROUTING_MODEL_ROLES_KEY,
 } from "@bound/shared";
+import { listAgentSkillIndex } from "../mcp-skills";
 import type { StageEntry, Vc15Tunables } from "../summary-extraction";
 import {
 	buildParentSummaryMap,
@@ -336,7 +337,7 @@ export function collectStableVolatileInputs(
 
 	let activeSkills: Array<{ name: string; description: string }> = [];
 	try {
-		activeSkills = listActiveSkillNameDescriptions(db);
+		activeSkills = listAgentSkillIndex(db);
 	} catch (error) {
 		logger.debug("Active skill index query failed; rendering no skill index", {
 			error: error instanceof Error ? error.message : String(error),

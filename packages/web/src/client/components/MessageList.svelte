@@ -23,6 +23,7 @@
 	import AuxInvokeCard from "./AuxInvokeCard.svelte";
 	import McpAppPanel from "./McpAppPanel.svelte";
 	import McpChallengeCard from "./McpChallengeCard.svelte";
+	import McpElicitationCard from "./McpElicitationCard.svelte";
 	import MessageBubble from "./MessageBubble.svelte";
 	import ModelSubstitutionNotice from "./ModelSubstitutionNotice.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
@@ -717,6 +718,7 @@
 			</div>
 		{/if}
 		<McpChallengeCard />
+		<McpElicitationCard />
 	</div>
 </div>
 

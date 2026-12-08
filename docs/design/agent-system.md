@@ -761,7 +761,7 @@ Consolidated skill management: activate, list, read, or retire.
 
 **Actions:**
 
-- `activate`: Activate a skill from the virtual filesystem. Reads `/home/user/skills/{name}/SKILL.md`, parses its YAML frontmatter, validates limits (64 KB max, 500 body lines max, 20 active skills cap), persists all files to `files` table, and upserts the skill record into `skills` table. Skill ID is a deterministic UUID derived from the name. Requires `ctx.fs` to be set.
+- `activate`: Activate a skill from the virtual filesystem. Reads `/home/user/skills/{name}/SKILL.md`, parses its YAML frontmatter, validates the SEP-2640 `SKILL_LIMITS` (at most 512 files and 16 MiB total per skill; SKILL.md bodies carry no line cap, and there is no active-skill cap), persists all files to `files` table, and upserts the skill record into `skills` table. Skill ID is a deterministic UUID derived from the name. Requires `ctx.fs` to be set. MCP-served skills (`<server>/<name>`) are fetched from their server and snapshotted under `/home/user/skills/.mcp/<server>/<name>`, a root no local skill name can overlap.
 
 - `list`: List skills with status, activation count, last-used timestamp, and description. Optional `status` filter shows `active` or `retired` only. Optional `verbose` flag adds more columns.
 

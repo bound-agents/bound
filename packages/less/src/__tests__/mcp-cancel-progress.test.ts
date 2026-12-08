@@ -72,7 +72,11 @@ async function fixture() {
 	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
 	await server.connect(serverSide);
 	await client.connect(clientSide);
-	const manager = { getClient: () => client } as unknown as McpServerManager;
+	const manager = {
+		getTaskRunner: () => undefined,
+		getServerStates: () => new Map(),
+		getClient: () => client,
+	} as unknown as McpServerManager;
 	return {
 		server,
 		manager,
@@ -158,7 +162,11 @@ describe("registry MCP handler wiring (#521)", () => {
 				return { content: [{ type: "text", text: "ok" }] };
 			},
 		};
-		const manager = { getClient: () => client } as unknown as McpServerManager;
+		const manager = {
+			getTaskRunner: () => undefined,
+			getServerStates: () => new Map(),
+			getClient: () => client,
+		} as unknown as McpServerManager;
 		const mcpTools = new Map([
 			[
 				"srv",

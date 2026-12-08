@@ -49,4 +49,5 @@ export const TOOL_NAMES = {
 	astQuery: "boundless_ast_query",
 	copy: "boundless_copy",
 	processes: "boundless_processes",
+	mcpTasks: "boundless_mcp_tasks",
 } as const;

@@ -5,6 +5,8 @@ import { proxyToolCall, type ToolNameMapping } from "../mcp/proxy";
 // Mock the MCP manager
 const createMockManager = (getClientImpl: (name: string) => any = () => null): McpServerManager => {
 	const manager = {
+		getTaskRunner: () => undefined,
+		getServerStates: () => new Map(),
 		getClient: getClientImpl,
 	} as unknown as McpServerManager;
 	return manager;
