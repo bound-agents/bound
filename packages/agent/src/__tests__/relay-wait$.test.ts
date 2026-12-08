@@ -12,7 +12,7 @@ import {
 	resetProcessingDurableWork,
 } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
-import { firstValueFrom, Subject } from "rxjs";
+import { firstValueFrom, lastValueFrom, Subject, toArray } from "rxjs";
 import type { EligibleHost } from "../relay-router";
 import { createRelayWait$, type RelayWaitParams } from "../relay-wait$";
 
@@ -545,6 +545,64 @@ describe("createRelayWait$", () => {
 		// Should get timeout message, not "not-timed-out" default
 		expect(result.content).toContain("Timeout");
 		expect(result.content).toContain("2 eligible host(s)");
+	});
+
+	it("#494: host 0 responding never fails over to host 1 or emits the timeout fallback", async () => {
+		const { params, outboxEntryId } = createHostsAndParams(3);
+		const aborted$ = new Subject<void>();
+
+		const all = lastValueFrom(
+			createRelayWait$(
+				{
+					db,
+					eventBus,
+					siteId,
+					logger: { info: () => {}, debug: () => {}, warn: () => {}, error: () => {} },
+				},
+				params,
+				aborted$,
+				{ timeoutMs: 200 },
+			).pipe(toArray()),
+		);
+
+		insertDurableResponse({
+			id: "result-host0-only",
+			kind: "result",
+			refId: outboxEntryId,
+			payload: { stdout: "host0 result", stderr: "", exit_code: 0, execution_ms: 1 },
+		});
+		eventBus.emit("relay:inbox", { ref_id: outboxEntryId });
+
+		const results = await all;
+		// Outlast host 0's timeout so a wrongly-advancing chain would have dispatched.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+
+		expect(results).toHaveLength(1);
+		expect(results[0].content).toContain("host0 result");
+		const failoverCalls = db
+			.prepare("SELECT target_site_id FROM durable_work WHERE kind = 'tool_call' AND id != ?")
+			.all(outboxEntryId);
+		expect(failoverCalls).toEqual([]);
+	});
+
+	it("#494: zero eligible hosts yields the timeout result immediately", async () => {
+		const { params } = createHostsAndParams(1);
+		const results = await lastValueFrom(
+			createRelayWait$(
+				{
+					db,
+					eventBus,
+					siteId,
+					logger: { info: () => {}, debug: () => {}, warn: () => {}, error: () => {} },
+				},
+				{ ...params, eligibleHosts: [] },
+				new Subject<void>(),
+				{ timeoutMs: 5000 },
+			).pipe(toArray()),
+		);
+		expect(results).toHaveLength(1);
+		expect(results[0].content).toContain("all 0 eligible host(s)");
+		expect(results[0].retriable).toBe(true);
 	});
 
 	describe("4D-D union-await (durable response rows)", () => {

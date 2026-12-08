@@ -25,7 +25,6 @@ import {
 import {
 	catchError,
 	concat,
-	concatMap,
 	defer,
 	EMPTY,
 	filter,
@@ -42,7 +41,7 @@ import {
 	takeUntil,
 	takeWhile,
 	tap,
-	throwIfEmpty,
+	throwError,
 	timeout,
 	timer,
 } from "rxjs";
@@ -434,207 +433,209 @@ export function createRelayStream$(
 	const pollIntervalMs = options?.pollIntervalMs ?? POLL_INTERVAL_MS;
 	const perHostTimeoutMs = options?.perHostTimeoutMs ?? 300_000;
 	const firstTokenTimeoutMs = options?.firstTokenTimeoutMs ?? 60_000;
-	const timeoutOccurred = { value: false };
 
-	return from(eligibleHosts).pipe(
-		concatMap((host, hostIndex) => {
-			const streamId = randomUUID();
-			const serializedPayload = JSON.stringify(payloadForHost(payload, host));
-			const traceContext = injectTraceContext();
-			const maxPayloadBytes = deps.maxPayloadBytes ?? 2 * 1024 * 1024;
-			const serializedBytes = new TextEncoder().encode(serializedPayload).byteLength;
-			const requestId = randomUUID();
-			const requestParts =
-				serializedBytes <= maxPayloadBytes
-					? null
-					: splitInferenceRequest(serializedPayload, requestId, maxPayloadBytes);
-			// Multi-part inference REQUESTs (payload exceeds the transport ceiling)
-			// route each part through the router (part-scoped keys) for reassembly on
-			// the receiver. Stream chunks ride back by stream_id through the consumer
-			// below.
-			let outboxEntry: { id: string };
-			if (requestParts) {
-				// One clock read for the whole part set: the receiver's envelope check
-				// requires every sibling to carry the same expires_at.
-				const partsNow = new Date();
-				const partIds = requestParts.map((part) => {
-					const routed = routeRelayRequest(deps.db, {
-						targetSiteId: host.site_id,
-						sourceSiteId: deps.siteId,
-						kind: "inference_part",
-						payload: JSON.stringify(part),
-						timeoutMs: perHostTimeoutMs,
-						refId: requestId,
-						// Verbatim #254 key: part-scoped so a redelivered part transfer dedupes.
-						idempotencyKey: `inference-part:${requestId}:${part.index}`,
-						streamId,
-						traceContext: traceContext ? JSON.stringify(traceContext) : undefined,
-						now: partsNow,
-						topologyRole: deps.topologyRole,
-					});
-					if (routed.path === "error") throw new Error(routed.reason);
-					return routed.id;
-				});
-				outboxEntry = { id: partIds[0] };
-			} else {
+	/**
+	 * One attempt against one host. Dispatch happens on subscribe (the caller
+	 * wraps this in defer()), so a host is only contacted once every earlier host
+	 * has timed out. A TimeoutError stays on the error channel: it is the only
+	 * signal that advances failover. Completion means the host succeeded.
+	 */
+	const attemptHost = (host: EligibleHost): Observable<StreamChunk> => {
+		const streamId = randomUUID();
+		const serializedPayload = JSON.stringify(payloadForHost(payload, host));
+		const traceContext = injectTraceContext();
+		const maxPayloadBytes = deps.maxPayloadBytes ?? 2 * 1024 * 1024;
+		const serializedBytes = new TextEncoder().encode(serializedPayload).byteLength;
+		const requestId = randomUUID();
+		const requestParts =
+			serializedBytes <= maxPayloadBytes
+				? null
+				: splitInferenceRequest(serializedPayload, requestId, maxPayloadBytes);
+		// Multi-part inference REQUESTs (payload exceeds the transport ceiling)
+		// route each part through the router (part-scoped keys) for reassembly on
+		// the receiver. Stream chunks ride back by stream_id through the consumer
+		// below.
+		let outboxEntry: { id: string };
+		if (requestParts) {
+			// One clock read for the whole part set: the receiver's envelope check
+			// requires every sibling to carry the same expires_at.
+			const partsNow = new Date();
+			const partIds = requestParts.map((part) => {
 				const routed = routeRelayRequest(deps.db, {
 					targetSiteId: host.site_id,
 					sourceSiteId: deps.siteId,
-					kind: "inference",
-					payload: serializedPayload,
+					kind: "inference_part",
+					payload: JSON.stringify(part),
 					timeoutMs: perHostTimeoutMs,
-					// Verbatim #254 key: inference-stream:<streamId>.
-					idempotencyKey: `inference-stream:${streamId}`,
+					refId: requestId,
+					// Verbatim #254 key: part-scoped so a redelivered part transfer dedupes.
+					idempotencyKey: `inference-part:${requestId}:${part.index}`,
 					streamId,
 					traceContext: traceContext ? JSON.stringify(traceContext) : undefined,
+					now: partsNow,
 					topologyRole: deps.topologyRole,
 				});
 				if (routed.path === "error") throw new Error(routed.reason);
-				outboxEntry = { id: routed.id };
-			}
-			const logicalRequestId = requestParts ? requestId : outboxEntry.id;
-
-			deps.logger.info("RELAY_STREAM: connecting", {
-				host: host.host_name,
-				model: payload.model,
-				streamId,
+				return routed.id;
 			});
+			outboxEntry = { id: partIds[0] };
+		} else {
+			const routed = routeRelayRequest(deps.db, {
+				targetSiteId: host.site_id,
+				sourceSiteId: deps.siteId,
+				kind: "inference",
+				payload: serializedPayload,
+				timeoutMs: perHostTimeoutMs,
+				// Verbatim #254 key: inference-stream:<streamId>.
+				idempotencyKey: `inference-stream:${streamId}`,
+				streamId,
+				traceContext: traceContext ? JSON.stringify(traceContext) : undefined,
+				topologyRole: deps.topologyRole,
+			});
+			if (routed.path === "error") throw new Error(routed.reason);
+			outboxEntry = { id: routed.id };
+		}
+		const logicalRequestId = requestParts ? requestId : outboxEntry.id;
 
-			let hostSucceeded = false;
-			const hostStartTime = Date.now();
+		deps.logger.info("RELAY_STREAM: connecting", {
+			host: host.host_name,
+			model: payload.model,
+			streamId,
+		});
 
-			const initialState: ScanOutput = {
-				buffer: new Map(),
-				nextExpectedSeq: 0,
-				gapCyclesWaited: 0,
-				streamEndSeq: null,
-				streamEndConsumed: false,
-				firstChunkReceived: false,
-				hostStartTime,
-				chunksToEmit: [],
-				settlesToRun: [],
-				activity: false,
-				traceConsumed: false,
-				done: false,
-				error: null,
-			};
+		let hostSucceeded = false;
+		const hostStartTime = Date.now();
 
-			const pollInterval$ = interval(pollIntervalMs, options?.scheduler);
-			const inboxEvents$ = fromEventBus(deps.eventBus, "relay:inbox").pipe(
-				filter((event) => (event as Record<string, unknown>).stream_id === streamId),
-			);
+		const initialState: ScanOutput = {
+			buffer: new Map(),
+			nextExpectedSeq: 0,
+			gapCyclesWaited: 0,
+			streamEndSeq: null,
+			streamEndConsumed: false,
+			firstChunkReceived: false,
+			hostStartTime,
+			chunksToEmit: [],
+			settlesToRun: [],
+			activity: false,
+			traceConsumed: false,
+			done: false,
+			error: null,
+		};
 
-			const relayEmissions$ = merge(pollInterval$, inboxEvents$).pipe(
-				scan(createStreamReducer(deps, streamId, host, relayMetadataRef), initialState),
-				takeWhile((s) => !s.done && !s.error, true),
-				tap((s) => {
-					if (s.done) hostSucceeded = true;
-					// A remote terminal (stream_end or error) means the remote's `finally`
-					// may still publish trace_data. Cancelled/timed-out streams never reach
-					// here, so they start no drain.
-					if ((s.done || s.error) && !s.traceConsumed) {
-						startLateTraceDrain(
-							deps,
-							streamId,
-							pollIntervalMs,
-							options?.lateTraceDrainMs ?? LATE_TRACE_DRAIN_MS,
-							options?.scheduler,
-						);
-					}
-				}),
-				mergeMap((s): Observable<RelayEmission> => {
-					const err = s.error;
-					const settles = s.settlesToRun;
-					if (err) {
-						// CRITICAL ORDER (claim → deliver → ack): deliver the error downstream,
-						// then settle the error row. concat() cannot do this — it advances on
-						// completion, never on error — so the error is delivered synchronously
-						// through the subscriber and the token-fenced ack runs after it returns.
-						return errorThenSettle(err, settles);
-					}
-					const emissions: RelayEmission[] = s.activity
-						? [RELAY_ACTIVITY, ...s.chunksToEmit]
-						: [...s.chunksToEmit];
-					// CRITICAL ORDER (claim → deliver → ack): emit this tick's chunks FIRST,
-					// then run each emitted row's settle in a trailing defer() — so the durable
-					// ack (or legacy markProcessed) lands only after the chunk content has been
-					// delivered downstream. A crash between emission and settle boot-resets the
-					// row → re-fold → seq-dedup (nextExpectedSeq guard) suppresses the replay.
-					return concat(
-						from(emissions),
-						defer(() => {
-							for (const settle of settles) settle();
-							return EMPTY;
-						}),
+		const pollInterval$ = interval(pollIntervalMs, options?.scheduler);
+		const inboxEvents$ = fromEventBus(deps.eventBus, "relay:inbox").pipe(
+			filter((event) => (event as Record<string, unknown>).stream_id === streamId),
+		);
+
+		const relayEmissions$ = merge(pollInterval$, inboxEvents$).pipe(
+			scan(createStreamReducer(deps, streamId, host, relayMetadataRef), initialState),
+			takeWhile((s) => !s.done && !s.error, true),
+			tap((s) => {
+				if (s.done) hostSucceeded = true;
+				// A remote terminal (stream_end or error) means the remote's `finally`
+				// may still publish trace_data. Cancelled/timed-out streams never reach
+				// here, so they start no drain.
+				if ((s.done || s.error) && !s.traceConsumed) {
+					startLateTraceDrain(
+						deps,
+						streamId,
+						pollIntervalMs,
+						options?.lateTraceDrainMs ?? LATE_TRACE_DRAIN_MS,
+						options?.scheduler,
 					);
-				}),
-				// Per-chunk inactivity clock: heartbeats (RELAY_ACTIVITY) reset this,
-				// so a live backend mid-thinking is never falsely failed over.
-				timeout({ each: perHostTimeoutMs }),
-			);
-
-			return relayEmissions$.pipe(
-				// Strip heartbeats BEFORE the first-token deadline: liveness must not
-				// satisfy progress. The deadline arms at host subscribe and is cleared
-				// by the first real model chunk; on expiry the TimeoutError below
-				// fails this host over to the next eligible one (#223).
-				filter((value): value is StreamChunk => value !== RELAY_ACTIVITY),
-				timeout({ first: firstTokenTimeoutMs }),
-				takeUntil(aborted$),
-				catchError((err) => {
-					if (err instanceof TimeoutError) {
-						deps.logger.warn("RELAY_STREAM: timeout, failing over", {
-							host: host.host_name,
-							nextHostAvailable: hostIndex + 1 < eligibleHosts.length,
-						});
-						timeoutOccurred.value = true;
+				}
+			}),
+			mergeMap((s): Observable<RelayEmission> => {
+				const err = s.error;
+				const settles = s.settlesToRun;
+				if (err) {
+					// CRITICAL ORDER (claim → deliver → ack): deliver the error downstream,
+					// then settle the error row. concat() cannot do this — it advances on
+					// completion, never on error — so the error is delivered synchronously
+					// through the subscriber and the token-fenced ack runs after it returns.
+					return errorThenSettle(err, settles);
+				}
+				const emissions: RelayEmission[] = s.activity
+					? [RELAY_ACTIVITY, ...s.chunksToEmit]
+					: [...s.chunksToEmit];
+				// CRITICAL ORDER (claim → deliver → ack): emit this tick's chunks FIRST,
+				// then run each emitted row's settle in a trailing defer() — so the durable
+				// ack (or legacy markProcessed) lands only after the chunk content has been
+				// delivered downstream. A crash between emission and settle boot-resets the
+				// row → re-fold → seq-dedup (nextExpectedSeq guard) suppresses the replay.
+				return concat(
+					from(emissions),
+					defer(() => {
+						for (const settle of settles) settle();
 						return EMPTY;
+					}),
+				);
+			}),
+			// Per-chunk inactivity clock: heartbeats (RELAY_ACTIVITY) reset this,
+			// so a live backend mid-thinking is never falsely failed over.
+			timeout({ each: perHostTimeoutMs }),
+		);
+
+		return relayEmissions$.pipe(
+			// Strip heartbeats BEFORE the first-token deadline: liveness must not
+			// satisfy progress. The deadline arms at host subscribe and is cleared
+			// by the first real model chunk; on expiry the TimeoutError fails this
+			// host over to the next eligible one (#223).
+			filter((value): value is StreamChunk => value !== RELAY_ACTIVITY),
+			timeout({ first: firstTokenTimeoutMs }),
+			finalize(() => {
+				if (!hostSucceeded) {
+					// Cancel is a directed active request — route it through the same
+					// helper as the initial dispatch. The receiving durable-work lane
+					// dispatches the cancel row like any request.
+					try {
+						routeRelayRequest(deps.db, {
+							targetSiteId: host.site_id,
+							sourceSiteId: deps.siteId,
+							kind: "cancel",
+							payload: JSON.stringify({}),
+							timeoutMs: 30_000,
+							refId: logicalRequestId,
+							traceContext: traceContext ? JSON.stringify(traceContext) : undefined,
+							topologyRole: deps.topologyRole,
+						});
+					} catch (error) {
+						deps.logger.warn("Failed to write relay cancel entry", {
+							streamId,
+							error: error instanceof Error ? error.message : String(error),
+						});
 					}
-					throw err;
-				}),
-				finalize(() => {
-					if (!hostSucceeded) {
-						// Cancel is a directed active request — route it through the same
-						// helper as the initial dispatch. The receiving durable-work lane
-						// dispatches the cancel row like any request.
-						try {
-							routeRelayRequest(deps.db, {
-								targetSiteId: host.site_id,
-								sourceSiteId: deps.siteId,
-								kind: "cancel",
-								payload: JSON.stringify({}),
-								timeoutMs: 30_000,
-								refId: logicalRequestId,
-								traceContext: traceContext ? JSON.stringify(traceContext) : undefined,
-								topologyRole: deps.topologyRole,
-							});
-						} catch (error) {
-							deps.logger.warn("Failed to write relay cancel entry", {
-								streamId,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						}
-					}
-				}),
-			);
-		}),
-		throwIfEmpty(
-			() =>
-				new Error(
-					`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`,
-				),
-		),
-		catchError((err) => {
-			if (
-				err instanceof Error &&
-				err.message?.includes("all ") &&
-				err.message?.includes("eligible host(s) timed out") &&
-				!timeoutOccurred.value &&
-				eligibleHosts.length > 0
-			) {
-				return EMPTY;
-			}
-			throw err;
-		}),
+				}
+			}),
+		);
+	};
+
+	// Fold the hosts right-to-left into one lazy chain: each host's attempt falls
+	// through to `next$` only on TimeoutError. Completion short-circuits every
+	// later host (its defer() is never subscribed) and any other error propagates
+	// untouched (#494). The seed is the all-hosts-timed-out error, so an empty
+	// host list fails immediately.
+	const exhausted$ = throwError(
+		() =>
+			new Error(`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`),
 	);
+	const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
+		(next$, host, hostIndex) =>
+			defer(() => attemptHost(host)).pipe(
+				catchError((err) => {
+					if (!(err instanceof TimeoutError)) throw err;
+					deps.logger.warn("RELAY_STREAM: timeout, failing over", {
+						host: host.host_name,
+						nextHostAvailable: hostIndex + 1 < eligibleHosts.length,
+					});
+					return next$;
+				}),
+			),
+		exhausted$,
+	);
+
+	// Abort on the OUTER chain: it tears down the live host attempt (whose
+	// finalize sends the cancel) and completes the whole stream, so an abort can
+	// never look like host completion and advance to the next host.
+	return failover$.pipe(takeUntil(aborted$));
 }

@@ -670,6 +670,103 @@ describe("createRelayStream$", () => {
 		expect(outbox.cnt).toBe(1);
 	});
 
+	it("#494: host 0 completing on stream_end never dispatches to host 1", async () => {
+		({ db } = createTestDb());
+		const eventBus = new TypedEventEmitter();
+		const aborted$ = new Subject<void>();
+		const chunks: StreamChunk[] = [];
+
+		const stream$ = createRelayStream$(
+			{ db, eventBus, siteId: "hub", logger: mockLogger },
+			payloadFixture as any,
+			[
+				eligibleHostFixture("spoke-1", "spoke-1.local"),
+				eligibleHostFixture("spoke-2", "spoke-2.local"),
+				eligibleHostFixture("spoke-3", "spoke-3.local"),
+			] as any,
+			aborted$,
+			undefined,
+			{ perHostTimeoutMs: 5000, firstTokenTimeoutMs: 5000, pollIntervalMs: 20 },
+		);
+
+		const done = lastValueFrom(stream$.pipe(tap((chunk) => chunks.push(chunk))), {
+			defaultValue: undefined,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const streamId = getStreamIdFromOutbox(db);
+
+		insertRelayInboxEntry(db, {
+			id: "entry-0",
+			sourceSiteId: "spoke-1",
+			kind: "stream_chunk",
+			streamId,
+			payload: JSON.stringify({ seq: 0, chunks: [{ type: "text_delta", text: "host0" }] }),
+		});
+		insertRelayInboxEntry(db, {
+			id: "stream-end",
+			sourceSiteId: "spoke-1",
+			kind: "stream_end",
+			streamId,
+			payload: JSON.stringify({ seq: 1, chunks: [] }),
+		});
+		eventBus.emit("relay:inbox", { stream_id: streamId, kind: "stream_chunk" as const });
+
+		await done;
+		// Give a wrongly-advancing failover time to dispatch to the next host.
+		await new Promise((resolve) => setTimeout(resolve, 100));
+
+		expect(chunks).toEqual([{ type: "text_delta", text: "host0" }]);
+		const requests = db
+			.prepare("SELECT target_site_id FROM durable_work WHERE kind IN ('inference', 'cancel')")
+			.all() as Array<{ target_site_id: string }>;
+		expect(requests.map((row) => row.target_site_id)).toEqual(["spoke-1"]);
+	});
+
+	it("#494: abort during host 0 does not advance to host 1", async () => {
+		({ db } = createTestDb());
+		const eventBus = new TypedEventEmitter();
+		const aborted$ = new Subject<void>();
+
+		const stream$ = createRelayStream$(
+			{ db, eventBus, siteId: "hub", logger: mockLogger },
+			payloadFixture as any,
+			[
+				eligibleHostFixture("spoke-1", "spoke-1.local"),
+				eligibleHostFixture("spoke-2", "spoke-2.local"),
+			] as any,
+			aborted$,
+			undefined,
+			{ perHostTimeoutMs: 5000, firstTokenTimeoutMs: 5000, pollIntervalMs: 20 },
+		);
+
+		const done = lastValueFrom(stream$, { defaultValue: undefined });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		aborted$.next();
+		await done;
+		await new Promise((resolve) => setTimeout(resolve, 50));
+
+		const rows = db
+			.prepare("SELECT kind, target_site_id FROM durable_work ORDER BY rowid")
+			.all() as Array<{ kind: string; target_site_id: string }>;
+		expect(rows).toEqual([
+			{ kind: "inference", target_site_id: "spoke-1" },
+			{ kind: "cancel", target_site_id: "spoke-1" },
+		]);
+	});
+
+	it("#494: zero eligible hosts errors immediately", async () => {
+		({ db } = createTestDb());
+		const stream$ = createRelayStream$(
+			{ db, eventBus: new TypedEventEmitter(), siteId: "hub", logger: mockLogger },
+			payloadFixture as any,
+			[],
+			new Subject<void>(),
+		);
+		await expect(lastValueFrom(stream$, { defaultValue: undefined })).rejects.toThrow(
+			"all 0 eligible host(s) timed out",
+		);
+	});
+
 	it("splits an oversized inference request into relay-safe parts", async () => {
 		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();

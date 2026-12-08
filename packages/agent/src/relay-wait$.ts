@@ -4,12 +4,8 @@ import type { Logger, TypedEventEmitter } from "@bound/shared";
 import { errorPayloadSchema, parseJsonSafe, resultPayloadSchema } from "@bound/shared";
 import {
 	catchError,
-	concat,
-	concatMap,
 	defer,
-	EMPTY,
 	filter,
-	from,
 	map,
 	merge,
 	type Observable,
@@ -121,136 +117,160 @@ export function createRelayWait$(
 	const timeoutMs = options?.timeoutMs ?? RELAY_TOOL_WAIT_TIMEOUT_MS;
 	const relayStartTime = Date.now();
 	const totalHosts = params.eligibleHosts.length;
+	const hosts = params.eligibleHosts.slice(params.currentHostIndex);
 
-	const hostObservables = from(params.eligibleHosts.slice(params.currentHostIndex)).pipe(
-		concatMap((currentHost, relativeIndex) => {
-			let currentOutboxId = params.outboxEntryId;
-
-			if (relativeIndex > 0) {
-				const toolPayload = JSON.stringify({
-					kind: "tool_call",
-					toolName: params.toolName,
-					args: params.toolInput,
-				});
-				try {
-					const routed = routeRelayRequest(deps.db, {
-						targetSiteId: currentHost.site_id,
-						sourceSiteId: deps.siteId,
-						kind: "tool_call",
-						payload: toolPayload,
-						timeoutMs,
-						// Legacy carried no key here; the minted row id is a deterministic,
-						// redelivery-stable key (R-DW5/6).
-						topologyRole: deps.topologyRole,
-					});
-					if (routed.path === "error") throw new Error(routed.reason);
-					currentOutboxId = routed.id;
-				} catch (error) {
-					deps.logger.warn("Failed to write relay outbox entry for failover host", {
-						host: currentHost.host_name,
-						error: error instanceof Error ? error.message : String(error),
-					});
-					return EMPTY;
-				}
-			}
-
-			deps.logger.info("Relay wait", {
-				tool: params.toolName,
-				host: currentHost.host_name,
+	/**
+	 * Dispatch the failover tool_call to a later host. Returns null when the
+	 * request cannot be routed, in which case the caller skips to the next host.
+	 */
+	const dispatchFailover = (currentHost: EligibleHost): string | null => {
+		const toolPayload = JSON.stringify({
+			kind: "tool_call",
+			toolName: params.toolName,
+			args: params.toolInput,
+		});
+		try {
+			const routed = routeRelayRequest(deps.db, {
+				targetSiteId: currentHost.site_id,
+				sourceSiteId: deps.siteId,
+				kind: "tool_call",
+				payload: toolPayload,
+				timeoutMs,
+				// Legacy carried no key here; the minted row id is a deterministic,
+				// redelivery-stable key (R-DW5/6).
+				topologyRole: deps.topologyRole,
 			});
+			if (routed.path === "error") throw new Error(routed.reason);
+			return routed.id;
+		} catch (error) {
+			deps.logger.warn("Failed to write relay outbox entry for failover host", {
+				host: currentHost.host_name,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return null;
+		}
+	};
 
-			// A durable response row is claimed + delivered + acked exactly once via
-			// the token fence.
-			const response$ = merge(
-				defer(() => of(readDurableResponse(deps, currentOutboxId))),
-				fromEventBus(deps.eventBus, "relay:inbox").pipe(
-					filter((event) => event.ref_id === currentOutboxId),
-					map(() => readDurableResponse(deps, currentOutboxId)),
-				),
-			).pipe(
-				filter(
-					(entry): entry is NonNullable<typeof entry> => entry !== null && entry !== undefined,
-				),
-				take(1),
-				timeout(timeoutMs),
-				tap(() => {
-					const latencyMs = Date.now() - relayStartTime;
-					if (params.currentTurnId !== null) {
-						try {
-							recordTurnRelayMetrics(
-								deps.db,
-								params.currentTurnId,
-								currentHost.host_name,
-								latencyMs,
-								deps.siteId,
-							);
-						} catch (error) {
-							deps.logger.warn("Failed to record turn relay metrics", {
-								threadId: params.threadId,
-								turnId: params.currentTurnId,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						}
-					}
-				}),
-				// CRITICAL ORDER (claim → deliver → ack): the durable row was CLAIMED in
-				// readDurableResponse but its ack (or legacy markProcessed) is deferred to
-				// entry.settle(), fired in finalize() below — which runs only AFTER take(1)
-				// has emitted the value downstream and completed. A crash between delivery
-				// and settle boot-resets the durable row to pending; the redelivered copy
-				// finds no subscriber (take(1) done) and ages out via TTL → dead_letter →
-				// prune. At-least-once with bounded residue, never silent loss.
-				map((entry) => ({ result: formatResponseText(entry), settle: entry.settle })),
-				tap({
-					next: ({ settle }) => {
-						settle();
-					},
-				}),
-				map(({ result }) => result),
-				catchError((err) => {
-					if (err instanceof TimeoutError) return EMPTY;
-					return throwError(() => err);
-				}),
-			);
+	/**
+	 * Wait on one host's response. A TimeoutError stays on the error channel and
+	 * is the only signal that advances failover; a response or an abort completes.
+	 */
+	const attemptHost = (
+		currentHost: EligibleHost,
+		currentOutboxId: string,
+	): Observable<RelayWaitResult> => {
+		deps.logger.info("Relay wait", {
+			tool: params.toolName,
+			host: currentHost.host_name,
+		});
 
-			const abort$ = aborted$.pipe(
-				take(1),
-				tap(() => {
-					// Cancel is a directed active request — route it through the same
-					// helper as the initial dispatch. The receiving durable-work lane
-					// dispatches the cancel row like any request.
+		// A durable response row is claimed + delivered + acked exactly once via
+		// the token fence.
+		const response$ = merge(
+			defer(() => of(readDurableResponse(deps, currentOutboxId))),
+			fromEventBus(deps.eventBus, "relay:inbox").pipe(
+				filter((event) => event.ref_id === currentOutboxId),
+				map(() => readDurableResponse(deps, currentOutboxId)),
+			),
+		).pipe(
+			filter((entry): entry is NonNullable<typeof entry> => entry !== null && entry !== undefined),
+			take(1),
+			timeout(timeoutMs),
+			tap(() => {
+				const latencyMs = Date.now() - relayStartTime;
+				if (params.currentTurnId !== null) {
 					try {
-						routeRelayRequest(deps.db, {
-							targetSiteId: currentHost.site_id,
-							sourceSiteId: deps.siteId,
-							kind: "cancel",
-							payload: JSON.stringify({}),
-							timeoutMs,
-							refId: currentOutboxId,
-							topologyRole: deps.topologyRole,
-						});
+						recordTurnRelayMetrics(
+							deps.db,
+							params.currentTurnId,
+							currentHost.host_name,
+							latencyMs,
+							deps.siteId,
+						);
 					} catch (error) {
-						deps.logger.warn("Failed to write relay cancel entry", {
-							refId: currentOutboxId,
+						deps.logger.warn("Failed to record turn relay metrics", {
+							threadId: params.threadId,
+							turnId: params.currentTurnId,
 							error: error instanceof Error ? error.message : String(error),
 						});
 					}
-				}),
-				map(() => ({
-					content: "Cancelled: relay request was cancelled by user",
-					retriable: false,
-				})),
-			);
+				}
+			}),
+			// CRITICAL ORDER (claim → deliver → ack): the durable row was CLAIMED in
+			// readDurableResponse but its ack (or legacy markProcessed) is deferred to
+			// entry.settle(), fired in finalize() below — which runs only AFTER take(1)
+			// has emitted the value downstream and completed. A crash between delivery
+			// and settle boot-resets the durable row to pending; the redelivered copy
+			// finds no subscriber (take(1) done) and ages out via TTL → dead_letter →
+			// prune. At-least-once with bounded residue, never silent loss.
+			map((entry) => ({ result: formatResponseText(entry), settle: entry.settle })),
+			tap({
+				next: ({ settle }) => {
+					settle();
+				},
+			}),
+			map(({ result }) => result),
+		);
 
-			return race(response$, abort$);
-		}),
+		const abort$ = aborted$.pipe(
+			take(1),
+			tap(() => {
+				// Cancel is a directed active request — route it through the same
+				// helper as the initial dispatch. The receiving durable-work lane
+				// dispatches the cancel row like any request.
+				try {
+					routeRelayRequest(deps.db, {
+						targetSiteId: currentHost.site_id,
+						sourceSiteId: deps.siteId,
+						kind: "cancel",
+						payload: JSON.stringify({}),
+						timeoutMs,
+						refId: currentOutboxId,
+						topologyRole: deps.topologyRole,
+					});
+				} catch (error) {
+					deps.logger.warn("Failed to write relay cancel entry", {
+						refId: currentOutboxId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}),
+			map(() => ({
+				content: "Cancelled: relay request was cancelled by user",
+				retriable: false,
+			})),
+		);
+
+		return race(response$, abort$);
+	};
+
+	// Fold the hosts right-to-left into one lazy chain: each host falls through
+	// to `next$` only on TimeoutError. A response (or abort) completes the chain,
+	// so later hosts are never dispatched to (#494). The seed re-raises the
+	// timeout, which the single outer catchError turns into the exhausted result.
+	const exhausted$ = throwError(() => new TimeoutError());
+	const failover$ = hosts.reduceRight<Observable<RelayWaitResult>>(
+		(next$, currentHost, relativeIndex) =>
+			defer(() => {
+				const outboxId = relativeIndex === 0 ? params.outboxEntryId : dispatchFailover(currentHost);
+				if (outboxId === null) return next$;
+				return attemptHost(currentHost, outboxId).pipe(
+					catchError((err) => {
+						if (err instanceof TimeoutError) return next$;
+						return throwError(() => err);
+					}),
+				);
+			}),
+		exhausted$,
 	);
 
-	return concat(
-		hostObservables,
-		of({
-			content: `Timeout: all ${totalHosts} eligible host(s) did not respond within ${timeoutMs}ms`,
-			retriable: true,
+	return failover$.pipe(
+		catchError((err) => {
+			if (!(err instanceof TimeoutError)) return throwError(() => err);
+			return of<RelayWaitResult>({
+				content: `Timeout: all ${totalHosts} eligible host(s) did not respond within ${timeoutMs}ms`,
+				retriable: true,
+			});
 		}),
 	);
 }
