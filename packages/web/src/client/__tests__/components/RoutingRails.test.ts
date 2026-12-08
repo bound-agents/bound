@@ -90,7 +90,7 @@ describe("RoutingRails", () => {
 	it("shows unhealthy and offline routes without failing over a healthy primary", async () => {
 		const { target } = await mount({
 			models: MODELS,
-			hostOnline: (site: string) => (site === "msi" ? false : true),
+			hostOnline: (site: string) => site !== "msi",
 		});
 		const opus = target.querySelector(".model-block[data-model='opus']");
 		expect(opus?.classList.contains("failover")).toBe(false);

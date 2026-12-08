@@ -70,7 +70,7 @@ describe("layoutRoutingRails", () => {
 	it("fails over around drained and offline routes and marks them bypassed", () => {
 		const layout = layoutRoutingRails(
 			[model("a", [route("hub:p:a", { drained: true }), route("msi:p:a"), route("mac:p:a")])],
-			{ narrow: false, hostOnline: (site) => (site === "msi" ? false : true) },
+			{ narrow: false, hostOnline: (site) => site !== "msi" },
 		);
 		const m = layout.models[0];
 		expect(m?.routes.map((r) => r.state)).toEqual(["drained", "offline", "healthy"]);

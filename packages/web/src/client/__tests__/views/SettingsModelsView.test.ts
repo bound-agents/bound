@@ -389,17 +389,24 @@ describe("SettingsModelsView fallback lists", () => {
 });
 
 describe("SettingsModelsView routing rails", () => {
-	it("renders the schematic above the controls with drained routes marked", async () => {
-		const { target } = await mount();
-		const rails = target.querySelector(".rails");
+	it("renders the schematic inside the selected model detail pane above its routes", async () => {
+		const b = structuredClone(MODELS.models[0]) as RoutingModelsResponse["models"][number];
+		b.logical_model = "beta";
+		b.display_name = "Beta";
+		const { target } = await mount({ models: [...MODELS.models, b] });
+		const detail = target.querySelector(".detail");
+		const rails = detail?.querySelector(".rails");
+		const routes = detail?.querySelector(".routes");
 		expect(rails).not.toBeNull();
-		const layout = target.querySelector(".layout");
 		expect(
-			rails && layout ? rails.compareDocumentPosition(layout) & 4 /* FOLLOWING */ : 0,
+			rails && routes ? rails.compareDocumentPosition(routes) & 4 /* FOLLOWING */ : 0,
 		).toBeTruthy();
+		// Scoped to the selected model only ("Beta" sorts first), never all models at once.
+		expect(rails?.querySelectorAll(".model-block")).toHaveLength(1);
+		expect(rails?.querySelector(".model-block")?.getAttribute("data-model")).toBe("beta");
 		expect(
-			target
-				.querySelector("[data-route='site-msi:codex:sol']")
+			rails
+				?.querySelector("[data-route='site-msi:codex:sol']")
 				?.classList.contains("state-drained"),
 		).toBe(true);
 	});
@@ -413,18 +420,57 @@ describe("SettingsModelsView routing rails", () => {
 		expect(document.activeElement).toBe(row?.querySelector('input[role="switch"]') ?? null);
 	});
 
-	it("focuses the model detail when a model station is clicked", async () => {
+	it("updates the schematic when switching models in the sidebar and focuses the heading on station click", async () => {
 		const b = structuredClone(MODELS.models[0]) as RoutingModelsResponse["models"][number];
 		b.logical_model = "beta";
 		b.display_name = "Beta";
 		const { target } = await mount({ models: [...MODELS.models, b] });
 		expect(target.querySelector(".detail-head h3")?.textContent).toBe("Beta");
+		expect(target.querySelector(".rails .model-block")?.getAttribute("data-model")).toBe("beta");
+
+		// Selecting GPT-5.6 Sol from the sidebar switches the detail pane + schematic.
+		const solItem = [...target.querySelectorAll(".model-item")].find((el) =>
+			el.textContent?.includes("GPT-5.6 Sol"),
+		);
+		click(solItem);
+		await dom?.settle();
+		expect(target.querySelector(".rails .model-block")?.getAttribute("data-model")).toBe(
+			"gpt-5.6-sol",
+		);
+
 		click(target.querySelector(".rails .model-block[data-model='gpt-5.6-sol'] .model-node"));
 		await dom?.settle();
 		const heading = target.querySelector(".detail-head h3");
 		expect(heading?.textContent).toBe("GPT-5.6 Sol");
 		expect(document.activeElement).toBe(heading);
 		expect(target.querySelector(".route-row.focused")).toBeNull();
+	});
+
+	it("filters the model list by Roles and Attention chips", async () => {
+		const healthy = structuredClone(MODELS.models[0]) as RoutingModelsResponse["models"][number];
+		healthy.logical_model = "clean-model";
+		healthy.display_name = "Clean Model";
+		healthy.stale_routes = [];
+		healthy.routes = [
+			healthy.routes[0] as RoutingModelsResponse["models"][number]["routes"][number],
+		];
+		const { target } = await mount({ models: [...MODELS.models, healthy] });
+		const names = () => [...target.querySelectorAll(".model-item .name")].map((n) => n.textContent);
+		expect(names()).toEqual(["Clean Model", "GPT-5.6 Sol"]);
+
+		const rolesBtn = [...target.querySelectorAll(".filter-chip")].find((b) =>
+			b.textContent?.startsWith("Roles"),
+		);
+		click(rolesBtn);
+		await dom?.settle();
+		expect(names()).toEqual(["GPT-5.6 Sol"]);
+
+		const attentionBtn = [...target.querySelectorAll(".filter-chip")].find((b) =>
+			b.textContent?.startsWith("Attention"),
+		);
+		click(attentionBtn);
+		await dom?.settle();
+		expect(names()).toEqual(["GPT-5.6 Sol"]);
 	});
 
 	it("marks routes on offline hosts from network state", async () => {

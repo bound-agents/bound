@@ -14,6 +14,8 @@
 		hostOnline?: (siteId: string) => boolean | undefined;
 		selectedModel?: string | null;
 		selectedRoute?: string | null;
+		/** Mounted inside a model detail pane: tighter chrome, no outer margin. */
+		embedded?: boolean;
 		onSelectModel?: (logicalModel: string) => void;
 		onSelectRoute?: (logicalModel: string, routeId: string) => void;
 	}
@@ -24,6 +26,7 @@
 		hostOnline,
 		selectedModel = null,
 		selectedRoute = null,
+		embedded = false,
 		onSelectModel,
 		onSelectRoute,
 	}: Props = $props();
@@ -88,7 +91,7 @@
 	}
 </script>
 
-<div class="rails" class:narrow>
+<div class="rails" class:narrow class:embedded>
 	<div class="compass-bar">
 		<div class="kicker">Routing Rails</div>
 		<div class="legend">
@@ -252,6 +255,17 @@
 		padding: 18px 24px 20px;
 		margin-top: 12px;
 		overflow: hidden;
+	}
+
+	.rails.embedded {
+		background: var(--paper-2);
+		padding: 12px 14px 14px;
+		margin-top: 12px;
+	}
+
+	.rails.embedded .compass-bar {
+		margin-bottom: 6px;
+		padding-bottom: 8px;
 	}
 
 	.compass-bar {

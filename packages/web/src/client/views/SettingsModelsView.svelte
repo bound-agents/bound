@@ -39,6 +39,7 @@
 	let error = $state<string | null>(null);
 	let busy = $state<string | null>(null);
 	let query = $state("");
+	let listFilter = $state<"all" | "roles" | "issues">("all");
 	let selected = $state<string | null>(null);
 	// The route focused from the Routing Rails schematic, if any.
 	let selectedRoute = $state<string | null>(null);
@@ -111,15 +112,39 @@
 	});
 
 	const labels = $derived(buildModelLabels(models));
+	const rolesByModel = $derived.by(() => {
+		const map = new Map<string, string[]>();
+		for (const [role, logical] of Object.entries(defaults?.roles ?? {})) {
+			if (!logical) continue;
+			const list = map.get(logical) ?? [];
+			list.push(role);
+			map.set(logical, list);
+		}
+		return map;
+	});
+	function hasIssue(m: ModelRoutingInfo): boolean {
+		const h = modelHealth(m);
+		if (h === "degraded" || h === "none") return true;
+		if (m.stale_routes.length > 0) return true;
+		return m.routes.some((r) => r.drained || hostOnline?.(r.site_id) === false);
+	}
 	const sorted = $derived(
 		[...models].sort((a, b) => compareLabels(a.display_name, b.display_name)),
 	);
+	const issueCount = $derived(sorted.filter((m) => hasIssue(m)).length);
+	const roleModelCount = $derived(sorted.filter((m) => rolesByModel.has(m.logical_model)).length);
 	const filtered = $derived.by(() => {
 		const q = query.trim().toLowerCase();
-		if (!q) return sorted;
-		return sorted.filter(
-			(m) => m.display_name.toLowerCase().includes(q) || m.logical_model.toLowerCase().includes(q),
-		);
+		return sorted.filter((m) => {
+			if (listFilter === "roles" && !rolesByModel.has(m.logical_model)) return false;
+			if (listFilter === "issues" && !hasIssue(m)) return false;
+			if (!q) return true;
+			return (
+				m.display_name.toLowerCase().includes(q) ||
+				m.logical_model.toLowerCase().includes(q) ||
+				(rolesByModel.get(m.logical_model) ?? []).some((r) => r.toLowerCase().includes(q))
+			);
+		});
 	});
 	const current = $derived(models.find((m) => m.logical_model === selected) ?? null);
 
@@ -421,7 +446,9 @@
 	<SectionHeader
 		compact={embedded}
 		title={embedded ? "Model routing" : "Models"}
-		subtitle="Route order, availability, and fallback models"
+		subtitle={loading
+			? "Route order, availability, and fallback models"
+			: `${models.length} model${models.length === 1 ? "" : "s"}${issueCount > 0 ? ` · ${issueCount} with drained or degraded routes` : ""}`}
 	/>
 
 	{#if loading}
@@ -432,26 +459,48 @@
 		{#if error}
 			<p class="error" role="alert">{error}</p>
 		{/if}
-		<RoutingRails
-			{models}
-			routeLabel={(id) => labels.routeLabel(id)}
-			{hostOnline}
-			selectedModel={selected}
-			{selectedRoute}
-			onSelectModel={(id) => void selectModel(id)}
-			onSelectRoute={(id, route) => void selectRoute(id, route)}
-		/>
 		<div class="layout">
 			<aside class="list">
 				<input
 					class="search"
 					type="search"
-					placeholder="Search models"
+					placeholder="Search models or roles"
 					aria-label="Search models"
 					bind:value={query}
 				/>
+				<div class="list-filters" role="group" aria-label="Filter models">
+					<button
+						type="button"
+						class="filter-chip"
+						class:active={listFilter === "all"}
+						onclick={() => {
+							listFilter = "all";
+						}}>All ({sorted.length})</button
+					>
+					{#if roleModelCount > 0}
+						<button
+							type="button"
+							class="filter-chip"
+							class:active={listFilter === "roles"}
+							onclick={() => {
+								listFilter = "roles";
+							}}>Roles ({roleModelCount})</button
+						>
+					{/if}
+					{#if issueCount > 0}
+						<button
+							type="button"
+							class="filter-chip"
+							class:active={listFilter === "issues"}
+							onclick={() => {
+								listFilter = "issues";
+							}}>Attention ({issueCount})</button
+						>
+					{/if}
+				</div>
 				<ul class="model-list" aria-label="Models">
 					{#each filtered as m (m.logical_model)}
+						{@const assignedRoles = rolesByModel.get(m.logical_model) ?? []}
 						<li>
 							<button
 								type="button"
@@ -470,7 +519,10 @@
 										m,
 									) === 1
 										? ""
-										: "s"}</span
+										: "s"}{#if assignedRoles.length > 0}<span class="item-roles">
+											{#each assignedRoles as role (role)}<span class="role-pill">{role}</span
+												>{/each}</span
+										>{/if}</span
 								>
 							</button>
 						</li>
@@ -484,11 +536,30 @@
 			<section class="detail" aria-label="Model detail">
 				{#if current}
 					{@const m = current}
+					{@const currentRoles = rolesByModel.get(m.logical_model) ?? []}
 					<header class="detail-head">
 						<ModelHealthDot state={modelHealth(m)} />
 						<h3 tabindex="-1" bind:this={detailHeading}>{m.display_name}</h3>
+						<span class="detail-id mono">{m.logical_model}</span>
+						{#if currentRoles.length > 0}
+							<span class="detail-roles">
+								{#each currentRoles as role (role)}
+									<span class="role-pill">{role}</span>
+								{/each}
+							</span>
+						{/if}
 					</header>
 
+					<RoutingRails
+						embedded
+						models={[m]}
+						routeLabel={(id) => labels.routeLabel(id)}
+						{hostOnline}
+						selectedModel={selected}
+						{selectedRoute}
+						onSelectModel={(id) => void selectModel(id)}
+						onSelectRoute={(id, route) => void selectRoute(id, route)}
+					/>
 					<div class="kicker">
 						Route order
 						<span class="order-mode"
@@ -634,108 +705,118 @@
 
 		{#if defaults}
 			<section class="roles" aria-label="Roles and aliases">
-				<h3>Roles &amp; aliases</h3>
-				<p class="muted">
-					Reusable names for models. Agents and tasks can reference a role or alias instead of a
-					specific model.
-				</p>
-				{#if attention.length > 0}
-					<div class="attention" role="status">
-						<strong>Needs attention</strong>
-						<ul>
-							{#each attention as item (item)}<li>{item}</li>{/each}
-						</ul>
+				<div class="defaults-grid">
+					<div class="defaults-col">
+						<h3>Roles &amp; aliases</h3>
+						<p class="muted">
+							Reusable names for models. Agents and tasks can reference a role or alias instead of a
+							specific model.
+						</p>
+						{#if attention.length > 0}
+							<div class="attention" role="status">
+								<strong>Needs attention</strong>
+								<ul>
+									{#each attention as item (item)}<li>{item}</li>{/each}
+								</ul>
+							</div>
+						{/if}
+						<div class="role-grid">
+							{#each roles as r, i (r.key)}
+								<div class="role-row">
+									{#if (RESERVED_ROLES as readonly string[]).includes(r.name) && i < RESERVED_ROLES.length}
+										<span class="role-name">{r.name}</span>
+									{:else}
+										<input
+											class="role-name-input"
+											aria-label="Alias name"
+											placeholder="alias name"
+											bind:value={r.name}
+										/>
+									{/if}
+									<select aria-label="Model for {r.name || 'alias'}" bind:value={r.model}>
+										<option value="">Not set</option>
+										{#if r.model && !knownModels.has(r.model)}
+											<option value={r.model} disabled>⚠ {r.model} (unavailable)</option>
+										{/if}
+										{#each sorted as x (x.logical_model)}
+											<option value={x.logical_model}>{x.display_name}</option>
+										{/each}
+									</select>
+									{#if r.model && !knownModels.has(r.model)}
+										<button
+											type="button"
+											class="link"
+											aria-label="Clear {r.name || 'alias'}"
+											onclick={() => clearRole(i)}>Clear</button
+										>
+									{/if}
+									{#if i >= RESERVED_ROLES.length}
+										<button
+											type="button"
+											class="link"
+											aria-label="Remove alias"
+											onclick={() => removeAlias(i)}>Remove</button
+										>
+									{/if}
+								</div>
+							{/each}
+						</div>
+						<div class="role-actions">
+							<Btn size="sm" onclick={addAlias}>Add alias</Btn>
+							<Btn size="sm" disabled={busy !== null} onclick={() => void saveRoles()}>Save</Btn>
+							{#if rolesSaved}<span class="ok">Saved</span>{/if}
+							{#if rolesError}<span class="error" role="alert">{rolesError}</span>{/if}
+						</div>
 					</div>
-				{/if}
-				<div class="role-grid">
-					{#each roles as r, i (r.key)}
-						<div class="role-row">
-							{#if (RESERVED_ROLES as readonly string[]).includes(r.name) && i < RESERVED_ROLES.length}
-								<span class="role-name">{r.name}</span>
-							{:else}
-								<input
-									class="role-name-input"
-									aria-label="Alias name"
-									placeholder="alias name"
-									bind:value={r.name}
-								/>
-							{/if}
-							<select aria-label="Model for {r.name || 'alias'}" bind:value={r.model}>
-								<option value="">Not set</option>
-								{#if r.model && !knownModels.has(r.model)}
-									<option value={r.model} disabled>⚠ {r.model} (unavailable)</option>
-								{/if}
-								{#each sorted as x (x.logical_model)}
+					<div class="defaults-col">
+						<h3>Cluster fallback list</h3>
+						<p class="muted">
+							Ordered fallback models used when a model's policy is set to Cluster default.
+						</p>
+						<div class="cd-row">
+							<span class="cd-label">Fallback order</span>
+							<ul class="chips" aria-label="Cluster fallback list">
+								{#each cdList as fb, i (fb)}
+									<li class="chip">
+										<ModelHealthDot state={fallbackHealth(fb)} title={fallbackHealthTitle(fb)} />
+										{displayFor(fb)}
+										<button
+											type="button"
+											aria-label="Move {displayFor(fb)} up in cluster fallback list"
+											disabled={i === 0 || busy !== null}
+											onclick={() => moveDefaultFallback(i, -1)}>↑</button
+										>
+										<button
+											type="button"
+											aria-label="Move {displayFor(fb)} down in cluster fallback list"
+											disabled={i === cdList.length - 1 || busy !== null}
+											onclick={() => moveDefaultFallback(i, 1)}>↓</button
+										>
+										<button
+											type="button"
+											aria-label="Remove {displayFor(fb)} from cluster fallback list"
+											disabled={busy !== null}
+											onclick={() => setDefaultFallbacks(cdList.filter((x) => x !== fb))}>×</button
+										>
+									</li>
+								{/each}
+							</ul>
+							<select
+								aria-label="Add cluster fallback model"
+								value=""
+								disabled={busy !== null}
+								onchange={(e) => {
+									const v = (e.currentTarget as HTMLSelectElement).value;
+									if (v && !cdList.includes(v)) setDefaultFallbacks([...cdList, v]);
+								}}
+							>
+								<option value="">Add a model…</option>
+								{#each fallbackCandidates(cdList) as x (x.logical_model)}
 									<option value={x.logical_model}>{x.display_name}</option>
 								{/each}
 							</select>
-							{#if r.model && !knownModels.has(r.model)}
-								<button
-									type="button"
-									class="link"
-									aria-label="Clear {r.name || 'alias'}"
-									onclick={() => clearRole(i)}>Clear</button
-								>
-							{/if}
-							{#if i >= RESERVED_ROLES.length}
-								<button
-									type="button"
-									class="link"
-									aria-label="Remove alias"
-									onclick={() => removeAlias(i)}>Remove</button
-								>
-							{/if}
 						</div>
-					{/each}
-				</div>
-				<div class="role-actions">
-					<Btn size="sm" onclick={addAlias}>Add alias</Btn>
-					<Btn size="sm" disabled={busy !== null} onclick={() => void saveRoles()}>Save</Btn>
-					{#if rolesSaved}<span class="ok">Saved</span>{/if}
-					{#if rolesError}<span class="error" role="alert">{rolesError}</span>{/if}
-				</div>
-				<div class="cd-row">
-					<span class="cd-label">Cluster fallback list</span>
-					<ul class="chips" aria-label="Cluster fallback list">
-						{#each cdList as fb, i (fb)}
-							<li class="chip">
-								<ModelHealthDot state={fallbackHealth(fb)} title={fallbackHealthTitle(fb)} />
-								{displayFor(fb)}
-								<button
-									type="button"
-									aria-label="Move {displayFor(fb)} up in cluster fallback list"
-									disabled={i === 0 || busy !== null}
-									onclick={() => moveDefaultFallback(i, -1)}>↑</button
-								>
-								<button
-									type="button"
-									aria-label="Move {displayFor(fb)} down in cluster fallback list"
-									disabled={i === cdList.length - 1 || busy !== null}
-									onclick={() => moveDefaultFallback(i, 1)}>↓</button
-								>
-								<button
-									type="button"
-									aria-label="Remove {displayFor(fb)} from cluster fallback list"
-									disabled={busy !== null}
-									onclick={() => setDefaultFallbacks(cdList.filter((x) => x !== fb))}>×</button
-								>
-							</li>
-						{/each}
-					</ul>
-					<select
-						aria-label="Add cluster fallback model"
-						value=""
-						disabled={busy !== null}
-						onchange={(e) => {
-							const v = (e.currentTarget as HTMLSelectElement).value;
-							if (v && !cdList.includes(v)) setDefaultFallbacks([...cdList, v]);
-						}}
-					>
-						<option value="">Add a model…</option>
-						{#each fallbackCandidates(cdList) as x (x.logical_model)}
-							<option value={x.logical_model}>{x.display_name}</option>
-						{/each}
-					</select>
+					</div>
 				</div>
 			</section>
 		{/if}
@@ -788,6 +869,29 @@
 		border: 1px solid var(--rule-soft);
 		padding: 8px;
 	}
+	.list-filters {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+	}
+	.filter-chip {
+		padding: 2px 7px;
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--ink-3);
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		cursor: pointer;
+	}
+	.filter-chip:hover {
+		border-color: var(--ink);
+		color: var(--ink);
+	}
+	.filter-chip.active {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--paper);
+	}
 	.search {
 		padding: 6px 8px;
 		border: 1px solid var(--rule-soft);
@@ -799,7 +903,7 @@
 		list-style: none;
 		margin: 0;
 		padding: 0;
-		max-height: 60vh;
+		max-height: 62vh;
 		overflow-y: auto;
 	}
 	.model-item {
@@ -828,19 +932,44 @@
 		grid-column: 2;
 		font-size: 11px;
 		color: var(--ink-4);
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 4px;
+	}
+	.item-roles,
+	.detail-roles {
+		display: inline-flex;
+		flex-wrap: wrap;
+		gap: 4px;
+	}
+	.role-pill {
+		padding: 0 5px;
+		font-family: var(--font-mono);
+		font-size: 10px;
+		letter-spacing: 0.04em;
+		color: var(--ink-2);
+		border: 1px solid var(--rule-soft);
+		background: var(--paper-2);
 	}
 	.detail {
 		border: 1px solid var(--rule-soft);
-		padding: 12px 16px;
+		padding: 14px 16px;
+		min-width: 0;
 	}
 	.detail-head {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 10px;
+		gap: 8px 10px;
 	}
 	.detail-head h3 {
 		margin: 0;
 		font-family: var(--font-display);
+	}
+	.detail-id {
+		font-size: 11.5px;
+		color: var(--ink-3);
 	}
 	.kicker {
 		margin: 16px 0 6px;
@@ -944,7 +1073,21 @@
 	.roles {
 		margin-top: 24px;
 		border-top: 1px solid var(--rule-soft);
-		padding-top: 12px;
+		padding-top: 16px;
+	}
+	.defaults-grid {
+		display: grid;
+		grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+		gap: 20px 28px;
+		align-items: start;
+	}
+	.defaults-col h3 {
+		margin: 0 0 4px;
+		font-family: var(--font-display);
+		font-size: 15px;
+	}
+	.defaults-col > .muted {
+		margin: 0 0 10px;
 	}
 	.role-grid {
 		display: flex;
@@ -954,7 +1097,7 @@
 	}
 	.role-row {
 		display: grid;
-		grid-template-columns: 160px minmax(0, 280px) auto;
+		grid-template-columns: 140px minmax(0, 260px) auto;
 		gap: 8px;
 		align-items: center;
 	}
@@ -969,8 +1112,10 @@
 	}
 	.cd-row {
 		display: flex;
-		gap: 10px;
-		margin-top: 12px;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 8px;
+		margin-top: 8px;
 		font-size: var(--text-sm);
 	}
 	.cd-label {
@@ -1003,7 +1148,8 @@
 		}
 	}
 	@media (max-width: 760px) {
-		.layout {
+		.layout,
+		.defaults-grid {
 			grid-template-columns: 1fr;
 		}
 		.route-row {

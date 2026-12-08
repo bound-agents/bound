@@ -76,16 +76,17 @@ session uses a pre-shared key. Key material is never shown.
 
 ### Model routing
 
-Shows a **Model routing** rails schematic and a searchable list of logical models with each
-model's route count, host count, and health status: healthy when a preferred route is active,
-degraded when serving through a fallback or backing off, and unavailable or unknown when no active
-route reports health.
+Shows a searchable list of logical models (filterable by assigned roles or routes needing attention)
+with each model's route count, host count, role badges, and health status: healthy when a preferred
+route is active, degraded when serving through a fallback or backing off, and unavailable or unknown
+when no active route reports health.
 
-Selecting a model opens its routes in preference order as `provider:model on host`, with automatic
-health status, reorder controls, and an **Enabled** toggle to drain a route. The **Fallback policy**
-selector sets how the model handles refusals: **Cluster default**, **Custom list**, or
-**Never fall back**. **Roles & aliases** maps the built-in `default`, `heavy`, and `fast` roles and
-custom alias names to cluster models. **OAuth providers** lists every declared `github-copilot` and
+Selecting a model opens its **Routing Rails** schematic alongside its routes in preference order as
+`provider:model on host`, with automatic health status, reorder controls, and an **Enabled** toggle
+to drain a route. The **Fallback policy** selector sets how the model handles refusals: **Cluster
+default**, **Custom list**, or **Never fall back**. **Roles & aliases** and the **Cluster fallback
+list** map the built-in `default`, `heavy`, and `fast` roles, custom alias names, and default
+fallbacks to cluster models. **OAuth providers** lists every declared `github-copilot` and
 `chatgpt-oauth` backend across the cluster with sign-in and re-authentication controls.
 
 Route health is reported by the host that serves each route and is display-only. Route order,
