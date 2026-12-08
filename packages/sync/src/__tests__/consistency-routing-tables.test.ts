@@ -251,4 +251,30 @@ describe("routing tables in the consistency exchange (#437)", () => {
 		expect(frames.length).toBe(CONSISTENCY_TABLES.length);
 		expect(result).toMatchObject({ backfilled: 0, requested: 0, pulled: 0, tables: 0 });
 	});
+
+	it("backfill repairs a spoke stuck on a pending mcp_auth_challenges row the hub resolved", async () => {
+		const insertChallenge = (db: Db, status: string, modifiedAt: string) =>
+			db.run(
+				`INSERT INTO mcp_auth_challenges (id, server_name, owning_site_id, server_url, scope_demand, granted_scopes, resource_metadata_hint, client_id, status, failure_reason, deleted, modified_at)
+				 VALUES ('challenge-1', 'mcp-voting', 'hub-site', 'https://example.test/mcp', '[]', '[]', NULL, NULL, ?, NULL, 0, ?)`,
+				[status, modifiedAt],
+			);
+		insertChallenge(spokeDb, "pending", BASE);
+		insertChallenge(hubDb, "resolved", "2026-02-01T00:00:00.000Z");
+
+		const { result, frames } = await runBackfill();
+		const rowFrames = frames.filter((frame) => frame.digest_match !== true);
+		expect(rowFrames.map((frame) => frame.table)).toEqual(["mcp_auth_challenges"]);
+		expect(result).toMatchObject({ backfilled: 0, requested: 1 });
+
+		await until(
+			"hub-resolved challenge pulled",
+			() =>
+				value(
+					spokeDb,
+					"SELECT status AS v FROM mcp_auth_challenges WHERE id = ?",
+					"challenge-1",
+				) === "resolved",
+		);
+	});
 });

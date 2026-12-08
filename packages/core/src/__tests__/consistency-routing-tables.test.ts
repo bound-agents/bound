@@ -7,6 +7,7 @@ import {
 	computeTableStateDigest,
 	getBackfillableEntriesSorted,
 	getBucketScopePage,
+	mergeDiffEntries,
 	mismatchedBuckets,
 } from "../consistency";
 import { bucketSqlExpression, computePkBucket } from "../row-buckets";
@@ -95,6 +96,7 @@ describe("routing tables in CONSISTENCY_TABLES (#437)", () => {
 			"route_drains",
 			"model_aliases",
 			"credentials",
+			"mcp_auth_challenges",
 		]);
 	});
 
@@ -201,4 +203,64 @@ describe("routing tables in CONSISTENCY_TABLES (#437)", () => {
 			});
 		});
 	}
+});
+
+describe("mcp_auth_challenges in CONSISTENCY_TABLES", () => {
+	const table = "mcp_auth_challenges" as SyncedTableName;
+
+	function insertChallenge(db: Database, id: string, status: string, modifiedAt = MODIFIED): void {
+		db.run(
+			`INSERT INTO mcp_auth_challenges (id, server_name, owning_site_id, server_url, scope_demand, granted_scopes, resource_metadata_hint, client_id, status, failure_reason, deleted, modified_at)
+			 VALUES (?, 'mcp-voting', 'hub-site', 'https://example.test/mcp', '[]', '[]', NULL, NULL, ?, NULL, 0, ?)`,
+			[id, status, modifiedAt],
+		);
+	}
+
+	it("is appended last, after credentials", () => {
+		expect(CONSISTENCY_TABLES.at(-1)).toBe("mcp_auth_challenges");
+		expect(CONSISTENCY_TABLES.at(-2)).toBe("credentials");
+	});
+
+	it("has a digest bucket index and bucket-digest invalidation triggers", () => {
+		expect(getPkColumn(table)).toBe("id");
+		const db = freshDb();
+		const index = db
+			.query("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")
+			.get("idx_mcp_auth_challenges_digest_bucket") as { sql: string } | null;
+		expect(index?.sql).toContain("id");
+		const triggers = (
+			db
+				.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?")
+				.all(table) as Array<{ name: string }>
+		).map((row) => row.name);
+		for (const op of ["insert", "update", "delete"]) {
+			expect(triggers).toContain(`rsh_inv_mcp_auth_challenges_${op}`);
+			expect(triggers).toContain(`tbd_inv_mcp_auth_challenges_${op}`);
+		}
+	});
+
+	it("detects a stale pending row against a newer resolved row", () => {
+		const spoke = freshDb();
+		const hub = freshDb();
+		insertChallenge(spoke, "challenge-1", "pending");
+		insertChallenge(hub, "challenge-1", "resolved", "2026-02-01T00:00:00.000Z");
+
+		expect(computeTableStateDigest(spoke, table).digest).not.toBe(
+			computeTableStateDigest(hub, table).digest,
+		);
+		expect(
+			mismatchedBuckets(
+				computeTableBucketDigests(spoke, table).digests,
+				computeTableBucketDigests(hub, table).digests,
+			),
+		).toEqual([computePkBucket("challenge-1")]);
+
+		const diff = mergeDiffEntries(
+			getBackfillableEntriesSorted(spoke, table),
+			getBackfillableEntriesSorted(hub, table),
+		);
+		expect(diff.remoteNewerMismatch).toEqual(["challenge-1"]);
+		expect(diff.localNewerMismatch).toEqual([]);
+		expect(diff.matching).toBe(0);
+	});
 });

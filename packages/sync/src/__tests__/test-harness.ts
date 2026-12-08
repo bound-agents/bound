@@ -460,6 +460,21 @@ const FULL_SCHEMA = `
 		modified_at        TEXT NOT NULL,
 		deleted            INTEGER NOT NULL DEFAULT 0
 	) STRICT;
+
+	CREATE TABLE mcp_auth_challenges (
+		id                     TEXT PRIMARY KEY,
+		server_name            TEXT NOT NULL,
+		owning_site_id         TEXT NOT NULL,
+		server_url             TEXT NOT NULL,
+		scope_demand           TEXT NOT NULL,
+		granted_scopes         TEXT NOT NULL,
+		resource_metadata_hint TEXT,
+		client_id              TEXT,
+		status                 TEXT NOT NULL,
+		failure_reason         TEXT,
+		deleted                INTEGER NOT NULL DEFAULT 0,
+		modified_at            TEXT NOT NULL
+	) STRICT;
 `;
 
 export interface WsTestCluster {

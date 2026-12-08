@@ -65,6 +65,9 @@ export const CONSISTENCY_TABLES: readonly SyncedTableName[] = [
 	"model_aliases",
 	// R-CS28: appended last so every earlier table index stays invariant.
 	"credentials",
+	// Appended last for the same reason: a spoke that misses a live `resolved`
+	// update must still converge through backfill.
+	"mcp_auth_challenges",
 ];
 
 /** Primary key column per synced table. Defaults to "id" for all others. */
