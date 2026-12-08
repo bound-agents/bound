@@ -136,20 +136,6 @@ function materializeClusterRemoteMcpServer(
 }
 
 /**
- * Whether a cluster server authenticates with the replicated OAuth grant: an
- * explicit `auth: oauth`, or an auto-discovered OAuth server (no static
- * headers) whose `mcp:<name>:oauth` row is live. Such a server cannot get a
- * token before the credential service exists, so connecting it early only
- * produces a 401 and a bogus pending challenge.
- */
-function usesClusterOAuth(db: Database, server: ClusterRemoteMcpServer): boolean {
-	if (server.auth?.type === "oauth") return true;
-	if (server.headers_credential_id) return false;
-	const grant = findCredentialById(db, clusterRemoteMcpOAuthCredentialId(server.name));
-	return grant !== null && grant.deleted === 0 && grant.status === "active";
-}
-
-/**
  * Merge local `mcp.json` with live cluster-registered remote MCP servers.
  * Returns null only when neither source declares a server and `mcp.json` is
  * absent, matching the shape callers already treat as "no MCP config".
@@ -183,10 +169,14 @@ export function resolveEffectiveMcpConfig(
 			);
 			continue;
 		}
-		if (!credentials && usesClusterOAuth(appContext.db, server)) {
-			logOnce(options.logOnce, `${server.name}:oauth:unavailable`, () =>
-				appContext.logger.warn(
-					"[mcp] deferring cluster OAuth MCP server until the credential store is ready",
+		// Every cluster server either reads a static-header/client-secret credential
+		// or rides ClusterAwareMcpTokenStore for automatic OAuth discovery (which
+		// calls credentialService on connect). Defer all of them until Phase 5
+		// constructs CredentialService so Phase 2 never hits a transient store error.
+		if (!credentials) {
+			logOnce(options.logOnce, `${server.name}:credentials:unavailable`, () =>
+				appContext.logger.debug(
+					"[mcp] deferring cluster MCP server until the credential store is ready",
 					{ server: server.name },
 				),
 			);

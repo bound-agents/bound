@@ -244,6 +244,11 @@ async function bootNode(
 		"mcp",
 		() => initMcp(appContext, provideMcpAuth, currentMcpConfig),
 	);
+	// Drop any server that failed to connect at boot from `currentMcpConfig` so
+	// subsequent reloads retry it instead of treating it as already applied.
+	currentMcpConfig = {
+		servers: currentMcpConfig.servers.filter((s) => mcpClientsMap.has(s.name)),
+	};
 	// Reads the live map at teardown, so clients added by a SIGHUP reload or a
 	// resolved OAuth grant are disconnected too.
 	stack.defer(async () => {

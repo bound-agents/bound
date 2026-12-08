@@ -36,7 +36,7 @@ function ctx(
 	return {
 		db,
 		optionalConfig: (local ? { mcp: { ok: true, value: { servers: local } } } : {}) as never,
-		logger: { info: mk("info"), warn: mk("warn"), error: mk("error"), debug: () => {} },
+		logger: { info: mk("info"), warn: mk("warn"), error: mk("error"), debug: mk("debug") },
 	};
 }
 
@@ -134,12 +134,12 @@ describe("resolveEffectiveMcpConfig (#492)", () => {
 
 	it("reflects deletes on the next resolution", () => {
 		upsertClusterRemoteMcpServer(db, { name: "r", transport: "http", url: "https://r.test" }, SITE);
-		expect(resolveEffectiveMcpConfig(ctx(null), null).servers).toHaveLength(1);
+		expect(resolveEffectiveMcpConfig(ctx(null), reader({})).servers).toHaveLength(1);
 		deleteClusterRemoteMcpServer(db, "r", SITE);
-		expect(resolveEffectiveMcpConfig(ctx(null), null).servers).toHaveLength(0);
+		expect(resolveEffectiveMcpConfig(ctx(null), reader({})).servers).toHaveLength(0);
 	});
 
-	it("defers cluster OAuth servers (explicit or auto-discovered with a live grant) until credentials exist", () => {
+	it("defers all cluster servers until the credential store exists, while keeping local mcp.json servers", () => {
 		upsertClusterRemoteMcpServer(
 			db,
 			{ name: "openrouter", transport: "http", url: "https://o.test", auth: { type: "oauth" } },
@@ -159,27 +159,20 @@ describe("resolveEffectiveMcpConfig (#492)", () => {
 
 		const skipped = new Set<string>();
 		const logOnce = new Set<string>();
-		const booting = resolveEffectiveMcpConfig(ctx(null), null, { skipped, logOnce });
-		expect(booting.servers.map((s) => s.name)).toEqual(["plain"]);
-		expect([...skipped].sort()).toEqual(["openrouter", "sentry"]);
-		resolveEffectiveMcpConfig(ctx(null), null, { logOnce });
-		expect(logs.filter((l) => l.msg.includes("deferring cluster OAuth")).length).toBe(2);
+		const local = ctx([{ name: "pdf", transport: "stdio", command: "pdf-mcp" }]);
+		const booting = resolveEffectiveMcpConfig(local, null, { skipped, logOnce });
+		expect(booting.servers.map((s) => s.name)).toEqual(["pdf"]);
+		expect([...skipped].sort()).toEqual(["openrouter", "plain", "sentry"]);
+		resolveEffectiveMcpConfig(local, null, { logOnce });
+		expect(logs.filter((l) => l.msg.includes("deferring cluster MCP server")).length).toBe(3);
 
-		const ready = resolveEffectiveMcpConfig(ctx(null), reader({}));
-		expect(ready.servers.map((s) => s.name).sort()).toEqual(["openrouter", "plain", "sentry"]);
-	});
-
-	it("still connects an unauthenticated cluster server with no oauth grant before credentials exist", () => {
-		upsertClusterRemoteMcpServer(
-			db,
-			{ name: "plain", transport: "http", url: "https://plain.test" },
-			SITE,
-		);
-		insertOAuthGrant("plain", "revoked");
-		const skipped = new Set<string>();
-		const cfg = resolveEffectiveMcpConfig(ctx(null), null, { skipped });
-		expect(cfg.servers.map((s) => s.name)).toEqual(["plain"]);
-		expect(skipped.size).toBe(0);
+		const ready = resolveEffectiveMcpConfig(local, reader({}));
+		expect(ready.servers.map((s) => s.name).sort()).toEqual([
+			"openrouter",
+			"pdf",
+			"plain",
+			"sentry",
+		]);
 	});
 });
 
@@ -255,11 +248,11 @@ describe("subscribeMcpConfigSources (live reload trigger)", () => {
 		const bus = new TypedEventEmitter();
 		setChangelogEventBus(bus);
 		try {
-			let current = resolveEffectiveMcpConfig(ctx(null), null);
+			let current = resolveEffectiveMcpConfig(ctx(null), reader({}));
 			const applied: string[][] = [];
 			const queue = createSerializedReloadQueue(
 				async () => {
-					const next = resolveEffectiveMcpConfig(ctx(null), null);
+					const next = resolveEffectiveMcpConfig(ctx(null), reader({}));
 					if (JSON.stringify(next) === JSON.stringify(current)) return;
 					current = next;
 					applied.push(next.servers.map((s) => s.name));
