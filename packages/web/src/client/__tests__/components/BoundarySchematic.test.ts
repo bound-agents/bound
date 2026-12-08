@@ -46,7 +46,7 @@ function routeLive() {
 		credentials: [
 			{
 				id: "c1",
-				kind: "oauth",
+				kind: "oauth_bundle",
 				status: "active",
 				refresh_owner: "s1",
 				scope_type: "mcp_server",

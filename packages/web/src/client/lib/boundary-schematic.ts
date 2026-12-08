@@ -149,7 +149,7 @@ function vaultLandmarks(vault: BoundaryVault | null): Landmark[] {
 	const owners = creds
 		? new Set(creds.map((c) => c.refresh_owner).filter((o): o is string => !!o))
 		: null;
-	const oauth = creds ? creds.filter((c) => c.kind === "oauth").length : 0;
+	const oauth = creds ? creds.filter((c) => c.kind === "oauth_bundle").length : 0;
 	return [
 		{
 			id: "credential-store",

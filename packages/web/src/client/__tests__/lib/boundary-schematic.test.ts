@@ -28,9 +28,9 @@ const FULL: BoundaryInputs = {
 		vault_ready: true,
 		active_key_id: "vk_0123456789abcdef",
 		credentials: [
-			{ id: "a", kind: "oauth", status: "active", refresh_owner: "site-1" },
-			{ id: "b", kind: "oauth", status: "active", refresh_owner: "site-1" },
-			{ id: "c", kind: "oauth", status: "error", refresh_owner: "site-2" },
+			{ id: "a", kind: "oauth_bundle", status: "active", refresh_owner: "site-1" },
+			{ id: "b", kind: "oauth_bundle", status: "active", refresh_owner: "site-1" },
+			{ id: "c", kind: "oauth_bundle", status: "error", refresh_owner: "site-2" },
 			{ id: "d", kind: "secret", status: "active", refresh_owner: null },
 		],
 	},
