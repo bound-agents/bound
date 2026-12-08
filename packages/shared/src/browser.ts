@@ -14,6 +14,7 @@ export * from "./hashline.js";
 export * from "./hlc.js";
 export * from "./inline-media.js";
 export * from "./interface-tags.js";
+export * from "./mcp-elicitation.js";
 export * from "./offload.js";
 export * from "./parse-json.js";
 export * from "./relay-schemas.js";
