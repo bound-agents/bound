@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <cstdio>
 #include <string>
 
 namespace {
@@ -86,6 +87,35 @@ std::wstring Quote(const std::wstring& arg) {
 	return out;
 }
 
+void AppendLogLine(const std::wstring& logPath, const std::string& line) {
+	HANDLE file = CreateFileW(logPath.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+		OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) return;
+	SYSTEMTIME st = {};
+	GetSystemTime(&st);
+	char prefix[64];
+	const int n = std::snprintf(prefix, sizeof(prefix),
+		"[%04u-%02u-%02uT%02u:%02u:%02u.%03uZ] [bound-service] ",
+		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+	std::string full = (n > 0 ? std::string(prefix, static_cast<size_t>(n)) : "[bound-service] ")
+		+ line + "\r\n";
+	DWORD written = 0;
+	WriteFile(file, full.data(), static_cast<DWORD>(full.size()), &written, nullptr);
+	CloseHandle(file);
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+	if (w.empty()) return {};
+	const int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+		nullptr, 0, nullptr, nullptr);
+	if (len <= 0) return {};
+	std::string out(static_cast<size_t>(len), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+		&out[0], len, nullptr, nullptr);
+	return out;
+}
+
 void WriteStopFile() {
 	HANDLE file = CreateFileW(g_stopFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
 		CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -131,10 +161,18 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 
 	g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
+	std::wstring cmd =
+		Quote(g_exec) + L" supervise --config-dir " + Quote(g_configDir);
+	AppendLogLine(serviceLog, "starting: " + WideToUtf8(cmd) + " (cwd=" + WideToUtf8(workDir) + ")");
+
 	SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
-	HANDLE log = CreateFileW(serviceLog.c_str(), FILE_APPEND_DATA,
-		FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+	HANDLE log = CreateFileW(serviceLog.c_str(),
+		FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inherit,
+		OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	const DWORD logErr = log == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+	HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | SYNCHRONIZE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
 		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
 	HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -144,14 +182,16 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 		SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
 	}
 
-	std::wstring cmd =
-		Quote(g_exec) + L" supervise --config-dir " + Quote(g_configDir);
 	STARTUPINFOW si = {};
 	si.cb = sizeof(si);
-	si.dwFlags = STARTF_USESTDHANDLES;
-	si.hStdInput = nul;
-	si.hStdOutput = log;
-	si.hStdError = log;
+	if (log != INVALID_HANDLE_VALUE && nul != INVALID_HANDLE_VALUE) {
+		si.dwFlags = STARTF_USESTDHANDLES;
+		si.hStdInput = nul;
+		si.hStdOutput = log;
+		si.hStdError = log;
+	} else {
+		AppendLogLine(serviceLog, "warning: stdio redirect unavailable (logErr=" + std::to_string(logErr) + ")");
+	}
 	PROCESS_INFORMATION pi = {};
 	const BOOL spawned = CreateProcessW(g_exec.c_str(), &cmd[0], nullptr, nullptr, TRUE,
 		CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, workDir.c_str(), &si, &pi);
@@ -159,6 +199,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 	if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
 	if (!spawned) {
 		const DWORD error = GetLastError();
+		AppendLogLine(serviceLog, "CreateProcessW failed with Win32 error " + std::to_string(error));
 		if (job) CloseHandle(job);
 		ReportStatus(SERVICE_STOPPED, error, 0, 0);
 		return;
@@ -166,18 +207,21 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 	if (job) AssignProcessToJobObject(job, pi.hProcess);
 	ResumeThread(pi.hThread);
 	CloseHandle(pi.hThread);
+	AppendLogLine(serviceLog, "spawned supervisor pid " + std::to_string(pi.dwProcessId));
 	ReportStatus(SERVICE_RUNNING, NO_ERROR, 0, 0);
 
 	HANDLE waits[2] = {pi.hProcess, g_stopEvent};
 	const DWORD which = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
 	DWORD exitCode = 0;
 	if (which == WAIT_OBJECT_0 + 1) {
+		AppendLogLine(serviceLog, "stop requested; waiting up to 40s for supervisor pid " + std::to_string(pi.dwProcessId));
 		// Stop requested: give the supervisor up to 40s to stop the daemon.
 		for (int i = 0; i < 40; ++i) {
 			if (WaitForSingleObject(pi.hProcess, 1000) == WAIT_OBJECT_0) break;
 			ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 0, 45000);
 		}
 		if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+			AppendLogLine(serviceLog, "supervisor did not exit within 40s; terminating job");
 			if (job) TerminateJobObject(job, 1);
 			else TerminateProcess(pi.hProcess, 1);
 			WaitForSingleObject(pi.hProcess, 5000);
@@ -185,12 +229,14 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 		CloseHandle(pi.hProcess);
 		if (job) CloseHandle(job);
 		DeleteFileW(g_stopFile.c_str());
+		AppendLogLine(serviceLog, "stopped");
 		ReportStatus(SERVICE_STOPPED, NO_ERROR, 0, 0);
 		return;
 	}
 	GetExitCodeProcess(pi.hProcess, &exitCode);
 	CloseHandle(pi.hProcess);
 	if (job) CloseHandle(job);
+	AppendLogLine(serviceLog, "supervisor exited with code " + std::to_string(exitCode));
 	if (exitCode == 0) ReportStatus(SERVICE_STOPPED, NO_ERROR, 0, 0);
 	else ReportStatus(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, exitCode, 0);
 }

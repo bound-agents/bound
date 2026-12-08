@@ -227,6 +227,13 @@ async function compileBinary(
 		compile: {
 			target: `bun-${process.platform}-${process.arch}` as `bun-${string}-${string}`,
 			outfile,
+			// Disable Bun's native .env / bunfig.toml autoloading: when a compiled
+			// binary runs under a service account (e.g. NT SERVICE\Bound on Windows)
+			// whose working directory contains a user-private .env, Bun's pre-JS
+			// loader exits 1 with no output on EACCES. `bound.ts` loads .env
+			// explicitly for non-supervised runs and tolerates unreadable files.
+			autoloadDotenv: false,
+			autoloadBunfig: false,
 		},
 		// Force @opentelemetry packages to resolve their "esnext" exports condition.
 		// This handles packages that have an `exports` map with an "esnext" entry
