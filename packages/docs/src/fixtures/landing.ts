@@ -411,7 +411,7 @@ export const INTERCHANGES_FIXTURE: {
 				{
 					id: "boundless-sandboxes",
 					label: "boundless OS sandboxes",
-					detail: "one per host",
+					detail: "across 2 hosts",
 					count: 3,
 					status: "ok",
 				},

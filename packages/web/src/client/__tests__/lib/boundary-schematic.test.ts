@@ -38,6 +38,11 @@ const FULL: BoundaryInputs = {
 		{ site_id: "s1", host_name: "hub", online_at: "2026-12-08T00:00:00Z" },
 		{ site_id: "s2", host_name: "laptop", online_at: null },
 	],
+	clientSessions: [
+		{ connection_id: "conn-1", site_id: "s1" },
+		{ connection_id: "conn-2", site_id: "s1" },
+		{ connection_id: "conn-3", site_id: "s2" },
+	],
 };
 
 function landmark(inputs: BoundaryInputs, id: string) {
@@ -71,8 +76,18 @@ describe("buildBoundaryZones", () => {
 			detail: "3 OAuth credentials",
 		});
 		expect(landmark(FULL, "vault-key")).toMatchObject({ count: 1, status: "ok" });
+		expect(landmark(FULL, "boundless-sandboxes")).toMatchObject({
+			count: 3,
+			detail: "across 2 hosts",
+			status: "ok",
+		});
 		expect(landmark(FULL, "bms-jails")).toMatchObject({ count: 2, detail: "1 online" });
 		expect(landmark(FULL, "bms-mcp")).toMatchObject({ count: 1, detail: "5 tools", status: "ok" });
+		expect(landmark({ ...FULL, clientSessions: [] }, "boundless-sandboxes")).toMatchObject({
+			count: 0,
+			detail: "none attached",
+			status: "idle",
+		});
 
 		// Divergent MCP servers surface as warn status with count in detail.
 		const diverged: BoundaryInputs = {
@@ -116,6 +131,7 @@ describe("buildBoundaryZones", () => {
 			bindings: [],
 			vault: { credentials: [], vault_ready: true, active_key_id: null },
 			hosts: [],
+			clientSessions: [],
 		};
 		expect(landmark(empty, "platform-connectors")).toMatchObject({ count: 0, status: "idle" });
 		expect(landmark(empty, "credential-store")).toMatchObject({ count: 0, status: "idle" });

@@ -72,6 +72,10 @@ function routeLive() {
 		hub: null,
 		syncState: [],
 		localSiteId: "s1",
+		clientSessions: [
+			{ connection_id: "conn-1", site_id: "s1" },
+			{ connection_id: "conn-2", site_id: "s2" },
+		],
 	}));
 }
 
@@ -110,6 +114,10 @@ describe("BoundarySchematic in InterchangesShell", () => {
 			"30 tools",
 		);
 		expect(countOf(target, "credential-store")).toBe("1");
+		expect(countOf(target, "boundless-sandboxes")).toBe("2");
+		expect(
+			target.querySelector('[data-landmark="boundless-sandboxes"] .lm-detail')?.textContent,
+		).toBe("across 2 hosts");
 		expect(countOf(target, "bms-jails")).toBe("2");
 		expect(target.querySelectorAll(".conduit").length).toBe(3);
 	});

@@ -8,6 +8,7 @@ import {
 	findLiveClientSessionIdById,
 	listClientSessionIdsByConnectionId,
 	listClientSessionSiteIdsByThreadId,
+	listLiveClientSessionConnections,
 } from "../client-sessions";
 
 const SITE_A = "site-aaaaaaaa";
@@ -110,5 +111,23 @@ describe("listClientSessionIdsByConnectionId", () => {
 
 	it("returns [] for a connection with no sessions", () => {
 		expect(listClientSessionIdsByConnectionId(db, "unknown")).toEqual([]);
+	});
+});
+
+describe("listLiveClientSessionConnections", () => {
+	it("returns distinct live (connection_id, site_id) pairs and omits soft-deleted rows", () => {
+		seedSession({ id: "connA::t1", connection_id: "connA", thread_id: "t1", site_id: SITE_A });
+		seedSession({ id: "connA::t2", connection_id: "connA", thread_id: "t2", site_id: SITE_A });
+		seedSession({ id: "connB::t3", connection_id: "connB", thread_id: "t3", site_id: SITE_A });
+		seedSession({ id: "connC::t4", connection_id: "connC", thread_id: "t4", site_id: SITE_B });
+		softDelete(db, "client_sessions", "connC::t4", SITE_B);
+
+		const rows = listLiveClientSessionConnections(db).sort((a, b) =>
+			a.connection_id.localeCompare(b.connection_id),
+		);
+		expect(rows).toEqual([
+			{ connection_id: "connA", site_id: SITE_A },
+			{ connection_id: "connB", site_id: SITE_A },
+		]);
 	});
 });

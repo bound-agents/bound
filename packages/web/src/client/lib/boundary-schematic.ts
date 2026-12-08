@@ -51,11 +51,17 @@ interface BoundaryHost {
 	online_at?: unknown;
 }
 
+interface BoundaryClientSession {
+	connection_id: string;
+	site_id: string;
+}
+
 export interface BoundaryInputs {
 	mcpServers: BoundaryMcpServer[] | null;
 	bindings: BoundaryBinding[] | null;
 	vault: BoundaryVault | null;
 	hosts: BoundaryHost[] | null;
+	clientSessions?: BoundaryClientSession[] | null;
 }
 
 interface Landmark {
@@ -184,20 +190,29 @@ function vaultLandmarks(vault: BoundaryVault | null): Landmark[] {
 function executionLandmarks(
 	hosts: BoundaryHost[] | null,
 	mcpServers: BoundaryMcpServer[] | null,
+	clientSessions: BoundaryClientSession[] | null | undefined,
 ): Landmark[] {
 	const online = hosts ? hosts.filter((h) => h.online_at != null).length : 0;
 	const bmsMcp = mcpServers ? mcpServers.filter((s) => s.source === "bms") : null;
 	const bmsTools = bmsMcp
 		? bmsMcp.reduce((sum, s) => sum + (Array.isArray(s.tools) ? s.tools.length : 0), 0)
 		: 0;
+	const sessions = clientSessions ?? null;
+	const sessionCount = sessions ? new Set(sessions.map((s) => s.connection_id)).size : null;
+	const sessionHosts = sessions ? new Set(sessions.map((s) => s.site_id)).size : 0;
 	return [
 		{
 			id: "boundless-sandboxes",
 			zone: "execution",
 			label: "boundless OS sandboxes",
-			count: hosts ? hosts.length : null,
-			detail: hosts ? "one per host" : "unavailable",
-			status: !hosts ? "unknown" : hosts.length > 0 ? "ok" : "idle",
+			count: sessionCount,
+			detail:
+				sessionCount === null
+					? "unavailable"
+					: sessionCount === 0
+						? "none attached"
+						: `across ${plural(sessionHosts, "host")}`,
+			status: sessionCount === null ? "unknown" : sessionCount > 0 ? "ok" : "idle",
 			section: "mcp",
 		},
 		{
@@ -244,7 +259,7 @@ export function buildBoundaryZones(inputs: BoundaryInputs): Zone[] {
 			id: "execution",
 			label: "Execution Zones",
 			section: "mcp",
-			landmarks: executionLandmarks(inputs.hosts, inputs.mcpServers),
+			landmarks: executionLandmarks(inputs.hosts, inputs.mcpServers, inputs.clientSessions),
 		},
 	];
 }

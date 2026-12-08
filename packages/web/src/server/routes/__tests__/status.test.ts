@@ -127,11 +127,13 @@ describe("status routes", () => {
 				hosts: unknown[];
 				hub: { siteId: string; hostName: string } | null;
 				localSiteId: string;
+				clientSessions: Array<{ connection_id: string; site_id: string }>;
 			};
 			expect(body.localSiteId).toBe(SITE);
 			// With no sync peer, we ARE the hub.
 			expect(body.hub).toEqual({ siteId: SITE, hostName: HOST });
 			expect(body.hosts).toHaveLength(1);
+			expect(body.clientSessions).toEqual([]);
 		});
 
 		it("expands each host's sync_crypto advertisement into crypto_suite and psk_peers (#430)", async () => {

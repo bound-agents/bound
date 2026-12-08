@@ -33,6 +33,7 @@
 		bindings: null,
 		vault: null,
 		hosts: null,
+		clientSessions: null,
 	});
 	let loaded = $state(false);
 	let narrow = $state(false);
@@ -76,6 +77,8 @@
 			bindings: bindings.status === "fulfilled" ? bindings.value.bindings : null,
 			vault: nextVault,
 			hosts: network.status === "fulfilled" ? network.value.hosts : null,
+			clientSessions:
+				network.status === "fulfilled" ? (network.value.clientSessions ?? null) : null,
 		};
 		loaded = true;
 	}

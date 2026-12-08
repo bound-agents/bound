@@ -17,6 +17,7 @@ import {
 	listDrainedRouteIds,
 	listHostSiteIdNameAndModels,
 	listHostsOrderedByName,
+	listLiveClientSessionConnections,
 	listRemoteHostModelLiveness,
 	listSyncState,
 	parseSyncCryptoStatus,
@@ -123,7 +124,7 @@ export function createStatusRoutes(
 				});
 
 				const syncState = listSyncState(db);
-
+				const clientSessions = listLiveClientSessionConnections(db);
 				const localSiteId = getSiteId(db);
 
 				// Determine hub: if we have a sync_state peer, that's our hub (spoke mode).
@@ -140,6 +141,7 @@ export function createStatusRoutes(
 					hub,
 					syncState,
 					localSiteId,
+					clientSessions,
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";

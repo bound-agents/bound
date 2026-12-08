@@ -35,6 +35,20 @@ export function findLiveClientSessionIdById(db: Database, id: string): { id: str
 	);
 }
 
+/** List distinct live client connections (`connection_id`, `site_id`) across the cluster. */
+export function listLiveClientSessionConnections(
+	db: Database,
+): Array<{ connection_id: string; site_id: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("client_sessions")
+			.select(["connection_id", "site_id"])
+			.distinct()
+			.where("deleted", "=", 0),
+	);
+}
+
 /** List live session ids held by a single connection (cleared on disconnect). */
 export function listClientSessionIdsByConnectionId(
 	db: Database,

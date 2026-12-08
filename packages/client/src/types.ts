@@ -180,11 +180,18 @@ export interface NetworkHost {
 	[column: string]: unknown;
 }
 
+interface NetworkClientSession {
+	connection_id: string;
+	site_id: string;
+}
+
 export interface NetworkStatus {
 	hosts: NetworkHost[];
 	hub: { siteId: string; hostName: string } | null;
 	syncState: Record<string, unknown>[];
 	localSiteId: string;
+	/** Distinct live boundless/client connections across the cluster. Absent on older servers. */
+	clientSessions?: NetworkClientSession[];
 }
 
 export interface ClusterModelInfo {
