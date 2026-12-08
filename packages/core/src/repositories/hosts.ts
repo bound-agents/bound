@@ -299,3 +299,29 @@ export function findHostCredentialsCapabilityById(
 			.$castTo<{ site_id: string; modified_at: string; credentials_capable: number }>(),
 	);
 }
+
+/**
+ * Remote hosts with a non-null `mcp_capabilities` inventory, most recently
+ * beating first. Feeds MCP Events host routing (`findFreshMcpEventHost`).
+ */
+export function listRemoteHostMcpCapabilities(
+	db: Database,
+	localSiteId: string,
+): Array<{
+	site_id: string;
+	mcp_capabilities: string;
+	modified_at: string;
+	online_at: string | null;
+}> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "mcp_capabilities", "modified_at", "online_at"])
+			.where("deleted", "=", 0)
+			.where("mcp_capabilities", "is not", null)
+			.where("site_id", "!=", localSiteId)
+			.orderBy("modified_at", "desc")
+			.$narrowType<{ mcp_capabilities: NotNull }>(),
+	);
+}

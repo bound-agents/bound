@@ -5,6 +5,7 @@
  * the current user's SID alone.
  */
 import { spawnSync } from "node:child_process";
+import { win32 } from "node:path";
 
 export interface AclCommandResult {
 	status: number | null;
@@ -43,6 +44,10 @@ export function parseWhoamiUserSid(stdout: string): string | null {
 	return sid && SID_REGEX.test(sid) ? sid : null;
 }
 
+function windowsSystem32Binary(name: string): string {
+	return win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", name);
+}
+
 /**
  * On win32, replace `path`'s DACL with a single full-control ACE for the
  * current user (inheritance removed). Throws when the SID cannot be resolved or
@@ -53,14 +58,16 @@ export function enforceOwnerOnlyAcl(path: string, deps: OwnerOnlyAclDeps = {}): 
 	const platform = deps.platform ?? process.platform;
 	if (platform !== "win32") return;
 	const run = deps.run ?? defaultRunner;
-	const whoami = run("whoami", ["/user", "/fo", "csv", "/nh"]);
+	const whoamiBin = windowsSystem32Binary("whoami.exe");
+	const whoami = run(whoamiBin, ["/user", "/fo", "csv", "/nh"]);
 	const sid = whoami.status === 0 ? parseWhoamiUserSid(whoami.stdout) : null;
 	if (!sid) {
 		throw new Error(
 			`cannot resolve the current user's SID for an owner-only ACL on ${path}: ${whoami.stderr.trim() || `whoami exited ${whoami.status}`}`,
 		);
 	}
-	const icacls = run("icacls", [path, "/inheritance:r", "/grant:r", `*${sid}:(F)`]);
+	const icaclsBin = windowsSystem32Binary("icacls.exe");
+	const icacls = run(icaclsBin, [path, "/inheritance:r", "/grant:r", `*${sid}:(F)`]);
 	if (icacls.status !== 0) {
 		throw new Error(
 			`icacls failed to set an owner-only ACL on ${path}: ${(icacls.stderr || icacls.stdout).trim() || `exit ${icacls.status}`}`,

@@ -604,6 +604,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		});
 	};
 
+	/** Forward live MCP `notifications/progress` updates (#521) to thread subscribers. */
+	const handleMcpProgress = (data: EventMap["mcp:progress"]): void => {
+		broadcastToThread(data.thread_id, { type: "mcp:progress", ...data });
+	};
+
 	/**
 	 * Push classified refusals and refusal-fallback outcomes (#391) to the
 	 * thread's subscribers so the Web UI can surface a substitution notice the
@@ -2130,6 +2135,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	});
 	eventBus.on("yard:execution", handleYardExecution);
 	eventBus.on("background:count", handleBackgroundCount);
+	eventBus.on("mcp:progress", handleMcpProgress);
 	eventBus.on("llm:refusal", handleLlmRefusal);
 	eventBus.on("llm:fallback", handleLlmFallback);
 	eventBus.on("llm:rate_limit_parked", handleRateLimitParked);
@@ -2323,6 +2329,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("stream:chunk", handleStreamChunk);
 			eventBus.off("yard:execution", handleYardExecution);
 			eventBus.off("background:count", handleBackgroundCount);
+			eventBus.off("mcp:progress", handleMcpProgress);
 			eventBus.off("llm:refusal", handleLlmRefusal);
 			eventBus.off("llm:fallback", handleLlmFallback);
 			eventBus.off("llm:rate_limit_parked", handleRateLimitParked);

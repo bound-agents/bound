@@ -147,7 +147,7 @@
 					text-anchor="middle"
 					y="-4"
 					fill="var(--paper)"
-					font-family="var(--font-mono)"
+					font-family="var(--font-body)"
 					font-size="9"
 					letter-spacing="0.24em">HUB</text
 				>
@@ -193,7 +193,7 @@
 					text-anchor="middle"
 					y="60"
 					fill="var(--ink-3)"
-					font-family="var(--font-mono)"
+					font-family="var(--font-body)"
 					font-size="9.5"
 					letter-spacing="0.12em">{online ? "ONLINE" : "OFFLINE"}</text
 				>

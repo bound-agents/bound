@@ -1,0 +1,520 @@
+---
+import { ROUTING_FIXTURE } from "../fixtures/landing";
+
+const STATE_COLOR = {
+	healthy: "var(--bound-ok)",
+	degraded: "var(--bound-warn)",
+	drained: "var(--bound-ink-4)",
+	offline: "var(--bound-err)",
+} as const;
+
+const STATE_TAG = {
+	healthy: "SERVING",
+	degraded: "BACKING OFF",
+	drained: "DRAINED",
+	offline: "OFFLINE",
+} as const;
+
+const LEGEND = [
+	{ key: "healthy" as const, label: "Healthy" },
+	{ key: "degraded" as const, label: "Backing off" },
+	{ key: "drained" as const, label: "Drained" },
+	{ key: "offline" as const, label: "Host offline" },
+];
+
+// Wide geometry (viewBox 880 wide)
+const NODE_H = 42;
+const ROW_GAP = 8;
+const BLOCK_GAP = 22;
+const PAD = 14;
+const MODEL_X = 14;
+const MODEL_W = 204;
+const JUNCTION_X = 292;
+const ROUTE_X = 414;
+const ROUTE_W = 452;
+
+let wideCursorY = PAD;
+const wideModels = ROUTING_FIXTURE.models.map((model) => {
+	const blockH = model.routes.length * NODE_H + (model.routes.length - 1) * ROW_GAP;
+	const cy = wideCursorY + blockH / 2;
+	const bend = (ROUTE_X - JUNCTION_X) / 2;
+	const chosenRoute = model.routes.find((r) => r.chosen);
+	const routes = model.routes.map((route, idx) => {
+		const ry = wideCursorY + idx * (NODE_H + ROW_GAP);
+		const rcy = ry + NODE_H / 2;
+		const path = `M${JUNCTION_X} ${cy} C${JUNCTION_X + bend} ${cy} ${ROUTE_X - bend} ${rcy} ${ROUTE_X} ${rcy}`;
+		return { ...route, x: ROUTE_X, y: ry, w: ROUTE_W, h: NODE_H, cy: rcy, path };
+	});
+	const chosen = routes.find((r) => r.chosen);
+	const angleDeg = chosen
+		? (Math.atan2(chosen.cy - cy, ROUTE_X - JUNCTION_X) * 180) / Math.PI
+		: 0;
+	const block = {
+		...model,
+		x: MODEL_X,
+		y: cy - NODE_H / 2,
+		w: MODEL_W,
+		h: NODE_H,
+		cy,
+		junctionX: JUNCTION_X,
+		feed: `M${MODEL_X + MODEL_W} ${cy} L${JUNCTION_X} ${cy}`,
+		chosenColor: chosenRoute ? STATE_COLOR[chosenRoute.state] : "var(--bound-ink-4)",
+		bladeAngle: angleDeg.toFixed(1),
+		routes,
+	};
+	wideCursorY += blockH + BLOCK_GAP;
+	return block;
+});
+const wideHeight = wideCursorY - BLOCK_GAP + PAD;
+
+// Narrow geometry (viewBox 340 wide, stacked vertically below 640px)
+const N_MODEL_X = 12;
+const N_MODEL_W = 316;
+const N_TRUNK_X = 26;
+const N_ROUTE_X = 44;
+const N_ROUTE_W = 284;
+const N_NODE_H = 40;
+const N_ROW_GAP = 8;
+const N_BLOCK_GAP = 20;
+
+let narrowCursorY = 12;
+const narrowModels = ROUTING_FIXTURE.models.map((model) => {
+	const mY = narrowCursorY;
+	const junctionY = mY + N_NODE_H;
+	const chosenRoute = model.routes.find((r) => r.chosen);
+	const routes = model.routes.map((route, idx) => {
+		const ry = junctionY + N_ROW_GAP + idx * (N_NODE_H + N_ROW_GAP);
+		const rcy = ry + N_NODE_H / 2;
+		const path = `M${N_TRUNK_X} ${junctionY} L${N_TRUNK_X} ${rcy - 8} Q${N_TRUNK_X} ${rcy} ${N_TRUNK_X + 8} ${rcy} L${N_ROUTE_X} ${rcy}`;
+		return { ...route, x: N_ROUTE_X, y: ry, w: N_ROUTE_W, h: N_NODE_H, cy: rcy, path };
+	});
+	const block = {
+		...model,
+		x: N_MODEL_X,
+		y: mY,
+		w: N_MODEL_W,
+		h: N_NODE_H,
+		junctionX: N_TRUNK_X,
+		junctionY,
+		chosenColor: chosenRoute ? STATE_COLOR[chosenRoute.state] : "var(--bound-ink-4)",
+		routes,
+	};
+	narrowCursorY =
+		junctionY + N_ROW_GAP + routes.length * (N_NODE_H + N_ROW_GAP) - N_ROW_GAP + N_BLOCK_GAP;
+	return block;
+});
+const narrowHeight = narrowCursorY - N_BLOCK_GAP + 14;
+---
+
+<figure class="exhibit-frame" aria-labelledby="routing-exhibit-title">
+	<div class="exhibit-bar">
+		<span id="routing-exhibit-title" class="exhibit-kicker">Model Routing · Routing Rails</span>
+		<div class="exhibit-legend" aria-label="Route health legend">
+			{LEGEND.map((item) => (
+				<span class="leg-item">
+					<span class="leg-sq" style={`background: ${STATE_COLOR[item.key]}`} aria-hidden="true"></span>
+					{item.label}
+				</span>
+			))}
+		</div>
+	</div>
+
+	<!-- Desktop / tablet SVG -->
+	<svg
+		class="routing-svg routing-svg-desktop"
+		viewBox={`0 0 880 ${wideHeight}`}
+		role="img"
+		aria-label="Model routing schematic showing claude-sonnet-4-6 failing over past a drained gpu-box route to anthropic on cloud-hub, and qwen3-coder-30b serving from ollama on gpu-box with degraded and offline fallback routes."
+		shape-rendering="geometricPrecision"
+	>
+		{wideModels.map((m) => (
+			<g>
+				<!-- Feed rail -->
+				<path d={m.feed} class="rail rail-feed" stroke={m.chosenColor} />
+
+				<!-- Branch rails -->
+				{m.routes.map((r) => {
+					const isDashed = r.state === "drained" || r.state === "offline" || r.bypassed;
+					const stroke = r.chosen
+						? STATE_COLOR[r.state]
+						: r.state === "drained" || r.state === "offline"
+							? STATE_COLOR[r.state]
+							: "var(--bound-rule)";
+					return (
+						<g>
+							<path
+								d={r.path}
+								class={`rail ${r.chosen ? "rail-chosen" : "rail-branch"}`}
+								stroke={stroke}
+								stroke-dasharray={isDashed ? "6 5" : undefined}
+								opacity={r.chosen ? "0.95" : "0.85"}
+							/>
+							{r.chosen && (
+								<path
+									d={`${m.feed} ${r.path}`}
+									class="rail-flow"
+									stroke="var(--bound-paper)"
+									stroke-width="1.5"
+									stroke-dasharray="4 18"
+									fill="none"
+								/>
+							)}
+						</g>
+					);
+				})}
+
+				<!-- Switch junction + blade -->
+				<g transform={`translate(${m.junctionX} ${m.cy})`}>
+					<circle r="5" fill="var(--bound-paper)" stroke="var(--bound-ink)" stroke-width="1.5" />
+					<line
+						x1="0"
+						y1="0"
+						x2="18"
+						y2="0"
+						stroke="var(--bound-ink)"
+						stroke-width="3"
+						stroke-linecap="round"
+						transform={`rotate(${m.bladeAngle})`}
+					/>
+				</g>
+
+				<!-- Model station -->
+				<g>
+					<rect x={m.x} y={m.y} width={m.w} height={m.h} rx="2" class="node-box" />
+					<rect x={m.x} y={m.y} width="4" height={m.h} fill="var(--bound-ink)" />
+					<text x={m.x + 13} y={m.y + m.h / 2 + 4} class="model-label">
+						{m.displayName}
+					</text>
+					{m.failover && (
+						<text x={m.x + m.w - 9} y={m.y + m.h / 2 + 3.5} text-anchor="end" class="failover-tag">
+							FAILOVER
+						</text>
+					)}
+				</g>
+
+				<!-- Route stops -->
+				{m.routes.map((r) => {
+					const muted = r.state === "drained" || r.state === "offline";
+					const tagText = r.chosen
+						? STATE_TAG.healthy
+						: r.state !== "healthy"
+							? STATE_TAG[r.state]
+							: null;
+					return (
+						<g class={muted ? "route-muted" : undefined}>
+							<rect
+								x={r.x}
+								y={r.y}
+								width={r.w}
+								height={r.h}
+								rx="2"
+								class={`node-box ${r.chosen ? "node-chosen" : ""}`}
+							/>
+							<text x={r.x + 12} y={r.cy + 4} class="priority">
+								{r.priority}
+							</text>
+							<circle cx={r.x + 32} cy={r.cy} r="4.5" fill={STATE_COLOR[r.state]} />
+							<text
+								x={r.x + 46}
+								y={r.cy + 4}
+								class={`route-label ${muted ? "route-struck" : ""}`}
+							>
+								{r.label}
+							</text>
+							{tagText && (
+								<text
+									x={r.x + r.w - 10}
+									y={r.cy + 3.5}
+									text-anchor="end"
+									class={`state-tag ${r.chosen ? "state-serving" : ""}`}
+								>
+									{tagText}
+								</text>
+							)}
+							<title>{`${r.priority}. ${r.label} (${r.state})`}</title>
+						</g>
+					);
+				})}
+			</g>
+		))}
+	</svg>
+
+	<!-- Mobile vertical SVG (<= 640px) -->
+	<svg
+		class="routing-svg routing-svg-mobile"
+		viewBox={`0 0 340 ${narrowHeight}`}
+		role="img"
+		aria-label="Model routing schematic in vertical layout showing failover past a drained route for claude-sonnet-4-6 and local serving for qwen3-coder-30b."
+		shape-rendering="geometricPrecision"
+	>
+		{narrowModels.map((m) => (
+			<g>
+				{m.routes.map((r) => {
+					const isDashed = r.state === "drained" || r.state === "offline" || r.bypassed;
+					const stroke = r.chosen
+						? STATE_COLOR[r.state]
+						: r.state === "drained" || r.state === "offline"
+							? STATE_COLOR[r.state]
+							: "var(--bound-rule)";
+					return (
+						<g>
+							<path
+								d={r.path}
+								class={`rail ${r.chosen ? "rail-chosen" : "rail-branch"}`}
+								stroke={stroke}
+								stroke-dasharray={isDashed ? "5 4" : undefined}
+							/>
+							{r.chosen && (
+								<path
+									d={r.path}
+									class="rail-flow"
+									stroke="var(--bound-paper)"
+									stroke-width="1.5"
+									stroke-dasharray="4 16"
+									fill="none"
+								/>
+							)}
+						</g>
+					);
+				})}
+
+				<!-- Model header card -->
+				<rect x={m.x} y={m.y} width={m.w} height={m.h} rx="2" class="node-box" />
+				<rect x={m.x} y={m.y} width="4" height={m.h} fill="var(--bound-ink)" />
+				<text x={m.x + 14} y={m.y + m.h / 2 + 4} class="model-label">
+					{m.displayName}
+				</text>
+				{m.failover && (
+					<text x={m.x + m.w - 10} y={m.y + m.h / 2 + 3.5} text-anchor="end" class="failover-tag">
+						FAILOVER
+					</text>
+				)}
+				<circle
+					cx={m.junctionX}
+					cy={m.junctionY}
+					r="4.5"
+					fill="var(--bound-paper)"
+					stroke="var(--bound-ink)"
+					stroke-width="1.5"
+				/>
+
+				<!-- Stacked route cards -->
+				{m.routes.map((r) => {
+					const muted = r.state === "drained" || r.state === "offline";
+					const tagText = r.chosen
+						? STATE_TAG.healthy
+						: r.state !== "healthy"
+							? STATE_TAG[r.state]
+							: null;
+					return (
+						<g class={muted ? "route-muted" : undefined}>
+							<rect
+								x={r.x}
+								y={r.y}
+								width={r.w}
+								height={r.h}
+								rx="2"
+								class={`node-box ${r.chosen ? "node-chosen" : ""}`}
+							/>
+							<text x={r.x + 10} y={r.cy + 4} class="priority">
+								{r.priority}
+							</text>
+							<circle cx={r.x + 26} cy={r.cy} r="4" fill={STATE_COLOR[r.state]} />
+							<text
+								x={r.x + 38}
+								y={r.cy + 4}
+								class={`route-label-mobile ${muted ? "route-struck" : ""}`}
+							>
+								{r.shortLabel}
+							</text>
+							{tagText && (
+								<text
+									x={r.x + r.w - 8}
+									y={r.cy + 3.5}
+									text-anchor="end"
+									class={`state-tag ${r.chosen ? "state-serving" : ""}`}
+								>
+									{tagText}
+								</text>
+							)}
+						</g>
+					);
+				})}
+			</g>
+		))}
+	</svg>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.75rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-legend {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.45rem 0.9rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.leg-item {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+	}
+
+	.leg-sq {
+		width: 8px;
+		height: 8px;
+		display: inline-block;
+	}
+
+	.routing-svg {
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+
+	.routing-svg-mobile {
+		display: none;
+	}
+
+	.rail {
+		fill: none;
+		stroke-width: 2;
+		stroke-linecap: round;
+	}
+
+	.rail-feed,
+	.rail-chosen {
+		stroke-width: 3.5;
+	}
+
+	.rail-flow {
+		stroke-linecap: round;
+		animation: routing-rail-flow 2.2s linear infinite;
+	}
+
+	.node-box {
+		fill: var(--bound-paper-2);
+		stroke: var(--bound-rule);
+		stroke-width: 1;
+	}
+
+	.node-chosen {
+		stroke: var(--bound-ink);
+		stroke-width: 1.5;
+	}
+
+	.route-muted {
+		opacity: 0.72;
+	}
+
+	.route-struck {
+		text-decoration: line-through;
+	}
+
+	.model-label {
+		fill: var(--bound-ink);
+		font-family: var(--sl-font);
+		font-size: 12.5px;
+		font-weight: 700;
+	}
+
+	.route-label {
+		fill: var(--bound-ink);
+		font-family: var(--sl-font-mono);
+		font-size: 11px;
+	}
+
+	.route-label-mobile {
+		fill: var(--bound-ink);
+		font-family: var(--sl-font-mono);
+		font-size: 10.5px;
+	}
+
+	.priority {
+		fill: var(--bound-ink-3);
+		font-family: var(--sl-font-mono);
+		font-size: 10.5px;
+	}
+
+	.failover-tag {
+		fill: var(--bound-warn);
+		font-family: var(--sl-font-mono);
+		font-size: 9px;
+		font-weight: 600;
+		letter-spacing: 0.12em;
+	}
+
+	.state-tag {
+		fill: var(--bound-ink-3);
+		font-family: var(--sl-font-mono);
+		font-size: 8.5px;
+		font-weight: 600;
+		letter-spacing: 0.12em;
+	}
+
+	.state-serving {
+		fill: var(--bound-ok);
+	}
+
+	@keyframes routing-rail-flow {
+		from {
+			stroke-dashoffset: 44;
+		}
+		to {
+			stroke-dashoffset: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.rail-flow {
+			animation: none;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+
+		.routing-svg-desktop {
+			display: none;
+		}
+
+		.routing-svg-mobile {
+			display: block;
+		}
+	}
+</style>

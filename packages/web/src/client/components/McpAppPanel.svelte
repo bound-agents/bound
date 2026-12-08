@@ -181,9 +181,9 @@
 		<span class="kicker">App · {instance.serverName}</span>
 		<div class="head-right">
 			{#if status === "loading"}
-				<span class="state mono">Loading…</span>
+				<span class="state">Loading…</span>
 			{:else if status === "error"}
-				<span class="state state-error mono">Failed</span>
+				<span class="state state-error">Failed</span>
 			{/if}
 			{#if canFullscreen}
 				<button type="button" class="head-btn" onclick={toggleFullscreen}>
@@ -264,7 +264,7 @@
 	}
 
 	.head-btn {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		line-height: 1;
 		padding: 4px 8px;
@@ -289,7 +289,7 @@
 	}
 
 	.state {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--ink-4);
 	}

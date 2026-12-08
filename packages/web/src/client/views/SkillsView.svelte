@@ -199,13 +199,13 @@
 	<div class="skill-detail">
 		<div class="skill-meta">
 			<dt>Tools</dt>
-			<dd>{skill.allowed_tools || "—"}</dd>
+			<dd class="mono">{skill.allowed_tools || "—"}</dd>
 			<dt>Compatibility</dt>
 			<dd>{skill.compatibility || "—"}</dd>
 			<dt>Activation Count</dt>
 			<dd>{skill.activation_count || 0}</dd>
 			<dt>Content Hash</dt>
-			<dd>{String(skill.content_hash).slice(0, 12)}</dd>
+			<dd class="mono">{String(skill.content_hash).slice(0, 12)}</dd>
 		</div>
 
 		{#if isLoading}
@@ -292,7 +292,8 @@
 
 	.skill-meta dd {
 		margin: 0;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 0.85em;
 	}
 

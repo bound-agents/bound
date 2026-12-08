@@ -77,7 +77,7 @@
 		gap: 8px;
 		padding: 6px 10px;
 		font-size: var(--text-xs);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		color: var(--ink-2);
 		background: var(--paper-2);
 		border-left: 3px solid var(--warn);

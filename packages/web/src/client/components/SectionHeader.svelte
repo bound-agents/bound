@@ -60,7 +60,8 @@
 	}
 
 	.number {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10.5px;
 	}
 

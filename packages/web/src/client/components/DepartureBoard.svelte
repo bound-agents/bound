@@ -89,7 +89,7 @@
 
 	{#each ranked as t, i (t.id)}
 		<div class="row" class:not-last={i < ranked.length - 1}>
-			<div class="depart mono">{countdown(t.next_run_at)}</div>
+			<div class="depart tnum">{countdown(t.next_run_at)}</div>
 			<div>
 				<LineBadge
 					lineIndex={TYPE_TO_LINE[t.type] ?? 0}
@@ -152,7 +152,7 @@
 	}
 
 	.board-title {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		font-weight: 600;
 		letter-spacing: 0.32em;
@@ -163,7 +163,7 @@
 		display: flex;
 		align-items: center;
 		gap: 12px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: rgba(245, 233, 200, 0.5);
 		letter-spacing: 0.18em;
@@ -206,7 +206,7 @@
 		display: grid;
 		grid-template-columns: 80px 60px 1fr 140px 100px 130px;
 		gap: 14px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10.5px;
 		font-weight: 600;
 		letter-spacing: 0.22em;
@@ -223,7 +223,8 @@
 		grid-template-columns: 80px 60px 1fr 140px 100px 130px;
 		gap: 14px;
 		padding: 9px 0;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 15px;
 		color: #f5e9c8;
 		align-items: center;
@@ -266,7 +267,7 @@
 
 	.empty {
 		padding: 24px 0;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 12px;
 		color: rgba(245, 233, 200, 0.4);
 		letter-spacing: 0.12em;
@@ -287,7 +288,7 @@
 	}
 
 	.tape-segment {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10.5px;
 		letter-spacing: 0.22em;
 		color: rgba(245, 233, 200, 0.5);

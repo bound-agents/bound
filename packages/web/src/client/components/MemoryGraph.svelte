@@ -862,7 +862,7 @@
 		pointer-events: none;
 	}
 	.hub-count {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		fill: var(--ink-3);
 		pointer-events: none;

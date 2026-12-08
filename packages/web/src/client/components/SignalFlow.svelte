@@ -230,13 +230,15 @@
 	}
 
 	.node .meta {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10px;
 		fill: var(--ink-3);
 	}
 
 	.node .pulses {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10px;
 		fill: var(--accent);
 	}
@@ -277,7 +279,8 @@
 
 	.strip-node .meta,
 	.strip-node .pulses {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 		color: var(--ink-3);
 	}

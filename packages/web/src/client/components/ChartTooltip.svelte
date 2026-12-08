@@ -72,7 +72,8 @@
 
 	.tooltip-line {
 		display: block;
-		font-family: var(--font-mono, monospace);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 	}
 </style>

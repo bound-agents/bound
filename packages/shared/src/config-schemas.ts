@@ -866,6 +866,10 @@ const mcpServerBaseSchema = z.object({
 	// Minimum severity requested via `logging/setLevel` after each connect when
 	// the server advertises `capabilities.logging`; unset keeps the server default.
 	log_level: mcpLogLevelSchema.optional(),
+	// Host directories served to the server over MCP Roots (`roots/list`). Setting
+	// it (even to []) advertises `capabilities.roots.listChanged`; a reload that
+	// changes only this list emits `notifications/roots/list_changed` in place.
+	roots: z.array(z.string().min(1)).optional(),
 });
 
 // Variants of the discriminated union call `.strict()` individually so

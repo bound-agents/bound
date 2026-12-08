@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { listRemoteHostMcpCapabilities } from "./repositories/hosts";
 
 /**
  * Hosts whose `modified_at` (or `online_at` fallback) is older than this are
@@ -92,6 +93,62 @@ export function listFreshRemotePlatforms(
 	const fresh = new Set<string>();
 	for (const host of listFreshPlatformHosts(db, localSiteId, now)) {
 		for (const p of host.platforms) fresh.add(p);
+	}
+	return fresh;
+}
+
+/**
+ * Fresh remote hosts and the MCP servers each one advertises with the
+ * `io.modelcontextprotocol/events` extension (`mcp_capabilities[name].events`).
+ */
+function listFreshMcpEventHosts(
+	db: Database,
+	localSiteId: string,
+	now: number,
+): Array<{ siteId: string; servers: string[] }> {
+	const hosts: Array<{ siteId: string; servers: string[] }> = [];
+	for (const row of listRemoteHostMcpCapabilities(db, localSiteId)) {
+		if (!isHostFresh(row, now)) continue;
+		try {
+			const caps = JSON.parse(row.mcp_capabilities) as unknown;
+			if (!caps || typeof caps !== "object" || Array.isArray(caps)) continue;
+			const servers = Object.entries(caps as Record<string, unknown>)
+				.filter(([, cap]) => (cap as { events?: unknown } | null)?.events === true)
+				.map(([name]) => name);
+			if (servers.length > 0) hosts.push({ siteId: row.site_id, servers });
+		} catch {
+			// corrupted mcp_capabilities JSON
+		}
+	}
+	return hosts;
+}
+
+/**
+ * Site id of a fresh remote host connected to MCP server `serverName` that
+ * advertises the Events extension, or `null`. Any such host can answer
+ * `events/list`; subscriptions run on the server's elected leader.
+ */
+export function findFreshMcpEventHost(
+	db: Database,
+	serverName: string,
+	localSiteId: string,
+	now: number = Date.now(),
+): string | null {
+	const host = listFreshMcpEventHosts(db, localSiteId, now).find((h) =>
+		h.servers.includes(serverName),
+	);
+	return host?.siteId ?? null;
+}
+
+/** MCP Events server names advertised by at least one fresh remote host. */
+export function listFreshRemoteMcpEventServers(
+	db: Database,
+	localSiteId: string,
+	now: number = Date.now(),
+): Set<string> {
+	const fresh = new Set<string>();
+	for (const host of listFreshMcpEventHosts(db, localSiteId, now)) {
+		for (const s of host.servers) fresh.add(s);
 	}
 	return fresh;
 }

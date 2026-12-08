@@ -516,6 +516,108 @@ describe("reloadMcpServers", () => {
 		expect(result.failed).toContain("broken");
 		cleanup();
 	});
+
+	// #526: a reload that changes only `roots` on a client advertising the roots
+	// capability updates in place (notifications/roots/list_changed), no reconnect.
+	it("updates roots in place without reconnecting when only roots changed", async () => {
+		const { appContext, cleanup } = createMockAppContext();
+		const oldServer = {
+			name: "fs",
+			transport: "stdio" as const,
+			command: "cmd",
+			roots: ["/workspace/a"],
+		};
+		const setRootsCalls: string[][] = [];
+		let disconnects = 0;
+		const existing = {
+			...makeMockClient(oldServer),
+			advertisesRoots: () => true,
+			setRoots: async (roots: string[]) => {
+				setRootsCalls.push(roots);
+				return true;
+			},
+			disconnect: async () => {
+				disconnects++;
+			},
+		} as unknown as MCPClient;
+		const mcpClientsMap = new Map<string, MCPClient>([["fs", existing]]);
+		const mcpServerNames = new Set<string>(["fs"]);
+		const confirmGates = new Map<string, string[]>();
+		let created = 0;
+
+		const result = await reloadMcpServers({
+			appContext: appContext as unknown as AppContext,
+			mcpClientsMap,
+			mcpServerNames,
+			confirmGates,
+			sandbox: null,
+			commandContext: {
+				db: appContext.db,
+				siteId: appContext.siteId,
+				eventBus: appContext.eventBus,
+				logger: appContext.logger,
+				mcpClients: mcpClientsMap,
+			},
+			oldConfig: { servers: [oldServer] },
+			newConfig: { servers: [{ ...oldServer, roots: ["/workspace/a", "/workspace/b"] }] },
+			createClient: (config) => {
+				created++;
+				return makeMockClient(config);
+			},
+		});
+
+		expect(setRootsCalls).toEqual([["/workspace/a", "/workspace/b"]]);
+		expect(disconnects).toBe(0);
+		expect(created).toBe(0);
+		expect(mcpClientsMap.get("fs")).toBe(existing);
+		expect(result.changed).toEqual(["fs"]);
+		cleanup();
+	});
+
+	it("reconnects when roots change alongside another field", async () => {
+		const { appContext, cleanup } = createMockAppContext();
+		const oldServer = { name: "fs", transport: "stdio" as const, command: "cmd", roots: ["/a"] };
+		let setRootsCalled = false;
+		const existing = {
+			...makeMockClient(oldServer),
+			advertisesRoots: () => true,
+			setRoots: async () => {
+				setRootsCalled = true;
+				return true;
+			},
+		} as unknown as MCPClient;
+		const mcpClientsMap = new Map<string, MCPClient>([["fs", existing]]);
+		let created = 0;
+
+		await reloadMcpServers({
+			appContext: appContext as unknown as AppContext,
+			mcpClientsMap,
+			mcpServerNames: new Set(["fs"]),
+			confirmGates: new Map(),
+			sandbox: null,
+			commandContext: {
+				db: appContext.db,
+				siteId: appContext.siteId,
+				eventBus: appContext.eventBus,
+				logger: appContext.logger,
+				mcpClients: mcpClientsMap,
+			},
+			oldConfig: { servers: [oldServer] },
+			newConfig: { servers: [{ ...oldServer, command: "cmd2", roots: ["/b"] }] },
+			createClient: (config) => {
+				created++;
+				return {
+					...makeMockClient(config),
+					getServerDescription: () => undefined,
+					getServerInstructions: () => undefined,
+				} as unknown as MCPClient;
+			},
+		});
+
+		expect(setRootsCalled).toBe(false);
+		expect(created).toBe(1);
+		cleanup();
+	});
 });
 
 describe("reconnectResolvedMcpServer (R-MO13b + §7 smoke 2026-10-10)", () => {

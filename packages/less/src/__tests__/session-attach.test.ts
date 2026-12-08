@@ -83,6 +83,7 @@ describe("performAttach", () => {
 
 		// Mock McpServerManager
 		mockMcpManager = {
+			setRoots: vi.fn(async () => []),
 			ensureAllEnabled: vi.fn(async () => {
 				callOrder.push("ensureAllEnabled");
 			}),

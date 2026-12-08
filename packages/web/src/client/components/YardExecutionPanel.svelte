@@ -174,24 +174,24 @@
 			>
 				<span class="caret" aria-hidden="true">{open ? "▾" : "▸"}</span>
 				<span class="status-dot" aria-hidden="true"></span>
-				{#if node.ordinal !== undefined}<span class="ordinal mono">{node.ordinal}</span>{/if}
+				{#if node.ordinal !== undefined}<span class="ordinal tnum">{node.ordinal}</span>{/if}
 				<span class="kind-icon" aria-hidden="true">{KIND_ICON[node.kind]}</span>
 				<span class="step-label">{node.label}</span>
 				{#if node.detailLabel}<span class="step-detail-label mono">{node.detailLabel}</span>{/if}
-				{#if node.kind === "all"}<span class="badge mono">×{node.children.length}</span>{/if}
-				{#if leaves && leaves.total && node.kind !== "run"}<span class="badge mono"
+				{#if node.kind === "all"}<span class="badge tnum">×{node.children.length}</span>{/if}
+				{#if leaves && leaves.total && node.kind !== "run"}<span class="badge tnum"
 						>{leaves.done}/{leaves.total}</span
 					>{/if}
 				<span class="spacer"></span>
 				<span class="step-status" aria-label={`Status: ${STATUS_LABEL[node.status]}`}
 					>{STATUS_LABEL[node.status]}</span
 				>
-				{#if node.durationMs !== undefined}<span class="badge duration mono"
+				{#if node.durationMs !== undefined}<span class="badge duration tnum"
 						>{formatDuration(node.durationMs)}</span
 					>{/if}
 			</button>
 			{#if node.threadId}
-				<a class="aux-link mono" href={`#/line/${node.threadId}`} title="Open the aux line"
+				<a class="aux-link" href={`#/line/${node.threadId}`} title="Open the aux line"
 					>open line ↗</a
 				>
 			{/if}
@@ -317,7 +317,7 @@
 						{#if box.role === "step"}
 							<span class="node-text" aria-hidden="true">
 								<span class="node-name">{box.node.detailLabel || box.node.label}</span>
-								<span class="node-meta mono"
+								<span class="node-meta"
 									>{box.node.label} · {STATUS_LABEL[
 										box.node.status
 									]}{#if box.node.durationMs !== undefined}
@@ -469,7 +469,8 @@
 		padding: 6px 12px;
 		border-bottom: 1px solid var(--rule-soft);
 		color: var(--ink-2);
-		font: 10px var(--font-mono);
+		font: 10px var(--font-body);
+		font-variant-numeric: tabular-nums;
 	}
 	.failure-count {
 		color: var(--err);
@@ -555,7 +556,7 @@
 		background: transparent;
 		color: var(--ink);
 		cursor: pointer;
-		font: 12px/1.3 var(--font-mono);
+		font: 12px/1.3 var(--font-body);
 		text-align: left;
 	}
 	.step-toggle:hover {
@@ -642,11 +643,11 @@
 		border-left: 2px solid var(--step);
 		background: var(--paper-2);
 		color: var(--ink-2);
-		font: 11px/1.4 var(--font-mono);
+		font: 11px/1.4 var(--font-body);
 	}
 	.muted {
 		color: var(--ink-2);
-		font: 11px var(--font-mono);
+		font: 11px var(--font-body);
 	}
 	.empty {
 		padding: 6px;
@@ -681,7 +682,8 @@
 		border: 1px solid var(--rule-soft);
 		border-top: 0;
 		color: var(--ink-2);
-		font: 10px var(--font-mono);
+		font: 10px var(--font-body);
+		font-variant-numeric: tabular-nums;
 	}
 	.timing {
 		margin: 6px 0 0;
@@ -702,7 +704,7 @@
 		padding: 9px 12px;
 		cursor: pointer;
 		color: var(--ink-2);
-		font: 700 10px var(--font-mono);
+		font: 700 10px var(--font-body);
 		letter-spacing: 0.07em;
 		list-style: none;
 		text-transform: uppercase;
@@ -809,7 +811,8 @@
 	}
 	.duration-mark {
 		fill: var(--ink-2);
-		font: 9px var(--font-mono);
+		font: 9px var(--font-body);
+		font-variant-numeric: tabular-nums;
 	}
 	.schematic-node {
 		--step: var(--idle);
@@ -826,7 +829,7 @@
 		background: var(--paper-2);
 		color: var(--ink);
 		cursor: pointer;
-		font: 11px/1.25 var(--font-mono);
+		font: 11px/1.25 var(--font-body);
 		text-align: left;
 	}
 	.schematic-node.status-running {

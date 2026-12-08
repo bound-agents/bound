@@ -858,6 +858,15 @@ export interface BoundClientEvents {
 	 * to truth rather than drifting the way local tallying would.
 	 */
 	"background:count": (data: { thread_id: string; count: number }) => void;
+	/** Live `notifications/progress` update for an in-flight MCP tool call (#521). */
+	"mcp:progress": (data: {
+		thread_id: string;
+		server: string;
+		tool: string;
+		progress: number;
+		total?: number;
+		message?: string;
+	}) => void;
 	"tool:call": (call: ToolCallRequest) => void;
 	"tool:cancel": (event: ToolCancelEvent) => void;
 	/** A thread was bound to this headless workspace session (#342). */

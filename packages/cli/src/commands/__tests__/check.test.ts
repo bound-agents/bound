@@ -127,4 +127,38 @@ describe("check commands", () => {
 			new Response("<html>bad gateway</html>", { status: 502 })) as unknown as typeof fetch;
 		await expect(checkRun(db, "disk", {})).rejects.toThrow("HTTP 502): Unknown error");
 	});
+
+	it("run handles unreachable daemon, body.error, and stderr output", async () => {
+		checkCreate(db, SITE_ID, { name: "disk", command: "df" });
+		globalThis.fetch = (async () => {
+			throw new Error("ECONNREFUSED");
+		}) as unknown as typeof fetch;
+		await expect(checkRun(db, "disk", { url: "http://h:1" })).rejects.toThrow("Cannot reach bound");
+
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ error: "sandbox failed" }), {
+				status: 200,
+			})) as unknown as typeof fetch;
+		output.length = 0;
+		await checkRun(db, "disk", { url: "http://h:1" });
+		expect(output).toContain("Error:   sandbox failed");
+
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					exit_code: 2,
+					timed_out: true,
+					fired: false,
+					seeded: true,
+					delivered: true,
+					stdout: "",
+					stderr: "warn line",
+				}),
+				{ status: 200 },
+			)) as unknown as typeof fetch;
+		output.length = 0;
+		await checkRun(db, "disk", { url: "http://h:1", fire: true });
+		expect(output).toContain("--- stderr ---");
+		expect(output).toContain("warn line");
+	});
 });

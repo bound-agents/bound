@@ -363,7 +363,9 @@
 												</Btn>
 											{/if}
 											<div class="spacer"></div>
-											<span class="adv-id-stamp mono">ID · {adv.id.slice(0, 12)}</span>
+											<span class="adv-id-stamp"
+												>ID · <span class="mono">{adv.id.slice(0, 12)}</span></span
+											>
 										</div>
 									{/if}
 								{/if}
@@ -598,7 +600,7 @@
 	}
 
 	.caret {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--ink-3);
 		transition: transform 0.15s ease;
@@ -633,7 +635,7 @@
 		border: none;
 		padding: 0;
 		margin: 0;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 12px;
 		color: var(--accent);
 		cursor: pointer;
@@ -691,7 +693,7 @@
 	}
 
 	.adv-id-stamp {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		color: var(--ink-4);
 		letter-spacing: 0.14em;

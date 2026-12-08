@@ -284,7 +284,8 @@
 	}
 
 	.lm-count {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 18px;
 		fill: var(--ink);
 	}

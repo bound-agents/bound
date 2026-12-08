@@ -19,10 +19,15 @@ function recordingRunner(
 	const calls: { command: string; args: readonly string[] }[] = [];
 	const run: AclCommandRunner = (command, args) => {
 		calls.push({ command, args });
-		const o = overrides[command];
+		const base =
+			command
+				.split(/[\\/]/)
+				.at(-1)
+				?.replace(/\.exe$/i, "")
+				.toLowerCase() ?? command;
+		const o = overrides[base] ?? overrides[command];
 		if (o) return { status: o.status, stdout: o.stdout ?? "", stderr: o.stderr ?? "" };
-		if (command === "whoami")
-			return { status: 0, stdout: `"DESKTOP\\user","${SID}"\r\n`, stderr: "" };
+		if (base === "whoami") return { status: 0, stdout: `"DESKTOP\\user","${SID}"\r\n`, stderr: "" };
 		return { status: 0, stdout: "processed file", stderr: "" };
 	};
 	return { run, calls };
@@ -51,9 +56,12 @@ describe("enforceOwnerOnlyAcl (R-CS3)", () => {
 		const { run, calls } = recordingRunner();
 		enforceOwnerOnlyAcl("C:\\data\\vault.key", { platform: "win32", run });
 		expect(calls).toEqual([
-			{ command: "whoami", args: ["/user", "/fo", "csv", "/nh"] },
 			{
-				command: "icacls",
+				command: expect.stringMatching(/System32\\whoami\.exe$/),
+				args: ["/user", "/fo", "csv", "/nh"],
+			},
+			{
+				command: expect.stringMatching(/System32\\icacls\.exe$/),
 				args: ["C:\\data\\vault.key", "/inheritance:r", "/grant:r", `*${SID}:(F)`],
 			},
 		]);
@@ -64,7 +72,7 @@ describe("enforceOwnerOnlyAcl (R-CS3)", () => {
 		expect(() => enforceOwnerOnlyAcl("C:\\data\\vault.key", { platform: "win32", run })).toThrow(
 			/access denied/,
 		);
-		expect(calls.map((c) => c.command)).toEqual(["whoami"]);
+		expect(calls.map((c) => c.command)).toEqual([expect.stringMatching(/System32\\whoami\.exe$/)]);
 	});
 
 	it("fails closed when icacls fails", () => {
@@ -87,7 +95,7 @@ describe("writeVaultKeyRingFile owner-only ACL (R-CS3)", () => {
 		const { run, calls } = recordingRunner();
 		const { ring } = mintVaultKey(emptyVaultKeyRing());
 		writeVaultKeyRingFile(path, ring, { platform: "win32", run });
-		const icacls = calls.find((c) => c.command === "icacls");
+		const icacls = calls.find((c) => /icacls\.exe$/i.test(c.command));
 		expect(icacls).toBeDefined();
 		const target = icacls?.args[0] ?? "";
 		expect(target).not.toBe(path);

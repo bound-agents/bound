@@ -268,16 +268,16 @@
 						<span>
 							<StatusChip status={task.status === "claimed" ? "running" : (task.status as never)} />
 						</span>
-						<span class="task-name mono">{task.displayName}</span>
+						<span class="task-name">{task.displayName}</span>
 						<span class="task-type">
 							<LineBadge lineIndex={lineIdx} size="compact" label={task.type[0]?.toUpperCase()} />
 							<span class="type-label">{task.type}</span>
 						</span>
-						<span class="schedule mono">{task.schedule ?? "—"}</span>
-						<span class="mono tnum">{formatTime(task.next_run_at)}</span>
-						<span class="mono tnum dim-value">{formatTime(task.last_run_at)}</span>
-						<span class="mono tnum dim-value right">{formatDuration(task.lastDurationMs)}</span>
-						<span class="mono dim-value">{task.hostName ?? "—"}</span>
+						<span class="schedule">{task.schedule ?? "—"}</span>
+						<span class="tnum">{formatTime(task.next_run_at)}</span>
+						<span class="tnum dim-value">{formatTime(task.last_run_at)}</span>
+						<span class="tnum dim-value right">{formatDuration(task.lastDurationMs)}</span>
+						<span class="dim-value">{task.hostName ?? "—"}</span>
 						<span class="right">
 							{#if canCancel(task.status)}
 								{#if confirmCancelId === task.id}
@@ -328,7 +328,7 @@
 									</div>
 									<div class="detail-row">
 										<span class="detail-kicker kicker">Runs</span>
-										<span class="detail-value mono">
+										<span class="detail-value">
 											{task.run_count}{task.consecutive_failures > 0
 												? ` (${task.consecutive_failures} failures)`
 												: ""}
@@ -337,7 +337,7 @@
 									<div class="detail-row">
 										<span class="detail-kicker kicker">History</span>
 										<button
-											class="history-toggle mono"
+											class="history-toggle"
 											class:off={task.no_history}
 											disabled={togglingHistoryId === task.id}
 											onclick={(e) => {
@@ -358,7 +358,7 @@
 									<div class="detail-row">
 										<span class="detail-kicker kicker">Fallback</span>
 										<button
-											class="history-toggle fallback-toggle mono"
+											class="history-toggle fallback-toggle"
 											class:off={!task.allow_fallback}
 											disabled={togglingFallbackId === task.id}
 											onclick={(e) => {
@@ -378,11 +378,11 @@
 									</div>
 									<div class="detail-row">
 										<span class="detail-kicker kicker">Schedule</span>
-										<span class="detail-value mono">{task.schedule ?? "—"}</span>
+										<span class="detail-value">{task.schedule ?? "—"}</span>
 									</div>
 									<div class="detail-row">
 										<span class="detail-kicker kicker">Host</span>
-										<span class="detail-value mono">{task.hostName ?? "—"}</span>
+										<span class="detail-value">{task.hostName ?? "—"}</span>
 									</div>
 									{#if task.thread_id}
 										{@const threadId = task.thread_id}
@@ -530,7 +530,7 @@
 	}
 
 	.chevron {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		color: var(--ink-3);
 		transition: transform 0.15s ease;
 	}
@@ -540,7 +540,7 @@
 	}
 
 	.task-name {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 12.5px;
 		color: var(--ink);
 		overflow: hidden;
@@ -561,7 +561,7 @@
 	}
 
 	.schedule {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11.5px;
 		color: var(--ink-2);
 	}
@@ -595,7 +595,7 @@
 	}
 
 	.err-badge {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		color: var(--err);
 		background: rgba(178, 34, 34, 0.08);
@@ -666,7 +666,8 @@
 	}
 
 	.detail-value {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 12px;
 		color: var(--ink);
 	}
@@ -696,7 +697,7 @@
 		border: 1px solid var(--accent);
 		border-radius: 3px;
 		padding: 1px 8px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--accent);
 		cursor: pointer;

@@ -972,7 +972,7 @@
 	}
 
 	.state-chip {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		padding: 2px 8px;
 		border: 1px solid var(--rule-soft);

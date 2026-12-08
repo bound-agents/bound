@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { insertDurableWork, insertRow, listFreshRemotePlatforms } from "@bound/core";
+import { insertDurableWork, insertRow, listFreshRemotePlatforms, softDelete } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import {
 	counter,
@@ -21,6 +21,7 @@ import {
 	type ConnectorHandleRecord,
 	getAllActiveConnectorHandles,
 	getConnectorHandle,
+	getConnectorHandlesByServer,
 	updateConnectorHandleCursor,
 } from "./connector-handle.js";
 import { compareCursors } from "./cursor-order.js";
@@ -30,7 +31,9 @@ import {
 	CLIENT_POLL_FLOOR_MS,
 	type DeliveryMode,
 	EVENTS_EXTENSION_ID,
+	EVENTS_NOTIFICATION_METHODS,
 	EventsErrorCode,
+	type EventsNotificationMethod,
 	errorNotificationParamsSchema,
 	eventNotificationParamsSchema,
 	eventsListResultSchema,
@@ -164,6 +167,24 @@ export interface PlatformServerEntry {
 	stdioHandle?: StdioServerHandle;
 	/** `subscriptions/listen` stream carrying `notifications/tools/list_changed`. */
 	toolsListSubscription?: McpSubscription;
+}
+
+/**
+ * An external MCP server (from `mcp.json` or the cluster registry) that
+ * advertises `io.modelcontextprotocol/events`. The registry drives its
+ * `events/stream` / `events/poll` subscriptions through the same machinery as
+ * in-process connectors; the source owns the connection. `getClient` is read
+ * per request because a reconnect swaps the SDK client, and
+ * `onEventsNotification` must survive that swap.
+ */
+export interface ExternalEventSource {
+	getClient(): Client | undefined;
+	onEventsNotification(listener: (method: string, params: unknown) => void): () => void;
+}
+
+interface ExternalServerEntry {
+	source: ExternalEventSource;
+	unsubscribe: () => void;
 }
 
 export interface PlatformMcpRegistryDeps {
@@ -377,6 +398,13 @@ export class PlatformMcpRegistry {
 	/** `task:status` / `task:completed` listeners that end activity for a finished task. */
 	private taskStatusListener: ((payload: EventMap["task:status"]) => void) | null = null;
 	private taskCompletedListener: ((payload: EventMap["task:completed"]) => void) | null = null;
+	/** External MCP servers offering the Events extension, keyed by mcp.json name. */
+	private externalServers = new Map<string, ExternalServerEntry>();
+	/** External servers whose `mcp-events:<name>` leadership this host holds. */
+	private externalLeaders = new Set<string>();
+	/** `connector:handle_synced` listener; installed while this host leads any external server. */
+	private externalHandleSyncedListener:
+		((payload: EventMap["connector:handle_synced"]) => void) | null = null;
 
 	constructor(deps: PlatformMcpRegistryDeps) {
 		this.deps = deps;
@@ -509,40 +537,12 @@ export class PlatformMcpRegistry {
 		// (`setNotificationHandler`; the internal dispatch table is not a
 		// supported seam). Every `notifications/events/*` message carries its
 		// stream's request id in `_meta`; routing is by that id alone.
-		client.setNotificationHandler(
-			"notifications/events/active",
-			{ params: activeNotificationParamsSchema },
-			(params) => this.onStreamActive(name, params),
-		);
-		client.setNotificationHandler(
-			"notifications/events/event",
-			{ params: eventNotificationParamsSchema },
-			(params) => this.onStreamEvent(name, params),
-		);
-		client.setNotificationHandler(
-			"notifications/events/heartbeat",
-			{ params: heartbeatNotificationParamsSchema },
-			(params) => {
-				const sub = this.routeStreamMessage(name, params);
-				if (sub) this.persistCursorIfChanged(sub, params.cursor);
-			},
-		);
-		client.setNotificationHandler(
-			"notifications/events/error",
-			{ params: errorNotificationParamsSchema },
-			(params) => {
-				const sub = this.routeStreamMessage(name, params);
-				if (!sub) return;
-				this.deps.logger.warn(
-					`Stream error for handle ${sub.handleId} (${params.error.code} ${params.error.message}); stream stays open`,
-				);
-			},
-		);
-		client.setNotificationHandler(
-			"notifications/events/terminated",
-			{ params: errorNotificationParamsSchema },
-			(params) => this.onStreamTerminated(name, params),
-		);
+		const passthrough = z.object({}).passthrough();
+		for (const method of EVENTS_NOTIFICATION_METHODS) {
+			client.setNotificationHandler(method, { params: passthrough }, (params) =>
+				this.dispatchEventsNotification(name, method, params),
+			);
+		}
 
 		client.setNotificationHandler("notifications/tools/list_changed", async () => {
 			// Re-discover tools when the server signals its list changed.
@@ -607,7 +607,204 @@ export class PlatformMcpRegistry {
 	 * Returns the MCP client for a given platform server name.
 	 */
 	getClient(name: string): Client | undefined {
-		return this.servers.get(name)?.client;
+		return this.servers.get(name)?.client ?? this.externalServers.get(name)?.source.getClient();
+	}
+
+	/**
+	 * Registers an external MCP server that advertises the Events extension so
+	 * `connector` discovery and subscriptions reach it. Registration alone does
+	 * not subscribe: handles activate only while this host holds the server's
+	 * leadership ({@link setExternalEventLeadership}). An in-process connector
+	 * owns its name; a colliding external server is refused (returns false).
+	 */
+	registerExternalEventServer(name: string, source: ExternalEventSource): boolean {
+		if (this.servers.has(name)) {
+			this.deps.logger.warn(
+				`[platforms-mcp] External MCP server '${name}' collides with a platform connector; events disabled for it`,
+			);
+			return false;
+		}
+		this.externalServers.get(name)?.unsubscribe();
+		const unsubscribe = source.onEventsNotification((method, params) => {
+			if (!(EVENTS_NOTIFICATION_METHODS as readonly string[]).includes(method)) return;
+			this.dispatchEventsNotification(name, method as EventsNotificationMethod, params);
+		});
+		this.externalServers.set(name, { source, unsubscribe });
+		return true;
+	}
+
+	/** Drops an external event server: stops its subscriptions and leadership. */
+	unregisterExternalEventServer(name: string): void {
+		const entry = this.externalServers.get(name);
+		if (!entry) return;
+		this.stopSubscriptionsForServer(name);
+		entry.unsubscribe();
+		this.externalServers.delete(name);
+		this.externalLeaders.delete(name);
+		this.syncExternalHandleListener();
+	}
+
+	/** True when `name` is a registered external (mcp.json / cluster) event server. */
+	isExternalEventServer(name: string): boolean {
+		return this.externalServers.has(name);
+	}
+
+	/** Names of registered external event servers. */
+	getExternalEventServerNames(): string[] {
+		return Array.from(this.externalServers.keys());
+	}
+
+	/**
+	 * Grants or revokes this host's subscription leadership for one external
+	 * event server. Gaining it activates every live handle bound to the server
+	 * (resuming from stored cursors) and starts activating handles that arrive
+	 * via sync; losing it stops the server's subscriptions so exactly one host
+	 * in the cluster delivers.
+	 */
+	async setExternalEventLeadership(name: string, leader: boolean): Promise<void> {
+		if (!leader) {
+			this.externalLeaders.delete(name);
+			this.stopSubscriptionsForServer(name);
+			this.syncExternalHandleListener();
+			return;
+		}
+		if (!this.externalServers.has(name)) return;
+		this.externalLeaders.add(name);
+		this.syncExternalHandleListener();
+		for (const handle of getConnectorHandlesByServer(this.deps.db, name)) {
+			if (!handle.task_id) continue;
+			try {
+				await this.activateSubscription(handle);
+			} catch (err) {
+				// Same posture as reconnectAll: leadership gain is not the
+				// subscription-creation moment, so a rejection keeps the handle.
+				this.deps.logger.warn(
+					`Skipping handle ${handle.id} during reconnect: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+	}
+
+	/** True when this host holds subscription leadership for an external server. */
+	isExternalEventLeader(name: string): boolean {
+		return this.externalLeaders.has(name);
+	}
+
+	private syncExternalHandleListener(): void {
+		if (this.externalLeaders.size > 0 && !this.externalHandleSyncedListener) {
+			const listener = (payload: EventMap["connector:handle_synced"]) => {
+				void this.activateSyncedExternalHandle(payload.handle_id);
+			};
+			this.externalHandleSyncedListener = listener;
+			this.deps.eventBus.on("connector:handle_synced", listener);
+		} else if (this.externalLeaders.size === 0 && this.externalHandleSyncedListener) {
+			this.deps.eventBus.off("connector:handle_synced", this.externalHandleSyncedListener);
+			this.externalHandleSyncedListener = null;
+		}
+	}
+
+	/**
+	 * Activates a synced handle for an external server this host leads. A
+	 * permanent rejection rolls the handle and task back so the deletion
+	 * propagates to the attaching host (it had no client to validate against).
+	 */
+	private async activateSyncedExternalHandle(handleId: string): Promise<void> {
+		const handle = getConnectorHandle(this.deps.db, handleId);
+		if (!handle) {
+			// A detach elsewhere synced a tombstone: stop delivering here.
+			const sub = this.activeSubscriptions.get(handleId);
+			if (sub && this.externalServers.has(sub.serverName)) this.stopSubscription(handleId);
+			return;
+		}
+		if (!handle.task_id || !this.externalLeaders.has(handle.server_name)) return;
+		if (this.activeSubscriptions.has(handle.id)) return;
+		try {
+			await this.activateSubscription(handle);
+		} catch (err) {
+			if (isSubscriptionRejected(err)) {
+				this.deps.logger.warn(
+					`[platforms-mcp] Rolling back synced handle ${handle.id}: MCP server '${handle.server_name}' rejected the subscription: ${err instanceof Error ? err.message : String(err)}`,
+				);
+				softDelete(this.deps.db, "connector_handles", handle.id, this.deps.siteId);
+				softDelete(this.deps.db, "tasks", handle.task_id, this.deps.siteId);
+			} else {
+				this.deps.logger.error(
+					`[platforms-mcp] Failed to activate synced handle ${handle.id}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+	}
+
+	private stopSubscriptionsForServer(name: string): void {
+		for (const sub of Array.from(this.activeSubscriptions.values())) {
+			if (sub.serverName === name) this.stopSubscription(sub.handleId);
+		}
+	}
+
+	/**
+	 * Validates one `notifications/events/*` message against its method's
+	 * schema and routes it. Shared by in-process connectors and external
+	 * servers; a malformed message is dropped.
+	 */
+	private dispatchEventsNotification(
+		serverName: string,
+		method: EventsNotificationMethod,
+		raw: unknown,
+	): void {
+		const drop = () =>
+			this.deps.logger.debug?.(`Dropping malformed ${method} from '${serverName}'`);
+		switch (method) {
+			case "notifications/events/active": {
+				const parsed = activeNotificationParamsSchema.safeParse(raw);
+				if (!parsed.success) {
+					drop();
+					return;
+				}
+				this.onStreamActive(serverName, parsed.data);
+				return;
+			}
+			case "notifications/events/event": {
+				const parsed = eventNotificationParamsSchema.safeParse(raw);
+				if (!parsed.success) {
+					drop();
+					return;
+				}
+				this.onStreamEvent(serverName, parsed.data);
+				return;
+			}
+			case "notifications/events/heartbeat": {
+				const parsed = heartbeatNotificationParamsSchema.safeParse(raw);
+				if (!parsed.success) {
+					drop();
+					return;
+				}
+				const sub = this.routeStreamMessage(serverName, parsed.data);
+				if (sub) this.persistCursorIfChanged(sub, parsed.data.cursor);
+				return;
+			}
+			case "notifications/events/error": {
+				const parsed = errorNotificationParamsSchema.safeParse(raw);
+				if (!parsed.success) {
+					drop();
+					return;
+				}
+				const sub = this.routeStreamMessage(serverName, parsed.data);
+				if (!sub) return;
+				this.deps.logger.warn(
+					`Stream error for handle ${sub.handleId} (${parsed.data.error.code} ${parsed.data.error.message}); stream stays open`,
+				);
+				return;
+			}
+			case "notifications/events/terminated": {
+				const parsed = errorNotificationParamsSchema.safeParse(raw);
+				if (!parsed.success) {
+					drop();
+					return;
+				}
+				this.onStreamTerminated(serverName, parsed.data);
+				return;
+			}
+		}
 	}
 
 	/**
@@ -1516,6 +1713,18 @@ export class PlatformMcpRegistry {
 			return;
 		}
 
+		if (
+			this.externalServers.has(handle.server_name) &&
+			!this.externalLeaders.has(handle.server_name)
+		) {
+			// Another host (or none yet) holds this server's subscription
+			// leadership; it activates the handle when the row syncs there.
+			this.deps.logger.debug?.(
+				`Not activating handle ${handle.id} here: this host does not lead '${handle.server_name}' events`,
+			);
+			return;
+		}
+
 		const client = this.getClient(handle.server_name);
 		if (client && !this.supportsEvents(client)) {
 			this.deps.logger.warn(
@@ -1573,6 +1782,8 @@ export class PlatformMcpRegistry {
 		this.deps.logger.info(`Reconnecting ${handles.length} connector handles`);
 		for (const handle of handles) {
 			if (!handle.task_id) continue; // orphan handle, skip
+			// External event servers reconnect under their own leadership.
+			if (this.externalServers.has(handle.server_name)) continue;
 			try {
 				await this.activateSubscription(handle);
 			} catch (err) {
@@ -1854,8 +2065,11 @@ export class PlatformMcpRegistry {
 			this.deps.eventBus.off("task:completed", this.taskCompletedListener);
 			this.taskCompletedListener = null;
 		}
-		// Stop all subscriptions
-		for (const handleId of Array.from(this.activeSubscriptions.keys())) {
+		// Stop platform-connector subscriptions. External event servers keep
+		// theirs: they are governed by their own `mcp-events:<name>` leadership.
+		for (const sub of Array.from(this.activeSubscriptions.values())) {
+			if (this.externalServers.has(sub.serverName)) continue;
+			const handleId = sub.handleId;
 			this.stopSubscription(handleId);
 		}
 

@@ -80,11 +80,11 @@ Status values in the tables below:
 
 ## Client features (server-initiated requests)
 
-Bound does not currently implement server-initiated MCP client capabilities on any surface.
+Bound supports MCP Roots on both Bound server and `boundless`. Sampling and Elicitation are not yet implemented.
 
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
-| Roots (`roots/list`, `notifications/roots/list_changed`) | Not supported | Not supported | Workspace roots are not advertised to MCP servers. |
+| Roots (`roots/list`, `notifications/roots/list_changed`) | Supported | Supported | `boundless` advertises the attached working directory and configured workspace roots and notifies on root changes. Bound server advertises configured per-server `roots` and notifies on reload. |
 | Sampling (`sampling/createMessage`) | Not supported | Not supported | Servers cannot request model completions through Bound. |
 | Elicitation (`elicitation/create`) | Not supported | Not supported | Servers cannot prompt operators for structured input during a tool call. |
 
@@ -92,12 +92,12 @@ Bound does not currently implement server-initiated MCP client capabilities on a
 
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
-| MCP Apps (`io.modelcontextprotocol/ui`) | Partial | Not supported | Bound records tool UI bindings and renders interactive app UIs in the web UI over Bound's same-origin proxy in a sandboxed iframe (inline and fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`). Supported for `http` servers only; `stdio` servers are excluded. |
-| Events (`io.modelcontextprotocol/events`) | Partial | Not supported | Implemented for platform connectors via `events/list`, push `events/stream`, and `events/poll`. General `mcp.json` and cluster-registered servers do not support event subscriptions yet. |
+| MCP Apps (`io.modelcontextprotocol/ui`) | Supported | Not supported | Bound records tool UI bindings and renders interactive app UIs in the web UI over Bound's same-origin proxy in a sandboxed iframe (inline and fullscreen modes, theme variables, CSP, `ui/open-link`, `ui/message`, and `ui/update-model-context`) for both `http` and `stdio` servers. |
+| Events (`io.modelcontextprotocol/events`) | Supported | Not supported | Implemented for both built-in platform connectors and external `mcp.json` / cluster-registered servers via `events/list`, push `events/stream`, and cursor-backed `events/poll`, wired through `connector` and `connector_handles` with leader-elected activation. |
 | Logging (`logging/setLevel`, `notifications/message`) | Supported | Supported | Forwards server log notifications into Bound's structured logger and configures per-server `log_level` when advertised. |
 | Argument completions (`completion/complete`) | Supported | Not supported | Run `complete <server> --prompt <name> --argument <arg> [--value <prefix>]` or `complete <server> --template <uriTemplate> --argument <variable>` in the sandbox. Extra `--<name> <value>` flags pass already-filled arguments as context. Requires a server that advertises `capabilities.completions`; local to the host that owns the server. |
-| Progress notifications (`notifications/progress`) | Not supported | Not supported | Progress tokens are not requested and progress notifications are ignored. |
-| Request cancellation (`notifications/cancelled`) | Not supported | Not supported | In-flight external MCP requests are not cancelled via protocol notifications. |
+| Progress notifications (`notifications/progress`) | Supported | Supported | Attaches `_meta.progressToken` to MCP tool calls and forwards `notifications/progress` updates to live tool-call UIs. |
+| Request cancellation (`notifications/cancelled`) | Supported | Supported | Propagates `AbortSignal` from turn aborts and timeouts to upstream `callTool`, `readResource`, and `getPrompt` requests so the SDK emits `notifications/cancelled`. |
 | Tasks (`tasks/*`) | Not supported | Not supported | Protocol-level asynchronous MCP tasks are unused. |
 
 ## Related pages

@@ -244,13 +244,14 @@
 	.host-label {
 		font-size: 12px;
 		fill: var(--ink);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-weight: 500;
 	}
 
 	.bar-label {
 		font-size: 11px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-weight: 500;
 	}
 

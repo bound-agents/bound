@@ -4,7 +4,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { AgentLoopConfig, ClientToolResolver } from "@bound/agent";
+import type { AgentLoopConfig, ClientToolResolver, MCPClient } from "@bound/agent";
 import {
 	awaitPlatformRequestResponse,
 	createLateResponseTracker,
@@ -38,6 +38,7 @@ import {
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
 	findCheckById,
+	findFreshMcpEventHost,
 	findFreshPlatformHost,
 	findLatestTaskSettingsForThread,
 	findThreadAgentIdById,
@@ -95,6 +96,7 @@ import { createSyncServer, createWebServer } from "@bound/web";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler";
 import type { AgentLoopFactory } from "./agent-factory.js";
+import { McpEventServerSync } from "./mcp-events.js";
 import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./platform-tools.js";
 import {
 	createWsTransportHolderStubs,
@@ -155,8 +157,12 @@ export function createRemotePlatformRequest(
 		// Pick a *fresh* remote host (heartbeat within stale threshold) that
 		// advertises this platform. Filtering on freshness here is what
 		// turns the failure mode of "remote daemon crashed silently" from
-		// a 15s relay timeout into an immediate descriptive error.
-		const targetSiteId = findFreshPlatformHost(deps.db, serverName, deps.siteId);
+		// a 15s relay timeout into an immediate descriptive error. External
+		// MCP servers offering the Events extension are found through
+		// `hosts.mcp_capabilities` (any connected host answers `events/list`).
+		const targetSiteId =
+			findFreshPlatformHost(deps.db, serverName, deps.siteId) ??
+			findFreshMcpEventHost(deps.db, serverName, deps.siteId);
 		if (!targetSiteId) {
 			throw new Error(
 				`No fresh remote host found for platform server '${serverName}' (no advertising peer has heart-beated within the stale threshold)`,
@@ -406,6 +412,11 @@ export interface ServerResult {
 	 * so the node's teardown must stop them. Idempotent.
 	 */
 	stopScanIntervals: () => void;
+	/**
+	 * Reconciles external MCP Events servers (#517) against the live MCP client
+	 * map. Call after every MCP reload or reconnect.
+	 */
+	syncMcpEventServers: () => Promise<void>;
 	wsTransportHolder: WsTransportHolder;
 }
 
@@ -438,6 +449,8 @@ export interface ServerDeps {
 	 * registered after boot. Absent → the local `mcp.json` snapshot.
 	 */
 	getMcpConfig?: () => McpConfig | null;
+	/** Live MCP client map; event-capable servers are wired into the connector registry. */
+	mcpClients?: Map<string, MCPClient>;
 	/** #377 operator sync reconnect, forwarded to `POST /api/status/sync-reconnect`. */
 	forceSyncReconnect?: ForceSyncReconnect;
 	/** Replicated credential store (#493), forwarded to `/api/credentials` (web router only). */
@@ -457,6 +470,12 @@ export interface ServerDeps {
 	 * locally-owned app-bearing server. Null on a host with no oauth MCP server.
 	 */
 	getMcpAppAccessToken?: import("@bound/web").WebServerConfig["getMcpAppAccessToken"] | null;
+	/**
+	 * stdio MCP App bridge (#508). Forwarded to the web server so the MCP-Apps proxy
+	 * answers browser requests for a locally-supervised stdio server from its
+	 * connected client.
+	 */
+	serveStdioMcpApp?: import("@bound/agent").StdioMcpAppProxy;
 	/**
 	 * Explicit network binding, threaded from `startNode`. Each field defaults to
 	 * the production environment-variable behavior when omitted, so the `bound
@@ -514,6 +533,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		relayProcessor,
 		oauthMcpBridge,
 		getMcpAppAccessToken,
+		serveStdioMcpApp,
 		ports,
 		scanIntervals,
 		forceSyncReconnect,
@@ -565,6 +585,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	// Connector tool — created after platform registry setup, used by message handler
 	// for user-facing threads that need connector access.
 	let connectorTool: PlatformRegisteredTool | null = null;
+	let mcpEventSync: McpEventServerSync | null = null;
 
 	try {
 		const modelBackends = appContext.config.modelBackends;
@@ -668,6 +689,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			getMcpAppAccessToken: getMcpAppAccessToken ?? undefined,
 			// R-MO27b LEG B: relay a browser MCP-App proxy request to the owning host.
 			relayMcpAppProxy: createMcpAppProxyRelay(appContext),
+			// #508: answer browser MCP-App requests for local stdio servers in-process.
+			...(serveStdioMcpApp && { serveStdioMcpApp }),
 			// Settings › Models / model picker: read peers' own route-health snapshots.
 			relayRouteHealth: createRouteHealthRelay(appContext),
 			logger: appContext.logger,
@@ -1557,9 +1580,15 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		appContext.logger.warn("Continuing without web UI. API will not be available.");
 	}
 
+	// The registry exists on every host, with or without platforms.json: it
+	// also drives `io.modelcontextprotocol/events` subscriptions for external
+	// mcp.json / cluster-registered MCP servers (#517).
 	const platformsResult = appContext.optionalConfig.platforms;
-	if (platformsResult?.ok) {
-		const platformsConfig = platformsResult.value;
+	if (!platformsResult?.ok) {
+		appContext.logger.info("[platforms] Not configured (no platforms.json)");
+	}
+	{
+		const platformsConfig = platformsResult?.ok ? platformsResult.value : { connectors: [] };
 
 		platformMcpRegistry = new PlatformMcpRegistryClass({
 			db: appContext.db,
@@ -1718,6 +1747,18 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		connectorTool = createPlatformConnectorTool(connectorCtx);
 		appContext.logger.info("[platforms-mcp] Connector tool created");
 
+		// #517: external MCP servers advertising io.modelcontextprotocol/events
+		// join the connector machinery under per-server leader elections.
+		mcpEventSync = new McpEventServerSync({
+			registry: platformMcpRegistry,
+			db: appContext.db,
+			siteId: appContext.siteId,
+			logger: appContext.logger,
+		});
+		const eventSync = mcpEventSync;
+		leaderElectionStops.push(() => eventSync.stop());
+		if (deps.mcpClients) await eventSync.sync(deps.mcpClients);
+
 		// Surface remote platform connectors' read-only tools to local agents.
 		// The relay proxy used by the registry IS the same one wired into the
 		// connector tool above — single relay path for events/list, tools/list,
@@ -1748,8 +1789,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		}
 
 		// Advertise platform names in hosts.platforms for relay platform affinity routing.
-		// Clear to null when empty so stale synced values don't persist.
-		if (platformNames.length > 0) {
+		// Clear to null when empty so stale synced values don't persist. Hosts
+		// without platforms.json leave the column alone, as before #517.
+		if (!platformsResult?.ok) {
+			// No platform connectors configured: nothing to advertise.
+		} else if (platformNames.length > 0) {
 			updateRow(
 				appContext.db,
 				"hosts",
@@ -1761,8 +1805,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		} else {
 			updateRow(appContext.db, "hosts", appContext.siteId, { platforms: null }, appContext.siteId);
 		}
-	} else {
-		appContext.logger.info("[platforms] Not configured (no platforms.json)");
 	}
 
 	// RSS feed poller — the pull-side counterpart of webhook ingestion.
@@ -1847,6 +1889,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		handleMessageTracker,
 		stopLeaderElections,
 		stopScanIntervals,
+		syncMcpEventServers: () =>
+			mcpEventSync && deps.mcpClients ? mcpEventSync.sync(deps.mcpClients) : Promise.resolve(),
 		wsTransportHolder,
 	};
 }

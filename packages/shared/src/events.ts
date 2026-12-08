@@ -172,4 +172,17 @@ export interface EventMap {
 	 * so a client that missed a frame resyncs to truth on the next event.
 	 */
 	"background:count": { thread_id: string; count: number };
+	/**
+	 * An in-flight MCP tool call received a `notifications/progress` update
+	 * (#521). Ephemeral: forwarded to the thread's live subscribers, never
+	 * persisted.
+	 */
+	"mcp:progress": {
+		thread_id: string;
+		server: string;
+		tool: string;
+		progress: number;
+		total?: number;
+		message?: string;
+	};
 }

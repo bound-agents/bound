@@ -708,7 +708,8 @@
 	.relay-table-caption {
 		font-size: 11px;
 		color: var(--ink-3);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-variant-numeric: tabular-nums;
 		margin: 12px 0 6px;
 	}

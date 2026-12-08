@@ -520,7 +520,7 @@
 			status: AuxInvokeRef["status"],
 		)}
 			<div class="turn-row" data-message-role="tool_call" data-aux-call-id={callId}>
-				<div class="time-gutter mono"></div>
+				<div class="time-gutter"></div>
 				<div class="rail">
 					<div class="rail-line" style="background: {lineColor}"></div>
 					<div
@@ -535,7 +535,7 @@
 		{/snippet}
 		{#snippet yardPanelRow(tree: YardTreeSnapshot)}
 			<div class="turn-row" data-message-role="tool_call" data-yard-trace-id={tree.traceId}>
-				<div class="time-gutter mono"></div>
+				<div class="time-gutter"></div>
 				<div class="rail">
 					<div class="rail-line" style="background: {lineColor}"></div>
 					<div
@@ -548,7 +548,7 @@
 		{/snippet}
 		{#snippet panelRow(instance: McpAppInstance)}
 			<div class="turn-row" data-message-role="tool_call">
-				<div class="time-gutter mono"></div>
+				<div class="time-gutter"></div>
 				<div class="rail">
 					<div class="rail-line" style="background: {lineColor}"></div>
 					<div
@@ -580,7 +580,7 @@
 					data-message-id={item.kind === "message" ? item.msg.id : undefined}
 					data-message-role={item.kind === "message" ? item.msg.role : "tool_call"}
 				>
-					<div class="time-gutter mono">{fmtHhmm(item.earliest)}</div>
+					<div class="time-gutter">{fmtHhmm(item.earliest)}</div>
 					<div class="rail">
 						<div class="rail-line" style="background: {lineColor}"></div>
 						{#if isFirst}
@@ -779,7 +779,8 @@
 	.time-gutter {
 		text-align: right;
 		padding-top: 6px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-variant-numeric: tabular-nums;
 		font-size: 12px;
 		color: var(--ink-2);

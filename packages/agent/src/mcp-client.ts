@@ -1,3 +1,10 @@
+import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	EVENTS_EXTENSION_ID,
+	EVENTS_NOTIFICATION_METHODS,
+	serverAdvertisesEvents,
+} from "@bound/platforms";
 import { createLogger, type Logger } from "@bound/shared";
 import type {
 	LoggingLevel,
@@ -5,6 +12,7 @@ import type {
 	Prompt,
 	Resource,
 	ResourceTemplateType,
+	Root,
 	ServerCapabilities,
 	Tool,
 } from "@modelcontextprotocol/client";
@@ -15,7 +23,47 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
  */
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
+import { z } from "zod";
 import { McpOAuthProvider } from "./mcp-auth/oauth-provider";
+
+/** One `notifications/progress` update for an in-flight MCP request. */
+export interface McpProgressUpdate {
+	progress: number;
+	total?: number;
+	message?: string;
+}
+
+/**
+ * Per-request options for MCP calls. `signal` cancels the request: the SDK
+ * rejects the pending call and sends `notifications/cancelled` upstream.
+ * `onProgress` attaches a `_meta.progressToken` and receives the server's
+ * `notifications/progress` updates; progress also resets the request timeout.
+ */
+export interface McpRequestOptions {
+	signal?: AbortSignal;
+	onProgress?: (update: McpProgressUpdate) => void;
+}
+
+function toSdkRequestOptions(options: McpRequestOptions): {
+	signal?: AbortSignal;
+	onprogress?: (progress: { progress: number; total?: number; message?: string }) => void;
+	resetTimeoutOnProgress?: boolean;
+} {
+	const { signal, onProgress } = options;
+	return {
+		...(signal && { signal }),
+		...(onProgress && {
+			onprogress: (progress: { progress: number; total?: number; message?: string }) => {
+				onProgress({
+					progress: progress.progress,
+					...(typeof progress.total === "number" && { total: progress.total }),
+					...(typeof progress.message === "string" && { message: progress.message }),
+				});
+			},
+			resetTimeoutOnProgress: true,
+		}),
+	};
+}
 
 export interface MCPServerConfig {
 	name: string;
@@ -68,6 +116,33 @@ export interface MCPServerConfig {
 	 * structured logger regardless of this setting.
 	 */
 	log_level?: LoggingLevel;
+	/**
+	 * Host directories exposed to the server through MCP Roots. When set (even
+	 * to an empty list) the client advertises `capabilities.roots.listChanged`,
+	 * answers `roots/list` with these paths as `file://` URIs, and emits
+	 * `notifications/roots/list_changed` when {@link MCPClient.setRoots} changes
+	 * them. Unset leaves the roots capability unadvertised.
+	 */
+	roots?: string[];
+}
+
+/**
+ * Convert host directory paths into MCP `Root` entries: absolute `file://`
+ * URIs (via `pathToFileURL`, so Windows drive paths and reserved characters
+ * encode correctly) named after the directory. Duplicates collapse to the
+ * first occurrence.
+ */
+export function toMcpRoots(paths: readonly string[]): Root[] {
+	const seen = new Set<string>();
+	const roots: Root[] = [];
+	for (const path of paths) {
+		const uri = pathToFileURL(path).href;
+		if (seen.has(uri)) continue;
+		seen.add(uri);
+		const name = basename(path);
+		roots.push(name ? { uri, name } : { uri });
+	}
+	return roots;
 }
 
 export type { Prompt, Resource, ResourceTemplateType as ResourceTemplate, Tool };
@@ -391,6 +466,14 @@ function isSerializationOf(text: string, value: unknown): boolean {
 export type ResourceListChangedListener = () => void;
 /** Listener for `notifications/resources/updated`; receives the updated URI. */
 export type ResourceUpdatedListener = (uri: string) => void;
+/**
+ * Listener for `notifications/events/*` (SEP-3415) stream messages. `params`
+ * is the raw notification payload; the consumer validates it.
+ */
+export type EventsNotificationListener = (method: string, params: unknown) => void;
+
+/** Permissive params schema: the events consumer validates per method. */
+const passthroughParams = z.object({}).passthrough();
 
 /**
  * MCPClient manages connections to external MCP servers using the real MCP SDK.
@@ -404,6 +487,7 @@ export class MCPClient {
 	private readonly resourceUpdatedListeners = new Set<ResourceUpdatedListener>();
 	private readonly toolListListeners = new Set<() => void>();
 	private readonly promptListListeners = new Set<() => void>();
+	private readonly eventsListeners = new Set<EventsNotificationListener>();
 	/** URIs subscribed on the current session; released on graceful disconnect. */
 	private readonly subscriptions = new Set<string>();
 	/** Last `tools/list` inventory, for client-side `outputSchema` validation. */
@@ -423,7 +507,35 @@ export class MCPClient {
 	 * swapping the underlying SDK client.
 	 */
 	private createSdkClient(): Client {
-		const client = new Client({ name: "bound", version: "0.0.1" });
+		const advertiseRoots = this.serverConfig.roots !== undefined;
+		// Declare the Events extension (SEP-3415) so a server that offers
+		// `events/list` / `events/stream` / `events/poll` knows this client
+		// consumes them; `supportsEvents()` reads the server's side.
+		const client = new Client(
+			{ name: "bound", version: "0.0.1" },
+			{
+				capabilities: {
+					...(advertiseRoots ? { roots: { listChanged: true } } : {}),
+					extensions: { [EVENTS_EXTENSION_ID]: {} },
+				},
+			},
+		);
+		if (advertiseRoots) {
+			client.setRequestHandler("roots/list", () => ({
+				roots: toMcpRoots(this.serverConfig.roots ?? []),
+			}));
+		}
+		for (const method of EVENTS_NOTIFICATION_METHODS) {
+			client.setNotificationHandler(method, { params: passthroughParams }, (params) => {
+				for (const listener of this.eventsListeners) {
+					try {
+						listener(method, params);
+					} catch {
+						// A listener failure must not break notification dispatch for others.
+					}
+				}
+			});
+		}
 		client.setNotificationHandler("notifications/message", (notification) => {
 			forwardMcpLogMessage(this.log, this.serverConfig.name, notification.params);
 		});
@@ -490,6 +602,33 @@ export class MCPClient {
 	onPromptsListChanged(listener: () => void): () => void {
 		this.promptListListeners.add(listener);
 		return () => this.promptListListeners.delete(listener);
+	}
+
+	/**
+	 * Register a listener for `notifications/events/*` stream messages. The
+	 * listener set lives on this MCPClient, so it survives {@link reconnect}.
+	 * Returns an unsubscribe.
+	 */
+	onEventsNotification(listener: EventsNotificationListener): () => void {
+		this.eventsListeners.add(listener);
+		return () => this.eventsListeners.delete(listener);
+	}
+
+	/**
+	 * True when the connected server advertises `io.modelcontextprotocol/events`
+	 * (from `server/discover` on 2026-07-28, else its InitializeResult).
+	 */
+	supportsEvents(): boolean {
+		return this.connected && serverAdvertisesEvents(this.client);
+	}
+
+	/**
+	 * The live SDK client, for protocol requests outside the typed surface
+	 * (`events/list`, `events/stream`, `events/poll`). Read it per request:
+	 * {@link reconnect} swaps the instance. `undefined` while disconnected.
+	 */
+	getSdkClient(): Client | undefined {
+		return this.connected ? this.client : undefined;
 	}
 
 	async connect(): Promise<void> {
@@ -700,7 +839,36 @@ export class MCPClient {
 		});
 	}
 
-	async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+	/**
+	 * Call a tool and return the SDK's raw `CallToolResult` (content blocks,
+	 * `structuredContent`, `_meta`) unprojected. The MCP-Apps stdio bridge relays
+	 * this verbatim to a browser-side app, which needs the wire shape rather than
+	 * Bound's text projection.
+	 */
+	async callToolRaw(name: string, args: Record<string, unknown>): Promise<unknown> {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		const tool = this.toolsByName.get(name);
+		const toolDefinition: Tool = tool
+			? (({ outputSchema: _omit, ...rest }) => rest)(tool)
+			: { name, inputSchema: { type: "object" } };
+		return this.client.callTool({ name, arguments: args }, { toolDefinition });
+	}
+
+	/** Read a resource and return the SDK's raw `ReadResourceResult` (all contents). */
+	async readResourceRaw(uri: string): Promise<unknown> {
+		if (!this.connected) {
+			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
+		}
+		return this.client.readResource({ uri });
+	}
+
+	async callTool(
+		name: string,
+		args: Record<string, unknown>,
+		options: McpRequestOptions = {},
+	): Promise<ToolResult> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
@@ -713,7 +881,10 @@ export class MCPClient {
 		const toolDefinition: Tool = tool
 			? (({ outputSchema: _omit, ...rest }) => rest)(tool)
 			: { name, inputSchema: { type: "object" } };
-		const result = await this.client.callTool({ name, arguments: args }, { toolDefinition });
+		const result = await this.client.callTool(
+			{ name, arguments: args },
+			{ toolDefinition, ...toSdkRequestOptions(options) },
+		);
 
 		const blocks = Array.isArray(result.content)
 			? (result.content as Array<Record<string, unknown>>)
@@ -774,12 +945,12 @@ export class MCPClient {
 		};
 	}
 
-	async readResource(uri: string): Promise<ResourceContent> {
+	async readResource(uri: string, options: McpRequestOptions = {}): Promise<ResourceContent> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
 
-		const result = await this.client.readResource({ uri });
+		const result = await this.client.readResource({ uri }, toSdkRequestOptions(options));
 
 		const first = result.contents[0];
 		if (!first) {
@@ -850,12 +1021,19 @@ export class MCPClient {
 	 * same extraction as tool results ({@link extractMCPToolResult}) so callers
 	 * persist them as attachments, and the message text names what was attached.
 	 */
-	async invokePrompt(name: string, args: Record<string, string>): Promise<PromptResult> {
+	async invokePrompt(
+		name: string,
+		args: Record<string, string>,
+		options: McpRequestOptions = {},
+	): Promise<PromptResult> {
 		if (!this.connected) {
 			throw new Error(`MCP client not connected to ${this.serverConfig.name}`);
 		}
 
-		const result = await this.client.getPrompt({ name, arguments: args });
+		const result = await this.client.getPrompt(
+			{ name, arguments: args },
+			toSdkRequestOptions(options),
+		);
 
 		const images: ToolResultImage[] = [];
 		const documents: ToolResultDocument[] = [];
@@ -896,6 +1074,39 @@ export class MCPClient {
 
 	getConfig(): MCPServerConfig {
 		return this.serverConfig;
+	}
+
+	/** True when this client advertises the MCP Roots capability (config defines `roots`). */
+	advertisesRoots(): boolean {
+		return this.serverConfig.roots !== undefined;
+	}
+
+	/**
+	 * Replace the directories served on `roots/list`. When the set changes and
+	 * the session is connected, emits `notifications/roots/list_changed` so the
+	 * server re-lists. Only valid on a client that advertises roots; a client
+	 * built without `roots` cannot gain the capability without a reconnect.
+	 * Returns true when a notification was sent.
+	 */
+	async setRoots(roots: string[]): Promise<boolean> {
+		if (!this.advertisesRoots()) {
+			throw new Error(
+				`MCP server "${this.serverConfig.name}" was connected without the roots capability`,
+			);
+		}
+		const before = canonicalJson(toMcpRoots(this.serverConfig.roots ?? []));
+		this.serverConfig = { ...this.serverConfig, roots: [...roots] };
+		if (before === canonicalJson(toMcpRoots(roots)) || !this.connected) return false;
+		try {
+			await this.client.sendRootsListChanged();
+			return true;
+		} catch (error) {
+			this.log.warn("[mcp] notifications/roots/list_changed failed", {
+				server: this.serverConfig.name,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
+		}
 	}
 
 	isConnected(): boolean {

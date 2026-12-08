@@ -546,7 +546,8 @@
 	.tr-duration {
 		padding: 4px 11px;
 		background: var(--paper);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10.5px;
 		color: var(--ink-4);
 	}

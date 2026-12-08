@@ -23,6 +23,17 @@ export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 /** `_meta` key carrying the `events/stream` request id on every stream message. */
 export const SUBSCRIPTION_ID_META = "io.modelcontextprotocol/subscriptionId";
 
+/** Stream notifications a subscribing client receives; all carry the stream id in `_meta`. */
+export const EVENTS_NOTIFICATION_METHODS = [
+	"notifications/events/active",
+	"notifications/events/event",
+	"notifications/events/heartbeat",
+	"notifications/events/error",
+	"notifications/events/terminated",
+] as const;
+
+export type EventsNotificationMethod = (typeof EVENTS_NOTIFICATION_METHODS)[number];
+
 /** Error codes the extension defines (alongside the base JSON-RPC `InvalidParams`). */
 export const EventsErrorCode = {
 	InvalidParams: -32602,

@@ -19,6 +19,30 @@ export interface ProxyToolCallOptions {
 	 * `boundless-mcp-media` directory under the OS temp dir.
 	 */
 	mediaDir?: string;
+	/**
+	 * Cancels the in-flight call. The SDK rejects it and sends
+	 * `notifications/cancelled` to the server (#521).
+	 */
+	signal?: AbortSignal;
+	/**
+	 * Receives `notifications/progress` updates as a one-line status. Setting it
+	 * attaches a `_meta.progressToken` to the request and lets progress reset
+	 * the request timeout.
+	 */
+	onProgress?: (status: string) => void;
+}
+
+/** Render one MCP progress update as a short status line, e.g. `[3/10] indexing`. */
+export function formatMcpProgress(update: {
+	progress: number;
+	total?: number;
+	message?: string;
+}): string {
+	const counter =
+		typeof update.total === "number"
+			? `[${update.progress}/${update.total}]`
+			: `[${update.progress}]`;
+	return update.message ? `${counter} ${update.message}` : counter;
 }
 
 function defaultMcpMediaDir(): string {
@@ -130,7 +154,18 @@ export async function proxyToolCall(
 
 	const provenance = formatMcpProvenance(hostname, serverName, toolName);
 	try {
-		const result = await client.callTool({ name: toolName, arguments: args });
+		const { signal, onProgress } = options;
+		const result = await client.callTool(
+			{ name: toolName, arguments: args },
+			{
+				...(signal && { signal }),
+				...(onProgress && {
+					onprogress: (update: { progress: number; total?: number; message?: string }) =>
+						onProgress(formatMcpProgress(update)),
+					resetTimeoutOnProgress: true,
+				}),
+			},
+		);
 		const blocks: ContentBlock[] = [provenance];
 		const mediaDir = options.mediaDir ?? defaultMcpMediaDir();
 		if (Array.isArray(result.content)) {

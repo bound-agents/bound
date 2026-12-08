@@ -163,8 +163,10 @@ export {
 } from "./metrics-schema";
 export { type NormalizationSummary, normalizeEdgeRelations } from "./normalize-edge-relations";
 export {
+	findFreshMcpEventHost,
 	findFreshPlatformHost,
 	isHostFresh,
+	listFreshRemoteMcpEventServers,
 	listFreshRemotePlatforms,
 	PLATFORM_HOST_STALE_THRESHOLD_MS,
 } from "./platform-routing";

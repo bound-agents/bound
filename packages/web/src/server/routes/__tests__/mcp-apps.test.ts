@@ -1,8 +1,13 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
+import { createStdioMcpAppProxy } from "@bound/agent";
 import { applySchema, insertRow } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
-import { createMcpAppsRoutes, type GetAccessTokenForServer } from "../mcp-apps";
+import {
+	createMcpAppsRoutes,
+	type GetAccessTokenForServer,
+	type RelayMcpAppProxy,
+} from "../mcp-apps";
 
 const LOCAL_SITE = "site-local";
 
@@ -200,7 +205,7 @@ describe("createMcpAppsRoutes ALL /proxy/:site/:name (local owner, LEG A)", () =
 				url: "https://api.githubcopilot.com/mcp",
 				headers: { Authorization: "Bearer secret-token" },
 			},
-			// stdio servers are not proxyable and must not be reachable through the proxy.
+			// stdio servers are only reachable through the proxy when a stdio bridge is wired.
 			{ name: "metacog", transport: "stdio", command: "metacog-bin" },
 		],
 	};
@@ -274,7 +279,7 @@ describe("createMcpAppsRoutes ALL /proxy/:site/:name (local owner, LEG A)", () =
 		expect(res.status).toBe(404);
 	});
 
-	it("404s a stdio server (not proxyable)", async () => {
+	it("404s a stdio server when no stdio bridge is wired", async () => {
 		const res = await createMcpAppsRoutes(db, mcpConfig, LOCAL_SITE).request(
 			`/proxy/${LOCAL_SITE}/metacog`,
 			{ method: "POST" },
@@ -438,5 +443,176 @@ describe("createMcpAppsRoutes ALL /proxy/:site/:name (local owner, LEG A)", () =
 		const res = await app.request(`/proxy/${LOCAL_SITE}/linear`, { method: "POST" });
 		expect(res.status).toBe(401);
 		expect(fetched).toBe(false);
+	});
+});
+
+describe("createMcpAppsRoutes stdio MCP Apps (#508)", () => {
+	let db: Database;
+	const UI_URI = "ui://widget/app.html";
+	const stdioConfig: McpConfig = {
+		servers: [{ name: "widgets", transport: "stdio", command: "widgets-bin" }],
+	};
+	const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+	// Structural stand-in for a connected stdio MCPClient.
+	const fakeClient = {
+		isConnected: () => true,
+		getServerInfo: () => ({ name: "widgets-server", version: "1.0.0" }),
+		getServerInstructions: () => undefined,
+		getServerCapabilities: () => ({ tools: {}, resources: {} }),
+		listTools: async () => [
+			{
+				name: "show_widget",
+				inputSchema: { type: "object" as const },
+				_meta: { ui: { resourceUri: UI_URI } },
+			},
+		],
+		listResources: async () => [{ uri: UI_URI, name: "widget-app" }],
+		listResourceTemplates: async () => [],
+		callToolRaw: async (name: string, args: Record<string, unknown>) => {
+			calls.push({ name, args });
+			return { content: [{ type: "text", text: `widget:${String(args.label)}` }] };
+		},
+		readResourceRaw: async (uri: string) => ({
+			contents: [{ uri, mimeType: "text/html;profile=mcp-app", text: "<html>widget</html>" }],
+		}),
+	};
+	const stdioProxy = createStdioMcpAppProxy({
+		getServerConfig: (name) => stdioConfig.servers.find((s) => s.name === name),
+		getClient: (name) => (name === "widgets" ? fakeClient : undefined),
+	});
+	const rpcPost = (id: number, method: string, params?: unknown) => ({
+		method: "POST",
+		headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+		body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+	});
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		calls.length = 0;
+		seedHost(db, LOCAL_SITE, "alpha", {
+			widgets: { serverInfo: {}, tools: [{ name: "show_widget", uiResourceUri: UI_URI }] },
+		});
+	});
+
+	it("lists a local app-bearing stdio server when the bridge is wired", async () => {
+		const app = createMcpAppsRoutes(
+			db,
+			stdioConfig,
+			LOCAL_SITE,
+			fetch,
+			undefined,
+			undefined,
+			stdioProxy,
+		);
+		const body = (await (await app.request("/")).json()) as {
+			servers: Array<{ name: string; transport: string; proxyPath: string }>;
+		};
+		expect(body.servers).toEqual([
+			expect.objectContaining({
+				name: "widgets",
+				transport: "http",
+				proxyPath: `/api/mcp-apps/proxy/${LOCAL_SITE}/widgets`,
+			}),
+		]);
+	});
+
+	it("omits a local stdio server when no bridge is wired", async () => {
+		const body = (await (
+			await createMcpAppsRoutes(db, stdioConfig, LOCAL_SITE).request("/")
+		).json()) as {
+			servers: unknown[];
+		};
+		expect(body.servers).toEqual([]);
+	});
+
+	it("serves the ui:// resource through the proxy without any upstream fetch", async () => {
+		let fetched = false;
+		const app = createMcpAppsRoutes(
+			db,
+			stdioConfig,
+			LOCAL_SITE,
+			async () => {
+				fetched = true;
+				return new Response("");
+			},
+			undefined,
+			undefined,
+			stdioProxy,
+		);
+		const res = await app.request(
+			`/proxy/${LOCAL_SITE}/widgets`,
+			rpcPost(1, "resources/read", { uri: UI_URI }),
+		);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("content-type")).toContain("application/json");
+		const json = (await res.json()) as { result: { contents: Array<{ text: string }> } };
+		expect(json.result.contents[0].text).toBe("<html>widget</html>");
+		expect(fetched).toBe(false);
+	});
+
+	it("proxies tools/call to the stdio client", async () => {
+		const app = createMcpAppsRoutes(
+			db,
+			stdioConfig,
+			LOCAL_SITE,
+			fetch,
+			undefined,
+			undefined,
+			stdioProxy,
+		);
+		const res = await app.request(
+			`/proxy/${LOCAL_SITE}/widgets`,
+			rpcPost(2, "tools/call", { name: "show_widget", arguments: { label: "hi" } }),
+		);
+		const json = (await res.json()) as { result: { content: Array<{ text: string }> } };
+		expect(json.result.content[0].text).toBe("widget:hi");
+		expect(calls).toEqual([{ name: "show_widget", args: { label: "hi" } }]);
+	});
+
+	it("relays a peer-owned stdio server through the owner, which answers via its stdio bridge (LEG B)", async () => {
+		seedHost(db, "site-owner", "owner", {
+			widgets: { serverInfo: {}, tools: [{ name: "show_widget", uiResourceUri: UI_URI }] },
+		});
+		let relayedHeaders: Record<string, string> = {};
+		// The serving host has no local `widgets`; the relay stands in for the
+		// durable-work hop and the owner's consumer (stdio bridge first).
+		const relay: RelayMcpAppProxy = async (owner, payload) => {
+			expect(owner).toBe("site-owner");
+			relayedHeaders = payload.headers;
+			const served = await stdioProxy(payload.server_name, {
+				method: payload.method,
+				body: Buffer.from(payload.body_base64, "base64"),
+			});
+			if (!served) throw new Error("owner has no stdio server");
+			return {
+				status: served.status,
+				headers: served.headers,
+				body_base64: Buffer.from(served.body).toString("base64"),
+			};
+		};
+		const app = createMcpAppsRoutes(
+			db,
+			{ servers: [] } as McpConfig,
+			LOCAL_SITE,
+			fetch,
+			undefined,
+			relay,
+		);
+		const res = await app.request(`/proxy/site-owner/widgets`, {
+			...rpcPost(3, "tools/call", { name: "show_widget", arguments: { label: "peer" } }),
+			headers: {
+				"content-type": "application/json",
+				cookie: "session=secret",
+				authorization: "Bearer browser",
+			},
+		});
+		expect(res.status).toBe(200);
+		const json = (await res.json()) as { result: { content: Array<{ text: string }> } };
+		expect(json.result.content[0].text).toBe("widget:peer");
+		// Browser credentials never cross the relay.
+		const lower = Object.keys(relayedHeaders).map((k) => k.toLowerCase());
+		expect(lower).not.toContain("cookie");
+		expect(lower).not.toContain("authorization");
 	});
 });

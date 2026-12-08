@@ -611,7 +611,45 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		pendingAuth: [],
 	};
 
+	// A change confined to `roots` on a client that already advertises the roots
+	// capability updates in place and emits notifications/roots/list_changed
+	// instead of tearing the session down.
+	const oldByName = new Map(oldConfig.servers.map((s) => [s.name, s]));
+	const rootsOnly = diff.changed.filter((next) => {
+		const prev = oldByName.get(next.name);
+		const client = mcpClientsMap.get(next.name);
+		return (
+			prev !== undefined &&
+			client?.advertisesRoots?.() === true &&
+			next.roots !== undefined &&
+			JSON.stringify({ ...prev, roots: undefined }) ===
+				JSON.stringify({ ...next, roots: undefined })
+		);
+	});
+	for (const serverCfg of rootsOnly) {
+		const client = mcpClientsMap.get(serverCfg.name);
+		if (!client) continue;
+		try {
+			await client.setRoots(serverCfg.roots ?? []);
+			logger.info(`[mcp-reload] Updated roots for ${serverCfg.name}`, {
+				roots: serverCfg.roots,
+			});
+		} catch (error) {
+			logger.warn(`[mcp-reload] Failed to update roots for ${serverCfg.name}`, {
+				error: formatError(error),
+			});
+		}
+		result.changed.push(serverCfg.name);
+	}
+	if (rootsOnly.length > 0) {
+		diff.changed = diff.changed.filter((s) => !rootsOnly.includes(s));
+	}
+
 	if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) {
+		if (rootsOnly.length > 0) {
+			await updateHostMCPInfo(appContext.db, appContext.siteId, mcpClientsMap, appContext.logger);
+			return result;
+		}
 		logger.info("[mcp-reload] No MCP server changes detected");
 		return result;
 	}

@@ -8,9 +8,14 @@ export { buildMcpToolDefinitions } from "./mcp.js";
 
 import { rmSync } from "node:fs";
 import type { CredentialService, MCPServerConfig } from "@bound/agent";
-import { HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
+import { createStdioMcpAppProxy, HandleMessageTracker, resolveTopologyRole } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { listModelAliases, startHostHeartbeat, ThreadExecutor } from "@bound/core";
+import {
+	getMcpDisabledTools,
+	listModelAliases,
+	startHostHeartbeat,
+	ThreadExecutor,
+} from "@bound/core";
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import {
 	createLogger,
@@ -226,6 +231,9 @@ async function bootNode(
 	};
 	let currentMcpConfig: McpConfig = computeEffectiveMcpConfig();
 	let reloadMcpForReconnect: ((serverName: string) => Promise<void>) | null = null;
+	// Late-bound in Phase 7: reconciles external MCP Events servers (#517)
+	// after every reload or reconnect swaps the client map.
+	let syncMcpEventServers: (() => Promise<void>) | null = null;
 	const mcpOAuth = createMcpOAuthWiring(
 		appContext,
 		configDir,
@@ -250,6 +258,20 @@ async function bootNode(
 	currentMcpConfig = {
 		servers: currentMcpConfig.servers.filter((s) => mcpClientsMap.has(s.name)),
 	};
+	// #508: stdio MCP App bridge. Reads the live config + client map per request,
+	// so SIGHUP reloads and reconnects are honored. Shared by the local web proxy
+	// (LEG A) and the owner side of the mcp_app_proxy relay (LEG B).
+	const serveStdioMcpApp = createStdioMcpAppProxy({
+		getServerConfig: (name) => currentMcpConfig.servers.find((s) => s.name === name),
+		getClient: (name) => mcpClientsMap.get(name),
+		getDisabledTools: (name) => {
+			try {
+				return getMcpDisabledTools(appContext.db, name);
+			} catch {
+				return new Set();
+			}
+		},
+	});
 	// Reads the live map at teardown, so clients added by a SIGHUP reload or a
 	// resolved OAuth grant are disconnected too.
 	stack.defer(async () => {
@@ -287,8 +309,8 @@ async function bootNode(
 		logger: appContext.logger,
 		mcpClients: mcpClientsMap,
 	};
-	reloadMcpForReconnect = (serverName: string): Promise<void> =>
-		reconnectResolvedMcpServer({
+	reloadMcpForReconnect = async (serverName: string): Promise<void> => {
+		await reconnectResolvedMcpServer({
 			appContext,
 			mcpClientsMap,
 			mcpServerNames,
@@ -303,6 +325,8 @@ async function bootNode(
 				null,
 			provideAuth: provideMcpAuth,
 		});
+		await syncMcpEventServers?.();
+	};
 
 	// #492: live reload of the effective MCP config. Every trigger (SIGHUP local
 	// `mcp.json` change, a cluster_config / credentials changelog write, the
@@ -346,6 +370,7 @@ async function bootNode(
 				servers: currentMcpConfig.servers.filter((s) => !failedNames.has(s.name)),
 			};
 		}
+		await syncMcpEventServers?.();
 	};
 	const mcpReloadQueue = createSerializedReloadQueue(applyEffectiveMcpConfig, (error) => {
 		appContext.logger.error("[mcp-reload] effective MCP config reload failed", {
@@ -410,11 +435,27 @@ async function bootNode(
 	// exchange the code for a token.
 	if (mcpOAuth) {
 		relayProcessor.setMcpAuthHandoffConsumer(mcpOAuth.consumeHandoffPayload);
-		// LEG B (R-MO27b): the owning host consumes a relayed browser MCP-App proxy
-		// request, resolves URL + token from its own config/store, and returns the
-		// upstream response over the response:<requestId> awaiter.
-		relayProcessor.setMcpAppProxyConsumer(mcpOAuth.handleMcpAppProxy);
 	}
+	// LEG B (R-MO27b): the owning host consumes a relayed browser MCP-App proxy
+	// request and returns the response over the response:<requestId> awaiter. A
+	// stdio server (#508) is answered from its connected client; an http server
+	// resolves URL + token from this host's own config/store and fetches upstream.
+	relayProcessor.setMcpAppProxyConsumer(async (payload) => {
+		const stdio = await serveStdioMcpApp(payload.server_name, {
+			method: payload.method,
+			body: Buffer.from(payload.body_base64, "base64"),
+		});
+		if (stdio) {
+			return {
+				status: stdio.status,
+				headers: stdio.headers,
+				body_base64: Buffer.from(stdio.body).toString("base64"),
+			};
+		}
+		return mcpOAuth
+			? mcpOAuth.handleMcpAppProxy(payload)
+			: { status: 502, headers: {}, body_base64: "" };
+	});
 
 	// #329: spoke-relayed ChatGPT OAuth callback capture. This host can catch a
 	// localhost:1455 redirect for a peer's web-UI login (oauth_callback_listen)
@@ -567,6 +608,8 @@ async function bootNode(
 						relayProcessor,
 						oauthMcpBridge: mcpOAuth.bridge,
 						getMcpConfig: () => currentMcpConfig,
+						serveStdioMcpApp,
+						mcpClients: mcpClientsMap,
 						sandboxExecutor: sandbox?.executor ?? null,
 						forceSyncReconnect,
 						credentialService,
@@ -598,6 +641,7 @@ async function bootNode(
 					handleMessageTracker: new HandleMessageTracker({ watchdogIntervalMs: 0 }),
 					stopLeaderElections: () => {},
 					stopScanIntervals: () => {},
+					syncMcpEventServers: () => Promise.resolve(),
 					// Single-host fallback (no model router / no sync): the holder is never
 					// wired — initSync returns wsTransport: undefined by design — so these
 					// stubs are live forever. Benign mode keeps the pre-#253 semantics
@@ -605,6 +649,7 @@ async function bootNode(
 					// like POST /consistency stay working instead of 500ing on a throw.
 					wsTransportHolder: createWsTransportHolderStubs(appContext.logger, { unwired: "benign" }),
 				};
+	syncMcpEventServers = serverResult.syncMcpEventServers;
 	// Span tracker first registered so it unwinds after the servers stop taking
 	// requests; it must end open spans before the telemetry flush.
 	stack.defer(() => {

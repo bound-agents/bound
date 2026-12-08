@@ -129,6 +129,12 @@ export interface RoutesConfig {
 	 */
 	relayMcpAppProxy?: import("./mcp-apps").RelayMcpAppProxy;
 	/**
+	 * stdio MCP App bridge (#508). Answers a browser MCP-App proxy request for a
+	 * locally-supervised stdio server from its connected client. Absent → stdio
+	 * servers are not proxyable from this host.
+	 */
+	serveStdioMcpApp?: import("@bound/agent").StdioMcpAppProxy;
+	/**
 	 * Peer route-health snapshot reader for Settings › Models and the model picker.
 	 * Asks a peer for its own RouteHealth over the authenticated `route_health`
 	 * durable-work kind. Absent → remote routes report `unknown`.
@@ -230,6 +236,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			undefined,
 			config.getMcpAppAccessToken,
 			config.relayMcpAppProxy,
+			config.serveStdioMcpApp,
 		),
 		webhooks: createWebhooksRoutes(db, {
 			syncBindHost,

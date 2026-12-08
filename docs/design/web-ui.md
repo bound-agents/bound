@@ -217,7 +217,7 @@ Per-thread conversation view. Vertical flex column with width constraint (`max-w
 
 Scheduled task management view. Vertical layout with departure board strip at top, main `DataTable` below, filter chips, and inline row expansion for task detail.
 
-**Departure board strip:** Compact dark inset panel (`--bg-primary` background on `--bg-secondary` page, max-height ~120px) showing next 3-5 scheduled tasks as single lines: `LineBadge` (compact 20px) · task name · countdown to next run · ON TIME | DELAYED | OVERDUE. Monospace font for countdown, slight letter-spacing.
+**Departure board strip:** Compact dark inset panel (`--bg-primary` background on `--bg-secondary` page, max-height ~120px) showing next 3-5 scheduled tasks as single lines: `LineBadge` (compact 20px) · task name · countdown to next run · ON TIME | DELAYED | OVERDUE. Body type with tabular figures (`.tnum`) for the countdown, slight letter-spacing.
 
 **Main table (`DataTable`):** Columns: Status (`StatusChip`), Name (human-readable from payload), Type (colored pill: cron/deferred/event/heartbeat), Schedule (human-readable: `every 15m`, `hourly`, `one-time`), Next Run (relative countdown or absolute date), Last Run (relative time), Duration (how long last run took), Host (host name from `hosts.host_name`), Actions (Cancel button if applicable, error badge if failed).
 

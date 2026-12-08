@@ -195,6 +195,9 @@ async function performAttachInner(
 	logger.info("attach_flow_ensure_mcp", { serverCount: mcpConfigs.length });
 	const mcpFailures: Array<{ serverName: string; error: string }> = [];
 
+	// The session's working directory is the MCP workspace root; a changed cwd
+	// (ACP sessions share one manager) notifies running servers.
+	await mcpManager.setRoots?.([cwd]);
 	await mcpManager.ensureAllEnabled(mcpConfigs);
 	span.addEvent("boundless.attach.mcp.ready", { server_count: mcpConfigs.length });
 

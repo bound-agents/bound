@@ -1,0 +1,522 @@
+---
+import { MEMORY_FIXTURE } from "../fixtures/landing";
+
+const { totalMemories, totalEdges, pinnedCap, pinned, clusters, interchanges, micro } =
+	MEMORY_FIXTURE;
+
+const pinnedFreePct = Math.max(0, 100 - (pinned.length / pinnedCap) * 100);
+
+// Macro cluster stations geometry (viewBox 420 x 264)
+const CELL_W = 140;
+const CELL_H = 126;
+const MIX_W = 78;
+const maxCount = Math.max(1, ...clusters.map((c) => c.count));
+const maxWeight = Math.max(1, ...interchanges.map((i) => i.weight));
+
+const hubPositions = new Map(
+	clusters.map((c) => {
+		const x = c.col * CELL_W + CELL_W / 2;
+		const y = c.row * CELL_H + 46;
+		const r = 10 + 11 * Math.sqrt(c.count / maxCount);
+		const total = Math.max(1, c.count);
+		const mix = {
+			s: (c.tierMix.summary / total) * MIX_W,
+			d: (c.tierMix.default / total) * MIX_W,
+			x: (c.tierMix.detail / total) * MIX_W,
+		};
+		return [c.id, { ...c, x, y, r, mix }] as const;
+	}),
+);
+
+function interchangePath(
+	a: { x: number; y: number },
+	b: { x: number; y: number },
+): string {
+	const mx = (a.x + b.x) / 2;
+	const my = (a.y + b.y) / 2;
+	const dx = b.x - a.x;
+	const dy = b.y - a.y;
+	const len = Math.hypot(dx, dy) || 1;
+	const bow = Math.min(34, len * 0.16);
+	const cx = mx - (dy / len) * bow;
+	const cy = my + (dx / len) * bow;
+	const f = (v: number) => Math.round(v * 10) / 10;
+	return `M ${f(a.x)} ${f(a.y)} Q ${f(cx)} ${f(cy)} ${f(b.x)} ${f(b.y)}`;
+}
+
+const macroLines = interchanges
+	.map((line) => {
+		const a = hubPositions.get(line.a);
+		const b = hubPositions.get(line.b);
+		if (!a || !b) return null;
+		const lit = Boolean(a.focused || b.focused);
+		return {
+			...line,
+			d: interchangePath(a, b),
+			width: 1.2 + 3.8 * (line.weight / maxWeight),
+			lit,
+		};
+	})
+	.filter((l): l is NonNullable<typeof l> => l !== null);
+
+const macroHubs = [...hubPositions.values()];
+
+// Micro 1-hop ego graph geometry (viewBox 420 x 264)
+const EGO_CX = 210;
+const EGO_CY = 132;
+const EGO_RX = 144;
+const EGO_RY = 86;
+const TIER_R = {
+	pinned: 9.5,
+	summary: 8.5,
+	default: 7.5,
+	detail: 6.5,
+} as const;
+
+const egoNeighbors = micro.neighbors.map((n) => {
+	const rad = ((n.angleDeg ?? 0) * Math.PI) / 180;
+	const x = Math.round((EGO_CX + EGO_RX * Math.cos(rad)) * 10) / 10;
+	const y = Math.round((EGO_CY + EGO_RY * Math.sin(rad)) * 10) / 10;
+	const r = TIER_R[n.tier];
+	return { ...n, x, y, r };
+});
+
+const extraA = egoNeighbors[micro.extraEdge[0]];
+const extraB = egoNeighbors[micro.extraEdge[1]];
+---
+
+<figure class="exhibit-frame" aria-labelledby="memory-exhibit-title">
+	<div class="exhibit-bar">
+		<span id="memory-exhibit-title" class="exhibit-kicker">Memory Graph · Macro &amp; Micro</span>
+		<div class="exhibit-meta">
+			<span>{`${totalMemories} memories · ${totalEdges} edges · ${clusters.length} clusters`}</span>
+		</div>
+	</div>
+
+	<!-- Pinned trunk (always readable HTML across all viewports) -->
+	<div class="trunk-panel">
+		<div class="pane-head">
+			<span class="pane-kicker">Pinned trunk</span>
+			<span class="pane-meta">{`pinned ${pinned.length}/${pinnedCap}`}</span>
+		</div>
+		<div class="budget-strip" role="img" aria-label={`Pinned memory budget: ${pinned.length} of ${pinnedCap} slots used.`}>
+			{pinned.map((entry) => (
+				<span
+					class="bar-segment"
+					style={`flex-basis: ${100 / pinnedCap}%; background: ${entry.colorVar};`}
+					title={entry.key}
+				></span>
+			))}
+			{pinnedFreePct > 0 && (
+				<span class="bar-segment bar-free" style={`flex-basis: ${pinnedFreePct}%;`}></span>
+			)}
+		</div>
+		<div class="pin-chips">
+			{pinned.map((entry) => (
+				<span class="pin-chip">
+					<span class="pin-dot" style={`background: ${entry.colorVar};`} aria-hidden="true"></span>
+					<span class="pin-key">{entry.key}</span>
+				</span>
+			))}
+		</div>
+	</div>
+
+	<!-- Paired Macro (Cluster Stations) + Micro (1-hop Interchange) -->
+	<div class="memory-split">
+		<section class="memory-pane" aria-label="Macro cluster stations">
+			<div class="pane-head">
+				<span class="pane-kicker">Macro · Cluster stations</span>
+				<span class="pane-meta">{`${clusters.length} hubs`}</span>
+			</div>
+			<svg
+				class="memory-svg"
+				viewBox="0 0 420 264"
+				role="img"
+				aria-label="Macro memory map showing six namespace cluster stations connected by weighted interchange curves, with the deploy hub highlighted."
+				shape-rendering="geometricPrecision"
+			>
+				<g fill="none">
+					{macroLines.map((line) => (
+						<path
+							d={line.d}
+							class={`interchange ${line.lit ? "interchange-lit" : ""}`}
+							stroke-width={line.width}
+						>
+							<title>{`${line.weight} edges · mostly ${line.relation}`}</title>
+						</path>
+					))}
+				</g>
+
+				{macroHubs.map((h) => (
+					<g>
+						<circle
+							cx={h.x}
+							cy={h.y}
+							r={h.r}
+							class={`station ${h.focused ? "station-focused" : ""}`}
+						/>
+						<circle cx={h.x} cy={h.y} r={Math.max(3.5, h.r * 0.36)} class="station-core" />
+						<text x={h.x} y={h.y + h.r + 15} text-anchor="middle" class="hub-label">
+							{h.label}
+						</text>
+						<text x={h.x} y={h.y + h.r + 28} text-anchor="middle" class="hub-count">
+							{h.count}
+						</text>
+						<g transform={`translate(${h.x - MIX_W / 2} ${h.y + h.r + 34})`}>
+							<rect x="0" y="0" width={h.mix.s} height="4.5" class="mix-summary" />
+							<rect x={h.mix.s} y="0" width={h.mix.d} height="4.5" class="mix-default" />
+							<rect x={h.mix.s + h.mix.d} y="0" width={h.mix.x} height="4.5" class="mix-detail" />
+						</g>
+						<title>{`${h.label}: ${h.tierMix.summary} summary · ${h.tierMix.default} default · ${h.tierMix.detail} detail`}</title>
+					</g>
+				))}
+			</svg>
+			<div class="tier-legend">
+				<span><i class="sw mix-summary"></i>summary</span>
+				<span><i class="sw mix-default"></i>default</span>
+				<span><i class="sw mix-detail"></i>detail</span>
+			</div>
+		</section>
+
+		<section class="memory-pane" aria-label="Micro 1-hop interchange">
+			<div class="pane-head">
+				<span class="pane-kicker">Micro · 1-hop interchange</span>
+				<span class="pane-crumb">{`${micro.clusterLabel} / ${micro.center.shortLabel}`}</span>
+			</div>
+			<svg
+				class="memory-svg"
+				viewBox="0 0 420 264"
+				role="img"
+				aria-label="Focused 1-hop memory interchange around deploy:api-v2:canary showing five linked neighbors with typed relation labels."
+				shape-rendering="geometricPrecision"
+			>
+				<!-- Extra cross-edge -->
+				{extraA && extraB && (
+					<line x1={extraA.x} y1={extraA.y} x2={extraB.x} y2={extraB.y} class="ego-edge ego-extra" />
+				)}
+
+				<!-- 1-hop relation edges -->
+				{egoNeighbors.map((n) => (
+					<g>
+						<line x1={EGO_CX} y1={EGO_CY} x2={n.x} y2={n.y} class="ego-edge" />
+						{n.relation && (
+							<text
+								x={(EGO_CX + n.x) / 2}
+								y={(EGO_CY + n.y) / 2 - 3}
+								text-anchor="middle"
+								class="rel-label"
+							>
+								{n.relation}
+							</text>
+						)}
+					</g>
+				))}
+
+				<!-- Center station -->
+				<g>
+					<circle
+						cx={EGO_CX}
+						cy={EGO_CY}
+						r="13"
+						fill={micro.center.colorVar}
+						class="ego-center"
+					/>
+					<text x={EGO_CX} y={EGO_CY + 26} text-anchor="middle" class="ego-label ego-label-center">
+						{micro.center.shortLabel}
+					</text>
+					<title>{micro.center.key}</title>
+				</g>
+
+				<!-- 1-hop neighbor stations -->
+				{egoNeighbors.map((n) => (
+					<g>
+						<circle
+							cx={n.x}
+							cy={n.y}
+							r={n.r}
+							fill={n.colorVar}
+							class={n.tier === "pinned" ? "ego-pinned" : "ego-neighbor"}
+						/>
+						<text x={n.x} y={n.y + n.r + 13} text-anchor="middle" class="ego-label">
+							{n.shortLabel}
+						</text>
+						<title>{`${n.key} (${n.tier})`}</title>
+					</g>
+				))}
+			</svg>
+			<div class="tier-legend">
+				<span>6 shown · 1 hop around deploy:api-v2:canary</span>
+			</div>
+		</section>
+	</div>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+		display: flex;
+		flex-direction: column;
+		gap: 0.875rem;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-meta {
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		font-variant-numeric: tabular-nums;
+		color: var(--bound-ink-3);
+	}
+
+	.trunk-panel,
+	.memory-pane {
+		background: var(--bound-paper-2);
+		border: 1px solid var(--bound-rule-faint);
+		border-radius: 3px;
+		padding: 0.75rem 0.875rem;
+		min-width: 0;
+	}
+
+	.pane-head {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.35rem 0.75rem;
+		margin-bottom: 0.5rem;
+	}
+
+	.pane-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.12em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.pane-meta,
+	.pane-crumb {
+		font-family: var(--sl-font-mono);
+		font-size: 0.725rem;
+		font-variant-numeric: tabular-nums;
+		color: var(--bound-ink-3);
+	}
+
+	.budget-strip {
+		display: flex;
+		height: 12px;
+		border: 1px solid var(--bound-rule);
+		background: var(--bound-paper-3);
+		margin-bottom: 0.6rem;
+		overflow: hidden;
+	}
+
+	.bar-segment {
+		min-width: 2px;
+		opacity: 0.88;
+		border-right: 1px solid var(--bound-paper);
+	}
+
+	.bar-free {
+		opacity: 1;
+		border-right: none;
+		background: var(--bound-paper-3);
+	}
+
+	.pin-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+
+	.pin-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		padding: 0.22rem 0.55rem;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-accent);
+		border-radius: 2px;
+		font-family: var(--sl-font-mono);
+		font-size: 0.725rem;
+		color: var(--bound-ink);
+		max-width: 100%;
+	}
+
+	.pin-dot {
+		width: 8px;
+		height: 8px;
+		border-radius: 999px;
+		flex-shrink: 0;
+	}
+
+	.pin-key {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.memory-split {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.875rem;
+	}
+
+	.memory-svg {
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+
+	.interchange {
+		stroke: var(--bound-ink);
+		stroke-linecap: round;
+		opacity: 0.2;
+	}
+
+	.interchange-lit {
+		opacity: 0.58;
+	}
+
+	.station {
+		fill: var(--bound-paper);
+		stroke: var(--bound-ink);
+		stroke-width: 2.25;
+	}
+
+	.station-focused {
+		stroke: var(--bound-accent);
+		stroke-width: 3.25;
+	}
+
+	.station-core {
+		fill: var(--bound-ink);
+	}
+
+	.hub-label {
+		font-family: var(--sl-font-mono);
+		font-size: 11px;
+		font-weight: 600;
+		fill: var(--bound-ink);
+	}
+
+	.hub-count {
+		font-family: var(--sl-font-mono);
+		font-size: 10px;
+		fill: var(--bound-ink-3);
+	}
+
+	.mix-summary {
+		fill: var(--bound-ink);
+		background: var(--bound-ink);
+	}
+
+	.mix-default {
+		fill: var(--bound-ink-3);
+		background: var(--bound-ink-3);
+	}
+
+	.mix-detail {
+		fill: var(--bound-rule);
+		background: var(--bound-rule);
+	}
+
+	.ego-edge {
+		stroke: var(--bound-ink);
+		stroke-width: 1.25;
+		opacity: 0.45;
+	}
+
+	.ego-extra {
+		stroke-dasharray: 3 4;
+		opacity: 0.26;
+	}
+
+	.rel-label {
+		font-family: var(--sl-font-mono);
+		font-size: 9.5px;
+		fill: var(--bound-ink-3);
+		paint-order: stroke;
+		stroke: var(--bound-paper-2);
+		stroke-width: 3.5;
+	}
+
+	.ego-center {
+		stroke: var(--bound-ink);
+		stroke-width: 3;
+	}
+
+	.ego-neighbor {
+		stroke: var(--bound-paper-2);
+		stroke-width: 1.5;
+	}
+
+	.ego-pinned {
+		stroke: var(--bound-accent);
+		stroke-width: 2.5;
+	}
+
+	.ego-label {
+		font-family: var(--sl-font-mono);
+		font-size: 10.5px;
+		fill: var(--bound-ink);
+	}
+
+	.ego-label-center {
+		font-weight: 700;
+	}
+
+	.tier-legend {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem 0.85rem;
+		margin-top: 0.45rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.7rem;
+		color: var(--bound-ink-3);
+	}
+
+	.sw {
+		display: inline-block;
+		width: 10px;
+		height: 6px;
+		margin-right: 4px;
+		vertical-align: middle;
+	}
+
+	@media (max-width: 780px) {
+		.memory-split {
+			grid-template-columns: 1fr;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+	}
+</style>

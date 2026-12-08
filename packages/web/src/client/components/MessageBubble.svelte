@@ -208,7 +208,7 @@
 			{/if}
 		{/each}
 		{#if toolResult?.duration}
-			<div class="tool-duration mono">{toolResult.duration}</div>
+			<div class="tool-duration">{toolResult.duration}</div>
 		{/if}
 	</div>
 {:else if role === "alert"}
@@ -417,7 +417,8 @@
 	.tool-attachment,
 	.tool-duration {
 		margin-top: 4px;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10.5px;
 		color: var(--ink-4);
 	}

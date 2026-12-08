@@ -319,7 +319,7 @@
 	}
 	.state {
 		color: var(--ink-3);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 12px;
 		padding: 40px 0;
 	}

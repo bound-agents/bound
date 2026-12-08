@@ -177,11 +177,11 @@
 				&lt;
 			</button>
 			<span class="turn-label">
-				<span class="turn-label-main mono tnum">
+				<span class="turn-label-main tnum">
 					{effectiveIdx + 1} / {turns.length}
 				</span>
 				{#if selectedTurn}
-					<span class="turn-label-time mono">
+					<span class="turn-label-time tnum">
 						· {fmtHhmm(selectedTurn.created_at)}
 					</span>
 				{/if}
@@ -209,7 +209,7 @@
 							: "Local token estimate. Actual count updates after the response."}
 					>
 						{#snippet trigger()}<span
-								class="total-num mono tnum"
+								class="total-num tnum"
 								class:total-pressure={ctxDebug.budgetPressure}
 								>{headlineTokens.toLocaleString()}</span
 							>{/snippet}
@@ -217,7 +217,7 @@
 					<span class="total-den">
 						/ {ctxDebug.contextWindow.toLocaleString()} tokens
 					</span>
-					<span class="total-pct mono">
+					<span class="total-pct tnum">
 						{((headlineTokens / ctxDebug.contextWindow) * 100).toFixed(1)}%
 					</span>
 				</div>
@@ -229,11 +229,11 @@
 						>
 							{#snippet trigger()}<span class="estimate-kicker">Pre-LLM est</span>{/snippet}
 						</InfoPopover>
-						<span class="estimate-num mono tnum">
+						<span class="estimate-num tnum">
 							{estimatedTokens.toLocaleString()}
 						</span>
 						{#if inflationRatio !== null}
-							<span class="estimate-ratio mono" class:estimate-ratio-high={inflationRatio > 1.5}>
+							<span class="estimate-ratio" class:estimate-ratio-high={inflationRatio > 1.5}>
 								× {inflationRatio.toFixed(2)}
 							</span>
 						{/if}
@@ -302,7 +302,7 @@
 					<InfoPopover label="Target context budget adjusted for estimator drift.">
 						{#snippet trigger()}<span class="cache-kicker">Adaptive</span>{/snippet}
 					</InfoPopover>
-					<span class="adaptive-num mono tnum" class:adaptive-tight={tightened}>
+					<span class="adaptive-num tnum" class:adaptive-tight={tightened}>
 						target {target.toLocaleString()}
 					</span>
 					{#if inflation !== null && inflation !== undefined}
@@ -311,7 +311,7 @@
 							label="Running ratio of actual to estimated tokens (> 1.0 means under-counted)."
 						>
 							{#snippet trigger()}<span
-									class="adaptive-num mono tnum"
+									class="adaptive-num tnum"
 									class:adaptive-tight={inflation > 1.3}>inflation ×{inflation.toFixed(2)}</span
 								>{/snippet}
 						</InfoPopover>
@@ -403,7 +403,7 @@
 							>
 								<LineBadge lineIndex={src.color} size="compact" />
 								<span class="cross-title">{src.title || "(untitled)"}</span>
-								<span class="cross-msgs mono">{src.messageCount} msgs</span>
+								<span class="cross-msgs">{src.messageCount} msgs</span>
 							</button>
 						{/each}
 					</div>
@@ -526,7 +526,7 @@
 		color: var(--ink);
 		padding: 3px 8px;
 		cursor: pointer;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		font-weight: 600;
 		letter-spacing: 0.12em;
@@ -592,7 +592,8 @@
 		   Scoped selectors like .cache-kicker get tree-shaken when they only
 		   match snippet content passed to a child component, so relying on
 		   per-element rules left those triggers in the display font. */
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		cursor: help;
 	}
 
@@ -624,7 +625,7 @@
 	}
 
 	.cache-num {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11.5px;
 		font-variant-numeric: tabular-nums;
 	}
@@ -642,12 +643,12 @@
 	}
 
 	.cache-sep {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		color: var(--ink-4);
 	}
 
 	.cache-meta {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--ink-3);
 	}
@@ -695,13 +696,14 @@
 	}
 
 	.estimate-num {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-variant-numeric: tabular-nums;
 		color: var(--ink-3);
 	}
 
 	.estimate-ratio {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-variant-numeric: tabular-nums;
 		color: var(--ink-4);
 	}
@@ -764,7 +766,8 @@
 		align-items: baseline;
 		gap: 6px;
 		flex-wrap: wrap;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 		color: var(--ink-2);
 	}
@@ -817,12 +820,13 @@
 		border: 1px solid var(--rule-faint);
 		font-size: 11.5px;
 		/* Mono on the container — see .cache-row note (snippet triggers). */
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 	}
 
 	.adaptive-num {
 		white-space: nowrap;
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11.5px;
 		font-variant-numeric: tabular-nums;
 		color: var(--ink-2);
@@ -884,7 +888,8 @@
 	}
 
 	.cross-msgs {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10.5px;
 		color: var(--ink-3);
 	}

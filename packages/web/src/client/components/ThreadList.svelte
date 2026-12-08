@@ -462,7 +462,7 @@
 		border-radius: 999px;
 		background: color-mix(in srgb, var(--accent-blue) 10%, transparent);
 		color: var(--accent-blue);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		white-space: nowrap;

@@ -381,13 +381,14 @@
 
 	.priority {
 		fill: var(--ink-3);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 	}
 
 	.failover-tag,
 	.state-tag {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 9px;
 		letter-spacing: 0.14em;
 		fill: var(--ink-3);

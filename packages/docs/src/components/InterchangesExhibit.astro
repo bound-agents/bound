@@ -1,0 +1,351 @@
+---
+import { INTERCHANGES_FIXTURE } from "../fixtures/landing";
+
+const { cipher, zones } = INTERCHANGES_FIXTURE;
+
+const totalLandmarks = zones.reduce((sum, z) => sum + z.landmarks.length, 0);
+
+// Wide geometry (viewBox 880 x 284)
+const W_PAD = 12;
+const W_TOP = 38;
+const W_COL_GAP = 44;
+const W_ZONE_W = 256;
+const W_HEADER_H = 38;
+const W_LM_H = 52;
+const W_LM_GAP = 10;
+const W_ZONE_H = W_HEADER_H + 3 * W_LM_H + 2 * W_LM_GAP + 14;
+const W_MID_Y = W_TOP + W_ZONE_H / 2;
+
+const wideZones = zones.map((zone, idx) => {
+	const x = W_PAD + idx * (W_ZONE_W + W_COL_GAP);
+	const landmarks = zone.landmarks.map((lm, lmIdx) => ({
+		...lm,
+		x: x + 12,
+		y: W_TOP + W_HEADER_H + lmIdx * (W_LM_H + W_LM_GAP),
+		w: W_ZONE_W - 24,
+		h: W_LM_H,
+	}));
+	return { ...zone, x, y: W_TOP, w: W_ZONE_W, h: W_ZONE_H, landmarks };
+});
+
+const wideConduitGV = `M ${W_PAD + W_ZONE_W} ${W_MID_Y} L ${W_PAD + W_ZONE_W + W_COL_GAP} ${W_MID_Y}`;
+const wideConduitVE = `M ${W_PAD + 2 * W_ZONE_W + W_COL_GAP} ${W_MID_Y} L ${W_PAD + 2 * (W_ZONE_W + W_COL_GAP)} ${W_MID_Y}`;
+const wideConduitGE = `M ${W_PAD + W_ZONE_W / 2} ${W_TOP} Q 440 -4 ${W_PAD + 2 * (W_ZONE_W + W_COL_GAP) + W_ZONE_W / 2} ${W_TOP}`;
+const wideHeight = W_TOP + W_ZONE_H + 14;
+
+// Narrow geometry (viewBox 340 wide, stacked vertically below 640px)
+const N_PAD = 12;
+const N_ZONE_W = 304;
+const N_STRIDE = 30;
+let narrowCursorY = 12;
+const narrowZones = zones.map((zone) => {
+	const h = W_HEADER_H + zone.landmarks.length * W_LM_H + (zone.landmarks.length - 1) * W_LM_GAP + 14;
+	const y = narrowCursorY;
+	const landmarks = zone.landmarks.map((lm, lmIdx) => ({
+		...lm,
+		x: N_PAD + 12,
+		y: y + W_HEADER_H + lmIdx * (W_LM_H + W_LM_GAP),
+		w: N_ZONE_W - 24,
+		h: W_LM_H,
+	}));
+	narrowCursorY += h + N_STRIDE;
+	return { ...zone, x: N_PAD, y, w: N_ZONE_W, h, landmarks };
+});
+const narrowHeight = narrowCursorY - N_STRIDE + 12;
+const nMidX = N_PAD + N_ZONE_W / 2;
+const nBypassX = 330;
+const nGa = narrowZones[0];
+const nVa = narrowZones[1];
+const nEx = narrowZones[2];
+const narrowConduitGV = `M ${nMidX} ${nGa.y + nGa.h} L ${nMidX} ${nVa.y}`;
+const narrowConduitVE = `M ${nMidX} ${nVa.y + nVa.h} L ${nMidX} ${nEx.y}`;
+const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} ${nGa.y + nGa.h / 2} L ${nBypassX} ${nEx.y + nEx.h / 2} L ${nEx.x + nEx.w} ${nEx.y + nEx.h / 2}`;
+---
+
+<figure class="exhibit-frame" aria-labelledby="interchanges-exhibit-title">
+	<div class="exhibit-bar">
+		<span id="interchanges-exhibit-title" class="exhibit-kicker">
+			Interchanges · Boundary &amp; Vault
+		</span>
+		<div class="exhibit-meta">
+			<span>{`${zones.length} zones · ${totalLandmarks} landmarks`}</span>
+			<span class="vault-pill">{cipher}</span>
+		</div>
+	</div>
+
+	<!-- Desktop / tablet SVG -->
+	<svg
+		class="boundary-svg boundary-svg-desktop"
+		viewBox={`0 0 880 ${wideHeight}`}
+		role="img"
+		aria-label="Three-zone boundary schematic showing External Gateways feeding through the Vault and Policy Gate to Execution Zones, with a direct dashed conduit arcing above for MCP tool calls."
+		shape-rendering="geometricPrecision"
+	>
+		<!-- Conduits -->
+		<path d={wideConduitGV} class="conduit" />
+		<path d={wideConduitGV} class="conduit-flow" />
+		<path d={wideConduitVE} class="conduit" />
+		<path d={wideConduitVE} class="conduit-flow" />
+		<path d={wideConduitGE} class="conduit conduit-bypass" />
+
+		<!-- Bypass label pill -->
+		<g transform="translate(440 16)">
+			<rect
+				x="-64"
+				y="-10"
+				width="128"
+				height="20"
+				rx="2"
+				fill="var(--bound-paper)"
+				stroke="var(--bound-rule)"
+				stroke-width="1"
+			/>
+			<text text-anchor="middle" y="3.5" class="bypass-label">
+				DIRECT MCP CALLS
+			</text>
+		</g>
+
+		<!-- Zones + Landmarks -->
+		{wideZones.map((zone) => (
+			<g>
+				<rect
+					x={zone.x}
+					y={zone.y}
+					width={zone.w}
+					height={zone.h}
+					rx="5"
+					class={`zone-frame ${zone.highlight ? "zone-highlight" : ""}`}
+				/>
+				<text x={zone.x + 12} y={zone.y + 24} class="zone-label">
+					{zone.label}
+				</text>
+
+				{zone.landmarks.map((lm) => (
+					<g>
+						<rect x={lm.x} y={lm.y} width={lm.w} height={lm.h} rx="4" class="lm-box" />
+						<circle cx={lm.x + 13} cy={lm.y + lm.h / 2} r="3.8" class="lm-dot" />
+						<text x={lm.x + 24} y={lm.y + 21} class="lm-label">
+							{lm.label}
+						</text>
+						<text x={lm.x + 24} y={lm.y + 38} class="lm-detail">
+							{lm.detail}
+						</text>
+						<text x={lm.x + lm.w - 11} y={lm.y + 32} text-anchor="end" class="lm-count">
+							{lm.count}
+						</text>
+						<title>{`${lm.label}: ${lm.count} (${lm.detail})`}</title>
+					</g>
+				))}
+			</g>
+		))}
+	</svg>
+
+	<!-- Mobile vertical SVG (<= 640px) -->
+	<svg
+		class="boundary-svg boundary-svg-mobile"
+		viewBox={`0 0 340 ${narrowHeight}`}
+		role="img"
+		aria-label="Three-zone boundary schematic in vertical layout showing External Gateways, Vault and Policy Gate, and Execution Zones."
+		shape-rendering="geometricPrecision"
+	>
+		<path d={narrowConduitGV} class="conduit" />
+		<path d={narrowConduitGV} class="conduit-flow" />
+		<path d={narrowConduitVE} class="conduit" />
+		<path d={narrowConduitVE} class="conduit-flow" />
+		<path d={narrowConduitGE} class="conduit conduit-bypass" />
+
+		{narrowZones.map((zone) => (
+			<g>
+				<rect
+					x={zone.x}
+					y={zone.y}
+					width={zone.w}
+					height={zone.h}
+					rx="5"
+					class={`zone-frame ${zone.highlight ? "zone-highlight" : ""}`}
+				/>
+				<text x={zone.x + 12} y={zone.y + 24} class="zone-label">
+					{zone.label}
+				</text>
+
+				{zone.landmarks.map((lm) => (
+					<g>
+						<rect x={lm.x} y={lm.y} width={lm.w} height={lm.h} rx="4" class="lm-box" />
+						<circle cx={lm.x + 13} cy={lm.y + lm.h / 2} r="3.8" class="lm-dot" />
+						<text x={lm.x + 24} y={lm.y + 21} class="lm-label">
+							{lm.label}
+						</text>
+						<text x={lm.x + 24} y={lm.y + 38} class="lm-detail">
+							{lm.detail}
+						</text>
+						<text x={lm.x + lm.w - 11} y={lm.y + 32} text-anchor="end" class="lm-count">
+							{lm.count}
+						</text>
+					</g>
+				))}
+			</g>
+		))}
+	</svg>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.75rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.875rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		color: var(--bound-ink-3);
+	}
+
+	.vault-pill {
+		color: var(--bound-accent-2);
+		background: var(--bound-accent-wash);
+		padding: 0.125rem 0.45rem;
+		border-radius: 2px;
+		font-weight: 600;
+	}
+
+	.boundary-svg {
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+
+	.boundary-svg-mobile {
+		display: none;
+	}
+
+	.conduit {
+		fill: none;
+		stroke: var(--bound-rule);
+		stroke-width: 3;
+	}
+
+	.conduit-bypass {
+		stroke-dasharray: 6 5;
+	}
+
+	.conduit-flow {
+		fill: none;
+		stroke: var(--bound-accent);
+		stroke-width: 2;
+		stroke-dasharray: 5 14;
+		stroke-linecap: round;
+		animation: boundary-pulse 2s linear infinite;
+	}
+
+	.bypass-label {
+		fill: var(--bound-ink-3);
+		font-family: var(--sl-font-mono);
+		font-size: 9px;
+		letter-spacing: 0.08em;
+	}
+
+	.zone-frame {
+		fill: var(--bound-paper-2);
+		stroke: var(--bound-rule);
+		stroke-width: 1.5;
+	}
+
+	.zone-highlight {
+		fill: var(--bound-accent-wash);
+		stroke: var(--bound-accent);
+	}
+
+	.zone-label {
+		font-family: var(--sl-font);
+		font-size: 13.5px;
+		font-weight: 700;
+		fill: var(--bound-ink);
+	}
+
+	.lm-box {
+		fill: var(--bound-paper);
+		stroke: var(--bound-rule);
+		stroke-width: 1;
+	}
+
+	.lm-dot {
+		fill: var(--bound-accent);
+	}
+
+	.lm-label {
+		font-family: var(--sl-font);
+		font-size: 12px;
+		font-weight: 600;
+		fill: var(--bound-ink);
+	}
+
+	.lm-detail {
+		font-family: var(--sl-font-mono);
+		font-size: 10px;
+		fill: var(--bound-ink-3);
+	}
+
+	.lm-count {
+		font-family: var(--sl-font-mono);
+		font-size: 16.5px;
+		font-weight: 600;
+		fill: var(--bound-ink);
+	}
+
+	@keyframes boundary-pulse {
+		from {
+			stroke-dashoffset: 38;
+		}
+		to {
+			stroke-dashoffset: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.conduit-flow {
+			animation: none;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+
+		.boundary-svg-desktop {
+			display: none;
+		}
+
+		.boundary-svg-mobile {
+			display: block;
+		}
+	}
+</style>

@@ -253,7 +253,8 @@
 		border: 1px solid var(--rule-soft);
 		background: transparent;
 		color: var(--ink);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 12px;
 		border-radius: 4px;
 		transition: border-color 0.15s ease;

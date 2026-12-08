@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { insertRow, softDelete } from "@bound/core";
+import { insertRow, listFreshRemoteMcpEventServers, softDelete } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import type { Logger } from "@bound/shared";
 import { z } from "zod";
@@ -91,9 +91,17 @@ async function handleList(ctx: ConnectorToolContext): Promise<string> {
 		}
 	}
 	const servers = Array.from(clusterServers);
-	return servers.length > 0
-		? `Connected platform servers: ${servers.join(", ")}`
-		: "No platform servers connected.";
+	// External MCP servers (mcp.json / cluster-registered) that advertise the
+	// Events extension, connected here or on a fresh peer.
+	const eventServers = new Set<string>(ctx.registry.getExternalEventServerNames());
+	for (const name of listFreshRemoteMcpEventServers(ctx.db, ctx.siteId)) eventServers.add(name);
+	for (const name of servers) eventServers.delete(name);
+	const lines: string[] = [];
+	if (servers.length > 0) lines.push(`Connected platform servers: ${servers.join(", ")}`);
+	if (eventServers.size > 0) {
+		lines.push(`MCP servers with events: ${Array.from(eventServers).join(", ")}`);
+	}
+	return lines.length > 0 ? lines.join("\n") : "No platform servers connected.";
 }
 
 type EventListEntry = {
@@ -412,15 +420,9 @@ async function handleDetach(
 		softDelete(ctx.db, "tasks", handle.task_id, ctx.siteId);
 	}
 
-	// 3. Stop the local subscription if we're the platform leader
-	if (ctx.registry.getClient(handle.server_name)) {
-		// stopSubscription is private, but deactivating via shutdown+reconnect
-		// would be heavy. Instead, the leader's next reconnectAll() will skip
-		// this handle since it's now deleted. For immediate effect, we can
-		// trigger a reconnect cycle.
-		// For now, the subscription will naturally stop on next leader restart
-		// or when the registry notices the handle is deleted during delivery.
-	}
+	// 3. Stop the local subscription if this host runs it. Other hosts stop
+	// theirs when the tombstoned handle syncs (or on their next reconnect).
+	ctx.registry.stopSubscription(handleId);
 
 	return `Detached: handle ${handleId} (${handle.server_name}:${handle.event_name}) and task ${handle.task_id ?? "none"} soft-deleted`;
 }

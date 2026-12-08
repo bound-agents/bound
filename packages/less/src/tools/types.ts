@@ -18,6 +18,8 @@ export interface ToolResult {
  */
 export interface ToolCallContext {
 	sandbox?: ResolvedSandboxConfig;
+	/** Live status updates from a long-running tool (MCP `notifications/progress`, #521). */
+	onProgress?: (status: string) => void;
 }
 
 export type ToolHandler = (

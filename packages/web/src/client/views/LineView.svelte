@@ -936,7 +936,7 @@
 				{/if}
 			{/if}
 			{#if agentActive}
-				<span class="agent-state mono">
+				<span class="agent-state">
 					{agentState === "tool_call" ? "Using tool…" : "Thinking…"}
 				</span>
 				<Btn variant="danger" size="sm" onclick={handleCancel}>
@@ -1020,9 +1020,9 @@
 						/>
 					</label>
 					{#if sendError}
-						<span class="send-error mono" role="alert">Send failed: {sendError}</span>
+						<span class="send-error" role="alert">Send failed: {sendError}</span>
 					{:else if uploadStatus}
-						<span class="upload-status mono">{uploadStatus}</span>
+						<span class="upload-status">{uploadStatus}</span>
 					{/if}
 					<div class="spacer"></div>
 					<span class="hint">⏎ send · ⇧⏎ newline</span>
@@ -1260,7 +1260,7 @@
 	}
 
 	.agent-state {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11.5px;
 		color: var(--ok);
 	}
@@ -1275,7 +1275,7 @@
 		border-radius: 999px;
 		background: color-mix(in srgb, var(--accent-blue) 10%, transparent);
 		color: var(--accent-blue);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 10px;
 		font-weight: 600;
 		white-space: nowrap;
@@ -1404,13 +1404,13 @@
 	}
 
 	.upload-status {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--ok);
 	}
 
 	.send-error {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
 		font-size: 11px;
 		color: var(--err);
 	}

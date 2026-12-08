@@ -1,5 +1,4 @@
 // MCP-based platform connector exports
-
 export type {
 	CheckExec,
 	CheckExecResult,
@@ -23,8 +22,14 @@ export type { TelegramApi } from "./connectors/telegram-api.js";
 export { createTelegramApi, TelegramApiError } from "./connectors/telegram-api.js";
 export type { TelegramServerOptions } from "./connectors/telegram-server.js";
 export { createTelegramServer } from "./connectors/telegram-server.js";
+export {
+	EVENTS_EXTENSION_ID,
+	EVENTS_NOTIFICATION_METHODS,
+	serverAdvertisesEvents,
+} from "./events-protocol.js";
 export { PlatformLeaderElection } from "./leader-election.js";
 export type {
+	ExternalEventSource,
 	PlatformMcpRegistryDeps,
 	PlatformRegisteredTool,
 	PlatformServerEntry,

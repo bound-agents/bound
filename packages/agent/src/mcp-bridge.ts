@@ -17,10 +17,33 @@ import type { Tool } from "@modelcontextprotocol/server";
 import { coerceArgsFromSchema } from "./mcp-arg-coercion";
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider";
 import { upsertWaiter } from "./mcp-auth/waiters";
-import type { MCPClient } from "./mcp-client";
+import type { MCPClient, McpRequestOptions } from "./mcp-client";
 import { MCP_RESOURCE_MOUNT, mcpResourcePath } from "./mcp-resource-paths";
 import { type EligibleHost, findEligibleHosts, routeRelayRequest } from "./relay-router";
 import { persistBinaryResource } from "./tool-result-images";
+
+/**
+ * Request options for one MCP tool call made from a bridge command (#521):
+ * the invoking command's abort signal cancels the upstream request (the SDK
+ * sends `notifications/cancelled`), and `notifications/progress` updates are
+ * re-emitted as ephemeral `mcp:progress` events for the thread's live
+ * subscribers.
+ */
+function mcpRequestOptionsFor(
+	ctx: CommandContext,
+	server: string,
+	tool: string,
+): McpRequestOptions {
+	const threadId = ctx.threadId;
+	return {
+		...(ctx.signal && { signal: ctx.signal }),
+		...(threadId && {
+			onProgress: (update) => {
+				ctx.eventBus.emit("mcp:progress", { thread_id: threadId, server, tool, ...update });
+			},
+		}),
+	};
+}
 
 /**
  * Cap a description string to maxLen characters, truncating with "…" if needed.
@@ -584,7 +607,11 @@ export async function generateMCPCommands(
 				}
 
 				try {
-					const result = await currentClient.callTool(subcommand, toolArgs);
+					const result = await currentClient.callTool(
+						subcommand,
+						toolArgs,
+						mcpRequestOptionsFor(ctx, serverName, subcommand),
+					);
 
 					// Convert mixed media to JSON ContentBlock[] so the agent loop
 					// and context assembly can pass it through to the LLM. When the
@@ -831,7 +858,9 @@ function createPromptCommand(clients: Map<string, MCPClient>): CommandDefinition
 					}
 				}
 
-				const result = await client.invokePrompt(promptName, promptArgs);
+				const result = await client.invokePrompt(promptName, promptArgs, {
+					...(ctx.signal && { signal: ctx.signal }),
+				});
 				const output = result.messages.map((m) => m.content).join("\n");
 
 				// Media blocks ride the same attachment pipeline as tool results:
@@ -1139,6 +1168,8 @@ export async function updateHostMCPInfo(
 					description?: string;
 					mimeType?: string;
 				}>;
+				/** Server advertises `io.modelcontextprotocol/events` (SEP-3415). */
+				events?: true;
 			}
 		> = {};
 
@@ -1177,6 +1208,9 @@ export async function updateHostMCPInfo(
 					// may be undefined if the handshake is malformed; treat unknown as
 					// not-advertised so we stay quiet rather than probe-and-warn.
 					const caps = client.getServerCapabilities?.();
+					// Advertised so peers can route `events/list` to a host connected
+					// to this server (`findFreshMcpEventHost`).
+					if (client.supportsEvents?.()) capability.events = true;
 					const advertisesPrompts = Boolean(caps?.prompts);
 					const advertisesResources = Boolean(caps?.resources);
 					const [toolsResult, promptsResult, resourcesResult, templatesResult] = await Promise.all([

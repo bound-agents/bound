@@ -1,0 +1,505 @@
+---
+import { YARD_FIXTURE } from "../fixtures/landing";
+
+const { traceId, elapsed, settledCount, totalCount, lead, parallel, synthesis, tail } = YARD_FIXTURE;
+
+const KIND_ICON = {
+	tool: "⚙",
+	aux: "◆",
+	infer: "✦",
+} as const;
+
+const KIND_COLOR = {
+	tool: "var(--bound-line-c)",
+	aux: "var(--bound-line-t)",
+	infer: "var(--bound-accent)",
+} as const;
+
+// Wide layout (viewBox 880 x 214)
+const SPINE_Y = 108;
+const BOX_H = 46;
+const LEAD_X = 14;
+const LEAD_W = 146;
+const JUNCTION_X = 196;
+const FORK_EXIT_X = JUNCTION_X + 12;
+const LANE_X = 242;
+const LANE_W = 166;
+const LANE_YS = [26, 85, 144];
+const TICK_X = LANE_X + LANE_W + 10;
+const JOIN_START_X = LANE_X + LANE_W + 52;
+const JOIN_X = 492;
+const SYNTH_X = 516;
+const SYNTH_W = 168;
+const TAIL_X = 708;
+const TAIL_W = 158;
+
+const wideLanes = parallel.lanes.map((lane, idx) => {
+	const y = LANE_YS[idx] ?? 85;
+	const cy = y + BOX_H / 2;
+	const midFork = (FORK_EXIT_X + LANE_X) / 2;
+	const midJoin = (JOIN_START_X + JOIN_X) / 2;
+	const forkPath = `M${FORK_EXIT_X} ${SPINE_Y} C${midFork} ${SPINE_Y} ${midFork} ${cy} ${LANE_X} ${cy}`;
+	const joinPath = `M${LANE_X + LANE_W} ${cy} H${JOIN_START_X} C${midJoin} ${cy} ${midJoin} ${SPINE_Y} ${JOIN_X} ${SPINE_Y}`;
+	return { ...lane, x: LANE_X, y, w: LANE_W, h: BOX_H, cy, forkPath, joinPath };
+});
+
+// Narrow layout (viewBox 340 wide, stacked vertically below 640px)
+const N_X = 14;
+const N_W = 312;
+const N_RAIL_X = 26;
+const N_BRANCH_X = 42;
+const N_BRANCH_W = 284;
+const N_H = 42;
+const N_JUNC_H = 26;
+const N_GAP = 10;
+
+const nLeadY = 14;
+const nJuncY = nLeadY + N_H + N_GAP;
+const nLaneStartY = nJuncY + N_JUNC_H + N_GAP;
+const narrowLanes = parallel.lanes.map((lane, idx) => {
+	const y = nLaneStartY + idx * (N_H + N_GAP);
+	const cy = y + N_H / 2;
+	return { ...lane, x: N_BRANCH_X, y, w: N_BRANCH_W, h: N_H, cy };
+});
+const nSynthY = nLaneStartY + parallel.lanes.length * (N_H + N_GAP);
+const nTailY = nSynthY + N_H + N_GAP;
+const narrowHeight = nTailY + N_H + 14;
+---
+
+<figure class="exhibit-frame" aria-labelledby="yard-exhibit-title">
+	<div class="exhibit-bar">
+		<div class="exhibit-title-group">
+			<span id="yard-exhibit-title" class="exhibit-kicker">Yard Execution</span>
+			<span class="trace-id">{`trace ${traceId}`}</span>
+		</div>
+		<div class="exhibit-meta">
+			<span>{`${settledCount}/${totalCount} nodes settled`}</span>
+			<span>{elapsed}</span>
+			<span class="phase-chip">
+				<span class="phase-dot" aria-hidden="true"></span>
+				Complete
+			</span>
+		</div>
+	</div>
+
+	<!-- Desktop / tablet series-parallel SVG -->
+	<svg
+		class="yard-svg yard-svg-desktop"
+		viewBox="0 0 880 214"
+		role="img"
+		aria-label="Yard series-parallel execution schematic: list packages tool feeds into an all() fan-out of three parallel scout aux agents, converging into an infer() synthesis step and final verify checks tool."
+		shape-rendering="geometricPrecision"
+	>
+		<!-- Sequential spine segments -->
+		<line x1={LEAD_X + LEAD_W} y1={SPINE_Y} x2={JUNCTION_X - 12} y2={SPINE_Y} class="wire wire-spine" />
+		<line x1={JOIN_X} y1={SPINE_Y} x2={SYNTH_X} y2={SPINE_Y} class="wire wire-spine" />
+		<line x1={SYNTH_X + SYNTH_W} y1={SPINE_Y} x2={TAIL_X} y2={SPINE_Y} class="wire wire-spine" />
+
+		<!-- Parallel branch wires + settled ticks + duration markers -->
+		{wideLanes.map((lane) => (
+			<g>
+				<path d={lane.forkPath} class="wire wire-branch" />
+				<path d={lane.joinPath} class="wire wire-branch" />
+				<path d={`${lane.forkPath} ${lane.joinPath}`} class="wire-flow" />
+				<line x1={TICK_X} y1={lane.cy - 5} x2={TICK_X} y2={lane.cy + 5} class="settled-tick" />
+				<text x={TICK_X + 5} y={lane.cy - 4} class="duration-mark">
+					{lane.duration}
+				</text>
+			</g>
+		))}
+
+		<!-- Lead step -->
+		<g>
+			<rect x={LEAD_X} y={SPINE_Y - BOX_H / 2} width={LEAD_W} height={BOX_H} rx="4" class="step-box" />
+			<circle cx={LEAD_X + 12} cy={SPINE_Y} r="3.5" class="status-dot" />
+			<text x={LEAD_X + 22} y={SPINE_Y + 4} class="kind-icon" fill={KIND_COLOR[lead.kind]}>
+				{KIND_ICON[lead.kind]}
+			</text>
+			<text x={LEAD_X + 36} y={SPINE_Y - 3} class="node-name">
+				{lead.name}
+			</text>
+			<text x={LEAD_X + 36} y={SPINE_Y + 11} class="node-meta">
+				{`${lead.meta} · ${lead.duration}`}
+			</text>
+		</g>
+
+		<!-- Fork junction -->
+		<g transform={`translate(${JUNCTION_X} ${SPINE_Y})`}>
+			<text text-anchor="middle" y="-18" class="junction-caption">
+				{parallel.label}
+			</text>
+			<circle r="12" fill="var(--bound-paper)" stroke="var(--bound-ok)" stroke-width="1.5" />
+			<text text-anchor="middle" y="4" class="junction-icon">
+				⫴
+			</text>
+		</g>
+
+		<!-- Parallel aux lanes -->
+		{wideLanes.map((lane) => (
+			<g>
+				<rect x={lane.x} y={lane.y} width={lane.w} height={lane.h} rx="4" class="step-box" />
+				<circle cx={lane.x + 12} cy={lane.cy} r="3.5" class="status-dot" />
+				<text x={lane.x + 22} y={lane.cy + 4} class="kind-icon" fill={KIND_COLOR[lane.kind]}>
+					{KIND_ICON[lane.kind]}
+				</text>
+				<text x={lane.x + 36} y={lane.cy - 3} class="node-name">
+					{lane.name}
+				</text>
+				<text x={lane.x + 36} y={lane.cy + 11} class="node-meta">
+					{`${lane.meta} · Complete · ${lane.duration}`}
+				</text>
+				<title>{`${lane.name}: Complete (${lane.duration})`}</title>
+			</g>
+		))}
+
+		<!-- Synthesis infer() step -->
+		<g>
+			<rect
+				x={SYNTH_X}
+				y={SPINE_Y - BOX_H / 2}
+				width={SYNTH_W}
+				height={BOX_H}
+				rx="4"
+				class="step-box step-box-synth"
+			/>
+			<circle cx={SYNTH_X + 12} cy={SPINE_Y} r="3.5" class="status-dot" />
+			<text x={SYNTH_X + 22} y={SPINE_Y + 4} class="kind-icon" fill={KIND_COLOR[synthesis.kind]}>
+				{KIND_ICON[synthesis.kind]}
+			</text>
+			<text x={SYNTH_X + 36} y={SPINE_Y - 3} class="node-name">
+				{synthesis.name}
+			</text>
+			<text x={SYNTH_X + 36} y={SPINE_Y + 11} class="node-meta">
+				{`${synthesis.meta} · ${synthesis.duration}`}
+			</text>
+		</g>
+
+		<!-- Tail tool step -->
+		<g>
+			<rect x={TAIL_X} y={SPINE_Y - BOX_H / 2} width={TAIL_W} height={BOX_H} rx="4" class="step-box" />
+			<circle cx={TAIL_X + 12} cy={SPINE_Y} r="3.5" class="status-dot" />
+			<text x={TAIL_X + 22} y={SPINE_Y + 4} class="kind-icon" fill={KIND_COLOR[tail.kind]}>
+				{KIND_ICON[tail.kind]}
+			</text>
+			<text x={TAIL_X + 36} y={SPINE_Y - 3} class="node-name">
+				{tail.name}
+			</text>
+			<text x={TAIL_X + 36} y={SPINE_Y + 11} class="node-meta">
+				{`${tail.meta} · ${tail.duration}`}
+			</text>
+		</g>
+	</svg>
+
+	<!-- Mobile stacked SVG (<= 640px) -->
+	<svg
+		class="yard-svg yard-svg-mobile"
+		viewBox={`0 0 340 ${narrowHeight}`}
+		role="img"
+		aria-label="Yard execution schematic in vertical layout showing lead tool, three parallel aux lanes under an all() junction, infer() synthesis, and verify checks."
+		shape-rendering="geometricPrecision"
+	>
+		<!-- Vertical spine lines -->
+		<line x1={N_RAIL_X} y1={nLeadY + N_H} x2={N_RAIL_X} y2={nJuncY} class="wire wire-spine" />
+		<line
+			x1={N_RAIL_X}
+			y1={narrowLanes[narrowLanes.length - 1].cy}
+			x2={N_RAIL_X}
+			y2={nSynthY}
+			class="wire wire-spine"
+		/>
+		<line x1={N_RAIL_X} y1={nSynthY + N_H} x2={N_RAIL_X} y2={nTailY} class="wire wire-spine" />
+
+		<!-- Parallel branch rails -->
+		{narrowLanes.map((lane) => (
+			<g>
+				<path
+					d={`M${N_RAIL_X} ${nJuncY + N_JUNC_H} V${lane.cy} H${N_BRANCH_X}`}
+					class="wire wire-branch"
+				/>
+				<line x1={N_BRANCH_X - 4} y1={lane.cy - 4} x2={N_BRANCH_X - 4} y2={lane.cy + 4} class="settled-tick" />
+			</g>
+		))}
+
+		<!-- Lead step -->
+		<g>
+			<rect x={N_X} y={nLeadY} width={N_W} height={N_H} rx="4" class="step-box" />
+			<circle cx={N_X + 12} cy={nLeadY + N_H / 2} r="3.5" class="status-dot" />
+			<text x={N_X + 23} y={nLeadY + N_H / 2 + 4} class="kind-icon" fill={KIND_COLOR[lead.kind]}>
+				{KIND_ICON[lead.kind]}
+			</text>
+			<text x={N_X + 38} y={nLeadY + 18} class="node-name">
+				{lead.name}
+			</text>
+			<text x={N_X + 38} y={nLeadY + 32} class="node-meta">
+				{`${lead.meta} · Complete · ${lead.duration}`}
+			</text>
+		</g>
+
+		<!-- Stacked all() junction pill -->
+		<g>
+			<rect x={N_X} y={nJuncY} width={N_W} height={N_JUNC_H} rx="13" class="junction-pill" />
+			<circle cx={N_X + 14} cy={nJuncY + N_JUNC_H / 2} r="3.5" class="status-dot" />
+			<text x={N_X + 26} y={nJuncY + 17} class="junction-pill-text">
+				{`⫴ ${parallel.label} · Complete`}
+			</text>
+		</g>
+
+		<!-- Stacked parallel aux lanes -->
+		{narrowLanes.map((lane) => (
+			<g>
+				<rect x={lane.x} y={lane.y} width={lane.w} height={lane.h} rx="4" class="step-box" />
+				<circle cx={lane.x + 12} cy={lane.cy} r="3.5" class="status-dot" />
+				<text x={lane.x + 23} y={lane.cy + 4} class="kind-icon" fill={KIND_COLOR[lane.kind]}>
+					{KIND_ICON[lane.kind]}
+				</text>
+				<text x={lane.x + 38} y={lane.y + 18} class="node-name">
+					{lane.name}
+				</text>
+				<text x={lane.x + 38} y={lane.y + 32} class="node-meta">
+					{`${lane.meta} · Complete · ${lane.duration}`}
+				</text>
+			</g>
+		))}
+
+		<!-- Synthesis infer() step -->
+		<g>
+			<rect x={N_X} y={nSynthY} width={N_W} height={N_H} rx="4" class="step-box step-box-synth" />
+			<circle cx={N_X + 12} cy={nSynthY + N_H / 2} r="3.5" class="status-dot" />
+			<text x={N_X + 23} y={nSynthY + N_H / 2 + 4} class="kind-icon" fill={KIND_COLOR[synthesis.kind]}>
+				{KIND_ICON[synthesis.kind]}
+			</text>
+			<text x={N_X + 38} y={nSynthY + 18} class="node-name">
+				{synthesis.name}
+			</text>
+			<text x={N_X + 38} y={nSynthY + 32} class="node-meta">
+				{`${synthesis.meta} · Complete · ${synthesis.duration}`}
+			</text>
+		</g>
+
+		<!-- Tail tool step -->
+		<g>
+			<rect x={N_X} y={nTailY} width={N_W} height={N_H} rx="4" class="step-box" />
+			<circle cx={N_X + 12} cy={nTailY + N_H / 2} r="3.5" class="status-dot" />
+			<text x={N_X + 23} y={nTailY + N_H / 2 + 4} class="kind-icon" fill={KIND_COLOR[tail.kind]}>
+				{KIND_ICON[tail.kind]}
+			</text>
+			<text x={N_X + 38} y={nTailY + 18} class="node-name">
+				{tail.name}
+			</text>
+			<text x={N_X + 38} y={nTailY + 32} class="node-meta">
+				{`${tail.meta} · Complete · ${tail.duration}`}
+			</text>
+		</g>
+	</svg>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.75rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.exhibit-title-group {
+		display: flex;
+		align-items: baseline;
+		gap: 0.65rem;
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.trace-id {
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		color: var(--bound-ink-3);
+	}
+
+	.exhibit-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.85rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.75rem;
+		font-variant-numeric: tabular-nums;
+		color: var(--bound-ink-3);
+	}
+
+	.phase-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		padding: 0.125rem 0.5rem;
+		border-radius: 99px;
+		border: 1px solid rgba(46, 125, 71, 0.45);
+		background: rgba(46, 125, 71, 0.1);
+		color: var(--bound-ok);
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+	}
+
+	.phase-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 999px;
+		background: var(--bound-ok);
+	}
+
+	.yard-svg {
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+
+	.yard-svg-mobile {
+		display: none;
+	}
+
+	.wire {
+		fill: none;
+		stroke: var(--bound-ok);
+		stroke-linecap: round;
+		opacity: 0.65;
+	}
+
+	.wire-spine {
+		stroke-width: 1.75;
+	}
+
+	.wire-branch {
+		stroke-width: 2;
+	}
+
+	.wire-flow {
+		fill: none;
+		stroke: var(--bound-ok);
+		stroke-width: 2;
+		stroke-dasharray: 4 18;
+		stroke-linecap: round;
+		opacity: 0.9;
+		animation: yard-wire-flow 2s linear infinite;
+	}
+
+	.settled-tick {
+		stroke: var(--bound-ok);
+		stroke-width: 2;
+	}
+
+	.duration-mark {
+		fill: var(--bound-ink-2);
+		font-family: var(--sl-font-mono);
+		font-size: 9px;
+	}
+
+	.step-box {
+		fill: var(--bound-paper-2);
+		stroke: rgba(46, 125, 71, 0.45);
+		stroke-width: 1;
+	}
+
+	.step-box-synth {
+		stroke: var(--bound-accent);
+		stroke-width: 1.25;
+	}
+
+	.status-dot {
+		fill: var(--bound-ok);
+	}
+
+	.kind-icon {
+		font-family: var(--sl-font-mono);
+		font-size: 11px;
+	}
+
+	.node-name {
+		fill: var(--bound-ink);
+		font-family: var(--sl-font-mono);
+		font-size: 11px;
+		font-weight: 700;
+	}
+
+	.node-meta {
+		fill: var(--bound-ink-3);
+		font-family: var(--sl-font-mono);
+		font-size: 9px;
+	}
+
+	.junction-caption {
+		fill: var(--bound-ink-3);
+		font-family: var(--sl-font-mono);
+		font-size: 9.5px;
+		font-weight: 600;
+	}
+
+	.junction-icon {
+		fill: var(--bound-line-t);
+		font-family: var(--sl-font-mono);
+		font-size: 12px;
+	}
+
+	.junction-pill {
+		fill: var(--bound-paper);
+		stroke: rgba(46, 125, 71, 0.5);
+		stroke-width: 1;
+	}
+
+	.junction-pill-text {
+		fill: var(--bound-ink-2);
+		font-family: var(--sl-font-mono);
+		font-size: 10px;
+		font-weight: 600;
+	}
+
+	@keyframes yard-wire-flow {
+		from {
+			stroke-dashoffset: 44;
+		}
+		to {
+			stroke-dashoffset: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.wire-flow {
+			animation: none;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+
+		.yard-svg-desktop {
+			display: none;
+		}
+
+		.yard-svg-mobile {
+			display: block;
+		}
+	}
+</style>

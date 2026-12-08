@@ -235,7 +235,8 @@
 	}
 
 	.tokens {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 		color: var(--ink-2);
@@ -244,7 +245,8 @@
 	}
 
 	.pct {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10px;
 		color: var(--ink-4);
 		text-align: right;

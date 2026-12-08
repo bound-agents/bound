@@ -16,7 +16,7 @@ import { createReadStructureTool } from "./read-structure";
 import type { ResolvedSandboxConfig } from "./sandbox-policy";
 import { createSearchTool } from "./search";
 import { type ResolvedShell, resolveShell } from "./shell";
-import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
+import { TOOL_NAMES, type ToolCallContext, type ToolHandler, type ToolResult } from "./types";
 import { createWriteTool } from "./write";
 
 export interface BuildToolSetResult {
@@ -558,6 +558,9 @@ export function buildToolSet({
 				// error rather than silently dead-ending.
 				const baseHandler: ToolHandler = async (
 					args: Record<string, unknown>,
+					signal?: AbortSignal,
+					_cwd?: string,
+					context?: ToolCallContext,
 				): Promise<ToolResult> => {
 					if (!mcpManager) {
 						return {
@@ -570,7 +573,10 @@ export function buildToolSet({
 							isError: true,
 						};
 					}
-					return proxyToolCall(mcpManager, mapping, args, hostname);
+					return proxyToolCall(mcpManager, mapping, args, hostname, {
+						...(signal && { signal }),
+						...(context?.onProgress && { onProgress: context.onProgress }),
+					});
 				};
 
 				if (requiresConfirmation && confirmFn) {
@@ -578,6 +584,7 @@ export function buildToolSet({
 						args: Record<string, unknown>,
 						signal: AbortSignal,
 						cwd: string,
+						context?: ToolCallContext,
 					): Promise<ToolResult> => {
 						const confirmed = await confirmFn(mcpToolName);
 						if (!confirmed) {
@@ -591,7 +598,7 @@ export function buildToolSet({
 								isError: true,
 							};
 						}
-						return baseHandler(args, signal, cwd);
+						return baseHandler(args, signal, cwd, context);
 					};
 					handlers.set(mcpToolName, handler);
 				} else {

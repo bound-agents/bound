@@ -159,7 +159,20 @@ export function useToolCalls(
 								sandbox: effectiveSandbox,
 								logger,
 							})
-						: await handler(args, controller.signal, cwd, { sandbox: effectiveSandbox });
+						: await handler(args, controller.signal, cwd, {
+								sandbox: effectiveSandbox,
+								// MCP `notifications/progress` (#521): the latest status line
+								// replaces the in-flight card's live output.
+								onProgress: (status: string) => {
+									setInFlightTools((prev) => {
+										const tool = prev.get(callId);
+										if (!tool) return prev;
+										const updated = new Map(prev);
+										updated.set(callId, { ...tool, stdout: status });
+										return updated;
+									});
+								},
+							});
 
 				// Return result to client
 				return {

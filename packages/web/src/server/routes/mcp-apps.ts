@@ -19,6 +19,7 @@
 // affinity is an optimization. Tokens never move (R-MO24); only the request body
 // and an allow-listed header subset cross the relay, never a browser credential.
 import type { Database } from "bun:sqlite";
+import type { StdioMcpAppProxy } from "@bound/agent";
 import { findChallengeByServer, listHostMcpInfo } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
 import { Hono } from "hono";
@@ -188,7 +189,7 @@ function collectServerOwners(db: Database): Map<string, Set<string>> {
 function resolveAppServers(
 	db: Database,
 	localSiteId: string,
-	localHttpServerNames: Set<string>,
+	localAppServerNames: Set<string>,
 ): ResolvedAppServer[] {
 	const bindings = collectAppBindings(db);
 	const owners = collectServerOwners(db);
@@ -209,8 +210,9 @@ function resolveAppServers(
 		});
 	};
 
-	// Local http servers owned by this host (LEG A direct-fetch candidates).
-	for (const name of localHttpServerNames) {
+	// Local servers owned by this host (LEG A direct candidates): http servers are
+	// fetched upstream, stdio servers are answered from their connected client.
+	for (const name of localAppServerNames) {
 		pushServer(name, localSiteId, true);
 	}
 	// Peer-owned servers from the synced ownership map (LEG B relay candidates). A
@@ -220,7 +222,7 @@ function resolveAppServers(
 	// names each owned by a distinct peer still both appear; only a name collision
 	// with the local config is collapsed.)
 	for (const [name, siteIds] of owners) {
-		if (localHttpServerNames.has(name)) continue; // local owner wins the name
+		if (localAppServerNames.has(name)) continue; // local owner wins the name
 		for (const siteId of siteIds) {
 			if (siteId === localSiteId) continue; // local ownership already handled above
 			pushServer(name, siteId, false);
@@ -260,31 +262,45 @@ export function createMcpAppsRoutes(
 	fetchImpl: FetchImpl = fetch,
 	getAccessTokenForServer?: GetAccessTokenForServer,
 	relayMcpAppProxy?: RelayMcpAppProxy,
+	serveStdioMcpApp?: StdioMcpAppProxy,
 ) {
-	// Only http servers are proxyable from a browser; index this host's own by name.
-	// A getter is read per request so cluster-registered servers (#492) added after
-	// boot proxy immediately, without a restart.
-	const httpServersByName = () => {
+	const localServers = () => {
 		const cfg = typeof mcpConfig === "function" ? mcpConfig() : mcpConfig;
-		return new Map(
-			(cfg?.servers ?? [])
+		return cfg?.servers ?? [];
+	};
+	// http servers are proxied upstream; index this host's own by name. A getter is
+	// read per request so cluster-registered servers (#492) added after boot proxy
+	// immediately, without a restart.
+	const httpServersByName = () =>
+		new Map(
+			localServers()
 				.filter((s): s is Extract<typeof s, { transport: "http" }> => s.transport === "http")
 				.map((s) => [s.name, s]),
 		);
-	};
+	// stdio servers (#508) are served by the stdio bridge from their connected
+	// client. Without a bridge wired they stay unreachable, as before.
+	const stdioServerNames = (): Set<string> =>
+		serveStdioMcpApp
+			? new Set(
+					localServers()
+						.filter((s) => s.transport === "stdio")
+						.map((s) => s.name),
+				)
+			: new Set();
 	const app = new Hono()
 
 		.get("/", (c) => {
-			const servers = resolveAppServers(db, localSiteId, new Set(httpServersByName().keys())).map(
-				(s) => ({
-					name: s.name,
-					transport: "http" as const,
-					// Browser connects here, NOT to the real url; secrets stay server-side.
-					// The path carries the owning site so `(site, name)` is unambiguous.
-					proxyPath: `/api/mcp-apps/proxy/${encodeURIComponent(s.siteId)}/${encodeURIComponent(s.name)}`,
-					tools: s.tools,
-				}),
-			);
+			const localNames = new Set([...httpServersByName().keys(), ...stdioServerNames()]);
+			const servers = resolveAppServers(db, localSiteId, localNames).map((s) => ({
+				name: s.name,
+				// The browser-facing transport: the browser always speaks Streamable HTTP
+				// to the same-origin proxyPath, whatever the upstream transport is.
+				transport: "http" as const,
+				// Browser connects here, NOT to the real url; secrets stay server-side.
+				// The path carries the owning site so `(site, name)` is unambiguous.
+				proxyPath: `/api/mcp-apps/proxy/${encodeURIComponent(s.siteId)}/${encodeURIComponent(s.name)}`,
+				tools: s.tools,
+			}));
 			return c.json({ servers });
 		})
 
@@ -297,7 +313,25 @@ export function createMcpAppsRoutes(
 			const name = c.req.param("name");
 
 			if (site === localSiteId) {
-				// LEG A: this host owns the server. Fetch upstream directly and attach the
+				// LEG A, stdio (#508): this host supervises the server process. Answer the
+				// browser's Streamable HTTP request from the connected client; no upstream
+				// fetch, no credential.
+				if (serveStdioMcpApp && stdioServerNames().has(name)) {
+					const method = c.req.method;
+					const body =
+						method !== "GET" && method !== "HEAD"
+							? new Uint8Array(await c.req.raw.arrayBuffer())
+							: new Uint8Array(0);
+					const served = await serveStdioMcpApp(name, { method, body });
+					if (served) {
+						return new Response(served.body.length > 0 ? served.body : null, {
+							status: served.status,
+							headers: served.headers,
+						});
+					}
+				}
+
+				// LEG A, http: this host owns the server. Fetch upstream directly and attach the
 				// credential at this edge. Only a server in THIS host's local config is
 				// directly fetchable — a browser-supplied `(site, name)` naming a server
 				// this host does not configure is rejected before any fetch.

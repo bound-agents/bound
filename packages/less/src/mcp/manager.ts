@@ -1,4 +1,6 @@
-import type { Tool } from "@modelcontextprotocol/client";
+import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Root, Tool } from "@modelcontextprotocol/client";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { McpServerConfig } from "../config";
@@ -95,6 +97,26 @@ export function forwardMcpServerLog(logger: AppLogger, serverName: string, param
 export interface McpServerManagerOptions {
 	/** Per-request timeout for the connect handshake and tool listing. */
 	connectTimeoutMs?: number;
+	/** Initial workspace directories served on `roots/list`. */
+	roots?: string[];
+}
+
+/**
+ * Convert directory paths into MCP `Root` entries: absolute `file://` URIs
+ * (via `pathToFileURL`, so Windows drive paths and reserved characters encode
+ * correctly) named after the directory. Duplicates collapse to the first.
+ */
+export function toMcpRoots(paths: readonly string[]): Root[] {
+	const seen = new Set<string>();
+	const roots: Root[] = [];
+	for (const path of paths) {
+		const uri = pathToFileURL(path).href;
+		if (seen.has(uri)) continue;
+		seen.add(uri);
+		const name = basename(path);
+		roots.push(name ? { uri, name } : { uri });
+	}
+	return roots;
 }
 
 export interface ReloadResult {
@@ -108,10 +130,44 @@ export class McpServerManager {
 	private logger: AppLogger;
 	private servers: Map<string, McpServerState> = new Map();
 	private readonly connectTimeoutMs: number;
+	private roots: Root[];
 
 	constructor(logger: AppLogger, options: McpServerManagerOptions = {}) {
 		this.logger = logger;
 		this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_MCP_CONNECT_TIMEOUT_MS;
+		this.roots = toMcpRoots(options.roots ?? []);
+	}
+
+	/** The roots every server receives on `roots/list`. */
+	getRoots(): Root[] {
+		return this.roots.map((root) => ({ ...root }));
+	}
+
+	/**
+	 * Replace the workspace roots (the session's working directory plus any
+	 * extra workspace directories). When the set changes, every running server
+	 * gets `notifications/roots/list_changed` so it re-lists. A failed
+	 * notification is logged and never fails the update. Returns the names of
+	 * the servers notified.
+	 */
+	async setRoots(paths: readonly string[]): Promise<string[]> {
+		const next = toMcpRoots(paths);
+		if (sameJson(next, this.roots)) return [];
+		this.roots = next;
+		const notified: string[] = [];
+		for (const [serverName, state] of this.servers.entries()) {
+			if (state.status !== "running" || !state.client) continue;
+			try {
+				await state.client.sendRootsListChanged();
+				notified.push(serverName);
+			} catch (error) {
+				this.logger.warn("mcp_roots_list_changed_failed", {
+					serverName,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		return notified;
 	}
 
 	/**
@@ -128,14 +184,24 @@ export class McpServerManager {
 		}
 	}
 
-	private async connectServer(config: McpServerConfig): Promise<void> {
-		const client = new Client({
-			name: "boundless",
-			version: "0.0.1",
-		});
+	/**
+	 * Build the SDK client for one server: advertises `roots.listChanged`,
+	 * answers `roots/list` from the live workspace roots, and forwards server logs.
+	 */
+	private createClient(config: McpServerConfig): Client {
+		const client = new Client(
+			{ name: "boundless", version: "0.0.1" },
+			{ capabilities: { roots: { listChanged: true } } },
+		);
+		client.setRequestHandler("roots/list", () => ({ roots: this.getRoots() }));
 		client.setNotificationHandler("notifications/message", (notification) => {
 			forwardMcpServerLog(this.logger, config.name, notification.params);
 		});
+		return client;
+	}
+
+	private async connectServer(config: McpServerConfig): Promise<void> {
+		const client = this.createClient(config);
 
 		let transport: StdioClientTransport | StreamableHTTPClientTransport;
 

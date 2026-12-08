@@ -1,8 +1,12 @@
 ---
 import "../styles/theme.css";
 import ContextExhibit from "../components/ContextExhibit.astro";
+import InterchangesExhibit from "../components/InterchangesExhibit.astro";
+import MemoryExhibit from "../components/MemoryExhibit.astro";
 import MeshExhibit from "../components/MeshExhibit.astro";
+import RoutingExhibit from "../components/RoutingExhibit.astro";
 import SurfacesExhibit from "../components/SurfacesExhibit.astro";
+import YardExhibit from "../components/YardExhibit.astro";
 import { INSTALL_TABS } from "../fixtures/landing";
 
 const pageTitle = "Bound — Your agent, already there.";
@@ -209,6 +213,78 @@ const pageDescription =
 							</a>
 						</div>
 						<SurfacesExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">04 / Model Routing</span>
+								<h2>Priority-ordered routes with automatic failover</h2>
+								<p>
+									Each logical model fans across local runtimes and cloud providers in priority
+									order. Drained routes, rate-limited backends, and offline hosts drop out of
+									rotation while traffic switches to the next healthy route.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/concepts/inference/">
+								Read model routing &rarr;
+							</a>
+						</div>
+						<RoutingExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">05 / Interchanges</span>
+								<h2>Explicit boundaries between gateways, secrets, and sandboxes</h2>
+								<p>
+									Platform connectors and MCP servers sit outside the execution boundary.
+									Cluster credentials replicate encrypted through the vault while host-local
+									keys and OS write-confined sandboxes keep workspaces isolated.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/concepts/security-boundaries/">
+								Review security boundaries &rarr;
+							</a>
+						</div>
+						<InterchangesExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">06 / Yard Orchestration</span>
+								<h2>Series-parallel runs with bounded fan-out</h2>
+								<p>
+									Yard executes JavaScript generators that fan out work across concurrent
+									auxiliary agents through <code>all()</code>, keep intermediate payloads out of
+									chat history, and converge results through <code>infer()</code> synthesis.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/concepts/auxiliary-agents/">
+								Explore Yard orchestration &rarr;
+							</a>
+						</div>
+						<YardExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">07 / Memory Graph</span>
+								<h2>Pinned rules, namespace clusters, and local interchanges</h2>
+								<p>
+									Durable rules stay pinned in a bounded trunk while the rest of the knowledge
+									graph organizes into namespace cluster stations with weighted cross-cluster
+									edges. Drill into any station to inspect its 1-hop typed relations.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/concepts/memory/">
+								Inspect memory graph &rarr;
+							</a>
+						</div>
+						<MemoryExhibit />
 					</article>
 				</div>
 			</section>

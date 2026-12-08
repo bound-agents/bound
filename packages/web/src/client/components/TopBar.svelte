@@ -230,7 +230,8 @@
 	}
 
 	.route {
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.16em;
@@ -292,7 +293,8 @@
 		padding: 4px 10px;
 		margin: 0 12px;
 		border: 1px solid var(--ink);
-		font-family: var(--font-mono);
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 		letter-spacing: 0.04em;
 		color: var(--ink);
