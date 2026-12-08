@@ -355,6 +355,18 @@ async function build() {
 		console.warn("mxc runtime staging failed; mxc filesystem sandbox will be unavailable.");
 	}
 
+	// Step 2d: Build the Windows SCM host BEFORE bound so the compile embeds it via
+	// packages/cli/src/_service/embedded.ts; dist/bound-service.exe lands beside bound.exe.
+	if (process.platform === "win32") {
+		console.log("\n2d. Building Windows service host for embedding...");
+		try {
+			execSync("bun run scripts/build-service-helper.ts", { stdio: "inherit" });
+		} catch (e) {
+			console.error("Windows service host build failed:", formatBuildError(e));
+			if (process.env.CI) process.exit(1);
+		}
+	}
+
 	// Step 3: Compile bound (main agent binary).
 	console.log("\n3. Compiling bound binary...");
 	try {

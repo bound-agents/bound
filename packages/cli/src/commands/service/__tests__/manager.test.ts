@@ -27,9 +27,9 @@ describe("selectServiceManager", () => {
 		expect(selected.ok).toBe(true);
 	});
 
-	it("points Windows at #27 slice D and refuses other platforms", () => {
+	it("selects the Windows SCM and refuses other platforms", () => {
 		const win = selectServiceManager("win32", mockRunner(), 0);
-		expect(!win.ok && win.error).toContain("#27 slice D");
+		expect(win.ok && win.value.kind).toBe("scm");
 		const bsd = selectServiceManager("freebsd", mockRunner(), 0);
 		expect(!bsd.ok && bsd.error).toContain("not supported on freebsd");
 	});

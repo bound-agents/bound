@@ -33,7 +33,7 @@ bound start
 
 Open [http://localhost:3001](http://localhost:3001). The [Quick start](https://bound-agents.github.io/bound/getting-started/quick-start/) walks through each step.
 
-To start Bound at login or boot and restart it after a crash, run `bound service install` (launchd on macOS, `systemd --user` on Linux). Variables your shell profile sets are not visible to the service; pass them with `--env KEY`. See [Run Bound as a service](https://bound-agents.github.io/bound/operations/run-as-service/).
+To start Bound at login or boot and restart it after a crash, run `bound service install` (launchd on macOS, `systemd --user` on Linux, or Windows SCM as an Administrator on Windows). Variables your shell profile sets are not visible to the service; pass them with `--env KEY`. See [Run Bound as a service](https://bound-agents.github.io/bound/operations/run-as-service/).
 
 ## Boundless — terminal coding agent
 

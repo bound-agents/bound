@@ -162,7 +162,7 @@ jobs:
           [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
           expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe)
           if [ "$RUNNER_OS" = "Windows" ]; then
-            expected+=(bound-lowbox)
+            expected+=(bound-lowbox bound-service)
           else
             expected+=(mxc-sandbox-probe)
           fi
@@ -298,6 +298,7 @@ jobs:
           done
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp dist/bound-lowbox.exe "dist/bound-lowbox-${TARGET}.exe"
+            cp dist/bound-service.exe "dist/bound-service-${TARGET}.exe"
           fi
 
       - name: Upload release binaries
@@ -358,7 +359,7 @@ jobs:
           merge-multiple: true
           path: dist/
 
-      # 4 targets x (bound, boundctl, boundless) + the Windows lowbox helper.
+      # 4 targets x (bound, boundctl, boundless) + the Windows lowbox helper and SCM host.
       # SHA256SUMS is written after the count so it never lists itself.
       - name: Verify artifacts and write SHA256SUMS
         working-directory: dist
@@ -371,12 +372,12 @@ jobs:
               test -f "${bin}-${target}" || { echo "::error::missing ${bin}-${target}"; exit 1; }
             done
           done
-          for f in bound-windows-x64.exe boundctl-windows-x64.exe boundless-windows-x64.exe bound-lowbox-windows-x64.exe; do
+          for f in bound-windows-x64.exe boundctl-windows-x64.exe boundless-windows-x64.exe bound-lowbox-windows-x64.exe bound-service-windows-x64.exe; do
             test -f "$f" || { echo "::error::missing $f"; exit 1; }
           done
           count="$(find . -maxdepth 1 -type f | wc -l)"
-          if [ "$count" -ne 13 ]; then
-            echo "::error::expected 13 release files, found $count"
+          if [ "$count" -ne 14 ]; then
+            echo "::error::expected 14 release files, found $count"
             exit 1
           fi
           sha256sum -- * > SHA256SUMS

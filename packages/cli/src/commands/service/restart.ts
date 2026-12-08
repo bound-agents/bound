@@ -2,13 +2,13 @@
 // daemon handles SIGUSR2 by stopping gracefully and exiting with
 // RESTART_EXIT_CODE; the supervisor respawns it and bumps restartCount.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
-import type { ServicePaths } from "./paths.js";
+import { daemonRestartFile, type ServicePaths } from "./paths.js";
 import { readSupervisorState } from "./supervisor-state.js";
 
 export interface ServiceRestartArgs {
-	readonly paths: Pick<ServicePaths, "pidFile" | "stateFile">;
+	readonly paths: Pick<ServicePaths, "pidFile" | "stateFile" | "dataDir">;
 	/** Wait for the supervisor to report the respawn. */
 	readonly wait: boolean;
 }
@@ -21,6 +21,8 @@ export interface ServiceRestartDeps {
 	io: CliIO;
 	pollIntervalMs: number;
 	timeoutMs: number;
+	/** Windows: asks the daemon to restart via its control file (no SIGUSR2). */
+	triggerRestart: (dataDir: string, pid: number) => void;
 }
 
 function isAlive(kill: ServiceRestartDeps["kill"], pid: number): boolean {
@@ -50,14 +52,11 @@ export async function runServiceRestart(
 		io: defaultCliIO(),
 		pollIntervalMs: 250,
 		timeoutMs: 60_000,
+		triggerRestart: (dataDir, pid) => writeFileSync(daemonRestartFile(dataDir), String(pid)),
 		...overrides,
 	};
 	const { pidFile, stateFile } = args.paths;
 
-	if (deps.platform === "win32") {
-		deps.io.error("bound service restart is not supported on Windows yet (#27 slice D)");
-		return 1;
-	}
 	const pid = readPid(pidFile);
 	if (pid === null) {
 		deps.io.error(`bound is not running: no daemon PID in ${pidFile}`);
@@ -75,7 +74,8 @@ export async function runServiceRestart(
 		return 1;
 	}
 
-	deps.kill(pid, "SIGUSR2");
+	if (deps.platform === "win32") deps.triggerRestart(args.paths.dataDir, pid);
+	else deps.kill(pid, "SIGUSR2");
 	deps.io.log(`Restart requested (daemon pid ${pid}).`);
 	if (!args.wait) return 0;
 

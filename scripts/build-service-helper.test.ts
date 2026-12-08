@@ -1,0 +1,12 @@
+import { describe, expect, it } from "bun:test";
+import { serviceCompilerArgs } from "./build-service-helper.ts";
+
+describe("build-service-helper", () => {
+	it("compiles warning-clean against advapi32", () => {
+		const args = serviceCompilerArgs("src.cpp", "out.exe");
+		expect(args).toContain("/W4");
+		expect(args).toContain("/WX");
+		expect(args).toContain("advapi32.lib");
+		expect(args).toContain("/Fe:out.exe");
+	});
+});

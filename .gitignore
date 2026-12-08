@@ -208,3 +208,6 @@ pnpm-workspace.yaml
 
 # Local Vale calibration workbench (binary + per-rule reports; fixtures live in packages/docs/vale/fixtures)
 .vale-demo/
+
+# Windows SCM host staged by scripts/build-service-helper.ts for embedding into bound
+packages/cli/src/_service/

@@ -1,13 +1,11 @@
 ---
 title: Run Bound as a service
-description: Install Bound as a per-user launchd or systemd service that starts at login or boot and restarts after a crash.
+description: Install Bound as a launchd, systemd, or Windows SCM service that starts at login or boot and restarts after a crash.
 ---
 
-Use this guide to run `bound start` as a per-user service on macOS or Linux. The service
-starts at user login (macOS) or when the machine boots (Linux, with lingering), restarts
-the daemon after a crash, and lets the daemon restart itself in place.
-
-Windows service support is not available.
+Use this guide to run `bound start` as a managed service on macOS, Linux, or Windows. The service
+starts at user login (macOS) or at boot (Linux with lingering, and Windows), restarts the daemon
+after a crash, and lets the daemon restart itself in place.
 
 ## Prerequisites
 
@@ -16,11 +14,15 @@ Windows service support is not available.
 - A config directory created by `bound init`, containing `allowlist` and `model_backends`.
 - macOS: a logged-in GUI session (the service is a LaunchAgent in your user domain).
 - Linux: a systemd user manager (`systemctl --user` works in your session).
+- Windows: an elevated Administrator terminal for `install`, `uninstall`, and `stop`. The service
+  registers with the Windows Service Control Manager (SCM) as `Bound` and runs under the virtual
+  service account `NT SERVICE\Bound`, so no account password is required. `status` and `restart`
+  work without elevation.
 
 ## How the service is put together
 
-The unit does not run `bound start` directly. It runs `bound supervise`, which starts
-`bound start` as a child process:
+The service runs `bound supervise`, which starts `bound start` as a child process (on Windows, SCM
+starts `bound-service.exe`, which runs `bound supervise`):
 
 | Child exit | What happens |
 | --- | --- |
@@ -46,12 +48,22 @@ bound service install --config-dir ~/bound/config --env AWS_PROFILE=bedrock --en
 - `--env-file FILE` merges `KEY=VALUE` lines from a file.
 
 Variables already in `service.env` are kept; `--env-file` values override them, and `--env`
-values override both. The file is written with mode `0600`.
+values override both. On macOS and Linux, the file is written with mode `0600`.
 
 On Linux, install also runs `loginctl enable-linger <user>`, so the user manager keeps the
 service running after logout and starts it at boot. If the system refuses (for example,
 through polkit), install prints a warning with the `sudo` command to run and still succeeds.
 Pass `--no-linger` to skip this step.
+
+On Windows, run `bound service install` from an elevated Administrator terminal. Install registers
+the `Bound` service under `NT SERVICE\Bound`, extracts `bound-service.exe` to `<data_dir>` when
+using the embedded helper, and sets Windows ACLs with `icacls`:
+
+- `<data_dir>\service.env`: disables inherited permissions, grants Full Control to the installing
+  user, `SYSTEM`, and `Administrators`, and grants Read to `NT SERVICE\Bound`.
+- `config/`, `data/`, and `logs/`: grants Modify to `NT SERVICE\Bound`.
+- `bound.exe`, `bound-service.exe`, their directories, and the working directory (parent of
+  `config/`): grants Read & Execute to `NT SERVICE\Bound`.
 
 Install prints the unit path, the environment file, and both log paths.
 
@@ -79,13 +91,15 @@ one pass, run [`bound doctor`](/bound/operations/cli/#bound-doctor).
 
 ```bash
 bound service restart     # the daemon stops gracefully and the supervisor respawns it
-bound service stop        # stop until the next login (macOS) or boot (Linux)
-bound service uninstall   # stop and remove the unit
+bound service stop        # stop until the next login (macOS) or boot (Linux and Windows)
+bound service uninstall   # stop and remove the service
 ```
 
-`bound service stop` leaves the unit installed. On Linux, `systemctl --user start bound.service`
-starts it again. `bound service uninstall` keeps `service.env` unless `--purge-env` is passed,
-and it never disables lingering, because other user services may depend on it.
+`bound service stop` leaves the service installed. To start it again before the next boot, run
+`systemctl --user start bound.service` on Linux, or `sc.exe start Bound` from an elevated terminal
+on Windows. On Windows, `stop` and `uninstall` require an elevated Administrator terminal; `restart`
+works without elevation. `bound service uninstall` keeps `service.env` unless `--purge-env` is
+passed, and on Linux it never disables lingering because other user services may depend on it.
 
 ## Upgrade to a new release
 
@@ -99,7 +113,7 @@ bound service upgrade --config-dir ~/bound/config --version v0.0.277 # a specifi
 The upgrade runs these steps in order and stops at the first failure:
 
 1. Resolve the release through the GitHub API and pick the asset for this host: `darwin-arm64`,
-   `linux-amd64`, or `linux-arm64`.
+   `linux-amd64`, `linux-arm64`, or `windows-x64`.
 2. Download the binaries and verify every digest against `SHA256SUMS` before anything is written.
 3. Check the new binary against a copy of the live database, so a release that cannot start on
    this database fails before the service is touched.
@@ -117,7 +131,7 @@ The `.prev` copies stay after a successful upgrade. To return to the previous re
 move each `.prev` file over its binary and run `bound service restart`.
 
 `--repo owner/repo` installs from a fork's releases. Upgrade requires the compiled binary,
-because it replaces the file at its own path, and it is not available on Windows.
+because it replaces the file at its own path.
 
 For a mirror, pass `--artifact-url-template` and `--sha256sums-url`; add `--sha256sums-sig-url`
 and `--signing-public-key` to require an ML-DSA-87 signature over `SHA256SUMS`. See

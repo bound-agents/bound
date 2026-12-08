@@ -15,6 +15,7 @@ import {
 import {
 	bunCommandRunner,
 	type CommandRunner,
+	readInstalledUnit,
 	type ServiceManager,
 	selectServiceManager,
 } from "./manager.js";
@@ -78,7 +79,7 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 }
 
 function homeOf(deps: ServiceCommandDeps): string {
-	return deps.home ?? deps.processEnv.HOME ?? "";
+	return deps.home ?? deps.processEnv.HOME ?? deps.processEnv.USERPROFILE ?? "";
 }
 
 export interface ServiceInstallArgs {
@@ -141,10 +142,11 @@ export async function runServiceInstall(
 		return 1;
 	}
 
-	const replace = existsSync(mgr.unitPath);
+	const current = await readInstalledUnit(mgr);
+	const replace = current !== null;
 	if (replace && !args.force) {
-		const installed = mgr.parseInstalled(readFileSync(mgr.unitPath, "utf-8"));
-		if (!installed) {
+		const installed = current;
+		if (installed === "foreign") {
 			deps.io.error(
 				`${mgr.unitPath} exists but was not written by bound; pass --force to replace it`,
 			);
@@ -189,7 +191,11 @@ export async function runServiceInstall(
 	for (const warning of installed.value) deps.io.error(`warning: ${warning}`);
 
 	deps.io.log(`Installed ${mgr.kind} service: ${mgr.unitPath}`);
-	deps.io.log(`Environment file (0600, ${merged.env.size} variables): ${paths.envFile}`);
+	deps.io.log(
+		mgr.kind === "scm"
+			? `Environment file (ACL: you, NT SERVICE\\Bound read, SYSTEM, Administrators; ${merged.env.size} variables): ${paths.envFile}`
+			: `Environment file (0600, ${merged.env.size} variables): ${paths.envFile}`,
+	);
 	deps.io.log(`Supervisor log: ${paths.serviceLog}`);
 	deps.io.log(`Daemon log: ${join(paths.workDir, "logs", "bound.log")}`);
 	return 0;
@@ -210,7 +216,7 @@ export async function runServiceUninstall(
 	if (!mgr) return 1;
 	const envFile = resolveServicePaths(args.configDir, deps.execPath, deps.main).envFile;
 
-	if (existsSync(mgr.unitPath)) {
+	if ((await readInstalledUnit(mgr)) !== null) {
 		const removed = await mgr.uninstall();
 		if (!removed.ok) {
 			deps.io.error(`${mgr.kind} uninstall failed: ${removed.error}`);
@@ -289,7 +295,7 @@ export async function runServiceStop(overrides: Partial<ServiceCommandDeps> = {}
 	const deps = resolveDeps(overrides);
 	const mgr = manager(deps);
 	if (!mgr) return 1;
-	if (!existsSync(mgr.unitPath)) {
+	if ((await readInstalledUnit(mgr)) === null) {
 		deps.io.error(`no ${mgr.kind} service installed at ${mgr.unitPath}`);
 		return 1;
 	}
@@ -301,7 +307,9 @@ export async function runServiceStop(overrides: Partial<ServiceCommandDeps> = {}
 	deps.io.log(
 		mgr.kind === "launchd"
 			? "Stopped. launchd starts it again at the next login; `bound service uninstall` removes it."
-			: "Stopped. `systemctl --user start bound.service` or the next boot starts it again.",
+			: mgr.kind === "scm"
+				? "Stopped. `sc.exe start Bound` (elevated) or the next boot starts it again."
+				: "Stopped. `systemctl --user start bound.service` or the next boot starts it again.",
 	);
 	return 0;
 }

@@ -39,7 +39,7 @@ For where these processes and their state run, see
 
 ## Release artifacts
 
-Each [GitHub release](https://github.com/bound-agents/bound/releases) attaches 13 binaries
+Each [GitHub release](https://github.com/bound-agents/bound/releases) attaches 14 binaries
 and one `SHA256SUMS` file. Binaries are named `<binary>-<target>`:
 
 | Target | Runner | Files |
@@ -47,7 +47,7 @@ and one `SHA256SUMS` file. Binaries are named `<binary>-<target>`:
 | `linux-amd64` | Ubuntu 24.04 x64 | `bound-linux-amd64`, `boundctl-linux-amd64`, `boundless-linux-amd64` |
 | `linux-arm64` | Ubuntu 24.04 arm64 | `bound-linux-arm64`, `boundctl-linux-arm64`, `boundless-linux-arm64` |
 | `darwin-arm64` | macOS on Apple Silicon | `bound-darwin-arm64`, `boundctl-darwin-arm64`, `boundless-darwin-arm64` |
-| `windows-x64` | Windows Server 2022 x64 | `bound-windows-x64.exe`, `boundctl-windows-x64.exe`, `boundless-windows-x64.exe`, `bound-lowbox-windows-x64.exe` |
+| `windows-x64` | Windows Server 2022 x64 | `bound-windows-x64.exe`, `boundctl-windows-x64.exe`, `boundless-windows-x64.exe`, `bound-lowbox-windows-x64.exe`, `bound-service-windows-x64.exe` |
 
 There is no Intel macOS or Windows arm64 build.
 
@@ -65,6 +65,10 @@ attribute before the first run, for example `xattr -d com.apple.quarantine bound
 `boundless-windows-x64.exe` embeds the AppContainer lowbox helper, so
 `bound-lowbox-windows-x64.exe` is optional. Download it only to point `BOUND_LOWBOX_HELPER`
 at a specific helper, or to place it beside `boundless.exe` as `bound-lowbox.exe`.
+
+`bound-windows-x64.exe` embeds the Windows service host, so `bound-service-windows-x64.exe`
+is also optional. Download it only to point `BOUND_SERVICE_HELPER` at a specific helper, or to
+place it beside `bound.exe` as `bound-service.exe`.
 
 Releases also publish multi-architecture Linux container images (`linux/amd64` and `linux/arm64`)
 at `ghcr.io/bound-agents/bound:<version>` and `ghcr.io/bound-agents/bound:latest`. See
@@ -144,9 +148,9 @@ reloads its configuration. `<data_dir>` is the `data/` directory beside `DIR`.
 
 ### `bound service`
 
-Manage Bound as a per-user service: a launchd LaunchAgent on macOS, a `systemd --user` unit on
-Linux. Windows is not supported yet. For the full procedure, see
-[Run Bound as a service](/bound/operations/run-as-service/).
+Manage Bound as a system-managed service: a per-user launchd LaunchAgent on macOS, a
+`systemd --user` unit on Linux, or a Windows Service Control Manager (SCM) service (`Bound`) on
+Windows. For the full procedure, see [Run Bound as a service](/bound/operations/run-as-service/).
 
 ```text
 bound service install [--config-dir DIR] [--env KEY[=VALUE]]... [--env-file FILE] [--no-linger] [--force]
@@ -160,10 +164,10 @@ bound service preflight [--config-dir DIR] --db-path FILE
 
 | Command | Effect |
 | --- | --- |
-| `install` | Merges `--env-file`, then each `--env`, over the existing `service.env` and writes it at mode `0600`. Writes the unit, which runs `bound supervise` with only `HOME` and `PATH` set, and starts it. |
-| `uninstall` | Stops and removes the unit. Keeps `service.env` unless `--purge-env` is set. |
+| `install` | Merges `--env-file`, then each `--env`, over the existing `service.env` and restricts its permissions (`0600` on macOS and Linux; Windows ACL on Windows). Registers the service to run `bound supervise` and starts it. |
+| `uninstall` | Stops and removes the unit or Windows service. Keeps `service.env` unless `--purge-env` is set. |
 | `status` | Prints the manager state, supervisor record, and whether the daemon PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
-| `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux). |
+| `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux and Windows). |
 | `restart` | Signals a supervised daemon to stop gracefully so the supervisor respawns it. Waits for the respawn unless `--no-wait` is set. |
 | `upgrade` | Downloads a release, verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
 | `preflight` | Loads the configuration and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
@@ -191,7 +195,7 @@ Notes on `upgrade`:
 | `--outcome-file PATH` | none | Write `{ version, ok, error, finished_at }` as JSON when the upgrade ends. The staged rollout uses it. |
 
 - It requires the compiled `bound` binary and a running supervised service for that binary. It
-  supports `darwin-arm64`, `linux-amd64`, and `linux-arm64`.
+  supports `darwin-arm64`, `linux-amd64`, `linux-arm64`, and `windows-x64`.
 - It upgrades `boundctl` and `boundless` too when they sit in the same directory as `bound`.
 - It replaces each installed binary atomically so a running process keeps its original file, and
   retains the previous binaries as `<binary>.prev`.
@@ -211,10 +215,14 @@ Unit locations:
 | --- | --- | --- |
 | macOS | `~/Library/LaunchAgents/dev.bound.agent.plist` | `launchctl bootstrap`, `bootout`, `kill`, `print` |
 | Linux | `~/.config/systemd/user/bound.service` | `systemctl --user`, `loginctl enable-linger` |
+| Windows | `HKLM\SYSTEM\CurrentControlSet\Services\Bound` | `sc.exe`, `icacls` |
 
 On Linux, `install` runs `loginctl enable-linger` so the service runs without a login session;
 a refusal prints a warning and the install still succeeds. `--no-linger` skips it, and
 `uninstall` never disables linger.
+
+On Windows, `install`, `uninstall`, and `stop` require an elevated Administrator terminal; `status`
+and `restart` work without elevation.
 
 Supervisor and manager output goes to `<data_dir>/service.log`. The daemon's own log stays at
 `logs/bound.log` under the supervisor's working directory, the directory above `DIR`.
@@ -316,7 +324,7 @@ Checks run in seven groups:
 | --- | --- |
 | `config` | Config directory presence and schema validation for `config.js` / `config.json` (and any legacy standalone files) covering `allowlist`, `models`, and each present optional section (`sync`, `keyring`, `psk`, `mcp`, `platforms`, `network`, `memory`) |
 | `database` | Read-only open of `bound.db`, SQLite `quick_check`, WAL journal mode, oversized WAL file warning, `0600` permissions on `service.env` and `vault.key` (macOS and Linux), and vault readiness (presence, validity, and an active sealing key in `<data_dir>/vault.key` when live credentials exist) |
-| `daemon` | Liveness of the PID in `bound.pid`, reachability of `<url>/api/status`, launchd or `systemd --user` service status, and version match between the installed binary and the running daemon |
+| `daemon` | Liveness of the PID in `bound.pid`, reachability of `<url>/api/status`, launchd, `systemd --user`, or Windows SCM service status, and version match between the installed binary and the running daemon |
 | `models` | OAuth token stores (`chatgpt-oauth`, `github-copilot`), non-empty API keys, reachability of local backend URLs such as Ollama, and local model readiness reported by the running daemon |
 | `sync` | Hub or spoke role, ML-DSA-87 keys in `keyring`, matching hub entry, `host.psk` or the `psk` section, configured vs. booted crypto suite, and peer sync freshness and errors |
 | `mcp` | Host-local and cluster-registered MCP servers vs. connected servers on a running daemon, malformed cluster remote MCP registrations, pending MCP OAuth challenges, and configured platform connectors |

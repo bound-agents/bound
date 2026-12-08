@@ -14,7 +14,12 @@ import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
 import { writeServiceEnvFile } from "../env-file";
 import { RESTART_EXIT_CODE } from "../exit-codes";
-import { resolveServicePaths, type ServicePaths } from "../paths";
+import {
+	daemonStopFile,
+	resolveServicePaths,
+	type ServicePaths,
+	supervisorStopFile,
+} from "../paths";
 import {
 	type ChildHandle,
 	daemonArgv,
@@ -54,6 +59,7 @@ function baseDeps(overrides: Partial<SupervisorDeps> = {}): Partial<SupervisorDe
 		onSignal,
 		processEnv: { PATH: process.env.PATH, HOME: process.env.HOME },
 		commit: async () => "abc1234",
+		platform: "linux",
 		...overrides,
 	};
 }
@@ -277,6 +283,47 @@ describe("runSupervisor (scripted child)", () => {
 		expect(calls).toHaveLength(9);
 		expect(readSupervisorState(paths.stateFile)?.restartCount).toBe(8);
 		expect(calls[0]?.cwd).toBe(paths.workDir);
+	});
+
+	it("on Windows, a service.stop file triggers a graceful stop through daemon.stop", async () => {
+		let release: (code: number) => void = () => {};
+		const killed: string[] = [];
+		const spawn: SupervisorDeps["spawn"] = () => ({
+			pid: 5151,
+			exited: new Promise<number>((r) => {
+				release = r;
+			}),
+			signalCode: null,
+			kill: (sig) => killed.push(String(sig)),
+		});
+		let tick: (() => void) | null = null;
+		let stopped = false;
+		const written: Array<[string, string]> = [];
+		const poll: SupervisorDeps["poll"] = (fn) => {
+			tick = fn;
+			return () => {
+				stopped = true;
+			};
+		};
+		const writeFile: SupervisorDeps["writeFile"] = (path, text) => {
+			written.push([path, text]);
+			release(0);
+		};
+		const run = runSupervisor(paths, baseDeps({ spawn, platform: "win32", poll, writeFile }));
+		await waitFor(() => tick !== null && readSupervisorState(paths.stateFile)?.childPid === 5151);
+		const stopFile = supervisorStopFile(paths.dataDir);
+		mkdirSync(paths.dataDir, { recursive: true });
+		writeFileSync(stopFile, "");
+		(tick as unknown as () => void)();
+		expect(await run).toBe(0);
+		expect(written).toEqual([[daemonStopFile(paths.dataDir), "5151"]]);
+		expect(killed).toEqual([]);
+		expect(existsSync(stopFile)).toBe(false);
+		expect(stopped).toBe(true);
+		expect(readSupervisorState(paths.stateFile)?.lastEvent).toMatchObject({
+			kind: "stop",
+			exitCode: 0,
+		});
 	});
 
 	it("treats an exit that lands while stopping as a stop, not a restart", async () => {

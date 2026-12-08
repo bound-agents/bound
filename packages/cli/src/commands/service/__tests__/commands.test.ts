@@ -196,11 +196,6 @@ describe("runServiceInstall", () => {
 		expect(existsSync(plistPath())).toBe(false);
 	});
 
-	it("refuses Windows with a slice D pointer", async () => {
-		expect(await runServiceInstall(installArgs(), deps("win32"))).toBe(1);
-		expect(errors.join("\n")).toContain("#27 slice D");
-	});
-
 	it("requires the config dir and its required files, without loading them", async () => {
 		expect(
 			await runServiceInstall(installArgs({ configDir: join(root, "missing") }), deps("linux")),
@@ -308,14 +303,13 @@ describe("runServiceUninstall", () => {
 		expect(runner.calls).toEqual([]);
 	});
 
-	it("reports a manager failure and refuses Windows", async () => {
+	it("reports a manager failure", async () => {
 		await runServiceInstall(installArgs(), deps("linux"));
 		const runner = mockRunner({ "systemctl --user daemon-reload": { code: 1, stderr: "bus" } });
 		expect(await runServiceUninstall({ configDir, purgeEnv: false }, deps("linux", runner))).toBe(
 			1,
 		);
 		expect(errors.join("\n")).toContain("systemd uninstall failed");
-		expect(await runServiceUninstall({ configDir, purgeEnv: false }, deps("win32"))).toBe(1);
 	});
 });
 
@@ -386,7 +380,6 @@ describe("runServiceStatus", () => {
 		expect(out).toContain("(not installed)");
 		expect(out).toContain("Supervisor state: none");
 		expect(out).toContain("no PID in");
-		expect(await runServiceStatus({ configDir }, deps("win32"))).toBe(1);
 	});
 
 	it("omits the exit detail for an event without one", async () => {
@@ -419,14 +412,13 @@ describe("runServiceStop", () => {
 		expect(linux.calls).toEqual([["systemctl", "--user", "stop", "bound.service"]]);
 	});
 
-	it("fails when not installed, when the manager fails, and on Windows", async () => {
+	it("fails when not installed and when the manager fails", async () => {
 		expect(await runServiceStop(deps("linux"))).toBe(1);
 		expect(errors.join("\n")).toContain("no systemd service installed");
 		await runServiceInstall(installArgs(), deps("linux"));
 		const runner = mockRunner({ "systemctl --user stop": { code: 5, stderr: "not loaded" } });
 		expect(await runServiceStop(deps("linux", runner))).toBe(1);
 		expect(errors.join("\n")).toContain("systemd stop failed");
-		expect(await runServiceStop(deps("win32"))).toBe(1);
 	});
 });
 
@@ -444,5 +436,96 @@ describe("runServiceCommand", () => {
 			await runServiceCommand({ command: "uninstall", args: { configDir, purgeEnv: false } }, d),
 		).toBe(0);
 		expect(existsSync(unitPath())).toBe(false);
+	});
+});
+
+describe("Windows SCM", () => {
+	const WIN_EXEC = "C:\\Bound\\bound.exe";
+	const win = (runner = mockRunner(), o: Partial<ServiceCommandDeps> = {}) =>
+		deps("win32", runner, { execPath: WIN_EXEC, ...o });
+	const qc = (exec: string, cfg = configDir) => ({
+		stdout: `        BINARY_PATH_NAME   : "C:\\Bound\\bound-service.exe" --exec "${exec}" --config-dir "${cfg}"\n`,
+	});
+	const absent = { code: 1060, stdout: "[SC] OpenService FAILED 1060:" };
+
+	it("installs fresh with sc.exe create, then ACLs, then start", async () => {
+		const runner = mockRunner({ "sc.exe qc": absent });
+		expect(await runServiceInstall(installArgs(), win(runner))).toBe(0);
+		const joined = runner.calls.map((c) => c.join(" "));
+		const create = joined.findIndex((c) => c.startsWith("sc.exe create Bound"));
+		const acl = joined.findIndex((c) => c.startsWith("icacls"));
+		expect(create).toBeGreaterThan(-1);
+		expect(acl).toBeGreaterThan(create);
+		expect(joined.at(-1)).toBe("sc.exe start Bound");
+		expect(logs.join("\n")).toContain("Installed scm service");
+		expect(logs.join("\n")).toContain("NT SERVICE\\Bound read");
+	});
+
+	it("reinstalls the same binary with stop + config", async () => {
+		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+		expect(await runServiceInstall(installArgs(), win(runner))).toBe(0);
+		const joined = runner.calls.map((c) => c.join(" "));
+		expect(joined).toContain("sc.exe stop Bound");
+		expect(joined.some((c) => c.startsWith("sc.exe config Bound binPath="))).toBe(true);
+		expect(joined.some((c) => c.startsWith("sc.exe create"))).toBe(false);
+	});
+
+	it("refuses a foreign or mismatched service unless --force", async () => {
+		const foreign = mockRunner({ "sc.exe qc": { stdout: "BINARY_PATH_NAME : C:\\x.exe\n" } });
+		expect(await runServiceInstall(installArgs(), win(foreign))).toBe(1);
+		expect(errors.join("\n")).toContain("not written by bound");
+		expect(foreign.calls.every((c) => c[0] === "sc.exe" && c[1] === "qc")).toBe(true);
+
+		const other = mockRunner({ "sc.exe qc": qc("C:\\Other\\bound.exe") });
+		expect(await runServiceInstall(installArgs(), win(other))).toBe(1);
+		expect(errors.join("\n")).toContain("already runs C:\\Other\\bound.exe");
+		expect(other.calls).toHaveLength(1);
+
+		const forced = mockRunner({ "sc.exe qc": qc("C:\\Other\\bound.exe") });
+		expect(await runServiceInstall(installArgs({ force: true }), win(forced))).toBe(0);
+	});
+
+	it("uninstalls with stop + delete, and is a no-op when absent", async () => {
+		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+		expect(await runServiceUninstall({ configDir, purgeEnv: false }, win(runner))).toBe(0);
+		expect(runner.calls.map((c) => c.join(" "))).toEqual([
+			"sc.exe qc Bound",
+			"sc.exe stop Bound",
+			"sc.exe delete Bound",
+		]);
+		const none = mockRunner({ "sc.exe qc": absent });
+		expect(await runServiceUninstall({ configDir, purgeEnv: false }, win(none))).toBe(0);
+		expect(logs.join("\n")).toContain("No scm service installed");
+	});
+
+	it("status maps RUNNING to active and 1060 to not installed", async () => {
+		const running = mockRunner({
+			"sc.exe queryex": {
+				stdout: "        STATE              : 4  RUNNING\n        PID                : 77\n",
+			},
+		});
+		expect(await runServiceStatus({ configDir }, win(running))).toBe(STATUS_ACTIVE);
+		expect(logs.join("\n")).toContain("Supervisor: pid 77");
+		const stopped = mockRunner({
+			"sc.exe queryex": { stdout: "        STATE              : 1  STOPPED\n" },
+		});
+		expect(await runServiceStatus({ configDir }, win(stopped))).toBe(STATUS_INACTIVE);
+		const missing = mockRunner({ "sc.exe queryex": absent });
+		expect(await runServiceStatus({ configDir }, win(missing))).toBe(STATUS_NOT_INSTALLED);
+	});
+
+	it("stop runs sc.exe stop, refuses when absent, and hints elevation on access denied", async () => {
+		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+		expect(await runServiceStop(win(runner))).toBe(0);
+		expect(runner.calls.at(-1)).toEqual(["sc.exe", "stop", "Bound"]);
+		expect(logs.join("\n")).toContain("sc.exe start Bound");
+		expect(await runServiceStop(win(mockRunner({ "sc.exe qc": absent })))).toBe(1);
+		expect(errors.join("\n")).toContain("no scm service installed");
+		const denied = mockRunner({
+			"sc.exe qc": qc(WIN_EXEC),
+			"sc.exe stop": { code: 5, stdout: "[SC] OpenService FAILED 5:" },
+		});
+		expect(await runServiceStop(win(denied))).toBe(1);
+		expect(errors.join("\n")).toContain("elevated (Administrator)");
 	});
 });

@@ -236,6 +236,11 @@ jobs:
         shell: bash
         run: bun run scripts/build-lowbox-helper.ts
 
+      - name: Build Windows SCM service host
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: bun run scripts/build-service-helper.ts
+
       - name: Mandatory Windows AppContainer lowbox oracle
         if: ${{ runner.os == 'Windows' }}
         shell: bash
@@ -412,6 +417,7 @@ jobs:
           set -euo pipefail
           probe_dir="$(mktemp -d)"
           cd "$probe_dir"
+          test -f "$GITHUB_WORKSPACE/dist/bound-service.exe" || { echo "::error::missing dist/bound-service.exe"; exit 1; }
           exe="$GITHUB_WORKSPACE/dist/tree-sitter-native-probe.exe"
           test -f "$exe" || { echo "::error::missing dist/tree-sitter-native-probe.exe"; exit 1; }
           env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$exe"

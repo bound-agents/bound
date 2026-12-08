@@ -58,10 +58,16 @@ beforeEach(() => {
 afterEach(() => cleanupTmpDirSync(dir));
 
 describe("runServiceRestart", () => {
-	it("refuses on win32 before touching anything", async () => {
-		expect(await runServiceRestart({ paths, wait: true }, deps({ platform: "win32" }))).toBe(1);
-		expect(errors.join("\n")).toContain("not supported on Windows");
-		expect(sent).toEqual([]);
+	it("writes the restart control file on win32 instead of signalling", async () => {
+		const triggered: [string, number][] = [];
+		const code = await runServiceRestart(
+			{ paths, wait: false },
+			deps({ platform: "win32", triggerRestart: (dir, pid) => triggered.push([dir, pid]) }),
+		);
+		expect(code).toBe(0);
+		expect(triggered).toHaveLength(1);
+		expect(triggered[0]?.[0]).toBe(paths.dataDir);
+		expect(sent.filter((s) => s.includes("SIGUSR2"))).toEqual([]);
 	});
 
 	it("reports a missing or unreadable PID file", async () => {

@@ -1,15 +1,17 @@
 // The per-user service manager behind `bound service install|uninstall|status|stop`.
-// launchd on macOS and systemd --user on Linux; Windows SCM is #27 slice D.
-// Every manager shells out through an injected CommandRunner, so tests never
-// run launchctl or systemctl.
+// launchd on macOS, systemd --user on Linux, and the Windows SCM (as the
+// virtual account `NT SERVICE\Bound`). Every manager shells out through an
+// injected CommandRunner, so tests never run launchctl, systemctl, or sc.exe.
 
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname } from "node:path";
 import { err, ok, type Result } from "@bound/shared";
 import { createLaunchdManager } from "./launchd.js";
 import type { ServicePaths } from "./paths.js";
 import { createSystemdManager } from "./systemd.js";
+import { createWindowsScmManager } from "./windows-scm.js";
+import { resolveServiceHelperPath } from "./windows-service-runtime.js";
 
 export interface CommandResult {
 	code: number;
@@ -21,7 +23,7 @@ export interface CommandRunner {
 	run(argv: string[]): Promise<CommandResult>;
 }
 
-type ServiceManagerKind = "launchd" | "systemd";
+type ServiceManagerKind = "launchd" | "systemd" | "scm";
 
 export interface ServiceStatus {
 	manager: ServiceManagerKind;
@@ -52,6 +54,12 @@ export interface ServiceManager {
 	/** Reads `execPath` / `configDir` back out of a unit this manager rendered; null if unrecognized. */
 	parseInstalled(unitText: string): InstalledUnit | null;
 	/**
+	 * What is installed: the parsed unit, `"foreign"` for one bound did not
+	 * write, or null when nothing is installed. File-backed managers leave this
+	 * out and {@link readInstalledUnit} reads `unitPath`.
+	 */
+	readInstalled?(): Promise<InstalledUnit | "foreign" | null>;
+	/**
 	 * Writes the unit and starts it. `replace` means a unit was already there,
 	 * so a running instance must pick up the new text. Resolves with warnings.
 	 */
@@ -62,6 +70,15 @@ export interface ServiceManager {
 	uninstall(): Promise<Result<void, string>>;
 	stop(): Promise<Result<void, string>>;
 	status(): Promise<ServiceStatus>;
+}
+
+/** {@link ServiceManager.readInstalled}, falling back to reading the unit file. */
+export async function readInstalledUnit(
+	mgr: ServiceManager,
+): Promise<InstalledUnit | "foreign" | null> {
+	if (mgr.readInstalled) return mgr.readInstalled();
+	if (!existsSync(mgr.unitPath)) return null;
+	return mgr.parseInstalled(readFileSync(mgr.unitPath, "utf-8")) ?? "foreign";
 }
 
 export interface ManagerContext {
@@ -123,11 +140,20 @@ export function selectServiceManager(
 			return ok(createLaunchdManager(ctx()));
 		case "linux":
 			return ok(createSystemdManager(ctx()));
-		case "win32":
-			return err(
-				"Windows service support is not implemented yet (tracked as #27 slice D); run `bound start` by hand or under a scheduled task",
+		case "win32": {
+			const base = ctx();
+			return ok(
+				createWindowsScmManager({
+					...base,
+					helperPath: (paths) =>
+						resolveServiceHelperPath({ dataDir: paths.dataDir, execPath: paths.execPath }) ??
+						dirname(paths.execPath).concat("\\bound-service.exe"),
+				}),
 			);
+		}
 		default:
-			return err(`bound service is not supported on ${platform} (supported: macOS, Linux)`);
+			return err(
+				`bound service is not supported on ${platform} (supported: macOS, Linux, Windows)`,
+			);
 	}
 }

@@ -50,3 +50,22 @@ export function resolveServicePaths(
 		serviceLog: path.join(dataDir, "service.log"),
 	};
 }
+
+function joinFor(dataDir: string, name: string): string {
+	return (/^[A-Za-z]:[\\/]|^\\\\/.test(dataDir) ? win32 : posix).join(dataDir, name);
+}
+
+/** Control file the Windows SCM shim writes to ask `bound supervise` to stop. */
+export function supervisorStopFile(dataDir: string): string {
+	return joinFor(dataDir, "service.stop");
+}
+
+/** Control file the supervisor writes to ask `bound start` to stop (Windows has no SIGTERM). */
+export function daemonStopFile(dataDir: string): string {
+	return joinFor(dataDir, "daemon.stop");
+}
+
+/** Control file `bound service restart` writes on Windows in place of SIGUSR2. */
+export function daemonRestartFile(dataDir: string): string {
+	return joinFor(dataDir, "daemon.restart");
+}

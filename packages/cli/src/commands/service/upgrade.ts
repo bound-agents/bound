@@ -20,6 +20,7 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdtempSync,
+	readdirSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
@@ -35,7 +36,7 @@ import { runServiceRestart } from "./restart.js";
 import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
 
 /** Release targets `bound service upgrade` can install. */
-export type ReleaseTarget = "darwin-arm64" | "linux-amd64" | "linux-arm64";
+export type ReleaseTarget = "darwin-arm64" | "linux-amd64" | "linux-arm64" | "windows-x64";
 
 /** Sibling binaries upgraded along with `bound` when they sit in the same directory. */
 const SIBLINGS = ["boundctl", "boundless"] as const;
@@ -102,16 +103,12 @@ export function releaseTarget(
 	platform: NodeJS.Platform,
 	arch: string,
 ): Result<ReleaseTarget, string> {
-	if (platform === "win32") {
-		return err(
-			"bound service upgrade is not supported on Windows yet (#27 slice D); download the release by hand",
-		);
-	}
+	if (platform === "win32" && arch === "x64") return ok("windows-x64");
 	if (platform === "darwin" && arch === "arm64") return ok("darwin-arm64");
 	if (platform === "linux" && arch === "x64") return ok("linux-amd64");
 	if (platform === "linux" && arch === "arm64") return ok("linux-arm64");
 	return err(
-		`no release binary for ${platform}-${arch} (published: darwin-arm64, linux-amd64, linux-arm64)`,
+		`no release binary for ${platform}-${arch} (published: darwin-arm64, linux-amd64, linux-arm64, windows-x64)`,
 	);
 }
 
@@ -345,7 +342,7 @@ async function stage(
 		const next = nextPath(slot.dest);
 		rmSync(next, { force: true });
 		writeFileSync(next, binaries[index] as Uint8Array, { mode: 0o755 });
-		chmodSync(next, 0o755);
+		if (deps.platform !== "win32") chmodSync(next, 0o755);
 		if (deps.platform === "darwin") {
 			try {
 				await deps.clearQuarantine(next);
@@ -361,8 +358,109 @@ function copyAtomically(from: string, to: string): void {
 	const tmp = `${to}.tmp`;
 	rmSync(tmp, { force: true });
 	copyFileSync(from, tmp);
-	chmodSync(tmp, 0o755);
+	try {
+		chmodSync(tmp, 0o755);
+	} catch {
+		// Windows ignores the mode.
+	}
 	renameSync(tmp, to);
+}
+
+/**
+ * Windows cannot overwrite or delete a running `.exe`, but it can rename one:
+ * move the live binary aside to `.prev`, then rename `.next` into its place.
+ */
+function swapWin32(
+	slots: readonly UpgradeSlot[],
+	fsOps: Win32FsOps = defaultWin32FsOps,
+): Result<void, string> {
+	const swapped: UpgradeSlot[] = [];
+	try {
+		for (const slot of slots) {
+			removeOrSetAside(prevPath(slot.dest), fsOps);
+			fsOps.renameSync(slot.dest, prevPath(slot.dest));
+			swapped.push(slot);
+			fsOps.renameSync(nextPath(slot.dest), slot.dest);
+		}
+	} catch (error) {
+		const restored = restore(swapped, "win32", fsOps);
+		return err(
+			`swapping in the new binaries failed: ${errorMessage(error)}${restored.ok ? "" : `; ${restored.error}`}`,
+		);
+	}
+	sweepSetAside(slots, fsOps);
+	return ok(undefined);
+}
+
+/** File operations the Windows swap uses; injectable so tests can simulate a locked image. */
+export interface Win32FsOps {
+	rmSync: (path: string, options: { force: boolean }) => void;
+	renameSync: (from: string, to: string) => void;
+	existsSync: (path: string) => boolean;
+	readdirSync: (dir: string) => string[];
+	now: () => number;
+}
+
+const defaultWin32FsOps: Win32FsOps = {
+	rmSync,
+	renameSync,
+	existsSync,
+	readdirSync: (dir) => readdirSync(dir),
+	now: Date.now,
+};
+
+/**
+ * Deletes `path`; when Windows refuses because a running process still maps
+ * that image (EPERM/EBUSY), renames it to `<path>.<ts>.old` instead, which
+ * Windows permits for a running executable.
+ */
+function removeOrSetAside(path: string, fsOps: Win32FsOps): void {
+	try {
+		fsOps.rmSync(path, { force: true });
+	} catch {
+		fsOps.renameSync(path, `${path}.${fsOps.now()}.old`);
+	}
+}
+
+/** Best-effort removal of `*.old` leftovers beside each slot; locked ones stay for a later run. */
+function sweepSetAside(slots: readonly UpgradeSlot[], fsOps: Win32FsOps): void {
+	for (const dir of new Set(slots.map((slot) => dirname(slot.dest)))) {
+		let names: string[];
+		try {
+			names = fsOps.readdirSync(dir);
+		} catch {
+			continue;
+		}
+		for (const name of names) {
+			if (!name.endsWith(".old")) continue;
+			try {
+				fsOps.rmSync(join(dir, name), { force: true });
+			} catch {
+				// Still mapped by a running process (EPERM/EBUSY); a later upgrade sweeps it.
+			}
+		}
+	}
+}
+
+/** Windows rollback: the (possibly running) new binary moves aside, `.prev` renames back. */
+function restoreWin32(slot: UpgradeSlot, fsOps: Win32FsOps = defaultWin32FsOps): void {
+	const failed = `${slot.dest}.failed`;
+	if (fsOps.existsSync(slot.dest)) {
+		removeOrSetAside(failed, fsOps);
+		fsOps.renameSync(slot.dest, failed);
+	}
+	fsOps.renameSync(prevPath(slot.dest), slot.dest);
+}
+
+/** Test seam: the Windows swap with injected file operations. */
+export function swapWin32ForTest(
+	dests: readonly string[],
+	fsOps: Win32FsOps,
+): Result<void, string> {
+	return swapWin32(
+		dests.map((dest) => ({ dest, asset: "" })),
+		fsOps,
+	);
 }
 
 /**
@@ -431,7 +529,8 @@ function snapshotDatabase(liveDb: string, scratchDb: string): Result<void, strin
 }
 
 /** Keeps each installed binary as `.prev`, then renames each `.next` over it. */
-function swap(slots: readonly UpgradeSlot[]): Result<void, string> {
+function swap(slots: readonly UpgradeSlot[], platform: NodeJS.Platform): Result<void, string> {
+	if (platform === "win32") return swapWin32(slots);
 	try {
 		for (const slot of slots) copyAtomically(slot.dest, prevPath(slot.dest));
 	} catch (error) {
@@ -444,7 +543,7 @@ function swap(slots: readonly UpgradeSlot[]): Result<void, string> {
 			swapped.push(slot);
 		}
 	} catch (error) {
-		const restored = restore(swapped);
+		const restored = restore(swapped, platform);
 		return err(
 			`swapping in the new binaries failed: ${errorMessage(error)}${restored.ok ? "" : `; ${restored.error}`}`,
 		);
@@ -453,11 +552,16 @@ function swap(slots: readonly UpgradeSlot[]): Result<void, string> {
 }
 
 /** Puts each slot's `.prev` copy back at its path (temp copy + rename). */
-function restore(slots: readonly UpgradeSlot[]): Result<void, string> {
+function restore(
+	slots: readonly UpgradeSlot[],
+	platform: NodeJS.Platform,
+	fsOps: Win32FsOps = defaultWin32FsOps,
+): Result<void, string> {
 	const failures: string[] = [];
 	for (const slot of slots) {
 		try {
-			copyAtomically(prevPath(slot.dest), slot.dest);
+			if (platform === "win32") restoreWin32(slot, fsOps);
+			else copyAtomically(prevPath(slot.dest), slot.dest);
 		} catch (error) {
 			failures.push(`${slot.dest}: ${errorMessage(error)}`);
 		}
@@ -586,11 +690,12 @@ async function runUpgradeSteps(
 	if (!supervised.ok) return fail(supervised.error);
 
 	const binDir = dirname(paths.execPath);
+	const exe = target.value === "windows-x64" ? ".exe" : "";
 	const slots: UpgradeSlot[] = [
-		{ dest: paths.execPath, asset: `bound-${target.value}` },
-		...SIBLINGS.filter((name) => existsSync(join(binDir, name))).map((name) => ({
-			dest: join(binDir, name),
-			asset: `${name}-${target.value}`,
+		{ dest: paths.execPath, asset: `bound-${target.value}${exe}` },
+		...SIBLINGS.filter((name) => existsSync(join(binDir, `${name}${exe}`))).map((name) => ({
+			dest: join(binDir, `${name}${exe}`),
+			asset: `${name}-${target.value}${exe}`,
 		})),
 	];
 
@@ -611,7 +716,7 @@ async function runUpgradeSteps(
 	}
 	deps.io.log("Preflight passed against a copy of the database.");
 
-	const swapped = swap(slots);
+	const swapped = swap(slots, deps.platform);
 	if (!swapped.ok) {
 		removeStaged(slots);
 		return fail(swapped.error);
@@ -630,7 +735,7 @@ async function runUpgradeSteps(
 	}
 
 	deps.io.error(`upgrade failed after the swap: ${failure}; rolling back`);
-	const restored = restore(slots);
+	const restored = restore(slots, deps.platform);
 	if (!restored.ok) {
 		deps.io.error(`rollback failed: ${restored.error}`);
 		return 1;

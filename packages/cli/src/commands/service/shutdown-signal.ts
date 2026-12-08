@@ -2,7 +2,13 @@
 // SIGINT/SIGTERM (stop, exit 0) and, only when a supervisor launched it,
 // SIGUSR2 (stop, exit RESTART_EXIT_CODE so the supervisor respawns it).
 
+import { existsSync, unlinkSync } from "node:fs";
 import { RESTART_EXIT_CODE, SUPERVISED_ENV } from "./exit-codes.js";
+import { daemonRestartFile, daemonStopFile } from "./paths.js";
+
+/** Env var the supervisor sets so a Windows daemon knows where its control files live. */
+export const DATA_DIR_ENV = "BOUND_DATA_DIR";
+const CONTROL_POLL_MS = 200;
 
 type ShutdownSignal = "SIGINT" | "SIGTERM" | "SIGUSR2";
 
@@ -13,6 +19,14 @@ export interface ShutdownSignalDeps {
 	off: (signal: ShutdownSignal, fn: () => void) => void;
 	/** Called for a signal that lands before {@link ShutdownSignals.attach}: nothing is up to stop yet. */
 	exit: (code: number) => void;
+	/**
+	 * Windows control-file watcher: calls `fn` every `ms`; returns a canceller.
+	 * Windows has no SIGUSR2/SIGTERM delivery, so the supervisor and
+	 * `bound service restart` drop files in the data dir instead.
+	 */
+	poll?: (fn: () => void, ms: number) => () => void;
+	exists?: (path: string) => boolean;
+	unlink?: (path: string) => void;
 }
 
 export interface ShutdownSignals {
@@ -34,6 +48,19 @@ function processShutdownDeps(): ShutdownSignalDeps {
 		on: (signal, fn) => process.on(signal, fn),
 		off: (signal, fn) => process.off(signal, fn),
 		exit: (code) => process.exit(code),
+		poll: (fn, ms) => {
+			const timer = setInterval(fn, ms);
+			timer.unref?.();
+			return () => clearInterval(timer);
+		},
+		exists: existsSync,
+		unlink: (path) => {
+			try {
+				unlinkSync(path);
+			} catch {
+				// Already gone.
+			}
+		},
 	};
 }
 
@@ -63,6 +90,32 @@ export function installShutdownSignals(
 		return [signal, fn] as const;
 	});
 
+	let cancelPoll: (() => void) | null = null;
+	const dataDir = deps.env[DATA_DIR_ENV];
+	if (
+		deps.platform === "win32" &&
+		deps.env[SUPERVISED_ENV] === "1" &&
+		dataDir &&
+		deps.poll &&
+		deps.exists &&
+		deps.unlink
+	) {
+		const { exists, unlink } = deps;
+		const restartFile = daemonRestartFile(dataDir);
+		const stopFile = daemonStopFile(dataDir);
+		unlink(restartFile);
+		unlink(stopFile);
+		cancelPoll = deps.poll(() => {
+			if (exists(restartFile)) {
+				unlink(restartFile);
+				onSignal("SIGUSR2");
+			} else if (exists(stopFile)) {
+				unlink(stopFile);
+				onSignal("SIGTERM");
+			}
+		}, CONTROL_POLL_MS);
+	}
+
 	return {
 		signals,
 		attach(stop, log) {
@@ -85,6 +138,8 @@ export function installShutdownSignals(
 		},
 		dispose() {
 			for (const [signal, fn] of listeners) deps.off(signal, fn);
+			cancelPoll?.();
+			cancelPoll = null;
 		},
 	};
 }

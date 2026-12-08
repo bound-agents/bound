@@ -188,7 +188,7 @@ describe("mxc policy", () => {
 
 	it("gives bubblewrap canonical targets only, and seatbelt both spellings of a symlink", () => {
 		const linkHome = join(root, "home-link");
-		symlinkSync(home, linkHome);
+		symlinkSync(home, linkHome, process.platform === "win32" ? "junction" : "dir");
 		const cfg = resolveSandboxConfig({ profile: "strict" }, work, linkHome);
 		const lexical = join(linkHome, ".ssh");
 		const canonical = join(home, ".ssh");
@@ -225,7 +225,11 @@ describe("in-process read guard", () => {
 		const cfg = strict();
 		expect(checkReadPath(join(home, ".ssh", "id_ed25519"), work, cfg).allowed).toBe(false);
 		expect(checkReadPath(join(home, ".ssh"), work, cfg).deniedRoot).toBe(join(home, ".ssh"));
-		symlinkSync(join(home, ".ssh"), join(work, "keys"));
+		symlinkSync(
+			join(home, ".ssh"),
+			join(work, "keys"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
 		expect(checkReadPath("keys/id_ed25519", work, cfg).allowed).toBe(false);
 		expect(checkReadPath("readme.txt", work, cfg).allowed).toBe(true);
 		// A not-yet-existing credential path is still covered lexically.
@@ -260,7 +264,11 @@ describe("in-process read guard", () => {
 		}
 		expect(checkReadPath(join(home, "bound", "data", "bound.db"), work, cfg).allowed).toBe(true);
 		// A workspace symlink into the data dir does not launder the key file.
-		symlinkSync(join(home, "bound", "data"), join(work, "bound-data"));
+		symlinkSync(
+			join(home, "bound", "data"),
+			join(work, "bound-data"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
 		expect(checkReadPath("bound-data/vault.key", work, cfg).allowed).toBe(false);
 		// Repo files that merely share a basename stay readable.
 		writeFileSync(join(work, "vault.key"), "fixture");
@@ -327,7 +335,11 @@ describe("file tools honor strict", () => {
 	});
 
 	it("boundless_search skips denied roots and symlinked credential dirs", async () => {
-		symlinkSync(join(home, ".ssh"), join(work, "keys"));
+		symlinkSync(
+			join(home, ".ssh"),
+			join(work, "keys"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
 		writeFileSync(join(work, "note.txt"), "PRIVATE-KEY mentioned here");
 		const search = createSearchTool("h");
 		const result = await search(
@@ -345,7 +357,11 @@ describe("file tools honor strict", () => {
 	});
 
 	it("read_structure and satellite-source copy refuse credential paths", async () => {
-		symlinkSync(join(home, ".ssh"), join(work, "keys"));
+		symlinkSync(
+			join(home, ".ssh"),
+			join(work, "keys"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
 		const structure = createReadStructureTool("h");
 		const rs = await structure({ path: "readme.txt" }, signal, work, {
 			sandbox: strict({ denyRead: [join(work, "readme.txt")] }),

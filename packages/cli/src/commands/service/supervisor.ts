@@ -4,11 +4,13 @@
 // manager seeing a failure. Any other exit is passed up for the manager's
 // on-failure policy to act on.
 
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
 import { readServiceEnvFile } from "./env-file.js";
 import { RESTART_EXIT_CODE, SUPERVISED_ENV } from "./exit-codes.js";
-import type { ServicePaths } from "./paths.js";
+import { daemonStopFile, type ServicePaths, supervisorStopFile } from "./paths.js";
+import { DATA_DIR_ENV } from "./shutdown-signal.js";
 import {
 	resolveCommitHash,
 	type SupervisorEventKind,
@@ -39,6 +41,12 @@ export interface SupervisorDeps {
 	commit: () => Promise<string>;
 	/** Grace between forwarding SIGTERM and sending SIGKILL. */
 	stopGraceMs: number;
+	platform: NodeJS.Platform;
+	/** Windows control-file watcher; returns a canceller. */
+	poll: (fn: () => void, ms: number) => () => void;
+	exists: (path: string) => boolean;
+	unlink: (path: string) => void;
+	writeFile: (path: string, text: string) => void;
 }
 
 /** More than this many restart exits inside {@link STORM_WINDOW_MS} ends the run. */
@@ -107,6 +115,20 @@ export async function runSupervisor(
 		processEnv: process.env,
 		commit: resolveCommitHash,
 		stopGraceMs: STOP_GRACE_MS,
+		platform: process.platform,
+		poll: (fn, ms) => {
+			const timer = setInterval(fn, ms);
+			return () => clearInterval(timer);
+		},
+		exists: existsSync,
+		unlink: (path) => {
+			try {
+				unlinkSync(path);
+			} catch {
+				// Already gone.
+			}
+		},
+		writeFile: (path, text) => writeFileSync(path, text),
 		...overrides,
 	};
 	const log = (message: string) => deps.io.error(`[supervise] ${message}`);
@@ -120,6 +142,7 @@ export async function runSupervisor(
 		...definedEnv(deps.processEnv),
 		...Object.fromEntries(serviceEnv.value),
 		[SUPERVISED_ENV]: "1",
+		[DATA_DIR_ENV]: paths.dataDir,
 	};
 
 	const state: SupervisorState = {
@@ -142,13 +165,26 @@ export async function runSupervisor(
 	const stop = () => {
 		if (stopping) return;
 		stopping = true;
-		log("stop requested; forwarding SIGTERM to the daemon");
 		// Signals arrive between event-loop turns, and the loop below never
 		// awaits without a live child, so `child` is set here.
 		const target = child as ChildHandle;
-		target.kill("SIGTERM");
+		if (deps.platform === "win32") {
+			// No SIGTERM on Windows: ask `bound start` to stop through its control file.
+			log("stop requested; asking the daemon to stop");
+			try {
+				deps.writeFile(daemonStopFile(paths.dataDir), String(target.pid));
+			} catch (error) {
+				log(
+					`writing the daemon stop file failed: ${error instanceof Error ? error.message : error}`,
+				);
+				target.kill();
+			}
+		} else {
+			log("stop requested; forwarding SIGTERM to the daemon");
+			target.kill("SIGTERM");
+		}
 		killTimer = setTimeout(() => {
-			log(`daemon still running after ${deps.stopGraceMs}ms; sending SIGKILL`);
+			log(`daemon still running after ${deps.stopGraceMs}ms; killing it`);
 			target.kill("SIGKILL");
 		}, deps.stopGraceMs);
 	};
@@ -160,6 +196,17 @@ export async function runSupervisor(
 			child?.kill("SIGHUP");
 		}),
 	];
+	if (deps.platform === "win32") {
+		const stopFile = supervisorStopFile(paths.dataDir);
+		deps.unlink(stopFile);
+		unregister.push(
+			deps.poll(() => {
+				if (!deps.exists(stopFile)) return;
+				deps.unlink(stopFile);
+				if (child) stop();
+			}, 200),
+		);
+	}
 
 	const restartTimes: number[] = [];
 	const argv = daemonArgv(paths);

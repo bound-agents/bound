@@ -79,7 +79,7 @@ OPTIONS:
   bound start --reseed              Wipe local DB, request full hub snapshot, then catch up via changelog
 
   bound supervise                   Run bound start as a child; respawn it when it asks to restart
-  bound service install             Install and start the per-user service (launchd / systemd --user)
+  bound service install             Install and start the per-user service (launchd / systemd --user / Windows SCM)
   bound service install --env KEY=VALUE --env-file FILE
                                     Add variables to <data_dir>/service.env (bare --env KEY copies your shell's value)
   bound service install --no-linger systemd: skip loginctl enable-linger
@@ -324,7 +324,9 @@ type ServiceAction = (ctx: CliContext, parsed: ServiceCommandArgs) => Promise<nu
 /** `bound service install|uninstall|status|stop|preflight|upgrade`, with one injectable action so flag mapping is testable. */
 function buildServiceCommands(action: ServiceAction) {
 	const install = buildCommand({
-		docs: { brief: "Install and start the per-user service (launchd / systemd --user)" },
+		docs: {
+			brief: "Install and start the per-user service (launchd / systemd --user / Windows SCM)",
+		},
 		parameters: {
 			flags: {
 				configDir: configDirFlag,

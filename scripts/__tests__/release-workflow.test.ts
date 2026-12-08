@@ -151,13 +151,13 @@ describe("release workflow contract", () => {
 		expect(upload.with?.["if-no-files-found"]).toBe("error");
 	});
 
-	test("release verifies 13 files, checksums them, and tags the prepared commit", () => {
+	test("release verifies 14 files, checksums them, and tags the prepared commit", () => {
 		expect(needsOf(release)).toEqual(["prepare", "build"]);
 		const verify = step(release, "Verify artifacts and write SHA256SUMS").run ?? "";
-		expect(verify).toContain("-ne 13 ]");
+		expect(verify).toContain("-ne 14 ]");
 		expect(verify).toContain("bound-lowbox-windows-x64.exe");
 		expect(verify).toMatch(
-			/-ne 13[\s\S]*sha256sum -- \* > SHA256SUMS[\s\S]*sha256sum -c SHA256SUMS/,
+			/-ne 14[\s\S]*sha256sum -- \* > SHA256SUMS[\s\S]*sha256sum -c SHA256SUMS/,
 		);
 		const gh = step(release, "Create GitHub release");
 		expect(gh.uses).toBe("softprops/action-gh-release@v2");

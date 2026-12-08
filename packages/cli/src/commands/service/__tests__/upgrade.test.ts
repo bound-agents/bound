@@ -27,7 +27,51 @@ import {
 	runServiceUpgrade,
 	type ServiceUpgradeArgs,
 	type ServiceUpgradeDeps,
+	swapWin32ForTest,
+	type Win32FsOps,
 } from "../upgrade";
+
+describe("Windows swap with a locked .prev", () => {
+	it("renames a locked .prev aside to *.old and completes the swap", () => {
+		const dir = "C:\\bin";
+		const dest = join(dir, "bound.exe");
+		const prev = `${dest}.prev`;
+		const files = new Set([dest, `${dest}.next`, prev, join(dir, "bound.exe.prev.1.old")]);
+		const locked = new Set([prev, join(dir, "bound.exe.prev.1.old")]);
+		const renames: [string, string][] = [];
+		const ops: Win32FsOps = {
+			rmSync: (path) => {
+				if (locked.has(path)) {
+					throw Object.assign(new Error(`EPERM: ${path}`), { code: "EPERM" });
+				}
+				files.delete(path);
+			},
+			renameSync: (from, to) => {
+				if (!files.has(from)) throw new Error(`ENOENT: ${from}`);
+				if (files.has(to)) throw new Error(`EEXIST: ${to}`);
+				files.delete(from);
+				files.add(to);
+				if (locked.delete(from)) locked.add(to);
+				renames.push([from, to]);
+			},
+			existsSync: (path) => files.has(path),
+			readdirSync: () => [...files].map((path) => path.slice(dir.length + 1)),
+			now: () => 42,
+		};
+
+		const result = swapWin32ForTest([dest], ops);
+
+		expect(result.ok).toBe(true);
+		expect(renames[0]).toEqual([prev, `${prev}.42.old`]);
+		expect(renames).toContainEqual([dest, prev]);
+		expect(renames).toContainEqual([`${dest}.next`, dest]);
+		expect(files.has(dest)).toBe(true);
+		expect(files.has(prev)).toBe(true);
+		// Locked leftovers survive the best-effort sweep without failing the swap.
+		expect(files.has(`${prev}.42.old`)).toBe(true);
+		expect(files.has(join(dir, "bound.exe.prev.1.old"))).toBe(true);
+	});
+});
 
 const SUPERVISOR = 7000;
 const OLD_CHILD = 7001;
@@ -230,9 +274,8 @@ describe("releaseTarget", () => {
 		const intel = releaseTarget("darwin", "x64");
 		expect(intel.ok).toBe(false);
 		if (!intel.ok) expect(intel.error).toContain("no release binary for darwin-x64");
-		const windows = releaseTarget("win32", "x64");
-		expect(windows.ok).toBe(false);
-		if (!windows.ok) expect(windows.error).toContain("not supported on Windows");
+		expect(releaseTarget("win32", "x64")).toEqual({ ok: true, value: "windows-x64" });
+		expect(releaseTarget("win32", "arm64").ok).toBe(false);
 	});
 });
 
@@ -303,13 +346,13 @@ describe("runServicePreflight", () => {
 describe("runServiceUpgrade refusals", () => {
 	it("refuses unsupported platforms before any network call", async () => {
 		for (const [platform, arch] of [
-			["win32", "x64"],
+			["win32", "arm64"],
 			["darwin", "x64"],
 			["freebsd", "x64"],
 		] as const) {
 			expect(await runServiceUpgrade(args(), deps({ platform, arch }))).toBe(1);
 		}
-		expect(errors[0]).toContain("not supported on Windows");
+		expect(errors[0]).toContain("win32-arm64");
 		expect(errors[1]).toContain("darwin-x64");
 		expect(fetched).toEqual([]);
 	});
@@ -677,5 +720,68 @@ describe("runServiceUpgrade swap and readiness", () => {
 		const message = errors.join("\n");
 		expect(message).toContain("restarting the new binaries threw: restart 1 ESRCH");
 		expect(message).toContain("restarting them failed (restart 2 ESRCH)");
+	});
+});
+
+describe("runServiceUpgrade on Windows", () => {
+	const WIN = "windows-x64";
+	function setupWindows(): void {
+		execPath = join(binDir, "bound.exe");
+		writeFileSync(execPath, "old-bound");
+		writeFileSync(join(binDir, "boundctl.exe"), "old-boundctl");
+		writeFileSync(join(binDir, "boundless.exe"), "old-boundless");
+		writeSupervisorState(stateFile, state());
+		assets = new Map();
+		publish(`bound-${WIN}.exe`, "new-bound");
+		publish(`boundctl-${WIN}.exe`, "new-boundctl");
+		publish(`boundless-${WIN}.exe`, "new-boundless");
+	}
+	const winDeps = (o: Partial<ServiceUpgradeDeps> = {}) =>
+		deps({ platform: "win32", arch: "x64", execPath, main: "B:/~BUN/root/bound.exe", ...o });
+
+	it("fetches the windows-x64 .exe assets and swaps by renaming the live binary aside", async () => {
+		setupWindows();
+		const quarantined: string[] = [];
+		const code = await runServiceUpgrade(
+			args(),
+			winDeps({ clearQuarantine: async (p) => void quarantined.push(p) }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			expect(fetched.some((u) => u.endsWith(`/${name}-${WIN}.exe`))).toBe(true);
+			const path = join(binDir, `${name}.exe`);
+			expect(read(path)).toBe(`new-${name}`);
+			expect(read(`${path}.prev`)).toBe(`old-${name}`);
+		}
+		expect(stagedFiles()).toEqual([]);
+		expect(quarantined).toEqual([]);
+		expect(restarts).toBe(1);
+	});
+
+	it("rolls the rename-aside swap back when the new daemon crashes", async () => {
+		setupWindows();
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			if (restarts === 1) {
+				alive.delete(OLD_CHILD);
+				writeSupervisorState(
+					stateFile,
+					state({
+						childPid: null,
+						lastEvent: { ...state().lastEvent, kind: "crash", exitCode: 1 },
+					}),
+				);
+				return 1;
+			}
+			return 0;
+		};
+		expect(await runServiceUpgrade(args(), winDeps({ restart }))).toBe(1);
+		for (const name of ["bound", "boundctl", "boundless"])
+			expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
+		expect(restarts).toBe(2);
+		expect(errors.join("\n")).toContain(
+			"Rolled back to the previous binaries and restarted the daemon.",
+		);
 	});
 });
