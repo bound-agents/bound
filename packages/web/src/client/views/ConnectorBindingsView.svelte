@@ -10,6 +10,9 @@
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	let bindings: ConnectorBindingEntry[] = $state([]);
 	let loading = $state(true);
 	let error = $state<string | null>(null);
@@ -139,13 +142,22 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={6} subtitle="Platform event subscriptions" title="Connector bindings">
+		<SectionHeader
+			compact={embedded}
+			subtitle="Platform event subscriptions"
+			title="Connector bindings"
+		>
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
 					{#snippet children()}{bindings.length} active{/snippet}
 				</TicketTab>
+				{#if view === "list"}
+					<Btn variant="default" size="sm" onclick={loadBindings}>
+						{#snippet children()}Refresh{/snippet}
+					</Btn>
+				{/if}
 			{/snippet}
 		</SectionHeader>
 
@@ -162,14 +174,6 @@
 			</div>
 		{:else if view === "list"}
 			<div class="list-view">
-				<div class="list-header">
-					<h2 class="section-title">Connector bindings · {bindings.length}</h2>
-					<div class="spacer"></div>
-					<Btn variant="default" size="sm" onclick={loadBindings}>
-						{#snippet children()}Refresh{/snippet}
-					</Btn>
-				</div>
-
 				{#if bindings.length === 0}
 					<div class="empty">No connector bindings configured yet.</div>
 				{:else}
@@ -355,7 +359,6 @@
 		gap: 16px;
 	}
 
-	.list-header,
 	.detail-header {
 		display: flex;
 		align-items: baseline;
@@ -372,10 +375,6 @@
 		font-weight: 600;
 		letter-spacing: -0.005em;
 		color: var(--ink);
-	}
-
-	.spacer {
-		flex: 1;
 	}
 
 	.empty {

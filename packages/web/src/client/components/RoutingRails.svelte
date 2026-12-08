@@ -340,7 +340,7 @@
 		stroke-width: 1;
 	}
 
-	.node:hover .node-box {
+	.node:hover:not(.selected) .node-box {
 		stroke: var(--ink-3);
 	}
 
@@ -348,6 +348,15 @@
 	.node:focus-visible .node-box {
 		stroke: var(--accent);
 		stroke-width: 2;
+	}
+
+	/* Selection grammar shared with SettingsModelsView rows: accent wash + vermilion label. */
+	.node.selected .node-box {
+		fill: var(--accent-wash);
+	}
+
+	.node.selected .node-label {
+		fill: var(--accent-2);
 	}
 
 	.route-node.chosen .node-box {

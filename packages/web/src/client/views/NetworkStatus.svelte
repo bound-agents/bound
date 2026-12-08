@@ -10,6 +10,9 @@
 	import { buildModelLabels, compareLabels, parseRouteId } from "../lib/model-labels";
 	import { groupByProvider, startsExpanded } from "../lib/network-capabilities";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	interface HostInfo {
 		site_id: string;
 		host_name: string;
@@ -213,9 +216,13 @@
 	});
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={3} subtitle="Cluster Topology" title="Network">
+		<SectionHeader
+			compact={embedded}
+			subtitle="Hosts and sync mesh"
+			title={embedded ? "Topology & hosts" : "Network"}
+		>
 			{#snippet actions()}
 				<TicketTab>
 					{#snippet children()}Auto-refresh 10s{/snippet}

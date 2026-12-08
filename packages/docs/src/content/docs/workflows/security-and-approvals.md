@@ -34,37 +34,39 @@ Every state transition requires a note so later reviewers can see why the decisi
 
 ## Restrict sandbox HTTP egress
 
-`network.json` (or `network.js`) controls the `bms_bash` guest's network jail and outbound HTTP policy for sandbox execution only. Bound's own model provider, sync, platform connector, and MCP clients remain unaffected.
+The `network` section of `config/config.json` (or `config/config.js`) controls the `bms_bash` guest's network jail and outbound HTTP policy for sandbox execution only. Standalone `network.json` and `network.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file. Bound's own model provider, sync, platform connector, and MCP clients remain unaffected.
 
 By default, the `bms_bash` Linux guest has direct network access through the host's sockets. Allowlist rules (`allowedUrlPrefixes`, `allowedMethods`, and `transform`) do not filter an unjailed `bms_bash` guest using direct network access. To cut the guest off from the network (loopback only), set `"jail": true`.
 
-1. Create or edit `network.json` in your Bound configuration directory:
+1. Add or edit the `network` section in `config/config.json` (or `config/config.js`):
 
    ```json
    {
-     "jail": true,
-     "allowedUrlPrefixes": [
-       "https://api.github.com/",
-       "https://status.example.com/"
-     ],
-     "allowedMethods": ["GET", "HEAD"],
-     "transform": [
-       {
-         "url": "https://api.github.com/",
-         "headers": {
-           "Authorization": "Bearer ${GITHUB_READ_TOKEN}"
+     "network": {
+       "jail": true,
+       "allowedUrlPrefixes": [
+         "https://api.github.com/",
+         "https://status.example.com/"
+       ],
+       "allowedMethods": ["GET", "HEAD"],
+       "transform": [
+         {
+           "url": "https://api.github.com/",
+           "headers": {
+             "Authorization": "Bearer ${GITHUB_READ_TOKEN}"
+           }
          }
-       }
-     ]
+       ]
+     }
    }
    ```
 
-   - `jail` (optional, default `false`) boots the `bms_bash` guest without a network device when set to `true`. Because `allowedUrlPrefixes` and `allowedMethods` are optional and default to `[]`, `{ "jail": true }` is a complete configuration file on its own.
+   - `jail` (optional, default `false`) boots the `bms_bash` guest without a network device when set to `true`. Because `allowedUrlPrefixes` and `allowedMethods` are optional and default to `[]`, `{ "network": { "jail": true } }` is a complete section on its own.
    - `allowedUrlPrefixes` (optional, default `[]`) lists the URL prefixes the sandbox HTTP filter allows.
    - `allowedMethods` (optional, default `[]`) lists the HTTP methods permitted for matching requests.
    - `transform` injects headers for matching URL prefixes so credentials stay in host environment variables rather than agent prompts or tool arguments.
 
-   To share constants or build rules programmatically, write `network.js` instead; Bound selects `.js` over `.json` when both exist and expands `${ENV_VAR}` references in string values.
+   To share constants or build rules programmatically, write `config.js` instead. Bound resolves each section from unified `config.js` (which takes precedence over `config.json`) before falling back to deprecated standalone per-section files (where `.js` takes precedence over `.json`), and expands `${ENV_VAR}` references in string values.
 
 2. Reload the network policy without restarting Bound (macOS and Linux):
 
@@ -72,30 +74,32 @@ By default, the `bms_bash` Linux guest has direct network access through the hos
    boundctl config reload network
    ```
 
-   `boundctl config reload network` validates the file and sends `SIGHUP` to the running daemon, which reloads all hot-reloadable configs. When `jail` changes, Bound stops any warm `bms_bash` guest booted under the previous policy after its running command finishes so the next command boots under the new policy. A file that fails to load keeps the previous active policy on reload (at startup, an invalid `network.json` fails closed with the guest jailed). On Windows, `SIGHUP` is unavailable; run `bound service restart` instead.
+   `boundctl config reload network` validates the configuration and sends `SIGHUP` to the running daemon, which reloads all hot-reloadable configs. When `jail` changes, Bound stops any warm `bms_bash` guest booted under the previous policy after its running command finishes so the next command boots under the new policy. A file that fails to load keeps the previous active policy on reload (at startup, an invalid `network` configuration fails closed with the guest jailed). On Windows, `SIGHUP` is unavailable; run `bound service restart` instead.
 
-See the [`network.js` / `network.json` reference](/bound/reference/configuration/#networkjs--networkjson) for field details.
+See the [`network` section reference](/bound/reference/configuration/#networkjs--networkjson) for field details.
 
 ## Manage multi-user access and identity mapping
 
-`allowlist.json` (or `allowlist.js`) defines who may interact with Bound and maps each Bound user to their handles on connected platforms.
+The `allowlist` section of `config/config.json` (or `config/config.js`) defines who may interact with Bound and maps each Bound user to their handles on connected platforms.
 
-1. Edit `allowlist.json` in your Bound configuration directory:
+1. Edit the `allowlist` section in `config/config.json` (or `config/config.js`):
 
    ```json
    {
-     "default_web_user": "alice",
-     "users": {
-       "alice": {
-         "display_name": "Alice",
-         "platforms": {
-           "discord": "123456789012345678"
-         }
-       },
-       "bob": {
-         "display_name": "Bob",
-         "platforms": {
-           "discord": "234567890123456789"
+     "allowlist": {
+       "default_web_user": "alice",
+       "users": {
+         "alice": {
+           "display_name": "Alice",
+           "platforms": {
+             "discord": "123456789012345678"
+           }
+         },
+         "bob": {
+           "display_name": "Bob",
+           "platforms": {
+             "discord": "234567890123456789"
+           }
          }
        }
      }
@@ -116,16 +120,16 @@ See the [`network.js` / `network.json` reference](/bound/reference/configuration
 ### Isolation and platform filtering
 
 - **Per-user thread isolation:** Each thread belongs to its creating user. Cross-thread tools (`introspect` and `notify`) check thread ownership and refuse delivery across different users, preventing one user's thread from injecting content or triggering inference in another user's thread.
-- **Connector-local filtering:** Platform connectors enforce their own `allowed_users` list in `platforms.json` independently of `allowlist.json`. Configure both when adding a Discord user so the connector accepts their DMs and Bound maps them to the right identity.
+- **Connector-local filtering:** Platform connectors enforce their own `allowed_users` list in the `platforms` config section independently of `allowlist`. Configure both when adding a Discord user so the connector accepts their DMs and Bound maps them to the right identity.
 - **Web UI network boundary:** The web server defaults to loopback and assumes trust in the local machine. Place an authenticated proxy in front of any remotely reachable web server.
 
-See the [`allowlist.js` / `allowlist.json` reference](/bound/reference/configuration/#allowlistjs--allowlistjson) for schema details.
+See the [`allowlist` section reference](/bound/reference/configuration/#allowlistjs--allowlistjson) for schema details.
 
 ## Tighten tool and filesystem boundaries
 
 Combine approval gates, network egress rules, and user mapping with per-tool and per-workspace controls:
 
-- **MCP tool allowlists and confirmation:** In `mcp.json`, set `allow_tools` to expose only the tools the agent needs from each MCP server, and list sensitive actions in `confirm` to require operator approval before execution. See [Connect MCP servers](/bound/integrations/mcp-servers/).
+- **MCP tool allowlists and confirmation:** In the `mcp` section of `config/config.json` (or `config/config.js`), set `allow_tools` to expose only the tools the agent needs from each MCP server, and list sensitive actions in `confirm` to require operator approval before execution. See [Connect MCP servers](/bound/integrations/mcp-servers/).
 - **Per-thread terminal sandbox overrides:** In the `boundless` terminal client, shell commands and host file writes stay confined to the working directory and temporary directories by default. Operators can inspect or temporarily loosen confinement for one thread with `/sandbox`, `/sandbox allow <path>`, `/sandbox off`, and `/sandbox on`; the agent cannot change its own confinement. See [Override the sandbox for one thread](/bound/interfaces/boundless/#override-the-sandbox-for-one-thread).
 
 :::danger[Exposing Bound beyond loopback]

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { applySchema, createDatabase } from "@bound/core";
 import type { Hono } from "hono";
-import { createMemoryRoutes } from "../routes/memory";
+import { createMemoryRoutes, GRAPH_VALUE_PREVIEW_CHARS } from "../routes/memory";
 
 describe("GET /api/memory/graph", () => {
 	let db: Database;
@@ -318,6 +318,24 @@ describe("GET /api/memory/graph", () => {
 					relation: "related_to",
 				}),
 			]);
+		});
+	});
+
+	describe("#257: bounded value preview", () => {
+		it("ships at most GRAPH_VALUE_PREVIEW_CHARS of each body as value", async () => {
+			const now = new Date().toISOString();
+			const long = "x".repeat(GRAPH_VALUE_PREVIEW_CHARS * 20);
+			const ins = db.prepare(
+				"INSERT INTO semantic_memory (id, key, value, tier, source, created_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+			);
+			ins.run(randomUUID(), "big:body", long, "default", "agent", now, now);
+			ins.run(randomUUID(), "small:body", "short", "default", "agent", now, now);
+
+			const res = await app.fetch(new Request("http://localhost/graph"));
+			const body = (await res.json()) as { nodes: Array<{ key: string; value: string }> };
+			const big = body.nodes.find((n) => n.key === "big:body");
+			expect(big?.value).toBe(long.slice(0, GRAPH_VALUE_PREVIEW_CHARS));
+			expect(body.nodes.find((n) => n.key === "small:body")?.value).toBe("short");
 		});
 	});
 });

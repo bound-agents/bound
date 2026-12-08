@@ -7,6 +7,9 @@
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	interface McpServerInfo {
 		name?: string;
 		title?: string;
@@ -696,9 +699,9 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={6} title="MCP Servers" subtitle="Cluster tool inventory">
+		<SectionHeader compact={embedded} title="MCP Servers" subtitle="Cluster tool inventory">
 			{#snippet actions()}
 				<TicketTab>
 					{#snippet children()}

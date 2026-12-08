@@ -6,6 +6,9 @@
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	// The persona is a single synced cluster_config row, read live at assembly
 	// time. Saving here propagates to every host and takes effect on the next turn
 	// cluster-wide — no per-host persona.md edits, no reload step.
@@ -131,8 +134,8 @@
 	}
 </script>
 
-<Page>
-	<SectionHeader title="Persona" subtitle="Cluster-wide system voice" number={8}>
+<Page {embedded}>
+	<SectionHeader compact={embedded} title="Persona" subtitle="Cluster-wide system voice">
 		{#snippet actions()}
 			<Btn variant="ghost" disabled={!dirty || saving} onclick={revert}>Revert</Btn>
 			<Btn

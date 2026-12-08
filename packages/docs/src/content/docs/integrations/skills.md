@@ -50,9 +50,12 @@ imported; files in a connected workspace stay local to that client.
 
 ### Import in the web UI
 
-1. Open **Connections > Skills > Import**.
-2. Select the directory that contains the skill's `SKILL.md` file.
-3. Complete the import.
+1. Open **Depot > Skills**.
+2. Select **Create Skill** and switch to **Upload**.
+3. Choose a `.md` file (`SKILL.md` with YAML frontmatter) or a `.zip` archive containing `SKILL.md` and any supporting files.
+4. Complete the import.
+
+To author a skill inline instead of uploading a file, stay on the **Form** tab in the **Create Skill** modal.
 
 ### Import with the CLI
 
@@ -109,11 +112,18 @@ Deactivation stops providing the skill's instructions to that thread while leavi
 skill available for other or later threads. Removing a skill from the catalog for all future
 activation requires deleting it.
 
+## Control skill visibility and MCP Skills
+
+Bound indexes both local skills and **MCP Skills** served by connected MCP servers (shown under a
+server-qualified `<server>/<name>` key). To keep a local or MCP skill installed without offering it
+to the agent, open **Depot > Skills**, expand the skill (or find it in the **MCP Skills** section),
+and select **Hide from agent**. Select **Show to agent** to return it to the agent's skill index.
+
 ## Delete a skill
 
 ### Delete in the web UI
 
-1. Open **Connections > Skills**.
+1. Open **Depot > Skills**.
 2. Select the skill to remove.
 3. Choose **Delete** and confirm the action.
 

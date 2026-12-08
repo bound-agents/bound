@@ -10,6 +10,9 @@
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	let feeds: RssFeedListEntry[] = $state([]);
 	let loading = $state(true);
 	let view = $state<"list" | "create" | "detail">("list");
@@ -212,13 +215,18 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={6} subtitle="Polled feed subscriptions" title="RSS Feeds">
+		<SectionHeader compact={embedded} subtitle="Polled feed subscriptions" title="RSS Feeds">
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
 					{#snippet children()}{feeds.length} active{/snippet}
 				</TicketTab>
+				{#if view === "list"}
+					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
+						{#snippet children()}New Feed{/snippet}
+					</Btn>
+				{/if}
 			{/snippet}
 		</SectionHeader>
 
@@ -235,14 +243,6 @@
 			</div>
 		{:else if view === "list"}
 			<div class="list-view">
-				<div class="list-header">
-					<h2 class="section-title">RSS Feeds · {feeds.length}</h2>
-					<div class="spacer"></div>
-					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
-						{#snippet children()}New Feed{/snippet}
-					</Btn>
-				</div>
-
 				{#if feeds.length === 0}
 					<div class="empty">No RSS feeds configured yet.</div>
 				{:else}
@@ -605,15 +605,6 @@
 		gap: 16px;
 	}
 
-	.list-header {
-		display: flex;
-		align-items: baseline;
-		gap: 16px;
-		margin: 2px 0 12px 0;
-		padding-bottom: 8px;
-		border-bottom: 1px solid var(--rule-soft);
-	}
-
 	.section-title {
 		margin: 0;
 		font-family: var(--font-display);
@@ -621,10 +612,6 @@
 		font-weight: 600;
 		letter-spacing: -0.005em;
 		color: var(--ink);
-	}
-
-	.spacer {
-		flex: 1;
 	}
 
 	.empty {

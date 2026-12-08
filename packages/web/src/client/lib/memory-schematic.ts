@@ -41,6 +41,11 @@ function keySegments(key: string): string[] {
 	return key.split(":").filter((s) => s.length > 0);
 }
 
+function prefixFromSegments(segs: string[], depth: number): string {
+	const take = Math.min(depth, segs.length - 1);
+	return take <= 0 ? ROOT_PREFIX : `${segs.slice(0, take).join(":")}:`;
+}
+
 /**
  * Namespace prefix of `key` at `depth` segments, always ending in ":".
  * The last segment is the entry's own name, so a key never forms a prefix of
@@ -48,9 +53,34 @@ function keySegments(key: string): string[] {
  * `ROOT_PREFIX`.
  */
 export function prefixAt(key: string, depth: number): string {
-	const segs = keySegments(key);
-	const take = Math.min(depth, segs.length - 1);
-	return take <= 0 ? ROOT_PREFIX : `${segs.slice(0, take).join(":")}:`;
+	return prefixFromSegments(keySegments(key), depth);
+}
+
+/**
+ * Memoized `prefixAt` for one `buildSchematic` pass: cluster refinement calls
+ * it for every key on every split attempt, so segments are split once per key
+ * and each `(key, depth)` result is cached.
+ */
+function createPrefixCache(): (key: string, depth: number) => string {
+	const segments = new Map<string, string[]>();
+	const byDepth = new Map<number, Map<string, string>>();
+	return (key, depth) => {
+		let cache = byDepth.get(depth);
+		if (!cache) {
+			cache = new Map();
+			byDepth.set(depth, cache);
+		}
+		const hit = cache.get(key);
+		if (hit !== undefined) return hit;
+		let segs = segments.get(key);
+		if (!segs) {
+			segs = keySegments(key);
+			segments.set(key, segs);
+		}
+		const p = prefixFromSegments(segs, depth);
+		cache.set(key, p);
+		return p;
+	};
 }
 
 interface TierMix {
@@ -96,12 +126,12 @@ interface Group {
 	keys: string[];
 }
 
-function splitGroup(group: Group): Group[] {
+function splitGroup(group: Group, prefixOf: (key: string, depth: number) => string): Group[] {
 	const depth = group.depth + 1;
 	const byPrefix = new Map<string, string[]>();
 	for (const key of group.keys) {
 		// Keys too shallow to refine (or absorbed from the root) stay with the parent.
-		const deeper = prefixAt(key, depth);
+		const deeper = prefixOf(key, depth);
 		const p = deeper.startsWith(group.prefix) && deeper !== ROOT_PREFIX ? deeper : group.prefix;
 		const list = byPrefix.get(p);
 		if (list) list.push(key);
@@ -125,6 +155,7 @@ function labelFor(prefix: string): string {
  */
 export function buildSchematic(nodes: MemoryGraphNode[], edges: MemoryGraphEdge[]): Schematic {
 	const byKey = new Map(nodes.map((n) => [n.key, n] as const));
+	const prefixOf = createPrefixCache();
 	const pinned = nodes
 		.filter((n) => tierOf(n) === "pinned")
 		.sort((a, b) => a.key.localeCompare(b.key));
@@ -132,24 +163,36 @@ export function buildSchematic(nodes: MemoryGraphNode[], edges: MemoryGraphEdge[
 
 	const groupMap = new Map<string, Group>();
 	for (const n of rest) {
-		const prefix = prefixAt(n.key, 1);
+		const prefix = prefixOf(n.key, 1);
 		const g = groupMap.get(prefix);
 		if (g) g.keys.push(n.key);
 		else groupMap.set(prefix, { prefix, depth: 1, keys: [n.key] });
 	}
 
-	// Summary-hub absorption for namespace-less entries.
+	// Summary-hub absorption for namespace-less entries. Neighbours are indexed
+	// once (in edge order, so the first matching edge still wins) instead of
+	// rescanning every edge for every root key.
 	const root = groupMap.get(ROOT_PREFIX);
 	if (root) {
+		const rootKeys = new Set(root.keys);
+		const neighbours = new Map<string, string[]>();
+		const link = (k: string, other: string) => {
+			if (!rootKeys.has(k)) return;
+			const list = neighbours.get(k);
+			if (list) list.push(other);
+			else neighbours.set(k, [other]);
+		};
+		for (const e of edges) {
+			link(e.sourceKey, e.targetKey);
+			if (e.targetKey !== e.sourceKey) link(e.targetKey, e.sourceKey);
+		}
 		const keep: string[] = [];
 		for (const key of root.keys) {
 			let target: string | null = null;
-			for (const e of edges) {
-				const other = e.sourceKey === key ? e.targetKey : e.targetKey === key ? e.sourceKey : null;
-				if (!other) continue;
+			for (const other of neighbours.get(key) ?? []) {
 				const on = byKey.get(other);
 				if (!on || tierOf(on) !== "summary") continue;
-				const p = prefixAt(other, 1);
+				const p = prefixOf(other, 1);
 				if (p !== ROOT_PREFIX && groupMap.has(p)) {
 					target = p;
 					break;
@@ -166,7 +209,7 @@ export function buildSchematic(nodes: MemoryGraphNode[], edges: MemoryGraphEdge[
 	for (let guard = 0; guard < 64 && groups.length < MIN_CLUSTERS; guard++) {
 		const candidates = groups
 			.filter((g) => g.prefix !== ROOT_PREFIX)
-			.map((g) => ({ g, parts: splitGroup(g) }))
+			.map((g) => ({ g, parts: splitGroup(g, prefixOf) }))
 			.filter((c) => c.parts.length > 1)
 			.sort((x, y) => y.g.keys.length - x.g.keys.length);
 		const pick = candidates.find((c) => groups.length - 1 + c.parts.length <= MAX_CLUSTERS);
@@ -336,13 +379,35 @@ export interface EgoGraph {
 	height: number;
 }
 
-function degreeMap(edges: MemoryGraphEdge[]): Map<string, number> {
-	const deg = new Map<string, number>();
+/**
+ * Key, degree, and adjacency lookups over one graph snapshot. Build it once
+ * per graph load and hand it to {@link clusterCenter} / {@link buildEgoGraph}
+ * so focusing a cluster does not rebuild the maps twice.
+ */
+export interface GraphIndex {
+	byKey: Map<string, MemoryGraphNode>;
+	degree: Map<string, number>;
+	/** Neighbours of each live key (self-loops and dangling edges excluded), in edge order. */
+	adjacency: Map<string, Array<{ other: string; relation: string }>>;
+}
+
+export function buildGraphIndex(nodes: MemoryGraphNode[], edges: MemoryGraphEdge[]): GraphIndex {
+	const byKey = new Map(nodes.map((n) => [n.key, n] as const));
+	const degree = new Map<string, number>();
+	const adjacency = new Map<string, Array<{ other: string; relation: string }>>();
+	const push = (k: string, other: string, relation: string) => {
+		const list = adjacency.get(k);
+		if (list) list.push({ other, relation });
+		else adjacency.set(k, [{ other, relation }]);
+	};
 	for (const e of edges) {
-		deg.set(e.sourceKey, (deg.get(e.sourceKey) ?? 0) + 1);
-		deg.set(e.targetKey, (deg.get(e.targetKey) ?? 0) + 1);
+		degree.set(e.sourceKey, (degree.get(e.sourceKey) ?? 0) + 1);
+		degree.set(e.targetKey, (degree.get(e.targetKey) ?? 0) + 1);
+		if (!byKey.has(e.sourceKey) || !byKey.has(e.targetKey) || e.sourceKey === e.targetKey) continue;
+		push(e.sourceKey, e.targetKey, e.relation);
+		push(e.targetKey, e.sourceKey, e.relation);
 	}
-	return deg;
+	return { byKey, degree, adjacency };
 }
 
 /** Best entry point into a cluster: summary tier first, then degree, then key. */
@@ -350,9 +415,9 @@ export function clusterCenter(
 	cluster: Cluster,
 	nodes: MemoryGraphNode[],
 	edges: MemoryGraphEdge[],
+	index: GraphIndex = buildGraphIndex(nodes, edges),
 ): string | null {
-	const deg = degreeMap(edges);
-	const byKey = new Map(nodes.map((n) => [n.key, n] as const));
+	const { byKey, degree: deg } = index;
 	const members = cluster.keys.filter((k) => byKey.has(k));
 	if (members.length === 0) return null;
 	return [...members].sort((a, b) => {
@@ -373,20 +438,9 @@ export function buildEgoGraph(
 	edges: MemoryGraphEdge[],
 	narrow: boolean,
 	fill: string[] = [],
+	index: GraphIndex = buildGraphIndex(nodes, edges),
 ): EgoGraph {
-	const byKey = new Map(nodes.map((n) => [n.key, n] as const));
-	const deg = degreeMap(edges);
-	const adj = new Map<string, Array<{ other: string; relation: string }>>();
-	for (const e of edges) {
-		if (!byKey.has(e.sourceKey) || !byKey.has(e.targetKey) || e.sourceKey === e.targetKey) continue;
-		const push = (k: string, other: string) => {
-			const list = adj.get(k);
-			if (list) list.push({ other, relation: e.relation });
-			else adj.set(k, [{ other, relation: e.relation }]);
-		};
-		push(e.sourceKey, e.targetKey);
-		push(e.targetKey, e.sourceKey);
-	}
+	const { byKey, degree: deg, adjacency: adj } = index;
 	const rank = (k: string) => {
 		const n = byKey.get(k);
 		return n ? TIER_RANK[tierOf(n)] : 9;
@@ -489,19 +543,74 @@ export function buildEgoGraph(
 	};
 }
 
-/** Search hits over key (preferred) then value, capped at `limit`. */
-export function searchNodes(nodes: MemoryGraphNode[], query: string, limit = 8): MemoryGraphNode[] {
+/** Lower-cased search haystacks, built once per graph load rather than per keystroke. */
+export interface SearchEntry {
+	node: MemoryGraphNode;
+	key: string;
+	value: string;
+}
+
+export function buildSearchIndex(nodes: MemoryGraphNode[]): SearchEntry[] {
+	return nodes.map((node) => ({
+		node,
+		key: node.key.toLowerCase(),
+		value: node.value.toLowerCase(),
+	}));
+}
+
+/** Search hits over a prebuilt {@link buildSearchIndex} index. */
+export function searchIndex(index: SearchEntry[], query: string, limit = 8): MemoryGraphNode[] {
 	const q = query.trim().toLowerCase();
 	if (!q) return [];
 	const keyHits: MemoryGraphNode[] = [];
 	const valueHits: MemoryGraphNode[] = [];
-	for (const n of nodes) {
-		if (n.key.toLowerCase().includes(q)) keyHits.push(n);
-		else if (n.value.toLowerCase().includes(q)) valueHits.push(n);
+	for (const e of index) {
+		if (e.key.includes(q)) keyHits.push(e.node);
+		else if (e.value.includes(q)) valueHits.push(e.node);
 	}
 	keyHits.sort((a, b) => a.key.length - b.key.length || a.key.localeCompare(b.key));
 	valueHits.sort((a, b) => a.key.localeCompare(b.key));
 	return [...keyHits, ...valueHits].slice(0, limit);
+}
+
+/** Search hits over key (preferred) then value, capped at `limit`. */
+export function searchNodes(nodes: MemoryGraphNode[], query: string, limit = 8): MemoryGraphNode[] {
+	if (!query.trim()) return [];
+	return searchIndex(buildSearchIndex(nodes), query, limit);
+}
+
+/** What one source thread wrote: pinned keys, per-cluster member counts, and the total. */
+export interface SourceFootprint {
+	pinnedKeys: Set<string>;
+	clusterCounts: Map<string, number>;
+	total: number;
+}
+
+/**
+ * Index every entry by its `source` thread so hovering a thread card is a map
+ * lookup instead of a scan over every node.
+ */
+export function indexBySource(
+	nodes: MemoryGraphNode[],
+	schematic: Pick<Schematic, "clusterOf">,
+): Map<string, SourceFootprint> {
+	const out = new Map<string, SourceFootprint>();
+	for (const n of nodes) {
+		if (!n.source) continue;
+		let fp = out.get(n.source);
+		if (!fp) {
+			fp = { pinnedKeys: new Set(), clusterCounts: new Map(), total: 0 };
+			out.set(n.source, fp);
+		}
+		fp.total++;
+		if (tierOf(n) === "pinned") {
+			fp.pinnedKeys.add(n.key);
+			continue;
+		}
+		const cluster = schematic.clusterOf.get(n.key);
+		if (cluster) fp.clusterCounts.set(cluster, (fp.clusterCounts.get(cluster) ?? 0) + 1);
+	}
+	return out;
 }
 
 /** Truncate a label for SVG text so neighbouring stations never collide. */

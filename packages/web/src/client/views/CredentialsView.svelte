@@ -8,6 +8,9 @@
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	// Write-only surface (R-CS6): the API returns metadata only, and the form
 	// never reads a stored secret back. Secret inputs reset after every submit.
 
@@ -259,9 +262,13 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader title="Credentials" subtitle="Encrypted, replicated secrets (write-only)">
+		<SectionHeader
+			compact={embedded}
+			title="Credentials"
+			subtitle="Encrypted, replicated secrets (write-only)"
+		>
 			{#snippet actions()}
 				<Btn variant="primary" size="sm" onclick={openCreate} disabled={!listing?.vault_ready}>
 					{#snippet children()}Add credential{/snippet}

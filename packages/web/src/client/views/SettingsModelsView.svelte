@@ -23,6 +23,9 @@
 	} from "../lib/model-health";
 	import { buildModelLabels, compareLabels } from "../lib/model-labels";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	// Settings › Models (2026-11-21-model-routing.md §9.3, 2026-11-21-model-catalog.md §9).
 	// A searchable model list beside a detail pane. Routes render as
 	// `provider:model on host`; "Enabled" is the inverse of an operator drain.
@@ -414,10 +417,10 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	<SectionHeader
-		title="Models"
-		number="09"
+		compact={embedded}
+		title={embedded ? "Model routing" : "Models"}
 		subtitle="Route order, availability, and fallback models"
 	/>
 
@@ -814,11 +817,12 @@
 		color: var(--ink-2);
 		font-size: var(--text-sm);
 	}
+	/* Same selection grammar as RoutingRails: vermilion rule on an accent wash. */
 	.model-item.active,
 	.model-item[aria-current="true"] {
-		border-left-color: var(--ink);
-		background: var(--rule-soft);
-		color: var(--ink);
+		border-left-color: var(--accent);
+		background: var(--accent-wash);
+		color: var(--accent-2);
 	}
 	.model-item .count {
 		grid-column: 2;
@@ -867,6 +871,7 @@
 	}
 	.route-row.focused {
 		border-color: var(--accent);
+		background: var(--accent-wash);
 		box-shadow: inset 3px 0 0 var(--accent);
 	}
 	.detail-head h3:focus {

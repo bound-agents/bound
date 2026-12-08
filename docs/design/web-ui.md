@@ -15,11 +15,11 @@ This document describes the frontend of the Bound web application — the Svelte
    - [System Map](#system-map)
    - [LineView (Thread Detail)](#lineview-thread-detail)
    - [Timetable](#timetable)
-   - [Network Status](#network-status)
+   - [Network](#network)
+   - [Interchanges](#interchanges)
    - [Advisories](#advisories)
-   - [Files](#files)
-   - [Skills](#skills)
-   - [Metrics](#metrics)
+   - [Operations](#operations)
+   - [Depot](#depot)
 4. [Rendering Subsystems](#rendering-subsystems)
    - [Markdown Rendering](#markdown-rendering)
    - [MCP Apps Integration](#mcp-apps-integration)
@@ -37,16 +37,16 @@ The Bound web UI follows a Tokyo Metro-inspired design language with a consisten
 
 | Variable | Name | Hex | Thread Index | UI Usage |
 |----------|------|-----|--------------|----------|
-| `--line-0` | Ginza | `#F39700` | 0 | TopBar "System Map", thread/host badges |
-| `--line-1` | Marunouchi | `#E60012` | 1 | TopBar "Timetable", thread/host badges |
-| `--line-2` | Hibiya | `#9CAEB7` | 2 | Thread/host badges |
-| `--line-3` | Tozai | `#009BBF` | 3 | TopBar "Files", thread/host badges |
-| `--line-4` | Chiyoda | `#009944` | 4 | TopBar "Network", thread/host badges |
-| `--line-5` | Yurakucho | `#C1A470` | 5 | Thread/host badges |
-| `--line-6` | Hanzomon | `#8F76D6` | 6 | Tool call groups, thread/host badges |
-| `--line-7` | Namboku | `#00AC9B` | 7 | User messages, send button, thread/host badges |
-| `--line-8` | Fukutoshin | `#9C5E31` | 8 | Thread/host badges |
-| `--line-9` | Oedo | `#B6007A` | 9 | TopBar "Advisories", thread/host badges |
+| `--line-0` | Ginza | `#D9861A` | 0 | Thread/host badges, line indicators |
+| `--line-1` | Marunouchi | `#C8331C` | 1 | Thread/host badges, active rail accent |
+| `--line-2` | Hibiya | `#7D8B93` | 2 | Thread/host badges |
+| `--line-3` | Tozai | `#1E7FA8` | 3 | Thread/host badges |
+| `--line-4` | Chiyoda | `#2E7D47` | 4 | Thread/host badges |
+| `--line-5` | Yurakucho | `#A8885A` | 5 | Thread/host badges |
+| `--line-6` | Hanzomon | `#6B5BB3` | 6 | Tool call groups, thread/host badges |
+| `--line-7` | Namboku | `#0E8E83` | 7 | User messages, send button, thread/host badges |
+| `--line-8` | Fukutoshin | `#8B5E34` | 8 | Thread/host badges |
+| `--line-9` | Oedo | `#9B2A6E` | 9 | Thread/host badges |
 
 **Text Hierarchy** — Three levels of contrast for semantic text roles.
 
@@ -147,7 +147,7 @@ The TopBar carries seven transit-themed tabs. Tabs that group several panels (Ti
 | 02 Timetable | `#/timetable` | `TimetableShell` → `Timetable` (scheduled tasks) |
 | 02 Timetable | `#/timetable/webhooks` | `TimetableShell` → `WebhookView` |
 | 02 Timetable | `#/timetable/rss` | `TimetableShell` → `RssFeedsView` |
-| 02 Timetable | `#/timetable/prechecks` | `TimetableShell` → placeholder for scheduled pre-checks (#491) |
+| 02 Timetable | `#/timetable/prechecks` | `TimetableShell` → `ChecksView` (scheduled pre-checks) |
 | 03 Network | `#/network` | `NetworkShell` → `NetworkStatus` (topology, host cards, sync mesh) |
 | 03 Network | `#/network/models` | `NetworkShell` → `SettingsModelsView` (model routing) |
 | 04 Interchanges | `#/interchanges` | `InterchangesShell` → `McpServersView` |
@@ -175,19 +175,14 @@ Landing view. Split panel: left column (resizable, ~40% width) renders a `Thread
 
 **Thread List:** Each thread is a `MetroCard` row with `LineBadge` (32px, deterministic color from `thread.color`), title (up to two lines), summary line (`--text-sm`, `--text-secondary`, single line with ellipsis), metadata row (relative timestamp, message count, model pill, `StatusChip`), and left accent border in the thread's line color. Sorted by last activity with a visual divider separating "active today" from older threads.
 
-**Memory Station Map (right panel):** Graph visualization where nodes are `semantic_memory` entries and edges are `memory_edges` relations. Nodes styled by tier:
-- `pinned`: 12px, bold ring + filled center, always visible
-- `summary`: 8px, double ring, always visible
-- `default`: 6px, single ring, always visible
-- `detail`: 4px, small filled dot, visible only when parent summary is selected
+**Memory Schematic (`MemoryGraph.svelte` + `MemoryCurator.svelte`):** Bounded two-level schematic (no pannable canvas) over `semantic_memory` and `memory_edges`:
 
-Node colors derive from the thread that created the memory (via `source` provenance → thread lookup → line color). Memories from multiple threads get split/gradient markers. Edges use dashed lines for `summarizes` relations. Layout is hierarchical (three horizontal bands: pinned at top, summary in middle, default/detail at bottom) with nodes ordered by `modified_at` descending (most recent on left), minimum 60px horizontal spacing.
+- **Macro level:** Pinned entries render along a labeled trunk showing the pinned budget (`meta`), while non-pinned entries group into namespace cluster stations joined by bundled interchange lines. Hovering a thread on the System Map highlights the pinned entries and clusters it wrote.
+- **Micro level:** Clicking a cluster or searching for an entry enters a 1–2 hop ego-graph around one entry, paired with the integrated `MemoryCurator` Markdown viewer and editor below (edit value, pin/unpin, retier, add/remove typed edges, prune by prefix, or navigate to the source thread).
 
-**Context companion behavior:** When no thread is selected, full graph visible (pinned + summary tiers only, detail nodes hidden). When a thread is selected, memories from that thread at full opacity, everything else dimmed to ~20%, detail nodes connected to highlighted summaries expand into view (smooth 200ms transition). Hover on node shows tooltip (memory key, value preview ~100 chars, tier badge, source thread name, modified date). Click on node shows detail popover.
+**Data source:** `GET /api/memory/graph` returns `{ nodes: Array<{ key, value, tier, source, sourceThreadTitle, lineIndex, modifiedAt }>, edges: Array<{ sourceKey, targetKey, relation, modifiedAt }> }`; `GET /api/memory/meta` supplies pinned budget metadata.
 
-**Data source:** `GET /api/memory/graph` returns `{ nodes: Array<{ key, value, tier, source, sourceThreadTitle, lineIndex, modifiedAt }>, edges: Array<{ sourceKey, targetKey, relation, modifiedAt }> }`.
-
-**Responsive:** At viewport widths below 900px, Memory Station Map collapses to a toggle button in the `SectionHeader`; tapping shows map as full-width overlay above thread list (slide-down animation), thread list becomes full-width single-column.
+**Responsive:** At narrow viewports (`<= 640px`), the macro layout reflows vertically; below 900px the Memory Schematic collapses to a toggle button in the `SectionHeader`.
 
 ### LineView (Thread Detail)
 
@@ -209,29 +204,31 @@ Per-thread conversation view. Vertical flex column with width constraint (`max-w
 
 **Interchange rail visualization:** When context debug shows cross-thread sources, horizontal branch lines extend from the vertical rail at message positions corresponding to turns with cross-thread context. Each branch is colored in the source thread's color and terminates in a station marker with the source thread's letter code. Branch lines appear only when `ContextDebugInfo.crossThreadSources` is present for the turn.
 
-**Input area:** File-attachment control (uploads via `POST /api/files/upload`, returns file ID as pending attachment), `<textarea>`, emerald send button (`--line-7`). Same max-width as messages.
+**Yard execution panel (`YardExecutionPanel.svelte`):** Inline panel for Yard runs combining a live series-parallel SVG schematic (`layoutYardSchematic`, reflowing parallel branches vertically below 640px) with an expandable stage timeline and untruncated step inspector (`formatYardInspectorValue`). Clicking any node in the schematic focuses and expands its step in the inspector below, showing full arguments, prompts, results, timing, and direct `open line` links for `aux` threads.
+
+**MCP elicitation cards (`McpElicitationCard.svelte`):** Rendered inline in `MessageList` when an MCP server requests structured form input or an out-of-band URL action, letting the operator submit, decline, or cancel the request.
+
+**Input area:** File-attachment control (uploads via `POST /api/files/upload`, returns file ID as pending attachment; supports images, audio, and MP4/WebM/QuickTime/Ogg video up to 50 MB), `<textarea>`, emerald send button (`--line-7`). Same max-width as messages.
 
 **Data flow:** On mount, calls `api.getThread(threadId)`, `api.listMessages(threadId)`, `connectWebSocket()`, `subscribeToThread(threadId)`. Two polling timers: 5s poll on `api.listMessages` (belt-and-braces over WebSocket), 2s poll on `/api/threads/:id/status` to drive the active/idle/"thinking"/"using tool" indicator and Cancel button.
 
 ### Timetable
 
-Scheduled task management view. Vertical layout with departure board strip at top, main `DataTable` below, filter chips, and inline row expansion for task detail.
+Grouped under `TimetableShell` (`#/timetable`, `#/timetable/webhooks`, `#/timetable/rss`, `#/timetable/prechecks`) with a `SubNavStrip` and a shared **Signal Flow** schematic (`SignalFlow.svelte` + `lib/signal-flow.ts`) at the top. The Signal Flow schematic summarizes active and paused counts across cron tasks, webhooks, RSS feeds, connectors, and scheduled pre-checks, marks recent triggers, and switches sections on click.
 
-**Departure board strip:** Compact dark inset panel (`--bg-primary` background on `--bg-secondary` page, max-height ~120px) showing next 3-5 scheduled tasks as single lines: `LineBadge` (compact 20px) · task name · countdown to next run · ON TIME | DELAYED | OVERDUE. Body type with tabular figures (`.tnum`) for the countdown, slight letter-spacing.
+**Tasks (`Timetable.svelte`):** Vertical layout with departure board strip (`DepartureBoard.svelte`) at top, status filter chips (`TicketTab` / `StatusChip`: Pending, Running, Failed, Cancelled), and expandable task rows.
 
-**Main table (`DataTable`):** Columns: Status (`StatusChip`), Name (human-readable from payload), Type (colored pill: cron/deferred/event/heartbeat), Schedule (human-readable: `every 15m`, `hourly`, `one-time`), Next Run (relative countdown or absolute date), Last Run (relative time), Duration (how long last run took), Host (host name from `hosts.host_name`), Actions (Cancel button if applicable, error badge if failed).
+**Departure board strip:** Compact inset panel showing the next upcoming scheduled tasks with `LineBadge` (compact 20px), task name, countdown to next run (tabular figures `.tnum`), and status (`ON TIME | DELAYED | OVERDUE`).
 
-**Default sort:** Primary by status weight (Running > Failed > Pending > Cancelled > Completed), secondary by `next_run` ascending. Visual divider between active tasks (running/failed/pending) and inactive tasks (cancelled/completed) with muted "INACTIVE" group label.
-
-**Row expansion:** Click a row to reveal full details: payload JSON, execution history, consecutive failures, and the associated thread link. Task details render inline in the list; there is no standalone task-detail route.
-
-**Filtering:** Quick-filter chips above table for status (Pending, Running, Failed, Cancelled) alongside "All Services" dropdown.
+**Task list and row expansion:** Default sort by status weight (Running > Failed > Pending > Cancelled > Completed), secondary by `next_run` ascending, with a divider separating active and inactive tasks. Clicking a task row expands inline details: payload JSON, schedule, run count, consecutive failures, `--no-history` toggle, cancel action with inline confirmation, and a link to the associated thread.
 
 **Data source:** `GET /api/tasks` (optionally `?status=` filter), polled every 5s. Response enriched with `displayName`, `schedule`, `lastDurationMs`, `hostName`.
 
-### Network Status
+### Network
 
-Distributed cluster health view. Topology diagram at top (~150px tall), followed by host cards grid, then Sync Mesh `DataTable`.
+Grouped under `NetworkShell` (`#/network` → `NetworkStatus`, `#/network/models` → `SettingsModelsView`).
+
+**Topology (`NetworkStatus.svelte`):** Distributed cluster health view. Topology diagram at top (~150px tall), followed by host cards grid, then Sync Mesh `DataTable`.
 
 **Topology diagram (signature element):** Compact transit-line schematic. Hub node rendered as large "interchange" station (double circle) in center, spoke nodes on branches with their `LineBadge`. Connection lines colored by sync health: green (healthy), orange (degraded), red (unreachable), grey (no sync data). Static layout.
 
@@ -241,7 +238,13 @@ Distributed cluster health view. Topology diagram at top (~150px tall), followed
 
 **Sync Mesh table (`DataTable`):** Columns: Peer (host name), Sent (HLC timestamp), Received (HLC timestamp), Last Sync (relative time), PSK (on/off/unknown), Errors (count with color coding: 0 = green, >0 = orange/red).
 
+**Model routing (`SettingsModelsView.svelte`):** Renders the `RoutingRails` schematic (`RoutingRails.svelte` + `lib/routing-rails.ts`) above a searchable logical-model list with route reordering, **Enabled** drain toggles, refusal fallback policy controls, **Roles & aliases**, and the `OAuthProvidersPanel` for cluster-wide `github-copilot` and `chatgpt-oauth` sign-in.
+
 **Data source:** `GET /api/status/network` polled every 10s, returns `{ hosts: Array<{ site_id, host_name, online_at, version, models, mcp_tools, ... }>, sync_state: Array<{ peer, sent_at, received_at, last_sync, errors }>, hub, local_site_id }`.
+
+### Interchanges
+
+Grouped under `InterchangesShell` (`#/interchanges` → `McpServersView`, `#/interchanges/connectors` → `ConnectorBindingsView`, `#/interchanges/credentials` → `CredentialsView`) with a three-zone **Boundary & Vault** schematic (`BoundarySchematic.svelte`) that switches sections on click. Covers host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers (with per-tool switches and OAuth consent), platform connector bindings, and write-only replicated credential vault controls.
 
 ### Advisories
 
@@ -263,7 +266,52 @@ Structured recommendation management view. Advisories listed with severity bandi
 
 **Data source:** `GET /api/advisories` (optionally `?status=` filter), polled every 10s.
 
-### Files
+### Operations
+
+Observability dashboard (`MetricsView.svelte`, `#/operations`). Single-scroll layout with three metric sections (Tokens, Relay, Context) stacking vertically below a shared `DateRangeBar`. Charts built on LayerCake (headless SVG).
+
+**Date range selector (`DateRangeBar.svelte`):** Preset buttons (24h/7d/30d/All) + custom date inputs. Range changes trigger re-fetch with 300ms debounce. Preset buttons switch range; custom date inputs allow arbitrary selection. Future end-date clamps to current time.
+
+**Token usage section:** `MetroCard` row showing total tokens, total cost, turn count for selected range. Horizontal stacked bar chart (in/out per model, sorted descending by total). Cost timeline (area/line chart of cost over time, hourly buckets ≤48h, daily otherwise).
+
+**Relay performance section:** `MetroCard` row showing success rate (color-coded), relay RPC latency (avg + P95 over non-streaming kinds, excluding `stream_chunk`/`stream_end` flushes), expired count. Latency bar chart (avg + P95 per host over the same non-streaming samples, color-coded by health threshold). A per-kind `DataTable` (`relay.byKind`) lists cycles, samples, avg, P95, and failures for each `kind`, labelling streaming kinds as cumulative LLM generation time rather than relay latency. `DataTable` (50 most recent cycles, sortable columns, failure row accents).
+
+**Context assembly section:** `MetroCard` row showing cache hit rate, budget pressure count, avg truncation. Cache hit timeline (line chart of cache hit % over time). Compact sparklines (pressure frequency, context utilization trends).
+
+**Data source:** Single API endpoint `GET /api/metrics?from=<ISO>&to=<ISO>` returns `MetricsResponse { tokens: { byModel, timeline, totals }, relay: { byHost, recentCycles, totals }, context: { totals, timeline } }`. Response includes bucketing logic (hourly ≤48h, daily >48h). Polled every 30s when range includes "now".
+
+**Key metric definitions:**
+- **Cache hit rate:** Percentage of tokens served from prompt cache rather than re-processed. Formula: `cache_read / (cache_read + tokens_in)`. The dashboard displays the hit rate of the most recent turn in the range with `tokens_cache_read + tokens_in > 0` (not a window-averaged ratio), surfacing "is caching effective right now."
+- **Budget pressure:** Occurs when assembled context approaches model's max token limit, triggering truncation or enrichment reduction.
+- **Success rate:** `success_count / (success_count + failure_count + expired_count)` for relay cycles.
+
+### Depot
+
+Grouped under `DepotShell` (`#/depot` → `PersonaView`, `#/depot/skills` → `SkillsView`, `#/depot/memory` → `MemoryView`, `#/depot/files` → `FilesView`).
+
+#### Persona (`PersonaView.svelte`)
+
+Cluster-wide **Main-agent name** input and Markdown editor for the shared persona (`cluster_config`).
+
+#### Skills (`SkillsView.svelte`)
+
+Browser-based skill management interface covering both local skills and **MCP Skills** served by connected MCP servers.
+
+**Local skills list (`DataTable`):** Columns: Name, Description, Last Activated (relative time). Expandable row detail shows agent index visibility (`Visible` / `Hidden by operator`), `allowed_tools`, `compatibility`, `activation_count`, `content_hash`, rendered SKILL.md content, supporting files, and action buttons (**Edit**, **Show to agent** / **Hide from agent**, and **Delete** with inline confirmation). There is no retire/reactivate flow; deletion is the single removal path.
+
+**MCP Skills list:** Displays connected MCP-served skills (`<server>/<name>`, activation mode, activated state, description) with a per-skill **Show to agent** / **Hide from agent** toggle controlling whether the skill appears in the agent's skill index.
+
+**Create modal (`SkillCreateModal.svelte`):** Mode toggle: "Form" / "Upload". Form mode: name input (validated `/^[a-z0-9]+(-[a-z0-9]+)*$/`), description textarea, body editor (markdown), expandable Advanced section (`allowed_tools`, `compatibility`). Upload mode: file input accepts a single `.md` file or `.zip` archive.
+
+**Data sources:** `GET /api/skills` and `GET /api/mcp-skills` polled every 5s. `GET /api/skills/:id` fetches individual skill (metadata + content + file list). `POST /api/skills` creates (multipart or JSON body). `PUT /api/skills/:id/enabled` (or `setSkillEnabled(key, enabled)`) toggles index visibility for local and MCP skills. `DELETE /api/skills/:id` soft-deletes the skill row and its files and files an advisory for any task referencing it.
+
+**Content rendering:** SKILL.md rendered as formatted markdown using shared `renderMarkdown()` pipeline (Shiki syntax highlighting, DOMPurify sanitization, Mermaid action).
+
+#### Memory (`MemoryView.svelte`)
+
+Full curation interface with pinned-entry budget indicator, text/prefix/tier/namespace filters, entry creation, prefix bulk-forgetting, and the `MemoryCurator` detail editor.
+
+#### Files (`FilesView.svelte`)
 
 Browser-based file explorer with stable two-panel layout. Fixed-width tree sidebar (~260px, left) for hierarchical navigation, flexible content area (right) with breadcrumb navigation and flat directory listing. Type-aware file preview modal.
 
@@ -288,39 +336,6 @@ Modal closes via close button, Escape key, or backdrop click. Focus trap active 
 **Data flow:** `FilesView.svelte` holds state in Svelte 5 runes: `$state` for `files`, `selectedPath`, `selectedFile`, `expandedPaths`; `$derived` for `fileTree`, `currentDirectoryContents`, `breadcrumbSegments`. Content area reacts to `selectedPath` changes. Modal opens when `selectedFile` is set, fetches full content via `GET /api/files/*`, renders by type, revokes blob URLs on close.
 
 **Real-time updates:** Existing `file_update` WebSocket event triggers full file list reload. If modal is open, previewed file's `modified_at` is compared to detect changes and re-fetch content.
-
-### Skills
-
-Browser-based skill management interface. List view with `DataTable`, expandable rows showing skill detail and rendered markdown content, actions (retire, re-activate), and create modal with dual modes (form, upload).
-
-**Skills list (`DataTable`):** Columns: Name, Status (`StatusChip`: active = green, retired = gray), Description, Last Activated (relative time). Status filter toggles between all/active/retired views. Expandable row detail shows: `allowed_tools`, `compatibility`, `activation_count`, `content_hash`, rendered SKILL.md content.
-
-**Create modal (`SkillCreateModal.svelte`):** Mode toggle: "Form" / "Upload". Form mode: name input (validated `/^[a-z0-9]+(-[a-z0-9]+)*$/`), description textarea, body editor (markdown), expandable Advanced section (`allowed_tools`, `compatibility`). Upload mode: file input accepts single `.md` file or `.zip` archive. Client-side validation provides immediate feedback; server errors display in modal.
-
-**Actions:** Retire action (with optional reason), re-activate action.
-
-**Data sources:** `GET /api/skills` (optionally `?status=active|retired`) polled every 5s. `GET /api/skills/:id` fetches individual skill (metadata + content + file list). `POST /api/skills` creates (multipart or JSON body). `DELETE /api/skills/:id` deletes a skill (any status): soft-deletes the row and its files and files an advisory for any task referencing it. `POST /api/skills/:id/activate` re-activates a retired skill.
-
-**Content rendering:** SKILL.md rendered as formatted markdown using shared `renderMarkdown()` pipeline (Shiki syntax highlighting, DOMPurify sanitization). Rendered inline in expanded row via dynamic import + `{@html}`, with `:global(.md-content)` CSS rules.
-
-### Metrics
-
-Observability dashboard. Single-scroll layout with three metric sections (Tokens, Relay, Context) stacking vertically below a shared `DateRangeBar`. Charts built on LayerCake (headless SVG).
-
-**Date range selector (`DateRangeBar.svelte`):** Preset buttons (24h/7d/30d/All) + custom date inputs. Range changes trigger re-fetch with 300ms debounce. Preset buttons switch range; custom date inputs allow arbitrary selection. Future end-date clamps to current time.
-
-**Token usage section:** `MetroCard` row showing total tokens, total cost, turn count for selected range. Horizontal stacked bar chart (in/out per model, sorted descending by total). Cost timeline (area/line chart of cost over time, hourly buckets ≤48h, daily otherwise).
-
-**Relay performance section:** `MetroCard` row showing success rate (color-coded), relay RPC latency (avg + P95 over non-streaming kinds, excluding `stream_chunk`/`stream_end` flushes), expired count. Latency bar chart (avg + P95 per host over the same non-streaming samples, color-coded by health threshold). A per-kind `DataTable` (`relay.byKind`) lists cycles, samples, avg, P95, and failures for each `kind`, labelling streaming kinds as cumulative LLM generation time rather than relay latency. `DataTable` (50 most recent cycles, sortable columns, failure row accents).
-
-**Context assembly section:** `MetroCard` row showing cache hit rate, budget pressure count, avg truncation. Cache hit timeline (line chart of cache hit % over time). Compact sparklines (pressure frequency, context utilization trends).
-
-**Data source:** Single API endpoint `GET /api/metrics?from=<ISO>&to=<ISO>` returns `MetricsResponse { tokens: { byModel, timeline, totals }, relay: { byHost, recentCycles, totals }, context: { totals, timeline } }`. Response includes bucketing logic (hourly ≤48h, daily >48h). Polled every 30s when range includes "now".
-
-**Key metric definitions:**
-- **Cache hit rate:** Percentage of tokens served from prompt cache rather than re-processed. Formula: `cache_read / (cache_read + tokens_in)`. The dashboard displays the hit rate of the most recent turn in the range with `tokens_cache_read + tokens_in > 0` (not a window-averaged ratio), surfacing "is caching effective right now."
-- **Budget pressure:** Occurs when assembled context approaches model's max token limit, triggering truncation or enrichment reduction.
-- **Success rate:** `success_count / (success_count + failure_count + expired_count)` for relay cycles.
 
 ---
 

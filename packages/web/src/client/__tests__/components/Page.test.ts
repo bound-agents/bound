@@ -38,6 +38,13 @@ describe("Page", () => {
 		expect(inner.getAttribute("style")).toContain("--page-pad: 10px");
 	});
 
+	it("uses tighter padding when embedded under a tab shell", async () => {
+		const { target } = await mountPage({ children: body(), embedded: true });
+		expect(target.querySelector(".page")?.classList.contains("embedded")).toBe(true);
+		const inner = target.querySelector(".page-inner") as HTMLElement;
+		expect(inner.getAttribute("style")).toContain("--page-pad: 16px 36px 28px");
+	});
+
 	it("renders children directly without an inner container when flush", async () => {
 		const { target } = await mountPage({ children: body(), flush: true });
 		expect(target.querySelector(".page-inner")).toBeNull();

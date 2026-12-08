@@ -494,4 +494,71 @@ describe("SystemMap", () => {
 		await dom.fire(card as Element, "mouseleave");
 		expect(target.querySelector(".hover-callout")).toBeNull();
 	});
+
+	it("unsubscribes every thread it subscribed to when the view unmounts", async () => {
+		stubWs();
+		track(spyOn(client, "on").mockImplementation(() => {}));
+		track(spyOn(client, "off").mockImplementation(() => {}));
+		const unsubscribe = spyOn(client, "unsubscribe").mockImplementation(() => {});
+		track(unsubscribe);
+		track(
+			spyOn(client, "listThreadsPage").mockResolvedValue({
+				threads: [thread("a"), thread("b")] as never,
+				total: 2,
+			}),
+		);
+
+		const handle = await mountMap();
+		handle.unmount();
+		await dom.settle();
+
+		expect(unsubscribe.mock.calls.map((c) => c[0]).sort()).toEqual(["a", "b"]);
+	});
+
+	it("skips rebuilding the directory when a poll returns an unchanged page 1", async () => {
+		stubWs();
+		let statusHandler: ((d: unknown) => void) | undefined;
+		track(
+			spyOn(client, "on").mockImplementation((event: string, handler: (d: unknown) => void) => {
+				if (event === "thread:status") statusHandler = handler;
+			}),
+		);
+		track(spyOn(client, "off").mockImplementation(() => {}));
+		const subscribe = spyOn(client, "subscribe").mockImplementation(() => {});
+		track(subscribe);
+		const listSpy = track(
+			spyOn(client, "listThreadsPage").mockResolvedValue({
+				threads: [thread("a"), thread("b")] as never,
+				total: 2,
+			}),
+		);
+		let pollFn: (() => void) | undefined;
+		const realSetInterval = globalThis.setInterval;
+		track(
+			spyOn(globalThis, "setInterval").mockImplementation(((fn: () => void, ms?: number) => {
+				if (ms === 15000) {
+					pollFn = fn;
+					return 0 as unknown as ReturnType<typeof setInterval>;
+				}
+				return realSetInterval(fn, ms);
+			}) as typeof setInterval),
+		);
+
+		const { target } = await mountMap();
+		const cardBefore = target.querySelector(".thread-card");
+		// A WS event flips a to live; the unchanged REST page still says idle, and
+		// the REST flag stays authoritative (#42), so the poll reapplies it.
+		statusHandler?.({ thread_id: "a", active: true });
+		await dom.settle();
+		expect(target.textContent).toContain("Live");
+
+		pollFn?.();
+		await dom.settle();
+
+		expect(listSpy).toHaveBeenCalledTimes(2);
+		// Same DOM node: the list was not rebuilt from a fresh map.
+		expect(target.querySelector(".thread-card")).toBe(cardBefore);
+		expect(target.textContent).not.toContain("Live");
+		expect(target.textContent).toContain("Thread a");
+	});
 });

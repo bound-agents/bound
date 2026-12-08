@@ -26,13 +26,13 @@
 	<SubNavStrip label="Depot sections" items={SECTIONS} active={section} />
 	<div class="tab-content">
 		{#if section === "skills"}
-			<SkillsView />
+			<SkillsView embedded />
 		{:else if section === "memory"}
-			<MemoryView />
+			<MemoryView embedded />
 		{:else if section === "files"}
-			<FilesView />
+			<FilesView embedded />
 		{:else}
-			<PersonaView />
+			<PersonaView embedded />
 		{/if}
 	</div>
 </div>

@@ -62,7 +62,6 @@
 
 <div class="topology">
 	<div class="compass-bar">
-		<div class="kicker">Cluster Topology</div>
 		<div class="legend">
 			<span class="leg-item">
 				<span class="leg-sq" style="background: var(--ok)"></span>
@@ -214,18 +213,10 @@
 	.compass-bar {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
+		justify-content: flex-end;
 		margin-bottom: 10px;
 		padding-bottom: 10px;
 		border-bottom: 1px solid var(--rule-soft);
-	}
-
-	.kicker {
-		font-size: 11px;
-		font-weight: 600;
-		letter-spacing: 0.16em;
-		text-transform: uppercase;
-		color: var(--ink-3);
 	}
 
 	.legend {
@@ -253,6 +244,9 @@
 	.topology-svg {
 		display: block;
 		width: 100%;
-		height: 340px;
+		height: auto;
+		/* Scale with the viewBox (1100×380) so narrow screens get no dead band. */
+		aspect-ratio: 1100 / 380;
+		max-height: 380px;
 	}
 </style>

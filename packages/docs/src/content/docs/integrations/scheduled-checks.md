@@ -60,13 +60,13 @@ An `on_change` check records its first run's standard output as the initial base
 
 ## Sandbox boundary and limits
 
-Scheduled pre-check commands run inside Bound's isolated Linux guest over the agent virtual filesystem, with no access to the host disk. Configured MCP server commands are available on `PATH`, and MCP resources are mounted read-only at `/mcp`. Outbound network access follows the sandbox setting in [`network.json`](/bound/reference/configuration/#networkjs--networkjson).
+Scheduled pre-check commands run inside Bound's isolated Linux guest over the agent virtual filesystem, with no access to the host disk. Configured MCP server commands are available on `PATH`, and MCP resources are mounted read-only at `/mcp`. Outbound network access follows the sandbox setting in the [`network` section of `config.js` / `config.json`](/bound/reference/configuration/#networkjs--networkjson).
 
 Each run enforces a 60-second default timeout (up to 600 seconds) and caps captured `stdout` and `stderr` at 16 KB per stream. Read [Agent virtual filesystem and Linux executor](/bound/concepts/security-boundaries/#agent-virtual-filesystem-and-linux-executor) for details on the guest environment.
 
 ## Manage checks in the web UI
 
-Open **Timetable → Pre-checks** to create, inspect, test-run, pause, resume, or delete checks. **Test run** performs a dry run and shows the exit code, captured output, and whether the check would fire. A paused check keeps its schedule and baseline but does not run until you resume it; a test run still works while it is paused.
+Open **Timetable > Pre-checks** to create, inspect, test-run, pause, resume, or delete checks. **Test run** performs a dry run and shows the exit code, captured output, and whether the check would fire. A paused check keeps its schedule and baseline and stops running until resumed; a test run still works while it is paused.
 
 The **Signal Flow** schematic above every Timetable section counts active and paused event drivers (cron tasks, webhooks, RSS feeds, connectors, and pre-checks) and marks recent triggers. Select a node to open its table.
 

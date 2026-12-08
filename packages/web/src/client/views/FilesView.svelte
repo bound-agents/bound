@@ -15,6 +15,9 @@
 		findNodeByPath,
 	} from "../lib/file-tree";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	let tree: FileTreeNode[] = $state([]);
 	let loading = $state(true);
 	let error = $state<string | null>(null);
@@ -132,9 +135,9 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={5} subtitle="Agent Workspace" title="Files">
+		<SectionHeader compact={embedded} subtitle="Agent Workspace" title="Files">
 			{#snippet actions()}
 				<TicketTab>
 					{#snippet children()}

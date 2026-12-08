@@ -26,9 +26,9 @@
 	<SubNavStrip label="Network sections" items={SECTIONS} active={section} />
 	<div class="tab-content">
 		{#if section === "models"}
-			<SettingsModelsView />
+			<SettingsModelsView embedded />
 		{:else}
-			<NetworkStatus />
+			<NetworkStatus embedded />
 		{/if}
 	</div>
 </div>

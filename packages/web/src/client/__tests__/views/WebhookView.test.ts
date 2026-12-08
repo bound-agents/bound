@@ -81,7 +81,7 @@ describe("WebhookView — list", () => {
 
 		expect(target.textContent).toContain("github-push");
 		expect(target.textContent).toContain("stripe-hook");
-		expect(target.textContent).toContain("Webhooks · 2");
+		expect(target.textContent).toContain("2 active");
 		expect(target.textContent).toContain("2 active");
 		// Date column formatted, not raw ISO.
 		expect(target.textContent).not.toContain("2026-01-02T00:00:00.000Z");
@@ -98,7 +98,7 @@ describe("WebhookView — list", () => {
 		const { target, unmount } = await dom.mount(WebhookView);
 		await dom.settle();
 		expect(target.textContent).toContain("No webhooks configured yet.");
-		expect(target.textContent).toContain("Webhooks · 0");
+		expect(target.textContent).toContain("0 active");
 		unmount();
 	});
 
@@ -257,7 +257,7 @@ describe("WebhookView — create", () => {
 			(b) => b.textContent?.trim() === "Cancel",
 		);
 		await dom.fire(cancel, "click");
-		expect(target.textContent).toContain("Webhooks · 1");
+		expect(target.textContent).toContain("1 active");
 		unmount();
 	});
 });
@@ -362,7 +362,7 @@ describe("WebhookView — detail", () => {
 			b.textContent?.includes("Back"),
 		);
 		await dom.fire(back, "click");
-		expect(target.textContent).toContain("Webhooks · 1");
+		expect(target.textContent).toContain("1 active");
 		unmount();
 	});
 });

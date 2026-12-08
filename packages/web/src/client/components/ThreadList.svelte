@@ -141,12 +141,25 @@
 	// 5 cards ahead, so the fetch starts before the user sees the bottom edge.
 	const LOAD_MORE_THRESHOLD_PX = 800;
 
+	// Newest first by `(last_message_at, id)`, the same order the directory API
+	// pages in. ISO-8601 timestamps sort lexicographically, so no Date parsing;
+	// input that already arrives in this order (SystemMap) is used as-is.
+	function newestFirst(a: ThreadListEntry, b: ThreadListEntry): number {
+		if (a.last_message_at !== b.last_message_at) {
+			return a.last_message_at < b.last_message_at ? 1 : -1;
+		}
+		return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+	}
+
+	function sortedNewestFirst(list: ThreadListEntry[]): ThreadListEntry[] {
+		for (let i = 1; i < list.length; i++) {
+			if (newestFirst(list[i - 1], list[i]) > 0) return [...list].sort(newestFirst);
+		}
+		return list;
+	}
+
 	const items = $derived.by<Item[]>(() => {
-		const sorted = [...threads].sort((a, b) => {
-			const aTime = new Date(a.last_message_at).getTime();
-			const bTime = new Date(b.last_message_at).getTime();
-			return bTime - aTime;
-		});
+		const sorted = sortedNewestFirst(threads);
 
 		const today: ThreadListEntry[] = [];
 		const older: ThreadListEntry[] = [];

@@ -11,6 +11,9 @@
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	let webhooks: WebhookListEntry[] = $state([]);
 	let loading = $state(true);
 	let view = $state<"list" | "create" | "detail">("list");
@@ -316,13 +319,30 @@
 	}
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={6} subtitle="Automated messaging endpoints" title="Webhooks">
+		<SectionHeader compact={embedded} subtitle="Automated messaging endpoints" title="Webhooks">
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
 					{#snippet children()}{webhooks.length} active{/snippet}
 				</TicketTab>
+				{#if view === "list"}
+					<label
+						class="unauth-toggle"
+						title="Allow creating and receiving unsigned ('none') webhooks cluster-wide."
+					>
+						<input
+							type="checkbox"
+							checked={allowUnauthenticated}
+							disabled={switchBusy}
+							onchange={(e) => handleToggleUnauthenticated(e.currentTarget.checked)}
+						/>
+						Allow unauthenticated webhooks
+					</label>
+					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
+						{#snippet children()}New Webhook{/snippet}
+					</Btn>
+				{/if}
 			{/snippet}
 		</SectionHeader>
 
@@ -339,26 +359,6 @@
 			</div>
 		{:else if view === "list"}
 			<div class="list-view">
-				<div class="list-header">
-					<h2 class="section-title">Webhooks · {webhooks.length}</h2>
-					<div class="spacer"></div>
-					<label
-						class="unauth-toggle"
-						title="Allow creating and receiving unsigned ('none') webhooks cluster-wide."
-					>
-						<input
-							type="checkbox"
-							checked={allowUnauthenticated}
-							disabled={switchBusy}
-							onchange={(e) => handleToggleUnauthenticated(e.currentTarget.checked)}
-						/>
-						Allow unauthenticated webhooks
-					</label>
-					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
-						{#snippet children()}New Webhook{/snippet}
-					</Btn>
-				</div>
-
 				{#if webhooks.length === 0}
 					<div class="empty">No webhooks configured yet.</div>
 				{:else}
@@ -737,15 +737,6 @@
 		gap: 16px;
 	}
 
-	.list-header {
-		display: flex;
-		align-items: baseline;
-		gap: 16px;
-		margin: 2px 0 12px 0;
-		padding-bottom: 8px;
-		border-bottom: 1px solid var(--rule-soft);
-	}
-
 	.unauth-toggle {
 		display: inline-flex;
 		align-items: center;
@@ -763,10 +754,6 @@
 		font-weight: 600;
 		letter-spacing: -0.005em;
 		color: var(--ink);
-	}
-
-	.spacer {
-		flex: 1;
 	}
 
 	.empty {

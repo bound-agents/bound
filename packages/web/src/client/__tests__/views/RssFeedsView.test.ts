@@ -79,7 +79,7 @@ describe("RssFeedsView — list", () => {
 
 		expect(target.textContent).toContain("hn-frontpage");
 		expect(target.textContent).toContain("weekly");
-		expect(target.textContent).toContain("RSS Feeds · 2");
+		expect(target.textContent).toContain("2 active");
 		expect(target.textContent).toContain("2 active");
 		// 900s → "15m", 3600s → "1h".
 		expect(target.textContent).toContain("15m");
@@ -104,7 +104,7 @@ describe("RssFeedsView — list", () => {
 		const { target, unmount } = await dom.mount(RssFeedsView);
 		await dom.settle();
 		expect(target.textContent).toContain("No RSS feeds configured yet.");
-		expect(target.textContent).toContain("RSS Feeds · 0");
+		expect(target.textContent).toContain("0 active");
 		unmount();
 	});
 
@@ -189,7 +189,7 @@ describe("RssFeedsView — create", () => {
 		expect(body.url).toBe("https://example.com/feed.xml");
 		expect(body.poll_interval_seconds).toBe(900);
 		// Back on the list, showing the newly created feed.
-		expect(target.textContent).toContain("RSS Feeds · 1");
+		expect(target.textContent).toContain("1 active");
 		expect(target.textContent).toContain("my-feed");
 		unmount();
 	});
@@ -228,7 +228,7 @@ describe("RssFeedsView — create", () => {
 		await enterCreate(target);
 		const cancel = findButton(target, (b) => b.textContent?.trim() === "Cancel");
 		await dom.fire(cancel, "click");
-		expect(target.textContent).toContain("RSS Feeds · 1");
+		expect(target.textContent).toContain("1 active");
 		unmount();
 	});
 });
@@ -341,7 +341,7 @@ describe("RssFeedsView — detail", () => {
 			b.textContent?.includes("Back"),
 		);
 		await dom.fire(back, "click");
-		expect(target.textContent).toContain("RSS Feeds · 1");
+		expect(target.textContent).toContain("1 active");
 		unmount();
 	});
 });

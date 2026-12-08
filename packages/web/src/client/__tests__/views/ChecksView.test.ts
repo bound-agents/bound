@@ -69,7 +69,7 @@ describe("ChecksView", () => {
 		routes([makeCheck(), makeCheck({ id: "c2", name: "paused-one", paused: true })]);
 		const { target, unmount } = await dom.mount(ChecksView);
 		await dom.settle();
-		expect(target.textContent).toContain("Pre-checks · 2");
+		expect(target.textContent).toContain("Pre-checks");
 		expect(target.textContent).toContain("1 active · 1 paused");
 		expect(target.textContent).toContain("Non-zero exit");
 		expect(target.textContent).toContain("5m");
@@ -112,7 +112,7 @@ describe("ChecksView", () => {
 			workspace: "bound@laptop",
 			paused: false,
 		});
-		expect(target.textContent).toContain("Pre-checks · 1");
+		expect(target.textContent).toContain("1 active");
 		unmount();
 	});
 

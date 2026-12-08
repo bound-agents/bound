@@ -12,6 +12,9 @@
 	import { navigateTo } from "../lib/router";
 	import { sortTasks } from "../lib/task-sort";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	let allTasks: TaskListEntry[] = $state([]);
 	let loading = $state(true);
 	let activeFilters = $state<Set<string>>(new Set());
@@ -191,9 +194,9 @@
 	const statuses = ["pending", "running", "failed", "cancelled", "completed"];
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={2} subtitle="Scheduled & Live Tasks" title="Timetable">
+		<SectionHeader compact={embedded} subtitle="Scheduled & Live Tasks" title="Timetable">
 			{#snippet actions()}
 				<div class="filter-area">
 					{#each statuses as status}

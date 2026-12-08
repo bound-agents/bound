@@ -23,44 +23,50 @@ Bound uses long-polling (`getUpdates`) to receive messages. Remove any existing 
 
 ## Configure the connector
 
-Add a Telegram entry to `platforms.json`, or to `platforms.js` for JavaScript configuration:
+Add a `platforms` section to `config/config.json` (or `config/config.js` for JavaScript configuration):
 
 ```json
 {
-  "connectors": [
-    {
-      "platform": "telegram",
-      "token": "${TELEGRAM_BOT_TOKEN}",
-      "allowed_users": ["123456789"]
-    }
-  ]
+  "platforms": {
+    "connectors": [
+      {
+        "platform": "telegram",
+        "token": "${TELEGRAM_BOT_TOKEN}",
+        "allowed_users": ["123456789"]
+      }
+    ]
+  }
 }
 ```
 
+Standalone `platforms.json` and `platforms.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file.
+
 - `token` is the required bot token from `@BotFather`. Use an environment reference so the secret stays out of the file.
-- `allowed_users` lists numeric Telegram user IDs. Every incoming message, in private chats and groups alike, is gated on the sender being listed here or mapped under `platforms.telegram` in `allowlist.json`. Leaving both empty causes the connector to ignore all incoming messages.
+- `allowed_users` lists numeric Telegram user IDs. Every incoming message, in private chats and groups alike, is gated on the sender being listed here or mapped under `platforms.telegram` in the `allowlist` section. Leaving both empty causes the connector to ignore all incoming messages.
 
 Do not set `signing_secret` on a Telegram connector; startup validation rejects it.
 
-For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `30000`) sets how long a leader may be silent before a standby takes over. Only the leader host polls Telegram. See [Multi-host](/bound/operations/multi-host/) and the [`platforms.json` reference](/bound/reference/configuration/#platformsjs--platformsjson).
+For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `30000`) sets how long a leader may be silent before a standby takes over. Only the leader host polls Telegram. See [Multi-host](/bound/operations/multi-host/) and the [`platforms` section reference](/bound/reference/configuration/#platformsjs--platformsjson).
 
 ## Map Telegram users to Bound users
 
-Add each person's numeric Telegram user ID to `allowlist.json` so Bound recognizes them across interfaces and admits them through the sender gate:
+Add each person's numeric Telegram user ID to the `allowlist` section of `config/config.json` (or `config/config.js`) so Bound recognizes them across interfaces and admits them through the sender gate:
 
 ```json
 {
-  "default_web_user": "alice",
-  "users": {
-    "alice": {
-      "display_name": "Alice",
-      "platforms": { "telegram": "123456789" }
+  "allowlist": {
+    "default_web_user": "alice",
+    "users": {
+      "alice": {
+        "display_name": "Alice",
+        "platforms": { "telegram": "123456789" }
+      }
     }
   }
 }
 ```
 
-Telegram IDs must be numeric strings (usernames with `@` fail validation). See the [`allowlist.json` reference](/bound/reference/configuration/#allowlistjs--allowlistjson).
+Telegram IDs must be numeric strings (usernames with `@` fail validation). See the [`allowlist` section reference](/bound/reference/configuration/#allowlistjs--allowlistjson).
 
 ## Start Bound and bind a chat
 
@@ -77,4 +83,4 @@ Telegram IDs must be numeric strings (usernames with `@` fail validation). See t
 4. Ask the agent to attach a private chat or group using the `connector` tool (`attach` action). Attaching creates a connector binding and a task that handles incoming messages.
 5. Send a message in the bound chat. The agent replies there and can send photos, documents, chat actions, and emoji reactions using the Telegram tools.
 
-To inspect or detach bindings, open **Connections > Connector bindings** in the [web UI](/bound/interfaces/web-ui/#connections). The [agent system](/bound/concepts/agent-system/) page explains how bound tasks handle events.
+To inspect or detach bindings, open **Interchanges > Platform connectors** in the [web UI](/bound/interfaces/web-ui/#interchanges). The [agent system](/bound/concepts/agent-system/) page explains how bound tasks handle events.

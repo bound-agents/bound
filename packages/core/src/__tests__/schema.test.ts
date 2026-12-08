@@ -97,6 +97,7 @@ describe("Database Schema", () => {
 		const indexNames = indexes.map((i) => i.name);
 
 		expect(indexNames).toContain("idx_threads_user");
+		expect(indexNames).toContain("idx_threads_user_dir");
 		expect(indexNames).toContain("idx_messages_thread");
 		expect(indexNames).toContain("idx_messages_live_thread_created");
 		expect(indexNames).toContain("idx_messages_consistency");

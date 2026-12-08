@@ -464,6 +464,14 @@ export function applySchema(db: Database): void {
 		WHERE deleted = 0
 	`);
 
+	// Directory listing (#257): equality on user_id/deleted, then the keyset
+	// order (last_message_at DESC, id DESC), so the page reads in index order
+	// without a temp B-tree sort.
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_threads_user_dir
+		ON threads(user_id, deleted, last_message_at DESC, id DESC)
+	`);
+
 	db.run(`
 		CREATE TABLE IF NOT EXISTS messages (
 			id          TEXT PRIMARY KEY,

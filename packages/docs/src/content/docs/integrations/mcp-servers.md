@@ -14,10 +14,12 @@ exposes, and verify the connection in the web UI.
 
 ## 1. Add a server
 
-Create or update `mcp.json` in your Bound configuration directory (see the
-[configuration reference](/bound/reference/configuration/#mcpjs--mcpjson)). The
-vendor packages, endpoints, and tool names below are illustrative and can change between
-versions. Check the vendor's current documentation before using them.
+Add an `mcp` section to `config/config.json` (or `config/config.js`) in your Bound configuration
+directory (see the [`mcp` section reference](/bound/reference/configuration/#mcpjs--mcpjson)).
+Standalone `mcp.json` and `mcp.js` files are deprecated; run `boundctl config consolidate --write`
+to fold legacy files into one unified config file. The vendor packages, endpoints, and tool names
+below are illustrative and can change between versions. Check the vendor's current documentation
+before using them.
 
 ### Local stdio
 
@@ -25,17 +27,19 @@ Add a `stdio` server to start a process on the Bound host:
 
 ```json
 {
-  "servers": [
-    {
-      "name": "github",
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-github"],
-      "env": { "GITHUB_TOKEN": "ghp_..." },
-      "allow_tools": ["create_issue", "get_issue", "list_issues"],
-      "confirm": ["create_issue"]
-    }
-  ]
+  "mcp": {
+    "servers": [
+      {
+        "name": "github",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "env": { "GITHUB_TOKEN": "ghp_..." },
+        "allow_tools": ["create_issue", "get_issue", "list_issues"],
+        "confirm": ["create_issue"]
+      }
+    ]
+  }
 }
 ```
 
@@ -49,20 +53,22 @@ and provide its URL. Add headers when the endpoint requires them:
 
 ```json
 {
-  "servers": [
-    {
-      "name": "tavily",
-      "transport": "http",
-      "url": "https://mcp.tavily.com/mcp",
-      "headers": { "Authorization": "Bearer tvly-..." }
-    }
-  ]
+  "mcp": {
+    "servers": [
+      {
+        "name": "tavily",
+        "transport": "http",
+        "url": "https://mcp.tavily.com/mcp",
+        "headers": { "Authorization": "Bearer tvly-..." }
+      }
+    ]
+  }
 }
 ```
 
 Use `stdio` with `command` and optional `args` and `env` for a process on the Bound host. Use
 `http` with `url` and optional `headers` for a remote endpoint. To share a remote HTTP endpoint
-across every host in a cluster without editing `mcp.json` on each host, see
+across every host in a cluster without editing `config.json` on each host, see
 [Register a remote server cluster-wide](#register-a-remote-server-cluster-wide). To run a server
 inside Bound's sandbox guest instead of on the host, see
 [Run a server jailed in the BMS guest](#run-a-server-jailed-in-the-bms-guest).
@@ -85,14 +91,13 @@ Restarting Bound applies the change too.
 
 ## 3. Verify
 
-1. Open **Connections > MCP Servers**.
+1. Open **Interchanges > MCP Servers**.
 2. Find the configured server.
 3. Confirm that it shows a connected status and the expected tools.
 
 Expand a server to see each tool's call count across the cluster's history. Each tool row also
 has an on/off switch: turning a tool off hides it from the agent's listing and refuses calls to it
-on every host, for both `mcp.json` servers and cluster-registered servers. Turning it back on
-restores it on the next call. The switch works inside `allow_tools`: it can turn off an
+on every host, for both host-local servers and cluster-registered servers. Turning it back on
 allowed tool, but it cannot expose a tool that `allow_tools` excludes.
 
 For multi-host installations, see the [System model](/bound/concepts/system-model/).
@@ -131,10 +136,10 @@ bms-mcp inspect notes
 bms-mcp remove notes
 ```
 
-`install` creates `/home/user/mcp-servers/<name>/` when you omit `--cwd`; an explicit `--cwd`
+`install` creates `/home/user/mcp-servers/<name>/` when `--cwd` is omitted; an explicit `--cwd`
 must already exist. Repeat `--args` and `--env` for multiple values, or pass a JSON array.
 `--network` defaults to `deny`, which gives the server's guest loopback only. `allow_tools`,
-`confirm`, and `log_level` work as in `mcp.json`. `remove` deletes the registration and leaves
+`confirm`, and `log_level` work as in the `mcp` config section. `remove` deletes the registration and leaves
 the server's files in the workspace.
 
 Bound starts each BMS-jailed server on demand in its own guest VM. The session stays warm while the
@@ -143,20 +148,20 @@ listing restarts it. A server that exits on its own also restarts on its next us
 writes under `/home/user` sync back to the workspace while it runs and when it exits. The server
 sees `/home/user` as its MCP root.
 
-In **Connections > MCP Servers**, a BMS-jailed server carries a **BMS** badge. Expand it to see
+In **Interchanges > MCP Servers**, a BMS-jailed server carries a **BMS** badge. Expand it to see
 its command, working directory, network policy, environment variable names, and whether it is
 running on this host, or to **Remove** it. The same data is available from `GET /api/mcp/bms` and
-`GET /api/mcp/bms/:name`. A local `mcp.json` server or a cluster-registered remote server with the
+`GET /api/mcp/bms/:name`. A host-local `mcp` config server or a cluster-registered remote server with the
 same name takes precedence.
 
-You can also declare a BMS-jailed server in `mcp.json` with `transport: "bms"`, `command`, and
-optional `args`, `cwd`, `env`, and `network`; that entry applies to its host only.
+A BMS-jailed server can also be declared in the `mcp` section of `config.json` (or `config.js`) with
+`transport: "bms"`, `command`, and optional `args`, `cwd`, `env`, and `network`; that entry applies
+to its host only.
 
 ## Register a remote server cluster-wide
 
 Register a remote HTTP MCP server in cluster state to connect it on every host automatically,
-without editing `mcp.json` or reloading each host. Providing a name and URL works for both
-unauthenticated endpoints and standard OAuth 2.1 servers: when a server responds with HTTP `401`,
+without editing `config.json` or reloading each host. Providing a name and URL works for both
 Bound discovers OAuth automatically and raises the shared authorization prompt. Automatic
 registration supports OAuth Client ID Metadata Documents (CIMD) and Dynamic Client Registration
 (DCR), so servers that advertise CIMD instead of DCR work with only a name and URL. Static headers
@@ -164,12 +169,12 @@ and OAuth credentials are sealed in the
 [replicated credential store](/bound/concepts/security-boundaries/#replicated-credential-store) and
 never returned in API responses or listings.
 
-If a host also defines a server with the same name in its local `mcp.json` or `mcp.js`, the
+If a host also defines a server with the same name in its local `mcp` config section, the
 host-local configuration takes precedence on that host.
 
 ### From the web UI
 
-1. Open **Connections > MCP Servers**.
+1. Open **Interchanges > MCP Servers**.
 2. Select **Add server**.
 3. Enter **Name** and **URL**, then choose **Authentication**:
    - **Automatic (no auth or OAuth discovery)** for unauthenticated endpoints and standard OAuth
@@ -211,24 +216,26 @@ custom scopes or a pre-registered or confidential OAuth client.
 
 ## Authenticate with OAuth
 
-For a host-local `http` server in `mcp.json` that requires OAuth 2.1, add an `auth` block of
-`type: "oauth"` instead of static `headers` (cluster-registered servers discover standard OAuth
-automatically from a name and URL):
+For a host-local `http` server in `config.json` (or `config.js`) that requires OAuth 2.1, add an
+`auth` block of `type: "oauth"` instead of static `headers` (cluster-registered servers discover
+standard OAuth automatically from a name and URL):
 
 ```json
 {
-  "servers": [
-    {
-      "name": "acme",
-      "transport": "http",
-      "url": "https://mcp.acme.com/mcp",
-      "auth": {
-        "type": "oauth",
-        "scopes": ["read", "write"],
-        "client_id": "your-registered-client-id"
+  "mcp": {
+    "servers": [
+      {
+        "name": "acme",
+        "transport": "http",
+        "url": "https://mcp.acme.com/mcp",
+        "auth": {
+          "type": "oauth",
+          "scopes": ["read", "write"],
+          "client_id": "your-registered-client-id"
+        }
       }
-    }
-  ]
+    ]
+  }
 }
 ```
 
@@ -241,11 +248,11 @@ thread usable. Resolve a challenge in any of three ways:
 
 - Run `bound login --challenge <id>` using the challenge ID shown in `boundless` or the web UI.
 - Run `bound login --mcp <server>` to authorize a server ahead of its first use.
-- Click **Authorize** on the web UI consent card or under **Connections > MCP Servers** (when the
+- Click **Authorize** on the web UI consent card or under **Interchanges > MCP Servers** (when the
   web server is bound to loopback).
 
 Each option opens your browser for consent through a running local daemon. For a host-local server
-in `mcp.json`, Bound stores the resulting token on the host that owns the server. For a
+in `config.json` (or `config.js`), Bound stores the resulting token on the host that owns the server. For a
 cluster-registered server, Bound seals the OAuth token bundle in the replicated credential store so
 every host shares the grant and refreshes coordinate across the cluster. Once authorized, the
 waiting thread resumes so the model can retry the call.
@@ -272,7 +279,7 @@ or `notifications/resources/updated`, the listing or content changes without a r
 ## Use MCP Apps
 
 Compatible `http` servers can render interactive UI inline for tool results in the web UI,
-including servers configured on another host in the cluster. No extra `mcp.json` fields are
+including servers configured on another host in the cluster. No extra `mcp` config fields are
 required; if an OAuth-protected app server has no grant yet, run `bound login --mcp <server>` and
 reload the app. See the [MCP Apps documentation](https://modelcontextprotocol.io/extensions/apps)
 for server support.

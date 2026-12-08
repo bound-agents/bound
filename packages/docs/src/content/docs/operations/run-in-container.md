@@ -26,7 +26,7 @@ Runtime conventions built into the image:
 | Bundled binaries | `bound`, `boundctl` | Compiled release binaries installed in `/usr/local/bin/` |
 | Runtime user | `bound` (UID `1001`, GID `1001`) | Non-root user; host bind mounts must be readable/writable by UID `1001` |
 | Entrypoint | `bound start --config-dir /app/config` | Working directory is `/app` |
-| Config mount | `/app/config` | Holds `allowlist.json`, `model_backends.js` or `.json`, optional configs, and OAuth token stores |
+| Config mount | `/app/config` | Holds `config.js` or `config.json` (or deprecated standalone section files) and OAuth token stores |
 | Data mount | `/app/data` | Holds `bound.db` (SQLite WAL), host keypair (`host.ml-dsa-87.key` and `.pub`), `bound.pid`, and rollout state |
 | Sync port | `3000` (`PORT`, `BIND_HOST`) | WebSocket sync (`/sync/ws`) and webhook ingress (`/webhook/:name`) |
 | Web port | `3001` (`WEB_PORT`, `WEB_BIND_HOST`) | Web UI, HTTP API (`/api/*`), and Responses API (`/v1/responses`) |
@@ -54,7 +54,7 @@ docker run --rm --entrypoint bound \
   init --hub --name bound-node --config-dir /app/config
 ```
 
-Edit `/srv/bound/config/allowlist.json`, `/srv/bound/config/model_backends.json` (or `.js`), and any optional files (`sync.json`, `keyring.json`, `mcp.json`, `platforms.json`). For a spoke, add `--with-sync` to `init` and populate `sync.json` and `keyring.json` per [Configure a multi-host cluster](/bound/operations/multi-host/).
+Edit `/srv/bound/config/config.js` (or `config.json`) to configure `allowlist`, `models`, and any optional sections (`sync`, `keyring`, `mcp`, `platforms`). Standalone per-section files are deprecated; run `boundctl config consolidate --write` to migrate legacy files. For a spoke, add `--with-sync` to `init` and populate the `sync` and `keyring` sections per [Configure a multi-host cluster](/bound/operations/multi-host/).
 
 ## 2. Create `compose.yml`
 

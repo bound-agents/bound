@@ -19,7 +19,7 @@ Platform connector accounts, such as a Discord bot, keep the username and nickna
 
 ### Edit persona and name in the web UI
 
-1. Open **Persona** in the web UI.
+1. Open **Depot > Persona** in the web UI.
 2. Enter a name in **Main-agent name** (1 to 64 characters, with no newlines or control characters) and select **Save name**. Leave the field empty and save to return to the default `agent` label.
 3. Edit the Markdown persona in the editor and select **Save**.
 
@@ -90,16 +90,18 @@ For how tiers, retrieval, and graph edges work together, see [Memory and knowled
 
 ### Adjust pinned-memory caps
 
-Create or edit `config/memory.json` (or `config/memory.js`) to change the pinned-memory limits on a host:
+Add or edit the `memory` section in `config/config.json` (or `config/config.js`) to change the pinned-memory limits on a host:
 
 ```json
 {
-  "pinned_count_cap": 15,
-  "pinned_size_cap": 2500
+  "memory": {
+    "pinned_count_cap": 15,
+    "pinned_size_cap": 2500
+  }
 }
 ```
 
-When `memory.json` is absent, Bound defaults to `10` pinned entries and `2000` characters per entry. Apply the updated limits without restarting the daemon on macOS or Linux:
+Standalone `memory.json` and `memory.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file. When the `memory` section is absent, Bound defaults to `10` pinned entries and `2000` characters per entry. Apply the updated limits without restarting the daemon on macOS or Linux:
 
 ```bash
 boundctl config reload memory

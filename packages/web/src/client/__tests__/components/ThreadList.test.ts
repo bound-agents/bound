@@ -312,4 +312,19 @@ describe("ThreadList", () => {
 		expect(selected).toEqual([]);
 		expect(target.querySelector(".title-input")).not.toBeNull();
 	});
+
+	it("orders cards newest first by last_message_at, then id, without re-sorting sorted input", async () => {
+		const threads = [
+			makeThread({ id: "older-0001", last_message_at: olderIso }),
+			makeThread({ id: "today-000a", last_message_at: todayIso }),
+			makeThread({ id: "today-000b", last_message_at: todayIso }),
+		];
+		const { target } = await dom.mount(ThreadList, { threads, threadStatuses: emptyStatuses });
+		const ids = [...target.querySelectorAll(".thread-id")].map((el) => el.textContent?.trim());
+		expect(ids).toEqual(["today-00", "today-00", "older-00"]);
+		const hrefs = [...target.querySelectorAll(".thread-card")].map((el) => el.getAttribute("href"));
+		expect(hrefs[0]).toContain("today-000b");
+		expect(hrefs[1]).toContain("today-000a");
+		expect(hrefs[2]).toContain("older-0001");
+	});
 });

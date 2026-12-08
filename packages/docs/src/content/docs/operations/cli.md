@@ -97,9 +97,9 @@ Common options:
 | Option | Purpose |
 | --- | --- |
 | `--name NAME` | Set the operator or host name |
-| `--with-sync` | Create a spoke-oriented `sync.json` template |
-| `--with-psk` | With `--with-sync` on a spoke, also generate the optional sync pre-shared key `data/host.psk` and print it once for the hub's `psk.json` |
-| `--with-mcp` | Create an `mcp.json` template |
+| `--with-sync` | Add a spoke-oriented `sync` section template to `config.js` |
+| `--with-psk` | With `--with-sync` on a spoke, also generate the optional sync pre-shared key `data/host.psk` and print it once for the hub's `psk` section in `config.js` or `config.json` |
+| `--with-mcp` | Add an `mcp` section template to `config.js` |
 | `--force` | Replace existing generated config files |
 | `--config-dir DIR` | Use a config directory other than `config/` |
 
@@ -171,7 +171,7 @@ bound service preflight [--config-dir DIR] --db-path FILE
 Notes on `install`:
 
 - It requires the compiled `bound` binary, because the unit records the binary's path.
-- It checks that `DIR` holds `allowlist` and `model_backends` without loading them.
+- It checks that `DIR` holds `config.js` or `config.json` (or legacy `allowlist` and `model_backends` files) without loading them.
 - A bare `--env KEY` copies the value from the current environment.
 - Values from `service.env` never appear in the unit file.
 - It refuses to replace a unit that runs a different binary or config directory unless `--force`
@@ -233,7 +233,7 @@ loopback callback on `localhost:1455` and writes the token bundle (separate from
 `~/.codex/auth.json`) to `<config-dir>/chatgpt-auth.json`. The running server refreshes the
 access token automatically before expiry.
 
-After signing in, add a backend with `provider: "chatgpt-oauth"` to `model_backends` (see the
+After signing in, add a backend with `provider: "chatgpt-oauth"` under `models.backends` in `config.js` or `config.json` (see the
 [configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson)).
 
 Sign in with a GitHub Copilot subscription so a `github-copilot` backend can drive Claude, GPT,
@@ -254,8 +254,7 @@ The Copilot API fronts several model families. Bound routes each model to the ma
 surface automatically: Claude over Anthropic Messages, GPT-5.x and Grok over OpenAI
 Responses, and the rest over chat completions. On a Free plan only zero-priced models (such as
 `gpt-4.1`, `gpt-4o`, and `gpt-5.4-nano`) and the `auto` selector are callable; a paid plan
-unlocks the rest. After signing in, add a backend with `provider: "github-copilot"` to
-`model_backends`.
+unlocks the rest. After signing in, add a backend with `provider: "github-copilot"` under `models.backends` in `config.js` or `config.json`.
 
 `--token-store-path PATH` writes the token bundle to `PATH` instead of the provider default, so a
 second account of the same provider can sign in without overwriting the first. An absolute path is
@@ -273,7 +272,7 @@ through a running local daemon:
 bound login --backend ID [--host HOST] [--url DAEMON_URL]
 ```
 
-`--backend` targets a backend declared in `model_backends` on the local daemon or an online
+`--backend` targets a backend declared in the `models` config section on the local daemon or an online
 cluster peer. When `--host` is omitted, a matching local backend takes precedence; otherwise the
 backend ID must be unique across online peers. Pass `--host` with a host name or site ID to
 select a specific peer. The declaring host runs the flow and writes tokens to its own token
@@ -315,11 +314,11 @@ Checks run in seven groups:
 
 | Group | What it checks |
 | --- | --- |
-| `config` | Config directory presence and schema validation for `allowlist`, `model_backends`, and each present optional config (`sync`, `keyring`, `psk`, `mcp`, `platforms`, `network`, `memory`) |
+| `config` | Config directory presence and schema validation for `config.js` / `config.json` (and any legacy standalone files) covering `allowlist`, `models`, and each present optional section (`sync`, `keyring`, `psk`, `mcp`, `platforms`, `network`, `memory`) |
 | `database` | Read-only open of `bound.db`, SQLite `quick_check`, WAL journal mode, oversized WAL file warning, `0600` permissions on `service.env` and `vault.key` (macOS and Linux), and vault readiness (presence, validity, and an active sealing key in `<data_dir>/vault.key` when live credentials exist) |
 | `daemon` | Liveness of the PID in `bound.pid`, reachability of `<url>/api/status`, launchd or `systemd --user` service status, and version match between the installed binary and the running daemon |
 | `models` | OAuth token stores (`chatgpt-oauth`, `github-copilot`), non-empty API keys, reachability of local backend URLs such as Ollama, and local model readiness reported by the running daemon |
-| `sync` | Hub or spoke role, ML-DSA-87 keys in `keyring`, matching hub entry, `host.psk` or `psk.json`, configured vs. booted crypto suite, and peer sync freshness and errors |
+| `sync` | Hub or spoke role, ML-DSA-87 keys in `keyring`, matching hub entry, `host.psk` or the `psk` section, configured vs. booted crypto suite, and peer sync freshness and errors |
 | `mcp` | Host-local and cluster-registered MCP servers vs. connected servers on a running daemon, malformed cluster remote MCP registrations, pending MCP OAuth challenges, and configured platform connectors |
 | `sandbox` | WebAssembly JSPI (`unkernel`) support for `bms_bash` and host write-confinement readiness for `boundless` (`sandbox-exec` on macOS, `bwrap` and user namespaces on Linux, `bound-lowbox.exe check-host` on Windows) |
 
@@ -471,8 +470,19 @@ uses, then sends `SIGHUP` to the `bound` process recorded in `data/bound.pid`. A
 to load or validate exits non-zero and sends no signal.
 
 Targets: `all`, `model_backends`, `mcp`, `keyring`, `psk`, `sync`, `platforms`, `network`, and
-`memory`. An explicit target fails when its `.js`/`.json` file is missing; `all` validates
-`model_backends` plus every optional config that exists.
+`memory`. Validation reads unified `config.js` / `config.json` first and falls back to deprecated
+standalone files per section. An explicit target fails when its section is absent from both; `all`
+validates `models` plus every optional section that exists.
+
+To migrate legacy standalone files into one unified `config.json` (or `config.js` when any legacy
+input is JavaScript), run:
+
+```bash
+boundctl config consolidate [--write] [--remove-legacy]
+```
+
+Without `--write`, the command prints the consolidated file to standard output. `--write` writes it
+after verifying every section loads identically, and `--remove-legacy` deletes the folded-in files.
 
 The target scopes only the validation. On `SIGHUP` the daemon re-reads every hot-reloadable config:
 it reconnects changed MCP servers, rebuilds the model router, reloads the keyring and pre-shared
@@ -544,7 +554,7 @@ boundctl effort clear [--model <logical-model>] [--url URL]
 Reads or edits cluster-wide and per-model reasoning effort settings on the running daemon (see
 [cluster reasoning effort configuration](/bound/reference/configuration/#routingdefault_effort-and-routingmodel_efforts)
 for the stored config keys). Every executing host applies updates on its next inference without a
-restart or `model_backends` edit.
+restart or `models` config edit.
 
 - `show` prints the cluster default (or `(unset)`), each per-model entry sorted by model, and the
   precedence line.
@@ -554,7 +564,7 @@ restart or `model_backends` edit.
 - `clear` removes the cluster default; with `--model` it removes that model's entry.
 
 Precedence on the executing host is explicit invocation effort (aux `invoke`, Yard `infer()`) >
-per-model entry > cluster default > the static `model_backends` `effort`. Model capability limits
+per-model entry > cluster default > the static `models` config `effort`. Model capability limits
 still apply to the effective level. Passing a `--model` that matches no advertised logical model
 and has no stored entry exits 1 with an error.
 
@@ -575,7 +585,7 @@ boundctl drain NEW_HUB [--timeout SECONDS]
 
 The command temporarily pauses new scheduled work, waits for running tasks in the local
 database, records `NEW_HUB` as the synchronized hub designation, and clears the pause. It
-does not migrate running tasks or update `sync.json`, `keyring.json`, DNS, or peer
+does not migrate running tasks or update `sync` or `keyring` config sections, DNS, or peer
 connections. The default timeout is 120 seconds; on timeout, the command warns and proceeds
 with the designation change. Treat hub replacement as a maintenance procedure rather than an
 atomic failover operation.

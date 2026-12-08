@@ -14,12 +14,12 @@ This guide covers day-to-day model operations in Bound: assigning cluster-wide r
 
 Bound replicates a cluster-wide map of model names (`routing.model_roles`) so every host agrees on what each name resolves to:
 
-- **Reserved roles (`default`, `heavy`, `fast`):** Standard names that threads, tasks, and auxiliary agents can target instead of hardcoding a specific model. A turn that omits a model or requests `"default"` resolves through the cluster `default` role; the host-local `default` field in `model_backends` acts only as a bootstrap fallback when that role is unset.
+- **Reserved roles (`default`, `heavy`, `fast`):** Standard names that threads, tasks, and auxiliary agents can target instead of hardcoding a specific model. A turn that omits a model or requests `"default"` resolves through the cluster `default` role; the host-local `models.default` field in `config/config.js` (or `config/config.json`) acts only as a bootstrap fallback when that role is unset.
 - **Custom aliases:** Stable names that point to a logical model (for example, `coding` or `review`). Repoint an alias once to switch every task or auxiliary agent that references it.
 
 Assign roles and aliases from the web UI:
 
-1. Open **Models** in the web UI. See [Models](/bound/interfaces/web-ui/#models).
+1. Open **Network > Model routing** in the web UI. See [Model routing](/bound/interfaces/web-ui/#model-routing).
 2. Scroll to **Roles & aliases**.
 3. Select a cluster model for `default`, `heavy`, or `fast`.
 4. Select **Add alias**, enter an alias name without `@`, and choose its target model.
@@ -36,14 +36,14 @@ Bound handles backend faults and model refusals with two separate mechanisms:
 
 ### Set the cluster default fallback list
 
-1. Open **Models** in the web UI.
+1. Open **Network > Model routing** in the web UI.
 2. Under **Roles & aliases**, find **Cluster fallback list** (`routing.default_fallback_models`).
 3. Choose logical models from the dropdown to add them to the list.
 4. Use the move controls to set preference order or remove entries.
 
 ### Set a per-model fallback policy
 
-1. Open **Models** and select a logical model.
+1. Open **Network > Model routing** and select a logical model.
 2. Set **Fallback policy** to one of three modes:
    - **Cluster default:** Uses the provider's server-side fallback when available, then walks the cluster fallback list.
    - **Custom list:** Walks an ordered list of logical models specific to this model. Add and reorder models directly below the selector.
@@ -58,11 +58,11 @@ Each executing host resolves effort in this precedence order:
 1. Explicit per-invocation effort (such as `effort` on an `aux` `invoke` or Yard `infer()` call).
 2. Per-model runtime setting (`routing.model_efforts`).
 3. Cluster default runtime setting (`routing.default_effort`).
-4. Static `effort` in `model_backends` (per-backend `effort`, then `defaults.effort`).
+4. Static `effort` in the `models` config section (per-backend `effort`, then `defaults.effort`).
 
 ### Change effort with `boundctl`
 
-Runtime effort changes replicate cluster-wide and apply on the next turn without restarting Bound or editing `model_backends`.
+Runtime effort changes replicate cluster-wide and apply on the next turn without restarting Bound or editing `config/config.js`.
 
 Set a cluster-wide default effort:
 
@@ -99,11 +99,11 @@ In the `boundless` terminal client, run `/effort <level>` to update the currentl
 
 ### Reorder and drain routes
 
-1. Open **Models** and select a logical model.
+1. Open **Network > Model routing** and select a logical model.
 2. Under **Route order**, use the move buttons to declare a custom preference order across hosts and providers, or select **Reset to default** to return to locality-first ranking.
 3. Toggle **Enabled** off on a route to drain it for maintenance.
 
-A drained route stays out of every candidate list and skips automatic recovery trials until re-enabled. Active threads move to the next ranked route on their next turn. When draining the last enabled route for a model, **Models** asks for confirmation and an optional drain reason.
+A drained route stays out of every candidate list and skips automatic recovery trials until re-enabled. Active threads move to the next ranked route on their next turn. When draining the last enabled route for a model, **Model routing** asks for confirmation and an optional drain reason.
 
 ### Pin a specific route for debugging
 
@@ -128,15 +128,19 @@ The host updates its catalog snapshot, re-evaluates backend readiness, and adver
 
 ### Set a daily budget ceiling
 
-Add `daily_budget_usd` at the top level of `config/model_backends.json` or `config/model_backends.js` to set a soft daily spend limit per host:
+Add `daily_budget_usd` under the `models` section of `config/config.json` or `config/config.js` to set a soft daily spend limit per host:
 
 ```json
 {
-  "daily_budget_usd": 25,
-  "default": "opus",
-  "backends": []
+  "models": {
+    "daily_budget_usd": 25,
+    "default": "opus",
+    "backends": []
+  }
 }
 ```
+
+Standalone `model_backends.json` and `model_backends.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file.
 
 When recorded spend for the current UTC day reaches `daily_budget_usd`, the scheduler skips autonomous and system-initiated tasks until the next UTC day. Interactive conversations and user-initiated tasks continue to run so operator work stays unblocked.
 
@@ -146,40 +150,42 @@ Apply the change without restarting Bound on macOS or Linux:
 boundctl config reload model_backends
 ```
 
-On Windows, restart Bound to load the updated configuration. See [`model_backends.js` / `model_backends.json`](/bound/reference/configuration/#model_backendsjs--model_backendsjson) for all top-level and per-backend fields.
+On Windows, restart Bound to load the updated configuration. See the [`models` section reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson) for all top-level and per-backend fields.
 
-### Define custom pricing in `model_backends.js`
+### Define custom pricing in `config.js`
 
-When a provider omits pricing or bills under negotiated rates, define a `price(turn)` callback on the backend entry in `config/model_backends.js`. Return either a single USD total or an object with `input`, `output`, `cacheRead`, and `cacheWrite` fields so **Metrics** shows exact per-component costs:
+When a provider omits pricing or bills under negotiated rates, define a `price(turn)` callback on the backend entry under `models.backends` in `config/config.js`. Return either a single USD total or an object with `input`, `output`, `cacheRead`, and `cacheWrite` fields so **Operations** shows exact per-component costs:
 
 ```js
 export default {
-  default: "example",
-  backends: [
-    {
-      id: "example",
-      provider: "openai-compatible",
-      model: "example-model",
-      base_url: "https://api.example.com/v1",
-      context_window: 128000,
-      price(turn) {
-        return {
-          input: (turn.usage.inputTokens * 2) / 1_000_000,
-          output: (turn.usage.outputTokens * 8) / 1_000_000,
-          cacheRead: (turn.usage.cacheReadTokens * 0.5) / 1_000_000,
-          cacheWrite: (turn.usage.cacheWriteTokens * 2.5) / 1_000_000,
-        };
+  models: {
+    default: "example",
+    backends: [
+      {
+        id: "example",
+        provider: "openai-compatible",
+        model: "example-model",
+        base_url: "https://api.example.com/v1",
+        context_window: 128000,
+        price(turn) {
+          return {
+            input: (turn.usage.inputTokens * 2) / 1_000_000,
+            output: (turn.usage.outputTokens * 8) / 1_000_000,
+            cacheRead: (turn.usage.cacheReadTokens * 0.5) / 1_000_000,
+            cacheWrite: (turn.usage.cacheWriteTokens * 2.5) / 1_000_000,
+          };
+        },
       },
-    },
-  ],
+    ],
+  },
 };
 ```
 
-Reload the configuration with `boundctl config reload model_backends` after editing `model_backends.js`.
+Reload the configuration with `boundctl config reload model_backends` after editing `config/config.js`.
 
-### Monitor usage in Metrics
+### Monitor usage in Operations
 
-Open **Metrics** in the web UI and select a time range to track spend and routing health:
+Open **Operations** in the web UI and select a time range to track spend and routing health:
 
 - **Cost timeline:** Spend over time by model, split into input, output, cache-read, and cache-write components.
 - **Token charts:** Input, output, cache-read, and cache-write token volumes.
@@ -187,4 +193,4 @@ Open **Metrics** in the web UI and select a time range to track spend and routin
 - **Cache hit timeline:** Prompt-cache reuse rate over time.
 - **Latency and Relay cycles:** Model response latency and cross-host relay timing and success rates.
 
-See [Metrics](/bound/interfaces/web-ui/#metrics) for a full breakdown of the view.
+See [Operations](/bound/interfaces/web-ui/#operations) for a full breakdown of the view.

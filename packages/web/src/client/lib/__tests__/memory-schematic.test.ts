@@ -2,15 +2,19 @@ import { describe, expect, it } from "bun:test";
 import type { MemoryGraphEdge, MemoryGraphNode } from "@bound/client";
 import {
 	buildEgoGraph,
+	buildGraphIndex,
 	buildSchematic,
+	buildSearchIndex,
 	clusterCenter,
 	EGO_MAX_NODES,
+	indexBySource,
 	interchangePath,
 	layoutMacro,
 	MAX_CLUSTERS,
 	MIN_CLUSTERS,
 	OTHER_CLUSTER_ID,
 	prefixAt,
+	searchIndex,
 	searchNodes,
 	shortLabel,
 } from "../memory-schematic";
@@ -154,5 +158,63 @@ describe("searchNodes / shortLabel", () => {
 		expect(hits.map((h) => h.key)).toEqual(["alpha:zeta", "zeta:other"]);
 		expect(searchNodes([n("a")], "  ")).toEqual([]);
 		expect(shortLabel("abcdef", 4)).toBe("abc…");
+	});
+});
+
+describe("prebuilt indexes (#257)", () => {
+	it("absorbs root keys through the first linked summary hub in edge order", () => {
+		const nodes = [
+			n("plain"),
+			n("ops:hub", "summary"),
+			n("dev:hub", "summary"),
+			n("ops:x"),
+			n("dev:y"),
+		];
+		const s = buildSchematic(nodes, [
+			e("dev:y", "ops:x"),
+			e("plain", "dev:hub"),
+			e("ops:hub", "plain"),
+		]);
+		expect(s.clusterOf.get("plain")).toBe(s.clusterOf.get("dev:hub"));
+	});
+
+	it("gives clusterCenter and buildEgoGraph the same answer with a shared index", () => {
+		const nodes = [n("ops:a", "summary"), n("ops:b"), n("ops:c"), n("dev:d")];
+		const edges = [e("ops:a", "ops:b"), e("ops:b", "ops:c"), e("ops:b", "dev:d")];
+		const cluster = buildSchematic(nodes, edges).clusters.find((c) => c.keys.includes("ops:a"));
+		if (!cluster) throw new Error("expected an ops cluster");
+		const index = buildGraphIndex(nodes, edges);
+		expect(clusterCenter(cluster, nodes, edges, index)).toBe(clusterCenter(cluster, nodes, edges));
+		expect(buildEgoGraph("ops:b", nodes, edges, false, [], index)).toEqual(
+			buildEgoGraph("ops:b", nodes, edges, false),
+		);
+		expect(index.degree.get("ops:b")).toBe(3);
+		expect(index.adjacency.get("ops:b")?.map((x) => x.other)).toEqual(["ops:a", "ops:c", "dev:d"]);
+	});
+
+	it("searches a prebuilt lower-cased index like searchNodes", () => {
+		const nodes = [n("Alpha:Zeta"), { ...n("beta:one"), value: "Mentions ZETA" }];
+		const index = buildSearchIndex(nodes);
+		expect(searchIndex(index, "zeta").map((h) => h.key)).toEqual(["Alpha:Zeta", "beta:one"]);
+		expect(searchIndex(index, "zeta")).toEqual(searchNodes(nodes, "zeta"));
+		expect(searchIndex(index, " ")).toEqual([]);
+	});
+
+	it("indexes pinned keys, cluster counts, and totals per source thread", () => {
+		const nodes = [
+			n("rule", "pinned", "t1"),
+			n("ops:a", "default", "t1"),
+			n("ops:b", "detail", "t1"),
+			n("dev:c", "default", "t2"),
+			n("dev:d", "default", null),
+		];
+		const s = buildSchematic(nodes, []);
+		const idx = indexBySource(nodes, s);
+		const t1 = idx.get("t1");
+		expect(t1?.total).toBe(3);
+		expect([...(t1?.pinnedKeys ?? [])]).toEqual(["rule"]);
+		expect(t1?.clusterCounts.get(s.clusterOf.get("ops:a") as string)).toBe(2);
+		expect(idx.get("t2")?.total).toBe(1);
+		expect(idx.has("")).toBe(false);
 	});
 });

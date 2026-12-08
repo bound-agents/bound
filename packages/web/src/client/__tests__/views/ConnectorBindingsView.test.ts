@@ -80,7 +80,7 @@ describe("ConnectorBindingsView", () => {
 		expect(target.textContent).toContain("github");
 		expect(target.textContent).toContain("discord");
 		// Header count reflects the two active bindings.
-		expect(target.textContent).toContain("Connector bindings · 2");
+		expect(target.textContent).toContain("2 active");
 	});
 
 	it("shows the empty state when there are no bindings", async () => {

@@ -16,7 +16,7 @@ the entry appears: it is the pinning and context-selection signal.
 
 The agent can create, retrieve, remove, and connect entries through its memory tool. See
 [Agent tools](/bound/reference/agent-tools/) for action names and parameters. Operators can
-curate the same entries directly from the web UI's [Memory view](/bound/interfaces/web-ui/#memory),
+curate the same entries directly from the web UI under **Depot > Memory** ([Web UI reference](/bound/interfaces/web-ui/#memory)),
 with [`boundctl memory`](/bound/operations/cli/#manage-memory), or through the
 [Memory HTTP API](/bound/reference/http-api/#memory).
 

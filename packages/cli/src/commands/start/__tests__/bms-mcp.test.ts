@@ -9,6 +9,7 @@ import {
 import type { McpConfig } from "@bound/shared";
 import { createBmsMcpHost } from "../bms-mcp-host";
 import { materializeClusterBmsMcpServer, resolveEffectiveMcpConfig } from "../effective-mcp-config";
+import { initMcp, setBmsMcpHost } from "../mcp";
 
 const SITE = "site-a";
 let db: Database;
@@ -193,6 +194,32 @@ describe("BMS MCP host (#467)", () => {
 		await Bun.sleep(30);
 		expect(made[0]?.fake.state.synced).toBeGreaterThan(0);
 
+		// A failing workspace sync logs a warning instead of throwing an unhandled rejection.
+		const warnings: string[] = [];
+		const warnHost = createBmsMcpHost({
+			clusterFs: {} as never,
+			logger: {
+				warn(msg) {
+					warnings.push(msg);
+				},
+				info() {},
+				debug() {},
+			},
+			syncIntervalMs: 10,
+			createExecutor: () => {
+				const fake = fakeExecutor();
+				fake.state.subprocessCount = 1;
+				fake.executor.syncWorkspace = async () => {
+					throw new Error("sync boom");
+				};
+				return fake.executor as never;
+			},
+		});
+		await warnHost.spawnerFor({ name: "warn-srv", transport: "bms", command: "node" })();
+		await Bun.sleep(30);
+		expect(warnings.some((m) => m.includes("workspace sync failed"))).toBe(true);
+		await warnHost.dispose();
+
 		await expect(host.spawnerFor({ name: "c", transport: "bms" })()).rejects.toThrow("no command");
 		await host.release("a");
 		await host.release("a");
@@ -200,5 +227,47 @@ describe("BMS MCP host (#467)", () => {
 		await host.spawnerFor({ name: "b", transport: "bms", command: "x" })();
 		await host.dispose();
 		expect(made[1]?.fake.state.disposed).toBe(1);
+	});
+
+	it("setBmsMcpHost wires BMS spawners through initMcp", async () => {
+		const appCtx = {
+			...ctx(null),
+			siteId: SITE,
+		} as unknown as AppContext;
+
+		// Without an active BMS host, initMcp attempts the lazy BMS spawner, logs the
+		// "not ready" error, and skips adding the failed client to the map.
+		setBmsMcpHost(null);
+		const noHostRes = await initMcp(appCtx, undefined, {
+			servers: [{ name: "bms-none", transport: "bms", command: "node" }],
+		});
+		expect(noHostRes.mcpClientsMap.has("bms-none")).toBe(false);
+		expect(logs.some((l) => l.msg.includes("Failed to connect to bms-none"))).toBe(true);
+
+		// With an active BMS host, initMcp delegates to host.spawnerFor().
+		let spawned = 0;
+		const host = createBmsMcpHost({
+			clusterFs: {} as never,
+			logger: { warn() {}, info() {}, debug() {} },
+			createExecutor: () => {
+				const fake = fakeExecutor();
+				fake.executor.spawn = async () => {
+					spawned++;
+					throw new Error("fake spawn stop");
+				};
+				return fake.executor as never;
+			},
+		});
+		setBmsMcpHost(host);
+		try {
+			await initMcp(appCtx, undefined, {
+				servers: [{ name: "bms-live", transport: "bms", command: "node" }],
+			});
+			expect(spawned).toBe(1);
+			expect(logs.some((l) => l.msg.includes("Failed to connect to bms-live"))).toBe(true);
+		} finally {
+			setBmsMcpHost(null);
+			await host.dispose();
+		}
 	});
 });

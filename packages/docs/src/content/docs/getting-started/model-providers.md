@@ -3,7 +3,7 @@ title: Model providers
 description: Configure ChatGPT, GitHub Copilot, Anthropic, AWS Bedrock, OpenCode Go, umans.ai, Cerebras, z.AI, Ollama, or an OpenAI-compatible endpoint.
 ---
 
-This guide shows how to connect Bound to a model provider: the two forms a backend entry takes, how to sign in to subscription providers, and a configuration example for each supported provider. Backends live in `config/model_backends.js` or `config/model_backends.json`. For every field, default, and validation rule, see the [`model_backends` reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
+This guide shows how to connect Bound to a model provider: the two forms a backend entry takes, how to sign in to subscription providers, and a configuration example for each supported provider. Backends live under the `models` section of `config/config.js` or `config/config.json` (standalone `model_backends.js` / `model_backends.json` files are deprecated; run `boundctl config consolidate --write` to migrate). For every field, default, and validation rule, see the [`models` section reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson).
 
 ## Choose a backend entry form
 
@@ -40,12 +40,14 @@ bound login --chatgpt
 
 The command opens a browser sign-in, listens for the callback on `localhost:1455`, and writes the tokens to `<config-dir>/chatgpt-auth.json`. This file is separate from `~/.codex/auth.json`.
 
-Add a namespace entry to `model_backends.js`:
+Add a namespace entry under `models` in `config/config.js`:
 
 ```js
 export default {
-  backends: [{ id: "chatgpt", provider: "chatgpt-oauth" }],
-  default: "chatgpt",
+  models: {
+    backends: [{ id: "chatgpt", provider: "chatgpt-oauth" }],
+    default: "chatgpt",
+  },
 };
 ```
 
@@ -65,32 +67,34 @@ A self-configuring entry expands into one backend per chat-capable model in the 
 
 ```js
 export default {
-  backends: [
-    {
-      id: "copilot",
-      provider: "github-copilot",
-      // Blanket reasoning and cache controls inherited by every expanded backend.
-      thinking: { type: "adaptive", display: "summarized" },
-      effort: "medium",
-      cache_ttl: "1h",
-      // Per-model overrides, keyed by provider model ID.
-      model_overrides: {
-        "claude-opus-5.5": { logical_model: "opus-5-5" },
-        "claude-sonnet-5.5": { logical_model: "sonnet-5-5" },
-        "claude-haiku-5.5": { logical_model: "haiku-5-5" },
-        "claude-fable-5.2": { logical_model: "fable-5-2" },
+  models: {
+    backends: [
+      {
+        id: "copilot",
+        provider: "github-copilot",
+        // Blanket reasoning and cache controls inherited by every expanded backend.
+        thinking: { type: "adaptive", display: "summarized" },
+        effort: "medium",
+        cache_ttl: "1h",
+        // Per-model overrides, keyed by provider model ID.
+        model_overrides: {
+          "claude-opus-5.5": { logical_model: "opus-5-5" },
+          "claude-sonnet-5.5": { logical_model: "sonnet-5-5" },
+          "claude-haiku-5.5": { logical_model: "haiku-5-5" },
+          "claude-fable-5.2": { logical_model: "fable-5-2" },
+        },
       },
-    },
-    {
-      // `auto` is a provider-local selector, so it stays a single-model entry.
-      id: "copilot-auto",
-      provider: "github-copilot",
-      model: "auto",
-      context_window: 128000,
-      max_output_tokens: 32000,
-    },
-  ],
-  default: "copilot-auto",
+      {
+        // `auto` is a provider-local selector, so it stays a single-model entry.
+        id: "copilot-auto",
+        provider: "github-copilot",
+        model: "auto",
+        context_window: 128000,
+        max_output_tokens: 32000,
+      },
+    ],
+    default: "copilot-auto",
+  },
 };
 ```
 
@@ -104,14 +108,14 @@ Pricing comes from Copilot's own catalog, so the entry needs no manual per-token
 
 ### Sign in from the web UI
 
-**Settings > Models > OAuth providers** lists every `github-copilot` and `chatgpt-oauth` backend declared on this host or any online peer in the cluster, with its host label (for peer backends), sign-in state, account, and access-token expiry. **Sign in** (or **Re-authenticate**) runs the login on the declaring host, writes tokens to that host's token store, and applies them without a restart.
+**Network > Model routing > OAuth providers** lists every `github-copilot` and `chatgpt-oauth` backend declared on this host or any online peer in the cluster, with its host label (for peer backends), sign-in state, account, and access-token expiry. **Sign in** (or **Re-authenticate**) runs the login on the declaring host, writes tokens to that host's token store, and applies them without a restart.
 
 - **GitHub Copilot** shows the verification URL and a copyable user code, then flips to **Signed in** once the device is approved on github.com.
 - **ChatGPT** opens the authorize URL in a new tab. OpenAI redirects that tab to `http://localhost:1455/auth/callback`, so a listener has to run on the machine the browser runs on. When the browser runs on a different host from the backend, use **Catch the ChatGPT localhost:1455 redirect on** to pick the host running the browser; that peer catches the redirect and relays it to the declaring host.
 
 When no listener is available, because another login holds port 1455 or no peer is online, the panel says why. Expand **Paste the redirect URL**, copy the full `http://localhost:1455/auth/callback?code=<code>&state=<state>` address from the browser, and submit it. An unfinished ChatGPT attempt expires after 10 minutes.
 
-**Add another OAuth backend** builds a `model_backends.js` entry with its own `token_store_path` for a second account. Add it to the config, reload Bound (`SIGHUP` or a restart), then sign it in from the panel.
+**Add another OAuth backend** builds a backend entry with its own `token_store_path` for a second account. Add it under `models.backends` in `config/config.js`, reload Bound (`SIGHUP` or a restart), then sign it in from the panel.
 
 For the underlying endpoints, see the [HTTP API reference](/bound/reference/http-api/).
 
@@ -138,11 +142,13 @@ bound login --copilot --token-store-path copilot-work.json
 
 ```js
 export default {
-  backends: [
-    { id: "copilot", provider: "github-copilot" },
-    { id: "copilot-work", provider: "github-copilot", token_store_path: "copilot-work.json" },
-  ],
-  default: "copilot",
+  models: {
+    backends: [
+      { id: "copilot", provider: "github-copilot" },
+      { id: "copilot-work", provider: "github-copilot", token_store_path: "copilot-work.json" },
+    ],
+    default: "copilot",
+  },
 };
 ```
 
@@ -158,8 +164,10 @@ An `anthropic` entry needs an `api_key`. With no `model`, it expands into one ba
 
 ```js
 export default {
-  backends: [{ id: "anthropic", provider: "anthropic", api_key: process.env.ANTHROPIC_API_KEY }],
-  default: "anthropic-claude-sonnet-5",
+  models: {
+    backends: [{ id: "anthropic", provider: "anthropic", api_key: process.env.ANTHROPIC_API_KEY }],
+    default: "anthropic-claude-sonnet-5",
+  },
 };
 ```
 
@@ -171,38 +179,40 @@ To generate a starting config from the AWS credential chain, run `bound init --b
 
 ```js
 export default {
-  backends: [
-    {
-      // One namespace entry per (profile, region); the ID is free-form.
-      id: "bedrock-us-east-1",
-      provider: "bedrock",
-      region: "us-east-1",
-      profile: "my-aws-profile",
-      // Preferred cross-region inference-profile scope for models that
-      // require one. Default "global"; falls back to the geo profile.
-      cross_region: "global",
-      // Blanket reasoning and cache controls inherited by every expanded backend.
-      thinking: { type: "adaptive", display: "summarized" },
-      cache_ttl: "1h",
-      // Per-model overrides, keyed by the bare foundation-model ID.
-      model_overrides: {
-        "anthropic.claude-haiku-5-5": {
-          logical_model: "haiku",
-          effort: "medium",
-          // A per-model `price(turn)` callback is the per-model analogue of the
-          // per-backend `price`: JS config only. Use it for a model whose rate
-          // neither Bedrock nor `models.dev` publishes, such as a tiered
-          // long-context price step.
-          price(turn) {
-            return turn.inputTokens > 100_000
-              ? (turn.inputTokens * 0.5 + turn.outputTokens * 2.5) / 1_000_000
-              : (turn.inputTokens * 0.1 + turn.outputTokens * 0.5) / 1_000_000;
+  models: {
+    backends: [
+      {
+        // One namespace entry per (profile, region); the ID is free-form.
+        id: "bedrock-us-east-1",
+        provider: "bedrock",
+        region: "us-east-1",
+        profile: "my-aws-profile",
+        // Preferred cross-region inference-profile scope for models that
+        // require one. Default "global"; falls back to the geo profile.
+        cross_region: "global",
+        // Blanket reasoning and cache controls inherited by every expanded backend.
+        thinking: { type: "adaptive", display: "summarized" },
+        cache_ttl: "1h",
+        // Per-model overrides, keyed by the bare foundation-model ID.
+        model_overrides: {
+          "anthropic.claude-haiku-5-5": {
+            logical_model: "haiku",
+            effort: "medium",
+            // A per-model `price(turn)` callback is the per-model analogue of the
+            // per-backend `price`: JS config only. Use it for a model whose rate
+            // neither Bedrock nor `models.dev` publishes, such as a tiered
+            // long-context price step.
+            price(turn) {
+              return turn.inputTokens > 100_000
+                ? (turn.inputTokens * 0.5 + turn.outputTokens * 2.5) / 1_000_000
+                : (turn.inputTokens * 0.1 + turn.outputTokens * 0.5) / 1_000_000;
+            },
           },
         },
       },
-    },
-  ],
-  default: "bedrock-us-east-1",
+    ],
+    default: "bedrock-us-east-1",
+  },
 };
 ```
 
@@ -224,15 +234,17 @@ GPT and Claude models are served through the `bedrock` provider per AWS's recomm
 
 ```js
 export default {
-  backends: [
-    {
-      id: "mantle-us-east-1",
-      provider: "bedrock-mantle",
-      region: "us-east-1",
-      profile: "my-aws-profile",
-    },
-  ],
-  default: "mantle-us-east-1-openai.gpt-5.4",
+  models: {
+    backends: [
+      {
+        id: "mantle-us-east-1",
+        provider: "bedrock-mantle",
+        region: "us-east-1",
+        profile: "my-aws-profile",
+      },
+    ],
+    default: "mantle-us-east-1-openai.gpt-5.4",
+  },
 };
 ```
 
@@ -244,17 +256,19 @@ An `opencode-go` entry with no `model` is a self-configuring namespace for its A
 
 ```js
 export default {
-  backends: [
-    {
-      id: "opencode-go",
-      provider: "opencode-go",
-      api_key: process.env.OPENCODE_API_KEY,
-      model_overrides: {
-        "deepseek-v4.1-flash": { logical_model: "deepseek-flash" },
+  models: {
+    backends: [
+      {
+        id: "opencode-go",
+        provider: "opencode-go",
+        api_key: process.env.OPENCODE_API_KEY,
+        model_overrides: {
+          "deepseek-v4.1-flash": { logical_model: "deepseek-flash" },
+        },
       },
-    },
-  ],
-  default: "opencode-go-deepseek-v4.1-flash",
+    ],
+    default: "opencode-go-deepseek-v4.1-flash",
+  },
 };
 ```
 
@@ -268,8 +282,10 @@ A `umans` backend is always a namespace entry with `provider`, `id`, and `api_ke
 
 ```js
 export default {
-  backends: [{ provider: "umans", id: "umans", api_key: "sk-..." }],
-  default: "umans",
+  models: {
+    backends: [{ provider: "umans", id: "umans", api_key: "sk-..." }],
+    default: "umans",
+  },
 };
 ```
 
@@ -281,17 +297,19 @@ A `umans` entry rejects `model`, `context_window`, `capabilities`, and nondefaul
 
 ```js
 export default {
-  backends: [
-    {
-      id: "cerebras",
-      provider: "cerebras",
-      api_key: process.env.CEREBRAS_API_KEY,
-      model_overrides: {
-        "gpt-oss-120b": { context_window: 131072, logical_model: "gpt-oss-120b" },
+  models: {
+    backends: [
+      {
+        id: "cerebras",
+        provider: "cerebras",
+        api_key: process.env.CEREBRAS_API_KEY,
+        model_overrides: {
+          "gpt-oss-120b": { context_window: 131072, logical_model: "gpt-oss-120b" },
+        },
       },
-    },
-  ],
-  default: "cerebras-gpt-oss-120b",
+    ],
+    default: "cerebras-gpt-oss-120b",
+  },
 };
 ```
 
@@ -314,18 +332,20 @@ An `openai-compatible` entry needs a `base_url` and, if the endpoint requires on
 
 ```js
 export default {
-  backends: [
-    {
-      id: "example",
-      provider: "openai-compatible",
-      base_url: "https://api.example.com/v1",
-      api_key: process.env.EXAMPLE_API_KEY,
-      model_overrides: {
-        "example-model": { context_window: 128000 },
+  models: {
+    backends: [
+      {
+        id: "example",
+        provider: "openai-compatible",
+        base_url: "https://api.example.com/v1",
+        api_key: process.env.EXAMPLE_API_KEY,
+        model_overrides: {
+          "example-model": { context_window: 128000 },
+        },
       },
-    },
-  ],
-  default: "example-example-model",
+    ],
+    default: "example-example-model",
+  },
 };
 ```
 
@@ -333,6 +353,6 @@ To price a model that no source prices, add a [`price(turn)` callback](/bound/re
 
 ## Next steps
 
-- Read the [`model_backends` reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson) for every field, capability override, and pricing rule.
+- Read the [`models` section reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson) for every field, capability override, and pricing rule.
 - Read [Inference](/bound/concepts/inference/) for how Bound routes a turn to a backend.
-- Run `boundctl config reload model_backends` after editing the file, as described in [CLI and operations](/bound/operations/cli/#reload-configuration).
+- Run `boundctl config reload model_backends` after editing `config/config.js` or `config/config.json`, as described in [CLI and operations](/bound/operations/cli/#reload-configuration).

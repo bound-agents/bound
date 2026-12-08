@@ -23,42 +23,48 @@ Bound connects with the `Guilds`, `GuildMessages`, `DirectMessages`, and `Messag
 
 ## Configure the connector
 
-Add a Discord entry to `platforms.json`, or to `platforms.js` for JavaScript configuration:
+Add a `platforms` section to `config/config.json` (or `config/config.js` for JavaScript configuration):
 
 ```json
 {
-  "connectors": [
-    {
-      "platform": "discord",
-      "token": "${DISCORD_BOT_TOKEN}",
-      "allowed_users": ["123456789012345678"]
-    }
-  ]
+  "platforms": {
+    "connectors": [
+      {
+        "platform": "discord",
+        "token": "${DISCORD_BOT_TOKEN}",
+        "allowed_users": ["123456789012345678"]
+      }
+    ]
+  }
 }
 ```
+
+Standalone `platforms.json` and `platforms.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file.
 
 - `token` is the bot token. Use an environment reference so the secret stays out of the file.
 - `allowed_users` lists Discord user IDs. It filters DM authors and interactions. Guild channels are gated by the channel binding instead, so any member of a bound channel can trigger the agent.
 
-For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `30000`) sets how long a leader may be silent before a standby takes over. Only the leader host runs the Discord gateway connection. See [Multi-host](/bound/operations/multi-host/) and the [`platforms.json` reference](/bound/reference/configuration/#platformsjs--platformsjson).
+For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `30000`) sets how long a leader may be silent before a standby takes over. Only the leader host runs the Discord gateway connection. See [Multi-host](/bound/operations/multi-host/) and the [`platforms` section reference](/bound/reference/configuration/#platformsjs--platformsjson).
 
 ## Map Discord users to Bound users
 
-Add each person's Discord user ID to `allowlist.json` so Bound recognizes them across interfaces:
+Add each person's Discord user ID to the `allowlist` section of `config/config.json` (or `config/config.js`) so Bound recognizes them across interfaces:
 
 ```json
 {
-  "default_web_user": "alice",
-  "users": {
-    "alice": {
-      "display_name": "Alice",
-      "platforms": { "discord": "123456789012345678" }
+  "allowlist": {
+    "default_web_user": "alice",
+    "users": {
+      "alice": {
+        "display_name": "Alice",
+        "platforms": { "discord": "123456789012345678" }
+      }
     }
   }
 }
 ```
 
-To copy a user ID, enable **Developer Mode** in Discord settings, then right-click the user and select **Copy User ID**. See the [`allowlist.json` reference](/bound/reference/configuration/#allowlistjs--allowlistjson).
+To copy a user ID, enable **Developer Mode** in Discord settings, then right-click the user and select **Copy User ID**. See the [`allowlist` section reference](/bound/reference/configuration/#allowlistjs--allowlistjson).
 
 ## Start Bound and bind a channel
 
@@ -74,4 +80,4 @@ To copy a user ID, enable **Developer Mode** in Discord settings, then right-cli
 3. Ask the agent to attach a channel or DM using the `connector` tool (`attach` action). Attaching creates a connector binding and a task that handles incoming messages.
 4. Send a message in the bound channel or DM. The agent replies there.
 
-To inspect or detach bindings, open **Connections > Connector bindings** in the [web UI](/bound/interfaces/web-ui/#connections). The [agent system](/bound/concepts/agent-system/) page explains how bound tasks handle events.
+To inspect or detach bindings, open **Interchanges > Platform connectors** in the [web UI](/bound/interfaces/web-ui/#interchanges). The [agent system](/bound/concepts/agent-system/) page explains how bound tasks handle events.

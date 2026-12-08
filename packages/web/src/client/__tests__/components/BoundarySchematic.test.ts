@@ -169,20 +169,70 @@ describe("BoundarySchematic in InterchangesShell", () => {
 		await dom.settle();
 		expect(window.location.hash).toBe("#/interchanges/credentials");
 
-		(target.querySelector('[data-landmark="bms-jails"]') as SVGElement).dispatchEvent(
+		(target.querySelector('[data-landmark="remote-mcp"]') as SVGElement).dispatchEvent(
 			new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
 		);
 		await dom.settle();
 		expect(window.location.hash).toBe("#/interchanges");
+
+		// Narrow-viewport tab strip routes through the same selection handler.
+		(target.querySelector('.boundary-tab[data-tab="credentials"]') as HTMLElement).dispatchEvent(
+			new window.MouseEvent("click", { bubbles: true, cancelable: true }),
+		);
+		await dom.settle();
+		expect(window.location.hash).toBe("#/interchanges/credentials");
 	});
 
-	it("exposes every zone and landmark as a keyboard-reachable button", async () => {
+	it("highlights only the MCP landmarks when MCP is active, never Execution Zones", async () => {
+		routeLive();
+		const { target } = await mountShell("mcp");
+		expect(target.querySelectorAll("[data-zone].active").length).toBe(0);
+		const activeLandmarks = Array.from(target.querySelectorAll("[data-landmark].active")).map((l) =>
+			l.getAttribute("data-landmark"),
+		);
+		expect(activeLandmarks).toEqual(["remote-mcp", "local-mcp"]);
+		const execution = target.querySelector('[data-zone="execution"]');
+		expect(execution?.classList.contains("informational")).toBe(true);
+		expect(execution?.classList.contains("active")).toBe(false);
+		for (const id of ["boundless-sandboxes", "bms-jails"]) {
+			expect(target.querySelector(`[data-landmark="${id}"]`)?.classList.contains("active")).toBe(
+				false,
+			);
+		}
+	});
+
+	it("marks only the connectors landmark when connectors is active", async () => {
+		routeLive();
+		const { target } = await mountShell("connectors");
+		expect(target.querySelectorAll("[data-zone].active").length).toBe(0);
+		expect(
+			Array.from(target.querySelectorAll("[data-landmark].active")).map((l) =>
+				l.getAttribute("data-landmark"),
+			),
+		).toEqual(["platform-connectors"]);
+		expect(
+			target.querySelector('.boundary-tab[data-tab="connectors"] .tab-count')?.textContent,
+		).toBe("1");
+		expect(target.querySelector('.boundary-tab[data-tab="mcp"] .tab-count')?.textContent).toBe("2");
+	});
+
+	it("exposes navigable zones and landmarks as buttons and Execution Zones as read-only", async () => {
 		routeLive();
 		const { target } = await mountShell("mcp");
 		for (const el of target.querySelectorAll("[data-zone], [data-landmark]")) {
-			expect(el.getAttribute("role")).toBe("button");
-			expect(el.getAttribute("tabindex")).toBe("0");
 			expect(el.getAttribute("aria-label")).toBeTruthy();
+			const informational = el.classList.contains("informational");
+			expect(el.getAttribute("role")).toBe(
+				informational ? (el.hasAttribute("data-zone") ? "group" : "img") : "button",
+			);
+			expect(el.getAttribute("tabindex")).toBe(informational ? null : "0");
 		}
+		// Clicking a read-only landmark does not navigate.
+		window.location.hash = "#/interchanges/connectors";
+		(target.querySelector('[data-landmark="bms-jails"]') as SVGElement).dispatchEvent(
+			new window.MouseEvent("click", { bubbles: true }),
+		);
+		await dom.settle();
+		expect(window.location.hash).toBe("#/interchanges/connectors");
 	});
 });

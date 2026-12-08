@@ -40,6 +40,22 @@ describe("SectionHeader", () => {
 		expect(target.querySelector(".number")).toBeNull();
 	});
 
+	it("compact mode renders a toolbar h2 with no Nº kicker or h1", async () => {
+		const { target } = await mountHeader({
+			title: "Webhooks",
+			subtitle: "Inbound triggers",
+			number: 6,
+			compact: true,
+			actions: createRawSnippet(() => ({ render: () => "<button>New</button>" })),
+		});
+		expect(target.querySelector(".section-header.toolbar")).not.toBeNull();
+		expect(target.querySelector("h1")).toBeNull();
+		expect(target.querySelector("h2.toolbar-title")?.textContent).toBe("Webhooks");
+		expect(target.querySelector(".toolbar-subtitle")?.textContent).toBe("Inbound triggers");
+		expect(target.textContent).not.toContain("Nº");
+		expect(target.querySelector(".actions")?.textContent).toContain("New");
+	});
+
 	it("renders the actions snippet", async () => {
 		const { target } = await mountHeader({
 			title: "Lines",

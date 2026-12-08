@@ -13,7 +13,7 @@ Use this guide to receive a signed event from GitHub and process it with Bound.
 
 ## 1. Create a GitHub webhook in Bound
 
-1. Open **Connections > Webhooks > Create**.
+1. Open **Timetable > Webhooks > Create**.
 2. Enter a unique name.
 3. Choose the `github` signature format.
 4. Save the webhook.
@@ -59,7 +59,7 @@ event-driven work proceeds after delivery, read [Agent loop and work lifecycle](
 
 ## Manage webhooks
 
-Use **Connections > Webhooks** to edit settings, rotate a secret, inspect deliveries, or
+Use **Timetable > Webhooks** to edit settings, rotate a secret, inspect deliveries, or
 delete a webhook. A webhook's name is immutable. After rotating a secret, update the sending
 service with the new value.
 
@@ -79,7 +79,7 @@ must be within five minutes of the event timestamp.
 :::danger[Unauthenticated deliveries]
 The `none` format accepts requests without signature validation. Bound rejects creation and
 delivery for this format unless the cluster-wide unauthenticated-webhook switch is enabled in
-**Connections > Webhooks** (or via `boundctl webhook allow-unauthenticated`). Enable it only
+**Timetable > Webhooks** (or via `boundctl webhook allow-unauthenticated`). Enable it only
 behind a network boundary that prevents untrusted requests.
 :::
 

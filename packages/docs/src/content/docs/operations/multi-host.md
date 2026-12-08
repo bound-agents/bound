@@ -6,10 +6,12 @@ description: Connect a hub and one or more spokes, then verify synchronized stat
 Use this guide to connect your first hub and spoke, verify the connection, and then add more
 spokes.
 
-A **host** is one Bound installation. The **hub** is the host whose `sync.json` has no `hub`
-field. A **spoke** is a host whose `sync.json` sets `hub` to the reachable URL of the hub.
-Model backend choices are independent of these sync roles: a hub or spoke can use any
-supported backend needed on that host.
+A **host** is one Bound installation. The **hub** is the host whose `sync` section in
+`config/config.js` (or `config/config.json`) has no `hub` field. A **spoke** is a host whose `sync`
+section sets `hub` to the reachable URL of the hub. Standalone `sync.json` and `keyring.json` files
+are deprecated; run `boundctl config consolidate --write` to migrate legacy files. Model backend
+choices are independent of these sync roles: a hub or spoke can use any supported backend needed on
+that host.
 
 ## Prerequisites
 
@@ -33,8 +35,8 @@ bound init --bedrock --region us-east-1 --name hub-host
 ```
 
 This backend is only an example. Choose the backend preset appropriate for this host. The
-`--with-sync` option creates a spoke template with `{ "hub": "primary-host" }`, so that
-template must not be used unchanged on a hub. If the hub has a `sync.json` for other sync
+`--with-sync` option adds a spoke `sync` section (`{ hub: "primary-host" }`) to `config/config.js`,
+so do not use that template unchanged on a hub. If the hub has a `sync` section for other sync
 settings, omit the `hub` field.
 
 ## 2. Initialize and configure the spoke
@@ -46,19 +48,21 @@ template:
 bound init --ollama --with-sync --name spoke-1
 ```
 
-Replace the generated placeholder in the spoke's `sync.json` with the full URL that this
-spoke can use to reach the hub. For example:
+Replace the generated placeholder in the spoke's `sync` section of `config/config.js` (or
+`config/config.json`) with the full URL that this spoke can use to reach the hub. For example:
 
 ```json
 {
-  "hub": "ws://hub.example.com:3000"
+  "sync": {
+    "hub": "ws://hub.example.com:3000"
+  }
 }
 ```
 
-Use `wss://` when the sync endpoint is configured for TLS. In the spoke's `keyring.json`, add a
-matching entry for that exact hub URL and the hub's public key. Operators manage `keyring.json`
-entries directly. Follow the instructions printed by `bound init` and the
-[`sync.json` configuration reference](/bound/reference/configuration/#syncjs--syncjson) for the
+Use `wss://` when the sync endpoint is configured for TLS. In the spoke's `keyring` section, add a
+matching entry for that exact hub URL and the hub's public key. Operators manage `keyring` entries
+directly. Follow the instructions printed by `bound init` and the
+[`sync` section reference](/bound/reference/configuration/#syncjs--syncjson) for the
 keyring and URL fields.
 
 ## 3. Start the hub, then the spoke
@@ -106,7 +110,7 @@ boundctl set-hub hub-host
 ```
 
 `set-hub` records the hub designation in synchronized cluster configuration. Configure
-`sync.json` and `keyring.json` separately.
+the `sync` and `keyring` sections separately.
 
 Use `--wait` to wait for registered peers' sync timestamps to advance past the write:
 
@@ -137,10 +141,10 @@ maintenance window; the commands below do not provide an atomic transition or ro
 
    The command pauses new scheduled work, waits for locally running tasks to finish, updates
    the synchronized hub designation, and resumes scheduling. Run it on the current hub and
-   handle task migration, `sync.json`, `keyring.json`, and DNS changes separately. If the
+   handle task migration, `sync` and `keyring` config sections, and DNS changes separately. If the
    timeout expires, the command proceeds with the designation change and reports a warning.
-4. Manually update every affected spoke's `sync.json` to the replacement's reachable full URL
-   and update `keyring.json` with the matching URL and public key. Make any required DNS or
+4. Manually update every affected spoke's `sync` section to the replacement's reachable full URL
+   and update its `keyring` section with the matching URL and public key. Make any required DNS or
    network changes, then restart or reconnect each spoke.
 5. Run `boundctl sync-status` and inspect **Network** to verify actual connections and expected
    synchronized state before resuming normal work.
@@ -154,7 +158,7 @@ A `chatgpt-oauth` or `github-copilot` backend declared on a headless hub or remo
 signed in from any online node in the cluster. Tokens stay on the host that declares the backend
 and take effect without a restart.
 
-- **Web UI:** Open **Settings > Models > OAuth providers** on any online host. Backends declared
+- **Web UI:** Open **Network > Model routing > OAuth providers** on any online host. Backends declared
   on peers appear with an `on <host>` label. Select **Sign in** (or **Re-authenticate**). For
   ChatGPT, set **Catch the ChatGPT localhost:1455 redirect on** to the host running your browser
   so it relays the callback to the declaring host.
@@ -167,19 +171,22 @@ for provider-specific steps and the redirect-URL paste fallback.
 ## Tune a slow inference relay
 
 Keep the default relay timeouts unless a slow inference backend needs more time. To set an
-inference timeout, edit the spoke's `sync.json` while preserving its full hub URL:
+inference timeout, edit the spoke's `sync` section in `config/config.json` (or `config/config.js`)
+while preserving its full hub URL:
 
 ```json
 {
-  "hub": "ws://hub.example.com:3000",
-  "relay": {
-    "enabled": true,
-    "inference_timeout_ms": 300000
+  "sync": {
+    "hub": "ws://hub.example.com:3000",
+    "relay": {
+      "enabled": true,
+      "inference_timeout_ms": 300000
+    }
   }
 }
 ```
 
-See the [`sync.json` reference](/bound/reference/configuration/#syncjs--syncjson) for all relay and
+See the [`sync` section reference](/bound/reference/configuration/#syncjs--syncjson) for all relay and
 WebSocket fields. A larger timeout extends how long the relay waits for a response.
 
 ## Troubleshoot the cluster

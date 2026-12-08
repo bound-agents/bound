@@ -13,6 +13,9 @@
 	import { mermaid } from "../lib/mermaid";
 	import { deleteControlsFor } from "./skills-view-logic";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	let skills: SkillResponse[] = $state([]);
 	let mcpSkills: McpSkillResponse[] = $state([]);
 	let loading = $state(true);
@@ -136,9 +139,9 @@
 	});
 </script>
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={6} title="Skills">
+		<SectionHeader compact={embedded} title="Skills">
 			{#snippet actions()}
 				<Btn
 					variant="primary"
@@ -179,7 +182,7 @@
 				/>
 			{/if}
 
-			<SectionHeader number={7} title="MCP Skills" />
+			<SectionHeader compact={embedded} title="MCP Skills" />
 			{#if mcpSkills.length === 0}
 				<div class="state">
 					<p>No connected MCP server serves skills.</p>
@@ -450,17 +453,6 @@
 		display: flex;
 		gap: 8px;
 		align-items: center;
-	}
-
-	.action-bar input {
-		flex: 1;
-		padding: 6px 8px;
-		background: var(--paper);
-		border: 1px solid var(--rule-soft);
-		color: var(--ink);
-		font-family: var(--font-display);
-		font-size: 12px;
-		border-radius: 0;
 	}
 
 	:global(.skill-content h1),

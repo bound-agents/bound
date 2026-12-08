@@ -9,18 +9,23 @@
 	import { client } from "../lib/bound";
 	import {
 		buildEgoGraph,
+		buildGraphIndex,
 		buildSchematic,
+		buildSearchIndex,
 		clusterCenter,
 		type EgoNode,
+		indexBySource,
 		interchangePath,
 		layoutMacro,
-		searchNodes,
+		searchIndex,
 		shortLabel,
 		type Tier,
 		tierOf,
 	} from "../lib/memory-schematic";
 	import { getLineCssVar } from "../lib/metro-lines";
-	import MemoryCurator from "./MemoryCurator.svelte";
+
+	// Lazy-load MemoryCurator so Markdown + Shiki do not load on initial System Map paint (#257).
+	const loadMemoryCurator = () => import("./MemoryCurator.svelte");
 
 	// Memory Graph (#498): a bounded two-level schematic instead of a pannable
 	// canvas. Macro = pinned trunk + namespace cluster stations joined by
@@ -58,7 +63,9 @@
 
 	type Focus = { kind: "cluster"; id: string } | { kind: "node"; key: string } | null;
 
-	let graph = $state<MemoryGraphResponse | null>(null);
+	// Raw state: thousands of nodes and edges are replaced wholesale on each load,
+	// never mutated in place, so deep reactive proxies would only add cost.
+	let graph = $state.raw<MemoryGraphResponse | null>(null);
 	let meta = $state<MemoryCurationMeta | null>(null);
 	let loading = $state(true);
 	let error = $state<string | null>(null);
@@ -114,8 +121,11 @@
 	const threadColorMap = $derived(new Map(threads.map((t) => [t.id, t.color] as const)));
 	const nodes = $derived(graph?.nodes ?? []);
 	const edges = $derived(graph?.edges ?? []);
-	const nodeByKey = $derived(new Map(nodes.map((n) => [n.key, n] as const)));
+	const graphIndex = $derived(buildGraphIndex(nodes, edges));
+	const nodeByKey = $derived(graphIndex.byKey);
 	const schematic = $derived(buildSchematic(nodes, edges));
+	const bySource = $derived(indexBySource(nodes, schematic));
+	const searchable = $derived(buildSearchIndex(nodes));
 	const clusterById = $derived(new Map(schematic.clusters.map((c) => [c.id, c] as const)));
 	const macro = $derived(layoutMacro(schematic.clusters, narrow));
 	const maxWeight = $derived(Math.max(1, ...schematic.interchanges.map((i) => i.weight)));
@@ -126,33 +136,13 @@
 		return c != null ? getLineCssVar(c) : "var(--ink-2)";
 	}
 
-	// Thread hover filtering (#257): pinned rules and clusters the thread wrote.
+	// Thread hover filtering (#257): pinned rules and clusters the thread wrote,
+	// read from the per-source index so hover never scans every node.
 	const threadActive = $derived(Boolean(selectedThreadId));
-	const touchedPinned = $derived(
-		new Set(
-			selectedThreadId
-				? schematic.pinned.filter((n) => n.source === selectedThreadId).map((n) => n.key)
-				: [],
-		),
-	);
-	const touchedClusters = $derived(
-		new Map(
-			selectedThreadId
-				? schematic.clusters
-						.filter((c) => c.sources.has(selectedThreadId))
-						.map(
-							(c) =>
-								[
-									c.id,
-									c.keys.filter((k) => nodeByKey.get(k)?.source === selectedThreadId).length,
-								] as const,
-						)
-				: [],
-		),
-	);
-	const hoveredCount = $derived(
-		selectedThreadId ? nodes.filter((n) => n.source === selectedThreadId).length : 0,
-	);
+	const footprint = $derived(selectedThreadId ? bySource.get(selectedThreadId) : undefined);
+	const touchedPinned = $derived(footprint?.pinnedKeys ?? new Set<string>());
+	const touchedClusters = $derived(footprint?.clusterCounts ?? new Map<string, number>());
+	const hoveredCount = $derived(footprint?.total ?? 0);
 	const hoveredThreadColorCss = $derived(
 		hoveredThreadColor != null ? getLineCssVar(hoveredThreadColor) : null,
 	);
@@ -162,14 +152,14 @@
 	const pinnedCap = $derived(Math.max(meta?.pinned.count_cap ?? 0, schematic.pinned.length, 1));
 	const pinnedFreePct = $derived(Math.max(0, 100 - (schematic.pinned.length / pinnedCap) * 100));
 
-	const searchHits = $derived(searchNodes(nodes, query));
+	const searchHits = $derived(searchIndex(searchable, query));
 
 	// Micro level.
 	const focusKey = $derived.by<string | null>(() => {
 		if (!focus) return null;
 		if (focus.kind === "node") return nodeByKey.has(focus.key) ? focus.key : null;
 		const c = clusterById.get(focus.id);
-		return c ? clusterCenter(c, nodes, edges) : null;
+		return c ? clusterCenter(c, nodes, edges, graphIndex) : null;
 	});
 	const focusCluster = $derived.by(() => {
 		if (focus?.kind === "cluster") return clusterById.get(focus.id) ?? null;
@@ -185,6 +175,7 @@
 					edges,
 					narrow,
 					focus?.kind === "cluster" ? (focusCluster?.keys ?? []) : [],
+					graphIndex,
 				)
 			: null,
 	);
@@ -274,10 +265,7 @@
 
 <div class="memory-graph" class:narrow>
 	<div class="header">
-		<div class="titles">
-			<div class="kicker">Memory Graph</div>
-			<h2 class="title">Memory</h2>
-		</div>
+		<h2 class="title">Memory</h2>
 		<div class="spacer"></div>
 		<div class="search-wrap">
 			<input
@@ -596,13 +584,16 @@
 				</button>
 			{/if}
 			{#if focusKey}
-				<MemoryCurator
-					entryKey={focusKey}
-					{meta}
-					onChanged={refresh}
-					onSelect={openNode}
-					{onDeleted}
-				/>
+				{#await loadMemoryCurator() then mod}
+					{@const MemoryCurator = mod.default}
+					<MemoryCurator
+						entryKey={focusKey}
+						{meta}
+						onChanged={refresh}
+						onSelect={openNode}
+						{onDeleted}
+					/>
+				{/await}
 			{/if}
 			<div class="prune">
 				<span class="kicker">Prefix prune</span>
@@ -652,7 +643,7 @@
 		color: var(--ink-3);
 	}
 	.title {
-		margin: 2px 0 0;
+		margin: 0;
 		font-family: var(--font-header);
 		font-size: 28px;
 		font-weight: 700;

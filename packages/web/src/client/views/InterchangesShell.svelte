@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { tick } from "svelte";
 	import BoundarySchematic from "../components/BoundarySchematic.svelte";
-	import SubNavStrip from "../components/SubNavStrip.svelte";
 	import { type BoundarySection, SECTION_HASH } from "../lib/boundary-schematic";
 	import ConnectorBindingsView from "./ConnectorBindingsView.svelte";
 	import CredentialsView from "./CredentialsView.svelte";
@@ -15,22 +14,9 @@
 
 	let { section }: Props = $props();
 
-	// External boundaries: where the cluster meets outside systems.
-	const SECTIONS = [
-		{ id: "mcp", label: "MCP Servers", desc: "Cluster tool inventory", hash: "#/interchanges" },
-		{
-			id: "connectors",
-			label: "Platform connectors",
-			desc: "Platform event subscriptions",
-			hash: "#/interchanges/connectors",
-		},
-		{
-			id: "credentials",
-			label: "Credential vault",
-			desc: "Encrypted cluster secrets",
-			hash: "#/interchanges/credentials",
-		},
-	] as const;
+	// External boundaries: where the cluster meets outside systems. The
+	// Boundary schematic is the section navigator (with a tab-strip fallback
+	// below 640px), so there is no separate SubNavStrip above it.
 
 	let panel = $state<HTMLElement | null>(null);
 
@@ -43,15 +29,14 @@
 </script>
 
 <div class="tab-shell">
-	<SubNavStrip label="Interchanges sections" items={SECTIONS} active={section} />
 	<BoundarySchematic active={section} onselect={selectSection} />
 	<div class="tab-content" bind:this={panel} data-section={section}>
 		{#if section === "connectors"}
-			<ConnectorBindingsView />
+			<ConnectorBindingsView embedded />
 		{:else if section === "credentials"}
-			<CredentialsView />
+			<CredentialsView embedded />
 		{:else}
-			<McpServersView />
+			<McpServersView embedded />
 		{/if}
 	</div>
 </div>

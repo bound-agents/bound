@@ -35,6 +35,9 @@
 	let createError = $state<string | null>(null);
 	let destroyed = false;
 	let subscribedIds = new Set<string>();
+	// Serialized page-1 response from the previous poll; an identical response
+	// skips rebuilding the thread maps (and every view derived from them).
+	let lastPage1Signature: string | null = null;
 
 	const threads = $derived.by(() => {
 		const arr = [...threadsById.values()];
@@ -59,9 +62,7 @@
 			: threads,
 	);
 
-	const hoveredThread = $derived(
-		hoveredThreadId ? threads.find((t) => t.id === hoveredThreadId) : null,
-	);
+	const hoveredThread = $derived(hoveredThreadId ? threadsById.get(hoveredThreadId) : null);
 
 	// Merge a freshly-fetched batch into the local map and seed status/subscriptions.
 	// `prunePage1Window` is true only for the polling fetch; it removes any cached
@@ -114,6 +115,17 @@
 		threadStatuses = status;
 	}
 
+	// When a poll returns exactly the previous page 1, the thread map is already
+	// current. Only the REST `active` flags still need reapplying, because WS
+	// status events may have moved them since (#42); touch the status map only
+	// when one actually differs.
+	function reapplyPage1Statuses(batch: ThreadListEntry[]): void {
+		if (batch.every((t) => threadStatuses.get(t.id)?.active === t.active)) return;
+		const status = new Map(threadStatuses);
+		for (const t of batch) status.set(t.id, { active: t.active });
+		threadStatuses = status;
+	}
+
 	// Refresh the visible head of the thread list. Polled every 15s plus run on
 	// mount; status updates between polls flow over the WS `thread:status`
 	// channel. Older paginated pages remain in the map - they don't get
@@ -121,7 +133,14 @@
 	async function loadThreads(): Promise<void> {
 		try {
 			const { threads: next, total } = await client.listThreadsPage({ limit: PAGE_SIZE });
+			if (destroyed) return;
 			totalThreadCount = total;
+			const signature = JSON.stringify(next);
+			if (signature === lastPage1Signature) {
+				reapplyPage1Statuses(next);
+				return;
+			}
+			lastPage1Signature = signature;
 			mergeBatch(next, { prunePage1Window: true });
 			// We only know "no more" definitively when the page came back short;
 			// a full page tells us nothing about further pages without paginating.
@@ -186,6 +205,8 @@
 		const current = next.get(id);
 		if (current) next.set(id, { ...current, title: updated.title });
 		threadsById = next;
+		// The local map now differs from the cached page-1 response.
+		lastPage1Signature = null;
 	}
 
 	function goToThread(id: string): void {
@@ -207,6 +228,10 @@
 		destroyed = true;
 		if (pollInterval !== null) clearInterval(pollInterval);
 		client.off("thread:status", handleThreadStatus);
+		// Release per-thread WS subscriptions so returning to the map does not
+		// accumulate them; the shared socket itself stays open.
+		for (const id of subscribedIds) client.unsubscribe(id);
+		subscribedIds = new Set();
 	});
 </script>
 

@@ -1,6 +1,5 @@
 <script lang="ts">
 	import SignalFlow from "../components/SignalFlow.svelte";
-	import SubNavStrip from "../components/SubNavStrip.svelte";
 	import type { SignalNodeId } from "../lib/signal-flow";
 	import ChecksView from "./ChecksView.svelte";
 	import RssFeedsView from "./RssFeedsView.svelte";
@@ -16,24 +15,8 @@
 	let { section }: Props = $props();
 
 	// Scheduled work and the event drivers that wake it. The Signal Flow
-	// schematic above the content (#503) summarizes every driver category;
-	// clicking a node switches to its table.
-	const SECTIONS = [
-		{ id: "tasks", label: "Tasks", desc: "Scheduled and event-driven runs", hash: "#/timetable" },
-		{
-			id: "webhooks",
-			label: "Webhooks",
-			desc: "Inbound HTTP triggers",
-			hash: "#/timetable/webhooks",
-		},
-		{ id: "rss", label: "RSS feeds", desc: "Polled feed subscriptions", hash: "#/timetable/rss" },
-		{
-			id: "prechecks",
-			label: "Pre-checks",
-			desc: "Gate commands before a run",
-			hash: "#/timetable/prechecks",
-		},
-	] as const;
+	// schematic (#503) is the section navigator: every driver category is one
+	// click from its table, with a vertical strip fallback below 640px.
 
 	const FLOW_NODE: Record<TimetableSection, SignalNodeId> = {
 		tasks: "cron",
@@ -44,17 +27,16 @@
 </script>
 
 <div class="tab-shell">
-	<SubNavStrip label="Timetable sections" items={SECTIONS} active={section} />
 	<SignalFlow active={FLOW_NODE[section]} />
 	<div class="tab-content">
 		{#if section === "webhooks"}
-			<WebhookView />
+			<WebhookView embedded />
 		{:else if section === "rss"}
-			<RssFeedsView />
+			<RssFeedsView embedded />
 		{:else if section === "prechecks"}
-			<ChecksView />
+			<ChecksView embedded />
 		{:else}
-			<Timetable />
+			<Timetable embedded />
 		{/if}
 	</div>
 </div>

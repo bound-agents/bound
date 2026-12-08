@@ -1,16 +1,21 @@
 <script lang="ts">
+	import type { Component } from "svelte";
 	import { onMount } from "svelte";
 	import TopBar from "./components/TopBar.svelte";
-	import { initMcpApps } from "./lib/mcp-apps-bootstrap";
 	import { isUnderRoute, parseLineRoute, routeSection } from "./lib/route-utils";
-	import AdvisoryView from "./views/AdvisoryView.svelte";
-	import DepotShell from "./views/DepotShell.svelte";
-	import InterchangesShell from "./views/InterchangesShell.svelte";
-	import LineView from "./views/LineView.svelte";
-	import MetricsView from "./views/MetricsView.svelte";
-	import NetworkShell from "./views/NetworkShell.svelte";
 	import SystemMap from "./views/SystemMap.svelte";
-	import TimetableShell from "./views/TimetableShell.svelte";
+
+	// Lazy-load non-landing views so the initial System Map bundle does not
+	// parse/evaluate Shiki, Mermaid, or other tab trees on first paint (#257).
+	// biome-ignore lint/suspicious/noExplicitAny: dynamic Svelte view loaders have heterogeneous props
+	type LazyViewLoader = () => Promise<{ default: Component<any> }>;
+	const loadLineView: LazyViewLoader = () => import("./views/LineView.svelte");
+	const loadTimetableShell: LazyViewLoader = () => import("./views/TimetableShell.svelte");
+	const loadNetworkShell: LazyViewLoader = () => import("./views/NetworkShell.svelte");
+	const loadInterchangesShell: LazyViewLoader = () => import("./views/InterchangesShell.svelte");
+	const loadAdvisoryView: LazyViewLoader = () => import("./views/AdvisoryView.svelte");
+	const loadMetricsView: LazyViewLoader = () => import("./views/MetricsView.svelte");
+	const loadDepotShell: LazyViewLoader = () => import("./views/DepotShell.svelte");
 
 	// Legacy routes from before the seven-tab consolidation (#497). Normalized
 	// via location.replace so the address bar, TopBar highlight, and history all
@@ -54,8 +59,16 @@
 			route = currentRoute();
 		});
 		// Connect to MCP App servers so persisted UI-bearing tool results can
-		// render. Fire-and-forget: failures are logged and never block the UI.
-		void initMcpApps();
+		// render. Loaded dynamically after first paint so the MCP Apps SDK + zod
+		// stay out of the initial System Map bundle and main-thread mount (#257).
+		const bootMcpApps = () => {
+			void import("./lib/mcp-apps-bootstrap").then(({ initMcpApps }) => initMcpApps());
+		};
+		if (typeof window.requestIdleCallback === "function") {
+			window.requestIdleCallback(bootMcpApps, { timeout: 2000 });
+		} else {
+			setTimeout(bootMcpApps, 0);
+		}
 	});
 
 	function screenLabel(r: string): string {
@@ -83,21 +96,44 @@
 				     graph) tears down and remounts: onMount-driven state (thread
 				     fetch, WS subscription, panel reconstruction guard) is all
 				     keyed to one threadId. -->
-				{#key lineRoute.threadId}
-					<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
-				{/key}
+				{#await loadLineView() then mod}
+					{@const LineView = mod.default}
+					{#key lineRoute.threadId}
+						<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
+					{/key}
+				{/await}
 			{:else if isUnderRoute(route, "/timetable")}
-				<TimetableShell section={routeSection(route, "/timetable", TIMETABLE_SECTIONS)} />
+				{#await loadTimetableShell() then mod}
+					{@const TimetableShell = mod.default}
+					<TimetableShell section={routeSection(route, "/timetable", TIMETABLE_SECTIONS)} />
+				{/await}
 			{:else if isUnderRoute(route, "/network")}
-				<NetworkShell section={routeSection(route, "/network", NETWORK_SECTIONS)} />
+				{#await loadNetworkShell() then mod}
+					{@const NetworkShell = mod.default}
+					<NetworkShell section={routeSection(route, "/network", NETWORK_SECTIONS)} />
+				{/await}
 			{:else if isUnderRoute(route, "/interchanges")}
-				<InterchangesShell section={routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)} />
+				{#await loadInterchangesShell() then mod}
+					{@const InterchangesShell = mod.default}
+					<InterchangesShell
+						section={routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)}
+					/>
+				{/await}
 			{:else if isUnderRoute(route, "/advisories")}
-				<AdvisoryView />
+				{#await loadAdvisoryView() then mod}
+					{@const AdvisoryView = mod.default}
+					<AdvisoryView />
+				{/await}
 			{:else if isUnderRoute(route, "/operations")}
-				<MetricsView />
+				{#await loadMetricsView() then mod}
+					{@const MetricsView = mod.default}
+					<MetricsView />
+				{/await}
 			{:else if isUnderRoute(route, "/depot")}
-				<DepotShell section={routeSection(route, "/depot", DEPOT_SECTIONS)} />
+				{#await loadDepotShell() then mod}
+					{@const DepotShell = mod.default}
+					<DepotShell section={routeSection(route, "/depot", DEPOT_SECTIONS)} />
+				{/await}
 			{:else}
 				<SystemMap />
 			{/if}

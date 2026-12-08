@@ -17,7 +17,11 @@
 
 	let { active }: Props = $props();
 
-	let flow = $state<SignalFlow | null>(null);
+	const EMPTY = { tasks: [], webhooks: [], rssFeeds: [], connectors: [], checks: [] };
+	// The schematic is the Timetable navigator, so it renders before data lands;
+	// counts read "—" until the first load settles.
+	let flow = $state<SignalFlow>(buildSignalFlow({ ...EMPTY, nowMs: Date.now() }));
+	let loaded = $state(false);
 
 	// Fixed schematic geometry (viewBox units): three columns, bounded rows.
 	const W = 720;
@@ -52,6 +56,7 @@
 			checks: value(checks, []),
 			nowMs: Date.now(),
 		});
+		loaded = true;
 	}
 
 	function position(id: SignalNodeId): { x: number; y: number } {
@@ -74,6 +79,7 @@
 	}
 
 	function counts(node: SignalNode): string {
+		if (!loaded) return "—";
 		const parts = [`${node.active} active`];
 		if (node.paused > 0) parts.push(`${node.paused} paused`);
 		return parts.join(" · ");
@@ -90,89 +96,92 @@
 		}
 	}
 
-	const allNodes = $derived(flow ? [...flow.sources, ...flow.filters, flow.firing] : []);
+	const allNodes = $derived([...flow.sources, ...flow.filters, flow.firing]);
+	// The active lane: edges touching the current node carry the accent.
+	const onLane = (from: SignalNodeId, to: SignalNodeId) =>
+		active !== undefined && (from === active || to === active);
 </script>
 
-{#if flow}
-	<section class="signal-flow" aria-label="Event driver signal flow">
-		<div class="columns" aria-hidden="true">
-			<span>Event sources</span><span>Pre-checks &amp; filters</span><span>Firing lines</span>
-		</div>
-		<svg class="flow-svg" viewBox="0 0 {W} {H}" role="group" aria-label="Signal flow schematic">
-			{#each flow.edges as edge (`${edge.from}-${edge.to}`)}
-				<path
-					class="edge"
-					class:dashed={edge.from === "cron" && edge.to === "prechecks"}
-					d={edgePath(edge.from, edge.to)}
-				/>
-				{#if edge.pulses > 0}
-					<circle class="pulse" r="3.5" data-edge={`${edge.from}-${edge.to}`}>
-						<animateMotion
-							dur="2.4s"
-							repeatCount="indefinite"
-							path={edgePath(edge.from, edge.to)}
-						/>
-					</circle>
-				{/if}
-			{/each}
-			{#each allNodes as node (node.id)}
-				{@const p = position(node.id)}
-				<g
-					class="node"
-					class:current={active === node.id}
-					data-node={node.id}
-					role="button"
-					tabindex="0"
-					aria-label="{node.label}: {counts(node)}, {node.pulses} recent"
-					onclick={() => open(node.id)}
-					onkeydown={(e) => onKey(e, node.id)}
-				>
-					<rect x={p.x} y={p.y} width={NODE_W} height={NODE_H} rx="3" />
-					<text class="label" x={p.x + 10} y={p.y + 16}>{node.label}</text>
-					<text class="meta" x={p.x + 10} y={p.y + 31}>
-						{node.id === "firing"
-							? `${flow.targets.threads} threads · ${flow.targets.tasks} tasks`
-							: counts(node)}
-					</text>
-					{#if node.pulses > 0}
-						<text class="pulses" x={p.x + NODE_W - 10} y={p.y + 16} text-anchor="end"
-							>{node.pulses}↯</text
-						>
-					{/if}
-				</g>
-			{/each}
-		</svg>
-
-		<ol class="flow-strip">
-			{#each allNodes as node (node.id)}
-				<li>
-					<button
-						class="strip-node"
-						class:current={active === node.id}
-						data-strip-node={node.id}
-						onclick={() => open(node.id)}
+<section class="signal-flow" aria-label="Timetable navigator" data-loaded={loaded}>
+	<div class="columns" aria-hidden="true">
+		<span>Event sources</span><span>Pre-checks &amp; filters</span><span>Firing lines</span>
+	</div>
+	<svg class="flow-svg" viewBox="0 0 {W} {H}" role="group" aria-label="Signal flow schematic">
+		{#each flow.edges as edge (`${edge.from}-${edge.to}`)}
+			<path
+				class="edge"
+				class:dashed={edge.from === "cron" && edge.to === "prechecks"}
+				class:lane={onLane(edge.from, edge.to)}
+				d={edgePath(edge.from, edge.to)}
+			/>
+			{#if edge.pulses > 0}
+				<circle class="pulse" r="3.5" data-edge={`${edge.from}-${edge.to}`}>
+					<animateMotion dur="2.4s" repeatCount="indefinite" path={edgePath(edge.from, edge.to)} />
+				</circle>
+			{/if}
+		{/each}
+		{#each allNodes as node (node.id)}
+			{@const p = position(node.id)}
+			<g
+				class="node"
+				class:current={active === node.id}
+				data-node={node.id}
+				aria-current={active === node.id ? "page" : undefined}
+				role="button"
+				tabindex="0"
+				aria-label="{node.label}: {counts(node)}, {node.pulses} recent"
+				onclick={() => open(node.id)}
+				onkeydown={(e) => onKey(e, node.id)}
+			>
+				<rect x={p.x} y={p.y} width={NODE_W} height={NODE_H} rx="3" />
+				<text class="label" x={p.x + 10} y={p.y + 16}>{node.label}</text>
+				<text class="meta" x={p.x + 10} y={p.y + 31}>
+					{node.id === "firing" && loaded
+						? `${flow.targets.threads} threads · ${flow.targets.tasks} tasks`
+						: counts(node)}
+				</text>
+				{#if node.pulses > 0}
+					<text class="pulses" x={p.x + NODE_W - 10} y={p.y + 16} text-anchor="end"
+						>{node.pulses}↯</text
 					>
-						<span class="label">{node.label}</span>
-						<span class="meta">{counts(node)}</span>
-						{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
-					</button>
-				</li>
-			{/each}
-		</ol>
-	</section>
-{/if}
+				{/if}
+			</g>
+		{/each}
+	</svg>
+
+	<ol class="flow-strip">
+		{#each allNodes as node (node.id)}
+			<li>
+				<button
+					class="strip-node"
+					class:current={active === node.id}
+					data-strip-node={node.id}
+					aria-current={active === node.id ? "page" : undefined}
+					onclick={() => open(node.id)}
+				>
+					<span class="label">{node.label}</span>
+					<span class="meta">{counts(node)}</span>
+					{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
+				</button>
+			</li>
+		{/each}
+	</ol>
+</section>
 
 <style>
+	/* One surface: the signal flow is the Timetable navigator itself. */
 	.signal-flow {
-		padding: 12px 36px 4px;
+		flex-shrink: 0;
+		padding: 10px 36px 8px;
 		border-bottom: 1px solid var(--rule-soft);
-		background: var(--paper);
+		background: var(--paper-2);
 	}
 
 	.columns {
 		display: grid;
 		grid-template-columns: repeat(3, 1fr);
 		max-width: 720px;
+		margin: 0 auto;
 		font-size: 10px;
 		font-weight: 600;
 		letter-spacing: 0.16em;
@@ -185,12 +194,18 @@
 		width: 100%;
 		max-width: 720px;
 		height: auto;
+		margin: 0 auto;
 	}
 
 	.edge {
 		fill: none;
 		stroke: var(--rule);
 		stroke-width: 1.5;
+	}
+
+	.edge.lane {
+		stroke: var(--accent);
+		stroke-width: 2;
 	}
 
 	.edge.dashed {
@@ -206,16 +221,27 @@
 	}
 
 	.node rect {
-		fill: var(--paper-2);
+		fill: var(--paper);
 		stroke: var(--ink-3);
 		stroke-width: 1;
 	}
 
+	.node:hover:not(.current) rect {
+		stroke: var(--ink-2);
+	}
+
 	.node.current rect,
-	.node:hover rect,
 	.node:focus-visible rect {
 		stroke: var(--accent);
 		stroke-width: 2;
+	}
+
+	.node.current rect {
+		fill: var(--accent-wash);
+	}
+
+	.node.current .label {
+		fill: var(--accent-2);
 	}
 
 	.node:focus {
@@ -269,6 +295,11 @@
 
 	.strip-node.current {
 		border-left-color: var(--accent);
+		background: var(--accent-wash);
+	}
+
+	.strip-node.current .label {
+		color: var(--accent-2);
 	}
 
 	.strip-node .label {
@@ -293,9 +324,9 @@
 		margin-top: 4px;
 	}
 
-	@media (max-width: 639px) {
+	@media (max-width: 640px) {
 		.signal-flow {
-			padding: 10px 16px 6px;
+			padding: 8px 14px;
 		}
 
 		.flow-svg,

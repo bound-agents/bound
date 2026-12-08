@@ -60,6 +60,13 @@ async function readBody(c: {
 const optString = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
 /**
+ * Characters of each entry body that `/graph` ships as `value`. The graph only
+ * needs a preview for search; the curator reads the full body from `/entry`,
+ * so thousands of multi-KB bodies never cross the wire on page load.
+ */
+export const GRAPH_VALUE_PREVIEW_CHARS = 200;
+
+/**
  * Memory routes. `/graph` feeds the System Map force graph; the rest are the
  * operator curation surface (#469) shared by the web UI and `boundctl memory`.
  * Keys travel as query parameters (they routinely contain `:` and `/`), and
@@ -183,14 +190,14 @@ export function createMemoryRoutes(
 				const memoryRows = db
 					.query(
 						`
-				SELECT sm.id, sm.key, sm.value, sm.tier, sm.source, sm.modified_at,
+				SELECT sm.id, sm.key, substr(sm.value, 1, ?) AS value, sm.tier, sm.source, sm.modified_at,
 					   t.title as source_thread_title, t.color as source_color
 				FROM semantic_memory sm
 				LEFT JOIN threads t ON sm.source = t.id AND t.deleted = 0
 				WHERE sm.deleted = 0 AND sm.agent_id IS NULL
 			`,
 					)
-					.all() as Array<{
+					.all(GRAPH_VALUE_PREVIEW_CHARS) as Array<{
 					id: string;
 					key: string;
 					value: string;

@@ -7,6 +7,9 @@
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	// Operator memory curation (#469). Every write goes through /api/memory,
 	// the same validated path `boundctl memory` uses, so pinned caps and
 	// canonical relations are enforced server-side and edits replicate.
@@ -143,8 +146,8 @@
 	const pinnedOver = $derived(meta ? meta.pinned.count >= meta.pinned.count_cap : false);
 </script>
 
-<Page>
-	<SectionHeader title="Memory" subtitle="Curate the agent's knowledge graph" number={10}>
+<Page {embedded}>
+	<SectionHeader compact={embedded} title="Memory" subtitle="Curate the agent's knowledge graph">
 		{#snippet actions()}
 			{#if meta}
 				<span class="budget tnum" class:over={pinnedOver} title="Pinned entries / count cap">

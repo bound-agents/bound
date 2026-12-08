@@ -12,7 +12,7 @@ Use this guide to make Bound poll an RSS or Atom feed and process each new item.
 
 ## 1. Create the feed
 
-1. Open **Connections > RSS feeds**.
+1. Open **Timetable > RSS feeds**.
 2. Select **Create**.
 3. Enter a unique name and the feed URL.
 4. Set the polling interval.
@@ -35,7 +35,7 @@ The first poll initializes the feed cursor without delivering existing items.
 
 ## Optional: Customize the linked event task
 
-Edit the feed in **Connections > RSS feeds** to configure optional task settings:
+Edit the feed in **Timetable > RSS feeds** to configure optional task settings:
 
 - A custom prompt for the linked event task
 - A model selection for the task and its delivery thread
@@ -46,7 +46,7 @@ For how scheduled and event-driven tasks move through Bound, read
 
 ## Edit or delete the feed
 
-Open **Connections > RSS feeds** to edit or delete a feed. Changing the URL resets the seen
+Open **Timetable > RSS feeds** to edit or delete a feed. Changing the URL resets the seen
 cursor so the next poll seeds the replacement feed without delivering its existing backlog.
 Deleting a feed cancels its linked event task while keeping its delivery thread.
 

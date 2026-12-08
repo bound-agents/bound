@@ -15,6 +15,9 @@
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
 
+	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
+	let { embedded = false }: { embedded?: boolean } = $props();
+
 	// Scheduled pre-checks (#473/#491): zero-LLM sandbox probes that wake their
 	// event task only when the trigger mode fires.
 	const TRIGGER_MODES: { id: CheckTriggerModeName; label: string }[] = [
@@ -286,15 +289,20 @@
 	{/each}
 {/snippet}
 
-<Page>
+<Page {embedded}>
 	{#snippet children()}
-		<SectionHeader number={7} subtitle="Zero-LLM probes that gate a run" title="Pre-checks">
+		<SectionHeader compact={embedded} subtitle="Zero-LLM probes that gate a run" title="Pre-checks">
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
 					{#snippet children()}{checks.length - pausedCount} active{pausedCount > 0
 							? ` · ${pausedCount} paused`
 							: ""}{/snippet}
 				</TicketTab>
+				{#if view === "list"}
+					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
+						{#snippet children()}New Check{/snippet}
+					</Btn>
+				{/if}
 			{/snippet}
 		</SectionHeader>
 
@@ -311,14 +319,6 @@
 			</div>
 		{:else if view === "list"}
 			<div class="list-view">
-				<div class="list-header">
-					<h2 class="section-title">Pre-checks · {checks.length}</h2>
-					<div class="spacer"></div>
-					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
-						{#snippet children()}New Check{/snippet}
-					</Btn>
-				</div>
-
 				{#if checks.length === 0}
 					<div class="empty">No pre-checks configured yet.</div>
 				{:else}
@@ -777,15 +777,6 @@
 		gap: 16px;
 	}
 
-	.list-header {
-		display: flex;
-		align-items: baseline;
-		gap: 16px;
-		margin: 2px 0 12px 0;
-		padding-bottom: 8px;
-		border-bottom: 1px solid var(--rule-soft);
-	}
-
 	.section-title {
 		margin: 0;
 		font-family: var(--font-display);
@@ -793,10 +784,6 @@
 		font-weight: 600;
 		letter-spacing: -0.005em;
 		color: var(--ink);
-	}
-
-	.spacer {
-		flex: 1;
 	}
 
 	.empty {
@@ -919,10 +906,6 @@
 		font-size: 12px;
 		color: var(--ink-3);
 		line-height: 1.4;
-	}
-
-	.checkbox-group .help-text {
-		margin-left: 24px;
 	}
 
 	.detail-content {

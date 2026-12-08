@@ -4,10 +4,9 @@ description: Look up the purpose, contents, and related documentation for each B
 ---
 
 The Bound web UI runs on the web server, which defaults to
-`http://localhost:3001`. Its top navigation has ten views: **System Map**, **Timetable**,
-**Network**, **Advisories**, **Files**, **Connections**, **Metrics**, **Persona**, **Models**,
-and **Memory**.
-**Line** is the separate conversation view that opens on entering an individual thread.
+`http://localhost:3001`. Its top navigation has seven views: **System Map**, **Timetable**,
+**Network**, **Interchanges**, **Advisories**, **Operations**, and **Depot**.
+**Line** is the conversation view that opens on entering an individual thread.
 
 ## Line
 
@@ -20,9 +19,11 @@ Threads can be renamed inline from the header. Replies, reasoning, and tool call
 
 The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. Video attachments in MP4, WebM, QuickTime, or Ogg format are accepted up to 50 MB each and render in the message's media gallery; the composer rejects other video formats, and larger videos, before upload. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts. Assistant replies can also display inline media shown by the agent: images and video appear in a gallery with a lightbox viewer, and audio clips render with inline playback controls and a direct link.
 
+When an MCP server requests structured input or an out-of-band URL action during a tool call, an elicitation card appears inline in the thread so an operator can submit, decline, or cancel the request.
+
 ### Yard execution graphs
 
-Yard runs render as inline stage timelines that update live while the run is in flight. Each timeline shows the trace ID, elapsed time, overall status, and the Yard source program. Steps are grouped by sequential and parallel stages and show their kind (`aux`, `infer`, or `tool`), target, and status. Expand any step to inspect its arguments, prompt, and result, or open an aux step's thread directly.
+Yard runs render as a series-parallel execution schematic paired with a live stage timeline and untruncated step inspector. The panel shows the trace ID, elapsed time, overall status, and the Yard source program. Sequential and parallel stages show each step's kind (`aux`, `infer`, or `tool`), target, and status. Select any node in the schematic or expand a step in the timeline to inspect its full arguments, prompt, and result, or open an aux step's thread directly.
 
 **Related documentation:** [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains how a
 thread advances through the agent loop and the states around active and interrupted work.
@@ -32,11 +33,12 @@ thread advances through the agent loop and the states around active and interrup
 **Purpose:** Find and inspect conversations and memory relationships.
 
 **Contains:** Thread search, live activity, thread creation, inline thread renaming, links into
-**Line**, and a memory schematic. The overview shows pinned entries as a labeled trunk with the
-pinned budget, and groups every other memory into namespace clusters joined by weighted lines.
-Hovering a thread highlights the pinned entries and clusters it wrote. Open a cluster or search
-for an entry to see its neighbors within two hops, then view, edit, pin, retier, connect, or
-prune it in the editor below.
+**Line**, and a two-level **Macro/Micro** memory schematic with an integrated Markdown curator.
+The Macro overview shows pinned entries as a labeled trunk with the pinned budget and groups other
+memories into namespace clusters joined by weighted lines. Hovering a thread highlights the pinned
+entries and clusters it wrote. Open a cluster or search for an entry to enter the Micro view, inspect
+its neighbors within two hops, and view, edit, pin, retier, connect, or prune it in the curator
+below.
 
 **Related documentation:** [System model](/bound/concepts/system-model/) explains the place
 of threads in Bound. [Memory and knowledge graph](/bound/concepts/memory/) explains the
@@ -44,25 +46,68 @@ memory relationships shown here.
 
 ## Timetable
 
-**Purpose:** Inspect scheduled and event-driven work.
+**Purpose:** Inspect and manage scheduled work and the event drivers that wake it.
 
-**Contains:** Cron, deferred, event-driven, and heartbeat tasks; status filters; and
-expandable scheduling and execution details.
+**Contains:** A unified **Signal Flow** schematic at the top that summarizes active and paused
+drivers and switches between four sections:
 
-**Related documentation:** [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains task
-execution and recovery boundaries. [Agent tools](/bound/reference/agent-tools/) documents
-the task actions available to the agent.
+| Section | Contains | Related documentation |
+| --- | --- | --- |
+| **Tasks** | Cron, deferred, event-driven, and heartbeat tasks; departure board; status filters; and expandable scheduling and execution details | [Agent loop and work lifecycle](/bound/concepts/agent-system/) and [Agent tools](/bound/reference/agent-tools/) |
+| **Webhooks** | Controls for creating endpoints, inspecting deliveries, rotating secrets, and changing whether unauthenticated webhooks are permitted cluster-wide | [Create a webhook](/bound/integrations/webhooks/) and [Security boundaries](/bound/concepts/security-boundaries/) |
+| **RSS feeds** | RSS or Atom subscriptions, polling settings, and linked task behavior | [Add an RSS feed](/bound/integrations/rss-feeds/) |
+| **Pre-checks** | Scheduled sandboxed commands that wake a linked task on a matching trigger, with dry-run, pause, resume, and delete controls | [Create a scheduled pre-check](/bound/integrations/scheduled-checks/) |
+
+Allowing unauthenticated webhooks weakens the default request-authentication boundary. Review
+the [security guidance](/bound/concepts/security-boundaries/) before enabling it.
 
 ## Network
 
-**Purpose:** Inspect the multi-host deployment.
+**Purpose:** Inspect the multi-host cluster and manage cluster-wide model routing.
 
-**Contains:** Hosts, synchronization state, connectivity, and advertised models: the models each host reports it can serve through its configured backends. Each host card shows the sync crypto suite and the peers the host holds a pre-shared key for, and the Sync Mesh table shows whether each peer session uses one. Key material is never shown.
+**Contains:** Two sections:
+
+### Topology
+
+Shows the cluster topology schematic, per-host cards, and the Sync Mesh table. Each host card
+displays the host's status, sync crypto suite, peers that hold a pre-shared key, and advertised
+models and MCP servers. The Sync Mesh table shows peer sync timestamps, errors, and whether each
+session uses a pre-shared key. Key material is never shown.
+
+### Model routing
+
+Shows a **Model routing** rails schematic and a searchable list of logical models with each
+model's route count, host count, and health status: healthy when a preferred route is active,
+degraded when serving through a fallback or backing off, and unavailable or unknown when no active
+route reports health.
+
+Selecting a model opens its routes in preference order as `provider:model on host`, with automatic
+health status, reorder controls, and an **Enabled** toggle to drain a route. The **Fallback policy**
+selector sets how the model handles refusals: **Cluster default**, **Custom list**, or
+**Never fall back**. **Roles & aliases** maps the built-in `default`, `heavy`, and `fast` roles and
+custom alias names to cluster models. **OAuth providers** lists every declared `github-copilot` and
+`chatgpt-oauth` backend across the cluster with sign-in and re-authentication controls.
+
+Route health is reported by the host that serves each route and is display-only. Route order,
+enabled routes, fallback policies, and alias mappings synchronize across the cluster.
 
 **Related documentation:** [State, consistency, and multi-host
 operation](/bound/concepts/sync/) explains replication and relay. [Inference and model
-routing](/bound/concepts/inference/) explains advertised models, and [Security
-boundaries](/bound/concepts/security-boundaries/) explains the cluster trust boundary.
+routing](/bound/concepts/inference/) explains route ranking, health recovery, drains, stickiness,
+and refusal fallback. [Security boundaries](/bound/concepts/security-boundaries/) explains the
+cluster trust boundary.
+
+## Interchanges
+
+**Purpose:** Manage external tool servers, platform event bindings, and replicated cluster secrets.
+
+**Contains:** A three-zone **Boundary & Vault** schematic that switches between three sections:
+
+| Section | Contains | Related documentation |
+| --- | --- | --- |
+| **MCP Servers** | Host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers; tool call counts; per-tool on/off switches; OAuth authorization; and remote server registration | [Connect MCP servers](/bound/integrations/mcp-servers/) and [Agent tools](/bound/reference/agent-tools/) |
+| **Platform connectors** | Platform event subscriptions (Discord, Telegram), backing tasks, model settings, and detach controls | [Connect Discord](/bound/interfaces/discord/) and [Connect Telegram](/bound/interfaces/telegram/) |
+| **Credential vault** | Encrypted cluster secrets, vault readiness, active sealing key, key rotation, and OAuth refresh ownership (write-only; secret values are never displayed) | [Security boundaries](/bound/concepts/security-boundaries/#replicated-credential-store) |
 
 ## Advisories
 
@@ -103,33 +148,7 @@ written skip triage.
 operational state relates to ongoing work. [Agent tools](/bound/reference/agent-tools/)
 documents advisory actions available to the agent.
 
-## Files
-
-**Purpose:** Browse the agent's durable virtual files.
-
-**Contains:** A browser and preview for the replicated virtual filesystem.
-
-**Related documentation:** [Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/) explains how
-these files differ from files exposed by a terminal client.
-
-## Connections
-
-**Purpose:** Manage external event sources, reusable instructions, and MCP capabilities.
-
-**Contains:** Five sections with connection-specific controls:
-
-| Section | Contains | Related documentation |
-| --- | --- | --- |
-| **Webhooks** | Controls for creating endpoints, inspecting deliveries, rotating secrets, and changing whether unauthenticated webhooks are permitted cluster-wide | [Manage webhooks](/bound/integrations/webhooks/) and [Security boundaries](/bound/concepts/security-boundaries/) |
-| **RSS feeds** | RSS or Atom subscriptions, polling settings, and task behavior | [Manage RSS feeds](/bound/integrations/rss-feeds/) |
-| **Connector bindings** | Platform event subscriptions, backing tasks, model settings, and detach controls | [Connect Discord](/bound/interfaces/discord/) and [Agent system](/bound/concepts/agent-system/) |
-| **Skills** | Skill import, inspection, and removal | [Manage skills](/bound/integrations/skills/) |
-| **MCP servers** | Connected MCP servers, their tools, and the host that owns each connection | [Agent tools](/bound/reference/agent-tools/) and [System model](/bound/concepts/system-model/) |
-
-Allowing unauthenticated webhooks weakens the default request-authentication boundary. Review
-the [security guidance](/bound/concepts/security-boundaries/) before enabling it.
-
-## Metrics
+## Operations
 
 **Purpose:** Inspect inference cost, token use, caching, latency, and relay behavior over a
 selected time range.
@@ -149,44 +168,44 @@ selected time range.
 explains provider requests and prompt caching. [State, consistency, and multi-host
 operation](/bound/concepts/sync/) explains relay roles.
 
-## Persona
+## Depot
 
-**Purpose:** Inspect and edit the agent's shared persona.
+**Purpose:** Manage the persistent identity, instructions, memory, and files the agent carries
+across runs.
 
-**Contains:** A **Main-agent name** field above a Markdown editor for the cluster-wide persona. The name labels the main agent's turns and its errands in auxiliary threads. It does not rename platform bot accounts such as the Discord bot. Clear the field to return to the default label. Both values are used by later turns and synchronize to other hosts.
+**Contains:** Four sections:
 
-**Related documentation:** [Configuration reference](/bound/reference/configuration/) covers
-configuration lookup, and [State, consistency, and multi-host
-operation](/bound/concepts/sync/) explains cluster-wide state visibility.
+### Persona
 
-## Models
+Provides a **Main-agent name** field above a Markdown editor for the cluster-wide persona. The name
+labels the main agent's turns and its errands in auxiliary threads; platform bot accounts keep the
+names configured on their own platforms. Clear the field to return to the default label. Both values
+apply on later turns and synchronize across hosts.
 
-**Purpose:** Manage cluster-wide model routing preferences and inspect per-host route supply.
+### Skills
 
-**Contains:** A searchable list of logical models, each with its route count, host count, and health status: healthy when a preferred route is active, degraded when serving through a fallback or backing off, and unavailable or unknown when no active route is reporting health.
+Lists local skills and **MCP Skills** served by connected MCP servers. For local skills, operators
+can create a skill via form or upload a `.md` file or `.zip` archive, inspect rendered Markdown
+and supporting files, edit, delete, or toggle **Show to agent** and **Hide from agent** to control
+whether the skill appears in the agent's skill index. MCP skills display their server-qualified key
+and activation mode alongside the same **Show to agent** and **Hide from agent** toggle.
 
-Selecting a model opens its routes in preference order as `provider:model on host`. Each route shows its automatic health status, controls to reorder it, and an **Enabled** toggle that excludes it. The **Fallback policy** selector sets how the model handles refusals: **Cluster default**, **Custom list**, or **Never fall back**. The **Roles & aliases** section maps the built-in `default`, `heavy`, and `fast` roles and custom alias names to cluster models.
+### Memory
 
-Route health is reported by the host that serves each route and is display-only: it never changes how requests are routed. Route order, enabled routes, fallback policies, and alias mappings are cluster-synced, so an edit on any host applies everywhere.
-
-**Related documentation:** [Inference and model routing](/bound/concepts/inference/) explains
-route ranking, health recovery, drains, stickiness, and refusal fallback. [State, consistency,
-and multi-host operation](/bound/concepts/sync/) explains cluster-wide state visibility.
-
-## Memory
-
-**Purpose:** Browse, search, edit, and organize durable memory entries and knowledge graph edges.
-
-**Contains:** A pinned-entry budget indicator, filter controls (text search, key prefix, tier,
-and namespace selector for the main agent or any active auxiliary agent), **New entry** creation,
+Provides a pinned-entry budget indicator, filter controls (text search, key prefix, tier, and
+namespace selector for the main agent or any active auxiliary agent), **New entry** creation,
 **Forget prefix** bulk deletion, and an entry detail pane.
 
-Selecting an entry shows its metadata, rendered Markdown value, and connected edges. Operators
-can edit the Markdown value, change the tier or use **Pin** and **Unpin**, delete the entry,
-follow connected entries, and add or remove typed edges. Writes enforce the configured pinned
-caps and synchronize across the cluster.
+Selecting an entry shows its metadata, rendered Markdown value, and connected edges. Operators can
+edit the Markdown value, change the tier or use **Pin** and **Unpin**, delete the entry, follow
+connected entries, and add or remove typed edges. Writes enforce the configured pinned caps and
+synchronize across the cluster.
 
-**Related documentation:** [Memory and knowledge graph](/bound/concepts/memory/) explains tiers,
-budgets, and graph edges. [CLI and operations](/bound/operations/cli/#manage-memory) documents
-`boundctl memory`, and [HTTP API reference](/bound/reference/http-api/#memory) lists the memory
-endpoints.
+### Files
+
+Provides a hierarchical browser and type-aware preview for the agent's replicated virtual filesystem.
+
+**Related documentation:** [Customize persona, memory, and instructions](/bound/workflows/customize-agent/),
+[Manage skills](/bound/integrations/skills/), [Memory and knowledge graph](/bound/concepts/memory/),
+[CLI and operations](/bound/operations/cli/#manage-memory), and
+[Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/).
