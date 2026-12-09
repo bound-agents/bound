@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { Vc15Tunables } from "../../summary-extraction";
-import { composeStableVolatileSubsection, renderClusterModels } from "../compose";
+import { composeStableVolatileSubsection, renderClusterModels, renderSkillIndex } from "../compose";
 import type { DetailEntryView, MemoryEntryView, StableVolatileInputs } from "../types";
 
 const TUNABLES: Vc15Tunables = { n: 1000, m: 20 };
@@ -117,6 +117,27 @@ describe("composeStableVolatileSubsection — Discoverable Archive tiers", () =>
 		expect(out).toContain("<available_skills>");
 		expect(out).toContain("my-skill");
 		expect(out).toContain('<model name="opus"');
+	});
+});
+
+describe("renderSkillIndex", () => {
+	it("escapes XML special characters in skill names and descriptions", () => {
+		const out = renderSkillIndex([{ name: "a&b", description: 'Use <tag> when x > y & "quoted"' }]);
+		expect(out).toContain("<name>a&amp;b</name>");
+		expect(out).toContain("&lt;tag&gt;");
+		expect(out).toContain("x &gt; y &amp; &quot;quoted&quot;");
+		expect(out).not.toContain("<tag>");
+	});
+
+	it("separates multiple skills without a stray comma", () => {
+		const out = renderSkillIndex([
+			{ name: "one", description: "first" },
+			{ name: "two", description: "second" },
+		]);
+		expect(out).not.toContain(",");
+		expect(out).toContain("</skill>\n<skill>");
+		expect(out.startsWith("<available_skills>\n<skill>")).toBe(true);
+		expect(out.endsWith("</skill>\n\n</available_skills>")).toBe(true);
 	});
 });
 

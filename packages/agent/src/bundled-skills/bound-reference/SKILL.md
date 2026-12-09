@@ -1,7 +1,7 @@
 ---
 name: bound-reference
 description: Self-reference for the bound agent — what you are, the tools you have, how your memory and architecture work.
-allowed_tools: skill-read query memory schedule
+allowed_tools: skill query memory task
 ---
 
 # Bound Self-Reference

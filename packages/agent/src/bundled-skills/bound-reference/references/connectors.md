@@ -105,12 +105,14 @@ opening a socket locally.
 
 Inbound HTTP events (GitHub, Stripe, Slack, raw) are a *related but distinct*
 ingestion path, not the `connector` tool. They arrive at `POST /webhook/:name`
-on the sync server, get HMAC-validated, land in `relay_inbox` as a passive
-`webhook_intake` row, emit a `connector:event`, and the scheduler folds the
-envelope into the woken task's wakeup `tool_result`. Dedup uses the platform's
-delivery header (e.g. `X-GitHub-Delivery`). You consume a webhook event the same
-way you consume a connector event — it shows up as a wakeup — but you do not
-`attach` to it; the operator registers the webhook out of band.
+on the sync server, get HMAC-validated, land in `durable_work` as a passive
+intake row (`kind: "webhook_intake"`), emit a `connector:event`, and the
+scheduler folds the envelope into the woken task's wakeup `tool_result`. Dedup
+maps the platform's delivery header (e.g. `X-GitHub-Delivery`) to the intake
+idempotency key. RSS feeds follow the same pattern from the pull side, writing
+`kind: "rss_intake"` rows. You consume a webhook or RSS event the same way you
+consume a connector event — it shows up as a wakeup — but you do not `attach`
+to it; the operator registers the webhook or feed out of band.
 
 ## When an event wakes you
 

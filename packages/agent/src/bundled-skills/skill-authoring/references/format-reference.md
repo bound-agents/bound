@@ -5,7 +5,7 @@
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | string | Matches the skill directory name exactly. Unique identifier. |
-| `description` | string | One sentence describing the skill. Shown in `skill-list`. |
+| `description` | string | One sentence describing the skill. Shown by the `skill` tool's `list` action. |
 
 ## Optional frontmatter fields
 
@@ -19,7 +19,7 @@
 - `name` must match the directory name (case-sensitive, lowercase alphanumeric + hyphens)
 - `description` is required and must be non-empty
 - At most 512 files and 16 MiB per skill; SKILL.md has no line cap
-- Maximum 20 active skills simultaneously
+- No global cap on active skills; per-thread context is managed with the `skill` tool's `deactivate` action
 
 ## Example SKILL.md
 

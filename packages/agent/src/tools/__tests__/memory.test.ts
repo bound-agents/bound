@@ -179,6 +179,36 @@ describe("memory tool", () => {
 			expect(result).toContain("No memories matched");
 		});
 
+		it("should report a malformed FTS5 query as an error, not as no matches", async () => {
+			const tool = createMemoryTool(ctx);
+			// An explicit-operator query passes through unquoted; a dangling
+			// operator is an FTS5 syntax error.
+			const result = await getExecute(tool)({ action: "search", key: "python AND" });
+
+			expect(result).toStartWith("Error:");
+			expect(result).toContain("memory search failed");
+			expect(result).not.toContain("No memories matched");
+		});
+
+		it("should report a DB failure during search as an error", async () => {
+			const tool = createMemoryTool(ctx);
+			const original = ctx.db.prepare.bind(ctx.db);
+			const db = ctx.db as unknown as { prepare: (sql: string) => unknown };
+			db.prepare = (sql: string) => {
+				if (sql.includes("semantic_memory_fts MATCH"))
+					throw new Error("database disk image is malformed");
+				return original(sql);
+			};
+			try {
+				const result = await getExecute(tool)({ action: "search", key: "python" });
+				expect(result).toStartWith("Error:");
+				expect(result).toContain("database disk image is malformed");
+				expect(result).not.toContain("No memories matched");
+			} finally {
+				db.prepare = original;
+			}
+		});
+
 		it("should stamp each result with its modification date", async () => {
 			const tool = createMemoryTool(ctx);
 			const result = await getExecute(tool)({

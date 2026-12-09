@@ -73,8 +73,11 @@ State replicates between hosts over encrypted WebSocket frames. One host is the
 **hub** (others connect to it); the rest are **spokes**. Writes to synced tables
 go through the change-log outbox so peers learn about them; direct SQL writes do
 not sync. Soft deletes only (`deleted = 0|1`) — rows are never physically removed
-from synced tables. Inference can be **delegated** from a spoke to a remote host
-that holds the right model and tools.
+from synced tables. Delegation has one path: the loop always runs on the trigger
+host, which assembles context locally. Inference and individual tool calls relay
+independently to whichever host holds the model or tool (a client tool relays to
+the host holding its WS session), over the durable work spool. Whole loops never
+move, and affinity is an optimization, not a requirement.
 
 Use the `hostinfo` tool to see the live topology before reasoning about where
 inference or a given MCP server lives.

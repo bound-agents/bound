@@ -363,119 +363,31 @@ const AUX_INSIDE_AUX_REASON =
 const AUX_UNAVAILABLE_NOTICE =
 	"NOTE: aux() is not available in this Yard — you are running inside an auxiliary agent, and nested aux dispatch is structurally excluded. Use tool() and infer() effects to do the work directly, or return your findings so the main agent can orchestrate further aux fan-out.";
 
-const YARD_DESCRIPTION = `Execute a bounded JavaScript generator while retaining intermediate values outside conversation history. This is a HIGH-LEVEL ORCHESTRATION tool: the unit of work is normally an agent — scatter \`aux()\` specialists across partitions, gather their findings into structured form with \`infer()\`, re-scatter implementers, gate acceptance with a reviewer — while corpus-scale intermediates stay inside the program and only the final JSON value returns to you.
+const YARD_DESCRIPTION = `Run a bounded JavaScript generator that orchestrates tool, inference, and aux-agent effects, keeping intermediate values out of conversation history. Only the program's final JSON value returns to you.
 
-Before writing a nontrivial program, activate the \`yard-recipes\` skill — it carries the working recipes (scatter-gather, review gates, partitioning doctrine) and the failure modes that waste runs. The \`aux-agents\` skill covers designing the identities those recipes dispatch.
+For recipes and patterns (scatter-gather, review gates, partitioning) and the failure modes that waste runs, activate the \`yard-recipes\` skill before writing a nontrivial program. The \`aux-agents\` skill covers designing the identities those programs dispatch.
 
-The \`program\` must define \`function* main(input) { ... }\` and return a JSON-compatible value. Yard has no ambient I/O — no fetch, process, filesystem, modules, clock, randomness, timers, promises, or async/await. Request external work by yielding branded effects created only by these globals:
+The \`program\` must define \`function* main(input) { ... }\` and return a JSON-compatible value. There is no ambient I/O: no fetch, process, filesystem, modules, clock, randomness, timers, promises, or async/await. Request external work by yielding effects built with these globals:
 
-- \`input\` — deeply frozen JSON-compatible \`input\` from this tool call.
-- \`tool(name, args)\` — create an effect for an ordinary Bound tool in your current effective toolset. Use the tool's normal argument schema.
-- \`infer(modelId, { prompt, input?, schema?, max_tokens?, schema_retries? })\` — create an ephemeral inference effect using the required explicit model ID. Returns a string without \`schema\`, or validated JSON with \`schema\`. A reply that is not JSON or violates the schema gets a bounded repair re-ask: the original request is re-sent with the parse error or violation list and an excerpt of the bad reply. \`schema_retries\` sets the re-ask count (default 1, max 2, 0 opts out). Every miss is recorded on the effect's trace span and every attempt's tokens count toward usage. Once the re-asks are spent the effect fails with the last error and a raw-output excerpt; catch it in the program if the stage is retryable.
-- \`aux(name, instructions, options?)\` — shorthand for \`tool("aux", { action: "invoke", name, instructions, ...options })\`. Invocations are synchronous only: \`background: true\` is rejected at dispatch (deferred results have no resolution path inside a Yard run). For concurrent aux work, yield several aux effects through \`all()\` instead.
-- \`all(effects, { concurrency?, errors? }?)\` — create a parallel compound effect. \`errors\` is "fail-fast" by default or "settled" (input-ordered \`{ status, value | reason }\` entries); results preserve input order.
-- \`sequence(effects)\` — create an ordered, fail-fast compound effect.
+- \`input\` — the deeply frozen JSON \`input\` from this tool call.
+- \`tool(name, args)\` — call an ordinary Bound tool from your current toolset with its normal argument schema; resolves to the tool's result.
+- \`infer(modelId, { prompt, input?, schema?, max_tokens?, schema_retries? })\` — one ephemeral inference call against an explicit model ID. Resolves to a string, or to validated JSON when \`schema\` is set. A reply that is not JSON or violates the schema is re-asked with the error (\`schema_retries\`: default 1, max 2, 0 disables); once retries are spent the effect fails. The model has no tools and sees only \`prompt\` and \`input\` — gather data with \`tool()\` or \`aux()\` first.
+- \`aux(name, instructions, options?)\` — shorthand for \`tool("aux", { action: "invoke", name, instructions, ...options })\`; runs an aux agent's full tool loop and resolves to its report. Synchronous only: \`background: true\` is rejected at dispatch. For concurrency, yield several aux effects through \`all()\`.
+- \`all(effects, { concurrency?, errors? }?)\` — run effects in parallel; resolves to results in input order. \`errors\`: "fail-fast" (default) or "settled" (\`{ status, value | reason }\` entries).
+- \`sequence(effects)\` — run effects in order, fail-fast; resolves to the results array.
 
-Constructors do not execute work. \`yield\` an effect to suspend the generator; Yard dispatches it and resumes the generator with its result. A failed effect is thrown into the generator as a catchable Error — except an \`aux()\` refused because the parent's client session cannot be bound, or aborted because the parent loop was cancelled: either ends the whole run at once (in-flight siblings are cancelled, later children never dispatch even under \`errors: "settled"\`, and no \`try\`/\`catch\` sees it). Plain effect-shaped objects are rejected — only the constructors above create dispatchable effects. All values crossing the boundary must be JSON-compatible.
+Constructors do not execute anything: \`yield\` an effect to dispatch it and resume with its result. A failed effect is thrown into the generator as a catchable Error, except an \`aux()\` refused because the parent client session cannot be bound or aborted because the parent loop was cancelled — either ends the whole run, uncatchable. Only these constructors create dispatchable effects; plain look-alike objects are rejected. All values crossing the boundary must be JSON-compatible.
 
-Choosing the right effect: \`infer()\` is pure text-to-text — the invoked model has NO tools, no filesystem, and sees nothing beyond your \`prompt\` and \`input\`. Asking it to "inspect the repository" or "apply edits" fails structurally; it can only answer from data you hand it. Gather data with \`tool()\` effects and pass it in. Reach for \`aux()\` when the sub-errand itself needs tools plus judgment — an aux agent runs a real tool loop and can read and edit files itself. Rule of thumb: \`aux()\` is the normal unit of substantive work; \`infer()\` structures and synthesizes between stages; \`tool()\` is glue — enumeration up front, verification at the end. If the program's core work is a chain of raw \`tool()\` calls, that work usually belongs inside an \`aux()\` errand instead.
-
-Size the program to the WHOLE task, on the FIRST attempt. A corpus-scale request ("clean up the codebase", "audit every handler") deserves a partitioned plan from the start — not a hand-run survey in your own loop before reaching for Yard, and not one or two broadly-scoped errands that sample the surface. Enumerate the units first (\`tool()\` a listing or search), then fan out one \`aux()\` per partition through \`all()\` with real concurrency, each with an explicit scope and a concrete standard for what to change. A partition is the smallest unit one agent can exhaustively cover and verify — a directory or a batch of a few files, not a group of packages; dozens of concurrent aux agents is the normal shape for repo-wide work, not an escalation. Make the program return per-partition outcomes (files touched, items skipped and why) so coverage is checkable from the result — a single blended summary hides unworked ground. Budget generously (\`timeout_seconds\`, \`concurrency\`) rather than shrinking the plan to fit a default.
-
-Example — run concurrent specialist reviews, then synthesize their findings:
+Minimal example:
 
 \`\`\`js
 function* main(input) {
-  const reviews = yield all([
-    aux("pricing-skeptic", input.pricing_question),
-    aux("yard-ui-scout", input.ui_question),
-  ], { concurrency: 2, errors: "settled" });
-
-  const synthesis = yield infer(input.planner_model, {
-    prompt: "Synthesize a compact decision artifact. Preserve disagreements and name the next implementation slice.",
-    input: reviews,
-    schema: {
-      type: "object",
-      properties: {
-        decision: { type: "string" },
-        risks: { type: "array", items: { type: "string" } },
-        next_slice: { type: "string" },
-      },
-      required: ["decision", "risks", "next_slice"],
-    },
-  });
-  return { reviews, synthesis };
+  const reports = yield all(input.questions.map((q) => aux("scout", q)), { concurrency: 4 });
+  return yield infer(input.model, { prompt: "Summarize these reports.", input: reports });
 }
 \`\`\`
 
-Example — scatter-gather a corpus-scale change: read-agents survey every partition, \`infer()\` structures the plan, write-agents implement it, reviewer agents gate acceptance and failures re-dispatch once:
-
-\`\`\`js
-function* main(input) {
-  // Partitions via one glue tool() call — the work itself belongs to agents.
-  const listing = String(yield tool("boundless_bash", { command: "ls -d packages/*/" }));
-  const pkgs = listing.match(/^packages\\/[\\w-]+(?=\\/)/gm) ?? [];
-  if (pkgs.length === 0) throw new Error("no partitions");
-
-  // SCATTER: a read-agent surveys each partition. No edits yet.
-  const surveys = yield all(
-    pkgs.map((pkg) => aux("scout", \`Survey \${pkg} for: \${input.goal}. List candidate files with reasons; make NO edits.\`)),
-    { concurrency: 4 },
-  );
-
-  // GATHER: structure the free-text reports into per-partition work orders.
-  const orders = yield infer(input.planner_model, {
-    prompt: \`Turn each survey into a concrete work order for: \${input.goal}. No real candidates => skip=true.\`,
-    input: pkgs.map((pkg, i) => ({ pkg, survey: surveys[i] })),
-    schema: { type: "array", items: {
-      type: "object",
-      properties: { pkg: { type: "string" }, skip: { type: "boolean" }, order: { type: "string" } },
-      required: ["pkg", "skip", "order"],
-    } },
-  });
-
-  // RE-SCATTER: a write-agent implements each order.
-  let active = orders.filter((o) => !o.skip);
-  yield all(
-    active.map((o) => aux("implementer", \`In \${o.pkg}, do exactly this, then report per-file outcomes: \${o.order}\`)),
-    { concurrency: 4 },
-  );
-
-  // REVIEW GATE: reviewer agents inspect the real diffs; infer() structures
-  // their verdicts; failed partitions re-dispatch once with the objections.
-  const outcomes = [];
-  for (let round = 0; active.length > 0; round++) {
-    const reviews = yield all(
-      active.map((o) => aux("reviewer", \`Run git diff -- \${o.pkg} and judge whether the changes satisfy: \${o.order}. Name specific gaps.\`)),
-      { concurrency: 4 },
-    );
-    const verdicts = yield infer(input.planner_model, {
-      prompt: "For each review, decide pass/fail and extract the objections.",
-      input: active.map((o, i) => ({ pkg: o.pkg, review: reviews[i] })),
-      schema: { type: "array", items: {
-        type: "object",
-        properties: { pass: { type: "boolean" }, objections: { type: "string" } },
-        required: ["pass", "objections"],
-      } },
-    });
-    const failed = [];
-    active.forEach((o, i) => {
-      if (!verdicts[i].pass && round === 0) failed.push({ ...o, objections: verdicts[i].objections });
-      else outcomes.push({ pkg: o.pkg, pass: verdicts[i].pass, objections: verdicts[i].objections });
-    });
-    if (failed.length > 0) {
-      yield all(
-        failed.map((o) => aux("implementer", \`Rework \${o.pkg} — the reviewer rejected it: \${o.objections}. Original order: \${o.order}\`)),
-        { concurrency: 4 },
-      );
-    }
-    active = failed;
-  }
-  return { partitions: pkgs.length, skipped: orders.filter((o) => o.skip).map((o) => o.pkg), outcomes };
-}
-\`\`\`
-
-\`tool("yard", ...)\` may recursively invoke Yard. Nested calls run in isolated child runtimes, must omit \`budget\`, and inherit the root deadline and concurrency unchanged. Returns \`{ result, trace_id, usage }\` as JSON.`;
+\`tool("yard", ...)\` may nest Yard. Nested calls run in isolated child runtimes, must omit \`budget\`, and inherit the root deadline and concurrency. Returns \`{ result, trace_id, usage }\` as JSON.`;
 
 /**
  * Wrap one effect dispatch in a `yard.effect` span under the ambient

@@ -181,6 +181,18 @@ describe("thread fact-seed confabulation guard", () => {
 			.prepare("SELECT key FROM semantic_memory WHERE key LIKE ? AND deleted = 0")
 			.all(`thread_${threadId}_fact_%`) as Array<{ key: string }>;
 		expect(seeded.length).toBe(0);
+
+		// The summary call for a tool-only slice must not ask for a
+		// first-person voice — there is no assistant reasoning to attribute.
+		const summaryCall = mock.capturedCalls.find((c) => {
+			const content = c.messages[0]?.content;
+			return typeof content === "string" && !content.includes("up to 3 key things");
+		});
+		expect(summaryCall).toBeDefined();
+		const system = String(summaryCall?.system ?? "");
+		expect(system).not.toContain("Write in first person");
+		expect(system).toMatch(/no assistant turn/i);
+		expect(system).toMatch(/do not attribute/i);
 	});
 
 	it("still generates fact seeds when the thread has real assistant content (positive control)", async () => {
@@ -221,5 +233,23 @@ describe("thread fact-seed confabulation guard", () => {
 			.prepare("SELECT key FROM semantic_memory WHERE key LIKE ? AND deleted = 0")
 			.all(`thread_${threadId}_fact_%`) as Array<{ key: string }>;
 		expect(seeded.length).toBeGreaterThan(0);
+	});
+});
+
+describe("buildSummarizationSystemPrompt", () => {
+	it("asks for first person when the slice has an assistant turn", async () => {
+		const { buildSummarizationSystemPrompt } = await import("../summary-extraction");
+		const system = buildSummarizationSystemPrompt(true, " The user is named Kara.");
+		expect(system).toContain("Write in first person");
+		expect(system).toContain("The user is named Kara.");
+	});
+
+	it("asks for a factual, non-first-person record for a tool-only slice", async () => {
+		const { buildSummarizationSystemPrompt } = await import("../summary-extraction");
+		const system = buildSummarizationSystemPrompt(false, " The user is named Kara.");
+		expect(system).not.toContain("Write in first person");
+		expect(system).toMatch(/what was requested and what the tool calls returned/);
+		expect(system).toMatch(/do not attribute recognition, reasoning, intentions, or decisions/i);
+		expect(system).toContain("The user is named Kara.");
 	});
 });

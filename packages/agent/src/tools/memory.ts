@@ -318,8 +318,12 @@ function handleSearch(args: MemoryInput, ctx: ToolContext): string {
 				`- ${r.key}: ${r.value.substring(0, 100)}${r.value.length > 100 ? "..." : ""} [${r.source || "unknown"}, mod ${modDate(r.modified_at)}]`,
 		);
 		return `Found ${results.length} memories:\n${lines.join("\n")}`;
-	} catch {
-		return `No memories matched: ${queryText}`;
+	} catch (error) {
+		// A thrown MATCH is a malformed query or a DB fault, not an empty
+		// result set — report it so the caller can fix the query instead of
+		// concluding the memory does not exist.
+		const message = error instanceof Error ? error.message : String(error);
+		return `Error: memory search failed for query ${JSON.stringify(queryText)}: ${message}`;
 	}
 }
 

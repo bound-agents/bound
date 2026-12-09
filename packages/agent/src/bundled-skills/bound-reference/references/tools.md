@@ -8,7 +8,9 @@ There are three families:
 
 1. **Native agent tools** — built into bound, with structured JSON-schema
    parameters. The LLM receives typed parameters directly; there is no string
-   parsing. These are always available.
+   parsing. The main agent always has them; an aux identity's `tools`
+   allowlist can restrict its set, and aux agents never get the `aux` tool, so
+   `aux()` is unavailable inside a Yard an aux runs.
 2. **Built-in file/sandbox tools** — `bms_read`, `bms_write`, `bms_edit`, `bms_bash`. File tools
    operate on the virtual filesystem; `bms_bash` runs in the sandbox. (On a
    `boundless` terminal session these are additionally surfaced as
@@ -41,8 +43,10 @@ to chain dependencies and `inject_mode` (`results` | `status` | `file`) to feed 
 dependency's results forward. Set `workspace` (`name` or `name@host`) to bind the
 task's thread to a headless `boundless --workspace` session, and `allow_fallback: true`
 to opt into the model's fallback chain if `model_hint` is unavailable at fire time.
-**Always populate `payload`** with the full instructions — the `task_description`
-field is display-only metadata and is not delivered to the waking thread.
+Put the full instructions in `payload`. When `payload` is omitted or blank, a
+nonblank `task_description` is folded into `payload` so the waking thread still
+receives it; an explicit nonblank `payload` wins and `task_description` stays
+display metadata.
 - **`action=update`** — mutate an existing task by `task_id` without recreating it.
 Updatable config fields: `no_history` (false re-enables history), `allow_fallback`
 (false opts back out), `model_hint` (empty string clears back to the system default),
@@ -164,8 +168,8 @@ judgment. If a program's core work is a chain of raw `tool()` calls, that
 work usually belongs inside an `aux()` errand instead. Size the plan to the
 whole task on the FIRST attempt: a partition is the smallest unit one agent
 can exhaustively cover and verify (a directory or a few files, not a group
-of packages), and dozens of concurrent aux agents is the normal shape for
-repo-wide work, not an escalation. Return per-partition outcomes so coverage
+of packages), and run as many concurrent aux agents as the work has
+independent partitions, within route capacity and budget. Return per-partition outcomes so coverage
 is checkable from the result. The `yard-recipes` skill carries the full
 working recipes and the failure modes that waste runs.
 Avoid using it for a lone trivial read where the orchestration

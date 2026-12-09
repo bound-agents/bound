@@ -1,7 +1,7 @@
 ---
 name: aux-agents
 description: Doctrine for auxiliary-agent identities — persona vs errand, roster design by role, and the overprompting smell that means an identity is missing.
-allowed_tools: skill-read
+allowed_tools: skill
 ---
 
 # Auxiliary Agent Doctrine
@@ -31,11 +31,8 @@ workflow — "use TDD", "verify the worktree first", "do not commit", "report
 per-file outcomes" — the roster is missing an identity for that ROLE, and
 the caller is compensating per-invocation for a persona that doesn't fit.
 
-Observed live: a read-shaped investigator identity pressed into
-implementation and release errands accumulated instructions up to 16 KB,
-re-teaching build discipline every time; a well-matched scout identity ran
-300 invocations averaging 600 chars. Instructions past ~1–2 KB are the
-smell threshold. Fix the roster, not the prompt.
+Instructions past ~1–2 KB are the smell threshold; a well-matched identity
+runs on a few hundred characters of errand. Fix the roster, not the prompt.
 
 ## Roster design: cover the roles
 
@@ -89,12 +86,13 @@ investigator and overprompted to compensate.
   Every identity gets an explicit `model_hint`; an identity without one
   falls back to the dispatching thread's default, which makes its cost
   and capability depend on where it happens to be invoked from.
-- Do NOT override the model per invocation from orchestration code — a
-  Yard program or errand that passes `model` is routing around the
-  roster. If an override keeps feeling necessary, the fix is at the
-  definition: update the identity's `model_hint`, or the roster is
-  missing an identity (a checklist-shaped survey does not need the
-  reviewer's model — define a scout instead).
+- Roster `model_hint` is the default. `aux()` and the `aux` tool accept a
+  per-invocation `model` override, and it is supported — use it when one
+  errand genuinely needs a different model (a cheaper model for a
+  mechanical pass, a route that is down). If the same override recurs
+  across errands, move it to the definition: update the identity's
+  `model_hint`, or define the missing role (a checklist-shaped survey does
+  not need the reviewer's model — define a scout).
 - `aux` action `update` — evolve a persona in place; the identity keeps its
   memory namespace.
 - `aux` action `retire` — one-shot identities named after a single errand
@@ -112,14 +110,11 @@ investigator and overprompted to compensate.
   is rejected); concurrency comes from `all()`.
 - `background: true` is for work whose result you genuinely don't need this
   turn — it arrives later as a message that wakes the thread. Never
-  dispatch background and then busy-poll the aux thread: observed live, an
-  orchestrator queried one background implementer's messages 21 times in
-  70 seconds (near-identical SQL, repeatedly offloaded results) while the
-  result was already on its way. If the next step depends on the errand,
-  invoke synchronously or run the stage inside a Yard; if it doesn't,
-  dispatch and end the turn with an honest status. And when the wake-up
-  arrives, finish the release — a commit without a push and a final report
-  is work nobody can see.
+  dispatch background and then busy-poll the aux thread. If the next step
+  depends on the errand, invoke synchronously or run the stage inside a
+  Yard; if it doesn't, dispatch and end the turn with an honest status.
+  When the wake-up arrives, finish the release — a commit without a push
+  and a final report is work nobody can see.
 - Never interpolate a structured object into instructions — the Yard guest
   throws at the coercion site. `JSON.stringify()` it, or extract fields.
 - The aux inherits the dispatching surface's context (working directory,

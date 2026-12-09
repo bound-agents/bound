@@ -19,16 +19,27 @@ about *running* behavior, the loaded config is what matters, not the file on dis
 
 ## The files
 
-| File | Required | Holds |
-|------|----------|-------|
-| `allowlist.js` / `allowlist.json` | yes | users allowed to interact with the agent |
-| `model_backends.js` / `model_backends.json` | yes | LLM backend configuration; JS takes precedence and alone permits `backend.price(turn)` |
-| `network.js` / `network.json` | no | sandbox outbound HTTP policy |
-| `platforms.js` / `platforms.json` | no | platform connector config (e.g. Discord bot token, MCP server settings) |
-| `sync.js` / `sync.json` | no | hub URL, sync interval, relay + WS settings |
-| `keyring.js` / `keyring.json` | no | operator-managed peer keys + sync URLs |
-| `mcp.js` / `mcp.json` | no | MCP server connections (stdio or http transport) |
-| `memory.js` / `memory.json` | no | pinned-memory caps (`pinned_count_cap`, `pinned_size_cap`) |
+The primary format is one unified `config.js` (preferred) or `config.json` with
+one top-level key per section. Only JS permits `backends[].price(turn)` callbacks.
+
+| Section | Required | Holds |
+|---------|----------|-------|
+| `allowlist` | yes | users allowed to interact with the agent |
+| `models` | yes | LLM backend configuration |
+| `network` | no | sandbox outbound HTTP policy |
+| `platforms` | no | platform connector config (e.g. Discord bot token, leadership) |
+| `sync` | no | hub URL, sync interval, relay + WS settings |
+| `keyring` | no | operator-managed peer keys + sync URLs |
+| `psk` | no | hub-side sync pre-shared keys per spoke |
+| `mcp` | no | MCP server connections (stdio or http transport) |
+| `memory` | no | pinned-memory caps (`pinned_count_cap`, `pinned_size_cap`) |
+
+The per-section files (`allowlist.{js,json}`, `model_backends.{js,json}`,
+`network.*`, `platforms.*`, `sync.*`, `keyring.*`, `psk.*`, `mcp.*`, `memory.*`)
+are deprecated legacy inputs that still load. A section defined in the unified
+file wins (with a warning about the shadowed legacy file); a section it omits
+falls back to the legacy file with a deprecation warning.
+`boundctl config consolidate` folds legacy files into one config file.
 
 ## Schemas are strict — unknown keys fail loudly
 
@@ -45,7 +56,7 @@ At startup `createAppContext(configDir, dbPath)` loads and validates the files
 into `AppContext.config` (required) and `AppContext.optionalConfig` (the rest).
 From there it flows to wherever it is needed — model routing reads
 the precedence-selected model backends config via `toRouterConfig()`, platform connectors read
-`platforms.json`, and so on. You
+the `platforms` section, and so on. You
 never parse config yourself; you observe its *effects* (which models resolve,
 which connectors are up).
 
@@ -58,7 +69,7 @@ Two kinds of key material exist, and only one is generated:
 
 - **This host's ML-DSA-87 keypair** (`data/host.ml-dsa-87.key` / `data/host.ml-dsa-87.pub`) — generated
   by `bound start` on first boot when absent, and not something you edit.
-- **The peer keyring** (`config/keyring.js` / `config/keyring.json`) — a map of
+- **The peer keyring** (the `keyring` section, or legacy `config/keyring.{js,json}`) — a map of
   other hosts' public keys and sync URLs. The operator writes and maintains it.
   `bound init`, `bound start`, and the sync handshake never write it or add,
   update, or remove entries,

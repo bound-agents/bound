@@ -69,8 +69,10 @@ Context assembly renders memory in tiered fidelity:
 - **Discoverable Archive** — `detail`-tier titles only; `memory search` returns
   100-character snippets, and `query` against `semantic_memory` retrieves full
   entry bodies.
-- **Recent memory** — `default`-tier entries surfaced by graph-seed and recency
-  on the varying side.
+- **Relevant memory** — titles of entries matched to the current turn by keyword
+  and graph traversal, on the varying side. Retrieval spans every tier (not just
+  `default`) and skips entries whose full body already renders in Working
+  Knowledge.
 
 Treat rendered summaries as **pointers, not ground truth**. When a claim is
 load-bearing, verify it against the database with `query` before acting.

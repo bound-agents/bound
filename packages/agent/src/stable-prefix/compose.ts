@@ -241,13 +241,16 @@ function sortClusters(clusters: Cluster[]): Cluster[] {
 export function renderSkillIndex(
 	skills: ReadonlyArray<{ name: string; description: string }>,
 ): string {
-	return `<available_skills>
-${skills.map(
-	(skill) => `<skill>
-<name>${skill.name}</name>
-<description>${skill.description}</description>
+	const body = skills
+		.map(
+			(skill) => `<skill>
+<name>${escapeXmlAttr(skill.name)}</name>
+<description>${escapeXmlAttr(skill.description)}</description>
 </skill>
 `,
-)}
+		)
+		.join("");
+	return `<available_skills>
+${body}
 </available_skills>`;
 }

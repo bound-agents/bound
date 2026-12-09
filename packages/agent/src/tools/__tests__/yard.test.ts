@@ -90,13 +90,22 @@ describe("createYardTool", () => {
 		// to steer programs to all() for concurrency instead.
 		expect(description).toContain("background");
 		expect(description).toMatch(/background:\s*true.*(reject|fail|not)/i);
-		// Examples lead with successful production patterns: concurrent specialist
-		// review and compact synthesis from parallel effect output.
-		expect(description).toContain("concurrent specialist reviews");
-		expect(description).toContain('aux("pricing-skeptic"');
-		expect(description).toContain('aux("yard-ui-scout"');
-		expect(description).toMatch(/synthesize a compact decision artifact/i);
 		expect(description).not.toContain('tool("bms_read"');
+	});
+
+	it("keeps the description a crisp contract that points to yard-recipes", () => {
+		const description = createYardTool(ctx).toolDefinition.function.description ?? "";
+		// Recipes live in the skill, not the tool contract.
+		expect(description).toContain("yard-recipes");
+		// infer() has no tools; nested yard omits budget.
+		expect(description).toMatch(/model has no tools/i);
+		expect(description).toMatch(/must omit `budget`/);
+		// No multi-stage worked programs or fan-out overstatement.
+		expect((description.match(/function\* main/g) ?? []).length).toBeLessThanOrEqual(2);
+		expect(description).not.toMatch(/dozens of concurrent aux agents/i);
+		expect(description).not.toContain("REVIEW GATE");
+		expect(description).not.toMatch(/\b(HIGH-LEVEL|WHOLE|FIRST|NO tools)\b/);
+		expect(description.split("\n").length).toBeLessThan(40);
 	});
 
 	it("normalizes a JSON-string input into a value for the guest", async () => {

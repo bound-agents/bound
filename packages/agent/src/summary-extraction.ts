@@ -443,7 +443,15 @@ export async function extractSummaryAndMemories(
 		// Rolling synthesis: two prompt variants depending on whether a previous
 		// summary exists. The system message is shared — first-person orientation
 		// anchor framing, not a recap.
-		const summarizationSystem = `You are maintaining a running summary of a conversation thread. Your summary serves as an orientation anchor — it will be shown alongside recent messages to help you understand the broader context of the conversation. You can always query the message database for specific details, so your job is to capture the WHY and WHERE-ARE-WE, not the exact WHAT. Write in first person ('I investigated...', 'We decided...').${userClause} Refer to the user by name when possible, never as "you" (the summary is read by other systems, not the user).`;
+		//
+		// Voice depends on whether the slice holds any assistant turn. Without
+		// one, there is no reasoning or decision to attribute: a first-person
+		// instruction makes the summarizer confabulate "I recognized..." over
+		// bare tool results (the same Class D / F2a failure the fact-seed
+		// guard below prevents), so the tool-only variant asks for a factual
+		// third-person record of requests and tool outcomes instead.
+		const sliceHasAssistantTurn = messages.some((m) => m.role === "assistant");
+		const summarizationSystem = buildSummarizationSystemPrompt(sliceHasAssistantTurn, userClause);
 
 		let prompt: string;
 		if (previousSummary) {
@@ -2252,4 +2260,22 @@ export function renderLiveState(input: LiveStateInput): RenderedSection {
 	lines.push("</live-state>");
 
 	return { lines };
+}
+
+/**
+ * System prompt for the rolling thread summary. With an assistant turn in the
+ * summarized slice the summary is written in first person; without one, it
+ * is a factual record that attributes no reasoning or decisions to the
+ * assistant.
+ */
+export function buildSummarizationSystemPrompt(
+	sliceHasAssistantTurn: boolean,
+	userClause: string,
+): string {
+	const base =
+		"You are maintaining a running summary of a conversation thread. Your summary serves as an orientation anchor — it will be shown alongside recent messages to help you understand the broader context of the conversation. You can always query the message database for specific details, so your job is to capture the WHY and WHERE-ARE-WE, not the exact WHAT.";
+	const voice = sliceHasAssistantTurn
+		? " Write in first person ('I investigated...', 'We decided...')."
+		: " These messages contain no assistant turn: no reasoning, decision, or response was produced. Summarize factually what was requested and what the tool calls returned. Do not write in first person and do not attribute recognition, reasoning, intentions, or decisions to the assistant.";
+	return `${base}${voice}${userClause} Refer to the user by name when possible, never as "you" (the summary is read by other systems, not the user).`;
 }

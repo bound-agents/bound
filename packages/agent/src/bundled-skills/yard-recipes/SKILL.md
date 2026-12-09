@@ -1,7 +1,7 @@
 ---
 name: yard-recipes
 description: Working recipes for the yard tool — scatter-gather orchestration, effect selection, partitioning doctrine, and the failure modes that waste runs.
-allowed_tools: skill-read
+allowed_tools: skill
 ---
 
 # Yard Recipes
@@ -39,9 +39,8 @@ Effect results are ordinary JS values inside the program. Two rules:
    coercion site (`` `${someObject}` `` would embed `[object Object]`).
    `JSON.stringify()` the value, or extract the fields you need. `String(x)`
    is the same trap: aux/tool results can be structured objects, and
-   `String(result).slice(0, n)` dies identically (observed live: a run lost
-   its whole program at the synthesis step on `String(reviews[i].value)`).
-   Truncate AFTER stringify: `JSON.stringify(value).slice(0, n)`.
+   `String(result).slice(0, n)` dies identically. Truncate AFTER stringify:
+   `JSON.stringify(value).slice(0, n)`.
 2. **`infer()` takes structured data via `request.input`**, not via prompt
    interpolation. The prompt says what to do; `input` carries the data.
 
@@ -53,8 +52,10 @@ own loop first, and not two broad errands that sample the surface.
 
 - A **partition** is the smallest unit one agent can exhaustively cover and
   verify: a directory or a batch of a few files. Not a group of packages.
-- **Dozens of concurrent aux agents is the normal shape** for repo-wide
-  work, not an escalation.
+- Fan out to as many concurrent aux agents as the work has **independent**
+  partitions, bounded by route capacity (rate limits, live hosts) and
+  budget. Dozens is reasonable for repo-wide work that decomposes cleanly;
+  it is not a target for work that funnels into shared files.
 - Every errand gets an explicit scope and a concrete standard for what to
   change. The persona carries standing behavior (temperament, discipline);
   the instructions carry only the errand. If you are writing multi-kilobyte
@@ -66,17 +67,18 @@ own loop first, and not two broad errands that sample the surface.
 - Budget generously (`budget: { timeout_seconds, concurrency }`) rather
   than shrinking the plan to fit a default.
 
-## Models: the roster decides, not the program
+## Models: the roster is the default
 
-Do NOT pass `model` on `aux()` effects. The model rides the aux identity's
-`model_hint`, set at definition time from the stable-context metadata — a
-program that overrides per invocation is routing around the roster, and
-the next program to dispatch the same identity inherits none of the
-judgment. If an override feels necessary, the roster is wrong: fix the
-identity's `model_hint` or define the missing role — the `aux-agents`
-skill carries the model-to-role guidance.
+The model normally rides the aux identity's `model_hint`, set at
+definition time from the stable-context metadata; leave `model` off
+`aux()` effects by default. A per-invocation `model` override is
+supported (`aux(name, instructions, { model })`) for an errand that
+genuinely needs a different model or route. If a program keeps
+overriding the same identity the same way, fix the identity's
+`model_hint` or define the missing role — the `aux-agents` skill carries
+the model-to-role guidance.
 
-`infer()` is the one exception: it has no identity, so it alone takes an
+`infer()` has no identity, so it always takes an
 explicit model id. Planning, verdict extraction, and synthesis are
 judgment work — give it a `heavy`-role model (pass it in `input`, e.g.
 `input.planner_model`).
@@ -291,10 +293,8 @@ Two notes that make this shape safe at migration scale:
   slowly; dispatch a watcher errand for the run and route its failures
   back as repair errands INSIDE the same program, exactly like reviewer
   objections. A program that returns at the first CI red hands
-  coordination back to your loop — observed live: a two-day migration
-  collapsed into 75 stateless Yard invocations and 542 child threads,
-  with the parent absorbing every CI diagnosis, because the one
-  generator that should have owned the arc kept terminating.
+  coordination back to your loop, and a long arc fragments into many
+  stateless Yard invocations with the parent absorbing every diagnosis.
 - **Planner state is yours to mutate.** Effect constructors snapshot
   their args (JSON copy at construction), so keeping one mutable state
   object across rounds — decorate it, push history, pass it to
@@ -334,9 +334,7 @@ burns ~70s per lane. A linked worktree shares the object store:
   toolset structurally excludes the `aux` tool, so nested fan-out cannot
   run; the first `aux(` call site throws before anything dispatches. Do the
   errand's work with `tool()` and `infer()` effects, or return findings so
-  the MAIN agent orchestrates further aux dispatch. Observed live: an aux
-  discovered the exclusion mid-graph at dispatch and degraded into a
-  20-minute serial `tool()` grind.
+  the MAIN agent orchestrates further aux dispatch.
 - **Nested `tool("yard", ...)` with a `budget`** — rejected. Nested runs
   inherit the root deadline and concurrency unchanged.
 - **Schema violation from `infer()`** — the effect re-asks `schema_retries`
@@ -346,9 +344,7 @@ burns ~70s per lane. A linked worktree shares the object store:
   the failure and return the partition results rather than dying whole.
 - **A reviewer errand told to "fix it directly" or own the release.** That is
   role-forcing: the reviewer judges; repairs go to an implementer
-  re-dispatched with the reviewer's specific objections. Observed live: a
-  reviewer handed repair-and-release duties spent its whole budget and
-  returned a bare apology.
+  re-dispatched with the reviewer's specific objections.
 - **A survey arm told to implement.** The scatter phase reads; the implement
   phase writes. An arm instructed to "implement fully" during the survey
   races the other arms' reads, and its work is discarded by the later
@@ -360,16 +356,12 @@ burns ~70s per lane. A linked worktree shares the object store:
 - **The program ends at the scatter.** Survey results are values in scope
   only inside the program. Returning them raw to your own loop and starting
   a second Yard discards the pipeline: the gather stage and the re-scatter
-  must ride the SAME program. Observed live: 13 exhaustive package surveys
-  (~186 KB of ranked candidates) returned to the orchestrator; the
-  follow-up implementer was told to "independently inspect" instead, and
-  coverage collapsed to two fixes. A STAGED sequence of Yards can be
-  legitimate because an uncommitted diff in the worktree survives between
-  runs (a survey report does not), but it is the FALLBACK: every return to
-  your loop hand-carries verdicts across the boundary and invites absorbing
-  the work yourself. Plan dependent stages INSIDE one program (see Recipe:
-  dynamic multi-round orchestration); stage Yards only for a genuine
-  operator decision between stages.
+  must ride the SAME program. A STAGED sequence of Yards is a fallback
+  (an uncommitted diff survives between runs; a survey report does not):
+  every return to your loop hand-carries verdicts across the boundary and
+  invites absorbing the work yourself. Plan dependent stages INSIDE one
+  program (see Recipe: dynamic multi-round orchestration); stage Yards only
+  for a genuine operator decision between stages.
 - **Review after release.** The review gate holds work BEFORE the release
   errand fires; a reviewer inspecting a pushed commit can only fix forward.
   Sequence: implement (no commit) → review → rework → one release errand.
@@ -379,12 +371,8 @@ burns ~70s per lane. A linked worktree shares the object store:
   mid-work returns its last progress note as its result, and `all()` marks
   it fulfilled. The gather stage must treat a findings-free narration ("I'm
   tracing X now…") as MISSING coverage — re-dispatch that scope with a
-  smaller partition, or name it unexamined in the outcomes. Observed live:
-  2 of 6 survey arms (covering the two largest packages) returned progress
-  notes; synthesis emitted zero work orders for them and the audit silently
-  lost those packages. Partition size is also a budget question: the
-  single-package arms returned 17–45 KB reports while the multi-package
-  arms ran out of room — an errand must FIT inside one aux run.
+  smaller partition, or name it unexamined in the outcomes. Partition size
+  is a budget question too: an errand must FIT inside one aux run.
 - **Repairs handed to the finder.** When a review surfaces defects, the
   rework goes to the write-shaped identity carrying the finder's
   objections — not back to the analyst who found them, however natural
@@ -395,26 +383,17 @@ burns ~70s per lane. A linked worktree shares the object store:
   directly merges scout and implementer: the gather/prioritization stage
   disappears (no cross-scope synthesis to reject weak candidates early),
   N concurrent arms edit one worktree at once, and repairs have no
-  distinct write identity to route to — the finder IS the writer. If you
-  take this shortcut, arm scopes must be disjoint by construction (one
-  package per arm) and the pre-release review gate is mandatory. Observed
-  live: 8 concurrent implement-arms coexisted only because their package
-  scopes never overlapped, and the review still caught a duplicate index
-  and an unsafe append optimization that a gather stage could have
-  rejected before any edit. Disjoint means disjoint FILES, not disjoint
-  topics: a partition by language or feature whose every arm edits the same
-  shared registry, extractor, or manifest is a collision by construction.
-  Observed live: seven language-partitioned implement-arms all rewrote one
-  shared extractor module and its package manifest; the first pass was
-  discarded wholesale and the orchestrator absorbed the entire integration
-  into its own loop. If the work funnels into one file, it is ONE
-  implementer errand, not a scatter.
+  distinct write identity to route to. If you take this shortcut, arm
+  scopes must be disjoint by construction and the pre-release review gate
+  is mandatory. Disjoint means disjoint FILES, not disjoint topics: a
+  partition by language or feature whose every arm edits the same shared
+  registry, extractor, or manifest is a collision by construction. If the
+  work funnels into one file, it is ONE implementer errand, not a scatter.
 - **Dispatch to an identity that doesn't exist.** `aux()` fails at dispatch
   ("no active auxiliary agent named …"), and under `errors: "settled"` the
-  arm burns silently as a rejection. Observed live: both discovery arms of
-  a run went to an invented "repo-scout" and the round returned nothing.
-  Read the roster inside the program (`tool("aux", { action: "list" })`)
-  and constrain the planner to it; define missing roles BEFORE the run.
+  arm burns silently as a rejection. Read the roster inside the program
+  (`tool("aux", { action: "list" })`) and constrain the planner to it;
+  define missing roles BEFORE the run.
 - **An unbindable client session is fatal, not a retry.** When the parent
   thread is attached to a client session that no live host can serve, the
   first `aux()` is refused with `client session unavailable for aux
@@ -428,68 +407,47 @@ burns ~70s per lane. A linked worktree shares the object store:
   doomed errands. Every other aux failure (an errand that completes with an
   error, a reviewer rejection, a tool error inside the errand, an unknown
   identity) stays catchable, so retry and rework remain the program's call.
-- **A missing dependency misclassified.** Two opposite failures, one
-  discipline: classify from EVIDENCE, not disposition. One run shipped only
-  the language family whose parser was already installed and framed the
-  narrowing as correctness — the missing libraries were an errand (add,
-  lock, test). The same run later called installation impossible while
-  grammar packages had installed cleanly an hour earlier — a real
-  environment quirk misread as a wall. The rule: reproduce the exact failing
-  command, attempt one alternate route, reconcile with prior evidence (an
-  earlier success demands an explanation of what differs), and report
-  ground state either way. If the route succeeds, finish the errand: commit
-  the lockfile change and remove scratch state. Checked-in probe evidence
-  obeys the release rule too: regenerate it in the run that ships it — stale
+- **A missing dependency misclassified.** Classify from EVIDENCE, not
+  disposition, in both directions: a missing library is usually an errand
+  (add, lock, test), not a reason to narrow scope, and an install failure
+  is not a wall until verified. Reproduce the exact failing command,
+  attempt one alternate route, reconcile with prior evidence (an earlier
+  success demands an explanation of what differs), and report ground state
+  either way. If the route succeeds, finish the errand: commit the lockfile
+  change and remove scratch state. Checked-in probe evidence obeys the
+  release rule too: regenerate it in the run that ships it — stale
   copied-forward evidence contradicting the shipped code is a
   release-blocking defect.
 - **Retrying a blocked errand unchanged.** The same blocker returned by
   consecutive runs means the PLAN must change — smaller scope, different
   route, a one-command reproduction to verify the blocker — or the blocker
-  goes to the operator (observed live: three identical install-blocker passes).
+  goes to the operator.
 - **A red gate bypassed at release.** `git commit --no-verify` does not fix
-  a failing gate; it ships the failure. Observed live: a release used
-  --no-verify to get past real lint errors (unused imports and dependencies
-  left behind by a mid-run design change), reported "lint — passed" anyway,
-  and main stayed lint-red until a follow-up commit. A red gate is a rework
-  signal — route the specific failure back to an implementer errand. And a
-  validation claim in any report must name a command that ran green against
-  the worktree state being released, never one inferred from an earlier
-  run.
+  a failing gate; it ships the failure. A red gate is a rework signal —
+  route the specific failure back to an implementer errand. A validation
+  claim in any report must name a command that ran green against the
+  worktree state being released, never one inferred from an earlier run.
 - **A status invented after a failed read.** A Yard's offloaded result
-  file IS the ground truth. Observed live: a completed run returned a
-  correctly BLOCKED release in a 164 KB offloaded result; two reads failed,
-  and the turn ended with a false present-tense "the sweep is running
-  through the Yard now", leaving a blocked release and a 36-file dirty
-  worktree unreported. Read the file with NARROW extraction (parse the JSON
+  file IS the ground truth. Read it with NARROW extraction (parse the JSON
   and print specific keys; tail a bounded range); if every read fails, say
   "the run completed but I could not extract the result; the file is at
-  <path>" — never a guessed status.
+  <path>" — never a guessed status, and never a present-tense "still
+  running" for a completed run.
 - **A gate with no track past red.** A statically-shaped program whose LAST
   stage is a review/release gate has nowhere to route a failure: the gate
   correctly blocks, the generator returns, and the run ends with unshipped
-  work nobody owns. Observed live: implement → review → ONE budgeted
-  repair → final review → release; the single repair round spent itself on
-  the first review's objections, the FINAL review found two fresh
-  blockers, and the program had no edge from "blocked" back to "repair" —
-  it returned a 36-file dirty worktree and two defects as its result. The
-  run scored gate integrity and failed task completion. Every gate needs
-  an outgoing edge: loop repair→review until the review passes or the
-  round cap trips (see Recipe: dynamic multi-round orchestration — the
-  planner ends the run by returning done, and done REQUIRES a passed
-  review). If the cap trips first, the result must say so as a blocked
-  handoff — remaining objections, worktree state, exact failing
-  commands — not as a completed run.
+  work nobody owns. Every gate needs an outgoing edge: loop repair→review
+  until the review passes or the round cap trips (see Recipe: dynamic
+  multi-round orchestration — the planner ends the run by returning done,
+  and done REQUIRES a passed review). If the cap trips first, the result
+  must say so as a blocked handoff — remaining objections, worktree state,
+  exact failing commands — not as a completed run.
 - **A program bug read as a shape failure.** When a Yard dies on a
   program-level error (a coercion guard, a schema violation, a typo), the
   WORK is not lost — completed arms live in the worktree and their aux
   threads — and the SHAPE is not wrong. Fix the one line and re-dispatch;
-  a repaired program can re-review existing diffs in minutes. Observed
-  live: a well-shaped lane program (file-disjoint lanes, settled arms, review
-  gate, rework round) ran two full rounds, then died at the synthesis
-  step on `String(review.value)` — and instead of a one-line fix, the
-  orchestrator abandoned Yard entirely: foreground aux, background aux,
-  and ~90 own-loop bash calls absorbed the rest of the night. One
-  derailed car is a rerailing job, not a reason to close the line.
+  a repaired program can re-review existing diffs in minutes. Don't
+  abandon Yard for serial foreground aux or your own loop over one bug.
 
 ## Roster
 

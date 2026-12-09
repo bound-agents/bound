@@ -16,6 +16,14 @@ import type { Database } from "bun:sqlite";
 
 const DEFAULT_CONSOLIDATION_INSTRUCTIONS = `Read the consolidation candidates below. Identify clusters of 3+ related entries that share a topic prefix. For each cluster, synthesize a 2-4 sentence summary, store it as _summary:<topic>, and connect edges (summarizes) to each child entry. Set children to tier 'detail'. If a stale summary is listed, re-read its children and update it. If nothing needs consolidating, respond briefly.`;
 
+/**
+ * A date-shaped trailing key segment: a 4-digit year optionally followed by
+ * a month/day (`-MM`, `-MM-DD`, `MMDD`), a quarter (`-Q1`..`-Q4`), and an
+ * optional time component (`T0930`, `T09:30:00Z`). Non-date segments that
+ * merely start with digits (`2027-plan`, `123`) do not match.
+ */
+const DATE_SUFFIX_RE = /^\d{4}(?:-Q[1-4]|-\d{2}(?:-\d{2})?|\d{4})?(?:T[\d:.]+Z?)?$/;
+
 export function buildConsolidationContext(db: Database): string {
 	const instructions = loadConsolidationInstructions(db);
 	const candidateSection = buildCandidateSection(db);
@@ -74,12 +82,13 @@ function buildCandidateSection(db: Database): string {
 	const groups = new Map<string, MemoryEntry[]>();
 	for (const entry of entries) {
 		const colonIdx = entry.key.lastIndexOf(":");
-		// Use the key up to the last colon as the group key, but if the last
-		// segment looks like a date (starts with 2026/2025), use the prefix before it
+		// Use the full key as the group key, but if the last segment is
+		// date-shaped (any 4-digit year: 2027-01-15, 20270115, 2027-Q1,
+		// 2027-01-15T0930, ...), group on the prefix before it.
 		let groupKey = entry.key;
 		if (colonIdx > 0) {
 			const lastSegment = entry.key.slice(colonIdx + 1);
-			if (/^(2025|2026)/.test(lastSegment)) {
+			if (DATE_SUFFIX_RE.test(lastSegment)) {
 				// Strip the date suffix to group entries from different dates
 				groupKey = entry.key.slice(0, colonIdx);
 			}
