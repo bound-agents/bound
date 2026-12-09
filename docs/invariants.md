@@ -1,178 +1,152 @@
 # Critical Invariants
 
-These rules exist because violating them has historically caused real production incidents (sync loss, SQL injection risk, cache misses, hot loops). [CONTRIBUTING.md](../CONTRIBUTING.md#critical-invariants) carries the one-line index; this file carries the full explanation and mitigation for each. Read the relevant section before writing code that touches the subject.
+Violating these invariants causes silent replication loss, SQL injection hazards, prompt-cache misses, or cross-host request failures. [CONTRIBUTING.md](../CONTRIBUTING.md#critical-invariants) summarizes the core rules; read the full section here before changing the subsystem it governs.
 
-The numbering is flat and global — there is no category grouping, because the numbers and the old category headings disagreed about order. Read by number.
+Each invariant keeps a permanent global number (`#1`–`#24`; `#18` is reserved as retired) so code comments, CI validators, and external links never shift when sections are grouped by topic.
+
+## Storage, schema, and replication
 
 ### 1. Change-log outbox pattern
 
-All writes to synced tables MUST use `insertRow()`, `updateRow()`, or `softDelete()` from `@bound/core` (`packages/core/src/change-log.ts`). Never write directly to a synced table with raw SQL. Synced tables are:
+All writes to synced tables must go through `insertRow()`, `updateRow()`, `updateRowIf()`, or `softDelete()` (or a `withChangeLog()` transaction) in `@bound/core` (`packages/core/src/change-log.ts`). Direct SQL mutations skip `change_log`, so peer hosts never replicate the change.
 
-```
-users, threads, messages, semantic_memory, tasks, files, hosts,
-cluster_config, advisories, skills, agents, memory_edges,
-connector_handles, webhooks, rss_feeds, client_sessions,
-mcp_auth_challenges, model_routing_rules, route_drains, model_aliases,
-turns
-```
+`SyncedTableName` and `TABLE_REDUCER_MAP` in `packages/shared/src/types.ts` are the single source of truth for the synced table set; `SYNCED_TABLE_NAMES`, row-hash triggers, schema introspection, and `scripts/validate-outbox-invariant.ts` all derive from `TABLE_REDUCER_MAP`.
 
-The source-of-truth type is `SyncedTableName` in `packages/shared/src/types.ts`. Writes bypassing the outbox never generate a `change_log` entry, so other hosts never learn about them.
+**Reads** are centralized separately in `packages/core/src/repositories/` (exported from `@bound/core`). `scripts/validate-read-centralization.ts` ratchets inline `db.query(...)` and `db.prepare(...)` calls down against `scripts/read-centralization-baseline.json`. Non-synced tables (`change_log`, `sync_state`, `host_meta`, `durable_work`, `relay_cycles`, `sqlite_master`, PRAGMAs, FTS5 virtual tables) and dynamic SQL (`query` tool, `restore`) stay raw and are excluded from that gate.
 
-**Reads** are centralized separately: synced-table `SELECT`s live in the repository layer (`packages/core/src/repositories/`, exported from `@bound/core`), not inlined across feature code. A second CI gate (`scripts/validate-read-centralization.ts`) ratchets the count of inline `db.query(...)` / `db.prepare(...)` reads down against a checked-in baseline. Reads of non-synced tables (`change_log`, `sync_state`, `host_meta`, the relay/dispatch queues, `sqlite_master`, PRAGMAs, FTS5 virtual tables) and arbitrary/dynamic SQL (the `query` tool, `restore`) stay raw and are excluded from that gate.
+**Two sanctioned raw-SQL paths** are recognized by `scripts/validate-outbox-invariant.ts`:
 
-**The single sanctioned bypass.** A write that intentionally skips the changelog (a per-host hint, local-only instrumentation, a crash-recovery reset, or a one-time startup migration — none of which carry a cross-host correctness invariant) MUST route through `dangerouslyExecuteRawWrite(db, { sql, params, reason })` from `@bound/core`. This is the only call the outbox CI gate permits as a bypass; the deliberately-alarming name and the mandatory `reason` keep every bypass greppable and self-documenting. The former per-line `// outbox-exempt` annotation + audit-table mechanism was replaced by this chokepoint. (`// outbox-routed` still marks raw writes that DO sync via an explicit `createChangeLogEntry` in the same transaction — scheduler CAS transitions, cluster_config CLI commands.)
-
-The narrow set of changelog-exempt writes is documented in the [appendix](#section-a-documented-narrow-exceptions-to-invariant-1-outbox-pattern) at the end of this document.
+- **Changelog-exempt writes (`dangerouslyExecuteRawWrite`)**: a write that intentionally omits a `change_log` entry must call `dangerouslyExecuteRawWrite(db, { sql, params, reason })` from `@bound/core`. Every production call site and its justification is indexed in the [outbox appendix](#appendix-outbox-exceptions-invariant-1).
+- **Explicit changelog writes (`// outbox-routed`)**: raw SQL that *does* sync pairs the statement with an explicit `createChangeLogEntry()` or `withChangeLog()` call in the same transaction and marks the SQL line `// outbox-routed` (used for scheduler task CAS transitions, startup `hosts` registration, and `cluster_config` platform leader election).
 
 ### 2. Soft deletes only
 
-Synced tables use a `deleted = 0|1` column. Never physically `DELETE` rows — use `softDelete()`.
+Every synced table carries `deleted` (`0` live, `1` tombstoned; `SoftDeletable` in `@bound/shared`). Always call `softDelete()` instead of physical `DELETE FROM` so tombstones replicate through LWW and generation-monotonic reducers. When re-creating a row keyed by a natural or deterministic primary key (`files` workspace paths, `skills`, `cluster_config`, `credentials`), update the existing tombstoned row back to `deleted = 0` rather than inserting a duplicate key.
 
 ### 3. Durable work and relay telemetry are local-only
 
-`durable_work`, its transfer/claim/dead-letter records, and `relay_cycles` do NOT use the change-log outbox. Use the dedicated durable-work and relay CRUD helpers from `@bound/core`. `change_log` and `sync_state` remain replication state, not directed-work storage.
+`durable_work` (transfer, claim, and dead-letter state) and `relay_cycles` are host-local tables managed through their dedicated helpers in `@bound/core`, never through the change-log outbox. `change_log` and `sync_state` carry replicated entity state, whereas directed cross-host work moves over `SPOOL_TRANSFER`.
 
-`relay_outbox` and `relay_inbox` are deleted at release N+1. Startup refuses a populated legacy table and names the release-N drain-and-drop binary required before upgrade; empty leftover tables are dropped. `relay_cycles` remains local telemetry.
+The legacy `relay_outbox` and `relay_inbox` tables are retired. During `applySchema()`, empty legacy tables and tables holding only consumed or validly expired residue are dropped; if any live or indeterminate row remains, startup refuses with inspection SQL so the operator can drain or clear the rows explicitly.
 
 ### 4. Column-name validation
 
-Any SQL that interpolates a column name MUST pass it through `validateColumnName()` (regex `/^[a-z_]+$/`). Values always use parameterized queries. This applies to change-log replay, restore, reducers — anywhere JSON row data could drive column selection.
-
-### 5. OCC filesystem
-
-Compare hash-to-hash (never hash vs raw content). Persist inside `BEGIN IMMEDIATE`. Emit `file:changed` events AFTER the commit, never during.
-
-### 6. Events after commit
-
-`file:changed`, `changelog:written`, and similar events must fire AFTER `db.exec("COMMIT")`. Emitting during the transaction can cause listeners to observe uncommitted state.
-
-### 7. Tool-message persistence
-
-Tool messages must be persisted immediately after each tool execution, before the next LLM call. Batching these persists has caused context drift and duplicate tool calls.
+Any SQL that interpolates a table or column identifier must pass it through `validateColumnName()` (`/^[a-z_]+$/`, `@bound/core`). Values always bind through `?` parameters. Enforce both wherever JSON row data or metadata drives SQL generation, including outbox writes, sync reducers, snapshot restore, consistency digests, and trigger installation.
 
 ### 8. Empty reads return null, not undefined
 
-`bun:sqlite` `.get()` returns `null` (not `undefined`) when no row is found. Guard accordingly.
-
-### 9. LLM message roles diverge between layers
-
-Two distinct types:
-- `MessageRole` in `@bound/shared` (DB + event bus): `user | assistant | system | developer | alert | tool_call | tool_result | purge`
-- `LLMMessage.role` in `@bound/llm` (driver input): `user | assistant | system | tool_call | tool_result | developer | cache`
-
-`developer` carries volatile context and MUST be merged into an adjacent user message by the driver/bridge — wrapped in `<system-context>...</system-context>`. Orphan developer-only inputs are dropped. `cache` is a zero-content marker that tells drivers to place a cache breakpoint on the preceding message.
-
-### 10. Message content is string or ContentBlock array
-
-`LLMMessage.content` can be `string | ContentBlock[]`. Code handling messages must account for both forms. String-only assumptions break image/tool-use content.
-
-### 11. Model-alias passthrough
-
-Never pass `payload.model` to `backend.chat()` from the relay processor — `payload.model` is a logical alias (e.g., `"opus"`) that differs from the provider-specific identifier (e.g., a Bedrock ARN). The backend already knows its configured model.
+`bun:sqlite` `.get()` returns `null` when a query matches zero rows. Guard empty reads with `=== null` or nullish checks (`!row`, `??`) rather than `=== undefined`.
 
 ### 12. Canonical edge relations
 
-`memory_edges.relation` must be one of 10 values in `CANONICAL_RELATIONS` (from `@bound/core/memory-relations.ts`): `related_to, informs, supports, extends, complements, contrasts-with, competes-with, cites, summarizes, synthesizes`. SQLite triggers enforce this. Use the `context` TEXT column for bespoke phrasing. `upsertEdge()` validates before write and throws `InvalidRelationError`.
-
-### 13. Config schemas are closed (strict mode)
-
-Every schema in `configSchemaMap` in `packages/shared/src/config-schemas.ts` uses `.strict()`, so unknown keys fail parse loudly. `cronSchedulesSchema` is closed-by-shape via `.catchall(cronEntrySchema)`. **When adding a config field, declare it in the Zod schema first** — otherwise the loader rejects the file at startup.
-
-### 14. Hub response-kind routing
-
-Response kinds (`stream_chunk`, `stream_end`, `result`, `error`, `status_forward`) remain durable-work rows for the requester awaiter; they must NOT enter `executeImmediate()`. The relay executor handles request kinds only.
-
-### 15. Platform intake affinity (optimization, not a requirement)
-
-`intake` relay with a `platform` field is routed to the host with that platform connector so the loop runs where the platform tools live. Under the single delegation path (invariant #22) this is an **optimization, not a correctness requirement**: the selected host runs the whole loop LOCALLY (it producer-assembles from its own authoritative state and relays only inference / tool calls outward) — there is no whole-loop `process` delegation. When the chosen host is remote, the same `intake` entry is forwarded to it and it re-selects itself and runs locally. A loop that lands without the platform connector can still reach the tool via the cross-host platform relay (`platform_request`), so affinity saves a round-trip rather than gating correctness. See `docs/design/specs/2026-06-29-unified-delegation.md`.
-
-### 16. Extended-thinking routing
-
-`ChatParams.thinking` is a discriminated union; `ChatParams.effort` rides alongside. The Bedrock driver folds both into `providerOptions.bedrock.reasoningConfig`. Temperature is suppressed whenever `reasoningConfig` is set. Config lives in `model_backends.json` and must be mirrored in `inferenceRequestPayloadSchema` to forward over the relay.
-
-### 17. Shared-config to router hand-off
-
-`toRouterConfig()` in `packages/cli/src/commands/start/inference.ts` is the single place that translates snake_case `ModelBackendsConfig` into the camelCase `BackendConfig` consumed by `createModelRouter`. Any new per-backend field (e.g., `thinking`, `effort`, `max_output_tokens`, `cache_ttl`) MUST be copied here or it silently never reaches the router. `ModelResolution.local` must also carry the field, and both agent-loop and relay-processor must propagate it. For `cache_ttl` specifically, `relay-processor.executeInference` deliberately reads from the local backend (`modelRouter.getCacheTtl(payload.model)`) rather than the payload, so spokes apply their own TTL preference rather than honoring a hub-set TTL for a model the spoke does not support. The same hand-off direction applies to **per-turn cost**: `relay-processor.executeInference` computes `cost_usd` from `appCtx.config.modelBackends.backends` (the hub's authoritative pricing) and stamps it onto the final `done` `StreamChunk`; the spoke's agent-loop happy-path `recordTurn` prefers `parsed.costUsdFromHub` over its own `calculateTurnCost(...)` so hub-only spokes (empty `backends: []`) don't write `cost_usd = 0` for every delegated turn. The local `calculateTurnCost` call remains as the fallback for non-delegated inference and for backward-compat with hubs on pre-fix code.
-
-### 18. Forwarded message_id must reference a real messages row (RETIRED)
-
-Retired. Superseded by the single delegation path (invariant #22): the loop always runs locally, so no `message_id` is forwarded across hosts.
-
-### 19. The system role is forbidden in the messages table
-
-`role: "system"` is forbidden in the `messages` table. It is reserved for the LLM driver layer (stable-prefix system prompt). Use `role: "developer"` for any injected system-generated context intended for the agent — notifications, wakeup context, interruption notices, retry nudges. Context assembly drops `system` rows, so the LLM would never see them. Defense in depth: `insertRow()` throws on `role: "system"` at the write boundary, AND both sync reducers in `packages/sync/src/reducers.ts` reject + log on replay so a misbehaving peer cannot corrupt this node via changelog push. `readMessageMetadata()` / `writeMessageMetadata()` in `@bound/core` provide an opaque JSON property bag on `messages.metadata` for platform-specific state (e.g. Discord delivery-retry tombstones); keys follow a `<platform>_*` namespace convention and the field is invisible to the agent loop and context assembly.
+`memory_edges.relation` is restricted to the 10 frozen values in `CANONICAL_RELATIONS` (`packages/core/src/memory-relations.ts`). `upsertEdge()` throws `InvalidRelationError` on unknown relations, and SQLite `BEFORE INSERT` / `BEFORE UPDATE` triggers enforce the same set at the schema boundary. Put free-form relationship phrasing in `memory_edges.context`. Incoming sync events and snapshots pass through `normalizeRelationValue()` so spelling variants and legacy labels heal to a canonical relation instead of failing replay.
 
 ### 20. No foreign key constraints on synced tables
 
-Synced tables must NOT declare `REFERENCES` / `FOREIGN KEY` constraints. `PRAGMA foreign_keys = ON` is set, but no synced table uses FK clauses. This is intentional: changelog replay, snapshot seeding, and backfill all insert rows in non-deterministic order — a message may arrive before its parent thread, a memory edge before its source node. FK constraints would cause intermittent hard failures during sync that depend on network timing. Referential integrity is enforced by the application write path (outbox helpers), not by the database engine during replay.
+Connections enable `PRAGMA foreign_keys = ON`, and synced tables must never declare `REFERENCES` or `FOREIGN KEY` clauses (`scripts/validate-no-fk-on-synced-tables.ts`). Changelog replay, snapshot seeding, and consistency backfill apply rows in non-deterministic order — a `messages` row can land before its parent `threads` row, or a `memory_edges` row before its endpoint nodes. Enforce referential integrity in application write helpers instead.
 
-### 21. Client tools relay to the session host (affinity is an optimization)
+## Transactions, events, and workspace persistence
 
-A `notify` / `introspect` wakeup can fire on any host. A thread with a live boundless / `BoundClient` WS session executes `client`-kind tools (`boundless_*`) on the host holding that connection — but under the single delegation path (invariant #22) the loop is NOT forced onto that host. When a loop running elsewhere defers a client tool and finds no local WS connection, it resolves the session host from the synced `client_sessions` table (`resolveClientSessionHost()` in `delegation.ts`) and **relays** a `client_tool` request there; the session host enqueues into its local WS dispatch, awaits the client's result, and relays a `client_result` back (the producer awaits its durable `client_result` row, retriable on timeout / session drop). So client-session affinity is now an **optimization** (run where the connection is, save a round-trip), never a must-run-here requirement. The whole-loop delegation that this invariant previously mandated (`getClientSessionDelegationTarget` / `hasLocalClientSession`) is deleted. `enqueueToolResult` is idempotent on `(thread_id, call_id)` so a re-driven `client_result` is a no-op (no double-execution). `client_sessions` must stay in `SYNCED_TABLE_NAMES` / `SNAPSHOT_TABLE_ORDER` so any host can resolve session locations. The introspection helpers survive: `isClientSessionLive()` (any live session anywhere) and `getClientSessions()` (per-(thread,host) rows tagged live/stale) power the `hostinfo` **Client Sessions** section and the shared `clientSessionWakeupWarning()` non-fatal notice. See `docs/design/specs/2026-06-29-unified-delegation.md`.
+### 5. OCC filesystem
 
-### 22. One delegation path — consumer never re-assembles
+`persistWorkspaceChanges()` (`packages/sandbox/src/fs-persist.ts`) compares pre-snapshot and stored SHA-256 content hashes (hash-to-hash, never hash against raw text), writes updates inside `BEGIN IMMEDIATE`, and emits `file:changed` only after `COMMIT`.
 
-There is exactly ONE delegation mechanism: the **producer** (the host that received the trigger and owns authoritative state) assembles context locally and ships it; no consumer ever re-assembles context from its own (possibly un-synced) replica. The loop always runs locally and relays only **inference** and **tool calls**. Inference context travels as `segments: ContextSegment[]` (`packages/agent/src/delegation-segments.ts`): the producer emits at most one `range` segment over the confirmed-synced history prefix plus `inline` segments for the tail (`segmentAssembledMessages`), and the consumer rebuilds history byte-for-byte by re-running the same Stage-1 projection finder + annotator (`resolveSegments`). The consumer has no access to `assembleContext`, so consumer re-assembly is structurally unrepresentable, and a host can never assemble from a replica that has not caught up. Relay payloads never offload messages to the files table; `scripts/validate-no-files-relay-offload.ts` (in `bun check`) enforces this.
+### 6. Events after commit
 
-### 23. Relay history is one range-pointer over confirmed-synced rows
+`file:changed`, `changelog:written`, and other state-transition events must fire after `COMMIT` (or after the outer `withTx()` scope commits). Emitting inside an open transaction exposes uncommitted or soon-to-rollback state to in-process listeners. `scripts/validate-events-after-commit.ts` checks `BEGIN` / `COMMIT` blocks statically in `bun check`.
 
-A delegation range segment may cover a message row only if that row's latest `change_log` HLC is ≤ the consumer's **confirmed-sync watermark**, and `getConfirmedSyncWatermark(db, peer)` (the `sync_state.last_confirmed` cursor, exported from `@bound/sync`) is the SOLE authority for that decision — never `last_sent` (optimistic) or `last_received` (inbound). `last_confirmed` advances ONLY on a changelog/snapshot ack from the peer, never on the optimistic send-side write. Because history is an append-only prefix there is at most one range per delegated turn; everything newer than the watermark (including edits to old rows) ships inline. Cold start (peer never acked) ⇒ watermark `HLC_ZERO` ⇒ all segments inline, the safe degenerate case. This guarantees every row a range points at is already present on the consumer — a pointed-at missing row is a hard error that cannot happen by construction.
+## Agent loop, messages, and context assembly
+
+### 7. Tool-message persistence
+
+Persist `tool_call` and `tool_result` messages in `TOOL_PERSIST` immediately after each tool execution batch finishes and before the next LLM call starts. Deferring persistence across turns causes context drift and duplicate tool executions.
+
+### 9. LLM message roles diverge between layers
+
+Persisted storage and driver input use distinct role unions:
+
+- `MessageRole` in `@bound/shared` (database + event bus): `user | assistant | system | developer | alert | tool_call | tool_result | purge`
+- `LLMMessage.role` in `@bound/llm` (bridge input): `user | assistant | system | tool_call | tool_result | developer | cache`
+
+In `toModelMessages()` (`packages/llm/src/bridge/messages.ts`), `developer` carries volatile or injected operational context: unless the target driver opts into `midConversationSystem` at a legal system position, `developer` blocks are wrapped in `<system-context>...</system-context>` and merged into an adjacent `user` message, or emitted as a synthetic head/tail `user` turn when no `user` message sits in the window (preserving scheduler wakeups and avoiding assistant-prefill rejections). `cache` is a zero-content marker instructing the bridge to attach a prompt-cache breakpoint to the preceding wire-expressible slot.
+
+### 10. Message content is string or ContentBlock array
+
+`LLMMessage.content` has type `string | ContentBlock[]`. Every consumer that inspects, counts, sanitizes, or renders messages must handle both forms; assuming a bare string breaks `image`, `document`, `thinking`, and `tool_use` content.
+
+### 19. The system role is forbidden in the messages table
+
+`role: "system"` is reserved for the driver-level `system` prompt parameter (the stable prefix). Context assembly drops `system` rows from `messages`, so persisting one hides it from the model. Write injected runtime context (wakeups, notifications, interruption notices, rate-limit park notices) with `role: "developer"`. `insertRow()` throws if `table === "messages"` and `role === "system"`, and sync reducers plus snapshot apply in `packages/sync/src/reducers.ts` drop and warn on incoming `system` rows from peers. Store opaque per-message state invisible to the agent in `messages.metadata` through `readMessageMetadata()` and `writeMessageMetadata()` (`@bound/core`), using `<surface>_*` key prefixes.
 
 ### 24. Assembly is pure over (DB, AssemblyContext)
 
-`assembleContext()` output is a pure function of its declared inputs `(DB state, AssemblyContext)`; "now" enters only via `AssemblyContext.clock` (`AssemblyClock`; `realTimeClock()` / `frozenClock(ms)`). Purity covers the WHOLE assembly (the stable prefix under R-VC25, the varying Live State half, and the `formatInstant` year branch) — no wall-clock or environment read may influence byte output. The producer captures one `nowMs` and ships it on the inference relay payload, so the consumer's range re-annotation in `resolveSegments` reproduces the producer's bytes exactly. Two hosts handed the same `(DB, AssemblyContext)` agree byte-for-byte — the cross-host guarantee the single-delegation path depends on. Guarded by the determinism property test (`packages/agent/src/__tests__/assembly-determinism.property.test.ts`).
+`assembleContext()` is a pure function of `(DB, AssemblyContext)`, with current time entering solely via `AssemblyContext.clock` (`AssemblyClock`: `realTimeClock()` or `frozenClock(ms)`). Purity covers the stable volatile subsection (`composeStableVolatileSubsection`), varying Live State, and timestamp formatting — no wall-clock or environment read may influence prompt bytes. On delegated turns, the producer captures one `nowMs` and sends it on `inferenceRequestPayloadSchema` so `resolveSegments()` on the consumer reproduces message annotations byte-for-byte. Guarded by `packages/agent/src/__tests__/assembly-determinism.property.test.ts` and `packages/agent/src/stable-prefix/__tests__/compose.property.test.ts`.
+
+## Configuration, model routing, and LLM drivers
+
+### 11. Model-alias passthrough
+
+`RelayProcessor.executeInference()` must omit `model` when calling `backend.chat()`. `payload.model` carries the logical model or backend alias resolved by the router; the target `LLMBackend` already holds its provider-callable identifier (such as a Bedrock inference-profile ID or ARN), and passing the alias overrides it and triggers provider 400s. (`payload.fallback_models` is separate: it forwards logical candidate IDs for refusal-fallback resolution rather than setting `ChatParams.model`.)
+
+### 13. Config schemas are closed (strict mode)
+
+`unifiedConfigSchema` (`config.js` / `config.json`) and every per-section schema in `configSchemaMap` (`packages/shared/src/config-schemas.ts`) enforce `.strict()` (with `keyringSchema` rejecting unrecognized per-host keys in its transform), so unknown keys fail startup validation immediately. Declare any new config field in its Zod schema before wiring consumers.
+
+### 16. Extended-thinking routing
+
+`ChatParams.thinking` (`enabled` | `adaptive` | `disabled`) and free-form `ChatParams.effort` map per driver: `BedrockDriver` folds them into `providerOptions.bedrock.reasoningConfig` (`buildReasoningConfig`), `AnthropicDriver` splits `thinking` and `effort` under `providerOptions.anthropic` (`buildAnthropicReasoningOptions`), and Claude 4.7+ upgrades `enabled` to `adaptive`. Drivers omit `temperature` whenever reasoning is active on providers that disallow sampling alongside thinking. Mirror any new reasoning, sampling, or fallback field on `inferenceRequestPayloadSchema` (`packages/shared/src/relay-schemas.ts`) so remote inference preserves it.
+
+### 17. Shared-config to router hand-off
+
+`toRouterConfig()` in `packages/cli/src/commands/start/inference.ts` is the single translation boundary from snake_case `ModelBackendsConfig` (including `defaults` and `model_overrides` on self-configuring namespaces) to camelCase `BackendConfig` for `createModelRouter()`. Copy every new per-backend field there, cover it in `packages/cli/src/__tests__/inference-config.test.ts`, surface it on `ModelResolution`, and thread it through `bound-agent-loop.ts` and `relay-processor.ts`. For `cache_ttl`, `executeInference` honors `payload.cache_ttl` and falls back to the executing host's `modelRouter.getCacheTtl(resolvedModelId)`. In the reverse direction, `executeInference` resolves authoritative turn cost (`resolveTurnCost` across operator backend config, provider-reported cost, and catalog pricing) and stamps `cost_usd`, `cost_breakdown`, and `pricing_source` onto the terminal `done` `StreamChunk` (`costUsdFromHub`) so hub-only spokes without local pricing config record accurate `turns` costs.
+
+## Cross-host delegation and relay
+
+### 22. One delegation path — consumer never re-assembles
+
+The host that receives a trigger (the **producer**) always runs the agent loop locally against its authoritative state and relays only **inference** and **tool calls** (`docs/design/specs/2026-06-29-unified-delegation.md`). Consumers never call `assembleContext()` against their own replica. Inference history travels as `segments: ContextSegment[]` (`packages/agent/src/delegation-segments.ts`): `segmentAssembledMessages()` emits at most one `range` pointer over the confirmed-synced prefix plus `inline` tail segments, and `resolveSegments()` rebuilds the prefix on the consumer with the same Stage-1 projection and annotator. Relay paths never offload context to the `files` table (`scripts/validate-no-files-relay-offload.ts`).
+
+### 23. Relay history is one range-pointer over confirmed-synced rows
+
+A delegation `range` segment may cover a `messages` row only when that row's latest `change_log` HLC is `<= getConfirmedSyncWatermark(db, peer)` (`sync_state.last_confirmed`, exported from `@bound/sync`). `last_confirmed` advances solely when the peer acknowledges a changelog batch or snapshot, never on `last_sent` or `last_received`. Everything newer than the watermark — or the entire history when the watermark is `HLC_ZERO` on cold start — travels as `inline` segments, guaranteeing that every row referenced by a range is already present on the consumer.
+
+### 14. Hub response-kind routing
+
+Response relay kinds (`RELAY_RESPONSE_KINDS` in `packages/shared/src/types.ts`: `result`, `error`, `client_result`, `stream_chunk`, `stream_end`, `status_forward`, `trace_data`) stay `pending` in `durable_work` for the requester's awaiter (`readDurableResponseByRefId` / `readDurableResponsesByStreamId`) to claim, deliver, and acknowledge. `RelayProcessor.processPendingDurableWork()` skips `dispatch === "response"` (and scheduler-owned `passive` kinds) so the relay execution lane never steals response rows from awaiting callers.
+
+### 15. Platform intake affinity (optimization, not a requirement)
+
+Inbound `intake` work carrying a `platform` field prefers the host running that connector so the agent loop runs locally alongside the connector's tools (invariant #22). If the loop runs on another host instead, platform tools remain reachable over `platform_request` relay; affinity saves a network hop without gating correctness.
+
+### 21. Client tools relay to the session host (affinity is an optimization)
+
+`client`-kind tools (`boundless_*`) execute on the host holding the thread's live WebSocket session or bound workspace. When a loop woken elsewhere (`notify` / `introspect` / scheduled task) has no local connection, `resolveClientSessionHost()` (`packages/agent/src/delegation.ts`) locates the live remote host from `client_sessions` (falling back to remote workspace advertisements) and relays `client_tool` → `client_result` over `durable_work`. `enqueueToolResult()` is idempotent on `(thread_id, call_id)` so redeliveries never double-run. Keep `client_sessions` in `TABLE_REDUCER_MAP` and `SNAPSHOT_TABLE_ORDER`; `isClientSessionLive()`, `getClientSessions()`, and `clientSessionWakeupWarning()` back `hostinfo` and sessionless-wakeup warnings.
+
+### 18. Forwarded message_id must reference a real messages row (RETIRED)
+
+Reserved retired ID. Whole-loop `ProcessPayload` delegation was removed in favor of the single delegation path (invariant #22); loops run on the trigger host and no `message_id` is forwarded to start a remote loop.
 
 ---
 
 ## Appendix: outbox exceptions (invariant #1)
 
-### Section A: Documented Narrow Exceptions to Invariant #1 (outbox pattern)
-
-The outbox is mandatory for all writes to synced tables EXCEPT for the explicitly-justified
-per-host hint columns listed below. Each exception is local-relevance-only with no cross-host
-correctness invariant, and routing through `updateRow` would either cascade into stale-child
-detection (advancing `modified_at`) or generate wasteful change-log volume for a signal other
-hosts ignore. Do not extend this list without writing down the same justification.
-
-- **`semantic_memory.last_accessed_at`**, bumped by `bumpRenderedDetailEntries` in
-  `packages/agent/src/summary-extraction.ts` from `buildVolatileContext` on every cold
-  assembly (debounced 1h per entry). Justified because (a) per-host relevance hint with no
-  cross-host correctness invariant, (b) routing through `updateRow` would advance
-  `modified_at` along with it, cascading into `buildStaleChildrenMap` and misclassifying
-  every actively-rendered detail entry as stale, and (c) per-cold-assembly bumps would
-  generate wasteful change-log volume for a signal other hosts ignore.
-
-- **`tasks` bootstrap reset** (`packages/cli/src/commands/start/bootstrap.ts:62`), scoped to
-  `claimed_by = ?siteId` per R-LR10. Justified because (a) per-host crash recovery on startup,
-  (b) the reset reclaims rows owned by the booting host that were left mid-`running` from a
-  prior crash, (c) routing through `outbox` would either (i) emit a change_log entry per
-  crash-recovered task on every startup (potentially hundreds), polluting the cross-host log
-  with site-local recovery noise, or (ii) require synthesizing a synthetic siteId before
-  AppContext is fully bootstrapped. The R-LR10 scope predicate (`claimed_by = ?siteId`)
-  makes this safe: each booting host only resets its own claims. Peer hosts handle
-  peer-claimed stale rows via R-LR2's host-liveness eviction (Phase 4).
-
-New changelog-exempt writes MUST route through `dangerouslyExecuteRawWrite` (see invariant #1)
-and SHOULD be added to the table below. The chokepoint's mandatory `reason` argument carries the
-per-call justification; this table is the human-readable index of where the bypasses live.
-
 ### Changelog-exempt writes (routed through `dangerouslyExecuteRawWrite`)
 
-Every intentional outbox bypass now funnels through the single `dangerouslyExecuteRawWrite`
-chokepoint, which the CI gate at `scripts/validate-outbox-invariant.ts` recognizes as the sole
-sanctioned escape (the former per-line `// outbox-exempt` annotation + audit-table cross-check was
-retired). Each call below skips the changelog because the write is a per-host signal with no
-cross-host correctness invariant.
+Every intentional changelog-exempt write to a synced table funnels through `dangerouslyExecuteRawWrite(db, { sql, params, reason })` (`packages/core/src/change-log.ts`), the sole bypass accepted by `scripts/validate-outbox-invariant.ts`. Production call sites fall into three distinct categories:
 
-| Call site | Write target | Why changelog-exempt |
-|-----------|-------------|----------------------|
-| `packages/agent/src/summary-extraction.ts` (`bumpRenderedDetailEntries`) | semantic_memory.last_accessed_at | Per-host relevance hint; routing through `updateRow` would advance `modified_at` and cascade into stale-child detection (see Section A). |
-| `packages/cli/src/commands/start/bootstrap.ts` (`STALE_TASK_RESET_SQL` execution) | tasks (status, lease_id, claimed_by, claimed_at) | Per-host crash recovery scoped to `claimed_by = ?siteId` (see Section A). |
-| `packages/core/src/relay-metrics.ts` (`recordTurnRelayMetrics`, no-siteId branch) | turns.relay_target, turns.relay_latency_ms | Local-only instrumentation columns on a synced table; per-host relay metrics are not synced. |
-| `packages/core/src/metrics-schema.ts` (`recordTurn` and `recordContextDebug`, no-siteId branches) | turns (insert), turns.context_debug | Local-only fallback for tests and utility scripts that call without a `siteId`; production callers pass one and write through the outbox. |
-| `packages/agent/src/task-resolution.ts` (heartbeat migration) | tasks.no_history | One-time, idempotent, self-converging startup migration of a per-host semantic flag. |
-| `packages/core/src/credentials/store.ts` (`applyCredentialRowGenerationMonotonic`) | credentials (upsert of a full sealed row) | Requester-side apply of the sealed row returned by `credential_refresh` / `credential_mutate` (R-CS11, R-CS19). The owner already wrote that generation through its own outbox; re-originating a `change_log` entry here would duplicate it under a second `site_id`. The upsert runs only when `(generation, modified_at, updated_by)` strictly advances the local row, matching the sync reducer (R-CS27), so the later replicated entry is a no-op. The caller emits local `changelog:written` for `credentials` when the row advanced. |
+1. **Per-host hints and `siteId`-omitted test/utility fallbacks** — local signals with no cross-host invariant, where calling `updateRow()` would either bump `modified_at` (breaking staleness heuristics) or emit noise, or where no `siteId` exists outside a booted node.
+2. **Host-scoped startup recovery and idempotent local flag migrations** — crash recovery scoped to the booting host's own claims (`claimed_by = ?siteId`), or deterministic `UPDATE ... WHERE flag = 0` migrations that converge independently on every host at boot.
+3. **Owner-originated cross-host state applied on a requester** — the row *is* cross-host state, and its `refresh_owner` already wrote the authoritative `change_log` entry under the owner's `site_id`; applying the returned sealed row on the requester via the outbox would echo a duplicate `change_log` entry under a second `site_id`.
 
-Scheduler CAS task transitions, host registration, and cluster_config CLI commands are NOT in this
-table: they DO sync, via raw SQL paired with an explicit `createChangeLogEntry` in the same
-transaction, marked `// outbox-routed`.
+Do not add a new `dangerouslyExecuteRawWrite` call without a self-contained `reason` at the call site and a matching entry in the table below.
+
+| Call site | Write target | Category & justification |
+|-----------|--------------|--------------------------|
+| `packages/agent/src/summary-extraction.ts` (`bumpRenderedDetailEntries`) | `semantic_memory.last_accessed_at` | **Per-host hint.** Debounced 1h relevance bump on cold context assembly; `updateRow()` would advance `modified_at`, causing `buildStaleChildrenMap()` to misclassify rendered detail entries as stale and flooding `change_log`. |
+| `packages/core/src/relay-metrics.ts` (`recordTurnRelayMetrics`, no-`siteId` branch) | `turns.relay_target`, `turns.relay_latency_ms` | **Test/utility fallback.** Production callers (`bound-agent-loop.ts`, `relay-wait$.ts`) pass `siteId` and replicate via `updateRow()`; omitting `siteId` keeps standalone tests/scripts local. |
+| `packages/core/src/metrics-schema.ts` (`recordTurn`, `recordContextDebug`, no-`siteId` branches) | `turns` (insert), `turns.context_debug` | **Test/utility fallback.** Production callers pass `siteId` and write through `insertRow()` / `updateRow()`; omitting `siteId` writes locally in tests and utility scripts. |
+| `packages/cli/src/commands/start/bootstrap.ts` (`STALE_TASK_RESET_SQL`) | `tasks` (`status`, `lease_id`, `claimed_by`, `claimed_at`) | **Host-scoped crash recovery.** Resets `status = 'running'` rows scoped to `claimed_by = appContext.siteId` on boot without emitting per-task startup churn to `change_log`; peer-claimed stale rows are evicted by the scheduler's host-liveness check. |
+| `packages/agent/src/task-resolution.ts` (`seedHeartbeat`, `seedConsolidation`) | `tasks.no_history` | **Idempotent startup migration.** Sets `no_history = 1` where `no_history = 0` on system `heartbeat` and `consolidation` tasks; deterministic and self-converging on each host. |
+| `packages/core/src/credentials/store.ts` (`applyCredentialRowGenerationMonotonic`) | `credentials` (sealed-row upsert) | **Owner-sealed RPC apply.** Installs the sealed row returned inline by `credential_refresh` / `credential_mutate` iff `(generation, modified_at, updated_by)` strictly advances the local row — matching the `credential-generation` sync reducer so the owner's replicated `change_log` entry becomes a no-op rather than echoing under the requester's `site_id`. Emits local `changelog:written` post-commit when applied. |
+
+Raw SQL writes that *do* replicate (`scheduler.ts` task CAS transitions, `bootstrap.ts` host registration via `withChangeLog`, and `leader-election.ts` `cluster_config` leader claim) are not bypasses: they emit an explicit `createChangeLogEntry` in the same transaction and carry `// outbox-routed`.

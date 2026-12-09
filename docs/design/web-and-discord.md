@@ -1,554 +1,307 @@
 # Web and Platform Interfaces
 
-This document covers the `@bound/web` and `@bound/platforms` packages. The web package provides a local HTTP/WebSocket API server and a Svelte single-page application with a Tokyo Metro-inspired visual design (Nunito Sans + IBM Plex Mono typography, 10-line color palette). The platforms package connects the agent system to external messaging platforms (Discord, and future connectors) via a relay-based intake pipeline and cluster-wide leader election.
+`@bound/web`, `@bound/client`, and `@bound/platforms` form Bound's external interface layer:
+
+- **`@bound/web` (`packages/web/src/server/`)** — runs the loopback-guarded Hono REST/Responses server and `/ws` client session handler on `WEB_PORT` (`3001`), plus the peer `/sync/ws` and `POST /webhook/:name` listener on `PORT` (`3000`). The Svelte 5 operator SPA in `packages/web/src/client/` is documented in [Web UI](web-ui.md); OpenTelemetry instrumentation and `GET /api/metrics` aggregation are documented in [Observability](observability.md).
+- **`@bound/client` (`packages/client/src/`)** — provides `BoundClient`, the typed HTTP and `/ws` SDK shared by the browser SPA, `boundless` (`@bound/less`), and CLI commands (`@bound/cli`).
+- **`@bound/platforms` (`packages/platforms/src/`)** — runs in-process MCP platform connectors (Discord and Telegram), bridges external MCP Events servers, elects per-platform cluster leaders (`PlatformLeaderElection`), and executes leader-gated RSS polling (`RssPoller`) and zero-LLM scheduled pre-checks (`CheckRunner`).
+
+---
 
 ## Table of Contents
 
-1. [@bound/web Server](#boundweb-server)
-   - [Server Bootstrap](#server-bootstrap)
-   - [Host Header Validation](#host-header-validation)
-   - [API Route Reference](#api-route-reference)
-   - [WebSocket Handler](#websocket-handler)
-2. [@bound/web Client](#boundweb-client)
-   - [Entry Point and Routing](#entry-point-and-routing)
-   - [Views](#views)
-   - [Components](#components)
-   - [API Client](#api-client)
-   - [WebSocket Client](#websocket-client)
-3. [@bound/platforms](#boundplatforms)
-   - [PlatformMcpRegistry](#platformmcpregistry)
-   - [PlatformLeaderElection](#platformleaderelection)
-   - [Discord MCP Server](#discord-mcp-server)
-   - [Connector Handles and the connector Tool](#connector-handles-and-the-connector-tool)
-   - [Webhook Ingress](#webhook-ingress)
+1. [`@bound/web` Server](#boundweb-server)
+   - [Two-Listener Bootstrap and Loopback Guard](#two-listener-bootstrap-and-loopback-guard)
+   - [HTTP Route Surface and Key Boundaries](#http-route-surface-and-key-boundaries)
+   - [MCP Apps Server Proxy (`http`, `stdio`, and `bms`)](#mcp-apps-server-proxy-http-stdio-and-bms)
+   - [Local Thread Cancellation](#local-thread-cancellation)
+   - [Webhook Ingress (`/webhook/:name`)](#webhook-ingress-webhookname)
+2. [Client WebSocket Protocol (`/ws`)](#client-websocket-protocol-ws)
+   - [Connection Lifecycle and Liveness Reapers](#connection-lifecycle-and-liveness-reapers)
+   - [Inbound Client Frames](#inbound-client-frames)
+   - [Session Configure and Capability Fallback](#session-configure-and-capability-fallback)
+   - [Client Tool Dispatch, Aux Admission, and Workspaces](#client-tool-dispatch-aux-admission-and-workspaces)
+   - [Server-Push Frames](#server-push-frames)
+3. [`@bound/client` SDK Boundary](#boundclient-sdk-boundary)
+4. [`@bound/platforms`](#boundplatforms)
+   - [`PlatformMcpRegistry` and MCP Events](#platformmcpregistry-and-mcp-events)
+   - [`PlatformLeaderElection`](#platformleaderelection)
+   - [Platform-Native Commands (`PlatformCommandSpec`)](#platform-native-commands-platformcommandspec)
+   - [Discord MCP Connector](#discord-mcp-connector)
+   - [Telegram MCP Connector](#telegram-mcp-connector)
+   - [Connector Handles and the `connector` Tool](#connector-handles-and-the-connector-tool)
+   - [RSS Feed Poller (`RssPoller`)](#rss-feed-poller-rsspoller)
+   - [Scheduled Pre-Check Runner (`CheckRunner`)](#scheduled-pre-check-runner-checkrunner)
 
 ---
 
-## @bound/web Server
+## `@bound/web` Server
 
-### Server Bootstrap
+### Two-Listener Bootstrap and Loopback Guard
 
-`createWebServer` in `packages/web/src/server/start.ts` is the top-level entry point for the server. It accepts a `Database`, a `TypedEventEmitter`, and a required `WebServerConfig` and returns a `WebServer` handle with `start`, `stop`, and `address` methods.
+**Source:** `packages/web/src/server/start.ts`, `packages/web/src/server/index.ts`, `packages/web/src/server/lib/loopback.ts`
 
-```ts
-interface WebServerConfig {
-  port?: number;            // default: 3001
-  host?: string;            // default: "localhost"
-  hostName?: string;
-  operatorUserId: string;   // required
-  models?: ModelsConfig;
-  siteId?: string;
-  statusForwardCache?: Map<string, StatusForwardPayload>;
-  activeLoops?: Set<string>;
-}
+`packages/web/src/server/start.ts` exports two independent `Bun.serve` factories so unauthenticated local operator surfaces and network-facing replication/webhook endpoints never share middleware or bind defaults:
 
-interface WebServer {
-  start(): Promise<void>;
-  stop(): Promise<void>;
-  address(): string;
-}
-```
+- **`createWebServer(db, eventBus, config)`** — binds `WEB_PORT` (default `3001`) on `WEB_BIND_HOST` (default `localhost`) with `idleTimeout: 255` (Bun's maximum, preventing slow first-token SSE streams on `/v1/responses` from timing out while `SseEmitter` heartbeats keep the socket active). Upgrades `GET /ws` to `createWebSocketHandler` and delegates all other requests to the Hono app built by `createWebApp`. If `packages/web/src/server/embedded-assets.ts` was generated at build time (`scripts/embed-assets.ts`), `createWebApp` gzip-decodes and serves the SPA from memory; source checkouts fall back to `serveStatic({ root: "./dist/client" })`.
+- **`createSyncServer(db, eventBus, config)`** — binds `PORT` (default `3000`) on `BIND_HOST` (default `localhost`, `0.0.0.0` on hubs) with `maxRequestBodySize: MAX_WEBHOOK_BODY_BYTES` (`1 MiB`). Routes `/sync/ws` WebSocket upgrades to `@bound/sync`'s ML-KEM-1024 / ML-DSA-87 handshake handler (`instrumentSyncWebSocketHandlers(createWsHandlers(...))`), `POST /webhook/:name` (`^[a-z0-9][a-z0-9_-]{0,63}$`) to `handleWebhookRequest`, and everything else to `404`.
 
-The server is launched with `Bun.serve` and binds to `localhost` by default. Set `WEB_BIND_HOST=0.0.0.0` for hub nodes that must accept external spoke connections; the companion sync server (a separate `Bun.serve` on a different port) uses `BIND_HOST`. The `fetch` handler intercepts upgrade requests arriving on the `/ws` path and hands them to the Bun WebSocket subsystem; all other requests are forwarded to the Hono application. Stopping the server calls `Bun.Server.stop(true)`, which closes all active connections.
+Both `WebServer` handles expose `start()`, `stop()` (`server.stop(true)`), `address()`, and `port()` (reading back the live OS-assigned port when started with `port: 0` in tests).
 
-The SPA is embedded into the compiled binary via `scripts/embed-assets.ts`. At runtime, `createWebApp` attempts to import the `embedded-assets` module; if embedded assets are present they are served directly from in-memory byte arrays, so `dist/client/index.html` does not need to exist on disk. If no embedded assets are found, the server falls back to `serveStatic` from `dist/client/`.
+Because `/api/*`, `/v1/responses`, and `/ws` carry no bearer authentication, `createWebServer` enforces two loopback guards:
 
-### Host Header Validation
+1. **Bind-host refusal (`assertSafeWebBindHost`):** Startup throws unless `host` is in `LOOPBACK_HOSTS` (`localhost`, `127.0.0.1`, `::1`, `[::1]`) or `BOUND_ALLOW_UNSAFE_WEB_BIND=1` is set explicitly.
+2. **DNS-rebinding `Host` check (`hasLoopbackHostHeader`):** Both Hono's global `app.use("*")` middleware and the `/ws` WebSocket upgrade branch strip any `:port` suffix (preserving IPv6 brackets) and reject requests whose `Host` header resolves outside `LOOPBACK_HOSTS` with `400 Invalid Host header`. Requests with no `Host` header pass.
 
-A middleware registered on `"*"` runs before every API handler. It reads the `Host` request header, strips any port suffix, and checks the hostname against an allowlist:
+### HTTP Route Surface and Key Boundaries
 
-```
-localhost
-127.0.0.1
-[::1]
-```
+**Source:** `packages/web/src/server/routes/index.ts`, `packages/web/src/server/routes/*.ts`
 
-Any request whose `Host` header resolves to a hostname not in that list is rejected with `400 Bad Request` and the JSON body `{ "error": "Invalid Host header" }`. Requests with no `Host` header pass through unchanged.
+`mountRoutes(registerRoutes(db, eventBus, config))` in `packages/web/src/server/routes/index.ts` is the canonical route table and exports `AppType = ReturnType<typeof mountRoutes>` for Hono's typed `hc<AppType>()` client. JSON errors across `/api/*` use `{ error: string, details?: unknown }`.
 
-The middleware is mounted globally on the web app (`app.use("*", ...)`), so it runs for every route on this (web/API) server. Neither handshake-authenticated sync traffic nor webhook ingress is affected: both are served by a separate sync server (`createSyncServer`) on its own port (`/sync/ws` and `/webhook/:name`), which has its own binding and does not share this middleware.
+Rather than duplicating per-endpoint schemas defined in `routes/*.ts` and `packages/client/src/types.ts`, the table below summarizes the mounted route groups and their architectural invariants:
 
-Host header validation is the primary mechanism that prevents the local API from being reachable by remote callers via DNS rebinding or forwarded proxies.
+| Prefix | Source | Architectural role & invariants |
+|---|---|---|
+| `/api/threads` | `threads.ts`, `messages.ts` | Cursor-paginated thread list (`X-Total-Count`, `active` merged from `activeLoops` + `tasks.status = 'running'` + `statusForwardCache`, `attachedSessionHosts`), thread/child-thread lookup, per-turn `provenance` and `context-debug`, REST message list/send, and single-message or whole-thread redaction. |
+| `/api/files`, `/api/sandbox` | `files.ts`, `sandbox.ts` | `/api/files` reads and uploads rows in the synced `files` table (end-of-turn OCC snapshots and prompt/connector media blobs). `/api/sandbox/file` (`GET`/`PUT ?path=...`) streams raw `application/octet-stream` bytes directly against this host's live `MountableFs` (`clusterFs`) so `boundless_copy` moves files between host disk and the sandbox VFS without LLM context round-trips or UTF-8 re-encoding. |
+| `/api/status`, `/api/rollout` | `status.ts`, `rollout.ts` | Host uptime, `/network` topology (expanding `hosts.sync_crypto` and live `client_sessions`), `/models` logical-model supply deduplication, `/cancel/:threadId`, `/consistency` table-digest diffing, `/sync-reconnect` (`WsSyncClient.forceReconnect`), `/catalog-refresh` (`models.dev` pass), and `/api/rollout` staged-upgrade status. |
+| `/api/routing`, `/api/oauth/providers` | `routing.ts`, `oauth-providers.ts`, `oauth-callback-capture.ts` | Logical-model route ordering, refusal-fallback policies, `route_drains`, `cluster-defaults` (`roles`, `aliases`, `default_effort`, `model_efforts`), dangling-reference reports, and display-only remote `RouteHealth` snapshots fetched via the `route_health` `durable_work` kind (4s timeout, 15s cache). `/api/oauth/providers` signs in `github-copilot` (device code) and `chatgpt-oauth` (PKCE) backends locally or on a peer via `oauth_provider_request`, catching `127.0.0.1:1455` redirects locally or through a peer `oauth_callback_listen` / `oauth_callback_deliver` relay so PKCE verifiers and tokens stay on the backend owner. |
+| `/api/mcp`, `/api/mcp-challenges`, `/oauth/mcp`, `/api/mcp/elicitations` | `mcp.ts`, `mcp-remote.ts`, `mcp-bms.ts`, `mcp-challenges.ts`, `oauth-mcp.ts`, `mcp-elicitations.ts` | `/api/mcp/servers` aggregates `hosts.mcp_capabilities` by server (`source: "local" \| "cluster" \| "bms"`) and computes cross-host tool/prompt/resource/version divergence across capability-bearing hosts; `/tool-calls` counts invocations; `PUT /servers/:server/tools/:tool` toggles synced per-tool disable flags. `/api/mcp/remote` manages cluster-registered HTTP MCP servers, sealing headers and `client_secret` values into `credentials` and returning boolean presence flags only. `/api/mcp/bms` inspects and deletes `bms`-jailed MCP servers installed from `bms_bash` (`bms-mcp install`). `/api/mcp-challenges` and `/oauth/mcp` drive MCP OAuth (`2026-09-21-mcp-oauth.md`): interactive web consent claims (`POST /api/mcp-challenges/:id/claim`) require a loopback `WEB_BIND_HOST` (`409` otherwise), and `GET /oauth/mcp/callback` validates `state` against the live `OauthMcpResolverBridge` attempt before forwarding `{ code, iss }` or `{ error }` to the owning host over `durable_work` without exchanging tokens locally. `/api/mcp/elicitations` exposes pending `elicitation/create` requests queued while `hasThreadSubscribers` reports an attached WS client. |
+| `/api/credentials` | `credentials.ts` | Web-router-only surface for the replicated credential vault (`2026-12-07-replicated-credential-store.md`, R-CS6): lists `CredentialMetadata` and `vaultStatus`, seals writes (`PUT /:id`), tombstones (`DELETE /:id`), transfers `refresh_owner` (`POST /:id/owner`), rotates keys (`POST /rotate-key`), and prunes retired keys (`POST /prune-keys`). Never returns ciphertext, nonces, key bytes, or plaintext secrets. |
+| `/api/tasks`, `/api/webhooks`, `/api/rss-feeds`, `/api/checks`, `/api/connectors` | `tasks.ts`, `webhooks.ts`, `rss.ts`, `checks.ts`, `connectors.ts` | Task listing/cancellation/patching plus CRUD for event-driven bindings (webhooks, RSS feeds, scheduled pre-checks, and `connector_handles` bindings). Webhook secrets seal into `credentials` (`webhook:<id>:secret`) when the vault key is loaded. |
+| `/api/memory`, `/api/skills`, `/api/advisories`, `/api/persona`, `/api/agent-name`, `/api/metrics` | `memory.ts`, `skills.ts`, `advisories.ts`, `persona.ts`, `agent-name.ts`, `metrics.ts` | Memory graph/curation (enforcing `memory.json` pinned caps), local + SEP-2640 MCP skills and `importSkillFromFiles` / `deleteSkill`, advisory state transitions, conditional `expected_modified_at` persona writes (`409` on conflict), cluster `agent_name`, and SQLite turn/relay/context metrics ([Observability](observability.md)). |
+| `/v1/responses` | `responses.ts` | Stateless OpenAI Responses API shim (`POST /v1/responses`, JSON or SSE `stream: true`) directly over `resolveModel()` + local `backend.chat()` or relayed `createRelayInferenceStream` — no context assembly, thread persistence, or server-side `previous_response_id` state (`400` if requested). |
 
-### API Route Reference
+### MCP Apps Server Proxy (`http`, `stdio`, and `bms`)
 
-All routes are mounted under `/api` and registered in `packages/web/src/server/routes/`. Static SPA assets are served after API routes so the API always takes precedence.
+**Source:** `packages/web/src/server/routes/mcp-apps.ts`, `packages/agent/src/mcp-app-stdio-bridge.ts`
 
-#### Threads — `/api/threads`
+The browser renders `io.modelcontextprotocol/ui` tool results as interactive iframes ([Web UI — MCP Apps Integration](web-ui.md#mcp-apps-integration)), while the agent executes all MCP tools server-side. `/api/mcp-apps` (mounted only on the web router) supplies discovery and a location-transparent, same-origin Streamable HTTP proxy so upstream URLs, static headers, and OAuth tokens never enter browser memory:
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/threads` | List non-deleted threads for the configured `operatorUserId` (resolved from the allowlist's `default_web_user`), ordered by `last_message_at` descending. Each row is enriched with `messageCount`, `lastModel`, and `hasRunningTask`. By default, threads with zero non-deleted `role='user'` messages are hidden from the directory to reduce clutter from task-only / system-only threads; pass `?include_empty=true` to include them. |
-| POST | `/api/threads` | Create a new thread. |
-| GET | `/api/threads/:id` | Fetch a single thread by ID. |
-| GET | `/api/threads/:id/status` | Fetch the current agent status for a thread. |
-| GET | `/api/threads/:id/context-debug` | Fetch per-turn context-debug records for a thread (for the debug panel). |
+- **Discovery (`GET /api/mcp-apps`):** Collects `(toolName -> uiResourceUri)` bindings across every host's synced `hosts.mcp_capabilities` and resolves server ownership `(site_id, name)` from this host's live MCP config (`http`, `stdio`, and `bms` transports when `serveStdioMcpApp` is wired) plus peer `hosts.mcp_servers` advertisements. If both this host and a peer configure the same server name, local ownership wins and suppresses duplicate peer entries. Every returned server exposes `{ name, transport: "http", proxyPath: "/api/mcp-apps/proxy/:site/:name", tools }`.
+- **Proxy (`ALL /api/mcp-apps/proxy/:site/:name`):** Rejects unknown `(site, name)` selectors with `404` before touching any transport, then dispatches across three paths (`2026-09-21-mcp-oauth.md` R-MO24 / R-MO27b):
+  1. **Local `http` (`:site === localSiteId`):** Forwards the request to `server.url` (stripping hop-by-hop request/response headers and upstream `access-control-*` headers) and injects credentials at the fetch edge — either static `server.headers` or a refreshed OAuth `Bearer` token from `getAccessTokenForServer`. Explicit `auth.type === "oauth"` (without static `headers`) fails closed: any token error (including `no_bundle` or `lost_grant`) returns `401` with `challenge_id` (`503` if no token accessor is wired) without fetching upstream. Unconfigured/auto-discovery servers (`!server.auth && !server.headers`, such as cluster-registered remote servers in `auto` mode) attach `Bearer` when a grant exists, pass through unauthenticated on `no_bundle` or `not_oauth` so no-auth upstreams still proxy, and return `401` with `challenge_id` on `lost_grant` or other token errors.
+  2. **Local `stdio` and `bms` (`:site === localSiteId` via `createStdioMcpAppProxy`):** OS `stdio` processes and `bms` unkernel-jailed servers have no HTTP endpoint. `mcp-app-stdio-bridge.ts` terminates stateless `POST` JSON-RPC requests against the host's supervised `MCPClient` (`GET` and `DELETE` return `405 Allow: POST`, which the SDK's `StreamableHTTPClientTransport` treats as request/response-only). Only `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, and `resources/read` are served (any other method returns JSON-RPC `-32601`), and both `allow_tools` and synced per-tool disable toggles filter `tools/list` and gate `tools/call`.
+  3. **Peer-owned server (`:site !== localSiteId`):** Relays `{ server_name, method, headers, body_base64 }` to the owning `site_id` over `durable_work` (`kind: "mcp_app_proxy"`), forwarding only `accept`, `content-type`, `mcp-session-id`, `mcp-protocol-version`, and `last-event-id` (never cookies or `Authorization`). The owner serves the request through its own HTTP fetch edge or its own `createStdioMcpAppProxy` handler, keeping credentials immobilized on the owner while allowing `http`, `stdio`, and `bms` apps to render on any host (`504` on relay timeout, `502` on upstream/routing failure).
 
-**GET /api/threads** — Optional query param `?include_empty=true` disables the default filter that hides threads with no user messages (evaluated via an `EXISTS` correlated subquery against `messages` with `role='user' AND deleted=0`). Response: `Thread[]`.
+### Local Thread Cancellation
 
-**POST /api/threads** — No request body required. Inserts a new row with `interface = "web"`, `host_origin = "localhost:3000"`, a `color` cycling from the last thread's value (mod 10), and an empty `title`. The row is owned by the configured `operatorUserId`. Response `201`: `Thread`.
+**Source:** `packages/web/src/server/routes/status.ts` (`POST /api/status/cancel/:threadId`)
 
-**GET /api/threads/:id** — Response `200`: `Thread`. Response `404`: `{ "error": "Thread not found" }`.
+Under single-path delegation (`2026-06-29-unified-delegation.md`, R-UD1), a thread's agent loop always runs locally on the trigger host — whole loops never migrate to peers, so cancellation never writes a cross-host loop-cancel outbox row. `POST /api/status/cancel/:threadId`:
 
-**GET /api/threads/:id/status** — Verifies the thread exists, checks for a running task, and merges any forwarded status from delegated loops. Returns `{ active: boolean; state: string | null; detail: string | null; tokens: number; model: string | null }`. When the thread has a delegated loop running on a remote host, `state` reflects the forwarded status from `StatusForwardPayload` events cached in `statusForwardCache`. Response `200`:
+1. Verifies the thread exists (`404` otherwise).
+2. Reads any pending client tool calls (`getPendingClientToolCalls`) before expiring them via `cancelClientToolCalls`, emits `tool:cancel` (`reason: "thread_canceled"`) to the claiming `/ws` connection, and — when at least one call was cancelled — inserts a `role: "developer"` interruption notice (`[Client tool calls cancelled] ...`).
+3. Persists `Agent cancelled by user on host <hostName>` with `role: "developer"` ([invariant #19](../invariants.md#19-the-system-role-is-forbidden-in-the-messages-table)).
+4. Emits `agent:cancel` (`{ thread_id }`) on the local `eventBus`. The running loop aborts immediately and cancels any in-flight relayed inference or tool request through its own relay abort path.
+5. Calls `cancelRateLimitParkTasks(db, siteId, threadId)` and, if any usage-limit resume tasks were pending, emits `llm:rate_limit_park_cleared` (`reason: "cancelled"`) so a rate-limit-parked turn cannot wake back up after operator cancellation.
 
-```ts
-{
-  active: boolean;
-  state: string | null;   // e.g. "thinking", "tool_call", "running", or null
-  detail: string | null;  // forwarded detail from delegated loop, or null
-  tokens: number;         // forwarded token count from delegated loop, or 0
-  model: string | null;
-}
-```
+### Webhook Ingress (`/webhook/:name`)
 
-The `Thread` shape:
-```ts
-interface Thread {
-  id: string;
-  user_id: string;
-  interface: "web" | "discord" | "mcp";
-  host_origin: string;
-  color: number;           // 0–9, index into a 10-color palette
-  title: string;
-  summary: string | null;
-  created_at: string;      // ISO 8601
-  last_message_at: string; // ISO 8601
-}
-```
+**Source:** `packages/web/src/server/webhook-handler.ts`, `packages/web/src/server/webhook-hmac.ts`, `packages/core/src/credentials/webhook-secrets.ts`
 
-#### Messages — `/api/threads`
+External services deliver webhooks to **`POST /webhook/:name` on the sync listener (`:3000`)**, never on the web server (`:3001`). `handleWebhookRequest` enforces constant-shape rejection and durable local intake:
 
-Message routes are also mounted at `/api/threads` and share path parameters with the thread routes.
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/threads/:threadId/messages` | List all messages in a thread, ordered by `created_at` ascending. |
-| POST | `/api/threads/:threadId/messages` | Post a new user message to a thread. |
-
-**GET /api/threads/:threadId/messages** — Verifies the thread exists first. Response `200`: `Message[]`.
-
-**POST /api/threads/:threadId/messages** — Request body: `{ content: string, file_ids?: string[], model_id?: string }`. Content is capped at 512 KB; up to 20 attached files have their stored contents (or a binary-metadata placeholder) appended to the message body. If `model_id` is provided, it is stored as `threads.model_hint`. Inserts a message with `role = "user"` and emits a `message:created` event on the event bus (which fans the message out to all subscribed WebSocket clients). Response `201`: `Message`.
-
-Two additional redaction endpoints live on the same route group:
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/api/threads/:threadId/messages/:messageId/redact` | Redact a single message. |
-| POST | `/api/threads/:threadId/redact` | Redact an entire thread (messages + derived memories). |
-
-The `Message` shape:
-```ts
-interface Message {
-  id: string;
-  thread_id: string;
-  role: string;
-  content: string;
-  model_id: string | null;
-  tool_name: string | null;
-  created_at: string;   // ISO 8601
-  modified_at: string;  // ISO 8601
-  host_origin: string;
-}
-```
-
-#### Files — `/api/files`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/files` | List all non-deleted files, ordered by `created_at` descending. Response rows have `content` stripped. |
-| GET | `/api/files/download?path=…` | Download raw file bytes with MIME type inferred from extension and a `Content-Disposition` attachment header. |
-| GET | `/api/files/*` | Fetch a single file (metadata + content) by its path (the wildcard is the file path stripped of the `/api/files/` prefix). |
-| POST | `/api/files/upload` | Upload a new file via `multipart/form-data`. |
-
-**GET /api/files** — Response `200`: `AgentFile[]` with each row's `content` field removed.
-
-**GET /api/files/*** — The path after `/api/files/` is used as the lookup key in the `files` table. Response `200`: `AgentFile`. Response `404`: `{ "error": "File not found" }`.
-
-**POST /api/files/upload** — Expects `multipart/form-data` with a `file` field. Text-typed files are stored decoded, binary files as base64; size is capped at `MAX_FILE_STORAGE_BYTES`. The file is stored at `/home/user/uploads/<sanitized-filename>` with `created_by = "default_web_user"`. Response `201`: `AgentFile`.
-
-#### Status — `/api/status`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/status` | Return host uptime and active loop count. |
-| GET | `/api/status/network` | Return the `hosts` table, the hub `cluster_config` value, the local `site_id`, and per-peer sync state. |
-| GET | `/api/status/models` | Return all cluster-wide models (local and remote). |
-| POST | `/api/status/cancel/:threadId` | Cancel the agent loop running on the given thread. |
-
-**GET /api/status** — Reads `process.uptime()` and counts tasks with `status = 'running'`. Response `200`:
-```json
-{
-  "host_info": {
-    "uptime_seconds": 3621,
-    "active_loops": 2
-  }
-}
-```
-
-**GET /api/status/models** — Returns all models visible across the cluster. Local models come from `modelsConfig`; remote models are read from the `hosts` table (excluding the local host by `site_id`). A remote model is annotated `"offline?"` if the host's `online_at` timestamp is more than 5 minutes old. Response `200`:
-```ts
-{
-  models: Array<{
-    id: string;
-    provider: string;        // "remote" for relay-sourced models
-    host: string;
-    via: "local" | "relay";
-    status: "local" | "online" | "offline?";
-  }>;
-  default: string;
-}
-```
-The same model ID may appear multiple times if it is available on more than one host — each host gets a separate entry.
-
-**POST /api/status/cancel/:threadId** — Verifies the thread exists, persists a cancellation system message, then emits `agent:cancel` with `{ thread_id }` on the event bus so the agent loop can observe the signal and stop. If the thread has an active delegation, a `cancel` relay is written to `relay_outbox` targeting the remote host. Response `200`:
-```json
-{
-  "cancelled": true,
-  "thread_id": "<uuid>"
-}
-```
-
-#### Tasks — `/api/tasks`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/tasks` | List tasks, with an optional `status` query parameter filter. |
-| GET | `/api/tasks/:id` | Fetch a single task row. |
-| POST | `/api/tasks/:id/cancel` | Mark a `pending`/`running`/`claimed` task as `cancelled`. |
-
-**GET /api/tasks** — Accepts an optional `?status=` query parameter (`pending`, `running`, `completed`, `failed`). Returns all non-deleted tasks ordered by `created_at` descending, enriched with `displayName`, `schedule`, `hostName`, and `lastDurationMs`. Response `200`: `Task[]`.
-
-#### Memory — `/api/memory`
-
-Routes under `/api/memory` back the memory-graph view (e.g. `GET /api/memory/graph`). They return the nodes/edges rendered by the client's `MemoryGraph` component.
-
-#### Advisories — `/api/advisories`
-
-Routes under `/api/advisories` back the advisory view and the TopBar advisory-count badge (`GET /api/advisories/count`).
-
-#### Metrics — `/api/metrics`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/metrics?from=&to=` | Aggregated observability metrics for the dashboard. |
-
-**GET /api/metrics** — Required query params: `from` and `to` (ISO 8601 date strings). Returns a `MetricsResponse` with three sections:
-
-- **tokens**: per-model token/cost breakdown, a `costByModelTimeline` (hourly buckets for ranges ≤2 days, daily otherwise), and `totals` carrying `tokens_in`, `tokens_out`, `cache_read`, `cache_write`, `cost_usd`, and `error_count`. Each `costByModelTimeline` row carries the four token classes (`tokens_in`, `tokens_out`, `cache_read`, `cache_write`) plus matching per-component cost fields (`cost_input_usd`, `cost_output_usd`, `cost_cache_read_usd`, `cost_cache_write_usd`); the four `cost_*_usd` fields are recomputed at query time from current `model_backends.json` pricing and will not always sum exactly to the persisted `cost_usd` after a price change. When pricing is missing for a model, the route falls back to a proportional split of `cost_usd` weighted by the four token counts.
-- **relay**: per-host latency aggregates (avg + P95), success/failure/expired counts, recent cycles (last 50), and totals with success rate.
-- **context**: `totals.last_cache_hit_rate` (the cache hit rate of the most recent turn in the range with `tokens_cache_read + tokens_in > 0`, or `0` when no qualifying turn exists — chosen so the dashboard card surfaces "is caching effective right now" rather than a window-averaged ratio that masks current behavior), budget pressure count, average truncated tokens, and a timeline of cache hit rate / budget pressure / context utilization.
-
-All queries filter on `turns.deleted = 0`. Relay metrics come from the local-only `relay_cycles` table. The `to` parameter is clamped to the current time if it's in the future. Timeline bucketing switches from daily to hourly when the requested range is ≤48 hours.
-
-The `MetricsResponse` type is exported from `packages/web/src/server/routes/metrics.ts`. The route factory signature is `createMetricsRoutes(db, backends?: BackendPricing[])`; `BackendPricing` is also exported from `packages/web/src/server/routes/metrics.ts` (and re-exported from `routes/index.ts`, `server/index.ts`, `server/start.ts`) and is intentionally local to `@bound/web` rather than imported from `@bound/agent` to avoid pulling agent code into the web package. The CLI populates it from `modelBackends.backends` at `createWebServer()` call time in `packages/cli/src/commands/start/server.ts`.
-
-#### Webhook Ingress — `/webhook/:name`
-
-Webhook ingestion is **not** served by the web/API server (port 3001). External services deliver events to `POST /webhook/:name` on the **sync** server (port 3000, alongside `/sync/ws`); see [Webhook Ingress](#webhook-ingress) below for the full flow. The route lives there because the handler writes a `relay_inbox` row and emits on the same eventBus the scheduler listens to. Peer-to-peer relay traffic (ML-DSA-87-authenticated sync) also runs on that server at `/sync/ws`.
-
-#### Error Shape
-
-All routes return errors in the same shape:
-```json
-{
-  "error": "Human-readable description",
-  "details": "optional underlying message"
-}
-```
+1. **Anti-enumeration `404` contract:** Non-`POST` requests, unknown webhook names, missing/empty/oversized (`> 1 MiB`) bodies, disabled unauthenticated webhooks, unreadable secrets, and invalid signatures all return `404` so an unauthenticated caller cannot distinguish a live webhook name from an unknown one. Name lookup runs before body streaming so unknown names cannot force memory allocation.
+2. **Signature and secret verification (`validateWebhookSignature`):**
+   - `github` (`X-Hub-Signature-256: sha256=<hex>`), `stripe` (`Stripe-Signature: t=<unix>,v1=<hex>`, supporting multiple live `v1` keys during rotation), `slack` (`X-Slack-Signature: v0=<hex>` + `X-Slack-Request-Timestamp`), and `raw` (`X-Webhook-Signature: <hex>` + `X-Webhook-Timestamp`) verify SHA-256 HMAC digests with `timingSafeEqual`; timestamped formats enforce a 5-minute replay window (`REPLAY_TOLERANCE_MS`).
+   - Secrets are resolved via `resolveWebhookSecret`: sealed webhooks store `webhooks.secret = ""` and keep the secret in replicated `credentials` (`webhook:<id>:secret`, kind `secret`, scope `webhook`, R-CS25); non-empty `webhooks.secret` values are read only until the daemon's vault migration sweep seals and clears them. If no plaintext exists and the vault key cannot open the credential row, resolution returns `null` and delivery fails closed (`404`).
+   - `none` skips HMAC and is gated both at creation/update (`/api/webhooks`) and live on every delivery by `cluster_config['webhooks_allow_unauthenticated'] === "true"`. Flipping the switch off (`PUT /api/webhooks/unauthenticated-switch`) stops existing `none` webhooks immediately without a restart.
+3. **Passive `durable_work` intake:** Builds a JSON envelope (`method`, `path`, `content_type`, `body`, and filtered event headers — preserving `content-type`, `x-github-*`, `x-stripe-event*`, and `x-slack-request-timestamp` while stripping signature and transport headers) and calls `insertDurableWork` with `kind: "webhook_intake"`, `target_site_id = siteId`, `ref_id = webhook.thread_id`, a 7-day `expires_at`, and `idempotency_key` derived from `X-GitHub-Delivery`, `Stripe-Idempotency-Key`, `X-Idempotency-Key`, or `<name>-<timestamp>-<rand>`.
+4. **Scheduler wakeup and reconciliation:** `webhook_intake` is a passive spool kind ([Durable work spool](durable-work-spool.md)): `RelayProcessor` skips it, duplicate deliveries (`inserted === false`) return `202` immediately, and new inserts emit `connector:event` (`{ trigger_key: "webhook:<name>", handle_id: webhook.id, task_id: webhook.task_id, batch_size: 1 }`) before returning `202`. `Scheduler` folds pending rows into the bound event task's wakeup via `buildEventWakeupContent`, and the 15-minute local intake reconciler re-emits stale live-binding rows or dead-letters orphaned ones.
 
 ---
 
-### WebSocket Handler
+## Client WebSocket Protocol (`/ws`)
 
-The WebSocket handler is created by `createWebSocketHandler` in `packages/web/src/server/websocket.ts`. It takes the shared `TypedEventEmitter` and returns a Bun-compatible `websocket` configuration object with `open`, `message`, and `close` callbacks.
+**Source:** `packages/web/src/server/websocket.ts`, `packages/web/src/server/client-session-reaper.ts`, `packages/web/src/server/start.ts`, `packages/cli/src/commands/start/server.ts`
 
-#### Connection Lifecycle
+`createWebSocketHandler` multiplexes live conversation streams, session prompt/tool registration, deferred client tool execution, and headless workspace bindings over `/ws`.
 
-- **open** — Registers a new `ClientConnection` keyed on the `WebSocket` object. Each connection starts with an empty subscription set. The handler then sends one capability frame, `{ "type": "session:capabilities", "capabilities": ["frozen-session-prompt"] }` (`SESSION_CAPABILITIES_FRAME` / `SESSION_CAPABILITY_FROZEN_SESSION_PROMPT` in `@bound/shared`), naming the optional `session:configure` fields this daemon understands. An older client ignores the unknown frame type.
-- **message** — Parses the incoming JSON frame. Accepts two optional fields:
-  - `subscribe: string[]` — adds each thread ID to the connection's subscription set
-  - `unsubscribe: string[]` — removes each thread ID from the subscription set
+### Connection Lifecycle and Liveness Reapers
 
-  Non-string messages and unparseable frames are silently dropped.
-- **close** — Removes the connection from the client map.
+- **`open(ws)`:** Allocates a `ClientConnection` (`connectionId = crypto.randomUUID()`) with empty `subscriptions` and `clientTools` sets and immediately sends two flat handshake frames:
+  - `{ "type": "session:capabilities", "capabilities": ["frozen-session-prompt"] }`
+  - `{ "type": "session:welcome", "version": "<semver>", "commit_hash": "<sha>" }`
+- **`message(ws, raw)`:** Ignores non-string frames, updates `conn.lastSeenAt = Date.now()`, parses JSON, and validates against the `wsClientMessageSchema` discriminated union on `type`. Invalid JSON returns `{ "type": "error", "code": "invalid_json", "message": "Invalid JSON" }`; schema failures return `{ "type": "error", "code": "invalid_message", "message": "<zod details>" }`.
+- **`close(ws)` (`closeConnection`):** Idempotently expires all `pending` and `processing` `client_tool_call` dispatch rows claimed by `conn.connectionId` (`expireClientToolCallsForConnection`), synthesizes error `tool_result` rows (`session_reset`), calls `enqueueToolResult`, and emits `message:created` so waiting turns resume cleanly instead of wedging on an unanswered tool barrier. Also soft-deletes all `client_sessions` rows for the connection and withdraws any workspace advertisement.
+- **Background reapers (`createWebServer` and `server.ts`):**
+  - *Orphaned-session reaper (`reapStaleSessions`, startup + every 60s):* Soft-deletes local (`site_id`-scoped) `client_sessions` and workspace advertisements whose `connection_id` is not in the live `clients` map, cleaning up rows left behind by crashes or silent TCP drops without touching remote hosts' rows.
+  - *Wedged-client liveness sweep (`sweepUnresponsiveConnections`, every 15s, `WS_LIVENESS_STALE_MS = 45_000`):* Force-closes a connection through `closeConnection` **only** when (1) `conn.heartbeatSeen` is true (it participates in application-level `ping`/`pong`, leaving non-heartbeating browser tabs untouched), (2) `now - conn.lastSeenAt > 45s` (3 missed 15s client heartbeats, proving the client's JS event loop stalled rather than merely running a long `boundless_bash`), and (3) the connection currently holds an in-flight client tool call.
+  - *Workspace reconciler (`reconcileWorkspaceSessions`, every 10s + coalesced on `cluster_config` / `threads` changelog writes):* Attaches and detaches headless workspace connections as thread bindings sync in.
+  - *TTL expiry scan (`server.ts`, every 60s, `CLIENT_TOOL_CALL_TTL_MS = 5m`):* Expires orphaned `client_tool_call` rows (`dispatch_expired`) while sparing threads with a live `client_sessions` row (and their aux children) as well as running nested aux loops, so human permission prompts and long local commands are never reaped out from under a live client.
 
-#### Session configure and capability fallback
+### Inbound Client Frames
 
-`session:configure` registers a client's tools and per-session prompt context. `systemPromptAddition` rides the agent's varying tail. `frozenSessionPrompt` holds the bytes the session keeps frozen for its lifetime (boundless: the exact `<git-context>` and `<context-files>` blocks), which the agent places in the cached system prompt (see [agent-system.md](agent-system.md#session-frozen-prompt)). Each configure replaces both fields: an omitted field clears the stored value for the connection and every thread it subscribes to. `thread:subscribe` copies the connection's current values onto the new thread. Unsubscribe, takeover by another connection, and close drop them. `ConnectionRegistry.getFrozenSessionPromptForThread` / `getSystemPromptAdditionForThread` return the value from the first subscribed connection that holds one.
+Every client-to-server frame is a typed JSON object discriminated by `type`:
 
-`BoundClient.configureTools(tools, { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition })` gates the split on the capability frame of the **current** connection:
+| `type` | Payload fields | Behavior |
+|---|---|---|
+| `session:configure` | `tools: ToolDefinition[]`, `systemPromptAddition?: string`, `frozenSessionPrompt?: string` | Replaces the connection's tool map and per-session prompt fields (omitted fields clear prior values across all subscribed threads), updates `client_sessions` affinity rows for subscribed threads (`clientTools.size > 0` records affinity and evicts competing tool sessions; `0` clears it), re-delivers pending client tool calls, and updates workspace advertisements if registered. |
+| `thread:subscribe` | `thread_id: string` | Adds `thread_id` to `conn.subscriptions`. Records `client_sessions` affinity (and evicts prior tool-bearing sessions on that thread) **only** if `conn.clientTools.size > 0`, so browser viewports never shadow a `boundless` session. Copies session prompt fields onto the thread, re-delivers pending client tool calls, replays active `yard:execution` and foreground `aux:started` frames, and sends `{ type: "background:count", thread_id, count }` (including `0` to clear stale reconnect counts). |
+| `thread:unsubscribe` | `thread_id: string` | Removes `thread_id` from `conn.subscriptions`, soft-deletes this connection's `client_sessions` row for the thread, and clears per-thread prompt state. |
+| `message:send` | `thread_id: string`, `content: string \| ContentBlock[]`, `file_ids?: string[]`, `model_id?: string`, `trace_context?: string`, `tz_offset?: number` | Validates thread existence, `MAX_FILE_IDS` (`20`), text cap (`512 KiB`), and media caps (`MAX_IMAGE_ATTACHMENT_BYTES` / `MAX_VIDEO_ATTACHMENT_BYTES`). Resolves `file_ids` via `resolveFileAttachmentBlocks` (sniffed JPEG/PNG/GIF/WebP -> `file_ref` image block; MP4/WebM/QuickTime/Ogg -> `file_ref` document block; other files -> text line) and offloads inline base64 prompt blocks to `files` via `storeFile`. Stamps immutable sender metadata (`tz_offset`, `user_id`, `user_name`), updates `threads.model_hint` when `model_id` is supplied, inserts the `user` message, and emits `message:created`. |
+| `context:stage` | `thread_id: string`, `content: string \| ContentBlock[]` | Flattens text blocks and inserts a `role: "developer"` message **without** emitting `message:created`. Backs MCP Apps `ui/update-model-context`: context assembly merges staged `developer` rows into the next user turn (`<system-context>`, [invariant #9](../invariants.md#9-llm-message-roles-diverge-between-layers)) without firing inference immediately. |
+| `tool:result` | `call_id: string`, `thread_id: string`, `content: string \| ContentBlock[]`, `is_error?: boolean`, `trace_data?: string` | Silently drops late arrivals for `expired` calls (no arrival-time wall-clock cutoff is applied to still-live calls). Rewrites inline base64 images to `files` (`persistImageBlocksAsFileRefs`), appends `[duration: ...]` (`appendToolDuration`), enforces the 256 KiB backstop (`capToolResultContent`), and atomically inserts the `tool_result` row + `acknowledgeClientToolCall` + `enqueueToolResult` inside `withTx`. Frees the connection's admission slot, re-exports `trace_data` spans (`reExportSpans`), closes `HandleMessageTracker`'s `tool.dispatch` span, and emits `message:created` (resuming `handleThread` once `hasPendingClientToolCalls` clears across parallel calls). |
+| `workspace:register` | `name: string` (`^[A-Za-z0-9._-]{1,64}$`) | Marks the connection as headless workspace `name` (`boundless --workspace`), publishes its tools and host via `advertiseWorkspaceSession`, and runs `reconcileWorkspaceSessions()`. |
+| `ping` | *(none)* | Marks `conn.heartbeatSeen = true` and answers `{ "type": "pong" }`. Rides the client's JS timer loop rather than transport-level WebSocket ping frames that the runtime can answer while the JS thread is wedged. |
 
-- The daemon advertised `frozen-session-prompt`: the frame carries `systemPromptAddition` plus `frozenSessionPrompt`.
-- The daemon advertised nothing, or a capability list without it: the frame carries only `systemPromptAddition`, set to `legacySystemPromptAddition` (the byte-identical pre-split text with the blocks inline) or, when that is absent, the frozen and varying text joined with a newline.
+### Session Configure and Capability Fallback
 
-The client resets its capability set whenever it opens a socket, so a reconnect to a different daemon build starts from the legacy form and never reuses the previous connection's answer. A configure replayed on open, before the frame arrives, goes out in the legacy form. When the frame changes the answer, the client resends configure in the split form. Because the daemon replaces both fields on every configure, the switch never duplicates or drops a block: each frame carries the frozen bytes exactly once.
+`session:configure` splits per-session prompt context into `systemPromptAddition` (varying text placed in the `developer`-role tail message) and `frozenSessionPrompt` (bytes held constant for the session's lifetime — in `boundless`, `<git-context>` and `<context-files>` — placed in the cached `systemPrompt`; see [Agent System — Session-frozen prompt](agent-system.md#session-frozen-prompt)). Every `session:configure` replaces both fields, clearing either when omitted.
 
-#### Subscription Protocol
+`BoundClient.configureTools(tools, { systemPromptAddition, frozenSessionPrompt, legacySystemPromptAddition })` negotiates the split per socket using `session:capabilities`:
 
-Clients control which threads they receive updates for by sending subscription control frames:
+- **Before `session:capabilities` arrives (or against a daemon that omits `"frozen-session-prompt"`):** Sends only `systemPromptAddition`, populated from `legacySystemPromptAddition` (or `[frozenSessionPrompt, systemPromptAddition].join("\n")`).
+- **Once `session:capabilities` advertises `"frozen-session-prompt"`:** Sends `systemPromptAddition` and `frozenSessionPrompt` as separate fields. If `onopen` already replayed the legacy form before the capability frame arrived, `BoundClient` immediately resends `session:configure` in the split form; replace-all semantics on the server guarantee the frozen block is stored once without duplication.
 
-```json
-{ "subscribe": ["<thread-id-1>", "<thread-id-2>"] }
-```
+On every reconnect, `BoundClient` resets `daemonCapabilities` to empty so landing on an older daemon build never leaks a capability negotiated on a prior socket.
 
-```json
-{ "unsubscribe": ["<thread-id-1>"] }
-```
+### Client Tool Dispatch, Aux Admission, and Workspaces
 
-Both fields may appear in the same frame. There is no acknowledgement response from the server.
+- **Single tool provider per thread (`evictOtherToolBearingSessions`):** At most one tool-bearing connection may hold a thread at a time. When a connection with `clientTools.size > 0` subscribes or configures tools on `threadId`, any earlier tool-bearing subscriber on that thread has its subscription, prompt additions, and `client_sessions` row removed and receives `{ "type": "session:evicted", "thread_id": threadId, "reason": "superseded_by_new_tool_session" }`. Unacknowledged tool calls claimed by the evicted connection are immediately re-delivered to the new connection via `redeliverPendingToolCalls`.
+- **Parent-session inheritance and FIFO admission for aux threads:** Auxiliary child threads (`threads.parent_thread_id IS NOT NULL`) have no direct `/ws` subscribers. `subscriptionCandidates(threadId)` resolves client tools and dispatches `tool:call` frames through the parent thread's subscribed connection (one hop; nested aux dispatch is excluded). While the parent thread's own client tool calls dispatch immediately, child-thread calls share a per-connection in-flight cap (`maxInflightClientToolsPerSession`, defaulting to `DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION`) and wait in a FIFO queue (`assignQueuedClientToolCallConnection` + `drainQueueForConnection`) so concurrent `yard` / background-aux fan-outs cannot overwhelm a single `boundless` client or starve the operator's foreground turn.
+- **Cross-host client tools ([invariant #21](../invariants.md#21-client-tools-relay-to-the-session-host-affinity-is-an-optimization)):** When no local connection holds tools for `threadId`, `ConnectionRegistry.getClientToolsForThread` falls back to synced remote `client_sessions.client_tools` (`listRemoteClientToolsForThreads`) and synced workspace advertisements (`listRemoteWorkspaceSessionsForThreads`). Executing such a tool relays `client_tool` over `durable_work` to the session host and awaits `client_result`.
+- **Headless workspaces (`workspace:register`):** `reconcileWorkspaceSessions` reads `listLiveThreadWorkspaceBindings` (`name` or `name@host`), server-subscribes matching workspace connections (`attachWorkspaceThread`, emitting `workspace:thread_bound`), and detaches unbound threads (`workspace:thread_unbound`). Interactive tool-bearing sessions always take precedence over workspace sessions in either attach order. If a relayed `client_tool` call naming a `workspace` arrives before its binding row has replicated, `attachWorkspaceOnDemand` attaches the local workspace immediately and holds it for `WORKSPACE_ON_DEMAND_GRACE_MS` (`5m`) while replication catches up.
 
-#### Server-Push Event Types
+### Server-Push Frames
 
-The handler listens to six event bus events and pushes corresponding frames to connected clients.
+Frames are pushed only to sockets with `readyState === 1` (`WebSocket.OPEN`). Wire shapes fall into two conventions — `{ type, data }` envelopes (which `BoundClient` unwraps to `data` on emit) and flat frames:
 
-| Event bus event | WS frame type | Routing | Payload |
-|----------------|---------------|---------|---------|
-| `message:created` | `"message:created"` | Thread subscribers only | The full message object from the database |
-| `message:broadcast` | `"message:created"` | Thread subscribers only | Same as above; used to re-emit assistant responses to WS clients without re-triggering the agent-loop handler |
-| `task:completed` | `"task_update"` | All connected clients | `{ taskId, status: "completed" }` |
-| `file:changed` | `"file_update"` | All connected clients | `{ path, operation }` where operation is `"created"`, `"modified"`, or `"deleted"` |
-| `alert:created` | `"alert"` | Thread subscribers only | The full alert message object |
-| `context:debug` | `"context:debug"` | Thread subscribers only | `{ turn_id, debug }` — context-budget breakdown for the debug panel |
-| `stream:chunk` | `"stream:chunk"` | Thread subscribers only | `{ thread_id, chunk }` — one live LLM stream delta (`text`, `thinking`, `tool_use_start`, `tool_use_args`, `tool_use_end`, `done`). Clients accumulate `text` / `thinking` into the in-progress turn and fold the three `tool_use_*` kinds into one live tool-call preview per call id (`reduceStreamingToolInputs` in `@bound/shared/streaming-tool-input`); every preview clears when a non-user `message:created` lands or the thread goes idle |
-
-All frames follow the envelope:
-```json
-{
-  "type": "<event-type>",
-  "data": { ... }
-}
-```
-
-Only clients whose connection `readyState` equals `WebSocket.OPEN` (numeric `1`) receive frames; stale connections are skipped but not explicitly removed here — that happens on `close`.
+| Frame `type` | Wire shape | Scope | Source & payload summary |
+|---|---|---|---|
+| `session:capabilities` | Flat | Connection (`open`) | `{ capabilities: ["frozen-session-prompt"] }`. |
+| `session:welcome` | Flat | Connection (`open`) | `{ version, commit_hash }` from `getBuildInfo()`. |
+| `session:evicted` | Flat | Evicted connection | `{ thread_id, reason: "superseded_by_new_tool_session" }`. |
+| `pong` | Flat | Connection | Reply to client `ping`. |
+| `error` | Flat | Connection | `{ code, message, call_id? }` validation or handler error. |
+| `message:created` | `{ type, data }` | Thread subscribers | Full `Message` row (from `message:created` or assistant re-emit `message:broadcast`); assistant rows are enriched with `metadata.cache_usage` (`{ read, write }`) from the latest `turns` row when nonzero. |
+| `stream:chunk` | Flat | Thread subscribers | `{ thread_id, chunk: WsStreamChunk }` (`text`, `thinking`, `tool_use_start`, `tool_use_args`, `tool_use_end`, `done`), serialized once per chunk across viewports. |
+| `thread:status` | Flat | Thread subscribers | `{ thread_id, active, state, tokens, model }` derived from `status:forward`. |
+| `context:debug` | `{ type, data }` | Thread subscribers | `{ thread_id, turn_id, debug: ContextDebugInfo }`. |
+| `alert` | `{ type, data }` | Thread subscribers | Persisted `alert` `Message` row. |
+| `aux:started` / `aux:completed` | `{ type, data }` | Parent thread subscribers | Lifecycle of child aux invocations (`{ thread_id, parent_thread_id, agent_name?, call_id?, background? }`); active foreground `aux:started` frames replay on `thread:subscribe`. |
+| `yard:execution` | Flat | Thread subscribers | `{ type: "yard:execution", ...YardExecutionEvent }`; active non-terminal traces are cached in `YardExecutionCache` and replayed on `thread:subscribe`. |
+| `background:count` | Flat | Thread subscribers | `{ thread_id, count }` server-recomputed in-flight background tool count; also seeded on `thread:subscribe`. |
+| `mcp:progress` | Flat | Thread subscribers | `{ thread_id, server, tool, progress, total?, message? }` forwarded from MCP `notifications/progress`. |
+| `llm:refusal` / `llm:fallback` | `{ type, data }` | Thread subscribers | Classified provider refusal and refusal-fallback substitution outcome. |
+| `llm:rate_limit_parked` / `llm:rate_limit_park_cleared` | `{ type, data }` | Thread subscribers | Single-route usage-limit park (`resets_at`, `resume_at`, `resume_task_id`) and its resolution (`resumed \| superseded \| cancelled`). |
+| `tool:call` / `tool:cancel` | Flat | Claiming connection | Client tool invocation (`{ call_id, thread_id, tool_name, arguments, trace_context? }`) and cancellation (`{ call_id, thread_id, reason }`). |
+| `workspace:thread_bound` / `workspace:thread_unbound` | Flat | Workspace connection | `{ thread_id }` notifications when `reconcileWorkspaceSessions` attaches or detaches a bound thread. |
+| `task:updated` | `{ type, data }` | All connections | `{ taskId, status: "completed" }` on `task:completed`. |
+| `file:updated` | `{ type, data }` | All connections | `{ path, operation: "created" \| "modified" \| "deleted" }` on post-commit `file:changed`. |
+| `mcp_challenges:updated` | `{ type, data }` | All connections | `{}` whenever `change_log` records a write to `mcp_auth_challenges`. |
+| `mcp_elicitations:updated` | `{ type, data }` | All connections | `{ kind: "created", elicitation }` or `{ kind: "resolved", id, action }`. |
 
 ---
 
-## @bound/web Client
+## `@bound/client` SDK Boundary
 
-The client is a Svelte 5 single-page application built with Vite and embedded into the compiled binary. In development, assets can also be served from `dist/client/` via the static fallback.
+**Source:** `packages/client/src/client.ts`, `packages/client/src/types.ts`, `packages/client/src/tracing.ts`
 
-### Entry Point and Routing
+`@bound/client` isolates consumers (`@bound/web` SPA, `@bound/less`, `@bound/cli`) from raw REST paths, WebSocket reconnect state machines, and client-tool trace propagation:
 
-`App.svelte` is the root component. It mounts a single `TopBar` across the top and renders a view in the `<main>` area below it.
-
-Routing is hash-based. `App.svelte` owns a local `$state` `route` that is initialised from `window.location.hash` and updated on every `hashchange` event. The helper in `packages/web/src/client/lib/router.ts` exports a `navigateTo(route)` function that sets `window.location.hash` (and a `currentRoute` writable store, currently unused by `App.svelte`).
-
-| Hash | View rendered |
-|------|---------------|
-| `#/` or empty | `SystemMap` |
-| `#/line/<thread-id>` | `LineView` with the thread ID extracted from the path segment |
-| `#/timetable` | `Timetable` |
-| `#/network` | `NetworkStatus` |
-| `#/advisories` | `AdvisoryView` |
-| `#/files` | `FilesView` |
-| Any other value | `SystemMap` (fallback) |
-
-### Views
-
-#### SystemMap
-
-`views/SystemMap.svelte` is the landing view. On mount it calls `api.listThreads()` (polling every 5 s) and in parallel fetches `/api/threads/:id/status` for each thread to populate per-line status dots.
-
-The view is a split panel: a resizable left column renders a `ThreadList` (with a search box and a "+ New Line" button), and the right column renders a `MemoryGraph` keyed by the hovered thread. Thread color is taken from `thread.color` and resolved through the Tokyo Metro 10-color palette in `lib/metro-lines.ts` (Ginza orange, Marunouchi red, Hibiya silver, Tozai sky blue, Chiyoda green, Yurakucho gold, Hanzomon purple, Namboku emerald, Fukutoshin brown, Oedo ruby). Clicking a thread navigates to `#/line/<thread.id>`.
-
-#### LineView
-
-`views/LineView.svelte` is the per-thread conversation view. It receives a `threadId` prop from the router.
-
-On mount it:
-1. Calls `api.getThread(threadId)` to verify the thread exists.
-2. Calls `api.listMessages(threadId)` to populate the message list.
-3. Calls `connectWebSocket()` and `subscribeToThread(threadId)` to receive real-time updates.
-4. Starts two polling timers — a 5 s poll on `api.listMessages` (belt-and-braces over the WS) and a 2 s poll on `/api/threads/:id/status` to drive the active/idle/"thinking"/"using tool" indicator and its Cancel button.
-
-The bottom area contains a file-attachment control (uploading via `POST /api/files/upload` and stashing the returned file ID as a pending attachment), a `<textarea>`, and a Send button. `handleSendMessage` calls `api.sendMessage` with the currently selected model (from `modelStore`) and any pending `file_id`; text may be empty when a file is attached. On `message:send` the server turns each file it can resolve into a prompt block after the text, in `file_ids` order: a file whose bytes sniff as JPEG, PNG, GIF, or WebP becomes a `file_ref` image block whose `description` names the file and its stored path, and the row persists as a JSON `ContentBlock[]` that `MessageBubble` renders as an image; any other file becomes a `[Attached file: …]` text line. A debug toggle in the header opens a context-debug panel. A back button navigates to `#/`.
-
-Messages are rendered by a `MessageList` component, which in turn renders each message through `MessageBubble`.
-
-#### Timetable
-
-`views/Timetable.svelte` displays all tasks fetched from `GET /api/tasks` (polled every 5 s) rendered as a departure-board style table with filter chips (pending / running / failed / cancelled).
-
-Table columns: Status, Name, Type (with a `LineBadge` colored by task type), Schedule, Next Run, Last Run, Duration, Host, Actions. Rows are grouped into active (running / claimed / failed / pending) and inactive (cancelled / completed) sections, and can be expanded for a detail pane. The Actions column exposes a Cancel button for cancellable tasks that calls `POST /api/tasks/:id/cancel`.
-
-#### NetworkStatus
-
-`views/NetworkStatus.svelte` fetches `GET /api/status/network` on mount (polled every 10 s) and renders a `TopologyDiagram` together with one `MetroCard` per entry in the returned `hosts` array. Each card shows: host name, local/hub badges, online status (derived from `online_at` vs. a 5 min threshold; the local host is always shown online), site ID, last-seen timestamp, version, per-peer sync health (healthy / degraded / unreachable / unknown, derived from the matching `sync_state` row), last sync time, and pill lists of advertised models and MCP tools. Below the card grid is a "Sync Mesh" `DataTable` summarising per-peer `sent` / `received` / `last_sync` / `errors` columns.
-
-The grid layout uses `auto-fill` columns of minimum 340 px, so host cards wrap naturally.
-
-### Components
-
-#### MessageBubble
-
-`components/MessageBubble.svelte` renders a single chat message. Props:
-
-| Prop | Type |
-|------|------|
-| `role` | `"user" \| "assistant" \| "tool_call" \| "tool_result" \| "alert" \| "system"` |
-| `content` | `string` |
-
-The `role` is applied as a CSS class on the outer div, giving each role a distinct left-border color. A small role badge appears above the content text. Content uses `word-wrap: break-word`.
-
-#### TopBar
-
-`components/TopBar.svelte` is a fixed header rendered on every view. It displays:
-- The application name ("Bound") and logo on the left (clickable — navigates to `#/`).
-- A navigation row of buttons, each tinted with its metro line color: System Map (`#/`), Timetable (`#/timetable`), Network (`#/network`), Files (`#/files`), Advisories (`#/advisories`). The active button is highlighted based on the current hash. The Advisories button carries a numeric badge when the count is non-zero.
-- A `ModelSelector` on the right.
-- An advisory indicator button showing the current advisory count (polled every 10 s from `GET /api/advisories/count`) — clicking it navigates to `#/advisories`.
-
-#### ModelSelector
-
-`components/ModelSelector.svelte` renders a `<select>` element populated from `GET /api/status/models`. On mount the component fetches the models list and sets the initial selection to the default model's `${id}@${host}` value (so the same model ID on multiple hosts remains distinguishable). Each option displays the model ID; relay models show their host name and either a "via relay" or "offline?" annotation. When the selection changes, `handleChange` strips the `@host` suffix and writes the model ID to `modelStore`, which other components subscribe to in order to send the selected model to the server.
-
-### API Client
-
-`lib/api.ts` exports a singleton `api` object that wraps `fetch` calls with typed response parsing. All requests use relative URLs, so they are always routed to the same origin.
-
-Internal helper `fetchJson<T>(url, options?)` calls `fetch`, throws an `Error` constructed from `response.json().error` if the response is not OK, and otherwise returns the parsed body as `T`.
-
-| Method | Signature | Endpoint called |
-|--------|-----------|-----------------|
-| `listThreads` | `(opts?: { includeEmpty?: boolean }) => Promise<Thread[]>` | `GET /api/threads` (appends `?include_empty=true` when `opts.includeEmpty`) |
-| `createThread` | `() => Promise<Thread>` | `POST /api/threads` |
-| `getThread` | `(id: string) => Promise<Thread>` | `GET /api/threads/:id` |
-| `getTask` | `(id: string) => Promise<Task>` | `GET /api/tasks/:id` |
-| `listMessages` | `(threadId: string) => Promise<Message[]>` | `GET /api/threads/:threadId/messages` |
-| `sendMessage` | `(threadId: string, content: string, modelId?: string, fileId?: string) => Promise<Message>` | `POST /api/threads/:threadId/messages` |
-| `getContextDebug` | `(threadId: string) => Promise<ContextDebugTurn[]>` | `GET /api/threads/:threadId/context-debug` |
-| `getMemoryGraph` | `() => Promise<MemoryGraphResponse>` | `GET /api/memory/graph` |
-
-The `Thread`, `Message`, `Task`, `ContextDebugTurn`, and `MemoryGraph*` types are defined in the same file and match the server shapes documented above.
-
-### WebSocket Client
-
-`lib/websocket.ts` manages a single shared WebSocket connection for the entire SPA.
-
-**`wsEvents`** — A Svelte writable store of type `WebSocketMessage[]`. Each incoming frame is appended to this array; components can subscribe to it to react to real-time events.
-
-**`connectWebSocket()`** — Opens the connection if one is not already active. The URL is derived from the current origin (`ws:` for `http:`, `wss:` for `https:`), always connecting to `/ws`. On open, any thread IDs already in the local `subscriptions` set are re-sent as a subscribe frame so that subscriptions survive page navigation that re-calls this function. On close, the `ws` reference is cleared.
-
-**`subscribeToThread(threadId)`** — Adds `threadId` to the local `subscriptions` set and, if the socket is open, immediately sends a subscribe frame containing the full current subscription set.
-
-**`disconnectWebSocket()`** — Closes the connection and clears the `ws` reference.
-
-The module does not implement automatic reconnection. A connection dropped by the server (e.g. server restart) will not be re-established until the user navigates to a view that calls `connectWebSocket()` again.
-
-### MCP Apps
-
-The web UI can act as an [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) **renderer** for the servers the agent already connects to. When a server in `mcp.json` advertises the `io.modelcontextprotocol/ui` capability and binds UI resources to its tools, its UI-bearing tool results render as interactive apps inline in the conversation. The agent calls those tools **server-side** as normal — the browser is purely a renderer, never a second tool provider. Renderer and sourcing live entirely in the web router (`:3001`) and never touch the sync router.
-
-**Why renderer-not-provider.** An earlier iteration registered the app servers' tools on the shared `BoundClient` as **client tools** (the deferral mechanism `boundless` uses), with a dedicated `mcp_apps.json` config listing browser-reachable servers. That created two doors for the same tool — an agent-side one and a browser-side one that requires a live web session — and forced a parallel config for servers the agent already knew about. (Client tools that do require a WS session now dispatch uniformly: a loop on a non-session host relays a `client_tool` request to the session host and awaits a `client_result`, so session affinity is an optimization, not a correctness requirement — `docs/design/specs/2026-06-29-unified-delegation.md`, R-UD5/R-UD8/R-UD12.) The renderer model drops both: there is no `mcp_apps.json`, and the browser registers nothing on the client.
-
-**Config and discovery.** App-bearing servers are discovered by joining `mcp.json` (the agent's server-side connections) against the synced **capability inventory** — `hosts.mcp_capabilities`, captured at connect time, records each server's `serverInfo` and the per-tool `ui://` resource bindings — and the synced **ownership map** (`hosts.mcp_servers`, the set of server names each host configures). `GET /api/mcp-apps` (`routes/mcp-apps.ts`) returns the browser-reachable subset (`http` transport) as same-origin `proxyPath`s plus each server's UI-bearing `tools`; the real upstream `url` and any auth `headers` stay server-side and are injected by the proxy, never sent to the browser. `stdio` servers are excluded — a browser cannot reach them.
-
-**Location transparency (R-MO27b).** The proxy is not limited to servers this host configures. Server identity is per-host — `(site_id, name)` — and each `proxyPath` carries the owning `site_id` (`/api/mcp-apps/proxy/:site/:name`), so an app-bearing server configured only on another host still renders here and the selector stays unambiguous when two hosts configure the same name. The proxy exists to dodge CORS: the browser needs a same-origin endpoint, and cross-host traffic rides the relay, the same doctrine as R-UD12 tool dispatch (any host serves any surface; affinity is an optimization). A selector that does not resolve to exactly one known `(site, name)` is rejected before any fetch. Two owner cases:
-
-- **Local owner (this host configures the server).** The proxy fetches upstream directly and attaches the credential at this fetch edge. For a static-`headers` server the configured header is injected byte-identically; for an `auth: oauth` server the owner attaches `Authorization: Bearer <token>` sourced through its own `McpTokenStore` (with the refresh path). No live grant → the proxy returns `401` naming the pending challenge id (resolve with `bound login --mcp <server>`), never an unauthenticated upstream fetch. The token never appears in a response to the browser.
-- **Peer owner (another host configures the server).** The proxy relays the MCP call to the owning host over the durable-work spool (`mcp_app_proxy` relay kind), and the OWNER resolves the upstream URL + credential from its own config/store and attaches its token at ITS edge — tokens never move (R-MO24). The relay payload carries only the JSON-RPC request body and an allow-listed MCP header subset (`accept`, `content-type`, `mcp-session-id`, `mcp-protocol-version`, `last-event-id`); a browser cookie or `Authorization` header is never forwarded. The owner ships back status + an allow-listed header subset + the base64 body over the `response:<requestId>` awaiter; the serving host replays it to the browser. The relay wait is bounded by `sync.relay.inference_timeout_ms` (default 300s), returning `504` on expiry. The browser drives Streamable HTTP request/response POST — the bootstrap opens no standalone server→client GET SSE stream (verified against `mcp-app-host.ts` `StreamableHTTPClientTransport` + `mcp-apps-bootstrap.ts` `listTools`/`callTool`), so the relay is request/response only; a POST whose response is `text/event-stream` returns its framed body verbatim.
-
-**Relayed model provider OAuth (`/api/oauth/providers`).** Remote provider logins follow the same owner-keeps-credentials split: the serving host hands `list`, `start`, `complete`, `status`, and `cancel` actions to the owning host over the `oauth_provider_request` durable-work kind, so PKCE verifiers, device codes, and tokens stay on the owner, while ChatGPT `localhost:1455` callback capture can still run on the requester or another peer via `oauth_callback_listen` / `oauth_callback_deliver`.
-
-**Cluster-wide route health (`GET /api/routing/models`).** Route health lives in each host's in-memory `RouteHealth` registry. The routing route reads the local `ModelRouter` for this host's routes and asks every remote host that advertises routes and has a heartbeat within 5 minutes for its own snapshot over the `route_health` durable-work kind (`createRouteHealthRelay` in `packages/cli/src/commands/start/server.ts`). The owner answers from `ModelRouter.getRouteHealthSnapshot()` inside a `result` envelope, with JSON in `stdout`. Each request is bounded at 4s and deduplicated per peer. An answer is reused for 15s and discarded after 60s. The response converts `next_trial_in_ms` to an epoch on the requester's clock and tags every route with `health_source` (`local` | `remote` | null) and `health_observed_at`. Any routing error, timeout, malformed snapshot, or omitted route leaves that route `unknown`. Snapshots are display-only and are never written into the requester's circuit breaker, routing preferences, or `hosts.models`.
-
-**Cluster defaults and runtime effort (`/api/routing/cluster-defaults`).** `GET` returns `default_fallback_models`, `roles`, `aliases`, `default_effort` (a level or `null`), and `model_efforts` (logical model → level). Both effort fields are parsed through `parseClusterEffortConfig`, so an invalid stored value is omitted rather than echoed. `PUT` accepts any subset of `default_fallback_models`, `roles`, `default_effort`, and `model_efforts`. All fields are validated before any write. `default_effort` takes a level from `REASONING_EFFORT_LEVELS` to set the synced `routing.default_effort` row, or `null` to soft-delete it. `model_efforts` is a patch over the stored `routing.model_efforts` map: a level sets that entry, `null` removes it, and an absent key keeps its stored value. A malformed body or an out-of-vocabulary level answers `400`. A new key that names no advertised logical model answers `422`; re-saving an already-stored key is allowed, the same rule role targets follow. `BoundClient.setClusterDefaults` and `boundctl effort show|set|clear` are thin clients over this route. The executing host reads the rows on each inference (see [agent-system.md](agent-system.md#model-resolution)).
-
-**Bootstrap** (`lib/mcp-apps-bootstrap.ts`, run once from `App.svelte`'s `onMount`): fetch the app-bearing server list, `connectToMcpServer` to each through its same-origin proxy (Streamable HTTP), and `listTools`. The connection exists so the renderer can read the server's `ui://` app resources and route an app's `AppBridge.callServerTool` callbacks back to the server — it does **not** register the tools on the `BoundClient`. Per-server connect failures are logged and skipped so one unreachable server doesn't sink the rest. The populated `McpAppHost` is exposed via the `mcpAppHost` store for the renderer.
-
-**Render trigger** (`lib/mcp-app-store.ts`, `components/McpAppPanel.svelte`): the renderer watches the conversation message stream for tool results on tools the capability inventory flags as UI-bearing; a match registers an `McpAppInstance` (keyed by tool call id) in the `mcpAppInstances` store, and `LineView` renders an `McpAppPanel` for it. (The message-stream watcher is the in-progress piece; the panel/sandbox machinery below is shared.)
-
-**Sandbox** (`lib/mcp-app-frame.ts`, `lib/mcp-app-bridge.ts`, `components/McpAppPanel.svelte`): each app renders in a single iframe sandboxed to an **opaque origin** (`sandbox="allow-scripts allow-forms"`, no `allow-same-origin`), with the app HTML delivered via `srcdoc`. Because everything is served from one origin, a separate sandbox-proxy document (as in the ext-apps reference) would itself have to be sandboxed, which forces the nested app frame opaque by sandbox-flag inheritance — so the proxy buys a postMessage relay hop and no extra isolation. One opaque-origin frame is equally isolated and simpler; the host↔app channel is the MCP Apps `postMessage` protocol (ext-apps `PostMessageTransport` validates window identity via `event.source`, not `event.origin`, so it works against an opaque origin). The resource's requested CSP is applied via an injected `<meta http-equiv>` tag (srcdoc carries no HTTP headers); sandbox isolation is the primary control and CSP is defense-in-depth. Trade-off: opaque-origin apps cannot use `localStorage`/`sessionStorage`.
+- **Origin resolution and typed errors:** `new BoundClient(baseUrl = "")` strips trailing slashes and derives `wsUrl` (`${baseUrl}/ws` when given, `ws(s)://${window.location.host}/ws` in browsers, or `ws://localhost:3001/ws` in non-browser runtimes). Non-2xx HTTP responses parse `{ error, details }` and throw `BoundApiError(message, status, details)`; network/socket failures throw `BoundNotRunningError(baseUrl, { cause })`. Every HTTP call records `bound.client.http.requests` and `bound.client.http.request.duration` metrics. (Browser views that consume deeply nested Hono route types directly — `/api/metrics` and `/api/mcp-apps` — additionally use `hc<AppType>("/")` in `packages/web/src/client/lib/api.ts`; see [Web UI — Data Fetching and State](web-ui.md#data-fetching-and-state).)
+- **Connection state and reconnect replay:** `connect()` resolves on the first `open` and rejects only if the initial handshake times out (`10s`) or errors before opening. Thereafter `BoundClient` owns automatic reconnection (`RECONNECT_BASE_MS = 1_000` doubling to `RECONNECT_MAX_MS = 30_000` with `0.5x–1.5x` jitter, until `disconnect()` sets `shouldReconnect = false`), exposes synchronous `connectionState` (`"disconnected" | "connecting" | "connected"`) alongside `"connection:state"` events, and on every `onopen` replays state in strict order: `sendSessionConfigure()` -> `workspace:register` (if `registerWorkspace(name)` was called) -> `thread:subscribe` for every ID in `subscriptions`.
+- **Daemon build tracking and cached state:** On `session:welcome`, `noteDaemonBuild` pins `initialDaemonBuild` and updates `daemonBuild`; if a later reconnect reports a different `version` or `commit_hash`, `daemonVersionChanged` turns `true` and `"daemon:version_changed"` fires (`boundless` uses this to re-exec cleanly between turns). `background:count` frames are cached in `backgroundCounts` (`getBackgroundCount(threadId)`) so components mounting after `subscribe()` read current server state immediately.
+- **Outbound turn and context helpers:** `sendMessage(threadId, content, options)` opens a `bound.client` `client.send-message` span, injects W3C `trace_context`, computes `tz_offset` (`-new Date().getTimezoneOffset()` unless overridden or suppressed with `null`), normalizes `fileId`/`fileIds`, and sends `message:send`. `stageContext(threadId, content)` sends `context:stage`.
+- **Client-tool execution and span shipping (`ClientTracingSession`):** When `onToolCall(handler)` is registered, incoming `tool:call` frames execute automatically through a per-connection `ClientTracingSession` (`tracing.ts`, lazily created and closed on socket teardown). When `trace_context` carries a `traceparent`, `wrapToolCall` parents an `INTERNAL` `client-tool.execute` span (`bound.client-tool` tracer, `InMemorySpanExporter` + `SimpleSpanProcessor`) directly under the server's `tool.dispatch` `SpanContext` — intentionally omitting a redundant OTel `Link` that would demote `CHILD_OF` to `FOLLOWS_FROM` in Jaeger — and attaches the finished `SerializedSpan[]` JSON as `trace_data` on `tool:result` for server-side `reExportSpans`.
 
 ---
 
-## @bound/platforms
+## `@bound/platforms`
 
-The `@bound/platforms` package connects the agent system to external messaging platforms. Platform connectors are **in-process MCP servers**: a connector declares event types and tools through the Model Context Protocol, and the agent system consumes them like any other MCP server. The package manages tool discovery, event subscriptions (connector handles), tool-annotation filtering, and the unified `connector` management tool. See `packages/platforms/CLAUDE.md` for the contract-level summary.
+`packages/platforms/src/` connects Bound to external messaging services and scheduled/polled event sources without coupling `@bound/agent` to platform SDKs.
 
-### PlatformMcpRegistry
+### `PlatformMcpRegistry` and MCP Events
 
-`PlatformMcpRegistry` (`packages/platforms/src/mcp-registry.ts`) owns every in-process MCP platform server on a host and the active event subscriptions bound to them. `setupDiscordServers` logs the Discord.js client in and calls `registry.registerServer(platform, server)` with the server returned by `createDiscordServer`.
+**Source:** `packages/platforms/src/mcp-registry.ts`, `packages/platforms/src/events-protocol.ts`, `packages/platforms/src/persist-event-attachments.ts`, `packages/cli/src/commands/start/mcp-events.ts`
 
-Key methods:
+`PlatformMcpRegistry` manages every in-process platform MCP server on a host (`registerServer` / `unregisterServer`), external MCP servers that advertise the MCP Events extension (`registerExternalEventServer` + `McpEventServerSync`), active event subscriptions (`activateSubscription`, `stopSubscription`, `reconnectAll`), cross-host tool discovery (`startRemoteToolRefresh`), and per-thread tool/instruction scoping (`getToolsForThread`, `getReadOnlyPlatformTools`, `getInstructionsForThread`).
 
-- `getServerNames()` / `getClient(name)` / `getServerEntry(name)` — server discovery.
-- `getToolsForThread(threadId)` — resolves the scoped tool set for an event-task thread by tracing thread → task → `connector_handle` → `server_name`.
-- `getReadOnlyPlatformTools()` — every tool annotated `readOnlyHint === true`, across all servers, for non-event-task threads.
-- `getInstructionsForThread(threadId)` — connector-authored orientation prose, surfaced only to threads bound to that connector (e.g. Discord's markdown dialect).
-- `activateSubscription(handle)` — starts push or poll delivery for a connector handle; only the elected leader activates.
-- `reconnectAll()` — reconstitutes all active subscriptions after a leadership change.
-- `setRemotePlatformRequest(fn)` — wires the relay proxy so tool calls and `events/list` can reach a connector hosted on another cluster node.
+- **Protocol `2026-07-28` and SEP-3415 (`io.modelcontextprotocol/events`):** `registerServer(name, server)` links an `InMemoryTransport` pair, serves the connector via `serveStdio(..., { legacy: "reject" })`, and pins its SDK `Client` to protocol revision `2026-07-28` with `capabilities.extensions["io.modelcontextprotocol/events"]`. `server/discover` supplies capabilities and server-authored `instructions` (surfaced only to threads bound to that connector), and if `tools.listChanged` is advertised, the registry opens a `subscriptions/listen` stream for `notifications/tools/list_changed`. External `mcp.json` and cluster-registered MCP servers advertising `io.modelcontextprotocol/events` join the same subscription and `connector` tool machinery via `McpEventServerSync` (refusing any external server whose name collides with an in-process platform connector).
+- **Push and poll subscriptions:**
+  - *Push (`events/stream`):* Opens one long-lived, non-expiring request per handle under an `AbortController` (serialized per server so the first unclaimed `notifications/events/active` binds the pending request's `_meta["io.modelcontextprotocol/subscriptionId"]`). Subsequent `event`, `heartbeat`, `error`, and `terminated` notifications route strictly by subscription ID, with `eventMatchesParams` re-verified defensively before buffering. Buffered events flush every `2s` through `deliverBatch()`. A 3-heartbeat silence watchdog or unexpected stream end reopens with jittered exponential backoff (`1s`..`60s`); `terminated` with `NotFound` or `Unsupported` re-runs `events/list` and resubscribes once, while other termination codes (such as `Forbidden`) stop the in-memory stream without deleting the synced handle.
+  - *Poll (`events/poll`):* Polls with `{ name, arguments, cursor }`; `hasMore: true` re-polls immediately, otherwise waits `max(nextPollMs, 1000)` with exponential error backoff up to `60s`.
+- **Image offloading and single-vehicle intake (`deliverBatch`):**
+  1. Filters events with `compareCursors(cursor, storedCursor) > 0`, deduplicates against a 500-entry `eventId` window, and rewrites any inline-base64 image blocks (at any nesting depth) to synced `files` rows (`connector-attachment/<deterministic-uuid>/<filename>`) + `{ type: "file_ref", file_id, media_type }` blocks via `persistEventImageAttachments` (keyed deterministically from the intake idempotency key and block index so crash replays never duplicate blobs).
+  2. Delivers each event through **one** path so events never double-appear in history:
+     - *Leader-local (`!hubSiteId || hubSiteId === siteId`):* Inserts passive `durable_work` rows (`kind: "connector_intake"`, `target_site_id = siteId`, `ref_id = threadId`, 7-day TTL, `idempotency_key = connector_intake:<handleId>:<eventId>`), consumed when `Scheduler` builds the woken task's `tool_result` via `buildEventWakeupContent`.
+     - *Spoke leader in a hub cluster (`hubSiteId !== siteId`):* Routes an active `kind: "intake"` `durable_work` request to `hubSiteId` (`idempotency_key = intake:<server>:<eventId>`, 5-minute TTL) first; only when that idempotency fence inserts does it write the synced `role: "developer"` `messages` row that the hub's `RelayProcessor` claims.
+  3. Advances `connector_handles.cursor` (skipping `null` or unchanged cursors and suppressing heartbeat-only writes while push events sit unflushed so LWW `change_log` traffic stays bounded), then emits `connector:event` (`trigger_key: "connector:event:<handleId>"`).
+- **Remote tool discovery and loop activity:** `startRemoteToolRefresh` runs on every host (eagerly at startup, on `connector:handle_synced`, and every `15m`, coalescing concurrent passes) over fresh remote hosts in `hosts.platforms` (`listFreshRemotePlatforms`, 5-minute freshness window), paging `tools/list` via `platform_request` relay with one transient retry and preserving MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`). For typing indicators, the registry forwards local `status:forward` events as `notifications/bound/activity { params, state: "working" | "idle" }` to matching `message.received` subscriptions, and listens to `task:status` / `task:completed` so turns executed on another host clear typing as soon as the replicated task row leaves `running`/`claimed`.
 
-**Event subscription and delivery.** Connectors speak the MCP Events extension (SEP-3415, identifier `io.modelcontextprotocol/events`). Every in-process connection runs on protocol revision `2026-07-28`: `PlatformMcpRegistry.registerServer()` serves the connector through `serveStdio` (2025-era openings rejected) over an `InMemoryTransport` pair, and its `Client` is pinned to `2026-07-28`, so the connect-time `server/discover` result carries the server's capabilities and every request and notification carries the per-request `_meta` envelope (`io.modelcontextprotocol/protocolVersion`, `clientInfo`, `clientCapabilities`). A server advertises the extension under `capabilities.extensions` in its `server/discover` result; the client declares it under `clientCapabilities.extensions` in that envelope. The registry and the `connector` tool refuse `events/*` calls to a server that does not advertise it. When a server advertises `tools.listChanged`, the registry opens a `subscriptions/listen` stream for `toolsListChanged` and re-runs tool discovery on each `notifications/tools/list_changed`; `unregisterServer()` closes that subscription, the client, the `serveStdio` handle, and the server. Webhook delivery (`events/subscribe`) is not offered, because every connector runs in-process with no callback URL. Wire constants and schemas live in `packages/platforms/src/events-protocol.ts`.
+### `PlatformLeaderElection`
 
-A connector handle binds `(server_name, event_name, event_args)` to a `delivery_mode` (`"push"` or `"poll"`) and a `task_id`. Requests carry `{name, arguments, cursor}`; an absent cursor means `null`, which starts from now and replays nothing. A handle with no stored cursor therefore begins at the subscription's start, and a handle with one resumes after it.
+**Source:** `packages/platforms/src/leader-election.ts`, `packages/cli/src/commands/start/server.ts`, `packages/cli/src/commands/start/mcp-events.ts`
 
-- **Push.** The registry opens one long-lived `events/stream` request per handle. The request is never awaited inline: it runs under an `AbortController` with a non-expiring request timeout, because the heartbeat is the liveness signal. `activateSubscription()` resolves when `notifications/events/active` confirms the stream and rejects on an error response. Activations are serialized per server so the first unclaimed `active` belongs to the pending request. Every stream message carries the request id in `_meta["io.modelcontextprotocol/subscriptionId"]`, and the registry routes `event` / `heartbeat` / `error` / `terminated` by that id alone, re-checking `event_args` against `event.data` as a defensive filter. Events buffer per subscription and flush on a ~2s cadence through `deliverBatch()`. `notifications/events/error` is logged and the stream stays open. `notifications/events/terminated` with `NotFound` or `Unsupported` re-runs `events/list` and resubscribes once; any other code (including `Forbidden`) stops the in-memory subscription and keeps the handle. A stream silent for three granted heartbeats, or closed by the server, reopens after a jittered backoff (1s doubling to 60s). `stopSubscription()` and `shutdown()` abort the request, which sends `notifications/cancelled`.
-- **Poll.** The registry calls `events/poll` and persists the response-level cursor. `hasMore: true` re-polls immediately; otherwise the next poll waits `max(nextPollMs, 1000)`. Failures back off exponentially to 60s.
-- **Cursor persistence.** `deliverBatch()` deduplicates by `eventId`, writes per-event intake, persists the batch cursor (last event cursor for push, response cursor for poll), and only then emits a `connector:event` trigger keyed `connector:event:<handleId>`. Cursor-only advances (`active`, heartbeats, empty polls) write `connector_handles.cursor` only when the value moves forward and no push events sit unflushed. `connector_handles` is synced and LWW, so a write per heartbeat would flood the change-log. A `null` cursor is never persisted.
-- **Rejections.** `isSubscriptionRejected()` (`subscription-errors.ts`) treats `InvalidParams` (-32602), `NotFound` (-32023), `Forbidden` (-32024) and `Unsupported` (-32026) as permanent: `attach` rolls the handle back, and `reconnectAll()` logs and keeps it. Any other failure is transient and retried.
+`PlatformLeaderElection` coordinates eventual single-leader ownership per intake seat through an LWW `cluster_config` row (`key = "platform_leader:<seat>"`, written inside a transaction with an explicit `createChangeLogEntry` and `deleted = 0` conflict reset). Because `cluster_config` is replicated asynchronously via LWW rather than a distributed mutual-exclusion lock, concurrent claims (cold cluster boot, partition/reconnect, or standby takeover before a sleeping host wakes) can briefly overlap until sync converges and the losing host demotes itself:
 
-Cursors are the Discord-issued snowflake, not an in-process counter, so they survive daemon restarts without collision.
+- **Cluster seats:** `startNode` runs independent elections for `platform_leader:mcp-platforms` (in-process Discord and Telegram servers, when `platforms` config has connectors), `platform_leader:mcp-events:<server>` (one per connected external MCP server advertising `io.modelcontextprotocol/events`), `platform_leader:rss` (`RssPoller`), and `platform_leader:check` (`CheckRunner`). RSS and pre-checks therefore run even when no `platforms` config exists.
+- **Liveness, promotion, and convergence/demotion:** Host freshness comes from `hosts.modified_at` (refreshed every 120s by `startHostHeartbeat` in `@bound/core`). On `start()`, a host claims the seat if unset or already self-owned, and otherwise polls the leader's `hosts.modified_at` every `failover_threshold_ms / 3` (default threshold `30s`), promoting itself once stale. Both immediately after `connect()` in `claimLeadership` and every `failover_threshold_ms / 3` in `startOwnershipWatch`, the host re-reads `cluster_config`: if another `site_id` won or replaced the seat via LWW, the superseded host calls `disconnect()` and returns to standby so ownership converges to one active leader.
 
-**Loop activity.** The registry listens to `status:forward` on the local event bus. For every active `message.received` subscription whose `threadId` matches the payload's `thread_id`, it sends the connector a client notification `notifications/bound/activity {params, state}`, where `params` is the subscription's `event_args` and `state` is `"idle"` for an `idle` status and `"working"` for any other (`thinking`, tool progress). The method sits outside `notifications/events/*`, which SEP-3415 reserves. Routing is an in-memory scan of the active subscriptions; there is no DB read. The listener is installed with the first registered server and removed in `shutdown()`. Subscriptions to other events (`interaction.received`, reactions) never receive activity: they acknowledge on their own and must not start channel typing. Only loops on this host emit `status:forward`, so the registry also listens to `task:status` and `task:completed`. The sync transport emits `task:status {task_id, status, thread_id}` whenever it applies a replicated `tasks` row. When a task moves to any status other than `running` or `claimed`, or completes, the registry sends `idle` to every `message.received` subscription whose `taskId` matches. An event turn that ran on another host therefore ends the indicator as soon as its task row syncs back to the connector leader.
+### Platform-Native Commands (`PlatformCommandSpec`)
 
-**`registerConnectorEventDelivery(registry, scheduler, eventBus)`** wires the `connector:event` eventBus signal to the scheduler's event-task wakeup. There is no `connector:list_changed` event; tool discovery happens at server registration, not per-thread.
+**Source:** `packages/platforms/src/platform-commands.ts`, `packages/cli/src/commands/start/server.ts`
 
-### PlatformLeaderElection
+`PlatformCommandSpec` (`{ name, description, options, restricted, handler }`) decouples deterministic slash commands (such as `/model`, constructed by `createModelCommandSpec` in `@bound/agent`) from LLM inference. Connectors register or parse the command shape and invoke `handler` directly on the leader with zero agent-loop or model involvement, ensuring an operator can switch models from Discord or Telegram when the currently selected model is failing. When `restricted: true`, connectors enforce their `allowed_users` gate before calling `handler`.
 
-`PlatformLeaderElection` (`packages/platforms/src/leader-election.ts`) ensures exactly one host runs active subscriptions per platform. It uses `cluster_config` (key `platform_leader:<platform>`) as the distributed lock, synced via the change-log outbox.
+### Discord MCP Connector
 
-- **Startup:** claim leadership if no entry exists; reclaim idempotently if already leader; otherwise enter standby.
-- **Liveness signal:** leadership uses `hosts.modified_at` as the freshness signal. That column is refreshed by the process-wide `startHostHeartbeat` (`@bound/core`, `HOST_HEARTBEAT_INTERVAL` = 120s) — it is not a leader-only write.
-- **Failover:** a standby polls the current leader's `hosts.modified_at` every `failover_threshold_ms / 3` and promotes itself when the leader's timestamp is older than `failover_threshold_ms` (default 30s).
+**Source:** `packages/platforms/src/setup-platform-servers.ts`, `packages/platforms/src/connectors/discord-server.ts`, `packages/platforms/src/connectors/discord-typing.ts`
 
-Only the leader activates subscriptions; on promotion the new leader calls `reconnectAll()`.
+`setupDiscordServers` dynamically imports `discord.js`, constructs a client with `DirectMessages`, `MessageContent`, `Guilds`, and `GuildMessages` intents, and calls `discordClient.login(token)` **before** `registry.registerServer` so a bad token fails fast without advertising dead tools to the cluster. After initial login succeeds, `wireGatewaySessionRecovery` guards against terminal gateway deaths while leadership is held: both the `invalidated` event and a 60s `isReady()` watchdog (`notReadyThresholdMs = 5m`) run a serialized `destroy() -> exponential backoff (5s, 5 attempts) -> login()` recovery loop that re-arms on later watchdog cycles if an outage outlasts one round. Managed `PlatformCommandSpec` entries are registered via `upsertManagedCommands` (`fetch` + per-command `edit`/`create` on `CHAT_INPUT` type `1`, never bulk `PUT` `set()`), preserving out-of-band global commands such as message context menus.
 
-### Discord MCP Server
+`createDiscordServer` maintains a 1,000-event replay buffer keyed by Discord snowflake cursors (`msg.id` / `interaction.id`, monotonic across restarts):
 
-`createDiscordServer(config, client, logger)` (`packages/platforms/src/connectors/discord-server.ts`) returns an in-process MCP server. `setupDiscordServers` builds the Discord.js client — logging in **before** `registerServer` so a failed login never exposes a half-initialized tool to the cluster — with intents `DirectMessages`, `MessageContent`, `Guilds`, and `GuildMessages`. `GuildMessages` is required for the gateway to fire `messageCreate` in guild text channels; `Guilds` alone delivers only guild/channel metadata.
+- **Events (`push` and `poll`):**
+  - `message.received` (requires `{ channel_id }`): Drops bot authors and non-text channels. `allowed_users` gates **DMs only**; guild text channels are gated by the explicit channel subscription plus `assertBotCanViewChannel` (which rejects with `Forbidden` *only* when guild, bot member, and channel permissions all resolve and `ViewChannel` is definitively absent, avoiding false rollbacks on cold failover caches). Attachments are fetched from the Discord CDN (30s timeout): sniffable images whose base64 fits `PROVIDER_IMAGE_BASE64_MAX_BYTES` become image blocks (rewritten to `files` `file_ref`s by the registry), while oversized images and non-images `>= 1 MiB` become metadata `file_ref`s.
+  - `interaction.received` (`{}`): Unmatched slash commands and context-menu commands defer ephemerally (`deferReply({ ephemeral: true })`), store the interaction under a UUID `callback_id` (14-minute TTL), and emit `{ callback_id, interaction_type, user, channel_id, command?, target_message? }`.
+- **Tools and typing:** Exposes `discord_send_message` (`<= 2000` chars, text-based channels), `discord_respond_interaction` (edits the stored ephemeral reply), and `discord_list_channels` (`readOnlyHint: true`, combining `allowed_users` DM resolutions with visible guild text channels). `createTypingTracker` pulses `sendTyping()` every `8s` (120s cap) when a subscribed `message.received` stream receives a message or `notifications/bound/activity` signals `"working"`, re-pulsing after `discord_send_message` while active and stopping on `"idle"` or `close()`.
 
-**Bot identity.** The bot's username and nickname belong to the Discord application and guild configuration. The connector never reads or writes `cluster_config['agent_name']`, so renaming the main agent does not rename the bot, and the two can differ by design. The same holds for any other platform connector account.
+### Telegram MCP Connector
 
-**Events** (declared via `events/list`, streamed via `events/stream`, polled via `events/poll`). Both event types list `delivery: ["push", "poll"]` and a `payloadSchema` describing their `data`. The server keeps a 1000-entry ring buffer for replay. A poll or stream with a non-null cursor replays buffered events after it, honoring `maxAgeMs`; `truncated: true` reports that the buffer had evicted events past the cursor or that the `maxAgeMs` floor skipped some. `events/poll` returns `{events, cursor, truncated, hasMore, nextPollMs: 2000}`, capping a batch at `maxEvents` (default 100). Poll occurrences carry no per-event cursor. `events/stream` confirms with `notifications/events/active {cursor, truncated, heartbeatMs}`, then sends `notifications/events/event` (with per-event `cursor`) and `notifications/events/heartbeat {cursor}` whenever the granted interval passes with no other message. The heartbeat cursor is the position checked up to, matched or not. The granted interval defaults to 30s and clamps a suggestion to 1–55s. Errors: an unknown event name is `NotFound` (`data.kind: "event"`), a missing or non-string `channel_id` is `InvalidParams`, and a guild channel the bot definitively cannot view is `Forbidden`.
+**Source:** `packages/platforms/src/setup-platform-servers.ts`, `packages/platforms/src/connectors/telegram-api.ts`, `packages/platforms/src/connectors/telegram-server.ts`
 
-- `message.received` — requires a `channel_id` subscription filter. Fires for DMs and guild text channels. The `messageCreate` handler drops bot messages and any non-text channel; the `allowed_users` allowlist gates **DM authors only**. Guild channels are gated by the channel subscription itself, so any member of an attached channel may trigger the agent. Event data: `{ author, channel_id, guild_id, channel_name, content, attachments, message_id }` — `guild_id` is null for DMs; `channel_name` is undefined for DMs. Attachments are downloaded from the Discord CDN (30s timeout) and normalized to base64 `ContentBlock` images below 1 MB or `file_ref` entries at 1 MB and above.
-- `interaction.received` — fires for slash commands and context-menu interactions. The handler defers with an ephemeral reply, stores the interaction under a `callback_id` (14-minute TTL), and emits `{ callback_id, interaction_type, user, channel_id, target_message?, command? }`. There is no longer a bespoke `DiscordInteractionConnector` or hardcoded filing-prompt logic: every interaction — including the "File for Later" message context-menu command (issue #196) — surfaces through this one generic event. The command is registered with Discord out of band (nothing in source calls `commands.create`); when a user invokes it, the context-menu interaction carries the `target_message`, the bound event task handles the filing in its own reasoning, and the agent replies by calling `discord_respond_interaction`.
+`setupTelegramServers` builds a fetch-backed `TelegramApi` (`POST https://api.telegram.org/bot<token>/<method>`; `TelegramApiError` strips URLs so bot tokens never leak into logs or tool errors) and validates credentials via `getMe` before calling `createTelegramServer` and `registry.registerServer` (closing any started poller if registration throws). Because Telegram rejects concurrent `getUpdates` callers with HTTP `409`, `setupTelegramServers` runs exclusively inside the `platform_leader:mcp-platforms` `connect()` hook.
 
-**Tools:**
+`createTelegramServer` long-polls `getUpdates` (`30s` timeout, confirming processed offsets on the next poll and on `close()`, with `1s`..`60s` retry backoff) and maintains a 1,000-event replay buffer:
 
-- `discord_send_message` — sends to any text-based channel (DM or guild), rejecting content over 2000 characters and non-text channels. After a successful send it re-pulses typing once if the channel has an active typing lease, because the send clears Discord's indicator.
-- `discord_respond_interaction` — edits the ephemeral reply for a stored `callback_id`.
-- `discord_list_channels` (annotated `readOnlyHint: true`) — returns a flat array mixing DM entries (`{user_id, channel_id}` from `allowed_users`, or `{user_id, error}` on `createDM` failure) and guild entries (`{guild_id, guild_name, channel_id, channel_name}` from the visible guild text channels). Callers discriminate by `user_id` vs `guild_id`.
+- **Sender gate and cursors:** Unlike Discord guild channels, Telegram bots are publicly addressable by username and cannot rely on chat membership alone. `allowedUsers` unions `config.allowed_users` with `telegramIdentitiesFromAllowlist(allowlist)` (`allowlist.users.<name>.platforms.telegram`) and gates **both private chats and groups/supergroups** (`channel` posts are ignored; an empty allowlist denies everyone). Event IDs are `<chat_id>:<message_id>`, while replay cursors use a monotonic microsecond receive-time string (`nextCursor()`) rather than Telegram's `update_id`, which the Bot API resets after idle periods.
+- **Commands, events, and attachments:** Leading `/command` or `/command@bot` messages matching a `PlatformCommandSpec` execute deterministically and reply inline without emitting an MCP event. Remaining messages emit `message.received` (filtered by numeric string `chat_id`, offering `push` and `poll`; `assertAccess` rejects non-allowlisted private chats and definitive `400`/`403` `getChat` failures with `Forbidden`). Photos and image documents `< 1 MiB` are downloaded via `getFile` and rewritten to `files` `file_ref` blocks by the registry; larger images and `audio`/`video`/`voice`/`sticker`/documents surface as `{ type: "file_ref", file_id, filename, size }` carrying Telegram's reusable `file_id`.
+- **Tools and typing:** Exposes `telegram_list_chats` (`readOnlyHint: true`, pairing allowlisted private chats with groups seen since startup — the Bot API has no chat-enumeration endpoint), `telegram_get_chat` (`readOnlyHint: true`), `telegram_send_message` (`<= 4096` chars, optional `HTML` / `MarkdownV2` `parse_mode` and `reply_to_message_id`), `telegram_send_photo` and `telegram_send_document` (`<= 1024`-char caption, HTTPS URL or Telegram `file_id`), `telegram_send_chat_action`, and `telegram_set_reaction`. Typing pulses `sendChatAction("typing")` every `4.5s` (10-minute cap) and re-pulses after outbound sends while active.
 
-**Typing indicator.** `createTypingTracker` (`connectors/discord-typing.ts`) holds one lease per channel. `start` sends `sendTyping()` immediately and every 8 s after (Discord clears the indicator after ~10 s) on an unref'd interval. A repeated `start` is a no-op for the lease but pushes its 120 s cap out again. The lease ends on `stop`, at the cap, or on the first rejected `sendTyping()` (for example, a missing Send Messages permission), which logs at debug. Three things drive it:
+### Connector Handles and the `connector` Tool
 
-- `messageCreate` starts a lease only after every gate passes (bot author, channel type, DM allowlist, dedup) and the event reaches at least one live `message.received` stream. A channel nobody subscribes to never shows typing. Interactions never start one: `deferReply` already shows "thinking", and platform commands never involve the agent.
-- `notifications/bound/activity` from the registry: `working` starts the lease for `params.channel_id`, `idle` stops it. A notification without a string `channel_id` is ignored.
-- `close()` stops every lease.
+**Source:** `packages/platforms/src/connector-tool.ts`, `packages/platforms/src/connector-handle.ts`, `packages/web/src/server/routes/connectors.ts`
 
-When the loop runs on a different host from the Discord leader, `idle` arrives once the task row syncs back (`task:status`), so typing ends then; the 120 s cap is the backstop when sync is down. Each send still re-pulses while the lease lives.
+Non-event-task threads receive read-only platform tools (`readOnlyHint === true`) plus the unified `connector` tool (`action: "list" | "channels" | "attach" | "detach"`), while event-task threads receive their bound server's full tool set via `getToolsForThread(threadId)`:
 
-### Connector Handles and the connector Tool
+- `list` — unions local and synced `hosts.platforms` platform servers alongside local and fresh-peer external MCP servers advertising `io.modelcontextprotocol/events`.
+- `channels` — follows `events/list` pagination (up to `MAX_EVENT_LIST_PAGES = 50`, appending an explicit `truncationNotice` on cursor loops or page-cap stops) locally or via `remotePlatformRequest`, annotating each event descriptor with its bound `connector_handles`.
+- `attach` — derives a deterministic `connectorHandleId(server, event, args)`, validates `delivery_mode` against the event's `delivery` array (defaulting to `"push"` when offered), inserts the delivery `threads` row (`interface: "platform"`), `event` `tasks` row (`trigger_spec: "connector:event:<handleId>"`), and `connector_handles` row, and activates immediately if local. Permanent subscription rejections (`InvalidParams`, `NotFound`, `Forbidden`, `Unsupported`) soft-delete all three rows immediately (or handle + task when rejected asynchronously on leader sync via `activateSyncedHandle` / `activateSyncedExternalHandle`).
+- `detach` (and `DELETE /api/connectors/bindings/:id`) — soft-deletes `connector_handles` and its `tasks` row and stops any local subscription. `PATCH /api/connectors/bindings/:id` updates `model_hint` on the backing `tasks` and `threads` rows (`409` if the backing task row is missing).
 
-Subscription lifecycle is driven by the unified `connector` tool (`createConnectorTool`, `packages/platforms/src/connector-tool.ts`), an action dispatcher available to any non-event-task thread:
+### RSS Feed Poller (`RssPoller`)
 
-- `list` — cluster-wide server discovery (local registry + synced `hosts.platforms`).
-- `channels` — every page of `events/list` for a server (local or via `remotePlatformRequest`), including each event's `delivery` and `payloadSchema`, annotated with the existing handles bound to each event.
-- `attach` — validates the optional `delivery_mode` against the event's `delivery` list (default: push when offered) and returns an error naming the allowed modes on a mismatch. It then creates a `connector_handles` row (synced, LWW), an `event`-type task, and a thread, and activates the subscription if this host is the leader; otherwise the handle syncs to the leader and activates there.
-- `detach` — soft-deletes the handle and its task.
+**Source:** `packages/platforms/src/rss-poller.ts`, `packages/web/src/server/routes/rss.ts`
 
-**Tool scoping** uses a two-branch resolver, wired into the scheduler as `platformToolResolver` (and mirrored on the relay path via `RelayProcessor.setPlatformMcpRegistry`): event-task threads get their bound server's full tool set from `getToolsForThread(threadId)`; all other threads get `getReadOnlyPlatformTools()` plus the `connector` tool. The agent loop always runs on the trigger host; a tool whose serving host differs is reached through the uniform `{local | relay}` tool dispatch (`docs/design/specs/2026-06-29-unified-delegation.md`, R-UD5/R-UD8), never by injecting tools into a delegated loop's config.
+`RssPoller` is the pull-side sibling of webhook ingress, running under `platform_leader:rss`. Creating a feed (`POST /api/rss-feeds` or `boundctl rss`) provisions a delivery `threads` row (`interface: "rss"`), an `event` `tasks` row (`trigger_spec: "rss:<name>"`), and a deterministic `rss_feeds` row (`deterministicUUID(BOUND_NAMESPACE, "rss:<name>")`, default cadence `900s`, floor `MIN_POLL_INTERVAL_SECONDS = 60s`).
 
-### Webhook Ingress
+- **Cadence and SSRF-pinned fetching:** `tick()` scans active feeds every `30s` (skipping overlapping ticks) and polls due feeds. On each hop (up to `MAX_REDIRECTS = 10` manual redirects under a shared `30s` `AbortSignal` deadline), `validateDestination` enforces `http:`/`https:`, races DNS resolution against the abort signal, and rejects private/loopback/reserved addresses (`isBlockedAddress`); `fetchValidatedUrl` then issues the request through `node:http` / `node:https` with a custom `lookup` pinned to that validated IP so DNS rebinding cannot switch targets between validation and connect while preserving `Host` and TLS SNI. Responses are capped at `5 MiB` (`MAX_RSS_BODY_BYTES`), honor in-memory `ETag` / `Last-Modified` validators (`304 Not Modified`), and retry failed fetches in `min(cadence, 5m)` (`FAILURE_RETRY_MS`).
+- **Lenient parsing, seeding, and post-commit wakeups:** `parseFeed` extracts RSS 2.0 `<item>` and Atom `<entry>` blocks without external XML dependencies (stripping tags, decoding entities, capping summaries at `4096` chars, and deriving `guid` from `<guid>`/`<id>`, `<link>`, or `title|published`). When `rss_feeds.seen_guids === null` (first poll of a new feed, or after `PATCH /api/rss-feeds/:id` changes `url`), the poller seeds `seen_guids` without delivering backlog items; if a `2xx` body on an unseeded feed parses to zero items, it logs a diagnostic head preview and schedules a 5-minute retry. On subsequent polls, unseen items are ordered oldest-first, written to `durable_work` (`kind: "rss_intake"`, `idempotency_key = rss:["<name>","<guid>"]`, 7-day TTL, `ref_id = feed.thread_id`) alongside the updated `seen_guids` array (capped at `RSS_SEEN_GUIDS_CAP`) in one SQLite transaction, flushed via `emitDurableWorkWritten` after `COMMIT` ([invariant #6](../invariants.md#6-events-after-commit)), and signaled with `connector:event` (`trigger_key: "rss:<name>"`).
 
-External services deliver events to **`POST /webhook/:name` on the sync server** (port 3000, `PORT`), registered in `packages/web/src/server/start.ts` alongside `/sync/ws` — not on the web/API server. There is no `/hooks/:platform` route and no `platform:webhook` event; both were removed with the old connector framework.
+### Scheduled Pre-Check Runner (`CheckRunner`)
 
-The handler (`packages/web/src/server/webhook-handler.ts`):
+**Source:** `packages/platforms/src/check-runner.ts`, `packages/core/src/repositories/check-bindings.ts`, `packages/web/src/server/routes/checks.ts`, `packages/cli/src/commands/start/server.ts`
 
-1. Looks up the webhook by name; unknown names 404. Every rejection observable without the secret (unknown name, empty/oversized/unreadable body, bad signature) returns an identical 404 so responses can't distinguish a real webhook name.
-2. Reads the body (capped at 1 MB) and validates the signature via `validateWebhookSignature` (`github | stripe | slack | raw`).
-3. Builds an HTTP envelope with filtered headers and writes a `relay_inbox` row with `kind: "webhook_intake"` — a **passive** relay kind the relay-processor deliberately skips, so the scheduler's event-task wakeup (`buildEventWakeupContent`) is the sole consumer.
-4. Deduplicates via platform delivery headers (`X-GitHub-Delivery`, `Stripe-Idempotency-Key`, `X-Idempotency-Key`) mapped to `relay_inbox.idempotency_key`.
-5. Emits `connector:event` (`{ trigger_key: "webhook:<name>", handle_id, task_id, batch_size }`) to wake the bound task, and returns 202.
+`CheckRunner` executes zero-LLM scheduled probes under `platform_leader:check`, waking an agent turn only when a probe's condition trips. Both `/api/checks` and `boundctl check` share `createCheckBinding` / `updateCheckBinding` / `deleteCheckBinding` in `@bound/core`, provisioning a delivery `threads` row (`interface: "check"`), an `event` `tasks` row (`trigger_spec: "check:<name>"`), an optional headless `workspace` binding (`setTaskWorkspaceBinding`, `name` or `name@host`), and a deterministic `checks` row (`deterministicUUID(BOUND_NAMESPACE, "check:<name>")`, `command <= 8192` chars, cadence floor `MIN_CHECK_INTERVAL_SECONDS = 60s`, timeout clamped to `1..MAX_CHECK_TIMEOUT_SECONDS`).
+
+- **Sandboxed execution (`createCheckExec`):** Every `15s`, `tick()` scans non-paused (`paused === 0`) checks whose synced `last_run_at` is past `interval_seconds` (preventing early re-runs across leader failovers and guarding per-check concurrency via `running`). Commands run inside the host's `unkernel` sandbox guest wrapped in `loopContextStorage.run({ threadId: check.thread_id })` — never in a host shell — so bridged MCP commands resolve thread context. `stdout` and `stderr` are capped at `16 KiB` (`MAX_CHECK_OUTPUT_CHARS`) after computing the SHA-256 `output_hash` of full `stdout`. Sandbox unavailability or infrastructure throws stamp `last_run_at` and `last_error` without waking the task so broken hosts do not spin.
+- **Trigger evaluation, seeding, and dry runs:**
+  - `on_nonzero` fires when `exitCode !== 0 || timedOut`.
+  - `on_nonempty` fires when `stdout.trim().length > 0`.
+  - `on_change` compares `output_hash` against `checks.last_output_hash`; when `last_output_hash === null` (first run, or after `updateCheckBinding` changes `command` or `trigger_mode`), it seeds `last_output_hash` without firing.
+  - Quiet and seeded runs update `checks` (`last_run_at`, `last_exit_code`, `last_error = null`, and `last_output_hash` for `on_change`) and spend zero LLM tokens. Fired runs write a passive `durable_work` row (`kind: "check_intake"`, `idempotency_key = check-<name>-<slot>`, 7-day TTL, `ref_id = check.thread_id`) and update `checks` (`last_fired_at`) in one transaction, flush `emitDurableWorkWritten` after `COMMIT`, and emit `connector:event` (`trigger_key: "check:<name>"`).
+  - `POST /api/checks/:id/run` invokes `runCheck(check, { dryRun: !fire })`: by default (`fire` omitted or `false`) it executes the command and returns the `CheckRunResult` preview without mutating `checks` or enqueuing intake; `{ "fire": true }` runs the full persistence and wakeup path.

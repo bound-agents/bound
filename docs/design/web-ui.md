@@ -1,17 +1,15 @@
 # Web UI
 
-This document describes the frontend of the Bound web application — the Svelte 5 single-page application that provides the operator interface. The backend web server, REST API, and WebSocket transport are covered in [web-and-discord.md](./web-and-discord.md). This document focuses on views, components, design tokens, and UI-specific rendering.
+`@bound/web` (`packages/web/src/client/`) implements Bound's operator single-page application in Svelte 5. Server bootstrap, Hono REST routes, WebSocket session handling, and platform connectors are documented in [Web and Platform Interfaces](./web-and-discord.md); OpenTelemetry span propagation and `/api/metrics` aggregation are documented in [Observability](./observability.md).
 
 ---
 
 ## Table of Contents
 
-1. [Design System](#design-system)
-   - [Design Tokens](#design-tokens)
-   - [Typography and Spacing](#typography-and-spacing)
-   - [Shared Components](#shared-components)
-2. [Routing and Navigation](#routing-and-navigation)
-3. [Views](#views)
+1. [Bundle and Entry Architecture](#bundle-and-entry-architecture)
+2. [Data Fetching and State](#data-fetching-and-state)
+3. [Routing and Navigation](#routing-and-navigation)
+4. [Views](#views)
    - [System Map](#system-map)
    - [LineView (Thread Detail)](#lineview-thread-detail)
    - [Timetable](#timetable)
@@ -20,150 +18,91 @@ This document describes the frontend of the Bound web application — the Svelte
    - [Advisories](#advisories)
    - [Operations](#operations)
    - [Depot](#depot)
-4. [Rendering Subsystems](#rendering-subsystems)
+5. [Rendering Subsystems](#rendering-subsystems)
    - [Markdown Rendering](#markdown-rendering)
    - [MCP Apps Integration](#mcp-apps-integration)
-5. [Data Fetching and State](#data-fetching-and-state)
+6. [Design System](#design-system)
+   - [Tokens and Line Palette](#tokens-and-line-palette)
+   - [Typography and Monospace Rules](#typography-and-monospace-rules)
+   - [Layout, SVG, and Modal Constraints](#layout-svg-and-modal-constraints)
 
 ---
 
-## Design System
+## Bundle and Entry Architecture
 
-The Bound web UI follows a Tokyo Metro-inspired design language with a consistent component library and design token system. Each view uses one signature metro-themed element (memory graph, timetable board, topology diagram) while building from shared components.
+**Source:** `packages/web/src/client/main.ts`, `packages/web/src/client/App.svelte`, `packages/web/vite.config.ts`, `scripts/embed-assets.ts`
 
-### Design Tokens
+- **Single-binary asset embedding:** `bun run --cwd packages/web build` compiles the client with Vite into `packages/web/dist/client/` and runs `scripts/embed-assets.ts`, which gzip-compresses and base64-encodes each built asset (`embedded-assets-codec.ts`) into `packages/web/src/server/embedded-assets.ts`. At startup, `createWebApp` (`packages/web/src/server/index.ts`) decodes those assets in memory so the compiled `bound` binary serves the SPA with no external files; source checkouts where the gitignored module is absent fall back to `serveStatic` over `dist/client/`.
+- **Browser bundle boundary:** Because the client imports workspace packages (`@bound/client`, `@bound/shared`), three layers keep Node-only code out of browser chunks:
+  1. `@bound/shared` resolves its `"browser"` export condition to `packages/shared/src/browser.ts`, omitting the Node OpenTelemetry SDK/exporters and `build-info.ts`.
+  2. Client syntax highlighting (`lib/syntax-highlighter.ts`) imports `@bound/shared/syntax` directly rather than the `@bound/shared` barrel, avoiding native tree-sitter bindings.
+  3. `packages/web/vite.config.ts` runs `nodeStubsPlugin()` (`enforce: "pre"`) to stub `node:*` imports and server-only logger dependencies (`pino`, `sonic-boom`, `thread-stream`), and `forbidNativeAddonLoadersPlugin()` fails `generateBundle` if `process.config` or `tree-sitter.node` reaches any emitted chunk.
+- **First-paint code splitting:** Only `TopBar` and `SystemMap` are eagerly bundled. The remaining seven view trees (`LineView`, `TimetableShell`, `NetworkShell`, `InterchangesShell`, `AdvisoryView`, `MetricsView`, `DepotShell`) load dynamically via `VIEW_LOADERS` in `App.svelte` so the landing bundle never parses Shiki, Mermaid, or secondary tab trees on initial mount. Once resolved, each module is cached in `resolvedViews` (`$state.raw`, with `pendingViews` deduplicating concurrent imports) so revisiting a tab mounts synchronously without flashing `LoadingState`.
+- **Mount splash teardown:** Svelte 5's `mount(App, { target })` appends to `#app` instead of replacing existing children; `main.ts` clears `#app.innerHTML` first so the static `.loading-splash` element does not remain overlaid.
 
-**Line Colors** — The 10-color palette derived from Tokyo Metro lines, used for categorization and visual identity across the UI. Thread colors are assigned at creation time via the `threads.color` field (integer 0-9).
+---
 
-| Variable | Name | Hex | Thread Index | UI Usage |
-|----------|------|-----|--------------|----------|
-| `--line-0` | Ginza | `#D9861A` | 0 | Thread/host badges, line indicators |
-| `--line-1` | Marunouchi | `#C8331C` | 1 | Thread/host badges, active rail accent |
-| `--line-2` | Hibiya | `#7D8B93` | 2 | Thread/host badges |
-| `--line-3` | Tozai | `#1E7FA8` | 3 | Thread/host badges |
-| `--line-4` | Chiyoda | `#2E7D47` | 4 | Thread/host badges |
-| `--line-5` | Yurakucho | `#A8885A` | 5 | Thread/host badges |
-| `--line-6` | Hanzomon | `#6B5BB3` | 6 | Tool call groups, thread/host badges |
-| `--line-7` | Namboku | `#0E8E83` | 7 | User messages, send button, thread/host badges |
-| `--line-8` | Fukutoshin | `#8B5E34` | 8 | Thread/host badges |
-| `--line-9` | Oedo | `#9B2A6E` | 9 | Thread/host badges |
+## Data Fetching and State
 
-**Text Hierarchy** — Three levels of contrast for semantic text roles.
+**Source:** `packages/web/src/client/lib/bound.ts`, `packages/client/src/client.ts`, `packages/web/src/client/lib/swr-cache.ts`, `packages/web/src/client/lib/api.ts`
 
-| Token | Hex | Usage |
-|-------|-----|-------|
-| `--text-primary` | `#E8E8E8` | High contrast, headings, titles |
-| `--text-secondary` | `#A0A0B0` | Mid-tone, summaries, descriptions |
-| `--text-muted` | `#6B6B80` | Subtle, timestamps, inactive labels |
+### `BoundClient` and Shared WebSocket Lifecycle
 
-**Surface Colors** — Strict three-level hierarchy for depth and containment.
+`lib/bound.ts` instantiates a single process-wide `BoundClient` (`export const client = new BoundClient()`) from `@bound/client`. In the browser, an empty `baseUrl` resolves HTTP calls against same-origin `/api/*` and derives `ws:` / `wss:` `/ws` from `window.location`.
 
-| Token | Hex | Usage |
-|-------|-----|-------|
-| `--bg-primary` | `#1A1A2E` | Page background |
-| `--bg-secondary` | `#16213E` | Cards, panels, elevated surfaces |
-| `--bg-surface` | `#0F3460` | Interactive elements, hover states, inputs |
+- **HTTP requests and errors:** Views call typed `client.*` methods (`listThreadsPage`, `getThread`, `listMessages`, `getNetwork`, `getRoutingModels`, `listMcpServers`, `listCredentials`, etc.). `BoundClient` records `bound.client.http.*` OpenTelemetry metrics on every call, throws `BoundApiError` (`status`, `details`) on non-2xx responses (`{ error: string, details?: unknown }`), and wraps network/connection failures in `BoundNotRunningError`.
+- **Connection and automatic reconnect:** `connectWebSocket()` triggers `client.connect()` fire-and-forget, swallowing pre-open rejections (10s handshake timeout or offline socket) so unobserved startup failures never escape as unhandled rejections. Once `connect()` has been called, `BoundClient` owns reconnection: `ws.onclose` schedules exponential backoff (`1s` base up to `30s` max with `0.5x–1.5x` jitter), tracks `connectionState` (`"disconnected" | "connecting" | "connected"`), and on every `open` resets negotiated daemon capabilities and replays `session:configure`, `workspace:register`, and every active `thread:subscribe` in `subscriptions`.
+- **Daemon upgrade tracking:** On `session:welcome`, `BoundClient` pins the first seen `{ version, commit_hash }` and emits `daemon:version_changed` if a later reconnect lands on a different daemon build.
+- **Shared-socket and non-affinity rules:** `lib/bound.ts` exposes `subscribeToThread(threadId)` and intentionally omits a disconnect helper. `/ws` is shared across the entire SPA (`SystemMap` status indicators, `FilesView` reload triggers, `LineView` streams, MCP App actions); views leaving a thread call `client.unsubscribe(threadId)` and detach `client.on` listeners in `onDestroy`, never closing the socket. Because the browser registers zero `clientTools`, server-side `handleThreadSubscribe` (`packages/web/src/server/websocket.ts`) treats web subscriptions as viewports and never writes `client_sessions` affinity rows that would shadow an attached `boundless` session.
+- **Outbound turn vs staged context:** `client.sendMessage(threadId, content, options)` opens a `client.send-message` span, injects a W3C `trace_context` carrier and local `tz_offset`, and sends `message:send` over `/ws` to start a turn. `client.stageContext(threadId, content)` sends `context:stage`, persisting a silent `developer`-role message merged into the next user turn without triggering inference.
 
-**Status Colors** — Semantic mapping for operational states.
+### Push Events and `wsEvents`
 
-| Token | Hex | Meaning |
-|-------|-----|---------|
-| `--status-active` | `#69F0AE` | Running, healthy, online |
-| `--alert-warning` | `#FF9100` | Pending, delayed, degraded |
-| `--alert-disruption` | `#FF1744` | Failed, error, unreachable |
-| `--text-muted` | `#6B6B80` | Idle, cancelled, dismissed |
+`BoundClient` unwraps `{ type, data }` server frames (passing flat frames such as `thread:status` and `background:count` through directly). Views consume live frames through two paths:
 
-### Typography and Spacing
+- **Direct `client.on(event, handler)` listeners** — used for high-frequency or typed per-thread frames in `LineView`, `SystemMap`, `McpServersView`, `McpChallengeCard`, and `McpElicitationCard`: `stream:chunk`, `thread:status`, `yard:execution`, `llm:refusal`, `llm:fallback`, `llm:rate_limit_parked`, `llm:rate_limit_park_cleared`, `mcp_challenges:updated`, `mcp_elicitations:updated`, and server `error` frames.
+- **`wsEvents` Svelte store (`lib/bound.ts`)** — bridges `message:created`, `task:updated`, `file:updated`, `context:debug`, `yard:execution`, `aux:started`, and `aux:completed` into a reactive `WebSocketMessage[]` ring buffer capped at `WS_EVENT_BUFFER_CAP = 100` so long-lived tabs on active threads do not copy unbounded arrays on each push.
 
-**Fonts:** declared once as tokens in `App.svelte`; components reference the token, never a font name.
+### SWR Client Cache, Polling, and Race Guards
 
-| Token | Face | Role |
-|-------|------|------|
-| `--font-body` | Space Grotesk | Default for all UI text: prose, labels, kickers, buttons, chips, status words, counts, relative times |
-| `--font-display` | Space Grotesk | Titles and card/section headings (same face as body; weight and size carry the hierarchy) |
-| `--font-header` | Helvetica Neue | TopBar and graph wordmark headings |
-| `--font-mono` | JetBrains Mono | Literal machine text only (see below) |
-| `--font-serif` | Fraunces | Long-form reading content and editorial accents (message prose, empty-state flourishes) |
+Component state uses Svelte 5 runes (`$state`, `$derived`, `$effect`), paired with `lib/swr-cache.ts` (`DEFAULT_STALE_TIME_MS = 15_000`) and periodic background polling:
 
-**Monospace rule.** Use `--font-mono` (or the global `.mono` helper) only when the reader may need to copy, compare character-by-character, or align the text as a literal:
-
-- code, shell commands, program text, tool input/output, file contents
-- identifiers: site/thread/task/advisory ids, route ids, model and provider ids, MCP server and tool names, file paths, crypto suite names, versions
-- opaque machine values: hashes, HLC timestamps, raw JSON
-
-Everything else stays in `--font-body`, including:
-
-- uppercase tracked labels (`.kicker`, table column headers, legend items, badges like HUB/Latest, button and chip text)
-- status words (ONLINE, HEALTHY, DEGRADED, warm/cold, disabled)
-- human names (host names, thread titles, display names)
-- numbers, counts, durations, and relative times. When digits need to line up, add `font-variant-numeric: tabular-nums` (the global `.tnum` helper) instead of switching to mono.
-
-A label whose value is an identifier keeps the label in body type and only the value in mono (`Crypto` / `mlkem1024-mldsa87`). Don't reach for mono to make chrome look "technical"; uppercase, weight, and letter-spacing already mark it as chrome.
-
-**Type Scale:**
-
-| Token | Size | Usage |
-|-------|------|-------|
-| `--text-xl` | `1.5rem` | View titles only (via SectionHeader) |
-| `--text-lg` | `1.25rem` | Section headers within views |
-| `--text-base` | `1rem` | Body text, message content |
-| `--text-sm` | `0.875rem` | Metadata, secondary info, card subtitles |
-| `--text-xs` | `0.75rem` | Badges, chips, table headers, timestamps |
-
-**Spacing (4px base grid):**
-
-| Context | Value |
-|---------|-------|
-| Card internal padding | `12px` or `16px` |
-| Gap between cards/rows | `8px` |
-| View content margin | `24px` |
-| Section gap | `16px` |
-| Inline element gap | `8px` |
-
-### Shared Components
-
-**LineBadge** — Circle badge with metro line letter code. Size: 32px (standard) or 20px (compact). Appearance: line-colored background circle with white single letter centered (G, M, H, T, C, Y, Z, N, F, E).
-
-**MetroCard** — The canonical card component. Background `--bg-secondary`, `1px solid --bg-surface` border, `8px` border-radius, optional `3px solid` left accent border in the associated line color. Hover state shifts background to `rgba(15, 52, 96, 0.3)`. Used for thread rows, advisory cards, host cards, task expansions.
-
-**StatusChip** — Small status indicator pill with colored dot (6px) and uppercase label (`--text-xs`, `letter-spacing: 0.04em`). Colored by status: active (green), pending (orange), failed (red), idle/cancelled (muted). Running/active states show `badge-pulse` animation.
-
-**DataTable** — Tabular display with sticky header, monospace data columns, row hover, sortable columns (click header, indicator arrow), optional row expansion (click row reveals detail panel).
-
-**SectionHeader** — View title bar. Title in `--text-xl` (font-weight 700), optional subtitle in `--text-sm` (uppercase, `--text-muted`, `letter-spacing: 0.06em`), optional action slot (right-aligned buttons/dropdowns/filter chips).
+- **Synchronous hydration + deduplicated revalidation:** Views initialize `$state` from `peekCache(key)` so tab switches paint cached data immediately with no skeleton flash, then call `fetchCached(key, fetcher, options)` in `onMount`. Fresh entries return without a network trip; concurrent callers sharing a key (such as `BoundarySchematic` and `McpServersView` reading `"mcp:servers"`, or `NetworkStatus` and `CredentialsView` reading `"network"`) share one in-flight promise. Failed refreshes leave existing cached data intact.
+- **Mutations and polling:** Mutations write through `setCache(key, data)` or `invalidateCache(keyOrPrefix)` (which also drops superseded `inflight` entries so an older request cannot overwrite post-mutation state). Background `setInterval` polls (`5s` on `LineView`, `Timetable`, `AdvisoryView`, `SkillsView`; `10s` on `NetworkStatus` and `TopBar` counts/rollout; `15s` on `SystemMap`; `30s` on `MetricsView`) pass `{ force: true }` to bypass the freshness window and clear their timers in `onDestroy`.
+- **Stale-response guards:** Views that accept user filter/range changes or merge live WebSocket state guard async loads with monotonic sequence IDs (`loadSeq` in `MetricsStore` and `FilesView`) or ID-keyed merges (`mergeMessages` in `LineView`, `mergeBatch` in `SystemMap`) so a slow poll never overwrites a newer user selection or drops a message that arrived over `/ws` mid-flight.
+- **Typed Hono RPC (`lib/api.ts`):** `createApi(fetchFn?)` wraps Hono's `hc<AppType>("/")` client for endpoints whose nested response types come directly from server route definitions (`MetricsStore` `/api/metrics`, `mcp-apps-bootstrap` `/api/mcp-apps`). Its default fetcher resolves `globalThis.fetch` per call so test stubs installed after import apply.
 
 ---
 
 ## Routing and Navigation
 
-Hash-based routing in `App.svelte`. The `route` variable is initialized from `window.location.hash` and updated on every `hashchange` event. The `navigateTo(route)` helper in `lib/router.ts` sets `window.location.hash` to trigger navigation.
+**Source:** `packages/web/src/client/App.svelte`, `packages/web/src/client/lib/router.ts`, `packages/web/src/client/lib/route-utils.ts`, `packages/web/src/client/components/TopBar.svelte`, `packages/web/src/client/components/SubNavStrip.svelte`
 
-The TopBar carries seven transit-themed tabs. Tabs that group several panels (Timetable, Network, Interchanges, Depot) render a `SubNavStrip` below the TopBar; each strip link is its own hash, and `routeSection()` in `lib/route-utils.ts` maps the sub-path onto the shell's `section` prop (a bare tab hash or unknown segment selects the first section).
+Routing is hash-based (`window.location.hash` + `hashchange`; `navigateTo(route)` in `lib/router.ts`). Multi-section tabs mount a shell component that renders `SubNavStrip` and resolves its active section via `routeSection(route, base, sections)` (bare tab hashes and unknown sub-segments resolve to the first section).
 
-| Tab | Hash | View |
-|-----|------|------|
-| 01 System Map | `#/` or empty | `SystemMap` (thread directory, memory overview, active lines) |
-| 01 System Map | `#/line/<thread-id>` | `LineView` (conversation, Context Debugger, Yard) |
-| 02 Timetable | `#/timetable` | `TimetableShell` → `Timetable` (scheduled tasks) |
-| 02 Timetable | `#/timetable/webhooks` | `TimetableShell` → `WebhookView` |
-| 02 Timetable | `#/timetable/rss` | `TimetableShell` → `RssFeedsView` |
-| 02 Timetable | `#/timetable/prechecks` | `TimetableShell` → `ChecksView` (scheduled pre-checks) |
-| 03 Network | `#/network` | `NetworkShell` → `NetworkStatus` (topology, host cards, sync mesh) |
-| 03 Network | `#/network/models` | `NetworkShell` → `SettingsModelsView` (model routing) |
-| 04 Interchanges | `#/interchanges` | `InterchangesShell` → `McpServersView` |
-| 04 Interchanges | `#/interchanges/connectors` | `InterchangesShell` → `ConnectorBindingsView` |
-| 04 Interchanges | `#/interchanges/credentials` | `InterchangesShell` → `CredentialsView` |
-| 05 Advisories | `#/advisories` | `AdvisoryView` |
-| 06 Operations | `#/operations` | `MetricsView` |
-| 07 Depot | `#/depot` | `DepotShell` → `PersonaView` |
-| 07 Depot | `#/depot/skills` | `DepotShell` → `SkillsView` |
-| 07 Depot | `#/depot/memory` | `DepotShell` → `MemoryView` |
-| 07 Depot | `#/depot/files` | `DepotShell` → `FilesView` |
-| — | Any other value | `SystemMap` (fallback) |
+| Tab | Hash | Shell / View | Scope |
+|---|---|---|---|
+| `01 System Map` | `#/` (or empty / fallback) | `SystemMap` | Paginated thread directory + two-level memory schematic |
+| `01 System Map` | `#/line/<thread-id>[?from=...]` | `LineView` | Conversation stream, composer, Context / Debugger side pane |
+| `02 Timetable` | `#/timetable` | `TimetableShell` → `Timetable` | Signal Flow schematic, departure board, scheduled/event tasks |
+| `02 Timetable` | `#/timetable/webhooks` | `TimetableShell` → `WebhookView` | Inbound HMAC/unauthenticated webhook bindings and cluster URLs |
+| `02 Timetable` | `#/timetable/rss` | `TimetableShell` → `RssFeedsView` | Leader-polled RSS/Atom subscriptions |
+| `02 Timetable` | `#/timetable/prechecks` | `TimetableShell` → `ChecksView` | Zero-LLM scheduled sandbox probes and manual test runs |
+| `03 Network` | `#/network` | `NetworkShell` → `NetworkStatus` | Cluster topology schematic, host cards, sync mesh table |
+| `03 Network` | `#/network/models` | `NetworkShell` → `SettingsModelsView` | Logical-model routing rails, drains, roles/aliases, OAuth logins |
+| `04 Interchanges` | `#/interchanges` | `InterchangesShell` → `McpServersView` | Boundary & Vault schematic; local, remote HTTP, and BMS MCP servers |
+| `04 Interchanges` | `#/interchanges/connectors` | `InterchangesShell` → `ConnectorBindingsView` | Platform event subscriptions (`connector_handles`) and model hints |
+| `04 Interchanges` | `#/interchanges/credentials` | `InterchangesShell` → `CredentialsView` | Write-only replicated credential vault metadata and key rotation |
+| `05 Advisories` | `#/advisories` | `AdvisoryView` | Operator advisories and friction triage |
+| `06 Operations` | `#/operations` | `MetricsView` | Token/cost, local relay latency, and context-cache telemetry |
+| `07 Depot` | `#/depot` | `DepotShell` → `PersonaView` | Cluster main-agent name and conditional-write persona editor |
+| `07 Depot` | `#/depot/skills` | `DepotShell` → `SkillsView` | Local and SEP-2640 MCP skills, create/edit modals, index toggles |
+| `07 Depot` | `#/depot/memory` | `DepotShell` → `MemoryView` | Semantic memory search, budget bar, prefix forget, `MemoryCurator` |
+| `07 Depot` | `#/depot/files` | `DepotShell` → `FilesView` | Agent VFS browser and portaled `FilePreviewModal` |
 
-**Legacy redirects.** `ROUTE_REDIRECTS` in `App.svelte` rewrites old hashes with `location.replace`, so the address bar, TopBar highlight, and history land on the canonical hash: `/files` → `/depot/files`, `/persona` → `/depot`, `/memory` → `/depot/memory`, `/skills` and `/connections/skills` → `/depot/skills`, `/metrics` → `/operations`, `/settings/models` → `/network/models`, `/webhooks` and `/connections/webhooks` → `/timetable/webhooks`, `/connections/rss` → `/timetable/rss`, `/connections` and `/connections/mcp` → `/interchanges`, `/connections/connectors` → `/interchanges/connectors`, `/connections/credentials` → `/interchanges/credentials`.
-
-**TopBar** highlights a tab when the current path equals its hash or sits beneath it; System Map also stays active on `#/line/*`. The Advisories tab carries red (needs operator) and yellow (untriaged friction) count badges. At 1180px and wider the bar keeps the brand, all seven tabs with route numbers, and the clock on one row; between 641px and 1179px the clock and route numbers drop; at 640px and below the tabs move to their own horizontally scrolling row.
+- **Legacy hash normalization:** `ROUTE_REDIRECTS` in `App.svelte` rewrites pre-consolidation hashes (`/files`, `/persona`, `/memory`, `/skills`, `/metrics`, `/settings/models`, `/webhooks`, `/connections`, `/connections/*`) via `window.location.replace` so bookmarks land on canonical hashes without polluting browser history.
+- **Cross-thread remount boundary:** `App.svelte` wraps `LineView` in `{#key lineRoute.threadId}` so navigating directly from `#/line/A` to `#/line/B` (via debugger cross-thread links, `AuxInvokeCard`, or `MemoryGraph`) tears down `A`'s subscriptions, streaming buffers, and pollers and mounts `B` cleanly.
+- **`TopBar` chrome:** Highlights the owning tab (keeping `01 System Map` active on `#/line/*`), polls `countAdvisories()` (`red` operator-action and `yellow` friction badges) and `getRollout()` (compact staged-rollout progress or halted banner) every 10s, and runs a 1s local-timezone clock.
 
 ---
 
@@ -171,171 +110,83 @@ The TopBar carries seven transit-themed tabs. Tabs that group several panels (Ti
 
 ### System Map
 
-Landing view. Split panel: left column (resizable, ~40% width) renders a `ThreadList` with search box and "+ New Line" button; right column renders a `MemoryGraph` keyed by the hovered thread.
+**Source:** `packages/web/src/client/views/SystemMap.svelte`, `packages/web/src/client/components/ThreadList.svelte`, `packages/web/src/client/components/MemoryGraph.svelte`, `packages/web/src/client/components/MemoryCurator.svelte`
 
-**Thread List:** Each thread is a `MetroCard` row with `LineBadge` (32px, deterministic color from `thread.color`), title (up to two lines), summary line (`--text-sm`, `--text-secondary`, single line with ellipsis), metadata row (relative timestamp, message count, model pill, `StatusChip`), and left accent border in the thread's line color. Sorted by last activity with a visual divider separating "active today" from older threads.
+Split landing workspace pairing the thread directory (`ThreadList`) with a bounded two-level memory schematic (`MemoryGraph` + `MemoryCurator`):
 
-**Memory Schematic (`MemoryGraph.svelte` + `MemoryCurator.svelte`):** Bounded two-level schematic (no pannable canvas) over `semantic_memory` and `memory_edges`:
-
-- **Macro level:** Pinned entries render in a **Pinned memories** panel showing the pinned budget (`meta`), while non-pinned entries group into **Memory clusters** joined by bundled cross-cluster links with a tier-mix legend in the section header. Hovering a thread on the System Map highlights the pinned entries and clusters it wrote; hovering a cluster highlights its cross-cluster links.
-- **Micro level:** Clicking a cluster or searching for an entry enters a 1–2 hop local neighborhood ego-graph around one entry, paired with the integrated `MemoryCurator` Markdown viewer and editor below (edit value, pin/unpin, retier, add/remove typed edges, prune by prefix, or navigate to the source thread).
-
-**Data source:** `GET /api/memory/graph` returns `{ nodes: Array<{ key, value, tier, source, sourceThreadTitle, lineIndex, modifiedAt }>, edges: Array<{ sourceKey, targetKey, relation, modifiedAt }> }`; `GET /api/memory/meta` supplies pinned budget metadata.
-
-**Responsive:** At narrow viewports (`<= 640px`), the macro layout reflows vertically; below 900px the Memory Schematic collapses to a toggle button in the `SectionHeader`.
+- **Cursor-paginated thread map:** `SystemMap` keeps `threadsById` as a `Map<string, ThreadListEntry>`, loading `PAGE_SIZE = 50` rows per cursor page (`listThreadsPage`, total count from `X-Total-Count`). A 15s poll refreshes page 1 with `mergeBatch(..., { prunePage1Window: true })`, pruning threads deleted from the newest window (`last_message_at` is monotonic) while preserving older pages loaded via pagination and skipping map rebuilds when the serialized page-1 signature is unchanged. Per-thread `active` state updates live via `thread:status` and reconciles on each poll from the server's synced `tasks.status = 'running'` check so remote-host runs never appear stuck idle.
+- **Macro/micro memory schematic:** Rather than an unbounded force canvas, `MemoryGraph` renders a macro view (pinned budget panel from `getMemoryMeta` + clustered non-pinned entries with bundled cross-cluster links; hovering a thread highlights memories it authored) and a micro view (1–2 hop ego-graph around a clicked/searched key paired with `MemoryCurator` for Markdown editing, pinning/retiering, canonical edge editing, and prefix pruning).
 
 ### LineView (Thread Detail)
 
-Per-thread conversation view. Vertical flex column with width constraint (`max-width: 800px`, centered).
+**Source:** `packages/web/src/client/views/LineView.svelte`, `packages/web/src/client/components/MessageList.svelte`, `packages/web/src/client/components/MessageBubble.svelte`, `packages/web/src/client/components/ContextDebugPanel.svelte`
 
-**Header:** Back button (`‹ Map`), thread title (full), `LineBadge`, `StatusChip`, debug toggle.
+Two-pane thread workspace: conversation stream and composer on the left, collapsible `Context` / `Debugger` inspector on the right.
 
-**Station-dot turn indicator:** Thin vertical line (2px) in thread's line color runs down left margin of message list, with 6px station dot at each turn boundary (user message → agent response = one turn). Latest turn's dot pulses (`badge-pulse` animation). During active thinking, dashed line animation extends below last station dot.
-
-**Message rendering:** Messages rendered by `MessageBubble` component via `{#each messages as msg}` loop. Role-based coloring with `MetroCard` as base:
-
-| Role | Left accent color | Background tint |
-|------|-------------------|-----------------|
-| User | `--line-7` (emerald) | `rgba(0, 172, 155, 0.1)` |
-| Assistant | Thread's line color | `rgba(line-color, 0.08)` |
-| Tool group | `--line-6` (Hanzomon purple), dashed | `rgba(143, 118, 214, 0.06)` |
-| Tool error | `--alert-disruption` | `rgba(255, 23, 68, 0.06)` |
-| System | No border | Transparent, centered, italic |
-
-**Interchange rail visualization:** When context debug shows cross-thread sources, horizontal branch lines extend from the vertical rail at message positions corresponding to turns with cross-thread context. Each branch is colored in the source thread's color and terminates in a station marker with the source thread's letter code. Branch lines appear only when `ContextDebugInfo.crossThreadSources` is present for the turn.
-
-**Yard execution panel (`YardExecutionPanel.svelte`):** Inline panel for Yard runs combining a live series-parallel SVG schematic (`layoutYardSchematic`, reflowing parallel branches vertically below 640px) with an expandable stage timeline and untruncated step inspector (`formatYardInspectorValue`). Clicking any node in the schematic focuses and expands its step in the inspector below, showing full arguments, prompts, results, timing, and direct `open line` links for `aux` threads.
-
-**MCP elicitation cards (`McpElicitationCard.svelte`):** Rendered inline in `MessageList` when an MCP server requests structured form input or an out-of-band URL action, letting the operator submit, decline, or cancel the request.
-
-**Input area:** File-attachment control (uploads via `POST /api/files/upload`, returns file ID as pending attachment; supports images, audio, and MP4/WebM/QuickTime/Ogg video up to 50 MB), `<textarea>`, emerald send button (`--line-7`). Same max-width as messages.
-
-**Data flow:** On mount, calls `api.getThread(threadId)`, `api.listMessages(threadId)`, `connectWebSocket()`, `subscribeToThread(threadId)`. Two polling timers: 5s poll on `api.listMessages` (belt-and-braces over WebSocket), 2s poll on `/api/threads/:id/status` to drive the active/idle/"thinking"/"using tool" indicator and Cancel button.
+- **Message grouping and rich blocks:** `MessageList` (`lib/message-grouping.ts`) groups consecutive tool calls/results into `ToolCallCard` disclosures, renders `user`/`assistant`/`alert`/`system`/`developer` rows via `MessageBubble` (parsing structured `developer` notifications into labelled ochre cards and collapsing consecutive images/videos from prompt blocks or `show`-tool `metadata` into `MediaGallery` / `MediaAudio`), and guards truncated `[{"type":...` payloads against dumping raw JSON.
+- **Streaming and live-card handoff:** `stream:chunk` events accumulate `streamingText`, `streamingReasoning` (`ReasoningBlock`), and `streamingToolInputs` (`StreamingToolCall`). When `yard:execution` or `aux:started` arrives for an in-flight call, `handOffStreamingToolInput` (`lib/streaming-handoff.ts`) removes that call's streaming argument preview immediately so `YardExecutionPanel` or `AuxInvokeCard` takes over ownership before the `tool_call` row persists at completion.
+- **Inline execution and MCP cards:**
+  - `YardExecutionPanel` renders a series-parallel SVG DAG (`layoutYardSchematic`, reflowing vertically below `640px`) linked to an untruncated step inspector with `open line` links to child `aux` threads; live `yard:execution` events reconcile against persisted messages (`reconcileYardExecutions`).
+  - `McpChallengeCard` lists pending HTTP MCP OAuth challenges (`GET /api/mcp-challenges`): on loopback binds (`canResolve: true`) it claims and opens the authorize URL; on non-loopback binds (such as a remote hub) it suppresses the browser button and shows `bound login --challenge <id>`.
+  - `McpElicitationCard` renders pending mid-call MCP server requests (`form` schema fields validated by `validateElicitationContent` or out-of-band `url` prompts) and posts `accept` / `decline` / `cancel` to `/api/mcp/elicitations/:id/respond`.
+- **Routing provenance and notices:** `LineView` fetches `/api/threads/:id/provenance` alongside `routing:models` display labels to drive `ThreadModelChip` (`via host / provider` suffix on failover or substitution), `RouteFailoverNotice`, `ModelSubstitutionNotice` (live via `llm:fallback` and durable on saved turns, with one-click retry of the original model), and the `rateLimitPark` quota-wait banner (`llm:rate_limit_parked` / `llm:rate_limit_park_cleared`). For hintless threads, `requestedModelForNextTurn` (`lib/model-hint.ts`) keeps a one-turn refusal substitute from hijacking subsequent turns.
+- **Send-time attachments and draft recovery:** Staged files (`pendingFiles`, validated via `validateAttachment` for images, audio, documents, and MP4/WebM/QuickTime/Ogg video) stay client-side until send. `handleSendMessage` uploads each via `client.uploadFile` before `client.sendMessage`; an upload failure or an asynchronous server `error` frame restores `lastSend` (text + staged files) into the composer.
+- **Right inspector (`Context` / `Debugger`):** `Context` displays thread metadata, attached `boundless` session host badges (`lib/session-badge.ts`), and clickable user-turn stops (`scrollRequest` with monotonic `nonce`). `Debugger` mounts `ContextDebugPanel`, which fetches `/api/threads/:id/context-debug` (refreshing on `context:debug` WS events while preserving older turn selections), visualizes warm/cold cache reasons, token/section breakdowns, and cross-thread interchange sources, and scrubs `turnRange` to dim non-selected turns in `MessageList`.
 
 ### Timetable
 
-Grouped under `TimetableShell` (`#/timetable`, `#/timetable/webhooks`, `#/timetable/rss`, `#/timetable/prechecks`) with a standard `SubNavStrip` above the shared **Signal Flow** schematic (`SignalFlow.svelte` + `lib/signal-flow.ts`). The Signal Flow schematic pairs a compact header bar (active driver / task / thread counts, live status pill, and semantic legend) with a 3-column directed graph (Event Sources → Pre-checks & Filters → Firing Lines), semantic status dots, clickable node chevrons, and pulsing SVG skeletons while the initial fetch is in flight. Each sub-view (`Timetable`, `WebhookView`, `RssFeedsView`, `ChecksView`) renders structured `LoadingState` skeletons on initial load without flashing zero counts.
+**Source:** `packages/web/src/client/views/TimetableShell.svelte`, `packages/web/src/client/components/SignalFlow.svelte`, `packages/web/src/client/views/Timetable.svelte`, `packages/web/src/client/views/WebhookView.svelte`, `packages/web/src/client/views/RssFeedsView.svelte`, `packages/web/src/client/views/ChecksView.svelte`
 
-**Tasks (`Timetable.svelte`):** Vertical layout with departure board strip (`DepartureBoard.svelte`) at top, status filter chips (`TicketTab` / `StatusChip`: Pending, Running, Failed, Cancelled), and expandable task rows.
+`TimetableShell` pairs `SubNavStrip` and the shared 3-column `SignalFlow` SVG schematic (`Event Sources → Pre-checks & Filters → Firing Lines`) above four embedded views:
 
-**Departure board strip:** Compact inset panel showing the next upcoming scheduled tasks with `LineBadge` (compact 20px), task name, countdown to next run (tabular figures `.tnum`), and status (`ON TIME | DELAYED | OVERDUE`).
-
-**Task list and row expansion:** Default sort by status weight (Running > Failed > Pending > Cancelled > Completed), secondary by `next_run` ascending, with a divider separating active and inactive tasks. Clicking a task row expands inline details: payload JSON, schedule, run count, consecutive failures, `--no-history` toggle, cancel action with inline confirmation, and a link to the associated thread.
-
-**Data source:** `GET /api/tasks` (optionally `?status=` filter), polled every 5s. Response enriched with `displayName`, `schedule`, `lastDurationMs`, `hostName`.
+- **`Timetable` (`#/timetable`):** `DepartureBoard` countdown strip for upcoming runs, status filter tabs, and status-weighted expandable task cards (`no_history` and `allow_fallback` toggles, task cancellation, associated thread links).
+- **`WebhookView` (`#/timetable/webhooks`):** CRUD, secret rotation (`SecretModal`), per-task prompt/model/`no_history` settings, cluster delivery URL enumeration (`listWebhookUrls`: hub, local, peer `sync_url`), and the cluster-wide `allow_unauthenticated` kill switch for `signature_format: "none"`.
+- **`RssFeedsView` (`#/timetable/rss`):** Poll-cadence, URL, prompt, model hint, and `no_history` management for `rss_feeds`.
+- **`ChecksView` (`#/timetable/prechecks`):** Shell-command pre-checks (`interval_seconds`, `timeout_seconds`, `trigger_mode`, pause/resume) and on-demand `runCheck` execution (dry-run vs live fire).
 
 ### Network
 
-Grouped under `NetworkShell` (`#/network` → `NetworkStatus`, `#/network/models` → `SettingsModelsView`).
+**Source:** `packages/web/src/client/views/NetworkShell.svelte`, `packages/web/src/client/views/NetworkStatus.svelte`, `packages/web/src/client/views/SettingsModelsView.svelte`
 
-**Topology (`NetworkStatus.svelte`):** Distributed cluster health view. Topology diagram at top (~150px tall), followed by host cards grid, then Sync Mesh `DataTable`.
-
-**Topology diagram (signature element):** Compact transit-line schematic. Hub node rendered as large "interchange" station (double circle) in center, spoke nodes on branches with their `LineBadge`. Connection lines colored by sync health: green (healthy), orange (degraded), red (unreachable), grey (no sync data). Static layout.
-
-**Host cards:** One card per host: header (`LineBadge` + host name + site id + HUB badge + `StatusChip`), key-value rows (Version, Last seen, Sync, Errors, Crypto, PSK peers), then a Capabilities block. Each capability kind (Models, MCP servers) is a `<details>` disclosure whose summary shows the entry count; lists with more than `CAPABILITY_EXPAND_LIMIT` (6) entries start collapsed so hosts with dozens of models don't stretch the grid. Model labels are grouped under their provider prefix (`groupByProvider` in `lib/network-capabilities.ts`) with a per-provider count. Red band ONLY for genuinely unreachable hosts.
-
-**Status semantics:** "Online" = last seen within reachability threshold. "Offline" = beyond threshold. Sync health is a separate field, not conflated with online status.
-
-**Sync Mesh table (`DataTable`):** Columns: Peer (host name), Sent (HLC timestamp), Received (HLC timestamp), Last Sync (relative time), PSK (on/off/unknown), Errors (count with color coding: 0 = green, >0 = orange/red).
-
-**Model routing (`SettingsModelsView.svelte`):** Searchable, filterable (`All` / `Roles` / `Attention`) logical-model directory beside a detail pane that renders the `RoutingRails` schematic (`RoutingRails.svelte` + `lib/routing-rails.ts`) scoped to the selected model above its route reordering, **Enabled** drain toggles, and refusal fallback policy controls. Switching to the **Roles** filter reveals the **Roles & aliases** editor inline in the detail pane. Below the workspace, a two-column footer pairs the **Cluster fallback list** with `OAuthProvidersPanel` (one grouped row per OAuth provider and host rather than per individual model backend). Controls reuse the standard `Select` and `TextInput` design-system components.
-
-**Data source:** `GET /api/status/network` polled every 10s, returns `{ hosts: Array<{ site_id, host_name, online_at, version, models, mcp_tools, ... }>, sync_state: Array<{ peer, sent_at, received_at, last_sync, errors }>, hub, local_site_id }`.
+- **`NetworkStatus` (`#/network`):** Renders `TopologyDiagram` (hub interchange and spoke branches colored by sync health), per-host cards (keeping online reachability distinct from sync error state, grouping advertised models by provider via `lib/network-capabilities.ts`, and collapsing capability disclosures above `CAPABILITY_EXPAND_LIMIT = 6`), and the Sync Mesh `DataTable` (HLC cursors, PSK status, error counts).
+- **`SettingsModelsView` (`#/network/models`):** Searchable logical-model list (`All` / `Roles` / `Attention` filters) paired with a detail pane showing the `RoutingRails` schematic, drag/button route ordering (`setRouteOrder`), route drain toggles (`drainRoute` / `undrainRoute`), refusal fallback policy controls (`setFallbackPolicy`), inline **Roles & aliases** editing (`default`/`heavy`/`fast`, custom role names, `model_aliases`, reasoning efforts), cluster fallback defaults, and `OAuthProvidersPanel` (device-code and PKCE browser logins scoped per `(provider, host)` via `/api/oauth/providers/*`).
 
 ### Interchanges
 
-Grouped under `InterchangesShell` (`#/interchanges` → `McpServersView`, `#/interchanges/connectors` → `ConnectorBindingsView`, `#/interchanges/credentials` → `CredentialsView`) with a standard `SubNavStrip` above the three-zone **Boundary & Vault** schematic (`BoundarySchematic.svelte`). The schematic pairs a compact header bar (zone/landmark counts, `XChaCha20-Poly1305` / `Vault locked` pill, status legend) with labeled directional conduits (`AUTH / TOKENS`, `SCOPED INJECT`, and the arcing `DIRECT MCP TOOL CALLS` bypass), semantic status dots (green active, amber attention/divergence, muted idle), and a third Execution Zones landmark for BMS-jailed MCP servers. Covers host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers (with per-tool switches and OAuth consent), platform connector bindings, and write-only replicated credential vault controls.
+**Source:** `packages/web/src/client/views/InterchangesShell.svelte`, `packages/web/src/client/components/BoundarySchematic.svelte`, `packages/web/src/client/views/McpServersView.svelte`, `packages/web/src/client/views/ConnectorBindingsView.svelte`, `packages/web/src/client/views/CredentialsView.svelte`
+
+`InterchangesShell` mounts `BoundarySchematic` — a three-zone diagram showing external MCP/platform upstreams, the `XChaCha20-Poly1305` credential vault (`AUTH / TOKENS` and `SCOPED INJECT` conduits vs `DIRECT MCP TOOL CALLS`), and execution zones including BMS-jailed unkernel MCP servers — above three sections:
+
+- **`McpServersView` (`#/interchanges`):** Unified inventory and controls across three server sources (`source: "local" | "cluster" | "bms"`): host-local `mcp.json` servers (with cross-host capability divergence warnings), cluster-registered remote HTTP servers (`/api/mcp/remote`, supporting `auto`, static `headers`, and `oauth` modes with secrets surfaced only as booleans), and BMS-jailed local MCP servers (`/api/mcp/bms`, installed from `bms_bash` via `bms-mcp install`, exposing guest command/cwd/network policy, host connection status, and registration removal). Includes per-tool call counts, cluster-wide per-tool enable/disable switches (`setMcpToolEnabled`), and OAuth challenge resolution.
+- **`ConnectorBindingsView` (`#/interchanges/connectors`):** Lists active `connector_handles` event subscriptions across platform MCP servers, edits backing task `model_hint`s, and detaches bindings.
+- **`CredentialsView` (`#/interchanges/credentials`):** Strictly write-only vault interface (`R-CS6`): `GET /api/credentials` returns `CredentialMetadata` and vault key status (`vault_ready`, `active_key_id`), never plaintext secrets; secret inputs clear on submit. Supports `secret`, `header_map`, `oauth_client`, and `oauth_bundle` kinds, `refresh_owner` host reassignment, vault key rotation (`rotateCredentialKey`), and retired key pruning (`pruneCredentialKeys`).
 
 ### Advisories
 
-Structured recommendation management view. Advisories listed with severity banding and dedup collapse.
+**Source:** `packages/web/src/client/views/AdvisoryView.svelte`
 
-**Severity bands:** Solid color bar across top of each advisory card (4px height):
-
-| Status | Band color | Card treatment |
-|--------|-----------|----------------|
-| Proposed | `--alert-warning` (orange) | Orange accent, full opacity |
-| Approved | `--status-active` (green) | Green accent |
-| Failed/escalated | `--alert-disruption` (red) | Red accent, subtle red glow (`box-shadow`) |
-| Dismissed/deferred | None | Muted opacity, visually recedes |
-| Applied | `--line-6` (Hanzomon purple) | Purple accent, completed feel |
-
-**Card content:** Source badge (`LineBadge` for originating task type or host), title (full width, no truncation), dedup collapse (multiple advisories with identical titles collapse into one card with count badge `×5` and expandable list showing individual sources), source attribution (human-readable: `from research-scan on polaris` instead of raw site ID), action buttons (small outline buttons: Approve, Dismiss, Defer, Apply).
-
-**List organization:** Grouped by resolution status. "Unresolved" (proposed, approved) always visible at top. "Resolved" (applied, dismissed, deferred) collapsible section with divider. Within each group, sorted by recency.
-
-**Data source:** `GET /api/advisories` (optionally `?status=` filter), polled every 10s.
+Triage list over `/api/advisories` (polled every 5s). Cards are accented by `advisorySeverity` (`red` → `--err` Service Advisory; `yellow` → `--warn` Friction), collapse duplicate titles, separate unresolved (`proposed`, `approved`) from collapsible resolved (`applied`, `dismissed`, `deferred`) entries, render detail/evidence bodies through `renderMarkdown` + `use:mermaid`, and require a non-empty provenance `note` before submitting `approve`, `dismiss`, `defer`, or `apply`.
 
 ### Operations
 
-Observability dashboard (`MetricsView.svelte`, `#/operations`). Single-scroll layout with three metric sections (Tokens, Relay, Context) stacking vertically below a shared `DateRangeBar`. Charts built on LayerCake (headless SVG).
+**Source:** `packages/web/src/client/views/MetricsView.svelte`, `packages/web/src/client/lib/metrics-store.ts`
 
-**Date range selector (`DateRangeBar.svelte`):** Preset buttons (24h/7d/30d/All) + custom date inputs. Range changes trigger re-fetch with 300ms debounce. Preset buttons switch range; custom date inputs allow arbitrary selection. Future end-date clamps to current time.
+Observability view backed by `MetricsStore` (`GET /api/metrics?from=<ISO>&to=<ISO>`). `DateRangeBar` switches presets (`24h` / `7d` / `30d` / `All`) or 300ms-debounced custom ranges; when `to` includes the present (`dateRangeIncludesNow()`), a 30s interval slides the window forward in place (`refreshing: true`, preserving rendered charts while fetching). Visualizations use `d3-scale` with `observeWidth` (`lib/responsive-svg.ts`) and `DataTable`s (sorting raw numeric/ISO fields prior to display formatting) across three sections:
 
-**Token usage section:** `MetroCard` row showing total tokens, total cost, turn count for selected range. Horizontal stacked bar chart (in/out per model, sorted descending by total). Cost timeline (area/line chart of cost over time, hourly buckets ≤48h, daily otherwise).
-
-**Relay performance section:** `MetroCard` row showing success rate (color-coded), relay RPC latency (avg + P95 over non-streaming kinds, excluding `stream_chunk`/`stream_end` flushes), expired count. Latency bar chart (avg + P95 per host over the same non-streaming samples, color-coded by health threshold). A per-kind `DataTable` (`relay.byKind`) lists cycles, samples, avg, P95, and failures for each `kind`, labelling streaming kinds as cumulative LLM generation time rather than relay latency. `DataTable` (50 most recent cycles, sortable columns, failure row accents).
-
-**Context assembly section:** `MetroCard` row showing cache hit rate, budget pressure count, avg truncation. Cache hit timeline (line chart of cache hit % over time). Compact sparklines (pressure frequency, context utilization trends).
-
-**Data source:** Single API endpoint `GET /api/metrics?from=<ISO>&to=<ISO>` returns `MetricsResponse { tokens: { byModel, timeline, totals }, relay: { byHost, recentCycles, totals }, context: { totals, timeline } }`. Response includes bucketing logic (hourly ≤48h, daily >48h). Polled every 30s when range includes "now".
-
-**Key metric definitions:**
-- **Cache hit rate:** Percentage of tokens served from prompt cache rather than re-processed. Formula: `cache_read / (cache_read + tokens_in)`. The dashboard displays the hit rate of the most recent turn in the range with `tokens_cache_read + tokens_in > 0` (not a window-averaged ratio), surfacing "is caching effective right now."
-- **Budget pressure:** Occurs when assembled context approaches model's max token limit, triggering truncation or enrichment reduction.
-- **Success rate:** `success_count / (success_count + failure_count + expired_count)` for relay cycles.
+- **Tokens and cost:** Headline totals summing all four token classes (`tokens_in + tokens_out + cache_read + cache_write`), `TokenBarChart` per model, `CostTimeline` (with per-model fallback spend share tooltips), and `providerRows` turn/cost share table.
+- **Relay performance (local node):** `relay_cycles` totals, `LatencyBarChart` per peer over non-streaming RPC kinds, `byKind` table separating cumulative streaming LLM generation durations (`stream_chunk`, `stream_end`) from RPC latency, and the 50 most recent cycles.
+- **Context assembly:** `last_cache_hit_rate` (taken from the most recent qualifying turn rather than window-averaged so current cache health is immediately visible), budget-pressure count, average truncated tokens, `CacheHitTimeline`, and `MiniMetricChart` sparklines.
 
 ### Depot
 
-Grouped under `DepotShell` (`#/depot` → `PersonaView`, `#/depot/skills` → `SkillsView`, `#/depot/memory` → `MemoryView`, `#/depot/files` → `FilesView`).
+**Source:** `packages/web/src/client/views/DepotShell.svelte`, `PersonaView.svelte`, `SkillsView.svelte`, `MemoryView.svelte`, `FilesView.svelte`, `components/FilePreviewModal.svelte`
 
-#### Persona (`PersonaView.svelte`)
+Persistent agent state views under `DepotShell`:
 
-Cluster-wide **Main-agent name** input and Markdown editor for the shared persona (`cluster_config`).
-
-#### Skills (`SkillsView.svelte`)
-
-Browser-based skill management interface covering both local skills and **MCP Skills** served by connected MCP servers.
-
-**Local skills list (`DataTable`):** Columns: Name, Description, Last Activated (relative time). Expandable row detail shows agent index visibility (`Visible` / `Hidden by operator`), `allowed_tools`, `compatibility`, `activation_count`, `content_hash`, rendered SKILL.md content, supporting files, and action buttons (**Edit**, **Show to agent** / **Hide from agent**, and **Delete** with inline confirmation). There is no retire/reactivate flow; deletion is the single removal path.
-
-**MCP Skills list:** Displays connected MCP-served skills (`<server>/<name>`, activation mode, activated state, description) with a per-skill **Show to agent** / **Hide from agent** toggle controlling whether the skill appears in the agent's skill index.
-
-**Create modal (`SkillCreateModal.svelte`):** Mode toggle: "Form" / "Upload". Form mode: name input (validated `/^[a-z0-9]+(-[a-z0-9]+)*$/`), description textarea, body editor (markdown), expandable Advanced section (`allowed_tools`, `compatibility`). Upload mode: file input accepts a single `.md` file or `.zip` archive.
-
-**Data sources:** `GET /api/skills` and `GET /api/mcp-skills` polled every 5s. `GET /api/skills/:id` fetches individual skill (metadata + content + file list). `POST /api/skills` creates (multipart or JSON body). `PUT /api/skills/:id/enabled` (or `setSkillEnabled(key, enabled)`) toggles index visibility for local and MCP skills. `DELETE /api/skills/:id` soft-deletes the skill row and its files and files an advisory for any task referencing it.
-
-**Content rendering:** SKILL.md rendered as formatted markdown using shared `renderMarkdown()` pipeline (Shiki syntax highlighting, DOMPurify sanitization, Mermaid action).
-
-#### Memory (`MemoryView.svelte`)
-
-Full curation interface with pinned-entry budget indicator, text/prefix/tier/namespace filters, entry creation, prefix bulk-forgetting, and the `MemoryCurator` detail editor.
-
-#### Files (`FilesView.svelte`)
-
-Browser-based file explorer with stable two-panel layout. Fixed-width tree sidebar (~260px, left) for hierarchical navigation, flexible content area (right) with breadcrumb navigation and flat directory listing. Type-aware file preview modal.
-
-**Tree sidebar (`TreeNode.svelte`):** Persistent hierarchical file tree with expand/collapse. Clicking a directory selects it, syncing content area and breadcrumbs. Gains "selected" visual state for active directory.
-
-**Content area (top to bottom):**
-- **Breadcrumbs (`Breadcrumbs.svelte`):** Clickable path segments from root to current directory. Clicking a segment navigates tree and listing to that folder.
-- **Directory listing (`DirectoryListing.svelte`):** Flat table of selected directory's contents. Columns: icon, name, size (human-readable), modified (relative time). Subdirectories first, then files, both sorted alphabetically. Clicking folder navigates into it; clicking file opens preview modal.
-
-**File preview modal (`FilePreviewModal.svelte`):** Fixed-position backdrop overlay with centered content panel. Header: filename, download button, close button. Body renders content by type:
-
-| Category | Extensions | Rendering |
-|----------|-----------|-----------|
-| Code | `.ts`, `.js`, `.py`, `.sql`, `.bash`, `.json`, `.yaml`, `.html`, `.css` | Shiki syntax highlighting (Tokyo Night theme) |
-| Markdown | `.md` | `renderMarkdown()` (marked + Shiki + DOMPurify) |
-| Image | `.png`, `.jpg`, `.gif`, `.svg`, `.webp` | `<img>` with `object-fit: contain`, base64 decoded to blob URL |
-| Plain text | `.txt`, `.log`, `.env`, `.csv`, other text | `<pre>` with IBM Plex Mono |
-| Binary fallback | Any `is_binary = 1` non-image | Metadata + download button, no preview |
-
-Modal closes via close button, Escape key, or backdrop click. Focus trap active (`role="dialog"`, `aria-modal="true"`).
-
-**Data flow:** `FilesView.svelte` holds state in Svelte 5 runes: `$state` for `files`, `selectedPath`, `selectedFile`, `expandedPaths`; `$derived` for `fileTree`, `currentDirectoryContents`, `breadcrumbSegments`. Content area reacts to `selectedPath` changes. Modal opens when `selectedFile` is set, fetches full content via `GET /api/files/*`, renders by type, revokes blob URLs on close.
-
-**Real-time updates:** Existing `file_update` WebSocket event triggers full file list reload. If modal is open, previewed file's `modified_at` is compared to detect changes and re-fetch content.
+- **`PersonaView` (`#/depot`):** Edits the cluster-wide main-agent display name (`/api/agent-name`) and shared persona Markdown (`/api/persona`) with optimistic concurrency (`expected_modified_at`, rejecting stale writes with HTTP `409`).
+- **`SkillsView` (`#/depot/skills`):** Manages local skills (`/api/skills`) and SEP-2640 MCP-served skills (`/api/skills/mcp`). Supports form creation and `.md`/`.zip` upload (`SkillCreateModal`), inline editing (`SkillEditModal`), per-skill agent-index visibility toggles (`setSkillEnabled(key, enabled)` for both local names and `<server>/<name>` keys), and unified soft-deletion (`deleteSkill`, which also files advisories for referencing tasks).
+- **`MemoryView` (`#/depot/memory`):** Full-table browser over `/api/memory/entries` and `/api/memory/meta` with namespace (`agent`), tier, prefix, and text filters, pinned-cap progress, bulk prefix forget, and `MemoryCurator`.
+- **`FilesView` (`#/depot/files`):** Two-column explorer over the synced `files` VFS (`TreeNode` directory sidebar + inline breadcrumbs and sorted directory table), reloading automatically on `file:updated` WebSocket events. Clicking a file opens `FilePreviewModal`: code renders via `highlightCode`, Markdown via `renderMarkdown` + `use:mermaid`, images decode to revoked `Blob` URLs (handling both `is_binary = 0` raw XML SVGs and `is_binary = 1` base64 bitmaps), plain text renders in `<pre>`, and other binaries fall back to `/api/files/download`.
 
 ---
 
@@ -343,55 +194,76 @@ Modal closes via close button, Escape key, or backdrop click. Focus trap active 
 
 ### Markdown Rendering
 
-Client-side markdown rendering pipeline for `assistant` and `user` messages (other roles remain plain text). Implemented in `lib/markdown.ts`, consumed by `MessageBubble.svelte`.
+**Source:** `packages/web/src/client/lib/markdown.ts`, `packages/web/src/client/lib/syntax-highlighter.ts`, `packages/web/src/client/lib/mermaid.ts`
 
-**Pipeline:**
-1. Split input on `<thinking>...</thinking>` blocks (regex `/<thinking>([\s\S]*?)<\/thinking>/gi`)
-2. For each text segment: `marked.parse(text)` → HTML
-3. For each thinking segment: `<details class="thinking-block"><summary>Thinking...</summary>marked.parse(innerText)</details>`
-4. Join all segment HTML
-5. `DOMPurify.sanitize(combined, { ADD_ATTR: ['style'], ADD_TAGS: ['details', 'summary'] })`
-6. Safe HTML string → Svelte `{@html}`
+`renderMarkdown(content)` converts untrusted Markdown (used in `MessageBubble`, `SkillsView`, `AdvisoryView`, `MemoryCurator`, and `FilePreviewModal`) into sanitized HTML for Svelte `{@html}`:
 
-**Syntax highlighting:** Shiki highlighter (Tokyo Night theme) configured with `markedHighlight` extension. Lazy singleton — `createHighlighter()` called once on first use, cached at module level. Preloaded languages: javascript, typescript, sql, python, bash, json, yaml, html, css, plaintext.
-
-**Styling:** `:global(.md-content ...)` selectors in `MessageBubble.svelte`. Headings scaled down (h1: 1.25rem, h2: 1.1rem, h3: 1rem). Tables wrapped in `.table-wrap { overflow-x: auto }`. Inline code: IBM Plex Mono, `var(--bg-2)` background, 3px border-radius. Thinking blocks: left border in `var(--line-6)` (Hanzomon purple, 0.75 opacity), `<summary>` in `var(--text-secondary)`.
-
-**Security:** DOMPurify strips `<script>`, event handlers, `javascript:` URLs. Shiki's inline `style="color:..."` attributes preserved via `ADD_ATTR: ['style']`. `<details>`/`<summary>` tags preserved via `ADD_TAGS`.
+1. `splitOnThinkingBlocks` extracts `<thinking>...</thinking>` spans so each renders inside `<details class="thinking-block"><summary>Thinking...</summary>...</details>`.
+2. `markedInstance` (`Marked` + `markedHighlight`) highlights fenced code blocks asynchronously through the lazy browser Shiki singleton (`getHighlighter()` in `lib/syntax-highlighter.ts`, Tokyo Night theme, language list from `@bound/shared/syntax`, unknown tags normalized to `plaintext`) and wraps `<table>` elements in `<div class="table-wrap">` for horizontal scrolling.
+3. Fenced `mermaid` blocks bypass Shiki and emit `<pre class="mermaid">` with HTML-escaped source text.
+4. `DOMPurify.sanitize` strips scripts, event handlers, and unsafe URLs while preserving `ADD_ATTR: ["style"]` (Shiki token colors) and `ADD_TAGS: ["details", "summary"]`.
+5. Containers attach `use:mermaid={renderedHtml}` (`lib/mermaid.ts`), which dynamically imports `mermaid` on first diagram (`securityLevel: "strict"`, so Mermaid sanitizes its own SVG and disables script/click bindings) and renders each unprocessed `pre.mermaid:not([data-processed])` in place. Syntax errors leave the raw source visible with `.mermaid-error` and a diagnostic `title` tooltip.
 
 ### MCP Apps Integration
 
-The web UI acts as an [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) **renderer** (not provider) for servers the agent already connects to. When an MCP server in `mcp.json` advertises the `io.modelcontextprotocol/ui` capability and binds UI resources to its tools, those tool results render as interactive apps inline in the conversation. The agent calls tools server-side as normal — the browser is purely a renderer, never a second tool provider. Renderer and sourcing live entirely in the web router (`:3001`), never touching the sync router.
+**Source:** `packages/web/src/server/routes/mcp-apps.ts`, `packages/agent/src/mcp-app-stdio-bridge.ts`, `packages/web/src/client/lib/mcp-apps-bootstrap.ts`, `lib/mcp-app-host.ts`, `lib/mcp-app-store.ts`, `lib/mcp-app-frame.ts`, `lib/mcp-app-bridge.ts`, `components/McpAppPanel.svelte`
 
-**Config and discovery:** App-bearing servers discovered by joining `mcp.json` (agent's server-side connections) against synced **capability inventory** (`hosts.mcp_capabilities`, captured at connect time, records each server's `serverInfo` and per-tool `ui://` resource bindings). `GET /api/mcp-apps` (`routes/mcp-apps.ts`) returns the browser-reachable subset (`http` transport) as same-origin `proxyPath`s plus each server's UI-bearing `tools`; the real upstream `url` and auth `headers` stay server-side and are injected by the proxy. `stdio` servers excluded (browser cannot reach).
+The web UI is a pure [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) **renderer**, never a tool provider. The agent connects to MCP servers and executes tool calls server-side; the browser never registers MCP tools on `BoundClient` (which would duplicate the tool surface and strand calls when no browser tab is open, [invariant #21](../invariants.md#21-client-tools-relay-to-the-session-host-affinity-is-an-optimization)). Only the browser client advertises `capabilities.extensions["io.modelcontextprotocol/ui"]` at `initialize` (`MCP_APPS_HOST_CAPABILITIES`); the agent-side MCP bridge omits it so servers do not emit UI-only payloads to non-visual loops. All browser MCP App routes live on the web server (`:3001`), never on the sync server (`:3000`).
 
-**Bootstrap (`lib/mcp-apps-bootstrap.ts`, run once from `App.svelte`'s `onMount`):** Fetch app-bearing server list, `connectToMcpServer` to each through same-origin proxy (Streamable HTTP), `listTools`. Connection exists so renderer can read server's `ui://` app resources and route an app's `AppBridge.callServerTool` callbacks back to server — does NOT register tools on `BoundClient`. Per-server connect failures logged and skipped. Populated `McpAppHost` exposed via `mcpAppHost` store.
+#### Discovery and Location-Transparent Proxy (`/api/mcp-apps`)
 
-**Render trigger (`lib/mcp-app-store.ts`, `components/McpAppPanel.svelte`):** Renderer watches conversation message stream for tool results on tools the capability inventory flags as UI-bearing; match registers `McpAppInstance` (keyed by tool call id) in `mcpAppInstances` store, and `LineView` renders `McpAppPanel` for it.
+`GET /api/mcp-apps` (`routes/mcp-apps.ts`) joins synced tool→`uiResourceUri` bindings from `hosts.mcp_capabilities` against this host's live MCP config (`http`, `stdio`, and `bms`) and peer ownership from `hosts.mcp_servers`. Server identity is `(site_id, name)`; when both the local host and a peer configure the same server name, local ownership wins and suppresses duplicate peer entries. Every entry returns `{ name, transport: "http", proxyPath: "/api/mcp-apps/proxy/:site/:name", tools }`, keeping upstream URLs and credentials server-side.
 
-**Sandbox (`lib/mcp-app-frame.ts`, `lib/mcp-app-bridge.ts`, `components/McpAppPanel.svelte`):** Each app renders in single iframe sandboxed to **opaque origin** (`sandbox="allow-scripts allow-forms"`, no `allow-same-origin`), with app HTML delivered via `srcdoc`. Requested CSP applied via injected `<meta http-equiv>` tag. Host↔app channel is MCP Apps `postMessage` protocol (ext-apps `PostMessageTransport` validates window identity via `event.source`, works against opaque origin). Trade-off: opaque-origin apps cannot use `localStorage`/`sessionStorage`.
+`ALL /api/mcp-apps/proxy/:site/:name` validates that `(site, name)` resolves to a known server before touching the network or relay, then serves the browser's Streamable HTTP requests across three execution paths:
+
+- **Local `http` (`:site === localSiteId`, LEG A):** Fetches the configured upstream URL directly, stripping hop-by-hop and upstream CORS headers. Injects configured static headers or refreshes/attaches the host's OAuth `Bearer` token via `getAccessTokenForServer`: explicit `auth: { type: "oauth" }` (without static `headers`) returns `401` with `challenge_id` on any missing or failed token lookup (`503` if unwired) without fetching upstream, whereas unconfigured/auto-discovery servers (`!server.auth && !server.headers`) attach `Bearer` when a grant exists, proxy unauthenticated on `no_bundle` or `not_oauth`, and return `401` with `challenge_id` on `lost_grant` or other token errors.
+- **Local `stdio` and `bms` (`:site === localSiteId`, LEG A via `createStdioMcpAppProxy`):** Because OS `stdio` servers and `bms` unkernel-jailed servers have no HTTP URL, `packages/agent/src/mcp-app-stdio-bridge.ts` terminates stateless `POST` JSON-RPC requests against the host's supervised `MCPClient` (`GET` and `DELETE` return `405`, which the MCP SDK Streamable HTTP transport treats as request/response-only). Only `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, and `resources/read` are served (everything else returns JSON-RPC `-32601`, blocking browser access to sampling, completions, or subscriptions), and both `allow_tools` and operator per-tool disable switches are enforced on listing and calls.
+- **Peer-owned servers (`:site !== localSiteId`, LEG B):** Relays the request over `durable_work` (`kind: "mcp_app_proxy"`) to the owning host, forwarding only the body and an allowlisted MCP header set (`accept`, `content-type`, `mcp-session-id`, `mcp-protocol-version`, `last-event-id` — never cookies or `Authorization`). The owning host serves the call through its own HTTP edge (attaching its own token without moving credentials across hosts, `R-MO24` / `R-MO27b`) or its own `createStdioMcpAppProxy` handler, so `http`, `stdio`, and `bms` apps render from any host in the cluster.
+
+#### Bootstrap and Instance Reconstruction
+
+- **Idle bootstrap (`lib/mcp-apps-bootstrap.ts`):** `App.svelte` schedules a dynamic `import("./lib/mcp-apps-bootstrap")` via `requestIdleCallback` (`2000ms` timeout, `setTimeout` fallback) after first paint. `initMcpApps()` (idempotent) connects an SDK `Client` to each server's `proxyPath`, filters `isToolVisibilityAppOnly` widget-only tools out of model-facing `McpAppHost` maps (apps still invoke them directly through `AppBridge` over the SDK `Client`), and publishes the connected `McpAppHost` to the `mcpAppHost` store.
+- **Authoritative reload and live trigger (`lib/mcp-app-store.ts`):** At tool dispatch, the agent stamps `messages.metadata.mcp_app` (`{ server, tool, uiResourceUri, input }`) onto UI-bearing `tool_result` rows. `LineView` runs `reconstructInstancesFromMessages` idempotently whenever `mcpAppHost` connects, initial messages load, polls complete, or `message:created` arrives. Keying off `metadata.mcp_app` (and stripping the dispatch layer's `[duration: N.NNNs]` footer via `stripToolDuration` before wrapping flattened JSON/text results) ensures apps mount identically across reloads and regardless of whether the tool ran via web subcommand dispatch, `boundless`, or direct tool call.
+
+#### Single-Iframe Opaque-Origin Sandbox and `AppBridge`
+
+- **Single-origin isolation (`lib/mcp-app-frame.ts`, `lib/mcp-app-bridge.ts`):** Because Bound serves the UI from a single origin (`:3001`), a separate sandbox-proxy iframe would add a hop without adding origin isolation. `McpAppPanel` renders each app directly in one `<iframe sandbox="allow-scripts allow-forms">` (omitting `allow-same-origin` so the frame runs in a `null`/opaque origin isolated from `:3001` DOM, cookies, and storage) loaded via `srcdoc`.
+- **Injected head shims (`buildAppFrameSrcdoc`):** Before app scripts execute, `srcdoc` head injection installs: (1) when `resource.csp` (`_meta.ui.csp`) is present, a `<meta http-equiv="Content-Security-Policy">` built from sanitized domain lists (`sanitizeCspDomains`; omitted when `csp` is `undefined`), and unconditionally (2) `POST_MESSAGE_SHIM` normalizing `targetOrigin === "null"` to `"*"` while `PostMessageTransport` validates `event.source` plus (3) `STORAGE_SHIM` shadowing `window.localStorage` and `window.sessionStorage` with an ephemeral per-render in-memory object so state-persistence libraries do not crash with `SecurityError`.
+- **Host styling, sizing, and multi-turn callbacks (`McpAppPanel.svelte`):**
+  - `mountApp` attaches `sandbox` and `allow` (`frameAllowAttribute`) and starts `PostMessageTransport` *before* assigning `iframe.srcdoc` so the app's load-time `ui/initialize` is never missed, strips Svelte reactive proxies via `$state.snapshot(instance.input)` to avoid `DataCloneError`, and publishes Bound's CSS custom properties through `HOST_STYLE_VAR_MAP`.
+  - Inline frames cap width to `640px` and height to `INLINE_MAX_VH` (`60%` of `window.innerHeight`) so container-width feedback loops cannot grow runaway iframes; `prefersBorder === false` switches `.mcp-app` to chromeless mode; and `canFullscreen` gates the header Fullscreen button on `appSupportsFullscreen(appBridge.getAppCapabilities())`, using `panelEl.requestFullscreen()` (top-layer promotion without moving the iframe in the DOM, preserving canvas state).
+  - Outbound app messages split by MCP Apps intent: `ui/message` (`onMessage`) calls `client.sendMessage` (`[<server> app] ...`) to run a turn immediately, whereas `ui/update-model-context` (`onContextUpdate`) calls `client.stageContext` so context updates wait silently for the next user turn.
 
 ---
 
-## Data Fetching and State
+## Design System
 
-**Polling:** All views use 5-second `setInterval` for data refresh (10s for Network Status, 30s for Metrics), matching the belt-and-braces pattern established across the codebase. Cleanup in `onDestroy`.
+**Source:** `packages/web/src/client/App.svelte`, `packages/web/src/client/lib/metro-lines.ts`, `packages/web/src/client/lib/responsive-svg.ts`, `packages/web/src/client/components/`
 
-**WebSocket:** Shared `WebSocket` connection at `/ws` (managed by `lib/websocket.ts`). `wsEvents` writable store appends incoming frames (`WebSocketMessage[]`). Components subscribe via `connectWebSocket()` + `subscribeToThread(threadId)`. Connection lifecycle: `open` re-sends subscriptions, `message` parses and appends to `wsEvents`, `close` clears `ws` reference. No automatic reconnection (reconnects on next `connectWebSocket()` call).
+### Tokens and Line Palette
 
-**Server-push event types:**
+`App.svelte` defines the design tokens once on `:global(:root)` (`color-scheme: light`):
 
-| Event bus event | WS frame type | Routing | Payload |
-|----------------|---------------|---------|---------|
-| `message:created` | `"message:created"` | Thread subscribers | Full message object |
-| `message:broadcast` | `"message:created"` | Thread subscribers | Re-emitted assistant responses |
-| `task:completed` | `"task_update"` | All clients | `{ taskId, status: "completed" }` |
-| `file:changed` | `"file_update"` | All clients | `{ path, operation }` |
-| `alert:created` | `"alert"` | Thread subscribers | Full alert message object |
-| `context:debug` | `"context:debug"` | Thread subscribers | `{ turn_id, debug }` |
+- **Signage paper and ink surfaces:** Three matte paper steps (`--paper`, `--paper-2`, `--paper-3`), four ink steps (`--ink` through `--ink-4`), hairlines (`--rule`, `--rule-soft`, `--rule-faint`), one vermilion signal accent (`--accent`, `--accent-2`, `--accent-wash`), ochre notification wash (`--notify`, `--notify-wash`), and semantic state tokens (`--ok`, `--warn`, `--err`, `--idle`, aliased to `--status-*` and `--alert-*`). Legacy `--bg-*` and `--text-*` variables alias onto the paper/ink ramp so older components stay visually coherent.
+- **Line identity palette (`lib/metro-lines.ts`):** `threads.color` (`0–9`) indexes the 10 Tokyo Metro lines (`G` Ginza, `M` Marunouchi, `H` Hibiya, `T` Tozai, `C` Chiyoda, `Y` Yurakucho, `Z` Hanzomon, `N` Namboku, `F` Fukutoshin, `E` Oedo), exposed as `--line-0`..`--line-9` and `--line-G`..`--line-E`. Line colors are restricted to `LineBadge`, station dots, chart series, and thin accent rules — never full surface fills or glows.
 
-**State management:** Svelte 5 runes (`$state`, `$derived`, `$effect`) for component-local state, paired with a lightweight stale-while-revalidate client cache (`lib/swr-cache.ts`, default 15s freshness window + in-flight request deduplication) and resolved lazy-view caching in `App.svelte`. Revisiting a tab hydrates synchronously from `peekCache()` with no skeleton flash and skips redundant fetches while fresh; mutations and background polls pass `{ force: true }` to revalidate. Shared event/selection stores: `wsEvents` and `modelStore` (selected model ID).
+### Typography and Monospace Rules
 
-**API client (`lib/api.ts`):** Singleton `api` object wrapping `fetch` calls with typed response parsing. Internal helper `fetchJson<T>(url, options?)` throws `Error` from `response.json().error` if not OK, otherwise returns parsed body as `T`. Methods: `listThreads`, `createThread`, `getThread`, `getTask`, `listMessages`, `sendMessage`, `getContextDebug`, `getMemoryGraph`, etc.
+Font families live exclusively on `:root` tokens (`--font-body` and `--font-display` Space Grotesk, `--font-header` Helvetica Neue, `--font-mono` JetBrains Mono, `--font-serif` Fraunces); components never hardcode font names.
 
-**Error handling:** All routes return errors as `{ error: string, details?: unknown }` with appropriate HTTP status codes. UI displays error states with descriptive messages (not blank pages).
+Use `--font-mono` (or `:global(.mono)`) **only** for literal machine text the operator may copy, diff, or read character-by-character:
+
+- Code, shell commands, Yard programs, tool inputs/outputs, and raw file text
+- Identifiers: site/thread/task/advisory IDs, `RouteId`s, model/provider IDs, MCP server/tool names, file paths, crypto suite identifiers, and build versions
+- Opaque values: hashes, HLC timestamps, and raw JSON
+
+Keep all UI chrome and prose in `--font-body` — including uppercase tracked `.kicker` headers, table headers, badges (`HUB`, `Latest`), status pills (`ONLINE`, `DEGRADED`, `warm`/`cold`), host names, thread titles, and counts/durations. When numeric columns or live clocks need fixed-width alignment without switching to monospace, apply `:global(.tnum)` (`font-variant-numeric: tabular-nums`). When a label pairs with a machine value, keep the label in `--font-body` and apply `.mono` only to the value.
+
+### Layout, SVG, and Modal Constraints
+
+- **1:1 pixel SVG charts (`lib/responsive-svg.ts`):** Chart components (`CostTimeline`, `CacheHitTimeline`, `TokenBarChart`, `LatencyBarChart`, `MiniMetricChart`, `ContextSparkline`) attach `use:observeWidth` (`ResizeObserver`) to measure container pixel width and render their SVG `viewBox` 1:1 with CSS pixels rather than stretching a fixed `viewBox` via `width="100%"`, preventing stretched or clipped axis labels across viewport widths.
+- **Modal portaling and accessibility:** `Page.svelte` establishes `position: relative; z-index: 2` below `TopBar` (`z-index: 10`). Full-viewport modals (`FilePreviewModal`, `SecretModal`, `SkillCreateModal`, `SkillEditModal`) portal onto `#app` to escape `Page`'s stacking context while remaining inside Svelte's root, trap `Tab`/`Escape` focus (`role="dialog"`, `aria-modal="true"`), and disable view/loading animations under `@media (prefers-reduced-motion: reduce)`.
+- **Responsive breakpoints:**
+  - `<= 1179px`: `TopBar` drops the clock and two-digit route numbers so all seven tabs stay on one row.
+  - `< 900px`: `SystemMap` collapses the memory schematic behind a header toggle.
+  - `<= 640px`: `TopBar` wraps tabs into a horizontally scrolling strip; `InterchangesShell`, `FilesView`, `SystemMap` macro clusters, and `YardExecutionPanel` parallel branches stack vertically and share native scroll containers without horizontal page overflow.

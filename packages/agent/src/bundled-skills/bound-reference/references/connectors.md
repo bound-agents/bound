@@ -1,127 +1,66 @@
-# Connectors Reference
+# Connectors and Event Wakeups Reference
 
-A **platform connector** is how bound talks to an outside event source — Discord
-is the one shipped today, but the mechanism is general. Connectors are *in-process
-MCP servers*: bound runs them inside its own process and reaches their tools the
-same way it reaches any MCP server. What makes them connectors rather than plain
-MCP servers is that they emit **events** you can subscribe to, and those
-subscriptions wake bound tasks.
+Bound wakes event-driven tasks through two paths:
 
-If you are reading this because an event woke you and you are not sure where the
-message came from or what you are allowed to do with it, the short version is at
-the bottom under "When an event wakes you."
+1. **MCP event subscriptions (`connector` tool + `connector_handles`)** — in-process platform connectors (**Discord** and **Telegram** ship in `@bound/platforms`) and external MCP servers (`mcp` config or cluster-registered) that advertise the `io.modelcontextprotocol/events` extension.
+2. **Operator-registered passive intakes (`webhooks`, `rss_feeds`, `checks`)** — inbound HTTP webhooks, polled RSS/Atom feeds, and scheduled zero-LLM sandbox pre-checks.
+
+All four write passive intake rows into `durable_work`, emit `connector:event`, and deliver their payloads into the bound task's synthetic wakeup `tool_result`.
 
 ## The `connector` tool
 
-One native tool drives the whole subsystem. It dispatches on an `action`:
+Registered as a `kind: "platform"` tool on threads when platform tooling is wired:
 
-- **`list`** — discover connector servers across the cluster. No other args.
-- **`channels`** — list the events a server emits, annotated with any
-  subscriptions already bound to them. Requires `server_name`.
-- **`attach`** — subscribe to an event stream. Requires `server_name`,
-  `event_name`, and `event_args` (the subscription filter, e.g.
-  `{ channel_id: "123" }`).
-- **`detach`** — unsubscribe. Requires `handle_id`.
+- **`list`** — lists connected platform connectors across the cluster (`hosts.platforms`) and external MCP servers on local or fresh remote hosts that advertise `io.modelcontextprotocol/events`.
+- **`channels`** — fetches all pages of `events/list` for `server_name` and annotates each event descriptor with its active `bindings` from `connector_handles` (`id`, `event_args`, `delivery_mode`, `task_id`, `created_at`).
+- **`attach`** — subscribes to `(server_name, event_name, event_args)` with optional `delivery_mode` (`"push"` | `"poll"`, defaulting to `"push"` when offered by the event).
+- **`detach`** — unsubscribes `handle_id`, soft-deleting the `connector_handles` row and its backing `tasks` row and stopping the active stream or poller (the conversation thread is preserved).
 
-`list` and `channels` are read-only discovery; `attach` and `detach` mutate
-subscriptions.
-
-## Connector handles
-
-A subscription is a row in the `connector_handles` table (synced, LWW). The
-handle's id is **derived deterministically** from `(server_name, event_name,
-event_args)`, which is what makes `attach` idempotent — attaching the same
-triple twice returns an "already exists" error rather than creating a duplicate.
-Query the table directly when you want to see live subscriptions:
+Handle IDs are derived deterministically from `(server_name, event_name, event_args)`, so re-attaching an existing live triple returns `"subscription already exists"` rather than duplicating it. Inspect live subscriptions directly with `query`:
 
 ```sql
-SELECT id, server_name, event_name, event_args, delivery_mode, task_id
+SELECT id, server_name, event_name, event_args, delivery_mode, cursor, task_id
 FROM connector_handles WHERE deleted = 0;
 ```
 
-## What `attach` actually does
+## What `attach` creates
 
-A single `attach` call performs four writes, in order:
+A successful `attach` performs four steps:
 
-1. Creates a **thread** (`interface = "platform"`, titled `server:event`) to hold
-   that subscription's conversation, with history retention on.
-2. Creates an **event task** (`type = "event"`, `trigger_spec =
-   connector:event:<handleId>`) linked to that thread. The per-handle
-   `trigger_spec` is the routing key: only *this* task wakes when *this* handle
-   delivers.
-3. Creates the **connector handle** linking server, event, args, and the task.
-4. **Activates** the subscription on the platform leader (see below). If the
-   current host is the leader, activation happens immediately; otherwise the
-   handle syncs to the leader via the change log and a `connector:handle_synced`
-   event activates it there.
+1. Inserts a **`threads`** row (`interface = "platform"`, `title = "<server>:<event>"`, history enabled).
+2. Inserts a **`tasks`** row (`type = "event"`, `trigger_spec = "connector:event:<handleId>"`, `no_history = 0`) bound to that thread.
+3. Inserts the **`connector_handles`** row linking `(server_name, event_name, event_args, delivery_mode)` to `task_id`.
+4. **Activates** the subscription on the server's leader host. When the attaching host holds a local client for `server_name`, activation runs immediately and a permanent rejection (`InvalidParams`, `NotFound`, `Forbidden`, `Unsupported`) soft-deletes the new handle, task, and thread before returning an error. When attached from a non-leader host, the row replicates via `change_log` and `connector:handle_synced` activates it on the leader (rolling back handle and task there if rejected).
 
-So one `attach` gives you a dedicated thread + a dedicated task + a handle, all
-wired so deliveries on that stream land as wakeups on that one task.
+While a `connector_handles` row is live, `cancel` refuses its task and `archive` refuses its thread; call `connector` with `action="detach"` first.
 
-## Tool scoping — two branches
+## Tool and instruction scoping
 
-Whether you can see a connector's *write* tools depends on how you were spawned:
+Platform tool visibility (`resolvePlatformToolsForThread`) branches on whether the current thread is bound to a live connector handle (`thread → event task → connector_handles`):
 
-- **Event-task threads** (the ones `attach` creates) get the **scoped tool set**
-  for their bound server, resolved via `getToolsForThread(threadId)`. A thread
-  genuinely operating a Discord subscription gets Discord's send/react/etc.
-  tools.
-- **Every other thread** gets only the **read-only** platform tools (those whose
-  MCP annotations mark `readOnlyHint === true`) plus the `connector` tool itself.
+- **Event-bound threads** receive the bound server's full tool set (including write tools such as `discord_send_message` or Telegram send tools) **plus** the `connector` tool. Remote platform tools discovered from fresh peers (`discoverRemoteTools`) relay `tools/call` over `durable_work`, so write tools work regardless of which host runs the loop.
+- **All other threads** receive only read-only platform tools (`annotations.readOnlyHint === true`) plus `connector`. If you need to send a message on a platform from an unbound thread, either `notify` the event-bound thread that owns that channel or use a bound task rather than guessing write tool names.
 
-This is why a general chat thread can `list`/`channels`/`attach` but does not
-carry, say, `discord_send_message`: it is not bound to that event stream. If you
-find yourself wanting a connector write tool you do not have, check whether you
-are actually the event-bound thread for that stream — usually you are not, and
-the right move is to route through the thread that is.
+Connectors can also publish server-level `instructions` (for example, platform markdown dialects and message-length limits). `getInstructionsForThread` injects those instructions only into threads bound to that connector when the server is registered on the loop host; treat them as authoritative for platform formatting and rate/size limits.
 
-## Connector-authored instructions
+## Leader election and intake recovery
 
-bound makes **no claims** about what a connector's tools do or how to use them.
-Instead, a connector can carry its own orientation prose in the MCP server-level
-`instructions` field, and bound surfaces that text verbatim to threads bound to
-that connector. (Discord, for example, declares its markdown dialect and the
-2000-character message limit this way.)
+Active event streams and pollers for a platform run on a single host elected through `cluster_config['platform_leader:<platform>']` (and `mcp-events:<name>` for external MCP event servers). Standby hosts poll the leader's `hosts.modified_at` heartbeat and claim leadership once it exceeds `failover_threshold_ms`; an active leader watches its seat and disconnects if replaced while asleep.
 
-Two consequences worth internalizing:
+Accepted connector events land in host-local `durable_work` as `connector_intake` rows (7-day TTL) before `connector:event:<handleId>` fires, and cursors persist to `connector_handles.cursor`. Every host reconciles its own stale (> 15 min) unclaimed intake rows regardless of current leadership, re-emitting live bindings locally and dead-lettering orphaned ones (recoverable via `workspool` in `bms_bash`).
 
-- If you are an event-bound thread, **read the connector instructions in your
-  context** — they are the connector's own guidance, not bound's, and they are
-  the authoritative word on that platform's quirks.
-- The instructions are scoped to event-bound threads only. A general thread with
-  incidental read-only tools gets none; its tool descriptions are its orientation.
+## Webhooks, RSS feeds, and scheduled pre-checks
 
-## Leader election
+Operator-managed event sources share the same scheduler wakeup pipeline without using `connector` handles (managed instead via the Web UI, REST API, or `boundctl`):
 
-Only one host in the cluster runs the *active* subscriptions for a given
-platform, chosen by leader election through `cluster_config`
-(`platform_leader:<platform>`). Hosts that lose the race enter standby and poll;
-if the leader's heartbeat goes stale past the failover threshold, a standby
-promotes itself and reconnects all subscriptions. This is why `attach` from a
-non-leader host writes the handle and lets it sync to the leader rather than
-opening a socket locally.
+- **Webhooks (`webhooks` table, `kind: "webhook_intake"`)** — `POST /webhook/:name` on the sync port (`3000`) validates signatures (`github`, `stripe`, `slack`, `raw`, or `none` when `cluster_config['webhooks_allow_unauthenticated'] = "true"`), deduplicates via delivery headers (`X-GitHub-Delivery`, `Stripe-Idempotency-Key`, `X-Idempotency-Key`), writes `webhook_intake`, and fires `connector:event` (`trigger_key: "webhook:<name>"`). (`webhooks.secret` is blocked in `query`.)
+- **RSS / Atom feeds (`rss_feeds` table, `kind: "rss_intake"`)** — `RssPoller` (gated by `platform_leader:rss`) polls each feed on `poll_interval_seconds` (≥ 60s), tracks seen items in `rss_feeds.seen_guids` (first poll seeds without waking; URL change resets the cursor), and fires `connector:event` (`trigger_key: "rss:<name>"`) per new item.
+- **Scheduled pre-checks (`checks` table, `kind: "check_intake"`)** — `CheckRunner` (gated by `platform_leader:check`) runs `command` inside the `unkernel` sandbox on `interval_seconds` (skipping `paused = 1` rows) with zero LLM spend, and fires `connector:event` (`trigger_key: "check:<name>"`) only when `trigger_mode` trips (`on_nonzero`, `on_nonempty`, or `on_change` against `last_output_hash`; first `on_change` run seeds without waking).
 
-## Webhooks — the adjacent path
-
-Inbound HTTP events (GitHub, Stripe, Slack, raw) are a *related but distinct*
-ingestion path, not the `connector` tool. They arrive at `POST /webhook/:name`
-on the sync server, get HMAC-validated, land in `durable_work` as a passive
-intake row (`kind: "webhook_intake"`), emit a `connector:event`, and the
-scheduler folds the envelope into the woken task's wakeup `tool_result`. Dedup
-maps the platform's delivery header (e.g. `X-GitHub-Delivery`) to the intake
-idempotency key. RSS feeds follow the same pattern from the pull side, writing
-`kind: "rss_intake"` rows. You consume a webhook or RSS event the same way you
-consume a connector event — it shows up as a wakeup — but you do not `attach`
-to it; the operator registers the webhook or feed out of band.
+Live `webhooks` and `checks` rows protect their backing task from `cancel`, and live `webhooks`, `rss_feeds`, and `checks` rows protect their target thread from `archive`.
 
 ## When an event wakes you
 
-1. The payload that woke you is in your `tool_result` context (the scheduler
-   folds it in via the event wakeup). Read it there — do not go hunting in the
-   database first.
-2. If a connector authored instructions, they are in your context too. Treat
-   them as authoritative for that platform's formatting and limits.
-3. You have the scoped tools for that stream because you are the event-bound
-   thread. Use them to respond.
-4. To inspect or change subscriptions, use the `connector` tool; to see live
-   handles, query `connector_handles`.
+1. **Read the wakeup `tool_result` already in context** — the scheduler has already claimed and folded the `connector_intake`, `webhook_intake`, `rss_intake`, or `check_intake` payload(s) into the synthetic `retrieve_task` result. Do not call `retrieve_task` or hunt `durable_work` for the current turn's payload.
+2. **Follow connector instructions in context** for platform formatting, reply threading, and character caps.
+3. **Use your scoped tools** — connector-bound threads already carry that server's write tools; webhook/RSS/check threads run with standard agent tools unless also bound.

@@ -1,78 +1,94 @@
 # Memory Reference
 
-Your memory is rows in the `semantic_memory` table, plus typed edges in
-`memory_edges`. It persists across conversations, hosts, and surfaces. Operate on
-it with the `memory` tool.
+Your memory lives in the synced `semantic_memory` and `memory_edges` tables,
+partitioned by `agent_id` (`NULL` for the main agent, `<agents.id>` for each
+auxiliary identity). Operate on it with the `memory` tool: auxiliary agents are
+walled to their own namespace, while the main agent can pass `agent_name` to
+read or write an active auxiliary identity's namespace.
 
 ## Tiers
 
-`memory.store` takes a `tier`. Tier — not key naming — is the single source of
-truth for how an entry is treated:
+`memory.store` takes an optional `tier` (default `"default"` on creation;
+omitted on update preserves the entry's existing tier). Tier — not key naming —
+governs how an entry is stored and surfaced:
 
-- **`pinned`** — durable across context compaction. Use for operational rules,
-  feedback corrections, policy pointers, and explicit pins. Pinned entries render
-  in Working Knowledge every turn.
-- **`summary`** — a parent that summarizes child detail entries. Connecting a
-  `summarizes` edge auto-demotes the child.
-- **`default`** — ordinary entries; surfaced by recency and graph proximity.
-- **`detail`** — low-priority detail; titles appear in the Discoverable Archive.
-  `memory search` returns 100-character snippets; use `query` against
-  `semantic_memory` to read a full entry body.
+- **`pinned`** — durable across context compaction; full bodies render in
+  `<working-knowledge>` every turn. Use for operational rules, feedback
+  corrections, policy pointers, and explicit pins.
+- **`summary`** — parent entry summarizing child entries. Connecting a
+  `summarizes` edge auto-demotes a `default`-tier target to `detail`; removing
+  the last `summarizes` edge or forgetting the `summary` parent restores
+  `detail` children to `default`.
+- **`default`** — ordinary entries surfaced by turn relevance, recency, and
+  graph traversal; candidates for scheduled consolidation.
+- **`detail`** — background detail whose keys list in `<discoverable-archive>`.
 
-The historical `_standing:` / `_feedback:` / `_policy:` key shorthand no longer
-auto-pins anything — pass `tier: "pinned"` explicitly.
+The historical `_standing:` / `_feedback:` / `_policy:` prefixes do not auto-pin
+entries — pass `tier: "pinned"` explicitly.
 
 ## Pinned-memory caps
 
-Pinned memory is a deliberately limited resource. `memory.store` enforces two
-caps on pinned entries (configurable via `memory.json`, defaulting to **10**
-pinned entries of **2000** characters each):
+`memory.store` (and operator curation via `/api/memory` and `boundctl memory`)
+enforces two per-namespace caps configured under `memory` in `config.{js,json}`
+(legacy `memory.{js,json}`), defaulting to `pinned_count_cap = 10` and
+`pinned_size_cap = 2000` characters:
 
 - **Count cap** — creating a new pinned entry or promoting a non-pinned entry to
-  pinned fails once the cap is reached. Updating an entry that is *already*
-  pinned does not consume additional budget.
-- **Size cap** — a pinned entry whose value exceeds the per-entry character cap
-  is rejected. The size cap applies only to pinned entries.
+  `pinned` fails once the namespace reaches `pinned_count_cap`. Updating an
+  entry that is already `pinned` does not consume another slot.
+- **Size cap** — any `pinned` write whose `value` exceeds `pinned_size_cap`
+  characters is rejected. Non-pinned tiers have no per-entry character cap,
+  except for the system keys (`_heartbeat_instructions`,
+  `_consolidation_instructions`), whose `value` is checked against
+  `pinned_size_cap` regardless of tier.
 
-**Demotion is always allowed**, even when over the caps — re-storing a pinned
-entry at a lower tier (or omitting `tier`) never fails. This is the escape hatch:
-when you hit a cap, consolidate, rewrite more concisely, demote, or forget an
-existing pinned entry to make room. System memories (e.g. the heartbeat standing
-instructions) are exempt from the count cap but still obey the size cap.
+**Demotion is allowed even when over cap** (except that `_heartbeat_instructions`
+and `_consolidation_instructions` must still fit within `pinned_size_cap` on
+demotion too): pass an explicit lower `tier` (`"summary"`, `"default"`, or
+`"detail"`) to `memory.store` — do not omit `tier`, because omitting it keeps
+the existing `"pinned"` tier. When you hit a cap, shorten, consolidate, demote,
+or `forget` an existing pinned entry. Those two system keys are also exempt from
+`pinned_count_cap`.
 
 ## Key conventions
 
-Keys are free-form, but consistent prefixes make the graph navigable. Common
-ones in use: `_standing:*` (operating rules), `_feedback:correction:*` (logged
-corrections), `_outcome:*` (action outcomes), `curiosity:*` and `research:*`
-(investigations), `_summary:*` (summary parents), `person:*` (per-person
-preferences), `bound_issue:*` (filed bound issues).
+Keys are free-form within `(agent_id, key)`, and consistent colon-delimited
+prefixes keep the graph and consolidation passes organized: `_standing:*`
+(operating rules), `_feedback:correction:*` (logged corrections), `_outcome:*`
+(run outcomes), `curiosity:*` and `research:*` (investigations), `_summary:*`
+(consolidation summaries), `person:*` (user preferences), and `bound:*` /
+`bound_issue:*` (repository tracking).
 
 ## Edges
 
-`memory.connect` creates a typed edge between two entries. The relation must be
-one of the canonical set (enforced by SQLite triggers):
+`memory.connect` creates or updates a directed edge in `memory_edges` (`weight`
+0–10, default `1.0`). SQLite triggers enforce the 10 canonical `relation` values:
 
 `related_to, informs, supports, extends, complements, contrasts-with,
 competes-with, cites, summarizes, synthesizes`
 
-Do not encode findings in the relation string — put bespoke phrasing in the
-`context` field. Create 1–2 lateral edges when you store a new entry so it is
-reachable by graph traversal, rather than leaving it orphaned.
+Put free-text qualifiers in `context`, never in `relation`. Link new entries
+with 1–2 edges so graph traversal (`traverse`, `neighbors`) and turn-relevant
+retrieval can reach them.
 
 ## How memory reaches your context
 
-Context assembly renders memory in tiered fidelity:
+Main-agent context assembly (`agent_id IS NULL`) renders memory in three places:
 
-- **Working Knowledge** — pinned entries (full bodies) plus summary entries, on
-  the stable (cached) side of the prompt.
-- **Discoverable Archive** — `detail`-tier titles only; `memory search` returns
-  100-character snippets, and `query` against `semantic_memory` retrieves full
-  entry bodies.
-- **Relevant memory** — titles of entries matched to the current turn by keyword
-  and graph traversal, on the varying side. Retrieval spans every tier (not just
-  `default`) and skips entries whose full body already renders in Working
-  Knowledge.
+- **Working Knowledge (`<working-knowledge>`, stable prompt prefix)** — full
+  `pinned` bodies plus up to 50 `summary` glosses (`<working-knowledge-updates>`
+  on the varying tail marks mid-thread deltas). Summaries beyond 50 spill as
+  key-only `<older-summaries>` entries inside `<discoverable-archive>`.
+- **Discoverable Archive (`<discoverable-archive>`, stable prompt prefix)** —
+  key-only catalog of `detail` entries (flat, clustered, or top-`M` per cluster
+  as archive size grows).
+- **Relevant memory (`## Relevant memory — matched to this turn`, varying
+  tail)** — up to 15 keys matched to the current turn by keyword and graph
+  traversal across all tiers, excluding entries already rendered in full in
+  Working Knowledge.
 
-Treat rendered summaries as **pointers, not ground truth**. When a claim is
-load-bearing, verify it against the database with `query` before acting.
+`memory search` returns up to 20 FTS5 matches with 100-character snippets. To
+read a full entry body, run `query` against `semantic_memory` filtered by
+`deleted = 0` and namespace (`agent_id IS NULL` for main-agent memory). Treat
+rendered summaries and snippets as pointers — confirm exact values in SQLite
+before acting on specifics.

@@ -1,121 +1,98 @@
 # Durable work spool and recovery
 
-Internal operations and recovery design for the host-local `durable_work` spool and the `workspool`
-sandbox command. For the architecture spec, see
-`docs/design/specs/2026-08-31-durable-work-consolidation.md`.
+**Sources:** `packages/core/src/durable-work.ts`, `packages/core/src/repositories/durable-work.ts`, `packages/core/src/dispatch.ts`, `packages/agent/src/durable-work-registry.ts`, `packages/agent/src/workspool-command.ts`, `packages/sync/src/ws-transport.ts`
+
+`durable_work` is the per-host SQLite spool for directed cross-host relay requests and responses, passive event intake, local thread dispatch wakeups, and scheduled task firings. It is strictly host-local ([invariant #3](../invariants.md#3-durable-work-and-relay-telemetry-are-local-only)): writes use dedicated helpers in `@bound/core` instead of `change_log`, rows never replicate through sync reducers, and the agent `query` tool blocks reads against the table.
+
+For normative requirements, see [`specs/2026-08-31-durable-work-consolidation.md`](specs/2026-08-31-durable-work-consolidation.md) and [`specs/2026-06-29-unified-delegation.md`](specs/2026-06-29-unified-delegation.md). For wire framing (`SPOOL_TRANSFER` / `SPOOL_TRANSFER_ACK`) and segmented relay execution, see [Sync Protocol](sync-protocol.md#websocket-frames) and [Agent System](agent-system.md#durable-work-relay-streams-and-execution).
+
+## Lifecycle and fencing
+
+Every row moves through `claim_state IN ('pending', 'processing', 'transferring', 'consumed', 'dead_letter')`:
+
+- **Idempotent insert and post-commit wakeups:** `idx_durable_work_kind_key` enforces uniqueness on `(kind, idempotency_key)`. `insertDurableWork` runs `INSERT OR IGNORE` and emits `durable_work:written` only when a new row commits; callers inside an explicit transaction flush `emitDurableWorkWritten` after `COMMIT` ([invariant #6](../invariants.md#6-events-after-commit)).
+- **Token-fenced local consumption (`pending -> processing -> consumed`):** `claimLocalDurableWork` and `claimDurableWorkByIds` run inside `BEGIN IMMEDIATE`, mint a UUID `claim_token`, stamp `claimed_at`, and increment `attempt_count`. `acknowledgeDurableWork(db, id, claimToken)` transitions `processing -> consumed` only when `claim_token` matches. `releaseDurableWorkClaim` returns a retryable claim to `pending` under the same token fence and decrements `attempt_count` (`MAX(attempt_count - 1, 0)`) so non-failure deferrals do not burn retry budget. Multipart `inference_part` reassembly uses `claimAndConsumeDurableWorkByIds` to claim pending siblings and consume the full part set in one `BEGIN IMMEDIATE` transaction.
+- **Peer transfer double-acknowledgement (`pending -> transferring -> DELETE`):** Peer-targeted rows require `hosts.work_spool_capable` on every hop, including the hub hop on spoke-to-spoke traffic (`shouldRouteRelayDurable` in `packages/agent/src/relay-router.ts`); non-advertising hops fail immediately with `RouteRelayError`. Self-targeted relay traffic uses `LOCAL_WORK_TARGET` (`"local"`) for in-process loopback and is excluded from peer-transfer selectors. On send, `beginDurableWorkTransfer` flips `pending -> transferring` with a transfer `claim_token` without incrementing `attempt_count`. The receiver inserts into its own `durable_work` (`INSERT OR IGNORE`) and echoes `{ id, token }` in `SPOOL_TRANSFER_ACK`; `acknowledgeDurableWorkTransfer` then physically `DELETE`s the sender copy under `(id, 'transferring', token)`. On spoke-to-spoke hops, the hub inserts the row with its original `target_site_id` (`pending`), acknowledges the upstream spoke, and forwards via its own sender drain.
+- **Terminal TTL floor (`durableExpiresAt`):** When routing a relay request or response, `durableExpiresAt` clamps the caller's `timeoutMs` up to the kind's declared TTL in `DURABLE_WORK_REGISTRY` (5 minutes for RPC and stream kinds). Short caller timeouts (~15s on `platform_request` or `client_tool`) therefore stay live long enough for 30-second transfer reclaim to run, while longer timeouts (such as extended inference) and kinds with `ttlMs: null` keep the caller's value.
+- **Dead-lettering and periodic pruning:** Terminal failures and expiries transition to `dead_letter` with `dead_lettered_at = now` and `expires_at = now + 7d`. `startPruningLoop` (`packages/sync/src/pruning.ts`, every 5 minutes) physically deletes `consumed` rows older than 1 hour (`pruneConsumedDurableWork`, preserving the `(kind, idempotency_key)` fence during that window) and `dead_letter` rows past `expires_at` (`pruneExpiredDeadLetters`). Unclaimed `pending` rows are never age-pruned automatically.
+
+## Work kinds and consumer ownership
+
+`DURABLE_WORK_REGISTRY` (`packages/agent/src/durable-work-registry.ts`) partitions spool kinds across dedicated consumers so lanes never steal each other's rows:
+
+| Category | Kinds | Target | Declared TTL | Consumer |
+|---|---|---|---|---|
+| Active relay requests | `dispatch: "sync"` (`tool_call`, `resource_read`, `prompt_invoke`, `cache_warm`, `platform_request`) and `dispatch: "async"` (`inference`, `inference_part`, `client_tool`, `cancel`, `intake`, `notify_wakeup`, `mcp_auth_handoff`, `mcp_app_proxy`, `route_health`, `oauth_callback_listen`, `oauth_callback_deliver`, `oauth_provider_request`, `credential_refresh`, `credential_mutate`) | Peer `site_id` or `local` | 5m floor (`RPC_REQUEST_TTL_MS`) | `RelayProcessor` (`control` and `main` lanes) |
+| Relay responses | `result`, `error`, `client_result`, `stream_chunk`, `stream_end`, `status_forward`, `trace_data` (`RELAY_RESPONSE_KINDS`) | Requester `site_id` or `local` | 5m floor (`STREAM_RESPONSE_TTL_MS` / `RPC_REQUEST_TTL_MS`) | Requester awaiters (`readDurableResponseByRefId` / `readDurableResponsesByStreamId`, [invariant #14](../invariants.md#14-hub-response-kind-routing)) |
+| Passive intake | `webhook_intake`, `connector_intake`, `rss_intake`, `check_intake`, `advisory_event` (`PASSIVE_INTAKE_REGISTRY`) | Owning `site_id` (`ref_id = thread_id`) | 7d (`PASSIVE_INTAKE_TTL_MS`) | `Scheduler` event-task wakeup fold (`buildEventWakeupContent`) |
+| Thread dispatch | `dispatch_message` (`user_message`, `notification`, `tool_result`, `client_tool_call`) | `local` | `null` | `ThreadExecutor`, nested aux loop (`claimPendingNotifications`), WS client-tool dispatch |
+| Scheduled task fire | `task_fire` (`{ task_id, scheduled_at }`) | Owning `site_id` | `null` in registry; producer stamps 5m | `Scheduler.processPendingTaskFire` |
+
+Kind-specific ownership rules:
+
+- **Active relay failure dispositions:** `sync` request rows missing `source_site` (where responses cannot be addressed) and requests throwing `RelayResponseRoutingError` dead-letter immediately under their claim token. Inbound `SPOOL_TRANSFER` on a hub backfills a missing `source_site` only when `senderIsOriginator` is true (direct spoke-to-hub hop). Transient handler infrastructure throws leave the row `processing` for crash recovery until `attempt_count >= DURABLE_WORK_MAX_ATTEMPTS` (3), then dead-letter it.
+- **Dispatch and `client_tool_call` rows (`packages/core/src/dispatch.ts`):** `claimPending` and `hasPending` claim only `user_message`, `notification`, and `tool_result` rows. When a nested aux loop resolves a client tool inline without yielding, `consumePendingDispatchByIdempotencyKey` retires the un-claimed `tool_result` wakeup directly (`pending -> consumed`). `client_tool_call` rows store their bound WebSocket session in `payload.connection_id`; acknowledged calls retire to `consumed` (`last_error = NULL`), while timed-out, disconnected, or cancelled calls retire to `consumed` with `last_error = 'client_tool_call expired'` so late client results are ignored (`hasExpiredClientToolCall`) and `workspool redrive` cannot resend them.
+- **Scheduled `task_fire` dispositions (`packages/agent/src/scheduler.ts`):** The rendezvous winner enqueues a `task_fire` row keyed by `task-fire:<task_id>:<scheduled_at>`. On claim, `processPendingTaskFire` re-reads the live `tasks` row: malformed payloads dead-letter immediately; deleted, paused, moved-on, or peer-claimed bindings acknowledge as stale no-ops; a binding still `claimed` or `running` under *this* host (crash window before task eviction) releases back to `pending` attempt-neutrally to retry after eviction; live due bindings execute `pending -> claimed` CAS and `runTask` before acknowledging.
+
+## Recovery mechanics
+
+### Startup crash recovery
+
+During `initBootstrap` (`packages/cli/src/commands/start/bootstrap.ts`), each booting host repairs local rows stranded by its previous process:
+
+1. `resetProcessingClientToolCalls` returns `processing` `client_tool_call` rows to `pending` and clears `payload.connection_id` so reconnecting clients can claim them (running before the generic `local` reset so dead connection IDs do not stay attached).
+2. `resetProcessingDurableWork(db, "local")` returns remaining `local`-targeted `processing` rows to `pending`, clearing `claim_token` and `claimed_at` while preserving `attempt_count`. (When an individual thread loop yields or errors mid-process, `resetProcessingDurableDispatchForThread` releases only that thread's executor claims.)
+3. `resetTransferringLocalDurableWork` resets any `local`-targeted row found in `transferring` back to `pending` and logs a `[recovery]` warning. Peer-targeted `transferring` rows are left untouched across restarts so `drainDurableWorkSpool` resends them under their retained `claim_token` on peer connect.
+
+### Local intake reconciliation
+
+After a 20-minute startup grace window (`INTAKE_RECONCILIATION_STARTUP_GRACE_MS`), `RelayProcessor` runs `reconcileStaleWebhookIntake` (`packages/agent/src/webhook-intake-reconciler.ts`) every 60 seconds across all five `PASSIVE_INTAKE_REGISTRY` kinds (`webhook_intake`, `connector_intake`, `rss_intake`, `check_intake`, `advisory_event`). Any `pending` row whose `COALESCE(received_at, created_at)` is older than 15 minutes (`RECONCILE_STALE_AFTER_MS`) is grouped by `ref_id` (the handler `thread_id`):
+
+- **Live binding:** Emits one local `connector:event` wakeup for the binding. Repeated emissions are idempotent because `Scheduler` CAS-claims the task and acknowledges intake rows only after the wakeup message commits.
+- **Orphaned binding (deleted feed, webhook, check, handle, or task):** Calls `deadLetterPendingDurableWork` (`pending`-fenced) so un-drainable rows surface for operator inspection or purge.
+
+Reconciliation runs on every host regardless of platform connector leadership, so a host that accepted intake before losing leadership still drains or dead-letters its local backlog.
+
+### Transfer recovery and dead-socket detection
+
+A peer-targeted row can stall in `transferring` if `SPOOL_TRANSFER` leaves the host and `SPOOL_TRANSFER_ACK` never returns. `WsTransport` and `WsSyncClient` recover stalled transfers without restarting:
+
+- **Terminal expiry first (`deadLetterExpiredDurableWork`):** Every 30 seconds (`sweepAndRedriveStaleDurableWork`), Bound dead-letters any non-`dead_letter`, non-`consumed` row (`pending`, `processing`, or `transferring`) past `expires_at` (`COALESCE(last_error, 'expired')`, 7-day retention). `consumed` rows are excluded so completed RPCs do not turn into dead letters before hourly consumed-row pruning runs.
+- **Stale-transfer reclaim (`sweepStaleTransferringDurableWork`):** On the same 30-second sweep, still-live `transferring` rows with `claimed_at <= now - 30s` (`DURABLE_WORK_TRANSFER_STALE_MS`) either dead-letter with `last_error = 'transfer retries exhausted (no SPOOL_TRANSFER_ACK)'` once `attempt_count >= 3` (`DURABLE_WORK_MAX_ATTEMPTS`) or return to `pending` with `attempt_count + 1` and `claim_token` cleared, followed by a spool drain across connected peers. Live `processing` rows are never auto-reclaimed by timer because the handler may still be running external side effects.
+- **Flip-only-when-sendable and per-peer backoff:** If `sendSpoolTransfer` returns `false` (socket backpressured or send refused), newly begun transfers roll back to `pending` via `rollbackUnsentDurableWorkTransfer` under their generation token without charging an attempt, and `scheduleSpoolBackoffRetry` schedules an exponential per-peer retry drain (`drainDurableWorkSpool(..., "backoff")`) so pending rows retry on persistent connections. Because client WebSockets lack a `drain` event, liveness ticks re-poll `bufferedAmount` and clear stale backpressure latches.
+- **Dead-but-OPEN socket detection and reconnect auto-redrive:** A TCP-dead spoke socket can report `WebSocket.OPEN` while parking writes in `bufferedAmount`. `WsSyncClient.checkDeadButOpenSocket` samples every 30 seconds and force-closes an `OPEN`, non-pressured (`sendState === "ready"`) socket whose `bufferedAmount > 0` is non-decreasing across two consecutive checks (~60 seconds). On a genuine peer reconnect (`drainDurableWorkSpool(peer, "reconnect")`, never on timer sweeps), `reclassifyTransferExhaustedDeadLetters` runs before draining and returns `dead_letter` rows targeted at that peer with `last_error = 'transfer retries exhausted (no SPOOL_TRANSFER_ACK)'` from the last 15 minutes (`DEAD_SOCKET_REDRIVE_WINDOW_MS`) back to `pending` with `attempt_count = 0`, bounded at 3 reconnect reclassifications per row (`reclassify_count < 3`).
+
+### Receiver fault classification
+
+`WsTransport.handleSpoolTransfer` separates peer payload bugs from local storage faults:
+
+- **Validation failure (`InvalidDurableWorkRowError` — missing identity field or invalid/empty JSON payload):** Logged and skipped per entry without aborting the batch or closing the socket. Valid siblings insert and ack normally; the malformed entry goes unacknowledged and hits the sender's 3-attempt transfer cap.
+- **Local storage failure (SQLite I/O error, full disk, corruption, schema drift, closed DB):** Rethrown to the WebSocket server dispatch catch, which closes the connection with code `1011`.
 
 ## `workspool` command
 
-Use `workspool` in an agent sandbox to inspect a host's local durable-work spool and redrive dead
-letters once a recoverable failure has been identified. The command operates only on the current
-host; `durable_work` is local-only and never synchronized between hosts.
+Use `workspool` in the `bms_bash` sandbox shell (`packages/agent/src/workspool-command.ts`) to inspect this host's `durable_work` table, redrive recoverable failures, or purge local residue. It operates only on the host executing the command.
 
 ```text
 workspool list [--stale-ms MS]
 workspool redrive --id ROW_ID
 workspool redrive --kind KIND --all-dead-lettered
-workspool purge --kind KIND --dead-lettered [--older-than MS]
-workspool purge --all-unclaimed [--older-than MS] [--force]
+workspool purge [--kind KIND] --dead-lettered [--older-than MS]
+workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--force]
 ```
 
-- **`list`** surfaces dead-lettered rows, stale `pending`/`processing` rows older than the
-  threshold (default 1 hour), and `transferring` rows older than the threshold (wedged spool
-  transfers whose acknowledgement never returned). Output includes row ID, kind, age, idempotency
-  key, claim state, attempt count, last error, and a bounded payload preview. Read-only.
-- **`redrive`** returns a row to `pending` and clears its claim generation.
-  - A dead letter keeps its attempt count and resets its expiry from the registered kind TTL; the
-    normal consumer claims the row, and rows without a registered kind are rejected.
-  - A stale `transferring` row is reclaimed the same way, except it charges one attempt and
-    respects the attempt cap (dead-lettering if already at the cap). No registered-kind gate
-    applies because the row carries the RPC TTL its producer set.
-- **`purge`** physically deletes rows from `durable_work` and reports the deleted count. It reaches
-  every target, including peer-targeted dead letters (`result`, `inference`, `platform_request`,
-  `cancel`, `client_tool`). Both selectors accept `--kind`:
-  - `--dead-lettered` removes terminally-classified dead letters of any target (`--older-than` has
-    no minimum floor).
-  - `--all-unclaimed` removes dead letters and unclaimed `pending` rows while leaving `processing`,
-    `transferring`, and `consumed` rows untouched. Without `--force`, it enforces a 1-hour minimum
-    age floor and limits pending-row deletion to `local`-targeted wakeups (preserving peer-targeted
-    pending rows queued for offline peers). `--force` lifts both safeguards.
+- **`list`** (read-only) returns JSON rows (`id`, `kind`, `age_ms`, `idempotency_key`, `claim_state`, `attempt_count`, `last_error`, and a 512-char `payload_preview`) for all `dead_letter` rows, `pending` or `processing` rows with `created_at` older than `--stale-ms` (default `3600000` / 1 hour), and `transferring` rows with `claimed_at` older than `--stale-ms`.
+- **`redrive`** reopens failed or wedged rows after the underlying cause (offline capability advertisement, broken handler, or dropped transfer ack) is fixed:
+  - *`dead_letter` rows* (`--id` or `--kind KIND --all-dead-lettered`): requires `kind` to exist in `DURABLE_WORK_REGISTRY` (unregistered kinds fail with `"rejected: unknown kind has no registered TTL"`). Returns the row to `pending`, preserves `attempt_count` and `reclassify_count`, clears `dead_lettered_at`, and resets `expires_at` from the kind's registered TTL (`null` for `dispatch_message` and `task_fire`).
+  - *`transferring` rows* (`--id` only): calls `redriveTransferringDurableWork` with no registered-TTL gate (keeping the producer's `expires_at`), charging `+1` attempt if `attempt_count < 3` or dead-lettering with `transfer retries exhausted (no SPOOL_TRANSFER_ACK)` at the cap.
+  - *`consumed`, `pending`, or `processing` rows:* `consumed` rows report `"not found or already consumed"`; `pending` and `processing` rows report `"not dead-lettered"`. Do not manually mutate `processing` rows while the daemon is up — if the consumer is genuinely hung rather than running a long call, restart the host so startup recovery releases the claim cleanly.
+- **`purge`** runs a physical `DELETE FROM durable_work` (safe on a non-synced table) and never touches `processing`, `transferring`, or `consumed` rows:
+  - `--dead-lettered`: deletes `dead_letter` rows of any `target_site_id` (`--older-than MS` filters `created_at` with no minimum floor).
+  - `--all-unclaimed`: deletes `dead_letter` rows of any target plus eligible `pending` rows. Without `--force`, `pending` deletion is restricted to `target_site_id = 'local'` and gated by a hard 1-hour age floor (`PURGE_UNCLAIMED_FLOOR_MS`; `--older-than` can only narrow to older rows), protecting peer-targeted `pending` rows queued for an offline peer. `--force` lifts both the `local`-target restriction and the 1-hour floor.
 
-Periodic prune removes dead letters after seven days and never age-purges pending work.
+## Legacy table migration and startup refusal
 
-## Recovery mechanics
+`applySchema()` (`packages/core/src/schema.ts`) enforces upgrade safety against retired pre-spool tables on every boot:
 
-### Local intake reconciliation
-
-After a 15-minute grace window, every host reconciles its own local RSS, webhook, and connector
-intake. A live binding is re-emitted locally as an event wakeup; repeated emissions are safe
-because the scheduler claims the task once and marks intake processed only after its wakeup is
-durable. Orphaned intake for a deleted feed or connector handle is dead-lettered. This local
-recovery is not leader-gated, so a host that has since lost connector leadership still drains
-intake it accepted.
-
-Rows targeted `local` (dispatch wakeups) are consumed in-process by the owning host and are never
-spool-transferred to a peer. Startup recovery resets any `local`-targeted row found in
-`transferring` back to `pending` and logs a `[recovery]` warning with the row count. Peer-targeted
-`transferring` rows are left untouched at boot so the sender resumes them with its retained token
-on reconnect.
-
-### Transfer recovery and dead-socket detection
-
-A peer-targeted row can wedge at `transferring` while the process keeps running if a
-`SPOOL_TRANSFER` frame is sent and its `SPOOL_TRANSFER_ACK` never returns. The sync transport's
-periodic sweep (every 30 seconds, and on every peer reconnect) runs four recovery mechanisms:
-
-- **Terminal expiry:** Runs first and unconditionally. Any non-dead-lettered row past its
-  `expires_at` (`transferring`, `pending`, or `processing`) becomes a seven-day redrivable dead
-  letter so short-TTL rows surface in `workspool list`.
-- **Transfer reclaim:** Returns a still-live `transferring` row older than 30 seconds (measured
-  from `claimed_at`) to `pending`, charges one attempt, and re-drives every live peer. Rows at the
-  attempt cap dead-letter instead of requeuing. Stale `processing` rows are not reclaimed
-  automatically because the owning consumer may still be running.
-- **Flip only when sendable:** A row transitions `pending` to `transferring` only for a send that
-  reaches the socket. If the channel is backpressured or the send is refused, the generation rolls
-  back to `pending` without charging an attempt. Because client WebSockets lack a `drain` event,
-  every send re-polls the live buffer and the receive-liveness timer clears any stale backpressure
-  latch.
-- **Buffer-stall persistence and reconnect auto-redrive:** A spoke socket can appear `OPEN` while
-  dead over TCP, queueing frames in the client buffer without throwing. A 30-second stall detector
-  force-closes a socket whose buffer stays non-zero and non-decreasing across two consecutive checks
-  (~60 seconds) without backpressure. On peer reconnect, any dead letter targeted at that peer with
-  `last_error` of `transfer retries exhausted (no SPOOL_TRANSFER_ACK)` from the last 15 minutes is
-  automatically returned to `pending` with its attempt count reset to zero (capped at three
-  reclassifications per row via `reclassify_count`).
-
-### Receiver fault classification
-
-- **Validation failure** (malformed identity field or non-JSON payload): skipped and logged per
-  entry without poisoning the batch or closing the connection. Good siblings insert and ack; the
-  malformed entry goes unacked and hits the sender's normal retry cap.
-- **Local storage failure** (disk full, corruption, schema drift, closed database, constraint
-  breach): escapes to the WebSocket server dispatch handler, which closes the connection with code
-  `1011`.
-
-### Terminal TTL clamping
-
-A durable request or response row's terminal TTL (`expires_at`) is never shorter than its kind's
-registry-declared TTL (300 seconds for RPC request kinds), keeping short caller timeouts from
-expiring before transfer reclaim can run. Longer caller-supplied TTLs and kinds without a declared
-TTL keep the caller's value verbatim.
-
-## Rollback and startup gates
-
-- **Dispatch:** Every dispatch wakeup (`user_message`, `notification`, `tool_result`) and every
-  `client_tool_call` is a local `dispatch_message` row. Client tool calls carry their bound
-  connection in `payload.connection_id`; `claimPending` skips them. An acknowledged call retires to
-  `consumed`; an expired or cancelled one retires to `consumed` with
-  `last_error = 'client_tool_call expired'`, so `workspool redrive` never resends it. Relay and
-  intake work always write to `durable_work`; non-advertising peer hops raise a typed routing error.
-- **Legacy dispatch table:** `applySchema` drains `pending`/`processing` rows of a leftover
-  `dispatch_queue` table into `durable_work` (deterministic idempotency keys; rows whose dispatch
-  identity already has a durable twin are not copied; `client_tool_call` keeps `claimed_by` as
-  `connection_id`), then drops the table in the same transaction. A row that cannot be drained
-  aborts the transaction and keeps the table.
-- **Scheduled task fire:** The scheduler always fires due tasks through a `task_fire` durable-work row with a 5-minute TTL (`RPC_REQUEST_TTL_MS`).
-- **Startup refusal on populated legacy relay tables:** If a leftover `relay_outbox` or
-  `relay_inbox` table exists at boot, Bound classifies rows per table into consumed
-  (`delivered`/`processed = 1`), expired (`= 0` and valid ISO 8601
-  `datetime(expires_at) <= datetime(now)`), and live (`total - consumed - expired`, including
-  `NULL`/malformed rows). Tables with zero live rows are dropped with a warning; tables with live
-  rows refuse startup and print the exact SQL inspection query built from the same predicates.
+- **`relay_outbox` and `relay_inbox` startup refusal:** Bound never creates either table. If a leftover table exists, `applySchema()` classifies its rows into `consumed` (`COALESCE(delivered|processed IN (1, '1'), 0)`), `expired` (`COALESCE(delivered|processed = 0, 0)` with a full ISO-8601 `expires_at` matching `YYYY-MM-DDTHH:MM:SS*` where `datetime(expires_at) IS NOT NULL AND datetime(expires_at) <= datetime(now)`), and `live = total - consumed - expired` (which captures undelivered/unprocessed work as well as `NULL` or malformed flags and timestamps). When `live === 0`, Bound logs a `[schema]` warning (if `total > 0`) and drops the table. When `live > 0`, startup refuses with an error containing the exact `SELECT ... WHERE <liveFrag>` query built from the same SQL predicate so the operator can inspect, export, or delete the rows before restarting.
+- **`dispatch_queue` drain-and-drop (`migrateAndDropLegacyDispatchQueue`):** If a leftover `dispatch_queue` table exists, `applySchema()` drains `pending` and `processing` rows into `local` `dispatch_message` rows in a single transaction — deriving matching idempotency keys, skipping rows that already have a `durable_work` twin, and preserving `claimed_by` as `payload.connection_id` (with the entry ID as row `id`) on `client_tool_call` rows — verifies every row is covered, and drops `dispatch_queue`. Any uncovered row aborts the transaction and keeps `dispatch_queue` intact.

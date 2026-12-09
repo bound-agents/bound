@@ -1,6 +1,6 @@
 # Sync Protocol
 
-The `@bound/sync` package implements event-sourced synchronisation between distributed Bound instances. Each instance maintains a local SQLite change log and exchanges changesets with a designated hub over a persistent WebSocket connection. Authentication and key agreement use the `mlkem1024-mldsa87` crypto suite (`sync.crypto_suite`): an in-band ML-DSA-87 / ML-KEM-1024 handshake derives a per-connection key. Every frame is encrypted with XChaCha20-Poly1305. Merge conflicts are resolved through deterministic LWW or append-only reducers.
+`@bound/sync` (`packages/sync/src/`) implements authenticated WebSocket replication and durable-work wire transfer between Bound hosts, backed by the change-log, consistency, and spool primitives in `@bound/core`. For SQLite schemas and outbox helpers see [Core Infrastructure](core-infrastructure.md); for host-local `durable_work` recovery and `workspool` operations see [Durable work spool](durable-work-spool.md); for request/response relay execution see [Agent System](agent-system.md#model-resolution-relay-and-delegation).
 
 ---
 
@@ -19,134 +19,100 @@ The `@bound/sync` package implements event-sourced synchronisation between distr
 
 ## Overview
 
-Bound uses a hub-and-spoke topology. Each spoke instance runs a `WsSyncClient` that maintains a persistent WebSocket connection to its hub at `/sync/ws`. Replication is event-driven rather than polled: whenever a local change log entry is written, a `changelog:written` event triggers the `WsTransport` to coalesce recent entries and send a `changelog_push` frame to every connected peer.
+Bound replicates state across a hub-and-spoke topology over persistent WebSocket connections to `/sync/ws` on the hub's sync listener (default port `3000`). Spokes dial out with `WsSyncClient`; the hub accepts upgrades with `createWsHandlers` and tracks one active socket per peer `siteId` in `WsConnectionManager`.
 
-The exchange consists of frame kinds that move in both directions:
+The HTTP upgrade carries no credentials. Immediately after upgrade, spoke and hub run an in-band `mlkem1024-mldsa87` handshake (`HANDSHAKE_INIT` / `HANDSHAKE_RESPONSE`) verified against operator-configured `keyring` public keys, deriving a fresh per-connection symmetric key via ephemeral ML-KEM-1024 and HKDF-SHA512. Every subsequent binary frame is encrypted with XChaCha20-Poly1305 without per-frame signatures.
 
-1. **`changelog_push`** — sender transmits change log entries the peer has not yet seen. Entries originating from the destination peer are filtered out (echo suppression).
-2. **`changelog_ack`** — receiver confirms the highest HLC it has applied, allowing the sender to advance its `last_sent` cursor and prune accordingly.
-3. **`spool_transfer`** — a peer-targeted `durable_work` row travels host-to-host. Active relay traffic — remote tool calls, inference requests (including multi-part `inference_part` requests), responses (`result`/`error`/`client_result`/`trace_data`), and stream chunks — rides the durable-work spool, not a dedicated relay frame. The sender begins a transfer (`pending` → `transferring`, retaining its claim token), ships immutable work identity only, and retires its copy on ack.
-4. **`spool_transfer_ack`** — the receiver, having durably inserted each transferred row (`INSERT OR IGNORE` fenced by the `(kind, idempotency_key)` unique index), echoes each id plus the sender's transfer token so the sender retires the source row exactly-once.
+Three traffic planes share the encrypted session:
 
-A received `relay_send` frame is logged and dropped. Hosts carry no `relay_outbox` / `relay_inbox` tables and no legacy relay fallback; a sender re-reads this host's `work_spool_capable` advertisement and sends over the spool.
-
-On reconnection, the transport drains any changelog entries missed while disconnected and resumes the spool transfer of pending and in-flight peer-targeted `durable_work` rows, then resumes event-driven replication.
-
-
-Identity is entirely key-based: each side verifies the other against the public key listed in a shared `keyring` configuration file, so no passwords or TLS client certificates are required. The WebSocket upgrade carries no credentials; the spoke and hub exchange signed `handshake_init` / `handshake_response` frames after the upgrade, and every later frame uses the session key that exchange derives. Once authenticated no further per-message signatures are used.
-
-The change log is append-only at the SQLite level. Rows are never mutated in the log itself; instead, reducers apply log entries to the live application tables using either last-write-wins (LWW) or append-only semantics. The log accumulates until a pruning pass removes entries that all known peers have confirmed receiving.
+1. **Event-driven changelog replication (`CHANGELOG_PUSH`, `CHANGELOG_ACK`, `DRAIN_COMPLETE`):** Local writes to synced tables append immutable rows to `change_log` inside the same SQLite transaction ([invariant #1](../invariants.md#1-change-log-outbox-pattern)). `changelog:written` events feed a microtask coalescer in `WsTransport` that pushes batches to connected peers with echo suppression; receivers apply entries through deterministic table reducers and return HLC acknowledgements.
+2. **State convergence and key-ring sync (`CONSISTENCY_*`, `ROW_PULL_*`, `SNAPSHOT_*`, `VAULT_KEY_SYNC`):** Spokes run state-aware consistency exchanges on initial connect, after reconnect, and every `sync.ws.backfill_interval` (default `300s`), short-circuiting unchanged tables and buckets via cached SHA-256 digests. Authenticated links also exchange symmetric credential-vault key rings (`VAULT_KEY_SYNC`) when a vault is configured.
+3. **Directed durable-work transfer (`SPOOL_TRANSFER`, `SPOOL_TRANSFER_ACK`):** Peer-targeted `durable_work` rows (remote inference, tool calls, OAuth handoffs, responses, and stream chunks) hop host-to-host between local spools with token-fenced acknowledgements, bypassing `change_log` ([invariant #3](../invariants.md#3-durable-work-and-relay-telemetry-are-local-only)).
 
 ---
 
 ## Host Keys and Crypto Suites
 
-**Source:** `packages/sync/src/crypto.ts`, `packages/sync/src/suites/`, `packages/sync/src/handshake.ts`
+**Canonical spec:** `docs/design/specs/2026-04-03-sync-encryption.md` (§5.6 for handshake framing and KDF)
+**Source:** `packages/sync/src/crypto.ts`, `packages/sync/src/key-manager.ts`, `packages/sync/src/psk.ts`, `packages/sync/src/handshake.ts`, `packages/sync/src/suites/`
 
-A host boots one crypto suite, read from `sync.json` `crypto_suite` at startup and never changed by SIGHUP (a changed value logs a warning and is ignored until restart). The only suite is `mlkem1024-mldsa87`, which is also the default; config validation rejects any other value.
+### Suite Selection and Primitives
 
-| Suite | Identity key | Session key | Fingerprint |
-|---|---|---|---|
-| `mlkem1024-mldsa87` | ML-DSA-87 | Per connection: ephemeral ML-KEM-1024 + HKDF-SHA512 over the handshake transcript | SHA-512(ML-DSA-87 SPKI)[0:8] |
+Each host boots a single crypto suite from `sync.crypto_suite` (`CRYPTO_SUITE_IDS` in `packages/shared/src/config-schemas.ts`). `mlkem1024-mldsa87` is both the default and the only accepted value; config parsing rejects unknown suite IDs, and `SIGHUP` reload warns and keeps the boot-time suite until restart (`packages/cli/src/sighup.ts`). Suite implementations conform to `CryptoSuite` (`suites/types.ts`):
 
-Suite primitives sit behind the `CryptoSuite` interface (`suites/types.ts`); a new suite adds one implementation and one `crypto_suite` enum value. `KeyManager` loads every keyring peer's `ml-dsa-87` key and its fingerprint; startup fails closed when any peer's key is missing or is not a 2,614-byte SPKI. There are no static per-peer symmetric keys: each connection's key comes from its handshake.
+| Suite | Identity signature | Key agreement & KDF | Key fingerprint | Initial site ID |
+|---|---|---|---|---|
+| `mlkem1024-mldsa87` | ML-DSA-87 (`2,614`-byte SPKI, `4,627`-byte signature) | Ephemeral ML-KEM-1024 (`1,568`-byte public key & ciphertext) + HKDF-SHA512 (`salt = "bound"`, `info = "sync-v2" \|\| suiteId \|\| SHA-512(transcript)`) -> 32-byte key | `SHA-512(SPKI)[0:8]` (16 hex chars) | `SHA-512(SPKI)[0:16]` (32 hex chars) |
 
-The host key lives in the data directory as `host.ml-dsa-87.key` (PKCS#8, mode `0600`) and `host.ml-dsa-87.pub` (SPKI DER). No other key file is read; `host.key` / `host.pub` are ignored. `loadKeypair(dataDir, alg)` loads without generating, `generateHostKeypair(dataDir, alg)` refuses to overwrite, `ensureKeypair(dataDir, alg = "ml-dsa-87")` loads or generates, and `loadSuiteKeypair(dataDir, suite)` is the boot entry point (it generates the key on first boot). `encodeKeyringPublicKey(keypair)` returns the base64 SPKI peers list under `public_keys."ml-dsa-87"`. Operators print it with `boundctl pubkey`, or generate a key ahead of first boot with `boundctl keygen`.
+### Host Key Storage and Keyring Validation
 
-The site ID persisted in `host_meta` is the host's durable identity. A site ID derived from the public key (SHA-512(SPKI)[0:16], hex) is adopted only when no site ID is persisted yet, so rotating the identity key keeps the site ID and the keyring entries keyed by it.
+`loadSuiteKeypair(dataDir, suiteId)` (`crypto.ts`) loads or generates `<data_dir>/host.ml-dsa-87.key` (PKCS#8, mode `0600`) and `<data_dir>/host.ml-dsa-87.pub` (SPKI DER) on first boot; no other key filenames are read. `loadKeypair` loads without generating, `generateHostKeypair` refuses to overwrite existing files, and `encodeKeyringPublicKey` formats the base64 SPKI advertised under `keyring.hosts.<site_id>.public_keys["ml-dsa-87"]` (`boundctl keygen`, `boundctl pubkey`).
 
-The handshake itself (frame layout, verification order, close codes, optional pre-shared keys) is specified in `docs/design/specs/2026-04-03-sync-encryption.md` §5.6.
+`host_meta` persists the host's durable `site_id`. The key-derived `deriveSiteId(spki)` value is adopted only when `host_meta` has no `site_id` yet, so rotating a host's ML-DSA-87 keypair preserves its `site_id` and peer keyring keys.
+
+`KeyManager.init(keyring)` validates the local key algorithm against the booted suite and loads every non-self peer's `ml-dsa-87` public key from `keyring.hosts` (an optional `ml-dsa-87:` prefix is stripped at schema load; the removed `public_key` string field is rejected). Startup fails closed if any peer lacks a valid `2,614`-byte SPKI. On `SIGHUP`, `KeyManager.reloadKeyring(newKeyring)` reuses unchanged peers by fingerprint and throws without mutating the live peer map if the new keyring is invalid.
+
+### Optional Pre-Shared Keys
+
+Operators can mix a per-peer 32-byte pre-shared key into session derivation (`psk.ts`):
+
+- **Storage:** Spokes store base64(32 bytes) in `<data_dir>/host.psk` (`loadLocalPsk` enforces mode `0600` on POSIX; `generateLocalPsk` refuses to overwrite). Hubs map spoke site IDs to base64 keys in `psk` config (`psk.peers.<site_id>`), keeping `keyring` public-only.
+- **Derivation and mismatch detection:** `buildPskMap` feeds `KeyManager.setPsks()`. When present for a peer, `deriveSessionKey` appends the PSK to the KEM shared secret (`sharedSecret || psk`). The hub includes a 32-byte HMAC-SHA-512 `keyConfirmation` tag in `HANDSHAKE_RESPONSE`; if only one side configured a PSK or the keys differ, the spoke's confirmation check fails after signature verification as `psk_mismatch`, closes the socket with `4009` (`PSK_MISMATCH`), increments `sync_state.sync_errors`, and exposes the reason on `WsSyncClient.lastHandshakeError`.
+- **Hot reload:** `SIGHUP` re-runs `loadPsks()` and passes the map to `KeyManager.setPsks()`, which returns the peer site IDs whose PSK was added, removed, or changed. The hub closes those peers' live sockets with `4010` (`PSK_ROTATED`), and a spoke force-reconnects when its own `host.psk` changes.
 
 ---
 
 ## Reducers
 
-**Source:** `packages/sync/src/reducers.ts`
+**Source:** `packages/sync/src/reducers.ts`, `packages/shared/src/types.ts` (`TABLE_REDUCER_MAP`), `packages/core/src/change-log.ts` (`TABLE_PK_COLUMN`)
 
-Reducers apply incoming `ChangeLogEntry` records to the live application tables. Two strategies are supported. Which strategy applies to a given table is determined by `TABLE_REDUCER_MAP` from `@bound/shared` — the sync package consults this map at apply time rather than requiring callers to choose a strategy manually.
+`applyEvent(db, event, options)` dispatches each incoming `ChangeLogEntry` to the strategy declared in `TABLE_REDUCER_MAP[event.table_name]`: `"lww"`, `"append-only"`, or `"credential-generation"`.
 
-### Security
+### Input Validation and Receive Guards
 
-Before touching the database, every entry is validated:
+Every reducer enforces four checks before executing SQL:
 
-- **Table name** — must be a key in `TABLE_REDUCER_MAP`. Any unknown table name causes the entry to be silently skipped.
-- **Column names** — must match `/^[a-z_]+$/`. Columns with uppercase letters, digits, or special characters are excluded from inserts and updates, preventing SQL injection through column identifiers.
+- **Known table:** `validateTableName` requires `event.table_name` to be a key of `TABLE_REDUCER_MAP`; unknown tables and malformed `row_data` JSON return `{ applied: false }`.
+- **Identifier and forward-compatible schema filtering:** Column names must match `/^[a-z_]+$/` ([invariant #4](../invariants.md#4-column-name-validation)) and appear in `getTableColumns(db, tableName)`, which caches `PRAGMA table_info` per table (call `clearColumnCache()` in tests or after migrations). Dropping columns absent from the local schema lets an older node apply rows from a peer that has already migrated a new column without aborting the replay batch.
+- **Message role boundary:** `violatesMessageRoleInvariant` drops incoming `messages` rows with `role === "system"` ([invariant #19](../invariants.md#19-the-system-role-is-forbidden-in-the-messages-table)) and logs `row_id`, `site_id`, and `hlc` in both changelog replay and `applySnapshotRows`.
+- **Edge relation healing:** On `memory_edges`, both `applyLWWReducer` and `applySnapshotRows` pass `rowData.relation` through `normalizeRelationValue` (`@bound/core`) before writing so legacy non-canonical relations self-heal on receive instead of tripping the canonical-relation SQLite trigger ([invariant #12](../invariants.md#12-canonical-edge-relations)). Replay normalization writes no new `change_log` entry, avoiding echo loops.
 
-Column names for LWW tables are additionally cross-referenced against the live schema via `PRAGMA table_info`. Columns present in the event but absent from the schema are dropped before the statement is constructed.
+### `applyLWWReducer(db, event, options)`
 
-### Column Cache
+Used by all `"lww"` tables. Looks up the primary key via `getPkColumn(table)` (`id` by default; `site_id` on `hosts`, `key` on `cluster_config`, `logical_model` on `model_routing_rules`, `route_id` on `route_drains`, and `provider_key` on `model_aliases`):
 
-`getTableColumns` caches the result of `PRAGMA table_info` in a module-level object keyed by table name. Call `clearColumnCache()` between tests or after schema migrations to avoid stale results.
-
-### `applyLWWReducer(db, event): { applied: boolean }`
-
-Last-write-wins strategy. Behaviour depends on whether the row already exists:
-
-- **Row does not exist** — inserts using only columns that are both present in the event and present in the schema.
-- **Row exists** — compares `modified_at` fields. The update is applied only if `event.row_data.modified_at` is strictly greater than the stored value. Columns not in the schema are ignored; only non-PK columns are updated. The PK column is `id` for most tables, `site_id` for `hosts`, `key` for `cluster_config`, `logical_model` for `model_routing_rules`, `route_id` for `route_drains`, and `provider_key` for `model_aliases`.
-
-Returns `{ applied: true }` if the underlying SQL statement changed at least one row.
-
-```typescript
-const result = applyLWWReducer(db, {
-  hlc: "2026-03-23T14:00:00.000Z-0000-a3f1c8b2e4d07f91",
-  table_name: "users",
-  row_id: "abc123",
-  site_id: "a3f1c8b2...",
-  timestamp: "2026-03-23T14:00:00.000Z",
-  row_data: JSON.stringify({ id: "abc123", display_name: "Ada", modified_at: "2026-03-23T14:00:00.000Z" }),
-});
-// { applied: true }
-```
-
-### Guarded status on `mcp_auth_challenges` (owner-only, terminal-wins)
-
-The `mcp_auth_challenges` table (MCP OAuth RFC `docs/design/specs/2026-09-21-mcp-oauth.md`, §5, R-MO8a) is a plain LWW synced table at the reducer level, but its `status` column is **not** written by blind LWW from arbitrary hosts. Every `status` transition is written **by the owning host alone** — the host that owns the MCP server config and holds the token — through the guarded transition API in `packages/core/src/repositories/mcp-auth-challenges.ts` (`raiseChallenge` / `markResolved` / `markFailed` / `reRaise`). Resolvers (the hosts that catch the OAuth callback) never write `status`; they only feed an attempt outcome to the owner over a `durable_work` handoff, and the owner performs the transition.
-
-The legal transitions are:
-
-| From | To | Guard |
-|---|---|---|
-| `pending` | `resolved` | successful code-for-token exchange (idempotent on an already-`resolved` row) |
-| `pending` | `failed` | terminal authorization-server rejection; **dropped without effect if the row is already `resolved`** |
-| `failed` | `pending` | a later use of the server raises a fresh demand |
-| `resolved` | `pending` | grant death the owner itself observes on refresh (`invalid_grant` / `invalid_client`) |
-
-`resolved` is **terminal-wins**: the `markFailed` guard reads the current row and refuses to overwrite a `resolved` row, so a stale or concurrent attempt's failure can never un-resolve a grant the owner already obtained. Once one consent attempt resolves, a later attempt's decline is inert. The single exception is the owner flipping `resolved → pending` when its own refresh proves the grant dead — that reflects authorization-server ground truth, not a race.
-
-Why plain LWW blind-write is not used for `status`: a resolver-fed `failed` outcome arriving later (higher `modified_at`) than a concurrent `resolved` would win under raw LWW and silently un-resolve a live grant, wasting the operator's consent. The guard runs before the write, on the owner, so the terminal-wins rule holds regardless of `modified_at` ordering. The demand fields (`server_url`, `scope_demand`, `granted_scopes`, `resource_metadata_hint`, `client_id`) are likewise owner-written; a re-raise refreshes them so a resolver reads the demand as the owner sees it now, rather than a stale snapshot. The row carries **no secret** (R-MO7): no `client_secret`, PKCE verifier, authorization code, or token.
+- **Row absent:** Inserts the filtered columns. If a partial update (for example, a heartbeat-only `hosts.modified_at` bump) lacks `NOT NULL` columns for a missing row, the `INSERT` error is caught, logged once per `(table, reason)` per batch, and skipped (`{ applied: false }`) until a full row arrives.
+- **Row present:** Updates non-PK columns only when incoming `modified_at` is strictly greater (`>`) than the stored `modified_at`. Returns `{ applied, previousRow }` so post-commit hooks can inspect state transitions.
 
 ### `applyAppendOnlyReducer(db, event): { applied: boolean }`
 
-Append-only strategy, with a hybrid path for redaction events that include `modified_at`.
+Used by `"append-only"` tables (`messages` and `turns`):
 
-- **No `modified_at` in event** — standard append-only: `INSERT ... ON CONFLICT(id) DO NOTHING`. Once a row exists it is never updated.
-- **`modified_at` present in event** — treated as a redaction. The row must already exist; `modified_at` is compared and the update is applied only if the incoming value is strictly newer. This enables targeted content redaction without violating the append-only invariant for normal inserts.
+- **Without `modified_at`:** Runs `INSERT INTO <table> ... ON CONFLICT(id) DO NOTHING`; existing rows are immutable.
+- **With `modified_at` (redaction and post-turn metadata):** Inserts with `ON CONFLICT(id) DO NOTHING` when the row is absent; when present, updates non-`id` columns only if incoming `modified_at` is strictly newer than stored `modified_at`. Used by message redaction (`redactMessage` in `@bound/agent`) and post-insert `turns` updates (`recordContextDebug`, `recordTurnRelayMetrics`).
 
-### `applyEvent(db, event): { applied: boolean }`
+### Generation-Monotonic `credentials` Reducer
 
-Dispatches to the correct reducer based on `TABLE_REDUCER_MAP[event.table_name]`. Use this function instead of calling the individual reducers directly.
+`credentials` maps to `"credential-generation"` (`applyCredentialGenerationReducer`, `docs/design/specs/2026-12-07-replicated-credential-store.md` R-CS27). Rows must carry a positive safe integer `generation` plus string `modified_at` and `updated_by`; rows missing any ordering field are rejected with a bounded constraint warning. An incoming row overwrites an existing row iff `(generation, modified_at, updated_by)` compares strictly greater via `compareCredentialVersion`, preventing clock-skewed lower generations from regressing rotated ciphertext.
 
-```typescript
-const { applied } = applyEvent(db, entry);
-```
+### Guarded Status on `mcp_auth_challenges`
 
-### `replayEvents(db, events): { applied: number; skipped: number }`
+`mcp_auth_challenges` (`docs/design/specs/2026-09-21-mcp-oauth.md` §5, R-MO6–R-MO9) uses `"lww"` at the reducer layer with one deterministic UUID per `(owning_site_id, server_name)`, but arbitrary hosts never write `status`. Only the **owning host** (which holds the MCP server config and token) mutates the row through `packages/core/src/repositories/mcp-auth-challenges.ts` (`raiseChallenge`, `markResolved`, `markFailed`); callback-catching resolver hosts send outcomes to the owner via `mcp_auth_handoff` on `durable_work`.
 
-Iterates a list of `ChangeLogEntry` records in order, calling `applyEvent` for each. The entire batch runs inside a single SQLite transaction, which is rolled back if `applyEvent` throws. When an event is applied successfully, a new change log entry is written to the local `change_log` table (via `createChangeLogEntry`) with the **original** `site_id` and remote HLC preserved. This is important: the log must record where each change originated so that echo suppression works correctly when this instance later replicates to other peers.
+| Transition | Writer | Guard |
+|---|---|---|
+| `(absent \| pending \| failed) -> pending` | Owner (`raiseChallenge`) | Refreshes all demand fields (`server_url`, `scope_demand`, `granted_scopes`, `resource_metadata_hint`, `client_id`), clears `failure_reason`, and restores soft-deleted tombstones |
+| `pending -> resolved` | Owner (`markResolved`) | Successful token exchange; idempotent on `resolved`, rejected on `failed` |
+| `(pending \| failed) -> failed` | Owner (`markFailed`) | Terminal authorization rejection; **no-op if already `resolved`** |
+| `resolved -> pending` | Owner (`raiseChallenge`) | Only when the owner's own token refresh fails (`invalid_grant` / `invalid_client`) |
 
-```typescript
-const { applied, skipped } = replayEvents(db, inbound.events);
-console.log(`Applied ${applied}, skipped ${skipped}`);
-```
+Running the guard on the owner before `updateRow` makes `resolved` terminal-wins regardless of `modified_at` ordering: a late or concurrent resolver failure cannot clobber a live grant. Rows store demand metadata only and never carry secrets (`client_secret`, PKCE verifier, authorization code, or token; R-MO7).
 
-### `getTableColumns(db, tableName): string[]`
+### Batch Replay vs Snapshot Upsert
 
-Returns column names for a known synced table, hitting the cache when available. Throws on an unknown table name.
-
-### `clearColumnCache(): void`
-
-Clears the module-level column name cache. Intended for use in tests.
+- **`replayEvents(db, events, options)`:** Wraps an entire `CHANGELOG_PUSH` batch in one `BEGIN` / `COMMIT` transaction (rolling back via `rollbackKeepingOriginalError` if an unexpected SQLite error escapes). Each applied event writes a local `change_log` row via `createChangeLogEntry` with the **original** `event.site_id` (preserving echo suppression when a hub forwards spoke A's write to spoke B) while advancing the local HLC past `event.hlc`. Both `changelog:written` and `onApplied` notifications (`message:broadcast`, FIFO-deduplicated `advisory:changed` including `applied -> proposed` reopen detection from `previousRow`, `connector:handle_synced`, and `task:status`) fire **after `COMMIT`** ([invariant #6](../invariants.md#6-events-after-commit)).
+- **`applySnapshotRows(db, tableName, rows, logger)`:** Used by snapshot seeding and `ROW_PULL_RESPONSE` without writing `change_log` entries (preventing echo loops), while recording `(table_name, row_id, modified_at)` in local `snapshot_applied_rows` for rows actually written so the outbox audit exempts seeded/pulled row images. Uses column-preserving `INSERT ... ON CONFLICT(pk) DO UPDATE SET <incoming cols>` rather than `INSERT OR REPLACE` so an older peer's narrower row never resets newer local columns to `DEFAULT`. Conflict updates require `modified_at IS NULL OR excluded.modified_at >= modified_at` (ties go to the hub so backfill converges) or strict `(generation, modified_at, updated_by)` superiority on `credentials`. `BEGIN IMMEDIATE` runs before the `try` block, so an error acquiring the write transaction propagates directly; only a failure inside the started batch rolls back and retries per row so one constraint failure does not drop valid siblings.
+- **`applyColumnChunk(db, tableName, pkValue, columnName, chunkIndex, chunkData, logger)`:** Reassembles oversized (`> 1 MiB`) TEXT columns split across `col_chunk_*` frames after the skeleton row is inserted. Validates table and column identifiers, then runs a direct `UPDATE` (`SET col = ?` at `chunkIndex === 0`, `SET col = col || ?` thereafter) with no `change_log` write, `snapshot_applied_rows` provenance write, or version guard.
 
 ---
 
@@ -154,304 +120,141 @@ Clears the module-level column name cache. Intended for use in tests.
 
 **Source:** `packages/sync/src/peer-cursor.ts`
 
-Peer cursors track synchronisation progress per peer in the `sync_state` table. Each row holds a `peer_site_id` (primary key) along with `last_received`, `last_sent`, `last_confirmed`, `last_sync_at`, and `sync_errors`.
+Per-peer checkpoints live in the local-only `sync_state` table (`peer_site_id` primary key), implementing a three-cursor model (`docs/design/specs/2026-06-29-unified-delegation.md`, R-UD7/R-UD11):
 
-This is a **three-cursor model** (`docs/design/specs/2026-06-29-unified-delegation.md`, R-UD7/R-UD11):
+| Column | Role | Advancement rule |
+|---|---|---|
+| `last_received` | Inbound HLC watermark | Highest `hlc` applied from this peer (`CHANGELOG_PUSH`, `SNAPSHOT_ACK`, `ROW_PULL_ACK`) |
+| `last_sent` | Optimistic outbound send cursor | Highest `hlc` written to the peer's socket; drives `drainChangelog` catch-up |
+| `last_confirmed` | Authoritative peer-ack watermark | Monotonic (`MAX(last_confirmed, excluded.last_confirmed)`); advanced **only** on `CHANGELOG_ACK` and `SNAPSHOT_ACK`, never on optimistic send |
+| `last_sync_at` | Wall-clock ISO 8601 timestamp | Updated on every `updatePeerCursor` upsert |
+| `sync_errors` | Consecutive failure counter | Incremented on handshake/transport errors (`incrementSyncErrors`); zeroed on handshake success (`resetSyncErrors`) |
 
-| Field | Meaning |
-|---|---|
-| `last_received` | Highest `hlc` this instance has **received and applied** from the peer (inbound) |
-| `last_sent` | Highest `hlc` this instance has **pushed** to the peer (optimistic; the send/catch-up cursor) |
-| `last_confirmed` | Highest `hlc` the peer has **acknowledged receiving** from us; advanced ONLY on changelog ack (and snapshot ack), never on the optimistic send |
-| `last_sync_at` | ISO timestamp of the most recent successful cursor update |
-| `sync_errors` | Count of consecutive sync failures for this peer |
+Two read helpers govern safety-critical boundaries:
 
-`last_confirmed` is the sole authority for which rows a delegation range-pointer may cover: a row is coverable only if its latest `change_log` HLC ≤ `last_confirmed`. `getConfirmedSyncWatermark(db, peer)` (exported from `@bound/sync`) reads `last_confirmed`, defaulting to `HLC_ZERO` (cold start ⇒ all context segments inline ⇒ safe). See the segmented delegation wire format in `docs/design/agent-system.md`.
-
-#### `getPeerCursor(db, peerSiteId): SyncState | null`
-
-Returns the full `SyncState` row for a peer, or `null` if none exists.
-
-#### `updatePeerCursor(db, peerSiteId, updates): void`
-
-Upserts `sync_state` for the given peer. Accepted fields in `updates` are `last_received`, `last_sent`, `last_confirmed`, and `sync_errors`. `last_confirmed` does not move backwards on a delayed acknowledgement; the transport can still rewind its send and receive checkpoints. `last_sync_at` is always set to the current time. On insert, omitted HLC fields default to `HLC_ZERO` and omitted `sync_errors` defaults to `0`.
-
-```typescript
-updatePeerCursor(db, hubSiteId, { last_sent: outbound.source_hlc_end });
-updatePeerCursor(db, hubSiteId, { last_received: newLastReceivedHlc });
-updatePeerCursor(db, hubSiteId, { last_confirmed: ackCursor }); // only on changelog/snapshot ack
-```
-
-#### `resetSyncErrors(db, peerSiteId): void`
-
-Sets `sync_errors` to `0` for the given peer. Called after a successful exchange with that peer.
-
-#### `incrementSyncErrors(db, peerSiteId): void`
-
-Atomically increments `sync_errors` by 1, inserting the row first if it does not exist.
-
-#### `getMinConfirmedHlc(db): string`
-
-Returns `MIN(last_confirmed)` across all rows in `sync_state`, or `HLC_ZERO` if the table is empty. Pruning uses the outbound acknowledgement watermark, not the inbound `last_received` cursor.
+- **`getConfirmedSyncWatermark(db, peerSiteId)`:** Returns `last_confirmed` (or `HLC_ZERO` when absent). Sole anchor authority for segmented delegation ([invariant #23](../invariants.md#23-relay-history-is-one-range-pointer-over-confirmed-synced-rows)): a delegation `range` segment may cover a message only when its latest `change_log` HLC is `<= last_confirmed` across candidate targets (`HLC_ZERO` forces all segments inline).
+- **`getMinConfirmedHlc(db)`:** Returns `MIN(last_confirmed)` across all `sync_state` rows (or `HLC_ZERO` when empty), bounding multi-host `change_log` pruning.
 
 ---
 
 ## WebSocket Sync Protocol
 
-**Sources:** `packages/sync/src/ws-client.ts`, `packages/sync/src/ws-server.ts`, `packages/sync/src/ws-transport.ts`
+**Sources:** `packages/sync/src/ws-client.ts`, `packages/sync/src/ws-server.ts`, `packages/sync/src/ws-transport.ts`, `packages/sync/src/partial-wedge.ts`, `packages/sync/src/ws-coalescer.ts`
 
-### `WsSyncClient`
+### Hub Upgrade and Mutual Handshake
 
-`WsSyncClient` manages the persistent WebSocket connection from a spoke to its hub.
+`createWsHandlers({ connectionManager, keyManager, wsTransport, ... })` mounts at `/sync/ws`. `handleUpgrade` upgrades every request into `WsConnectionData` with `phase: "pending"` without registering the socket in `WsConnectionManager` or `WsTransport`, preventing unauthenticated dials from evicting a live spoke (`1008`).
 
-```typescript
-const client = new WsSyncClient({
-  hubUrl,         // e.g. "https://polaris.example.com"
-  privateKey,
-  siteId,
-  keyManager,
-  hubSiteId,
-  wsTransport,    // optional: WsTransport instance for dispatching received frames
-  logger,
-  reconnectMaxInterval,  // seconds, default 60
-  backpressureLimit,     // bytes, default 2097152 (2 MB)
-});
+1. **Pending-socket caps:** `open(ws)` enforces `maxPendingHandshakes` (default `64`, closing excess sockets with `1013` before reading any frame) and arms `handshakeTimeoutMs` (default `20,000ms`, closing stalled sockets with `4008`). Any frame other than `HANDSHAKE_INIT` (`0x08`) while unauthenticated closes `4003`.
+2. **Cheapest-first verification (`acceptHandshakeInit`):** Framing -> `suiteId === suite.id` (mismatch closes `4001` before signature work) -> `addressedHub === hubSiteId` (closes `4004`, preventing cross-hub or drain-cutover replay) -> timestamp within `±5m` -> `HandshakeReplayCache` (10-minute client-nonce window) -> `keyring` `ml-dsa-87` SPKI lookup -> ML-DSA-87 signature verification (failures close `4003`).
+3. **Key agreement and peer activation:** The hub encapsulates to the spoke's ephemeral ML-KEM-1024 key, derives the 32-byte session key, sends `HANDSHAKE_RESPONSE` (`0x09`) signed over the full transcript plus the 32-byte `keyConfirmation` tag, and then calls `activatePeer` (`connectionManager.add` — closing any superseded connection for that `siteId` with `1008` — `wsTransport.addPeer`, `seedNewPeer`, `drainChangelog`, and `drainDurableWorkSpool(siteId, "reconnect")`). On the spoke, frames arriving while `completeHandshake` verifies are queued in `handshakeBacklog` and processed in order once `handleOpen` completes.
 
-await client.connect();
-```
+### `WsSyncClient` Lifecycle, Reconnection, and Watchdogs
 
-On `connect()`, the client:
+`WsSyncClient` rewrites `sync.hub` (`http(s)://` -> `ws(s)://.../sync/ws`) and manages the spoke session:
 
-1. Derives the WebSocket URL from `hubUrl` by rewriting `https://` → `wss://` (or `http://` → `ws://`) and replacing the path with `/sync/ws`.
-2. Builds a signed `handshake_init` with a fresh ephemeral ML-KEM-1024 key.
-3. Opens the WebSocket with no auth headers and sends `handshake_init` as the first frame.
-4. Verifies `handshake_response`, derives the session key, and only then treats the hub as connected.
-5. Once the handshake completes, registers the hub as a peer in the `WsTransport` and drains any pending changelog and relay-outbox entries accumulated while disconnected.
+- **Open sequence (`handleOpen`):** Clears handshake errors (`resetSyncErrors`), registers the hub in `WsTransport` (which immediately starts `VAULT_KEY_SYNC` if configured), runs `drainChangelog(hubSiteId)` and `drainDurableWorkSpool(hubSiteId, "reconnect")`, clears `CONSISTENCY_TABLES` once when booted with `reseed: true`, and runs `runBackfill` immediately on first connect or after a `15s` settle timer (`reconnectBackfillDelayMs`) on reconnects.
+- **Reconnect backoff:** After close or dial failure, `scheduleReconnect()` waits `reconnectInterval + 0–25% jitter` (starting at `1s`, doubling up to `sync.ws.reconnect_max_interval`, default **`10s`**). The interval resets to `1s` only after a post-handshake frame decodes (`markConnectionHealthy`). `forceReconnect(reason)` cycles the current socket and dials on the next tick (`0ms`) without altering the backoff interval.
+- **Four liveness watchdogs:**
+  - *Handshake deadline (`sync.ws.handshake_timeout_ms`, default `20,000ms`):* Tears down half-open `CONNECTING` or unverified sockets that fire neither `open` nor `close` and schedules reconnect.
+  - *Receive watchdog (`sync.ws.receive_timeout_ms`, default `300,000ms`, checked every `min(timeout/2, 60s)`):* Forces reconnect if no hub frame arrives within the window (hub heartbeats replicate every ~2m), and runs `recoverRefusedSends()` on each check.
+  - *Dead-but-`OPEN` socket check (`30s` cadence):* Force-closes when `ws.bufferedAmount > 0` and non-decreasing across two consecutive ticks (`~60s`) while `sendState === "ready"`, catching silently dead TCP connections where client `ws.send()` queues without throwing.
+  - *Partial-wedge detector (`sync.ws.partial_wedge_threshold`, default `3`, `PartialWedgeDetector`):* Seeds `sync_state.last_received` on socket open and observes each completed periodic backfill; if `3` consecutive passes pull remote drift while `last_received` never advances, hub->spoke `CHANGELOG_PUSH` is wedged and the client triggers `forceReconnect("partial_wedge")`.
 
-**Reconnection:** After any disconnect (close or error), the client reconnects using exponential backoff with 0–25% jitter, starting at 1 second and doubling until `reconnectMaxInterval` (default 60 s). `close()` marks the client as stopped and cancels any pending reconnect timer.
+### Push Coalescing, Ordered Drains, and Backpressure
 
-**Backpressure:** `send()` checks `ws.bufferedAmount` against `backpressureLimit` before writing. If the limit is exceeded the client marks itself as `pressured` and returns `false` so callers can shed load. Each liveness tick clears a stale latch, re-drives the durable-work spool, and calls `WsTransport.resumeChangelogDrain(hub)` whenever the socket accepts writes.
+`WsTransport.start()` subscribes to `changelog:written` and `durable_work:written` on the process `eventBus` and starts a `30s` stale-spool recovery timer:
 
-### Hub Upgrade
+- **Coalesced push and 4 MiB splitting:** `changelog:written` loads the `change_log` row into `MicrotaskCoalescer`, flushing one batch per microtask per peer (skipping entries with `site_id === peerSiteId` and peers mid-snapshot). `encodeChangelogFrames` recursively halves batches until each encrypted frame is `<= 4 MiB` (`MAX_CHANGELOG_FRAME_BYTES`, well under Bun's `16 MiB` limit).
+- **Ordered gap protection (`changelogResendNeeded`):** `drainChangelog(peerSiteId)` streams `change_log WHERE hlc > last_sent AND site_id != peerSiteId ORDER BY hlc ASC` in 100-entry batches, advancing `last_sent` after each sent batch and finishing with `DRAIN_COMPLETE`. If any live push or drain batch is refused, the peer enters `changelogResendNeeded`: subsequent live pushes hold back so later HLCs cannot arrive ahead of the gap, and `handleChangelogAck` clamps incoming `cursor` values to `last_sent` so `last_confirmed` never covers undelivered rows.
+- **Asymmetric backpressure recovery (`sync.ws.backpressure_limit`, default `2 MiB`):**
+  - *Hub (`ws-server.ts`):* `ws.send(frame, true)` returning `>= 1` succeeds; `-1` reports `true` (frame queued by Bun) while latching `sendState = "pressured"` and arming a deduplicated `1s` `sendRetryMs` timer alongside Bun's `drain(ws)` hook to call `resumeWrites` (`continueSnapshotSeed`, `continueRowPull`, `continueConsistencyStream`, `resumeChangelogDrain`); a thrown `ws.send` returns `false`, latches `pressured`, and arms `sendRetryMs`; `0` closes `1011`.
+  - *Spoke (`ws-client.ts`):* Client WebSockets expose no `drain` event, so `send()` re-polls `ws.bufferedAmount <= backpressureLimit` on every write to self-clear stale latches, and the liveness timer calls `recoverFromBackpressure()` (re-driving `drainDurableWorkSpool`) plus `resumeChangelogDrain()`.
 
-On the server side, the sync listener mounts a WebSocket upgrade handler at `/sync/ws`. `handleUpgrade` accepts every upgrade without credentials and attaches a `WsConnectionData` record (`{ siteId, symmetricKey, fingerprint, sendState, phase }`) in the `pending` phase as `ws.data`; `siteId`, `fingerprint`, and `symmetricKey` are filled in when the handshake verifies.
+### Vault Key Sync and `credentials` Catch-Up
 
-The `WsConnectionManager` tracks one connection per `siteId`; a fresh authenticated connection from the same site closes the prior connection with code `1008` ("Duplicate connection").
+When `WsTransportConfig.vaultKeyRing` is provided (`docs/design/specs/2026-12-07-replicated-credential-store.md` R-CS9/R-CS10/R-CS29), `addPeer` immediately sends `VAULT_KEY_SYNC` (`0x50`) over the encrypted session, and local key rotation/pruning calls `broadcastVaultKeySync()`. `handleVaultKeySync` validates and merges incoming ring entries, fans mutations out to other peers (echo-suppressed), replies once if the sender was behind, and fires `onVaultKeyConflict` once per `key_id` with conflicting active key bytes.
 
-A pending socket is not registered with `WsConnectionManager` or `WsTransport` until its `handshake_init` verifies, so only an authenticated reconnect can trigger the `1008` replacement above. At most `maxPendingHandshakes` (default 64) sockets may be unauthenticated at once; a socket opened past the cap closes `1013` before any frame is read. Verification order: suite id (mismatch closes `4001` before any signature work), addressed hub site id (an INIT signed for a different hub closes `4004`, so a captured INIT cannot be replayed to another hub or across a restart), timestamp within ±5 minutes, client-nonce replay cache, keyring `ml-dsa-87` key, ML-DSA-87 signature; any other failure closes `4003`. A socket that does not authenticate within `ws.handshake_timeout_ms` closes `4008`. On success the hub encapsulates to the spoke's ephemeral ML-KEM-1024 key, derives the session key with HKDF-SHA512 over the transcript, sends `handshake_response` signed over the full transcript with a key-confirmation tag, and only then registers the peer and starts seeding and drains. The spoke verifies the hub's signature against the hub's keyring key, decapsulates, derives the same key, checks the key confirmation, and queues any frames that arrive before it finishes.
+Hubs always report `isCredentialsCatchUpComplete() === true`. On a spoke, credential refreshes stay gated per connection until **both** `VAULT_KEY_SYNC` has been applied and `credentials` rows have caught up via `runCredentialsCatchUp` (`CONSISTENCY_REQUEST { tables: ["credentials"] }`), a full backfill, or `SNAPSHOT_ACK`. If an older peer never answers `0x50` within `10s` (`VAULT_KEY_SYNC_TIMEOUT_MS`), the spoke logs a warning and keeps the session open.
 
-**Pre-shared keys.** `KeyManager.setPsks()` holds an optional 32-byte key per peer: on the hub, every `psk.json` `peers.<site_id>` entry; on a spoke, `data/host.psk` under the hub's site id (`buildPskMap` / `loadLocalPsk` in `packages/sync/src/psk.ts`). A configured key is appended to the ML-KEM shared secret as HKDF input (`ss || psk`). When the two sides disagree, the spoke's key-confirmation check fails as `psk_mismatch`: it closes `4009`, increments `sync_state.sync_errors`, and exposes the reason as `WsSyncClient.lastHandshakeError`. SIGHUP re-resolves the key set; `setPsks` returns the peers whose key changed, and the hub closes their sessions with `4010` (the spoke force-reconnects when its own key changes). The wire format is in the sync-encryption spec §5.6.
+### Consistency Exchange, Seeding, and Bucketed Digests
 
-### `WsTransport`
+`seedNewPeer` on the hub initializes the spoke's `sync_state` row and delegates initial hydration to spoke-initiated `runBackfill` (`SNAPSHOT_*` and `RESEED_REQUEST` remain supported, splitting rows whose TEXT columns exceed `1 MiB` into a skeleton row plus binary-searched `<= 4 MiB` `col_chunk_*` frames; `removePeer` deletes `sync_state` if a peer disconnects mid-snapshot so `HLC_ZERO` cannot block pruning). `runBackfill` enforces a `5m` cooldown (`BACKFILL_COOLDOWN_MS`) and `5m` request timeout, saving partial pages and `(tableIndex, offset, bucketScope)` in `consistencyResumeState` if a stream times out or disconnects.
 
-`WsTransport` is the event-driven replication engine. A single instance handles all peers on one process.
-
-```typescript
-const transport = new WsTransport({
-  db,
-  siteId,
-  eventBus,
-  logger,
-  isHub: true,  // true on the hub, false on a spoke
-});
-transport.start();
-```
-
-On `start()`, `WsTransport` registers listeners for two event bus events:
-
-- `changelog:written` — fired whenever the local `change_log` table gains a row. The handler loads the full entry and hands it to a `MicrotaskCoalescer` that batches entries arriving in the same microtask, then flushes each batch as a `changelog_push` frame to every connected peer (with echo suppression).
-- `durable_work:written` — fired whenever a peer-targeted `durable_work` row is inserted. The handler resolves the row's next hop and begins a `spool_transfer` toward it (spoke → hub, or hub → the spoke that routes to the final destination). A row targeted at the `LOCAL_WORK_TARGET` sentinel is consumed in-process and never transferred.
-
-### `drainChangelog(peerSiteId)` / `drainDurableWorkSpool(peerSiteId, reason)`
-
-Called when a peer connects or reconnects. `drainChangelog` queries `change_log WHERE hlc > last_sent AND site_id != peerSiteId`, batches the results in chunks of 100, and sends each as a `changelog_push` frame, updating `last_sent` after each successful batch and emitting a final `drain_complete` frame. A refused `changelog_push` frame — live or drained — marks the peer as having an unsent range after `last_sent`. Until a drain completes, live pushes to that peer are held back, so no later entry reaches the receiver ahead of the refused range, and `changelog_ack` cursors are clamped to `last_sent`, so `last_confirmed` never covers an undelivered row. `resumeChangelogDrain(peerSiteId)` re-runs the drain for a marked peer and is a no-op otherwise. The hub calls it from Bun's `drain` event and, when `ws.send` throws (nothing was queued, so no `drain` event follows), from a per-connection retry timer (`sendRetryMs`, default 1 s) that the throw arms while latching the connection `pressured`; closing the connection cancels the timer. The client calls it from its liveness tick. `drainDurableWorkSpool` carries relay reconnect recovery: it re-sends any `durable_work` rows already `transferring` whose next hop is this peer (retaining their transfer token), then begins transfers for pending peer-targeted rows whose next hop is this peer, batched 100 per frame. It runs on both spokes and hubs — the push-on-write path only covers rows written while connected, so reconnect must drain what accumulated while the link was dark.
-
-
-### Consistency exchange and table digests
-
-A spoke's periodic backfill asks the hub for a state-aware advertisement of every synced table (`consistency_request` → paginated `consistency_response` frames carrying `pks` plus per-row `entries` of `{pk, hash, modified_at}`). The spoke diffs that advertisement against its own rows, pushes local-only and locally-newer rows as fabricated change-log entries, and pulls the rest with `row_pull_request`. Both sides apply the same syncable-row filter (`syncableWhereClause`, which drops `messages.role = 'system'`), and row hashes come from the `row_state_hashes` cache, which write triggers invalidate per row.
-
-Unchanged tables short-circuit on a per-table state digest. `computeTableStateDigest(db, table)` in `@bound/core` walks the eligible rows in primary-key order, resolves each row's state hash through the cache (hashing full rows only on a miss, which it writes back), and returns `v1:<sha256 hex>` over the `(pk, hash)` pairs. Two tables digest equal exactly when the row comparison would find no drift: `modified_at` is outside the row hash, while soft-delete flags, tier and value changes, and added or removed rows all change it.
-
-- The spoke sends `table_digests: { [table]: digest }` on `consistency_request`. A table whose digest it cannot compute is left out.
-- For each table it starts from the beginning, the hub compares the spoke's digest with its own. On a match it sends a single frame with `digest_match: true`, its own `digest`, the row `count`, and empty `pks`/`entries`, then moves to the next table. On a mismatch, or when the digest is absent or malformed, it streams that table's rows as before. A table resumed mid-stream through `resume_table_index`/`resume_offset` keeps streaming rows; pagination and resume cursors are unchanged.
-- The spoke accepts a `digest_match` frame only when its `digest` equals the one the spoke sent for that table, and it never diffs a digest-matched table. A match it cannot verify skips that table for the cycle, so an empty advertisement never makes every local row look local-only.
-- Both fields are optional. A hub that predates digests ignores `table_digests` and streams every table. A spoke that predates them sends none and gets the full stream. Either pairing converges through the row-level path.
-- The table set is `CONSISTENCY_TABLES` in `packages/core/src/change-log.ts`, and its order is append-only because `table_index`, `next_table_index`, and `resume_table_index` index into it. Peers may run different lengths of the list. A responder serves only the tables it knows and drops digests for the rest; a requester diffs only tables present in the response and ignores frames for tables it does not cover. A table missing on either side is skipped for that cycle, never treated as drift.
-
-#### Bucketed table digests
-
-A whole-table digest flips on any write to the table, and `messages` and `turns` take writes on every turn, so busy tables split into fixed digest buckets and stream only the buckets that differ.
-
-- **Bucket function.** Each row of a `CONSISTENCY_TABLES` table belongs to one of `TABLE_DIGEST_BUCKET_COUNT` (64) buckets, computed from its primary key as a polynomial over the Unicode code points of the key's last four characters, mod 64 (`packages/core/src/row-buckets.ts`). The same function exists as a SQLite expression (`bucketSqlExpression`) and in TypeScript (`computePkBucket`), and the two agree for every string. Hashing the key tail instead of bucketing by key range is deliberate: `messages.id` and `turns.id` are random v4 UUIDs, so a range split would not keep appends local either. A one-row change dirties exactly one bucket; k concurrent writes dirty about min(k, 64).
-- **Storage.** Every consistency table carries a local expression index `idx_<table>_digest_bucket` on `(bucket expr, pk)`, so a bucket's rows are read without a table scan. `row_state_hashes.bucket` records each cached row's bucket under the `(table_name, bucket, pk)` index. The local-only `table_bucket_digests` table caches one `b1:<sha256 hex>` digest and row count per `(table, bucket)`. A bucket digest hashes the same `(pk, row state hash)` lines as the v1 digest, limited to that bucket's syncable rows in primary-key order, so it applies the same `syncableRowPredicate` as `getBackfillableEntriesSorted`.
-- **Invalidation.** `tbd_inv_<table>_<op>` triggers delete the affected bucket's cache row on every insert, update (old and new key), and delete, raw SQL included. `computeTableBucketDigests` reuses a cached bucket in O(1) and rebuilds a missing one from its rows inside one IMMEDIATE transaction. A cached digest older than `BUCKET_DIGEST_MAX_AGE_MS` (one hour) is rebuilt regardless, so a missed invalidation hides drift for at most that long.
-- **Request.** The spoke sends `table_bucket_digests: { [table]: string[64] }`. It also sends the v1 `table_digests` until a response on the current connection proves the hub understands buckets (a `bucket_scope` frame or a `bt1:` match), and for any table whose bucket digests it cannot compute. A reconnect starts that negotiation over.
-- **Response.** At the start of a table with well-formed bucket digests, the hub compares all 64. If every bucket matches, it answers with one `digest_match` frame whose `digest` is the `bt1:` summary (SHA-256 over the 64 bucket digests), which the spoke verifies against what it sent. Otherwise it streams only the mismatched buckets' rows, ordered by `(bucket, pk)`, and every frame of that table carries `bucket_scope` (the ascending mismatched bucket list). A missing, malformed, or locally uncomputable bucket list falls back to the v1 digest and then to the full table stream.
-- **Diff.** The spoke trusts a `bucket_scope` only for a table it sent bucket digests for, and only in canonical form. It then diffs the advertisement against its own rows in the same buckets (`getBackfillableEntriesSorted(db, table, scope)`). An unverifiable scope, or a scope that changes mid-table, skips the table for the cycle.
-- **Resume.** A cursor inside a bucket-scoped table keeps its scope. On reconnect the spoke sends `resume_bucket_scope` with `resume_table_index`/`resume_offset`, and the hub resumes at that offset in the same `(bucket, pk)` order.
-
-A warm, converged cluster therefore exchanges one small frame per synced table and no per-row frames, and a table with a few fresh writes streams only the buckets those writes landed in. Telemetry makes regressions visible: `sync.consistency` records `consistency.digest_sent_count`, `consistency.digest_match_count`, and `consistency.row_advertisement_count`; `sync.consistency.serve` records `consistency.serve.digest_match_count`, `consistency.serve.digest_mismatch_count`, `consistency.serve.digest_duration_ms`, and the digest pass's own `consistency.serve.digest_cache_hit_count`/`digest_cache_miss_count`, next to the existing row and backpressure counters. A bucket comparison counts as one digest match or mismatch per table.
+- **Table list and row hashes (`packages/core/src/change-log.ts`, `consistency.ts`, `row-hash-cache.ts`):** `CONSISTENCY_TABLES` has append-only ordering because `table_index`, `next_table_index`, and `resume_table_index` index into it; peers running different lengths ignore unknown trailing tables rather than treating them as drift. Both sides filter rows via `syncableWhereClause` (`messages.role != 'system'`). Row hashes come from the trigger-invalidated `row_state_hashes` cache: SHA-256 over canonical column JSON excluding `modified_at` on every table **except `hosts`** (`MODIFIED_AT_STATE_TABLES`, cached with `"rsh2:"`), where heartbeat-only `modified_at` updates carry liveness state. `mergeDiffEntries` compares `consistencyOrderingSelect` (`modified_at`, or fixed-width `printf('%020d|%s|%s', generation, modified_at, updated_by)` on `credentials`), fabricating `change_log` entries in `1,000`-row batches for local-only and strictly-newer local rows and pulling remote-only, remote-newer, and tied rows via `ROW_PULL_REQUEST` (`100` PKs/batch).
+- **Whole-table (`v1:`) and 64-bucket (`b1:` / `bt1:`) digests (`packages/core/src/row-buckets.ts`):**
+  - *Bucket assignment:* Every `CONSISTENCY_TABLES` row maps to one of `TABLE_DIGEST_BUCKET_COUNT` (`64`) buckets via a polynomial (`[1, 37, 1369, 50653]`) over the last four Unicode code points of its PK mod 64, implemented identically in SQL (`bucketSqlExpression`, indexed by `idx_<table>_digest_bucket`) and TypeScript (`computePkBucket`), keeping random v4 UUID writes localized to one bucket per row.
+  - *Cache and invalidation:* Local `table_bucket_digests` stores one `b1:<sha256>` digest and row count per `(table, bucket)` over `(pk, state_hash)` lines in PK order. `tbd_inv_<table>_<op>` triggers invalidate dirty buckets on every SQL insert/update/delete, and `computeTableBucketDigests` recomputes missing or `> 1h` (`BUCKET_DIGEST_MAX_AGE_MS`) buckets inside one `BEGIN IMMEDIATE` transaction.
+  - *Wire negotiation and verification:* `CONSISTENCY_REQUEST` sends `table_bucket_digests` (`string[64]` per table) alongside `v1:<sha256>` `table_digests` until a response on that `PeerConnection` proves bucket support (`bucketDigestPeers`). At table start (`offset === 0`), if all 64 buckets match, the hub sends one row-free `CONSISTENCY_RESPONSE` with `digest_match: true` and `digest: "bt1:<sha256>"`; otherwise it streams `5,000`-row pages only for mismatched buckets in `(bucket, pk)` order with `bucket_scope` on every frame (falling back to `v1:` digest, then full-table stream, when buckets are absent). The spoke verifies echoed `v1:`/`bt1:` digests and canonical `bucket_scope` against what it sent; unverifiable matches or mid-table scope changes mark `digestRejected` and skip the table for that cycle rather than diffing an empty advertisement.
 
 ---
 
 ## WebSocket Frames
 
-**Source:** `packages/sync/src/ws-frames.ts`
-
-All sync traffic after the upgrade flows as binary WebSocket frames. Every frame is encrypted with XChaCha20-Poly1305 using the per-connection session key derived by the handshake.
+**Source:** `packages/sync/src/ws-frames.ts`, `packages/sync/src/encryption.ts`, `packages/sync/src/handshake.ts`
 
 ### Frame Layout
 
-```
-[1 byte type][24 bytes nonce][N bytes ciphertext (includes 16-byte Poly1305 tag)]
+Pre-authentication frames (`0x08`, `0x09`) carry a 1-byte type prefix followed by 4-byte big-endian length-prefixed binary fields (`MAX_FIELD_LENGTH = 64 KiB`). Every post-handshake frame uses `encodeFrame` / `decodeFrame`:
+
+```text
+[1 byte plaintext type][24 bytes random nonce][N bytes XChaCha20-Poly1305 ciphertext + 16-byte tag]
 ```
 
-The plaintext is UTF-8 encoded JSON. Minimum valid frame size is 41 bytes (1 + 24 + 16). `encodeFrame` / `decodeFrame` perform the encryption, decryption, and payload-shape validation.
+Plaintext is UTF-8 JSON; minimum encrypted frame length is `41` bytes (`1 + 24 + 16`). Keeping `frame[0]` plaintext lets transport canaries (`isSpoolFrameByte`) log `0x40`/`0x41` arrivals before decryption. Text frames close `1003` on the hub and are ignored on the client. `decodeFrame` returns `Result<WsFrame, "frame_too_short" | "unknown_type" | "decryption_failed" | "invalid_payload">` without throwing; decode failures warn and drop the frame, whereas unhandled local exceptions inside a hub dispatch handler close the socket with `1011`.
 
 ### Message Types
 
-| Byte | Name | Direction | Purpose |
-|------|------|-----------|---------|
-| `0x01` | `CHANGELOG_PUSH` | both | Batch of change log entries the sender wants the receiver to apply. |
-| `0x02` | `CHANGELOG_ACK` | both | Confirms the highest HLC the receiver has applied. |
-| `0x03` | `RELAY_SEND` | legacy | Legacy wire-compat only. Once carried relay outbox entries for the hub to route; after the release-N+1 legacy-relay demolition the receiver warns and drops it. Kept solely so a stale release-N peer that still emits it is not connection-flapped. |
-| `0x04` | `RELAY_DELIVER` | legacy | Legacy wire-compat only. Once carried relay inbox entries to a spoke; now warn-and-drop on receipt, kept only for stale-peer compatibility. |
-| `0x05` | `RELAY_ACK` | legacy | Legacy wire-compat only. Once acknowledged delivery of relay entries by ID; now warn-and-drop on receipt, kept only for stale-peer compatibility. |
-| `0x06` | `DRAIN_REQUEST` | legacy | Legacy wire-compat only. Once requested a peer drain missed relay entries on reconnect; now warn-and-drop, kept only for stale-peer compatibility. |
-| `0x07` | `DRAIN_COMPLETE` | sender → peer | Sent after a reconnect changelog drain completes successfully (see `drainChangelog`), signalling the peer that catch-up is done. Payload is `{ success: boolean }`. Active, not legacy. |
-| `0x40` | `SPOOL_TRANSFER` | sender → peer | Durable-work transfer: peer-targeted `durable_work` rows shipped to the target's spool for its durable-work relay lane to claim and dispatch. The active replacement for `RELAY_SEND`/`RELAY_DELIVER`. |
-| `0x41` | `SPOOL_TRANSFER_ACK` | peer → sender | Token-fenced acknowledgement of a `SPOOL_TRANSFER`: confirms the receiver durably accepted the shipped generation so the sender retires only the rows it shipped (R-DW10). |
-| `0xff` | `ERROR` | either | Advisory error payload. |
-
-### `CHANGELOG_PUSH`
-
-```typescript
-type ChangelogPushPayload = {
-  entries: Array<{
-    hlc: string;
-    table_name: string;
-    row_id: string;
-    site_id: string;
-    timestamp: string;
-    row_data: Record<string, unknown>;
-  }>;
-};
-```
-
-On receipt, `WsTransport.handleChangelogPush` calls `replayEvents(db, entries)` to apply each entry through the appropriate reducer, updates `last_received` to the highest HLC in the batch, and sends a `CHANGELOG_ACK` back.
-
-### `CHANGELOG_ACK`
-
-```typescript
-type ChangelogAckPayload = { cursor: string };  // HLC
-```
-
-On receipt, `WsTransport.handleChangelogAck` advances `sync_state.last_sent` for the acknowledging peer to `cursor`, and also advances `sync_state.last_confirmed` to `cursor` — `last_confirmed` is advanced ONLY here (and on snapshot ack), never on the optimistic send (`docs/design/specs/2026-06-29-unified-delegation.md`, R-UD7).
-
-### `RELAY_SEND` / `RELAY_DELIVER` / `RELAY_ACK`
-
-The relay frame family remains decodable. Hosts own no relay tables and route no relay payloads: a received `RELAY_SEND` is logged and dropped without acknowledgement, and the connection stays open while the sender refreshes its work-spool capability view. Cross-host work uses `SPOOL_TRANSFER` / `SPOOL_TRANSFER_ACK`, and local loopback uses the `LOCAL_WORK_TARGET` durable-work sentinel.
-
-### `DRAIN_COMPLETE`
-
-Sent by the sender after a reconnect drain finishes successfully, allowing the peer to know the catch-up is complete. Payload is `{ success: boolean }`.
-
-### Wiring the WebSocket Handler
-
-```typescript
-import { createWsHandlers, WsConnectionManager } from "@bound/sync";
-
-const { websocket, handleUpgrade } = createWsHandlers({
-  connectionManager: new WsConnectionManager(),
-  keyring,
-  keyManager,
-  wsTransport,
-  logger,
-});
-
-Bun.serve({
-  port,
-  fetch(req, server) {
-    if (new URL(req.url).pathname === "/sync/ws") {
-      return handleUpgrade(req, server);
-    }
-    // ...
-  },
-  websocket,
-});
-```
+| Byte | `WsMessageType` | Direction | Purpose |
+|---|---|---|---|
+| `0x01` | `CHANGELOG_PUSH` | both | `{ entries }` batch of `change_log` records (`<= 4 MiB` per frame) |
+| `0x02` | `CHANGELOG_ACK` | both | `{ cursor }` highest HLC applied by receiver; advances `last_sent` and `last_confirmed` |
+| `0x03`–`0x06` | `RELAY_SEND`, `RELAY_DELIVER`, `RELAY_ACK`, `DRAIN_REQUEST` | legacy | Retained in codec only so stale peers do not flap; receivers warn/debug-log and drop without acking |
+| `0x07` | `DRAIN_COMPLETE` | sender -> peer | `{ success: boolean }` end-of-catch-up marker after `drainChangelog` finishes |
+| `0x08` | `HANDSHAKE_INIT` | spoke -> hub | Plaintext signed ML-DSA-87 + ephemeral ML-KEM-1024 init bound to `hubSiteId` |
+| `0x09` | `HANDSHAKE_RESPONSE` | hub -> spoke | Plaintext signed ML-KEM-1024 ciphertext + 32-byte HMAC key confirmation |
+| `0x10` | `SNAPSHOT_BEGIN` | hub -> spoke | `{ snapshot_hlc, tables }` start of full-DB snapshot stream |
+| `0x11` | `SNAPSHOT_CHUNK` | hub -> spoke | `{ table_name, offset, rows, last, col_chunk_*? }` row batch or oversized-column chunk |
+| `0x12` | `SNAPSHOT_END` | hub -> spoke | `{ table_count, row_count }` end of snapshot stream |
+| `0x13` | `SNAPSHOT_ACK` | spoke -> hub | `{ snapshot_hlc }` confirms apply; advances `last_received`, `last_sent`, and `last_confirmed` |
+| `0x14` | `RESEED_REQUEST` | spoke -> hub | `{ reason }` resets peer cursors on the hub and triggers snapshot seeding |
+| `0x20` | `CONSISTENCY_REQUEST` | spoke -> hub | `{ tables, request_id?, resume_*, trace_context?, table_digests?, table_bucket_digests? }` |
+| `0x21` | `CONSISTENCY_RESPONSE` | hub -> spoke | Paginated `{ table, pks, entries?, count, has_more, all_done, digest_match?, digest?, bucket_scope?, trace_data? }` |
+| `0x30` | `ROW_PULL_REQUEST` | spoke -> hub | `{ request_id, tables: [{ table, pks }] }` pull of missing/remote-newer rows |
+| `0x31` | `ROW_PULL_RESPONSE` | hub -> spoke | `{ request_id, table_name, rows, last, col_chunk_*? }` pulled row batch |
+| `0x32` | `ROW_PULL_ACK` | spoke -> hub | `{ request_id }` initial-connect pull completion; advances `last_received`/`last_sent` and drains changelog |
+| `0x40` | `SPOOL_TRANSFER` | sender -> peer | `{ entries }` immutable `durable_work` row identity plus sender generation `token` |
+| `0x41` | `SPOOL_TRANSFER_ACK` | peer -> sender | `{ entries: [{ id, token }] }` token-fenced durability confirmation |
+| `0x50` | `VAULT_KEY_SYNC` | both | `{ keys }` encrypted-session exchange of symmetric credential-vault key rings |
+| `0xff` | `ERROR` | either | `{ code, message, request_id?, trace_data? }` advisory protocol error |
 
 ---
 
 ## Change Log Pruning
 
-**Source:** `packages/sync/src/pruning.ts`
+**Source:** `packages/sync/src/pruning.ts` (`initSync` in `packages/cli/src/commands/start/sync.ts` runs `startPruningLoop` every `300,000ms` / 5 minutes)
 
-The `change_log` table grows indefinitely unless pruned. The pruning strategy depends on whether the instance has any peers.
+At boot, `drainFreelistOnStartup(db)` runs `PRAGMA incremental_vacuum(freePages)` immediately whenever `PRAGMA freelist_count >= 1000`. Each `startPruningLoop` tick then executes five local cleanup steps (pruning failures are non-fatal; `change_log` and `durable_work` are local tables, so physical `DELETE` is valid):
 
-### `determinePruningMode(db): "multi-host" | "single-host"`
-
-Checks whether `sync_state` contains any rows:
-
-- **No rows** — returns `"single-host"`. The instance has no known peers, but the change log is still retained (capped) so it remains available if multi-host sync is enabled later.
-- **One or more rows** — returns `"multi-host"`. Entries must be retained until all peers have confirmed receipt.
-
-### `pruneChangeLog(db, mode, logger?): { deleted: number }`
-
-Deletes change log entries according to the mode.
-
-**Single-host mode:** Retains the most recent `100_000` entries and deletes anything older. If the table holds fewer than the cap, no rows are deleted.
-
-```typescript
-pruneChangeLog(db, "single-host", logger);
-// Older change_log rows removed once the 100k cap is exceeded
-```
-
-**Multi-host mode:** Calls `getMinConfirmedHlc` to find the lowest outbound acknowledgement (`last_confirmed`) across all peers. Deletes entries with `hlc <= minHlc`. If `minHlc` is `HLC_ZERO` (any tracked peer has not acknowledged anything yet), no rows are deleted.
-
-```typescript
-pruneChangeLog(db, "multi-host", logger);
-// Only entries confirmed by every peer are removed
-```
-
-Returns `{ deleted: N }` where `N` is the number of rows removed.
-
-### `startPruningLoop(db, intervalMs, logger?): { stop: () => void }`
-
-Starts a `setInterval`-based loop. Each tick:
-
-1. Calls `determinePruningMode` and `pruneChangeLog`. Single-host mode keeps the newest 100,000 `change_log` entries; multi-host mode deletes entries at or below `getMinConfirmedHlc`.
-2. Prunes `relay_cycles` rows older than 30 days (`pruneRelayCycles`).
-3. Deletes `durable_work` rows consumed more than one hour ago (`pruneConsumedDurableWork`).
-4. Deletes `durable_work` dead letters past their `expires_at` (`pruneExpiredDeadLetters`; dead-letter writers stamp `dead_lettered_at + 7d`). Pending rows are never age-pruned; `workspool purge` handles pending residue.
-5. Runs `runIncrementalVacuum` (`PRAGMA incremental_vacuum(8192)`, 32 MB per cycle at 4 KB pages).
-
-At startup, `drainFreelistOnStartup` drains the whole freelist when it holds 1,000 or more pages.
-
-```typescript
-const pruner = startPruningLoop(db, 60_000, logger); // prune every minute
-
-// During shutdown:
-pruner.stop();
-```
-
-Pruning failures are non-fatal and the fixed interval is sufficient; no backoff is applied.
-
-### Safety Invariant
-
-The combination of `getMinConfirmedHlc` (taking the minimum across all peers) and the `CHANGELOG_ACK` mechanism ensures that an entry is only deleted after every registered peer has sent an acknowledgement for an HLC at or above that entry's `hlc`. A peer that falls behind — for example due to an extended outage — will hold the minimum at a low value and effectively block pruning until it catches up.
+1. **`pruneChangeLog(db, determinePruningMode(db))`:**
+   - *`"single-host"` (`sync_state` has 0 rows):* Keeps the newest `100,000` `change_log` entries so history remains available if multi-host sync is enabled later, deleting older HLCs.
+   - *`"multi-host"` (`sync_state` has >= 1 row):* Deletes `change_log WHERE hlc <= getMinConfirmedHlc(db)`. When `minHlc === HLC_ZERO` (any registered peer has never acknowledged), nothing is deleted; an offline spoke holds `MIN(last_confirmed)` fixed until it catches up.
+2. **`pruneRelayCycles(db, 30)`:** Deletes local `relay_cycles` telemetry older than 30 days.
+3. **`pruneConsumedDurableWork(db, cutoff)`:** Deletes `consumed` `durable_work` rows older than 1 hour.
+4. **Dead-letter cleanup:** `pruneMisfiledConsumedDeadLetters(db)` removes pre-fix consumed rows mis-classified as dead letters, and `pruneExpiredDeadLetters(db)` deletes `dead_letter` rows past `expires_at` (`dead_lettered_at + 7d`). Unclaimed `pending` rows are never age-pruned; operator cleanup goes through `workspool purge`.
+5. **`runIncrementalVacuum(db)`:** Runs `PRAGMA incremental_vacuum(8192)` (`32 MiB` reclaimed per tick at `4 KiB` pages).
 
 ---
 
 ## Relay Transport
 
-Directed work is local durable-work spool state, not changelog state. `durable_work` holds peer-targeted requests and responses; `relay_cycles` remains local telemetry. The transport transfers peer-targeted work with `SPOOL_TRANSFER` / `SPOOL_TRANSFER_ACK`; the receiver claims request kinds in its relay lane. Response kinds remain pending durable rows for the requester's awaiter and never enter `executeImmediate()`.
+**Canonical specs:** `docs/design/specs/2026-06-29-unified-delegation.md`, `docs/design/specs/2026-08-31-durable-work-consolidation.md`
+**Source:** `packages/sync/src/ws-transport.ts` (`sendDurableWorkToPeer`, `drainDurableWorkSpool`, `handleSpoolTransfer`, `handleSpoolTransferAck`)
 
-Every peer hop must advertise work-spool capability. A non-advertising target or hub hop is a typed routing error. A self-targeted request uses `LOCAL_WORK_TARGET` and is consumed in-process, never transferred. Deterministic `(kind, idempotency_key)` fences duplicate transfers; awaiters token-claim, deliver, then ack durable response rows.
+`@bound/sync` owns only the **wire hop** for peer-targeted `durable_work` rows; spool recovery and CLI inspection live in [Durable work spool](durable-work-spool.md), and request/response execution lives in [Agent System — Durable-Work Relay Streams and Execution](agent-system.md#durable-work-relay-streams-and-execution).
 
-`RELAY_SEND`, `RELAY_DELIVER`, and `RELAY_ACK` stay in the frame codec for wire compatibility only. A received `RELAY_SEND` frame is logged and dropped; the socket stays open and no legacy routing runs.
-
-### Relay Kinds
-
-Request and response kinds retain their registry dispatch roles. Requests are claimed by the durable relay lane; responses (`result`, `error`, `stream_chunk`, `stream_end`, `client_result`, and `status_forward`) are consumed by the requester awaiter.
+- **Capability gate and next-hop routing:** Every peer hop must advertise `hosts.work_spool_capable = 1` (alongside the synced `hosts` capability columns `models`, `platforms`, `mcp_tools`, `mcp_tool_annotations`, `mcp_capabilities`, `credentials_capable`, and `sync_crypto` that gate remote model/tool routing and defense-in-depth prompt-cache marker stripping). Spokes route all peer-targeted rows to their connected hub; the hub inserts spoke->spoke rows into its own `durable_work` table under their original `target_site_id`, acks the upstream spoke once durable, and forwards them when the destination spoke is connected and advertising. Rows targeted at `LOCAL_WORK_TARGET` (`"local"`) stay in-process and never enter `WsTransport`.
+- **Token-fenced transfer and send rollback:** `beginDurableWorkTransfer` flips a `pending` row to `transferring` and mints a generation `token` shipped in `SPOOL_TRANSFER` (`0x40`, carrying immutable row identity plus W3C `trace_context`, never mutable `attempt_count` or `claim_state`). If `sendFrame` refuses a newly begun transfer, `rollbackUnsentDurableWorkTransfer` immediately restores `pending` under that token without charging an attempt and schedules per-peer exponential backoff (`200ms` doubling to `5s`; `drainDurableWorkSpool` batches `100` rows/frame).
+- **Idempotent receive and `source_site` skew guard:** `handleSpoolTransfer` inserts each entry as `pending` via `INSERT OR IGNORE` under the `(kind, idempotency_key)` unique index, echoes `{ id, token }` in `SPOOL_TRANSFER_ACK` (`0x41`) for both fresh inserts and duplicates, and emits `relay:inbox` when `target_site_id === siteId`. On first-hop spoke->hub links (`senderIsOriginator = true`), a missing `source_site` is backfilled with the authenticated spoke's `siteId`; hub->spoke deliveries never backfill `source_site` so forwarded multi-hop requests cannot misaddress responses to the hub. On ack receipt, `acknowledgeDurableWorkTransfer` matches `(id, 'transferring', echoedToken)` so a stale ack from an earlier generation is a no-op.
+- **Legacy wire frames and tables:** `RELAY_SEND` (`0x03`), `RELAY_DELIVER` (`0x04`), `RELAY_ACK` (`0x05`), and `DRAIN_REQUEST` (`0x06`) decode and drop with a warning so a peer with a stale `hosts` snapshot stays connected until it re-reads `work_spool_capable` and resends via `SPOOL_TRANSFER`. No `relay_outbox` or `relay_inbox` tables exist; startup drops empty/expired legacy relay tables and refuses boot if any live rows remain (see [Durable work spool — Legacy table migration and startup refusal](durable-work-spool.md#legacy-table-migration-and-startup-refusal)).
+- **Consumer split (`RELAY_KIND_REGISTRY` in `packages/shared/src/types.ts`):** Request kinds (`dispatch: "sync" | "async"`) are claimed by `RelayProcessor` (`control` and `main` lanes); response kinds (`result`, `error`, `client_result`, `stream_chunk`, `stream_end`, `status_forward`, `trace_data`) stay `pending` for token-fenced requester awaiters ([invariant #14](../invariants.md#14-hub-response-kind-routing)); passive intake kinds (`webhook_intake`, `connector_intake`, `rss_intake`, `check_intake`, `advisory_event`) stay local for the scheduler's event-task wakeup path.

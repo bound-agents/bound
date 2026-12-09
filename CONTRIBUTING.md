@@ -1,14 +1,12 @@
 # Contributing to Bound
 
-Last verified: 2026-11-26
-
-Thanks for your interest in contributing! This document is the developer-facing companion to [README.md](README.md) — if you're running `bun test` and touching SQL, this is the file you want.
+Developer setup, commands, testing rules, and change checklists for the Bound monorepo. For user-facing installation and configuration, see [README.md](README.md); for the map of design docs, specs, invariants, and operator docs, see [docs/README.md](docs/README.md).
 
 ## Prerequisites
 
-- [Bun](https://bun.sh) 1.4.5+ (`bun check` and `bun fmt` first shipped in 1.4.5)
-- An LLM backend for end-to-end testing (Ollama works offline; Bedrock/OpenAI-compatible also supported)
-- For Playwright e2e: system dependencies per `bun run test:e2e` output
+- [Bun](https://bun.sh) 1.4.5+ (matches `bun-version` in `.github/workflows/ci.yml`; required for `bun check`, `bun fmt`, and `bun --no-orphans`)
+- An LLM backend for live runs (Ollama works offline; see [README.md](README.md))
+- Playwright browsers and system dependencies for E2E (`bun run test:e2e`)
 
 ## Setup
 
@@ -18,217 +16,152 @@ cd bound
 bun install
 ```
 
-First run (pick whichever LLM backend you have credentials for):
+`bun install` configures `.githooks` via `prepare` and builds native runtime helpers (`mxc` sandbox, `tree-sitter-kotlin`, and optional Windows lowbox/service shims) via `postinstall`.
+
+First run (pick whichever backend you have credentials for):
 
 ```bash
 bun run packages/cli/src/bound.ts init --ollama
 bun run packages/cli/src/bound.ts start
 ```
 
-Open http://localhost:3001 for the web UI. The sync protocol listens on 3000.
+Open `http://localhost:3001` (`WEB_PORT`) for the web UI. Sync and webhook ingress listen on `3000` (`PORT`).
 
 ## Commands
 
 ```bash
 # Tests
-bun test --recursive                                 # All packages
+bun test                                             # All packages (--no-orphans --recursive)
 bun test packages/core                               # One package
 bun test packages/core/src/__tests__/schema.test.ts  # Single file
-bun test --test-name-pattern "pattern"               # Filter by name
-bun run test:e2e                                     # Playwright e2e
+bun test --test-name-pattern "pattern"               # Filter by test name
+bun --no-orphans run scripts/test-affected.ts        # Affected packages vs HEAD (pre-commit)
+bun run --cwd packages/web build && bun run test:e2e # Playwright E2E (builds embedded SPA first)
 
-# Lint (biome) + format check (bun fmt)
+# Lint (Biome), format (bun fmt), typecheck, and static invariant gates
 bun run lint
-bun run lint:fix                                     # biome --write, then bun fmt
+bun run lint:fix                                     # biome check --write, then bun fmt
+bun check --no-script -p packages/shared             # Typecheck one package (--no-script skips root script)
+bun run typecheck                                    # Typecheck all packages sequentially
+bun check                                            # Full gate: lint + typecheck + scripts/validate-*.ts
+bun run knip                                         # Dead-code gate
 
-# Typecheck with bun check (per-package — no composite mode at root)
-bun check --no-script -p packages/shared
-bun run typecheck                                    # All packages, sequentially
-
-# Build (produces binaries in dist/)
+# Build binaries into dist/ (or `just install` to atomically swap into ~/.local/bin/)
 bun run build
 
-# Documentation
-bun run --cwd packages/docs check                  # Lint, build, links, and structure
+# Operator documentation site (flag order matters: `bun --cwd ... run` silently no-ops)
+bun run --cwd packages/docs check                    # Markdown lint, Astro build, sidebar & link checks
 ```
 
 ## Repo Layout
 
-13 packages in a Bun workspace monorepo. Detailed dependency graph and per-package responsibilities live in [docs/design/architecture.md](docs/design/architecture.md).
+13 workspace packages (12 runtime packages plus `docs`). Full dependency graph and request/sync flows live in [docs/design/architecture.md](docs/design/architecture.md).
 
-Top-level:
-
-```
+```text
 packages/
-  shared/       Types, events, Result<T,E>, Zod config schemas, HLC
-  core/         SQLite schema, change-log outbox, relay CRUD
-  sync/         ML-KEM/ML-DSA WS sync, XChaCha20 encryption, LWW/append reducers
-  sandbox/      Native VFS (InMemoryFs/MountableFs/ClusterFs), unkernel shell, command bridge
-  llm/          Driver shims (Bedrock, OpenAI-compatible) over Vercel AI SDK
-  loop/         Reusable loop contracts, stream parsing, retry/timeout utilities
-  agent/        Main-agent context pipeline, commands, scheduler, MCP bridge
-  platforms/    MCP-based platform connectors (Discord), connector handles, connector tool
-  web/          Hono API + Svelte 5 SPA
+  shared/       Types, events, Result<T,E>, Zod config schemas, HLC, OpenTelemetry bootstrap
+  core/         SQLite schema, Kysely read repositories, outbox, durable_work/dispatch CRUD, config & credentials
+  sync/         mlkem1024-mldsa87 WS sync, XChaCha20-Poly1305 framing, reducers, consistency digests
+  sandbox/      Native VFS (InMemoryFs/MountableFs/ClusterFs), OCC persistence, unkernel shell, command bridge
+  llm/          Provider drivers, AI SDK bridge, dynamic model catalog, ModelRouter, route health
+  loop/         Reusable agent-loop state machine, stream parsing, circuit breakers, retry/timeout utilities
+  agent/        MainAgentLoop/AuxAgentLoop, context assembly, scheduler, native tools, Yard, MCP bridge, relay
+  platforms/    MCP platform connectors (Discord, Telegram), leader election, RSS poller, check runner
+  web/          Hono REST API, WebSocket handler, webhook ingress, Svelte 5 SPA
   client/       BoundClient (HTTP + WS) for external consumers
-  less/         Terminal coding agent client (boundless)
-  cli/          bound/boundctl/boundless binaries
-  docs/         Astro/Starlight documentation site
+  less/         Terminal & ACP coding client (boundless), tree-sitter tools, OS shell sandboxes
+  cli/          bound, boundctl, and boundless entrypoints, startup wiring, OS service management
+  docs/         Astro/Starlight operator documentation site
 ```
-
-For design rationale per package, see `docs/design/` — seven topic files covering core infrastructure, sync protocol, agent system, sandboxing, inference backends, web+platforms, and the top-level architecture overview.
 
 ## Tech Stack
 
-- **Runtime**: Bun
-- **Language**: TypeScript 7.x (strict, ES2022, bundler module resolution)
-- **Database**: `bun:sqlite` in WAL mode with STRICT tables
-- **Validation**: Zod v4
-- **Typed reads**: Kysely as a compile-only SQL builder (`packages/core/src/query-builder.ts`); queries compile to SQL and run synchronously through `bun:sqlite`
-- **Web**: Hono (server) + Svelte 5 (client, Vite build)
-- **Linting**: Biome linter (its formatter is disabled)
-- **Formatting**: `bun fmt` (tabs, 100-char lines, configured in `bunfig.toml` `[fmt]`; Markdown and YAML excluded via `.prettierignore`)
-- **Typechecking**: `bun check` (tsc-compatible diagnostics, multi-threaded)
-- **Testing**: `bun:test`, Playwright for e2e, `fast-check` for property-based tests across packages (in `*.property.test.ts` files)
+- **Runtime & language**: Bun 1.4.5+, TypeScript 7.x (`strict`, `ES2022`, `bundler` module resolution)
+- **Database**: `bun:sqlite` in WAL mode with `STRICT` tables; compile-only Kysely SQL builder (`packages/core/src/query-builder.ts`) executed synchronously via `bun:sqlite`
+- **Validation**: Zod v4 (`.strict()` config schemas)
+- **Web**: Hono server + Svelte 5 SPA (Vite build)
+- **Lint, format & typecheck**: Biome linter (formatter disabled), `bun fmt` (tabs, 100-char width in `bunfig.toml`; Markdown/YAML excluded via `.prettierignore`), `bun check` per package
+- **Testing**: `bun:test`, `fast-check` (`*.property.test.ts`), Playwright (`e2e/*.spec.ts`)
 
 ## Testing Conventions
 
-- **Unit tests**: `*.test.ts` — alongside the code they cover (or under `__tests__/`)
-- **Integration tests**: `*.integration.test.ts`
-- **Runner**: `bun:test` (`describe` / `it` / `expect`)
-- **Coverage**: every package's total line and function coverage is held at a floor in `scripts/coverage-baseline.json` by `scripts/validate-coverage.ts` (the CI Coverage job). Floors ratchet up toward a 90% target and never down; a package that drops below its floor fails CI. When coverage rises, run `bun run scripts/validate-coverage.ts --measure --write-baseline` and commit the raised floors. Measure without `--parallel`, and with the Bun version CI pins (`bun-version` in `.github/workflows/ci.yml`): Bun 1.4.0 over-reports line coverage — see the gotcha below.
-- **Test DBs**: prefer an in-memory DB (`new Database(":memory:")`) for unit tests that pass the `db` object directly and never reopen from a path — it sidesteps Windows `EBUSY` when a recursive `rmSync` races the still-closing SQLite WAL/SHM handle. When a file-backed DB is genuinely needed, build the path under `os.tmpdir()` (e.g. `join(tmpdir(), \`x-${randomBytes(4).toString("hex")}.db\`)`), never a hardcoded `/tmp/...` (which is not portable to Windows runners), and clean up with `cleanupTmpDir` / `cleanupTmpDirSync` from `@bound/shared/test-utils`: a bare `rmSync` with `maxRetries` still throws `EBUSY` on Windows when a closing SQLite or server handle outlives its retries, failing an otherwise-passing test.
-- **Multi-instance sync tests**: bind servers to an OS-assigned ephemeral port (`Bun.serve({ port: 0 })`, then read `server.port` back) rather than picking a random port and hoping it's free. A caller-chosen port races other clusters in the same run and — especially on Windows, where a just-closed listener lingers in `TIME_WAIT` — intermittently throws `EADDRINUSE` in `beforeEach`. The OS only hands out free ports, so collisions are impossible. Still give each cluster a unique `testRunId` to keep its on-disk DB/keypair paths from colliding. See `createWsTestCluster` in `packages/sync/src/__tests__/test-harness.ts`.
-- **Mock LLM**: implement the `LLMBackend` interface with `setTextResponse()` / `setToolThenTextResponse()` — see existing tests in `packages/agent`.
-- **Typecheck in tests**: the typecheck config excludes `__tests__/` directories, so missing fields on test-only fixtures can be silent. Mirror production shapes precisely when constructing `StreamChunk.done.usage` etc.
+- **File naming**: `*.test.ts` (unit, alongside source or under `__tests__/`), `*.integration.test.ts` (integration), `*.property.test.ts` (property-based), `e2e/*.spec.ts` (Playwright).
+- **Coverage ratchet**: `scripts/validate-coverage.ts` holds every testable package's total line and function coverage at or above `scripts/coverage-baseline.json` (ratcheting up toward 90%, never down; unloaded `src/` files count at 0%). When coverage rises, run `bun run scripts/validate-coverage.ts --measure --write-baseline` and commit the updated baseline. Measure serially (never `--parallel`, which under-reports) on the CI-pinned Bun version (`bun-version` in `.github/workflows/ci.yml`; Bun 1.4.0 over-reports).
+- **Test DBs and temp dirs**: prefer `new Database(":memory:")` when the DB is never reopened from a path. When a file-backed DB is required, allocate it under `os.tmpdir()` (never hardcoded `/tmp/...`, which fails on Windows runners) and clean up with `cleanupTmpDir` / `cleanupTmpDirSync` from `@bound/shared/test-utils` — bare `rmSync` with `maxRetries` still throws `EBUSY` on Windows when closing WAL/SHM or server handles outlive the retry budget.
+- **Multi-instance sync/server tests**: bind `Bun.serve({ port: 0 })` and read `server.port` back rather than choosing random ports (prevents `EADDRINUSE` and Windows `TIME_WAIT` collisions), while assigning each cluster a unique `testRunId` for on-disk keypair/DB isolation (`createWsTestCluster` in `packages/sync/src/__tests__/test-harness.ts`).
+- **Mock LLM**: implement `LLMBackend` (`setTextResponse()` / `setToolThenTextResponse()`, see `packages/agent` tests).
+- **Typecheck in tests**: package `tsconfig.json` files exclude `__tests__/`, so missing fields on test fixtures do not fail `bun run typecheck`. Match production shapes (`StreamChunk.done.usage`, etc.) explicitly.
 
 ## Critical Invariants
 
-These rules exist because violating them has historically caused real production incidents (sync loss, SQL injection risk, cache misses, hot loops). The list below is the index — the full explanation, rationale, and mitigation for each lives in [docs/invariants.md](docs/invariants.md). Read the linked section before writing code that touches the subject. They're numbered flat (no category grouping), because the numbers and the old category headings disagreed about order.
+Read [docs/invariants.md](docs/invariants.md) before touching SQL, sync reducers, context assembly, tool persistence, or inference/tool relay. It holds the numbered invariants (`#1`–`#24`; `#18` reserved as retired) and the `dangerouslyExecuteRawWrite` audit table, grouped into five areas:
 
-1. [Change-log outbox pattern](docs/invariants.md#1-change-log-outbox-pattern) — all writes to synced tables go through `insertRow()` / `updateRow()` / `softDelete()`, never raw SQL.
-2. [Soft deletes only](docs/invariants.md#2-soft-deletes-only) — flip `deleted = 0|1` via `softDelete()`; never physically `DELETE` a synced row.
-3. [Durable work and relay telemetry are local-only](docs/invariants.md#3-durable-work-and-relay-telemetry-are-local-only) — `durable_work` / `relay_cycles` use dedicated CRUD, not the outbox; legacy relay tables are deleted at N+1 and populated copies refuse startup.
-4. [Column-name validation](docs/invariants.md#4-column-name-validation) — any interpolated column name passes through `validateColumnName()`; values stay parameterized.
-5. [OCC filesystem](docs/invariants.md#5-occ-filesystem) — compare hash-to-hash, persist inside `BEGIN IMMEDIATE`, emit `file:changed` only after commit.
-6. [Events after commit](docs/invariants.md#6-events-after-commit) — `file:changed` / `changelog:written` fire after `COMMIT`, never mid-transaction.
-7. [Tool-message persistence](docs/invariants.md#7-tool-message-persistence) — persist each tool message before the next LLM call; batching causes context drift.
-8. [`bun:sqlite` `.get()` returns `null`](docs/invariants.md#8-empty-reads-return-null-not-undefined) — guard for `null`, not `undefined`, on empty reads.
-9. [LLM message roles diverge between layers](docs/invariants.md#9-llm-message-roles-diverge-between-layers) — `MessageRole` (DB) and `LLMMessage.role` (driver) are different unions.
-10. [`LLMMessage.content` can be `string | ContentBlock[]`](docs/invariants.md#10-message-content-is-string-or-contentblock-array) — handle both forms or break image/tool-use content.
-11. [Model-alias passthrough](docs/invariants.md#11-model-alias-passthrough) — never pass `payload.model` to `backend.chat()` from the relay processor.
-12. [Canonical edge relations](docs/invariants.md#12-canonical-edge-relations) — `memory_edges.relation` must be one of the 10 `CANONICAL_RELATIONS`.
-13. [Config schemas are closed (strict mode)](docs/invariants.md#13-config-schemas-are-closed-strict-mode) — declare every config field in its Zod schema or the loader rejects the file.
-14. [Hub response-kind routing](docs/invariants.md#14-hub-response-kind-routing) — response kinds remain in durable_work for the requester awaiter; they do not enter executeImmediate().
-15. [Platform intake affinity (optimization)](docs/invariants.md#15-platform-intake-affinity-optimization-not-a-requirement) — `intake` with a `platform` field prefers that connector's host, but the loop runs locally there; affinity saves a round-trip, it is not required.
-16. [Extended-thinking routing](docs/invariants.md#16-extended-thinking-routing) — `thinking` / `effort` fold into `reasoningConfig`; mirror new fields in `inferenceRequestPayloadSchema`.
-17. [Shared-config → router hand-off](docs/invariants.md#17-shared-config-to-router-hand-off) — new per-backend fields must be copied in `toRouterConfig()` or they never reach the router.
-18. [Forwarded message_id must reference a real `messages` row (RETIRED)](docs/invariants.md#18-forwarded-message_id-must-reference-a-real-messages-row-retired) — retired 2026-06-29; `ProcessPayload` / whole-loop delegation no longer exist (see #22).
-19. [`role: "system"` is forbidden in the `messages` table](docs/invariants.md#19-the-system-role-is-forbidden-in-the-messages-table) — use `role: "developer"` for injected system context.
-20. [No foreign key constraints on synced tables](docs/invariants.md#20-no-foreign-key-constraints-on-synced-tables) — replay inserts rows out of order; FK clauses would fail intermittently.
-21. [Client tools relay to the session host](docs/invariants.md#21-client-tools-relay-to-the-session-host-affinity-is-an-optimization) — a client tool relays (`client_tool`/`client_result`) to the WS-session host; affinity is an optimization, not a must-run-here.
-22. [One delegation path — consumer never re-assembles](docs/invariants.md#22-one-delegation-path--consumer-never-re-assembles) — the producer assembles + ships segments; the consumer resolves via `resolveSegments` and never re-assembles. No `process` kind, no files-offload.
-23. [Relay history is one range-pointer over confirmed-synced rows](docs/invariants.md#23-relay-history-is-one-range-pointer-over-confirmed-synced-rows) — a range covers a row only if its HLC ≤ `last_confirmed`; `getConfirmedSyncWatermark` is the sole anchor.
-24. [Assembly is pure over (DB, AssemblyContext)](docs/invariants.md#24-assembly-is-pure-over-db-assemblycontext) — `assembleContext` output depends only on `(DB, clock)`; "now" enters only via `AssemblyClock`.
+- [Storage, schema, and replication](docs/invariants.md#storage-schema-and-replication) (`#1`–`#4`, `#8`, `#12`, `#20`) — `insertRow` / `updateRow` / `updateRowIf` / `softDelete` outbox writes (`validate-outbox-invariant.ts`), `dangerouslyExecuteRawWrite` changelog-exempt writes (see the [outbox appendix](docs/invariants.md#appendix-outbox-exceptions-invariant-1)) and `// outbox-routed` CAS writes, centralized reads in `packages/core/src/repositories/` (`validate-read-centralization.ts`), soft deletes only, local-only `durable_work` / `relay_cycles`, `validateColumnName()`, `null` empty reads, `CANONICAL_RELATIONS`, and no `FOREIGN KEY` clauses on synced tables (`validate-no-fk-on-synced-tables.ts`).
+- [Transactions, events, and workspace persistence](docs/invariants.md#transactions-events-and-workspace-persistence) (`#5`, `#6`) — hash-to-hash OCC inside `BEGIN IMMEDIATE`, and emitting `file:changed` / `changelog:written` strictly after `COMMIT` (`validate-events-after-commit.ts`).
+- [Agent loop, messages, and context assembly](docs/invariants.md#agent-loop-messages-and-context-assembly) (`#7`, `#9`, `#10`, `#19`, `#24`) — immediate tool-message persistence, `MessageRole` vs `LLMMessage.role` (`developer` / `cache`), `string | ContentBlock[]` handling, forbidding `role: "system"` in `messages`, and pure `assembleContext()` over `(DB, AssemblyContext)`.
+- [Configuration, model routing, and LLM drivers](docs/invariants.md#configuration-model-routing-and-llm-drivers) (`#11`, `#13`, `#16`, `#17`) — logical-alias isolation on relay inference, `.strict()` Zod config schemas, `thinking` / `effort` routing, and copying every per-backend field in `toRouterConfig()`.
+- [Cross-host delegation and relay](docs/invariants.md#cross-host-delegation-and-relay) (`#14`, `#15`, `#18`, `#21`–`#23`) — producer-only assembly, single range-pointer over `getConfirmedSyncWatermark` (`validate-no-files-relay-offload.ts`), awaiter-owned response rows in `durable_work`, and optional host affinity for platform intake and `client_tool` / `client_result` relay.
 
 ## Common Gotchas
 
-Accumulated the hard way — check here before writing a bug report. The list below is the index; each links to the full writeup in [docs/gotchas.md](docs/gotchas.md).
+Check [docs/gotchas.md](docs/gotchas.md) before debugging unfamiliar failures or filing bug reports:
 
-- [AI SDK `usage.inputTokens` is the summed total, not non-cached input](docs/gotchas.md#ai-sdk-inputtokens-is-the-summed-total-not-non-cached-input)
-- [`global.fetch` pollution in tests](docs/gotchas.md#globalfetch-pollution-in-tests)
-- [TUI frame-capture tests are sensitive to ambient stdout state](docs/gotchas.md#tui-frame-capture-tests-and-ambient-stdout-state)
-- [SQLite `datetime()` vs ISO 8601](docs/gotchas.md#sqlite-datetime-vs-iso-8601)
-- [Zod v4 `z.record` requires two arguments](docs/gotchas.md#zod-v4-zrecord-needs-two-arguments)
-- [Typecheck is per-package](docs/gotchas.md#typecheck-is-per-package)
-- [`bun test packages/cli` prints init stdout — check the exit code](docs/gotchas.md#bun-test-cli-prints-init-stdout)
-- [Mixed positional + flag arg parsing in MCP bridge commands](docs/gotchas.md#mixed-positional-and-flag-arg-parsing)
-- [`loopContextStorage` (AsyncLocalStorage) scope](docs/gotchas.md#loopcontextstorage-scope-asynclocalstorage)
-- [bound CLI config and data dirs](docs/gotchas.md#bound-cli-config-and-data-dirs)
-- [Service daemons don't see your shell environment](docs/gotchas.md#service-daemons-dont-see-your-shell-environment)
-- [Stale binaries](docs/gotchas.md#stale-binaries)
-- [Universal 256 KiB tool-result cap](docs/gotchas.md#universal-256-kib-tool-result-cap)
-- [Oversized bash output offloads to a file](docs/gotchas.md#oversized-bash-output-offloads-to-a-file)
-- [`query` accepts PRAGMAs](docs/gotchas.md#query-accepts-pragmas)
-- [Thread `interface` tag](docs/gotchas.md#thread-interface-tag)
-- [Cross-provider `tool_use` portability (id and name)](docs/gotchas.md#cross-provider-tool_use-portability-id-and-name)
-- [`thinking`-signature portability](docs/gotchas.md#thinking-signature-portability)
-- [OpenAI Responses reserves tool names (`tool_search`, `shell`, …)](docs/gotchas.md#openai-responses-reserves-tool-names-tool_search-shell-)
-- [`boundless_bash` runs inside a filesystem sandbox by default](docs/gotchas.md#boundless_bash-runs-inside-a-filesystem-sandbox-by-default)
-- [Sandboxed commands can kill their own processes but cannot list them](docs/gotchas.md#sandboxed-commands-can-kill-their-own-processes-but-cannot-list-them)
-- [Mantle GPT-5.x automatic prompt cache is exact-match, not prefix](docs/gotchas.md#mantle-gpt-5x-automatic-prompt-cache-is-exact-match-not-prefix)
-- [`@ai-sdk/openai` injects `reasoning.summary` on Mantle Responses turns](docs/gotchas.md#ai-sdkopenai-injects-reasoningsummary-on-mantle-responses-turns)
-- [Encrypted reasoning is bound to the provider that minted it](docs/gotchas.md#encrypted-reasoning-is-bound-to-the-provider-that-minted-it)
-- [OpenAI-compatible providers never report cache-write tokens](docs/gotchas.md#openai-compatible-providers-never-report-cache-write-tokens)
-- [Importing a package can create logs/bound.log in cwd](docs/gotchas.md#importing-a-package-can-create-logsboundlog-in-cwd)
-- [Yard's `input` can arrive as JSON text, not a value](docs/gotchas.md#yards-input-can-arrive-as-json-text-not-a-value)
-- [`bun install` under the boundless sandbox writes its caches to tmpdir](docs/gotchas.md#bun-install-under-the-boundless-sandbox-writes-its-caches-to-tmpdir)
-- [`bun --cwd <pkg> run <script>` silently no-ops](docs/gotchas.md#bun---cwd-pkg-run-script-silently-no-ops)
-- [Tool-result content items must match ai@7's prompt schema](docs/gotchas.md#tool-result-content-items-must-match-ai7s-prompt-schema)
-- [Bun coverage thresholds are per-file, `--parallel` under-reports, and 1.4.0 over-reports](docs/gotchas.md#bun-coverage-thresholds-are-per-file---parallel-under-reports-and-140-over-reports)
-- [`.svelte` imports under `bun test` need the preloaded svelte plugin](docs/gotchas.md#svelte-imports-under-bun-test-need-the-preloaded-svelte-plugin)
-- [`.rejects.toThrow` on a timer-settled promise can pin `bun test` on Windows](docs/gotchas.md#rejectstothrow-on-a-timer-settled-promise-can-pin-bun-test-on-windows)
-- [Bun's `child_process.spawn` never emits `'spawn'` for 4-fd stdio on Windows](docs/gotchas.md#buns-child_processspawn-never-emits-spawn-for-4-fd-stdio-on-windows)
-- [pino 10.4 crashes once `Error.prepareStackTrace` has been deleted under Bun](docs/gotchas.md#pino-104-crashes-once-errorpreparestacktrace-has-been-deleted-under-bun)
+- [LLM drivers, AI SDK, and prompt caching](docs/gotchas.md#llm-drivers-ai-sdk-and-prompt-caching) — summed `usage.inputTokens` vs `noCacheTokens`, cross-provider `tool_use` / `thinking`-signature / provider-minted encrypted-reasoning portability, OpenAI reserved tool names, `ai@7` tool-result schema items, Mantle GPT-5.x prompt-cache and `@ai-sdk/openai` `reasoning.summary` behavior, and missing cache-write counters on OpenAI-compatible endpoints.
+- [Agent tools and runtime context](docs/gotchas.md#agent-tools-and-runtime-context) — universal 256 KiB tool-result cap, oversized bash file offloads, read-only PRAGMAs in `query`, JSON-stringified `yard` `input`, mixed positional/flag MCP arg parsing, `loopContextStorage` scope, and `threads.interface` tags.
+- [Boundless filesystem sandbox](docs/gotchas.md#boundless-filesystem-sandbox) — write confinement, `boundless_processes` vs denied `ps`/`pgrep`, nested `mxc` 1.1.0 seatbelt limits (`/sandbox off`), and confined tmpdir caches for `bun install`.
+- [CLI, services, logging, and data formats](docs/gotchas.md#cli-services-logging-and-data-formats) — `bound` config/data paths, service daemon env isolation (`--env`), stale binaries (`just install`), module-scope `createLogger()` creating `logs/bound.log` in `cwd`, SQLite `datetime()` vs ISO 8601, and two-argument `z.record` in Zod v4.
+- [Bun, build, test, and coverage](docs/gotchas.md#bun-build-test-and-coverage) — per-package `bun check`, `bun --cwd <pkg> run` silent no-op, `node-gyp` isolated-linker races (`validate-kotlin-not-link-built.ts`), `cli` test stdout, `global.fetch` cleanup, TUI stdout/TTY sensitivity, preloaded `.svelte` plugin, serial coverage measurement, `.rejects.toThrow` timer/MessageChannel hangs, Windows 4-fd `spawn` events, and `pino` 10.3.1 pinning.
 
 ## Recurring Checklists
 
 ### Adding a new synced table
 
-1. Declare the CREATE TABLE in `packages/core/src/schema.ts` (or `metrics-schema.ts` for observability tables) as a STRICT table with `deleted INTEGER NOT NULL DEFAULT 0` (if LWW) and `modified_at TEXT NOT NULL`. Mirror its columns in `BOUND_TABLE_COLUMNS` (`packages/core/src/db-types.ts`); `db-types.test.ts` fails on any table or column the DDL and the map disagree on.
-2. Add the name to `SyncedTableName` and `TABLE_REDUCER_MAP` in `packages/shared/src/types.ts`.
-3. If its primary key is not `id`, add an entry to `TABLE_PK_COLUMN` in `packages/core/src/change-log.ts`.
-4. Decide the reducer (`lww` or `append-only`) — wiring lives in `packages/sync/src/reducers.ts`, keyed off `TABLE_REDUCER_MAP`.
-5. Use only `insertRow` / `updateRow` / `softDelete` for writes — never raw SQL. A write that must intentionally skip the changelog (per-host hint, local-only metric, crash recovery, one-time migration) goes through `dangerouslyExecuteRawWrite(db, { sql, params, reason })` — the single bypass the outbox CI gate permits.
-6. Put reads in the repository layer (`packages/core/src/repositories/`): a per-table module for single-table finders, `repositories/queries/` for cross-table JOINs. Don't inline `db.query(...)` in feature code — `scripts/validate-read-centralization.ts` ratchets inline reads down against a baseline. (Reads of non-synced tables / arbitrary SQL stay raw and are excluded from the gate.)
-7. Add migration logic if upgrading existing deployments (see `metrics-schema.ts` for the `turns` INTEGER→TEXT id migration as a template).
-8. Update `docs/design/sync-protocol.md` if the reducer behavior is non-obvious.
-9. Add the table to `SNAPSHOT_TABLE_ORDER` in `packages/sync/src/ws-transport.ts` — this list controls the order in which tables are seeded to new spoke nodes. Typecheck fails until it lists every `SyncedTableName`.
-10. Decide whether the table joins `CONSISTENCY_TABLES` in `packages/core/src/change-log.ts`, which drives cross-host consistency checks, table-state digests, and auto-backfill. Every peer compares this list, so adding a table changes wire behaviour across the cluster.
+1. Declare `CREATE TABLE ... STRICT` in `packages/core/src/schema.ts` (or `metrics-schema.ts`) with `deleted INTEGER NOT NULL DEFAULT 0` and `modified_at TEXT NOT NULL`, and no `FOREIGN KEY` clauses. Mirror its columns in `BOUND_TABLE_COLUMNS` (`packages/core/src/db-types.ts`; enforced by `db-types.test.ts`).
+2. Add the table to `SyncedTableName` and `TABLE_REDUCER_MAP` (`"lww" | "append-only" | "credential-generation"`) in `packages/shared/src/types.ts` (reducer logic lives in `packages/sync/src/reducers.ts`).
+3. If the primary key is not `id`, add it to `TABLE_PK_COLUMN` in `packages/core/src/change-log.ts`.
+4. Add the table to `SNAPSHOT_TABLE_ORDER` in `packages/sync/src/ws-transport.ts` (enforced at typecheck) and decide whether it belongs in `CONSISTENCY_TABLES` in `packages/core/src/change-log.ts` (append at the end so existing table indices stay stable across peers).
+5. Route writes through `insertRow` / `updateRow` / `updateRowIf` / `softDelete` (`dangerouslyExecuteRawWrite` only for the changelog-exempt categories in the [invariants appendix](docs/invariants.md#appendix-outbox-exceptions-invariant-1): per-host hints/`siteId`-omitted fallbacks, host-scoped recovery/idempotent boot migrations, and requester-side generation-monotonic apply of an owner-sealed `credentials` row whose owner already writes `change_log`) and place reads in `packages/core/src/repositories/` (single-table module or `repositories/queries/` for JOINs).
+6. Add startup migration logic if upgrading existing databases (see `metrics-schema.ts`), and update [docs/design/core-infrastructure.md](docs/design/core-infrastructure.md) or [docs/design/sync-protocol.md](docs/design/sync-protocol.md) if reducer or wire behavior is non-obvious.
 
-`SYNCED_TABLE_NAMES` (core), the row-hash invalidation triggers, `getSyncedTableSchemas()`, the outbox audit, and the outbox/FK validator scripts all derive from `TABLE_REDUCER_MAP` and need no edit.
+`SYNCED_TABLE_NAMES`, row-hash invalidation triggers, `getSyncedTableSchemas()`, the runtime outbox audit, and the outbox/FK validator scripts derive from `TABLE_REDUCER_MAP` automatically.
 
 ### Adding a config field
 
-1. Add the field to the Zod schema in `packages/shared/src/config-schemas.ts` (remember `.strict()` mode means you MUST declare it or startup breaks).
-2. If the field propagates to the router, thread it through `toRouterConfig()` in `packages/cli/src/commands/start/inference.ts`.
-3. If it forwards over the relay, mirror it in `inferenceRequestPayloadSchema`.
-4. If it's per-backend, consider whether `BackendConfig`, `ModelResolution`, agent-loop, and relay-processor all need to know.
-5. Update the config example in `README.md` if the field is user-facing.
+1. Declare the field in `packages/shared/src/config-schemas.ts` (`.strict()` rejects undeclared keys at startup; mirror new top-level sections in `UNIFIED_CONFIG_SECTIONS` and `unifiedConfigSchema`).
+2. For model/backend fields, copy snake_case → camelCase in `toRouterConfig()` (`packages/cli/src/commands/start/inference.ts`, including `model_overrides` when applicable) and assert it in `packages/cli/src/__tests__/inference-config.test.ts`.
+3. Thread the field through `BackendConfig` / `ModelRouter`, `ModelResolution`, `bound-agent-loop.ts`, and `relay-processor.ts` as needed; if forwarded over the relay, mirror it in `inferenceRequestPayloadSchema` (`packages/shared/src/relay-schemas.ts`).
+4. Document user-facing fields in `packages/docs/src/content/docs/reference/configuration.md` (and `README.md` for top-level section changes).
 
 ### Adding an agent tool
 
-1. Create `packages/agent/src/tools/<name>.ts` exporting a `create<Name>Tool(ctx: ToolContext): RegisteredTool` factory function.
-2. Define a `ToolDefinition` with JSON schema parameters (flat params, proper types). The LLM receives structured JSON — no string parsing needed.
-3. Implement the `execute` handler: `(input: Record<string, unknown>) => Promise<BuiltInToolResult>`. Access `ctx.db`, `ctx.siteId`, `ctx.eventBus`, etc. via the closure.
-4. Register the factory in `packages/agent/src/tools/index.ts` by adding it to the `createAgentTools()` array.
-5. Add unit tests under `packages/agent/src/tools/__tests__/` — use real temp SQLite DBs, minimal `ToolContext` stubs.
-6. For grouped tools (multiple operations), use an `action` enum parameter to dispatch (see memory, skill tools).
-7. You don't need a per-tool byte cap for correctness — a universal 256 KiB backstop runs at the dispatch return (see `capToolResultContent` in the Common Gotchas list). But adding a per-tool cap with a domain-specific truncation message (like `read`'s line-aware cap or `query`'s row-aware cap) gives the LLM a more actionable error than the generic middle-truncation marker, so prefer it for tools whose outputs commonly approach the cap.
+1. Create `packages/agent/src/tools/<name>.ts` exporting `create<Name>Tool(ctx: ToolContext): RegisteredTool` with flat JSON Schema parameters (use an `action` enum for grouped tools) and register it in `createAgentTools()` (`packages/agent/src/tools/index.ts`).
+2. Add a `### \`<name>\`` section to `packages/agent/src/bundled-skills/bound-reference/references/tools.md` and regenerate `bundled-skills.generated.ts` with `bun run scripts/embed-bundled-skills.ts` (enforced by `bound-reference-tools-doc.test.ts` and `bundled-skills-sync.test.ts`).
+3. Add unit tests under `packages/agent/src/tools/__tests__/` and update `packages/docs/src/content/docs/reference/agent-tools.md`.
+4. A universal 256 KiB backstop (`capToolResultContent`) caps all tool outputs at dispatch, but add a domain-specific cap (row-aware or line-aware) when outputs routinely approach that limit so the model gets an actionable truncation hint.
 
 ## PR Expectations
 
-- `bun run lint` clean (or `bun run lint:fix` first)
-- `bun run typecheck` clean across all packages
-- No machine-local home paths or personal usernames in tracked files or commit messages (`bun run scripts/validate-no-local-paths.ts`, wired into `bun check` and CI `lint`)
-- Dead-code gate: `bun run knip` exits 0. Delete unused files, exports, and dependencies; if something is used dynamically (dynamic import, string-registered tool, embedded asset), suppress it in `knip.ts` with a one-line reason
-- Relevant tests added or updated
-- **User-facing changes ship with documentation in the same PR.** Update `packages/docs/src/content/docs/` (and `packages/docs/src/sidebar.ts` for new pages) when a change alters what an operator configures, invokes, or decides — a new or changed config field, CLI command or flag, tool action, API contract, setup step, or user-facing workflow. Follow the [documentation style guide](packages/docs/STYLE_GUIDE.md), including its boundary on what stays out of user docs: keep internal mechanics, UI micro-chrome, timing/cap constants, and bugfix edge cases in `docs/design/`, code, or tests rather than appending them to user guides. Purely internal work (refactors, test-only changes, perf, build plumbing) is exempt.
-- For user-visible changes: also update `README.md` and/or `docs/design/*`
-- For new invariants or gotchas: add them to [docs/invariants.md](docs/invariants.md) / [docs/gotchas.md](docs/gotchas.md) and add an index line here
-
-See the git log for commit message style — concise, conventional-commits-ish (`feat(web):`, `fix(llm):`, etc.), present tense.
+- `bun check` passes (`lint`, `typecheck`, and all `scripts/validate-*.ts` checks, including `validate-no-local-paths.ts` — no machine-local home paths or personal usernames in tracked files or commit messages).
+- `bun run knip` exits 0 (delete unused files, exports, and dependencies; if used dynamically, add a `knip.ts` suppression with a one-line reason).
+- Relevant unit, integration, or property tests added or updated, and per-package coverage floors in `scripts/coverage-baseline.json` respected.
+- **User-facing changes ship with operator docs in the same PR.** Update `packages/docs/src/content/docs/` (and `packages/docs/src/sidebar.ts` for new pages) whenever a change alters what an operator configures, invokes, or decides, and run `bun run --cwd packages/docs check`. Follow [packages/docs/STYLE_GUIDE.md](packages/docs/STYLE_GUIDE.md): keep internal mechanics, DB columns, timing/cap constants, and bugfix edge cases in `docs/design/`, `docs/invariants.md`, or `docs/gotchas.md`, not in user guides.
+- Update `README.md`, `docs/design/*`, [docs/invariants.md](docs/invariants.md), or [docs/gotchas.md](docs/gotchas.md) when architecture, invariants, or operational traps change.
+- Use concise, present-tense conventional commit subjects (`feat(web):`, `fix(llm):`, etc.).
 
 ## Further Reading
 
 - [README.md](README.md) — user-facing overview and quickstart
-- [docs/invariants.md](docs/invariants.md) — full explanations of the critical invariants indexed above
-- [docs/gotchas.md](docs/gotchas.md) — full writeups of the common gotchas indexed above
-- [docs/design/architecture.md](docs/design/architecture.md) — package dep graph and data flow
-- [docs/design/core-infrastructure.md](docs/design/core-infrastructure.md) — schema, config, outbox internals
-- [docs/design/sync-protocol.md](docs/design/sync-protocol.md) — ML-KEM/ML-DSA handshake, HLC, reducers, relay
-- [docs/design/agent-system.md](docs/design/agent-system.md) — agent loop, context pipeline, native tools
-- [docs/design/sandbox.md](docs/design/sandbox.md) — VFS, command framework, boundless filesystem sandbox
-- [docs/design/inference-backends.md](docs/design/inference-backends.md) — LLM driver shims, model routing
-- [docs/design/web-and-discord.md](docs/design/web-and-discord.md) — HTTP API, WS protocol, platform connectors
-- [Docs site — CLI & Operations](https://bound-agents.github.io/bound/operations/cli/) — operator-facing CLI reference
-- [Docs site — Configuration Reference](https://bound-agents.github.io/bound/reference/configuration/) — per-field reference for every config file
+- [docs/README.md](docs/README.md) — map of internal docs, normative specs, bundled skills, and operator docs
+- [docs/invariants.md](docs/invariants.md) — critical invariants and `dangerouslyExecuteRawWrite` audit table
+- [docs/gotchas.md](docs/gotchas.md) — runtime, provider, sandbox, and testing gotchas
+- [docs/design/architecture.md](docs/design/architecture.md) — package dependency graph and data flow
+- [docs/design/core-infrastructure.md](docs/design/core-infrastructure.md) — `@bound/shared` and `@bound/core` (schema, repositories, config, outbox)
+- [docs/design/sync-protocol.md](docs/design/sync-protocol.md) — `@bound/sync` (`mlkem1024-mldsa87` handshake, HLC, reducers, relay)
+- [docs/design/durable-work-spool.md](docs/design/durable-work-spool.md) — host-local `durable_work` spool, `workspool` command, and recovery
+- [docs/design/agent-system.md](docs/design/agent-system.md) — `@bound/agent` and `@bound/loop` (state machine, context assembly, caching, tools, scheduler, MCP)
+- [docs/design/sandbox.md](docs/design/sandbox.md) — `@bound/sandbox` VFS/unkernel shell and `boundless` OS sandboxes
+- [docs/design/inference-backends.md](docs/design/inference-backends.md) — `@bound/llm` drivers, bridge, catalog, and model routing
+- [docs/design/web-and-discord.md](docs/design/web-and-discord.md) — `@bound/web` server/WS/webhooks and `@bound/platforms` connectors
+- [docs/design/web-ui.md](docs/design/web-ui.md) — `@bound/web` Svelte 5 SPA design system, views, and MCP Apps
+- [docs/design/observability.md](docs/design/observability.md) — OpenTelemetry tracing, metrics, and span propagation
+- [packages/docs/STYLE_GUIDE.md](packages/docs/STYLE_GUIDE.md) — style guide for the [public docs site](https://bound-agents.github.io/bound/)

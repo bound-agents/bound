@@ -1,97 +1,53 @@
 # Sandbox Reference
 
-The **sandbox** is the environment your file tools (`bms_read`, `bms_write`, `bms_edit`) and
-`bms_bash` act on. It is a *virtual filesystem* (VFS) backed by the database, not the
-host's real disk. Understanding what is and is not in the sandbox saves you from
-two recurring mistakes: looking for host config inside it (it is not there — see
-`config.md`), and expecting a `bms_write` to be queryable in the `files` table on the
-same turn (the snapshot is deferred — see below).
+Bound separates **Bound Main Station** (the server-side database-backed VFS and `unkernel` Linux guest behind `bms_*`) from **Boundless Satellite Station** (the operator's host checkout behind `boundless_*`). Keeping the two apart prevents two recurring mistakes: editing VFS paths when you meant to edit a host repository, and querying SQLite `files` mid-turn expecting to see a `bms_write` that has not flushed yet.
 
-## What the VFS is
+## Server VFS (`ClusterFs`) and deferred persistence
 
-Two implementations, same interface:
+`bms_read`, `bms_read_structure`, `bms_write`, `bms_edit`, `bms_search`, `bms_find_symbol`, `bms_ast_query`, and `bms_bash` share an in-memory POSIX VFS (`ClusterFs`, a `MountableFs` over `InMemoryFs` with a 500 MiB runtime write-tracking ceiling):
 
-- **InMemoryFs** — a single-host in-memory tree.
-- **ClusterFs** — the multi-host variant whose contents replicate via the synced
-  `files` table, so a file you write on one host appears on others.
+- **Writable roots:** `/home/user` (default `cwd`) and `/tmp` (plus any explicit writable mount). `bms_write` and `bms_edit` reject paths outside writable roots and reject host-shaped paths (`C:\...`).
+- **Read-only `/mcp` mount:** live and peer-relayed MCP resources mount at `/mcp/<server>/...` with `EROFS` on writes and never enter workspace snapshots.
+- **Hydration (`HYDRATE_FS`) and end-of-loop flush (`FS_PERSIST`):** before each loop's pre-snapshot, Bound incrementally pulls active `files` rows modified since its last cursor (web uploads and synced peer writes). Workspace mutations stay in memory during the turn and flush to the synced `files` table (LWW) **once when the loop ends** (`persistWorkspaceChanges`: SHA-256 OCC inside `BEGIN IMMEDIATE`, `file:changed` emitted after `COMMIT`, 1 MiB per-file and 50 MiB total-diff caps).
 
-File contents live in the `files` table (synced, LWW). Writes go through
-**optimistic concurrency control** (OCC): persistence compares hash-to-hash
-inside a `BEGIN IMMEDIATE` transaction and emits `file:changed` events only after
-commit. You do not manage this — it is what keeps concurrent writers from
-clobbering each other — but it explains why a write is a transaction, not a
-syscall.
+**Deferred-snapshot gotcha:** mid-loop, a file written with `bms_write` or `bms_bash` is immediately visible to `bms_read` and subsequent `bms_bash` commands, while `SELECT ... FROM files` still reflects the pre-turn state until `FS_PERSIST` runs. Verify workspace writes with `bms_read`, not `query`. (Direct `files` inserts such as `show` snapshots, user uploads, and binary MCP resources commit immediately.)
 
-## The deferred-snapshot gotcha
+## The `unkernel` shell (`bms_bash`) and network access
 
-The `files` table is populated by an **end-of-agent-loop snapshot**, not on every
-individual `bms_write`. Mid-loop, after you `bms_write` a file, querying `files` for that
-path may show the *old* content or no row yet. The write is real and a subsequent
-`bms_read` sees it; only the synced catalog lags until the loop ends. Do not "verify"
-a write by querying `files` in the same turn and conclude it failed — `bms_read` the
-path instead.
+Every `bms_bash` call runs `sh -c <command>` inside a warm **`unkernel`** Linux VM (compiled to WebAssembly, emulated `aarch64` userland on a worker thread; requires WebAssembly JSPI). `/home/user` and `/tmp` sync between `ClusterFs` and the guest before and after each serialized command; `/mcp` attaches read-only. Anything written outside `/home/user` and `/tmp` (or left as a background daemon inside the guest) disappears whenever the VM idles out (5 min default), times out (exit `124`), aborts (exit `130`), or reloads network policy.
 
-## The 256 KiB tool-result cap
+**Network policy:**
+- Controlled by host `config` section `network.jail` (`packages/cli/src/commands/start/sandbox.ts`): when `network` is omitted or `jail: false` (default), the guest boots with `eth0` over host sockets; when `jail: true` (or if `network` config fails validation), the guest boots with loopback `lo` only.
+- Raw socket traffic from an unjailed `bms_bash` guest is **not** URL-filtered (`initSandbox` does not pass `network.allowedUrlPrefixes` to `createSandbox`, leaving `Sandbox.urlFilter` at `[]`, and `network.allowedUrlPrefixes` does not filter guest `eth0` sockets). Do not assume `curl` or TLS roots exist in the minimal builtin busybox initramfs either — verify available binaries before promising an HTTP fetch.
+- **Loop context & bridged host commands:** `loopContextStorage` (`AsyncLocalStorage` from `@bound/sandbox`) automatically passes `{ threadId, taskId }` into host commands bridged at `/run/kw/bin/<name>`: `workspool`, `bms-mcp` (installs cluster-replicated MCP servers jailed inside the guest, defaulting to `network: "deny"`), and connected/proxied MCP server CLIs. Commands invoked outside an agent loop (`boundctl`) have no loop store.
 
-Every tool result, regardless of kind, is bounded by a universal **256 KiB**
-backstop (`capToolResultContent`, `MAX_TOOL_RESULT_BYTES = 256 * 1024`).
-Over-cap output is **middle-cut** with a marker:
+## Output offloading and the 256 KiB tool-result cap
 
-```
-[truncated N bytes from middle; tool result exceeded 262144-byte cap —
- re-run with a narrower scope or pipe through head/grep]
+Large outputs pass through two bounds:
+
+1. **Shell offload (`50,000` chars):** `bms_bash` and the `boundless` shell tool offload outputs exceeding `50,000` characters to `/home/user/.tool-results/<toolCallId>.txt` (VFS) or `<tmpdir>/bound-tool-results/<uuid>.txt` (host) and return a `[Tool result offloaded: …]` pointer so you can inspect slices with `bms_read` / `boundless_read` or `grep`.
+2. **Universal 256 KiB backstop (`262,144` bytes):** every tool result across all kinds passes through `capToolResultContent` after per-tool caps (`bms_read` lines/bytes, `query` 1,000 rows). Over-cap results are middle-cut with:
+
+```text
+[truncated N bytes from middle; tool result exceeded 262144-byte cap — re-run with a narrower scope or pipe through head/grep]
 ```
 
-If a result looks like it is missing a chunk, grep for that marker — it is the cap
-firing, not a bug. The fix is to narrow scope (`head`, `grep`, a tighter path, a
-`LIMIT`), not to retry the same broad command. Per-tool caps (line-aware for
-`bms_read`, row-aware for `query`) run first; the 256 KiB cap is the final backstop.
+Narrow the query, path, or line range instead of retrying the same broad call.
 
-## Network access from the sandbox
+## Boundless Satellite Station (host workspace)
 
-`bms_bash` runs in a sandbox whose outbound network is gated by a URL filter
-(allowlist of prefixes). Do not assume arbitrary `curl`/`fetch` works — a given
-deployment's sandbox may have no HTTP client at all, or only an allowlisted set of
-destinations. If you need to fetch something, confirm the path exists before
-promising a fetch.
+When a `boundless` client is attached, `boundless_*` tools act on the operator's host filesystem (`cwd` in `<system-context>`, or `.worktrees/ws-<threadId>` under `boundless --workspace`). `boundless_copy` moves files between `"main"` (VFS) and `"satellite"` (host disk) without streaming bytes through model context.
 
-## Loop context
+Host confinement combines in-process path/DB guards with OS shell sandboxing (`~/.bound/less/config.{js,json}` `sandbox` policy):
 
-Commands running *inside* the agent loop automatically see `threadId` and
-`taskId` via `loopContextStorage` (an AsyncLocalStorage exported from
-`@bound/sandbox`). Commands invoked *outside* the loop (e.g. an operator running
-`boundctl`) do not. This is why a tool can know which thread it belongs to without
-being told.
-
-## The boundless distinction
-
-When the current thread is a **boundless** terminal session, you also have
-`boundless_read` / `boundless_write` / `boundless_edit` / `boundless_bash`. These
-act on the operator's **real local working directory**, NOT the VFS. They are a
-different filesystem entirely. The two environments have names so you can keep them
-straight:
-
-- **Bound Main Station** — the sandbox VFS (synced, database-backed), reached through
-  `bms_read` / `bms_write` / `bms_edit` / `bms_bash`.
-- **Boundless Satellite Station** — the boundless host's actual disk in the boundless
-  cwd (not synced), reached through `boundless_*`.
-
-Mixing them up is a common error: editing a real repo file requires `boundless_edit`,
-while `bms_edit` would (silently, harmlessly) write into the VFS instead. The
-`boundless_copy` tool moves bytes between the two stations without round-tripping
-through your context — its `source`/`target` take `"main"` (the VFS) or `"satellite"`
-(the host disk).
-
-Boundless shell writes are OS-confined: seatbelt on macOS, bubblewrap on Linux, and a
-Bound-owned one-shot AppContainer lowbox on Windows. The Windows backend has no persisted
-session fallback. It keeps `.git/config` and `.git/hooks` read-only while ordinary Git
-state remains writable, kills descendant process trees through a Job
-Object, and leaves profile/ACL/journal cleanup to its watcher. If host policy blocks
-unprivileged AppContainer profile creation, the default `onUnavailable: "error"` refuses
-the command with guidance; `"passthrough"` is an explicit, visibly unsandboxed fallback.
+- **Shell tool naming:** `boundless` registers `boundless_bash` (POSIX), `boundless_pwsh` (PowerShell), or `boundless_cmd` (`cmd.exe`) matching the host shell. Check your live declarations rather than assuming `boundless_bash`.
+- **Write confinement:** writes are restricted to the session `policyCwd` (passing per-call `cwd` changes path resolution / spawn directory without widening write roots), `os.tmpdir()` / `/tmp`, linked-worktree `gitdir`/`commondir`, and `sandbox.writablePaths`. `db-guard` always refuses `boundless_write`, `boundless_edit`, and `boundless_copy` writes to `bound.db` (and `-wal`/`-shm`/`-journal` or `data/*.db` files).
+- **Read posture & subtree context:** `profile: "default"` follows host user read permissions on POSIX and selective toolchain/cache/Git grants (plus `sandbox.readPaths`) on Windows; `profile: "strict"` and `sandbox.denyRead` block credential stores and Bound key material (`vault.key`, `host.ml-dsa-87.key`, `host.psk`) across both OS sandboxes and `boundless_*` file/search/code-intel tools. `boundless_read` automatically appends unseen `AGENTS.md` / `CLAUDE.md` files between the session root and the read file's directory.
+- **OS shell backends & `.git` protection:**
+  - **macOS (`@microsoft/mxc-sdk` seatbelt)** and **Linux (`@microsoft/mxc-sdk` bubblewrap)**: hide the host process table (`ps`/`pgrep`/`pkill` fail inside the shell — use `boundless_processes` to list processes or signal session descendants) and forbid nested sandboxes unless the operator sets TUI `/sandbox off`. `boundless_*` file tools block writes to `.git/hooks`, `.git/config`, `.git/config.worktree`, `core.hooksPath`, and worktree pointers on all OSes; bubblewrap also mounts them read-only in the shell, whereas macOS seatbelt cannot subtract a read-only subpath from writable `cwd` for shell commands.
+  - **Windows (`bound-lowbox.exe`):** one-shot AppContainer lowbox with capability-SID DACLs, Job Object tree termination, `cleanup-watch` journal/handle pinning, read-only `.git` control surfaces and `--deny-read` protected DACLs, built-in POSIX shims for `#!/bin/sh` hooks, and a scoped HTTPS Git credential broker (`boundless_processes` is unsupported on Windows).
+  - **Startup failure mode (`onUnavailable`):** defaults to `"error"` (fails closed if seatbelt, bubblewrap, or unprivileged `CreateAppContainerProfile` is unavailable); `"passthrough"` runs unsandboxed with an explicit `ran UNSANDBOXED` banner. Only the local operator can toggle per-thread `/sandbox allow <path>|off|on` in the TUI.
 
 ## What is NOT in the sandbox
 
-Host configuration. The `config/` directory lives on the host's real disk and is
-loaded into `AppContext.config` at startup behind strict Zod schemas — it is not a
-VFS path and `bms_read`/`bms_bash` cannot reach it. See `config.md`.
+Host `config/` and `data/` (`bound.db`, `vault.key`, `host.ml-dsa-87.key`) never appear in the VFS and cannot be reached from `bms_read` or `bms_bash`. See `references/config.md`.

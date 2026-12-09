@@ -1,459 +1,195 @@
 # Inference Backends
 
-LLM driver shims and model routing — the `@bound/llm` package.
+`@bound/llm` (`packages/llm/src/`) implements Bound's provider driver shims, Vercel AI SDK wire bridge, dynamic model catalog, and host-local `ModelRouter`. It has no dependency on `@bound/core` or SQLite: database-backed config translation, cross-host model advertisement, and cluster-wide route selection live in the layers above it.
+
+**Normative specifications:**
+- [`specs/2026-11-21-model-catalog.md`](specs/2026-11-21-model-catalog.md) — layered metadata resolution, provider discovery, `models.dev` fallback cache, structural logical-model grouping, and driver fallback capabilities (`R-MC*`).
+- [`specs/2026-11-21-model-routing.md`](specs/2026-11-21-model-routing.md) — `RouteId` vs logical model identity, candidate ranking, thread stickiness, local route health, and route-failure vs model-refusal handling (`R-RT*`).
+
+For cross-cutting rules and provider wire traps, see [Critical Invariants](../invariants.md) (`#9`–`#11`, `#13`, `#16`–`#17`) and [Common Gotchas](../gotchas.md#llm-drivers-ai-sdk-and-prompt-caching).
 
 ---
 
-## @bound/llm
+## Table of Contents
 
-The LLM package provides a unified streaming interface over multiple model providers. All drivers implement the same `LLMBackend` interface, and a `ModelRouter` selects the appropriate driver at call time.
-
-### Core Types
-
-**Source:** `packages/llm/src/types.ts`
-
-#### LLMBackend
-
-```typescript
-interface LLMBackend {
-  chat(params: ChatParams): AsyncIterable<StreamChunk>;
-  capabilities(): BackendCapabilities;
-}
-```
-
-Every driver is an `LLMBackend`. `chat` returns an async iterable so callers can process tokens as they arrive without buffering the entire response.
-
-#### ChatParams
-
-```typescript
-interface ChatParams {
-  model?: string;
-  messages: LLMMessage[];
-  tools?: ToolDefinition[];
-  max_tokens?: number;
-  temperature?: number;
-  system?: string;
-  system_suffix?: string;
-  cache_breakpoints?: number[];
-  cache_ttl?: "5m" | "1h";
-  thinking?: { type: "enabled"; budget_tokens: number };
-  signal?: AbortSignal;
-}
-```
-
-`model` is optional; if omitted, the driver uses the model from its constructor config. `system_suffix` carries varying system context placed AFTER the cached system prefix — when `cache_breakpoints` is set, it is sent as a separate uncached system block so it does not bust the prompt cache; otherwise it is appended to `system`. `cache_breakpoints` is an array of message indices at which to insert Anthropic prompt caching markers — ignored by drivers that do not support prompt caching. `cache_ttl` selects the cache-tier requested at the breakpoint; it is forwarded by `ai-sdk-bridge.toModelMessages` as `ttl` on the `cachePoint` (Bedrock) or `cache_control` (Anthropic) attribute. Bedrock `"1h"` is supported only on Claude Opus 4.5+, Sonnet 4.5+, and Haiku 4.5+; setting `"1h"` on an unsupported model falls back to default. `thinking` enables extended thinking (Anthropic / Bedrock produce reasoning content blocks; other backends silently ignore it). `signal` is an optional `AbortSignal`; every driver under `packages/llm/src/drivers/` (Anthropic, Bedrock, Bedrock Mantle, Bedrock namespace, OpenAI-compatible, OpenCode Go, umans, GitHub Copilot, ChatGPT OAuth) forwards it and aborts the in-progress stream when it fires.
-
-#### LLMMessage
-
-```typescript
-type LLMMessage = {
-  role: "user" | "assistant" | "system" | "tool_call" | "tool_result";
-  content: string | ContentBlock[];
-  tool_use_id?: string;   // set on tool_result messages
-  model_id?: string;
-  host_origin?: string;
-};
-```
-
-`tool_call` and `tool_result` are Bound-internal roles that each driver translates into its provider's native representation before sending the request.
-
-The shared bridge `packages/llm/src/ai-sdk-bridge.ts` (`toModelMessages`, `mapChunks`) is the single hand-off point from the Bound message shape to the AI SDK / provider message shapes. It exports `sanitizeToolUseId(id)` — `[a-zA-Z0-9_-]` charset rewrite followed by `slice(0, MAX_TOOL_USE_ID_LENGTH)` (64) — and re-uses `sanitizeToolName(name)` from `stream-utils.ts` (`[a-zA-Z0-9_-]{1,64}` with `unknown` empty fallback). Both are deterministic and idempotent so pairing between a `tool_use` and its `tool_result` is preserved across rewrites. The safe charset+length envelope is a strict subset of every supported provider's accepted shape, so the rewrite is lossless on the wire and avoids per-provider branching.
-
-Sanitization runs at two layers, both belt-and-suspenders for different reasons:
-
-1. **Streaming boundary** (`mapChunks`): `tool-input-start` / `-delta` / `-end` events sanitize id and name before yielding the matching `StreamChunk`s, so fresh tool calls land in the DB already wire-legal. A warn log fires only when length truncation occurred (`sanitized.length < input.length`); charset-only diffs stay silent because they're expected steady state for AI SDK fallback ids.
-2. **Read boundary** (`toModelMessages`): same sanitization re-applied at all four tool_use sites — assistant `tool_call`-role tool_use parts, inline assistant content tool_use parts, `tool_result.tool_use_id`, and the `toolNameById` lookup index (keys + values, so tool_result resolution returns the sanitized name). On freshly-sanitized data this is an idempotent no-op; the real value is recovery — already-poisoned historical rows self-heal on next assembly without manual DB surgery.
-
-Both layers exist because tool ids and names persist in the `messages` table and must stay valid when a thread moves between providers:
-- **Charset**: the OpenAI-compatible path synthesizes ids of the shape `functions.<name>:<index>` when the upstream emits no explicit id. Stricter providers (Anthropic enforces `^[a-zA-Z0-9_-]+$`) reject the entire request on such ids, so the charset rewrite keeps a thread routable across providers.
-- **Length**: a provider can leak chat-template tokens into the stream, which the AI SDK collapses into an id or name longer than 64 characters. Bedrock rejects both the `toolUse` and the matching `toolResult` on length and pattern validation. The length cap prevents new occurrences, and the read-boundary pass repairs rows already stored.
-
-When adding a new id-bearing or name-bearing field at the bridge boundary, route it through `sanitizeToolUseId` / `sanitizeToolName`.
-
-#### ContentBlock
-
-```typescript
-type ContentBlock =
-  | { type: "text"; text: string }
-  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | { type: "image"; source: ImageSource; description?: string }
-  | { type: "document"; source: ImageSource; text_representation: string; title?: string };
-```
-
-#### ImageSource
-
-```typescript
-type ImageSource =
-  | { type: "base64"; media_type: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string }
-  | { type: "file_ref"; file_id: string };
-```
-
-`base64` is used for inline images under 1 MB. `file_ref` is used when an image is stored in the `files` table (at or above 1 MB), referencing it by its file ID rather than embedding the data directly. The context assembly pipeline substitutes unsupported blocks when `ContextParams.targetCapabilities` is set: image blocks become `[Image: description]` text annotations for non-vision backends, and document blocks always become their `text_representation` regardless of backend.
-
-#### StreamChunk
-
-All drivers emit the same discriminated union:
-
-```typescript
-type StreamChunk =
-  | { type: "text";           content: string }
-  | { type: "thinking";       content: string }
-  | { type: "tool_use_start"; id: string; name: string }
-  | { type: "tool_use_args";  id: string; partial_json: string }
-  | { type: "tool_use_end";   id: string }
-  | { type: "done"; usage: {
-      input_tokens: number;
-      output_tokens: number;
-      cache_write_tokens: number | null;
-      cache_read_tokens: number | null;
-      estimated: boolean;
-    }}
-  | { type: "error"; error: string };
-```
-
-A complete tool call sequence is: `tool_use_start` -> one or more `tool_use_args` -> `tool_use_end`. The stream always terminates with `done`.
-
-`cache_write_tokens` and `cache_read_tokens` are only populated by the AnthropicDriver and BedrockDriver when prompt caching is active; other drivers set them to `null`. `estimated: true` indicates the values were estimated rather than returned directly by the API.
-
-#### BackendCapabilities
-
-```typescript
-interface BackendCapabilities {
-  streaming: boolean;
-  tool_use: boolean;
-  system_prompt: boolean;
-  prompt_caching: boolean;
-  vision: boolean;
-  extended_thinking: boolean;
-  max_context: number;
-}
-```
-
-Used by callers to determine which features are available before constructing a request.
-
-#### LLMError
-
-```typescript
-class LLMError extends Error {
-  constructor(
-    message: string,
-    public provider: string,
-    public statusCode?: number,
-    public originalError?: Error,
-    public retryAfterMs?: number,
-  )
-}
-```
-
-All drivers throw `LLMError` on connection failures and non-2xx HTTP responses. `retryAfterMs` is populated by `checkHttpError` in `error-utils.ts`, which parses the `Retry-After` header on 429 and 529 responses (converting seconds to milliseconds, defaulting to 60 000 ms if the header is absent or non-numeric). The agent loop passes this value to `modelRouter.recordRouteFailure()` when failing over to another route. `mapError` in `bridge/errors.ts` also parses usage-limit reset times (`x-ratelimit-reset-*` and `anthropic-ratelimit-*-reset` headers, a `resets_at` / `resets_in_seconds` body field, or a "reset at <time>" message) into `LLMError.resetsAt`, appends the reset instant to the message, and uses it as `retryAfterMs` when no `Retry-After` was sent.
-
-When the AI SDK fails while reading a 2xx body (`APICallError("Failed to process successful response", statusCode: 200)`), there is no response body to quote. `mapError` instead appends a bounded summary of the error's `cause` chain (up to three links, `code-or-name: message`), e.g. `Failed to process successful response — ECONNRESET: socket hang up`. The payload embedded in `TypeValidationError` / `JSONParseError` messages (`Value: …` / `Text: …`) is stripped. `classifyRouteError` in `@bound/loop` classifies a 2xx failure as `transport` when the message or cause chain shows a dropped socket or a terminated stream (`ECONNRESET`, `EPIPE`, `UND_ERR_SOCKET`, `terminated`, `Premature close`, `fetch failed`, `AbortError`). Any other 2xx failure, such as a schema or parse error, stays `driver_bug`.
+1. [Layer Boundaries](#layer-boundaries)
+2. [Core Contracts](#core-contracts)
+3. [Backend Factory and Provider Drivers](#backend-factory-and-provider-drivers)
+4. [AI SDK Wire Bridge](#ai-sdk-wire-bridge)
+5. [Dynamic Catalog and Self-Configuration](#dynamic-catalog-and-self-configuration)
+6. [ModelRouter and Local Route Health](#modelrouter-and-local-route-health)
+7. [Higher-Layer Resolution and Daemon Wiring](#higher-layer-resolution-and-daemon-wiring)
 
 ---
 
-### OllamaDriver
+## Layer Boundaries
 
-**Source:** `packages/llm/src/ollama-driver.ts`
+Inference responsibilities split across three packages so `@bound/llm` stays storage-agnostic and testable without a database:
 
-Targets a locally running Ollama instance. Streams responses over NDJSON: the response body is read line-by-line, and each line is parsed as a separate JSON object.
-
-```typescript
-const driver = new OllamaDriver({
-  baseUrl: "http://localhost:11434",  // default if using createModelRouter
-  model: "llama3.2",
-  contextWindow: 4096,
-});
-```
-
-**Protocol details:**
-- POST to `<baseUrl>/api/chat` with `stream: true`.
-- Each line in the response body is a complete `OllamaStreamResponse` JSON object.
-- The final object has `done: true` and carries `prompt_eval_count` / `eval_count` for token usage.
-- Tool calls arrive in a single non-streaming chunk on the `message.tool_calls` array; the driver synthesises the `tool_use_start` / `tool_use_args` / `tool_use_end` sequence from them.
-
-**Capabilities:** streaming, tool use, system prompt, extended thinking. No prompt caching or vision.
-
----
-
-### AnthropicDriver
-
-**Source:** `packages/llm/src/anthropic-driver.ts`
-
-Targets the Anthropic Messages API at `https://api.anthropic.com/v1/messages`. Streams responses over SSE (Server-Sent Events).
-
-```typescript
-const driver = new AnthropicDriver({
-  apiKey: process.env.ANTHROPIC_API_KEY!,
-  model: "claude-opus-4-5",
-  contextWindow: 200000,
-});
-```
-
-**Protocol details:**
-- POST to `https://api.anthropic.com/v1/messages` with `stream: true`.
-- Headers: `x-api-key`, `anthropic-version: 2023-06-01`.
-- Each SSE line prefixed with `data: ` carries an `AnthropicStreamEvent`. Relevant event types:
-  - `content_block_start` with `content_block.type === "tool_use"` — emits `tool_use_start`.
-  - `content_block_delta` with `delta.type === "text_delta"` — emits `text`.
-  - `content_block_delta` with `delta.type === "input_json_delta"` — accumulates partial tool arguments.
-  - `content_block_stop` — if a tool was in progress, emits `tool_use_args` with the accumulated JSON, then `tool_use_end`.
-  - `message_stop` — emits `done`.
-
-**Prompt caching:** When `cache_breakpoints` is set in `ChatParams`, the driver attaches `cache_control: { type: "ephemeral" }` to the messages at those indices before sending the request. This instructs Anthropic's API to cache the KV state up to those points.
-
-**Capabilities:** streaming, tool use, system prompt, prompt caching, vision, extended thinking.
-
----
-
-### BedrockDriver
-
-**Source:** `packages/llm/src/bedrock-driver.ts`
-
-Targets the AWS Bedrock Converse Stream API. Uses the `@aws-sdk/client-bedrock-runtime` SDK's `ConverseStreamCommand`, so the standard AWS credential chain (env vars, shared config, instance profile, etc.) applies. An optional `profile` config selects a named credentials profile.
-
-```typescript
-const driver = new BedrockDriver({
-  region: "us-east-1",
-  model: "anthropic.claude-opus-4-5-20251101-v1:0",
-  contextWindow: 200000,
-});
-```
-
-**Protocol details:**
-- Uses `BedrockRuntimeClient.send(new ConverseStreamCommand(...))`; the SDK handles SigV4 signing, endpoint construction, and event-stream framing. The driver iterates the SDK's async event iterator directly.
-- Events are delivered as discriminated objects with camelCase keys: `contentBlockStart` (may carry `start.toolUse`), `contentBlockDelta` (`delta.text`, `delta.toolUse.input`, or `delta.thinking.text`), `contentBlockStop`, and `metadata`.
-- Token usage is reported on the `metadata` event, including `cacheWriteInputTokens` / `cacheReadInputTokens` when prompt caching is active.
-- Tool ids and names are sanitised at the shared AI SDK bridge (see "Shared bridge" above for both layers and the recovery semantics) — not in the driver itself.
-- `clampBedrockMaxOutputTokens` bounds the Converse `inferenceConfig.maxTokens`. Bedrock treats a 128000-token output limit as exclusive (127999 succeeds, 128000 returns HTTP 400), so a request at that limit is sent as 127999. For Anthropic `enabled` thinking, `@ai-sdk/amazon-bedrock` sends `maxTokens = maxOutputTokens + budgetTokens`; the driver lowers the visible-output share so the sum stays at or under the ceiling.
-
-**Capabilities:** streaming, tool use, system prompt, prompt caching, vision, extended thinking.
-
----
-
-### OpenAICompatibleDriver
-
-**Source:** `packages/llm/src/openai-driver.ts`
-
-Targets any endpoint that speaks the OpenAI Chat Completions API. Suitable for OpenAI itself, Azure OpenAI, vLLM, and other compatible servers.
-
-```typescript
-const driver = new OpenAICompatibleDriver({
-  baseUrl: "https://api.openai.com/v1",
-  apiKey: process.env.OPENAI_API_KEY!,
-  model: "gpt-4o",
-  contextWindow: 128000,
-});
-```
-
-**Protocol details:**
-- POST to `<baseUrl>/chat/completions` with `stream: true` and `Authorization: Bearer <apiKey>`.
-- Streams SSE. The sentinel `data: [DONE]` terminates the stream.
-- Tool calls stream incrementally: each chunk may carry a `tool_calls` array with a `function.arguments` fragment. The driver maintains a per-index state map and emits `tool_use_start` on the first chunk for a given tool index, `tool_use_args` for each argument fragment, and `tool_use_end` when the stream finishes (detected via `finish_reason`).
-
-**Capabilities:** streaming, tool use, system prompt, extended thinking. No prompt caching or vision.
-
----
-
-### ModelRouter
-
-**Source:** `packages/llm/src/model-router.ts`
-
-`ModelRouter` holds a registry of named backends and routes `chat` calls to the right one. It is constructed from a `ModelBackendsConfig` using `createModelRouter`.
-
-#### Configuration
-
-```typescript
-interface BackendConfig {
-  id: string;
-  provider: string;  // "anthropic" | "bedrock" | "bedrock-mantle" | "openai-compatible" | "cerebras" | "zai" | "opencode-go" | "umans" | "chatgpt-oauth" | "github-copilot"
-  providerMode?: "anthropic" | "openai_responses";  // required for bedrock-mantle
-  model: string;
-  baseUrl?: string;
-  contextWindow?: number;
-  [key: string]: unknown;  // provider-specific fields (apiKey, region, profile,
-                           //   pricePerMInput, thinking, and an optional
-                           //   `capabilities: Partial<BackendCapabilities>` that merges
-                           //   over driver-reported capabilities)
-}
-
-interface ModelBackendsConfig {
-  backends: BackendConfig[];
-  default: string;  // must match one of the ids in backends
-}
-```
-
-Provider-specific extra fields:
-
-| Provider | Required extra fields | Optional extra fields |
+| Layer | Entry points | Owns |
 |---|---|---|
-| `anthropic` | `apiKey` | `contextWindow` (default 200 000) |
-| `bedrock` | `region` | `profile`, `contextWindow` (default 200 000) |
-| `bedrock-mantle` | `region`, `providerMode` | `profile`, `baseUrl`, `contextWindow` (default 272 000). `providerMode: "openai_responses"` routes to `/openai/v1/responses`; `"anthropic"` routes to `/anthropic/v1/messages`. Both use SigV4. |
-| `openai-compatible` | `apiKey` | `baseUrl` (default `http://localhost:8000`), `contextWindow` (default 8 192) |
-| `cerebras` | `apiKey` | `baseUrl` (default `https://api.cerebras.ai/v1`), `contextWindow` (default 128 000) |
-| `zai` | `apiKey` | `baseUrl` (default `https://api.z.ai/api/coding/paas/v4`), `contextWindow` (default 128 000) |
-| `umans` | `apiKey` | `baseUrl` (default `https://api.code.umans.ai`) — **no** `model`/`contextWindow`/pricing (self-configuring) |
-| `chatgpt-oauth` | — (browser-flow token store) | `tokenStorePath` (default `<configDir>/chatgpt-auth.json`). No `apiKey`; no `model` means a self-configuring namespace over the Codex `/models` inventory. |
-| `github-copilot` | — (device-flow token store) | `tokenStorePath` (default `<configDir>/copilot-auth.json`), `contextWindow` (default 128 000). No `apiKey`; the plan-specific API endpoint is discovered and host-validated from the account lookup. Each model is routed to Anthropic Messages, OpenAI Responses, or chat completions by its catalog `supported_endpoints` (name heuristic on catalog miss); `model: "auto"` resolves a per-request session. |
+| Driver, bridge, catalog & local registry | `@bound/llm` (`backend-factory.ts`, `drivers/`, `bridge/`, `catalog/`, `model-router.ts`, `route-health.ts`) | `LLMBackend` streaming shims, `LLMMessage` <-> AI SDK conversion, pure catalog/grouping resolution, local `ModelsDevCache`, `ModelRouter` backend map, and host-local `RouteHealth`. |
+| Daemon bootstrap & hot reload | `@bound/cli` (`commands/start/inference.ts`, `commands/start/oauth-providers.ts`) | `toRouterConfig()` (`snake_case` -> `camelCase` hand-off), `wireBackendReadiness()` (`ModelRegistrar`), coalesced `resolveGateApplyAdvertise()` catalog passes, `hosts.models` advertisement, and OAuth token-store wiring. |
+| Cluster routing & turn execution | `@bound/agent` (`model-resolution.ts`, `effort-resolution.ts`, `bound-agent-loop.ts`, `relay-processor.ts`) + `@bound/loop` (`error-classification.ts`) | `resolveModel()` candidate pooling across local `ModelRouter` and remote `hosts.models`, `routing.model_roles` lookup, thread stickiness, route drains, same-route retries vs failover, refusal fallback walks, and runtime effort resolution. |
 
-`cerebras` and `zai` are thin wrappers that delegate to `OpenAICompatibleDriver` with provider-specific defaults. A `zai` request that carries tools also sets `tool_stream: true`, because z.AI otherwise sends each tool call's arguments as one finished delta and the live tool-input preview (`tool_use_args` stream chunks) has nothing to show until the call completes. Anthropic tool calls stream incrementally without extra configuration: `@ai-sdk/anthropic` sets `eager_input_streaming` on every tool in a streaming request.
+---
 
-OAuth token stores: `resolveTokenStorePath(configDir, provider, explicit?)` (`packages/llm/src/token-store-path.ts`) is the one resolver for `chatgpt-oauth` / `github-copilot` store files. `bound login --token-store-path` (writer) and `toRouterConfig(raw, configDir)` (reader) both call it, so an absolute path is used as-is, a relative path resolves against `configDir`, and an omitted one becomes `<configDir>/chatgpt-auth.json` or `<configDir>/copilot-auth.json`. The factory keys one token manager per resolved path, so backends sharing a file share one refresh-token lineage, and backends on different files are independent accounts. The factory passes `originDetail: config.id` to both drivers, giving `reasoning_origin` the form `${siteId}:${provider}:${backendId}`; two accounts on one host mint distinct origins, while a namespace's expanded per-model backends inherit the namespace id and share one.
+## Core Contracts
 
-#### umans — self-configuring backend (`readiness` seam)
+**Source:** `packages/llm/src/types.ts`, `fallback-policy.ts`, `model-declined.ts`, `image-utils.ts`
 
-`umans` is the first implementer of the optional, provider-neutral
-`LLMBackend.readiness` contract (`{ isReady(); start(registrar); dispose() }`)
-plus the `ModelDescriptor` / `ModelRegistrar` types — all optional, so the five
-existing drivers omit them and behave synchronously as before.
+Every provider driver implements `LLMBackend`:
 
-A umans config entry constructs ONE not-ready **namespace** placeholder under
-its config `id`. The router holds a generic `notReady: Set<string>` (parallel to
-`rateLimits`) seeded from any backend exposing `readiness`; not-ready ids are
-excluded from `listEligible`/`listBackends` and `resolveModel` defers to them as
-`transient-unavailable`. The CLI-layer helper `wireBackendReadiness`
-(`packages/cli/src/commands/start/inference.ts`, called at startup and from the
-SIGHUP handler) calls `readiness.start(registrar)` with a registrar bound to the
-live shared config + router. The driver background-fetches `/v1/models/info` +
-`/v1/models` + `/v1/usage` (with retry/backoff, AbortController-cancellable on
-`dispose()`), derives the full lineup, then calls
-`registrar.register(...)`. The registrar appends one snake_case pricing row per
-model id to the shared config array (the source `calculateTurnCost` reads),
-then uses the **provider-agnostic** router primitives
-`addDynamicBackend`/`clearNotReady`/`removeBackend`/`redirectDefault` to make the
-N model ids selectable and drop the placeholder, then re-advertises. The router
-itself never writes `appContext.config` (package boundary: `@bound/llm` has no
-`@bound/core` dependency). `reload()` disposes superseded readiness handles before
-reassigning so a late fetch can't register into the live router.
+- **`chat(params: ChatParams): AsyncIterable<StreamChunk>`** — streams normalized `StreamChunk` events (`heartbeat`, `text`, `thinking`, `tool_use_start`, `tool_use_args`, `tool_use_end`, `error`, and terminal `done`). `ChatParams` carries `messages`, `system`, `tools`, `tool_choice`, `max_tokens`, `temperature`, `top_p`, `thinking` (`enabled` | `adaptive` | `disabled`), free-form `effort`, `cache_ttl`, `threadId`, `fallback_policy`, `fallback_models`, `resolveFileRef`, and `signal`.
+- **`capabilities(): BackendCapabilities`** — baseline flags (`streaming`, `tool_use`, `system_prompt`, `prompt_caching`, `vision`, `extended_thinking`) plus optional `max_context`. Static backends constructed without `context_window` in local config receive `UNRESOLVED_CONTEXT_WINDOW = 0` (`max_context: 0`), keeping them ineligible until catalog resolution supplies a window.
+- **`fallbackSupport(): DriverFallbackSupport`** — static protocol flags (`server_side_auto`, `publishes_allowed_targets`, `supports_fallback_credit`) so refusal-fallback planning branches on declared capabilities rather than provider names.
+- **`readiness?: BackendReadiness`** — present on self-configuring namespace backends (`isReady()`, `start(registrar)`, `dispose()`).
+- **`refreshAuth?(): Promise<boolean>`** — implemented by token-store OAuth drivers (`chatgpt-oauth`, `github-copilot`). On `401`/`403`, the agent loop attempts one silent credential refresh before recording route backoff or filing a re-login advisory.
+- **`countTokens?(params, options?): Promise<number | null>`** — implemented on Anthropic Messages and Bedrock Claude routes (`drivers/token-count.ts`). Captures the exact outgoing `streamText` request body through a non-sending `fetch` (`captureProviderRequest`), reshapes it for Anthropic `POST /v1/messages/count_tokens` or Bedrock Runtime `POST /model/{modelId}/count-tokens` (with Mantle fallback when configured with a bearer token), and returns `null` on unsupported models or errors so callers fall back to character estimation.
+- **`discoverModels?(signal?): Promise<DiscoveredModel[]>` (`SupportsModelDiscovery`)** — queries the provider's live inventory endpoint with the host's own credentials to supply entitlement-scoped lineup and metadata for catalog layer 2.
 
-The driver is routed through umans's **Anthropic Messages API** with
-`cacheProvider: "anthropic"` + `usageProvider: "anthropic"` (so cache breakpoints
-are emitted and cached-token usage surfaces in the debugger; `prompt_caching:
-true`). Reasoning is controlled by a top-level **`reasoning_effort`** body field
-(a umans extension — native Anthropic has no such field, and `@ai-sdk/anthropic`
-drops unknown `providerOptions.anthropic` keys, so it is injected at the transport
-layer by a per-call fetch wrapper). The value is per-call `effort` (validated
-against the model's fetched `reasoning.levels`, falling back to `default_level`)
-or the model's `reasoning.default_level`, else omitted. `ChatParams.effort` is a
-**free-form string** (provider-validated, no longer the fixed Anthropic enum);
-`BedrockDriver` only forwards it to Converse `maxReasoningEffort` when it is one
-of that field's accepted values. An in-process concurrency **semaphore** (shared per account, sized from
-`/v1/usage`) throttles in-flight `chat()` streams; the slot is released on every
-termination path (the `withSilenceTimeout` finalization-forwarding fix in
-`agent-loop.ts` ensures consumer early-`break` cancels the upstream stream so the
-driver's `finally` fires). A future `boxed_until` from `/v1/usage` is surfaced as
-a 429 so the router backs off rather than queuing behind a server-side pause.
+### Message, Media, and Outcome Shapes
 
-#### createModelRouter
+- **Roles (`LLMMessage.role`):** `"user" | "assistant" | "system" | "tool_call" | "tool_result" | "developer" | "cache"`. `{ role: "cache", content: "" }` is an in-band prompt-cache marker placed by the context pipeline; `developer` carries injected runtime context ([invariant #9](../invariants.md#9-llm-message-roles-diverge-between-layers)).
+- **Content blocks (`ContentBlock`):** `text`, `tool_use`, `thinking` (carrying Anthropic/Bedrock `signature` and `redacted_data`, or OpenAI Responses `reasoning_encrypted_content` and deployment `reasoning_origin`), `image` (`base64` or `file_ref` over `image/jpeg | image/png | image/gif | image/webp`), and `document` (`base64` or `file_ref` with open IANA `media_type` and optional `text_representation`).
+- **Image limits (`image-utils.ts`):** `PROVIDER_IMAGE_BASE64_MAX_BYTES` (`5 MiB` encoded), `PROVIDER_IMAGE_RAW_MAX_BYTES` (`3.75 MiB` raw), and `PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES` (`4 MiB` aggregate inline base64 per request). `sniffImageMediaType` checks magic bytes when upstream MIME metadata disagrees with payload bytes. If a `file_ref` reaches the bridge unresolved, `ChatParams.resolveFileRef` hydrates it or emits an explicit `[Image unavailable: ...]` / document placeholder rather than dropping the part.
+- **Errors vs refusals:** Transport and HTTP failures throw `LLMError` (`statusCode`, `retryAfterMs`, `resetsAt`). Model safety/policy declines normalize to `ModelDeclinedOutcome` (`vendor`, `category`, `raw_reason`, `substitutable`, optional `credit` token + minting `endpoint`): 200-shaped stops ride on `StreamChunk.done.declined` (`finish_reason: "content-filter"`), while HTTP 400 safety blocks (such as Gemini Interactions API blocks) throw `LLMRefusalError` so route health never penalizes a working endpoint for a content refusal.
 
-`createModelRouter(config)` instantiates all configured backends and returns a `ModelRouter` — a flat registry of local routes, one per backend `id`. Each route carries a `RouteId` (`${siteId}:${provider}:${backendId}`) for addressing, ranking, and health, and, separately, a provider `reasoningOrigin` stamp for encrypted-reasoning keep/drop (the two are never conflated). A classified route failure (429/529, 402 or a quota message, 401/403, 5xx, non-refusal 400, transport) cools that `RouteId` down with a temporary per-route cooldown and the agent loop's `onRouteFailure` hook fails the turn over to the next ranked route for the same logical model; a model refusal never does either. Server and transport errors spend the same-route transient retry budget first. When every route fails, the terminal error lists each route with its own cause (`formatRouteFailureChain`); a remote attempt that ends the chain (local route, then a peer host's route) is recorded in it too, so the local route's cause is never dropped. Same-model pooling across providers and hosts is no longer a `PooledBackend` wrapper — it is subsumed by unified candidate ranking in `resolveModel` (local routes before remote, ties broken by lexical `RouteId`, heartbeat freshness gating liveness only). As a special case, an empty `backends` array produces a hub-only router with no local backends (inference is proxied to spokes); otherwise, `createModelRouter` throws `LLMError` if the default backend ID is not present in the backends list.
+---
 
-```typescript
-import { createModelRouter } from "@bound/llm";
+## Backend Factory and Provider Drivers
 
-const router = createModelRouter({
-  backends: [
-    {
-      id: "primary",
-      provider: "anthropic",
-      model: "claude-opus-4-5",
-      apiKey: process.env.ANTHROPIC_API_KEY,
-    },
-    {
-      id: "local",
-      provider: "openai-compatible",
-      model: "llama3.2",
-      baseUrl: "http://localhost:11434/v1",
-      apiKey: "ollama",
-    },
-  ],
-  default: "primary",
-});
+**Source:** `packages/llm/src/backend-factory.ts`, `packages/llm/src/drivers/`
+
+`createBackendFromConfig(config, logger?, fetch?, siteId?)` constructs an `LLMBackend` from one `BackendConfig` row. The closed `modelBackendSchema` (`packages/shared/src/config-schemas.ts`) accepts ten `provider` values; omitting `model` on any provider constructs a self-configuring namespace (`umans` is always a namespace and rejects `model`). Local runtimes such as Ollama, vLLM, or `llama.cpp` connect through `provider: "openai-compatible"` pointed at `<host>/v1`.
+
+| Provider | Driver class | Underlying SDK / wire surface | Auth & notable mechanics |
+|---|---|---|---|
+| `anthropic` | `AnthropicDriver` | `@ai-sdk/anthropic` (`/v1/messages`, `/v1/models`) | `apiKey`. `requiresAdaptiveClaudeThinking()` upgrades `enabled` thinking to `{ type: "adaptive", display: "summarized" }` on Claude 4.7+ and 5.x+. Declares all three `fallbackSupport` flags (`server_side_auto`, `publishes_allowed_targets`, `supports_fallback_credit`). Supports `countTokens`. |
+| `bedrock` | `BedrockDriver` (concrete) / `BedrockNamespaceDriver` (no `model`) | `@ai-sdk/amazon-bedrock` (Converse Stream; namespace also builds runtime `/openai/v1` Responses drivers) | `region` + optional `profile` (`AWS_BEARER_TOKEN_BEDROCK` -> `fromIni` -> node provider chain). `markAwsCredentialCacheStale()` (`aws-credential-cache.ts`) busts `@smithy/shared-ini-file-loader`'s memoized `filePromises` once on SIGHUP. `clampBedrockMaxOutputTokens()` caps Converse `maxTokens` at `127_999` (`128_000` is exclusive) and subtracts `budgetTokens` on Anthropic `enabled` thinking. `bedrock-reasoning-guards.ts` (`amazon.ergo-1.0`) maps disabled/`none` thinking to `"low"` and floors positive `max_tokens` at `4096`. `supports_fallback_credit: true`; Claude models support `countTokens`. |
+| `bedrock-mantle` | `BedrockMantleDriver` (concrete) / `BedrockNamespaceDriver` (`mantle: true`, no `model`) | `@ai-sdk/openai` `.responses()` (`/openai/v1`) or `@ai-sdk/anthropic` (`/anthropic/v1`) over `bedrock-mantle.<region>.api.aws` | `region`, optional `profile`, and `providerMode` (`"openai_responses" \| "anthropic"`, inferred automatically on namespaces by joining Mantle `GET /v1/models` with `ListFoundationModels`). Signs every request via `createSigV4Fetch` (`aws4fetch`, service `"bedrock"`). Responses mode sets `store: false`, `promptCacheRetention: "24h"`, `reasoningSummary: null`, and up to four explicit `prompt_cache_breakpoint`s. `supports_fallback_credit: true`. |
+| `openai-compatible`, `cerebras`, `zai` | `OpenAICompatibleDriver` | `@ai-sdk/openai-compatible` (`/chat/completions`, `/models`) | `apiKey`, `baseUrl` defaults (`http://localhost:8000`, `https://api.cerebras.ai/v1`, `https://api.z.ai/api/coding/paas/v4`), optional host-local `additionalHeaders`. Baseline capabilities set `vision: true`, `prompt_caching: false`, `extended_thinking: false`. Forwards `effort` as `reasoningEffort`; `zai` adds `tool_stream: true` when tools are present so tool arguments stream incrementally. |
+| `opencode-go` | `OpenCodeGoDriver` | `@ai-sdk/openai-compatible` (`/chat/completions`), `@ai-sdk/anthropic` (`/messages`), `@ai-sdk/openai` (`/responses`) | `apiKey`, default `https://opencode.ai/zen/go/v1`. Routes each model to the protocol and `apiBaseUrl` published in `/models` (falling back to model-family selection on static entries). |
+| `umans` | `UmansDriver` | `@ai-sdk/anthropic` (`/v1/messages`) | `apiKey` (namespace-only). Fetches `/v1/models/info`, `/v1/models`, and `/v1/usage`. Emits Anthropic cache breakpoints/usage, injects top-level `reasoning_effort` via a fetch wrapper (validated against per-model `reasoning.levels`), throttles streams with a per-account FIFO `Semaphore` sized from `/v1/usage` (default `3`), and surfaces future `boxed_until` timestamps as HTTP `429`. |
+| `chatgpt-oauth` | `ChatGptOAuthDriver` | `@ai-sdk/openai` `.responses()` (Codex backend) | PKCE browser-flow token store (`<configDir>/chatgpt-auth.json` default). Calls Codex Responses with `store: false` and `promptCacheKey` + `session-id`/`thread-id` headers bound to `ChatParams.threadId`; omits `temperature`, `top_p`, and `max_output_tokens` (rejected by the Codex parameter allowlist). Implements `refreshAuth()`. |
+| `github-copilot` | `GitHubCopilotDriver` | `@ai-sdk/anthropic` (`/v1/messages`), `@ai-sdk/openai` (`.responses` / `.chat`) | Device-flow token store (`<configDir>/copilot-auth.json` default). Discovers and host-validates the plan-specific API endpoint from account lookup, routes per model by `/models` `supported_endpoints` (name heuristic on miss), and resolves `model: "auto"` via `POST /auto` with `Copilot-Session-Token`. Implements `refreshAuth()` and `countTokens` (Messages leg). |
+
+### OAuth Token Stores and Account Isolation
+
+`resolveTokenStorePath(configDir, provider, explicit?)` (`packages/llm/src/token-store-path.ts`) resolves OAuth token files identically for `bound login` and `toRouterConfig`: absolute paths pass through, relative paths resolve against `configDir`, and omitted paths default to `<configDir>/chatgpt-auth.json` or `<configDir>/copilot-auth.json`. Because OAuth refresh rotates the refresh token, `backend-factory.ts` keys one `TokenManager` / `CopilotTokenManager` per resolved file path so expanded namespace models sharing a file share one refresh lineage. Both drivers receive `originDetail: config.id`, stamping `reasoning_origin` as `${siteId}:${provider}:${backendId}` so separate accounts on one host never replay each other's encrypted reasoning while siblings expanded from one namespace share an origin.
+
+### Shared Driver Wrappers
+
+`packages/llm/src/drivers/` factors cross-driver runtime behavior into shared helpers:
+
+- **Request logging and TTFB deadlines (`fetch-logger.ts`, `drivers/shared.ts`):** `resolveProviderFetch` prefers a test/harness `fetch` override (`fetchByBackendId`) and otherwise wraps `globalThis.fetch` with `createLoggingFetch`. At `LOG_LEVEL=debug`, it logs structural request summaries (`bodyKind`, `bodySize`, `model`, `roleCounts`, `toolCount`, and up to `MAX_TOOL_NAMES = 10` tool names — never prompt text). When `connectTimeoutMs` is positive, it composes a headers-scoped `AbortController` via `AbortSignal.any` and clears the timer as soon as response headers arrive, leaving body streaming to the agent loop's per-chunk silence timeout.
+- **Empty-completion retry and OTel metrics (`drivers/shared.ts`):** `runProviderStream` yields an initial `{ type: "heartbeat" }`, preserves the caller's OpenTelemetry context across generator startup (`bindAsyncIterable`), records `bound.llm.*` counters/histograms, and wraps streams in `withEmptyRetry` (`EMPTY_COMPLETION_MAX_RETRIES = 2`). A turn that finishes with `output_tokens === 0` and zero yielded content chunks is re-issued cleanly unless `signal` is aborted; once any text, thinking, or tool chunk streams out, `sawContent` latches so partial output is never duplicated.
+- **Prompt-cache field recovery (`drivers/cache-field-recovery.ts`):** `withCacheFieldRecovery` catches HTTP `400`/`403` responses and local `@ai-sdk` `AI_InvalidArgumentError` / `AI_TypeValidationError` rejections naming a wire cache field (`prompt_cache_options.ttl`, `prompt_cache_options`, `prompt_cache_breakpoint`, `cache_control`, `cachepoint`). It retries once with the provider-advertised supported value (if valid) or with the field stripped, memoizing that decision in per-route `CacheFieldRecoveryState` so later turns skip the rejected field without tripping `RouteHealth`.
+- **Encrypted-reasoning retry (`drivers/shared.ts`):** On OpenAI Responses surfaces, `withEncryptedReasoningRetry` catches `isEncryptedReasoningRejection` (`bridge/request-diagnostics.ts`) and re-runs once with `stripEncryptedReasoning: true` to recover from unstamped legacy or cross-deployment blobs.
+- **Inline fallback-credit redemption (`drivers/credit-redemption.ts`, `fallback-credit.ts`):** `redeemFallbackCredit` streams the primary attempt while buffering chunks; if the stream ends in a 200-shaped refusal carrying a `fallback_credit_token` whose next fallback target is co-located on the same `executingEndpoint`, `planCreditRedemption` walks `continuation-body` -> `unchanged-plus-token` -> `drop-token` (or `server-side-fallback` on `server_side_auto` drivers) with preserved beta flags and unstripped thinking. Transient redemption errors retry up to 3 times (`cockatiel`); if billed server tools already executed in the refused attempt, it throws `ServerToolsRanRefusalError` rather than re-running them uncredited.
+- **SDK warning routing (`ai-sdk-warning-hook.ts`):** `installAiSdkWarningHook(logger)` binds `globalThis.AI_SDK_LOG_WARNINGS` so AI SDK feature and compatibility warnings land in Bound's structured Pino log stream instead of raw `console.warn`.
+
+---
+
+## AI SDK Wire Bridge
+
+**Source:** `packages/llm/src/bridge/` (`messages.ts`, `tools.ts`, `stream.ts`, `errors.ts`, `request-diagnostics.ts`)
+
+All drivers convert between Bound's internal types and the Vercel AI SDK through `packages/llm/src/bridge/`:
+
+- **Message projection (`toModelMessages` in `bridge/messages.ts`):**
+  - *`developer` folding:* When `midConversationSystem: true` and the message sits immediately before an `assistant` turn or at the end of the array (without interrupting a `tool_call` -> `tool_result` pair), it emits a native `{ role: "system" }` `ModelMessage` (paired with `allowSystemInMessages: true` on `streamText`). Otherwise it wraps the text in `<system-context>` and merges into the adjacent `user` message — or emits a synthetic head/tail `user` turn discriminated positionally by whether `result` was empty when the `developer` batch began, preserving scheduler wakeups and avoiding assistant-prefill rejections on truncated windows.
+  - *Tool pairing & cache markers:* Consecutive `tool_result` messages fold into one `role: "tool"` `ModelMessage` so a trailing `{ role: "cache" }` marker attaches to the combined tool message rather than getting orphaned. `cacheProvider` maps `{ role: "cache" }` to `providerOptions.bedrock.cachePoint`, `providerOptions.anthropic.cacheControl`, or `attachOpenAIPromptCacheBreakpoint` (walking backwards to the nearest markable `system`, `user` text part, or content-shaped `tool-result` item, capped at `MAX_OPENAI_MESSAGE_BREAKPOINTS = 3`). Anthropic and Bedrock system-prompt cache anchors are prepended at message index 0 by `buildCachedSystemMessage` (`drivers/system-cache.ts`) because `streamText({ system })` strips `providerOptions`.
+  - *Wire-envelope tool sanitization:* `mapChunks` streams tool IDs and names into storage untouched (logging a warning only past `MAX_TOOL_USE_ID_LENGTH = 64`), preserving model-native ID formats on same-model turns. At the read boundary, `toModelMessages` rewrites IDs and names *only* when they violate the target `(provider, model)` `WireEnvelope` (`sanitizeToolUseId`, `sanitizeToolNameForEnvelope`), applying the identical deterministic transform across `tool_use` parts, `tool_result.tool_use_id`, `toolNameById`, and `toToolSet`:
+
+    | Envelope | Used by | ID / name charset & cap | Reserved server-tool names |
+    |---|---|---|---|
+    | `ANTHROPIC_ENVELOPE` | `AnthropicDriver`, Claude on `BedrockDriver` / Mantle / Copilot / `umans` | `^[a-zA-Z0-9_-]+$`, 64 chars | None |
+    | `BEDROCK_PERMISSIVE_ENVELOPE` | Non-Anthropic `BedrockDriver` Converse models | ID `[a-zA-Z0-9_.:-]`, name `[a-zA-Z0-9_-]`, 64 chars | None |
+    | `PERMISSIVE_ENVELOPE` | `/chat/completions` drivers, `ChatGptOAuthDriver` | Unrestricted charset (`/(?!)/g`), 256 chars | None |
+    | `OPENAI_RESPONSES_ENVELOPE` | Mantle, Bedrock Runtime, Copilot, and OpenCode Go `/responses` legs | Unrestricted charset, 256 chars | Suffixed `_fn`: `tool_search`, `shell`, `local_shell`, `apply_patch`, `computer` |
+
+  - *Reasoning replay & tool-result media:* `reasoningProviderOptions` (`"bedrock" | "anthropic" | "openai" | null`) drops unsigned thinking blocks on Anthropic/Bedrock Claude targets and drops foreign-origin (`reasoning_origin !== reasoningOrigin`) or unencrypted thinking blocks on OpenAI/chat-completions targets so prior chains-of-thought neither 400 the turn nor bloat context. `toolResultMedia: "text-only"` replaces `tool_result` binary files with text placeholders on `@ai-sdk/openai-compatible` legs (which otherwise JSON-stringify base64 into the prompt). Finally, `guardPromptSchema` validates every emitted message against `modelMessageSchema`, replacing any malformed part with a warning placeholder.
+- **Tool schemas (`toToolSet` in `bridge/tools.ts`):** Wraps `ToolDefinition.function.parameters` directly via AI SDK `jsonSchema()` with no Zod conversion.
+- **Stream translation (`mapChunks` in `bridge/stream.ts`):** Maps `fullStream` parts to `StreamChunk`s. Accumulates `cacheWriteTokens` and per-TTL `cacheWriteSplit` (`ephemeral_<ttl>_input_tokens` on Anthropic, `cacheDetails` on Bedrock) across every `finish-step` in a multi-step turn; reads non-cached `inputTokenDetails.noCacheTokens` so `input_tokens`, `cache_read_tokens`, and `cache_write_tokens` remain disjoint ([AI SDK `inputTokens` gotcha](../gotchas.md#ai-sdk-inputtokens-is-the-summed-total-not-non-cached-input)); falls back to character estimation when text, reasoning, or tool-input bytes streamed with zero reported usage; deduplicates Mantle prefix-extending message items when `coalescePrefixItems: true`; throws HTTP 500 `LLMError` on mid-stream `finishReason === "error"`; and classifies 200-shaped refusals onto `done.declined`.
+- **Error normalization (`mapError` in `bridge/errors.ts`):** Unwraps `RetryError.lastError`, extracts HTTP status codes, parses `Retry-After` headers and usage-limit reset times (rate-limit headers, JSON `resets_at`/`resets_in_seconds`, or quota message text) into `retryAfterMs` and `resetsAt`, promotes HTTP 400 Gemini Interactions safety blocks to `LLMRefusalError`, surfaces JSON `responseBody` error details, and — when a 2xx stream fails mid-body with no error body — appends a bounded 3-link `cause` summary (`MAX_CAUSE_DETAIL_CHARS = 400`) with `Value:` / `Text:` payload echoes stripped so `@bound/loop`'s `classifyRouteError` can distinguish socket drops (`transport`) from schema mismatches (`driver_bug`).
+
+---
+
+## Dynamic Catalog and Self-Configuration
+
+**Source:** `packages/llm/src/catalog/`, `packages/llm/src/drivers/namespace-readiness.ts`, `packages/cli/src/commands/start/inference.ts`
+
+Normative catalog rules, normalization grammar, and `R-MC*` requirements live in [`specs/2026-11-21-model-catalog.md`](specs/2026-11-21-model-catalog.md). In code, catalog resolution is split between pure merge/grouping functions in `@bound/llm` and side-effecting registration/advertisement passes in `@bound/cli`.
+
+### Self-Configuring Namespaces (`BackendReadiness`)
+
+Any backend entry configured without `model` constructs a namespace placeholder exposing `readiness` (`NamespaceLineupReadiness` across Anthropic, Bedrock, Bedrock Mantle, OpenAI-compatible/Cerebras/z.AI, OpenCode Go, ChatGPT OAuth, and GitHub Copilot; `UmansReadiness` on `umans`). At router construction, `ModelRouter` seeds every unready backend ID into `notReady`, excluding it from `listBackends()`, `listEligible()`, and `hosts.models` while `resolveModel()` returns retryable `transient-unavailable`.
+
+`wireBackendReadiness()` (`packages/cli/src/commands/start/inference.ts`, invoked at startup and after SIGHUP) binds a `ModelRegistrar` to the live `appContext.config.modelBackends` and `modelRouter` and calls `readiness.start(registrar)`. Failed or empty lineup fetches retry with capped exponential backoff (`1s` base, `60s` cap) and abort cleanly on `dispose()`. When the lineup lands, `registrar.register(providerId, models)` executes synchronously:
+
+1. Replaces this namespace's prior expanded rows in `appContext.config.modelBackends.backends` (cloning shared credentials/endpoints and propagating namespace-level request controls and `model_overrides` price/capability pins; missing price components stay omitted rather than defaulting to `0`).
+2. Translates the expanded rows through `toRouterConfig()` ([invariant #17](../invariants.md#17-shared-config-to-router-hand-off)) and registers each concrete per-model `LLMBackend` on `ModelRouter` via `addDynamicBackend(..., ownerNamespaceId)` + `clearNotReady()`. Expanded IDs take the form `${namespaceId}-${providerModelId}` (or bare model IDs on `umans`).
+3. Redirects `defaultId` (`redirectDefault`) if `model_backends.default` pointed at the namespace placeholder, removes the placeholder (`removeBackend`), caches per-model `DiscoveredModel` and `callableId` records so catalog passes do not re-hit N control-plane endpoints, advertises immediately, and schedules the coalesced catalog pass.
+
+On `BedrockNamespaceDriver` (`drivers/bedrock-namespace.ts`), `selectBedrockLineup` (`catalog/bedrock-lineup.ts`) keeps `ACTIVE` text-in/text-only-out models advertising `openAiResponses` or `converse.streaming`. Models callable `ON_DEMAND` use their bare ID; `INFERENCE_PROFILE`-only models select a covering `SYSTEM_DEFINED` profile matching `cross_region` (default `"global"`, falling back to geo scope) and carry it as runtime-only `callableId`, leaving backend IDs, `providerModelId`, grouping, and `model_overrides` keys on the bare foundation-model ID.
+
+### Metadata Merge, `ModelsDevCache`, and Readiness Gating
+
+`resolveCatalog()` (`catalog/resolve-catalog.ts`) is pure and runs in two passes: Pass 1 collects canonical keys confirmed by `model_aliases` or local `logical_model` pins across all local backends, and Pass 2 runs `resolveModelMetadata()` + `resolveLogicalModel()` per backend:
+
+- **Logical-model grouping (`resolve-grouping.ts`):** `synced model_aliases` (including explicit `null` to keep a backend ungrouped) > local config `logical_model` > structural `normalizeModelKey(provider, providerModelId)` when the provider is a recognized namespace and the normalized key matches `models.dev` or a Pass-1 confirmed key; otherwise `logical_model: null` (`unassigned`).
+- **`ModelsDevCache` (`catalog/models-dev-cache.ts`):** Host-local disk snapshot (`models-dev-cache.json` beside the SQLite DB, never synced), refreshed every 24h via conditional ETag requests. Startup loads the disk cache and fires a detached refresh (`modelsDevRefresh`) that never blocks boot. `lookupModelsDevScoped(index, provider, providerModelId, callableId?)` probes four keys from most to least specific: exact `(namespace, callableId ?? providerModelId)` (preserving distinct pricing between Bedrock `global.` and regional profiles), provider-scoped canonical key, cross-provider canonical key, and — for Bedrock-style providers only — launch-day aggregator aliases (`openrouter`, `vercel`, `kilo`) stripped to capabilities and token limits only.
+- **Per-field precedence (`resolve-metadata.ts`):** `config > provider > models_dev` for capabilities, context/output limits, `vendor`, `allowed_fallback_models`, and each pricing component independently (including context-size `tiers`). `display_name` merges `config > models_dev > provider > providerModelId (driver_default)` so model names stay uniform across providers.
+- **Coalesced `resolveGateApplyAdvertise()` (`inference.ts`):** Serialized per router by `createCoalescedPass` across boot, namespace expansion, SIGHUP reload, and `models.dev` updates:
+  1. `gateUnreadyBackends()` marks any backend lacking a resolved `max_context` across all three layers `notReady` (`markNotReady`) with a logged `configGap`, and clears `notReady` (`clearNotReady`) if a later `models.dev` refresh supplies the missing window.
+  2. `modelRouter.applyResolvedCatalog()` writes resolved `max_context`, non-overridden `vision`/`extended_thinking`, `max_output_tokens` (capping non-config values at `MAX_OUTPUT_CONTEXT_FRACTION = 0.25` of `max_context` so output reservations cannot starve prompt budget), catalog `resolvedPricing`, and `resolvedReasoning` onto ready router entries.
+  3. `advertiseLocalModels()` writes the ready `HostModelEntry[]` snapshot to `hosts.models`.
+
+---
+
+## ModelRouter and Local Route Health
+
+**Source:** `packages/llm/src/model-router.ts`, `packages/llm/src/route-health.ts`
+
+`ModelRouter` (built via `createModelRouter(config, options?)`) is a flat host-local registry of one route per local backend `id`. It does not pool backends under duplicate IDs and does not query SQLite or remote peers. Each registered backend carries two distinct identities when `siteId` is supplied:
+
+- **`RouteId` (`${siteId}:${provider}:${backendId}`):** Routing, health, thread-stickiness, drain, and `turns.route_id` provenance identity.
+- **`reasoningOrigin` (`${siteId}:${provider}[:${detail}]`):** Deployment mint-provenance stamp for encrypted reasoning blocks.
+
+### Router Responsibilities
+
+- **Lookup and bootstrap default:** `tryGetBackend(id)`, `getBackend(id?)`, `listBackends()` (ready backends with effective capabilities = driver baseline merged with config `capabilities` + applied catalog), `listAllBackendIds()` (includes `notReady` so catalog refreshes re-examine gated static rows), and `listEligible(requirements?)` (ready, non-backoff backends matching `CapabilityRequirements`). An empty `backends` array constructs a valid hub-only router (`defaultId = ""`). If `config.default` names an unexpanded `<namespaceId>-<model>` ID, `buildRouterState` matches the longest-prefix namespace owner (`findNamespacePrefixOwner`), holds the namespace placeholder as `defaultId` while `notReady`, and switches to `pendingDefault.id` once `addDynamicBackend` registers it.
+- **Local hint matching:** `resolveLocalBackendIdForHint(hint)` returns an exact ready backend ID first, otherwise the ready local backend whose `logicalModel` (`config.logicalModel ?? normalizeModelKey(provider, model).key`) matches `hint`, sorting routes in backoff behind available siblings and breaking ties lexically. `listLocalBackendIdsForHint(hint)` returns all ready local siblings serving that logical model.
+- **Request-control derivation:**
+  - `getThinkingConfig(id)` returns explicit config (`true` -> `{ type: "enabled", budget_tokens: 10000 }`, `{ type: "tool" }` -> `{ type: "disabled" }`, `{ type: "adaptive", display ?? "summarized" }`, or `{ type: "enabled", budget_tokens }`), and when unset derives from catalog `resolvedReasoning` (`supported: false` -> `disabled`, `adaptive: true` -> `adaptive`, else `enabled`).
+  - `getEffort(id, requested?)` suppresses effort when `usesThinkingTool(id)` is true or when catalog metadata marks `supported: false` without explicit `config.thinking`, and clamps `requested ?? config.effort` onto `resolvedReasoning.effort_values` via `clampEffortToLadder`. `getAdvertisedReasoning(id)` publishes `{ supported, effort_values? }` onto `hosts.models` so remote callers apply the same gate before relaying.
+  - `getCacheTtl(id)` returns explicit `config.cacheTtl`, defaulting to `"5m"` whenever `effectiveCaps.prompt_caching === true` so caching-capable backends anchor their system prefix without requiring manual per-backend `cache_ttl` config.
+  - `getMaxOutputTokens(id)`, `getSystemPromptSuffix(id)`, `getCacheWarmConfig(id)`, and `getResolvedPricing(id)` expose per-backend execution and cost metadata.
+- **Zero-blackout `reload(config)`:** Rebuilds router state atomically on SIGHUP or post-OAuth login, disposes superseded `readiness` handles first so stale fetches cannot register into the live router, carries previously expanded `dynamicOwners` (`carriedDynamic`) forward while their replacement namespace placeholder warms up (dropping any stale IDs once `removeBackend(namespaceId)` completes), and resets `RouteHealth`.
+
+### Per-Host `RouteHealth`
+
+`RouteHealth` (`route-health.ts`) tracks transient failure state per local `backendId` (1:1 with `RouteId`) in memory only — never replicated through `change_log` ([invariant #3](../invariants.md#3-durable-work-and-relay-telemetry-are-local-only)):
+
+```text
+healthy  --recordFailure()-->  backoff  --(clock >= next_trial_at)-->  half_open
+   ^                              ^                                        |
+   +------- recordSuccess() ------+------------ recordFailure() -----------+
 ```
 
-#### ModelRouter methods
+- **Backoff schedule:** `recordRouteFailure(id, { errorKind, retryAfterMs? })` increments `consecutive_failures` and sets `next_trial_at = now + waitMs`, where `waitMs` is `retryAfterMs` when supplied on `errorKind === "rate_limit"` and `computeBackoffMs(n) = min(30s * 2^(n - 1), 4h)` otherwise. `RouteErrorKind` classifies `rate_limit`, `auth`, `payload_too_large` (request-scoped 413, never recorded against health), `driver_bug`, `server`, `transport`, and `unknown`.
+- **Half-open trials without synthetic pings:** Once `clock() >= next_trial_at`, `getState()` promotes the route to `half_open` (`isRateLimited()` returns `false`, while `isHealthyForSticky()` remains `false` so warm sticky threads stay on their working route). `canTrialRoute(id, { coldOrNewThread, claim })` admits at most one concurrent real turn per host from a cold/new thread: listing and validation callers probe with `claim: false`, while inference dispatch claims `trial_in_flight = true` and must settle the claim via `recordRouteSuccess(id)` (restores `healthy`), `recordRouteFailure(id, ...)` (doubles backoff up to `4h`), or `releaseRouteTrial(id)` on neutral exits (abort/cancel or model refusal).
+- **Diagnostics and snapshots:** `getEarliestCapableRecovery(requirements?)` returns the earliest `next_trial_at` across backing-off capable routes for `transient-unavailable` responses. `getRouteHealthSnapshot()` reports `{ route_id, status, next_trial_in_ms }` without claiming trials, backing `route_health` relay queries and the Settings > Models UI.
 
-| Method | Description |
-|---|---|
-| `getBackend(modelId?)` | Returns the backend registered under `modelId`, or the default backend if `modelId` is omitted. Throws if the ID is not found. |
-| `tryGetBackend(modelId)` | Returns the backend registered under `modelId`, or `null` if not found (non-throwing variant). |
-| `getDefault()` | Returns the default backend directly. |
-| `getDefaultId()` | Returns the default backend ID string. |
-| `listBackends()` | Returns `BackendInfo[]` — an array of `{ id, capabilities }` for every registered backend, using effective capabilities (driver baseline merged with config override). |
-| `listEligible(requirements?)` | Returns backends whose route is not in route-health backoff, optionally filtered by `CapabilityRequirements`. Sorted by registration order. |
-| `recordRouteFailure(id, { errorKind, retryAfterMs? })` | Records a classified route failure (`RouteErrorKind`) into the route-health backoff state machine. The backend moves to `backoff` on the exponential schedule, or for exactly `retryAfterMs` on a `429`, and is excluded from `listEligible()` until its next half-open trial. |
-| `isRateLimited(id)` | Returns `true` if the backend's route is in route-health backoff (set by `recordRouteFailure`). A `half_open` or `healthy` route returns `false`. |
-| `canTrialRoute(id, { coldOrNewThread, claim? })` | Whether a `half_open` route may accept this host's single trial turn from a new/cold-cache thread. A non-mutating probe by default; with `claim: true` it atomically takes the slot (returns `false` if already in flight). Only an inference caller claims (`resolveModel` with `prefs.claimTrial`); validation/listing lookups probe without claiming, so they never set `trial_in_flight`. |
-| `releaseRouteTrial(id)` | Releases a claimed `half_open` trial slot WITHOUT settling the route (no success, no failure), preserving `consecutive_failures`. The claiming inference caller calls it on an exit that records neither outcome — an abort/cancel, or a model refusal (not a route failure). A no-op on a route that is not `half_open` with a trial in flight, so it is safe on any exit even after the slot already settled. |
-| `getEarliestCapableRecovery(requirements?)` | Returns the earliest expiry timestamp (ms) among rate-limited backends that satisfy `requirements`, or `null` if none exists. Used by `resolveModel()` to populate `earliestRecovery` on transient-unavailable errors. |
-| `getEffectiveCapabilities(id)` | Returns the merged capabilities (driver-reported baseline plus any config `capabilities` override) for the given backend ID, or `null` if not found. |
-| `getEffort(id, requested?)` | Returns the effort to send for a backend, or `undefined`. `requested` is the runtime effort resolved above static config (explicit invocation > `routing.model_efforts` > `routing.default_effort`, see `resolveRequestedEffort` in `@bound/shared`); when supplied it replaces the backend's static `effort` (its own value, else `defaults.effort`). The same gates apply either way: `thinking.type: "tool"` returns `undefined`, a catalog-marked non-reasoning model returns `undefined` unless the backend sets `thinking`, and an unlisted level clamps to the nearest value on the resolved `effort_values` ladder, walking `REASONING_EFFORT_LEVELS` order. |
-| `getLogicalModel(id)` | Returns the logical model a backend serves (`logicalModel` config, else the normalized provider/model key). Runtime effort resolution keys `routing.model_efforts` on it. |
+---
 
-#### Runtime effort vs. static `effort`
+## Higher-Layer Resolution and Daemon Wiring
 
-The static `model_backends` `effort` is a per-backend default fixed at load. The synced `cluster_config` rows `routing.default_effort` (JSON string) and `routing.model_efforts` (JSON object, logical model → level) override it at runtime without a reload. The host that runs the provider request resolves them: `resolveRuntimeEffort(db, router, backendId, { explicit })` in `packages/agent/src/effort-resolution.ts` for local turns and Yard `infer()`, and the relay processor for a remote `InferenceRequestPayload`. Only the invocation-level `effort` crosses the relay; the field is omitted when unset. The executing host reads levels 2–4 from its own replica, so a `cluster_config` edit reaches the next inference on every host. `parseClusterEffortConfig` drops malformed JSON, non-string defaults, non-object maps, and out-of-vocabulary entries, so a bad row falls through to the next level instead of failing the request.
+Callers in `@bound/agent` never call `router.getDefault()` to route a turn. Instead, `resolveModel()` (`packages/agent/src/model-resolution.ts`) combines local `ModelRouter` state with synced cluster tables (`hosts.models`, `cluster_config['routing.model_roles']`, `model_routing_rules`, `route_drains`, and `turns`):
 
-#### Bedrock namespace catalog lookup
+- **Default, role, and candidate resolution:** Omitted or `"default"` hints resolve through `routing.model_roles.default` first, falling back to `model_backends.default` only when the cluster role is unset (or to any live remote model on backendless hubs). Other role/alias names in `routing.model_roles` resolve after literal backend/advertised ID checks. Eligible local routes and fresh (`<= 5m`) remote `hosts.models` routes pool under one logical model: a local route in `backoff` or `route_drains` falls through to healthy local siblings or remote peers for the *same* logical model rather than shadowing them, while `logical_model@RouteId` pins bypass stickiness and failover.
+- **Runtime effort resolution (`packages/agent/src/effort-resolution.ts`):** Resolved on the *executing* host (locally in `resolveModel()` or on the serving peer in `RelayProcessor.executeInference`) in precedence order: explicit invocation (`aux` / Yard `infer()`) > `cluster_config['routing.model_efforts'][logicalModel]` > `cluster_config['routing.default_effort']` > static backend `effort`, then gated and clamped by `modelRouter.getEffort()`. Only explicit invocation effort crosses the relay wire.
+- **Relay execution boundary:** When `resolveModel()` returns `{ kind: "remote" }`, `RelayProcessor.executeInference` resolves the target backend locally and omits `ChatParams.model` ([invariant #11](../invariants.md#11-model-alias-passthrough)) so the driver uses its own provider-callable ID, computes authoritative turn cost via `resolveTurnCost` (config override > provider cost > `modelRouter.getResolvedPricing()`), and stamps `cost_usd`, `cost_breakdown`, and `pricing_source` onto the terminal `done` chunk.
 
-A self-configuring `bedrock` namespace entry expands one backend per callable foundation model (`BedrockNamespaceDriver`, `packages/llm/src/drivers/bedrock-namespace.ts`). An `ON_DEMAND` model calls its bare id. An `INFERENCE_PROFILE`-only model calls a `SYSTEM_DEFINED` profile covering the region's model ARN, chosen by the entry's `cross_region` (`crossRegion`, default `global`, falling back to the geo profile). The chosen id is carried as `ModelDescriptor.callableId` and `CatalogBackendInput.callableId`. It is runtime-only metadata: backend id, `providerModelId`, logical-model grouping, alias keys, and `model_overrides` keys stay on the bare id.
-
-`lookupModelsDevScoped(index, provider, providerModelId, callableId?)` probes the callable id's exact row in the backend's own `models.dev` namespace (`amazon-bedrock`) before the bare-id chain. A blank or identical callable id is a no-op. A miss falls through to the unchanged exact → scoped-canonical chain, and a provider with no mapped namespace ignores the callable id. A `global.` profile therefore reads the global row's rate card and display name while a direct route keeps the bare row. `resolveModelMetadata` then merges layers per field:
-
-| Field | Precedence (highest first) |
-|---|---|
-| Pricing (each component independently) | config (`model_overrides.<id>.price_per_m_*`, `price` callback) → provider listing → `models.dev` |
-| `display_name` | config → `models.dev` → provider listing (`modelName`) → `providerModelId` (`driver_default`) |
-| Capabilities, limits | config → provider → `models.dev` |
-
-The display name prefers `models.dev` over the provider listing so names stay uniform across providers. A component no layer prices stays absent, never `0`.
-
-#### Streaming a response
-
-```typescript
-const backend = router.getDefault();
-
-const stream = backend.chat({
-  model: "claude-opus-4-5",
-  system: "You are a helpful assistant.",
-  messages: [{ role: "user", content: "Explain monads in one paragraph." }],
-  max_tokens: 512,
-});
-
-for await (const chunk of stream) {
-  switch (chunk.type) {
-    case "text":
-      process.stdout.write(chunk.content);
-      break;
-    case "tool_use_start":
-      console.log(`Tool call started: ${chunk.name} (${chunk.id})`);
-      break;
-    case "tool_use_args":
-      // Accumulate chunk.partial_json for the tool with chunk.id
-      break;
-    case "tool_use_end":
-      console.log(`Tool call complete: ${chunk.id}`);
-      break;
-    case "done":
-      console.log(`\nTokens used — in: ${chunk.usage.input_tokens}, out: ${chunk.usage.output_tokens}`);
-      break;
-    case "error":
-      console.error(`Stream error: ${chunk.error}`);
-      break;
-  }
-}
-```
-
-To use a non-default backend by ID:
-
-```typescript
-const localBackend = router.getBackend("local");
-```
-
-To inspect available backends and their capabilities before selecting one:
-
-```typescript
-for (const { id, capabilities } of router.listBackends()) {
-  console.log(id, capabilities);
-}
-```
+For the full loop retry, reconnect-wait, usage-limit parking, refusal-fallback, and segmented delegation mechanics, see [Agent System — Model Resolution, Relay, and Delegation](agent-system.md#model-resolution-relay-and-delegation).

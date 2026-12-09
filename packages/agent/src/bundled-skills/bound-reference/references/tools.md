@@ -1,219 +1,120 @@
 # Tools Reference
 
-This is the catalog of tools you can call. A hallucinated tool call fails hard —
-if you are unsure a tool exists or what it takes, confirm here rather than
-guessing a name or shape.
+Check your live tool declarations first whenever you are unsure whether a tool is registered in the current thread — calling an unregistered tool name fails immediately. Tool availability depends on the thread's agent identity, attached client session, and bound event subscriptions.
 
-There are three families:
+## Tool families
 
-1. **Native agent tools** — built into bound, with structured JSON-schema
-   parameters. The LLM receives typed parameters directly; there is no string
-   parsing. The main agent always has them; an aux identity's `tools`
-   allowlist can restrict its set, and aux agents never get the `aux` tool, so
-   `aux()` is unavailable inside a Yard an aux runs.
-2. **Built-in file/sandbox tools** — `bms_read`, `bms_write`, `bms_edit`, `bms_bash`. File tools
-   operate on the virtual filesystem; `bms_bash` runs in the sandbox. (On a
-   `boundless` terminal session these are additionally surfaced as
-   `boundless_read` / `boundless_write` / `boundless_edit` / `boundless_bash`,
-   scoped to the user's local working directory.)
-3. **MCP-dispatched commands** — one command per connected MCP server, dispatched
-   via a `subcommand` parameter. These are dynamic: which ones exist depends on
-   the operator's `mcp.json` and connected platform connectors. They are listed
-   in your orientation under "Additional MCP Commands", not here, because the set
-   changes per host.
+1. **Native agent tools (`packages/agent/src/tools/index.ts`)** — fifteen JSON-schema tools built into Bound. The main agent has all fifteen; auxiliary agents structurally exclude `aux`, `task`, `cancel`, `notify`, and `introspect` before applying the identity's optional `tools` allowlist.
+2. **Server VFS and sandbox tools (`bms_*`)** — `bms_read`, `bms_read_structure`, `bms_write`, `bms_edit`, `bms_search`, `bms_find_symbol`, `bms_ast_query`, and `bms_bash` (plus the no-op wakeup stub `retrieve_task`). File and code-intelligence tools act on the synced database-backed VFS; `bms_bash` runs in the `unkernel` Linux guest.
+3. **Client workspace tools (`boundless_*`)** — present only when a `boundless` TUI, `--acp`, or `--workspace` session is attached (relayed automatically if the loop runs on another host). Act on the operator's host checkout rather than the VFS.
+4. **Platform connector tools and MCP commands** — platform connectors register JSON-schema tools directly (`connector` plus `discord_*`, `telegram_*`, etc., scoped by thread binding; see `references/connectors.md`). Connected MCP servers (`mcp` config, `mcp.remote:*`, `mcp.bms:*`) expose CLI commands inside `bms_bash`, listed under `### Additional MCP Commands` in `## Orientation`.
 
-Native tools self-describe through their JSON schemas in every turn. This file
-adds the conceptual layer the schema can't carry: what each tool is *for* and
-*when to reach for it*.
+Native tools carry full parameter schemas in your live tool definitions. The notes below cover behavioral contracts, guards, and cross-tool interactions that parameter descriptions omit.
 
 ## Native agent tools
 
-These fifteen are registered in `createAgentTools()`
-(`packages/agent/src/tools/index.ts`). The set is the source of truth; this
-catalog is kept in sync with it by a test.
-
 ### `task`
-Manage scheduled tasks via an `action` parameter.
 
-- **`action=schedule`** — create a deferred, cron, or event-driven task. Each task
-runs in its own thread with its own context window, so it does not consume the
-current conversation's budget. Use `delay` for one-shot deferred work, `cron` for
-recurring work, `on_event` for event-driven work. Use `after` / `require_success`
-to chain dependencies and `inject_mode` (`results` | `status` | `file`) to feed a
-dependency's results forward. Set `workspace` (`name` or `name@host`) to bind the
-task's thread to a headless `boundless --workspace` session, and `allow_fallback: true`
-to opt into the model's fallback chain if `model_hint` is unavailable at fire time.
-Put the full instructions in `payload`. When `payload` is omitted or blank, a
-nonblank `task_description` is folded into `payload` so the waking thread still
-receives it; an explicit nonblank `payload` wins and `task_description` stays
-display metadata.
-- **`action=update`** — mutate an existing task by `task_id` without recreating it.
-Updatable config fields: `no_history` (false re-enables history), `allow_fallback`
-(false opts back out), `model_hint` (empty string clears back to the system default),
-`alert_threshold`. Omitted fields are left unchanged. Lifecycle/scheduling fields are
-not updatable here — use `cancel` to stop a task. A task cannot update *itself*: when
-the running task's id matches `task_id` the call is refused, so a task loop can't
-silently rewrite its own config (e.g. clearing its own `model_hint` mid-run). To
-change the running task's model, use the `model_hint` tool.
+Schedules new tasks (`action="schedule"`) or updates mutable runtime settings on an existing task (`action="update"`).
+
+- **`schedule`** — creates a `deferred` (`delay`, including `"now"` / `"immediate"` / `"0"` for next-tick dispatch), `cron`, or `event` (`on_event`) task. Each scheduled task runs in its own thread so its turns do not consume the caller's context window. Use `after` / `require_success` and `inject_mode` (`"results"` | `"status"` | `"file"`) to chain DAG dependencies, `workspace` (`name` or `name@host`) to bind the task's thread to a headless `boundless --workspace` worktree, and `allow_fallback: true` to permit fallback routing if `model_hint` is unresolvable at fire time (default `false` parks the task on a dead literal model). Put full instructions in `payload`; if `payload` is omitted or blank, a nonblank `task_description` is copied into `payload`.
+- **`update`** — mutates `model_hint` (`""` clears to system default), `no_history`, `allow_fallback`, or `alert_threshold` on `task_id`. Schedule cadence and dependencies cannot be edited in place; cancel and reschedule instead. A running task cannot `update` its own `task_id` — use `model_hint` to change the current task's model.
 
 ### `cancel`
-Cancel a scheduled task or an in-flight background tool execution. Targets a specific
-`task_id`, every task whose payload matches a `payload_match` substring, or a
-`background_id` reported by a backgrounded shell/MCP command. The heartbeat task is
-uncancellable by design, and tasks backing live webhooks or connector handles stay
-protected while the binding exists.
+
+Cancels scheduled tasks (by `task_id` or `payload_match` substring over `pending`/`claimed` tasks) or aborts an in-flight `background: true` shell/MCP/client tool execution on this host (by `background_id`).
+
+Three task classes reject `cancel` (and are skipped during `payload_match` sweeps):
+- `heartbeat` and `consolidation` tasks — perpetual system tasks re-armed by the scheduler healer.
+- Event tasks referenced by a live `webhooks`, `checks`, or `connector_handles` row — delete the webhook or pre-check, or `detach` the connector handle, to retire its backing task.
+
+Background `aux` runs do not use `background_id`; MCP Tasks started on upstream servers are cancelled via `<server> --task-cancel <id>` in `bms_bash` or `boundless_mcp_tasks`.
 
 ### `query`
-Execute one **read-only** statement against the database: `SELECT`,
-`WITH ... SELECT` (including `WITH RECURSIVE`), `EXPLAIN`, `VALUES`, or a
-read-only `PRAGMA`. This is the primary way to verify claims against ground
-truth — prefer it over trusting a summary. The query runs on a separate
-read-only SQLite connection and returns TSV, capped at 1,000 rows (the cap
-stops iteration, so no `LIMIT` is appended). Writes (including `RETURNING`
-and CTE-prefixed writes), DDL, `ATTACH`, multiple statements, the
-`PRAGMA x = y` assignment form, and parenthesized setter pragmas are rejected.
+
+Executes a single read-only SQLite query (`SELECT`, `WITH ... SELECT` including `WITH RECURSIVE`, `EXPLAIN`, `VALUES`, or inspection `PRAGMA`) on a `{ readonly: true }` connection, returning up to 1,000 TSV rows / 1 MiB (subject to the 256 KiB tool-result cap). Setter pragmas (`PRAGMA x = y` and non-inspection `PRAGMA name(arg)`), writes, `ATTACH`, and multi-statement strings are rejected.
+
+Per R-CS4 (`SKILL.md`), `query` denies reads of `change_log`, `durable_work`, raw page virtual tables (`sqlite_dbpage`, `dbstat`), and secret columns (`credentials.ciphertext`, `credentials.nonce`, `webhooks.secret`). Name non-secret columns explicitly when querying `credentials` or `webhooks`. See `references/trace-queries.md` for turn, cost, and relay join recipes.
 
 ### `purge`
-Create a purge record targeting message IDs (or the last N messages of a thread).
-Use to remove resolved/noisy turns from a thread's working set.
+
+Appends a `role = "purge"` message masking specific `message_ids` or `last_n` messages in `thread_id` (defaulting to the current thread) with a short `summary` during context assembly. Stored rows are not deleted. Targeting a `tool_call` message automatically includes its paired `tool_result` so provider tool-pair invariants hold.
 
 ### `advisory`
-Post a proactive advisory for operator review, or manage existing ones
-(`list`, `approve`, `apply`, `defer`, `dismiss`). Advisories are for live
-operational issues that warrant the operator's attention — not for routine
-logging.
+
+Creates or transitions operator-facing advisories (`action`: `create` | `list` | `approve` | `apply` | `dismiss` | `defer`). Reserve advisories for actionable operational problems or recorded friction, not routine status logs.
+
+- **`create`** — requires `title` and `detail`. `type: "friction"` additionally requires `recommended_action` and `impact` (recording a non-blocking issue whose fix is already known, which marks it triaged without waking a friction triager).
+- **State transitions (`approve`, `apply`, `dismiss`, `defer`)** — accept a full `id` or unique prefix and require a `note` recording provenance. Valid source statuses match the web API: `approve` and `dismiss` from `proposed` or `deferred`; `defer` from `proposed`; `apply` from `approved`.
 
 ### `notify`
-Send a proactive notification to another thread, enqueuing a message and
-triggering inference there. All threads are the same agent, so compose with "we"
-and "our". Use to hand work or context to a sibling thread.
+
+Enqueues a proactive wakeup message onto another live thread owned by the same user and triggers inference there (routing to the host holding the thread's live client WS session when attached). Compose with "we" and "our". Refuses self-notification, cross-user targets, and auxiliary threads that do not have an `AuxAgentLoop` actively running on the current host.
 
 ### `introspect`
-Consult another thread synchronously and get its response back. Use for deeper
-reflection or insight from a different context. Blocks until the target replies
-or the timeout elapses.
+
+Sends a correlated question to another live thread owned by the same user and polls synced `messages` metadata until that thread's assistant turn stamps a reply (default `timeout`: `300000` ms). Same self-target and cross-user guards as `notify`; if the target is a `boundless` thread with no live session attached, the wakeup queues with a warning that client tools are unavailable until reconnect.
 
 ### `archive`
-Archive a thread to long-term storage, by `thread_id` or by an `older_than`
-age cutoff. Threads owned by a live connector handle, webhook, RSS feed, or
-active scheduled task are skipped on `older_than` sweeps and refused on
-explicit `thread_id` (detach/delete the binding or cancel the task first).
+
+Soft-deletes a single thread (`thread_id`) or sweeps threads inactive past an age cutoff (`older_than`, matching `^\d+(d|w|m)$`, e.g. `30d`, `2w`, `3m`). Threads referenced by a live `webhooks`, `rss_feeds`, `checks`, or `connector_handles` binding, or by an active task (`pending`, `claimed`, `running`), are refused on explicit `thread_id` and skipped on `older_than` sweeps.
 
 ### `model_hint`
-Set or clear the model hint for the current task — switch to a different model
-ID, logical model, or alias, or `reset` to clear the hint.
+
+Sets (`model`) or clears (`reset: true`) `tasks.model_hint` on the **currently running task**. Requires `taskId` in loop context — calls from interactive threads with no backing task return an error. Validates `model` against live cluster routes (`resolveModel`), warning rather than failing if recent thread images exceed the target model's vision capability.
 
 ### `hostinfo`
-Display registered host information and cluster topology: which hosts are online,
-their roles (hub/spoke), models, and MCP servers. Use to reason about where
-inference and tools live before delegating or diagnosing.
+
+Formats live cluster topology from `hosts`, `sync_state`, `host_meta`, and `client_sessions`: hub/spoke roles, online vs `STALE` (> 120s since `modified_at`), inbound sync HLC age and error counts, negotiated `sync_crypto` / PSK peer membership, advertised models, MCP servers, platform connectors, and attached client sessions. Prefer `hostinfo` over `## Orientation` whenever a decision depends on current peer reachability.
 
 ### `show`
-Show images, video, or audio to the user inline with your reply. Each item is a
-sandbox file `path` or an http(s) `url`, with an optional `caption` and an
-optional `media_type` when the extension does not identify the format. File
-bytes are snapshotted into the files table, so a later edit of the source never
-changes what an old reply shows. The media renders after the reply text, in
-order, in the web UI and boundless (boundless draws PNG images and links
-everything else); it never replays into your context, so describe what you
-showed in the reply itself. Up to 20 items per reply.
+
+Stages 1–20 inline media items (`image/*`, `video/*`, `audio/*`) to render after your reply text in the Web UI and `boundless` (which draws PNGs inline and links other media). Each item sets either a VFS `path` (resolved against `/home/user`, up to 50 MiB, snapshotted into `files` under `shown-media/<id>/<name>`) or an `http(s)` `url`, plus optional `caption` and `media_type`. Host-disk files in a `boundless` workspace are not in the VFS — move them to `"main"` with `boundless_copy` before passing `path`. Shown media never replays into model context on later turns.
 
 ### `memory`
-Semantic memory operations: `store`, `forget`, `search`, `connect`, `disconnect`,
-`traverse`, `neighbors`. Pass `tier: "pinned"` on `store` to make an entry durable
-across context compaction. Edges use the canonical relation set; put bespoke
-phrasing in the `context` field, not the relation. This is your durable
-cross-session memory — see `references/memory.md`.
+
+Manages the synced knowledge graph (`semantic_memory` and `memory_edges`): `store`, `forget`, `search`, `connect`, `disconnect`, `traverse`, `neighbors`. On the main agent, optional `agent_name` targets an active auxiliary identity's memory namespace; inside an auxiliary agent, `agent_name` is ignored and operations stay walled to that aux's own namespace. `search` returns 100-char FTS5 snippets — read full bodies via `query`. See `references/memory.md` for tiers, pinned caps, and `CANONICAL_RELATIONS`.
 
 ### `skill`
-Manage skills: `activate`, `list`, `read`, `deactivate`. Skills are reusable
-instruction sets; activating one makes its index entry appear in every turn and
-lets a task inject its body. See the `skill-authoring` skill for how to write one.
+
+Manages skills (`activate`, `list`, `read`, `deactivate`) across local skills (stored in `files`, imported from `/home/user/skills/<name>/` on first activation) and MCP-served skills (`<server>/<name>`). `activate` snapshots the skill into `skills`/`files` and pins its `SKILL.md` into the activating thread; `deactivate` drops the skill from the current thread's pinned block on the next cold rebuild without affecting other threads. Permanent skill deletion is operator-only (`boundctl skill delete` / `DELETE /api/skills/:id`). See `skill-authoring` before creating or editing a skill.
 
 ### `aux`
-Manage auxiliary-agent identities: `define`, `update`, `retire`, `list`. An
-auxiliary agent is a durable, persona-scoped identity with its own memory
-namespace — a scoped someone to hand a side errand to without dragging your full
-context or identity along. The persona says who it IS (temperament, working
-style, standing habits), not what it's for; the job rides in the invocation's
-instructions. `define` refuses an existing active name (identity sprawl splits a
-namespace); `retire` hides it from list/invoke but keeps its memory namespace
-readable. Invocation (running one) is a separate slice. The `aux-agents` skill
-carries the roster doctrine: persona vs errand, role coverage, and the
-overprompting smell that means an identity is missing.
+
+Manages and runs persona-scoped auxiliary agents (`action`: `define` | `update` | `retire` | `list` | `invoke`). Activate the `aux-agents` skill before defining an identity or writing nontrivial dispatch prompts.
+
+- **Identity lifecycle (`define`, `update`, `retire`, `list`)** — each identity has a `^[a-z0-9]+(-[a-z0-9]+)*$` name, a `persona` describing temperament and working habits (never a one-off job spec), optional `tools` allowlist, and optional logical `model_hint`. `define` rejects duplicate active names so memory namespaces do not fragment; `retire` hides an identity from `list`/`invoke` while leaving its memories readable.
+- **Execution (`invoke`)** — runs `instructions` in a fresh child thread (`AuxAgentLoop`, capped at 20 concurrent invocations per host), with optional per-call `model`, reasoning `effort`, and `background: true` (returns a placeholder immediately and re-wakes the parent thread with the final assistant text on completion). When the parent thread has an attached client session, the aux inherits allowed `boundless_*` tools and resolves them inline; if the parent session requires client tools that no live session can serve, dispatch rejects upfront.
 
 ### `yard`
-Execute a bounded JavaScript generator in a QuickJS sandbox, keeping
-corpus-scale intermediates outside conversation history. The `program` defines
-`function* main(input)` and yields branded effects — `tool(name, args)`,
-`infer(modelId, request)`, `aux(name, instructions)`, `all(effects)`,
-`sequence(effects)` — which Yard dispatches through the ordinary tool and
-inference paths, resuming the generator with each result. This includes
-`boundless_*` client tools: Yard dispatches them to the attached WS session
-(or relays to its host), waits inline, and consumes the generated re-wake so a
-second agent loop cannot run the thread.
 
-Yard is a high-level orchestration tool: the unit of work is normally an
-agent, not a raw tool call. Corpus-scale changes are scatter-gather —
-enumerate partitions with one glue `tool()` call, scatter read-agents
-(`aux()`) across them via `all()`, gather their findings into structured
-work orders with `infer()` (schema-validated), re-scatter write-agents to
-implement, then gate acceptance with reviewer agents and re-dispatch
-implementers against the specific objections. Choose effects by capability:
-`infer()` is pure text-to-text (the invoked model has NO tools and sees only
-the prompt and input you hand it — asking it to "inspect the repo" fails
-structurally), `tool()` is glue for enumeration up front and verification at
-the end, and `aux()` runs a real tool loop for any errand needing tools plus
-judgment. If a program's core work is a chain of raw `tool()` calls, that
-work usually belongs inside an `aux()` errand instead. Size the plan to the
-whole task on the FIRST attempt: a partition is the smallest unit one agent
-can exhaustively cover and verify (a directory or a few files, not a group
-of packages), and run as many concurrent aux agents as the work has
-independent partitions, within route capacity and budget. Return per-partition outcomes so coverage
-is checkable from the result. The `yard-recipes` skill carries the full
-working recipes and the failure modes that waste runs.
-Avoid using it for a lone trivial read where the orchestration
-cost adds nothing. The guest has no ambient I/O; only the final JSON value,
-usage counts, and a trace id return to context. Optional `budget`
-(`timeout_seconds`, `concurrency`) bounds the whole recursive tree; nested
-`tool("yard", ...)` calls must omit `budget` and inherit the root limits
-unchanged.
+Runs a deterministic QuickJS generator (`function* main(input)`) with zero ambient I/O to keep multi-step fan-out intermediates out of conversation history; only `{ result, trace_id, usage }` returns to context. Activate `yard-recipes` before writing a nontrivial program.
 
-## Built-in file and sandbox tools
+- **Effects:** `tool(name, args)` dispatches any tool in your current registry (including `boundless_*` client tools, awaited inline without re-waking a second loop); `aux(name, instructions, options?)` runs a synchronous aux loop (`background: true` is rejected; unavailable when Yard runs inside an aux); `infer(modelId, { prompt, input?, schema?, max_tokens?, schema_retries? })` makes a toolless single-shot model call (with JSON schema validation/retry when `schema` is set); `all(effects, { concurrency?, errors? })` and `sequence(effects)` compose them.
+- **Input & budgets:** JSON-encoded object or array strings passed as `input` are automatically parsed before entering QuickJS; scalar strings pass through unchanged. Optional root `budget` (`{ timeout_seconds, concurrency }`) bounds the entire tree; nested `tool("yard", ...)` calls must omit `budget`.
 
-- **`bms_read`** — read a file from the virtual filesystem in `LINE:HASH|content`
-  format (reads up to 2000 lines / 50,000 bytes by default; omit `offset` and `limit`
-  unless paging a larger file). Pass `paths` to read several files in one call; each
-  file renders as its own `=== path ===` section with the same per-file caps, and a
-  missing file shows an inline `Error:` without failing the others.
-- **`bms_read_structure`** — list a source file's top-level declarations with
-  `LINE:HASH` anchors and no bodies.
-- **`bms_write`** — write or overwrite a file (creates parent directories). Writes are
-  confined to `/home/user`, `/tmp`, and mount points.
-- **`bms_edit`** — apply an array of `LINE:HASH`-anchored edits to a file atomically;
-  batch all planned changes to a file into one `edits` array, and edit independent
-  files in parallel.
-- **`bms_search`** — grep-style regex search returning `path:line:hash:preview` hits
-  that feed `bms_edit` directly. Scope it with `path` and/or `paths` (the union of the
-  prefixes is searched).
-- **`bms_bash`** — run a command in the sandbox. MCP tools are also reachable as
-  commands here.
+## Server VFS and client workspace tools
 
-Every `bms_*` file tool accepts an optional `cwd`. Relative paths resolve against it
-(default `/home/user`); absolute paths are used as given. Host-shaped paths such as
-`C:\...` are rejected. `bms_search` with only `cwd` searches under `cwd`.
+Server tools operate on the Bound Main Station VFS (`references/sandbox.md`), resolving relative paths against `cwd` (default `/home/user`) and rejecting host-shaped paths like `C:\...`:
 
-On a `boundless` session the same operations are exposed as `boundless_*` tools
-that act on the user's real local working directory instead of the VFS.
-`boundless_read` and `boundless_search` take `paths` for multi-file calls, and the
-`boundless_*` file tools take `cwd` for worktrees and subdirectories. Prefer them over
-`sed`, `grep`, or inline `python` in `boundless_bash` for reading and patching files.
+- **`bms_read`** — reads `path` or `paths` in `LINE:HASH|content` format (2,000 lines / 50 KB per-file default cap).
+- **`bms_write` / `bms_edit`** — atomic full-file writes and `LINE:HASH` range replacements, confined to `/home/user`, `/tmp`, and writable mounts (`/mcp` is read-only).
+- **`bms_search`** — regex or `fixed_strings` search returning `path:line:hash:preview` anchors across `path` / `paths`.
+- **`bms_read_structure` / `bms_find_symbol` / `bms_ast_query`** — tree-sitter declaration outlines, identifier definition/reference lookup, and preset/S-expression AST queries with `LINE:HASH` anchors.
+- **`bms_bash`** — runs POSIX shell commands in the `unkernel` Linux guest (supports `cwd`, `timeout`, and `background: true`), with bridged host commands on `PATH` (`workspool`, `bms-mcp`, and MCP server CLIs).
+- **`retrieve_task`** — no-op stub matching the synthetic `retrieve_task` call the scheduler injects on task wakeup. Never call it; your task payload is already in context.
 
-## MCP-dispatched commands
+On a **`boundless`** session, client tools target the Boundless Satellite Station (the host working directory):
 
-Each connected MCP server (and platform connector) becomes one command with a
-`subcommand` parameter that selects the underlying tool. The available servers
-and their subcommands are host-specific and listed in your orientation, not here.
-Run a server command with `--help` to see its subcommands. The platform
-`connector` tool (`action: list | channels | attach | detach`) manages event
-subscriptions.
+- **File, search, and tree-sitter tools:** `boundless_read` (single `file_path` or `paths`), `boundless_read_structure`, `boundless_write`, `boundless_edit`, `boundless_search`, `boundless_find_symbol`, `boundless_ast_query`. Prefer these over shelling out to `sed`, `grep`, or `python`.
+- **Shell tool (platform-named):** `boundless_bash` (POSIX shells), `boundless_pwsh` (PowerShell), or `boundless_cmd` (`cmd.exe`), resolved from the client host's shell; supports `cwd`, `timeout`, and `background: true` (outside Yard). Check your live tool list — a session may register `boundless_pwsh` instead of `boundless_bash`, or omit the shell tool entirely.
+- **Cross-station & host helpers:** `boundless_copy` transfers files directly between `"main"` (VFS) and `"satellite"` (host disk); `boundless_processes` (POSIX only) lists user processes and signals descendants spawned by this session's shell commands; `boundless_mcp_tasks`, `boundless_mcp_resources`, and `boundless_mcp_prompts` appear when boundless-local MCP servers are running.
+
+## MCP commands in `bms_bash`
+
+Each daemon-connected or peer-proxied MCP server listed under `### Additional MCP Commands` is invoked inside `bms_bash` as `<server> <subcommand> [--flag value ...]`:
+
+- Run `<server> --help` to list subcommands and `<server> <subcommand> --help` for parameter schemas. Repeated `--flag a --flag b` arguments coerce to arrays when the tool schema expects one; avoid flag values starting with `--` in argv mode.
+- MCP Tasks flags on server commands: `<server> --tasks` lists recorded tasks, `<server> --task-resume <id>` awaits a task's result, and `<server> --task-cancel <id>` cancels it.
+- MCP resources are mounted read-only at `/mcp/<server>/...` for `bms_read`, `bms_search`, and `bms_bash` (`prompts`, `prompt`, `resource-templates`, and `complete` handle MCP prompts and URI templates when registered).
+- `bms-mcp` (`install`, `list`, `inspect`, `remove`) manages cluster-replicated MCP servers jailed inside the `unkernel` guest under `/home/user/mcp-servers/<name>/`.
