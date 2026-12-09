@@ -4,6 +4,7 @@
 	import { client } from "../lib/bound";
 	import { renderMarkdown } from "../lib/markdown";
 	import Btn from "./Btn.svelte";
+	import LoadingState from "./LoadingState.svelte";
 
 	// Single-entry Markdown viewer and curation controls (#469), shared by the
 	// Memory page and the Memory Graph Micro level (#498). Every write goes
@@ -190,7 +191,7 @@
 	{#if loadError}
 		<div class="err" role="alert">{loadError}</div>
 	{:else if !entry}
-		<div class="state">Loading…</div>
+		<LoadingState label="Loading memory entry…" variant="bar" />
 	{:else if editing}
 		<div class="editor-form">
 			<h3 class="mono">{entry.key}</h3>

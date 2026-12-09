@@ -5,6 +5,7 @@
 		MemoryGraphResponse,
 		ThreadListEntry,
 	} from "@bound/client";
+	import { Search } from "lucide-svelte";
 	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
 	import {
@@ -23,6 +24,8 @@
 		tierOf,
 	} from "../lib/memory-schematic";
 	import { getLineCssVar } from "../lib/metro-lines";
+	import LoadingState from "./LoadingState.svelte";
+	import TextInput from "./TextInput.svelte";
 
 	// Lazy-load MemoryCurator so Markdown + Shiki do not load on initial System Map paint (#257).
 	const loadMemoryCurator = () => import("./MemoryCurator.svelte");
@@ -60,6 +63,8 @@
 	const TIER_R: Record<Tier, number> = { pinned: 10, summary: 8.5, default: 7, detail: 5.5 };
 	const MIX_W = 96;
 	const NARROW_QUERY = "(max-width: 640px)";
+	const SKELETON_CHIPS = [118, 152, 96, 134, 108];
+	const SKELETON_HUBS = Array.from({ length: 10 }, (_, i) => i);
 
 	type Focus = { kind: "cluster"; id: string } | { kind: "node"; key: string } | null;
 
@@ -265,17 +270,32 @@
 
 <div class="memory-graph" class:narrow>
 	<div class="header">
-		<h2 class="title">Memory</h2>
+		<div class="header-title">
+			<h2 class="title">Memory</h2>
+			{#if !loading && !error && nodes.length > 0}
+				<span class="header-meta mono tnum">
+					{nodes.length} memories · {edges.length} edges · {schematic.clusters.length} clusters · {schematic
+						.interchanges.length} links
+				</span>
+			{/if}
+		</div>
 		<div class="spacer"></div>
 		<div class="search-wrap">
-			<input
-				class="search mono"
+			<TextInput
 				type="search"
+				size="sm"
+				mono
+				fullWidth
+				inputClass="search"
 				placeholder="Find a memory"
-				aria-label="Search memory graph"
+				ariaLabel="Search memory graph"
 				bind:value={query}
 				onkeydown={onSearchKeydown}
-			/>
+			>
+				{#snippet icon()}
+					<Search size={12} />
+				{/snippet}
+			</TextInput>
 			{#if searchHits.length > 0}
 				<ul class="search-hits" role="listbox" aria-label="Search results">
 					{#each searchHits as hit (hit.key)}
@@ -310,9 +330,38 @@
 	{/if}
 
 	{#if loading}
-		<div class="center-state">
-			<div class="splash-dots"><span></span><span></span><span></span></div>
-			<p>Loading memory graph…</p>
+		<div class="loading-shell" role="status" aria-live="polite" aria-busy="true">
+			<div class="loading-bar-row">
+				<div class="loading-rail" aria-hidden="true"></div>
+				<span class="loading-text">Loading memory graph…</span>
+			</div>
+			<section class="trunk" aria-hidden="true">
+				<div class="trunk-head">
+					<span class="kicker">Pinned memories</span>
+					<span class="skel-inline w-16"></span>
+				</div>
+				<div class="budget-strip skel-strip"></div>
+				<div class="pin-chips">
+					{#each SKELETON_CHIPS as w, i (i)}
+						<span class="skel-chip" style:width="{w}px" style:--delay="{i * 60}ms"></span>
+					{/each}
+				</div>
+			</section>
+			<section class="stations" aria-hidden="true">
+				<div class="trunk-head">
+					<span class="kicker">Memory clusters</span>
+					<span class="skel-inline w-20"></span>
+				</div>
+				<div class="skel-hub-grid">
+					{#each SKELETON_HUBS as i (i)}
+						<div class="skel-hub" style:--delay="{i * 50}ms">
+							<span class="skel-circle"></span>
+							<span class="skel-inline w-20"></span>
+							<span class="skel-inline w-12"></span>
+						</div>
+					{/each}
+				</div>
+			</section>
 		</div>
 	{:else if error}
 		<div class="center-state">
@@ -323,9 +372,12 @@
 		<div class="center-state"><p>No memories yet.</p></div>
 	{:else if !focus || !ego}
 		<!-- Macro level -->
-		<section class="trunk" aria-label="Pinned trunk">
+		<section class="trunk" aria-label="Pinned memories">
 			<div class="trunk-head">
-				<span class="kicker">Pinned trunk</span>
+				<div class="head-left">
+					<span class="kicker">Pinned memories</span>
+					<span class="head-sub">Always loaded in context</span>
+				</div>
 				<span class="budget-label mono tnum" class:over={schematic.pinned.length >= pinnedCap}>
 					pinned {schematic.pinned.length}/{pinnedCap}
 				</span>
@@ -353,27 +405,39 @@
 							class:touched={threadActive && touchedPinned.has(p.key)}
 							class:dimmed={threadActive && !touchedPinned.has(p.key)}
 							data-key={p.key}
-							title={p.key}
+							title="Inspect {p.key}"
 							onclick={() => openNode(p.key)}
 						>
 							<span class="pin-dot" style="background: {lineColor(p)}"></span>
 							<span class="mono">{p.key}</span>
+							<span class="pin-arrow" aria-hidden="true">›</span>
 						</button>
 					{/each}
 				</div>
 			{/if}
 		</section>
 
-		<section class="stations" aria-label="Cluster stations">
-			<div class="trunk-head">
-				<span class="kicker">Cluster stations</span>
-				<span class="mono tnum hint">{schematic.clusters.length} hubs</span>
+		<section class="stations" aria-label="Memory clusters">
+			<div class="trunk-head stations-head">
+				<div class="head-left">
+					<span class="kicker">Memory clusters</span>
+					<span class="mono tnum hint">
+						{schematic.clusters.length}
+						{schematic.clusters.length === 1 ? "cluster" : "clusters"}
+					</span>
+				</div>
+				<div class="legend" aria-hidden="true">
+					<span><i class="sw mix-summary"></i>Summary</span>
+					<span><i class="sw mix-default"></i>Default</span>
+					<span><i class="sw mix-detail"></i>Detail</span>
+				</div>
 			</div>
 			{#if schematic.clusters.length === 0}
 				<p class="state">Every memory is pinned.</p>
 			{:else}
 				<svg
 					class="cluster-map"
+					class:has-hover={hoveredHub !== null}
 					viewBox="0 0 {macro.width} {macro.height}"
 					width="100%"
 					preserveAspectRatio="xMidYMin meet"
@@ -412,6 +476,7 @@
 							{@const touched = touchedClusters.get(c.id)}
 							<g
 								class="hub"
+								class:hovered={hoveredHub === c.id}
 								class:touched={threadActive && touched != null}
 								class:dimmed={threadActive && touched == null}
 								role="button"
@@ -454,33 +519,12 @@
 						{/if}
 					{/each}
 				</svg>
+				<p class="map-footnote">
+					Hover a cluster to highlight cross-cluster links; click any cluster or pinned memory to
+					inspect.
+				</p>
 			{/if}
 		</section>
-
-		<div class="stats-strip">
-			<div class="stat-bit">
-				<span class="kicker">Memories</span>
-				<span class="mono tnum">{nodes.length}</span>
-			</div>
-			<div class="stat-bit">
-				<span class="kicker">Edges</span>
-				<span class="mono tnum">{edges.length}</span>
-			</div>
-			<div class="stat-bit">
-				<span class="kicker">Clusters</span>
-				<span class="mono tnum">{schematic.clusters.length}</span>
-			</div>
-			<div class="stat-bit">
-				<span class="kicker">Interchanges</span>
-				<span class="mono tnum">{schematic.interchanges.length}</span>
-			</div>
-		</div>
-		<div class="legend">
-			<span><i class="sw mix-summary"></i>summary</span>
-			<span><i class="sw mix-default"></i>default</span>
-			<span><i class="sw mix-detail"></i>detail</span>
-			<span>Line weight = bundled edges between clusters · click a hub to open it.</span>
-		</div>
 	{:else}
 		<!-- Micro level -->
 		<nav class="crumbs" aria-label="Memory graph level">
@@ -503,75 +547,78 @@
 			{/if}
 		</nav>
 
-		<svg
-			class="ego-map"
-			viewBox="0 0 {ego.width} {ego.height}"
-			width="100%"
-			preserveAspectRatio="xMidYMin meet"
-			role="group"
-			aria-label="Local interchange around {ego.center}"
-		>
-			<g class="ego-edges">
-				{#each ego.edges as e (`${e.source}|${e.target}|${e.relation}`)}
-					{@const a = egoPos.get(e.source)}
-					{@const b = egoPos.get(e.target)}
-					{#if a && b}
-						<line class="ego-edge" class:extra={!e.labeled} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />
-						{#if e.labeled}
-							<text
-								class="rel-label"
-								x={(a.x + b.x) / 2}
-								y={(a.y + b.y) / 2 - 3}
-								text-anchor="middle"
-							>
-								{e.relation}
-							</text>
-						{/if}
-					{/if}
-				{/each}
-			</g>
-			{#each ego.nodes as n (n.key)}
-				{@const isCenter = n.key === ego.center}
-				<g
-					class="ego-node tier-{n.tier}"
-					class:center={isCenter}
-					class:touched={threadActive && nodeByKey.get(n.key)?.source === selectedThreadId}
-					role="button"
-					tabindex="0"
-					aria-label="{n.key} ({n.tier})"
-					data-key={n.key}
-					data-hop={n.hop}
-					onclick={() => openNode(n.key)}
-					onkeydown={(e) => activateKey(e, () => openNode(n.key))}
-				>
-					<!-- 52 units tall: >= 44px even when the 360-unit stack renders at 320px wide. -->
-					<rect class="hit" x={n.x - 80} y={n.y - 26} width="160" height="52" rx="4" />
-					<circle
-						cx={n.x}
-						cy={n.y}
-						r={TIER_R[n.tier] * (isCenter ? 1.5 : 1)}
-						fill={lineColor(nodeByKey.get(n.key))}
-					/>
-					<text
-						class="node-label"
-						x={n.x}
-						y={n.y + TIER_R[n.tier] * (isCenter ? 1.5 : 1) + 13}
-						text-anchor="middle"
-					>
-						{egoLabel(n)}
-					</text>
-					<title>{n.key}</title>
-				</g>
-			{/each}
-		</svg>
-		<div class="legend">
-			<span
-				>{ego.nodes.length} shown{ego.hidden > 0
-					? ` · ${ego.hidden} more within two hops`
-					: ""}</span
+		<section class="stations" aria-label="Local neighborhood graph">
+			<div class="trunk-head stations-head">
+				<div class="head-left">
+					<span class="kicker">Local neighborhood</span>
+					<span class="mono tnum hint">
+						{ego.nodes.length} shown{ego.hidden > 0 ? ` · ${ego.hidden} more within two hops` : ""}
+					</span>
+				</div>
+				<span class="head-sub">Click any node to re-center</span>
+			</div>
+			<svg
+				class="ego-map"
+				viewBox="0 0 {ego.width} {ego.height}"
+				width="100%"
+				preserveAspectRatio="xMidYMin meet"
+				role="group"
+				aria-label="Local interchange around {ego.center}"
 			>
-			<span>Click a station to re-center.</span>
-		</div>
+				<g class="ego-edges">
+					{#each ego.edges as e (`${e.source}|${e.target}|${e.relation}`)}
+						{@const a = egoPos.get(e.source)}
+						{@const b = egoPos.get(e.target)}
+						{#if a && b}
+							<line class="ego-edge" class:extra={!e.labeled} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />
+							{#if e.labeled}
+								<text
+									class="rel-label"
+									x={(a.x + b.x) / 2}
+									y={(a.y + b.y) / 2 - 3}
+									text-anchor="middle"
+								>
+									{e.relation}
+								</text>
+							{/if}
+						{/if}
+					{/each}
+				</g>
+				{#each ego.nodes as n (n.key)}
+					{@const isCenter = n.key === ego.center}
+					<g
+						class="ego-node tier-{n.tier}"
+						class:center={isCenter}
+						class:touched={threadActive && nodeByKey.get(n.key)?.source === selectedThreadId}
+						role="button"
+						tabindex="0"
+						aria-label="{n.key} ({n.tier})"
+						data-key={n.key}
+						data-hop={n.hop}
+						onclick={() => openNode(n.key)}
+						onkeydown={(e) => activateKey(e, () => openNode(n.key))}
+					>
+						<!-- 52 units tall: >= 44px even when the 360-unit stack renders at 320px wide. -->
+						<rect class="hit" x={n.x - 80} y={n.y - 26} width="160" height="52" rx="4" />
+						<circle
+							cx={n.x}
+							cy={n.y}
+							r={TIER_R[n.tier] * (isCenter ? 1.5 : 1)}
+							fill={lineColor(nodeByKey.get(n.key))}
+						/>
+						<text
+							class="node-label"
+							x={n.x}
+							y={n.y + TIER_R[n.tier] * (isCenter ? 1.5 : 1) + 13}
+							text-anchor="middle"
+						>
+							{egoLabel(n)}
+						</text>
+						<title>{n.key}</title>
+					</g>
+				{/each}
+			</svg>
+		</section>
 		<section class="curation" aria-label="Memory curation">
 			{#if focusNode?.source}
 				<button
@@ -584,7 +631,9 @@
 				</button>
 			{/if}
 			{#if focusKey}
-				{#await loadMemoryCurator() then mod}
+				{#await loadMemoryCurator()}
+					<LoadingState label="Loading memory editor…" variant="bar" />
+				{:then mod}
 					{@const MemoryCurator = mod.default}
 					<MemoryCurator
 						entryKey={focusKey}
@@ -631,12 +680,22 @@
 	}
 	.header {
 		display: flex;
-		align-items: flex-end;
+		align-items: center;
 		flex-wrap: wrap;
-		gap: 14px;
+		gap: 10px 14px;
+	}
+	.header-title {
+		display: flex;
+		align-items: baseline;
+		flex-wrap: wrap;
+		gap: 4px 12px;
+	}
+	.header-meta {
+		font-size: 11px;
+		color: var(--ink-3);
 	}
 	.kicker {
-		font-size: 11px;
+		font-size: 10.5px;
 		font-weight: 600;
 		letter-spacing: 0.16em;
 		text-transform: uppercase;
@@ -655,15 +714,7 @@
 	}
 	.search-wrap {
 		position: relative;
-		min-width: 220px;
-	}
-	.search {
-		width: 100%;
-		font-size: 13px;
-		padding: 6px 8px;
-		border: 1px solid var(--rule-soft);
-		background: var(--paper-2);
-		color: var(--ink);
+		min-width: 240px;
 	}
 	.search-hits {
 		position: absolute;
@@ -739,11 +790,27 @@
 		display: flex;
 		justify-content: space-between;
 		align-items: baseline;
+		flex-wrap: wrap;
+		gap: 6px 12px;
 		margin-bottom: 8px;
+	}
+	.stations-head {
+		padding-bottom: 8px;
+		border-bottom: 1px solid var(--rule-faint);
+	}
+	.head-left {
+		display: flex;
+		align-items: baseline;
+		flex-wrap: wrap;
+		gap: 4px 10px;
+	}
+	.head-sub {
+		font-size: 11px;
+		color: var(--ink-3);
 	}
 	.budget-label,
 	.hint {
-		font-size: 12px;
+		font-size: 11px;
 		color: var(--ink-3);
 	}
 	.over {
@@ -752,7 +819,7 @@
 	/* Same bar grammar as ContextBar: segments over a paper-3 free remainder. */
 	.budget-strip {
 		display: flex;
-		height: 14px;
+		height: 10px;
 		border: 1px solid var(--rule-soft);
 		background: var(--paper-3);
 		margin-bottom: 10px;
@@ -778,30 +845,51 @@
 		align-items: center;
 		gap: 6px;
 		max-width: 100%;
-		padding: 4px 10px;
-		border: 1px solid var(--accent);
+		padding: 4px 9px;
+		border: 1px solid var(--rule-soft);
 		background: var(--paper);
 		color: var(--ink);
 		font-size: 12px;
 		cursor: pointer;
-		transition: opacity 0.18s ease;
+		transition:
+			border-color 0.12s ease,
+			background 0.12s ease,
+			opacity 0.18s ease;
+	}
+	.pin-chip:hover,
+	.pin-chip:focus-visible {
+		border-color: var(--accent);
+		background: var(--accent-wash);
+		outline: none;
 	}
 	.pin-chip .mono {
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
+	.pin-arrow {
+		color: var(--ink-4);
+		font-size: 13px;
+		line-height: 1;
+		flex-shrink: 0;
+		transition: color 0.12s ease;
+	}
+	.pin-chip:hover .pin-arrow,
+	.pin-chip.touched .pin-arrow {
+		color: var(--accent);
+	}
 	.pin-chip.touched {
+		border-color: var(--accent);
 		background: var(--accent-wash);
-		box-shadow: 0 0 0 2px var(--accent);
+		box-shadow: 0 0 0 1px var(--accent);
 	}
 	.pin-chip.dimmed,
 	.hub.dimmed {
 		opacity: 0.25;
 	}
 	.pin-dot {
-		width: 9px;
-		height: 9px;
+		width: 8px;
+		height: 8px;
 		border-radius: 50%;
 		flex-shrink: 0;
 	}
@@ -812,11 +900,15 @@
 		overflow: visible;
 	}
 	.interchange {
-		opacity: 0.22;
+		opacity: 0.2;
 		transition: opacity 0.18s ease;
+	}
+	.cluster-map.has-hover .interchange:not(.lit) {
+		opacity: 0.08;
 	}
 	.interchange.lit {
 		opacity: 0.7;
+		stroke: var(--accent);
 	}
 	.hub,
 	.ego-node {
@@ -826,20 +918,38 @@
 	}
 	.hit {
 		fill: transparent;
+		stroke: transparent;
+		stroke-width: 1;
+		transition:
+			fill 0.12s ease,
+			stroke 0.12s ease;
 	}
 	.hub:hover .hit,
 	.hub:focus-visible .hit,
 	.ego-node:hover .hit,
 	.ego-node:focus-visible .hit {
 		fill: var(--accent-wash);
+		stroke: color-mix(in srgb, var(--accent) 40%, transparent);
 	}
 	.station {
 		fill: var(--paper);
 		stroke: var(--ink);
 		stroke-width: 2.5;
+		transition: stroke 0.12s ease;
 	}
 	.station-core {
 		fill: var(--ink);
+		transition: fill 0.12s ease;
+	}
+	.hub:hover .station,
+	.hub:focus-visible .station,
+	.hub.hovered .station {
+		stroke: var(--accent);
+	}
+	.hub:hover .station-core,
+	.hub:focus-visible .station-core,
+	.hub.hovered .station-core {
+		fill: var(--accent);
 	}
 	.hub.touched .station {
 		stroke: var(--accent);
@@ -850,12 +960,20 @@
 		font-family: var(--font-mono);
 		font-size: 11px;
 		fill: var(--ink);
+		paint-order: stroke;
+		stroke: var(--paper-2);
+		stroke-width: 3.5;
+		stroke-linejoin: round;
 		pointer-events: none;
 	}
 	.hub-count {
 		font-family: var(--font-body);
 		font-size: 10px;
 		fill: var(--ink-3);
+		paint-order: stroke;
+		stroke: var(--paper-2);
+		stroke-width: 3;
+		stroke-linejoin: round;
 		pointer-events: none;
 	}
 	.mix-summary {
@@ -870,25 +988,14 @@
 		fill: var(--rule-soft);
 		background: var(--rule-soft);
 	}
-	.stats-strip {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 18px;
-	}
-	.stat-bit {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-	.stat-bit .mono {
-		font-size: 15px;
-		color: var(--ink);
-	}
 	.legend {
 		display: flex;
+		align-items: center;
 		flex-wrap: wrap;
-		gap: 12px;
-		font-size: 11.5px;
+		gap: 10px;
+		font-size: 10px;
+		letter-spacing: 0.12em;
+		text-transform: uppercase;
 		color: var(--ink-3);
 	}
 	.sw {
@@ -897,6 +1004,11 @@
 		height: 6px;
 		margin-right: 4px;
 		vertical-align: middle;
+	}
+	.map-footnote {
+		margin: 8px 0 0;
+		font-size: 11px;
+		color: var(--ink-3);
 	}
 	.crumbs {
 		display: flex;
@@ -1031,22 +1143,111 @@
 	.center-state p {
 		margin: 0;
 	}
-	.splash-dots {
+	.loading-shell {
 		display: flex;
-		gap: 6px;
+		flex-direction: column;
+		gap: 12px;
 	}
-	.splash-dots span {
-		width: 8px;
-		height: 8px;
+	.loading-bar-row {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	.loading-rail {
+		width: 56px;
+		height: 2px;
+		background: var(--paper-3);
+		position: relative;
+		overflow: hidden;
+		flex-shrink: 0;
+	}
+	.loading-rail::after {
+		content: "";
+		position: absolute;
+		top: 0;
+		left: -40%;
+		width: 40%;
+		height: 100%;
+		background: var(--accent);
+		animation: mg-slide 1.2s ease-in-out infinite;
+	}
+	.loading-text {
+		font-family: var(--font-mono);
+		font-size: 12px;
+		color: var(--ink-3);
+	}
+	.skel-strip {
+		animation: mg-pulse 1.4s ease-in-out infinite;
+	}
+	.skel-chip,
+	.skel-inline,
+	.skel-circle {
+		display: inline-block;
+		background: var(--paper-3);
+		animation: mg-pulse 1.4s ease-in-out var(--delay, 0ms) infinite;
+	}
+	.skel-chip {
+		height: 26px;
+		border: 1px solid var(--rule-soft);
+	}
+	.skel-inline {
+		height: 10px;
+		border-radius: 2px;
+	}
+	.skel-inline.w-12 {
+		width: 48px;
+	}
+	.skel-inline.w-16 {
+		width: 68px;
+	}
+	.skel-inline.w-20 {
+		width: 84px;
+	}
+	.skel-hub-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+		gap: 20px 12px;
+		padding: 18px 8px 10px;
+	}
+	.skel-hub {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+	}
+	.skel-circle {
+		width: 34px;
+		height: 34px;
 		border-radius: 50%;
-		background: var(--ink-3);
-		animation: pulse 1.2s ease-in-out infinite;
 	}
-	.splash-dots span:nth-child(2) {
-		animation-delay: 0.2s;
+	@keyframes mg-slide {
+		0% {
+			left: -40%;
+		}
+		100% {
+			left: 100%;
+		}
 	}
-	.splash-dots span:nth-child(3) {
-		animation-delay: 0.4s;
+	@keyframes mg-pulse {
+		0%,
+		100% {
+			opacity: 0.45;
+		}
+		50% {
+			opacity: 1;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.loading-rail::after {
+			animation: none;
+			left: 30%;
+		}
+		.skel-strip,
+		.skel-chip,
+		.skel-inline,
+		.skel-circle {
+			animation: none;
+		}
 	}
 	@keyframes pulse {
 		0%,

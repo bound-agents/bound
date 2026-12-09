@@ -177,8 +177,8 @@ Landing view. Split panel: left column (resizable, ~40% width) renders a `Thread
 
 **Memory Schematic (`MemoryGraph.svelte` + `MemoryCurator.svelte`):** Bounded two-level schematic (no pannable canvas) over `semantic_memory` and `memory_edges`:
 
-- **Macro level:** Pinned entries render along a labeled trunk showing the pinned budget (`meta`), while non-pinned entries group into namespace cluster stations joined by bundled interchange lines. Hovering a thread on the System Map highlights the pinned entries and clusters it wrote.
-- **Micro level:** Clicking a cluster or searching for an entry enters a 1–2 hop ego-graph around one entry, paired with the integrated `MemoryCurator` Markdown viewer and editor below (edit value, pin/unpin, retier, add/remove typed edges, prune by prefix, or navigate to the source thread).
+- **Macro level:** Pinned entries render in a **Pinned memories** panel showing the pinned budget (`meta`), while non-pinned entries group into **Memory clusters** joined by bundled cross-cluster links with a tier-mix legend in the section header. Hovering a thread on the System Map highlights the pinned entries and clusters it wrote; hovering a cluster highlights its cross-cluster links.
+- **Micro level:** Clicking a cluster or searching for an entry enters a 1–2 hop local neighborhood ego-graph around one entry, paired with the integrated `MemoryCurator` Markdown viewer and editor below (edit value, pin/unpin, retier, add/remove typed edges, prune by prefix, or navigate to the source thread).
 
 **Data source:** `GET /api/memory/graph` returns `{ nodes: Array<{ key, value, tier, source, sourceThreadTitle, lineIndex, modifiedAt }>, edges: Array<{ sourceKey, targetKey, relation, modifiedAt }> }`; `GET /api/memory/meta` supplies pinned budget metadata.
 

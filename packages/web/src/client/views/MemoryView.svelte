@@ -2,6 +2,7 @@
 	import type { MemoryCurationMeta, MemoryEntry } from "@bound/client";
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import MemoryCurator from "../components/MemoryCurator.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
@@ -201,7 +202,7 @@
 	<div class="split">
 		<section class="list">
 			{#if loading}
-				<div class="state">Loading…</div>
+				<LoadingState label="Loading memories…" variant="rows" rows={6} />
 			{:else if listError}
 				<div class="err">{listError}</div>
 			{:else if entries.length === 0}

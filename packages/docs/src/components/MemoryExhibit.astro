@@ -93,10 +93,10 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 		</div>
 	</div>
 
-	<!-- Pinned trunk (always readable HTML across all viewports) -->
+	<!-- Pinned memories (always readable HTML across all viewports) -->
 	<div class="trunk-panel">
 		<div class="pane-head">
-			<span class="pane-kicker">Pinned trunk</span>
+			<span class="pane-kicker">Pinned memories</span>
 			<span class="pane-meta">{`pinned ${pinned.length}/${pinnedCap}`}</span>
 		</div>
 		<div class="budget-strip" role="img" aria-label={`Pinned memory budget: ${pinned.length} of ${pinnedCap} slots used.`}>
@@ -121,12 +121,12 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 		</div>
 	</div>
 
-	<!-- Paired Macro (Cluster Stations) + Micro (1-hop Interchange) -->
+	<!-- Paired Macro (Memory clusters) + Micro (1-hop Interchange) -->
 	<div class="memory-split">
-		<section class="memory-pane" aria-label="Macro cluster stations">
+		<section class="memory-pane" aria-label="Memory clusters">
 			<div class="pane-head">
-				<span class="pane-kicker">Macro · Cluster stations</span>
-				<span class="pane-meta">{`${clusters.length} hubs`}</span>
+				<span class="pane-kicker">Macro · Memory clusters</span>
+				<span class="pane-meta">{`${clusters.length} clusters`}</span>
 			</div>
 			<svg
 				class="memory-svg"

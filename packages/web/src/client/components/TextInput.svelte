@@ -4,6 +4,7 @@
 	interface Props {
 		value?: string;
 		onchange?: (value: string) => void;
+		onkeydown?: (event: KeyboardEvent) => void;
 		placeholder?: string;
 		type?: "text" | "search" | "url";
 		ariaLabel?: string;
@@ -19,6 +20,7 @@
 	let {
 		value = $bindable(""),
 		onchange,
+		onkeydown,
 		placeholder,
 		type = "text",
 		ariaLabel,
@@ -46,6 +48,7 @@
 		bind:value
 		{placeholder}
 		oninput={(e) => onchange?.((e.currentTarget as HTMLInputElement).value)}
+		{onkeydown}
 	/>
 </label>
 

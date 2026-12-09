@@ -134,9 +134,14 @@ describe("MemoryGraph (#498)", () => {
 			const MemoryGraph = (await import("../../components/MemoryGraph.svelte")).default;
 			const mounted = await dom.mount(MemoryGraph, {});
 			expect(mounted.target.textContent).toContain("Loading memory graph…");
+			expect(mounted.target.querySelector('[role="status"]')?.getAttribute("aria-busy")).toBe(
+				"true",
+			);
+			expect(mounted.target.querySelectorAll(".skel-hub").length).toBeGreaterThan(0);
 			release?.({ nodes: [node({ key: "x:1" })], edges: [] });
 			await dom.settle();
 			expect(mounted.target.textContent).not.toContain("Loading memory graph…");
+			expect(mounted.target.querySelectorAll(".skel-hub").length).toBe(0);
 		});
 
 		it("renders the empty state when there are no memories", async () => {
@@ -177,6 +182,9 @@ describe("MemoryGraph (#498)", () => {
 			);
 			expect(chips).toEqual(["_rule:a", "_rule:b"]);
 			expect(target.querySelector(".budget-label")?.textContent?.trim()).toBe("pinned 2/10");
+			expect(target.querySelector('section[aria-label="Pinned memories"]')).not.toBeNull();
+			expect(target.querySelector('section[aria-label="Memory clusters"]')).not.toBeNull();
+			expect(target.querySelector(".header-meta")?.textContent).toContain("3 memories");
 			// Two used segments plus the free remainder.
 			expect(target.querySelectorAll(".budget-strip .bar-segment").length).toBe(3);
 			expect(target.querySelector(".budget-strip .free")).not.toBeNull();
