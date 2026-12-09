@@ -19,7 +19,7 @@ import { runInit } from "../../init";
 import type { CommandResult } from "../manager";
 import type { ServicePaths } from "../paths";
 import { runServicePreflight } from "../preflight";
-import { runServiceRestart } from "../restart";
+import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "../restart";
 import { type SupervisorState, writeSupervisorState } from "../supervisor-state";
 import {
 	parseSha256Sums,
@@ -743,6 +743,88 @@ describe("runServiceUpgrade swap and readiness", () => {
 		expect(message).toContain("restarting them failed");
 		expect(read(execPath)).toBe("old-bound");
 		expect(calls).toBe(2);
+	});
+
+	it("waits out a drain longer than 30s with no rollback and no second restart signal", async () => {
+		writeFileSync(join(dataDir, "bound.pid"), String(OLD_CHILD));
+		writeConfigSection(configDir, "service", { drain_timeout_ms: 120_000 });
+		// The old daemon drains an in-flight turn for 45s of fake time before it exits
+		// and the supervisor respawns it: past the old 30s readiness default, inside the drain.
+		const drainMs = 45_000;
+		let t = 0;
+		let signalledAt: number | null = null;
+		const signals: string[] = [];
+		const timeouts: number[] = [];
+		const restartKill = (pid: number, signal: NodeJS.Signals | 0) => {
+			if (!alive.has(pid)) throw new Error("ESRCH");
+			if (signal !== 0) {
+				signals.push(`${pid}:${signal}`);
+				signalledAt = t;
+			}
+		};
+		const restartSleep = async (ms: number) => {
+			t += ms;
+			if (signalledAt !== null && t - signalledAt >= drainMs && alive.has(OLD_CHILD)) {
+				alive.delete(OLD_CHILD);
+				alive.add(NEW_CHILD);
+				writeSupervisorState(
+					stateFile,
+					state({
+						childPid: NEW_CHILD,
+						restartCount: 1,
+						lastEvent: { ...state().lastEvent, kind: "restart", exitCode: 75 },
+					}),
+				);
+			}
+		};
+		const restart = async (paths: ServicePaths, timeoutMs: number) => {
+			restarts += 1;
+			timeouts.push(timeoutMs);
+			return runServiceRestart(
+				{ paths, wait: true },
+				{
+					io,
+					platform: "darwin",
+					kill: restartKill,
+					sleep: restartSleep,
+					now: () => t,
+					pollIntervalMs: 1000,
+					timeoutMs,
+				},
+			);
+		};
+		const { readinessTimeoutMs: _omitted, ...defaults } = args();
+		expect(
+			await runServiceUpgrade(defaults, deps({ restart, restartWaitMs: loadRestartWaitMs })),
+		).toBe(0);
+		expect(errors).toEqual([]);
+		expect(timeouts).toEqual([120_000 + RESPAWN_MARGIN_MS]);
+		expect(t).toBeGreaterThan(30_000);
+		expect(signals).toEqual([`${OLD_CHILD}:SIGUSR2`]);
+		expect(restarts).toBe(1);
+		expect(read(execPath)).toBe("new-bound");
+		expect(logs.join("\n")).toContain(`Upgrade to ${TAG} complete.`);
+	});
+
+	it("derives the restart wait from service.drain_timeout_ms unless --readiness-timeout is set", async () => {
+		writeConfigSection(configDir, "service", { drain_timeout_ms: 300_000 });
+		expect(await loadRestartWaitMs(configDir)).toBe(300_000 + RESPAWN_MARGIN_MS);
+		const timeouts: number[] = [];
+		const respawn = respawningRestart();
+		const restart: ServiceUpgradeDeps["restart"] = async (paths, timeoutMs) => {
+			timeouts.push(timeoutMs);
+			return respawn(paths, timeoutMs);
+		};
+		const { readinessTimeoutMs: _omitted, ...defaults } = args();
+		expect(
+			await runServiceUpgrade(defaults, deps({ restart, restartWaitMs: loadRestartWaitMs })),
+		).toBe(0);
+		// Second upgrade from a fresh supervisor running the old child again.
+		restarts = 0;
+		alive = new Set([SUPERVISOR, OLD_CHILD]);
+		writeSupervisorState(stateFile, state());
+		expect(await runServiceUpgrade(args({ readinessTimeoutMs: 5000 }), deps({ restart }))).toBe(0);
+		expect(timeouts).toEqual([300_000 + RESPAWN_MARGIN_MS, 5000]);
 	});
 
 	it("restores every swapped slot when a sibling's rename fails mid-swap", async () => {

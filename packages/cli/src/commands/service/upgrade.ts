@@ -40,7 +40,7 @@ import { isPidAlive } from "../../lib/pid.js";
 import { bunCommandRunner, type CommandResult } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
 import { resolveServicePaths, type ServicePaths } from "./paths.js";
-import { runServiceRestart } from "./restart.js";
+import { loadRestartWaitMs, runServiceRestart } from "./restart.js";
 import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
 
 /** Release targets `bound service upgrade` can install. */
@@ -58,8 +58,12 @@ export interface ServiceUpgradeArgs {
 	readonly version: string;
 	/** GitHub `owner/repo` that publishes the releases. */
 	readonly repo: string;
-	/** How long the restart may take to report a respawned daemon. */
-	readonly readinessTimeoutMs: number;
+	/**
+	 * How long the restart may take to report a respawned daemon. Unset, it is
+	 * `service.drain_timeout_ms` plus a respawn margin, so a restart that drains
+	 * a long in-flight turn is not mistaken for a failed one.
+	 */
+	readonly readinessTimeoutMs?: number;
 	/**
 	 * Download the release from these URLs instead of the GitHub releases API
 	 * (the staged rollout's `release.target`, #344). `{asset}`, `{tag}` and
@@ -102,6 +106,8 @@ export interface ServiceUpgradeDeps {
 	runPreflight: (argv: string[], cwd: string) => Promise<CommandResult>;
 	/** Restarts the supervised daemon and waits up to `timeoutMs` for the respawn; returns an exit code. */
 	restart: (paths: ServicePaths, timeoutMs: number) => Promise<number>;
+	/** Default restart wait for `configDir`: its drain timeout plus a respawn margin. */
+	restartWaitMs: (configDir: string) => Promise<number>;
 	kill: (pid: number, signal: 0) => void;
 	sleep: (ms: number) => Promise<void>;
 	now: () => number;
@@ -183,6 +189,7 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		fetch: (url, init) => fetch(url, init),
 		runPreflight: spawnPreflight,
 		restart: restartWithServiceRestart(io),
+		restartWaitMs: loadRestartWaitMs,
 		kill: process.kill.bind(process),
 		sleep: Bun.sleep,
 		now: Date.now,
@@ -833,6 +840,16 @@ async function runUpgradeSteps(
 	const supervised = checkSupervised(deps, paths);
 	if (!supervised.ok) return fail(supervised.error);
 
+	// Both restarts wait out the old daemon's drain: a wait shorter than the
+	// drain would misread a busy daemon as a failed respawn, and the rollback's
+	// second restart signal would then cut the in-flight turn's drain short.
+	let restartTimeoutMs: number;
+	try {
+		restartTimeoutMs = args.readinessTimeoutMs ?? (await deps.restartWaitMs(args.configDir));
+	} catch (error) {
+		return fail(`reading the drain timeout failed: ${errorMessage(error)}`);
+	}
+
 	const resolved = await resolveBinaries(deps, args, paths, target.ok ? target.value : null);
 	if (!resolved.ok) return fail(resolved.error);
 	const { label, slots, binaries } = resolved.value;
@@ -853,7 +870,7 @@ async function runUpgradeSteps(
 
 	let failure: string | null;
 	try {
-		failure = await restartAndVerify(deps, paths, args.readinessTimeoutMs, supervised.value);
+		failure = await restartAndVerify(deps, paths, restartTimeoutMs, supervised.value);
 	} catch (error) {
 		failure = `restarting the new binaries threw: ${errorMessage(error)}`;
 	}
@@ -871,7 +888,7 @@ async function runUpgradeSteps(
 	let restartCode: number;
 	let restartError = "";
 	try {
-		restartCode = await deps.restart(paths, args.readinessTimeoutMs);
+		restartCode = await deps.restart(paths, restartTimeoutMs);
 	} catch (error) {
 		restartCode = 1;
 		restartError = ` (${errorMessage(error)})`;

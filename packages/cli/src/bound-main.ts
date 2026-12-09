@@ -113,7 +113,6 @@ const configDirFlag = defaultedStringFlag("Config directory", "config", "dir");
 
 // `bound service upgrade` defaults. Declared here so `bound init` never loads upgrade.ts.
 const DEFAULT_UPGRADE_REPO = "bound-agents/bound";
-const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
 
 function parsePositiveInt(value: string): number {
 	const n = Number(value);
@@ -314,11 +313,14 @@ function buildServiceRestartCommand(
 }
 
 const serviceRestartCommand = buildServiceRestartCommand(async (ctx, { configDir, wait }) => {
-	const [{ runServiceRestart }, { resolveServicePaths }] = await Promise.all([
+	const [{ loadRestartWaitMs, runServiceRestart }, { resolveServicePaths }] = await Promise.all([
 		import("./commands/service/restart.js"),
 		import("./commands/service/paths.js"),
 	]);
-	return runServiceRestart({ paths: resolveServicePaths(configDir), wait }, { io: ctx.io });
+	return runServiceRestart(
+		{ paths: resolveServicePaths(configDir), wait },
+		{ io: ctx.io, timeoutMs: await loadRestartWaitMs(configDir) },
+	);
 });
 
 type ServiceAction = (ctx: CliContext, parsed: ServiceCommandArgs) => Promise<number>;
@@ -438,8 +440,9 @@ function buildServiceCommands(action: ServiceAction) {
 				readinessTimeout: {
 					kind: "parsed",
 					parse: parsePositiveInt,
-					brief: "Milliseconds to wait for the restarted daemon",
-					default: String(DEFAULT_READINESS_TIMEOUT_MS),
+					brief:
+						"Milliseconds to wait for the restarted daemon (default: service.drain_timeout_ms plus 60000)",
+					optional: true,
 					placeholder: "ms",
 				},
 				artifactUrlTemplate: stringFlag(
@@ -465,7 +468,7 @@ function buildServiceCommands(action: ServiceAction) {
 				configDir: string;
 				version: string;
 				repo: string;
-				readinessTimeout: number;
+				readinessTimeout?: number;
 				artifactUrlTemplate?: string;
 				sha256sumsUrl?: string;
 				sha256sumsSigUrl?: string;
@@ -495,7 +498,9 @@ function buildServiceCommands(action: ServiceAction) {
 				configDir: resolve(flags.configDir),
 				version: flags.version,
 				repo: flags.repo,
-				readinessTimeoutMs: flags.readinessTimeout,
+				...(flags.readinessTimeout !== undefined
+					? { readinessTimeoutMs: flags.readinessTimeout }
+					: {}),
 				...(flags.artifactUrlTemplate !== undefined && flags.sha256sumsUrl !== undefined
 					? {
 							source: {

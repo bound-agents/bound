@@ -148,8 +148,10 @@ The upgrade runs these steps in order and stops at the first failure:
 A failure before the replacement leaves the installed binaries and the running service untouched.
 A failure after it restores the previous binaries automatically, restarts the daemon on them, and
 exits `1` with both the upgrade error and the rollback result. The restart step fails when the
-new daemon crashes, or when it doesn't appear within `--readiness-timeout` milliseconds (default
-`30000`).
+new daemon crashes, or when it doesn't appear within `--readiness-timeout` milliseconds. The
+default is the drain timeout plus one minute (three minutes with the default drain), so an
+upgrade during a long turn waits for the drain instead of rolling back. `bound service restart`
+waits the same amount.
 
 The `.prev` copies stay after a successful upgrade. To return to the previous release by hand,
 move each `.prev` file over its binary and run `bound service restart`.
@@ -204,7 +206,14 @@ Both actions refuse unless the daemon runs under `bound supervise`, and `rollove
 daemon started from source. The same actions are available to local scripts at
 `GET /api/daemon/status`, `POST /api/daemon/restart`, and `POST /api/daemon/rollover` with a
 `{"path": "..."}` body. These routes answer only connections from the local machine, and each
-`POST` must send the `x-bound-daemon-control: 1` header:
+`POST` must send the `x-bound-daemon-control: 1` header.
+
+:::caution[Reverse proxies on the same host]
+The loopback check trusts the TCP peer address of each connection. A reverse proxy running on
+the same machine connects from loopback, so every request it forwards passes the check, including
+requests from remote clients. If you front the web port with a local proxy, block
+`/api/daemon/*` in the proxy.
+:::
 
 ```bash
 curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' \

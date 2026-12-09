@@ -351,7 +351,6 @@ describe("service install / uninstall / status / stop routing", () => {
 				configDir: resolve("config"),
 				version: "latest",
 				repo: "bound-agents/bound",
-				readinessTimeoutMs: 30_000,
 			},
 		});
 		const parsed = await parseServiceArgs([
