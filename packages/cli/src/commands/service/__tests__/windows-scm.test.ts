@@ -156,6 +156,9 @@ describe("windows-scm", () => {
 		}).map((c) => c.join(" "));
 		expect(cmds[0]).toContain(`${SERVICE_ACCOUNT}:(R)`);
 		expect(cmds).toContain(`icacls ${paths.dataDir} /grant ${SERVICE_ACCOUNT}:(OI)(CI)M`);
+		expect(cmds).toContain(
+			`icacls C:\\Program Files\\Bound /grant ${SERVICE_ACCOUNT}:(OI)(CI)(RX)`,
+		);
 		expect(cmds).toContain(`icacls ${paths.execPath} /grant ${SERVICE_ACCOUNT}:(RX)`);
 		expect(cmds).toContain(`icacls C:\\Users\\me\\bound /grant ${SERVICE_ACCOUNT}:(RX)`);
 	});

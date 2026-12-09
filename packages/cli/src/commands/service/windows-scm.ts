@@ -111,10 +111,10 @@ export function aclCommands(t: ScmAclTargets): string[][] {
 		grant(t.configDir, "(OI)(CI)M"),
 		grant(t.dataDir, "(OI)(CI)M"),
 		grant(t.logsDir, "(OI)(CI)M"),
-		grant(win32.dirname(t.execPath), "(RX)"),
+		grant(win32.dirname(t.execPath), "(OI)(CI)(RX)"),
 		grant(t.execPath, "(RX)"),
 		grant(t.workDir, "(RX)"),
-		grant(win32.dirname(t.helperPath), "(RX)"),
+		grant(win32.dirname(t.helperPath), "(OI)(CI)(RX)"),
 		grant(t.helperPath, "(RX)"),
 	];
 }
