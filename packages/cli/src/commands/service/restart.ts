@@ -4,6 +4,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
+import { isPidAlive } from "../../lib/pid.js";
 import { daemonRestartFile, type ServicePaths } from "./paths.js";
 import { readSupervisorState } from "./supervisor-state.js";
 
@@ -26,12 +27,7 @@ export interface ServiceRestartDeps {
 }
 
 function isAlive(kill: ServiceRestartDeps["kill"], pid: number): boolean {
-	try {
-		kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	return isPidAlive(pid, kill);
 }
 
 function readPid(pidFile: string): number | null {

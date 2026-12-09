@@ -36,6 +36,7 @@ import {
 import { loadLocalPsk } from "@bound/sync";
 import { type CliIO, defaultCliIO, errorMessage } from "../lib/cli-app.js";
 import { resolveDataDir } from "../lib/db.js";
+import { isPidAlive } from "../lib/pid.js";
 import { parseServiceEnv } from "./service/env-file.js";
 import { bunCommandRunner, type CommandRunner, type ServiceStatus } from "./service/manager.js";
 
@@ -613,11 +614,10 @@ async function checkDaemon(state: DoctorState): Promise<void> {
 			"bound start (or bound service install)",
 		);
 	} else {
-		try {
-			deps.kill(pid, 0);
+		if (isPidAlive(pid, deps.kill)) {
 			state.daemonPidAlive = true;
 			add(state, "daemon", "daemon.pid", "pass", `daemon pid ${pid} is running`);
-		} catch {
+		} else {
 			add(
 				state,
 				"daemon",

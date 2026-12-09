@@ -43,6 +43,7 @@ import {
 } from "@bound/shared";
 import { clearColumnCache, type HostKeypair, loadSuiteKeypair } from "@bound/sync";
 import { resolveDataDir } from "../../lib/db";
+import { isPidAlive } from "../../lib/pid.js";
 import { timeStep, timeStepAsync } from "./phase-timing.js";
 
 // Build metadata (generated at compile time, gitignored). The shared loader
@@ -206,15 +207,7 @@ export async function initBootstrap(
 	if (existsSync(pidFile)) {
 		const existingPid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
 		if (!Number.isNaN(existingPid) && existingPid !== process.pid) {
-			let alive = false;
-			try {
-				// signal 0 tests existence without killing
-				process.kill(existingPid, 0);
-				alive = true;
-			} catch {
-				// Process doesn't exist — stale lockfile
-			}
-			if (alive) {
+			if (isPidAlive(existingPid)) {
 				bootstrapLogger.error("Another bound process is already running", {
 					existingPid,
 					pidFile,

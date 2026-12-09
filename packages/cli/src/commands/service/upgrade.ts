@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
+import { isPidAlive } from "../../lib/pid.js";
 import { bunCommandRunner, type CommandResult } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
 import { resolveServicePaths, type ServicePaths } from "./paths.js";
@@ -179,13 +180,7 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 }
 
 function isAlive(kill: ServiceUpgradeDeps["kill"], pid: number | null): pid is number {
-	if (pid === null) return false;
-	try {
-		kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	return pid !== null && isPidAlive(pid, kill);
 }
 
 /** One binary to replace: where it lives and which release asset replaces it. */

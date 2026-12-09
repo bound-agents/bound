@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
+import { isPidAlive } from "../../lib/pid.js";
 import {
 	parseEnvAssignment,
 	parseServiceEnv,
@@ -278,12 +279,7 @@ export async function runServiceStatus(
 	if (pid === null) {
 		io.log(`Daemon:     no PID in ${paths.pidFile}`);
 	} else {
-		let alive = true;
-		try {
-			deps.kill(pid, 0);
-		} catch {
-			alive = false;
-		}
+		const alive = isPidAlive(pid, deps.kill);
 		io.log(`Daemon:     pid ${pid} (${alive ? "alive" : "not running; stale PID file"})`);
 	}
 
