@@ -5,6 +5,11 @@ import { applyHashlineEdits, type Message } from "@bound/shared";
 import { inlineMediaLabel, isInlineMediaReplyMarker } from "@bound/shared/inline-media";
 import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 import { parseNotificationMessage } from "@bound/shared/notification-format";
+import {
+	parseShellOutput,
+	shellLangForTool,
+	splitToolDurationText,
+} from "@bound/shared/shell-output";
 import { Box, Text } from "ink";
 import type React from "react";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
@@ -788,7 +793,10 @@ export function MessageBlock({
 		const toolUseBlocks =
 			toolUses.length > 1
 				? []
-				: toolUses.filter((b) => !isCompactToolName(b.name) && b.name !== "yard");
+				: toolUses.filter(
+						(b) =>
+							!isCompactToolName(b.name) && b.name !== "yard" && classifyTool(b.name) !== "shell",
+					);
 
 		if (toolUses.length > 0) {
 			return (
@@ -824,7 +832,12 @@ export function MessageBlock({
 
 	if (message.role === "tool_result") {
 		const filteredContent = withoutBoundlessProvenance(parsedContent);
-		const allLines = textContentLines(filteredContent);
+		// The dispatch layer appends `[duration: N.NNNs]` to every result (#534):
+		// it feeds the duration fragment instead of leaking as a body line.
+		const rawLines = textContentLines(filteredContent);
+		const durationSplit = splitToolDurationText(rawLines.join("\n"));
+		const markerMs = durationSplit.durationMs;
+		const allLines = markerMs === null ? rawLines : textContentLines(durationSplit.text);
 		const fullText = allLines.join("\n");
 		if (resolvedToolName === "aux") {
 			const clipped = clipToolResultSourceLines(allLines);
@@ -910,14 +923,115 @@ export function MessageBlock({
 		// fragment is stable. Only slow calls render it — the spinner
 		// covers live elapsed; this carries "where the turn's time went" into
 		// scrollback without annotating every fast call.
-		const durationMs = callCreatedAt
-			? Date.parse(message.created_at) - Date.parse(callCreatedAt)
-			: Number.NaN;
+		const durationMs =
+			markerMs ??
+			(callCreatedAt ? Date.parse(message.created_at) - Date.parse(callCreatedAt) : Number.NaN);
 		const slow = Number.isFinite(durationMs) && durationMs >= SLOW_TOOL_MS;
 		// Exit codes carry diagnostic signal beyond the ✗ itself — 127 is
 		// command-not-found, 124 a timeout, 2 usage error. The generic `exit 1`
 		// stays quiet; it adds nothing over the indicator.
 		const showExit = isError && message.exit_code != null && message.exit_code !== 1;
+
+		// Shell results (#534): the ✗/✓, tool, highlighted command, exit code
+		// and slow duration share the FIRST line (the ⏵ call row is suppressed
+		// upstream, as for compact tools); the body shows stdout directly and
+		// labels stderr only when the command wrote to it. Offloaded output keeps
+		// the generic offload summary below.
+		const isOffloaded = /^\[Tool result offloaded: /.test(allLines[0] ?? "");
+		if (resolvedToolName && classifyTool(resolvedToolName) === "shell" && !isOffloaded) {
+			const shell = parseShellOutput(fullText);
+			const shellLang = shellLangForTool(resolvedToolName);
+			const command =
+				typeof toolInput?.command === "string"
+					? expandTabs(toolInput.command).replace(/\s+$/, "")
+					: "";
+			const commandLines = command === "" ? [] : command.split("\n");
+			// StripeBox border + padding (2) and the body's paddingLeft (2).
+			const shellBodyWidth = Math.max(10, stripeWidth - 4);
+			type ShellRow = { text: string; tone: "note" | "out" | "label" | "err" };
+			const toRows = (text: string, tone: ShellRow["tone"]): ShellRow[] =>
+				text === ""
+					? []
+					: wrapLinesAtWidth(
+							text.split("\n").map((l) => expandTabs(tildifyText(l))),
+							shellBodyWidth,
+						).map((row) => ({ text: row, tone }));
+			const bodyRows: ShellRow[] = [
+				...toRows(shell.notes, "note"),
+				...toRows(shell.stdout, "out"),
+				...(shell.stderr ? [{ text: "stderr", tone: "label" as const }] : []),
+				...toRows(shell.stderr, "err"),
+			];
+			const clipped = bodyRows.length > TOOL_RESULT_MAX_LINES;
+			const omitted = bodyRows.length - TOOL_RESULT_HEAD_ROWS - TOOL_RESULT_TAIL_ROWS;
+			const shownRows: (ShellRow | null)[] = clipped
+				? [
+						...bodyRows.slice(0, TOOL_RESULT_HEAD_ROWS),
+						null,
+						...bodyRows.slice(bodyRows.length - TOOL_RESULT_TAIL_ROWS),
+					]
+				: bodyRows;
+			const renderShellRow = (row: ShellRow | null, idx: number): React.ReactElement => {
+				if (row === null) {
+					return (
+						<Text key={idx} dimColor>
+							… {omitted} more {omitted === 1 ? "line" : "lines"}
+						</Text>
+					);
+				}
+				if (row.tone === "err" && isError) {
+					return (
+						<Text key={idx} color={tokens.failureIndicator}>
+							{row.text}
+						</Text>
+					);
+				}
+				return (
+					<Text key={idx} dimColor={row.tone !== "out"} bold={row.tone === "label"}>
+						{row.text}
+					</Text>
+				);
+			};
+			return (
+				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
+					<Text wrap="wrap">
+						<Text color={indicatorColor} bold>
+							{indicator}
+						</Text>
+						{isRemoteResult && <Text dimColor> [remote]</Text>}
+						<Text color={tokens.toolRequestMarker} bold>
+							{" "}
+							{toolName}
+						</Text>
+						{commandLines[0] ? (
+							<HighlightedWrappedLine line={commandLines[0]} lang={shellLang} firstPrefix=" " />
+						) : null}
+						{showExit && message.exit_code != null ? (
+							<Text color={tokens.failureIndicator}>
+								{" "}
+								· exit {message.exit_code}
+								{exitCodeHint(message.exit_code) ? ` (${exitCodeHint(message.exit_code)})` : ""}
+							</Text>
+						) : null}
+						{slow ? <DurationFragment ms={durationMs} /> : null}
+					</Text>
+					{commandLines.length > 1 || shownRows.length > 0 ? (
+						<Box flexDirection="column" paddingLeft={2}>
+							{commandLines.slice(1).map((line, idx) => (
+								<HighlightedWrappedLine
+									// biome-ignore lint/suspicious/noArrayIndexKey: command lines are immutable per render
+									key={`c${idx}`}
+									line={line}
+									lang={shellLang}
+									width={shellBodyWidth}
+								/>
+							))}
+							{shownRows.map(renderShellRow)}
+						</Box>
+					) : null}
+				</StripeBox>
+			);
+		}
 
 		// Compact read/search/query results render as ONE line per invocation: the
 		// ⏵ call row was suppressed upstream, so this line is the invocation's

@@ -85,8 +85,14 @@ export function analyzeToolCallContent(content: string): {
 			// A lone yard invocation renders as the Yard execution card (live
 			// while running, committed at the result row) which now carries the
 			// program and input itself — a separate request card above it showed
-			// the same payload twice.
-			toolUses.every((b) => isCompactToolName(b.name) || classifyTool(b.name) === "yard"));
+			// the same payload twice. A lone shell call (#534) commits its command
+			// on the result's first line, beside the ✓/✗, like compact tools.
+			toolUses.every(
+				(b) =>
+					isCompactToolName(b.name) ||
+					classifyTool(b.name) === "yard" ||
+					classifyTool(b.name) === "shell",
+			));
 	return { toolUses, inlineText, suppressed };
 }
 

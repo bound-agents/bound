@@ -8,13 +8,20 @@ describe("formatToolInput", () => {
 		]);
 	});
 
-	it("highlights shell commands as bash for every shell tool name", () => {
-		for (const name of ["bash", "boundless_bash", "bms_bash", "boundless_pwsh"]) {
+	it("highlights shell commands in each shell's language (#534)", () => {
+		const cases: [string, string][] = [
+			["bash", "bash"],
+			["boundless_bash", "bash"],
+			["bms_bash", "bash"],
+			["boundless_pwsh", "powershell"],
+			["boundless_cmd", "bat"],
+		];
+		for (const [name, lang] of cases) {
 			expect(formatToolInput(name, { command: "ls -la" }).fields[0]).toEqual({
 				key: "command",
 				kind: "code",
 				value: "ls -la",
-				lang: "bash",
+				lang,
 			});
 		}
 	});

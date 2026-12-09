@@ -9,6 +9,7 @@
  * The collapsed-row preview follows the TUI's `summarizeToolArgs`: the one
  * argument that identifies the call (command, path, SQL) instead of a blob.
  */
+import { shellLangForTool } from "@bound/shared/shell-output";
 
 type ToolInputField =
 	| { key: string; kind: "scalar"; value: string; tone: "string" | "number" | "boolean" | "null" }
@@ -51,16 +52,27 @@ function langFromPath(path: string | null): string | null {
 }
 
 /** The language a string-valued field highlights as, or null for plain text. */
-function codeLangFor(kind: ToolKind, key: string, input: Record<string, unknown>): string | null {
+function codeLangFor(
+	kind: ToolKind,
+	name: string,
+	key: string,
+	input: Record<string, unknown>,
+): string | null {
 	if (kind === "query" && key === "sql") return "sql";
-	if (kind === "shell" && key === "command") return "bash";
+	if (kind === "shell" && key === "command") return shellLangForTool(name);
 	if (kind === "write" && key === "content") return langFromPath(targetPath(input));
 	return null;
 }
 
-function fieldFor(kind: ToolKind, key: string, value: unknown, input: Record<string, unknown>) {
+function fieldFor(
+	kind: ToolKind,
+	name: string,
+	key: string,
+	value: unknown,
+	input: Record<string, unknown>,
+) {
 	if (typeof value === "string") {
-		const lang = codeLangFor(kind, key, input);
+		const lang = codeLangFor(kind, name, key, input);
 		if (lang) return { key, kind: "code", value, lang } as const;
 		if (value.includes("\n")) return { key, kind: "text", value } as const;
 		return { key, kind: "scalar", value, tone: "string" } as const;
@@ -83,7 +95,7 @@ export function formatToolInput(name: string, input: unknown): FormattedToolInpu
 	if (!isRecord(input)) return { fields: [], raw: JSON.stringify(input, null, 2) };
 	const kind = classifyTool(name);
 	const fields: ToolInputField[] = Object.entries(input).map(([key, value]) =>
-		fieldFor(kind, key, value, input),
+		fieldFor(kind, name, key, value, input),
 	);
 	return { fields, raw: null };
 }

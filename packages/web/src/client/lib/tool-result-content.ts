@@ -24,6 +24,11 @@
  * unchanged as a single text part.
  */
 
+import {
+	isShellDisplayToolName,
+	parseShellOutput,
+	type ShellOutputDisplay,
+} from "@bound/shared/shell-output";
 import { type MediaItem, mediaItemFromBlock } from "./media-gallery";
 
 type ToolResultPart =
@@ -33,11 +38,18 @@ export interface ToolResultDisplay {
 	parts: ToolResultPart[];
 	/** The `[duration: …]` footer value (e.g. `0.665s`) when the result carried one. */
 	duration: string | null;
+	/**
+	 * Shell tools only (#534): the result's streams with the model-facing
+	 * `Exit code:` / `stdout:` / `stderr:` chrome removed. Set only when a
+	 * shell tool name was passed and the body is text-only.
+	 */
+	shell?: ShellOutputDisplay;
 }
 
 const BLOCK_TYPES = new Set(["text", "image", "document"]);
 const PROVENANCE_PREFIXES = ["[boundless]", "[boundless:mcp]", "<subtree-context"];
 const DURATION_MARKER_RE = /^\[duration: (\d+(?:\.\d+)?s)\]$/;
+const DURATION_SUFFIX_RE = /\n\n\[duration: (\d+(?:\.\d+)?s)\]$/;
 
 type Block = Record<string, unknown> & { type: string };
 
@@ -85,10 +97,35 @@ function documentPart(block: Block): ToolResultPart {
 	return { kind: "attachment", label: detail ? `[document: ${detail}]` : "[document]" };
 }
 
-/** Project a tool_result's persisted content into display parts. */
-export function parseToolResultContent(content: string): ToolResultDisplay {
+/**
+ * Project a tool_result's persisted content into display parts. Passing the
+ * originating tool's name lets shell results carry a stream projection.
+ */
+export function parseToolResultContent(content: string, toolName?: string): ToolResultDisplay {
+	const display = parseDisplay(content);
+	if (
+		toolName &&
+		isShellDisplayToolName(toolName) &&
+		display.parts.every((p) => p.kind === "text")
+	) {
+		const text = display.parts.map((p) => (p as { text: string }).text).join("\n");
+		display.shell = parseShellOutput(text);
+	}
+	return display;
+}
+
+function parseDisplay(content: string): ToolResultDisplay {
 	const blocks = parseBlocks(content);
-	if (!blocks) return { parts: [{ kind: "text", text: content }], duration: null };
+	if (!blocks) {
+		const suffix = DURATION_SUFFIX_RE.exec(content);
+		if (suffix) {
+			return {
+				parts: [{ kind: "text", text: content.slice(0, suffix.index) }],
+				duration: suffix[1],
+			};
+		}
+		return { parts: [{ kind: "text", text: content }], duration: null };
+	}
 
 	let body = blocks;
 	let duration: string | null = null;

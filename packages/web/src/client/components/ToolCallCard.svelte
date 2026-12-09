@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { resolveAssistantLabel } from "@bound/shared/message-sender";
-	import { Check, ChevronDown, ChevronUp, Cog, Wrench } from "lucide-svelte";
+	import { Check, ChevronDown, ChevronUp, Cog, Wrench, X } from "lucide-svelte";
 	import { untrack } from "svelte";
 	import { renderMarkdown } from "../lib/markdown";
 	import { groupMedia, type VisualMediaItem } from "../lib/media-gallery";
@@ -91,7 +91,7 @@
 		const out: Record<string, ToolResultDisplay> = {};
 		for (const tu of allToolUses) {
 			const result = resultsByToolUseId[tu.id];
-			if (result) out[tu.id] = parseToolResultContent(result.content);
+			if (result) out[tu.id] = parseToolResultContent(result.content, tu.name);
 		}
 		return out;
 	});
@@ -252,10 +252,24 @@
 							{@const display = parsedResults[tu.id]}
 							{@const peek = peekImages(display)}
 							{@const isErr = result && result.exit_code != null && result.exit_code !== 0}
+							{@const exitCode = result?.exit_code ?? display?.shell?.exitCode ?? null}
+							{@const shell = display?.shell}
+							{@const hasBody = display
+								? shell
+									? Boolean(shell.notes || shell.stdout || shell.stderr)
+									: display.parts.length > 0
+								: false}
 							{@const isOpen = expandedTools.has(tu.id)}
 							<div class="tool-row" class:tool-row-expanded={isOpen}>
 								<button type="button" class="tool-row-header" onclick={() => toggleTool(tu.id)}>
-									<span class="tr-icon"><Wrench size={12} /></span>
+									<!-- #534: completion state leads the row, like the TUI's one-line tools. -->
+									{#if result}
+										<span class="tr-icon tr-done" class:tr-error={isErr}>
+											{#if isErr}<X size={12} />{:else}<Check size={12} />{/if}
+										</span>
+									{:else}
+										<span class="tr-icon"><Wrench size={12} /></span>
+									{/if}
 									<span class="tr-name">{tu.name}</span>
 									{#if !isOpen}
 										<span class="tr-preview">{previewToolInput(tu.name, tu.input)}</span>
@@ -272,8 +286,13 @@
 											</span>
 										{/if}
 									{/if}
-									{#if result}
-										<span class="tr-done" class:tr-error={isErr}><Check size={11} /></span>
+									{#if result && ((isErr && exitCode != null) || display?.duration)}
+										<span class="tr-meta">
+											{#if isErr && exitCode != null}<span class="tr-exit">exit {exitCode}</span
+												>{/if}
+											{#if display?.duration}<span class="tr-duration">{display.duration}</span
+												>{/if}
+										</span>
 									{/if}
 									<span class="tr-toggle">
 										{#if isOpen}<ChevronUp size={11} />{:else}<ChevronDown size={11} />{/if}
@@ -283,23 +302,40 @@
 								{#if isOpen}
 									<ToolInputView name={tu.name} input={tu.input} />
 									{#if result && display}
-										<div class="tr-divider"></div>
-										<div class="tr-result">
-											{#each groupMedia(display.parts) as part, partIdx (partIdx)}
-												{#if part.kind === "text"}
-													<pre class="tr-output" class:tr-output-error={isErr}>{part.text}</pre>
-												{:else if part.kind === "gallery"}
-													<div class="tr-image">
-														<MediaGallery items={part.items} />
-													</div>
+										{#if hasBody}
+											<div class="tr-divider"></div>
+											<div class="tr-result">
+												{#if shell}
+													<!-- #534: stream labels only when stderr has content. -->
+													{#if shell.notes}
+														<pre class="tr-output tr-output-notes">{shell.notes}</pre>
+													{/if}
+													{#if shell.stdout}
+														<pre
+															class="tr-output"
+															class:tr-output-error={isErr && !shell.stderr}>{shell.stdout}</pre>
+													{/if}
+													{#if shell.stderr}
+														<div class="tr-stream-label">stderr</div>
+														<pre
+															class="tr-output tr-output-stderr"
+															class:tr-output-error={isErr}>{shell.stderr}</pre>
+													{/if}
 												{:else}
-													<div class="tr-attachment">{part.label}</div>
+													{#each groupMedia(display.parts) as part, partIdx (partIdx)}
+														{#if part.kind === "text"}
+															<pre class="tr-output" class:tr-output-error={isErr}>{part.text}</pre>
+														{:else if part.kind === "gallery"}
+															<div class="tr-image">
+																<MediaGallery items={part.items} />
+															</div>
+														{:else}
+															<div class="tr-attachment">{part.label}</div>
+														{/if}
+													{/each}
 												{/if}
-											{/each}
-											{#if display.duration}
-												<div class="tr-duration">{display.duration}</div>
-											{/if}
-										</div>
+											</div>
+										{/if}
 									{:else}
 										<div class="tr-pending">
 											<Cog size={11} /> <span>Awaiting result…</span>
@@ -484,9 +520,7 @@
 
 	.tr-done {
 		color: var(--ok);
-		display: flex;
-		align-items: center;
-		margin-left: auto;
+		opacity: 1;
 	}
 
 	.tr-error {
@@ -542,8 +576,7 @@
 		background: var(--paper);
 	}
 
-	.tr-attachment,
-	.tr-duration {
+	.tr-attachment {
 		padding: 4px 11px;
 		background: var(--paper);
 		font-family: var(--font-body);
@@ -552,8 +585,38 @@
 		color: var(--ink-4);
 	}
 
-	.tr-duration {
-		text-align: right;
+	.tr-meta {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin-left: auto;
+		flex-shrink: 0;
+		font-family: var(--font-body);
+		font-variant-numeric: tabular-nums;
+		font-size: 10.5px;
+		color: var(--ink-4);
+	}
+
+	.tr-exit {
+		color: var(--err);
+	}
+
+	.tr-stream-label {
+		padding: 4px 11px 0;
+		background: var(--paper);
+		border-top: 1px solid var(--rule-faint);
+		font-family: var(--font-body);
+		font-size: 10.5px;
+		letter-spacing: 0.04em;
+		color: var(--ink-4);
+	}
+
+	.tr-output-stderr {
+		color: var(--ink-2);
+	}
+
+	.tr-output-notes {
+		color: var(--ink-4);
 	}
 
 	.tr-pending {

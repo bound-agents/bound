@@ -327,57 +327,58 @@ describe("MessageBlock", () => {
 			expect(memorize.lastFrame()).toContain("[remote] memorize");
 		});
 
-		it("does not prefix boundless_ tools with [remote]", async () => {
-			const content = JSON.stringify([
-				{
-					type: "tool_use",
-					id: "tooluse_eee555",
-					name: "boundless_bash",
-					input: { command: "echo hi" },
-				},
-			]);
+		// A lone shell call row is suppressed (#534): its name, [remote] tag, and
+		// command ride the result's first line, so these render the result.
+		const renderShellResult = (name: string, command: string, body = "hi") =>
+			render(
+				React.createElement(MessageBlock, {
+					message: messageFixture({
+						id: "msg-r",
+						role: "tool_result",
+						tool_name: "tu-1",
+						content: `Exit code: 0\nstdout:\n${body}\nstderr:\n`,
+						exit_code: 0,
+					}),
+					toolName: name,
+					toolInput: { command },
+					terminalColumns: 120,
+				}),
+			);
 
+		it("suppresses a lone shell tool_call row (#534)", async () => {
 			const { lastFrame } = render(
 				React.createElement(MessageBlock, {
 					message: messageFixture({
 						id: "msg-1",
 						role: "tool_call",
-						content,
+						content: JSON.stringify([
+							{
+								type: "tool_use",
+								id: "tooluse_eee555",
+								name: "boundless_bash",
+								input: { command: "echo hi" },
+							},
+						]),
 					}),
 					terminalColumns: 120,
 				}),
 			);
 			await tick();
+			expect((lastFrame() ?? "").trim()).toBe("");
+		});
 
+		it("does not prefix boundless_ tools with [remote]", async () => {
+			const { lastFrame } = renderShellResult("boundless_bash", "echo hi");
+			await tick();
 			const frame = lastFrame();
-			// Should strip boundless_ prefix for local tools
 			expect(frame).toContain("bash");
 			expect(frame).not.toContain("boundless_");
 			expect(frame).not.toContain("[remote]");
 		});
 
 		it("strips the bms_ prefix but keeps the [remote] tag for VFS tools", async () => {
-			const content = JSON.stringify([
-				{
-					type: "tool_use",
-					id: "tooluse_fff666",
-					name: "bms_bash",
-					input: { command: "echo hi" },
-				},
-			]);
-
-			const { lastFrame } = render(
-				React.createElement(MessageBlock, {
-					message: messageFixture({
-						id: "msg-1",
-						role: "tool_call",
-						content,
-					}),
-					terminalColumns: 120,
-				}),
-			);
+			const { lastFrame } = renderShellResult("bms_bash", "echo hi");
 			await tick();
-
 			const frame = lastFrame();
 			// Main Station (VFS) tool: prefix stripped for display, but still tagged
 			// [remote] because it executes server-side, not in the local cwd.
@@ -385,61 +386,24 @@ describe("MessageBlock", () => {
 			expect(frame).not.toContain("bms_");
 		});
 
-		it("shows tool arguments in a readable format", async () => {
-			const content = JSON.stringify([
-				{
-					type: "tool_use",
-					id: "tooluse_aaa111",
-					name: "boundless_bash",
-					input: { command: "echo hello" },
-				},
-			]);
-
-			const { lastFrame } = render(
-				React.createElement(MessageBlock, {
-					message: messageFixture({
-						id: "msg-1",
-						role: "tool_call",
-						content,
-					}),
-					terminalColumns: 120,
-				}),
-			);
+		it("shows the shell command in a readable format", async () => {
+			const { lastFrame } = renderShellResult("boundless_bash", "echo hello", "hello");
 			await tick();
-
 			const frame = lastFrame();
-			// Should strip boundless_ prefix
-			expect(frame).toContain("bash");
 			expect(frame).not.toContain("boundless_");
-			// Should show the command argument in some readable way
 			expect(frame).toContain("echo hello");
+			expect(frame).not.toContain("command=");
 		});
 
-		it("summarizes non-bash shell commands (pwsh/cmd) as a bare command line", async () => {
+		it("renders non-bash shell commands (pwsh/cmd) as a bare command line", async () => {
 			// resolveShell mints boundless_pwsh / boundless_cmd for PowerShell and
-			// cmd.exe; the summary must render the command line directly, not fall
-			// through to the generic `command=...` key=value branch. Rendered as
-			// single-use calls — multi-use (parallel) calls are suppressed and
-			// their ⏵ rows ride the results instead.
-			const renderShellCall = (id: string, name: string, command: string) =>
-				render(
-					React.createElement(MessageBlock, {
-						message: messageFixture({
-							id: "msg-1",
-							role: "tool_call",
-							content: JSON.stringify([{ type: "tool_use", id, name, input: { command } }]),
-						}),
-						terminalColumns: 120,
-					}),
-				);
-
-			const pwsh = renderShellCall("tooluse_pwsh01", "boundless_pwsh", "Get-ChildItem -Recurse");
-			const cmd = renderShellCall("tooluse_cmd001", "boundless_cmd", "dir /s");
+			// cmd.exe; the header must render the command line directly, not the
+			// generic `command=...` key=value form.
+			const pwsh = renderShellResult("boundless_pwsh", "Get-ChildItem -Recurse");
+			const cmd = renderShellResult("boundless_cmd", "dir /s");
 			await tick();
-
 			expect(pwsh.lastFrame()).toContain("Get-ChildItem -Recurse");
 			expect(cmd.lastFrame()).toContain("dir /s");
-			// Not the generic key=value fallback.
 			expect(pwsh.lastFrame()).not.toContain("command=");
 			expect(cmd.lastFrame()).not.toContain("command=");
 		});
@@ -1092,11 +1056,14 @@ describe("full-length tool arguments (no truncation)", () => {
 			React.createElement(MessageBlock, {
 				message: messageFixture({
 					id: "msg-long-cmd",
-					role: "tool_call",
-					content: JSON.stringify([
-						{ type: "tool_use", id: "tu-lc", name: "boundless_bash", input: { command: longCmd } },
-					]),
+					role: "tool_result",
+					tool_name: "tu-lc",
+					content: "Exit code: 0\nstdout:\n\nstderr:\n",
+					exit_code: 0,
 				}),
+				// A lone shell call commits its command on the result row (#534).
+				toolName: "boundless_bash",
+				toolInput: { command: longCmd },
 				terminalColumns: 60,
 			}),
 		);

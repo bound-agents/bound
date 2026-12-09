@@ -143,19 +143,50 @@ describe("ToolCallCard", () => {
 		return target;
 	}
 
-	it("#367: renders a boundless ContentBlock[] result as body text plus duration", async () => {
-		const body = "Exit code: 0\nstdout:\na.txt\n";
+	it("#534: renders a clean boundless shell result with duration in the header", async () => {
 		const target = await openSingleResult(
 			JSON.stringify([
 				{ type: "text", text: "[boundless] host=h1 cwd=/repo tool=boundless_bash" },
-				{ type: "text", text: body },
+				{ type: "text", text: "Exit code: 0\nstdout:\na.txt\n\nstderr:\n" },
 				{ type: "text", text: "[duration: 0.665s]" },
 			]),
 		);
-		expect(target.querySelector(".tr-output")?.textContent).toBe(body);
-		expect(target.querySelector(".tr-duration")?.textContent).toBe("0.665s");
+		const outputs = target.querySelectorAll(".tr-output");
+		expect(outputs.length).toBe(1);
+		expect(outputs[0]?.textContent).toBe("a.txt");
+		expect(target.textContent).not.toContain("stdout:");
+		expect(target.textContent).not.toContain("stderr");
+		expect(target.textContent).not.toContain("Exit code");
+		// Duration shows once, in the row header — never as a body footer.
+		expect(target.querySelector(".tool-row-header .tr-duration")?.textContent).toBe("0.665s");
+		expect(target.querySelectorAll(".tr-duration").length).toBe(1);
 		expect(target.textContent).not.toContain('[{"type"');
 		expect(target.textContent).not.toContain("[boundless]");
+	});
+
+	it("#534: leads the row header with the completion check", async () => {
+		const target = await openSingleResult("ok");
+		const header = target.querySelector(".tool-row-header") as HTMLElement;
+		expect(header.firstElementChild?.classList.contains("tr-done")).toBe(true);
+	});
+
+	it("#534: labels stderr only when the command wrote to it", async () => {
+		const target = await openSingleResult(
+			JSON.stringify([
+				{ type: "text", text: "Exit code: 0\nstdout:\nbuilt\nstderr:\nwarning: x\n" },
+			]),
+		);
+		expect(target.querySelector(".tr-stream-label")?.textContent).toBe("stderr");
+		expect(target.querySelector(".tr-output-stderr")?.textContent).toBe("warning: x");
+		expect(target.querySelector(".tr-output:not(.tr-output-stderr)")?.textContent).toBe("built");
+	});
+
+	it("#534: renders no body for a silent successful command", async () => {
+		const target = await openSingleResult(
+			JSON.stringify([{ type: "text", text: "Exit code: 0\nstdout:\n\nstderr:\n" }]),
+		);
+		expect(target.querySelector(".tr-output")).toBeNull();
+		expect(target.querySelector(".tr-result")).toBeNull();
 	});
 
 	it("#367: keeps a plain JSON array result as raw text", async () => {

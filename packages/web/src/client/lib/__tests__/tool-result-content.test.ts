@@ -15,9 +15,47 @@ describe("parseToolResultContent", () => {
 		});
 	});
 
-	it("keeps a plain-string duration footer as body text", () => {
-		const content = "ok\n\n[duration: 0.120s]";
-		expect(parseToolResultContent(content).parts).toEqual([{ kind: "text", text: content }]);
+	it("splits a plain-string duration footer into the duration hint (#534)", () => {
+		expect(parseToolResultContent("ok\n\n[duration: 0.120s]")).toEqual({
+			parts: [{ kind: "text", text: "ok" }],
+			duration: "0.120s",
+		});
+	});
+
+	it("projects boundless shell results without empty stream labels (#534)", () => {
+		const content = serialized([
+			{ type: "text", text: "[boundless] host=h1 cwd=/repo tool=boundless_bash" },
+			{ type: "text", text: "Exit code: 0\nstdout:\nhello\n\nstderr:\n" },
+			{ type: "text", text: "[duration: 0.380s]" },
+		]);
+		const display = parseToolResultContent(content, "boundless_bash");
+		expect(display.duration).toBe("0.380s");
+		expect(display.shell).toEqual({ notes: "", stdout: "hello", stderr: "", exitCode: 0 });
+	});
+
+	it("projects bms_bash plain-string results and drops the silent placeholder", () => {
+		const display = parseToolResultContent(
+			"Command completed successfully\n\n[duration: 0.010s]",
+			"bms_bash",
+		);
+		expect(display.duration).toBe("0.010s");
+		expect(display.shell).toEqual({ notes: "", stdout: "", stderr: "", exitCode: 0 });
+	});
+
+	it("keeps stderr as its own stream for pwsh results", () => {
+		const content = serialized([
+			{ type: "text", text: "Exit code: 1\nstdout:\n\nstderr:\nboom\n" },
+		]);
+		expect(parseToolResultContent(content, "boundless_pwsh").shell).toEqual({
+			notes: "",
+			stdout: "",
+			stderr: "boom",
+			exitCode: 1,
+		});
+	});
+
+	it("does not project non-shell tools", () => {
+		expect(parseToolResultContent("Exit code: 0", "boundless_read").shell).toBeUndefined();
 	});
 
 	it.each([
