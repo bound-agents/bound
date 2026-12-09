@@ -3,6 +3,7 @@
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import DataTable from "../components/DataTable.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SecretModal from "../components/SecretModal.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
@@ -16,6 +17,7 @@
 
 	let webhooks: WebhookListEntry[] = $state([]);
 	let loading = $state(true);
+	let initialized = $state(false);
 	let view = $state<"list" | "create" | "detail">("list");
 	let selectedWebhook = $state<WebhookListEntry | null>(null);
 	let secretModal = $state<{ secret: string; name: string } | null>(null);
@@ -76,7 +78,7 @@
 
 	async function loadWebhooks(): Promise<void> {
 		try {
-			loading = true;
+			if (!initialized) loading = true;
 			error = null;
 			webhooks = await client.listWebhooks();
 		} catch (err: unknown) {
@@ -84,6 +86,7 @@
 			error = err instanceof Error ? err.message : "Failed to load webhooks.";
 		} finally {
 			loading = false;
+			initialized = true;
 		}
 	}
 
@@ -324,7 +327,7 @@
 		<SectionHeader compact={embedded} subtitle="Automated messaging endpoints" title="Webhooks">
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
-					{#snippet children()}{webhooks.length} active{/snippet}
+					{#snippet children()}{loading ? "—" : `${webhooks.length} active`}{/snippet}
 				</TicketTab>
 				{#if view === "list"}
 					<label
@@ -354,9 +357,7 @@
 		{/if}
 
 		{#if loading}
-			<div class="state">
-				<p>Loading webhooks…</p>
-			</div>
+			<LoadingState label="Loading webhooks…" variant="table" rows={4} />
 		{:else if view === "list"}
 			<div class="list-view">
 				{#if webhooks.length === 0}
@@ -525,7 +526,7 @@
 					<div class="detail-section">
 						<div class="section-label">Endpoint URLs</div>
 						{#if urlsLoading}
-							<p class="muted">Loading…</p>
+							<LoadingState label="Loading endpoint URLs…" variant="bar" />
 						{:else if urlsError}
 							<p class="error-text">{urlsError}</p>
 						{:else if urlEntries.length === 0}

@@ -3,6 +3,7 @@
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import DataTable from "../components/DataTable.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import TaskCard from "../components/TaskCard.svelte";
@@ -15,6 +16,7 @@
 
 	let feeds: RssFeedListEntry[] = $state([]);
 	let loading = $state(true);
+	let initialized = $state(false);
 	let view = $state<"list" | "create" | "detail">("list");
 	let selectedFeed = $state<RssFeedListEntry | null>(null);
 	let error = $state<string | null>(null);
@@ -59,7 +61,7 @@
 
 	async function loadFeeds(): Promise<void> {
 		try {
-			loading = true;
+			if (!initialized) loading = true;
 			error = null;
 			feeds = await client.listRssFeeds();
 		} catch (err: unknown) {
@@ -67,6 +69,7 @@
 			error = err instanceof Error ? err.message : "Failed to load RSS feeds.";
 		} finally {
 			loading = false;
+			initialized = true;
 		}
 	}
 
@@ -220,7 +223,7 @@
 		<SectionHeader compact={embedded} subtitle="Polled feed subscriptions" title="RSS Feeds">
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
-					{#snippet children()}{feeds.length} active{/snippet}
+					{#snippet children()}{loading ? "—" : `${feeds.length} active`}{/snippet}
 				</TicketTab>
 				{#if view === "list"}
 					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
@@ -238,9 +241,7 @@
 		{/if}
 
 		{#if loading}
-			<div class="state">
-				<p>Loading RSS feeds…</p>
-			</div>
+			<LoadingState label="Loading RSS feeds…" variant="table" rows={4} />
 		{:else if view === "list"}
 			<div class="list-view">
 				{#if feeds.length === 0}

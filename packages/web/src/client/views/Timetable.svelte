@@ -3,6 +3,7 @@
 	import { onDestroy, onMount } from "svelte";
 	import DepartureBoard from "../components/DepartureBoard.svelte";
 	import LineBadge from "../components/LineBadge.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import StatusChip from "../components/StatusChip.svelte";
@@ -206,7 +207,7 @@
 							onclick={() => toggleFilter(status)}
 						>
 							{status[0].toUpperCase() + status.slice(1)}
-							<span class="chip-count">{statusCounts[status]}</span>
+							<span class="chip-count">{loading ? "—" : statusCounts[status]}</span>
 						</button>
 					{/each}
 				</div>
@@ -217,9 +218,7 @@
 			<div class="inline-error" role="alert">{actionError}</div>
 		{/if}
 		{#if loading}
-			<div class="state">
-				<p>Loading schedule…</p>
-			</div>
+			<LoadingState label="Loading schedule…" variant="table" rows={5} />
 		{:else if loadError && allTasks.length === 0}
 			<div class="state" role="alert">
 				<p class="inline-error">Failed to load tasks: {loadError}</p>

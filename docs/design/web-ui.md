@@ -214,7 +214,7 @@ Per-thread conversation view. Vertical flex column with width constraint (`max-w
 
 ### Timetable
 
-Grouped under `TimetableShell` (`#/timetable`, `#/timetable/webhooks`, `#/timetable/rss`, `#/timetable/prechecks`) with a `SubNavStrip` and a shared **Signal Flow** schematic (`SignalFlow.svelte` + `lib/signal-flow.ts`) at the top. The Signal Flow schematic summarizes active and paused counts across cron tasks, webhooks, RSS feeds, connectors, and scheduled pre-checks, marks recent triggers, and switches sections on click.
+Grouped under `TimetableShell` (`#/timetable`, `#/timetable/webhooks`, `#/timetable/rss`, `#/timetable/prechecks`) with a standard `SubNavStrip` above the shared **Signal Flow** schematic (`SignalFlow.svelte` + `lib/signal-flow.ts`). The Signal Flow schematic pairs a compact header bar (active driver / task / thread counts, live status pill, and semantic legend) with a 3-column directed graph (Event Sources → Pre-checks & Filters → Firing Lines), semantic status dots, clickable node chevrons, and pulsing SVG skeletons while the initial fetch is in flight. Each sub-view (`Timetable`, `WebhookView`, `RssFeedsView`, `ChecksView`) renders structured `LoadingState` skeletons on initial load without flashing zero counts.
 
 **Tasks (`Timetable.svelte`):** Vertical layout with departure board strip (`DepartureBoard.svelte`) at top, status filter chips (`TicketTab` / `StatusChip`: Pending, Running, Failed, Cancelled), and expandable task rows.
 

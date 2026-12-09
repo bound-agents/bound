@@ -8,6 +8,7 @@
 	import { onMount } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import DataTable from "../components/DataTable.svelte";
+	import LoadingState from "../components/LoadingState.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import TaskCard from "../components/TaskCard.svelte";
@@ -28,6 +29,7 @@
 
 	let checks: CheckListEntry[] = $state([]);
 	let loading = $state(true);
+	let initialized = $state(false);
 	let view = $state<"list" | "create" | "detail">("list");
 	let selected = $state<CheckListEntry | null>(null);
 	let error = $state<string | null>(null);
@@ -80,7 +82,7 @@
 
 	async function loadChecks(): Promise<void> {
 		try {
-			loading = true;
+			if (!initialized) loading = true;
 			error = null;
 			checks = await client.listChecks();
 		} catch (err: unknown) {
@@ -88,6 +90,7 @@
 			error = err instanceof Error ? err.message : "Failed to load checks.";
 		} finally {
 			loading = false;
+			initialized = true;
 		}
 	}
 
@@ -294,9 +297,9 @@
 		<SectionHeader compact={embedded} subtitle="Zero-LLM probes that gate a run" title="Pre-checks">
 			{#snippet actions()}
 				<TicketTab color="var(--accent)">
-					{#snippet children()}{checks.length - pausedCount} active{pausedCount > 0
-							? ` · ${pausedCount} paused`
-							: ""}{/snippet}
+					{#snippet children()}{loading
+							? "—"
+							: `${checks.length - pausedCount} active${pausedCount > 0 ? ` · ${pausedCount} paused` : ""}`}{/snippet}
 				</TicketTab>
 				{#if view === "list"}
 					<Btn variant="accent" size="sm" onclick={handleCreateNew}>
@@ -314,9 +317,7 @@
 		{/if}
 
 		{#if loading}
-			<div class="state">
-				<p>Loading pre-checks…</p>
-			</div>
+			<LoadingState label="Loading pre-checks…" variant="table" rows={4} />
 		{:else if view === "list"}
 			<div class="list-view">
 				{#if checks.length === 0}

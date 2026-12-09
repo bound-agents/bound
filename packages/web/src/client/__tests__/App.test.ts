@@ -197,7 +197,8 @@ describe("App hash router", () => {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("02 Timetable");
 			expect(target.querySelector('section[aria-label="Timetable navigator"]')).not.toBeNull();
-			expect(target.querySelector(".sub-nav")).toBeNull();
+			expect(target.querySelector('nav[aria-label="Timetable sections"]')).not.toBeNull();
+			expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe(hash);
 		}
 	});
 

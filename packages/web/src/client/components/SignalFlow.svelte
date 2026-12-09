@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from "svelte";
+	import { onDestroy, onMount } from "svelte";
 	import { client } from "../lib/bound";
 	import { navigateTo } from "../lib/router";
 	import {
@@ -17,26 +17,47 @@
 
 	let { active }: Props = $props();
 
+	const POLL_MS = 30_000;
+	const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 	const EMPTY = { tasks: [], webhooks: [], rssFeeds: [], connectors: [], checks: [] };
-	// The schematic is the Timetable navigator, so it renders before data lands;
-	// counts read "—" until the first load settles.
+
 	let flow = $state<SignalFlow>(buildSignalFlow({ ...EMPTY, nowMs: Date.now() }));
 	let loaded = $state(false);
+	let reducedMotion = $state(false);
+	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	const mediaCleanups: Array<() => void> = [];
 
-	// Fixed schematic geometry (viewBox units): three columns, bounded rows.
-	const W = 720;
-	const NODE_W = 168;
-	const NODE_H = 40;
-	const COL_X = [8, 276, 544] as const;
-	const SOURCE_Y = [8, 58, 108, 158];
-	const FILTER_Y = [40, 126];
-	const FIRING_Y = 83;
-	const H = 206;
+	// Fixed schematic geometry (viewBox units): 3 columns with generous headroom
+	// matching BoundarySchematic's 1040-unit wide grid.
+	const W = 1040;
+	const H = 244;
+	const NODE_W = 248;
+	const NODE_H = 44;
+	const COL_X = [12, 396, 780] as const;
+	const COL_HEADER_Y = 18;
+	const SOURCE_Y = [34, 86, 138, 190] as const;
+	const FILTER_Y = [66, 158] as const;
+	const FIRING_Y = 98;
+	const FIRING_H = 72;
 
 	onMount(() => {
+		if (typeof window.matchMedia === "function") {
+			const mq = window.matchMedia(REDUCED_MOTION_QUERY);
+			reducedMotion = mq.matches;
+			const onChange = (e: MediaQueryListEvent) => {
+				reducedMotion = e.matches;
+			};
+			mq.addEventListener?.("change", onChange);
+			mediaCleanups.push(() => mq.removeEventListener?.("change", onChange));
+		}
 		void load();
+		pollTimer = setInterval(() => void load(), POLL_MS);
 	});
 
+	onDestroy(() => {
+		if (pollTimer !== null) clearInterval(pollTimer);
+		for (const cleanup of mediaCleanups) cleanup();
+	});
 	async function load(): Promise<void> {
 		// Best-effort: a failed endpoint contributes an empty category.
 		const [tasks, webhooks, rssFeeds, connectors, checks] = await Promise.allSettled([
@@ -59,30 +80,41 @@
 		loaded = true;
 	}
 
-	function position(id: SignalNodeId): { x: number; y: number } {
+	function position(id: SignalNodeId): { x: number; y: number; h: number } {
 		const src = ["cron", "webhooks", "rss", "connectors"].indexOf(id);
-		if (src !== -1) return { x: COL_X[0], y: SOURCE_Y[src] };
-		if (id === "prechecks") return { x: COL_X[1], y: FILTER_Y[0] };
-		if (id === "direct") return { x: COL_X[1], y: FILTER_Y[1] };
-		return { x: COL_X[2], y: FIRING_Y };
+		if (src !== -1) return { x: COL_X[0], y: SOURCE_Y[src] ?? SOURCE_Y[0], h: NODE_H };
+		if (id === "prechecks") return { x: COL_X[1], y: FILTER_Y[0], h: NODE_H };
+		if (id === "direct") return { x: COL_X[1], y: FILTER_Y[1], h: NODE_H };
+		return { x: COL_X[2], y: FIRING_Y, h: FIRING_H };
 	}
 
 	function edgePath(from: SignalNodeId, to: SignalNodeId): string {
 		const a = position(from);
 		const b = position(to);
 		const x1 = a.x + NODE_W;
-		const y1 = a.y + NODE_H / 2;
-		const x2 = b.x;
-		const y2 = b.y + NODE_H / 2;
+		const y1 = a.y + a.h / 2;
+		const x2 = b.x - 4;
+		const y2 = b.y + b.h / 2;
 		const mid = (x1 + x2) / 2;
 		return `M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`;
 	}
 
 	function counts(node: SignalNode): string {
 		if (!loaded) return "—";
+		if (node.id === "firing") {
+			return `${flow.targets.threads} threads · ${flow.targets.tasks} tasks`;
+		}
 		const parts = [`${node.active} active`];
 		if (node.paused > 0) parts.push(`${node.paused} paused`);
 		return parts.join(" · ");
+	}
+
+	function nodeStatus(node: SignalNode): "loading" | "recent" | "ok" | "warn" | "idle" {
+		if (!loaded) return "loading";
+		if (node.pulses > 0) return "recent";
+		if (node.active > 0) return "ok";
+		if (node.paused > 0) return "warn";
+		return "idle";
 	}
 
 	function open(id: SignalNodeId): void {
@@ -97,119 +129,361 @@
 	}
 
 	const allNodes = $derived([...flow.sources, ...flow.filters, flow.firing]);
+	const totalActiveDrivers = $derived(
+		flow.sources.reduce((sum, n) => sum + n.active, 0) + (flow.filters[0]?.active ?? 0),
+	);
+	const statusPill = $derived.by(() => {
+		if (!loaded) return { text: "Checking drivers…", tone: "pending" as const };
+		if (flow.firing.active > 0) {
+			return {
+				text: `${flow.firing.active} running`,
+				tone: "ok" as const,
+			};
+		}
+		if (flow.firing.pulses > 0) {
+			return {
+				text: `${flow.firing.pulses} recent · 15m`,
+				tone: "recent" as const,
+			};
+		}
+		return { text: "Quiet · 15m", tone: "idle" as const };
+	});
+
 	// The active lane: edges touching the current node carry the accent.
 	const onLane = (from: SignalNodeId, to: SignalNodeId) =>
 		active !== undefined && (from === active || to === active);
 </script>
 
-<section class="signal-flow" aria-label="Timetable navigator" data-loaded={loaded}>
-	<div class="columns" aria-hidden="true">
-		<span>Event sources</span><span>Pre-checks &amp; filters</span><span>Firing lines</span>
-	</div>
-	<svg class="flow-svg" viewBox="0 0 {W} {H}" role="group" aria-label="Signal flow schematic">
-		{#each flow.edges as edge (`${edge.from}-${edge.to}`)}
-			<path
-				class="edge"
-				class:dashed={edge.from === "cron" && edge.to === "prechecks"}
-				class:lane={onLane(edge.from, edge.to)}
-				d={edgePath(edge.from, edge.to)}
-			/>
-			{#if edge.pulses > 0}
-				<circle class="pulse" r="3.5" data-edge={`${edge.from}-${edge.to}`}>
-					<animateMotion dur="2.4s" repeatCount="indefinite" path={edgePath(edge.from, edge.to)} />
-				</circle>
-			{/if}
-		{/each}
-		{#each allNodes as node (node.id)}
-			{@const p = position(node.id)}
-			<g
-				class="node"
-				class:current={active === node.id}
-				data-node={node.id}
-				aria-current={active === node.id ? "page" : undefined}
-				role="button"
-				tabindex="0"
-				aria-label="{node.label}: {counts(node)}, {node.pulses} recent"
-				onclick={() => open(node.id)}
-				onkeydown={(e) => onKey(e, node.id)}
-			>
-				<rect x={p.x} y={p.y} width={NODE_W} height={NODE_H} rx="3" />
-				<text class="label" x={p.x + 10} y={p.y + 16}>{node.label}</text>
-				<text class="meta" x={p.x + 10} y={p.y + 31}>
-					{node.id === "firing" && loaded
-						? `${flow.targets.threads} threads · ${flow.targets.tasks} tasks`
-						: counts(node)}
-				</text>
-				{#if node.pulses > 0}
-					<text class="pulses" x={p.x + NODE_W - 10} y={p.y + 16} text-anchor="end"
-						>{node.pulses}↯</text
-					>
+<section
+	class="signal-flow"
+	class:loading={!loaded}
+	aria-label="Timetable navigator"
+	aria-busy={!loaded}
+	data-loaded={loaded}
+>
+	<div class="signal-inner">
+		<div class="schematic-bar">
+			<div class="bar-left">
+				<span class="kicker">Signal Flow</span>
+				{#if loaded}
+					<span class="bar-meta tnum">
+						{totalActiveDrivers} active · {flow.targets.tasks} tasks · {flow.targets.threads} threads
+					</span>
+				{:else}
+					<span class="bar-meta">3 stages · 7 nodes</span>
 				{/if}
-			</g>
-		{/each}
-	</svg>
+				<span class="flow-pill tone-{statusPill.tone}">{statusPill.text}</span>
+			</div>
+			<div class="legend" aria-hidden="true">
+				<span class="leg-item"><span class="leg-dot ok"></span>Active</span>
+				<span class="leg-item"><span class="leg-dot recent"></span>Recent (15m)</span>
+				<span class="leg-item"><span class="leg-dot warn"></span>Paused</span>
+				<span class="leg-item"><span class="leg-dot idle"></span>Idle</span>
+			</div>
+		</div>
 
-	<ol class="flow-strip">
-		{#each allNodes as node (node.id)}
-			<li>
-				<button
-					class="strip-node"
-					class:current={active === node.id}
-					data-strip-node={node.id}
-					aria-current={active === node.id ? "page" : undefined}
-					onclick={() => open(node.id)}
+		<svg
+			class="flow-svg"
+			viewBox="0 0 {W} {H}"
+			style:max-width="{W}px"
+			role="group"
+			aria-label="Signal flow schematic"
+			shape-rendering="geometricPrecision"
+		>
+			<defs>
+				<marker
+					id="signal-arrow"
+					viewBox="0 0 8 8"
+					refX="6.5"
+					refY="4"
+					markerWidth="5"
+					markerHeight="5"
+					orient="auto"
 				>
-					<span class="label">{node.label}</span>
-					<span class="meta">{counts(node)}</span>
-					{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
-				</button>
-			</li>
-		{/each}
-	</ol>
+					<path d="M 1 1.5 L 7 4 L 1 6.5 z" class="edge-arrow" />
+				</marker>
+				<marker
+					id="signal-arrow-lane"
+					viewBox="0 0 8 8"
+					refX="6.5"
+					refY="4"
+					markerWidth="5"
+					markerHeight="5"
+					orient="auto"
+				>
+					<path d="M 1 1.5 L 7 4 L 1 6.5 z" class="edge-arrow lane" />
+				</marker>
+			</defs>
+
+			<!-- Stage column headers -->
+			<text class="col-header" x={COL_X[0]} y={COL_HEADER_Y}>EVENT SOURCES</text>
+			<text class="col-header" x={COL_X[1]} y={COL_HEADER_Y}>PRE-CHECKS &amp; FILTERS</text>
+			<text class="col-header" x={COL_X[2]} y={COL_HEADER_Y}>FIRING LINES</text>
+
+			{#each flow.edges as edge (`${edge.from}-${edge.to}`)}
+				{@const lane = onLane(edge.from, edge.to)}
+				{@const d = edgePath(edge.from, edge.to)}
+				<path
+					class="edge"
+					class:dashed={edge.from === "cron" && edge.to === "prechecks"}
+					class:lane
+					{d}
+					marker-end={lane ? "url(#signal-arrow-lane)" : "url(#signal-arrow)"}
+				/>
+				{#if edge.pulses > 0 && !reducedMotion}
+					<circle class="pulse" r="4" data-edge={`${edge.from}-${edge.to}`}>
+						<animateMotion dur="2.4s" repeatCount="indefinite" path={d} />
+					</circle>
+				{/if}
+			{/each}
+
+			{#each allNodes as node (node.id)}
+				{@const p = position(node.id)}
+				{@const status = nodeStatus(node)}
+				{@const isCurrent = active === node.id}
+				<g
+					class="node status-{status}"
+					class:current={isCurrent}
+					class:firing={node.id === "firing"}
+					data-node={node.id}
+					aria-current={isCurrent ? "page" : undefined}
+					role="button"
+					tabindex="0"
+					aria-label={loaded
+						? `${node.label}: ${counts(node)}, ${node.pulses} recent`
+						: `${node.label}: loading`}
+					onclick={() => open(node.id)}
+					onkeydown={(e) => onKey(e, node.id)}
+				>
+					<title>
+						{loaded ? `${node.label} (${counts(node)})` : `Loading ${node.label}…`}
+					</title>
+					<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
+					<circle
+						class="node-dot"
+						cx={p.x + 14}
+						cy={p.y + (node.id === "firing" ? 22 : p.h / 2)}
+						r="4"
+					/>
+					<text class="label" x={p.x + 26} y={p.y + (node.id === "firing" ? 25 : 19)}>
+						{node.label}
+					</text>
+					{#if loaded}
+						<text class="meta" x={p.x + 26} y={p.y + (node.id === "firing" ? 44 : 34)}>
+							{counts(node)}
+						</text>
+						{#if node.id === "firing"}
+							<text class="meta firing-live" x={p.x + 26} y={p.y + 60}>
+								{node.active > 0 ? `${node.active} running now` : "none running"}
+							</text>
+						{/if}
+						{#if node.pulses > 0}
+							<text
+								class="pulses"
+								x={p.x + NODE_W - 24}
+								y={p.y + (node.id === "firing" ? 25 : 27)}
+								text-anchor="end">{node.pulses}↯</text
+							>
+						{/if}
+					{:else}
+						<rect
+							class="sf-skeleton"
+							x={p.x + 26}
+							y={p.y + (node.id === "firing" ? 36 : 26)}
+							width="112"
+							height="8"
+							rx="2"
+						/>
+						{#if node.id === "firing"}
+							<rect class="sf-skeleton" x={p.x + 26} y={p.y + 52} width="78" height="8" rx="2" />
+						{/if}
+					{/if}
+					<text
+						class="node-arrow"
+						x={p.x + NODE_W - 10}
+						y={p.y + (node.id === "firing" ? 25 : 27)}
+						text-anchor="end">{node.id === "connectors" ? "↗" : "›"}</text
+					>
+				</g>
+			{/each}
+		</svg>
+
+		<ol class="flow-strip">
+			{#each allNodes as node (node.id)}
+				<li>
+					<button
+						class="strip-node status-{nodeStatus(node)}"
+						class:current={active === node.id}
+						data-strip-node={node.id}
+						aria-current={active === node.id ? "page" : undefined}
+						onclick={() => open(node.id)}
+					>
+						<span class="label">{node.label}</span>
+						<span class="meta">{counts(node)}</span>
+						{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
+					</button>
+				</li>
+			{/each}
+		</ol>
+	</div>
 </section>
 
 <style>
-	/* One surface: the signal flow is the Timetable navigator itself. */
 	.signal-flow {
 		flex-shrink: 0;
-		padding: 10px 36px 8px;
+		padding: 12px 36px 14px;
 		border-bottom: 1px solid var(--rule-soft);
 		background: var(--paper-2);
 	}
 
-	.columns {
-		display: grid;
-		grid-template-columns: repeat(3, 1fr);
-		max-width: 720px;
+	.signal-inner {
+		max-width: 1208px;
 		margin: 0 auto;
-		font-size: 10px;
+	}
+
+	.schematic-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 6px 16px;
+		padding-bottom: 8px;
+		margin-bottom: 8px;
+		border-bottom: 1px solid var(--rule-faint);
+	}
+
+	.bar-left {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px 12px;
+	}
+
+	.kicker {
+		font-size: 10.5px;
 		font-weight: 600;
 		letter-spacing: 0.16em;
 		text-transform: uppercase;
 		color: var(--ink-3);
 	}
 
+	.bar-meta {
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--ink-3);
+	}
+
+	.flow-pill {
+		padding: 1px 6px;
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+		font-weight: 600;
+		border: 1px solid var(--rule-soft);
+	}
+
+	.flow-pill.tone-ok {
+		color: var(--ok);
+		background: color-mix(in srgb, var(--ok) 10%, transparent);
+		border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+	}
+
+	.flow-pill.tone-recent {
+		color: var(--accent-2);
+		background: var(--accent-wash);
+		border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+	}
+
+	.flow-pill.tone-idle {
+		color: var(--ink-3);
+		background: var(--paper);
+		border-color: var(--rule-soft);
+	}
+
+	.flow-pill.tone-pending {
+		color: var(--ink-3);
+		background: var(--paper-3);
+		border-color: var(--rule-soft);
+		animation: sf-pulse 1.4s ease-in-out infinite;
+	}
+
+	.legend {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 12px;
+	}
+
+	.leg-item {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-size: 10px;
+		letter-spacing: 0.12em;
+		text-transform: uppercase;
+		color: var(--ink-3);
+	}
+
+	.leg-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+	}
+
+	.leg-dot.ok {
+		background: var(--ok);
+	}
+
+	.leg-dot.recent {
+		background: var(--accent);
+	}
+
+	.leg-dot.warn {
+		background: var(--warn);
+	}
+
+	.leg-dot.idle {
+		background: var(--paper-3);
+		border: 1px solid var(--ink-4);
+	}
+
 	.flow-svg {
 		display: block;
 		width: 100%;
-		max-width: 720px;
 		height: auto;
+		max-height: 244px;
 		margin: 0 auto;
+		overflow: visible;
+	}
+
+	.col-header {
+		font-family: var(--font-body);
+		font-size: 10px;
+		font-weight: 600;
+		letter-spacing: 0.16em;
+		fill: var(--ink-3);
 	}
 
 	.edge {
 		fill: none;
 		stroke: var(--rule);
-		stroke-width: 1.5;
+		stroke-width: 2;
 	}
 
 	.edge.lane {
 		stroke: var(--accent);
-		stroke-width: 2;
+		stroke-width: 2.5;
 	}
 
 	.edge.dashed {
-		stroke-dasharray: 4 3;
+		stroke-dasharray: 5 4;
+	}
+
+	.edge-arrow {
+		fill: var(--ink-3);
+	}
+
+	.edge-arrow.lane {
+		fill: var(--accent);
 	}
 
 	.pulse {
@@ -218,25 +492,27 @@
 
 	.node {
 		cursor: pointer;
+		outline: none;
 	}
 
-	.node rect {
+	.node .node-box {
 		fill: var(--paper);
-		stroke: var(--ink-3);
-		stroke-width: 1;
+		stroke: var(--rule-soft);
+		stroke-width: 1.25;
+		transition: stroke 0.12s ease;
 	}
 
-	.node:hover:not(.current) rect {
-		stroke: var(--ink-2);
+	.node:hover:not(.current) .node-box {
+		stroke: var(--ink);
 	}
 
-	.node.current rect,
-	.node:focus-visible rect {
+	.node.current .node-box,
+	.node:focus-visible .node-box {
 		stroke: var(--accent);
 		stroke-width: 2;
 	}
 
-	.node.current rect {
+	.node.current .node-box {
 		fill: var(--accent-wash);
 	}
 
@@ -244,29 +520,73 @@
 		fill: var(--accent-2);
 	}
 
-	.node:focus {
-		outline: none;
-	}
-
 	.node .label {
 		font-family: var(--font-display);
-		font-size: 12px;
+		font-size: 12.5px;
 		font-weight: 600;
 		fill: var(--ink);
 	}
 
 	.node .meta {
-		font-family: var(--font-body);
+		font-family: var(--font-mono);
 		font-variant-numeric: tabular-nums;
-		font-size: 10px;
+		font-size: 10.5px;
 		fill: var(--ink-3);
 	}
 
+	.node .firing-live {
+		fill: var(--ink-2);
+	}
+
 	.node .pulses {
-		font-family: var(--font-body);
+		font-family: var(--font-mono);
 		font-variant-numeric: tabular-nums;
-		font-size: 10px;
+		font-size: 11px;
+		font-weight: 600;
 		fill: var(--accent);
+	}
+
+	.node-arrow {
+		font-size: 14px;
+		fill: var(--ink-4);
+		transition: fill 0.12s ease;
+	}
+
+	.node:hover .node-arrow,
+	.node.current .node-arrow {
+		fill: var(--accent);
+	}
+
+	.node-dot {
+		fill: var(--ink-4);
+	}
+
+	.status-ok .node-dot {
+		fill: var(--ok);
+	}
+
+	.status-recent .node-dot {
+		fill: var(--accent);
+	}
+
+	.status-warn .node-dot {
+		fill: var(--warn);
+	}
+
+	.status-idle .node-dot {
+		fill: var(--paper-3);
+		stroke: var(--ink-4);
+	}
+
+	.status-loading .node-dot {
+		fill: var(--paper-3);
+		stroke: var(--ink-4);
+		animation: sf-pulse 1.4s ease-in-out infinite;
+	}
+
+	.sf-skeleton {
+		fill: var(--paper-3);
+		animation: sf-pulse 1.4s ease-in-out infinite;
 	}
 
 	.flow-strip {
@@ -284,7 +604,7 @@
 		width: 100%;
 		min-height: 44px;
 		padding: 8px 12px;
-		background: var(--paper-2);
+		background: var(--paper);
 		border: 1px solid var(--rule-soft);
 		border-left: 3px solid var(--ink-3);
 		color: var(--ink);
@@ -310,7 +630,7 @@
 
 	.strip-node .meta,
 	.strip-node .pulses {
-		font-family: var(--font-body);
+		font-family: var(--font-mono);
 		font-variant-numeric: tabular-nums;
 		font-size: 11px;
 		color: var(--ink-3);
@@ -324,13 +644,22 @@
 		margin-top: 4px;
 	}
 
+	@keyframes sf-pulse {
+		0%,
+		100% {
+			opacity: 0.45;
+		}
+		50% {
+			opacity: 1;
+		}
+	}
+
 	@media (max-width: 640px) {
 		.signal-flow {
-			padding: 8px 14px;
+			padding: 10px 14px 12px;
 		}
 
-		.flow-svg,
-		.columns {
+		.flow-svg {
 			display: none;
 		}
 
@@ -340,6 +669,11 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
+		.flow-pill.tone-pending,
+		.status-loading .node-dot,
+		.sf-skeleton {
+			animation: none;
+		}
 		.pulse {
 			display: none;
 		}

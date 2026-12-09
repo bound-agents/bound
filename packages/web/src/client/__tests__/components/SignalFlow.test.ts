@@ -43,8 +43,37 @@ describe("SignalFlow", () => {
 		// One pulse dot per edge carrying recent triggers (cron→direct,
 		// direct→firing) — never one per item.
 		expect(target.querySelectorAll("circle.pulse").length).toBe(2);
+		// Header bar shows aggregated counts and recent status pill.
+		expect(target.querySelector(".schematic-bar .flow-pill")?.textContent?.trim()).toBe(
+			"1 recent · 15m",
+		);
 		// Narrow-viewport strip mirrors the nodes as real buttons.
 		expect(target.querySelectorAll("button[data-strip-node]").length).toBe(7);
+		unmount();
+	});
+
+	it("renders skeleton placeholders and pending status pill while loading, then settles", async () => {
+		let release: (() => void) | null = null;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		routes();
+		dom.route("GET", /\/api\/tasks/, async () => {
+			await gate;
+			return [{ id: "c1", type: "cron", status: "running", thread_id: "t1", last_run_at: RECENT }];
+		});
+		const { target, unmount } = await dom.mount(SignalFlow, { active: "cron" });
+
+		const section = target.querySelector("section.signal-flow");
+		expect(section?.getAttribute("aria-busy")).toBe("true");
+		expect(target.querySelector(".flow-pill")?.textContent?.trim()).toBe("Checking drivers…");
+		expect(target.querySelectorAll(".sf-skeleton").length).toBeGreaterThan(0);
+
+		release?.();
+		await dom.settle();
+		expect(section?.getAttribute("aria-busy")).toBe("false");
+		expect(target.querySelector(".flow-pill")?.textContent?.trim()).toBe("1 running");
+		expect(target.querySelectorAll(".sf-skeleton").length).toBe(0);
 		unmount();
 	});
 

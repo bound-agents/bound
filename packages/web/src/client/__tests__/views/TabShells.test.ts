@@ -1,12 +1,12 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { installDom } from "../harness/dom";
 
-// The four consolidated tabs that group several panels each render one
-// navigator plus exactly one embedded child view per `section` prop. Network,
-// Interchanges, and Depot use a SubNavStrip (Interchanges pairs it with the
-// BoundarySchematic below); Timetable uses SignalFlow as its navigator. Embedded
-// children render a compact panel toolbar, never a Nº kicker or page-size h1.
-// Child views fetch on mount, so every endpoint they call is routed to empty data.
+// The four consolidated tabs that group several panels each render a
+// SubNavStrip plus exactly one embedded child view per `section` prop.
+// Timetable pairs the strip with SignalFlow; Interchanges pairs it with
+// BoundarySchematic. Embedded children render a compact panel toolbar, never a
+// Nº kicker or page-size h1. Child views fetch on mount, so every endpoint they
+// call is routed to empty data.
 
 const dom = installDom();
 afterAll(() => dom.teardown());
@@ -66,9 +66,17 @@ describe("consolidated tab shells", () => {
 		routeChildEndpoints();
 	});
 
-	it("Timetable uses SignalFlow as its only navigator, one click per subview", async () => {
+	it("Timetable pairs a SubNavStrip with SignalFlow, one click per subview", async () => {
 		const { target } = await mountShell("TimetableShell", "tasks");
-		expect(target.querySelector(".sub-nav")).toBeNull();
+		expect(stripLabels(target)).toEqual(["Tasks", "Webhooks", "RSS Feeds", "Pre-checks"]);
+		expect(stripHrefs(target)).toEqual([
+			"#/timetable",
+			"#/timetable/webhooks",
+			"#/timetable/rss",
+			"#/timetable/prechecks",
+		]);
+		const active = target.querySelector(".sub-link.active");
+		expect(active?.querySelector(".sub-label")?.textContent).toBe("Tasks");
 		expect(target.querySelector('[data-node="cron"]')?.classList.contains("current")).toBe(true);
 		const expected: Record<string, string> = {
 			cron: "#/timetable",
