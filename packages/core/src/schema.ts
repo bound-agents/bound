@@ -397,13 +397,31 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		validateColumnName(table);
 		const pk = getPkColumn(table);
 		validateColumnName(pk);
-		for (const [operation, reference] of [
-			["insert", "NEW"],
-			["update", "NEW"],
-			["delete", "OLD"],
+		for (const [operation, references] of [
+			["insert", ["NEW"]],
+			["update", ["NEW", "OLD"]],
+			["delete", ["OLD"]],
 		] as const) {
+			const name = `rsh_inv_${table}_${operation}`;
+			if (operation === "update") {
+				// Upgrade the previous NEW-only trigger, including orphaned hashes
+				// that an old PK update may have left behind.
+				const prior = db
+					.query<{ sql: string }, [string]>(
+						"SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+					)
+					.get(name);
+				if (prior && !prior.sql.includes(`OLD.${pk}`)) {
+					db.run(`DROP TRIGGER ${name}`);
+					db.run(
+						`DELETE FROM row_state_hashes WHERE table_name = ? AND pk NOT IN (SELECT ${pk} FROM ${table} WHERE ${pk} IS NOT NULL)`,
+						[table],
+					);
+				}
+			}
+			const keys = references.map((reference) => `${reference}.${pk}`);
 			db.run(
-				`CREATE TRIGGER IF NOT EXISTS rsh_inv_${table}_${operation} AFTER ${operation.toUpperCase()} ON ${table} BEGIN DELETE FROM row_state_hashes WHERE table_name = '${table}' AND pk = ${reference}.${pk}; END`,
+				`CREATE TRIGGER IF NOT EXISTS ${name} AFTER ${operation.toUpperCase()} ON ${table} BEGIN DELETE FROM row_state_hashes WHERE table_name = '${table}' AND pk IN (${keys.join(", ")}); END`,
 			);
 		}
 		if (!consistencyTables.has(table)) continue;

@@ -257,6 +257,13 @@ export class ModelRouter {
 		this.backendConfigs = next.backendConfigs;
 		this.dynamicOwners = new Map(carried);
 		this.carriedDynamic = new Set(carried.keys());
+		// Only carried routes still serve through the same driver and metadata.
+		for (const id of this.resolvedPricing.keys()) {
+			if (!carried.has(id)) this.resolvedPricing.delete(id);
+		}
+		for (const id of this.resolvedReasoning.keys()) {
+			if (!carried.has(id)) this.resolvedReasoning.delete(id);
+		}
 		this.routeHealth.reset();
 		// Re-seed not-ready from the freshly-constructed readiness backends, plus
 		// any carried id the catalog gate had excluded before the reload.
@@ -616,6 +623,9 @@ export class ModelRouter {
 		this.backends.set(id, backend);
 		this.effectiveCaps.set(id, caps);
 		if (routeIdentity) this.routeIdentities.set(id, routeIdentity);
+		// Catalog metadata belonged to the prior registration, not just its id.
+		this.resolvedPricing.delete(id);
+		this.resolvedReasoning.delete(id);
 		// A full router config for the backend (the self-configuring registrar
 		// derives it through `toRouterConfig` from the expanded shared row, so
 		// request controls, defaults, the provider, the raw provider model id and
@@ -657,7 +667,6 @@ export class ModelRouter {
 		for (const carriedId of [...this.carriedDynamic]) {
 			if (this.dynamicOwners.get(carriedId) !== id) continue;
 			this.dropBackendState(carriedId);
-			this.backendConfigs.delete(carriedId);
 			this.dynamicOwners.delete(carriedId);
 			this.carriedDynamic.delete(carriedId);
 		}
@@ -671,6 +680,9 @@ export class ModelRouter {
 	private dropBackendState(id: string): void {
 		this.backends.delete(id);
 		this.effectiveCaps.delete(id);
+		this.backendConfigs.delete(id);
+		this.resolvedPricing.delete(id);
+		this.resolvedReasoning.delete(id);
 		this.routeIdentities.delete(id);
 		this.notReady.delete(id);
 		this.routeHealth.clear(id);
@@ -792,6 +804,7 @@ export class ModelRouter {
 			// precedence pass). A config-sourced price is NOT stored here: the cost
 			// layer reads operator overrides from the shared-config rows directly, and
 			// this map carries only the catalog (provider/models.dev) fallback.
+			this.resolvedPricing.delete(backendId);
 			const pricing = resolved.metadata.pricing;
 			if (pricing) {
 				const sources = resolved.metadata.field_sources;
@@ -800,7 +813,8 @@ export class ModelRouter {
 					sources["pricing.output_per_m"] ??
 					sources["pricing.cache_read_per_m"] ??
 					sources["pricing.cache_write_5m_per_m"] ??
-					sources["pricing.cache_write_1h_per_m"];
+					sources["pricing.cache_write_1h_per_m"] ??
+					sources["pricing.tiers"];
 				if (pricingSource === "provider" || pricingSource === "models_dev") {
 					this.resolvedPricing.set(backendId, { pricing, source: pricingSource });
 				}
@@ -811,6 +825,7 @@ export class ModelRouter {
 			// config-sourced reasoning capability is not meaningful here (config carries
 			// explicit thinking/effort directly, which always wins), so only the
 			// provider/models.dev fallback is stored.
+			this.resolvedReasoning.delete(backendId);
 			const reasoning = resolved.metadata.capabilities.reasoning;
 			const reasoningSource = resolved.metadata.field_sources.reasoning;
 			if (reasoning && (reasoningSource === "provider" || reasoningSource === "models_dev")) {

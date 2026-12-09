@@ -12,7 +12,7 @@ const REPLAY_TOLERANCE_MS = 5 * 60 * 1000; // 5 minutes
  * - GitHub: X-Hub-Signature-256: sha256=<hex>
  * - Stripe: Stripe-Signature: t=<ts>,v1=<hex>
  * - Slack: X-Slack-Signature: v0=<hex> + X-Slack-Request-Timestamp: <unix>
- * - Raw: X-Webhook-Signature: <hex>
+ * - Raw: X-Webhook-Signature: <hex> + X-Webhook-Timestamp: <unix>
  * - None: no signature at all (unauthenticated). Callers MUST gate creation
  *   and delivery of "none"-format webhooks behind the
  *   `webhooks_allow_unauthenticated` cluster_config switch (#195) themselves —
@@ -73,30 +73,21 @@ function validateStripe(secret: string, headers: Headers, rawBody: Buffer): Hmac
 		return { valid: false };
 	}
 
-	// Parse "t=<ts>,v1=<hex>"
-	const tMatch = headerValue.match(/t=(\d+)/);
-	const v1Match = headerValue.match(/v1=([a-f0-9]{64})/);
+	const fields = headerValue.split(",").map((field) => field.trim());
+	const timestamps = fields.filter((field) => field.startsWith("t="));
+	if (timestamps.length !== 1) return { valid: false };
+	const timestamp = timestamps[0].slice(2);
+	if (!isFreshUnixTimestamp(timestamp)) return { valid: false };
 
-	if (!tMatch || !v1Match) {
-		return { valid: false };
-	}
-
-	const timestamp = tMatch[1];
-	const providedHex = v1Match[1];
-
-	// Check replay protection (5 minute tolerance)
-	const now = Math.floor(Date.now() / 1000);
-	const ts = Number.parseInt(timestamp, 10);
-	if (Number.isNaN(ts) || Math.abs(now - ts) > REPLAY_TOLERANCE_MS / 1000) {
-		return { valid: false };
-	}
-
-	// Compute HMAC over "<timestamp>.<body>"
-	const payload = `${timestamp}.${rawBody.toString("utf-8")}`;
-	const expectedHex = createHmac("sha256", secret).update(payload).digest("hex");
-
+	const expectedHex = createHmac("sha256", secret)
+		.update(`${timestamp}.`)
+		.update(rawBody)
+		.digest("hex");
+	// Stripe emits a v1 signature for each live signing key during rotation.
 	return {
-		valid: constantTimeEqual(providedHex, expectedHex),
+		valid: fields.some(
+			(field) => /^v1=[a-f0-9]{64}$/.test(field) && constantTimeEqual(field.slice(3), expectedHex),
+		),
 	};
 }
 
@@ -116,16 +107,12 @@ function validateSlack(secret: string, headers: Headers, rawBody: Buffer): HmacV
 
 	const providedHex = match[1];
 
-	// Check replay protection (5 minute tolerance)
-	const now = Math.floor(Date.now() / 1000);
-	const ts = Number.parseInt(timestampHeader, 10);
-	if (Number.isNaN(ts) || Math.abs(now - ts) > REPLAY_TOLERANCE_MS / 1000) {
-		return { valid: false };
-	}
+	if (!isFreshUnixTimestamp(timestampHeader)) return { valid: false };
 
-	// Compute HMAC over "v0:<timestamp>:<body>"
-	const payload = `v0:${timestampHeader}:${rawBody.toString("utf-8")}`;
-	const expectedHex = createHmac("sha256", secret).update(payload).digest("hex");
+	const expectedHex = createHmac("sha256", secret)
+		.update(`v0:${timestampHeader}:`)
+		.update(rawBody)
+		.digest("hex");
 
 	return {
 		valid: constantTimeEqual(providedHex, expectedHex),

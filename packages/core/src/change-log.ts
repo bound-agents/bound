@@ -327,7 +327,8 @@ export function updateRowIf<T extends SyncedTableName>(
 
 		const setClause = updateKeys.map((k) => `${k} = ?`).join(", ");
 		const pkColumn = getPkColumn(table);
-		const whereExtra = whereKeys.map((k) => `${k} = ?`).join(" AND ");
+		// IS has the same equality behavior as = here, but also matches NULL to NULL.
+		const whereExtra = whereKeys.map((k) => `${k} IS ?`).join(" AND ");
 		const sql = `UPDATE ${table} SET ${setClause} WHERE ${pkColumn} = ?${
 			whereExtra ? ` AND ${whereExtra}` : ""
 		}`;

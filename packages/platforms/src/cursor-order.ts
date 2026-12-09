@@ -1,16 +1,21 @@
-/**
- * Orders two event cursors. BigInt comparison keeps Discord snowflakes (~1.4e18)
- * exact above 2^53; non-numeric cursors (legacy or opaque MCP cursors) fall back
- * to lexicographic order.
- */
+/** BigInt keeps snowflakes exact. Separate numeric and opaque cursors before
+ * comparing so mixed triples cannot form cycles or break numeric ties. */
 export function compareCursors(a: string, b: string): number {
+	// Empty requests replay from the beginning on the built-in connectors.
+	if (a === "" || b === "") return a === b ? 0 : a === "" ? -1 : 1;
+	const aBig = numericCursor(a);
+	const bBig = numericCursor(b);
+	if (aBig === undefined) return bBig === undefined ? a.localeCompare(b) : 1;
+	if (bBig === undefined) return -1;
+	return aBig < bBig ? -1 : aBig > bBig ? 1 : 0;
+}
+
+function numericCursor(value: string): bigint | undefined {
+	// Empty is a valid opaque cursor, not an alias for the numeric cursor 0.
+	if (!value.trim()) return undefined;
 	try {
-		const aBig = BigInt(a);
-		const bBig = BigInt(b);
-		if (aBig < bBig) return -1;
-		if (aBig > bBig) return 1;
-		return 0;
+		return BigInt(value);
 	} catch {
-		return a.localeCompare(b);
+		return undefined;
 	}
 }

@@ -49,6 +49,18 @@ export function loadDotenvIfReadable(
 		return;
 	}
 	for (const [key, value] of parseDotenv(text)) {
-		if (env[key] === undefined) env[key] = value;
+		if (typeof env[key] === "string") continue;
+		// Plain environment records inherit Object.prototype; __proto__ needs
+		// an own data property rather than assignment through its setter.
+		if (key === "__proto__") {
+			Object.defineProperty(env, key, {
+				value,
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+		} else {
+			env[key] = value;
+		}
 	}
 }

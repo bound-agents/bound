@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
 	findActiveEdgeIdById,
-	findEdgeDeletedStateById,
+	findEdgeIdentityById,
 	InvalidRelationError,
 	insertRow,
 	isCanonicalRelation,
@@ -20,16 +20,33 @@ import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
  * Uses the same deterministicUUID pattern as semantic_memory keys.
  */
 function edgeId(
+	db: Database,
 	sourceKey: string,
 	targetKey: string,
 	relation: string,
-	agentId: string | null = null,
+	agentId: string | null,
 ): string {
 	const base = `${sourceKey}|${targetKey}|${relation}`;
-	// #201: null agentId preserves the original seed so existing edges keep
-	// their IDs. Non-null appends a \x00-separated namespace suffix that
-	// cannot collide with any main-agent triple (\x00 is illegal in keys).
-	return deterministicUUID(BOUND_NAMESPACE, agentId === null ? base : `${base}\x00${agentId}`);
+	const legacy = deterministicUUID(
+		BOUND_NAMESPACE,
+		agentId === null ? base : `${base}\x00${agentId}`,
+	);
+	if (!sourceKey.includes("|") && !targetKey.includes("|")) return legacy;
+
+	// Preserve existing IDs, including tombstones, but never mistake a different
+	// tuple for this edge. The NUL prefix separates framed seeds from legacy keys.
+	const framed = deterministicUUID(
+		BOUND_NAMESPACE,
+		`\x00edge:${JSON.stringify([sourceKey, targetKey, relation, agentId])}`,
+	);
+	if (findEdgeIdentityById(db, framed)) return framed;
+	const prior = findEdgeIdentityById(db, legacy);
+	return prior?.source_key === sourceKey &&
+		prior.target_key === targetKey &&
+		prior.relation === relation &&
+		prior.agent_id === agentId
+		? legacy
+		: framed;
 }
 
 /**
@@ -55,11 +72,11 @@ export function upsertEdge(
 		throw new InvalidRelationError(relation);
 	}
 
-	const id = edgeId(sourceKey, targetKey, relation, agentId);
+	const id = edgeId(db, sourceKey, targetKey, relation, agentId);
 	const now = new Date().toISOString();
 
 	// Check for existing edge (including soft-deleted) by deterministic ID
-	const existing = findEdgeDeletedStateById(db, id);
+	const existing = findEdgeIdentityById(db, id);
 
 	if (existing) {
 		// Update existing (active or soft-deleted) — restores if deleted
@@ -101,7 +118,7 @@ export function upsertEdge(
 /**
  * Soft-delete edges between two keys.
  * If relation is provided, deletes only that specific edge.
- * If relation is omitted, deletes ALL edges between the two keys (both directions).
+ * If relation is omitted, deletes all relations in the source-to-target direction.
  */
 export function removeEdges(
 	db: Database,
@@ -113,7 +130,7 @@ export function removeEdges(
 ): number {
 	if (relation) {
 		// Delete specific edge by triple (+ namespace)
-		const id = edgeId(sourceKey, targetKey, relation, agentId);
+		const id = edgeId(db, sourceKey, targetKey, relation, agentId);
 		const existing = findActiveEdgeIdById(db, id);
 		if (existing) {
 			softDelete(db, "memory_edges", id, siteId);
@@ -179,7 +196,7 @@ const MAX_DEPTH = 3;
 /**
  * Walk the memory graph from a starting key using a recursive CTE.
  * Returns all reachable entries up to the given depth.
- * Cycle prevention uses path-string with /key/ delimiters.
+ * Cycle prevention compares whole keys, including keys containing delimiters.
  *
  * @param depth - Max traversal depth (1-3, default 2, clamped to MAX_DEPTH)
  * @param relation - Optional filter to only follow edges of this type

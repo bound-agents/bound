@@ -140,7 +140,7 @@ describe("durable intake producer→consumer handoff", () => {
 		}>;
 		expect(produced.length).toBe(1);
 		expect(produced[0].kind).toBe("rss_intake");
-		expect(produced[0].idempotency_key).toBe("rss-handoff-feed-handoff-guid-1");
+		expect(produced[0].idempotency_key).toBe('rss:["handoff-feed","handoff-guid-1"]');
 		expect(produced[0].ref_id).toBe(threadId);
 		expect(produced[0].claim_state).toBe("pending");
 		expect(emitted.some((e) => e.event === "connector:event")).toBe(true);

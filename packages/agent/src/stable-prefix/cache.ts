@@ -53,6 +53,7 @@ interface CachedEntry {
 	/** Fingerprint of the inputs that rendered `lines` (not of current DB state). */
 	inputFingerprint: string;
 	createdAtMs: number;
+	budgetPressure: boolean;
 }
 
 /**
@@ -103,11 +104,10 @@ export class StableSubsectionCache {
 	/**
 	 * Get the rendered stable volatile subsection for `threadId`.
 	 *
-	 * On cache hit (entry exists AND is within TTL), returns the cached
-	 * lines without touching the DB.
+	 * On cache hit (entry exists, matches the requested budget mode, and is
+	 * within TTL), returns the cached lines without touching the DB.
 	 *
-	 * On cache miss (no entry OR entry expired), collects fresh inputs,
-	 * renders, stores in cache, and returns.
+	 * On cache miss, collects fresh inputs, renders, stores in cache, and returns.
 	 */
 	get(params: GetStableSubsectionParams): string[] {
 		return this.getSnapshot(params).lines;
@@ -125,7 +125,11 @@ export class StableSubsectionCache {
 		this.scavenge(ttlMs, nowMs);
 
 		const cached = this.entries.get(params.threadId);
-		if (cached && nowMs - cached.createdAtMs < ttlMs) {
+		if (
+			cached &&
+			cached.budgetPressure === params.budgetPressure &&
+			nowMs - cached.createdAtMs < ttlMs
+		) {
 			return {
 				lines: cached.lines,
 				inputFingerprint: cached.inputFingerprint,
@@ -136,7 +140,12 @@ export class StableSubsectionCache {
 		const inputs = collectStableVolatileInputs(params.db, params.budgetPressure, params.siteId);
 		const lines = composeStableVolatileSubsection(inputs);
 		const inputFingerprint = hashStableVolatileInputs(inputs);
-		this.entries.set(params.threadId, { lines, inputFingerprint, createdAtMs: nowMs });
+		this.entries.set(params.threadId, {
+			lines,
+			inputFingerprint,
+			createdAtMs: nowMs,
+			budgetPressure: params.budgetPressure,
+		});
 		return { lines, inputFingerprint, renderedAtMs: nowMs };
 	}
 

@@ -52,12 +52,15 @@ export function stripThinkingFromToolCall(content: string): string {
  * Returns true if the content likely contains thinking blocks that can be
  * stripped. Uses cheap substring checks to avoid unnecessary JSON.parse
  * on already-compact messages. False positives are harmless (just trigger
- * a parse that finds nothing to strip); false negatives are impossible
- * since any JSON array containing a thinking or redacted_thinking block
- * must include one of these literal type-value substrings.
+ * a parse that finds nothing to strip). A Unicode escape may encode part of a
+ * type name (legacy raw JSON), so let the parser decide when one is present.
  */
 export function hasStrippableThinking(content: string): boolean {
-	return content.includes('"thinking"') || content.includes('"redacted_thinking"');
+	return (
+		content.includes('"thinking"') ||
+		content.includes('"redacted_thinking"') ||
+		content.includes("\\u")
+	);
 }
 
 /**

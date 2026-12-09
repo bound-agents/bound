@@ -410,7 +410,6 @@ describe("validateWebhookSignature", () => {
 		const result = validateWebhookSignature("raw", secret, headers, body);
 		expect(result.valid).toBe(false);
 	});
-
 	test("GitHub format rejects a signature whose hex length differs from the digest", () => {
 		// The regex requires 64 hex chars, so a provided value that is valid hex
 		// but the wrong length is caught by the format regex; this asserts the
@@ -423,5 +422,52 @@ describe("validateWebhookSignature", () => {
 		});
 		const result = validateWebhookSignature("github", secret, headers, body);
 		expect(result.valid).toBe(false);
+	});
+	for (const format of ["stripe", "slack"] as const) {
+		test(`${format} authenticates original bytes without a UTF-8 conversion`, () => {
+			const secret = "secret";
+			const body = Buffer.from([0xff]);
+			const timestamp = String(Math.floor(Date.now() / 1000));
+			const prefix = format === "stripe" ? `${timestamp}.` : `v0:${timestamp}:`;
+			const mac = createHmac("sha256", secret).update(prefix).update(body).digest("hex");
+			const headers =
+				format === "stripe"
+					? new Headers({ "Stripe-Signature": `t=${timestamp},v1=${mac}` })
+					: new Headers({
+							"X-Slack-Signature": `v0=${mac}`,
+							"X-Slack-Request-Timestamp": timestamp,
+						});
+			expect(validateWebhookSignature(format, secret, headers, body).valid).toBe(true);
+		});
+	}
+
+	test("Stripe accepts a matching v1 after a different rotation signature", () => {
+		const secret = "secret";
+		const timestamp = String(Math.floor(Date.now() / 1000));
+		const body = Buffer.alloc(0);
+		const mac = createHmac("sha256", secret).update(`${timestamp}.`).digest("hex");
+		const headers = new Headers({
+			"Stripe-Signature": `t=${timestamp},v1=${"0".repeat(64)},v1=${mac}`,
+		});
+		expect(validateWebhookSignature("stripe", secret, headers, body).valid).toBe(true);
+	});
+
+	test("Slack requires a decimal Unix timestamp field", () => {
+		const timestamp = `${Math.floor(Date.now() / 1000)}x`;
+		const body = Buffer.alloc(0);
+		const mac = createHmac("sha256", "secret").update(`v0:${timestamp}:`).digest("hex");
+		const headers = new Headers({
+			"X-Slack-Signature": `v0=${mac}`,
+			"X-Slack-Request-Timestamp": timestamp,
+		});
+		expect(validateWebhookSignature("slack", "secret", headers, body).valid).toBe(false);
+	});
+
+	test("Stripe requires a complete 64-digit v1 field", () => {
+		const timestamp = String(Math.floor(Date.now() / 1000));
+		const body = Buffer.alloc(0);
+		const mac = createHmac("sha256", "secret").update(`${timestamp}.`).digest("hex");
+		const headers = new Headers({ "Stripe-Signature": `t=${timestamp},v1=${mac}0` });
+		expect(validateWebhookSignature("stripe", "secret", headers, body).valid).toBe(false);
 	});
 });

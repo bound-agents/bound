@@ -88,4 +88,40 @@ describe("swr-cache", () => {
 		invalidateCache("tasks");
 		expect(peekCache("tasks")).toBeUndefined();
 	});
+	it("invalidates the empty key without clearing unrelated entries", () => {
+		setCache("", 1);
+		setCache("0", 2);
+		invalidateCache("");
+		expect(peekCache("")).toBeUndefined();
+		expect(peekCache("0")).toBe(2);
+	});
+
+	for (const selector of ["x:0", "x:", undefined]) {
+		it(`does not repopulate after ${String(selector)} invalidation`, async () => {
+			const old = Promise.withResolvers<number>();
+			const response = fetchCached("x:0", () => old.promise);
+			invalidateCache(selector);
+			old.resolve(1);
+			expect(await response).toBe(1);
+			expect(peekCache("x:0")).toBeUndefined();
+		});
+	}
+
+	it("does not overwrite a direct cache write with an earlier fetch", async () => {
+		const old = Promise.withResolvers<number>();
+		const response = fetchCached("0", () => old.promise);
+		setCache("0", 2);
+		old.resolve(1);
+		await response;
+		expect(peekCache("0")).toBe(2);
+	});
+
+	it("does not overwrite a newer forced refresh when an earlier fetch finishes last", async () => {
+		const old = Promise.withResolvers<number>();
+		const response = fetchCached("0", () => old.promise);
+		await fetchCached("0", async () => 2, { force: true });
+		old.resolve(1);
+		await response;
+		expect(peekCache("0")).toBe(2);
+	});
 });

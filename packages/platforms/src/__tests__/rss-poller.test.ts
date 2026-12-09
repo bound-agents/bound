@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { applySchema, type insertDurableWork, insertRow } from "@bound/core";
+import { applySchema, insertDurableWork, insertRow, updateRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { fetchValidatedUrl, parseFeed, RssPoller } from "../rss-poller.js";
 
@@ -67,6 +67,33 @@ describe("parseFeed", () => {
 		const items = parseFeed(doc);
 		expect(items.length).toBe(1);
 		expect(items[0].guid).toBe("https://x/1");
+	});
+
+	it("reads an Atom href separated from its equals sign by whitespace", () => {
+		expect(parseFeed(`<feed><entry><link href = 'https://x'/></entry></feed>`)[0]?.guid).toBe(
+			"https://x",
+		);
+	});
+
+	it("preserves a literal pipe as an explicit RSS GUID", () => {
+		expect(
+			parseFeed('<rss><channel><item><guid isPermaLink="false">|</guid></item></channel></rss>')[0]
+				?.guid,
+		).toBe("|");
+	});
+
+	it("decodes entities only once and leaves CDATA and malformed numeric references literal", () => {
+		for (const [source, expected] of [
+			["&#38;#1;", "&#1;"],
+			["&amp;#1;", "&#1;"],
+			["<![CDATA[&amp;]]>", "&amp;"],
+			["&#1114112;", "&#1114112;"],
+			["&#x110000;", "&#x110000;"],
+		]) {
+			expect(
+				parseFeed(`<rss><channel><item><guid>${source}</guid></item></channel></rss>`)[0]?.guid,
+			).toBe(expected);
+		}
 	});
 
 	it("returns [] for non-feed input", () => {
@@ -554,7 +581,45 @@ describe("RssPoller", () => {
 	});
 
 	describe("durable intake", () => {
-		it("writes rss_intake durable_work rows keyed rss-<name>-<guid> and no relay twin", async () => {
+		it("delivers both (a, b-c) and (a-b, c) even with the legacy key occupied", async () => {
+			const a = seedFeed({
+				name: "a",
+				url: "https://example.com/a",
+				seen_guids: JSON.stringify([]),
+			});
+			seedFeed({ name: "a-b", url: "https://example.com/a-b", seen_guids: JSON.stringify([]) });
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				fetchValidatedUrl: async (url) =>
+					new Response(
+						`<rss><channel><item><guid>${url.pathname === "/a" ? "b-c" : "c"}</guid></item></channel></rss>`,
+					),
+			});
+			await poller.tick();
+			expect(
+				inboxRows()
+					.map(({ payload }) => JSON.parse(payload).guid)
+					.sort(),
+			).toEqual(["b-c", "c"]);
+			// Simulate a row produced by the previous version, then drop only a's cursor.
+			db.run("UPDATE durable_work SET idempotency_key = ? WHERE ref_id = ?", [
+				"rss-a-b-c",
+				a.thread_id,
+			]);
+			updateRow(db, "rss_feeds", a.id, { seen_guids: "[]" }, siteId);
+			await new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				fetchValidatedUrl: async (url) =>
+					new Response(`<item><guid>${url.pathname === "/a" ? "b-c" : "c"}</guid></item>`),
+			}).tick();
+			expect(inboxRows()).toHaveLength(2);
+		});
+
+		it("writes rss_intake durable_work rows keyed by the feed/GUID tuple and no relay twin", async () => {
 			const feed = seedFeed({ seen_guids: JSON.stringify(["guid-1"]) });
 			const poller = new RssPoller({
 				...pollerDeps,
@@ -569,7 +634,7 @@ describe("RssPoller", () => {
 			const rows = durableRows();
 			expect(rows.length).toBe(1);
 			expect(rows[0].kind).toBe("rss_intake");
-			expect(rows[0].idempotency_key).toBe("rss-test-feed-https://example.com/2");
+			expect(rows[0].idempotency_key).toBe('rss:["test-feed","https://example.com/2"]');
 			expect(rows[0].ref_id).toBe(feed.thread_id);
 			expect(rows[0].source_site).toBe(siteId);
 			expect(rows[0].received_at).toEqual(expect.any(String));
@@ -608,12 +673,64 @@ describe("RssPoller", () => {
 			const rows = durableRows();
 			expect(rows).toHaveLength(2);
 			expect(rows.map((row) => row.idempotency_key)).toEqual(
-				expect.arrayContaining([`rss-test-feed-${firstGuid}`, `rss-test-feed-${secondGuid}`]),
+				expect.arrayContaining([
+					`rss:["test-feed","${firstGuid}"]`,
+					`rss:["test-feed","${secondGuid}"]`,
+				]),
 			);
 			const row = db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(feed.id) as {
 				seen_guids: string;
 			};
 			expect(JSON.parse(row.seen_guids)).toEqual(expect.arrayContaining([firstGuid, secondGuid]));
+		});
+
+		it("does not persist a poll that finishes after leadership was lost", async () => {
+			const feed = seedFeed({ seen_guids: "[]" });
+			const started = Promise.withResolvers<void>();
+			const response = Promise.withResolvers<Response>();
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				fetchValidatedUrl: () => {
+					started.resolve();
+					return response.promise;
+				},
+			});
+			const tick = poller.tick();
+			await started.promise;
+			await poller.disconnect();
+			response.resolve(new Response(RSS_DOC));
+			await tick;
+			expect(durableRows()).toHaveLength(0);
+			expect(db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(feed.id)).toEqual({
+				seen_guids: "[]",
+			});
+		});
+
+		it("does not cache a validator for a poll whose insert failed", async () => {
+			seedFeed({ seen_guids: "[]" });
+			let now = Date.now();
+			let fail = true;
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				now: () => now,
+				fetchValidatedUrl: async (_url, _address, init) =>
+					new Headers(init.headers).has("if-none-match")
+						? new Response(null, { status: 304 })
+						: new Response("<item><guid>1</guid></item>", { headers: { etag: '"one"' } }),
+				insertDurableWork: (...args) => {
+					if (fail) throw new Error("insert failed");
+					return insertDurableWork(...args);
+				},
+			});
+			await expect(poller.tick()).rejects.toThrow("insert failed");
+			fail = false;
+			now += 900_000;
+			await poller.tick();
+			expect(durableRows()).toHaveLength(1);
 		});
 
 		it("a durable insert failure leaves seen_guids unadvanced", async () => {

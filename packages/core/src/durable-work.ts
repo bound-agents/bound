@@ -298,7 +298,7 @@ export function claimDurableWorkByIds(
  * any sibling away rolls the WHOLE thing back with nothing claimed and nothing
  * consumed.
  *
- * `allIds` is the complete set to consume. `preClaimed` maps ids the caller has
+ * `allIds` is the complete set to consume (repeated IDs count once). `preClaimed` maps ids the caller has
  * already claimed to their live tokens; every other id is claimed here (only if
  * still `pending`). If ANY id in `allIds` cannot be acknowledged under a live
  * `processing` token — a sibling was never claimable (claimed away by a peer or
@@ -320,11 +320,12 @@ export function claimAndConsumeDurableWorkByIds(
 	preClaimed: ReadonlyMap<string, string>,
 ): boolean {
 	if (allIds.length === 0) return false;
+	const ids = [...new Set(allIds)];
 	return instrument("claim-and-consume-by-ids", "any", () => {
 		db.exec("BEGIN IMMEDIATE");
 		try {
 			const tokenById = new Map<string, string>(preClaimed);
-			const pendingIds = allIds.filter((id) => !tokenById.has(id));
+			const pendingIds = ids.filter((id) => !tokenById.has(id));
 			if (pendingIds.length > 0) {
 				const placeholders = pendingIds.map(() => "?").join(", ");
 				const pending = db
@@ -344,7 +345,7 @@ export function claimAndConsumeDurableWorkByIds(
 			}
 			const consumedAt = new Date().toISOString();
 			let allConsumed = true;
-			for (const id of allIds) {
+			for (const id of ids) {
 				const token = tokenById.get(id);
 				if (!token) {
 					allConsumed = false;

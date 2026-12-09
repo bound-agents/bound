@@ -106,6 +106,8 @@ export interface FileChange {
 	path: string;
 	operation: "created" | "modified" | "deleted";
 	content?: string;
+	/** When true, `content` is base64 rather than UTF-8 text. */
+	isBinary?: true;
 	sizeBytes?: number;
 }
 
@@ -178,7 +180,7 @@ export async function snapshotWorkspace(
 
 	for (const path of toSnapshot) {
 		try {
-			const content = await fs.readFile(path);
+			const content = await fs.readFileBuffer(path);
 			const hash = createHash("sha256").update(content).digest("hex");
 			snapshot.set(path, hash);
 		} catch (err: unknown) {
@@ -219,8 +221,15 @@ export async function diffWorkspaceAsync(
 	for (const change of changes) {
 		if (change.operation === "deleted") continue;
 		try {
-			change.content = await fs.readFile(change.path);
-			change.sizeBytes = Buffer.byteLength(change.content);
+			const bytes = Buffer.from(await fs.readFileBuffer(change.path));
+			const text = bytes.toString("utf8");
+			if (Buffer.from(text).equals(bytes)) {
+				change.content = text;
+			} else {
+				change.content = bytes.toString("base64");
+				change.isBinary = true;
+			}
+			change.sizeBytes = bytes.length;
 		} catch (err: unknown) {
 			if (!isExpectedFsError(err)) throw err;
 		}

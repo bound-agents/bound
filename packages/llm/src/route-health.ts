@@ -203,8 +203,9 @@ export class RouteHealth {
 	 */
 	earliestRecovery(filter?: (id: string) => boolean): number | null {
 		let earliest: number | null = null;
+		const now = this.clock();
 		for (const [id, state] of this.states) {
-			if (state.status !== "backoff") continue;
+			if (state.status !== "backoff" || state.next_trial_at <= now) continue;
 			if (filter && !filter(id)) continue;
 			if (earliest === null || state.next_trial_at < earliest) {
 				earliest = state.next_trial_at;

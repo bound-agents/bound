@@ -93,21 +93,19 @@ export function truncateForNudge(content: string): string {
 /**
  * Stable signature for a turn's tool calls, keyed on name + raw args. Used by
  * the duplicate-call breaker: two turns with the same signature are the model
- * re-issuing identical calls. NUL-joined so multi-call turns can't collide with
- * a single concatenated call.
+ * re-issuing identical calls. Encode tuples so delimiters in raw arguments
+ * or names cannot merge distinct calls or move a field boundary.
  */
 export function toolCallSignature(toolCalls: ParsedToolCall[]): string {
-	return toolCalls
-		.map((tc) => `${tc.name}:${tc.argsJson ?? JSON.stringify(tc.input)}`)
-		.join("\u0000");
+	return JSON.stringify(toolCalls.map((tc) => [tc.name, tc.argsJson ?? JSON.stringify(tc.input)]));
 }
 
 /**
  * Stable signature for a turn's tool *error* results, keyed on name + result
  * content. Returns null unless EVERY result in the turn errored — a mixed turn
  * means the model is getting some useful signal and is not spinning. Used by
- * the identical-error breaker. Control-char joins (NUL between name and content,
- * SOH between results) keep distinct result sets from colliding.
+ * the identical-error breaker. Encode tuples because result content can
+ * contain arbitrary control characters.
  */
 export function toolErrorSignature(
 	results: Array<{ toolCall: { name: string }; result: { content: string; exitCode: number } }>,
@@ -115,5 +113,5 @@ export function toolErrorSignature(
 	if (results.length === 0 || !results.every((r) => r.result.exitCode !== 0)) {
 		return null;
 	}
-	return results.map((r) => `${r.toolCall.name}\u0000${r.result.content}`).join("\u0001");
+	return JSON.stringify(results.map((r) => [r.toolCall.name, r.result.content]));
 }

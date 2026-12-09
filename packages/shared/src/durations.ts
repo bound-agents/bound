@@ -44,15 +44,34 @@ export class DurationParseError extends Error {
 /** Parse a Go-style duration made from `h`, `m`, `s`, and `ms` components. */
 function parseGoDurationMs(input: string): number | null {
 	const component = /(\d+(?:\.\d+)?)(ms|h|m|s)/gy;
-	const factors = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 } as const;
-	let total = 0;
+	const factors = { ms: 1n, s: 1_000n, m: 60_000n, h: 3_600_000n } as const;
+	let numerator = 0n;
+	let scale = 1n;
 	let end = 0;
 	for (const match of input.matchAll(component)) {
 		if (match.index !== end) return null;
-		total += Number(match[1]) * factors[match[2] as keyof typeof factors];
+		const [whole, fraction = ""] = match[1].split(".");
+		const decimal = fraction.replace(/0+$/, "");
+		const denominator = 10n ** BigInt(decimal.length);
+		const amount = BigInt(whole + decimal) * factors[match[2] as keyof typeof factors];
+		// All denominators are powers of ten. Balance once per component and
+		// check the whole sum, since fractional components may add up to an integer.
+		if (denominator > scale) {
+			numerator *= denominator / scale;
+			scale = denominator;
+		}
+		numerator += amount * (scale / denominator);
 		end = match.index + match[0].length;
 	}
-	return end === input.length && end > 0 && Number.isInteger(total) ? total : null;
+	if (end !== input.length || end === 0) return null;
+	if (numerator % scale !== 0n) {
+		throw new DurationParseError(input, "must be a whole number of milliseconds");
+	}
+	const total = Number(numerator / scale);
+	if (!Number.isSafeInteger(total)) {
+		throw new DurationParseError(input, "exceeds the safe integer millisecond range");
+	}
+	return total;
 }
 
 /**
@@ -88,9 +107,13 @@ export function parseIsoDurationMs(input: string): number {
 		throw new DurationParseError(input, "must not be negative");
 	}
 
-	const total = duration.total({ unit: "millisecond" });
-	if (!Number.isInteger(total)) {
+	// Check the exact fields before total() can round a fraction away.
+	if (duration.microseconds !== 0 || duration.nanoseconds !== 0) {
 		throw new DurationParseError(input, "must be a whole number of milliseconds");
+	}
+	const total = duration.total({ unit: "millisecond" });
+	if (!Number.isSafeInteger(total)) {
+		throw new DurationParseError(input, "exceeds the safe integer millisecond range");
 	}
 	return total;
 }
@@ -139,8 +162,11 @@ export function durationMsSchema(options: { min?: number } = {}) {
 				return z.NEVER;
 			}
 		}
-		if (!Number.isInteger(ms)) {
-			ctx.addIssue({ code: "custom", message: "duration must be a whole number of milliseconds" });
+		if (!Number.isSafeInteger(ms)) {
+			ctx.addIssue({
+				code: "custom",
+				message: "duration must be a safe whole number of milliseconds",
+			});
 			return z.NEVER;
 		}
 		if (ms < min) {

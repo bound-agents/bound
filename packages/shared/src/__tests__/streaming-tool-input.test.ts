@@ -100,6 +100,13 @@ describe("parsePartialToolArgs", () => {
 		expect(parsePartialToolArgs("[1,2]")).toEqual([]);
 		expect(parsePartialToolArgs('{"pa')).toEqual([]);
 	});
+	it("marks a closed array complete without waiting for an outer separator", () => {
+		expect(parsePartialToolArgs('{"":[]')).toEqual([{ key: "", value: "[]", complete: true }]);
+	});
+
+	it("does not treat a mismatched closer as completing a container", () => {
+		expect(parsePartialToolArgs('{"":{]}')).toEqual([{ key: "", value: "{]}", complete: false }]);
+	});
 });
 
 describe("tailPreview", () => {
@@ -107,6 +114,9 @@ describe("tailPreview", () => {
 		expect(tailPreview("abc", 5)).toBe("abc");
 		expect(tailPreview("abcdefgh", 4)).toBe("…fgh");
 		expect(tailPreview("abc", 0)).toBe("");
+	});
+	it("does not retain half a surrogate pair at the tail cutoff", () => {
+		expect(tailPreview("a😀", 2)).toBe("…");
 	});
 });
 

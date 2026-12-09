@@ -19,6 +19,29 @@ import {
 import { computeRowStateHash } from "../row-hash-cache.js";
 import { createCoreTestDb } from "./test-database.js";
 
+test("does not report a shared supplementary-plane key as missing on both peers", () => {
+	using db = createCoreTestDb();
+	db.run(
+		"INSERT INTO cluster_config (key, value, modified_at) VALUES (?, '[]', 'now'), (?, '[]', 'now')",
+		["\ue000", "😀"],
+	);
+	const local = getBackfillableEntriesSorted(db, "cluster_config");
+	const shared = local.find(({ pk }) => pk === "😀");
+	if (!shared) throw new Error("Expected shared entry");
+	const expected = { localOnly: ["\ue000"], remoteOnly: [], matching: 1 };
+	expect(
+		mergeDiffPks(
+			local.map(({ pk }) => pk),
+			[shared.pk],
+		),
+	).toEqual(expected);
+	expect(mergeDiffEntries(local, [shared])).toEqual({
+		...expected,
+		localNewerMismatch: [],
+		remoteNewerMismatch: [],
+	});
+});
+
 describe("computeRowStateHash", () => {
 	test("produces deterministic hashes regardless of key insertion order", () => {
 		const a = {

@@ -14,6 +14,24 @@ import { resolveCatalog } from "./resolve-catalog";
 import type { MetadataLayer } from "./resolve-metadata";
 
 describe("resolveCatalog", () => {
+	it("drops overridden config provenance when a null alias ungroups a backend", () => {
+		const route = resolveCatalog({
+			backends: [
+				{
+					backendId: "r",
+					provider: "ollama",
+					providerModelId: "m",
+					config: { logical_model: "m" },
+					discovery: [],
+				},
+			],
+			modelsDev: new Map(),
+			aliases: new Map([["ollama:m", null]]),
+		}).get("r");
+		expect(route?.groupingSource).toBe("alias");
+		expect(route?.metadata.logical_model).toBeNull();
+		expect(route?.metadata.field_sources.logical_model).toBeUndefined();
+	});
 	it("merges the three layers with config > provider > models.dev precedence (R-MC2)", () => {
 		const modelsDev = new Map<string, MetadataLayer>([
 			[

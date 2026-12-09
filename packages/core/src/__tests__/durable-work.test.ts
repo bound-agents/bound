@@ -4,6 +4,7 @@ import {
 	acknowledgeDurableWork,
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
+	claimAndConsumeDurableWorkByIds,
 	claimDurableWorkByIds,
 	claimLocalDurableWork,
 	deadLetterClaimedDurableWork,
@@ -66,6 +67,11 @@ const transferringRow = (id: string, expiresAt: string | null, claimedAt: string
 const DEFAULT_ATTEMPT_CAP = 3;
 
 describe("durable_work", () => {
+	it("consumes each member of a batch once when an ID occurs twice", () => {
+		insertDurableWork(db, row("a", "peer"));
+		expect(claimAndConsumeDurableWorkByIds(db, ["a", "a"], "peer", new Map())).toBe(true);
+		expect(rowState(db, "a")?.claim_state).toBe("consumed");
+	});
 	it("rejects missing deterministic idempotency keys", () => {
 		expect(() => insertDurableWork(db, { ...row("a"), idempotency_key: "" })).toThrow(
 			InvalidDurableWorkRowError,

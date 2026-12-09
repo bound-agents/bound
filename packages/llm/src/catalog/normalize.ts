@@ -30,7 +30,7 @@
  *
  * Normalization is intentionally lossy and NOT an identity map on raw IDs: two
  * different raw IDs that denote the same model collapse to the same canonical
- * key. It never produces the empty string (a degenerate ID is returned as-is).
+ * key. A non-blank ID never loses its entire key to prefix/suffix stripping.
  */
 
 /** Leading dotted routing/region segments stripped in rule 1. */
@@ -107,9 +107,9 @@ export function aggregatorBedrockAliasKey(namespace: string, modelId: string): s
  * namespace (never auto-grouped). Keyed by Bound provider → set of pseudo-model
  * tokens.
  */
-const PROVIDER_LOCAL_PSEUDO_MODELS: Record<string, ReadonlySet<string>> = {
-	"github-copilot": new Set(["auto"]),
-};
+const PROVIDER_LOCAL_PSEUDO_MODELS = new Map<string, ReadonlySet<string>>([
+	["github-copilot", new Set(["auto"])],
+]);
 
 /**
  * Recognized vendor family roots. A canonical key beginning with one of these
@@ -165,23 +165,23 @@ const HOSTED_PROVIDER_NAMESPACES = new Set([
  * the canonical grouping key (which `normalizeModelKey` derives structurally),
  * so logical-model pooling is unaffected.
  */
-const MODELS_DEV_NAMESPACE_BY_PROVIDER: Record<string, string> = {
-	bedrock: "amazon-bedrock",
-	"bedrock-mantle": "amazon-bedrock",
-	"github-copilot": "github-copilot",
-	anthropic: "anthropic",
-	cerebras: "cerebras",
-	"chatgpt-oauth": "openai",
-	"opencode-go": "opencode-go",
-	zai: "zai",
-};
+const MODELS_DEV_NAMESPACE_BY_PROVIDER = new Map([
+	["bedrock", "amazon-bedrock"],
+	["bedrock-mantle", "amazon-bedrock"],
+	["github-copilot", "github-copilot"],
+	["anthropic", "anthropic"],
+	["cerebras", "cerebras"],
+	["chatgpt-oauth", "openai"],
+	["opencode-go", "opencode-go"],
+	["zai", "zai"],
+]);
 
 /**
  * The `models.dev` provider namespace for a Bound provider, or `undefined` when
  * none is known (the lookup then uses only the cross-provider canonical index).
  */
 export function modelsDevNamespaceFor(provider: string): string | undefined {
-	return MODELS_DEV_NAMESPACE_BY_PROVIDER[provider];
+	return MODELS_DEV_NAMESPACE_BY_PROVIDER.get(provider);
 }
 
 export interface NormalizedModelKey {
@@ -272,7 +272,7 @@ function stripRevisionSuffix(id: string): string {
  * is a namespace separator and is already handled by the prefix rules.
  */
 function canonicalizeSeparators(id: string): string {
-	return id.replace(/(\d)\.(\d)/g, "$1-$2").toLowerCase();
+	return id.replace(/(?<=\d)\.(?=\d)/g, "-").toLowerCase();
 }
 
 /** Does this canonical key begin with a recognized vendor family root? */
@@ -292,7 +292,7 @@ export function normalizeModelKey(provider: string, providerModelId: string): No
 	// A provider-local pseudo-model (e.g. github-copilot `auto`) is not a model.
 	// Scope it to a provider-qualified key so it never cross-provider-pools, and
 	// report it as an unrecognized namespace so grouping never auto-attaches it.
-	if (PROVIDER_LOCAL_PSEUDO_MODELS[provider]?.has(raw)) {
+	if (PROVIDER_LOCAL_PSEUDO_MODELS.get(provider)?.has(raw)) {
 		return { key: `${provider}:${raw}`, recognizedNamespace: false };
 	}
 
@@ -307,7 +307,7 @@ export function normalizeModelKey(provider: string, providerModelId: string): No
 	id = stripDottedVendorPrefix(id, provider);
 	id = stripDashedVendorPrefix(id);
 	id = stripRevisionSuffix(id);
-	const key = canonicalizeSeparators(id);
+	const key = canonicalizeSeparators(id || raw);
 
 	const recognizedNamespace =
 		HOSTED_PROVIDER_NAMESPACES.has(provider) || startsWithVendorFamily(key);

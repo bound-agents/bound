@@ -174,7 +174,7 @@ Returns the full `SyncState` row for a peer, or `null` if none exists.
 
 #### `updatePeerCursor(db, peerSiteId, updates): void`
 
-Upserts `sync_state` for the given peer. Accepted fields in `updates` are `last_received`, `last_sent`, `last_confirmed`, and `sync_errors`. `last_sync_at` is always set to the current time. On insert, omitted HLC fields default to `HLC_ZERO` and omitted `sync_errors` defaults to `0`.
+Upserts `sync_state` for the given peer. Accepted fields in `updates` are `last_received`, `last_sent`, `last_confirmed`, and `sync_errors`. `last_confirmed` does not move backwards on a delayed acknowledgement; the transport can still rewind its send and receive checkpoints. `last_sync_at` is always set to the current time. On insert, omitted HLC fields default to `HLC_ZERO` and omitted `sync_errors` defaults to `0`.
 
 ```typescript
 updatePeerCursor(db, hubSiteId, { last_sent: outbound.source_hlc_end });
@@ -192,7 +192,7 @@ Atomically increments `sync_errors` by 1, inserting the row first if it does not
 
 #### `getMinConfirmedHlc(db): string`
 
-Returns `MIN(last_received)` across all rows in `sync_state`, or `HLC_ZERO` if the table is empty. Used by the pruning logic to determine the lowest HLC that every peer has confirmed receiving — entries at or below this threshold are safe to delete.
+Returns `MIN(last_confirmed)` across all rows in `sync_state`, or `HLC_ZERO` if the table is empty. Pruning uses the outbound acknowledgement watermark, not the inbound `last_received` cursor.
 
 ---
 
@@ -408,7 +408,7 @@ pruneChangeLog(db, "single-host", logger);
 // Older change_log rows removed once the 100k cap is exceeded
 ```
 
-**Multi-host mode:** Calls `getMinConfirmedHlc` to find the lowest `last_received` HLC across all peers. Deletes entries with `hlc <= minHlc`. If `minHlc` is `HLC_ZERO` (no peer has acknowledged anything yet), no rows are deleted.
+**Multi-host mode:** Calls `getMinConfirmedHlc` to find the lowest outbound acknowledgement (`last_confirmed`) across all peers. Deletes entries with `hlc <= minHlc`. If `minHlc` is `HLC_ZERO` (any tracked peer has not acknowledged anything yet), no rows are deleted.
 
 ```typescript
 pruneChangeLog(db, "multi-host", logger);

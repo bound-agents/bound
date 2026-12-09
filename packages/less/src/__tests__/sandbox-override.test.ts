@@ -201,3 +201,11 @@ describe("operator-only: the bash tool path cannot change the override", () => {
 		expect(resolver(ENABLED).enabled).toBe(false);
 	});
 });
+
+it("de-duplicates base writable paths with an explicit empty allow list", () => {
+	const path = join(tmpdir(), "0");
+	const base = { ...ENABLED, writablePaths: [path, path] };
+	expect(applySandboxOverride(base, { mode: "allow", writablePaths: [] }).writablePaths).toEqual([
+		path,
+	]);
+});

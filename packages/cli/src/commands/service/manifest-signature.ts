@@ -8,7 +8,8 @@ import { err, ok, type Result } from "@bound/shared";
 const ML_DSA_87 = { name: "ML-DSA-87" } as unknown as AlgorithmIdentifier;
 
 function toBuffer(bytes: Uint8Array): ArrayBuffer {
-	return bytes.slice().buffer as ArrayBuffer;
+	// Buffer.slice() returns a view, not a copy; copy only the supplied bytes.
+	return Uint8Array.from(bytes).buffer;
 }
 
 function decodeBase64(text: string): Uint8Array | null {
@@ -27,7 +28,8 @@ function decodeBase64(text: string): Uint8Array | null {
  */
 function signatureBytes(raw: Uint8Array): Uint8Array {
 	const asText = new TextDecoder("utf-8", { fatal: false }).decode(raw);
-	const decoded = decodeBase64(asText);
+	// Base64 encoders may wrap the detached signature across physical lines.
+	const decoded = decodeBase64(asText.replace(/[\r\n]/g, ""));
 	return decoded ?? raw;
 }
 

@@ -36,6 +36,8 @@ export class PlatformLeaderElection {
 	private isLeaderFlag = false;
 	private stalenessTimer: ReturnType<typeof setInterval> | null = null;
 	private ownershipTimer: ReturnType<typeof setInterval> | null = null;
+	private run: object | null = null;
+	private transition: Promise<void> | null = null;
 
 	constructor(
 		public readonly connector: {
@@ -51,21 +53,45 @@ export class PlatformLeaderElection {
 	) {}
 
 	async start(): Promise<void> {
+		if (this.run) return;
+		const run = {};
+		this.run = run;
+		// Do not overlap a new activation with cleanup from a previous run.
+		if (this.transition) await this.transition.catch(() => {});
+		if (this.run !== run) return;
 		const leaderKey = `platform_leader:${this.connector.platform}`;
-		const existing = this.db
+		try {
+			const owner = this.readOwner(leaderKey);
+			if (owner === undefined || owner === this.siteId) {
+				await this.trackTransition(this.claimLeadership(leaderKey, run));
+			} else {
+				this.startStalenessCheck(leaderKey, run);
+			}
+		} catch (error) {
+			if (this.run === run) this.run = null;
+			throw error;
+		}
+	}
+
+	private readOwner(leaderKey: string): string | undefined {
+		return this.db
 			.query<{ value: string }, [string]>(
 				"SELECT value FROM cluster_config WHERE key = ? AND deleted = 0 LIMIT 1",
 			)
-			.get(leaderKey);
+			.get(leaderKey)?.value;
+	}
 
-		if (!existing || existing.value === this.siteId) {
-			await this.claimLeadership(leaderKey);
-		} else {
-			this.startStalenessCheck(leaderKey);
+	private async trackTransition(pending: Promise<void>): Promise<void> {
+		this.transition = pending;
+		try {
+			await pending;
+		} finally {
+			if (this.transition === pending) this.transition = null;
 		}
 	}
 
 	stop(): void {
+		this.run = null;
 		if (this.stalenessTimer) {
 			clearInterval(this.stalenessTimer);
 			this.stalenessTimer = null;
@@ -75,18 +101,24 @@ export class PlatformLeaderElection {
 			this.ownershipTimer = null;
 		}
 		if (this.isLeaderFlag) {
-			this.connector.disconnect?.().catch((error) => {
-				this.logDisconnectFailure("shutdown", error);
-			});
+			this.isLeaderFlag = false;
+			void this.trackTransition(this.disconnect("shutdown"));
 		}
-		this.isLeaderFlag = false;
+	}
+
+	private async disconnect(reason: "shutdown" | "ownership_replaced"): Promise<void> {
+		try {
+			await this.connector.disconnect?.();
+		} catch (error) {
+			this.logDisconnectFailure(reason, error);
+		}
 	}
 
 	isLeader(): boolean {
 		return this.isLeaderFlag;
 	}
 
-	private async claimLeadership(leaderKey: string): Promise<void> {
+	private async claimLeadership(leaderKey: string, run: object): Promise<void> {
 		const now = new Date().toISOString();
 
 		// Write self as leader using INSERT OR REPLACE + manual change_log entry.
@@ -107,21 +139,31 @@ export class PlatformLeaderElection {
 			});
 		})();
 
-		this.isLeaderFlag = true;
 		const span = trace.getTracer("bound.platforms").startSpan("platform.leadership.claim", {
 			attributes: { "platform.name": this.connector.platform },
 		});
 		const startedAt = performance.now();
 		try {
 			await this.connector.connect?.(this.hostBaseUrl);
+			if (this.run !== run) {
+				await this.disconnect("shutdown");
+				return;
+			}
+			const owner = this.readOwner(leaderKey);
+			if (owner !== undefined && owner !== this.siteId) {
+				await this.disconnect("ownership_replaced");
+				if (this.run === run) this.startStalenessCheck(leaderKey, run);
+				return;
+			}
+			this.isLeaderFlag = true;
 			leadershipTransitions.add(1, {
 				platform: platformMetricName(this.connector.platform),
 				outcome: "claimed",
 			});
 			span.setStatus({ code: SpanStatusCode.OK });
-			this.startOwnershipWatch(leaderKey);
+			this.startOwnershipWatch(leaderKey, run);
 		} catch (error) {
-			this.isLeaderFlag = false;
+			if (this.run === run) this.isLeaderFlag = false;
 			leadershipTransitions.add(1, {
 				platform: platformMetricName(this.connector.platform),
 				outcome: "error",
@@ -149,20 +191,14 @@ export class PlatformLeaderElection {
 	 * intake). On loss, disconnect the connector and re-enter standby so this
 	 * host can promote again later through the normal staleness path.
 	 */
-	private startOwnershipWatch(leaderKey: string): void {
+	private startOwnershipWatch(leaderKey: string, run: object): void {
 		const checkInterval = Math.floor(this.config.failover_threshold_ms / 3);
 
 		this.ownershipTimer = setInterval(async () => {
-			const row = this.db
-				.query<{ value: string }, [string]>(
-					"SELECT value FROM cluster_config WHERE key = ? AND deleted = 0 LIMIT 1",
-				)
-				.get(leaderKey);
-
-			// Row missing or still naming us: keep serving. (A vanished row is
-			// not evidence of a rival — the next standby anywhere would simply
-			// claim; stepping down here would leave the platform leaderless.)
-			if (!row || row.value === this.siteId) return;
+			if (this.run !== run || this.ownershipTimer === null) return;
+			const owner = this.readOwner(leaderKey);
+			// A vanished row is not evidence of a rival.
+			if (owner === undefined || owner === this.siteId) return;
 
 			// Another site holds the seat — LWW replaced us while we weren't
 			// looking (typically: this host slept past the failover threshold).
@@ -175,12 +211,8 @@ export class PlatformLeaderElection {
 				platform: platformMetricName(this.connector.platform),
 				outcome: "lost",
 			});
-			try {
-				await this.connector.disconnect?.();
-			} catch (error) {
-				this.logDisconnectFailure("ownership_replaced", error);
-			}
-			this.startStalenessCheck(leaderKey);
+			await this.trackTransition(this.disconnect("ownership_replaced"));
+			if (this.run === run) this.startStalenessCheck(leaderKey, run);
 		}, checkInterval);
 	}
 
@@ -193,35 +225,36 @@ export class PlatformLeaderElection {
 		});
 	}
 
-	private startStalenessCheck(leaderKey: string): void {
+	private startStalenessCheck(leaderKey: string, run: object): void {
 		this.isLeaderFlag = false;
 		const checkInterval = Math.floor(this.config.failover_threshold_ms / 3);
 
 		this.stalenessTimer = setInterval(async () => {
-			// Read current leader's modified_at from hosts table
+			if (this.run !== run || this.stalenessTimer === null) return;
+			// After a transient promotion failure, this seat already names us;
+			// our own live heartbeat must not prevent a retry.
 			const row = this.db
-				.query<{ modified_at: string }, [string]>(
-					"SELECT h.modified_at FROM cluster_config cc JOIN hosts h ON h.site_id = cc.value WHERE cc.key = ? AND cc.deleted = 0 AND h.deleted = 0 LIMIT 1",
+				.query<{ value: string; modified_at: string }, [string]>(
+					"SELECT cc.value, h.modified_at FROM cluster_config cc JOIN hosts h ON h.site_id = cc.value WHERE cc.key = ? AND cc.deleted = 0 AND h.deleted = 0 LIMIT 1",
 				)
 				.get(leaderKey);
-
-			if (!row) {
-				// Leader host record gone — take over
-				if (this.stalenessTimer !== null) {
-					clearInterval(this.stalenessTimer);
-				}
-				this.stalenessTimer = null;
-				await this.claimLeadership(leaderKey);
+			if (
+				row &&
+				row.value !== this.siteId &&
+				!(Date.now() - Date.parse(row.modified_at) > this.config.failover_threshold_ms)
+			)
 				return;
-			}
-
-			const leaderAgeMs = Date.now() - new Date(row.modified_at).getTime();
-			if (leaderAgeMs > this.config.failover_threshold_ms) {
-				if (this.stalenessTimer !== null) {
-					clearInterval(this.stalenessTimer);
-				}
-				this.stalenessTimer = null;
-				await this.claimLeadership(leaderKey);
+			if (this.stalenessTimer !== null) clearInterval(this.stalenessTimer);
+			this.stalenessTimer = null;
+			try {
+				await this.trackTransition(this.claimLeadership(leaderKey, run));
+			} catch (error) {
+				this.logger?.warn("Platform leader connector activation failed", {
+					platform: this.connector.platform,
+					site_id: this.siteId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				if (this.run === run) this.startStalenessCheck(leaderKey, run);
 			}
 		}, checkInterval);
 	}

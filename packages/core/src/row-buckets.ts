@@ -38,7 +38,10 @@ export function bucketSqlExpression(column: string): string {
 
 /** TypeScript twin of {@link bucketSqlExpression}. */
 export function computePkBucket(pk: string): number {
-	const chars = Array.from(pk);
+	// SQLite's TEXT substr() stops at the first NUL; use the same prefix for
+	// cache placement so the bucket index agrees with the SQL expression.
+	const nul = pk.indexOf("\0");
+	const chars = Array.from(nul < 0 ? pk : pk.slice(0, nul));
 	let sum = 0;
 	for (let index = 0; index < WEIGHTS.length; index++) {
 		const char = chars[chars.length - 1 - index];

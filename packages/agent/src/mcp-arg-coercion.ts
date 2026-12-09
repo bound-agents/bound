@@ -24,7 +24,7 @@ function parseJsonValue(value: string): unknown {
 }
 
 /** JSON Schema property with the fields we care about for coercion. */
-type PropSchema = { type?: string | string[]; enum?: string[]; items?: unknown };
+type PropSchema = { type?: string | string[]; enum?: unknown[] };
 
 /**
  * Check whether a JSON Schema property definition declares a given type.
@@ -50,27 +50,22 @@ function coerceStringValue(value: string, propSchema: PropSchema): unknown {
 		return [value];
 	}
 
-	// Object: parse JSON object string, fall back to original string on failure.
-	if (hasType(propSchema, "object")) {
-		const parsed = parseJsonValue(value);
-		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-		return value;
+	// Non-array flags use the last element of the parser's repeated-flag frame.
+	// A raw object is not an array, so it passes straight through to object decoding.
+	const parsed = parseJsonValue(value);
+	if (Array.isArray(parsed) && parsed.length > 0) {
+		const last = parsed[parsed.length - 1];
+		return typeof last === "string" ? coerceStringValue(last, propSchema) : last;
 	}
 
-	// Safety: value is a JSON array string but the schema type is scalar.
-	// preserveRepeatedFlags may have accumulated --flag a --flag b as '["a","b"]'.
-	// Extract the last element (preserving last-wins semantics) and recurse so
-	// that the underlying type coercions still apply to the extracted value.
-	const parsedSafety = parseJsonValue(value);
-	if (Array.isArray(parsedSafety) && parsedSafety.length > 0) {
-		const last = parsedSafety[parsedSafety.length - 1];
-		return typeof last === "string" ? coerceStringValue(last, propSchema) : last;
+	if (hasType(propSchema, "object")) {
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : value;
 	}
 
 	// Number / integer
 	if (hasType(propSchema, "number") || hasType(propSchema, "integer")) {
 		const n = Number(value);
-		if (!Number.isNaN(n)) return n;
+		if (value.trim() !== "" && Number.isFinite(n)) return n;
 		return value;
 	}
 
@@ -83,7 +78,9 @@ function coerceStringValue(value: string, propSchema: PropSchema): unknown {
 
 	// Enum: case-insensitive match
 	if (propSchema.enum && propSchema.enum.length > 0) {
-		const match = propSchema.enum.find((e) => e.toLowerCase() === value.toLowerCase());
+		const match = propSchema.enum.find(
+			(e): e is string => typeof e === "string" && e.toLowerCase() === value.toLowerCase(),
+		);
 		if (match !== undefined) return match;
 	}
 
@@ -94,7 +91,7 @@ function coerceStringValue(value: string, propSchema: PropSchema): unknown {
  * Coerce string argument values to the types declared in an MCP tool's input schema.
  * The bash --key value parser produces strings for all values; MCP servers validate
  * against their JSON Schema and reject e.g. "10" when number is expected. This function
- * uses the schema's property types and enum values to convert args in place.
+ * uses the schema's property types and enum values to convert a copy of args.
  *
  * When the command was generated with preserveRepeatedFlags: true, repeated flags
  * like --tag a --tag b arrive as a JSON array string '["a","b"]'. For array-typed
@@ -114,6 +111,7 @@ export function coerceArgsFromSchema(
 	const coerced: Record<string, unknown> = { ...args };
 	for (const [key, value] of Object.entries(coerced)) {
 		if (typeof value !== "string") continue;
+		if (!Object.hasOwn(props, key)) continue;
 		const propSchema = props[key];
 		if (!propSchema) continue;
 		coerced[key] = coerceStringValue(value, propSchema);

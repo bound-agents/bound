@@ -73,13 +73,18 @@ function makeLoopSandbox(
 	};
 }
 
-/** Count readFile calls that reach the VFS (the snapshot's only content-read path). */
+/** Count readFile / readFileBuffer calls that reach the VFS (the snapshot's content-read paths). */
 function countReads(clusterFsObj: ClusterFsResult): { count: number } {
 	const counter = { count: 0 };
-	const original = clusterFsObj.fs.readFile.bind(clusterFsObj.fs);
-	clusterFsObj.fs.readFile = async (...args: Parameters<typeof original>) => {
+	const originalReadFile = clusterFsObj.fs.readFile.bind(clusterFsObj.fs);
+	clusterFsObj.fs.readFile = async (...args: Parameters<typeof originalReadFile>) => {
 		counter.count++;
-		return original(...args);
+		return originalReadFile(...args);
+	};
+	const originalReadFileBuffer = clusterFsObj.fs.readFileBuffer.bind(clusterFsObj.fs);
+	clusterFsObj.fs.readFileBuffer = async (...args: Parameters<typeof originalReadFileBuffer>) => {
+		counter.count++;
+		return originalReadFileBuffer(...args);
 	};
 	return counter;
 }

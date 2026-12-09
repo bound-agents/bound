@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { insertRow, listPendingRateLimitParkTasksForThread, updateRow } from "@bound/core";
+import { insertRow, listPendingRateLimitParkTasksForThread, updateRow, withTx } from "@bound/core";
 import { classifyRouteError } from "@bound/loop";
 import { randomUUID } from "@bound/shared";
 
@@ -48,7 +48,9 @@ export type RateLimitParkDecision =
 function readResetsAt(error: unknown): number | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const value = (error as { resetsAt?: unknown }).resetsAt;
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+	return typeof value === "number" && Number.isFinite(new Date(value).getTime())
+		? value
+		: undefined;
 }
 
 /**
@@ -134,7 +136,6 @@ export function scheduleRateLimitResume(
 	siteId: string,
 	params: ScheduleRateLimitResumeParams,
 ): { taskId: string; runAt: string } {
-	cancelRateLimitParkTasks(db, siteId, params.threadId);
 	const taskId = randomUUID();
 	const now = new Date().toISOString();
 	const runAt = new Date(params.resetsAt + RATE_LIMIT_PARK_JITTER_MS).toISOString();
@@ -148,49 +149,52 @@ export function scheduleRateLimitResume(
 		resets_at: resetsAtIso,
 		attempt: params.attempt,
 	};
-	insertRow(
-		db,
-		"tasks",
-		{
-			id: taskId,
-			type: "deferred",
-			status: "pending",
-			trigger_spec: JSON.stringify(spec),
-			payload:
-				`The previous turn on this thread was parked because ${params.model} hit its usage limit ` +
-				`(route ${params.routeId ?? "unknown"}, reset at ${resetsAtIso}). The limit has now reset: ` +
-				"continue the interrupted work from where it stopped.",
-			created_at: now,
-			created_by: siteId,
-			thread_id: params.threadId,
-			origin_thread_id: params.originThreadId ?? params.threadId,
-			claimed_by: null,
-			claimed_at: null,
-			lease_id: null,
-			next_run_at: runAt,
-			last_run_at: null,
-			run_count: 0,
-			max_runs: 1,
-			requires: null,
-			model_hint: params.modelHint,
-			no_history: 0,
-			inject_mode: "results",
-			depends_on: null,
-			require_success: 0,
-			alert_threshold: 1,
-			consecutive_failures: 0,
-			event_depth: 0,
-			no_quiescence: 1,
-			heartbeat_at: null,
-			result: null,
-			error: null,
-			modified_at: now,
-			deleted: 0,
-			allow_fallback: 0,
-			system_prompt_addition: null,
-		},
-		siteId,
-	);
+	withTx(db, () => {
+		cancelRateLimitParkTasks(db, siteId, params.threadId);
+		insertRow(
+			db,
+			"tasks",
+			{
+				id: taskId,
+				type: "deferred",
+				status: "pending",
+				trigger_spec: JSON.stringify(spec),
+				payload:
+					`The previous turn on this thread was parked because ${params.model} hit its usage limit ` +
+					`(route ${params.routeId ?? "unknown"}, reset at ${resetsAtIso}). The limit has now reset: ` +
+					"continue the interrupted work from where it stopped.",
+				created_at: now,
+				created_by: siteId,
+				thread_id: params.threadId,
+				origin_thread_id: params.originThreadId ?? params.threadId,
+				claimed_by: null,
+				claimed_at: null,
+				lease_id: null,
+				next_run_at: runAt,
+				last_run_at: null,
+				run_count: 0,
+				max_runs: 1,
+				requires: null,
+				model_hint: params.modelHint,
+				no_history: 0,
+				inject_mode: "results",
+				depends_on: null,
+				require_success: 0,
+				alert_threshold: 1,
+				consecutive_failures: 0,
+				event_depth: 0,
+				no_quiescence: 1,
+				heartbeat_at: null,
+				result: null,
+				error: null,
+				modified_at: now,
+				deleted: 0,
+				allow_fallback: 0,
+				system_prompt_addition: null,
+			},
+			siteId,
+		);
+	});
 	return { taskId, runAt };
 }
 

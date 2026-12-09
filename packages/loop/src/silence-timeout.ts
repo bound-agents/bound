@@ -26,6 +26,13 @@ export async function* withSilenceTimeout<T>(
 	// the source ignores cancellation, which is the only way to break a stall.
 	const chunkDeadline = timeout(timeoutMs, TimeoutStrategy.Aggressive);
 	let innerFinalized = false;
+	const finalizeSource = async () => {
+		try {
+			await iterator.return?.(undefined);
+		} catch {
+			// Cleanup must not replace the original stream outcome.
+		}
+	};
 	try {
 		while (true) {
 			const heartbeatId = onHeartbeat
@@ -47,16 +54,18 @@ export async function* withSilenceTimeout<T>(
 				// return() must not keep heartbeating.
 				if (heartbeatId) clearInterval(heartbeatId);
 				const timedOut = isTaskCancelledError(err);
-				// onTimeout runs only after the deadline has settled the wait, so a
-				// caller that aborts its backend here cannot let a late chunk win.
-				if (timedOut) onTimeout?.();
 				innerFinalized = true;
-				if (typeof iterator.return === "function") {
-					await iterator.return(undefined).catch(() => {});
-				}
 				if (timedOut) {
+					// Signal the deadline before cleanup. An async generator can queue
+					// return() behind the very next() that just timed out.
+					try {
+						onTimeout?.();
+					} finally {
+						void finalizeSource();
+					}
 					throw new Error(`LLM silence timeout: no chunk received for ${timeoutMs}ms`);
 				}
+				await finalizeSource();
 				throw err;
 			}
 			if (heartbeatId) clearInterval(heartbeatId);
@@ -69,8 +78,6 @@ export async function* withSilenceTimeout<T>(
 			yield result.value;
 		}
 	} finally {
-		if (!innerFinalized && typeof iterator.return === "function") {
-			await iterator.return(undefined).catch(() => {});
-		}
+		if (!innerFinalized) await finalizeSource();
 	}
 }

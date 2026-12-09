@@ -74,8 +74,8 @@ export function listTurnsByThread(db: Database, threadId: string): TurnProvenanc
 }
 
 /**
- * Latest turn for a thread, projecting only the cache-state columns needed by
- * the cache predictor.
+ * Latest live turn for a thread, projecting only the cache-state columns needed
+ * by the predictor. Break timestamp ties by insertion order, as for routing.
  */
 export function findLatestTurnCacheStateByThread(
 	db: Database,
@@ -91,7 +91,9 @@ export function findLatestTurnCacheStateByThread(
 			.selectFrom("turns")
 			.select(["created_at", "tokens_cache_read", "tokens_cache_write"])
 			.where("thread_id", "=", threadId)
+			.where("deleted", "=", 0)
 			.orderBy("created_at", "desc")
+			.orderBy(sql`rowid`, "desc")
 			.limit(1),
 	);
 }

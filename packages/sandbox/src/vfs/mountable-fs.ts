@@ -298,14 +298,27 @@ export class MountableFs implements IFileSystem {
 
 	async mv(src: string, dest: string): Promise<void> {
 		const p = await this.resolve(src, false, "rename");
-		if (this.mounts.has(p) || this.childMountNames(p).length > 0) {
-			throw fsError("EBUSY", "mount point", "rename", src);
-		}
 		const d = await this.resolve(dest, false, "rename");
+		if (this.isMountOrAncestor(p)) throw fsError("EBUSY", "mount point", "rename", src);
+		if (this.isMountOrAncestor(d)) throw fsError("EBUSY", "mount point", "rename", dest);
 		const from = this.route(p);
 		const to = this.route(d);
 		if (from.fs === to.fs) return from.fs.mv(from.path, to.path);
-		await this.cp(p, d, { recursive: true });
+		const source = await this.lstat(p);
+		const destination = await this.lstat(d).catch((error) => {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			return null;
+		});
+		if (destination?.isDirectory) {
+			if (!source.isDirectory)
+				throw fsError("EISDIR", "illegal operation on a directory", "rename", dest);
+			if ((await this.readdir(d)).length > 0)
+				throw fsError("ENOTEMPTY", "directory not empty", "rename", dest);
+		} else if (destination && source.isDirectory) {
+			throw fsError("ENOTDIR", "not a directory", "rename", dest);
+		}
+		if (destination?.isSymbolicLink || (destination && source.isSymbolicLink)) await this.rm(d);
+		await this.crossCopy(p, d, { recursive: true });
 		await this.rm(p, { recursive: true });
 	}
 

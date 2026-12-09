@@ -582,3 +582,7 @@ export default {
 		});
 	});
 });
+
+it("uses the default when an env name resolves only to a prototype member", () => {
+	expect(expandEnvVars("${__proto__:-fallback}")).toBe("fallback");
+});

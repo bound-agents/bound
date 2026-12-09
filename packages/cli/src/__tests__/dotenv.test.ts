@@ -67,3 +67,15 @@ describe("dotenv", () => {
 		}
 	});
 });
+
+it("loads a valid __proto__ variable as an own string in an environment record", () => {
+	const dir = mkdtempSync(join(tmpdir(), "bound-dotenv-own-key-"));
+	try {
+		writeFileSync(join(dir, ".env"), "__proto__=\n");
+		const env: NodeJS.ProcessEnv = {};
+		loadDotenvIfReadable(dir, ["start"], env);
+		expect(Object.getOwnPropertyDescriptor(env, "__proto__")?.value).toBe("");
+	} finally {
+		cleanupTmpDirSync(dir);
+	}
+});

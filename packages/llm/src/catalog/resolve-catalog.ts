@@ -152,8 +152,10 @@ export function resolveCatalog(args: ResolveCatalogArgs): Map<string, ResolvedBa
 		// (alias/config/normalization), superseding the metadata layer's
 		// config-only `logical_model`.
 		metadata.logical_model = grouping.logicalModel;
-		if (grouping.source === "config" || grouping.source === "alias") {
-			if (grouping.logicalModel !== null) metadata.field_sources.logical_model = "config";
+		if (grouping.logicalModel === null) {
+			delete metadata.field_sources.logical_model;
+		} else if (grouping.source === "config" || grouping.source === "alias") {
+			metadata.field_sources.logical_model = "config";
 		}
 
 		result.set(b.backendId, {

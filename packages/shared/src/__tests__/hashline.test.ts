@@ -33,6 +33,9 @@ describe("computeLineHash", () => {
 	it("gives different hashes to different content (spot check)", () => {
 		expect(computeLineHash("const x = 1;")).not.toBe(computeLineHash("const x = 2;"));
 	});
+	it("reserves 0000 even when the raw nonblank hash truncates to zero", () => {
+		expect(computeLineHash("!\u9fad")).not.toBe(EMPTY_LINE_HASH);
+	});
 });
 
 describe("formatWithHashes", () => {
@@ -86,6 +89,9 @@ describe("parseAnchor", () => {
 		expect(parseAnchor("abc:")).toBeNull();
 		expect(parseAnchor(":abc")).toBeNull();
 		expect(parseAnchor("x1:a3f1")).toBeNull();
+	});
+	it("rejects an unsafe numeric line hint", () => {
+		expect(parseAnchor("9007199254740992:0000")).toBeNull();
 	});
 });
 
@@ -299,5 +305,12 @@ describe("applyHashlineEdits", () => {
 		const res = applyHashlineEdits(file, [{ start: a, end: a, content: "  // filled in" }]);
 		expect(res.ok).toBe(true);
 		if (res.ok) expect(res.content.split("\n")[3]).toBe("  // filled in");
+	});
+	it("does not leave a phantom blank line after deleting the only terminated line", () => {
+		expect(applyHashlineEdits("\n", [{ start: "1:0000", end: "1:0000", content: "" }])).toEqual({
+			ok: true,
+			content: "",
+			regions: [{ startLine: 1, lineCount: 0 }],
+		});
 	});
 });

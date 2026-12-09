@@ -48,6 +48,26 @@ describe("parseResponseChunks default duplicate-id factory", () => {
 	});
 });
 
+for (const [candidate, thirdId] of [
+	["a", undefined],
+	["b", "b"],
+	["", undefined],
+] as const) {
+	it(`preserves argument routing and provider IDs with duplicate candidate ${JSON.stringify(candidate)}`, () => {
+		const ids = thirdId === undefined ? ["a", "a"] : ["a", "a", thirdId];
+		const chunks = ids.flatMap((id, index): StreamChunk[] => [
+			{ type: "tool_use_start", id, name: `tool-${index}` },
+			{ type: "tool_use_args", id, partial_json: `{"index":${index}}` },
+			{ type: "tool_use_end", id },
+		]);
+		const { toolCalls } = parseResponseChunks(chunks, { duplicateIdFactory: () => candidate });
+		expect(toolCalls[0].id).toBe("a");
+		expect(new Set(toolCalls.map((c) => c.id)).size).toBe(ids.length);
+		expect(toolCalls.map((c) => c.input)).toEqual(ids.map((_, index) => ({ index })));
+		if (thirdId !== undefined) expect(toolCalls[2].id).toBe(thirdId);
+	});
+}
+
 describe("parseResponseChunks thinking encrypted content", () => {
 	it("captures reasoning_encrypted_content from a thinking chunk", () => {
 		const chunks: StreamChunk[] = [

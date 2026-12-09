@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	buildPolicy,
+	checkReadPath,
 	checkWritePath,
 	computeGitProtectedPaths,
 	computeWritableRoots,
@@ -885,4 +886,19 @@ describe("pruneSkeletonPatchedCacheEntries (#447)", () => {
 		expect(prepareConfinedInstallCaches({})).toEqual([]);
 		expect(existsSync(skeleton)).toBe(true);
 	});
+});
+
+it("treats a dot-dot-prefixed filename as a child of its configured sandbox root", () => {
+	const cwd = tmpdir();
+	const root = join(cwd, "denied-fixture");
+	const target = join(root, "..notes");
+	const cfg: ResolvedSandboxConfig = {
+		enabled: true,
+		writablePaths: [],
+		denyRead: [root],
+		network: "blocked",
+		onUnavailable: "error",
+	};
+	expect(checkReadPath(target, cwd, cfg).allowed).toBe(false);
+	expect(checkWritePath(target, cwd, cfg).allowed).toBe(false);
 });

@@ -104,8 +104,8 @@ export interface ModelMetadata {
 	vendor: string | null;
 	/**
 	 * User-facing model name (spec §2.1, "internal identifiers stay internal").
-	 * Provider-published display name > `models.dev` name > the provider model id
-	 * verbatim (version dots intact). Never a grouping key or RouteId.
+	 * Config override > `models.dev` name > provider-published display name > the
+	 * provider model id verbatim (version dots intact). Never a grouping key or RouteId.
 	 */
 	display_name: string;
 	capabilities: ResolvedCapabilities;
@@ -164,6 +164,7 @@ const PRICING_KEYS: Array<keyof ResolvedPricing> = [
 	"cache_read_per_m",
 	"cache_write_5m_per_m",
 	"cache_write_1h_per_m",
+	"tiers",
 ];
 
 /** Ordered layers, highest precedence first, paired with their source tag. */

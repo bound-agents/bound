@@ -119,4 +119,38 @@ describe("analyzeBashCommand", () => {
 		expect(analysis.commandCount).toBe(0);
 		expect(analysis.length).toBe(MAX_BASH_ANALYSIS_INPUT_LENGTH + 1);
 	});
+	it("counts a redirected middle stage in the same pipeline", () => {
+		expect(analyzeBashCommand("a|b>x|c")).toMatchObject({
+			pipelineCount: 1,
+			maxPipelineDepth: 3,
+			redirectionCount: 1,
+		});
+	});
+
+	it("keeps a redirected command after an unquoted newline outside the preceding pipeline", () => {
+		expect(analyzeBashCommand("a|b|c\nd>x")).toMatchObject({
+			commandCount: 4,
+			commandNames: ["a", "b", "c", "d"],
+			pipelineCount: 1,
+			maxPipelineDepth: 3,
+		});
+	});
+
+	it("keeps a second pipeline after a redirect destination on a separate line", () => {
+		expect(analyzeBashCommand("a|b|c|d>x\ne|f>x")).toMatchObject({
+			commandCount: 6,
+			pipelineCount: 2,
+			maxPipelineDepth: 4,
+			redirectionCount: 2,
+		});
+	});
+
+	it("does not turn an escaped newline into a command separator", () => {
+		expect(analyzeBashCommand("a|b|c \\\nd>x")).toMatchObject({
+			commandCount: 3,
+			commandNames: ["a", "b", "c"],
+			pipelineCount: 1,
+			maxPipelineDepth: 3,
+		});
+	});
 });

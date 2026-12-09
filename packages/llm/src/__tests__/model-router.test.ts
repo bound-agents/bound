@@ -115,6 +115,45 @@ function resolvedBackend(opts: {
 }
 
 describe("ModelRouter — applyResolvedCatalog (requirement 1 + 5)", () => {
+	it.each(["remove", "reload", "refresh", "replace"] as const)(
+		"does not retain obsolete catalog metadata after %s",
+		(transition) => {
+			const config = {
+				default: "r",
+				backends: [
+					{
+						id: "r",
+						provider: "openai-compatible",
+						model: "m",
+						apiKey: "test",
+						baseUrl: "http://localhost",
+					},
+				],
+			};
+			const router = createModelRouter(config);
+			const initial = resolvedBackend({
+				maxContext: 4096,
+				reasoning: { supported: false },
+				reasoningSource: "models_dev",
+			});
+			initial.metadata.pricing = { tiers: [{ threshold: 100, input_per_m: 2 }] };
+			initial.metadata.field_sources["pricing.tiers"] = "models_dev";
+			router.applyResolvedCatalog(new Map([["r", initial]]));
+			expect(router.getResolvedPricing("r")?.pricing).toEqual(initial.metadata.pricing);
+			expect(router.getAdvertisedReasoning("r")?.supported).toBe(false);
+
+			if (transition === "remove") router.removeBackend("r");
+			else if (transition === "reload") router.reload(config);
+			else if (transition === "replace") {
+				const backend = new MockBackend("r");
+				router.addDynamicBackend("r", backend, backend.capabilities());
+			} else router.applyResolvedCatalog(new Map([["r", resolvedBackend({ maxContext: 4096 })]]));
+			expect(router.getResolvedPricing("r")).toBeUndefined();
+			expect(router.getAdvertisedReasoning("r")?.supported).toBe(
+				transition === "remove" ? undefined : true,
+			);
+		},
+	);
 	it("applies resolved max_context and max_output_tokens to a backend with none in config", () => {
 		// A backend built from config WITHOUT context_window gets the sentinel 0
 		// window; the catalog resolved both values from models.dev.

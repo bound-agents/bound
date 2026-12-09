@@ -166,23 +166,32 @@ export function parseResponseChunks(
 	const logger = options.logger;
 	const duplicateIdFactory = options.duplicateIdFactory ?? defaultDuplicateIdFactory;
 	const seenIds = new Set<string>();
+	// Reserve original IDs up front: a synthetic ID must not rename or capture
+	// a later provider block. The factory supplies a candidate, not a guarantee.
+	const reservedIds = new Set<string>();
+	for (const chunk of chunks) {
+		if (chunk.type === "tool_use_start") reservedIds.add(chunk.id);
+	}
 	const idRemap = new Map<string, string>();
+	let suffix = 0;
 	const remappedChunks = chunks.map((chunk) => {
 		if (chunk.type === "tool_use_start") {
 			if (seenIds.has(chunk.id)) {
-				const newId = duplicateIdFactory(chunk.id);
+				const candidate = duplicateIdFactory(chunk.id);
+				let newId = candidate;
+				while (reservedIds.has(newId)) newId = `${candidate}-${++suffix}`;
+				reservedIds.add(newId);
 				logger?.warn("[agent-loop] Duplicate tool-use ID detected in turn, reassigning", {
 					originalId: chunk.id,
 					newId,
 				});
 				idRemap.set(chunk.id, newId);
-				seenIds.add(newId);
 				return { ...chunk, id: newId };
 			}
 			seenIds.add(chunk.id);
 		} else if (chunk.type === "tool_use_args" || chunk.type === "tool_use_end") {
 			const remappedId = idRemap.get(chunk.id);
-			if (remappedId) {
+			if (remappedId !== undefined) {
 				return { ...chunk, id: remappedId };
 			}
 		}

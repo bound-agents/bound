@@ -10,6 +10,8 @@
  * a partial JSON argument prefix into readable `key: value` fields.
  */
 
+import { safeSlice } from "./strings.js";
+
 /** One tool call whose input is still streaming (or just finished streaming). */
 export interface StreamingToolInput {
 	/** Provider tool-call id; matches the persisted `tool_use.id` and `tool:call` `call_id`. */
@@ -181,9 +183,10 @@ function readJsonString(s: string, start: number): { value: string; end: number;
 	return { value: out, end: s.length, closed: false };
 }
 
-/** Read a non-string value up to the next top-level `,` or `}`. */
+/** Read a container through its closing delimiter, or a scalar up to the outer separator. */
 function readRawValue(s: string, start: number): { value: string; end: number; closed: boolean } {
-	let depth = 0;
+	const container = s[start] === "{" || s[start] === "[";
+	const closers: string[] = [];
 	let inString = false;
 	let i = start;
 	while (i < s.length) {
@@ -194,11 +197,14 @@ function readRawValue(s: string, start: number): { value: string; end: number; c
 		} else if (ch === '"') {
 			inString = true;
 		} else if (ch === "{" || ch === "[") {
-			depth += 1;
+			closers.push(ch === "{" ? "}" : "]");
 		} else if (ch === "}" || ch === "]") {
-			if (depth === 0) return { value: s.slice(start, i), end: i, closed: true };
-			depth -= 1;
-		} else if (ch === "," && depth === 0) {
+			if (closers.length === 0) return { value: s.slice(start, i), end: i, closed: ch === "}" };
+			if (closers.pop() !== ch) return { value: s.slice(start), end: s.length, closed: false };
+			if (container && closers.length === 0) {
+				return { value: s.slice(start, i + 1), end: i + 1, closed: true };
+			}
+		} else if (ch === "," && closers.length === 0) {
 			return { value: s.slice(start, i), end: i, closed: true };
 		}
 		i += 1;
@@ -213,7 +219,7 @@ function readRawValue(s: string, start: number): { value: string; end: number; c
 export function tailPreview(value: string, maxChars: number): string {
 	if (maxChars <= 0) return "";
 	if (value.length <= maxChars) return value;
-	return `…${value.slice(value.length - maxChars + 1)}`;
+	return `…${safeSlice(value, value.length - maxChars + 1, value.length)}`;
 }
 
 /**

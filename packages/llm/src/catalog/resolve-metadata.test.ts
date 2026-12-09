@@ -13,6 +13,35 @@ import { resolveModelMetadata } from "./resolve-metadata";
 const providerModelId = "claude-opus-4";
 
 describe("resolveModelMetadata", () => {
+	it("keeps a published context tier even when there is no base rate", () => {
+		const tiers = [{ threshold: 100, input_per_m: 2 }];
+		const base = resolveModelMetadata({
+			providerModelId: "m",
+			provider: {},
+			modelsDev: { pricing: { tiers } },
+			config: {},
+		}).metadata;
+		expect(base.pricing?.tiers).toEqual(tiers);
+		expect(base.field_sources["pricing.tiers"]).toBe("models_dev");
+	});
+
+	it("treats explicit empty lists as replacements for inherited tiers and fallback targets", () => {
+		const provider = {
+			pricing: { tiers: [{ threshold: 100, input_per_m: 2 }] },
+			allowed_fallback_models: ["target"],
+		};
+		const override = resolveModelMetadata({
+			providerModelId: "m",
+			provider,
+			modelsDev: {},
+			config: { pricing: { tiers: [] }, allowed_fallback_models: [] },
+		}).metadata;
+		expect(override.pricing?.tiers).toEqual([]);
+		expect(override.field_sources["pricing.tiers"]).toBe("config");
+		expect(override.allowed_fallback_models).toEqual([]);
+		expect(override.field_sources.allowed_fallback_models).toBe("config");
+	});
+
 	describe("precedence (R-MC2 / acceptance: precedence order)", () => {
 		it("local config overrides live provider metadata for a shared field", () => {
 			const config: MetadataLayer = { capabilities: { max_context: 100 } };

@@ -6,7 +6,7 @@
  * on the row: `tool_use` blocks inside a `tool_call` row's LlmContentBlock[]
  * JSON carry the real id (the `tool_name` column on those rows is empty), while
  * `tool_result` rows carry the matching id in their `tool_name` column. A
- * tool_use id with no result row was dispatched but never completed — an
+ * tool_use id with no result row in its round was dispatched but never completed — an
  * interrupted turn.
  */
 
@@ -38,35 +38,38 @@ export function parseContentBlocks(content: string): LlmContentBlock[] | null {
 }
 
 export interface ToolCallPairing {
-	/** tool_use ids that have a matching tool_result row in the transcript. */
-	resolvedIds: Set<string>;
-	/** tool_use ids dispatched but never completed (interrupted turns), in order. */
+	/** Matching tool-use ids, indexed by their originating tool_call message id. */
+	resolvedByCall: Map<string, Set<string>>;
+	/** Tool-use ids dispatched but never completed (interrupted turns), in order. */
 	unpairedIds: string[];
 }
 
 /**
- * Scan a message transcript and pair tool_use blocks to their tool_result rows.
- * Prefers the structured `tool_use` id inside content; falls back to the
- * `tool_name` column for legacy rows that stored the id there.
+ * Pair within each persisted tool round: results follow their tool_call row,
+ * and providers may reuse the same id in a later round. The history window
+ * may begin with a result whose originating call is not in the window.
  */
 export function collectToolCallPairing(messages: readonly Message[]): ToolCallPairing {
-	const callIds: string[] = [];
-	const resolvedIds = new Set<string>();
+	const calls: { ids: string[]; resolved: Set<string> }[] = [];
+	const resolvedByCall = new Map<string, Set<string>>();
 	for (const msg of messages) {
 		if (msg.role === "tool_call") {
 			const blocks = parseContentBlocks(msg.content);
-			if (blocks) {
-				for (const block of blocks) {
-					if (block.type === "tool_use") callIds.push(block.id);
-				}
-			} else if (msg.tool_name) {
-				// Legacy row: the id lived in tool_name rather than a tool_use block.
-				callIds.push(msg.tool_name);
-			}
+			const ids = blocks
+				? blocks.flatMap((block) => (block.type === "tool_use" ? [block.id] : []))
+				: msg.tool_name
+					? [msg.tool_name]
+					: [];
+			const resolved = new Set<string>();
+			resolvedByCall.set(msg.id, resolved);
+			calls.push({ ids, resolved });
 		} else if (msg.role === "tool_result" && msg.tool_name) {
-			resolvedIds.add(msg.tool_name);
+			const call = calls.at(-1);
+			if (call?.ids.includes(msg.tool_name)) call.resolved.add(msg.tool_name);
 		}
 	}
-	const unpairedIds = callIds.filter((id) => !resolvedIds.has(id));
-	return { resolvedIds, unpairedIds };
+	return {
+		resolvedByCall,
+		unpairedIds: calls.flatMap(({ ids, resolved }) => ids.filter((id) => !resolved.has(id))),
+	};
 }

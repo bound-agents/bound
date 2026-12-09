@@ -1,5 +1,12 @@
 import type Database from "bun:sqlite";
-import { findFileByPath, insertRow, softDelete, updateRow } from "@bound/core";
+import {
+	findFileById,
+	findFileByPath,
+	findFileByPathActive,
+	insertRow,
+	softDelete,
+	updateRow,
+} from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { err, ok, type Result } from "@bound/shared";
 import { diffWorkspaceAsync } from "./cluster-fs";
@@ -80,73 +87,58 @@ export async function persistWorkspaceChanges(
 
 	try {
 		for (const change of changes) {
-			const dbRow = findFileByPath(db, change.path);
-
+			const active = findFileByPathActive(db, change.path);
 			const preSnapshotHash = preSnapshot.get(change.path);
-
-			// OCC conflict detection: DB state differs from pre-snapshot
-			if (dbRow && preSnapshotHash) {
-				// Hash the DB content for apples-to-apples comparison with pre-snapshot hash
+			const stored = active ?? findFileByPath(db, change.path);
+			if (stored) {
 				const hasher = new Bun.CryptoHasher("sha256");
-				hasher.update(dbRow.content ?? "");
-				const dbContentHash = hasher.digest("hex");
-				const isConflict = preSnapshotHash !== dbContentHash;
-				if (isConflict) {
+				const currentHash = active
+					? hasher
+							.update(Buffer.from(active.content ?? "", active.is_binary === 1 ? "base64" : "utf8"))
+							.digest("hex")
+					: undefined;
+				if (currentHash !== preSnapshotHash) {
 					conflictPaths.push(change.path);
 					conflictCount++;
-					// LWW: use newer modified_at timestamp
-					const dbModifiedAt = new Date(dbRow.modified_at).getTime();
-					const now = Date.now();
-					if (dbModifiedAt > now) {
-						// DB is newer, skip update
-						continue;
-					}
+					if (Date.parse(stored.modified_at) > Date.now()) continue;
 				}
 			}
 
-			if (change.operation === "created" || change.operation === "modified") {
-				if (change.content !== undefined) {
-					const now = new Date().toISOString();
-					if (dbRow) {
-						updateRow(
-							db,
-							"files",
-							change.path,
-							{
-								content: change.content,
-								modified_at: now,
-								size_bytes: change.sizeBytes ?? 0,
-							},
-							siteId,
-						);
-					} else {
-						// Insert new file
-						insertRow(
-							db,
-							"files",
-							{
-								id: change.path,
-								path: change.path,
-								content: change.content,
-								is_binary: 0,
-								deleted: 0,
-								size_bytes: change.sizeBytes ?? 0,
-								created_at: now,
-								modified_at: now,
-								created_by: null,
-								host_origin: null,
-							},
-							siteId,
-						);
-					}
-					changeCount++;
-				}
-			} else if (change.operation === "deleted") {
-				if (dbRow) {
-					softDelete(db, "files", change.path, siteId);
-					changeCount++;
+			if (change.operation === "deleted") {
+				if (!active) continue;
+				softDelete(db, "files", active.id, siteId);
+			} else {
+				if (change.content === undefined) continue;
+				const now = new Date().toISOString();
+				const body = {
+					content: change.content,
+					is_binary: change.isBinary ? 1 : 0,
+					deleted: 0,
+					modified_at: now,
+					size_bytes: change.sizeBytes ?? 0,
+				};
+				// Uploads use opaque row IDs. A deterministic workspace ID may already
+				// exist as a tombstone; reactivate it rather than inserting it again.
+				const existing = active ?? findFileById(db, change.path);
+				if (existing) {
+					updateRow(db, "files", existing.id, body, siteId);
+				} else {
+					insertRow(
+						db,
+						"files",
+						{
+							...body,
+							id: change.path,
+							path: change.path,
+							created_at: now,
+							created_by: null,
+							host_origin: null,
+						},
+						siteId,
+					);
 				}
 			}
+			changeCount++;
 
 			// Collect events to emit after commit
 			pendingEvents.push({

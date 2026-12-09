@@ -98,6 +98,30 @@ describe("row state hash cache", () => {
 		db.close();
 	});
 
+	test("a raw primary-key update invalidates the previous cached key", () => {
+		using db = createCoreTestDb();
+		db.run("INSERT INTO cluster_config (key, value, modified_at) VALUES ('0', '[]', 'now')");
+		expect(getCachedRowStateHashes(db, "cluster_config", ["0"]).hashes.has("0")).toBe(true);
+		db.run("UPDATE cluster_config SET key = '1' WHERE key = '0'");
+		expect(getCachedRowStateHashes(db, "cluster_config", ["0"]).hashes.size).toBe(0);
+	});
+
+	test("schema upgrade replaces a NEW-only update trigger and clears its orphaned hashes", () => {
+		using db = createCoreTestDb();
+		db.run("DROP TRIGGER rsh_inv_cluster_config_update");
+		db.run(`CREATE TRIGGER rsh_inv_cluster_config_update AFTER UPDATE ON cluster_config BEGIN
+			DELETE FROM row_state_hashes WHERE table_name = 'cluster_config' AND pk = NEW.key;
+		END`);
+		db.run("INSERT INTO cluster_config (key, value, modified_at) VALUES ('0', '[]', 'now')");
+		getCachedRowStateHashes(db, "cluster_config", ["0"]);
+		db.run("UPDATE cluster_config SET key = '1' WHERE key = '0'");
+		installRowHashInvalidationTriggers(db);
+		expect(getCachedRowStateHashes(db, "cluster_config", ["0"]).hashes.size).toBe(0);
+		getCachedRowStateHashes(db, "cluster_config", ["1"]);
+		db.run("UPDATE cluster_config SET key = '2' WHERE key = '1'");
+		expect(getCachedRowStateHashes(db, "cluster_config", ["1"]).hashes.size).toBe(0);
+	});
+
 	test("triggers invalidate cached rows after a raw synced-table update", () => {
 		const db = createCoreTestDb();
 		db.run(

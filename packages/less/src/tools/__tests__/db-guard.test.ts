@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { tmpdir } from "node:os";
+import { sep } from "node:path";
 import { checkDbCommand, checkDbRead, checkDbWrite, isBoundDbPath } from "../db-guard";
 
 const CWD = "/Users/op/projects/bound";
@@ -76,4 +78,13 @@ describe("checkDbCommand (#207)", () => {
 		// 'sqlite' as a substring of another word is not an invocation
 		expect(checkDbCommand("echo sqlite3-is-cool")).toBeNull();
 	});
+});
+
+it("classifies a dotted absolute path like its normalized equivalent", () => {
+	const cwd = tmpdir();
+	expect(isBoundDbPath([cwd, "data", ".", "0.db"].join(sep), cwd)).toBe(true);
+});
+
+it("warns when sqlite is the final command token", () => {
+	expect(checkDbCommand("sqlite")).toContain("[db-guard]");
 });

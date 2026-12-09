@@ -344,7 +344,10 @@ describe("PlatformLeaderElection", () => {
 			expect(mockConnector.connectCallCount).toBe(1);
 			expect(election.isLeader()).toBe(true);
 
-			// Manually claim leadership again (simulates idempotent restart)
+			await election.start();
+			expect(mockConnector.connectCallCount).toBe(1);
+
+			// The idempotent start leaves the original claim in place.
 			const leaderKey = "platform_leader:discord";
 			const leaderRow = db
 				.query<{ value: string }, [string]>(

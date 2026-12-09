@@ -65,6 +65,17 @@ describe("digest bucket function (#410)", () => {
 		}
 	});
 
+	it("reuses the digest's row hash for a key containing embedded NUL", () => {
+		using db = freshDb();
+		const pk = "\0a";
+		insertMessage(db, pk);
+		const digest = computeTableBucketDigests(db, "messages", { now: NOW });
+		expect(digest.rowCounts[0]).toBe(1);
+		expect(computeTableBucketDigests(db, "messages", { now: NOW, force: true }).cacheHitCount).toBe(
+			1,
+		);
+	});
+
 	it("spreads random UUIDs across every bucket", () => {
 		const counts = new Array<number>(TABLE_DIGEST_BUCKET_COUNT).fill(0);
 		for (let i = 0; i < 20_000; i++) counts[computePkBucket(crypto.randomUUID())]++;
@@ -252,6 +263,12 @@ describe("bucket-scoped pages (#410)", () => {
 		expect(isBucketScope("1")).toBe(false);
 		const db = freshDb();
 		expect(() => getBucketScopePage(db, "messages", [2, 1], {}, 10)).toThrow();
+	});
+
+	it("rejects a digest list with just one hole", () => {
+		const digests = Array.from({ length: TABLE_DIGEST_BUCKET_COUNT }, () => `b1:${"a".repeat(64)}`);
+		delete digests[0];
+		expect(isTableBucketDigests(digests)).toBe(false);
 	});
 
 	it("validates bucket digest lists", () => {

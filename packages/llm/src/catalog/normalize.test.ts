@@ -13,10 +13,26 @@ import {
 	aggregatorAliasNamespaces,
 	aggregatorBedrockAliasKey,
 	isBedrockStyleNamespace,
+	modelsDevNamespaceFor,
 	normalizeModelKey,
 } from "./normalize";
 
 describe("normalizeModelKey", () => {
+	it("folds adjacent version dots that share a digit", () => {
+		expect(normalizeModelKey("bedrock", "0.0.0").key).toBe("0-0-0");
+	});
+
+	it.each(["us.", "copilot-", "openai."])("keeps a nonblank key for %s", (id) => {
+		expect(normalizeModelKey("openai-compatible", id).key).toBe(id);
+	});
+
+	it("treats inherited object keys as unknown provider namespaces", () => {
+		expect(modelsDevNamespaceFor("__proto__")).toBeUndefined();
+		expect(normalizeModelKey("__proto__", "0")).toEqual({
+			key: "0",
+			recognizedNamespace: false,
+		});
+	});
 	describe("region/routing prefixes", () => {
 		it("strips us./eu./ap./global. inference-profile prefixes", () => {
 			const base = normalizeModelKey("bedrock", "anthropic.claude-opus-4-20250101-v1:0").key;

@@ -175,6 +175,13 @@ describe("half-open transition and trials (R-RT12)", () => {
 });
 
 describe("earliestRecovery", () => {
+	it("ignores a deadline at expiry even before the first route lookup", () => {
+		let now = 0;
+		const health = new RouteHealth(() => now);
+		health.recordFailure("r", { errorKind: "rate_limit", retryAfterMs: 1 });
+		now = 1;
+		expect(health.earliestRecovery()).toBeNull();
+	});
 	it("returns the earliest next_trial_at among backing-off routes", () => {
 		const now = 1_000;
 		const h = new RouteHealth(() => now);

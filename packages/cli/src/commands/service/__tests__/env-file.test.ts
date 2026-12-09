@@ -157,3 +157,7 @@ describe("service.env file I/O", () => {
 		expect(!r.ok && r.error).toContain(`${path}: line 1`);
 	});
 });
+
+it("rejects a bare name that only resolves to an Object.prototype member", () => {
+	expect(parseEnvAssignment("__proto__", {}).ok).toBe(false);
+});

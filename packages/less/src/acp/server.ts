@@ -178,7 +178,7 @@ export class BoundAcpAgent {
 		// A tool_use whose id has no matching tool_result was dispatched but never
 		// completed (interrupted turn); pass the resolved set so replay marks those
 		// calls failed rather than falsely completed.
-		const { resolvedIds } = collectToolCallPairing(messages);
+		const { resolvedByCall } = collectToolCallPairing(messages);
 		// GPT-5.x (Responses API) numbers tool calls per request (call_1, call_2)
 		// and resets per turn, so replaying the whole transcript in one pass would
 		// collide reused ids — the editor keys tool calls by toolCallId for the
@@ -190,7 +190,11 @@ export class BoundAcpAgent {
 		let toolRoundSalt = 0;
 		for (const message of messages) {
 			if (message.role === "tool_call") toolRoundSalt += 1;
-			for (const update of messageToSessionUpdate(message, resolvedIds, toolRoundSalt)) {
+			for (const update of messageToSessionUpdate(
+				message,
+				resolvedByCall.get(message.id),
+				toolRoundSalt,
+			)) {
 				await this.opts.conn.sessionUpdate({ sessionId: threadId, update });
 			}
 		}

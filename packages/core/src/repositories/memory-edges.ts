@@ -16,6 +16,16 @@ export function findEdgeDeletedStateById(
 	);
 }
 
+export function findEdgeIdentityById(db: Database, id: string) {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("memory_edges")
+			.select(["source_key", "target_key", "relation", "agent_id"])
+			.where("id", "=", id),
+	);
+}
+
 export function findActiveEdgeIdById(db: Database, id: string): { id: string } | null {
 	return getOne(
 		db,

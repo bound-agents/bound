@@ -20,10 +20,10 @@ export interface GraphTraversalRow {
 
 /**
  * Walk the memory graph from `startKey` using a recursive CTE, up to
- * `effectiveDepth` hops (the caller clamps depth). Cycle prevention uses a
- * `/key/`-delimited path string. Optionally filter to a single `relation`
- * (`relationParam = null` follows all relations). Joins to live `semantic_memory`
- * and orders `r.depth ASC, m.modified_at DESC`.
+ * `effectiveDepth` hops (the caller clamps depth). The path uses delimited hex
+ * keys so membership compares whole keys even when a key contains '/'.
+ * Optionally filter to one relation. Join and order the live memory rows by
+ * depth ascending, then modified time descending.
  */
 export function traverseMemoryGraph(
 	db: Database,
@@ -41,7 +41,7 @@ export function traverseMemoryGraph(
 					.selectNoFrom([
 						sql<string>`${startKey}`.as("key"),
 						sql<number>`0`.as("depth"),
-						sql<string>`'/' || ${startKey} || '/'`.as("path"),
+						sql<string>`'/' || hex(${startKey}) || '/'`.as("path"),
 						sql<string | null>`NULL`.as("via_relation"),
 						sql<number | null>`NULL`.as("via_weight"),
 						sql<string | null>`NULL`.as("via_context"),
@@ -53,7 +53,7 @@ export function traverseMemoryGraph(
 							.select([
 								"e.target_key as key",
 								sql<number>`r.depth + 1`.as("depth"),
-								sql<string>`r.path || e.target_key || '/'`.as("path"),
+								sql<string>`r.path || hex(e.target_key) || '/'`.as("path"),
 								"e.relation as via_relation",
 								"e.weight as via_weight",
 								"e.context as via_context",
@@ -61,7 +61,7 @@ export function traverseMemoryGraph(
 							.where("r.depth", "<", effectiveDepth)
 							.where("e.deleted", "=", 0)
 							.where("e.agent_id", nsOp, agentId)
-							.where(sql<number>`INSTR(r.path, '/' || e.target_key || '/')`, "=", 0)
+							.where(sql<number>`INSTR(r.path, '/' || hex(e.target_key) || '/')`, "=", 0)
 							.where((w) =>
 								w.or([w(sql.val(relationParam), "is", null), w("e.relation", "=", relationParam)]),
 							),

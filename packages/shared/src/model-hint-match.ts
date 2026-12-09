@@ -65,9 +65,10 @@ export function isValidModelRoleName(name: string): boolean {
  * Resolve a bare hint to the logical model a role/alias names, or `null` when the
  * hint is not a role/alias in `roles`. The hint must be exactly the role/alias
  * name (no `@RouteId` suffix — pins are resolved by the caller before this).
- * Malformed values (non-string, empty) are treated as absent.
+ * Only own entries count; malformed values (non-string, empty) are treated as absent.
  */
 export function resolveModelRoleTarget(roles: ClusterModelRoles, hint: string): string | null {
+	if (!Object.hasOwn(roles, hint)) return null;
 	const target = roles[hint];
 	return typeof target === "string" && target.length > 0 ? target : null;
 }

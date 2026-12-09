@@ -29,8 +29,8 @@ const EVENT_KINDS: ReadonlySet<string> = new Set([
 	"restart-storm",
 ]);
 
-function isNullableNumber(v: unknown): v is number | null {
-	return v === null || typeof v === "number";
+function isIntegerAtLeast(v: unknown, minimum: number): v is number {
+	return typeof v === "number" && Number.isSafeInteger(v) && v >= minimum;
 }
 
 function isSupervisorState(v: unknown): v is SupervisorState {
@@ -38,18 +38,18 @@ function isSupervisorState(v: unknown): v is SupervisorState {
 	const s = v as Record<string, unknown>;
 	const e = s.lastEvent as Record<string, unknown> | null | undefined;
 	return (
-		typeof s.supervisorPid === "number" &&
-		isNullableNumber(s.childPid) &&
+		isIntegerAtLeast(s.supervisorPid, 1) &&
+		(s.childPid === null || isIntegerAtLeast(s.childPid, 1)) &&
 		typeof s.binary === "string" &&
 		typeof s.commit === "string" &&
 		typeof s.startedAt === "string" &&
-		typeof s.restartCount === "number" &&
+		isIntegerAtLeast(s.restartCount, 0) &&
 		typeof e === "object" &&
 		e !== null &&
 		typeof e.kind === "string" &&
 		EVENT_KINDS.has(e.kind) &&
 		typeof e.at === "string" &&
-		isNullableNumber(e.exitCode) &&
+		(e.exitCode === null || (typeof e.exitCode === "number" && Number.isSafeInteger(e.exitCode))) &&
 		(e.signal === null || typeof e.signal === "string")
 	);
 }

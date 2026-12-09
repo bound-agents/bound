@@ -1,4 +1,7 @@
 import wrapAnsi from "wrap-ansi";
+import { expandTabs } from "./wrap";
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
  * A run of text carrying a single visual style. Mirrors the inline styles
@@ -39,29 +42,44 @@ export interface StyledRun {
  * instead re-apply styling by slicing the original runs at the wrap
  * boundaries. Ink then styles each sub-run natively via `<Text>`.
  *
- * `wrap-ansi` with `{ hard: true, trim: false }` preserves every input
- * character (it only inserts `\n` at break points), so the concatenation of
- * the returned lines equals the input. That invariant is what makes the
- * char-offset → run-slice mapping below exact.
+ * The input is one logical line without ANSI escapes. Expand tabs before
+ * measuring, and translate the wrapper's NFC offsets back to original text
+ * offsets so canonical composition does not eat characters or shift styles.
  */
 export function wrapStyledRuns(runs: StyledRun[], width: number): StyledRun[][] {
-	const plain = runs.map((r) => r.text).join("");
-	if (plain.length === 0) {
-		return [[]];
-	}
-	if (width <= 0) {
-		return [runs];
-	}
+	const original = runs.map((run) => run.text).join("");
+	if (original.length === 0) return [[]];
+	if (width <= 0) return [runs];
 
-	const wrapped = wrapAnsi(plain, width, { hard: true, trim: false });
-	const lineStrings = wrapped.split("\n");
+	const expanded = original.includes("\t")
+		? runs.map((run) => ({ ...run, text: expandTabs(run.text) }))
+		: runs;
+	const plain = expanded === runs ? original : expanded.map((run) => run.text).join("");
+	const normalized = plain.normalize();
+	const lineStrings = wrapAnsi(normalized, width, { hard: true, trim: false }).split("\n");
+	let originalOffsets: Map<number, number> | undefined;
+	if (plain !== normalized) {
+		originalOffsets = new Map([[0, 0]]);
+		let offset = 0;
+		let originalOffset = 0;
+		// wrap-ansi splits on ASCII spaces before segmenting graphemes; a
+		// space followed by a combining mark can therefore be a wrap boundary.
+		for (const word of plain.split(" ")) {
+			for (const { segment } of graphemes.segment(word)) {
+				offset += segment.normalize().length;
+				originalOffset += segment.length;
+				originalOffsets.set(offset, originalOffset);
+			}
+			if (originalOffset < plain.length) originalOffsets.set(++offset, ++originalOffset);
+		}
+	}
 
 	const out: StyledRun[][] = [];
 	let cursor = 0;
 	for (let li = 0; li < lineStrings.length; li++) {
-		let start = cursor;
-		const end = cursor + lineStrings[li].length;
-		cursor = end;
+		let start = originalOffsets?.get(cursor) ?? cursor;
+		cursor += lineStrings[li].length;
+		const end = originalOffsets?.get(cursor) ?? cursor;
 		// Elide leading whitespace on continuation lines (issue #130). The
 		// first line keeps any leading whitespace (intentional indentation).
 		if (li > 0) {
@@ -69,7 +87,7 @@ export function wrapStyledRuns(runs: StyledRun[], width: number): StyledRun[][] 
 				start++;
 			}
 		}
-		out.push(sliceRuns(runs, start, end));
+		out.push(sliceRuns(expanded, start, end));
 	}
 	return out;
 }

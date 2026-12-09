@@ -134,8 +134,16 @@ export function readSubscriptionId(
 }
 
 const cursorField = z.string().nullable().optional();
-const argumentsField = z.record(z.string(), z.unknown()).optional();
-const metaField = z.record(z.string(), z.unknown()).optional();
+// These are opaque JSON objects, not typed dictionaries. Zod's record parser
+// drops the own "__proto__" property while making a copy. Validate the outer
+// shape without rewriting keys; the values arrive from JSON-RPC as JSON.
+const wireObject = z.custom<Record<string, unknown>>((value) => {
+	if (typeof value !== "object" || value === null) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+});
+const argumentsField = wireObject.optional();
+const metaField = wireObject.optional();
 
 export const eventsListParamsSchema = z
 	.object({ cursor: z.string().optional(), _meta: metaField })
@@ -163,12 +171,12 @@ export const eventsStreamParamsSchema = z
 	})
 	.passthrough();
 
-const streamMeta = z.object({ _meta: z.record(z.string(), z.unknown()).optional() });
+const streamMeta = z.object({ _meta: metaField });
 
 const errorObject = z.object({
 	code: z.number().int(),
 	message: z.string(),
-	data: z.record(z.string(), z.unknown()).optional(),
+	data: wireObject.optional(),
 });
 
 export const activeNotificationParamsSchema = streamMeta
@@ -184,7 +192,7 @@ export const eventNotificationParamsSchema = streamMeta
 		eventId: z.string(),
 		name: z.string(),
 		timestamp: z.string(),
-		data: z.record(z.string(), z.unknown()),
+		data: wireObject,
 		cursor: cursorField,
 	})
 	.passthrough();
@@ -206,8 +214,8 @@ export const eventsListResultSchema = z
 					name: z.string(),
 					description: z.string().optional(),
 					delivery: z.array(z.string()).optional(),
-					inputSchema: z.record(z.string(), z.unknown()).optional(),
-					payloadSchema: z.record(z.string(), z.unknown()).optional(),
+					inputSchema: wireObject.optional(),
+					payloadSchema: wireObject.optional(),
 				})
 				.passthrough(),
 		),
@@ -223,7 +231,7 @@ export const eventsPollResultSchema = z
 					eventId: z.string(),
 					name: z.string(),
 					timestamp: z.string(),
-					data: z.record(z.string(), z.unknown()),
+					data: wireObject,
 				})
 				.passthrough(),
 		),
@@ -243,7 +251,7 @@ export const eventsPollResultSchema = z
 export const ACTIVITY_NOTIFICATION = "notifications/bound/activity";
 
 export const activityNotificationParamsSchema = z.object({
-	params: z.record(z.string(), z.unknown()),
+	params: wireObject,
 	state: z.enum(["working", "idle"]),
 });
 

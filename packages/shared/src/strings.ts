@@ -58,20 +58,21 @@ export function capToolResultContent(content: string): string {
 
 	let headEnd = 0;
 	let headBytes = 0;
-	while (headEnd < content.length) {
-		const charBytes = Buffer.byteLength(content[headEnd] ?? "", "utf8");
+	for (const point of content) {
+		const charBytes = Buffer.byteLength(point, "utf8");
 		if (headBytes + charBytes > halfBytes) break;
 		headBytes += charBytes;
-		headEnd++;
+		headEnd += point.length;
 	}
 
 	let tailStart = content.length;
 	let tailBytes = 0;
 	while (tailStart > headEnd) {
-		const charBytes = Buffer.byteLength(content[tailStart - 1] ?? "", "utf8");
+		const pointStart = splitsSurrogatePair(content, tailStart - 1) ? tailStart - 2 : tailStart - 1;
+		const charBytes = Buffer.byteLength(content.slice(pointStart, tailStart), "utf8");
 		if (tailBytes + charBytes > halfBytes) break;
 		tailBytes += charBytes;
-		tailStart--;
+		tailStart = pointStart;
 	}
 
 	const head = content.slice(0, headEnd);
@@ -161,30 +162,24 @@ export function stripToolDuration(content: string): string {
 	return content.replace(DURATION_SUFFIX_RE, "");
 }
 
-/**
- * Slice a string at a code-unit boundary without splitting surrogate pairs.
- * JavaScript strings are UTF-16; characters outside the BMP (emoji, CJK
- * Extension B, etc.) are stored as two code units (a surrogate pair).
- * A naive `.slice(0, n)` can cut between them, producing an orphaned
- * high surrogate that is invalid UTF-8 and therefore invalid JSON.
- */
+function splitsSurrogatePair(str: string, index: number): boolean {
+	const before = str.charCodeAt(index - 1);
+	const after = str.charCodeAt(index);
+	return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+/** Like String.slice, but excludes any surrogate pair that crosses either boundary. */
 export function safeSlice(str: string, start: number, end: number): string {
-	// Clamp end to string length
-	let clampedEnd = Math.min(end, str.length);
-
-	// If the character just before `clampedEnd` is a high surrogate (U+D800–U+DBFF),
-	// the character at `clampedEnd` would be its low surrogate — step back to keep
-	// the pair intact (by excluding it) rather than splitting it.
-	if (
-		clampedEnd > start &&
-		clampedEnd < str.length &&
-		str.charCodeAt(clampedEnd - 1) >= 0xd800 &&
-		str.charCodeAt(clampedEnd - 1) <= 0xdbff
-	) {
-		clampedEnd--;
-	}
-
-	return str.slice(start, clampedEnd);
+	const normalize = (index: number) => {
+		const integer = Math.trunc(index) || 0;
+		return integer < 0 ? Math.max(0, str.length + integer) : Math.min(str.length, integer);
+	};
+	const from = normalize(start);
+	const to = normalize(end);
+	return str.slice(
+		splitsSurrogatePair(str, from) ? from + 1 : from,
+		splitsSurrogatePair(str, to) ? to - 1 : to,
+	);
 }
 
 /**

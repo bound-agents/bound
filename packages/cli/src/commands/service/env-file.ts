@@ -68,7 +68,9 @@ export function parseEnvAssignment(
 	if (!KEY_PATTERN.test(key)) return err(invalidKey(key));
 	if (eq !== -1) return ok([key, arg.slice(eq + 1)]);
 	const value = processEnv[key];
-	if (value === undefined) return err(`--env ${key}: ${key} is not set in the current environment`);
+	if (typeof value !== "string") {
+		return err(`--env ${key}: ${key} is not set in the current environment`);
+	}
 	return ok([key, value]);
 }
 

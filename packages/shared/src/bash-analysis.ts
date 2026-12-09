@@ -113,13 +113,64 @@ function commandName(node: Parser.SyntaxNode): string | undefined {
 	return node.child(0)?.text;
 }
 
+/** The grammar can wrap a prefix pipeline in a redirect, e.g. `a | b >x | c`. */
+function unwrappedPipeline(node: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+	let body: Parser.SyntaxNode | null = node;
+	while (body?.type === "redirected_statement") body = body.childForFieldName("body");
+	return body?.type === "pipeline" ? body : undefined;
+}
+
+// tree-sitter-bash can absorb a newline as argument/destination whitespace
+// in a pipeline before a later file redirect. Recover only newlines between
+// syntax nodes, never ones inside a quoted word or escaped line continuation.
+function swallowedCommandSeparators(root: Parser.SyntaxNode, source: string): Set<number> {
+	const separators = new Set<number>();
+	const pending = [root];
+	while (pending.length > 0) {
+		const node = pending.pop();
+		if (!node) break;
+		const children = node.namedChildren;
+		if (node.type === "command" || node.type === "file_redirect") {
+			let previous: Parser.SyntaxNode | undefined;
+			for (const child of children) {
+				if (previous && previous.type !== "comment") {
+					const gap = source.slice(previous.endIndex, child.startIndex);
+					// Actual gaps are whitespace and line continuations, not shell tokens.
+					const separator = /(^|[^\\])\n/.exec(gap);
+					if (separator) {
+						separators.add(previous.endIndex + separator.index + separator[0].length - 1);
+					}
+				}
+				previous = child;
+			}
+		}
+		for (const child of children) pending.push(child);
+	}
+	return separators;
+}
+
 export function analyzeBashCommand(command: string): BashCommandAnalysis {
 	const length = command.length;
 	if (length > MAX_BASH_ANALYSIS_INPUT_LENGTH) return emptyAnalysis(length);
 
 	let root: Parser.SyntaxNode;
 	try {
-		root = bashParser().parse(command).rootNode;
+		const parser = bashParser();
+		let source = command;
+		root = parser.parse(source).rootNode;
+		// A correction can expose another swallowed separator. Bound the repair
+		// work; stop if the grammar would lose a valid parse.
+		for (let attempt = 0; attempt < 4 && !root.hasError; attempt++) {
+			const separators = swallowedCommandSeparators(root, source);
+			if (separators.size === 0) break;
+			const corrected = source.replace(/\n/g, (newline, offset: number) =>
+				separators.has(offset) ? `;${newline}` : newline,
+			);
+			const candidate = parser.parse(corrected).rootNode;
+			if (candidate.hasError) break;
+			root = candidate;
+			source = corrected;
+		}
 	} catch {
 		return emptyAnalysis(length);
 	}
@@ -134,6 +185,7 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 	let controlFlowCount = 0;
 
 	const pending: Parser.SyntaxNode[] = [root];
+	const countedPipelinePrefixes = new Set<number>();
 	while (pending.length > 0) {
 		const node = pending.pop();
 		if (!node) break;
@@ -146,9 +198,24 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 				names.push(name);
 			}
 		} else if (type === "pipeline") {
-			pipelineCount++;
-			const stages = node.namedChildren.filter((child) => child.type !== "comment").length;
-			maxPipelineDepth = Math.max(maxPipelineDepth, stages);
+			if (!countedPipelinePrefixes.has(node.id)) {
+				pipelineCount++;
+				let stages = 0;
+				const members = [node];
+				for (let i = 0; i < members.length; i++) {
+					for (const child of members[i].namedChildren) {
+						if (child.type === "comment") continue;
+						const prefix = unwrappedPipeline(child);
+						if (prefix) {
+							countedPipelinePrefixes.add(prefix.id);
+							members.push(prefix);
+						} else {
+							stages++;
+						}
+					}
+				}
+				maxPipelineDepth = Math.max(maxPipelineDepth, stages);
+			}
 		} else if (REDIRECTION_TYPES.has(type)) {
 			redirectionCount++;
 		} else if (SUBSHELL_TYPES.has(type)) {

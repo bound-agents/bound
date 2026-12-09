@@ -88,3 +88,23 @@ describe("wrapStyledRuns", () => {
 		expect(yellow[0].text).toBe("code");
 	});
 });
+
+it("preserves decomposed text and its styles when measuring composed graphemes", () => {
+	const runs = [
+		{ text: "e", bold: true },
+		{ text: "\u0301", dim: true },
+	];
+	expect(wrapStyledRuns(runs, 1)).toEqual([runs]);
+});
+
+it("expands a tab before wrapping so it cannot skew the styled offsets", () => {
+	expect(wrapStyledRuns([{ text: "\t" }, { text: "a", bold: true }], 4)).toEqual([
+		[{ text: "    " }],
+		[{ text: "a", bold: true }],
+	]);
+});
+
+it("maps wrap offsets at a space followed by a combining mark", () => {
+	const runs = [{ text: "e\u0301e\u0301 " }, { text: "\u0301x", dim: true }];
+	expect(wrapStyledRuns(runs, 3)).toEqual([[runs[0]], [runs[1]]]);
+});

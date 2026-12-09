@@ -28,6 +28,7 @@ import {
 	UNIFIED_CONFIG_SECTIONS,
 } from "@bound/shared";
 import RELEASE_SYNC from "@jitl/quickjs-singlefile-cjs-release-sync";
+import { type Comment, parse } from "acorn";
 import type { QuickJSWASMModule } from "quickjs-emscripten-core";
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
 import { setInterruptBudget } from "./quickjs-interrupt-budget";
@@ -82,6 +83,27 @@ function errorMessage(value: unknown): string {
 	return String(value);
 }
 
+/** Keep helpers and literal bytes intact while isolating the default export in a function. */
+export function configModuleAsExpression(source: string, filename: string): string {
+	const comments: Comment[] = [];
+	const module = parse(source, {
+		ecmaVersion: "latest",
+		sourceType: "module",
+		preserveParens: true,
+		onComment: comments,
+	});
+	const exported = module.body.find((node) => node.type === "ExportDefaultDeclaration");
+	if (!exported) throw new Error(`${filename} must export an object`);
+	const { start, end } = exported.declaration;
+	const exportComments = comments
+		.filter((comment) => exported.start <= comment.start && comment.end <= start)
+		.map((comment) => source.slice(comment.start, comment.end));
+	const leading = source.slice(0, exported.start);
+	const expression = source.slice(start, end);
+	const trailing = source.slice(end);
+	return `(() => {\n${leading}${exportComments.join("\n")}\nreturn (${expression});${trailing}\n})()`;
+}
+
 async function evaluateJavaScriptConfig(
 	source: string,
 	filename: string,
@@ -93,10 +115,10 @@ async function evaluateJavaScriptConfig(
 	setInterruptBudget(runtime);
 	const vm = runtime.newContext();
 	try {
-		const body = source.replace(/\bexport\s+default\s+/, "return (").replace(/;?\s*$/, ");");
+		const expression = configModuleAsExpression(source, filename);
 		const policy = enforceUnifiedFunctionPolicy ? UNIFIED_FUNCTION_POLICY : "";
 		const result = vm.evalCode(
-			`(() => { "use strict"; const config = (() => { ${body} })(); if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("${filename} must export an object"); ${policy} return config; })()`,
+			`(() => { "use strict"; const config = ${expression}; if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("${filename} must export an object"); ${policy} return config; })()`,
 			filename,
 		);
 		if (result.error) {
@@ -174,7 +196,7 @@ export function resolveRelayConfig(syncConfig: SyncConfig | undefined): RelayCon
 export function expandEnvVars(value: string): string {
 	return value.replace(/\$\{([^:}]+)(?::-([^}]*))?\}/g, (_match, varName, defaultVal) => {
 		const envValue = process.env[varName];
-		if (envValue !== undefined) {
+		if (typeof envValue === "string") {
 			return envValue;
 		}
 		if (defaultVal !== undefined) {
@@ -192,11 +214,9 @@ function expandEnvVarsInObject(obj: unknown): unknown {
 		return obj.map(expandEnvVarsInObject);
 	}
 	if (obj !== null && typeof obj === "object") {
-		const result: Record<string, unknown> = {};
-		for (const [key, value] of Object.entries(obj)) {
-			result[key] = expandEnvVarsInObject(value);
-		}
-		return result;
+		return Object.fromEntries(
+			Object.entries(obj).map(([key, value]) => [key, expandEnvVarsInObject(value)]),
+		);
 	}
 	return obj;
 }
@@ -209,18 +229,17 @@ function validateConfig<T>(
 	const result = schema.safeParse(config);
 	if (result.success && result.data !== undefined) return ok(result.data);
 
-	const fieldErrors: Record<string, string[]> = {};
-	if (result.error) {
-		for (const [field, errors] of Object.entries(result.error.flatten().fieldErrors ?? {})) {
-			fieldErrors[field] = (errors as string[]) || [];
-		}
-		return err({
-			filename,
-			message: `Validation failed: ${result.error.message}`,
-			fieldErrors,
-		});
-	}
-	return err({ filename, message: "Validation failed: unknown error", fieldErrors });
+	const fieldErrors = Object.fromEntries(
+		Object.entries(result.error?.flatten().fieldErrors ?? {}).map(([field, errors]) => [
+			field,
+			errors?.filter((error): error is string => error !== undefined) ?? [],
+		]),
+	);
+	return err({
+		filename,
+		message: `Validation failed: ${result.error?.message ?? "unknown error"}`,
+		fieldErrors,
+	});
 }
 
 /** Where a config section was resolved from. */
@@ -290,10 +309,13 @@ async function readUnifiedConfig(configDir: string): Promise<UnifiedConfigRead> 
 		};
 	}
 	const sections = raw as Record<string, unknown>;
-	const unknownKeys = Object.keys(sections).filter((key) => !(key in UNIFIED_CONFIG_SECTIONS));
+	const unknownKeys = Object.keys(sections).filter(
+		(key) => !Object.hasOwn(UNIFIED_CONFIG_SECTIONS, key),
+	);
 	if (unknownKeys.length > 0) {
-		const fieldErrors: Record<string, string[]> = {};
-		for (const key of unknownKeys) fieldErrors[key] = ["Unrecognized config section"];
+		const fieldErrors = Object.fromEntries(
+			unknownKeys.map((key) => [key, ["Unrecognized config section"]]),
+		);
 		return {
 			kind: "error",
 			error: {
@@ -332,7 +354,11 @@ export async function resolveConfigSectionSource(
 	if (section) {
 		const unified = await readUnifiedConfig(configDir);
 		if (unified.kind === "error") return { filename: unified.error.filename, unified: true };
-		if (unified.kind === "loaded" && unified.sections[section] !== undefined) {
+		if (
+			unified.kind === "loaded" &&
+			Object.hasOwn(unified.sections, section) &&
+			unified.sections[section] !== undefined
+		) {
 			const shadowed = existingLegacyFiles(configDir, basename);
 			return {
 				filename: unified.filename,
@@ -371,7 +397,11 @@ export async function loadConfigSection<T>(
 				source: { filename: unified.error.filename, unified: true },
 			};
 		}
-		if (unified.kind === "loaded" && unified.sections[section] !== undefined) {
+		if (
+			unified.kind === "loaded" &&
+			Object.hasOwn(unified.sections, section) &&
+			unified.sections[section] !== undefined
+		) {
 			const label = `${unified.filename} (${section})`;
 			let result: Result<T, ConfigError>;
 			try {

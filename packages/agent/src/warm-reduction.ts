@@ -52,12 +52,10 @@ export function substituteWarmDelta(params: {
 }): { messages: LLMMessage[]; substituted: number } {
 	const { delta, carried, targetCapabilities, db } = params;
 	if (!targetCapabilities || delta.length === 0) return { messages: delta, substituted: 0 };
-	// Carried inline images already occupy part of the request budget. The
-	// newest image (always in the delta when the delta has one) is still
-	// admitted unconditionally, matching cold's "newest image wins" rule.
+	// Only a request without any carried images can use cold's single-image
+	// exception. A warm turn cannot admit that exception a second time.
 	const imageBudget = createInlineImageBudget();
 	chargeCarriedImages(imageBudget, carried);
-	imageBudget.admitted = 0;
 	const out = delta.slice();
 	let substituted = 0;
 	for (let i = delta.length - 1; i >= 0; i--) {

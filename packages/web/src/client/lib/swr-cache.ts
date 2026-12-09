@@ -49,6 +49,8 @@ export function isCacheFresh(key: string, staleTimeMs = DEFAULT_STALE_TIME_MS): 
 
 /** Write or update a cache entry directly (e.g. after a local mutation). */
 export function setCache<T>(key: string, data: T): T {
+	// A local mutation supersedes any request already reading the old state.
+	inflight.delete(key);
 	cache.set(key, { data, updatedAt: Date.now() });
 	return data;
 }
@@ -58,7 +60,7 @@ export function setCache<T>(key: string, data: T): T {
  * With no argument, clears the entire cache and in-flight table.
  */
 export function invalidateCache(keyOrPrefix?: string): void {
-	if (!keyOrPrefix) {
+	if (keyOrPrefix === undefined) {
 		clearSwrCache();
 		return;
 	}
@@ -87,8 +89,8 @@ export function clearSwrCache(): void {
  * When `force` is false and a fresh entry exists, resolves immediately from
  * cache without invoking `fetcher`. Otherwise invokes `fetcher` (reusing any
  * in-flight promise for the same key when not forced), writes the resolved
- * value into the cache, and returns it. Errors leave any prior cached value
- * untouched and propagate to the caller.
+ * value into the cache only while the request still owns the key, and returns
+ * it to its callers even if superseded. Errors leave existing data untouched.
  */
 export async function fetchCached<T>(
 	key: string,
@@ -106,11 +108,14 @@ export async function fetchCached<T>(
 		if (pending) return pending as Promise<T>;
 	}
 
-	const promise = (async (): Promise<T> => {
-		const data = await fetcher();
-		cache.set(key, { data, updatedAt: Date.now() });
+	// Wrap synchronous fetcher throws as rejections without delaying invocation.
+	const load = async () => fetcher();
+	const promise: Promise<T> = load().then((data) => {
+		if (inflight.get(key) === promise) {
+			cache.set(key, { data, updatedAt: Date.now() });
+		}
 		return data;
-	})();
+	});
 
 	inflight.set(key, promise);
 	const clear = () => {

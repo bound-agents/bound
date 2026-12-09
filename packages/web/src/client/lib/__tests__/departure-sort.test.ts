@@ -173,4 +173,18 @@ describe("rankDepartures", () => {
 
 		expect(tasks).toEqual(original);
 	});
+	it("keeps an active row with unreadable time but ranks a scheduled peer first", () => {
+		const bad = {
+			id: "0",
+			type: "cron",
+			displayName: "0",
+			status: "running",
+			schedule: null,
+			hostName: null,
+			next_run_at: "invalid",
+			last_run_at: null,
+		};
+		const good = { ...bad, id: "1", next_run_at: new Date(BASE_NOW).toISOString() };
+		expect(rankDepartures([bad, good], 2, BASE_NOW)).toEqual([good, bad]);
+	});
 });

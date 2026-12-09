@@ -8,6 +8,18 @@ interface Task {
 	last_run_at: string | null;
 }
 
+it("ranks a valid next run ahead of an unreadable timestamp", () => {
+	const bad = { id: "0", status: "running", next_run_at: "invalid", last_run_at: null } as const;
+	const good = { ...bad, id: "1", next_run_at: "2026-08-20T00:00:00Z" };
+	expect(sortTasks([bad, good])).toEqual([good, bad]);
+});
+
+it("ranks a valid last run ahead of an unreadable timestamp when other keys tie", () => {
+	const bad = { id: "0", status: "running", next_run_at: null, last_run_at: "invalid" } as const;
+	const good = { ...bad, id: "1", last_run_at: "2026-08-20T00:00:00Z" };
+	expect(sortTasks([bad, good])).toEqual([good, bad]);
+});
+
 describe("sortTasks", () => {
 	it("should sort by next_run_at descending as primary sort", () => {
 		const tasks: Task[] = [

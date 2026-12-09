@@ -79,10 +79,26 @@ export function countUnsyncableLocalOnly(
 	return results;
 }
 
+function comparePk(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// SQLite BINARY orders UTF-8 bytes, while peers can sort the same keys by
+// UTF-16 code units. Normalize before a merge without copying ordered inputs.
+function inMergeOrder<T>(items: T[], key: (item: T) => string): T[] {
+	for (let i = 1; i < items.length; i++) {
+		if (comparePk(key(items[i - 1]), key(items[i])) > 0)
+			return items.slice().sort((a, b) => comparePk(key(a), key(b)));
+	}
+	return items;
+}
+
 export function mergeDiffPks(
 	localPks: string[],
 	remotePks: string[],
 ): { localOnly: string[]; remoteOnly: string[]; matching: number } {
+	localPks = inMergeOrder(localPks, (pk) => pk);
+	remotePks = inMergeOrder(remotePks, (pk) => pk);
 	const localOnly: string[] = [];
 	const remoteOnly: string[] = [];
 	let matching = 0;
@@ -90,7 +106,7 @@ export function mergeDiffPks(
 	let ri = 0;
 
 	while (li < localPks.length && ri < remotePks.length) {
-		const cmp = localPks[li] < remotePks[ri] ? -1 : localPks[li] > remotePks[ri] ? 1 : 0;
+		const cmp = comparePk(localPks[li], remotePks[ri]);
 		if (cmp < 0) {
 			localOnly.push(localPks[li]);
 			li++;
@@ -240,6 +256,8 @@ export function mergeDiffEntries(
 	local: ConsistencyEntry[],
 	remote: ConsistencyEntry[],
 ): ConsistencyDiff {
+	local = inMergeOrder(local, (entry) => entry.pk);
+	remote = inMergeOrder(remote, (entry) => entry.pk);
 	const localOnly: string[] = [];
 	const remoteOnly: string[] = [];
 	const localNewerMismatch: string[] = [];
@@ -249,7 +267,7 @@ export function mergeDiffEntries(
 	let ri = 0;
 
 	while (li < local.length && ri < remote.length) {
-		const cmp = local[li].pk < remote[ri].pk ? -1 : local[li].pk > remote[ri].pk ? 1 : 0;
+		const cmp = comparePk(local[li].pk, remote[ri].pk);
 		if (cmp < 0) {
 			localOnly.push(local[li].pk);
 			li++;
@@ -377,11 +395,11 @@ export interface TableBucketDigests {
 
 /** True only for an array of exactly {@link TABLE_DIGEST_BUCKET_COUNT} well-formed digests. */
 export function isTableBucketDigests(value: unknown): value is string[] {
-	return (
-		Array.isArray(value) &&
-		value.length === TABLE_DIGEST_BUCKET_COUNT &&
-		value.every((digest) => typeof digest === "string" && BUCKET_DIGEST_PATTERN.test(digest))
-	);
+	if (!Array.isArray(value) || value.length !== TABLE_DIGEST_BUCKET_COUNT) return false;
+	for (const digest of value) {
+		if (typeof digest !== "string" || !BUCKET_DIGEST_PATTERN.test(digest)) return false;
+	}
+	return true;
 }
 
 /** True for a well-formed bucket summary (`bt1:<sha256 hex>`). */

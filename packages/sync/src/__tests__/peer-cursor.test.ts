@@ -154,19 +154,19 @@ describe("peer-cursor", () => {
 			expect(minHlc).toBe(HLC_ZERO);
 		});
 
-		it("returns minimum last_received across all peers", () => {
+		it("returns minimum last_confirmed across all peers", () => {
 			db.run(
-				`INSERT INTO sync_state (peer_site_id, last_received)
+				`INSERT INTO sync_state (peer_site_id, last_confirmed)
 				VALUES (?, ?)`,
 				["peer-1", "2026-04-10T10:00:00.000Z_0000_0010"],
 			);
 			db.run(
-				`INSERT INTO sync_state (peer_site_id, last_received)
+				`INSERT INTO sync_state (peer_site_id, last_confirmed)
 				VALUES (?, ?)`,
 				["peer-2", "2026-04-10T09:00:00.000Z_0000_0005"],
 			);
 			db.run(
-				`INSERT INTO sync_state (peer_site_id, last_received)
+				`INSERT INTO sync_state (peer_site_id, last_confirmed)
 				VALUES (?, ?)`,
 				["peer-3", "2026-04-10T11:00:00.000Z_0000_0015"],
 			);
@@ -177,12 +177,12 @@ describe("peer-cursor", () => {
 
 		it("returns minimum even with HLC_ZERO values", () => {
 			db.run(
-				`INSERT INTO sync_state (peer_site_id, last_received)
+				`INSERT INTO sync_state (peer_site_id, last_confirmed)
 				VALUES (?, ?)`,
 				["peer-4", HLC_ZERO],
 			);
 			db.run(
-				`INSERT INTO sync_state (peer_site_id, last_received)
+				`INSERT INTO sync_state (peer_site_id, last_confirmed)
 				VALUES (?, ?)`,
 				["peer-5", "2026-04-10T10:00:00.000Z_0000_0010"],
 			);
@@ -193,6 +193,13 @@ describe("peer-cursor", () => {
 	});
 
 	describe("getConfirmedSyncWatermark", () => {
+		it("does not move backwards on a stale acknowledgement", () => {
+			const later = "2026-04-10T10:00:00.000Z_0002_peer";
+			const earlier = "2026-04-10T10:00:00.000Z_0001_peer";
+			updatePeerCursor(db, "peer", { last_confirmed: later });
+			updatePeerCursor(db, "peer", { last_confirmed: earlier });
+			expect(getConfirmedSyncWatermark(db, "peer")).toBe(later);
+		});
 		it("returns HLC_ZERO when the peer has never acked (cold start)", () => {
 			expect(getConfirmedSyncWatermark(db, "never-seen")).toBe(HLC_ZERO);
 		});

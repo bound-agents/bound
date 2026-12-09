@@ -105,6 +105,14 @@ describe("ClusterFs", () => {
 
 		expect(change?.sizeBytes).toBe(5);
 	});
+
+	test("snapshots distinguish different bytes that both decode to U+FFFD", async () => {
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await fs.writeFile("/home/user/0", Uint8Array.of(0xfe));
+		const before = await snapshotWorkspace(fs);
+		await fs.writeFile("/home/user/0", Uint8Array.of(0xff));
+		expect(await snapshotWorkspace(fs)).not.toEqual(before);
+	});
 });
 
 describe("getInMemoryPaths", () => {
@@ -505,11 +513,11 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		return createClusterFs({ hostName: "localhost", syncEnabled: false, db, siteId: "test-site" });
 	}
 
-	/** Count readFile calls that reach the MountableFs (the snapshot's only read path). */
+	/** Count raw reads that reach the MountableFs (the snapshot's only read path). */
 	function countReads(result: ReturnType<typeof makeResult>): { count: number } {
 		const counter = { count: 0 };
-		const original = result.fs.readFile.bind(result.fs);
-		result.fs.readFile = async (...args: Parameters<typeof original>) => {
+		const original = result.fs.readFileBuffer.bind(result.fs);
+		result.fs.readFileBuffer = async (...args: Parameters<typeof original>) => {
 			counter.count++;
 			return original(...args);
 		};
@@ -716,9 +724,9 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		const result = makeResult();
 		await result.fs.writeFile("/home/user/a.txt", "a");
 		await result.fs.writeFile("/home/user/b.txt", "b");
-		const original = result.fs.readFile.bind(result.fs);
+		const original = result.fs.readFileBuffer.bind(result.fs);
 		let injected = false;
-		result.fs.readFile = async (...args: Parameters<typeof original>) => {
+		result.fs.readFileBuffer = async (...args: Parameters<typeof original>) => {
 			if (!injected) {
 				injected = true;
 				await result.fs.writeFile("/home/user/b.txt", "raced");

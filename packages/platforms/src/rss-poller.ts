@@ -36,7 +36,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api";
  * `platform_leader:rss` (see packages/cli/src/commands/start/server.ts).
  * Dedup state (`rss_feeds.seen_guids`) lives on the synced row, so a
  * failed-over leader resumes without re-delivering the backlog; the
- * per-delivery `idempotency_key` (`rss-<name>-<guid>`) is a second,
+ * per-delivery `idempotency_key` is a second,
  * local-only fence while the inbox row is alive.
  */
 
@@ -86,14 +86,27 @@ const rssDeliveryCounter = counter("bound.platform.rss.deliveries", {
 });
 
 function decodeEntities(text: string): string {
-	return text
-		.replace(/&lt;/g, "<")
-		.replace(/&gt;/g, ">")
-		.replace(/&quot;/g, '"')
-		.replace(/&apos;/g, "'")
-		.replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
-		.replace(/&#x([0-9a-fA-F]+);/g, (_, code) => String.fromCodePoint(Number.parseInt(code, 16)))
-		.replace(/&amp;/g, "&");
+	return text.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (entity, token: string) => {
+		switch (token) {
+			case "lt":
+				return "<";
+			case "gt":
+				return ">";
+			case "quot":
+				return '"';
+			case "apos":
+				return "'";
+			case "amp":
+				return "&";
+		}
+		const code = token.startsWith("#x")
+			? Number.parseInt(token.slice(2), 16)
+			: Number(token.slice(1));
+		// Invalid numeric references should not make a lenient feed parser throw.
+		return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+			? String.fromCodePoint(code)
+			: entity;
+	});
 }
 
 /** Extract the text content of the FIRST occurrence of `tag` within `xml`. */
@@ -101,22 +114,29 @@ function firstTagText(xml: string, tag: string): string | null {
 	// <tag ...>content</tag> — non-greedy, tolerant of attributes and CDATA.
 	const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"));
 	if (!m) return null;
-	let text = m[1].trim();
+	const text = m[1].trim();
 	const cdata = text.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
-	if (cdata) text = cdata[1].trim();
+	if (cdata) return cdata[1].replace(/<[^>]+>/g, "").trim() || null;
 	return decodeEntities(text.replace(/<[^>]+>/g, "").trim()) || null;
 }
 
 /** Atom `<link href="..."/>` — prefer rel="alternate", fall back to first href. */
 function atomLinkHref(xml: string): string | null {
-	const alternate = xml.match(
-		/<link[^>]*rel=["']alternate["'][^>]*href=["']([^"']+)["'][^>]*\/?>/i,
-	);
-	if (alternate) return decodeEntities(alternate[1]);
-	const reversed = xml.match(/<link[^>]*href=["']([^"']+)["'][^>]*rel=["']alternate["'][^>]*\/?>/i);
-	if (reversed) return decodeEntities(reversed[1]);
-	const any = xml.match(/<link[^>]*href=["']([^"']+)["'][^>]*\/?>/i);
-	return any ? decodeEntities(any[1]) : null;
+	let first: string | null = null;
+	for (const [, attrs] of xml.matchAll(/<link\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+		let href: string | null = null;
+		let rel: string | undefined;
+		for (const [, name, doubleQuoted, singleQuoted] of attrs.matchAll(
+			/\s([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g,
+		)) {
+			const value = decodeEntities(doubleQuoted ?? singleQuoted);
+			if (name === "href") href = value || null;
+			if (name === "rel") rel = value;
+		}
+		if (href && rel === "alternate") return href;
+		first ??= href;
+	}
+	return first;
 }
 
 function capSummary(text: string | null): string | null {
@@ -156,12 +176,9 @@ export function parseFeed(xml: string): RssItem[] {
 				? (firstTagText(body, "summary") ?? firstTagText(body, "content"))
 				: firstTagText(body, "description"),
 		);
-		const guid = isAtom
-			? (firstTagText(body, "id") ?? link ?? `${title ?? ""}|${published ?? ""}`)
-			: (firstTagText(body, "guid") ?? link ?? `${title ?? ""}|${published ?? ""}`);
-
-		// A block with no usable identity at all is noise, not an item.
-		if (!guid || guid === "|") continue;
+		const explicitId = firstTagText(body, isAtom ? "id" : "guid");
+		if (explicitId === null && link === null && title === null && published === null) continue;
+		const guid = explicitId ?? link ?? `${title ?? ""}|${published ?? ""}`;
 
 		items.push({ guid, title, link, published, summary });
 	}
@@ -378,6 +395,7 @@ export class RssPoller {
 	 * leader simply re-fetches once and the seen_guids cursor absorbs it. */
 	private runtime = new Map<string, FeedRuntimeState>();
 	private tickInFlight = false;
+	private generation = 0;
 
 	constructor(private readonly deps: RssPollerDeps) {}
 
@@ -392,6 +410,7 @@ export class RssPoller {
 
 	/** PlatformLeaderElection connector-shape adapter: called on leadership loss/shutdown. */
 	async disconnect(): Promise<void> {
+		this.generation++;
 		if (this.timer) {
 			clearInterval(this.timer);
 			this.timer = null;
@@ -406,6 +425,7 @@ export class RssPoller {
 		// the interval, skip the overlap rather than stacking fetches.
 		if (this.tickInFlight) return;
 		this.tickInFlight = true;
+		const generation = this.generation;
 		try {
 			const nowMs = (this.deps.now ?? Date.now)();
 			const feeds = listActiveRssFeeds(this.deps.db);
@@ -417,17 +437,23 @@ export class RssPoller {
 			}
 
 			for (const feed of feeds) {
+				if (generation !== this.generation) return;
 				const intervalMs = Math.max(feed.poll_interval_seconds, MIN_POLL_INTERVAL_SECONDS) * 1000;
 				const state = this.runtime.get(feed.id);
 				if (state && nowMs - state.lastPolledMs < intervalMs) continue;
-				await this.pollFeed(feed, nowMs, intervalMs);
+				await this.pollFeed(feed, nowMs, intervalMs, generation);
 			}
 		} finally {
 			this.tickInFlight = false;
 		}
 	}
 
-	private async pollFeed(feed: RssFeed, nowMs: number, intervalMs: number): Promise<void> {
+	private async pollFeed(
+		feed: RssFeed,
+		nowMs: number,
+		intervalMs: number,
+		generation: number,
+	): Promise<void> {
 		const span = trace.getTracer("bound.platforms").startSpan("rss.poll");
 		const startedAt = performance.now();
 		let outcome = "error";
@@ -441,6 +467,8 @@ export class RssPoller {
 			this.runtime.set(feed.id, state);
 
 			let body: string;
+			let nextEtag: string | null;
+			let nextLastModified: string | null;
 			try {
 				const headers: Record<string, string> = {
 					accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
@@ -497,9 +525,11 @@ export class RssPoller {
 					return;
 				}
 
-				state.etag = resp.headers.get("etag");
-				state.lastModified = resp.headers.get("last-modified");
 				body = await readResponseBody(resp);
+				if (generation !== this.generation) return;
+				// Do not publish validators before the body and cursor commit succeed.
+				nextEtag = resp.headers.get("etag");
+				nextLastModified = resp.headers.get("last-modified");
 			} catch (error) {
 				// Transient network failure — retry sooner than a long cadence (see
 				// scheduleRetry). Observed in production: a 4h-cadence feed's first
@@ -581,7 +611,19 @@ export class RssPoller {
 				if (!isFirstPoll) {
 					for (const item of fresh) {
 						const id = randomUUID();
-						const idempotencyKey = `rss-${feed.name}-${item.guid}`;
+						const idempotencyKey = `rss:${JSON.stringify([feed.name, item.guid])}`;
+						// Honor the old local fence only when it belongs to this exact
+						// delivery; distinct name/GUID pairs could share that old key.
+						if (
+							this.deps.db
+								.query(
+									`SELECT 1 FROM durable_work
+							WHERE kind = 'rss_intake' AND idempotency_key = ?
+							AND ref_id = ? AND json_extract(payload, '$.guid') = ?`,
+								)
+								.get(`rss-${feed.name}-${item.guid}`, feed.thread_id, item.guid)
+						)
+							continue;
 						const payload = JSON.stringify({ feed: feed.name, url: feed.url, ...item });
 						const receivedAt = new Date(nowMs).toISOString();
 						const expiresAt = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -618,6 +660,8 @@ export class RssPoller {
 				}
 			});
 			persistTransaction();
+			state.etag = nextEtag;
+			state.lastModified = nextLastModified;
 			// Post-commit: now that the poll transaction (durable inserts PLUS the
 			// seen_guids cursor advance) has committed, it is safe to fire
 			// durable_work:written for the rows that became durable — the spool drain

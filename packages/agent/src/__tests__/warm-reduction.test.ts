@@ -132,7 +132,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 
 	it("carried messages are never re-substituted or mutated, and charge the request-wide image budget", () => {
 		const db = freshDb();
-		const bigInline = "B".repeat(4 * 1024 * 1024);
+		const bigInline = "B".repeat(2 * 1024 * 1024 - 512);
 		const carried: LLMMessage[] = [
 			{
 				role: "user",
@@ -162,8 +162,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 		]);
 		const { messages } = substituteWarmDelta({ delta, carried, targetCapabilities: VISION, db });
 		expect(JSON.stringify(carried)).toBe(snapshot);
-		// Newest delta image is always admitted; the older one no longer fits
-		// once the carried 8 MiB is charged.
+		// The newest delta image fits exactly; the older one no longer fits.
 		expect(JSON.stringify(messages[1].content)).toContain('"type":"image"');
 		expect(JSON.stringify(messages[0].content)).toContain(
 			"Image omitted to stay within request size limit",

@@ -70,7 +70,9 @@ export function computeLineHash(line: string): string {
 		h ^= stripped.charCodeAt(i);
 		h = Math.imul(h, 0x01000193);
 	}
-	return (h >>> 0).toString(16).padStart(8, "0").slice(0, 4);
+	const hash = (h >>> 0).toString(16).padStart(8, "0").slice(0, 4);
+	// Keep the visible blank-line anchor out of the nonblank hash space.
+	return hash === EMPTY_LINE_HASH ? "0001" : hash;
 }
 
 /** Split file content into lines, treating a trailing newline as a terminator
@@ -116,7 +118,7 @@ export function parseAnchor(anchor: string): HashlineAnchor | null {
 	if (!isValidHash(hashPart)) return null;
 
 	const line = Number.parseInt(linePart, 10);
-	if (line < 1) return null;
+	if (!Number.isSafeInteger(line) || line < 1) return null;
 	return { line, hash: hashPart };
 }
 
@@ -241,5 +243,12 @@ export function applyHashlineEdits(
 	}
 
 	const joined = out.join("\n");
-	return { ok: true, content: hadTrailingNewline ? `${joined}\n` : joined, regions };
+	// No terminator belongs to a zero-line file. Conversely, an empty final
+	// logical line needs a terminator so splitLines can distinguish it from EOF.
+	const terminate = out.length > 0 && (hadTrailingNewline || out.at(-1) === "");
+	return {
+		ok: true,
+		content: terminate ? `${joined}\n` : joined,
+		regions,
+	};
 }

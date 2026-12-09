@@ -1,12 +1,7 @@
 import type { YardExecutionEvent } from "@bound/shared";
 
-function isTerminalRoot(event: YardExecutionEvent): boolean {
-	return (
-		event.node.kind === "run" &&
-		event.node_id === event.run_id &&
-		event.parent_id === null &&
-		event.phase !== "started"
-	);
+function isRoot(event: YardExecutionEvent): boolean {
+	return event.node.kind === "run" && event.node_id === event.run_id && event.parent_id === null;
 }
 
 /**
@@ -18,14 +13,19 @@ export class YardExecutionCache {
 	private readonly traces = new Map<string, Map<number, YardExecutionEvent>>();
 
 	add(event: YardExecutionEvent): void {
-		if (isTerminalRoot(event)) {
+		if (isRoot(event) && event.phase !== "started") {
 			this.traces.delete(event.trace_id);
 			return;
 		}
-		const trace = this.traces.get(event.trace_id) ?? new Map<number, YardExecutionEvent>();
-		const existing = trace.get(event.seq);
-		if (!existing) trace.set(event.seq, event);
-		this.traces.set(event.trace_id, trace);
+		let trace = this.traces.get(event.trace_id);
+		if (!trace) {
+			// The local producer starts each trace with its root. A descendant
+			// still unwinding after termination must not recreate the trace.
+			if (!isRoot(event)) return;
+			trace = new Map<number, YardExecutionEvent>();
+			this.traces.set(event.trace_id, trace);
+		}
+		if (!trace.has(event.seq)) trace.set(event.seq, event);
 	}
 
 	forThread(threadId: string): YardExecutionEvent[] {

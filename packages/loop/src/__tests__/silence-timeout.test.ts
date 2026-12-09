@@ -108,6 +108,39 @@ describe("withSilenceTimeout", () => {
 		expect(source.wasReturned()).toBe(true);
 	});
 
+	it("reports the deadline even when the stalled iterator cannot finish return()", async () => {
+		let returned = 0;
+		const never = new Promise<IteratorResult<string>>(() => {});
+		const iterable: AsyncIterable<string> = {
+			[Symbol.asyncIterator]: () => ({
+				next: () => never,
+				return: () => {
+					returned++;
+					return never;
+				},
+			}),
+		};
+		const stream = withSilenceTimeout(iterable, 1);
+		let watchdog: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const settled = Promise.race([
+				stream.next(),
+				new Promise<never>((_, reject) => {
+					watchdog = setTimeout(() => reject(new Error("cleanup blocked the deadline")), 250);
+				}),
+			]);
+			const error = await settled.then(
+				() => null,
+				(err: unknown) => err,
+			);
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).message).toContain("LLM silence timeout");
+			expect(returned).toBe(1);
+		} finally {
+			clearTimeout(watchdog);
+		}
+	});
+
 	it("invokes the heartbeat callback while waiting for the next chunk", async () => {
 		const source = controllableSource<string>();
 		let beats = 0;

@@ -307,9 +307,9 @@ function parseCronField(field: string, min: number, max: number): Set<number> {
 	}
 
 	if (field.includes("/")) {
-		const [range, step] = field.split("/");
-		if (!/^-?\d+$/.test(step)) {
-			throw new Error(`Invalid step value: ${step}`);
+		const [range, step, extra] = field.split("/");
+		if (extra !== undefined || !/^-?\d+$/.test(step)) {
+			throw new Error(`Invalid step in cron field: ${field}`);
 		}
 		const stepNum = Number(step);
 		if (stepNum <= 0) {
@@ -466,6 +466,21 @@ export function verifyLeaseStillHeld(
 	return { held: true };
 }
 
+// Only '*' has special meaning. Match literal segments without backtracking.
+function hostMatchesGlob(host: string, pattern: string): boolean {
+	const [prefix, ...segments] = pattern.split("*");
+	const suffix = segments.pop() ?? "";
+	if (!host.startsWith(prefix) || !host.endsWith(suffix)) return false;
+	const end = host.length - suffix.length;
+	let offset = prefix.length;
+	for (const segment of segments) {
+		const match = host.indexOf(segment, offset);
+		if (match === -1) return false;
+		offset = match + segment.length;
+	}
+	return offset <= end;
+}
+
 export function canRunHere(db: Database, task: Task, hostName: string, siteId: string): boolean {
 	// Check dependency satisfaction
 	if (!isDependencySatisfied(db, task)) {
@@ -481,19 +496,10 @@ export function canRunHere(db: Database, task: Task, hostName: string, siteId: s
 				if (requires.host !== undefined) {
 					const hostReq = requires.host;
 					if (typeof hostReq === "string") {
-						// Simple string match or glob pattern
-						if (hostReq.includes("*")) {
-							// Convert glob to regex: * becomes .*
-							const pattern = new RegExp(`^${hostReq.replace(/\*/g, ".*")}$`);
-							if (!pattern.test(hostName)) {
-								return false;
-							}
-						} else {
-							// Exact match
-							if (hostReq !== hostName) {
-								return false;
-							}
-						}
+						const matches = hostReq.includes("*")
+							? hostMatchesGlob(hostName, hostReq)
+							: hostName === hostReq;
+						if (!matches) return false;
 					} else if (Array.isArray(hostReq)) {
 						// Array of hosts — match if hostName is in the array
 						if (!hostReq.includes(hostName)) {

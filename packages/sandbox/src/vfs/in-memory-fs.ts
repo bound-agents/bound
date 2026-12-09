@@ -230,11 +230,14 @@ export class InMemoryFs implements IFileSystem {
 		assertValidPath(dest, "rename");
 		const from = this.resolve(src, false, "rename");
 		const to = this.resolve(dest, false, "rename");
-		if (from === to) return;
 		const node = this.nodes.get(from);
 		if (!node) throw fsError("ENOENT", "no such file or directory", "rename", src);
+		if (from === to) return;
 		if (from === "/") throw fsError("EBUSY", "resource busy", "rename", src);
-		if (node.kind === "directory" && isSameOrDescendant(from, to)) {
+		if (isSameOrDescendant(from, to)) {
+			if (node.kind !== "directory") {
+				throw fsError("ENOTDIR", "not a directory", "rename", dest);
+			}
 			throw fsError("EINVAL", `cannot move into itself, '${dest}'`, "rename", src);
 		}
 		this.clearDestination(to, node, dest, "rename");

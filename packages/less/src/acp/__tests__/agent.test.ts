@@ -396,6 +396,27 @@ describe("BoundAcpAgent.loadSession", () => {
 		expect(kinds).toEqual(["user_message_chunk", "agent_message_chunk"]);
 	});
 
+	it("replays an interrupted call as failed when an earlier round reused its id", async () => {
+		const mock = mockBoundClient();
+		const content = '[{"type":"tool_use","id":"0","name":"read","input":{}}]';
+		mock.setMessages([
+			msg("1", "tool_call", content),
+			{ ...msg("2", "tool_result", "done"), tool_name: "0" },
+			msg("3", "tool_call", content),
+		]);
+		const { agentProxy, recording } = makeAcpHarness(mock);
+		await agentProxy.initialize({ protocolVersion: PROTOCOL_VERSION });
+		if (!agentProxy.loadSession) throw new Error("loadSession not implemented");
+		await agentProxy.loadSession({ sessionId: "existing-thread", cwd: "/work", mcpServers: [] });
+		const calls = recording.notifications.flatMap(({ update }) =>
+			update.sessionUpdate === "tool_call" ? [[update.toolCallId, update.status]] : [],
+		);
+		expect(calls).toEqual([
+			["0-r1", "completed"],
+			["0-r2", "failed"],
+		]);
+	});
+
 	it("adopts the thread's most recently-used model as the session model", async () => {
 		const mock = mockBoundClient();
 		mock.setMessages([

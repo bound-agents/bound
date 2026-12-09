@@ -1,10 +1,10 @@
 import Database from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
-import { applySchema } from "@bound/core";
+import { applySchema, findFileByPathActive, insertRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 
-import { createClusterFs, snapshotWorkspace } from "../cluster-fs";
+import { createClusterFs, hydrateWorkspace, snapshotWorkspace } from "../cluster-fs";
 import { persistWorkspaceChanges } from "../fs-persist";
 
 describe("Filesystem Persistence with OCC", () => {
@@ -204,5 +204,140 @@ describe("Filesystem Persistence with OCC", () => {
 			expect(result.value.conflicts).toBeGreaterThan(0);
 			expect(result.value.conflictPaths).toContain("/home/user/contested.txt");
 		}
+	});
+
+	test("OCC compares hydrated bytes to decoded DB bytes and persists binary edits losslessly", async () => {
+		const path = "/home/user/0";
+		const old = "2000-01-01T00:00:00.000Z";
+		insertRow(
+			db,
+			"files",
+			{
+				id: path,
+				path,
+				content: "/g==",
+				is_binary: 1,
+				size_bytes: 1,
+				created_at: old,
+				modified_at: old,
+			},
+			"test-site",
+		);
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await hydrateWorkspace(fs, db);
+		const before = await snapshotWorkspace(fs);
+		await fs.writeFile(path, Uint8Array.of(0xff));
+		expect(
+			await persistWorkspaceChanges(
+				db,
+				"test-site",
+				before,
+				await snapshotWorkspace(fs),
+				eventBus,
+				{ maxFileSizeBytes: 1 },
+				fs,
+			),
+		).toEqual({ ok: true, value: { changes: 1, conflicts: 0, conflictPaths: [] } });
+		expect(findFileByPathActive(db, path)).toMatchObject({
+			is_binary: 1,
+			content: "/w==",
+			size_bytes: 1,
+		});
+	});
+
+	test("deletion addresses an uploaded file by its row ID", async () => {
+		const path = "/home/user/0";
+		const old = "2000-01-01T00:00:00.000Z";
+		insertRow(
+			db,
+			"files",
+			{ id: "upload-id", path, content: "x", size_bytes: 1, created_at: old, modified_at: old },
+			"test-site",
+		);
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await hydrateWorkspace(fs, db);
+		const before = await snapshotWorkspace(fs);
+		await fs.rm(path);
+		expect(await persistWorkspaceChanges(db, "test-site", before, new Map(), eventBus)).toEqual({
+			ok: true,
+			value: { changes: 1, conflicts: 0, conflictPaths: [] },
+		});
+		expect(findFileByPathActive(db, path)).toBeNull();
+	});
+
+	test("recreating a persisted path makes its tombstoned row visible again", async () => {
+		const path = "/home/user/0";
+		const old = "2000-01-01T00:00:00.000Z";
+		insertRow(
+			db,
+			"files",
+			{
+				id: path,
+				path,
+				content: "x",
+				size_bytes: 1,
+				deleted: 1,
+				created_at: old,
+				modified_at: old,
+			},
+			"test-site",
+		);
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await fs.writeFile(path, "y");
+		await persistWorkspaceChanges(
+			db,
+			"test-site",
+			new Map(),
+			await snapshotWorkspace(fs),
+			eventBus,
+			undefined,
+			fs,
+		);
+		expect(findFileByPathActive(db, path)?.content).toBe("y");
+	});
+
+	test("a concurrently created path with a newer timestamp wins", async () => {
+		const path = "/home/user/0";
+		const future = "2099-01-01T00:00:00.000Z";
+		insertRow(
+			db,
+			"files",
+			{ id: path, path, content: "remote", size_bytes: 6, created_at: future, modified_at: future },
+			"test-site",
+		);
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await fs.writeFile(path, "local");
+		expect(
+			await persistWorkspaceChanges(
+				db,
+				"test-site",
+				new Map(),
+				await snapshotWorkspace(fs),
+				eventBus,
+				undefined,
+				fs,
+			),
+		).toEqual({
+			ok: true,
+			value: { changes: 0, conflicts: 1, conflictPaths: [path] },
+		});
+		expect(findFileByPathActive(db, path)?.content).toBe("remote");
+	});
+
+	test("deleting a path with no backing row emits no change event", async () => {
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await fs.writeFile("/home/user/0", "x");
+		let events = 0;
+		eventBus.on("file:changed", () => {
+			events++;
+		});
+		await persistWorkspaceChanges(
+			db,
+			"test-site",
+			await snapshotWorkspace(fs),
+			new Map(),
+			eventBus,
+		);
+		expect(events).toBe(0);
 	});
 });

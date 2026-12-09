@@ -113,12 +113,12 @@ describe("pruning", () => {
 				).run(hlc, "semantic_memory", `row-${i}`, "site-a", "2026-03-22T10:00:00Z", "{}");
 			}
 
-			// Set up peer cursors showing confirmation through HLC 5
-			db.query("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)").run(
+			// Set up peer acknowledgements through HLC 5
+			db.query("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)").run(
 				"peer-1",
 				"2026-03-22T10:00:00.000Z_0005_site-a",
 			);
-			db.query("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)").run(
+			db.query("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)").run(
 				"peer-2",
 				"2026-03-22T10:00:00.000Z_000a_site-a",
 			);
@@ -147,9 +147,28 @@ describe("pruning", () => {
 			]);
 		});
 
+		it("retains a local entry when the peer has sent newer changes but never acknowledged it", () => {
+			const ownHlc = "2026-03-22T10:00:00.000Z_0001_site-a";
+			const inboundHlc = "2026-03-22T10:00:00.000Z_0002_site-b";
+			db.run("INSERT INTO change_log VALUES (?, ?, ?, ?, ?, ?)", [
+				ownHlc,
+				"semantic_memory",
+				"row-1",
+				"site-a",
+				"2026-03-22T10:00:00Z",
+				"{}",
+			]);
+			db.run("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)", [
+				"site-b",
+				inboundHlc,
+			]);
+			expect(pruneChangeLog(db, "multi-host")).toEqual({ deleted: 0 });
+			expect(db.query("SELECT hlc FROM change_log").values()).toEqual([[ownHlc]]);
+		});
+
 		it("returns 0 deleted when no events to prune in multi-host", () => {
 			// Set up peer cursors at HLC_ZERO
-			db.query("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)").run(
+			db.query("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)").run(
 				"peer-1",
 				HLC_ZERO,
 			);
@@ -169,7 +188,7 @@ describe("pruning", () => {
 			}
 
 			// Set up peer confirming through HLC 3
-			db.query("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)").run(
+			db.query("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)").run(
 				"peer-1",
 				"2026-03-22T10:00:00.000Z_0003_site-a",
 			);
@@ -212,7 +231,7 @@ describe("pruning", () => {
 			}
 
 			// Set up peer confirming all events
-			db.query("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)").run(
+			db.query("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)").run(
 				"peer-1",
 				"2026-03-22T10:00:00.000Z_ffff_site-a",
 			);

@@ -22,6 +22,7 @@ export {
 	type ConfigSectionLoad,
 	type ConfigSectionSource,
 	collectConfigWarnings,
+	configModuleAsExpression,
 	loadConfigSection,
 	loadConfigWithPrecedence,
 	loadModelBackendsConfig,

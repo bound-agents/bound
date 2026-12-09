@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectConfigWarnings, loadConfigWithPrecedence } from "@bound/core";
-import { modelBackendsSchema, unifiedConfigSchema } from "@bound/shared";
+import { modelBackendsSchema, networkSchema, unifiedConfigSchema } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { buildConsolidatedConfig, runConfigConsolidate } from "../config-consolidate";
 
@@ -123,4 +123,76 @@ export default { backends: [{ ...${JSON.stringify(backend)}, price(turn) { retur
 		write("config.js", "export default {};");
 		expect(() => buildConsolidatedConfig(dir)).toThrow("config.js already exists");
 	});
+});
+
+it("preserves line breaks inside a legacy JavaScript template literal", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "consolidate-template-"));
+	try {
+		writeFileSync(join(dir, "network.js"), "export default { allowedUrlPrefixes: [`a\nb`] };");
+		await runConfigConsolidate({ configDir: dir, write: true }, { log: () => {} });
+		const network = await loadConfigWithPrecedence(dir, "network", networkSchema);
+		expect(network.ok && network.value.allowedUrlPrefixes).toEqual(["a\nb"]);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
+});
+
+it("loads and consolidates JS with an export example in a comment and a trailing comment", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "consolidate-comment-"));
+	try {
+		writeFileSync(join(dir, "network.js"), "// export default {}\nexport default {}; // tail");
+		await runConfigConsolidate({ configDir: dir, write: true }, { log: () => {} });
+		const network = await loadConfigWithPrecedence(dir, "network", networkSchema);
+		expect(network.ok && network.value.allowedUrlPrefixes).toEqual([]);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
+});
+
+it("refuses to erase an unknown section even when no recognized sections are kept", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "consolidate-unknown-"));
+	try {
+		const original = '{"typo":{}}';
+		writeFileSync(join(dir, "config.json"), original);
+		writeFileSync(join(dir, "network.json"), "{}");
+		await expect(
+			runConfigConsolidate({ configDir: dir, write: true, removeLegacy: true }, { log: () => {} }),
+		).rejects.toThrow('"typo"');
+		expect(readFileSync(join(dir, "config.json"), "utf8")).toBe(original);
+		expect(existsSync(join(dir, "network.json"))).toBe(true);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
+});
+
+it("does not drop an invalid own JSON key while embedding a section in JS", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "consolidate-json-key-"));
+	try {
+		writeFileSync(join(dir, "network.js"), "export default {};");
+		writeFileSync(join(dir, "sync.json"), '{"__proto__":0}');
+		await expect(
+			runConfigConsolidate({ configDir: dir, write: true }, { log: () => {} }),
+		).rejects.toThrow('"__proto__"');
+		expect(existsSync(join(dir, "config.js"))).toBe(false);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
+});
+
+it("embeds a JSON section in JS as a readable multi-line object", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "consolidate-json-readable-"));
+	try {
+		writeFileSync(join(dir, "network.js"), "export default {};");
+		writeFileSync(
+			join(dir, "sync.json"),
+			JSON.stringify({ hub: "https://hub.example", relay: { inference_timeout_ms: 1000 } }),
+		);
+		const { content } = buildConsolidatedConfig(dir);
+		expect(content).not.toContain("JSON.parse");
+		expect(content).toContain(
+			'\tsync: {\n\t\t"hub": "https://hub.example",\n\t\t"relay": {\n\t\t\t"inference_timeout_ms": 1000\n\t\t}\n\t},',
+		);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
 });

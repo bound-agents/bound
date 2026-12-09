@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { findLatestTurnCacheStateByThread } from "@bound/core";
 
 export type CacheState = "warm" | "cold";
 
@@ -21,24 +22,9 @@ export function predictCacheState(
 	ttlMs: number,
 	nowMs: number = Date.now(),
 ): CacheState {
-	type TurnRow = {
-		created_at: string;
-		tokens_cache_read: number | null;
-		tokens_cache_write: number | null;
-	};
-
-	let row: TurnRow | null = null;
-
+	let row: ReturnType<typeof findLatestTurnCacheStateByThread>;
 	try {
-		row = db
-			.query(
-				`SELECT created_at, tokens_cache_read, tokens_cache_write
-				 FROM turns
-				 WHERE thread_id = ?
-				 ORDER BY created_at DESC
-				 LIMIT 1`,
-			)
-			.get(threadId) as TurnRow | null;
+		row = findLatestTurnCacheStateByThread(db, threadId);
 	} catch {
 		// turns table may not exist (e.g., test environments without metrics schema)
 		return "cold";

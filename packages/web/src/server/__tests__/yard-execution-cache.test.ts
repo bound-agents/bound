@@ -69,6 +69,21 @@ describe("YardExecutionCache", () => {
 		expect(cache.forThread("thread-b").map((e) => e.trace_id)).toEqual(["trace-b"]);
 		expect(cache.forThread("thread-missing")).toEqual([]);
 	});
+	it("does not replay a late effect after its root failed", () => {
+		const cache = new YardExecutionCache();
+		cache.add(event());
+		cache.add(event({ phase: "failed", seq: 2 }));
+		cache.add(
+			event({
+				seq: 3,
+				phase: "failed",
+				node_id: "tool",
+				parent_id: "run-1",
+				node: { kind: "tool", name: "read" },
+			}),
+		);
+		expect(cache.forThread("thread-1")).toEqual([]);
+	});
 });
 
 describe("Yard execution websocket replay", () => {

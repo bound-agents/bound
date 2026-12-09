@@ -68,7 +68,7 @@ export function parseClusterEffortConfig(
 	defaultRaw: string | null | undefined,
 	modelEffortsRaw: string | null | undefined,
 ): ClusterEffortConfig {
-	const config: ClusterEffortConfig = { modelEfforts: {} };
+	const config: ClusterEffortConfig = { modelEfforts: Object.create(null) };
 	const parsedDefault = parseJson(defaultRaw);
 	if (isReasoningEffortLevel(parsedDefault)) config.defaultEffort = parsedDefault;
 	const parsedMap = parseJson(modelEffortsRaw);
@@ -110,7 +110,8 @@ export function resolveRequestedEffort(
 		return { effort: inputs.explicit, source: "explicit" };
 	}
 	const modelEffort =
-		inputs.logicalModel !== undefined
+		inputs.logicalModel !== undefined &&
+		Object.hasOwn(inputs.cluster.modelEfforts, inputs.logicalModel)
 			? inputs.cluster.modelEfforts[inputs.logicalModel]
 			: undefined;
 	if (modelEffort !== undefined) return { effort: modelEffort, source: "model" };

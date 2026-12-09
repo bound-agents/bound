@@ -100,4 +100,7 @@ describe("resolveModelRoleTarget", () => {
 	it("treats an empty-string target as absent", () => {
 		expect(resolveModelRoleTarget(roles, "empty")).toBeNull();
 	});
+	it("ignores inherited role targets", () => {
+		expect(resolveModelRoleTarget(Object.create({ default: "opus" }), "default")).toBeNull();
+	});
 });

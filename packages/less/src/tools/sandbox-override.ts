@@ -70,11 +70,8 @@ export function applySandboxOverride(
 	if (!override) return base;
 	if (override.mode === "off") return DISABLED_SANDBOX;
 	// `allow` keeps every other base field, including readPaths / env.
-	const merged = [...base.writablePaths];
-	for (const p of override.writablePaths) {
-		if (!merged.includes(p)) merged.push(p);
-	}
-	return { ...base, writablePaths: merged };
+	const writablePaths = [...new Set([...base.writablePaths, ...override.writablePaths])];
+	return { ...base, writablePaths };
 }
 
 /**

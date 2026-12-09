@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfigSection } from "@bound/core";
+import { configModuleAsExpression, loadConfigSection } from "@bound/core";
 import {
 	allowlistSchema,
 	keyringSchema,
@@ -65,17 +65,27 @@ export interface ConsolidatedConfig {
 
 const SECTIONS = Object.keys(UNIFIED_CONFIG_SECTIONS) as UnifiedConfigSection[];
 
-/** Rewrite a JS config module into an expression, the same way the loader evaluates it. */
-function moduleAsExpression(source: string): string {
-	const body = source.replace(/\bexport\s+default\s+/, "return (").replace(/;?\s*$/, ");");
-	return `(() => {\n${body}\n})()`;
-}
-
-function indent(text: string, prefix: string): string {
-	return text
-		.split("\n")
-		.map((line, index) => (index === 0 || line.length === 0 ? line : `${prefix}${line}`))
-		.join("\n");
+/**
+ * Serialize a JSON value as a readable, tab-indented JS literal. Object-literal
+ * `__proto__:` keys invoke the prototype setter instead of defining a data
+ * property, so that key is emitted in computed form (`["__proto__"]:`).
+ */
+function jsonAsJsLiteral(value: unknown, indent: string): string {
+	if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+	const inner = `${indent}\t`;
+	if (Array.isArray(value)) {
+		if (value.length === 0) return "[]";
+		const items = value.map((item) => `${inner}${jsonAsJsLiteral(item, inner)}`);
+		return `[\n${items.join(",\n")}\n${indent}]`;
+	}
+	const keys = Object.keys(value);
+	if (keys.length === 0) return "{}";
+	const entries = keys.map((key) => {
+		const name = key === "__proto__" ? `[${JSON.stringify(key)}]` : JSON.stringify(key);
+		const item = (value as Record<string, unknown>)[key];
+		return `${inner}${name}: ${jsonAsJsLiteral(item, inner)}`;
+	});
+	return `{\n${entries.join(",\n")}\n${indent}}`;
 }
 
 function readLegacySections(configDir: string, skip: ReadonlySet<string>): LegacySection[] {
@@ -129,8 +139,16 @@ export function buildConsolidatedConfig(configDir: string): ConsolidatedConfig {
 		if (existing === null || typeof existing !== "object" || Array.isArray(existing)) {
 			throw new Error("config.json must contain an object");
 		}
+		const unknown = Object.keys(existing).filter(
+			(section) => !Object.hasOwn(UNIFIED_CONFIG_SECTIONS, section),
+		);
+		if (unknown.length > 0) {
+			throw new Error(
+				`config.json: unrecognized top-level section(s): ${unknown.map((key) => JSON.stringify(key)).join(", ")}`,
+			);
+		}
 	}
-	const kept = SECTIONS.filter((section) => existing[section] !== undefined);
+	const kept = SECTIONS.filter((section) => Object.hasOwn(existing, section));
 	const legacy = readLegacySections(configDir, new Set(kept));
 	const shadowed = kept.flatMap((section) =>
 		[".js", ".json"]
@@ -146,7 +164,9 @@ export function buildConsolidatedConfig(configDir: string): ConsolidatedConfig {
 	if (!legacy.some((entry) => entry.js !== undefined)) {
 		const merged: Record<string, unknown> = {};
 		for (const section of SECTIONS) {
-			const value = existing[section] ?? bySection.get(section)?.json;
+			const value = Object.hasOwn(existing, section)
+				? existing[section]
+				: bySection.get(section)?.json;
 			if (value !== undefined) merged[section] = value;
 		}
 		return {
@@ -175,10 +195,11 @@ export function buildConsolidatedConfig(configDir: string): ConsolidatedConfig {
 		if (!entry) continue;
 		if (entry.js !== undefined) {
 			lines.push(`\t// --- from ${entry.filename} ---`);
-			lines.push(`\t${section}: ${indent(moduleAsExpression(entry.js), "\t")},`);
+			// Do not indent the module body: whitespace in template literals is data.
+			lines.push(`\t${section}: ${configModuleAsExpression(entry.js, entry.filename)},`);
 		} else {
 			lines.push(`\t// --- from ${entry.filename} ---`);
-			lines.push(`\t${section}: ${indent(JSON.stringify(entry.json, null, "\t"), "\t")},`);
+			lines.push(`\t${section}: ${jsonAsJsLiteral(entry.json, "\t")},`);
 		}
 	}
 	lines.push("};", "");

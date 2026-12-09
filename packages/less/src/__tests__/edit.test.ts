@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { computeLineHash } from "@bound/shared";
@@ -269,4 +269,39 @@ describe("boundless_edit (hashline)", () => {
 		expect(errorBlock.text).toContain("File not found");
 		expect(errorBlock.text).toContain("write");
 	});
+});
+
+it("deleting the sole terminated line leaves an empty file", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "edit-empty-"));
+	try {
+		const file = join(dir, "test.txt");
+		writeFileSync(file, "\n");
+		const result = await editTool(
+			{ file_path: file, edits: [{ start: "1:0000", end: "1:0000", content: "" }] },
+			new AbortController().signal,
+			dir,
+		);
+		expect(result.isError).toBeUndefined();
+		expect(readFileSync(file, "utf8")).toBe("");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("reports a fresh anchor for an empty replacement line at unterminated EOF", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "edit-blank-"));
+	try {
+		const file = join(dir, "test.txt");
+		writeFileSync(file, "x");
+		const a = anchor(1, "x");
+		const result = await editTool(
+			{ file_path: file, edits: [{ start: a, end: a, content: "x\n" }] },
+			new AbortController().signal,
+			dir,
+		);
+		expect(result.content[1].text).toContain("\n2:0000|");
+		expect(readFileSync(file, "utf8")).toBe("x\n\n");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

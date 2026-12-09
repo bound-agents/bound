@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	configModuleAsExpression,
 	loadConfigWithPrecedence,
 	resolveConfigSectionSource,
 	setInterruptBudget,
@@ -64,7 +65,7 @@ async function loadDynamicPriceFunctions(
 	try {
 		// Dynamic prices are evaluated afresh in the hardened pricing VM. Keep the
 		// complete module body there so callbacks retain config-module helpers.
-		const body = source.replace(/\bexport\s+default\s+/, "const config =");
+		const body = `const config = ${configModuleAsExpression(source, filename)};`;
 		// Walk every backend, enforcing the function policy (only `price` and
 		// `model_overrides[*].price` may be functions) and reporting, per backend,
 		// whether the top-level `price` is present and which `model_overrides` keys
@@ -154,14 +155,13 @@ export async function loadModelBackendsConfig(
 	configDir: string,
 ): Promise<LoadedModelBackendsConfig> {
 	const source = await resolveConfigSectionSource(configDir, "model_backends");
-	const jsSource =
-		source && source.filename.endsWith(".js")
-			? {
-					path: join(configDir, source.filename),
-					root: source.unified ? ("config.models" as const) : ("config" as const),
-					filename: source.filename,
-				}
-			: undefined;
+	const jsSource = source?.filename.endsWith(".js")
+		? {
+				path: join(configDir, source.filename),
+				root: source.unified ? ("config.models" as const) : ("config" as const),
+				filename: source.filename,
+			}
+		: undefined;
 	const readPrices = () =>
 		jsSource
 			? loadDynamicPriceFunctions(

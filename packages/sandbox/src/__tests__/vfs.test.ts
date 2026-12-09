@@ -215,6 +215,18 @@ describe("InMemoryFs", () => {
 		expect(await codeOf(fs.chmod("/nope", 0o600))).toBe("ENOENT");
 		expect(await codeOf(fs.utimes("/nope", new Date(), new Date()))).toBe("ENOENT");
 	});
+
+	test("renaming a missing path to itself still reports ENOENT", async () => {
+		const fs = new InMemoryFs();
+		expect(await codeOf(fs.mv("/0", "/0"))).toBe("ENOENT");
+	});
+
+	test("a file cannot move beneath itself", async () => {
+		const fs = new InMemoryFs();
+		await fs.writeFile("/0", "x");
+		expect(await codeOf(fs.mv("/0", "/0/1"))).toBe("ENOTDIR");
+		expect(await fs.readFile("/0")).toBe("x");
+	});
 });
 
 describe("MountableFs", () => {
@@ -452,5 +464,29 @@ describe("MountableFs", () => {
 		expect(await codeOf(fs.readdir("/f"))).toBe("ENOTDIR");
 		expect(await codeOf(fs.readFile("/a\0"))).toBe("EINVAL");
 		expect(await fs.exists("/a\0")).toBe(false);
+	});
+
+	test("rename refuses a mount point as the destination", async () => {
+		const { fs } = setup();
+		await fs.mkdir("/0");
+		expect(await codeOf(fs.mv("/0", "/home/user"))).toBe("EBUSY");
+		expect(await fs.exists("/0")).toBe(true);
+	});
+
+	test("cross-mount rename does not merge into a nonempty directory", async () => {
+		const { fs } = setup();
+		await fs.mkdir("/0");
+		await fs.writeFile("/home/user/0/1", "x");
+		expect(await codeOf(fs.mv("/0", "/home/user/0"))).toBe("ENOTEMPTY");
+		expect(await fs.exists("/0")).toBe(true);
+	});
+
+	test("cross-mount rename replaces a destination link, not its referent", async () => {
+		const { fs } = setup();
+		await fs.writeFile("/0", "source");
+		await fs.symlink("/0", "/home/user/1");
+		await fs.mv("/0", "/home/user/1");
+		expect(await fs.readFile("/home/user/1")).toBe("source");
+		expect((await fs.lstat("/home/user/1")).isFile).toBe(true);
 	});
 });

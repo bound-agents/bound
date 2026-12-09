@@ -465,6 +465,16 @@ describe("Change Log Producer", () => {
 	});
 
 	describe("updateRowIf (CAS)", () => {
+		it("matches a nullable column against null", () => {
+			const now = "2026-01-01T00:00:00.000Z";
+			insertRow(db, "users", userRow("u", "Before", now, { platform_ids: null }), siteId);
+			expect(
+				updateRowIf(db, "users", "u", { platform_ids: null }, { platform_ids: "{}" }, siteId),
+			).toBe(true);
+			expect(
+				updateRowIf(db, "users", "u", { platform_ids: null }, { platform_ids: "[]" }, siteId),
+			).toBe(false);
+		});
 		it("updates and writes change_log when precondition matches", () => {
 			const taskId = randomUUID();
 			const now = new Date().toISOString();

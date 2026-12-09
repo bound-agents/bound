@@ -12,8 +12,13 @@ interface DepartureTask {
 function isActiveOrUpcoming(t: DepartureTask, nowMs: number): boolean {
 	if (t.status === "completed" || t.status === "cancelled") return false;
 	if (t.status === "running" || t.status === "claimed") return true;
-	if (!t.next_run_at) return false;
-	return new Date(t.next_run_at).getTime() >= nowMs;
+	const next = Date.parse(t.next_run_at || "");
+	return Number.isFinite(next) && next >= nowMs;
+}
+
+function departureTimeRank(stamp: string | null): number {
+	const ms = stamp ? Date.parse(stamp) : NaN;
+	return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
 }
 
 export function rankDepartures(
@@ -29,10 +34,9 @@ export function rankDepartures(
 
 			if (aActive !== bActive) return aActive - bActive;
 
-			const aNext = a.next_run_at ? new Date(a.next_run_at).getTime() : Number.POSITIVE_INFINITY;
-			const bNext = b.next_run_at ? new Date(b.next_run_at).getTime() : Number.POSITIVE_INFINITY;
-
-			return aNext - bNext;
+			const aNext = departureTimeRank(a.next_run_at);
+			const bNext = departureTimeRank(b.next_run_at);
+			return aNext === bNext ? 0 : aNext - bNext;
 		})
 		.slice(0, limit);
 }

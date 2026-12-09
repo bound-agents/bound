@@ -26,7 +26,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
  * v1 does not take a schema version. The `@microsoft/mxc-sdk/v1` entrypoint
@@ -974,7 +974,7 @@ function resolveThroughExisting(absPath: string): string {
 function isWithin(target: string, root: string): boolean {
 	if (target === root) return true;
 	const rel = relative(root, target);
-	return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+	return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /** Result of a {@link checkWritePath} validation against the writable set. */

@@ -456,13 +456,26 @@ function resolveModelRoute(
 		};
 	}
 
-	// Synced routing preferences (§5.2/§6.2): the per-model route_order ranks
-	// candidates, and drained routes are excluded from EVERY normal candidate
-	// list and half-open trial — not just the sticky pool (R-RT6/R-RT8/R-RT14).
-	// Load both once so the sticky-pool builder, the local short-circuit, and
-	// the remote finder all honor the same operator preferences.
-	const routeOrder = loadRouteOrder(db, effectiveModelId);
+	// Routing preferences are keyed by the logical model, even when the hint
+	// names a registered local backend literally.
+	const routeOrder = loadRouteOrder(
+		db,
+		modelRouter.tryGetBackend(effectiveModelId)
+			? modelRouter.getLogicalModel(effectiveModelId)
+			: effectiveModelId,
+	);
 	const drainedRouteIds = loadDrainedRouteIds(db);
+	const rank = (id: string | null | undefined) => {
+		const index = id == null ? -1 : (routeOrder?.indexOf(id) ?? -1);
+		return index < 0 ? Number.POSITIVE_INFINITY : index;
+	};
+	let remoteResult: ReturnType<typeof findEligibleHostsByModel> | undefined;
+	const findRemote = () =>
+		(remoteResult ??= findEligibleHostsByModel(db, effectiveModelId, localSiteId, requirements, {
+			routeOrder,
+			drainedRouteIds,
+			normalizeKey: normalizeModelKey,
+		}));
 
 	// disables failover/substitution. Resolve it directly to that route (local
 	// backend whose RouteId matches, else the remote host advertising it). The
@@ -499,6 +512,43 @@ function resolveModelRoute(
 	// Every subsequent local lookup keys off this resolved id.
 	const primaryLocalModelId =
 		modelRouter.resolveLocalBackendIdForHint(effectiveModelId) ?? effectiveModelId;
+	const eligibleLocalSiblings = modelRouter
+		.listLocalBackendIdsForHint(effectiveModelId)
+		.filter((id) => {
+			if (id === primaryLocalModelId || !modelRouter.isHealthyForSticky(id)) return false;
+			const routeId = modelRouter.getRouteId(id);
+			const caps = modelRouter.getEffectiveCapabilities(id);
+			return (
+				!(routeId && drainedRouteIds.has(routeId)) &&
+				!!caps?.max_context &&
+				(!requirements || getUnmetCapabilities(caps, requirements).length === 0)
+			);
+		})
+		.sort((a, b) => {
+			const aRoute = modelRouter.getRouteId(a);
+			const bRoute = modelRouter.getRouteId(b);
+			const aRank = rank(aRoute);
+			const bRank = rank(bRoute);
+			const aKey = aRoute ?? a;
+			const bKey = bRoute ?? b;
+			return (aRank === bRank ? 0 : aRank - bRank) || (aKey < bKey ? -1 : aKey > bKey ? 1 : 0);
+		});
+	const primaryRouteId = modelRouter.getRouteId(primaryLocalModelId);
+	const primaryCaps = modelRouter.getEffectiveCapabilities(primaryLocalModelId);
+	const healthyAlternative = eligibleLocalSiblings[0];
+	const preferAlternative =
+		healthyAlternative !== undefined &&
+		(!modelRouter.tryGetBackend(primaryLocalModelId) ||
+			modelRouter.isRateLimited(primaryLocalModelId) ||
+			(primaryRouteId !== null && drainedRouteIds.has(primaryRouteId)) ||
+			!primaryCaps?.max_context ||
+			(requirements && getUnmetCapabilities(primaryCaps, requirements).length > 0) ||
+			rank(modelRouter.getRouteId(healthyAlternative)) < rank(primaryRouteId) ||
+			(effectiveModelId !== primaryLocalModelId &&
+				modelRouter.isHealthyForSticky(primaryLocalModelId) &&
+				rank(modelRouter.getRouteId(healthyAlternative)) === rank(primaryRouteId) &&
+				(modelRouter.getRouteId(healthyAlternative) ?? healthyAlternative) <
+					(primaryRouteId ?? primaryLocalModelId)));
 	// A warm thread never takes a half_open route's trial slot while another
 	// eligible route serves the model (R-RT12). A healthy local sibling under the
 	// same logical model is such a route: prefer it over the half_open backend.
@@ -519,12 +569,8 @@ function resolveModelRoute(
 		!warmThread &&
 		modelRouter.canTrialRoute(primaryLocalModelId, { coldOrNewThread: true });
 	const healthyLocalSibling =
-		primaryIsHalfOpen && !callerCanTrialPrimary
-			? (modelRouter.listLocalBackendIdsForHint(effectiveModelId).find((id) => {
-					if (id === primaryLocalModelId || !modelRouter.isHealthyForSticky(id)) return false;
-					const siblingRouteId = modelRouter.getRouteId(id);
-					return !(siblingRouteId && drainedRouteIds.has(siblingRouteId));
-				}) ?? null)
+		preferAlternative || (primaryIsHalfOpen && !callerCanTrialPrimary)
+			? (healthyAlternative ?? null)
 			: null;
 	const localModelId = healthyLocalSibling ?? primaryLocalModelId;
 	const localBackend = modelRouter.tryGetBackend(localModelId);
@@ -565,14 +611,12 @@ function resolveModelRoute(
 		// above, so only a remote route remains to check. With neither, refusing
 		// the trial leaves the thread unresolvable until some unrelated cold thread
 		// trials the route, so the warm thread takes the per-host trial slot.
-		const remoteAlternative = findEligibleHostsByModel(
-			db,
-			effectiveModelId,
-			localSiteId,
-			requirements,
-			{ routeOrder, drainedRouteIds, normalizeKey: normalizeModelKey },
-		);
-		if (remoteAlternative.ok) return false;
+		const remoteAlternative = findRemote();
+		if (
+			remoteAlternative.ok &&
+			remoteAlternative.hosts.some((host) => host.capabilities?.max_context)
+		)
+			return false;
 		return modelRouter.canTrialRoute(localModelId, { coldOrNewThread: true });
 	})();
 	if (
@@ -587,19 +631,27 @@ function resolveModelRoute(
 			const unmet = caps ? getUnmetCapabilities(caps, requirements) : Object.keys(requirements);
 
 			if (unmet.length > 0) {
-				// Primary backend lacks required capability — try eligible alternatives
-				const eligible = modelRouter.listEligible(requirements);
-				if (eligible.length > 0) {
-					// Re-route to first eligible alternative
-					const altId = eligible[0].id;
+				// A capable route for this model takes priority over general capability rerouting.
+				const sameModel = findRemote();
+				const sameModelResolution = sameModel.ok
+					? buildRankedRemoteResolution(sameModel.hosts, effectiveModelId)
+					: null;
+				if (sameModelResolution) return sameModelResolution;
+
+				// Preserve capability substitution, but never dispatch on a drained or
+				// half-open route through this path (it does not claim trials).
+				for (const { id: altId } of modelRouter.listEligible(requirements)) {
+					const altRouteId = modelRouter.getRouteId(altId);
+					if (
+						(altRouteId && drainedRouteIds.has(altRouteId)) ||
+						!modelRouter.isHealthyForSticky(altId)
+					)
+						continue;
 					const altBackend = modelRouter.tryGetBackend(altId);
-					if (altBackend) {
-						// Phase 3: Dispatch (re-routed local)
-						const altResolution = buildLocalResolution(modelRouter, altBackend, altId, true);
-						// No advertised window → not a viable alternative; fall through
-						// to the transient/capability error paths below.
-						if (altResolution) return altResolution;
-					}
+					const altResolution = altBackend
+						? buildLocalResolution(modelRouter, altBackend, altId, true)
+						: null;
+					if (altResolution) return altResolution;
 				}
 
 				// No eligible alternative — distinguish transient vs permanent
@@ -635,6 +687,13 @@ function resolveModelRoute(
 		// recordRouteFailure, or releaseRouteTrial on an exit recording neither.
 		const localResolution = buildLocalResolution(modelRouter, localBackend, localModelId, false);
 		if (localResolution) {
+			if (routeOrder?.length) {
+				const remote = findRemote();
+				const ranked = remote.ok
+					? buildRankedRemoteResolution(remote.hosts, effectiveModelId)
+					: null;
+				if (ranked && rank(ranked.hosts[0]?.routeId) < rank(localRouteId)) return ranked;
+			}
 			if (
 				prefs?.claimTrial === true &&
 				modelRouter.getRouteHealthState(localModelId).status === "half_open" &&
@@ -645,7 +704,12 @@ function resolveModelRoute(
 			return localResolution;
 		}
 		// A ready local backend that advertises no context window is a
-		// misconfiguration — surface it rather than dispatch on a guessed window.
+		// misconfiguration; another eligible route can still serve the model.
+		const fallback = findRemote();
+		const ranked = fallback.ok
+			? buildRankedRemoteResolution(fallback.hosts, effectiveModelId)
+			: null;
+		if (ranked) return ranked;
 		return {
 			kind: "error",
 			error: `Model "${effectiveModelId}" resolved to a local backend that advertises no context window`,
@@ -684,32 +748,15 @@ function resolveModelRoute(
 		};
 	}
 
-	// Phase 1 fallback: check remote hosts
-	const remoteResult = findEligibleHostsByModel(db, effectiveModelId, localSiteId, requirements, {
-		routeOrder,
-		drainedRouteIds,
-		normalizeKey: normalizeModelKey,
-	});
-	if (remoteResult.ok) {
-		// Phase 2: Qualify (remote) — remote capability filtering via requirements parameter
-		const max_context = remoteResult.hosts[0]?.capabilities?.max_context;
-		if (max_context === undefined) {
-			return {
-				kind: "error",
-				error: `Model "${effectiveModelId}" resolved to a remote host that advertises no context window`,
-				reason: "transient-unavailable",
-			};
-		}
+	// A ranked remote candidate needs an advertised context window.
+	const remote = findRemote();
+	if (remote.ok) {
+		const ranked = buildRankedRemoteResolution(remote.hosts, effectiveModelId);
+		if (ranked) return ranked;
 		return {
-			kind: "remote",
-			hosts: remoteResult.hosts,
-			modelId: effectiveModelId,
-			thinkingTool: remoteResult.hosts[0]?.thinkingMode === "tool",
-			thinkingConfig:
-				remoteResult.hosts[0]?.thinkingMode === "tool" ? { type: "disabled" } : undefined,
-			maxOutputTokens: remoteResult.hosts[0]?.maxOutputTokens,
-			reasoning: remoteResult.hosts[0]?.reasoning,
-			max_context,
+			kind: "error",
+			error: `Remote model "${effectiveModelId}" resolved but the host advertises no context window`,
+			reason: "transient-unavailable",
 		};
 	}
 
@@ -728,7 +775,7 @@ function resolveModelRoute(
 		// Named route states say why; the generic remote error is the fallback only
 		// when no route condition could be named.
 		const routeDetail =
-			routes.states.length > 0 ? `: ${routes.states.join("; ")}.` : `. ${remoteResult.error}`;
+			routes.states.length > 0 ? `: ${routes.states.join("; ")}.` : `. ${remote.error}`;
 		return {
 			kind: "error",
 			error: `Model "${effectiveModelId}" is known in the cluster, but no route can serve it right now${routeDetail}`,
@@ -738,9 +785,20 @@ function resolveModelRoute(
 	}
 	return {
 		kind: "error",
-		error: `Unknown model "${effectiveModelId}". Local backends: [${localIds.join(", ")}]. ${remoteResult.error}`,
+		error: `Unknown model "${effectiveModelId}". Local backends: [${localIds.join(", ")}]. ${remote.error}`,
 		reason: "unknown-model",
 	};
+}
+
+function buildRankedRemoteResolution(
+	hosts: EligibleHost[],
+	modelId: string,
+): Extract<ModelResolution, { kind: "remote" }> | null {
+	const usable = hosts.filter((host) => host.capabilities?.max_context !== undefined);
+	const winner = usable[0];
+	if (!winner) return null;
+	const resolution = buildSingleRemoteResolution(winner, modelId);
+	return resolution ? { ...resolution, hosts: usable } : null;
 }
 
 /**

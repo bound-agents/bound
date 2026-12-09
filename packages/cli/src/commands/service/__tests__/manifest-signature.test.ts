@@ -54,3 +54,17 @@ describe("verifyManifestSignature (ML-DSA-87)", () => {
 		expect(notSpki.ok).toBe(false);
 	});
 });
+
+it("does not include adjoining bytes in a Buffer view of the manifest", async () => {
+	const key = await keypair();
+	const sig = await key.sign(SUMS);
+	const view = Buffer.concat([Buffer.from([0]), SUMS]).subarray(1);
+	expect((await verifyManifestSignature(view, sig, key.publicKey)).ok).toBe(true);
+});
+
+it("accepts a base64 signature split by a physical line break", async () => {
+	const key = await keypair();
+	const sig = Buffer.from(await key.sign(SUMS)).toString("base64");
+	const wrapped = new TextEncoder().encode(`${sig.slice(0, 76)}\n${sig.slice(76)}`);
+	expect((await verifyManifestSignature(SUMS, wrapped, key.publicKey)).ok).toBe(true);
+});

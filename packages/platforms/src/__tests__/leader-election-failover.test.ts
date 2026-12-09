@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { applySchema } from "@bound/core";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { PlatformLeaderElection, platformMetricName } from "../leader-election.js";
@@ -44,6 +44,103 @@ const config: PlatformConnectorConfig = {
 	failover_threshold_ms: 50,
 	allowed_users: [],
 };
+
+it("stop during a pending connect disconnects the late activation without arming a watch", async () => {
+	const pending = Promise.withResolvers<void>();
+	const timers = spyOn(globalThis, "setInterval");
+	let active = false;
+	const election = new PlatformLeaderElection(
+		{
+			platform: "discord",
+			connect: async () => {
+				await pending.promise;
+				active = true;
+			},
+			disconnect: async () => {
+				active = false;
+			},
+		},
+		config,
+		db,
+		"site-1",
+	);
+	try {
+		const started = election.start();
+		election.stop();
+		pending.resolve();
+		await started;
+		expect(active).toBe(false);
+		expect(election.isLeader()).toBe(false);
+		expect(timers).not.toHaveBeenCalled();
+	} finally {
+		election.stop();
+		timers.mockRestore();
+	}
+});
+
+it("stop during a pending demotion does not bring the standby timer back", async () => {
+	const disconnect = Promise.withResolvers<void>();
+	const timers = spyOn(globalThis, "setInterval");
+	const election = new PlatformLeaderElection(
+		{ platform: "discord", disconnect: () => disconnect.promise },
+		config,
+		db,
+		"site-1",
+	);
+	try {
+		await election.start();
+		const [watch] = timers.mock.calls[0];
+		db.run("UPDATE cluster_config SET value = ? WHERE key = ?", [
+			"rival",
+			"platform_leader:discord",
+		]);
+		const demoted = watch();
+		election.stop();
+		disconnect.resolve();
+		await demoted;
+		expect(timers).toHaveBeenCalledTimes(1);
+	} finally {
+		election.stop();
+		timers.mockRestore();
+	}
+});
+
+it("retries standby promotion after a transient connect failure", async () => {
+	const timers = spyOn(globalThis, "setInterval");
+	let attempts = 0;
+	const election = new PlatformLeaderElection(
+		{
+			platform: "discord",
+			connect: async () => {
+				if (++attempts === 1) throw new Error("temporary");
+			},
+		},
+		config,
+		db,
+		"site-1",
+	);
+	try {
+		const now = new Date().toISOString();
+		db.run("INSERT INTO cluster_config (key, value, modified_at) VALUES (?, ?, ?)", [
+			"platform_leader:discord",
+			"missing",
+			now,
+		]);
+		db.run("INSERT INTO hosts (site_id, host_name, modified_at) VALUES (?, ?, ?)", [
+			"site-1",
+			"site-1",
+			now,
+		]);
+		await election.start();
+		await timers.mock.calls[0][0]();
+		expect(election.isLeader()).toBe(false);
+		await timers.mock.calls[1][0]();
+		expect(election.isLeader()).toBe(true);
+	} finally {
+		election.stop();
+		timers.mockRestore();
+	}
+});
 
 describe("platformMetricName", () => {
 	it("maps known platforms to themselves and unknown ones to 'other'", () => {

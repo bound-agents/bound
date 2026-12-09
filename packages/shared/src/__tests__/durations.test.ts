@@ -1,6 +1,29 @@
 import { describe, expect, it } from "bun:test";
 import { modelBackendsSchema, platformsSchema, relaySchema, wsSchema } from "../config-schemas.js";
-import { DurationParseError, durationMsSchema, parseIsoDurationMs } from "../durations.js";
+import {
+	DurationParseError,
+	durationMsSchema,
+	parseDurationMs,
+	parseIsoDurationMs,
+} from "../durations.js";
+
+it("accepts integral decimal shorthand without floating-point error", () => {
+	expect(parseDurationMs("0.27m")).toBe(16_200);
+});
+
+it("does not round a fractional Go duration to an integer", () => {
+	expect(() => parseDurationMs("1.0000000000000001ms")).toThrow(DurationParseError);
+});
+
+it("rejects fractional ISO milliseconds even when Temporal.total rounds them away", () => {
+	expect(() => parseIsoDurationMs("PT9007199254740.0001S")).toThrow(DurationParseError);
+});
+
+it("does not return unsafe integers in either duration parser or the numeric schema", () => {
+	expect(() => parseDurationMs("9007199254740992ms")).toThrow(DurationParseError);
+	expect(() => parseIsoDurationMs("PT9007199254740.992S")).toThrow(DurationParseError);
+	expect(durationMsSchema().safeParse(9007199254740992).success).toBe(false);
+});
 
 describe("parseIsoDurationMs", () => {
 	it("parses the calendar-free units", () => {

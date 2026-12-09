@@ -396,3 +396,25 @@ describe("supervisor.json", () => {
 		expect(read(join(dir, "kind.json"))).toBeNull();
 	});
 });
+
+it("refuses a supervisor snapshot with a zero process ID", () => {
+	const dir = mkdtempSync(join(tmpdir(), "supervisor-zero-pid-"));
+	try {
+		const path = join(dir, "supervisor.json");
+		writeFileSync(
+			path,
+			JSON.stringify({
+				supervisorPid: 0,
+				childPid: null,
+				binary: "b",
+				commit: "c",
+				startedAt: "t",
+				restartCount: 0,
+				lastEvent: { kind: "start", at: "t", exitCode: null, signal: null },
+			}),
+		);
+		expect(readSupervisorState(path)).toBeNull();
+	} finally {
+		cleanupTmpDirSync(dir);
+	}
+});

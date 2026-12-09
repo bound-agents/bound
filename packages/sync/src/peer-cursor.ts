@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { getMinSyncReceivedHlc } from "@bound/core";
 import { HLC_ZERO, type SyncState } from "@bound/shared";
 
 export function getPeerCursor(db: Database, peerSiteId: string): SyncState | null {
@@ -23,20 +22,19 @@ export function updatePeerCursor(
 ): void {
 	const now = new Date().toISOString();
 
-	const updateKeys = Object.keys(updates);
-	const setClauses = [...updateKeys.map((key) => `${key} = ?`), "last_sync_at = ?"];
-	const setValues: (number | string)[] = [
-		...updateKeys.map(
-			(key) =>
-				(updates[key as keyof typeof updates] ?? (key === "sync_errors" ? 0 : HLC_ZERO)) as
-					number | string,
-		),
-		now,
-	];
+	const setClauses = ["last_sync_at = excluded.last_sync_at"];
+	if (updates.last_received !== undefined)
+		setClauses.push("last_received = excluded.last_received");
+	if (updates.last_sent !== undefined) setClauses.push("last_sent = excluded.last_sent");
+	if (updates.last_confirmed !== undefined) {
+		// Delayed ACKs cannot revoke evidence already recorded for this peer.
+		setClauses.push("last_confirmed = MAX(sync_state.last_confirmed, excluded.last_confirmed)");
+	}
+	if (updates.sync_errors !== undefined) setClauses.push("sync_errors = excluded.sync_errors");
 
 	db.run(
 		`INSERT INTO sync_state (peer_site_id, last_received, last_sent, last_confirmed, sync_errors, last_sync_at)
-		VALUES (?, COALESCE(?, '${HLC_ZERO}'), COALESCE(?, '${HLC_ZERO}'), COALESCE(?, '${HLC_ZERO}'), COALESCE(?, 0), ?)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(peer_site_id) DO UPDATE SET
 		${setClauses.join(", ")}`,
 		[
@@ -46,7 +44,6 @@ export function updatePeerCursor(
 			updates.last_confirmed ?? HLC_ZERO,
 			updates.sync_errors ?? 0,
 			now,
-			...setValues,
 		] as const,
 	);
 }
@@ -81,6 +78,11 @@ export function getConfirmedSyncWatermark(db: Database, peerSiteId: string): str
 	return cursor?.last_confirmed ?? HLC_ZERO;
 }
 
+/** The earliest outbound acknowledgement across registered peers, for pruning. */
 export function getMinConfirmedHlc(db: Database): string {
-	return getMinSyncReceivedHlc(db);
+	// Raw read justification: sync_state is a local-only transport checkpoint table.
+	const row = db.query("SELECT MIN(last_confirmed) AS min_hlc FROM sync_state").get() as {
+		min_hlc: string | null;
+	} | null;
+	return row?.min_hlc ?? HLC_ZERO;
 }

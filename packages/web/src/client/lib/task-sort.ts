@@ -14,15 +14,17 @@ interface Task {
 	last_run_at: string | null;
 }
 
+function timeRank(stamp: string | null): number {
+	const ms = stamp ? Date.parse(stamp) : NaN;
+	return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
 export function sortTasks(tasks: Task[]): Task[] {
 	return [...tasks].sort((a, b) => {
-		// Primary sort: by next_run_at descending (nulls to end)
-		const aNext = a.next_run_at ? new Date(a.next_run_at).getTime() : Number.NEGATIVE_INFINITY;
-		const bNext = b.next_run_at ? new Date(b.next_run_at).getTime() : Number.NEGATIVE_INFINITY;
-
-		if (aNext !== bNext) {
-			return bNext - aNext;
-		}
+		// Primary sort: by next_run_at descending (missing/unreadable times last).
+		const aNext = timeRank(a.next_run_at);
+		const bNext = timeRank(b.next_run_at);
+		if (aNext !== bNext) return bNext - aNext;
 
 		// Secondary sort: by status weight
 		const aWeight = STATUS_WEIGHT[a.status];
@@ -32,10 +34,9 @@ export function sortTasks(tasks: Task[]): Task[] {
 			return aWeight - bWeight;
 		}
 
-		// Tertiary sort: by last_run_at descending — most recently active first (nulls to end)
-		const aLast = a.last_run_at ? new Date(a.last_run_at).getTime() : Number.NEGATIVE_INFINITY;
-		const bLast = b.last_run_at ? new Date(b.last_run_at).getTime() : Number.NEGATIVE_INFINITY;
-
-		return bLast - aLast;
+		// Tertiary sort: most recently active first (missing/unreadable times last).
+		const aLast = timeRank(a.last_run_at);
+		const bLast = timeRank(b.last_run_at);
+		return aLast === bLast ? 0 : bLast - aLast;
 	});
 }

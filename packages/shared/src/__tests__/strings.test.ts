@@ -30,6 +30,13 @@ describe("safeSlice", () => {
 		const s = `a${"🎉"}b`;
 		expect(safeSlice(s, 0, 3)).toBe(`a${"🎉"}`);
 	});
+	test("does not start on a low surrogate", () => {
+		expect(safeSlice("😀", 1, 2)).toBe("");
+	});
+
+	test("does not discard an unpaired high surrogate at the end boundary", () => {
+		expect(safeSlice("\uD800a", 0, 1)).toBe("\uD800");
+	});
 });
 
 describe("capToolResultContent", () => {
@@ -109,6 +116,16 @@ describe("capToolResultContent", () => {
 		// the half-budget walks; head + tail combined sit at or just under MAX).
 		expect(reportedDropped).toBeGreaterThan(oversize - MAX_TOOL_RESULT_BYTES - 10);
 		expect(reportedDropped).toBeLessThanOrEqual(oversize);
+	});
+	test("reports actual dropped bytes when the input includes an astral character", () => {
+		const input = `😀${"x".repeat(MAX_TOOL_RESULT_BYTES - 3)}`;
+		const result = capToolResultContent(input);
+		const [head, reported, tail] = result.split(
+			/\n\.\.\. \[truncated (\d+) bytes from middle[^\n]*\n/,
+		);
+		expect(Number(reported)).toBe(
+			Buffer.byteLength(input) - Buffer.byteLength(head) - Buffer.byteLength(tail),
+		);
 	});
 });
 

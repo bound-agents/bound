@@ -229,3 +229,16 @@ describe("unified config.{js,json}", () => {
 		});
 	});
 });
+
+it("rejects an own __proto__ top-level key instead of falling back to legacy", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "bound-config-own-key-"));
+	try {
+		writeFileSync(join(dir, "config.json"), '{"__proto__":null}');
+		writeFileSync(join(dir, "sync.json"), "{}");
+		const { result } = await loadConfigSection(dir, "sync", syncSchema);
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(Object.keys(result.error.fieldErrors)).toEqual(["__proto__"]);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
+});

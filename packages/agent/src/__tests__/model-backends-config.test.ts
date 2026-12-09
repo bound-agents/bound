@@ -192,7 +192,8 @@ export default { backends: [test("a")], default: "test-a" };`,
 		);
 		writeFileSync(
 			join(configDir, "config.js"),
-			`const rate = 2;
+			`// export default {}
+const rate = 2;
 export default {
 	models: {
 		backends: [{ id: "unified", provider: "openai-compatible", model: "x", context_window: 8192, base_url: "http://localhost:11434/v1", price(turn) { return turn.inputTokens * rate; }, model_overrides: { m1: { price: () => 7 } } }],

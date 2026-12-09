@@ -1,4 +1,4 @@
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 /**
  * Guard against direct access to the bound system database from boundless
@@ -28,7 +28,7 @@ const SQLITE_FILE_RE = /\.(?:db|sqlite3?)(?:-wal|-shm|-journal)?$/i;
 
 /** True when the path looks like the bound system database (see module doc). */
 export function isBoundDbPath(filePath: string, cwd: string): boolean {
-	const resolved = isAbsolute(filePath) ? filePath : resolve(cwd, filePath);
+	const resolved = resolve(cwd, filePath);
 	const name = basename(resolved);
 	if (BOUND_DB_RE.test(name)) return true;
 	if (SQLITE_FILE_RE.test(name)) {
@@ -64,7 +64,7 @@ export function checkDbRead(filePath: string, cwd: string): string | null {
 export function checkDbCommand(command: string): string | null {
 	// `sqlite3` / `sqlite` as a command token (start of line or after a
 	// separator), or `bound.db` appearing as an argument anywhere.
-	const invokesSqliteCli = /(?:^|[\s;|&(])sqlite3?\s/i.test(command);
+	const invokesSqliteCli = /(?:^|[\s;|&(])sqlite3?(?=$|[\s;|&()])/i.test(command);
 	const namesBoundDb = /bound\.db(?:-wal|-shm|-journal)?\b/i.test(command);
 	if (!invokesSqliteCli && !namesBoundDb) return null;
 	return (

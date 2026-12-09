@@ -117,31 +117,53 @@ export function foldMessages(
 					);
 				}
 			} else {
-				// Pair tool_use blocks with tool_results. When counts mismatch,
-				// pair what we can and mark extras.
-				const pairCount = Math.min(toolUses.length, resultCount);
-				for (let p = 0; p < pairCount; p++) {
-					const tu = toolUses[p];
-					const resultMsg = messages[resultStartIdx + p];
+				// Parallel results can finish in a different order than the requests.
+				// Match explicit IDs first. Where either side lacks an ID, legacy
+				// positional matching may use an otherwise unclaimed result.
+				const pending = messages.slice(resultStartIdx, groupEnd);
+				const byId = new Map<string, number>();
+				for (const [idx, result] of pending.entries()) {
+					const id = result.tool_use_id;
+					if (id && !byId.has(id)) byId.set(id, idx);
+				}
+				const matched = new Set<number>();
+				const pairIndices = toolUses.map(({ id }) => {
+					const idx = id ? byId.get(id) : undefined;
+					if (idx === undefined || matched.has(idx)) return undefined;
+					matched.add(idx);
+					return idx;
+				});
+				const unclaimed = [...pending.keys()].filter((idx) => !matched.has(idx));
+				const anonymous = unclaimed.filter((idx) => !pending[idx].tool_use_id);
+				let nextUnclaimed = 0;
+				let nextAnonymous = 0;
+				for (const [useIdx, tu] of toolUses.entries()) {
+					let idx = pairIndices[useIdx];
+					if (idx === undefined) {
+						if (tu.id) {
+							while (matched.has(anonymous[nextAnonymous])) nextAnonymous++;
+							idx = anonymous[nextAnonymous++];
+						} else {
+							while (matched.has(unclaimed[nextUnclaimed])) nextUnclaimed++;
+							idx = unclaimed[nextUnclaimed++];
+						}
+					}
+					const result = idx === undefined ? undefined : pending[idx];
+					if (idx !== undefined) matched.add(idx);
 					texts.push(
 						isReadClassTool(tu.name)
-							? buildReadActionLine(tu.input, detectResultError(resultMsg.content))
-							: clamp(`[tool] ${tu.name}(${tu.hint}) → ${extractResultSummary(resultMsg.content)}`),
+							? buildReadActionLine(
+									tu.input,
+									result ? detectResultError(result.content) : "(no result)",
+								)
+							: clamp(
+									`[tool] ${tu.name}(${tu.hint}) → ${result ? extractResultSummary(result.content) : "(no result)"}`,
+								),
 					);
 				}
-				// Extra tool_uses without results.
-				for (let p = pairCount; p < toolUses.length; p++) {
-					const tu = toolUses[p];
-					texts.push(
-						isReadClassTool(tu.name)
-							? buildReadActionLine(tu.input, "(no result)")
-							: clamp(`[tool] ${tu.name}(${tu.hint}) → (no result)`),
-					);
-				}
-				// Extra tool_results without tool_uses.
-				for (let p = pairCount; p < resultCount; p++) {
-					const resultMsg = messages[resultStartIdx + p];
-					texts.push(clamp(`[tool] ?(…) → ${extractResultSummary(resultMsg.content)}`));
+				for (const [idx, result] of pending.entries()) {
+					if (!matched.has(idx))
+						texts.push(clamp(`[tool] ?(…) → ${extractResultSummary(result.content)}`));
 				}
 			}
 
@@ -199,6 +221,7 @@ export function listSkippedIndices(
 // ---------------------------------------------------------------------------
 
 interface ToolUseInfo {
+	id?: string;
 	name: string;
 	hint: string;
 	/** Raw tool input, when structurally available (JSON ContentBlock[] form). */
@@ -272,16 +295,14 @@ function buildReadActionLine(
 function detectResultError(content: string | unknown[]): string | null {
 	const text = extractTextContent(content);
 
-	const exitMatch = text.match(/exit[_ ]code:?\s*(\d+)/i);
-	if (exitMatch) return exitMatch[1] === "0" ? null : `exit ${exitMatch[1]}`;
-
 	for (const raw of text.split("\n")) {
 		const line = raw.trim();
 		if (line.length === 0) continue;
 		// Skip structural noise (banner, stream markers).
 		if (line.startsWith("[boundless]") || /^(stdout|stderr):?$/i.test(line)) continue;
-		// A line-number-prefixed line is body content — read succeeded.
-		if (/^\d+\t/.test(raw) || /^\s*\d+[:\t]/.test(raw)) return null;
+		// Exit metadata must open the result, not merely appear in the file body.
+		const exitMatch = line.match(/^exit[_ ]code:?\s*(\d+)$/i);
+		if (exitMatch) return exitMatch[1] === "0" ? null : `exit ${exitMatch[1]}`;
 		// First substantive line: error only if it OPENS with an error token.
 		if (/^(error\b|enoent\b|eacces\b|eisdir\b|failed\b|no such file|not found)/i.test(line)) {
 			return line.length > 60 ? `${line.slice(0, 57)}...` : line;
@@ -303,6 +324,7 @@ function extractToolUses(content: string | unknown[]): ToolUseInfo[] {
 	for (const block of content) {
 		if (isToolUseBlock(block)) {
 			uses.push({
+				id: block.id,
 				name: block.name ?? "unknown",
 				hint: extractInputHint(block.input),
 				input:
@@ -341,7 +363,7 @@ function extractToolUsesFromString(content: string): ToolUseInfo[] {
 
 function isToolUseBlock(
 	block: unknown,
-): block is { type: "tool_use"; name: string; input: Record<string, unknown> } {
+): block is { type: "tool_use"; id?: string; name: string; input: Record<string, unknown> } {
 	return (
 		typeof block === "object" &&
 		block !== null &&
@@ -379,7 +401,11 @@ function extractResultSummary(content: string | unknown[]): string {
 
 	// Look for exit code pattern (common in bash tool results, including the
 	// boundless `Exit code: N\nstdout:\n<output>` shape).
-	const exitMatch = text.match(/exit[_ ]code:?\s*(\d+)/i);
+	const firstLine = text
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line && !line.startsWith("[boundless]"));
+	const exitMatch = firstLine?.match(/^exit[_ ]code:?\s*(\d+)$/i);
 	if (exitMatch) {
 		const exitCode = exitMatch[1];
 		// Find the first substantive output line so the digest records WHAT the
@@ -417,8 +443,7 @@ function extractResultSummary(content: string | unknown[]): string {
 	}
 
 	// Default: first 80 chars.
-	const firstLine = text.split("\n").find((l) => l.trim().length > 0) ?? text;
-	const trimmed = firstLine.trim();
+	const trimmed = (text.split("\n").find((line) => line.trim()) ?? text).trim();
 	return trimmed.length > 80 ? `${trimmed.slice(0, 77)}...` : trimmed;
 }
 

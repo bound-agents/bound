@@ -17,10 +17,20 @@ describe("compareCursors", () => {
 		expect(compareCursors("9", "10")).toBe(-1);
 	});
 
-	it("falls back to localeCompare when either cursor is non-numeric", () => {
+	it("orders opaque cursors by collation after numeric cursors", () => {
 		expect(compareCursors("cursor-a", "cursor-b")).toBeLessThan(0);
 		expect(compareCursors("cursor-b", "cursor-a")).toBeGreaterThan(0);
-		expect(compareCursors("10", "abc")).toBe("10".localeCompare("abc"));
+		expect(compareCursors("10", "abc")).toBeLessThan(0);
+	});
+
+	it("cannot cycle through two numeric cursors and one opaque cursor", () => {
+		expect(compareCursors("2", "10")).toBeLessThan(0);
+		expect(compareCursors("10", "10a")).toBeLessThan(0);
+		expect(compareCursors("2", "10a")).toBeLessThan(0);
+	});
+
+	it("sorts the replay-from-start cursor before numeric event cursors", () => {
+		expect(compareCursors("", "0")).toBeLessThan(0);
 	});
 
 	it("returns 0 for equal cursors on both paths", () => {

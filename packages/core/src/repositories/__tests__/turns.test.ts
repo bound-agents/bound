@@ -84,10 +84,13 @@ describe("findLatestTurnCacheStateByThread", () => {
 		expect(findLatestTurnCacheStateByThread(db, "nope")).toBeNull();
 	});
 
-	it("does NOT exclude soft-deleted rows (no deleted=0 filter)", () => {
-		// A tombstoned row is the most recent for the thread; the finder lacks a
-		// deleted=0 clause, so it must still surface it.
-		seed({ id: "t1", thread_id: "th1", created_at: "2026-01-01T00:00:00.000Z" });
+	it("skips soft-deleted rows and falls back to the latest live turn", () => {
+		seed({
+			id: "t1",
+			thread_id: "th1",
+			created_at: "2026-01-01T00:00:00.000Z",
+			tokens_cache_read: 3,
+		});
 		seed({
 			id: "t2",
 			thread_id: "th1",
@@ -96,12 +99,21 @@ describe("findLatestTurnCacheStateByThread", () => {
 		});
 		softDelete(db, "turns", "t2", SITE);
 
-		const got = findLatestTurnCacheStateByThread(db, "th1");
-		expect(got).toEqual({
-			created_at: "2026-01-09T00:00:00.000Z",
-			tokens_cache_read: 7,
+		expect(findLatestTurnCacheStateByThread(db, "th1")).toEqual({
+			created_at: "2026-01-01T00:00:00.000Z",
+			tokens_cache_read: 3,
 			tokens_cache_write: null,
 		});
+		softDelete(db, "turns", "t1", SITE);
+		expect(findLatestTurnCacheStateByThread(db, "th1")).toBeNull();
+	});
+
+	it("breaks created_at ties by insertion order", () => {
+		const at = "2026-01-05T00:00:00.000Z";
+		seed({ id: "z-first", thread_id: "th1", created_at: at, tokens_cache_read: 1 });
+		seed({ id: "a-second", thread_id: "th1", created_at: at, tokens_cache_read: 2 });
+
+		expect(findLatestTurnCacheStateByThread(db, "th1")?.tokens_cache_read).toBe(2);
 	});
 });
 
