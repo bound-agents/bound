@@ -1,9 +1,32 @@
 import { Text } from "ink";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useRef } from "react";
+import { useFrameClock } from "../util/frame-clock";
 
 const SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".split("");
-const FRAME_INTERVAL_MS = 80;
+
+/** The braille glyph for animation frame `frame`. */
+export function spinnerGlyph(frame: number): string {
+	return SPINNER_CHARS[
+		((frame % SPINNER_CHARS.length) + SPINNER_CHARS.length) % SPINNER_CHARS.length
+	];
+}
+
+/**
+ * `⠋ 3s label` as a plain string. Shared by the live `<Spinner>` and the
+ * fullscreen snapshot rows, which format their spinner line directly instead
+ * of re-entering Ink's renderToString every frame (#535).
+ */
+export function formatSpinnerText(options: {
+	frame: number;
+	startTime: number;
+	label?: string;
+	now?: number;
+}): string {
+	const elapsed = Math.max(0, Math.floor(((options.now ?? Date.now()) - options.startTime) / 1000));
+	return `${spinnerGlyph(options.frame)} ${elapsed}s${options.label ? ` ${options.label}` : ""}`;
+}
+
 export interface SpinnerProps {
 	label?: string;
 	/**
@@ -16,7 +39,8 @@ export interface SpinnerProps {
 	/**
 	 * Explicit animation frame index for stateless snapshot renders
 	 * (`renderToString` viewport snapshots, where `useEffect` timers never
-	 * fire). When omitted, the internal 80ms interval drives the frame.
+	 * fire). When omitted, the shared frame clock (util/frame-clock.ts) drives
+	 * the frame, so every live spinner on screen advances in phase.
 	 */
 	frame?: number;
 }
@@ -25,25 +49,15 @@ export function Spinner({
 	startTime,
 	frame: externalFrame,
 }: SpinnerProps): React.ReactElement {
-	const [internalFrame, setInternalFrame] = useState(0);
+	const clockFrame = useFrameClock(externalFrame === undefined);
 	const mountTime = useRef(Date.now());
-
-	useEffect(() => {
-		if (externalFrame !== undefined) return;
-		const interval = setInterval(() => {
-			setInternalFrame((prev) => prev + 1);
-		}, FRAME_INTERVAL_MS);
-
-		return () => clearInterval(interval);
-	}, [externalFrame]);
-
-	const activeFrame = externalFrame ?? internalFrame;
-	const spinner = SPINNER_CHARS[activeFrame % SPINNER_CHARS.length];
-	const elapsed = Math.max(0, Math.floor((Date.now() - (startTime ?? mountTime.current)) / 1000));
-
 	return (
 		<Text>
-			{spinner} {elapsed}s{label ? ` ${label}` : ""}
+			{formatSpinnerText({
+				frame: externalFrame ?? clockFrame,
+				startTime: startTime ?? mountTime.current,
+				label,
+			})}
 		</Text>
 	);
 }

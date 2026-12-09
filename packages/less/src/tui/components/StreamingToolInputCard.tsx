@@ -33,15 +33,37 @@ export function StreamingToolInputCard({
 	startTime,
 	spinnerFrame,
 }: StreamingToolInputCardProps): React.ReactElement {
-	const fields = parsePartialToolArgs(input.partialArgs);
+	return (
+		<Box flexDirection="column">
+			<Spinner label={streamingToolInputLabel(input)} startTime={startTime} frame={spinnerFrame} />
+			<StreamingToolInputFields input={input} terminalColumns={terminalColumns} />
+		</Box>
+	);
+}
+
+/** The card's spinner label (`write writing arguments…`), sanitized. */
+export function streamingToolInputLabel(input: StreamingToolInput): string {
 	// Name, keys, and values all come from model-emitted JSON; a decoded
 	// "\u001b[2J" in any of them must not reach the terminal.
 	const name = stripTerminalControlSequences(displayToolName(input.name || "tool"));
-	const label = `${name} ${input.done ? "ready" : "writing arguments…"}`;
-	const shown = fields.slice(-MAX_FIELD_ROWS);
+	return `${name} ${input.done ? "ready" : "writing arguments…"}`;
+}
+
+/**
+ * The card's argument rows — frame-independent, so fullscreen snapshots cache
+ * them per (partialArgs, done) and only re-format the spinner line per frame.
+ */
+export function StreamingToolInputFields({
+	input,
+	terminalColumns,
+}: {
+	input: StreamingToolInput;
+	terminalColumns: number;
+}): React.ReactElement | null {
+	const shown = parsePartialToolArgs(input.partialArgs).slice(-MAX_FIELD_ROWS);
+	if (shown.length === 0) return null;
 	return (
 		<Box flexDirection="column">
-			<Spinner label={label} startTime={startTime} frame={spinnerFrame} />
 			{shown.map((field) => {
 				const key = stripTerminalControlSequences(field.key);
 				const prefix = `  ${key}: `;

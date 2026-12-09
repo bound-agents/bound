@@ -87,15 +87,16 @@ export function extractImageMarkers(text: string): {
 	return { text: out + rest, images };
 }
 
+/** One rendered row → viewport row: markers lifted, stray graphics dropped. */
+export function prepareViewportLine(raw: string): { text: string; images?: TranscriptLineImage[] } {
+	const { text, images } = extractImageMarkers(raw);
+	const clean = stripGraphicsEscapes(text);
+	return images.length > 0 ? { text: clean, images } : { text: clean };
+}
+
 /** Rendered transcript lines → viewport lines: markers lifted, stray graphics dropped. */
 export function prepareViewportLines(lines: readonly TranscriptLine[]): TranscriptLine[] {
-	return lines.map((line) => {
-		const { text, images } = extractImageMarkers(line.text);
-		const clean = stripGraphicsEscapes(text);
-		return images.length > 0
-			? { itemKey: line.itemKey, text: clean, images }
-			: { itemKey: line.itemKey, text: clean };
-	});
+	return lines.map((line) => ({ itemKey: line.itemKey, ...prepareViewportLine(line.text) }));
 }
 
 interface FullscreenImageSource {

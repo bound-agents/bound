@@ -35,22 +35,30 @@ function foldCase(text: string): string {
 	return out;
 }
 
-/** Every non-overlapping, case-insensitive occurrence of `query`, in transcript order. */
-export function findSearchMatches(lines: readonly TranscriptLine[], query: string): SearchMatch[] {
+/**
+ * Every non-overlapping, case-insensitive occurrence of `query`, in transcript
+ * order, scanning from line `from` on (the live tail after an already-scanned
+ * committed prefix, #535). Returned line indices are absolute.
+ */
+export function findSearchMatches(
+	lines: readonly TranscriptLine[],
+	query: string,
+	from = 0,
+): SearchMatch[] {
 	const needle = foldCase(query);
 	if (needle.length === 0) return [];
 	const matches: SearchMatch[] = [];
-	lines.forEach((line, index) => {
-		const plain = stripAnsi(line.text);
+	for (let index = Math.max(0, from); index < lines.length; index++) {
+		const plain = stripAnsi(lines[index].text);
 		const haystack = foldCase(plain);
 		let at = haystack.indexOf(needle);
-		if (at < 0) return;
+		if (at < 0) continue;
 		const offsets = cellOffsets(plain);
 		while (at >= 0) {
 			matches.push({ line: index, start: offsets[at], end: offsets[at + needle.length] });
 			at = haystack.indexOf(needle, at + needle.length);
 		}
-	});
+	}
 	return matches;
 }
 

@@ -24,13 +24,21 @@ import {
 	SessionHeader,
 	Spinner,
 	StatusBar,
-	StreamingToolInputCard,
 	TextInput,
-	ToolCallCard,
 	YardExecutionCard,
 	YardInspectorOverlay,
 } from "../components";
+import { formatSpinnerText } from "../components/Spinner";
 import { StreamingOutputBlock } from "../components/StreamingOutputBlock";
+import {
+	StreamingToolInputFields,
+	streamingToolInputLabel,
+} from "../components/StreamingToolInputCard";
+import {
+	formatToolCardHeader,
+	formatToolCardStdout,
+	ToolCallStdoutBody,
+} from "../components/ToolCallCard";
 import { useAuxRuns } from "../hooks/useAuxRuns";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
@@ -39,6 +47,7 @@ import { useTerminalSize } from "../hooks/useTerminalSize";
 import { useYardExecutions, type YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { readClipboardImage } from "../util/clipboard-image";
+import { useFrameClock } from "../util/frame-clock";
 import {
 	applyScrollAction,
 	type CellPoint,
@@ -62,7 +71,7 @@ import {
 	type FullscreenImageManager,
 	itermFrameOverlay,
 	lookupFullscreenImage,
-	prepareViewportLines,
+	prepareViewportLine,
 	visibleImagePlacements,
 } from "../util/fullscreen-images";
 import {
@@ -109,8 +118,10 @@ import {
 	summarizeToolArgs,
 } from "../util/transcript";
 import {
-	buildTranscriptLines,
-	createTranscriptLineCache,
+	createSplitTranscriptBuilder,
+	EMPTY_SPLIT_TRANSCRIPT,
+	type SplitTranscript,
+	type SplitTranscriptBuilder,
 	type TranscriptLineSource,
 } from "../util/transcript-lines";
 import {
@@ -121,6 +132,7 @@ import {
 	type ViewportState,
 	viewportWindow,
 } from "../util/viewport";
+import { wrapLineAtWidth } from "../util/wrap";
 import {
 	attachHistoricalChildThreads,
 	buildYardInspectorEntries,
@@ -298,6 +310,8 @@ export interface ChatViewProps {
 			toolName: string;
 			startTime: number;
 			stdout?: string;
+			/** Bumps on every coalesced stdout flush (#535). */
+			stdoutSeq?: number;
 			args?: Record<string, unknown>;
 			threadId?: string;
 		}
@@ -544,10 +558,12 @@ export function ChatView({
 	);
 
 	// In-flight tool cards and streaming tool inputs render inside the
-	// viewport (#396) through renderToString, which snapshots their elapsed
-	// counters and spinner frames. An 80ms tick (matching Spinner's
-	// FRAME_INTERVAL_MS) keeps their braille spinners animating at the same
-	// cadence as the bottom activity spinner, and a ref tracks each streaming
+	// viewport (#396) through renderToString snapshots. Their spinner rows
+	// advance on the shared frame clock (util/frame-clock.ts) — the same clock
+	// the bottom activity Spinner subscribes to, so every glyph on screen moves
+	// in phase — and are formatted as plain strings each frame. The
+	// frame-independent bodies (stdout tail, argument rows) render through Ink
+	// only when their content changes (#535). A ref tracks each streaming
 	// input's start time so its elapsed counter advances across snapshots.
 	const streamingStartTimesRef = useRef(new Map<string, number>());
 	const activeInputIds = new Set(visibleStreamingInputs.map((i) => i.id));
@@ -559,13 +575,11 @@ export function ChatView({
 	for (const id of streamingStartTimesRef.current.keys()) {
 		if (!activeInputIds.has(id)) streamingStartTimesRef.current.delete(id);
 	}
-	const [liveTick, setLiveTick] = useState(0);
 	const hasLiveTools = visibleInFlight.length > 0 || visibleStreamingInputs.length > 0;
-	useEffect(() => {
-		if (!hasLiveTools) return;
-		const timer = setInterval(() => setLiveTick((n) => n + 1), 80);
-		return () => clearInterval(timer);
-	}, [hasLiveTools]);
+	const liveTick = useFrameClock(hasLiveTools);
+	// Args summaries per call: the args object is fixed for a call's lifetime,
+	// so the per-frame header never re-summarizes a large argument payload.
+	const argsSummaryCacheRef = useRef(new WeakMap<object, string>());
 
 	// ── Viewport transcript (#322) ─────────────────────────────────────────
 	// Ordered transcript with live AND completed Yard cards interleaved at
@@ -596,7 +610,7 @@ export function ChatView({
 		}
 		setMediaVersion((v) => v + 1);
 	}, [client, committed, termColumns]);
-	const fullscreenSources = useMemo<TranscriptLineSource[]>(() => {
+	const committedSources = useMemo<TranscriptLineSource[]>(() => {
 		// Shown-media loads finish out of band; each bump re-derives the rows so
 		// their signatures (which read the load state) pick up the change.
 		void mediaVersion;
@@ -673,6 +687,28 @@ export function ChatView({
 				),
 			};
 		});
+		return sources;
+	}, [
+		mediaVersion,
+		mediaBaseUrl,
+		committed,
+		yardExecutions.live,
+		yardExecutions.completed,
+		toolResultMeta,
+		turnActivity,
+		layout,
+		transcriptColumns,
+		commitHash,
+		cwd,
+		userDisplayName,
+		agentName,
+		auxAgentName,
+	]);
+	// The live tail: re-derived on every frame while cards are live, but only
+	// these few items are re-flattened — the committed history above is reused
+	// as-is (createSplitTranscriptBuilder), so per-frame cost is O(live items).
+	const liveSources = useMemo<TranscriptLineSource[]>(() => {
+		const sources: TranscriptLineSource[] = [];
 		// Live turn output flows as trailing transcript items (#396), not as
 		// chrome: the viewport height stays fixed while a turn streams, a pinned
 		// view follows the new lines, and a detached reader's anchor (an item
@@ -717,86 +753,92 @@ export function ChatView({
 			});
 		}
 		for (const input of visibleStreamingInputs) {
-			const inputStartTime = streamingStartTimesRef.current.get(input.id);
+			const inputStartTime = streamingStartTimesRef.current.get(input.id) ?? Date.now();
 			sources.push({
 				key: `live:input:${input.id}`,
 				cacheRef: input,
-				signature: `${input.name}\u0000${input.partialArgs.length}\u0000${input.done}\u0000${liveTick}`,
+				signature: `${input.partialArgs.length}\u0000${input.done}`,
 				marginTop: 0,
 				marginBottom: 1,
+				prefix: (columns) =>
+					wrapLineAtWidth(
+						formatSpinnerText({
+							frame: liveTick,
+							startTime: inputStartTime,
+							label: streamingToolInputLabel(input),
+						}),
+						columns,
+					),
 				render: () => (
-					<StreamingToolInputCard
-						input={input}
-						terminalColumns={transcriptColumns}
-						startTime={inputStartTime}
-						spinnerFrame={liveTick}
-					/>
+					<StreamingToolInputFields input={input} terminalColumns={transcriptColumns} />
 				),
 			});
 		}
 		const stdoutBudget = computeStdoutRowBudget(termRows, visibleInFlight.length);
 		for (const [callId, tool] of visibleInFlight) {
+			let argsSummary: string | undefined;
+			if (tool.args) {
+				argsSummary = argsSummaryCacheRef.current.get(tool.args);
+				if (argsSummary === undefined) {
+					argsSummary = summarizeToolArgs(tool.toolName, tool.args);
+					argsSummaryCacheRef.current.set(tool.args, argsSummary);
+				}
+			}
 			sources.push({
 				key: `live:tool:${callId}`,
 				cacheRef: tool,
-				signature: `${tool.stdout?.length ?? 0}\u0000${liveTick}\u0000${stdoutBudget}`,
+				// The stdout tail is bounded (useToolCalls), so its length plateaus;
+				// the flush sequence is what changes with new output.
+				signature: `${tool.stdoutSeq ?? 0}\u0000${tool.stdout?.length ?? 0}\u0000${stdoutBudget}`,
 				marginTop: 0,
 				marginBottom: 1,
-				render: () => (
-					<ToolCallCard
-						toolName={tool.toolName}
-						startTime={tool.startTime}
-						stdout={tool.stdout}
-						argsSummary={tool.args ? summarizeToolArgs(tool.toolName, tool.args) : undefined}
-						terminalColumns={transcriptColumns}
-						maxStdoutRows={stdoutBudget}
-						spinnerFrame={liveTick}
-					/>
-				),
+				prefix: (columns) => [
+					formatToolCardHeader({
+						toolName: tool.toolName,
+						startTime: tool.startTime,
+						argsSummary,
+						terminalColumns: columns,
+						frame: liveTick,
+					}),
+				],
+				render: () => {
+					const display = formatToolCardStdout(tool.stdout, transcriptColumns, stdoutBudget);
+					return display === undefined ? <Text /> : <ToolCallStdoutBody display={display} />;
+				},
 			});
 		}
 		return sources;
 	}, [
-		mediaVersion,
-		mediaBaseUrl,
-		committed,
 		pending,
 		visibleStreamingInputs,
 		streamingOutput,
 		threadId,
 		visibleInFlight,
 		liveTick,
-		yardExecutions.live,
-		yardExecutions.completed,
-		toolResultMeta,
-		turnActivity,
-		layout,
 		transcriptColumns,
 		termRows,
-		commitHash,
 		cwd,
 		userDisplayName,
 		agentName,
 		auxAgentName,
 	]);
-	const lineCacheRef = useRef(createTranscriptLineCache());
-	const [fullscreenLines, setFullscreenLines] = useState<TranscriptLine[]>([]);
+	const transcriptBuilderRef = useRef<SplitTranscriptBuilder | null>(null);
+	transcriptBuilderRef.current ??= createSplitTranscriptBuilder({ prepare: prepareViewportLine });
+	const [transcript, setTranscript] = useState<SplitTranscript>(EMPTY_SPLIT_TRANSCRIPT);
 	// Ink's renderToString re-enters the shared reconciler/Yoga runtime, which
 	// crashes when called from inside this root's render or commit. Deferring
-	// to a macrotask runs it outside both; the cache keeps it to changed items.
+	// to a macrotask runs it outside both; the per-item cache keeps it to
+	// changed items, and the split builder skips the committed history unless
+	// it changed. Image markers come off the lines into `images` (#400) and any
+	// stray graphics escape is dropped once per rendered item, at cache fill.
 	useEffect(() => {
 		const timer = setTimeout(() => {
-			const lines = buildTranscriptLines(
-				fullscreenSources,
-				transcriptColumns,
-				lineCacheRef.current,
-			);
-			// Image markers come off the lines into `images` (#400); any stray
-			// graphics escape is dropped so a repaint never re-blits it.
-			setFullscreenLines(prepareViewportLines(lines));
+			const builder = transcriptBuilderRef.current;
+			if (builder) setTranscript(builder.build(committedSources, liveSources, transcriptColumns));
 		}, 0);
 		return () => clearTimeout(timer);
-	}, [fullscreenSources, transcriptColumns]);
+	}, [committedSources, liveSources, transcriptColumns]);
+	const fullscreenLines = transcript.lines;
 	const [viewport, setViewport] = useState<ViewportState>(PINNED_VIEWPORT);
 	const chromeRef = useRef<DOMElement>(null);
 	const chromeMetrics = useBoxMetrics(chromeRef);
@@ -816,7 +858,7 @@ export function ChatView({
 	viewportHeightRef.current = viewportHeight;
 	const viewportRef = useRef(viewport);
 	viewportRef.current = viewport;
-	const rawTextByItem = useMemo(() => {
+	const committedRawText = useMemo(() => {
 		const map = new Map<string, string>();
 		for (const msg of committed) {
 			if (msg.role === "user" || msg.role === "assistant" || msg.role === "alert") {
@@ -824,12 +866,14 @@ export function ChatView({
 				if (raw.length > 0) map.set(msg.id, raw);
 			}
 		}
-		if (pending) {
-			const raw = extractFullText(pending);
-			if (raw.length > 0) map.set("live:pending", raw);
-		}
 		return map;
-	}, [committed, pending]);
+	}, [committed]);
+	const rawTextByItem = useMemo(() => {
+		if (!pending) return committedRawText;
+		const raw = extractFullText(pending);
+		if (raw.length === 0) return committedRawText;
+		return new Map(committedRawText).set("live:pending", raw);
+	}, [committedRawText, pending]);
 	const rawTextByItemRef = useRef(rawTextByItem);
 	rawTextByItemRef.current = rawTextByItem;
 	const committedRef = useRef(committed);
@@ -880,10 +924,19 @@ export function ChatView({
 		setSearchState(next);
 	}, []);
 	const searchQuery = search?.query ?? "";
-	const searchMatches = useMemo(
-		() => (searchQuery ? findSearchMatches(fullscreenLines, searchQuery) : []),
-		[fullscreenLines, searchQuery],
+	// Committed matches are memoized on the committed prefix alone; a frame
+	// tick rescans only the live lines after it (#535).
+	const committedLineCount = transcript.committed.length;
+	const committedMatches = useMemo(
+		() => (searchQuery ? findSearchMatches(transcript.committed, searchQuery) : []),
+		[transcript.committed, searchQuery],
 	);
+	const searchMatches = useMemo(() => {
+		if (!searchQuery || fullscreenLines.length === committedLineCount) return committedMatches;
+		return committedMatches.concat(
+			findSearchMatches(fullscreenLines, searchQuery, committedLineCount),
+		);
+	}, [committedMatches, fullscreenLines, committedLineCount, searchQuery]);
 	const matchesByLine = useMemo(() => groupMatchesByLine(searchMatches), [searchMatches]);
 	const activeMatch =
 		search && searchMatches.length > 0

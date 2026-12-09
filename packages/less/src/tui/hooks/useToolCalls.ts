@@ -5,12 +5,21 @@ import type { SandboxResolver } from "../../tools/sandbox-override";
 import type { ResolvedSandboxConfig } from "../../tools/sandbox-policy";
 import type { ResolvedShell } from "../../tools/shell";
 import type { ToolHandler } from "../../tools/types";
+import { sharedFrameClock } from "../util/frame-clock";
+import { createLiveStdoutCoalescer, type LiveStdoutUpdate } from "../util/live-tail";
 
 export interface InFlightTool {
 	controller: AbortController;
 	toolName: string;
 	startTime: number;
+	/**
+	 * Live output for the card: the bounded TAIL of the shell's stdout (#535 —
+	 * the full stream stays inside bashToolWithStreaming for the ToolResult), or
+	 * the latest MCP progress line.
+	 */
 	stdout?: string;
+	/** Bumps on every stdout flush; the tail's length plateaus at its cap. */
+	stdoutSeq?: number;
 	/**
 	 * The call's arguments, kept so the in-flight card can say WHAT the tool
 	 * is working on (`read …/x.ts`), not just which tool is running. With
@@ -72,6 +81,16 @@ export function useToolCalls(
 	// Live controllers, aborted OUTSIDE setState updaters (updaters must be pure;
 	// StrictMode/concurrent React may run them twice).
 	const controllersRef = useRef(new Map<string, AbortController>());
+	// Shell stdout is folded into per-call bounded tails off-state and flushed
+	// to React once per frame of the shared clock (#535), instead of cloning the
+	// map and re-rendering at raw pipe-read frequency.
+	const stdoutCoalescerRef = useRef<ReturnType<typeof createLiveStdoutCoalescer> | null>(null);
+	stdoutCoalescerRef.current ??= createLiveStdoutCoalescer(
+		sharedFrameClock,
+		(updates: ReadonlyMap<string, LiveStdoutUpdate>) =>
+			setInFlightTools((prev) => applyStdoutUpdates(prev, updates)),
+	);
+	useEffect(() => () => stdoutCoalescerRef.current?.dispose(), []);
 
 	useEffect(() => {
 		void viewedThreadId;
@@ -144,15 +163,7 @@ export function useToolCalls(
 					toolName === shell.toolName
 						? await bashToolWithStreaming(args, controller.signal, cwd, {
 								onStdoutChunk: (chunk: string) => {
-									setInFlightTools((prev) => {
-										const updated = new Map(prev);
-										const tool = updated.get(callId);
-										if (tool) {
-											tool.stdout = (tool.stdout || "") + chunk;
-											updated.set(callId, tool);
-										}
-										return updated;
-									});
+									stdoutCoalescerRef.current?.append(callId, chunk);
 								},
 								hostname,
 								shell,
@@ -198,6 +209,7 @@ export function useToolCalls(
 			} finally {
 				// Remove from in-flight
 				controllersRef.current.delete(callId);
+				stdoutCoalescerRef.current?.drop(callId);
 				setInFlightTools((prev) => {
 					const updated = new Map(prev);
 					updated.delete(callId);
@@ -212,6 +224,7 @@ export function useToolCalls(
 			if (!controller) return;
 			controller.abort();
 			controllersRef.current.delete(callId);
+			stdoutCoalescerRef.current?.drop(callId);
 			setInFlightTools((prev) => {
 				if (!prev.has(callId)) return prev;
 				const updated = new Map(prev);
@@ -259,6 +272,7 @@ export function useToolCalls(
 	const abortAll = () => {
 		for (const controller of controllersRef.current.values()) controller.abort();
 		controllersRef.current.clear();
+		stdoutCoalescerRef.current?.dispose();
 		setInFlightTools(new Map());
 	};
 
@@ -266,6 +280,25 @@ export function useToolCalls(
 		inFlightTools,
 		abortAll,
 	};
+}
+
+/**
+ * Fold one frame's coalesced stdout tails into the in-flight map immutably.
+ * Calls that already finished (no entry) are skipped; returns `prev` when
+ * nothing applied.
+ */
+export function applyStdoutUpdates(
+	prev: Map<string, InFlightTool>,
+	updates: ReadonlyMap<string, LiveStdoutUpdate>,
+): Map<string, InFlightTool> {
+	let next: Map<string, InFlightTool> | null = null;
+	for (const [callId, update] of updates) {
+		const tool = prev.get(callId);
+		if (!tool) continue;
+		next ??= new Map(prev);
+		next.set(callId, { ...tool, stdout: update.stdout, stdoutSeq: update.seq });
+	}
+	return next ?? prev;
 }
 
 /** Remove every aux card (keys `aux:<thread>`); returns `prev` when there are none. */

@@ -1,17 +1,24 @@
 /**
  * Flatten transcript items into pre-wrapped display lines for the fullscreen
  * viewport (#322). Each item renders once through Ink's `renderToString` at
- * the viewport width; the result is cached against the item's data object and
- * a props signature, so a new message or a live Yard tick re-renders only the
- * item that changed. A width change misses every cache entry and re-wraps the
- * whole transcript at the new width (the anchor in viewport.ts keeps the
- * reader's place).
+ * the viewport width; the result — already run through the viewport's line
+ * preparation (image markers lifted, graphics escapes dropped) — is cached
+ * against the item's data object and a props signature, so a new message or a
+ * live Yard tick re-renders and re-prepares only the item that changed. A
+ * width change misses every cache entry and re-wraps the whole transcript at
+ * the new width (the anchor in viewport.ts keeps the reader's place).
+ *
+ * The transcript is split into a committed history and a live tail (#535):
+ * `createSplitTranscriptBuilder` re-flattens the committed part only when its
+ * sources or the width change, so a spinner frame or a streamed delta costs
+ * work proportional to the live items, not to the conversation length.
  */
 
 import { renderToString } from "ink";
 import type React from "react";
-import type { TranscriptLine } from "./viewport";
+import type { TranscriptLine, TranscriptLineImage } from "./viewport";
 
+/** An item rendered through Ink and cached per (cacheRef, signature, columns). */
 export interface TranscriptLineSource {
 	/** Stable item key — becomes `TranscriptLine.itemKey`. */
 	key: string;
@@ -22,13 +29,36 @@ export interface TranscriptLineSource {
 	marginTop: number;
 	marginBottom: number;
 	render: () => React.ReactElement;
+	/**
+	 * Rows formatted directly as strings, uncached, and placed above the cached
+	 * render — for rows that change every frame (a spinner glyph, an elapsed
+	 * counter) and are cheap to format, so a frame tick never re-enters Ink's
+	 * renderToString for the item's frame-independent body (#535).
+	 */
+	prefix?: (columns: number) => string[];
 }
 
 export type RenderLines = (element: React.ReactElement, columns: number) => string[];
 
+/** A rendered row after viewport preparation, before it is tagged with its item key. */
+export interface PreparedLine {
+	text: string;
+	images?: TranscriptLineImage[];
+}
+
+export type PrepareLine = (text: string) => PreparedLine;
+
+const identityPrepare: PrepareLine = (text) => ({ text });
+
+interface CacheEntry {
+	signature: string;
+	columns: number;
+	lines: PreparedLine[];
+}
+
 export interface TranscriptLineCache {
-	get(ref: object): { signature: string; columns: number; lines: string[] } | undefined;
-	set(ref: object, entry: { signature: string; columns: number; lines: string[] }): void;
+	get(ref: object): CacheEntry | undefined;
+	set(ref: object, entry: CacheEntry): void;
 }
 
 export function createTranscriptLineCache(): TranscriptLineCache {
@@ -43,31 +73,100 @@ export const renderElementLines: RenderLines = (element, columns) => {
 	return lines;
 };
 
+function sourceLines(
+	source: TranscriptLineSource,
+	columns: number,
+	cache: TranscriptLineCache,
+	renderLines: RenderLines,
+	prepare: PrepareLine,
+): PreparedLine[] {
+	let entry = cache.get(source.cacheRef);
+	if (!entry || entry.signature !== source.signature || entry.columns !== columns) {
+		entry = {
+			signature: source.signature,
+			columns,
+			lines: renderLines(source.render(), columns).map(prepare),
+		};
+		cache.set(source.cacheRef, entry);
+	}
+	if (!source.prefix) return entry.lines;
+	return [...source.prefix(columns).map(prepare), ...entry.lines];
+}
+
 export function buildTranscriptLines(
 	sources: readonly TranscriptLineSource[],
 	columns: number,
 	cache: TranscriptLineCache,
 	renderLines: RenderLines = renderElementLines,
+	prepare: PrepareLine = identityPrepare,
 ): TranscriptLine[] {
 	const out: TranscriptLine[] = [];
 	for (const source of sources) {
-		let entry = cache.get(source.cacheRef);
-		if (!entry || entry.signature !== source.signature || entry.columns !== columns) {
-			entry = {
-				signature: source.signature,
-				columns,
-				lines: renderLines(source.render(), columns),
-			};
-			cache.set(source.cacheRef, entry);
-		}
+		const lines = sourceLines(source, columns, cache, renderLines, prepare);
 		// A row that renders nothing (a suppressed tool_call) carries no margin
 		// either, matching the default transcript's zero-height rows.
-		if (entry.lines.length === 0) continue;
+		if (lines.length === 0) continue;
 		for (let i = 0; i < source.marginTop; i++) out.push({ itemKey: source.key, text: "" });
-		for (const text of entry.lines) out.push({ itemKey: source.key, text });
+		for (const line of lines) {
+			out.push(
+				line.images && line.images.length > 0
+					? { itemKey: source.key, text: line.text, images: line.images }
+					: { itemKey: source.key, text: line.text },
+			);
+		}
 		for (let i = 0; i < source.marginBottom; i++) out.push({ itemKey: source.key, text: "" });
 	}
 	return out;
+}
+
+export interface SplitTranscript {
+	/** Committed lines followed by live lines — what the viewport shows. */
+	lines: TranscriptLine[];
+	/** The committed prefix; identity-stable across live-only rebuilds. */
+	committed: TranscriptLine[];
+}
+
+export const EMPTY_SPLIT_TRANSCRIPT: SplitTranscript = { lines: [], committed: [] };
+
+export interface SplitTranscriptBuilder {
+	build(
+		committedSources: readonly TranscriptLineSource[],
+		liveSources: readonly TranscriptLineSource[],
+		columns: number,
+	): SplitTranscript;
+}
+
+/**
+ * Flatten committed history and live tail separately. The committed lines are
+ * rebuilt only when `committedSources` (by identity) or `columns` change;
+ * every other call re-flattens the live sources alone and appends them.
+ */
+export function createSplitTranscriptBuilder(
+	options: { cache?: TranscriptLineCache; renderLines?: RenderLines; prepare?: PrepareLine } = {},
+): SplitTranscriptBuilder {
+	const cache = options.cache ?? createTranscriptLineCache();
+	const renderLines = options.renderLines ?? renderElementLines;
+	const prepare = options.prepare ?? identityPrepare;
+	let last: {
+		sources: readonly TranscriptLineSource[];
+		columns: number;
+		lines: TranscriptLine[];
+	} | null = null;
+	return {
+		build(committedSources, liveSources, columns) {
+			if (!last || last.sources !== committedSources || last.columns !== columns) {
+				last = {
+					sources: committedSources,
+					columns,
+					lines: buildTranscriptLines(committedSources, columns, cache, renderLines, prepare),
+				};
+			}
+			const committed = last.lines;
+			if (liveSources.length === 0) return { lines: committed, committed };
+			const live = buildTranscriptLines(liveSources, columns, cache, renderLines, prepare);
+			return { lines: live.length === 0 ? committed : committed.concat(live), committed };
+		},
+	};
 }
 
 // Kitty APC (`ESC _ G … ESC \`) and iTerm OSC 1337 (`ESC ] 1337 … BEL|ESC \`).

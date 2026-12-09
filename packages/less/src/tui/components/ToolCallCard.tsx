@@ -1,10 +1,10 @@
-import { Box, Text } from "ink";
+import { Box, renderToString, Text } from "ink";
 import type React from "react";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import { displayToolName } from "../util/tool-names";
 import { expandTabs, wrapLineAtWidth } from "../util/wrap";
 import { Collapsible } from "./Collapsible";
-import { Spinner } from "./Spinner";
+import { formatSpinnerText, Spinner } from "./Spinner";
 
 /**
  * Cap live stdout to avoid the dynamic area exceeding terminal height.
@@ -97,6 +97,129 @@ export interface ToolCallCardProps {
 }
 
 /**
+ * Stdout tail → the card's display text: sanitized, tab-expanded, hard-wrapped
+ * at `terminalColumns - 4`, and cut to the last `rowCap` visual rows (with a
+ * truncation note). `undefined` when there is nothing to show.
+ *
+ * Works backwards from the end of the output and stops once it has one row
+ * more than the cap, so a long tail costs O(rows shown), not O(output), per
+ * repaint (#535). Sanitizing happens BEFORE wrapping — streamed stdout is the
+ * one path that reaches the live region raw (committed results are stripped in
+ * MessageBlock). Two distinct hazards, one observed derailment (2026-07-17
+ * screenshot: a ghost spinner row stranded per 80ms tick):
+ * - Raw \r / ANSI escapes: a carriage return inside the frame moves the
+ *   cursor outside Ink's knowledge, so log-update under-erases and strands the
+ *   frame's top rows in scrollback every repaint. strip…Sequences also
+ *   normalizes \r→\n and drops color/cursor escapes (which char-count wrapping
+ *   would otherwise slice mid-sequence, leaking a live half-escape).
+ * - Tabs: wrapLineAtWidth counts \t as one char but the terminal renders up to
+ *   8 columns — same gauge mismatch as 4b7d394e — so physical rows exceed
+ *   counted rows and the row budget silently overflows the viewport.
+ */
+export function formatToolCardStdout(
+	stdout: string | undefined,
+	terminalColumns: number,
+	maxStdoutRows: number = MAX_STDOUT_ROWS,
+): string | undefined {
+	const rowCap = Math.max(0, Math.min(MAX_STDOUT_ROWS, maxStdoutRows));
+	if (!stdout || rowCap <= 0) return undefined;
+	// Wrap budget: leave a couple cols for the Collapsible header/border and any
+	// ancestor padding so visual rows don't trigger the terminal's own soft-wrap.
+	const wrapColumn = Math.max(1, terminalColumns - 4);
+	const logical = stripTerminalControlSequences(stdout).split("\n");
+	const rows: string[] = [];
+	for (let i = logical.length - 1; i >= 0 && rows.length <= rowCap; i--) {
+		rows.unshift(...wrapLineAtWidth(expandTabs(logical[i]), wrapColumn));
+	}
+	if (rows.length > rowCap) {
+		return `${rows.slice(-rowCap).join("\n")}\n... (showing last ${rowCap} lines)`;
+	}
+	return rows.join("\n");
+}
+
+/** The card's collapsible stdout block — frame-independent, so cacheable per output. */
+export function ToolCallStdoutBody({ display }: { display: string }): React.ReactElement {
+	return (
+		<Collapsible header="Output" defaultOpen={true}>
+			<Text>{display}</Text>
+		</Collapsible>
+	);
+}
+
+/**
+ * The args summary flattened to ONE physical row. The spinner card's job is
+ * identity ("which invocation is this"), not content — the committed ⏵ row
+ * carries the full args. This is load-bearing, not cosmetic:
+ * wrap="truncate-end" caps WIDTH but embedded newlines still produce physical
+ * rows, and computeStdoutRowBudget reserves chrome assuming the spinner line is
+ * ONE row. A multi-line summary (heredoc commit → ~30 lines) blows that
+ * arithmetic, the dynamic region outgrows what Ink can repaint, and every
+ * spinner tick strands a ghost copy of the card in scrollback (observed
+ * 2026-07-17). Width is hard-truncated at a column budget too: with an
+ * unconstrained flex row Ink measures the text at full width (one row) while
+ * the terminal's autowrap folds it onto a second (observed 2026-07-18) — the
+ * counted row and the physical row MUST agree.
+ */
+export function toolCardArgsLine(
+	toolName: string,
+	argsSummary: string | undefined,
+	terminalColumns: number,
+): string | undefined {
+	if (!argsSummary) return undefined;
+	const firstLine = stripTerminalControlSequences(expandTabs(argsSummary.split("\n", 1)[0] ?? ""));
+	const argsFirstLine = argsSummary.includes("\n") ? `${firstLine} …` : firstLine;
+	const headerPrefixWidth =
+		2 + // spinner glyph + space
+		6 + // elapsed up to "9999s "
+		displayToolName(toolName).length +
+		1; // JSX leading space before the args
+	const argsBudget = Math.max(8, terminalColumns - headerPrefixWidth);
+	return argsFirstLine.length > argsBudget
+		? `${argsFirstLine.slice(0, Math.max(1, argsBudget - 1))}…`
+		: argsFirstLine;
+}
+
+/** Dim-styled text as Ink would emit it, memoized: args don't change per frame. */
+const dimCache = new Map<string, string>();
+function dimmed(text: string): string {
+	let out = dimCache.get(text);
+	if (out === undefined) {
+		out = renderToString(<Text dimColor>{text}</Text>, { columns: text.length + 1 });
+		if (dimCache.size >= 256) dimCache.clear();
+		dimCache.set(text, out);
+	}
+	return out;
+}
+
+/**
+ * The card's spinner header as a plain string for fullscreen snapshots: the
+ * glyph and elapsed second change every frame, so this row is formatted
+ * directly instead of re-entering Ink's renderToString per tick (#535).
+ */
+export function formatToolCardHeader(options: {
+	toolName: string;
+	startTime: number;
+	argsSummary?: string;
+	terminalColumns: number;
+	frame: number;
+	now?: number;
+}): string {
+	const head = formatSpinnerText({
+		frame: options.frame,
+		startTime: options.startTime,
+		label: displayToolName(options.toolName),
+		now: options.now,
+	});
+	const args = toolCardArgsLine(options.toolName, options.argsSummary, options.terminalColumns);
+	if (!args) return head;
+	// The truncate-end the Ink row applies when the header overflows the width.
+	const room = options.terminalColumns - head.length - 1;
+	if (room <= 0) return head;
+	const shown = args.length > room ? `${args.slice(0, Math.max(0, room - 1))}…` : args;
+	return `${head}${dimmed(` ${shown}`)}`;
+}
+
+/**
  * Renders an in-flight tool call with spinner and optional stdout streaming.
  * - Spinner with display name and elapsed time
  * - If `stdout` provided: Collapsible with live stdout content, auto-expanded.
@@ -112,80 +235,11 @@ export function ToolCallCard({
 	maxStdoutRows = MAX_STDOUT_ROWS,
 	spinnerFrame,
 }: ToolCallCardProps): React.ReactElement {
-	// Effective cap: never above the legacy hard cap, never below zero. A cap of
-	// 0 means the dynamic region has no room for streamed output, so we render
-	// the spinner line alone — see computeStdoutRowBudget for why that prevents
-	// the card from stranding in scrollback.
-	const rowCap = Math.max(0, Math.min(MAX_STDOUT_ROWS, maxStdoutRows));
-	let stdoutDisplay: string | undefined;
-	if (stdout && rowCap > 0) {
-		// Wrap budget: leave a couple cols for the Collapsible header/border
-		// and any ancestor padding so visual rows don't accidentally trigger
-		// the terminal's own soft-wrap.
-		const wrapColumn = Math.max(1, terminalColumns - 4);
-		// Sanitize BEFORE wrapping — streamed stdout is the one path that
-		// reaches the live region raw (committed results are stripped in
-		// MessageBlock). Two distinct hazards, one observed derailment
-		// (2026-07-17 screenshot: a ghost spinner row stranded per 80ms tick):
-		// - Raw \r / ANSI escapes: a carriage return inside the frame moves
-		//   the cursor outside Ink's knowledge, so log-update under-erases
-		//   and strands the frame's top rows in scrollback every repaint.
-		//   strip…Sequences also normalizes \r→\n and drops color/cursor
-		//   escapes (which char-count wrapping would otherwise slice mid-
-		//   sequence, leaking a live half-escape into the terminal).
-		// - Tabs: wrapLineAtWidth counts \t as one char but the terminal
-		//   renders up to 8 columns — same gauge mismatch as 4b7d394e — so
-		//   physical rows exceed counted rows and the row budget silently
-		//   overflows the viewport.
-		const sanitized = stripTerminalControlSequences(stdout);
-		// Flatten logical lines into visual rows.
-		const allVisualRows: string[] = [];
-		for (const line of sanitized.split("\n")) {
-			allVisualRows.push(...wrapLineAtWidth(expandTabs(line), wrapColumn));
-		}
-		if (allVisualRows.length > rowCap) {
-			const tail = allVisualRows.slice(-rowCap).join("\n");
-			stdoutDisplay = `${tail}\n... (showing last ${rowCap} lines)`;
-		} else {
-			stdoutDisplay = allVisualRows.join("\n");
-		}
-	}
-
-	// Flatten the args summary to its FIRST line. The spinner card's job is
-	// identity ("which invocation is this"), not content — the committed ⏵
-	// row carries the full args. This is load-bearing, not cosmetic:
-	// wrap="truncate-end" caps WIDTH but embedded newlines still produce
-	// physical rows, and computeStdoutRowBudget reserves chrome assuming the
-	// spinner line is ONE row. A multi-line summary (heredoc commit → ~30
-	// lines) blows that arithmetic, the dynamic region outgrows what Ink can
-	// repaint, and every spinner tick strands a ghost copy of the card in
-	// scrollback (observed 2026-07-17: the same commit stacked at 38s/39s/
-	// 39s/61s).
-	const firstLine = stripTerminalControlSequences(expandTabs(argsSummary?.split("\n", 1)[0] ?? ""));
-	const argsFirstLine = argsSummary
-		? argsSummary.includes("\n")
-			? `${firstLine} …`
-			: firstLine
-		: undefined;
-	// Bound the args to ONE physical row. wrap="truncate-end" does NOT cap width
-	// when the flex row is unconstrained: Ink measures the text at full content
-	// width (counts it as 1 row) while the terminal's autowrap folds the overflow
-	// onto a 2nd physical row — logUpdate then under-erases and strands a ghost
-	// header every 80ms spinner tick (observed 2026-07-18: a bash
-	// typecheck+test+lint chain stacked at 31/32/33/34s). Hard-truncate at a
-	// column budget, mirroring the explicit-width discipline the stdout path
-	// already uses — the counted row and the physical row MUST agree. The full
-	// args still ride the committed ⏵ row; the live card only needs identity.
-	const headerPrefixWidth =
-		2 + // spinner glyph + space
-		6 + // elapsed up to "9999s "
-		displayToolName(toolName).length +
-		1; // JSX leading space before the args
-	const argsBudget = Math.max(8, terminalColumns - headerPrefixWidth);
-	const argsLine =
-		argsFirstLine && argsFirstLine.length > argsBudget
-			? `${argsFirstLine.slice(0, Math.max(1, argsBudget - 1))}…`
-			: argsFirstLine;
+	// A cap of 0 means the dynamic region has no room for streamed output, so we
+	// render the spinner line alone — see computeStdoutRowBudget for why that
+	// prevents the card from stranding in scrollback.
+	const stdoutDisplay = formatToolCardStdout(stdout, terminalColumns, maxStdoutRows);
+	const argsLine = toolCardArgsLine(toolName, argsSummary, terminalColumns);
 
 	return (
 		<Box flexDirection="column">
@@ -198,11 +252,7 @@ export function ToolCallCard({
 					</Text>
 				) : null}
 			</Box>
-			{stdoutDisplay !== undefined && (
-				<Collapsible header="Output" defaultOpen={true}>
-					<Text>{stdoutDisplay}</Text>
-				</Collapsible>
-			)}
+			{stdoutDisplay !== undefined && <ToolCallStdoutBody display={stdoutDisplay} />}
 		</Box>
 	);
 }
