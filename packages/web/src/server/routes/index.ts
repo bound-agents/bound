@@ -213,6 +213,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			resolvedDefault,
 			statusForwardCache,
 			activeLoops,
+			eventBus,
 		),
 		messages: createMessagesRoutes(db),
 		oauthMcp: createOauthMcpRoutes(config.oauthMcpBridge ?? null),

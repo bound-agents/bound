@@ -115,6 +115,7 @@ export function initScheduler(
 								threadId,
 								modelRouter.getDefault(),
 								appContext.siteId,
+								appContext.eventBus,
 							);
 							if (result.ok) {
 								appContext.logger.info(`[scheduler] Thread title: ${result.value}`);

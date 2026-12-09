@@ -875,6 +875,15 @@ export interface BoundClientEvents {
 	 * to truth rather than drifting the way local tallying would.
 	 */
 	"background:count": (data: { thread_id: string; count: number }) => void;
+	/**
+	 * A thread's title changed (#540): generated, renamed, or synced from
+	 * another host. Sent to the thread's subscribers.
+	 */
+	"thread:updated": (data: {
+		type: "thread:updated";
+		thread_id: string;
+		title: string | null;
+	}) => void;
 	/** Live `notifications/progress` update for an in-flight MCP tool call (#521). */
 	"mcp:progress": (data: {
 		thread_id: string;

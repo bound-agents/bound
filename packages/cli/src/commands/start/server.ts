@@ -1303,6 +1303,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							thread_id,
 							modelRouter.getDefault(),
 							appContext.siteId,
+							appContext.eventBus,
 						)
 							.then((titleResult) => {
 								if (titleResult.ok) {

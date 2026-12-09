@@ -9,6 +9,7 @@
 	import { client, connectWebSocket, subscribeToThread } from "../lib/bound";
 	import { navigateTo } from "../lib/router";
 	import { fetchCached, peekCache } from "../lib/swr-cache";
+	import { applyThreadTitleUpdate, type ThreadTitleUpdate } from "../lib/thread-title";
 
 	interface ThreadStatus {
 		active: boolean;
@@ -199,6 +200,19 @@
 		threadStatuses = next;
 	}
 
+	// #540: a title generated, renamed, or synced elsewhere updates the directory live.
+	function handleThreadUpdated(data: unknown): void {
+		const update = data as ThreadTitleUpdate;
+		const current = update ? threadsById.get(update.thread_id) : undefined;
+		const patched = applyThreadTitleUpdate(current, update);
+		if (!patched || patched === current) return;
+		const next = new Map(threadsById);
+		next.set(patched.id, patched);
+		threadsById = next;
+		// The local map now differs from the cached page-1 response.
+		lastPage1Signature = null;
+	}
+
 	async function newThread(): Promise<void> {
 		creating = true;
 		createError = null;
@@ -230,6 +244,7 @@
 	onMount(async () => {
 		connectWebSocket();
 		client.on("thread:status", handleThreadStatus);
+		client.on("thread:updated", handleThreadUpdated);
 		// Ensure WS subscriptions are active for any threads hydrated from cache.
 		for (const id of threadsById.keys()) {
 			if (!subscribedIds.has(id)) {
@@ -247,6 +262,7 @@
 		destroyed = true;
 		if (pollInterval !== null) clearInterval(pollInterval);
 		client.off("thread:status", handleThreadStatus);
+		client.off("thread:updated", handleThreadUpdated);
 		// Release per-thread WS subscriptions so returning to the map does not
 		// accumulate them; the shared socket itself stays open.
 		for (const id of subscribedIds) client.unsubscribe(id);

@@ -614,3 +614,85 @@ describe("WsTransport.handleChangelogPush — onApplied broadcast fan-out", () =
 		expect(row).toBeNull();
 	});
 });
+
+describe("WsTransport.handleChangelogPush — synced thread titles (#540)", () => {
+	let db: Database;
+	let transport: WsTransport;
+	let bus: TypedEventEmitter;
+	let seen: Array<{ thread_id: string; title: string | null }>;
+	const peer = "peer-title";
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		db.run(
+			"CREATE TABLE change_log (hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL, site_id TEXT NOT NULL, timestamp TEXT NOT NULL, row_data TEXT NOT NULL)",
+		);
+		db.run(
+			`CREATE TABLE sync_state (peer_site_id TEXT PRIMARY KEY, last_received TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000', last_sent TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000', last_confirmed TEXT NOT NULL DEFAULT '0000-00-00T00:00:00.000Z_0000_0000', sync_errors INTEGER DEFAULT 0, last_sync_at TEXT)`,
+		);
+		db.run(
+			"CREATE TABLE threads (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, interface TEXT NOT NULL, host_origin TEXT NOT NULL, title TEXT, summary TEXT, created_at TEXT NOT NULL, last_message_at TEXT NOT NULL, modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0) STRICT",
+		);
+		bus = new TypedEventEmitter();
+		seen = [];
+		bus.on("thread:updated", (e) => seen.push(e));
+		transport = new WsTransport({ db, siteId: "local-hub", eventBus: bus, isHub: true });
+		registerStubPeer(transport, peer, SYM_KEY);
+	});
+
+	afterEach(() => {
+		clearColumnCache();
+		transport.stop();
+		db.close();
+	});
+
+	let seq = 0;
+	function push(row: Record<string, unknown>, modifiedAt: string): void {
+		seq++;
+		transport.handleChangelogPush(peer, {
+			entries: [
+				{
+					hlc: `${modifiedAt}_${String(seq).padStart(4, "0")}_0001`,
+					table_name: "threads",
+					row_id: "t-1",
+					site_id: peer,
+					timestamp: modifiedAt,
+					row_data: {
+						id: "t-1",
+						user_id: "u",
+						interface: "web",
+						host_origin: peer,
+						created_at: "2026-01-01T00:00:00.000Z",
+						last_message_at: modifiedAt,
+						modified_at: modifiedAt,
+						deleted: 0,
+						...row,
+					},
+				},
+			],
+		});
+	}
+
+	it("emits thread:updated only when a synced row changes the title", () => {
+		push({ title: null }, "2026-01-01T00:00:01.000Z");
+		expect(seen).toEqual([]);
+
+		push({ title: "Remote title" }, "2026-01-01T00:00:02.000Z");
+		expect(seen).toEqual([{ thread_id: "t-1", title: "Remote title" }]);
+
+		// A non-title change (e.g. summary) does not re-emit.
+		push({ title: "Remote title", summary: "s" }, "2026-01-01T00:00:03.000Z");
+		expect(seen).toHaveLength(1);
+
+		push({ title: "Renamed" }, "2026-01-01T00:00:04.000Z");
+		expect(seen).toEqual([
+			{ thread_id: "t-1", title: "Remote title" },
+			{ thread_id: "t-1", title: "Renamed" },
+		]);
+	});
+
+	it("emits for a fresh synced thread that already carries a title", () => {
+		push({ title: "Born titled" }, "2026-01-01T00:00:01.000Z");
+		expect(seen).toEqual([{ thread_id: "t-1", title: "Born titled" }]);
+	});
+});

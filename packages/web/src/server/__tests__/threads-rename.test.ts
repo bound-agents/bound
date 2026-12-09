@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { applySchema, createDatabase } from "@bound/core";
+import { type EventMap, TypedEventEmitter } from "@bound/shared";
 import { createThreadsRoutes } from "../routes/threads";
 
 const USER_ID = "operator";
@@ -66,5 +67,24 @@ describe("PATCH /api/threads/:id", () => {
 			body: JSON.stringify({ title: "New title" }),
 		});
 		expect(response.status).toBe(404);
+	});
+
+	it("emits thread:updated after a successful rename (#540)", async () => {
+		const eventBus = new TypedEventEmitter();
+		const seen: EventMap["thread:updated"][] = [];
+		eventBus.on("thread:updated", (e) => seen.push(e));
+		app = createThreadsRoutes(db, USER_ID, undefined, undefined, undefined, eventBus);
+		const response = await rename("  Live title  ");
+		expect(response.status).toBe(200);
+		expect(seen).toEqual([{ thread_id: THREAD_ID, title: "Live title" }]);
+	});
+
+	it("emits nothing for a rejected rename (#540)", async () => {
+		const eventBus = new TypedEventEmitter();
+		const seen: EventMap["thread:updated"][] = [];
+		eventBus.on("thread:updated", (e) => seen.push(e));
+		app = createThreadsRoutes(db, USER_ID, undefined, undefined, undefined, eventBus);
+		expect((await rename("   ")).status).toBe(400);
+		expect(seen).toEqual([]);
 	});
 });

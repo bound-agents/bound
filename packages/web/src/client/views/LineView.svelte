@@ -53,7 +53,13 @@
 	} from "../lib/session-badge";
 	import { handOffStreamingToolInput } from "../lib/streaming-handoff";
 	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
-	import { MAX_THREAD_TITLE_LENGTH, resolveTitleEdit } from "../lib/thread-title";
+	import {
+		applyThreadTitleUpdate,
+		MAX_THREAD_TITLE_LENGTH,
+		needsTitleRefresh,
+		resolveTitleEdit,
+		type ThreadTitleUpdate,
+	} from "../lib/thread-title";
 	import {
 		EMPTY_YARD_STATE,
 		reconcileYardExecutions,
@@ -425,6 +431,35 @@
 		if (nextToolInputs !== streamingToolInputs) streamingToolInputs = nextToolInputs;
 	}
 
+	// #540: a generated, renamed, or synced title lands live. Only `thread`
+	// and its SWR entry change; an open inline edit keeps its own draft.
+	function setThreadTitle(update: ThreadTitleUpdate): void {
+		const next = applyThreadTitleUpdate(thread, update);
+		if (!next || next === thread) return;
+		thread = next;
+		setCache(`thread:${threadId}`, next);
+	}
+
+	function handleThreadUpdated(data: unknown): void {
+		setThreadTitle(data as ThreadTitleUpdate);
+	}
+
+	// Fallback while untitled: a missed `thread:updated` frame (reconnect gap,
+	// older daemon) still surfaces the generated title on the next poll.
+	let titleRefreshInFlight = false;
+	async function refreshTitleIfMissing(): Promise<void> {
+		if (titleRefreshInFlight || !needsTitleRefresh(thread)) return;
+		titleRefreshInFlight = true;
+		try {
+			const fresh = await client.getThread(threadId);
+			if (!destroyed) setThreadTitle({ thread_id: threadId, title: fresh.title ?? null });
+		} catch {
+			// The next poll retries.
+		} finally {
+			titleRefreshInFlight = false;
+		}
+	}
+
 	async function loadInitial(): Promise<void> {
 		try {
 			const [loadedThread, loadedMessages] = await Promise.all([
@@ -454,6 +489,7 @@
 	onMount(async () => {
 		client.on("yard:execution", onYardExecution);
 		client.on("thread:status", handleThreadStatus);
+		client.on("thread:updated", handleThreadUpdated);
 		client.on("llm:refusal", onLlmRefusal);
 		client.on("llm:fallback", onLlmFallback);
 		client.on("llm:rate_limit_parked", onRateLimitParked);
@@ -472,6 +508,7 @@
 			pendingAuxInvokes = prunePersistedAuxInvokes(pendingAuxInvokes, new Set());
 			void pollMessages();
 			void pollStatus();
+			void refreshTitleIfMissing();
 		}, 5000);
 		// Display names change only when the catalog does; refresh slowly.
 		namesInterval = setInterval(() => void loadModelDisplayNames(true), 60_000);
@@ -499,6 +536,7 @@
 		if (pollInterval !== null) clearInterval(pollInterval);
 		if (namesInterval !== null) clearInterval(namesInterval);
 		client.off("thread:status", handleThreadStatus);
+		client.off("thread:updated", handleThreadUpdated);
 		client.off("llm:refusal", onLlmRefusal);
 		client.off("llm:fallback", onLlmFallback);
 		client.off("llm:rate_limit_parked", onRateLimitParked);

@@ -5,7 +5,7 @@ import {
 	updateRow,
 } from "@bound/core";
 import type { LLMBackend } from "@bound/llm";
-import type { Result } from "@bound/shared";
+import type { Result, TypedEventEmitter } from "@bound/shared";
 
 /**
  * Extract a human-readable title from a JSON task payload.
@@ -58,12 +58,22 @@ function fallbackTitleFromContent(content: string): string {
 	return text;
 }
 
+/**
+ * Generate and store a thread title once. When `eventBus` is given, a stored
+ * title (LLM or fallback) is announced as `thread:updated` (#540) so open web
+ * views refresh without a reload.
+ */
 export async function generateThreadTitle(
 	db: Database,
 	threadId: string,
 	llmBackend: LLMBackend,
 	siteId: string,
+	eventBus?: TypedEventEmitter,
 ): Promise<Result<string, Error>> {
+	const storeTitle = (title: string): void => {
+		updateRow(db, "threads", threadId, { title }, siteId);
+		eventBus?.emit("thread:updated", { thread_id: threadId, title });
+	};
 	try {
 		// Check if thread already has a title (at-most-once guarantee)
 		const thread = findThreadTitleById(db, threadId);
@@ -130,7 +140,7 @@ ${firstAssistantMessage ? `Assistant: ${firstAssistantMessage.content}` : ""}`;
 		}
 
 		// Store the generated title
-		updateRow(db, "threads", threadId, { title }, siteId);
+		storeTitle(title);
 
 		return { ok: true, value: title };
 	} catch (error) {
@@ -140,7 +150,7 @@ ${firstAssistantMessage ? `Assistant: ${firstAssistantMessage.content}` : ""}`;
 
 			if (fallbackMsg) {
 				const fallbackTitle = fallbackTitleFromContent(fallbackMsg.content);
-				updateRow(db, "threads", threadId, { title: fallbackTitle }, siteId);
+				storeTitle(fallbackTitle);
 				return { ok: true, value: fallbackTitle };
 			}
 		} catch {

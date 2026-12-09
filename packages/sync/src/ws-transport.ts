@@ -18,6 +18,7 @@ import {
 	findHostWorkSpoolCapabilityById,
 	findMessageForSyncBroadcast,
 	findTaskById,
+	findThreadTitleById,
 	getBackfillableEntriesSorted,
 	getBackfillablePksSorted,
 	getBucketScopePage,
@@ -976,6 +977,24 @@ export class WsTransport {
 						}
 					} catch (err) {
 						this.config.logger?.warn("WsTransport onApplied connector_handles failed", {
+							row_id: info.row_id,
+							err: err instanceof Error ? err.message : String(err),
+						});
+					}
+				} else if (info.table_name === "threads") {
+					// #540: a title generated or renamed on another host reaches
+					// this host's live web views. Only a title change emits.
+					try {
+						const row = findThreadTitleById(this.config.db, info.row_id);
+						const previous = info.previousRowData?.title ?? null;
+						if (row && row.title !== previous) {
+							this.config.eventBus.emit("thread:updated", {
+								thread_id: info.row_id,
+								title: row.title,
+							});
+						}
+					} catch (err) {
+						this.config.logger?.warn("WsTransport onApplied threads failed", {
 							row_id: info.row_id,
 							err: err instanceof Error ? err.message : String(err),
 						});

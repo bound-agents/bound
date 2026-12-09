@@ -610,6 +610,15 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		broadcastToThread(data.thread_id, { type: "mcp:progress", ...data });
 	};
 
+	/** Forward a thread title change (#540) to the thread's subscribers, flat-framed. */
+	const handleThreadUpdated = (data: EventMap["thread:updated"]): void => {
+		broadcastToThread(data.thread_id, {
+			type: "thread:updated",
+			thread_id: data.thread_id,
+			title: data.title,
+		});
+	};
+
 	/** Tell every client a pending MCP elicitation (#525) appeared or settled. */
 	const handleMcpElicitation = (data: EventMap["mcp:elicitation"]): void => {
 		broadcastAll({ type: "mcp_elicitations:updated", data });
@@ -2155,6 +2164,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("yard:execution", handleYardExecution);
 	eventBus.on("background:count", handleBackgroundCount);
 	eventBus.on("mcp:progress", handleMcpProgress);
+	eventBus.on("thread:updated", handleThreadUpdated);
 	eventBus.on("mcp:elicitation", handleMcpElicitation);
 	eventBus.on("llm:refusal", handleLlmRefusal);
 	eventBus.on("llm:fallback", handleLlmFallback);
@@ -2350,6 +2360,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("yard:execution", handleYardExecution);
 			eventBus.off("background:count", handleBackgroundCount);
 			eventBus.off("mcp:progress", handleMcpProgress);
+			eventBus.off("thread:updated", handleThreadUpdated);
 			eventBus.off("mcp:elicitation", handleMcpElicitation);
 			eventBus.off("llm:refusal", handleLlmRefusal);
 			eventBus.off("llm:fallback", handleLlmFallback);

@@ -111,3 +111,36 @@ describe("WS llm:refusal / llm:fallback broadcast (#391)", () => {
 		expect(ofType(other, "llm:rate_limit_park_cleared")).toHaveLength(0);
 	});
 });
+
+describe("WS thread:updated broadcast (#540)", () => {
+	it("forwards thread:updated to the thread's subscribers only, flat-framed", () => {
+		const eventBus = new TypedEventEmitter();
+		const handler = createWebSocketHandler({ eventBus });
+		const subscribed = new MockWebSocket();
+		const other = new MockWebSocket();
+		handler.open(subscribed as unknown as ServerWebSocket<unknown>);
+		handler.open(other as unknown as ServerWebSocket<unknown>);
+		handler.message(
+			subscribed as unknown as ServerWebSocket<unknown>,
+			JSON.stringify({ type: "thread:subscribe", thread_id: "t-1" }),
+		);
+		handler.message(
+			other as unknown as ServerWebSocket<unknown>,
+			JSON.stringify({ type: "thread:subscribe", thread_id: "t-2" }),
+		);
+		try {
+			eventBus.emit("thread:updated", { thread_id: "t-1", title: "Generated" });
+			const frames = subscribed.frames.filter((f) => f.type === "thread:updated");
+			expect(frames).toEqual([
+				{ type: "thread:updated", thread_id: "t-1", title: "Generated" } as never,
+			]);
+			expect(other.frames.filter((f) => f.type === "thread:updated")).toHaveLength(0);
+
+			handler.cleanup();
+			eventBus.emit("thread:updated", { thread_id: "t-1", title: "After cleanup" });
+			expect(subscribed.frames.filter((f) => f.type === "thread:updated")).toHaveLength(1);
+		} finally {
+			handler.cleanup();
+		}
+	});
+});

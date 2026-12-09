@@ -20,7 +20,7 @@ import {
 	sumTurnCostByThreadAndDirectChildren,
 	updateRow,
 } from "@bound/core";
-import type { StatusForwardPayload, Thread } from "@bound/shared";
+import type { StatusForwardPayload, Thread, TypedEventEmitter } from "@bound/shared";
 import { createLogger, NON_USER_FACING_INTERFACES } from "@bound/shared";
 import { Hono } from "hono";
 
@@ -39,6 +39,7 @@ export function createThreadsRoutes(
 	defaultModel?: string,
 	statusForwardCache?: Map<string, StatusForwardPayload>,
 	activeLoops?: Set<string>,
+	eventBus?: TypedEventEmitter,
 ) {
 	const webUserId = operatorUserId;
 	const app = new Hono()
@@ -250,7 +251,10 @@ export function createThreadsRoutes(
 					);
 				}
 
-				updateRow(db, "threads", id, { title: title.trim() }, getSiteId(db));
+				const trimmed = title.trim();
+				updateRow(db, "threads", id, { title: trimmed }, getSiteId(db));
+				// #540: other open views of this thread pick up the rename live.
+				eventBus?.emit("thread:updated", { thread_id: id, title: trimmed });
 				return c.json(findLiveThreadById(db, id));
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
