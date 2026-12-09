@@ -97,6 +97,7 @@ test.describe("settings › models", () => {
 
 	test("roles editor validates and saves", async ({ page }) => {
 		const calls = await mountSettings(page);
+		await page.getByRole("button", { name: /^Roles \(/ }).click();
 		const roles = page.locator("section.roles");
 		await roles.getByRole("button", { name: "Add alias" }).click();
 		const name = roles.getByLabel("Alias name").last();
@@ -114,6 +115,7 @@ test.describe("settings › models", () => {
 
 	test("route refresh preserves unsaved role edits", async ({ page }) => {
 		const calls = await mountSettings(page);
+		await page.getByRole("button", { name: /^Roles \(/ }).click();
 		const roles = page.locator("section.roles");
 		await roles.getByRole("button", { name: "Add alias" }).click();
 		await roles.getByLabel("Alias name").last().fill("draft-alias");
