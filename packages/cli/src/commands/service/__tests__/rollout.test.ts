@@ -21,6 +21,7 @@ import {
 	readOutcomeFile,
 	reconcileRolloutOnce,
 	rolloutHookEnv,
+	rolloutHookSpawnArgs,
 	rolloutIntervalMs,
 	rolloutOutcomePath,
 	startRolloutReconciler,
@@ -525,7 +526,13 @@ describe("rollout helpers", () => {
 				dataDir: dir,
 				execPath: "/usr/local/bin/bound",
 				main: "/$bunfs/root/bound",
-				env: { ...process.env, BOUND_ROLLOUT_HOOK: "echo hook-failed >&2; exit 2" },
+				env: {
+					...process.env,
+					BOUND_ROLLOUT_HOOK:
+						process.platform === "win32"
+							? "echo hook-failed 1>&2 & exit /b 2"
+							: "echo hook-failed >&2; exit 2",
+				},
 				platform: process.platform,
 			});
 			await expect(failLauncher(target())).rejects.toThrow("BOUND_ROLLOUT_HOOK exited 2");
@@ -542,5 +549,19 @@ describe("rollout helpers", () => {
 		} finally {
 			cleanupTmpDirSync(dir);
 		}
+	});
+
+	it("rolloutHookSpawnArgs hands cmd.exe the hook verbatim inside one outer quote pair", () => {
+		// Regression: Bun's default Windows quoting rewrote inner quotes as \" and cmd.exe
+		// failed with "The filename, directory name, or volume label syntax is incorrect".
+		const hook = 'echo %BOUND_ROLLOUT_VERSION%> "C:\\Temp dir\\hook-ran.txt"';
+		expect(rolloutHookSpawnArgs("win32", hook)).toEqual({
+			cmd: ["cmd.exe", "/d", "/s", "/c", `"${hook}"`],
+			windowsVerbatimArguments: true,
+		});
+		expect(rolloutHookSpawnArgs("linux", hook)).toEqual({
+			cmd: ["/bin/sh", "-c", hook],
+			windowsVerbatimArguments: false,
+		});
 	});
 });

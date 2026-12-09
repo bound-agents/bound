@@ -295,6 +295,24 @@ export interface ProductionLauncherOptions {
 }
 
 /**
+ * The argv that runs `hook` through the platform shell. On Windows the hook
+ * is handed to `cmd.exe /s /c` as one verbatim, outer-quoted string: Bun's
+ * default MSVC-style quoting escapes inner `"` as `\"`, which cmd.exe does not
+ * understand, so a hook like `echo x> "C:\path\file"` would see a filename
+ * beginning with a backslash-quote. `/s` strips exactly the outer quote pair
+ * and leaves the hook's own quoting intact.
+ */
+export function rolloutHookSpawnArgs(
+	platform: NodeJS.Platform,
+	hook: string,
+): { cmd: string[]; windowsVerbatimArguments: boolean } {
+	if (platform === "win32") {
+		return { cmd: ["cmd.exe", "/d", "/s", "/c", `"${hook}"`], windowsVerbatimArguments: true };
+	}
+	return { cmd: ["/bin/sh", "-c", hook], windowsVerbatimArguments: false };
+}
+
+/**
  * The production launcher. With `BOUND_ROLLOUT_HOOK` set it runs the hook
  * through the shell and waits: a non-zero exit fails the attempt. The hook
  * owns the outcome: it must write an {@link UpgradeOutcome} to
@@ -312,10 +330,10 @@ export function createRolloutLauncher(
 		rmSync(outcomeFile, { force: true });
 		const hook = options.env[ROLLOUT_HOOK_ENV];
 		if (hook !== undefined && hook.trim() !== "") {
-			const shell =
-				options.platform === "win32" ? ["cmd.exe", "/d", "/s", "/c"] : ["/bin/sh", "-c"];
+			const { cmd, windowsVerbatimArguments } = rolloutHookSpawnArgs(options.platform, hook);
 			const proc = Bun.spawn({
-				cmd: [...shell, hook],
+				cmd,
+				windowsVerbatimArguments,
 				env: { ...options.env, ...rolloutHookEnv(target, outcomeFile) },
 				stdin: "ignore",
 				stdout: "pipe",
