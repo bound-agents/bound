@@ -8,7 +8,19 @@ import {
 } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
 import { createBmsMcpHost } from "../bms-mcp-host";
-import { materializeClusterBmsMcpServer, resolveEffectiveMcpConfig } from "../effective-mcp-config";
+import {
+	materializeClusterBmsMcpServer,
+	resolveEffectiveMcpConfig as resolveWithBuiltins,
+} from "../effective-mcp-config";
+
+/** These #467 cases assert only configured servers; built-ins (#167) are covered elsewhere. */
+function resolveEffectiveMcpConfig(
+	...args: Parameters<typeof resolveWithBuiltins>
+): ReturnType<typeof resolveWithBuiltins> {
+	const cfg = resolveWithBuiltins(...args);
+	return { servers: cfg.servers.filter((s) => s.transport !== "builtin") };
+}
+
 import { initMcp, setBmsMcpHost } from "../mcp";
 
 const SITE = "site-a";

@@ -43,7 +43,7 @@ interface StdioMcpAppClient {
 
 /** The slice of a server's config entry the bridge reads. */
 interface StdioMcpAppServerConfig {
-	transport: "stdio" | "http" | "bms";
+	transport: "stdio" | "http" | "bms" | "builtin";
 	allow_tools?: string[];
 }
 
@@ -252,7 +252,14 @@ export function createStdioMcpAppProxy(deps: {
 	return async (serverName, request) => {
 		const config = deps.getServerConfig(serverName);
 		// BMS-jailed servers (#467) are local connected clients just like stdio ones.
-		if (config?.transport !== "stdio" && config?.transport !== "bms") return null;
+		// Built-in in-process servers (#167) are answered the same way.
+		if (
+			config?.transport !== "stdio" &&
+			config?.transport !== "bms" &&
+			config?.transport !== "builtin"
+		) {
+			return null;
+		}
 		const client = deps.getClient(serverName);
 		if (!client?.isConnected()) {
 			return {

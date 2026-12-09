@@ -81,7 +81,9 @@ export function listClusterConfigEntriesByPrefix(
 		queryBuilder
 			.selectFrom("cluster_config")
 			.select(["key", "value"])
-			.where("key", "like", `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
+			// No ESCAPE clause is emitted, so `%`/`_` in the prefix stay wildcards
+			// that can only over-match; the exact `startsWith` filter below trims it.
+			.where("key", "like", `${prefix}%`)
 			.where("deleted", "=", 0)
 			.orderBy("key"),
 	).filter((row) => row.key.startsWith(prefix));

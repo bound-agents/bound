@@ -71,8 +71,13 @@
 		resources?: McpResource[];
 		resourceTemplates?: McpResourceTemplate[];
 		divergence: McpDivergence[];
-		/** `cluster` for a remote registration (#492), `bms` for a BMS-jailed server (#467), else `local`. */
-		source?: "cluster" | "bms" | "local";
+		/**
+		 * `cluster` for a remote registration (#492), `bms` for a BMS-jailed server
+		 * (#467), `builtin` for a server that ships with bound (#167), else `local`.
+		 */
+		source?: "cluster" | "bms" | "local" | "builtin";
+		/** False when the operator switched the server off cluster-wide (#167). */
+		enabled?: boolean;
 	}
 
 	/** A cluster-registered remote MCP server (#492). Secrets surface as booleans only. */
@@ -520,6 +525,26 @@
 		}
 	}
 
+	async function toggleServer(server: McpServer): Promise<void> {
+		const key = `server:${server.name}`;
+		if (togglePending[key]) return;
+		const enabled = server.enabled === false;
+		toggleError = null;
+		togglePending = { ...togglePending, [key]: true };
+		try {
+			await client.setMcpServerEnabled(server.name, enabled);
+			servers = servers.map((s) => (s.name === server.name ? { ...s, enabled } : s));
+			setCache("mcp:servers", { servers });
+		} catch (e) {
+			toggleError = `Could not ${enabled ? "enable" : "disable"} ${server.name}: ${
+				e instanceof Error ? e.message : String(e)
+			}`;
+		} finally {
+			const { [key]: _done, ...rest } = togglePending;
+			togglePending = rest;
+		}
+	}
+
 	function isPropagating(server: McpServer, now: number): boolean {
 		const authAt = recentlyAuthorized[server.name];
 		if (
@@ -759,6 +784,16 @@
 						<button class="server-row" onclick={() => toggleExpanded(server.name)}>
 							<span class="server-title">
 								<span class="server-name">{server.name}</span>
+								{#if server.source === "builtin"}
+									<span
+										class="badge builtin-badge"
+										title="Ships with bound; runs in-process on every host">built-in</span
+									>
+								{/if}
+								{#if server.enabled === false}
+									<span class="badge off-badge" title="Switched off for the whole cluster">off</span
+									>
+								{/if}
 								{#if remote || server.source === "cluster"}
 									<span class="badge cluster-badge" title="Registered for the whole cluster"
 										>cluster</span
@@ -813,7 +848,30 @@
 						</button>
 
 						{#if expanded}
+							{@const serverPending = togglePending[`server:${server.name}`] === true}
 							<div class="server-detail">
+								<div class="server-toggle-bar" data-testid="server-toggle">
+									<span class="server-toggle-label">
+										{server.enabled === false
+											? "Switched off on every host. Its tools are unavailable to the agent."
+											: "Connected on every host that can run it."}
+									</span>
+									<label class="tool-toggle">
+										<input
+											type="checkbox"
+											role="switch"
+											checked={server.enabled !== false}
+											disabled={serverPending}
+											aria-label={`${server.enabled === false ? "Enable" : "Disable"} ${server.name}`}
+											onchange={(e) => {
+												// The server response, not the checkbox, owns the state.
+												e.currentTarget.checked = server.enabled !== false;
+												void toggleServer(server);
+											}}
+										/>
+										<span>{server.enabled === false ? "off" : "on"}</span>
+									</label>
+								</div>
 								{#if remote}
 									<div class="cluster-bar" data-testid="cluster-bar">
 										<div class="cluster-facts">
@@ -1662,6 +1720,27 @@
 	.tool-calls {
 		font-size: 11px;
 		color: var(--ink-3);
+	}
+
+	.server-toggle-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 6px 0 10px;
+		border-bottom: 1px solid var(--rule-faint);
+		margin-bottom: 8px;
+	}
+
+	.server-toggle-label {
+		font-size: 12px;
+		color: var(--ink-3);
+	}
+
+	.builtin-badge,
+	.off-badge {
+		color: var(--ink-2);
+		border-color: var(--rule-soft);
 	}
 
 	.tool-disabled .tool-name,

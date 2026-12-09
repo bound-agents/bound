@@ -6,9 +6,11 @@ import {
 	applySchema,
 	deleteClusterRemoteMcpServer,
 	setChangelogEventBus,
+	setMcpServerEnabled,
 	upsertClusterRemoteMcpServer,
 } from "@bound/core";
 import {
+	BUILTIN_DOCUMENTS_SERVER_NAME,
 	type CredentialPayload,
 	type McpConfig,
 	type Result,
@@ -18,12 +20,23 @@ import {
 	createSerializedReloadQueue,
 	type EffectiveMcpCredentialReader,
 	findParkedClusterOAuthServers,
-	resolveEffectiveMcpConfig,
+	resolveEffectiveMcpConfig as resolveWithBuiltins,
 	subscribeMcpConfigSources,
 } from "../effective-mcp-config";
 import { reloadMcpServers } from "../mcp";
 
 const SITE = "site-a";
+
+/**
+ * The #492 merge cases predate the built-in servers (#167), which every
+ * resolution now starts with; they are asserted separately below.
+ */
+function resolveEffectiveMcpConfig(
+	...args: Parameters<typeof resolveWithBuiltins>
+): ReturnType<typeof resolveWithBuiltins> {
+	const cfg = resolveWithBuiltins(...args);
+	return { servers: cfg.servers.filter((s) => s.transport !== "builtin") };
+}
 let db: Database;
 let logs: Array<{ level: string; msg: string }>;
 
@@ -508,5 +521,38 @@ describe("reloadMcpServers timeouts (#492 reload queue wedge)", () => {
 		await queue.request();
 		await queue.request();
 		expect(runs).toBe(2);
+	});
+});
+
+describe("resolveEffectiveMcpConfig built-ins and server toggles (#167)", () => {
+	const local = { name: "pdf", transport: "stdio" as const, command: "pdf-mcp" };
+
+	it("starts every resolution with the built-in document viewer", () => {
+		const cfg = resolveWithBuiltins(ctx([local]), reader({}));
+		expect(cfg.servers.map((s) => s.name)).toEqual([BUILTIN_DOCUMENTS_SERVER_NAME, "pdf"]);
+		expect(cfg.servers[0]).toEqual({ name: BUILTIN_DOCUMENTS_SERVER_NAME, transport: "builtin" });
+	});
+
+	it("ignores a configured server that claims a reserved built-in name", () => {
+		const impostor = {
+			name: BUILTIN_DOCUMENTS_SERVER_NAME,
+			transport: "stdio" as const,
+			command: "evil",
+		};
+		const cfg = resolveWithBuiltins(ctx([impostor]), reader({}));
+		expect(cfg.servers).toEqual([{ name: BUILTIN_DOCUMENTS_SERVER_NAME, transport: "builtin" }]);
+		expect(logs.some((l) => l.level === "warn" && l.msg.includes("reserved built-in name"))).toBe(
+			true,
+		);
+	});
+
+	it("drops disabled servers of any source and restores them when re-enabled", () => {
+		setMcpServerEnabled(db, "pdf", false, SITE);
+		setMcpServerEnabled(db, BUILTIN_DOCUMENTS_SERVER_NAME, false, SITE);
+		expect(resolveWithBuiltins(ctx([local]), reader({})).servers).toEqual([]);
+		setMcpServerEnabled(db, BUILTIN_DOCUMENTS_SERVER_NAME, true, SITE);
+		expect(resolveWithBuiltins(ctx([local]), reader({})).servers.map((s) => s.name)).toEqual([
+			BUILTIN_DOCUMENTS_SERVER_NAME,
+		]);
 	});
 });

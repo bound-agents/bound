@@ -29,6 +29,7 @@ import {
  */
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { McpOAuthProvider } from "./mcp-auth/oauth-provider";
 import { BmsClientTransport, type BmsSubprocessSpawner } from "./mcp-bms-transport";
@@ -99,7 +100,7 @@ export interface MCPServerConfig {
 	 */
 	env?: Record<string, string>;
 	url?: string;
-	transport: "stdio" | "http" | "bms";
+	transport: "stdio" | "http" | "bms" | "builtin";
 	/** Guest working directory of a `bms` server (#467). */
 	cwd?: string;
 	/** Guest networking of a `bms` server's VM (#467); default `deny`. */
@@ -537,6 +538,15 @@ type SdkCallToolResult = Awaited<ReturnType<Client["callTool"]>>;
 /**
  * MCPClient manages connections to external MCP servers using the real MCP SDK.
  */
+/** The slice of an SDK `McpServer`/`Server` the in-process transport drives. */
+export interface InProcessMcpServer {
+	connect(transport: InMemoryTransport): Promise<void>;
+	close(): Promise<void>;
+}
+
+/** Builds a fresh in-process server per connection (#167). */
+export type InProcessMcpServerFactory = () => InProcessMcpServer;
+
 export class MCPClient {
 	private serverConfig: MCPServerConfig;
 	private client: Client;
@@ -560,6 +570,10 @@ export class MCPClient {
 	private readonly activeCallThreads: string[] = [];
 	/** Starts the guest program for a `bms` server (#467). */
 	private readonly bmsSpawn: BmsSubprocessSpawner | undefined;
+	/** Builds the in-process server for a `builtin` server (#167). */
+	private readonly inProcessServer: InProcessMcpServerFactory | undefined;
+	/** The live in-process server instance, closed on disconnect. */
+	private inProcessInstance: InProcessMcpServer | null = null;
 	/** Idle period before a `bms` session is parked; 0 disables parking. */
 	private readonly idleTimeoutMs: number;
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -581,6 +595,8 @@ export class MCPClient {
 			taskRefStore?: McpTaskRefStore;
 			/** Guest program spawner for `transport: "bms"` (#467). */
 			bmsSpawn?: BmsSubprocessSpawner;
+			/** In-process server factory for `transport: "builtin"` (#167). */
+			inProcessServer?: InProcessMcpServerFactory;
 			/** Idle period before a `bms` session is parked (default 10 min; 0 = never). */
 			idleTimeoutMs?: number;
 		} = {},
@@ -589,6 +605,7 @@ export class MCPClient {
 		this.log = options.logger ?? logger;
 		this.taskRefStore = options.taskRefStore ?? createInMemoryMcpTaskRefStore();
 		this.bmsSpawn = options.bmsSpawn;
+		this.inProcessServer = options.inProcessServer;
 		this.idleTimeoutMs = options.idleTimeoutMs ?? BMS_MCP_DEFAULT_IDLE_TIMEOUT_MS;
 		this.client = this.createSdkClient();
 	}
@@ -884,6 +901,18 @@ export class MCPClient {
 					server: this.serverConfig.name,
 				});
 			};
+		} else if (this.serverConfig.transport === "builtin") {
+			const factory = this.inProcessServer;
+			if (!factory) {
+				throw new Error(
+					`Server "${this.serverConfig.name}" is built in, but no in-process server is registered for it`,
+				);
+			}
+			const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+			const server = factory();
+			await server.connect(serverTransport);
+			this.inProcessInstance = server;
+			await this.client.connect(clientTransport);
 		} else if (this.serverConfig.transport === "stdio") {
 			if (!this.serverConfig.command) {
 				throw new Error(
@@ -990,6 +1019,9 @@ export class MCPClient {
 				this.connected = false;
 			}
 		}
+		const inProcess = this.inProcessInstance;
+		this.inProcessInstance = null;
+		await inProcess?.close().catch(() => {});
 	}
 
 	/** True when the live connection runs task-backed tool calls (MCP Tasks). */

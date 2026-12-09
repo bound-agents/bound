@@ -14,12 +14,15 @@ import {
 	findCredentialById,
 	listClusterBmsMcpServers,
 	listClusterRemoteMcpServers,
+	listMcpDisabledServers,
 } from "@bound/core";
 import {
+	builtinMcpServerEntries,
 	type ClusterBmsMcpServer,
 	type ClusterRemoteMcpServer,
 	type CredentialPayload,
 	clusterRemoteMcpOAuthCredentialId,
+	isBuiltinMcpServerName,
 	type Logger,
 	type McpConfig,
 	type Result,
@@ -227,7 +230,32 @@ export function resolveEffectiveMcpConfig(
 		}
 		merged.push(materializeClusterBmsMcpServer(server));
 	}
-	return { servers: merged };
+
+	// Built-in servers (#167) are code, not configuration: their names are
+	// reserved, so no local, remote, or BMS entry can replace them.
+	const configured = merged.filter((entry) => {
+		if (!isBuiltinMcpServerName(entry.name)) return true;
+		logOnce(options.logOnce, `${entry.name}:builtin-reserved`, () =>
+			appContext.logger.warn(
+				"[mcp] ignoring a configured MCP server that uses a reserved built-in name",
+				{ server: entry.name, transport: entry.transport },
+			),
+		);
+		return false;
+	});
+	const withBuiltins: McpServerEntry[] = [...builtinMcpServerEntries(), ...configured];
+
+	// Operator on/off toggle (#167): a disabled server of any source is left
+	// out of the effective config, so the reload diff disconnects it.
+	let disabled = new Set<string>();
+	try {
+		disabled = listMcpDisabledServers(appContext.db);
+	} catch (error) {
+		appContext.logger.warn("[mcp] failed to read MCP server toggles", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	return { servers: withBuiltins.filter((entry) => !disabled.has(entry.name)) };
 }
 
 /** The in-memory `bms` server entry for one stored `mcp.bms:<name>` row. */

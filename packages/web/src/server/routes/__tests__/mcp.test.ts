@@ -309,3 +309,77 @@ describe("createMcpRoutes GET /servers", () => {
 		}
 	});
 });
+
+describe("createMcpRoutes server on/off toggle (#167)", () => {
+	let db: Database;
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+	});
+
+	async function list(app: ReturnType<typeof createMcpRoutes>) {
+		const res = await app.request("/servers");
+		return (await res.json()) as {
+			servers: Array<{ name: string; source: string; enabled: boolean }>;
+		};
+	}
+
+	it("labels the built-in document viewer and keeps it listed while switched off", async () => {
+		insertRow(
+			db,
+			"hosts",
+			{
+				site_id: "site-a",
+				host_name: "alpha",
+				online_at: "2026-12-09T00:00:00.000Z",
+				mcp_servers: JSON.stringify(["bound-documents"]),
+				modified_at: "2026-12-09T00:00:00.000Z",
+				deleted: 0,
+			},
+			"site-a",
+		);
+		const app = createMcpRoutes(db, { siteId: "site-a", credentialService: null });
+		expect((await list(app)).servers).toContainEqual(
+			expect.objectContaining({ name: "bound-documents", source: "builtin", enabled: true }),
+		);
+		await app.request("/servers/bound-documents/enabled", {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ enabled: false }),
+		});
+		db.run("UPDATE hosts SET mcp_servers = '[]'");
+		expect((await list(app)).servers).toContainEqual(
+			expect.objectContaining({ name: "bound-documents", source: "builtin", enabled: false }),
+		);
+	});
+
+	it("switches a server off and keeps it listed so it can be switched back on", async () => {
+		const app = createMcpRoutes(db, { siteId: "site-a", credentialService: null });
+		const put = (enabled: unknown) =>
+			app.request("/servers/github/enabled", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ enabled }),
+			});
+		const off = await put(false);
+		expect(off.status).toBe(200);
+		expect(await off.json()).toEqual({ server: "github", enabled: false, changed: true });
+		expect((await list(app)).servers).toContainEqual(
+			expect.objectContaining({ name: "github", enabled: false }),
+		);
+		const on = await put(true);
+		expect(await on.json()).toEqual({ server: "github", enabled: true, changed: true });
+		expect((await list(app)).servers.some((s) => s.name === "github")).toBe(false);
+	});
+
+	it("rejects a non-boolean body", async () => {
+		const app = createMcpRoutes(db, { siteId: "site-a", credentialService: null });
+		const res = await app.request("/servers/github/enabled", {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ enabled: "no" }),
+		});
+		expect(res.status).toBe(400);
+	});
+});

@@ -1457,6 +1457,16 @@ export class BoundClient {
 		);
 	}
 
+	/** Switch a whole MCP server on or off cluster-wide (#167). */
+	async setMcpServerEnabled(
+		server: string,
+		enabled: boolean,
+	): Promise<{ server: string; enabled: boolean; changed: boolean }> {
+		return this.json(`/api/mcp/servers/${encodeURIComponent(server)}/enabled`, "PUT", {
+			enabled,
+		});
+	}
+
 	async cancelThread(threadId: string): Promise<CancelResult> {
 		return this.fetchJson(`/api/status/cancel/${threadId}`, { method: "POST" });
 	}

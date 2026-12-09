@@ -35,6 +35,7 @@ export * from "./files";
 export * from "./host-meta";
 export * from "./hosts";
 export * from "./mcp-auth-challenges";
+export * from "./mcp-server-toggles";
 export * from "./mcp-tool-toggles";
 export * from "./memory-edges";
 export * from "./messages";

@@ -5,6 +5,7 @@
 
 export * from "./advisory-severity.js";
 export * from "./assert.js";
+export * from "./builtin-mcp.js";
 export * from "./cluster-mcp.js";
 export * from "./cluster-mcp-bms.js";
 export * from "./config-schemas.js";

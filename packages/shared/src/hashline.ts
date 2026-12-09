@@ -154,6 +154,58 @@ export function resolveAnchor(lines: string[], anchor: HashlineAnchor): AnchorRe
 	return { ok: true, index: best };
 }
 
+/** An inclusive, 1-based line range resolved from one or two anchors. */
+export type AnchorRangeResolution =
+	{ ok: true; startLine: number; endLine: number } | { ok: false; error: string };
+
+/**
+ * Resolve a `start`/optional `end` anchor pair against file content into an
+ * inclusive 1-based line range. Same matching rules as edits (hash match with
+ * line-hint proximity), so a range read earlier keeps pointing at the same
+ * lines after content shifts. `end` defaults to `start`.
+ */
+export function resolveAnchorRange(
+	content: string,
+	start: string,
+	end?: string,
+): AnchorRangeResolution {
+	const lines = splitLines(content);
+	const startAnchor = parseAnchor(start);
+	if (startAnchor === null) {
+		return { ok: false, error: `malformed anchor "${start}" (expected LINE:HASH)` };
+	}
+	const first = resolveAnchor(lines, startAnchor);
+	if (!first.ok) return { ok: false, error: `anchor "${start}": ${first.error}` };
+	if (end === undefined || end === start) {
+		return { ok: true, startLine: first.index + 1, endLine: first.index + 1 };
+	}
+	const endAnchor = parseAnchor(end);
+	if (endAnchor === null) {
+		return { ok: false, error: `malformed anchor "${end}" (expected LINE:HASH)` };
+	}
+	const last = resolveAnchor(lines, endAnchor);
+	if (!last.ok) return { ok: false, error: `anchor "${end}": ${last.error}` };
+	if (last.index < first.index) {
+		return {
+			ok: false,
+			error: `end anchor (line ${last.index + 1}) resolves before start anchor (line ${first.index + 1})`,
+		};
+	}
+	return { ok: true, startLine: first.index + 1, endLine: last.index + 1 };
+}
+
+/** One rendered line: true 1-based number, content hash, and text. */
+export interface HashlineLine {
+	line: number;
+	hash: string;
+	text: string;
+}
+
+/** Structured form of {@link formatWithHashes} for renderers that need fields, not text. */
+export function toHashlineLines(content: string): HashlineLine[] {
+	return splitLines(content).map((text, i) => ({ line: i + 1, hash: computeLineHash(text), text }));
+}
+
 /**
  * Apply a batch of hashline edits atomically: every anchor is resolved and
  * every range validated against the ORIGINAL content before anything is

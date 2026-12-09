@@ -5,8 +5,11 @@ import {
 	listClusterBmsMcpServers,
 	listClusterRemoteMcpServers,
 	listHostMcpInfo,
+	listMcpDisabledServers,
+	setMcpServerEnabled,
 	setMcpToolEnabled,
 } from "@bound/core";
+import { isBuiltinMcpServerName } from "@bound/shared";
 import { Hono } from "hono";
 import { createMcpBmsRoutes, type McpBmsRoutesDeps } from "./mcp-bms";
 import { createMcpRemoteRoutes, type McpRemoteRoutesDeps } from "./mcp-remote";
@@ -84,6 +87,39 @@ export function createMcpRoutes(
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json({ error: "Failed to update MCP tool", details: message }, 500);
+			}
+		})
+
+		/**
+		 * Switch one whole MCP server on or off (#167). Body: `{ enabled: boolean }`.
+		 * The toggle lives in cluster_config, so it replicates and every host's
+		 * MCP reload disconnects (or reconnects) the server. Works for every
+		 * source: local, cluster-registered, BMS-jailed, and built-in servers.
+		 */
+		.put("/servers/:server/enabled", async (c) => {
+			const server = c.req.param("server");
+			let body: unknown;
+			try {
+				body = await c.req.json();
+			} catch {
+				return c.json({ error: "Request body must be JSON" }, 400);
+			}
+			const enabled =
+				body !== null && typeof body === "object"
+					? (body as { enabled?: unknown }).enabled
+					: undefined;
+			if (typeof enabled !== "boolean") {
+				return c.json({ error: "`enabled` must be a boolean" }, 400);
+			}
+			if (server.trim() === "") {
+				return c.json({ error: "Server name is required" }, 400);
+			}
+			try {
+				const changed = setMcpServerEnabled(db, server, enabled, remote.siteId);
+				return c.json({ server, enabled, changed });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to update MCP server", details: message }, 500);
 			}
 		})
 
@@ -371,16 +407,32 @@ export function createMcpRoutes(
 					listClusterRemoteMcpServers(db).map((entry) => entry.server.name),
 				);
 				const bmsNames = new Set(listClusterBmsMcpServers(db).map((entry) => entry.server.name));
+				const disabledServers = listMcpDisabledServers(db);
 				const listed = new Set(servers.map((server) => server.name));
+				const sourceOf = (name: string) =>
+					isBuiltinMcpServerName(name)
+						? ("builtin" as const)
+						: clusterNames.has(name)
+							? ("cluster" as const)
+							: bmsNames.has(name)
+								? ("bms" as const)
+								: ("local" as const);
 				const annotated = [
 					...servers.map((server) => ({
 						...server,
-						source: clusterNames.has(server.name)
-							? ("cluster" as const)
-							: bmsNames.has(server.name)
-								? ("bms" as const)
-								: ("local" as const),
+						source: sourceOf(server.name),
 					})),
+					// Disabled servers disconnect everywhere, so no host advertises them;
+					// keep them listed so the operator can switch them back on.
+					...[...disabledServers]
+						.filter((name) => !listed.has(name) && !clusterNames.has(name) && !bmsNames.has(name))
+						.map((name) => ({
+							name,
+							hosts: [],
+							tools: [],
+							divergence: [],
+							source: sourceOf(name),
+						})),
 					...[...clusterNames]
 						.filter((name) => !listed.has(name))
 						.map((name) => ({
@@ -400,7 +452,9 @@ export function createMcpRoutes(
 							divergence: [],
 							source: "bms" as const,
 						})),
-				].sort((a, b) => a.name.localeCompare(b.name));
+				]
+					.map((server) => ({ ...server, enabled: !disabledServers.has(server.name) }))
+					.sort((a, b) => a.name.localeCompare(b.name));
 
 				return c.json({ servers: annotated });
 			} catch (error) {

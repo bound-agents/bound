@@ -284,6 +284,25 @@ required; if an OAuth-protected app server has no grant yet, run `bound login --
 reload the app. See the [MCP Apps documentation](https://modelcontextprotocol.io/extensions/apps)
 for server support.
 
+### Built-in document viewer
+
+Every host runs the built-in `bound-documents` MCP App server. It needs no `mcp` config and
+appears in the MCP servers view with a **built-in** badge. Its `show_document` tool opens a file
+from the agent's sandbox filesystem inline in the conversation, scrolls to a line range, and
+highlights ranges. Ranges use the same `LINE:HASH` anchors that the sandbox `read` tool prints,
+so the viewer still finds a line after earlier lines change. The viewer cannot open host files.
+
+The name `bound-documents` is reserved. A `mcp.json` entry, cluster registration, or `bms-mcp
+install` with that name is ignored or rejected, so the agent cannot replace the viewer.
+
+## Switch a server on or off
+
+Every server in the MCP servers view has an on/off switch at the top of its detail panel. This
+includes `mcp.json`, cluster-registered, BMS-jailed, and built-in servers. Switching a server off
+applies to the whole cluster: each host disconnects it, and its tools and apps become unavailable
+to the agent. The server stays listed with an **off** badge, so you can switch it back on. The
+switch does not change any config file.
+
 ## Related documentation
 
 - [MCP feature support](/bound/reference/mcp-support/)

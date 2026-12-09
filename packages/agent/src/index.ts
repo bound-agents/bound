@@ -25,6 +25,12 @@ export {
 } from "./bms-mcp-command";
 export type { BuiltInTool } from "./built-in-tools";
 export { createBuiltInTools } from "./built-in-tools";
+export {
+	buildDocumentView,
+	createDocumentsMcpServer,
+	type DocumentSource,
+	type DocumentViewPayload,
+} from "./builtin-mcp/documents-server";
 export { isBuiltinSkillId } from "./builtin-skill-ids";
 export { predictCacheState } from "./cache-prediction";
 export {
@@ -84,7 +90,13 @@ export {
 	isRelayRequest,
 	updateHostMCPInfo,
 } from "./mcp-bridge";
-export type { MCPServerConfig, Prompt, Tool } from "./mcp-client";
+export type {
+	InProcessMcpServer,
+	InProcessMcpServerFactory,
+	MCPServerConfig,
+	Prompt,
+	Tool,
+} from "./mcp-client";
 export { MCPClient } from "./mcp-client";
 export { McpElicitationBroker, type McpElicitationHandler } from "./mcp-elicitation";
 export { createRelayResourceReader, McpResourceFs } from "./mcp-resource-fs";

@@ -22,6 +22,7 @@ import {
 	clusterBmsMcpServerSchema,
 	clusterRemoteMcpNameSchema,
 	defaultBmsMcpCwd,
+	isBuiltinMcpServerName,
 	toClusterBmsMcpMetadata,
 } from "@bound/shared";
 
@@ -166,6 +167,9 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 	const name = args.name;
 	if (!name || !clusterRemoteMcpNameSchema.safeParse(name).success) {
 		return fail("install needs a valid <name> (letters, digits, '.', '_', '-')", 2);
+	}
+	if (isBuiltinMcpServerName(name)) {
+		return fail(`"${name}" is reserved for a built-in MCP server and cannot be installed`, 2);
 	}
 	if (!args.command) return fail("install needs --command <cmd>", 2);
 	const argv = parseListFlag(args.args);

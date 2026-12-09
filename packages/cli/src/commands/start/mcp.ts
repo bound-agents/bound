@@ -7,7 +7,9 @@ import {
 	AuthChallengeRaisedError,
 	createBmsMcpCommand,
 	createClusterConfigMcpTaskRefStore,
+	createDocumentsMcpServer,
 	createWorkspoolCommand,
+	type DocumentSource,
 	generateMCPCommands,
 	generateRemoteMCPProxyCommands,
 	MCPClient,
@@ -18,7 +20,12 @@ import {
 import type { AppContext } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import type { CommandContext, CommandDefinition } from "@bound/sandbox";
-import { formatError, type Logger, type McpConfig } from "@bound/shared";
+import {
+	BUILTIN_DOCUMENTS_SERVER_NAME,
+	formatError,
+	type Logger,
+	type McpConfig,
+} from "@bound/shared";
 
 /** The slice of `Sandbox.executor` the MCP live-reload paths drive. */
 interface LinuxExecutorCommandSync {
@@ -121,12 +128,37 @@ function bmsSpawnFor(serverCfg: MCPServerConfig): (() => Promise<BmsSubprocess>)
 	};
 }
 
+/**
+ * Late-bound VFS reader for the built-in document viewer (#167). The ClusterFs
+ * is built in Phase 3, after Phase 2 connects MCP servers; until it is set the
+ * viewer's tool answers "VFS not ready" instead of failing the connect.
+ */
+let builtinDocumentSource: DocumentSource | null = null;
+
+export function setBuiltinDocumentSource(source: DocumentSource | null): void {
+	builtinDocumentSource = source;
+}
+
+/** The in-process server factory for a `builtin` entry, by reserved name. */
+function inProcessServerFor(serverCfg: MCPServerConfig) {
+	if (serverCfg.transport !== "builtin") return undefined;
+	if (serverCfg.name === BUILTIN_DOCUMENTS_SERVER_NAME) {
+		return () => createDocumentsMcpServer({ getSource: () => builtinDocumentSource });
+	}
+	return undefined;
+}
+
 /** Production client factory: task references persist in the synced cluster_config (#516). */
 function defaultMcpClientFactory(appContext: AppContext): McpClientFactory {
 	const taskRefStore = createClusterConfigMcpTaskRefStore(appContext.db, appContext.siteId);
 	return (serverCfg) => {
 		const bmsSpawn = bmsSpawnFor(serverCfg);
-		return new MCPClient(serverCfg, { taskRefStore, ...(bmsSpawn && { bmsSpawn }) });
+		const inProcessServer = inProcessServerFor(serverCfg);
+		return new MCPClient(serverCfg, {
+			taskRefStore,
+			...(bmsSpawn && { bmsSpawn }),
+			...(inProcessServer && { inProcessServer }),
+		});
 	};
 }
 
@@ -662,6 +694,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		return (
 			prev !== undefined &&
 			client?.advertisesRoots?.() === true &&
+			"roots" in next &&
 			next.roots !== undefined &&
 			JSON.stringify({ ...prev, roots: undefined }) ===
 				JSON.stringify({ ...next, roots: undefined })
@@ -670,10 +703,11 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	for (const serverCfg of rootsOnly) {
 		const client = mcpClientsMap.get(serverCfg.name);
 		if (!client) continue;
+		const roots = "roots" in serverCfg ? serverCfg.roots : undefined;
 		try {
-			await client.setRoots(serverCfg.roots ?? []);
+			await client.setRoots(roots ?? []);
 			logger.info(`[mcp-reload] Updated roots for ${serverCfg.name}`, {
-				roots: serverCfg.roots,
+				roots,
 			});
 		} catch (error) {
 			logger.warn(`[mcp-reload] Failed to update roots for ${serverCfg.name}`, {

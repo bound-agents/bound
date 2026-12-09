@@ -57,7 +57,13 @@ import {
 	toRouterConfig,
 	wireBackendReadiness,
 } from "./inference.js";
-import { initMcp, reconnectResolvedMcpServer, reloadMcpServers, setBmsMcpHost } from "./mcp.js";
+import {
+	initMcp,
+	reconnectResolvedMcpServer,
+	reloadMcpServers,
+	setBmsMcpHost,
+	setBuiltinDocumentSource,
+} from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { createOAuthCallbackRelayWiring, createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
@@ -321,7 +327,11 @@ async function bootNode(
 	if (clusterFsObj) {
 		const bmsMcpHost = createBmsMcpHost({ clusterFs: clusterFsObj.fs, logger: appContext.logger });
 		setBmsMcpHost(bmsMcpHost);
+		// #167: the built-in document viewer reads from this host's VFS.
+		const vfs = clusterFsObj.fs;
+		setBuiltinDocumentSource({ readFile: (path) => vfs.readFile(path) });
 		stack.defer(async () => {
+			setBuiltinDocumentSource(null);
 			setBmsMcpHost(null);
 			await bmsMcpHost.dispose();
 		});

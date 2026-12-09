@@ -283,7 +283,9 @@ export function createMcpAppsRoutes(
 		serveStdioMcpApp
 			? new Set(
 					localServers()
-						.filter((s) => s.transport === "stdio" || s.transport === "bms")
+						.filter(
+							(s) => s.transport === "stdio" || s.transport === "bms" || s.transport === "builtin",
+						)
 						.map((s) => s.name),
 				)
 			: new Set();

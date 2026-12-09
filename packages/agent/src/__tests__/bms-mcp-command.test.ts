@@ -87,6 +87,12 @@ describe("bms-mcp command (#467)", () => {
 		expect(ok.exitCode).toBe(0);
 	});
 
+	it("refuses reserved built-in server names", async () => {
+		const result = await run({ action: "install", name: "bound-documents", command: "node" });
+		expect(result.exitCode).toBe(2);
+		expect(result.stderr).toContain("reserved for a built-in MCP server");
+	});
+
 	it("validates install input", async () => {
 		expect((await run({ action: "install" })).exitCode).toBe(2);
 		expect((await run({ action: "install", name: "bad name", command: "c" })).exitCode).toBe(2);

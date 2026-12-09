@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { BuiltinMcpServerEntry } from "./builtin-mcp.js";
 import { durationMsSchema, durationStringSchema } from "./durations.js";
 
 // Config schemas use Zod strict mode throughout so unknown keys fail parse
@@ -932,7 +933,13 @@ export const mcpSchema = z
 	})
 	.strict();
 
-export type McpConfig = z.infer<typeof mcpSchema>;
+/**
+ * Effective MCP config: the file-facing servers plus daemon-injected built-in
+ * entries (#167). Files never parse a `builtin` member (see `mcpSchema`).
+ */
+export type McpConfig = {
+	servers: Array<z.infer<typeof mcpServerSchema> | BuiltinMcpServerEntry>;
+};
 
 // Memory Config — caps on pinned-memory creation as a context-management
 // control. Enabled by default: when memory.json is absent the loader skips it,
