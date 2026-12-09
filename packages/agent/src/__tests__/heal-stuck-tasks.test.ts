@@ -506,6 +506,20 @@ describe("healStuckTasks", () => {
 			expect(updated?.status).toBe("pending");
 			expect(updated?.next_run_at).not.toBeNull();
 		});
+		for (const status of ["completed", "failed", "cancelled"] as const) {
+			it(`revives a consolidation task stuck in ${status} state (perpetual system task)`, () => {
+				cleanupDb();
+				const taskId = randomUUID();
+				insertStuckTask(taskId, "consolidation", status, 0, '{"interval_ms":14400000}');
+
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(1);
+				const updated = db
+					.query("SELECT status, next_run_at FROM tasks WHERE id = ?")
+					.get(taskId) as Partial<Task> | undefined;
+				expect(updated?.status).toBe("pending");
+				expect(updated?.next_run_at).not.toBeNull();
+			});
+		}
 
 		it("revives an event task stuck in completed state", () => {
 			cleanupDb();

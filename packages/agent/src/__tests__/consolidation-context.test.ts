@@ -1,7 +1,7 @@
 /**
  * Date-suffix grouping in buildConsolidationContext: keys whose trailing
  * segment is date-shaped (any year) cluster on their shared prefix; keys
- * whose trailing segment is not a date stay distinct.
+ * whose trailing segment is not a date are not merged at the exact-key level.
  */
 import type { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
@@ -53,7 +53,7 @@ describe("buildConsolidationContext date-suffix grouping", () => {
 		addMemory(db, "curiosity:topic-a:2027-03-02");
 		addMemory(db, "curiosity:topic-a:2031-12-31");
 		const out = buildConsolidationContext(db);
-		expect(out).toContain("curiosity:topic-a (3 entries)");
+		expect(out).toContain("### curiosity:topic-a (3 entries)");
 	});
 
 	it("clusters compact, quarter, month, and timestamped date shapes", () => {
@@ -62,14 +62,18 @@ describe("buildConsolidationContext date-suffix grouping", () => {
 		addMemory(db, "research:topic-b:2028-02");
 		addMemory(db, "research:topic-b:2029-05-06T0930");
 		const out = buildConsolidationContext(db);
-		expect(out).toContain("research:topic-b (4 entries)");
+		expect(out).toContain("### research:topic-b (4 entries)");
 	});
 
 	it("does not strip non-date trailing segments", () => {
+		// Two dated keys strip to curiosity:topic-c; 2027-plan is not a date, so
+		// the exact-key level sees only 2 entries and no topic-c cluster forms.
+		// All three fall through to the top-level namespace instead.
+		addMemory(db, "curiosity:topic-c:2027-01-01");
+		addMemory(db, "curiosity:topic-c:2027-02-01");
 		addMemory(db, "curiosity:topic-c:2027-plan");
-		addMemory(db, "curiosity:topic-c:v2");
-		addMemory(db, "curiosity:topic-c:123");
 		const out = buildConsolidationContext(db);
-		expect(out).not.toContain("curiosity:topic-c (3 entries)");
+		expect(out).not.toContain("### curiosity:topic-c (");
+		expect(out).toContain("### curiosity (3 entries)");
 	});
 });

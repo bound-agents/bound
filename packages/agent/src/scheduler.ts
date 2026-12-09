@@ -806,14 +806,16 @@ export function healStuckTasks(
 			//      recovery, only a repeated WARN ("recovering stuck row") — the
 			//      reported log spam. Such rows are excluded so they settle.
 			//
-			// Heartbeats also recover from 'completed' (#104). A heartbeat passes
-			// transiently through status='completed' between the completion write and
+			// Heartbeats and consolidation also recover from 'completed' (#104). Both are
+			// perpetual system tasks (uncancellable by design) that pass transiently
+			// through status='completed' between the completion write and
 			// rescheduleHeartbeat; if a crash/eviction lands in that window (or
-			// rescheduleHeartbeat early-returns), the heartbeat is left stuck in
-			// 'completed' with nothing to re-arm it. Heartbeats are perpetual, so
-			// 'completed' is a recoverable wedge for them. Cron's own 'completed' wedge
-			// is truly terminal (cron re-arms via next_run_at, not by needing a status
-			// flip) so it is deliberately excluded here.
+			// rescheduleHeartbeat early-returns), the task is left stuck in 'completed'
+			// with nothing to re-arm it. Because they are perpetual, 'failed',
+			// 'cancelled', and 'completed' are all recoverable wedges for them — a
+			// consolidation row outside this predicate stays dead forever. Cron's own
+			// 'completed' wedge is truly terminal (cron re-arms via next_run_at, not by
+			// needing a status flip) so it is deliberately excluded here.
 			//
 			// Event tasks also recover from 'completed', for a different reason than
 			// heartbeats: resetEventTask's own status='pending' write (immediately
@@ -839,7 +841,7 @@ export function healStuckTasks(
 			  AND claimed_by IS NOT NULL
 			  AND claimed_at < ?
 			  AND (
-			    (type = 'heartbeat' AND status IN ('failed', 'cancelled', 'completed'))
+			    (type IN ('heartbeat', 'consolidation') AND status IN ('failed', 'cancelled', 'completed'))
 			    OR (type = 'event' AND status IN ('failed', 'completed'))
 			    OR (type = 'cron' AND status = 'failed')
 			    OR (type = 'deferred' AND status = 'failed' AND consecutive_failures < ?)

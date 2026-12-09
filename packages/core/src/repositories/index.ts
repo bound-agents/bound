@@ -52,6 +52,7 @@ export * from "./queries/get-rss-feed-with-task";
 export * from "./queries/get-webhook-with-task";
 export * from "./queries/interrupted-tool-use";
 export * from "./queries/mcp-tool-call-counts";
+export * from "./queries/memory-consolidation";
 export * from "./queries/memory-graph-neighbors";
 export * from "./queries/memory-summary-children";
 export * from "./queries/memory-with-source";

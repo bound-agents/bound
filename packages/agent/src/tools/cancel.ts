@@ -61,10 +61,10 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 
 				if (payloadMatch) {
 					// Find all pending/claimed tasks whose payload contains the match string.
-					// Heartbeat tasks are excluded — they are uncancellable by design.
+					// Heartbeat and consolidation tasks are excluded — they are uncancellable by design.
 					const tasks = ctx.db
 						.prepare(
-							"SELECT id FROM tasks WHERE payload LIKE ? AND type != 'heartbeat' AND status IN ('pending', 'claimed') AND deleted = 0",
+							"SELECT id FROM tasks WHERE payload LIKE ? AND type NOT IN ('heartbeat', 'consolidation') AND status IN ('pending', 'claimed') AND deleted = 0",
 						)
 						.all(`%${payloadMatch}%`) as Array<{ id: string }>;
 
@@ -103,11 +103,12 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 					return `Error: Task not found: ${taskId}`;
 				}
 
-				// Heartbeat tasks are uncancellable by design — the scheduler healer
-				// re-arms them on every tick regardless of status. Allowing a cancel
-				// just leaves the task in a wedged state until the healer fires.
-				if (existing.type === "heartbeat") {
-					return "Error: Cannot cancel heartbeat tasks (uncancellable by design)";
+				// Heartbeat and consolidation tasks are perpetual system tasks,
+				// uncancellable by design — the scheduler healer re-arms them on every
+				// tick regardless of status. Allowing a cancel just leaves the task in a
+				// wedged state until the healer fires.
+				if (existing.type === "heartbeat" || existing.type === "consolidation") {
+					return `Error: Cannot cancel ${existing.type} tasks (uncancellable by design)`;
 				}
 
 				// Webhook handlers, scheduled pre-checks, and connector subscriptions

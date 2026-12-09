@@ -51,15 +51,15 @@ describe("cancel tool — heartbeat guard", () => {
 	}
 
 	function insertTask(opts: {
-		type: "heartbeat" | "cron" | "deferred";
+		type: "heartbeat" | "consolidation" | "cron" | "deferred";
 		status?: string;
 		payload?: string | null;
 	}): string {
 		const taskId = randomUUID();
 		const now = new Date().toISOString();
 		const triggerSpec =
-			opts.type === "heartbeat"
-				? JSON.stringify({ type: "heartbeat", interval_ms: 1_800_000 })
+			opts.type === "heartbeat" || opts.type === "consolidation"
+				? JSON.stringify({ type: opts.type, interval_ms: 1_800_000 })
 				: opts.type === "cron"
 					? JSON.stringify({ type: "cron", expression: "0 * * * *" })
 					: JSON.stringify({ type: "deferred", run_at: now });
@@ -92,10 +92,36 @@ describe("cancel tool — heartbeat guard", () => {
 		const result = await tool.execute({ task_id: taskId });
 
 		expect(result).toContain("Error");
-		expect(result).toContain("heartbeat");
+		expect(result).toBe("Error: Cannot cancel heartbeat tasks (uncancellable by design)");
 
 		// Task must still be in its original status
 		const row = db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as {
+			status: string;
+		};
+		expect(row.status).toBe("pending");
+	});
+
+	it("refuses to cancel a consolidation task by task_id", async () => {
+		const taskId = insertTask({ type: "consolidation" });
+		const tool = createCancelTool(makeCtx());
+
+		const result = await tool.execute({ task_id: taskId });
+
+		expect(result).toBe("Error: Cannot cancel consolidation tasks (uncancellable by design)");
+		const row = db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as {
+			status: string;
+		};
+		expect(row.status).toBe("pending");
+	});
+
+	it("payload_match never cancels consolidation tasks", async () => {
+		const id = insertTask({ type: "consolidation", payload: "consolidation:shared" });
+		const tool = createCancelTool(makeCtx());
+
+		const result = await tool.execute({ payload_match: "consolidation:shared" });
+
+		expect(result).toContain("No tasks found");
+		const row = db.query("SELECT status FROM tasks WHERE id = ?").get(id) as {
 			status: string;
 		};
 		expect(row.status).toBe("pending");
