@@ -158,7 +158,7 @@ bound service uninstall [--config-dir DIR] [--purge-env]
 bound service status [--config-dir DIR]
 bound service stop
 bound service restart [--config-dir DIR] [--no-wait]
-bound service upgrade [--config-dir DIR] [--version TAG] [--repo OWNER/REPO] [--readiness-timeout MS]
+bound service upgrade [--config-dir DIR] [--version TAG] [--repo OWNER/REPO] [--readiness-timeout MS] [--local PATH]
 bound service preflight [--config-dir DIR] --db-path FILE
 ```
 
@@ -169,7 +169,7 @@ bound service preflight [--config-dir DIR] --db-path FILE
 | `status` | Prints the manager state, supervisor record, and whether the daemon PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
 | `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux and Windows). |
 | `restart` | Signals a supervised daemon to stop gracefully so the supervisor respawns it. Waits for the respawn unless `--no-wait` is set. |
-| `upgrade` | Downloads a release, verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
+| `upgrade` | Downloads a release (or reads a local build with `--local`), verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
 | `preflight` | Loads the configuration and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
 
 Notes on `install`:
@@ -193,9 +193,11 @@ Notes on `upgrade`:
 | `--sha256sums-sig-url URL` | none | Detached ML-DSA-87 signature over the exact `SHA256SUMS` bytes, raw or base64. Needs `--signing-public-key`. |
 | `--signing-public-key KEY` | none | Base64 SPKI ML-DSA-87 public key. A signature that does not verify fails the upgrade before any digest is trusted. |
 | `--outcome-file PATH` | none | Write `{ version, ok, error, finished_at }` as JSON when the upgrade ends. The staged rollout uses it. |
+| `--local PATH` | none | Install from a local build instead of a release: a directory such as `dist/` holding `bound` and the installed siblings, or one `bound` binary. Skips the GitHub lookup, the download, and `SHA256SUMS`. Cannot be combined with `--artifact-url-template` or `--sha256sums-sig-url`. See [Upgrade from a local build](/bound/operations/run-as-service/#upgrade-from-a-local-build). |
 
-- It requires the compiled `bound` binary and a running supervised service for that binary. It
-  supports `darwin-arm64`, `linux-amd64`, `linux-arm64`, and `windows-x64`.
+- It requires the compiled `bound` binary and a running supervised service for that binary.
+  Release upgrades support `darwin-arm64`, `linux-amd64`, `linux-arm64`, and `windows-x64`;
+  `--local` works on any host.
 - It upgrades `boundctl` and `boundless` too when they sit in the same directory as `bound`.
 - It replaces each installed binary atomically so a running process keeps its original file, and
   retains the previous binaries as `<binary>.prev`.

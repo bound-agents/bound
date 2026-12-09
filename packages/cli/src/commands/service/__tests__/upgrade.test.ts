@@ -861,3 +861,227 @@ describe("runServiceUpgrade on Windows", () => {
 		);
 	});
 });
+
+describe("runServiceUpgrade --local", () => {
+	let distDir: string;
+
+	/** Writes `local-<name>` into dist/ under each given file name. */
+	function build(names: readonly string[]): void {
+		distDir = join(root, "dist");
+		mkdirSync(distDir, { recursive: true });
+		for (const name of names) {
+			writeFileSync(join(distDir, name), `local-${name.replace(/(-[a-z0-9-]+)?(\.exe)?$/, "")}`, {
+				mode: 0o755,
+			});
+		}
+	}
+
+	function installSiblings(exe = ""): void {
+		writeFileSync(join(binDir, `boundctl${exe}`), "old-boundctl", { mode: 0o755 });
+		writeFileSync(join(binDir, `boundless${exe}`), "old-boundless", { mode: 0o755 });
+	}
+
+	const crashOnFirstRestart: () => ServiceUpgradeDeps["restart"] = () => async () => {
+		restarts += 1;
+		if (restarts === 1) {
+			alive.delete(OLD_CHILD);
+			writeSupervisorState(
+				stateFile,
+				state({
+					childPid: null,
+					lastEvent: { ...state().lastEvent, kind: "crash", exitCode: 1 },
+				}),
+			);
+			return 1;
+		}
+		return 0;
+	};
+
+	it("installs bound and its siblings from a dist/ directory without any network call", async () => {
+		installSiblings();
+		build(["bound", "boundctl", "boundless"]);
+		const inodeBefore = statSync(execPath).ino;
+		const runPreflight = async (argv: string[], cwd: string) => {
+			expect(argv[0]).toBe(`${execPath}.next`);
+			expect(read(argv[0] as string)).toBe("local-bound");
+			return inProcessPreflight(argv, cwd);
+		};
+		const code = await runServiceUpgrade(args({ local: distDir }), deps({ runPreflight }));
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(fetched).toEqual([]);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			const path = join(binDir, name);
+			expect(read(path)).toBe(`local-${name}`);
+			expect(read(`${path}.prev`)).toBe(`old-${name}`);
+			if (POSIX) expect(statSync(path).mode & 0o777).toBe(0o755);
+			// The build output is copied, never moved.
+			expect(read(join(distDir, name))).toBe(`local-${name}`);
+		}
+		if (POSIX) expect(statSync(execPath).ino).not.toBe(inodeBefore);
+		expect(stagedFiles()).toEqual([]);
+		expect(preflightCalls).toHaveLength(1);
+		expect(restarts).toBe(1);
+		const log = logs.join("\n");
+		expect(log).toContain(`Upgrading to the local build in ${distDir}`);
+		expect(log).not.toContain("SHA256SUMS");
+		expect(log).toContain("complete.");
+	});
+
+	it("accepts a single bound binary and takes siblings from beside it", async () => {
+		installSiblings();
+		build(["bound", "boundctl", "boundless"]);
+		const code = await runServiceUpgrade(args({ local: join(distDir, "bound") }), deps());
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			expect(read(join(binDir, name))).toBe(`local-${name}`);
+		}
+	});
+
+	it("leaves an installed sibling alone when a single binary has no counterpart beside it", async () => {
+		installSiblings();
+		distDir = join(root, "single");
+		mkdirSync(distDir);
+		const single = join(distDir, "bound-custom");
+		writeFileSync(single, "local-bound", { mode: 0o755 });
+		const code = await runServiceUpgrade(args({ local: single }), deps());
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(read(execPath)).toBe("local-bound");
+		expect(read(join(binDir, "boundctl"))).toBe("old-boundctl");
+		expect(existsSync(join(binDir, "boundctl.prev"))).toBe(false);
+		expect(logs.join("\n")).toContain("leaving the installed boundctl, boundless unchanged");
+	});
+
+	it("finds release-asset names in the directory", async () => {
+		installSiblings();
+		build([`bound-${TARGET}`, `boundctl-${TARGET}`, `boundless-${TARGET}`]);
+		expect(await runServiceUpgrade(args({ local: distDir }), deps())).toBe(0);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			expect(read(join(binDir, name))).toBe(`local-${name}`);
+		}
+	});
+
+	it("refuses a directory missing an installed sibling before staging anything", async () => {
+		installSiblings();
+		build(["bound", "boundctl"]);
+		expect(await runServiceUpgrade(args({ local: distDir }), deps())).toBe(1);
+		expect(errors.join("\n")).toContain(`${distDir} has no boundless`);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(preflightCalls).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("refuses a missing path, a directory without bound, and the installed binaries themselves", async () => {
+		expect(await runServiceUpgrade(args({ local: join(root, "nope") }), deps())).toBe(1);
+		expect(errors.pop()).toContain(`${join(root, "nope")} does not exist`);
+
+		build(["boundctl"]);
+		expect(await runServiceUpgrade(args({ local: distDir }), deps())).toBe(1);
+		expect(errors.pop()).toContain(`${distDir} has no bound`);
+
+		expect(await runServiceUpgrade(args({ local: binDir }), deps())).toBe(1);
+		expect(errors.pop()).toContain("is the installed binary");
+		expect(await runServiceUpgrade(args({ local: execPath }), deps())).toBe(1);
+		expect(errors.pop()).toContain("is the installed binary");
+
+		expect(read(execPath)).toBe("old-bound");
+		expect(stagedFiles()).toEqual([]);
+		expect(fetched).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("installs a local build on a host with no published release target", async () => {
+		build(["bound"]);
+		const code = await runServiceUpgrade(
+			args({ local: distDir }),
+			deps({ platform: "darwin", arch: "x64" }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(read(execPath)).toBe("local-bound");
+	});
+
+	it("aborts before the swap when the local build fails preflight", async () => {
+		build(["bound"]);
+		breakModelBackends();
+		expect(await runServiceUpgrade(args({ local: distDir }), deps())).toBe(1);
+		expect(errors.join("\n")).toContain("preflight of the new binary exited 1");
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(0);
+	});
+
+	it("rolls a POSIX local swap back when the new daemon crashes", async () => {
+		installSiblings();
+		build(["bound", "boundctl", "boundless"]);
+		expect(
+			await runServiceUpgrade(args({ local: distDir }), deps({ restart: crashOnFirstRestart() })),
+		).toBe(1);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			const path = join(binDir, name);
+			expect(read(path)).toBe(`old-${name}`);
+			if (POSIX) expect(statSync(path).mode & 0o777).toBe(0o755);
+		}
+		expect(restarts).toBe(2);
+		expect(errors.join("\n")).toContain(
+			"Rolled back to the previous binaries and restarted the daemon.",
+		);
+	});
+
+	describe("on Windows", () => {
+		function setupWindows(): void {
+			execPath = join(binDir, "bound.exe");
+			writeFileSync(execPath, "old-bound");
+			installSiblings(".exe");
+			writeSupervisorState(stateFile, state());
+			build(["bound.exe", "boundctl.exe", "boundless.exe"]);
+		}
+		const winDeps = (o: Partial<ServiceUpgradeDeps> = {}) =>
+			deps({ platform: "win32", arch: "x64", execPath, main: "B:/~BUN/root/bound.exe", ...o });
+
+		it("locates the .exe builds and swaps them in by renaming the live binaries aside", async () => {
+			setupWindows();
+			const code = await runServiceUpgrade(args({ local: distDir }), winDeps());
+			expect(errors).toEqual([]);
+			expect(code).toBe(0);
+			expect(fetched).toEqual([]);
+			for (const name of ["bound", "boundctl", "boundless"]) {
+				const path = join(binDir, `${name}.exe`);
+				expect(read(path)).toBe(`local-${name}`);
+				expect(read(`${path}.prev`)).toBe(`old-${name}`);
+			}
+			expect(stagedFiles()).toEqual([]);
+			expect(restarts).toBe(1);
+		});
+
+		it("accepts a single bound.exe and finds its .exe siblings", async () => {
+			setupWindows();
+			expect(await runServiceUpgrade(args({ local: join(distDir, "bound.exe") }), winDeps())).toBe(
+				0,
+			);
+			for (const name of ["bound", "boundctl", "boundless"]) {
+				expect(read(join(binDir, `${name}.exe`))).toBe(`local-${name}`);
+			}
+		});
+
+		it("rolls the rename-aside local swap back when the new daemon crashes", async () => {
+			setupWindows();
+			expect(
+				await runServiceUpgrade(
+					args({ local: distDir }),
+					winDeps({ restart: crashOnFirstRestart() }),
+				),
+			).toBe(1);
+			for (const name of ["bound", "boundctl", "boundless"]) {
+				expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
+			}
+			expect(restarts).toBe(2);
+			expect(errors.join("\n")).toContain(
+				"Rolled back to the previous binaries and restarted the daemon.",
+			);
+		});
+	});
+});

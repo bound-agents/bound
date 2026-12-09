@@ -92,6 +92,8 @@ OPTIONS:
   bound service upgrade             Install the latest release: verify SHA256SUMS, preflight a DB copy,
                                     swap the binaries, restart, and roll back if the daemon fails
   bound service upgrade --version v0.0.277 --repo owner/repo --readiness-timeout 60000
+  bound service upgrade --local ./dist
+                                    Install a local build (dist/ or one bound binary) instead of a release
   bound service preflight --db-path FILE
                                     Load the config and open FILE at the current schema, then exit
 
@@ -451,6 +453,10 @@ function buildServiceCommands(action: ServiceAction) {
 				),
 				signingPublicKey: stringFlag("Base64 SPKI ML-DSA-87 key for --sha256sums-sig-url", "key"),
 				outcomeFile: stringFlag("Write a JSON outcome record here when the upgrade ends", "path"),
+				local: stringFlag(
+					"Install from a local build (a dist/ directory or one bound binary) instead of a release",
+					"path",
+				),
 			},
 		},
 		async func(
@@ -465,8 +471,18 @@ function buildServiceCommands(action: ServiceAction) {
 				sha256sumsSigUrl?: string;
 				signingPublicKey?: string;
 				outcomeFile?: string;
+				local?: string;
 			},
 		) {
+			if (
+				flags.local !== undefined &&
+				(flags.artifactUrlTemplate !== undefined || flags.sha256sumsSigUrl !== undefined)
+			) {
+				this.io.error(
+					"Error: --local installs a local build; it does not take --artifact-url-template or --sha256sums-sig-url",
+				);
+				return exitWith(this, 1);
+			}
 			if ((flags.artifactUrlTemplate === undefined) !== (flags.sha256sumsUrl === undefined)) {
 				this.io.error("Error: --artifact-url-template and --sha256sums-url go together");
 				return exitWith(this, 1);
@@ -492,6 +508,7 @@ function buildServiceCommands(action: ServiceAction) {
 					? { signature: { url: flags.sha256sumsSigUrl, publicKey: flags.signingPublicKey } }
 					: {}),
 				...(flags.outcomeFile !== undefined ? { outcomeFile: resolve(flags.outcomeFile) } : {}),
+				...(flags.local !== undefined ? { local: resolve(flags.local) } : {}),
 			};
 			exitWith(this, await action(this, { command: "upgrade", args }));
 		},

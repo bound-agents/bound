@@ -438,6 +438,25 @@ describe("service install / uninstall / status / stop routing", () => {
 			"--sha256sums-sig-url and --signing-public-key go together",
 		);
 
+		// --local installs a local build and refuses download-source flags.
+		const localWithSource = captureIO();
+		expect(
+			await main(
+				[
+					"service",
+					"upgrade",
+					"--local",
+					"dist",
+					"--artifact-url-template",
+					"https://example.test/{tag}/{asset}",
+					"--sha256sums-url",
+					"https://example.test/SHA256SUMS",
+				],
+				localWithSource.io,
+			),
+		).toBe(1);
+		expect(localWithSource.errors.join("\n")).toContain("--local installs a local build");
+
 		// `bound doctor` routes through its lazy command handler.
 		const doctor = captureIO();
 		expect(await main(["doctor", "--config-dir", missing], doctor.io)).toBe(1);

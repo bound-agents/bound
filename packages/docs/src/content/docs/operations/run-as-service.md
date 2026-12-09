@@ -161,6 +161,29 @@ For a mirror, pass `--artifact-url-template` and `--sha256sums-url`; add `--sha2
 and `--signing-public-key` to require an ML-DSA-87 signature over `SHA256SUMS`. See
 [`bound service`](/bound/operations/cli/#bound-service) for the flags.
 
+### Upgrade from a local build
+
+To install binaries you built yourself, pass `--local` with the build output directory or a single
+`bound` binary:
+
+```bash
+bun run build
+bound service upgrade --config-dir ~/bound/config --local ./dist        # bound, boundctl, boundless
+bound service upgrade --config-dir ~/bound/config --local ./dist/bound  # one binary
+```
+
+`--local` skips the GitHub lookup, the download, and `SHA256SUMS`, then runs the same preflight,
+swap, restart, and rollback as a release upgrade. It also works on hosts with no published release
+binary, such as Intel Macs.
+
+- A directory must hold every binary installed beside `bound`, named `bound`, `boundctl`, and
+  `boundless` (with `.exe` on Windows) as `bun run build` writes them, or by their release asset
+  names such as `bound-linux-amd64`. A missing one stops the upgrade before anything is staged.
+- A single binary replaces `bound`. `boundctl` and `boundless` from the same directory replace
+  the installed ones when present; otherwise the installed ones stay as they are.
+- The build files are copied, never moved. `--local` refuses a path that is the installed binary
+  itself.
+
 ## Roll out a release across the cluster
 
 `boundctl rollout set v0.0.280` upgrades every host in the cluster, one at a time: spokes first in

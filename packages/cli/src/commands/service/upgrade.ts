@@ -13,6 +13,10 @@
 //   6. Restart the supervised daemon and watch supervisor.json until it has run
 //      the new binary for a stability window. Any failure renames the `.prev`
 //      copies back and restarts again.
+//
+// `--local <path>` replaces steps 1-2: the binaries come from a build output
+// directory (or a single `bound` binary) on this host, with no download and no
+// SHA256SUMS. Steps 3-6 run unchanged.
 
 import { Database } from "bun:sqlite";
 import {
@@ -21,12 +25,15 @@ import {
 	existsSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
@@ -61,6 +68,12 @@ export interface ServiceUpgradeArgs {
 	readonly source?: UpgradeSource;
 	/** Verify a detached ML-DSA-87 signature over SHA256SUMS before trusting any digest. */
 	readonly signature?: ManifestSignature;
+	/**
+	 * Install from a local build instead of a release (#531): a directory such as
+	 * `dist/` holding `bound` and its siblings, or the path of one `bound` binary.
+	 * Skips the release lookup, the download, and SHA256SUMS.
+	 */
+	readonly local?: string;
 }
 
 interface UpgradeSource {
@@ -663,6 +676,135 @@ export async function runServiceUpgrade(
 	return code;
 }
 
+/** Local build files to install, one per slot, read from `--local`. */
+interface LocalBuild {
+	/** How the logs name the build. */
+	label: string;
+	slots: UpgradeSlot[];
+	binaries: Uint8Array[];
+	/** Installed siblings a single-binary `--local` left alone. */
+	skipped: string[];
+}
+
+function isFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function sameFile(a: string, b: string): boolean {
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Locates each slot's replacement under `local`. A directory must hold every
+ * installed binary, by its plain name (`bound`, as `bun run build` writes
+ * `dist/`) or its release asset name (`bound-linux-amd64`). A single file
+ * replaces `bound`; siblings come from beside it when present and otherwise
+ * stay as installed.
+ */
+function resolveLocalBuild(
+	local: string,
+	slots: readonly UpgradeSlot[],
+	names: readonly string[],
+	exe: string,
+	target: ReleaseTarget | null,
+): Result<LocalBuild, string> {
+	const path = resolve(local);
+	if (!existsSync(path)) return err(`--local ${path} does not exist`);
+	const isDir = statSync(path).isDirectory();
+	const dir = isDir ? path : dirname(path);
+	const candidates = (name: string) => [
+		join(dir, `${name}${exe}`),
+		...(target === null ? [] : [join(dir, `${name}-${target}${exe}`)]),
+	];
+	const build: LocalBuild = {
+		label: isDir ? `the local build in ${path}` : `the local build ${path}`,
+		slots: [],
+		binaries: [],
+		skipped: [],
+	};
+	for (const [index, slot] of slots.entries()) {
+		const name = names[index] as string;
+		let source: string | undefined;
+		if (index === 0 && !isDir) {
+			if (!isFile(path)) return err(`--local ${path} is not a regular file`);
+			source = path;
+		} else {
+			source = candidates(name).find(isFile);
+		}
+		if (source === undefined) {
+			if (!isDir) {
+				build.skipped.push(name);
+				continue;
+			}
+			const wanted = candidates(name).map((c) => c.slice(dir.length + 1));
+			return err(`${path} has no ${wanted.join(" or ")}`);
+		}
+		if (sameFile(source, slot.dest)) {
+			return err(
+				`--local ${source} is the installed binary ${slot.dest}; point it at a build output instead`,
+			);
+		}
+		let bytes: Uint8Array;
+		try {
+			bytes = new Uint8Array(readFileSync(source));
+		} catch (error) {
+			return err(`reading ${source} failed: ${errorMessage(error)}`);
+		}
+		if (bytes.length === 0) return err(`${source} is empty`);
+		build.slots.push(slot);
+		build.binaries.push(bytes);
+	}
+	return ok(build);
+}
+
+/** The slots and verified binaries to install, from a release or a local build. */
+async function resolveBinaries(
+	deps: ServiceUpgradeDeps,
+	args: ServiceUpgradeArgs,
+	paths: ServicePaths,
+	target: ReleaseTarget | null,
+): Promise<Result<{ label: string; slots: UpgradeSlot[]; binaries: Uint8Array[] }, string>> {
+	const binDir = dirname(paths.execPath);
+	const exe = deps.platform === "win32" ? ".exe" : "";
+	const names = ["bound", ...SIBLINGS.filter((name) => existsSync(join(binDir, `${name}${exe}`)))];
+	const slots: UpgradeSlot[] = names.map((name, index) => ({
+		dest: index === 0 ? paths.execPath : join(binDir, `${name}${exe}`),
+		asset: target === null ? `${name}${exe}` : `${name}-${target}${exe}`,
+	}));
+
+	if (args.local !== undefined) {
+		const build = resolveLocalBuild(args.local, slots, names, exe, target);
+		if (!build.ok) return build;
+		deps.io.log(`Upgrading to ${build.value.label}.`);
+		if (build.value.skipped.length > 0) {
+			deps.io.log(
+				`No ${build.value.skipped.join(", ")} beside ${resolve(args.local)}; leaving the installed ${build.value.skipped.join(", ")} unchanged.`,
+			);
+		}
+		return ok(build.value);
+	}
+
+	if (target === null) return err("no release target for this host");
+	const release: Result<Release, string> = args.source
+		? ok(releaseFromSource(args.source, normalizeVersion(args.version), slots))
+		: await fetchRelease(deps, args.repo, normalizeVersion(args.version));
+	if (!release.ok) return release;
+	deps.io.log(`Upgrading to ${release.value.tag} (${target}).`);
+
+	const binaries = await downloadVerified(deps, release.value, slots, args.signature);
+	if (!binaries.ok) return binaries;
+	deps.io.log(`Verified ${slots.map((s) => s.asset).join(", ")} against SHA256SUMS.`);
+	return ok({ label: release.value.tag, slots, binaries: binaries.value });
+}
+
 async function runUpgradeSteps(
 	args: ServiceUpgradeArgs,
 	overrides: Partial<ServiceUpgradeDeps>,
@@ -673,8 +815,9 @@ async function runUpgradeSteps(
 		return 1;
 	};
 
+	// A local build needs no published release target; the platform alone picks `.exe` and the swap.
 	const target = releaseTarget(deps.platform, deps.arch);
-	if (!target.ok) return fail(target.error);
+	if (!target.ok && args.local === undefined) return fail(target.error);
 	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main);
 	if (paths.scriptPath !== null) {
 		return fail(
@@ -684,27 +827,11 @@ async function runUpgradeSteps(
 	const supervised = checkSupervised(deps, paths);
 	if (!supervised.ok) return fail(supervised.error);
 
-	const binDir = dirname(paths.execPath);
-	const exe = target.value === "windows-x64" ? ".exe" : "";
-	const slots: UpgradeSlot[] = [
-		{ dest: paths.execPath, asset: `bound-${target.value}${exe}` },
-		...SIBLINGS.filter((name) => existsSync(join(binDir, `${name}${exe}`))).map((name) => ({
-			dest: join(binDir, `${name}${exe}`),
-			asset: `${name}-${target.value}${exe}`,
-		})),
-	];
+	const resolved = await resolveBinaries(deps, args, paths, target.ok ? target.value : null);
+	if (!resolved.ok) return fail(resolved.error);
+	const { label, slots, binaries } = resolved.value;
 
-	const release: Result<Release, string> = args.source
-		? ok(releaseFromSource(args.source, normalizeVersion(args.version), slots))
-		: await fetchRelease(deps, args.repo, normalizeVersion(args.version));
-	if (!release.ok) return fail(release.error);
-	deps.io.log(`Upgrading to ${release.value.tag} (${target.value}).`);
-
-	const binaries = await downloadVerified(deps, release.value, slots, args.signature);
-	if (!binaries.ok) return fail(binaries.error);
-	deps.io.log(`Verified ${slots.map((s) => s.asset).join(", ")} against SHA256SUMS.`);
-
-	const staged = await stageAndPreflight(deps, paths, slots, binaries.value);
+	const staged = await stageAndPreflight(deps, paths, slots, binaries);
 	if (!staged.ok) {
 		removeStaged(slots);
 		return fail(`${staged.error}\nThe installed binaries and the running service are unchanged.`);
@@ -716,7 +843,7 @@ async function runUpgradeSteps(
 		removeStaged(slots);
 		return fail(swapped.error);
 	}
-	deps.io.log(`Installed ${release.value.tag}; previous binaries kept as *.prev.`);
+	deps.io.log(`Installed ${label}; previous binaries kept as *.prev.`);
 
 	let failure: string | null;
 	try {
@@ -725,7 +852,7 @@ async function runUpgradeSteps(
 		failure = `restarting the new binaries threw: ${errorMessage(error)}`;
 	}
 	if (failure === null) {
-		deps.io.log(`Upgrade to ${release.value.tag} complete.`);
+		deps.io.log(`Upgrade to ${label} complete.`);
 		return 0;
 	}
 
