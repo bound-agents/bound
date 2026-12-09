@@ -446,6 +446,82 @@ describe("runServiceUpgrade release verification", () => {
 		expect(stagedFiles()).toEqual([]);
 		expect(read(execPath)).toBe("old-bound");
 	});
+
+	it("upgrades from an explicit URL template source and verifies ML-DSA-87 SHA256SUMS signature", async () => {
+		const ML_DSA_87 = { name: "ML-DSA-87" } as unknown as AlgorithmIdentifier;
+		const pair = (await crypto.subtle.generateKey(ML_DSA_87, true, [
+			"sign",
+			"verify",
+		])) as CryptoKeyPair;
+		const spki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+		const publicKey = Buffer.from(spki).toString("base64");
+		const sums = sumsText();
+		const sumsBytes = new TextEncoder().encode(sums);
+		const sigBytes = new Uint8Array(
+			await crypto.subtle.sign(ML_DSA_87, pair.privateKey, sumsBytes.slice().buffer),
+		);
+		const sigUrl = `https://mirror.test/${TAG}/SHA256SUMS.sig`;
+		const inner = fakeFetch({ sums });
+		const signedFetch: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			if (url === sigUrl) {
+				fetched.push(url);
+				return new Response(sigBytes);
+			}
+			return inner(url, init);
+		};
+
+		const code = await runServiceUpgrade(
+			args({
+				version: TAG.slice(1),
+				source: {
+					artifactUrlTemplate: "https://mirror.test/{tag}/{asset}",
+					sha256sumsUrl: `https://mirror.test/${TAG}/SHA256SUMS`,
+				},
+				signature: { url: sigUrl, publicKey },
+			}),
+			deps({ fetch: signedFetch }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(fetched).toContain(`https://mirror.test/${TAG}/SHA256SUMS`);
+		expect(fetched).toContain(sigUrl);
+		expect(logs.join("\n")).toContain("Verified the ML-DSA-87 signature over SHA256SUMS.");
+		expect(read(execPath)).toBe("new-bound");
+	});
+
+	it("aborts before staging when the ML-DSA-87 signature over SHA256SUMS is invalid", async () => {
+		const ML_DSA_87 = { name: "ML-DSA-87" } as unknown as AlgorithmIdentifier;
+		const pair = (await crypto.subtle.generateKey(ML_DSA_87, true, [
+			"sign",
+			"verify",
+		])) as CryptoKeyPair;
+		const spki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+		const publicKey = Buffer.from(spki).toString("base64");
+		const sigUrl = `https://mirror.test/${TAG}/SHA256SUMS.sig`;
+		const inner = fakeFetch();
+		const badSigFetch: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			if (url === sigUrl) {
+				fetched.push(url);
+				return new Response(new Uint8Array(32));
+			}
+			return inner(url, init);
+		};
+
+		const code = await runServiceUpgrade(
+			args({
+				version: TAG.slice(1),
+				source: {
+					artifactUrlTemplate: "https://mirror.test/{tag}/{asset}",
+					sha256sumsUrl: `https://mirror.test/${TAG}/SHA256SUMS`,
+				},
+				signature: { url: sigUrl, publicKey },
+			}),
+			deps({ fetch: badSigFetch }),
+		);
+		expect(code).toBe(1);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+	});
 });
 
 describe("runServiceUpgrade database preflight", () => {

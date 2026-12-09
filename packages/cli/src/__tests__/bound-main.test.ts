@@ -414,6 +414,34 @@ describe("service install / uninstall / status / stop routing", () => {
 		expect(upgrade.errors.join("\n")).toMatch(
 			/running from source|not supported|no release binary/,
 		);
+
+		// Paired source / signature flags must be passed together.
+		const halfSource = captureIO();
+		expect(
+			await main(
+				["service", "upgrade", "--artifact-url-template", "https://example.test/{tag}/{asset}"],
+				halfSource.io,
+			),
+		).toBe(1);
+		expect(halfSource.errors.join("\n")).toContain(
+			"--artifact-url-template and --sha256sums-url go together",
+		);
+
+		const halfSig = captureIO();
+		expect(
+			await main(
+				["service", "upgrade", "--sha256sums-sig-url", "https://example.test/SHA256SUMS.sig"],
+				halfSig.io,
+			),
+		).toBe(1);
+		expect(halfSig.errors.join("\n")).toContain(
+			"--sha256sums-sig-url and --signing-public-key go together",
+		);
+
+		// `bound doctor` routes through its lazy command handler.
+		const doctor = captureIO();
+		expect(await main(["doctor", "--config-dir", missing], doctor.io)).toBe(1);
+		expect(doctor.logs.join("\n")).toContain("config directory");
 	});
 
 	it("routes service install and refuses to install from a source checkout", async () => {

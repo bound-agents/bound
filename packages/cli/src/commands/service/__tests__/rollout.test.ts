@@ -16,6 +16,7 @@ import {
 import type { ReleaseTarget } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
+	createRolloutLauncher,
 	type RolloutReconcilerDeps,
 	readOutcomeFile,
 	reconcileRolloutOnce,
@@ -477,5 +478,69 @@ describe("rollout helpers", () => {
 		expect(await handle.tick()).toEqual({ action: "idle" });
 		handle.stop();
 		expect(await handle.tick()).toBeNull();
+
+		// When a reconciler pass throws, it logs the error and returns null without stopping future passes.
+		const logged: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
+		const broken = startRolloutReconciler(
+			{
+				db: new SqliteDatabase(":memory:"), // schema not applied -> query throws
+				siteId: "site-a",
+				hostName: "a",
+				localVersion: OLD,
+				now: () => new Date(),
+				launch: async () => {},
+				readOutcome: () => null,
+				clearOutcome: () => {},
+				log: (msg, meta) => logged.push({ msg, meta }),
+			},
+			60_000,
+		);
+		expect(await broken.tick()).toBeNull();
+		expect(logged).toHaveLength(1);
+		expect(logged[0]?.msg).toContain("Reconciler pass failed");
+		broken.stop();
+	});
+
+	it("createRolloutLauncher runs BOUND_ROLLOUT_HOOK, surfaces failures, and refuses source runs", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "rollout-launcher-"));
+		try {
+			const markerFile = join(dir, "hook-ran.txt");
+			const okHook =
+				process.platform === "win32"
+					? `echo %BOUND_ROLLOUT_VERSION%> "${markerFile}"`
+					: `printf "%s" "$BOUND_ROLLOUT_VERSION" > "${markerFile}"`;
+			const launcher = createRolloutLauncher({
+				configDir: dir,
+				dataDir: dir,
+				execPath: "/usr/local/bin/bound",
+				main: "/$bunfs/root/bound",
+				env: { ...process.env, BOUND_ROLLOUT_HOOK: okHook },
+				platform: process.platform,
+			});
+			await launcher(target());
+			expect((await Bun.file(markerFile).text()).trim()).toBe(NEW);
+
+			const failLauncher = createRolloutLauncher({
+				configDir: dir,
+				dataDir: dir,
+				execPath: "/usr/local/bin/bound",
+				main: "/$bunfs/root/bound",
+				env: { ...process.env, BOUND_ROLLOUT_HOOK: "echo hook-failed >&2; exit 2" },
+				platform: process.platform,
+			});
+			await expect(failLauncher(target())).rejects.toThrow("BOUND_ROLLOUT_HOOK exited 2");
+
+			const sourceLauncher = createRolloutLauncher({
+				configDir: dir,
+				dataDir: dir,
+				execPath: process.execPath,
+				main: join(dir, "bound.ts"),
+				env: {},
+				platform: process.platform,
+			});
+			await expect(sourceLauncher(target())).rejects.toThrow("runs bound from source");
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
 	});
 });

@@ -194,6 +194,27 @@ describe("bound doctor", () => {
 		expect(byId(report, "database.file")?.status).toBe("warn");
 	});
 
+	it("reports broken model_backends and loadConfigs exceptions as config failures", async () => {
+		writeConfig("allowlist.json", {
+			default_web_user: "alice",
+			users: { alice: { display_name: "Alice" } },
+		});
+		writeFileSync(join(configDir, "model_backends.json"), "{ invalid json");
+		const brokenReport = await collectDoctorReport({ configDir, json: true }, deps());
+		expect(byId(brokenReport, "config.model_backends")?.status).toBe("fail");
+
+		const threwReport = await collectDoctorReport(
+			{ configDir, json: true },
+			deps({
+				loadConfigs: async () => {
+					throw new Error("disk unreadable");
+				},
+			}),
+		);
+		expect(byId(threwReport, "config.load")?.status).toBe("fail");
+		expect(byId(threwReport, "config.load")?.summary).toContain("disk unreadable");
+	});
+
 	it("fails when the config directory is missing", async () => {
 		const out = capture();
 		const code = await runDoctor(

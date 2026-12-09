@@ -187,11 +187,20 @@ it("embeds a JSON section in JS as a readable multi-line object", async () => {
 			join(dir, "sync.json"),
 			JSON.stringify({ hub: "https://hub.example", relay: { inference_timeout_ms: 1000 } }),
 		);
+		writeFileSync(
+			join(dir, "platforms.json"),
+			JSON.stringify({
+				discord: { token: "tok", allowed_users: ["u1", "u2"] },
+			}),
+		);
+		writeFileSync(join(dir, "mcp.json"), JSON.stringify({ servers: [] }));
 		const { content } = buildConsolidatedConfig(dir);
 		expect(content).not.toContain("JSON.parse");
 		expect(content).toContain(
 			'\tsync: {\n\t\t"hub": "https://hub.example",\n\t\t"relay": {\n\t\t\t"inference_timeout_ms": 1000\n\t\t}\n\t},',
 		);
+		expect(content).toContain('"allowed_users": [\n\t\t\t\t"u1",\n\t\t\t\t"u2"\n\t\t\t]');
+		expect(content).toContain('"servers": []');
 	} finally {
 		await cleanupTmpDir(dir);
 	}

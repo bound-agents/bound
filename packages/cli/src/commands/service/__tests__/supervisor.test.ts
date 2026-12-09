@@ -326,6 +326,33 @@ describe("runSupervisor (scripted child)", () => {
 		});
 	});
 
+	it("win32 falls back to direct kill when writing daemon.stop fails and supports default polling", async () => {
+		let release: (code: number) => void = () => {};
+		const killed: Array<string | undefined> = [];
+		const spawn: SupervisorDeps["spawn"] = () => ({
+			pid: 6161,
+			exited: new Promise<number>((r) => {
+				release = r;
+			}),
+			signalCode: null,
+			kill: (sig) => {
+				killed.push(sig);
+				release(0);
+			},
+		});
+		const writeFile: SupervisorDeps["writeFile"] = () => {
+			throw new Error("EACCES");
+		};
+		const run = runSupervisor(paths, baseDeps({ spawn, platform: "win32", writeFile }));
+		await waitFor(() => readSupervisorState(paths.stateFile)?.childPid === 6161);
+		const stopFile = supervisorStopFile(paths.dataDir);
+		mkdirSync(paths.dataDir, { recursive: true });
+		writeFileSync(stopFile, "");
+		expect(await run).toBe(0);
+		expect(killed).toEqual([undefined]);
+		expect(errors.join("\n")).toContain("writing the daemon stop file failed: EACCES");
+	});
+
 	it("treats an exit that lands while stopping as a stop, not a restart", async () => {
 		let release: (code: number) => void = () => {};
 		const killed: string[] = [];
