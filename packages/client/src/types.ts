@@ -576,6 +576,8 @@ export interface WebhookListEntry {
 	 * Stored as 0/1 on `tasks.no_history` and coerced to a boolean here.
 	 */
 	no_history: boolean;
+	/** ISO 8601 timestamp of the linked event task's last run, or null if never fired. */
+	last_run_at?: string | null;
 }
 
 export interface WebhookCreateResponse extends WebhookListEntry {
@@ -675,6 +677,8 @@ export interface RssFeedListEntry {
 	model_hint: string | null;
 	/** tasks.no_history coerced to a boolean (see WebhookListEntry.no_history). */
 	no_history: boolean;
+	/** ISO 8601 timestamp of the linked event task's last run, or null if never fired. */
+	last_run_at?: string | null;
 }
 
 export interface CreateRssFeedOptions {

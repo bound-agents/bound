@@ -27,6 +27,8 @@ export interface WebhookWithTaskRow {
 	model_hint: string | null;
 	/** 1 when the linked task has no_history = 1, else 0. */
 	no_history: number;
+	/** task.last_run_at (ISO 8601, or null if the linked task has never run). */
+	last_run_at: string | null;
 }
 
 /**
@@ -49,6 +51,7 @@ function selectWebhookWithTask() {
 			"t.system_prompt_addition as prompt",
 			"t.model_hint as model_hint",
 			eb.case().when("t.no_history", "=", 1).then(1).else(0).end().as("no_history"),
+			"t.last_run_at as last_run_at",
 		]);
 }
 

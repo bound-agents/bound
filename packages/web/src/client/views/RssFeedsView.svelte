@@ -9,7 +9,8 @@
 	import TaskCard from "../components/TaskCard.svelte";
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
-	import { formatDate } from "../lib/format-time";
+	import { formatDate, formatRelativeTime } from "../lib/format-time";
+	import { isRecentSignal } from "../lib/signal-flow";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -48,10 +49,11 @@
 	let actionInProgress = $state<string | null>(null);
 
 	const columns = [
-		{ key: "name", label: "Name", width: "2fr", mono: true },
-		{ key: "url", label: "Feed URL", width: "3fr", mono: true },
+		{ key: "name", label: "Name", width: "1.8fr", mono: true },
+		{ key: "url", label: "Feed URL", width: "2.6fr", mono: true },
 		{ key: "interval", label: "Poll every", width: "1fr" },
-		{ key: "created_at", label: "Created", width: "2fr" },
+		{ key: "last_fired", label: "Last fired", width: "1.3fr", mono: true },
+		{ key: "created_at", label: "Created", width: "1.6fr" },
 	];
 
 	onMount(() => {
@@ -252,8 +254,11 @@
 						rows={feeds.map((f) => ({
 							...f,
 							interval: formatInterval(f.poll_interval_seconds),
+							last_fired: f.last_run_at ? formatRelativeTime(f.last_run_at) : "never",
+							_recent: isRecentSignal(f.last_run_at),
 							created_at: formatDate(f.created_at),
 						}))}
+						rowAccent={(row) => (row._recent ? "var(--accent)" : null)}
 						onRowClick={(row) => {
 							const feed = feeds.find((f) => f.id === row.id);
 							if (feed) handleSelectFeed(feed);

@@ -84,10 +84,29 @@ describe("RssFeedsView — list", () => {
 		// 900s → "15m", 3600s → "1h".
 		expect(target.textContent).toContain("15m");
 		expect(target.textContent).toContain("1h");
+		expect(target.textContent).toContain("never");
 
 		const paths = dom.requests.map((r) => r.path);
 		expect(paths).toContain("/api/rss-feeds");
 		expect(paths).toContain("/api/status/models");
+		unmount();
+	});
+
+	it("accents feeds that fired within the recent 15m window", async () => {
+		const recentIso = new Date(Date.now() - 3 * 60_000).toISOString();
+		baseRoutes([
+			makeFeed({ id: "f-hot", name: "recent-feed", last_run_at: recentIso }),
+			makeFeed({ id: "f-cold", name: "quiet-feed", last_run_at: null }),
+		]);
+		const { target, unmount } = await dom.mount(RssFeedsView);
+		await dom.settle();
+
+		const rows = [...target.querySelectorAll(".data-row")];
+		expect(rows).toHaveLength(2);
+		expect(rows[0]?.classList.contains("accented")).toBe(true);
+		expect(rows[0]?.textContent).toContain("3m ago");
+		expect(rows[1]?.classList.contains("accented")).toBe(false);
+		expect(rows[1]?.textContent).toContain("never");
 		unmount();
 	});
 

@@ -10,7 +10,8 @@
 	import TaskCard from "../components/TaskCard.svelte";
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
-	import { formatDate } from "../lib/format-time";
+	import { formatDate, formatRelativeTime } from "../lib/format-time";
+	import { isRecentSignal } from "../lib/signal-flow";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -66,8 +67,9 @@
 	const columns = [
 		{ key: "name", label: "Name", width: "2fr", mono: true },
 		{ key: "signature_format", label: "Format", width: "1fr" },
-		{ key: "description", label: "Description", width: "3fr" },
-		{ key: "created_at", label: "Created", width: "2fr" },
+		{ key: "description", label: "Description", width: "2.5fr" },
+		{ key: "last_fired", label: "Last fired", width: "1.3fr", mono: true },
+		{ key: "created_at", label: "Created", width: "1.6fr" },
 	];
 
 	onMount(() => {
@@ -367,8 +369,11 @@
 						{columns}
 						rows={webhooks.map((w) => ({
 							...w,
+							last_fired: w.last_run_at ? formatRelativeTime(w.last_run_at) : "never",
+							_recent: isRecentSignal(w.last_run_at),
 							created_at: formatDate(w.created_at),
 						}))}
+						rowAccent={(row) => (row._recent ? "var(--accent)" : null)}
 						onRowClick={(row) => {
 							const webhook = webhooks.find((w) => w.id === row.id);
 							if (webhook) handleSelectWebhook(webhook);

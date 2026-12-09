@@ -115,6 +115,7 @@ describe("get-rss-feed-with-task finders", () => {
 				prompt: "be terse",
 				model_hint: "opus",
 				no_history: 1,
+				last_run_at: null,
 			});
 		});
 

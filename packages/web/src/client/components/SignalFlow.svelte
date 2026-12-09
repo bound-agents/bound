@@ -260,7 +260,9 @@
 						onkeydown={(e) => onKey(e, node.id)}
 					>
 						<title>
-							{loaded ? `Open ${node.label} (${counts(node)})` : `Loading ${node.label}…`}
+							{loaded
+								? `Open ${node.label} (${counts(node)}${node.pulses > 0 ? ` · ${node.pulses} fired in last 15m` : ""})`
+								: `Loading ${node.label}…`}
 						</title>
 						<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
 						<circle class="node-dot" cx={p.x + 14} cy={p.y + p.h / 2} r="4" />
@@ -269,7 +271,7 @@
 							<text class="meta" x={p.x + 26} y={p.y + 34}>{counts(node)}</text>
 							{#if node.pulses > 0}
 								<text class="pulses" x={p.x + NODE_W - 24} y={p.y + 27} text-anchor="end">
-									{node.pulses}↯
+									{node.pulses} / 15m
 								</text>
 							{/if}
 						{:else}
@@ -290,7 +292,9 @@
 							: `${node.label}: loading`}
 					>
 						<title>
-							{loaded ? `${node.label} (${counts(node)})` : `Loading ${node.label}…`}
+							{loaded
+								? `${node.label} (${counts(node)}${node.pulses > 0 ? ` · ${node.pulses} fired in last 15m` : ""})`
+								: `Loading ${node.label}…`}
 						</title>
 						<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
 						<circle
@@ -316,7 +320,7 @@
 									class="pulses"
 									x={p.x + NODE_W - 12}
 									y={p.y + (node.id === "firing" ? 25 : 27)}
-									text-anchor="end">{node.pulses}↯</text
+									text-anchor="end">{node.pulses} / 15m</text
 								>
 							{/if}
 						{:else}

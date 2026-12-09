@@ -15,6 +15,7 @@
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
+	import { isRecentSignal } from "../lib/signal-flow";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -331,7 +332,9 @@
 							interval: formatInterval(c.interval_seconds),
 							state: c.paused ? "paused" : "active",
 							last_run: lastRun(c),
+							_recent: isRecentSignal(c.last_fired_at),
 						}))}
+						rowAccent={(row) => (row._recent ? "var(--accent)" : null)}
 						onRowClick={(row) => {
 							const check = checks.find((c) => c.id === row.id);
 							if (check) handleSelect(check);

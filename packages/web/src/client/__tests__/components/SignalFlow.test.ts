@@ -40,6 +40,7 @@ describe("SignalFlow", () => {
 		expect(q(target, '[data-node="prechecks"]').classList.contains("current")).toBe(true);
 		expect(q(target, '[data-node="prechecks"]').getAttribute("aria-label")).toContain("1 paused");
 		expect(q(target, '[data-node="cron"]').getAttribute("aria-label")).toContain("1 recent");
+		expect(q(target, '[data-node="cron"] .pulses').textContent?.trim()).toBe("1 / 15m");
 		// One pulse dot per edge carrying recent triggers (cron→direct,
 		// direct→firing) — never one per item.
 		expect(target.querySelectorAll("circle.pulse").length).toBe(2);

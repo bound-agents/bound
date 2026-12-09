@@ -83,13 +83,32 @@ describe("WebhookView — list", () => {
 		expect(target.textContent).toContain("stripe-hook");
 		expect(target.textContent).toContain("2 active");
 		expect(target.textContent).toContain("2 active");
-		// Date column formatted, not raw ISO.
+		// Date column formatted, not raw ISO; never-fired webhooks render "never".
 		expect(target.textContent).not.toContain("2026-01-02T00:00:00.000Z");
+		expect(target.textContent).toContain("never");
 
 		const paths = dom.requests.map((r) => r.path);
 		expect(paths).toContain("/api/webhooks");
 		expect(paths).toContain("/api/status/models");
 		expect(paths).toContain("/api/webhooks/unauthenticated-switch");
+		unmount();
+	});
+
+	it("accents webhooks that fired within the recent 15m window", async () => {
+		const recentIso = new Date(Date.now() - 2 * 60_000).toISOString();
+		baseRoutes([
+			makeWebhook({ id: "wh-hot", name: "recent-hook", last_run_at: recentIso }),
+			makeWebhook({ id: "wh-cold", name: "quiet-hook", last_run_at: null }),
+		]);
+		const { target, unmount } = await dom.mount(WebhookView);
+		await dom.settle();
+
+		const rows = [...target.querySelectorAll(".data-row")];
+		expect(rows).toHaveLength(2);
+		expect(rows[0]?.classList.contains("accented")).toBe(true);
+		expect(rows[0]?.textContent).toContain("2m ago");
+		expect(rows[1]?.classList.contains("accented")).toBe(false);
+		expect(rows[1]?.textContent).toContain("never");
 		unmount();
 	});
 

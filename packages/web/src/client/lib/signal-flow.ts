@@ -59,7 +59,12 @@ export interface SignalFlowInput {
 const DEFAULT_WINDOW_MS = 15 * 60_000;
 const LIVE_STATUSES = new Set(["pending", "claimed", "running"]);
 
-function within(iso: string | null | undefined, nowMs: number, windowMs: number): boolean {
+/** True when `iso` falls within the recent signal window (`nowMs - windowMs .. nowMs`). */
+export function isRecentSignal(
+	iso: string | null | undefined,
+	nowMs = Date.now(),
+	windowMs = DEFAULT_WINDOW_MS,
+): boolean {
 	if (!iso) return false;
 	const t = Date.parse(iso);
 	return !Number.isNaN(t) && t <= nowMs && nowMs - t <= windowMs;
@@ -70,7 +75,7 @@ export function buildSignalFlow(input: SignalFlowInput): SignalFlow {
 	const { nowMs } = input;
 	const taskById = new Map(input.tasks.map((t) => [t.id, t]));
 	const recentTask = (taskId: string | null | undefined): boolean =>
-		taskId ? within(taskById.get(taskId)?.last_run_at, nowMs, windowMs) : false;
+		taskId ? isRecentSignal(taskById.get(taskId)?.last_run_at, nowMs, windowMs) : false;
 	const countBy = <T>(items: T[], pred: (item: T) => boolean): number =>
 		items.reduce((n, item) => (pred(item) ? n + 1 : n), 0);
 
@@ -80,7 +85,7 @@ export function buildSignalFlow(input: SignalFlowInput): SignalFlow {
 		label: "Cron",
 		active: countBy(cronTasks, (t) => LIVE_STATUSES.has(t.status)),
 		paused: countBy(cronTasks, (t) => t.status === "cancelled"),
-		pulses: countBy(cronTasks, (t) => within(t.last_run_at, nowMs, windowMs)),
+		pulses: countBy(cronTasks, (t) => isRecentSignal(t.last_run_at, nowMs, windowMs)),
 	};
 	const webhooks: SignalNode = {
 		id: "webhooks",
@@ -109,7 +114,7 @@ export function buildSignalFlow(input: SignalFlowInput): SignalFlow {
 		label: "Pre-checks",
 		active: countBy(input.checks, (c) => !c.paused),
 		paused: countBy(input.checks, (c) => c.paused),
-		pulses: countBy(input.checks, (c) => within(c.last_fired_at, nowMs, windowMs)),
+		pulses: countBy(input.checks, (c) => isRecentSignal(c.last_fired_at, nowMs, windowMs)),
 	};
 	const directPulses = cron.pulses + webhooks.pulses + rss.pulses + connectors.pulses;
 	const direct: SignalNode = {
