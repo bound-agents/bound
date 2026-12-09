@@ -32,6 +32,7 @@ import {
 import { HandshakeCloseCode } from "@bound/sync";
 import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler } from "../../sighup.js";
+import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
 import { createBmsMcpHost } from "./bms-mcp-host.js";
@@ -574,8 +575,27 @@ async function bootNode(
 	if (!modelRouter) {
 		appContext.logger.warn("[agent] No model router — agent loops will not be available");
 	}
+	// #532: the daemon restarts itself or rolls onto a local build on request,
+	// outside any boundless sandbox. Every action refuses unless `bound
+	// supervise` runs this process.
+	const daemonControl = createDaemonControl({
+		configDir: args.configDir || "config",
+		execPath: process.execPath,
+		main: Bun.main,
+		env: process.env,
+		platform: process.platform,
+		arch: process.arch,
+		pid: process.pid,
+	});
 	const agentLoopFactory = modelRouter
-		? createAgentLoopFactory(appContext, modelRouter, sandbox, clusterFsObj, mcpClientsMap)
+		? createAgentLoopFactory(
+				appContext,
+				modelRouter,
+				sandbox,
+				clusterFsObj,
+				mcpClientsMap,
+				daemonControl,
+			)
 		: null;
 	if (agentLoopFactory) {
 		// #384: background tool executions die with this process. Resolve the
@@ -661,6 +681,7 @@ async function bootNode(
 						forceSyncReconnect,
 						credentialService,
 						vaultKeyRing,
+						daemonControl,
 						...(refreshModelsDev && { refreshModelsDev }),
 						oauthProviders: createOAuthProvidersWiring({
 							getModelBackends: () => appContext.config.modelBackends,

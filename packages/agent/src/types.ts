@@ -48,6 +48,12 @@ export {
  * Uses inline import() types to avoid circular dependencies.
  */
 export interface ToolContext {
+	/**
+	 * Daemon self-control (#532): drained supervised restart and local-build
+	 * rollover for the `daemon` tool. Wired by `bound start`; absent elsewhere,
+	 * and the tool then reports it unavailable.
+	 */
+	daemonControl?: import("@bound/shared").DaemonControl | null;
 	db: import("bun:sqlite").Database;
 	siteId: string;
 	eventBus: import("@bound/shared").TypedEventEmitter;

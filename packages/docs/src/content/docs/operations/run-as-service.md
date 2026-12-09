@@ -184,6 +184,33 @@ binary, such as Intel Macs.
 - The build files are copied, never moved. `--local` refuses a path that is the installed binary
   itself.
 
+### Restart and roll over from an agent session
+
+A `boundless` session's shell runs in an OS sandbox that cannot signal the daemon or write into
+its data and install directories. The agent's `daemon` tool asks the daemon to act instead, and
+the daemon runs it outside the sandbox:
+
+- `restart` requests the same drained restart as `bound service restart`. The turn that asked
+  finishes and saves its reply before the supervisor respawns the daemon.
+- `rollover` with an absolute `path`, such as `<repo>/dist` after `bun run build`, checks that
+  the path holds a compiled `bound` binary and that its `service preflight` passes against a copy
+  of the database. Then it runs `bound service upgrade --local <path>` in the background: swap,
+  drained restart, stability watch, and rollback on failure. The installed binaries are untouched
+  if any check fails.
+- `status` shows whether control is available and the last rollover result. The upgrade writes
+  its log to `<data_dir>/daemon-rollover.log`.
+
+Both actions refuse unless the daemon runs under `bound supervise`, and `rollover` refuses a
+daemon started from source. The same actions are available to local scripts at
+`GET /api/daemon/status`, `POST /api/daemon/restart`, and `POST /api/daemon/rollover` with a
+`{"path": "..."}` body. These routes answer only connections from the local machine, and each
+`POST` must send the `x-bound-daemon-control: 1` header:
+
+```bash
+curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' \
+  -d '{"path": "/path/to/bound/dist"}' http://localhost:3001/api/daemon/rollover
+```
+
 ## Roll out a release across the cluster
 
 `boundctl rollout set v0.0.280` upgrades every host in the cluster, one at a time: spokes first in

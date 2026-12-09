@@ -16,6 +16,7 @@ import { createAgentNameRoutes } from "./agent-name";
 import { createChecksRoutes, type RunCheck } from "./checks";
 import { createConnectorsRoutes } from "./connectors";
 import { type CredentialRouteService, createCredentialsRoutes } from "./credentials";
+import { createDaemonRoutes } from "./daemon";
 import { createFilesRoutes } from "./files";
 import { createMcpRoutes } from "./mcp";
 import { createMcpAppsRoutes } from "./mcp-apps";
@@ -166,6 +167,11 @@ export interface RoutesConfig {
 	credentialService?: CredentialRouteService | null;
 	/** Live connection state of a BMS-jailed MCP server on this host (#467). */
 	mcpBmsConnection?: import("./mcp-bms").McpBmsConnectionProbe;
+	/**
+	 * Daemon self-control (#532): drained supervised restart and local-build
+	 * rollover, backing loopback-only `/api/daemon`. Absent -> every route is a 503.
+	 */
+	daemonControl?: import("@bound/shared").DaemonControl | null;
 	/** Active vault sealing key for webhook secrets (R-CS25); see `WebhooksRoutesConfig`. */
 	webhookSealingKey?: () => SealingKey | null;
 	/**
@@ -277,6 +283,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		persona: createPersonaRoutes(db),
 		agentName: createAgentNameRoutes(db),
 		rollout: createRolloutRoutes(db),
+		daemon: createDaemonRoutes(config.daemonControl ?? null),
 		responses: createResponsesRoutes(
 			db,
 			modelRouter ?? null,
@@ -330,6 +337,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/persona", routes.persona)
 		.route("/api/agent-name", routes.agentName)
 		.route("/api/rollout", routes.rollout)
+		.route("/api/daemon", routes.daemon)
 		.route("/api/routing", routes.routing)
 		.route("/api/oauth/providers", routes.oauthProviders)
 		.route("/v1/responses", routes.responses)

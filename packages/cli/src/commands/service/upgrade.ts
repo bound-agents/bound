@@ -148,7 +148,8 @@ function sha256Hex(bytes: Uint8Array): string {
 	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-async function spawnPreflight(argv: string[], cwd: string): Promise<CommandResult> {
+/** Runs `argv` in `cwd` and collects its output; a spawn failure is exit 127. */
+export async function spawnPreflight(argv: string[], cwd: string): Promise<CommandResult> {
 	try {
 		const proc = Bun.spawn({ cmd: argv, cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
 		const [stdout, stderr, code] = await Promise.all([
@@ -477,8 +478,13 @@ export function swapWin32ForTest(
  * the copy. Without a database the preflight still checks the config against a
  * fresh one.
  */
-async function preflight(
-	deps: ServiceUpgradeDeps,
+/**
+ * Runs `binary service preflight` against a VACUUM INTO copy of the live
+ * database, in a scratch dir that catches the binary's logs. Also used by the
+ * daemon-side rollover (#532) before it starts an upgrade.
+ */
+export async function preflight(
+	deps: Pick<ServiceUpgradeDeps, "runPreflight">,
 	paths: ServicePaths,
 	stagedBinary: string,
 ): Promise<Result<void, string>> {

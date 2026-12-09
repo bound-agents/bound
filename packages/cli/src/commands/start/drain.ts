@@ -9,7 +9,7 @@
 import type { OptionalConfigMap } from "@bound/core";
 import { DEFAULT_DRAIN_TIMEOUT_MS } from "@bound/shared";
 
-export interface InFlightCounts {
+interface InFlightCounts {
 	/** Threads holding the ThreadExecutor lock (interactive and background aux turns). */
 	turns: number;
 	/** Scheduler tasks this host claimed and is still running. */

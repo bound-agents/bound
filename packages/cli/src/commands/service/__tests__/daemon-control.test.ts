@@ -1,0 +1,342 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Result } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import {
+	createDaemonControl,
+	type DaemonControlDeps,
+	type DaemonControlOptions,
+	daemonRolloverLogPath,
+	daemonRolloverOutcomePath,
+	isNativeExecutableHeader,
+} from "../daemon-control";
+import type { ServicePaths } from "../paths";
+import type { SupervisorState } from "../supervisor-state";
+
+const ELF = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
+const DAEMON_PID = 4242;
+const SUPERVISOR_PID = 4141;
+const COMPILED_MAIN = "/$bunfs/root/bound";
+
+interface Harness {
+	deps: Partial<DaemonControlDeps>;
+	signals: number[];
+	restartFiles: Array<[string, number]>;
+	launches: Array<{ execPath: string; argv: string[]; logFile: string }>;
+	preflights: string[];
+	probes: string[][];
+	flush: () => void;
+}
+
+function harness(
+	state: SupervisorState | null,
+	overrides: Partial<DaemonControlDeps> = {},
+): Harness {
+	const h: Harness = {
+		deps: {},
+		signals: [],
+		restartFiles: [],
+		launches: [],
+		preflights: [],
+		probes: [],
+		flush: () => {},
+	};
+	const deferred: Array<() => void> = [];
+	h.flush = () => {
+		for (const fn of deferred.splice(0)) fn();
+	};
+	h.deps = {
+		readState: () => state,
+		isAlive: (pid) => pid === SUPERVISOR_PID || pid === DAEMON_PID,
+		signalRestart: (pid) => h.signals.push(pid),
+		writeRestartFile: (path, pid) => h.restartFiles.push([path, pid]),
+		run: async (argv) => {
+			h.probes.push(argv);
+			return { code: 0, stdout: "bound 0.0.300 (abc1234, built now)\n", stderr: "" };
+		},
+		preflight: async (_paths: ServicePaths, binary: string): Promise<Result<void, string>> => {
+			h.preflights.push(binary);
+			return { ok: true, value: undefined };
+		},
+		launch: (execPath, argv, logFile) => h.launches.push({ execPath, argv, logFile }),
+		readOutcome: () => null,
+		removeOutcome: () => {},
+		defer: (fn) => deferred.push(fn),
+		...overrides,
+	};
+	return h;
+}
+
+describe("daemon control (#532)", () => {
+	let root: string;
+	let configDir: string;
+	let dataDir: string;
+	let installed: string;
+	let dist: string;
+	let options: DaemonControlOptions;
+	let state: SupervisorState;
+
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "bound-daemon-control-"));
+		configDir = join(root, "config");
+		dataDir = join(root, "data");
+		mkdirSync(configDir, { recursive: true });
+		mkdirSync(dataDir, { recursive: true });
+		const binDir = join(root, "bin");
+		mkdirSync(binDir);
+		installed = join(binDir, "bound");
+		writeFileSync(installed, ELF);
+		dist = join(root, "repo", "dist");
+		mkdirSync(dist, { recursive: true });
+		writeFileSync(join(dist, "bound"), ELF);
+		options = {
+			configDir,
+			execPath: installed,
+			main: COMPILED_MAIN,
+			env: { BOUND_SUPERVISED: "1" },
+			platform: "linux",
+			arch: "x64",
+			pid: DAEMON_PID,
+		};
+		state = {
+			supervisorPid: SUPERVISOR_PID,
+			childPid: DAEMON_PID,
+			binary: installed,
+			commit: "abc",
+			startedAt: new Date().toISOString(),
+			restartCount: 0,
+			lastEvent: { kind: "start", at: new Date().toISOString(), exitCode: null, signal: null },
+		};
+	});
+
+	afterEach(() => {
+		cleanupTmpDirSync(root);
+	});
+
+	describe("supervision guardrail", () => {
+		it("refuses restart and rollover without BOUND_SUPERVISED", async () => {
+			const h = harness(state);
+			const control = createDaemonControl({ ...options, env: {} }, h.deps);
+			const restart = await control.restart();
+			expect(restart).toMatchObject({ ok: false, kind: "refused" });
+			expect(!restart.ok && restart.error).toContain("bound supervise");
+			const rollover = await control.rollover(dist);
+			expect(rollover).toMatchObject({ ok: false, kind: "refused" });
+			h.flush();
+			expect(h.signals).toEqual([]);
+			expect(h.launches).toEqual([]);
+			expect(control.status()).toMatchObject({ supervised: false, pid: DAEMON_PID });
+		});
+
+		it("refuses when supervisor.json is missing", async () => {
+			const h = harness(null);
+			const result = await createDaemonControl(options, h.deps).restart();
+			expect(!result.ok && result.error).toContain("no supervisor state");
+		});
+
+		it("refuses when supervisor.json names another daemon", async () => {
+			const h = harness({ ...state, childPid: 999 });
+			const result = await createDaemonControl(options, h.deps).restart();
+			expect(!result.ok && result.error).toContain("pid 999");
+		});
+
+		it("refuses when the supervisor process is gone", async () => {
+			const h = harness(state, { isAlive: (pid) => pid === DAEMON_PID });
+			const result = await createDaemonControl(options, h.deps).restart();
+			expect(!result.ok && result.error).toContain("supervisor");
+			expect(h.signals).toEqual([]);
+		});
+	});
+
+	describe("restart", () => {
+		it("signals SIGUSR2 to itself after the reply, once", async () => {
+			const h = harness(state);
+			const control = createDaemonControl(options, h.deps);
+			const result = await control.restart();
+			expect(result.ok).toBe(true);
+			// Deferred: nothing sent until the caller's reply is out.
+			expect(h.signals).toEqual([]);
+			h.flush();
+			expect(h.signals).toEqual([DAEMON_PID]);
+
+			const again = await control.restart();
+			expect(again).toMatchObject({ ok: false, kind: "refused" });
+			expect(!again.ok && again.error).toContain("already in progress");
+			expect(control.status().reason).toContain("already in progress");
+		});
+
+		it("writes the restart control file on Windows", async () => {
+			const h = harness(state);
+			const control = createDaemonControl({ ...options, platform: "win32" }, h.deps);
+			expect((await control.restart()).ok).toBe(true);
+			h.flush();
+			expect(h.signals).toEqual([]);
+			expect(h.restartFiles).toHaveLength(1);
+			expect(h.restartFiles[0]?.[0]).toMatch(/daemon\.restart$/);
+			expect(h.restartFiles[0]?.[1]).toBe(DAEMON_PID);
+		});
+	});
+
+	describe("rollover validation", () => {
+		it("refuses a daemon running from source", async () => {
+			const h = harness(state);
+			const control = createDaemonControl({ ...options, main: "/repo/bound.ts" }, h.deps);
+			const result = await control.rollover(dist);
+			expect(!result.ok && result.error).toContain("from source");
+		});
+
+		it("refuses when the supervisor runs another binary", async () => {
+			const h = harness({ ...state, binary: "/elsewhere/bound" });
+			const result = await createDaemonControl(options, h.deps).rollover(dist);
+			expect(!result.ok && result.error).toContain("/elsewhere/bound");
+		});
+
+		it("rejects relative and missing paths", async () => {
+			const h = harness(state);
+			const control = createDaemonControl(options, h.deps);
+			expect(await control.rollover("dist")).toMatchObject({ ok: false, kind: "invalid" });
+			const missing = await control.rollover(join(root, "nope"));
+			expect(!missing.ok && missing.error).toContain("does not exist");
+		});
+
+		it("rejects a directory with no bound binary", async () => {
+			const empty = join(root, "empty");
+			mkdirSync(empty);
+			const h = harness(state);
+			const result = await createDaemonControl(options, h.deps).rollover(empty);
+			expect(!result.ok && result.error).toContain("has no bound");
+		});
+
+		it("rejects the installed binary itself", async () => {
+			const h = harness(state);
+			const result = await createDaemonControl(options, h.deps).rollover(installed);
+			expect(!result.ok && result.error).toContain("is the installed binary");
+		});
+
+		it("rejects a script that is not a compiled executable", async () => {
+			const script = join(root, "fake-bound");
+			writeFileSync(script, "#!/bin/sh\necho bound 1.0.0\n");
+			const h = harness(state);
+			const result = await createDaemonControl(options, h.deps).rollover(script);
+			expect(!result.ok && result.error).toContain("not a compiled executable");
+			expect(h.probes).toEqual([]);
+		});
+
+		it("rejects an executable whose --version is not bound", async () => {
+			const h = harness(state, {
+				run: async () => ({ code: 0, stdout: "node v22\n", stderr: "" }),
+			});
+			const result = await createDaemonControl(options, h.deps).rollover(dist);
+			expect(!result.ok && result.error).toContain("is not a bound binary");
+			expect(h.launches).toEqual([]);
+		});
+
+		it("refuses a build that fails service preflight and leaves everything alone", async () => {
+			const h = harness(state, {
+				preflight: async () => ({ ok: false, error: "schema migration refused" }),
+			});
+			const control = createDaemonControl(options, h.deps);
+			const result = await control.rollover(dist);
+			expect(result).toMatchObject({ ok: false, kind: "refused" });
+			expect(!result.ok && result.error).toContain("schema migration refused");
+			expect(h.launches).toEqual([]);
+			h.flush();
+			expect(h.signals).toEqual([]);
+			// A refused rollover does not block a later attempt.
+			expect(control.status().reason).toBeNull();
+		});
+	});
+
+	describe("rollover end to end (mocked supervisor)", () => {
+		it("probes, preflights, then launches a detached local upgrade from the installed binary", async () => {
+			const removed: string[] = [];
+			const h = harness(state, { removeOutcome: (path) => removed.push(path) });
+			const control = createDaemonControl(options, h.deps);
+			expect(control.status()).toMatchObject({ supervised: true, reason: null });
+
+			const result = await control.rollover(dist);
+			expect(result.ok).toBe(true);
+			expect(result.ok && result.message).toContain("bound 0.0.300");
+
+			const binary = join(dist, "bound");
+			expect(h.probes).toEqual([[binary, "--version"]]);
+			expect(h.preflights).toEqual([binary]);
+			const outcome = daemonRolloverOutcomePath(dataDir);
+			expect(removed).toEqual([outcome]);
+			expect(h.launches).toEqual([
+				{
+					execPath: installed,
+					argv: [
+						"service",
+						"upgrade",
+						"--config-dir",
+						configDir,
+						"--local",
+						dist,
+						"--version",
+						"0.0.300",
+						"--outcome-file",
+						outcome,
+					],
+					logFile: daemonRolloverLogPath(dataDir),
+				},
+			]);
+			// The upgrade process restarts the daemon itself; no direct signal.
+			h.flush();
+			expect(h.signals).toEqual([]);
+
+			const second = await control.rollover(dist);
+			expect(!second.ok && second.error).toContain("already in progress");
+			expect(await control.restart()).toMatchObject({ ok: false, kind: "refused" });
+		});
+
+		it("accepts a single binary file and a release-asset name in a directory", async () => {
+			const single = join(root, "single-bound");
+			writeFileSync(single, ELF);
+			const h1 = harness(state);
+			expect((await createDaemonControl(options, h1.deps).rollover(single)).ok).toBe(true);
+			expect(h1.preflights).toEqual([single]);
+
+			const assetDir = join(root, "assets");
+			mkdirSync(assetDir);
+			writeFileSync(join(assetDir, "bound-linux-amd64"), ELF);
+			const h2 = harness(state);
+			expect((await createDaemonControl(options, h2.deps).rollover(assetDir)).ok).toBe(true);
+			expect(h2.preflights).toEqual([join(assetDir, "bound-linux-amd64")]);
+		});
+
+		it("reports a launch failure without marking a rollover in progress", async () => {
+			const h = harness(state, {
+				launch: () => {
+					throw new Error("EACCES");
+				},
+			});
+			const control = createDaemonControl(options, h.deps);
+			const result = await control.rollover(dist);
+			expect(result).toMatchObject({ ok: false, kind: "failed" });
+			expect(control.status().reason).toBeNull();
+		});
+
+		it("surfaces the recorded outcome in status", () => {
+			const outcome = {
+				version: "0.0.300",
+				ok: false,
+				error: "the new daemon exited",
+				finished_at: "2026-12-09T00:00:00.000Z",
+			};
+			const h = harness(state, { readOutcome: () => outcome });
+			expect(createDaemonControl(options, h.deps).status().lastRollover).toEqual(outcome);
+		});
+	});
+
+	it("recognizes native executable headers", () => {
+		expect(isNativeExecutableHeader(ELF)).toBe(true);
+		expect(isNativeExecutableHeader(new Uint8Array([0xcf, 0xfa, 0xed, 0xfe]))).toBe(true);
+		expect(isNativeExecutableHeader(new Uint8Array([0xca, 0xfe, 0xba, 0xbe]))).toBe(true);
+		expect(isNativeExecutableHeader(new Uint8Array([0x4d, 0x5a, 0x90, 0]))).toBe(true);
+		expect(isNativeExecutableHeader(new TextEncoder().encode("#!/b"))).toBe(false);
+		expect(isNativeExecutableHeader(new Uint8Array([]))).toBe(false);
+	});
+});

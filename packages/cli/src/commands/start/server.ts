@@ -464,6 +464,8 @@ export interface ServerDeps {
 	credentialService?: import("@bound/web").WebServerConfig["credentialService"];
 	/** Vault key ring: seals and opens webhook HMAC secrets (R-CS25). */
 	vaultKeyRing?: VaultKeyRingManager | null;
+	/** Daemon self-control (#532), served at loopback-only `/api/daemon`. */
+	daemonControl?: import("@bound/shared").DaemonControl | null;
 	/** #372 operator models.dev refresh, forwarded to `POST /api/status/catalog-refresh`. */
 	refreshModelsDev?: RefreshModelsDev;
 	/**
@@ -683,6 +685,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			...(refreshModelsDev && { refreshModelsDev }),
 			...(oauthProviders && { oauthProviders }),
 			credentialService: credentialService ?? null,
+			daemonControl: deps.daemonControl ?? null,
 			...(vaultKeyRing && { webhookSealingKey: () => vaultKeyRing.activeSealingKey() }),
 			runCheck: async (id: string, options: { dryRun: boolean }) => {
 				const check = findCheckById(appContext.db, id);

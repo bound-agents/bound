@@ -9,6 +9,7 @@ export * from "./cluster-mcp-bms.js";
 export * from "./code-intel.js";
 export * from "./config-schemas.js";
 export * from "./credentials.js";
+export * from "./daemon-control.js";
 export * from "./durations.js";
 export * from "./errors.js";
 export * from "./event-emitter.js";

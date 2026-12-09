@@ -35,6 +35,7 @@ import {
 	type McpAppBinding,
 	persistWorkspaceChanges,
 } from "@bound/sandbox";
+import type { DaemonControl } from "@bound/shared";
 import type { SandboxResult } from "./sandbox.js";
 
 /** The single bash tool definition shared by all agent loops. */
@@ -214,6 +215,8 @@ export function createAgentLoopFactory(
 	sandbox: SandboxResult["sandbox"],
 	clusterFsObj: ClusterFsResult | null,
 	mcpClients?: Map<string, MCPClient>,
+	/** Daemon self-control for the `daemon` tool (#532); absent -> the tool reports unavailable. */
+	daemonControl?: DaemonControl | null,
 ): AgentLoopFactory {
 	// #384: one dispatcher-owned background tool runner per process, shared by
 	// every loop this factory produces (main and aux).
@@ -381,6 +384,7 @@ export function createAgentLoopFactory(
 				modelRouter,
 				fs: clusterFsObj?.fs,
 				mcpClients,
+				daemonControl,
 				memoryLimits,
 				topologyRole,
 				agentId: params.agentId,
@@ -593,6 +597,7 @@ export function createAgentLoopFactory(
 			modelRouter,
 			fs: clusterFsObj?.fs,
 			mcpClients,
+			daemonControl,
 			memoryLimits,
 			topologyRole,
 			auxLoopRunner,

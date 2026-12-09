@@ -1,0 +1,376 @@
+// Daemon-side control (#532). A `boundless` session's shell is OS-sandboxed:
+// it cannot signal the daemon, write `<data_dir>/daemon.restart`, or copy a
+// build into the install dir. The daemon runs outside that sandbox, so it
+// restarts itself (SIGUSR2 to its own pid, or its own restart control file on
+// Windows; both drain first, #530) and starts the local-build upgrade (#531)
+// as a detached `bound service upgrade --local` that outlives the restart.
+
+import { spawn } from "node:child_process";
+import {
+	closeSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	readSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { isAbsolute, join } from "node:path";
+import type {
+	DaemonControl,
+	DaemonControlResult,
+	DaemonControlStatus,
+	DaemonRolloverOutcome,
+	Result,
+} from "@bound/shared";
+import { errorMessage } from "../../lib/cli-app.js";
+import { isPidAlive } from "../../lib/pid.js";
+import { SUPERVISED_ENV } from "./exit-codes.js";
+import type { CommandResult } from "./manager.js";
+import { daemonRestartFile, resolveServicePaths, type ServicePaths } from "./paths.js";
+import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
+import { preflight, releaseTarget, spawnPreflight } from "./upgrade.js";
+
+/** Where the detached rollover upgrade records its {@link DaemonRolloverOutcome}. */
+export function daemonRolloverOutcomePath(dataDir: string): string {
+	return join(dataDir, "daemon-rollover-outcome.json");
+}
+
+/** The detached rollover upgrade's stdout/stderr. */
+export function daemonRolloverLogPath(dataDir: string): string {
+	return join(dataDir, "daemon-rollover.log");
+}
+
+/** Delay before the restart signal, so the HTTP response or tool result goes out first. */
+const SIGNAL_DELAY_MS = 250;
+const VERSION_PROBE_TIMEOUT_MS = 15_000;
+
+export interface DaemonControlOptions {
+	readonly configDir: string;
+	readonly execPath: string;
+	/** Entry module; a non-compiled entry means the daemon runs from source. */
+	readonly main: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly platform: NodeJS.Platform;
+	readonly arch: string;
+	/** This daemon's pid. */
+	readonly pid: number;
+}
+
+export interface DaemonControlDeps {
+	readState: (stateFile: string) => SupervisorState | null;
+	isAlive: (pid: number) => boolean;
+	/** Sends SIGUSR2 to this daemon (POSIX). */
+	signalRestart: (pid: number) => void;
+	/** Writes the Windows restart control file. */
+	writeRestartFile: (path: string, pid: number) => void;
+	/** Runs `argv` and collects its output (the `--version` probe). */
+	run: (argv: string[]) => Promise<CommandResult>;
+	/** `service preflight` of `binary` against a copy of the live database. */
+	preflight: (paths: ServicePaths, binary: string) => Promise<Result<void, string>>;
+	/** Starts the detached upgrade; it must outlive this process. */
+	launch: (execPath: string, argv: string[], logFile: string, env: NodeJS.ProcessEnv) => void;
+	readOutcome: (path: string) => DaemonRolloverOutcome | null;
+	removeOutcome: (path: string) => void;
+	/** Runs `fn` shortly, after the caller's reply is out. */
+	defer: (fn: () => void) => void;
+}
+
+function readFirstBytes(path: string, count: number): Uint8Array {
+	const fd = openSync(path, "r");
+	try {
+		const buf = new Uint8Array(count);
+		const read = readSync(fd, buf, 0, count, 0);
+		return buf.subarray(0, read);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** True for an ELF, Mach-O (thin or fat), or PE executable header. */
+export function isNativeExecutableHeader(head: Uint8Array): boolean {
+	if (head.length < 4) return head.length >= 2 && head[0] === 0x4d && head[1] === 0x5a;
+	const word =
+		((head[0] ?? 0) << 24) | ((head[1] ?? 0) << 16) | ((head[2] ?? 0) << 8) | (head[3] ?? 0);
+	const u32 = word >>> 0;
+	return (
+		u32 === 0x7f454c46 || // ELF
+		u32 === 0xfeedface ||
+		u32 === 0xfeedfacf ||
+		u32 === 0xcefaedfe ||
+		u32 === 0xcffaedfe || // Mach-O
+		u32 === 0xcafebabe || // Mach-O universal
+		(head[0] === 0x4d && head[1] === 0x5a) // PE "MZ"
+	);
+}
+
+function isFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function sameFile(a: string, b: string): boolean {
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return false;
+	}
+}
+
+async function runCollect(argv: string[]): Promise<CommandResult> {
+	try {
+		const proc = Bun.spawn({
+			cmd: argv,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: VERSION_PROBE_TIMEOUT_MS,
+		});
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		return { code, stdout, stderr };
+	} catch (error) {
+		return { code: 127, stdout: "", stderr: errorMessage(error) };
+	}
+}
+
+function readOutcomeJson(path: string): DaemonRolloverOutcome | null {
+	if (!existsSync(path)) return null;
+	try {
+		const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<DaemonRolloverOutcome>;
+		if (typeof raw.version !== "string" || typeof raw.ok !== "boolean") return null;
+		return {
+			version: raw.version,
+			ok: raw.ok,
+			error: typeof raw.error === "string" ? raw.error : null,
+			finished_at: typeof raw.finished_at === "string" ? raw.finished_at : "",
+		};
+	} catch {
+		return null;
+	}
+}
+
+function launchDetached(
+	execPath: string,
+	argv: string[],
+	logFile: string,
+	env: NodeJS.ProcessEnv,
+): void {
+	const log = openSync(logFile, "a");
+	try {
+		const child = spawn(execPath, argv, { detached: true, stdio: ["ignore", log, log], env });
+		child.unref();
+	} finally {
+		closeSync(log);
+	}
+}
+
+function productionDeps(): DaemonControlDeps {
+	return {
+		readState: readSupervisorState,
+		isAlive: (pid) => isPidAlive(pid),
+		signalRestart: (pid) => process.kill(pid, "SIGUSR2"),
+		writeRestartFile: (path, pid) => writeFileSync(path, String(pid)),
+		run: runCollect,
+		preflight: (paths, binary) => preflight({ runPreflight: spawnPreflight }, paths, binary),
+		launch: launchDetached,
+		readOutcome: readOutcomeJson,
+		removeOutcome: (path) => rmSync(path, { force: true }),
+		defer: (fn) => {
+			setTimeout(fn, SIGNAL_DELAY_MS);
+		},
+	};
+}
+
+const refused = (error: string): DaemonControlResult => ({ ok: false, kind: "refused", error });
+const invalid = (error: string): DaemonControlResult => ({ ok: false, kind: "invalid", error });
+const failed = (error: string): DaemonControlResult => ({ ok: false, kind: "failed", error });
+
+export function createDaemonControl(
+	options: DaemonControlOptions,
+	overrides: Partial<DaemonControlDeps> = {},
+): DaemonControl {
+	const deps: DaemonControlDeps = { ...productionDeps(), ...overrides };
+	const paths = resolveServicePaths(
+		options.configDir,
+		options.execPath,
+		options.main,
+		options.platform,
+	);
+	const outcomeFile = daemonRolloverOutcomePath(paths.dataDir);
+	const exe = options.platform === "win32" ? ".exe" : "";
+	// One restart per process: after the signal the daemon is draining.
+	let requested: string | null = null;
+
+	/** Null when `bound supervise` runs this daemon; otherwise why not. */
+	function supervisionProblem(): string | null {
+		if (options.env[SUPERVISED_ENV] !== "1") {
+			return "this daemon is not running under `bound supervise`, so nothing would respawn it; install it with `bound service install`";
+		}
+		const state = deps.readState(paths.stateFile);
+		if (!state) return `no supervisor state at ${paths.stateFile}`;
+		if (state.childPid !== options.pid) {
+			return `${paths.stateFile} names daemon pid ${state.childPid ?? "none"}, not this daemon (pid ${options.pid})`;
+		}
+		if (!deps.isAlive(state.supervisorPid)) {
+			return `the supervisor (pid ${state.supervisorPid}) is not running`;
+		}
+		return null;
+	}
+
+	function guard(): string | null {
+		return requested ?? supervisionProblem();
+	}
+
+	function requestRestart(): void {
+		requested = "a restart is already in progress";
+		deps.defer(() => {
+			try {
+				if (options.platform === "win32") {
+					deps.writeRestartFile(daemonRestartFile(paths.dataDir), options.pid);
+				} else {
+					deps.signalRestart(options.pid);
+				}
+			} catch {
+				// The caller already has its answer; the next status() shows the daemon still up.
+				requested = null;
+			}
+		});
+	}
+
+	/** The `bound` binary in `path`: the file itself, or `bound`/`bound-<target>` in a directory. */
+	function locateBinary(path: string): Result<string, string> {
+		if (!existsSync(path)) return { ok: false, error: `${path} does not exist` };
+		if (statSync(path).isDirectory()) {
+			const target = releaseTarget(options.platform, options.arch);
+			const names = [`bound${exe}`, ...(target.ok ? [`bound-${target.value}${exe}`] : [])];
+			const found = names.map((name) => join(path, name)).find(isFile);
+			return found
+				? { ok: true, value: found }
+				: { ok: false, error: `${path} has no ${names.join(" or ")}` };
+		}
+		if (!isFile(path)) return { ok: false, error: `${path} is not a regular file` };
+		return { ok: true, value: path };
+	}
+
+	return {
+		status(): DaemonControlStatus {
+			const problem = guard();
+			return {
+				supervised: supervisionProblem() === null,
+				reason: problem,
+				pid: options.pid,
+				binary: paths.execPath,
+				lastRollover: deps.readOutcome(outcomeFile),
+			};
+		},
+
+		async restart() {
+			const problem = guard();
+			if (problem) return refused(`restart refused: ${problem}`);
+			requestRestart();
+			return {
+				ok: true,
+				message: `Restart requested (daemon pid ${options.pid}). The daemon drains in-flight turns, exits, and \`bound supervise\` respawns it.`,
+			};
+		},
+
+		async rollover(path: string) {
+			const problem = guard();
+			if (problem) return refused(`rollover refused: ${problem}`);
+			if (paths.scriptPath !== null) {
+				return refused(
+					`rollover refused: this daemon runs from source (${paths.scriptPath}); rollover replaces an installed compiled binary`,
+				);
+			}
+			const state = deps.readState(paths.stateFile);
+			if (state && state.binary !== paths.execPath) {
+				return refused(
+					`rollover refused: the supervisor runs ${state.binary}, not this daemon's ${paths.execPath}`,
+				);
+			}
+			if (path.trim() === "" || !isAbsolute(path)) {
+				return invalid(
+					`path must be absolute (the daemon's working directory is not the caller's): ${JSON.stringify(path)}`,
+				);
+			}
+			const binary = locateBinary(path);
+			if (!binary.ok) return invalid(binary.error);
+			if (sameFile(binary.value, paths.execPath)) {
+				return invalid(
+					`${binary.value} is the installed binary ${paths.execPath}; point at a build output instead`,
+				);
+			}
+
+			let head: Uint8Array;
+			try {
+				head = readFirstBytes(binary.value, 4);
+			} catch (error) {
+				return invalid(`reading ${binary.value} failed: ${errorMessage(error)}`);
+			}
+			if (!isNativeExecutableHeader(head)) {
+				return invalid(`${binary.value} is not a compiled executable`);
+			}
+			const version = await deps.run([binary.value, "--version"]);
+			const versionLine = version.stdout.trim().split("\n")[0] ?? "";
+			if (version.code !== 0 || !/^bound \S+/.test(versionLine)) {
+				const detail = (version.stderr.trim() || version.stdout.trim()).slice(0, 300);
+				return invalid(
+					`${binary.value} is not a bound binary: \`--version\` exited ${version.code}${detail ? ` (${detail})` : ""}`,
+				);
+			}
+
+			let checked: Result<void, string>;
+			try {
+				checked = await deps.preflight(paths, binary.value);
+			} catch (error) {
+				checked = { ok: false, error: errorMessage(error) };
+			}
+			if (!checked.ok) {
+				return refused(
+					`rollover refused: ${binary.value} failed service preflight; the installed binaries are unchanged:\n${checked.error}`,
+				);
+			}
+
+			const logFile = daemonRolloverLogPath(paths.dataDir);
+			try {
+				deps.removeOutcome(outcomeFile);
+				deps.launch(
+					paths.execPath,
+					[
+						"service",
+						"upgrade",
+						"--config-dir",
+						paths.configDir,
+						"--local",
+						path,
+						"--version",
+						versionLine.split(" ")[1] ?? "local",
+						"--outcome-file",
+						outcomeFile,
+					],
+					logFile,
+					options.env,
+				);
+			} catch (error) {
+				return failed(`starting the upgrade failed: ${errorMessage(error)}`);
+			}
+			requested = "a rollover is already in progress";
+			return {
+				ok: true,
+				message: [
+					`Rollover to ${versionLine} started: preflight passed, and a detached \`bound service upgrade --local ${path}\` now swaps the binaries, restarts this daemon (draining in-flight turns), watches the new daemon, and rolls back on failure.`,
+					`Log: ${logFile}. Outcome: ${outcomeFile}, also reported as lastRollover by the daemon tool's status action once the daemon is back.`,
+				].join("\n"),
+			};
+		},
+	};
+}

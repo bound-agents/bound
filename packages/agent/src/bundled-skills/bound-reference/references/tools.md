@@ -4,7 +4,7 @@ Check your live tool declarations first whenever you are unsure whether a tool i
 
 ## Tool families
 
-1. **Native agent tools (`packages/agent/src/tools/index.ts`)** — fifteen JSON-schema tools built into Bound. The main agent has all fifteen; auxiliary agents structurally exclude `aux`, `task`, `cancel`, `notify`, and `introspect` before applying the identity's optional `tools` allowlist.
+1. **Native agent tools (`packages/agent/src/tools/index.ts`)** — sixteen JSON-schema tools built into Bound. The main agent has all sixteen; auxiliary agents structurally exclude `aux`, `task`, `cancel`, `notify`, and `introspect` before applying the identity's optional `tools` allowlist.
 2. **Server VFS and sandbox tools (`bms_*`)** — `bms_read`, `bms_read_structure`, `bms_write`, `bms_edit`, `bms_search`, `bms_find_symbol`, `bms_ast_query`, and `bms_bash` (plus the no-op wakeup stub `retrieve_task`). File and code-intelligence tools act on the synced database-backed VFS; `bms_bash` runs in the `unkernel` Linux guest.
 3. **Client workspace tools (`boundless_*`)** — present only when a `boundless` TUI, `--acp`, or `--workspace` session is attached (relayed automatically if the loop runs on another host). Act on the operator's host checkout rather than the VFS.
 4. **Platform connector tools and MCP commands** — platform connectors register JSON-schema tools directly (`connector` plus `discord_*`, `telegram_*`, etc., scoped by thread binding; see `references/connectors.md`). Connected MCP servers (`mcp` config, `mcp.remote:*`, `mcp.bms:*`) expose CLI commands inside `bms_bash`, listed under `### Additional MCP Commands` in `## Orientation`.
@@ -70,6 +70,10 @@ Formats live cluster topology from `hosts`, `sync_state`, `host_meta`, and `clie
 ### `show`
 
 Stages 1–20 inline media items (`image/*`, `video/*`, `audio/*`) to render after your reply text in the Web UI and `boundless` (which draws PNGs inline and links other media). Each item sets either a VFS `path` (resolved against `/home/user`, up to 50 MiB, snapshotted into `files` under `shown-media/<id>/<name>`) or an `http(s)` `url`, plus optional `caption` and `media_type`. Host-disk files in a `boundless` workspace are not in the VFS — move them to `"main"` with `boundless_copy` before passing `path`. Shown media never replays into model context on later turns.
+
+### `daemon`
+
+Restarts this host's daemon or rolls it onto a local build, executed by the daemon itself outside the `boundless` OS sandbox, so a sandboxed session never needs to signal the daemon, write `<data_dir>/daemon.restart`, or copy binaries into the install dir. `status` reports whether `bound supervise` runs this daemon, why control is refused, and the last rollover outcome. `restart` requests a drained supervised restart: in-flight turns (including the calling one) finish and persist before the supervisor respawns the daemon. `rollover` takes an absolute `path` on the daemon host — a build directory such as `<repo>/dist` (`bound` or `bound-<target>` inside) or one `bound` binary — checks that it is a native executable whose `--version` names `bound` and that its `service preflight` passes against a copy of the live database, then launches a detached `bound service upgrade --local` (swap, drained restart, stability watch, rollback). Both refuse unless the daemon runs under `bound supervise`; rollover also refuses a daemon running from source. Only one restart or rollover per daemon process; call `status` after the daemon returns to read the outcome. The same actions are served on loopback-only `GET /api/daemon/status`, `POST /api/daemon/restart`, and `POST /api/daemon/rollover` (`x-bound-daemon-control: 1` header required).
 
 ### `memory`
 

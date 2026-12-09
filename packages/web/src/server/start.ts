@@ -132,7 +132,8 @@ export async function createWebServer(
 						}
 						return new Response("WebSocket upgrade failed", { status: 500 });
 					}
-					return app.fetch(request);
+					// The server is the Hono env so routes can read the TCP peer (`requestIP`).
+					return app.fetch(request, server);
 				},
 				websocket: wsHandler,
 			});
