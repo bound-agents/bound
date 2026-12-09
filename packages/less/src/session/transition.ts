@@ -27,8 +27,10 @@ const defaultDeps: TransitionDeps = {
 
 export interface TransitionParams {
 	client: BoundClient;
-	oldThreadId: string;
-	newThreadId: string | null; // null for /clear (creates new thread)
+	/** The thread being left; null when leaving a draft session (#541). */
+	oldThreadId: string | null;
+	/** The thread to attach; null for /clear, which returns to a draft session (#541). */
+	newThreadId: string | null;
 	configDir: string;
 	cwd: string;
 	hostname: string;
@@ -50,6 +52,8 @@ export interface TransitionParams {
 
 export type TransitionResult =
 	| { ok: true; attachResult: AttachResult; threadId: string }
+	/** /clear: the session is back in draft; the thread is created on the next send. */
+	| { ok: true; attachResult: null; threadId: null }
 	| { ok: false; error: string; degraded: boolean };
 
 /**
@@ -57,14 +61,14 @@ export type TransitionResult =
  *
  * Sequence:
  * 1. Drain in-flight tools
- * 2. Unsubscribe old thread
- * 3. Release old lock
- * 4. Create thread if /clear
+ * 2. Unsubscribe old thread (skipped from a draft)
+ * 3. Release old lock (skipped from a draft)
+ * 4. /clear stops here: the session returns to draft, no thread is created (#541)
  * 5. Acquire new lock (rollback on failure)
  * 6. Verify thread exists (rollback on failure)
  * 7. Perform attach (rollback on failure)
  *
- * Rollback: Re-subscribe to old, re-acquire old lock.
+ * Rollback: Re-subscribe to old, re-acquire old lock (a draft has neither).
  * Rollback failure: Return degraded=true if old lock is gone.
  */
 export async function transitionThread(params: TransitionParams): Promise<TransitionResult> {
@@ -89,11 +93,11 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 
 	const { acquireLock, releaseLock, performAttach } = { ...defaultDeps, ..._deps };
 
-	let newThreadId = _newThreadId;
+	const newThreadId = _newThreadId;
 
 	logger.info("transition_start", {
-		oldThreadId,
-		newThreadId: newThreadId || "new",
+		oldThreadId: oldThreadId ?? "draft",
+		newThreadId: newThreadId ?? "draft",
 		actionType: newThreadId ? "attach" : "clear",
 	});
 
@@ -114,24 +118,18 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 		await new Promise((resolve) => setTimeout(resolve, 500));
 	}
 
-	logger.info("transition_unsubscribe_old", { oldThreadId });
-	client.unsubscribe(oldThreadId);
+	if (oldThreadId !== null) {
+		logger.info("transition_unsubscribe_old", { oldThreadId });
+		client.unsubscribe(oldThreadId);
 
-	logger.info("transition_release_old_lock", { oldThreadId });
-	releaseLock(configDir, oldThreadId);
+		logger.info("transition_release_old_lock", { oldThreadId });
+		releaseLock(configDir, oldThreadId);
+	}
 
-	// Create thread if /clear
+	// /clear returns to a draft session: the next send materializes a thread.
 	if (!newThreadId) {
-		logger.info("transition_create_thread", {});
-		try {
-			const thread = await client.createThread();
-			newThreadId = thread.id;
-			logger.info("transition_thread_created", { newThreadId });
-		} catch (error) {
-			const errorMsg = error instanceof Error ? error.message : String(error);
-			logger.error("transition_create_thread_failed", { error: errorMsg });
-			return await rollback(client, oldThreadId, configDir, cwd, logger, errorMsg, acquireLock);
-		}
+		logger.info("transition_complete", { newThreadId: "draft", model: model || null });
+		return { ok: true, attachResult: null, threadId: null };
 	}
 
 	logger.info("transition_acquire_new_lock", { newThreadId });
@@ -193,14 +191,19 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
  */
 async function rollback(
 	client: BoundClient,
-	oldThreadId: string,
+	oldThreadId: string | null,
 	configDir: string,
 	cwd: string,
 	logger: AppLogger,
 	originalError: string,
 	acquireLock: (configDir: string, threadId: string, cwd: string) => void,
 ): Promise<TransitionResult> {
-	logger.info("transition_rollback_start", { oldThreadId });
+	logger.info("transition_rollback_start", { oldThreadId: oldThreadId ?? "draft" });
+
+	// A draft session held no subscription or lock: it stays a draft.
+	if (oldThreadId === null) {
+		return { ok: false, error: `Transition failed: ${originalError}`, degraded: false };
+	}
 
 	try {
 		client.subscribe(oldThreadId);

@@ -159,12 +159,57 @@ describe("takeReexecHandoff", () => {
 		try {
 			const file = join(dir, "handoff.json");
 			writeFileSync(file, JSON.stringify({ token: "abc", threadId: "t2" }));
-			expect(takeReexecHandoff(file, "abc")).toBe("t2");
+			expect(takeReexecHandoff(file, "abc")).toEqual({ threadId: "t2" });
 			expect(existsSync(file)).toBe(false);
 			expect(takeReexecHandoff(file, "abc")).toBeNull();
 		} finally {
 			cleanupTmpDirSync(dir);
 		}
+	});
+});
+
+describe("draft sessions (#541)", () => {
+	it("takeReexecHandoff returns a null-thread request for a draft restart", () => {
+		const dir = mkdtempSync(join(tmpdir(), "reexec-take-"));
+		try {
+			const file = join(dir, "handoff.json");
+			writeFileSync(file, JSON.stringify({ token: "abc", threadId: null }));
+			expect(takeReexecHandoff(file, "abc")).toEqual({ threadId: null });
+			expect(existsSync(file)).toBe(false);
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+	});
+
+	it("a supervised draft child restarts without --attach", async () => {
+		const draftArgv = (threadId: string | null) =>
+			threadId === null ? ["/bin/boundless"] : ["/bin/boundless", "--attach", threadId];
+		const spawned: string[][] = [];
+		const code = await runReexecSupervisor({
+			initialThreadId: null,
+			buildArgv: draftArgv,
+			env: {},
+			spawn: async (argv, env) => {
+				spawned.push(argv);
+				if (spawned.length === 1) {
+					return reexecBoundless({
+						threadId: null,
+						buildArgv: draftArgv,
+						env,
+						platform: "darwin",
+						execInPlace: () => {
+							throw new Error("supervised child must not exec in place");
+						},
+						runSupervisor: () => {
+							throw new Error("supervised child must not nest a supervisor");
+						},
+					});
+				}
+				return 0;
+			},
+		});
+		expect(code).toBe(0);
+		expect(spawned).toEqual([["/bin/boundless"], ["/bin/boundless"]]);
 	});
 });
 

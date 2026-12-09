@@ -122,4 +122,25 @@ describe("installFatalProcessHandlers", () => {
 		expect(target.listeners.get("uncaughtException")?.size).toBe(0);
 		expect(target.listeners.get("unhandledRejection")?.size).toBe(0);
 	});
+
+	it("a draft session (#541) holds no lock: the shutdown skips the release", () => {
+		const calls: string[] = [];
+		const target = fakeProcess();
+		installFatalProcessHandlers(
+			{
+				logger: { error: () => {} },
+				threadId: () => null,
+				configDir: "/cfg",
+				terminalTitle: { restore: () => calls.push("title") },
+				releaseLock: () => calls.push("release"),
+				writeStderr: () => calls.push("stderr"),
+				fatalExit: async () => {
+					calls.push("exit");
+				},
+			},
+			target,
+		);
+		target.emit("unhandledRejection", new Error("boom"));
+		expect(calls).toEqual(["title", "stderr", "exit"]);
+	});
 });

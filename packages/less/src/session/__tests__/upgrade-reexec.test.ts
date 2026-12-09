@@ -77,6 +77,17 @@ describe("buildReexecArgv", () => {
 			buildReexecArgv("/usr/bin/bun", "/repo/packages/less/src/boundless.tsx", [], "t"),
 		).toEqual(["/usr/bin/bun", "/repo/packages/less/src/boundless.tsx", "--attach", "t"]);
 	});
+
+	it("drops --attach entirely for a draft session (#541)", () => {
+		expect(
+			buildReexecArgv(
+				"/usr/local/bin/boundless",
+				"/$bunfs/root/boundless",
+				["--url", "http://x", "--attach", "t-old"],
+				null,
+			),
+		).toEqual(["/usr/local/bin/boundless", "--url", "http://x"]);
+	});
 });
 
 describe("ReexecSession (#438)", () => {
@@ -109,5 +120,24 @@ describe("ReexecSession (#438)", () => {
 		session.setActiveThread("b");
 		expect(session.activeThreadId).toBe("b");
 		expect(session.reexecThreadId).toBeNull();
+	});
+
+	it("records a draft restart as requested with no thread (#541)", () => {
+		const session = new ReexecSession(null);
+		expect(session.activeThreadId).toBeNull();
+		expect(session.reexecRequested).toBe(false);
+		session.requestReexec(null);
+		expect(session.reexecRequested).toBe(true);
+		expect(session.reexecThreadId).toBeNull();
+	});
+
+	it("follows a draft's first send onto the materialized thread (#541)", () => {
+		const session = new ReexecSession(null);
+		session.setActiveThread("t-new");
+		session.requestReexec("t-new");
+		expect(session.reexecThreadId).toBe("t-new");
+		// /clear returns to draft.
+		session.setActiveThread(null);
+		expect(session.activeThreadId).toBeNull();
 	});
 });

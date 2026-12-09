@@ -91,19 +91,7 @@ async function performAttachInner(
 	params: AttachParams,
 	span: { addEvent(name: string, attributes?: Record<string, string | number>): void },
 ): Promise<AttachResult> {
-	const {
-		client,
-		threadId,
-		mcpManager,
-		mcpConfigs,
-		cwd,
-		hostname,
-		logger,
-		confirmFn,
-		shell,
-		sandbox,
-		injectContextFiles,
-	} = params;
+	const { client, threadId, logger } = params;
 
 	logger.info("attach_flow_start", { threadId, step: "listMessages" });
 	span.addEvent("boundless.attach.messages.fetch");
@@ -194,8 +182,74 @@ async function performAttachInner(
 	client.subscribe(threadId);
 	span.addEvent("boundless.attach.transport.subscribed");
 
+	const { mcpFailures } = await configureSessionToolsInner(params, span);
+
+	logger.info("attach_flow_complete", {
+		threadId,
+		messageCount: messages.length,
+		pendingToolCalls: pendingToolCallIds.length,
+		mcpFailures: mcpFailures.length,
+	});
+
+	// Most recent model to have produced a message in this thread. Messages
+	// arrive in chronological order (newest-N window, ASC), so scan backwards
+	// for the first non-null model_id.
+	let lastUsedModelId: string | null = null;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].model_id) {
+			lastUsedModelId = messages[i].model_id;
+			break;
+		}
+	}
+
+	return {
+		messages,
+		pendingToolCallIds,
+		mcpFailures,
+		lastUsedModelId,
+		requestedModelHint,
+	};
+}
+
+/** Session-level attach inputs: everything except the thread (#541 draft sessions). */
+export type SessionToolParams = Omit<AttachParams, "threadId"> & { threadId?: string };
+
+/**
+ * The thread-independent half of attach: ensure MCP servers, build the tool
+ * set, build the session prompt, and `session:configure` the client (#541).
+ * `session:configure` is per connection, not per thread, and the daemon
+ * re-delivers it on `thread:subscribe`, so a draft session configures here at
+ * startup and only subscribes once its thread is materialized.
+ */
+export async function configureSessionTools(
+	params: SessionToolParams,
+): Promise<{ mcpFailures: Array<{ serverName: string; error: string }> }> {
+	return withLessTelemetry(
+		"boundless.transport.configure",
+		{ "transport.kind": params.surface?.type === "acp" ? "acp" : "terminal" },
+		(span) => configureSessionToolsInner(params, span),
+	);
+}
+
+async function configureSessionToolsInner(
+	params: SessionToolParams,
+	span: { addEvent(name: string, attributes?: Record<string, string | number>): void },
+): Promise<{ mcpFailures: Array<{ serverName: string; error: string }> }> {
+	const {
+		client,
+		threadId = null,
+		mcpManager,
+		mcpConfigs,
+		cwd,
+		hostname,
+		logger,
+		confirmFn,
+		shell,
+		sandbox,
+		injectContextFiles,
+	} = params;
+
 	// Ensure MCP servers
-	logger.info("attach_flow_ensure_mcp", { serverCount: mcpConfigs.length });
 	const mcpFailures: Array<{ serverName: string; error: string }> = [];
 
 	// The session's working directory is the MCP workspace root; a changed cwd
@@ -307,29 +361,6 @@ async function performAttachInner(
 		);
 	}
 
-	logger.info("attach_flow_complete", {
-		threadId,
-		messageCount: messages.length,
-		pendingToolCalls: pendingToolCallIds.length,
-		mcpFailures: mcpFailures.length,
-	});
-
-	// Most recent model to have produced a message in this thread. Messages
-	// arrive in chronological order (newest-N window, ASC), so scan backwards
-	// for the first non-null model_id.
-	let lastUsedModelId: string | null = null;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].model_id) {
-			lastUsedModelId = messages[i].model_id;
-			break;
-		}
-	}
-
-	return {
-		messages,
-		pendingToolCallIds,
-		mcpFailures,
-		lastUsedModelId,
-		requestedModelHint,
-	};
+	logger.info("attach_flow_configured", { threadId, mcpFailures: mcpFailures.length });
+	return { mcpFailures };
 }

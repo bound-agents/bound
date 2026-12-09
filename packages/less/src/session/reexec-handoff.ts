@@ -32,19 +32,27 @@ export function readSupervisorHandoff(env: Readonly<Env>): SupervisorHandoff | n
 	return { file, token };
 }
 
-/** Child side: ask the supervisor to restart onto `threadId`. Atomic (temp + rename). */
-function writeReexecHandoff(handoff: SupervisorHandoff, threadId: string): void {
+/**
+ * Child side: ask the supervisor to restart onto `threadId` (null: a draft
+ * session that relaunches without `--attach`, #541). Atomic (temp + rename).
+ */
+function writeReexecHandoff(handoff: SupervisorHandoff, threadId: string | null): void {
 	const temp = `${handoff.file}.${process.pid}.tmp`;
 	writeFileSync(temp, JSON.stringify({ token: handoff.token, threadId }));
 	renameSync(temp, handoff.file);
 }
 
+/** A restart request read from the handoff file; `threadId: null` restarts a draft session. */
+export interface ReexecRequest {
+	threadId: string | null;
+}
+
 /**
- * Supervisor side: consume the handoff file. Returns the thread to restart
- * onto, or null when there is no file, it is malformed, or its token does not
- * match. The file is removed in every case.
+ * Supervisor side: consume the handoff file. Returns the restart request, or
+ * null when there is no file, it is malformed, or its token does not match.
+ * The file is removed in every case.
  */
-export function takeReexecHandoff(file: string, token: string): string | null {
+export function takeReexecHandoff(file: string, token: string): ReexecRequest | null {
 	let raw: string;
 	try {
 		raw = readFileSync(file, "utf8");
@@ -61,16 +69,17 @@ export function takeReexecHandoff(file: string, token: string): string | null {
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
 	const record = parsed as { token?: unknown; threadId?: unknown };
 	if (record.token !== token) return null;
+	if (record.threadId === null) return { threadId: null };
 	if (typeof record.threadId !== "string" || record.threadId.length === 0) return null;
-	return record.threadId;
+	return { threadId: record.threadId };
 }
 
 /** Runs one child to completion and resolves to its exit code. */
 export type SupervisorSpawn = (argv: string[], env: Env) => Promise<number>;
 
 export interface SupervisorOptions {
-	initialThreadId: string;
-	buildArgv: (threadId: string) => string[];
+	initialThreadId: string | null;
+	buildArgv: (threadId: string | null) => string[];
 	env: Readonly<Env>;
 	spawn?: SupervisorSpawn;
 }
@@ -92,7 +101,7 @@ export async function runReexecSupervisor(options: SupervisorOptions): Promise<n
 			const code = await spawn(buildArgv(threadId), childEnv);
 			const next = takeReexecHandoff(file, token);
 			if (next === null) return code;
-			threadId = next;
+			threadId = next.threadId;
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -129,8 +138,9 @@ async function spawnInheritingStdio(argv: string[], env: Env): Promise<number> {
 }
 
 export interface ReexecOptions {
-	threadId: string;
-	buildArgv: (threadId: string) => string[];
+	/** The thread to restart onto; null relaunches a draft session without `--attach`. */
+	threadId: string | null;
+	buildArgv: (threadId: string | null) => string[];
 	env: Readonly<Env>;
 	platform?: NodeJS.Platform;
 	execInPlace?: ExecInPlace;
@@ -139,8 +149,9 @@ export interface ReexecOptions {
 }
 
 /**
- * Restart boundless onto `threadId` after cleanup. Resolves to the exit code
- * this process should exit with; on a successful POSIX exec it never resolves.
+ * Restart boundless onto `threadId` (or as a draft session when null) after
+ * cleanup. Resolves to the exit code this process should exit with; on a
+ * successful POSIX exec it never resolves.
  */
 export async function reexecBoundless(options: ReexecOptions): Promise<number> {
 	const {

@@ -34,7 +34,7 @@ import { AppLogger } from "./logging";
 import { ElicitationQueue } from "./mcp/elicitation";
 import { McpServerManager } from "./mcp/manager";
 import { defaultLessMcpAuthPath } from "./mcp/oauth";
-import { performAttach } from "./session/attach";
+import { configureSessionTools, performAttach } from "./session/attach";
 import {
 	DAEMON_WAIT_WINDOW_MS,
 	DaemonWaitError,
@@ -76,7 +76,8 @@ export type FatalKind = "uncaughtException" | "unhandledRejection";
 
 export interface FatalProcessHandlerDeps {
 	logger: Pick<AppLogger, "error">;
-	threadId: string | (() => string);
+	/** The active thread; null (or a getter returning null) for a draft session (#541). */
+	threadId: string | null | (() => string | null);
 	configDir: string;
 	terminalTitle: { restore(): void };
 	releaseLock?: (configDir: string, threadId: string) => void;
@@ -137,7 +138,11 @@ export function installFatalProcessHandlers(
 		attempt(() => logger.error(event, { threadId: currentThreadId(), ...details }));
 		if (shuttingDown) return;
 		shuttingDown = true;
-		attempt(() => release(configDir, currentThreadId()));
+		attempt(() => {
+			// A draft session (#541) holds no lock.
+			const threadId = currentThreadId();
+			if (threadId !== null) release(configDir, threadId);
+		});
 		attempt(() => terminalTitle.restore());
 		attempt(() => writeStderr(`Fatal error (${kind}): ${details.error}\n`));
 		void fatalExit();
@@ -687,23 +692,30 @@ async function main(): Promise<void> {
 		}
 		waitScreen?.store.update({ phase: "attaching" });
 
-		const resolved = await resolveStartupThread(client, attachArg);
-		if (!resolved.ok) await abandonStartup(1, resolved.message);
-		if (cancelStartup.signal.aborted) await abandonStartup(130, null);
-		const initialThread = (resolved as { ok: true; thread: Thread }).thread;
-		const threadId = initialThread.id;
-
-		try {
-			acquireLock(configDir, threadId, process.cwd());
-		} catch (error) {
-			await abandonStartup(1, (error as Error).message);
+		// #541: without --attach the session starts as a draft. No thread is
+		// created (nor locked, registered, or subscribed) until the first send.
+		let initialThread: Thread | null = null;
+		if (attachArg !== null) {
+			const resolved = await resolveStartupThread(client, attachArg);
+			if (!resolved.ok) await abandonStartup(1, resolved.message);
+			if (cancelStartup.signal.aborted) await abandonStartup(130, null);
+			initialThread = (resolved as { ok: true; thread: Thread }).thread;
 		}
+		const threadId = initialThread?.id ?? null;
 
-		// Record this thread + its local cwd in the session registry so the ACP
-		// import (listSessions) can offer it later. A TUI attach establishes a
-		// local working dir for the thread on this machine exactly as an ACP
-		// loadSession does, so it earns a registry entry the same way.
-		rememberLocalSession(configDir, threadId, process.cwd());
+		if (threadId !== null) {
+			try {
+				acquireLock(configDir, threadId, process.cwd());
+			} catch (error) {
+				await abandonStartup(1, (error as Error).message);
+			}
+
+			// Record this thread + its local cwd in the session registry so the ACP
+			// import (listSessions) can offer it later. A TUI attach establishes a
+			// local working dir for the thread on this machine exactly as an ACP
+			// loadSession does, so it earns a registry entry the same way.
+			rememberLocalSession(configDir, threadId, process.cwd());
+		}
 
 		const logger = new AppLogger(configDir);
 		// Server-initiated MCP elicitations (#525) prompt in the TUI.
@@ -719,9 +731,8 @@ async function main(): Promise<void> {
 		});
 		const hostname = getHostname();
 
-		const attachResult = await performAttach({
+		const attachParams = {
 			client,
-			threadId,
 			mcpManager,
 			mcpConfigs: mcpConfig.servers,
 			cwd: process.cwd(),
@@ -730,10 +741,20 @@ async function main(): Promise<void> {
 			injectContextFiles: config.contextFiles,
 			shell,
 			sandbox,
-		});
+		};
+		// A draft still starts MCP servers, builds tools, and configures the
+		// session prompt now, so the first send pays no cold-start latency.
+		const attachResult =
+			threadId !== null
+				? await performAttach({ ...attachParams, threadId })
+				: await configureSessionTools(attachParams).then(() => ({
+						messages: [],
+						lastUsedModelId: null,
+						requestedModelHint: null,
+					}));
 		if (cancelStartup.signal.aborted) {
 			await mcpManager.terminateAll();
-			releaseLock(configDir, threadId);
+			if (threadId !== null) releaseLock(configDir, threadId);
 			logger.close();
 			await abandonStartup(130, null);
 		}
@@ -761,19 +782,20 @@ async function main(): Promise<void> {
 		teardownWaitScreen();
 		process.off("SIGINT", onStartupSigint);
 
-		terminalTitle.set(formatThreadTitleForTerminal(initialThread.title));
+		terminalTitle.set(formatThreadTitleForTerminal(initialThread?.title));
 
 		// #344: App calls this between turns once the daemon reconnects on a new
-		// build; we unmount, clean up, and re-exec with --attach <threadId>. The
-		// session follows /clear and thread switches so the restart and the lock
-		// release land on the thread in use, not the launch thread (#438).
+		// build; we unmount, clean up, and re-exec with --attach <threadId> (no
+		// --attach for a draft session, #541). The session follows /clear, thread
+		// switches, and the first send so the restart and the lock release land
+		// on the thread in use, not the launch thread (#438).
 		const session = new ReexecSession(threadId);
 		let unmountApp: (() => void) | null = null;
-		const onDaemonUpgraded = (currentThreadId: string) => {
+		const onDaemonUpgraded = (currentThreadId: string | null) => {
 			session.requestReexec(currentThreadId);
 			unmountApp?.();
 		};
-		const onActiveThreadChange = (currentThreadId: string) => {
+		const onActiveThreadChange = (currentThreadId: string | null) => {
 			session.setActiveThread(currentThreadId);
 		};
 
@@ -792,7 +814,7 @@ async function main(): Promise<void> {
 				initialMessages={attachResult.messages}
 				model={attachResult.requestedModelHint ?? attachResult.lastUsedModelId ?? config.model}
 				toolHandlers={toolSet.handlers}
-				initialThreadTitle={initialThread.title}
+				initialThreadTitle={initialThread?.title ?? null}
 				terminalTitle={terminalTitle}
 				contextFiles={config.contextFiles}
 				shell={shell}
@@ -814,11 +836,17 @@ async function main(): Promise<void> {
 			terminalTitle,
 		});
 
+		// Release the active thread's lock; a draft session (#541) holds none.
+		const releaseActiveLock = () => {
+			const active = session.activeThreadId;
+			if (active !== null) releaseLock(configDir, active);
+		};
+
 		// SIGTERM handler for graceful shutdown
 		process.on("SIGTERM", async () => {
 			elicitations.cancelAll();
 			await mcpManager.terminateAll();
-			releaseLock(configDir, session.activeThreadId);
+			releaseActiveLock();
 			client.disconnect();
 			logger.close();
 			await shutdownTelemetry();
@@ -837,17 +865,22 @@ async function main(): Promise<void> {
 
 		// Clean up on normal exit
 		await mcpManager.terminateAll();
-		releaseLock(configDir, session.activeThreadId);
+		releaseActiveLock();
 		client.disconnect();
 		uninstallFatalHandlers();
 		logger.close();
 		await shutdownTelemetry();
 		terminalTitle.restore();
-		const reexecThreadId = session.reexecThreadId;
-		if (reexecThreadId !== null) {
+		if (session.reexecRequested) {
+			const reexecThreadId = session.reexecThreadId;
 			// Synchronous write: a successful exec replaces this image before any
 			// buffered stderr would flush.
-			writeSync(2, "Daemon upgraded; restarting boundless on the same thread.\n");
+			writeSync(
+				2,
+				reexecThreadId === null
+					? "Daemon upgraded; restarting boundless.\n"
+					: "Daemon upgraded; restarting boundless on the same thread.\n",
+			);
 			const args = process.argv.slice(2);
 			process.exit(
 				await reexecBoundless({

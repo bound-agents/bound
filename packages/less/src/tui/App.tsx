@@ -14,6 +14,11 @@ import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { ElicitationQueue } from "../mcp/elicitation";
 import type { McpServerManager } from "../mcp/manager";
+import {
+	DRAFT_VIEW_THREAD_ID,
+	type MaterializeDeps,
+	materializeDraftThread,
+} from "../session/materialize";
 import { transitionThread } from "../session/transition";
 import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { checkLowboxAvailable } from "../tools/lowbox-runtime";
@@ -56,7 +61,13 @@ type AppView = "chat" | "mcp" | "picker" | "inspector";
 interface AppState {
 	view: AppView;
 	pickerMode?: PickerMode;
-	threadId: string;
+	/** The session's thread, or null for a draft session not yet materialized (#541). */
+	threadId: string | null;
+	/**
+	 * Bumped by thread switches and /clear, not by materializing a draft, so
+	 * the first send keeps the same ChatView (input, scroll) mounted.
+	 */
+	viewEpoch: number;
 	model: string | null;
 	degraded: boolean;
 	bannerMessage: string | null;
@@ -64,7 +75,8 @@ interface AppState {
 }
 type AppAction =
 	| { type: "SET_VIEW"; view: AppView; pickerMode?: PickerMode }
-	| { type: "SET_THREAD"; threadId: string }
+	| { type: "SET_THREAD"; threadId: string | null }
+	| { type: "MATERIALIZE_THREAD"; threadId: string }
 	| { type: "SET_MODEL"; model: string }
 	| { type: "SET_BANNER"; message: string | null; bannerType: "error" | "info" | null }
 	| { type: "DISMISS_BANNER" }
@@ -75,7 +87,14 @@ function appReducer(state: AppState, action: AppAction): AppState {
 		case "SET_VIEW":
 			return { ...state, view: action.view, pickerMode: action.pickerMode };
 		case "SET_THREAD":
-			return { ...state, threadId: action.threadId, view: "chat" };
+			return {
+				...state,
+				threadId: action.threadId,
+				viewEpoch: state.viewEpoch + 1,
+				view: "chat",
+			};
+		case "MATERIALIZE_THREAD":
+			return { ...state, threadId: action.threadId };
 		case "SET_MODEL":
 			return { ...state, model: action.model };
 		case "SET_BANNER":
@@ -91,7 +110,11 @@ function appReducer(state: AppState, action: AppAction): AppState {
 
 export interface AppProps {
 	client: BoundClient | null;
-	threadId: string;
+	/**
+	 * The launch thread, or null for a draft session (#541): no thread exists
+	 * until the first message is sent.
+	 */
+	threadId: string | null;
 	configDir: string;
 	cwd: string;
 	/**
@@ -127,12 +150,15 @@ export interface AppProps {
 	sandboxOverrides?: SandboxOverrideStore;
 	/**
 	 * Called once, between turns, after the daemon reconnects on a different
-	 * build (#344), with the thread the TUI is on at that moment (#438).
-	 * boundless.tsx unmounts and re-execs itself with `--attach <threadId>`.
+	 * build (#344), with the thread the TUI is on at that moment (#438), or
+	 * null for a draft session (#541). boundless.tsx unmounts and re-execs
+	 * itself with `--attach <threadId>` (no `--attach` for a draft).
 	 */
-	onDaemonUpgraded?: (threadId: string) => void;
-	/** Called whenever /clear or a thread switch changes the viewed thread (#438). */
-	onActiveThreadChange?: (threadId: string) => void;
+	onDaemonUpgraded?: (threadId: string | null) => void;
+	/** Called whenever /clear, a thread switch, or a first send changes the thread (#438, #541). */
+	onActiveThreadChange?: (threadId: string | null) => void;
+	/** Override draft materialization deps (lock, session registry) for tests. */
+	materializeDeps?: Partial<MaterializeDeps>;
 }
 
 /**
@@ -163,6 +189,7 @@ export function App({
 	sandboxOverrides: providedSandboxOverrides,
 	onDaemonUpgraded,
 	onActiveThreadChange,
+	materializeDeps,
 }: AppProps): React.ReactElement {
 	// Callers that don't wire the store (tests, embedded renders) get a private
 	// session-scoped one, so `/sandbox` still works and the tool path still reads
@@ -172,17 +199,24 @@ export function App({
 	const [state, dispatch] = useReducer(appReducer, {
 		view: "chat",
 		threadId: initialThreadId,
+		viewEpoch: 0,
 		model: initialModel,
 		degraded: false,
 		bannerMessage: null,
 		bannerType: null,
 	});
+	// Thread-keyed views and hooks take a string; a draft session uses a local
+	// key that never matches server traffic or reaches a thread endpoint.
+	const viewThreadId = state.threadId ?? DRAFT_VIEW_THREAD_ID;
 
 	// The viewed thread, read by event handlers that must drop other threads'
 	// traffic (aux threads, a thread we just left). Updated during render so a
 	// handler never sees a stale id after a switch commits.
-	const viewedThreadRef = useRef(state.threadId);
-	viewedThreadRef.current = state.threadId;
+	const viewedThreadRef = useRef(viewThreadId);
+	viewedThreadRef.current = viewThreadId;
+	// The session's thread (null in draft), for the upgrade gate's restart target.
+	const activeThreadRef = useRef(state.threadId);
+	activeThreadRef.current = state.threadId;
 
 	// Wire in React hooks for state management
 	const {
@@ -205,8 +239,8 @@ export function App({
 		// sees. It reads the live `/sandbox` override for THIS thread at command
 		// time and cannot mutate it (see sandbox-override.ts). Rebuilt when the
 		// viewed thread changes so /attach and /clear see the right thread's state.
-		useMemo(() => sandboxOverrides.resolverFor(state.threadId), [sandboxOverrides, state.threadId]),
-		state.threadId,
+		useMemo(() => sandboxOverrides.resolverFor(viewThreadId), [sandboxOverrides, viewThreadId]),
+		state.threadId ?? undefined,
 		logger,
 	);
 	const { runningCount: mcpServerCount } = useMcpServers(mcpManager);
@@ -242,7 +276,7 @@ export function App({
 	// Ctrl-C handling via CancelStateMachine
 	const { stateMachine } = useCancelHandler({
 		client,
-		threadId: state.threadId,
+		threadId: viewThreadId,
 		abortAll,
 		dismissModal,
 		showHint,
@@ -256,7 +290,7 @@ export function App({
 	// Track whether the agent loop is processing (for thinking indicator)
 	const [isProcessing, setIsProcessing] = useState(false);
 	// Tool calls whose arguments are still streaming from the model (#246).
-	const streamingToolInputs = useStreamingToolInputs(client, state.threadId);
+	const streamingToolInputs = useStreamingToolInputs(client, viewThreadId);
 	// Model actually serving the live turn (`thread:status.model`, #392). Kept
 	// apart from `state.model` (what the session requests) so a fallback
 	// substitute shows in the status bar without changing the next request.
@@ -348,7 +382,7 @@ export function App({
 	const upgradeGateRef = useRef<UpgradeReexecGate | null>(null);
 	if (upgradeGateRef.current === null && onDaemonUpgraded) {
 		upgradeGateRef.current = new UpgradeReexecGate(() =>
-			onDaemonUpgradedRef.current?.(viewedThreadRef.current),
+			onDaemonUpgradedRef.current?.(activeThreadRef.current),
 		);
 	}
 	useEffect(() => {
@@ -475,11 +509,17 @@ export function App({
 	// fallback/failover annotation.
 	const [turnProvenance, setTurnProvenance] = useState<readonly TurnProvenanceInfo[]>([]);
 	useEffect(() => {
+		const threadId = state.threadId;
+		if (threadId === null) {
+			// A draft has no turns yet.
+			setTurnProvenance([]);
+			return;
+		}
 		if (!client || typeof client.getThreadProvenance !== "function") return;
 		let cancelled = false;
 		void turnsCompleted;
 		Promise.resolve()
-			.then(() => client.getThreadProvenance(state.threadId))
+			.then(() => client.getThreadProvenance(threadId))
 			.then((res) => {
 				if (!cancelled) setTurnProvenance(res.turns ?? []);
 			})
@@ -553,8 +593,15 @@ export function App({
 	const [auxAgentName, setAuxAgentName] = useState<string | null>(null);
 
 	useEffect(() => {
+		const threadId = state.threadId;
 		let cancelled = false;
-		let lastTitle = state.threadId === initialThreadId ? initialThreadTitle : null;
+		let lastTitle = threadId === initialThreadId ? initialThreadTitle : null;
+
+		// A draft session has no thread row to poll until its first send.
+		if (threadId === null) {
+			terminalTitle.set(formatThreadTitleForTerminal(null));
+			return;
+		}
 
 		if (lastTitle !== null) {
 			terminalTitle.set(formatThreadTitleForTerminal(lastTitle));
@@ -563,7 +610,7 @@ export function App({
 		const refreshTitle = async () => {
 			if (!client) return;
 			try {
-				const thread = await client.getThread(state.threadId);
+				const thread = await client.getThread(threadId);
 				if (cancelled) return;
 				setUserDisplayName(thread.userDisplayName ?? null);
 				setAgentName(thread.agentName ?? null);
@@ -591,11 +638,21 @@ export function App({
 	};
 
 	const transitionInFlightRef = useRef(false);
+	// The in-flight first-send thread creation of a draft session (#541). Every
+	// send during it awaits the same promise, so a double submit makes one thread.
+	const materializingRef = useRef<Promise<string | null> | null>(null);
 	const handleSetThread = async (threadId: string) => {
 		if (!client) return;
 		// Re-selecting the current thread just closes the picker.
 		if (threadId === state.threadId) {
 			dispatch({ type: "SET_VIEW", view: "chat" });
+			return;
+		}
+		// A first send is creating this session's thread; switching now would
+		// strand it with its lock held.
+		if (materializingRef.current) {
+			dispatch({ type: "SET_VIEW", view: "chat" });
+			handleSetBanner("Starting a new thread; try /attach again once it is ready.", "info");
 			return;
 		}
 		// A second Enter during a slow attach must not race a second transition.
@@ -632,14 +689,15 @@ export function App({
 				sandbox,
 			});
 
-			if (!result.ok) {
+			if (!result.ok || result.attachResult === null) {
 				// Close the picker so the error banner in ChatView is visible.
 				dispatch({ type: "SET_VIEW", view: "chat" });
 				dispatch({
 					type: "SET_BANNER",
-					message: result.degraded
-						? `Attach failed and rollback failed: ${result.error}. Session may be degraded â consider restarting.`
-						: `Attach failed: ${result.error}. Staying on current thread.`,
+					message:
+						!result.ok && result.degraded
+							? `Attach failed and rollback failed: ${result.error}. Session may be degraded â consider restarting.`
+							: `Attach failed: ${result.ok ? "no thread" : result.error}. Staying on current thread.`,
 					bannerType: "error",
 				});
 				return;
@@ -779,14 +837,23 @@ export function App({
 
 	const handleClear = useCallback(async () => {
 		if (!client) return;
+		// Thread creation or a switch in flight owns the session state.
+		if (materializingRef.current || transitionInFlightRef.current) return;
 		setIsProcessing(false);
+
+		// Already a draft: nothing to leave, just clear the screen.
+		if (state.threadId === null) {
+			clearMessages();
+			return;
+		}
 
 		const abortMap = new Map(Array.from(inFlightTools, ([id, t]) => [id, t.controller]));
 
+		transitionInFlightRef.current = true;
 		const result = await transitionThread({
 			client,
 			oldThreadId: state.threadId,
-			newThreadId: null, // /clear â create fresh thread
+			newThreadId: null, // /clear → back to a draft session (#541)
 			configDir,
 			cwd,
 			hostname,
@@ -798,6 +865,8 @@ export function App({
 			injectContextFiles: contextFiles,
 			shell,
 			sandbox,
+		}).finally(() => {
+			transitionInFlightRef.current = false;
 		});
 
 		if (!result.ok) {
@@ -812,7 +881,7 @@ export function App({
 		}
 
 		clearMessages();
-		dispatch({ type: "SET_THREAD", threadId: result.threadId });
+		dispatch({ type: "SET_THREAD", threadId: null });
 	}, [
 		client,
 		state.threadId,
@@ -829,30 +898,78 @@ export function App({
 		shell,
 		sandbox,
 	]);
+
+	// Draft session (#541): create the thread on first send. Concurrent sends
+	// share one creation; a failure leaves the session in draft.
+	const ensureThread = (activeClient: BoundClient): Promise<string | null> => {
+		if (state.threadId !== null) return Promise.resolve(state.threadId);
+		if (materializingRef.current) return materializingRef.current;
+		const pending = materializeDraftThread({
+			client: activeClient,
+			configDir,
+			cwd,
+			logger,
+			deps: materializeDeps,
+		})
+			.then((result) => {
+				if (!result.ok) {
+					handleSetBanner(`Failed to send message: ${result.error}`, "error");
+					return null;
+				}
+				const threadId = result.thread.id;
+				// `/sandbox` choices made in draft carry over to the new thread.
+				const draftOverride = sandboxOverrides.get(DRAFT_VIEW_THREAD_ID);
+				if (draftOverride) {
+					sandboxOverrides.set(threadId, draftOverride);
+					sandboxOverrides.clear(DRAFT_VIEW_THREAD_ID);
+				}
+				// Point the event filters at the new thread before the send can echo.
+				viewedThreadRef.current = threadId;
+				activeThreadRef.current = threadId;
+				dispatch({ type: "MATERIALIZE_THREAD", threadId });
+				return threadId;
+			})
+			.finally(() => {
+				materializingRef.current = null;
+			});
+		materializingRef.current = pending;
+		return pending;
+	};
+
 	const handleSendMessage = async (message: string | ContentBlock[]) => {
-		if (client) {
-			// Optimistically render the user's message immediately. The real
-			// `message:created` (sometimes >3s later) reconciles this placeholder;
-			// see #88 and useMessages.appendPendingUserMessage. Block sends
-			// (image paste) flatten to a text sketch for the placeholder â the
-			// real message renders the preview when it arrives.
-			const placeholderText =
-				typeof message === "string"
-					? message
-					: message
-							.map((b) => (b.type === "text" ? b.text : b.type === "image" ? "[image]" : ""))
-							.filter((t) => t.length > 0)
-							.join(" ");
-			appendPendingUserMessage(state.threadId, placeholderText);
-			try {
-				await client.sendMessage(state.threadId, message, { modelId: state.model || undefined });
-			} catch (error) {
-				// The send never reached the server â drop the placeholder so it
-				// doesn't linger as a phantom turn.
-				clearPendingUserMessage();
-				const errorMsg = error instanceof Error ? error.message : String(error);
-				handleSetBanner(`Failed to send message: ${errorMsg}`, "error");
-			}
+		if (!client) return;
+		// A thread switch moves the session; a draft send now would race it.
+		if (state.threadId === null && transitionInFlightRef.current) {
+			handleSetBanner("A thread switch is in progress; send again once it finishes.", "info");
+			return;
+		}
+		// Optimistically render the user's message immediately. The real
+		// `message:created` (sometimes >3s later) reconciles this placeholder;
+		// see #88 and useMessages.appendPendingUserMessage. Block sends
+		// (image paste) flatten to a text sketch for the placeholder — the
+		// real message renders the preview when it arrives.
+		const placeholderText =
+			typeof message === "string"
+				? message
+				: message
+						.map((b) => (b.type === "text" ? b.text : b.type === "image" ? "[image]" : ""))
+						.filter((t) => t.length > 0)
+						.join(" ");
+		appendPendingUserMessage(viewThreadId, placeholderText);
+		const threadId = await ensureThread(client);
+		if (threadId === null) {
+			// No thread, no send: drop the placeholder (the banner says why).
+			clearPendingUserMessage();
+			return;
+		}
+		try {
+			await client.sendMessage(threadId, message, { modelId: state.model || undefined });
+		} catch (error) {
+			// The send never reached the server — drop the placeholder so it
+			// doesn't linger as a phantom turn.
+			clearPendingUserMessage();
+			const errorMsg = error instanceof Error ? error.message : String(error);
+			handleSetBanner(`Failed to send message: ${errorMsg}`, "error");
 		}
 	};
 
@@ -865,9 +982,9 @@ export function App({
 		<Box flexDirection="column">
 			{elicitations && <ElicitationPrompt queue={elicitations} />}
 			<ChatView
-				key={state.threadId}
+				key={state.viewEpoch}
 				client={client}
-				threadId={state.threadId}
+				threadId={viewThreadId}
 				userDisplayName={userDisplayName}
 				agentName={agentName}
 				auxAgentName={auxAgentName}

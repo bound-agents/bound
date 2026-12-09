@@ -99,7 +99,7 @@ describe("transitionThread", () => {
 		);
 	});
 
-	it("AC7.4: creates new thread for /clear", async () => {
+	it("AC7.4: /clear returns to a draft session without creating a thread (#541)", async () => {
 		const params: TransitionParams = {
 			client: mockClient,
 			oldThreadId: "old-thread",
@@ -124,11 +124,71 @@ describe("transitionThread", () => {
 
 		const result = await transitionThread(params);
 
-		if (result.ok) {
-			expect(result.threadId).toBe("new-thread-id");
-		}
+		expect(result).toEqual({ ok: true, attachResult: null, threadId: null });
+		// The old thread is left cleanly, but no thread is created, locked, or attached.
+		expect(mockClient.unsubscribe).toHaveBeenCalledWith("old-thread");
+		expect(mockDeps.releaseLock).toHaveBeenCalledWith("/config", "old-thread");
+		expect(mockClient.createThread).not.toHaveBeenCalled();
+		expect(mockDeps.acquireLock).not.toHaveBeenCalled();
+		expect(mockDeps.performAttach).not.toHaveBeenCalled();
+	});
 
-		expect(mockClient.createThread).toHaveBeenCalled();
+	it("attaches from a draft session without unsubscribing or releasing anything (#541)", async () => {
+		const result = await transitionThread({
+			client: mockClient,
+			oldThreadId: null,
+			newThreadId: "new-thread",
+			configDir: "/config",
+			cwd: "/home/user",
+			hostname: "test-host",
+			mcpManager: mockMcpManager,
+			mcpConfigs: [],
+			logger: mockLogger,
+			inFlightTools: new Map(),
+			sandbox: { enabled: false, writablePaths: [], network: "open", onUnavailable: "passthrough" },
+			shell: {
+				command: "sh",
+				execFlag: "-c",
+				toolName: "boundless_bash",
+				label: "POSIX shell (sh)",
+			},
+			deps: mockDeps,
+		});
+
+		expect(result.ok && result.threadId).toBe("new-thread");
+		expect(mockClient.unsubscribe).not.toHaveBeenCalled();
+		expect(mockDeps.releaseLock).not.toHaveBeenCalled();
+		expect(mockDeps.acquireLock).toHaveBeenCalledWith("/config", "new-thread", "/home/user");
+	});
+
+	it("a failed attach from a draft stays a draft and re-subscribes nothing (#541)", async () => {
+		mockDeps.acquireLock = vi.fn(() => {
+			throw new Error("locked elsewhere");
+		});
+		const result = await transitionThread({
+			client: mockClient,
+			oldThreadId: null,
+			newThreadId: "new-thread",
+			configDir: "/config",
+			cwd: "/home/user",
+			hostname: "test-host",
+			mcpManager: mockMcpManager,
+			mcpConfigs: [],
+			logger: mockLogger,
+			inFlightTools: new Map(),
+			sandbox: { enabled: false, writablePaths: [], network: "open", onUnavailable: "passthrough" },
+			shell: {
+				command: "sh",
+				execFlag: "-c",
+				toolName: "boundless_bash",
+				label: "POSIX shell (sh)",
+			},
+			deps: mockDeps,
+		});
+
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.degraded).toBe(false);
+		expect(mockClient.subscribe).not.toHaveBeenCalled();
 	});
 
 	it("AC7.5: drains in-flight tools before transition", async () => {

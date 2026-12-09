@@ -108,6 +108,8 @@ export function useSessionHud(
 				typeof client.getThreadCost !== "function"
 			)
 				return;
+			// A draft session (#541) has no thread to price yet.
+			if (threadIdRef.current === "") return;
 			const now = Date.now();
 			if (!force && now - lastFetchRef.current < costRefreshMinIntervalMs) return;
 			lastFetchRef.current = now;

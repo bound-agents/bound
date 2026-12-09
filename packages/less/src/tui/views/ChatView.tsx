@@ -976,7 +976,9 @@ export function ChatView({
 	const [childThreads, setChildThreads] = useState<readonly ChildThreadSummary[]>([]);
 	useEffect(() => {
 		setChildThreads([]);
-		if (!inspectorOpen || !client || typeof client.listChildThreads !== "function") return;
+		// A draft session (#541, empty id) has no child threads yet.
+		if (!inspectorOpen || !threadId || !client || typeof client.listChildThreads !== "function")
+			return;
 		let cancelled = false;
 		client.listChildThreads(threadId).then(
 			(children) => {

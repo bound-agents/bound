@@ -17,7 +17,7 @@ import {
  * Also keeps the exit summary current; boundless.tsx prints it once Ink has
  * unmounted and the primary screen is back.
  */
-export function useFullscreenTerminal(threadId: string, messages: readonly Message[]): void {
+export function useFullscreenTerminal(threadId: string | null, messages: readonly Message[]): void {
 	const { stdout } = useStdout();
 
 	useEffect(() => {
@@ -33,6 +33,9 @@ export function useFullscreenTerminal(threadId: string, messages: readonly Messa
 	}, [stdout]);
 
 	useEffect(() => {
-		setFullscreenExitSummary(formatFullscreenExitSummary(threadId, messages));
+		// A draft session (#541) has no thread to resume, so it leaves no summary.
+		setFullscreenExitSummary(
+			threadId === null ? null : formatFullscreenExitSummary(threadId, messages),
+		);
 	}, [threadId, messages]);
 }

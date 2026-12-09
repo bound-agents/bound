@@ -118,7 +118,7 @@ describe("App /attach transitions", () => {
 });
 
 describe("App /clear", () => {
-	it("starts a new thread and resets the processing indicator", async () => {
+	it("returns to a draft session without creating a thread (#541)", async () => {
 		const client = makeClient();
 		const r = renderApp(client);
 		await tick();
@@ -126,7 +126,8 @@ describe("App /clear", () => {
 		await tick();
 		r.stdin.write("\r");
 		await tick(250);
-		expect(client.createThread).toHaveBeenCalled();
+		// The next send materializes the thread; /clear itself creates none.
+		expect(client.createThread).not.toHaveBeenCalled();
 		r.unmount();
 	});
 });

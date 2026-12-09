@@ -63,9 +63,8 @@ export function configureLessTelemetryFromOpenTelemetry(overrides?: LessTelemetr
 		duration,
 	});
 }
-
 export async function withLessTelemetry<T>(
-	spanName: "boundless.transport.attach" | "boundless.tool.call",
+	spanName: "boundless.transport.attach" | "boundless.transport.configure" | "boundless.tool.call",
 	attributes: Record<string, string>,
 	run: (span: LessSpan) => Promise<T>,
 ): Promise<T> {

@@ -37,30 +37,42 @@ export class UpgradeReexecGate {
  * The thread a TUI session is on, and the one to restart onto (#438). `/clear`
  * and thread switches move the session (and its lock) off the launch thread,
  * so the re-exec and the exit-time lock release must follow the active thread.
+ * `null` is a draft session (#541): no thread materialized yet, no lock held,
+ * and a restart relaunches without `--attach`.
  */
 export class ReexecSession {
-	private active: string;
+	private active: string | null;
+	private requested = false;
 	private target: string | null = null;
 
-	constructor(initialThreadId: string) {
+	constructor(initialThreadId: string | null) {
 		this.active = initialThreadId;
 	}
 
-	get activeThreadId(): string {
+	get activeThreadId(): string | null {
 		return this.active;
 	}
 
-	setActiveThread(threadId: string): void {
+	setActiveThread(threadId: string | null): void {
 		this.active = threadId;
 	}
 
-	/** Mark a restart onto `threadId`, the thread the TUI is viewing now. */
-	requestReexec(threadId: string): void {
+	/** Mark a restart onto `threadId` (null: a draft session), the thread the TUI is viewing now. */
+	requestReexec(threadId: string | null): void {
 		this.active = threadId;
 		this.target = threadId;
+		this.requested = true;
 	}
 
-	/** The thread to re-exec with `--attach`, or null when no restart was requested. */
+	/** Whether a restart was requested. */
+	get reexecRequested(): boolean {
+		return this.requested;
+	}
+
+	/**
+	 * The thread to re-exec with `--attach`, or null when no restart was
+	 * requested or the restart is from a draft session (see {@link reexecRequested}).
+	 */
 	get reexecThreadId(): string | null {
 		return this.target;
 	}
@@ -68,7 +80,8 @@ export class ReexecSession {
 
 /**
  * The argv to re-exec this boundless with: the same flags, with `--attach`
- * pointing at `threadId` (replacing any earlier `--attach`). In source mode
+ * pointing at `threadId` (replacing any earlier `--attach`), or no `--attach`
+ * at all for a draft session (`threadId === null`, #541). In source mode
  * (`bun boundless.tsx`) the entry script is kept in front of the flags.
  * The retired `--fullscreen` flag is dropped: sessions started before
  * fullscreen became the only mode still carry it, and the upgraded binary
@@ -78,7 +91,7 @@ export function buildReexecArgv(
 	execPath: string,
 	main: string,
 	args: readonly string[],
-	threadId: string,
+	threadId: string | null,
 ): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < args.length; i++) {
@@ -92,5 +105,6 @@ export function buildReexecArgv(
 		kept.push(arg);
 	}
 	const compiled = main.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(main);
-	return [execPath, ...(compiled ? [] : [main]), ...kept, "--attach", threadId];
+	const attach = threadId === null ? [] : ["--attach", threadId];
+	return [execPath, ...(compiled ? [] : [main]), ...kept, ...attach];
 }

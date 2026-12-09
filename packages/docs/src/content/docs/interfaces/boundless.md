@@ -27,8 +27,9 @@ Run the client:
 boundless
 ```
 
-By default, the client connects to `http://localhost:3001` and creates a thread for the
-current working directory. It opens in fullscreen mode on the terminal's alternate screen with
+By default, the client connects to `http://localhost:3001` and starts a new conversation for the
+current working directory; the thread is created when you send the first message, so opening and
+quitting boundless without sending leaves no empty thread behind. `/clear` works the same way. It opens in fullscreen mode on the terminal's alternate screen with
 mouse-wheel scrolling and inline image rendering; see
 [Fullscreen layout](/bound/reference/boundless/#fullscreen-layout) for navigation keys and
 inspector shortcuts. The client session is the live connection; the thread is the conversation
