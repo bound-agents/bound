@@ -71,7 +71,9 @@ describe("createYardTool", () => {
 		const tool = createYardTool(ctx);
 		registry.set("yard", tool);
 		if (!tool.execute) throw new Error("yard tool has no execute");
-		return tool.execute(input) as Promise<string>;
+		return tool
+			.execute(input)
+			.then((r) => (typeof r === "string" ? r : (r as { content: string }).content));
 	}
 
 	it("registers as a builtin named yard with a description carrying the guest reference", () => {

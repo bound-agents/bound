@@ -1,4 +1,8 @@
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
+import {
+	readYardExecutionSnapshot,
+	type YardExecutionSnapshot,
+} from "@bound/shared/yard-execution-snapshot";
 import { parseLeadingJsonValue } from "@bound/shared/yard-format";
 
 type YardNodePhase = "unknown" | "started" | "completed" | "failed" | "settled";
@@ -280,10 +284,12 @@ export interface YardMessageLike {
 	content: string;
 	tool_name?: string | null;
 	created_at?: string;
+	/** tool_result metadata (JSON string or object); carries `yard_execution` (#539). */
+	metadata?: string | Record<string, unknown> | null;
 }
 
 type ToolUse = { id?: unknown; name?: unknown; input?: unknown };
-type YardResult = { trace_id?: unknown; result?: unknown };
+type YardResult = { trace_id?: unknown; result?: unknown; usage?: unknown };
 
 function parseJson(value: string): unknown {
 	return parseLeadingJsonValue(value)?.value;
@@ -723,7 +729,43 @@ export function extractYardProgramTopology(
 		});
 	return nodes;
 }
-/** Rebuilds completed topology solely from the durable Yard tool-call program. */
+/**
+ * Runtime nodes from a persisted `metadata.yard_execution` snapshot (#539). A
+ * node that never reported a terminal event (e.g. an abandoned branch) is
+ * `settled`: the run ended, so it is not still running.
+ */
+function nodesFromSnapshot(snapshot: YardExecutionSnapshot): YardNodeState[] {
+	return snapshot.nodes.map((node) => ({
+		id: node.id,
+		parentId: node.parent_id,
+		node: node.node,
+		phase: node.phase === "started" ? "settled" : node.phase,
+		seq: node.seq,
+		startSeq: node.start_seq,
+		runtimeId: node.id,
+		...(node.summary !== undefined && { summary: node.summary }),
+		...(node.started_at !== undefined && { startedAt: node.started_at }),
+		...(node.finished_at !== undefined && { finishedAt: node.finished_at }),
+		...(node.input_preview !== undefined && { inputPreview: node.input_preview }),
+		...(node.result_preview !== undefined && { resultPreview: node.result_preview }),
+		...(node.aux_thread_id !== undefined && { threadId: node.aux_thread_id }),
+	}));
+}
+
+function usageElapsedMs(result: YardResult | undefined): number | undefined {
+	const usage = result?.usage;
+	if (typeof usage !== "object" || usage === null) return undefined;
+	const elapsed = (usage as { elapsed_ms?: unknown }).elapsed_ms;
+	return typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0
+		? elapsed
+		: undefined;
+}
+
+/**
+ * Rebuilds completed runs from durable rows. The persisted runtime snapshot on
+ * the tool_result's metadata (#539) is authoritative; rows written before it
+ * existed fall back to static program topology, timed by `usage.elapsed_ms`.
+ */
 export function reconstructCompletedYardExecutions(
 	messages: YardMessageLike[],
 ): YardTreeSnapshot[] {
@@ -742,21 +784,49 @@ export function reconstructCompletedYardExecutions(
 			if (!resultMessage) continue;
 			const parsedResult = parseLeadingJsonValue(resultMessage.content);
 			const result = parsedResult?.value as YardResult | undefined;
-			const traceId = typeof result?.trace_id === "string" ? result.trace_id : block.id;
+			const snapshot = readYardExecutionSnapshot(resultMessage.metadata);
+			const traceId =
+				snapshot?.trace_id ?? (typeof result?.trace_id === "string" ? result.trace_id : block.id);
 			const input = block.input as { program?: unknown } | undefined;
 			const programPreview = typeof input?.program === "string" ? input.program : undefined;
+			const resultPreview = parsedResult?.tail
+				? resultMessage.content
+				: result?.result === undefined
+					? resultMessage.content
+					: JSON.stringify(result.result);
+			if (snapshot) {
+				const root = snapshot.nodes.find((node) => node.id === snapshot.run_id);
+				completed.push({
+					traceId,
+					runId: snapshot.run_id,
+					phase: snapshot.phase,
+					programPreview,
+					...(root?.input_preview !== undefined && { inputPreview: root.input_preview }),
+					resultPreview,
+					...(snapshot.summary !== undefined && { summary: snapshot.summary }),
+					toolCallId: block.id,
+					startedAt: snapshot.started_at ?? message.created_at,
+					finishedAt: snapshot.finished_at ?? resultMessage.created_at,
+					nodes: nodesFromSnapshot(snapshot),
+				});
+				continue;
+			}
+			// Legacy row: the tool_call and tool_result persist together after the
+			// run returns, so their created_at gap is not the run's duration.
+			const elapsedMs = usageElapsedMs(result);
+			const finishedMs = resultMessage.created_at ? Date.parse(resultMessage.created_at) : NaN;
+			const startedAt =
+				elapsedMs !== undefined && Number.isFinite(finishedMs)
+					? new Date(finishedMs - elapsedMs).toISOString()
+					: message.created_at;
 			completed.push({
 				traceId,
 				runId: traceId,
 				phase: "completed",
 				programPreview,
-				resultPreview: parsedResult?.tail
-					? resultMessage.content
-					: result?.result === undefined
-						? resultMessage.content
-						: JSON.stringify(result.result),
+				resultPreview,
 				toolCallId: block.id,
-				startedAt: message.created_at,
+				startedAt,
 				finishedAt: resultMessage.created_at,
 				nodes: extractYardProgramTopology(programPreview, traceId).map((node) => ({
 					...node,

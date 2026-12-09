@@ -2,6 +2,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import type { LLMBackend, ModelRouter } from "@bound/llm";
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
+import {
+	boundYardExecutionSnapshot,
+	YARD_EXECUTION_METADATA_KEY,
+	YARD_EXECUTION_SNAPSHOT_VERSION,
+	type YardExecutionSnapshot,
+	YardSnapshotCollector,
+} from "@bound/shared/yard-execution-snapshot";
 import { context as otelContext, trace } from "@opentelemetry/api";
 import { z } from "zod";
 import {
@@ -86,6 +93,12 @@ interface YardRunScope {
 	 * reattached boundless can link the Yard to its aux threads (#418).
 	 */
 	auxThreads: YardAuxThreadRecord[];
+	/**
+	 * Folds every lifecycle event the tree emits (#539). Shared by reference
+	 * across nested runs; the root invocation persists the bounded result as
+	 * `metadata.yard_execution` on its tool_result row (success and failure).
+	 */
+	snapshot: YardSnapshotCollector;
 }
 
 /** One aux child thread a Yard effect dispatched, as persisted in `metadata.aux_threads`. */
@@ -128,13 +141,21 @@ function emitLifecycle(
 	scope: YardRunScope,
 	event: Omit<YardExecutionEvent, "thread_id" | "trace_id" | "seq">,
 ): void {
+	const seq = ++scope.sequence.value;
+	try {
+		scope.snapshot.record({ ...event, seq });
+	} catch (error) {
+		ctx.logger.debug("[yard] snapshot record failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 	if (!ctx.threadId) return;
 	try {
 		ctx.eventBus.emit("yard:execution", {
 			...event,
 			thread_id: ctx.threadId,
 			trace_id: scope.traceId,
-			seq: ++scope.sequence.value,
+			seq,
 		});
 	} catch (error) {
 		ctx.logger.debug("[yard] lifecycle listener failed", {
@@ -977,8 +998,10 @@ async function runYard(
 						inferenceTokens: out.usage.inference_tokens,
 						elapsedMs: out.usage.elapsed_ms,
 					});
-					return withAuxThreads(
+					return withRootMetadata(
 						scope,
+						runId,
+						"completed",
 						JSON.stringify({ result: out.result, trace_id: scope.traceId, usage: out.usage }),
 					);
 				} catch (err) {
@@ -1009,7 +1032,7 @@ async function runYard(
 							metadata: { [err.key]: true, [AUX_DISPATCH_REASON_KEY]: message },
 						};
 					}
-					return content;
+					return withRootMetadata(scope, runId, "failed", content);
 				}
 			}),
 		);
@@ -1019,14 +1042,41 @@ async function runYard(
 }
 
 /**
- * The ROOT run's successful return value: the LLM-visible content unchanged, plus
- * `metadata.aux_threads` on the persisted tool_result row when any aux effect
- * in the tree ran on a child thread. Nested runs return bare content — the
- * root sees their aux threads through the shared scope array.
+ * The ROOT run's return value (completed or failed): the LLM-visible content
+ * unchanged, plus metadata on the persisted tool_result row:
+ * - `yard_execution`: the bounded runtime node tree (#539), always;
+ * - `aux_threads`: every aux child thread (#418), when any ran — kept for
+ *   older clients that predate the snapshot.
+ * Nested runs return bare content; the root sees their nodes and aux threads
+ * through the shared scope.
  */
-function withAuxThreads(scope: YardRunScope, content: string): string | ToolResultWithMetadata {
-	if (scope.depth !== 0 || scope.auxThreads.length === 0) return content;
-	return { content, metadata: { aux_threads: scope.auxThreads.map((record) => ({ ...record })) } };
+function withRootMetadata(
+	scope: YardRunScope,
+	runId: string,
+	phase: "completed" | "failed",
+	content: string,
+): string | ToolResultWithMetadata {
+	if (scope.depth !== 0) return content;
+	const nodes = scope.snapshot.list();
+	const root = nodes.find((node) => node.id === runId);
+	const snapshot: YardExecutionSnapshot = {
+		version: YARD_EXECUTION_SNAPSHOT_VERSION,
+		trace_id: scope.traceId,
+		run_id: runId,
+		...(scope.toolCallId ? { tool_call_id: scope.toolCallId } : {}),
+		phase,
+		...(root?.started_at ? { started_at: root.started_at } : {}),
+		...(root?.finished_at ? { finished_at: root.finished_at } : {}),
+		...(root?.summary ? { summary: root.summary } : {}),
+		nodes,
+	};
+	const metadata: Record<string, unknown> = {
+		[YARD_EXECUTION_METADATA_KEY]: boundYardExecutionSnapshot(snapshot),
+	};
+	if (scope.auxThreads.length > 0) {
+		metadata.aux_threads = scope.auxThreads.map((record) => ({ ...record }));
+	}
+	return { content, metadata };
 }
 
 export function createYardTool(ctx: ToolContext): RegisteredTool {
@@ -1085,6 +1135,7 @@ export function createYardTool(ctx: ToolContext): RegisteredTool {
 				toolCallId: callId,
 				abort,
 				auxThreads: [],
+				snapshot: new YardSnapshotCollector(),
 			};
 			try {
 				return await yardRunStorage.run(rootScope, () => runYard(ctx, parsed.value, rootScope));

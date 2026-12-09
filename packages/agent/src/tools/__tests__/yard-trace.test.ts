@@ -64,7 +64,9 @@ describe("yard execution-tree trace", () => {
 		const tool = createYardTool(ctx);
 		registry.set("yard", tool);
 		if (!tool.execute) throw new Error("yard tool has no execute");
-		return tool.execute(input) as Promise<string>;
+		return tool
+			.execute(input)
+			.then((r) => (typeof r === "string" ? r : (r as { content: string }).content));
 	}
 
 	it("emits one yard.run span with run id, depth, hashes, and usage", async () => {

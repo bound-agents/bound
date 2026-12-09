@@ -961,6 +961,202 @@ describe("Yard → aux thread linkage (#418)", () => {
 		expect(entries[2].auxRun?.threadId).toBe("ffffffff-2");
 	});
 
+	it("hydrates the full runtime tree from metadata.yard_execution (#539)", () => {
+		const snapshot = {
+			version: 1,
+			trace_id: "trace-snap",
+			run_id: "run-root",
+			phase: "completed",
+			started_at: "2026-12-03T10:00:00.000Z",
+			finished_at: "2026-12-03T10:00:08.000Z",
+			summary: "3 tools · 0 inferences",
+			nodes: [
+				{
+					id: "run-root",
+					parent_id: null,
+					run_id: "run-root",
+					node: { kind: "run", depth: 0 },
+					phase: "completed",
+					start_seq: 1,
+					seq: 20,
+					started_at: "2026-12-03T10:00:00.000Z",
+					finished_at: "2026-12-03T10:00:08.000Z",
+				},
+				{
+					id: "all-1",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "all" },
+					phase: "completed",
+					start_seq: 2,
+					seq: 9,
+				},
+				{
+					id: "leaf-a",
+					parent_id: "all-1",
+					run_id: "run-root",
+					node: { kind: "tool", name: "read" },
+					phase: "completed",
+					start_seq: 3,
+					seq: 6,
+					started_at: "2026-12-03T10:00:01.000Z",
+					finished_at: "2026-12-03T10:00:03.000Z",
+					result_preview: "A",
+				},
+				{
+					id: "leaf-b",
+					parent_id: "all-1",
+					run_id: "run-root",
+					node: { kind: "tool", name: "read" },
+					phase: "failed",
+					start_seq: 4,
+					seq: 7,
+					summary: "denied",
+				},
+				{
+					id: "aux-1",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "tool", name: "aux:skeptic" },
+					phase: "completed",
+					start_seq: 10,
+					seq: 12,
+					aux_thread_id: "eeeeeeee-1",
+				},
+				{
+					id: "nested-call",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "tool", name: "yard" },
+					phase: "completed",
+					start_seq: 13,
+					seq: 18,
+				},
+				{
+					id: "nested-run",
+					parent_id: "nested-call",
+					run_id: "nested-run",
+					node: { kind: "run", depth: 1 },
+					phase: "completed",
+					start_seq: 14,
+					seq: 17,
+				},
+				{
+					id: "nested-infer",
+					parent_id: "nested-run",
+					run_id: "nested-run",
+					node: { kind: "inference", model: "fable" },
+					phase: "completed",
+					start_seq: 15,
+					seq: 16,
+				},
+			],
+			truncated: { dropped_nodes: 1 },
+		};
+		const [yard] = reconstructPersistedYards([
+			yardCall("tu-s", "2026-12-03T10:00:10.000Z"),
+			yardResult("tu-s", "2026-12-03T10:00:10.002Z", 8_000, {
+				yard_execution: snapshot,
+				aux_threads: [
+					{
+						thread_id: "eeeeeeee-1",
+						agent_name: "skeptic",
+						phase: "completed",
+						started_at: "2026-12-03T10:00:04.000Z",
+						finished_at: "2026-12-03T10:00:05.000Z",
+					},
+					// Dropped from the byte-capped snapshot: still linked from aux_threads.
+					{
+						thread_id: "ffffffff-2",
+						agent_name: "late",
+						phase: "failed",
+						started_at: "2026-12-03T10:00:06.000Z",
+						finished_at: "2026-12-03T10:00:07.000Z",
+					},
+				],
+			}),
+		]);
+		expect(yard).toMatchObject({
+			traceId: "trace-snap",
+			runId: "run-root",
+			phase: "completed",
+			startedAt: "2026-12-03T10:00:00.000Z",
+			finishedAt: "2026-12-03T10:00:08.000Z",
+			summary: "3 tools · 0 inferences",
+			persistedUsage: { elapsedMs: 8_000 },
+		});
+		expect(yard.nodes.map((n) => n.id)).toEqual([
+			...snapshot.nodes.map((n) => n.id),
+			"aux:ffffffff-2",
+		]);
+		const byId = new Map(yard.nodes.map((n) => [n.id, n]));
+		expect(byId.get("leaf-a")).toMatchObject({
+			parentId: "all-1",
+			resultPreview: "A",
+			startedAt: "2026-12-03T10:00:01.000Z",
+		});
+		expect(byId.get("leaf-b")).toMatchObject({ phase: "failed", summary: "denied" });
+		expect(byId.get("aux-1")?.auxThreadId).toBe("eeeeeeee-1");
+		expect(byId.get("nested-infer")?.parentId).toBe("nested-run");
+		expect(byId.get("aux:ffffffff-2")).toMatchObject({
+			parentId: "run-root",
+			auxThreadId: "ffffffff-2",
+			phase: "failed",
+		});
+
+		const entries = buildYardInspectorEntries([{ tree: yard, running: false }], [], NOW);
+		const depthOf = (key: string) => entries.find((e) => e.key.endsWith(key))?.depth;
+		expect(entries[0]?.kind).toBe("yard");
+		expect(depthOf("leaf-a")).toBeGreaterThan(depthOf("all-1") ?? 99);
+		expect(depthOf("nested-infer")).toBeGreaterThan(depthOf("nested-run") ?? 99);
+		expect(entries.find((e) => e.key.endsWith("aux-1"))?.auxRun?.threadId).toBe("eeeeeeee-1");
+	});
+
+	it("uses the snapshot's failed phase and trace id over the content heuristics", () => {
+		const [yard] = reconstructPersistedYards([
+			yardCall("tu-f", "2026-12-03T10:00:10.000Z"),
+			row("r-tu-f", "tool_result", "2026-12-03T10:00:10.002Z", {
+				tool_name: "tu-f",
+				content: "Error: kaboom",
+				metadata: JSON.stringify({
+					yard_execution: {
+						version: 1,
+						trace_id: "trace-fail",
+						run_id: "run-f",
+						phase: "failed",
+						summary: "kaboom",
+						nodes: [
+							{
+								id: "run-f",
+								parent_id: null,
+								run_id: "run-f",
+								node: { kind: "run", depth: 0 },
+								phase: "failed",
+								start_seq: 1,
+								seq: 3,
+							},
+						],
+					},
+				}),
+			}),
+		]);
+		expect(yard).toMatchObject({
+			traceId: "trace-fail",
+			runId: "run-f",
+			phase: "failed",
+			summary: "kaboom",
+		});
+	});
+
+	it("falls back to the bare root + aux_threads for legacy rows without a snapshot", () => {
+		const [yard] = reconstructPersistedYards([
+			yardCall("tu-l", "2026-12-03T10:00:10.000Z"),
+			yardResult("tu-l", "2026-12-03T10:00:10.002Z", 1_000, { yard_execution: { version: 99 } }),
+		]);
+		expect(yard.runId).toBe("trace-tu-l");
+		expect(yard.nodes).toHaveLength(1);
+	});
+
 	it("attaches historical child threads by Yard time window, else lists them standalone", () => {
 		const yards = reconstructPersistedYards([
 			yardCall("tu-a", "2026-12-03T10:01:00.000Z"),

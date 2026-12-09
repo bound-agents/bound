@@ -135,7 +135,9 @@ describe("yard infer() over the relay", () => {
 		const tool = createYardTool(ctx);
 		registry.set("yard", tool);
 		if (!tool.execute) throw new Error("yard tool has no execute");
-		return tool.execute(input) as Promise<string>;
+		return tool
+			.execute(input)
+			.then((r) => (typeof r === "string" ? r : (r as { content: string }).content));
 	}
 
 	it("delegates infer() on a remote-resolving model over the inference relay", async () => {
@@ -218,7 +220,9 @@ describe("yard AbortSignal propagation", () => {
 		const tool = createYardTool(ctx);
 		registry.set("yard", tool);
 		if (!tool.execute) throw new Error("yard tool has no execute");
-		return tool.execute(input) as Promise<string>;
+		return tool
+			.execute(input)
+			.then((r) => (typeof r === "string" ? r : (r as { content: string }).content));
 	}
 
 	it("aborts in-flight inference when the budget deadline expires", async () => {

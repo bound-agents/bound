@@ -1,5 +1,9 @@
 import type { ChildThreadSummary } from "@bound/client";
 import type { Message, ThemedToken } from "@bound/shared";
+import {
+	readYardExecutionSnapshot,
+	type YardExecutionSnapshot,
+} from "@bound/shared/yard-execution-snapshot";
 import { formatYardValue, parseLeadingJsonValue } from "@bound/shared/yard-format";
 import { highlightLineToRows, wrapTokenRow } from "../components/HighlightedCode";
 import type { AuxRun } from "../hooks/useAuxRuns";
@@ -228,8 +232,9 @@ function resultText(msg: Message): string {
  * Completed Yard runs rebuilt from persisted `yard` tool_call + tool_result
  * pairs (#415). A freshly attached thread saw none of its runs' lifecycle
  * events, so this is the inspector's only record of them. The result row's
- * `{ result, trace_id, usage }` JSON supplies the trace id; effects are not
- * persisted, so the tree holds only its root run node.
+ * `metadata.yard_execution` snapshot (#539) supplies the full runtime tree;
+ * rows written before it fall back to a bare root run plus
+ * `metadata.aux_threads` children (#418).
  */
 export function reconstructPersistedYards(messages: readonly Message[]): YardTreeSnapshot[] {
 	const results = resultsByCallId(messages);
@@ -243,11 +248,50 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 			const parsed = parseLeadingJsonValue(raw);
 			const value = parsed?.value as
 				{ trace_id?: unknown; result?: unknown; usage?: unknown } | undefined;
-			const traceId = typeof value?.trace_id === "string" ? value.trace_id : block.id;
+			const metadata = readMetadataBag(result.metadata);
+			const snapshot = readYardExecutionSnapshot(metadata);
+			const traceId =
+				snapshot?.trace_id ?? (typeof value?.trace_id === "string" ? value.trace_id : block.id);
 			const program = readString(block.input, "program");
 			const input = (block.input as { input?: unknown } | null | undefined)?.input;
 			const failed = (result.exit_code != null && result.exit_code !== 0) || /^\s*Error:/.test(raw);
-			const phase = failed ? "failed" : "completed";
+			const phase = snapshot?.phase ?? (failed ? "failed" : "completed");
+			const resultPreview =
+				value && typeof value === "object" && "result" in value && !parsed?.tail
+					? JSON.stringify(value.result)
+					: raw;
+			const base = {
+				phase,
+				...(program !== undefined ? { programPreview: program } : {}),
+				...(input !== undefined ? { inputPreview: JSON.stringify(input) } : {}),
+				resultPreview,
+				toolCallId: block.id,
+				persistedUsage: readYardUsage(value?.usage),
+			};
+			if (snapshot) {
+				const nodes = snapshotNodes(snapshot);
+				// A byte-capped snapshot may have dropped tail nodes; keep any aux
+				// thread it no longer carries, linked under the root.
+				const linked = new Set(
+					nodes.flatMap((node) => (node.auxThreadId ? [node.auxThreadId] : [])),
+				);
+				const extraAux = persistedAuxNodes(snapshot.run_id, metadata?.aux_threads)
+					.filter((node) => !node.auxThreadId || !linked.has(node.auxThreadId))
+					.map((node, i) => {
+						const seq = (nodes.at(-1)?.startSeq ?? 0) + i + 1;
+						return { ...node, seq, startSeq: seq };
+					});
+				trees.push({
+					traceId,
+					runId: snapshot.run_id,
+					...base,
+					...(snapshot.summary !== undefined ? { summary: snapshot.summary } : {}),
+					startedAt: snapshot.started_at ?? msg.created_at,
+					finishedAt: snapshot.finished_at ?? result.created_at,
+					nodes: [...nodes, ...extraAux],
+				});
+				continue;
+			}
 			// The tool_call and tool_result rows are written together after the
 			// run returns (~ms apart), so their created_at gap is never the run's
 			// duration (#416). `startedAt` keeps transcript ordering; durations
@@ -255,17 +299,9 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 			trees.push({
 				traceId,
 				runId: traceId,
-				phase,
-				...(program !== undefined ? { programPreview: program } : {}),
-				...(input !== undefined ? { inputPreview: JSON.stringify(input) } : {}),
-				resultPreview:
-					value && typeof value === "object" && "result" in value && !parsed?.tail
-						? JSON.stringify(value.result)
-						: raw,
-				toolCallId: block.id,
+				...base,
 				startedAt: msg.created_at,
 				finishedAt: result.created_at,
-				persistedUsage: readYardUsage(value?.usage),
 				nodes: [
 					{
 						id: traceId,
@@ -275,12 +311,30 @@ export function reconstructPersistedYards(messages: readonly Message[]): YardTre
 						seq: 0,
 						startSeq: 0,
 					},
-					...persistedAuxNodes(traceId, readMetadataBag(result.metadata)?.aux_threads),
+					...persistedAuxNodes(traceId, metadata?.aux_threads),
 				],
 			});
 		}
 	}
 	return trees;
+}
+
+/** Full runtime nodes from a persisted `metadata.yard_execution` snapshot (#539). */
+function snapshotNodes(snapshot: YardExecutionSnapshot): YardNodeSnapshot[] {
+	return snapshot.nodes.map((node) => ({
+		id: node.id,
+		parentId: node.parent_id,
+		node: node.node,
+		phase: node.phase,
+		seq: node.seq,
+		startSeq: node.start_seq,
+		...(node.summary !== undefined ? { summary: node.summary } : {}),
+		...(node.started_at !== undefined ? { startedAt: node.started_at } : {}),
+		...(node.finished_at !== undefined ? { finishedAt: node.finished_at } : {}),
+		...(node.input_preview !== undefined ? { inputPreview: node.input_preview } : {}),
+		...(node.result_preview !== undefined ? { resultPreview: node.result_preview } : {}),
+		...(node.aux_thread_id !== undefined ? { auxThreadId: node.aux_thread_id } : {}),
+	}));
 }
 
 /**

@@ -287,6 +287,185 @@ describe("Yard run-start anchoring (#365)", () => {
 	});
 });
 describe("persisted Yard message reconstruction", () => {
+	it("hydrates real runtime nodes from metadata.yard_execution (#539)", async () => {
+		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
+		const snapshot = {
+			version: 1,
+			trace_id: "trace-snap",
+			run_id: "run-root",
+			tool_call_id: "yard-snap",
+			phase: "failed",
+			started_at: "2026-08-24T20:00:00.000Z",
+			finished_at: "2026-08-24T20:00:09.000Z",
+			summary: "boom",
+			nodes: [
+				{
+					id: "run-root",
+					parent_id: null,
+					run_id: "run-root",
+					node: { kind: "run", depth: 0 },
+					phase: "failed",
+					start_seq: 1,
+					seq: 12,
+					started_at: "2026-08-24T20:00:00.000Z",
+					finished_at: "2026-08-24T20:00:09.000Z",
+					input_preview: "{}",
+				},
+				{
+					id: "all-1",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "all" },
+					phase: "completed",
+					start_seq: 2,
+					seq: 7,
+				},
+				{
+					id: "leaf-1",
+					parent_id: "all-1",
+					run_id: "run-root",
+					node: { kind: "tool", name: "read" },
+					phase: "completed",
+					start_seq: 3,
+					seq: 5,
+					started_at: "2026-08-24T20:00:01.000Z",
+					finished_at: "2026-08-24T20:00:02.000Z",
+					result_preview: "r1",
+				},
+				{
+					id: "leaf-2",
+					parent_id: "all-1",
+					run_id: "run-root",
+					node: { kind: "tool", name: "aux:scout" },
+					phase: "completed",
+					start_seq: 4,
+					seq: 6,
+					aux_thread_id: "thread-scout",
+				},
+				{
+					id: "nested-call",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "tool", name: "yard" },
+					phase: "completed",
+					start_seq: 8,
+					seq: 11,
+				},
+				{
+					id: "nested-run",
+					parent_id: "nested-call",
+					run_id: "nested-run",
+					node: { kind: "run", depth: 1 },
+					phase: "completed",
+					start_seq: 9,
+					seq: 10,
+				},
+				{
+					id: "orphan",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "inference", model: "fable" },
+					phase: "started",
+					start_seq: 13,
+					seq: 13,
+				},
+				{
+					id: "bad",
+					parent_id: "run-root",
+					run_id: "run-root",
+					node: { kind: "tool", name: "boom" },
+					phase: "failed",
+					start_seq: 14,
+					seq: 15,
+					summary: "boom",
+				},
+			],
+		};
+		const [tree] = reconstructCompletedYardExecutions([
+			{
+				role: "tool_call",
+				content: JSON.stringify([
+					{
+						type: "tool_use",
+						id: "yard-snap",
+						name: "yard",
+						input: { program: "function* main() { yield all(items.map(x => tool('read', {}))); }" },
+					},
+				]),
+				created_at: "2026-08-24T20:00:10.000Z",
+			},
+			{
+				role: "tool_result",
+				tool_name: "yard-snap",
+				content: "Error: boom",
+				created_at: "2026-08-24T20:00:10.002Z",
+				metadata: JSON.stringify({ yard_execution: snapshot, aux_threads: [] }),
+			},
+		]);
+		if (!tree) throw new Error("missing tree");
+		expect(tree).toMatchObject({
+			traceId: "trace-snap",
+			runId: "run-root",
+			phase: "failed",
+			startedAt: "2026-08-24T20:00:00.000Z",
+			finishedAt: "2026-08-24T20:00:09.000Z",
+			inputPreview: "{}",
+			toolCallId: "yard-snap",
+		});
+		expect(tree.nodes.map((n) => n.id)).toEqual(snapshot.nodes.map((n) => n.id));
+		const byId = new Map(tree.nodes.map((n) => [n.id, n]));
+		expect(byId.get("leaf-1")).toMatchObject({
+			parentId: "all-1",
+			phase: "completed",
+			resultPreview: "r1",
+			runtimeId: "leaf-1",
+		});
+		expect(byId.get("leaf-2")?.threadId).toBe("thread-scout");
+		expect(byId.get("nested-run")?.parentId).toBe("nested-call");
+		expect(byId.get("orphan")?.phase).toBe("settled");
+		expect(byId.get("bad")).toMatchObject({ phase: "failed", summary: "boom" });
+
+		const timeline = buildYardTimeline(tree);
+		expect(timeline.reconstructed).toBe(false);
+		expect(timeline.durationMs).toBe(9000);
+		expect(timeline.root.status).toBe("error");
+		expect(yardProgress(timeline).failed).toBeGreaterThanOrEqual(1);
+	});
+
+	it("legacy rows fall back to static topology timed by usage.elapsed_ms", async () => {
+		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
+		const [tree] = reconstructCompletedYardExecutions([
+			{
+				role: "tool_call",
+				content: JSON.stringify([
+					{
+						type: "tool_use",
+						id: "legacy",
+						name: "yard",
+						input: { program: 'function* main() { yield tool("read", {}); }' },
+					},
+				]),
+				created_at: "2026-08-24T20:01:00.000Z",
+			},
+			{
+				role: "tool_result",
+				tool_name: "legacy",
+				content: JSON.stringify({
+					result: 1,
+					trace_id: "trace-legacy",
+					usage: { elapsed_ms: 4500 },
+				}),
+				created_at: "2026-08-24T20:01:00.003Z",
+				metadata: JSON.stringify({ aux_threads: [] }),
+			},
+		]);
+		if (!tree) throw new Error("missing tree");
+		expect(tree.nodes.every((n) => n.phase === "settled")).toBe(true);
+		expect(tree.finishedAt).toBe("2026-08-24T20:01:00.003Z");
+		expect(buildYardTimeline(tree).durationMs).toBe(4500);
+		expect(buildYardTimeline(tree).reconstructed).toBe(true);
+	});
+
 	it("reconstructs a multi-node topology from a historical Yard program without an execution payload", async () => {
 		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
 		const completed = reconstructCompletedYardExecutions([

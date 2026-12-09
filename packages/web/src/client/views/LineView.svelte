@@ -77,6 +77,7 @@
 		tool_name?: string | null;
 		model_id?: string | null;
 		created_at?: string;
+		metadata?: string | Record<string, unknown> | null;
 	}
 
 	const cachedThread = peekCache<ThreadDetail>(`thread:${threadId}`);
