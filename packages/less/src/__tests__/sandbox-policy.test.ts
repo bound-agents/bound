@@ -902,3 +902,55 @@ it("treats a dot-dot-prefixed filename as a child of its configured sandbox root
 	expect(checkReadPath(target, cwd, cfg).allowed).toBe(false);
 	expect(checkWritePath(target, cwd, cfg).allowed).toBe(false);
 });
+
+// #544: seatbelt enforces readonlyPaths nested inside a readwrite grant (mxc
+// emits an explicit deny-write per readonly path, shallow-to-deep), so the macOS
+// shell receives the same control-surface carve-out as bubblewrap — including a
+// linked worktree's common git dir, which sits under a writable commondir root.
+describe("buildPolicy .git carve-out on darwin (#544)", () => {
+	const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+	let base: string;
+
+	beforeEach(() => {
+		base = realpathSync(mkdtempSync(join(tmpdir(), "carveout-policy-")));
+	});
+
+	afterEach(() => {
+		rmSync(base, { recursive: true, force: true });
+	});
+
+	function isUnder(path: string, roots: string[]): boolean {
+		return roots.some((r) => path === r || path.startsWith(`${r}/`));
+	}
+
+	it("nests the linked worktree's common config and hooks under a writable root as read-only", () => {
+		const repo = join(base, "repo");
+		const worktree = join(base, "wt");
+		const run = (args: string[]) => execFileSync("git", args, { env: gitEnv });
+		run(["init", "-q", repo]);
+		run([
+			"-C",
+			repo,
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@e",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"x",
+		]);
+		run(["-C", repo, "worktree", "add", "-q", "-b", "wt", worktree]);
+		const common = realpathSync(join(repo, ".git"));
+
+		const cfg = resolveSandboxConfig(undefined, worktree);
+		const { readonlyPaths, readwritePaths } = buildPolicy(worktree, cfg, "darwin").filesystem;
+		for (const surface of [join(common, "config"), join(common, "hooks")]) {
+			expect(readonlyPaths).toContain(surface);
+			// Deeper than a writable grant: the deny-write must subtract from it.
+			expect(isUnder(surface, readwritePaths)).toBe(true);
+			expect(readwritePaths).not.toContain(surface);
+		}
+	});
+});

@@ -577,16 +577,19 @@ export function buildPolicy(
 			// writable set above can be written. Anything not under a
 			// readwritePath inherits read-only from this root grant.
 			//
-			// The `.git` exec-surface paths (hooks + config) are layered on AFTER
-			// "/" so they carve a read-only hole out of the otherwise-writable cwd.
-			// This bites on bubblewrap, where the builder emits readonly binds after
-			// readwrite ones and "later mounts win, overriding any rw parent"
-			// [microsoft/mxc src/backends/bubblewrap/.../bwrap_command.rs]. On
-			// seatbelt it is an inert allow-read (seatbelt readonly cannot subtract
-			// an existing write grant), and on Windows it is empty — see
-			// computeGitProtectedPaths for why. The in-process checkWritePath guard
-			// enforces the same carve-out for the TS file tools on every platform
-			// except Windows.
+			// The `.git` exec-surface paths (hooks + config, including a linked
+			// worktree's common dir) carve a read-only hole out of the otherwise-
+			// writable cwd / gitdir / commondir grants. Both POSIX backends resolve
+			// the three lists into a shallow-to-deep plan so the deepest intent wins
+			// [microsoft/mxc src/mxc-sdk/src/core/mxc_common/filesystem_resolve.rs]:
+			// bubblewrap emits the readonly bind after the readwrite parent ("later
+			// mounts win"), and seatbelt emits `(allow file-read* …)` plus an explicit
+			// `(deny file-write* network-bind network-outbound …)` per readonly path,
+			// which last-match-wins applies over the shallower write grant
+			// [backends/seatbelt/common/profile_builder.rs, mxc 1.1.0]. Live-tested in
+			// sandbox-git-carveout.test.ts. On Windows the lowbox helper enforces the
+			// same set through DACLs; the in-process checkWritePath guard enforces it
+			// for the TS file tools everywhere.
 			readonlyPaths: [
 				...readableRoots(platform).filter((root) => !writable.has(root)),
 				...computeGitProtectedPaths(cwd, undefined, cfg.gitWorktreeMetadata),
