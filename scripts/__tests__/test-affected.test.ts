@@ -57,7 +57,7 @@ function fixtureGraph(): WorkspaceGraph {
 
 describe("test-affected: packageDirForFile", () => {
 	it("maps a file inside a package to its dir", () => {
-		expect(packageDirForFile("packages/agent/src/tools/introspect.ts")).toBe("packages/agent");
+		expect(packageDirForFile("packages/agent/src/tools/notify.ts")).toBe("packages/agent");
 	});
 	it("returns null for a file outside any package", () => {
 		expect(packageDirForFile("docs/design/specs/foo.md")).toBeNull();

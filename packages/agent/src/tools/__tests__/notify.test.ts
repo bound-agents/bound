@@ -1,11 +1,11 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, insertRow, softDelete } from "@bound/core";
+import { applyMetricsSchema, applySchema, insertRow, softDelete } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
 import { createNotifyTool } from "../notify";
 
-describe("notify tool", () => {
+describe("notify tool (background: true)", () => {
 	let db: Database.Database;
 	let ctx: ToolContext;
 	let emittedEvents: Array<{ event: string; payload: unknown }>;
@@ -33,6 +33,7 @@ describe("notify tool", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		applySchema(db);
+		applyMetricsSchema(db);
 		emittedEvents = [];
 
 		ctx = {
@@ -84,6 +85,7 @@ describe("notify tool", () => {
 		const result = await tool.execute({
 			thread_id: "target-thread",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).not.toContain("Error");
@@ -109,6 +111,7 @@ describe("notify tool", () => {
 		const result = await createNotifyTool(ctx).execute({
 			thread_id: "same-user-target",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).toContain("enqueued");
@@ -122,6 +125,7 @@ describe("notify tool", () => {
 		const result = await createNotifyTool(ctx).execute({
 			thread_id: "other-user-target",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).toContain("Error");
@@ -143,6 +147,7 @@ describe("notify tool", () => {
 		const result = await createNotifyTool(ctx).execute({
 			thread_id: "unowned-target",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).toContain("enqueued");
@@ -154,6 +159,7 @@ describe("notify tool", () => {
 
 		const result = await tool.execute({
 			message: "Hello",
+			background: true,
 		} as any);
 
 		expect(result).toContain("Error");
@@ -166,6 +172,7 @@ describe("notify tool", () => {
 		const result = await tool.execute({
 			thread_id: "nonexistent",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).toContain("Error");
@@ -198,6 +205,7 @@ describe("notify tool", () => {
 		const result = await tool.execute({
 			thread_id: "deleted-thread",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).toContain("Error");
@@ -228,6 +236,7 @@ describe("notify tool", () => {
 		const result = await tool.execute({
 			thread_id: "current-thread",
 			message: "Hello",
+			background: true,
 		});
 
 		expect(result).toContain("Error");
@@ -266,6 +275,53 @@ describe("notify tool", () => {
 		expect(emittedEvents.length).toBe(0);
 	});
 
+	it("exposes background and timeout parameters on one notify tool", () => {
+		const def = createNotifyTool(ctx).toolDefinition.function;
+		expect(def.name).toBe("notify");
+		const props = (def.parameters as { properties: Record<string, unknown> }).properties;
+		expect(Object.keys(props).sort()).toEqual(["background", "message", "thread_id", "timeout"]);
+	});
+
+	it("background: true enqueues an uncorrelated proactive wakeup and returns without polling", async () => {
+		insertThread("bg-target", deterministicUUID(BOUND_NAMESPACE, "test-user"));
+		const started = Date.now();
+		const result = await createNotifyTool(ctx).execute({
+			thread_id: "bg-target",
+			message: "  ping  ",
+			background: true,
+			timeout: 60_000,
+		});
+		expect(Date.now() - started).toBeLessThan(1000);
+		expect(result).toBe("Notification enqueued for thread bg-target.");
+		const row = db
+			.query(
+				"SELECT payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+			)
+			.get("bg-target") as { payload: string };
+		const eventPayload = JSON.parse(JSON.parse(row.payload).event_payload);
+		expect(eventPayload.type).toBe("proactive");
+		expect(eventPayload.content).toBe("ping");
+		expect(eventPayload.correlation_id).toBeUndefined();
+	});
+
+	it("defaults to synchronous mode: correlated wakeup, waits for the reply", async () => {
+		insertThread("sync-target", deterministicUUID(BOUND_NAMESPACE, "test-user"));
+		const result = await createNotifyTool(ctx).execute({
+			thread_id: "sync-target",
+			message: "status?",
+			timeout: 30,
+		});
+		expect(result).toContain("timed out after 30ms");
+		const row = db
+			.query(
+				"SELECT payload FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+			)
+			.get("sync-target") as { payload: string };
+		const eventPayload = JSON.parse(JSON.parse(row.payload).event_payload);
+		expect(eventPayload.type).toBe("introspect");
+		expect(typeof eventPayload.correlation_id).toBe("string");
+	});
+
 	describe("client-session warning (#96)", () => {
 		function insertThread(id: string, threadInterface: string): void {
 			const now = new Date().toISOString();
@@ -289,7 +345,11 @@ describe("notify tool", () => {
 		it("warns when notifying a boundless thread with no live session", async () => {
 			insertThread("bl-thread", "boundless");
 			const tool = createNotifyTool(ctx);
-			const result = await tool.execute({ thread_id: "bl-thread", message: "hi" });
+			const result = await tool.execute({
+				thread_id: "bl-thread",
+				message: "hi",
+				background: true,
+			});
 			expect(result).toContain("enqueued");
 			expect(result).toContain("no live boundless session");
 		});
@@ -297,7 +357,11 @@ describe("notify tool", () => {
 		it("does not warn when notifying a non-client (web) thread", async () => {
 			insertThread("web-thread", "web");
 			const tool = createNotifyTool(ctx);
-			const result = await tool.execute({ thread_id: "web-thread", message: "hi" });
+			const result = await tool.execute({
+				thread_id: "web-thread",
+				message: "hi",
+				background: true,
+			});
 			expect(result).toContain("enqueued");
 			expect(result).not.toContain("no live boundless session");
 		});
@@ -333,7 +397,7 @@ describe("notify tool", () => {
 				ctx.siteId,
 			);
 			const tool = createNotifyTool(ctx);
-			const result = await tool.execute({ thread_id: "bl-live", message: "hi" });
+			const result = await tool.execute({ thread_id: "bl-live", message: "hi", background: true });
 			expect(result).toContain("enqueued");
 			expect(result).not.toContain("no live boundless session");
 		});

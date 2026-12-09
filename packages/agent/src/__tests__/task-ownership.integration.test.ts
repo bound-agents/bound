@@ -196,6 +196,7 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 						await createNotifyTool(toolCtx(config.threadId)).execute?.({
 							thread_id: parent,
 							message: "CI is green",
+							background: true,
 						}),
 					);
 				}

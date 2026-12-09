@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applyMetricsSchema, applySchema, insertRow, softDelete } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
-import { createIntrospectTool, runIntrospectResponseStamp } from "../introspect";
+import { createNotifyTool, runIntrospectResponseStamp } from "../notify";
 
-describe("introspect tool", () => {
+describe("notify tool (synchronous default)", () => {
 	let db: Database.Database;
 	let ctx: ToolContext;
 	let emittedEvents: Array<{ event: string; payload: unknown }>;
@@ -63,7 +63,7 @@ describe("introspect tool", () => {
 
 	describe("AC1.1: Valid thread_id and message accepted", () => {
 		it("enqueues notification and returns correlation_id", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 			const now = new Date().toISOString();
 
 			// Insert target thread
@@ -125,7 +125,7 @@ describe("introspect tool", () => {
 			insertThread("current-thread", userId);
 			insertThread("same-user-target", userId);
 
-			const result = await createIntrospectTool(ctx).execute({
+			const result = await createNotifyTool(ctx).execute({
 				thread_id: "same-user-target",
 				message: "Hello",
 				timeout: 10,
@@ -139,7 +139,7 @@ describe("introspect tool", () => {
 			insertThread("current-thread", deterministicUUID(BOUND_NAMESPACE, "caller-user"));
 			insertThread("other-user-target", deterministicUUID(BOUND_NAMESPACE, "other-user"));
 
-			const result = await createIntrospectTool(ctx).execute({
+			const result = await createNotifyTool(ctx).execute({
 				thread_id: "other-user-target",
 				message: "Hello",
 			});
@@ -160,7 +160,7 @@ describe("introspect tool", () => {
 			insertThread("current-thread", "");
 			insertThread("unowned-target", deterministicUUID(BOUND_NAMESPACE, "target-user"));
 
-			const result = await createIntrospectTool(ctx).execute({
+			const result = await createNotifyTool(ctx).execute({
 				thread_id: "unowned-target",
 				message: "Hello",
 				timeout: 10,
@@ -173,7 +173,7 @@ describe("introspect tool", () => {
 
 	describe("AC1.2: Missing or empty thread_id returns error", () => {
 		it("returns error when thread_id is missing", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 
 			const result = await tool.execute({
 				message: "Hello",
@@ -185,7 +185,7 @@ describe("introspect tool", () => {
 		});
 
 		it("returns error when thread_id is empty string", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 
 			const result = await tool.execute({
 				thread_id: "",
@@ -199,7 +199,7 @@ describe("introspect tool", () => {
 
 	describe("AC1.3: Self-introspect guard", () => {
 		it("returns error when target thread is current thread", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 			const now = new Date().toISOString();
 
 			// Insert current thread
@@ -233,7 +233,7 @@ describe("introspect tool", () => {
 
 	describe("AC1.4: Thread not found or deleted returns error", () => {
 		it("returns error when thread does not exist", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 
 			const result = await tool.execute({
 				thread_id: "nonexistent-thread",
@@ -246,7 +246,7 @@ describe("introspect tool", () => {
 		});
 
 		it("returns error when thread is soft-deleted", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 			const now = new Date().toISOString();
 
 			// Insert thread
@@ -283,7 +283,7 @@ describe("introspect tool", () => {
 
 	describe("AC2.1: Notification payload structure", () => {
 		it("payload contains type=introspect, correlation_id, source_thread, and content", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 			const now = new Date().toISOString();
 
 			// Insert target thread
@@ -368,7 +368,7 @@ describe("introspect tool", () => {
 
 		describe("introspect-tool.AC2.2 + AC2.3: Successful round-trip detection", () => {
 			it("polls for response and detects stamped message with introspect_response_id", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Start polling (returns a Promise)
@@ -411,7 +411,7 @@ describe("introspect tool", () => {
 
 		describe("introspect-tool.AC3.1: Timeout error detection", () => {
 			it("returns timeout error when no response within configured timeout", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Call with very short timeout
@@ -429,14 +429,14 @@ describe("introspect tool", () => {
 
 		describe("introspect-tool.AC3.1b: short timeout does not overshoot a full poll interval", () => {
 			it("returns within the timeout even when the poll interval is much larger", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Force a large poll interval to expose full-interval overshoot: a
 				// 100ms-timeout call must NOT block for the full 2000ms interval. The
 				// loop must clamp its sleep to the remaining time, not the interval.
-				const prev = process.env.BOUND_INTROSPECT_POLL_INTERVAL_MS;
-				process.env.BOUND_INTROSPECT_POLL_INTERVAL_MS = "2000";
+				const prev = process.env.BOUND_NOTIFY_POLL_INTERVAL_MS;
+				process.env.BOUND_NOTIFY_POLL_INTERVAL_MS = "2000";
 				try {
 					const start = Date.now();
 					const result = await tool.execute({
@@ -452,9 +452,9 @@ describe("introspect tool", () => {
 					expect(elapsed).toBeLessThan(1000);
 				} finally {
 					if (prev === undefined) {
-						process.env.BOUND_INTROSPECT_POLL_INTERVAL_MS = undefined;
+						process.env.BOUND_NOTIFY_POLL_INTERVAL_MS = undefined;
 					} else {
-						process.env.BOUND_INTROSPECT_POLL_INTERVAL_MS = prev;
+						process.env.BOUND_NOTIFY_POLL_INTERVAL_MS = prev;
 					}
 				}
 			});
@@ -462,7 +462,7 @@ describe("introspect tool", () => {
 
 		describe("introspect-tool.AC3.2: Error turn detection", () => {
 			it("detects target turn with status=error and returns early with error message", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Start polling
@@ -491,7 +491,7 @@ describe("introspect tool", () => {
 
 		describe("introspect-tool.AC3.3: Abort turn detection", () => {
 			it("detects target turn with status=aborted and returns early with abort message", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Start polling
@@ -519,7 +519,7 @@ describe("introspect tool", () => {
 
 		describe("response detection with array of correlation IDs", () => {
 			it("detects response when metadata has introspect_response_id as array", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Start polling
@@ -562,7 +562,7 @@ describe("introspect tool", () => {
 
 		describe("malformed metadata handling", () => {
 			it("skips messages with malformed metadata JSON", async () => {
-				const tool = createIntrospectTool(ctx);
+				const tool = createNotifyTool(ctx);
 				setupTargetThread("target-thread");
 
 				// Start polling

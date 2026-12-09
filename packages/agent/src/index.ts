@@ -159,7 +159,7 @@ export { seedConsolidation, seedHeartbeat } from "./task-resolution";
 export { generateThreadTitle } from "./title-generation";
 export { persistImageBlocksAsFileRefs } from "./tool-result-images";
 export { createAgentTools } from "./tools/index";
-export { runIntrospectResponseStamp } from "./tools/introspect";
+export { runIntrospectResponseStamp } from "./tools/notify";
 export { createSkillTool } from "./tools/skill";
 export {
 	deleteSkill,

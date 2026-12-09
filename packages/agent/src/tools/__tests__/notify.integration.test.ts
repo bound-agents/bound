@@ -4,9 +4,9 @@ import { randomUUID } from "node:crypto";
 import { applyMetricsSchema, applySchema, insertRow, writeMessageMetadata } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import type { ToolContext } from "../../types";
-import { createIntrospectTool, runIntrospectResponseStamp } from "../introspect";
+import { createNotifyTool, runIntrospectResponseStamp } from "../notify";
 
-describe("introspect tool integration", () => {
+describe("notify synchronous integration", () => {
 	let db: Database.Database;
 	let ctx: ToolContext;
 	let callerThreadId: string;
@@ -91,7 +91,7 @@ describe("introspect tool integration", () => {
 
 	describe("AC5.1: Request dispatch generates sync-visible entry", () => {
 		it("enqueues notification which when processed generates changelog entries", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 
 			// Execute with short timeout to return quickly
 			const executePromise = tool.execute({
@@ -155,7 +155,7 @@ describe("introspect tool integration", () => {
 
 	describe("AC5.2: Full round-trip with response stamping", () => {
 		it("returns assistant message content when stamped with correlation ID", async () => {
-			const tool = createIntrospectTool(ctx);
+			const tool = createNotifyTool(ctx);
 			const turnStartAt = new Date(Date.now() - 5000).toISOString();
 
 			// Start the introspect call

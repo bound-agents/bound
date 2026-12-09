@@ -19,10 +19,9 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. |
 | `model_hint` | Changes the model selection for the current task. |
 | `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. |
-| `introspect` | Asks another thread for reflection. |
 | `purge` | Marks distracting or unnecessary messages for context substitution. |
 | `advisory` | Creates and manages operational advisories. |
-| `notify` | Sends a user-facing notification through an available interface. |
+| `notify` | Sends a message to another thread owned by the same user and triggers a reply there. Waits for that reply by default; `background: true` returns as soon as the message is queued. |
 | `show` | Presents up to 20 images, videos, or audio clips inline after a reply from sandbox files or `http(s)` URLs, snapshotting sandbox files so later edits leave earlier replies unchanged. |
 | `archive` | Archives a thread to long-term storage; skips or refuses threads owned by live connectors, webhooks, RSS feeds, or active tasks. |
 | `daemon` | Restarts this host's daemon (drained, under `bound supervise`) or rolls it onto a local build after a preflight check; the daemon does the work outside the `boundless` sandbox. See [Restart and roll over from an agent session](/bound/operations/run-as-service/#restart-and-roll-over-from-an-agent-session). |
@@ -100,7 +99,7 @@ optional. Friction entries skip triage because the fix is already written. See
 
 ## Cross-thread delivery
 
-`introspect` and `notify` deliver into another thread by ID. Both require the target thread to
+`notify` delivers into another thread by ID. It requires the target thread to
 belong to the same user as the calling thread: the tool resolves the caller's owner and the
 target's owner and refuses cross-user delivery. Threads without a recorded owner are treated as
 unowned and remain reachable, so single-user deployments are unaffected. This prevents one
@@ -108,7 +107,9 @@ user's thread from injecting content or triggering inference in another user's t
 multi-user deployments.
 
 `notify` to an auxiliary thread reaches only an active auxiliary run on the same host. When no run
-is active for that target on the current host, `notify` returns an error and queues nothing.
+is active for that target on the current host, `notify` returns an error and queues nothing. Auxiliary
+runs do not send replies back, so `notify` to an active auxiliary run always behaves as
+`background: true`.
 
 ## Background tool execution
 

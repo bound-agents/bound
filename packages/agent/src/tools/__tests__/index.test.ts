@@ -99,7 +99,6 @@ describe("createAgentTools", () => {
 			"purge",
 			"advisory",
 			"notify",
-			"introspect",
 			"archive",
 			"model_hint",
 			"hostinfo",

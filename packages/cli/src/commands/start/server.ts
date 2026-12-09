@@ -1005,7 +1005,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// invocation's lifetime. Never claim one here: this dispatcher would
 			// build a MainAgentLoop, losing the persona, the agent_id memory
 			// scoping, AND the EXCLUDED_TOOLS capability boundary
-			// (aux/task/cancel/notify/introspect) — a capability breach, not just a
+			// (aux/task/cancel/notify) — a capability breach, not just a
 			// behavioral regression. Its inherited client tools persist tool_result
 			// rows that fire this listener; the inline resolver in AuxAgentLoop
 			// consumes those, and `acknowledgeToolResultForCall` closes the entry.

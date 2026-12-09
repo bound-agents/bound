@@ -136,6 +136,8 @@ describe("aux loop notification delivery (#294)", () => {
 					message: "stop doing X",
 				});
 				expect(String(out)).toContain("running aux thread");
+				// Synchronous default degrades to background: aux loops never stamp replies.
+				expect(String(out)).toContain("delivered in background mode");
 				expect(workStates()).toEqual([{ event_type: "notification", claim_state: "pending" }]);
 				expect(makeLoop().drain()).toBe(1);
 			} finally {

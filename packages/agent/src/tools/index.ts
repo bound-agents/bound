@@ -5,7 +5,6 @@ import { createAuxTool } from "./auxiliary.js";
 import { createCancelTool } from "./cancel.js";
 import { createDaemonTool } from "./daemon.js";
 import { createHostinfoTool } from "./hostinfo.js";
-import { createIntrospectTool } from "./introspect.js";
 import { createMemoryTool } from "./memory.js";
 import { createModelHintTool } from "./model-hint.js";
 import { createNotifyTool } from "./notify.js";
@@ -25,7 +24,6 @@ export function createAgentTools(ctx: ToolContext): RegisteredTool[] {
 		createPurgeTool(ctx),
 		createAdvisoryTool(ctx),
 		createNotifyTool(ctx),
-		createIntrospectTool(ctx),
 		createArchiveTool(ctx),
 		createModelHintTool(ctx),
 		createHostinfoTool(ctx),

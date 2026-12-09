@@ -414,7 +414,7 @@ export function createAgentLoopFactory(
 			};
 
 			// Capability boundary — always excluded from aux toolset
-			const EXCLUDED_TOOLS = new Set(["aux", "task", "cancel", "notify", "introspect"]);
+			const EXCLUDED_TOOLS = new Set(["aux", "task", "cancel", "notify"]);
 			const allAgentTools = createAgentTools(auxToolCtx);
 			let filteredAgentTools = allAgentTools.filter(
 				(t) => !EXCLUDED_TOOLS.has(t.toolDefinition.function.name),

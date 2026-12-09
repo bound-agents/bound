@@ -120,7 +120,7 @@ Inbound `intake` work carrying a `platform` field prefers the host running that 
 
 ### 21. Client tools relay to the session host (affinity is an optimization)
 
-`client`-kind tools (`boundless_*`) execute on the host holding the thread's live WebSocket session or bound workspace. When a loop woken elsewhere (`notify` / `introspect` / scheduled task) has no local connection, `resolveClientSessionHost()` (`packages/agent/src/delegation.ts`) locates the live remote host from `client_sessions` (falling back to remote workspace advertisements) and relays `client_tool` → `client_result` over `durable_work`. `enqueueToolResult()` is idempotent on `(thread_id, call_id)` so redeliveries never double-run. Keep `client_sessions` in `TABLE_REDUCER_MAP` and `SNAPSHOT_TABLE_ORDER`; `isClientSessionLive()`, `getClientSessions()`, and `clientSessionWakeupWarning()` back `hostinfo` and sessionless-wakeup warnings.
+`client`-kind tools (`boundless_*`) execute on the host holding the thread's live WebSocket session or bound workspace. When a loop woken elsewhere (`notify` / scheduled task) has no local connection, `resolveClientSessionHost()` (`packages/agent/src/delegation.ts`) locates the live remote host from `client_sessions` (falling back to remote workspace advertisements) and relays `client_tool` → `client_result` over `durable_work`. `enqueueToolResult()` is idempotent on `(thread_id, call_id)` so redeliveries never double-run. Keep `client_sessions` in `TABLE_REDUCER_MAP` and `SNAPSHOT_TABLE_ORDER`; `isClientSessionLive()`, `getClientSessions()`, and `clientSessionWakeupWarning()` back `hostinfo` and sessionless-wakeup warnings.
 
 ### 18. Forwarded message_id must reference a real messages row (RETIRED)
 
