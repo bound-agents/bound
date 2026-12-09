@@ -118,7 +118,8 @@
 	}
 
 	function open(id: SignalNodeId): void {
-		navigateTo(signalNodeHash(id));
+		const hash = signalNodeHash(id);
+		if (hash) navigateTo(hash);
 	}
 
 	function onKey(event: KeyboardEvent, id: SignalNodeId): void {
@@ -127,6 +128,8 @@
 			open(id);
 		}
 	}
+
+	const isNavigable = (id: SignalNodeId) => signalNodeHash(id) !== null;
 
 	const allNodes = $derived([...flow.sources, ...flow.filters, flow.firing]);
 	const totalActiveDrivers = $derived(
@@ -240,88 +243,125 @@
 			{#each allNodes as node (node.id)}
 				{@const p = position(node.id)}
 				{@const status = nodeStatus(node)}
-				{@const isCurrent = active === node.id}
-				<g
-					class="node status-{status}"
-					class:current={isCurrent}
-					class:firing={node.id === "firing"}
-					data-node={node.id}
-					aria-current={isCurrent ? "page" : undefined}
-					role="button"
-					tabindex="0"
-					aria-label={loaded
-						? `${node.label}: ${counts(node)}, ${node.pulses} recent`
-						: `${node.label}: loading`}
-					onclick={() => open(node.id)}
-					onkeydown={(e) => onKey(e, node.id)}
-				>
-					<title>
-						{loaded ? `${node.label} (${counts(node)})` : `Loading ${node.label}…`}
-					</title>
-					<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
-					<circle
-						class="node-dot"
-						cx={p.x + 14}
-						cy={p.y + (node.id === "firing" ? 22 : p.h / 2)}
-						r="4"
-					/>
-					<text class="label" x={p.x + 26} y={p.y + (node.id === "firing" ? 25 : 19)}>
-						{node.label}
-					</text>
-					{#if loaded}
-						<text class="meta" x={p.x + 26} y={p.y + (node.id === "firing" ? 44 : 34)}>
-							{counts(node)}
-						</text>
-						{#if node.id === "firing"}
-							<text class="meta firing-live" x={p.x + 26} y={p.y + 60}>
-								{node.active > 0 ? `${node.active} running now` : "none running"}
-							</text>
-						{/if}
-						{#if node.pulses > 0}
-							<text
-								class="pulses"
-								x={p.x + NODE_W - 24}
-								y={p.y + (node.id === "firing" ? 25 : 27)}
-								text-anchor="end">{node.pulses}↯</text
-							>
-						{/if}
-					{:else}
-						<rect
-							class="sf-skeleton"
-							x={p.x + 26}
-							y={p.y + (node.id === "firing" ? 36 : 26)}
-							width="112"
-							height="8"
-							rx="2"
-						/>
-						{#if node.id === "firing"}
-							<rect class="sf-skeleton" x={p.x + 26} y={p.y + 52} width="78" height="8" rx="2" />
-						{/if}
-					{/if}
-					<text
-						class="node-arrow"
-						x={p.x + NODE_W - 10}
-						y={p.y + (node.id === "firing" ? 25 : 27)}
-						text-anchor="end">{node.id === "connectors" ? "↗" : "›"}</text
+				{@const interactive = isNavigable(node.id)}
+				{@const isCurrent = interactive && active === node.id}
+				{#if interactive}
+					<g
+						class="node status-{status}"
+						class:current={isCurrent}
+						data-node={node.id}
+						aria-current={isCurrent ? "page" : undefined}
+						role="button"
+						tabindex="0"
+						aria-label={loaded
+							? `${node.label}: ${counts(node)}, ${node.pulses} recent`
+							: `${node.label}: loading`}
+						onclick={() => open(node.id)}
+						onkeydown={(e) => onKey(e, node.id)}
 					>
-				</g>
+						<title>
+							{loaded ? `Open ${node.label} (${counts(node)})` : `Loading ${node.label}…`}
+						</title>
+						<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
+						<circle class="node-dot" cx={p.x + 14} cy={p.y + p.h / 2} r="4" />
+						<text class="label" x={p.x + 26} y={p.y + 19}>{node.label}</text>
+						{#if loaded}
+							<text class="meta" x={p.x + 26} y={p.y + 34}>{counts(node)}</text>
+							{#if node.pulses > 0}
+								<text class="pulses" x={p.x + NODE_W - 24} y={p.y + 27} text-anchor="end">
+									{node.pulses}↯
+								</text>
+							{/if}
+						{:else}
+							<rect class="sf-skeleton" x={p.x + 26} y={p.y + 26} width="112" height="8" rx="2" />
+						{/if}
+						<text class="node-arrow" x={p.x + NODE_W - 10} y={p.y + 27} text-anchor="end">
+							{node.id === "connectors" ? "↗" : "›"}
+						</text>
+					</g>
+				{:else}
+					<g
+						class="node informational status-{status}"
+						class:firing={node.id === "firing"}
+						data-node={node.id}
+						role="img"
+						aria-label={loaded
+							? `${node.label}: ${counts(node)}, ${node.pulses} recent`
+							: `${node.label}: loading`}
+					>
+						<title>
+							{loaded ? `${node.label} (${counts(node)})` : `Loading ${node.label}…`}
+						</title>
+						<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
+						<circle
+							class="node-dot"
+							cx={p.x + 14}
+							cy={p.y + (node.id === "firing" ? 22 : p.h / 2)}
+							r="4"
+						/>
+						<text class="label" x={p.x + 26} y={p.y + (node.id === "firing" ? 25 : 19)}>
+							{node.label}
+						</text>
+						{#if loaded}
+							<text class="meta" x={p.x + 26} y={p.y + (node.id === "firing" ? 44 : 34)}>
+								{counts(node)}
+							</text>
+							{#if node.id === "firing"}
+								<text class="meta firing-live" x={p.x + 26} y={p.y + 60}>
+									{node.active > 0 ? `${node.active} running now` : "none running"}
+								</text>
+							{/if}
+							{#if node.pulses > 0}
+								<text
+									class="pulses"
+									x={p.x + NODE_W - 12}
+									y={p.y + (node.id === "firing" ? 25 : 27)}
+									text-anchor="end">{node.pulses}↯</text
+								>
+							{/if}
+						{:else}
+							<rect
+								class="sf-skeleton"
+								x={p.x + 26}
+								y={p.y + (node.id === "firing" ? 36 : 26)}
+								width="112"
+								height="8"
+								rx="2"
+							/>
+							{#if node.id === "firing"}
+								<rect class="sf-skeleton" x={p.x + 26} y={p.y + 52} width="78" height="8" rx="2" />
+							{/if}
+						{/if}
+					</g>
+				{/if}
 			{/each}
 		</svg>
 
 		<ol class="flow-strip">
 			{#each allNodes as node (node.id)}
 				<li>
-					<button
-						class="strip-node status-{nodeStatus(node)}"
-						class:current={active === node.id}
-						data-strip-node={node.id}
-						aria-current={active === node.id ? "page" : undefined}
-						onclick={() => open(node.id)}
-					>
-						<span class="label">{node.label}</span>
-						<span class="meta">{counts(node)}</span>
-						{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
-					</button>
+					{#if isNavigable(node.id)}
+						<button
+							class="strip-node status-{nodeStatus(node)}"
+							class:current={active === node.id}
+							data-strip-node={node.id}
+							aria-current={active === node.id ? "page" : undefined}
+							onclick={() => open(node.id)}
+						>
+							<span class="label">{node.label}</span>
+							<span class="meta">{counts(node)}</span>
+							{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
+						</button>
+					{:else}
+						<div
+							class="strip-node informational status-{nodeStatus(node)}"
+							data-strip-node={node.id}
+						>
+							<span class="label">{node.label}</span>
+							<span class="meta">{counts(node)}</span>
+							{#if node.pulses > 0}<span class="pulses">{node.pulses} recent</span>{/if}
+						</div>
+					{/if}
 				</li>
 			{/each}
 		</ol>
@@ -491,8 +531,11 @@
 	}
 
 	.node {
-		cursor: pointer;
 		outline: none;
+	}
+
+	.node[role="button"] {
+		cursor: pointer;
 	}
 
 	.node .node-box {
@@ -500,6 +543,14 @@
 		stroke: var(--rule-soft);
 		stroke-width: 1.25;
 		transition: stroke 0.12s ease;
+	}
+
+	.node.informational .node-box {
+		fill: var(--paper-2);
+	}
+
+	.node[role="button"]:hover:not(.current) .node-box {
+		stroke: var(--ink);
 	}
 
 	.node:hover:not(.current) .node-box {
@@ -611,6 +662,12 @@
 		font: inherit;
 		text-align: left;
 		cursor: pointer;
+	}
+
+	.strip-node.informational {
+		background: var(--paper-2);
+		border-left-color: var(--rule);
+		cursor: default;
 	}
 
 	.strip-node.current {

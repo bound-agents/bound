@@ -47,8 +47,15 @@ describe("SignalFlow", () => {
 		expect(target.querySelector(".schematic-bar .flow-pill")?.textContent?.trim()).toBe(
 			"1 recent · 15m",
 		);
-		// Narrow-viewport strip mirrors the nodes as real buttons.
-		expect(target.querySelectorAll("button[data-strip-node]").length).toBe(7);
+		// Narrow-viewport strip renders navigable nodes as buttons and summary nodes as read-only.
+		expect(target.querySelectorAll("button[data-strip-node]").length).toBe(5);
+		expect(target.querySelectorAll("div.informational[data-strip-node]").length).toBe(2);
+		for (const id of ["direct", "firing"]) {
+			const el = q(target, `[data-node="${id}"]`);
+			expect(el.classList.contains("informational")).toBe(true);
+			expect(el.getAttribute("role")).toBe("img");
+			expect(el.getAttribute("tabindex")).toBeNull();
+		}
 		unmount();
 	});
 

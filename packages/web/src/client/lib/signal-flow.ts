@@ -156,9 +156,11 @@ export function buildSignalFlow(input: SignalFlowInput): SignalFlow {
 	};
 }
 
-/** Hash route a schematic node opens — the table underneath it. */
-export function signalNodeHash(id: SignalNodeId): string {
+/** Hash route a schematic node opens, or `null` for informational summary nodes. */
+export function signalNodeHash(id: SignalNodeId): string | null {
 	switch (id) {
+		case "cron":
+			return "#/timetable";
 		case "webhooks":
 			return "#/timetable/webhooks";
 		case "rss":
@@ -168,6 +170,6 @@ export function signalNodeHash(id: SignalNodeId): string {
 		case "connectors":
 			return "#/interchanges/connectors";
 		default:
-			return "#/timetable";
+			return null;
 	}
 }

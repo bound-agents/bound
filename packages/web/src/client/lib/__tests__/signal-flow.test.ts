@@ -90,13 +90,13 @@ describe("buildSignalFlow", () => {
 });
 
 describe("signalNodeHash", () => {
-	it("maps each node to the table underneath it", () => {
+	it("maps navigable nodes to their routes and leaves summary nodes non-navigable", () => {
 		expect(signalNodeHash("cron")).toBe("#/timetable");
 		expect(signalNodeHash("webhooks")).toBe("#/timetable/webhooks");
 		expect(signalNodeHash("rss")).toBe("#/timetable/rss");
 		expect(signalNodeHash("prechecks")).toBe("#/timetable/prechecks");
 		expect(signalNodeHash("connectors")).toBe("#/interchanges/connectors");
-		expect(signalNodeHash("direct")).toBe("#/timetable");
-		expect(signalNodeHash("firing")).toBe("#/timetable");
+		expect(signalNodeHash("direct")).toBeNull();
+		expect(signalNodeHash("firing")).toBeNull();
 	});
 });
