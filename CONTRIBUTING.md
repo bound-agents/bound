@@ -133,7 +133,7 @@ Check [docs/gotchas.md](docs/gotchas.md) before debugging unfamiliar failures or
 4. Document user-facing fields in `packages/docs/src/content/docs/reference/configuration.md` (and `README.md` for top-level section changes).
 
 ### Adding an agent tool
-
+2. Add the tool's name to the `Native set:` line in `packages/agent/src/bundled-skills/bound-reference/references/tools.md` (and to `Aux exclusions:` if aux agents must not receive it), add a `### \`<name>\`` section only if the tool has guards or contracts its live schema does not state, and regenerate `bundled-skills.generated.ts` with `bun run scripts/embed-bundled-skills.ts` (enforced by `bound-reference-drift.test.ts` and `bundled-skills-sync.test.ts`).
 1. Create `packages/agent/src/tools/<name>.ts` exporting `create<Name>Tool(ctx: ToolContext): RegisteredTool` with flat JSON Schema parameters (use an `action` enum for grouped tools) and register it in `createAgentTools()` (`packages/agent/src/tools/index.ts`).
 2. Add a `### \`<name>\`` section to `packages/agent/src/bundled-skills/bound-reference/references/tools.md` and regenerate `bundled-skills.generated.ts` with `bun run scripts/embed-bundled-skills.ts` (enforced by `bound-reference-tools-doc.test.ts` and `bundled-skills-sync.test.ts`).
 3. Add unit tests under `packages/agent/src/tools/__tests__/` and update `packages/docs/src/content/docs/reference/agent-tools.md`.

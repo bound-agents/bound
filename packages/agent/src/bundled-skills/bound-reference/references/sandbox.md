@@ -4,7 +4,7 @@ Bound separates **Bound Main Station** (the server-side database-backed VFS and 
 
 ## Server VFS (`ClusterFs`) and deferred persistence
 
-`bms_read`, `bms_read_structure`, `bms_write`, `bms_edit`, `bms_search`, `bms_find_symbol`, `bms_ast_query`, and `bms_bash` share an in-memory POSIX VFS (`ClusterFs`, a `MountableFs` over `InMemoryFs` with a 500 MiB runtime write-tracking ceiling):
+The `bms_*` file, search, code-intelligence, and shell tools share one in-memory POSIX VFS (`ClusterFs`):
 
 - **Writable roots:** `/home/user` (default `cwd`) and `/tmp` (plus any explicit writable mount). `bms_write` and `bms_edit` reject paths outside writable roots and reject host-shaped paths (`C:\...`).
 - **Read-only `/mcp` mount:** live and peer-relayed MCP resources mount at `/mcp/<server>/...` with `EROFS` on writes and never enter workspace snapshots.

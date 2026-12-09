@@ -19,7 +19,7 @@
 - `name` must match the directory name (case-sensitive, lowercase alphanumeric + hyphens)
 - `description` is required and must be non-empty
 - At most 512 files and 16 MiB per skill; SKILL.md has no line cap
-- No global cap on active skills; per-thread context is managed with the `skill` tool's `deactivate` action
+- No cap on active skills; per-thread context is managed with the `skill` tool's `deactivate` action
 
 ## Example SKILL.md
 

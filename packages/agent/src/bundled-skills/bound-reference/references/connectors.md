@@ -9,12 +9,7 @@ All four write passive intake rows into `durable_work`, emit `connector:event`, 
 
 ## The `connector` tool
 
-Registered as a `kind: "platform"` tool on threads when platform tooling is wired:
-
-- **`list`** — lists connected platform connectors across the cluster (`hosts.platforms`) and external MCP servers on local or fresh remote hosts that advertise `io.modelcontextprotocol/events`.
-- **`channels`** — fetches all pages of `events/list` for `server_name` and annotates each event descriptor with its active `bindings` from `connector_handles` (`id`, `event_args`, `delivery_mode`, `task_id`, `created_at`).
-- **`attach`** — subscribes to `(server_name, event_name, event_args)` with optional `delivery_mode` (`"push"` | `"poll"`, defaulting to `"push"` when offered by the event).
-- **`detach`** — unsubscribes `handle_id`, soft-deleting the `connector_handles` row and its backing `tasks` row and stopping the active stream or poller (the conversation thread is preserved).
+Registered as a `kind: "platform"` tool on threads when platform tooling is wired; its live schema lists the `list`, `channels`, `attach`, and `detach` actions. `detach` soft-deletes the handle and its backing task but preserves the conversation thread.
 
 Handle IDs are derived deterministically from `(server_name, event_name, event_args)`, so re-attaching an existing live triple returns `"subscription already exists"` rather than duplicating it. Inspect live subscriptions directly with `query`:
 

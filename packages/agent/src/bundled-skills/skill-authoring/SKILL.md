@@ -6,59 +6,38 @@ allowed_tools: skill bms_write bms_bash
 
 # Skill Authoring
 
-This skill teaches you how to author, activate, and manage skills.
-
 ## What is a skill?
 
-A skill is a directory containing a `SKILL.md` file (and optional supporting files)
-that describes a specialized workflow. Skills live under `/home/user/skills/{name}/`.
-Once activated, a skill's index entry appears in every turn's context, and its SKILL.md
-body is injected as a system message when a task specifies `"skill": "{name}"`.
+A skill is a directory with a `SKILL.md` file (plus optional supporting files) describing a specialized workflow. You author skills in the VFS under `/home/user/skills/{name}/`. Every activated skill's name and description appear in `<available_skills>`; activating a skill in a thread also pins its `SKILL.md` body into that thread's context.
 
 ## SKILL.md frontmatter
 
-Every skill must have a `SKILL.md` with valid YAML frontmatter:
-
 ```yaml
 ---
-name: skill-name          # Required. Must match the directory name exactly.
+name: skill-name            # Required. Must match the directory name exactly.
 description: One sentence describing what this skill does.
-allowed_tools: tool1 tool2  # Optional. Space-delimited tool names.
+allowed_tools: tool1 tool2  # Optional. Space-delimited, informational only.
 compatibility: agent/1.0    # Optional. Version compatibility string.
 ---
 ```
 
-See `references/format-reference.md` for the full schema.
-
-## The `skill` tool
-
-Skills are managed through the native `skill` tool, which dispatches on an
-`action` parameter:
-
-- `action: "activate"`, `name` — activate a skill from `/home/user/skills/{name}/SKILL.md`
-- `action: "list"` — list skills (name, status, activations, last used, description);
-  pass `verbose: true` to include allowed_tools, compatibility, and content_hash
-- `action: "read"`, `name` — view SKILL.md content with a status and telemetry header
-- `action: "deactivate"`, `name` — drop the skill's body from this thread's context on
-  the next cold rebuild (per-thread; the skill stays active cluster-wide)
+See `references/format-reference.md` for the full rules.
 
 ## Authoring workflow
 
-1. Write `/home/user/skills/{name}/SKILL.md` with valid frontmatter
-2. Add optional supporting files (`references/`, `scripts/`)
-3. Call `skill` with `action: "activate"` and `name: "{name}"` to make it active
-4. Verify with `action: "list"` and `action: "read"`
+1. Write `/home/user/skills/{name}/SKILL.md` with valid frontmatter.
+2. Add optional supporting files (`references/`, `scripts/`).
+3. Call `skill` with `action: "activate"` and `name: "{name}"`. Activation snapshots the files into the database and pins the body into the current thread.
+4. Check the result with `action: "read"`, or `action: "list"` for every skill.
+
+`action: "deactivate"` drops a skill's body from the current thread on the next cold rebuild; it stays active for other threads. There is no cap on active skills, so manage per-thread context cost with `deactivate`.
 
 ## Validation rules
 
-- `name` in frontmatter must match the directory name exactly
-- `description` is required
-- At most 512 files and 16 MiB per skill (binary assets allowed)
-- There is no global cap on active skills; manage per-thread context cost with
-  `action: "deactivate"`
+- `name` matches the directory name (lowercase alphanumeric and hyphens).
+- `description` is required.
+- At most 512 files and 16 MiB per skill; binary assets are allowed.
 
-## Updating or restoring a skill
+## Updating or removing a skill
 
-Call `activate` again after editing the files to pick up new content. Removal is an
-operator action (`boundctl skill delete`); a deleted skill comes back by re-importing
-it (`boundctl skill import`), or by re-authoring its files and activating.
+Edit the files and call `activate` again to pick up the new content. Removal is an operator action: `boundctl skill delete <name>`. A deleted skill comes back through `boundctl skill import <path>` or by re-authoring its files and activating it.
