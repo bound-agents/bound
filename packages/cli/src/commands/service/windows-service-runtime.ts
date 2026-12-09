@@ -6,7 +6,7 @@
 // `bound.exe`.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { win32 } from "node:path";
+import { dirname, join } from "node:path";
 import { SERVICE_EMBEDDED_HELPER, SERVICE_HELPER_HASH } from "../../_service/embedded";
 
 export interface ResolveServiceHelperOptions {
@@ -28,7 +28,7 @@ export function materializeServiceHelper(
 	embeddedPath: string,
 	dataDir: string,
 ): string {
-	const dest = win32.join(dataDir, "bound-service.exe");
+	const dest = join(dataDir, "bound-service.exe");
 	const stamp = `${dest}.hash`;
 	const current = existsSync(stamp) ? readFileSync(stamp, "utf-8").trim() : null;
 	if (!existsSync(dest) || current !== hash) {
@@ -53,6 +53,6 @@ export function resolveServiceHelperPath(options: ResolveServiceHelperOptions): 
 			options.dataDir,
 		);
 	}
-	const sibling = win32.join(win32.dirname(options.execPath), "bound-service.exe");
+	const sibling = join(dirname(options.execPath), "bound-service.exe");
 	return existsSync(sibling) ? sibling : null;
 }

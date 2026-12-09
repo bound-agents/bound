@@ -242,7 +242,7 @@ describe("runSupervisor (real child)", () => {
 				kind: "stop",
 				signal: "SIGKILL",
 			});
-			expect(errors.join("\n")).toContain("sending SIGKILL");
+			expect(errors.join("\n")).toContain("killing it");
 		},
 		30_000,
 	);
