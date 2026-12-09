@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { cleanupOutboxAuditEntries, cleanupStaleFiles } from "../cleanup-stale-files";
+import {
+	cleanupEmptyThreads,
+	cleanupOutboxAuditEntries,
+	cleanupStaleFiles,
+} from "../cleanup-stale-files";
 
 describe("cleanupStaleFiles", () => {
 	let tmpDir: string;
@@ -233,5 +237,121 @@ describe("cleanupOutboxAuditEntries", () => {
 		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(2);
 		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(1);
 		expect(cleanupOutboxAuditEntries(db, siteId, 2).pruned).toBe(0);
+	});
+});
+
+describe("cleanupEmptyThreads", () => {
+	let db: Database;
+	const siteId = "cleanup-site";
+	const NOW = Date.parse("2026-06-02T12:00:00.000Z");
+	const OLD = new Date(NOW - 25 * 60 * 60 * 1000).toISOString();
+	const FRESH = new Date(NOW - 23 * 60 * 60 * 1000).toISOString();
+
+	function seedThread(id: string, ts = OLD, extra: Record<string, unknown> = {}): void {
+		insertRow(
+			db,
+			"threads",
+			{
+				id,
+				user_id: "user",
+				interface: "web",
+				host_origin: "host",
+				color: 0,
+				title: null,
+				summary: null,
+				summary_through: null,
+				summary_model_id: null,
+				extracted_through: null,
+				created_at: ts,
+				last_message_at: ts,
+				modified_at: ts,
+				deleted: 0,
+				...extra,
+			} as Parameters<typeof insertRow<"threads">>[2],
+			siteId,
+		);
+	}
+
+	function liveThreadIds(): string[] {
+		return (
+			db.prepare("SELECT id FROM threads WHERE deleted = 0 ORDER BY id").all() as Array<{
+				id: string;
+			}>
+		).map((r) => r.id);
+	}
+
+	beforeEach(() => {
+		db = createDatabase(":memory:");
+		applySchema(db);
+	});
+
+	it("soft-deletes empty threads older than 24h and emits outbox tombstones", () => {
+		seedThread("old-empty");
+		seedThread("fresh-empty", FRESH);
+		seedThread("old-with-msg");
+		insertRow(
+			db,
+			"messages",
+			{
+				id: "m1",
+				thread_id: "old-with-msg",
+				role: "user",
+				content: "hi",
+				model_id: null,
+				tool_name: null,
+				created_at: OLD,
+				modified_at: OLD,
+				host_origin: "host",
+				deleted: 0,
+			} as Parameters<typeof insertRow<"messages">>[2],
+			siteId,
+		);
+
+		const { pruned } = cleanupEmptyThreads(db, siteId, { now: NOW });
+		expect(pruned).toBe(1);
+		expect(liveThreadIds()).toEqual(["fresh-empty", "old-with-msg"]);
+
+		const tombstone = db
+			.prepare(
+				"SELECT site_id, row_data FROM change_log WHERE table_name = 'threads' AND row_id = 'old-empty' ORDER BY hlc DESC LIMIT 1",
+			)
+			.get() as { site_id: string; row_data: string } | null;
+		expect(tombstone).not.toBeNull();
+		expect(tombstone?.site_id).toBe(siteId);
+		expect(JSON.parse(tombstone?.row_data ?? "{}").deleted).toBe(1);
+	});
+
+	it("respects a custom maxAgeMs cutoff", () => {
+		seedThread("fresh-empty", FRESH);
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW, maxAgeMs: 60 * 60 * 1000 }).pruned).toBe(1);
+		expect(liveThreadIds()).toEqual([]);
+	});
+
+	it("skips threads still referenced by a live client session", () => {
+		seedThread("attached");
+		insertRow(
+			db,
+			"client_sessions",
+			{
+				id: "s1",
+				connection_id: "c1",
+				thread_id: "attached",
+				site_id: siteId,
+				created_at: OLD,
+				deleted: 0,
+				modified_at: OLD,
+			} as Parameters<typeof insertRow<"client_sessions">>[2],
+			siteId,
+		);
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW }).pruned).toBe(0);
+		expect(liveThreadIds()).toEqual(["attached"]);
+	});
+
+	it("drains in bounded batches", () => {
+		for (let i = 0; i < 5; i++) seedThread(`t-${i}`);
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW, limit: 2 }).pruned).toBe(2);
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW, limit: 2 }).pruned).toBe(2);
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW, limit: 2 }).pruned).toBe(1);
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW, limit: 2 }).pruned).toBe(0);
 	});
 });

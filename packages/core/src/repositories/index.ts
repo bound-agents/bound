@@ -16,7 +16,6 @@
  *  - Per-table modules (threads.ts, messages.ts, ...) hold single-table finders.
  *  - Cross-table JOINs / aggregates live under ./queries/, named by the operation.
  */
-
 export * from "./advisories";
 export * from "./agents";
 export * from "./change-log";
@@ -58,6 +57,7 @@ export * from "./queries/memory-graph-neighbors";
 export * from "./queries/memory-summary-children";
 export * from "./queries/memory-with-source";
 export * from "./queries/model-reference-health";
+export * from "./queries/prunable-empty-threads";
 export * from "./queries/recent-task-runs-with-host";
 export * from "./queries/recent-threads-with-messages";
 export * from "./queries/thread-cost";

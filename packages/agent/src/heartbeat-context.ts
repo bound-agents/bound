@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import type { Logger } from "@bound/shared";
 import { pruneResolvedAdvisories } from "./advisories";
-import { cleanupOutboxAuditEntries, cleanupStaleFiles } from "./cleanup-stale-files";
+import {
+	cleanupEmptyThreads,
+	cleanupOutboxAuditEntries,
+	cleanupStaleFiles,
+} from "./cleanup-stale-files";
 import { buildDetectorSection } from "./heartbeat-detectors";
 import {
 	runOutboxAuditValidation,
@@ -44,6 +48,13 @@ export function buildHeartbeatContext(
 		const { pruned: auditPruned } = cleanupOutboxAuditEntries(db, options.siteId);
 		if (auditPruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${auditPruned} legacy outbox-audit entries`);
+		}
+
+		// Cleanup: soft-delete live threads with zero messages older than 24h
+		// that nothing still references, 200 per heartbeat (#542).
+		const { pruned: threadsPruned } = cleanupEmptyThreads(db, options.siteId);
+		if (threadsPruned > 0) {
+			options.logger?.info(`[heartbeat] Pruned ${threadsPruned} stale empty threads`);
 		}
 	}
 

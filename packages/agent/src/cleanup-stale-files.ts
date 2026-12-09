@@ -1,7 +1,11 @@
 /** Heartbeat-time cleanup passes: stale ephemeral VFS files and legacy outbox-audit memory rows. */
 
 import type { Database } from "bun:sqlite";
-import { listActiveMemoryIdsByKeyPrefix, softDelete } from "@bound/core";
+import {
+	listActiveMemoryIdsByKeyPrefix,
+	listPrunableEmptyThreadIds,
+	softDelete,
+} from "@bound/core";
 
 /** Files older than this are considered stale. */
 const STALE_FILE_AGE_MS = 48 * 60 * 60 * 1000; // 48 hours
@@ -52,6 +56,41 @@ export function cleanupOutboxAuditEntries(
 	);
 	for (const row of rows) {
 		softDelete(db, "semantic_memory", row.id, siteId);
+	}
+	return { pruned: rows.length };
+}
+
+/** Empty threads younger than this are left alone (a client may be about to write). */
+const EMPTY_THREAD_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+/** Bounds each heartbeat's changelog burst while an existing backlog drains. */
+const EMPTY_THREAD_CLEANUP_BATCH = 200;
+
+export interface CleanupEmptyThreadsOptions {
+	/** Epoch ms used as "now"; defaults to `Date.now()`. */
+	now?: number;
+	/** Minimum age (both `created_at` and `modified_at`); defaults to 24h. */
+	maxAgeMs?: number;
+	/** Maximum threads soft-deleted per call; defaults to 200. */
+	limit?: number;
+}
+
+/**
+ * Soft-delete live threads that never received a message and have sat idle
+ * past the cutoff (#542). Threads still referenced by a live task, webhook,
+ * RSS feed, check, client session, or child thread are skipped (see
+ * `listPrunableEmptyThreadIds`). Each delete goes through `softDelete`, so
+ * tombstones replicate via the outbox.
+ */
+export function cleanupEmptyThreads(
+	db: Database,
+	siteId: string,
+	options: CleanupEmptyThreadsOptions = {},
+): { pruned: number } {
+	const now = options.now ?? Date.now();
+	const cutoff = new Date(now - (options.maxAgeMs ?? EMPTY_THREAD_MAX_AGE_MS)).toISOString();
+	const rows = listPrunableEmptyThreadIds(db, cutoff, options.limit ?? EMPTY_THREAD_CLEANUP_BATCH);
+	for (const row of rows) {
+		softDelete(db, "threads", row.id, siteId);
 	}
 	return { pruned: rows.length };
 }

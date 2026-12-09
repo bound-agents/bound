@@ -110,6 +110,41 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 		}
 	});
 
+	it("prunes stale empty threads during maintenance and logs the count (#542)", async () => {
+		const { buildHeartbeatContext } = await import("../heartbeat-context");
+		const old = iso(-25 * 60 * 60 * 1000);
+		insertRow(
+			db,
+			"threads",
+			{
+				id: "stale-empty",
+				user_id: "user",
+				interface: "web",
+				host_origin: "host",
+				color: 0,
+				title: null,
+				summary: null,
+				summary_through: null,
+				summary_model_id: null,
+				extracted_through: null,
+				created_at: old,
+				last_message_at: old,
+				modified_at: old,
+				deleted: 0,
+			} as Parameters<typeof insertRow<"threads">>[2],
+			SITE,
+		);
+		const logs: CapturedLog[] = [];
+		buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		const row = db.prepare("SELECT deleted FROM threads WHERE id = 'stale-empty'").get() as {
+			deleted: number;
+		} | null;
+		expect(row?.deleted).toBe(1);
+		expect(
+			logs.some((l) => l.level === "info" && l.msg === "[heartbeat] Pruned 1 stale empty threads"),
+		).toBe(true);
+	});
+
 	it("skips the validation sweeps a second time within the cadence window", async () => {
 		const { buildHeartbeatContext } = await import("../heartbeat-context");
 		const logs: CapturedLog[] = [];
