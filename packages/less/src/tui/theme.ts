@@ -140,6 +140,10 @@ export const tokens = {
 	floatingPaneTitle: semantic.special,
 	floatingPaneHint: semantic.muted,
 
+	// --- Startup daemon wait (#533) ---
+	startupHolding: semantic.warn,
+	startupArriving: semantic.accent,
+
 	// --- Diffs ---
 	diffAdded: semantic.ok,
 	diffRemoved: semantic.err,

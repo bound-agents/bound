@@ -3,7 +3,7 @@
 import { mkdirSync, writeSync } from "node:fs";
 import { hostname as getHostname, homedir } from "node:os";
 import { join } from "node:path";
-import { BoundClient } from "@bound/client";
+import { BoundApiError, BoundClient } from "@bound/client";
 import {
 	formatVersionLine,
 	getBuildInfo,
@@ -35,6 +35,15 @@ import { ElicitationQueue } from "./mcp/elicitation";
 import { McpServerManager } from "./mcp/manager";
 import { defaultLessMcpAuthPath } from "./mcp/oauth";
 import { performAttach } from "./session/attach";
+import {
+	DAEMON_WAIT_WINDOW_MS,
+	DaemonWaitError,
+	monotonicNow,
+	probeDaemonStatus,
+	validateDaemonUrl,
+	WARM_START_PROBE_MS,
+	waitForDaemon,
+} from "./session/daemon-readiness";
 import { reexecBoundless } from "./session/reexec-handoff";
 import { buildReexecArgv, ReexecSession } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
@@ -48,6 +57,7 @@ import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
 import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
 import { createFullscreenStdout } from "./tui/util/fullscreen-stdout";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
+import { StartupWaitStore, StartupWaitView } from "./tui/views/StartupWaitView";
 import { resolveWorkspaceArgs, runWorkspaceWorker } from "./workspace/run";
 
 export async function shutdownBeforeFatalExit(
@@ -336,6 +346,57 @@ export async function resolveThreadId(
 	return thread.id;
 }
 
+/** Budget for the startup getThread/createThread request once the daemon is up. */
+export const RESOLVE_THREAD_TIMEOUT_MS = 30_000;
+
+export type StartupThreadResult = { ok: true; thread: Thread } | { ok: false; message: string };
+
+/**
+ * Resolve the launch thread exactly once. Only a `BoundApiError` 404 on
+ * `--attach` reports "Thread not found"; transport failures and other
+ * statuses say what actually happened. A timed-out `createThread` is NOT
+ * retried: the POST may already have reached the daemon, and a re-POST would
+ * leave a duplicate empty thread behind.
+ */
+export async function resolveStartupThread(
+	client: BoundClient,
+	attachArg: string | null,
+	timeoutMs = RESOLVE_THREAD_TIMEOUT_MS,
+): Promise<StartupThreadResult> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timedOut = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	const request = resolveThread(client, attachArg);
+	// The losing request may still reject later; never let that escape.
+	request.catch(() => {});
+	try {
+		const outcome = await Promise.race([request, timedOut]);
+		if (outcome === "timeout") {
+			return {
+				ok: false,
+				message: attachArg
+					? `Timed out loading thread ${attachArg} after ${timeoutMs / 1000}s`
+					: `Timed out creating a thread after ${timeoutMs / 1000}s (not retried; the daemon may have created it)`,
+			};
+		}
+		return { ok: true, thread: outcome };
+	} catch (error) {
+		if (attachArg && error instanceof BoundApiError && error.status === 404) {
+			return { ok: false, message: `Thread not found: ${attachArg}` };
+		}
+		const detail = error instanceof Error ? error.message : String(error);
+		return {
+			ok: false,
+			message: attachArg
+				? `Could not load thread ${attachArg}: ${detail}`
+				: `Could not create a thread: ${detail}`,
+		};
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
  * Runs boundless as an ACP agent server over stdio. Loads config, resolves the
  * shell, initializes the file logger, then hands control to {@link runAcpServer}
@@ -524,30 +585,118 @@ async function main(): Promise<void> {
 		// and the ChatView `/sandbox` dispatch (mutator).
 		const sandboxOverrides = new SandboxOverrideStore();
 
-		// Connect BoundClient with timeout
-		const client = new BoundClient(config.url);
+		// Ink requires raw-mode stdin — without a TTY it throws "Raw mode is
+		// not supported", and the error path inside Ink has a race condition
+		// between waitUntilExit() and unmount() that causes a silent hang.
+		// Checked before any network I/O so a piped launch fails immediately
+		// instead of after a daemon wait (#533).
+		if (!process.stdin.isTTY) {
+			process.stderr.write("Error: boundless requires a terminal (TTY).\n");
+			process.stderr.write("  stdin is not a TTY — are you piping or redirecting input?\n");
+			process.exit(1);
+		}
 		try {
-			await client.connect();
+			validateDaemonUrl(config.url);
 		} catch (error) {
-			process.stderr.write(`Error: Could not connect to bound server at ${config.url}\n`);
-			process.stderr.write(`${(error as Error).message}\n`);
+			process.stderr.write(`Error: ${(error as Error).message}\n`);
 			process.exit(1);
 		}
+		// The startup wait screen shows the commit hash, so settle it up front.
+		await buildInfoReady;
+		const { commitHash } = getBuildInfo();
 
-		let initialThread: Thread;
+		// Peel SGR mouse reports off stdin before Ink sees them (Ink 8 drops
+		// key-less CSI sequences ahead of useInput), and route stdout through the
+		// frame-overlay proxy so iTerm2 images ride inside Ink's frames (#322).
+		const fullscreenStdin = createFullscreenStdin(process.stdin);
+		const fullscreenStdout = createFullscreenStdout(process.stdout);
+
+		// #533: hold up to 2 minutes for the daemon. A warm daemon answers the
+		// 150ms fast-path probe and goes straight to <App> with no wait screen;
+		// otherwise the station-style StartupWaitView holds the platform.
+		const client = new BoundClient(config.url);
+		const cancelStartup = new AbortController();
+		const onStartupSigint = () => cancelStartup.abort();
+		process.on("SIGINT", onStartupSigint);
+		const waitStartedAt = monotonicNow();
+		const waitStartedEpoch = Date.now();
+		let waitScreen: { store: StartupWaitStore; clear(): void; unmount(): void } | null = null;
+		const teardownWaitScreen = () => {
+			if (!waitScreen) return;
+			waitScreen.clear();
+			waitScreen.unmount();
+			waitScreen = null;
+		};
+		const abandonStartup = async (code: number, message: string | null): Promise<never> => {
+			teardownWaitScreen();
+			process.off("SIGINT", onStartupSigint);
+			fullscreenStdin.dispose();
+			client.disconnect();
+			if (message) process.stderr.write(`Error: ${message}\n`);
+			await shutdownTelemetry();
+			terminalTitle.restore();
+			process.exit(code);
+		};
+
+		let fastProbeReady = false;
 		try {
-			initialThread = await resolveThread(client, attachArg);
-		} catch {
-			process.stderr.write(`Error: Thread not found: ${attachArg}\n`);
-			process.exit(1);
+			const fast = await probeDaemonStatus(config.url, {
+				timeoutMs: WARM_START_PROBE_MS,
+				signal: cancelStartup.signal,
+			});
+			if (fast.kind === "fatal") {
+				await abandonStartup(1, `Could not reach bound server at ${config.url}: ${fast.message}`);
+			}
+			fastProbeReady = fast.kind === "ready";
+			if (fast.kind === "transient") {
+				const store = new StartupWaitStore();
+				// A 150ms fast-path timeout says nothing about the daemon; only show real causes.
+				if (fast.status !== "timed out") store.update({ lastStatus: fast.status });
+				const screen = render(
+					<StartupWaitView
+						url={config.url}
+						commitHash={commitHash}
+						cwd={process.cwd()}
+						store={store}
+						windowMs={DAEMON_WAIT_WINDOW_MS}
+						startedAt={waitStartedEpoch}
+						onCancel={() => cancelStartup.abort()}
+					/>,
+					{ exitOnCtrlC: false, stdin: fullscreenStdin, stdout: fullscreenStdout },
+				);
+				waitScreen = { store, clear: screen.clear, unmount: screen.unmount };
+			}
+			await waitForDaemon({
+				url: config.url,
+				client,
+				signal: cancelStartup.signal,
+				startedAt: waitStartedAt,
+				assumeReady: fastProbeReady,
+				onStatus: (status) =>
+					waitScreen?.store.update(
+						status.phase === "waiting"
+							? { phase: "waiting", lastStatus: status.lastStatus }
+							: { phase: "connecting" },
+					),
+			});
+		} catch (error) {
+			if (error instanceof DaemonWaitError && error.failure === "cancelled") {
+				await abandonStartup(130, null);
+			}
+			await abandonStartup(1, (error as Error).message);
 		}
+		waitScreen?.store.update({ phase: "attaching" });
+
+		const resolved = await resolveStartupThread(client, attachArg);
+		if (!resolved.ok) await abandonStartup(1, resolved.message);
+		if (cancelStartup.signal.aborted) await abandonStartup(130, null);
+		const initialThread = (resolved as { ok: true; thread: Thread }).thread;
 		const threadId = initialThread.id;
 
 		try {
 			acquireLock(configDir, threadId, process.cwd());
 		} catch (error) {
-			process.stderr.write(`Error: ${(error as Error).message}\n`);
-			process.exit(1);
+			await abandonStartup(1, (error as Error).message);
 		}
 
 		// Record this thread + its local cwd in the session registry so the ACP
@@ -582,6 +731,12 @@ async function main(): Promise<void> {
 			shell,
 			sandbox,
 		});
+		if (cancelStartup.signal.aborted) {
+			await mcpManager.terminateAll();
+			releaseLock(configDir, threadId);
+			logger.close();
+			await abandonStartup(130, null);
+		}
 
 		const mcpTools = mcpManager.getRunningTools();
 		const toolSet = buildToolSet({
@@ -601,26 +756,12 @@ async function main(): Promise<void> {
 		// In practice this finishes during attach, so the await is usually
 		// a no-op; on a cold start it adds a few hundred ms.
 		await highlighterReady;
-		await buildInfoReady;
-		const { commitHash } = getBuildInfo();
 
-		// Ink requires raw-mode stdin — without a TTY it throws "Raw mode is
-		// not supported", and the error path inside Ink has a race condition
-		// between waitUntilExit() and unmount() that causes a silent hang.
-		// Catch this early with a clear message.
-		if (!process.stdin.isTTY) {
-			process.stderr.write("Error: boundless requires a terminal (TTY).\n");
-			process.stderr.write("  stdin is not a TTY — are you piping or redirecting input?\n");
-			process.exit(1);
-		}
+		// Hand the live client straight from the wait screen to <App>.
+		teardownWaitScreen();
+		process.off("SIGINT", onStartupSigint);
 
 		terminalTitle.set(formatThreadTitleForTerminal(initialThread.title));
-
-		// Peel SGR mouse reports off stdin before Ink sees them (Ink 8 drops
-		// key-less CSI sequences ahead of useInput), and route stdout through the
-		// frame-overlay proxy so iTerm2 images ride inside Ink's frames (#322).
-		const fullscreenStdin = createFullscreenStdin(process.stdin);
-		const fullscreenStdout = createFullscreenStdout(process.stdout);
 
 		// #344: App calls this between turns once the daemon reconnects on a new
 		// build; we unmount, clean up, and re-exec with --attach <threadId>. The

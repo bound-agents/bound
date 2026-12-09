@@ -35,6 +35,12 @@ inspector shortcuts. The client session is the live connection; the thread is th
 that can be resumed later. To use another server, pass `--url` as described in
 [Command-line arguments](/bound/reference/boundless/#command-line-arguments).
 
+If the Bound daemon is still starting, `boundless` waits up to 2 minutes for it, showing the
+connection target, elapsed time, and the last connection error. Press `Ctrl+C` or `Esc` to
+cancel. A wrong URL, a TLS certificate error, or an authentication rejection fails immediately
+instead of waiting. `boundless --workspace` waits the same way and prints one status line to
+stderr.
+
 ## 3. Verify the live session
 
 Check the status area for the connection state, thread ID, selected model, MCP server count,
