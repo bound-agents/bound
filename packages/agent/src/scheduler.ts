@@ -1033,6 +1033,7 @@ export class Scheduler {
 	private lastUserInteractionAt = new Date();
 	private eventDepth = 0;
 	private runningTasks = new Map<string, { leaseId: string; startedAt: Date }>();
+	private intakePaused = false;
 	private operatorUserId: string;
 
 	constructor(
@@ -1051,7 +1052,11 @@ export class Scheduler {
 		ctx.eventBus.on("message:created", () => this.onUserInteraction());
 	}
 
-	start(pollInterval: number = POLL_INTERVAL): { stop: () => void } {
+	start(pollInterval: number = POLL_INTERVAL): {
+		stop: () => void;
+		pauseIntake: () => void;
+		readonly activeTaskCount: number;
+	} {
 		if (this.running) {
 			throw new Error("Scheduler already running");
 		}
@@ -1104,9 +1109,40 @@ export class Scheduler {
 
 		this.ctx.logger.info("Scheduler started");
 
+		const scheduler = this;
 		return {
 			stop: () => this.stop(),
+			pauseIntake: () => this.pauseIntake(),
+			get activeTaskCount() {
+				return scheduler.activeTaskCount;
+			},
 		};
+	}
+
+	/** Tasks this scheduler instance has claimed and is still running. */
+	get activeTaskCount(): number {
+		return this.runningTasks.size;
+	}
+
+	/** True once {@link pauseIntake} has been called. */
+	get isIntakePaused(): boolean {
+		return this.intakePaused;
+	}
+
+	/**
+	 * Graceful-restart drain (#530): stop claiming new work — no further ticks
+	 * and no event-task claims — while tasks already running finish. Heartbeats
+	 * keep refreshing so a long drain does not get those tasks evicted as
+	 * orphans. One-way: a paused scheduler is only ever stopped.
+	 */
+	pauseIntake(): void {
+		if (this.intakePaused) return;
+		this.intakePaused = true;
+		if (this.intervalId) {
+			clearTimeout(this.intervalId);
+			this.intervalId = null;
+		}
+		this.ctx.logger.info("[scheduler] Intake paused for drain");
 	}
 
 	stop(): void {
@@ -1156,7 +1192,7 @@ export class Scheduler {
 	}
 
 	private tick(): void {
-		if (!this.running) return;
+		if (!this.running || this.intakePaused) return;
 
 		try {
 			// Check for emergency stop. deleted = 0 so a cleared (soft-deleted) flag
@@ -2826,6 +2862,8 @@ export class Scheduler {
 
 	// Event handler to be called when an event is emitted
 	onEvent(eventType: string, _payload: unknown): void {
+		// Draining for a restart (#530): leave event tasks pending for the next process.
+		if (this.intakePaused) return;
 		if (this.eventDepth >= MAX_EVENT_DEPTH) {
 			this.ctx.logger.warn("Max event depth exceeded");
 			return;

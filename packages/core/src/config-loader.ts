@@ -9,6 +9,7 @@ import type {
 	NetworkConfig,
 	PlatformsConfig,
 	PskConfig,
+	ServiceConfig,
 	UnifiedConfigSection,
 } from "@bound/shared";
 import {
@@ -24,6 +25,7 @@ import {
 	type Result,
 	relaySchema,
 	type SyncConfig,
+	serviceConfigSchema,
 	syncSchema,
 	UNIFIED_CONFIG_SECTIONS,
 } from "@bound/shared";
@@ -173,6 +175,7 @@ interface OptionalConfigValues {
 	psk: PskConfig;
 	mcp: McpConfig;
 	memory: MemoryConfig;
+	service: ServiceConfig;
 }
 
 type OptionalConfigKey = keyof OptionalConfigValues;
@@ -596,6 +599,7 @@ export async function loadOptionalConfigs(configDir: string): Promise<OptionalCo
 	await load({ key: "psk", schema: pskSchema });
 	await load({ key: "mcp", schema: mcpSchema });
 	await load({ key: "memory", schema: memoryConfigSchema });
+	await load({ key: "service", schema: serviceConfigSchema });
 
 	return configs;
 }

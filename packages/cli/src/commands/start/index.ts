@@ -44,6 +44,7 @@ import {
 	openVaultKeyRing,
 	startWebhookSecretMigrationSweep,
 } from "./credentials.js";
+import { type DrainOutcome, type DrainSources, drainNode, resolveDrainTimeoutMs } from "./drain.js";
 import {
 	createSerializedReloadQueue,
 	findParkedClusterOAuthServers,
@@ -123,6 +124,15 @@ export interface NodeHandle {
 	webUrl: string | null;
 	stop(): Promise<void>;
 	/**
+	 * Graceful-restart drain (#530): stop claiming new work (scheduler ticks and
+	 * event claims, new ThreadExecutor runs, peer-addressed relay requests),
+	 * then wait until in-flight turns, tasks, and served relay inference settle,
+	 * bounded by `service.drain_timeout_ms` (or `timeoutMs`). Queued work stays
+	 * durable for the next process. Call `stop()` afterwards; draining is
+	 * one-way.
+	 */
+	drain(options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<DrainOutcome>;
+	/**
 	 * Test-only seams. Undefined in production shape consumers never read it;
 	 * `startNode` populates it so in-process boot tests can drive the live MCP
 	 * client map (teardown disconnect loop) and the late-bound MCP OAuth
@@ -133,6 +143,8 @@ export interface NodeHandle {
 		reloadMcpForReconnect(serverName: string): Promise<void>;
 		/** The sandbox's unkernel executor, or null when the sandbox failed to start. */
 		executor: { dispose(): Promise<void> } | null;
+		/** The node's ThreadExecutor, so drain tests can hold a turn in flight. */
+		threadExecutor: ThreadExecutor;
 	};
 }
 
@@ -837,6 +849,25 @@ async function bootNode(
 	// detaches SIGHUP first before tearing down wsClient / router / MCP.
 	stack.defer(unregisterSighup);
 
+	const drainSources: DrainSources = {
+		pauseIntake: () => {
+			schedulerHandle?.pauseIntake();
+			serverResult.threadExecutor.beginDrain();
+			relayProcessor.pauseRemoteClaims();
+		},
+		inFlight: () => ({
+			turns: serverResult.threadExecutor.activeThreads.size,
+			tasks: schedulerHandle?.activeTaskCount ?? 0,
+			relay: relayProcessor.activeInferenceCount,
+		}),
+	};
+	const drain: NodeHandle["drain"] = (drainOptions = {}) =>
+		drainNode(drainSources, {
+			timeoutMs: drainOptions.timeoutMs ?? resolveDrainTimeoutMs(appContext.optionalConfig),
+			signal: drainOptions.signal,
+			log: (message) => appContext.logger.info(`[drain] ${message}`),
+		});
+
 	const webServer = serverResult.webServer;
 	const syncServer = serverResult.syncServer;
 	const realWebPort = webServer ? webServer.port() : null;
@@ -856,11 +887,13 @@ Press Ctrl+C to stop.
 		webPort: realWebPort,
 		syncPort: realSyncPort,
 		webUrl,
+		drain,
 		__test: {
 			mcpClients: mcpClientsMap,
 			reloadMcpForReconnect: (serverName: string): Promise<void> =>
 				reloadMcpForReconnect?.(serverName) ?? Promise.resolve(),
 			executor: sandbox?.executor ?? null,
+			threadExecutor: serverResult.threadExecutor,
 		},
 	};
 }
@@ -882,6 +915,9 @@ export async function runStart(
 		return await signals.attach(
 			() => handle.stop(),
 			(message) => handle.appContext.logger.info(message),
+			async (signal) => {
+				await handle.drain({ signal });
+			},
 		);
 	} finally {
 		signals.dispose();

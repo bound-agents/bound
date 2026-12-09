@@ -283,6 +283,7 @@ const OPTIONAL_CONFIG_KEYS = [
 	"platforms",
 	"network",
 	"memory",
+	"service",
 ] as const;
 
 async function checkConfig(state: DoctorState): Promise<void> {

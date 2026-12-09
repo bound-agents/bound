@@ -34,9 +34,16 @@ export interface ShutdownSignals {
 	readonly signals: readonly ShutdownSignal[];
 	/**
 	 * Hands over the booted node. The first signal after this runs `stop` once
-	 * and resolves with the exit code the process should return.
+	 * and resolves with the exit code the process should return. A restart
+	 * signal (SIGUSR2 / `daemon.restart`) first awaits `drain` (#530) so
+	 * in-flight turns finish; a second signal during the drain aborts the wait,
+	 * and SIGINT/SIGTERM never drain.
 	 */
-	attach(stop: () => Promise<void>, log: (message: string) => void): Promise<number>;
+	attach(
+		stop: () => Promise<void>,
+		log: (message: string) => void,
+		drain?: (signal: AbortSignal) => Promise<void>,
+	): Promise<number>;
 	/** Removes every listener. */
 	dispose(): void;
 }
@@ -67,7 +74,8 @@ function processShutdownDeps(): ShutdownSignalDeps {
 const MESSAGES: Record<ShutdownSignal, string> = {
 	SIGINT: "Shutting down gracefully...",
 	SIGTERM: "Terminating...",
-	SIGUSR2: "Restart requested; stopping for the supervisor to respawn...",
+	SIGUSR2:
+		"Restart requested; draining in-flight work, then stopping for the supervisor to respawn...",
 };
 
 /**
@@ -118,21 +126,44 @@ export function installShutdownSignals(
 
 	return {
 		signals,
-		attach(stop, log) {
+		attach(stop, log, drain) {
 			return new Promise<number>((resolve) => {
 				let stopping = false;
+				let code = 0;
+				const drainAbort = new AbortController();
 				onSignal = (signal) => {
-					if (stopping) return;
+					if (stopping) {
+						// A second signal while draining cuts the wait short. SIGINT/SIGTERM
+						// turn the restart into a plain stop; a repeated restart keeps it.
+						if (!drainAbort.signal.aborted) {
+							if (signal !== "SIGUSR2") code = 0;
+							log(`\n${MESSAGES[signal]} (skipping drain)`);
+							drainAbort.abort();
+						}
+						return;
+					}
 					stopping = true;
 					log(`\n${MESSAGES[signal]}`);
-					const code = signal === "SIGUSR2" ? RESTART_EXIT_CODE : 0;
-					stop().then(
-						() => resolve(code),
-						(error: unknown) => {
-							log(`Shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
-							resolve(1);
-						},
-					);
+					code = signal === "SIGUSR2" ? RESTART_EXIT_CODE : 0;
+					const drained =
+						signal === "SIGUSR2" && drain
+							? drain(drainAbort.signal).catch((error: unknown) => {
+									log(`Drain failed: ${error instanceof Error ? error.message : String(error)}`);
+								})
+							: Promise.resolve();
+					void drained
+						.then(() => {
+							// Later signals no longer have a drain to cut short.
+							drainAbort.abort();
+							return stop();
+						})
+						.then(
+							() => resolve(code),
+							(error: unknown) => {
+								log(`Shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+								resolve(1);
+							},
+						);
 				};
 			});
 		},

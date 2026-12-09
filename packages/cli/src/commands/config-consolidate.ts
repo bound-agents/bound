@@ -11,6 +11,7 @@ import {
 	networkSchema,
 	platformsSchema,
 	pskSchema,
+	serviceConfigSchema,
 	syncSchema,
 	UNIFIED_CONFIG_SECTIONS,
 	type UnifiedConfigSection,
@@ -27,6 +28,7 @@ const SECTION_SCHEMAS = {
 	psk: pskSchema,
 	mcp: mcpSchema,
 	memory: memoryConfigSchema,
+	service: serviceConfigSchema,
 } as const;
 
 type SectionSchema = Parameters<typeof loadConfigSection<unknown>>[2];

@@ -47,7 +47,8 @@ export async function runServiceRestart(
 		now: Date.now,
 		io: defaultCliIO(),
 		pollIntervalMs: 250,
-		timeoutMs: 60_000,
+		// Covers the default 2-minute graceful-restart drain (#530) plus respawn.
+		timeoutMs: 180_000,
 		triggerRestart: (dataDir, pid) => writeFileSync(daemonRestartFile(dataDir), String(pid)),
 		...overrides,
 	};

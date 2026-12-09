@@ -187,4 +187,92 @@ describe("startNode lifecycle teardown", () => {
 		);
 		await node.stop();
 	}, 60_000);
+
+	describe("graceful-restart drain (#530)", () => {
+		const boot = () =>
+			startNode(
+				{ configDir },
+				{ webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
+			);
+
+		it("waits for an in-flight turn to finish and persist before stop() runs", async () => {
+			const node = await boot();
+			const executor = node.__test?.threadExecutor;
+			if (!executor) throw new Error("threadExecutor seam missing");
+			const threadId = crypto.randomUUID();
+			core.enqueueMessage(node.appContext.db, crypto.randomUUID(), threadId);
+
+			const order: string[] = [];
+			let finishTurn: () => void = () => {};
+			const turn = executor.execute(threadId, async () => {
+				const claimed = core.claimPending(node.appContext.db, threadId, node.appContext.siteId);
+				await new Promise<void>((resolve) => {
+					finishTurn = resolve;
+				});
+				// The final reply lands while the DB is still open.
+				core.acknowledgeBatch(node.appContext.db, claimed);
+				order.push("reply-persisted");
+				return {};
+			});
+
+			const drained = node.drain({ timeoutMs: 30_000 }).then((outcome) => {
+				order.push("drained");
+				return outcome;
+			});
+			await Bun.sleep(300);
+			expect(order).toEqual([]);
+			finishTurn();
+			await turn;
+			const outcome = await drained;
+			await node.stop();
+			order.push("stopped");
+
+			expect(outcome.drained).toBe(true);
+			expect(order).toEqual(["reply-persisted", "drained", "stopped"]);
+		}, 60_000);
+
+		it("pauses new work while draining: a new turn does not start and stays pending", async () => {
+			const node = await boot();
+			const executor = node.__test?.threadExecutor;
+			if (!executor) throw new Error("threadExecutor seam missing");
+			const outcome = await node.drain({ timeoutMs: 1_000 });
+			expect(outcome.drained).toBe(true);
+
+			const threadId = crypto.randomUUID();
+			core.enqueueMessage(node.appContext.db, crypto.randomUUID(), threadId);
+			let ran = false;
+			await executor.execute(threadId, async () => {
+				ran = true;
+				return {};
+			});
+			expect(ran).toBe(false);
+			expect(core.hasPending(node.appContext.db, threadId)).toBe(true);
+			await node.stop();
+		}, 60_000);
+
+		it("falls back to hard teardown when the drain timeout elapses", async () => {
+			const node = await boot();
+			const executor = node.__test?.threadExecutor;
+			if (!executor) throw new Error("threadExecutor seam missing");
+			const threadId = crypto.randomUUID();
+			core.enqueueMessage(node.appContext.db, crypto.randomUUID(), threadId);
+			let release: () => void = () => {};
+			const stuck = executor.execute(threadId, async () => {
+				core.claimPending(node.appContext.db, threadId, node.appContext.siteId);
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				return {};
+			});
+
+			const started = Date.now();
+			const outcome = await node.drain({ timeoutMs: 200 });
+			expect(outcome.drained).toBe(false);
+			expect(outcome.remaining.turns).toBe(1);
+			expect(Date.now() - started).toBeLessThan(5_000);
+			await node.stop();
+			release();
+			await stuck.catch(() => undefined);
+		}, 60_000);
+	});
 });

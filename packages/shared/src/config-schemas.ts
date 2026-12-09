@@ -965,6 +965,22 @@ export const memoryConfigSchema = z
 
 export type MemoryConfig = z.infer<typeof memoryConfigSchema>;
 
+/** Default graceful-restart drain bound (#530): two minutes. */
+export const DEFAULT_DRAIN_TIMEOUT_MS = 120_000;
+
+/**
+ * Daemon lifecycle settings. `drain_timeout_ms` bounds how long a graceful
+ * restart (`bound service restart`, upgrade, rollout) waits for in-flight
+ * turns and tasks before tearing the node down anyway. `0` skips the wait.
+ */
+export const serviceConfigSchema = z
+	.object({
+		drain_timeout_ms: durationMsSchema({ min: 0 }).default(DEFAULT_DRAIN_TIMEOUT_MS),
+	})
+	.strict();
+
+export type ServiceConfig = z.infer<typeof serviceConfigSchema>;
+
 // Schema map for programmatic validation
 export const configSchemaMap = {
 	"allowlist.json": allowlistSchema,
@@ -976,6 +992,7 @@ export const configSchemaMap = {
 	"psk.json": pskSchema,
 	"mcp.json": mcpSchema,
 	"memory.json": memoryConfigSchema,
+	"service.json": serviceConfigSchema,
 } as const;
 
 /**
@@ -993,6 +1010,7 @@ export const UNIFIED_CONFIG_SECTIONS = {
 	psk: "psk",
 	mcp: "mcp",
 	memory: "memory",
+	service: "service",
 } as const;
 
 export type UnifiedConfigSection = keyof typeof UNIFIED_CONFIG_SECTIONS;
@@ -1014,6 +1032,7 @@ export const unifiedConfigSchema = z
 		psk: pskSchema.optional(),
 		mcp: mcpSchema.optional(),
 		memory: memoryConfigSchema.optional(),
+		service: serviceConfigSchema.optional(),
 	})
 	.strict();
 

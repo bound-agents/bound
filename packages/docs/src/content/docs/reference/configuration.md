@@ -16,7 +16,7 @@ replicates or belongs to a single request or thread.
 
 | Scope | Meaning | Entries on this page |
 | --- | --- | --- |
-| **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `psk.js` / `psk.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json` |
+| **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `psk.js` / `psk.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json`, `service.js` / `service.json` |
 | **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name), [`routing.model_roles`](#routingmodel_roles), [`routing.default_effort` and `routing.model_efforts`](#routingdefault_effort-and-routingmodel_efforts), [`routing.default_fallback_models`](#routingdefault_fallback_models) |
 | **Per-thread or client-local concept** | Selected or derived for a single thread, turn, or client. | Per-thread backend cache windows and per-call model effort |
 
@@ -60,6 +60,7 @@ All configuration lives in one file, `config.js` or `config.json`, with one top-
 | `psk` | [`psk.js` / `psk.json`](#pskjs--pskjson) | No | Hub-side sync pre-shared keys per spoke (secret) |
 | `mcp` | [`mcp.js` / `mcp.json`](#mcpjs--mcpjson) | No | MCP server connections |
 | `memory` | [`memory.js` / `memory.json`](#memoryjs--memoryjson) | No | Pinned-memory caps |
+| `service` | [`service.js` / `service.json`](#servicejs--servicejson) | No | Daemon restart drain timeout |
 
 Each section's body uses the same fields as its legacy file, documented below. A minimal `config.json`:
 
@@ -101,7 +102,7 @@ So a migration can move one section at a time. `boundctl config consolidate` pri
 
 ## JavaScript alternatives
 
-`config.js` takes precedence over `config.json`. Each legacy file likewise has a JavaScript form (`allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `psk.js`, `mcp.js`, `memory.js`) that wins over its JSON twin. Bound never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
+`config.js` takes precedence over `config.json`. Each legacy file likewise has a JavaScript form (`allowlist.js`, `model_backends.js`, `network.js`, `platforms.js`, `sync.js`, `keyring.js`, `psk.js`, `mcp.js`, `memory.js`, `service.js`) that wins over its JSON twin. Bound never falls back to JSON after a selected JavaScript file fails to evaluate or validate. This keeps a broken override visible and makes startup/reload transactional: the previous loaded configuration remains active on a hot reload.
 
 A JavaScript file is an ESM-like module that `export default`s one object. Comments and helper declarations (for example a shared pricing function assigned to a `const`) may precede the export. Bound evaluates it in a bounded QuickJS runtime, expands `${NAME}` and `${NAME:-default}` in the resulting string values, then applies the same strict Zod schema as JSON. Expansion runs on evaluated values rather than source text, so template literals such as `` `test-${id}` `` evaluate as ordinary JavaScript; write an env reference as a plain quoted string (`"${API_KEY}"`). JavaScript serves as configuration within a constrained surface: only `price(turn)` callbacks may be functions, at `models.backends[].price` and `models.backends[].model_overrides[*].price` in `config.js`, or the same positions in a legacy `model_backends.js`. A function anywhere else is rejected; all other config values must be data.
 
@@ -512,6 +513,14 @@ Pinned-memory caps for context management. When this file is absent, the default
 |-------|------|---------|---------|
 | `pinned_count_cap` | int ≥ 1 | `10` | Max number of pinned memory entries. |
 | `pinned_size_cap` | int ≥ 1 | `2000` | Max characters per pinned entry. |
+
+## `service.js` / `service.json`
+
+Daemon lifecycle settings. When this file is absent, the defaults below apply.
+
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `drain_timeout_ms` | [duration](#duration-fields) ≥ 0 | `120000` (`"PT2M"`) | How long a graceful restart (`bound service restart`, `bound service upgrade`, staged rollouts) waits for running turns and tasks to finish before stopping anyway. `0` stops at once. See [Run Bound as a service](/bound/operations/run-as-service/#graceful-restarts-drain-in-flight-work). |
 
 ---
 

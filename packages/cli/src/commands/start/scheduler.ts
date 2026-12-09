@@ -21,7 +21,7 @@ import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./pl
 import { createRemotePlatformRequest } from "./server.js";
 
 export interface SchedulerResult {
-	schedulerHandle: { stop: () => void } | null;
+	schedulerHandle: ReturnType<Scheduler["start"]> | null;
 	/**
 	 * The unified connector tool built for this node, or null when no platform
 	 * MCP registry was supplied. Exposed so callers (and tests) can reach the
@@ -75,7 +75,7 @@ export function initScheduler(
 	}
 
 	appContext.logger.info("Starting scheduler...");
-	let schedulerHandle: { stop: () => void } | null = null;
+	let schedulerHandle: SchedulerResult["schedulerHandle"] = null;
 	let connectorTool: PlatformRegisteredTool | null = null;
 	let resolvers: SchedulerResult["resolvers"] = null;
 	try {

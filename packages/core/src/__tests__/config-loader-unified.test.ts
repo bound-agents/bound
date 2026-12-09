@@ -60,6 +60,7 @@ describe("unified config.{js,json}", () => {
 			"psk",
 			"mcp",
 			"memory",
+			"service",
 		]);
 		expect(unifiedConfigSchema.safeParse({ allowlist, models, psk: { peers: {} } }).success).toBe(
 			true,

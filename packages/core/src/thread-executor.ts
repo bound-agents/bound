@@ -31,6 +31,8 @@ class ExecutorTimeoutError extends Error {
 export class ThreadExecutor {
 	private activeLocks = new Set<string>();
 	private readonly runTimeoutMs: number;
+	private draining = false;
+	private readonly idleWaiters = new Set<() => void>();
 
 	constructor(
 		private db: Database,
@@ -48,6 +50,43 @@ export class ThreadExecutor {
 		return this.activeLocks.has(threadId);
 	}
 
+	/** True once {@link beginDrain} has been called. */
+	get isDraining(): boolean {
+		return this.draining;
+	}
+
+	/**
+	 * Enter drain mode for a graceful restart (#530). New `execute` calls return
+	 * at once without claiming, in-flight runs stop yielding to newly queued
+	 * entries so the current turn finishes its reply, and no thread starts a
+	 * follow-up run. Queued entries stay durable for the next process. One-way:
+	 * a drained executor is torn down, never resumed.
+	 */
+	beginDrain(): void {
+		this.draining = true;
+	}
+
+	/**
+	 * Resolve true once no thread holds the executor lock, or false when
+	 * `timeoutMs` elapses first.
+	 */
+	waitForIdle(timeoutMs: number): Promise<boolean> {
+		if (this.activeLocks.size === 0) return Promise.resolve(true);
+		return new Promise<boolean>((resolve) => {
+			const waiter = () => {
+				if (this.activeLocks.size > 0) return;
+				clearTimeout(timer);
+				this.idleWaiters.delete(waiter);
+				resolve(true);
+			};
+			const timer = setTimeout(() => {
+				this.idleWaiters.delete(waiter);
+				resolve(false);
+			}, timeoutMs);
+			this.idleWaiters.add(waiter);
+		});
+	}
+
 	/**
 	 * Execute the drain loop for a thread. If the thread is already locked,
 	 * returns immediately (the active loop will pick up new messages).
@@ -62,11 +101,13 @@ export class ThreadExecutor {
 		onTimeout?: (error: Error) => boolean | undefined,
 	): Promise<boolean> {
 		if (this.activeLocks.has(threadId)) return false;
+		// Draining: leave the entries pending for the respawned daemon.
+		if (this.draining) return false;
 		this.activeLocks.add(threadId);
 
 		try {
 			while (true) {
-				const shouldYield = () => hasPending(this.db, threadId);
+				const shouldYield = () => !this.draining && hasPending(this.db, threadId);
 				const abortController = new AbortController();
 				const runPromise = Promise.resolve().then(() => runFn(shouldYield, abortController.signal));
 				let retryAfterTimeout = true;
@@ -88,11 +129,12 @@ export class ThreadExecutor {
 
 					if (result.yielded) {
 						resetProcessingDurableDispatchForThread(this.db, threadId);
+						if (this.draining) break;
 						continue;
 					}
 
 					if (onComplete) await onComplete(result);
-					if (!hasPending(this.db, threadId)) break;
+					if (this.draining || !hasPending(this.db, threadId)) break;
 				} catch (error) {
 					// A timeout only requests cancellation. Keep the executor lock until
 					// the callback settles so a late callback cannot overlap a replacement
@@ -110,10 +152,13 @@ export class ThreadExecutor {
 			}
 		} finally {
 			this.activeLocks.delete(threadId);
+			for (const waiter of [...this.idleWaiters]) waiter();
 		}
 
 		// Check if entries accumulated during the run that weren't drained.
-		// Caller should re-trigger dispatch if true.
+		// Caller should re-trigger dispatch if true. A draining executor never
+		// re-triggers: the entries wait for the next process.
+		if (this.draining) return false;
 		return hasPending(this.db, threadId);
 	}
 

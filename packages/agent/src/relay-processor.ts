@@ -370,6 +370,8 @@ export class RelayProcessor {
 	private idempotencyCache = new Map<string, IdempotencyCacheEntry>();
 	private pendingCancels = new Set<string>();
 	private activeInferenceStreams = new Map<string, AbortController>();
+	/** Graceful-restart drain (#530): skip claiming peer-addressed rows. */
+	private remoteClaimsPaused = false;
 	private readonly completedInferenceParts = new Set<string>();
 	// The durable lane records the claim token of the part
 	// row it is currently dispatching here, keyed by durable-work id, so
@@ -575,6 +577,26 @@ export class RelayProcessor {
 		this.credentialMutateConsumer = consumer;
 	}
 
+	/**
+	 * Graceful-restart drain (#530): stop claiming new peer-addressed requests.
+	 * Requests already running finish; LOCAL_WORK_TARGET loopback rows and
+	 * `cancel` rows are still served. One-way: a paused processor is only
+	 * ever stopped.
+	 */
+	pauseRemoteClaims(): void {
+		this.remoteClaimsPaused = true;
+	}
+
+	/** True once {@link pauseRemoteClaims} has been called. */
+	get isRemoteClaimsPaused(): boolean {
+		return this.remoteClaimsPaused;
+	}
+
+	/** Inference streams this host is serving for a requester right now. */
+	get activeInferenceCount(): number {
+		return this.activeInferenceStreams.size;
+	}
+
 	start(
 		pollIntervalMs: number = DEFAULT_POLL_INTERVAL_MS,
 		scheduler?: SchedulerLike,
@@ -721,8 +743,13 @@ export class RelayProcessor {
 			// mcp_auth_handoff for a self-owned challenge is the latter; claiming only
 			// `this.siteId` would strand it `pending` forever. Try the site id first, then
 			// the sentinel, so both land in the same per-kind dispatch below.
+			// Draining for a restart (#530): a peer-addressed request stays pending for
+			// the respawned daemon; `cancel` still lands so a peer can stop a stream
+			// this host is serving, and loopback rows keep flowing because this host's
+			// own in-flight turns depend on them to finish.
+			const holdRemote = this.remoteClaimsPaused && registration.kind !== "cancel";
 			const claimed =
-				claimLocalDurableWork(this.db, this.siteId, registration.kind) ??
+				(holdRemote ? null : claimLocalDurableWork(this.db, this.siteId, registration.kind)) ??
 				(this.siteId === LOCAL_WORK_TARGET
 					? null
 					: claimLocalDurableWork(this.db, LOCAL_WORK_TARGET, registration.kind));

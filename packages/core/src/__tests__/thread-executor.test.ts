@@ -410,3 +410,76 @@ describe("ThreadExecutor", () => {
 		});
 	});
 });
+
+describe("ThreadExecutor drain mode (#530)", () => {
+	it("refuses new threads while draining and leaves their work pending", async () => {
+		const threadId = randomUUID();
+		enqueueMessage(db, randomUUID(), threadId);
+		executor.beginDrain();
+		expect(executor.isDraining).toBe(true);
+
+		let ran = false;
+		const retrigger = await executor.execute(threadId, async () => {
+			ran = true;
+			return {};
+		});
+
+		expect(ran).toBe(false);
+		expect(retrigger).toBe(false);
+		expect(executor.isActive(threadId)).toBe(false);
+		// The durable entry survives for the respawned daemon to dispatch.
+		expect(claimPending(db, threadId, siteId)).toHaveLength(1);
+	});
+
+	it("lets an in-flight run finish its turn without yielding, then stops draining the thread", async () => {
+		const threadId = randomUUID();
+		enqueueMessage(db, randomUUID(), threadId);
+
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let runs = 0;
+		let yieldSeen: boolean | null = null;
+		const execution = executor.execute(threadId, async (shouldYield) => {
+			runs++;
+			drainOnce(threadId);
+			await gate;
+			yieldSeen = shouldYield();
+			return {};
+		});
+
+		// A new message lands mid-turn, then a restart starts draining.
+		await Promise.resolve();
+		enqueueMessage(db, randomUUID(), threadId);
+		executor.beginDrain();
+		const idle = executor.waitForIdle(5_000);
+		release();
+
+		const retrigger = await execution;
+		expect(await idle).toBe(true);
+		expect(runs).toBe(1);
+		expect(yieldSeen).toBe(false);
+		expect(retrigger).toBe(false);
+		expect(claimPending(db, threadId, siteId)).toHaveLength(1);
+	});
+
+	it("waitForIdle resolves false when a run outlives the timeout", async () => {
+		const threadId = randomUUID();
+		enqueueMessage(db, randomUUID(), threadId);
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const execution = executor.execute(threadId, async () => {
+			drainOnce(threadId);
+			await gate;
+			return {};
+		});
+		executor.beginDrain();
+		expect(await executor.waitForIdle(20)).toBe(false);
+		release();
+		await execution;
+		expect(await executor.waitForIdle(20)).toBe(true);
+	});
+});

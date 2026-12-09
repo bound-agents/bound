@@ -101,6 +101,30 @@ on Windows. On Windows, `stop` and `uninstall` require an elevated Administrator
 works without elevation. `bound service uninstall` keeps `service.env` unless `--purge-env` is
 passed, and on Linux it never disables lingering because other user services may depend on it.
 
+### Graceful restarts drain in-flight work
+
+`bound service restart`, `bound service upgrade`, and staged rollouts restart the daemon without
+cutting off a reply in progress:
+
+1. The daemon stops taking new work. Scheduled tasks are not claimed, new chat turns are not
+   started, and requests from other hosts are held. Messages that arrive in this window are kept and
+   answered by the new daemon.
+2. Turns, scheduled tasks, and model requests served for other hosts that are already running
+   finish, including their final replies.
+3. Once nothing is running, or the drain timeout elapses, the daemon stops and exits with the
+   restart code, and the supervisor starts the new binary.
+
+The drain timeout defaults to two minutes. Set it with `service.drain_timeout_ms` in your config
+file (for example `"PT5M"`, or `0` to stop at once); see the
+[Configuration Reference](/bound/reference/configuration/#servicejs--servicejson). Sending a second
+restart request, or a stop, during the drain stops the daemon at once. `bound service stop` never
+drains.
+
+An agent can restart the daemon it is running on from inside a turn: run
+`bound service restart --no-wait`, then finish the reply. The daemon restarts as soon as that turn
+ends. Without `--no-wait`, the command waits for a respawn that cannot start until its own turn
+ends, and it reports a timeout.
+
 ## Upgrade to a new release
 
 Run `bound service upgrade` with the installed `bound` binary while the service is running:
