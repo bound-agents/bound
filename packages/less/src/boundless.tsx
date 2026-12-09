@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeSync } from "node:fs";
 import { hostname as getHostname, homedir } from "node:os";
 import { join } from "node:path";
 import { BoundClient } from "@bound/client";
@@ -35,6 +35,7 @@ import { ElicitationQueue } from "./mcp/elicitation";
 import { McpServerManager } from "./mcp/manager";
 import { defaultLessMcpAuthPath } from "./mcp/oauth";
 import { performAttach } from "./session/attach";
+import { reexecBoundless } from "./session/reexec-handoff";
 import { buildReexecArgv, ReexecSession } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
@@ -703,15 +704,17 @@ async function main(): Promise<void> {
 		terminalTitle.restore();
 		const reexecThreadId = session.reexecThreadId;
 		if (reexecThreadId !== null) {
-			const argv = buildReexecArgv(
-				process.execPath,
-				Bun.main,
-				process.argv.slice(2),
-				reexecThreadId,
+			// Synchronous write: a successful exec replaces this image before any
+			// buffered stderr would flush.
+			writeSync(2, "Daemon upgraded; restarting boundless on the same thread.\n");
+			const args = process.argv.slice(2);
+			process.exit(
+				await reexecBoundless({
+					threadId: reexecThreadId,
+					buildArgv: (next) => buildReexecArgv(process.execPath, Bun.main, args, next),
+					env: process.env,
+				}),
 			);
-			process.stderr.write("Daemon upgraded; restarting boundless on the same thread.\n");
-			const child = Bun.spawn({ cmd: argv, stdio: ["inherit", "inherit", "inherit"] });
-			process.exit(await child.exited);
 		}
 	} catch (error) {
 		terminalTitle.restore();

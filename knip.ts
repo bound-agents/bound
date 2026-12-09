@@ -24,7 +24,8 @@ const config: KnipConfig = {
 			project: ["src/**/*.ts"],
 		},
 		"packages/less": {
-			entry: ["src/boundless.tsx"],
+			// Fixtures are spawned by path from the exec-in-place tests, not imported.
+			entry: ["src/boundless.tsx", "src/**/__tests__/fixtures/*.ts"],
 			project: ["src/**/*.{ts,tsx}"],
 			// Windows system binaries the lowbox tests spawn to inspect ACLs and PATH resolution.
 			ignoreBinaries: ["icacls", "icacls.exe", "where"],
