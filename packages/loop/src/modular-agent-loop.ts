@@ -270,6 +270,14 @@ export abstract class ModularAgentLoop {
 	protected errorNudgeInjected = false;
 	protected consecutiveRoutingErrorSignature = 0;
 	protected lastRoutingErrorSignature: string | null = null;
+	/**
+	 * True once the current model call forwarded any chunk downstream
+	 * (onStreamChunk). Reset at the start of each callModel. After that point
+	 * no retry of any kind — silence, same-route transient, or route failover —
+	 * may re-issue the call: the caller already saw output, so a second stream
+	 * would replay it. Terminal handling salvages the partial instead.
+	 */
+	protected modelCallDeliveredOutput = false;
 
 	protected readonly guardThresholds: LoopGuardThresholds;
 
@@ -841,6 +849,7 @@ export abstract class ModularAgentLoop {
 	protected async callModel(frame: PreparedLoopFrame, _turn: number): Promise<StreamChunk[]> {
 		const chunks: StreamChunk[] = [];
 		let attempt = 0;
+		this.modelCallDeliveredOutput = false;
 		for (;;) {
 			const requestSpan = trace.getTracer("bound.loop").startSpan(
 				"llm.request",
@@ -882,6 +891,7 @@ export abstract class ModularAgentLoop {
 						continue;
 					}
 					await this.afterModelStreamChunk(chunk, chunks, frame, _turn, attempt);
+					this.modelCallDeliveredOutput = true;
 					this.loopConfig.onStreamChunk?.(chunk);
 					chunks.push(chunk);
 				}
@@ -912,7 +922,10 @@ export abstract class ModularAgentLoop {
 				requestSpan.setStatus({ code: SpanStatusCode.ERROR, message: "provider stream failed" });
 				requestSpan.end();
 				await this.afterModelStreamError(error, chunks, frame, _turn, attempt);
-				if (await this.shouldRetryModelStreamError(error, chunks, frame, _turn, attempt)) {
+				if (
+					!this.modelCallDeliveredOutput &&
+					(await this.shouldRetryModelStreamError(error, chunks, frame, _turn, attempt))
+				) {
 					attempt++;
 					chunks.length = 0;
 					continue;
@@ -995,6 +1008,12 @@ export abstract class ModularAgentLoop {
 	 * A model refusal is not a route failure and never reaches the hook.
 	 * Everything unrecovered is terminal via onModelErrorTerminal.
 	 *
+	 * Once the failed call delivered output downstream, nothing is retried: a
+	 * same-route retry and a failover alike would replay that output. The error
+	 * goes straight to terminal handling. A host can also decline the same-route
+	 * transient retry for a failure that already exhausted the route
+	 * (shouldRetrySameRoute), sending it to onRouteFailure immediately.
+	 *
 	 * Returning { action: "continue" } means "I did not handle this" — the base
 	 * turn loop then rethrows the original error so it surfaces as a turn failure.
 	 */
@@ -1004,9 +1023,16 @@ export abstract class ModularAgentLoop {
 		chunks: StreamChunk[],
 		_turn: number,
 	): Promise<LoopTurnDecision> {
+		if (this.modelCallDeliveredOutput) {
+			return this.onModelErrorTerminal(error, chunks, frame);
+		}
 		const maxTransientRetries =
 			this.loopOptions.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES;
-		if (isTransientLLMError(error) && this.transportRetries < maxTransientRetries) {
+		if (
+			isTransientLLMError(error) &&
+			this.transportRetries < maxTransientRetries &&
+			this.shouldRetrySameRoute(error, frame)
+		) {
 			this.transportRetries++;
 			const statusCode = getLlmStatusCode(error);
 			const isServerFault = statusCode !== undefined && statusCode >= 500;
@@ -1040,6 +1066,17 @@ export abstract class ModularAgentLoop {
 		}
 
 		return this.onModelErrorTerminal(error, chunks, frame);
+	}
+
+	/**
+	 * Whether a transient failure should be retried on the SAME route before
+	 * route failover. Default true (a blip keeps its prompt cache). A host returns
+	 * false when the failure already spent the route's own wait — e.g. a relay
+	 * whose every dispatched host timed out — so retrying it only repeats the
+	 * same deadline.
+	 */
+	protected shouldRetrySameRoute(_error: unknown, _frame: PreparedLoopFrame): boolean {
+		return true;
 	}
 
 	/**

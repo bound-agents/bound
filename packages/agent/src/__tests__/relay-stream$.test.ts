@@ -4,7 +4,7 @@ import { applySchema, insertDurableWork } from "@bound/core";
 import type { StreamChunk } from "@bound/llm";
 import { setTraceExporter, TypedEventEmitter } from "@bound/shared";
 import { lastValueFrom, Subject, tap } from "rxjs";
-import { createRelayStream$ } from "../relay-stream$";
+import { createRelayStream$, getRelayAttemptInfo } from "../relay-stream$";
 
 const mockLogger = {
 	info: () => {},
@@ -983,6 +983,90 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 		// The provider error ends the turn on host 0; host 1 is never contacted.
 		expect(result.error?.message).toBe("rate limited");
 		expect(result.inferenceRows).toBe(1);
+	});
+
+	it("attaches the delivered flag and attempted route keys to a post-output error", async () => {
+		const result = await runFailover(
+			{ error: "executor shutting down", retriable: true },
+			{ chunkBeforeError: true },
+		);
+		const info = getRelayAttemptInfo(result.error);
+		expect(info?.delivered).toBe(true);
+		// Only host 0 was dispatched to; host 1 stays untried.
+		expect(info?.attemptedRouteKeys).toEqual(["site:spoke-1"]);
+	});
+
+	it("records every host consumed by an all-hosts first-token timeout, pre-output", async () => {
+		({ db } = createTestDb());
+		const stream$ = createRelayStream$(
+			{ db, eventBus: new TypedEventEmitter(), siteId: "hub", logger: mockLogger },
+			payloadFixture as any,
+			[
+				{ ...eligibleHostFixture("spoke-1", "spoke-1.local"), routeId: "spoke-1:p:m" },
+				eligibleHostFixture("spoke-2", "spoke-2.local"),
+			] as any,
+			new Subject<void>(),
+			undefined,
+			{ perHostTimeoutMs: 1000, firstTokenTimeoutMs: 60, pollIntervalMs: 20 },
+		);
+		let error: unknown = null;
+		await lastValueFrom(stream$, { defaultValue: undefined }).catch((err) => {
+			error = err;
+		});
+		expect((error as Error).message).toContain("all 2 eligible host(s) timed out");
+		expect(getRelayAttemptInfo(error)).toEqual({
+			attemptedRouteKeys: ["spoke-1:p:m", "site:spoke-2"],
+			delivered: false,
+			exhausted: true,
+		});
+	});
+
+	it("does not advance to another host when a host times out after delivering output", async () => {
+		({ db } = createTestDb());
+		const eventBus = new TypedEventEmitter();
+		const chunks: StreamChunk[] = [];
+		const stream$ = createRelayStream$(
+			{ db, eventBus, siteId: "hub", logger: mockLogger },
+			payloadFixture as any,
+			[
+				eligibleHostFixture("spoke-1", "spoke-1.local"),
+				eligibleHostFixture("spoke-2", "spoke-2.local"),
+			] as any,
+			new Subject<void>(),
+			undefined,
+			{ perHostTimeoutMs: 150, firstTokenTimeoutMs: 5000, pollIntervalMs: 20 },
+		);
+		let error: unknown = null;
+		const done = lastValueFrom(stream$.pipe(tap((chunk) => chunks.push(chunk))), {
+			defaultValue: undefined,
+		}).catch((err) => {
+			error = err;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const firstStreamId = getStreamIdFromOutbox(db);
+		insertRelayInboxEntry(db, {
+			id: "first-chunk",
+			sourceSiteId: "spoke-1",
+			kind: "stream_chunk",
+			streamId: firstStreamId,
+			payload: JSON.stringify({ seq: 0, chunks: [{ type: "text", content: "partial" }] }),
+		});
+		eventBus.emit("relay:inbox", { stream_id: firstStreamId, kind: "stream_chunk" as const });
+		// spoke-1 then goes silent past the per-chunk inactivity deadline.
+		await done;
+		const inferenceRows = (
+			db.prepare("SELECT COUNT(*) as cnt FROM durable_work WHERE kind = 'inference'").get() as {
+				cnt: number;
+			}
+		).cnt;
+		expect(chunks).toEqual([{ type: "text", content: "partial" }]);
+		expect(inferenceRows).toBe(1);
+		expect((error as Error).message).toContain("after streaming output");
+		expect(getRelayAttemptInfo(error)).toEqual({
+			attemptedRouteKeys: ["site:spoke-1"],
+			delivered: true,
+			exhausted: false,
+		});
 	});
 });
 

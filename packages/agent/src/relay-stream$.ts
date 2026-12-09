@@ -194,6 +194,41 @@ function isRelayHostFailoverError(err: unknown): boolean {
 	return err instanceof Error && hostFailoverErrors.has(err);
 }
 
+/**
+ * What a failed relay stream attempted before its terminal error: the route key
+ * of every host it dispatched to (in order), and whether ANY host delivered a
+ * model chunk downstream first. The loop host uses this to exclude exactly the
+ * routes this attempt consumed from its per-turn failover walk, and to refuse a
+ * cross-route replay once output reached the caller.
+ */
+export interface RelayAttemptInfo {
+	attemptedRouteKeys: string[];
+	delivered: boolean;
+	/**
+	 * True when the terminal error is the all-hosts-timed-out exhaustion: every
+	 * dispatched host already spent its own deadline, so retrying the same
+	 * candidate list only repeats them.
+	 */
+	exhausted: boolean;
+}
+
+const exhaustionErrors = new WeakSet<object>();
+
+const relayAttemptInfo = new WeakMap<object, RelayAttemptInfo>();
+
+/** The attempt record attached to a relay stream's terminal error, if any. */
+export function getRelayAttemptInfo(err: unknown): RelayAttemptInfo | undefined {
+	return typeof err === "object" && err !== null ? relayAttemptInfo.get(err) : undefined;
+}
+
+/**
+ * Stable per-turn key for a remote candidate: its advertised RouteId, else a
+ * site-scoped placeholder so an unadvertised host still counts as attempted.
+ */
+export function relayHostRouteKey(host: Pick<EligibleHost, "routeId" | "site_id">): string {
+	return host.routeId ?? `site:${host.site_id}`;
+}
+
 /** Re-export a claimed trace_data payload; unparseable payloads are retired unexported. */
 function reExportTracePayload(deps: RelayStreamDeps, payload: string, kind: string): void {
 	const spanResult = parseJsonUntyped(payload, kind);
@@ -664,18 +699,32 @@ export function createRelayStream$(
 	// other error propagates untouched (#494). A host-scoped error on the LAST
 	// host surfaces as itself rather than as a timeout. The seed is the
 	// all-hosts-timed-out error, so an empty host list fails immediately.
-	const exhausted$ = throwError(
-		() =>
-			new Error(`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`),
-	);
+	const exhausted$ = throwError(() => {
+		const err = new Error(
+			`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`,
+		);
+		exhaustionErrors.add(err);
+		return err;
+	});
+	const attemptedRouteKeys: string[] = [];
+	let anyDelivered = false;
 	const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
 		(next$, host, hostIndex) =>
 			defer(() => {
 				const attempt = { delivered: false };
+				attemptedRouteKeys.push(relayHostRouteKey(host));
 				return attemptHost(host, attempt).pipe(
 					catchError((err) => {
+						if (attempt.delivered) anyDelivered = true;
 						const nextHostAvailable = hostIndex + 1 < eligibleHosts.length;
 						if (err instanceof TimeoutError) {
+							if (attempt.delivered) {
+								// The host stalled after its output reached the caller:
+								// another host would replay it. End the stream here.
+								throw new Error(
+									`Remote inference stalled on host ${host.host_name} after streaming output (timed out)`,
+								);
+							}
 							deps.logger.warn("RELAY_STREAM: timeout, failing over", {
 								host: host.host_name,
 								nextHostAvailable,
@@ -699,6 +748,20 @@ export function createRelayStream$(
 
 	// Abort on the OUTER chain: it tears down the live host attempt (whose
 	// finalize sends the cancel) and completes the whole stream, so an abort can
-	// never look like host completion and advance to the next host.
-	return failover$.pipe(takeUntil(aborted$));
+	// never look like host completion and advance to the next host. A terminal
+	// error carries the attempt record (getRelayAttemptInfo) so the loop host can
+	// exclude exactly these routes and never replay after delivered output.
+	return failover$.pipe(
+		catchError((err: unknown) => {
+			if (typeof err === "object" && err !== null) {
+				relayAttemptInfo.set(err, {
+					attemptedRouteKeys: [...attemptedRouteKeys],
+					delivered: anyDelivered,
+					exhausted: exhaustionErrors.has(err),
+				});
+			}
+			return throwError(() => err);
+		}),
+		takeUntil(aborted$),
+	);
 }

@@ -391,6 +391,24 @@ export interface ResolveModelPrefs {
 	 * `routing.default_effort`, then the static backend config.
 	 */
 	effort?: EffortRequest;
+	/**
+	 * RouteIds this caller already consumed in the current turn's failover walk
+	 * (§7.1). They are removed from EVERY selection path — sticky reuse, local
+	 * siblings, the local short-circuit, and the remote candidate list — exactly
+	 * as an operator drain would, so a ranked walk visits each route at most once
+	 * and stickiness can never reselect a route that just failed. Operator drain
+	 * reporting in unavailable-route errors is unaffected.
+	 */
+	excludeRouteIds?: ReadonlySet<string>;
+	/**
+	 * Restrict every selection path to routes serving the requested logical
+	 * model (§7.1). A route-failure walk sets this: failover never crosses to a
+	 * different model, so the capability-substitution path that would reroute a
+	 * capability-gated local backend to another model's backend is closed. A
+	 * capability mismatch then resolves to an error and the walk ends. Ordinary
+	 * initial resolution leaves it unset and keeps capability substitution.
+	 */
+	sameLogicalModelOnly?: boolean;
 }
 
 /**
@@ -458,13 +476,15 @@ function resolveModelRoute(
 
 	// Routing preferences are keyed by the logical model, even when the hint
 	// names a registered local backend literally.
-	const routeOrder = loadRouteOrder(
-		db,
-		modelRouter.tryGetBackend(effectiveModelId)
-			? modelRouter.getLogicalModel(effectiveModelId)
-			: effectiveModelId,
-	);
-	const drainedRouteIds = loadDrainedRouteIds(db);
+	const requestedLogical = modelRouter.tryGetBackend(effectiveModelId)
+		? modelRouter.getLogicalModel(effectiveModelId)
+		: effectiveModelId;
+	const routeOrder = loadRouteOrder(db, requestedLogical);
+	const operatorDrainedRouteIds = loadDrainedRouteIds(db);
+	// Per-turn failover exclusions block selection exactly like a drain.
+	const drainedRouteIds: ReadonlySet<string> = prefs?.excludeRouteIds?.size
+		? new Set([...operatorDrainedRouteIds, ...prefs.excludeRouteIds])
+		: operatorDrainedRouteIds;
 	const rank = (id: string | null | undefined) => {
 		const index = id == null ? -1 : (routeOrder?.indexOf(id) ?? -1);
 		return index < 0 ? Number.POSITIVE_INFINITY : index;
@@ -641,6 +661,12 @@ function resolveModelRoute(
 				// Preserve capability substitution, but never dispatch on a drained or
 				// half-open route through this path (it does not claim trials).
 				for (const { id: altId } of modelRouter.listEligible(requirements)) {
+					// A route-failure walk never substitutes another logical model.
+					if (
+						prefs?.sameLogicalModelOnly === true &&
+						modelRouter.getLogicalModel(altId) !== requestedLogical
+					)
+						continue;
 					const altRouteId = modelRouter.getRouteId(altId);
 					if (
 						(altRouteId && drainedRouteIds.has(altRouteId)) ||
@@ -692,7 +718,14 @@ function resolveModelRoute(
 				const ranked = remote.ok
 					? buildRankedRemoteResolution(remote.hosts, effectiveModelId)
 					: null;
-				if (ranked && rank(ranked.hosts[0]?.routeId) < rank(localRouteId)) return ranked;
+				if (ranked && rank(ranked.hosts[0]?.routeId) < rank(localRouteId)) {
+					// Hand the relay only the remote run that outranks this local route.
+					// Remote routes ranked below it stay for a later failover step, so a
+					// walk over remote A → local → remote B reaches local before B.
+					const localRank = rank(localRouteId);
+					const ahead = ranked.hosts.filter((host) => rank(host.routeId) < localRank);
+					return ahead.length === ranked.hosts.length ? ranked : { ...ranked, hosts: ahead };
+				}
 			}
 			if (
 				prefs?.claimTrial === true &&
@@ -768,9 +801,18 @@ function resolveModelRoute(
 	// advertises the model means the model may return when the host reconnects.
 	const knownInCluster = isModelRegisteredInCluster(effectiveModelId, modelRouter, db);
 	if (knownInCluster) {
-		const routes = describeUnavailableLocalRoutes(effectiveModelId, modelRouter, drainedRouteIds);
+		const routes = describeUnavailableLocalRoutes(
+			effectiveModelId,
+			modelRouter,
+			operatorDrainedRouteIds,
+		);
 		routes.states.push(
-			...describeUnavailableRemoteRoutes(effectiveModelId, db, localSiteId, drainedRouteIds),
+			...describeUnavailableRemoteRoutes(
+				effectiveModelId,
+				db,
+				localSiteId,
+				operatorDrainedRouteIds,
+			),
 		);
 		// Named route states say why; the generic remote error is the fallback only
 		// when no route condition could be named.

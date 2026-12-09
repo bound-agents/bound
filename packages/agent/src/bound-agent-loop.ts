@@ -125,7 +125,7 @@ import {
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { createRelayBackend } from "./relay-backend";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
-import { createRelayStream$ } from "./relay-stream$";
+import { createRelayStream$, getRelayAttemptInfo, relayHostRouteKey } from "./relay-stream$";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
@@ -677,6 +677,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					"Ranked resolution served the requested model instead.",
 				);
 			},
+			// A rebuilt/re-resolved call inside an active failover chain never lands
+			// on a route the chain already consumed (sticky included).
+			...(this.failedRouteIds.size > 0 ? { excludeRouteIds: new Set(this.failedRouteIds) } : {}),
 		} as const;
 		this.lastModelResolution = resolveModel(
 			hintedModel,
@@ -1171,70 +1174,117 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// (isRouteFailure); guard anyway so no override path can fail it over.
 		if (classifyRouteError(error) === "payload_too_large") return null;
 		const resolution = this.lastModelResolution;
-		if (resolution?.kind === "remote") {
-			// A remote attempt is the end of this loop's failover chain (the relay
-			// already walked the remote candidate hosts), but it still belongs in the
-			// chain: local route A failing over to a remote route that also fails
-			// must surface both causes, not only the remote one.
-			this.routeFailureChain.push({
-				routeId: this.currentRouteLabel() ?? resolution.modelId,
-				error: formatError(error),
-			});
-			this.routeFailureRecordedFor = error;
-			return null;
-		}
-		const backendId = resolution?.kind === "local" ? resolution.modelId : null;
-		if (!backendId) {
-			return null;
-		}
+		if (!resolution || resolution.kind === "error") return null;
+		// Every failed attempt belongs in the chain so the terminal error names
+		// each route's cause (local A → remote B → local C), not only the last.
 		this.routeFailureChain.push({
-			routeId: this.currentRouteLabel() ?? backendId,
+			routeId: this.currentRouteLabel() ?? resolution.modelId,
 			error: formatError(error),
 		});
 		this.routeFailureRecordedFor = error;
-		this.failedOverBackends.add(backendId);
-		// Record the failure against route health with the classified kind so the
-		// backoff schedule (and R-RT13 advisory handling) react to the real error.
-		// A supplied Retry-After / usage-limit reset is honored for rate limits.
-		const backedOff = await this.recordRouteFailure(backendId, error);
-		if (!backedOff) {
-			// An auth refresh rotated the credentials and left the route healthy:
-			// retry the same route once with the new token. The refresh is
-			// single-shot per backend, so a second 401 backs off and fails over.
-			this.failedOverBackends.delete(backendId);
-			this.transportRetries = 0;
-			return { action: "retry" };
+
+		let from: string;
+		if (resolution.kind === "remote") {
+			// The relay walked its remote candidates in rank order. Exclude exactly
+			// the routes it dispatched to (every candidate when it attached no
+			// record); untried remote routes and local routes stay in the walk.
+			const attempt = getRelayAttemptInfo(error);
+			const consumed = attempt?.attemptedRouteKeys ?? resolution.hosts.map(relayHostRouteKey);
+			for (const key of consumed) this.failedRouteIds.add(key);
+			if (attempt?.delivered || this.modelCallDeliveredOutput) {
+				this.ctx.logger.warn("[agent-loop] Route failure after model output; not failing over", {
+					from: consumed,
+					errorKind: classifyRouteError(error),
+				});
+				return null;
+			}
+			from = consumed.join(",") || resolution.modelId;
+		} else {
+			const backendId = resolution.modelId;
+			const routeId = this.modelRouter.getRouteId(backendId);
+			this.failedOverBackends.add(backendId);
+			if (routeId) this.failedRouteIds.add(routeId);
+			// Record the failure against route health with the classified kind so the
+			// backoff schedule (and R-RT13 advisory handling) react to the real error.
+			// A supplied Retry-After / usage-limit reset is honored for rate limits.
+			const backedOff = await this.recordRouteFailure(backendId, error);
+			if (this.modelCallDeliveredOutput) {
+				// Output already reached the caller: another route would replay it.
+				this.ctx.logger.warn("[agent-loop] Route failure after model output; not failing over", {
+					from: backendId,
+					errorKind: classifyRouteError(error),
+				});
+				return null;
+			}
+			if (!backedOff) {
+				// An auth refresh rotated the credentials and left the route healthy:
+				// retry the same route once with the new token. The refresh is
+				// single-shot per backend, so a second 401 backs off and fails over.
+				this.failedOverBackends.delete(backendId);
+				if (routeId) this.failedRouteIds.delete(routeId);
+				this.transportRetries = 0;
+				return { action: "retry" };
+			}
+			from = backendId;
 		}
-		// Re-resolve the SAME logical model: the unified candidate pool (§5.1) now
-		// excludes the cooled route and returns the next ranked route for this
-		// model (another local route or a remote host). When a refusal walk or
-		// active substitution is serving a substitute model, fail over among that
-		// substitute's routes — never bounce back to the refused original.
+
+		// Re-resolve the SAME logical model over the unified ranked pool (§5.1)
+		// minus every route this chain consumed: the next candidate may be another
+		// local route or a remote host, whichever ranks next. When a refusal walk
+		// or active substitution is serving a substitute model, fail over among
+		// that substitute's routes — never bounce back to the refused original.
 		const failoverHint =
 			this.refusalWalk !== null || this.activeSubstitutedFrom !== null
 				? (this.logicalModelOf(resolution) ?? this.config.modelId)
 				: this.config.modelId;
-		const newResolution = resolveModel(
+		const resolved = resolveModel(
 			failoverHint,
 			this.modelRouter,
 			this.ctx.db,
 			this.ctx.siteId,
 			this.requirements,
-			{ claimTrial: true, effort: this.effortRequest() },
+			{
+				claimTrial: true,
+				effort: this.effortRequest(),
+				excludeRouteIds: new Set(this.failedRouteIds),
+				// Failover stays on the same logical model (R-RT7/R-RT8): capability
+				// substitution to another model is not a failover step.
+				sameLogicalModelOnly: true,
+			},
 		);
-		if (newResolution.kind === "error") {
+		if (resolved.kind === "error") {
 			return null;
 		}
 		// Never re-enter a route that already failed this turn — an exhausted
-		// chain ends in terminal handling instead of cycling.
-		if (newResolution.kind === "local" && this.failedOverBackends.has(newResolution.modelId)) {
-			// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
-			if (newResolution.trialClaimed) this.modelRouter.releaseRouteTrial(newResolution.modelId);
-			return null;
+		// chain ends in terminal handling instead of cycling. Resolution already
+		// excludes advertised RouteIds; this also catches a local backend with no
+		// RouteId and remote hosts known only by their site-scoped placeholder.
+		let newResolution: typeof resolved = resolved;
+		if (newResolution.kind === "local") {
+			const newRouteId = this.modelRouter.getRouteId(newResolution.modelId);
+			if (
+				this.failedOverBackends.has(newResolution.modelId) ||
+				(newRouteId !== null && this.failedRouteIds.has(newRouteId))
+			) {
+				// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
+				if (newResolution.trialClaimed) this.modelRouter.releaseRouteTrial(newResolution.modelId);
+				return null;
+			}
+		} else {
+			const fresh = newResolution.hosts.filter(
+				(host) => !this.failedRouteIds.has(relayHostRouteKey(host)),
+			);
+			if (fresh.length === 0) return null;
+			if (fresh.length !== newResolution.hosts.length) {
+				newResolution = { ...newResolution, hosts: fresh };
+			}
 		}
 		this.ctx.logger.warn("[agent-loop] Route failure, failing over to next route", {
-			from: backendId,
-			to: newResolution.kind === "local" ? newResolution.modelId : "remote",
+			from,
+			to:
+				newResolution.kind === "local"
+					? newResolution.modelId
+					: newResolution.hosts.map(relayHostRouteKey).join(","),
 			errorKind: classifyRouteError(error),
 		});
 		this.lastModelResolution = newResolution;
@@ -1242,7 +1292,22 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		frame.resolution = newResolution;
 		frame.resolvedModelForDebug = getResolvedModelId(newResolution, this.config.modelId);
 		this.transportRetries = 0;
-		return { action: "retry" };
+		// The replacement route may have a different context window, output cap,
+		// or capability set: rebuild the frame against it instead of replaying the
+		// message array and tools assembled for the failed route.
+		return { action: "retry", rebuildFrame: true };
+	}
+
+	/**
+	 * A relay whose every dispatched host timed out already spent each host's
+	 * deadline; retrying the same resolution only repeats those deadlines. Skip
+	 * the same-route transient budget so onRouteFailure excludes the consumed
+	 * routes and walks to the next ranked route at once. Other transient errors
+	 * (a local 5xx blip, a relayed transport error) keep the ordinary retry.
+	 */
+	protected override shouldRetrySameRoute(error: unknown): boolean {
+		if (this.lastModelResolution?.kind !== "remote") return true;
+		return getRelayAttemptInfo(error)?.exhausted !== true;
 	}
 
 	/**
@@ -1513,6 +1578,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	/** Local backends already failed over away from in the current chain. */
 	private failedOverBackends = new Set<string>();
+
+	/**
+	 * Every route key (local RouteId, remote advertised RouteId, or the relay's
+	 * site-scoped placeholder) consumed by the current chain's ranked walk.
+	 * Passed to resolveModel as `excludeRouteIds` so the next ranked candidate —
+	 * local or remote — is never a route that already failed this turn.
+	 */
+	private failedRouteIds = new Set<string>();
 
 	/** The error onRouteFailure last recorded, so terminal handling never double-records it. */
 	private routeFailureRecordedFor: unknown = undefined;
@@ -1927,6 +2000,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private resetRouteFailureChain(): void {
 		this.routeFailureChain = [];
 		this.failedOverBackends.clear();
+		this.failedRouteIds.clear();
 		this.routeFailureRecordedFor = undefined;
 	}
 

@@ -848,3 +848,94 @@ describe("resolveModel — sticky substitute route never hard-pins (§5.3/§7.3,
 		if (res.kind === "remote") expect(res.hosts[0].routeId).toBe(SUB_ROUTE);
 	});
 });
+
+describe("resolveModel — per-turn failover exclusions (§7.1 excludeRouteIds)", () => {
+	let db: Database;
+	afterEach(() => db.close());
+	beforeEach(() => {
+		db = freshDb();
+	});
+
+	const LOCAL_ROUTE = makeRouteId(SITE, "bedrock", "opus");
+	const REMOTE_ROUTE = "site-peer:bedrock:opus";
+
+	function addRemoteOpus(): void {
+		addRemoteHost(db, "site-peer", [
+			{ id: "opus", logical_model: "opus", route_id: REMOTE_ROUTE, capabilities: caps() },
+		]);
+	}
+
+	function setOrder(order: string[]): void {
+		insertRow(
+			db,
+			"model_routing_rules",
+			{
+				logical_model: "opus",
+				route_order: JSON.stringify(order),
+				fallback_policy: null,
+				deleted: 0,
+				modified_at: new Date().toISOString(),
+			},
+			SITE,
+		);
+	}
+
+	it("skips an excluded remote-first route and resolves the next ranked local route", () => {
+		addRemoteOpus();
+		setOrder([REMOTE_ROUTE, LOCAL_ROUTE]);
+		const router = routerWithOpus();
+		const first = resolveModel("opus", router, db, SITE);
+		expect(first.kind).toBe("remote");
+		const next = resolveModel("opus", router, db, SITE, undefined, {
+			excludeRouteIds: new Set([REMOTE_ROUTE]),
+		});
+		expect(next.kind).toBe("local");
+		if (next.kind === "local") expect(next.modelId).toBe("opus");
+	});
+
+	it("never reselects an excluded sticky route", () => {
+		addRemoteOpus();
+		setOrder([LOCAL_ROUTE, REMOTE_ROUTE]);
+		recordTurn(
+			db,
+			{
+				thread_id: "thread-x",
+				model_id: "opus",
+				tokens_in: 10,
+				tokens_out: 10,
+				tokens_cache_write: null,
+				tokens_cache_read: null,
+				created_at: new Date().toISOString(),
+				route_id: REMOTE_ROUTE,
+			},
+			SITE,
+		);
+		const router = routerWithOpus();
+		const sticky = resolveModel("opus", router, db, SITE, undefined, { threadId: "thread-x" });
+		expect(sticky.kind).toBe("remote");
+		const excluded = resolveModel("opus", router, db, SITE, undefined, {
+			threadId: "thread-x",
+			excludeRouteIds: new Set([REMOTE_ROUTE]),
+		});
+		expect(excluded.kind).toBe("local");
+	});
+
+	it("drops an excluded local route so the remote route serves the same model", () => {
+		addRemoteOpus();
+		const router = routerWithOpus();
+		const next = resolveModel("opus", router, db, SITE, undefined, {
+			excludeRouteIds: new Set([LOCAL_ROUTE]),
+		});
+		expect(next.kind).toBe("remote");
+		if (next.kind === "remote") expect(next.hosts.map((h) => h.routeId)).toEqual([REMOTE_ROUTE]);
+	});
+
+	it("errors without cross-model substitution once every route is excluded", () => {
+		addRemoteOpus();
+		const router = routerWithOpus();
+		const res = resolveModel("opus", router, db, SITE, undefined, {
+			excludeRouteIds: new Set([LOCAL_ROUTE, REMOTE_ROUTE]),
+		});
+		expect(res.kind).toBe("error");
+	});
+});
