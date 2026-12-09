@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Message } from "@bound/shared";
-import { render } from "ink-testing-library";
+import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import { MessageBlock } from "../tui/components/MessageBlock";
 import { PENDING_USER_MESSAGE_ID } from "../tui/hooks/useMessages";
@@ -19,6 +19,21 @@ import {
 
 /** Let React effects flush */
 const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
+/** Poll until the rendered frame contains `needle` (or give up after `timeoutMs`). */
+async function waitForFrame(
+	lastFrame: () => string | undefined,
+	needle: string,
+	timeoutMs = 2000,
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!(lastFrame() ?? "").includes(needle) && Date.now() < deadline) await tick();
+}
+
+// Unmount every rendered instance between tests: lingering ChatView trees keep
+// their live-tick timers running and starve later renders under load.
+afterEach(() => {
+	cleanup();
+});
 
 function makeProps(overrides: Partial<ChatViewProps> = {}): ChatViewProps {
 	return {
@@ -185,7 +200,7 @@ describe("ChatView Yard-dispatched client tools", () => {
 		]);
 		const props = makeProps({ inFlightTools });
 		const { lastFrame } = render(React.createElement(ChatView, props));
-		await tick();
+		await waitForFrame(lastFrame, "search pattern=x");
 
 		const frame = lastFrame() ?? "";
 		// The directly-dispatched tool still gets its live card (ToolCallCard
