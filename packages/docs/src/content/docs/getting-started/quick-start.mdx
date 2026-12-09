@@ -18,46 +18,34 @@ OpenAI-compatible endpoints, and other providers listed in
 
 ## 1. Install Bound
 
-Download the `bound` binary for your platform from the
-[GitHub releases page](https://github.com/bound-agents/bound/releases), then put it on your `PATH`:
+Run the installer for your platform. Both scripts detect your architecture, verify downloads against
+`SHA256SUMS`, install `bound`, `boundctl`, and `boundless`, and add them to `PATH`:
 
 <Tabs>
-<TabItem label="macOS">
-
-Clear the download quarantine, make the binary executable, and move it onto `PATH`:
+<TabItem label="macOS / Linux">
 
 ```bash
-xattr -d com.apple.quarantine bound-darwin-arm64
-chmod +x bound-darwin-arm64
-sudo mv bound-darwin-arm64 /usr/local/bin/bound
+curl -fsSL https://bound-agents.github.io/bound/install.sh | bash
 ```
 
-</TabItem>
-<TabItem label="Linux">
-
-Make the binary executable and move it onto `PATH` (substitute `bound-linux-arm64` on arm64):
-
-```bash
-chmod +x bound-linux-amd64
-sudo mv bound-linux-amd64 /usr/local/bin/bound
-```
+On macOS, the installer clears the download quarantine attribute automatically. Pass `--version vX.Y.Z`
+to pin a release or `--dir PATH` to change the install directory (default `~/.local/bin`).
 
 </TabItem>
-<TabItem label="Windows">
-
-Move `bound-windows-x64.exe` into a directory on `PATH` and rename it to `bound.exe`:
+<TabItem label="Windows (PowerShell)">
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\bound" | Out-Null
-Move-Item .\bound-windows-x64.exe "$env:LOCALAPPDATA\bound\bound.exe"
+irm https://bound-agents.github.io/bound/install.ps1 | iex
 ```
 
-Add `%LOCALAPPDATA%\bound` to your `PATH`, or invoke `bound.exe` from that directory.
+Installs into `%LOCALAPPDATA%\bound` and adds it to your user `PATH`. Set `$env:BOUND_VERSION` to
+pin a release or `$env:BOUND_INSTALL_DIR` to choose another directory.
 
 </TabItem>
 </Tabs>
 
-For checksum verification and the full list of release binaries, see
+To download binaries manually or verify checksums yourself, see the
+[GitHub releases page](https://github.com/bound-agents/bound/releases) and
 [Release artifacts](/bound/operations/cli/#release-artifacts).
 
 ## 2. Connect a model provider

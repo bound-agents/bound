@@ -137,8 +137,8 @@ const pageDescription =
 						<span class="pillar-kicker">02</span>
 						<h2>Encrypted secrets</h2>
 						<p>
-							Cluster credentials replicate encrypted at rest while host-local keys stay confined
-							to the machine that owns them.
+							Cluster credentials replicate encrypted in the vault while host-local signing keys
+							and OAuth token stores stay on each machine.
 						</p>
 					</a>
 					<a class="pillar" href="/bound/concepts/inference/">
@@ -186,7 +186,7 @@ const pageDescription =
 								<span class="section-index">02 / Continuous Context</span>
 								<h2>Telescoped history and durable memory</h2>
 								<p>
-									Bound keeps a stable, prompt-cached prefix of pinned rules, summaries, and
+									Bound keeps a stable, prompt-cached prefix of pinned memories, summaries, and
 									archive titles while folding older tool cycles and injecting live state at the
 									tail. Inspect exact token budgets and cache breakpoints on every turn.
 								</p>
@@ -238,7 +238,7 @@ const pageDescription =
 						<div class="exhibit-header">
 							<div>
 								<span class="section-index">05 / Interchanges</span>
-								<h2>Explicit boundaries between gateways, secrets, and sandboxes</h2>
+								<h2>Gateways, encrypted vault, and sandboxed execution</h2>
 								<p>
 									Platform connectors and MCP servers sit outside the execution boundary.
 									Cluster credentials replicate encrypted through the vault while host-local
@@ -276,10 +276,10 @@ const pageDescription =
 								<span class="section-index">07 / Memory Graph</span>
 								<h2>Pinned memories, namespace clusters, and local neighborhoods</h2>
 								<p>
-									Always-loaded rules stay pinned inside a bounded budget while the rest of the
-									knowledge graph organizes into namespace clusters with weighted cross-cluster
-									links. Drill into any cluster to inspect its local neighborhood and typed
-									relations.
+									Pinned memories stay loaded in context within a bounded budget while the rest
+									of the knowledge graph groups into namespace clusters with weighted
+									cross-cluster links. Open any cluster to inspect its local neighborhood and
+									typed relations.
 								</p>
 							</div>
 							<a class="section-link" href="/bound/concepts/memory/">
@@ -360,11 +360,17 @@ const pageDescription =
 				const panels = Array.from(widget.querySelectorAll("[role='tabpanel']"));
 
 				function activateTab(tabId) {
-					for (const tab of tabs) {
-						const active = tab.getAttribute("data-tab-id") === tabId;
-						tab.classList.toggle("is-active", active);
-						tab.setAttribute("aria-selected", active ? "true" : "false");
-					}
+				for (const tab of tabs) {
+					tab.addEventListener("click", () => {
+						const id = tab.getAttribute("data-tab-id");
+						if (id) activateTab(id);
+					});
+				}
+
+				// Auto-select Windows tab on Windows visitors.
+				if (/Windows/i.test(navigator.userAgent)) {
+					activateTab("windows");
+				}
 					for (const panel of panels) {
 						const active = panel.getAttribute("data-panel-id") === tabId;
 						panel.hidden = !active;

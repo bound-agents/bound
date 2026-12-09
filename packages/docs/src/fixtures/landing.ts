@@ -60,18 +60,16 @@ interface SurfaceFixture {
 
 export const INSTALL_TABS: InstallTab[] = [
 	{
-		id: "macos",
-		label: "macOS",
-		command:
-			"curl -fLo bound https://github.com/bound-agents/bound/releases/latest/download/bound-darwin-arm64 && chmod +x bound",
-		note: "Apple Silicon binary. Then run ./bound init --ollama && ./bound start.",
+		id: "unix",
+		label: "macOS / Linux",
+		command: "curl -fsSL https://bound-agents.github.io/bound/install.sh | bash",
+		note: "Detects macOS (Apple Silicon) or Linux (amd64/arm64), verifies SHA256SUMS, and installs bound, boundctl, and boundless.",
 	},
 	{
-		id: "linux",
-		label: "Linux",
-		command:
-			"curl -fLo bound https://github.com/bound-agents/bound/releases/latest/download/bound-linux-amd64 && chmod +x bound",
-		note: "x86_64 binary (use bound-linux-arm64 on arm64). Then run ./bound init --ollama && ./bound start.",
+		id: "windows",
+		label: "Windows",
+		command: "irm https://bound-agents.github.io/bound/install.ps1 | iex",
+		note: "PowerShell installer for 64-bit Windows. Verifies SHA256SUMS, installs bound, boundctl, and boundless, and adds them to PATH.",
 	},
 	{
 		id: "docker",

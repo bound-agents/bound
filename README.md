@@ -10,19 +10,21 @@ Bound is a personal agent that maintains state across multiple hosts. Messages, 
 ## Prerequisites
 
 - A model backend: a local runtime such as [Ollama](https://ollama.com), a cloud provider such as AWS Bedrock, or any OpenAI-compatible endpoint. See [Model providers](https://bound-agents.github.io/bound/getting-started/model-providers/) for the full list and setup.
-
 ## Quick start
 
-Download `bound`, `boundctl`, and `boundless` for your platform (`linux-amd64`, `linux-arm64`, `darwin-arm64`, or `windows-x64`) from the [releases page](https://github.com/bound-agents/bound/releases). Binaries are named `<binary>-<target>`, for example `bound-linux-amd64` or `bound-windows-x64.exe`. Verify downloads against the release's `SHA256SUMS`, then make the binary executable and put it on your `PATH`:
+Install `bound`, `boundctl`, and `boundless` (detects your architecture, verifies `SHA256SUMS`, and adds them to `PATH`):
 
 ```bash
-mv bound-linux-amd64 bound
-chmod +x bound
-sudo mv bound /usr/local/bin/
-bound --version
+# macOS (Apple Silicon) and Linux (amd64 / arm64)
+curl -fsSL https://bound-agents.github.io/bound/install.sh | bash
 ```
 
-On macOS, clear the download quarantine with `xattr -d com.apple.quarantine bound` before the first run; on Windows, rename `bound-windows-x64.exe` to `bound.exe` and add its folder to `PATH`. See [Release artifacts](https://bound-agents.github.io/bound/operations/cli/#release-artifacts) for checksum verification and the full asset list.
+```powershell
+# Windows (PowerShell)
+irm https://bound-agents.github.io/bound/install.ps1 | iex
+```
+
+Or download standalone binaries manually from the [releases page](https://github.com/bound-agents/bound/releases); see [Release artifacts](https://bound-agents.github.io/bound/operations/cli/#release-artifacts) for checksum verification and the full asset list.
 
 Then configure a backend and start Bound:
 
