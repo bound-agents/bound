@@ -97,9 +97,9 @@ Concurrent main loops and nested auxiliary loops share the live VFS without over
 
 ### Sandbox Factory
 
-**Source:** `packages/sandbox/src/sandbox-factory.ts`, `memory-tracker.ts`, `url-filter.ts`
+**Source:** `packages/sandbox/src/sandbox-factory.ts`, `memory-tracker.ts`
 
-`createSandbox(config: SandboxConfig)` wraps `config.clusterFs` with `MemoryTracker` (`memoryThresholdBytes`, default 500 MiB across tracked `writeFile`/`appendFile`/`rm` calls), constructs `UrlFilter` (`allowedUrlPrefixes`; empty array allows all), and instantiates `UnkernelExecutor` with `clusterFs`, `commandDefinitions` + `commandContext`, and `config.unkernel`. It returns `{ executor, checkMemoryThreshold, memoryTracker, urlFilter, dispose }`.
+`createSandbox(config: SandboxConfig)` wraps `config.clusterFs` with `MemoryTracker` (`memoryThresholdBytes`, default 500 MiB across tracked `writeFile`/`appendFile`/`rm` calls), and instantiates `UnkernelExecutor` with `clusterFs`, `commandDefinitions` + `commandContext`, and `config.unkernel`. It returns `{ executor, checkMemoryThreshold, memoryTracker, dispose }`.
 
 `initSandbox` (`packages/cli/src/commands/start/sandbox.ts`) wires `workspool`, `bms-mcp`, local MCP commands, and remote MCP proxies into `createSandbox` alongside `readOnlyMounts: { "/mcp": mcpResourceFs }` and the resolved network policy.
 
@@ -117,7 +117,7 @@ Every `bms_bash` command runs inside `unkernel` — a Linux kernel compiled to W
 
 | Containment gate | Enforcement |
 |---|---|
-| **Network** | Executor default is `"deny"` (no NIC, `lo` only); `"allow"` attaches `eth0` over host sockets (`direct` backend). `resolveSandboxNetworkPolicy` maps `network` config `jail: true` → `"deny"`, absent or `jail: false` → `"allow"`, and invalid config → `"deny"` (fail-closed). SIGHUP reload calls `applySandboxNetworkPolicy` → `executor.setNetwork()`, which stops a warm VM booted under the prior policy |
+| **Network** | Executor default is `"deny"` (no NIC, `lo` only); `"allow"` attaches `eth0` over host sockets (`direct` backend). `resolveSandboxNetworkPolicy` maps `network` config `jail: true` → `"deny"`, absent or `jail: false` → `"allow"`, and invalid config → `"deny"` (fail-closed). `jail` is the whole contract: the `direct` backend carries raw TCP/UDP, where URL paths, methods, and headers are invisible (TLS hides all three), so `networkSchema` rejects the unenforceable `allowedUrlPrefixes` / `allowedMethods` / `transform` keys with an error pointing at `jail`. SIGHUP reload calls `applySandboxNetworkPolicy` → `executor.setNetwork()`, which stops a warm VM booted under the prior policy |
 | **Memory & CPU** | Fixed per boot: `memoryMiB` default 256 MiB (clamped to `[64, 4096]`), single emulated CPU, JIT off, no block/display/USB/serial devices |
 | **Watchdog & abort** | `timeoutMs` (default 60 s; `bms_bash` tool default 300 s) runs on the host thread and calls `stop()` to terminate the worker thread (`timedOut: true`, exit `124`), killing even a kernel livelock (`pithings/unkernel#6`). `AbortSignal` tears down the VM identically (`aborted: true`, exit `130`) |
 | **Stream caps** | Guest stdout/stderr capped at `maxOutputBytes` (default 8 MiB each; kills the guest process on overflow). Bridged host commands cap piped stdin at `maxStdinBytes` (default 1 MiB, exit `1` on overflow) and truncate stdout/stderr at `maxOutputBytes` (8 MiB) |

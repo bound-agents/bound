@@ -554,28 +554,36 @@ export const modelBackendsSchema = z
 export type ModelBackendsConfig = z.infer<typeof modelBackendsSchema>;
 
 // Optional Configs
+
+/**
+ * `network` keys that earlier configs accepted but nothing enforced (#543):
+ * the bms_bash guest reaches the network over raw host sockets, where URL
+ * prefixes, methods, and request headers are not visible (HTTPS hides all
+ * three). They are rejected so a config cannot claim a filter that does not
+ * exist; `jail` is the whole guest network contract.
+ */
+const UNSUPPORTED_NETWORK_KEYS = ["allowedUrlPrefixes", "allowedMethods", "transform"] as const;
+
+function unsupportedNetworkKey(key: (typeof UNSUPPORTED_NETWORK_KEYS)[number]) {
+	return z
+		.never({
+			error: `network.${key} is not supported: bms_bash guest networking is all-or-nothing and nothing filters URLs, methods, or headers. Remove ${key} and set network.jail to true (loopback only) or false/omit it (host network access). See the network section of the configuration reference.`,
+		})
+		.optional();
+}
+
 export const networkSchema = z
 	.object({
-		allowedUrlPrefixes: z.array(z.string()).default([]),
-		allowedMethods: z.array(z.string()).default([]),
 		/**
 		 * Network jail for the bms_bash sandbox guest. Opt-in: when `true` the
 		 * guest boots with no network device (loopback only); when omitted or
 		 * `false` it reaches the network through the host's sockets.
 		 */
 		jail: z.boolean().default(false),
-		transform: z
-			.array(
-				z
-					.object({
-						url: z.string(),
-						headers: z.record(z.string(), z.string()),
-					})
-					.strict(),
-			)
-			.optional(),
+		...Object.fromEntries(UNSUPPORTED_NETWORK_KEYS.map((key) => [key, unsupportedNetworkKey(key)])),
 	})
-	.strict();
+	.strict()
+	.transform(({ jail }) => ({ jail }));
 
 export type NetworkConfig = z.infer<typeof networkSchema>;
 

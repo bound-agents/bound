@@ -9,15 +9,12 @@ import {
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
 } from "./unkernel/executor";
-import { UrlFilter } from "./url-filter";
 import type { MountableFs } from "./vfs";
 
 export interface SandboxConfig {
 	clusterFs: MountableFs;
 	/** Memory threshold in bytes for the in-memory filesystem. Defaults to 500MB. */
 	memoryThresholdBytes?: number;
-	/** Allowed URL prefixes for outbound requests. Empty array allows all. */
-	allowedUrlPrefixes?: string[];
 	/** unkernel executor tuning. */
 	unkernel?: Omit<UnkernelExecutorOptions, "clusterFs">;
 	/**
@@ -37,8 +34,6 @@ export interface Sandbox {
 	executor: UnkernelExecutor;
 	checkMemoryThreshold: () => MemoryThresholdResult;
 	memoryTracker: MemoryTracker;
-	/** Outbound request allowlist; callers must check it before fetching. */
-	urlFilter: UrlFilter;
 	/** Stop the warm VM, writing its last changes back to the ClusterFs. */
 	dispose: () => Promise<void>;
 }
@@ -46,7 +41,6 @@ export interface Sandbox {
 export async function createSandbox(config: SandboxConfig): Promise<Sandbox> {
 	const memoryTracker = new MemoryTracker(config.memoryThresholdBytes);
 	wrapWithMemoryTracking(config.clusterFs, memoryTracker);
-	const urlFilter = new UrlFilter(config.allowedUrlPrefixes ?? []);
 
 	const executor = createUnkernelExecutor({
 		...(config.commandDefinitions && config.commandContext
@@ -60,7 +54,6 @@ export async function createSandbox(config: SandboxConfig): Promise<Sandbox> {
 		executor,
 		checkMemoryThreshold: () => memoryTracker.checkMemoryThreshold(),
 		memoryTracker,
-		urlFilter,
 		dispose: () => executor.dispose(),
 	};
 }

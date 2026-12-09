@@ -9,6 +9,7 @@ import {
 	platformsSchema,
 	resolveKeyringPublicKey,
 	syncSchema,
+	unifiedConfigSchema,
 	userEntrySchema,
 } from "../config-schemas.js";
 import { RELAY_REQUEST_KINDS } from "../types.js";
@@ -1289,22 +1290,41 @@ describe("Config schemas", () => {
 
 	describe("networkSchema", () => {
 		it("validates correct network config", () => {
-			const config = {
-				allowedUrlPrefixes: ["https://api.example.com", "https://data.example.com"],
-				allowedMethods: ["GET", "POST"],
-			};
-			const result = networkSchema.safeParse(config);
+			const result = networkSchema.safeParse({ jail: true });
 			expect(result.success).toBe(true);
 		});
 
 		it("leaves the sandbox network jail off unless jail: true is set (#465)", () => {
 			const empty = networkSchema.parse({});
 			expect(empty.jail).toBe(false);
-			expect(empty.allowedUrlPrefixes).toEqual([]);
-			expect(empty.allowedMethods).toEqual([]);
 			expect(networkSchema.parse({ jail: true }).jail).toBe(true);
 			expect(networkSchema.safeParse({ jail: "yes" }).success).toBe(false);
 			expect(networkSchema.safeParse({ jail: true, jailed: true }).success).toBe(false);
+		});
+
+		for (const [key, value] of [
+			["allowedUrlPrefixes", ["https://api.example.com"]],
+			["allowedMethods", ["GET"]],
+			["transform", [{ url: "https://api.example.com", headers: { A: "b" } }]],
+			// Even the old empty defaults are rejected: they never enforced anything.
+			["allowedUrlPrefixes", []],
+		] as const) {
+			it(`rejects the unenforced ${key} setting and points at network.jail (#543)`, () => {
+				const result = networkSchema.safeParse({ jail: false, [key]: value });
+				expect(result.success).toBe(false);
+				if (result.success) return;
+				const issue = result.error.issues.find((i) => i.path[0] === key);
+				expect(issue?.message).toContain(`network.${key} is not supported`);
+				expect(issue?.message).toContain("network.jail");
+			});
+		}
+
+		it("rejects the unenforced settings inside the unified config too (#543)", () => {
+			const result = unifiedConfigSchema.safeParse({
+				network: { allowedMethods: ["GET"] },
+			});
+			expect(result.success).toBe(false);
+			if (!result.success) expect(result.error.message).toContain("network.jail");
 		});
 	});
 
@@ -1787,8 +1807,7 @@ describe("Config schemas — unknown-key rejection (strict mode guardrail)", () 
 			default: "ollama-local",
 		},
 		"network.json": {
-			allowedUrlPrefixes: ["https://api.example.com"],
-			allowedMethods: ["GET"],
+			jail: true,
 		},
 		"platforms.json": {
 			connectors: [],

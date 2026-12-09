@@ -12,7 +12,7 @@ describe("resolveSandboxNetworkPolicy", () => {
 	});
 
 	it("allows the network when jail is unset or false", () => {
-		const unset = networkSchema.parse({ allowedUrlPrefixes: [], allowedMethods: [] });
+		const unset = networkSchema.parse({});
 		expect(resolveSandboxNetworkPolicy({ ok: true, value: unset })).toBe("allow");
 		const off = networkSchema.parse({ jail: false });
 		expect(resolveSandboxNetworkPolicy({ ok: true, value: off })).toBe("allow");

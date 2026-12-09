@@ -299,11 +299,7 @@ describe("Config Loader", async () => {
 	});
 	describe("JavaScript config alternatives", async () => {
 		const optionalCases = [
-			[
-				"network",
-				networkSchema,
-				{ allowedUrlPrefixes: ["https://example.com"], allowedMethods: ["GET"] },
-			],
+			["network", networkSchema, { jail: true }],
 			["platforms", platformsSchema, { connectors: [] }],
 			["sync", syncSchema, { hub: "https://hub.example.com" }],
 			["keyring", keyringSchema, { hosts: {} }],

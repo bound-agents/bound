@@ -87,13 +87,4 @@ describe("Sandbox Factory", () => {
 		expect(result.overThreshold).toBe(true);
 		expect(result.usageBytes).toBeGreaterThan(10);
 	});
-
-	test("the URL filter follows allowedUrlPrefixes", async () => {
-		const sandbox = await createSandbox({
-			clusterFs: createClusterFs({ hostName: "localhost", syncEnabled: false }),
-			allowedUrlPrefixes: ["https://ok.example/"],
-		});
-		expect(sandbox.urlFilter.isAllowed("https://ok.example/x")).toBe(true);
-		expect(sandbox.urlFilter.isAllowed("https://other.example/")).toBe(false);
-	});
 });

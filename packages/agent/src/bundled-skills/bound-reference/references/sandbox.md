@@ -18,7 +18,7 @@ Every `bms_bash` call runs `sh -c <command>` inside a warm **`unkernel`** Linux 
 
 **Network policy:**
 - Controlled by host `config` section `network.jail` (`packages/cli/src/commands/start/sandbox.ts`): when `network` is omitted or `jail: false` (default), the guest boots with `eth0` over host sockets; when `jail: true` (or if `network` config fails validation), the guest boots with loopback `lo` only.
-- Raw socket traffic from an unjailed `bms_bash` guest is **not** URL-filtered (`initSandbox` does not pass `network.allowedUrlPrefixes` to `createSandbox`, leaving `Sandbox.urlFilter` at `[]`, and `network.allowedUrlPrefixes` does not filter guest `eth0` sockets). Do not assume `curl` or TLS roots exist in the minimal builtin busybox initramfs either — verify available binaries before promising an HTTP fetch.
+- Guest network access is all-or-nothing: an unjailed guest's sockets are not filtered by URL, method, or header, and `network` config rejects `allowedUrlPrefixes`, `allowedMethods`, and `transform`. Never put credentials in the guest expecting header injection. Do not assume `curl` or TLS roots exist in the minimal builtin busybox initramfs either — verify available binaries before promising an HTTP fetch.
 - **Loop context & bridged host commands:** `loopContextStorage` (`AsyncLocalStorage` from `@bound/sandbox`) automatically passes `{ threadId, taskId }` into host commands bridged at `/run/kw/bin/<name>`: `workspool`, `bms-mcp` (installs cluster-replicated MCP servers jailed inside the guest, defaulting to `network: "deny"`), and connected/proxied MCP server CLIs. Commands invoked outside an agent loop (`boundctl`) have no loop store.
 
 ## Output offloading and the 256 KiB tool-result cap

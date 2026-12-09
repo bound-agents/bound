@@ -297,19 +297,18 @@ For how a model hint resolves to a backend, see
 
 ## `network.js` / `network.json`
 
-Sandbox network jail and outbound HTTP policy. Bound's own provider, sync,
-platform, and MCP clients are unaffected.
+Sandbox network jail for the `bms_bash` guest. The guest's network access is all-or-nothing.
+Bound's own provider, sync, platform, and MCP clients are unaffected.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `jail` | bool | `false` | When `true`, boots the `bms_bash` guest without a network device (loopback only). When `false` or omitted, the guest has direct network access through the host's sockets. |
-| `allowedUrlPrefixes` | array&lt;string&gt; | `[]` | URL prefixes the sandbox HTTP filter allows. Does not filter an unjailed `bms_bash` guest using direct network access. |
-| `allowedMethods` | array&lt;string&gt; | `[]` | HTTP methods permitted by the sandbox HTTP filter. Does not filter an unjailed `bms_bash` guest using direct network access. |
-| `transform` | array&lt;{ url, headers }&gt; | absent | Optional per-URL header injection (for example auth headers). `headers` is a string-to-string map. |
 
-Because `allowedUrlPrefixes` and `allowedMethods` default to `[]`, `{ "jail": true }` is a
-complete `network.json` file. If `network.json` is present at startup but fails validation,
-Bound fails closed and boots the `bms_bash` guest without network access.
+`jail` is the only field. Bound does not filter guest traffic by URL, HTTP method, or header, so
+it rejects `allowedUrlPrefixes`, `allowedMethods`, and `transform` with a validation error that
+names the field. Remove them and choose `jail: true` or `jail: false`. If the `network` section
+is present at startup or on reload but fails validation, Bound fails closed and boots the
+`bms_bash` guest without network access.
 
 ---
 

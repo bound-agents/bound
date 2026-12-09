@@ -9,11 +9,9 @@ import fc from "fast-check";
 import { runConfigConsolidate } from "../config-consolidate";
 
 const layers = ["config.js", "config.json", "network.js", "network.json"] as const;
-const data = fc.array(fc.constantFrom("https://a/", "https://b/", "0", "-1", "", "="), {
-	maxLength: 3,
-});
+const data = fc.boolean();
 
-it("selects an entire network section, including [] over a nonempty base, after arbitrary layer edits", async () => {
+it("selects an entire network section, including {} over a jailed base, after arbitrary layer edits", async () => {
 	const spec = fc.record({
 		layer: fc.constantFrom(...layers),
 		value: fc.oneof(data, fc.constantFrom("broken", "omitted", "missing")),
@@ -23,8 +21,8 @@ it("selects an entire network section, including [] over a nonempty base, after 
 		fc.asyncProperty(fc.array(spec, { minLength: 3, maxLength: 12 }), async (ops) => {
 			const dir = mkdtempSync(join(tmpdir(), "layered-config-property-"));
 			try {
-				type Entry = string[] | "broken" | "omitted";
-				const model = new Map<string, Entry>([["network.json", ["https://base/"]]]);
+				type Entry = boolean | "broken" | "omitted";
+				const model = new Map<string, Entry>([["network.json", true]]);
 				const write = (layer: string, value: Entry | "missing") => {
 					const path = join(dir, layer);
 					if (value === "missing") {
@@ -33,7 +31,7 @@ it("selects an entire network section, including [] over a nonempty base, after 
 						return;
 					}
 					model.set(layer, value);
-					const section = { allowedUrlPrefixes: value === "omitted" ? [] : value };
+					const section = value === "omitted" ? {} : { jail: value };
 					const json = JSON.stringify(
 						layer.startsWith("config")
 							? value === "omitted"
@@ -59,17 +57,17 @@ it("selects an entire network section, including [] over a nonempty base, after 
 					const resolved = await resolveConfigSectionSource(dir, "network");
 					if (source) expect(resolved).toMatchObject(source);
 					else expect(resolved).toBeNull();
-					if (Array.isArray(value) || value === "omitted") {
-						expect(loaded.result.ok && loaded.result.value.allowedUrlPrefixes).toEqual(
-							value === "omitted" ? [] : value,
+					if (typeof value === "boolean" || value === "omitted") {
+						expect(loaded.result.ok && loaded.result.value.jail).toBe(
+							value === "omitted" ? false : value,
 						);
 					} else {
 						expect(loaded.result.ok).toBe(false);
 						expect(!loaded.result.ok && Boolean(loaded.result.error.notFound)).toBe(!winner);
 					}
 				};
-				write("network.json", ["https://base/"]);
-				write("config.json", []);
+				write("network.json", true);
+				write("config.json", false);
 				await check();
 				for (const { layer, value, observe } of ops) {
 					write(layer, value);
@@ -86,12 +84,12 @@ it("selects an entire network section, including [] over a nonempty base, after 
 
 it("preserves layered JSON through dry run, a rejected operation, and write/remove", async () => {
 	await fc.assert(
-		fc.asyncProperty(data, fc.boolean(), async (prefixes, unify) => {
+		fc.asyncProperty(data, fc.boolean(), async (jailed, unify) => {
 			const dir = mkdtempSync(join(tmpdir(), "consolidate-property-"));
 			try {
-				const base = { allowedUrlPrefixes: prefixes.length ? prefixes : ["https://base/"] };
+				const base = { jail: jailed };
 				const sync = { hub: "http://hub/" };
-				const override = { allowedUrlPrefixes: [] };
+				const override = {};
 				const files = {
 					"network.json": base,
 					"sync.json": sync,
@@ -119,9 +117,7 @@ it("preserves layered JSON through dry run, a rejected operation, and write/remo
 				expect(readdirSync(dir)).toEqual(["config.json"]);
 				const network = await loadConfigSection(dir, "network", networkSchema);
 				const after = await loadConfigSection(dir, "sync", syncSchema);
-				expect(network.result.ok && network.result.value.allowedUrlPrefixes).toEqual(
-					expected.network.allowedUrlPrefixes,
-				);
+				expect(network.result.ok && network.result.value.jail).toBe(unify ? false : jailed);
 				expect(after.result.ok && after.result.value.hub).toBe(sync.hub);
 			} finally {
 				await cleanupTmpDir(dir);
@@ -176,14 +172,14 @@ it("preserves physical template lines and ignores export text in comments and st
 				const dir = mkdtempSync(join(tmpdir(), "consolidate-js-property-"));
 				try {
 					writeFileSync(
-						join(dir, "network.js"),
-						`${leading}export${between}default { allowedUrlPrefixes: [\`a\nb\`] };${trailing}`,
+						join(dir, "sync.js"),
+						`${leading}export${between}default { hub: \`a\nb\` };${trailing}`,
 					);
 					const deps = { log: () => {} };
-					const before = await loadConfigSection(dir, "network", networkSchema);
-					expect(before.result.ok && before.result.value.allowedUrlPrefixes).toEqual(["a\nb"]);
+					const before = await loadConfigSection(dir, "sync", syncSchema);
+					expect(before.result.ok && before.result.value.hub).toBe("a\nb");
 					await runConfigConsolidate({ configDir: dir, write: true, removeLegacy: true }, deps);
-					const after = await loadConfigSection(dir, "network", networkSchema);
+					const after = await loadConfigSection(dir, "sync", syncSchema);
 					expect(after.result).toEqual(before.result);
 				} finally {
 					await cleanupTmpDir(dir);

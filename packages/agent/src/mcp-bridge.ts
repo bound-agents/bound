@@ -1,11 +1,6 @@
 /**
  * MCP Bridge for auto-generating defineCommands from MCP tools.
  * Implements MCP tool discovery and command generation per spec §7.3.
- *
- * NOTE: URL filtering for outbound requests should be enforced at the tool handler level.
- * The sandbox's urlFilter (from createSandbox) should be checked before making any
- * outbound HTTP requests from MCP tools. This is currently the responsibility of
- * the caller (e.g., agent loop or MCP tool implementations).
  */
 
 import type { Database } from "bun:sqlite";

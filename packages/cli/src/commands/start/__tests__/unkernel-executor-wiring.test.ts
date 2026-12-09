@@ -17,9 +17,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { MCPClient, Tool } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema } from "@bound/core";
+import { applyMetricsSchema, applySchema, loadOptionalConfigs } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import {
@@ -31,6 +34,7 @@ import {
 } from "@bound/sandbox";
 import type { McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { createAgentLoopFactory } from "../agent-factory.js";
 import { reconnectResolvedMcpServer, reloadMcpServers } from "../mcp.js";
 import { applySandboxNetworkPolicy, initSandbox } from "../sandbox.js";
@@ -432,5 +436,44 @@ describe("initSandbox network policy (#465)", () => {
 
 		// No sandbox (init failed): a no-op.
 		await applySandboxNetworkPolicy(appContext, null);
+	});
+
+	it("rejects the unenforced HTTP policy keys at load and boots the guest jailed, across reload (#543)", async () => {
+		const configDir = mkdtempSync(join(tmpdir(), "sandbox-network-543-"));
+		try {
+			const writeNetwork = (value: unknown) =>
+				writeFileSync(join(configDir, "network.json"), JSON.stringify(value));
+			const load = async (appContext: AppContext) => {
+				const loaded = await loadOptionalConfigs(configDir);
+				(appContext.optionalConfig as Record<string, unknown>).network = loaded.network;
+				return loaded.network;
+			};
+
+			writeNetwork({ allowedUrlPrefixes: ["https://api.example.com"] });
+			const appContext = makeAppContext(makeDb());
+			const rejected = await load(appContext);
+			expect(rejected?.ok).toBe(false);
+			if (rejected && !rejected.ok) {
+				expect(rejected.error.message).toContain("network.allowedUrlPrefixes is not supported");
+				expect(rejected.error.message).toContain("network.jail");
+			}
+			const { sandbox } = await initSandbox(appContext, new Map(), [], new Set());
+			if (sandbox) executors.push(sandbox.executor);
+			expect(sandbox?.executor.network).toBe("deny");
+
+			// Reload onto the supported contract: jail off opens the network.
+			writeNetwork({ jail: false });
+			expect((await load(appContext))?.ok).toBe(true);
+			await applySandboxNetworkPolicy(appContext, sandbox);
+			expect(sandbox?.executor.network).toBe("allow");
+
+			// Reload back onto an unenforced key: fails closed again.
+			writeNetwork({ jail: false, transform: [{ url: "https://x/", headers: { A: "b" } }] });
+			expect((await load(appContext))?.ok).toBe(false);
+			await applySandboxNetworkPolicy(appContext, sandbox);
+			expect(sandbox?.executor.network).toBe("deny");
+		} finally {
+			await cleanupTmpDir(configDir);
+		}
 	});
 });

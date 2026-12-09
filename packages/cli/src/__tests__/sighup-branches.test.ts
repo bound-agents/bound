@@ -138,7 +138,7 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 		const appContext: TestAppContext = {
 			logger,
 			optionalConfig: {
-				network: { ok: true, value: { allowedUrlPrefixes: [], allowedMethods: [] } },
+				network: { ok: true, value: { jail: false } },
 			},
 		};
 		writeFileSync(join(tempDir, "network.json"), JSON.stringify({ jail: true }));

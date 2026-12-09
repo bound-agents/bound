@@ -32,39 +32,23 @@ An advisory can pause a workflow until an operator reviews and approves the plan
 
 Every state transition requires a note so later reviewers can see why the decision was made. See [Advisories](/bound/interfaces/web-ui/#advisories) for the full list of advisory states and friction entries.
 
-## Restrict sandbox HTTP egress
+## Cut the sandbox off from the network
 
-The `network` section of `config/config.json` (or `config/config.js`) controls the `bms_bash` guest's network jail and outbound HTTP policy for sandbox execution only. Standalone `network.json` and `network.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file. Bound's own model provider, sync, platform connector, and MCP clients remain unaffected.
+The `network` section of `config/config.json` (or `config/config.js`) controls the `bms_bash` guest's network jail for sandbox execution only. Standalone `network.json` and `network.js` files are deprecated; run `boundctl config consolidate --write` to fold legacy files into one unified config file. Bound's own model provider, sync, platform connector, and MCP clients remain unaffected.
 
-By default, the `bms_bash` Linux guest has direct network access through the host's sockets. Allowlist rules (`allowedUrlPrefixes`, `allowedMethods`, and `transform`) do not filter an unjailed `bms_bash` guest using direct network access. To cut the guest off from the network (loopback only), set `"jail": true`.
+By default, the `bms_bash` Linux guest has direct network access through the host's sockets. Access is all-or-nothing: Bound has no per-URL, per-method, or header-injection policy for the guest, and it rejects the old `allowedUrlPrefixes`, `allowedMethods`, and `transform` fields at startup. To cut the guest off from the network (loopback only), set `"jail": true`. Keep credentials out of the guest; use MCP servers or host commands for authenticated APIs.
 
 1. Add or edit the `network` section in `config/config.json` (or `config/config.js`):
 
    ```json
    {
      "network": {
-       "jail": true,
-       "allowedUrlPrefixes": [
-         "https://api.github.com/",
-         "https://status.example.com/"
-       ],
-       "allowedMethods": ["GET", "HEAD"],
-       "transform": [
-         {
-           "url": "https://api.github.com/",
-           "headers": {
-             "Authorization": "Bearer ${GITHUB_READ_TOKEN}"
-           }
-         }
-       ]
+       "jail": true
      }
    }
    ```
 
-   - `jail` (optional, default `false`) boots the `bms_bash` guest without a network device when set to `true`. Because `allowedUrlPrefixes` and `allowedMethods` are optional and default to `[]`, `{ "network": { "jail": true } }` is a complete section on its own.
-   - `allowedUrlPrefixes` (optional, default `[]`) lists the URL prefixes the sandbox HTTP filter allows.
-   - `allowedMethods` (optional, default `[]`) lists the HTTP methods permitted for matching requests.
-   - `transform` injects headers for matching URL prefixes so credentials stay in host environment variables rather than agent prompts or tool arguments.
+   - `jail` (optional, default `false`) boots the `bms_bash` guest without a network device when set to `true`. It is the only field in the section.
 
    To share constants or build rules programmatically, write `config.js` instead. Bound resolves each section from unified `config.js` (which takes precedence over `config.json`) before falling back to deprecated standalone per-section files (where `.js` takes precedence over `.json`), and expands `${ENV_VAR}` references in string values.
 

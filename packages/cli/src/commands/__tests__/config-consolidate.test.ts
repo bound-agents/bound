@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectConfigWarnings, loadConfigWithPrecedence } from "@bound/core";
-import { modelBackendsSchema, networkSchema, unifiedConfigSchema } from "@bound/shared";
+import { modelBackendsSchema, networkSchema, syncSchema, unifiedConfigSchema } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { buildConsolidatedConfig, runConfigConsolidate } from "../config-consolidate";
 
@@ -117,7 +117,7 @@ export default { backends: [{ ...${JSON.stringify(backend)}, price(turn) { retur
 
 		write("config.json", { allowlist });
 		write("sync.json", { hub: "http://hub" });
-		write("network.js", "export default { allowedUrlPrefixes: [] };");
+		write("network.js", "export default { jail: false };");
 		expect(() => buildConsolidatedConfig(dir)).toThrow("require config.js");
 
 		write("config.js", "export default {};");
@@ -128,10 +128,10 @@ export default { backends: [{ ...${JSON.stringify(backend)}, price(turn) { retur
 it("preserves line breaks inside a legacy JavaScript template literal", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "consolidate-template-"));
 	try {
-		writeFileSync(join(dir, "network.js"), "export default { allowedUrlPrefixes: [`a\nb`] };");
+		writeFileSync(join(dir, "sync.js"), "export default { hub: `a\nb` };");
 		await runConfigConsolidate({ configDir: dir, write: true }, { log: () => {} });
-		const network = await loadConfigWithPrecedence(dir, "network", networkSchema);
-		expect(network.ok && network.value.allowedUrlPrefixes).toEqual(["a\nb"]);
+		const sync = await loadConfigWithPrecedence(dir, "sync", syncSchema);
+		expect(sync.ok && sync.value.hub).toBe("a\nb");
 	} finally {
 		await cleanupTmpDir(dir);
 	}
@@ -143,7 +143,7 @@ it("loads and consolidates JS with an export example in a comment and a trailing
 		writeFileSync(join(dir, "network.js"), "// export default {}\nexport default {}; // tail");
 		await runConfigConsolidate({ configDir: dir, write: true }, { log: () => {} });
 		const network = await loadConfigWithPrecedence(dir, "network", networkSchema);
-		expect(network.ok && network.value.allowedUrlPrefixes).toEqual([]);
+		expect(network.ok && network.value.jail).toBe(false);
 	} finally {
 		await cleanupTmpDir(dir);
 	}
