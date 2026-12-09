@@ -388,6 +388,7 @@ export const BOUND_TABLE_COLUMNS = {
 		origin_thread_id: "text?",
 		system_prompt_addition: "text?",
 		allow_fallback: "integer",
+		owner_user_id: "text?",
 	},
 	threads: {
 		id: "text",

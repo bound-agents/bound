@@ -8,7 +8,7 @@ import {
 	listHostsWithLiveness,
 } from "@bound/core";
 import type { Task } from "@bound/shared";
-import { BOUND_NAMESPACE, deterministicUUID, formatError } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, formatError, SYSTEM_TASK_OWNER } from "@bound/shared";
 
 /**
  * Deterministic idempotency key for a single task firing, stable across hosts.
@@ -554,6 +554,7 @@ export function seedHeartbeat(db: Database, siteId: string): void {
 				created_by: "system",
 				thread_id: null,
 				origin_thread_id: null,
+				owner_user_id: SYSTEM_TASK_OWNER,
 				claimed_by: null,
 				claimed_at: null,
 				lease_id: null,
@@ -624,6 +625,7 @@ export function seedConsolidation(db: Database, siteId: string): void {
 				created_by: "system",
 				thread_id: null,
 				origin_thread_id: null,
+				owner_user_id: SYSTEM_TASK_OWNER,
 				claimed_by: null,
 				claimed_at: null,
 				lease_id: null,

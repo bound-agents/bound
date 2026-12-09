@@ -159,6 +159,14 @@ export interface Task extends SoftDeletable {
 	no_quiescence: number;
 	/** 1 when the task opts into its model's fallback chain if the primary model_hint is unresolvable (model-routing §6.3). */
 	allow_fallback: number;
+	/**
+	 * Durable user identity the task runs as: a `users.id`, or
+	 * `SYSTEM_TASK_OWNER` for system-produced tasks. Set by the producer from
+	 * a trusted caller, never from caller-supplied context. NULL only on rows
+	 * written before the column existed; the scheduler resolves those
+	 * fail-closed.
+	 */
+	owner_user_id: string | null;
 	system_prompt_addition: string | null;
 	heartbeat_at: string | null;
 	result: string | null;
@@ -167,6 +175,13 @@ export interface Task extends SoftDeletable {
 	created_by: string | null;
 	modified_at: string;
 }
+
+/**
+ * Owner of system-produced tasks (heartbeat, consolidation, webhook / check /
+ * RSS / connector event bindings). Matches the `user_id` those producers give
+ * their delivery threads. Never assigned from agent tool input.
+ */
+export const SYSTEM_TASK_OWNER = "system";
 
 export interface Webhook extends SoftDeletable {
 	id: string;

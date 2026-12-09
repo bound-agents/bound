@@ -45,6 +45,7 @@ export * from "./queries/connector-bindings-with-task";
 export * from "./queries/cross-thread-summaries";
 export * from "./queries/file-modification-notices";
 export * from "./queries/find-dark-connector-handles";
+export * from "./queries/find-system-producer-binding";
 export * from "./queries/find-task-infra-binding";
 export * from "./queries/find-thread-archive-blocker";
 export * from "./queries/get-check-with-task";

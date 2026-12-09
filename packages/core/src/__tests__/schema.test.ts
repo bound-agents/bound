@@ -1542,6 +1542,54 @@ describe("platform-connectors Phase 1 migrations", () => {
 
 		db.close();
 	});
+
+	it("tasks.owner_user_id is a nullable TEXT column added idempotently, preserving existing rows", () => {
+		const db = createDatabase(dbPath);
+		applySchema(db);
+		applySchema(db);
+		const ownerColumns = () =>
+			(
+				db.query("PRAGMA table_info(tasks)").all() as Array<{
+					name: string;
+					type: string;
+					notnull: number;
+					dflt_value: string | null;
+				}>
+			).filter((c) => c.name === "owner_user_id");
+		expect(ownerColumns()).toEqual([
+			expect.objectContaining({ type: "TEXT", notnull: 0, dflt_value: null }),
+		]);
+
+		// Pre-migration deployment: drop the column, seed a legacy task, upgrade.
+		db.run("ALTER TABLE tasks DROP COLUMN owner_user_id");
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, payload, created_at, modified_at) VALUES ('legacy', 'cron', 'pending', '{}', 'keep me', ?, ?)",
+			[now, now],
+		);
+		applySchema(db);
+		expect(ownerColumns()).toHaveLength(1);
+		const legacy = db
+			.query("SELECT owner_user_id, payload FROM tasks WHERE id = 'legacy'")
+			.get() as { owner_user_id: string | null; payload: string } | null;
+		// Legacy rows migrate to NULL; the scheduler resolves them fail-closed.
+		expect(legacy).toEqual({ owner_user_id: null, payload: "keep me" });
+
+		// Re-applying after an owner is written neither duplicates nor clears it.
+		db.run("UPDATE tasks SET owner_user_id = 'user-a' WHERE id = 'legacy'");
+		applySchema(db);
+		applySchema(db);
+		expect(ownerColumns()).toHaveLength(1);
+		expect(
+			(
+				db.query("SELECT owner_user_id FROM tasks WHERE id = 'legacy'").get() as {
+					owner_user_id: string;
+				}
+			).owner_user_id,
+		).toBe("user-a");
+
+		db.close();
+	});
 });
 
 describe("memory_fts_update trigger scope", () => {

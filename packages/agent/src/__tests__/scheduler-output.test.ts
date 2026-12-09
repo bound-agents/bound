@@ -8,7 +8,7 @@ import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import type { MainAgentLoop } from "../agent-loop";
 import { Scheduler } from "../scheduler";
-import { waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, waitFor } from "./helpers";
 
 describe("R-O3: Task output delivered to original scheduling thread", () => {
 	let dbPath: string;
@@ -22,6 +22,7 @@ describe("R-O3: Task output delivered to original scheduling thread", () => {
 		dbPath = join(tmpdir(), `bound-test-${randomBytes(4).toString("hex")}.db`);
 		db = createDatabase(dbPath);
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 
 		// Set up site_id and host_name
 		db.run("INSERT INTO host_meta (key, value) VALUES (?, ?)", ["site_id", "test-site-123"]);

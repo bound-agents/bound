@@ -588,6 +588,7 @@ export function applySchema(db: Database): void {
 			event_depth     INTEGER DEFAULT 0,
 			no_quiescence   INTEGER DEFAULT 0,
 			allow_fallback  INTEGER NOT NULL DEFAULT 0,
+			owner_user_id   TEXT,
 			heartbeat_at    TEXT,
 			result          TEXT,
 			error           TEXT,
@@ -1505,6 +1506,12 @@ export function applySchema(db: Database): void {
 	// fallback chain when the primary model_hint is unresolvable
 	// (2026-11-21-model-routing.md §6.3). Existing tasks default to opted out.
 	ensureColumn(db, "tasks", "allow_fallback", "INTEGER NOT NULL DEFAULT 0");
+
+	// owner_user_id column on tasks — the durable user identity a task runs as.
+	// Set by every producer from a trusted caller (the scheduling thread's owner)
+	// or the explicit system owner; never derived from a caller-supplied thread
+	// id. Legacy rows stay NULL and are resolved fail-closed by the scheduler.
+	ensureColumn(db, "tasks", "owner_user_id", "TEXT");
 
 	// deleted column on cluster_config — brings it under the soft-delete invariant
 	// (invariant #2). Existing rows default to live (0). Writers soft-delete via

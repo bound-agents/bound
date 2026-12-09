@@ -4,6 +4,17 @@ import { applySchema, findTaskWorkspaceBinding } from "@bound/core";
 import type { ToolContext } from "../../types";
 import { createTaskTool } from "../task";
 
+const OWNER = "user-owner";
+const OTHER = "user-other";
+
+function insertThread(db: Database.Database, id: string, userId: string, deleted = 0): void {
+	const now = new Date().toISOString();
+	db.run(
+		"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, 'web', 'test-site', 0, ?, ?, ?, ?)",
+		[id, userId, now, now, now, deleted],
+	);
+}
+
 function getExecute(tool: ReturnType<typeof createTaskTool>) {
 	const execute = tool.execute;
 	if (!execute) throw new Error("Tool execute is required");
@@ -18,10 +29,12 @@ describe("Native Task Tool", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		applySchema(db);
+		insertThread(db, "caller-thread", OWNER);
 
 		toolContext = {
 			db,
 			siteId,
+			threadId: "caller-thread",
 			eventBus: {
 				on: () => {},
 				off: () => {},
@@ -135,6 +148,7 @@ describe("Native Task Tool", () => {
 		});
 
 		it("should use threadId from context when thread_id param not provided", async () => {
+			insertThread(db, "test-thread-123", OWNER);
 			const contextWithThreadId = {
 				...toolContext,
 				threadId: "test-thread-123",
@@ -152,6 +166,7 @@ describe("Native Task Tool", () => {
 		});
 
 		it("should use explicit thread_id param when provided", async () => {
+			insertThread(db, "explicit-thread-456", OWNER);
 			const tool = createTaskTool(toolContext);
 			const result = await getExecute(tool)({
 				action: "schedule",
@@ -163,6 +178,64 @@ describe("Native Task Tool", () => {
 			const taskId = result.trim();
 			const task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as any;
 			expect(task.origin_thread_id).toBe("explicit-thread-456");
+			expect(task.owner_user_id).toBe(OWNER);
+		});
+
+		describe("ownership provenance", () => {
+			const countTasks = () =>
+				(db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as { n: number }).n;
+
+			it("stores the calling thread's owner as owner_user_id", async () => {
+				const result = await getExecute(createTaskTool(toolContext))({
+					action: "schedule",
+					task_description: "owned",
+					delay: "5m",
+				});
+				const task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(result.trim()) as any;
+				expect(task.owner_user_id).toBe(OWNER);
+				expect(task.origin_thread_id).toBe("caller-thread");
+			});
+
+			it("rejects an explicit thread_id owned by a different user", async () => {
+				insertThread(db, "foreign-thread", OTHER);
+				const result = await getExecute(createTaskTool(toolContext))({
+					action: "schedule",
+					task_description: "borrow identity",
+					delay: "5m",
+					thread_id: "foreign-thread",
+				});
+				expect(result).toMatch(/^Error: .*owned by a different user/);
+				expect(countTasks()).toBe(0);
+			});
+
+			it("rejects an explicit thread_id that is deleted or missing", async () => {
+				insertThread(db, "dead-thread", OWNER, 1);
+				for (const thread_id of ["dead-thread", "no-such-thread"]) {
+					const result = await getExecute(createTaskTool(toolContext))({
+						action: "schedule",
+						task_description: "x",
+						delay: "5m",
+						thread_id,
+					});
+					expect(result).toMatch(/^Error: .*not found or is deleted/);
+				}
+				expect(countTasks()).toBe(0);
+			});
+
+			it("fails closed without a live calling thread", async () => {
+				const noThread = await getExecute(createTaskTool({ ...toolContext, threadId: undefined }))({
+					action: "schedule",
+					task_description: "x",
+					delay: "5m",
+				});
+				expect(noThread).toMatch(/^Error: cannot schedule a task without a calling thread/);
+				insertThread(db, "deleted-caller", OWNER, 1);
+				const deleted = await getExecute(
+					createTaskTool({ ...toolContext, threadId: "deleted-caller" }),
+				)({ action: "schedule", task_description: "x", delay: "5m" });
+				expect(deleted).toMatch(/^Error: calling thread 'deleted-caller' not found or is deleted/);
+				expect(countTasks()).toBe(0);
+			});
 		});
 
 		it("should accept optional payload parameter", async () => {

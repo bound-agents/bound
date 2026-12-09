@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { insertRow, listFreshRemoteMcpEventServers, softDelete } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
-import type { Logger } from "@bound/shared";
+import { type Logger, SYSTEM_TASK_OWNER } from "@bound/shared";
 import { z } from "zod";
 import {
 	createConnectorHandle,
@@ -328,6 +328,7 @@ async function handleAttach(
 			created_by: "system",
 			thread_id: threadId,
 			origin_thread_id: null,
+			owner_user_id: SYSTEM_TASK_OWNER,
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,

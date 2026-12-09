@@ -50,6 +50,7 @@ import {
 	recordSchedulerExecutionDuration,
 } from "./operational-metrics";
 import { resolveRequestFallback } from "./resolve-request-fallback";
+import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
 import {
 	computeFiringKey,
 	computeNextRunAt,
@@ -1862,6 +1863,35 @@ export class Scheduler {
 					}
 				}
 
+				// Ownership provenance: the firing runs as the task's durable owner,
+				// never as this host's default user. Unresolvable or inconsistent
+				// provenance parks the task (fail closed) before any thread is
+				// minted or wakeup row written.
+				const ownership = resolveTaskExecutionOwnership(this.ctx.db, task, this.operatorUserId);
+				if (!ownership.ok) {
+					parkTask(
+						this.ctx.db,
+						task,
+						this.ctx.logger,
+						ownership.error,
+						this.ctx.siteId,
+						leaseId,
+						TASK_OWNERSHIP_PARK_REASON,
+					);
+					schedulerOutcome = "parked_ownership";
+					this.runningTasks.delete(task.id);
+					return;
+				}
+				if (ownership.backfill) {
+					updateRow(
+						this.ctx.db,
+						"tasks",
+						task.id,
+						{ owner_user_id: ownership.ownerUserId },
+						this.ctx.siteId,
+					);
+				}
+
 				let threadId = task.thread_id || randomUUID();
 				const taskNow = new Date().toISOString();
 
@@ -1901,7 +1931,7 @@ export class Scheduler {
 						"threads",
 						{
 							id: threadId,
-							user_id: this.operatorUserId,
+							user_id: ownership.threadUserId,
 							interface: "scheduler",
 							host_origin: this.ctx.siteId,
 							color: 0,

@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
-import { insertRow, listPendingRateLimitParkTasksForThread, updateRow, withTx } from "@bound/core";
+import {
+	findLiveThreadById,
+	insertRow,
+	listPendingRateLimitParkTasksForThread,
+	updateRow,
+	withTx,
+} from "@bound/core";
 import { classifyRouteError } from "@bound/loop";
 import { randomUUID } from "@bound/shared";
 
@@ -149,6 +155,10 @@ export function scheduleRateLimitResume(
 		resets_at: resetsAtIso,
 		attempt: params.attempt,
 	};
+	// The resume runs on the parked thread itself, so it is owned by that
+	// thread's user. A missing/deleted thread leaves the owner NULL, which the
+	// scheduler parks fail-closed instead of guessing an identity.
+	const ownerUserId = findLiveThreadById(db, params.threadId)?.user_id ?? null;
 	withTx(db, () => {
 		cancelRateLimitParkTasks(db, siteId, params.threadId);
 		insertRow(
@@ -167,6 +177,7 @@ export function scheduleRateLimitResume(
 				created_by: siteId,
 				thread_id: params.threadId,
 				origin_thread_id: params.originThreadId ?? params.threadId,
+				owner_user_id: ownerUserId,
 				claimed_by: null,
 				claimed_at: null,
 				lease_id: null,

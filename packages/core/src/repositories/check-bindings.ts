@@ -9,6 +9,7 @@ import {
 	deterministicUUID,
 	MAX_CHECK_TIMEOUT_SECONDS,
 	MIN_CHECK_INTERVAL_SECONDS,
+	SYSTEM_TASK_OWNER,
 } from "@bound/shared";
 import { insertRow, softDelete, updateRow } from "../change-log";
 import { findCheckById, findCheckByName, findCheckDeletedFlagById } from "./checks";
@@ -204,6 +205,7 @@ export function createCheckBinding(
 			created_by: siteId,
 			thread_id: threadId,
 			origin_thread_id: null,
+			owner_user_id: SYSTEM_TASK_OWNER,
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,

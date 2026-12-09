@@ -7,6 +7,7 @@ import { TypedEventEmitter } from "@bound/shared";
 import { getPendingAdvisories } from "../advisories";
 import { Scheduler } from "../scheduler";
 import { reconcileStaleWebhookIntake } from "../webhook-intake-reconciler";
+import { ownFixtureTasksAsSystem } from "./helpers";
 
 const SITE = "site-a";
 const NOW = new Date("2026-06-24T12:00:00.000Z");
@@ -16,6 +17,7 @@ const noopBus = { emit: () => true } as unknown as TypedEventEmitter;
 function makeDb(): Database {
 	const db = new Database(":memory:");
 	applySchema(db);
+	ownFixtureTasksAsSystem(db);
 	return db;
 }
 

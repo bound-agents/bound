@@ -40,7 +40,7 @@ import {
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler, type TaskFirePayload, taskFireIdempotencyKey } from "../scheduler";
-import { waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, waitFor } from "./helpers";
 
 describe("Scheduler task_fire consumer lane", () => {
 	let tmpDir: string;
@@ -52,6 +52,7 @@ describe("Scheduler task_fire consumer lane", () => {
 		tmpDir = mkdtempSync(join(tmpdir(), `sched-taskfire-${randomBytes(4).toString("hex")}-`));
 		db = createDatabase(join(tmpDir, "test.db"));
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 
@@ -598,6 +599,7 @@ describe("Scheduler task_fire producer", () => {
 		tmpDir = mkdtempSync(join(tmpdir(), `sched-taskfire-5c-${randomBytes(4).toString("hex")}-`));
 		db = createDatabase(join(tmpDir, "test.db"));
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 

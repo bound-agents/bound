@@ -28,7 +28,7 @@ import type { Task } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { rescheduleCronTask, rescheduleHeartbeat, Scheduler } from "../scheduler";
-import { sleep, waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
 describe("Scheduler features", () => {
 	let tmpDir: string;
@@ -41,6 +41,7 @@ describe("Scheduler features", () => {
 		const dbPath = join(tmpDir, "test.db");
 		db = createDatabase(dbPath);
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 

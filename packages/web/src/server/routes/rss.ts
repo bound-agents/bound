@@ -12,7 +12,7 @@ import {
 	softDelete,
 	updateRow,
 } from "@bound/core";
-import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, SYSTEM_TASK_OWNER } from "@bound/shared";
 import { Hono } from "hono";
 
 /**
@@ -190,6 +190,7 @@ export function createRssFeedsRoutes(db: Database) {
 						created_by: siteId,
 						thread_id: threadId,
 						origin_thread_id: null,
+						owner_user_id: SYSTEM_TASK_OWNER,
 						claimed_by: null,
 						claimed_at: null,
 						lease_id: null,

@@ -1,0 +1,106 @@
+import type { Database } from "bun:sqlite";
+import { findLiveUserIdById, findSystemProducerBindingForTask, findThreadById } from "@bound/core";
+import { SYSTEM_TASK_OWNER, type Task } from "@bound/shared";
+
+/** Task types the scheduler itself seeds; they are system-owned by construction. */
+const SYSTEM_SEEDED_TASK_TYPES: ReadonlySet<string> = new Set(["heartbeat", "consolidation"]);
+
+/** Park reason for tasks whose ownership provenance cannot be established. */
+export const TASK_OWNERSHIP_PARK_REASON = "task ownership unresolved";
+
+export type TaskExecutionOwnership =
+	| {
+			ok: true;
+			/** Durable owner stored on the task (a `users.id` or `SYSTEM_TASK_OWNER`). */
+			ownerUserId: string;
+			/** `user_id` for any execution thread the scheduler mints for this firing. */
+			threadUserId: string;
+			/** True when the owner was resolved from legacy state and must be persisted. */
+			backfill: boolean;
+	  }
+	| { ok: false; error: string };
+
+/**
+ * Legacy (NULL-owner) rows are backfilled ONLY from provenance written by a
+ * system producer, never from the scheduler's own execution threads: releases
+ * before `owner_user_id` minted every execution thread as the executing host's
+ * default user, so a legacy execution thread records where a task ran, not who
+ * scheduled it. Promoting it would make that wrong identity durable.
+ *
+ * Accepted evidence:
+ * - the scheduler-seeded system types (`heartbeat`, `consolidation`), and
+ * - an `event` task named by a live webhook / check / RSS / connector binding,
+ *   whose delivery thread (when the binding has one) is the task's thread and
+ *   is still owned by `SYSTEM_TASK_OWNER`.
+ *
+ * Everything else is ambiguous and parks.
+ */
+function resolveLegacyOwner(
+	db: Database,
+	task: Pick<Task, "id" | "type" | "thread_id">,
+): string | null {
+	if (SYSTEM_SEEDED_TASK_TYPES.has(task.type)) return SYSTEM_TASK_OWNER;
+	if (task.type !== "event") return null;
+	const binding = findSystemProducerBindingForTask(db, task.id);
+	if (!binding) return null;
+	if (binding.threadId !== null && binding.threadId !== task.thread_id) return null;
+	if (task.thread_id) {
+		const thread = findThreadById(db, task.thread_id);
+		if (!thread || thread.deleted === 1 || thread.user_id !== SYSTEM_TASK_OWNER) return null;
+	}
+	return SYSTEM_TASK_OWNER;
+}
+
+/**
+ * Resolve the identity a task firing runs as.
+ *
+ * - A user-owned task runs as its stored `owner_user_id`, which must be a live
+ *   user; an already-bound execution thread owned by someone else fails closed.
+ * - A system-owned task (`SYSTEM_TASK_OWNER`) mints execution threads as the
+ *   executing host's operator. That is the system-task policy: heartbeat and
+ *   binding handlers act for the operator of the host running them.
+ * - A legacy row (NULL owner) resolves only through `resolveLegacyOwner`.
+ *   `origin_thread_id` and legacy execution threads are never trusted.
+ */
+export function resolveTaskExecutionOwnership(
+	db: Database,
+	task: Pick<Task, "id" | "type" | "thread_id" | "owner_user_id">,
+	operatorUserId: string,
+): TaskExecutionOwnership {
+	let ownerUserId = task.owner_user_id ?? null;
+	let backfill = false;
+
+	if (!ownerUserId) {
+		ownerUserId = resolveLegacyOwner(db, task);
+		if (!ownerUserId) {
+			return {
+				ok: false,
+				error: `task ${task.id} predates task ownership and has no system-producer provenance; its legacy execution thread records the host it ran on, not the user who scheduled it, so it will not run under a guessed identity. Cancel it and schedule a replacement from the owning user's thread.`,
+			};
+		}
+		backfill = true;
+	}
+
+	if (ownerUserId === SYSTEM_TASK_OWNER) {
+		return { ok: true, ownerUserId, threadUserId: operatorUserId, backfill };
+	}
+
+	if (!findLiveUserIdById(db, ownerUserId)) {
+		return {
+			ok: false,
+			error: `task ${task.id} is owned by user ${ownerUserId}, which does not exist or was deleted; the task will not run under another identity.`,
+		};
+	}
+
+	if (task.thread_id) {
+		const bound = findThreadById(db, task.thread_id);
+		if (bound && bound.deleted !== 1 && bound.user_id !== ownerUserId) {
+			return {
+				ok: false,
+				error: `task ${task.id} is owned by user ${ownerUserId} but bound to thread ${task.thread_id} owned by ${bound.user_id}; the task will not run in another user's thread.`,
+			};
+		}
+	}
+
+	return { ok: true, ownerUserId, threadUserId: ownerUserId, backfill };
+}

@@ -28,7 +28,7 @@ import { applyMetricsSchema, applySchema, createDatabase, insertDurableWork } fr
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler } from "../scheduler";
-import { sleep, waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
 describe("Scheduler: task bound to a soft-deleted thread", () => {
 	let tmpDir: string;
@@ -40,6 +40,7 @@ describe("Scheduler: task bound to a soft-deleted thread", () => {
 		tmpDir = mkdtempSync(join(tmpdir(), `sched-deleted-thread-${randomBytes(4).toString("hex")}-`));
 		db = createDatabase(join(tmpDir, "test.db"));
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 

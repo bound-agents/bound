@@ -24,6 +24,7 @@ import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { computeQuiescenceMultiplier, formatIdleDuration, Scheduler } from "../scheduler";
+import { ownFixtureTasksAsSystem } from "./helpers";
 
 describe("computeQuiescenceMultiplier", () => {
 	it("returns 1x for active user (0ms idle)", () => {
@@ -106,6 +107,7 @@ describe("Quiescence note injection", () => {
 		const dbPath = join(tmpDir, "test.db");
 		db = createDatabase(dbPath);
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 

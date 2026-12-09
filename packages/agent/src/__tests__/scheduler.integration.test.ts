@@ -9,7 +9,7 @@ import { applySchema, type createAppContext, createDatabase } from "@bound/core"
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler } from "../scheduler";
-import { sleep, waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
 describe("Scheduler Integration", () => {
 	let tmpDir: string;
@@ -23,6 +23,7 @@ describe("Scheduler Integration", () => {
 
 		db = createDatabase(dbPath);
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 
 		appContext = {
 			db,

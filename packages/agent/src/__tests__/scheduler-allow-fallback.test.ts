@@ -20,7 +20,7 @@ import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler } from "../scheduler";
-import { sleep, waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
 type Validation = { ok: true } | { ok: false; error: string; permanent?: boolean };
 
@@ -34,6 +34,7 @@ describe("Scheduler allow_fallback", () => {
 		tmpDir = mkdtempSync(join(tmpdir(), `sched-fallback-${randomBytes(4).toString("hex")}-`));
 		db = createDatabase(join(tmpDir, "test.db"));
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 

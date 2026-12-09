@@ -92,6 +92,18 @@ Specify runtime behavior in plain language when scheduling or updating a task:
 - **Model fallback:** Allow fallback so Bound uses the model's fallback chain if the pinned model is unavailable when the task fires, while keeping the saved preference intact. Without fallback enabled, an unavailable literal model parks the task.
 - **Failure alerts:** Set how many consecutive failures trigger an operational advisory. The default threshold is 3.
 
+## Preserve user ownership across scheduled runs
+
+When the agent schedules a task from a conversation, the task inherits the calling thread's user as its owner:
+
+- **Context threads:** Referencing another thread for task context requires an active thread belonging to the same user. Bound rejects missing, deleted, or cross-user context threads.
+- **Retries, cron rotation, and child tasks:** Every firing, retry, rotated cron thread, and follow-up task scheduled during a run keeps that owner across hosts. Same-user notifications back to earlier threads succeed, while Bound continues to refuse cross-user notifications.
+- **System tasks:** Heartbeats, memory consolidation, and event tasks for webhooks, scheduled pre-checks, RSS feeds, or platform connectors keep system ownership. When the scheduler creates a new execution thread for a system task, it assigns the executing host's default user; pre-existing system delivery threads keep their system identity.
+
+:::caution[Upgrades and pre-existing user tasks]
+In a multi-host cluster, stop every old daemon across all hosts, upgrade all nodes, and then restart the upgraded nodes, because daemon startup publishes the updated task schema to peers. System tasks and intact webhook, pre-check, RSS, or connector bindings continue running after the upgrade. Earlier user-scheduled tasks without recorded ownership park; cancel them in **Timetable** and schedule replacements from the owning user's thread. See the [task-ownership migration plan](https://github.com/bound-agents/bound/issues/546) for the full rollout procedure.
+:::
+
 ## Bind unattended coding tasks to a workspace
 
 Scheduled tasks have no interactive terminal attached. To give an unattended task access to host file and shell tools, run a headless workspace session against the target Git repository:

@@ -447,13 +447,29 @@ describe("initScheduler — hintless tasks follow the configured cluster default
 		const now = new Date().toISOString();
 		const threadId = crypto.randomUUID();
 		const taskId = crypto.randomUUID();
+		// Scheduler firings run as the task's durable owner, which must be a live
+		// user; the seeded execution thread belongs to that same owner.
+		const ownerUserId = crypto.randomUUID();
+		insertRow(
+			appContext.db,
+			"users",
+			{
+				id: ownerUserId,
+				display_name: "Task Owner",
+				platform_ids: null,
+				first_seen_at: now,
+				modified_at: now,
+				deleted: 0,
+			},
+			appContext.siteId,
+		);
 		if (opts.withThread) {
 			insertRow(
 				appContext.db,
 				"threads",
 				{
 					id: threadId,
-					user_id: crypto.randomUUID(),
+					user_id: ownerUserId,
 					interface: "scheduler",
 					host_origin: appContext.siteId,
 					color: 0,
@@ -484,6 +500,7 @@ describe("initScheduler — hintless tasks follow the configured cluster default
 				modified_at: now,
 				created_by: "system",
 				thread_id: threadId,
+				owner_user_id: ownerUserId,
 				model_hint: opts.taskHint,
 				next_run_at: new Date(Date.now() - 60_000).toISOString(),
 				run_count: 0,

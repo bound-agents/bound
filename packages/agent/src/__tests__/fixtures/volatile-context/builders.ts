@@ -243,6 +243,7 @@ export function makeTask(
 		modified_at: now,
 		deleted: 0,
 		origin_thread_id: null,
+		owner_user_id: null,
 		system_prompt_addition: null,
 	});
 	return taskId;

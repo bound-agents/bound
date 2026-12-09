@@ -32,7 +32,7 @@ import {
 	deriveFiringArtifactId,
 	deriveFiringWakeupIds,
 } from "../task-resolution";
-import { sleep, waitFor } from "./helpers";
+import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
 describe("Scheduler: deterministic firing ids already present (#432)", () => {
 	let tmpDir: string;
@@ -44,6 +44,7 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 		tmpDir = mkdtempSync(join(tmpdir(), `sched-firing-idem-${randomBytes(4).toString("hex")}-`));
 		db = createDatabase(join(tmpDir, "test.db"));
 		applySchema(db);
+		ownFixtureTasksAsSystem(db);
 		applyMetricsSchema(db);
 	});
 

@@ -387,6 +387,7 @@ describe("createWebhookBinding", () => {
 			created_by: SITE_ID,
 			thread_id: binding.threadId,
 			origin_thread_id: null,
+			owner_user_id: "system",
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,

@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
-import { BOUND_NAMESPACE, deterministicUUID, type SignatureFormat } from "@bound/shared";
+import {
+	BOUND_NAMESPACE,
+	deterministicUUID,
+	type SignatureFormat,
+	SYSTEM_TASK_OWNER,
+} from "@bound/shared";
 import { insertRow, updateRow, withTx } from "../change-log";
 import type { SealingKey } from "../credentials/envelope";
 import { sealWebhookSecret } from "../credentials/webhook-secrets";
@@ -76,6 +81,7 @@ export function createWebhookBinding(
 			created_by: siteId,
 			thread_id: threadId,
 			origin_thread_id: null,
+			owner_user_id: SYSTEM_TASK_OWNER,
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,

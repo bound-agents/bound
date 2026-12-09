@@ -1,4 +1,5 @@
 import {
+	findLiveThreadById,
 	findTaskExistenceById,
 	insertRow,
 	parseWorkspaceRef,
@@ -128,6 +129,27 @@ function validateModelHint(modelHint: string, ctx: ToolContext): string | null {
 	return null;
 }
 
+/**
+ * Resolve the trusted owner for a new task: the `user_id` of the live thread
+ * this tool call runs in. Fails closed when the caller has no thread, the
+ * thread is missing or deleted, or it carries no owner.
+ */
+function resolveCallerOwner(
+	ctx: Pick<ToolContext, "db" | "threadId">,
+): { ok: true; userId: string } | { ok: false; error: string } {
+	if (!ctx.threadId) {
+		return { ok: false, error: "Error: cannot schedule a task without a calling thread to own it" };
+	}
+	const caller = findLiveThreadById(ctx.db, ctx.threadId);
+	if (!caller?.user_id) {
+		return {
+			ok: false,
+			error: `Error: calling thread '${ctx.threadId}' not found or is deleted; cannot establish task ownership`,
+		};
+	}
+	return { ok: true, userId: caller.user_id };
+}
+
 function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 	// Validate exactly one trigger type is provided
 	const triggerCount = [input.cron, input.delay, input.on_event].filter(Boolean).length;
@@ -202,7 +224,24 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 		}
 	}
 
-	const threadId = input.thread_id ?? ctx.threadId ?? null;
+	// Ownership provenance: the task runs as the user who owns the CALLING
+	// thread (an authoritative DB row), never as whoever owns a caller-supplied
+	// `thread_id`. An explicit context thread must be live and owned by that
+	// same user; anything else fails closed rather than letting a task borrow a
+	// foreign thread's identity or fall back to a host default user.
+	const owner = resolveCallerOwner(ctx);
+	if (!owner.ok) return owner.error;
+	let threadId: string | null = ctx.threadId ?? null;
+	if (input.thread_id !== undefined && input.thread_id !== ctx.threadId) {
+		const contextThread = findLiveThreadById(ctx.db, input.thread_id);
+		if (!contextThread) {
+			return `Error: thread '${input.thread_id}' not found or is deleted`;
+		}
+		if (contextThread.user_id !== owner.userId) {
+			return `Error: thread '${input.thread_id}' is owned by a different user; a task can only use a thread owned by the user scheduling it`;
+		}
+		threadId = contextThread.id;
+	}
 
 	const workspace = input.workspace?.trim() ? input.workspace.trim() : undefined;
 	if (workspace !== undefined && !parseWorkspaceRef(workspace)) {
@@ -222,6 +261,7 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 			created_by: ctx.siteId,
 			thread_id: null,
 			origin_thread_id: threadId,
+			owner_user_id: owner.userId,
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,
