@@ -184,6 +184,27 @@ Git hooks that start with `#!/bin/sh` or `#!/bin/bash` run under a small built-i
 
 Git inside the AppContainer can't read Windows Credential Manager, so `boundless` brokers credentials from the host. `git push` and `git fetch` over `https://` work for hosts named by the workspace's remotes. Requests for other hosts, or over `http://`, get no credentials and fail without a prompt. SSH remotes are not brokered, and with `sandbox.network: "blocked"` the push still has no network.
 
+### Toolchains, caches, and strict mode on Windows
+
+AppContainer processes cannot read user-profile directories by default, so `boundless` grants read-only access to existing user-profile `PATH` entries and standard toolchain cache subdirectories (.NET and NuGet, Cargo and Rustup, Go, Bun/npm/pnpm/Yarn, Gradle and Maven, pip and uv) while keeping credential-bearing parent folders inaccessible.
+
+For builds that need additional read-only SDKs, caches, or custom environment variables, set `sandbox.readPaths` and `sandbox.env` in `~/.bound/less/config.json`:
+
+```json
+{
+  "sandbox": {
+    "readPaths": ["C:\\sdks\\custom-toolchain", "~/.cache/my-tool"],
+    "env": {
+      "MY_SDK_HOME": "C:\\sdks\\custom-toolchain"
+    }
+  }
+}
+```
+
+For .NET, MSBuild, and NuGet builds, Windows lowbox commands redirect CLI and NuGet scratch caches into the system temporary directory and set `MSBUILDDISABLENODEREUSE=1` and `UseSharedCompilation=false` when unset, preventing MSBuild node reuse and the Roslyn compiler server from hanging on named pipes that AppContainer blocks. Host environment values take precedence over these defaults, and `sandbox.env` overrides both.
+
+When `sandbox.profile` is `"strict"` or `sandbox.denyRead` is configured, the Windows lowbox enforces denial at the OS level by applying a protected DACL without AppContainer allow entries to each existing denied target, even if it sits inside a granted writable root. Run `bound-lowbox.exe revoke-grants` to restore the original DACLs. See [Sandbox configuration](/bound/reference/boundless/#sandbox-configuration) for the full cache list and environment defaults.
+
 ### Windows sandbox is unavailable
 
 On Windows, `boundless` requires unprivileged AppContainer profile creation. If host policy

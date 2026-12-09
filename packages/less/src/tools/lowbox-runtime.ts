@@ -184,7 +184,15 @@ export function buildLowboxArgs(
 	// Test namespaces mint a fresh capability SID per run, so walking the host's
 	// PATH toolchains there would restamp tens of thousands of files per test.
 	const roots = filterDeniedReadonlyRoots(
-		readonlyRoots ?? (testNamespace ? [] : defaultUserPathReadonlyRoots()),
+		[
+			...(readonlyRoots ??
+				(testNamespace
+					? []
+					: [...defaultUserPathReadonlyRoots(), ...userToolchainReadonlyRoots()])),
+			...(cfg.readPaths ?? []),
+		].filter(
+			(path, index, all) => all.findIndex((p) => normalizeKey(p) === normalizeKey(path)) === index,
+		),
 		cfg.denyRead ?? [],
 	);
 	return [
@@ -222,6 +230,9 @@ export function buildLowboxArgs(
 		// User-profile PATH entries (bun, cargo, npm globals, ÃÂ¢ÃÂÃÂ¦) are not readable by
 		// AppContainers by default; grant them read/execute so tools resolve.
 		...roots.flatMap((path) => ["--readonly", path]),
+		// #489: the helper gives each existing deny-read target a protected DACL with every
+		// app-package ACE stripped, applied after all grants so it overrides inherited ones.
+		...lowboxDenyReadTargets(cfg.denyRead ?? []).flatMap((path) => ["--deny-read", path]),
 		// PowerShell would otherwise load $PROFILE from Documents, which the
 		// sandbox cannot read, and print an error before every command.
 		...(isPowerShell(shell) ? ["--shell-arg", "-NoProfile"] : []),
@@ -256,22 +267,26 @@ export function filterDeniedReadonlyRoots(roots: string[], denyRead: readonly st
 }
 
 /**
- * Writable roots (policy cwd, spawn cwd, temp root, worktree gitdirs, operator
- * extras) that equal or contain a deny-read path. The helper grants a writable
- * root with inheritance, so such a root would expose the credential store and
- * the lowbox has no deny-ACE path to subtract it; {@link spawnLowbox} refuses to
- * run instead of silently weakening `strict`.
+ * Existing deny-read targets, resolved through reparse points to their real
+ * path (the helper refuses a reparse-point target) and deduplicated
+ * case-insensitively. Missing paths are dropped: there is nothing to read.
  */
-export function lowboxDenyReadConflicts(
-	writableRoots: string[],
-	denyRead: readonly string[],
-): string[] {
-	if (denyRead.length === 0) return [];
-	const denied = denyRead.flatMap((path) => [normalizeKey(path), normalizeKey(realOrSelf(path))]);
-	return writableRoots.filter((root) => {
-		const keys = [normalizeKey(root), normalizeKey(realOrSelf(root))];
-		return keys.some((key) => denied.some((d) => keyWithin(d, key)));
-	});
+export function lowboxDenyReadTargets(denyRead: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const path of denyRead) {
+		let real: string;
+		try {
+			real = realpathSync.native(path);
+		} catch {
+			continue;
+		}
+		const key = normalizeKey(real);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(real);
+	}
+	return out;
 }
 
 const BROAD_PROFILE_CHILDREN = [
@@ -318,6 +333,63 @@ function defaultUserPathReadonlyRoots(): string[] {
 		defaultPathRootsCache = { key, roots: userPathReadonlyRoots(pathValue, profile) };
 	}
 	return defaultPathRootsCache.roots;
+}
+
+/**
+ * Standard user-profile toolchain cache directories (#474) that exist on disk. Only the
+ * cache/registry subdirectories are listed, never credential-bearing parents (`.cargo`,
+ * `.gradle`, `.m2`, `.ssh`, `.aws`). Results pass through the same broad-container and
+ * other-user rejection as {@link userPathReadonlyRoots}.
+ */
+export function userToolchainReadonlyRoots(
+	profile: string = process.env.USERPROFILE ?? homedir(),
+	env: NodeJS.ProcessEnv = process.env,
+): string[] {
+	if (!profile) return [];
+	const local = env.LOCALAPPDATA ?? join(profile, "AppData", "Local");
+	const roaming = env.APPDATA ?? join(profile, "AppData", "Roaming");
+	const cargo = env.CARGO_HOME ?? join(profile, ".cargo");
+	const gradle = env.GRADLE_USER_HOME ?? join(profile, ".gradle");
+	const gopath = env.GOPATH ?? join(profile, "go");
+	const candidates = [
+		join(profile, ".nuget", "packages"),
+		env.NUGET_PACKAGES,
+		join(local, "NuGet", "v3-cache"),
+		join(local, "NuGet", "plugins-cache"),
+		join(profile, ".dotnet", "tools"),
+		env.DOTNET_ROOT && normalizeKey(env.DOTNET_ROOT).startsWith(`${normalizeKey(profile)}\\`)
+			? env.DOTNET_ROOT
+			: undefined,
+		join(cargo, "registry"),
+		join(cargo, "git"),
+		join(cargo, "bin"),
+		env.RUSTUP_HOME ?? join(profile, ".rustup"),
+		env.GOMODCACHE,
+		join(gopath, "pkg"),
+		join(profile, ".bun", "install", "cache"),
+		env.NPM_CONFIG_CACHE ?? env.npm_config_cache,
+		join(local, "npm-cache"),
+		join(roaming, "npm-cache"),
+		join(local, "pnpm"),
+		join(local, "Yarn"),
+		join(gradle, "caches"),
+		join(gradle, "wrapper"),
+		join(profile, ".m2", "repository"),
+		join(local, "pip"),
+		join(local, "uv"),
+		join(profile, ".cache", "pip"),
+		join(profile, ".cache", "uv"),
+	].filter((path): path is string => typeof path === "string" && path.length > 0);
+	const existing = candidates.filter((path) => {
+		try {
+			return statSync(path).isDirectory();
+		} catch {
+			return false;
+		}
+	});
+	// Reuse PATH-root rejection: feed the candidates as a synthetic PATH. Link discovery inside
+	// large cache dirs is skipped by SMALL_BIN_DIR_LIMIT.
+	return userPathReadonlyRoots(existing.join(";"), profile, env);
 }
 
 const SMALL_BIN_DIR_LIMIT = 64;
@@ -505,23 +577,6 @@ export async function spawnLowbox(
 	testNamespace?: string,
 	options: SpawnLowboxOptions = {},
 ): Promise<SandboxSpawnResult> {
-	const conflicts = lowboxDenyReadConflicts(
-		[
-			policyCwd,
-			cwd,
-			process.env.TEMP ?? cwd,
-			...(cfg.gitWorktreeMetadata
-				? [cfg.gitWorktreeMetadata.gitdir, cfg.gitWorktreeMetadata.commondir]
-				: []),
-			...cfg.writablePaths,
-		],
-		cfg.denyRead ?? [],
-	);
-	if (conflicts.length > 0) {
-		throw new Error(
-			`Filesystem sandbox refused: writable root(s) ${conflicts.join(", ")} contain a deny-read path (strict profile / sandbox.denyRead). The AppContainer lowbox cannot hide a credential store inside a granted root; move the workspace or remove the overlapping sandbox.writablePaths entry.`,
-		);
-	}
 	const helper = resolveLowboxHelperPath();
 	const controlFd = 3;
 	// #414: git inside the lowbox gets credentials only through the get-only host broker,
@@ -567,7 +622,7 @@ export async function spawnLowbox(
 	try {
 		child = (options.spawn ?? spawn)(helper, args, {
 			cwd,
-			env: buildLowboxEnv(undefined, { helperPath: helper }),
+			env: buildLowboxEnv(undefined, { helperPath: helper, extraEnv: cfg.env }),
 			stdio: ["ignore", "pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});

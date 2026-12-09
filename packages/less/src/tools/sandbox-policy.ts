@@ -150,6 +150,8 @@ export const STRICT_DENY_READ_PATHS: readonly string[] = [
 	".kube",
 	".docker/config.json",
 	".config/gh",
+	// Windows gh stores hosts.yml (OAuth tokens) under %APPDATA%.
+	"AppData/Roaming/GitHub CLI",
 	".config/hub",
 	".config/gcloud",
 	".config/op",
@@ -214,6 +216,10 @@ export interface ResolvedSandboxConfig {
 	 * {@link STRICT_DENY_READ_PATHS} plus any operator `denyRead` entries.
 	 */
 	denyRead?: string[];
+	/** Absolute extra read-only paths granted to sandboxed commands (`sandbox.readPaths`). */
+	readPaths?: string[];
+	/** Extra environment variables injected into sandboxed commands (`sandbox.env`). */
+	env?: Record<string, string>;
 }
 
 /**
@@ -229,6 +235,8 @@ export type SandboxSetting =
 			onUnavailable?: SandboxOnUnavailable;
 			profile?: SandboxProfile;
 			denyRead?: string[];
+			readPaths?: string[];
+			env?: Record<string, string>;
 	  };
 
 /**
@@ -457,6 +465,18 @@ export function resolveSandboxConfig(
 					onUnavailable: options.onUnavailable ?? "error",
 					profile,
 					...(denyRead.length > 0 ? { denyRead } : {}),
+					...((options.readPaths ?? []).length > 0
+						? {
+								readPaths: [
+									...new Set(
+										(options.readPaths ?? []).map((entry) => expandDenyReadEntry(entry, home)),
+									),
+								],
+							}
+						: {}),
+					...(options.env && Object.keys(options.env).length > 0
+						? { env: { ...options.env } }
+						: {}),
 				};
 	// This runs while Boundless creates its tool session, before the model can
 	// create or rewrite cwd/.git. Failure is intentionally fail-closed: linked

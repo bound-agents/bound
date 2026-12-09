@@ -78,6 +78,8 @@ const sandboxConfigSchema = z
 		// commands and file tools; `denyRead` adds operator paths on top.
 		profile: z.enum(["default", "strict"]).default("default"),
 		denyRead: z.array(z.string().min(1)).default([]),
+		readPaths: z.array(z.string().min(1)).default([]),
+		env: z.record(z.string().min(1), z.string()).default({}),
 	})
 	.strict();
 

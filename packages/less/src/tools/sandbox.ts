@@ -234,7 +234,7 @@ export async function spawnSandboxed(
 		// lifecycle scripts that compile native addons) work under write
 		// confinement; both default to home-directory caches outside the writable
 		// roots. See `nonInteractiveEnv` for the full rationale.
-		environment: nonInteractiveEnv({ confineInstallCaches: true }),
+		environment: { ...nonInteractiveEnv({ confineInstallCaches: true }), ...(cfg.env ?? {}) },
 		// Seatbelt gets the Mach-lookup escape hatch; elsewhere the
 		// abstract "process" intent resolves to the host's native backend
 		// (bubblewrap on Linux).

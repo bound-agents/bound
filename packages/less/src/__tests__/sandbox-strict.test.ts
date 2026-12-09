@@ -23,7 +23,8 @@ import { createCopyTool } from "../tools/copy";
 import {
 	buildLowboxArgs,
 	filterDeniedReadonlyRoots,
-	lowboxDenyReadConflicts,
+	lowboxDenyReadTargets,
+	userToolchainReadonlyRoots,
 } from "../tools/lowbox-runtime";
 import { createReadTool } from "../tools/read";
 import { createReadStructureTool } from "../tools/read-structure";
@@ -391,6 +392,41 @@ describe("file tools honor strict", () => {
 	});
 });
 
+describe("Windows lowbox toolchain cache roots (#474)", () => {
+	it("grants cache subdirectories but never credential-bearing parents", () => {
+		const profile = mkdtempSync(join(tmpdir(), "bound-toolchain-"));
+		try {
+			for (const dir of [
+				".cargo/registry",
+				".gradle/caches",
+				".m2/repository",
+				".nuget/packages",
+				".ssh",
+			]) {
+				mkdirSync(join(profile, dir), { recursive: true });
+			}
+			const roots = userToolchainReadonlyRoots(profile, {
+				LOCALAPPDATA: join(profile, "AppData", "Local"),
+				APPDATA: join(profile, "AppData", "Roaming"),
+			}).map((root) => root.toLowerCase().replace(/\//g, "\\"));
+			const key = (dir: string) => join(profile, dir).toLowerCase().replace(/\//g, "\\");
+			for (const dir of [
+				".cargo/registry",
+				".gradle/caches",
+				".m2/repository",
+				".nuget/packages",
+			]) {
+				expect(roots.some((root) => root.endsWith(key(dir).slice(-12)))).toBe(true);
+			}
+			for (const dir of [".cargo", ".gradle", ".m2", ".ssh"]) {
+				expect(roots.some((root) => root.endsWith(`\\${dir}`))).toBe(false);
+			}
+		} finally {
+			rmSync(profile, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("Windows lowbox strict grants", () => {
 	const shell = {
 		command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
@@ -435,11 +471,26 @@ describe("Windows lowbox strict grants", () => {
 		expect(readonly).toEqual(["C:\\Users\\alice\\.bun\\bin"]);
 	});
 
-	it("flags writable roots that would expose a credential store", () => {
-		expect(
-			lowboxDenyReadConflicts(["C:\\work", "C:\\Users\\alice", "C:\\Users\\alice\\.ssh\\x"], deny),
-		).toEqual(["C:\\Users\\alice"]);
-		expect(lowboxDenyReadConflicts(["C:\\Users\\alice"], [])).toEqual([]);
+	it("passes existing deny targets to the helper as --deny-read", () => {
+		const dir = mkdtempSync(join(tmpdir(), "deny-args-"));
+		const secret = join(dir, "secrets");
+		mkdirSync(secret);
+		try {
+			const cfg: ResolvedSandboxConfig = {
+				enabled: true,
+				writablePaths: [],
+				network: "open",
+				onUnavailable: "error",
+				profile: "strict",
+				denyRead: [secret, secret, join(dir, "missing")],
+			};
+			const args = buildLowboxArgs("echo hi", dir, dir, shell, cfg, "C:\\temp", "3", undefined, []);
+			const denied = args.flatMap((a, i) => (a === "--deny-read" ? [args[i + 1]] : []));
+			expect(denied).toEqual([realpathSync.native(secret)]);
+			expect(lowboxDenyReadTargets([])).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("keeps Bound key files out of granted roots (R-CS5)", () => {
@@ -454,9 +505,6 @@ describe("Windows lowbox strict grants", () => {
 				keys,
 			),
 		).toEqual(["C:\\Users\\alice\\.bun\\bin"]);
-		expect(
-			lowboxDenyReadConflicts(["C:\\Users\\alice\\bound", "C:\\Users\\alice\\repo"], keys),
-		).toEqual(["C:\\Users\\alice\\bound"]);
 	});
 });
 
@@ -521,3 +569,46 @@ describe.skipIf(!availability.supported || nested || process.platform === "win32
 		});
 	},
 );
+
+describe("sandbox.readPaths and sandbox.env", () => {
+	it("parses readPaths and env from config", async () => {
+		const dir = join(root, "cfg-rp");
+		mkdirSync(dir);
+		writeFileSync(
+			join(dir, "config.json"),
+			JSON.stringify({ sandbox: { readPaths: ["~/sdk"], env: { DOTNET_ROOT: "C:\\dotnet" } } }),
+		);
+		const sandbox = (await loadConfig(dir)).sandbox;
+		if (typeof sandbox !== "object") throw new Error("expected object sandbox");
+		expect(sandbox.readPaths).toEqual(["~/sdk"]);
+		expect(sandbox.env).toEqual({ DOTNET_ROOT: "C:\\dotnet" });
+	});
+
+	it("resolveSandboxConfig expands ~ and dedupes readPaths, and copies env", () => {
+		const cfg = resolveSandboxConfig(
+			{ readPaths: ["~/sdk", "~/sdk", join(home, "sdk"), "~"], env: { A: "1" } },
+			work,
+			home,
+		);
+		expect(cfg.readPaths).toEqual([join(home, "sdk"), home]);
+		expect(cfg.env).toEqual({ A: "1" });
+	});
+
+	it("resolveSandboxConfig omits empty readPaths and env", () => {
+		const cfg = resolveSandboxConfig({ readPaths: [], env: {} }, work, home);
+		expect(cfg.readPaths).toBeUndefined();
+		expect(cfg.env).toBeUndefined();
+	});
+
+	it("applySandboxOverride allow preserves readPaths/env; off drops them", () => {
+		const base = resolveSandboxConfig({ readPaths: ["~/sdk"], env: { A: "1" } }, work, home);
+		const allowed = applySandboxOverride(base, { mode: "allow", writablePaths: [root] });
+		expect(allowed.readPaths).toEqual([join(home, "sdk")]);
+		expect(allowed.env).toEqual({ A: "1" });
+		expect(allowed.writablePaths).toContain(root);
+		const off = applySandboxOverride(base, { mode: "off" });
+		expect(off.enabled).toBe(false);
+		expect(off.readPaths).toBeUndefined();
+		expect(off.env).toBeUndefined();
+	});
+});

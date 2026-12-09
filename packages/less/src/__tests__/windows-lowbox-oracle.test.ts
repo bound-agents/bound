@@ -1541,6 +1541,255 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		}
 	});
 
+	it("denies read on deny-read targets inside a writable root, then revoke-grants restores them (#489)", async () => {
+		const helper = lowboxHelperPath() as string;
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-deny-${runId}`);
+		const secrets = join(cwd, "secrets");
+		const creds = join(cwd, "creds.txt");
+		mkdirSync(secrets, { recursive: true });
+		writeFileSync(join(secrets, "inner.txt"), "inner-secret");
+		writeFileSync(creds, "cred-secret");
+		writeFileSync(join(cwd, "open.txt"), "open-ok");
+		const sddlOf = (path: string) =>
+			spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", `(Get-Acl -LiteralPath '${path}').Sddl`],
+				{
+					encoding: "utf8",
+					windowsHide: true,
+				},
+			).stdout.trim();
+		const run = async (denyRead: string[]) => {
+			const base = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				cwd,
+			);
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				{ ...base, denyRead },
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const probe = [
+				["INNER", join(secrets, "inner.txt")],
+				["CREDS", creds],
+				["OPEN", join(cwd, "open.txt")],
+			]
+				.map(
+					([id, path]) =>
+						`try { Get-Content -LiteralPath '${path}' -ErrorAction Stop | Out-Null; '${id}=read' } catch [System.UnauthorizedAccessException] { '${id}=denied' } catch { '${id}=error ' + $_.Exception.GetType().Name }`,
+				)
+				.join("; ");
+			const result = await tool(
+				{ command: probe, timeout: 60_000 },
+				new AbortController().signal,
+				cwd,
+			);
+			const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+			return { text, lines: new Set(text.split(/\r?\n/).map((line) => line.trim())) };
+		};
+		try {
+			const originalSecrets = sddlOf(secrets);
+			const originalCreds = sddlOf(creds);
+			const denied = await run([secrets, creds]);
+			expect(denied.lines.has("INNER=denied"), denied.text).toBe(true);
+			expect(denied.lines.has("CREDS=denied"), denied.text).toBe(true);
+			expect(denied.lines.has("OPEN=read"), denied.text).toBe(true);
+			const revoke = spawnSync(helper, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stdout + revoke.stderr).toBe(0);
+			expect(sddlOf(secrets)).toBe(originalSecrets);
+			expect(sddlOf(creds)).toBe(originalCreds);
+			const open = await run([]);
+			expect(open.lines.has("INNER=read"), open.text).toBe(true);
+			expect(open.lines.has("CREDS=read"), open.text).toBe(true);
+			expect(open.lines.has("OPEN=read"), open.text).toBe(true);
+		} finally {
+			spawnSync(helper, ["revoke-grants", "--test-namespace", runId], { windowsHide: true });
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it("strips explicit app-package ALLOW ACEs from descendants of a denied directory (#489)", async () => {
+		const helper = lowboxHelperPath() as string;
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-denychild-${runId}`);
+		const secrets = join(cwd, "secrets");
+		const child = join(secrets, "hosts.yml");
+		const frozenChild = join(secrets, "frozen.yml");
+		mkdirSync(secrets, { recursive: true });
+		writeFileSync(child, "oauth-token");
+		writeFileSync(frozenChild, "frozen-token");
+		const sddlOf = (path: string) =>
+			spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", `(Get-Acl -LiteralPath '${path}').Sddl`],
+				{
+					encoding: "utf8",
+					windowsHide: true,
+				},
+			).stdout.trim();
+		// Explicit ALLOW for ALL APPLICATION PACKAGES, the shape an earlier grant leaves behind.
+		const stamp = spawnSync("icacls", [child, "/grant", "*S-1-15-2-1:(R)"], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		expect(stamp.status, stamp.stdout + stamp.stderr).toBe(0);
+		// Protected child DACL with an INHERITED_ACE-flagged app-package ALLOW (D:P + ID): parent
+		// propagation skips protected children, so the detector must flag this too.
+		const stampFrozen = spawnSync(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-Command",
+				`$p = '${frozenChild}'; $acl = Get-Acl -LiteralPath $p; $sddl = $acl.Sddl -replace 'D:AI', 'D:P(A;ID;FR;;;AC)'; $acl.SetSecurityDescriptorSddlForm($sddl); Set-Acl -LiteralPath $p -AclObject $acl`,
+			],
+			{ encoding: "utf8", windowsHide: true },
+		);
+		expect(stampFrozen.status, stampFrozen.stdout + stampFrozen.stderr).toBe(0);
+		const run = async (denyRead: string[]) => {
+			const base = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				cwd,
+			);
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				{ ...base, denyRead },
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const result = await tool(
+				{
+					command: [
+						`try { Get-Content -LiteralPath '${child}' -ErrorAction Stop | Out-Null; 'CHILD=read' } catch [System.UnauthorizedAccessException] { 'CHILD=denied' } catch { 'CHILD=error ' + $_.Exception.GetType().Name }`,
+						`try { Get-Content -LiteralPath '${frozenChild}' -ErrorAction Stop | Out-Null; 'FROZEN=read' } catch [System.UnauthorizedAccessException] { 'FROZEN=denied' } catch { 'FROZEN=error ' + $_.Exception.GetType().Name }`,
+					].join("; "),
+					timeout: 60_000,
+				},
+				new AbortController().signal,
+				cwd,
+			);
+			return result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+		};
+		try {
+			const originalSecrets = sddlOf(secrets);
+			const originalChild = sddlOf(child);
+			const originalFrozen = sddlOf(frozenChild);
+			// S-1-15-2-1 renders as the SDDL alias AC.
+			expect(originalChild).toContain("(A;;FR;;;AC)");
+			expect(originalFrozen).toContain("D:P");
+			expect(originalFrozen).toContain(";;;AC)");
+			const denied = await run([secrets]);
+			expect(denied, denied).toContain("CHILD=denied");
+			expect(denied, denied).toContain("FROZEN=denied");
+			expect(sddlOf(child)).not.toContain("(A;;FR;;;AC)");
+			expect(sddlOf(frozenChild)).not.toContain(";;;AC)");
+			const revoke = spawnSync(helper, ["revoke-grants", "--test-namespace", runId], {
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(revoke.status, revoke.stdout + revoke.stderr).toBe(0);
+			expect(sddlOf(secrets)).toBe(originalSecrets);
+			expect(sddlOf(secrets)).not.toContain("D:P");
+			expect(sddlOf(child)).toBe(originalChild);
+			expect(sddlOf(frozenChild)).toBe(originalFrozen);
+			const open = await run([]);
+			expect(open, open).toContain("CHILD=read");
+			expect(open, open).toContain("FROZEN=read");
+		} finally {
+			spawnSync(helper, ["revoke-grants", "--test-namespace", runId], { windowsHide: true });
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it("grants read on sandbox.readPaths outside every writable root (#474 readPaths)", async () => {
+		const helper = lowboxHelperPath() as string;
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-readpaths-${runId}`);
+		const extra = join(process.env.LOCALAPPDATA as string, `bound-lowbox-readpaths-${runId}`);
+		const file = join(extra, "sdk.txt");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(extra, { recursive: true });
+		writeFileSync(file, "sdk-ok");
+		const run = async (readPaths: string[]) => {
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				resolveSandboxConfig(
+					{ writablePaths: [], network: "blocked", onUnavailable: "error", readPaths },
+					cwd,
+				),
+				{ info: () => {}, warn: () => {} },
+				runId,
+			);
+			const result = await tool(
+				{
+					command: `try { Get-Content -LiteralPath '${file}' -ErrorAction Stop | Out-Null; 'EXTRA=read' } catch { 'EXTRA=denied' }`,
+					timeout: 60_000,
+				},
+				new AbortController().signal,
+				cwd,
+			);
+			return result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+		};
+		try {
+			const without = await run([]);
+			expect(without, without).toContain("EXTRA=denied");
+			const withPaths = await run([extra]);
+			expect(withPaths, withPaths).toContain("EXTRA=read");
+		} finally {
+			spawnSync(helper, ["revoke-grants", "--test-namespace", runId], { windowsHide: true });
+			rmSync(extra, { recursive: true, force: true });
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
+	it.skipIf(!Bun.which("dotnet"))(
+		"runs the dotnet CLI inside the lowbox (#474)",
+		async () => {
+			const helper = lowboxHelperPath() as string;
+			expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+			const runId = newRunId();
+			const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-dotnet-${runId}`);
+			mkdirSync(cwd, { recursive: true });
+			try {
+				const tool = createBashTool(
+					"windows-latest",
+					resolveShell(undefined),
+					resolveSandboxConfig(
+						{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+						cwd,
+					),
+					{ info: () => {}, warn: () => {} },
+					runId,
+				);
+				const result = await tool(
+					{
+						command: 'dotnet --list-sdks; dotnet --version; "DOTNET_EXIT=$LASTEXITCODE"',
+						timeout: 120_000,
+					},
+					new AbortController().signal,
+					cwd,
+				);
+				const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+				expect(text, text).toContain("DOTNET_EXIT=0");
+				expect(text, text).not.toMatch(/\.dotnet.*(denied|Permission)/i);
+			} finally {
+				spawnSync(helper, ["revoke-grants", "--test-namespace", runId], { windowsHide: true });
+				await removeFixtureAfterHandlesClose(cwd);
+			}
+		},
+		180_000,
+	);
+
 	it("grants read on core.excludesfile named by the global git config, then revokes it (#360)", async () => {
 		const helper = lowboxHelperPath() as string;
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();

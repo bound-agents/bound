@@ -621,3 +621,25 @@ it.skipIf(process.platform !== "win32")(
 		}
 	},
 );
+
+it("buildLowboxEnv: operator sandbox.env overrides defaults but never the credential broker", async () => {
+	const { buildLowboxEnv } = await import("../tools/git-credential-env");
+	const env = buildLowboxEnv(
+		{ PATH: "C:\\bin", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "a.b", GIT_CONFIG_VALUE_0: "c" },
+		{
+			helperPath: "C:\\h\\bound-lowbox.exe",
+			pipeName: "\\\\.\\pipe\\x",
+			extraEnv: {
+				PATH: "C:\\override",
+				BOUND_CREDENTIAL_PIPE: "evil",
+				GIT_CONFIG_COUNT: "0",
+				GIT_TERMINAL_PROMPT: "1",
+			},
+		},
+	);
+	expect(env.PATH).toBe("C:\\override");
+	expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+	expect(env.BOUND_CREDENTIAL_PIPE).toBe("\\\\.\\pipe\\x");
+	expect(env.GIT_CONFIG_COUNT).toBe("2");
+	expect(env.GIT_CONFIG_VALUE_1).toBe("!'C:/h/bound-lowbox.exe' credential-helper");
+});

@@ -511,7 +511,8 @@ std::wstring credentialBrokerPipe;
 bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd,
 	std::wstring& shell, std::wstring& shellFlag, std::wstring& command, std::wstring& network,
 	std::vector<std::wstring>& writable, std::vector<std::wstring>& gitProtected,
-	std::vector<std::wstring>& readonly, std::vector<std::wstring>& shellArgs, std::wstring& namespaceValue) {
+	std::vector<std::wstring>& readonly, std::vector<std::wstring>& shellArgs, std::wstring& namespaceValue,
+	std::vector<std::wstring>& denyRead) {
 	if (argc < 2 || std::wstring(argv[1]) != L"spawn") return false;
 	for (int i = 2; i < argc; i += 2) {
 		if (i + 1 >= argc) return false;
@@ -527,6 +528,7 @@ bool parseArguments(int argc, wchar_t** argv, HANDLE& control, std::wstring& cwd
 		else if (flag == L"--writable") writable.push_back(value);
 		else if (flag == L"--git-protected") gitProtected.push_back(value);
 		else if (flag == L"--readonly") readonly.push_back(value);
+		else if (flag == L"--deny-read") denyRead.push_back(value);
 		else if (flag == L"--shell-arg") shellArgs.push_back(value);
 		else if (flag == L"--test-namespace") namespaceValue = value;
 		else if (flag == L"--credential-broker") credentialBrokerPipe = value;
@@ -2959,10 +2961,21 @@ std::vector<std::wstring> userConfigCandidates() {
 	return out;
 }
 
-void grantUserConfigReads(const Capability& base, PSID allApplicationPackages) {
+bool pathOverlaps(const std::wstring& a, const std::wstring& b) {
+	const std::wstring la = lowerPath(a), lb = lowerPath(b);
+	return la == lb || la.rfind(lb + L"\\", 0) == 0 || lb.rfind(la + L"\\", 0) == 0;
+}
+
+void grantUserConfigReads(const Capability& base, PSID allApplicationPackages,
+	const std::vector<std::wstring>& denyRead = {}) {
 	for (const auto& raw : userConfigCandidates()) {
 		const std::wstring path = fullPath(raw);
 		if (path.empty() || pathHasGitSegment(path)) continue;
+		bool denied = false;
+		for (const auto& deny : denyRead) {
+			if (!deny.empty() && pathOverlaps(path, fullPath(deny))) denied = true;
+		}
+		if (denied) continue;
 		const DWORD attributes = GetFileAttributesW(path.c_str());
 		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
 		if (containsReparsePoint(path)) {
@@ -3064,6 +3077,210 @@ bool protectGitSurfacePersistent(const std::wstring& rawPath, const Capability& 
 	if (status != ERROR_SUCCESS) {
 		SetLastError(status);
 		return false;
+	}
+	return true;
+}
+
+// True when dacl carries an ALLOW ACE naming an app-package/capability SID that will survive
+// protecting an ancestor: any explicit ACE, or any ACE on a protected DACL (where inherited-flagged
+// entries are frozen and not recomputed by parent propagation).
+bool hasExplicitPackageAllow(PACL dacl, bool protectedDacl) {
+	for (DWORD index = 0; dacl && index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return true;
+		const auto* header = static_cast<ACE_HEADER*>(raw);
+		if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+		if (!protectedDacl && (header->AceFlags & INHERITED_ACE)) continue;
+		const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+		if (isAppPackageSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)))) return true;
+	}
+	return false;
+}
+
+// Collects every descendant of directory (never entering reparse points) whose DACL holds an
+// explicit app-package/capability ALLOW ACE. Protecting the denied root only replaces inherited
+// ACEs below it; explicit ones survive and AppContainer tokens keep traverse-bypass, so such a
+// child stays openable by full path unless it is stripped too.
+bool collectPackageAllowedDescendants(const std::wstring& directory, std::vector<std::wstring>& out) {
+	WIN32_FIND_DATAW entry{};
+	HANDLE find = FindFirstFileExW((directory + L"\\*").c_str(), FindExInfoBasic, &entry,
+		FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+	if (find == INVALID_HANDLE_VALUE) return true;
+	bool ok = true;
+	do {
+		const std::wstring name = entry.cFileName;
+		if (name == L"." || name == L"..") continue;
+		if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+			ok = false;
+			SetLastError(ERROR_ACCESS_DENIED);
+			break;
+		}
+		const std::wstring child = directory + L"\\" + name;
+		PACL dacl = nullptr;
+		PSECURITY_DESCRIPTOR descriptor = nullptr;
+		const DWORD status = GetNamedSecurityInfoW(child.c_str(), SE_FILE_OBJECT,
+			DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &descriptor);
+		if (status != ERROR_SUCCESS) {
+			SetLastError(status);
+			ok = false;
+			break;
+		}
+		SECURITY_DESCRIPTOR_CONTROL control{};
+		DWORD revision{};
+		const bool flagged = !GetSecurityDescriptorControl(descriptor, &control, &revision) ||
+			hasExplicitPackageAllow(dacl, (control & SE_DACL_PROTECTED) != 0);
+		LocalFree(descriptor);
+		if (flagged) out.push_back(child);
+		if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ok = collectPackageAllowedDescendants(child, out);
+	} while (ok && FindNextFileW(find, &entry));
+	FindClose(find);
+	return ok;
+}
+
+// Removes every explicit app-package/capability ALLOW ACE from one descendant, keeping its
+// protection bit. The original DACL goes to the ledger first so revoke-grants restores it.
+bool stripDescendantPackageAllows(const std::wstring& path) {
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+		nullptr, nullptr, &dacl, nullptr, &descriptor);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	const bool isProtected = (control & SE_DACL_PROTECTED) != 0;
+	LPWSTR sddl = nullptr;
+	if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+		DACL_SECURITY_INFORMATION, &sddl, nullptr)) return false;
+	const std::wstring original = sddl;
+	LocalFree(sddl);
+	const DWORD capacity = dacl ? dacl->AclSize : static_cast<DWORD>(sizeof(ACL));
+	std::vector<unsigned char> storage(capacity);
+	PACL filtered = reinterpret_cast<PACL>(storage.data());
+	if (!InitializeAcl(filtered, capacity, ACL_REVISION)) return false;
+	for (DWORD index = 0; dacl && index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return false;
+		const auto* header = static_cast<ACE_HEADER*>(raw);
+		// Unprotected objects get inherited ACEs recomputed from the parent on write.
+		if (!isProtected && (header->AceFlags & INHERITED_ACE)) continue;
+		if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+			const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw);
+			if (isAppPackageSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)))) continue;
+		}
+		if (!AddAce(filtered, ACL_REVISION, MAXDWORD, raw, header->AceSize)) return false;
+	}
+	if (!appendLedger(L"PROTECT\t" + original + L"\t" + path)) {
+		SetLastError(ERROR_WRITE_FAULT);
+		return false;
+	}
+	++aclWrites;
+	status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+		DACL_SECURITY_INFORMATION |
+			(isProtected ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION),
+		nullptr, nullptr, filtered, nullptr);
+	SetLastError(status);
+	return status == ERROR_SUCCESS;
+}
+
+// Persistent read denial for one --deny-read target (#489). The AppContainer access check ignores
+// ACCESS_DENIED_ACE entries naming S-1-15-* SIDs, so a DENY ACE cannot work. Instead the DACL is
+// made protected with every app-package/capability ACE stripped: the lowbox token then has no ALLOW
+// path to the object regardless of writable/readonly grants on ancestors. The original DACL is
+// saved to the ledger as a PROTECT line so revoke-grants restores it exactly. A target already in
+// that shape is left untouched (O(1) warm path).
+bool protectDenyReadPersistent(const std::wstring& rawPath) {
+	std::wstring path = fullPath(rawPath);
+	while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+	const DWORD attributes = GetFileAttributesW(path.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES) return true;
+	if (path.empty() || containsReparsePoint(path)) {
+		SetLastError(ERROR_ACCESS_DENIED);
+		return false;
+	}
+	const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+	PACL dacl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+		nullptr, nullptr, &dacl, nullptr, &descriptor);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, &LocalFree);
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision{};
+	if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) return false;
+	bool packageAllowed = false;
+	for (DWORD index = 0; dacl && index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return false;
+		const auto* header = static_cast<ACE_HEADER*>(raw);
+		if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+		const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+		if (isAppPackageSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)))) packageAllowed = true;
+	}
+	// SetNamedSecurityInfoW propagation follows junctions inside the subtree, so a denied directory
+	// holding any reparse point fails closed instead of carrying the rewrite outside it.
+	if (directory && subtreeHasReparsePoint(path)) {
+		SetLastError(ERROR_ACCESS_DENIED);
+		return false;
+	}
+	std::vector<std::wstring> flaggedDescendants;
+	if (directory && !collectPackageAllowedDescendants(path, flaggedDescendants)) return false;
+	const bool rootDone = (control & SE_DACL_PROTECTED) && !packageAllowed;
+	if (rootDone) {
+		for (const auto& child : flaggedDescendants) {
+			if (!stripDescendantPackageAllows(child)) return false;
+		}
+		return true;
+	}
+	LPWSTR sddl = nullptr;
+	if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+		DACL_SECURITY_INFORMATION, &sddl, nullptr)) return false;
+	const std::wstring original = sddl;
+	LocalFree(sddl);
+	const DWORD capacity = dacl ? dacl->AclSize : static_cast<DWORD>(sizeof(ACL));
+	std::vector<unsigned char> storage(capacity);
+	PACL filtered = reinterpret_cast<PACL>(storage.data());
+	if (!InitializeAcl(filtered, capacity, ACL_REVISION)) return false;
+	for (DWORD index = 0; dacl && index < dacl->AceCount; ++index) {
+		void* raw = nullptr;
+		if (!GetAce(dacl, index, &raw)) return false;
+		auto* header = static_cast<ACE_HEADER*>(raw);
+		if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+			const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+			if (isAppPackageSid(reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart)))) continue;
+		}
+		std::vector<unsigned char> copy(static_cast<const unsigned char*>(raw),
+			static_cast<const unsigned char*>(raw) + header->AceSize);
+		reinterpret_cast<ACE_HEADER*>(copy.data())->AceFlags &= static_cast<BYTE>(~INHERITED_ACE);
+		if (!AddAce(filtered, ACL_REVISION, MAXDWORD, copy.data(), header->AceSize)) return false;
+	}
+	{
+		Handle writable;
+		if (!openForDacl(path, READ_CONTROL | WRITE_DAC, writable)) return false;
+	}
+	if (!appendLedger(L"PROTECT\t" + original + L"\t" + path)) {
+		SetLastError(ERROR_WRITE_FAULT);
+		return false;
+	}
+	++aclWrites;
+	status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+		DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, filtered,
+		nullptr);
+	if (status != ERROR_SUCCESS) {
+		SetLastError(status);
+		return false;
+	}
+	// Root first: its propagation recomputes inherited ACEs below, so the descendants' ledgered
+	// originals are their post-root shape and reverse-order revoke restores the root last.
+	for (const auto& child : flaggedDescendants) {
+		if (!stripDescendantPackageAllows(child)) return false;
 	}
 	return true;
 }
@@ -3288,7 +3505,8 @@ void grantAppContainerTempAncestors(const Profile& profile, const Capability& ba
 // Applies every persistent grant for one spawn and returns the capabilities its token carries.
 int applyPersistentGrants(const std::vector<std::wstring>& writable,
 	const std::vector<std::wstring>& readonly, const std::vector<std::wstring>& gitProtected,
-	GrantPlan& plan, const char*& code, const wchar_t*& operation) {
+	GrantPlan& plan, const char*& code, const wchar_t*& operation,
+	const std::vector<std::wstring>& denyRead = {}) {
 	code = "LOWBOX_CAPABILITY";
 	operation = L"DeriveCapabilitySidsFromName";
 	if (!deriveCapability(baseCapabilityName(), plan.base)) return 1;
@@ -3350,7 +3568,7 @@ int applyPersistentGrants(const std::vector<std::wstring>& writable,
 		}
 		stampAncestors(path, plan.base, traverseOnlyAccess, allApplicationPackages);
 	}
-	grantUserConfigReads(plan.base, allApplicationPackages);
+	grantUserConfigReads(plan.base, allApplicationPackages, denyRead);
 	code = "LOWBOX_GIT_ACL";
 	operation = L"protectGitSurfacePersistent";
 	std::vector<std::wstring> containers;
@@ -3364,6 +3582,13 @@ int applyPersistentGrants(const std::vector<std::wstring>& writable,
 	operation = L"denyContainerDelete";
 	for (const auto& container : containers) {
 		if (!denyContainerDelete(container, plan.base)) return 1;
+	}
+	// Read denial runs last so its protected DACL overrides any writable/readonly grant inherited
+	// from a parent root stamped above.
+	code = "LOWBOX_DENY_ACL";
+	operation = L"protectDenyReadPersistent";
+	for (const auto& path : denyRead) {
+		if (!protectDenyReadPersistent(path)) return 1;
 	}
 	return 0;
 }
@@ -3763,7 +3988,7 @@ int wmain(int argc, wchar_t** argv) {
 	}
 
 	std::wstring cwd, shell, shellFlag, command, network;
-	std::vector<std::wstring> writable, gitProtected, readonly, shellArgs;
+	std::vector<std::wstring> writable, gitProtected, readonly, shellArgs, denyRead;
 	for (int index = 1; index + 1 < argc; ++index) {
 		if (std::wstring(argv[index]) == L"--control-handle") {
 			parseControlFd(argv[index + 1], controlHandle);
@@ -3771,12 +3996,12 @@ int wmain(int argc, wchar_t** argv) {
 		}
 	}
 	if (!parseArguments(argc, argv, controlHandle, cwd, shell, shellFlag, command, network, writable,
-		gitProtected, readonly, shellArgs, testNamespace)) {
+		gitProtected, readonly, shellArgs, testNamespace, denyRead)) {
 		// Exit 125 used to be silent here. Name the failure on stderr, and on the control pipe when
 		// --control-handle parsed, so the caller sees a protocol failure instead of a bare exit code.
 		std::wcerr << L"bound-lowbox: invalid arguments; usage: bound-lowbox spawn --control-handle <fd> "
 			L"--cwd <dir> --shell <exe> --shell-flag <flag> --command <cmd> --network open|blocked "
-			L"--writable <dir>... [--readonly <dir>...] [--shell-arg <arg>...] [--git-protected <path>...] | setup-host | check-host | revoke-grants" << std::endl;
+			L"--writable <dir>... [--readonly <dir>...] [--shell-arg <arg>...] [--git-protected <path>...] [--deny-read <path>...] | setup-host | check-host | revoke-grants" << std::endl;
 		return fail("LOWBOX_ARGUMENTS", L"parseArguments", ERROR_INVALID_PARAMETER);
 	}
 	if (!recoverStaleAuthority(testNamespace)) {
@@ -3797,7 +4022,7 @@ int wmain(int argc, wchar_t** argv) {
 	{
 		const char* grantCode = nullptr;
 		const wchar_t* grantOperation = nullptr;
-		if (applyPersistentGrants(writable, readonly, gitProtected, grantPlan, grantCode, grantOperation) != 0) {
+		if (applyPersistentGrants(writable, readonly, gitProtected, grantPlan, grantCode, grantOperation, denyRead) != 0) {
 			const DWORD win32 = GetLastError();
 			return failAfterCheckedLocalAuthorityCleanup(grantCode, grantOperation, win32, profile, aclScope);
 		}
@@ -4025,7 +4250,9 @@ int wmain(int argc, wchar_t** argv) {
 			job.value, childProcess.value, 125, profile, aclScope);
 	}
 	cleanupJournalPath = journalPath;
-	if (!writeGitPins(journalPath + L".pins", gitProtected)) {
+	std::vector<std::wstring> pinned = gitProtected;
+	pinned.insert(pinned.end(), denyRead.begin(), denyRead.end());
+	if (!writeGitPins(journalPath + L".pins", pinned)) {
 		const DWORD win32 = GetLastError();
 		return failAfterDurableAuthorityJournal("LOWBOX_WATCHER", L"writeGitPins", win32,
 			job.value, childProcess.value, 125, profile, aclScope);

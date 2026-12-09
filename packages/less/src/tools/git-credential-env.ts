@@ -1,4 +1,26 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { nonInteractiveEnv } from "./sandbox-policy";
+
+/**
+ * AppContainer-safe .NET / MSBuild / NuGet defaults (#474). The profile's `.dotnet` and
+ * NuGet caches are not writable inside the lowbox, and MSBuild node reuse / the Roslyn
+ * compiler server hang on named pipes the AppContainer cannot open. Applied only when the
+ * base env leaves the variable unset, so host and operator values win.
+ */
+function lowboxToolchainDefaults(): Record<string, string> {
+	const tmp = tmpdir();
+	return {
+		DOTNET_CLI_HOME: join(tmp, "bound-dotnet-home"),
+		DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1",
+		DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+		MSBUILDDISABLENODEREUSE: "1",
+		UseSharedCompilation: "false",
+		NUGET_HTTP_CACHE_PATH: join(tmp, "bound-nuget-http-cache"),
+		NUGET_PLUGINS_CACHE_PATH: join(tmp, "bound-nuget-plugins-cache"),
+		NUGET_SCRATCH: join(tmp, "bound-nuget-scratch"),
+	};
+}
 
 /** Env var naming the per-command credential pipe inside the lowbox. */
 const CREDENTIAL_PIPE_ENV = "BOUND_CREDENTIAL_PIPE";
@@ -16,10 +38,15 @@ const CREDENTIAL_PIPE_ENV = "BOUND_CREDENTIAL_PIPE";
  */
 export function buildLowboxEnv(
 	base: Record<string, string | undefined> = nonInteractiveEnv({ confineInstallCaches: true }),
-	options: { helperPath: string; pipeName?: string },
+	options: { helperPath: string; pipeName?: string; extraEnv?: Record<string, string> },
 ): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(base)) if (value !== undefined) env[key] = value;
+	for (const [key, value] of Object.entries(lowboxToolchainDefaults())) {
+		if (env[key] === undefined) env[key] = value;
+	}
+	// Operator `sandbox.env` overrides toolchain vars but never the credential broker below.
+	for (const [key, value] of Object.entries(options.extraEnv ?? {})) env[key] = value;
 	env.GIT_TERMINAL_PROMPT = "0";
 	env.GCM_INTERACTIVE = "never";
 	const parsed = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);

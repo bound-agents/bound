@@ -126,6 +126,8 @@ The `sandbox` key in `~/.bound/less/config.json` (or `config.js`) accepts a bool
 | `profile` | `"default"` or `"strict"` | `"default"` | Read posture. `"default"` leaves the filesystem readable (including Bound's `bound.db` and `vault.key` on the host); `"strict"` hides Bound's key files, host credential stores, and history files from commands and file tools. |
 | `denyRead` | string array | `[]` | Extra paths to block from reads and writes, added on top of `profile`. Accepts absolute paths, `~/...`, or home-relative paths. |
 | `writablePaths` | string array | `[]` | Extra directories commands and file tools may write to beyond the working directory and temporary directories. |
+| `readPaths` | string array | `[]` | Extra read-only paths granted to Windows lowbox commands beyond `PATH` entries and standard toolchain caches. Accepts absolute paths, `~/...`, or home-relative paths. |
+| `env` | object (`Record<string, string>`) | `{}` | Extra environment variables passed to sandboxed shell commands. Overrides host values and built-in toolchain defaults. |
 | `network` | `"open"` or `"blocked"` | `"open"` | Controls outbound network access for sandboxed shell commands. |
 | `onUnavailable` | `"error"` or `"passthrough"` | `"error"` | Behavior when the platform sandbox cannot start: refuse the command or run unsandboxed. |
 
@@ -138,7 +140,28 @@ When `profile` is `"strict"`, `boundless` blocks reads and writes to these home-
 
 Denied paths are enforced by both the OS sandbox and the `boundless` file, search, copy, and code-intelligence tools. Symlinks are resolved before access checks, so a link inside the working directory that targets a denied path is refused. Directory-walking tools (`boundless_search`, `boundless_find_symbol`, `boundless_ast_query`) skip denied paths.
 
-On Windows, the AppContainer lowbox drops read-only `PATH` roots that overlap a denied path and refuses to start a command if a writable root (the working directory, temporary directory, Git worktree metadata, or an entry in `writablePaths`) contains a denied path.
+#### Windows lowbox behavior
+
+On Windows, the AppContainer lowbox enforces `strict` and `denyRead` at the OS level: it skips read-only roots that overlap a denied path and applies a protected DACL with AppContainer allow entries stripped to each existing denied target, blocking access even when the target sits inside a granted writable root. Run `bound-lowbox.exe revoke-grants` to restore the original DACLs recorded by the sandbox.
+
+Because AppContainer blocks user-profile reads by default, `boundless` automatically grants read-only access to existing user-profile `PATH` entries and standard toolchain cache subdirectories (excluding credential-bearing parent directories):
+
+- **.NET and NuGet:** `~\.nuget\packages` (and `NUGET_PACKAGES`), `%LOCALAPPDATA%\NuGet\v3-cache`, `%LOCALAPPDATA%\NuGet\plugins-cache`, `~\.dotnet\tools`, and `DOTNET_ROOT` when under the user profile
+- **Rust:** `registry`, `git`, and `bin` under `CARGO_HOME` (`~\.cargo`), plus `RUSTUP_HOME` (`~\.rustup`)
+- **Go:** `GOMODCACHE` and `pkg` under `GOPATH` (`~\go`)
+- **JavaScript:** `~\.bun\install\cache`, `NPM_CONFIG_CACHE`, `%LOCALAPPDATA%\npm-cache`, `%APPDATA%\npm-cache`, `%LOCALAPPDATA%\pnpm`, and `%LOCALAPPDATA%\Yarn`
+- **JVM:** `caches` and `wrapper` under `GRADLE_USER_HOME` (`~\.gradle`), plus `~\.m2\repository`
+- **Python:** `%LOCALAPPDATA%\pip`, `%LOCALAPPDATA%\uv`, `~\.cache\pip`, and `~\.cache\uv`
+
+Any cache path overlapping a `denyRead` entry is skipped. Add other local caches or SDK directories with `sandbox.readPaths`.
+
+When unset in the host environment, Windows lowbox commands also receive AppContainer-safe .NET, MSBuild, and NuGet defaults:
+
+- `DOTNET_CLI_HOME`, `NUGET_HTTP_CACHE_PATH`, `NUGET_PLUGINS_CACHE_PATH`, and `NUGET_SCRATCH` point to subdirectories under the system temporary directory so CLI state and caches stay writable.
+- `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1` and `DOTNET_CLI_TELEMETRY_OPTOUT=1` suppress first-run setup and telemetry.
+- `MSBUILDDISABLENODEREUSE=1` and `UseSharedCompilation=false` disable MSBuild worker-node reuse and the Roslyn compiler server, which otherwise hang on named pipes blocked inside an AppContainer.
+
+Host environment variables take precedence over these defaults, and `sandbox.env` overrides both (except Git's non-interactive and credential-broker variables).
 
 ## Status and tool output
 
