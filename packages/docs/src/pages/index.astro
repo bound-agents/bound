@@ -5,6 +5,7 @@ import InterchangesExhibit from "../components/InterchangesExhibit.astro";
 import MemoryExhibit from "../components/MemoryExhibit.astro";
 import MeshExhibit from "../components/MeshExhibit.astro";
 import RoutingExhibit from "../components/RoutingExhibit.astro";
+import SignalFlowExhibit from "../components/SignalFlowExhibit.astro";
 import SurfacesExhibit from "../components/SurfacesExhibit.astro";
 import YardExhibit from "../components/YardExhibit.astro";
 import { INSTALL_TABS } from "../fixtures/landing";
@@ -273,11 +274,12 @@ const pageDescription =
 						<div class="exhibit-header">
 							<div>
 								<span class="section-index">07 / Memory Graph</span>
-								<h2>Pinned rules, namespace clusters, and local interchanges</h2>
+								<h2>Pinned memories, namespace clusters, and local neighborhoods</h2>
 								<p>
-									Durable rules stay pinned in a bounded trunk while the rest of the knowledge
-									graph organizes into namespace cluster stations with weighted cross-cluster
-									edges. Drill into any station to inspect its 1-hop typed relations.
+									Always-loaded rules stay pinned inside a bounded budget while the rest of the
+									knowledge graph organizes into namespace clusters with weighted cross-cluster
+									links. Drill into any cluster to inspect its local neighborhood and typed
+									relations.
 								</p>
 							</div>
 							<a class="section-link" href="/bound/concepts/memory/">
@@ -285,6 +287,24 @@ const pageDescription =
 							</a>
 						</div>
 						<MemoryExhibit />
+					</article>
+
+					<article class="exhibit-section">
+						<div class="exhibit-header">
+							<div>
+								<span class="section-index">08 / Timetable &amp; Signals</span>
+								<h2>Cron, webhooks, RSS, and connectors routed through pre-checks</h2>
+								<p>
+									Recurring schedules, signed webhooks, RSS feeds, and platform connectors feed
+									through optional shell pre-checks before waking an agent thread. Recent firings
+									and running tasks surface live on one timetable schematic.
+								</p>
+							</div>
+							<a class="section-link" href="/bound/workflows/scheduled-tasks/">
+								Schedule tasks &rarr;
+							</a>
+						</div>
+						<SignalFlowExhibit />
 					</article>
 				</div>
 			</section>

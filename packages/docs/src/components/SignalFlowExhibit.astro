@@ -1,0 +1,441 @@
+---
+import { SIGNAL_FLOW_FIXTURE } from "../fixtures/landing";
+
+const { summary, pillText, pillTone, sources, filters, firing, edges } = SIGNAL_FLOW_FIXTURE;
+
+// Wide geometry (viewBox 880 x 238) matching SignalFlow.svelte's 3-column layout.
+const W = 880;
+const H = 238;
+const NODE_W = 224;
+const NODE_H = 44;
+const COL_X = [12, 328, 644] as const;
+const COL_HEADER_Y = 18;
+const SOURCE_Y = [32, 84, 136, 188] as const;
+const FILTER_Y = [64, 156] as const;
+const FIRING_Y = 96;
+const FIRING_H = 72;
+
+type NodeId = (typeof sources)[number]["id"];
+
+function position(id: NodeId): { x: number; y: number; h: number } {
+	const src = ["cron", "webhooks", "rss", "connectors"].indexOf(id);
+	if (src !== -1) return { x: COL_X[0], y: SOURCE_Y[src] ?? SOURCE_Y[0], h: NODE_H };
+	if (id === "prechecks") return { x: COL_X[1], y: FILTER_Y[0], h: NODE_H };
+	if (id === "direct") return { x: COL_X[1], y: FILTER_Y[1], h: NODE_H };
+	return { x: COL_X[2], y: FIRING_Y, h: FIRING_H };
+}
+
+function edgePath(from: NodeId, to: NodeId): string {
+	const a = position(from);
+	const b = position(to);
+	const x1 = a.x + NODE_W;
+	const y1 = a.y + a.h / 2;
+	const x2 = b.x - 4;
+	const y2 = b.y + b.h / 2;
+	const mid = (x1 + x2) / 2;
+	return `M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`;
+}
+
+const allNodes = [...sources, ...filters, firing];
+const positionedEdges = edges.map((e) => ({ ...e, d: edgePath(e.from, e.to) }));
+---
+
+<figure class="exhibit-frame" aria-labelledby="signalflow-exhibit-title">
+	<div class="exhibit-bar">
+		<div class="bar-left">
+			<span id="signalflow-exhibit-title" class="exhibit-kicker">Timetable · Signal Flow</span>
+			<span class="bar-meta">{summary}</span>
+			<span class={`flow-pill tone-${pillTone}`}>{pillText}</span>
+		</div>
+		<div class="exhibit-legend" aria-hidden="true">
+			<span class="leg-item"><span class="leg-dot dot-ok"></span>Active</span>
+			<span class="leg-item"><span class="leg-dot dot-recent"></span>Recent (15m)</span>
+			<span class="leg-item"><span class="leg-dot dot-warn"></span>Paused</span>
+			<span class="leg-item"><span class="leg-dot dot-idle"></span>Idle</span>
+		</div>
+	</div>
+
+	<!-- Desktop / tablet SVG -->
+	<svg
+		class="flow-svg flow-svg-desktop"
+		viewBox={`0 0 ${W} ${H}`}
+		role="img"
+		aria-label="Timetable signal flow schematic showing cron, webhooks, RSS feeds, and connectors flowing through scheduled pre-checks and pass-through filters into firing lines."
+		shape-rendering="geometricPrecision"
+	>
+		<defs>
+			<marker
+				id="sf-arrow"
+				viewBox="0 0 8 8"
+				refX="6.5"
+				refY="4"
+				markerWidth="5"
+				markerHeight="5"
+				orient="auto"
+			>
+				<path d="M 1 1.5 L 7 4 L 1 6.5 z" class="edge-arrow" />
+			</marker>
+			<marker
+				id="sf-arrow-active"
+				viewBox="0 0 8 8"
+				refX="6.5"
+				refY="4"
+				markerWidth="5"
+				markerHeight="5"
+				orient="auto"
+			>
+				<path d="M 1 1.5 L 7 4 L 1 6.5 z" class="edge-arrow edge-arrow-active" />
+			</marker>
+		</defs>
+
+		<text class="col-header" x={COL_X[0]} y={COL_HEADER_Y}>EVENT SOURCES</text>
+		<text class="col-header" x={COL_X[1]} y={COL_HEADER_Y}>PRE-CHECKS &amp; FILTERS</text>
+		<text class="col-header" x={COL_X[2]} y={COL_HEADER_Y}>FIRING LINES</text>
+
+		{positionedEdges.map((edge) => (
+			<g>
+				<path
+					class={`edge ${edge.dashed ? "edge-dashed" : ""} ${edge.active ? "edge-active" : ""}`}
+					d={edge.d}
+					marker-end={edge.active ? "url(#sf-arrow-active)" : "url(#sf-arrow)"}
+				/>
+				{edge.active && <path class="edge-flow" d={edge.d} />}
+			</g>
+		))}
+
+		{allNodes.map((node) => {
+			const p = position(node.id);
+			const isFiring = node.id === "firing";
+			return (
+				<g class={`node ${node.navigable ? "" : "node-info"} ${isFiring ? "node-firing" : ""}`}>
+					<rect class="node-box" x={p.x} y={p.y} width={NODE_W} height={p.h} rx="4" />
+					<circle
+						class={`node-dot dot-${node.status}`}
+						cx={p.x + 14}
+						cy={p.y + (isFiring ? 22 : p.h / 2)}
+						r="4"
+					/>
+					<text class="node-label" x={p.x + 26} y={p.y + (isFiring ? 25 : 19)}>
+						{node.label}
+					</text>
+					<text class="node-meta" x={p.x + 26} y={p.y + (isFiring ? 44 : 34)}>
+						{node.meta}
+					</text>
+					{node.extraMeta && (
+						<text class="node-meta node-live" x={p.x + 26} y={p.y + 60}>
+							{node.extraMeta}
+						</text>
+					)}
+					{node.pulses > 0 && (
+						<text
+							class="node-pulses"
+							x={p.x + NODE_W - (node.navigable ? 22 : 12)}
+							y={p.y + (isFiring ? 25 : 27)}
+							text-anchor="end"
+						>
+							{`${node.pulses} / 15m`}
+						</text>
+					)}
+					{node.navigable && node.arrow && (
+						<text class="node-arrow" x={p.x + NODE_W - 10} y={p.y + 27} text-anchor="end">
+							{node.arrow}
+						</text>
+					)}
+					<title>{`${node.label} (${node.meta}${node.pulses > 0 ? ` · ${node.pulses} fired in last 15m` : ""})`}</title>
+				</g>
+			);
+		})}
+	</svg>
+
+	<!-- Mobile vertical list (<= 640px) -->
+	<ol class="flow-strip" aria-label="Timetable signal flow summary">
+		{allNodes.map((node) => (
+			<li class={`strip-item ${node.navigable ? "" : "strip-info"}`}>
+				<span class={`leg-dot dot-${node.status}`} aria-hidden="true"></span>
+				<span class="strip-label">{node.label}</span>
+				<span class="strip-meta">{node.meta}</span>
+				{node.pulses > 0 && <span class="strip-pulses">{`${node.pulses} / 15m`}</span>}
+			</li>
+		))}
+	</ol>
+</figure>
+
+<style>
+	.exhibit-frame {
+		margin: 0;
+		background: var(--bound-paper);
+		border: 1px solid var(--bound-rule);
+		border-radius: 4px;
+		padding: 1rem 1.25rem 1.25rem;
+		overflow: hidden;
+	}
+
+	.exhibit-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.75rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.bar-left {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.45rem 0.75rem;
+	}
+
+	.exhibit-kicker {
+		font-family: var(--sl-font);
+		font-size: 0.6875rem;
+		font-weight: 700;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.bar-meta {
+		font-family: var(--sl-font-mono);
+		font-size: 0.725rem;
+		font-variant-numeric: tabular-nums;
+		color: var(--bound-ink-3);
+	}
+
+	.flow-pill {
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		padding: 0.125rem 0.45rem;
+		border-radius: 2px;
+	}
+
+	.flow-pill.tone-recent {
+		color: var(--bound-accent-2);
+		background: var(--bound-accent-wash);
+	}
+
+	.flow-pill.tone-ok {
+		color: var(--bound-ok);
+		background: color-mix(in srgb, var(--bound-ok) 12%, transparent);
+	}
+
+	.flow-pill.tone-idle {
+		color: var(--bound-ink-3);
+		background: var(--bound-paper-2);
+	}
+
+	.exhibit-legend {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem 0.85rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.65rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.leg-item {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+	}
+
+	.leg-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 999px;
+		display: inline-block;
+		flex-shrink: 0;
+	}
+
+	.dot-ok {
+		background: var(--bound-ok);
+		fill: var(--bound-ok);
+	}
+
+	.dot-recent {
+		background: var(--bound-accent);
+		fill: var(--bound-accent);
+	}
+
+	.dot-warn {
+		background: var(--bound-warn);
+		fill: var(--bound-warn);
+	}
+
+	.dot-idle {
+		background: var(--bound-ink-4);
+		fill: var(--bound-ink-4);
+	}
+
+	.flow-svg {
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+
+	.col-header {
+		font-family: var(--sl-font-mono);
+		font-size: 9.5px;
+		font-weight: 600;
+		letter-spacing: 0.12em;
+		fill: var(--bound-ink-3);
+	}
+
+	.edge {
+		fill: none;
+		stroke: var(--bound-rule);
+		stroke-width: 1.6;
+	}
+
+	.edge-dashed {
+		stroke-dasharray: 4 3;
+	}
+
+	.edge-active {
+		stroke: var(--bound-accent);
+		stroke-width: 2;
+	}
+
+	.edge-flow {
+		fill: none;
+		stroke: var(--bound-paper);
+		stroke-width: 1.5;
+		stroke-dasharray: 4 18;
+		stroke-linecap: round;
+		animation: sf-pulse 2.2s linear infinite;
+	}
+
+	.edge-arrow {
+		fill: var(--bound-ink-4);
+	}
+
+	.edge-arrow-active {
+		fill: var(--bound-accent);
+	}
+
+	.node-box {
+		fill: var(--bound-paper-2);
+		stroke: var(--bound-rule);
+		stroke-width: 1;
+	}
+
+	.node-info .node-box {
+		fill: var(--bound-paper);
+		stroke-dasharray: 4 3;
+	}
+
+	.node-firing .node-box {
+		fill: var(--bound-paper);
+		stroke: var(--bound-ink-3);
+		stroke-dasharray: none;
+	}
+
+	.node-label {
+		font-family: var(--sl-font);
+		font-size: 12px;
+		font-weight: 600;
+		fill: var(--bound-ink);
+	}
+
+	.node-meta {
+		font-family: var(--sl-font-mono);
+		font-size: 10px;
+		fill: var(--bound-ink-3);
+	}
+
+	.node-live {
+		fill: var(--bound-ok);
+	}
+
+	.node-pulses {
+		font-family: var(--sl-font-mono);
+		font-size: 9.5px;
+		font-weight: 600;
+		fill: var(--bound-accent);
+	}
+
+	.node-arrow {
+		font-family: var(--sl-font);
+		font-size: 13px;
+		fill: var(--bound-ink-4);
+	}
+
+	.flow-strip {
+		display: none;
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		flex-direction: column;
+		gap: 0.45rem;
+	}
+
+	.strip-item {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.5rem 0.65rem;
+		background: var(--bound-paper-2);
+		border: 1px solid var(--bound-rule);
+		border-radius: 3px;
+		font-size: 0.8125rem;
+	}
+
+	.strip-info {
+		background: var(--bound-paper);
+		border-style: dashed;
+	}
+
+	.strip-label {
+		font-weight: 600;
+		color: var(--bound-ink);
+	}
+
+	.strip-meta {
+		font-family: var(--sl-font-mono);
+		font-size: 0.725rem;
+		color: var(--bound-ink-3);
+		margin-left: auto;
+	}
+
+	.strip-pulses {
+		font-family: var(--sl-font-mono);
+		font-size: 0.7rem;
+		font-weight: 600;
+		color: var(--bound-accent);
+	}
+
+	@keyframes sf-pulse {
+		from {
+			stroke-dashoffset: 44;
+		}
+		to {
+			stroke-dashoffset: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.edge-flow {
+			animation: none;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.exhibit-frame {
+			padding: 0.875rem;
+		}
+
+		.flow-svg-desktop {
+			display: none;
+		}
+
+		.flow-strip {
+			display: flex;
+		}
+	}
+</style>

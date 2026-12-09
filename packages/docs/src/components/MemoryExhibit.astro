@@ -96,7 +96,10 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 	<!-- Pinned memories (always readable HTML across all viewports) -->
 	<div class="trunk-panel">
 		<div class="pane-head">
-			<span class="pane-kicker">Pinned memories</span>
+			<div class="pane-head-left">
+				<span class="pane-kicker">Pinned memories</span>
+				<span class="pane-sub">Always loaded in context</span>
+			</div>
 			<span class="pane-meta">{`pinned ${pinned.length}/${pinnedCap}`}</span>
 		</div>
 		<div class="budget-strip" role="img" aria-label={`Pinned memory budget: ${pinned.length} of ${pinnedCap} slots used.`}>
@@ -116,23 +119,31 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 				<span class="pin-chip">
 					<span class="pin-dot" style={`background: ${entry.colorVar};`} aria-hidden="true"></span>
 					<span class="pin-key">{entry.key}</span>
+					<span class="pin-arrow" aria-hidden="true">›</span>
 				</span>
 			))}
 		</div>
 	</div>
 
-	<!-- Paired Macro (Memory clusters) + Micro (1-hop Interchange) -->
+	<!-- Paired Macro (Memory clusters) + Micro (Local neighborhood) -->
 	<div class="memory-split">
 		<section class="memory-pane" aria-label="Memory clusters">
-			<div class="pane-head">
-				<span class="pane-kicker">Macro · Memory clusters</span>
-				<span class="pane-meta">{`${clusters.length} clusters`}</span>
+			<div class="pane-head pane-head-ruled">
+				<div class="pane-head-left">
+					<span class="pane-kicker">Macro · Memory clusters</span>
+					<span class="pane-meta">{`${clusters.length} clusters`}</span>
+				</div>
+				<div class="tier-legend-inline" aria-hidden="true">
+					<span><i class="sw mix-summary"></i>Summary</span>
+					<span><i class="sw mix-default"></i>Default</span>
+					<span><i class="sw mix-detail"></i>Detail</span>
+				</div>
 			</div>
 			<svg
 				class="memory-svg"
 				viewBox="0 0 420 264"
 				role="img"
-				aria-label="Macro memory map showing six namespace cluster stations connected by weighted interchange curves, with the deploy hub highlighted."
+				aria-label="Macro memory map showing six namespace clusters connected by weighted cross-cluster links, with the deploy cluster highlighted."
 				shape-rendering="geometricPrecision"
 			>
 				<g fill="none">
@@ -155,7 +166,12 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 							r={h.r}
 							class={`station ${h.focused ? "station-focused" : ""}`}
 						/>
-						<circle cx={h.x} cy={h.y} r={Math.max(3.5, h.r * 0.36)} class="station-core" />
+						<circle
+							cx={h.x}
+							cy={h.y}
+							r={Math.max(3.5, h.r * 0.36)}
+							class={`station-core ${h.focused ? "station-core-focused" : ""}`}
+						/>
 						<text x={h.x} y={h.y + h.r + 15} text-anchor="middle" class="hub-label">
 							{h.label}
 						</text>
@@ -171,16 +187,11 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 					</g>
 				))}
 			</svg>
-			<div class="tier-legend">
-				<span><i class="sw mix-summary"></i>summary</span>
-				<span><i class="sw mix-default"></i>default</span>
-				<span><i class="sw mix-detail"></i>detail</span>
-			</div>
 		</section>
 
-		<section class="memory-pane" aria-label="Micro 1-hop interchange">
-			<div class="pane-head">
-				<span class="pane-kicker">Micro · 1-hop interchange</span>
+		<section class="memory-pane" aria-label="Micro local neighborhood">
+			<div class="pane-head pane-head-ruled">
+				<span class="pane-kicker">Micro · Local neighborhood</span>
 				<span class="pane-crumb">{`${micro.clusterLabel} / ${micro.center.shortLabel}`}</span>
 			</div>
 			<svg
@@ -308,6 +319,35 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 		margin-bottom: 0.5rem;
 	}
 
+	.pane-head-ruled {
+		padding-bottom: 0.45rem;
+		border-bottom: 1px solid var(--bound-rule-faint);
+	}
+
+	.pane-head-left {
+		display: flex;
+		align-items: baseline;
+		flex-wrap: wrap;
+		gap: 0.25rem 0.6rem;
+	}
+
+	.pane-sub {
+		font-size: 0.725rem;
+		color: var(--bound-ink-3);
+	}
+
+	.tier-legend-inline {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem 0.65rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.625rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
 	.pane-kicker {
 		font-family: var(--sl-font);
 		font-size: 0.6875rem;
@@ -358,12 +398,20 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 		gap: 0.4rem;
 		padding: 0.22rem 0.55rem;
 		background: var(--bound-paper);
-		border: 1px solid var(--bound-accent);
+		border: 1px solid var(--bound-rule);
 		border-radius: 2px;
 		font-family: var(--sl-font-mono);
 		font-size: 0.725rem;
 		color: var(--bound-ink);
 		max-width: 100%;
+	}
+
+	.pin-arrow {
+		color: var(--bound-ink-4);
+		font-family: var(--sl-font);
+		font-size: 0.85rem;
+		line-height: 1;
+		flex-shrink: 0;
 	}
 
 	.pin-dot {
@@ -394,11 +442,12 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 	.interchange {
 		stroke: var(--bound-ink);
 		stroke-linecap: round;
-		opacity: 0.2;
+		opacity: 0.14;
 	}
 
 	.interchange-lit {
-		opacity: 0.58;
+		stroke: var(--bound-accent);
+		opacity: 0.68;
 	}
 
 	.station {
@@ -409,11 +458,15 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 
 	.station-focused {
 		stroke: var(--bound-accent);
-		stroke-width: 3.25;
+		stroke-width: 3;
 	}
 
 	.station-core {
 		fill: var(--bound-ink);
+	}
+
+	.station-core-focused {
+		fill: var(--bound-accent);
 	}
 
 	.hub-label {
@@ -421,12 +474,20 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 		font-size: 11px;
 		font-weight: 600;
 		fill: var(--bound-ink);
+		paint-order: stroke;
+		stroke: var(--bound-paper-2);
+		stroke-width: 3.5;
+		stroke-linejoin: round;
 	}
 
 	.hub-count {
 		font-family: var(--sl-font-mono);
 		font-size: 10px;
 		fill: var(--bound-ink-3);
+		paint-order: stroke;
+		stroke: var(--bound-paper-2);
+		stroke-width: 3;
+		stroke-linejoin: round;
 	}
 
 	.mix-summary {
@@ -483,6 +544,10 @@ const extraB = egoNeighbors[micro.extraEdge[1]];
 		font-family: var(--sl-font-mono);
 		font-size: 10.5px;
 		fill: var(--bound-ink);
+		paint-order: stroke;
+		stroke: var(--bound-paper-2);
+		stroke-width: 3.5;
+		stroke-linejoin: round;
 	}
 
 	.ego-label-center {

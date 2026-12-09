@@ -33,6 +33,36 @@ const JUNCTION_X = 292;
 const ROUTE_X = 414;
 const ROUTE_W = 452;
 
+/** Subdivide a cubic Bézier `(p0, p1, p2, p3)` onto `[t0, t1]` via de Casteljau. */
+function cubicSubsegment(
+	p0: [number, number],
+	p1: [number, number],
+	p2: [number, number],
+	p3: [number, number],
+	t0: number,
+	t1: number,
+): string {
+	const lerp = (a: [number, number], b: [number, number], t: number): [number, number] => [
+		a[0] + (b[0] - a[0]) * t,
+		a[1] + (b[1] - a[1]) * t,
+	];
+	const q0 = lerp(p0, p1, t1);
+	const q1 = lerp(p1, p2, t1);
+	const q2 = lerp(p2, p3, t1);
+	const r0 = lerp(q0, q1, t1);
+	const r1 = lerp(q1, q2, t1);
+	const s0 = lerp(r0, r1, t1);
+	const u = t0 / t1;
+	const a0 = lerp(p0, q0, u);
+	const a1 = lerp(q0, r0, u);
+	const a2 = lerp(r0, s0, u);
+	const b0 = lerp(a0, a1, u);
+	const b1 = lerp(a1, a2, u);
+	const c0 = lerp(b0, b1, u);
+	const f = (n: number) => Number(n.toFixed(2));
+	return `M${f(c0[0])} ${f(c0[1])} C${f(b1[0])} ${f(b1[1])} ${f(a2[0])} ${f(a2[1])} ${f(s0[0])} ${f(s0[1])}`;
+}
+
 let wideCursorY = PAD;
 const wideModels = ROUTING_FIXTURE.models.map((model) => {
 	const blockH = model.routes.length * NODE_H + (model.routes.length - 1) * ROW_GAP;
@@ -46,9 +76,16 @@ const wideModels = ROUTING_FIXTURE.models.map((model) => {
 		return { ...route, x: ROUTE_X, y: ry, w: ROUTE_W, h: NODE_H, cy: rcy, path };
 	});
 	const chosen = routes.find((r) => r.chosen);
-	const angleDeg = chosen
-		? (Math.atan2(chosen.cy - cy, ROUTE_X - JUNCTION_X) * 180) / Math.PI
-		: 0;
+	const blade = chosen
+		? cubicSubsegment(
+				[JUNCTION_X, cy],
+				[JUNCTION_X + bend, cy],
+				[ROUTE_X - bend, chosen.cy],
+				[ROUTE_X, chosen.cy],
+				0.06,
+				0.26,
+			)
+		: null;
 	const block = {
 		...model,
 		x: MODEL_X,
@@ -59,7 +96,7 @@ const wideModels = ROUTING_FIXTURE.models.map((model) => {
 		junctionX: JUNCTION_X,
 		feed: `M${MODEL_X + MODEL_W} ${cy} L${JUNCTION_X} ${cy}`,
 		chosenColor: chosenRoute ? STATE_COLOR[chosenRoute.state] : "var(--bound-ink-4)",
-		bladeAngle: angleDeg.toFixed(1),
+		blade,
 		routes,
 	};
 	wideCursorY += blockH + BLOCK_GAP;
@@ -88,6 +125,10 @@ const narrowModels = ROUTING_FIXTURE.models.map((model) => {
 		const path = `M${N_TRUNK_X} ${junctionY} L${N_TRUNK_X} ${rcy - 8} Q${N_TRUNK_X} ${rcy} ${N_TRUNK_X + 8} ${rcy} L${N_ROUTE_X} ${rcy}`;
 		return { ...route, x: N_ROUTE_X, y: ry, w: N_ROUTE_W, h: N_NODE_H, cy: rcy, path };
 	});
+	const chosen = routes.find((r) => r.chosen);
+	const blade = chosen
+		? `M${N_TRUNK_X} ${junctionY + 10} L${N_TRUNK_X} ${Math.min(chosen.cy - 8, junctionY + 24)}`
+		: null;
 	const block = {
 		...model,
 		x: N_MODEL_X,
@@ -97,6 +138,7 @@ const narrowModels = ROUTING_FIXTURE.models.map((model) => {
 		junctionX: N_TRUNK_X,
 		junctionY,
 		chosenColor: chosenRoute ? STATE_COLOR[chosenRoute.state] : "var(--bound-ink-4)",
+		blade,
 		routes,
 	};
 	narrowCursorY =
@@ -163,20 +205,24 @@ const narrowHeight = narrowCursorY - N_BLOCK_GAP + 14;
 					);
 				})}
 
-				<!-- Switch junction + blade -->
-				<g transform={`translate(${m.junctionX} ${m.cy})`}>
-					<circle r="5" fill="var(--bound-paper)" stroke="var(--bound-ink)" stroke-width="1.5" />
-					<line
-						x1="0"
-						y1="0"
-						x2="18"
-						y2="0"
+				<!-- Switch junction ring + curved blade clear of the ring -->
+				<circle
+					cx={m.junctionX}
+					cy={m.cy}
+					r="5"
+					fill="var(--bound-paper)"
+					stroke="var(--bound-ink)"
+					stroke-width="1.5"
+				/>
+				{m.blade && (
+					<path
+						d={m.blade}
+						fill="none"
 						stroke="var(--bound-ink)"
-						stroke-width="3"
+						stroke-width="3.5"
 						stroke-linecap="round"
-						transform={`rotate(${m.bladeAngle})`}
 					/>
-				</g>
+				)}
 
 				<!-- Model station -->
 				<g>
@@ -297,6 +343,15 @@ const narrowHeight = narrowCursorY - N_BLOCK_GAP + 14;
 					stroke="var(--bound-ink)"
 					stroke-width="1.5"
 				/>
+				{m.blade && (
+					<path
+						d={m.blade}
+						fill="none"
+						stroke="var(--bound-ink)"
+						stroke-width="3"
+						stroke-linecap="round"
+					/>
+				)}
 
 				<!-- Stacked route cards -->
 				{m.routes.map((r) => {

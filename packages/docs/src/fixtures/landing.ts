@@ -671,3 +671,110 @@ export const MEMORY_FIXTURE: {
 		extraEdge: [1, 2],
 	},
 };
+
+interface SignalFlowNodeFixture {
+	id: "cron" | "webhooks" | "rss" | "connectors" | "prechecks" | "direct" | "firing";
+	label: string;
+	meta: string;
+	extraMeta?: string;
+	pulses: number;
+	status: "recent" | "ok" | "warn" | "idle";
+	navigable: boolean;
+	arrow?: "›" | "↗";
+}
+
+interface SignalFlowEdgeFixture {
+	from: SignalFlowNodeFixture["id"];
+	to: SignalFlowNodeFixture["id"];
+	dashed?: boolean;
+	active?: boolean;
+}
+
+export const SIGNAL_FLOW_FIXTURE: {
+	summary: string;
+	pillText: string;
+	pillTone: "recent" | "ok" | "idle";
+	sources: SignalFlowNodeFixture[];
+	filters: SignalFlowNodeFixture[];
+	firing: SignalFlowNodeFixture;
+	edges: SignalFlowEdgeFixture[];
+} = {
+	summary: "11 active · 9 tasks · 6 threads",
+	pillText: "3 recent · 15m",
+	pillTone: "recent",
+	sources: [
+		{
+			id: "cron",
+			label: "Cron & timers",
+			meta: "4 active",
+			pulses: 1,
+			status: "recent",
+			navigable: true,
+			arrow: "›",
+		},
+		{
+			id: "webhooks",
+			label: "Webhooks",
+			meta: "3 active",
+			pulses: 2,
+			status: "recent",
+			navigable: true,
+			arrow: "›",
+		},
+		{
+			id: "rss",
+			label: "RSS feeds",
+			meta: "2 active",
+			pulses: 0,
+			status: "ok",
+			navigable: true,
+			arrow: "›",
+		},
+		{
+			id: "connectors",
+			label: "Connectors",
+			meta: "1 active",
+			pulses: 0,
+			status: "ok",
+			navigable: true,
+			arrow: "↗",
+		},
+	],
+	filters: [
+		{
+			id: "prechecks",
+			label: "Scheduled pre-checks",
+			meta: "1 active · 1 paused",
+			pulses: 1,
+			status: "recent",
+			navigable: true,
+			arrow: "›",
+		},
+		{
+			id: "direct",
+			label: "Pass-through",
+			meta: "10 active",
+			pulses: 2,
+			status: "recent",
+			navigable: false,
+		},
+	],
+	firing: {
+		id: "firing",
+		label: "Firing lines",
+		meta: "6 threads · 9 tasks",
+		extraMeta: "1 running now",
+		pulses: 3,
+		status: "recent",
+		navigable: false,
+	},
+	edges: [
+		{ from: "cron", to: "prechecks", dashed: true, active: true },
+		{ from: "cron", to: "direct" },
+		{ from: "webhooks", to: "direct", active: true },
+		{ from: "rss", to: "direct" },
+		{ from: "connectors", to: "direct" },
+		{ from: "prechecks", to: "firing", active: true },
+		{ from: "direct", to: "firing", active: true },
+	],
+};

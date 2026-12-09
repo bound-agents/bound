@@ -16,6 +16,12 @@ const W_LM_GAP = 10;
 const W_ZONE_H = W_HEADER_H + 3 * W_LM_H + 2 * W_LM_GAP + 14;
 const W_MID_Y = W_TOP + W_ZONE_H / 2;
 
+const ZONE_NOTE = {
+	gateways: "ingress",
+	vault: "replicated",
+	execution: "per host",
+} as const;
+
 const wideZones = zones.map((zone, idx) => {
 	const x = W_PAD + idx * (W_ZONE_W + W_COL_GAP);
 	const landmarks = zone.landmarks.map((lm, lmIdx) => ({
@@ -25,7 +31,16 @@ const wideZones = zones.map((zone, idx) => {
 		w: W_ZONE_W - 24,
 		h: W_LM_H,
 	}));
-	return { ...zone, x, y: W_TOP, w: W_ZONE_W, h: W_ZONE_H, landmarks };
+	return {
+		...zone,
+		note: ZONE_NOTE[zone.id],
+		informational: zone.id === "execution",
+		x,
+		y: W_TOP,
+		w: W_ZONE_W,
+		h: W_ZONE_H,
+		landmarks,
+	};
 });
 
 const wideConduitGV = `M ${W_PAD + W_ZONE_W} ${W_MID_Y} L ${W_PAD + W_ZONE_W + W_COL_GAP} ${W_MID_Y}`;
@@ -49,7 +64,16 @@ const narrowZones = zones.map((zone) => {
 		h: W_LM_H,
 	}));
 	narrowCursorY += h + N_STRIDE;
-	return { ...zone, x: N_PAD, y, w: N_ZONE_W, h, landmarks };
+	return {
+		...zone,
+		note: ZONE_NOTE[zone.id],
+		informational: zone.id === "execution",
+		x: N_PAD,
+		y,
+		w: N_ZONE_W,
+		h,
+		landmarks,
+	};
 });
 const narrowHeight = narrowCursorY - N_STRIDE + 12;
 const nMidX = N_PAD + N_ZONE_W / 2;
@@ -64,12 +88,17 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 
 <figure class="exhibit-frame" aria-labelledby="interchanges-exhibit-title">
 	<div class="exhibit-bar">
-		<span id="interchanges-exhibit-title" class="exhibit-kicker">
-			Interchanges · Boundary &amp; Vault
-		</span>
-		<div class="exhibit-meta">
-			<span>{`${zones.length} zones · ${totalLandmarks} landmarks`}</span>
+		<div class="bar-left">
+			<span id="interchanges-exhibit-title" class="exhibit-kicker">
+				Interchanges · Boundary &amp; Vault
+			</span>
+			<span class="bar-meta">{`${zones.length} zones · ${totalLandmarks} landmarks`}</span>
 			<span class="vault-pill">{cipher}</span>
+		</div>
+		<div class="exhibit-legend" aria-hidden="true">
+			<span class="leg-item"><span class="leg-dot dot-ok"></span>Active</span>
+			<span class="leg-item"><span class="leg-dot dot-warn"></span>Attention</span>
+			<span class="leg-item"><span class="leg-dot dot-idle"></span>Idle</span>
 		</div>
 	</div>
 
@@ -81,12 +110,26 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 		aria-label="Three-zone boundary schematic showing External Gateways feeding through the Vault and Policy Gate to Execution Zones, with a direct dashed conduit arcing above for MCP tool calls."
 		shape-rendering="geometricPrecision"
 	>
+		<defs>
+			<marker
+				id="ie-arrow"
+				viewBox="0 0 8 8"
+				refX="6.5"
+				refY="4"
+				markerWidth="5.5"
+				markerHeight="5.5"
+				orient="auto-start-reverse"
+			>
+				<path d="M 1 1.5 L 7 4 L 1 6.5 z" class="conduit-arrow" />
+			</marker>
+		</defs>
+
 		<!-- Conduits -->
-		<path d={wideConduitGV} class="conduit" />
+		<path d={wideConduitGV} class="conduit" marker-end="url(#ie-arrow)" />
 		<path d={wideConduitGV} class="conduit-flow" />
-		<path d={wideConduitVE} class="conduit" />
+		<path d={wideConduitVE} class="conduit" marker-end="url(#ie-arrow)" />
 		<path d={wideConduitVE} class="conduit-flow" />
-		<path d={wideConduitGE} class="conduit conduit-bypass" />
+		<path d={wideConduitGE} class="conduit conduit-bypass" marker-end="url(#ie-arrow)" />
 
 		<!-- Bypass label pill -->
 		<g transform="translate(440 16)">
@@ -114,25 +157,53 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 					width={zone.w}
 					height={zone.h}
 					rx="5"
-					class={`zone-frame ${zone.highlight ? "zone-highlight" : ""}`}
+					class={`zone-frame ${zone.highlight ? "zone-highlight" : ""} ${zone.informational ? "zone-info" : ""}`}
 				/>
-				<text x={zone.x + 12} y={zone.y + 24} class="zone-label">
+				<rect
+					x={zone.x}
+					y={zone.y}
+					width={zone.w}
+					height="3"
+					rx="1"
+					class={`zone-stripe ${zone.highlight ? "stripe-highlight" : ""} ${zone.informational ? "stripe-info" : ""}`}
+				/>
+				<text x={zone.x + 12} y={zone.y + 25} class="zone-label">
 					{zone.label}
+				</text>
+				<text x={zone.x + zone.w - 12} y={zone.y + 25} text-anchor="end" class="zone-note">
+					{zone.note}
 				</text>
 
 				{zone.landmarks.map((lm) => (
 					<g>
-						<rect x={lm.x} y={lm.y} width={lm.w} height={lm.h} rx="4" class="lm-box" />
-						<circle cx={lm.x + 13} cy={lm.y + lm.h / 2} r="3.8" class="lm-dot" />
+						<rect
+							x={lm.x}
+							y={lm.y}
+							width={lm.w}
+							height={lm.h}
+							rx="4"
+							class={`lm-box ${zone.informational ? "lm-info" : ""}`}
+						/>
+						<circle cx={lm.x + 13} cy={lm.y + lm.h / 2} r="3.8" class={`lm-dot dot-${lm.status}`} />
 						<text x={lm.x + 24} y={lm.y + 21} class="lm-label">
 							{lm.label}
 						</text>
 						<text x={lm.x + 24} y={lm.y + 38} class="lm-detail">
 							{lm.detail}
 						</text>
-						<text x={lm.x + lm.w - 11} y={lm.y + 32} text-anchor="end" class="lm-count">
+						<text
+							x={lm.x + lm.w - (zone.informational ? 11 : 22)}
+							y={lm.y + 32}
+							text-anchor="end"
+							class="lm-count"
+						>
 							{lm.count}
 						</text>
+						{!zone.informational && (
+							<text x={lm.x + lm.w - 10} y={lm.y + 31} text-anchor="end" class="lm-arrow">
+								›
+							</text>
+						)}
 						<title>{`${lm.label}: ${lm.count} (${lm.detail})`}</title>
 					</g>
 				))}
@@ -162,25 +233,53 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 					width={zone.w}
 					height={zone.h}
 					rx="5"
-					class={`zone-frame ${zone.highlight ? "zone-highlight" : ""}`}
+					class={`zone-frame ${zone.highlight ? "zone-highlight" : ""} ${zone.informational ? "zone-info" : ""}`}
 				/>
-				<text x={zone.x + 12} y={zone.y + 24} class="zone-label">
+				<rect
+					x={zone.x}
+					y={zone.y}
+					width={zone.w}
+					height="3"
+					rx="1"
+					class={`zone-stripe ${zone.highlight ? "stripe-highlight" : ""} ${zone.informational ? "stripe-info" : ""}`}
+				/>
+				<text x={zone.x + 12} y={zone.y + 25} class="zone-label">
 					{zone.label}
+				</text>
+				<text x={zone.x + zone.w - 12} y={zone.y + 25} text-anchor="end" class="zone-note">
+					{zone.note}
 				</text>
 
 				{zone.landmarks.map((lm) => (
 					<g>
-						<rect x={lm.x} y={lm.y} width={lm.w} height={lm.h} rx="4" class="lm-box" />
-						<circle cx={lm.x + 13} cy={lm.y + lm.h / 2} r="3.8" class="lm-dot" />
+						<rect
+							x={lm.x}
+							y={lm.y}
+							width={lm.w}
+							height={lm.h}
+							rx="4"
+							class={`lm-box ${zone.informational ? "lm-info" : ""}`}
+						/>
+						<circle cx={lm.x + 13} cy={lm.y + lm.h / 2} r="3.8" class={`lm-dot dot-${lm.status}`} />
 						<text x={lm.x + 24} y={lm.y + 21} class="lm-label">
 							{lm.label}
 						</text>
 						<text x={lm.x + 24} y={lm.y + 38} class="lm-detail">
 							{lm.detail}
 						</text>
-						<text x={lm.x + lm.w - 11} y={lm.y + 32} text-anchor="end" class="lm-count">
+						<text
+							x={lm.x + lm.w - (zone.informational ? 11 : 22)}
+							y={lm.y + 32}
+							text-anchor="end"
+							class="lm-count"
+						>
 							{lm.count}
 						</text>
+						{!zone.informational && (
+							<text x={lm.x + lm.w - 10} y={lm.y + 31} text-anchor="end" class="lm-arrow">
+								›
+							</text>
+						)}
 					</g>
 				))}
 			</g>
@@ -218,22 +317,73 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 		color: var(--bound-ink-3);
 	}
 
-	.exhibit-meta {
+	.bar-left {
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: 0.5rem 0.875rem;
+		gap: 0.45rem 0.75rem;
+	}
+
+	.bar-meta {
 		font-family: var(--sl-font-mono);
-		font-size: 0.75rem;
+		font-size: 0.725rem;
+		font-variant-numeric: tabular-nums;
 		color: var(--bound-ink-3);
 	}
 
 	.vault-pill {
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
 		color: var(--bound-accent-2);
 		background: var(--bound-accent-wash);
 		padding: 0.125rem 0.45rem;
 		border-radius: 2px;
 		font-weight: 600;
+	}
+
+	.exhibit-legend {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem 0.85rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.65rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--bound-ink-3);
+	}
+
+	.leg-item {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+	}
+
+	.leg-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 999px;
+		display: inline-block;
+		flex-shrink: 0;
+	}
+
+	.dot-ok {
+		background: var(--bound-ok);
+		fill: var(--bound-ok);
+	}
+
+	.dot-warn {
+		background: var(--bound-warn);
+		fill: var(--bound-warn);
+	}
+
+	.dot-idle {
+		background: var(--bound-ink-4);
+		fill: var(--bound-ink-4);
+	}
+
+	.conduit-arrow {
+		fill: var(--bound-ink-4);
 	}
 
 	.boundary-svg {
@@ -283,11 +433,34 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 		stroke: var(--bound-accent);
 	}
 
+	.zone-info {
+		fill: var(--bound-paper);
+		stroke-dasharray: 4 3;
+	}
+
+	.zone-stripe {
+		fill: var(--bound-rule);
+	}
+
+	.stripe-highlight {
+		fill: var(--bound-accent);
+	}
+
+	.stripe-info {
+		fill: var(--bound-rule-faint);
+	}
+
 	.zone-label {
 		font-family: var(--sl-font);
-		font-size: 13.5px;
+		font-size: 13px;
 		font-weight: 700;
 		fill: var(--bound-ink);
+	}
+
+	.zone-note {
+		font-family: var(--sl-font-mono);
+		font-size: 9.5px;
+		fill: var(--bound-ink-3);
 	}
 
 	.lm-box {
@@ -296,8 +469,14 @@ const narrowConduitGE = `M ${nGa.x + nGa.w} ${nGa.y + nGa.h / 2} L ${nBypassX} $
 		stroke-width: 1;
 	}
 
-	.lm-dot {
-		fill: var(--bound-accent);
+	.lm-info {
+		fill: var(--bound-paper-2);
+	}
+
+	.lm-arrow {
+		font-family: var(--sl-font);
+		font-size: 13px;
+		fill: var(--bound-ink-4);
 	}
 
 	.lm-label {
