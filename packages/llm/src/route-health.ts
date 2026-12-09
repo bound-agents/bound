@@ -214,6 +214,20 @@ export class RouteHealth {
 		return earliest;
 	}
 
+	/**
+	 * Ids of every route still inside its `backoff` window. Keys are whatever the
+	 * caller recorded under: local backend ids, or remote RouteIds a loop host
+	 * relayed to.
+	 */
+	listBackedOff(): string[] {
+		const now = this.clock();
+		const ids: string[] = [];
+		for (const [id, state] of this.states) {
+			if (state.status === "backoff" && state.next_trial_at > now) ids.push(id);
+		}
+		return ids;
+	}
+
 	/** Discard all health for a route (R-RT22: router rebuild / backend removal). */
 	clear(id: string): void {
 		this.states.delete(id);

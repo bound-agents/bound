@@ -521,6 +521,15 @@ export class ModelRouter {
 		this.routeHealth.releaseTrial(id);
 	}
 
+	/**
+	 * Remote RouteIds (and local backend ids) this host has backed off. A
+	 * loop host records a pre-output relay failure against the remote RouteId it
+	 * dispatched to, so later resolutions on this host demote that route.
+	 */
+	listBackedOffRouteIds(): string[] {
+		return this.routeHealth.listBackedOff();
+	}
+
 	/** Returns the local route-health state for a backend (#285). */
 	getRouteHealthState(id: string): ReturnType<RouteHealth["getState"]> {
 		return this.routeHealth.getState(id);

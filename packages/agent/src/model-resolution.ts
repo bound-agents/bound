@@ -425,11 +425,49 @@ export function resolveModel(
 	requirements?: CapabilityRequirements,
 	prefs?: ResolveModelPrefs,
 ): ModelResolution {
-	const resolution = resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
+	const resolution = resolveWithCooldownDemotion(
+		modelId,
+		modelRouter,
+		db,
+		localSiteId,
+		requirements,
+		prefs,
+	);
 	if (resolution.kind === "local") {
 		resolution.effort = resolveRuntimeEffort(db, modelRouter, resolution.modelId, prefs?.effort);
 	}
 	return resolution;
+}
+
+/**
+ * Route health is local per host (R-RT11), and a loop host records a pre-output
+ * relay failure against the remote RouteId it dispatched to. Those remote routes
+ * are demoted, not removed: resolve first with every backed-off RouteId excluded
+ * like a drain, and only when that leaves nothing servable fall back to the
+ * ordinary resolution, so a model whose only route is cooling still dispatches
+ * there instead of waiting out the backoff. Local backends keep their own
+ * backoff handling (isRateLimited) unchanged. A hard pin is never demoted.
+ */
+function resolveWithCooldownDemotion(
+	modelId: string | undefined,
+	modelRouter: ModelRouter,
+	db: Database,
+	localSiteId: string,
+	requirements?: CapabilityRequirements,
+	prefs?: ResolveModelPrefs,
+): ModelResolution {
+	const cooling =
+		prefs?.pin || typeof modelRouter.listBackedOffRouteIds !== "function"
+			? []
+			: modelRouter.listBackedOffRouteIds().filter((id) => !prefs?.excludeRouteIds?.has(id));
+	if (cooling.length > 0) {
+		const demoted = resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, {
+			...prefs,
+			excludeRouteIds: new Set([...(prefs?.excludeRouteIds ?? []), ...cooling]),
+		});
+		if (demoted.kind !== "error") return demoted;
+	}
+	return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
 }
 
 function resolveModelRoute(

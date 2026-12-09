@@ -7,6 +7,7 @@ import type { BackendConfig, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter, makeRouteId } from "@bound/llm";
 import { relaySchema } from "@bound/shared";
 import { MainAgentLoop } from "../agent-loop";
+import { resolveModel } from "../model-resolution";
 
 /**
  * Remote→local same-model failover (§7.1, R-RT7/R-RT8). An operator
@@ -574,5 +575,96 @@ describe("MainAgentLoop failover — delivery, ranking, timeout, rebuild", () =>
 			.query("SELECT COUNT(*) AS cnt FROM turns WHERE thread_id = ? AND status = 'ok'")
 			.get(threadId) as { cnt: number };
 		expect(okTurns.cnt).toBe(0);
+	}, 20_000);
+
+	/** A loop on its own thread, so stickiness from an earlier turn cannot pick the route. */
+	function makeLoopOnThread(router: ModelRouter, ownThreadId: string): MainAgentLoop {
+		const relay = relaySchema.parse({ first_token_timeout_ms: 150, inference_timeout_ms: 1500 });
+		const ctx = {
+			db,
+			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+			eventBus: { on: () => {}, off: () => {}, emit: () => {} },
+			hostName: "local-host",
+			siteId: SITE,
+			optionalConfig: { sync: { ok: true, value: { relay } } },
+		} as unknown as AppContext;
+		const sandbox = { exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) };
+		return new MainAgentLoop(ctx, sandbox, router, {
+			threadId: ownThreadId,
+			userId: "test-user",
+			modelId: "m1",
+		});
+	}
+
+	it("cools a timed-out remote route down so the next loop serves locally without re-dispatching", async () => {
+		// Incident 2026-12-09: route_order ranks remote MSI above the local route.
+		// The remote heartbeats but never emits a token, so every attempt burns the
+		// first-token deadline. After the first timeout the loop host must remember
+		// the remote route's failure: a fresh loop (next turn, another thread,
+		// summary extraction) goes straight to the local route.
+		addSilentRemote(SITE_A, ROUTE_A);
+		setRouteOrder([ROUTE_A, LOCAL_A]);
+		const local = new TextBackend("served locally");
+		const router = makeRouter([["route-a", local]]);
+
+		const first = await makeLoopOnThread(router, threadId).run();
+		expect(first.error).toBeUndefined();
+		expect(inferenceRequestsTo(SITE_A)).toBe(1);
+		expect(router.getRouteHealthState(ROUTE_A).status).toBe("backoff");
+
+		const second = await makeLoopOnThread(router, randomUUID()).run();
+		expect(second.error).toBeUndefined();
+		expect(inferenceRequestsTo(SITE_A)).toBe(1);
+		expect(local.calls).toBe(2);
+	}, 20_000);
+
+	it("still dispatches to a cooled-down remote route when it is the only route", async () => {
+		addSilentRemote(SITE_A, ROUTE_A);
+		// The only local backend serves another logical model, so ROUTE_A is m1's sole route.
+		const router = new ModelRouter(
+			new Map<string, LLMBackend>([["m2-local", new TextBackend("unrelated")]]),
+			"m2-local",
+			undefined,
+			new Map<string, BackendConfig>([
+				[
+					"m2-local",
+					{ id: "m2-local", provider: "openai-compatible", model: "m2", logicalModel: "m2" },
+				],
+			]),
+		);
+		router.recordRouteFailure(ROUTE_A, { errorKind: "transport" });
+
+		const resolution = resolveModel("m1", router, db, SITE);
+
+		expect(resolution.kind).toBe("remote");
+	});
+
+	it("fails summary extraction over from a timed-out remote route to the local route", async () => {
+		// The 22:00Z leg: loop-end summary/memory extraction resolved the same
+		// remote-first order and relayed to MSI with no local fallback.
+		addSilentRemote(SITE_A, ROUTE_A);
+		setRouteOrder([ROUTE_A, LOCAL_A]);
+		const local = new TextBackend("summary served locally");
+		const router = makeRouter([["route-a", local]]);
+		const loop = makeLoopOnThread(router, threadId) as unknown as {
+			acquireSummaryBackend(modelId: string): LLMBackend | null;
+		};
+
+		const backend = loop.acquireSummaryBackend("m1");
+		expect(backend).not.toBeNull();
+		const chunks: StreamChunk[] = [];
+		for await (const chunk of (backend as LLMBackend).chat({
+			threadId,
+			messages: [{ role: "user", content: "summarize" }],
+		})) {
+			chunks.push(chunk);
+		}
+
+		expect(inferenceRequestsTo(SITE_A)).toBe(1);
+		expect(local.calls).toBe(1);
+		expect(chunks.some((c) => c.type === "text" && c.content === "summary served locally")).toBe(
+			true,
+		);
+		expect(router.getRouteHealthState(ROUTE_A).status).toBe("backoff");
 	}, 20_000);
 });

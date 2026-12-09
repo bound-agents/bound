@@ -31,6 +31,7 @@ import {
 	getLlmRetryAfterMs,
 	getLlmStatusCode,
 	hasUnparseableArgs,
+	isRouteFailure,
 	type LoopGuardReason,
 	type LoopModelResolution,
 	type LoopModelStream,
@@ -1191,6 +1192,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			const attempt = getRelayAttemptInfo(error);
 			const consumed = attempt?.attemptedRouteKeys ?? resolution.hosts.map(relayHostRouteKey);
 			for (const key of consumed) this.failedRouteIds.add(key);
+			if (!attempt?.delivered && !this.modelCallDeliveredOutput) {
+				// Remember the failure past this turn: route health is local per host
+				// (R-RT11), and this host is the one that waited out the remote's
+				// deadline. Later resolutions here (the next turn, another thread,
+				// loop-end summary extraction) demote the route while it backs off
+				// instead of spending another first-token deadline on it.
+				const errorKind = classifyRouteError(error);
+				for (const key of consumed) this.modelRouter.recordRouteFailure(key, { errorKind });
+			}
 			if (attempt?.delivered || this.modelCallDeliveredOutput) {
 				this.ctx.logger.warn("[agent-loop] Route failure after model output; not failing over", {
 					from: consumed,
@@ -2279,6 +2289,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.modelRouter.recordRouteSuccess(dispatchedResolution.modelId);
 				this.settleClaimedTrial(dispatchedResolution.modelId);
 			}
+			// A remote route this host backed off recovers when it serves a turn here.
+			if (metrics.status === "success" && dispatchedResolution?.kind === "remote") {
+				const served = dispatchedResolution.hosts.find(
+					(host) => host.host_name === this.relayMetadataRef.hostName,
+				);
+				if (served) this.modelRouter.recordRouteSuccess(relayHostRouteKey(served));
+			}
 			if (metrics.status === "success") {
 				this.resetRouteFailureChain();
 			}
@@ -3308,21 +3325,77 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					resolution.modelId,
 				);
 			case "remote":
-				return createRelayBackend(
-					{
-						db: this.ctx.db,
-						eventBus: this.ctx.eventBus,
-						siteId: this.ctx.siteId,
-						logger: this.ctx.logger,
-						topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-					},
+				return this.summaryRelayWithLocalFailover(
+					modelId,
+					createRelayBackend(
+						{
+							db: this.ctx.db,
+							eventBus: this.ctx.eventBus,
+							siteId: this.ctx.siteId,
+							logger: this.ctx.logger,
+							topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+						},
+						resolution.hosts,
+						resolution.modelId,
+						this.inferenceTimeoutMs,
+						{ firstTokenTimeoutMs: this.firstTokenTimeoutMs },
+					),
 					resolution.hosts,
-					resolution.modelId,
-					this.inferenceTimeoutMs,
 				);
 			case "error":
 				return null;
 		}
+	}
+
+	/**
+	 * Summary extraction relayed to a remote route fails over like a main-loop
+	 * call (§7.1): a pre-output failure backs the consumed remote routes off on
+	 * this host and re-resolves the SAME logical model without them, so a healthy
+	 * local route serves the extraction instead of failing it. Output already
+	 * delivered is never replayed on another route.
+	 */
+	private summaryRelayWithLocalFailover(
+		modelId: string,
+		relay: LLMBackend,
+		hosts: EligibleHost[],
+	): LLMBackend {
+		const modelRouter = this.modelRouter;
+		const ctx = this.ctx;
+		return {
+			...relay,
+			chat: (params: ChatParams): AsyncIterable<StreamChunk> => ({
+				async *[Symbol.asyncIterator]() {
+					let delivered = false;
+					try {
+						for await (const chunk of relay.chat(params)) {
+							delivered = true;
+							yield chunk;
+						}
+						return;
+					} catch (error) {
+						const attempt = getRelayAttemptInfo(error);
+						if (delivered || attempt?.delivered || !isRouteFailure(error)) throw error;
+						if (params.signal?.aborted) throw error;
+						const consumed = attempt?.attemptedRouteKeys ?? hosts.map(relayHostRouteKey);
+						const errorKind = classifyRouteError(error);
+						for (const key of consumed) modelRouter.recordRouteFailure(key, { errorKind });
+						const next = resolveModel(modelId, modelRouter, ctx.db, ctx.siteId, undefined, {
+							excludeRouteIds: new Set(consumed),
+							sameLogicalModelOnly: true,
+						});
+						if (next.kind !== "local") throw error;
+						ctx.logger.warn("[agent-loop] Summary relay failed pre-output; serving locally", {
+							from: consumed.join(","),
+							to: next.modelId,
+							errorKind,
+						});
+						yield* wrapLocalBackendLazyTrialClaim(next.backend, modelRouter, next.modelId).chat(
+							params,
+						);
+					}
+				},
+			}),
+		};
 	}
 
 	/** Merge server tools and client tool definitions into a single LLM tool list. */

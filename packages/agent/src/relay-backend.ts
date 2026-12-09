@@ -34,6 +34,7 @@ export function createRelayBackend(
 	hosts: EligibleHost[],
 	modelId: string,
 	timeoutMs: number,
+	options?: { firstTokenTimeoutMs?: number },
 ): LLMBackend {
 	return {
 		chat(params: ChatParams): AsyncIterable<StreamChunk> {
@@ -73,7 +74,12 @@ export function createRelayBackend(
 				hosts,
 				fromAbortSignal(params.signal),
 				undefined,
-				{ perHostTimeoutMs: timeoutMs },
+				{
+					perHostTimeoutMs: timeoutMs,
+					...(options?.firstTokenTimeoutMs !== undefined && {
+						firstTokenTimeoutMs: options.firstTokenTimeoutMs,
+					}),
+				},
 			);
 			return observableToAsyncIterable(stream$);
 		},
