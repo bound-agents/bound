@@ -10,9 +10,11 @@
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
 	import { navigateTo } from "../lib/router";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
-	let advisories: Advisory[] = $state([]);
-	let loading = $state(true);
+	const cachedAdvisories = peekCache<Advisory[]>("advisories");
+	let advisories: Advisory[] = $state(cachedAdvisories ?? []);
+	let loading = $state(!cachedAdvisories);
 	let expandedId = $state<string | null>(null);
 	let resolvedExpanded = $state(false);
 	let actionInProgress = $state<string | null>(null);
@@ -32,9 +34,9 @@
 		yellow: { accent: "var(--warn)", label: "Friction" },
 	};
 
-	async function loadAdvisories(): Promise<void> {
+	async function loadAdvisories(force = false): Promise<void> {
 		try {
-			advisories = await client.listAdvisories();
+			advisories = await fetchCached("advisories", () => client.listAdvisories(), { force });
 			loadError = null;
 		} catch (error) {
 			loadError = error instanceof Error ? error.message : "Failed to load advisories";
@@ -44,7 +46,7 @@
 
 	async function loadNetworkStatus(): Promise<void> {
 		try {
-			const data = await client.getNetwork();
+			const data = await fetchCached("network", () => client.getNetwork());
 			if (Array.isArray(data.hosts)) {
 				const map = new Map<string, string>();
 				for (const host of data.hosts) {
@@ -61,7 +63,7 @@
 	onMount(() => {
 		loadAdvisories();
 		loadNetworkStatus();
-		pollInterval = setInterval(loadAdvisories, 5000);
+		pollInterval = setInterval(() => void loadAdvisories(true), 5000);
 	});
 
 	onDestroy(() => {
@@ -96,7 +98,7 @@
 			if (fn) {
 				await fn(id, note);
 				cancelPendingAction();
-				await loadAdvisories();
+				await loadAdvisories(true);
 			}
 		} catch (error) {
 			actionError = {
@@ -192,7 +194,7 @@
 		{:else if loadError && advisories.length === 0}
 			<div class="state" role="alert">
 				<p class="inline-error">Failed to load advisories: {loadError}</p>
-				<Btn variant="default" size="sm" onclick={() => loadAdvisories()}>
+				<Btn variant="default" size="sm" onclick={() => loadAdvisories(true)}>
 					{#snippet children()}Retry{/snippet}
 				</Btn>
 			</div>

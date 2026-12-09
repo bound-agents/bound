@@ -11,13 +11,15 @@
 	import { client } from "../lib/bound";
 	import { getLineColor } from "../lib/metro-lines";
 	import { navigateTo } from "../lib/router";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 	import { sortTasks } from "../lib/task-sort";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
 
-	let allTasks: TaskListEntry[] = $state([]);
-	let loading = $state(true);
+	const cachedTasks = peekCache<TaskListEntry[]>("tasks");
+	let allTasks: TaskListEntry[] = $state(cachedTasks ?? []);
+	let loading = $state(!cachedTasks);
 	let activeFilters = $state<Set<string>>(new Set());
 	let expandedTaskId = $state<string | null>(null);
 
@@ -94,9 +96,9 @@
 		return error instanceof Error ? error.message : fallback;
 	}
 
-	async function loadTasks(): Promise<void> {
+	async function loadTasks(force = false): Promise<void> {
 		try {
-			allTasks = await client.listTasks();
+			allTasks = await fetchCached("tasks", () => client.listTasks(), { force });
 			loadError = null;
 		} catch (error) {
 			loadError = errorText(error, "Failed to load tasks");
@@ -111,7 +113,7 @@
 		actionError = null;
 		try {
 			await client.cancelTask(taskId);
-			await loadTasks();
+			await loadTasks(true);
 		} catch (error) {
 			actionError = `Cancel failed: ${errorText(error, "unknown error")}`;
 		} finally {
@@ -125,7 +127,7 @@
 		togglingHistoryId = task.id;
 		try {
 			await client.updateTask(task.id, { no_history: !task.no_history });
-			await loadTasks();
+			await loadTasks(true);
 		} catch (error) {
 			console.error("Failed to toggle task history:", error);
 		} finally {
@@ -141,7 +143,7 @@
 		togglingFallbackId = task.id;
 		try {
 			await client.updateTask(task.id, { allow_fallback: !task.allow_fallback });
-			await loadTasks();
+			await loadTasks(true);
 		} catch (error) {
 			console.error("Failed to toggle task model fallback:", error);
 		} finally {
@@ -172,7 +174,7 @@
 
 	onMount(() => {
 		loadTasks();
-		pollInterval = setInterval(loadTasks, 5000);
+		pollInterval = setInterval(() => void loadTasks(true), 5000);
 	});
 
 	onDestroy(() => {

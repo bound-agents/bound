@@ -9,6 +9,7 @@
 		type SignalNodeId,
 		signalNodeHash,
 	} from "../lib/signal-flow";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	interface Props {
 		/** Section the Timetable is showing; its node is marked current. */
@@ -21,8 +22,30 @@
 	const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 	const EMPTY = { tasks: [], webhooks: [], rssFeeds: [], connectors: [], checks: [] };
 
-	let flow = $state<SignalFlow>(buildSignalFlow({ ...EMPTY, nowMs: Date.now() }));
-	let loaded = $state(false);
+	const cachedTasks = peekCache<Awaited<ReturnType<typeof client.listTasks>>>("tasks");
+	const cachedWebhooks = peekCache<Awaited<ReturnType<typeof client.listWebhooks>>>("webhooks");
+	const cachedRss = peekCache<Awaited<ReturnType<typeof client.listRssFeeds>>>("rss-feeds");
+	const cachedConnectors =
+		peekCache<Awaited<ReturnType<typeof client.listConnectorBindings>>>("connectors:bindings");
+	const cachedChecks = peekCache<Awaited<ReturnType<typeof client.listChecks>>>("checks");
+	const hasCached =
+		cachedTasks !== undefined ||
+		cachedWebhooks !== undefined ||
+		cachedRss !== undefined ||
+		cachedConnectors !== undefined ||
+		cachedChecks !== undefined;
+
+	let flow = $state<SignalFlow>(
+		buildSignalFlow({
+			tasks: cachedTasks ?? EMPTY.tasks,
+			webhooks: cachedWebhooks ?? EMPTY.webhooks,
+			rssFeeds: cachedRss ?? EMPTY.rssFeeds,
+			connectors: cachedConnectors?.bindings ?? EMPTY.connectors,
+			checks: cachedChecks ?? EMPTY.checks,
+			nowMs: Date.now(),
+		}),
+	);
+	let loaded = $state(hasCached);
 	let reducedMotion = $state(false);
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	const mediaCleanups: Array<() => void> = [];
@@ -50,22 +73,22 @@
 			mq.addEventListener?.("change", onChange);
 			mediaCleanups.push(() => mq.removeEventListener?.("change", onChange));
 		}
-		void load();
-		pollTimer = setInterval(() => void load(), POLL_MS);
+		void load(false);
+		pollTimer = setInterval(() => void load(true), POLL_MS);
 	});
 
 	onDestroy(() => {
 		if (pollTimer !== null) clearInterval(pollTimer);
 		for (const cleanup of mediaCleanups) cleanup();
 	});
-	async function load(): Promise<void> {
+	async function load(force = false): Promise<void> {
 		// Best-effort: a failed endpoint contributes an empty category.
 		const [tasks, webhooks, rssFeeds, connectors, checks] = await Promise.allSettled([
-			client.listTasks(),
-			client.listWebhooks(),
-			client.listRssFeeds(),
-			client.listConnectorBindings(),
-			client.listChecks(),
+			fetchCached("tasks", () => client.listTasks(), { force }),
+			fetchCached("webhooks", () => client.listWebhooks(), { force }),
+			fetchCached("rss-feeds", () => client.listRssFeeds(), { force }),
+			fetchCached("connectors:bindings", () => client.listConnectorBindings(), { force }),
+			fetchCached("checks", () => client.listChecks(), { force }),
 		]);
 		const value = <T,>(r: PromiseSettledResult<T>, fallback: T): T =>
 			r.status === "fulfilled" && r.value ? r.value : fallback;

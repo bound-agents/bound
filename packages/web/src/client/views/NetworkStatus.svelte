@@ -9,6 +9,7 @@
 	import { client } from "../lib/bound";
 	import { buildModelLabels, compareLabels, parseRouteId } from "../lib/model-labels";
 	import { groupByProvider, startsExpanded } from "../lib/network-capabilities";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -45,15 +46,18 @@
 
 	const ONLINE_THRESHOLD_MS = 5 * 60 * 1000;
 
-	let networkData: NetworkData | null = $state(null);
-	let loading = $state(true);
+	const cachedNetwork = peekCache<NetworkData>("network");
+	let networkData: NetworkData | null = $state(cachedNetwork ?? null);
+	let loading = $state(!cachedNetwork);
 	let error = $state<string | null>(null);
 
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 
-	async function loadNetwork(): Promise<void> {
+	async function loadNetwork(force = false): Promise<void> {
 		try {
-			networkData = (await client.getNetwork()) as unknown as NetworkData;
+			networkData = (await fetchCached("network", () => client.getNetwork(), {
+				force,
+			})) as unknown as NetworkData;
 			error = null;
 		} catch (err) {
 			console.error("Failed to load network status:", err);
@@ -64,7 +68,7 @@
 
 	onMount(() => {
 		loadNetwork();
-		pollInterval = setInterval(loadNetwork, 10000);
+		pollInterval = setInterval(() => void loadNetwork(true), 10000);
 	});
 
 	onDestroy(() => {

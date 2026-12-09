@@ -7,6 +7,7 @@
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
+	import { fetchCached, invalidateCache, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -17,10 +18,14 @@
 	type Tier = MemoryEntry["tier"];
 	const PAGE_SIZE = 100;
 
-	let meta = $state<MemoryCurationMeta | null>(null);
-	let entries = $state<MemoryEntry[]>([]);
-	let total = $state(0);
-	let loading = $state(true);
+	type MemoryListResp = Awaited<ReturnType<typeof client.listMemory>>;
+	const cachedMeta = peekCache<MemoryCurationMeta>("memory:meta");
+	const cachedEntries = peekCache<MemoryListResp>("memory:entries:main");
+
+	let meta = $state<MemoryCurationMeta | null>(cachedMeta ?? null);
+	let entries = $state<MemoryEntry[]>(cachedEntries?.entries ?? []);
+	let total = $state(cachedEntries?.total ?? 0);
+	let loading = $state(!cachedEntries);
 	let listError = $state<string | null>(null);
 
 	let q = $state("");
@@ -47,25 +52,34 @@
 		return err instanceof Error ? err.message : fallback;
 	}
 
-	async function loadMeta(): Promise<void> {
+	async function loadMeta(force = false): Promise<void> {
 		try {
-			meta = await client.getMemoryMeta(agentParam);
+			const key = agentParam ? `memory:meta:${agentParam}` : "memory:meta";
+			meta = await fetchCached(key, () => client.getMemoryMeta(agentParam), {
+				staleTimeMs: 60_000,
+				force,
+			});
 		} catch {
-			meta = null;
+			if (!meta) meta = null;
 		}
 	}
 
-	async function loadEntries(append = false): Promise<void> {
+	async function loadEntries(append = false, force = false): Promise<void> {
 		try {
 			listError = null;
-			const result = await client.listMemory({
-				q: q.trim() || undefined,
-				prefix: prefix || undefined,
-				tier: tier || undefined,
-				agent: agentParam,
-				limit: PAGE_SIZE,
-				offset: append ? entries.length : 0,
-			});
+			const isDefaultQuery = !append && !q.trim() && !prefix && !tier;
+			const fetcher = () =>
+				client.listMemory({
+					q: q.trim() || undefined,
+					prefix: prefix || undefined,
+					tier: tier || undefined,
+					agent: agentParam,
+					limit: PAGE_SIZE,
+					offset: append ? entries.length : 0,
+				});
+			const result = isDefaultQuery
+				? await fetchCached(`memory:entries:${agentParam ?? "main"}`, fetcher, { force })
+				: await fetcher();
 			entries = append ? [...entries, ...result.entries] : result.entries;
 			total = result.total;
 		} catch (err) {
@@ -75,8 +89,9 @@
 		}
 	}
 
-	async function reload(): Promise<void> {
-		await Promise.all([loadMeta(), loadEntries()]);
+	async function reload(force = false): Promise<void> {
+		if (force) invalidateCache("memory:");
+		await Promise.all([loadMeta(force), loadEntries(false, force)]);
 	}
 
 	function select(key: string): void {
@@ -108,7 +123,7 @@
 				tier: draftTier,
 				agent: agentParam,
 			});
-			await reload();
+			await reload(true);
 			select(key);
 			notice = result.created ? "Created. Syncing to cluster." : "Saved. Syncing to cluster.";
 		} catch (err) {
@@ -126,7 +141,7 @@
 		try {
 			const result = await client.forgetMemoryPrefix(prefix, agentParam);
 			selectedKey = null;
-			await reload();
+			await reload(true);
 			notice = `Deleted ${result.deleted} entr${result.deleted === 1 ? "y" : "ies"} under "${prefix}".`;
 		} catch (err) {
 			actionError = message(err, "Failed to prune prefix.");
@@ -265,7 +280,7 @@
 					entryKey={selectedKey}
 					{meta}
 					agent={agentParam}
-					onChanged={reload}
+					onChanged={() => reload(true)}
 					onSelect={select}
 					onDeleted={(note) => {
 						selectedKey = null;

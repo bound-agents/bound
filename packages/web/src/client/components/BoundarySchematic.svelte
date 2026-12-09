@@ -15,6 +15,7 @@
 		SECTION_HASH,
 		type Zone,
 	} from "../lib/boundary-schematic";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	interface Props {
 		active: BoundarySection;
@@ -28,14 +29,26 @@
 	const PULSE_MS = 1400;
 	const POLL_MS = 30000;
 
+	type BoundaryMcpResp = { servers: NonNullable<BoundaryInputs["mcpServers"]> };
+	const cachedMcp = peekCache<BoundaryMcpResp>("mcp:servers");
+	const cachedBindings =
+		peekCache<Awaited<ReturnType<typeof client.listConnectorBindings>>>("connectors:bindings");
+	const cachedVault = peekCache<Awaited<ReturnType<typeof client.listCredentials>>>("credentials");
+	const cachedNet = peekCache<Awaited<ReturnType<typeof client.getNetwork>>>("network");
+	const hasCached =
+		cachedMcp !== undefined ||
+		cachedBindings !== undefined ||
+		cachedVault !== undefined ||
+		cachedNet !== undefined;
+
 	let inputs = $state<BoundaryInputs>({
-		mcpServers: null,
-		bindings: null,
-		vault: null,
-		hosts: null,
-		clientSessions: null,
+		mcpServers: cachedMcp ? cachedMcp.servers : null,
+		bindings: cachedBindings ? cachedBindings.bindings : null,
+		vault: cachedVault ?? null,
+		hosts: cachedNet ? cachedNet.hosts : null,
+		clientSessions: cachedNet ? (cachedNet.clientSessions ?? null) : null,
 	});
-	let loaded = $state(false);
+	let loaded = $state(hasCached);
 	let narrow = $state(false);
 	let reducedMotion = $state(false);
 	let pulses = $state<Array<{ id: number; conduit: ConduitId }>>([]);
@@ -61,12 +74,16 @@
 		}
 	}
 
-	async function load(): Promise<void> {
+	async function load(force = false): Promise<void> {
 		const [mcp, bindings, vault, network] = await Promise.allSettled([
-			client.listMcpServers<NonNullable<BoundaryInputs["mcpServers"]>[number]>(),
-			client.listConnectorBindings(),
-			client.listCredentials(),
-			client.getNetwork(),
+			fetchCached(
+				"mcp:servers",
+				() => client.listMcpServers<NonNullable<BoundaryInputs["mcpServers"]>[number]>(),
+				{ force },
+			),
+			fetchCached("connectors:bindings", () => client.listConnectorBindings(), { force }),
+			fetchCached("credentials", () => client.listCredentials(), { force }),
+			fetchCached("network", () => client.getNetwork(), { force }),
 		]);
 		const nextVault = vault.status === "fulfilled" ? vault.value : null;
 		if (countRefreshes(inputs.vault?.credentials ?? null, nextVault?.credentials ?? null) > 0) {
@@ -86,7 +103,7 @@
 	const onChallenges = (data: unknown) => {
 		const kind = classifyPulse("mcp_challenges:updated", data, mcpNames);
 		if (kind) pulse(kind);
-		void load();
+		void load(true);
 	};
 	const onMessage = (data: unknown) => {
 		const kind = classifyPulse("message:created", data, mcpNames);
@@ -113,7 +130,7 @@
 		void load();
 		client.on("mcp_challenges:updated", onChallenges);
 		client.on("message:created", onMessage);
-		pollTimer = setInterval(() => void load(), POLL_MS);
+		pollTimer = setInterval(() => void load(true), POLL_MS);
 	});
 
 	onDestroy(() => {

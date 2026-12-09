@@ -11,14 +11,17 @@
 	import { formatBytes, formatRelativeTime } from "../lib/format-time";
 	import { renderMarkdown } from "../lib/markdown";
 	import { mermaid } from "../lib/mermaid";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 	import { deleteControlsFor } from "./skills-view-logic";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
 
-	let skills: SkillResponse[] = $state([]);
-	let mcpSkills: McpSkillResponse[] = $state([]);
-	let loading = $state(true);
+	const cachedSkills = peekCache<SkillResponse[]>("skills");
+	const cachedMcpSkills = peekCache<McpSkillResponse[]>("skills:mcp");
+	let skills: SkillResponse[] = $state(cachedSkills ?? []);
+	let mcpSkills: McpSkillResponse[] = $state(cachedMcpSkills ?? []);
+	let loading = $state(cachedSkills === undefined && cachedMcpSkills === undefined);
 	let expandedId = $state<string | null>(null);
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 	let showCreateModal = $state(false);
@@ -61,14 +64,14 @@
 		},
 	];
 
-	async function loadSkills(): Promise<void> {
+	async function loadSkills(force = false): Promise<void> {
 		try {
-			skills = await client.listSkills();
+			skills = await fetchCached("skills", () => client.listSkills(), { force });
 		} catch (error) {
 			console.error("Failed to load skills:", error);
 		}
 		try {
-			mcpSkills = await client.listMcpSkills();
+			mcpSkills = await fetchCached("skills:mcp", () => client.listMcpSkills(), { force });
 		} catch (error) {
 			console.error("Failed to load MCP skills:", error);
 		}
@@ -99,7 +102,7 @@
 			const newDetail = { ...skillDetail };
 			delete newDetail[id];
 			skillDetail = newDetail;
-			await loadSkills();
+			await loadSkills(true);
 		} catch (error) {
 			console.error("Failed to delete skill:", error);
 		}
@@ -111,7 +114,7 @@
 		actionInProgress = `${key}:toggle`;
 		try {
 			await client.setSkillEnabled(key, enabled);
-			await loadSkills();
+			await loadSkills(true);
 		} catch (error) {
 			console.error("Failed to toggle skill:", error);
 		}
@@ -140,12 +143,12 @@
 			delete newRendered[savedId];
 			renderedContent = newRendered;
 		}
-		loadSkills();
+		loadSkills(true);
 	}
 
 	onMount(() => {
 		loadSkills();
-		pollInterval = setInterval(loadSkills, 5000);
+		pollInterval = setInterval(() => void loadSkills(true), 5000);
 	});
 
 	onDestroy(() => {

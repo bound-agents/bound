@@ -14,12 +14,14 @@
 		type FileTreeNode,
 		findNodeByPath,
 	} from "../lib/file-tree";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
 
-	let tree: FileTreeNode[] = $state([]);
-	let loading = $state(true);
+	const cachedFiles = peekCache<FileMetadata[]>("files");
+	let tree: FileTreeNode[] = $state(cachedFiles ? buildFileTree(cachedFiles) : []);
+	let loading = $state(!cachedFiles);
 	let error = $state<string | null>(null);
 
 	let expandedPaths = $state(new SvelteSet<string>());
@@ -41,14 +43,20 @@
 	const dirCount = $derived(currentDirectoryContents.filter((n) => n.type === "dir").length);
 
 	let loadSeq = 0;
-	let initialized = false;
+	let initialized = Boolean(cachedFiles);
 
-	async function loadFiles(): Promise<void> {
+	if (cachedFiles) {
+		for (const node of tree) expandAllRecursive(node);
+	}
+
+	async function loadFiles(force = false): Promise<void> {
 		const seq = ++loadSeq;
 		try {
 			if (!initialized) loading = true;
 			error = null;
-			const files = (await client.listFiles()) as FileMetadata[];
+			const files = (await fetchCached("files", () => client.listFiles(), {
+				force,
+			})) as FileMetadata[];
 			// A newer reload started while this one was in flight — drop the stale result.
 			if (seq !== loadSeq) return;
 			tree = buildFileTree(files);
@@ -117,7 +125,7 @@
 		loadFiles();
 		unsubscribe = wsEvents.subscribe((events) => {
 			const last = events[events.length - 1];
-			if (last?.type === "file:updated") loadFiles();
+			if (last?.type === "file:updated") loadFiles(true);
 		});
 	});
 

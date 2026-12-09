@@ -7,6 +7,7 @@
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
+	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -122,7 +123,8 @@
 		confirm: "",
 	});
 
-	let remoteServers = $state<RemoteServer[]>([]);
+	const cachedRemote = peekCache<{ servers: RemoteServer[] }>("mcp:remote");
+	let remoteServers = $state<RemoteServer[]>(cachedRemote?.servers ?? []);
 
 	/** A BMS-jailed local MCP server (#467): runs in the unkernel guest on each host. */
 	interface BmsServer {
@@ -136,12 +138,14 @@
 		modified_at?: string;
 	}
 
-	let bmsServers = $state<BmsServer[]>([]);
+	const cachedBms = peekCache<{ servers: BmsServer[] }>("mcp:bms");
+	let bmsServers = $state<BmsServer[]>(cachedBms?.servers ?? []);
 	const bmsByName = $derived(new Map(bmsServers.map((b) => [b.name, b])));
 
-	async function loadBms(): Promise<void> {
+	async function loadBms(force = false): Promise<void> {
 		try {
-			bmsServers = (await client.listBmsMcpServers()).servers;
+			bmsServers = (await fetchCached("mcp:bms", () => client.listBmsMcpServers(), { force }))
+				.servers;
 		} catch {
 			// Transient fetch failure — keep the last good snapshot.
 		}
@@ -158,7 +162,7 @@
 		actionError = null;
 		try {
 			await client.deleteBmsMcpServer(name);
-			await Promise.all([loadBms(), loadServers()]);
+			await Promise.all([loadBms(true), loadServers(true)]);
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : String(e);
 		}
@@ -206,9 +210,11 @@
 	/** Clock for the propagation window; ticks only while something propagates. */
 	let nowMs = $state(Date.now());
 
-	async function loadRemote(): Promise<void> {
+	async function loadRemote(force = false): Promise<void> {
 		try {
-			remoteServers = (await client.listRemoteMcpServers()).servers;
+			remoteServers = (
+				await fetchCached("mcp:remote", () => client.listRemoteMcpServers(), { force })
+			).servers;
 		} catch {
 			// Transient fetch failure — keep the last good snapshot.
 		}
@@ -331,7 +337,7 @@
 			nowMs = Date.now();
 			recentlySaved = { ...recentlySaved, [name]: nowMs };
 			closeForm();
-			await Promise.all([loadRemote(), loadServers()]);
+			await Promise.all([loadRemote(true), loadServers(true)]);
 		} catch (e) {
 			formError = e instanceof Error ? e.message : String(e);
 		} finally {
@@ -348,7 +354,7 @@
 		try {
 			await client.deleteRemoteMcpServer(name);
 			if (editing?.name === name) closeForm();
-			await Promise.all([loadRemote(), loadServers()]);
+			await Promise.all([loadRemote(true), loadServers(true)]);
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : String(e);
 		}
@@ -361,8 +367,9 @@
 		return remote.has_headers ? "static headers" : "automatic (OAuth discovered on demand)";
 	}
 
-	let servers: McpServer[] = $state([]);
-	let loading = $state(true);
+	const cachedServers = peekCache<{ servers: McpServer[] }>("mcp:servers");
+	let servers: McpServer[] = $state(cachedServers?.servers ?? []);
+	let loading = $state(!cachedServers);
 	let expandedName = $state<string | null>(null);
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -410,9 +417,11 @@
 	let challengeCanResolve = $state(false);
 	let claimState = $state<Record<string, "claiming" | { error: string }>>({});
 
-	async function loadChallenges(): Promise<void> {
+	async function loadChallenges(force = false): Promise<void> {
 		try {
-			const body = await client.listMcpChallengesByServer();
+			const body = await fetchCached("mcp:challenges", () => client.listMcpChallengesByServer(), {
+				force,
+			});
 			const resolvedAt = Date.now();
 			const resolved = Object.values(challengesByServer)
 				.filter((ch) => ch.status === "pending" && !(ch.serverName in body.servers))
@@ -447,9 +456,11 @@
 		}
 	}
 
-	async function loadServers(): Promise<void> {
+	async function loadServers(force = false): Promise<void> {
 		try {
-			servers = (await client.listMcpServers<McpServer>()).servers;
+			servers = (
+				await fetchCached("mcp:servers", () => client.listMcpServers<McpServer>(), { force })
+			).servers;
 		} catch {
 			// Transient fetch failure — keep the last good snapshot.
 		}
@@ -458,14 +469,19 @@
 	}
 
 	/** `server → tool → calls` (#512); absent entries mean zero calls. */
-	let callCounts = $state<Record<string, Record<string, number>>>({});
+	const cachedCounts = peekCache<{ counts: Record<string, Record<string, number>> }>(
+		"mcp:call-counts",
+	);
+	let callCounts = $state<Record<string, Record<string, number>>>(cachedCounts?.counts ?? {});
 	/** `server/tool` keys with a toggle request in flight. */
 	let togglePending = $state<Record<string, boolean>>({});
 	let toggleError = $state<string | null>(null);
 
-	async function loadCallCounts(): Promise<void> {
+	async function loadCallCounts(force = false): Promise<void> {
 		try {
-			callCounts = (await client.getMcpToolCallCounts()).counts;
+			callCounts = (
+				await fetchCached("mcp:call-counts", () => client.getMcpToolCallCounts(), { force })
+			).counts;
 		} catch {
 			// Transient fetch failure — keep the last good snapshot.
 		}
@@ -493,6 +509,7 @@
 					? { ...s, tools: s.tools.map((t) => ({ ...t, disabled: disabled.has(t.name) })) }
 					: s,
 			);
+			setCache("mcp:servers", { servers });
 		} catch (e) {
 			toggleError = `Could not ${enabled ? "enable" : "disable"} ${tool.name}: ${
 				e instanceof Error ? e.message : String(e)
@@ -579,10 +596,10 @@
 			nowMs = Date.now();
 		}, 1000);
 		const fastPoll = setInterval(() => {
-			loadServers();
-			loadRemote();
-			loadBms();
-			loadChallenges();
+			loadServers(true);
+			loadRemote(true);
+			loadBms(true);
+			loadChallenges(true);
 		}, FAST_POLL_MS);
 		return () => {
 			clearInterval(tick);
@@ -591,8 +608,8 @@
 	});
 
 	const handleChallengesUpdated = () => {
-		void loadChallenges();
-		void loadServers();
+		void loadChallenges(true);
+		void loadServers(true);
 	};
 
 	onMount(() => {
@@ -603,11 +620,11 @@
 		loadCallCounts();
 		client.on("mcp_challenges:updated", handleChallengesUpdated);
 		pollInterval = setInterval(() => {
-			loadServers();
-			loadRemote();
-			loadBms();
-			loadChallenges();
-			loadCallCounts();
+			loadServers(true);
+			loadRemote(true);
+			loadBms(true);
+			loadChallenges(true);
+			loadCallCounts(true);
 		}, 30000);
 	});
 

@@ -10,12 +10,15 @@
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
 
-	let bindings: ConnectorBindingEntry[] = $state([]);
-	let loading = $state(true);
+	const cachedBindings =
+		peekCache<Awaited<ReturnType<typeof client.listConnectorBindings>>>("connectors:bindings");
+	let bindings: ConnectorBindingEntry[] = $state(cachedBindings?.bindings ?? []);
+	let loading = $state(!cachedBindings);
 	let refreshing = $state(false);
 	let error = $state<string | null>(null);
 	let view = $state<"list" | "detail">("list");
@@ -46,7 +49,7 @@
 	async function loadModels(): Promise<void> {
 		// Best-effort: the picker still offers "cluster default" if /models fails.
 		try {
-			const resp = await client.listModels();
+			const resp = await fetchCached("models", () => client.listModels(), { staleTimeMs: 60_000 });
 			availableModels = resp.models;
 			defaultModel = resp.default;
 		} catch (err: unknown) {
@@ -54,12 +57,16 @@
 		}
 	}
 
-	async function loadBindings(): Promise<void> {
+	async function loadBindings(force = false): Promise<void> {
 		const isInitial = loading;
 		try {
 			if (!isInitial) refreshing = true;
 			error = null;
-			const response = await client.listConnectorBindings();
+			const response = await fetchCached(
+				"connectors:bindings",
+				() => client.listConnectorBindings(),
+				{ force },
+			);
 			bindings = response.bindings;
 			if (selectedBinding) {
 				const updated = response.bindings.find((b) => b.id === selectedBinding?.id);
@@ -101,7 +108,7 @@
 
 		try {
 			await client.updateConnectorBinding(id, { model_hint: editModel || null });
-			await loadBindings();
+			await loadBindings(true);
 		} catch (err: unknown) {
 			console.error("Failed to update connector binding model:", err);
 			detailError = err instanceof Error ? err.message : "Failed to update the binding's model.";
@@ -120,7 +127,7 @@
 
 		try {
 			await client.detachConnectorBinding(id);
-			await loadBindings();
+			await loadBindings(true);
 			view = "list";
 			selectedBinding = null;
 		} catch (err: unknown) {

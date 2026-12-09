@@ -390,7 +390,7 @@ The web UI acts as an [MCP Apps](https://github.com/modelcontextprotocol/ext-app
 | `alert:created` | `"alert"` | Thread subscribers | Full alert message object |
 | `context:debug` | `"context:debug"` | Thread subscribers | `{ turn_id, debug }` |
 
-**State management:** Svelte 5 runes (`$state`, `$derived`, `$effect`) for component-local state. No external stores except shared `wsEvents` and `modelStore` (selected model ID).
+**State management:** Svelte 5 runes (`$state`, `$derived`, `$effect`) for component-local state, paired with a lightweight stale-while-revalidate client cache (`lib/swr-cache.ts`, default 15s freshness window + in-flight request deduplication) and resolved lazy-view caching in `App.svelte`. Revisiting a tab hydrates synchronously from `peekCache()` with no skeleton flash and skips redundant fetches while fresh; mutations and background polls pass `{ force: true }` to revalidate. Shared event/selection stores: `wsEvents` and `modelStore` (selected model ID).
 
 **API client (`lib/api.ts`):** Singleton `api` object wrapping `fetch` calls with typed response parsing. Internal helper `fetchJson<T>(url, options?)` throws `Error` from `response.json().error` if not OK, otherwise returns parsed body as `T`. Methods: `listThreads`, `createThread`, `getThread`, `getTask`, `listMessages`, `sendMessage`, `getContextDebug`, `getMemoryGraph`, etc.
 

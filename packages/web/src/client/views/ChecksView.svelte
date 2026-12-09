@@ -16,6 +16,7 @@
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
 	import { isRecentSignal } from "../lib/signal-flow";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -28,9 +29,10 @@
 		{ id: "on_nonempty", label: "Non-empty output" },
 	];
 
-	let checks: CheckListEntry[] = $state([]);
-	let loading = $state(true);
-	let initialized = $state(false);
+	const cachedChecks = peekCache<CheckListEntry[]>("checks");
+	let checks: CheckListEntry[] = $state(cachedChecks ?? []);
+	let loading = $state(!cachedChecks);
+	let initialized = $state(Boolean(cachedChecks));
 	let view = $state<"list" | "create" | "detail">("list");
 	let selected = $state<CheckListEntry | null>(null);
 	let error = $state<string | null>(null);
@@ -81,11 +83,11 @@
 		loadModels();
 	});
 
-	async function loadChecks(): Promise<void> {
+	async function loadChecks(force = false): Promise<void> {
 		try {
 			if (!initialized) loading = true;
 			error = null;
-			checks = await client.listChecks();
+			checks = await fetchCached("checks", () => client.listChecks(), { force });
 		} catch (err: unknown) {
 			console.error("Failed to load checks:", err);
 			error = err instanceof Error ? err.message : "Failed to load checks.";
@@ -97,7 +99,7 @@
 
 	async function loadModels(): Promise<void> {
 		try {
-			const resp = await client.listModels();
+			const resp = await fetchCached("models", () => client.listModels(), { staleTimeMs: 60_000 });
 			availableModels = resp.models;
 			defaultModel = resp.default;
 		} catch (err: unknown) {
@@ -146,7 +148,7 @@
 				workspace: createWorkspace.trim() || null,
 				paused: createPaused,
 			});
-			await loadChecks();
+			await loadChecks(true);
 			view = "list";
 		} catch (err: unknown) {
 			console.error("Failed to create check:", err);
@@ -157,7 +159,7 @@
 	}
 
 	async function refreshSelected(id: string): Promise<void> {
-		await loadChecks();
+		await loadChecks(true);
 		const updated = checks.find((c) => c.id === id);
 		if (updated) selected = updated;
 	}
@@ -221,7 +223,7 @@
 		actionInProgress = `delete:${id}`;
 		try {
 			await client.deleteCheck(id);
-			await loadChecks();
+			await loadChecks(true);
 			view = "list";
 			selected = null;
 		} catch (err: unknown) {

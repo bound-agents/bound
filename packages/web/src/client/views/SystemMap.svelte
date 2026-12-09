@@ -8,6 +8,7 @@
 	import ThreadList from "../components/ThreadList.svelte";
 	import { client, connectWebSocket, subscribeToThread } from "../lib/bound";
 	import { navigateTo } from "../lib/router";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	interface ThreadStatus {
 		active: boolean;
@@ -20,15 +21,22 @@
 
 	// Source of truth is the id-entry map; the directory list is derived from it.
 	// Holding the map lets us merge poll results without throwing away threads
-	// loaded by paginated "load more" calls.
-	let threadsById: Map<string, ThreadListEntry> = $state(new Map());
+	// loaded by paginated "load more" calls. Hydrate synchronously from the SWR
+	// cache so navigating back to the System Map paints immediately.
+	type ThreadsPage1 = { threads: ThreadListEntry[]; total: number };
+	const cachedPage1 = peekCache<ThreadsPage1>("threads:page1");
+	let threadsById: Map<string, ThreadListEntry> = $state(
+		new Map((cachedPage1?.threads ?? []).map((t) => [t.id, t])),
+	);
 	// Server-reported total of threads matching the directory filter, independent
 	// of how many pages are currently loaded. Drives the "Active Lines · N" count
 	// so it reflects the full set rather than the loaded window (#94).
-	let totalThreadCount = $state(0);
-	let hasMoreThreads = $state(false);
+	let totalThreadCount = $state(cachedPage1?.total ?? 0);
+	let hasMoreThreads = $state((cachedPage1?.threads.length ?? 0) >= PAGE_SIZE);
 	let isLoadingMore = $state(false);
-	let threadStatuses: Map<string, ThreadStatus> = $state(new Map());
+	let threadStatuses: Map<string, ThreadStatus> = $state(
+		new Map((cachedPage1?.threads ?? []).map((t) => [t.id, { active: t.active }])),
+	);
 	let hoveredThreadId: string | null = $state(null);
 	let searchQuery = $state("");
 	let creating = $state(false);
@@ -130,9 +138,13 @@
 	// mount; status updates between polls flow over the WS `thread:status`
 	// channel. Older paginated pages remain in the map - they don't get
 	// re-fetched per-poll, but their per-thread status updates flow over WS.
-	async function loadThreads(): Promise<void> {
+	async function loadThreads(force = false): Promise<void> {
 		try {
-			const { threads: next, total } = await client.listThreadsPage({ limit: PAGE_SIZE });
+			const { threads: next, total } = await fetchCached(
+				"threads:page1",
+				() => client.listThreadsPage({ limit: PAGE_SIZE }),
+				{ force },
+			);
 			if (destroyed) return;
 			totalThreadCount = total;
 			const signature = JSON.stringify(next);
@@ -218,10 +230,17 @@
 	onMount(async () => {
 		connectWebSocket();
 		client.on("thread:status", handleThreadStatus);
+		// Ensure WS subscriptions are active for any threads hydrated from cache.
+		for (const id of threadsById.keys()) {
+			if (!subscribedIds.has(id)) {
+				subscribeToThread(id);
+				subscribedIds.add(id);
+			}
+		}
 		await loadThreads();
 		if (destroyed) return;
 		// Re-fetch the head of the list less aggressively; status updates come via WS.
-		pollInterval = setInterval(loadThreads, 15000);
+		pollInterval = setInterval(() => void loadThreads(true), 15000);
 	});
 
 	onDestroy(() => {

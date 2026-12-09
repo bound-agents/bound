@@ -8,6 +8,7 @@
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
 	import { formatDate } from "../lib/format-time";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -25,8 +26,9 @@
 		"custom",
 	];
 
-	let listing = $state<CredentialListResponse | null>(null);
-	let loading = $state(true);
+	const cachedListing = peekCache<CredentialListResponse>("credentials");
+	let listing = $state<CredentialListResponse | null>(cachedListing ?? null);
+	let loading = $state(!cachedListing);
 	let error = $state<string | null>(null);
 	let notice = $state<string | null>(null);
 	let busy = $state<string | null>(null);
@@ -45,7 +47,14 @@
 	let ownerTarget = $state("");
 	let pruneKeyId = $state("");
 	/** Known cluster hosts for the owner picker; empty falls back to free-text input. */
-	let hosts = $state<Array<{ site_id: string; host_name: string }>>([]);
+	const cachedNetwork = peekCache<Awaited<ReturnType<typeof client.getNetwork>>>("network");
+	let hosts = $state<Array<{ site_id: string; host_name: string }>>(
+		cachedNetwork
+			? cachedNetwork.hosts
+					.filter((h) => typeof h.site_id === "string" && h.site_id.length > 0)
+					.map((h) => ({ site_id: h.site_id, host_name: h.host_name || h.site_id }))
+			: [],
+	);
 
 	const credentials = $derived<CredentialMetadata[]>(listing?.credentials ?? []);
 
@@ -73,7 +82,7 @@
 
 	async function loadHosts(): Promise<void> {
 		try {
-			const network = await client.getNetwork();
+			const network = await fetchCached("network", () => client.getNetwork());
 			hosts = network.hosts
 				.filter((h) => typeof h.site_id === "string" && h.site_id.length > 0)
 				.map((h) => ({ site_id: h.site_id, host_name: h.host_name || h.site_id }));
@@ -97,11 +106,11 @@
 		return err instanceof Error ? err.message : fallback;
 	}
 
-	async function load(): Promise<void> {
+	async function load(force = false): Promise<void> {
 		try {
 			if (!listing) loading = true;
 			error = null;
-			listing = await client.listCredentials();
+			listing = await fetchCached("credentials", () => client.listCredentials(), { force });
 		} catch (err: unknown) {
 			setError(message(err, "Failed to load credentials."));
 		} finally {
@@ -181,7 +190,7 @@
 			});
 			setNotice(`Stored ${saved.id} at generation ${saved.generation}.`);
 			closeForm();
-			await load();
+			await load(true);
 		} catch (err: unknown) {
 			formError = message(err, "Failed to store credential.");
 		} finally {
@@ -201,7 +210,7 @@
 		try {
 			await client.deleteCredential(c.id);
 			setNotice(`Deleted ${c.id}.`);
-			await load();
+			await load(true);
 		} catch (err: unknown) {
 			setError(message(err, "Failed to delete credential."));
 		} finally {
@@ -217,7 +226,7 @@
 			setNotice(`${id} is now refreshed by ${updated.refresh_owner}.`);
 			ownerFor = null;
 			ownerTarget = "";
-			await load();
+			await load(true);
 		} catch (err: unknown) {
 			setError(message(err, "Failed to reassign refresh owner."));
 		} finally {
@@ -235,7 +244,7 @@
 					result.failed.length > 0 ? `, ${result.failed.length} failed (retry rotate)` : ""
 				}.`,
 			);
-			await load();
+			await load(true);
 		} catch (err: unknown) {
 			setError(message(err, "Failed to rotate the vault key."));
 		} finally {
@@ -254,7 +263,7 @@
 					: `Pruned ${result.pruned_key_ids.join(", ")}.`,
 			);
 			pruneKeyId = "";
-			await load();
+			await load(true);
 		} catch (err: unknown) {
 			setError(message(err, "Failed to prune vault keys."));
 		} finally {

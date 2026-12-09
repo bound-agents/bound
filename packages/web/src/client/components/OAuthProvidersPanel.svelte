@@ -8,6 +8,7 @@
 	} from "@bound/client";
 	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 	import Btn from "./Btn.svelte";
 	import Select from "./Select.svelte";
 	import TextInput from "./TextInput.svelte";
@@ -77,9 +78,11 @@
 		return groups;
 	});
 
-	let providers = $state<OAuthProviderInfo[]>([]);
-	let available = $state(false);
-	let loaded = $state(false);
+	type OAuthListResp = Awaited<ReturnType<typeof client.listOAuthProviders>>;
+	const cachedOAuth = peekCache<OAuthListResp>("oauth:providers");
+	let providers = $state<OAuthProviderInfo[]>(cachedOAuth?.providers ?? []);
+	let available = $state(cachedOAuth?.available ?? false);
+	let loaded = $state(cachedOAuth !== undefined);
 	let error = $state<string | null>(null);
 	/** The login started from this page, keyed by backend id. */
 	let starts = $state<Record<string, OAuthLoginStart>>({});
@@ -91,9 +94,11 @@
 	let copied = $state<string | null>(null);
 	/** Session key → declaring peer site id, so polling reaches the right host. */
 	let sessionHost = $state<Record<string, string | undefined>>({});
-	let unreachable = $state<Array<{ siteId: string; hostName: string; error: string }>>([]);
+	let unreachable = $state<Array<{ siteId: string; hostName: string; error: string }>>(
+		cachedOAuth?.unreachableHosts ?? [],
+	);
 	/** Where a ChatGPT callback can be caught; more than one means peers are online. */
-	let captureHosts = $state<OAuthCaptureHost[]>([]);
+	let captureHosts = $state<OAuthCaptureHost[]>(cachedOAuth?.captureHosts ?? []);
 	/** `auto`, `local`, or a peer site id. */
 	let captureChoice = $state("auto");
 
@@ -120,9 +125,11 @@
 		return () => clearInterval(timer);
 	});
 
-	async function load(): Promise<void> {
+	async function load(force = false): Promise<void> {
 		try {
-			const res = await client.listOAuthProviders();
+			const res = await fetchCached("oauth:providers", () => client.listOAuthProviders(), {
+				force,
+			});
 			available = res.available;
 			providers = res.providers;
 			captureHosts = res.captureHosts ?? [];

@@ -22,6 +22,7 @@
  */
 
 import { JSDOM, VirtualConsole } from "jsdom";
+import { clearSwrCache } from "../../lib/swr-cache";
 
 type RouteRequest = {
 	method: string;
@@ -189,6 +190,7 @@ export function installDom(options: { url?: string } = {}): DomHarness {
 	// test reassigning `dom = installDom()`), restore globals first so `saved`
 	// always captures the real host globals rather than an earlier fake fetch.
 	activeHarness?.teardown();
+	clearSwrCache();
 	const dom = acquireDom(options.url ?? "http://localhost/");
 	const window = dom.window as unknown as Window & typeof globalThis;
 	const global = globalThis as Record<string, unknown>;
@@ -340,6 +342,7 @@ export function installDom(options: { url?: string } = {}): DomHarness {
 		document: window.document,
 		requests,
 		route(method, path, handler) {
+			clearSwrCache();
 			routes.push({ method: method.toUpperCase(), path, handler });
 		},
 		async mount(component, props = {}) {
@@ -415,6 +418,7 @@ export function installDom(options: { url?: string } = {}): DomHarness {
 				else delete global[key];
 			}
 			saved.clear();
+			clearSwrCache();
 			window.document.body.innerHTML = "";
 		},
 	};

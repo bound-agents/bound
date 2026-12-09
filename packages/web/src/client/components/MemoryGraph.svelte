@@ -24,6 +24,7 @@
 		tierOf,
 	} from "../lib/memory-schematic";
 	import { getLineCssVar } from "../lib/metro-lines";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 	import LoadingState from "./LoadingState.svelte";
 	import TextInput from "./TextInput.svelte";
 
@@ -70,9 +71,12 @@
 
 	// Raw state: thousands of nodes and edges are replaced wholesale on each load,
 	// never mutated in place, so deep reactive proxies would only add cost.
-	let graph = $state.raw<MemoryGraphResponse | null>(null);
-	let meta = $state<MemoryCurationMeta | null>(null);
-	let loading = $state(true);
+	// Hydrate synchronously from the SWR cache so navigating back paints immediately.
+	const cachedGraph = peekCache<MemoryGraphResponse>("memory:graph");
+	const cachedMeta = peekCache<MemoryCurationMeta>("memory:meta");
+	let graph = $state.raw<MemoryGraphResponse | null>(cachedGraph ?? null);
+	let meta = $state<MemoryCurationMeta | null>(cachedMeta ?? null);
+	let loading = $state(!cachedGraph);
 	let error = $state<string | null>(null);
 	let narrow = $state(false);
 	let focus = $state<Focus>(null);
@@ -85,29 +89,31 @@
 	let prunePrefix = $state("");
 	let pruning = $state(false);
 
-	async function load(silent = false): Promise<void> {
+	async function load(silent = false, force = false): Promise<void> {
 		try {
-			if (!silent) loading = true;
+			if (!silent && !graph) loading = true;
 			error = null;
-			graph = await client.getMemoryGraph();
+			graph = await fetchCached("memory:graph", () => client.getMemoryGraph(), { force });
 		} catch (e) {
-			error = e instanceof Error ? e.message : "Failed to load memory graph";
-			graph = null;
+			if (!graph) error = e instanceof Error ? e.message : "Failed to load memory graph";
 		} finally {
 			loading = false;
 		}
 	}
 
-	async function loadMeta(): Promise<void> {
+	async function loadMeta(force = false): Promise<void> {
 		try {
-			meta = await client.getMemoryMeta();
+			meta = await fetchCached("memory:meta", () => client.getMemoryMeta(), {
+				staleTimeMs: 60_000,
+				force,
+			});
 		} catch {
-			meta = null;
+			if (!meta) meta = null;
 		}
 	}
 
 	async function refresh(): Promise<void> {
-		await Promise.all([load(true), loadMeta()]);
+		await Promise.all([load(true, true), loadMeta(true)]);
 	}
 
 	onMount(() => {

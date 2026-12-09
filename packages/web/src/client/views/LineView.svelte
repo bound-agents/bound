@@ -52,6 +52,7 @@
 		attachedSessionTitle,
 	} from "../lib/session-badge";
 	import { handOffStreamingToolInput } from "../lib/streaming-handoff";
+	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 	import { MAX_THREAD_TITLE_LENGTH, resolveTitleEdit } from "../lib/thread-title";
 	import {
 		EMPTY_YARD_STATE,
@@ -72,7 +73,9 @@
 		created_at?: string;
 	}
 
-	let messages = $state<LocalMessage[]>([]);
+	const cachedThread = peekCache<ThreadDetail>(`thread:${threadId}`);
+	const cachedMessages = peekCache<LocalMessage[]>(`thread:${threadId}:messages`);
+	let messages = $state<LocalMessage[]>(cachedMessages ?? []);
 	let inputText = $state("");
 	let sending = $state(false);
 	let waiting = $state(false);
@@ -96,7 +99,7 @@
 		pendingAuxInvokes = [];
 		streamingToolInputs = [];
 	});
-	let thread = $state<ThreadDetail | null>(null);
+	let thread = $state<ThreadDetail | null>(cachedThread ?? null);
 	let panelMode = $state<"context" | "debugger">("context");
 
 	// Streaming state: accumulates partial text, reasoning, and tool-call input
@@ -173,9 +176,12 @@
 		}
 	}
 
-	async function loadModelDisplayNames(): Promise<void> {
+	async function loadModelDisplayNames(force = false): Promise<void> {
 		try {
-			const data = await client.getRoutingModels();
+			const data = await fetchCached("routing:models", () => client.getRoutingModels(), {
+				staleTimeMs: 60_000,
+				force,
+			});
 			// Key by the logical model AND every route's backend id: a turn's
 			// model_id is the serving backend id (e.g. `zai-glm-5.3-flash`), which
 			// never equals the logical model key. RouteId is
@@ -329,6 +335,7 @@
 				clearStreaming();
 			}
 			messages = mergeMessages(messages, latest);
+			setCache(`thread:${threadId}:messages`, messages);
 			yardState = reconcileYardExecutions(yardState, messages);
 			scanForAppPanels();
 			if (
@@ -420,18 +427,27 @@
 
 	async function loadInitial(): Promise<void> {
 		try {
-			const loadedThread = await client.getThread(threadId);
-			const loadedMessages = (await client.listMessages(threadId)) as unknown as LocalMessage[];
+			const [loadedThread, loadedMessages] = await Promise.all([
+				fetchCached(`thread:${threadId}`, () => client.getThread(threadId), { staleTimeMs: 5_000 }),
+				fetchCached(
+					`thread:${threadId}:messages`,
+					() => client.listMessages(threadId) as unknown as Promise<LocalMessage[]>,
+					{ staleTimeMs: 5_000 },
+				),
+			]);
 			if (destroyed) return;
 			thread = loadedThread;
 			messages = mergeMessages(messages, loadedMessages);
+			setCache(`thread:${threadId}:messages`, messages);
 			loadError = null;
 			yardState = reconcileYardExecutions(yardState, messages);
 			scanForAppPanels();
 			maybeLoadProvenance();
 		} catch (error) {
 			if (destroyed) return;
-			loadError = error instanceof Error ? error.message : "Failed to load thread";
+			if (!thread) {
+				loadError = error instanceof Error ? error.message : "Failed to load thread";
+			}
 		}
 	}
 
@@ -458,7 +474,7 @@
 			void pollStatus();
 		}, 5000);
 		// Display names change only when the catalog does; refresh slowly.
-		namesInterval = setInterval(() => void loadModelDisplayNames(), 60_000);
+		namesInterval = setInterval(() => void loadModelDisplayNames(true), 60_000);
 
 		try {
 			const data = await client.getThreadStatus(threadId);

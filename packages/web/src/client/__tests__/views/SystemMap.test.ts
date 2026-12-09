@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { client } from "../../lib/bound";
 import * as router from "../../lib/router";
+import { clearSwrCache } from "../../lib/swr-cache";
 import { installDom } from "../harness/dom";
 
 // SystemMap is the home view: a thread directory on the left (ThreadList) and a
@@ -23,6 +24,7 @@ afterEach(() => {
 	for (const u of unmounts.splice(0)) u();
 	for (const s of spies.splice(0)) s.mockRestore();
 	dom.requests.length = 0;
+	clearSwrCache();
 });
 
 function track<T extends { mockRestore: () => void }>(s: T): T {

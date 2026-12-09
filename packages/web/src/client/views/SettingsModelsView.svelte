@@ -24,6 +24,7 @@
 		routeHealthDetail,
 	} from "../lib/model-health";
 	import { buildModelLabels, compareLabels } from "../lib/model-labels";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -35,17 +36,29 @@
 
 	const RESERVED_ROLES = ["default", "heavy", "fast"] as const;
 
-	let models = $state<ModelRoutingInfo[]>([]);
-	let defaults = $state<ClusterDefaultsResponse | null>(null);
-	let loading = $state(true);
+	const cachedRouting =
+		peekCache<Awaited<ReturnType<typeof client.getRoutingModels>>>("routing:models");
+	const cachedDefaults = peekCache<ClusterDefaultsResponse>("routing:defaults");
+	const cachedNet = peekCache<NetworkStatus>("network");
+	const cachedRefs = peekCache<ModelReferenceReportInfo>("routing:references");
+	const hasCached = cachedRouting !== undefined && cachedDefaults !== undefined;
+
+	let models = $state<ModelRoutingInfo[]>(cachedRouting?.models ?? []);
+	let defaults = $state<ClusterDefaultsResponse | null>(cachedDefaults ?? null);
+	let loading = $state(!hasCached);
 	let error = $state<string | null>(null);
 	let busy = $state<string | null>(null);
 	let query = $state("");
 	let listFilter = $state<"all" | "roles" | "issues">("all");
-	let selected = $state<string | null>(null);
+	let selected = $state<string | null>(
+		cachedRouting
+			? ([...cachedRouting.models].sort((a, b) => compareLabels(a.display_name, b.display_name))[0]
+					?.logical_model ?? null)
+			: null,
+	);
 	// The route focused from the Routing Rails schematic, if any.
 	let selectedRoute = $state<string | null>(null);
-	let network = $state<NetworkStatus | null>(null);
+	let network = $state<NetworkStatus | null>(cachedNet ?? null);
 	let detailHeading = $state<HTMLElement | null>(null);
 	let routeList = $state<HTMLElement | null>(null);
 
@@ -95,7 +108,7 @@
 	let rolesError = $state<string | null>(null);
 	let rolesSaved = $state(false);
 	let now = $state(Date.now());
-	let refs = $state<ModelReferenceReportInfo | null>(null);
+	let refs = $state<ModelReferenceReportInfo | null>(cachedRefs ?? null);
 	const knownModels = $derived(new Set(models.map((m) => m.logical_model)));
 	const attention = $derived.by(() => {
 		if (!refs) return [] as string[];
@@ -171,8 +184,8 @@
 		if (busy !== null || loading) return;
 		try {
 			const [m, net] = await Promise.all([
-				client.getRoutingModels(),
-				client.getNetwork().catch(() => network),
+				fetchCached("routing:models", () => client.getRoutingModels(), { force: true }),
+				fetchCached("network", () => client.getNetwork(), { force: true }).catch(() => network),
 			]);
 			if (busy !== null) return;
 			models = m.models;
@@ -182,14 +195,21 @@
 		}
 	}
 
-	async function load(): Promise<void> {
+	async function load(force = false): Promise<void> {
 		try {
 			error = null;
-			const [m, d] = await Promise.all([client.getRoutingModels(), client.getClusterDefaults()]);
+			const [m, d] = await Promise.all([
+				fetchCached("routing:models", () => client.getRoutingModels(), { force }),
+				fetchCached("routing:defaults", () => client.getClusterDefaults(), { force }),
+			]);
 			models = m.models;
 			defaults = d;
-			refs = await client.getModelReferences().catch(() => null);
-			network = await client.getNetwork().catch(() => network);
+			refs = await fetchCached("routing:references", () => client.getModelReferences(), {
+				force,
+			}).catch(() => null);
+			network = await fetchCached("network", () => client.getNetwork(), { force }).catch(
+				() => network,
+			);
 			const dirty = loadedRoles !== "" && roleSnapshot(roles) !== loadedRoles;
 			if (!dirty) {
 				roles = rolesFrom(d.roles);
@@ -241,7 +261,7 @@
 		busy = key;
 		try {
 			await fn();
-			await load();
+			await load(true);
 		} catch (e) {
 			error = e instanceof Error ? e.message : failure;
 		} finally {
@@ -435,7 +455,7 @@
 			await client.setClusterDefaults({ roles: out });
 			rolesSaved = true;
 			loadedRoles = "";
-			await load();
+			await load(true);
 		} catch (e) {
 			rolesError = e instanceof Error ? e.message : "Failed to save roles";
 		} finally {

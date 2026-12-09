@@ -15,8 +15,13 @@
 	import { formatRelativeTime } from "../lib/format-time";
 	import { MetricsStore, providerRows } from "../lib/metrics-store";
 	import { buildModelLabels, type ModelLabels } from "../lib/model-labels";
+	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 
 	const store = new MetricsStore();
+
+	const cachedMetrics = peekCache<MetricsResponse>("metrics:latest");
+	const cachedRouting =
+		peekCache<Awaited<ReturnType<typeof client.getRoutingModels>>>("routing:models");
 
 	let from = $state(new Date(Date.now() - 24 * 3600_000).toISOString());
 	let to = $state(new Date().toISOString());
@@ -24,25 +29,30 @@
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 
 	// Svelte $state bindings synced after each load()
-	let data: MetricsResponse | null = $state(null);
+	let data: MetricsResponse | null = $state(cachedMetrics ?? null);
 	let initialLoading = $state(false);
 	let refreshing = $state(false);
 	let error: string | null = $state(null);
-	let labels: ModelLabels = $state(buildModelLabels([]));
+	let labels: ModelLabels = $state(buildModelLabels(cachedRouting?.models ?? []));
 	const routeLabel = (id: string): string => labels.routeLabel(id);
 
 	async function loadLabels(): Promise<void> {
 		try {
-			labels = buildModelLabels((await client.getRoutingModels()).models);
+			labels = buildModelLabels(
+				(await fetchCached("routing:models", () => client.getRoutingModels())).models,
+			);
 		} catch {
 			// Older servers without the routing API keep raw ids.
 		}
 	}
 
 	function syncState(): void {
-		data = store.state.data;
-		initialLoading = store.state.initialLoading;
-		refreshing = store.state.refreshing;
+		if (store.state.data !== null) {
+			data = store.state.data;
+			setCache("metrics:latest", store.state.data);
+		}
+		initialLoading = store.state.initialLoading && data === null;
+		refreshing = store.state.refreshing || (store.state.initialLoading && data !== null);
 		error = store.state.error;
 	}
 

@@ -5,6 +5,7 @@
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import { client } from "../lib/bound";
+	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -12,12 +13,17 @@
 	// The persona is a single synced cluster_config row, read live at assembly
 	// time. Saving here propagates to every host and takes effect on the next turn
 	// cluster-wide — no per-host persona.md edits, no reload step.
-	let persona = $state("");
-	let original = $state("");
-	let modifiedAt = $state<string | null>(null);
-	let maxBytes = $state(64 * 1024);
+	type PersonaResp = Awaited<ReturnType<typeof client.getPersona>>;
+	type AgentNameResp = Awaited<ReturnType<typeof client.getAgentName>>;
+	const cachedPersona = peekCache<PersonaResp>("persona");
+	const cachedAgentName = peekCache<AgentNameResp>("agent-name");
 
-	let loading = $state(true);
+	let persona = $state(cachedPersona?.persona ?? "");
+	let original = $state(cachedPersona?.persona ?? "");
+	let modifiedAt = $state<string | null>(cachedPersona?.modified_at ?? null);
+	let maxBytes = $state(cachedPersona?.max_bytes ?? 64 * 1024);
+
+	let loading = $state(!cachedPersona);
 	let saving = $state(false);
 	let error = $state<string | null>(null);
 	let saved = $state(false);
@@ -25,9 +31,9 @@
 
 	// The main agent's name (#339) is its own synced cluster_config row. Saving an
 	// empty value clears it back to the surface default ("agent" / "Agent").
-	let agentName = $state("");
-	let agentNameOriginal = $state("");
-	let agentNameMax = $state(64);
+	let agentName = $state(cachedAgentName?.agent_name ?? "");
+	let agentNameOriginal = $state(cachedAgentName?.agent_name ?? "");
+	let agentNameMax = $state(cachedAgentName?.max_length ?? 64);
 	let agentNameSaving = $state(false);
 	let agentNameError = $state<string | null>(null);
 	let agentNameSaved = $state(false);
@@ -52,13 +58,18 @@
 		return () => window.removeEventListener("beforeunload", onBeforeUnload);
 	});
 
-	async function load(): Promise<void> {
+	async function load(force = false): Promise<void> {
 		try {
-			loading = true;
+			if (!original && !cachedPersona) loading = true;
 			error = null;
 			conflict = false;
-			const data = await client.getPersona();
-			persona = data.persona;
+			const data = await fetchCached("persona", () => client.getPersona(), {
+				staleTimeMs: 30_000,
+				force,
+			});
+			if (force || persona === original) {
+				persona = data.persona;
+			}
 			original = data.persona;
 			modifiedAt = data.modified_at;
 			maxBytes = data.max_bytes;
@@ -69,11 +80,16 @@
 		}
 	}
 
-	async function loadAgentName(): Promise<void> {
+	async function loadAgentName(force = false): Promise<void> {
 		try {
 			agentNameError = null;
-			const data = await client.getAgentName();
-			agentName = data.agent_name ?? "";
+			const data = await fetchCached("agent-name", () => client.getAgentName(), {
+				staleTimeMs: 30_000,
+				force,
+			});
+			if (force || agentName === agentNameOriginal) {
+				agentName = data.agent_name ?? "";
+			}
 			agentNameOriginal = data.agent_name ?? "";
 			agentNameMax = data.max_length;
 		} catch (err: unknown) {
@@ -91,6 +107,10 @@
 			const result = await client.setAgentName(trimmed.length > 0 ? trimmed : null);
 			agentName = result.agent_name ?? "";
 			agentNameOriginal = result.agent_name ?? "";
+			setCache<AgentNameResp>("agent-name", {
+				agent_name: result.agent_name,
+				max_length: agentNameMax,
+			});
 			agentNameSaved = true;
 		} catch (err: unknown) {
 			agentNameError = err instanceof Error ? err.message : "Failed to save agent name.";
@@ -116,6 +136,11 @@
 			const result = await client.setPersona(persona, modifiedAt);
 			original = persona;
 			modifiedAt = result.modified_at ?? modifiedAt;
+			setCache<PersonaResp>("persona", {
+				persona,
+				modified_at: modifiedAt,
+				max_bytes: maxBytes,
+			});
 			saved = true;
 		} catch (err: unknown) {
 			if (err instanceof BoundApiError && err.status === 409) {
@@ -220,7 +245,7 @@
 		{#if conflict}
 			<div class="err conflict" role="alert">
 				Persona changed on another host since you loaded it. Your edits are not saved.
-				<Btn variant="default" size="sm" onclick={load}>Reload latest</Btn>
+				<Btn variant="default" size="sm" onclick={() => load(true)}>Reload latest</Btn>
 			</div>
 		{/if}
 		{#if error}

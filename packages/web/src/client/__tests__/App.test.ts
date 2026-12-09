@@ -32,6 +32,14 @@ function installRoutes() {
 	// installRoutes() runs inside mountApp AFTER a test's per-route /line fakes, and
 	// a broad /\/api\/threads/ would shadow them (later registration wins).
 	dom.route("GET", "/api/threads", () => []);
+	// SystemMap: memory graph & meta.
+	dom.route("GET", "/api/memory/graph", () => ({ nodes: [], edges: [] }));
+	dom.route("GET", "/api/memory/meta", () => ({
+		tiers: ["pinned", "summary", "default", "detail"],
+		relations: [],
+		agents: [],
+		pinned: { count: 0, count_cap: 10, size_cap: 2000 },
+	}));
 	// TopBar: advisory count badge poll.
 	dom.route("GET", "/api/advisories/count", () => ({ count: 0 }));
 	// AdvisoryView: listAdvisories returns a bare array; getNetwork hits
@@ -285,5 +293,29 @@ describe("App hash router", () => {
 		await dom.navigate("#/");
 		expect(label(target)).toBe("01 System Map");
 		expect(target.textContent).toContain("Directory");
+	});
+
+	it("serves cached page data without refetching when navigating away and back within the SWR window", async () => {
+		const { target } = await mountApp("#/");
+		const initialThreadFetches = dom.requests.filter((r) =>
+			r.path.startsWith("/api/threads"),
+		).length;
+		const initialGraphFetches = dom.requests.filter((r) => r.path === "/api/memory/graph").length;
+		expect(initialThreadFetches).toBeGreaterThanOrEqual(1);
+		expect(initialGraphFetches).toBeGreaterThanOrEqual(1);
+
+		// Navigate away to Timetable, then back to System Map.
+		await dom.navigate("#/timetable");
+		expect(label(target)).toBe("02 Timetable");
+		await dom.navigate("#/");
+		expect(label(target)).toBe("01 System Map");
+
+		// Fresh SWR entries should hydrate immediately without issuing duplicate fetches.
+		expect(dom.requests.filter((r) => r.path.startsWith("/api/threads")).length).toBe(
+			initialThreadFetches,
+		);
+		expect(dom.requests.filter((r) => r.path === "/api/memory/graph").length).toBe(
+			initialGraphFetches,
+		);
 	});
 });

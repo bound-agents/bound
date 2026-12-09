@@ -8,15 +8,37 @@
 
 	// Lazy-load non-landing views so the initial System Map bundle does not
 	// parse/evaluate Shiki, Mermaid, or other tab trees on first paint (#257).
+	// Once a view module resolves, hold it in `resolvedViews` so revisiting
+	// that tab renders synchronously without flashing a loading bar.
 	// biome-ignore lint/suspicious/noExplicitAny: dynamic Svelte view loaders have heterogeneous props
-	type LazyViewLoader = () => Promise<{ default: Component<any> }>;
-	const loadLineView: LazyViewLoader = () => import("./views/LineView.svelte");
-	const loadTimetableShell: LazyViewLoader = () => import("./views/TimetableShell.svelte");
-	const loadNetworkShell: LazyViewLoader = () => import("./views/NetworkShell.svelte");
-	const loadInterchangesShell: LazyViewLoader = () => import("./views/InterchangesShell.svelte");
-	const loadAdvisoryView: LazyViewLoader = () => import("./views/AdvisoryView.svelte");
-	const loadMetricsView: LazyViewLoader = () => import("./views/MetricsView.svelte");
-	const loadDepotShell: LazyViewLoader = () => import("./views/DepotShell.svelte");
+	type AnyView = Component<any>;
+	type LazyViewKey =
+		"line" | "timetable" | "network" | "interchanges" | "advisories" | "operations" | "depot";
+	const VIEW_LOADERS: Record<LazyViewKey, () => Promise<{ default: AnyView }>> = {
+		line: () => import("./views/LineView.svelte"),
+		timetable: () => import("./views/TimetableShell.svelte"),
+		network: () => import("./views/NetworkShell.svelte"),
+		interchanges: () => import("./views/InterchangesShell.svelte"),
+		advisories: () => import("./views/AdvisoryView.svelte"),
+		operations: () => import("./views/MetricsView.svelte"),
+		depot: () => import("./views/DepotShell.svelte"),
+	};
+	let resolvedViews = $state.raw<Partial<Record<LazyViewKey, AnyView>>>({});
+	const pendingViews = new Map<LazyViewKey, Promise<AnyView>>();
+
+	function loadView(key: LazyViewKey): Promise<AnyView> {
+		const cached = resolvedViews[key];
+		if (cached) return Promise.resolve(cached);
+		const inflight = pendingViews.get(key);
+		if (inflight) return inflight;
+		const promise = VIEW_LOADERS[key]().then((mod) => {
+			resolvedViews = { ...resolvedViews, [key]: mod.default };
+			pendingViews.delete(key);
+			return mod.default;
+		});
+		pendingViews.set(key, promise);
+		return promise;
+	}
 
 	// Legacy routes from before the seven-tab consolidation (#497). Normalized
 	// via location.replace so the address bar, TopBar highlight, and history all
@@ -97,58 +119,90 @@
 				     graph) tears down and remounts: onMount-driven state (thread
 				     fetch, WS subscription, panel reconstruction guard) is all
 				     keyed to one threadId. -->
-				{#await loadLineView()}
-					<LoadingState label="Loading thread…" variant="bar" />
-				{:then mod}
-					{@const LineView = mod.default}
+				{#if resolvedViews.line}
+					{@const LineView = resolvedViews.line}
 					{#key lineRoute.threadId}
 						<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
 					{/key}
-				{/await}
+				{:else}
+					{#await loadView("line")}
+						<LoadingState label="Loading thread…" variant="bar" />
+					{:then LineView}
+						{#key lineRoute.threadId}
+							<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
+						{/key}
+					{/await}
+				{/if}
 			{:else if isUnderRoute(route, "/timetable")}
-				{#await loadTimetableShell()}
-					<LoadingState label="Loading timetable…" variant="bar" />
-				{:then mod}
-					{@const TimetableShell = mod.default}
-					<TimetableShell section={routeSection(route, "/timetable", TIMETABLE_SECTIONS)} />
-				{/await}
+				{@const section = routeSection(route, "/timetable", TIMETABLE_SECTIONS)}
+				{#if resolvedViews.timetable}
+					{@const TimetableShell = resolvedViews.timetable}
+					<TimetableShell {section} />
+				{:else}
+					{#await loadView("timetable")}
+						<LoadingState label="Loading timetable…" variant="bar" />
+					{:then TimetableShell}
+						<TimetableShell {section} />
+					{/await}
+				{/if}
 			{:else if isUnderRoute(route, "/network")}
-				{#await loadNetworkShell()}
-					<LoadingState label="Loading network…" variant="bar" />
-				{:then mod}
-					{@const NetworkShell = mod.default}
-					<NetworkShell section={routeSection(route, "/network", NETWORK_SECTIONS)} />
-				{/await}
+				{@const section = routeSection(route, "/network", NETWORK_SECTIONS)}
+				{#if resolvedViews.network}
+					{@const NetworkShell = resolvedViews.network}
+					<NetworkShell {section} />
+				{:else}
+					{#await loadView("network")}
+						<LoadingState label="Loading network…" variant="bar" />
+					{:then NetworkShell}
+						<NetworkShell {section} />
+					{/await}
+				{/if}
 			{:else if isUnderRoute(route, "/interchanges")}
-				{#await loadInterchangesShell()}
-					<LoadingState label="Loading interchanges…" variant="bar" />
-				{:then mod}
-					{@const InterchangesShell = mod.default}
-					<InterchangesShell
-						section={routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)}
-					/>
-				{/await}
+				{@const section = routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)}
+				{#if resolvedViews.interchanges}
+					{@const InterchangesShell = resolvedViews.interchanges}
+					<InterchangesShell {section} />
+				{:else}
+					{#await loadView("interchanges")}
+						<LoadingState label="Loading interchanges…" variant="bar" />
+					{:then InterchangesShell}
+						<InterchangesShell {section} />
+					{/await}
+				{/if}
 			{:else if isUnderRoute(route, "/advisories")}
-				{#await loadAdvisoryView()}
-					<LoadingState label="Loading advisories…" variant="bar" />
-				{:then mod}
-					{@const AdvisoryView = mod.default}
+				{#if resolvedViews.advisories}
+					{@const AdvisoryView = resolvedViews.advisories}
 					<AdvisoryView />
-				{/await}
+				{:else}
+					{#await loadView("advisories")}
+						<LoadingState label="Loading advisories…" variant="bar" />
+					{:then AdvisoryView}
+						<AdvisoryView />
+					{/await}
+				{/if}
 			{:else if isUnderRoute(route, "/operations")}
-				{#await loadMetricsView()}
-					<LoadingState label="Loading operations…" variant="bar" />
-				{:then mod}
-					{@const MetricsView = mod.default}
+				{#if resolvedViews.operations}
+					{@const MetricsView = resolvedViews.operations}
 					<MetricsView />
-				{/await}
+				{:else}
+					{#await loadView("operations")}
+						<LoadingState label="Loading operations…" variant="bar" />
+					{:then MetricsView}
+						<MetricsView />
+					{/await}
+				{/if}
 			{:else if isUnderRoute(route, "/depot")}
-				{#await loadDepotShell()}
-					<LoadingState label="Loading depot…" variant="bar" />
-				{:then mod}
-					{@const DepotShell = mod.default}
-					<DepotShell section={routeSection(route, "/depot", DEPOT_SECTIONS)} />
-				{/await}
+				{@const section = routeSection(route, "/depot", DEPOT_SECTIONS)}
+				{#if resolvedViews.depot}
+					{@const DepotShell = resolvedViews.depot}
+					<DepotShell {section} />
+				{:else}
+					{#await loadView("depot")}
+						<LoadingState label="Loading depot…" variant="bar" />
+					{:then DepotShell}
+						<DepotShell {section} />
+					{/await}
+				{/if}
 			{:else}
 				<SystemMap />
 			{/if}

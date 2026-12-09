@@ -11,13 +11,15 @@
 	import { client } from "../lib/bound";
 	import { formatDate, formatRelativeTime } from "../lib/format-time";
 	import { isRecentSignal } from "../lib/signal-flow";
+	import { fetchCached, peekCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
 
-	let feeds: RssFeedListEntry[] = $state([]);
-	let loading = $state(true);
-	let initialized = $state(false);
+	const cachedFeeds = peekCache<RssFeedListEntry[]>("rss-feeds");
+	let feeds: RssFeedListEntry[] = $state(cachedFeeds ?? []);
+	let loading = $state(!cachedFeeds);
+	let initialized = $state(Boolean(cachedFeeds));
 	let view = $state<"list" | "create" | "detail">("list");
 	let selectedFeed = $state<RssFeedListEntry | null>(null);
 	let error = $state<string | null>(null);
@@ -61,11 +63,11 @@
 		loadModels();
 	});
 
-	async function loadFeeds(): Promise<void> {
+	async function loadFeeds(force = false): Promise<void> {
 		try {
 			if (!initialized) loading = true;
 			error = null;
-			feeds = await client.listRssFeeds();
+			feeds = await fetchCached("rss-feeds", () => client.listRssFeeds(), { force });
 		} catch (err: unknown) {
 			console.error("Failed to load RSS feeds:", err);
 			error = err instanceof Error ? err.message : "Failed to load RSS feeds.";
@@ -78,7 +80,7 @@
 	async function loadModels(): Promise<void> {
 		// Best-effort: dropdown still falls back to a free-text default if /models fails.
 		try {
-			const resp = await client.listModels();
+			const resp = await fetchCached("models", () => client.listModels(), { staleTimeMs: 60_000 });
 			availableModels = resp.models;
 			defaultModel = resp.default;
 		} catch (err: unknown) {
@@ -119,7 +121,7 @@
 			createModel = "";
 			createNoHistory = false;
 
-			await loadFeeds();
+			await loadFeeds(true);
 			view = "list";
 		} catch (err: unknown) {
 			console.error("Failed to create RSS feed:", err);
@@ -138,7 +140,7 @@
 
 		try {
 			await client.deleteRssFeed(id);
-			await loadFeeds();
+			await loadFeeds(true);
 			view = "list";
 			selectedFeed = null;
 		} catch (err: unknown) {
@@ -163,7 +165,7 @@
 				no_history: editNoHistory,
 			});
 
-			await loadFeeds();
+			await loadFeeds(true);
 
 			const updated = feeds.find((f) => f.id === id);
 			if (updated) {

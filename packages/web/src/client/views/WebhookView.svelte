@@ -12,13 +12,15 @@
 	import { client } from "../lib/bound";
 	import { formatDate, formatRelativeTime } from "../lib/format-time";
 	import { isRecentSignal } from "../lib/signal-flow";
+	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
 
-	let webhooks: WebhookListEntry[] = $state([]);
-	let loading = $state(true);
-	let initialized = $state(false);
+	const cachedWebhooks = peekCache<WebhookListEntry[]>("webhooks");
+	let webhooks: WebhookListEntry[] = $state(cachedWebhooks ?? []);
+	let loading = $state(!cachedWebhooks);
+	let initialized = $state(Boolean(cachedWebhooks));
 	let view = $state<"list" | "create" | "detail">("list");
 	let selectedWebhook = $state<WebhookListEntry | null>(null);
 	let secretModal = $state<{ secret: string; name: string } | null>(null);
@@ -78,11 +80,11 @@
 		loadUnauthenticatedSwitch();
 	});
 
-	async function loadWebhooks(): Promise<void> {
+	async function loadWebhooks(force = false): Promise<void> {
 		try {
 			if (!initialized) loading = true;
 			error = null;
-			webhooks = await client.listWebhooks();
+			webhooks = await fetchCached("webhooks", () => client.listWebhooks(), { force });
 		} catch (err: unknown) {
 			console.error("Failed to load webhooks:", err);
 			error = err instanceof Error ? err.message : "Failed to load webhooks.";
@@ -95,7 +97,7 @@
 	async function loadModels(): Promise<void> {
 		// Best-effort: dropdown still falls back to a free-text default if /models fails.
 		try {
-			const resp = await client.listModels();
+			const resp = await fetchCached("models", () => client.listModels(), { staleTimeMs: 60_000 });
 			availableModels = resp.models;
 			defaultModel = resp.default;
 		} catch (err: unknown) {
@@ -103,9 +105,13 @@
 		}
 	}
 
-	async function loadUnauthenticatedSwitch(): Promise<void> {
+	async function loadUnauthenticatedSwitch(force = false): Promise<void> {
 		try {
-			const resp = await client.getWebhookUnauthenticatedSwitch();
+			const resp = await fetchCached(
+				"webhooks:unauth-switch",
+				() => client.getWebhookUnauthenticatedSwitch(),
+				{ force },
+			);
 			allowUnauthenticated = resp.allow_unauthenticated;
 		} catch (err: unknown) {
 			console.error("Failed to load unauthenticated-webhook switch:", err);
@@ -117,6 +123,7 @@
 		switchError = null;
 		try {
 			const resp = await client.setWebhookUnauthenticatedSwitch(next);
+			setCache("webhooks:unauth-switch", resp);
 			allowUnauthenticated = resp.allow_unauthenticated;
 			// A create/edit form may be sitting on the now-invalid "none" option;
 			// snap it back to a signed default so the operator can't submit a
@@ -167,7 +174,7 @@
 			createNoHistory = false;
 
 			// Reload webhooks
-			await loadWebhooks();
+			await loadWebhooks(true);
 
 			// Return to list after a short delay
 			setTimeout(() => {
@@ -190,7 +197,7 @@
 
 		try {
 			await client.deleteWebhook(id);
-			await loadWebhooks();
+			await loadWebhooks(true);
 			view = "list";
 			selectedWebhook = null;
 		} catch (err: unknown) {
@@ -214,7 +221,7 @@
 				no_history: editNoHistory,
 			});
 
-			await loadWebhooks();
+			await loadWebhooks(true);
 
 			// Update selected webhook
 			const updated = webhooks.find((w) => w.id === id);
