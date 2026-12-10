@@ -159,3 +159,71 @@ describe("boundctl main() — drain dispatch body", () => {
 		expect(errors).toEqual([]);
 	});
 });
+
+describe("boundctl main() — mcp dispatch bodies", () => {
+	it("routes mcp list, add, update, remove, enable, disable, and unknown subcommands", async () => {
+		const remote = [
+			{
+				name: "gh",
+				transport: "http",
+				url: "https://gh.test",
+				has_headers: false,
+				has_client_secret: false,
+				modified_at: "x",
+			},
+		];
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch(req) {
+				const u = new URL(req.url);
+				if (req.method === "GET" && u.pathname === "/api/mcp/remote") {
+					return json({ servers: remote });
+				}
+				if (req.method === "PUT" && u.pathname.startsWith("/api/mcp/remote/")) {
+					const name = decodeURIComponent(u.pathname.slice("/api/mcp/remote/".length));
+					return json({
+						server: {
+							name,
+							transport: "http",
+							url: "https://x.test",
+							has_headers: false,
+							has_client_secret: false,
+							modified_at: "x",
+						},
+					});
+				}
+				if (req.method === "DELETE" && u.pathname.startsWith("/api/mcp/remote/")) {
+					return json({ deleted: true });
+				}
+				if (req.method === "PUT" && u.pathname.endsWith("/enabled")) {
+					const body = (await req.json()) as { enabled: boolean };
+					return json({ enabled: body.enabled, changed: true });
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		const url = `http://127.0.0.1:${server.port}`;
+		try {
+			expect(await main(["mcp", "list", "--url", url], captureIO().io)).toBe(0);
+			expect(await main(["mcp", "add"], captureIO().io)).toBe(1);
+			expect(
+				await main(
+					["mcp", "add", "new-s", "--server-url", "https://x.test", "--url", url],
+					captureIO().io,
+				),
+			).toBe(0);
+			expect(await main(["mcp", "update"], captureIO().io)).toBe(1);
+			expect(await main(["mcp", "update", "gh", "--url", url], captureIO().io)).toBe(0);
+			expect(await main(["mcp", "remove"], captureIO().io)).toBe(1);
+			expect(await main(["mcp", "remove", "gh", "--url", url], captureIO().io)).toBe(0);
+			expect(await main(["mcp", "enable"], captureIO().io)).toBe(1);
+			expect(await main(["mcp", "enable", "gh", "--url", url], captureIO().io)).toBe(0);
+			expect(await main(["mcp", "disable"], captureIO().io)).toBe(1);
+			expect(await main(["mcp", "disable", "gh", "--url", url], captureIO().io)).toBe(0);
+			expect(await main(["mcp", "bogus"], captureIO().io)).toBe(1);
+		} finally {
+			server.stop(true);
+		}
+	});
+});

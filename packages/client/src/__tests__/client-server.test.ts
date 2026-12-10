@@ -997,6 +997,37 @@ describe("BoundClient event registry", () => {
 });
 
 describe("BoundClient HTTP — model routing & provenance", () => {
+	it("prompt additions and model groups hit their /api/routing endpoints", async () => {
+		fake.route("GET /api/routing/prompt-additions", () => json({ groups: [], additions: [] }));
+		fake.route("PUT /api/routing/model-groups/claude", () => json({ ok: true }));
+		fake.route("DELETE /api/routing/model-groups/claude", () => json({ ok: true }));
+		fake.route("PUT /api/routing/prompt-additions/p1", () => json({ ok: true }));
+		fake.route("DELETE /api/routing/prompt-additions/p1", () => json({ ok: true }));
+		fake.route("POST /api/routing/prompt-additions/p1/attach", () => json({ ok: true }));
+		fake.route("POST /api/routing/prompt-additions/p1/detach", () => json({ ok: true }));
+
+		expect(await client.getPromptAdditions()).toEqual({ groups: [], additions: [] });
+		expect(
+			await client.saveModelGroup("claude", { label: "Claude", members: ["claude-opus-5-5"] }),
+		).toEqual({ ok: true });
+		expect(await client.deleteModelGroup("claude")).toEqual({ ok: true });
+		expect(
+			await client.savePromptAddition("p1", {
+				name: "Tone",
+				text: "Be concise.",
+				groups: ["claude"],
+				models: [],
+			}),
+		).toEqual({ ok: true });
+		expect(await client.setPromptAdditionAttachment("p1", { group: "claude" }, true)).toEqual({
+			ok: true,
+		});
+		expect(
+			await client.setPromptAdditionAttachment("p1", { model: "claude-opus-5-5" }, false),
+		).toEqual({ ok: true });
+		expect(await client.deletePromptAddition("p1")).toEqual({ ok: true });
+	});
+
 	it("getRoutingModels / getClusterDefaults GET their routes", async () => {
 		fake.route("GET /api/routing/models", () => json({ models: [] }));
 		fake.route("GET /api/routing/cluster-defaults", () =>

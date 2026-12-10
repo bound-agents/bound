@@ -247,6 +247,13 @@ describe("built-in documents server over the in-process transport (#167a)", () =
 		await client.disconnect();
 	});
 
+	it("embeds syntactically valid inline viewer JavaScript", async () => {
+		const { DOCUMENT_VIEWER_HTML } = await import("../builtin-mcp/document-viewer-html");
+		const match = DOCUMENT_VIEWER_HTML.match(/<script>([\s\S]*?)<\/script>/);
+		expect(match).not.toBeNull();
+		expect(() => new Function(match?.[1] ?? "")).not.toThrow();
+	});
+
 	it("fails to connect a builtin entry with no registered server", async () => {
 		const client = new MCPClient({ name: "ghost", transport: "builtin" });
 		await expect(client.connect()).rejects.toThrow("no in-process server");

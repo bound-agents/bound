@@ -166,4 +166,50 @@ describe("boundctl mcp enable|disable (#556)", () => {
 			mcpSetEnabled("x", true, { url: `http://127.0.0.1:${server.port}` }, () => {}),
 		).rejects.toThrow("HTTP 404");
 	});
+	it("list prints non-empty servers with auth, allow_tools, confirm, and scopes", async () => {
+		remote = [
+			{
+				name: "gh",
+				transport: "http",
+				url: "https://gh.test",
+				allow_tools: ["read"],
+				confirm: ["write"],
+				auth: { type: "oauth", client_id: "cid", scopes: ["repo"] },
+				has_headers: false,
+				has_client_secret: true,
+				modified_at: "x",
+			},
+			{
+				name: "plain",
+				transport: "http",
+				url: "https://plain.test",
+				has_headers: false,
+				has_client_secret: false,
+				modified_at: "x",
+			},
+		];
+		const out: string[] = [];
+		await mcpList({ url }, (l) => out.push(l));
+		const text = out.join("\n");
+		expect(text).toContain("gh");
+		expect(text).toContain("allow_tools: read");
+		expect(text).toContain("confirm: write");
+		expect(text).toContain("scopes: repo");
+		expect(text).toContain("plain");
+	});
+
+	it("surfaces non-404 API errors and unreachable daemons clearly", async () => {
+		await expect(
+			mcpAdd("gh", {
+				url,
+				serverUrl: "https://x.test",
+				headersStdin: true,
+				clientSecretStdin: true,
+			}),
+		).rejects.toThrow("cannot both read stdin");
+		expect(() => parseHeadersJson("{bad")).toThrow("JSON object");
+		await expect(mcpList({ url: "http://127.0.0.1:1" }, () => {})).rejects.toThrow(
+			"Cannot reach bound",
+		);
+	});
 });

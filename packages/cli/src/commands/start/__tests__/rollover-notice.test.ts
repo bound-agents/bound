@@ -1,9 +1,22 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { applySchema } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
+import { daemonRolloverOutcomePath } from "../../service/daemon-control";
 import type { RolloverHandoff, RolloverNotice } from "../../service/rollover-notice";
-import { deliverRolloverNotice, type RolloverNoticeDeliveryContext } from "../rollover-notice";
+import {
+	daemonRolloverHandoffPath,
+	readHandoffFile,
+	writeHandoffFile,
+} from "../../service/rollover-notice";
+import {
+	createDaemonRolloverNoticeWatcher,
+	deliverRolloverNotice,
+	type RolloverNoticeDeliveryContext,
+} from "../rollover-notice";
 
 const NOW = "2026-12-10T08:00:00.000Z";
 
@@ -112,5 +125,55 @@ describe("deliverRolloverNotice (#577)", () => {
 		});
 		runningAux = ["thread-1"];
 		expect(deliverRolloverNotice(ctx, notice())).toEqual({ delivered: true });
+	});
+
+	it("createDaemonRolloverNoticeWatcher polls files on disk and delivers once", async () => {
+		insertThread("thread-1");
+		const dir = mkdtempSync(join(tmpdir(), "bound-rollover-watcher-"));
+		const logs: Array<{ level: string; message: string }> = [];
+		try {
+			writeHandoffFile(daemonRolloverHandoffPath(dir), handoff());
+			writeFileSync(
+				daemonRolloverOutcomePath(dir),
+				`${JSON.stringify({
+					version: "0.0.300",
+					ok: true,
+					error: null,
+					finished_at: "2026-12-10T08:05:00.000Z",
+				})}\n`,
+			);
+			const watcher = createDaemonRolloverNoticeWatcher({
+				...ctx,
+				dataDir: dir,
+				commit: () => "new5678",
+				log: (level, message) => logs.push({ level, message }),
+			});
+			watcher.start();
+			watcher.stop();
+			expect(emitted).toEqual([{ event: "notify:enqueued", payload: { thread_id: "thread-1" } }]);
+			const updated = readHandoffFile(daemonRolloverHandoffPath(dir));
+			expect(updated?.disposition).toBe("delivered");
+			expect(logs.some((l) => l.level === "info")).toBe(true);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	it("createDaemonRolloverNoticeWatcher schedules a poll when outcome is pending and cleans up on stop", () => {
+		insertThread("thread-1");
+		const dir = mkdtempSync(join(tmpdir(), "bound-rollover-watcher-pending-"));
+		try {
+			writeHandoffFile(daemonRolloverHandoffPath(dir), handoff());
+			const watcher = createDaemonRolloverNoticeWatcher({
+				...ctx,
+				dataDir: dir,
+				commit: () => "new5678",
+				log: () => {},
+			});
+			watcher.start();
+			watcher.stop();
+			expect(emitted).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

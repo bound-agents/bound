@@ -109,7 +109,7 @@ tr.hl.focus td.t { background: color-mix(in srgb, var(--hl) 26%, transparent); }
 	}
 
 	function resultText(result) {
-		return ((result && result.content) || []).map(function (c) { return c.text || ""; }).join("\n");
+		return ((result && result.content) || []).map(function (c) { return c.text || ""; }).join("\\n");
 	}
 
 	function showError(text) {

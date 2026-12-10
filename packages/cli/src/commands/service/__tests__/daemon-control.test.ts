@@ -11,6 +11,7 @@ import {
 	daemonRolloverLogPath,
 	daemonRolloverOutcomePath,
 	isNativeExecutableHeader,
+	readOutcomeJson,
 } from "../daemon-control";
 import { resolveServicePaths, type ServicePaths } from "../paths";
 import { daemonRolloverHandoffPath, type RolloverHandoff } from "../rollover-notice";
@@ -452,5 +453,48 @@ describe("daemon control (#532)", () => {
 		expect(isNativeExecutableHeader(new Uint8Array([0x4d, 0x5a, 0x90, 0]))).toBe(true);
 		expect(isNativeExecutableHeader(new TextEncoder().encode("#!/b"))).toBe(false);
 		expect(isNativeExecutableHeader(new Uint8Array([]))).toBe(false);
+	});
+
+	it("readOutcomeJson handles missing, malformed, and valid outcome files", () => {
+		expect(readOutcomeJson(join(root, "does-not-exist.json"))).toBeNull();
+		const bad = join(root, "bad.json");
+		writeFileSync(bad, "{not json");
+		expect(readOutcomeJson(bad)).toBeNull();
+		const incomplete = join(root, "incomplete.json");
+		writeFileSync(incomplete, JSON.stringify({ version: 123 }));
+		expect(readOutcomeJson(incomplete)).toBeNull();
+		const valid = join(root, "valid.json");
+		writeFileSync(
+			valid,
+			JSON.stringify({
+				version: "0.0.300",
+				ok: true,
+				error: null,
+				finished_at: "2026-12-10T08:05:00.000Z",
+			}),
+		);
+		expect(readOutcomeJson(valid)).toEqual({
+			version: "0.0.300",
+			ok: true,
+			error: null,
+			finished_at: "2026-12-10T08:05:00.000Z",
+		});
+	});
+
+	it("clears in-progress state when deferred restart signaling throws", async () => {
+		const h = harness(state, {
+			signalRestart: () => {
+				throw new Error("ESRCH");
+			},
+		});
+		const control = createDaemonControl(options, h.deps);
+		expect((await control.restart()).ok).toBe(true);
+		h.flush();
+		expect(control.status().reason).toBeNull();
+	});
+
+	it("default productionDeps handles status without overrides", () => {
+		const control = createDaemonControl(options);
+		expect(control.status().supervised).toBe(false);
 	});
 });
