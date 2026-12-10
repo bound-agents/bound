@@ -23,6 +23,7 @@ import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "../rest
 import { type SupervisorState, writeSupervisorState } from "../supervisor-state";
 import {
 	parseSha256Sums,
+	readinessTimeoutWarning,
 	releaseTarget,
 	runServiceUpgrade,
 	type ServiceUpgradeArgs,
@@ -888,6 +889,78 @@ describe("runServiceUpgrade swap and readiness", () => {
 		writeSupervisorState(stateFile, state());
 		expect(await runServiceUpgrade(args({ readinessTimeoutMs: 5000 }), deps({ restart }))).toBe(0);
 		expect(timeouts).toEqual([300_000 + RESPAWN_MARGIN_MS, 5000]);
+	});
+
+	describe("--readiness-timeout shorter than the drain wait (#562)", () => {
+		it("warns before the swap but still honours the explicit flag", async () => {
+			writeConfigSection(configDir, "service", { drain_timeout_ms: 300_000 });
+			const timeouts: number[] = [];
+			const respawn = respawningRestart();
+			let warnedBeforeSwap = false;
+			const restart: ServiceUpgradeDeps["restart"] = async (paths, timeoutMs) => {
+				timeouts.push(timeoutMs);
+				return respawn(paths, timeoutMs);
+			};
+			const wrapped: CliIO = {
+				log: (m) => {
+					if (m.startsWith("warning: --readiness-timeout")) {
+						warnedBeforeSwap = !logs.some((l) => l.startsWith("Installed "));
+					}
+					logs.push(m);
+				},
+				error: (m) => errors.push(m),
+			};
+			expect(
+				await runServiceUpgrade(
+					args({ readinessTimeoutMs: 5000 }),
+					deps({ restart, restartWaitMs: loadRestartWaitMs, io: wrapped }),
+				),
+			).toBe(0);
+			const warning = logs.find((l) => l.startsWith("warning: --readiness-timeout"));
+			expect(warning).toContain("5000ms");
+			expect(warning).toContain(`${300_000 + RESPAWN_MARGIN_MS}ms`);
+			expect(warning).toContain("kills the running turn");
+			expect(warnedBeforeSwap).toBe(true);
+			expect(timeouts).toEqual([5000]);
+			// A warning is not an error, so it never lands in an outcome record.
+			expect(errors).toEqual([]);
+		});
+
+		it("stays quiet when the flag is omitted or at least the derived wait", async () => {
+			writeConfigSection(configDir, "service", { drain_timeout_ms: 1000 });
+			const derived = 1000 + RESPAWN_MARGIN_MS;
+			expect(await loadRestartWaitMs(configDir)).toBe(derived);
+			expect(readinessTimeoutWarning(derived, derived)).toBeNull();
+			expect(readinessTimeoutWarning(derived + 1, derived)).toBeNull();
+			expect(readinessTimeoutWarning(derived - 1, derived)).toContain(
+				`${derived - 1}ms is shorter than the drain wait (${derived}ms`,
+			);
+
+			const { readinessTimeoutMs: _omitted, ...defaults } = args();
+			expect(
+				await runServiceUpgrade(
+					defaults,
+					deps({ restart: respawningRestart(), restartWaitMs: loadRestartWaitMs }),
+				),
+			).toBe(0);
+			expect(logs.some((l) => l.startsWith("warning:"))).toBe(false);
+		});
+
+		it("skips the warning when the derived wait cannot be read", async () => {
+			const broken = {
+				restartWaitMs: async () => {
+					throw new Error("bad config");
+				},
+			};
+			expect(readinessTimeoutWarning(1, null)).toBeNull();
+			expect(
+				await runServiceUpgrade(
+					args({ readinessTimeoutMs: 5000 }),
+					deps({ restart: respawningRestart(), ...broken }),
+				),
+			).toBe(0);
+			expect(logs.some((l) => l.startsWith("warning:"))).toBe(false);
+		});
 	});
 
 	it("restores every swapped slot when a sibling's rename fails mid-swap", async () => {

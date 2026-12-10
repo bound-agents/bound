@@ -202,7 +202,7 @@ Notes on `upgrade`:
 | --- | --- | --- |
 | `--version TAG` | `latest` | Release tag to install. A bare `0.0.277` is read as `v0.0.277`. |
 | `--repo OWNER/REPO` | `bound-agents/bound` | GitHub repository whose releases to install |
-| `--readiness-timeout MS` | `service.drain_timeout_ms` + `60000` | How long the restart may take to report a respawned daemon. The default outlasts the graceful drain, so a restart during a long turn is not read as a failure. |
+| `--readiness-timeout MS` | `service.drain_timeout_ms` + `60000` | How long the restart may take to report a respawned daemon. The default outlasts the graceful drain, so a restart during a long turn is not read as a failure. An explicit value is used as given; when it is shorter than the default, the upgrade logs a warning before the swap, because a restart that outlasts it rolls back mid-drain and the rollback's second restart signal skips the drain and kills the running turn. |
 | `--artifact-url-template URL` | none | Download each binary from this URL instead of the GitHub API. `{asset}`, `{tag}` (`v0.0.280`), and `{version}` (`0.0.280`) are substituted. Needs `--sha256sums-url`. |
 | `--sha256sums-url URL` | none | `SHA256SUMS` location for `--artifact-url-template` |
 | `--sha256sums-sig-url URL` | none | Detached ML-DSA-87 signature over the exact `SHA256SUMS` bytes, raw or base64. Needs `--signing-public-key`. |

@@ -13,6 +13,7 @@ import {
 	isNativeExecutableHeader,
 } from "../daemon-control";
 import { resolveServicePaths, type ServicePaths } from "../paths";
+import { daemonRolloverHandoffPath, type RolloverHandoff } from "../rollover-notice";
 import type { SupervisorState } from "../supervisor-state";
 
 const ELF = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
@@ -27,6 +28,8 @@ interface Harness {
 	launches: Array<{ execPath: string; argv: string[]; logFile: string }>;
 	preflights: string[];
 	probes: string[][];
+	handoffs: Array<{ path: string; handoff: RolloverHandoff }>;
+	removedHandoffs: string[];
 	flush: () => void;
 }
 
@@ -41,6 +44,8 @@ function harness(
 		launches: [],
 		preflights: [],
 		probes: [],
+		handoffs: [],
+		removedHandoffs: [],
 		flush: () => {},
 	};
 	const deferred: Array<() => void> = [];
@@ -63,6 +68,11 @@ function harness(
 		launch: (execPath, argv, logFile) => h.launches.push({ execPath, argv, logFile }),
 		readOutcome: () => null,
 		removeOutcome: () => {},
+		writeHandoff: (path, handoff) => h.handoffs.push({ path, handoff }),
+		removeHandoff: (path) => h.removedHandoffs.push(path),
+		buildInfo: () => ({ version: "0.0.299", commitHash: "old1234" }),
+		now: () => new Date("2026-12-10T08:00:00.000Z"),
+		newId: () => "handoff-1",
 		defer: (fn) => deferred.push(fn),
 		...overrides,
 	};
@@ -332,6 +342,106 @@ describe("daemon control (#532)", () => {
 			};
 			const h = harness(state, { readOutcome: () => outcome });
 			expect(createDaemonControl(options, h.deps).status().lastRollover).toEqual(outcome);
+		});
+	});
+
+	describe("rollover caller handoff (#577)", () => {
+		const caller = { threadId: "thread-1", userId: "user-1" };
+
+		it("records the calling thread, user, and both commits before launching", async () => {
+			const order: string[] = [];
+			let launched = 0;
+			const h = harness(state, {
+				removeOutcome: () => order.push("removeOutcome"),
+				launch: () => {
+					launched++;
+					order.push("launch");
+				},
+			});
+			const baseWrite = h.deps.writeHandoff;
+			h.deps.writeHandoff = (path, handoff) => {
+				order.push("writeHandoff");
+				baseWrite?.(path, handoff);
+			};
+			const onRolloverLaunched = () => order.push("onRolloverLaunched");
+			const control = createDaemonControl({ ...options, onRolloverLaunched }, h.deps);
+			const result = await control.rollover(dist, caller);
+			expect(result.ok).toBe(true);
+			expect(result.ok && result.message).toContain("wakes thread thread-1 once");
+			expect(launched).toBe(1);
+			expect(order).toEqual(["removeOutcome", "writeHandoff", "launch", "onRolloverLaunched"]);
+
+			const paths = resolveServicePaths(configDir, installed, COMPILED_MAIN, options.platform);
+			const handoffPath = daemonRolloverHandoffPath(paths.dataDir);
+			expect(h.removedHandoffs).toEqual([handoffPath]);
+			expect(h.handoffs).toEqual([
+				{
+					path: handoffPath,
+					handoff: {
+						id: "handoff-1",
+						thread_id: "thread-1",
+						user_id: "user-1",
+						previous_version: "0.0.299",
+						previous_commit: "old1234",
+						target_version: "0.0.300",
+						target_commit: "abc1234",
+						started_at: "2026-12-10T08:00:00.000Z",
+						handled_at: null,
+						disposition: null,
+						disposition_reason: null,
+					},
+				},
+			]);
+		});
+
+		it("writes no handoff and skips the hook without a caller, clearing a stale one", async () => {
+			let hooked = 0;
+			const h = harness(state);
+			const control = createDaemonControl(
+				{ ...options, onRolloverLaunched: () => hooked++ },
+				h.deps,
+			);
+			expect((await control.rollover(dist)).ok).toBe(true);
+			expect(h.handoffs).toEqual([]);
+			expect(h.removedHandoffs).toHaveLength(1);
+			expect(hooked).toBe(0);
+		});
+
+		it("removes the handoff when the launch fails", async () => {
+			let hooked = 0;
+			const h = harness(state, {
+				launch: () => {
+					throw new Error("EACCES");
+				},
+			});
+			const control = createDaemonControl(
+				{ ...options, onRolloverLaunched: () => hooked++ },
+				h.deps,
+			);
+			expect(await control.rollover(dist, caller)).toMatchObject({ ok: false, kind: "failed" });
+			expect(h.handoffs).toHaveLength(1);
+			expect(h.removedHandoffs).toHaveLength(2);
+			expect(hooked).toBe(0);
+		});
+
+		it("records no handoff when validation refuses the rollover", async () => {
+			const h = harness(state, {
+				preflight: async () => ({ ok: false, error: "nope" }),
+			});
+			expect((await createDaemonControl(options, h.deps).rollover(dist, caller)).ok).toBe(false);
+			expect(h.handoffs).toEqual([]);
+			expect(h.removedHandoffs).toEqual([]);
+		});
+
+		it("leaves target_commit null when --version prints no commit", async () => {
+			const h = harness(state, {
+				run: async () => ({ code: 0, stdout: "bound 0.0.301\n", stderr: "" }),
+			});
+			expect((await createDaemonControl(options, h.deps).rollover(dist, caller)).ok).toBe(true);
+			expect(h.handoffs[0]?.handoff).toMatchObject({
+				target_version: "0.0.301",
+				target_commit: null,
+			});
 		});
 	});
 

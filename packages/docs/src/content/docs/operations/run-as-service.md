@@ -199,6 +199,9 @@ the daemon runs it outside the sandbox:
   of the database. Then it runs `bound service upgrade --local <path>` in the background: swap,
   drained restart, stability watch, and rollback on failure. The installed binaries are untouched
   if any check fails.
+- When a `rollover` finishes, whether it succeeded or rolled back, the daemon that comes up
+  afterwards wakes the session that asked, once, with the version, commit, result, and finish
+  time. If that session has been deleted or can no longer be woken, the notice is dropped.
 - `status` shows whether control is available and the last rollover result. The upgrade writes
   its log to `<data_dir>/daemon-rollover.log`.
 

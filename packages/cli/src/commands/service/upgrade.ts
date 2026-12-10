@@ -41,7 +41,7 @@ import { readServiceEnvFile } from "./env-file.js";
 import { bunCommandRunner, type CommandResult } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
 import { resolveServicePaths, type ServicePaths } from "./paths.js";
-import { loadRestartWaitMs, runServiceRestart } from "./restart.js";
+import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "./restart.js";
 import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
 
 /** Release targets `bound service upgrade` can install. */
@@ -841,6 +841,22 @@ async function resolveBinaries(
 	return ok({ label: release.value.tag, slots, binaries: binaries.value });
 }
 
+/**
+ * #562: an explicit `--readiness-timeout` is honoured as given, but one shorter
+ * than the derived wait (`service.drain_timeout_ms` plus the respawn margin)
+ * can misread a draining daemon as a failed respawn. The rollback then sends a
+ * second restart signal, which skips the drain and kills the running turn.
+ * Null when the flag is long enough or the derived wait could not be read
+ * (`derivedMs` null).
+ */
+export function readinessTimeoutWarning(
+	readinessTimeoutMs: number,
+	derivedMs: number | null,
+): string | null {
+	if (derivedMs === null || readinessTimeoutMs >= derivedMs) return null;
+	return `warning: --readiness-timeout ${readinessTimeoutMs}ms is shorter than the drain wait (${derivedMs}ms: service.drain_timeout_ms plus a ${RESPAWN_MARGIN_MS}ms respawn margin). A restart during a long turn can be misread as a failed respawn; the rollback's second restart signal then skips the drain and kills the running turn. Omit the flag to use the derived wait.`;
+}
+
 async function runUpgradeSteps(
 	args: ServiceUpgradeArgs,
 	overrides: Partial<ServiceUpgradeDeps>,
@@ -866,11 +882,23 @@ async function runUpgradeSteps(
 	// Both restarts wait out the old daemon's drain: a wait shorter than the
 	// drain would misread a busy daemon as a failed respawn, and the rollback's
 	// second restart signal would then cut the in-flight turn's drain short.
-	let restartTimeoutMs: number;
+	// The derived wait is read once: it is the wait itself when the flag is
+	// omitted, and the yardstick for the #562 warning when the flag is given.
+	let derivedMs: number | null = null;
 	try {
-		restartTimeoutMs = args.readinessTimeoutMs ?? (await deps.restartWaitMs(args.configDir));
+		derivedMs = await deps.restartWaitMs(args.configDir);
 	} catch (error) {
-		return fail(`reading the drain timeout failed: ${errorMessage(error)}`);
+		if (args.readinessTimeoutMs === undefined) {
+			return fail(`reading the drain timeout failed: ${errorMessage(error)}`);
+		}
+	}
+	let restartTimeoutMs: number;
+	if (args.readinessTimeoutMs !== undefined) {
+		restartTimeoutMs = args.readinessTimeoutMs;
+		const warning = readinessTimeoutWarning(args.readinessTimeoutMs, derivedMs);
+		if (warning !== null) deps.io.log(warning);
+	} else {
+		restartTimeoutMs = derivedMs as number;
 	}
 
 	const resolved = await resolveBinaries(deps, args, paths, target.ok ? target.value : null);

@@ -1,4 +1,6 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { applySchema } from "@bound/core";
 import type { DaemonControl, DaemonControlResult } from "@bound/shared";
 import type { ToolContext } from "../../types.js";
 import { createDaemonTool } from "../daemon.js";
@@ -79,5 +81,37 @@ describe("daemon tool (#532)", () => {
 		expect(await tool.execute({ action: "rollover", path: null })).toContain("needs path");
 		expect(await tool.execute({ action: "reboot" })).toContain("invalid parameters");
 		expect(calls).toEqual([]);
+	});
+
+	it("passes the calling thread and its owner to rollover (#577)", async () => {
+		const callers: unknown[] = [];
+		const { control } = fakeControl();
+		control.rollover = async (_path, caller) => {
+			callers.push(caller);
+			return { ok: true, message: "started" };
+		};
+		const db = new Database(":memory:");
+		applySchema(db);
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, created_at, last_message_at, modified_at, deleted) VALUES ('thread-1', 'user-9', 'web', 'h', 0, 't', NULL, ?, ?, ?, 0)",
+			[now, now, now],
+		);
+		await createDaemonTool({ ...ctxWith(control), db }).execute({
+			action: "rollover",
+			path: "/repo/dist",
+		});
+		// No thread row: the owner is unknown rather than an error.
+		await createDaemonTool(ctxWith(control)).execute({ action: "rollover", path: "/repo/dist" });
+		await createDaemonTool({ ...ctxWith(control), threadId: undefined }).execute({
+			action: "rollover",
+			path: "/repo/dist",
+		});
+		db.close();
+		expect(callers).toEqual([
+			{ threadId: "thread-1", userId: "user-9" },
+			{ threadId: "thread-1", userId: null },
+			undefined,
+		]);
 	});
 });

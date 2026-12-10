@@ -11,6 +11,7 @@ import type { CredentialService, MCPServerConfig } from "@bound/agent";
 import {
 	createStdioMcpAppProxy,
 	HandleMessageTracker,
+	listRunningAuxLoopThreadIds,
 	McpElicitationBroker,
 	resolveTopologyRole,
 } from "@bound/agent";
@@ -24,6 +25,7 @@ import {
 import { markAwsCredentialCacheStale } from "@bound/llm";
 import {
 	createLogger,
+	getBuildInfo,
 	initTelemetry,
 	type McpConfig,
 	setTelemetrySiteId,
@@ -73,6 +75,7 @@ import { createSyncReconnectAction } from "./operator-actions.js";
 import { timePhase, timeStep } from "./phase-timing.js";
 import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
+import { createDaemonRolloverNoticeWatcher } from "./rollover-notice.js";
 import { applySandboxNetworkPolicy, initSandbox } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
 import { initServer } from "./server.js";
@@ -594,6 +597,20 @@ async function bootNode(
 	// #532: the daemon restarts itself or rolls onto a local build on request,
 	// outside any boundless sandbox. Every action refuses unless `bound
 	// supervise` runs this process.
+	// #577: a rollover records its calling thread; this watcher wakes it once
+	// with the upgrade's outcome, here after a restart or in-process when the
+	// upgrade fails before restarting anything.
+	const rolloverNotice = createDaemonRolloverNoticeWatcher({
+		db: appContext.db,
+		eventBus: appContext.eventBus,
+		siteId: appContext.siteId,
+		topologyRole: resolveTopologyRole(appContext.optionalConfig),
+		runningAuxThreadIds: listRunningAuxLoopThreadIds,
+		dataDir: resolveDataDir(args.configDir || "config"),
+		commit: () => getBuildInfo().commitHash,
+		log: (level, message, meta) => appContext.logger[level](message, meta),
+	});
+	stack.defer(() => rolloverNotice.stop());
 	const daemonControl = createDaemonControl({
 		configDir: args.configDir || "config",
 		execPath: process.execPath,
@@ -602,6 +619,7 @@ async function bootNode(
 		platform: process.platform,
 		arch: process.arch,
 		pid: process.pid,
+		onRolloverLaunched: () => rolloverNotice.start(),
 	});
 	const agentLoopFactory = modelRouter
 		? createAgentLoopFactory(
@@ -882,6 +900,9 @@ async function bootNode(
 			)
 		: { schedulerHandle: null };
 	stack.defer(() => schedulerHandle?.stop());
+	// #577: pick up a rollover handoff a previous daemon left; the upgrade
+	// writes its outcome after its stability watch, so this usually polls.
+	rolloverNotice.start();
 	// Registered a second time (process.off is idempotent) so normal stop()
 	// detaches SIGHUP first before tearing down wsClient / router / MCP.
 	stack.defer(unregisterSighup);

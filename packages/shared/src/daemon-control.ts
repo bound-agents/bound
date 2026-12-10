@@ -25,6 +25,15 @@ export interface DaemonRolloverOutcome {
 	readonly finished_at: string;
 }
 
+/**
+ * Who asked for a rollover (#577). Recorded beside the rollover handoff so the
+ * daemon that comes up afterwards can wake that thread with the outcome.
+ */
+export interface DaemonRolloverCaller {
+	readonly threadId: string;
+	readonly userId: string | null;
+}
+
 export type DaemonControlResult =
 	| { readonly ok: true; readonly message: string }
 	| {
@@ -44,5 +53,9 @@ export interface DaemonControl {
 	 * starts the local-build upgrade (#531): swap, drained restart, stability
 	 * watch, rollback.
 	 */
-	rollover(path: string): Promise<DaemonControlResult>;
+	/**
+	 * With `caller`, the daemon that comes up afterwards (the new one, or the old
+	 * one after a rollback) wakes `caller.threadId` once with the outcome (#577).
+	 */
+	rollover(path: string, caller?: DaemonRolloverCaller): Promise<DaemonControlResult>;
 }

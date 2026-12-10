@@ -6,6 +6,7 @@
 // as a detached `bound service upgrade --local` that outlives the restart.
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -22,14 +23,21 @@ import type {
 	DaemonControl,
 	DaemonControlResult,
 	DaemonControlStatus,
+	DaemonRolloverCaller,
 	DaemonRolloverOutcome,
 	Result,
 } from "@bound/shared";
+import { getBuildInfo } from "@bound/shared";
 import { errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
 import { SUPERVISED_ENV } from "./exit-codes.js";
 import type { CommandResult } from "./manager.js";
 import { daemonRestartFile, resolveServicePaths, type ServicePaths } from "./paths.js";
+import {
+	daemonRolloverHandoffPath,
+	type RolloverHandoff,
+	writeHandoffFile,
+} from "./rollover-notice.js";
 import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
 import { preflight, releaseTarget, spawnPreflight } from "./upgrade.js";
 
@@ -57,6 +65,12 @@ export interface DaemonControlOptions {
 	readonly arch: string;
 	/** This daemon's pid. */
 	readonly pid: number;
+	/**
+	 * Runs after a rollover with a caller has been handed off (#577), so this
+	 * daemon can deliver the notice itself when the upgrade fails before it
+	 * restarts anything.
+	 */
+	readonly onRolloverLaunched?: () => void;
 }
 
 export interface DaemonControlDeps {
@@ -74,6 +88,13 @@ export interface DaemonControlDeps {
 	launch: (execPath: string, argv: string[], logFile: string, env: NodeJS.ProcessEnv) => void;
 	readOutcome: (path: string) => DaemonRolloverOutcome | null;
 	removeOutcome: (path: string) => void;
+	/** Records who asked for the rollover (#577). */
+	writeHandoff: (path: string, handoff: RolloverHandoff) => void;
+	removeHandoff: (path: string) => void;
+	/** This daemon's version and commit. */
+	buildInfo: () => { version: string; commitHash: string };
+	now: () => Date;
+	newId: () => string;
 	/** Runs `fn` shortly, after the caller's reply is out. */
 	defer: (fn: () => void) => void;
 }
@@ -142,7 +163,8 @@ async function runCollect(argv: string[]): Promise<CommandResult> {
 	}
 }
 
-function readOutcomeJson(path: string): DaemonRolloverOutcome | null {
+/** The outcome at `path`, or null when it is absent or malformed. */
+export function readOutcomeJson(path: string): DaemonRolloverOutcome | null {
 	if (!existsSync(path)) return null;
 	try {
 		const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<DaemonRolloverOutcome>;
@@ -184,6 +206,11 @@ function productionDeps(): DaemonControlDeps {
 		launch: launchDetached,
 		readOutcome: readOutcomeJson,
 		removeOutcome: (path) => rmSync(path, { force: true }),
+		writeHandoff: writeHandoffFile,
+		removeHandoff: (path) => rmSync(path, { force: true }),
+		buildInfo: getBuildInfo,
+		now: () => new Date(),
+		newId: randomUUID,
 		defer: (fn) => {
 			setTimeout(fn, SIGNAL_DELAY_MS);
 		},
@@ -206,6 +233,7 @@ export function createDaemonControl(
 		options.platform,
 	);
 	const outcomeFile = daemonRolloverOutcomePath(paths.dataDir);
+	const handoffFile = daemonRolloverHandoffPath(paths.dataDir);
 	const exe = options.platform === "win32" ? ".exe" : "";
 	// One restart per process: after the signal the daemon is draining.
 	let requested: string | null = null;
@@ -283,7 +311,7 @@ export function createDaemonControl(
 			};
 		},
 
-		async rollover(path: string) {
+		async rollover(path: string, caller?: DaemonRolloverCaller) {
 			const problem = guard();
 			if (problem) return refused(`rollover refused: ${problem}`);
 			if (paths.scriptPath !== null) {
@@ -341,8 +369,28 @@ export function createDaemonControl(
 			}
 
 			const logFile = daemonRolloverLogPath(paths.dataDir);
+			const targetVersion = versionLine.split(" ")[1] ?? "local";
+			let handoff: RolloverHandoff | null = null;
 			try {
 				deps.removeOutcome(outcomeFile);
+				deps.removeHandoff(handoffFile);
+				if (caller) {
+					const build = deps.buildInfo();
+					handoff = {
+						id: deps.newId(),
+						thread_id: caller.threadId,
+						user_id: caller.userId,
+						previous_version: build.version,
+						previous_commit: build.commitHash,
+						target_version: targetVersion,
+						target_commit: /\(([^,\s)]+)/.exec(versionLine)?.[1] ?? null,
+						started_at: deps.now().toISOString(),
+						handled_at: null,
+						disposition: null,
+						disposition_reason: null,
+					};
+					deps.writeHandoff(handoffFile, handoff);
+				}
 				deps.launch(
 					paths.execPath,
 					[
@@ -353,7 +401,7 @@ export function createDaemonControl(
 						"--local",
 						path,
 						"--version",
-						versionLine.split(" ")[1] ?? "local",
+						targetVersion,
 						"--outcome-file",
 						outcomeFile,
 					],
@@ -361,14 +409,27 @@ export function createDaemonControl(
 					options.env,
 				);
 			} catch (error) {
+				if (handoff) {
+					try {
+						deps.removeHandoff(handoffFile);
+					} catch {
+						// Best effort: the stale handoff expires on its own.
+					}
+				}
 				return failed(`starting the upgrade failed: ${errorMessage(error)}`);
 			}
 			requested = "a rollover is already in progress";
+			if (handoff) options.onRolloverLaunched?.();
 			return {
 				ok: true,
 				message: [
 					`Rollover to ${versionLine} started: preflight passed, and a detached \`bound service upgrade --local ${path}\` now swaps the binaries, restarts this daemon (draining in-flight turns), watches the new daemon, and rolls back on failure.`,
 					`Log: ${logFile}. Outcome: ${outcomeFile}, also reported as lastRollover by the daemon tool's status action once the daemon is back.`,
+					...(handoff
+						? [
+								`When the rollover finishes (success or rollback), the daemon that comes up wakes thread ${handoff.thread_id} once with the outcome.`,
+							]
+						: []),
 				].join("\n"),
 			};
 		},
