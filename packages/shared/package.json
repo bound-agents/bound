@@ -14,6 +14,7 @@
 		"./strings": "./src/strings.ts",
 		"./syntax": "./src/syntax.ts",
 		"./shell-output": "./src/shell-output.ts",
+		"./tool-guard": "./src/tool-guard.ts",
 		"./message-sender": "./src/message-sender.ts",
 		"./inline-media": "./src/inline-media.ts",
 		"./attachment-media": "./src/attachment-media.ts",

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bashToolWithStreaming } from "../tools/bash";
@@ -45,10 +45,9 @@ describe("bash tool — streaming, db-guard, abort", () => {
 		expect(normalizeEol(bodyText(result))).toContain("streamed");
 	});
 
-	it("prepends a db-guard note when the command names the SQLite CLI", async () => {
-		// checkDbCommand flags `sqlite3` invocations with a warning note that is
-		// prepended to output; the command still runs (never blocked).
-		const cmd = isPosix ? "echo x; sqlite3 foo.db" : "echo x; sqlite3 foo.db";
+	it("blocks (fail-closed) a command that invokes the SQLite CLI, without running it", async () => {
+		const marker = join(tempDir, "ran.txt");
+		const cmd = `echo x > ${JSON.stringify(marker)}; sqlite3 foo.db`;
 		const result = (await bashToolWithStreaming(
 			{ command: cmd },
 			new AbortController().signal,
@@ -56,9 +55,21 @@ describe("bash tool — streaming, db-guard, abort", () => {
 			{ hostname: "host-x", shell },
 		)) as { content: Array<{ type: string; text?: string }>; isError?: boolean };
 		const text = bodyText(result);
-		// The guard note mentions the database / sqlite; at minimum output is not an error.
-		expect(result.isError).toBeUndefined();
-		expect(text.toLowerCase()).toContain("sqlite");
+		expect(result.isError).toBe(true);
+		expect(text).toContain("[guard:db-guard] blocked:");
+		expect(text).toContain("sqlite3");
+		expect(existsSync(marker)).toBe(false);
+	});
+
+	it("lets a command that names a database only as search text run", async () => {
+		const result = (await bashToolWithStreaming(
+			{ command: isPosix ? "grep -c bound.db /dev/null" : "echo ok" },
+			new AbortController().signal,
+			tempDir,
+			{ hostname: "host-x", shell },
+		)) as { content: Array<{ type: string; text?: string }>; isError?: boolean };
+		expect(bodyText(result)).toContain("Exit code:");
+		expect(bodyText(result)).not.toContain("[guard:db-guard]");
 	});
 
 	it("honors a short timeout parameter and returns an exit code", async () => {

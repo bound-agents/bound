@@ -11,6 +11,8 @@
  * render through this projection: the LLM-facing contract stays unchanged.
  */
 
+import { splitToolGuardNotes, type ToolGuardVerdict } from "./tool-guard.js";
+
 /** Shell tool names across the sandbox (`bms_bash`) and boundless host shells. */
 const SHELL_TOOL_RE = /^(?:bash|bms_bash|boundless_(?:bash|sh|zsh|pwsh|powershell|cmd))$/;
 
@@ -42,8 +44,10 @@ export function splitToolDurationText(text: string): { text: string; durationMs:
 }
 
 export interface ShellOutputDisplay {
-	/** Leading `[sandbox]` / guard note lines, if any. */
+	/** Leading `[sandbox]` and other non-guard note lines, if any. */
 	notes: string;
+	/** Advisory tool-guard verdicts (#581) split out of the leading note lines. */
+	guards: ToolGuardVerdict[];
 	stdout: string;
 	/** Empty when the command wrote nothing to stderr (or the stream is unknown). */
 	stderr: string;
@@ -63,8 +67,10 @@ function trimBlankEdges(text: string): string {
 export function parseShellOutput(text: string): ShellOutputDisplay {
 	const labeled = LABELED_RE.exec(text);
 	if (labeled) {
+		const { guards, rest } = splitToolGuardNotes(trimBlankEdges(labeled[1] ?? ""));
 		return {
-			notes: trimBlankEdges(labeled[1] ?? ""),
+			notes: rest,
+			guards,
 			stdout: trimBlankEdges(labeled[3]),
 			stderr: trimBlankEdges(labeled[4] ?? ""),
 			exitCode: Number(labeled[2]),
@@ -72,9 +78,9 @@ export function parseShellOutput(text: string): ShellOutputDisplay {
 	}
 	const trimmed = text.trim();
 	if (trimmed === "Command completed successfully") {
-		return { notes: "", stdout: "", stderr: "", exitCode: 0 };
+		return { notes: "", guards: [], stdout: "", stderr: "", exitCode: 0 };
 	}
 	const silent = SILENT_EXIT_RE.exec(trimmed);
-	if (silent) return { notes: "", stdout: "", stderr: "", exitCode: Number(silent[1]) };
-	return { notes: "", stdout: trimBlankEdges(text), stderr: "", exitCode: null };
+	if (silent) return { notes: "", guards: [], stdout: "", stderr: "", exitCode: Number(silent[1]) };
+	return { notes: "", guards: [], stdout: trimBlankEdges(text), stderr: "", exitCode: null };
 }

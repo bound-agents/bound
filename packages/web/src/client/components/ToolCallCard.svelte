@@ -254,10 +254,15 @@
 							{@const isErr = result && result.exit_code != null && result.exit_code !== 0}
 							{@const exitCode = result?.exit_code ?? display?.shell?.exitCode ?? null}
 							{@const shell = display?.shell}
+							{@const guard = display?.guard}
 							{@const hasBody = display
-								? shell
-									? Boolean(shell.notes || shell.stdout || shell.stderr)
-									: display.parts.length > 0
+								? guard
+									? true
+									: shell
+										? Boolean(
+												shell.notes || shell.guards.length > 0 || shell.stdout || shell.stderr,
+											)
+										: display.parts.length > 0
 								: false}
 							{@const isOpen = expandedTools.has(tu.id)}
 							<div class="tool-row" class:tool-row-expanded={isOpen}>
@@ -271,6 +276,11 @@
 										<span class="tr-icon"><Wrench size={12} /></span>
 									{/if}
 									<span class="tr-name">{tu.name}</span>
+									{#if guard}
+										<span class="tr-guard-badge" data-guard-action={guard.action}
+											>{guard.guard} · {guard.action}</span
+										>
+									{/if}
 									{#if !isOpen}
 										<span class="tr-preview">{previewToolInput(tu.name, tu.input)}</span>
 										{#if peek.length > 0}
@@ -305,7 +315,33 @@
 										{#if hasBody}
 											<div class="tr-divider"></div>
 											<div class="tr-result">
-												{#if shell}
+												{#if guard}
+													<!-- #581: guard verdicts render as a uniform banner, never a raw error. -->
+													<div
+														class="tr-guard"
+														data-guard={guard.guard}
+														data-guard-action={guard.action}
+													>
+														<div class="tr-guard-head">
+															<span class="tr-guard-label">guard</span>
+															<span class="tr-guard-id">{guard.guard} · {guard.action}</span>
+														</div>
+														<div class="tr-guard-summary">{guard.summary}</div>
+														{#each guard.detail ?? [] as line, lineIdx (lineIdx)}
+															<div class="tr-guard-detail">{line}</div>
+														{/each}
+													</div>
+												{:else if shell}
+													{#each shell.guards as g, gIdx (gIdx)}
+														<div
+															class="tr-guard tr-guard-inline"
+															data-guard={g.guard}
+															data-guard-action={g.action}
+														>
+															<span class="tr-guard-id">{g.guard} · {g.action}</span>
+															<span class="tr-guard-summary">{g.summary}</span>
+														</div>
+													{/each}
 													<!-- #534: stream labels only when stderr has content. -->
 													{#if shell.notes}
 														<pre class="tr-output tr-output-notes">{shell.notes}</pre>
@@ -617,6 +653,70 @@
 
 	.tr-output-notes {
 		color: var(--ink-4);
+	}
+
+	/* #581: one visual language for every tool guard verdict. */
+	.tr-guard {
+		padding: 8px 11px;
+		background: var(--paper);
+		border-left: 3px solid var(--warn, #c98a00);
+		font-family: var(--font-mono);
+		font-size: 11px;
+		line-height: 1.5;
+		color: var(--ink-2);
+	}
+
+	.tr-guard[data-guard-action="blocked"] {
+		border-left-color: var(--err);
+	}
+
+	.tr-guard-inline {
+		display: flex;
+		gap: 8px;
+		padding: 4px 11px;
+	}
+
+	.tr-guard-head {
+		display: flex;
+		gap: 8px;
+		align-items: baseline;
+		margin-bottom: 2px;
+	}
+
+	.tr-guard-label {
+		font-family: var(--font-body);
+		font-size: 10px;
+		font-weight: 600;
+		letter-spacing: 0.1em;
+		text-transform: uppercase;
+		color: var(--ink-4);
+	}
+
+	.tr-guard-id,
+	.tr-guard-badge {
+		font-weight: 600;
+		color: var(--warn, #c98a00);
+		flex-shrink: 0;
+	}
+
+	.tr-guard[data-guard-action="blocked"] .tr-guard-id,
+	.tr-guard-badge[data-guard-action="blocked"] {
+		color: var(--err);
+	}
+
+	.tr-guard-badge {
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+	}
+
+	.tr-guard-summary {
+		color: var(--ink);
+		white-space: pre-wrap;
+	}
+
+	.tr-guard-detail {
+		color: var(--ink-3);
+		white-space: pre-wrap;
 	}
 
 	.tr-pending {

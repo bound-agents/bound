@@ -30,7 +30,13 @@ describe("parseToolResultContent", () => {
 		]);
 		const display = parseToolResultContent(content, "boundless_bash");
 		expect(display.duration).toBe("0.380s");
-		expect(display.shell).toEqual({ notes: "", stdout: "hello", stderr: "", exitCode: 0 });
+		expect(display.shell).toEqual({
+			notes: "",
+			guards: [],
+			stdout: "hello",
+			stderr: "",
+			exitCode: 0,
+		});
 	});
 
 	it("projects bms_bash plain-string results and drops the silent placeholder", () => {
@@ -39,7 +45,7 @@ describe("parseToolResultContent", () => {
 			"bms_bash",
 		);
 		expect(display.duration).toBe("0.010s");
-		expect(display.shell).toEqual({ notes: "", stdout: "", stderr: "", exitCode: 0 });
+		expect(display.shell).toEqual({ notes: "", guards: [], stdout: "", stderr: "", exitCode: 0 });
 	});
 
 	it("keeps stderr as its own stream for pwsh results", () => {
@@ -48,6 +54,7 @@ describe("parseToolResultContent", () => {
 		]);
 		expect(parseToolResultContent(content, "boundless_pwsh").shell).toEqual({
 			notes: "",
+			guards: [],
 			stdout: "",
 			stderr: "boom",
 			exitCode: 1,
@@ -56,6 +63,34 @@ describe("parseToolResultContent", () => {
 
 	it("does not project non-shell tools", () => {
 		expect(parseToolResultContent("Exit code: 0", "boundless_read").shell).toBeUndefined();
+	});
+
+	it("projects a blocked tool-guard verdict instead of a shell body (#581)", () => {
+		const content = serialized([
+			{ type: "text", text: "[boundless] host=h1 cwd=/repo tool=boundless_bash" },
+			{
+				type: "text",
+				text: "[guard:db-guard] blocked: boundless_bash refused to run this command: it invokes the SQLite CLI (`sqlite3`).\nDirect SQLite access bypasses the outbox.",
+			},
+			{ type: "text", text: "[duration: 0.010s]" },
+		]);
+		const display = parseToolResultContent(content, "boundless_bash");
+		expect(display.shell).toBeUndefined();
+		expect(display.guard).toEqual({
+			guard: "db-guard",
+			action: "blocked",
+			summary: "boundless_bash refused to run this command: it invokes the SQLite CLI (`sqlite3`).",
+			detail: ["Direct SQLite access bypasses the outbox."],
+		});
+	});
+
+	it("projects guard verdicts from non-shell tools too (#581)", () => {
+		const display = parseToolResultContent(
+			"[guard:db-guard] blocked: boundless_write refused to write to data/bound.db: it looks like the bound system database.",
+			"boundless_write",
+		);
+		expect(display.guard?.guard).toBe("db-guard");
+		expect(display.guard?.action).toBe("blocked");
 	});
 
 	it.each([

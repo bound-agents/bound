@@ -125,6 +125,58 @@ describe("shell tool results (#534)", () => {
 	});
 });
 
+describe("tool-guard verdicts (#581)", () => {
+	it("renders a blocked shell guard as a guard block, not a raw error", async () => {
+		const { lastFrame } = shellResult(
+			blocks(
+				"[guard:shell-complexity] blocked: boundless_bash rejected this command as too complex: it contains 5 simple commands (limit 3).\nSplit the work into short calls.",
+			),
+			{ exit: 1, command: "a; b; c; d; e" },
+		);
+		await tick();
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("⛔");
+		expect(frame).toContain("guard: shell-complexity · blocked");
+		expect(frame).toContain("too complex");
+		expect(frame).toContain("Split the work into short calls.");
+		expect(frame).not.toContain("[guard:");
+	});
+
+	it("renders db-guard and complexity verdicts through the same block", async () => {
+		const { lastFrame } = renderMessageBlock(
+			messageFixture({
+				id: "r3",
+				role: "tool_result",
+				tool_name: "tu-3",
+				content: blocks(
+					"[guard:db-guard] blocked: boundless_write refused to write to data/bound.db: it looks like the bound system database.",
+				),
+				exit_code: 1,
+			}),
+			{ toolName: "boundless_write", toolInput: { path: "data/bound.db" }, terminalColumns: 100 },
+		);
+		await tick();
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("⛔");
+		expect(frame).toContain("guard: db-guard · blocked");
+		expect(frame).toContain("refused to write");
+	});
+
+	it("renders advisory guard notes on a shell result as guard rows", async () => {
+		const { lastFrame } = shellResult(
+			blocks(
+				"[guard:shell-file-substitute] advisory: Prefer boundless_read\nExit code: 0\nstdout:\nok\nstderr:\n",
+			),
+			{ command: "sed -n 1,5p x" },
+		);
+		await tick();
+		const frame = lastFrame() ?? "";
+		expect(frame).toContain("▲ guard: shell-file-substitute · advisory — Prefer boundless_read");
+		expect(frame).toContain("ok");
+		expect(frame).not.toContain("[guard:");
+	});
+});
+
 describe("tool result duration markers (#534)", () => {
 	it("never renders the dispatch duration marker as a body line", async () => {
 		const { lastFrame } = renderMessageBlock(

@@ -296,7 +296,7 @@ describe("checkShellFileSubstitute", () => {
 	});
 
 	it("names the file tools and their batch/cwd params in one line", () => {
-		expect(SHELL_FILE_SUBSTITUTE_HINT).toStartWith("[tool-hint] ");
+		expect(SHELL_FILE_SUBSTITUTE_HINT).toStartWith("[guard:shell-file-substitute] advisory: ");
 		expect(SHELL_FILE_SUBSTITUTE_HINT).not.toContain("\n");
 		expect(SHELL_FILE_SUBSTITUTE_HINT).toContain("paths[] + cwd");
 	});

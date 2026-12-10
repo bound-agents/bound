@@ -71,6 +71,7 @@ describe("parseShellOutput", () => {
 	it("drops the stream labels when stderr is empty", () => {
 		expect(parseShellOutput("Exit code: 0\nstdout:\nhello\nworld\n\nstderr:\n")).toEqual({
 			notes: "",
+			guards: [],
 			stdout: "hello\nworld",
 			stderr: "",
 			exitCode: 0,
@@ -80,6 +81,7 @@ describe("parseShellOutput", () => {
 	it("keeps stderr separate when present", () => {
 		expect(parseShellOutput("Exit code: 2\nstdout:\npartial\nstderr:\nboom\n")).toEqual({
 			notes: "",
+			guards: [],
 			stdout: "partial",
 			stderr: "boom",
 			exitCode: 2,
@@ -91,13 +93,26 @@ describe("parseShellOutput", () => {
 			"[sandbox] strict\n[db] note\nExit code: 0\nstdout:\nx\nstderr:\n",
 		);
 		expect(parsed.notes).toBe("[sandbox] strict\n[db] note");
+		expect(parsed.guards).toEqual([]);
 		expect(parsed.stdout).toBe("x");
 		expect(parsed.exitCode).toBe(0);
+	});
+
+	it("splits advisory tool-guard lines out of the notes (#581)", () => {
+		const parsed = parseShellOutput(
+			"[guard:shell-file-substitute] advisory: Prefer boundless_read\n[sandbox] strict\nExit code: 0\nstdout:\nx\nstderr:\n",
+		);
+		expect(parsed.guards).toEqual([
+			{ guard: "shell-file-substitute", action: "advisory", summary: "Prefer boundless_read" },
+		]);
+		expect(parsed.notes).toBe("[sandbox] strict");
+		expect(parsed.stdout).toBe("x");
 	});
 
 	it("collapses an empty run to no body", () => {
 		expect(parseShellOutput("Exit code: 0\nstdout:\n\nstderr:\n")).toEqual({
 			notes: "",
+			guards: [],
 			stdout: "",
 			stderr: "",
 			exitCode: 0,
@@ -107,6 +122,7 @@ describe("parseShellOutput", () => {
 	it("passes unlabeled bms_bash output through as stdout", () => {
 		expect(parseShellOutput("a\nb")).toEqual({
 			notes: "",
+			guards: [],
 			stdout: "a\nb",
 			stderr: "",
 			exitCode: null,
@@ -117,6 +133,7 @@ describe("parseShellOutput", () => {
 		expect(parseShellOutput("Command completed successfully").stdout).toBe("");
 		expect(parseShellOutput("Exit code: 3")).toEqual({
 			notes: "",
+			guards: [],
 			stdout: "",
 			stderr: "",
 			exitCode: 3,

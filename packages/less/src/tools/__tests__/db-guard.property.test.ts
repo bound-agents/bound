@@ -41,7 +41,9 @@ test("database command advisory recognizes bare CLI tokens and conventional data
 			(prefix, cli, tail, sidecar) => {
 				expect(checkDbCommand(`${prefix}${cli}${tail}`)).not.toBeNull();
 				expect(checkDbCommand(`cp 'data/BOUND.DB${sidecar}' backup`)).not.toBeNull();
-				expect(checkDbCommand(`echo ${cli}-wrapper data/fixture.db`)).toBeNull();
+				expect(checkDbCommand(`echo ${cli}-wrapper fixtures/app.db`)).toBeNull();
+				// data/ databases are protected for shell commands exactly as for file tools.
+				expect(checkDbCommand(`echo ${cli}-wrapper data/fixture.db`)).not.toBeNull();
 			},
 		),
 		{ numRuns: 100 },

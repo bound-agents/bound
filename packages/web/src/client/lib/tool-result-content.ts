@@ -29,6 +29,7 @@ import {
 	parseShellOutput,
 	type ShellOutputDisplay,
 } from "@bound/shared/shell-output";
+import { parseToolGuard, type ToolGuardVerdict } from "@bound/shared/tool-guard";
 import { type MediaItem, mediaItemFromBlock } from "./media-gallery";
 
 type ToolResultPart =
@@ -44,6 +45,12 @@ export interface ToolResultDisplay {
 	 * shell tool name was passed and the body is text-only.
 	 */
 	shell?: ShellOutputDisplay;
+	/**
+	 * Set when the whole text body is a tool-guard verdict (#581): a guard
+	 * (db-guard, shell complexity, …) refused the call before it ran. Renders
+	 * as a distinct guard banner rather than a raw error body.
+	 */
+	guard?: ToolGuardVerdict;
 }
 
 const BLOCK_TYPES = new Set(["text", "image", "document"]);
@@ -103,12 +110,14 @@ function documentPart(block: Block): ToolResultPart {
  */
 export function parseToolResultContent(content: string, toolName?: string): ToolResultDisplay {
 	const display = parseDisplay(content);
-	if (
-		toolName &&
-		isShellDisplayToolName(toolName) &&
-		display.parts.every((p) => p.kind === "text")
-	) {
-		const text = display.parts.map((p) => (p as { text: string }).text).join("\n");
+	if (!display.parts.every((p) => p.kind === "text")) return display;
+	const text = display.parts.map((p) => (p as { text: string }).text).join("\n");
+	const guard = parseToolGuard(text);
+	if (guard) {
+		display.guard = guard;
+		return display;
+	}
+	if (toolName && isShellDisplayToolName(toolName)) {
 		display.shell = parseShellOutput(text);
 	}
 	return display;

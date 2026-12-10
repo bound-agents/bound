@@ -9,6 +9,7 @@ import {
 	type ShellComplexityDialect,
 	TOOL_RESULT_OFFLOAD_THRESHOLD,
 } from "@bound/shared";
+import { formatToolGuard } from "@bound/shared/tool-guard";
 import { checkDbCommand, checkShellFileSubstitute } from "./db-guard";
 import { spawnLowbox } from "./lowbox-runtime";
 import { createTreeKiller, type SessionProcessTracker } from "./process-tree";
@@ -36,15 +37,20 @@ function complexityDialectFor(shell: ResolvedShell): ShellComplexityDialect | nu
 }
 
 /**
- * Rejection text for a command that fails the complexity check. Tool-use
- * pressure toward the dedicated tools, not a security boundary.
+ * Blocked guard verdict for a command that fails the complexity check (#170),
+ * in the shared tool-guard format (#581). Tool-use pressure toward the
+ * dedicated tools, not a security boundary.
  */
 function formatComplexityRejection(toolName: string, reasons: readonly string[]): string {
-	return [
-		`Error: ${toolName} rejected this command as too complex: it contains ${reasons.join(", ")}.`,
-		`Each call may run at most ${MAX_SHELL_SIMPLE_COMMANDS} simple commands, with no loops, conditionals, case/switch, function definitions, heredocs/here-strings, or nested command substitution. This is tool-use guidance, not a security boundary.`,
-		"Use the dedicated tools instead: boundless_read / boundless_read_structure to read files, boundless_search / boundless_find_symbol / boundless_ast_query to search code, boundless_edit / boundless_write / boundless_copy to change files, and boundless_processes to inspect processes. Otherwise split the work into several short shell calls.",
-	].join("\n");
+	return formatToolGuard({
+		guard: "shell-complexity",
+		action: "blocked",
+		summary: `${toolName} rejected this command as too complex: it contains ${reasons.join(", ")}.`,
+		detail: [
+			`Each call may run at most ${MAX_SHELL_SIMPLE_COMMANDS} simple commands, with no loops, conditionals, case/switch, function definitions, heredocs/here-strings, or nested command substitution. This is tool-use guidance, not a security boundary.`,
+			"Use the dedicated tools instead: boundless_read / boundless_read_structure to read files, boundless_search / boundless_find_symbol / boundless_ast_query to search code, boundless_edit / boundless_write / boundless_copy to change files, and boundless_processes to inspect processes. Otherwise split the work into several short shell calls.",
+		],
+	});
 }
 
 /** Body layout of a shell tool result; {@link BASH_OUTPUT_PATTERN} parses it back. */
@@ -402,10 +408,22 @@ export async function bashToolWithStreaming(
 		}
 	}
 
-	// System-DB guard (#207): warn (never block — shell command shapes are too
-	// varied to pattern-block) when the command line reaches for the SQLite CLI
-	// or names the bound database file.
-	const dbNote = checkDbCommand(command);
+	// System-DB guard (#207, fail-closed per #580): refuse to run a command that
+	// invokes the SQLite CLI or targets a protected database path. Only a
+	// positive clear lets the command through; an unparseable command that
+	// names a database shape is inspected token-by-token and blocked on any hit.
+	const dbBlocked = checkDbCommand(command, {
+		toolName: shell.toolName,
+		cwd: spawnCwd,
+		dialect,
+	});
+	if (dbBlocked) {
+		logger?.info("db_guard_rejected", { tool: shell.toolName });
+		return {
+			content: [provenance, { type: "text", text: dbBlocked }],
+			isError: true,
+		};
+	}
 	// Tool-ergonomics nudge: shell sed/cat/python file slicing or patching
 	// regenerates file text the file tools address by anchor. Advisory only.
 	const toolHint = checkShellFileSubstitute(command);
@@ -554,7 +572,7 @@ export async function bashToolWithStreaming(
 
 			// Assemble the full result, then offload to a local file if it's too
 			// large for the context window (mirrors the agent VFS offload path).
-			const notes = [toolHint, dbNote, sandboxNote].filter(Boolean).join("\n");
+			const notes = [toolHint, sandboxNote].filter(Boolean).join("\n");
 			const formattedOutput = `${notes ? `${notes}\n` : ""}${formatBashOutput(exitCode, stdout, stderr)}`;
 			const offloaded = offloadIfOversized(formattedOutput, shell.toolName);
 

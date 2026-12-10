@@ -38,6 +38,7 @@ export * from "./strings.js";
 export * from "./syntax.js";
 export * from "./telemetry.js";
 export * from "./tokens.js";
+export * from "./tool-guard.js";
 export * from "./trace-collector.js";
 export * from "./trace-exporter-context.js";
 export * from "./trace-reexport.js";

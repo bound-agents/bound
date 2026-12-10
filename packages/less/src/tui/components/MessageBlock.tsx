@@ -10,6 +10,7 @@ import {
 	shellLangForTool,
 	splitToolDurationText,
 } from "@bound/shared/shell-output";
+import { parseToolGuard, toolGuardLabel } from "@bound/shared/tool-guard";
 import { Box, Text } from "ink";
 import type React from "react";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
@@ -943,6 +944,41 @@ export function MessageBlock({
 		// predicate as ToolCallRow: everything not boundless_* runs server-side.
 		const isRemoteResult = resolvedToolName ? !resolvedToolName.startsWith("boundless_") : false;
 
+		// Tool-guard verdicts (#581): a guard (db-guard, shell complexity, …)
+		// refused the call before it ran. Every guard renders through this one
+		// block — a ⛔ header naming the guard and action, the summary, and dimmed
+		// guidance — so a guard refusal never reads like a raw tool error.
+		const guardVerdict = parseToolGuard(fullText);
+		if (guardVerdict) {
+			const guardColor =
+				guardVerdict.action === "blocked" ? tokens.failureIndicator : tokens.warningNotice;
+			return (
+				<StripeBox color={guardColor} width={stripeWidth}>
+					<Text wrap="wrap">
+						<Text color={guardColor} bold>
+							{guardVerdict.action === "blocked" ? "⛔" : "▲"}
+						</Text>
+						{toolName ? (
+							<Text color={tokens.toolRequestMarker} bold>
+								{" "}
+								{toolName}
+							</Text>
+						) : null}
+						<Text color={guardColor}> guard: {toolGuardLabel(guardVerdict)}</Text>
+					</Text>
+					<Box flexDirection="column" paddingLeft={2}>
+						<Text wrap="wrap">{tildifyText(guardVerdict.summary)}</Text>
+						{(guardVerdict.detail ?? []).map((line, idx) => (
+							// biome-ignore lint/suspicious/noArrayIndexKey: guard detail lines are immutable per render
+							<Text key={idx} dimColor wrap="wrap">
+								{line}
+							</Text>
+						))}
+					</Box>
+				</StripeBox>
+			);
+		}
+
 		// Wall-clock duration: result commit-time minus call commit-time. Both
 		// ISO timestamps are frozen by the time this row renders, so the
 		// fragment is stable. Only slow calls render it — the spinner
@@ -977,7 +1013,7 @@ export function MessageBlock({
 			const commandTokens = safeCommand === "" ? [] : highlightCodeLines(safeCommand, shellLang);
 			// StripeBox border + padding (2) and the body's paddingLeft (2).
 			const shellBodyWidth = Math.max(10, stripeWidth - 4);
-			type ShellRow = { text: string; tone: "note" | "out" | "label" | "err" };
+			type ShellRow = { text: string; tone: "note" | "guard" | "out" | "label" | "err" };
 			const toRows = (text: string, tone: ShellRow["tone"]): ShellRow[] =>
 				text === ""
 					? []
@@ -992,6 +1028,9 @@ export function MessageBlock({
 							...(offloadStub?.path ? toRows(`→ ${offloadStub.path}`, "note") : []),
 						]
 					: [
+							...shell.guards.flatMap((g) =>
+								toRows(`▲ guard: ${toolGuardLabel(g)} — ${g.summary}`, "guard"),
+							),
 							...toRows(shell.notes, "note"),
 							...toRows(shell.stdout, "out"),
 							...(shell.stderr ? [{ text: "stderr", tone: "label" as const }] : []),
@@ -1017,6 +1056,13 @@ export function MessageBlock({
 				if (row.tone === "err" && isError) {
 					return (
 						<Text key={idx} color={tokens.failureIndicator}>
+							{row.text}
+						</Text>
+					);
+				}
+				if (row.tone === "guard") {
+					return (
+						<Text key={idx} color={tokens.warningNotice}>
 							{row.text}
 						</Text>
 					);
