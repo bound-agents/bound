@@ -25,6 +25,9 @@ import {
 
 type McpServerStatus = "not-spawned" | "running" | "failed" | "disabled" | "auth-required";
 
+/** Server-to-client requests boundless answers; each runs through `client.use()` middleware. */
+export const SERVER_REQUEST_METHODS = ["roots/list", "elicitation/create"] as const;
+
 /** `serverInfo` from the `initialize` result. */
 interface McpServerInfo {
 	name: string;
@@ -358,6 +361,22 @@ export class McpServerManager {
 				signal: ctx.mcpReq.signal,
 			}),
 		);
+		// SDK 2.5 `use()` middleware around every server-to-client request: a
+		// handler failure is logged with its method before the SDK answers it.
+		for (const method of SERVER_REQUEST_METHODS) {
+			client.use(method, async (request, ctx, next) => {
+				try {
+					return await next(request, ctx);
+				} catch (error) {
+					this.logger.warn("mcp_server_request_failed", {
+						serverName,
+						method,
+						error: errorMessage(error),
+					});
+					throw error;
+				}
+			});
+		}
 		client.setNotificationHandler("notifications/message", (notification) => {
 			forwardMcpServerLog(this.logger, serverName, notification.params);
 		});

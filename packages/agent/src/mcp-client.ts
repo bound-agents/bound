@@ -711,7 +711,9 @@ export class MCPClient {
 				extensions: [eventsClientExtension(), { id: SKILLS_EXTENSION_ID, setup() {} }],
 			},
 		);
+		const serverRequestMethods: string[] = [];
 		if (advertiseRoots) {
+			serverRequestMethods.push("roots/list");
 			client.setRequestHandler("roots/list", () => ({
 				roots: this.isBms()
 					? toGuestMcpRoots(this.serverConfig.roots ?? [BMS_MCP_DEFAULT_ROOT])
@@ -719,12 +721,33 @@ export class MCPClient {
 			}));
 		}
 		if (elicitationHandler) {
+			serverRequestMethods.push("elicitation/create");
 			client.setRequestHandler("elicitation/create", (request, ctx) =>
 				elicitationHandler({
 					serverName: this.serverConfig.name,
 					threadId: this.activeCallThreads.at(-1),
 					params: request.params,
 					signal: ctx.mcpReq.signal,
+				}),
+			);
+		}
+		// SDK 2.5 `use()` middleware around every server-to-client request: the
+		// request counts as in flight (an idle `bms` session is never parked while
+		// it answers `roots/list` or waits on an elicitation), and a handler
+		// failure is logged with its method before the SDK answers the error.
+		for (const method of serverRequestMethods) {
+			client.use(method, (request, ctx, next) =>
+				this.track(async () => {
+					try {
+						return await next(request, ctx);
+					} catch (error) {
+						this.log.warn("[mcp] server-to-client request failed", {
+							server: this.serverConfig.name,
+							method,
+							error: error instanceof Error ? error.message : String(error),
+						});
+						throw error;
+					}
 				}),
 			);
 		}

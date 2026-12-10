@@ -3,7 +3,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContentBlock } from "@bound/llm";
-import { fromJsonSchema, type JsonSchemaType } from "@modelcontextprotocol/client";
+import {
+	type CallToolResult,
+	fromJsonSchema,
+	type JsonSchemaType,
+} from "@modelcontextprotocol/client";
 import { formatMcpProvenance } from "../tools/provenance";
 import { isImageMediaType, type ToolResult } from "../tools/types";
 import type { McpServerManager } from "./manager";
@@ -297,11 +301,11 @@ export async function proxyToolCall(
 	}
 }
 
-interface RawCallToolResult {
-	content?: unknown;
-	structuredContent?: unknown;
-	isError?: boolean;
-}
+/**
+ * The SDK's typed `tools/call` result. Task-backed calls settle to the same
+ * shape through the ext-tasks session, so both paths render through it.
+ */
+type RawCallToolResult = CallToolResult;
 
 function renderProxyResult(
 	result: RawCallToolResult,
@@ -313,7 +317,7 @@ function renderProxyResult(
 	const mediaDir = options.mediaDir ?? defaultMcpMediaDir();
 	if (Array.isArray(result.content)) {
 		for (const item of result.content) {
-			blocks.push(mapMcpContentItem(item as Record<string, unknown>, mediaDir));
+			blocks.push(mapMcpContentItem(item as unknown as Record<string, unknown>, mediaDir));
 		}
 	}
 	blocks.push(...structuredContentBlocks(result, outputSchema));

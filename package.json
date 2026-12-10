@@ -28,6 +28,9 @@
 		"typescript": "^7.0.2"
 	},
 	"dependencies": {},
+	"overrides": {
+		"@opentelemetry/api": "^1.10.0"
+	},
 	"trustedDependencies": [
 		"esbuild",
 		"node-pty",

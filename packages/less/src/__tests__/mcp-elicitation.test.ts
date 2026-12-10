@@ -123,3 +123,37 @@ describe("McpServerManager elicitation (#525)", () => {
 		expect(await answer).toEqual({ action: "accept", content: { name: "Ada" } });
 	});
 });
+
+describe("McpServerManager server-to-client request middleware (#569)", () => {
+	it("logs a failing elicitation handler with its method and surfaces the error", async () => {
+		const log = logger();
+		const warnings: Array<{ event: string; data: unknown }> = [];
+		log.warn = ((event: string, data: unknown) => {
+			warnings.push({ event, data });
+		}) as typeof log.warn;
+		const manager = new McpServerManager(log, {
+			elicitationHandler: async () => {
+				throw new Error("queue exploded");
+			},
+		});
+		const server = await attach(manager);
+		await expect(server.server.elicitInput(formParams)).rejects.toThrow("queue exploded");
+		expect(warnings).toContainEqual({
+			event: "mcp_server_request_failed",
+			data: { serverName: "fixture", method: "elicitation/create", error: "queue exploded" },
+		});
+	});
+
+	it("passes successful roots/list answers through untouched", async () => {
+		const log = logger();
+		const warnings: unknown[] = [];
+		log.warn = ((...args: unknown[]) => {
+			warnings.push(args);
+		}) as typeof log.warn;
+		const manager = new McpServerManager(log);
+		const server = await attach(manager);
+		const { roots } = await server.server.listRoots();
+		expect(Array.isArray(roots)).toBe(true);
+		expect(warnings).toEqual([]);
+	});
+});

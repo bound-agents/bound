@@ -203,3 +203,57 @@ describe("MCPClient elicitation (#525)", () => {
 		await client.disconnect();
 	});
 });
+
+describe("MCPClient server-to-client request middleware (#569)", () => {
+	it("holds the session in flight while an elicitation is pending", async () => {
+		const { broker } = makeBroker();
+		const server = new McpServer({ name: "f", version: "1.0.0" }, { capabilities: {} });
+		const client = new MCPClient({
+			name: "srv",
+			transport: "stdio",
+			command: "true",
+			elicitationHandler: broker.handle,
+		});
+		await connect(client, server);
+		const internals = client as unknown as { inflight: number };
+		const pending = server.server.elicitInput(formParams);
+		for (let i = 0; i < 50 && broker.list().length === 0; i++) await flush();
+		expect(internals.inflight).toBe(1);
+		broker.respond(broker.list()[0]?.id ?? "", { action: "decline" });
+		expect(await pending).toMatchObject({ action: "decline" });
+		expect(internals.inflight).toBe(0);
+		await client.disconnect();
+	});
+
+	it("logs a failing elicitation handler with its method and surfaces the error", async () => {
+		const warnings: Array<{ message: string; data: Record<string, unknown> }> = [];
+		const logger = {
+			debug() {},
+			info() {},
+			error() {},
+			warn(message: string, data: Record<string, unknown>) {
+				warnings.push({ message, data });
+			},
+		};
+		const server = new McpServer({ name: "f", version: "1.0.0" }, { capabilities: {} });
+		const client = new MCPClient(
+			{
+				name: "srv",
+				transport: "stdio",
+				command: "true",
+				elicitationHandler: async () => {
+					throw new Error("broker exploded");
+				},
+			},
+			{ logger: logger as never },
+		);
+		await connect(client, server);
+		await expect(server.server.elicitInput(formParams)).rejects.toThrow("broker exploded");
+		expect(warnings).toContainEqual({
+			message: "[mcp] server-to-client request failed",
+			data: { server: "srv", method: "elicitation/create", error: "broker exploded" },
+		});
+		expect((client as unknown as { inflight: number }).inflight).toBe(0);
+		await client.disconnect();
+	});
+});
