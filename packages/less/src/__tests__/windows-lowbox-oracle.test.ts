@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { kill } from "node:process";
-import { createBashTool } from "../tools/bash";
+import { type BashEventLogger, createBashTool as createProductionBashTool } from "../tools/bash";
 import {
 	protectedGitConfigPath,
 	resolveAllowedHosts,
@@ -22,7 +22,24 @@ import {
 } from "../tools/git-credential-broker";
 import { spawnLowbox, userPathReadonlyRoots } from "../tools/lowbox-runtime";
 import { type ResolvedSandboxConfig, resolveSandboxConfig } from "../tools/sandbox-policy";
-import { resolveShell } from "../tools/shell";
+import { type ResolvedShell, resolveShell } from "../tools/shell";
+
+/**
+ * The oracle verifies sandbox enforcement, not tool-use guidance, so every
+ * case drives the bash tool with the #170 complexity check disabled: its
+ * multi-statement PowerShell probes would otherwise be refused before spawn.
+ */
+function createBashTool(
+	hostname: string,
+	shell: ResolvedShell,
+	sandbox: ResolvedSandboxConfig,
+	logger?: BashEventLogger,
+	testNamespace?: string,
+) {
+	return createProductionBashTool(hostname, shell, sandbox, logger, testNamespace, undefined, {
+		checkComplexity: false,
+	});
+}
 
 /**
  * The lowbox helper under test. CI builds it fresh and points

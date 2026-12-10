@@ -283,8 +283,20 @@ export interface BashToolWithStreamingOptions {
 	spawn?: BashSpawner;
 	/** Session tracker that records each spawned root pid for boundless_processes. */
 	processTracker?: SessionProcessTracker;
-	/** Test-only complexity-check override; defaults to {@link checkShellComplexity}. */
-	checkComplexity?: typeof checkShellComplexity;
+	/**
+	 * Test-only complexity-check override; defaults to {@link checkShellComplexity}.
+	 * `false` skips the check so sandbox oracles can drive multi-statement scripts.
+	 */
+	checkComplexity?: typeof checkShellComplexity | false;
+}
+
+/**
+ * Test-only knobs for {@link createBashTool}. Production callers never pass
+ * this; there is no config or environment path that reaches it.
+ */
+export interface CreateBashToolTestOptions {
+	/** `false` disables the #170 complexity check (sandbox oracle scripts). */
+	checkComplexity?: typeof checkShellComplexity | false;
 }
 
 export function createBashTool(
@@ -294,6 +306,7 @@ export function createBashTool(
 	logger?: BashEventLogger,
 	testNamespace?: string,
 	processTracker?: SessionProcessTracker,
+	testOptions: CreateBashToolTestOptions = {},
 ): ToolHandler {
 	return (args, signal, cwd, context) => {
 		return bashToolWithStreaming(args, signal, cwd, {
@@ -303,6 +316,7 @@ export function createBashTool(
 			logger,
 			testNamespace,
 			processTracker,
+			checkComplexity: testOptions.checkComplexity,
 		});
 	};
 }
@@ -366,7 +380,7 @@ export async function bashToolWithStreaming(
 	// the dedicated tools. Fails open: a parse failure, or any exception thrown
 	// by the analyzer, runs the command unchanged.
 	const dialect = complexityDialectFor(shell);
-	if (dialect) {
+	if (dialect && checkComplexity !== false) {
 		let verdict: ReturnType<typeof checkShellComplexity> | undefined;
 		try {
 			verdict = checkComplexity(command, dialect);

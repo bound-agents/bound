@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { type BashSpawner, bashToolWithStreaming } from "../tools/bash";
-import type { SandboxSpawnResult } from "../tools/sandbox-policy";
-import type { ResolvedShell } from "../tools/shell";
+import { type BashSpawner, bashToolWithStreaming, createBashTool } from "../tools/bash";
+import { DISABLED_SANDBOX, type SandboxSpawnResult } from "../tools/sandbox-policy";
+import { type ResolvedShell, resolveShell } from "../tools/shell";
 
 const BASH: ResolvedShell = {
 	command: "bash",
@@ -172,5 +172,38 @@ describe("shell complexity check (#170)", () => {
 				["shell_complexity_check_failed", { tool: shell.toolName, error: "analyzer exploded" }],
 			]);
 		}
+	});
+
+	describe("createBashTool test seam", () => {
+		// Four simple commands parse the same way under bash and PowerShell, so
+		// this runs against the host's real default shell on every CI OS.
+		const command = "echo seam-a; echo seam-b; echo seam-c; echo seam-d";
+		const text = (result: Awaited<ReturnType<ReturnType<typeof createBashTool>>>) =>
+			result.content.map((block) => ("text" in block ? block.text : "")).join("\n");
+
+		it("rejects a compound script by default", async () => {
+			const tool = createBashTool("test-host", resolveShell(undefined), DISABLED_SANDBOX);
+			const result = await tool({ command }, new AbortController().signal, process.cwd());
+			expect(result.isError).toBe(true);
+			expect(text(result)).toContain("too complex");
+			expect(text(result)).not.toContain("seam-d");
+		});
+
+		it("runs the script when checkComplexity is false", async () => {
+			const tool = createBashTool(
+				"test-host",
+				resolveShell(undefined),
+				DISABLED_SANDBOX,
+				undefined,
+				undefined,
+				undefined,
+				{ checkComplexity: false },
+			);
+			const result = await tool({ command }, new AbortController().signal, process.cwd());
+			expect(result.isError).toBeUndefined();
+			expect(text(result)).toContain("seam-a");
+			expect(text(result)).toContain("seam-d");
+			expect(text(result)).not.toContain("too complex");
+		});
 	});
 });
