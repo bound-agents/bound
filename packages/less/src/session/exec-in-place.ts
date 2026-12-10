@@ -4,7 +4,8 @@
 // exec builtin; `bun:ffi` calls libc's `execve` directly. On success the call
 // never returns; every return is a failure the caller falls back from.
 
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import { constants } from "node:os";
 
 export type ExecInPlaceResult = { ok: false; reason: string };
 export type ExecInPlace = (
@@ -19,11 +20,45 @@ export function libcCandidates(platform: NodeJS.Platform): string[] {
 	return ["libc.so.6", "libc.so", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"];
 }
 
+/** libc's thread-local errno accessor for `platform` (`int *` return). */
+export function errnoAccessor(platform: NodeJS.Platform): string | null {
+	if (platform === "darwin") return "__error";
+	if (platform === "win32") return null;
+	return "__errno_location";
+}
+
+/** `ENOENT (errno 2)`, or `errno N` when the number has no known name. */
+export function describeErrno(errno: number): string {
+	const name = Object.entries(constants.errno).find(([, value]) => value === errno)?.[0];
+	return name ? `${name} (errno ${errno})` : `errno ${errno}`;
+}
+
 type Execve = (path: number, argv: number, envp: number) => number;
+type ErrnoLocation = () => number | null;
 
-let cached: { platform: NodeJS.Platform; execve: Execve | null; reason: string } | null = null;
+let cached: {
+	platform: NodeJS.Platform;
+	execve: Execve | null;
+	errnoLocation: ErrnoLocation | null;
+	reason: string;
+} | null = null;
 
-function loadExecve(platform: NodeJS.Platform): { execve: Execve | null; reason: string } {
+function loadErrnoLocation(lib: string, platform: NodeJS.Platform): ErrnoLocation | null {
+	const symbol = errnoAccessor(platform);
+	if (symbol === null) return null;
+	try {
+		const { symbols } = dlopen(lib, { [symbol]: { args: [], returns: FFIType.ptr } });
+		return symbols[symbol] as unknown as ErrnoLocation;
+	} catch {
+		return null;
+	}
+}
+
+function loadExecve(platform: NodeJS.Platform): {
+	execve: Execve | null;
+	errnoLocation: ErrnoLocation | null;
+	reason: string;
+} {
 	if (cached?.platform === platform) return cached;
 	const errors: string[] = [];
 	for (const lib of libcCandidates(platform)) {
@@ -31,7 +66,12 @@ function loadExecve(platform: NodeJS.Platform): { execve: Execve | null; reason:
 			const { symbols } = dlopen(lib, {
 				execve: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 			});
-			cached = { platform, execve: symbols.execve as unknown as Execve, reason: "" };
+			cached = {
+				platform,
+				execve: symbols.execve as unknown as Execve,
+				errnoLocation: loadErrnoLocation(lib, platform),
+				reason: "",
+			};
 			return cached;
 		} catch (error) {
 			errors.push(`${lib}: ${(error as Error).message}`);
@@ -40,6 +80,7 @@ function loadExecve(platform: NodeJS.Platform): { execve: Execve | null; reason:
 	cached = {
 		platform,
 		execve: null,
+		errnoLocation: null,
 		reason: errors.length > 0 ? errors.join("; ") : `execve unsupported on ${platform}`,
 	};
 	return cached;
@@ -74,7 +115,7 @@ export function execInPlace(
 ): ExecInPlaceResult {
 	const path = argv[0];
 	if (path === undefined) return { ok: false, reason: "empty argv" };
-	const { execve, reason } = loadExecve(platform);
+	const { execve, errnoLocation, reason } = loadExecve(platform);
 	if (execve === null) return { ok: false, reason };
 	const keep: Buffer[] = [];
 	const pathBuffer = cString(path);
@@ -86,7 +127,16 @@ export function execInPlace(
 		keep,
 	);
 	const rc = execve(ptr(pathBuffer), ptr(argvArray), ptr(envArray));
+	// Read errno before anything else can overwrite it.
+	const errnoPtr = errnoLocation?.() ?? null;
+	const errno = errnoPtr ? read.i32(errnoPtr as Parameters<typeof read.i32>[0], 0) : null;
 	// Reached only on failure; `keep` stays referenced until here.
 	keep.length = 0;
-	return { ok: false, reason: `execve failed (rc ${rc})` };
+	return {
+		ok: false,
+		reason:
+			errno !== null && errno > 0
+				? `execve failed: ${describeErrno(errno)}`
+				: `execve failed (rc ${rc})`,
+	};
 }

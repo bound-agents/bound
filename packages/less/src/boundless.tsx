@@ -44,7 +44,7 @@ import {
 	WARM_START_PROBE_MS,
 	waitForDaemon,
 } from "./session/daemon-readiness";
-import { reexecBoundless } from "./session/reexec-handoff";
+import { execFailedMessage, reexecBoundless } from "./session/reexec-handoff";
 import { buildReexecArgv, ReexecSession } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
@@ -887,6 +887,9 @@ async function main(): Promise<void> {
 					threadId: reexecThreadId,
 					buildArgv: (next) => buildReexecArgv(process.execPath, Bun.main, args, next),
 					env: process.env,
+					// The logger is already closed; write synchronously so the errno
+					// lands before the supervisor's child takes the terminal (#565).
+					onExecFailed: (reason) => writeSync(2, execFailedMessage(reason)),
 				}),
 			);
 		}

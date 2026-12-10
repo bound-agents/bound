@@ -26,6 +26,12 @@ import {
 } from "../util/model-provenance";
 import { linkifyPath, osc8Link } from "../util/osc8";
 import { tildifyPath, tildifyText } from "../util/path";
+import {
+	formatProcessTable,
+	PROCESS_SESSION_BADGE,
+	parseProcessList,
+	summarizeProcessList,
+} from "../util/process-list";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import {
 	classifyTool,
@@ -79,6 +85,25 @@ function clipToolResultSourceLines(lines: string[]): { text: string; omitted: nu
 const EDIT_DIFF_MAX_LINES = 24;
 /** Preview lines shown under a `boundless_write` call. */
 const WRITE_PREVIEW_MAX_LINES = 8;
+
+/**
+ * The operator facts of an offload pointer ("[Tool result offloaded: N
+ * characters …] … saved to: PATH"); the rest of the pointer is coaching for
+ * the agent. Null for anything else.
+ */
+function parseOffloadStub(text: string): { chars: string; path: string | null } | null {
+	const m = text.match(/^\[Tool result offloaded: (\d+) characters from "[^"]*"\]/);
+	if (!m) return null;
+	return {
+		chars: Number(m[1]).toLocaleString("en-US"),
+		path: text.match(/saved to:\s*(\S+)/)?.[1] ?? null,
+	};
+}
+
+/** Pretty-printed JSON lines carrying only brackets and commas (#572: muted chrome). */
+export function isJsonStructuralLine(line: string): boolean {
+	return /^\s*[[\]{},]+\s*$/.test(line);
+}
 
 /**
  * Duration fragment with magnitude color-grading: dim under 10s, yellow to a
@@ -935,11 +960,11 @@ export function MessageBlock({
 		// Shell results (#534): the ✗/✓, tool, highlighted command, exit code
 		// and slow duration share the FIRST line (the ⏵ call row is suppressed
 		// upstream, as for compact tools); the body shows stdout directly and
-		// labels stderr only when the command wrote to it. Offloaded output keeps
-		// the generic offload summary below.
-		const isOffloaded = /^\[Tool result offloaded: /.test(allLines[0] ?? "");
-		if (resolvedToolName && classifyTool(resolvedToolName) === "shell" && !isOffloaded) {
-			const shell = parseShellOutput(fullText);
+		// labels stderr only when the command wrote to it. Offloaded output (#579)
+		// keeps the same header and swaps the body for the muted offload facts.
+		const offloadStub = parseOffloadStub(fullText);
+		if (resolvedToolName && classifyTool(resolvedToolName) === "shell") {
+			const shell = offloadStub ? null : parseShellOutput(fullText);
 			const shellLang = shellLangForTool(resolvedToolName);
 			const command =
 				typeof toolInput?.command === "string"
@@ -960,12 +985,18 @@ export function MessageBlock({
 							text.split("\n").map((l) => expandTabs(tildifyText(l))),
 							shellBodyWidth,
 						).map((row) => ({ text: row, tone }));
-			const bodyRows: ShellRow[] = [
-				...toRows(shell.notes, "note"),
-				...toRows(shell.stdout, "out"),
-				...(shell.stderr ? [{ text: "stderr", tone: "label" as const }] : []),
-				...toRows(shell.stderr, "err"),
-			];
+			const bodyRows: ShellRow[] =
+				shell === null
+					? [
+							{ text: `output offloaded · ${offloadStub?.chars ?? "?"} chars`, tone: "note" },
+							...(offloadStub?.path ? toRows(`→ ${offloadStub.path}`, "note") : []),
+						]
+					: [
+							...toRows(shell.notes, "note"),
+							...toRows(shell.stdout, "out"),
+							...(shell.stderr ? [{ text: "stderr", tone: "label" as const }] : []),
+							...toRows(shell.stderr, "err"),
+						];
 			const clipped = bodyRows.length > TOOL_RESULT_MAX_LINES;
 			const omitted = bodyRows.length - TOOL_RESULT_HEAD_ROWS - TOOL_RESULT_TAIL_ROWS;
 			const shownRows: (ShellRow | null)[] = clipped
@@ -1003,10 +1034,8 @@ export function MessageBlock({
 							{indicator}
 						</Text>
 						{isRemoteResult && <Text dimColor> [remote]</Text>}
-						<Text color={tokens.toolRequestMarker} bold>
-							{" "}
-							{toolName}
-						</Text>
+						{/* #572: the tool name is chrome; the command is the content. */}
+						<Text dimColor> {toolName}</Text>
 						{commandLines[0] ? (
 							<HighlightedWrappedLine
 								line={commandLines[0]}
@@ -1034,11 +1063,64 @@ export function MessageBlock({
 									tokens={commandTokens[idx + 1]}
 									lang={shellLang}
 									width={shellBodyWidth}
+									// #572: continuation lines (heredoc bodies, long pipelines) are
+									// secondary to the header line that anchors the invocation.
+									dim
 								/>
 							))}
 							{shownRows.map(renderShellRow)}
 						</Box>
 					) : null}
+				</StripeBox>
+			);
+		}
+
+		// `boundless_processes` list (#571): an aligned PID / ELAPSED / command
+		// table instead of the JSON body the agent reads. Session descendants
+		// carry a badge; column chrome stays muted.
+		const processList =
+			resolvedToolName === "boundless_processes" && !isError ? parseProcessList(fullText) : null;
+		if (processList) {
+			const table = formatProcessTable(processList, Math.max(10, stripeWidth - 4));
+			const shown = table.lines.slice(0, TOOL_RESULT_MAX_LINES);
+			const hidden = table.lines.length - shown.length;
+			return (
+				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
+					<Box flexDirection="column" paddingLeft={2}>
+						<Text wrap="wrap">
+							<Text color={indicatorColor} bold>
+								{indicator}
+							</Text>
+							<Text dimColor> {toolName} · </Text>
+							<Text>{summarizeProcessList(processList)}</Text>
+							{slow ? <DurationFragment ms={durationMs} /> : null}
+						</Text>
+						{shown.length > 0 ? (
+							<Text dimColor>
+								{table.header.pid} {table.header.elapsed} {"  "}
+								{table.header.command}
+							</Text>
+						) : null}
+						{shown.map((row, idx) => (
+							// biome-ignore lint/suspicious/noArrayIndexKey: rows are immutable per render
+							<Text key={idx}>
+								<Text dimColor>
+									{row.pid} {row.elapsed}{" "}
+								</Text>
+								{row.descendant ? (
+									<Text color={tokens.activeAnnotation}>{PROCESS_SESSION_BADGE} </Text>
+								) : (
+									<Text>{"  "}</Text>
+								)}
+								<Text>{row.command}</Text>
+							</Text>
+						))}
+						{hidden > 0 ? (
+							<Text dimColor>
+								… {hidden} more {hidden === 1 ? "process" : "processes"}
+							</Text>
+						) : null}
+					</Box>
 				</StripeBox>
 			);
 		}
@@ -1084,10 +1166,7 @@ export function MessageBlock({
 								{indicator}
 							</Text>
 							{isRemoteResult && <Text dimColor> [remote]</Text>}
-							<Text color={tokens.toolRequestMarker} bold>
-								{" "}
-								{toolName}
-							</Text>
+							<Text dimColor> {toolName}</Text>
 							{isQuery && typeof toolInput?.sql === "string" ? (
 								// #463: the query tool's argument is always SQL — highlight it.
 								<HighlightedWrappedLine line={target} lang="sql" firstPrefix=" " />
@@ -1190,18 +1269,11 @@ export function MessageBlock({
 		// the operator. Keep the three facts a human needs — offloaded, how
 		// big, where — and drop the rest.
 		let offload: { label: string; lines: string[] } | null = null;
-		if (!baseName && !isError) {
-			const m = (allLines[0] ?? "").match(
-				/^\[Tool result offloaded: (\d+) characters from "[^"]+"\]/,
-			);
-			if (m) {
-				const chars = Number(m[1]).toLocaleString("en-US");
-				const pathMatch = fullText.match(/saved to:\s*(\S+)/);
-				offload = {
-					label: `output offloaded · ${chars} chars`,
-					lines: pathMatch ? [`→ ${pathMatch[1]}`] : [],
-				};
-			}
+		if (!baseName && !isError && offloadStub) {
+			offload = {
+				label: `output offloaded · ${offloadStub.chars} chars`,
+				lines: offloadStub.path ? [`→ ${offloadStub.path}`] : [],
+			};
 		}
 		// JSON-shaped results (MCP/remote tools usually return one JSON blob):
 		// pretty-print so body truncation operates on meaningful lines instead
@@ -1305,8 +1377,10 @@ export function MessageBlock({
 					);
 				}
 			}
+			// #572: offload pointers and bare JSON punctuation are chrome, not content.
+			const muted = offload !== null || (jsonShape !== null && isJsonStructuralLine(line));
 			return (
-				<Text key={idx}>
+				<Text key={idx} dimColor={muted}>
 					{"  "}
 					{line}
 				</Text>
@@ -1332,7 +1406,8 @@ export function MessageBlock({
 							{indicator}
 						</Text>
 						{toolName ? <Text dimColor> {toolName} · </Text> : <Text> </Text>}
-						<Text>{headerLabel}</Text>
+						{/* Synthesized labels (offload / JSON shape) are metadata (#572). */}
+						<Text dimColor={offload !== null || jsonShape !== null}>{headerLabel}</Text>
 						{showExit && message.exit_code != null ? (
 							<Text color={tokens.failureIndicator}>
 								{" "}

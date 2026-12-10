@@ -148,6 +148,11 @@ export interface ReexecOptions {
 	onExecFailed?: (reason: string) => void;
 }
 
+/** The stderr line boundless writes when in-place exec fails and it falls back (#565). */
+export function execFailedMessage(reason: string): string {
+	return `boundless: in-place re-exec failed (${reason}); falling back to the supervisor.\n`;
+}
+
 /**
  * Restart boundless onto `threadId` (or as a draft session when null) after
  * cleanup. Resolves to the exit code this process should exit with; on a

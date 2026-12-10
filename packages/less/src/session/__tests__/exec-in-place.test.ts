@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { join } from "node:path";
-import { execInPlace, libcCandidates } from "../exec-in-place";
+import { describeErrno, errnoAccessor, execInPlace, libcCandidates } from "../exec-in-place";
 
 const fixture = join(import.meta.dir, "fixtures", "exec-in-place-entry.ts");
 const posix = process.platform !== "win32";
@@ -23,9 +23,21 @@ describe("execInPlace", () => {
 		expect(execInPlace([], {}).ok).toBe(false);
 	});
 
-	it.skipIf(!posix)("returns a failure when execve cannot run the target", () => {
-		const result = execInPlace(["/nonexistent/boundless-reexec-target"], { A: "1" });
-		expect(result.ok).toBe(false);
+	it.skipIf(!posix)(
+		"returns a failure carrying errno when execve cannot run the target (#565)",
+		() => {
+			const result = execInPlace(["/nonexistent/boundless-reexec-target"], { A: "1" });
+			expect(result.ok).toBe(false);
+			expect(result.reason).toContain("ENOENT (errno");
+		},
+	);
+
+	it("names errno values and accessors", () => {
+		expect(describeErrno(2)).toBe("ENOENT (errno 2)");
+		expect(describeErrno(99999)).toBe("errno 99999");
+		expect(errnoAccessor("darwin")).toBe("__error");
+		expect(errnoAccessor("linux")).toBe("__errno_location");
+		expect(errnoAccessor("win32")).toBeNull();
 	});
 
 	it.skipIf(!posix)("replaces the process image while preserving the PID and env", async () => {

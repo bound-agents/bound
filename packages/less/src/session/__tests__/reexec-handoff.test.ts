@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
+	execFailedMessage,
 	REEXEC_FILE_ENV,
 	REEXEC_TOKEN_ENV,
 	readSupervisorHandoff,
@@ -244,6 +245,26 @@ describe("reexecBoundless (unsupervised)", () => {
 		});
 		expect(code).toBe(4);
 		expect(calls).toEqual(["exec:t2:/h", "supervise:t2"]);
+	});
+
+	it("reports the exec failure reason before supervising (#565)", async () => {
+		const calls: string[] = [];
+		await reexecBoundless({
+			threadId: "t2",
+			buildArgv: argvFor,
+			env: {},
+			platform: "darwin",
+			execInPlace: () => ({ ok: false, reason: "execve failed: ENOENT (errno 2)" }),
+			onExecFailed: (reason) => calls.push(`failed:${reason}`),
+			runSupervisor: async () => {
+				calls.push("supervise");
+				return 0;
+			},
+		});
+		expect(calls).toEqual(["failed:execve failed: ENOENT (errno 2)", "supervise"]);
+		expect(execFailedMessage("execve failed: ENOENT (errno 2)")).toBe(
+			"boundless: in-place re-exec failed (execve failed: ENOENT (errno 2)); falling back to the supervisor.\n",
+		);
 	});
 
 	it("goes straight to the supervisor on Windows", async () => {
