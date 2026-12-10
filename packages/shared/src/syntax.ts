@@ -25,6 +25,7 @@ import {
 	type BundledTheme,
 	createHighlighter,
 	type Highlighter,
+	type ShikiTransformer,
 	type ThemedToken,
 } from "shiki";
 
@@ -141,12 +142,17 @@ export async function highlightToHtml(
 	return h.codeToHtml(code, {
 		lang: normalizeLang(lang),
 		theme: SYNTAX_THEME,
+		transformers: [heredocTransformer()],
 	});
 }
 
 /**
  * Tokenize code into a 2D array of themed tokens (lines × tokens).
  * Used by the TUI to render <Text color={token.color}> per token.
+ *
+ * Tokenize a whole block in one call, never line by line: multi-line
+ * constructs (heredocs, here-strings, block comments) only highlight
+ * correctly when the grammar carries state across lines.
  *
  * Synchronous: requires a prior prewarmHighlighter(). Returns a
  * single line of plain-content tokens if the highlighter isn't ready,
@@ -159,11 +165,313 @@ export function highlightToTokens(code: string, lang: string | null | undefined)
 		// callers don't need to special-case the unwarmed path.
 		return code.split("\n").map((line) => [{ content: line, offset: 0 } as ThemedToken]);
 	}
+	const normalized = normalizeLang(lang);
+	if (normalized === "bash") {
+		return highlightBashTokens(
+			code,
+			(source) => h.codeToTokens(source, { lang: "bash", theme: SYNTAX_THEME }).tokens,
+			SYNTAX_THEME,
+		);
+	}
 	const result = h.codeToTokens(code, {
-		lang: normalizeLang(lang),
+		lang: normalized,
 		theme: SYNTAX_THEME,
 	});
 	return result.tokens;
+}
+
+/**
+ * Shiki transformer applying the heredoc correction to HTML output
+ * (`codeToHtml` runs `tokens` hooks; `codeToTokens` does not, so
+ * highlightToTokens calls highlightBashTokens directly).
+ */
+export function heredocTransformer(): ShikiTransformer {
+	return {
+		name: "bound:heredoc",
+		tokens() {
+			// `theme` exists only on the single-theme arm of the options union.
+			const { lang, theme } = this.options as { lang?: unknown; theme?: unknown };
+			if (lang !== "bash" || typeof theme !== "string") return;
+			return highlightBashTokens(
+				this.source,
+				(source) => this.codeToTokens(source, { lang: "bash", theme }).tokens,
+				theme,
+			);
+		},
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Heredocs
+//
+// The TextMate bash grammar tracks only ONE open heredoc at a time: a second
+// `<<` on the same line (`cat <<A; cat <<B`, `cmd 3<<A <<B`) leaves the second
+// body tokenized as code, and a delimiter glued to `;` (`<<A;`) never closes so
+// the rest of the command turns into heredoc body. We find the heredocs
+// ourselves, tokenize a copy with every opener and body blanked (so the grammar
+// only sees ordinary code), then style operators, delimiters and bodies from
+// the theme's own heredoc styles. Bodies are literal strings; unquoted bodies
+// keep `$var` / `${…}` / `$(…)` expansions highlighted.
+// ---------------------------------------------------------------------------
+
+interface HeredocSpan {
+	openerLine: number;
+	/** Column of `<<`; operator is [openerStart, operatorEnd), delimiter word up to openerEnd. */
+	openerStart: number;
+	operatorEnd: number;
+	openerEnd: number;
+	delimiter: string;
+	/** `<<-`: leading tabs are stripped before matching the delimiter. */
+	stripTabs: boolean;
+	/** Any quoting in the delimiter word makes the body fully literal. */
+	quoted: boolean;
+	/** Body lines are [bodyStart, bodyEnd); bodyEnd is the delimiter line, or lines.length. */
+	bodyStart: number;
+	bodyEnd: number;
+}
+
+type HeredocOpener = Omit<HeredocSpan, "openerLine" | "bodyStart" | "bodyEnd">;
+
+const SHELL_WORD_BREAK = /[\s;&|<>()]/;
+const COMMENT_START_PREV = /[\s;&|()]/;
+
+/** Heredoc operators on one line, skipping quoted text, comments and `<<<`. */
+function scanHeredocOpeners(line: string): HeredocOpener[] {
+	const found: HeredocOpener[] = [];
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === "#" && (i === 0 || COMMENT_START_PREV.test(line[i - 1]))) break;
+		if (ch !== "<" || line[i + 1] !== "<") continue;
+		if (line[i + 2] === "<") {
+			// `<<<` here-string: a single word, not a heredoc.
+			i += 2;
+			continue;
+		}
+		let j = i + 2;
+		const stripTabs = line[j] === "-";
+		if (stripTabs) j++;
+		const operatorEnd = j;
+		while (line[j] === " " || line[j] === "\t") j++;
+		let delimiter = "";
+		let quoted = false;
+		let unterminated = false;
+		while (j < line.length && !SHELL_WORD_BREAK.test(line[j])) {
+			const c = line[j];
+			if (c === "'" || c === '"') {
+				const close = line.indexOf(c, j + 1);
+				if (close < 0) {
+					unterminated = true;
+					j = line.length;
+					break;
+				}
+				quoted = true;
+				delimiter += line.slice(j + 1, close);
+				j = close + 1;
+				continue;
+			}
+			if (c === "\\") {
+				quoted = true;
+				delimiter += line[j + 1] ?? "";
+				j += 2;
+				continue;
+			}
+			delimiter += c;
+			j++;
+		}
+		// Pure-digit words are almost always arithmetic shifts (`$((1<<2))`).
+		const isHeredoc = !unterminated && delimiter !== "" && (quoted || !/^\d+$/.test(delimiter));
+		if (isHeredoc) {
+			found.push({ openerStart: i, operatorEnd, openerEnd: j, delimiter, stripTabs, quoted });
+		}
+		i = Math.max(i + 1, j - 1);
+	}
+	return found;
+}
+
+/** Every heredoc in a command; bodies are consumed in opener order, like bash. */
+function findHeredocs(lines: readonly string[]): HeredocSpan[] {
+	const spans: HeredocSpan[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const openerLine = i;
+		const openers = scanHeredocOpeners(lines[i]);
+		i++;
+		for (const opener of openers) {
+			const bodyStart = i;
+			while (i < lines.length) {
+				const candidate = opener.stripTabs ? lines[i].replace(/^\t+/, "") : lines[i];
+				if (candidate === opener.delimiter) break;
+				i++;
+			}
+			spans.push({ ...opener, openerLine, bodyStart, bodyEnd: i });
+			if (i < lines.length) i++;
+		}
+	}
+	return spans;
+}
+
+type TokenStyle = Pick<ThemedToken, "color" | "bgColor" | "fontStyle" | "htmlStyle">;
+
+function styleOf(token: ThemedToken | undefined): TokenStyle {
+	if (!token) return {};
+	const { color, bgColor, fontStyle, htmlStyle } = token;
+	return { color, bgColor, fontStyle, htmlStyle };
+}
+
+interface HeredocStyles {
+	operator: TokenStyle;
+	delimiter: TokenStyle;
+	body: TokenStyle;
+	variable: TokenStyle;
+}
+
+/** Read the theme's heredoc styles off a reference snippet the grammar handles. */
+const HEREDOC_STYLE_REFERENCE = `cat <<'X'\nb\nX\necho "$v"`;
+const heredocStyleCache = new Map<string, HeredocStyles>();
+
+function heredocStyles(tokenize: (code: string) => ThemedToken[][], themeKey: string) {
+	const cached = heredocStyleCache.get(themeKey);
+	if (cached) return cached;
+	const ref = tokenize(HEREDOC_STYLE_REFERENCE);
+	const styles: HeredocStyles = {
+		operator: styleOf(ref[0]?.find((t) => t.content.trim() === "<<")),
+		delimiter: styleOf(ref[0]?.find((t) => t.content.includes("X"))),
+		body: styleOf(ref[1]?.[0]),
+		variable: styleOf(ref[3]?.find((t) => t.content === "$v")),
+	};
+	heredocStyleCache.set(themeKey, styles);
+	return styles;
+}
+
+interface StyledRange {
+	start: number;
+	end: number;
+	style: TokenStyle;
+}
+
+/** Re-cut a line's tokens at range boundaries, taking text from `text`. */
+function restyleRanges(
+	tokens: readonly ThemedToken[],
+	text: string,
+	ranges: readonly StyledRange[],
+): ThemedToken[] {
+	const out: ThemedToken[] = [];
+	let col = 0;
+	for (const token of tokens) {
+		const end = col + token.content.length;
+		let at = col;
+		while (at < end) {
+			const range = ranges.find((r) => at >= r.start && at < r.end);
+			const nextStarts = ranges.filter((r) => r.start > at).map((r) => r.start);
+			const next = range ? Math.min(end, range.end) : Math.min(end, ...nextStarts);
+			out.push({
+				...(range ? range.style : styleOf(token)),
+				content: text.slice(at, next),
+				offset: 0,
+			});
+			at = next;
+		}
+		col = end;
+	}
+	return out;
+}
+
+const EXPANSION_RE = /\$(?:\{[^}\n]*\}|\([^)\n]*\)|[A-Za-z_]\w*|[0-9@#?$!*-])/g;
+
+function bodyLineTokens(line: string, span: HeredocSpan, styles: HeredocStyles): ThemedToken[] {
+	if (line === "") return [];
+	if (span.quoted) return [{ ...styles.body, content: line, offset: 0 }];
+	const out: ThemedToken[] = [];
+	let last = 0;
+	for (const match of line.matchAll(EXPANSION_RE)) {
+		const at = match.index ?? 0;
+		if (at > last) out.push({ ...styles.body, content: line.slice(last, at), offset: 0 });
+		out.push({ ...styles.variable, content: match[0], offset: 0 });
+		last = at + match[0].length;
+	}
+	if (last < line.length) out.push({ ...styles.body, content: line.slice(last), offset: 0 });
+	return out;
+}
+
+/**
+ * Tokenize a bash block with heredoc bodies as strings (see the section
+ * comment above). `tokenize` must run the plain bash grammar over its input.
+ */
+function highlightBashTokens(
+	code: string,
+	tokenize: (code: string) => ThemedToken[][],
+	themeKey: string,
+): ThemedToken[][] {
+	const lines = code.split(/\r?\n/);
+	const spans = findHeredocs(lines);
+	if (spans.length === 0) return tokenize(code);
+
+	const masked = [...lines];
+	const openerRanges = new Map<number, StyledRange[]>();
+	const bodyOf = new Map<number, HeredocSpan>();
+	const delimiterLines = new Set<number>();
+	const styles = heredocStyles(tokenize, themeKey);
+	for (const span of spans) {
+		const line = masked[span.openerLine];
+		masked[span.openerLine] =
+			line.slice(0, span.openerStart) +
+			" ".repeat(span.openerEnd - span.openerStart) +
+			line.slice(span.openerEnd);
+		const ranges = openerRanges.get(span.openerLine) ?? [];
+		ranges.push(
+			{ start: span.openerStart, end: span.operatorEnd, style: styles.operator },
+			{ start: span.operatorEnd, end: span.openerEnd, style: styles.delimiter },
+		);
+		openerRanges.set(span.openerLine, ranges);
+		for (let k = span.bodyStart; k < span.bodyEnd; k++) {
+			masked[k] = "";
+			bodyOf.set(k, span);
+		}
+		if (span.bodyEnd < lines.length) {
+			masked[span.bodyEnd] = "";
+			delimiterLines.add(span.bodyEnd);
+		}
+	}
+
+	const base = tokenize(masked.join("\n"));
+	const result: ThemedToken[][] = [];
+	let lineOffset = 0;
+	const newlines = code.match(/\r?\n/g) ?? [];
+	for (let k = 0; k < lines.length; k++) {
+		const text = lines[k];
+		const span = bodyOf.get(k);
+		const ranges = openerRanges.get(k);
+		let row: ThemedToken[];
+		if (span) row = bodyLineTokens(text, span, styles);
+		else if (delimiterLines.has(k)) row = [{ ...styles.delimiter, content: text, offset: 0 }];
+		else if (ranges) row = restyleRanges(base[k] ?? [], text, ranges);
+		else row = (base[k] ?? []).map((token) => ({ ...token }));
+		let col = 0;
+		for (const token of row) {
+			token.offset = lineOffset + col;
+			col += token.content.length;
+		}
+		result.push(row);
+		lineOffset += text.length + (newlines[k]?.length ?? 0);
+	}
+	return result;
 }
 
 export type { ThemedToken } from "shiki";

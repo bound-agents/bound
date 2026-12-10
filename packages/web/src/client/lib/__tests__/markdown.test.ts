@@ -300,3 +300,18 @@ describe("highlightCode", () => {
 		expect(html).toMatch(/style="[^"]*color:/);
 	});
 });
+
+describe("highlightCode heredocs (tool-input shell commands)", () => {
+	it("renders heredoc bodies as strings, not comments, keywords or numbers", async () => {
+		const cmd =
+			"cat > /tmp/rel-gate.md <<'EOF'\n## What happened\nthe #170 check) for the release: 12 jobs\nEOF\ncat <<A; cat <<B\n# a\nA\n# b for 3\nB\necho done";
+		const html = await highlightCode(cmd, "bash", passthroughSanitize);
+		const bodyColor = /<span style="color:([^";]+)">## What happened<\/span>/.exec(html)?.[1];
+		expect(bodyColor).toBeDefined();
+		expect(html).toContain(
+			`<span style="color:${bodyColor}">the #170 check) for the release: 12 jobs</span>`,
+		);
+		expect(html).toContain(`<span style="color:${bodyColor}"># b for 3</span>`);
+		expect(html).not.toContain("font-style:italic");
+	});
+});

@@ -4,6 +4,7 @@ import { render } from "ink-testing-library";
 import React from "react";
 import {
 	HighlightedWrappedLine,
+	highlightCodeLines,
 	highlightLineToRows,
 	wrapTokenRow,
 } from "../tui/components/HighlightedCode";
@@ -127,5 +128,42 @@ describe("HighlightedWrappedLine (#239)", () => {
 			}),
 		);
 		expect(lastFrame()).toContain("const x = 1;");
+	});
+});
+
+describe("highlightCodeLines (heredoc bodies in shell cards)", () => {
+	// The shell result card renders a command line by line. Highlighting each
+	// line alone restarts the grammar, so heredoc bodies came out as comments,
+	// keywords and numbers. The card now tokenizes the whole command once.
+	const cmd = [
+		"cat > /tmp/rel-gate.md <<'EOF'",
+		"## What happened",
+		"the #170 check) for the release: 12 jobs, 3 hosts",
+		"EOF",
+		'github-bound issue_write --body "$(cat /tmp/rel-gate.md)"',
+	].join("\n");
+
+	it("styles body lines like the heredoc string, unlike per-line highlighting", () => {
+		const rows = highlightCodeLines(cmd, "bash");
+		expect(rows.map((r) => r.map((t) => t.content).join(""))).toEqual(cmd.split("\n"));
+		const bodyColor = rows[1][0].color;
+		for (const row of [rows[1], rows[2]]) {
+			for (const tok of row) {
+				expect(tok.color).toBe(bodyColor);
+				expect((tok.fontStyle ?? 0) & 1).toBe(0);
+			}
+		}
+		// Per-line highlighting (the old path) renders line 1 as an italic comment.
+		const isolated = highlightLineToRows(cmd.split("\n")[1], "bash", 200)[0];
+		expect(isolated[0].color).not.toBe(bodyColor);
+	});
+
+	it("HighlightedWrappedLine renders pre-tokenized rows verbatim", () => {
+		const rows = highlightCodeLines(cmd, "bash");
+		const { lastFrame } = render(
+			<HighlightedWrappedLine line="ignored" tokens={rows[2]} lang="bash" width={200} />,
+		);
+		expect(lastFrame()).toContain("the #170 check) for the release");
+		expect(lastFrame()).not.toContain("ignored");
 	});
 });

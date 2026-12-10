@@ -161,9 +161,24 @@ export function TokenSpan({
 	return <Text dimColor={dim}>{renderTokens(tokens, color, "t")}</Text>;
 }
 
+/**
+ * Tokenize a whole multi-line block once and return one token row per line.
+ * Callers that render a block line by line (shell commands) must tokenize
+ * through this rather than per line: heredocs, here-strings and other
+ * multi-line constructs only highlight when the grammar sees the block.
+ */
+export function highlightCodeLines(code: string, lang: string | undefined): ThemedToken[][] {
+	return highlightToTokens(stripTerminalControlSequences(code), normalizeLang(lang));
+}
+
 export interface HighlightedWrappedLineProps {
 	line: string;
 	lang?: string;
+	/**
+	 * Pre-tokenized row for `line` (from highlightCodeLines over the whole
+	 * block). When set, `line` is not re-highlighted in isolation.
+	 */
+	tokens?: readonly ThemedToken[];
 	/**
 	 * Width budget for the CODE portion of each visual row (prefix excluded).
 	 * Undefined keeps the legacy single-Text rendering (Ink wraps).
@@ -186,6 +201,7 @@ export interface HighlightedWrappedLineProps {
 export function HighlightedWrappedLine({
 	line,
 	lang,
+	tokens,
 	width,
 	firstPrefix,
 	contIndent = "",
@@ -197,11 +213,16 @@ export function HighlightedWrappedLine({
 		return (
 			<Text dimColor={dim}>
 				{firstPrefix}
-				<HighlightedLine line={safeLine} lang={lang} color={color} dim={dim} />
+				{tokens ? (
+					<TokenSpan tokens={tokens} dim={dim} color={color} />
+				) : (
+					<HighlightedLine line={safeLine} lang={lang} color={color} dim={dim} />
+				)}
 			</Text>
 		);
 	}
-	const rows = wrapTokenRow(highlightToTokens(safeLine, normalizeLang(lang))[0] ?? [], width);
+	const lineTokens = tokens ?? highlightToTokens(safeLine, normalizeLang(lang))[0] ?? [];
+	const rows = wrapTokenRow(lineTokens, width);
 	return (
 		<Box flexDirection="column">
 			{rows.map((rowTokens, ri) => (

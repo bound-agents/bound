@@ -46,7 +46,7 @@ import {
 	withoutBoundlessProvenance,
 } from "../util/transcript";
 import { expandTabs, wrapLinesAtWidth } from "../util/wrap";
-import { HighlightedWrappedLine, langFromPath } from "./HighlightedCode";
+import { HighlightedWrappedLine, highlightCodeLines, langFromPath } from "./HighlightedCode";
 import { Markdown } from "./Markdown";
 
 // Keep a full terminal-sized excerpt for shell output. A five-row preview hid the
@@ -945,7 +945,11 @@ export function MessageBlock({
 				typeof toolInput?.command === "string"
 					? expandTabs(toolInput.command).replace(/\s+$/, "")
 					: "";
-			const commandLines = command === "" ? [] : command.split("\n");
+			const safeCommand = stripTerminalControlSequences(command);
+			const commandLines = safeCommand === "" ? [] : safeCommand.split("\n");
+			// Tokenize the command as ONE block: heredoc bodies and here-strings
+			// only highlight as strings when the grammar carries state across lines.
+			const commandTokens = safeCommand === "" ? [] : highlightCodeLines(safeCommand, shellLang);
 			// StripeBox border + padding (2) and the body's paddingLeft (2).
 			const shellBodyWidth = Math.max(10, stripeWidth - 4);
 			type ShellRow = { text: string; tone: "note" | "out" | "label" | "err" };
@@ -1004,7 +1008,12 @@ export function MessageBlock({
 							{toolName}
 						</Text>
 						{commandLines[0] ? (
-							<HighlightedWrappedLine line={commandLines[0]} lang={shellLang} firstPrefix=" " />
+							<HighlightedWrappedLine
+								line={commandLines[0]}
+								tokens={commandTokens[0]}
+								lang={shellLang}
+								firstPrefix=" "
+							/>
 						) : null}
 						{showExit && message.exit_code != null ? (
 							<Text color={tokens.failureIndicator}>
@@ -1022,6 +1031,7 @@ export function MessageBlock({
 									// biome-ignore lint/suspicious/noArrayIndexKey: command lines are immutable per render
 									key={`c${idx}`}
 									line={line}
+									tokens={commandTokens[idx + 1]}
 									lang={shellLang}
 									width={shellBodyWidth}
 								/>
