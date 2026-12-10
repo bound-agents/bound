@@ -41,19 +41,43 @@ export class DurationParseError extends Error {
 	}
 }
 
+const isAsciiDigit = (c: number) => c >= 48 && c <= 57;
+
 /** Parse a Go-style duration made from `h`, `m`, `s`, and `ms` components. */
 function parseGoDurationMs(input: string): number | null {
-	const component = /(\d+(?:\.\d+)?)(ms|h|m|s)/gy;
 	const factors = { ms: 1n, s: 1_000n, m: 60_000n, h: 3_600_000n } as const;
 	let numerator = 0n;
 	let scale = 1n;
-	let end = 0;
-	for (const match of input.matchAll(component)) {
-		if (match.index !== end) return null;
-		const [whole, fraction = ""] = match[1].split(".");
-		const decimal = fraction.replace(/0+$/, "");
+	let i = 0;
+	const n = input.length;
+	if (n === 0) return null;
+	while (i < n) {
+		let j = i;
+		while (j < n && isAsciiDigit(input.charCodeAt(j))) j++;
+		if (j === i) return null;
+		const whole = input.slice(i, j);
+		let fraction = "";
+		if (input[j] === "." && j + 1 < n && isAsciiDigit(input.charCodeAt(j + 1))) {
+			let k = j + 1;
+			while (k < n && isAsciiDigit(input.charCodeAt(k))) k++;
+			fraction = input.slice(j + 1, k);
+			j = k;
+		}
+		let unit: keyof typeof factors;
+		if (input.startsWith("ms", j)) {
+			unit = "ms";
+			j += 2;
+		} else if (input[j] === "h" || input[j] === "m" || input[j] === "s") {
+			unit = input[j] as "h" | "m" | "s";
+			j += 1;
+		} else {
+			return null;
+		}
+		let cut = fraction.length;
+		while (cut > 0 && fraction.charCodeAt(cut - 1) === 48) cut--;
+		const decimal = fraction.slice(0, cut);
 		const denominator = 10n ** BigInt(decimal.length);
-		const amount = BigInt(whole + decimal) * factors[match[2] as keyof typeof factors];
+		const amount = BigInt(whole + decimal) * factors[unit];
 		// All denominators are powers of ten. Balance once per component and
 		// check the whole sum, since fractional components may add up to an integer.
 		if (denominator > scale) {
@@ -61,9 +85,8 @@ function parseGoDurationMs(input: string): number | null {
 			scale = denominator;
 		}
 		numerator += amount * (scale / denominator);
-		end = match.index + match[0].length;
+		i = j;
 	}
-	if (end !== input.length || end === 0) return null;
 	if (numerator % scale !== 0n) {
 		throw new DurationParseError(input, "must be a whole number of milliseconds");
 	}

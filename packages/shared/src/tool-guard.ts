@@ -59,12 +59,12 @@ function parseHeader(line: string): Omit<ToolGuardVerdict, "detail"> | null {
  * text is a note prepended to a normal result, not a verdict body.
  */
 export function parseToolGuard(text: string): ToolGuardVerdict | null {
-	const trimmed = text.replace(/^\s+/, "").replace(/\s+$/, "");
+	const trimmed = text.trim();
 	if (!trimmed.startsWith(TOOL_GUARD_PREFIX)) return null;
 	const [first, ...rest] = trimmed.split("\n");
 	const header = parseHeader(first ?? "");
 	if (!header) return null;
-	const detail = rest.map((line) => line.replace(/\s+$/, "")).filter((line) => line !== "");
+	const detail = rest.map((line) => line.trimEnd()).filter((line) => line !== "");
 	if (header.action === "advisory" && detail.length > 0) return null;
 	return detail.length > 0 ? { ...header, detail } : header;
 }
@@ -81,11 +81,11 @@ export function splitToolGuardNotes(notes: string): {
 	const guards: ToolGuardVerdict[] = [];
 	const rest: string[] = [];
 	for (const line of notes.split("\n")) {
-		const header = parseHeader(line.replace(/\s+$/, ""));
+		const header = parseHeader(line.trimEnd());
 		if (header) guards.push(header);
 		else rest.push(line);
 	}
-	return { guards, rest: rest.join("\n").replace(/^\s+|\s+$/g, "") };
+	return { guards, rest: rest.join("\n").trim() };
 }
 
 /** Short operator-facing label for a verdict (`db-guard · blocked`). */

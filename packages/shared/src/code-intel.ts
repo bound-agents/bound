@@ -406,7 +406,7 @@ export function findSymbols(
 type CompiledQuery =
 	{ mode: "types"; types: ReadonlySet<string> } | { mode: "sexp"; source: string };
 
-const NODE_TYPE_LIST = /^[A-Za-z_][\w]*(?:\s*[,\s]\s*[A-Za-z_][\w]*)*$/;
+const NODE_TYPE_LIST = /^[A-Za-z_]\w*(?:(?:\s+(?:,\s*)?|,\s*)[A-Za-z_]\w*)*$/;
 
 function classifyQuery(query: string): CompiledQuery {
 	const trimmed = query.trim();

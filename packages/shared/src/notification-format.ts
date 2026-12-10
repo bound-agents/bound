@@ -34,8 +34,58 @@ const GENERIC_PATTERN = /^\[notification\](?:\s+|$)/;
  * Opening line of an MCP OAuth wake (`formatWakeText` in `@bound/agent`):
  * `Authorization for MCP server "<name>" resolved|failed (challenge <id>)[: <reason>].`
  */
-const MCP_AUTH_PATTERN =
-	/^Authorization for MCP server "(.*?)" (resolved|failed) \(challenge [^)]*\)(?::\s*(.*?))?\.?$/;
+const MCP_AUTH_PREFIX = 'Authorization for MCP server "';
+
+function isLineTerminator(ch: string | undefined): boolean {
+	return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function matchMcpAuthLine(line: string): [string, "resolved" | "failed", string | undefined] | null {
+	if (!line.startsWith(MCP_AUTH_PREFIX)) return null;
+	const n = line.length;
+	const start = MCP_AUTH_PREFIX.length;
+	let firstLt = n;
+	let lastLt = -1;
+	for (let k = 0; k < n; k++) {
+		if (isLineTerminator(line[k])) {
+			if (firstLt === n) firstLt = k;
+			lastLt = k;
+		}
+	}
+	let close = -1;
+	let failedClose = -1;
+	for (let q = line.indexOf('"', start); q !== -1 && q < firstLt; q = line.indexOf('"', q + 1)) {
+		let status: "resolved" | "failed";
+		let p: number;
+		if (line.startsWith('" resolved (challenge ', q)) {
+			status = "resolved";
+			p = q + 22;
+		} else if (line.startsWith('" failed (challenge ', q)) {
+			status = "failed";
+			p = q + 20;
+		} else {
+			continue;
+		}
+		if (close < p) {
+			close = line.indexOf(")", p);
+			if (close === -1) return null;
+		}
+		if (close === failedClose) continue;
+		const server = line.slice(start, q);
+		const t = close + 1;
+		if (t === n || (t === n - 1 && line[t] === ".")) return [server, status, undefined];
+		if (line[t] === ":") {
+			let w = t + 1;
+			while (w < n && /\s/.test(line[w] ?? "")) w++;
+			if (lastLt < w) {
+				const end = w < n && line[n - 1] === "." ? n - 1 : n;
+				return [server, status, line.slice(w, end)];
+			}
+		}
+		failedClose = close;
+	}
+	return null;
+}
 
 /** Wake event type for MCP OAuth challenge settlement (see `wakeWaitersForChallenge`). */
 export const MCP_AUTH_RESOLUTION_EVENT = "mcp_auth_resolution";
@@ -119,7 +169,7 @@ function parseMcpAuthBody(body: string): ParsedNotification | null {
 		const record = payload as Record<string, unknown>;
 		if ((record.type ?? record.event_type) !== MCP_AUTH_RESOLUTION_EVENT) return null;
 		text = typeof record.text === "string" ? record.text.trim() : "";
-		if (!MCP_AUTH_PATTERN.test(text.split("\n")[0] ?? "")) {
+		if (matchMcpAuthLine(text.split("\n")[0] ?? "") === null) {
 			return {
 				variant: "mcp_auth_resolution",
 				title: "Notification",
@@ -129,9 +179,9 @@ function parseMcpAuthBody(body: string): ParsedNotification | null {
 		}
 	}
 	const lines = text.split("\n");
-	const match = MCP_AUTH_PATTERN.exec(lines[0] ?? "");
+	const match = matchMcpAuthLine(lines[0] ?? "");
 	if (!match) return null;
-	const [, server, status, reason] = match;
+	const [server, status, reason] = match;
 	const readable =
 		status === "resolved"
 			? `Authorization for MCP server "${server}" resolved.`
