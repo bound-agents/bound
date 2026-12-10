@@ -171,7 +171,9 @@ describe("yard infer() effort", () => {
 		const tool = agentTool(ctx, "yard");
 		registry.set("yard", tool);
 		if (!tool.execute) throw new Error("yard tool has no execute");
-		return JSON.parse(String(await tool.execute({ program }))) as Record<string, unknown>;
+		const raw = await tool.execute({ program });
+		const content = typeof raw === "string" ? raw : (raw as { content: string }).content;
+		return JSON.parse(content) as Record<string, unknown>;
 	}
 
 	it("sends an explicit infer() effort over the static backend effort", async () => {
