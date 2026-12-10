@@ -160,7 +160,7 @@ export function ToolCallStdoutBody({ display }: { display: string }): React.Reac
  * the terminal's autowrap folds it onto a second (observed 2026-07-18) — the
  * counted row and the physical row MUST agree.
  */
-export function toolCardArgsLine(
+function toolCardArgsLine(
 	toolName: string,
 	argsSummary: string | undefined,
 	terminalColumns: number,

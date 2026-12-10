@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Message } from "@bound/shared";
-import { render } from "ink-testing-library";
+import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import { buildAuxThreadSources } from "../tui/components/AuxThreadTranscript";
 import { YardInspectorOverlay } from "../tui/components/YardInspectorOverlay";
@@ -31,6 +31,13 @@ import {
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
 
 const tick = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Unmount every rendered tree between tests, including after a failed
+// assertion: a lingering view keeps its live-frame and input subscriptions
+// running and starves the renders of later tests in the same process.
+afterEach(() => {
+	cleanup();
+});
 const NOW = Date.parse("2026-12-03T10:05:00.000Z");
 
 const LONG_INSTRUCTIONS = Array.from({ length: 40 }, (_, i) => `instruction line ${i + 1}`).join(

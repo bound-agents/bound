@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "bun:test";
-import { render } from "ink-testing-library";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import { emitFullscreenMouse, parseSgrMouse } from "../tui/util/fullscreen";
 import { stripAnsi } from "../tui/util/fullscreen-selection";
@@ -7,6 +7,29 @@ import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
 import { messageFixture as msg, toolCall } from "./tui-message-fixtures";
 
 const tick = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Wait until the rendered frame satisfies `ready`. React commits the state
+ * update and Ink repaints on their own schedulers, so a fixed sleep races
+ * both under a loaded full-suite run; the test's own timeout bounds this.
+ */
+async function waitForFrame(
+	lastFrame: () => string | undefined,
+	ready: (frame: string) => boolean,
+): Promise<string> {
+	for (;;) {
+		const frame = lastFrame() ?? "";
+		if (ready(frame)) return frame;
+		await tick(10);
+	}
+}
+
+// Unmount every rendered tree between tests, including after a failed
+// assertion: a lingering view keeps its live-frame and input subscriptions
+// running and starves the renders of later tests in the same process.
+afterEach(() => {
+	cleanup();
+});
 
 function makeProps(overrides: Partial<ChatViewProps> = {}): ChatViewProps {
 	return {
@@ -147,8 +170,7 @@ describe("ChatView fullscreen", () => {
 			input_preview: '{"inline":true}',
 			tool_call_id: "tu-yard",
 		});
-		await tick();
-		const frame = lastFrame() ?? "";
+		const frame = await waitForFrame(lastFrame, (f) => f.includes('{"inline":true}'));
 		const card = frame.indexOf('{"inline":true}');
 		const laterAt = frame.indexOf("LATER-AGENT-TEXT");
 		expect(card).toBeGreaterThan(-1);

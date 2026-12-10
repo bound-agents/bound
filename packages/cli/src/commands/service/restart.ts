@@ -36,7 +36,7 @@ export const RESPAWN_MARGIN_MS = 60_000;
  * graceful drain (#530) can hold the old daemon for up to `drainTimeoutMs`,
  * then teardown and respawn take up to {@link RESPAWN_MARGIN_MS} more.
  */
-export function restartWaitMs(drainTimeoutMs: number): number {
+function restartWaitMs(drainTimeoutMs: number): number {
 	return drainTimeoutMs + RESPAWN_MARGIN_MS;
 }
 

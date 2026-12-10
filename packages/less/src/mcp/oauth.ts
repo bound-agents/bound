@@ -207,8 +207,15 @@ export class LessOAuthProvider implements OAuthClientProvider {
 		} else {
 			this.received = outcome;
 		}
-		// Let the response flush before tearing the listener down.
-		setTimeout(() => this.stopListener(), 50);
+		// Let the response flush before tearing the listener down, unless a newer
+		// flow (a step-up re-authorization) has already reused it: that flow's
+		// redirect URI names this same port, so closing it would refuse the callback.
+		const listener = this.listener;
+		setTimeout(() => {
+			if (this.listener !== listener) return;
+			if (this.expectedState !== null || this.authorizationUrl !== null) return;
+			this.stopListener();
+		}, 50);
 	}
 
 	private ensureListener(): CallbackListener {

@@ -19,7 +19,7 @@
 import { useEffect, useState } from "react";
 
 /** Frame period: ~15.6 Hz, inside the 50–66ms window the live region targets. */
-export const LIVE_FRAME_INTERVAL_MS = 64;
+const LIVE_FRAME_INTERVAL_MS = 64;
 
 export interface FrameClockTimers {
 	setInterval: (fn: () => void, ms: number) => unknown;

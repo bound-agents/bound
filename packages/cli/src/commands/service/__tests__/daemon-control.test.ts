@@ -12,7 +12,7 @@ import {
 	daemonRolloverOutcomePath,
 	isNativeExecutableHeader,
 } from "../daemon-control";
-import type { ServicePaths } from "../paths";
+import { resolveServicePaths, type ServicePaths } from "../paths";
 import type { SupervisorState } from "../supervisor-state";
 
 const ELF = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
@@ -263,7 +263,11 @@ describe("daemon control (#532)", () => {
 			const binary = join(dist, "bound");
 			expect(h.probes).toEqual([[binary, "--version"]]);
 			expect(h.preflights).toEqual([binary]);
-			const outcome = daemonRolloverOutcomePath(dataDir);
+			// The harness declares `platform: "linux"`, so the control derives its
+			// service paths in the posix flavor even on a Windows runner; expect
+			// exactly what that flavor yields rather than the host-native temp paths.
+			const paths = resolveServicePaths(configDir, installed, COMPILED_MAIN, options.platform);
+			const outcome = daemonRolloverOutcomePath(paths.dataDir);
 			expect(removed).toEqual([outcome]);
 			expect(h.launches).toEqual([
 				{
@@ -272,7 +276,7 @@ describe("daemon control (#532)", () => {
 						"service",
 						"upgrade",
 						"--config-dir",
-						configDir,
+						paths.configDir,
 						"--local",
 						dist,
 						"--version",
@@ -280,7 +284,7 @@ describe("daemon control (#532)", () => {
 						"--outcome-file",
 						outcome,
 					],
-					logFile: daemonRolloverLogPath(dataDir),
+					logFile: daemonRolloverLogPath(paths.dataDir),
 				},
 			]);
 			// The upgrade process restarts the daemon itself; no direct signal.

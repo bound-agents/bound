@@ -144,6 +144,26 @@ describe("LessOAuthProvider", () => {
 		p.dispose();
 	});
 
+	it("keeps the loopback listener for a re-authorization started right after a grant", async () => {
+		const { p } = provider();
+		const first = p.state();
+		const redirect = p.redirectUrl;
+		const wait = p.waitForAuthorization(5000);
+		expect((await fetch(`${redirect}?code=first&state=${first}`)).status).toBe(200);
+		expect((await wait).get("code")).toBe("first");
+
+		// A step-up flow begins before the deferred post-grant teardown runs.
+		const second = p.state();
+		expect(p.redirectUrl).toBe(redirect);
+		p.redirectToAuthorization(new URL("https://as.example/authorize?step=up"));
+		const again = p.waitForAuthorization(5000);
+		// Timers fire in deadline order, so the 50 ms teardown has run by now.
+		await Bun.sleep(60);
+		expect((await fetch(`${redirect}?code=second&state=${second}`)).status).toBe(200);
+		expect((await again).get("code")).toBe("second");
+		p.dispose();
+	});
+
 	it("rejects on an authorization error or a missing code", async () => {
 		const { p } = provider();
 		let state = p.state();

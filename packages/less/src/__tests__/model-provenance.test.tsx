@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type {
 	BoundClient,
 	ClusterModelInfo,
@@ -7,7 +7,7 @@ import type {
 	TurnProvenanceInfo,
 } from "@bound/client";
 import type { Message } from "@bound/shared";
-import { render } from "ink-testing-library";
+import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import type { McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
@@ -30,6 +30,13 @@ import { McpView } from "../tui/views/McpView";
 import { buildModelPickerItems, PickerView, resolveActivePickerId } from "../tui/views/PickerView";
 
 const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Unmount every rendered tree between tests, including after a failed
+// assertion: a lingering view keeps its live-frame and input subscriptions
+// running and starves the renders of later tests in the same process.
+afterEach(() => {
+	cleanup();
+});
 const WHEEL_DOWN = "\u001B[<65;5;5M";
 const WHEEL_UP = "\u001B[<64;5;5M";
 const wheel = (seq: string) => emitFullscreenMouse(parseSgrMouse(seq) ?? []);

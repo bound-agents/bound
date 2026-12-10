@@ -41,7 +41,7 @@ export interface TranscriptLineSource {
 export type RenderLines = (element: React.ReactElement, columns: number) => string[];
 
 /** A rendered row after viewport preparation, before it is tagged with its item key. */
-export interface PreparedLine {
+interface PreparedLine {
 	text: string;
 	images?: TranscriptLineImage[];
 }
