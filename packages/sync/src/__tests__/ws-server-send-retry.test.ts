@@ -144,4 +144,23 @@ describe("ws-server send retry after a queued (-1) send", () => {
 		expect(t.ws.data.sendState).toBe("pressured");
 		expect(t.resumes).toEqual([]);
 	});
+
+	it("keeps sendState pressured while bufferedAmount is still at or above backpressureLimit", async () => {
+		const t = setup();
+		let buffered = 2_097_152;
+		(t.ws as any).getBufferedAmount = () => buffered;
+
+		expect(t.send(new Uint8Array([1]))).toBe(true);
+		expect(t.ws.data.sendState).toBe("pressured");
+
+		await sleep(RETRY_MS * 3);
+		expect(t.ws.data.sendState).toBe("pressured");
+		expect(t.resumes).toEqual([]);
+
+		// Once the kernel drains below backpressureLimit, the retry resumes writes.
+		buffered = 0;
+		await sleep(RETRY_MS * 3);
+		expect(t.ws.data.sendState).toBe("ready");
+		expect(t.resumes).toEqual(["snapshot", "row_pull", "consistency", "changelog"]);
+	});
 });

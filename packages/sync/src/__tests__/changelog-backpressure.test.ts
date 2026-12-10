@@ -125,9 +125,9 @@ describe("changelog backpressure ordering (#305)", () => {
 	});
 
 	it("a partially accepted multi-frame live batch re-sends the refused tail", async () => {
-		// ~1.2 MB rows: four of them exceed the 4 MiB frame cap and split into
+		// ~400 KB rows: four of them exceed the 1 MiB frame cap and split into
 		// [e1,e2] + [e3,e4]. Accept the first frame, refuse the second.
-		const big = JSON.stringify({ blob: "x".repeat(1_200_000) });
+		const big = JSON.stringify({ blob: "x".repeat(400_000) });
 		const hlcs = [1, 2, 3, 4].map((n) => persist(n, big));
 		accept = (i) => i === 0;
 		for (const h of hlcs) {
@@ -174,6 +174,23 @@ describe("changelog backpressure ordering (#305)", () => {
 		transport.resumeChangelogDrain(PEER);
 		expect(delivered).toEqual(before);
 		expect(frameIndex).toBe(framesBefore);
+	});
+	it("a multi-frame drain batch advances last_sent per accepted frame instead of livelocking", () => {
+		// ~400 KB rows: four of them exceed the 1 MiB frame cap and split into
+		// [e1,e2] + [e3,e4]. Accept frame 0, refuse frame 1.
+		const big = JSON.stringify({ blob: "x".repeat(400_000) });
+		const hlcs = [1, 2, 3, 4].map((n) => persist(n, big));
+		accept = (i) => i === 0;
+		transport.drainChangelog(PEER);
+		expect(delivered).toEqual([hlcs[0], hlcs[1]]);
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(hlcs[1]);
+
+		// On resume, only the refused tail [e3,e4] is sent — frame 0 is not re-sent.
+		accept = true;
+		delivered = [];
+		transport.resumeChangelogDrain(PEER);
+		expect(delivered).toEqual([hlcs[2], hlcs[3]]);
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(hlcs[3]);
 	});
 });
 

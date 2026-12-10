@@ -262,7 +262,12 @@ function freshCredentialsCatchUpState(): CredentialsCatchUpState {
  * 16 MB when 100 rows are batched together.
  */
 const MAX_SNAPSHOT_FRAME_BYTES = 4 * 1024 * 1024;
-const MAX_CHANGELOG_FRAME_BYTES = MAX_SNAPSHOT_FRAME_BYTES;
+/**
+ * Max encoded frame size for a single changelog push (1 MiB).
+ * Kept below the default WebSocket backpressureLimit (2 MiB) so an individual
+ * changelog frame does not immediately trip backpressure on an idle socket.
+ */
+const MAX_CHANGELOG_FRAME_BYTES = 1 * 1024 * 1024;
 
 function toChangelogWireEntries(entries: ChangeLogEntry[]): ChangelogPushPayload["entries"] {
 	return entries.map((entry) => ({
@@ -275,6 +280,12 @@ function toChangelogWireEntries(entries: ChangeLogEntry[]): ChangelogPushPayload
 	}));
 }
 
+interface EncodedChangelogFrame {
+	frame: Uint8Array;
+	lastHlc: string;
+	entryCount: number;
+}
+
 function encodeChangelogFrames(
 	entries: Array<{
 		hlc: string;
@@ -285,13 +296,13 @@ function encodeChangelogFrames(
 		row_data: Record<string, unknown>;
 	}>,
 	symmetricKey: Uint8Array,
-): Uint8Array[] {
+): EncodedChangelogFrame[] {
 	if (entries.length === 0) return [];
 	const payload: ChangelogPushPayload = { entries };
 	const frame = encodeFrame(WsMessageType.CHANGELOG_PUSH, payload, symmetricKey);
-	if (frame.length <= MAX_CHANGELOG_FRAME_BYTES) return [frame];
-
-	if (entries.length === 1) return [frame];
+	if (frame.length <= MAX_CHANGELOG_FRAME_BYTES || entries.length === 1) {
+		return [{ frame, lastHlc: entries[entries.length - 1].hlc, entryCount: entries.length }];
+	}
 
 	const mid = Math.floor(entries.length / 2);
 	return [
@@ -902,22 +913,21 @@ export class WsTransport {
 			const wireEntries = toChangelogWireEntries(entriesToSend);
 
 			const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
-			let allSent = true;
-			for (const frame of frames) {
+			let lastSentHlc: string | null = null;
+			for (const { frame, lastHlc } of frames) {
 				if (!peer.sendFrame(frame)) {
 					this.config.logger?.warn("WsTransport changelog_push backpressured", {
 						peerSiteId,
 						entryCount: entriesToSend.length,
 					});
-					allSent = false;
 					this.changelogResendNeeded.add(peerSiteId);
 					break;
 				}
+				lastSentHlc = lastHlc;
 			}
-			if (allSent) {
-				const highestHlc = entriesToSend[entriesToSend.length - 1].hlc;
+			if (lastSentHlc !== null) {
 				updatePeerCursor(this.config.db, peerSiteId, {
-					last_sent: highestHlc,
+					last_sent: lastSentHlc,
 				});
 			}
 		}
@@ -1226,7 +1236,7 @@ export class WsTransport {
 				const wireEntries = toChangelogWireEntries(batch);
 
 				const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
-				for (const frame of frames) {
+				for (const { frame, lastHlc, entryCount } of frames) {
 					if (!peer.sendFrame(frame)) {
 						this.config.logger?.warn("WsTransport drain backpressured", {
 							peerSiteId,
@@ -1237,17 +1247,17 @@ export class WsTransport {
 						this.changelogResendNeeded.add(peerSiteId);
 						break;
 					}
-				}
-				if (!backpressured) {
-					const highestHlc = batch[batch.length - 1].hlc;
-					cursorHlc = highestHlc;
-					totalEntries += batch.length;
+					// Advance last_sent per accepted frame so a multi-frame batch that
+					// hits backpressure on a later frame never livelocks re-sending
+					// frame 0 from the same cursor on every resume.
+					cursorHlc = lastHlc;
+					totalEntries += entryCount;
 					updatePeerCursor(this.config.db, peerSiteId, {
-						last_sent: highestHlc,
+						last_sent: lastHlc,
 					});
-					if (rawRows.length < batchSize) {
-						break;
-					}
+				}
+				if (!backpressured && rawRows.length < batchSize) {
+					break;
 				}
 			}
 

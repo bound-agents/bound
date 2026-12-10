@@ -184,6 +184,18 @@ describe("createWsHandlers — server sendFrame result handling", () => {
 		expect(closed).toEqual([{ code: 1011 }]);
 	});
 
+	it("sendFrame treats result 0 on an OPEN socket as backpressure rather than closing (1011)", () => {
+		const { handlers, capturedSendFrames } = makeHandlers();
+		const { ws, data, closed } = makeFakeWs(0);
+		ws.readyState = 1; // WebSocket.OPEN
+		ws.getBufferedAmount = () => 2 * 1024 * 1024;
+		handlers.websocket.open(ws);
+		const sendFrame = capturedSendFrames[0];
+		expect(sendFrame(new Uint8Array([WsMessageType.CHANGELOG_PUSH]))).toBe(false);
+		expect(closed).toEqual([]);
+		expect(data.sendState).toBe("pressured");
+	});
+
 	it("sendFrame short-circuits to false while sendState is already pressured", () => {
 		const { handlers, capturedSendFrames } = makeHandlers();
 		const { ws, data } = makeFakeWs(1);

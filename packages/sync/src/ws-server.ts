@@ -215,6 +215,16 @@ export function createWsHandlers(config: WsServerConfig): {
 			sendRetryTimers.delete(ws);
 			// A replaced or closed connection must not resume on the stale socket.
 			if (connectionManager.get(ws.data.siteId) !== ws) return;
+			// Do not flip sendState back to "ready" while Bun's write buffer is
+			// still at/over backpressureLimit: calling ws.send() in that state
+			// returns 0 (dropped), not -1. Stay pressured and re-check later.
+			if (
+				typeof ws.getBufferedAmount === "function" &&
+				ws.getBufferedAmount() >= backpressureLimit
+			) {
+				scheduleSendRetry(ws);
+				return;
+			}
 			resumeWrites(ws);
 		}, sendRetryMs);
 		(timer as { unref?: () => void }).unref?.();
@@ -327,7 +337,27 @@ export function createWsHandlers(config: WsServerConfig): {
 						scheduleSendRetry(ws);
 						return true;
 					}
-					// result === 0: socket closed
+					// result === 0: in Bun, ServerWebSocket.send() returns 0 both when
+					// the socket is closed AND when the frame was dropped because
+					// bufferedAmount >= backpressureLimit. Distinguish them via
+					// readyState (1 = OPEN) so a slow WAN link does not trigger a 1011
+					// close-and-reconnect storm.
+					if (ws.readyState === 1) {
+						const now = Date.now();
+						const lastWarningAt = sendFailureWarnings.get(ws.data.siteId) ?? 0;
+						if (now - lastWarningAt >= SEND_FAILURE_WARNING_INTERVAL_MS) {
+							sendFailureWarnings.set(ws.data.siteId, now);
+							logger?.warn("WS send dropped under backpressure (returned 0 while open)", {
+								siteId: ws.data.siteId,
+								frameSize: frame.length,
+								bufferedAmount: ws.getBufferedAmount?.(),
+								backpressureLimit,
+							});
+						}
+						ws.data.sendState = "pressured";
+						scheduleSendRetry(ws);
+						return false;
+					}
 					logger?.warn("WS send returned 0 (socket closed)", {
 						siteId: ws.data.siteId,
 						frameSize: frame.length,
@@ -601,6 +631,8 @@ type ServerWebSocket<T = unknown> = {
 	send(data: string | Uint8Array, binary?: boolean): number;
 	close(code?: number, reason?: string): void;
 	ping(data?: string | Uint8Array): number;
+	getBufferedAmount?(): number;
+	readyState?: number;
 	data: T;
 };
 
