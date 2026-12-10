@@ -445,18 +445,65 @@ function restyleRanges(
 	return out;
 }
 
-const EXPANSION_RE = /\$(?:\{[^}\n]*\}|\([^)\n]*\)|[A-Za-z_]\w*|[0-9@#?$!*-])/g;
+function stopFinder(line: string, close: string) {
+	let from = -1;
+	let found = -1;
+	return (s: number): number => {
+		if (from !== -1 && s >= from && (found === -1 || found >= s)) return found;
+		from = s;
+		found = -1;
+		for (let k = s; k < line.length; k++) {
+			if (line[k] === close || line[k] === "\n") {
+				found = k;
+				break;
+			}
+		}
+		return found;
+	};
+}
+
+const isBashIdentStart = (c: number) =>
+	(c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isBashWordCode = (c: number) => isBashIdentStart(c) || (c >= 48 && c <= 57);
+const BASH_SPECIAL_VARS = "0123456789@#?$!*-";
+
+function* bashExpansions(line: string): Generator<{ index: number; text: string }> {
+	const brace = stopFinder(line, "}");
+	const paren = stopFinder(line, ")");
+	let i = line.indexOf("$");
+	while (i !== -1) {
+		const c = line[i + 1];
+		let end = -1;
+		if (c === "{") {
+			const s = brace(i + 2);
+			if (s !== -1 && line[s] === "}") end = s + 1;
+		} else if (c === "(") {
+			const s = paren(i + 2);
+			if (s !== -1 && line[s] === ")") end = s + 1;
+		} else if (c !== undefined && isBashIdentStart(c.charCodeAt(0))) {
+			end = i + 2;
+			while (end < line.length && isBashWordCode(line.charCodeAt(end))) end++;
+		} else if (c !== undefined && BASH_SPECIAL_VARS.includes(c)) {
+			end = i + 2;
+		}
+		if (end === -1) {
+			i = line.indexOf("$", i + 1);
+			continue;
+		}
+		yield { index: i, text: line.slice(i, end) };
+		i = line.indexOf("$", end);
+	}
+}
 
 function bodyLineTokens(line: string, span: HeredocSpan, styles: HeredocStyles): ThemedToken[] {
 	if (line === "") return [];
 	if (span.quoted) return [{ ...styles.body, content: line, offset: 0 }];
 	const out: ThemedToken[] = [];
 	let last = 0;
-	for (const match of line.matchAll(EXPANSION_RE)) {
-		const at = match.index ?? 0;
+	for (const { index: at, text } of bashExpansions(line)) {
 		if (at > last) out.push({ ...styles.body, content: line.slice(last, at), offset: 0 });
-		out.push({ ...styles.variable, content: match[0], offset: 0 });
-		last = at + match[0].length;
+		out.push({ ...styles.variable, content: text, offset: 0 });
+		last = at + text.length;
 	}
 	if (last < line.length) out.push({ ...styles.body, content: line.slice(last), offset: 0 });
 	return out;
