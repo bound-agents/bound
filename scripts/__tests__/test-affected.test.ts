@@ -311,7 +311,6 @@ describe("test-affected: buildTestExecutionPlan", () => {
 					dirs: ["packages/core", "scripts"],
 					args: [
 						"bun",
-						"--no-orphans",
 						"test",
 						"./packages/core",
 						"./scripts",
@@ -357,7 +356,6 @@ describe("test-affected: buildTestExecutionPlan", () => {
 					dirs,
 					args: [
 						"bun",
-						"--no-orphans",
 						"test",
 						"./packages/agent",
 						"./packages/core",
@@ -406,15 +404,7 @@ describe("test-affected: buildTestExecutionPlan", () => {
 				},
 				{
 					dirs: ["packages/core"],
-					args: [
-						"bun",
-						"--no-orphans",
-						"test",
-						"./packages/core",
-						"--parallel=2",
-						"--timeout=15000",
-						...ignore,
-					],
+					args: ["bun", "test", "./packages/core", "--parallel=2", "--timeout=15000", ...ignore],
 				},
 			]);
 		});

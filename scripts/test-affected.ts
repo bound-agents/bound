@@ -229,18 +229,25 @@ export function buildTestExecutionPlan(
 	const timeout = gateTimeoutArg(platform);
 	const parallelArg = `--parallel=${GATE_PARALLEL_WORKERS}`;
 	const base = ["bun", "--no-orphans", "test"];
+	// Bun 1.4.5 deadlocks when `--no-orphans` and `--parallel` are combined on
+	// the same `bun test` process; the outer `bun --no-orphans run
+	// scripts/test-affected.ts` already reaps child test processes on exit.
+	const parallelBase = ["bun", "test"];
 
 	if (options.isFull) {
-		return testableDirs.map((dir) => ({
-			dirs: [dir],
-			args: [
-				...base,
-				toTestPathArg(dir),
-				...(isParallelSafeDir(dir, platform) ? [parallelArg] : []),
-				timeout,
-				...gateIgnoreArgs(),
-			],
-		}));
+		return testableDirs.map((dir) => {
+			const parallel = isParallelSafeDir(dir, platform);
+			return {
+				dirs: [dir],
+				args: [
+					...(parallel ? parallelBase : base),
+					toTestPathArg(dir),
+					...(parallel ? [parallelArg] : []),
+					timeout,
+					...gateIgnoreArgs(),
+				],
+			};
+		});
 	}
 
 	const parallelDirs = testableDirs.filter((d) => isParallelSafeDir(d, platform));
@@ -250,7 +257,7 @@ export function buildTestExecutionPlan(
 		plan.push({
 			dirs: parallelDirs,
 			args: [
-				...base,
+				...parallelBase,
 				...parallelDirs.map(toTestPathArg),
 				parallelArg,
 				timeout,
