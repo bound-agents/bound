@@ -9,7 +9,9 @@ import {
 	emptyVaultKeyRing,
 	findCredentialById,
 	getClusterRemoteMcpServer,
+	isMcpServerDisabled,
 	mintVaultKey,
+	setMcpServerEnabled,
 	VaultKeyRingManager,
 } from "@bound/core";
 import type { Logger } from "@bound/shared";
@@ -201,6 +203,22 @@ describe("/api/mcp/remote routes (#492)", () => {
 		expect(getClusterRemoteMcpServer(db, "sentry")).toBeNull();
 		expect(findCredentialById(db, "mcp:sentry:headers")?.deleted).toBe(1);
 		expect((await request("/remote/sentry", "DELETE")).status).toBe(404);
+	});
+
+	it("rejects reserved built-in names at registration (#563)", async () => {
+		const res = await request("/remote/bound-documents", "PUT", { url: "https://x.test/mcp" });
+		expect(res.status).toBe(400);
+		const body = (await res.json()) as { error: string; detail: string };
+		expect(body.error).toBe("reserved_name");
+		expect(body.detail).toContain("reserved for a built-in MCP server");
+		expect(getClusterRemoteMcpServer(db, "bound-documents")).toBeNull();
+	});
+
+	it("prunes the removed server's on/off toggle (#557)", async () => {
+		await request("/remote/sentry", "PUT", { url: "https://mcp.sentry.dev/mcp" });
+		setMcpServerEnabled(db, "sentry", false, SITE);
+		expect((await request("/remote/sentry", "DELETE")).status).toBe(200);
+		expect(isMcpServerDisabled(db, "sentry")).toBe(false);
 	});
 
 	it("GET /servers includes unconnected cluster servers and annotates source", async () => {

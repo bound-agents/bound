@@ -33,6 +33,7 @@
 	import { fmtHhmm, formatRelativeTime } from "../lib/format-time";
 	import type { McpAppHost } from "../lib/mcp-app-host";
 	import {
+		coalesceDocumentViewers,
 		instancesForThread,
 		type McpAppInstanceMap,
 		mcpAppHost,
@@ -221,7 +222,10 @@
 	const unsubscribeApps = mcpAppInstances.subscribe((map) => {
 		appInstanceMap = map;
 	});
-	const threadAppInstances = $derived(instancesForThread(appInstanceMap, threadId));
+	// A later show_document for an open document viewer retargets that panel (#554).
+	const threadAppInstances = $derived(
+		coalesceDocumentViewers(instancesForThread(appInstanceMap, threadId)),
+	);
 
 	// Reload + live render trigger: the in-memory instance store is empty on a
 	// fresh page load, but the agent's UI-bearing tool_call rows survive in the

@@ -8,6 +8,22 @@ import {
 } from "../cluster-mcp";
 
 describe("cluster remote MCP schemas (#492)", () => {
+	it("rejects reserved built-in names in stored and input values (#563)", () => {
+		const stored = clusterRemoteMcpServerSchema.safeParse({
+			name: "bound-documents",
+			transport: "http",
+			url: "https://x.test/mcp",
+		});
+		expect(stored.success).toBe(false);
+		expect(stored.error?.issues[0]?.message).toContain("reserved for a built-in MCP server");
+		expect(
+			clusterRemoteMcpServerInputSchema.safeParse({
+				name: "bound-documents",
+				url: "https://x.test/mcp",
+			}).success,
+		).toBe(false);
+	});
+
 	it("accepts a stored value carrying credential ids only", () => {
 		const parsed = clusterRemoteMcpServerSchema.safeParse({
 			name: "sentry",

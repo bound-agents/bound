@@ -1563,6 +1563,14 @@ describe("Config schemas", () => {
 	});
 
 	describe("mcpSchema", () => {
+		it("rejects reserved built-in server names with a clear message (#563)", () => {
+			const result = mcpSchema.safeParse({
+				servers: [{ name: "bound-documents", command: "node", transport: "stdio" }],
+			});
+			expect(result.success).toBe(false);
+			expect(result.error?.issues[0]?.message).toContain("reserved for a built-in MCP server");
+		});
+
 		it("validates correct mcp config", () => {
 			const config = {
 				servers: [

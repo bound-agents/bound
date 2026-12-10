@@ -7,10 +7,13 @@ import {
 import {
 	buildDocumentView,
 	createDocumentsMcpServer,
+	DEFAULT_PAGE_LINES,
 	type DocumentSource,
 	type DocumentViewPayload,
 	MAX_DOCUMENT_CHARS,
+	MAX_PAGE_CHARS,
 	MCP_APP_HTML_MIME_TYPE,
+	READ_DOCUMENT_PAGE_TOOL,
 } from "../builtin-mcp/documents-server";
 import { MCPClient } from "../mcp-client";
 
@@ -103,6 +106,70 @@ describe("buildDocumentView (#167a)", () => {
 	});
 });
 
+describe("buildDocumentView paging (#555)", () => {
+	const LONG = Array.from({ length: 3000 }, (_, i) => `line ${i + 1}`).join("\n");
+	const vfs = source({ "/long.txt": LONG });
+
+	it("opens the first page of a long document", async () => {
+		const view = await buildDocumentView(vfs, { path: "/long.txt" });
+		expect(view.ok).toBe(true);
+		if (!view.ok) return;
+		expect(view.payload.lineCount).toBe(3000);
+		expect(view.payload.window).toEqual({
+			startLine: 1,
+			endLine: DEFAULT_PAGE_LINES,
+			limit: DEFAULT_PAGE_LINES,
+		});
+		expect(view.payload.lines).toHaveLength(DEFAULT_PAGE_LINES);
+		expect(view.payload.lines[0]?.line).toBe(1);
+		expect(view.summary).toContain(`lines 1-${DEFAULT_PAGE_LINES}`);
+	});
+
+	it("honors offset and limit with true line numbers", async () => {
+		const view = await buildDocumentView(vfs, { path: "/long.txt", offset: 2990, limit: 50 });
+		expect(view.ok && view.payload.window).toEqual({ startLine: 2990, endLine: 3000, limit: 50 });
+		expect(view.ok && view.payload.lines.map((l) => l.text)[0]).toBe("line 2990");
+	});
+
+	it("opens the page around the focus when no offset is given", async () => {
+		const view = await buildDocumentView(vfs, {
+			path: "/long.txt",
+			start: anchor(LONG, 2000),
+			limit: 100,
+		});
+		expect(view.ok).toBe(true);
+		if (!view.ok) return;
+		expect(view.payload.focus).toEqual({ startLine: 2000, endLine: 2000 });
+		expect(view.payload.window).toEqual({ startLine: 1975, endLine: 2074, limit: 100 });
+		expect(view.payload.lines.some((l) => l.line === 2000)).toBe(true);
+	});
+
+	it("stops a page at the character budget but keeps at least one line", async () => {
+		const wide = "y".repeat(MAX_PAGE_CHARS / 2 + 1);
+		const view = await buildDocumentView(source({ "/wide.txt": `${wide}\n${wide}\n${wide}` }), {
+			path: "/wide.txt",
+		});
+		expect(view.ok && view.payload.window).toEqual({
+			startLine: 1,
+			endLine: 1,
+			limit: DEFAULT_PAGE_LINES,
+		});
+	});
+
+	it("pages documents past the old 2 MiB refusal", async () => {
+		const huge = `${"z".repeat(1024)}\n`.repeat(3 * 1024);
+		const view = await buildDocumentView(source({ "/huge.txt": huge }), {
+			path: "/huge.txt",
+			offset: 3000,
+		});
+		expect(view.ok).toBe(true);
+		if (!view.ok) return;
+		expect(view.payload.lineCount).toBe(3072);
+		expect(view.payload.window.startLine).toBe(3000);
+		expect(view.payload.window.endLine).toBe(3072);
+	});
+});
+
 describe("built-in documents server over the in-process transport (#167a)", () => {
 	function connect(files: Record<string, string>): MCPClient {
 		return new MCPClient(
@@ -132,17 +199,30 @@ describe("built-in documents server over the in-process transport (#167a)", () =
 		}
 	});
 
-	it("returns the viewer payload as structuredContent", async () => {
+	it("keeps document text out of show_document and serves pages to the app", async () => {
 		const client = connect({ "/home/user/doc.md": DOC });
 		await client.connect();
 		try {
-			const raw = (await client.callToolRaw("show_document", {
+			const shown = (await client.callToolRaw("show_document", {
+				path: "/home/user/doc.md",
+				start: anchor(DOC, 3),
+			})) as { structuredContent?: Partial<DocumentViewPayload>; isError?: boolean };
+			expect(shown.isError).toBeFalsy();
+			expect(shown.structuredContent?.focus).toEqual({ startLine: 3, endLine: 3 });
+			expect(shown.structuredContent?.lines).toBeUndefined();
+
+			const tools = await client.listTools();
+			const pageTool = tools.find((t) => t.name === READ_DOCUMENT_PAGE_TOOL);
+			expect((pageTool?._meta as { ui?: { visibility?: string[] } })?.ui?.visibility).toEqual([
+				"app",
+			]);
+			const page = (await client.callToolRaw(READ_DOCUMENT_PAGE_TOOL, {
 				path: "/home/user/doc.md",
 				start: anchor(DOC, 3),
 			})) as { structuredContent?: DocumentViewPayload; isError?: boolean };
-			expect(raw.isError).toBeFalsy();
-			expect(raw.structuredContent?.focus).toEqual({ startLine: 3, endLine: 3 });
-			expect(raw.structuredContent?.lines).toHaveLength(5);
+			expect(page.isError).toBeFalsy();
+			expect(page.structuredContent?.focus).toEqual({ startLine: 3, endLine: 3 });
+			expect(page.structuredContent?.lines).toHaveLength(5);
 		} finally {
 			await client.disconnect();
 		}

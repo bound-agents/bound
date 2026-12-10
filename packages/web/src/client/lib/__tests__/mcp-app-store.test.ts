@@ -3,6 +3,7 @@ import type { CallToolResult } from "@modelcontextprotocol/server";
 import { get } from "svelte/store";
 import { McpAppHost } from "../mcp-app-host";
 import {
+	coalesceDocumentViewers,
 	instancesForThread,
 	type McpAppInstance,
 	type McpAppInstanceMap,
@@ -52,6 +53,42 @@ describe("mcp-app-store reducers", () => {
 		].reduce<McpAppInstanceMap>((acc, i) => upsertInstance(acc, i), {});
 		const result = instancesForThread(map, "t1");
 		expect(result.map((i) => i.callId)).toEqual(["c3", "c1"]);
+	});
+});
+
+describe("coalesceDocumentViewers (#554)", () => {
+	const viewer = (callId: string, path: string, start?: string) =>
+		fakeInstance({
+			callId,
+			serverName: "bound-documents",
+			input: { path, ...(start && { start }) },
+			resultPromise: Promise.resolve({
+				content: [{ type: "text", text: callId }],
+			} as CallToolResult),
+		});
+
+	it("folds a later call for the same path into the open viewer", async () => {
+		const other = fakeInstance({ callId: "x" });
+		const out = coalesceDocumentViewers([
+			viewer("v1", "/a.md"),
+			other,
+			viewer("v2", "/b.md"),
+			viewer("v3", "/a.md", "7:abcd"),
+		]);
+		expect(out.map((i) => i.callId)).toEqual(["v1", "x", "v2"]);
+		const open = out[0];
+		expect(open?.revision).toBe("v3");
+		expect(open?.input).toEqual({ path: "/a.md", start: "7:abcd" });
+		const result = await open?.resultPromise;
+		expect((result?.content[0] as { text: string }).text).toBe("v3");
+		expect(out[1]).toBe(other);
+		expect(out[2]?.revision).toBeUndefined();
+	});
+
+	it("leaves non-viewer instances and pathless viewers alone", () => {
+		const a = fakeInstance({ callId: "a" });
+		const b = fakeInstance({ callId: "b", serverName: "bound-documents" });
+		expect(coalesceDocumentViewers([a, b])).toEqual([a, b]);
 	});
 });
 

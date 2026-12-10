@@ -105,7 +105,7 @@ function keywordAt(text: string, start = 0): string | null {
 const IF_COMPARISON = new Set(["equ", "neq", "lss", "leq", "gtr", "geq"]);
 
 /** `%NAME%` or `%NAME:modifier%`, kept opaque inside a word. */
-const PERCENT_VARIABLE = /%[A-Za-z_][\w#$@.\-]*(?::[^%]*)?%/y;
+const PERCENT_VARIABLE = /%[A-Za-z_][\w#$@.-]*(?::[^%]*)?%/y;
 
 class CmdSyntaxError extends Error {}
 

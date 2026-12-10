@@ -2,8 +2,10 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "../../schema";
 import {
+	clearMcpServerToggle,
 	isMcpServerDisabled,
 	listMcpDisabledServers,
+	pruneMcpServerToggles,
 	setMcpServerEnabled,
 } from "../mcp-server-toggles";
 
@@ -62,5 +64,21 @@ describe("MCP server toggles (#167)", () => {
 			"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('mcp.disabled_tools:x', '[\"t\"]', '2026-01-01T00:00:00Z', 0)",
 		);
 		expect([...listMcpDisabledServers(db)].sort()).toEqual(["a", "b_c"]);
+	});
+
+	it("clears an orphaned toggle through the outbox (#557)", () => {
+		setMcpServerEnabled(db, "gone", false, SITE);
+		expect(clearMcpServerToggle(db, "gone", SITE)).toBe(true);
+		expect(isMcpServerDisabled(db, "gone")).toBe(false);
+		expect(changeLogCount("mcp.disabled_server:gone")).toBe(2);
+		expect(clearMcpServerToggle(db, "gone", SITE)).toBe(false);
+		expect(changeLogCount("mcp.disabled_server:gone")).toBe(2);
+	});
+
+	it("prunes toggles for servers no source declares (#557)", () => {
+		setMcpServerEnabled(db, "kept", false, SITE);
+		setMcpServerEnabled(db, "orphan", false, SITE);
+		expect(pruneMcpServerToggles(db, new Set(["kept"]), SITE)).toEqual(["orphan"]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["kept"]);
 	});
 });

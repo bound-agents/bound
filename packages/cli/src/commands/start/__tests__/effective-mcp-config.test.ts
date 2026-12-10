@@ -5,6 +5,7 @@ import {
 	type AppContext,
 	applySchema,
 	deleteClusterRemoteMcpServer,
+	listMcpDisabledServers,
 	setChangelogEventBus,
 	setMcpServerEnabled,
 	upsertClusterRemoteMcpServer,
@@ -20,6 +21,8 @@ import {
 	createSerializedReloadQueue,
 	type EffectiveMcpCredentialReader,
 	findParkedClusterOAuthServers,
+	localMcpServerNames,
+	pruneRemovedLocalMcpServerToggles,
 	resolveEffectiveMcpConfig as resolveWithBuiltins,
 	subscribeMcpConfigSources,
 } from "../effective-mcp-config";
@@ -554,5 +557,38 @@ describe("resolveEffectiveMcpConfig built-ins and server toggles (#167)", () => 
 		expect(resolveWithBuiltins(ctx([local]), reader({})).servers.map((s) => s.name)).toEqual([
 			BUILTIN_DOCUMENTS_SERVER_NAME,
 		]);
+	});
+});
+
+describe("pruneRemovedLocalMcpServerToggles (#557)", () => {
+	const withSite = (local: McpConfig["servers"] | null) => ({ ...ctx(local), siteId: SITE });
+
+	it("tombstones the toggle of a server dropped from mcp.json", () => {
+		setMcpServerEnabled(db, "pdf", false, SITE);
+		setMcpServerEnabled(db, "kept", false, SITE);
+		const previous = localMcpServerNames(
+			ctx([
+				{ name: "pdf", transport: "stdio", command: "pdf-mcp" },
+				{ name: "kept", transport: "stdio", command: "k" },
+			]),
+		);
+		const pruned = pruneRemovedLocalMcpServerToggles(
+			withSite([{ name: "kept", transport: "stdio", command: "k" }]),
+			previous,
+		);
+		expect(pruned).toEqual(["pdf"]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["kept"]);
+	});
+
+	it("keeps the toggle while a cluster registration still declares the name", () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "pdf", transport: "http", url: "https://p.test" },
+			SITE,
+		);
+		setMcpServerEnabled(db, "pdf", false, SITE);
+		const pruned = pruneRemovedLocalMcpServerToggles(withSite(null), new Set(["pdf"]));
+		expect(pruned).toEqual([]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["pdf"]);
 	});
 });

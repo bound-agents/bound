@@ -15,11 +15,11 @@
 
 import {
 	BUILTIN_DOCUMENTS_SERVER_NAME,
+	computeLineHash,
 	DOCUMENT_VIEWER_RESOURCE_URI,
 	formatWithHashes,
 	type HashlineLine,
 	resolveAnchorRange,
-	toHashlineLines,
 } from "@bound/shared";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -28,11 +28,26 @@ import { DOCUMENT_VIEWER_HTML } from "./document-viewer-html";
 /** MIME type the MCP Apps extension assigns to app HTML resources. */
 export const MCP_APP_HTML_MIME_TYPE = "text/html;profile=mcp-app";
 
-/** Largest document the viewer loads, in UTF-16 code units (~2 MiB of text). */
-export const MAX_DOCUMENT_CHARS = 2 * 1024 * 1024;
+/**
+ * Largest document the server opens, in UTF-16 code units (64 MiB). The viewer
+ * never receives a whole document: it loads one page at a time (#555).
+ */
+export const MAX_DOCUMENT_CHARS = 64 * 1024 * 1024;
+
+/** Lines per viewer page when the caller sets no `limit`. */
+export const DEFAULT_PAGE_LINES = 500;
+
+/** Largest `limit` a page request accepts. */
+export const MAX_PAGE_LINES = 2000;
+
+/** Text budget of one page, in UTF-16 code units; a page always holds at least one line. */
+export const MAX_PAGE_CHARS = 128 * 1024;
 
 /** Lines of the focused range echoed back to the model in hashline form. */
 const MAX_EXCERPT_LINES = 40;
+
+/** App-only tool the viewer calls to load (and page through) a document. */
+export const READ_DOCUMENT_PAGE_TOOL = "read_document_page";
 
 /** Read access to the agent VFS; `null` until the sandbox VFS is ready. */
 export interface DocumentSource {
@@ -45,13 +60,30 @@ interface DocumentRange {
 	endLine: number;
 }
 
-/** `structuredContent` of a `show_document` result, consumed by the viewer. */
+/** The page of lines a payload carries. */
+export interface DocumentWindow extends DocumentRange {
+	/** Page size the window was cut with (the next page starts at `endLine + 1`). */
+	limit: number;
+}
+
+/** Viewer payload (`structuredContent` of `read_document_page`): one page of a document. */
 export interface DocumentViewPayload {
 	path: string;
 	lineCount: number;
+	window: DocumentWindow;
 	lines: HashlineLine[];
 	focus: DocumentRange | null;
 	highlights: DocumentRange[];
+}
+
+/** Arguments both tools accept. */
+export interface DocumentViewArgs {
+	path: string;
+	start?: string;
+	end?: string;
+	highlights?: Array<{ start: string; end?: string }>;
+	offset?: number;
+	limit?: number;
 }
 
 const anchorSchema = z
@@ -62,6 +94,26 @@ const anchorSchema = z
 const rangeSchema = z.object({
 	start: anchorSchema,
 	end: anchorSchema.optional().describe("Last line of the range; defaults to start"),
+});
+
+const documentArgsSchema = z.object({
+	path: z.string().min(1).describe("Absolute VFS path, e.g. /home/user/notes.md"),
+	start: anchorSchema.optional().describe("First line to scroll to"),
+	end: anchorSchema.optional().describe("Last line of the focused range"),
+	highlights: z.array(rangeSchema).max(64).optional().describe("Ranges to highlight"),
+	offset: z
+		.number()
+		.int()
+		.min(1)
+		.optional()
+		.describe("First line of the page to show; defaults to the page around the focus"),
+	limit: z
+		.number()
+		.int()
+		.min(1)
+		.max(MAX_PAGE_LINES)
+		.optional()
+		.describe(`Lines per page (default ${DEFAULT_PAGE_LINES})`),
 });
 
 function textResult(text: string, isError = false) {
@@ -75,18 +127,50 @@ function normalizePath(path: string): string | null {
 	return trimmed;
 }
 
+/** Same line split as the hashline helpers: a trailing newline adds no line. */
+function splitLines(content: string): string[] {
+	if (content === "") return [];
+	const body = content.endsWith("\n") ? content.slice(0, -1) : content;
+	return body.split("\n");
+}
+
 /**
- * Build the `show_document` result: the payload the viewer renders plus a
- * compact model-facing summary with the focused lines in hashline form.
+ * Cut the page to show: an explicit `offset` wins; otherwise the page opens a
+ * quarter-page above the focus so it lands in view; otherwise line 1. The page
+ * stops early once its text passes {@link MAX_PAGE_CHARS}.
+ */
+function cutWindow(
+	lines: readonly string[],
+	focus: DocumentRange | null,
+	offset: number | undefined,
+	limit: number,
+): DocumentWindow {
+	const lineCount = lines.length;
+	if (lineCount === 0) return { startLine: 1, endLine: 0, limit };
+	let startLine: number;
+	if (offset !== undefined) startLine = offset;
+	else if (focus) startLine = focus.startLine - Math.floor(limit / 4);
+	else startLine = 1;
+	startLine = Math.min(Math.max(1, startLine), lineCount);
+	const last = Math.min(lineCount, startLine + limit - 1);
+	let endLine = startLine;
+	let chars = lines[startLine - 1]?.length ?? 0;
+	while (endLine < last) {
+		const next = lines[endLine]?.length ?? 0;
+		if (chars + next > MAX_PAGE_CHARS) break;
+		chars += next;
+		endLine++;
+	}
+	return { startLine, endLine, limit };
+}
+
+/**
+ * Build one page of a document: the payload the viewer renders plus a compact
+ * model-facing summary with the focused lines in hashline form.
  */
 export async function buildDocumentView(
 	source: DocumentSource | null,
-	args: {
-		path: string;
-		start?: string;
-		end?: string;
-		highlights?: Array<{ start: string; end?: string }>;
-	},
+	args: DocumentViewArgs,
 ): Promise<
 	{ ok: true; payload: DocumentViewPayload; summary: string } | { ok: false; error: string }
 > {
@@ -107,7 +191,7 @@ export async function buildDocumentView(
 	if (content.length > MAX_DOCUMENT_CHARS) {
 		return {
 			ok: false,
-			error: `${path} is ${content.length} characters; the viewer loads at most ${MAX_DOCUMENT_CHARS}.`,
+			error: `${path} is ${content.length} characters; the viewer opens at most ${MAX_DOCUMENT_CHARS}.`,
 		};
 	}
 
@@ -129,10 +213,27 @@ export async function buildDocumentView(
 	// Scrolling follows the explicit focus, else the first highlight.
 	if (!focus && highlights.length > 0) focus = { ...highlights[0] };
 
-	const lines = toHashlineLines(content);
-	const payload: DocumentViewPayload = { path, lineCount: lines.length, lines, focus, highlights };
+	const all = splitLines(content);
+	const limit = Math.min(Math.max(1, args.limit ?? DEFAULT_PAGE_LINES), MAX_PAGE_LINES);
+	const window = cutWindow(all, focus, args.offset, limit);
+	const lines: HashlineLine[] = [];
+	for (let n = window.startLine; n <= window.endLine; n++) {
+		const text = all[n - 1] ?? "";
+		lines.push({ line: n, hash: computeLineHash(text), text });
+	}
+	const payload: DocumentViewPayload = {
+		path,
+		lineCount: all.length,
+		window,
+		lines,
+		focus,
+		highlights,
+	};
 
-	const parts = [`Showing ${path} (${lines.length} lines) in the document viewer.`];
+	const parts = [`Showing ${path} (${all.length} lines) in the document viewer.`];
+	if (all.length > 0 && (window.startLine > 1 || window.endLine < all.length)) {
+		parts.push(`The viewer page holds lines ${window.startLine}-${window.endLine}.`);
+	}
 	if (focus) parts.push(`Scrolled to lines ${focus.startLine}-${focus.endLine}.`);
 	if (highlights.length > 0) {
 		parts.push(`Highlighted ${highlights.map((h) => `${h.startLine}-${h.endLine}`).join(", ")}.`);
@@ -154,7 +255,8 @@ export function createDocumentsMcpServer(deps: {
 		{
 			instructions:
 				"Built-in document viewer. `show_document` opens a VFS file in the user's web UI and " +
-				"scrolls to / highlights line ranges addressed by hashline LINE:HASH anchors from a VFS read.",
+				"scrolls to / highlights line ranges addressed by hashline LINE:HASH anchors from a VFS read. " +
+				"A later call for the same path updates the viewer already open in the thread.",
 		},
 	);
 
@@ -185,21 +287,49 @@ export function createDocumentsMcpServer(deps: {
 				"Open a file from the agent VFS in the web UI document viewer. Optionally scroll to a " +
 				"line range (`start`/`end`) and highlight ranges (`highlights`), each addressed by " +
 				'hashline anchors ("LINE:HASH") from an earlier VFS read. Anchors tolerate line drift ' +
-				"the same way edit anchors do. Host filesystem paths are not readable.",
-			inputSchema: z.object({
-				path: z.string().min(1).describe("Absolute VFS path, e.g. /home/user/notes.md"),
-				start: anchorSchema.optional().describe("First line to scroll to"),
-				end: anchorSchema.optional().describe("Last line of the focused range"),
-				highlights: z.array(rangeSchema).max(64).optional().describe("Ranges to highlight"),
-			}),
+				"the same way edit anchors do. Large documents open one page at a time " +
+				"(`offset`/`limit`); the user pages through the rest in the viewer. Calling it again " +
+				"for a path already open in the thread moves that viewer's scroll and highlights in " +
+				"place. Host filesystem paths are not readable.",
+			inputSchema: documentArgsSchema,
 			annotations: { readOnlyHint: true, openWorldHint: false },
 			_meta: { ui: { resourceUri: DOCUMENT_VIEWER_RESOURCE_URI } },
 		},
 		async (args) => {
 			const view = await buildDocumentView(deps.getSource(), args);
 			if (!view.ok) return textResult(view.error, true);
+			// The model gets the summary only; the viewer loads its page lines through
+			// the app-only `read_document_page`, so no document text lands in the
+			// persisted tool result.
+			const { lines: _lines, ...located } = view.payload;
 			return {
 				content: [{ type: "text" as const, text: view.summary }],
+				structuredContent: located as unknown as Record<string, unknown>,
+			};
+		},
+	);
+
+	server.registerTool(
+		READ_DOCUMENT_PAGE_TOOL,
+		{
+			title: "Read document page",
+			description:
+				"Document viewer data feed: one page of a VFS document with hashline anchors, plus " +
+				"resolved focus and highlight ranges. Called by the viewer app, not the model.",
+			inputSchema: documentArgsSchema,
+			annotations: { readOnlyHint: true, openWorldHint: false },
+			_meta: { ui: { resourceUri: DOCUMENT_VIEWER_RESOURCE_URI, visibility: ["app"] } },
+		},
+		async (args) => {
+			const view = await buildDocumentView(deps.getSource(), args);
+			if (!view.ok) return textResult(view.error, true);
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: `${view.payload.path} lines ${view.payload.window.startLine}-${view.payload.window.endLine} of ${view.payload.lineCount}`,
+					},
+				],
 				structuredContent: view.payload as unknown as Record<string, unknown>,
 			};
 		},

@@ -18,6 +18,15 @@ export function isBuiltinMcpServerName(name: string): boolean {
 	return BUILTIN_MCP_SERVER_NAMES.includes(name);
 }
 
+/**
+ * Error text every registration route (config schema, cluster HTTP API,
+ * `bms-mcp install`) returns when an operator or agent tries to define a server
+ * under a reserved built-in name (#563).
+ */
+export function reservedMcpServerNameMessage(name: string): string {
+	return `"${name}" is reserved for a built-in MCP server; choose a different name`;
+}
+
 /** UI resource the document viewer tools bind to (`_meta.ui.resourceUri`). */
 export const DOCUMENT_VIEWER_RESOURCE_URI = "ui://bound-documents/viewer.html";
 

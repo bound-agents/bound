@@ -1,6 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, getClusterBmsMcpServer, upsertClusterBmsMcpServer } from "@bound/core";
+import {
+	applySchema,
+	getClusterBmsMcpServer,
+	isMcpServerDisabled,
+	setMcpServerEnabled,
+	upsertClusterBmsMcpServer,
+} from "@bound/core";
 import { Hono } from "hono";
 import { createMcpRoutes } from "../mcp";
 
@@ -88,6 +94,14 @@ describe("/api/mcp/bms (#467)", () => {
 		expect(getClusterBmsMcpServer(db, "files")).toBeNull();
 		expect((await app.request("/api/mcp/bms/files", { method: "DELETE" })).status).toBe(404);
 		expect((await app.request("/api/mcp/bms/bad%20name", { method: "DELETE" })).status).toBe(400);
+	});
+
+	it("prunes the removed server's on/off toggle (#557)", async () => {
+		upsertClusterBmsMcpServer(db, { name: "files", transport: "bms", command: "node" }, SITE);
+		setMcpServerEnabled(db, "files", false, SITE);
+		const res = await mount().request("/api/mcp/bms/files", { method: "DELETE" });
+		expect(res.status).toBe(200);
+		expect(isMcpServerDisabled(db, "files")).toBe(false);
 	});
 
 	it("tags BMS servers with source bms in /servers, before any host connects", async () => {

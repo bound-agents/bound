@@ -51,6 +51,8 @@ import { type DrainOutcome, type DrainSources, drainNode, resolveDrainTimeoutMs 
 import {
 	createSerializedReloadQueue,
 	findParkedClusterOAuthServers,
+	localMcpServerNames,
+	pruneRemovedLocalMcpServerToggles,
 	resolveEffectiveMcpConfig,
 	subscribeMcpConfigSources,
 } from "./effective-mcp-config.js";
@@ -259,6 +261,7 @@ async function bootNode(
 		});
 	};
 	let currentMcpConfig: McpConfig = computeEffectiveMcpConfig();
+	let lastLocalMcpNames = localMcpServerNames(appContext);
 	let reloadMcpForReconnect: ((serverName: string) => Promise<void>) | null = null;
 	// Late-bound in Phase 7: reconciles external MCP Events servers (#517)
 	// after every reload or reconnect swaps the client map.
@@ -385,6 +388,9 @@ async function bootNode(
 	// the diff through one serialized queue, so overlapping triggers never race
 	// two reloads over the shared client map.
 	const applyEffectiveMcpConfig = async (): Promise<void> => {
+		// #557: a server dropped from local mcp.json leaves no orphaned toggle row.
+		pruneRemovedLocalMcpServerToggles(appContext, lastLocalMcpNames);
+		lastLocalMcpNames = localMcpServerNames(appContext);
 		const next = computeEffectiveMcpConfig();
 		if (JSON.stringify(next) !== JSON.stringify(currentMcpConfig)) {
 			await applyMcpConfigDiff(next);

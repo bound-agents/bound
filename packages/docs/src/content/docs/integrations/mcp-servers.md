@@ -292,8 +292,13 @@ from the agent's sandbox filesystem inline in the conversation, scrolls to a lin
 highlights ranges. Ranges use the same `LINE:HASH` anchors that the sandbox `read` tool prints,
 so the viewer still finds a line after earlier lines change. The viewer cannot open host files.
 
+Long documents open one page at a time. The viewer header shows which lines are on screen, and
+**Prev** and **Next** page through the rest. When the agent calls `show_document` again for a
+file that is already open in the thread, the open viewer moves to the new scroll and highlight
+targets instead of opening a second copy.
+
 The name `bound-documents` is reserved. A `mcp.json` entry, cluster registration, or `bms-mcp
-install` with that name is ignored or rejected, so the agent cannot replace the viewer.
+install` with that name is rejected with an error, so the agent cannot replace the viewer.
 
 ## Switch a server on or off
 
@@ -301,7 +306,8 @@ Every server in the MCP servers view has an on/off switch at the top of its deta
 includes `mcp.json`, cluster-registered, BMS-jailed, and built-in servers. Switching a server off
 applies to the whole cluster: each host disconnects it, and its tools and apps become unavailable
 to the agent. The server stays listed with an **off** badge, so you can switch it back on. The
-switch does not change any config file.
+switch does not change any config file. Removing a server from `mcp.json`, cluster registration,
+or `bms-mcp` also clears its switch, so a later server with the same name starts on.
 
 ## Related documentation
 

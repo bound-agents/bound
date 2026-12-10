@@ -9,7 +9,7 @@
  * The value carries no secrets: `env` is plain configuration.
  */
 import { z } from "zod";
-import { clusterRemoteMcpNameSchema } from "./cluster-mcp.js";
+import { clusterMcpRegistrationNameSchema } from "./cluster-mcp.js";
 import { mcpLogLevelSchema } from "./config-schemas.js";
 
 export const CLUSTER_BMS_MCP_KEY_PREFIX = "mcp.bms:";
@@ -46,7 +46,7 @@ const envNameSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 
 /** The stored `cluster_config['mcp.bms:<name>']` value. */
 export const clusterBmsMcpServerSchema = z.strictObject({
-	name: clusterRemoteMcpNameSchema,
+	name: clusterMcpRegistrationNameSchema,
 	transport: z.literal("bms"),
 	command: z.string().min(1),
 	args: z.array(z.string()).optional(),

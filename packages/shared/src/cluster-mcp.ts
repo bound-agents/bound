@@ -8,6 +8,7 @@
  * `cluster_config`.
  */
 import { z } from "zod";
+import { isBuiltinMcpServerName, reservedMcpServerNameMessage } from "./builtin-mcp.js";
 import { mcpLogLevelSchema } from "./config-schemas.js";
 
 export const CLUSTER_REMOTE_MCP_KEY_PREFIX = "mcp.remote:";
@@ -22,6 +23,17 @@ export const clusterRemoteMcpNameSchema = z
 	.min(1)
 	.max(MAX_CLUSTER_REMOTE_MCP_NAME_LENGTH)
 	.regex(CLUSTER_REMOTE_MCP_NAME_REGEX);
+
+/**
+ * Name accepted when registering (or storing) a cluster remote or BMS-jailed
+ * server: {@link clusterRemoteMcpNameSchema} minus the reserved built-in names
+ * (#563). Lookup and delete routes keep the plain schema so a legacy row under
+ * a reserved name can still be removed.
+ */
+export const clusterMcpRegistrationNameSchema = clusterRemoteMcpNameSchema.refine(
+	(name) => !isBuiltinMcpServerName(name),
+	{ error: (issue) => reservedMcpServerNameMessage(String(issue.input)) },
+);
 
 /** `cluster_config` key for a cluster-registered remote MCP server. */
 export function clusterRemoteMcpKey(name: string): string {
@@ -57,7 +69,7 @@ const clusterRemoteMcpAuthSchema = z.strictObject({
 
 /** The stored `cluster_config['mcp.remote:<name>']` value. Secrets are ids only. */
 export const clusterRemoteMcpServerSchema = z.strictObject({
-	name: clusterRemoteMcpNameSchema,
+	name: clusterMcpRegistrationNameSchema,
 	transport: z.literal("http"),
 	url: z.string().url(),
 	allow_tools: z.array(z.string()).optional(),
@@ -76,7 +88,7 @@ export type ClusterRemoteMcpServer = z.infer<typeof clusterRemoteMcpServerSchema
  * fields are server-assigned, so the input does not accept them.
  */
 export const clusterRemoteMcpServerInputSchema = z.strictObject({
-	name: clusterRemoteMcpNameSchema.optional(),
+	name: clusterMcpRegistrationNameSchema.optional(),
 	transport: z.literal("http").default("http"),
 	url: z.string().url(),
 	allow_tools: z.array(z.string()).optional(),

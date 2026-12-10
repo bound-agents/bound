@@ -9,6 +9,7 @@
  * reload queue: the server connects (or disconnects) without a restart.
  */
 import {
+	clearMcpServerToggle,
 	deleteClusterBmsMcpServer,
 	getClusterBmsMcpServer,
 	listClusterBmsMcpServers,
@@ -23,6 +24,7 @@ import {
 	clusterRemoteMcpNameSchema,
 	defaultBmsMcpCwd,
 	isBuiltinMcpServerName,
+	reservedMcpServerNameMessage,
 	toClusterBmsMcpMetadata,
 } from "@bound/shared";
 
@@ -169,7 +171,7 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 		return fail("install needs a valid <name> (letters, digits, '.', '_', '-')", 2);
 	}
 	if (isBuiltinMcpServerName(name)) {
-		return fail(`"${name}" is reserved for a built-in MCP server and cannot be installed`, 2);
+		return fail(reservedMcpServerNameMessage(name), 2);
 	}
 	if (!args.command) return fail("install needs --command <cmd>", 2);
 	const argv = parseListFlag(args.args);
@@ -253,6 +255,8 @@ async function remove(args: Record<string, string>, ctx: CommandContext): Promis
 	if (!deleteClusterBmsMcpServer(ctx.db, args.name, ctx.siteId)) {
 		return fail(`no BMS MCP server named "${args.name}"`);
 	}
+	// The server is gone, so its on/off toggle is orphaned state (#557).
+	clearMcpServerToggle(ctx.db, args.name, ctx.siteId);
 	return ok(
 		`removed BMS MCP server "${args.name}"; the MCP reload disconnects it. Its files stay in ${defaultBmsMcpCwd(args.name)}.`,
 	);

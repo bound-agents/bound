@@ -65,6 +65,28 @@
 	// ReturnType so applyViewportBudget can re-send host context without importing
 	// the AppBridge class into this component.
 	let bridge: ReturnType<typeof newAppBridge> | null = null;
+	// The call this mounted app last received input/result for. A later call
+	// folded into this panel (#554) bumps `instance.revision`; the effect below
+	// hands the app the new input and result instead of remounting it.
+	let deliveredRevision: string | null = null;
+
+	$effect(() => {
+		const revision = instance.revision ?? instance.callId;
+		const input = $state.snapshot(instance.input) as Record<string, unknown>;
+		const resultPromise = instance.resultPromise;
+		if (status !== "ready" || !bridge || deliveredRevision === null) return;
+		if (revision === deliveredRevision) return;
+		deliveredRevision = revision;
+		const target = bridge;
+		target.sendToolInput({ arguments: input });
+		resultPromise.then(
+			(result) => target.sendToolResult(result),
+			(error) =>
+				target.sendToolCancelled({
+					reason: error instanceof Error ? error.message : String(error),
+				}),
+		);
+	});
 
 	function syncFullscreen(): void {
 		const fs = document.fullscreenElement === panelEl;
@@ -91,6 +113,7 @@
 	onMount(async () => {
 		const iframe = iframeEl;
 		if (!iframe) return;
+		const mountedRevision = instance.revision ?? instance.callId;
 		document.addEventListener("fullscreenchange", syncFullscreen);
 		try {
 			// instance.client is the in-page SDK Client (registered as McpClientLike at
@@ -154,6 +177,7 @@
 				input: $state.snapshot(instance.input) as Record<string, unknown>,
 				resultPromise: instance.resultPromise,
 			});
+			deliveredRevision = mountedRevision;
 			// mountApp resolves only after the ui/initialize handshake, so the app's
 			// declared capabilities are populated now. Gate the Fullscreen control on
 			// what the app actually supports rather than offering it unconditionally.

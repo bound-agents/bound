@@ -64,3 +64,32 @@ export function setMcpServerEnabled(
 	}
 	return true;
 }
+
+/**
+ * Drop the on/off toggle of a server that no longer exists (#557): tombstones
+ * a live `mcp.disabled_server:<name>` row through the outbox so the removal
+ * replicates. Returns true when a row was tombstoned.
+ */
+export function clearMcpServerToggle(db: Database, serverName: string, siteId: string): boolean {
+	if (!isMcpServerDisabled(db, serverName)) return false;
+	softDelete(db, "cluster_config", disabledServerKey(serverName), siteId);
+	return true;
+}
+
+/**
+ * Tombstone every toggle row whose server is not in `declared` (#557). Callers
+ * pass the full set of names any source still declares; a row naming anything
+ * else is orphaned toggle state. Returns the pruned names.
+ */
+export function pruneMcpServerToggles(
+	db: Database,
+	declared: ReadonlySet<string>,
+	siteId: string,
+): string[] {
+	const pruned: string[] = [];
+	for (const name of listMcpDisabledServers(db)) {
+		if (declared.has(name)) continue;
+		if (clearMcpServerToggle(db, name, siteId)) pruned.push(name);
+	}
+	return pruned;
+}

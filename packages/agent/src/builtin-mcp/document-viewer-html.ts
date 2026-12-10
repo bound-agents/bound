@@ -3,10 +3,15 @@
  *
  * Speaks the MCP Apps (`io.modelcontextprotocol/ui`) postMessage JSON-RPC
  * protocol directly: `ui/initialize` → apply host styles → `ui/notifications/
- * initialized`, then render each `ui/notifications/tool-result`. Colors come
- * only from the host's `styles.variables` (`--color-*`), which the web UI maps
- * onto its own palette tokens, so the viewer matches the rest of the UI; the
- * fallbacks are neutral and only show outside bound.
+ * initialized`. Each `ui/notifications/tool-input` + `tool-result` pair (the
+ * first call, or a later `show_document` the host routes to this open viewer,
+ * #554) loads one page of the document through the app-only
+ * `read_document_page` tool over `tools/call`, so neither the model's tool
+ * result nor the frame ever holds the whole document (#555). Prev/next page
+ * through the rest. Colors come only from the host's `styles.variables`
+ * (`--color-*`), which the web UI maps onto its own palette tokens, so the
+ * viewer matches the rest of the UI; the fallbacks are neutral and only show
+ * outside bound.
  */
 export const DOCUMENT_VIEWER_HTML = `<!doctype html>
 <html lang="en">
@@ -39,6 +44,13 @@ header {
 }
 header .path { font-family: var(--mono); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
 header .meta { font-size: 12px; color: var(--fg-3); margin-left: auto; white-space: nowrap; }
+header .pager { display: flex; gap: 4px; }
+header button {
+	font: inherit; font-size: 12px; padding: 1px 8px; cursor: pointer;
+	color: var(--fg-2); background: var(--bg); border: 1px solid var(--rule-2); border-radius: 3px;
+}
+header button:disabled { cursor: default; opacity: .4; }
+header button[hidden] { display: none; }
 #doc { max-height: 480px; overflow: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
 table { border-collapse: collapse; width: 100%; }
 td { padding: 0 10px; vertical-align: top; }
@@ -54,12 +66,18 @@ tr.hl.focus td.t { background: color-mix(in srgb, var(--hl) 26%, transparent); }
 </style>
 </head>
 <body>
-<header><span class="path" id="path">Waiting for document…</span><span class="meta" id="meta"></span></header>
+<header><span class="path" id="path">Waiting for document…</span><span class="meta" id="meta"></span><span class="pager"><button type="button" id="prev" hidden>Prev</button><button type="button" id="next" hidden>Next</button></span></header>
 <div id="doc"><div class="empty">The document appears when the tool result arrives.</div></div>
 <script>
 (function () {
 	var nextId = 1;
 	var pending = {};
+	// Arguments of the latest show_document call this viewer renders.
+	var args = null;
+	// Last rendered page, for prev/next.
+	var shown = null;
+	// Monotonic load counter: a late response for a superseded load is dropped.
+	var loadSeq = 0;
 	function post(msg) { window.parent.postMessage(msg, "*"); }
 	function request(method, params) {
 		var id = nextId++;
@@ -90,24 +108,45 @@ tr.hl.focus td.t { background: color-mix(in srgb, var(--hl) 26%, transparent); }
 		return false;
 	}
 
-	function render(result) {
+	function resultText(result) {
+		return ((result && result.content) || []).map(function (c) { return c.text || ""; }).join("\n");
+	}
+
+	function showError(text) {
 		var doc = document.getElementById("doc");
-		var data = result && result.structuredContent;
-		if (result && result.isError) {
-			var text = (result.content || []).map(function (c) { return c.text || ""; }).join("\\n");
-			doc.innerHTML = "";
-			var err = document.createElement("div");
-			err.className = "error";
-			err.textContent = text || "The document could not be opened.";
-			doc.appendChild(err);
-			reportSize();
-			return;
-		}
+		doc.innerHTML = "";
+		var err = document.createElement("div");
+		err.className = "error";
+		err.textContent = text || "The document could not be opened.";
+		doc.appendChild(err);
+		reportSize();
+	}
+
+	function updatePager(data) {
+		var prev = document.getElementById("prev");
+		var next = document.getElementById("next");
+		var w = data.window;
+		var paged = !!w && (w.startLine > 1 || w.endLine < data.lineCount);
+		prev.hidden = !paged;
+		next.hidden = !paged;
+		prev.disabled = !paged || w.startLine <= 1;
+		next.disabled = !paged || w.endLine >= data.lineCount;
+	}
+
+	// scroll: "focus" lands the focused range in view; "top" resets to the page top.
+	function render(data, scroll) {
+		var doc = document.getElementById("doc");
 		if (!data || !Array.isArray(data.lines)) return;
+		shown = data;
 		document.getElementById("path").textContent = data.path;
 		var meta = data.lineCount + (data.lineCount === 1 ? " line" : " lines");
-		if (data.focus) meta += " · lines " + data.focus.startLine + "–" + data.focus.endLine;
+		var w = data.window;
+		if (w && (w.startLine > 1 || w.endLine < data.lineCount)) {
+			meta += " · showing " + w.startLine + "–" + w.endLine;
+		}
+		if (data.focus) meta += " · focus " + data.focus.startLine + "–" + data.focus.endLine;
 		document.getElementById("meta").textContent = meta;
+		updatePager(data);
 		var highlights = data.highlights || [];
 		var focus = data.focus ? [data.focus] : [];
 		var table = document.createElement("table");
@@ -135,10 +174,53 @@ tr.hl.focus td.t { background: color-mix(in srgb, var(--hl) 26%, transparent); }
 			doc.appendChild(table);
 		}
 		reportSize();
-		if (first) {
+		if (scroll === "focus" && first) {
 			var top = first.offsetTop - doc.clientHeight / 3;
 			doc.scrollTop = top > 0 ? top : 0;
+		} else {
+			doc.scrollTop = 0;
 		}
+	}
+
+	function load(callArgs, scroll) {
+		var seq = ++loadSeq;
+		request("tools/call", { name: "read_document_page", arguments: callArgs }).then(
+			function (result) {
+				if (seq !== loadSeq) return;
+				if (!result || result.isError) return showError(resultText(result));
+				render(result.structuredContent, scroll);
+			},
+			function (error) {
+				if (seq !== loadSeq) return;
+				showError((error && error.message) || "The document could not be loaded.");
+			},
+		);
+	}
+
+	function page(offset) {
+		if (!args || !shown || !shown.window) return;
+		var callArgs = {};
+		for (var key in args) {
+			if (Object.prototype.hasOwnProperty.call(args, key)) callArgs[key] = args[key];
+		}
+		callArgs.offset = offset;
+		callArgs.limit = shown.window.limit;
+		load(callArgs, "top");
+	}
+
+	document.getElementById("prev").addEventListener("click", function () {
+		if (shown && shown.window) page(Math.max(1, shown.window.startLine - shown.window.limit));
+	});
+	document.getElementById("next").addEventListener("click", function () {
+		if (shown && shown.window) page(shown.window.endLine + 1);
+	});
+
+	function onToolResult(result) {
+		if (result && result.isError) return showError(resultText(result));
+		var data = result && result.structuredContent;
+		// A payload that already carries its page renders as-is.
+		if (data && Array.isArray(data.lines)) return render(data, "focus");
+		if (args && typeof args.path === "string") load(args, "focus");
 	}
 
 	window.addEventListener("message", function (event) {
@@ -150,7 +232,9 @@ tr.hl.focus td.t { background: color-mix(in srgb, var(--hl) 26%, transparent); }
 			if (msg.error) p.reject(msg.error); else p.resolve(msg.result);
 			return;
 		}
-		if (msg.method === "ui/notifications/tool-result") render(msg.params);
+		if (msg.method === "ui/notifications/tool-input") {
+			args = (msg.params && msg.params.arguments) || null;
+		} else if (msg.method === "ui/notifications/tool-result") onToolResult(msg.params);
 		else if (msg.method === "ui/notifications/host-context-changed") applyHostContext(msg.params);
 		else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
 			post({ jsonrpc: "2.0", id: msg.id, result: {} });

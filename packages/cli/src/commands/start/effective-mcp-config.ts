@@ -11,6 +11,7 @@
 import type { Database } from "bun:sqlite";
 import {
 	type AppContext,
+	clearMcpServerToggle,
 	findCredentialById,
 	listClusterBmsMcpServers,
 	listClusterRemoteMcpServers,
@@ -256,6 +257,53 @@ export function resolveEffectiveMcpConfig(
 		});
 	}
 	return { servers: withBuiltins.filter((entry) => !disabled.has(entry.name)) };
+}
+
+/** Names this host's local `mcp.json` declares (empty when absent or invalid). */
+export function localMcpServerNames(appContext: Pick<AppContext, "optionalConfig">): Set<string> {
+	const local = appContext.optionalConfig.mcp;
+	return new Set(local?.ok ? (local.value as McpConfig).servers.map((s) => s.name) : []);
+}
+
+/**
+ * Prune the on/off toggles of servers dropped from this host's local
+ * `mcp.json` (#557). A name that left `previousLocal` and is not declared by a
+ * cluster registration, a BMS-jailed row, or a built-in has no remaining
+ * source, so its `mcp.disabled_server:<name>` row is tombstoned. Disabled
+ * servers advertise nowhere, so this host only prunes names it saw leave its
+ * own config. Returns the pruned names.
+ */
+export function pruneRemovedLocalMcpServerToggles(
+	appContext: Pick<AppContext, "db" | "optionalConfig" | "logger" | "siteId">,
+	previousLocal: ReadonlySet<string>,
+): string[] {
+	const current = localMcpServerNames(appContext);
+	const removed = [...previousLocal].filter((name) => !current.has(name));
+	if (removed.length === 0) return [];
+	const stillDeclared = new Set<string>();
+	try {
+		for (const { server } of listClusterRemoteMcpServers(appContext.db)) {
+			stillDeclared.add(server.name);
+		}
+		for (const { server } of listClusterBmsMcpServers(appContext.db))
+			stillDeclared.add(server.name);
+	} catch (error) {
+		appContext.logger.warn("[mcp] skipping MCP toggle pruning: cannot read cluster servers", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return [];
+	}
+	const pruned: string[] = [];
+	for (const name of removed) {
+		if (stillDeclared.has(name) || isBuiltinMcpServerName(name)) continue;
+		if (clearMcpServerToggle(appContext.db, name, appContext.siteId)) pruned.push(name);
+	}
+	if (pruned.length > 0) {
+		appContext.logger.info("[mcp] pruned toggles of servers removed from mcp.json", {
+			servers: pruned,
+		});
+	}
+	return pruned;
 }
 
 /** The in-memory `bms` server entry for one stored `mcp.bms:<name>` row. */

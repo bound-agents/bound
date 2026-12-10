@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
+	clearMcpServerToggle,
 	deleteClusterBmsMcpServer,
 	getClusterBmsMcpServer,
 	listClusterBmsMcpServers,
@@ -96,6 +97,8 @@ export function createMcpBmsRoutes(db: Database, deps: McpBmsRoutesDeps) {
 			if (!deleteClusterBmsMcpServer(db, name, deps.siteId)) {
 				return c.json({ error: "not_found" }, 404);
 			}
+			// A removed server's on/off toggle is orphaned state (#557).
+			clearMcpServerToggle(db, name, deps.siteId);
 			return c.json({ deleted: true as const, name });
 		});
 }

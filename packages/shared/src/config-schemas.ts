@@ -1,5 +1,9 @@
 import { z } from "zod";
-import type { BuiltinMcpServerEntry } from "./builtin-mcp.js";
+import {
+	type BuiltinMcpServerEntry,
+	isBuiltinMcpServerName,
+	reservedMcpServerNameMessage,
+} from "./builtin-mcp.js";
 import { durationMsSchema, durationStringSchema } from "./durations.js";
 
 // Config schemas use Zod strict mode throughout so unknown keys fail parse
@@ -869,7 +873,13 @@ export const mcpLogLevelSchema = z.enum([
 export type McpLogLevel = z.infer<typeof mcpLogLevelSchema>;
 
 const mcpServerBaseSchema = z.object({
-	name: z.string().min(1),
+	// Built-in server names (#167) are code, not configuration (#563).
+	name: z
+		.string()
+		.min(1)
+		.refine((name) => !isBuiltinMcpServerName(name), {
+			error: (issue) => reservedMcpServerNameMessage(String(issue.input)),
+		}),
 	allow_tools: z.array(z.string()).optional(),
 	confirm: z.array(z.string()).optional(),
 	// Minimum severity requested via `logging/setLevel` after each connect when

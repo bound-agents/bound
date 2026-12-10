@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { CredentialOperationError, CredentialService } from "@bound/agent";
 import {
 	type ClusterRemoteMcpEntry,
+	clearMcpServerToggle,
 	deleteClusterRemoteMcpServer,
 	findCredentialById,
 	getClusterRemoteMcpServer,
@@ -18,6 +19,8 @@ import {
 	clusterRemoteMcpOAuthCredentialId,
 	clusterRemoteMcpServerInputSchema,
 	clusterRemoteMcpServerSchema,
+	isBuiltinMcpServerName,
+	reservedMcpServerNameMessage,
 } from "@bound/shared";
 import { Hono } from "hono";
 
@@ -110,6 +113,10 @@ export function createMcpRemoteRoutes(db: Database, deps: McpRemoteRoutesDeps) {
 			const name = c.req.param("name");
 			if (!clusterRemoteMcpNameSchema.safeParse(name).success) {
 				return c.json({ error: "invalid_name" }, 400);
+			}
+			// Built-in names (#167) are reserved at every registration route (#563).
+			if (isBuiltinMcpServerName(name)) {
+				return c.json({ error: "reserved_name", detail: reservedMcpServerNameMessage(name) }, 400);
 			}
 			let body: unknown;
 			try {
@@ -254,6 +261,8 @@ export function createMcpRemoteRoutes(db: Database, deps: McpRemoteRoutesDeps) {
 			if (!deleteClusterRemoteMcpServer(db, name, siteId)) {
 				return c.json({ error: "not_found" }, 404);
 			}
+			// A removed server's on/off toggle is orphaned state (#557).
+			clearMcpServerToggle(db, name, siteId);
 			const failed = await deleteCredentials(ids);
 			if (failed) {
 				return c.json(

@@ -1,3 +1,4 @@
+import { BUILTIN_DOCUMENTS_SERVER_NAME } from "@bound/shared/builtin-mcp";
 import { stripToolDuration } from "@bound/shared/strings";
 // Render-side state for MCP App panels. The browser renders MCP App UIs; it
 // does not execute agent tool calls. Instances are rebuilt from persisted
@@ -29,6 +30,14 @@ export interface McpAppInstance {
 	resultPromise: Promise<CallToolResult>;
 	/** Epoch ms the instance was registered (render ordering / debugging). */
 	createdAt: number;
+	/**
+	 * Call id of the latest tool call this panel renders. Absent (or equal to
+	 * `callId`) for an ordinary panel; a later `show_document` for a document
+	 * viewer already open in the thread retargets the open panel instead of
+	 * mounting a new one (#554), and bumping this tells the mounted app to
+	 * re-render from the new `input`/`resultPromise`.
+	 */
+	revision?: string;
 }
 
 /** Immutable map of instances keyed by `callId`. */
@@ -47,6 +56,52 @@ export function instancesForThread(map: McpAppInstanceMap, threadId: string): Mc
 	return Object.values(map)
 		.filter((inst) => inst.threadId === threadId)
 		.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** The document path a built-in document viewer instance shows, or null. */
+function documentViewerPath(instance: McpAppInstance): string | null {
+	if (instance.serverName !== BUILTIN_DOCUMENTS_SERVER_NAME) return null;
+	const path = instance.input.path;
+	return typeof path === "string" && path.length > 0 ? path : null;
+}
+
+/**
+ * Fold later document-viewer calls into the viewer already open for the same
+ * path (#554). `instances` is in call order (as {@link instancesForThread}
+ * returns it). The first viewer for each path stays the mounted panel, at the
+ * call that opened it, and takes the latest call's input, result, and
+ * `revision`; the later calls mount no panel of their own. Every other
+ * instance passes through untouched.
+ */
+export function coalesceDocumentViewers(instances: readonly McpAppInstance[]): McpAppInstance[] {
+	const latestByPath = new Map<string, McpAppInstance>();
+	for (const inst of instances) {
+		const path = documentViewerPath(inst);
+		if (path !== null) latestByPath.set(path, inst);
+	}
+	const opened = new Set<string>();
+	const out: McpAppInstance[] = [];
+	for (const inst of instances) {
+		const path = documentViewerPath(inst);
+		if (path === null) {
+			out.push(inst);
+			continue;
+		}
+		if (opened.has(path)) continue;
+		opened.add(path);
+		const latest = latestByPath.get(path) ?? inst;
+		out.push(
+			latest === inst
+				? inst
+				: {
+						...inst,
+						input: latest.input,
+						resultPromise: latest.resultPromise,
+						revision: latest.callId,
+					},
+		);
+	}
+	return out;
 }
 
 /** Svelte store of live MCP App instances, keyed by tool call id. */
