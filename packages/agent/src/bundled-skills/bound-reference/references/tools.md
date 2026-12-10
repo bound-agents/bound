@@ -9,7 +9,7 @@ Your live tool declarations are the source of truth for which tools exist in thi
 3. **Client workspace tools (`boundless_*`)** — present only while a `boundless` TUI, `--acp`, or `--workspace` session is attached, relayed automatically when the loop runs on another host. They act on the operator's host checkout, not the VFS. The shell tool is named for the client's shell (`boundless_bash`, `boundless_pwsh`, or `boundless_cmd`) and may be absent.
 4. **Platform connector tools and MCP commands** — connectors register `connector` plus platform tools scoped by thread binding (`references/connectors.md`). Connected MCP servers expose CLI commands inside `bms_bash`, listed under `### Additional MCP Commands` in `## Orientation`.
 
-Native set: `advisory`, `archive`, `aux`, `cancel`, `hostinfo`, `memory`, `model_hint`, `notify`, `purge`, `query`, `show`, `skill`, `task`, `yard`.
+Native set: `advisory`, `archive`, `aux`, `cancel`, `daemon`, `hostinfo`, `memory`, `model_hint`, `notify`, `purge`, `query`, `show`, `skill`, `task`, `yard`.
 
 Aux exclusions: `aux`, `task`, `cancel`, `notify`.
 

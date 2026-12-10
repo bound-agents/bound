@@ -21,6 +21,7 @@ One unified `config.js` (preferred) or `config.json`, one top-level key per sect
 | `psk` | `psk.{js,json}` |
 | `mcp` | `mcp.{js,json}` |
 | `memory` | `memory.{js,json}` |
+| `service` | `service.{js,json}` |
 
 Invariants worth knowing before you reason about a config problem:
 
