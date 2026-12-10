@@ -137,6 +137,47 @@ describe("checkShellComplexity (powershell)", () => {
 	});
 });
 
+describe("checkShellComplexity (cmd)", () => {
+	it("allows up to three simple commands across pipes and lists", () => {
+		expect(checkShellComplexity("cd src && dir /b | find x", "cmd")).toEqual({
+			rejected: false,
+			parsed: true,
+		});
+		expect(checkShellComplexity("set X=1 & echo %X%", "cmd")).toEqual({
+			rejected: false,
+			parsed: true,
+		});
+	});
+
+	it("rejects more than three simple commands, set included", () => {
+		expect(reasons("set X=1 & a & b & c", "cmd")).toEqual([
+			`4 simple commands (limit ${MAX_SHELL_SIMPLE_COMMANDS})`,
+		]);
+		expect(reasons("(a & b) && (c | d)", "cmd")).toEqual(["4 simple commands (limit 3)"]);
+	});
+
+	it("rejects for, if, labels, goto, and call :label", () => {
+		expect(reasons("for %f in (*.ts) do type %f", "cmd")).toEqual(["a for loop"]);
+		expect(reasons("if exist x.txt type x.txt", "cmd")).toEqual(["an if statement"]);
+		expect(reasons(":top", "cmd")).toEqual(["a label"]);
+		expect(reasons("goto end", "cmd")).toEqual(["a goto"]);
+		expect(reasons("call :sub", "cmd")).toEqual(["a call :label subroutine"]);
+		expect(reasons("call build.cmd", "cmd")).toEqual([]);
+	});
+
+	it("ignores operators inside quotes, escapes, and comments", () => {
+		expect(reasons('echo "a & b & c & d"', "cmd")).toEqual([]);
+		expect(reasons("echo a ^& b ^& c ^& d", "cmd")).toEqual([]);
+		expect(reasons("rem a & b & c & d", "cmd")).toEqual([]);
+	});
+
+	it("fails open on lines outside the grammar", () => {
+		for (const command of ["(a & b & c & d", "a\nb & c & d & e", "if a b c & d & e & f"]) {
+			expect(checkShellComplexity(command, "cmd")).toEqual({ rejected: false, parsed: false });
+		}
+	});
+});
+
 describe("checkShellComplexity fail-open", () => {
 	it("fails open on input the analyzers refuse to parse", () => {
 		const oversized = `for i in 1; do :; done; ${"x".repeat(MAX_BASH_ANALYSIS_INPUT_LENGTH)}`;

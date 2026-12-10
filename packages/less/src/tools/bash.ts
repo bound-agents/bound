@@ -25,12 +25,13 @@ import { type ResolvedShell, resolveShell } from "./shell";
 import type { ToolHandler, ToolResult } from "./types";
 
 /**
- * Grammar the #170 complexity check parses each shell with: tree-sitter-bash,
- * and airbus-cert/tree-sitter-powershell. cmd.exe runs unanalysed.
+ * Parser the #170 complexity check uses for each shell: tree-sitter-bash,
+ * airbus-cert/tree-sitter-powershell, and the in-house cmd.exe parser.
  */
-export function complexityDialectFor(shell: ResolvedShell): ShellComplexityDialect | null {
+function complexityDialectFor(shell: ResolvedShell): ShellComplexityDialect | null {
 	if (shell.toolName === "boundless_bash") return "bash";
 	if (shell.toolName === "boundless_pwsh") return "powershell";
+	if (shell.toolName === "boundless_cmd") return "cmd";
 	return null;
 }
 
@@ -38,7 +39,7 @@ export function complexityDialectFor(shell: ResolvedShell): ShellComplexityDiale
  * Rejection text for a command that fails the complexity check. Tool-use
  * pressure toward the dedicated tools, not a security boundary.
  */
-export function formatComplexityRejection(toolName: string, reasons: readonly string[]): string {
+function formatComplexityRejection(toolName: string, reasons: readonly string[]): string {
 	return [
 		`Error: ${toolName} rejected this command as too complex: it contains ${reasons.join(", ")}.`,
 		`Each call may run at most ${MAX_SHELL_SIMPLE_COMMANDS} simple commands, with no loops, conditionals, case/switch, function definitions, heredocs/here-strings, or nested command substitution. This is tool-use guidance, not a security boundary.`,

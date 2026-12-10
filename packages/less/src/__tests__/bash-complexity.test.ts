@@ -102,17 +102,57 @@ describe("shell complexity check (#170)", () => {
 		expect(allowed.spawned).toHaveLength(1);
 	});
 
-	it("runs cmd.exe commands unanalysed", async () => {
-		const compound = await run("for %f in (*.ts) do type %f & a & b & c", CMD);
-		expect(compound.result.isError).toBeUndefined();
-		expect(compound.spawned).toEqual(["for %f in (*.ts) do type %f & a & b & c"]);
+	it("rejects compound cmd.exe and runs simple cmd.exe", async () => {
+		const loop = await run("for %f in (*.ts) do type %f", CMD);
+		expect(loop.result.isError).toBe(true);
+		expect(loop.spawned).toEqual([]);
+		expect(loop.text).toContain("a for loop");
+		expect(loop.text).toContain("boundless_cmd rejected");
+		expect(loop.text).toContain("boundless_read");
+
+		for (const [command, reason] of [
+			["a & b & c & d", "4 simple commands (limit 3)"],
+			["set X=1 & a & b & c", "4 simple commands (limit 3)"],
+			["if exist x.txt type x.txt", "an if statement"],
+			["goto end", "a goto"],
+			["call :sub", "a call :label subroutine"],
+			[":top", "a label"],
+			["for/f %i in (a) do echo %i", "a for loop"],
+			["if/i a==a echo x", "an if statement"],
+			["for,%i in (a) do echo %i", "a for loop"],
+		]) {
+			const rejected = await run(command, CMD);
+			expect(rejected.result.isError).toBe(true);
+			expect(rejected.spawned).toEqual([]);
+			expect(rejected.text).toContain(reason);
+		}
+
+		for (const command of [
+			"cd src && dir /b",
+			"set X=1 & echo %X%",
+			'echo "a & b & c & d"',
+			"dir > out.txt 2>&1",
+			"@echo off & rem a & b & c",
+			"format c: /q",
+			"forfiles /p .",
+		]) {
+			const allowed = await run(command, CMD);
+			expect(allowed.result.isError).toBeUndefined();
+			expect(allowed.spawned).toEqual([command]);
+		}
+	});
+
+	it("fails open on cmd.exe that does not parse", async () => {
+		const { result, spawned } = await run("(a & b & c & d", CMD);
+		expect(result.isError).toBeUndefined();
+		expect(spawned).toEqual(["(a & b & c & d"]);
 	});
 
 	it("runs the command unchanged and logs at debug when the analyzer throws", async () => {
 		const throwing = () => {
 			throw new Error("analyzer exploded");
 		};
-		for (const shell of [BASH, PWSH]) {
+		for (const shell of [BASH, PWSH, CMD]) {
 			const { spawn, spawned } = recordingSpawner();
 			const debug: Array<[string, Record<string, unknown> | undefined]> = [];
 			const command = "a | b | c | d";

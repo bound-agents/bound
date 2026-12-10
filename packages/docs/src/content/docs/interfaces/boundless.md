@@ -84,7 +84,9 @@ The shell sandbox hides the process table, so `ps`, `pgrep`, and `pkill` inside 
 
 ### Shell command complexity
 
-`boundless_bash` and the PowerShell tool reject compound scripts so the agent uses the dedicated file, search, and process tools instead. A command is rejected when it runs more than three simple commands across pipelines, lists, and substitutions, or contains a loop, a conditional, a `case` or `switch` statement, a function definition, a heredoc or here-string, or a nested command substitution. The rejection names the tools to use instead. A command that does not parse cleanly runs unchecked.
+`boundless_bash`, the PowerShell tool, and the Command Prompt tool reject compound scripts so the agent uses the dedicated file, search, and process tools instead. A command is rejected when it runs more than three simple commands across pipelines, lists, and substitutions, or contains a loop, a conditional, a `case` or `switch` statement, a function definition, a heredoc or here-string, or a nested command substitution. In the Command Prompt tool, a label, `goto`, or `call :label` is also rejected. The rejection names the tools to use instead. A command that does not parse cleanly runs unchecked.
+
+Bash and PowerShell commands are parsed with tree-sitter grammars. Command Prompt commands are parsed by a small parser built into Bound, which covers `&`, `&&`, `|`, `||`, parenthesised groups, `if`, `for`, labels, redirection, quoting, `^` escapes, and variable expansion. A Command Prompt line outside that grammar, or one with a line break, runs unchecked.
 
 This check shapes how the agent uses the tools. It is not a security boundary; the sandbox is.
 

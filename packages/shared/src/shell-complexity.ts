@@ -6,18 +6,22 @@
  * process tools instead. It fails open — a grammar that cannot load, an input
  * the parser cannot handle, or a tree with syntax errors is always allowed.
  *
- * Rule (identical intent for bash and PowerShell): reject more than
+ * Rule (identical intent for bash, PowerShell, and cmd.exe): reject more than
  * {@link MAX_SHELL_SIMPLE_COMMANDS} simple commands in total (across pipelines,
  * lists, and substitutions), or any loop, conditional, case/switch, function
- * definition, heredoc/here-string, or nested command substitution.
+ * definition, heredoc/here-string, or nested command substitution. cmd.exe has
+ * no heredocs, substitutions, or functions; its labels, `goto`, and
+ * `call :label` subroutines are rejected in their place. bash and PowerShell
+ * parse with tree-sitter; cmd.exe uses the in-house parser in cmd-analysis.ts.
  */
 
 import type Parser from "tree-sitter";
 import { analyzeBashCommand, MAX_BASH_ANALYSIS_INPUT_LENGTH } from "./bash-analysis.js";
+import { analyzeCmdCommand } from "./cmd-analysis.js";
 import { createTreeSitterParser } from "./tree-sitter-grammars.js";
 
 /** Shell grammars the complexity check understands. */
-export type ShellComplexityDialect = "bash" | "powershell";
+export type ShellComplexityDialect = "bash" | "powershell" | "cmd";
 
 /** Simple commands allowed in one shell invocation. */
 export const MAX_SHELL_SIMPLE_COMMANDS = 3;
@@ -48,6 +52,14 @@ const POWERSHELL_CONTROL_FLOW: ReadonlyArray<readonly [string, string]> = [
 	["if_statement", "an if statement"],
 	["switch_statement", "a switch statement"],
 	["function_statement", "a function definition"],
+];
+
+const CMD_CONTROL_FLOW: ReadonlyArray<readonly [string, string]> = [
+	["for", "a for loop"],
+	["if", "an if statement"],
+	["label", "a label"],
+	["goto", "a goto"],
+	["call_label", "a call :label subroutine"],
 ];
 
 const POWERSHELL_HERE_STRING_TYPES: ReadonlySet<string> = new Set([
@@ -190,6 +202,19 @@ function checkShellComplexityUnguarded(
 				maxSubstitutionDepth: analysis.maxCommandSubstitutionDepth,
 			},
 			BASH_CONTROL_FLOW,
+			"a heredoc",
+		);
+	} else if (dialect === "cmd") {
+		const analysis = analyzeCmdCommand(command);
+		if (!analysis.parsed || analysis.hasSyntaxError) return { rejected: false, parsed: false };
+		reasons = collectReasons(
+			{
+				commandCount: analysis.commandCount,
+				controlFlowTypes: analysis.controlFlowTypes,
+				heredocCount: 0,
+				maxSubstitutionDepth: 0,
+			},
+			CMD_CONTROL_FLOW,
 			"a heredoc",
 		);
 	} else {
