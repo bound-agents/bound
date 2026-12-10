@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 interface Step {
@@ -22,8 +23,11 @@ interface Job {
 interface Workflow {
 	on: {
 		push?: { tags?: string[] };
-		workflow_dispatch?: { inputs?: Record<string, { required?: boolean; type?: string }> };
+		workflow_dispatch?: {
+			inputs?: Record<string, { required?: boolean; type?: string; default?: unknown }>;
+		};
 	};
+	permissions?: Record<string, string>;
 	concurrency?: { group?: string; "cancel-in-progress"?: boolean };
 	jobs: Record<string, Job>;
 }
@@ -58,6 +62,63 @@ describe("release workflow contract", () => {
 		expect(resolve).toContain("^v?[0-9]+\\.[0-9]+\\.[0-9]+$");
 		expect(resolve).toContain('git ls-remote --tags origin "refs/tags/$TAG"');
 		expect(resolve).toMatch(/workflow_dispatch[\s\S]*ls-remote[\s\S]*exit 1/);
+	});
+
+	test("dispatch exposes a force boolean that defaults to false", () => {
+		const force = workflow.on.workflow_dispatch?.inputs?.force;
+		expect(force?.type).toBe("boolean");
+		expect(force?.default).toBe(false);
+		expect(force?.required).toBe(false);
+	});
+
+	test("grants actions: read so prepare can query CI runs", () => {
+		expect(workflow.permissions?.actions).toBe("read");
+		expect(workflow.permissions?.contents).toBe("write");
+	});
+
+	test("prepare requires a successful CI run on the release SHA before any build", () => {
+		const names = prepare.steps.map((s) => s.name);
+		const gate = step(prepare, "Require green CI on the release commit");
+		expect(names.indexOf(gate.name)).toBeGreaterThan(names.indexOf("Resolve release version"));
+		expect(gate.env?.GH_TOKEN).toBe("${{ github.token }}");
+		// Gate the exact SHA that prepare publishes as the release commit.
+		expect(gate.env?.SHA).toBe("${{ steps.resolve.outputs.sha }}");
+		const run = gate.run ?? "";
+		expect(run).toContain("set -euo pipefail");
+		expect(run).toContain(
+			'gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100"',
+		);
+		expect(run).toContain('.status == "completed" and .conclusion == "success"');
+		// Every build job waits on prepare, so the gate runs before any build.
+		for (const job of [build, release, workflow.jobs["docker-manifest"]]) {
+			expect(needsOf(job)).toContain("prepare");
+		}
+	});
+
+	test("CI gate fails fast without polling and names the SHA, run, and conclusion", () => {
+		const run = step(prepare, "Require green CI on the release commit").run ?? "";
+		expect(run).not.toMatch(/\bsleep\b|\bwhile\b|gh run watch/);
+		expect(run).toMatch(
+			/\.status != "completed"[\s\S]*::error::CI has not finished for \$SHA[\s\S]*exit 1/,
+		);
+		expect(run).toContain("concluded \\(.conclusion)");
+		expect(run).toContain("::error::no successful CI run for $SHA: $latest");
+		expect(run).toContain("::error::no CI run was found for $SHA");
+		// The success check precedes both failure branches.
+		expect(run.indexOf('"$green" -gt 0')).toBeLessThan(run.indexOf("CI has not finished"));
+	});
+
+	test("only a forced dispatch bypasses the CI gate, with a loud warning", () => {
+		const gate = step(prepare, "Require green CI on the release commit");
+		expect(gate.if).toBeUndefined();
+		expect(gate.env?.FORCE).toBe(
+			"${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}",
+		);
+		const run = gate.run ?? "";
+		expect(run).toMatch(
+			/\[ "\$EVENT_NAME" = "workflow_dispatch" \] && \[ "\$FORCE" = "true" \]; then\s+echo "::warning::[^"]*SKIPPING[^"]*"\s+exit 0/,
+		);
+		expect(run.indexOf("::warning::")).toBeLessThan(run.indexOf("gh api"));
 	});
 
 	test("builds exactly four targets on their pinned runners", () => {
@@ -164,5 +225,106 @@ describe("release workflow contract", () => {
 		expect(gh.with?.tag_name).toBe("${{ needs.prepare.outputs.tag }}");
 		expect(gh.with?.target_commitish).toBe("${{ needs.prepare.outputs.sha }}");
 		expect(gh.with?.files).toBe("dist/*");
+	});
+});
+
+// Executes the gate's shell against a stubbed `gh` so the jq/branch logic is
+// exercised on real API-shaped responses, not only matched as text.
+const canRunGate =
+	process.platform !== "win32" && Bun.which("bash") !== null && Bun.which("jq") !== null;
+
+describe.skipIf(!canRunGate)("release CI gate script", () => {
+	const script = step(prepare, "Require green CI on the release commit").run ?? "";
+	const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+	function runGate(
+		runs: unknown[] | null,
+		opts: { event?: string; force?: string } = {},
+	): { code: number; out: string; calledGh: boolean } {
+		const dir = mkdtempSync(join(tmpdir(), "release-gate-"));
+		try {
+			const marker = join(dir, "gh-called");
+			const gh = join(dir, "gh");
+			const body = runs === null ? null : JSON.stringify({ workflow_runs: runs });
+			writeFileSync(
+				gh,
+				body === null
+					? `#!/bin/sh\ntouch '${marker}'\necho 'HTTP 502' >&2\nexit 1\n`
+					: `#!/bin/sh\ntouch '${marker}'\n[ "$2" = "repos/o/r/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" ] || { echo "bad url $2" >&2; exit 2; }\ncat <<'JSON'\n${body}\nJSON\n`,
+			);
+			chmodSync(gh, 0o755);
+			const proc = Bun.spawnSync(["bash", "-c", script], {
+				env: {
+					PATH: `${dir}:${process.env.PATH ?? ""}`,
+					GITHUB_REPOSITORY: "o/r",
+					GH_TOKEN: "x",
+					EVENT_NAME: opts.event ?? "push",
+					FORCE: opts.force ?? "false",
+					SHA,
+				},
+			});
+			const out = `${proc.stdout.toString()}${proc.stderr.toString()}`;
+			let calledGh = true;
+			try {
+				readFileSync(marker);
+			} catch {
+				calledGh = false;
+			}
+			return { code: proc.exitCode ?? -1, out, calledGh };
+		} finally {
+			// POSIX-only suite (skipped on win32), so plain rmSync cannot hit EBUSY.
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	const run = (status: string, conclusion: string | null, n: number) => ({
+		status,
+		conclusion,
+		html_url: `https://example.test/runs/${n}`,
+	});
+
+	test("passes when any completed run succeeded", () => {
+		const r = runGate([run("completed", "failure", 2), run("completed", "success", 1)]);
+		expect(r.code).toBe(0);
+		expect(r.out).toContain(`CI is green on ${SHA}`);
+	});
+
+	test("fails fast naming the unfinished run", () => {
+		const r = runGate([run("in_progress", null, 3), run("completed", "failure", 2)]);
+		expect(r.code).toBe(1);
+		expect(r.out).toContain(
+			`::error::CI has not finished for ${SHA}: https://example.test/runs/3 (in_progress)`,
+		);
+	});
+
+	test("fails naming the newest run and its conclusion", () => {
+		const r = runGate([run("completed", "failure", 5), run("completed", "cancelled", 4)]);
+		expect(r.code).toBe(1);
+		expect(r.out).toContain(
+			`::error::no successful CI run for ${SHA}: https://example.test/runs/5 concluded failure`,
+		);
+	});
+
+	test("fails when no CI run exists for the SHA", () => {
+		const r = runGate([]);
+		expect(r.code).toBe(1);
+		expect(r.out).toContain(`::error::no CI run was found for ${SHA}`);
+	});
+
+	test("a failed API call stops the step", () => {
+		const r = runGate(null);
+		expect(r.code).not.toBe(0);
+		expect(r.out).not.toContain("CI is green");
+	});
+
+	test("force skips the query only on a manual dispatch", () => {
+		const forced = runGate([], { event: "workflow_dispatch", force: "true" });
+		expect(forced.code).toBe(0);
+		expect(forced.calledGh).toBe(false);
+		expect(forced.out).toContain("::warning::force=true: SKIPPING");
+
+		const tagPush = runGate([], { event: "push", force: "true" });
+		expect(tagPush.code).toBe(1);
+		expect(tagPush.calledGh).toBe(true);
 	});
 });

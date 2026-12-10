@@ -6,6 +6,9 @@ name: Release
 #   The tag is created only after every build succeeds, by the release job
 #   (softprops creates a missing tag at `target_commitish`). A tag created with
 #   GITHUB_TOKEN does not re-trigger `push: tags`, so a dispatch never runs twice.
+# Both entry points refuse to build unless the CI workflow (ci.yml) completed
+# with conclusion `success` on the release commit. Only a dispatch with
+# `force: true` skips that gate, for emergency releases.
 on:
   push:
     tags: ["v*.*.*"]
@@ -15,6 +18,11 @@ on:
         description: "Release version (vX.Y.Z or X.Y.Z)"
         required: true
         type: string
+      force:
+        description: "Emergency release: skip the green-CI requirement on the release commit"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-${{ inputs.version || github.ref_name }}
@@ -23,6 +31,7 @@ concurrency:
 permissions:
   contents: write
   packages: write
+  actions: read
 
 jobs:
   # Resolve tag/version/sha once so every later job agrees on them. Under
@@ -73,6 +82,39 @@ jobs:
             echo "sha=$SHA"
           } >> "$GITHUB_OUTPUT"
           echo "Releasing $TAG ($VERSION) at $SHA"
+
+      # Fail fast, never poll: a release starts only after CI is green on $SHA.
+      - name: Require green CI on the release commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE" = "true" ]; then
+            echo "::warning::force=true: SKIPPING the green-CI gate for $SHA. This release is built from a commit CI has not verified."
+            exit 0
+          fi
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100")"
+          green="$(jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length' <<< "$runs")"
+          if [ "$green" -gt 0 ]; then
+            echo "CI is green on $SHA"
+            exit 0
+          fi
+          pending="$(jq -r '[.workflow_runs[] | select(.status != "completed")][0] // empty | "\(.html_url) (\(.status))"' <<< "$runs")"
+          if [ -n "$pending" ]; then
+            echo "::error::CI has not finished for $SHA: $pending. Re-run the release after CI succeeds."
+            exit 1
+          fi
+          latest="$(jq -r '.workflow_runs[0] // empty | "\(.html_url) concluded \(.conclusion)"' <<< "$runs")"
+          if [ -n "$latest" ]; then
+            echo "::error::no successful CI run for $SHA: $latest"
+          else
+            echo "::error::no CI run was found for $SHA"
+          fi
+          exit 1
 
   # Build native binaries on each target. Linux targets also build and push a
   # per-platform Docker image. No QEMU — each runner builds for its own platform.

@@ -74,6 +74,21 @@ Releases also publish multi-architecture Linux container images (`linux/amd64` a
 at `ghcr.io/bound-agents/bound:<version>` and `ghcr.io/bound-agents/bound:latest`. See
 [Run Bound in a container](/bound/operations/run-in-container/) for Docker Compose deployment.
 
+### Cutting a release
+
+The `CI` workflow must be green on the release commit before a release builds. Push a
+`vX.Y.Z` tag, or run the `Release` workflow manually with a `version` input. Both start by
+checking for a successful `CI` run on that commit and stop before any build if they find none:
+
+- If CI is still running, the release fails with `CI has not finished`. Wait for CI to pass,
+  then re-run the release.
+- If CI failed or never ran on the commit, the release fails and names the CI run and its
+  conclusion, or reports that no CI run was found.
+
+For an emergency release from a commit without green CI, run the workflow manually with
+`force` set to `true`. The release logs a warning and skips the check. A tag push always
+enforces it.
+
 ## `bound`
 
 ### `bound init`
