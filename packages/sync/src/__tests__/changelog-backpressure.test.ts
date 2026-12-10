@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { getConfirmedSyncWatermark, getPeerCursor } from "../peer-cursor.js";
 import type { ChangelogPushPayload } from "../ws-frames.js";
@@ -181,6 +181,11 @@ describe("changelog backpressure ordering (#305)", () => {
  * #305 on the hub: a `ws.send` that throws queues nothing, so Bun never fires
  * `drain()` for it. The hub must leave the refused state on its own and
  * re-drain in HLC order without a reconnect.
+ *
+ * The hub's retry is a wall-clock timer, so this suite runs on fake timers:
+ * with real ones, any stall longer than the retry delay between the refused
+ * write and the follow-up write (coverage instrumentation, a loaded runner)
+ * lets the retry recover first and flips the "held" assertion.
  */
 describe("hub send throw recovery (#305)", () => {
 	const key = new Uint8Array(32).fill(7);
@@ -193,6 +198,13 @@ describe("hub send throw recovery (#305)", () => {
 		return `2026-11-25T11:00:00.000Z_${String(n).padStart(4, "0")}_hub`;
 	}
 
+	const SEND_RETRY_MS = 5;
+
+	/** Let the transport's microtask coalescer flush without advancing timers. */
+	async function flushMicrotasks(): Promise<void> {
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+	}
+
 	async function writeLive(n: number): Promise<string> {
 		const h = hlc(n);
 		db.run(
@@ -201,11 +213,12 @@ describe("hub send throw recovery (#305)", () => {
 			[h, `mem-${n}`, new Date().toISOString()],
 		);
 		eventBus.emit("changelog:written", { hlc: h, tableName: "semantic_memory", siteId: "hub" });
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await flushMicrotasks();
 		return h;
 	}
 
 	beforeEach(() => {
+		jest.useFakeTimers();
 		db = new Database(":memory:");
 		db.run(`
 			CREATE TABLE change_log (
@@ -235,6 +248,7 @@ describe("hub send throw recovery (#305)", () => {
 	afterEach(() => {
 		transport.stop();
 		db.close();
+		jest.useRealTimers();
 	});
 
 	it("a thrown send followed by a later write resumes in order without a reconnect", async () => {
@@ -256,7 +270,7 @@ describe("hub send throw recovery (#305)", () => {
 			connectionManager: new WsConnectionManager(),
 			keyManager: {} as any,
 			wsTransport,
-			sendRetryMs: 5,
+			sendRetryMs: SEND_RETRY_MS,
 		});
 
 		const delivered: string[] = [];
@@ -296,8 +310,13 @@ describe("hub send throw recovery (#305)", () => {
 		transport.handleChangelogAck(PEER, { cursor: b });
 		expect(getConfirmedSyncWatermark(db, PEER) < a).toBe(true);
 
-		// No drain() arrives for a thrown send; the hub's own retry recovers.
-		await new Promise((resolve) => setTimeout(resolve, 40));
+		// No drain() arrives for a thrown send; the hub's own retry recovers,
+		// and only once its delay has elapsed.
+		jest.advanceTimersByTime(SEND_RETRY_MS - 1);
+		await flushMicrotasks();
+		expect(delivered).toEqual([]);
+		jest.advanceTimersByTime(1);
+		await flushMicrotasks();
 		expect(delivered).toEqual([a, b]);
 		expect(getPeerCursor(db, PEER)?.last_sent).toBe(b);
 
