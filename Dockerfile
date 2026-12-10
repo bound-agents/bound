@@ -3,7 +3,7 @@
 # Pre-built binaries are supplied via the build context (binaries/<arch>/*).
 # No compilation happens here — just copy and set up the runtime environment.
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG TARGETARCH
 
