@@ -376,8 +376,19 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		db.run("ALTER TABLE row_state_hashes ADD COLUMN bucket INTEGER NOT NULL DEFAULT 0");
 		db.run(`UPDATE row_state_hashes SET bucket = ${bucketSqlExpression("pk")}`);
 	}
+	// Covering index on (table_name, bucket, pk, state_hash) so bucket-scoped
+	// cache reads avoid scanning the entire table's PK range or doing random
+	// PK lookups back into the WITHOUT ROWID primary B-tree.
+	const existingRshBucketIdx = db
+		.query<{ sql: string | null }, []>(
+			"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_row_state_hashes_bucket'",
+		)
+		.get();
+	if (existingRshBucketIdx?.sql && !existingRshBucketIdx.sql.includes("state_hash")) {
+		db.run("DROP INDEX idx_row_state_hashes_bucket");
+	}
 	db.run(
-		"CREATE INDEX IF NOT EXISTS idx_row_state_hashes_bucket ON row_state_hashes (table_name, bucket, pk)",
+		"CREATE INDEX IF NOT EXISTS idx_row_state_hashes_bucket ON row_state_hashes (table_name, bucket, pk, state_hash)",
 	);
 	// Host-local per-bucket digest cache (#410). A missing row means the bucket
 	// is dirty; the triggers below delete the row on any write to the bucket.
@@ -439,10 +450,28 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		}
 		if (!consistencyTables.has(table)) continue;
 		// Bucket-scoped reads (`WHERE <bucket expr> = ? ORDER BY pk`) walk this
-		// index instead of the whole table.
-		db.run(
-			`CREATE INDEX IF NOT EXISTS idx_${table}_digest_bucket ON ${table} (${bucketSqlExpression(pk)}, ${pk})`,
-		);
+		// index instead of the whole table. For `messages`, include `role` and
+		// `modified_at` so `recomputeBucketDigest` (`WHERE role != 'system'`) and
+		// `getBucketScopePage` stay covering-index scans instead of doing one
+		// random table lookup per message row.
+		const bucketIdxName = `idx_${table}_digest_bucket`;
+		if (table === "messages") {
+			const existingMsgBucketIdx = db
+				.query<{ sql: string | null }, [string]>(
+					"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+				)
+				.get(bucketIdxName);
+			if (existingMsgBucketIdx?.sql && !existingMsgBucketIdx.sql.includes("role")) {
+				db.run(`DROP INDEX ${bucketIdxName}`);
+			}
+			db.run(
+				`CREATE INDEX IF NOT EXISTS ${bucketIdxName} ON ${table} (${bucketSqlExpression(pk)}, ${pk}, role, modified_at)`,
+			);
+		} else {
+			db.run(
+				`CREATE INDEX IF NOT EXISTS ${bucketIdxName} ON ${table} (${bucketSqlExpression(pk)}, ${pk})`,
+			);
+		}
 		for (const [operation, references] of [
 			["insert", ["NEW"]],
 			["update", ["NEW", "OLD"]],

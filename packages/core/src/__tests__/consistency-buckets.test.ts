@@ -89,14 +89,34 @@ describe("digest bucket function (#410)", () => {
 		expect(Math.max(...counts)).toBeLessThan(expected * 1.4);
 	});
 
-	it("bucket-scoped reads use the expression index instead of a table scan", () => {
+	it("bucket-scoped reads use the covering expression index instead of a table scan or table lookups", () => {
 		const db = freshDb();
-		const plan = db
+		const msgPlan = db
 			.query(
 				`EXPLAIN QUERY PLAN SELECT id FROM messages WHERE role != 'system' AND ${bucketSqlExpression("id")} = ? ORDER BY id`,
 			)
 			.all(3) as Array<{ detail: string }>;
-		expect(plan.some((step) => step.detail.includes("idx_messages_digest_bucket"))).toBe(true);
+		expect(
+			msgPlan.some((step) => step.detail.includes("COVERING INDEX idx_messages_digest_bucket")),
+		).toBe(true);
+
+		const pagePlan = db
+			.query(
+				`EXPLAIN QUERY PLAN SELECT id AS pk, modified_at, ${bucketSqlExpression("id")} AS bucket FROM messages WHERE role != 'system' AND ${bucketSqlExpression("id")} IN (1, 3) ORDER BY ${bucketSqlExpression("id")} ASC, id ASC LIMIT 100`,
+			)
+			.all() as Array<{ detail: string }>;
+		expect(
+			pagePlan.some((step) => step.detail.includes("COVERING INDEX idx_messages_digest_bucket")),
+		).toBe(true);
+
+		const rshPlan = db
+			.query(
+				"EXPLAIN QUERY PLAN SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND bucket = ? ORDER BY pk ASC",
+			)
+			.all("messages", 3) as Array<{ detail: string }>;
+		expect(
+			rshPlan.some((step) => step.detail.includes("COVERING INDEX idx_row_state_hashes_bucket")),
+		).toBe(true);
 	});
 });
 
@@ -432,5 +452,32 @@ describe("row_state_hashes bucket migration (#410)", () => {
 			)
 			.all() as Array<{ name: string }>;
 		expect(indexes.map((index) => index.name)).toContain("idx_row_state_hashes_bucket");
+	});
+
+	it("upgrades legacy non-covering bucket indexes on messages and row_state_hashes", () => {
+		using db = freshDb();
+		db.run("DROP INDEX idx_row_state_hashes_bucket");
+		db.run("CREATE INDEX idx_row_state_hashes_bucket ON row_state_hashes (table_name, bucket, pk)");
+		db.run("DROP INDEX idx_messages_digest_bucket");
+		db.run(
+			`CREATE INDEX idx_messages_digest_bucket ON messages (${bucketSqlExpression("id")}, id)`,
+		);
+
+		installRowHashInvalidationTriggers(db);
+
+		const rshIdx = db
+			.query<{ sql: string }, []>(
+				"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_row_state_hashes_bucket'",
+			)
+			.get();
+		expect(rshIdx?.sql).toContain("state_hash");
+
+		const msgIdx = db
+			.query<{ sql: string }, []>(
+				"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_digest_bucket'",
+			)
+			.get();
+		expect(msgIdx?.sql).toContain("role");
+		expect(msgIdx?.sql).toContain("modified_at");
 	});
 });

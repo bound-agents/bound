@@ -8,6 +8,7 @@ import {
 	findLatestChangeLogRowAtOrBefore,
 	getChangeLogHlcAtOffset,
 	getChangeLogHorizon,
+	listChangeLogEntriesAfterHlcForPeer,
 	listChangeLogRowsAffectedAfter,
 } from "../change-log";
 
@@ -244,6 +245,48 @@ describe("change-log repository", () => {
 
 		it("returns null for an unknown hlc", () => {
 			expect(findChangeLogEntryByHlc(db, "nope")).toBeNull();
+		});
+	});
+
+	describe("listChangeLogEntriesAfterHlcForPeer", () => {
+		it("pages entries strictly after afterHlc, excludes peer echo, and respects limit", () => {
+			seedEntry(db, {
+				hlc: "hlc-1",
+				table_name: "messages",
+				row_id: "m1",
+				site_id: "hub",
+				timestamp: "2026-04-04T00:00:01.000Z",
+			});
+			seedEntry(db, {
+				hlc: "hlc-2",
+				table_name: "messages",
+				row_id: "m2",
+				site_id: "peer-a",
+				timestamp: "2026-04-04T00:00:02.000Z",
+			});
+			seedEntry(db, {
+				hlc: "hlc-3",
+				table_name: "messages",
+				row_id: "m3",
+				site_id: "hub",
+				timestamp: "2026-04-04T00:00:03.000Z",
+			});
+			seedEntry(db, {
+				hlc: "hlc-4",
+				table_name: "messages",
+				row_id: "m4",
+				site_id: "peer-b",
+				timestamp: "2026-04-04T00:00:04.000Z",
+			});
+
+			const page1 = listChangeLogEntriesAfterHlcForPeer<{ hlc: string }>(db, "hlc-0", "peer-a", 2);
+			expect(page1.map((r) => r.hlc)).toEqual(["hlc-1", "hlc-3"]);
+
+			const page2 = listChangeLogEntriesAfterHlcForPeer<{ hlc: string }>(db, "hlc-3", "peer-a", 2);
+			expect(page2.map((r) => r.hlc)).toEqual(["hlc-4"]);
+
+			const page3 = listChangeLogEntriesAfterHlcForPeer<{ hlc: string }>(db, "hlc-4", "peer-a", 2);
+			expect(page3).toEqual([]);
 		});
 	});
 });

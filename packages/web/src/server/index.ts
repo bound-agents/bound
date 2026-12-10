@@ -65,6 +65,7 @@ export interface SyncAppConfig {
 		handleChangelogPush: (siteId: string, payload: ChangelogPushPayload) => void;
 		handleChangelogAck: (siteId: string, payload: ChangelogAckPayload) => void;
 		drainChangelog: (siteId: string) => void;
+		resumeChangelogDrain?: (siteId: string) => void;
 		handleRelaySend: (sourceSiteId: string, payload: RelaySendPayload) => void;
 		handleRelayAck: (sourceSiteId: string, payload: RelayAckPayload) => void;
 		handleSpoolTransfer: (sourceSiteId: string, payload: unknown) => void;
@@ -80,6 +81,7 @@ export interface SyncAppConfig {
 		handleRowPullAck: (siteId: string, payload: unknown) => void;
 		continueRowPull: (siteId: string) => void;
 		continueConsistencyStream: (siteId: string) => void;
+		handleVaultKeySync?: (siteId: string, payload: unknown) => void;
 	} | null;
 }
 

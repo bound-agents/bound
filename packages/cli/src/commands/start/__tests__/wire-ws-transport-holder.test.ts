@@ -35,6 +35,7 @@ function makeSpyTransport() {
 		handleChangelogPush: record("handleChangelogPush"),
 		handleChangelogAck: record("handleChangelogAck"),
 		drainChangelog: record("drainChangelog"),
+		resumeChangelogDrain: record("resumeChangelogDrain"),
 		handleRelaySend: record("handleRelaySend"),
 		handleRelayAck: record("handleRelayAck"),
 		handleSpoolTransfer: record("handleSpoolTransfer"),
@@ -51,6 +52,7 @@ function makeSpyTransport() {
 		handleRowPullAck: record("handleRowPullAck"),
 		continueRowPull: record("continueRowPull"),
 		continueConsistencyStream: record("continueConsistencyStream"),
+		handleVaultKeySync: record("handleVaultKeySync"),
 	});
 	return { transport: transport as never, calls };
 }

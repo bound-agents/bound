@@ -85,3 +85,25 @@ export function findChangeLogEntryByHlc<T>(db: Database, hlc: string): T | null 
 			.where("hlc", "=", hlc),
 	) as T | null;
 }
+
+/**
+ * Page through missed `change_log` entries after `afterHlc` with echo
+ * suppression (`site_id != excludeSiteId`), ordered by HLC ascending.
+ */
+export function listChangeLogEntriesAfterHlcForPeer<T>(
+	db: Database,
+	afterHlc: string,
+	excludeSiteId: string,
+	limit: number,
+): T[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("change_log")
+			.select(["hlc", "table_name", "row_id", "site_id", "timestamp", "row_data"])
+			.where("hlc", ">", afterHlc)
+			.where("site_id", "!=", excludeSiteId)
+			.orderBy("hlc", "asc")
+			.limit(limit),
+	) as T[];
+}

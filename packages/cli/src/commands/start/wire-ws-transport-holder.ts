@@ -37,6 +37,7 @@ export interface WsTransportHolder {
 	handleChangelogPush: (siteId: string, payload: Record<string, unknown>) => void;
 	handleChangelogAck: (siteId: string, payload: Record<string, unknown>) => void;
 	drainChangelog: (siteId: string) => void;
+	resumeChangelogDrain: (siteId: string) => void;
 	handleRelaySend: (sourceSiteId: string, payload: Record<string, unknown>) => void;
 	handleRelayAck: (sourceSiteId: string, payload: Record<string, unknown>) => void;
 	handleSpoolTransfer: (sourceSiteId: string, payload: unknown) => void;
@@ -53,6 +54,7 @@ export interface WsTransportHolder {
 	handleRowPullAck: (siteId: string, payload: unknown) => void;
 	continueRowPull: (siteId: string) => void;
 	continueConsistencyStream: (siteId: string) => void;
+	handleVaultKeySync: (siteId: string, payload: unknown) => void;
 }
 
 /**
@@ -76,6 +78,7 @@ const REQUIRED_HOLDER_METHODS: ReadonlyArray<keyof WsTransportHolder> = [
 	"handleChangelogPush",
 	"handleChangelogAck",
 	"drainChangelog",
+	"resumeChangelogDrain",
 	"handleRelaySend",
 	"handleRelayAck",
 	"handleSpoolTransfer",
@@ -92,6 +95,7 @@ const REQUIRED_HOLDER_METHODS: ReadonlyArray<keyof WsTransportHolder> = [
 	"handleRowPullAck",
 	"continueRowPull",
 	"continueConsistencyStream",
+	"handleVaultKeySync",
 ];
 
 /**

@@ -31,6 +31,7 @@ import {
 	isTableBucketDigests,
 	isTableStateDigest,
 	LOCAL_WORK_TARGET,
+	listChangeLogEntriesAfterHlcForPeer,
 	mergeDiffEntries,
 	mergeDiffPks,
 	mismatchedBuckets,
@@ -1187,49 +1188,40 @@ export class WsTransport {
 			}
 
 			const cursor = getPeerCursor(this.config.db, peerSiteId);
-			const lastSent = cursor?.last_sent ?? HLC_ZERO;
+			let cursorHlc = cursor?.last_sent ?? HLC_ZERO;
 
-			// Query missed entries with echo suppression
-			const allEntries = (
-				this.config.db
-					.query(
-						`SELECT hlc, table_name, row_id, site_id, timestamp, row_data
-					FROM change_log
-					WHERE hlc > ? AND site_id != ?
-					ORDER BY hlc ASC`,
-					)
-					.all(lastSent, peerSiteId) as Array<{
+			// Page through missed entries with echo suppression instead of materializing
+			// the entire change_log backlog into memory at once: when a peer is behind
+			// by thousands of rows and hits backpressure on the first batch, reading
+			// only one page keeps heap and SQLite I/O bounded.
+			const batchSize = 100;
+			let backpressured = false;
+			let totalEntries = 0;
+			let batchIndex = 0;
+
+			for (; !backpressured; batchIndex++) {
+				const rawRows = listChangeLogEntriesAfterHlcForPeer<{
 					hlc: string;
 					table_name: string;
 					row_id: string;
 					site_id: string;
 					timestamp: string;
 					row_data: string;
-				}>
-			).map((row): ChangeLogEntry => ({
-				hlc: row.hlc,
-				// biome-ignore lint/suspicious/noExplicitAny: table_name is string from DB query, ChangeLogEntry needs SyncedTableName
-				table_name: row.table_name as any,
-				row_id: row.row_id,
-				site_id: row.site_id,
-				timestamp: row.timestamp,
-				row_data: row.row_data,
-			}));
+				}>(this.config.db, cursorHlc, peerSiteId, batchSize);
 
-			if (allEntries.length === 0) {
-				this.config.logger?.debug("WsTransport drain - no missed entries", {
-					peerSiteId,
-				});
-				this.changelogResendNeeded.delete(peerSiteId);
-				__replicationTerminal = ["empty", 0];
-				return;
-			}
+				if (rawRows.length === 0) {
+					break;
+				}
 
-			const batchSize = 100;
-			let backpressured = false;
-
-			for (let i = 0; i < allEntries.length && !backpressured; i += batchSize) {
-				const batch = allEntries.slice(i, i + batchSize);
+				const batch: ChangeLogEntry[] = rawRows.map((row) => ({
+					hlc: row.hlc,
+					// biome-ignore lint/suspicious/noExplicitAny: table_name is string from DB query, ChangeLogEntry needs SyncedTableName
+					table_name: row.table_name as any,
+					row_id: row.row_id,
+					site_id: row.site_id,
+					timestamp: row.timestamp,
+					row_data: row.row_data,
+				}));
 
 				const wireEntries = toChangelogWireEntries(batch);
 
@@ -1238,8 +1230,8 @@ export class WsTransport {
 					if (!peer.sendFrame(frame)) {
 						this.config.logger?.warn("WsTransport drain backpressured", {
 							peerSiteId,
-							batchIndex: i / batchSize,
-							totalBatches: Math.ceil(allEntries.length / batchSize),
+							batchIndex,
+							sentEntries: totalEntries,
 						});
 						backpressured = true;
 						this.changelogResendNeeded.add(peerSiteId);
@@ -1248,16 +1240,30 @@ export class WsTransport {
 				}
 				if (!backpressured) {
 					const highestHlc = batch[batch.length - 1].hlc;
+					cursorHlc = highestHlc;
+					totalEntries += batch.length;
 					updatePeerCursor(this.config.db, peerSiteId, {
 						last_sent: highestHlc,
 					});
+					if (rawRows.length < batchSize) {
+						break;
+					}
 				}
+			}
+
+			if (totalEntries === 0 && !backpressured) {
+				this.config.logger?.debug("WsTransport drain - no missed entries", {
+					peerSiteId,
+				});
+				this.changelogResendNeeded.delete(peerSiteId);
+				__replicationTerminal = ["empty", 0];
+				return;
 			}
 
 			// Send drain_complete frame
 			if (!backpressured) {
 				this.changelogResendNeeded.delete(peerSiteId);
-				__replicationTerminal = ["completed", allEntries.length];
+				__replicationTerminal = ["completed", totalEntries];
 				const drainCompleteFrame = encodeFrame(
 					WsMessageType.DRAIN_COMPLETE,
 					{ success: true },
@@ -1267,10 +1273,10 @@ export class WsTransport {
 
 				this.config.logger?.debug("WsTransport drain completed", {
 					peerSiteId,
-					entryCount: allEntries.length,
+					entryCount: totalEntries,
 				});
 			} else {
-				__replicationTerminal = ["backpressured", allEntries.length];
+				__replicationTerminal = ["backpressured", totalEntries];
 			}
 		} catch (__drainError) {
 			__replicationFailed = true;
