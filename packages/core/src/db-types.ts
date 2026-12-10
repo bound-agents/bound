@@ -268,6 +268,11 @@ export const BOUND_TABLE_COLUMNS = {
 		hashed_at: "text",
 		bucket: "integer",
 	},
+	row_state_hash_schemas: {
+		table_name: "text",
+		columns: "text",
+		recorded_at: "text",
+	},
 	rss_feeds: {
 		id: "text",
 		name: "text",

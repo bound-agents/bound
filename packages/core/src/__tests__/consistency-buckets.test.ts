@@ -290,6 +290,18 @@ describe("row_state_hashes bucket migration (#410)", () => {
 		for (const pk of ["alpha", "beta", "m-1", crypto.randomUUID()]) {
 			db.run("INSERT INTO row_state_hashes VALUES ('messages', ?, 'h', 'now')", [pk]);
 		}
+		// Record the current messages column set so the cache is not discarded as
+		// one of unknown provenance; this test covers only the bucket backfill.
+		const reference = new Database(":memory:");
+		applySchema(reference);
+		const recorded = reference
+			.query("SELECT columns FROM row_state_hash_schemas WHERE table_name = 'messages'")
+			.get() as { columns: string };
+		reference.close();
+		db.run(
+			"CREATE TABLE row_state_hash_schemas (table_name TEXT PRIMARY KEY, columns TEXT NOT NULL, recorded_at TEXT NOT NULL) STRICT, WITHOUT ROWID",
+		);
+		db.run("INSERT INTO row_state_hash_schemas VALUES ('messages', ?, 'now')", [recorded.columns]);
 		applySchema(db);
 		installRowHashInvalidationTriggers(db);
 		const rows = db.query("SELECT pk, bucket FROM row_state_hashes").all() as Array<{

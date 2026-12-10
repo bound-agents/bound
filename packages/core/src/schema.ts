@@ -388,6 +388,18 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 			PRIMARY KEY (table_name, bucket)
 		) STRICT, WITHOUT ROWID
 	`);
+	// Host-local record of the column set each table's cached hashes were
+	// computed over. `computeRowStateHash` hashes every `SELECT *` column, so an
+	// `ALTER TABLE ... ADD/DROP COLUMN` changes every row's hash without firing a
+	// row trigger. A table whose column set differs from the recorded one (or
+	// has none recorded) has its cached row hashes and bucket digests discarded;
+	// otherwise a peer keeps advertising pre-migration hashes for rows it never
+	// rewrites, and every backfill re-pulls them without converging.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS row_state_hash_schemas (
+			table_name TEXT PRIMARY KEY, columns TEXT NOT NULL, recorded_at TEXT NOT NULL
+		) STRICT, WITHOUT ROWID
+	`);
 	const consistencyTables = new Set<string>(CONSISTENCY_TABLES);
 	for (const table of SYNCED_TABLE_NAMES) {
 		const exists = db
@@ -397,6 +409,7 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		validateColumnName(table);
 		const pk = getPkColumn(table);
 		validateColumnName(pk);
+		discardCachesOnColumnSetChange(db, table);
 		for (const [operation, references] of [
 			["insert", ["NEW"]],
 			["update", ["NEW", "OLD"]],
@@ -441,6 +454,27 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 			);
 		}
 	}
+}
+
+function discardCachesOnColumnSetChange(db: Database, table: string): void {
+	const columns = (db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
+		.map((column) => column.name)
+		.sort()
+		.join(",");
+	const recorded = db
+		.query<{ columns: string }, [string]>(
+			"SELECT columns FROM row_state_hash_schemas WHERE table_name = ?",
+		)
+		.get(table);
+	if (recorded?.columns === columns) return;
+	db.transaction(() => {
+		db.run("DELETE FROM row_state_hashes WHERE table_name = ?", [table]);
+		db.run("DELETE FROM table_bucket_digests WHERE table_name = ?", [table]);
+		db.run(
+			"INSERT INTO row_state_hash_schemas (table_name, columns, recorded_at) VALUES (?, ?, ?) ON CONFLICT(table_name) DO UPDATE SET columns = excluded.columns, recorded_at = excluded.recorded_at",
+			[table, columns, new Date().toISOString()],
+		);
+	})();
 }
 
 export function applySchema(db: Database): void {

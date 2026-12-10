@@ -8,7 +8,7 @@ import {
 	softDelete,
 	updateRow,
 } from "../change-log.js";
-import { computeTableStateDigest } from "../consistency.js";
+import { computeTableBucketDigests, computeTableStateDigest } from "../consistency.js";
 import { applyMetricsSchema } from "../metrics-schema.js";
 import { computeRowStateHash, getCachedRowStateHashes } from "../row-hash-cache.js";
 import { applySchema, installRowHashInvalidationTriggers } from "../schema.js";
@@ -201,6 +201,62 @@ describe("row state hash cache", () => {
 			db.query("SELECT 1 FROM row_state_hashes WHERE table_name = 'turns' AND pk = 't1'").get(),
 		).toBeNull();
 		db.close();
+	});
+
+	test("a column added by a schema migration invalidates that table's cached hashes and bucket digests", () => {
+		using db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		// Boot a pre-upgrade host whose turns table predates `substituted_from`.
+		db.run("ALTER TABLE turns DROP COLUMN substituted_from");
+		installRowHashInvalidationTriggers(db);
+		db.run(
+			"INSERT INTO turns (id, model_id, tokens_in, tokens_out, created_at) VALUES ('t1', 'm', 1, 1, 'now')",
+		);
+		db.run(
+			"INSERT INTO semantic_memory (id, key, value, created_at, modified_at) VALUES ('m1', 'key', 'value', 'now', 'now')",
+		);
+		getCachedRowStateHashes(db, "turns", ["t1"]);
+		getCachedRowStateHashes(db, "semantic_memory", ["m1"]);
+		computeTableBucketDigests(db, "turns");
+
+		// The upgrade's ADD COLUMN adds `"substituted_from":null` to every row's
+		// canonical image without firing any row trigger.
+		applyMetricsSchema(db);
+
+		const row = db.query("SELECT * FROM turns WHERE id = 't1'").get() as Record<string, unknown>;
+		const resolved = getCachedRowStateHashes(db, "turns", ["t1"]);
+		expect(resolved.cacheMissCount).toBe(1);
+		expect(resolved.hashes.get("t1")).toBe(computeRowStateHash(row, "turns"));
+		expect(computeTableBucketDigests(db, "turns").digests).toEqual(
+			computeTableBucketDigests(db, "turns", { force: true }).digests,
+		);
+		// Tables whose column set did not change keep their warm entries.
+		expect(getCachedRowStateHashes(db, "semantic_memory", ["m1"]).cacheHitCount).toBe(1);
+	});
+
+	test("a cache with no recorded column set is discarded once, then kept warm across reboots", () => {
+		using db = createCoreTestDb();
+		db.run(
+			"INSERT INTO semantic_memory (id, key, value, created_at, modified_at) VALUES ('m1', 'key', 'value', 'now', 'now')",
+		);
+		// A cache written before column sets were recorded may hold hashes of an
+		// older column set; nothing proves otherwise, so it must not be trusted.
+		db.run("DROP TABLE IF EXISTS row_state_hash_schemas");
+		dangerouslyExecuteRawWrite(db, {
+			sql: "INSERT OR REPLACE INTO row_state_hashes (table_name, pk, state_hash, hashed_at) VALUES ('semantic_memory', 'm1', 'stale', 'now')",
+			reason: "test seeds a pre-upgrade cache entry",
+		});
+		installRowHashInvalidationTriggers(db);
+		const row = db.query("SELECT * FROM semantic_memory WHERE id = 'm1'").get() as Record<
+			string,
+			unknown
+		>;
+		expect(getCachedRowStateHashes(db, "semantic_memory", ["m1"]).hashes.get("m1")).toBe(
+			computeRowStateHash(row),
+		);
+		installRowHashInvalidationTriggers(db);
+		expect(getCachedRowStateHashes(db, "semantic_memory", ["m1"]).cacheHitCount).toBe(1);
 	});
 
 	test("schema write seams invalidate cached rows", () => {
