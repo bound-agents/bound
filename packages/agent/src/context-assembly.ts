@@ -51,6 +51,7 @@ import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
 import {
 	type ClusterModelView,
 	composeStableVolatileSubsection,
+	fingerprintWithStableSeed,
 	hashStableVolatileInputs,
 	hashSystemPromptString,
 	loadClusterModels,
@@ -431,8 +432,13 @@ export interface VolatileContext {
 	 * window).
 	 */
 	stableContent: string;
-	/** True when Scenario A added a frozen sibling-summary seed to stableContent. */
-	hasStableCrossThreadSummarySeed: boolean;
+	/**
+	 * Scenario A's rendered sibling-summary seed lines, present only when
+	 * Scenario A folded them into `stableContent`. The cold path hands these to
+	 * the per-thread `StableSubsectionCache`, which freezes them with the rest
+	 * of the stable subsection for the TTL window.
+	 */
+	stableCrossThreadSeedLines: string[] | undefined;
 	/**
 	 * Varying lines: per-thread / per-turn content. Working Knowledge update
 	 * markers, Live State (cross-thread digest, task digest, file
@@ -696,9 +702,9 @@ function computeStablePrefixInputFingerprint(args: {
 	);
 
 	if (args.stableCrossThreadSummaries.length === 0) return baseFingerprint;
-	return hashSystemPromptString(
-		`${baseFingerprint}\n${renderCrossThreadSummaries(args.stableCrossThreadSummaries).lines.join("\n")}`,
-	);
+	return fingerprintWithStableSeed(baseFingerprint, {
+		crossThreadLines: renderCrossThreadSummaries(args.stableCrossThreadSummaries).lines,
+	});
 }
 
 /**
@@ -1276,7 +1282,10 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		baseline: enrichmentBaseline,
 		content,
 		stableContent,
-		hasStableCrossThreadSummarySeed: stableCrossThreadSummaries.length > 0,
+		stableCrossThreadSeedLines:
+			stableCrossThreadSummaries.length > 0
+				? renderCrossThreadSummaries(stableCrossThreadSummaries).lines
+				: undefined,
 		varyingContent,
 		tokenEstimate,
 		stableTokenEstimate,
@@ -1970,26 +1979,29 @@ Original output was too large for the context window. If you need the full conte
 		// Sits behind the system-level cache breakpoint, so steady-state runs reuse
 		// the prefix across turns and across threads.
 		//
-		// The per-thread stable cache intentionally covers only the thread-agnostic
-		// R-VC24 subsection. Scenario A's sibling-summary seed is a distinct,
-		// frozen per-thread snapshot, so send the freshly rendered stable content
-		// when present rather than dropping it behind the cache seam.
+		// The per-thread stable cache freezes the whole subsection for its TTL
+		// window, Scenario A's sibling-summary seed included: an aux or new
+		// thread rebuilds cold every turn, and re-rendering the seed (or any
+		// memory write) mid-thread would orphan its provider prompt cache. The
+		// seed is passed so a miss renders it; a hit serves the seed frozen at
+		// render time.
 		//
 		// The recorded fingerprint must describe the snapshot actually sent
 		// (#303): a cache hit returns the fingerprint captured when its bytes were
 		// rendered, never a fresh fingerprint of inputs that did not render them.
-		const cachedStable =
-			params.stableSubsectionCache && !volatileCtx.hasStableCrossThreadSummarySeed
-				? params.stableSubsectionCache.getSnapshot({
-						db,
-						threadId,
-						budgetPressure: false,
-						siteId,
-						// The assembly clock, not the wall clock, decides cache
-						// freshness and stamps the render time (R-UD4 purity).
-						nowMs: assemblyNowMs,
-					})
-				: undefined;
+		const cachedStable = params.stableSubsectionCache?.getSnapshot({
+			db,
+			threadId,
+			budgetPressure: false,
+			siteId,
+			seed:
+				volatileCtx.stableCrossThreadSeedLines !== undefined
+					? { crossThreadLines: volatileCtx.stableCrossThreadSeedLines }
+					: {},
+			// The assembly clock, not the wall clock, decides cache
+			// freshness and stamps the render time (R-UD4 purity).
+			nowMs: assemblyNowMs,
+		});
 		const stableContentForWire = cachedStable
 			? cachedStable.lines.join("\n")
 			: volatileCtx.stableContent;
@@ -2003,10 +2015,7 @@ Original output was too large for the context window. If you need the full conte
 			systemParts.push(wrappedStable);
 			sections[volatilePrefixSectionIndex] = {
 				name: "volatile-prefix",
-				tokens:
-					params.stableSubsectionCache && !volatileCtx.hasStableCrossThreadSummarySeed
-						? countTokens(wrappedStable)
-						: volatileCtx.stableTokenEstimate,
+				tokens: cachedStable ? countTokens(wrappedStable) : volatileCtx.stableTokenEstimate,
 			};
 		}
 		// Fingerprint and output hash share one scope: the stable volatile

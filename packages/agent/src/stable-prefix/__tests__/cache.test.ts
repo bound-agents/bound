@@ -43,6 +43,10 @@
  *
  *   K7 — bypassable. `invalidate(threadId)` forces the next `get` to
  *      re-collect.
+ *
+ *   K9 — Scenario A seed freezing. A seeded entry serves the seed lines
+ *      frozen at render time even when the caller's current seed differs;
+ *      a change in seed presence is a miss.
  */
 
 import type { Database } from "bun:sqlite";
@@ -56,7 +60,7 @@ import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { STABLE_SUBSECTION_TTL_MS, StableSubsectionCache } from "../cache";
 import { collectStableVolatileInputs } from "../collect";
 import { composeStableVolatileSubsection } from "../compose";
-import { hashStableVolatileInputs } from "../hash";
+import { fingerprintWithStableSeed, hashStableVolatileInputs } from "../hash";
 
 let tmpDir: string;
 let db: Database;
@@ -259,6 +263,86 @@ describe("StableSubsectionCache — invariant tests", () => {
 		});
 		expect(second.lines).toEqual(first.lines);
 		expect(second.inputFingerprint).toBe(fpAtRender);
+	});
+
+	it("K9: a seeded entry freezes the Scenario A seed with the subsection for the TTL window", () => {
+		clearMemory();
+		insertDetailEntry("seed-a", "2026-05-25T10:00:00Z");
+
+		const cache = new StableSubsectionCache();
+		const threadId = randomUUID();
+		const seedV1 = ["## Cross-thread context", "### Sibling", "summary v1"];
+		const seedV2 = ["## Cross-thread context", "### Sibling", "summary v2"];
+
+		const inputsAtRender = collectStableVolatileInputs(db, false);
+		const first = cache.getSnapshot({
+			db,
+			threadId,
+			budgetPressure: false,
+			seed: { crossThreadLines: seedV1 },
+			nowMs: T_NOW,
+		});
+		// Cold-start fidelity with a seed: the cache renders exactly what the
+		// renderer would, and fingerprints those exact inputs plus the seed.
+		expect(first.lines).toEqual(
+			composeStableVolatileSubsection(inputsAtRender, { crossThreadLines: seedV1 }),
+		);
+		expect(first.inputFingerprint).toBe(
+			fingerprintWithStableSeed(hashStableVolatileInputs(inputsAtRender), {
+				crossThreadLines: seedV1,
+			}),
+		);
+		expect(first.inputFingerprint).not.toBe(hashStableVolatileInputs(inputsAtRender));
+
+		// Both the sibling summary (seed content) and memory move mid-window.
+		insertDetailEntry("seed-b", "2026-05-25T11:00:00Z");
+		const hit = cache.getSnapshot({
+			db,
+			threadId,
+			budgetPressure: false,
+			seed: { crossThreadLines: seedV2 },
+			nowMs: T_NOW + 30 * 60 * 1000,
+		});
+		expect(hit.lines.join("\n")).toBe(first.lines.join("\n"));
+		expect(hit.lines).toContain("summary v1");
+		expect(hit.lines).not.toContain("summary v2");
+		expect(hit.inputFingerprint).toBe(first.inputFingerprint);
+		expect(hit.renderedAtMs).toBe(T_NOW);
+
+		// Seed presence flips (Scenario A -> B on first compaction): miss, and
+		// the re-render carries no seed and the unseeded fingerprint.
+		const unseeded = cache.getSnapshot({
+			db,
+			threadId,
+			budgetPressure: false,
+			nowMs: T_NOW + 31 * 60 * 1000,
+		});
+		expect(unseeded.lines).not.toContain("summary v1");
+		expect(unseeded.lines).toContain('<entry key="seed-b"/>');
+		expect(unseeded.inputFingerprint).toBe(
+			hashStableVolatileInputs(collectStableVolatileInputs(db, false)),
+		);
+		expect(unseeded.renderedAtMs).toBe(T_NOW + 31 * 60 * 1000);
+	});
+
+	it("K9: an unseeded entry is a miss when a seed appears", () => {
+		clearMemory();
+		insertDetailEntry("late-seed-a", "2026-05-25T10:00:00Z");
+
+		const cache = new StableSubsectionCache();
+		const threadId = randomUUID();
+		const first = cache.getSnapshot({ db, threadId, budgetPressure: false, nowMs: T_NOW });
+		const seeded = cache.getSnapshot({
+			db,
+			threadId,
+			budgetPressure: false,
+			seed: { crossThreadLines: ["late sibling summary"] },
+			nowMs: T_NOW + 1000,
+		});
+		expect(first.lines).not.toContain("late sibling summary");
+		expect(seeded.lines).toContain("late sibling summary");
+		expect(seeded.renderedAtMs).toBe(T_NOW + 1000);
+		expect(seeded.inputFingerprint).not.toBe(first.inputFingerprint);
 	});
 
 	it("STABLE_SUBSECTION_TTL_MS is 1h to align with Bedrock cache TTL", () => {

@@ -28,8 +28,9 @@ import type { DetailEntryView, MemoryEntryView, StableVolatileInputs } from "./t
 
 /**
  * Stable lines that are not part of `StableVolatileInputs`. Scenario A's
- * frozen cross-thread summary seed is per-thread, so it is fingerprinted
- * separately and never rides the thread-agnostic cache.
+ * frozen cross-thread summary seed is per-thread, so it rides the per-thread
+ * `StableSubsectionCache` entry alongside the base subsection and is
+ * fingerprinted into the same snapshot (`fingerprintWithStableSeed`).
  */
 export interface StableSubsectionSeed {
 	/** Rendered after the Discoverable Archive, preceded by a blank line. */

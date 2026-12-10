@@ -9,6 +9,7 @@ export { StableSubsectionCache, sharedStableSubsectionCache } from "./cache";
 export { loadClusterModels, projectStableVolatileInputs } from "./collect";
 export { composeStableVolatileSubsection } from "./compose";
 export {
+	fingerprintWithStableSeed,
 	hashStableVolatileInputs,
 	hashSystemPromptString,
 	STABLE_PREFIX_DRIFT_VERSION,

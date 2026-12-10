@@ -34,6 +34,14 @@
  *      window, repeated calls return byte-identical output even if the
  *      underlying DB state mutated between calls.
  *
+ * Scenario A (#178). A never-compacted thread carries a frozen sibling-summary
+ * seed on its stable channel. The seed is per-thread, and so is this cache, so
+ * the seed is rendered into the cached bytes and frozen with them: sibling
+ * summaries that regenerate mid-window do not re-render the prefix. The entry
+ * records whether it was seeded, and a call whose seed presence differs is a
+ * miss — the Scenario A → B transition (first compaction) drops the seed
+ * instead of duplicating it beside Scenario B's varying delta.
+ *
  * The cache is per-process / per-host. It does NOT need cross-host sync
  * because `last_accessed_at` is a per-host hint by design. Cache TTL aligns
  * with the Bedrock prompt cache TTL (1h) so cache window flips coincide
@@ -42,8 +50,8 @@
 
 import type { Database } from "bun:sqlite";
 import { collectStableVolatileInputs } from "./collect";
-import { composeStableVolatileSubsection } from "./compose";
-import { hashStableVolatileInputs } from "./hash";
+import { composeStableVolatileSubsection, type StableSubsectionSeed } from "./compose";
+import { fingerprintWithStableSeed, hashStableVolatileInputs } from "./hash";
 
 /** TTL window matching the Bedrock 1h prompt cache TTL. */
 export const STABLE_SUBSECTION_TTL_MS = 60 * 60 * 1000;
@@ -54,6 +62,8 @@ interface CachedEntry {
 	inputFingerprint: string;
 	createdAtMs: number;
 	budgetPressure: boolean;
+	/** Whether `lines` carry a Scenario A cross-thread seed. */
+	seeded: boolean;
 }
 
 /**
@@ -84,6 +94,13 @@ export interface GetStableSubsectionParams {
 	 * process, so it does NOT participate in the per-thread cache key.
 	 */
 	siteId?: string;
+	/**
+	 * Scenario A's cross-thread seed as rendered by the caller on THIS call.
+	 * Used only on a miss: a hit returns the seed frozen at render time even if
+	 * the caller's current seed lines differ. Seed presence (not content)
+	 * participates in the hit test.
+	 */
+	seed?: StableSubsectionSeed;
 	/** TTL override for tests. Defaults to STABLE_SUBSECTION_TTL_MS. */
 	ttlMs?: number;
 	/** Wall-clock override for tests. Defaults to Date.now(). */
@@ -124,10 +141,13 @@ export class StableSubsectionCache {
 		// background sweeping.
 		this.scavenge(ttlMs, nowMs);
 
+		const seed = params.seed ?? {};
+		const seeded = seed.crossThreadLines !== undefined;
 		const cached = this.entries.get(params.threadId);
 		if (
 			cached &&
 			cached.budgetPressure === params.budgetPressure &&
+			cached.seeded === seeded &&
 			nowMs - cached.createdAtMs < ttlMs
 		) {
 			return {
@@ -138,13 +158,14 @@ export class StableSubsectionCache {
 		}
 
 		const inputs = collectStableVolatileInputs(params.db, params.budgetPressure, params.siteId);
-		const lines = composeStableVolatileSubsection(inputs);
-		const inputFingerprint = hashStableVolatileInputs(inputs);
+		const lines = composeStableVolatileSubsection(inputs, seed);
+		const inputFingerprint = fingerprintWithStableSeed(hashStableVolatileInputs(inputs), seed);
 		this.entries.set(params.threadId, {
 			lines,
 			inputFingerprint,
 			createdAtMs: nowMs,
 			budgetPressure: params.budgetPressure,
+			seeded,
 		});
 		return { lines, inputFingerprint, renderedAtMs: nowMs };
 	}

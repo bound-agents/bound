@@ -30,6 +30,7 @@
  */
 
 import { compareBytewise } from "@bound/shared";
+import type { StableSubsectionSeed } from "./compose";
 import type { StableVolatileInputs } from "./types";
 
 /**
@@ -93,6 +94,25 @@ export function hashStableVolatileInputs(inputs: StableVolatileInputs): string {
 	const hasher = new Bun.CryptoHasher("sha256");
 	hasher.update(JSON.stringify(canonical));
 	return hasher.digest("hex").slice(0, HASH_HEX_LENGTH);
+}
+
+/**
+ * Fold Scenario A's frozen cross-thread seed into a base input fingerprint.
+ *
+ * The seed is not part of `StableVolatileInputs` (it is per-thread, not
+ * thread-agnostic), but its rendered lines ride the stable subsection bytes,
+ * so the fingerprint that describes those bytes must cover them. An absent
+ * seed leaves the base fingerprint untouched, so unseeded threads record the
+ * same fingerprint they always have. The cold path and the per-thread cache
+ * both route through this helper, so a cache miss records exactly the
+ * fingerprint an uncached assembly would.
+ */
+export function fingerprintWithStableSeed(
+	baseFingerprint: string,
+	seed: StableSubsectionSeed,
+): string {
+	if (seed.crossThreadLines === undefined) return baseFingerprint;
+	return hashSystemPromptString(`${baseFingerprint}\n${seed.crossThreadLines.join("\n")}`);
 }
 
 interface CanonicalInputs {
