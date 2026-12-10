@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
 	buildPolicy,
 	checkReadPath,
@@ -912,7 +912,10 @@ describe("buildPolicy .git carve-out on darwin (#544)", () => {
 	let base: string;
 
 	beforeEach(() => {
-		base = realpathSync(mkdtempSync(join(tmpdir(), "carveout-policy-")));
+		// Long-path canonical form: on Windows, tmpdir() can be an 8.3 short name
+		// (RUNNER~1) that JS realpathSync keeps, while git reports and the policy
+		// carries the long name (runneradmin).
+		base = realpathSync.native(mkdtempSync(join(tmpdir(), "carveout-policy-")));
 	});
 
 	afterEach(() => {
@@ -920,7 +923,9 @@ describe("buildPolicy .git carve-out on darwin (#544)", () => {
 	});
 
 	function isUnder(path: string, roots: string[]): boolean {
-		return roots.some((r) => path === r || path.startsWith(`${r}/`));
+		return roots.some(
+			(r) => path === r || path.startsWith(`${r}/`) || path.startsWith(`${r}${sep}`),
+		);
 	}
 
 	it("nests the linked worktree's common config and hooks under a writable root as read-only", () => {
@@ -942,7 +947,7 @@ describe("buildPolicy .git carve-out on darwin (#544)", () => {
 			"x",
 		]);
 		run(["-C", repo, "worktree", "add", "-q", "-b", "wt", worktree]);
-		const common = realpathSync(join(repo, ".git"));
+		const common = realpathSync.native(join(repo, ".git"));
 
 		const cfg = resolveSandboxConfig(undefined, worktree);
 		const { readonlyPaths, readwritePaths } = buildPolicy(worktree, cfg, "darwin").filesystem;

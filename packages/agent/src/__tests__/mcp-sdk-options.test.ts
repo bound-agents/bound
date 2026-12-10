@@ -3,6 +3,11 @@ import { initTelemetry, mcpSdkOptions, shutdownTelemetry } from "@bound/shared";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import {
+	AggregationTemporality,
+	InMemoryMetricExporter,
+	PeriodicExportingMetricReader,
+} from "@opentelemetry/sdk-metrics";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { z } from "zod";
 
@@ -50,7 +55,17 @@ afterEach(async () => {
 describe("MCP SDK options wired to Bound telemetry and logging", () => {
 	it("records linked client and server spans once Bound telemetry is on", async () => {
 		const exporter = new InMemorySpanExporter();
-		initTelemetry("test-service", { enabled: true, traceExporter: exporter });
+		// In-memory exporters for both signals: the default OTLP metric exporter
+		// would flush to localhost:4318 on shutdown, and with no collector its
+		// retries outlast the hook timeout and leave the provider installed.
+		initTelemetry("test-service", {
+			enabled: true,
+			traceExporter: exporter,
+			metricReader: new PeriodicExportingMetricReader({
+				exporter: new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE),
+				exportIntervalMillis: 60_000,
+			}),
+		});
 		const { client, close } = await connectPair(recordingLogger());
 		try {
 			const result = await client.callTool({ name: "echo", arguments: { text: "hi" } });
@@ -76,6 +91,7 @@ describe("MCP SDK options wired to Bound telemetry and logging", () => {
 	});
 
 	it("records no MCP spans while Bound telemetry is off", async () => {
+		expect(mcpSdkOptions(recordingLogger()).openTelemetry).toBe(false);
 		const { client, close } = await connectPair(recordingLogger());
 		try {
 			await client.callTool({ name: "echo", arguments: { text: "hi" } });
