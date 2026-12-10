@@ -184,7 +184,7 @@ test.describe("Built-in document viewer (#553)", () => {
 		);
 		await expect(app.locator("#L100")).toHaveClass(/focus/);
 		await expect(app.locator("#L105")).toHaveClass(/hl/);
-		await expect(app.locator("#L700")).not.toHaveClass(/focus/);
+		await expect(app.locator("#L700")).toHaveCount(0);
 		await expect(app.locator("#meta")).toContainText("focus 100–100");
 	});
 
