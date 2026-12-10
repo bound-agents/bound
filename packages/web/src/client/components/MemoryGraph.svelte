@@ -1293,9 +1293,6 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.splash-dots span {
-			animation: none;
-		}
 		.bar-segment,
 		.pin-chip,
 		.interchange,

@@ -121,17 +121,6 @@
 		padding: 32px;
 	}
 
-	.backdrop-close {
-		position: absolute;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-		background: none;
-		border: none;
-		cursor: default;
-		padding: 0;
-	}
-
 	.modal-panel {
 		position: relative;
 		z-index: 1;

@@ -15,7 +15,7 @@
 		type StreamingToolInput,
 	} from "@bound/shared/streaming-tool-input";
 	import { ChevronLeft, Paperclip, Pencil } from "lucide-svelte";
-	import { onDestroy, onMount, tick } from "svelte";
+	import { onDestroy, onMount, tick, untrack } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ContextDebugPanel from "../components/ContextDebugPanel.svelte";
 	import LineBadge from "../components/LineBadge.svelte";
@@ -80,8 +80,8 @@
 		metadata?: string | Record<string, unknown> | null;
 	}
 
-	const cachedThread = peekCache<ThreadDetail>(`thread:${threadId}`);
-	const cachedMessages = peekCache<LocalMessage[]>(`thread:${threadId}:messages`);
+	const cachedThread = untrack(() => peekCache<ThreadDetail>(`thread:${threadId}`));
+	const cachedMessages = untrack(() => peekCache<LocalMessage[]>(`thread:${threadId}:messages`));
 	let messages = $state<LocalMessage[]>(cachedMessages ?? []);
 	let inputText = $state("");
 	let sending = $state(false);

@@ -126,15 +126,7 @@ function forbidNativeAddonLoadersPlugin(): Plugin {
 }
 
 export default defineConfig({
-	plugins: [
-		nodeStubsPlugin(),
-		svelte({
-			compilerOptions: {
-				generate: "client",
-			},
-		}),
-		forbidNativeAddonLoadersPlugin(),
-	],
+	plugins: [nodeStubsPlugin(), svelte(), forbidNativeAddonLoadersPlugin()],
 	root: ".",
 	resolve: {
 		conditions: ["browser", "import", "module"],

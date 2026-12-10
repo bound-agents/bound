@@ -63,8 +63,8 @@
 	}
 
 	// A stray click outside the panel must not discard unsaved edits.
-	function handleBackdropClick(): void {
-		if (!dirty) onClose();
+	function handleBackdropClick(e: MouseEvent): void {
+		if (e.target === e.currentTarget && !dirty) onClose();
 	}
 
 	async function submitEdit(): Promise<void> {
@@ -86,18 +86,10 @@
 	}
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <svelte:window onkeydown={handleKeydown} />
 
 <div class="modal-backdrop" onclick={handleBackdropClick} role="presentation">
-	<div
-		class="modal-panel"
-		role="dialog"
-		aria-modal="true"
-		aria-label="Edit Skill"
-		tabindex="-1"
-		onclick={(e) => e.stopPropagation()}
-	>
+	<div class="modal-panel" role="dialog" aria-modal="true" aria-label="Edit Skill" tabindex="-1">
 		<header class="modal-header">
 			<h2>Edit Skill</h2>
 			<div class="skill-name-badge">{skill.name}</div>

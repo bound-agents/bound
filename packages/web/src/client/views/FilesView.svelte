@@ -20,7 +20,8 @@
 	let { embedded = false }: { embedded?: boolean } = $props();
 
 	const cachedFiles = peekCache<FileMetadata[]>("files");
-	let tree: FileTreeNode[] = $state(cachedFiles ? buildFileTree(cachedFiles) : []);
+	const initialTree = cachedFiles ? buildFileTree(cachedFiles) : [];
+	let tree: FileTreeNode[] = $state(initialTree);
 	let loading = $state(!cachedFiles);
 	let error = $state<string | null>(null);
 
@@ -46,7 +47,7 @@
 	let initialized = Boolean(cachedFiles);
 
 	if (cachedFiles) {
-		for (const node of tree) expandAllRecursive(node);
+		for (const node of initialTree) expandAllRecursive(node);
 	}
 
 	async function loadFiles(force = false): Promise<void> {

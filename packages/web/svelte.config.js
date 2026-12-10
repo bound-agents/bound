@@ -1,5 +1,1 @@
-export default {
-	compilerOptions: {
-		generate: "client",
-	},
-};
+export default {};

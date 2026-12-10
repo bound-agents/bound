@@ -1173,7 +1173,6 @@
 
 	.model-item:focus-visible,
 	button:focus-visible,
-	select:focus-visible,
 	input:focus-visible {
 		outline: 2px solid var(--accent);
 		outline-offset: 1px;
@@ -1182,8 +1181,7 @@
 	@media (max-width: 640px) {
 		.r-order button,
 		.toggle,
-		.model-item,
-		.fallback select {
+		.model-item {
 			min-height: 44px;
 		}
 		.r-order button {

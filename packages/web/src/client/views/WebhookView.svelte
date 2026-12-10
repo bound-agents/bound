@@ -702,13 +702,6 @@
 </Page>
 
 <style>
-	.state {
-		padding: 40px 16px;
-		text-align: center;
-		color: var(--ink-3);
-		font-style: italic;
-	}
-
 	.error-banner {
 		display: flex;
 		align-items: center;

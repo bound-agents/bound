@@ -312,7 +312,6 @@
 	}
 	.connect input,
 	.connect select,
-	.editor-form input,
 	.editor-form select,
 	.meta select {
 		font-size: 13px;
