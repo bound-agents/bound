@@ -21,6 +21,7 @@ import {
 	createClusterFs,
 	createSandbox,
 	hydrateWorkspace,
+	sameUnkernelNetworkPolicy,
 } from "@bound/sandbox";
 import { formatError } from "@bound/shared";
 import { timeStepAsync } from "./phase-timing.js";
@@ -159,7 +160,7 @@ export async function applySandboxNetworkPolicy(
 ): Promise<void> {
 	if (!sandbox) return;
 	const network = resolveSandboxNetworkPolicy(appContext.optionalConfig.network);
-	if (sandbox.executor.network === network) return;
+	if (sameUnkernelNetworkPolicy(sandbox.executor.network, network)) return;
 	await sandbox.executor.setNetwork(network);
 	appContext.logger.info("[sandbox] Network policy changed on reload", { network });
 }
@@ -167,6 +168,7 @@ export async function applySandboxNetworkPolicy(
 /**
  * The bms_bash guest's network policy from `network.json`. The jail is
  * opt-in: no file, or `jail` unset/false, gives the guest network access.
+ * `allowed_hosts` narrows that access to the listed host names (#551).
  * A present-but-invalid file fails closed to `"deny"`, since the operator
  * may have meant to turn the jail on.
  */
@@ -175,5 +177,7 @@ export function resolveSandboxNetworkPolicy(
 ): UnkernelNetworkPolicy {
 	if (!result) return "allow";
 	if (!result.ok) return "deny";
-	return result.value.jail ? "deny" : "allow";
+	if (result.value.jail) return "deny";
+	if (result.value.allowed_hosts) return { allowedHosts: result.value.allowed_hosts };
+	return "allow";
 }

@@ -4,6 +4,10 @@
  * Secrets are write-only: `--headers-stdin` and `--client-secret-stdin` read
  * plaintext from stdin, the daemon seals it into the replicated credential
  * store, and every listing prints booleans, never values.
+ *
+ * `boundctl mcp enable|disable` (#556) flips the cluster-wide per-server
+ * toggle (#167) through `/api/mcp/servers/:server/enabled`, the same route the
+ * web UI's System Map switch uses. It applies to every server source.
  */
 
 import { BoundApiError, BoundClient, BoundNotRunningError } from "@bound/client";
@@ -193,4 +197,20 @@ export async function mcpRemove(
 ): Promise<void> {
 	await call(opts.url, () => clientFor(opts).deleteRemoteMcpServer(name));
 	out(`Removed ${name}`);
+}
+
+/** Switch one MCP server on (`enabled: true`) or off cluster-wide. */
+export async function mcpSetEnabled(
+	name: string,
+	enabled: boolean,
+	opts: McpCommandOptions,
+	out: Out = console.log,
+): Promise<void> {
+	const result = await call(opts.url, () => clientFor(opts).setMcpServerEnabled(name, enabled));
+	const state = enabled ? "enabled" : "disabled";
+	out(
+		result.changed
+			? `${state[0]?.toUpperCase()}${state.slice(1)} ${name}`
+			: `${name} is already ${state}`,
+	);
 }

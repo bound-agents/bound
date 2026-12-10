@@ -365,6 +365,45 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		).toThrow(TypeError);
 	});
 
+	test("an allowedHosts policy boots over wisp to a per-VM relay that closes with the VM (#551)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const bootNets: Array<{ kind: string; backend: { kind: string; servers?: string } }> = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			network: { allowedHosts: ["api.github.com"] },
+			loadModule: fakeLoader(async (opts) => {
+				bootNets.push((opts as unknown as { net: (typeof bootNets)[number] }).net);
+				return fakeVm(ok).vm;
+			}),
+		});
+		expect(executor.network).toEqual({ allowedHosts: ["api.github.com"] });
+		await executor.exec("true");
+		const net = bootNets[0];
+		expect(net?.kind).toBe("net");
+		expect(net?.backend.kind).toBe("wisp");
+		const url = net?.backend.servers as string;
+		expect(url).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]+$/);
+		const httpUrl = url.replace(/^ws/, "http");
+		expect((await fetch(httpUrl)).status).toBe(426);
+
+		// The same list in another order keeps the warm VM; a new list reboots it.
+		await executor.setNetwork({ allowedHosts: ["api.github.com", "api.github.com"] });
+		expect(executor.warm).toBe(true);
+		await executor.setNetwork({ allowedHosts: ["example.com"] });
+		expect(executor.warm).toBe(false);
+		await expect(fetch(httpUrl)).rejects.toThrow();
+
+		expect(() => executor.setNetwork({ allowedHosts: [] })).toThrow(TypeError);
+		expect(() =>
+			createUnkernelExecutor({
+				clusterFs: fs,
+				network: { allowedHosts: [1] } as unknown as { allowedHosts: string[] },
+			}),
+		).toThrow(TypeError);
+		await executor.dispose();
+	});
+
 	test("setNetwork stops a warm VM booted under the old policy; the next exec boots under the new one", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const bootNets: unknown[] = [];

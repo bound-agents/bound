@@ -31,7 +31,7 @@ import {
 import { runDrain } from "./commands/drain.js";
 import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
 import { runKeygen, runPubkey } from "./commands/keygen.js";
-import { mcpAdd, mcpList, mcpRemove, mcpUpdate } from "./commands/mcp.js";
+import { mcpAdd, mcpList, mcpRemove, mcpSetEnabled, mcpUpdate } from "./commands/mcp.js";
 import {
 	runMemoryForget,
 	runMemoryGet,
@@ -114,6 +114,8 @@ COMMANDS:
   mcp add <name>             Register a remote MCP server (--url, --headers-stdin, --oauth, ...)
   mcp update <name>          Update a cluster-registered remote MCP server
   mcp remove <name>          Remove a cluster-registered remote MCP server and its credentials
+  mcp enable <name>          Switch an MCP server back on for the whole cluster
+  mcp disable <name>         Switch an MCP server off for the whole cluster (any source)
   memory list                List memory entries (--tier, --prefix, --search, --agent)
   memory search <text>       Search memory keys and values
   memory get <key>           Show an entry's value, metadata, and edges
@@ -317,7 +319,7 @@ const FAMILY_USAGE = {
 	config: "Usage: boundctl config {reload <target>|consolidate [--write] [--remove-legacy]}",
 	skill: "Usage: boundctl skill {list|view|delete|import}",
 	credential: "Usage: boundctl credential {list|set|delete|set-owner|rotate-key|prune-keys}",
-	mcp: "Usage: boundctl mcp {list|add|update|remove}",
+	mcp: "Usage: boundctl mcp {list|add|update|remove|enable|disable}",
 	memory: "Usage: boundctl memory {list|search|get|set|tier|forget}",
 	webhook:
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
@@ -1572,6 +1574,42 @@ const mcpRoutes = buildRouteMap({
 				}
 				const out = (line: string) => this.io.log(line);
 				exitWith(this, await guarded(this.io, "mcp remove", () => mcpRemove(name, flags, out)));
+			},
+		}),
+		enable: buildCommand({
+			docs: { brief: "Switch an MCP server back on for the whole cluster" },
+			parameters: {
+				flags: { url: credentialUrlFlag },
+				positional: optionalPositional("name", "Server name"),
+			},
+			async func(this: CliContext, flags: { url?: string }, name?: string) {
+				if (!name) {
+					this.io.error("Error: Usage: boundctl mcp enable <name>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "mcp enable", () => mcpSetEnabled(name, true, flags, out)),
+				);
+			},
+		}),
+		disable: buildCommand({
+			docs: { brief: "Switch an MCP server off for the whole cluster (any source)" },
+			parameters: {
+				flags: { url: credentialUrlFlag },
+				positional: optionalPositional("name", "Server name"),
+			},
+			async func(this: CliContext, flags: { url?: string }, name?: string) {
+				if (!name) {
+					this.io.error("Error: Usage: boundctl mcp disable <name>");
+					return exitWith(this, 1);
+				}
+				const out = (line: string) => this.io.log(line);
+				exitWith(
+					this,
+					await guarded(this.io, "mcp disable", () => mcpSetEnabled(name, false, flags, out)),
+				);
 			},
 		}),
 		[UNKNOWN_ROUTE]: unknownSubcommand({}, (io, input) => {

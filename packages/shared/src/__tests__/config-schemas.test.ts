@@ -1302,6 +1302,43 @@ describe("Config schemas", () => {
 			expect(networkSchema.safeParse({ jail: true, jailed: true }).success).toBe(false);
 		});
 
+		it("accepts a host-name allowlist and normalizes it (#551)", () => {
+			const parsed = networkSchema.parse({
+				allowed_hosts: ["API.GitHub.com.", "*.githubusercontent.com", "api.github.com", "10.0.0.5"],
+			});
+			expect(parsed).toEqual({
+				jail: false,
+				allowed_hosts: ["api.github.com", "*.githubusercontent.com", "10.0.0.5"],
+			});
+			expect(networkSchema.parse({ jail: false })).toEqual({ jail: false });
+		});
+
+		for (const bad of [
+			"https://api.github.com",
+			"api.github.com:443",
+			"api.github.com/repos",
+			"*",
+			"*.",
+			"a..b",
+			"",
+		]) {
+			it(`rejects the non-host-name allowed_hosts entry ${JSON.stringify(bad)} (#551)`, () => {
+				const result = networkSchema.safeParse({ allowed_hosts: [bad] });
+				expect(result.success).toBe(false);
+				if (!result.success) expect(result.error.message).toContain("host names only");
+			});
+		}
+
+		it("rejects an empty allowlist and allowed_hosts combined with jail: true (#551)", () => {
+			expect(networkSchema.safeParse({ allowed_hosts: [] }).success).toBe(false);
+			const both = networkSchema.safeParse({ jail: true, allowed_hosts: ["a.example"] });
+			expect(both.success).toBe(false);
+			if (!both.success) {
+				expect(both.error.issues[0]?.path).toEqual(["allowed_hosts"]);
+				expect(both.error.issues[0]?.message).toContain("cannot be combined with network.jail");
+			}
+		});
+
 		for (const [key, value] of [
 			["allowedUrlPrefixes", ["https://api.example.com"]],
 			["allowedMethods", ["GET"]],

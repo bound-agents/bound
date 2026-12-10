@@ -53,7 +53,7 @@ All configuration lives in one file, `config.js` or `config.json`, with one top-
 |---------|------------------------|----------|---------|
 | `allowlist` | [`allowlist.js` / `allowlist.json`](#allowlistjs--allowlistjson) | Yes | Who may talk to the agent |
 | `models` | [`model_backends.js` / `model_backends.json`](#model_backendsjs--model_backendsjson) | Yes | LLM backends, routing, pricing, caching |
-| `network` | [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and outbound HTTP policy |
+| `network` | [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and host-name allowlist |
 | `platforms` | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, Telegram) |
 | `sync` | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
 | `keyring` | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
@@ -297,18 +297,34 @@ For how a model hint resolves to a backend, see
 
 ## `network.js` / `network.json`
 
-Sandbox network jail for the `bms_bash` guest. The guest's network access is all-or-nothing.
-Bound's own provider, sync, platform, and MCP clients are unaffected.
+Sandbox network policy for the `bms_bash` guest: no network, the host's network, or the host's
+network narrowed to a list of host names. Bound's own provider, sync, platform, and MCP clients
+are unaffected.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `jail` | bool | `false` | When `true`, boots the `bms_bash` guest without a network device (loopback only). When `false` or omitted, the guest has direct network access through the host's sockets. |
+| `allowed_hosts` | string[] | unset | Host names the guest may connect to, on any port. Entries are exact names (`api.github.com`), `*.` wildcards that match every subdomain but not the apex (`*.githubusercontent.com`), or IPv4 addresses. When set, every other host and all UDP traffic is refused. Cannot be combined with `jail: true`. |
 
-`jail` is the only field. Bound does not filter guest traffic by URL, HTTP method, or header, so
-it rejects `allowedUrlPrefixes`, `allowedMethods`, and `transform` with a validation error that
-names the field. Remove them and choose `jail: true` or `jail: false`. If the `network` section
-is present at startup or on reload but fails validation, Bound fails closed and boots the
-`bms_bash` guest without network access.
+```json
+{
+  "network": {
+    "allowed_hosts": ["api.github.com", "*.githubusercontent.com", "registry.npmjs.org"]
+  }
+}
+```
+
+`allowed_hosts` matches the host name the guest connects to, and Bound connects to that same name
+itself, so a guest cannot reach an unlisted server by spoofing a name. A connection to a bare IP
+address is allowed only when that address is listed. Entries must be host names: a value with a
+scheme, port, or path, such as `https://api.github.com`, fails validation. A refused connection
+reaches the guest as a reset connection, not a DNS failure.
+
+Bound does not filter guest traffic by URL, HTTP method, or header, so it rejects
+`allowedUrlPrefixes`, `allowedMethods`, and `transform` with a validation error that names the
+field. Remove them and choose `jail`, `allowed_hosts`, or neither. If the `network` section is
+present at startup or on reload but fails validation, Bound fails closed and boots the `bms_bash`
+guest without network access.
 
 ---
 

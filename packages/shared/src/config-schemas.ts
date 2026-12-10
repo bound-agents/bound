@@ -576,6 +576,23 @@ function unsupportedNetworkKey(key: (typeof UNSUPPORTED_NETWORK_KEYS)[number]) {
 		.optional();
 }
 
+/**
+ * One `network.allowed_hosts` entry: a DNS host name (`api.github.com`), a
+ * `*.` wildcard that matches every subdomain but not the apex
+ * (`*.githubusercontent.com`), or an IPv4 literal. Never a URL, port, or path.
+ */
+const ALLOWED_HOST_PATTERN =
+	/^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$/i;
+
+const allowedHostSchema = z
+	.string()
+	.max(253)
+	.regex(ALLOWED_HOST_PATTERN, {
+		error:
+			'network.allowed_hosts entries are host names only (e.g. "api.github.com" or "*.github.com"), with no scheme, port, or path',
+	})
+	.transform((host) => host.toLowerCase().replace(/\.$/, ""));
+
 export const networkSchema = z
 	.object({
 		/**
@@ -584,10 +601,29 @@ export const networkSchema = z
 		 * `false` it reaches the network through the host's sockets.
 		 */
 		jail: z.boolean().default(false),
+		/**
+		 * Host-name allowlist for the bms_bash guest (#551). When set, the guest's
+		 * TCP connections reach only these names, on any port; everything else,
+		 * and UDP, is refused. Matching is by host name only, never by URL,
+		 * method, or header. Cannot be combined with `jail: true`.
+		 */
+		allowed_hosts: z.array(allowedHostSchema).min(1).optional(),
 		...Object.fromEntries(UNSUPPORTED_NETWORK_KEYS.map((key) => [key, unsupportedNetworkKey(key)])),
 	})
 	.strict()
-	.transform(({ jail }) => ({ jail }));
+	.superRefine((value, ctx) => {
+		if (value.jail && value.allowed_hosts) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["allowed_hosts"],
+				message:
+					"network.allowed_hosts cannot be combined with network.jail: true. A jailed guest has no network device; remove one of the two.",
+			});
+		}
+	})
+	.transform(({ jail, allowed_hosts }) =>
+		allowed_hosts ? { jail, allowed_hosts: [...new Set(allowed_hosts)] } : { jail },
+	);
 
 export type NetworkConfig = z.infer<typeof networkSchema>;
 

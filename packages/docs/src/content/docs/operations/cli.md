@@ -669,11 +669,14 @@ boundctl mcp list [--url URL]
 boundctl mcp add NAME --server-url SERVER_URL [OPTIONS] [--url URL]
 boundctl mcp update NAME [OPTIONS] [--url URL]
 boundctl mcp remove NAME [--url URL]
+boundctl mcp enable NAME [--url URL]
+boundctl mcp disable NAME [--url URL]
 ```
 
-These commands manage cluster-registered remote HTTP MCP servers through the running daemon's web
-API (`--url`, default `http://localhost:3001`), replicating changes to every host. Static headers
-and OAuth client secrets are write-only and sealed in the replicated credential store.
+These commands manage MCP servers through the running daemon's web API (`--url`, default
+`http://localhost:3001`), replicating changes to every host. `list`, `add`, `update`, and `remove`
+work on cluster-registered remote HTTP MCP servers. Static headers and OAuth client secrets are
+write-only and sealed in the replicated credential store.
 
 | Command | Effect |
 | --- | --- |
@@ -681,6 +684,11 @@ and OAuth client secrets are write-only and sealed in the replicated credential 
 | `add` | Register a new remote HTTP MCP server across the cluster. Requires `--server-url`. |
 | `update` | Update an existing cluster-registered server, preserving omitted fields and existing sealed credentials. |
 | `remove` | Remove the server registration and delete its stored credentials across the cluster. |
+| `enable` | Switch a server back on for the whole cluster. |
+| `disable` | Switch a server off for the whole cluster without removing it. Works on every MCP server: ones in a host's `mcp` config, cluster-registered remote servers, BMS-jailed servers, and built-in servers. The agent loses that server's commands on every host until you run `enable`; its configuration and credentials stay in place. |
+
+`enable` and `disable` set the same switch as the per-server toggle in the web UI. Running either
+one when the server is already in that state changes nothing and says so.
 
 Options for `add` and `update`:
 
@@ -701,6 +709,8 @@ printf '{"Authorization":"Bearer example-token"}' | boundctl mcp add api --serve
 boundctl mcp add acme --server-url https://mcp.acme.com/mcp --oauth --scopes "read write"
 boundctl mcp list
 boundctl mcp remove docs
+boundctl mcp disable github
+boundctl mcp enable github
 ```
 
 See [Register a remote server cluster-wide](/bound/integrations/mcp-servers/#register-a-remote-server-cluster-wide)

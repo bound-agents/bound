@@ -24,7 +24,9 @@
  * Containment:
  * - Network follows `network`: `"deny"` (the default) never passes `net`, so
  *   the guest has only `lo`; `"allow"` gives it an `eth0` over the host's
- *   sockets (unkernel's `direct` backend).
+ *   sockets (unkernel's `direct` backend); `{ allowedHosts }` gives it an
+ *   `eth0` over the `wisp` backend, pointed at a per-VM host-name allowlist
+ *   relay on this thread (`host-allowlist-relay.ts`).
  * - A fixed guest memory size (`memoryMiB`, bounded), one CPU, no JIT, no
  *   disks, no display/sound/USB/serial devices.
  * - Host commands are only the ones the owner registers (`commands`,
@@ -70,6 +72,7 @@ import {
 	type UnkernelDistroSpec,
 	validateUnkernelDistroSpec,
 } from "./distro";
+import { type HostAllowlistRelay, startHostAllowlistRelay } from "./host-allowlist-relay";
 import {
 	assertValidHostCommandName,
 	bridgeCommandDefinition,
@@ -132,11 +135,36 @@ const TEARDOWN_WAIT_MS = 5_000;
 export type UnkernelSupport =
 	{ supported: true; target: string } | { supported: false; target: string; reason: string };
 
-/** Guest networking: `"deny"` boots with no network device, `"allow"` with one over the host's sockets. */
-export type UnkernelNetworkPolicy = "allow" | "deny";
+/**
+ * Guest networking: `"deny"` boots with no network device, `"allow"` with one
+ * over the host's sockets, and `{ allowedHosts }` with one whose TCP
+ * connections reach only the listed host names (#551).
+ */
+export type UnkernelNetworkPolicy = "allow" | "deny" | UnkernelHostAllowlist;
+
+export interface UnkernelHostAllowlist {
+	/** Host names (`a.example`) and `*.example` subdomain wildcards; never URLs. */
+	readonly allowedHosts: readonly string[];
+}
+
+/** Whether two policies boot the same guest network. */
+export function sameUnkernelNetworkPolicy(
+	a: UnkernelNetworkPolicy,
+	b: UnkernelNetworkPolicy,
+): boolean {
+	if (typeof a === "string" || typeof b === "string") return a === b;
+	const left = [...new Set(a.allowedHosts)].sort();
+	const right = [...new Set(b.allowedHosts)].sort();
+	return left.length === right.length && left.every((host, i) => host === right[i]);
+}
 
 /** The `net` spec an `"allow"` guest boots with; worker mode takes a spec only. */
 const UNKERNEL_DIRECT_NET = { kind: "net", backend: { kind: "direct" } } as const;
+
+/** The `net` spec an allowlisted guest boots with: wisp to the VM's relay. */
+function allowlistNetSpec(relay: HostAllowlistRelay) {
+	return { kind: "net", backend: { kind: "wisp", servers: relay.url } } as const;
+}
 
 export class UnkernelUnsupportedError extends Error {
 	readonly code = "UNKERNEL_UNSUPPORTED";
@@ -186,6 +214,8 @@ export interface UnkernelExecutorOptions {
 	/**
 	 * Guest networking. `"deny"` (default): no network device, only loopback.
 	 * `"allow"`: an `eth0` over the host's sockets (unkernel `direct` backend).
+	 * `{ allowedHosts }`: an `eth0` whose TCP connections reach only those host
+	 * names; UDP and every other name are refused.
 	 */
 	network?: UnkernelNetworkPolicy;
 	/** Override the platform/arch reported in `support.target` (tests). */
@@ -244,7 +274,7 @@ export interface UnkernelExecResult {
 export interface UnkernelExecutor {
 	readonly kind: "unkernel";
 	readonly support: UnkernelSupport;
-	/** `"deny"`: the guest has no network device. `"allow"`: it reaches the network through the host. */
+	/** `"deny"`: no network device. `"allow"`: the host's network. `{ allowedHosts }`: those names only. */
 	readonly network: UnkernelNetworkPolicy;
 	/**
 	 * Change the network policy for every later boot. A warm VM booted under
@@ -397,10 +427,23 @@ function validatePositiveInt(name: string, value: number, min: number, max: numb
 	return value;
 }
 
+const NETWORK_POLICY_ERROR =
+	'unkernel network must be "allow", "deny", or { allowedHosts: string[] }';
+
 function validateNetworkPolicy(value: unknown): UnkernelNetworkPolicy {
 	if (value === undefined) return "deny";
 	if (value === "allow" || value === "deny") return value;
-	throw new TypeError(`unkernel network must be "allow" or "deny", got ${String(value)}`);
+	if (value && typeof value === "object") {
+		const hosts = (value as { allowedHosts?: unknown }).allowedHosts;
+		if (
+			Array.isArray(hosts) &&
+			hosts.length > 0 &&
+			hosts.every((h) => typeof h === "string" && h.trim().length > 0)
+		) {
+			return Object.freeze({ allowedHosts: Object.freeze([...(hosts as string[])]) });
+		}
+	}
+	throw new TypeError(`${NETWORK_POLICY_ERROR}, got ${JSON.stringify(value) ?? String(value)}`);
 }
 
 function delay<T>(ms: number, value: T): { promise: Promise<T>; cancel: () => void } {
@@ -440,6 +483,8 @@ interface WarmVm {
 	distro: ResolvedUnkernelDistro | null;
 	/** The network policy this VM booted with. */
 	network: UnkernelNetworkPolicy;
+	/** The allowlist relay this VM's network goes through, if any; closed with the VM. */
+	relay: HostAllowlistRelay | null;
 	/** Settles with an error outcome if the VM exits while not being stopped. */
 	died: Promise<Outcome>;
 	dead: boolean;
@@ -609,6 +654,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			await Promise.race([w.vm.exited.catch(() => null), settle.promise]);
 			settle.cancel();
 		}
+		w.relay?.close();
 		for (const mount of w.mounts) mount.unsubscribe();
 		await flushGuestChanges(w);
 	}
@@ -633,11 +679,13 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		mounts: WarmMount[],
 		distro: ResolvedUnkernelDistro | null,
 		bootNetwork: UnkernelNetworkPolicy,
+		relay: HostAllowlistRelay | null,
 	): WarmVm {
 		const w: WarmVm = {
 			vm,
 			mounts,
 			network: bootNetwork,
+			relay,
 			distro,
 			died: Promise.resolve({ kind: "error", message: "" }),
 			dead: false,
@@ -698,6 +746,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		}
 		const bootCommands = new Map(registered);
 		const bootNetwork = network;
+		const relay =
+			typeof bootNetwork === "object"
+				? startHostAllowlistRelay({ allowedHosts: bootNetwork.allowedHosts })
+				: null;
+		const bootNet =
+			bootNetwork === "allow" ? UNKERNEL_DIRECT_NET : relay ? allowlistNetSpec(relay) : undefined;
 		bootCount++;
 		activeDistro = distro;
 		const bootPromise = uk.createKernel({
@@ -708,7 +762,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			cpus: 1,
 			jit: false,
 			worker,
-			...(bootNetwork === "allow" ? { net: UNKERNEL_DIRECT_NET } : {}),
+			...(bootNet ? { net: bootNet } : {}),
 			mounts: mountOption,
 			...(bootCommands.size > 0 ? { commands: Object.fromEntries(bootCommands) } : {}),
 			log: () => {},
@@ -726,16 +780,23 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		]);
 		if (booted.kind !== "booted") {
 			// The boot lost the race; reclaim the VM whenever it does come up.
-			void bootPromise.then(stopQuietly, () => {});
+			void bootPromise.then(
+				(handle) => {
+					stopQuietly(handle);
+					relay?.close();
+				},
+				() => relay?.close(),
+			);
 			for (const mount of mounts) mount.unsubscribe();
 			return booted;
 		}
 		if (signal?.aborted) {
 			stopQuietly(booted.handle);
+			relay?.close();
 			for (const mount of mounts) mount.unsubscribe();
 			return { kind: "aborted" };
 		}
-		warm = adopt(booted.handle, mounts, distro, bootNetwork);
+		warm = adopt(booted.handle, mounts, distro, bootNetwork, relay);
 		// Commands added or removed while the VM booted.
 		await reconcileCommands(warm, bootCommands);
 		return { kind: "ready", vm: warm, hostChanged: false };
@@ -748,7 +809,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		// A VM that died while idle is reclaimed (and its last writes kept)
 		// before a fresh one boots. So is one booted under a network policy
 		// that has since changed.
-		if (warm?.dead || (warm && warm.network !== network)) await teardown();
+		if (warm?.dead || (warm && !sameUnkernelNetworkPolicy(warm.network, network))) await teardown();
 		// The image is resolved outside the watchdog: a first download of a
 		// named distro can outlast any one command's limit.
 		if (warm) return { kind: "resolved", distro: null };
@@ -1089,12 +1150,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	}
 
 	function setNetwork(policy: UnkernelNetworkPolicy): Promise<void> {
-		if (policy !== "allow" && policy !== "deny") {
-			throw new TypeError(`unkernel network must be "allow" or "deny", got ${String(policy)}`);
-		}
-		if (policy === network) return Promise.resolve();
-		network = policy;
-		return serialize(() => (warm && warm.network !== network ? teardown() : Promise.resolve()));
+		const next = validateNetworkPolicy(policy);
+		if (sameUnkernelNetworkPolicy(next, network)) return Promise.resolve();
+		network = next;
+		return serialize(() =>
+			warm && !sameUnkernelNetworkPolicy(warm.network, network) ? teardown() : Promise.resolve(),
+		);
 	}
 
 	async function syncCommands(

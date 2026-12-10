@@ -23,6 +23,13 @@ describe("resolveSandboxNetworkPolicy", () => {
 		expect(resolveSandboxNetworkPolicy({ ok: true, value: on })).toBe("deny");
 	});
 
+	it("narrows the network to allowed_hosts when set (#551)", () => {
+		const listed = networkSchema.parse({ allowed_hosts: ["api.github.com"] });
+		expect(resolveSandboxNetworkPolicy({ ok: true, value: listed })).toEqual({
+			allowedHosts: ["api.github.com"],
+		});
+	});
+
 	it("fails closed when network.json is present but invalid", () => {
 		const error = { ok: false, error: { message: "bad", filename: "network.json" } } as const;
 		expect(

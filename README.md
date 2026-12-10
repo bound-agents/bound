@@ -57,7 +57,7 @@ After `bound init`, `config/` holds the configuration. Bound reads one unified `
 |---------|----------|-------------|
 | `allowlist` | Yes | Users permitted to interact; `default_web_user` + user map with display names and platform handles |
 | `models` | Yes | Model backends. Only JS (`config.js`) supports `backends[].price(turn)` callbacks. |
-| `network` | No | `bms_bash` guest network jail: `jail: true` boots the guest loopback-only; omitted or `false` gives it the host's network. There is no URL, method, or header filter |
+| `network` | No | `bms_bash` guest network policy: `jail: true` boots the guest loopback-only; omitted or `false` gives it the host's network; `allowed_hosts` narrows that to a list of host names. There is no URL, method, or header filter |
 | `platforms` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
 | `sync` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
 | `keyring` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys and sync URLs; `bound init` and the sync handshake never write it |

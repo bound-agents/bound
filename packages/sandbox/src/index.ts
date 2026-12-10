@@ -30,10 +30,12 @@ export {
 export {
 	checkUnkernelSupport,
 	createUnkernelExecutor,
+	sameUnkernelNetworkPolicy,
 	type UnkernelExecOptions,
 	type UnkernelExecResult,
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
+	type UnkernelHostAllowlist,
 	type UnkernelNetworkPolicy,
 	type UnkernelSpawnOptions,
 	type UnkernelSubprocess,

@@ -1,15 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { buildMcpInput, mcpAdd, mcpList, mcpRemove, mcpUpdate, parseHeadersJson } from "../mcp";
+import {
+	buildMcpInput,
+	mcpAdd,
+	mcpList,
+	mcpRemove,
+	mcpSetEnabled,
+	mcpUpdate,
+	parseHeadersJson,
+} from "../mcp";
 
 type Call = { method: string; path: string; body: unknown };
 let calls: Call[];
 let remote: unknown[];
+let disabled: Set<string>;
 let server: ReturnType<typeof Bun.serve>;
 let url: string;
 
 beforeEach(() => {
 	calls = [];
 	remote = [];
+	disabled = new Set();
 	server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -19,6 +29,15 @@ beforeEach(() => {
 			calls.push({ method: req.method, path, body: text ? JSON.parse(text) : undefined });
 			if (req.method === "GET" && path === "/api/mcp/remote")
 				return Response.json({ servers: remote });
+			const toggle = /^\/api\/mcp\/servers\/([^/]+)\/enabled$/.exec(path);
+			if (req.method === "PUT" && toggle) {
+				const name = decodeURIComponent(toggle[1] ?? "");
+				const { enabled } = JSON.parse(text) as { enabled: boolean };
+				const changed = disabled.has(name) === enabled;
+				if (enabled) disabled.delete(name);
+				else disabled.add(name);
+				return Response.json({ server: name, enabled, changed });
+			}
 			if (req.method === "PUT") {
 				const name = decodeURIComponent(path.split("/").pop() ?? "");
 				const body = JSON.parse(text);
@@ -113,5 +132,38 @@ describe("boundctl mcp (#492)", () => {
 		expect(input.auth).toEqual({ type: "oauth", client_id: "c", client_secret: "s3c" });
 		expect(() => parseHeadersJson("[]")).toThrow();
 		expect(() => parseHeadersJson('{"a":1}')).toThrow("header a must be a string");
+	});
+});
+
+describe("boundctl mcp enable|disable (#556)", () => {
+	it("puts the per-server toggle and reports changed vs already-in-state", async () => {
+		const out: string[] = [];
+		await mcpSetEnabled("my server", false, { url }, (l) => out.push(l));
+		expect(calls.at(-1)).toEqual({
+			method: "PUT",
+			path: "/api/mcp/servers/my%20server/enabled",
+			body: { enabled: false },
+		});
+		await mcpSetEnabled("my server", false, { url }, (l) => out.push(l));
+		await mcpSetEnabled("my server", true, { url }, (l) => out.push(l));
+		await mcpSetEnabled("my server", true, { url }, (l) => out.push(l));
+		expect(out).toEqual([
+			"Disabled my server",
+			"my server is already disabled",
+			"Enabled my server",
+			"my server is already enabled",
+		]);
+	});
+
+	it("surfaces a daemon that predates the toggle route as stale", async () => {
+		server.stop(true);
+		server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: () => new Response("Not Found", { status: 404 }),
+		});
+		await expect(
+			mcpSetEnabled("x", true, { url: `http://127.0.0.1:${server.port}` }, () => {}),
+		).rejects.toThrow("HTTP 404");
 	});
 });
