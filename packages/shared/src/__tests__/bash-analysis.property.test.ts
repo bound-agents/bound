@@ -63,13 +63,15 @@ test("shell punctuation quoted as arguments does not change the script's structu
 				redirectionCount: redirects,
 				subshellCount: 0,
 				controlFlowCount: 0,
+				controlFlowTypes: [],
+				heredocCount: 0,
+				maxCommandSubstitutionDepth: 0,
 				complexityScore: names.length + 2 * depths.length + redirects,
 			});
 		}),
 		{ numRuns: 80 },
 	);
 });
-
 test("quoted here-doc delimiters suppress expansion, and malformed calls do not poison the parser", () => {
 	fc.assert(
 		fc.property(fc.array(fc.tuple(name, fc.boolean()), { minLength: 3, maxLength: 12 }), (ops) => {

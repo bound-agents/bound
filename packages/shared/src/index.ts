@@ -31,6 +31,7 @@ export * from "./relay-schemas.js";
 export * from "./result.js";
 export * from "./rollout.js";
 export * from "./search.js";
+export * from "./shell-complexity.js";
 export * from "./site-id-span-processor.js";
 export * from "./strings.js";
 export * from "./syntax.js";

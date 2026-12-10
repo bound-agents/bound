@@ -18,6 +18,9 @@ describe("analyzeBashCommand", () => {
 			redirectionCount: 0,
 			subshellCount: 0,
 			controlFlowCount: 0,
+			controlFlowTypes: [],
+			heredocCount: 0,
+			maxCommandSubstitutionDepth: 0,
 			complexityScore: 1,
 			length: 11,
 		});
@@ -42,6 +45,7 @@ describe("analyzeBashCommand", () => {
 			"echo hi > out.txt 2>&1\ncat <<EOF\nbody\nEOF\nread x <<< word",
 		);
 		expect(analysis.redirectionCount).toBe(4);
+		expect(analysis.heredocCount).toBe(1);
 		expect(analysis.commandNames).toEqual(["echo", "cat", "read"]);
 	});
 
@@ -51,6 +55,8 @@ describe("analyzeBashCommand", () => {
 		);
 		// Two command substitutions, two process substitutions, one subshell.
 		expect(analysis.subshellCount).toBe(5);
+		// Sibling substitutions do not nest.
+		expect(analysis.maxCommandSubstitutionDepth).toBe(1);
 		expect(analysis.commandNames).toEqual(["echo", "date", "whoami", "diff", "ls", "cd", "pwd"]);
 	});
 
@@ -152,5 +158,13 @@ describe("analyzeBashCommand", () => {
 			pipelineCount: 1,
 			maxPipelineDepth: 3,
 		});
+	});
+
+	it("tracks the deepest command-substitution nesting, including backticks", () => {
+		expect(analyzeBashCommand("echo $(a $(b $(c)))").maxCommandSubstitutionDepth).toBe(3);
+		expect(analyzeBashCommand("echo $(a `b`)").maxCommandSubstitutionDepth).toBe(2);
+		expect(analyzeBashCommand("echo $(a) $(b)").maxCommandSubstitutionDepth).toBe(1);
+		// A process substitution is not a command substitution.
+		expect(analyzeBashCommand("diff <(ls $(pwd)) b").maxCommandSubstitutionDepth).toBe(1);
 	});
 });

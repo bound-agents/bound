@@ -232,6 +232,7 @@
         "tree-sitter-kotlin": "0.3.8",
         "tree-sitter-lua": "2.1.3",
         "tree-sitter-php": "0.24.2",
+        "tree-sitter-powershell": "0.26.6",
         "tree-sitter-python": "^0.25.0",
         "tree-sitter-ruby": "^0.23.1",
         "tree-sitter-rust": "^0.24.0",
@@ -307,6 +308,7 @@
   "patchedDependencies": {
     "@microsoft/mxc-sdk@1.1.0": "patches/@microsoft%2Fmxc-sdk@1.1.0.patch",
     "tree-sitter-kotlin@0.3.8": "patches/tree-sitter-kotlin@0.3.8.patch",
+    "tree-sitter-powershell@0.26.6": "patches/tree-sitter-powershell@0.26.6.patch",
     "tree-sitter-swift@0.7.1": "patches/tree-sitter-swift@0.7.1.patch",
   },
   "packages": {
@@ -1943,6 +1945,8 @@
     "tree-sitter-lua": ["tree-sitter-lua@2.1.3", "", { "dependencies": { "nan": "^2.15.0" } }, "sha512-BmRSRI0Y4J47cE2cODyXsPiueDSAnIrFLJqOP/gKIJhGa4HoGpvEccmNuhAEVGtCrgaHGhaIkWeqiMGCgQ0cfw=="],
 
     "tree-sitter-php": ["tree-sitter-php@0.24.2", "", { "dependencies": { "node-addon-api": "^8.2.2", "node-gyp-build": "^4.8.2" }, "peerDependencies": { "tree-sitter": "^0.22.4" }, "optionalPeers": ["tree-sitter"] }, "sha512-zwgAePc/HozNaWOOfwRAA+3p8yhuehRw8Fb7vn5qd2XjiIc93uJPryDTMYTSjBRjVIUg/KY6pM3rRzs8dSwKfw=="],
+
+    "tree-sitter-powershell": ["tree-sitter-powershell@0.26.6", "", { "dependencies": { "node-addon-api": "^8.5.0", "node-gyp-build": "^4.8.4" }, "peerDependencies": { "tree-sitter": "^0.25.0" }, "optionalPeers": ["tree-sitter"], "hasInstallScript": true }, "sha512-cIM7ltrLqaeCH+yqWQmtDoWASLQqLaDjK8JgZBCACN9qh1o6Blw06pG6ONlyoAWZYGy4Xu2T7PB/il1ZWy2gaQ=="],
 
     "tree-sitter-python": ["tree-sitter-python@0.25.0", "", { "dependencies": { "node-addon-api": "^8.5.0", "node-gyp-build": "^4.8.4" }, "peerDependencies": { "tree-sitter": "^0.25.0" }, "optionalPeers": ["tree-sitter"], "hasInstallScript": true }, "sha512-eCmJx6zQa35GxaCtQD+wXHOhYqBxEL+bp71W/s3fcDMu06MrtzkVXR437dRrCrbrDbyLuUDJpAgycs7ncngLXw=="],
 

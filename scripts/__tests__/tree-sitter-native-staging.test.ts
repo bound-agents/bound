@@ -31,6 +31,7 @@ const expectedNativePaths = {
 	"tree-sitter-go": ["tree-sitter-go.node", "tree_sitter_go_binding"],
 	"tree-sitter-java": ["tree-sitter-java.node", "tree_sitter_java_binding"],
 	"tree-sitter-kotlin": ["tree-sitter-kotlin.node", "tree_sitter_kotlin_binding"],
+	"tree-sitter-powershell": ["tree-sitter-powershell.node", "tree_sitter_powershell_binding"],
 	"tree-sitter-python": ["tree-sitter-python.node", "tree_sitter_python_binding"],
 	"tree-sitter-ruby": ["tree-sitter-ruby.node", "tree_sitter_ruby_binding"],
 	"tree-sitter-rust": ["tree-sitter-rust.node", "tree_sitter_rust_binding"],

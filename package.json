@@ -37,6 +37,7 @@
 	"patchedDependencies": {
 		"@microsoft/mxc-sdk@1.1.0": "patches/@microsoft%2Fmxc-sdk@1.1.0.patch",
 		"tree-sitter-kotlin@0.3.8": "patches/tree-sitter-kotlin@0.3.8.patch",
-		"tree-sitter-swift@0.7.1": "patches/tree-sitter-swift@0.7.1.patch"
+		"tree-sitter-swift@0.7.1": "patches/tree-sitter-swift@0.7.1.patch",
+		"tree-sitter-powershell@0.26.6": "patches/tree-sitter-powershell@0.26.6.patch"
 	}
 }

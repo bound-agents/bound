@@ -1,0 +1,62 @@
+diff --git a/bindings/node/index.js b/bindings/node/index.js
+index ceacdd336db5865d80a6cc3279a009b7ed6a3541..652ff863a82f3841c6699c59de70d98f6ce66fac 100644
+--- a/bindings/node/index.js
++++ b/bindings/node/index.js
+@@ -1,37 +1,11 @@
+-import { readFileSync } from "node:fs";
+-import { fileURLToPath } from "node:url";
++const root = require("path").join(__dirname, "..", "..");
+ 
+-const root = fileURLToPath(new URL("../..", import.meta.url));
+-
+-const binding = typeof process.versions.bun === "string"
+-  // Support `bun build --compile` by being statically analyzable enough to find the .node file at build-time
+-  ? await import(`${root}/prebuilds/${process.platform}-${process.arch}/tree-sitter-powershell.node`)
+-  : (await import("node-gyp-build")).default(root);
++module.exports =
++  typeof process.versions.bun === "string"
++    // Bun compile must see the exact staged addon path; node-gyp-build remains for Node.
++    ? require(`../../prebuilds/${process.platform}-${process.arch}/tree-sitter-powershell.node`)
++    : require("node-gyp-build")(root);
+ 
+ try {
+-  const nodeTypes = await import(`${root}/src/node-types.json`, { with: { type: "json" } });
+-  binding.nodeTypeInfo = nodeTypes.default;
+-} catch { }
+-
+-const queries = [
+-  ["HIGHLIGHTS_QUERY", `${root}/queries/highlights.scm`],
+-  ["INJECTIONS_QUERY", `${root}/queries/injections.scm`],
+-  ["LOCALS_QUERY", `${root}/queries/locals.scm`],
+-  ["TAGS_QUERY", `${root}/queries/tags.scm`],
+-];
+-
+-for (const [prop, path] of queries) {
+-  Object.defineProperty(binding, prop, {
+-    configurable: true,
+-    enumerable: true,
+-    get() {
+-      delete binding[prop];
+-      try {
+-        binding[prop] = readFileSync(path, "utf8");
+-      } catch { }
+-      return binding[prop];
+-    }
+-  });
+-}
+-
+-export default binding;
++  module.exports.nodeTypeInfo = require("../../src/node-types.json");
++} catch (_) {}
+diff --git a/package.json b/package.json
+index c0bc2a70f33559baa9090a1ad3c6f8061777dc2f..1a7abae8c31b91aeacef39f40519d524501edea5 100644
+--- a/package.json
++++ b/package.json
+@@ -2,7 +2,6 @@
+   "name": "tree-sitter-powershell",
+   "version": "0.26.6",
+   "description": "A Powershell grammar for tree-sitter",
+-  "type": "module",
+   "repository": {
+     "type": "git",
+     "url": "git+https://github.com/airbus-cert/tree-sitter-powershell.git"

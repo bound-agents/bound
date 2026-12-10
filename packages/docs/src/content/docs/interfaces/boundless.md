@@ -82,6 +82,12 @@ parameters.
 
 The shell sandbox hides the process table, so `ps`, `pgrep`, and `pkill` inside `boundless_bash` find nothing. Use `boundless_processes` instead: it runs in the client outside the sandbox, lists your processes, and can stop one that a command from this session started. It is not available on Windows; use `Get-Process` and `Stop-Process` from the PowerShell tool. See [Agent tools](/bound/reference/agent-tools/#boundless-client-tools) for its parameters.
 
+### Shell command complexity
+
+`boundless_bash` and the PowerShell tool reject compound scripts so the agent uses the dedicated file, search, and process tools instead. A command is rejected when it runs more than three simple commands across pipelines, lists, and substitutions, or contains a loop, a conditional, a `case` or `switch` statement, a function definition, a heredoc or here-string, or a nested command substitution. The rejection names the tools to use instead. A command that does not parse cleanly runs unchecked.
+
+This check shapes how the agent uses the tools. It is not a security boundary; the sandbox is.
+
 ### Resume or cancel MCP tasks
 
 A local MCP server that supports MCP tasks can keep a tool call running after the turn ends or `boundless` exits. `boundless` records each such task in `~/.bound/less/mcp-tasks.json`. Ask the agent to use `boundless_mcp_tasks` to list recorded tasks, wait for a task's result, or cancel it once the server is running again. See [Agent tools](/bound/reference/agent-tools/#boundless-client-tools) for its parameters.

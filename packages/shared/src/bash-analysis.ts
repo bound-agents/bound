@@ -31,6 +31,15 @@ export interface BashCommandAnalysis {
 	subshellCount: number;
 	/** if / for / while / until / case statements and function definitions. */
 	controlFlowCount: number;
+	/** Distinct control-flow node types (see `controlFlowCount`) in first-appearance order. */
+	controlFlowTypes: string[];
+	/** Heredoc redirections (`<<EOF`, `<<-EOF`); herestrings are not heredocs. */
+	heredocCount: number;
+	/**
+	 * Deepest nesting of command substitutions (`$( … )` / backticks): 0 with
+	 * none, 1 for `$(a)`, 2 for `$(a $(b))`.
+	 */
+	maxCommandSubstitutionDepth: number;
 	/** Weighted sum of the counts above; see {@link BASH_COMPLEXITY_WEIGHTS}. */
 	complexityScore: number;
 	/** Input length in UTF-16 code units. */
@@ -99,6 +108,9 @@ function emptyAnalysis(length: number): BashCommandAnalysis {
 		redirectionCount: 0,
 		subshellCount: 0,
 		controlFlowCount: 0,
+		controlFlowTypes: [],
+		heredocCount: 0,
+		maxCommandSubstitutionDepth: 0,
 		complexityScore: 0,
 		length,
 	};
@@ -183,52 +195,70 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 	let redirectionCount = 0;
 	let subshellCount = 0;
 	let controlFlowCount = 0;
+	const controlFlowTypes: string[] = [];
+	let heredocCount = 0;
+	let maxCommandSubstitutionDepth = 0;
 
-	const pending: Parser.SyntaxNode[] = [root];
+	// Each entry carries the command-substitution depth of its enclosing scope.
+	const pending: Array<[Parser.SyntaxNode, number]> = [[root, 0]];
 	const countedPipelinePrefixes = new Set<number>();
-	while (pending.length > 0) {
-		const node = pending.pop();
-		if (!node) break;
-		const type = node.type;
-		if (COMMAND_TYPES.has(type)) {
-			commandCount++;
-			const name = commandName(node);
-			if (name && !seenNames.has(name)) {
-				seenNames.add(name);
-				names.push(name);
-			}
-		} else if (type === "pipeline") {
-			if (!countedPipelinePrefixes.has(node.id)) {
-				pipelineCount++;
-				let stages = 0;
-				const members = [node];
-				for (let i = 0; i < members.length; i++) {
-					for (const child of members[i].namedChildren) {
-						if (child.type === "comment") continue;
-						const prefix = unwrappedPipeline(child);
-						if (prefix) {
-							countedPipelinePrefixes.add(prefix.id);
-							members.push(prefix);
-						} else {
-							stages++;
+	// The walk reads native tree-sitter nodes; an exception there fails open
+	// like a parse failure rather than reaching the caller.
+	try {
+		while (pending.length > 0) {
+			const entry = pending.pop();
+			if (!entry) break;
+			const [node, enclosingDepth] = entry;
+			let depth = enclosingDepth;
+			const type = node.type;
+			if (COMMAND_TYPES.has(type)) {
+				commandCount++;
+				const name = commandName(node);
+				if (name && !seenNames.has(name)) {
+					seenNames.add(name);
+					names.push(name);
+				}
+			} else if (type === "pipeline") {
+				if (!countedPipelinePrefixes.has(node.id)) {
+					pipelineCount++;
+					let stages = 0;
+					const members = [node];
+					for (let i = 0; i < members.length; i++) {
+						for (const child of members[i].namedChildren) {
+							if (child.type === "comment") continue;
+							const prefix = unwrappedPipeline(child);
+							if (prefix) {
+								countedPipelinePrefixes.add(prefix.id);
+								members.push(prefix);
+							} else {
+								stages++;
+							}
 						}
 					}
+					maxPipelineDepth = Math.max(maxPipelineDepth, stages);
 				}
-				maxPipelineDepth = Math.max(maxPipelineDepth, stages);
+			} else if (REDIRECTION_TYPES.has(type)) {
+				redirectionCount++;
+				if (type === "heredoc_redirect") heredocCount++;
+			} else if (SUBSHELL_TYPES.has(type)) {
+				subshellCount++;
+				if (type === "command_substitution") {
+					depth++;
+					maxCommandSubstitutionDepth = Math.max(maxCommandSubstitutionDepth, depth);
+				}
+			} else if (CONTROL_FLOW_TYPES.has(type)) {
+				controlFlowCount++;
+				if (!controlFlowTypes.includes(type)) controlFlowTypes.push(type);
 			}
-		} else if (REDIRECTION_TYPES.has(type)) {
-			redirectionCount++;
-		} else if (SUBSHELL_TYPES.has(type)) {
-			subshellCount++;
-		} else if (CONTROL_FLOW_TYPES.has(type)) {
-			controlFlowCount++;
+			// Push in reverse so names come out in source order.
+			const children = node.namedChildren;
+			for (let index = children.length - 1; index >= 0; index--) {
+				const child = children[index];
+				if (child) pending.push([child, depth]);
+			}
 		}
-		// Push in reverse so names come out in source order.
-		const children = node.namedChildren;
-		for (let index = children.length - 1; index >= 0; index--) {
-			const child = children[index];
-			if (child) pending.push(child);
-		}
+	} catch {
+		return emptyAnalysis(length);
 	}
 
 	const weights = BASH_COMPLEXITY_WEIGHTS;
@@ -242,6 +272,9 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 		redirectionCount,
 		subshellCount,
 		controlFlowCount,
+		controlFlowTypes,
+		heredocCount,
+		maxCommandSubstitutionDepth,
 		complexityScore:
 			commandCount * weights.command +
 			pipelineCount * weights.pipeline +

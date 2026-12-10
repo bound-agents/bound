@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { buildOffloadMessage, TOOL_RESULT_OFFLOAD_THRESHOLD } from "@bound/shared";
+import {
+	buildOffloadMessage,
+	checkShellComplexity,
+	MAX_SHELL_SIMPLE_COMMANDS,
+	type ShellComplexityDialect,
+	TOOL_RESULT_OFFLOAD_THRESHOLD,
+} from "@bound/shared";
 import { checkDbCommand, checkShellFileSubstitute } from "./db-guard";
 import { spawnLowbox } from "./lowbox-runtime";
 import { createTreeKiller, type SessionProcessTracker } from "./process-tree";
@@ -17,6 +23,28 @@ import {
 } from "./sandbox-policy";
 import { type ResolvedShell, resolveShell } from "./shell";
 import type { ToolHandler, ToolResult } from "./types";
+
+/**
+ * Grammar the #170 complexity check parses each shell with: tree-sitter-bash,
+ * and airbus-cert/tree-sitter-powershell. cmd.exe runs unanalysed.
+ */
+export function complexityDialectFor(shell: ResolvedShell): ShellComplexityDialect | null {
+	if (shell.toolName === "boundless_bash") return "bash";
+	if (shell.toolName === "boundless_pwsh") return "powershell";
+	return null;
+}
+
+/**
+ * Rejection text for a command that fails the complexity check. Tool-use
+ * pressure toward the dedicated tools, not a security boundary.
+ */
+export function formatComplexityRejection(toolName: string, reasons: readonly string[]): string {
+	return [
+		`Error: ${toolName} rejected this command as too complex: it contains ${reasons.join(", ")}.`,
+		`Each call may run at most ${MAX_SHELL_SIMPLE_COMMANDS} simple commands, with no loops, conditionals, case/switch, function definitions, heredocs/here-strings, or nested command substitution. This is tool-use guidance, not a security boundary.`,
+		"Use the dedicated tools instead: boundless_read / boundless_read_structure to read files, boundless_search / boundless_find_symbol / boundless_ast_query to search code, boundless_edit / boundless_write / boundless_copy to change files, and boundless_processes to inspect processes. Otherwise split the work into several short shell calls.",
+	].join("\n");
+}
 
 /** Body layout of a shell tool result; {@link BASH_OUTPUT_PATTERN} parses it back. */
 function formatBashOutput(exitCode: number, stdout: string, stderr: string): string {
@@ -38,6 +66,7 @@ const DEFAULT_TIMEOUT_MS = 300000; // 5 minutes
 export interface BashEventLogger {
 	info(event: string, fields?: Record<string, unknown>): void;
 	warn(event: string, fields?: Record<string, unknown>): void;
+	debug?(event: string, fields?: Record<string, unknown>): void;
 }
 
 /** Plain `Bun.spawn`, normalized to the {@link SandboxSpawnResult} shape. */
@@ -253,6 +282,8 @@ export interface BashToolWithStreamingOptions {
 	spawn?: BashSpawner;
 	/** Session tracker that records each spawned root pid for boundless_processes. */
 	processTracker?: SessionProcessTracker;
+	/** Test-only complexity-check override; defaults to {@link checkShellComplexity}. */
+	checkComplexity?: typeof checkShellComplexity;
 }
 
 export function createBashTool(
@@ -288,6 +319,7 @@ export async function bashToolWithStreaming(
 		testNamespace,
 		spawn = spawnForBash,
 		processTracker,
+		checkComplexity = checkShellComplexity,
 	}: BashToolWithStreamingOptions = {},
 ): Promise<ToolResult> {
 	const {
@@ -327,6 +359,32 @@ export async function bashToolWithStreaming(
 			isError: true,
 		};
 		return result;
+	}
+
+	// Complexity check (#170): reject compound scripts so the agent reaches for
+	// the dedicated tools. Fails open: a parse failure, or any exception thrown
+	// by the analyzer, runs the command unchanged.
+	const dialect = complexityDialectFor(shell);
+	if (dialect) {
+		let verdict: ReturnType<typeof checkShellComplexity> | undefined;
+		try {
+			verdict = checkComplexity(command, dialect);
+		} catch (error) {
+			logger?.debug?.("shell_complexity_check_failed", {
+				tool: shell.toolName,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		if (verdict?.rejected) {
+			logger?.info("shell_complexity_rejected", { tool: shell.toolName, reasons: verdict.reasons });
+			return {
+				content: [
+					provenance,
+					{ type: "text", text: formatComplexityRejection(shell.toolName, verdict.reasons) },
+				],
+				isError: true,
+			};
+		}
 	}
 
 	// System-DB guard (#207): warn (never block — shell command shapes are too

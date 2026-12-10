@@ -5,6 +5,7 @@ import Cpp from "../packages/shared/node_modules/tree-sitter-cpp";
 import Go from "../packages/shared/node_modules/tree-sitter-go";
 import Java from "../packages/shared/node_modules/tree-sitter-java";
 import Kotlin from "../packages/shared/node_modules/tree-sitter-kotlin";
+import PowerShell from "../packages/shared/node_modules/tree-sitter-powershell";
 import Python from "../packages/shared/node_modules/tree-sitter-python";
 import Ruby from "../packages/shared/node_modules/tree-sitter-ruby";
 import Rust from "../packages/shared/node_modules/tree-sitter-rust";
@@ -18,6 +19,7 @@ const grammars = [
 	["go", Go, "package probe\nfunc Probe() {}"],
 	["java", Java, "class Probe {}"],
 	["kotlin", Kotlin, "class Probe"],
+	["powershell", PowerShell, "function Probe { }"],
 	["python", Python, "class Probe:\n    pass"],
 	["ruby", Ruby, "class Probe; end"],
 	["rust", Rust, "struct Probe;"],

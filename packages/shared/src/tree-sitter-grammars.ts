@@ -42,6 +42,7 @@ type GrammarLoaders = {
 	cpp: () => unknown;
 	swift: () => unknown;
 	bash: () => unknown;
+	powershell: () => unknown;
 };
 
 /** Grammar identities known to the loader (one per native grammar export). */
@@ -62,6 +63,10 @@ const DEFAULT_GRAMMAR_LOADERS: GrammarLoaders = {
 	cpp: () => require("tree-sitter-cpp"),
 	swift: () => require("tree-sitter-swift"),
 	bash: () => require("tree-sitter-bash"),
+	// Upstream ships an ESM loader with top-level await, which Bun cannot
+	// require(); patches/tree-sitter-powershell@0.26.6.patch restores
+	// the CommonJS static-prebuild loader every other grammar uses.
+	powershell: () => require("tree-sitter-powershell"),
 };
 
 type LoadOutcome<T> = { ok: true; value: T } | { ok: false; error: Error };
