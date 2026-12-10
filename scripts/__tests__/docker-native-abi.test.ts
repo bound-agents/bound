@@ -13,8 +13,12 @@ const nativeProbe = readFileSync(join(root, "scripts/tree-sitter-native-probe.ts
 const ciWorkflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
 
 describe("release Docker native ABI contract", () => {
-	test("runs Bun embedded native addons on an Ubuntu 24.04 runtime with its matching C++ ABI", () => {
-		expect(dockerfile).toMatch(/^FROM ubuntu:24\.04$/m);
+	// Native addons are compiled on Ubuntu 24.04 runners. glibc and libstdc++ are
+	// forward-compatible, so the runtime image must be Ubuntu 26.04 (>= the build
+	// host), never an older distro such as Debian Bookworm.
+	test("runs Ubuntu 24.04-built native addons on a forward-compatible Ubuntu 26.04 runtime", () => {
+		expect(dockerfile).toMatch(/^FROM ubuntu:26\.04$/m);
+		expect(dockerfile).not.toMatch(/^FROM ubuntu:24\.04$/m);
 		expect(dockerfile).toMatch(
 			/apt-get install -y --no-install-recommends ca-certificates libstdc\+\+6/,
 		);
