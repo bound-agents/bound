@@ -3912,7 +3912,31 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				toolCall.input.background === true &&
 				(tool.kind === "client" || tool.kind === "sandbox")
 			) {
-				return this.startBackgroundTool(toolCall, tool.kind);
+				// #576: a short dispatch span marks the hand-off so trace readers can
+				// tell backgrounded calls apart; the result lands later out-of-band.
+				const backgroundSpan = getTracer().startSpan(
+					"tool.execute",
+					{
+						attributes: {
+							"tool.name": toolCall.name,
+							"tool.kind": tool.kind,
+							"tool.call_id": toolCall.id,
+							"tool.background": true,
+						},
+					},
+					parentCtx,
+				);
+				try {
+					const started = this.startBackgroundTool(toolCall, tool.kind);
+					const failed = !isDeferredToolResult(started) && started.exitCode !== 0;
+					backgroundSpan.addEvent("bound.tool.dispatch.outcome", {
+						"tool.outcome": failed ? "error" : "backgrounded",
+					});
+					backgroundSpan.setStatus({ code: failed ? SpanStatusCode.ERROR : SpanStatusCode.OK });
+					return started;
+				} finally {
+					backgroundSpan.end();
+				}
 			}
 
 			// Client tools are deferred — no execution span here
@@ -3933,6 +3957,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						"tool.name": toolCall.name,
 						"tool.kind": tool.kind,
 						"tool.call_id": toolCall.id,
+						"tool.background": false,
 					},
 				},
 				parentCtx,
@@ -4102,10 +4127,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					result = { ...result, content: cappedContent };
 				}
 
-				// Record I/O sizes for trace analysis
+				// Record I/O sizes for trace analysis — sizes only, never argument or
+				// result content (#576).
 				toolSpan.setAttribute("tool.input_size", JSON.stringify(toolCall.input).length);
 				toolSpan.setAttribute("tool.output_size", result.content.length);
 				toolSpan.setAttribute("tool.output_size_raw", rawOutputSize);
+				toolSpan.setAttribute("tool.result_bytes", Buffer.byteLength(result.content, "utf8"));
 
 				// Set span status based on execution result
 				const outcome = result.exitCode !== 0 ? "error" : "success";

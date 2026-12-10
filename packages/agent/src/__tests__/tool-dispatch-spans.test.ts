@@ -786,4 +786,83 @@ describe("Tool Dispatch Spans (OTEL)", () => {
 		expect(typeof toolSpan?.attributes?.["tool.output_size"]).toBe("number");
 		expect(toolSpan?.attributes?.["tool.output_size"] as number).toBeGreaterThan(0);
 	});
+
+	it("records tool.background and UTF-8 tool.result_bytes without argument or result content (#576)", async () => {
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"threads",
+			{
+				id: threadId,
+				user_id: userId,
+				interface: "web",
+				host_origin: "local",
+				color: 0,
+				title: "Test Thread Bytes",
+				summary: null,
+				summary_through: null,
+				summary_model_id: null,
+				extracted_through: null,
+				created_at: now,
+				last_message_at: now,
+				modified_at: now,
+				deleted: 0,
+			},
+			userId,
+		);
+		insertRow(
+			db,
+			"messages",
+			{
+				id: randomUUID(),
+				thread_id: threadId,
+				role: "user",
+				content: "Query for bytes test",
+				model_id: null,
+				tool_name: null,
+				created_at: now,
+				modified_at: now,
+				host_origin: "local",
+				deleted: 0,
+			},
+			userId,
+		);
+
+		const secretArg = "SELECT secret_argument_marker";
+		const resultText = "résultat-secret-✓";
+		const toolRegistry = new Map<string, RegisteredTool>();
+		toolRegistry.set("query", {
+			name: "query",
+			kind: "builtin",
+			schema: { type: "object", properties: { query: { type: "string" } } },
+			execute: async () => resultText,
+		});
+		const backend = new MockLLMBackend();
+		backend.setToolThenTextResponse("query-bytes", "query", { query: secretArg }, "Done");
+		const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
+		const loop = new MainAgentLoop(makeCtx(), createMockSandbox() as any, router, {
+			threadId,
+			userId,
+			modelId: "test-model",
+			toolRegistry,
+		});
+		await loop.run();
+
+		const toolSpan = exporter.getFinishedSpans().find((s) => s.name === "tool.execute");
+		expect(toolSpan).toBeDefined();
+		const attrs = toolSpan?.attributes ?? {};
+		expect(attrs["tool.name"]).toBe("query");
+		expect(attrs["tool.kind"]).toBe("builtin");
+		expect(attrs["tool.background"]).toBe(false);
+		const output = attrs["tool.output_size"] as number;
+		const bytes = attrs["tool.result_bytes"] as number;
+		expect(bytes).toBeGreaterThan(output); // multibyte chars count once per UTF-16 unit
+		const serialized = JSON.stringify({
+			attributes: attrs,
+			events: toolSpan?.events,
+			status: toolSpan?.status,
+		});
+		expect(serialized).not.toContain("secret_argument_marker");
+		expect(serialized).not.toContain("résultat-secret");
+	});
 });

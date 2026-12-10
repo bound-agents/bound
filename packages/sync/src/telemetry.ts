@@ -30,7 +30,11 @@ interface SpanLike {
 
 const tracer = trace.getTracer("bound.sync");
 const handshakes = counter("bound.sync.ws.handshakes", {
-	description: "WebSocket handshakes by terminal outcome",
+	description: "WebSocket handshakes by peer, terminal outcome, and terminal phase",
+});
+const handshakeDuration = histogram("bound.sync.ws.handshake.duration", {
+	description: "WebSocket handshake duration by peer, terminal outcome, and terminal phase",
+	unit: "ms",
 });
 const drains = counter("bound.sync.replication.drains", {
 	description: "Replication drain attempts by kind and outcome",
@@ -67,6 +71,9 @@ const noopSpan: SpanLike = {
 
 export interface SyncTelemetry {
 	handshakes: CounterLike;
+	handshakeDuration?: {
+		record(value: number, attributes?: Record<string, string | number | boolean>): void;
+	};
 	drains: CounterLike;
 	drainedEntries: CounterLike;
 	drainDuration: { record(value: number, attributes?: Record<string, string>): void };
@@ -93,6 +100,7 @@ export interface SyncTelemetry {
 
 let telemetry: SyncTelemetry = {
 	handshakes,
+	handshakeDuration,
 	drains,
 	drainedEntries,
 	drainDuration,
@@ -117,8 +125,27 @@ export function setSyncTelemetry(value?: SyncTelemetry): void {
 	};
 }
 
+/** Terminal outcome of one client WebSocket handshake attempt. */
+export type HandshakeOutcome = "success" | "timeout" | "error" | "close";
+
+/**
+ * Where a handshake attempt was when it ended:
+ * - `connect`: building the signed INIT / constructing the socket;
+ * - `upgrade`: socket created, waiting for the HTTP upgrade (`open`);
+ * - `protocol`: upgraded and INIT sent, waiting for / verifying HANDSHAKE_RESPONSE.
+ */
+export type HandshakePhase = "connect" | "upgrade" | "protocol";
+
 export interface HandshakeSpan {
-	complete(outcome: "connected" | "failed" | "timeout", error?: unknown): void;
+	/** Advance the attempt into `phase`; records the elapsed time of the previous one. */
+	phase(phase: HandshakePhase): void;
+	/** Current phase (the terminal phase once completed). */
+	readonly currentPhase: HandshakePhase;
+	complete(
+		outcome: HandshakeOutcome,
+		error?: unknown,
+		attributes?: Record<string, string | number | boolean>,
+	): void;
 }
 
 export interface DrainSpan {
@@ -130,17 +157,54 @@ function errorValue(error: unknown): Error {
 	return error instanceof Error ? error : new Error(String(error));
 }
 
-export function startWsHandshake(): HandshakeSpan {
-	const span = telemetry.startSpan("ws.handshake", {});
+/**
+ * One client handshake attempt. Duration, counters, and the span are grouped by
+ * `peer`, terminal `outcome`, and the `phase` the attempt ended in, so a stall
+ * at the deadline is attributable to connect, upgrade, or protocol (#573).
+ */
+export function startWsHandshake(options: { peer?: string } = {}): HandshakeSpan {
+	const peer = options.peer ?? "unknown";
+	const span = telemetry.startSpan("ws.handshake", {
+		"sync.peer": peer,
+		"ws.handshake.phase": "connect",
+	});
+	const now = () => (telemetry.now ?? performance.now)();
+	const startedAt = now();
+	let phaseStartedAt = startedAt;
+	let currentPhase: HandshakePhase = "connect";
 	let ended = false;
 	return {
-		complete(outcome, error) {
+		get currentPhase() {
+			return currentPhase;
+		},
+		phase(next) {
+			if (ended || next === currentPhase) return;
+			const at = now();
+			span.addEvent("ws.handshake.phase", {
+				from: currentPhase,
+				to: next,
+				phase_duration_ms: at - phaseStartedAt,
+			});
+			currentPhase = next;
+			phaseStartedAt = at;
+			span.setAttribute?.("ws.handshake.phase", next);
+		},
+		complete(outcome, error, attributes) {
 			if (ended) return;
 			ended = true;
-			const failure = outcome !== "connected";
+			const at = now();
+			const durationMs = at - startedAt;
+			const failure = outcome !== "success";
+			const grouped = { outcome, phase: currentPhase, peer };
+			span.setAttribute?.("ws.handshake.outcome", outcome);
+			span.setAttribute?.("ws.handshake.phase", currentPhase);
+			span.setAttribute?.("ws.handshake.duration_ms", durationMs);
+			span.setAttribute?.("ws.handshake.phase_duration_ms", at - phaseStartedAt);
+			for (const [key, value] of Object.entries(attributes ?? {})) span.setAttribute?.(key, value);
 			if (error !== undefined) span.recordException(errorValue(error));
-			span.addEvent("ws.handshake.complete", { outcome });
-			telemetry.handshakes.add(1, { outcome });
+			span.addEvent("ws.handshake.complete", { outcome, phase: currentPhase });
+			telemetry.handshakes.add(1, grouped);
+			telemetry.handshakeDuration?.record(durationMs, grouped);
 			span.setStatus({
 				code: failure ? SpanStatusCode.ERROR : SpanStatusCode.OK,
 				...(failure ? { message: error === undefined ? outcome : errorValue(error).message } : {}),

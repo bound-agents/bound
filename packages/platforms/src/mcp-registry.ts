@@ -169,6 +169,27 @@ export interface PlatformServerEntry {
 	stdioHandle?: StdioServerHandle;
 	/** `subscriptions/listen` stream carrying `notifications/tools/list_changed`. */
 	toolsListSubscription?: McpSubscription;
+	/**
+	 * Registration generation for this connection. A reconnect registers a new
+	 * entry with a higher generation; a `tools/list` result from an older
+	 * generation is discarded instead of published.
+	 */
+	toolGeneration?: number;
+}
+
+/** Why a local `tools/list` refresh ran; recorded on the discovery span. */
+export type LocalToolRefreshReason = "register" | "list_changed";
+
+/** One in-flight local discovery per server+generation; concurrent triggers join it. */
+interface LocalDiscoveryFlight {
+	generation: number;
+	promise: Promise<void>;
+	/** Set when a trigger arrives mid-pass, forcing one trailing pass. */
+	rerun: boolean;
+	/** Reasons accumulated for the next pass. */
+	reasons: Set<LocalToolRefreshReason>;
+	/** Triggers absorbed by this flight beyond the one that started it. */
+	coalesced: number;
 }
 
 /**
@@ -393,6 +414,12 @@ export class PlatformMcpRegistry {
 	private remoteDiscovery: Promise<void> | null = null;
 	/** Set when a trigger arrives mid-pass, forcing one trailing pass over fresher state. */
 	private remoteDiscoveryRerun = false;
+	/** Monotonic registration counter feeding {@link PlatformServerEntry.toolGeneration}. */
+	private toolGenerationSeq = 0;
+	/** Current tool generation per registered server name. */
+	private toolGenerations = new Map<string, number>();
+	/** In-flight local `tools/list` discovery per server name (#574). */
+	private localDiscovery = new Map<string, LocalDiscoveryFlight>();
 	private deps: PlatformMcpRegistryDeps;
 	private readonly pollIntervalSeconds: number;
 	/** `status:forward` listener; installed with the first server, removed on shutdown. */
@@ -414,51 +441,145 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Discovers tools from a connected MCP server and stores them.
-	 * Called after registerServer() connects the client.
+	 * Single-flight local tool refresh (#574). A trigger while a pass for the
+	 * same server generation is in flight joins it and schedules at most one
+	 * trailing pass, so a burst of `list_changed` notifications costs two
+	 * `tools/list` rounds, not one per notification. A newer generation
+	 * (reconnect) starts its own flight; the older flight's results are
+	 * discarded at publish time. The flight is dropped when it settles, so a
+	 * failed refresh never blocks the next trigger.
 	 */
-	private async discoverTools(entry: PlatformServerEntry): Promise<void> {
-		try {
-			const result = await entry.client.listTools();
-			const serverTools = new Map<string, PlatformRegisteredTool>();
-
-			for (const tool of result.tools) {
-				const registeredTool: PlatformRegisteredTool = {
-					kind: "platform",
-					toolDefinition: {
-						type: "function",
-						function: {
-							name: tool.name,
-							description: tool.description ?? "",
-							parameters: tool.inputSchema as Record<string, unknown>,
-						},
-					},
-					execute: async (input: Record<string, unknown>) => {
-						const callResult = await entry.client.callTool({
-							name: tool.name,
-							arguments: input,
-						});
-						// Convert MCP tool result to string
-						// biome-ignore lint/suspicious/noExplicitAny: MCP SDK return type is any
-						const content = (callResult as any).content as Array<{ type: string; text?: string }>;
-						const textContent = content
-							.filter((c) => c.type === "text")
-							.map((c) => c.text ?? "")
-							.join("\n");
-						// biome-ignore lint/suspicious/noExplicitAny: MCP SDK return type is any
-						const isError = (callResult as any).isError ?? false;
-						return isError ? `Error: ${textContent}` : textContent || "done";
-					},
-					annotations: tool.annotations as PlatformRegisteredTool["annotations"],
-				};
-				serverTools.set(tool.name, registeredTool);
-			}
-
-			this.platformTools.set(entry.name, serverTools);
-			this.deps.logger.info(`Discovered ${serverTools.size} tools from server '${entry.name}'`);
-		} catch (err) {
-			this.deps.logger.error(`Failed to discover tools from server '${entry.name}': ${err}`);
+	private refreshServerTools(
+		entry: PlatformServerEntry,
+		reason: LocalToolRefreshReason,
+	): Promise<void> {
+		const generation = entry.toolGeneration ?? 0;
+		const existing = this.localDiscovery.get(entry.name);
+		if (existing && existing.generation === generation) {
+			existing.rerun = true;
+			existing.reasons.add(reason);
+			existing.coalesced++;
+			return existing.promise;
 		}
+		const flight: LocalDiscoveryFlight = {
+			generation,
+			promise: Promise.resolve(),
+			rerun: false,
+			reasons: new Set([reason]),
+			coalesced: 0,
+		};
+		flight.promise = (async () => {
+			try {
+				let pass = 0;
+				do {
+					const reasons = [...flight.reasons].sort().join(",");
+					flight.reasons.clear();
+					flight.rerun = false;
+					const coalesced = flight.coalesced;
+					flight.coalesced = 0;
+					await this.discoverTools(entry, { reasons, pass: pass++, coalesced });
+				} while (flight.rerun && this.isCurrentToolGeneration(entry));
+			} finally {
+				if (this.localDiscovery.get(entry.name) === flight) this.localDiscovery.delete(entry.name);
+			}
+		})();
+		this.localDiscovery.set(entry.name, flight);
+		return flight.promise;
+	}
+
+	private isCurrentToolGeneration(entry: PlatformServerEntry): boolean {
+		return this.toolGenerations.get(entry.name) === (entry.toolGeneration ?? 0);
+	}
+
+	/**
+	 * Discovers tools from a connected MCP server and publishes them unless a
+	 * newer registration of the same server superseded this one meanwhile.
+	 * Failures are logged and recorded; they never throw.
+	 */
+	private async discoverTools(
+		entry: PlatformServerEntry,
+		refresh: { reasons: string; pass: number; coalesced: number },
+	): Promise<void> {
+		await platformTelemetry.withSpan(
+			"platform.mcp.tool-discovery",
+			{
+				"platform.category": platformMetricName(entry.name),
+				"server.category": "local",
+				"discovery.reason": refresh.reasons,
+				"discovery.pass": refresh.pass,
+				"discovery.coalesced": refresh.coalesced,
+				"discovery.generation": entry.toolGeneration ?? 0,
+			},
+			async (span) => {
+				try {
+					const serverTools = await this.listServerTools(entry);
+					if (!this.isCurrentToolGeneration(entry)) {
+						span.setAttribute("discovery.outcome", "stale");
+						span.setStatus({ code: SpanStatusCode.OK });
+						this.deps.logger.debug?.(
+							`Discarded tools/list from superseded registration of server '${entry.name}'`,
+						);
+						return;
+					}
+					this.platformTools.set(entry.name, serverTools);
+					span.setAttribute("discovery.outcome", "success");
+					span.setAttribute("discovery.tool_count", serverTools.size);
+					span.setStatus({ code: SpanStatusCode.OK });
+					this.deps.logger.info(
+						`Discovered ${serverTools.size} tools from server '${entry.name}' (reason: ${refresh.reasons})`,
+					);
+				} catch (err) {
+					span.setAttribute("discovery.outcome", "error");
+					span.recordException(err instanceof Error ? err : new Error(String(err)));
+					span.setStatus({ code: SpanStatusCode.ERROR });
+					this.deps.logger.error(
+						`Failed to discover tools from server '${entry.name}' (reason: ${refresh.reasons}): ${err}`,
+					);
+				} finally {
+					span.end();
+				}
+			},
+		);
+	}
+
+	private async listServerTools(
+		entry: PlatformServerEntry,
+	): Promise<Map<string, PlatformRegisteredTool>> {
+		const result = await entry.client.listTools();
+		const serverTools = new Map<string, PlatformRegisteredTool>();
+
+		for (const tool of result.tools) {
+			const registeredTool: PlatformRegisteredTool = {
+				kind: "platform",
+				toolDefinition: {
+					type: "function",
+					function: {
+						name: tool.name,
+						description: tool.description ?? "",
+						parameters: tool.inputSchema as Record<string, unknown>,
+					},
+				},
+				execute: async (input: Record<string, unknown>) => {
+					const callResult = await entry.client.callTool({
+						name: tool.name,
+						arguments: input,
+					});
+					// Convert MCP tool result to string
+					// biome-ignore lint/suspicious/noExplicitAny: MCP SDK return type is any
+					const content = (callResult as any).content as Array<{ type: string; text?: string }>;
+					const textContent = content
+						.filter((c) => c.type === "text")
+						.map((c) => c.text ?? "")
+						.join("\n");
+					// biome-ignore lint/suspicious/noExplicitAny: MCP SDK return type is any
+					const isError = (callResult as any).isError ?? false;
+					return isError ? `Error: ${textContent}` : textContent || "done";
+				},
+				annotations: tool.annotations as PlatformRegisteredTool["annotations"],
+			};
+			serverTools.set(tool.name, registeredTool);
+		}
+		return serverTools;
 	}
 
 	/**
@@ -525,6 +646,8 @@ export class PlatformMcpRegistry {
 			span.end();
 		}
 
+		const toolGeneration = ++this.toolGenerationSeq;
+		this.toolGenerations.set(name, toolGeneration);
 		const entry: PlatformServerEntry = {
 			name,
 			server,
@@ -534,6 +657,7 @@ export class PlatformMcpRegistry {
 			// Available post-connect from the server's `server/discover` result.
 			instructions: client.getInstructions(),
 			stdioHandle,
+			toolGeneration,
 		};
 
 		// Install notification handlers via the SDK's public API
@@ -549,7 +673,7 @@ export class PlatformMcpRegistry {
 
 		client.setNotificationHandler("notifications/tools/list_changed", async () => {
 			// Re-discover tools when the server signals its list changed.
-			await this.discoverTools(entry);
+			await this.refreshServerTools(entry, "list_changed");
 		});
 
 		// Under 2026-07-28 change notifications flow only on an open
@@ -569,7 +693,7 @@ export class PlatformMcpRegistry {
 		this.listenForLoopActivity();
 
 		// Discover tools from the server
-		await this.discoverTools(entry);
+		await this.refreshServerTools(entry, "register");
 
 		return entry;
 	}
@@ -585,6 +709,8 @@ export class PlatformMcpRegistry {
 			return;
 		}
 		this.servers.delete(name);
+		// Retire this generation so an in-flight discovery cannot publish.
+		if (this.toolGenerations.get(name) === entry.toolGeneration) this.toolGenerations.delete(name);
 
 		const { toolsListSubscription, stdioHandle } = entry;
 		const teardown: Array<[string, (() => Promise<void>) | undefined]> = [

@@ -83,28 +83,102 @@ afterEach(() => setSyncTelemetry());
 describe("sync telemetry operation lifetimes", () => {
 	it("keeps the WebSocket handshake span open until its terminal outcome", () => {
 		const h = harness();
-		const operation = startWsHandshake();
+		const operation = startWsHandshake({ peer: "hub-site" });
 		expect(h.spans).toHaveLength(1);
 		expect(h.spans[0].ends).toBe(0);
-		operation.complete("connected");
+		operation.complete("success");
 		expect(h.spans[0].events).toEqual([
-			{ name: "ws.handshake.complete", attributes: { outcome: "connected" } },
+			{ name: "ws.handshake.complete", attributes: { outcome: "success", phase: "connect" } },
 		]);
 		expect(h.spans[0].ends).toBe(1);
-		operation.complete("failed");
+		operation.complete("error");
 		expect(h.spans[0].ends).toBe(1);
-		expect(h.counters.handshakes).toHaveLength(1);
+		expect(h.counters.handshakes).toEqual([
+			{ value: 1, attributes: { outcome: "success", phase: "connect", peer: "hub-site" } },
+		]);
 	});
 
 	it("records handshake failures on the existing parent span", () => {
 		const h = harness();
 		const failure = new Error("upgrade failed");
 		const operation = startWsHandshake();
-		operation.complete("failed", failure);
+		operation.complete("error", failure);
 		expect(h.spans).toHaveLength(1);
 		expect(h.spans[0].exceptions).toEqual([failure]);
 		expect(h.spans[0].statuses.at(-1)?.code).toBe(SpanStatusCode.ERROR);
 		expect(h.spans[0].ends).toBe(1);
+		expect(h.spans[0].attributes["sync.peer"]).toBe("unknown");
+	});
+
+	it("attributes a stalled handshake to its terminal phase and groups duration by peer and outcome (#573)", () => {
+		const durations: Array<{ value: number; attributes?: Record<string, unknown> }> = [];
+		const h = harness();
+		const base = h.spans.length;
+		// Re-install with a duration sink on top of the harness telemetry.
+		setSyncTelemetry({
+			handshakes: { add: (value, attributes) => h.counters.handshakes.push({ value, attributes }) },
+			handshakeDuration: { record: (value, attributes) => durations.push({ value, attributes }) },
+			drains: { add() {} },
+			drainedEntries: { add() {} },
+			drainDuration: { record() {} },
+			activeConnections: { add() {} },
+			startSpan: (name, attributes) => {
+				const state = {
+					name,
+					attributes: { ...attributes },
+					events: [] as Array<{ name: string; attributes?: Record<string, string | number> }>,
+					exceptions: [] as Error[],
+					statuses: [] as Array<{ code: SpanStatusCode; message?: string }>,
+					ends: 0,
+				};
+				h.spans.push(state);
+				return {
+					addEvent: (eventName, eventAttributes) =>
+						state.events.push({
+							name: eventName,
+							attributes: eventAttributes as Record<string, string | number>,
+						}),
+					recordException: (error) => state.exceptions.push(error),
+					setAttribute: (key, value) => {
+						state.attributes[key] = value;
+					},
+					setStatus: (status) => state.statuses.push(status),
+					end: () => state.ends++,
+				};
+			},
+			now: () => clock,
+		});
+		let clock = 100;
+		const operation = startWsHandshake({ peer: "hub-a" });
+		clock += 5;
+		operation.phase("upgrade");
+		clock += 10;
+		operation.phase("protocol");
+		operation.phase("protocol"); // idempotent
+		clock += 20_000;
+		operation.complete("timeout", new Error("handshake deadline exceeded"));
+
+		const span = h.spans[base];
+		expect(span.attributes["ws.handshake.outcome"]).toBe("timeout");
+		expect(span.attributes["ws.handshake.phase"]).toBe("protocol");
+		expect(span.attributes["ws.handshake.duration_ms"]).toBe(20_015);
+		expect(span.attributes["ws.handshake.phase_duration_ms"]).toBe(20_000);
+		expect(span.events.filter((e) => e.name === "ws.handshake.phase")).toEqual([
+			{
+				name: "ws.handshake.phase",
+				attributes: { from: "connect", to: "upgrade", phase_duration_ms: 5 },
+			},
+			{
+				name: "ws.handshake.phase",
+				attributes: { from: "upgrade", to: "protocol", phase_duration_ms: 10 },
+			},
+		]);
+		expect(durations).toEqual([
+			{ value: 20_015, attributes: { outcome: "timeout", phase: "protocol", peer: "hub-a" } },
+		]);
+		// Phase changes after the terminal outcome are ignored.
+		operation.phase("connect");
+		expect(operation.currentPhase).toBe("protocol");
 	});
 
 	it("measures the actual replication drain lifetime and emits one aggregate event", () => {

@@ -13,7 +13,7 @@ import {
 	SimpleSpanProcessor,
 	TracerProvider,
 } from "@opentelemetry/sdk-trace";
-import { assembleContext } from "../context-assembly";
+import { assembleContext, CONTEXT_DETAIL_SPAN_THRESHOLD_MS } from "../context-assembly";
 
 describe("Context Assembly OTEL Spans", () => {
 	let db: Database;
@@ -66,7 +66,7 @@ describe("Context Assembly OTEL Spans", () => {
 	function assembleUnderParent(threadId: string, params: Record<string, unknown> = {}) {
 		const parent = trace.getTracer("test").startSpan("agent-loop.assemble-context");
 		context.with(trace.setSpan(context.active(), parent), () =>
-			assembleContext({ db, threadId, userId, ...params }),
+			assembleContext({ db, threadId, userId, detailSpanThresholdMs: 0, ...params }),
 		);
 		parent.end();
 		return exporter.getFinishedSpans();
@@ -258,5 +258,78 @@ describe("Context Assembly OTEL Spans", () => {
 		expect(budget?.events.some((event) => event.name === "context.stage-8-metric-recording")).toBe(
 			true,
 		);
+	});
+
+	it("drops detailed phase spans on fast assemblies and keeps timings on the parent", () => {
+		const spans = assembleUnderParent(createThread(), {
+			detailSpanThresholdMs: Number.POSITIVE_INFINITY,
+		});
+		expect(spans.filter((span) => span.name.startsWith("context."))).toHaveLength(0);
+		const parent = spans.find((span) => span.name === "agent-loop.assemble-context");
+		expect(parent).toBeDefined();
+		const attrs = parent?.attributes ?? {};
+		expect(attrs["context.detail_spans"]).toBe(false);
+		for (const key of [
+			"context.assembly_ms",
+			"context.history_ms",
+			"context.contextualize_ms",
+			"context.budget_ms",
+			"context.total_tokens",
+			"context.headroom",
+			"context.truncated_messages",
+		]) {
+			expect(typeof attrs[key]).toBe("number");
+		}
+		const total = attrs["context.assembly_ms"] as number;
+		const phaseSum =
+			(attrs["context.history_ms"] as number) +
+			(attrs["context.contextualize_ms"] as number) +
+			(attrs["context.budget_ms"] as number);
+		expect(phaseSum).toBeLessThanOrEqual(total + 1);
+	});
+
+	it("exports detail exactly when assembly time reaches the threshold", () => {
+		expect(CONTEXT_DETAIL_SPAN_THRESHOLD_MS).toBe(500);
+		const detailed = assembleUnderParent(createThread(), { detailSpanThresholdMs: 0 });
+		expect(detailed.filter((span) => span.name.startsWith("context."))).toHaveLength(3);
+		const parent = detailed.find((span) => span.name === "agent-loop.assemble-context");
+		expect(parent?.attributes["context.detail_spans"]).toBe(true);
+		// Budget attributes stay on the budget span, not duplicated onto the parent.
+		expect(parent?.attributes["context.total_tokens"]).toBeUndefined();
+		const phaseStart = Math.min(
+			...detailed
+				.filter((span) => span.name.startsWith("context."))
+				.map((span) => Number(hrNanos(span.startTime) / 1_000_000n)),
+		);
+		expect(Number.isFinite(phaseStart)).toBe(true);
+	});
+
+	it("always exports detail when a fast assembly fails", () => {
+		const parent = trace.getTracer("test").startSpan("agent-loop.assemble-context");
+		const failure = new Error("fast failure");
+		expect(() =>
+			context.with(trace.setSpan(context.active(), parent), () =>
+				assembleContext({
+					db: new Proxy(db, {
+						get(target, property, receiver) {
+							if (property === "query")
+								return () => {
+									throw failure;
+								};
+							return Reflect.get(target, property, receiver);
+						},
+					}) as Database,
+					threadId: createThread(),
+					userId,
+					detailSpanThresholdMs: Number.POSITIVE_INFINITY,
+				}),
+			),
+		).toThrow(failure);
+		parent.end();
+		const history = exporter
+			.getFinishedSpans()
+			.find((span) => span.name === "context.history.prepare");
+		expect(history?.status.code).toBe(2);
+		expect(history?.events.some((event) => event.name === "exception")).toBe(true);
 	});
 });

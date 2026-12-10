@@ -407,6 +407,10 @@ export class AuxAgentLoop extends BoundAgentLoop {
 				{
 					attributes: { "tool.name": toolCall.name, "tool.call_id": toolCall.id },
 					isAborted: () => this.aborted,
+					// #576: the inline wait is client latency, not post-persist work —
+					// record it beside `loop.post_persist` (linked back to it) and
+					// subtract it from the phase's self time.
+					detachFromPhase: true,
 				},
 			);
 			let resolved: { content: string; isError: boolean } | null =

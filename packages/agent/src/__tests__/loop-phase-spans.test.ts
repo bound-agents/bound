@@ -6,7 +6,7 @@ import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
+import { type LoopToolExecutionBatch, type ParsedResponse, traceLoopPhase } from "@bound/loop";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
@@ -248,6 +248,42 @@ describe("loop.turn phase and wait spans (#413)", () => {
 			});
 
 			expect(waitSpan().attributes["wait.timeout_ms"]).toBe(90_000);
+		});
+
+		it("accounts the inline wait beside loop.post_persist, linked back to it (#576)", async () => {
+			const bus = new EventEmitter();
+			const loop = auxLoop(bus);
+			loop.waitBudgetMs = 40;
+			bus.on("client_tool_call:created", (e: { entryId: string }) => {
+				db.prepare("UPDATE durable_work SET claim_state = 'processing' WHERE id = ?").run(
+					e.entryId,
+				);
+			});
+			const turn = trace.getTracer("test").startSpan("loop.turn");
+			await context.with(trace.setSpan(context.active(), turn), () =>
+				traceLoopPhase("loop.post_persist", () =>
+					loop.runDeferred({ id: "call-D", name: "boundless_read", input: {} }),
+				),
+			);
+			turn.end();
+
+			const wait = waitSpan();
+			const postPersist = spans().find((s) => s.name === "loop.post_persist");
+			if (!postPersist) throw new Error("expected loop.post_persist span");
+			// Sibling, not child: both hang off loop.turn.
+			expect(parentId(wait)).toBe(turn.spanContext().spanId);
+			expect(parentId(postPersist)).toBe(turn.spanContext().spanId);
+			expect(wait.attributes["loop.detached_from"]).toBe("loop.post_persist");
+			expect(wait.links.map((l) => l.context.spanId)).toContain(postPersist.spanContext().spanId);
+			const detached = postPersist.attributes["loop.detached_wait_ms"] as number;
+			const self = postPersist.attributes["loop.self_ms"] as number;
+			expect(detached).toBeGreaterThanOrEqual(35);
+			expect(self).toBeGreaterThanOrEqual(0);
+			const wallMs = Number(
+				(BigInt(postPersist.duration[0]) * 1_000_000_000n + BigInt(postPersist.duration[1])) /
+					1_000_000n,
+			);
+			expect(self).toBeLessThan(wallMs - 30);
 		});
 	});
 });

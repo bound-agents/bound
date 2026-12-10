@@ -31,7 +31,14 @@ import {
 	createLogger,
 	PERSONA_CLUSTER_CONFIG_KEY,
 } from "@bound/shared";
-import { context, createContextKey, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
+import {
+	type Context,
+	context,
+	createContextKey,
+	type SpanStatus,
+	SpanStatusCode,
+	trace,
+} from "@opentelemetry/api";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
 import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
@@ -111,11 +118,97 @@ const logger = createLogger("@bound/agent", "context-assembly");
 type ContextEventAttributes = Record<string, string | number | boolean>;
 
 /**
+ * Assemblies faster than this keep only the caller's `agent-loop.assemble-context`
+ * span (decorated with per-phase timings); slower or failed assemblies also
+ * export the three detailed phase spans with their stage events (#576).
+ */
+export const CONTEXT_DETAIL_SPAN_THRESHOLD_MS = 500;
+
+/** The subset of the span surface context stages write to. */
+interface ContextEventSink {
+	addEvent(name: string, attributes?: ContextEventAttributes): unknown;
+	setAttribute(key: string, value: string | number | boolean): unknown;
+	recordException(exception: Error | string): unknown;
+	setStatus(status: SpanStatus): unknown;
+}
+
+function epochNowMs(): number {
+	return performance.timeOrigin + performance.now();
+}
+
+/**
+ * Buffers one phase's telemetry so the exporter only sees the phase as a real
+ * span when the whole assembly turns out slow (or fails). Timestamps are
+ * captured at record time and replayed verbatim on materialization.
+ */
+class DeferredPhaseSpan implements ContextEventSink {
+	readonly startMs = epochNowMs();
+	endMs: number | undefined;
+	failed = false;
+	readonly attributes: ContextEventAttributes = {};
+	private readonly events: Array<{
+		name: string;
+		attributes: ContextEventAttributes | undefined;
+		time: number;
+	}> = [];
+	private readonly exceptions: Array<{ exception: Error | string; time: number }> = [];
+	private status: SpanStatus | undefined;
+
+	constructor(readonly name: string) {}
+
+	addEvent(name: string, attributes?: ContextEventAttributes): this {
+		this.events.push({ name, attributes, time: epochNowMs() });
+		return this;
+	}
+
+	setAttribute(key: string, value: string | number | boolean): this {
+		this.attributes[key] = value;
+		return this;
+	}
+
+	recordException(exception: Error | string): this {
+		this.failed = true;
+		this.exceptions.push({ exception, time: epochNowMs() });
+		return this;
+	}
+
+	setStatus(status: SpanStatus): this {
+		if (status.code === SpanStatusCode.ERROR) this.failed = true;
+		this.status = status;
+		return this;
+	}
+
+	end(): void {
+		if (this.endMs === undefined) this.endMs = epochNowMs();
+	}
+
+	durationMs(): number {
+		return Math.max(0, (this.endMs ?? epochNowMs()) - this.startMs);
+	}
+
+	materialize(parent: Context): void {
+		const span = getTracer().startSpan(
+			this.name,
+			{ startTime: this.startMs, attributes: this.attributes },
+			parent,
+		);
+		for (const event of this.events) span.addEvent(event.name, event.attributes, event.time);
+		for (const { exception, time } of this.exceptions) span.recordException(exception, time);
+		if (this.status) span.setStatus(this.status);
+		span.end(this.endMs ?? epochNowMs());
+	}
+}
+
+/**
  * Own one context stage's event. Completion always emits exactly one event;
  * failures also decorate the durable owner before the original exception
  * continues outward.
  */
-function startContextStage(span: Span, name: string, attributes?: ContextEventAttributes) {
+function startContextStage(
+	span: ContextEventSink,
+	name: string,
+	attributes?: ContextEventAttributes,
+) {
 	const startedAt = performance.now();
 	let finished = false;
 	return {
@@ -140,7 +233,7 @@ function startContextStage(span: Span, name: string, attributes?: ContextEventAt
 
 /** Record a synchronous helper stage as a failure-aware durable-span event. */
 function recordContextEvent<T>(
-	span: Span,
+	span: ContextEventSink,
 	name: string,
 	fn: () => T,
 	attributes?: ContextEventAttributes,
@@ -166,7 +259,8 @@ function withChildSpan<T>(
 	fn: () => T,
 	attributes?: Record<string, string | number | boolean>,
 ): T {
-	const owner = context.active().getValue(CONTEXT_EVENT_OWNER) as { span: Span } | undefined;
+	const owner = context.active().getValue(CONTEXT_EVENT_OWNER) as
+		{ span: ContextEventSink } | undefined;
 	return owner ? recordContextEvent(owner.span, name, fn, attributes) : fn();
 }
 
@@ -405,6 +499,12 @@ export interface ContextParams {
 	 * same `(DB, clock)` on any host.
 	 */
 	clock?: AssemblyClock;
+	/**
+	 * Wall-time threshold above which detailed `context.*` phase spans are
+	 * exported. Defaults to {@link CONTEXT_DETAIL_SPAN_THRESHOLD_MS}; tests pass
+	 * `0` to force detail.
+	 */
+	detailSpanThresholdMs?: number;
 }
 
 export interface ContextAssemblyResult {
@@ -1425,45 +1525,87 @@ export function formatInstant(
  * 8. METRIC_RECORDING - Record tokens (deferred to Phase 8)
  */
 export function assembleContext(params: ContextParams): ContextAssemblyResult {
-	// Each phase span brackets only its own stages: history (1–5b), then
+	// Each phase brackets only its own stages: history (1–5b), then
 	// contextualize (6 + 5.5 + system join), then budget (7–8). A later phase
 	// starts only once the previous one has ended, so an early failure never
-	// opens spans for phases that did not run.
+	// opens phases that did not run. Phases buffer their telemetry and are only
+	// exported as spans when the assembly is slow or fails (#576).
+	const parentContext = context.active();
 	const phases: ContextPhaseSpans = {
-		history: getTracer().startSpan("context.history.prepare"),
+		history: new DeferredPhaseSpan("context.history.prepare"),
 	};
-	const eventOwner: { span: Span; stage?: ReturnType<typeof startContextStage> } = {
+	const eventOwner: { span: ContextEventSink; stage?: ReturnType<typeof startContextStage> } = {
 		span: phases.history,
 	};
+	let threw = false;
 	try {
-		return context.with(context.active().setValue(CONTEXT_EVENT_OWNER, eventOwner), () => {
+		return context.with(parentContext.setValue(CONTEXT_EVENT_OWNER, eventOwner), () => {
 			try {
 				return assembleContextInner(params, phases, eventOwner);
 			} catch (error) {
+				threw = true;
 				eventOwner.stage?.finish(error);
 				throw error;
 			}
 		});
 	} finally {
-		// The normal and truncation returns finalize early for exporter visibility;
-		// end is idempotent, and this also closes whichever phase span was open
-		// when assembly threw.
-		phases.history.end();
-		phases.contextualize?.end();
-		phases.budget?.end();
+		// end is idempotent; this also closes whichever phase was open when
+		// assembly threw.
+		const ordered = [phases.history, phases.contextualize, phases.budget].filter(
+			(phase): phase is DeferredPhaseSpan => phase !== undefined,
+		);
+		for (const phase of ordered) phase.end();
+		publishContextPhaseTelemetry(
+			parentContext,
+			ordered,
+			threw,
+			params.detailSpanThresholdMs ?? CONTEXT_DETAIL_SPAN_THRESHOLD_MS,
+		);
 	}
 }
 
+/**
+ * Fast assemblies decorate the caller's span with per-phase timings; slow or
+ * failed assemblies additionally export each phase as a child span.
+ */
+function publishContextPhaseTelemetry(
+	parentContext: Context,
+	phases: DeferredPhaseSpan[],
+	threw: boolean,
+	thresholdMs: number,
+): void {
+	const first = phases[0];
+	const last = phases[phases.length - 1];
+	if (!first || !last) return;
+	const totalMs = Math.max(0, (last.endMs ?? epochNowMs()) - first.startMs);
+	const detailed = threw || phases.some((phase) => phase.failed) || totalMs >= thresholdMs;
+	const parent = trace.getSpan(parentContext);
+	if (parent) {
+		const summary: ContextEventAttributes = {
+			"context.assembly_ms": totalMs,
+			"context.detail_spans": detailed,
+		};
+		for (const phase of phases) {
+			summary[`${phase.name.replace(/\.prepare$/, "")}_ms`] = phase.durationMs();
+		}
+		if (!detailed) {
+			for (const phase of phases) Object.assign(summary, phase.attributes);
+		}
+		parent.setAttributes(summary);
+	}
+	if (detailed) for (const phase of phases) phase.materialize(parentContext);
+}
+
 interface ContextPhaseSpans {
-	history: Span;
-	contextualize?: Span;
-	budget?: Span;
+	history: DeferredPhaseSpan;
+	contextualize?: DeferredPhaseSpan;
+	budget?: DeferredPhaseSpan;
 }
 
 function assembleContextInner(
 	params: ContextParams,
 	phases: ContextPhaseSpans,
-	eventOwner: { span: Span; stage?: ReturnType<typeof startContextStage> },
+	eventOwner: { span: ContextEventSink; stage?: ReturnType<typeof startContextStage> },
 ): ContextAssemblyResult {
 	const historySpan = phases.history;
 	const {
@@ -1744,7 +1886,7 @@ Original output was too large for the context window. If you need the full conte
 
 	// Stage 6: ASSEMBLY
 	historySpan.end();
-	const contextualizeSpan = getTracer().startSpan("context.contextualize");
+	const contextualizeSpan = new DeferredPhaseSpan("context.contextualize");
 	phases.contextualize = contextualizeSpan;
 	eventOwner.span = contextualizeSpan;
 	const stage6 = startContextStage(contextualizeSpan, "context.stage-6-assembly");
@@ -2265,7 +2407,7 @@ Original output was too large for the context window. If you need the full conte
 	// fixed-size context (system prompt, volatile enrichment, tools) genuinely
 	// crowds the window.
 	contextualizeSpan.end();
-	const budgetSpan = getTracer().startSpan("context.budget");
+	const budgetSpan = new DeferredPhaseSpan("context.budget");
 	phases.budget = budgetSpan;
 	eventOwner.span = budgetSpan;
 	const stage7 = startContextStage(budgetSpan, "context.stage-7-budget-validation");

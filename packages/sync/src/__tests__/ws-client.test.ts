@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { KeyringConfig, Logger } from "@bound/shared";
 import { encodeKeyringPublicKey, generateHostKeypair, type HostKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
+import { setSyncTelemetry } from "../telemetry.js";
 import { WsSyncClient } from "../ws-client.js";
 import { encodeFrame, WsMessageType } from "../ws-frames.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
@@ -1295,6 +1296,116 @@ describe("WsSyncClient", () => {
 				.get(hubSiteId) as { sync_errors: number } | null;
 			expect(row?.sync_errors).toBe(0);
 			db.close();
+		}, 10000);
+
+		it("tears down a rejected handshake immediately, attributed to the protocol phase (#573)", async () => {
+			const handshakes: Array<Record<string, unknown> | undefined> = [];
+			const spanAttrs: Array<Record<string, string | number | boolean>> = [];
+			setSyncTelemetry({
+				handshakes: { add: (_value, attributes) => handshakes.push(attributes) },
+				drains: { add() {} },
+				drainedEntries: { add() {} },
+				drainDuration: { record() {} },
+				activeConnections: { add() {} },
+				startSpan: (_name, attributes) => {
+					const attrs = { ...attributes };
+					spanAttrs.push(attrs);
+					return {
+						addEvent() {},
+						recordException() {},
+						setAttribute: (key: string, value: string | number | boolean) => {
+							attrs[key] = value;
+						},
+						setStatus() {},
+						end() {},
+					};
+				},
+			});
+			try {
+				// A hub that upgrades, answers HANDSHAKE_INIT with an unverifiable
+				// response, and never closes the socket itself.
+				let upgrades = 0;
+				const server = Bun.serve({
+					port: 0,
+					fetch(req, srv) {
+						upgrades++;
+						return srv.upgrade(req) ? undefined : new Response("no upgrade", { status: 400 });
+					},
+					websocket: {
+						message(ws) {
+							ws.send(new Uint8Array([WsMessageType.HANDSHAKE_RESPONSE, 1, 2, 3]));
+						},
+					},
+				});
+				servers.push(server);
+
+				const client = new WsSyncClient({
+					hubUrl: `http://localhost:${server.port}`,
+					privateKey: spokeKeypair.privateKey,
+					siteId: spokeSiteId,
+					keyManager: spokeKeyManager,
+					hubSiteId,
+					reconnectMaxInterval: 1,
+					// Far beyond the test window: any redial must come from the
+					// rejection path, not the deadline.
+					handshakeTimeoutMs: 30_000,
+					backfillIntervalSeconds: 0,
+					receiveTimeoutMs: 0,
+				});
+				clients.push(client);
+
+				await client.connect();
+				await new Promise((r) => setTimeout(r, 1_800));
+
+				expect(client.connected).toBe(false);
+				expect(upgrades).toBeGreaterThanOrEqual(2);
+				const first = handshakes[0];
+				expect(first).toEqual({ outcome: "error", phase: "protocol", peer: hubSiteId });
+				// Exactly one terminal record per attempt: the detached close never
+				// double-counts the rejected attempt as `close`.
+				expect(handshakes.filter((h) => h?.outcome === "close")).toHaveLength(0);
+				expect(handshakes.length).toBeLessThanOrEqual(upgrades);
+				expect(spanAttrs[0]?.["sync.peer"]).toBe(hubSiteId);
+				expect(spanAttrs[0]?.["ws.handshake.duration_ms"] as number).toBeLessThan(5_000);
+			} finally {
+				setSyncTelemetry();
+			}
+		}, 10000);
+
+		it("attributes a never-upgrading socket's deadline to the upgrade phase (#573)", async () => {
+			const handshakes: Array<Record<string, unknown> | undefined> = [];
+			setSyncTelemetry({
+				handshakes: { add: (_value, attributes) => handshakes.push(attributes) },
+				drains: { add() {} },
+				drainedEntries: { add() {} },
+				drainDuration: { record() {} },
+				activeConnections: { add() {} },
+				startSpan: () => ({
+					addEvent() {},
+					recordException() {},
+					setAttribute() {},
+					setStatus() {},
+					end() {},
+				}),
+			});
+			try {
+				const { server } = serveNeverUpgrading();
+				const client = new WsSyncClient({
+					hubUrl: `http://localhost:${server.port}`,
+					privateKey: spokeKeypair.privateKey,
+					siteId: spokeSiteId,
+					keyManager: spokeKeyManager,
+					hubSiteId,
+					reconnectMaxInterval: 1,
+					handshakeTimeoutMs: 200,
+				});
+				clients.push(client);
+				await client.connect();
+				await new Promise((r) => setTimeout(r, 500));
+				expect(handshakes[0]).toEqual({ outcome: "timeout", phase: "upgrade", peer: hubSiteId });
+			} finally {
+				setSyncTelemetry();
+			}
 		}, 10000);
 	});
 });

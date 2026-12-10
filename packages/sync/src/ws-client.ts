@@ -194,8 +194,8 @@ export class WsSyncClient {
 			return;
 		}
 
-		this.handshakeSpan?.complete("failed", new Error("superseded handshake"));
-		this.handshakeSpan = startWsHandshake();
+		this.handshakeSpan?.complete("error", new Error("superseded handshake"));
+		this.handshakeSpan = startWsHandshake({ peer: this.config.hubSiteId });
 		this.connectInFlight = true;
 		try {
 			const { wsUrl } = this.deriveWsUrl(this.config.hubUrl);
@@ -211,12 +211,15 @@ export class WsSyncClient {
 			this.pendingHandshake = pending;
 			const ws = new WebSocket(wsUrl);
 			this.ws = ws;
+			this.handshakeSpan?.phase("upgrade");
 			ws.binaryType = "nodebuffer" as BinaryType;
 			ws.onopen = () => {
-				if (this.ws === ws) ws.send(pending.frame);
+				if (this.ws !== ws) return;
+				this.handshakeSpan?.phase("protocol");
+				ws.send(pending.frame);
 			};
 			ws.onmessage = (event) => this.handleMessage(event);
-			ws.onclose = () => this.handleClose();
+			ws.onclose = (event) => this.handleClose(event);
 			ws.onerror = (event) => this.handleError(event);
 			this.startHandshakeTimer();
 		} catch (error) {
@@ -224,15 +227,19 @@ export class WsSyncClient {
 				error: error instanceof Error ? error.message : String(error),
 			});
 			this.recordHandshakeFailure(error instanceof Error ? error.message : String(error));
-			this.finishHandshake("failed", error);
+			this.finishHandshake("error", error);
 			this.scheduleReconnect();
 		} finally {
 			this.connectInFlight = false;
 		}
 	}
 
-	private finishHandshake(outcome: "connected" | "failed" | "timeout", error?: unknown): void {
-		this.handshakeSpan?.complete(outcome, error);
+	private finishHandshake(
+		outcome: "success" | "timeout" | "error" | "close",
+		error?: unknown,
+		attributes?: Record<string, string | number | boolean>,
+	): void {
+		this.handshakeSpan?.complete(outcome, error, attributes);
 		this.handshakeSpan = null;
 	}
 
@@ -452,7 +459,7 @@ export class WsSyncClient {
 		this.stopLivenessTimer();
 		this.stopDeadSocketTimer();
 		this.stopHandshakeTimer();
-		this.finishHandshake("failed", new Error("client closed during handshake"));
+		this.finishHandshake("close", new Error("client closed during handshake"));
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
@@ -572,7 +579,7 @@ export class WsSyncClient {
 		// a socket that is now healthy.
 		this.stopHandshakeTimer();
 		this.recordHandshakeSuccess();
-		this.finishHandshake("connected");
+		this.finishHandshake("success");
 		this.connectionHealthy = false;
 		this.sendState = "ready";
 		this.forceReconnectPending = false;
@@ -677,14 +684,20 @@ export class WsSyncClient {
 						message: result.error.message,
 					});
 					this.recordHandshakeFailure(`handshake rejected: ${result.error.code}`);
-					this.pendingHandshake = null;
-					this.handshakeBacklog = null;
 					// Tell the hub why, so its log names the mismatch instead of a bare close.
-					if (result.error.code === "psk_mismatch") {
-						ws.close(HandshakeCloseCode.PSK_MISMATCH, "Pre-shared key mismatch");
-					} else {
-						ws.close();
-					}
+					const closeCode =
+						result.error.code === "psk_mismatch" ? HandshakeCloseCode.PSK_MISMATCH : undefined;
+					// #573: the failure is known now — tear down and redial immediately
+					// instead of waiting for a close event that a wedged peer may never
+					// deliver, which used to park the attempt at the 20s deadline.
+					this.abandonHandshakeSocket(
+						ws,
+						"error",
+						new Error(`handshake rejected: ${result.error.code}`),
+						closeCode === undefined
+							? undefined
+							: { code: closeCode, reason: "Pre-shared key mismatch" },
+					);
 					return;
 				}
 				const backlog = this.handshakeBacklog ?? [];
@@ -702,9 +715,7 @@ export class WsSyncClient {
 				});
 				if (this.ws === ws) {
 					this.recordHandshakeFailure(`handshake failed: ${message}`);
-					this.pendingHandshake = null;
-					this.handshakeBacklog = null;
-					ws.close();
+					this.abandonHandshakeSocket(ws, "error", error);
 				}
 			});
 	}
@@ -840,8 +851,9 @@ export class WsSyncClient {
 		this.reconnectBackfillTimer = null;
 	}
 
-	private handleClose(): void {
+	private handleClose(event?: { code?: number; reason?: string }): void {
 		this.config.logger?.debug("WsSyncClient: connection closed");
+		const handshakePhase = this.handshakeSpan?.currentPhase;
 		this.ws = null;
 		this.pendingHandshake = null;
 		this.handshakeBacklog = null;
@@ -852,7 +864,16 @@ export class WsSyncClient {
 		// A close observed before the handshake landed is already a full teardown;
 		// disarm the deadline so it can't fire against the next socket.
 		this.stopHandshakeTimer();
-		this.finishHandshake("failed", new Error("socket closed during handshake"));
+		if (handshakePhase !== undefined) {
+			const code = event?.code;
+			this.finishHandshake(
+				"close",
+				new Error(
+					`socket closed during handshake (${handshakePhase}${code === undefined ? "" : `, code ${code}`})`,
+				),
+				code === undefined ? undefined : { "ws.close_code": code },
+			);
+		}
 
 		// Reset snapshot state — a reconnection starts a fresh seeding session.
 		this.snapshotHlc = null;
@@ -1150,41 +1171,66 @@ export class WsSyncClient {
 		this.handshakeTimer = setTimeout(() => {
 			this.handshakeTimer = null;
 			// Already open and authenticated (or already gone) — nothing half-open to tear down.
-			if (!this.ws || (this.ws.readyState === WebSocket.OPEN && !this.pendingHandshake)) return;
+			const ws = this.ws;
+			if (!ws || (ws.readyState === WebSocket.OPEN && !this.pendingHandshake)) return;
 
 			this.config.logger?.warn(
 				"WsSyncClient: handshake deadline exceeded — tearing down half-open socket",
-				{ timeoutMs, readyState: this.ws.readyState },
+				{ timeoutMs, readyState: ws.readyState, phase: this.handshakeSpan?.currentPhase },
 			);
 			this.recordHandshakeFailure("handshake deadline exceeded");
-			this.finishHandshake("timeout", new Error("handshake deadline exceeded"));
-
-			// Drop our handlers before closing: a CONNECTING socket may never emit
-			// close, so we cannot rely on handleClose() to schedule the retry.
-			const dead = this.ws;
-			this.ws = null;
-			dead.onopen = null;
-			dead.onmessage = null;
-			dead.onclose = null;
-			dead.onerror = null;
-			try {
-				dead.close();
-			} catch {
-				// best effort — the socket may not be far enough along to close
-			}
-
-			this.stopBackfillTimer();
-			this.stopReconnectBackfillTimer();
-			this.stopLivenessTimer();
-			if (this.config.wsTransport) {
-				this.config.wsTransport.removePeer(this.config.hubSiteId);
-			}
-			this.onDisconnected?.();
-
-			if (!this.stopped) {
-				this.scheduleReconnect();
-			}
+			this.abandonHandshakeSocket(ws, "timeout", new Error("handshake deadline exceeded"), {
+				readyState: ws.readyState,
+			});
 		}, timeoutMs);
+	}
+
+	/**
+	 * Tear down a socket whose handshake attempt is over (deadline, rejection, or
+	 * verification failure) without waiting for its `close` event: a CONNECTING
+	 * or wedged socket may never emit one, so handleClose() cannot be relied on
+	 * to schedule the retry. Handlers are detached first so a late close does
+	 * not double-count the attempt.
+	 */
+	private abandonHandshakeSocket(
+		dead: WebSocket,
+		outcome: "timeout" | "error",
+		error: unknown,
+		details: { code?: number; reason?: string; readyState?: number } = {},
+	): void {
+		if (this.ws !== dead) return;
+		this.stopHandshakeTimer();
+		this.finishHandshake(
+			outcome,
+			error,
+			details.readyState === undefined ? undefined : { "ws.ready_state": details.readyState },
+		);
+		this.ws = null;
+		this.pendingHandshake = null;
+		this.handshakeBacklog = null;
+		dead.onopen = null;
+		dead.onmessage = null;
+		dead.onclose = null;
+		dead.onerror = null;
+		try {
+			if (details.code === undefined) dead.close();
+			else dead.close(details.code, details.reason);
+		} catch {
+			// best effort — the socket may not be far enough along to close
+		}
+
+		this.stopBackfillTimer();
+		this.stopReconnectBackfillTimer();
+		this.stopLivenessTimer();
+		this.stopDeadSocketTimer();
+		if (this.config.wsTransport) {
+			this.config.wsTransport.removePeer(this.config.hubSiteId);
+		}
+		this.onDisconnected?.();
+
+		if (!this.stopped) {
+			this.scheduleReconnect();
+		}
 	}
 
 	private stopHandshakeTimer(): void {

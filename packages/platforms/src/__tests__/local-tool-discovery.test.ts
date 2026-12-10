@@ -1,0 +1,219 @@
+import Database from "bun:sqlite";
+import { afterEach, describe, expect, it } from "bun:test";
+import { applySchema } from "@bound/core";
+import type { Logger, TypedEventEmitter } from "@bound/shared";
+import { McpServer } from "@modelcontextprotocol/server";
+import {
+	type LocalToolRefreshReason,
+	PlatformMcpRegistry,
+	type PlatformServerEntry,
+	setPlatformTelemetry,
+} from "../mcp-registry.js";
+
+const silentLogger = {
+	debug: () => {},
+	info: () => {},
+	warn: () => {},
+	error: () => {},
+} as unknown as Logger;
+
+interface RecordedSpan {
+	name: string;
+	attributes: Record<string, string | number | boolean>;
+}
+
+function recordTelemetry(): RecordedSpan[] {
+	const spans: RecordedSpan[] = [];
+	setPlatformTelemetry({
+		withSpan: (name, attributes, operation) => {
+			const record: RecordedSpan = { name, attributes: { ...attributes } };
+			spans.push(record);
+			return operation({
+				setAttribute: (key, value) => {
+					record.attributes[key] = value;
+				},
+				addEvent: () => {},
+				recordException: () => {},
+				setStatus: () => {},
+				end: () => {},
+			});
+		},
+	});
+	return spans;
+}
+
+function makeRegistry(): PlatformMcpRegistry {
+	const db = new Database(":memory:");
+	applySchema(db);
+	return new PlatformMcpRegistry({
+		db,
+		siteId: "site-local-discovery",
+		eventBus: { on: () => {}, emit: () => {}, off: () => {} } as unknown as TypedEventEmitter,
+		logger: silentLogger,
+	});
+}
+
+function toolServer(...names: string[]): McpServer {
+	const server = new McpServer({ name: "discovery", version: "1" });
+	for (const name of names) {
+		server.registerTool(name, { description: name }, async () => ({
+			content: [{ type: "text", text: name }],
+		}));
+	}
+	return server;
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+	let resolve = () => {};
+	const promise = new Promise<void>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+
+/** Gate every `tools/list` on the entry behind a manual release, counting calls. */
+function gateListTools(entry: PlatformServerEntry) {
+	const original = entry.client.listTools.bind(entry.client);
+	const gates: Array<ReturnType<typeof deferred>> = [];
+	const state = { calls: 0, failNext: false };
+	entry.client.listTools = (async (...args: Parameters<typeof original>) => {
+		state.calls++;
+		const gate = deferred();
+		gates.push(gate);
+		await gate.promise;
+		if (state.failNext) {
+			state.failNext = false;
+			throw new Error("tools/list exploded");
+		}
+		return original(...args);
+	}) as typeof entry.client.listTools;
+	const releaseAll = async () => {
+		// Release gates as they appear until no pass is waiting.
+		for (let i = 0; i < 50; i++) {
+			const pending = gates.splice(0);
+			for (const gate of pending) gate.resolve();
+			await new Promise((r) => setTimeout(r, 5));
+			if (gates.length === 0) return;
+		}
+	};
+	return { state, gates, releaseAll };
+}
+
+type RefreshFn = (entry: PlatformServerEntry, reason: LocalToolRefreshReason) => Promise<void>;
+function refresh(registry: PlatformMcpRegistry): RefreshFn {
+	const fn = (registry as unknown as { refreshServerTools: RefreshFn }).refreshServerTools;
+	return fn.bind(registry);
+}
+
+describe("PlatformMcpRegistry local tool discovery (#574)", () => {
+	afterEach(() => setPlatformTelemetry());
+
+	it("coalesces concurrent refreshes into one in-flight pass plus one trailing pass", async () => {
+		const registry = makeRegistry();
+		try {
+			const entry = await registry.registerServer("burst", toolServer("alpha"));
+			const spans = recordTelemetry();
+			const gate = gateListTools(entry);
+			const run = refresh(registry);
+
+			const first = run(entry, "list_changed");
+			const joiners = [1, 2, 3, 4].map(() => run(entry, "list_changed"));
+			for (const joiner of joiners) expect(joiner).toBe(first);
+			await gate.releaseAll();
+			await Promise.all([first, ...joiners]);
+
+			expect(gate.state.calls).toBe(2);
+			const discovery = spans.filter((s) => s.name === "platform.mcp.tool-discovery");
+			expect(discovery).toHaveLength(2);
+			expect(discovery[0]?.attributes["discovery.reason"]).toBe("list_changed");
+			expect(discovery[0]?.attributes["server.category"]).toBe("local");
+			expect(discovery[0]?.attributes["discovery.pass"]).toBe(0);
+			expect(discovery[1]?.attributes["discovery.pass"]).toBe(1);
+			expect(discovery[1]?.attributes["discovery.coalesced"]).toBe(4);
+			expect(discovery[1]?.attributes["discovery.outcome"]).toBe("success");
+
+			// The flight is gone once settled: the next trigger starts fresh.
+			const next = run(entry, "list_changed");
+			expect(next).not.toBe(first);
+			await gate.releaseAll();
+			await next;
+			expect(gate.state.calls).toBe(3);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("records the refresh reason for registration", async () => {
+		const spans = recordTelemetry();
+		const registry = makeRegistry();
+		try {
+			await registry.registerServer("reasoned", toolServer("alpha"));
+			const discovery = spans.filter((s) => s.name === "platform.mcp.tool-discovery");
+			expect(discovery).toHaveLength(1);
+			expect(discovery[0]?.attributes["discovery.reason"]).toBe("register");
+			expect(discovery[0]?.attributes["discovery.tool_count"]).toBe(1);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("drops a failed refresh so the next trigger retries and publishes", async () => {
+		const registry = makeRegistry();
+		try {
+			const server = toolServer("alpha");
+			const entry = await registry.registerServer("flaky", server);
+			const spans = recordTelemetry();
+			const gate = gateListTools(entry);
+			const run = refresh(registry);
+
+			gate.state.failNext = true;
+			const failing = run(entry, "list_changed");
+			await gate.releaseAll();
+			await expect(failing).resolves.toBeUndefined();
+			// The previous catalog survives a failed refresh.
+			expect([...registry.getToolsForServer("flaky").keys()]).toEqual(["alpha"]);
+			expect(spans.at(-1)?.attributes["discovery.outcome"]).toBe("error");
+
+			server.registerTool("beta", { description: "beta" }, async () => ({
+				content: [{ type: "text", text: "beta" }],
+			}));
+			const retry = run(entry, "list_changed");
+			expect(retry).not.toBe(failing);
+			await gate.releaseAll();
+			await retry;
+			expect([...registry.getToolsForServer("flaky").keys()].sort()).toEqual(["alpha", "beta"]);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("never publishes a superseded generation's tools/list after a reconnect", async () => {
+		const registry = makeRegistry();
+		try {
+			const oldEntry = await registry.registerServer("reconnect", toolServer("old_tool"));
+			const spans = recordTelemetry();
+			const gate = gateListTools(oldEntry);
+			const stale = refresh(registry)(oldEntry, "list_changed");
+			// Let the old generation's tools/list start, then reconnect.
+			await new Promise((r) => setTimeout(r, 5));
+			expect(gate.state.calls).toBe(1);
+
+			await registry.unregisterServer("reconnect");
+			const newEntry = await registry.registerServer("reconnect", toolServer("new_tool"));
+			expect(newEntry.toolGeneration).toBeGreaterThan(oldEntry.toolGeneration ?? 0);
+			expect([...registry.getToolsForServer("reconnect").keys()]).toEqual(["new_tool"]);
+
+			// The old pass completes late; its result must not clobber the new catalog.
+			gate.state.failNext = false;
+			for (const g of gate.gates.splice(0)) g.resolve();
+			await stale.catch(() => {});
+			expect([...registry.getToolsForServer("reconnect").keys()]).toEqual(["new_tool"]);
+			const staleSpan = spans.find(
+				(s) => s.attributes["discovery.generation"] === oldEntry.toolGeneration,
+			);
+			expect(["stale", "error"]).toContain(staleSpan?.attributes["discovery.outcome"]);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+});
