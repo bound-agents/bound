@@ -923,8 +923,8 @@ describe("RelayProcessor - runLocalThreadLoop", () => {
 				};
 			},
 		});
-		const executor = new ThreadExecutor(db, createMockLogger(), { runTimeoutMs: 25 });
-		processor.setThreadExecutor(executor);
+		const executor = new ThreadExecutor(db, createMockLogger());
+		processor.setThreadExecutor(executor, { runTimeoutMs: 25 });
 
 		await (
 			processor as unknown as {

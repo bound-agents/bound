@@ -1526,6 +1526,27 @@ export abstract class ModularAgentLoop {
 			outcome: "completed",
 			...extra,
 		};
+		if (result.outcome === "aborted" && result.abortReason === undefined) {
+			const abortReason = describeAbortReason(this.loopConfig.abortSignal);
+			if (abortReason !== undefined) result.abortReason = abortReason;
+		}
 		return result;
 	}
+}
+
+/**
+ * Human-readable cause of an aborted signal, or undefined when the abort
+ * carried no descriptive reason. A bare `AbortController.abort()` sets a
+ * generic `AbortError` DOMException; that names no cause, so it is omitted.
+ */
+export function describeAbortReason(signal: AbortSignal | undefined): string | undefined {
+	if (!signal?.aborted) return undefined;
+	const reason: unknown = signal.reason;
+	if (reason === undefined || reason === null) return undefined;
+	if (reason instanceof Error) {
+		if (reason.name === "AbortError") return undefined;
+		return reason.message.length > 0 ? reason.message : reason.name;
+	}
+	if (typeof reason === "string") return reason.length > 0 ? reason : undefined;
+	return String(reason);
 }

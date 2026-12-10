@@ -210,5 +210,13 @@ export {
 	getSyncedTableSchemas,
 	type TableSchemaInfo,
 } from "./schema-introspection";
-export { type ExecutorOptions, type ExecutorRunResult, ThreadExecutor } from "./thread-executor";
+export {
+	type ExecutorOptions,
+	type ExecutorRunPolicy,
+	type ExecutorRunResult,
+	ExecutorTimeoutError,
+	type ExecutorTimers,
+	ThreadExecutor,
+	UNWATCHED_RUN_DEADLINE_MS,
+} from "./thread-executor";
 export { InMemoryTurnStateStore, type TurnStateStore } from "./turn-state-store";

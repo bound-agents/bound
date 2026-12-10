@@ -851,13 +851,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	protected override result(extra: Partial<AgentLoopResult> = {}): AgentLoopResult {
-		const result: AgentLoopResult = {
-			messagesCreated: this.messagesCreated,
-			toolCallsMade: this.toolCallsMade,
-			filesChanged: this.filesChanged,
-			outcome: "completed",
-			...extra,
-		};
+		// The base result also derives `abortReason` from the abort signal.
+		const result = super.result({ filesChanged: this.filesChanged, ...extra });
 		this.latestResult = result;
 		return result;
 	}

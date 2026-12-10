@@ -527,9 +527,15 @@ export function createAgentLoopFactory(
 
 			return {
 				summary: lastAssistant ? extractAssistantText(lastAssistant.content) : "(no response)",
+				// An aborted outcome names its cause (executor deadline, inactivity
+				// watchdog, ...) so the aux tool metadata and an enclosing Yard
+				// failure report it instead of an unexplained abort.
 				error:
 					loopResult.outcome === "aborted"
-						? (loopResult.error ?? "auxiliary agent loop was aborted")
+						? (loopResult.error ??
+							(loopResult.abortReason
+								? `auxiliary agent loop was aborted: ${loopResult.abortReason}`
+								: "auxiliary agent loop was aborted"))
 						: loopResult.error,
 				// A parent-cancel abort is fatal to an enclosing Yard run: the typed
 				// flag lets the aux tool mark it so Yard stops dispatching waves.

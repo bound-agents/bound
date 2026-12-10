@@ -57,6 +57,7 @@ import {
 	resolveRelayConfig,
 	softDelete,
 	ThreadExecutor,
+	UNWATCHED_RUN_DEADLINE_MS,
 	updateRow,
 	type VaultKeyRingManager,
 	writeMessageMetadata,
@@ -427,6 +428,9 @@ export interface ServerResult {
 
 export interface ServerDeps {
 	appContext: AppContext;
+	/** Absolute executor deadline for background aux runs (ms). Defaults to
+	 *  UNWATCHED_RUN_DEADLINE_MS; tests shorten it. */
+	backgroundAuxRunTimeoutMs?: number;
 	modelRouter: ModelRouter;
 	agentLoopFactory: AgentLoopFactory;
 	keyManager: KeyManager | undefined;
@@ -573,6 +577,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	let syncServer: Awaited<ReturnType<typeof createSyncServer>> | null = null;
 	const statusForwardCache = new Map<string, StatusForwardPayload>();
 	const threadExecutor = new ThreadExecutor(appContext.db, appContext.logger);
+	const backgroundAuxRunTimeoutMs = deps.backgroundAuxRunTimeoutMs ?? UNWATCHED_RUN_DEADLINE_MS;
 	const handleMessageTracker = new HandleMessageTracker();
 	handleMessageTracker.startWatchdog();
 
@@ -987,6 +992,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					}
 					return true;
 				},
+				// A background aux runner has no activity-reset watchdog of its own,
+				// so it keeps an explicit absolute deadline backed by the bounded
+				// timeout-attempt recovery above.
+				{ runTimeoutMs: backgroundAuxRunTimeoutMs },
 			);
 		};
 
@@ -1048,6 +1057,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				return;
 			}
 
+			// No executor deadline for interactive turns: runLocalAgentLoop's
+			// activity-reset inactivity watchdog is the stall guard, and operator
+			// cancel / shutdown abort through activeLoopAbortControllers. An
+			// absolute cap here would kill long but active turns (an hours-long
+			// Yard budget) regardless of their own deadlines.
 			const needsRetrigger = await threadExecutor.execute(
 				thread_id,
 				// runFn: claim → inject notification messages → resolve model → run inference

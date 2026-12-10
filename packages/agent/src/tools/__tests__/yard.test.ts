@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
+import { applySchema, ExecutorTimeoutError, ThreadExecutor } from "@bound/core";
 import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter } from "@bound/llm";
 import type { RegisteredTool, ToolContext } from "../../types.js";
@@ -902,6 +902,166 @@ describe("createYardTool", () => {
 			expect(nestedRaw?.metadata.aux_loop_aborted).toBe(true);
 			expect(nestedRaw?.metadata.aux_dispatch_rejected).toBeUndefined();
 			expect(nestedRaw?.metadata.aux_dispatch_reason).toBe(REASON);
+		});
+	});
+
+	describe("deadline ownership (executor vs yard budget)", () => {
+		const MINUTE = 60_000;
+
+		beforeEach(() => {
+			jest.useFakeTimers();
+		});
+		afterEach(() => {
+			jest.useRealTimers();
+		});
+
+		function registerClockTool(name: string, advanceMs: number): void {
+			registry.set(name, {
+				kind: "builtin",
+				toolDefinition: {
+					type: "function",
+					function: { name, description: "x", parameters: {} },
+				},
+				execute: async () => {
+					jest.advanceTimersByTime(advanceMs);
+					return `${name} done`;
+				},
+			});
+		}
+
+		/** One interactive turn on a ThreadExecutor with no executor deadline. */
+		async function runInteractiveTurn(
+			body: (signal: AbortSignal) => Promise<string>,
+		): Promise<{ content: string; signal: AbortSignal }> {
+			const executor = new ThreadExecutor(db, ctx.logger);
+			let content = "";
+			let seen: AbortSignal | undefined;
+			await executor.execute("interactive-thread", async (_shouldYield, signal) => {
+				seen = signal;
+				content = await body(signal);
+				return {};
+			});
+			if (!seen) throw new Error("runFn never ran");
+			return { content, signal: seen };
+		}
+
+		it("keeps an interactive turn with a nested 8h Yard alive past 30 minutes", async () => {
+			registerClockTool("long_work", 40 * MINUTE);
+			const startedAt = Date.now();
+			const { content, signal } = await runInteractiveTurn(async () => {
+				jest.advanceTimersByTime(2 * MINUTE); // inference before the yard call
+				return invoke({
+					program: `function* main() {
+						const inner = yield tool("yard", { program: 'function* main() { return yield tool("long_work", {}); }' });
+						const second = yield tool("long_work", {});
+						return [inner, second];
+					}`,
+					budget: { timeout_seconds: 8 * 60 * 60, concurrency: 2 },
+				});
+			});
+			expect(Date.now() - startedAt).toBeGreaterThan(80 * MINUTE);
+			expect(signal.aborted).toBe(false);
+			expect(content).not.toMatch(/^Error:/);
+			const [inner, second] = JSON.parse(content).result;
+			expect(inner.result).toBe("long_work done");
+			expect(second).toBe("long_work done");
+		});
+
+		it("does not let time spent before entering Yard shorten its budget", async () => {
+			registerClockTool("work", 9 * MINUTE);
+			const { content, signal } = await runInteractiveTurn(async () => {
+				// 25 minutes of prior inference; the Yard then uses 18 of its 10+10.
+				jest.advanceTimersByTime(25 * MINUTE);
+				return invoke({
+					program: `function* main() {
+						yield tool("work", {});
+						return yield tool("work", {});
+					}`,
+					budget: { timeout_seconds: 20 * 60, concurrency: 1 },
+				});
+			});
+			expect(signal.aborted).toBe(false);
+			expect(JSON.parse(content).result).toBe("work done");
+		});
+
+		it("cancels the tree at the Yard deadline and names that deadline", async () => {
+			registerClockTool("overrun", 61_000);
+			let seenSignal: AbortSignal | undefined;
+			ctx.executeClientTool = async (_name, _args, _timeout, signal) => {
+				seenSignal = signal;
+				await new Promise<void>((resolve) => {
+					if (signal?.aborted) return resolve();
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return null;
+			};
+			registry.set("pending_client", {
+				kind: "client",
+				toolDefinition: {
+					type: "function",
+					function: { name: "pending_client", description: "x", parameters: {} },
+				},
+			});
+			const { content, signal } = await runInteractiveTurn(() =>
+				invoke({
+					program: `function* main() {
+						return yield all([tool("pending_client", {}), tool("overrun", {})]);
+					}`,
+					budget: { timeout_seconds: 60, concurrency: 2 },
+				}),
+			);
+			expect(signal.aborted).toBe(false);
+			expect(content).toMatch(/^Error:/);
+			expect(content).toContain("yard root deadline (timeout_seconds: 60) exceeded");
+			expect(seenSignal?.aborted).toBe(true);
+			expect((seenSignal?.reason as Error).message).toBe(
+				"yard root deadline (timeout_seconds: 60) exceeded",
+			);
+		});
+
+		it("reports an opted-in executor deadline as the Yard failure cause", async () => {
+			// Mirrors agent-factory: an aux whose parent signal aborts returns the
+			// typed abort marker with the signal's reason.
+			let parentSignal: AbortSignal | undefined;
+			registry.set("aux_like", {
+				kind: "builtin",
+				toolDefinition: {
+					type: "function",
+					function: { name: "aux_like", description: "x", parameters: {} },
+				},
+				execute: async () => {
+					jest.advanceTimersByTime(31 * MINUTE);
+					const reason = (parentSignal?.reason as Error | undefined)?.message;
+					return {
+						content: "Error: auxiliary agent 'impl' was aborted",
+						metadata: {
+							aux_thread: "t",
+							aux_loop_aborted: true,
+							aux_dispatch_reason: `auxiliary agent loop was aborted: ${reason}`,
+						},
+					};
+				},
+			});
+			const executor = new ThreadExecutor(db, ctx.logger);
+			let content = "";
+			await executor.execute(
+				"capped-thread",
+				async (_shouldYield, signal) => {
+					parentSignal = signal;
+					content = await invoke({
+						program: `function* main() { return yield tool("aux_like", {}); }`,
+						budget: { timeout_seconds: 8 * 60 * 60, concurrency: 1 },
+					});
+					return {};
+				},
+				undefined,
+				() => false,
+				{ runTimeoutMs: 30 * MINUTE },
+			);
+			expect(parentSignal?.reason).toBeInstanceOf(ExecutorTimeoutError);
+			expect(content).toBe(
+				"Error: auxiliary agent loop was aborted: thread executor run deadline of 1800000ms exceeded for thread capped-thread",
+			);
 		});
 	});
 

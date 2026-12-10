@@ -15,7 +15,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema } from "@bound/core";
+import { applyMetricsSchema, applySchema, ExecutorTimeoutError } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
@@ -123,6 +123,40 @@ describe("aux loop abort propagation", () => {
 		expect(result.aborted).toBe(true);
 		expect(result.error).toBeTruthy();
 		expect(result.rejected).toBeUndefined();
+		db.close();
+	});
+
+	it("names the parent's abort reason in the aborted aux result", async () => {
+		const db = makeDb();
+		const appContext = makeAppContext(db);
+		const backend = new CountingBackend();
+		const router = new ModelRouter(
+			new Map<string, LLMBackend>([["mock-model", backend]]),
+			"mock-model",
+		);
+		const factory = createAgentLoopFactory(appContext, router, undefined, null);
+
+		const controller = new AbortController();
+		controller.abort(new ExecutorTimeoutError("parent-thread", 1_800_000));
+
+		const runner = factory.createAuxLoopRunner({ abortSignal: controller.signal });
+		const { threadId, userId, agentId } = seedThread(db);
+		const result = await runner({
+			threadId,
+			agentId,
+			persona: "a test aux persona",
+			modelHint: null,
+			allowlistedTools: null,
+			instructions: "do the errand",
+			userId,
+			parentThreadId: randomUUID(),
+		});
+
+		expect(backend.callCount).toBe(0);
+		expect(result.aborted).toBe(true);
+		expect(result.error).toBe(
+			"auxiliary agent loop was aborted: thread executor run deadline of 1800000ms exceeded for thread parent-thread",
+		);
 		db.close();
 	});
 });

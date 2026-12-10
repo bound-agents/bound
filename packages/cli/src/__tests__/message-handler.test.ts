@@ -270,8 +270,11 @@ describe("runLocalAgentLoop — agent:cancel propagation", () => {
 			timeoutMs: 30, // very short timeout for the test
 		});
 
-		// Timeout must have fired and aborted the signal
+		// Timeout must have fired and aborted the signal, naming its deadline.
 		expect(capturedSignals[0]?.aborted).toBe(true);
+		expect((capturedSignals[0]?.reason as Error).message).toBe(
+			"LLM response timeout: no agent activity for 30ms",
+		);
 	});
 
 	it("resets the inactivity timeout for each activity without aborting before the final deadline", async () => {

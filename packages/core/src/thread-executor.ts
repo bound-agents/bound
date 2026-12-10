@@ -3,9 +3,18 @@ import type { Logger } from "@bound/shared";
 import { formatError } from "@bound/shared";
 import { hasPending, resetProcessingDurableDispatchForThread } from "./dispatch";
 
-/** Large cold-cache contexts (200k+ tokens) can spend 10+ minutes in the
- *  silence-timeout retry loop alone, so a single run gets 30 minutes. */
-const DEFAULT_RUN_TIMEOUT_MS = 30 * 60 * 1000;
+/**
+ * Absolute per-run deadline for executor callers that have NO resettable
+ * inactivity watchdog of their own (background aux dispatch, platform intake).
+ * Large cold-cache contexts (200k+ tokens) can spend 10+ minutes in the
+ * silence-timeout retry loop alone, so such a run gets 30 minutes.
+ *
+ * This is a caller policy, never an executor default: a run whose caller
+ * passes no `runTimeoutMs` has no absolute deadline. Interactive turns are
+ * guarded by the message handler's activity-reset watchdog instead, so a
+ * long but active turn (e.g. an hours-long Yard) is not killed mid-flight.
+ */
+export const UNWATCHED_RUN_DEADLINE_MS = 30 * 60 * 1000;
 
 export interface ExecutorRunResult {
 	yielded?: boolean;
@@ -13,24 +22,45 @@ export interface ExecutorRunResult {
 	[key: string]: unknown;
 }
 
-export interface ExecutorOptions {
-	/** Maximum time (ms) a single runFn invocation may take before the
-	 *  executor requests cancellation. The lock remains held until the
-	 *  callback settles so a late callback cannot overlap a replacement run.
-	 *  Default: 30 minutes. */
+/** Per-call cancellation policy for one `execute()` drain. */
+export interface ExecutorRunPolicy {
+	/** Absolute wall-clock deadline (ms) for each runFn invocation. When it
+	 *  passes, the executor aborts the run's signal with an
+	 *  {@link ExecutorTimeoutError}; the lock remains held until the callback
+	 *  settles so a late callback cannot overlap a replacement run.
+	 *  Omitted or <= 0: no absolute deadline. */
 	runTimeoutMs?: number;
 }
 
-class ExecutorTimeoutError extends Error {
-	constructor(message: string) {
-		super(message);
+/** Timer seam so tests can drive executor deadlines deterministically. */
+export interface ExecutorTimers {
+	setTimeout(callback: () => void, delayMs: number): unknown;
+	clearTimeout(handle: unknown): void;
+}
+
+export interface ExecutorOptions {
+	timers?: ExecutorTimers;
+}
+
+const realTimers: ExecutorTimers = {
+	setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+	clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/** Abort reason for a run that outlived its caller-selected executor deadline. */
+export class ExecutorTimeoutError extends Error {
+	constructor(
+		readonly threadId: string,
+		readonly deadlineMs: number,
+	) {
+		super(`thread executor run deadline of ${deadlineMs}ms exceeded for thread ${threadId}`);
 		this.name = "ExecutorTimeoutError";
 	}
 }
 
 export class ThreadExecutor {
 	private activeLocks = new Set<string>();
-	private readonly runTimeoutMs: number;
+	private readonly timers: ExecutorTimers;
 	private draining = false;
 	private readonly idleWaiters = new Set<() => void>();
 
@@ -39,7 +69,7 @@ export class ThreadExecutor {
 		private logger: Logger,
 		options?: ExecutorOptions,
 	) {
-		this.runTimeoutMs = options?.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+		this.timers = options?.timers ?? realTimers;
 	}
 
 	get activeThreads(): ReadonlySet<string> {
@@ -99,7 +129,9 @@ export class ThreadExecutor {
 		runFn: (shouldYield: () => boolean, abortSignal: AbortSignal) => Promise<ExecutorRunResult>,
 		onComplete?: (result: ExecutorRunResult) => Promise<void>,
 		onTimeout?: (error: Error) => boolean | undefined,
+		policy: ExecutorRunPolicy = {},
 	): Promise<boolean> {
+		const runTimeoutMs = policy.runTimeoutMs ?? 0;
 		if (this.activeLocks.has(threadId)) return false;
 		// Draining: leave the entries pending for the respawned daemon.
 		if (this.draining) return false;
@@ -113,19 +145,25 @@ export class ThreadExecutor {
 				let retryAfterTimeout = true;
 
 				try {
-					const result = await this.withTimeout(runPromise, threadId, abortController, (error) => {
-						this.logger.error(
-							`[thread-executor] ${threadId}: ${formatError(error)}; cancellation requested, lock retained until runFn settles`,
-							{ threadId, runTimeoutMs: this.runTimeoutMs },
-						);
-						try {
-							retryAfterTimeout = onTimeout?.(error) !== false;
-						} catch (handlerError) {
+					const result = await this.withTimeout(
+						runPromise,
+						threadId,
+						runTimeoutMs,
+						abortController,
+						(error) => {
 							this.logger.error(
-								`[thread-executor] ${threadId}: timeout handler failed: ${formatError(handlerError)}`,
+								`[thread-executor] ${threadId}: run timeout: ${formatError(error)}; cancellation requested, lock retained until runFn settles`,
+								{ threadId, runTimeoutMs },
 							);
-						}
-					});
+							try {
+								retryAfterTimeout = onTimeout?.(error) !== false;
+							} catch (handlerError) {
+								this.logger.error(
+									`[thread-executor] ${threadId}: timeout handler failed: ${formatError(handlerError)}`,
+								);
+							}
+						},
+					);
 
 					if (result.yielded) {
 						resetProcessingDurableDispatchForThread(this.db, threadId);
@@ -163,35 +201,35 @@ export class ThreadExecutor {
 	}
 
 	/**
-	 * Race a promise against a timeout. If the timeout fires first, request
-	 * cancellation and reject; the caller still waits for the original callback
-	 * to settle before releasing the thread lock.
+	 * Race a promise against the caller's absolute deadline. If the deadline
+	 * fires first, request cancellation (abort reason: ExecutorTimeoutError) and
+	 * reject; the caller still waits for the original callback to settle before
+	 * releasing the thread lock. No deadline (<= 0): the promise passes through.
 	 */
 	private withTimeout(
 		promise: Promise<ExecutorRunResult>,
 		threadId: string,
+		runTimeoutMs: number,
 		abortController: AbortController,
 		onTimeout: (error: ExecutorTimeoutError) => void,
 	): Promise<ExecutorRunResult> {
-		if (this.runTimeoutMs <= 0) return promise;
+		if (!(runTimeoutMs > 0)) return promise;
 
 		return new Promise<ExecutorRunResult>((resolve, reject) => {
-			const timer = setTimeout(() => {
-				const error = new ExecutorTimeoutError(
-					`runFn timeout after ${this.runTimeoutMs}ms for thread ${threadId}`,
-				);
+			const timer = this.timers.setTimeout(() => {
+				const error = new ExecutorTimeoutError(threadId, runTimeoutMs);
 				abortController.abort(error);
 				onTimeout(error);
 				reject(error);
-			}, this.runTimeoutMs);
+			}, runTimeoutMs);
 
 			promise.then(
 				(result) => {
-					clearTimeout(timer);
+					this.timers.clearTimeout(timer);
 					resolve(result);
 				},
 				(error) => {
-					clearTimeout(timer);
+					this.timers.clearTimeout(timer);
 					reject(error);
 				},
 			);

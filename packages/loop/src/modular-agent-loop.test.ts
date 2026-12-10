@@ -805,6 +805,35 @@ describe("ModularAgentLoop resilience (base self-sufficiency)", () => {
 		});
 	}
 
+	for (const reason of [
+		new Error("thread executor run deadline of 1800000ms exceeded for thread t1"),
+		undefined,
+	]) {
+		it(`reports ${reason ? "a descriptive" : "no"} abort reason on an aborted result`, async () => {
+			const backend = new ScriptedBackend([
+				() => {
+					throw Object.assign(new Error("getaddrinfo ENOTFOUND example.invalid"), {
+						code: "ENOTFOUND",
+					});
+				},
+				[{ type: "text", content: "should not be reached" }, done()],
+			]);
+			const { strategy } = makeHarness(backend);
+			const controller = new AbortController();
+			const loop = new TestAgentLoop(
+				strategy,
+				{ threadId: "t1", userId: "u1", abortSignal: controller.signal },
+				{ transientBackoffBaseMs: 10_000 },
+			);
+			const running = loop.run();
+			setTimeout(() => controller.abort(reason), 10);
+			const result = await running;
+
+			expect(result.outcome).toBe("aborted");
+			expect(result.abortReason).toBe(reason?.message);
+		});
+	}
+
 	it("does not retry a non-transient model error", async () => {
 		const backend = new ScriptedBackend([
 			() => {

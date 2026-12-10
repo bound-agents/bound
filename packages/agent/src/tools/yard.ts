@@ -65,6 +65,8 @@ const DEFAULT_INFER_MAX_TOKENS = 4096;
 
 interface YardRunScope {
 	deadlineAt: number;
+	/** The root budget's timeout_seconds, named in deadline failures. */
+	timeoutSeconds: number;
 	semaphore: Semaphore;
 	depth: number;
 	/** Root tree id — shared by every run in the recursive tree. */
@@ -194,6 +196,24 @@ class Semaphore {
 }
 
 /**
+ * The failure for an effect cut off by the tree's own deadline or abort. A
+ * non-fatal abort reason (e.g. the root deadline timer's) is reported as-is;
+ * otherwise the root budget is named so the cause is never anonymous.
+ */
+function yardDeadlineError(
+	scope: Pick<YardRunScope, "abort" | "timeoutSeconds">,
+	when: string,
+): Error {
+	const reason: unknown = scope.abort.signal.aborted ? scope.abort.signal.reason : undefined;
+	if (reason instanceof Error && reason.message.length > 0) {
+		return new Error(`${reason.message} (${when})`);
+	}
+	return new Error(
+		`yard root deadline (timeout_seconds: ${scope.timeoutSeconds}) exceeded ${when}`,
+	);
+}
+
+/**
  * Reject `promise` when the tree's absolute deadline passes or its abort
  * signal fires. The root scope owns one AbortController whose timer fires at
  * the deadline, so "deadline expired" and "cancelled" converge on the same
@@ -203,7 +223,7 @@ class Semaphore {
  */
 async function raceDeadline<T>(
 	promise: Promise<T>,
-	scope: Pick<YardRunScope, "deadlineAt" | "abort">,
+	scope: Pick<YardRunScope, "deadlineAt" | "abort" | "timeoutSeconds">,
 	what: string,
 ): Promise<T> {
 	const remaining = scope.deadlineAt - Date.now();
@@ -213,7 +233,7 @@ async function raceDeadline<T>(
 	const fatalAbort = () =>
 		scope.abort.signal.reason instanceof YardFatalDispatchError ? scope.abort.signal.reason : null;
 	if (remaining <= 0 || scope.abort.signal.aborted) {
-		throw fatalAbort() ?? new Error(`yard deadline exceeded before ${what}`);
+		throw fatalAbort() ?? yardDeadlineError(scope, `before ${what}`);
 	}
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let onAbort: (() => void) | undefined;
@@ -221,8 +241,7 @@ async function raceDeadline<T>(
 		return await Promise.race([
 			promise,
 			new Promise<never>((_, reject) => {
-				const fail = () =>
-					reject(fatalAbort() ?? new Error(`yard deadline exceeded during ${what} (root timeout)`));
+				const fail = () => reject(fatalAbort() ?? yardDeadlineError(scope, `during ${what}`));
 				timer = setTimeout(fail, remaining);
 				onAbort = fail;
 				scope.abort.signal.addEventListener("abort", fail, { once: true });
@@ -1122,11 +1141,15 @@ export function createYardTool(ctx: ToolContext): RegisteredTool {
 			// are cancelled (relay cancel written, provider streams torn down),
 			// not just abandoned by raceDeadline. Cleared on completion either way.
 			const deadlineTimer = setTimeout(
-				() => abort.abort(new Error("yard root deadline exceeded")),
+				() =>
+					abort.abort(
+						new Error(`yard root deadline (timeout_seconds: ${budget.timeout_seconds}) exceeded`),
+					),
 				budget.timeout_seconds * 1000,
 			);
 			const rootScope: YardRunScope = {
 				deadlineAt,
+				timeoutSeconds: budget.timeout_seconds,
 				semaphore: new Semaphore(budget.concurrency),
 				depth: 0,
 				traceId: randomUUID(),

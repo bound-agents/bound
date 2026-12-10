@@ -77,7 +77,9 @@ export function computeBackoffMs(consecutiveFailures: number): number {
 
 /**
  * Per-host route-health registry. One instance lives on each `ModelRouter`.
- * Keyed by local `backendId` (1:1 with `RouteId`). All time reads go through the
+ * Keyed by `RouteId`: a local `backendId` for local routes, and the relay route
+ * key for remote routes the loop host dispatched to and cooled down (route
+ * health is local to the observing host, R-RT11). All time reads go through the
  * injected `clock` so tests can drive transitions deterministically.
  */
 export class RouteHealth {

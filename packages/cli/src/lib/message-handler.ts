@@ -129,16 +129,20 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 		}
 	}
 
-	// Resettable inactivity timeout — restarted each time the loop signals activity.
-	let timeoutId = timeoutScheduler.setTimeout(() => {
-		abortController.abort(new Error("LLM response timeout"));
-	}, timeoutMs);
+	// Resettable inactivity timeout — restarted each time the loop signals
+	// activity. This is the interactive turn's only stall guard: the owning
+	// ThreadExecutor runs interactive turns without an absolute deadline, so a
+	// long but active turn (e.g. a Yard with an hours-long budget) survives.
+	// The reason keeps its "LLM response timeout" prefix: error classification
+	// treats it as a genuine stall rather than a retryable transport error.
+	const abortForInactivity = (): void => {
+		abortController.abort(new Error(`LLM response timeout: no agent activity for ${timeoutMs}ms`));
+	};
+	let timeoutId = timeoutScheduler.setTimeout(abortForInactivity, timeoutMs);
 
 	const resetTimeout = (): void => {
 		timeoutScheduler.clearTimeout(timeoutId);
-		timeoutId = timeoutScheduler.setTimeout(() => {
-			abortController.abort(new Error("LLM response timeout"));
-		}, timeoutMs);
+		timeoutId = timeoutScheduler.setTimeout(abortForInactivity, timeoutMs);
 	};
 
 	const onCancel = (payload: { thread_id: string }): void => {

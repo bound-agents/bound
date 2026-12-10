@@ -9,6 +9,7 @@ import {
 	claimPending,
 	DURABLE_WORK_MAX_ATTEMPTS,
 	deadLetterClaimedDurableWork,
+	type ExecutorRunPolicy,
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
@@ -20,6 +21,7 @@ import {
 	recordRelayCycle,
 	releaseDurableWorkClaim,
 	type ThreadExecutor,
+	UNWATCHED_RUN_DEADLINE_MS,
 } from "@bound/core";
 import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@bound/llm";
 import { LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
@@ -389,6 +391,7 @@ export class RelayProcessor {
 	private platformMcpRegistry: PlatformMcpRegistry | null = null;
 	private wsRegistry: ClientToolResolver | null = null;
 	private threadExecutor: ThreadExecutor | null = null;
+	private intakeRunPolicy: ExecutorRunPolicy = { runTimeoutMs: UNWATCHED_RUN_DEADLINE_MS };
 	private readonly intakeReconciliationNotBeforeMs: number;
 	private readonly now: () => number;
 	private mcpConfirmGates = new Map<string, string[]>();
@@ -518,9 +521,18 @@ export class RelayProcessor {
 		this.wsRegistry = registry;
 	}
 
-	/** Inject the thread executor for dispatch queue integration (avoids circular init order). */
-	setThreadExecutor(executor: ThreadExecutor): void {
+	/**
+	 * Inject the thread executor for dispatch queue integration (avoids circular
+	 * init order). Platform intake loops run without the message handler's
+	 * activity-reset watchdog, so they keep an explicit absolute deadline
+	 * (default UNWATCHED_RUN_DEADLINE_MS).
+	 */
+	setThreadExecutor(
+		executor: ThreadExecutor,
+		policy: ExecutorRunPolicy = { runTimeoutMs: UNWATCHED_RUN_DEADLINE_MS },
+	): void {
 		this.threadExecutor = executor;
+		this.intakeRunPolicy = policy;
 	}
 
 	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: wired by setFileReader; no reader consumes it yet
@@ -3138,6 +3150,8 @@ export class RelayProcessor {
 					}
 				},
 				async () => {},
+				undefined,
+				this.intakeRunPolicy,
 			);
 			if (needsRetrigger) {
 				setTimeout(

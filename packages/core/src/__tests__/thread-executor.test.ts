@@ -7,8 +7,39 @@ import type { Logger } from "@bound/shared";
 import { createDatabase } from "../database";
 import { acknowledgeBatch, claimPending, enqueueMessage } from "../dispatch";
 import { applySchema } from "../schema";
-import type { ExecutorRunResult } from "../thread-executor";
-import { ThreadExecutor } from "../thread-executor";
+import type { ExecutorRunResult, ExecutorTimers } from "../thread-executor";
+import {
+	ExecutorTimeoutError,
+	ThreadExecutor,
+	UNWATCHED_RUN_DEADLINE_MS,
+} from "../thread-executor";
+
+/** Manual clock for deterministic executor deadlines. */
+function manualTimers(): ExecutorTimers & { advance(ms: number): void; pending(): number } {
+	let now = 0;
+	let nextId = 0;
+	const timers = new Map<number, { due: number; callback: () => void }>();
+	return {
+		setTimeout(callback, delayMs) {
+			const id = ++nextId;
+			timers.set(id, { due: now + delayMs, callback });
+			return id;
+		},
+		clearTimeout(handle) {
+			timers.delete(handle as number);
+		},
+		advance(ms) {
+			now += ms;
+			for (const [id, timer] of [...timers]) {
+				if (timer.due <= now) {
+					timers.delete(id);
+					timer.callback();
+				}
+			}
+		},
+		pending: () => timers.size,
+	};
+}
 
 let db: ReturnType<typeof createDatabase>;
 let dbPath: string;
@@ -290,9 +321,7 @@ describe("ThreadExecutor", () => {
 					if (msg.includes("timeout")) errorLogged = true;
 				},
 			};
-			const timeoutExecutor = new ThreadExecutor(db, errorLogger, {
-				runTimeoutMs: 100,
-			});
+			const timeoutExecutor = new ThreadExecutor(db, errorLogger);
 			let aborted = false;
 
 			const startedAt = performance.now();
@@ -309,6 +338,9 @@ describe("ThreadExecutor", () => {
 							{ once: true },
 						);
 					}),
+				undefined,
+				undefined,
+				{ runTimeoutMs: 100 },
 			);
 			const elapsedMs = performance.now() - startedAt;
 
@@ -323,9 +355,7 @@ describe("ThreadExecutor", () => {
 			const msgId = randomUUID();
 			enqueueMessage(db, msgId, threadId);
 
-			const timeoutExecutor = new ThreadExecutor(db, noopLogger, {
-				runTimeoutMs: 100,
-			});
+			const timeoutExecutor = new ThreadExecutor(db, noopLogger);
 			await timeoutExecutor.execute(
 				threadId,
 				(_shouldYield, abortSignal) =>
@@ -334,6 +364,9 @@ describe("ThreadExecutor", () => {
 						claimPending(db, threadId, siteId);
 						abortSignal.addEventListener("abort", () => resolve({}), { once: true });
 					}),
+				undefined,
+				undefined,
+				{ runTimeoutMs: 100 },
 			);
 
 			// The processing durable dispatch entry should have been reset to pending.
@@ -364,23 +397,29 @@ describe("ThreadExecutor", () => {
 			let releaseCallback!: () => void;
 			let abortObserved = false;
 			let replacementRan = false;
-			const timeoutExecutor = new ThreadExecutor(db, timeoutLogger, { runTimeoutMs: 25 });
+			const timeoutExecutor = new ThreadExecutor(db, timeoutLogger);
 
-			const firstRun = timeoutExecutor.execute(threadId, async (_shouldYield, abortSignal) => {
-				claimPending(db, threadId, siteId);
-				started();
-				await new Promise<void>((resolve) => {
-					releaseCallback = resolve;
-					abortSignal.addEventListener(
-						"abort",
-						() => {
-							abortObserved = true;
-						},
-						{ once: true },
-					);
-				});
-				return {};
-			});
+			const firstRun = timeoutExecutor.execute(
+				threadId,
+				async (_shouldYield, abortSignal) => {
+					claimPending(db, threadId, siteId);
+					started();
+					await new Promise<void>((resolve) => {
+						releaseCallback = resolve;
+						abortSignal.addEventListener(
+							"abort",
+							() => {
+								abortObserved = true;
+							},
+							{ once: true },
+						);
+					});
+					return {};
+				},
+				undefined,
+				undefined,
+				{ runTimeoutMs: 25 },
+			);
 
 			await startedPromise;
 			await new Promise((resolve) => setTimeout(resolve, 60));
@@ -407,6 +446,74 @@ describe("ThreadExecutor", () => {
 				return {};
 			});
 			expect(replacementRan).toBe(true);
+		});
+
+		it("applies no absolute deadline when the caller selects none", async () => {
+			const threadId = randomUUID();
+			enqueueMessage(db, randomUUID(), threadId);
+			const timers = manualTimers();
+			const uncapped = new ThreadExecutor(db, noopLogger, { timers });
+			let seenSignal: AbortSignal | undefined;
+
+			const result = await uncapped.execute(threadId, async (_shouldYield, abortSignal) => {
+				seenSignal = abortSignal;
+				// Eight hours of (manual) wall time inside one run.
+				timers.advance(8 * 60 * 60 * 1000);
+				drainOnce(threadId);
+				return {};
+			});
+
+			expect(result).toBe(false);
+			expect(timers.pending()).toBe(0);
+			expect(seenSignal?.aborted).toBe(false);
+		});
+
+		it("cancels an opted-in run at its deadline and preserves the timeout as the abort reason", async () => {
+			const threadId = randomUUID();
+			enqueueMessage(db, randomUUID(), threadId);
+			const timers = manualTimers();
+			const capped = new ThreadExecutor(db, noopLogger, { timers });
+			let seenSignal: AbortSignal | undefined;
+			let handlerError: Error | undefined;
+			let releaseRun!: () => void;
+			const released = new Promise<void>((resolve) => {
+				releaseRun = resolve;
+			});
+
+			const run = capped.execute(
+				threadId,
+				async (_shouldYield, abortSignal) => {
+					seenSignal = abortSignal;
+					claimPending(db, threadId, siteId);
+					await released;
+					return {};
+				},
+				undefined,
+				(error) => {
+					handlerError = error;
+					return false;
+				},
+				{ runTimeoutMs: UNWATCHED_RUN_DEADLINE_MS },
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+
+			timers.advance(UNWATCHED_RUN_DEADLINE_MS - 1);
+			expect(seenSignal?.aborted).toBe(false);
+			timers.advance(1);
+			expect(seenSignal?.aborted).toBe(true);
+			const reason = seenSignal?.reason;
+			expect(reason).toBeInstanceOf(ExecutorTimeoutError);
+			expect((reason as ExecutorTimeoutError).deadlineMs).toBe(UNWATCHED_RUN_DEADLINE_MS);
+			expect((reason as ExecutorTimeoutError).message).toContain(
+				`run deadline of ${UNWATCHED_RUN_DEADLINE_MS}ms exceeded`,
+			);
+			expect(handlerError).toBe(reason as Error);
+			// Lock retained until the cancelled callback settles.
+			expect(capped.isActive(threadId)).toBe(true);
+			releaseRun();
+			await run;
+			expect(capped.isActive(threadId)).toBe(false);
 		});
 	});
 });

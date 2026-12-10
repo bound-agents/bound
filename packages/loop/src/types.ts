@@ -191,6 +191,13 @@ export interface AgentLoopResult {
 	outcome: LoopTerminalOutcome;
 	error?: string;
 	yielded?: boolean;
+	/**
+	 * Why an `aborted` run was cancelled, read from the abort signal's reason
+	 * (e.g. an executor deadline, the inactivity watchdog, a Yard deadline).
+	 * Absent when the abort carried no descriptive reason (a bare
+	 * `AbortController.abort()` from operator cancel or shutdown).
+	 */
+	abortReason?: string;
 }
 
 export interface ToolAnnotations {

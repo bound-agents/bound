@@ -316,7 +316,7 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 		cleanupTmpDir(tmpDir);
 	});
 
-	it("retries ordinary dispatch after a timed-out loop settles without acknowledging its batch", async () => {
+	it("runs interactive turns without an executor deadline even when one is configured for background aux", async () => {
 		const threadId = randomUUID();
 		const messageId = randomUUID();
 		const now = new Date().toISOString();
@@ -341,43 +341,49 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 			siteId,
 		);
 
+		let loopSignal: AbortSignal | undefined;
 		let loopCalls = 0;
 		const agentLoopFactory = (config: { abortSignal?: AbortSignal }) => ({
 			run: async () => {
 				loopCalls++;
-				if (loopCalls === 1) {
-					return new Promise((resolve, reject) => {
-						const signal = config.abortSignal;
-						if (!signal) {
-							reject(new Error("executor abort signal was not propagated"));
-							return;
-						}
-						const finish = () => resolve({ messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 });
-						if (signal.aborted) finish();
-						else signal.addEventListener("abort", finish, { once: true });
-					});
-				}
-				return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 };
+				loopSignal = config.abortSignal;
+				// Outlive the 25ms background-aux deadline: an interactive turn must
+				// not inherit it (its stall guard is the inactivity watchdog).
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0, outcome: "completed" };
 			},
 		});
 
 		const appContext = makeAppContext(db, siteId);
-		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
-		(result.threadExecutor as unknown as { runTimeoutMs: number }).runTimeoutMs = 25;
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			backgroundAuxRunTimeoutMs: 25,
+		});
+		const executor = result.threadExecutor;
+		const policies: unknown[] = [];
+		const realExecute = executor.execute.bind(executor);
+		executor.execute = (...args: Parameters<typeof executor.execute>) => {
+			policies.push(args[4]);
+			return realExecute(...args);
+		};
 		enqueueMessage(db, messageId, threadId);
 		appContext.eventBus.emit("notify:enqueued", { thread_id: threadId });
 
 		for (
 			let i = 0;
-			i < 100 &&
-			(loopCalls < 2 || hasPending(db, threadId) || result.threadExecutor.isActive(threadId));
+			i < 100 && (loopCalls < 1 || hasPending(db, threadId) || executor.isActive(threadId));
 			i++
 		) {
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}
 
-		expect(loopCalls).toBe(2);
+		expect(loopCalls).toBe(1);
+		expect(loopSignal?.aborted).toBe(false);
 		expect(hasPending(db, threadId)).toBe(false);
+		expect(policies.length).toBeGreaterThan(0);
+		for (const policy of policies) {
+			expect((policy as { runTimeoutMs?: number } | undefined)?.runTimeoutMs).toBeUndefined();
+		}
 	});
 
 	it("does not deliver a late background result after timeout and retries the aux dispatch", async () => {
@@ -420,8 +426,10 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 
 		const appContext = makeAppContext(db, siteId);
 		appContext.eventBus.on("aux:completed", () => completionEvents++);
-		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
-		(result.threadExecutor as unknown as { runTimeoutMs: number }).runTimeoutMs = 25;
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			backgroundAuxRunTimeoutMs: 25,
+		});
 		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
 		appContext.eventBus.emit("notify:enqueued", { thread_id: auxThreadId });
 
@@ -481,8 +489,10 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 			if (message.includes("Background auxiliary invocation timed out")) timeoutReports++;
 		};
 		appContext.eventBus.on("aux:completed", () => completionEvents++);
-		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
-		(result.threadExecutor as unknown as { runTimeoutMs: number }).runTimeoutMs = 25;
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			backgroundAuxRunTimeoutMs: 25,
+		});
 		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
 		appContext.eventBus.emit("notify:enqueued", { thread_id: auxThreadId });
 
@@ -577,8 +587,10 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 			}
 		};
 		appContext.eventBus.on("aux:completed", () => completionEvents++);
-		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
-		(result.threadExecutor as unknown as { runTimeoutMs: number }).runTimeoutMs = 25;
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			backgroundAuxRunTimeoutMs: 25,
+		});
 		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
 		appContext.eventBus.emit("notify:enqueued", { thread_id: auxThreadId });
 
