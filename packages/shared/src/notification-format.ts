@@ -40,7 +40,9 @@ function isLineTerminator(ch: string | undefined): boolean {
 	return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
 }
 
-function matchMcpAuthLine(line: string): [string, "resolved" | "failed", string | undefined] | null {
+type McpAuthMatch = [string, "resolved" | "failed", string | undefined];
+
+function matchMcpAuthLine(line: string): McpAuthMatch | null {
 	if (!line.startsWith(MCP_AUTH_PREFIX)) return null;
 	const n = line.length;
 	const start = MCP_AUTH_PREFIX.length;

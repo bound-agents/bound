@@ -462,8 +462,7 @@ function stopFinder(line: string, close: string) {
 	};
 }
 
-const isBashIdentStart = (c: number) =>
-	(c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isBashIdentStart = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 const isBashWordCode = (c: number) => isBashIdentStart(c) || (c >= 48 && c <= 57);
 const BASH_SPECIAL_VARS = "0123456789@#?$!*-";
 
