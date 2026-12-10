@@ -126,7 +126,7 @@ export function setSyncTelemetry(value?: SyncTelemetry): void {
 }
 
 /** Terminal outcome of one client WebSocket handshake attempt. */
-export type HandshakeOutcome = "success" | "timeout" | "error" | "close";
+type HandshakeOutcome = "success" | "timeout" | "error" | "close";
 
 /**
  * Where a handshake attempt was when it ended:
@@ -134,7 +134,7 @@ export type HandshakeOutcome = "success" | "timeout" | "error" | "close";
  * - `upgrade`: socket created, waiting for the HTTP upgrade (`open`);
  * - `protocol`: upgraded and INIT sent, waiting for / verifying HANDSHAKE_RESPONSE.
  */
-export type HandshakePhase = "connect" | "upgrade" | "protocol";
+type HandshakePhase = "connect" | "upgrade" | "protocol";
 
 export interface HandshakeSpan {
 	/** Advance the attempt into `phase`; records the elapsed time of the previous one. */

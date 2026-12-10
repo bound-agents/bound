@@ -38,7 +38,7 @@ export const MAX_DOCUMENT_CHARS = 64 * 1024 * 1024;
 export const DEFAULT_PAGE_LINES = 500;
 
 /** Largest `limit` a page request accepts. */
-export const MAX_PAGE_LINES = 2000;
+const MAX_PAGE_LINES = 2000;
 
 /** Text budget of one page, in UTF-16 code units; a page always holds at least one line. */
 export const MAX_PAGE_CHARS = 128 * 1024;
@@ -61,7 +61,7 @@ interface DocumentRange {
 }
 
 /** The page of lines a payload carries. */
-export interface DocumentWindow extends DocumentRange {
+interface DocumentWindow extends DocumentRange {
 	/** Page size the window was cut with (the next page starts at `endLine + 1`). */
 	limit: number;
 }

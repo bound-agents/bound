@@ -14,7 +14,7 @@ export function daemonRolloverHandoffPath(dataDir: string): string {
 }
 
 /** How a handoff ended: woken, dropped (thread gone or ineligible), or timed out. */
-export type RolloverHandoffDisposition = "delivered" | "discarded" | "expired";
+type RolloverHandoffDisposition = "delivered" | "discarded" | "expired";
 
 /** The calling thread and build identities a rollover started with. */
 export interface RolloverHandoff {
@@ -45,8 +45,8 @@ export type RolloverDelivery =
 	{ readonly delivered: true } | { readonly delivered: false; readonly reason: string };
 
 /** Longest a handoff waits for its outcome before it is dropped. */
-export const ROLLOVER_NOTICE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
-export const ROLLOVER_NOTICE_POLL_INTERVAL_MS = 2_000;
+const ROLLOVER_NOTICE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const ROLLOVER_NOTICE_POLL_INTERVAL_MS = 2_000;
 
 /** Writes `handoff` via a same-directory rename, so a reader never sees half a file. */
 export function writeHandoffFile(path: string, handoff: RolloverHandoff): void {

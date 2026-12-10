@@ -26,7 +26,7 @@ import {
 type McpServerStatus = "not-spawned" | "running" | "failed" | "disabled" | "auth-required";
 
 /** Server-to-client requests boundless answers; each runs through `client.use()` middleware. */
-export const SERVER_REQUEST_METHODS = ["roots/list", "elicitation/create"] as const;
+const SERVER_REQUEST_METHODS = ["roots/list", "elicitation/create"] as const;
 
 /** `serverInfo` from the `initialize` result. */
 interface McpServerInfo {

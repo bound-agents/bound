@@ -3,7 +3,7 @@
  * returns a JSON body for the agent; the TUI renders it as an aligned table.
  */
 
-export interface ProcessListRow {
+interface ProcessListRow {
 	pid: number;
 	elapsed: string;
 	command: string;
