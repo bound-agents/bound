@@ -576,6 +576,107 @@ describe("MainAgentLoop", () => {
 		expect(countAfterSecondHeartbeat).toBeGreaterThan(countAfterFirstHeartbeat);
 	});
 
+	describe("tool execution watchdog (#559)", () => {
+		function hangingRegistry(onStart: () => void): Map<string, RegisteredTool> {
+			return new Map<string, RegisteredTool>([
+				[
+					"hang",
+					{
+						kind: "builtin",
+						toolDefinition: {
+							type: "function",
+							function: { name: "hang", description: "never returns", parameters: {} },
+						},
+						// Ignores cancellation entirely and never settles.
+						execute: () => {
+							onStart();
+							return new Promise<string>(() => {});
+						},
+					},
+				],
+			]);
+		}
+
+		it("releases a tool that ignores cancellation once the loop aborts", async () => {
+			const mockBackend = new MockLLMBackend();
+			mockBackend.setToolThenTextResponse("tool-hang", "hang", {}, "unreachable");
+			const controller = new AbortController();
+			const toolRegistry = hangingRegistry(() => {
+				// The watchdog's abort, simulated: the turn must end even though
+				// the tool never settles.
+				setTimeout(
+					() => controller.abort(new Error("LLM response timeout: no agent activity")),
+					10,
+				);
+			});
+			const agentLoop = new MainAgentLoop(
+				makeCtx(),
+				createMockSandbox(),
+				createMockRouter(mockBackend),
+				{
+					threadId,
+					userId: "test-user",
+					toolRegistry,
+					abortSignal: controller.signal,
+				},
+			);
+			const result = await Promise.race([
+				agentLoop.run(),
+				new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 5000)),
+			]);
+			expect(result).not.toBe("hung");
+			const row = db
+				.query(
+					"SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result' AND deleted = 0",
+				)
+				.get(threadId) as { content: string } | null;
+			if (row) {
+				expect(row.content).toContain('tool "hang" was aborted before it returned');
+			}
+		});
+
+		it("does not feed the watchdog from a timer while a tool runs", async () => {
+			const mockBackend = new MockLLMBackend();
+			mockBackend.setToolThenTextResponse("tool-hang-2", "hang", {}, "unreachable");
+			const controller = new AbortController();
+			const intervalDelays: number[] = [];
+			const realSetInterval = globalThis.setInterval;
+			let activityDuringTool = 0;
+			let toolRunning = false;
+			const toolRegistry = hangingRegistry(() => {
+				toolRunning = true;
+				setTimeout(() => controller.abort(), 50);
+			});
+			globalThis.setInterval = ((handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+				if (toolRunning) intervalDelays.push(delay ?? 0);
+				return realSetInterval(handler, delay, ...args);
+			}) as typeof setInterval;
+			try {
+				const agentLoop = new MainAgentLoop(
+					makeCtx(),
+					createMockSandbox(),
+					createMockRouter(mockBackend),
+					{
+						threadId,
+						userId: "test-user",
+						toolRegistry,
+						abortSignal: controller.signal,
+						onActivity: () => {
+							if (toolRunning && !controller.signal.aborted) activityDuringTool++;
+						},
+					},
+				);
+				await agentLoop.run();
+			} finally {
+				globalThis.setInterval = realSetInterval;
+			}
+			// No blind heartbeat interval is armed around the tool call, and the
+			// silent tool reports no activity of its own.
+			expect(intervalDelays).toEqual([]);
+			expect(activityDuringTool).toBe(0);
+		});
+	});
+
 	it("should execute tool calls via sandbox.exec()", async () => {
 		const mockBackend = new MockLLMBackend();
 		mockBackend.setToolThenTextResponse(

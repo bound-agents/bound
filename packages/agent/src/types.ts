@@ -89,6 +89,19 @@ export interface ToolContext {
 	 */
 	agentId?: string | null;
 	/**
+	 * The dispatching loop's abort signal (#558). A Yard root links its tree
+	 * controller to it, so cancelling the turn cancels every in-flight effect
+	 * (including spawned aux loops), not just the outer await.
+	 */
+	abortSignal?: AbortSignal;
+	/**
+	 * Progress sink for the dispatching loop's inactivity watchdog (#559).
+	 * Long-running tools (Yard lifecycle events, nested aux turns) call it as
+	 * real work advances; tools that never call it stay bounded by the
+	 * watchdog instead of a blind timer.
+	 */
+	onActivity?: () => void;
+	/**
 	 * #201 Car C: factory that constructs and runs an AuxAgentLoop for an aux
 	 * invocation. Provided by agent-factory where AppContext/sandbox/ModelRouter
 	 * are available. When absent, invoke creates + seeds the thread but cannot
@@ -105,6 +118,11 @@ export interface ToolContext {
 		instructions: string;
 		userId: string;
 		parentThreadId: string;
+		/**
+		 * Caller-scoped cancellation (#558): a Yard tree's signal. The runner
+		 * composes it with the dispatching loop's own abort signal.
+		 */
+		abortSignal?: AbortSignal;
 	}) => Promise<{
 		summary: string;
 		error?: string;

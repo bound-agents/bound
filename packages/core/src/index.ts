@@ -220,5 +220,6 @@ export {
 	type ExecutorTimers,
 	ThreadExecutor,
 	UNWATCHED_RUN_DEADLINE_MS,
+	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "./thread-executor";
 export { InMemoryTurnStateStore, type TurnStateStore } from "./turn-state-store";

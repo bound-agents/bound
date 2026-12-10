@@ -21,7 +21,7 @@ import {
 	recordRelayCycle,
 	releaseDurableWorkClaim,
 	type ThreadExecutor,
-	UNWATCHED_RUN_DEADLINE_MS,
+	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "@bound/core";
 import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@bound/llm";
 import { LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
@@ -391,7 +391,11 @@ export class RelayProcessor {
 	private platformMcpRegistry: PlatformMcpRegistry | null = null;
 	private wsRegistry: ClientToolResolver | null = null;
 	private threadExecutor: ThreadExecutor | null = null;
-	private intakeRunPolicy: ExecutorRunPolicy = { runTimeoutMs: UNWATCHED_RUN_DEADLINE_MS };
+	// #560: platform intake runs have the same resettable inactivity watchdog
+	// as interactive turns (see runLocalLoop), so they carry no absolute
+	// executor deadline — a long but active Yard from Discord survives.
+	private intakeRunPolicy: ExecutorRunPolicy = {};
+	private intakeInactivityTimeoutMs = WATCHED_TURN_INACTIVITY_TIMEOUT_MS;
 	private readonly intakeReconciliationNotBeforeMs: number;
 	private readonly now: () => number;
 	private mcpConfirmGates = new Map<string, string[]>();
@@ -523,16 +527,18 @@ export class RelayProcessor {
 
 	/**
 	 * Inject the thread executor for dispatch queue integration (avoids circular
-	 * init order). Platform intake loops run without the message handler's
-	 * activity-reset watchdog, so they keep an explicit absolute deadline
-	 * (default UNWATCHED_RUN_DEADLINE_MS).
+	 * init order). Platform intake loops run under the same resettable
+	 * inactivity watchdog as interactive turns (#560), so the default policy
+	 * has no absolute deadline; callers may still opt into one.
 	 */
-	setThreadExecutor(
-		executor: ThreadExecutor,
-		policy: ExecutorRunPolicy = { runTimeoutMs: UNWATCHED_RUN_DEADLINE_MS },
-	): void {
+	setThreadExecutor(executor: ThreadExecutor, policy: ExecutorRunPolicy = {}): void {
 		this.threadExecutor = executor;
 		this.intakeRunPolicy = policy;
+	}
+
+	/** Override the intake inactivity watchdog budget (tests shorten it). */
+	setIntakeInactivityTimeoutMs(timeoutMs: number): void {
+		this.intakeInactivityTimeoutMs = timeoutMs;
 	}
 
 	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: wired by setFileReader; no reader consumes it yet
@@ -3205,6 +3211,29 @@ export class RelayProcessor {
 			system_prompt_addition: string | null;
 		} | null;
 
+		// #560: same resettable inactivity watchdog as interactive turns
+		// (runLocalAgentLoop). The run is aborted only after a full budget with
+		// no agent activity; the executor's own signal still cancels it.
+		const watchdog = new AbortController();
+		const abortFromExecutor = (): void => watchdog.abort(abortSignal?.reason);
+		if (abortSignal?.aborted) abortFromExecutor();
+		else abortSignal?.addEventListener("abort", abortFromExecutor, { once: true });
+		const inactivityMs = this.intakeInactivityTimeoutMs;
+		const abortForInactivity = (): void => {
+			watchdog.abort(new Error(`LLM response timeout: no agent activity for ${inactivityMs}ms`));
+		};
+		let inactivityTimer = setTimeout(abortForInactivity, inactivityMs);
+		const resetInactivity = (): void => {
+			clearTimeout(inactivityTimer);
+			if (!watchdog.signal.aborted) {
+				inactivityTimer = setTimeout(abortForInactivity, inactivityMs);
+			}
+		};
+		const disposeWatchdog = (): void => {
+			clearTimeout(inactivityTimer);
+			abortSignal?.removeEventListener("abort", abortFromExecutor);
+		};
+
 		const loopConfig: AgentLoopConfig = {
 			threadId: req.threadId,
 			userId: req.userId,
@@ -3217,7 +3246,9 @@ export class RelayProcessor {
 			noHistory: owningTask?.no_history === 1,
 			systemPromptAddition: owningTask?.system_prompt_addition ?? undefined,
 			shouldYield,
-			abortSignal,
+			abortSignal: watchdog.signal,
+			onActivity: resetInactivity,
+			onStreamChunk: resetInactivity,
 		};
 
 		if (req.platform) {
@@ -3288,6 +3319,7 @@ export class RelayProcessor {
 			});
 			throw err;
 		} finally {
+			disposeWatchdog();
 			rootSpan.end();
 		}
 

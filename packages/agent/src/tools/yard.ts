@@ -7,6 +7,7 @@ import {
 	YARD_EXECUTION_METADATA_KEY,
 	YARD_EXECUTION_SNAPSHOT_VERSION,
 	type YardExecutionSnapshot,
+	type YardSnapshotCancellation,
 	YardSnapshotCollector,
 } from "@bound/shared/yard-execution-snapshot";
 import { context as otelContext, trace } from "@opentelemetry/api";
@@ -101,6 +102,13 @@ interface YardRunScope {
 	 * `metadata.yard_execution` on its tool_result row (success and failure).
 	 */
 	snapshot: YardSnapshotCollector;
+	/**
+	 * Set once when the root deadline or the dispatching turn's abort cancels
+	 * the tree (#558). Shared by reference; persisted on `yard_execution`.
+	 */
+	cancellation: { value?: YardSnapshotCancellation };
+	/** Expire the tree at its deadline (root-owned; idempotent). */
+	expireDeadline?: () => void;
 }
 
 /** One aux child thread a Yard effect dispatched, as persisted in `metadata.aux_threads`. */
@@ -144,6 +152,13 @@ function emitLifecycle(
 	event: Omit<YardExecutionEvent, "thread_id" | "trace_id" | "seq">,
 ): void {
 	const seq = ++scope.sequence.value;
+	// #559: every lifecycle event is real progress for the dispatching loop's
+	// inactivity watchdog, so a long but active Yard stays alive.
+	try {
+		ctx.onActivity?.();
+	} catch {
+		// Observation only.
+	}
 	try {
 		scope.snapshot.record({ ...event, seq });
 	} catch (error) {
@@ -223,7 +238,7 @@ function yardDeadlineError(
  */
 async function raceDeadline<T>(
 	promise: Promise<T>,
-	scope: Pick<YardRunScope, "deadlineAt" | "abort" | "timeoutSeconds">,
+	scope: Pick<YardRunScope, "deadlineAt" | "abort" | "timeoutSeconds" | "expireDeadline">,
 	what: string,
 ): Promise<T> {
 	const remaining = scope.deadlineAt - Date.now();
@@ -232,6 +247,11 @@ async function raceDeadline<T>(
 	// nested-yard call) ends the run instead of reporting a deadline.
 	const fatalAbort = () =>
 		scope.abort.signal.reason instanceof YardFatalDispatchError ? scope.abort.signal.reason : null;
+	if (remaining <= 0 && !scope.abort.signal.aborted) {
+		// The clock passed the deadline before the root timer fired: expire the
+		// tree now so in-flight children are cancelled with the deadline reason.
+		scope.expireDeadline?.();
+	}
 	if (remaining <= 0 || scope.abort.signal.aborted) {
 		throw fatalAbort() ?? yardDeadlineError(scope, `before ${what}`);
 	}
@@ -242,7 +262,10 @@ async function raceDeadline<T>(
 			promise,
 			new Promise<never>((_, reject) => {
 				const fail = () => reject(fatalAbort() ?? yardDeadlineError(scope, `during ${what}`));
-				timer = setTimeout(fail, remaining);
+				timer = setTimeout(() => {
+					if (!scope.abort.signal.aborted) scope.expireDeadline?.();
+					fail();
+				}, remaining);
 				onAbort = fail;
 				scope.abort.signal.addEventListener("abort", fail, { once: true });
 			}),
@@ -696,6 +719,8 @@ function createYardHost(
 						return runWithAuxThreadHook(
 							(threadId) => report.announceAuxThread(threadId),
 							() => tool.execute?.(args as Record<string, unknown>),
+							// #558: the tree signal reaches any aux loop this effect spawns.
+							scope.abort.signal,
 						);
 					};
 
@@ -1087,6 +1112,7 @@ function withRootMetadata(
 		...(root?.started_at ? { started_at: root.started_at } : {}),
 		...(root?.finished_at ? { finished_at: root.finished_at } : {}),
 		...(root?.summary ? { summary: root.summary } : {}),
+		...(scope.cancellation.value ? { cancellation: { ...scope.cancellation.value } } : {}),
 		nodes,
 	};
 	const metadata: Record<string, unknown> = {
@@ -1137,16 +1163,36 @@ export function createYardTool(ctx: ToolContext): RegisteredTool {
 			};
 			const deadlineAt = Date.now() + budget.timeout_seconds * 1000;
 			const abort = new AbortController();
+			const cancellation: YardRunScope["cancellation"] = {};
+			const cancelTree = (source: YardSnapshotCancellation["source"], reason: Error): void => {
+				if (abort.signal.aborted) return;
+				cancellation.value = { source, reason: reason.message, at: new Date().toISOString() };
+				abort.abort(reason);
+			};
 			// Fire the tree-wide signal AT the deadline so in-flight operations
-			// are cancelled (relay cancel written, provider streams torn down),
-			// not just abandoned by raceDeadline. Cleared on completion either way.
-			const deadlineTimer = setTimeout(
-				() =>
-					abort.abort(
-						new Error(`yard root deadline (timeout_seconds: ${budget.timeout_seconds}) exceeded`),
-					),
-				budget.timeout_seconds * 1000,
-			);
+			// are cancelled (relay cancel written, provider streams torn down,
+			// spawned aux loops aborted), not just abandoned by raceDeadline.
+			// Cleared on completion either way.
+			const expireDeadline = (): void =>
+				cancelTree(
+					"deadline",
+					new Error(`yard root deadline (timeout_seconds: ${budget.timeout_seconds}) exceeded`),
+				);
+			const deadlineTimer = setTimeout(expireDeadline, budget.timeout_seconds * 1000);
+			// #558: the dispatching turn's abort (agent:cancel, executor deadline,
+			// inactivity watchdog) cancels the whole tree, aux children included.
+			const parentSignal = ctx.abortSignal;
+			const onParentAbort = (): void => {
+				const reason: unknown = parentSignal?.reason;
+				cancelTree(
+					"parent",
+					reason instanceof Error && reason.message.length > 0
+						? new Error(`yard cancelled by parent turn: ${reason.message}`)
+						: new Error("yard cancelled by parent turn"),
+				);
+			};
+			if (parentSignal?.aborted) onParentAbort();
+			else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
 			const rootScope: YardRunScope = {
 				deadlineAt,
 				timeoutSeconds: budget.timeout_seconds,
@@ -1159,11 +1205,14 @@ export function createYardTool(ctx: ToolContext): RegisteredTool {
 				abort,
 				auxThreads: [],
 				snapshot: new YardSnapshotCollector(),
+				cancellation,
+				expireDeadline,
 			};
 			try {
 				return await yardRunStorage.run(rootScope, () => runYard(ctx, parsed.value, rootScope));
 			} finally {
 				clearTimeout(deadlineTimer);
+				parentSignal?.removeEventListener("abort", onParentAbort);
 				// Sweep any still-running work the guest left behind (e.g. a
 				// settled all() branch whose sibling failed the run).
 				if (!abort.signal.aborted) abort.abort(new Error("yard run finished"));

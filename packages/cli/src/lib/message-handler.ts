@@ -11,7 +11,7 @@ import type {
 	HandleMessageTracker,
 	MainAgentLoop,
 } from "@bound/agent";
-import { resolveEffectiveModelHint } from "@bound/core";
+import { resolveEffectiveModelHint, WATCHED_TURN_INACTIVITY_TIMEOUT_MS } from "@bound/core";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import type { TypedEventEmitter } from "@bound/shared";
 
@@ -95,13 +95,12 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 		modelId,
 		activeLoopAbortControllers,
 		agentLoopFactory,
-		// Outer inactivity timeout. Must be longer than the inner stream-level
-		// silence budget in agent-loop.ts (SILENCE_TIMEOUT_MS * MAX_SILENCE_RETRIES
-		// = 10min * 3 = 30min worst case) so the inner retry logic gets a chance
-		// to recover before we tear down the whole request. Default 35min = 30min
-		// inner budget + 5min grace for pre-stream context assembly, capability
-		// resolution, and tool execution between turns.
-		timeoutMs = 35 * 60 * 1000,
+		// Outer inactivity timeout, shared with platform intake turns (#560).
+		// Must be longer than the inner stream-level silence budget so the inner
+		// retry logic gets a chance to recover before we tear down the request.
+		// Fed only by real progress (#559): stream chunks, tool results, Yard
+		// lifecycle events, nested aux turns, and client-tool relay progress.
+		timeoutMs = WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 		timeoutScheduler = realTimeoutScheduler,
 		shouldYield,
 		platform,

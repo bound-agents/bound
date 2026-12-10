@@ -42,7 +42,6 @@ import {
 	type ParsedResponse,
 	type ParsedToolCall,
 	type PreparedLoopFrame,
-	SILENCE_HEARTBEAT_INTERVAL_MS,
 	scaledSilenceTimeout,
 	shouldRetryRelayCall,
 	startLoopWait,
@@ -79,6 +78,7 @@ import {
 	type Observable,
 	of,
 	ReplaySubject,
+	type Subscription,
 	TimeoutError,
 	take,
 	throwError,
@@ -2587,114 +2587,110 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			}
 
 			try {
-				const toolHeartbeat = this.config.onActivity
-					? setInterval(() => {
-							try {
-								this.config.onActivity?.();
-							} catch (activityError) {
-								this.ctx.logger.debug("[agent-loop] onActivity heartbeat callback threw", {
-									error:
-										activityError instanceof Error ? activityError.message : String(activityError),
-									threadId: this.config.threadId,
-								});
-							}
-						}, SILENCE_HEARTBEAT_INTERVAL_MS)
-					: null;
-				try {
-					const MAX_RELAY_RETRIES = 1;
-					let retryAttempt = 0;
-					let dispatchResult = await this.executeToolCall(toolCall, context.active());
-					for (;;) {
-						if ("outboxEntryId" in dispatchResult) {
-							const relayRequest = dispatchResult;
-							const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-							let waitResult: RelayWaitResult;
-							try {
-								waitResult = await traceLoopWait(
-									"loop.relay_wait",
-									RELAY_TOOL_WAIT_TIMEOUT_MS,
-									() =>
-										firstValueFrom(
-											createRelayWait$(
-												{
-													db: this.ctx.db,
-													eventBus: this.ctx.eventBus,
-													siteId: this.ctx.siteId,
-													logger: this.ctx.logger,
-													topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-												},
-												{
-													outboxEntryId: relayRequest.outboxEntryId,
-													toolName: relayRequest.toolName,
-													toolInput: toolCall.input,
-													eligibleHosts: relayRequest.eligibleHosts,
-													currentHostIndex: relayRequest.currentHostIndex,
-													currentTurnId: this.currentTurnId,
-													threadId: this.config.threadId,
-												},
-												this.aborted$,
-											),
-											{ defaultValue: RELAY_WAIT_CANCELLED },
+				// #559: no blind heartbeat timer here. The inactivity watchdog is
+				// fed by real progress — Yard lifecycle events and nested aux turns
+				// report through ToolContext.onActivity, relay retries and client
+				// results report below. A tool that reports nothing is bounded by
+				// that watchdog: when it aborts the loop, the dispatch is released
+				// here even if the tool ignores the signal, so the thread lock
+				// never stays held forever.
+				const MAX_RELAY_RETRIES = 1;
+				let retryAttempt = 0;
+				let dispatchResult = await this.raceToolAgainstAbort(
+					this.executeToolCall(toolCall, context.active()),
+					toolCall.name,
+				);
+				for (;;) {
+					if ("outboxEntryId" in dispatchResult) {
+						const relayRequest = dispatchResult;
+						const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
+						let waitResult: RelayWaitResult;
+						try {
+							waitResult = await traceLoopWait(
+								"loop.relay_wait",
+								RELAY_TOOL_WAIT_TIMEOUT_MS,
+								() =>
+									firstValueFrom(
+										createRelayWait$(
+											{
+												db: this.ctx.db,
+												eventBus: this.ctx.eventBus,
+												siteId: this.ctx.siteId,
+												logger: this.ctx.logger,
+												topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+											},
+											{
+												outboxEntryId: relayRequest.outboxEntryId,
+												toolName: relayRequest.toolName,
+												toolInput: toolCall.input,
+												eligibleHosts: relayRequest.eligibleHosts,
+												currentHostIndex: relayRequest.currentHostIndex,
+												currentTurnId: this.currentTurnId,
+												threadId: this.config.threadId,
+											},
+											this.aborted$,
 										),
-									relayWaitOutcome,
-									{
-										attributes: {
-											"tool.name": toolCall.name,
-											"tool.call_id": toolCall.id,
-											"relay.retry": retryAttempt,
-											"relay.eligible_hosts":
-												relayRequest.eligibleHosts.length - relayRequest.currentHostIndex,
-										},
-										isAborted: () => this.aborted,
+										{ defaultValue: RELAY_WAIT_CANCELLED },
+									),
+								relayWaitOutcome,
+								{
+									attributes: {
+										"tool.name": toolCall.name,
+										"tool.call_id": toolCall.id,
+										"relay.retry": retryAttempt,
+										"relay.eligible_hosts":
+											relayRequest.eligibleHosts.length - relayRequest.currentHostIndex,
 									},
-								);
-							} finally {
-								this.restorePhase(previousRelayState);
-							}
-							if (
-								shouldRetryRelayCall({
-									waitResult,
-									attempt: retryAttempt,
-									maxAttempts: MAX_RELAY_RETRIES,
-									aborted: this.aborted,
-									annotations: dispatchResult.annotations,
-								})
-							) {
-								retryAttempt++;
-								await new Promise((resolve) => setTimeout(resolve, 2000 * retryAttempt));
-								this.config.onActivity?.();
-								dispatchResult = await this.executeToolCall(toolCall, context.active());
-								continue;
-							}
-							resultContent = waitResult.content;
-							break;
+									isAborted: () => this.aborted,
+								},
+							);
+						} finally {
+							this.restorePhase(previousRelayState);
 						}
-						if (isClientToolCallRequest(dispatchResult)) {
-							deferred.push({ toolCall, value: dispatchResult });
-							resultContent = "";
-							exitCode = 0;
-							break;
+						if (
+							shouldRetryRelayCall({
+								waitResult,
+								attempt: retryAttempt,
+								maxAttempts: MAX_RELAY_RETRIES,
+								aborted: this.aborted,
+								annotations: dispatchResult.annotations,
+							})
+						) {
+							retryAttempt++;
+							await new Promise((resolve) => setTimeout(resolve, 2000 * retryAttempt));
+							this.config.onActivity?.();
+							dispatchResult = await this.raceToolAgainstAbort(
+								this.executeToolCall(toolCall, context.active()),
+								toolCall.name,
+							);
+							continue;
 						}
-						if (isDeferredToolResult(dispatchResult)) {
-							resultContent =
-								dispatchResult.description ??
-								`[Background: tool "${toolCall.name}" deferred \u2014 result will arrive when complete.]`;
-							exitCode = 0;
-							deferredPlaceholder = true;
-							// Metadata stamped on the PLACEHOLDER row survives resolution:
-							// resolveDeferredToolResult drops only the `background` marker
-							// and preserves sibling keys (e.g. aux_thread).
-							toolMetadata = dispatchResult.metadata;
-							break;
-						}
-						resultContent = dispatchResult.content;
-						exitCode = dispatchResult.exitCode;
-						mcpAppBinding = dispatchResult.mcpApp;
+						resultContent = waitResult.content;
+						break;
+					}
+					if (isClientToolCallRequest(dispatchResult)) {
+						deferred.push({ toolCall, value: dispatchResult });
+						resultContent = "";
+						exitCode = 0;
+						break;
+					}
+					if (isDeferredToolResult(dispatchResult)) {
+						resultContent =
+							dispatchResult.description ??
+							`[Background: tool "${toolCall.name}" deferred \u2014 result will arrive when complete.]`;
+						exitCode = 0;
+						deferredPlaceholder = true;
+						// Metadata stamped on the PLACEHOLDER row survives resolution:
+						// resolveDeferredToolResult drops only the `background` marker
+						// and preserves sibling keys (e.g. aux_thread).
 						toolMetadata = dispatchResult.metadata;
 						break;
 					}
-				} finally {
-					if (toolHeartbeat) clearInterval(toolHeartbeat);
+					resultContent = dispatchResult.content;
+					exitCode = dispatchResult.exitCode;
+					mcpAppBinding = dispatchResult.mcpApp;
+					toolMetadata = dispatchResult.metadata;
+					break;
 				}
 			} catch (error) {
 				resultContent = `Error: ${formatError(error)}`;
@@ -3017,6 +3013,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			host: sessionHost.host_name,
 			outboxEntryId: awaitId,
 		});
+		// #559: the relay request landing on the session host is progress; the
+		// wait below is bounded by `timeoutMs` and by the loop's abort.
+		this.reportActivity();
 
 		const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
 		let resolved: { content: string; isError: boolean } | null;
@@ -3042,6 +3041,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.restorePhase(previousRelayState);
 		}
 
+		// The client's verdict (result or expiry) is progress either way.
+		this.reportActivity();
 		if (resolved) {
 			return {
 				content: capToolResultContent(resolved.content),
@@ -3280,6 +3281,49 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const syncResult = this.ctx.optionalConfig?.sync;
 		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
 		return resolveRelayConfig(syncConfig);
+	}
+
+	/**
+	 * Feed the dispatching loop's inactivity watchdog (#559). Callback
+	 * failures are observation-only and never break the loop.
+	 */
+	protected reportActivity(): void {
+		try {
+			this.config.onActivity?.();
+		} catch (activityError) {
+			this.ctx.logger.debug("[agent-loop] onActivity callback threw", {
+				error: activityError instanceof Error ? activityError.message : String(activityError),
+				threadId: this.config.threadId,
+			});
+		}
+	}
+
+	/**
+	 * Release a tool dispatch when the loop aborts (#559). A tool that never
+	 * reports progress is bounded by the inactivity watchdog: once it aborts
+	 * the loop, this resolves with an error result even if the tool itself
+	 * ignores cancellation, so the turn ends and the thread lock is freed. The
+	 * abandoned dispatch's eventual settlement is swallowed.
+	 */
+	private async raceToolAgainstAbort<T>(dispatch: Promise<T>, toolName: string): Promise<T> {
+		let subscription: Subscription | undefined;
+		const aborted = new Promise<T>((resolve) => {
+			subscription = this.aborted$.subscribe(() => {
+				const reason: unknown = this.config.abortSignal?.reason;
+				const cause =
+					reason instanceof Error && reason.message.length > 0 ? `: ${reason.message}` : "";
+				resolve({
+					content: `Error: tool "${toolName}" was aborted before it returned${cause}`,
+					exitCode: 1,
+				} as T);
+			});
+		});
+		try {
+			return await Promise.race([dispatch, aborted]);
+		} finally {
+			subscription?.unsubscribe();
+			dispatch.catch(() => {});
+		}
 	}
 
 	/** Read inference_timeout_ms from relay config (default 300s). */

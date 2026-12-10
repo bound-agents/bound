@@ -23,7 +23,7 @@ import {
 	AUX_DISPATCH_REJECTED_KEY,
 	AUX_LOOP_ABORTED_KEY,
 } from "./aux-dispatch-rejection";
-import { notifyAuxThreadCreated } from "./aux-thread-hook";
+import { currentAuxDispatchSignal, notifyAuxThreadCreated } from "./aux-thread-hook";
 import { defineToolSchema } from "./tool-schema";
 
 /**
@@ -457,6 +457,9 @@ async function handleInvoke(
 	// Synchronous mode: execute the nested loop and block for the result.
 	if (ctx.auxLoopRunner) {
 		const allowlistedTools = agent.tools ? (JSON.parse(agent.tools) as string[]) : null;
+		// #558: a Yard caller's tree signal (root deadline, parent abort, run
+		// teardown) rides into the nested loop alongside the parent's own.
+		const dispatchSignal = currentAuxDispatchSignal();
 		try {
 			const result = await ctx.auxLoopRunner({
 				threadId,
@@ -468,6 +471,7 @@ async function handleInvoke(
 				instructions: input.instructions,
 				userId: parentInfo.user_id,
 				parentThreadId: ctx.threadId,
+				...(dispatchSignal ? { abortSignal: dispatchSignal } : {}),
 			});
 			// aux_thread rides the persisted tool_result row's metadata bag — the
 			// web chat view reads it to render the inline card linking to the aux

@@ -16,6 +16,15 @@ import { hasPending, resetProcessingDurableDispatchForThread } from "./dispatch"
  */
 export const UNWATCHED_RUN_DEADLINE_MS = 30 * 60 * 1000;
 
+/**
+ * Resettable inactivity budget for watched turns (interactive and platform
+ * intake): the run is aborted only after this long with no agent activity.
+ * Must exceed the inner stream-level silence budget (10 min x 3 retries =
+ * 30 min worst case) plus grace for context assembly and tool execution, so
+ * inner retry logic recovers before the whole turn is torn down.
+ */
+export const WATCHED_TURN_INACTIVITY_TIMEOUT_MS = 35 * 60 * 1000;
+
 export interface ExecutorRunResult {
 	yielded?: boolean;
 	error?: string;

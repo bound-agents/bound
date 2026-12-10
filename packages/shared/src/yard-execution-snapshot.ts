@@ -22,6 +22,14 @@ export const YARD_SNAPSHOT_MAX_BYTES = 64 * 1024;
 
 export type YardSnapshotPhase = "started" | "completed" | "failed";
 
+/** Why a Yard tree was cancelled before it finished on its own (#558). */
+export interface YardSnapshotCancellation {
+	/** `deadline`: the root budget expired; `parent`: the dispatching turn was aborted. */
+	source: "deadline" | "parent";
+	reason: string;
+	at: string;
+}
+
 export interface YardSnapshotNode {
 	id: string;
 	parent_id: string | null;
@@ -61,6 +69,8 @@ export interface YardExecutionSnapshot {
 	started_at?: string;
 	finished_at?: string;
 	summary?: string;
+	/** Present when the tree was cancelled by its deadline or parent turn (#558). */
+	cancellation?: YardSnapshotCancellation;
 	/** Sorted by `start_seq`; parents always precede their children. */
 	nodes: YardSnapshotNode[];
 	truncated?: YardSnapshotTruncation;
@@ -301,6 +311,16 @@ export function readYardExecutionSnapshot(metadata: unknown): YardExecutionSnaps
 	for (const key of ["tool_call_id", "started_at", "finished_at", "summary"] as const) {
 		const value = optString(raw, key);
 		if (value !== undefined) out[key] = value;
+	}
+	if (isRecord(raw.cancellation)) {
+		const c = raw.cancellation;
+		if (
+			(c.source === "deadline" || c.source === "parent") &&
+			typeof c.reason === "string" &&
+			typeof c.at === "string"
+		) {
+			out.cancellation = { source: c.source, reason: c.reason, at: c.at };
+		}
 	}
 	if (isRecord(raw.truncated)) {
 		const t = raw.truncated;

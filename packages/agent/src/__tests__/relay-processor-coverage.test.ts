@@ -870,6 +870,94 @@ describe("RelayProcessor - runLocalThreadLoop", () => {
 		);
 	}
 
+	describe("platform intake inactivity watchdog (#560)", () => {
+		type WatchedConfig = { abortSignal?: AbortSignal; onActivity?: () => void };
+		const runIntake = (processor: unknown, threadId: string) =>
+			(
+				processor as {
+					runLocalThreadLoop: (r: unknown) => Promise<void>;
+				}
+			).runLocalThreadLoop({
+				threadId,
+				messageId: randomUUID(),
+				userId: "platform:discord",
+				platform: "discord",
+			});
+
+		it("keeps an active run alive past the inactivity budget with no executor deadline", async () => {
+			const threadId = "thread-intake-active";
+			insertThread(db, threadId);
+			let seen: AbortSignal | undefined;
+			let finished = false;
+			const processor = makeProcessorWithFactory({
+				appCtx: { siteId: SITE, config: { modelBackends: { backends: [] } } },
+				factory: (rawConfig) => {
+					const config = rawConfig as WatchedConfig;
+					return {
+						run: async () => {
+							seen = config.abortSignal;
+							if (!config.onActivity) throw new Error("intake loop got no onActivity");
+							// 8 x 20ms = 160ms of real work, 4x the 40ms budget.
+							for (let i = 0; i < 8; i++) {
+								await new Promise((resolve) => setTimeout(resolve, 20));
+								config.onActivity();
+							}
+							finished = true;
+							return { yielded: false, messagesCreated: 1 };
+						},
+					};
+				},
+			});
+			const executor = new ThreadExecutor(db, createMockLogger());
+			const policies: unknown[] = [];
+			const execute = executor.execute.bind(executor);
+			executor.execute = ((...args: Parameters<typeof execute>) => {
+				policies.push(args[4]);
+				return execute(...args);
+			}) as typeof execute;
+			processor.setThreadExecutor(executor);
+			processor.setIntakeInactivityTimeoutMs(40);
+
+			await runIntake(processor, threadId);
+
+			expect(finished).toBe(true);
+			expect(seen?.aborted).toBe(false);
+			// No absolute executor deadline on the intake path any more.
+			expect((policies[0] as { runTimeoutMs?: number } | undefined)?.runTimeoutMs).toBeUndefined();
+		});
+
+		it("aborts an intake run that reports no activity for the full budget", async () => {
+			const threadId = "thread-intake-stalled";
+			insertThread(db, threadId);
+			let reason: unknown;
+			const processor = makeProcessorWithFactory({
+				appCtx: { siteId: SITE, config: { modelBackends: { backends: [] } } },
+				factory: (rawConfig) => {
+					const config = rawConfig as WatchedConfig;
+					return {
+						run: async () => {
+							const signal = config.abortSignal;
+							if (!signal) throw new Error("intake loop got no abort signal");
+							await new Promise<void>((resolve) => {
+								if (signal.aborted) return resolve();
+								signal.addEventListener("abort", () => resolve(), { once: true });
+							});
+							reason = signal.reason;
+							return { yielded: false, messagesCreated: 0 };
+						},
+					};
+				},
+			});
+			processor.setThreadExecutor(new ThreadExecutor(db, createMockLogger()));
+			processor.setIntakeInactivityTimeoutMs(30);
+
+			await runIntake(processor, threadId);
+
+			expect(reason).toBeInstanceOf(Error);
+			expect((reason as Error).message).toContain("no agent activity for 30ms");
+		});
+	});
+
 	it("runs the agent loop locally via the factory and returns its result shape", async () => {
 		insertThread(db, "thread-local");
 		let ran = false;

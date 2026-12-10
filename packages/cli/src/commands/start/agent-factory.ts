@@ -87,6 +87,12 @@ interface AuxLoopParentContext {
 	 */
 	frozenSessionPrompt?: string;
 	/**
+	 * The dispatching loop's watchdog progress sink (#559). A synchronous aux
+	 * turn is real work on the parent's behalf, so the nested loop's activity
+	 * keeps the parent's inactivity watchdog fed.
+	 */
+	onActivity?: () => void;
+	/**
 	 * The dispatching loop's abort signal. A synchronous aux invocation blocks
 	 * the parent in `await auxLoop.run()`, so the parent cannot observe its own
 	 * abort until the child returns — the child must share the brake line.
@@ -365,6 +371,10 @@ export function createAgentLoopFactory(
 
 		const rawAuxLoopRunner: ToolContext["auxLoopRunner"] = async (params) => {
 			const auxSandbox = createLoopSandbox({ threadId: params.threadId });
+			// #558: the nested loop observes BOTH brake lines — the dispatching
+			// loop's own signal and a Yard caller's tree signal (deadline, parent
+			// abort, run teardown).
+			const auxAbortSignal = composeAbortSignals(parent.abortSignal, params.abortSignal);
 
 			// Aux ToolContext with agentId set for memory namespace scoping.
 			// Same lazy-registry pattern as the main path below: yard dispatches
@@ -388,6 +398,8 @@ export function createAgentLoopFactory(
 				memoryLimits,
 				topologyRole,
 				agentId: params.agentId,
+				abortSignal: auxAbortSignal,
+				onActivity: parent.onActivity,
 				executeSandboxTool: async (command, timeout, cwd) => {
 					if (!auxSandbox.exec) throw new Error("sandbox execution not available");
 					return auxSandbox.exec(command, { timeout, cwd });
@@ -511,7 +523,9 @@ export function createAgentLoopFactory(
 				// Couple the parent's brake line: agent:cancel aborts the parent's
 				// controller, and a synchronous aux blocks the parent until it
 				// returns — so the nested loop must observe the same signal.
-				abortSignal: parent.abortSignal,
+				abortSignal: auxAbortSignal,
+				// #559: aux turns are progress on the parent's behalf.
+				onActivity: parent.onActivity,
 			});
 
 			const loopResult = await auxLoop.run();
@@ -587,6 +601,7 @@ export function createAgentLoopFactory(
 			frozenSessionPrompt: config.frozenSessionPrompt,
 			platformInstructions: config.platformInstructions,
 			abortSignal: config.abortSignal,
+			onActivity: config.onActivity,
 		});
 
 		// Yard dispatches yielded tool effects through the same unified registry
@@ -607,6 +622,8 @@ export function createAgentLoopFactory(
 			memoryLimits,
 			topologyRole,
 			auxLoopRunner,
+			abortSignal: config.abortSignal,
+			onActivity: config.onActivity,
 			backgroundTools,
 			executeSandboxTool: async (command, timeout, cwd) => {
 				if (!loopSandbox.exec) throw new Error("sandbox execution not available");
@@ -652,4 +669,12 @@ export function createAgentLoopFactory(
 	factory.createAuxLoopRunner = createAuxLoopRunner;
 	factory.backgroundTools = backgroundTools;
 	return factory;
+}
+
+/** Combine optional abort signals into one (undefined when none are given). */
+function composeAbortSignals(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+	const present = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+	if (present.length === 0) return undefined;
+	if (present.length === 1) return present[0];
+	return AbortSignal.any(present);
 }
