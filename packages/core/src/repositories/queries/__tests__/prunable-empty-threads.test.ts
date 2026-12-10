@@ -134,7 +134,7 @@ function seedSession(db: Database, id: string, threadId: string): void {
 }
 
 function ids(db: Database, limit = 100): string[] {
-	return listPrunableEmptyThreadIds(db, CUTOFF, limit).map((r) => r.id);
+	return listPrunableEmptyThreadIds(db, CUTOFF, limit, "host").map((r) => r.id);
 }
 
 describe("listPrunableEmptyThreadIds", () => {
@@ -151,6 +151,17 @@ describe("listPrunableEmptyThreadIds", () => {
 	it("returns old live empty threads", () => {
 		seedThread(db, "empty");
 		expect(ids(db)).toEqual(["empty"]);
+	});
+
+	it("only returns threads originated on the given host (#550)", () => {
+		// A peer-originated thread can look empty here only because its messages
+		// have not replicated yet; it is never this host's to prune.
+		seedThread(db, "local-empty");
+		seedThread(db, "remote-empty", { host_origin: "peer" });
+		expect(ids(db)).toEqual(["local-empty"]);
+		expect(listPrunableEmptyThreadIds(db, CUTOFF, 100, "peer").map((r) => r.id)).toEqual([
+			"remote-empty",
+		]);
 	});
 
 	it("skips threads that have any message, including soft-deleted ones", () => {

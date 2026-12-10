@@ -93,6 +93,15 @@ export type ModelResolution =
 			max_context: number;
 			/** See the local variant: the requested logical model a sticky substitute serves. */
 			substitutedFrom?: string;
+			/**
+			 * Set when this resolution CLAIMED the single per-host half-open trial slot
+			 * of its first remote route (#549, R-RT12). `trialRouteKey` names the claimed
+			 * route key (`relayHostRouteKey` of `hosts[0]`). The caller settles it like
+			 * the local variant: recordRouteSuccess / recordRouteFailure on that key, or
+			 * releaseRouteTrial on an exit that records neither.
+			 */
+			trialClaimed?: boolean;
+			trialRouteKey?: string;
 	  }
 	| {
 			kind: "error";
@@ -436,7 +445,36 @@ export function resolveModel(
 	if (resolution.kind === "local") {
 		resolution.effort = resolveRuntimeEffort(db, modelRouter, resolution.modelId, prefs?.effort);
 	}
+	if (resolution.kind === "remote" && prefs?.claimTrial === true) {
+		claimRemoteTrial(resolution, modelRouter);
+	}
 	return resolution;
+}
+
+/** Route key a loop host records remote route health under (mirrors relayHostRouteKey). */
+function remoteRouteKey(host: Pick<EligibleHost, "routeId" | "site_id">): string {
+	return host.routeId ?? `site:${host.site_id}`;
+}
+
+/**
+ * Claim the single per-host half-open trial slot of the remote route a relay
+ * dispatches to first (#549, R-RT12). Demotion already kept every caller that
+ * may not trial off a half_open remote route while another route serves the
+ * model; this marks the one caller that does take it, so a second thread sees
+ * `trialInFlight` and stays off the route until the trial settles.
+ */
+function claimRemoteTrial(
+	resolution: Extract<ModelResolution, { kind: "remote" }>,
+	modelRouter: ModelRouter,
+): void {
+	const first = resolution.hosts[0];
+	if (!first || typeof modelRouter.getRouteHealthState !== "function") return;
+	const key = remoteRouteKey(first);
+	if (modelRouter.getRouteHealthState(key).status !== "half_open") return;
+	if (modelRouter.canTrialRoute(key, { coldOrNewThread: true, claim: true })) {
+		resolution.trialClaimed = true;
+		resolution.trialRouteKey = key;
+	}
 }
 
 /**
@@ -447,6 +485,15 @@ export function resolveModel(
  * ordinary resolution, so a model whose only route is cooling still dispatches
  * there instead of waiting out the backoff. Local backends keep their own
  * backoff handling (isRateLimited) unchanged. A hard pin is never demoted.
+ *
+ * Half-open remote routes follow R-RT12 like local ones (#549): once a remote
+ * route's backoff expires, only ONE new or cold thread per host trials it. The
+ * first pass also demotes a half_open remote route when its trial slot is
+ * taken, when the caller does not claim trials, or when the caller is a warm
+ * thread. The fallback re-admits backed-off and claimable half_open routes but
+ * never one whose trial is already in flight: with no other route, the caller
+ * waits (transient-unavailable) until that trial settles, exactly as a local
+ * half_open route with its slot taken.
  */
 function resolveWithCooldownDemotion(
 	modelId: string | undefined,
@@ -456,18 +503,39 @@ function resolveWithCooldownDemotion(
 	requirements?: CapabilityRequirements,
 	prefs?: ResolveModelPrefs,
 ): ModelResolution {
-	const cooling =
-		prefs?.pin || typeof modelRouter.listBackedOffRouteIds !== "function"
-			? []
-			: modelRouter.listBackedOffRouteIds().filter((id) => !prefs?.excludeRouteIds?.has(id));
-	if (cooling.length > 0) {
+	if (prefs?.pin || typeof modelRouter.listBackedOffRouteIds !== "function") {
+		return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
+	}
+	const keep = (id: string) => !prefs?.excludeRouteIds?.has(id) && !modelRouter.tryGetBackend(id);
+	const cooling = modelRouter
+		.listBackedOffRouteIds()
+		.filter((id) => !prefs?.excludeRouteIds?.has(id));
+	const halfOpen =
+		typeof modelRouter.listHalfOpenRouteIds === "function"
+			? modelRouter.listHalfOpenRouteIds().filter((entry) => keep(entry.id))
+			: [];
+	const trialBusy = halfOpen.filter((entry) => entry.trialInFlight).map((entry) => entry.id);
+	const warmThread =
+		halfOpen.length > 0 && prefs?.threadId
+			? findLatestOkTurnRouteByThread(db, prefs.threadId) !== null
+			: false;
+	const untriable =
+		prefs?.claimTrial === true && !warmThread ? trialBusy : halfOpen.map((entry) => entry.id);
+	const demote = [...cooling, ...untriable];
+	if (demote.length > 0) {
 		const demoted = resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, {
 			...prefs,
-			excludeRouteIds: new Set([...(prefs?.excludeRouteIds ?? []), ...cooling]),
+			excludeRouteIds: new Set([...(prefs?.excludeRouteIds ?? []), ...demote]),
 		});
 		if (demoted.kind !== "error") return demoted;
 	}
-	return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
+	if (trialBusy.length === 0) {
+		return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
+	}
+	return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, {
+		...prefs,
+		excludeRouteIds: new Set([...(prefs?.excludeRouteIds ?? []), ...trialBusy]),
+	});
 }
 
 function resolveModelRoute(

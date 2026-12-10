@@ -255,7 +255,7 @@ describe("cleanupEmptyThreads", () => {
 				id,
 				user_id: "user",
 				interface: "web",
-				host_origin: "host",
+				host_origin: siteId,
 				color: 0,
 				title: null,
 				summary: null,
@@ -325,6 +325,13 @@ describe("cleanupEmptyThreads", () => {
 		seedThread("fresh-empty", FRESH);
 		expect(cleanupEmptyThreads(db, siteId, { now: NOW, maxAgeMs: 60 * 60 * 1000 }).pruned).toBe(1);
 		expect(liveThreadIds()).toEqual([]);
+	});
+
+	it("never prunes a peer-originated thread whose messages may not have synced (#550)", () => {
+		seedThread("peer-empty", OLD, { host_origin: "peer-site" });
+		seedThread("local-empty", OLD, { host_origin: siteId });
+		expect(cleanupEmptyThreads(db, siteId, { now: NOW }).pruned).toBe(1);
+		expect(liveThreadIds()).toEqual(["peer-empty"]);
 	});
 
 	it("skips threads still referenced by a live client session", () => {

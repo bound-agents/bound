@@ -34,7 +34,11 @@ export function createRelayBackend(
 	hosts: EligibleHost[],
 	modelId: string,
 	timeoutMs: number,
-	options?: { firstTokenTimeoutMs?: number },
+	options?: {
+		firstTokenTimeoutMs?: number;
+		/** Receives the serving host's name on its first chunk (route-health settlement). */
+		relayMetadataRef?: { hostName?: string; firstChunkLatencyMs?: number };
+	},
 ): LLMBackend {
 	return {
 		chat(params: ChatParams): AsyncIterable<StreamChunk> {
@@ -73,7 +77,7 @@ export function createRelayBackend(
 				payload,
 				hosts,
 				fromAbortSignal(params.signal),
-				undefined,
+				options?.relayMetadataRef,
 				{
 					perHostTimeoutMs: timeoutMs,
 					...(options?.firstTokenTimeoutMs !== undefined && {

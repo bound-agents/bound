@@ -230,6 +230,21 @@ export class RouteHealth {
 		return ids;
 	}
 
+	/**
+	 * Every route currently `half_open` (its backoff window expired), with
+	 * whether its single per-host trial slot is held. Folds the automatic
+	 * `backoff → half_open` promotion like {@link getState}. Keys are whatever the
+	 * caller recorded under, as for {@link listBackedOff}.
+	 */
+	listHalfOpen(): Array<{ id: string; trialInFlight: boolean }> {
+		const out: Array<{ id: string; trialInFlight: boolean }> = [];
+		for (const id of [...this.states.keys()]) {
+			const state = this.getState(id);
+			if (state.status === "half_open") out.push({ id, trialInFlight: state.trial_in_flight });
+		}
+		return out;
+	}
+
 	/** Discard all health for a route (R-RT22: router rebuild / backend removal). */
 	clear(id: string): void {
 		this.states.delete(id);

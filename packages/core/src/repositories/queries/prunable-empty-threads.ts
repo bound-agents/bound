@@ -2,8 +2,14 @@ import type { Database } from "bun:sqlite";
 import { getAll, queryBuilder } from "../../query-builder";
 
 /**
- * Live threads with zero messages whose `created_at` AND `modified_at` both
- * precede `cutoffIso`, oldest first, capped at `limit` (#542).
+ * Live threads originated on `hostOrigin` with zero messages whose `created_at`
+ * AND `modified_at` both precede `cutoffIso`, oldest first, capped at `limit`
+ * (#542, #550).
+ *
+ * Only the origin host may prune (#550): a peer can see a remote thread with
+ * zero messages simply because that thread's messages have not replicated yet,
+ * and tombstoning it there would delete live work. The origin host wrote every
+ * message the thread has, so its own zero count is authoritative.
  *
  * A thread is excluded while anything still points at it:
  * - any `messages` row (soft-deleted rows included — the thread had content)
@@ -20,6 +26,7 @@ export function listPrunableEmptyThreadIds(
 	db: Database,
 	cutoffIso: string,
 	limit: number,
+	hostOrigin: string,
 ): Array<{ id: string }> {
 	return getAll(
 		db,
@@ -27,6 +34,7 @@ export function listPrunableEmptyThreadIds(
 			.selectFrom("threads as t")
 			.select("t.id as id")
 			.where("t.deleted", "=", 0)
+			.where("t.host_origin", "=", hostOrigin)
 			.where("t.created_at", "<", cutoffIso)
 			.where("t.modified_at", "<", cutoffIso)
 			.where(({ not, exists, selectFrom, lit, and }) =>

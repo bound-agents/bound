@@ -328,13 +328,59 @@ const DEFAULT_BACKGROUND_CLIENT_TOOL_TIMEOUT_MS = 360_000;
  */
 const RELAYED_CLIENT_TOOL_QUEUE_HEADROOM_FACTOR = 8;
 
+/**
+ * The route-health key a resolution's claimed half-open trial slot lives under
+ * (#361/#549, R-RT12): the local model id, or the remote route key. Null when
+ * the resolution claimed nothing.
+ */
+function claimedTrialKey(resolution: ModelResolution | null): string | null {
+	if (resolution?.kind === "local" && resolution.trialClaimed === true) return resolution.modelId;
+	if (resolution?.kind === "remote" && resolution.trialClaimed === true) {
+		return resolution.trialRouteKey ?? null;
+	}
+	return null;
+}
+
+/** Free the trial slot of a resolution discarded before trackClaimedTrial saw it. */
+function releaseUntrackedTrial(router: ModelRouter, resolution: ModelResolution): void {
+	const key = claimedTrialKey(resolution);
+	if (key !== null) router.releaseRouteTrial(key);
+}
+
+/**
+ * Why a turn ended with no answer and no tool call (#575):
+ * - `cancellation`: this loop was aborted/cancelled while the stream ran.
+ * - `output_truncated`: the provider stopped at the output-token limit.
+ * - `provider_empty_completion`: the provider completed (a finish reason
+ *   arrived) without producing any text or tool call.
+ * - `stream_ended_without_completion`: the stream closed with no completion at
+ *   all — a relay or transport stream that ended early.
+ */
+export type EmptyTurnKind =
+	| "cancellation"
+	| "output_truncated"
+	| "provider_empty_completion"
+	| "stream_ended_without_completion";
+
+export function classifyEmptyTurn(
+	parsed: Pick<ParsedResponse, "finishReason">,
+	aborted: boolean,
+): EmptyTurnKind {
+	if (aborted) return "cancellation";
+	if (parsed.finishReason === "length") return "output_truncated";
+	if (parsed.finishReason) return "provider_empty_completion";
+	return "stream_ended_without_completion";
+}
+
 export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
 	private yielded = false;
 	protected lastModelResolution: ModelResolution | null = null;
 	/**
-	 * The local model id whose single per-host half-open trial slot THIS loop
-	 * claimed (#361, R-RT12), or null when the dispatched resolution holds no
+	 * The route-health key whose single per-host half-open trial slot THIS loop
+	 * claimed (#361/#549, R-RT12): the local model id for a local resolution, or
+	 * the remote route key (`relayHostRouteKey`) for a remote one. Null when the
+	 * dispatched resolution holds no
 	 * claim. Set when a `claimTrial` resolution returns `trialClaimed`; cleared
 	 * when the claim settles (recordRouteSuccess / recordRouteFailure); released
 	 * without settling on an exit that records neither — an abort, or a model
@@ -350,8 +396,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 */
 	private trackClaimedTrial(resolution: ModelResolution | null): void {
 		this.releaseClaimedTrialIfUnsettled();
-		this.claimedTrialModelId =
-			resolution?.kind === "local" && resolution.trialClaimed === true ? resolution.modelId : null;
+		this.claimedTrialModelId = claimedTrialKey(resolution);
 	}
 
 	/** Clear the tracked claim once it has settled via success/failure (#361). */
@@ -1195,6 +1240,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// instead of spending another first-token deadline on it.
 				const errorKind = classifyRouteError(error);
 				for (const key of consumed) this.modelRouter.recordRouteFailure(key, { errorKind });
+				if (this.claimedTrialModelId !== null && consumed.includes(this.claimedTrialModelId)) {
+					this.settleClaimedTrial(this.claimedTrialModelId);
+				}
 			}
 			if (attempt?.delivered || this.modelCallDeliveredOutput) {
 				this.ctx.logger.warn("[agent-loop] Route failure after model output; not failing over", {
@@ -1272,16 +1320,30 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				(newRouteId !== null && this.failedRouteIds.has(newRouteId))
 			) {
 				// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
-				if (newResolution.trialClaimed) this.modelRouter.releaseRouteTrial(newResolution.modelId);
+				releaseUntrackedTrial(this.modelRouter, newResolution);
 				return null;
 			}
 		} else {
 			const fresh = newResolution.hosts.filter(
 				(host) => !this.failedRouteIds.has(relayHostRouteKey(host)),
 			);
-			if (fresh.length === 0) return null;
+			if (fresh.length === 0) {
+				releaseUntrackedTrial(this.modelRouter, newResolution);
+				return null;
+			}
 			if (fresh.length !== newResolution.hosts.length) {
-				newResolution = { ...newResolution, hosts: fresh };
+				// The claimed trial belonged to hosts[0]; a filtered list may lead elsewhere.
+				if (fresh[0] !== newResolution.hosts[0]) {
+					releaseUntrackedTrial(this.modelRouter, newResolution);
+					newResolution = {
+						...newResolution,
+						hosts: fresh,
+						trialClaimed: undefined,
+						trialRouteKey: undefined,
+					};
+				} else {
+					newResolution = { ...newResolution, hosts: fresh };
+				}
 			}
 		}
 		this.ctx.logger.warn("[agent-loop] Route failure, failing over to next route", {
@@ -1504,9 +1566,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			const nextLogical = this.logicalModelOf(next) ?? next.modelId;
 			if (walk.tried.has(nextLogical) && nextLogical !== candidate) {
 				// Discarded before trackClaimedTrial: free any half-open slot it claimed (#361).
-				if (next.kind === "local" && next.trialClaimed) {
-					this.modelRouter.releaseRouteTrial(next.modelId);
-				}
+				releaseUntrackedTrial(this.modelRouter, next);
 				walk.skipped.push({
 					model: candidate,
 					reason: `resolves to already-tried model ${nextLogical}`,
@@ -2289,7 +2349,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				const served = dispatchedResolution.hosts.find(
 					(host) => host.host_name === this.relayMetadataRef.hostName,
 				);
-				if (served) this.modelRouter.recordRouteSuccess(relayHostRouteKey(served));
+				if (served) {
+					const key = relayHostRouteKey(served);
+					this.modelRouter.recordRouteSuccess(key);
+					this.settleClaimedTrial(key);
+				}
 			}
 			if (metrics.status === "success") {
 				this.resetRouteFailureChain();
@@ -2306,9 +2370,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	protected override afterRecord(
 		parsed: ParsedResponse,
-		_frame: BoundPreparedFrame,
+		frame: BoundPreparedFrame,
 		turnId: string | null,
 	): LoopTurnDecision {
+		this.degenerateCandidateFrame = frame;
 		if (this.pendingRefusalRetry) {
 			this.pendingRefusalRetry = false;
 			// Re-derive the frame against the substitute's resolution so its
@@ -2386,15 +2451,132 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	protected override checkDegenerateRetry(parsed: ParsedResponse): LoopTurnDecision {
+		const frame = this.degenerateCandidateFrame;
+		this.degenerateCandidateFrame = null;
+		const degenerate = this.isDegenerateTurn(parsed);
+		const kind = degenerate ? classifyEmptyTurn(parsed, this.aborted) : null;
 		const decision = super.checkDegenerateRetry(parsed);
+		if (kind !== null) {
+			this.logEmptyTurnDiagnostic(kind, parsed, decision, frame);
+		}
 		if (decision.action === "error") {
 			this.reportFriction(
 				"degenerate_turn_exhausted",
-				`Degenerate turn persisted after retries (finishReason=${parsed.finishReason ?? "none"})`,
+				`Degenerate turn persisted after retries (finishReason=${parsed.finishReason ?? "none"}, kind=${kind ?? "unknown"})`,
 				"The turn ended with an error instead of a response.",
 			);
 		}
+		if (
+			decision.action === "retry" &&
+			frame !== null &&
+			(kind === "provider_empty_completion" || kind === "stream_ended_without_completion")
+		) {
+			this.moveOffEmptyRemoteRoute(frame, kind);
+		}
 		return decision;
+	}
+
+	/** The frame of the turn checkDegenerateRetry is about to judge (set in afterRecord). */
+	private degenerateCandidateFrame: BoundPreparedFrame | null = null;
+
+	/**
+	 * One structured record per empty turn (#575), so an audit can tell a
+	 * provider that completed with nothing from a relay stream that ended without
+	 * a completion and from a local cancellation, and correlate each with the
+	 * route, the substitution in force, and the recovery decision.
+	 */
+	private logEmptyTurnDiagnostic(
+		kind: EmptyTurnKind,
+		parsed: ParsedResponse,
+		decision: LoopTurnDecision,
+		frame: BoundPreparedFrame | null,
+	): void {
+		const resolution = frame?.resolution ?? this.lastModelResolution;
+		const servedKey = this.servedRemoteRouteKey(resolution);
+		this.ctx.logger.warn("[agent-loop] Empty inference turn", {
+			threadId: this.config.threadId,
+			taskId: this.config.taskId ?? null,
+			kind,
+			finishReason: parsed.finishReason ?? null,
+			outputTokens: parsed.usage.outputTokens,
+			resolutionKind: resolution?.kind ?? null,
+			model: resolution && resolution.kind !== "error" ? resolution.modelId : null,
+			relayHost: this.relayMetadataRef.hostName ?? null,
+			relayFirstChunkMs: this.relayMetadataRef.firstChunkLatencyMs ?? null,
+			routeKey: servedKey,
+			substitutedFrom: this.activeSubstitutedFrom ?? this.refusalWalk?.originalLogical ?? null,
+			retry: this.degenerateRetries,
+			decision: decision.action,
+		});
+	}
+
+	/** The route key of the remote host that served the current relay, if known. */
+	private servedRemoteRouteKey(resolution: ModelResolution | null | undefined): string | null {
+		if (resolution?.kind !== "remote") return null;
+		const hostName = this.relayMetadataRef.hostName;
+		const served =
+			(hostName !== undefined
+				? resolution.hosts.find((host) => host.host_name === hostName)
+				: undefined) ?? resolution.hosts[0];
+		return served ? relayHostRouteKey(served) : null;
+	}
+
+	/**
+	 * Bounded empty-stream recovery (#575). A relayed turn that came back empty is
+	 * retried — but not on the exact route that just produced nothing when another
+	 * route serves the same logical model. The served route joins this turn's
+	 * failover exclusions and the retry re-resolves the model in force (the
+	 * refusal substitute when one is active, never the refused original), so a
+	 * substitution never hammers one failing relayed route back to back. With no
+	 * other route the retry stays put, bounded by degenerateRetryMax. Content-filter
+	 * handling is untouched: a refusal is not degenerate and never reaches here.
+	 */
+	private moveOffEmptyRemoteRoute(frame: BoundPreparedFrame, kind: EmptyTurnKind): void {
+		const resolution = frame.resolution;
+		if (resolution.kind !== "remote") return;
+		if (parseModelHint(this.config.modelId).pin !== null) return;
+		const servedKey = this.servedRemoteRouteKey(resolution);
+		if (servedKey === null) return;
+		const exclude = new Set([...this.failedRouteIds, servedKey]);
+		const hint =
+			this.refusalWalk !== null || this.activeSubstitutedFrom !== null
+				? (this.logicalModelOf(resolution) ?? this.config.modelId)
+				: this.config.modelId;
+		const next = resolveModel(
+			hint,
+			this.modelRouter,
+			this.ctx.db,
+			this.ctx.siteId,
+			this.requirements,
+			{
+				claimTrial: true,
+				effort: this.effortRequest(),
+				excludeRouteIds: exclude,
+				sameLogicalModelOnly: true,
+			},
+		);
+		if (next.kind === "error") return;
+		if (
+			next.kind === "remote" &&
+			next.hosts.some((host) => relayHostRouteKey(host) === servedKey)
+		) {
+			releaseUntrackedTrial(this.modelRouter, next);
+			return;
+		}
+		this.failedRouteIds.add(servedKey);
+		this.ctx.logger.warn("[agent-loop] Empty inference turn; retrying on another route", {
+			threadId: this.config.threadId,
+			kind,
+			from: servedKey,
+			to: next.kind === "local" ? next.modelId : next.hosts.map(relayHostRouteKey).join(","),
+		});
+		if (this.activeSubstitutedFrom !== null && next.substitutedFrom === undefined) {
+			next.substitutedFrom = this.activeSubstitutedFrom;
+		}
+		this.lastModelResolution = next;
+		this.trackClaimedTrial(next);
+		frame.resolution = next;
+		frame.resolvedModelForDebug = getResolvedModelId(next, this.config.modelId);
 	}
 
 	protected override notifyDegenerateTurn(parsed: ParsedResponse): void {
@@ -3363,7 +3545,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					this.modelRouter,
 					resolution.modelId,
 				);
-			case "remote":
+			case "remote": {
+				const servedRef: { hostName?: string; firstChunkLatencyMs?: number } = {};
 				return this.summaryRelayWithLocalFailover(
 					modelId,
 					createRelayBackend(
@@ -3377,10 +3560,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						resolution.hosts,
 						resolution.modelId,
 						this.inferenceTimeoutMs,
-						{ firstTokenTimeoutMs: this.firstTokenTimeoutMs },
+						{ firstTokenTimeoutMs: this.firstTokenTimeoutMs, relayMetadataRef: servedRef },
 					),
 					resolution.hosts,
+					servedRef,
 				);
+			}
 			case "error":
 				return null;
 		}
@@ -3391,12 +3576,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * call (§7.1): a pre-output failure backs the consumed remote routes off on
 	 * this host and re-resolves the SAME logical model without them, so a healthy
 	 * local route serves the extraction instead of failing it. Output already
-	 * delivered is never replayed on another route.
+	 * delivered is never replayed on another route. A clean completion records a
+	 * route SUCCESS against the serving remote route (#549), so a host that mostly
+	 * runs summary/memory extraction still brings a recovering route back to
+	 * healthy instead of waiting for a main-loop turn.
 	 */
 	private summaryRelayWithLocalFailover(
 		modelId: string,
 		relay: LLMBackend,
 		hosts: EligibleHost[],
+		servedRef: { hostName?: string } = {},
 	): LLMBackend {
 		const modelRouter = this.modelRouter;
 		const ctx = this.ctx;
@@ -3406,9 +3595,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				async *[Symbol.asyncIterator]() {
 					let delivered = false;
 					try {
+						let sawDone = false;
 						for await (const chunk of relay.chat(params)) {
 							delivered = true;
+							if (chunk.type === "done") sawDone = true;
 							yield chunk;
+						}
+						const served = hosts.find((host) => host.host_name === servedRef.hostName);
+						if (sawDone && served && !params.signal?.aborted) {
+							modelRouter.recordRouteSuccess(relayHostRouteKey(served));
 						}
 						return;
 					} catch (error) {

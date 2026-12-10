@@ -530,6 +530,15 @@ export class ModelRouter {
 		return this.routeHealth.listBackedOff();
 	}
 
+	/**
+	 * Remote RouteIds (and local backend ids) this host holds `half_open`, with
+	 * whether the single per-host trial slot is taken (R-RT12). A loop host uses
+	 * this to keep every thread but the one trial off a recovering remote route.
+	 */
+	listHalfOpenRouteIds(): Array<{ id: string; trialInFlight: boolean }> {
+		return this.routeHealth.listHalfOpen();
+	}
+
 	/** Returns the local route-health state for a backend (#285). */
 	getRouteHealthState(id: string): ReturnType<RouteHealth["getState"]> {
 		return this.routeHealth.getState(id);

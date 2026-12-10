@@ -76,10 +76,12 @@ export interface CleanupEmptyThreadsOptions {
 
 /**
  * Soft-delete live threads that never received a message and have sat idle
- * past the cutoff (#542). Threads still referenced by a live task, webhook,
- * RSS feed, check, client session, or child thread are skipped (see
- * `listPrunableEmptyThreadIds`). Each delete goes through `softDelete`, so
- * tombstones replicate via the outbox.
+ * past the cutoff (#542). Only threads originated on THIS host (`host_origin
+ * === siteId`) are candidates (#550): a peer's zero-message view of a remote
+ * thread may just mean its messages have not replicated yet. Threads still
+ * referenced by a live task, webhook, RSS feed, check, client session, or
+ * child thread are skipped (see `listPrunableEmptyThreadIds`). Each delete
+ * goes through `softDelete`, so tombstones replicate via the outbox.
  */
 export function cleanupEmptyThreads(
 	db: Database,
@@ -88,7 +90,12 @@ export function cleanupEmptyThreads(
 ): { pruned: number } {
 	const now = options.now ?? Date.now();
 	const cutoff = new Date(now - (options.maxAgeMs ?? EMPTY_THREAD_MAX_AGE_MS)).toISOString();
-	const rows = listPrunableEmptyThreadIds(db, cutoff, options.limit ?? EMPTY_THREAD_CLEANUP_BATCH);
+	const rows = listPrunableEmptyThreadIds(
+		db,
+		cutoff,
+		options.limit ?? EMPTY_THREAD_CLEANUP_BATCH,
+		siteId,
+	);
 	for (const row of rows) {
 		softDelete(db, "threads", row.id, siteId);
 	}

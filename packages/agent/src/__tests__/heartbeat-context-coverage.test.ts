@@ -120,7 +120,7 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 				id: "stale-empty",
 				user_id: "user",
 				interface: "web",
-				host_origin: "host",
+				host_origin: SITE,
 				color: 0,
 				title: null,
 				summary: null,
