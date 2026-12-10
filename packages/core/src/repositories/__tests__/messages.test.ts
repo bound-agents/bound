@@ -27,6 +27,7 @@ import {
 	listMessagesByThread,
 	listRecentLiveMessageContentByThread,
 	listSummaryDeltaByThread,
+	listUnresolvedBackgroundToolPlaceholders,
 } from "../messages";
 
 const SITE = "site-A";
@@ -647,6 +648,79 @@ describe("messages repository finders", () => {
 			it("returns null for a call id with no placeholder", () => {
 				expect(findUnresolvedBackgroundPlaceholder(db, THREAD, "never")).toBeNull();
 			});
+		});
+	});
+
+	describe("listUnresolvedBackgroundToolPlaceholders (boot-time orphan reap)", () => {
+		const backgroundMeta = (executionId: string) =>
+			JSON.stringify({ background: true, background_tool: { execution_id: executionId } });
+
+		it("returns only this host's live unresolved background tool placeholders", () => {
+			seed(db, {
+				id: "ph1",
+				role: "tool_result",
+				tool_name: "call-1",
+				metadata: backgroundMeta("ex-1"),
+			});
+			seed(db, {
+				id: "other-host",
+				role: "tool_result",
+				tool_name: "call-2",
+				host_origin: "host-b",
+				metadata: backgroundMeta("ex-2"),
+			});
+			seed(db, {
+				id: "resolved",
+				role: "tool_result",
+				tool_name: "call-3",
+				metadata: JSON.stringify({ resolved: true }),
+			});
+			seed(db, {
+				id: "no-execution",
+				role: "tool_result",
+				tool_name: "call-4",
+				metadata: JSON.stringify({ background: true }),
+			});
+			seed(db, {
+				id: "deleted",
+				role: "tool_result",
+				tool_name: "call-5",
+				metadata: backgroundMeta("ex-5"),
+			});
+			softDelete(db, "messages", "deleted", SITE);
+
+			expect(listUnresolvedBackgroundToolPlaceholders(db, "host-a")).toEqual([
+				{ id: "ph1", thread_id: THREAD, call_id: "call-1", execution_id: "ex-1" },
+			]);
+		});
+
+		it("searches the partial background-placeholder index instead of scanning messages", () => {
+			// Capture the exact SQL the finder prepares so the plan check follows the
+			// real compiled query, bound-parameter shape included.
+			const captured: string[] = [];
+			const spy = new Proxy(db, {
+				get(target, prop) {
+					if (prop === "query") {
+						return (sqlText: string) => {
+							captured.push(sqlText);
+							return target.query(sqlText);
+						};
+					}
+					const value = Reflect.get(target, prop);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			listUnresolvedBackgroundToolPlaceholders(spy, "host-a");
+			expect(captured).toHaveLength(1);
+
+			const plan = db
+				.query(`EXPLAIN QUERY PLAN ${captured[0]}`)
+				.all("tool_result", 0, "host-a", 1) as Array<{ detail: string }>;
+			const details = plan.map((row) => row.detail);
+			expect(details).toContain(
+				"SEARCH messages USING INDEX idx_messages_background_placeholders (host_origin=?)",
+			);
+			expect(details.some((detail) => detail.startsWith("SCAN messages"))).toBe(false);
 		});
 	});
 });

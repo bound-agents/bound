@@ -101,6 +101,7 @@ describe("Database Schema", () => {
 		expect(indexNames).toContain("idx_messages_thread");
 		expect(indexNames).toContain("idx_messages_live_thread_created");
 		expect(indexNames).toContain("idx_messages_consistency");
+		expect(indexNames).toContain("idx_messages_background_placeholders");
 		expect(indexNames).toContain("idx_semantic_memory_consistency");
 		const consistencyPlan = db
 			.query(

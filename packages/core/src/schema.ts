@@ -1620,6 +1620,17 @@ export function applySchema(db: Database): void {
 		/* already exists */
 	}
 
+	// #384: boot-time background tool orphan reaping
+	// (listUnresolvedBackgroundToolPlaceholders) runs synchronously before the
+	// event loop serves MCP connects. Without this partial index it scans every
+	// live message row; created after the `metadata` ALTER so fresh and upgraded
+	// databases both have the column it references.
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_messages_background_placeholders
+		ON messages(host_origin, id)
+		WHERE deleted = 0 AND role = 'tool_result' AND json_extract(metadata, '$.background') = 1
+	`);
+
 	// Performance indexes for scheduler task queries (run every tick)
 	db.run(`
 		CREATE INDEX IF NOT EXISTS idx_tasks_pending_schedule

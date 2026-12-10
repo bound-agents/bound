@@ -67,6 +67,7 @@ import {
 	setBuiltinDocumentSource,
 } from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
+import { createMcpConnectRetry } from "./mcp-retry.js";
 import { createOAuthCallbackRelayWiring, createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
 import { timePhase, timeStep } from "./phase-timing.js";
@@ -384,6 +385,10 @@ async function bootNode(
 		const next = computeEffectiveMcpConfig();
 		if (JSON.stringify(next) !== JSON.stringify(currentMcpConfig)) {
 			await applyMcpConfigDiff(next);
+		} else {
+			// Failed servers are dropped from `currentMcpConfig`, so an empty diff
+			// means none are outstanding: stop retrying.
+			mcpConnectRetry.recordOutcome([]);
 		}
 		// A cluster OAuth grant authorized on another host replicates as a
 		// `credentials` write that leaves the merged config unchanged, so the diff
@@ -417,6 +422,10 @@ async function bootNode(
 				servers: currentMcpConfig.servers.filter((s) => !failedNames.has(s.name)),
 			};
 		}
+		// Nothing else re-triggers a reload after a transient connect failure
+		// (timeout, network error), so back off and retry until every server
+		// connects; a clean reload cancels the pending retry.
+		mcpConnectRetry.recordOutcome(reloadResult.failed);
 		await syncMcpEventServers?.();
 	};
 	const mcpReloadQueue = createSerializedReloadQueue(applyEffectiveMcpConfig, (error) => {
@@ -425,6 +434,13 @@ async function bootNode(
 		});
 	});
 	stack.defer(() => mcpReloadQueue.idle());
+	const mcpConnectRetry = createMcpConnectRetry({
+		request: () => {
+			void mcpReloadQueue.request();
+		},
+		logger: appContext.logger,
+	});
+	stack.defer(() => mcpConnectRetry.stop());
 
 	// Phase 4: Model router and inference setup
 	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await timePhase(
