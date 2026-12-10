@@ -35,6 +35,7 @@ import {
 import type { McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { reloadConfigs } from "../../../sighup.js";
 import { createAgentLoopFactory } from "../agent-factory.js";
 import { reconnectResolvedMcpServer, reloadMcpServers } from "../mcp.js";
 import { applySandboxNetworkPolicy, initSandbox } from "../sandbox.js";
@@ -438,40 +439,52 @@ describe("initSandbox network policy (#465)", () => {
 		await applySandboxNetworkPolicy(appContext, null);
 	});
 
-	it("rejects the unenforced HTTP policy keys at load and boots the guest jailed, across reload (#543)", async () => {
+	it("rejects the unenforced HTTP policy keys at load and fails closed across reloadConfigs (#543)", async () => {
 		const configDir = mkdtempSync(join(tmpdir(), "sandbox-network-543-"));
 		try {
 			const writeNetwork = (value: unknown) =>
 				writeFileSync(join(configDir, "network.json"), JSON.stringify(value));
-			const load = async (appContext: AppContext) => {
-				const loaded = await loadOptionalConfigs(configDir);
-				(appContext.optionalConfig as Record<string, unknown>).network = loaded.network;
-				return loaded.network;
-			};
 
+			// Boot: the startup loader rejects the key and the guest boots jailed.
 			writeNetwork({ allowedUrlPrefixes: ["https://api.example.com"] });
 			const appContext = makeAppContext(makeDb());
-			const rejected = await load(appContext);
+			const rejected = (await loadOptionalConfigs(configDir)).network;
 			expect(rejected?.ok).toBe(false);
 			if (rejected && !rejected.ok) {
 				expect(rejected.error.message).toContain("network.allowedUrlPrefixes is not supported");
 				expect(rejected.error.message).toContain("network.jail");
 			}
+			(appContext.optionalConfig as Record<string, unknown>).network = rejected;
 			const { sandbox } = await initSandbox(appContext, new Map(), [], new Set());
 			if (sandbox) executors.push(sandbox.executor);
 			expect(sandbox?.executor.network).toBe("deny");
 
+			const reload = () =>
+				reloadConfigs({
+					appContext,
+					configDir,
+					logger: appContext.logger,
+					onNetworkConfigChanged: () => applySandboxNetworkPolicy(appContext, sandbox),
+				});
+
 			// Reload onto the supported contract: jail off opens the network.
 			writeNetwork({ jail: false });
-			expect((await load(appContext))?.ok).toBe(true);
-			await applySandboxNetworkPolicy(appContext, sandbox);
+			await reload();
+			expect(appContext.optionalConfig.network?.ok).toBe(true);
 			expect(sandbox?.executor.network).toBe("allow");
 
-			// Reload back onto an unenforced key: fails closed again.
+			// Reload from jail off onto an unenforced key: the failed result replaces
+			// the previous jail-off value and the guest fails closed.
 			writeNetwork({ jail: false, transform: [{ url: "https://x/", headers: { A: "b" } }] });
-			expect((await load(appContext))?.ok).toBe(false);
-			await applySandboxNetworkPolicy(appContext, sandbox);
+			await reload();
+			expect(appContext.optionalConfig.network?.ok).toBe(false);
 			expect(sandbox?.executor.network).toBe("deny");
+
+			// Reload back onto a valid jail-off config: the network opens again.
+			writeNetwork({ jail: false });
+			await reload();
+			expect(appContext.optionalConfig.network?.ok).toBe(true);
+			expect(sandbox?.executor.network).toBe("allow");
 		} finally {
 			await cleanupTmpDir(configDir);
 		}

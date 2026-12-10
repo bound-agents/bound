@@ -31,8 +31,10 @@ interface SighupHandlerConfig {
 	/**
 	 * Callback invoked when network.json changes during a reload, after
 	 * appContext.optionalConfig.network holds the new value. The composition
-	 * root re-applies the bms_bash guest's network jail policy from it. A file
-	 * that fails to load keeps its previous value and does not fire this.
+	 * root re-applies the bms_bash guest's network jail policy from it. Unlike
+	 * every other section, a network section that fails validation replaces the
+	 * previous value with the failed result and fires this, so the guest fails
+	 * closed to a jail instead of keeping host network access.
 	 */
 	onNetworkConfigChanged?: () => Promise<void>;
 	/**
@@ -83,7 +85,8 @@ let reloadInProgress = false;
 
 /**
  * Reload all optional configs and update appContext in place.
- * Bad config files are non-fatal — errors are logged and previous values kept.
+ * Bad config files are non-fatal — errors are logged and previous values kept,
+ * except `network`, which stores the failed result so the guest fails closed.
  * KeyManager is reloaded only when keyring config actually changed.
  * Concurrent reloads are prevented by reloadInProgress flag (AC12.6).
  */
@@ -159,11 +162,19 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			if (!newResult) continue;
 
 			if (!newResult.ok) {
-				// Bad config: non-fatal, keep previous value (AC12.5)
 				errors.push(key);
 				logger.error(`Failed to reload ${key} config`, {
 					error: newResult.error,
 				});
+				if (key === "network") {
+					// Fail closed: keeping a previous jail-off value would leave the
+					// guest on host network after a reload onto a rejected section.
+					// Store the failed result so the network policy resolves to deny.
+					const previous = appContext.optionalConfig.network;
+					(appContext.optionalConfig as Record<string, typeof newResult>)[key] = newResult;
+					if (previous?.ok !== false) changes.push(key);
+				}
+				// Every other section: non-fatal, keep previous value (AC12.5)
 				continue;
 			}
 

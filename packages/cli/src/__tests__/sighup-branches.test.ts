@@ -177,6 +177,38 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 		expect(logger.getMessages("error")).toContain("Network config reload failed");
 	});
 
+	it("stores a failed network reload over a valid one and fires onNetworkConfigChanged (#543)", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const appContext: TestAppContext = {
+			logger,
+			optionalConfig: {
+				network: { ok: true, value: { jail: false } },
+			},
+		};
+		writeFileSync(join(tempDir, "network.json"), JSON.stringify({ allowedMethods: ["GET"] }));
+		let calls = 0;
+		const onNetworkConfigChanged = async () => {
+			calls++;
+		};
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			onNetworkConfigChanged,
+		});
+		expect(appContext.optionalConfig.network?.ok).toBe(false);
+		expect(calls).toBe(1);
+
+		// Still invalid: already failed closed, no second callback.
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			onNetworkConfigChanged,
+		});
+		expect(calls).toBe(1);
+	});
+
 	it("logs 'WS config reload failed' when onWsConfigChanged throws", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 		const appContext: TestAppContext = {

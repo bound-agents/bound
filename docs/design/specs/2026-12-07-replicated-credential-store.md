@@ -43,6 +43,7 @@ This RFC does not cover:
 - **End-to-end spoke-to-spoke encryption opaque to the hub.** The hub participates in the same operator trust domain and holds the cluster vault key ring so it can serve credentials, run proactive refreshes, and host connectors.
 - **Consensus-backed failover during hub outages.** In Bound's star topology, spokes observe peer liveness only through the hub; automatic ownership failover therefore runs only on the hub for dead spokes, never across spokes during a hub outage.
 - **Migrating host-local model provider backends** (`model_backends.json` API keys and AWS credentials). Model backends remain host-local (`2026-11-21-model-routing.md`), though the credential store reserves a `provider` scope for future opt-in adoption.
+- **Sandbox network header injection.** The `network` config section has no header transforms (`2026-03-20-base.md` R-S1), so it references no `credentials` entry.
 - **Re-keying `webhooks.secret`.** Webhook secret storage is out of scope for this RFC (§3.4).
 
 ### 1.5 Design Tenets
@@ -168,8 +169,6 @@ If the merge mutates the local ring, the host shall persist `<data_dir>/vault.ke
 ### 3.4 Optional / Deferred
 
 **R-CS25.** The system shall store each webhook's HMAC secret as the `credentials` row `webhook:<webhook id>:secret` (`kind = secret`, `scope_type = webhook`, `scope_id = <webhook id>`) and hold `""` in `webhooks.secret` once that row is sealed; sealing the row and clearing the column shall commit in one outbox transaction. A process without an active sealing key (including `boundctl`, which never opens `vault.key`) shall write a new or rotated secret to `webhooks.secret` in plaintext, and the daemon shall seal every live non-empty `webhooks.secret` into its credential row at startup and every `60000` ms thereafter while it holds an active sealing key. Signature verification shall use a non-empty `webhooks.secret` when present (it is newer than any sealed row by construction), else the decrypted credential, and shall reject the delivery with the uniform `404` when neither is readable. Deleting a webhook shall tombstone its credential row (R-CS12).
-
-**R-CS26.** The `network` config section carries no header transforms (`2026-03-20-base.md` R-S1), so no `credentials` entry is referenced from it.
 
 ### 3.5 Conflict Resolution and Sync Integration
 
