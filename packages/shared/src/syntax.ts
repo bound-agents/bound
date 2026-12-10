@@ -207,11 +207,12 @@ export function heredocTransformer(): ShikiTransformer {
 // The TextMate bash grammar tracks only ONE open heredoc at a time: a second
 // `<<` on the same line (`cat <<A; cat <<B`, `cmd 3<<A <<B`) leaves the second
 // body tokenized as code, and a delimiter glued to `;` (`<<A;`) never closes so
-// the rest of the command turns into heredoc body. We find the heredocs
-// ourselves, tokenize a copy with every opener and body blanked (so the grammar
+// the rest of the command turns into heredoc body. It also opens a heredoc on
+// the left shift in `$((1<<2))`. We find the heredocs and shifts ourselves,
+// tokenize a copy with every opener, shift and body blanked (so the grammar
 // only sees ordinary code), then style operators, delimiters and bodies from
-// the theme's own heredoc styles. Bodies are literal strings; unquoted bodies
-// keep `$var` / `${…}` / `$(…)` expansions highlighted.
+// the theme's own heredoc and operator styles. Bodies are literal strings;
+// unquoted bodies keep `$var` / `${…}` / `$(…)` expansions highlighted.
 // ---------------------------------------------------------------------------
 
 interface HeredocSpan {
@@ -232,12 +233,24 @@ interface HeredocSpan {
 
 type HeredocOpener = Omit<HeredocSpan, "openerLine" | "bodyStart" | "bodyEnd">;
 
+interface ScannedLine {
+	openers: HeredocOpener[];
+	/** Columns of `<<` that are arithmetic left shifts, not heredoc operators. */
+	shifts: number[];
+}
+
 const SHELL_WORD_BREAK = /[\s;&|<>()]/;
 const COMMENT_START_PREV = /[\s;&|()]/;
 
-/** Heredoc operators on one line, skipping quoted text, comments and `<<<`. */
-function scanHeredocOpeners(line: string): HeredocOpener[] {
+/**
+ * Heredoc operators and arithmetic shifts on one line, skipping quoted text,
+ * comments and `<<<`. `<<` inside `((…))` / `$((…))` is always a shift.
+ */
+function scanHeredocOpeners(line: string): ScannedLine {
 	const found: HeredocOpener[] = [];
+	const shifts: number[] = [];
+	/** Open parens: `arith` for `((`, `paren` for a lone `(`. */
+	const parens: ("arith" | "paren")[] = [];
 	let quote: "'" | '"' | null = null;
 	for (let i = 0; i < line.length; i++) {
 		const ch = line[i];
@@ -258,7 +271,28 @@ function scanHeredocOpeners(line: string): HeredocOpener[] {
 			continue;
 		}
 		if (ch === "#" && (i === 0 || COMMENT_START_PREV.test(line[i - 1]))) break;
+		if (ch === "(") {
+			if (line[i + 1] === "(") {
+				parens.push("arith");
+				i++;
+			} else parens.push("paren");
+			continue;
+		}
+		if (ch === ")") {
+			const top = parens.at(-1);
+			if (top === "paren") parens.pop();
+			else if (top === "arith" && line[i + 1] === ")") {
+				parens.pop();
+				i++;
+			}
+			continue;
+		}
 		if (ch !== "<" || line[i + 1] !== "<") continue;
+		if (parens.includes("arith")) {
+			shifts.push(i);
+			i++;
+			continue;
+		}
 		if (line[i + 2] === "<") {
 			// `<<<` here-string: a single word, not a heredoc.
 			i += 2;
@@ -295,25 +329,40 @@ function scanHeredocOpeners(line: string): HeredocOpener[] {
 			delimiter += c;
 			j++;
 		}
-		// Pure-digit words are almost always arithmetic shifts (`$((1<<2))`).
-		const isHeredoc = !unterminated && delimiter !== "" && (quoted || !/^\d+$/.test(delimiter));
-		if (isHeredoc) {
+		// Pure-digit words are almost always arithmetic shifts (`let x=1<<2`).
+		const isShift = !quoted && /^\d+$/.test(delimiter);
+		if (isShift) {
+			shifts.push(i);
+			i++;
+			continue;
+		}
+		if (!unterminated && delimiter !== "") {
 			found.push({ openerStart: i, operatorEnd, openerEnd: j, delimiter, stripTabs, quoted });
 		}
 		i = Math.max(i + 1, j - 1);
 	}
-	return found;
+	return { openers: found, shifts };
+}
+
+interface ShiftOperator {
+	line: number;
+	col: number;
 }
 
 /** Every heredoc in a command; bodies are consumed in opener order, like bash. */
-function findHeredocs(lines: readonly string[]): HeredocSpan[] {
+function findHeredocs(lines: readonly string[]): {
+	spans: HeredocSpan[];
+	shifts: ShiftOperator[];
+} {
 	const spans: HeredocSpan[] = [];
+	const shifts: ShiftOperator[] = [];
 	let i = 0;
 	while (i < lines.length) {
 		const openerLine = i;
-		const openers = scanHeredocOpeners(lines[i]);
+		const scanned = scanHeredocOpeners(lines[i]);
+		for (const col of scanned.shifts) shifts.push({ line: openerLine, col });
 		i++;
-		for (const opener of openers) {
+		for (const opener of scanned.openers) {
 			const bodyStart = i;
 			while (i < lines.length) {
 				const candidate = opener.stripTabs ? lines[i].replace(/^\t+/, "") : lines[i];
@@ -324,7 +373,7 @@ function findHeredocs(lines: readonly string[]): HeredocSpan[] {
 			if (i < lines.length) i++;
 		}
 	}
-	return spans;
+	return { spans, shifts };
 }
 
 type TokenStyle = Pick<ThemedToken, "color" | "bgColor" | "fontStyle" | "htmlStyle">;
@@ -340,10 +389,12 @@ interface HeredocStyles {
 	delimiter: TokenStyle;
 	body: TokenStyle;
 	variable: TokenStyle;
+	/** Arithmetic operator inside `((…))`, used for `<<` shifts. */
+	arithmetic: TokenStyle;
 }
 
 /** Read the theme's heredoc styles off a reference snippet the grammar handles. */
-const HEREDOC_STYLE_REFERENCE = `cat <<'X'\nb\nX\necho "$v"`;
+const HEREDOC_STYLE_REFERENCE = `cat <<'X'\nb\nX\necho "$v"\n(( a + 1 ))`;
 const heredocStyleCache = new Map<string, HeredocStyles>();
 
 function heredocStyles(tokenize: (code: string) => ThemedToken[][], themeKey: string) {
@@ -355,6 +406,7 @@ function heredocStyles(tokenize: (code: string) => ThemedToken[][], themeKey: st
 		delimiter: styleOf(ref[0]?.find((t) => t.content.includes("X"))),
 		body: styleOf(ref[1]?.[0]),
 		variable: styleOf(ref[3]?.find((t) => t.content === "$v")),
+		arithmetic: styleOf(ref[4]?.find((t) => t.content.trim() === "+")),
 	};
 	heredocStyleCache.set(themeKey, styles);
 	return styles;
@@ -420,14 +472,21 @@ function highlightBashTokens(
 	themeKey: string,
 ): ThemedToken[][] {
 	const lines = code.split(/\r?\n/);
-	const spans = findHeredocs(lines);
-	if (spans.length === 0) return tokenize(code);
+	const { spans, shifts } = findHeredocs(lines);
+	if (spans.length === 0 && shifts.length === 0) return tokenize(code);
 
 	const masked = [...lines];
 	const openerRanges = new Map<number, StyledRange[]>();
 	const bodyOf = new Map<number, HeredocSpan>();
 	const delimiterLines = new Set<number>();
 	const styles = heredocStyles(tokenize, themeKey);
+	for (const shift of shifts) {
+		const line = masked[shift.line];
+		masked[shift.line] = `${line.slice(0, shift.col)}  ${line.slice(shift.col + 2)}`;
+		const ranges = openerRanges.get(shift.line) ?? [];
+		ranges.push({ start: shift.col, end: shift.col + 2, style: styles.arithmetic });
+		openerRanges.set(shift.line, ranges);
+	}
 	for (const span of spans) {
 		const line = masked[span.openerLine];
 		masked[span.openerLine] =

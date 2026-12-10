@@ -173,6 +173,55 @@ describe("bash heredoc bodies highlight as strings", () => {
 	});
 });
 
+describe("arithmetic left shifts are operators, not heredoc openers (#570)", () => {
+	let operator: Style;
+	let plain: ThemedToken[][];
+	beforeAll(() => {
+		operator = first("(( a + 1 ))", "bash", 0, "+");
+		plain = highlightToTokens("echo next\nfor x in y; do :; done", "bash");
+	});
+
+	const colors = (row: readonly ThemedToken[]) => row.map((t) => [t.content, t.color]);
+
+	for (const cmd of [
+		"echo $((1<<2)) done",
+		"(( x << 3 )); echo hi",
+		"echo $(( a << b ))",
+		"y=$(( (x+1) <<= 2 ))",
+		"let 'x=1' && echo $((1<<2)) $((4<<1))",
+	]) {
+		test(JSON.stringify(cmd), () => {
+			const code = `${cmd}\necho next\nfor x in y; do :; done`;
+			const rows = highlightToTokens(code, "bash");
+			expect(rows.map(text)).toEqual(code.split("\n"));
+			const shifts = rows[0].filter((t) => t.content === "<<");
+			expect(shifts.length).toBe(cmd.split("<<").length - 1);
+			for (const tok of shifts) expect(tok.color).toBe(operator.color);
+			// Text after the shift on the same line keeps the grammar's code colours:
+			// the same as the line with the shift erased.
+			const erased = highlightToTokens(cmd.replaceAll("<<", "  "), "bash")[0];
+			const codeColors = (row: readonly ThemedToken[]) =>
+				row.filter((t) => t.content.trim() !== "" && t.content !== "<<").map((t) => t.color);
+			expect(codeColors(rows[0])).toEqual(codeColors(erased));
+			// Later lines keep normal bash highlighting.
+			expect(colors(rows[1])).toEqual(colors(plain[0]));
+			expect(colors(rows[2])).toEqual(colors(plain[1]));
+		});
+	}
+
+	test("a real heredoc inside $(…) still opens", () => {
+		const rows = highlightToTokens("x=$(cat <<EOF\n# for 12\nEOF\n)\necho next", "bash");
+		expectStringRow(rows[1]);
+		expect(colors(rows[4])).toEqual(colors(plain[0]));
+	});
+
+	test("HTML output (web UI) keeps the following line as code", async () => {
+		const html = await highlightToHtml("echo $((1<<2))\nfor x in y; do :; done", "bash");
+		expect(html).toContain(`<span style="color:${operator.color}">&#x3C;&#x3C;</span>`);
+		expect(html).toContain(`<span style="color:${style.keyword.color}">for</span>`);
+	});
+});
+
 describe("PowerShell here-strings highlight as strings", () => {
 	test("@' … '@ and @\" … \"@ bodies", () => {
 		const cmd = [
