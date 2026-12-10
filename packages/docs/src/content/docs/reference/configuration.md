@@ -17,7 +17,7 @@ replicates or belongs to a single request or thread.
 | Scope | Meaning | Entries on this page |
 | --- | --- | --- |
 | **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `psk.js` / `psk.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json`, `service.js` / `service.json` |
-| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name), [`routing.model_roles`](#routingmodel_roles), [`routing.default_effort` and `routing.model_efforts`](#routingdefault_effort-and-routingmodel_efforts), [`routing.default_fallback_models`](#routingdefault_fallback_models) |
+| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name), [`routing.model_roles`](#routingmodel_roles), [`routing.model_groups` and `routing.prompt_additions`](#routingmodel_groups-and-routingprompt_additions), [`routing.default_effort` and `routing.model_efforts`](#routingdefault_effort-and-routingmodel_efforts), [`routing.default_fallback_models`](#routingdefault_fallback_models) |
 | **Per-thread or client-local concept** | Selected or derived for a single thread, turn, or client. | Per-thread backend cache windows and per-call model effort |
 
 Unless a field description explicitly says otherwise, a file entry configures the host that
@@ -589,6 +589,24 @@ Names must be non-empty and must not contain `@` (reserved for `logical@RouteId`
 backend or advertised-entry id always beats an alias of the same name (see
 [Expanded ids and model hints](/bound/getting-started/model-providers/#expanded-ids-and-model-hints) for the full resolution
 order). Because the map is replicated, every host agrees on what each name means.
+
+### `routing.model_groups` and `routing.prompt_additions`
+
+Two replicated, cluster-wide rows attach reusable system prompt text to logical models. Edit both
+from **Settings › Models › Prompt additions** in the web UI.
+
+- **Model groups** name a set of logical models. Bound seeds one group per `models.dev` family
+  (`claude-opus`, `gpt`, …) plus one per family root (`claude` spans every Claude family), from the
+  families the cluster's hosts advertise. `routing.model_groups` stores operator edits: models added
+  to or removed from a seeded group, and custom groups with their own members.
+- **Prompt additions** in `routing.prompt_additions` each have a name, text, and the groups and
+  logical models they are attached to.
+
+On every turn, the prompt additions attached to the turn's logical model, directly or through any
+group that contains it, join the system prompt after the route's
+[`system_prompt_suffix`](#model_backendsjs--model_backendsjson). They are ordered by id, and an
+addition reachable by more than one path appears once. Edits take effect on the next turn on every
+host, with no restart.
 
 ### `routing.default_effort` and `routing.model_efforts`
 

@@ -27,6 +27,11 @@ export interface CachedTurnState {
 	 * cleared, triggers the cold path. Undefined when the session sent none.
 	 */
 	frozenSessionPrompt?: string;
+	/**
+	 * Composed model prompt additions (#568) baked into `systemPrompt`. A change
+	 * (an edit, attach/detach, or group membership shift) triggers the cold path.
+	 */
+	modelPromptAdditions?: string;
 	/** Hash of tool definitions — change triggers cold path */
 	toolFingerprint: string;
 	/**

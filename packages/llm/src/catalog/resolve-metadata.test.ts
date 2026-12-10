@@ -13,6 +13,26 @@ import { resolveModelMetadata } from "./resolve-metadata";
 const providerModelId = "claude-opus-4";
 
 describe("resolveModelMetadata", () => {
+	it("resolves family by layer precedence and omits it when no layer states one (#568)", () => {
+		const fromRegistry = resolveModelMetadata({
+			providerModelId,
+			config: {},
+			provider: {},
+			modelsDev: { family: "claude-opus" },
+		}).metadata;
+		expect(fromRegistry.family).toBe("claude-opus");
+		expect(fromRegistry.field_sources.family).toBe("models_dev");
+		const fromConfig = resolveModelMetadata({
+			providerModelId,
+			config: { family: "custom" },
+			provider: {},
+			modelsDev: { family: "claude-opus" },
+		}).metadata;
+		expect(fromConfig.family).toBe("custom");
+		const none = resolveModelMetadata({ providerModelId, config: {}, provider: {}, modelsDev: {} });
+		expect("family" in none.metadata).toBe(false);
+	});
+
 	it("keeps a published context tier even when there is no base rate", () => {
 		const tiers = [{ threshold: 100, input_per_m: 2 }];
 		const base = resolveModelMetadata({

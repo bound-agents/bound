@@ -10,6 +10,7 @@
 	import { onMount, tick } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ModelHealthDot from "../components/ModelHealthDot.svelte";
+	import ModelPromptAdditionsPanel from "../components/ModelPromptAdditionsPanel.svelte";
 	import OAuthProvidersPanel from "../components/OAuthProvidersPanel.svelte";
 	import Page from "../components/Page.svelte";
 	import RoutingRails from "../components/RoutingRails.svelte";
@@ -808,6 +809,10 @@
 			</section>
 		</div>
 
+		<div class="prompt-additions">
+			<ModelPromptAdditionsPanel models={sorted} selectedModel={selected} />
+		</div>
+
 		<div class="cluster-footer">
 			{#if defaults}
 				<section class="cluster-fallback" aria-label="Cluster fallback list">
@@ -1149,6 +1154,11 @@
 		grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
 		gap: 20px 32px;
 		align-items: start;
+		margin-top: 24px;
+		padding-top: 16px;
+		border-top: 1px solid var(--rule-soft);
+	}
+	.prompt-additions {
 		margin-top: 24px;
 		padding-top: 16px;
 		border-top: 1px solid var(--rule-soft);

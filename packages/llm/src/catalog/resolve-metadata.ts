@@ -108,6 +108,12 @@ export interface ModelMetadata {
 	 * provider model id verbatim (version dots intact). Never a grouping key or RouteId.
 	 */
 	display_name: string;
+	/**
+	 * Model family (`claude-opus`, `gpt`, `gemini-flash`, …), from the highest
+	 * layer that states one — in practice `models.dev`'s `family`. Seeds the
+	 * cluster's default model groups (#568). Absent when no layer publishes it.
+	 */
+	family?: string;
 	capabilities: ResolvedCapabilities;
 	max_output_tokens?: number;
 	pricing?: ResolvedPricing;
@@ -126,6 +132,8 @@ export interface MetadataLayer {
 	vendor?: string | null;
 	/** Provider-published or registry display name for this layer, when it supplies one. */
 	display_name?: string;
+	/** Model family this layer asserts (`models.dev` `family`). */
+	family?: string;
 	capabilities?: ResolvedCapabilities;
 	max_output_tokens?: number;
 	pricing?: ResolvedPricing;
@@ -271,11 +279,21 @@ export function resolveModelMetadata(args: ResolveMetadataArgs): ResolveMetadata
 		}
 	}
 
+	let family: string | undefined;
+	for (const [layer, source] of layers) {
+		if (layer.family !== undefined && layer.family.length > 0) {
+			family = layer.family;
+			field_sources.family = source;
+			break;
+		}
+	}
+
 	const metadata: ModelMetadata = {
 		provider_model_id: args.providerModelId,
 		logical_model,
 		vendor,
 		display_name,
+		...(family !== undefined ? { family } : {}),
 		capabilities,
 		max_output_tokens,
 		pricing: Object.keys(pricing).length > 0 ? pricing : undefined,

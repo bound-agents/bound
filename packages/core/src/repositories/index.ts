@@ -39,6 +39,7 @@ export * from "./mcp-server-toggles";
 export * from "./mcp-tool-toggles";
 export * from "./memory-edges";
 export * from "./messages";
+export * from "./model-prompt-additions";
 export * from "./model-routing";
 export * from "./queries/attached-session-hosts";
 export * from "./queries/connector-bindings-with-task";

@@ -3,10 +3,11 @@ import {
 	findLatestLiveMessageCreatedAtByThread,
 	listLiveMessageDeltaByThreadSince,
 	resolveEffectiveModelHint,
+	resolveModelPromptAdditionText,
 } from "@bound/core";
 import type { ContentBlock } from "@bound/llm";
 import type { ContextDebugInfo, ContextSection } from "@bound/shared";
-import { countContentTokens, formatError } from "@bound/shared";
+import { composeModelSystemPromptSuffix, countContentTokens, formatError } from "@bound/shared";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 
 import {
@@ -336,9 +337,17 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// Session-frozen prompt bytes ride the cached systemPrompt; any change
 		// (including appearing or being cleared) must force a cold rebuild.
 		const currentFrozenSessionPrompt = this.config.frozenSessionPrompt || undefined;
+		// #568: reusable prompt additions attached to this logical model (directly or
+		// via a model group) ride the cached systemPrompt like the per-route
+		// suffix; an edit anywhere in the cluster must force a cold rebuild.
+		const currentModelPromptAdditions = resolveModelPromptAdditionText(
+			this.ctx.db,
+			this.logicalModelOf(resolution),
+		);
 		const frozenSessionPromptMatches =
 			cachedForWarm === undefined ||
-			(cachedForWarm.frozenSessionPrompt || undefined) === currentFrozenSessionPrompt;
+			((cachedForWarm.frozenSessionPrompt || undefined) === currentFrozenSessionPrompt &&
+				(cachedForWarm.modelPromptAdditions || undefined) === currentModelPromptAdditions);
 		const cacheProjectionMatches =
 			cachedForWarm !== undefined &&
 			(cachedForWarm.modelId === undefined || cachedForWarm.modelId === resolvedModelForDebug) &&
@@ -624,10 +633,12 @@ export class MainAgentLoop extends BoundAgentLoop {
 					truncationTargetTokens,
 					recentHardCeilingDeflator,
 					noHistory: this.config.noHistory,
-					systemPromptSuffix:
+					systemPromptSuffix: composeModelSystemPromptSuffix(
 						this.lastModelResolution?.kind === "local"
 							? this.lastModelResolution.systemPromptSuffix
 							: undefined,
+						currentModelPromptAdditions,
+					),
 					systemPromptAddition: this.config.systemPromptAddition,
 					frozenSessionPrompt: currentFrozenSessionPrompt,
 					platformInstructions: this.config.platformInstructions,
@@ -667,6 +678,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			lastMessageCreatedAt: lastRow?.created_at ?? new Date().toISOString(),
 			toolFingerprint: currentFingerprint,
 			frozenSessionPrompt: currentFrozenSessionPrompt,
+			modelPromptAdditions: currentModelPromptAdditions,
 			agentName: currentAgentName,
 			modelId: resolvedModelForDebug,
 			vision: currentVision,

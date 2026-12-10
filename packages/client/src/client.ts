@@ -70,6 +70,7 @@ import type {
 	OAuthLoginStart,
 	OAuthLoginStartOptions,
 	OAuthProvidersResponse,
+	PromptAdditionsResponse,
 	RedactMessageResult,
 	RedactThreadResult,
 	RoutingModelsResponse,
@@ -1224,6 +1225,60 @@ export class BoundClient {
 
 	async getClusterDefaults(): Promise<ClusterDefaultsResponse> {
 		return this.fetchJson("/api/routing/cluster-defaults");
+	}
+
+	// --- Model groups and prompt additions (#568) ---
+
+	async getPromptAdditions(): Promise<PromptAdditionsResponse> {
+		return this.fetchJson("/api/routing/prompt-additions");
+	}
+
+	async saveModelGroup(
+		id: string,
+		group: { label?: string; members: string[]; excluded?: string[] },
+	): Promise<{ ok: true }> {
+		return this.fetchJson(`/api/routing/model-groups/${encodeURIComponent(id)}`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(group),
+		});
+	}
+
+	async deleteModelGroup(id: string): Promise<{ ok: true }> {
+		return this.fetchJson(`/api/routing/model-groups/${encodeURIComponent(id)}`, {
+			method: "DELETE",
+		});
+	}
+
+	async savePromptAddition(
+		id: string,
+		addition: { name: string; text: string; groups: string[]; models: string[] },
+	): Promise<{ ok: true }> {
+		return this.fetchJson(`/api/routing/prompt-additions/${encodeURIComponent(id)}`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(addition),
+		});
+	}
+
+	async deletePromptAddition(id: string): Promise<{ ok: true }> {
+		return this.fetchJson(`/api/routing/prompt-additions/${encodeURIComponent(id)}`, {
+			method: "DELETE",
+		});
+	}
+
+	/** Attach (or detach) a prompt addition to exactly one group or logical model. */
+	async setPromptAdditionAttachment(
+		id: string,
+		target: { group: string } | { model: string },
+		attached: boolean,
+	): Promise<{ ok: true }> {
+		const op = attached ? "attach" : "detach";
+		return this.fetchJson(`/api/routing/prompt-additions/${encodeURIComponent(id)}/${op}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(target),
+		});
 	}
 
 	// --- OAuth provider login (#329) ---

@@ -353,6 +353,12 @@ export interface HostModelEntry {
 	 * the internal `logical_model` grouping key as a model name.
 	 */
 	display_name?: string;
+	/**
+	 * `models.dev` family this route's model belongs to (`claude-opus`, `gpt`, …).
+	 * Seeds the default model groups prompt additions attach to (#568). Absent
+	 * when the registry publishes none or on older advertisements.
+	 */
+	family?: string;
 	/** Raw upstream / auto-registered provider model id. */
 	provider_model_id?: string;
 	/** Per-response output-token ceiling advertised by the serving backend. */

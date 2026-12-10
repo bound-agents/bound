@@ -35,7 +35,10 @@ import {
 	findModelRoutingRule,
 	findModelRoutingRuleIncludingDeleted,
 	findRouteDrainIncludingDeleted,
+	getEffectiveModelGroups,
 	getSiteId,
+	getStoredModelGroups,
+	getStoredPromptAdditions,
 	insertRow,
 	isHostFresh,
 	listHostSiteIdNameAndModels,
@@ -43,6 +46,8 @@ import {
 	listModelAliases,
 	listModelRoutingRules,
 	listRouteDrains,
+	saveStoredModelGroups,
+	saveStoredPromptAdditions,
 	softDelete,
 	updateRow,
 } from "@bound/core";
@@ -52,7 +57,9 @@ import {
 	isValidModelRoleName,
 	type Logger,
 	type ModelFallbackPolicy,
+	modelGroupIdSchema,
 	parseClusterEffortConfig,
+	promptAdditionSchema,
 	REASONING_EFFORT_LEVELS,
 	ROUTING_DEFAULT_EFFORT_KEY,
 	ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
@@ -61,6 +68,7 @@ import {
 	type RouteHealthSnapshot,
 } from "@bound/shared";
 import { Hono } from "hono";
+import { z } from "zod";
 import {
 	collectSupply,
 	disambiguateDisplayNames,
@@ -68,6 +76,24 @@ import {
 	type RouteSupply,
 	resolveModelDisplayName,
 } from "../lib/model-supply";
+
+/** PUT /model-groups/:id body (#568). `excluded` only applies to family-seeded groups. */
+const modelGroupBodySchema = z
+	.object({
+		label: z.string().max(120).optional(),
+		members: z.array(z.string().min(1).max(256)).max(1000).default([]),
+		excluded: z.array(z.string().min(1).max(256)).max(1000).default([]),
+	})
+	.strict();
+
+/** POST /prompt-additions/:id/{attach,detach} body: exactly one target. */
+const attachmentBodySchema = z
+	.object({
+		group: modelGroupIdSchema.optional(),
+		model: z.string().min(1).max(256).optional(),
+	})
+	.strict()
+	.refine((b) => (b.group === undefined) !== (b.model === undefined));
 
 /**
  * A dormant `route_order` entry whose RouteId is advertised nowhere. The UI
@@ -992,7 +1018,182 @@ export function createRoutingRoutes(
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json({ error: "Failed to read cluster defaults", details: message }, 500);
 			}
+		})
+
+		// GET /prompt-additions — model groups (family-seeded + custom) and the
+		// reusable prompt additions attached to groups or logical models (#568).
+		.get("/prompt-additions", (c) => {
+			try {
+				return c.json(readPromptAdditionState());
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to read prompt additions", details: message }, 500);
+			}
+		})
+
+		// PUT /model-groups/:id — create a custom group or edit a seeded one.
+		.put("/model-groups/:id", async (c) => {
+			const id = modelGroupIdSchema.safeParse(c.req.param("id"));
+			if (!id.success) return c.json({ error: "Invalid group id" }, 400);
+			let body: unknown;
+			try {
+				body = await c.req.json();
+			} catch {
+				return c.json({ error: "Invalid JSON body" }, 400);
+			}
+			const parsed = modelGroupBodySchema.safeParse(body);
+			if (!parsed.success) {
+				return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid group" }, 400);
+			}
+			try {
+				const stored = getStoredModelGroups(db);
+				const seeded = getEffectiveModelGroups(db).some((g) => g.id === id.data && g.seeded);
+				const members = [...new Set(parsed.data.members)].sort();
+				const excluded = seeded ? [...new Set(parsed.data.excluded)].sort() : [];
+				const label = parsed.data.label?.trim() || undefined;
+				if (seeded && members.length === 0 && excluded.length === 0 && !label) {
+					// No edits left on a seeded group: drop the override row entry.
+					delete stored[id.data];
+				} else {
+					stored[id.data] = { ...(label ? { label } : {}), members, excluded };
+				}
+				saveStoredModelGroups(db, stored, resolveSiteId());
+				return c.json({ ok: true });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to save model group", details: message }, 500);
+			}
+		})
+
+		// DELETE /model-groups/:id — delete a custom group (detaching it from every
+		// addition) or reset a seeded group to its family membership.
+		.delete("/model-groups/:id", (c) => {
+			const id = c.req.param("id");
+			try {
+				const stored = getStoredModelGroups(db);
+				const seeded = getEffectiveModelGroups(db).some((g) => g.id === id && g.seeded);
+				if (stored[id]) {
+					delete stored[id];
+					saveStoredModelGroups(db, stored, resolveSiteId());
+				}
+				if (!seeded) {
+					const additions = getStoredPromptAdditions(db);
+					let changed = false;
+					for (const a of Object.values(additions)) {
+						if (!a.groups.includes(id)) continue;
+						a.groups = a.groups.filter((g) => g !== id);
+						changed = true;
+					}
+					if (changed) saveStoredPromptAdditions(db, additions, resolveSiteId());
+				}
+				return c.json({ ok: true });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to delete model group", details: message }, 500);
+			}
+		})
+
+		// PUT /prompt-additions/:id — create or replace a named prompt addition.
+		.put("/prompt-additions/:id", async (c) => {
+			const id = modelGroupIdSchema.safeParse(c.req.param("id"));
+			if (!id.success) return c.json({ error: "Invalid prompt addition id" }, 400);
+			let body: unknown;
+			try {
+				body = await c.req.json();
+			} catch {
+				return c.json({ error: "Invalid JSON body" }, 400);
+			}
+			const parsed = promptAdditionSchema.safeParse(body);
+			if (!parsed.success) {
+				return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid prompt addition" }, 400);
+			}
+			const knownGroups = new Set(getEffectiveModelGroups(db).map((g) => g.id));
+			const unknownGroup = parsed.data.groups.find((g) => !knownGroups.has(g));
+			if (unknownGroup !== undefined) {
+				return c.json({ error: `Unknown model group "${unknownGroup}"` }, 422);
+			}
+			try {
+				const additions = getStoredPromptAdditions(db);
+				additions[id.data] = {
+					name: parsed.data.name,
+					text: parsed.data.text,
+					groups: [...new Set(parsed.data.groups)].sort(),
+					models: [...new Set(parsed.data.models)].sort(),
+				};
+				saveStoredPromptAdditions(db, additions, resolveSiteId());
+				return c.json({ ok: true });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to save prompt addition", details: message }, 500);
+			}
+		})
+
+		// DELETE /prompt-additions/:id — remove a prompt addition everywhere.
+		.delete("/prompt-additions/:id", (c) => {
+			const id = c.req.param("id");
+			try {
+				const additions = getStoredPromptAdditions(db);
+				if (additions[id]) {
+					delete additions[id];
+					saveStoredPromptAdditions(db, additions, resolveSiteId());
+				}
+				return c.json({ ok: true });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to delete prompt addition", details: message }, 500);
+			}
+		})
+
+		// POST /prompt-additions/:id/attach and /detach — one-click (de)attachment
+		// of an addition to one group or one logical model.
+		.post("/prompt-additions/:id/:op{attach|detach}", async (c) => {
+			const id = c.req.param("id");
+			const attach = c.req.param("op") === "attach";
+			let body: unknown;
+			try {
+				body = await c.req.json();
+			} catch {
+				return c.json({ error: "Invalid JSON body" }, 400);
+			}
+			const parsed = attachmentBodySchema.safeParse(body);
+			if (!parsed.success) {
+				return c.json({ error: "Body must name exactly one of group or model" }, 400);
+			}
+			const additions = getStoredPromptAdditions(db);
+			const addition = additions[id];
+			if (!addition) return c.json({ error: `Unknown prompt addition "${id}"` }, 404);
+			const { group, model } = parsed.data;
+			if (group !== undefined && attach) {
+				if (!getEffectiveModelGroups(db).some((g) => g.id === group)) {
+					return c.json({ error: `Unknown model group "${group}"` }, 422);
+				}
+			}
+			const toggle = (list: string[], value: string): string[] => {
+				const set = new Set(list);
+				if (attach) set.add(value);
+				else set.delete(value);
+				return [...set].sort();
+			};
+			if (group !== undefined) addition.groups = toggle(addition.groups, group);
+			if (model !== undefined) addition.models = toggle(addition.models, model);
+			try {
+				saveStoredPromptAdditions(db, additions, resolveSiteId());
+				return c.json({ ok: true });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "Unknown error";
+				return c.json({ error: "Failed to update attachment", details: message }, 500);
+			}
 		});
+
+	function readPromptAdditionState() {
+		const additions = getStoredPromptAdditions(db);
+		return {
+			groups: getEffectiveModelGroups(db),
+			additions: Object.keys(additions)
+				.sort()
+				.map((id) => ({ id, ...(additions[id] as NonNullable<(typeof additions)[string]>) })),
+		};
+	}
 
 	return app;
 }

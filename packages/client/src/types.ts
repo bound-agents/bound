@@ -300,6 +300,32 @@ export interface ClusterDefaultsResponse {
 	model_efforts: Record<string, string>;
 }
 
+/** One model group (`GET /api/routing/prompt-additions`, #568). */
+export interface ModelGroupInfo {
+	id: string;
+	label: string;
+	/** Seeded from `models.dev` family metadata. */
+	seeded: boolean;
+	members: string[];
+	seed_members: string[];
+	added: string[];
+	excluded: string[];
+}
+
+/** A reusable system prompt addition and its attachments (#568). */
+export interface PromptAdditionInfo {
+	id: string;
+	name: string;
+	text: string;
+	groups: string[];
+	models: string[];
+}
+
+export interface PromptAdditionsResponse {
+	groups: ModelGroupInfo[];
+	additions: PromptAdditionInfo[];
+}
+
 /** Stale/dangling routing reference report (`GET /api/routing/references`). */
 export interface ModelReferenceReportInfo {
 	staleRouteOrderEntries: Array<{ logicalModel: string; routeId: string }>;

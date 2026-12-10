@@ -130,7 +130,8 @@ function parseReasoningOptions(
  *     cost?: { input?, output?, cache_read?, cache_write? },
  *     modalities?: { input?: string[] },
  *     reasoning?: boolean,
- *     reasoning_options?: ({type:"toggle"} | {type:"effort", values:string[]} | {type:"budget_tokens", …})[] }
+ *     reasoning_options?: ({type:"toggle"} | {type:"effort", values:string[]} | {type:"budget_tokens", …})[],
+ *     family?: string }
  */
 function parseModelEntry(entry: unknown, modelId?: string): MetadataLayer | undefined {
 	if (!isRecord(entry)) return undefined;
@@ -206,6 +207,12 @@ function parseModelEntry(entry: unknown, modelId?: string): MetadataLayer | unde
 		!(modelId !== undefined && entry.name === modelId && !entry.name.includes(" "))
 	) {
 		layer.display_name = entry.name;
+	}
+
+	// `family` groups related models (`claude-opus`, `gpt`); it seeds the
+	// cluster's default model groups for prompt additions (#568).
+	if (typeof entry.family === "string" && entry.family.trim().length > 0) {
+		layer.family = entry.family.trim();
 	}
 
 	// A row with zero usable fields contributes nothing — drop it.

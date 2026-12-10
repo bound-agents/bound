@@ -332,6 +332,8 @@ export function advertiseLocalModels(
 			// User-facing display name resolved by the catalog (spec §2.1); absent
 			// pre-resolution so a reader never shows the grouping key as a name.
 			display_name: resolved?.metadata.display_name,
+			// models.dev family seeds the cluster's default model groups (#568).
+			family: resolved?.metadata.family,
 			provider_model_id: rawBackend?.model,
 			max_output_tokens: modelRouter.getMaxOutputTokens(b.id),
 			cache_ttl: modelRouter.getCacheTtl(b.id),

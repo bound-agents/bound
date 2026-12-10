@@ -71,6 +71,17 @@ describe("indexModelsDevSnapshot / lookupModelsDev", () => {
 		expect(layer?.capabilities?.extended_thinking).toBe(true);
 	});
 
+	it("parses the models.dev family into the layer (#568)", () => {
+		const index = indexModelsDevSnapshot({
+			anthropic: {
+				models: { "claude-opus-4": { limit: { context: 200000 }, family: " claude-opus " } },
+			},
+			openai: { models: { "gpt-6": { limit: { context: 400000 }, family: "" } } },
+		});
+		expect(lookupModelsDev(index, "anthropic", "claude-opus-4")?.family).toBe("claude-opus");
+		expect(lookupModelsDev(index, "openai", "gpt-6")?.family).toBeUndefined();
+	});
+
 	it("parses reasoning_options into structured reasoning metadata (effort + toggle)", () => {
 		// Real models.dev shape: `reasoning: true` plus a `reasoning_options`
 		// array that may carry a `toggle` entry and/or an `effort` entry with a
