@@ -466,6 +466,64 @@ describe("persisted Yard message reconstruction", () => {
 		expect(buildYardTimeline(tree).reconstructed).toBe(true);
 	});
 
+	function legacyRun(result: { content: string; exit_code?: number | null }) {
+		return [
+			{
+				role: "tool_call",
+				content: JSON.stringify([
+					{
+						type: "tool_use",
+						id: "legacy-failed",
+						name: "yard",
+						input: { program: 'function* main() { yield tool("read", {}); }' },
+					},
+				]),
+				created_at: "2026-08-24T20:01:00.000Z",
+			},
+			{
+				role: "tool_result",
+				tool_name: "legacy-failed",
+				created_at: "2026-08-24T20:01:00.003Z",
+				metadata: JSON.stringify({ aux_threads: [] }),
+				...result,
+			},
+		];
+	}
+
+	it("marks a legacy run failed from its error content (#564)", async () => {
+		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
+		const [tree] = reconstructCompletedYardExecutions(
+			legacyRun({ content: "Error: yard deadline exceeded", exit_code: 1 }),
+		);
+		if (!tree) throw new Error("missing tree");
+		expect(tree.phase).toBe("failed");
+		expect(tree.summary).toBe("yard deadline exceeded");
+		const root = tree.nodes.find((n) => n.node.kind === "run" && n.parentId === null);
+		expect(root?.phase).toBe("failed");
+		expect(root?.summary).toBe("yard deadline exceeded");
+		// Which effect failed is unrecorded, so the rest stay settled, not failed.
+		expect(tree.nodes.filter((n) => n !== root).every((n) => n.phase === "settled")).toBe(true);
+	});
+
+	it("marks a legacy run failed from a non-zero exit_code alone (#564)", async () => {
+		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
+		const [tree] = reconstructCompletedYardExecutions(
+			legacyRun({ content: "guest threw: boom", exit_code: 1 }),
+		);
+		expect(tree?.phase).toBe("failed");
+		expect(tree?.summary).toBe("guest threw: boom");
+	});
+
+	it("keeps a legacy run completed when its result is not an error", async () => {
+		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
+		const [tree] = reconstructCompletedYardExecutions(
+			legacyRun({ content: JSON.stringify({ result: "Error: in data" }), exit_code: 0 }),
+		);
+		expect(tree?.phase).toBe("completed");
+		expect(tree?.summary).toBeUndefined();
+		expect(tree?.nodes.every((n) => n.phase === "settled")).toBe(true);
+	});
+
 	it("reconstructs a multi-node topology from a historical Yard program without an execution payload", async () => {
 		const { reconstructCompletedYardExecutions } = await import("../yard-execution");
 		const completed = reconstructCompletedYardExecutions([

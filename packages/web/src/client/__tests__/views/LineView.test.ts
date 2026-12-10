@@ -1015,6 +1015,59 @@ describe("LineView — inline rename", () => {
 	});
 });
 
+describe("LineView — live title updates (#540, #566)", () => {
+	const threadId = "thread-abc-1234567890";
+
+	/** Deliver a server frame to every open FakeWebSocket. */
+	function receive(frame: unknown): void {
+		const ctor = requireDom().window.WebSocket as unknown as {
+			instances: Array<{ readyState: number; receive: (f: unknown) => void }>;
+		};
+		for (const ws of ctor.instances) {
+			if (ws.readyState === 1) ws.receive(frame);
+		}
+	}
+
+	it("updates the rendered header when a thread:updated frame lands", async () => {
+		const { target } = await mountView({
+			thread: thread({ title: null }),
+			messages: [{ id: "m1", role: "user", content: "hello" }],
+		});
+		expect(target.querySelector("h1.title")?.textContent).toBe("Conversation");
+		receive({ type: "thread:updated", thread_id: threadId, title: "Generated title" });
+		await requireDom().settle();
+		expect(target.querySelector("h1.title")?.textContent).toBe("Generated title");
+		expect(target.querySelector(".rename-button")?.getAttribute("aria-label")).toBe(
+			"Rename Generated title",
+		);
+	});
+
+	it("ignores a thread:updated frame for another thread", async () => {
+		const { target } = await mountView({ thread: thread({ title: "Planning" }) });
+		receive({ type: "thread:updated", thread_id: "thread-other", title: "Elsewhere" });
+		await requireDom().settle();
+		expect(target.querySelector("h1.title")?.textContent).toBe("Planning");
+	});
+
+	it("does not overwrite an active inline title edit", async () => {
+		const { target } = await mountView({ thread: thread({ title: "Planning" }) });
+		const dom = requireDom();
+		await dom.fire(target.querySelector(".rename-button") as Element, "click");
+		const input = target.querySelector("input.title-input") as HTMLInputElement;
+		await dom.type(input, "My draft");
+		receive({ type: "thread:updated", thread_id: threadId, title: "Synced title" });
+		await dom.settle();
+		// The edit stays open with the operator's draft intact.
+		const still = target.querySelector("input.title-input") as HTMLInputElement | null;
+		expect(still).not.toBeNull();
+		expect(still?.value).toBe("My draft");
+		// Cancelling reveals the live title that landed underneath the edit.
+		await dom.fire(still as Element, "keydown", { key: "Escape" });
+		expect(dom.requests.filter((r) => r.method === "PATCH")).toEqual([]);
+		expect(target.querySelector("h1.title")?.textContent).toBe("Synced title");
+	});
+});
+
 describe("LineView — server error frames (#402)", () => {
 	function receive(d: ReturnType<typeof installDom>, frame: unknown): void {
 		const ctor = d.window.WebSocket as unknown as {

@@ -286,6 +286,8 @@ export interface YardMessageLike {
 	created_at?: string;
 	/** tool_result metadata (JSON string or object); carries `yard_execution` (#539). */
 	metadata?: string | Record<string, unknown> | null;
+	/** tool_result exit status; non-zero marks a failed legacy run (#564). */
+	exit_code?: number | null;
 }
 
 type ToolUse = { id?: unknown; name?: unknown; input?: unknown };
@@ -762,6 +764,19 @@ function usageElapsedMs(result: YardResult | undefined): number | undefined {
 }
 
 /**
+ * Failure message for a legacy (pre-#539) Yard tool_result, or `null` when the
+ * run succeeded. A failed root run persisted `Error: …` content; the row's
+ * non-zero `exit_code` is the same signal when the dispatcher recorded one.
+ */
+function legacyFailureMessage(message: YardMessageLike): string | null {
+	const content = message.content.trimStart();
+	const exitFailed = typeof message.exit_code === "number" && message.exit_code !== 0;
+	if (!content.startsWith("Error:") && !exitFailed) return null;
+	const text = content.replace(/^Error:\s*/, "").trim();
+	return (text.length > 0 ? text : "Yard run failed").slice(0, 500);
+}
+
+/**
  * Rebuilds completed runs from durable rows. The persisted runtime snapshot on
  * the tool_result's metadata (#539) is authoritative; rows written before it
  * existed fall back to static program topology, timed by `usage.elapsed_ms`.
@@ -819,20 +834,27 @@ export function reconstructCompletedYardExecutions(
 				elapsedMs !== undefined && Number.isFinite(finishedMs)
 					? new Date(finishedMs - elapsedMs).toISOString()
 					: message.created_at;
+			// Without a snapshot, the error content and exit status are the only
+			// record that the run failed (#564); which effect failed stays unknown.
+			const failure = legacyFailureMessage(resultMessage);
 			completed.push({
 				traceId,
 				runId: traceId,
-				phase: "completed",
+				phase: failure === null ? "completed" : "failed",
 				programPreview,
 				resultPreview,
+				...(failure !== null && { summary: failure }),
 				toolCallId: block.id,
 				startedAt,
 				finishedAt: resultMessage.created_at,
-				nodes: extractYardProgramTopology(programPreview, traceId).map((node) => ({
-					...node,
+				nodes: extractYardProgramTopology(programPreview, traceId).map((node) => {
+					const isRoot = node.node.kind === "run" && node.parentId === null;
+					if (failure !== null && isRoot) {
+						return { ...node, phase: "failed" as const, summary: failure };
+					}
 					// A durable result proves the run settled, not which effects succeeded.
-					phase: "settled",
-				})),
+					return { ...node, phase: "settled" as const };
+				}),
 			});
 		}
 	}
