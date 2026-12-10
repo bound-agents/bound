@@ -37,6 +37,7 @@ import { dirname, join, resolve } from "node:path";
 import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
+import { readServiceEnvFile } from "./env-file.js";
 import { bunCommandRunner, type CommandResult } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
 import { resolveServicePaths, type ServicePaths } from "./paths.js";
@@ -103,7 +104,11 @@ export interface ServiceUpgradeDeps {
 	io: CliIO;
 	fetch: (url: string, init?: RequestInit) => Promise<Response>;
 	/** Runs the staged binary's `service preflight`; `cwd` is a scratch dir that catches its logs. */
-	runPreflight: (argv: string[], cwd: string) => Promise<CommandResult>;
+	runPreflight: (
+		argv: string[],
+		cwd: string,
+		env?: Record<string, string>,
+	) => Promise<CommandResult>;
 	/** Restarts the supervised daemon and waits up to `timeoutMs` for the respawn; returns an exit code. */
 	restart: (paths: ServicePaths, timeoutMs: number) => Promise<number>;
 	/** Default restart wait for `configDir`: its drain timeout plus a respawn margin. */
@@ -155,9 +160,20 @@ function sha256Hex(bytes: Uint8Array): string {
 }
 
 /** Runs `argv` in `cwd` and collects its output; a spawn failure is exit 127. */
-export async function spawnPreflight(argv: string[], cwd: string): Promise<CommandResult> {
+export async function spawnPreflight(
+	argv: string[],
+	cwd: string,
+	env?: Record<string, string>,
+): Promise<CommandResult> {
 	try {
-		const proc = Bun.spawn({ cmd: argv, cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+		const proc = Bun.spawn({
+			cmd: argv,
+			cwd,
+			...(env ? { env } : {}),
+			stdout: "pipe",
+			stderr: "pipe",
+			stdin: "ignore",
+		});
 		const [stdout, stderr, code] = await Promise.all([
 			new Response(proc.stdout).text(),
 			new Response(proc.stderr).text(),
@@ -504,6 +520,13 @@ export async function preflight(
 			const snapshot = snapshotDatabase(liveDb, scratchDb);
 			if (!snapshot.ok) return snapshot;
 		}
+		const serviceEnv = readServiceEnvFile(paths.envFile);
+		if (!serviceEnv.ok) return err(serviceEnv.error);
+		const env: Record<string, string> = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			if (value !== undefined) env[key] = value;
+		}
+		for (const [key, value] of serviceEnv.value) env[key] = value;
 		const argv = [
 			stagedBinary,
 			"service",
@@ -513,7 +536,7 @@ export async function preflight(
 			"--db-path",
 			scratchDb,
 		];
-		const result = await deps.runPreflight(argv, scratchDir);
+		const result = await deps.runPreflight(argv, scratchDir, env);
 		if (result.code !== 0) {
 			const detail = (result.stderr.trim() || result.stdout.trim())
 				.split("\n")

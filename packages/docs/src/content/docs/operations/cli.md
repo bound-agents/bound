@@ -170,7 +170,7 @@ bound service preflight [--config-dir DIR] --db-path FILE
 | `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux and Windows). |
 | `restart` | Signals a supervised daemon to stop gracefully so the supervisor respawns it. Waits for the respawn unless `--no-wait` is set. |
 | `upgrade` | Downloads a release (or reads a local build with `--local`), verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
-| `preflight` | Loads the configuration and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
+| `preflight` | Loads `<data_dir>/service.env`, validates the configuration, and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
 
 Notes on `install`:
 

@@ -324,6 +324,48 @@ describe("runServicePreflight", () => {
 		expect(errors.pop()).toContain("preflight failed: config.js (models)");
 	});
 
+	it("loads variables from service.env when validating config and restores process.env", async () => {
+		const key = "BOUND_PREFLIGHT_TEST_API_KEY";
+		const prior = process.env[key];
+		delete process.env[key];
+		try {
+			writeConfigSection(configDir, "models", {
+				backends: [
+					{
+						id: "test-backend",
+						provider: "openai-compatible",
+						model: "test-model",
+						context_window: 8192,
+						base_url: "https://example.invalid/v1",
+						api_key: `\${${key}}`,
+					},
+				],
+				default: "test-backend",
+			});
+			const dbPath = join(root, "scratch.db");
+			// Without service.env, the unset variable fails preflight.
+			expect(await runServicePreflight({ configDir, dbPath }, { io })).toBe(1);
+			expect(errors.pop()).toContain(`Environment variable ${key} is not defined`);
+
+			// With service.env beside configDir (under data/service.env), preflight succeeds.
+			writeFileSync(join(dataDir, "service.env"), `${key}=secret-from-service-env\n`, {
+				mode: 0o600,
+			});
+			expect(await runServicePreflight({ configDir, dbPath }, { io })).toBe(0);
+			expect(process.env[key]).toBeUndefined();
+		} finally {
+			if (prior === undefined) delete process.env[key];
+			else process.env[key] = prior;
+		}
+	});
+
+	it("fails when service.env is malformed", async () => {
+		writeFileSync(join(dataDir, "service.env"), "NOT_AN_ASSIGNMENT\n", { mode: 0o600 });
+		const dbPath = join(root, "scratch.db");
+		expect(await runServicePreflight({ configDir, dbPath }, { io })).toBe(1);
+		expect(errors.pop()).toContain("expected KEY=VALUE");
+	});
+
 	it("reports a context whose database fails to close", async () => {
 		const code = await runServicePreflight(
 			{ configDir, dbPath: "x.db" },
@@ -592,6 +634,27 @@ describe("runServiceUpgrade database preflight", () => {
 		expect(read(join(binDir, "boundctl"))).toBe("old-boundctl");
 		expect(existsSync(`${execPath}.prev`)).toBe(false);
 		expect(preflightCalls).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("layers service.env into the preflight subprocess environment", async () => {
+		writeFileSync(join(dataDir, "service.env"), "OPENCODE_API_KEY=from-service-env\n", {
+			mode: 0o600,
+		});
+		let seenEnv: Record<string, string> | undefined;
+		const runPreflight = async (argv: string[], cwd: string, env?: Record<string, string>) => {
+			seenEnv = env;
+			return inProcessPreflight(argv, cwd);
+		};
+		expect(await runServiceUpgrade(args(), deps({ runPreflight }))).toBe(0);
+		expect(seenEnv?.OPENCODE_API_KEY).toBe("from-service-env");
+	});
+
+	it("aborts before the swap when service.env is malformed", async () => {
+		writeFileSync(join(dataDir, "service.env"), "BAD_LINE\n", { mode: 0o600 });
+		expect(await runServiceUpgrade(args(), deps())).toBe(1);
+		expect(errors.join("\n")).toContain("expected KEY=VALUE");
+		expect(stagedFiles()).toEqual([]);
 		expect(restarts).toBe(0);
 	});
 

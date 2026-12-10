@@ -7,6 +7,8 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
+import { readServiceEnvFile } from "./env-file.js";
+import { resolveServicePaths } from "./paths.js";
 
 /** Config files `bound start` refuses to run without. */
 const REQUIRED_CONFIGS = ["allowlist", "model_backends"] as const;
@@ -39,6 +41,8 @@ export interface ServicePreflightDeps {
 	io: CliIO;
 	/** `createAppContext` from `@bound/core`, with `bound start`'s model_backends loader in front. */
 	openContext: (configDir: string, dbPath: string) => Promise<PreflightContext>;
+	/** Platform of the filesystem holding service.env, for POSIX permission checks. */
+	fsPlatform: NodeJS.Platform;
 }
 
 /** Loads model_backends exactly as bootstrap does (JS price callbacks included), then opens the context. */
@@ -57,6 +61,7 @@ export async function runServicePreflight(
 	const deps: ServicePreflightDeps = {
 		io: defaultCliIO(),
 		openContext: openAppContext,
+		fsPlatform: process.platform,
 		...overrides,
 	};
 	const configDir = resolve(args.configDir);
@@ -72,12 +77,29 @@ export async function runServicePreflight(
 		return 1;
 	}
 
+	const serviceEnv = readServiceEnvFile(resolveServicePaths(configDir).envFile, deps.fsPlatform);
+	if (!serviceEnv.ok) {
+		deps.io.error(`preflight failed: ${serviceEnv.error}`);
+		return 1;
+	}
+
+	const previousEnv = new Map<string, string | undefined>();
+	for (const [key, value] of serviceEnv.value) {
+		previousEnv.set(key, process.env[key]);
+		process.env[key] = value;
+	}
+
 	let context: PreflightContext;
 	try {
 		context = await deps.openContext(configDir, args.dbPath);
 	} catch (error) {
 		deps.io.error(`preflight failed: ${errorMessage(error)}`);
 		return 1;
+	} finally {
+		for (const [key, prev] of previousEnv) {
+			if (prev === undefined) delete process.env[key];
+			else process.env[key] = prev;
+		}
 	}
 	try {
 		context.db.close();
