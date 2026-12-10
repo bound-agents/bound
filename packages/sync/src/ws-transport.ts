@@ -37,10 +37,12 @@ import {
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
 	reclassifyTransferExhaustedDeadLetters,
+	refreshTableBucketDigests,
 	rollbackUnsentDurableWorkTransfer,
 	summarizeBucketDigests,
 	sweepStaleTransferringDurableWork,
 	syncableWhereClause,
+	TABLE_DIGEST_BUCKET_COUNT,
 	type VaultKeyRingManager,
 	validateColumnName,
 } from "@bound/core";
@@ -377,10 +379,24 @@ type ConsistencyBucketStreamState = {
 	remote: Map<string, string[]>;
 	scope?: number[];
 	after?: BucketScopeCursor;
+	/** Event-loop turns already spent warming this table's bucket digests. */
+	refreshRounds?: number;
 };
 
 /** Requester-side resume position; `bucketScope` belongs to `tableIndex`. */
 type ConsistencyCursor = { tableIndex: number; offset: number; bucketScope?: number[] };
+
+/**
+ * A consistency request got no completing response within its deadline. The
+ * spoke's partial-wedge detector treats repeated timeouts with a frozen hub
+ * changelog cursor as a stall.
+ */
+export class ConsistencyTimeoutError extends Error {
+	constructor() {
+		super("Consistency check timed out (5m)");
+		this.name = "ConsistencyTimeoutError";
+	}
+}
 
 function sameBucketScope(
 	left: readonly number[] | undefined,
@@ -2455,6 +2471,74 @@ export class WsTransport {
 
 	private static readonly CONSISTENCY_PAGE_SIZE = 5000;
 
+	/**
+	 * Longest stretch of cold bucket-digest rebuilding done in one event-loop
+	 * turn before yielding. Each bucket commits in its own short transaction, so
+	 * the yield lets changelog pushes, heartbeats, and other writers through
+	 * while a large table (hundreds of thousands of rows after a cache reset)
+	 * rebuilds. At least one bucket is rebuilt per turn.
+	 */
+	private static BUCKET_REFRESH_SLICE_MS = 20;
+
+	/**
+	 * Cap on warm-up turns per table. Writers can re-dirty buckets while the
+	 * table warms; past the cap the digest computation finishes the remainder
+	 * synchronously rather than chasing them forever.
+	 */
+	private static readonly BUCKET_REFRESH_MAX_ROUNDS = TABLE_DIGEST_BUCKET_COUNT * 2;
+
+	/**
+	 * Rebuild stale bucket digests of `table` for up to one time slice. Returns
+	 * true when stale buckets remain and the caller should yield and come back.
+	 * Errors end the warm-up; the digest computation that follows reports them
+	 * and falls back to the v1 digest.
+	 */
+	private refreshBucketDigestSlice(table: SyncedTableName): boolean {
+		const deadline = performance.now() + WsTransport.BUCKET_REFRESH_SLICE_MS;
+		try {
+			for (;;) {
+				const step = refreshTableBucketDigests(this.config.db, table, { maxBuckets: 1 });
+				if (step.remainingBuckets === 0) return false;
+				if (performance.now() >= deadline) return true;
+			}
+		} catch (error) {
+			this.config.logger?.debug("[consistency] Bucket digest warm-up failed", {
+				table,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
+		}
+	}
+
+	/**
+	 * Run one warm-up slice for each requested table and return the tables that
+	 * still have stale buckets.
+	 */
+	private refreshLocalBucketDigestSlices(tables: readonly string[]): SyncedTableName[] {
+		const wanted = tables.length > 0 ? new Set(tables) : undefined;
+		const pending: SyncedTableName[] = [];
+		for (const table of CONSISTENCY_TABLES) {
+			if (wanted && !wanted.has(table)) continue;
+			if (this.refreshBucketDigestSlice(table)) pending.push(table);
+		}
+		return pending;
+	}
+
+	/**
+	 * Requester-side warm-up for tables still stale after their first slice:
+	 * keep rebuilding in time slices, yielding between them, so building the
+	 * request afterwards is a lock-free cached read instead of one long
+	 * synchronous rebuild that stalls the event loop.
+	 */
+	private async warmLocalBucketDigests(tables: readonly SyncedTableName[]): Promise<void> {
+		for (const table of tables) {
+			for (let round = 1; round < WsTransport.BUCKET_REFRESH_MAX_ROUNDS; round++) {
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				if (!this.refreshBucketDigestSlice(table)) break;
+			}
+		}
+	}
+
 	handleConsistencyRequest(
 		peerSiteId: string,
 		payload: {
@@ -2703,6 +2787,39 @@ export class WsTransport {
 		let digestMatch: { digest: string; rowCount: number } | undefined;
 		let bucketScope = atTableStart ? undefined : bucketState.scope;
 		const remoteBuckets = atTableStart ? bucketState.remote.get(table) : undefined;
+		// A cold table (cache reset, column migration) rebuilds its bucket digests
+		// in slices across event-loop turns before comparing, so changelog pushes
+		// and heartbeats are not starved behind one long synchronous rebuild.
+		const refreshRounds = bucketState.refreshRounds ?? 0;
+		if (
+			remoteBuckets !== undefined &&
+			refreshRounds < WsTransport.BUCKET_REFRESH_MAX_ROUNDS &&
+			this.refreshBucketDigestSlice(table)
+		) {
+			const deferredState: ConsistencyBucketStreamState = {
+				...bucketState,
+				refreshRounds: refreshRounds + 1,
+			};
+			setTimeout(() => {
+				try {
+					this.streamConsistencyPages(
+						peerSiteId,
+						tables,
+						tableIndex,
+						offset,
+						cursor,
+						requestId,
+						serving,
+						counts,
+						remoteDigests,
+						deferredState,
+					);
+				} catch (error) {
+					if (serving) this.failConsistencyServing(peerSiteId, requestId, serving, error);
+				}
+			}, 0);
+			return;
+		}
 		const bucketResult =
 			remoteBuckets === undefined
 				? undefined
@@ -3088,7 +3205,7 @@ export class WsTransport {
 					req.observer?.timeout(this.consistencyResumeState.cursor);
 				}
 				this.pendingConsistencyRequests.delete(requestId);
-				reject(new Error("Consistency check timed out (5m)"));
+				reject(new ConsistencyTimeoutError());
 			}, 300_000);
 			this.pendingConsistencyRequests.set(requestId, {
 				resolve,
@@ -3300,8 +3417,21 @@ export class WsTransport {
 	): Promise<{
 		tables: Map<string, ConsistencyTableData>;
 	}> {
-		const tables = await this.requestConsistency(onlyTables ?? [], observer);
+		const tables = await this.requestConsistencyWithWarmup(onlyTables ?? [], observer);
 		return { tables };
+	}
+
+	private requestConsistencyWithWarmup(
+		tables: string[],
+		observer?: ConsistencyObserver,
+	): Promise<Map<string, ConsistencyTableData>> {
+		// A warm cache (the steady state) sends the request in the same turn; only
+		// a table with stale buckets left after one slice yields to the event loop.
+		const pending = this.refreshLocalBucketDigestSlices(tables);
+		if (pending.length === 0) return this.requestConsistency(tables, observer);
+		return this.warmLocalBucketDigests(pending).then(() =>
+			this.requestConsistency(tables, observer),
+		);
 	}
 
 	// ── Auto-backfill: push local-only rows as changelog entries ─────────

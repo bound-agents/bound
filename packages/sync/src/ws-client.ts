@@ -22,7 +22,7 @@ import type {
 	SpoolTransferPayload,
 } from "./ws-frames.js";
 import { decodeFrame, encodeFrame, isSpoolFrameByte, WsMessageType } from "./ws-frames.js";
-import type { WsTransport } from "./ws-transport.js";
+import { ConsistencyTimeoutError, type WsTransport } from "./ws-transport.js";
 
 /**
  * Dead-but-OPEN socket detector cadence (#253, third leg). Aligned with the 30s
@@ -972,6 +972,7 @@ export class WsSyncClient {
 					this.config.logger?.warn("[backfill] Periodic backfill failed", {
 						error: err.message,
 					});
+					this.observeBackfillFailure(err);
 				});
 		}, intervalSeconds * 1000);
 	}
@@ -1010,7 +1011,24 @@ export class WsSyncClient {
 	 * `hosts` heartbeat-only drift now that `hosts.modified_at` is hashed (#376).
 	 */
 	private observePartialWedge(result: { requested: number; skipped?: string }): void {
-		if (!this.wedgeDetector || !this.config.db || result.skipped) return;
+		if (result.skipped) return;
+		this.observeWedgeSignal(result.requested > 0, "remote drift");
+	}
+
+	/**
+	 * Feed a failed periodic pass to the partial-wedge detector. A consistency
+	 * timeout on a live socket is a stall observation: the hub never finished
+	 * answering, and the detector counts it only while `last_received` for the
+	 * hub is also frozen. Changelog progress between timeouts still resets the
+	 * count. Other failures (disconnects, row-pull errors) are not observations.
+	 */
+	private observeBackfillFailure(error: unknown): void {
+		if (!(error instanceof ConsistencyTimeoutError)) return;
+		this.observeWedgeSignal(true, "consistency timeout");
+	}
+
+	private observeWedgeSignal(remoteDrift: boolean, signal: string): void {
+		if (!this.wedgeDetector || !this.config.db) return;
 		if (this.stopped || !this.connected) return;
 		let changelogCursor: string | null;
 		try {
@@ -1021,13 +1039,10 @@ export class WsSyncClient {
 			});
 			return;
 		}
-		const verdict = this.wedgeDetector.observe({
-			remoteDrift: result.requested > 0,
-			changelogCursor,
-		});
+		const verdict = this.wedgeDetector.observe({ remoteDrift, changelogCursor });
 		if (verdict.action !== "reconnect") return;
 		this.config.logger?.warn(
-			"WsSyncClient: partial wedge — remote drift with stalled changelog cursor, forcing reconnect",
+			`WsSyncClient: partial wedge — ${signal} with stalled changelog cursor, forcing reconnect`,
 			{
 				peerSiteId: this.config.hubSiteId,
 				stalledObservations: verdict.stalledObservations,

@@ -6,6 +6,7 @@ import {
 	computeTableBucketDigests,
 	getBackfillableEntriesSorted,
 	installRowHashInvalidationTriggers,
+	TABLE_DIGEST_BUCKET_COUNT,
 } from "@bound/core";
 import type { ConsistencyResponsePayload } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
@@ -296,5 +297,91 @@ describe("consistency bucketed digests (#410)", () => {
 				computeTableBucketDigests(cluster.spokes[0].db, table).digests,
 			);
 		}
+	});
+
+	describe("cold bucket rebuilds yield to the event loop", () => {
+		const staticTransport = WsTransport as unknown as { BUCKET_REFRESH_SLICE_MS: number };
+		let sliceMs: number;
+
+		beforeEach(() => {
+			sliceMs = staticTransport.BUCKET_REFRESH_SLICE_MS;
+			// One bucket per event-loop turn.
+			staticTransport.BUCKET_REFRESH_SLICE_MS = 0;
+		});
+
+		afterEach(() => {
+			staticTransport.BUCKET_REFRESH_SLICE_MS = sliceMs;
+		});
+
+		function storedBuckets(db: Db, table?: string): number {
+			const row = (
+				table === undefined
+					? db.query("SELECT COUNT(*) AS c FROM table_bucket_digests").get()
+					: db
+							.query("SELECT COUNT(*) AS c FROM table_bucket_digests WHERE table_name = ?")
+							.get(table)
+			) as { c: number };
+			return row.c;
+		}
+
+		it("the responder rebuilds a cold table across event-loop turns, then answers", async () => {
+			const spokeTransport = cluster.spokes[0].wsTransport;
+			const remote = internals(spokeTransport).computeLocalTableDigests(
+				["semantic_memory"],
+				false,
+			).bucketDigests;
+			cluster.hub.db.run("DELETE FROM table_bucket_digests");
+
+			const frames: ConsistencyResponsePayload[] = [];
+			const spoke = internals(spokeTransport);
+			const original = spoke.handleConsistencyResponse.bind(spokeTransport);
+			spoke.handleConsistencyResponse = (payload) => {
+				if (payload.request_id === "cold-probe") frames.push(structuredClone(payload));
+				original(payload);
+			};
+			try {
+				internals(cluster.hub.wsTransport).handleConsistencyRequest(cluster.spokes[0].siteId, {
+					tables: ["semantic_memory"],
+					request_id: "cold-probe",
+					table_bucket_digests: Object.fromEntries(remote),
+				});
+				// The request handler returned after one bucket, not the whole table.
+				expect(storedBuckets(cluster.hub.db, "semantic_memory")).toBe(1);
+				await until("cold probe answered", () => frames.some((frame) => frame.all_done));
+			} finally {
+				spoke.handleConsistencyResponse = original;
+			}
+			expect(storedBuckets(cluster.hub.db, "semantic_memory")).toBe(TABLE_DIGEST_BUCKET_COUNT);
+			expect(frames).toHaveLength(1);
+			expect(frames[0].digest_match).toBe(true);
+			expect(frames[0].digest?.startsWith("bt1:")).toBe(true);
+		});
+
+		it("the requester warms its cold bucket cache across event-loop turns before asking", async () => {
+			const transport = cluster.spokes[0].wsTransport;
+			const spoke = internals(transport);
+			cluster.spokes[0].db.run("DELETE FROM table_bucket_digests");
+			let ticks = 0;
+			const ticker = setInterval(() => ticks++, 0);
+			const atCompute: Array<{ stored: number; ticks: number }> = [];
+			const real = spoke.computeLocalTableDigests.bind(transport);
+			spoke.computeLocalTableDigests = (tables, includeV1) => {
+				atCompute.push({ stored: storedBuckets(cluster.spokes[0].db), ticks });
+				return real(tables, includeV1);
+			};
+			try {
+				const { result, frames } = await runBackfill();
+				expect(result).toMatchObject({ backfilled: 0, requested: 0, pulled: 0 });
+				expect(frames.every((frame) => frame.digest_match === true)).toBe(true);
+			} finally {
+				clearInterval(ticker);
+				spoke.computeLocalTableDigests = real;
+			}
+			expect(atCompute).toHaveLength(1);
+			// Every table was already warm when the request was built...
+			expect(atCompute[0].stored).toBe(TABLE_DIGEST_BUCKET_COUNT * CONSISTENCY_TABLES.length);
+			// ...and the warm-up let other timers run while it worked.
+			expect(atCompute[0].ticks).toBeGreaterThan(0);
+		});
 	});
 });

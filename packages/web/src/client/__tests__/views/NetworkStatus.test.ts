@@ -163,6 +163,58 @@ describe("NetworkStatus", () => {
 		expect(target.textContent).toContain("DEGRADED");
 	});
 
+	describe("one-way outbound-only sync", () => {
+		/** HLC cursor whose wall-clock prefix is `offsetMs` from now. */
+		function hlc(offsetMs: number): string {
+			return `${nowIso(offsetMs)}_0000_${HUB_SITE}`;
+		}
+
+		function hubHealth(target: HTMLElement): string | undefined {
+			const card = Array.from(target.querySelectorAll(".host-card")).find((el) =>
+				el.textContent?.includes("hub-node"),
+			);
+			return card?.querySelector(".sync-health")?.textContent?.trim();
+		}
+
+		/** Outbound ACKs keep last_sync_at fresh; the hub's heartbeat row is stale. */
+		function outboundOnly(receivedOffsetMs: number) {
+			const payload = sampleNetwork();
+			payload.hosts[1].modified_at = nowIso(-20 * 60 * 1000);
+			payload.hosts[1].online_at = nowIso(-20 * 60 * 1000);
+			payload.syncState[0].last_received = hlc(receivedOffsetMs);
+			payload.syncState[0].last_sync_at = nowIso(-30 * 1000);
+			return payload;
+		}
+
+		it("an offline hub with inbound frozen for >10m is UNREACHABLE, not HEALTHY", async () => {
+			const { target } = await mountNetwork(outboundOnly(-20 * 60 * 1000));
+			expect(hubHealth(target)).toBe("UNREACHABLE");
+		});
+
+		it("an offline hub with inbound frozen for 5-10m is DEGRADED", async () => {
+			const { target } = await mountNetwork(outboundOnly(-7 * 60 * 1000));
+			expect(hubHealth(target)).toBe("DEGRADED");
+		});
+
+		it("recent inbound keeps an outbound-fresh hub HEALTHY", async () => {
+			const { target } = await mountNetwork(outboundOnly(-60 * 1000));
+			expect(hubHealth(target)).toBe("HEALTHY");
+		});
+
+		it("an online hub stays HEALTHY even when last_received is old", async () => {
+			// The default fixture: hub heartbeat fresh, last_received a fixed past date.
+			const { target } = await mountNetwork(sampleNetwork());
+			expect(hubHealth(target)).toBe("HEALTHY");
+		});
+
+		it("an unparseable last_received never downgrades", async () => {
+			const payload = outboundOnly(0);
+			payload.syncState[0].last_received = "x";
+			const { target } = await mountNetwork(payload);
+			expect(hubHealth(target)).toBe("HEALTHY");
+		});
+	});
+
 	describe("sync crypto (#430)", () => {
 		function cryptoNetwork() {
 			const payload = sampleNetwork() as ReturnType<typeof sampleNetwork> & {

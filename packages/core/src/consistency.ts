@@ -468,67 +468,185 @@ function recomputeBucketDigest(
 	};
 }
 
+interface StoredBucketDigest {
+	digest: string;
+	row_count: number;
+	computed_at: string;
+}
+
+interface BucketDigestOptions {
+	maxAgeMs?: number;
+	now?: number;
+}
+
+function readStoredBucketDigests(
+	db: Database,
+	table: SyncedTableName,
+): Map<number, StoredBucketDigest> {
+	const rows = db
+		.query(
+			"SELECT bucket, digest, row_count, computed_at FROM table_bucket_digests WHERE table_name = ?",
+		)
+		.all(table) as Array<StoredBucketDigest & { bucket: number }>;
+	const stored = new Map<number, StoredBucketDigest>();
+	for (const row of rows) stored.set(row.bucket, row);
+	return stored;
+}
+
+function isFreshBucketDigest(
+	cached: StoredBucketDigest | null | undefined,
+	now: number,
+	maxAgeMs: number,
+): cached is StoredBucketDigest {
+	if (!cached || !BUCKET_DIGEST_PATTERN.test(cached.digest)) return false;
+	const age = now - Date.parse(cached.computed_at);
+	return age >= 0 && age <= maxAgeMs;
+}
+
+/**
+ * Rebuild one bucket's digest from its rows and store it, inside its own short
+ * IMMEDIATE transaction: a concurrent writer cannot slip a row into this bucket
+ * between the rows read and the digest stored, and the write lock is released
+ * before the next bucket. Unless forced, a bucket another caller refreshed since
+ * the caller's lock-free read is reused instead of rebuilt.
+ */
+function rebuildStoredBucketDigest(
+	db: Database,
+	table: SyncedTableName,
+	pkCol: string,
+	bucket: number,
+	options: { now: number; maxAgeMs: number; force: boolean },
+): {
+	digest: string;
+	rowCount: number;
+	cacheHitCount: number;
+	cacheMissCount: number;
+	recomputed: boolean;
+} {
+	const run = db.transaction(() => {
+		if (!options.force) {
+			const current = db
+				.query(
+					"SELECT digest, row_count, computed_at FROM table_bucket_digests WHERE table_name = ? AND bucket = ?",
+				)
+				.get(table, bucket) as StoredBucketDigest | null;
+			if (isFreshBucketDigest(current, options.now, options.maxAgeMs)) {
+				return {
+					digest: current.digest,
+					rowCount: current.row_count,
+					cacheHitCount: 0,
+					cacheMissCount: 0,
+					recomputed: false,
+				};
+			}
+		}
+		const fresh = recomputeBucketDigest(db, table, pkCol, bucket);
+		db.run(
+			"INSERT INTO table_bucket_digests (table_name, bucket, digest, row_count, computed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(table_name, bucket) DO UPDATE SET digest = excluded.digest, row_count = excluded.row_count, computed_at = excluded.computed_at",
+			[table, bucket, fresh.digest, fresh.rowCount, new Date(options.now).toISOString()],
+		);
+		return { ...fresh, recomputed: true };
+	});
+	return run.immediate();
+}
+
 /**
  * Per-bucket digests over the same `(pk, row state hash)` lines that
  * {@link computeTableStateDigest} hashes, restricted to each bucket's rows in
  * SQLite's binary PK order. Clean buckets come from `table_bucket_digests` in
- * O(1); a bucket missing there (invalidated by a write), older than `maxAgeMs`,
- * or forced is rebuilt from its rows through the bucket expression index. The
- * whole read-recompute-store runs in one IMMEDIATE transaction, so a concurrent
- * writer cannot slip a row between the rows read and the digest stored.
+ * one lock-free read; when every bucket is cached and fresh no write lock is
+ * taken at all. A bucket missing there (invalidated by a write), older than
+ * `maxAgeMs`, or forced is rebuilt from its rows through the bucket expression
+ * index in its own short IMMEDIATE transaction, so a cold rebuild of a large
+ * table releases the write lock between buckets instead of starving every
+ * concurrent writer for the whole table.
  */
 export function computeTableBucketDigests(
 	db: Database,
 	table: SyncedTableName,
-	options: { maxAgeMs?: number; now?: number; force?: boolean } = {},
+	options: BucketDigestOptions & { force?: boolean } = {},
 ): TableBucketDigests {
 	const pkCol = getPkColumn(table);
 	validateColumnName(pkCol);
 	const now = options.now ?? Date.now();
 	const maxAgeMs = options.maxAgeMs ?? BUCKET_DIGEST_MAX_AGE_MS;
-	const run = db.transaction((): TableBucketDigests => {
-		const stored = new Map<number, { digest: string; row_count: number; computed_at: string }>();
-		if (!options.force) {
-			const rows = db
-				.query(
-					"SELECT bucket, digest, row_count, computed_at FROM table_bucket_digests WHERE table_name = ?",
-				)
-				.all(table) as Array<{
-				bucket: number;
-				digest: string;
-				row_count: number;
-				computed_at: string;
-			}>;
-			for (const row of rows) stored.set(row.bucket, row);
+	const force = options.force === true;
+	const stored = force ? new Map<number, StoredBucketDigest>() : readStoredBucketDigests(db, table);
+	const digests: string[] = [];
+	const rowCounts: number[] = [];
+	let recomputedBuckets = 0;
+	let cacheHitCount = 0;
+	let cacheMissCount = 0;
+	for (let bucket = 0; bucket < TABLE_DIGEST_BUCKET_COUNT; bucket++) {
+		const cached = stored.get(bucket);
+		if (!force && isFreshBucketDigest(cached, now, maxAgeMs)) {
+			digests.push(cached.digest);
+			rowCounts.push(cached.row_count);
+			continue;
 		}
-		const digests: string[] = [];
-		const rowCounts: number[] = [];
-		let recomputedBuckets = 0;
-		let cacheHitCount = 0;
-		let cacheMissCount = 0;
-		const computedAt = new Date(now).toISOString();
-		for (let bucket = 0; bucket < TABLE_DIGEST_BUCKET_COUNT; bucket++) {
-			const cached = stored.get(bucket);
-			const age = cached ? now - Date.parse(cached.computed_at) : Number.NaN;
-			if (cached && BUCKET_DIGEST_PATTERN.test(cached.digest) && age >= 0 && age <= maxAgeMs) {
-				digests.push(cached.digest);
-				rowCounts.push(cached.row_count);
-				continue;
-			}
-			const fresh = recomputeBucketDigest(db, table, pkCol, bucket);
-			recomputedBuckets++;
-			cacheHitCount += fresh.cacheHitCount;
-			cacheMissCount += fresh.cacheMissCount;
-			digests.push(fresh.digest);
-			rowCounts.push(fresh.rowCount);
-			db.run(
-				"INSERT INTO table_bucket_digests (table_name, bucket, digest, row_count, computed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(table_name, bucket) DO UPDATE SET digest = excluded.digest, row_count = excluded.row_count, computed_at = excluded.computed_at",
-				[table, bucket, fresh.digest, fresh.rowCount, computedAt],
-			);
-		}
-		return { digests, rowCounts, recomputedBuckets, cacheHitCount, cacheMissCount };
-	});
-	return run.immediate();
+		const fresh = rebuildStoredBucketDigest(db, table, pkCol, bucket, { now, maxAgeMs, force });
+		if (fresh.recomputed) recomputedBuckets++;
+		cacheHitCount += fresh.cacheHitCount;
+		cacheMissCount += fresh.cacheMissCount;
+		digests.push(fresh.digest);
+		rowCounts.push(fresh.rowCount);
+	}
+	return { digests, rowCounts, recomputedBuckets, cacheHitCount, cacheMissCount };
+}
+
+export interface BucketDigestRefresh {
+	/** Buckets rebuilt from rows during this call. */
+	recomputedBuckets: number;
+	/** Stale buckets left for a later call because the budget ran out. */
+	remainingBuckets: number;
+	cacheHitCount: number;
+	cacheMissCount: number;
+}
+
+/**
+ * Rebuild at most `maxBuckets` stale bucket digests of `table`, each in its own
+ * short IMMEDIATE transaction. A caller on an event loop warms a cold table in
+ * slices, yielding between calls until `remainingBuckets` reaches 0, after
+ * which {@link computeTableBucketDigests} is a single lock-free read.
+ */
+export function refreshTableBucketDigests(
+	db: Database,
+	table: SyncedTableName,
+	options: BucketDigestOptions & { maxBuckets: number },
+): BucketDigestRefresh {
+	if (!Number.isInteger(options.maxBuckets) || options.maxBuckets < 1) {
+		throw new RangeError(
+			`bucket refresh budget must be a positive integer, got ${options.maxBuckets}`,
+		);
+	}
+	const pkCol = getPkColumn(table);
+	validateColumnName(pkCol);
+	const now = options.now ?? Date.now();
+	const maxAgeMs = options.maxAgeMs ?? BUCKET_DIGEST_MAX_AGE_MS;
+	const stored = readStoredBucketDigests(db, table);
+	const stale: number[] = [];
+	for (let bucket = 0; bucket < TABLE_DIGEST_BUCKET_COUNT; bucket++) {
+		if (!isFreshBucketDigest(stored.get(bucket), now, maxAgeMs)) stale.push(bucket);
+	}
+	let recomputedBuckets = 0;
+	let cacheHitCount = 0;
+	let cacheMissCount = 0;
+	for (const bucket of stale.slice(0, options.maxBuckets)) {
+		const fresh = rebuildStoredBucketDigest(db, table, pkCol, bucket, {
+			now,
+			maxAgeMs,
+			force: false,
+		});
+		if (fresh.recomputed) recomputedBuckets++;
+		cacheHitCount += fresh.cacheHitCount;
+		cacheMissCount += fresh.cacheMissCount;
+	}
+	return {
+		recomputedBuckets,
+		remainingBuckets: Math.max(0, stale.length - options.maxBuckets),
+		cacheHitCount,
+		cacheMissCount,
+	};
 }
 
 /** Indexes of buckets whose digests differ between two well-formed digest lists. */

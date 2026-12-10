@@ -102,18 +102,52 @@
 		return networkData.syncState.find((s) => s.peer_site_id === peerSiteId) ?? null;
 	}
 
-	function computeSyncHealth(
-		s: SyncStateInfo | null,
-		host?: HostInfo,
-	): "healthy" | "degraded" | "unreachable" | "unknown" {
+	type SyncHealth = "healthy" | "degraded" | "unreachable" | "unknown";
+
+	const SYNC_DEGRADED_MS = 5 * 60 * 1000;
+	const SYNC_UNREACHABLE_MS = 10 * 60 * 1000;
+
+	/** Wall-clock prefix of an HLC (`YYYY-MM-DDTHH:MM:SS.sssZ_<counter>_<site>`) or bare ISO time. */
+	function hlcWallClockMs(value: string | null | undefined): number | null {
+		if (!value) return null;
+		const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)(?:_|$)/.exec(value);
+		if (!match) return null;
+		const ms = Date.parse(match[1]);
+		return Number.isFinite(ms) ? ms : null;
+	}
+
+	/**
+	 * `last_sync_at` advances on outbound sends and ACKs, so it stays fresh while
+	 * inbound sync is frozen. When the peer's own heartbeat row is also stale,
+	 * an old `last_received` cursor means nothing is arriving from that peer.
+	 */
+	function inboundStall(s: SyncStateInfo, host?: HostInfo): "degraded" | "unreachable" | null {
+		if (!host || isOnline(host)) return null;
+		const receivedMs = hlcWallClockMs(s.last_received);
+		if (receivedMs === null) return null;
+		const age = Date.now() - receivedMs;
+		if (age > SYNC_UNREACHABLE_MS) return "unreachable";
+		if (age > SYNC_DEGRADED_MS) return "degraded";
+		return null;
+	}
+
+	const HEALTH_SEVERITY: Record<SyncHealth, number> = {
+		unknown: 0,
+		healthy: 1,
+		degraded: 2,
+		unreachable: 3,
+	};
+
+	function computeSyncHealth(s: SyncStateInfo | null, host?: HostInfo): SyncHealth {
 		if (s?.last_sync_at) {
 			const lastSyncMs = Date.now() - new Date(s.last_sync_at).getTime();
-			const fiveMinutesMs = 5 * 60 * 1000;
-			const tenMinutesMs = 10 * 60 * 1000;
-			if (lastSyncMs > tenMinutesMs) return "unreachable";
-			if (s.sync_errors > 0) return "degraded";
-			if (lastSyncMs < fiveMinutesMs) return "healthy";
-			return "degraded";
+			let health: SyncHealth;
+			if (lastSyncMs > SYNC_UNREACHABLE_MS) health = "unreachable";
+			else if (s.sync_errors > 0) health = "degraded";
+			else if (lastSyncMs < SYNC_DEGRADED_MS) health = "healthy";
+			else health = "degraded";
+			const stall = inboundStall(s, host);
+			return stall !== null && HEALTH_SEVERITY[stall] > HEALTH_SEVERITY[health] ? stall : health;
 		}
 		if (host) {
 			const ts = host.modified_at ?? host.online_at;

@@ -36,6 +36,7 @@ export {
 } from "./config-loader";
 export {
 	BUCKET_DIGEST_MAX_AGE_MS,
+	type BucketDigestRefresh,
 	type BucketScopeCursor,
 	type ConsistencyDiff,
 	type ConsistencyEntry,
@@ -55,6 +56,7 @@ export {
 	mergeDiffEntries,
 	mergeDiffPks,
 	mismatchedBuckets,
+	refreshTableBucketDigests,
 	summarizeBucketDigests,
 	syncableRowPredicate,
 	syncableWhereClause,

@@ -1,5 +1,9 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	BUCKET_DIGEST_MAX_AGE_MS,
 	computeTableBucketDigests,
@@ -8,6 +12,7 @@ import {
 	isBucketScope,
 	isTableBucketDigests,
 	mismatchedBuckets,
+	refreshTableBucketDigests,
 	summarizeBucketDigests,
 } from "../consistency";
 import { bucketSqlExpression, computePkBucket, TABLE_DIGEST_BUCKET_COUNT } from "../row-buckets";
@@ -218,6 +223,117 @@ describe("bucketed table digests (#410)", () => {
 			.all() as Array<{ pk: string; bucket: number }>;
 		expect(rows).toHaveLength(300);
 		expect(rows.every((row) => row.bucket === computePkBucket(row.pk))).toBe(true);
+	});
+});
+
+describe("bucket digest rebuild locking", () => {
+	/** Two WAL connections to one file DB; `reader` never waits for a lock. */
+	function withTwoConnections(run: (writer: Database, reader: Database) => void): void {
+		const dir = mkdtempSync(join(tmpdir(), "bound-bucket-lock-"));
+		const path = join(dir, "bound.db");
+		const writer = new Database(path);
+		const reader = new Database(path);
+		try {
+			writer.run("PRAGMA journal_mode = WAL");
+			writer.run("PRAGMA busy_timeout = 0");
+			reader.run("PRAGMA busy_timeout = 0");
+			applySchema(writer);
+			for (let i = 0; i < 300; i++) insertMessage(writer, `m-${i}`);
+			run(writer, reader);
+		} finally {
+			reader.close();
+			writer.close();
+			cleanupTmpDirSync(dir);
+		}
+	}
+
+	/**
+	 * Counts outermost transactions run. Nested ones (savepoints, such as the
+	 * row-hash cache fill) and Bun's internal re-entry are not counted.
+	 */
+	function countTransactions(db: Database): { readonly count: number } {
+		const original = db.transaction.bind(db);
+		const counter = { count: 0 };
+		const wrapped = new WeakSet<object>();
+		let depth = 0;
+		db.transaction = ((fn: Parameters<Database["transaction"]>[0]) => {
+			if (wrapped.has(fn)) return original(fn);
+			const body = ((...args: unknown[]) => {
+				if (depth === 0) counter.count++;
+				depth++;
+				try {
+					return fn(...args);
+				} finally {
+					depth--;
+				}
+			}) as typeof fn;
+			wrapped.add(body);
+			return original(body);
+		}) as Database["transaction"];
+		return counter;
+	}
+
+	it("serves an all-fresh table without taking the write lock", () => {
+		withTwoConnections((writer, reader) => {
+			const first = computeTableBucketDigests(reader, "messages", { now: NOW });
+			writer.run("BEGIN IMMEDIATE");
+			try {
+				const second = computeTableBucketDigests(reader, "messages", { now: NOW + 1000 });
+				expect(second.recomputedBuckets).toBe(0);
+				expect(second.digests).toEqual(first.digests);
+			} finally {
+				writer.run("ROLLBACK");
+			}
+		});
+	});
+
+	it("rebuilds each dirty bucket in its own short transaction", () => {
+		const db = freshDb();
+		for (let i = 0; i < 300; i++) insertMessage(db, `m-${i}`);
+		const transactions = countTransactions(db);
+		const cold = computeTableBucketDigests(db, "messages", { now: NOW });
+		expect(cold.recomputedBuckets).toBe(TABLE_DIGEST_BUCKET_COUNT);
+		expect(transactions.count).toBe(TABLE_DIGEST_BUCKET_COUNT);
+
+		db.run("UPDATE messages SET content = 'edited' WHERE id = 'm-42'");
+		computeTableBucketDigests(db, "messages", { now: NOW });
+		expect(transactions.count).toBe(TABLE_DIGEST_BUCKET_COUNT + 1);
+
+		// All buckets fresh: no transaction at all.
+		computeTableBucketDigests(db, "messages", { now: NOW });
+		expect(transactions.count).toBe(TABLE_DIGEST_BUCKET_COUNT + 1);
+	});
+
+	it("a budgeted refresh releases the write lock between batches", () => {
+		withTwoConnections((writer, reader) => {
+			const truth = computeTableBucketDigests(writer, "messages", { now: NOW, force: true });
+			reader.run("DELETE FROM table_bucket_digests");
+
+			let remaining = TABLE_DIGEST_BUCKET_COUNT;
+			let rounds = 0;
+			while (remaining > 0) {
+				const step = refreshTableBucketDigests(reader, "messages", { maxBuckets: 8, now: NOW });
+				expect(step.recomputedBuckets).toBe(8);
+				expect(step.remainingBuckets).toBe(remaining - 8);
+				remaining = step.remainingBuckets;
+				rounds++;
+				// Between batches another connection can take the write lock at once.
+				writer.run("BEGIN IMMEDIATE");
+				writer.run("ROLLBACK");
+			}
+			expect(rounds).toBe(TABLE_DIGEST_BUCKET_COUNT / 8);
+			const warmed = computeTableBucketDigests(reader, "messages", { now: NOW });
+			expect(warmed.recomputedBuckets).toBe(0);
+			expect(warmed.digests).toEqual(truth.digests);
+			expect(
+				refreshTableBucketDigests(reader, "messages", { maxBuckets: 8, now: NOW }),
+			).toMatchObject({ recomputedBuckets: 0, remainingBuckets: 0 });
+		});
+	});
+
+	it("rejects a non-positive refresh budget", () => {
+		const db = freshDb();
+		expect(() => refreshTableBucketDigests(db, "messages", { maxBuckets: 0 })).toThrow(RangeError);
 	});
 });
 

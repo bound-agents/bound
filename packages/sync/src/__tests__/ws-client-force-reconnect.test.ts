@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { updatePeerCursor } from "../peer-cursor.js";
 import { clearColumnCache } from "../reducers.js";
 import type { WsSyncClient } from "../ws-client.js";
+import { ConsistencyTimeoutError } from "../ws-transport.js";
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 interface ClientInternals {
@@ -19,6 +20,7 @@ interface ClientInternals {
 	forceReconnectPending: boolean;
 	config: { db?: unknown; hubSiteId: string };
 	observePartialWedge(result: { requested: number; skipped?: string }): void;
+	observeBackfillFailure(error: unknown): void;
 	seedPartialWedgeBaseline(): void;
 	wedgeDetector: { threshold: number; stalledObservations: number } | null;
 }
@@ -231,5 +233,43 @@ describe("WsSyncClient partial-wedge self-healing", () => {
 		for (let i = 0; i < 6; i++) ci.observePartialWedge({ requested: 1 });
 		await sleep(100);
 		expect(ci.socketGeneration).toBe(before);
+	});
+
+	it("repeated consistency timeouts with a frozen changelog cursor force a reconnect", async () => {
+		const ci = internals(cluster.spokes[0].wsClient);
+		const before = ci.socketGeneration;
+		openAt("2026-12-10T05:00:00.000Z_0000_hub");
+		ci.reconnectInterval = 60;
+
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		await sleep(100);
+		expect(ci.socketGeneration).toBe(before);
+		expect(ci.wedgeDetector?.stalledObservations).toBe(2);
+
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		expect(await waitFor(() => ci.connected && ci.socketGeneration === before + 1, 80)).toBe(true);
+	});
+
+	it("a consistency timeout counts as a stall only while the cursor is frozen", () => {
+		const ci = internals(cluster.spokes[0].wsClient);
+		openAt("2026-12-10T05:00:00.000Z_0000_hub");
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		expect(ci.wedgeDetector?.stalledObservations).toBe(2);
+		// Changelog progress between timeouts is not a wedge.
+		pinCursor("2026-12-10T05:10:00.000Z_0000_hub");
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		expect(ci.wedgeDetector?.stalledObservations).toBe(0);
+	});
+
+	it("other backfill failures are not wedge observations", () => {
+		const ci = internals(cluster.spokes[0].wsClient);
+		openAt("2026-12-10T05:00:00.000Z_0000_hub");
+		ci.observeBackfillFailure(new ConsistencyTimeoutError());
+		ci.observeBackfillFailure(new Error("Consistency request abandoned: connection closed"));
+		ci.observeBackfillFailure(new Error("row pull boom"));
+		ci.observeBackfillFailure("not an error");
+		expect(ci.wedgeDetector?.stalledObservations).toBe(1);
 	});
 });
